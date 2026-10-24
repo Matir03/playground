@@ -1953,7 +1953,9 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
       )}
 
       {error && <p style={{ color: "crimson", marginTop: "0.75rem" }}>Error: {error}</p>}
-      {latticeOn && (analysisOn ? <LatticePanel state={canAnalyse && !compose ? shownState : null} auto /> : <LatticePanel state={state} />)}
+      {/* Keyed: analysis and play are separate panels (switching remounts, so
+          play follows the net's moves again). */}
+      {latticeOn && (analysisOn ? <LatticePanel key="analysis" state={canAnalyse && !compose ? shownState : null} auto /> : <LatticePanel key="play" state={state} />)}
     </section>
   );
 }

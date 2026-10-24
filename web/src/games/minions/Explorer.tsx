@@ -16,7 +16,7 @@
  */
 
 import { useEffect, useMemo, useState } from "react";
-import { decode, px, py, HEX_POINTS, SVG_W, SVG_H, Piece, IS_GRAVEYARD } from "./Board";
+import { TurnBoard } from "./TurnBoard";
 
 // ── the logs ─────────────────────────────────────────────────────────────────
 
@@ -72,6 +72,22 @@ interface Cand {
   q: number | null;
   prior?: number | null;
   picked?: boolean;
+  /** The found-th tier-1 turn the root's search found, during its
+   *  found_visit-th visit (logs from 2026-10-19 on). */
+  found?: number;
+  found_visit?: number;
+}
+
+const FOUND_TITLE = "#k @v: the k-th turn the root's tier-1 search found (in order of discovery), during its v-th visit";
+
+function Found({ c }: { c: Cand }) {
+  return c.found != null ? (
+    <>
+      #{c.found} <span style={{ color: "#888" }}>@{c.found_visit}</span>
+    </>
+  ) : (
+    <>–</>
+  );
 }
 
 interface T2Kid {
@@ -139,12 +155,6 @@ async function getJson<T>(url: string): Promise<T> {
   const r = await fetch(url);
   if (!r.ok) throw new Error(`${url}: ${r.status}`);
   return (await r.json()) as T;
-}
-
-function hexToBytes(hex: string): Uint8Array {
-  const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(2 * i, 2 * i + 2), 16);
-  return out;
 }
 
 const shortNet = (s?: string) => (s ? s.replace(/^.*\//, "").replace(/^(.*:)?/, "") : "?");
@@ -310,99 +320,8 @@ function StatsTable({ cols }: { cols: { label: string; s: Summary[] }[] }) {
 
 // ── the board, with a turn drawn on it ───────────────────────────────────────
 
-/** The engine's cell names (`map::cell_name`: file a-g, row 0-6), which the
- *  logged turn labels use -- not `history.ts`'s 1-based ones. */
-const cellName = (i: number) => `${"abcdefg"[i % 7]}${Math.floor(i / 7)}`;
-const CELL_OF = new Map(Array.from({ length: 49 }, (_, i) => [cellName(i), i]));
-
-interface Marks {
-  moves: [number, number][];
-  attacks: [number, number][];
-  spawns: [number, string][];
-}
-
-/** The actions of a turn label (`Zc0→d1`, `d1✕e2`, `+Z`, `Z@b1`). */
-function marksOf(label?: string): Marks {
-  const m: Marks = { moves: [], attacks: [], spawns: [] };
-  for (const tok of (label ?? "").split(/\s+/)) {
-    let x = /^[A-Z]([a-g]\d)→([a-g]\d)$/.exec(tok);
-    if (x) {
-      const [a, b] = [CELL_OF.get(x[1]), CELL_OF.get(x[2])];
-      if (a != null && b != null) m.moves.push([a, b]);
-      continue;
-    }
-    x = /^([a-g]\d)✕([a-g]\d)$/.exec(tok);
-    if (x) {
-      const [a, b] = [CELL_OF.get(x[1]), CELL_OF.get(x[2])];
-      if (a != null && b != null) m.attacks.push([a, b]);
-      continue;
-    }
-    x = /^([A-Z])@([a-g]\d)$/.exec(tok);
-    if (x) {
-      const c = CELL_OF.get(x[2]);
-      if (c != null) m.spawns.push([c, x[1]]);
-    }
-  }
-  return m;
-}
-
-function Arrow({ from, to, color, dash }: { from: number; to: number; color: string; dash?: boolean }) {
-  const [x1, y1, x2, y2] = [px(from), py(from), px(to), py(to)];
-  const d = Math.hypot(x2 - x1, y2 - y1) || 1;
-  const k = (d - 9) / d;
-  return (
-    <line
-      x1={x1} y1={y1} x2={x1 + (x2 - x1) * k} y2={y1 + (y2 - y1) * k}
-      stroke={color} strokeWidth={3} strokeDasharray={dash ? "5 3" : undefined}
-      markerEnd={`url(#ex-head-${color.slice(1)})`} opacity={0.9}
-    />
-  );
-}
-
-function ExBoard({ pos, label, coords, title }: { pos: string; label?: string; coords: boolean; title?: string }) {
-  const d = decode(hexToBytes(pos));
-  const m = marksOf(label);
-  const heads = ["#f5f5f5", "#ff5a5a"];
-  return (
-    <div>
-      {title && <div style={{ fontSize: 12, color: "#555", marginBottom: 2 }}>{title}</div>}
-      <svg width={SVG_W} height={SVG_H} style={{ background: "#20242b", borderRadius: 8, flex: "0 0 auto" }}>
-        <defs>
-          {heads.map((c) => (
-            <marker key={c} id={`ex-head-${c.slice(1)}`} viewBox="0 0 10 10" refX="6" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse">
-              <path d="M 0 0 L 10 5 L 0 10 z" fill={c} />
-            </marker>
-          ))}
-        </defs>
-        {Array.from({ length: d.cells.length }, (_, i) => (
-          <g key={i} transform={`translate(${px(i)},${py(i)})`}>
-            <polygon points={HEX_POINTS} fill={IS_GRAVEYARD[i] ? "#4a4438" : "#2c313a"} stroke="#454b55" strokeWidth={1} />
-            {IS_GRAVEYARD[i] && <polygon points={HEX_POINTS} transform="scale(0.8)" fill="none" stroke="#c8b06a" strokeWidth={1.5} />}
-            {IS_GRAVEYARD[i] && d.cells[i] === 0 && (
-              <text textAnchor="middle" dy="0.35em" fontSize={15} fill="#9a8f74">†</text>
-            )}
-            {d.cells[i] !== 0 && <Piece cell={d.cells[i]} pstate={d.pstate[i]} grave={IS_GRAVEYARD[i]} />}
-            {coords && (
-              <text textAnchor="middle" y={-11} fontSize={8} fill="#8a909a">{cellName(i)}</text>
-            )}
-          </g>
-        ))}
-        {m.moves.map(([a, b], k) => <Arrow key={`m${k}`} from={a} to={b} color="#f5f5f5" />)}
-        {m.attacks.map(([a, b], k) => <Arrow key={`a${k}`} from={a} to={b} color="#ff5a5a" dash />)}
-        {m.spawns.map(([c, u], k) => (
-          <g key={`s${k}`} transform={`translate(${px(c)},${py(c)})`}>
-            <circle r={13} fill="none" stroke="#7CFC9A" strokeWidth={2.5} />
-            <text textAnchor="middle" y={22} fontSize={9} fill="#7CFC9A">+{u}</text>
-          </g>
-        ))}
-      </svg>
-      <div style={{ fontSize: 12, color: "#555", marginTop: 2 }}>
-        turn {d.turn} · {d.side === 0 ? "yellow" : "blue"} to move · ${d.money[0]} / ${d.money[1]}
-        {d.winner ? ` · ${["", "yellow wins", "blue wins", "draw"][d.winner]}` : ""}
-      </div>
-    </div>
-  );
-}
+/** The board with a turn drawn on it (shared with the lattice panel). */
+const ExBoard = TurnBoard;
 
 // ── one turn's details ───────────────────────────────────────────────────────
 
@@ -420,6 +339,7 @@ function CandTable({ cands, played, picked, onHover }: { cands: Cand[]; played?:
           <th style={{ ...th, textAlign: "right" }}>visits</th>
           <th style={{ ...th, textAlign: "right" }}>Q</th>
           <th style={{ ...th, textAlign: "right" }}>prior</th>
+          <th style={{ ...th, textAlign: "right" }} title={FOUND_TITLE}>found</th>
         </tr>
       </thead>
       <tbody>
@@ -440,6 +360,9 @@ function CandTable({ cands, played, picked, onHover }: { cands: Cand[]; played?:
             </td>
             <td style={num}>{fmt(c.q, 3)}</td>
             <td style={num}>{c.prior != null ? pct(c.prior) : "–"}</td>
+            <td style={num}>
+              <Found c={c} />
+            </td>
           </tr>
         ))}
       </tbody>
@@ -592,6 +515,7 @@ function ShadowCompare({ t, onHover }: { t: Turn; onHover: (l?: string) => void 
                   <th style={th}>turn</th>
                   <th style={{ ...th, textAlign: "right" }}>visits</th>
                   <th style={{ ...th, textAlign: "right" }}>Q</th>
+                  <th style={{ ...th, textAlign: "right" }} title={FOUND_TITLE}>found</th>
                 </tr>
               </thead>
               <tbody>
@@ -617,6 +541,9 @@ function ShadowCompare({ t, onHover }: { t: Turn; onHover: (l?: string) => void 
                       </td>
                       <td style={num}>{c.n} <span style={{ color: "#888" }}>({pct(c.n / Math.max(1, col.s.visits))})</span></td>
                       <td style={num}>{fmt(c.q, 3)}</td>
+                      <td style={num}>
+                        <Found c={c} />
+                      </td>
                     </tr>
                   );
                 })}

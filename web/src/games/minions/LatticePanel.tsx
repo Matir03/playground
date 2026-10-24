@@ -11,11 +11,10 @@
  * probabilities for the mover of the node shown.
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { create } from "@bufbuild/protobuf";
-import { GameId, GameStateSchema, Outcome, type GameState } from "../../gen/playground/game/game_pb";
-import { Position } from "./Recordings";
-import { SIDE_FILL } from "./Board";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type GameState } from "../../gen/playground/game/game_pb";
+import { SIDE_FILL, SVG_W } from "./Board";
+import { TurnBoard } from "./TurnBoard";
 
 // ── the API (lattice_ui.rs) ──────────────────────────────────────────────────
 
@@ -29,8 +28,23 @@ interface Summary {
   kill: string | null;
   root: number | null;
   chosen: number | null;
+  /** Tier-1 visits backed up (the slider's range). */
+  visits?: number;
+  /** The parameters it searched with. */
+  params?: Params;
   t1_nodes: number;
   lattice_nodes: number;
+  /** A saved deep search re-run (`/deep`): its position, and how its root compares with the saved tree. */
+  deep?: { i: number; check: { match?: boolean; root_turns?: number; saved_root_turns?: number; error?: string } } | null;
+}
+
+/** One saved deep search (`/deep/list`). */
+interface DeepRow {
+  i: number;
+  turn: number;
+  children: number | null;
+  pick_n: number | null;
+  root_q: number | null;
 }
 
 interface T1Child {
@@ -39,6 +53,14 @@ interface T1Child {
   n: number;
   q: number | null;
   prior: number | null;
+  /** The found-th turn found under its parent, during the parent's
+   *  found_visit-th visit. */
+  found?: number;
+  found_visit?: number;
+  /** Which of the parent's visits (1-based, completed ones) first and last
+   *  went through this turn -- within the first k visits when set. */
+  found_at?: number;
+  last_at?: number;
   sv: number | null;
   terminal: boolean;
   expanded: boolean;
@@ -88,6 +110,39 @@ interface LatNode {
   kids: LatKid[];
 }
 
+/** The tier-1 search's parameters (tier1.rs `T1Params`). */
+interface Params {
+  c_puct: number;
+  pw_c: number;
+  pw_alpha: number;
+  c2: number;
+  retries: number;
+  widen_budget: number;
+  value_prior_tau: number;
+  energy_prior: boolean;
+  energy_temp: number;
+  quick: boolean;
+  random_order: boolean;
+}
+
+/** The panel's editors, one per parameter: label, hint and input step. */
+const PARAM_FIELDS: { k: keyof Params; label: string; title: string; step?: number }[] = [
+  { k: "pw_c", label: "widen c", title: "tier-1 progressive widening: a node may have ceil(c * N^alpha) turns after N visits (the cycle: 16)", step: 1 },
+  { k: "pw_alpha", label: "widen α", title: "tier-1 widening exponent (the cycle: 0.5)", step: 0.05 },
+  { k: "c_puct", label: "c_puct", title: "tier-1 PUCT exploration constant", step: 0.1 },
+  { k: "c2", label: "tier-2 c", title: "tier-2 PUCT exploration constant (inside each turn's lattice)", step: 0.1 },
+  { k: "value_prior_tau", label: "value prior τ", title: "tier-1 priors = softmax(each turn's static value / tau); 0 = the lattice paths' priors (the cycle: 100, i.e. nearly uniform)", step: 10 },
+  { k: "retries", label: "retries", title: "tier-2 descents in a row ending on known turns before a node stops widening", step: 1 },
+  { k: "widen_budget", label: "widen budget", title: "expansions one widening may request before it is abandoned", step: 100 },
+  { k: "energy_temp", label: "energy temp", title: "temperature of the energy prior (only with 'energy prior')", step: 0.1 },
+  { k: "energy_prior", label: "energy prior", title: "tier-1 priors from the net's energies (overridden by a value prior τ > 0)" },
+  { k: "quick", label: "quick tier 2", title: "quick tier-2 descents (Lattice::quick)" },
+  { k: "random_order", label: "random order", title: "tier-2 lattices over a random variable order (an ablation)" },
+];
+
+const paramQuery = (p: Params | null) =>
+  p ? PARAM_FIELDS.map(({ k }) => `&${k}=${typeof p[k] === "boolean" ? (p[k] ? 1 : 0) : p[k]}`).join("") : "";
+
 async function api<T>(path: string): Promise<T> {
   const r = await fetch(`/latapi${path}`);
   const j = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
@@ -95,16 +150,7 @@ async function api<T>(path: string): Promise<T> {
   return j as T;
 }
 
-function hexToBytes(s: string): Uint8Array {
-  const out = new Uint8Array(s.length / 2);
-  for (let i = 0; i < out.length; i++) out[i] = parseInt(s.slice(2 * i, 2 * i + 2), 16);
-  return out;
-}
-
 const toHex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
-
-const boardState = (hex: string): GameState =>
-  create(GameStateSchema, { gameId: GameId.MINIONS, payload: hexToBytes(hex), outcome: Outcome.IN_PROGRESS });
 
 // ── bits ─────────────────────────────────────────────────────────────────────
 
@@ -123,6 +169,26 @@ function Val({ v, title }: { v: number | null | undefined; title?: string }) {
       {val(v)}
     </span>
   );
+}
+
+const FOUND_TITLE =
+  "#k @v: the k-th turn this node's tier-1 search found (in order of discovery), during its v-th visit (1-based; the node's creation is its first; completed visits, so in-flight ones are not counted)";
+const LATEST_TITLE = "the latest of this node's visits that went through this turn (1-based, as for found; within the first k visits when the slider is set)";
+
+type Disc = { found?: number; found_visit?: number; found_at?: number; last_at?: number };
+
+function Found({ c }: { c: Disc }) {
+  return c.found != null ? (
+    <span style={{ fontSize: 12 }}>
+      #{c.found} <span style={{ color: "#888" }}>@{c.found_at ?? c.found_visit}</span>
+    </span>
+  ) : (
+    <>–</>
+  );
+}
+
+function Latest({ c }: { c: Disc }) {
+  return <span style={{ fontSize: 12, fontVariantNumeric: "tabular-nums" }}>{c.last_at ?? "–"}</span>;
 }
 
 /** Visits and prior as shares of their group (each summing to 1), on one
@@ -152,11 +218,11 @@ const th: React.CSSProperties = { textAlign: "left", fontWeight: 600, fontSize: 
 const td: React.CSSProperties = { padding: "2px 6px", fontSize: 13, whiteSpace: "nowrap" };
 const crumb: React.CSSProperties = { background: "none", border: "none", padding: 0, color: "#2a5db0", cursor: "pointer", font: "inherit" };
 
-function Crumbs({ items, onPick }: { items: string[]; onPick: (i: number) => void }) {
+function Crumbs({ items, onPick, onHover }: { items: string[]; onPick: (i: number) => void; onHover?: (i: number | null) => void }) {
   return (
     <div style={{ fontSize: 13, margin: "0 0 6px", lineHeight: 1.6 }}>
       {items.map((s, i) => (
-        <span key={i}>
+        <span key={i} onMouseEnter={() => onHover?.(i)} onMouseLeave={() => onHover?.(null)}>
           {i > 0 && <span style={{ color: "#999" }}> › </span>}
           {i === items.length - 1 ? <strong>{s}</strong> : <button style={crumb} onClick={() => onPick(i)}>{s}</button>}
         </span>
@@ -178,7 +244,7 @@ interface Live {
   q: number | null;
   turns: number;
   t1_nodes: number;
-  children: { t: number; label: string; n: number; q: number | null; prior: number | null }[];
+  children: ({ t: number; label: string; n: number; q: number | null; prior: number | null } & Disc)[];
   /** Newest first: each visit's turns from the root, and its value for the
    *  root's mover. */
   recent: { path: string[]; value: number }[];
@@ -227,6 +293,8 @@ function LiveSearch() {
               <th style={th}>turn</th>
               <th style={th}>visits</th>
               <th style={th} title="search value, 0 = loss .. 1 = win for the side to move">Q</th>
+              <th style={th} title={FOUND_TITLE}>found</th>
+              <th style={th} title={LATEST_TITLE}>latest</th>
             </tr>
           </thead>
           <tbody>
@@ -238,6 +306,12 @@ function LiveSearch() {
                 </td>
                 <td style={td}>
                   <Val v={c.q} />
+                </td>
+                <td style={td}>
+                  <Found c={c} />
+                </td>
+                <td style={td}>
+                  <Latest c={c} />
                 </td>
               </tr>
             )); })()}
@@ -276,9 +350,14 @@ export function LatticePanel({ state, auto = false }: { state: GameState | null;
   const [secs, setSecs] = useState(10);
   const [inflight, setInflight] = useState(32);
   const [cfgLoaded, setCfgLoaded] = useState(false);
-  // The seat's budget (also the net's moves): read once, then pushed on edit.
+  /** The seat's search parameters, and the command line's (for reset). */
+  const [params, setParams] = useState<Params | null>(null);
+  const [defaults, setDefaults] = useState<Params | null>(null);
+  const [showParams, setShowParams] = useState(false);
+  // The seat's budget and parameters (also the net's moves): read once, then
+  // pushed on edit.
   useEffect(() => {
-    api<{ n1: number; secs: number; inflight: number }>("/config")
+    api<{ n1: number; secs: number; inflight: number; params?: Params; defaults?: Params }>("/config")
       .then((c) => {
         setN1(c.n1);
         setInflight(c.inflight);
@@ -286,6 +365,8 @@ export function LatticePanel({ state, auto = false }: { state: GameState | null;
           setSecs(c.secs);
           setMode("time");
         }
+        setParams(c.params ?? null);
+        setDefaults(c.defaults ?? null);
         setCfgLoaded(true);
       })
       .catch(() => {});
@@ -293,21 +374,25 @@ export function LatticePanel({ state, auto = false }: { state: GameState | null;
   useEffect(() => {
     if (!cfgLoaded) return;
     const h = setTimeout(() => {
-      void api(`/config?n1=${n1}&secs=${mode === "time" ? secs : 0}&inflight=${inflight}`).catch(() => {});
+      void api(`/config?n1=${n1}&secs=${mode === "time" ? secs : 0}&inflight=${inflight}${paramQuery(params)}`).catch(() => {});
     }, 300);
     return () => clearTimeout(h);
-  }, [cfgLoaded, n1, secs, mode, inflight]);
+  }, [cfgLoaded, n1, secs, mode, inflight, params]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [summary, setSummary] = useState<Summary | null>(null);
   /** Tier-1 nodes from the root to the one shown, with the turn labels that
    *  led to each. */
-  const [t1Path, setT1Path] = useState<{ t: number; label: string }[]>([]);
+  const [t1Path, setT1Path] = useState<{ t: number; label: string; full?: string; from?: string }[]>([]);
+  /** Show the tier-1 tree as it stood after its first k visits (null: all). */
+  const [k, setK] = useState<number | null>(null);
   const [t1, setT1] = useState<T1Node | null>(null);
   /** Lattice nodes (of the shown tier-1 node's turn) from its root. */
   const [latPath, setLatPath] = useState<{ node: number; label: string }[]>([]);
   const [lat, setLat] = useState<LatNode | null>(null);
-  const [preview, setPreview] = useState<{ board: string; caption: string } | null>(null);
+  /** A board to show instead of the node's: `label` drawn on it, `hl` (the
+   *  hovered turn or commitment) on top. */
+  const [preview, setPreview] = useState<{ board: string; label?: string[]; hl?: string; caption: string } | null>(null);
   const [seen, setSeen] = useState(0);
 
   const open = useCallback(async (id: number) => {
@@ -316,6 +401,7 @@ export function LatticePanel({ state, auto = false }: { state: GameState | null;
       const s = await api<Summary>(`/search?id=${id}`);
       setSummary(s);
       setT1Path(s.root == null ? [] : [{ t: 0, label: `turn ${s.turn}` }]);
+      setK(null);
       setPreview(null);
     } catch (e) {
       setError(String(e));
@@ -345,24 +431,68 @@ export function LatticePanel({ state, auto = false }: { state: GameState | null;
     };
   }, [follow, seen, open]);
 
-  const analyse = useCallback(async () => {
-    if (!state) return;
+  /** Following the net's moves (not in analysis), a search of the position
+   *  pauses following until the game moves on. */
+  const [analysedAt, setAnalysedAt] = useState<string | null>(null);
+
+  /** The saved deep searches (none when the server has no deep run). */
+  const [deepRows, setDeepRows] = useState<DeepRow[] | null>(null);
+  const [deepI, setDeepI] = useState<number | null>(null);
+  useEffect(() => {
+    api<{ positions: DeepRow[] }>("/deep/list")
+      .then((d) => {
+        setDeepRows(d.positions);
+        if (d.positions.length) setDeepI(d.positions[0].i);
+      })
+      .catch(() => setDeepRows(null));
+  }, []);
+  const openDeep = useCallback(async () => {
+    if (deepI == null) return;
     setBusy(true);
     setError(null);
     setFollow(false);
     try {
-      const s = await api<Summary>(
-        `/analyze?n1=${n1}&secs=${mode === "time" ? secs : 0}&inflight=${inflight}&state=${toHex(state.payload)}`,
-      );
+      const s = await api<Summary>(`/deep?i=${deepI}`);
       setSummary(s);
-      setT1Path(s.root == null ? [] : [{ t: 0, label: `turn ${s.turn}` }]);
+      setT1Path(s.root == null ? [] : [{ t: 0, label: `deep #${deepI}, turn ${s.turn}` }]);
+      setK(null);
       setPreview(null);
     } catch (e) {
       setError(String(e));
     } finally {
       setBusy(false);
     }
-  }, [state, n1, secs, mode, inflight]);
+  }, [deepI]);
+
+  const analyse = useCallback(async () => {
+    if (!state) return;
+    setBusy(true);
+    setError(null);
+    setFollow(false);
+    if (!auto) setAnalysedAt(toHex(state.payload));
+    try {
+      const s = await api<Summary>(
+        `/analyze?n1=${n1}&secs=${mode === "time" ? secs : 0}&inflight=${inflight}${paramQuery(params)}&state=${toHex(state.payload)}`,
+      );
+      setSummary(s);
+      setT1Path(s.root == null ? [] : [{ t: 0, label: `turn ${s.turn}` }]);
+      setK(null);
+      setPreview(null);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }, [state, n1, secs, mode, inflight, params, auto]);
+
+  // A move played since that search: follow the net's moves again.
+  useEffect(() => {
+    if (auto || follow || !state || analysedAt == null) return;
+    if (toHex(state.payload) !== analysedAt) {
+      setAnalysedAt(null);
+      setFollow(true);
+    }
+  }, [auto, follow, state, analysedAt]);
 
   // Analysis: search each position put on the board (once per position).
   const [autoDone, setAutoDone] = useState<string | null>(null);
@@ -376,23 +506,29 @@ export function LatticePanel({ state, auto = false }: { state: GameState | null;
 
   // The tier-1 node shown, and its lattice from the root.
   const t1Id = t1Path.length ? t1Path[t1Path.length - 1].t : null;
+  /** The node whose lattice path is shown: moving the slider keeps it. */
+  const latOf = useRef<string | null>(null);
   useEffect(() => {
     if (!summary || t1Id == null) {
       setT1(null);
       return;
     }
     let live = true;
-    api<T1Node>(`/t1?id=${summary.id}&t=${t1Id}`)
+    api<T1Node>(`/t1?id=${summary.id}&t=${t1Id}${k != null ? `&k=${k}` : ""}`)
       .then((n) => {
         if (!live) return;
         setT1(n);
-        setLatPath(n.lattice ? [{ node: 0, label: "no commitments" }] : []);
+        const key = `${summary.id}/${t1Id}`;
+        if (latOf.current !== key) {
+          latOf.current = key;
+          setLatPath(n.lattice ? [{ node: 0, label: "no commitments" }] : []);
+        }
       })
       .catch((e) => live && setError(String(e)));
     return () => {
       live = false;
     };
-  }, [summary, t1Id]);
+  }, [summary, t1Id, k]);
 
   const latId = latPath.length ? latPath[latPath.length - 1].node : null;
   useEffect(() => {
@@ -455,7 +591,16 @@ export function LatticePanel({ state, auto = false }: { state: GameState | null;
   const forced = groups.filter((g) => g.ks.filter((k) => !k.dead).length <= 1);
   const open_ = groups.filter((g) => g.ks.filter((k) => !k.dead).length > 1);
 
-  const shown = preview ?? (lat ? { board: lat.board, caption: latPath.length > 1 ? `turn so far: ${latPath.slice(1).map((p) => p.label).join(", ")}` : "turn start" } : t1 ? { board: t1.board, caption: "turn start" } : summary ? { board: summary.board, caption: "searched position" } : null);
+  // The board: the shown node's turn start with the lattice commitments made
+  // so far drawn on it (not played out), or a hovered turn or commitment.
+  const commits = useMemo(() => latPath.slice(1).map((p) => p.label), [latPath]);
+  const shown =
+    preview ??
+    (t1
+      ? { board: t1.board, label: commits, hl: undefined, caption: commits.length ? `turn so far: ${commits.join(", ")}` : "turn start" }
+      : summary
+        ? { board: summary.board, label: undefined, hl: undefined, caption: "searched position" }
+        : null);
 
   return (
     <section style={{ marginTop: "1rem", border: "1px solid #d8dbe0", borderRadius: 10, padding: "0.75rem 1rem", background: "#fafbfc" }}>
@@ -491,14 +636,87 @@ export function LatticePanel({ state, auto = false }: { state: GameState | null;
         <button onClick={() => void analyse()} disabled={busy || !state}>
           {busy ? "searching…" : "search this position"}
         </button>
+        {params && (
+          <button style={{ fontSize: 12 }} onClick={() => setShowParams(!showParams)} title="the tier-1 / tier-2 search parameters (the net's moves use them too)">
+            search params {showParams ? "▴" : "▾"}
+          </button>
+        )}
         {summary && (
           <span style={{ fontSize: 12, color: "#666" }}>
             search #{summary.id}: turn {summary.turn},{" "}
             <span style={{ color: SIDE_FILL[summary.side], fontWeight: 600 }}>{summary.side === 0 ? "yellow" : "blue"}</span> to move, n1 {summary.n1},{" "}
             {(summary.ms / 1000).toFixed(1)} s, {summary.t1_nodes} turns searched, {summary.lattice_nodes.toLocaleString()} lattice nodes
+            {summary.params && <>, widening {summary.params.pw_c}·N^{summary.params.pw_alpha}</>}
+            {summary.deep && (
+              <>
+                {" "}· deep position {summary.deep.i}:{" "}
+                {summary.deep.check.error ? (
+                  <span title={summary.deep.check.error}>no saved tree to compare</span>
+                ) : summary.deep.check.match ? (
+                  <span style={{ color: "#2a7a2a" }}>identical to the saved tree</span>
+                ) : (
+                  <span title="the saved run evaluated rows in other batch shapes (6 searches shared the GPU); fp16 differences change a search with 256 visits in flight">
+                    a fresh run, not the saved tree ({summary.deep.check.root_turns} root turns vs {summary.deep.check.saved_root_turns} saved)
+                  </span>
+                )}
+              </>
+            )}
           </span>
         )}
       </div>
+      {deepRows && deepRows.length > 0 && (
+        <div style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12, marginBottom: 8, color: "#444" }}>
+          deep trees (32k visits):
+          <select value={deepI ?? ""} onChange={(e) => setDeepI(Number(e.target.value))} style={{ fontSize: 12 }}>
+            {deepRows.map((r) => (
+              <option key={r.i} value={r.i}>
+                #{r.i} · turn {r.turn}
+                {r.children != null ? ` · ${r.children} root turns` : ""}
+                {r.root_q != null ? ` · value ${r.root_q.toFixed(3)}` : ""}
+              </option>
+            ))}
+          </select>
+          <button onClick={() => void openDeep()} disabled={busy || deepI == null} title="re-run this position's 32k-visit search with the saved run's net, settings and salt (about a minute; only the latest one is kept)">
+            {busy ? "searching…" : "open deep tree"}
+          </button>
+        </div>
+      )}
+      {showParams && params && (
+        <div style={{ display: "flex", gap: "0.4rem 1rem", flexWrap: "wrap", alignItems: "center", fontSize: 12, margin: "0 0 8px", padding: "6px 8px", background: "#f1f3f6", borderRadius: 6 }}>
+          {PARAM_FIELDS.map(({ k, label, title, step }) => {
+            const v = params[k];
+            const changed = defaults != null && defaults[k] !== v;
+            return (
+              <label key={k} title={title} style={{ whiteSpace: "nowrap", fontWeight: changed ? 600 : 400 }}>
+                {label}{" "}
+                {typeof v === "boolean" ? (
+                  <input type="checkbox" checked={v} onChange={(e) => setParams({ ...params, [k]: e.target.checked })} />
+                ) : (
+                  <input
+                    type="number"
+                    value={v}
+                    step={step}
+                    min={0}
+                    onChange={(e) => {
+                      const x = Number(e.target.value);
+                      if (Number.isFinite(x)) setParams({ ...params, [k]: x });
+                    }}
+                    style={{ width: 64 }}
+                  />
+                )}
+              </label>
+            );
+          })}
+          {defaults && (
+            <button style={{ fontSize: 11 }} onClick={() => setParams(defaults)} title="the server's command-line settings (the cycle's gate settings by default)">
+              reset
+            </button>
+          )}
+          <span style={{ color: "#777" }}>
+            widening: ceil({params.pw_c}·N^{params.pw_alpha}) turns after N visits, e.g. {Math.ceil(params.pw_c * Math.pow(n1, params.pw_alpha))} at {n1}
+          </span>
+        </div>
+      )}
       <LiveSearch />
       {error && <div style={{ color: "#b03030", fontSize: 13, marginBottom: 6 }}>{error}</div>}
       {!summary && !error && (
@@ -513,11 +731,42 @@ export function LatticePanel({ state, auto = false }: { state: GameState | null;
       )}
 
       {summary && t1 && (
-        <div style={{ display: "grid", gridTemplateColumns: "minmax(320px, 1.1fr) auto minmax(360px, 1.2fr)", gap: "1rem", alignItems: "start" }}>
+        <div style={{ display: "grid", gridTemplateColumns: `minmax(320px, 1.1fr) ${Math.ceil(SVG_W)}px minmax(360px, 1.2fr)`, gap: "1rem", alignItems: "start" }}>
           {/* Tier 1 */}
           <div style={{ minWidth: 0 }}>
             <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 4 }}>Tier 1 — complete turns</div>
-            <Crumbs items={t1Path.map((p) => p.label)} onPick={(i) => setT1Path(t1Path.slice(0, i + 1))} />
+            <Crumbs
+              items={t1Path.map((p) => p.label)}
+              onPick={(i) => setT1Path(t1Path.slice(0, i + 1))}
+              onHover={(i) => {
+                const p = i == null ? null : t1Path[i];
+                setPreview(p?.from && p.full ? { board: p.from, hl: p.full, caption: `${p.full} (on the position it was played from)` } : null);
+              }}
+            />
+            {summary.visits != null && summary.visits > 1 && (
+              <div style={{ fontSize: 12, color: "#555", marginBottom: 4, display: "flex", alignItems: "center", gap: 6 }} title="show the tree as it stood after the search's first k visits">
+                first
+                <input
+                  type="range"
+                  min={1}
+                  max={summary.visits}
+                  value={k ?? summary.visits}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    setK(v >= summary.visits! ? null : v);
+                  }}
+                  style={{ width: 200 }}
+                />
+                <span style={{ fontVariantNumeric: "tabular-nums", minWidth: 80 }}>
+                  {k ?? summary.visits} / {summary.visits} visits
+                </span>
+                {k != null && (
+                  <button style={{ fontSize: 11 }} onClick={() => setK(null)}>
+                    all
+                  </button>
+                )}
+              </div>
+            )}
             <div style={{ fontSize: 12, color: "#555", marginBottom: 4 }}>
               {t1.n} visits, value <Val v={t1.q} /> for the mover
               {t1.lattice && <> · lattice {t1.lattice.nodes.toLocaleString()} nodes, {t1.lattice.sinks} turns found</>}
@@ -530,6 +779,8 @@ export function LatticePanel({ state, auto = false }: { state: GameState | null;
                     <th style={th} title="visit share (blue) over prior (gold)">visits</th>
                     <th style={th} title="search value: the mean of every value backed up through this turn, 0 = loss .. 1 = win for the side choosing it">Q</th>
                     <th style={th} title="the net's own value of the position after this turn (no search), 0 = loss .. 1 = win for the side choosing it">net</th>
+                    <th style={th} title={FOUND_TITLE}>found</th>
+                    <th style={th} title={LATEST_TITLE}>latest</th>
                     <th style={th}></th>
                   </tr>
                 </thead>
@@ -539,7 +790,7 @@ export function LatticePanel({ state, auto = false }: { state: GameState | null;
                     return (
                       <tr
                         key={c.t}
-                        onMouseEnter={() => setPreview({ board: c.board, caption: `after: ${c.label}` })}
+                        onMouseEnter={() => setPreview({ board: t1.board, hl: c.label, caption: c.label })}
                         onMouseLeave={() => setPreview(null)}
                         style={{ background: chosen ? "#fff4d6" : undefined }}
                       >
@@ -553,9 +804,18 @@ export function LatticePanel({ state, auto = false }: { state: GameState | null;
                         </td>
                         <td style={td}><Val v={c.q} /></td>
                         <td style={td}><Val v={c.sv} /></td>
+                        <td style={td}><Found c={c} /></td>
+                        <td style={td}><Latest c={c} /></td>
                         <td style={td}>
                           {c.expanded && (
-                            <button style={{ fontSize: 11 }} onClick={() => setT1Path([...t1Path, { t: c.t, label: c.label.length > 40 ? c.label.slice(0, 40) + "…" : c.label }])} title="the opponent's replies and this position's lattice">
+                            <button
+                              style={{ fontSize: 11 }}
+                              onClick={() => {
+                                setPreview(null);
+                                setT1Path([...t1Path, { t: c.t, label: c.label.length > 40 ? c.label.slice(0, 40) + "…" : c.label, full: c.label, from: t1.board }]);
+                              }}
+                              title="the opponent's replies and this position's lattice"
+                            >
                               open
                             </button>
                           )}
@@ -570,8 +830,27 @@ export function LatticePanel({ state, auto = false }: { state: GameState | null;
 
           {/* The board */}
           <div style={{ textAlign: "center" }}>
-            {shown && <Position state={boardState(shown.board)} />}
-            <div style={{ fontSize: 12, color: "#555", maxWidth: 330, margin: "4px auto 0" }}>{shown?.caption}</div>
+            {shown && <TurnBoard pos={shown.board} label={shown.label} hl={shown.hl} />}
+            {/* Fixed size: a hovered turn's caption must not resize the
+                columns (that re-wraps the tables under the pointer, which
+                leaves the row and flips the board back and forth). */}
+            <div
+              style={{
+                fontSize: 12,
+                color: "#555",
+                width: Math.ceil(SVG_W),
+                height: "4.2em",
+                lineHeight: "1.4em",
+                margin: "4px auto 0",
+                overflow: "hidden",
+                display: "-webkit-box",
+                WebkitLineClamp: 3,
+                WebkitBoxOrient: "vertical",
+              }}
+              title={shown?.caption}
+            >
+              {shown?.caption}
+            </div>
           </div>
 
           {/* Tier 2 */}
@@ -637,9 +916,14 @@ export function LatticePanel({ state, auto = false }: { state: GameState | null;
                           {g.ks.map((k) => (
                             <tr
                               key={k.k}
+                              onMouseEnter={() => setPreview({ board: t1.board, label: commits, hl: k.label, caption: [...commits, k.label].join(", ") })}
+                              onMouseLeave={() => setPreview(null)}
                               style={{ opacity: k.dead ? 0.45 : 1, cursor: k.child != null && !k.dead ? "pointer" : "default" }}
                               onClick={() => {
-                                if (k.child != null && !k.dead) setLatPath([...latPath, { node: k.child, label: k.label }]);
+                                if (k.child != null && !k.dead) {
+                                  setPreview(null);
+                                  setLatPath([...latPath, { node: k.child, label: k.label }]);
+                                }
                               }}
                               title={k.child != null && !k.dead ? "open this commitment" : k.dead ? "refuted" : "never created"}
                             >
