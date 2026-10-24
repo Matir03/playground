@@ -54,6 +54,7 @@ half = "2"
 # Fast hashing for the exact search's transposition keys (SipHash was ~6% of
 # option building).
 foldhash = "0.2"
+zstd = "0.13"
 
 [features]
 # mimalloc by default since 2026-10-11: lattice self-play spent ~28% of its

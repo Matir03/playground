@@ -229,11 +229,17 @@ impl Key {
 
     /// Some variable decided in both, differently.
     pub fn conflicts(&self, o: &Key) -> bool {
-        let common = self.mask & o.mask;
-        (0..WORDS).any(|i| {
-            (self.packed[i] ^ o.packed[i]) & FIELD[((common >> (PER_WORD * i)) & 1023) as usize]
-                != 0
-        })
+        // Words past the last common variable have nothing to compare.
+        let mut common = self.mask & o.mask;
+        let mut i = 0;
+        while common != 0 {
+            if (self.packed[i] ^ o.packed[i]) & FIELD[(common & 1023) as usize] != 0 {
+                return true;
+            }
+            common >>= PER_WORD;
+            i += 1;
+        }
+        false
     }
 
     /// Every commitment of `o` is one of ours.
@@ -681,6 +687,10 @@ pub struct Lattice {
     /// at each base on their way and whether they diverged from it
     /// ([`SHADOW`]). Diagnostics only: the search is unchanged.
     pub shadow_quick: bool,
+    /// A non-terminal sink's value is its last commitment's kid value (the
+    /// tier-2 net's) instead of a tier-1 value call; it then has no trunk
+    /// image until its own lattice computes one (plain descents only).
+    pub sink_from_kid: bool,
     /// Incremental stats: every change to the direct-visit atoms goes to a
     /// log, and [`Lattice::stats`] brings a node's cached stats up to date
     /// from the log instead of scanning every touched node (the full scan
@@ -748,6 +758,8 @@ struct StatsCache {
 
 /// Incremental stats' full scans by cause: no cache yet, the log was
 /// cleared, the node's kids changed, the cache fell too far behind.
+/// Positions full stats scans visited (after the commitment index).
+pub static SCAN_VISITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static SCAN_WHY: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
@@ -967,6 +979,7 @@ impl Lattice {
             follow_sat_only: false,
             stats: LatticeStats::default(),
             random_order: false,
+            sink_from_kid: false,
             trunk: None,
             quick: false,
             shadow_quick: false,
@@ -1076,6 +1089,36 @@ impl Lattice {
         };
         k.packed[..self.pool_words].copy_from_slice(&r[1..]);
         k
+    }
+
+    /// The pool's keys that include `x`, compared in place.
+    fn pool_including(&self, x: &Key) -> Vec<Key> {
+        let st = 1 + self.pool_words;
+        // Every word of `x` past `pool_words` is empty (its variables are
+        // fates and moves).
+        debug_assert!(x.packed[self.pool_words..].iter().all(|&w| w == 0));
+        let mut out = Vec::new();
+        for (i, r) in self.pool.chunks_exact(st).enumerate() {
+            if x.mask & !r[0] != 0 {
+                continue;
+            }
+            let mut m = x.mask;
+            let mut ok = true;
+            for (w, &pw) in r[1..].iter().enumerate() {
+                if m == 0 {
+                    break;
+                }
+                if (pw ^ x.packed[w]) & FIELD[(m & 1023) as usize] != 0 {
+                    ok = false;
+                    break;
+                }
+                m >>= PER_WORD;
+            }
+            if ok {
+                out.push(self.pool_key(i));
+            }
+        }
+        out
     }
 
     fn pool_add(&mut self, k: Key) {
@@ -1211,10 +1254,7 @@ impl Lattice {
                     refuted.push((v as u8, g.get(v)));
                 }
             }
-            hits = (0..self.pool_len())
-                .map(|i| self.pool_key(i))
-                .filter(|w| w.includes(&xk))
-                .collect();
+            hits = self.pool_including(&xk);
         }
         let pool_wit = hits.first().map(|w| self.key_witness(w));
         let node = &mut self.nodes[n as usize];
@@ -1936,6 +1976,7 @@ impl Lattice {
         } else {
             self.touched.len()
         };
+        SCAN_VISITED.fetch_add(n_pos as u64, std::sync::atomic::Ordering::Relaxed);
         for q in 0..n_pos {
             let t = if indexed { pos[q] as usize } else { q };
             let (x, tk) = (self.touched[t], &self.tkeys[t]);
@@ -2236,6 +2277,14 @@ impl Lattice {
                     }
                 }
                 Kind::Sink => {
+                    if node.value.is_none() && self.sink_from_kid && !node.busy {
+                        if let Some(&(p, k)) = cur.path.last() {
+                            let v = self.nodes[p as usize].kids[k as usize].v;
+                            self.nodes[n as usize].value = Some(v);
+                            continue;
+                        }
+                    }
+                    let node = &self.nodes[n as usize];
                     let Some(v) = node.value else {
                         if node.busy {
                             return Ok(Need::Wait);
@@ -4495,6 +4544,8 @@ pub(crate) mod tests {
             }
         }
         let (s0, t0) = (SCANS.load(Relaxed), PROF[4].load(Relaxed));
+        let v0 = SCAN_VISITED.load(Relaxed);
+        let p0: Vec<u64> = PROF.iter().map(|x| x.load(Relaxed)).collect();
         let mut dig = std::collections::hash_map::DefaultHasher::new();
         let (mut recs, mut exps) = (0, 0u64);
         let t = std::time::Instant::now();
@@ -4532,6 +4583,18 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>(),
             touched as f64 / scans.max(1) as f64,
             dig.finish()
+        );
+        let pr: Vec<f64> = PROF
+            .iter()
+            .zip(&p0)
+            .map(|(x, b)| (x.load(Relaxed) - b) as f64 / 1e9)
+            .collect();
+        eprintln!(
+            "  prepare {:.2}s stats {:.2}s child {:.2}s of {el:.2}s; {:.0} positions visited per full scan",
+            pr[0],
+            pr[1],
+            pr[2],
+            (SCAN_VISITED.load(Relaxed) - v0) as f64 / scans.max(1) as f64
         );
     }
 

@@ -818,12 +818,40 @@ pub fn realize_attack(state: &MinionsState, spec: &TurnSpec) -> Realized {
     realize_canonical_to(state, spec, true)
 }
 
+/// [`realize_attack`] without the action list (`actions` is empty): for
+/// checks that only read the outcome. No allocation.
+pub fn realize_attack_quiet(state: &MinionsState, spec: &TurnSpec) -> Realized {
+    debug_assert_eq!(state.side, 0);
+    thread_local! {
+        static BUF: std::cell::RefCell<Vec<MinionsMove>> = std::cell::RefCell::new(Vec::with_capacity(64));
+    }
+    BUF.with(|b| {
+        let mut b = b.borrow_mut();
+        b.clear();
+        let (next, spec, fidelity) = realize_canonical_into(state, spec, true, &mut b);
+        Realized { actions: Vec::new(), next, spec, fidelity }
+    })
+}
+
 #[inline]
 fn realize_canonical_to(state: &MinionsState, spec: &TurnSpec, stop_at_spawn: bool) -> Realized {
+    let mut actions = Vec::with_capacity(32);
+    let (next, spec, fidelity) = realize_canonical_into(state, spec, stop_at_spawn, &mut actions);
+    Realized { actions, next, spec, fidelity }
+}
+
+/// The realizer, appending the actions to `actions`: the end state, what
+/// happened, and the fidelity.
+#[inline]
+fn realize_canonical_into(
+    state: &MinionsState,
+    spec: &TurnSpec,
+    stop_at_spawn: bool,
+    actions: &mut Vec<MinionsMove>,
+) -> (MinionsState, TurnSpec, Fidelity) {
     debug_assert_eq!(state.side, 0);
     let me = state.side;
     let mut s = state.clone();
-    let mut actions = Vec::new();
     let mut out = TurnSpec::empty();
     let mut fid = Fidelity::default();
 
@@ -891,7 +919,7 @@ fn realize_canonical_to(state: &MinionsState, spec: &TurnSpec, stop_at_spawn: bo
         }
 
         // ── A: every declared kill/unsummon that can now be completed.
-        progress |= attack_pass(&mut s, spec, &mut out, &mut actions, &mut fid, &want, me);
+        progress |= attack_pass(&mut s, spec, &mut out, actions, &mut fid, &want, me);
 
         // ── C: when nothing else moves, the declared cycles (each unit's
         // destination the origin of the next, still standing there).
@@ -954,7 +982,7 @@ fn realize_canonical_to(state: &MinionsState, spec: &TurnSpec, stop_at_spawn: bo
         s = Minions::apply(&s, &MinionsMove::EndPhase);
     }
 
-    Realized { actions, next: s, spec: out, fidelity: fid }
+    (s, out, fid)
 }
 
 /// The cyclic moves among the pending declared moves `want` (by origin;
@@ -966,20 +994,25 @@ pub(crate) fn declared_cycles(s: &MinionsState, want: &[u8; NUM_CELLS], me: u8) 
         if want[o as usize] == NO_CELL || has(done, o) {
             continue;
         }
-        let mut cyc = vec![o];
+        // On the stack: this runs for every pending move.
+        let mut buf = [0u8; crate::game::MAX_CYCLE + 1];
+        buf[0] = o;
+        let mut len = 1;
         let mut x = want[o as usize];
-        while x != o && cyc.len() <= crate::game::MAX_CYCLE {
-            if want[x as usize] == NO_CELL || has(done, x) || cyc.contains(&x) {
+        while x != o && len <= crate::game::MAX_CYCLE {
+            if want[x as usize] == NO_CELL || has(done, x) || buf[..len].contains(&x) {
                 break;
             }
-            cyc.push(x);
+            buf[len] = x;
+            len += 1;
             x = want[x as usize];
         }
-        if x == o && cyc.len() >= 2 && s.side == me && s.cycle_ok(&cyc) {
-            for &c in &cyc {
+        let cyc = &buf[..len];
+        if x == o && cyc.len() >= 2 && s.side == me && s.cycle_ok(cyc) {
+            for &c in cyc {
                 done |= bit(c);
             }
-            out.push(MinionsMove::cycle(&cyc));
+            out.push(MinionsMove::cycle(cyc));
         }
     }
     out

@@ -194,6 +194,7 @@ pub struct OrtLatticeEval {
     /// lattice.json `lview`: the net reads [`crate::lview`] features and has
     /// `lview::NET_SLOTS` output slots per cell.
     lview: bool,
+    cache: Option<Arc<T2Cache>>,
 }
 
 impl Drop for OrtLatticeEval {
@@ -304,6 +305,9 @@ fn run_batch(
             }
         }
         let nh = (h.len() / hw) as i64;
+        if gather {
+            dump_t2(nh as usize, c, &h, &hidx, &b.nidx, &b.nscal, &kid);
+        }
         RUN_PROF[6].fetch_add(t_prep.elapsed().as_nanos() as u64, Relaxed);
         let t_run = std::time::Instant::now();
         let graphed = match g.as_mut() {
@@ -365,6 +369,41 @@ fn run_batch(
     }
     RUN_PROF[1].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
     Ok(out)
+}
+
+static DUMPED: AtomicU64 = AtomicU64::new(0);
+
+/// `LATTICE_DUMP_T2=dir`: every `LATTICE_DUMP_EVERY`th (default 50) tier-2
+/// call's inputs, up to `LATTICE_DUMP_MAX` (default 300) calls, as
+/// `dir/call<i>.bin`: u64 [U, C, rows, kids], then hs (f16), hidx (i32),
+/// nidx (i32), nscal (f32) and kid (i32), little-endian. For checking a
+/// net's numerics (an INT8 engine against fp16) on real calls.
+fn dump_t2(u: usize, c: usize, hs: &[f16], hidx: &[i32], nidx: &[i32], nscal: &[f32], kid: &[i32]) {
+    let Ok(dir) = std::env::var("LATTICE_DUMP_T2") else {
+        return;
+    };
+    let env = |k: &str, d: u64| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let i = DUMPED.fetch_add(1, Relaxed);
+    let every = env("LATTICE_DUMP_EVERY", 50).max(1);
+    if i % every != 0 || i / every >= env("LATTICE_DUMP_MAX", 300) {
+        return;
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    for x in [u, c, hidx.len(), kid.len()] {
+        buf.extend_from_slice(&(x as u64).to_le_bytes());
+    }
+    buf.extend(hs.iter().flat_map(|x| x.to_bits().to_le_bytes()));
+    buf.extend(hidx.iter().flat_map(|x| x.to_le_bytes()));
+    buf.extend(nidx.iter().flat_map(|x| x.to_le_bytes()));
+    buf.extend(nscal.iter().flat_map(|x| x.to_le_bytes()));
+    buf.extend(kid.iter().flat_map(|x| x.to_le_bytes()));
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(Path::new(&dir).join(format!("call{}.bin", i / every)), buf);
 }
 
 /// The CUDA runtime entry points the graph path needs, from the `libcudart`
@@ -522,6 +561,194 @@ fn cg_kids_per_row() -> usize {
 
 pub fn cuda_graph_on() -> bool {
     std::env::var("LATTICE_CUDA_GRAPH").is_ok_and(|v| v == "1")
+}
+
+/// Tier-2 expansions by what the net reads: the turn start's features (its
+/// trunk image), the node's features and the children's output slots. The
+/// tier-2 phase searches each turn start more than once, each time in a
+/// fresh lattice, so the same nodes come up again; a hit skips the net and
+/// returns the same outputs. Two generations per shard, each an arena of
+/// floats reused in place (no allocation per entry): lookups read both; when
+/// the new one fills, it replaces the old. With priors from the values
+/// (`value_prior_tau` > 0) only the values are kept. `LATTICE_T2_CACHE_MB`
+/// (lattice-gen `--t2-cache-mb`; 0 or unset: off).
+struct T2Cache {
+    shards: Vec<Mutex<CacheShard>>,
+    /// Floats per shard per generation.
+    cap: usize,
+}
+
+#[derive(Default)]
+struct CacheShard {
+    new: CacheGen,
+    old: CacheGen,
+}
+
+/// Entries at (offset, kids) in `arena`: value, energy, the kids' values,
+/// then their logits unless derived from the values.
+#[derive(Default)]
+struct CacheGen {
+    map: HashMap<u128, (u32, u32)>,
+    arena: Vec<f32>,
+}
+
+/// Whether the cache is in use: lattice-gen turns it on for the tier-2
+/// phase only (self-play's lattices never expand a node twice).
+pub static T2_CACHE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Cache lookups, hits, inserts, generation turnovers (every [`T2Cache`]).
+pub static T2_CACHE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+const CACHE_SHARDS: usize = 64;
+
+impl T2Cache {
+    fn from_env() -> Option<Arc<Self>> {
+        let mb: usize = std::env::var("LATTICE_T2_CACHE_MB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        // ~80% of the budget is arenas (two per shard), the rest the maps'
+        // slots (~30 bytes an entry, ~1/6 of an entry's floats).
+        (mb > 0).then(|| {
+            Arc::new(T2Cache {
+                shards: (0..CACHE_SHARDS).map(|_| Mutex::default()).collect(),
+                cap: ((mb << 20) * 4 / 5 / 4 / 2 / CACHE_SHARDS).min(u32::MAX as usize),
+            })
+        })
+    }
+
+    fn shard(&self, k: u128) -> std::sync::MutexGuard<'_, CacheShard> {
+        self.shards[(k as usize) % CACHE_SHARDS]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// `tau`: the evaluator's `value_prior_tau` (logits are values / tau).
+    fn get(&self, k: u128, tau: f32) -> Option<ExpandOut> {
+        T2_CACHE[0].fetch_add(1, Relaxed);
+        let g = self.shard(k);
+        let (gen, &(at, n)) = [&g.new, &g.old]
+            .into_iter()
+            .find_map(|x| x.map.get(&k).map(|e| (x, e)))?;
+        let (at, n) = (at as usize, n as usize);
+        let a = &gen.arena;
+        let values = a[at + 2..at + 2 + n].to_vec();
+        let logits = if tau > 0.0 {
+            values.iter().map(|v| v / tau).collect()
+        } else {
+            a[at + 2 + n..at + 2 + 2 * n].to_vec()
+        };
+        let o = ExpandOut {
+            logits,
+            values,
+            value: a[at],
+            energy: a[at + 1],
+            trunk: None,
+        };
+        drop(g);
+        T2_CACHE[1].fetch_add(1, Relaxed);
+        Some(o)
+    }
+
+    fn put(&self, k: u128, o: &ExpandOut, tau: f32) {
+        let n = o.values.len();
+        let len = 2 + if tau > 0.0 { n } else { 2 * n };
+        if len > self.cap {
+            return;
+        }
+        let mut g = self.shard(k);
+        if g.new.map.contains_key(&k) {
+            return;
+        }
+        if g.new.arena.len() + len > self.cap {
+            let g = &mut *g;
+            std::mem::swap(&mut g.old, &mut g.new);
+            g.new.map.clear();
+            g.new.arena.clear();
+            T2_CACHE[3].fetch_add(1, Relaxed);
+        }
+        let new = &mut g.new;
+        if new.arena.capacity() == 0 {
+            new.arena.reserve_exact(self.cap);
+        }
+        let at = new.arena.len() as u32;
+        new.arena.push(o.value);
+        new.arena.push(o.energy);
+        new.arena.extend_from_slice(&o.values);
+        if tau <= 0.0 {
+            new.arena.extend_from_slice(&o.logits);
+        }
+        new.map.insert(k, (at, n as u32));
+        T2_CACHE[2].fetch_add(1, Relaxed);
+    }
+
+    fn clear(&self) {
+        for s in &self.shards {
+            let mut g = s.lock().unwrap_or_else(|p| p.into_inner());
+            *g = CacheShard::default();
+        }
+    }
+}
+
+/// A cache key: the turn start's (`fp`, from [`root_fp`]), the node's
+/// features and the children's net slots.
+fn t2_key(fp: u128, act: &[u16], sc: &[f32; N_SCALARS], kids: &[i32]) -> u128 {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    let mut lo = foldhash::quality::FixedState::with_seed(0x7432_6361_6368_65).build_hasher();
+    let mut hi = foldhash::quality::FixedState::with_seed(0x6c61_7474_6963_65).build_hasher();
+    for h in [&mut lo, &mut hi] {
+        fp.hash(h);
+        act.hash(h);
+        for x in sc {
+            x.to_bits().hash(h);
+        }
+        kids.hash(h);
+    }
+    (u128::from(hi.finish()) << 64) | u128::from(lo.finish())
+}
+
+/// A turn start's key part: a hash of the features its trunk reads.
+fn root_fp(s: &StepState, lview: bool) -> u128 {
+    let (act, sc) = node_feats(s, lview, true);
+    t2_key(0, &act, &sc, &[])
+}
+
+/// A node's features as the net reads them (`root`: as a tier-1 row).
+fn node_feats(s: &StepState, lview: bool, root: bool) -> (Vec<u16>, [f32; N_SCALARS]) {
+    let mut act = Vec::with_capacity(MAX_ACTIVE);
+    let mut sc = [0f32; N_SCALARS];
+    if lview {
+        crate::lview::node_features(s, &mut act, &mut sc);
+    } else if root {
+        s.view().features(&mut act, &mut sc);
+    } else {
+        t2_view(s).features(&mut act, &mut sc);
+    }
+    (act, sc)
+}
+
+/// The cache's counters since `base` (a [`T2_CACHE`] snapshot), or "" if no
+/// lookups.
+pub fn t2_cache_report(base: &[u64; 4]) -> String {
+    let d: Vec<u64> = T2_CACHE
+        .iter()
+        .zip(base)
+        .map(|(x, b)| x.load(Relaxed) - b)
+        .collect();
+    if d[0] == 0 {
+        return String::new();
+    }
+    format!(
+        "tier-2 cache: {} lookups, {:.1}% hits, {} stored, {} turnovers",
+        d[0],
+        100.0 * d[1] as f64 / d[0] as f64,
+        d[2],
+        d[3]
+    )
+}
+
+pub fn t2_cache_snapshot() -> [u64; 4] {
+    std::array::from_fn(|i| T2_CACHE[i].load(Relaxed))
 }
 
 impl Graphs {
@@ -912,6 +1139,10 @@ impl OrtLatticeEval {
         if let Some(v) = value_tau {
             self.value_prior_tau = v;
         }
+        // Cached logits are after the old settings.
+        if let Some(c) = &self.cache {
+            c.clear();
+        }
     }
 
     /// `dir` holds `tier1.onnx`, `tier2.onnx` and `lattice.json`.
@@ -980,6 +1211,7 @@ impl OrtLatticeEval {
             value_prior_tau,
             prior_temp,
             lview,
+            cache: T2Cache::from_env(),
         })
     }
 
@@ -1022,8 +1254,45 @@ impl LatticeEval for OrtLatticeEval {
             b.n1 += 1;
         }
         let mut root_row: HashMap<*const StepState, usize> = HashMap::new();
+        let mut root_key: HashMap<*const StepState, u128> = HashMap::new();
+        let cache = self.cache.clone().filter(|_| T2_CACHE_ON.load(Relaxed));
+        // Per request a cache hit, or None: its row is in the batch (`keys`
+        // parallel to the rows: what to store it under).
+        let mut hits: Vec<Option<ExpandOut>> = Vec::with_capacity(reqs.len());
+        let mut keys: Vec<Option<u128>> = Vec::new();
         let mut computed = Vec::with_capacity(reqs.len());
         for r in reqs {
+            let (act, sc) = node_feats(r.node, lv, false);
+            let kids: Vec<i32> = if lv {
+                let st = r.node.stage;
+                let ns = crate::lview::NET_SLOTS as i32;
+                r.slots
+                    .iter()
+                    .map(|&(c, s)| c as i32 * ns + i32::from(crate::lview::net_slot(st, s)))
+                    .collect()
+            } else {
+                r.slots
+                    .iter()
+                    .map(|&(c, s)| c as i32 * SLOTS as i32 + i32::from(s))
+                    .collect()
+            };
+            // Only requests with a trunk: the others want it back.
+            let key = match (&cache, &r.trunk) {
+                (Some(c), Some(_)) => {
+                    let fp = *root_key
+                        .entry(r.root as *const StepState)
+                        .or_insert_with(|| root_fp(r.root, lv));
+                    let k = t2_key(fp, &act, &sc, &kids);
+                    if let Some(h) = c.get(k, self.value_prior_tau) {
+                        hits.push(Some(h));
+                        continue;
+                    }
+                    Some(k)
+                }
+                _ => None,
+            };
+            hits.push(None);
+            keys.push(key);
             let src = match &r.trunk {
                 Some(t) => {
                     computed.push(None);
@@ -1046,28 +1315,11 @@ impl LatticeEval for OrtLatticeEval {
                 }
             };
             b.trunk.push(src);
-            if lv {
-                push_lview(r.node, &mut b.nidx, &mut b.nscal);
-                let st = r.node.stage;
-                let ns = crate::lview::NET_SLOTS as i32;
-                b.kids.push(
-                    r.slots
-                        .iter()
-                        .map(|&(c, s)| c as i32 * ns + i32::from(crate::lview::net_slot(st, s)))
-                        .collect(),
-                );
-            } else {
-                push_view(&t2_view(r.node), &mut b.nidx, &mut b.nscal);
-                b.kids.push(
-                    r.slots
-                        .iter()
-                        .map(|&(c, s)| c as i32 * SLOTS as i32 + i32::from(s))
-                        .collect(),
-                );
-            }
+            push_act(&act, &sc, &mut b.nidx, &mut b.nscal);
+            b.kids.push(kids);
         }
         let rx = (b.rows() > 0).then(|| self.enqueue(b));
-        let n_reqs = reqs.len();
+        let n_reqs = keys.len();
         let tau = self.value_prior_tau;
         let temp = self.prior_temp;
         let terminal: Vec<f32> = states.iter().map(|s| s.terminal_value()).collect();
@@ -1078,7 +1330,20 @@ impl LatticeEval for OrtLatticeEval {
                     .map_err(|_| anyhow::anyhow!("lattice runner gone"))??,
                 None => Outs::default(),
             };
-            Ok(unpack(o, n_reqs, &computed, &terminal, &live, tau, temp))
+            let (outs, vals) = unpack(o, n_reqs, &computed, &terminal, &live, tau, temp);
+            if let Some(c) = &cache {
+                for (k, o) in keys.iter().zip(&outs) {
+                    if let Some(k) = k {
+                        c.put(*k, o, tau);
+                    }
+                }
+            }
+            let mut outs = outs.into_iter();
+            let all = hits
+                .into_iter()
+                .map(|h| h.unwrap_or_else(|| outs.next().expect("row")))
+                .collect();
+            Ok((all, vals))
         }))
     }
 }

@@ -14,8 +14,8 @@
 
 use anyhow::{bail, Result};
 
-use crate::lattice::{Cursor, ExpandReq, Lattice, LatticeEval, Need, ValueOut, NONE};
-use crate::steps::StepState;
+use crate::lattice::{Cursor, ExpandReq, Kind, Lattice, LatticeEval, Need, ValueOut, NONE};
+use crate::steps::{Stage, StepState};
 
 #[derive(Clone, Debug)]
 pub struct T1Params {
@@ -49,6 +49,91 @@ pub struct T1Params {
     pub quick: bool,
     /// Plain descents record quick's shadow choices ([`Lattice::shadow_quick`]).
     pub shadow_quick: bool,
+    /// Thompson-sampling selection and widening instead of PUCT and
+    /// progressive widening ([`Tier1::ts_choose`]): each child's value for
+    /// the parent's mover is N(mean, ts_a / n + ts_b), and widening is one
+    /// more arm, valued as a random earlier child's first value with one
+    /// visit's uncertainty, so a node widens while new turns plausibly beat
+    /// what it has.
+    pub ts: bool,
+    /// At the root, top-two sampling: the sampled leader with this
+    /// probability, else the likeliest challenger (1 = plain sampling).
+    pub ts_beta: f32,
+    /// Children a node gets by widening before sampling decides.
+    pub ts_min_children: u32,
+    /// sd(final - running mean)^2 = ts_a / n + ts_b, fitted on children's
+    /// value histories (2026-10-22, gen 1302: 0.0044 / n + 0.0009).
+    pub ts_a: f32,
+    pub ts_b: f32,
+    /// Widenings a node may have in flight at once.
+    pub ts_max_widening: u32,
+    /// Children's values rise from their first (static) value as visits
+    /// add deeper ones (+0.11 after one visit, +0.055 after two, for the
+    /// children later searched deeply): a child's mean gets + ts_drift / n
+    /// and the widening arm + ts_drift, so new turns are not judged by a
+    /// value its siblings have outgrown.
+    pub ts_drift: f32,
+    /// > 0: a node also widens while it has fewer than
+    /// ceil(ts_floor_c * n^pw_alpha) children (a floor of candidates).
+    pub ts_floor_c: f32,
+    /// Thompson sampling only chooses among children; widening follows
+    /// progressive widening exactly (`pw_c`, `pw_alpha`), so the two can be
+    /// judged apart.
+    pub ts_select_only: bool,
+    /// A widening's value is not a visit (the user's design, 2026-10-23):
+    /// the new child keeps it as its estimate (one visit's worth, for
+    /// choosing it), but nothing above it sees it until a visit first
+    /// chooses the child, which then backs it up. Progressive widening
+    /// counts a node's proper visits, so a node with enough options chooses
+    /// among them (counting every visit through it, as `option_pw_through`
+    /// does, kept 99% of visits widening on pickbench: 10 options chosen in
+    /// 800 visits).
+    pub widen_option: bool,
+    pub option_pw_through: bool,
+    /// With `widen_option`: a child's first proper visit replaces the value
+    /// it was found with by its own tier-1 value (one net call) and backs
+    /// that up (with `sink_from_kid`, the tier-2 estimate is only what
+    /// chooses it).
+    pub option_value1: bool,
+    /// A widening's new turn is valued by the tier-2 net (its last
+    /// commitment's kid value, [`Lattice::sink_from_kid`]) instead of a
+    /// tier-1 value call.
+    pub sink_from_kid: bool,
+    /// > 0: a widening descent stops early (its visit then chooses among the
+    /// node's children instead) when its partial turn's value (the kid value
+    /// of its last commitment) + abort_z * sd(d) is below the node's best
+    /// child, sd(d)^2 = abort_s0 + abort_s1 / d after d commitments.
+    pub abort_z: f32,
+    pub abort_s0: f32,
+    pub abort_s1: f32,
+    /// Subtracted from a partial turn's kid value first: partial values run
+    /// high (0.10 on gen 1311: tier 2 learns the best completion's value,
+    /// a descent finds a typical one).
+    pub abort_bias: f32,
+    /// > 0: with this probability a widening starts from an existing
+    /// child's partial turn instead of the lattice root -- the lattice node
+    /// where its attacks were complete (`reuse_level` 1) or its attacks and
+    /// moves (2) -- so it looks for other completions of a phase that
+    /// worked. The child is a Thompson draw (`ts_a`, `ts_b`).
+    pub reuse_p: f32,
+    pub reuse_level: u8,
+    /// Keep each child's partial-turn values from the descent that found
+    /// it ([`T1Node::trace`]; saved trees).
+    pub keep_trace: bool,
+    /// Power-mean backup exponent (0: plain means). A node's value is the
+    /// visit-weighted power mean of its children's values for its mover,
+    /// its own first value counting once; large p approaches max backup,
+    /// matching value nets trained toward the best turn; infinity is max
+    /// backup over the children.
+    pub backup_p: f64,
+    /// Thompson sampling from the --cdf head ([`crate::cdf`]; with `ts`): a
+    /// child is drawn around its value for the parent's mover with the
+    /// shape and spread of its CDF, shrunk by sqrt(k0 / (k0 + n - 1)); the
+    /// widening arm is a draw of the parent's own CDF around its first
+    /// value (what a best turn could reach), so a node widens while that
+    /// beats every child's draw.
+    pub ts_cdf: Option<std::sync::Arc<crate::cdf::CdfHead>>,
+    pub ts_k0: f32,
 }
 
 impl Default for T1Params {
@@ -66,6 +151,29 @@ impl Default for T1Params {
             random_order: false,
             quick: false,
             shadow_quick: false,
+            ts: false,
+            ts_beta: 0.5,
+            ts_min_children: 2,
+            ts_a: 0.0044,
+            ts_b: 0.0009,
+            ts_max_widening: 2,
+            ts_drift: 0.0,
+            ts_floor_c: 0.0,
+            ts_select_only: false,
+            widen_option: false,
+            option_pw_through: false,
+            option_value1: false,
+            sink_from_kid: false,
+            abort_z: 0.0,
+            abort_s0: 0.002,
+            abort_s1: 0.05,
+            abort_bias: 0.0,
+            reuse_p: 0.0,
+            reuse_level: 1,
+            keep_trace: false,
+            backup_p: 0.0,
+            ts_cdf: None,
+            ts_k0: 1.0,
         }
     }
 }
@@ -84,22 +192,68 @@ pub struct T1Node {
     pub w: f64,
     pub children: Vec<u32>,
     pub widen_done: bool,
+    /// This turn was the `found`-th found under its parent (1-based, in
+    /// order of discovery; 0 for the root), during the parent's
+    /// `found_visit`-th visit (1-based, its creation or own value first;
+    /// the visits in flight through it counted). For the explorer and the UI.
+    pub found: u32,
+    pub found_visit: u32,
+    /// Turns ever found under this node (restrictions don't reset it).
+    turns_found: u32,
+    /// Every visit counted in `n` (in flight ones excluded): the search's
+    /// visit number ([`Tier1::visits_done`] once it is backed up; 0 for the
+    /// root's own value) and its value for this node's mover, in order. Lets
+    /// the UI show the tree as it stood after any number of visits.
+    /// Restrictions do not edit it.
+    pub log: Vec<(u32, f32)>,
     /// Widenings in flight.
     widening: u32,
     /// The trunk image of this turn start (from its sink's value), handed
     /// to its lattice when that is made.
     trunk: Option<crate::lattice::Trunk>,
+    /// [`T1Params::widen_option`]: found by a widening and not yet chosen
+    /// (its value is not backed up).
+    pub option: bool,
+    /// Options below this node (not yet chosen), and the visits that chose
+    /// one below it: the visits that went through it without counting in
+    /// `n` (a choice backs up a value found by an earlier visit).
+    pending: u32,
+    chose: u32,
+    /// [`T1Params::option_value1`]: its own tier-1 value, requested
+    /// (`value_pending`) or in.
+    value_pending: bool,
+    fresh_v: Option<f32>,
+    /// The parent's lattice nodes where this turn's attacks were complete,
+    /// and its attacks and moves (`NONE`: not known).
+    pub prefix: [u32; 2],
+    /// [`T1Params::keep_trace`]: the descent that found it, as (commitments
+    /// made, the last one's kid value for the parent's mover) at each net
+    /// request.
+    pub trace: Vec<(u16, f32)>,
+    /// [`T1Params::backup_p`]: the power-mean value, for its mover (None: the
+    /// mean `w / n`).
+    pub pm: Option<f64>,
+    /// [`T1Params::ts_cdf`]: its CDF, once computed.
+    pub cdf: Option<Box<crate::cdf::Dist>>,
 }
 
 impl T1Node {
     pub fn q(&self) -> f64 {
-        self.w / f64::from(self.n.max(1))
+        self.pm.unwrap_or(self.w / f64::from(self.n.max(1)))
     }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct T1Stats {
     pub visits: u64,
+    /// Widening descents stopped early ([`T1Params::abort_z`]).
+    pub widen_early_aborted: u64,
+    /// Options chosen ([`T1Params::widen_option`]).
+    pub options_chosen: u64,
+    /// Widenings that reused a child's partial turn, and those that found
+    /// nothing new there ([`T1Params::reuse_p`]).
+    pub widen_reused: u64,
+    pub reuse_exhausted: u64,
     pub widenings: u64,
     pub t2_descents: u64,
     pub t2_repeats: u64,
@@ -123,6 +277,15 @@ pub struct Visit {
     widen: Option<(u32, Cursor, u32)>,
     /// Expansions the current widening has requested.
     work: u32,
+    /// The current widening's partial values: (commitments made, the last
+    /// one's kid value) at each net request ([`dump_widen`]).
+    trace: Vec<(u16, f32)>,
+    /// A widening at this node stopped early ([`T1Params::abort_z`]): the
+    /// visit chooses among its children instead.
+    aborted_at: u32,
+    /// The lattice node the current widening started from when it reuses
+    /// a child's partial turn ([`T1Params::reuse_p`]; `NONE`: the root).
+    wstart: u32,
 }
 
 pub enum Need1 {
@@ -161,15 +324,54 @@ pub struct Tier1 {
     /// Visits in flight. Below the root a node's visits count the ones in
     /// flight through it (virtual loss); the root's widening counts these.
     root_inflight: u32,
+    /// Visits backed up so far: the number of the latest (see
+    /// [`T1Node::log`]).
+    pub visits_done: u32,
     /// The latest visits backed up: their paths and values for the root's
     /// mover (newest last; the UI's live view).
     pub recent: std::collections::VecDeque<(Vec<u32>, f64)>,
+    /// Thompson sampling's draws (seeded from the root's salt).
+    rng: rand_chacha::ChaCha8Rng,
+}
+
+/// `LATTICE_DUMP_WIDEN`: the file widening descents are logged to
+/// ([`Tier1::dump_widen`]).
+static WIDEN_DUMP: std::sync::LazyLock<
+    std::sync::Mutex<Option<std::io::BufWriter<std::fs::File>>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(std::env::var_os("LATTICE_DUMP_WIDEN").map(|p| {
+        std::io::BufWriter::new(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+                .expect("LATTICE_DUMP_WIDEN"),
+        )
+    }))
+});
+
+/// Flush the widening log (see [`Tier1::dump_widen`]).
+pub fn flush_widen_dump() {
+    use std::io::Write;
+    if let Some(f) = WIDEN_DUMP.lock().unwrap().as_mut() {
+        let _ = f.flush();
+    }
+}
+
+/// [`Tier1::ts_choose`]'s decision.
+enum TsPick {
+    Widen,
+    Child(u32),
+    /// No child yet (its first turns are being found).
+    Nothing,
 }
 
 impl Tier1 {
     /// A search from turn start `root` (a fresh [`StepState::begin`]); the
     /// root's value comes through the first [`Need1::NodeValue`].
     pub fn new(root: StepState, params: T1Params) -> Self {
+        use rand::SeedableRng;
+        let rng = rand_chacha::ChaCha8Rng::seed_from_u64(root.salt ^ 0x7473_5f73_6565_64);
         Tier1 {
             nodes: vec![T1Node {
                 state: root,
@@ -181,8 +383,21 @@ impl Tier1 {
                 w: 0.0,
                 children: Vec::new(),
                 widen_done: false,
+                found: 0,
+                found_visit: 0,
+                turns_found: 0,
+                log: Vec::new(),
                 widening: 0,
                 trunk: None,
+                option: false,
+                pending: 0,
+                chose: 0,
+                value_pending: false,
+                fresh_v: None,
+                prefix: [NONE; 2],
+                trace: Vec::new(),
+                pm: None,
+                cdf: None,
             }],
             params,
             stats: T1Stats::default(),
@@ -191,7 +406,9 @@ impl Tier1 {
             root_dead: false,
             stash: Vec::new(),
             root_inflight: 0,
+            visits_done: 0,
             recent: Default::default(),
+            rng,
         }
     }
 
@@ -274,14 +491,28 @@ impl Tier1 {
             counted: false,
             widen: None,
             work: 0,
+            trace: Vec::new(),
+            aborted_at: NONE,
+            wstart: NONE,
         }
     }
 
     pub fn feed_node_value(&mut self, t: u32, out: &ValueOut) {
+        if t != 0 {
+            // An option's own value, for its first proper visit.
+            let nd = &mut self.nodes[t as usize];
+            nd.value_pending = false;
+            nd.fresh_v = Some(out.v);
+            if nd.trunk.is_none() && nd.lattice.is_none() {
+                nd.trunk.clone_from(&out.trunk);
+            }
+            return;
+        }
         self.root_pending = false;
         let nd = &mut self.nodes[t as usize];
         nd.n += 1;
         nd.w += f64::from(out.v);
+        nd.log.push((self.visits_done, out.v));
         if let Some(l) = nd.lattice.as_mut() {
             if l.trunk.is_none() {
                 l.trunk.clone_from(&out.trunk);
@@ -294,7 +525,7 @@ impl Tier1 {
     pub fn mem(&self, out: &mut [f64; 12]) {
         out[0] += (self.nodes.capacity() * std::mem::size_of::<T1Node>()) as f64;
         for n in &self.nodes {
-            out[0] += (n.children.capacity() * 4) as f64;
+            out[0] += (n.children.capacity() * 4 + n.log.capacity() * 8) as f64;
             let (v, o) = n.state.heap_bytes();
             out[1] += v as f64;
             out[2] += o as f64;
@@ -409,11 +640,19 @@ impl Tier1 {
 
     /// Add `v` (for the last node's mover) to every node on `path`.
     fn backup(&mut self, path: &[u32], mut v: f64) {
+        self.visits_done += 1;
+        let g = self.visits_done;
         for &t in path.iter().rev() {
             let nd = &mut self.nodes[t as usize];
             nd.n += 1;
             nd.w += v;
+            nd.log.push((g, v as f32));
             v = 1.0 - v;
+        }
+        if self.params.backup_p > 0.0 {
+            for &t in path.iter().rev() {
+                self.power_mean(t);
+            }
         }
         if self.recent.len() >= 16 {
             self.recent.pop_front();
@@ -421,11 +660,70 @@ impl Tier1 {
         self.recent.push_back((path.to_vec(), 1.0 - v));
     }
 
+    /// Recompute node `t`'s power-mean value from its children's
+    /// ([`T1Params::backup_p`]); leaves and terminal nodes keep the mean.
+    fn power_mean(&mut self, t: u32) {
+        let p = self.params.backup_p;
+        let nd = &self.nodes[t as usize];
+        if nd.terminal.is_some() || nd.children.is_empty() || nd.log.is_empty() {
+            return;
+        }
+        if p.is_infinite() {
+            // Max backup: the best child for this node's mover (its own net
+            // value no longer counts once it has children: it sits above
+            // the best turn found).
+            let m = nd
+                .children
+                .iter()
+                .filter(|&&c| !self.nodes[c as usize].log.is_empty())
+                .map(|&c| 1.0 - self.nodes[c as usize].q())
+                .fold(f64::NEG_INFINITY, f64::max);
+            if m.is_finite() {
+                self.nodes[t as usize].pm = Some(m.clamp(0.0, 1.0));
+            }
+            return;
+        }
+        let own = f64::from(nd.log[0].1).clamp(0.0, 1.0);
+        let (mut sw, mut sx) = (1.0, own.powf(p));
+        for &c in &nd.children {
+            let cn = &self.nodes[c as usize];
+            if cn.log.is_empty() {
+                continue;
+            }
+            let w = f64::from(cn.log.len() as u32);
+            sw += w;
+            sx += w * (1.0 - cn.q()).clamp(0.0, 1.0).powf(p);
+        }
+        self.nodes[t as usize].pm = Some((sx / sw).powf(1.0 / p));
+    }
+
+    /// Node `t`'s visits among the search's first `k` (see [`T1Node::log`]):
+    /// their count and value sum for its mover.
+    pub fn visits_upto(&self, t: u32, k: u32) -> (u32, f64) {
+        let log = &self.nodes[t as usize].log;
+        let m = log.partition_point(|e| e.0 <= k);
+        (m as u32, log[..m].iter().map(|e| f64::from(e.1)).sum())
+    }
+
+    /// Which of node `t`'s parent's visits the search's visit `g` (one
+    /// through `t`) was, 1-based (a node's creation, or the root's own value,
+    /// is its first). One visit at a time, a child's first visit gives its
+    /// `found_visit`.
+    pub fn parent_visit_index(&self, t: u32, g: u32) -> u32 {
+        let p = self.nodes[t as usize].parent;
+        self.nodes[p as usize].log.partition_point(|e| e.0 < g) as u32 + 1
+    }
+
     /// The visits node `t`'s widening threshold counts: its own, which
     /// below the root include those in flight through it, and at the root
     /// the other visits in flight (a serial search would have finished them).
     fn pw_visits(&self, t: u32) -> u32 {
-        let n = self.nodes[t as usize].n;
+        let nd = &self.nodes[t as usize];
+        let n = if self.params.option_pw_through {
+            nd.n + nd.pending + nd.chose
+        } else {
+            nd.n
+        };
         if t == 0 {
             n + self.root_inflight.saturating_sub(1)
         } else {
@@ -480,11 +778,21 @@ impl Tier1 {
     /// A new child of `t` for its lattice's sink `sink`, worth `value` to
     /// `t`'s mover; its creation is its first visit.
     fn add_child(&mut self, t: u32, sink: u32, value: f32) -> u32 {
+        // The visit finding it counted (in flight through `t`, as below the
+        // root, where `n` holds it as a virtual loss).
+        let found_visit = if t == 0 {
+            self.nodes[0].n + self.root_inflight
+        } else {
+            self.nodes[t as usize].n
+        };
+        let pt = &mut self.nodes[t as usize];
+        pt.turns_found += 1;
+        let found = pt.turns_found;
         let l = self.lattice(t);
         let sn = &l.nodes[sink as usize];
         let v = 1.0 - value;
         let id = self.nodes.len() as u32;
-        self.nodes.push(T1Node {
+        let node = T1Node {
             state: sn.state.clone(),
             parent: t,
             sink,
@@ -494,9 +802,24 @@ impl Tier1 {
             w: f64::from(v),
             children: Vec::new(),
             widen_done: false,
+            found,
+            found_visit,
+            turns_found: 0,
+            // Its creation is part of the visit backed up next.
+            log: vec![(self.visits_done + 1, v)],
             widening: 0,
             trunk: sn.trunk.clone(),
-        });
+            option: false,
+            pending: 0,
+            chose: 0,
+            value_pending: false,
+            fresh_v: None,
+            prefix: [NONE; 2],
+            trace: Vec::new(),
+            pm: None,
+            cdf: None,
+        };
+        self.nodes.push(node);
         self.nodes[t as usize].children.push(id);
         id
     }
@@ -510,11 +833,13 @@ impl Tier1 {
             l.random_order = self.params.random_order;
             l.quick = self.params.quick;
             l.shadow_quick = self.params.shadow_quick;
+            l.sink_from_kid = self.params.sink_from_kid;
             let root = &mut self.nodes[0];
             if let Some(v) = l.terminal {
                 root.terminal = Some(v);
                 root.n = 1;
                 root.w = f64::from(v);
+                root.log.push((0, v));
             }
             root.lattice = Some(l);
         }
@@ -565,11 +890,47 @@ impl Tier1 {
                     }
                 }
             }
-            if let Some((wt, cur, tries)) = vis.widen.as_mut() {
+            if let Some((wt, cur, _)) = vis.widen.as_mut() {
                 let wt = *wt;
                 let c2 = self.params.c2;
                 let l = self.nodes[wt as usize].lattice.as_mut().expect("lattice");
-                match l.advance(cur, c2)? {
+                let need = l.advance(cur, c2)?;
+                if let Need::Expand(_) | Need::Value(_) | Need::Done { .. } = need {
+                    // The partial turn's value: its last commitment's kid value.
+                    if let Some(&(pn, k)) = cur.path.last() {
+                        let kv = l.nodes[pn as usize].kids[k as usize].v;
+                        let d = cur.path.len() as u16;
+                        if vis.trace.last().map_or(true, |e| e.0 != d) {
+                            vis.trace.push((d, kv));
+                        }
+                    }
+                }
+                if self.params.abort_z > 0.0 {
+                    if let (Need::Expand(n) | Need::Value(n), Some(&(d, kv))) =
+                        (&need, vis.trace.last())
+                    {
+                        if self.abort_widening(wt, d, kv) {
+                            let (wt, mut cur, _) = vis.widen.take().expect("widening");
+                            let l = self.nodes[wt as usize].lattice.as_mut().expect("lattice");
+                            // Its request is never made.
+                            l.nodes[*n as usize].busy = false;
+                            l.abandon(&mut cur);
+                            self.nodes[wt as usize].widening -= 1;
+                            self.stats.widen_early_aborted += 1;
+                            if WIDEN_DUMP.lock().unwrap().is_some() {
+                                self.dump_widen(wt, &vis.trace, None);
+                            }
+                            vis.trace.clear();
+                            vis.aborted_at = wt;
+                            continue;
+                        }
+                    }
+                }
+                let Some((wt, cur, tries)) = vis.widen.as_mut() else {
+                    unreachable!()
+                };
+                let wt = *wt;
+                match need {
                     Need::Expand(n) => {
                         vis.work += 1;
                         return Ok(Need1::Expand { t: wt, n });
@@ -584,6 +945,14 @@ impl Tier1 {
                         self.nodes[0].widening -= 1;
                         self.end_visit(vis);
                         return Ok(Need1::Done);
+                    }
+                    Need::Dead if vis.wstart != NONE => {
+                        // The reused partial turn has no completion left.
+                        vis.widen = None;
+                        self.nodes[wt as usize].widening -= 1;
+                        self.stats.reuse_exhausted += 1;
+                        vis.aborted_at = wt;
+                        continue;
                     }
                     Need::Dead => bail!("tier-1 node {wt}'s lattice root is a dead end"),
                     Need::Done { sink, value, .. } => {
@@ -601,26 +970,56 @@ impl Tier1 {
                             cn.sink == sink
                                 || (cn.state.flipped == to.flipped && cn.state.base == to.base)
                         });
+                        if WIDEN_DUMP.lock().unwrap().is_some() {
+                            self.dump_widen(wt, &vis.trace, Some((value, fresh)));
+                        }
+                        let trace = std::mem::take(&mut vis.trace);
                         if fresh {
+                            let prefix = self.phase_prefix(wt, &cur.path, sink);
                             vis.widen = None;
                             self.nodes[wt as usize].widening -= 1;
-                            self.add_child(wt, sink, value);
+                            let c = self.add_child(wt, sink, value);
+                            self.nodes[c as usize].prefix = prefix;
+                            if self.params.keep_trace {
+                                self.nodes[c as usize].trace = trace;
+                            }
                             self.end_visit(vis);
-                            let p = vis.path.clone();
-                            self.backup(&p, f64::from(value));
+                            if self.params.widen_option {
+                                // Not a visit: the child holds its value as
+                                // an option until a visit chooses it.
+                                self.nodes[c as usize].option = true;
+                                for &a in &vis.path {
+                                    self.nodes[a as usize].pending += 1;
+                                }
+                                self.visits_done += 1;
+                            } else {
+                                let p = vis.path.clone();
+                                self.backup(&p, f64::from(value));
+                            }
                             self.stats.visits += 1;
                             return Ok(Need1::Done);
                         }
                         self.stats.t2_repeats += 1;
                         *tries += 1;
                         if *tries < self.params.retries {
-                            *cur = Cursor::at(if wt == 0 { self.root_at } else { 0 }, 0.0);
+                            let start = if vis.wstart != NONE {
+                                vis.wstart
+                            } else if wt == 0 {
+                                self.root_at
+                            } else {
+                                0
+                            };
+                            *cur = Cursor::at(start, 0.0);
                             continue;
                         }
                         vis.widen = None;
                         let nd = &mut self.nodes[wt as usize];
                         nd.widening -= 1;
-                        if !nd.widen_done {
+                        if vis.wstart != NONE {
+                            // Only this partial turn's completions are known.
+                            self.stats.reuse_exhausted += 1;
+                            vis.aborted_at = wt;
+                        } else if !nd.widen_done {
                             nd.widen_done = true;
                             self.stats.widen_dropped += 1;
                         }
@@ -628,6 +1027,18 @@ impl Tier1 {
                 }
             }
             let t = *vis.path.last().expect("path");
+            if self.nodes[t as usize].option {
+                let nd = &mut self.nodes[t as usize];
+                if self.params.option_value1 && nd.terminal.is_none() && nd.fresh_v.is_none() {
+                    if nd.value_pending {
+                        return Ok(Need1::Wait);
+                    }
+                    nd.value_pending = true;
+                    return Ok(Need1::NodeValue { t });
+                }
+                self.choose_option(vis, t);
+                return Ok(Need1::Done);
+            }
             let nd = &self.nodes[t as usize];
             if let Some(v) = nd.terminal {
                 self.end_visit(vis);
@@ -641,6 +1052,7 @@ impl Tier1 {
                 l.random_order = self.params.random_order;
                 l.quick = self.params.quick;
                 l.shadow_quick = self.params.shadow_quick;
+                l.sink_from_kid = self.params.sink_from_kid;
                 if l.terminal.is_some() {
                     // The parent's lattice scores such turns itself, so a
                     // child is never a necromancer kill it missed.
@@ -649,20 +1061,47 @@ impl Tier1 {
                 l.trunk = self.nodes[t as usize].trunk.take();
                 self.nodes[t as usize].lattice = Some(l);
             }
-            if self.wants_widen(t) {
+            let ts_pick = if self.params.ts && !self.params.ts_select_only {
+                Some(self.ts_choose(t))
+            } else {
+                None
+            };
+            let widen = match ts_pick {
+                Some(TsPick::Widen) => true,
+                Some(_) => false,
+                None => self.wants_widen(t),
+            };
+            if widen && vis.aborted_at != t {
                 self.stats.widenings += 1;
                 self.nodes[t as usize].widening += 1;
-                let start = if t == 0 { self.root_at } else { 0 };
+                let mut start = if t == 0 { self.root_at } else { 0 };
+                vis.wstart = NONE;
+                if self.params.reuse_p > 0.0 && !(t == 0 && self.root_at != 0) {
+                    if let Some(x) = self.reuse_start(t) {
+                        start = x;
+                        vis.wstart = x;
+                        self.stats.widen_reused += 1;
+                    }
+                }
                 vis.widen = Some((t, Cursor::at(start, 0.0), 0));
                 vis.work = 0;
                 continue;
             }
-            if self.short_of_turns(t) {
+            if ts_pick.is_none() && vis.aborted_at != t && self.short_of_turns(t) {
                 // A serial search would have the turn that widening is
                 // finding: wait for it rather than choose among fewer.
                 return Ok(Need1::Wait);
             }
-            match self.select(t) {
+            let sel = match ts_pick {
+                Some(TsPick::Child(c)) => Some(c),
+                Some(_) => None,
+                None if self.params.ts => match self.ts_choose(t) {
+                    TsPick::Child(c) => Some(c),
+                    _ => None,
+                },
+                None => self.select(t),
+            };
+            match sel {
                 Some(c) => {
                     self.virtual_loss(c, 1.0);
                     vis.path.push(c);
@@ -887,6 +1326,325 @@ impl Tier1 {
         }
     }
 
+    /// The lattice nodes of tier-1 node `wt` where a descent along `path`
+    /// (ending at `sink`) had its attacks complete, and its attacks and
+    /// moves ([`T1Node::prefix`]).
+    fn phase_prefix(&self, wt: u32, path: &[(u32, u16)], sink: u32) -> [u32; 2] {
+        let l = self.lattice(wt);
+        let mut out = [NONE; 2];
+        for x in path.iter().map(|e| e.0).chain(std::iter::once(sink)) {
+            let st = l.nodes[x as usize].state.stage;
+            if out[0] == NONE && st != Stage::Fates {
+                out[0] = x;
+            }
+            if out[1] == NONE && matches!(st, Stage::Spawns | Stage::Terminal) {
+                out[1] = x;
+            }
+        }
+        out
+    }
+
+    /// [`T1Params::reuse_p`]: whether this widening at `t` reuses a child's
+    /// partial turn, and the lattice node to start from (a live one).
+    fn reuse_start(&mut self, t: u32) -> Option<u32> {
+        use rand::Rng;
+        let p = &self.params;
+        if self.rng.gen::<f32>() >= p.reuse_p {
+            return None;
+        }
+        let lvl = usize::from(p.reuse_level.clamp(1, 2) - 1);
+        let (a, b) = (f64::from(p.ts_a), f64::from(p.ts_b));
+        let nd = &self.nodes[t as usize];
+        let l = nd.lattice.as_ref()?;
+        let mut best = (f64::NEG_INFINITY, None);
+        for &c in &nd.children {
+            let cn = &self.nodes[c as usize];
+            let x = cn.prefix[lvl];
+            if x == NONE || cn.terminal.is_some() || l.nodes[x as usize].kind == Kind::Dead {
+                continue;
+            }
+            let sd = (a / f64::from(cn.n.max(1)) + b).sqrt();
+            let (u, v): (f64, f64) = (self.rng.gen::<f64>().max(1e-12), self.rng.gen());
+            let z = (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos();
+            let draw = 1.0 - cn.q() + sd * z;
+            if draw > best.0 {
+                best = (draw, Some(x));
+            }
+        }
+        best.1
+    }
+
+    /// A visit's first choice of option `t` (the last on its path): its
+    /// value -- its own tier-1 value if requested (replacing the one it was
+    /// found with), else the one it was found with -- now backed up above it.
+    fn choose_option(&mut self, vis: &Visit, t: u32) {
+        let nd = &mut self.nodes[t as usize];
+        nd.option = false;
+        if let Some(v) = nd.fresh_v.take() {
+            nd.w = f64::from(v) * f64::from(nd.n.max(1));
+            if let Some(e) = nd.log.first_mut() {
+                e.1 = v;
+            }
+        }
+        let v = nd.q();
+        self.end_visit(vis);
+        let p = &vis.path[..vis.path.len() - 1];
+        for &a in p {
+            self.nodes[a as usize].pending -= 1;
+            self.nodes[a as usize].chose += 1;
+        }
+        let p = p.to_vec();
+        self.backup(&p, 1.0 - v);
+        self.stats.visits += 1;
+        self.stats.options_chosen += 1;
+    }
+
+    /// Whether a widening descent at node `wt`, `d` commitments in with
+    /// kid value `kv` (for `wt`'s mover), is unlikely to beat `wt`'s best
+    /// child ([`T1Params::abort_z`]). Never at a node without children.
+    fn abort_widening(&self, wt: u32, d: u16, kv: f32) -> bool {
+        let p = &self.params;
+        let best = self.nodes[wt as usize]
+            .children
+            .iter()
+            .map(|&c| 1.0 - self.nodes[c as usize].q())
+            .fold(f64::NEG_INFINITY, f64::max);
+        if !best.is_finite() {
+            return false;
+        }
+        let sd = (f64::from(p.abort_s0) + f64::from(p.abort_s1) / f64::from(d.max(1))).sqrt();
+        f64::from(kv - p.abort_bias) + f64::from(p.abort_z) * sd < best
+    }
+
+    /// One widening descent's line in the `LATTICE_DUMP_WIDEN` file: whether
+    /// at the root, the node's children, its best child's value and its
+    /// most visited child's (for its mover), the outcome (the new turn's
+    /// value and whether it was new, or "abort"), then its partial values.
+    fn dump_widen(&self, wt: u32, trace: &[(u16, f32)], out: Option<(f32, bool)>) {
+        use std::io::Write;
+        let nd = &self.nodes[wt as usize];
+        let vals = nd.children.iter().map(|&c| {
+            let cn = &self.nodes[c as usize];
+            (cn.n, 1.0 - cn.q())
+        });
+        let best = vals.clone().map(|e| e.1).fold(f64::NAN, f64::max);
+        let lead = vals
+            .max_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))
+            .map_or(f64::NAN, |e| e.1);
+        let mut line = format!(
+            "{} {} {} {:.4} {:.4} ",
+            u8::from(wt == 0),
+            nd.n,
+            nd.children.len(),
+            best,
+            lead
+        );
+        match out {
+            Some((v, fresh)) => line += &format!("{v:.4} {}", u8::from(fresh)),
+            None => line += "nan 2",
+        }
+        for &(d, v) in trace {
+            line += &format!(" {d}:{v:.4}");
+        }
+        line.push('\n');
+        if let Some(f) = WIDEN_DUMP.lock().unwrap().as_mut() {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+
+    /// Thompson sampling at node `t`: a draw from each child's value
+    /// (for `t`'s mover) and from the widening arm; the best draw wins. At
+    /// the root with `ts_beta` < 1, top-two sampling: the winner with
+    /// probability `ts_beta`, else the first other winner of fresh draws.
+    fn ts_choose(&mut self, t: u32) -> TsPick {
+        use rand::Rng;
+        let p = &self.params;
+        let nd = &self.nodes[t as usize];
+        let can_widen = !p.ts_select_only && !nd.widen_done && nd.widening < p.ts_max_widening;
+        let have = nd.children.len() as u32 + nd.widening;
+        let floor = if p.ts_floor_c > 0.0 {
+            (f64::from(p.ts_floor_c)
+                * f64::from(self.pw_visits(t).max(1)).powf(f64::from(p.pw_alpha)))
+            .ceil() as u32
+        } else {
+            0
+        };
+        if can_widen && have < p.ts_min_children {
+            return TsPick::Widen;
+        }
+        // Below the floor, widen as progressive widening would, however many
+        // widenings are already in flight (`have` counts them), rather than
+        // spill the visits onto the children found so far.
+        if !p.ts_select_only && !nd.widen_done && have < floor {
+            return TsPick::Widen;
+        }
+        if nd.children.is_empty() {
+            return if can_widen {
+                TsPick::Widen
+            } else {
+                TsPick::Nothing
+            };
+        }
+        if let Some(head) = p.ts_cdf.clone() {
+            return self.ts_cdf_choose(t, &head, can_widen);
+        }
+        let (a, b, drift) = (f64::from(p.ts_a), f64::from(p.ts_b), f64::from(p.ts_drift));
+        let sd1 = (a + b).sqrt();
+        // Arms: the children (mean and sd for the parent's mover), then
+        // the widening arm's first values to draw from.
+        let arms: Vec<(u32, f64, f64)> = nd
+            .children
+            .iter()
+            .map(|&c| {
+                let cn = &self.nodes[c as usize];
+                let n = f64::from(cn.n.max(1));
+                (c, 1.0 - cn.q() + drift / n, (a / n + b).sqrt())
+            })
+            .collect();
+        let firsts: Vec<f64> = if can_widen {
+            nd.children
+                .iter()
+                .filter_map(|&c| {
+                    self.nodes[c as usize]
+                        .log
+                        .first()
+                        .map(|e| 1.0 - f64::from(e.1) + drift)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let beta = if t == 0 { f64::from(p.ts_beta) } else { 1.0 };
+        fn normal(rng: &mut rand_chacha::ChaCha8Rng) -> f64 {
+            // Box-Muller.
+            let (u, v): (f64, f64) = (rng.gen::<f64>().max(1e-12), rng.gen());
+            (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
+        }
+        // One round of draws: the winning arm (children by index, the
+        // widening arm as arms.len()).
+        let draw = |rng: &mut rand_chacha::ChaCha8Rng| -> usize {
+            let mut best = (f64::NEG_INFINITY, 0);
+            for (i, &(_, m, sd)) in arms.iter().enumerate() {
+                let x = m + sd * normal(rng);
+                if x > best.0 {
+                    best = (x, i);
+                }
+            }
+            if !firsts.is_empty() {
+                let x = firsts[rng.gen_range(0..firsts.len())] + sd1 * normal(rng);
+                if x > best.0 {
+                    best = (x, arms.len());
+                }
+            }
+            best.1
+        };
+        let rng = &mut self.rng;
+        let lead = draw(rng);
+        let mut win = lead;
+        if beta < 1.0 && rng.gen::<f64>() >= beta {
+            for _ in 0..32 {
+                let w = draw(rng);
+                if w != lead {
+                    win = w;
+                    break;
+                }
+            }
+        }
+        if win == arms.len() {
+            TsPick::Widen
+        } else {
+            TsPick::Child(arms[win].0)
+        }
+    }
+
+    /// Node `t`'s CDF ([`T1Params::ts_cdf`]), from its trunk image (a root
+    /// keeps its own in its lattice); computed once.
+    fn node_dist(&mut self, t: u32, head: &crate::cdf::CdfHead) -> Option<crate::cdf::Dist> {
+        let nd = &self.nodes[t as usize];
+        if let Some(d) = &nd.cdf {
+            return Some((**d).clone());
+        }
+        let trunk = nd
+            .trunk
+            .as_ref()
+            .or_else(|| nd.lattice.as_ref().and_then(|l| l.trunk.as_ref()))?;
+        let d = head.dist(trunk)?;
+        self.nodes[t as usize].cdf = Some(Box::new(d.clone()));
+        Some(d)
+    }
+
+    /// [`Self::ts_choose`] with the CDF head's distributions.
+    fn ts_cdf_choose(&mut self, t: u32, head: &crate::cdf::CdfHead, can_widen: bool) -> TsPick {
+        use rand::Rng;
+        let k0 = f64::from(self.params.ts_k0.max(1e-3));
+        let (a, b) = (f64::from(self.params.ts_a), f64::from(self.params.ts_b));
+        let kids = self.nodes[t as usize].children.clone();
+        // Per arm: centre and spread scale for the parent's mover, and the
+        // distribution whose deviations from its mean are drawn (negated:
+        // a child's CDF is for its own mover).
+        let mut arms: Vec<(u32, f64, f64, Option<crate::cdf::Dist>)> =
+            Vec::with_capacity(kids.len());
+        for &c in &kids {
+            let d = self.node_dist(c, head);
+            let cn = &self.nodes[c as usize];
+            let n = f64::from(cn.n.max(1));
+            let shrink = (k0 / (k0 + n - 1.0)).sqrt();
+            let gauss = (a / n + b).sqrt();
+            arms.push((c, 1.0 - cn.q(), if d.is_some() { shrink } else { gauss }, d));
+        }
+        let widen_arm = if can_widen {
+            let v0 = self.nodes[t as usize].log.first().map(|e| f64::from(e.1));
+            v0.zip(self.node_dist(t, head))
+        } else {
+            None
+        };
+        let beta = if t == 0 {
+            f64::from(self.params.ts_beta)
+        } else {
+            1.0
+        };
+        fn normal(rng: &mut rand_chacha::ChaCha8Rng) -> f64 {
+            let (u, v): (f64, f64) = (rng.gen::<f64>().max(1e-12), rng.gen());
+            (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
+        }
+        let draw = |rng: &mut rand_chacha::ChaCha8Rng| -> usize {
+            let mut best = (f64::NEG_INFINITY, 0);
+            for (i, (_, m, sc, d)) in arms.iter().enumerate() {
+                let x = match d {
+                    Some(d) => m - (d.quantile(rng.gen_range(1e-6..1.0 - 1e-6)) - d.mean()) * sc,
+                    None => m + sc * normal(rng),
+                };
+                if x > best.0 {
+                    best = (x, i);
+                }
+            }
+            if let Some((v0, d)) = &widen_arm {
+                let x = f64::from(*v0) + d.quantile(rng.gen_range(1e-6..1.0 - 1e-6)) - d.mean();
+                if x > best.0 {
+                    best = (x, arms.len());
+                }
+            }
+            best.1
+        };
+        let rng = &mut self.rng;
+        let lead = draw(rng);
+        let mut win = lead;
+        if beta < 1.0 && rng.gen::<f64>() >= beta {
+            for _ in 0..32 {
+                let w = draw(rng);
+                if w != lead {
+                    win = w;
+                    break;
+                }
+            }
+        }
+        if win == arms.len() {
+            TsPick::Widen
+        } else {
+            TsPick::Child(arms[win].0)
+        }
+    }
+
     /// The most visited root child (ties: higher mean value).
     pub fn best_child(&self) -> Option<u32> {
         let root = &self.nodes[0];
@@ -902,6 +1660,39 @@ mod tests {
     use super::*;
     use crate::game::MinionsState;
     use crate::lattice::tests::HashLatticeEval;
+
+    /// Power-mean backup: every inner node's value is the power mean of its
+    /// children's (and its own first value), up to date after the search,
+    /// with 8 visits in flight as with 1.
+    #[test]
+    fn tier1_power_mean() {
+        for (inflight, bp) in [(1, 4.0), (8, 4.0), (8, f64::INFINITY)] {
+            let s = StepState::begin(&MinionsState::with_bid(0), 7);
+            let p = T1Params {
+                backup_p: bp,
+                ..T1Params::default()
+            };
+            let mut t = Tier1::new(s, p);
+            t.run_inflight(&HashLatticeEval, 300, inflight).unwrap();
+            let mut inner = 0;
+            for i in 0..t.nodes.len() {
+                let nd = &t.nodes[i];
+                assert!((0.0..=1.0).contains(&nd.q()), "node {i} q {}", nd.q());
+                if nd.terminal.is_some() || nd.children.is_empty() {
+                    assert!(nd.pm.is_none());
+                    continue;
+                }
+                inner += 1;
+                let before = nd.pm.expect("inner node without a power mean");
+                t.power_mean(i as u32);
+                assert!(
+                    (t.nodes[i].pm.unwrap() - before).abs() < 1e-9,
+                    "node {i} stale"
+                );
+            }
+            assert!(inner > 10, "{inner} inner nodes");
+        }
+    }
 
     /// Visits add up, every node's visit count is its creation plus its
     /// children's, values are probabilities, and the root widens roughly
@@ -941,6 +1732,64 @@ mod tests {
             }
         }
         assert!(t.nodes.iter().all(|n| n.widening == 0));
+        // Discovery order: a node's children were found 1st..kth, one per
+        // visit (one visit in flight), each during an earlier visit than the
+        // next and none after the node's last.
+        for (i, nd) in t.nodes.iter().enumerate() {
+            let mut f: Vec<(u32, u32)> = nd
+                .children
+                .iter()
+                .map(|&c| (t.nodes[c as usize].found, t.nodes[c as usize].found_visit))
+                .collect();
+            f.sort_unstable();
+            assert!(
+                f.iter().enumerate().all(|(k, x)| x.0 == k as u32 + 1),
+                "node {i} found {f:?}"
+            );
+            assert!(
+                f.windows(2).all(|w| w[0].1 < w[1].1),
+                "node {i} found {f:?}"
+            );
+            assert!(
+                f.iter().all(|x| x.1 >= 1 && x.1 <= nd.n),
+                "node {i} found {f:?}"
+            );
+        }
+        // Visit logs: every node's log is its n and w, in visit order; one
+        // visit at a time, a child's first visit is its found_visit-th of the
+        // parent's; and the tree after k visits adds up like the whole one.
+        assert_eq!(t.visits_done, 200);
+        for (i, nd) in t.nodes.iter().enumerate() {
+            assert_eq!(nd.log.len() as u32, nd.n, "node {i} log");
+            let w: f64 = nd.log.iter().map(|e| f64::from(e.1)).sum();
+            assert!((w - nd.w).abs() < 1e-3, "node {i} log w {w} vs {}", nd.w);
+            assert!(
+                nd.log.windows(2).all(|x| x[0].0 < x[1].0),
+                "node {i} log order"
+            );
+            if i > 0 {
+                let c = i as u32;
+                assert_eq!(
+                    t.parent_visit_index(c, nd.log[0].0),
+                    nd.found_visit,
+                    "node {i}"
+                );
+            }
+        }
+        for k in [1, 17, 100, 200] {
+            assert_eq!(t.visits_upto(0, k).0, k + 1, "root after {k}");
+            for (i, nd) in t.nodes.iter().enumerate() {
+                if nd.terminal.is_some() {
+                    continue;
+                }
+                let (n, _) = t.visits_upto(i as u32, k);
+                let kids: u32 = nd.children.iter().map(|&c| t.visits_upto(c, k).0).sum();
+                assert!(
+                    n == 0 || n == 1 + kids,
+                    "node {i} after {k}: {n} vs 1 + {kids}"
+                );
+            }
+        }
         let pri = t.priors(0);
         assert!((pri.iter().sum::<f64>() - 1.0).abs() < 1e-9);
         eprintln!("{:?} root q {:.3}", t.stats, t.root_value());
@@ -949,6 +1798,206 @@ mod tests {
     /// Restricting the root to a lattice node below it keeps exactly the
     /// turns including that node's commitments (with their statistics), and
     /// later visits find only such turns; `unrestrict` undoes it.
+    #[test]
+    fn tier1_thompson() {
+        // Thompson-sampling selection and widening: the visit invariants
+        // hold, serially and with visits in flight, the search is
+        // reproducible, and it widens less than progressive widening.
+        let p = T1Params {
+            ts: true,
+            ..T1Params::default()
+        };
+        let run = |inflight: usize| {
+            let s = StepState::begin(&MinionsState::with_bid(0), 7);
+            let mut t = Tier1::new(s, p.clone());
+            if inflight == 0 {
+                t.run(&HashLatticeEval, 300).unwrap();
+            } else {
+                t.run_inflight(&HashLatticeEval, 300, inflight).unwrap();
+            }
+            t
+        };
+        for inflight in [0, 8] {
+            let t = run(inflight);
+            let root = &t.nodes[0];
+            assert_eq!(root.n, 301, "root visits (in flight {inflight})");
+            assert!(root.children.len() >= 2);
+            for (i, nd) in t.nodes.iter().enumerate() {
+                if nd.terminal.is_none() {
+                    let kids: u32 = nd.children.iter().map(|&c| t.nodes[c as usize].n).sum();
+                    assert_eq!(nd.n, 1 + kids, "node {i} (in flight {inflight})");
+                }
+            }
+            assert!(t.best_child().is_some());
+        }
+        // Selection only: widening is progressive widening's, exactly.
+        for inflight in [0usize, 8] {
+            let ps = T1Params {
+                ts: true,
+                ts_select_only: true,
+                pw_c: 16.0,
+                pw_alpha: 0.5,
+                ..T1Params::default()
+            };
+            let s = StepState::begin(&MinionsState::with_bid(0), 7);
+            let mut t = Tier1::new(s, ps);
+            if inflight == 0 {
+                t.run(&HashLatticeEval, 300).unwrap();
+            } else {
+                t.run_inflight(&HashLatticeEval, 300, inflight).unwrap();
+            }
+            assert_eq!(t.nodes[0].n, 301);
+            for (i, nd) in t.nodes.iter().enumerate() {
+                if nd.terminal.is_none() {
+                    let kids: u32 = nd.children.iter().map(|&c| t.nodes[c as usize].n).sum();
+                    assert_eq!(
+                        nd.n,
+                        1 + kids,
+                        "node {i} (select only, in flight {inflight})"
+                    );
+                }
+            }
+        }
+        let (a, b) = (run(0), run(0));
+        assert_eq!(a.best_child(), b.best_child());
+        assert_eq!(a.nodes.len(), b.nodes.len());
+        let s = StepState::begin(&MinionsState::with_bid(0), 7);
+        let mut pw = Tier1::new(
+            s,
+            T1Params {
+                pw_c: 16.0,
+                pw_alpha: 0.5,
+                ..T1Params::default()
+            },
+        );
+        pw.run(&HashLatticeEval, 300).unwrap();
+        eprintln!(
+            "root children: thompson {} vs pw16 {}",
+            a.nodes[0].children.len(),
+            pw.nodes[0].children.len()
+        );
+    }
+
+    #[test]
+    fn tier1_widen_variants() {
+        // Options (widening values backed up only once chosen; also valued
+        // by tier 2, then replaced by their own tier-1 value when chosen),
+        // tier-2 sink values, early-stopped widenings and reused partial
+        // turns: visits add up (a node's visits are
+        // its own plus its chosen children's), serially and in flight.
+        let base = T1Params {
+            pw_c: 16.0,
+            pw_alpha: 0.5,
+            ..T1Params::default()
+        };
+        let variants = [
+            T1Params {
+                widen_option: true,
+                ..base.clone()
+            },
+            T1Params {
+                widen_option: true,
+                option_pw_through: true,
+                ..base.clone()
+            },
+            T1Params {
+                sink_from_kid: true,
+                ..base.clone()
+            },
+            T1Params {
+                widen_option: true,
+                option_value1: true,
+                sink_from_kid: true,
+                ..base.clone()
+            },
+            T1Params {
+                abort_z: 1.0,
+                ..base.clone()
+            },
+            T1Params {
+                reuse_p: 0.5,
+                ..base.clone()
+            },
+            T1Params {
+                reuse_p: 0.5,
+                reuse_level: 2,
+                ..base.clone()
+            },
+        ];
+        for (vi, p) in variants.iter().enumerate() {
+            for inflight in [0usize, 8] {
+                let s = StepState::begin(&MinionsState::with_bid(0), 7);
+                let mut t = Tier1::new(s, p.clone());
+                if inflight == 0 {
+                    t.run(&HashLatticeEval, 300).unwrap();
+                } else {
+                    t.run_inflight(&HashLatticeEval, 300, inflight).unwrap();
+                }
+                let tag = format!("variant {vi}, in flight {inflight}");
+                assert_eq!(t.stats.visits, 300, "{tag}");
+                assert!(t.best_child().is_some(), "{tag}");
+                assert_eq!(t.root_inflight, 0, "{tag}");
+                for (i, nd) in t.nodes.iter().enumerate() {
+                    assert_eq!(nd.widening, 0, "node {i}, {tag}");
+                    assert!(!nd.value_pending && nd.fresh_v.is_none(), "node {i}, {tag}");
+                    if nd.terminal.is_none() {
+                        let kids: u32 = nd
+                            .children
+                            .iter()
+                            .map(|&c| &t.nodes[c as usize])
+                            .filter(|c| !c.option)
+                            .map(|c| c.n)
+                            .sum();
+                        assert_eq!(nd.n, 1 + kids, "node {i}, {tag}");
+                    }
+                    let opts = nd
+                        .children
+                        .iter()
+                        .map(|&c| {
+                            let c = &t.nodes[c as usize];
+                            c.pending + u32::from(c.option)
+                        })
+                        .sum::<u32>();
+                    assert_eq!(nd.pending, opts, "pending at node {i}, {tag}");
+                }
+                let opts = t.nodes.iter().filter(|n| n.option).count() as u64;
+                eprintln!(
+                    "{tag}: root n {} children {} options left {opts} chosen {} aborted {}",
+                    t.nodes[0].n,
+                    t.nodes[0].children.len(),
+                    t.stats.options_chosen,
+                    t.stats.widen_early_aborted
+                );
+                if p.widen_option {
+                    let r = &t.nodes[0];
+                    assert_eq!(r.n + r.pending + r.chose, 301, "{tag}");
+                    if !p.option_pw_through {
+                        // Each node takes pw_c options before its first
+                        // choice; counting every visit through it chose 1.
+                        assert!(t.stats.options_chosen >= 10, "{tag}");
+                    }
+                } else {
+                    assert_eq!(t.nodes[0].n, 301, "{tag}");
+                }
+                if p.abort_z > 0.0 {
+                    assert!(t.stats.widen_early_aborted > 0, "{tag}");
+                }
+                if p.reuse_p > 0.0 {
+                    let pre = |l: usize| t.nodes.iter().filter(|n| n.prefix[l] != NONE).count();
+                    eprintln!("{tag}: prefixes known {} / {}", pre(0), pre(1));
+                    // The opening's turns have no spawns, so no attacks-and-
+                    // moves node (a sink is the next turn's start): level 2
+                    // cannot reuse there.
+                    assert!(p.reuse_level == 2 || t.stats.widen_reused > 0, "{tag}");
+                    eprintln!(
+                        "{tag}: reused {} exhausted {}",
+                        t.stats.widen_reused, t.stats.reuse_exhausted
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn tier1_restrict_root() {
         let s = StepState::begin(&MinionsState::with_bid(0), 7);
@@ -1009,6 +2058,16 @@ mod tests {
         assert!(
             t.nodes[0].children.len() > kept,
             "no new turns below the node"
+        );
+        // The discovery count runs on through the restriction: turns found
+        // after it come after all `before` found before it.
+        let late: Vec<u32> = t.nodes[0].children[kept..]
+            .iter()
+            .map(|&ch| t.nodes[ch as usize].found)
+            .collect();
+        assert!(
+            late.iter().all(|&f| f as usize > before),
+            "{late:?} vs {before}"
         );
         t.unrestrict();
         assert_eq!(t.nodes[0].children.len(), before);

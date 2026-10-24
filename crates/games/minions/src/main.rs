@@ -59,18 +59,20 @@ enum Cmd {
         #[arg(long, default_value_t = 32)]
         steps_heads: usize,
         /// Play the "net" seat with the lattice player instead: a lattice
-        /// net dir or player spec as steps-match takes it (`vprior=100:<dir>`
-        /// for the uniform tier-1 prior), at --lattice-n1 tier-1 visits a
-        /// turn (the UI's max_visits overrides it).
+        /// net dir or player spec as steps-match takes it, at --lattice-n1
+        /// tier-1 visits a turn (the UI's max_visits overrides it). A bare
+        /// dir searches as the cycle's gates do: `pw=16/0.5:vprior=100:<dir>`
+        /// (tier-1 widening ceil(16 N^0.5), value prior tau 100), 800 visits,
+        /// 16 in flight. The panel can change all of it.
         #[arg(long)]
         lattice_net: Option<String>,
-        #[arg(long, default_value_t = 400)]
+        #[arg(long, default_value_t = 800)]
         lattice_n1: u32,
         /// Tier-1 visits in flight per search of the lattice seat. Before
         /// the widening fix (visits wait for a pending widening; the root
         /// counts its visits in flight) 64 put 79 of 400 visits on turns
         /// with Q < 0.3 (serial: 6); with it, 16 put 8 and 64 put 19.
-        #[arg(long, default_value_t = 32)]
+        #[arg(long, default_value_t = 16)]
         lattice_inflight: usize,
         /// Where the lattice panel's JSON is served (web: /latapi).
         #[arg(long, default_value = "127.0.0.1:7107")]
@@ -692,6 +694,68 @@ enum Cmd {
         #[arg(long, default_value_t = 8)]
         threads: usize,
     },
+    /// Tier-1 search strategies on the same positions (`pickbench`): pick
+    /// mode records each position's pick at visit checkpoints and saves the
+    /// positions they lead to; `--reference` scores positions with a full
+    /// search into a cache.
+    /// The saved deep trees' root turns rebuilt and valued with their trunk
+    /// images (`pickbench::dump_root_states`), for heads outside the search
+    /// (the --cdf head).
+    DeepStates {
+        /// A deep run's directory (with deep.json and trees/).
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        out: String,
+        #[arg(long, default_value_t = 12)]
+        threads: usize,
+        /// Value the turns with this lattice net instead of the run's own
+        /// (the turns are rebuilt from their commitments either way).
+        #[arg(long)]
+        net: Option<String>,
+    },
+    LatticePick {
+        /// Lattice player spec, as matches take (a bare net dir gets the
+        /// cycle's `pw=16/0.5:vprior=100:`).
+        #[arg(long)]
+        spec: String,
+        /// Opening pool(s) (comma-separated with --reference).
+        #[arg(long)]
+        positions: String,
+        #[arg(long, default_value_t = 0)]
+        first: usize,
+        #[arg(long, default_value_t = 500)]
+        count: usize,
+        /// Visits of the reference search, or of pick mode's last checkpoint.
+        #[arg(long, default_value_t = 800)]
+        n1: u32,
+        #[arg(long, default_value_t = 8)]
+        inflight: usize,
+        #[arg(long, default_value = "25,50,100,200,400,800")]
+        checkpoints: String,
+        #[arg(long, default_value_t = 16)]
+        threads: usize,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Pick mode: the JSON lines out, and the pool of reached positions.
+        #[arg(long, default_value = "")]
+        out: String,
+        #[arg(long, default_value = "")]
+        refs: String,
+        #[arg(long)]
+        reference: bool,
+        /// Reference mode: the cache of scored positions (appended).
+        #[arg(long, default_value = "")]
+        cache: String,
+        /// Pick mode: save each position's whole tier-1 tree in this
+        /// directory (`pickbench::save_tree`).
+        #[arg(long, default_value = "")]
+        save_trees: String,
+        /// With --save-trees: also save the lattices of tier-1 nodes at most
+        /// this deep (root 0; -1: none).
+        #[arg(long, default_value_t = -1)]
+        save_lattice_depth: i64,
+    },
     StepsMatch {
         #[arg(long)]
         a: String,
@@ -905,6 +969,10 @@ enum Cmd {
         pw_c: f32,
         #[arg(long, default_value_t = 0.5)]
         pw_alpha: f32,
+        /// Tier-1 power-mean backup exponent (`T1Params::backup_p`; 0 =
+        /// means, inf = max); the records' tier-1 targets follow it.
+        #[arg(long, default_value_t = 0.0)]
+        backup_p: f64,
         #[arg(long, default_value_t = 20)]
         retries: u32,
         /// Tier-1 children's priors from their energies (lattice-view nets
@@ -1033,12 +1101,20 @@ enum Cmd {
         /// past every bucket run plainly.
         #[arg(long)]
         cuda_graph: bool,
+        /// Lattice nets: cache tier-2 expansions across lattices, up to this
+        /// many MB (0: off). Exact: a hit returns the outputs the net gave.
+        #[arg(long, default_value_t = 0)]
+        t2_cache_mb: usize,
         #[arg(long, default_value_t = 20000)]
         chunk_records: usize,
         /// Also record non-root tier-1 turns with at least this many visits
         /// as tier-1 value targets (0 = roots only).
         #[arg(long, default_value_t = 16)]
         t1_min_visits: u32,
+        /// Tier-2 records back-filled from each searched turn's tier-1
+        /// search, at most this many a turn, in t2b/ (`GenConfig::t2_backfill`; 0 = none).
+        #[arg(long, default_value_t = 0)]
+        t2_backfill: u32,
         /// Also record tier-2 nodes, and their kids with at least this many
         /// visits, as tier-1 value targets on partial-turn views (0 = none).
         #[arg(long, default_value_t = 0)]
@@ -1332,11 +1408,48 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
         Some(s) => (s, true),
         None => (spec, false),
     };
+    // `ts:<spec>` / `ts=<beta>/<min children>/<a>/<b>/<drift>/<floor c>/<select only>:<spec>`: Thompson-
+    // sampling selection and widening (`T1Params::ts`); unset fields keep
+    // their defaults.
+    let (spec, ts) = if let Some(r) = spec.strip_prefix("ts:") {
+        (r, Some(Vec::new()))
+    } else if let Some((t, r)) = spec.strip_prefix("ts=").and_then(|r| r.split_once(':')) {
+        (r, Some(t.split('/').map(|x| x.parse::<f32>()).collect::<Result<Vec<_>, _>>()?))
+    } else {
+        (spec, None)
+    };
+    // `tscdf:` / `tscdf=<k0>:`: Thompson sampling (as `ts:`) with each
+    // node's distribution from the net's --cdf head (`<lattice dir>/cdf.bin`,
+    // python/minions_cdf_export.py); k0 shrinks a child's spread with visits.
+    let (spec, tscdf) = if let Some(r) = spec.strip_prefix("tscdf:") {
+        (r, Some(1.0f32))
+    } else if let Some((t, r)) = spec.strip_prefix("tscdf=").and_then(|r| r.split_once(':')) {
+        (r, Some(t.parse::<f32>()?))
+    } else {
+        (spec, None)
+    };
     // `energy:<lattice dir>`: tier-1 priors from the net's energies;
     // `vprior=<tau>:<lattice dir>`: from the children's static values.
     let (spec, energy) = match spec.strip_prefix("energy:") {
         Some(s) => (s, true),
         None => (spec, false),
+    };
+    // `t1x=<key>=<value>,...:<spec>`: tier-1 widening variants (the user's
+    // 2026-10-23 list), each alone or together: wopt (widening values are
+    // options), ov1 (with wopt, a child's first visit replaces its value by
+    // its own tier-1 value), skid (new turns valued by the tier-2 kid value), az/as0/as1
+    // (early-stopped widenings, `T1Params::abort_z`), rp/rl (widenings from
+    // a child's partial turn, `T1Params::reuse_p`).
+    let (spec, t1x) = match spec.strip_prefix("t1x=").and_then(|r| r.split_once(':')) {
+        Some((x, r)) => {
+            let mut kv = Vec::new();
+            for e in x.split(',') {
+                let (k, v) = e.split_once('=').ok_or_else(|| anyhow::anyhow!("t1x: {e}: want key=value"))?;
+                kv.push((k.to_string(), v.parse::<f32>()?));
+            }
+            (r, kv)
+        }
+        None => (spec, Vec::new()),
     };
     let (spec, vtau) = match spec.strip_prefix("vprior=").and_then(|r| r.split_once(':')) {
         Some((t, s)) => (s, t.parse::<f32>()?),
@@ -1346,13 +1459,60 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
     if !dir.join("tier1.onnx").is_file() {
         return Ok((spec.to_string(), None));
     }
-    let mut ev = minions_engine::lattice_ort::OrtLatticeEval::load(dir, "trt", true, 1)?;
+    // LATTICE_SESSIONS: runner sessions for matches and tools (lattice-gen has --lattice-sessions).
+    let sessions = std::env::var("LATTICE_SESSIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let mut ev = minions_engine::lattice_ort::OrtLatticeEval::load(dir, "trt", true, sessions)?;
     ev.set_t2_prior(t2temp, t2vtau);
     let eval = std::sync::Arc::new(ev);
     let mut params = minions_engine::tier1::T1Params { energy_prior: energy, value_prior_tau: vtau, random_order, quick, shadow_quick, ..Default::default() };
     if let Some((c, a)) = pw {
         params.pw_c = c;
         params.pw_alpha = a;
+    }
+    if let Some(v) = ts {
+        params.ts = true;
+        if let Some(&x) = v.first() {
+            params.ts_beta = x;
+        }
+        if let Some(&x) = v.get(1) {
+            params.ts_min_children = x as u32;
+        }
+        if let Some(&x) = v.get(2) {
+            params.ts_a = x;
+        }
+        if let Some(&x) = v.get(3) {
+            params.ts_b = x;
+        }
+        if let Some(&x) = v.get(4) {
+            params.ts_drift = x;
+        }
+        if let Some(&x) = v.get(5) {
+            params.ts_floor_c = x;
+        }
+        if let Some(&x) = v.get(6) {
+            params.ts_select_only = x != 0.0;
+        }
+    }
+    if let Some(k0) = tscdf {
+        params.ts = true;
+        params.ts_k0 = k0;
+        params.ts_cdf = Some(std::sync::Arc::new(minions_engine::cdf::CdfHead::load(&dir.join("cdf.bin"))?));
+    }
+    for (k, v) in &t1x {
+        match k.as_str() {
+            "wopt" => params.widen_option = *v != 0.0,
+            "ov1" => params.option_value1 = *v != 0.0,
+            "skid" => params.sink_from_kid = *v != 0.0,
+            "az" => params.abort_z = *v,
+            "as0" => params.abort_s0 = *v,
+            "as1" => params.abort_s1 = *v,
+            "ab" => params.abort_bias = *v,
+            "wthru" => params.option_pw_through = *v != 0.0,
+            "rp" => params.reuse_p = *v,
+            "bp" => params.backup_p = f64::from(*v),
+            "rl" => params.reuse_level = *v as u8,
+            _ => anyhow::bail!("t1x: unknown key {k}"),
+        }
     }
     let play = minions_engine::stepsp::LatticePlay { eval, n1, inflight, params, secs };
     Ok((dir.join("value_sparse.onnx").to_string_lossy().into_owned(), Some(play)))
@@ -1385,6 +1545,8 @@ async fn main() -> anyhow::Result<()> {
         } => {
             if let Some(spec) = lattice_net {
                 minions_engine::steps::LAZY_WITNESS.store(true, std::sync::atomic::Ordering::Relaxed);
+                // A bare dir: the cycle's gate settings (start_cycle.sh's PW_SPEC, VPRIOR).
+                let spec = if spec.contains(':') { spec } else { format!("pw=16/0.5:vprior=100:{spec}") };
                 let (name, play) = lattice_play(&spec, lattice_n1, lattice_inflight)?;
                 let play = play.ok_or_else(|| anyhow::anyhow!("{spec}: not a lattice player"))?;
                 eprintln!("net seat: lattice player {name}, n1 {lattice_n1}");
@@ -2017,6 +2179,41 @@ async fn main() -> anyhow::Result<()> {
             let states: Vec<_> = k.into_iter().map(|x| x.1).collect();
             minions_engine::latgen::save_pool(std::path::Path::new(&out), &states)?;
         }
+        Cmd::DeepStates { run, out, threads, net } => {
+            minions_engine::steps::LAZY_WITNESS.store(true, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::path::Path::new(&run);
+            let meta: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("deep.json"))?)?;
+            let spec = format!("{}:{}", meta["spec"].as_str().unwrap_or("pw=16/0.5:vprior=100"), net.as_deref().unwrap_or(meta["net"].as_str().unwrap_or_default()));
+            let (_, lat) = lattice_play(&spec, 800, 8)?;
+            let lp = lat.ok_or_else(|| anyhow::anyhow!("{spec}: not a lattice player"))?;
+            let pos = minions_engine::latgen::load_pool(&dir.join(meta["positions"].as_str().unwrap_or("../positions.bin")))?;
+            minions_engine::pickbench::dump_root_states(dir, &pos, meta["seed"].as_u64().unwrap_or(1), lp.eval.as_ref(), std::path::Path::new(&out), threads)?;
+        }
+        Cmd::LatticePick { spec, positions, first, count, n1, inflight, checkpoints, threads, seed, out, refs, reference, cache, save_trees, save_lattice_depth } => {
+            minions_engine::steps::LAZY_WITNESS.store(true, std::sync::atomic::Ordering::Relaxed);
+            let spec = if spec.contains(':') { spec } else { format!("pw=16/0.5:vprior=100:{spec}") };
+            let cps: Vec<u32> = checkpoints.split(',').map(|x| x.trim().parse()).collect::<Result<_, _>>()?;
+            let n1 = if reference { n1 } else { *cps.iter().max().unwrap_or(&n1) };
+            let (_, lat) = lattice_play(&spec, n1, inflight)?;
+            let lp = lat.ok_or_else(|| anyhow::anyhow!("{spec}: not a lattice player"))?;
+            let mut pos = Vec::new();
+            for p in positions.split(',') {
+                pos.extend(minions_engine::latgen::load_pool(std::path::Path::new(p))?);
+            }
+            eprintln!("lattice-pick: {spec}, {} positions loaded", pos.len());
+            if reference {
+                anyhow::ensure!(!cache.is_empty(), "--reference needs --cache");
+                minions_engine::pickbench::reference(&pos, &lp, threads, seed, std::path::Path::new(&cache))?;
+            } else {
+                anyhow::ensure!(!out.is_empty() && !refs.is_empty(), "pick mode needs --out and --refs");
+                let save_trees = (!save_trees.is_empty()).then(|| std::path::PathBuf::from(&save_trees));
+                if let Some(d) = &save_trees {
+                    std::fs::create_dir_all(d)?;
+                }
+                let cfg = minions_engine::pickbench::PickCfg { save_trees, lattice_depth: (save_lattice_depth >= 0).then_some(save_lattice_depth as u32), checkpoints: cps, threads, first, count, seed };
+                minions_engine::pickbench::pick(&pos, &lp, &cfg, std::path::Path::new(&out), std::path::Path::new(&refs))?;
+            }
+        }
         Cmd::StepsMatch { a, b, pairs, opening_turns, handicap, even_bid, opening_max, opening_decay, ep, seed, expansions, expansions_b, power, power_b, heads, threads, two_tier_a, two_tier_b, t2_c, t2_retries, t2_widen, n1, n1_b, lattice_inflight, lattice_inflight_b, no_lazy_witness, game_log, shadow, openings } => {
             minions_engine::steps::LAZY_WITNESS.store(!no_lazy_witness, std::sync::atomic::Ordering::Relaxed);
             if let Some(p) = &game_log {
@@ -2145,13 +2342,16 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Cmd::LatticeGen {
-            out, onnx, ep, batcher, workers, games, n1, inflight, n2, c1, c2, pw_c, pw_alpha, retries,
+            out, onnx, ep, batcher, workers, games, n1, inflight, n2, c1, c2, pw_c, pw_alpha, backup_p, retries,
             temp1, anchor, game_log, game_log_t2_every, from_start, random_handicap, handicap_std, handicap, ramp_secs, stepwise, step_search, step_n1, step_temp, step_dir_alpha, step_dir_frac, dir1_alpha, dir1_frac, temp2, dir2_alpha, dir2_frac, from_end_mean, from_end_median, start_turn_mean, start_turn_max, even_open_tau, even_open_tol, secs,
-            target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t1_min_visits, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, quick, pipeline, openings, open_workers, pool, refill_to,
+            target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, quick, pipeline, openings, open_workers, pool, refill_to,
         } => {
             minions_engine::steps::LAZY_WITNESS.store(!no_lazy_witness, std::sync::atomic::Ordering::Relaxed);
             if cuda_graph {
                 std::env::set_var("LATTICE_CUDA_GRAPH", "1");
+            }
+            if t2_cache_mb > 0 {
+                std::env::set_var("LATTICE_T2_CACHE_MB", t2_cache_mb.to_string());
             }
             // A directory is the lattice nets (tier1/tier2.onnx); a file a steps value net behind the bridge.
             let bridge: std::sync::Arc<dyn minions_engine::lattice::LatticeEval> = if std::path::Path::new(&onnx).is_dir() {
@@ -2173,7 +2373,7 @@ async fn main() -> anyhow::Result<()> {
                 games,
                 n1,
                 inflight1: inflight,
-                t1: minions_engine::tier1::T1Params { c_puct: c1, pw_c, pw_alpha, retries, c2, energy_prior, energy_temp, value_prior_tau, quick, ..Default::default() },
+                t1: minions_engine::tier1::T1Params { c_puct: c1, pw_c, pw_alpha, backup_p, retries, c2, energy_prior, energy_temp, value_prior_tau, quick, ..Default::default() },
                 walk: minions_engine::lattice::WalkParams {
                     n2,
                     c2,
@@ -2203,6 +2403,7 @@ async fn main() -> anyhow::Result<()> {
                 seed,
                 chunk_records,
                 t1_min_visits,
+                t2_backfill,
                 view_min_visits,
                 t2_from_t1,
                 distill_tau,

@@ -1339,11 +1339,14 @@ struct Flow {
 
 impl Flow {
     fn new(n: usize) -> Self {
+        // Room for ~4 edges a node up front: growing edge by edge was ~3% of
+        // the tier-2 phase's CPU in reallocations.
+        let m = 8 * n;
         Self {
             head: vec![u32::MAX; n],
-            to: Vec::new(),
-            cap: Vec::new(),
-            next: Vec::new(),
+            to: Vec::with_capacity(m),
+            cap: Vec::with_capacity(m),
+            next: Vec::with_capacity(m),
         }
     }
 
@@ -1533,7 +1536,7 @@ pub fn attack_part_fast(base: &MinionsState, spec: &TurnSpec) -> Option<MinionsS
 fn attack_part_fast_inner(base: &MinionsState, spec: &TurnSpec) -> Option<MinionsState> {
     let mut sp = *spec;
     sp.spawns = [0; NUM_CELLS];
-    let r = crate::turn::realize_attack(base, &sp);
+    let r = crate::turn::realize_attack_quiet(base, &sp);
     let s = r.next;
     if s.winner != 0 {
         return Some(s); // a won game needs nothing else declared to happen
@@ -3456,7 +3459,7 @@ fn attackers(
             MOVE_DEST[f as usize][k as usize]
         });
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(decided.len() + 4);
     for c in 0..NUM_CELLS as u8 {
         let Some((sd, u)) = base.piece_at(c) else {
             continue;

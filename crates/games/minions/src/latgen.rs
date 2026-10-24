@@ -111,6 +111,12 @@ pub struct GenConfig {
     /// Also record every non-root tier-1 node with at least this many
     /// visits as a tier-1 value target (0 = the root only).
     pub t1_min_visits: u32,
+    /// Tier-2 records back-filled from each searched turn's tier-1 search
+    /// (at most this many a turn, in t2b/; 0 = none): the root lattice's
+    /// expanded nodes with found turns below, the node's target the best
+    /// found turn's tier-1 value, each kid's the best below it (-1 if
+    /// none) and its visits the tier-1 visits below it (the prior target).
+    pub t2_backfill: u32,
     /// Also record each tier-2 record's node, and each of its kids, with at
     /// least this many sink returns below it as tier-1 value targets on
     /// their (partial turn) views, at the returns' mean: the targets a
@@ -309,6 +315,8 @@ pub fn save_pool(path: &Path, pool: &[StepState]) -> Result<()> {
 
 #[derive(Default)]
 pub struct GenCounters {
+    /// [`GenConfig::t2_backfill`] records written.
+    pub t2_backfilled: AtomicU64,
     pub games: AtomicU64,
     pub turns: AtomicU64,
     pub t1_records: AtomicU64,
@@ -675,6 +683,8 @@ struct Worker<'a> {
     t2w: ChunkWriter,
     /// Rooted records with mean targets (`RootedParams::mean_too`), in t2m/.
     t2m: Option<ChunkWriter>,
+    /// Back-filled tier-2 records ([`GenConfig::t2_backfill`]), in t2b/.
+    t2b: Option<ChunkWriter>,
     t1e: ChunkWriter,
     /// The opening phase: finished openings go here, not into searches.
     collect: Option<Vec<StepState>>,
@@ -770,6 +780,8 @@ impl Worker<'_> {
                     "q": (ch.n > 0).then(|| 1.0 - ch.q()),
                     "prior": pri.get(i),
                     "picked": c == pick,
+                    "found": ch.found,
+                    "found_visit": ch.found_visit,
                 })
             })
             .collect();
@@ -1309,6 +1321,9 @@ impl Worker<'_> {
             w.flush()?;
         }
         self.flush_logs()?;
+        if let Some(b) = self.t2b.as_mut() {
+            b.flush()?;
+        }
         self.t2w.flush()
     }
 
@@ -1357,6 +1372,7 @@ impl Worker<'_> {
     /// A searched turn's tier-1 records: the root's value, energy groups,
     /// and interior turns searched deeply enough.
     fn record_turn(&mut self, t1: &mut Tier1) -> Result<()> {
+        dump_t1_log(t1);
         let root = &t1.nodes[0];
         self.c.turns.fetch_add(1, Relaxed);
         let mut rec = Vec::new();
@@ -1422,6 +1438,9 @@ impl Worker<'_> {
             self.c.energy_groups.fetch_add(1, Relaxed);
         }
         self.c.t1_records.fetch_add(1, Relaxed);
+        if self.cfg.t2_backfill > 0 {
+            self.backfill_t2(t1)?;
+        }
         // Interior turns searched deeply enough are value targets too: each
         // turn's tree is fresh, so they repeat nothing.
         if self.cfg.t1_min_visits > 0 {
@@ -1449,6 +1468,83 @@ impl Worker<'_> {
                 self.c.t1_records.fetch_add(1, Relaxed);
             }
         }
+        Ok(())
+    }
+
+    /// [`GenConfig::t2_backfill`]: tier-2 records from the root lattice of a
+    /// finished tier-1 search, targets from the turns it found (values for
+    /// the lattice's mover), the most visited nodes first.
+    fn backfill_t2(&mut self, t1: &mut Tier1) -> Result<()> {
+        if t1.nodes[0].children.len() < 2 {
+            return Ok(());
+        }
+        let turns: Vec<(Key, f32, f32)> = t1.nodes[0]
+            .children
+            .iter()
+            .map(|&c| {
+                let ch = &t1.nodes[c as usize];
+                (
+                    t1.lattice(0).nodes[ch.sink as usize].key,
+                    (1.0 - ch.q()) as f32,
+                    ch.n as f32,
+                )
+            })
+            .collect();
+        let l = t1.lattice(0);
+        // (visits below, node) for expanded inner nodes with a turn below.
+        let mut cand: Vec<(f32, u32)> = Vec::new();
+        for (j, nd) in l.nodes.iter().enumerate() {
+            if nd.kind != Kind::Inner || !nd.expanded || nd.kids.len() < 2 {
+                continue;
+            }
+            let n: f32 = turns
+                .iter()
+                .filter(|t| t.0.includes(&nd.key))
+                .map(|t| t.2)
+                .sum();
+            if n > 0.0 {
+                cand.push((n, j as u32));
+            }
+        }
+        cand.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut k = 0;
+        for &(n, j) in cand.iter().take(self.cfg.t2_backfill as usize) {
+            let nd = &l.nodes[j as usize];
+            let below: Vec<&(Key, f32, f32)> =
+                turns.iter().filter(|t| t.0.includes(&nd.key)).collect();
+            let q = below.iter().map(|t| t.1).fold(f32::NEG_INFINITY, f32::max);
+            let kids = nd
+                .kids
+                .iter()
+                .filter(|kd| !kd.dead)
+                .map(|kd| {
+                    let (mut kn, mut kq, mut ks) = (0f32, f32::NEG_INFINITY, 0f32);
+                    for t in &below {
+                        if t.0.mask >> kd.var & 1 == 1 && t.0.get(kd.var as usize) == kd.choice {
+                            kn += t.2;
+                            kq = kq.max(t.1);
+                            ks += 1.0;
+                        }
+                    }
+                    (kd.cell, kd.choice, kn, if ks > 0.0 { kq } else { -1.0 }, ks)
+                })
+                .collect::<Vec<_>>();
+            if kids.iter().filter(|x| x.4 > 0.0).count() == 0 {
+                continue;
+            }
+            let rec = T2Record {
+                node: nd.state.clone(),
+                kids,
+                n,
+                q,
+                ns: below.len() as f32,
+            };
+            let lview = self.cfg.lview;
+            let w = self.t2b.as_mut().expect("t2b writer");
+            encode_t2(&l.start, &rec, w, lview)?;
+            k += 1;
+        }
+        self.c.t2_backfilled.fetch_add(k, Relaxed);
         Ok(())
     }
 
@@ -1925,6 +2021,9 @@ impl Worker<'_> {
             w.flush()?;
         }
         self.flush_logs()?;
+        if let Some(b) = self.t2b.as_mut() {
+            b.flush()?;
+        }
         self.t2w.flush()
     }
 
@@ -2236,6 +2335,18 @@ fn make_worker<'a>(
             x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
             x
         }),
+        t2b: (cfg.t2_backfill > 0).then(|| {
+            let mut x = ChunkWriter::new(
+                t2_dir.with_file_name("t2b"),
+                w,
+                b"MLT2",
+                T2_VERSION,
+                T2_REC_BYTES,
+                cfg.chunk_records,
+            );
+            x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
+            x
+        }),
         t1e: ChunkWriter::new(
             t1_dir.with_file_name("t1e"),
             w,
@@ -2263,6 +2374,9 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
     std::fs::create_dir_all(&t2_dir)?;
     if cfg.rooted.mean_too {
         std::fs::create_dir_all(cfg.out.join("t2m"))?;
+    }
+    if cfg.t2_backfill > 0 {
+        std::fs::create_dir_all(cfg.out.join("t2b"))?;
     }
     if cfg.lview {
         std::fs::create_dir_all(cfg.out.join("t1e"))?;
@@ -2397,7 +2511,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                 let ev = c.eval_ns.load(Relaxed) as f64;
                 let cpu = c.cpu_ns.load(Relaxed) as f64;
                 eprintln!(
-                    "  {el:.0}s: games {} ({} pooled) turns {} (+{} opening, {} steps, {} anchors), t1 {} ({} views) t2 {} ({:.0}/s), expansions {:.0}/s ({:.1} kids), values {:.0}/s, eval share {:.0}%, rounds {}",
+                    "  {el:.0}s: games {} ({} pooled) turns {} (+{} opening, {} steps, {} anchors), t1 {} ({} views, {} t2 back-filled) t2 {} ({:.0}/s), expansions {:.0}/s ({:.1} kids), values {:.0}/s, eval share {:.0}%, rounds {}",
                     c.games.load(Relaxed),
                     c.pooled.load(Relaxed),
                     c.turns.load(Relaxed),
@@ -2406,6 +2520,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                     c.anchors.load(Relaxed),
                     c.t1_records.load(Relaxed),
                     c.view_records.load(Relaxed),
+                    c.t2_backfilled.load(Relaxed),
                     t2r,
                     (t2r - last.3) as f64 / dt,
                     (ex - last.1) as f64 / dt,
@@ -2562,6 +2677,20 @@ fn rooted_phase(
             );
             v.truncate(want);
         }
+        // The same turn start's searches together (in random start order):
+        // they share nodes, which the tier-2 cache then still holds. The
+        // nodes searched are the same either way.
+        let fp = |s: &StepState| {
+            use std::hash::{BuildHasher, Hash, Hasher};
+            let mut h = foldhash::quality::FixedState::with_seed(cfg.seed).build_hasher();
+            let mut act = Vec::new();
+            let mut sc = [0f32; crate::steps::N_SCALARS];
+            crate::lview::node_features(s, &mut act, &mut sc);
+            act.hash(&mut h);
+            sc.map(f32::to_bits).hash(&mut h);
+            h.finish()
+        };
+        v.sort_by_cached_key(|(s, _)| fp(s));
         v.len()
     };
     let t0 = Instant::now();
@@ -2583,6 +2712,8 @@ fn rooted_phase(
         .map(|x| x.load(Relaxed))
         .collect();
     let hist0 = crate::lattice_ort::call_hist_snapshot();
+    let cache0 = crate::lattice_ort::t2_cache_snapshot();
+    crate::lattice_ort::T2_CACHE_ON.store(true, Relaxed);
     eprintln!(
         "  tier-2 phase: {n} nodes queued, {} searches per worker, n {} (min {} per kid), {}",
         cfg.rooted_tasks,
@@ -2674,6 +2805,10 @@ fn rooted_phase(
             crate::lattice_ort::call_hist_report(&hist0),
             crate::lattice_ort::cg_report()
         );
+        let cr = crate::lattice_ort::t2_cache_report(&cache0);
+        if !cr.is_empty() {
+            eprintln!("  tier-2 phase {cr}");
+        }
     }
     let a = *c.rooted_ediag.lock().unwrap();
     if a[5] > 0.0 {
@@ -2696,4 +2831,53 @@ fn rooted_phase(
         eprintln!("  tier-2 phase: time up, {dropped} nodes dropped");
     }
     Ok(())
+}
+
+/// LATTICE_DUMP_T1LOG=file: append each searched turn's value histories
+/// (the root's and its children's [`T1Node::log`], each for its own mover)
+/// to `file`, up to LATTICE_DUMP_T1LOG_MAX turns (3000). Per turn: u32 node
+/// count, then per node u32 kind (0 root, 1 child), u32 visits n, u32 log
+/// length, then the log as (u32 visit number, f32 value) pairs.
+fn dump_t1_log(t1: &Tier1) {
+    use std::io::Write;
+    use std::sync::Mutex;
+    static OUT: Mutex<Option<(std::fs::File, u64, u64)>> = Mutex::new(None);
+    let Ok(path) = std::env::var("LATTICE_DUMP_T1LOG") else {
+        return;
+    };
+    let mut g = OUT.lock().unwrap();
+    if g.is_none() {
+        let max = std::env::var("LATTICE_DUMP_T1LOG_MAX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3000);
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .expect("LATTICE_DUMP_T1LOG");
+        *g = Some((f, 0, max));
+    }
+    let (f, done, max) = g.as_mut().unwrap();
+    if *done >= *max {
+        return;
+    }
+    *done += 1;
+    let root = &t1.nodes[0];
+    let ids: Vec<u32> = std::iter::once(0)
+        .chain(root.children.iter().copied())
+        .collect();
+    let mut b = Vec::new();
+    b.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+    for (i, &t) in ids.iter().enumerate() {
+        let nd = &t1.nodes[t as usize];
+        b.extend_from_slice(&u32::from(i > 0).to_le_bytes());
+        b.extend_from_slice(&nd.n.to_le_bytes());
+        b.extend_from_slice(&(nd.log.len() as u32).to_le_bytes());
+        for &(k, v) in &nd.log {
+            b.extend_from_slice(&k.to_le_bytes());
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    f.write_all(&b).expect("LATTICE_DUMP_T1LOG write");
 }

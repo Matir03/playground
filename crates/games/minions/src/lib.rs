@@ -14,6 +14,7 @@
 pub mod assign;
 pub mod bfs;
 pub mod bitboard;
+pub mod cdf;
 pub mod clock;
 pub(crate) mod combine;
 pub mod eval;
@@ -28,6 +29,7 @@ pub mod map;
 pub mod net;
 pub mod net_seat;
 pub mod nnue;
+pub mod pickbench;
 pub mod ort_net;
 pub mod sampler;
 pub mod sat;

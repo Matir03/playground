@@ -142,23 +142,24 @@ def read_chunk(path, magic, dtype):
 
 
 def load_t2(dirs, old=False, sub="t2"):
-    """Records and kids from each dir's `sub` (t2/, or t2m/: rooted records
-    with mean targets); with `old`, only chunks with `.old` side files
+    """Records and kids from each dir's `sub` (t2/, t2m/: rooted records
+    with mean targets, t2b/: back-filled from tier 1); with `old`, only chunks with `.old` side files
     (--teacher-view) and those too."""
     recs, kids, olds = [], [], []
-    for d in dirs:
-        for p in sorted(glob.glob(os.path.join(d, sub, "chunk_*.bin"))):
-            if old and not os.path.exists(p[:-4] + ".old"):
-                continue
-            r = read_chunk(p, b"MLT2", T2_DTYPE)
-            k = read_chunk(p[:-4] + ".kids", b"MLTK", KID_DTYPE)
-            assert int(r["kids"].sum()) == len(k), p
-            recs.append(r)
-            kids.append(k)
-            if old:
-                o = read_chunk(p[:-4] + ".old", b"MLTO", OLD_DTYPE)
-                assert len(o) == len(r), p
-                olds.append(o)
+    # A comma list (e.g. "t2,t2b") reads each; dirs without one skip it.
+    paths = [p for d in dirs for sb in sub.split(",") for p in sorted(glob.glob(os.path.join(d, sb, "chunk_*.bin")))]
+    for p in paths:
+        if old and not os.path.exists(p[:-4] + ".old"):
+            continue
+        r = read_chunk(p, b"MLT2", T2_DTYPE)
+        k = read_chunk(p[:-4] + ".kids", b"MLTK", KID_DTYPE)
+        assert int(r["kids"].sum()) == len(k), p
+        recs.append(r)
+        kids.append(k)
+        if old:
+            o = read_chunk(p[:-4] + ".old", b"MLTO", OLD_DTYPE)
+            assert len(o) == len(r), p
+            olds.append(o)
     if old:
         return np.concatenate(recs), np.concatenate(kids), np.concatenate(olds)
     return np.concatenate(recs), np.concatenate(kids)
@@ -288,6 +289,8 @@ class T2Net(nn.Module):
         (position value logit, energy)."""
         SLOTS = self.slots
         y = self.blocks(self.inp(torch.cat([h, planes_of(x)], 1)))
+        # For heads that read the block features after the fact (--cdf2).
+        self.last_y = y
         out = self.kid(y)  # [B, 2 * slots, 7, 7]
         b = out.shape[0]
         logit = out[:, :SLOTS].reshape(b, SLOTS, CELLS).transpose(1, 2).reshape(b, CELLS * SLOTS)
@@ -405,7 +408,7 @@ class Tier2Export(nn.Module):
         return out
 
 
-def export_onnx(trunk, t2, out, dev, value_prior_tau=0.0, t1_from_t2=False, t1_node=False):
+def export_onnx(trunk, t2, out, dev, value_prior_tau=0.0, t1_from_t2=False, t1_node=False, t1_trunk=False):
     """`tier1.onnx` (turn start -> value, fp16 trunk image), `tier2.onnx`
     (trunk image + node + children -> children's logits and values, node
     value) and `lattice.json` (the trunk's width)."""
@@ -416,7 +419,7 @@ def export_onnx(trunk, t2, out, dev, value_prior_tau=0.0, t1_from_t2=False, t1_n
     pad = torch.full((b, MAX_ACTIVE), SPARSE_DIM, dtype=torch.int32, device=dev)
     sc = torch.zeros(b, N_SCALARS, device=dev)
     torch.onnx.export(
-        Tier1Export(trunk, t2 if t1_from_t2 or t2.lview else None, not t1_node).to(dev).eval(),
+        Tier1Export(trunk, None if t1_trunk else t2 if t1_from_t2 or t2.lview else None, not t1_node).to(dev).eval(),
         (pad, sc),
         os.path.join(out, "tier1.onnx"),
         input_names=["ridx", "rscal"],
@@ -523,7 +526,7 @@ def masked_bce(logit, y, m):
     return F.binary_cross_entropy_with_logits(logit[m], y[m])
 
 
-def losses(trunk, t2, ds, idx, grad_trunk=False, counts=False):
+def losses(trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=None, aux=None):
     with torch.set_grad_enabled(grad_trunk and torch.is_grad_enabled()):
         rx = dense(ds.ract[idx], ds.rn[idx], ds.rscal[idx])
         h, _ = trunk(rx)
@@ -594,6 +597,8 @@ def losses(trunk, t2, ds, idx, grad_trunk=False, counts=False):
     km, qm = ds.kqok[kid], ds.qok[idx]
     l_val = masked_bce(vl, ds.kq[kid], km)
     l_node = masked_bce(v, ds.q[idx], qm)
+    if cdf2 is not None and aux is not None:
+        aux["cdf2"], aux["cdf2_cover"] = cdf2_terms(cdf2, t2, rec_of, flat, ds.kq[kid], km)
     if counts:
         return l_prior, l_val, l_node, h_tgt, int(km.sum()), int(qm.sum())
     return l_prior, l_val, l_node, h_tgt
@@ -618,6 +623,74 @@ class RootValue(nn.Module):
         h, _ = self.trunk(x)
         out = self.t2(h, x)
         return out[3][:, 0] if self.t2.lview and not self.node else out[2]
+
+
+CDF_BINS = 64
+
+
+class CdfHead(nn.Module):
+    """--cdf: the distribution of a turn start's tier-1 target. Output k is
+    a logit for target > (k + 0.5) / 64, each trained by BCE on that 0/1
+    event. It reads the trunk image detached, so it learns beside the nets
+    without changing them (nor the exported ONNX)."""
+
+    def __init__(self, c):
+        super().__init__()
+        self.conv = nn.Conv2d(c, 8, 1)
+        self.fc1 = nn.Linear(8 * CELLS, 128)
+        self.fc2 = nn.Linear(128, CDF_BINS)
+
+    def forward(self, h):
+        y = F.relu(self.conv(h.detach())).flatten(1)
+        return self.fc2(F.relu(self.fc1(y)))
+
+
+class Cdf2Head(nn.Module):
+    """--cdf2: per tier-2 child (cell, slot), a logit-normal distribution of
+    its value target: mean and log-sd on the logit scale, from the tier-2
+    block features (detached, so the nets are unchanged). The tier-1 --cdf
+    analysis kept ~97% of a full CDF's gain with 2 logit-scale numbers."""
+
+    def __init__(self, ch, slots):
+        super().__init__()
+        self.slots = slots
+        self.out = nn.Conv2d(ch, 2 * slots, 1)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, y):
+        o = self.out(y.detach())
+        b, S = o.shape[0], self.slots
+        flat = lambda t: t.reshape(b, S, CELLS).transpose(1, 2).reshape(b, CELLS * S)
+        return flat(o[:, :S]), flat(o[:, S:]).clamp(-6, 3)
+
+
+def cdf2_terms(cdf2, t2, rec_of, flat, kq, km):
+    """Mean NLL of the children's value targets (logit scale) and the share
+    within one predicted sd (0.683 when calibrated)."""
+    mu, ls = cdf2(t2.last_y)
+    mu, ls = mu[rec_of, flat][km], ls[rec_of, flat][km]
+    if len(mu) == 0:
+        z0 = mu.sum() * 0.0
+        return z0, z0
+    q = kq[km].clamp(1e-3, 1 - 1e-3)
+    z = torch.log(q) - torch.log1p(-q)
+    r = (z - mu) * torch.exp(-ls)
+    return (0.5 * r * r + ls).mean() + 0.9189385, (r.abs() < 1).float().mean()
+
+
+def cdf_loss(trunk, head, xs, ys, idx):
+    # The trunk in eval mode, as the head is read: train-mode (batch
+    # statistic) features left it miscalibrated at inference (2026-10-22:
+    # mean P(target > t) 0.290 vs 0.324 observed, BCE 0.164 vs 0.153).
+    modes = [m.training for m in trunk.modules()]
+    trunk.eval()
+    with torch.no_grad():
+        h, _ = trunk(xs.dense(idx))
+    for m, t in zip(trunk.modules(), modes):
+        m.training = t
+    t = (torch.arange(CDF_BINS, device=ys.device) + 0.5) / CDF_BINS
+    return F.binary_cross_entropy_with_logits(head(h), (ys[idx][:, None] > t[None, :]).float())
 
 
 def load_energy(dirs):
@@ -772,7 +845,7 @@ def energy_loss(trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", nargs="+", help="lattice-gen output dirs (their t1/ and t2/)")
-    ap.add_argument("--t2-sub", default="t2", help="tier-2 records subdir: t2, or t2m (rooted records with mean targets, lattice-gen --rooted-mean-too)")
+    ap.add_argument("--t2-sub", default="t2", help="tier-2 records subdir(s), comma-separated: t2, t2m (rooted records with mean targets, lattice-gen --rooted-mean-too), t2b (back-filled from tier 1, lattice-gen --t2-backfill)")
     ap.add_argument("--t1", help="tier-1 steps net.pt to start from (default: random init)")
     ap.add_argument("--t1-arch", default="res:32x4")
     ap.add_argument("--arch", default="32x2", help="tier-2 CHANNELSxBLOCKS")
@@ -788,6 +861,7 @@ def main():
     ap.add_argument("--t1-from-t2", action="store_true", help="no separate tier-1 value: tier 1 is the tier-2 head's node value at the lattice root (turn records train it there)")
     ap.add_argument("--value-prior-tau", type=float, default=0.0, help="export with value-based search priors at this temperature (lattice.json); the prior head is then unused")
     ap.add_argument("--lview", action="store_true", help="lattice-view records (lview.rs): per-kind output slots, a position-value output (tier 1 reads it) and an energy output trained on t1e/ groups")
+    ap.add_argument("--t1-trunk", action="store_true", help="tier 1 is the trunk's own value head, trained on the tier-1 targets alone (not the tier-2 node value, whose rooted records carry best-completion targets); overrides --t1-node / --lview's position value for export")
     ap.add_argument("--t1-node", action="store_true", help="--lview: export tier 1 as the node value at the root (as --t1-from-t2) instead of the position-value output")
     ap.add_argument("--teacher", help="an old-view lattice net dir (net.pt, t2.pt, meta.json): tier-2 targets are its outputs on the same nodes (records need --teacher-view .old files); the position value learns its tier-1 value")
     ap.add_argument("--energy-weight", type=float, default=1.0)
@@ -812,11 +886,24 @@ def main():
     ap.add_argument("--export-only", action="store_true", help="export --t1/--init (or random weights) to --out")
     ap.add_argument("--average", nargs="+", default=None, help="net dirs: no training; --out gets the mean of their weights (net.pt, t2.pt), BatchNorm re-estimated on --data (--bn-recal) and the holdout reported")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--cdf", action="store_true", help="also train a 64-output head on the trunk image (detached) for P(tier-1 target > (k + 0.5) / 64), saved as cdf.pt and continued from the --init net's directory")
+    ap.add_argument("--cdf2", action="store_true", help="also train a per-child logit-normal head on the tier-2 block features (detached) for the children's value targets, saved as cdf2.pt (continued from beside --init)")
+    ap.add_argument("--cdf-init", default="", help="cdf.pt to start the --cdf head from (default: beside --init)")
+    ap.add_argument("--cdf-weight", type=float, default=1.0, help="the --cdf head's loss weight (it only trains the head)")
+    ap.add_argument("--cdf-lr", type=float, default=1e-3, help="the --cdf head's peak learning rate")
     ap.add_argument("--vram-frac", type=float, default=0.7, help="cap on this process's share of GPU memory (1 = none); a full 8 GB card preceded two host crashes. 0.75 let the caching allocator hold ~4.4 GB beside 3 matches (7.9 GB total, 2026-10-14). Peak allocated grows with children per energy group: 2.8 GB at 18/group (c4 widening), 3.77 GB at 36/group (c16; 0.45 OOMed), 4.46 GB at 49/group (gen 960, with expandable segments; it OOMed at 0.6 without them). Self-play waits for training and no new match chunk starts during it, so the card holds the learner plus at most one running match")
     args = ap.parse_args()
     torch.manual_seed(args.seed)
     ENERGY_TARGET.update(kind=args.energy_target, tau=args.energy_tau)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
+
+    def mem(stage):
+        """LEARNER_MEM set: peak GPU memory since the previous stage."""
+        if dev == "cuda" and os.environ.get("LEARNER_MEM"):
+            g = 2**30
+            print(f"mem {stage}: peak allocated {torch.cuda.max_memory_allocated() / g:.2f} GB, reserved {torch.cuda.max_memory_reserved() / g:.2f} GB", flush=True)
+            torch.cuda.reset_peak_memory_stats()
+
     if dev == "cuda" and args.vram_frac < 1:
         # A hard cap: past it the allocator frees its cache, then fails
         # (out of memory) rather than filling the card.
@@ -834,15 +921,37 @@ def main():
     t2 = T2Net(c_trunk, ch, blocks, args.lview).to(dev)
     if args.init:
         t2.load_state_dict(translate_t2(torch.load(args.init, map_location=dev), args.lview))
-    v1net = RootValue(trunk, t2, args.t1_node) if args.t1_from_t2 or args.lview else net1
+    v1net = RootValue(trunk, t2, args.t1_node) if (args.t1_from_t2 or args.lview) and not args.t1_trunk else net1
     # --t1-node: the position-value output learns the tier-1 targets too
     # (beside the node value at the root, which tier 1 reads).
-    pvnet = RootValue(trunk, t2) if args.lview and args.t1_node else None
+    pvnet = RootValue(trunk, t2) if args.lview and args.t1_node and not args.t1_trunk else None
+    cdf2 = None
+    if args.cdf2:
+        cdf2 = Cdf2Head(ch, t2.slots).to(dev)
+        src2 = os.path.join(os.path.dirname(args.init), "cdf2.pt") if args.init else ""
+        if src2 and os.path.exists(src2):
+            cdf2.load_state_dict(torch.load(src2, map_location=dev))
+            print(f"cdf2 head from {src2}")
+        else:
+            print("cdf2 head from scratch")
+    cdf = None
+    if args.cdf:
+        cdf = CdfHead(trunk.net.stem[0].out_channels).to(dev)
+        src = args.cdf_init or (os.path.join(os.path.dirname(args.init), "cdf.pt") if args.init else "")
+        if src and os.path.exists(src):
+            cdf.load_state_dict(torch.load(src, map_location=dev))
+            print(f"cdf head from {src}")
+        else:
+            print("cdf head from scratch")
 
     def save(meta):
         torch.save(net1.state_dict(), os.path.join(args.out, "net.pt"))
         torch.save(t2.state_dict(), os.path.join(args.out, "t2.pt"))
-        export_onnx(trunk, t2, args.out, dev, args.value_prior_tau, args.t1_from_t2, args.t1_node)
+        if cdf is not None:
+            torch.save(cdf.state_dict(), os.path.join(args.out, "cdf.pt"))
+        if cdf2 is not None:
+            torch.save(cdf2.state_dict(), os.path.join(args.out, "cdf2.pt"))
+        export_onnx(trunk, t2, args.out, dev, args.value_prior_tau, args.t1_from_t2, args.t1_node, args.t1_trunk)
         # The tier-1 net alone, as a steps value net (steps-match etc.).
         steps_export_onnx(net1, args.out, dev)
         with open(os.path.join(args.out, "meta.json"), "w") as f:
@@ -922,8 +1031,12 @@ def main():
         with torch.no_grad():
             # Value losses weighted by their (masked) target counts.
             wsum = np.zeros(4)
+            c2s = np.zeros(3)
             for i in range(0, len(ho), 4096):
-                lp, lv, ln, h, nk, nq = losses(trunk, t2, ds, ho[i : i + 4096], counts=True)
+                aux = {}
+                lp, lv, ln, h, nk, nq = losses(trunk, t2, ds, ho[i : i + 4096], counts=True, cdf2=cdf2, aux=aux)
+                if "cdf2" in aux:
+                    c2s += np.array([aux["cdf2"].item() * nk, aux["cdf2_cover"].item() * nk, nk])
                 w = np.array([len(ho[i : i + 4096]), nk, nq, len(ho[i : i + 4096])], dtype=float)
                 out[:4] += np.array([lp.item(), lv.item(), ln.item(), h.item()]) * w
                 wsum += w
@@ -958,10 +1071,18 @@ def main():
         o = out
         if pvnet is not None:
             ex["pos_value_bce_excess"] = pv - h1
+        if cdf2 is not None and c2s[2] > 0:
+            ex["cdf2_nll"], ex["cdf2_cover1"] = c2s[0] / c2s[2], c2s[1] / c2s[2]
+        if cdf is not None and len(ho1):
+            with torch.no_grad():
+                trunk.eval()
+                ex["cdf"] = sum(cdf_loss(trunk, cdf, xs1, ys1, ho1[i : i + 8192]).item() * len(ho1[i : i + 8192]) for i in range(0, len(ho1), 8192)) / len(ho1)
+                trunk.train()
         return {"prior": o[0], "prior_excess": o[0] - o[3], "value": o[1], "node": o[2], "t1_bce_excess": o[4] - h1} | ex
 
     base = holdout()
     print("holdout before:", json.dumps(base))
+    mem("load + holdout before")
     if args.average:
         # The mean of the given nets' weights (float tensors; the rest, e.g.
         # BatchNorm's batch counter, from the first); BatchNorm statistics are
@@ -991,11 +1112,18 @@ def main():
         params = list(t2.parameters())
     else:
         params = list(t2.parameters()) + list(net1.parameters())
-    opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.wd)
+    groups = [{"params": params, "lr": args.lr}]
+    if cdf is not None:
+        # Its own rate: Adam ignores the loss weight, and the head starts
+        # from scratch.
+        groups.append({"params": list(cdf.parameters()), "lr": args.cdf_lr})
+    if cdf2 is not None:
+        groups.append({"params": list(cdf2.parameters()), "lr": args.cdf_lr})
+    opt = torch.optim.AdamW(groups, lr=args.lr, weight_decay=args.wd)
     steps = 0 if args.average else max(int(args.epochs * len(tr) / args.batch), 1)
     if args.energy_only:
         steps = max(int(args.epochs * len(tre) / args.energy_batch), 1)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=max(steps, 1), pct_start=0.05)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=[g["lr"] for g in groups], total_steps=max(steps, 1), pct_start=0.05)
     trunk.train(not args.freeze_trunk)
     t2.train()
     bn_all = [m for m in list(net1.modules()) + list(t2.modules()) if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d))]
@@ -1017,7 +1145,9 @@ def main():
                 print(f"step {step}/{steps} energy {le.item():.4f} ({time.time() - t0:.0f}s)", flush=True)
             continue
         idx = tr[torch.randint(len(tr), (args.batch,), device=dev)]
-        lp, lv, ln, _ = losses(trunk, t2, ds, idx, grad_trunk=not (args.freeze_trunk or args.t2_detach))
+        aux2 = {}
+        lp, lv, ln, _ = losses(trunk, t2, ds, idx, grad_trunk=not (args.freeze_trunk or args.t2_detach), cdf2=cdf2, aux=aux2)
+        lc = None
         if tv1 is not None:
             b1 = tr1[torch.randint(len(tr1), (args.t1_batch,), device=dev)]
             x1 = xs1.dense(b1)
@@ -1035,6 +1165,8 @@ def main():
             l1 = t1_loss(v1net, xs1, ys1, b1) if len(tr1) else torch.zeros((), device=dev)
             if pvnet is not None and len(tr1):
                 l1 = l1 + t1_loss(pvnet, xs1, ys1, b1)
+            if cdf is not None and len(tr1):
+                lc = cdf_loss(trunk, cdf, xs1, ys1, b1)
         le = torch.zeros((), device=dev)
         # Before the energy loss: its chunks back-propagate as they go.
         opt.zero_grad(set_to_none=True)
@@ -1042,17 +1174,23 @@ def main():
             le, _ = energy_loss(trunk, t2, es, tre[torch.randint(len(tre), (args.energy_batch,), device=dev)], not (args.freeze_trunk or args.t2_detach),
                                 max_kids=args.energy_chunk_kids, backward_scale=args.energy_weight)
         loss = args.prior_weight * lp + args.value_weight * (lv + ln) + args.t1_weight * l1 + args.energy_weight * le
+        if lc is not None:
+            loss = loss + args.cdf_weight * lc
+        if "cdf2" in aux2:
+            loss = loss + args.cdf_weight * aux2["cdf2"]
         loss.backward()
         opt.step()
         sched.step()
         if step % max(steps // 10, 1) == 0 or step == steps - 1:
-            print(f"step {step}/{steps} prior {lp.item():.4f} value {lv.item():.4f} node {ln.item():.4f} t1 {l1.item():.4f} energy {le.item():.4f} ({time.time() - t0:.0f}s)", flush=True)
+            cdf_s = (f" cdf {lc.item():.4f}" if lc is not None else "") + (f" cdf2 {aux2['cdf2'].item():.4f} cover {aux2['cdf2_cover'].item():.3f}" if "cdf2" in aux2 else "")
+            print(f"step {step}/{steps} prior {lp.item():.4f} value {lv.item():.4f} node {ln.item():.4f} t1 {l1.item():.4f} energy {le.item():.4f}{cdf_s} ({time.time() - t0:.0f}s)", flush=True)
     if args.bn_recal > 0 and not args.freeze_bn:
         # BatchNorm's moving estimate (momentum 0.1) follows the last few
         # dozen batches; a rare feature's channel then gets a near-zero
         # variance and the net breaks at inference (2026-10-05: training at
         # lr 1e-8 alone cost gen 45 0.30 vs itself). Re-estimate exactly:
         # a cumulative average over many batches of both streams.
+        mem("training steps")
         bns = [m for m in list(net1.modules()) + list(t2.modules()) if isinstance(m, nn.BatchNorm2d) or isinstance(m, nn.BatchNorm1d)]
         for m in bns:
             m.reset_running_stats()
@@ -1070,6 +1208,7 @@ def main():
         for m in bns:
             m.momentum = 0.1
         print(f"BatchNorm statistics re-estimated over {args.bn_recal} batches")
+        mem("BatchNorm re-estimate")
     if args.anchor > 0:
         a = args.anchor
         with torch.no_grad():
@@ -1080,6 +1219,7 @@ def main():
                         v.mul_(1 - a).add_(w0[pre + k], alpha=a)
     final = holdout()
     print("holdout after:", json.dumps(final))
+    mem("holdout after")
     save(
         {
             "t1": args.t1,
@@ -1095,6 +1235,7 @@ def main():
         }
     )
     print("final", json.dumps({"holdout": final, "records": ds.n, "t1_records": len(r1), "steps": steps}))
+    mem("save + export")
 
 
 if __name__ == "__main__":

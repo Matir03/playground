@@ -1694,6 +1694,8 @@ pub fn lattice_turn_logged(
                     "q": (ch.n > 0).then(|| 1.0 - ch.q()),
                     "prior": pri.get(i),
                     "picked": c == b,
+                    "found": ch.found,
+                    "found_visit": ch.found_visit,
                 })
             })
             .collect();
@@ -1891,7 +1893,14 @@ pub fn play_match(
                     }
                     Ok((res, a_first))
                 };
-                match game(true).and_then(|g1| Ok((g1, game(false)?))) {
+                // A pair's two games at once (2026-10-24): played in turn, a match's wall time was
+                // twice its longest game, each turn's search being latency-bound.
+                let (g1, g2) = std::thread::scope(|s2| {
+                    let h = s2.spawn(|| game(false));
+                    let g1 = game(true);
+                    (g1, h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("game thread panicked"))))
+                });
+                match g1.and_then(|g1| Ok((g1, g2?))) {
                     Ok(((r1, _), (r2, _))) => results.lock().unwrap().push((
                         i,
                         [r1, r2],

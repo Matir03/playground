@@ -10,9 +10,11 @@
 //! - `/analyze?state=<GameState.payload hex>&n1=N`: search that position
 //!   (without playing) and return its summary.
 //! - `/search?id=S`: a search's summary: `{id, n1, ms, turn, root, chosen}`.
-//! - `/t1?id=S&t=T`: tier-1 node T: its board, visits, value and children
-//!   (complete turns: label, visits, value, prior, static value, board),
-//!   most visited first.
+//! - `/t1?id=S&t=T[&k=K]`: tier-1 node T: its board, visits, value and
+//!   children (complete turns: label, visits, value, prior, static value,
+//!   board, which of T's visits first and last went through it), most
+//!   visited first; with `k`, as the tree stood after the search's first K
+//!   visits (the summary's `visits` is the total).
 //! - `/lat?id=S&t=T&node=N`: node N of tier-1 node T's lattice (the search
 //!   over T's turn): stage, statistics, its projected board, and its kids
 //!   (commitments) with prior, net value, visits, search value and the
@@ -20,9 +22,23 @@
 //!
 //! - `/live`: the search in progress (or the last): visits, the root's
 //!   turns, the latest visits' paths.
-//! - `/config?n1=&secs=&inflight=`: the seat's budget (visits, or secs > 0
-//!   per move) and tier-1 visits in flight, for the net's moves and
-//!   `/analyze`'s defaults; answers the budget.
+//! - `/config?n1=&secs=&inflight=&<param>=`: the seat's budget (visits, or
+//!   secs > 0 per move), tier-1 visits in flight and search parameters
+//!   ([`T1Params`]: c_puct, pw_c, pw_alpha, c2, retries, widen_budget,
+//!   value_prior_tau, energy_prior, energy_temp, quick, random_order), for the
+//!   net's moves and `/analyze`'s defaults; answers them, and the command
+//!   line's parameters as `defaults` (`reset=1` goes back to those).
+//!   `/analyze` takes the same parameters for one search.
+//!
+//! - `/deep/list`: the saved deep searches (`lattice-pick --save-trees`) in
+//!   `$LATTICE_DEEP_RUN` (default `data/models/minions/lattice537/deep/run32k`,
+//!   whose `deep.json` gives the positions, seed, visits in flight and
+//!   checkpoints): one row per saved position.
+//! - `/deep?i=I`: position I's deep search, re-run exactly as saved (the
+//!   seat must be the saved net and spec) and kept like any other (the last
+//!   [`DEEP_KEEP`] of them; it refuses to start under [`DEEP_MIN_AVAIL_MB`]
+//!   of available memory); its summary has `deep` with whether the root's
+//!   turns and visits match the saved tree.
 //!
 //! Values are win probabilities in [0, 1] for the mover of the node shown.
 
@@ -38,7 +54,7 @@ use crate::game::{Minions, MinionsMove, MinionsState};
 use crate::lattice::{Kind, NONE};
 use crate::steps::{Stage, StepState};
 use crate::stepsp::LatticePlay;
-use crate::tier1::Tier1;
+use crate::tier1::{T1Params, Tier1};
 use crate::tree_save::{board_of, hex, unhex};
 use playground_core::Game;
 
@@ -62,6 +78,69 @@ pub struct Budget {
 }
 
 static BUDGET: Mutex<Option<Budget>> = Mutex::new(None);
+/// The seat's search parameters, set from the panel. None: the command
+/// line's.
+static PARAMS: Mutex<Option<T1Params>> = Mutex::new(None);
+
+fn params() -> anyhow::Result<T1Params> {
+    if let Some(p) = PARAMS.lock().unwrap().clone() {
+        return Ok(p);
+    }
+    Ok(seat()?.params.clone())
+}
+
+fn params_json(p: &T1Params) -> Value {
+    json!({
+        "c_puct": p.c_puct,
+        "pw_c": p.pw_c,
+        "pw_alpha": p.pw_alpha,
+        "c2": p.c2,
+        "retries": p.retries,
+        "widen_budget": p.widen_budget,
+        "value_prior_tau": p.value_prior_tau,
+        "energy_prior": p.energy_prior,
+        "energy_temp": p.energy_temp,
+        "quick": p.quick,
+        "random_order": p.random_order,
+    })
+}
+
+/// Set the parameters `q` names; whether any was.
+fn set_params(p: &mut T1Params, q: &HashMap<String, String>) -> bool {
+    let mut set = false;
+    let mut f = |k: &str, x: &mut f32| {
+        if let Some(v) = q.get(k).and_then(|v| v.parse::<f32>().ok()) {
+            if v.is_finite() {
+                *x = v;
+                set = true;
+            }
+        }
+    };
+    f("c_puct", &mut p.c_puct);
+    f("pw_c", &mut p.pw_c);
+    f("pw_alpha", &mut p.pw_alpha);
+    f("c2", &mut p.c2);
+    f("value_prior_tau", &mut p.value_prior_tau);
+    f("energy_temp", &mut p.energy_temp);
+    let mut u = |k: &str, x: &mut u32| {
+        if let Some(v) = q.get(k).and_then(|v| v.parse::<u32>().ok()) {
+            *x = v.max(1);
+            set = true;
+        }
+    };
+    u("retries", &mut p.retries);
+    u("widen_budget", &mut p.widen_budget);
+    let mut b = |k: &str, x: &mut bool| {
+        if let Some(v) = q.get(k) {
+            *x = v == "1" || v == "true";
+            set = true;
+        }
+    };
+    b("energy_prior", &mut p.energy_prior);
+    b("quick", &mut p.quick);
+    b("random_order", &mut p.random_order);
+    set
+}
 
 fn budget() -> anyhow::Result<Budget> {
     if let Some(b) = *BUDGET.lock().unwrap() {
@@ -82,10 +161,14 @@ pub struct Search {
     pub ms: u64,
     pub real: MinionsState,
     pub t: Option<Tier1>,
+    /// The parameters it searched with.
+    pub params: T1Params,
     /// The chosen turn's tier-1 node; or, for a turn that kills the enemy
     /// necromancer (no search), that turn's end.
     pub chosen: Option<u32>,
     pub kill: Option<StepState>,
+    /// A deep search's position and its check against the saved tree.
+    pub deep: Option<(usize, Value)>,
 }
 
 pub fn configure(play: LatticePlay) {
@@ -103,8 +186,17 @@ fn seat() -> anyhow::Result<Arc<LatticePlay>> {
         .ok_or_else(|| anyhow::anyhow!("no lattice net configured"))
 }
 
-/// Search `real` with budget `b` and keep the search.
+/// Search `real` with budget `b` and the seat's parameters, and keep the
+/// search.
 pub fn search(real: &MinionsState, b: Budget) -> anyhow::Result<Arc<Mutex<Search>>> {
+    search_with(real, b, params()?)
+}
+
+fn search_with(
+    real: &MinionsState,
+    b: Budget,
+    params: T1Params,
+) -> anyhow::Result<Arc<Mutex<Search>>> {
     // A time budget runs until the clock (visits capped high).
     let n1 = if b.secs > 0.0 { 10_000_000 } else { b.n1 };
     let play = seat()?;
@@ -117,8 +209,10 @@ pub fn search(real: &MinionsState, b: Budget) -> anyhow::Result<Arc<Mutex<Search
         ms: 0,
         real: real.clone(),
         t: None,
+        params: params.clone(),
         chosen: None,
         kill: None,
+        deep: None,
     };
     let kill = if start.is_terminal() {
         None
@@ -128,7 +222,7 @@ pub fn search(real: &MinionsState, b: Budget) -> anyhow::Result<Arc<Mutex<Search
     if let Some(end) = kill {
         s.kill = Some(end);
     } else {
-        let mut t = Tier1::new(start, play.params.clone());
+        let mut t = Tier1::new(start, params);
         // In chunks, publishing the search as it goes (`/live`).
         let inflight = b.inflight.max(1);
         let chunk = (4 * inflight as u32).max(8);
@@ -157,6 +251,207 @@ pub fn search(real: &MinionsState, b: Budget) -> anyhow::Result<Arc<Mutex<Search
     let s = Arc::new(Mutex::new(s));
     let mut kept = KEPT.lock().unwrap();
     kept.push_back(s.clone());
+    while kept.len() > KEEP {
+        kept.pop_front();
+    }
+    Ok(s)
+}
+
+/// Deep searches kept at once (each can take several GB).
+pub const DEEP_KEEP: usize = 1;
+/// A deep search starts only with this much memory available (MB): one
+/// takes up to ~7 GB, and the cycle's self-play peaks near 20 GB beside it.
+const DEEP_MIN_AVAIL_MB: u64 = 10_000;
+
+fn mem_available_mb() -> Option<u64> {
+    let m = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let l = m.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    Some(l.split_whitespace().nth(1)?.parse::<u64>().ok()? / 1024)
+}
+
+/// The saved deep run's directory and settings (`deep.json`).
+struct DeepRun {
+    dir: std::path::PathBuf,
+    positions: Vec<StepState>,
+    seed: u64,
+    inflight: usize,
+    checkpoints: Vec<u32>,
+    meta: Value,
+}
+
+fn deep_run() -> anyhow::Result<&'static DeepRun> {
+    static RUN: std::sync::OnceLock<DeepRun> = std::sync::OnceLock::new();
+    if let Some(r) = RUN.get() {
+        return Ok(r);
+    }
+    let dir = std::path::PathBuf::from(
+        std::env::var("LATTICE_DEEP_RUN")
+            .unwrap_or_else(|_| "data/models/minions/lattice537/deep/run32k".into()),
+    );
+    let meta: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("deep.json"))?)?;
+    let pos = dir.join(meta["positions"].as_str().unwrap_or("../positions.bin"));
+    let run = DeepRun {
+        positions: crate::latgen::load_pool(&pos)?,
+        seed: meta["seed"].as_u64().unwrap_or(1),
+        inflight: meta["inflight"].as_u64().unwrap_or(256) as usize,
+        checkpoints: meta["checkpoints"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_u64())
+                    .map(|x| x as u32)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        dir,
+        meta,
+    };
+    anyhow::ensure!(!run.checkpoints.is_empty(), "deep.json has no checkpoints");
+    Ok(RUN.get_or_init(|| run))
+}
+
+/// A saved tree's root turns' visits, in the order found
+/// (`pickbench::save_tree`'s layout).
+fn saved_root_visits(path: &std::path::Path) -> anyhow::Result<(u32, Vec<u32>)> {
+    let b = zstd::stream::decode_all(std::fs::File::open(path)?)?;
+    anyhow::ensure!(b.len() > 32 && &b[..8] == b"T1TREE01", "not a saved tree");
+    let u = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let nodes = u(8) as usize;
+    let sl = u(28) as usize;
+    let base = 32 + sl;
+    let mut root = Vec::new();
+    for i in 1..nodes {
+        let o = base + 48 * i;
+        if u(o) == 0 {
+            root.push(u(o + 16));
+        }
+    }
+    Ok((nodes as u32, root))
+}
+
+fn deep_list() -> anyhow::Result<Value> {
+    let run = deep_run()?;
+    let mut picks: HashMap<u64, Value> = HashMap::new();
+    if let Ok(f) = std::fs::read_to_string(run.dir.join("pick.jsonl")) {
+        for l in f.lines() {
+            if let Ok(v) = serde_json::from_str::<Value>(l) {
+                if let Some(i) = v["i"].as_u64() {
+                    picks.insert(i, v);
+                }
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    for i in 0..run.positions.len() {
+        if !run.dir.join(format!("trees/pos_{i:04}.bin.zst")).is_file() {
+            continue;
+        }
+        let p = picks.get(&(i as u64));
+        let last = p
+            .and_then(|p| p["checkpoints"].as_array())
+            .and_then(|a| a.last());
+        rows.push(json!({
+            "i": i,
+            "turn": run.positions[i].real_base().turn,
+            "children": last.map(|c| c["children"].clone()),
+            "pick_n": last.map(|c| c["n"].clone()),
+            "pick_q": last.map(|c| c["q"].clone()),
+            "root_q": last.map(|c| c["root_q"].clone()),
+            "secs": last.map(|c| c["secs"].clone()),
+        }));
+    }
+    Ok(json!({"dir": run.dir.to_string_lossy(), "meta": run.meta, "positions": rows}))
+}
+
+/// Position `i`'s deep search, re-run exactly as `lattice-pick` ran it: its
+/// salt, the seat's net and parameters, and the same checkpoints (each one
+/// drains the visits in flight, which shapes the tree).
+fn deep_search(i: usize) -> anyhow::Result<Arc<Mutex<Search>>> {
+    if let Some(s) = KEPT
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|s| s.lock().unwrap().deep.as_ref().map(|d| d.0) == Some(i))
+    {
+        return Ok(s.clone());
+    }
+    let run = deep_run()?;
+    // Drop the kept deep search first: its memory counts against the next.
+    KEPT.lock()
+        .unwrap()
+        .retain(|s| s.lock().unwrap().deep.is_none());
+    if let Some(a) = mem_available_mb() {
+        anyhow::ensure!(
+            a >= DEEP_MIN_AVAIL_MB,
+            "only {a} MB of memory available (a deep search needs {DEEP_MIN_AVAIL_MB}); try again when the cycle is between phases or paused"
+        );
+    }
+    let s0 = run
+        .positions
+        .get(i)
+        .ok_or_else(|| anyhow::anyhow!("no position {i}"))?;
+    let real = s0.real_base();
+    let start = StepState::begin(&real, crate::pickbench::salt(run.seed, i as u64));
+    anyhow::ensure!(
+        !start.is_terminal() && crate::lattice::necro_kill(&start).is_err(),
+        "position {i} has no search (terminal or a necromancer kill)"
+    );
+    let play = seat()?;
+    let t0 = std::time::Instant::now();
+    let n1 = *run.checkpoints.iter().max().unwrap();
+    let mut s = Search {
+        id: NEXT_ID.fetch_add(1, Relaxed),
+        n1,
+        ms: 0,
+        real: real.clone(),
+        t: None,
+        params: play.params.clone(),
+        chosen: None,
+        kill: None,
+        deep: None,
+    };
+    let mut t = Tier1::new(start, play.params.clone());
+    let b = Budget {
+        n1,
+        secs: 0.0,
+        inflight: run.inflight,
+    };
+    let mut done = 0;
+    *LIVE.lock().unwrap() = Some(live_json(&t, &s, 0, true, t0, b));
+    for &c in &run.checkpoints {
+        t.run_inflight(play.eval.as_ref(), c - done, run.inflight)?;
+        done = c;
+        *LIVE.lock().unwrap() = Some(live_json(&t, &s, done, done < n1, t0, b));
+    }
+    s.chosen = t.best_child();
+    let mine: Vec<u32> = t.nodes[0]
+        .children
+        .iter()
+        .map(|&c| t.nodes[c as usize].n)
+        .collect();
+    let check = match saved_root_visits(&run.dir.join(format!("trees/pos_{i:04}.bin.zst"))) {
+        Ok((nodes, saved)) => json!({
+            "match": saved == mine,
+            "saved_nodes": nodes,
+            "nodes": t.nodes.len(),
+            "saved_root_turns": saved.len(),
+            "root_turns": mine.len(),
+        }),
+        Err(e) => json!({"error": e.to_string()}),
+    };
+    s.deep = Some((i, check));
+    s.t = Some(t);
+    s.ms = t0.elapsed().as_millis() as u64;
+    let s = Arc::new(Mutex::new(s));
+    let mut kept = KEPT.lock().unwrap();
+    kept.push_back(s.clone());
+    // Only the newest DEEP_KEEP deep searches stay.
+    let deep: Vec<usize> = (0..kept.len())
+        .filter(|&j| kept[j].lock().unwrap().deep.is_some())
+        .collect();
+    for &j in deep.iter().rev().skip(DEEP_KEEP) {
+        kept.remove(j);
+    }
     while kept.len() > KEEP {
         kept.pop_front();
     }
@@ -218,6 +513,10 @@ fn live_json(
                 "n": ch.n,
                 "q": (ch.n > 0).then(|| 1.0 - ch.q()),
                 "prior": pri.get(i),
+                "found": ch.found,
+                "found_visit": ch.found_visit,
+                "found_at": ch.log.first().map(|e| t.parent_visit_index(c, e.0)),
+                "last_at": ch.log.last().map(|e| t.parent_visit_index(c, e.0)),
             })
         })
         .collect();
@@ -326,7 +625,10 @@ fn summary(s: &Search) -> Value {
         "kill": s.kill.as_ref().map(|e| turn_label(&StepState::begin(&s.real, 0), e)),
         "root": s.t.as_ref().map(|_| 0),
         "chosen": s.chosen,
+        "visits": s.t.as_ref().map_or(0, |t| t.visits_done),
+        "params": params_json(&s.params),
         "t1_nodes": s.t.as_ref().map_or(0, |t| t.nodes.len()),
+        "deep": s.deep.as_ref().map(|(i, v)| json!({"i": i, "check": v})),
         "lattice_nodes": s.t.as_ref().map_or(0, |t| t
             .nodes
             .iter()
@@ -336,7 +638,11 @@ fn summary(s: &Search) -> Value {
     })
 }
 
-fn t1_node(s: &Search, tn: u32) -> anyhow::Result<Value> {
+/// Tier-1 node `tn` and its turns, as the tree stood after the search's
+/// first `k` visits (all: `u32::MAX`). `found_at` / `last_at`: which of this
+/// node's visits (0-based, completed ones) first and last went through the
+/// turn, by then.
+fn t1_node(s: &Search, tn: u32, k: u32) -> anyhow::Result<Value> {
     let t =
         s.t.as_ref()
             .ok_or_else(|| anyhow::anyhow!("no tier-1 search"))?;
@@ -346,32 +652,41 @@ fn t1_node(s: &Search, tn: u32) -> anyhow::Result<Value> {
         .ok_or_else(|| anyhow::anyhow!("no tier-1 node {tn}"))?;
     let pri = t.priors(tn);
     let lat = nd.lattice.as_ref();
+    let found_by = |c: u32| t.nodes[c as usize].log.first().is_some_and(|e| e.0 <= k);
     let mut kids: Vec<Value> = nd
         .children
         .iter()
         .enumerate()
+        .filter(|&(_, &c)| found_by(c))
         .map(|(i, &c)| {
             let ch = &t.nodes[c as usize];
+            let (n, w) = t.visits_upto(c, k);
+            let at = |g: u32| t.parent_visit_index(c, g);
             // Children's values are their own mover's: flip for this node's.
             let sv = lat.and_then(|l| l.nodes[ch.sink as usize].value);
             json!({
                 "t": c,
                 "label": turn_label(&nd.state, &ch.state),
-                "n": ch.n,
-                "q": (ch.n > 0).then(|| 1.0 - ch.q()),
+                "n": n,
+                "q": (n > 0).then(|| 1.0 - w / f64::from(n)),
                 "prior": pri.get(i),
+                "found": ch.found,
+                "found_visit": ch.found_visit,
+                "found_at": at(ch.log[0].0),
+                "last_at": at(ch.log[n as usize - 1].0),
                 "sv": sv,
                 "terminal": ch.terminal.is_some() || ch.state.is_terminal(),
-                "expanded": !ch.children.is_empty(),
+                "expanded": ch.children.iter().any(|&g| found_by(g)),
                 "board": board_hex(&ch.state.real_base()),
             })
         })
         .collect();
     kids.sort_by(|a, b| b["n"].as_u64().cmp(&a["n"].as_u64()));
+    let (n, w) = t.visits_upto(tn, k);
     Ok(json!({
         "t": tn,
-        "n": nd.n,
-        "q": nd.q(),
+        "n": n,
+        "q": if n > 0 { w / f64::from(n) } else { nd.q() },
         "side": nd.state.real_base().side,
         "turn": nd.state.real_base().turn,
         "board": board_hex(&nd.state.real_base()),
@@ -491,7 +806,20 @@ fn handle(path: &str, q: &HashMap<String, String>) -> anyhow::Result<Value> {
             if set {
                 *BUDGET.lock().unwrap() = Some(b);
             }
-            Ok(json!({ "n1": b.n1, "secs": b.secs, "inflight": b.inflight }))
+            if q.contains_key("reset") {
+                *PARAMS.lock().unwrap() = None;
+            }
+            let mut p = params()?;
+            if set_params(&mut p, q) {
+                *PARAMS.lock().unwrap() = Some(p.clone());
+            }
+            Ok(json!({
+                "n1": b.n1,
+                "secs": b.secs,
+                "inflight": b.inflight,
+                "params": params_json(&p),
+                "defaults": params_json(&seat()?.params),
+            }))
         }
         "/analyze" => {
             let real = Minions::decode_state(&unhex(q.get("state").map_or("", |s| s.as_str()))?)?;
@@ -505,12 +833,24 @@ fn handle(path: &str, q: &HashMap<String, String>) -> anyhow::Result<Value> {
             if let Some(v) = q.get("inflight").and_then(|v| v.parse().ok()) {
                 b.inflight = v;
             }
-            let s = search(&real, b)?;
+            let mut p = params()?;
+            set_params(&mut p, q);
+            let s = search_with(&real, b, p)?;
             let s = s.lock().unwrap();
             Ok(summary(&s))
         }
         "/search" => Ok(summary(&find(num("id")?)?.lock().unwrap())),
-        "/t1" => t1_node(&find(num("id")?)?.lock().unwrap(), num("t")? as u32),
+        "/deep/list" => deep_list(),
+        "/deep" => {
+            let s = deep_search(num("i")? as usize)?;
+            let s = s.lock().unwrap();
+            Ok(summary(&s))
+        }
+        "/t1" => t1_node(
+            &find(num("id")?)?.lock().unwrap(),
+            num("t")? as u32,
+            num("k").map_or(u32::MAX, |k| k.min(u64::from(u32::MAX)) as u32),
+        ),
         "/lat" => lat_node(
             &mut find(num("id")?)?.lock().unwrap(),
             num("t")? as u32,

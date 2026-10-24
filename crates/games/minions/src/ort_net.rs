@@ -527,7 +527,16 @@ pub(crate) fn build_trt_profile_graph(
     cuda_graph: bool,
 ) -> anyhow::Result<Session> {
     std::fs::create_dir_all(cache_dir).ok();
-    let trt = TensorRT::default()
+    // LATTICE_T2_INT8=1 (an experiment): tier2.onnx in INT8 with the ranges
+    // in `cache_dir`/calibration.flatbuffers (onnxruntime.quantization's
+    // write_calibration_table).
+    let int8 = std::env::var("LATTICE_T2_INT8").is_ok_and(|v| v == "1")
+        && path.file_name().is_some_and(|f| f == "tier2.onnx");
+    let mut trt = TensorRT::default();
+    if int8 {
+        trt = trt.with_int8(true).with_int8_calibration_table_name("calibration.flatbuffers");
+    }
+    let trt = trt
         .with_device_id(0)
         .with_fp16(fp16)
         .with_cuda_graph(cuda_graph)
