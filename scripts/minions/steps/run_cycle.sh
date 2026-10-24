@@ -1,0 +1,4 @@
+#!/bin/bash
+cd /home/matir/playground
+export DATA_FROM=${DATA_FROM:-537} ARCH=${ARCH:-res:32x4} START=${START:-1} RECORDS=${RECORDS:-400000} WINDOW=6 EPOCHS=${EPOCHS:-1} LR=${LR:-1e-3} LEARN_FLAGS="${LEARN_FLAGS:---max-records 13000000 --ema 0.999}" EXPANSIONS=${EXPANSIONS:-1000000000} SEARCH=${SEARCH:-descent} MOVE_SECS=${MOVE_SECS:-5} MIN_VISITS=${MIN_VISITS:-1} HEADS=${HEADS:-4096} WORKERS=${WORKERS:-1} SP_FLAGS="--batcher 2 --record-frac ${RECORD_FRAC:-0.02} --lazy-witness --expand-threads ${EXPAND_THREADS:-16} --games ${GAMES:-16} --power ${SP_POWER:-2} --record-alpha ${RECORD_ALPHA:-0.5} --opening-max ${OPENING_MAX:-0} --opening-decay ${OPENING_DECAY:-1.0884} --resample-expansions ${RESAMPLE:-200} --resample-heads ${RESAMPLE_HEADS:-8} --resample-threads ${RESAMPLE_THREADS:-128}"
+exec data/models/minions/steps/cycle.sh

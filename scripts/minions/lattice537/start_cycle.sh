@@ -1,0 +1,63 @@
+#!/bin/bash
+# Launch the lattice537 cycle with the standard recipe (2026-10-13). The
+# widening (self-play --pw-c/--pw-alpha and the gates' PW_SPEC, both seats)
+# comes from cycle_pw (PW_C=.. PW_ALPHA=..), which apply_sweep.sh sets to the
+# widening sweep's 800-visit optimum.
+cd /home/matir/playground
+D=data/models/minions/lattice537
+# Never a second cycle beside a running one (2026-10-22: a script's restart
+# could otherwise race a cycle that had not yet seen STOP).
+if ps -eo args | grep -q "^bash $D/cycle.sh"; then
+  echo "=== start_cycle: a cycle is already running; not starting another ($(date '+%m-%d %T'))" >> $D/cycle.log
+  exit 0
+fi
+source scripts/ort-env.sh >/dev/null
+source $D/cycle_pw
+# 2026-10-15 12:40 (user): self-play with the newest chain net every generation (SP_CHAMP=0), not the
+# gated champion: the n512 chain's nets are level with 660 (gate 972 0.516) and fresher data is more diverse.
+# Gates still run (GATE_EVERY) and still set the champion, which no longer plays self-play.
+export GEN_SECS=0 LR=3e-4 EPOCHS=0.5 SP_CHAMP=0 MIN_WINDOW=2 T2M_ONLY=0 RESET_MIN=0
+# 2026-10-18 (user): energy trains on searched roots only (--energy-min-group-visits 800; self-play
+# writes root groups only, --energy-min-visits 0): interior turns under ~256 visits have one visit per
+# child under c16 widening, so 87% of groups had uniform targets and the energy learned flat logits.
+# 2026-10-18 23:00 (user): back to MAX targets (t2/: each kid at the best complete turn found below it,
+# the node at the best of all) and restart from gen 1044: the energy-weighted mean chain (gens 1081-1096,
+# archive_chain_1081_1096) scored 0.188 / 0.250 / 0/4 in featured games vs 660. Energy stays roots-only.
+# 2026-10-22 00:55 (user): also learn the tier-1 target's distribution: --cdf trains a 64-output head
+# (P(target > (k + 0.5) / 64), BCE each) on the trunk image, detached -- the nets and ONNX are unchanged;
+# saved as nets/gen<g>/cdf.pt and continued gen to gen (from gen 1257's training on).
+export LEARN_FLAGS="--lview --t1-node --energy-weight 0.2 --energy-min-group-visits 800 --cdf"
+# 2026-10-14 23:45 (user): tier-2 phase descents per node 128 -> 512 (budget 16000 expansions).
+# 2026-10-15 00:30 (user): --rooted-secs 900 -> 2400: at n 512 the phase searches ~6.7 nodes/s, and gen 969
+# dropped 7204 of 13777 nodes at 900 s. 2400 s covers ~16k nodes (long generations are fine).
+# 2026-10-16 02:00 (user): no time caps. Self-play stops at 9000 tier-1 records (quick gens 995-997 wrote
+# 7.9-9.9k in 800 s), and the tier-2 phase searches 3 nodes per tier-1 record (27k), drawn at random from
+# every path node (--rooted-frac 1.0; the old frac 0.5 queued ~3.0 per record, and 2400 s dropped ~3.5k of them).
+# 2026-10-16 09:30 (user): 3 -> 2 tier-2 nodes per tier-1 record (18k; tier 2 was 69% of a ~67 min gen).
+export T2_RECORDS="--target-t1 9000 --rooted-frac 1.0 --rooted-per-t1 2 --rooted-secs 0 --rooted-n 512 --rooted-budget 16000"
+# 2026-10-18 (user): t2m targets weight each distinct complete turn a rooted search reached by
+# softmax(energy) (--rooted-energy-temp 1) instead of every descent equally: the equal mean over the
+# 512 descents overweighted bad turns. Restarted from gen 660 with its energy head retrained alone on
+# root groups (the rest of the net unchanged).
+# 2026-10-15 20:45 (user): quick tier-2 descents everywhere (--quick, PW_SPEC's quick:) -- REVERTED
+# 2026-10-17 20:00 (user): back to plain (full) descents everywhere, restarted from 660 at gen 1038. The
+# quick chain slid: gates vs 660 996 0.516, 1008 0.434, 1020 0.367, 1032 0.359 (archive_chain_969_1036).
+# The binary (0d586b5) now keeps incremental stats in tier-1 lattices too (default; exact), and
+# lattice-gen replays CUDA graphs (--cuda-graph): tier 1 3.7x and tier 2 ~1.4x faster than plain
+# descent with full scans (production-like run, gen 660).
+export OPEN_FLAGS="--start-turn-max 30 --even-open-tau 0.02 --even-open-tol 0.1 --random-handicap --cuda-graph"
+export T1_ARCH=pos:96x8 T2_ARCH=96x6
+# 2026-10-21 (user: "add the cache"): --t2-cache-mb 2048 caches tier-2 expansions across the tier-2
+# phase's fresh lattices (exact: a hit returns the net's own outputs). ABBA on gen1226: tier 2 37.8 -> 50.0
+# nodes/s, 39% hits, peak RSS unchanged.
+# 2026-10-24 (user, after the overnight experiments): MAX tier-1 backup in self-play (--backup-p inf; the tier-1
+# targets follow it) and in gates (PW_SPEC t1x=bp=inf:). Max beat mean 156/256 = 0.609 +- 0.031 (gens 1356 and 1320,
+# 800 and 1600 visits) and p=16 56/96 = 0.583; it also puts the tier-1 targets on the node value's scale (root
+# targets 0.53 -> 0.59), so the node output's two targets agree. --t2-backfill 48 writes back-filled tier-2 records
+# (t2b/, ~110k a gen, 47 MB) for later tests; the learner still reads t2/ only.
+export GEN_FLAGS="--workers 16 --games 16 --inflight 8 --ramp-secs 60 --random-handicap --lattice-sessions 2 --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --t2-backfill 48"
+export PW_SPEC="pw=$PW_C/$PW_ALPHA:t1x=bp=inf:"
+echo "=== cycle start: widening c $PW_C alpha $PW_ALPHA ($(date '+%m-%d %T'))" >> $D/cycle.log
+# Launched through the data dir's link to scripts/minions/lattice537/cycle.sh, so the process keeps the command
+# line that monitoring and pause scripts look for ("bash data/models/minions/lattice537/cycle.sh").
+exec setsid bash $D/cycle.sh >> $D/cycle.log 2>&1 < /dev/null
