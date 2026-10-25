@@ -532,7 +532,7 @@ class T2Set:
         return rec_of, kid
 
 
-VALUE_LOSS = "bce"
+VALUE_LOSS = "mse"  # 2026-10-25: MSE vs BCE 0.484 +- 0.044 (128 games), switched as neutral
 MSE_SCALE = 2.5
 
 
@@ -930,7 +930,7 @@ def main():
     ap.add_argument("--t1-root-visits", type=int, default=600, help="holdout also reports tier 1 on targets at least this deep (searched roots)")
     ap.add_argument("--min-cell-support", type=int, default=1, help="prior targets only for cells where at least this many kids have visits")
     ap.add_argument("--value-weight", type=float, default=1.0, help="tier-2 child and node values")
-    ap.add_argument("--value-loss", choices=("bce", "mse"), default="bce", help="loss on every soft value target (tier-2 kid and node values, tier 1, teachers); mse is scaled by --mse-scale (see vloss); the CDF head stays BCE")
+    ap.add_argument("--value-loss", choices=("bce", "mse"), default="mse", help="loss on every soft value target (tier-2 kid and node values, tier 1, teachers); mse is scaled by --mse-scale (see vloss); the CDF head stays BCE")
     ap.add_argument("--mse-scale", type=float, default=2.5)
     ap.add_argument("--freeze-trunk", action="store_true", help="train tier 2 only, on a fixed tier 1")
     ap.add_argument("--t2-detach", action="store_true", help="tier-2 losses do not train the shared trunk (tier 1 learns from its own targets only)")

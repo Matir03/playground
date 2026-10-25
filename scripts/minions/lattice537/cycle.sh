@@ -278,7 +278,8 @@ WINDOW=${WINDOW:-8}
 EPOCHS=${EPOCHS:-1}
 LR=${LR:-1e-3}
 T1_ARCH=${T1_ARCH:-pos:64x6}
-LEARN_FLAGS=${LEARN_FLAGS:---lview --t1-node --energy-weight 0.2}
+# 2026-10-25: value losses MSE (learner default --value-loss mse; MSE vs BCE 0.484 +- 0.044 over 128 games).
+LEARN_FLAGS=${LEARN_FLAGS:---lview --t1-node --energy-weight 0.2 --value-loss mse}
 # Lattice-view records (lview.rs) for generation; empty for the old view.
 LV=${LV---lview}
 T2_ARCH=${T2_ARCH:-64x4}
