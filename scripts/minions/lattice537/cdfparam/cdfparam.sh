@@ -8,6 +8,10 @@ while pgrep -x extend.sh > /dev/null || pgrep -x mse.sh > /dev/null || pgrep -x 
 source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; O=$D/cdfparam; mkdir -p $O
 WIN=$(for g in $(seq 1358 1365); do echo -n "$D/data/gen$g "; done)
-python/.venv/bin/python scripts/minions/lattice537/cdfparam/fit.py --net $D/nets/gen1365 --train $WIN \
-  --val $D/chainexp/data/c1 --holdout $D/chainexp/data/bn1 --steps 4000 --batch 2048 --out $O/heads2 > $O/fit2.log 2>&1
-echo "exit $?" >> $O/fit2.log
+# Two configurations, both early-stopped on validation: plain, and regularized (AdamW decay 0.01 + dropout 0.1).
+for cfg in "plain|--wd 0 --dropout 0" "reg|--wd 0.01 --dropout 0.1"; do
+  name=${cfg%%|*}; flags=${cfg#*|}
+  python/.venv/bin/python scripts/minions/lattice537/cdfparam/fit.py --net $D/nets/gen1365 --train $WIN \
+    --val $D/chainexp/data/c1 --holdout $D/chainexp/data/bn1 --steps 4000 --batch 2048 $flags --out $O/heads_$name > $O/fit_$name.log 2>&1
+  echo "exit $?" >> $O/fit_$name.log
+done

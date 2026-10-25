@@ -29,6 +29,8 @@ ap.add_argument("--holdout", nargs="+", required=True, help="the test set")
 ap.add_argument("--steps", type=int, default=8000)
 ap.add_argument("--batch", type=int, default=2048)
 ap.add_argument("--lr", type=float, default=1e-3)
+ap.add_argument("--wd", type=float, default=0.0, help="AdamW decoupled weight decay")
+ap.add_argument("--dropout", type=float, default=0.0, help="on the heads' hidden layer")
 ap.add_argument("--eval-every", type=int, default=250)
 ap.add_argument("--max-holdout", type=int, default=0)
 ap.add_argument("--device", default="cuda")
@@ -71,6 +73,7 @@ class Head(nn.Module):
         super().__init__()
         self.conv = nn.Conv2d(C, 8, 1)
         self.fc1 = nn.Linear(8 * L.CELLS, 128)
+        self.drop = nn.Dropout(args.dropout)
         self.fc2 = nn.Linear(128, k)
         self.kind = kind
         if kind:
@@ -81,7 +84,7 @@ class Head(nn.Module):
                 self.fc2.bias.copy_(b)
 
     def forward(self, h):
-        return self.fc2(F.relu(self.fc1(F.relu(self.conv(h)).flatten(1))))
+        return self.fc2(self.drop(F.relu(self.fc1(F.relu(self.conv(h)).flatten(1)))))
 
 
 def g_of(kind, o, lt):
@@ -111,7 +114,7 @@ prod = L.CdfHead(C).to(dev)
 prod.load_state_dict(torch.load(os.path.join(args.net, "cdf.pt"), map_location=dev))
 prod.eval()
 prod.kind = None
-opt = torch.optim.Adam([p for h in heads.values() for p in h.parameters()], lr=args.lr)
+opt = torch.optim.AdamW([p for h in heads.values() for p in h.parameters()], lr=args.lr, weight_decay=args.wd)
 sched = torch.optim.lr_scheduler.OneCycleLR(opt, args.lr, total_steps=args.steps, pct_start=0.05)
 base_p = torch.stack([(ys > t).float().mean() for t in T]).clamp(1e-6, 1 - 1e-6)
 with torch.no_grad():  # the full head starts at the shared CDF
