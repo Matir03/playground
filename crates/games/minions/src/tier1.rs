@@ -130,6 +130,12 @@ pub struct T1Params {
     /// 2026-10-24 depth split -- wide at the root's own turns, narrower and
     /// deeper below, values there a mix rather than a max over thin replies.
     pub backup_p_deep: f64,
+    /// Max backup with shrinkage (0: off): each child's value enters as
+    /// (n_c (1 - q_c) + n0 own) / (n_c + n0), pulled toward the node's own
+    /// net value with n0 pseudo-visits before the max. On the saved max-backup
+    /// trees (2026-10-25 replay) n0 2-4 kept the bias against the deep
+    /// value ~flat across depth and width, unlike the plain max.
+    pub shrink_n0: f64,
     /// Widening below the root: k(N) = ceil(pw_c_deep * N^pw_alpha_deep)
     /// (0: as `pw_c` / `pw_alpha`).
     pub pw_c_deep: f32,
@@ -181,6 +187,7 @@ impl Default for T1Params {
             keep_trace: false,
             backup_p: 0.0,
             backup_p_deep: -1.0,
+            shrink_n0: 0.0,
             pw_c_deep: 0.0,
             pw_alpha_deep: 0.0,
             ts_cdf: None,
@@ -770,11 +777,21 @@ impl Tier1 {
             // Max backup: the best child for this node's mover (its own net
             // value no longer counts once it has children: it sits above
             // the best turn found).
+            let (n0, own) = (self.params.shrink_n0, f64::from(nd.log[0].1));
             let m = nd
                 .children
                 .iter()
                 .filter(|&&c| !self.nodes[c as usize].log.is_empty())
-                .map(|&c| 1.0 - self.nodes[c as usize].q())
+                .map(|&c| {
+                    let cn = &self.nodes[c as usize];
+                    let v = 1.0 - cn.q();
+                    if n0 > 0.0 {
+                        let k = cn.log.len() as f64;
+                        (k * v + n0 * own) / (k + n0)
+                    } else {
+                        v
+                    }
+                })
                 .fold(f64::NEG_INFINITY, f64::max);
             if m.is_finite() {
                 self.nodes[t as usize].pm = Some(m.clamp(0.0, 1.0));
