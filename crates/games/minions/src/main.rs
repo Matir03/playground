@@ -973,6 +973,14 @@ enum Cmd {
         /// means, inf = max); the records' tier-1 targets follow it.
         #[arg(long, default_value_t = 0.0)]
         backup_p: f64,
+        /// Below the root (`T1Params::backup_p_deep`; negative: as --backup-p, 0: means).
+        #[arg(long, default_value_t = -1.0)]
+        backup_p_deep: f64,
+        /// Widening below the root (`T1Params::pw_c_deep`, `pw_alpha_deep`; 0: as --pw-c / --pw-alpha).
+        #[arg(long, default_value_t = 0.0)]
+        pw_c_deep: f32,
+        #[arg(long, default_value_t = 0.0)]
+        pw_alpha_deep: f32,
         #[arg(long, default_value_t = 20)]
         retries: u32,
         /// Tier-1 children's priors from their energies (lattice-view nets
@@ -1115,6 +1123,22 @@ enum Cmd {
         /// search, at most this many a turn, in t2b/ (`GenConfig::t2_backfill`; 0 = none).
         #[arg(long, default_value_t = 0)]
         t2_backfill: u32,
+        /// Stepwise self-play's harvest of tier-2 records with at least this
+        /// many tier-1 visits below them, in t2h/ (`GenConfig::harvest_min`; 0 = off).
+        #[arg(long, default_value_t = 0)]
+        harvest_min: u32,
+        /// The harvest's value: max over turns with at least this many visits (`GenConfig::harvest_turn_min`).
+        #[arg(long, default_value_t = 16)]
+        harvest_turn_min: u32,
+        /// Harvested records keep kid targets (`GenConfig::harvest_kids`; default: node values only).
+        #[arg(long)]
+        harvest_kids: bool,
+        /// Tier-1 record targets: max over children with at least this many visits (`GenConfig::t1_turn_min`; 0 = the search's value).
+        #[arg(long, default_value_t = 0)]
+        t1_turn_min: u32,
+        /// Stepwise kid visit floor and equal-budget kid targets in t2k/ (`GenConfig::kid_floor`; 0 = off).
+        #[arg(long, default_value_t = 0)]
+        kid_floor: u32,
         /// Also record tier-2 nodes, and their kids with at least this many
         /// visits, as tier-1 value targets on partial-turn views (0 = none).
         #[arg(long, default_value_t = 0)]
@@ -1510,6 +1534,9 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
             "wthru" => params.option_pw_through = *v != 0.0,
             "rp" => params.reuse_p = *v,
             "bp" => params.backup_p = f64::from(*v),
+            "dbp" => params.backup_p_deep = f64::from(*v),
+            "dc" => params.pw_c_deep = *v,
+            "da" => params.pw_alpha_deep = *v,
             "rl" => params.reuse_level = *v as u8,
             _ => anyhow::bail!("t1x: unknown key {k}"),
         }
@@ -2342,9 +2369,9 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Cmd::LatticeGen {
-            out, onnx, ep, batcher, workers, games, n1, inflight, n2, c1, c2, pw_c, pw_alpha, backup_p, retries,
+            out, onnx, ep, batcher, workers, games, n1, inflight, n2, c1, c2, pw_c, pw_alpha, backup_p, backup_p_deep, pw_c_deep, pw_alpha_deep, retries,
             temp1, anchor, game_log, game_log_t2_every, from_start, random_handicap, handicap_std, handicap, ramp_secs, stepwise, step_search, step_n1, step_temp, step_dir_alpha, step_dir_frac, dir1_alpha, dir1_frac, temp2, dir2_alpha, dir2_frac, from_end_mean, from_end_median, start_turn_mean, start_turn_max, even_open_tau, even_open_tol, secs,
-            target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, quick, pipeline, openings, open_workers, pool, refill_to,
+            target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, quick, pipeline, openings, open_workers, pool, refill_to,
         } => {
             minions_engine::steps::LAZY_WITNESS.store(!no_lazy_witness, std::sync::atomic::Ordering::Relaxed);
             if cuda_graph {
@@ -2373,7 +2400,7 @@ async fn main() -> anyhow::Result<()> {
                 games,
                 n1,
                 inflight1: inflight,
-                t1: minions_engine::tier1::T1Params { c_puct: c1, pw_c, pw_alpha, backup_p, retries, c2, energy_prior, energy_temp, value_prior_tau, quick, ..Default::default() },
+                t1: minions_engine::tier1::T1Params { c_puct: c1, pw_c, pw_alpha, backup_p, backup_p_deep, pw_c_deep, pw_alpha_deep, retries, c2, energy_prior, energy_temp, value_prior_tau, quick, ..Default::default() },
                 walk: minions_engine::lattice::WalkParams {
                     n2,
                     c2,
@@ -2404,6 +2431,11 @@ async fn main() -> anyhow::Result<()> {
                 chunk_records,
                 t1_min_visits,
                 t2_backfill,
+                harvest_min,
+                harvest_turn_min,
+                harvest_kids,
+                kid_floor,
+                t1_turn_min,
                 view_min_visits,
                 t2_from_t1,
                 distill_tau,

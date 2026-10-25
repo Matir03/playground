@@ -117,6 +117,37 @@ pub struct GenConfig {
     /// found turn's tier-1 value, each kid's the best below it (-1 if
     /// none) and its visits the tier-1 visits below it (the prior target).
     pub t2_backfill: u32,
+    /// Stepwise self-play's harvest ([`GenConfig::stepwise`] with step
+    /// searches; 0 = off): whenever the base moves from a lattice node to a
+    /// child, every expanded tier-2 node that leaves it (below the old base,
+    /// not below the new one) with at least this many tier-1 visits below it
+    /// becomes a record in t2h/: its value the best (max-backup) value of
+    /// the turns below it, each kid's target the child node's own net value
+    /// (-1 if the child was never expanded), each kid's visits the tier-1
+    /// visits below it. The lattices of tier-1 subtrees that leave the
+    /// search (dropped turns, and at the end of a turn everything below the
+    /// played one) are harvested the same way, wholly.
+    pub harvest_min: u32,
+    /// A harvested record's value is the max over the turns below it with at
+    /// least this many tier-1 visits (all turns if none has; 1 = plain max):
+    /// thinly visited turns are single noisy net values, and their max is
+    /// biased up (+0.12 at 400 visits on the max-backup deep trees, ~0 with 16).
+    pub harvest_turn_min: u32,
+    /// Tier-1 record targets (the root's and interior turns'): the max over
+    /// children with at least this many visits ([`Tier1::max_value_min`];
+    /// 0 = the search's own value, e.g. a plain max under --backup-p inf).
+    pub t1_turn_min: u32,
+    /// Harvested records keep kid targets (the children's own net values;
+    /// -1 otherwise: they train node values only).
+    pub harvest_kids: bool,
+    /// Stepwise self-play with step searches (0 = off): before the base
+    /// moves, every live kid of it gets at least this many tier-1 visits
+    /// below it (the root focused on the kid, [`Tier1::focus`]), and the base
+    /// becomes a t2k/ record whose kid targets are each kid's max-backup
+    /// value after its first `kid_floor` visits (the same budget for every
+    /// sibling, so their noise biases match and their ranking is fair; -1
+    /// for kids that got fewer) and whose node value is the harvest's.
+    pub kid_floor: u32,
     /// Also record each tier-2 record's node, and each of its kids, with at
     /// least this many sink returns below it as tier-1 value targets on
     /// their (partial turn) views, at the returns' mean: the targets a
@@ -315,6 +346,12 @@ pub fn save_pool(path: &Path, pool: &[StepState]) -> Result<()> {
 
 #[derive(Default)]
 pub struct GenCounters {
+    /// [`GenConfig::kid_floor`]: visits asked for, kids given up, records.
+    pub floor_visits: AtomicU64,
+    pub floor_stuck: AtomicU64,
+    pub kid_records: AtomicU64,
+    /// [`GenConfig::harvest_min`] records written.
+    pub harvested: AtomicU64,
     /// [`GenConfig::t2_backfill`] records written.
     pub t2_backfilled: AtomicU64,
     pub games: AtomicU64,
@@ -421,6 +458,10 @@ struct ChunkWriter {
     /// A second side file (`.old`), one record per main record.
     side2: Option<(&'static [u8; 4], Vec<u8>, usize)>,
     per_chunk: usize,
+    /// Written into each kid's pad bytes (0; the harvest's record source,
+    /// and the number of turns its value is the max over, capped at 255).
+    kid_tag: u8,
+    kid_tag2: u8,
 }
 
 impl ChunkWriter {
@@ -444,6 +485,8 @@ impl ChunkWriter {
             side: None,
             side2: None,
             per_chunk,
+            kid_tag: 0,
+            kid_tag2: 0,
         }
     }
 
@@ -634,6 +677,7 @@ fn encode_t2(root: &StepState, r: &T2Record, w: &mut ChunkWriter, lview: bool) -
     w.buf[start] = ra;
     w.buf[start + 1] = na;
     debug_assert_eq!(w.buf.len() - start, T2_REC_BYTES);
+    let (kid_tag, kid_tag2) = (w.kid_tag, w.kid_tag2);
     let side = &mut w.side.as_mut().expect("kids file").1;
     for &(cell, slot, n, q, _) in &r.kids {
         let slot = if lview {
@@ -641,7 +685,7 @@ fn encode_t2(root: &StepState, r: &T2Record, w: &mut ChunkWriter, lview: bool) -
         } else {
             slot
         };
-        side.extend_from_slice(&[cell, slot, 0, 0]);
+        side.extend_from_slice(&[cell, slot, kid_tag, kid_tag2]);
         side.extend_from_slice(&n.to_le_bytes());
         side.extend_from_slice(&q.to_le_bytes());
     }
@@ -685,6 +729,10 @@ struct Worker<'a> {
     t2m: Option<ChunkWriter>,
     /// Back-filled tier-2 records ([`GenConfig::t2_backfill`]), in t2b/.
     t2b: Option<ChunkWriter>,
+    /// Harvested tier-2 records ([`GenConfig::harvest_min`]), in t2h/.
+    t2h: Option<ChunkWriter>,
+    /// Kid-floor records ([`GenConfig::kid_floor`]), in t2k/.
+    t2k: Option<ChunkWriter>,
     t1e: ChunkWriter,
     /// The opening phase: finished openings go here, not into searches.
     collect: Option<Vec<StepState>>,
@@ -1324,6 +1372,12 @@ impl Worker<'_> {
         if let Some(b) = self.t2b.as_mut() {
             b.flush()?;
         }
+        if let Some(h) = self.t2h.as_mut() {
+            h.flush()?;
+        }
+        if let Some(k) = self.t2k.as_mut() {
+            k.flush()?;
+        }
         self.t2w.flush()
     }
 
@@ -1376,16 +1430,14 @@ impl Worker<'_> {
         let root = &t1.nodes[0];
         self.c.turns.fetch_add(1, Relaxed);
         let mut rec = Vec::new();
+        let rv = match self.cfg.t1_turn_min {
+            0 => t1.root_value(),
+            m => t1.max_value_min(0, m).unwrap_or_else(|| t1.root_value()),
+        };
         if self.cfg.lview {
-            encode_turn_lv(&root.state, t1.root_value() as f32, root.n, &mut rec);
+            encode_turn_lv(&root.state, rv as f32, root.n, &mut rec);
         } else {
-            crate::stepsp::encode_record(
-                &root.state.view(),
-                t1.root_value() as f32,
-                0.0,
-                root.n,
-                &mut rec,
-            );
+            crate::stepsp::encode_record(&root.state.view(), rv as f32, 0.0, root.n, &mut rec);
         }
         self.t1w.buf.extend_from_slice(&rec);
         self.t1w.added()?;
@@ -1444,20 +1496,24 @@ impl Worker<'_> {
         // Interior turns searched deeply enough are value targets too: each
         // turn's tree is fresh, so they repeat nothing.
         if self.cfg.t1_min_visits > 0 {
-            for node in &t1.nodes[1..] {
+            for (i, node) in t1.nodes.iter().enumerate().skip(1) {
                 if node.n < self.cfg.t1_min_visits
                     || node.terminal.is_some()
                     || node.state.is_terminal()
                 {
                     continue;
                 }
+                let v = match self.cfg.t1_turn_min {
+                    0 => node.q(),
+                    m => t1.max_value_min(i as u32, m).unwrap_or_else(|| node.q()),
+                };
                 rec.clear();
                 if self.cfg.lview {
-                    encode_turn_lv(&node.state, node.q() as f32, node.n, &mut rec);
+                    encode_turn_lv(&node.state, v as f32, node.n, &mut rec);
                 } else {
                     crate::stepsp::encode_record(
                         &node.state.view(),
-                        node.q() as f32,
+                        v as f32,
                         0.0,
                         node.n,
                         &mut rec,
@@ -1548,6 +1604,275 @@ impl Worker<'_> {
         Ok(())
     }
 
+    /// [`GenConfig::kid_floor`]: bring the next live kid of the base `at`
+    /// short of the floor up to it, the root focused on that kid. Returns
+    /// whether visits are wanted (`started` set for them); the focus is off
+    /// once every kid is done or given up (no progress since its last turn).
+    fn kid_floor(&mut self, t1: &mut Tier1, at: u32, started: &mut u32) -> Result<bool> {
+        let floor = self.cfg.kid_floor;
+        let nk = t1.lattice(0).nodes[at as usize].kids.len();
+        for i in 0..nk {
+            if t1.lattice(0).nodes[at as usize].kids[i].dead {
+                continue;
+            }
+            let Some(c) = t1.lattice_mut(0).step_to(at, i)? else {
+                continue;
+            };
+            if t1.floor_skip.contains(&c) {
+                continue;
+            }
+            t1.focus = c;
+            let (_, have) = t1.focus_counts();
+            let stuck = t1.floor_last == (c, have) || (t1.focus_dead && t1.floor_last.0 == c);
+            if have >= floor || stuck {
+                t1.floor_skip.push(c);
+                t1.focus = NONE;
+                t1.focus_dead = false;
+                if stuck && have < floor {
+                    self.c.floor_stuck.fetch_add(1, Relaxed);
+                }
+                continue;
+            }
+            t1.floor_last = (c, have);
+            t1.focus_dead = false;
+            *started = self.step_budget().saturating_sub(floor - have);
+            self.c
+                .floor_visits
+                .fetch_add(u64::from(floor - have), Relaxed);
+            return Ok(true);
+        }
+        t1.focus = NONE;
+        t1.focus_dead = false;
+        Ok(false)
+    }
+
+    /// [`GenConfig::kid_floor`]: the base `at`'s t2k/ record (see there).
+    fn kid_record(&mut self, t1: &Tier1, at: u32) -> Result<()> {
+        let m = self.cfg.kid_floor as usize;
+        let lat = t1.lattice(0);
+        let ln = &lat.nodes[at as usize];
+        // The root's turns (all below `at`): key and tier-1 node.
+        let turns: Vec<(Key, u32)> = t1.nodes[0]
+            .children
+            .iter()
+            .map(|&c| (lat.nodes[t1.nodes[c as usize].sink as usize].key, c))
+            .collect();
+        let mut kids = Vec::new();
+        for kd in ln.kids.iter().filter(|k| !k.dead) {
+            let under: Vec<u32> = turns
+                .iter()
+                .filter(|t| t.0.mask >> kd.var & 1 == 1 && t.0.get(kd.var as usize) == kd.choice)
+                .map(|t| t.1)
+                .collect();
+            let mut times: Vec<u32> = under
+                .iter()
+                .flat_map(|&c| t1.nodes[c as usize].log.iter().map(|e| e.0))
+                .collect();
+            let kn = times.len() as f32;
+            let tv = if times.len() >= m {
+                times.select_nth_unstable(m - 1);
+                let tm = times[m - 1];
+                under
+                    .iter()
+                    .filter(|&&c| {
+                        t1.nodes[c as usize]
+                            .log
+                            .first()
+                            .map_or(false, |e| e.0 <= tm)
+                    })
+                    .map(|&c| 1.0 - t1.max_value_at(c, tm))
+                    .fold(f32::NEG_INFINITY, f32::max)
+            } else {
+                -1.0
+            };
+            kids.push((kd.cell, kd.choice, kn, tv, if tv < 0.0 { 0.0 } else { 1.0 }));
+        }
+        if kids.iter().filter(|k| k.3 >= 0.0).count() < 2 {
+            return Ok(());
+        }
+        // The node value: as the harvest's.
+        let vals: Vec<(f32, f32)> = turns
+            .iter()
+            .map(|t| {
+                let ch = &t1.nodes[t.1 as usize];
+                ((1.0 - ch.q()) as f32, ch.n as f32)
+            })
+            .filter(|x| x.1 > 0.0)
+            .collect();
+        let tmin = self.cfg.harvest_turn_min as f32;
+        let q = vals
+            .iter()
+            .filter(|x| x.1 >= tmin)
+            .map(|x| x.0)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let q = if q.is_finite() {
+            q
+        } else {
+            vals.iter().map(|x| x.0).fold(f32::NEG_INFINITY, f32::max)
+        };
+        let rec = T2Record {
+            node: ln.state.clone(),
+            kids,
+            n: vals.iter().map(|x| x.1).sum(),
+            q,
+            ns: vals.len() as f32,
+        };
+        let lview = self.cfg.lview;
+        encode_t2(
+            &lat.start,
+            &rec,
+            self.t2k.as_mut().expect("t2k writer"),
+            lview,
+        )?;
+        self.c.kid_records.fetch_add(1, Relaxed);
+        Ok(())
+    }
+
+    /// [`GenConfig::harvest_min`]: the base moves from lattice node `at` to
+    /// its child `c`: the root lattice's nodes below `at` but not `c`, and
+    /// the subtrees of the turns that leave the search.
+    fn harvest_move(&mut self, t1: &Tier1, at: u32, c: u32) -> Result<()> {
+        let lat = t1.lattice(0);
+        let (ak, ck) = (lat.nodes[at as usize].key, lat.nodes[c as usize].key);
+        self.harvest_lattice(t1, 0, 1, |k: &Key| k.includes(&ak) && !k.includes(&ck))?;
+        let dropped: Vec<u32> = t1.nodes[0]
+            .children
+            .iter()
+            .copied()
+            .filter(|&x| {
+                !lat.nodes[t1.nodes[x as usize].sink as usize]
+                    .key
+                    .includes(&ck)
+            })
+            .collect();
+        for x in dropped {
+            self.harvest_subtree(t1, x)?;
+        }
+        Ok(())
+    }
+
+    /// Harvest the lattices of tier-1 node `x` and its descendants (those
+    /// with fewer visits than [`GenConfig::harvest_min`] hold no node that
+    /// qualifies, nor do their descendants).
+    fn harvest_subtree(&mut self, t1: &Tier1, x: u32) -> Result<()> {
+        let mut stack = vec![x];
+        while let Some(y) = stack.pop() {
+            let nd = &t1.nodes[y as usize];
+            if nd.n < self.cfg.harvest_min || nd.terminal.is_some() {
+                continue;
+            }
+            self.harvest_lattice(t1, y, 2, |_: &Key| true)?;
+            stack.extend(nd.children.iter().copied());
+        }
+        Ok(())
+    }
+
+    /// Records for tier-1 node `x`'s expanded lattice nodes that `keep`
+    /// accepts and that have at least [`GenConfig::harvest_min`] tier-1
+    /// visits below them (see there for the targets).
+    /// `src` tags the records' kids (pad byte): 1 the root lattice's nodes,
+    /// 2 a subtree's inner nodes, 3 a subtree lattice's own root.
+    fn harvest_lattice(
+        &mut self,
+        t1: &Tier1,
+        x: u32,
+        src: u8,
+        keep: impl Fn(&Key) -> bool,
+    ) -> Result<()> {
+        let nd = &t1.nodes[x as usize];
+        let Some(lat) = nd.lattice.as_ref() else {
+            return Ok(());
+        };
+        // The searched turns: key, value for the lattice's mover, visits.
+        let turns: Vec<(Key, f32, f32)> = nd
+            .children
+            .iter()
+            .filter_map(|&c| {
+                let ch = &t1.nodes[c as usize];
+                (ch.n > 0).then(|| {
+                    (
+                        lat.nodes[ch.sink as usize].key,
+                        (1.0 - ch.q()) as f32,
+                        ch.n as f32,
+                    )
+                })
+            })
+            .collect();
+        let min = self.cfg.harvest_min as f32;
+        if turns.iter().map(|t| t.2).sum::<f32>() < min {
+            return Ok(());
+        }
+        let lview = self.cfg.lview;
+        let mut k = 0;
+        for ln in &lat.nodes {
+            if ln.kind != Kind::Inner || !ln.expanded || !keep(&ln.key) {
+                continue;
+            }
+            let below: Vec<&(Key, f32, f32)> =
+                turns.iter().filter(|t| t.0.includes(&ln.key)).collect();
+            let n: f32 = below.iter().map(|t| t.2).sum();
+            if n < min {
+                continue;
+            }
+            let tm = self.cfg.harvest_turn_min as f32;
+            let q = below
+                .iter()
+                .filter(|t| t.2 >= tm)
+                .map(|t| t.1)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let q = if q.is_finite() {
+                q
+            } else {
+                below.iter().map(|t| t.1).fold(f32::NEG_INFINITY, f32::max)
+            };
+            let kids = ln
+                .kids
+                .iter()
+                .filter(|kd| !kd.dead)
+                .map(|kd| {
+                    let kn: f32 = below
+                        .iter()
+                        .filter(|t| {
+                            t.0.mask >> kd.var & 1 == 1 && t.0.get(kd.var as usize) == kd.choice
+                        })
+                        .map(|t| t.2)
+                        .sum();
+                    // The child's own net value: an inner node's expansion
+                    // value, a sink's value.
+                    let tv = if !self.cfg.harvest_kids || kd.node == NONE {
+                        -1.0
+                    } else {
+                        let cn = &lat.nodes[kd.node as usize];
+                        match cn.kind {
+                            Kind::Sink => cn.value.unwrap_or(-1.0),
+                            _ if cn.own_v.is_finite() => cn.own_v,
+                            _ => -1.0,
+                        }
+                    };
+                    // Node values only (no --harvest-kids): no visits either,
+                    // so no prior targets from abandoned branches.
+                    let kn = if self.cfg.harvest_kids { kn } else { 0.0 };
+                    (kd.cell, kd.choice, kn, tv, if tv < 0.0 { 0.0 } else { 1.0 })
+                })
+                .collect();
+            let rec = T2Record {
+                node: ln.state.clone(),
+                kids,
+                n,
+                q,
+                ns: below.len() as f32,
+            };
+            let w = self.t2h.as_mut().expect("t2h writer");
+            w.kid_tag = if ln.key.mask == 0 { src + 1 } else { src };
+            let deep = below.iter().filter(|t| t.2 >= tm).count();
+            w.kid_tag2 = (if deep > 0 { deep } else { below.len() }).min(255) as u8;
+            encode_t2(&lat.start, &rec, w, lview)?;
+            k += 1;
+        }
+        self.c.harvested.fetch_add(k, Relaxed);
+        Ok(())
+    }
+
     /// Stepwise self-play ([`GenConfig::stepwise`]), after the search at
     /// `t1.root_at`: record it, commit one variable, and restrict the search
     /// below it. Some: the turn is over (the next task); None: search on.
@@ -1571,6 +1896,12 @@ impl Worker<'_> {
                 *recorded = t1.root_at;
             }
             let at = t1.root_at;
+            if self.cfg.kid_floor > 0
+                && t1.lattice(0).nodes[at as usize].kind == Kind::Inner
+                && self.kid_floor(t1, at, started)?
+            {
+                return Ok(None);
+            }
             let turns = t1.turns(0);
             let lat = t1.nodes[0].lattice.as_mut().expect("the root's lattice");
             if lat.nodes[at as usize].kind == Kind::Sink {
@@ -1635,6 +1966,12 @@ impl Worker<'_> {
             let Some(c) = lat.step_to(at, k)? else {
                 continue; // a dead end: choose again here
             };
+            if self.cfg.kid_floor > 0 {
+                self.kid_record(t1, at)?;
+            }
+            if self.cfg.harvest_min > 0 {
+                self.harvest_move(t1, at, c)?;
+            }
             t1.restrict_root(c);
             *step += 1;
             *started = t1.nodes[0].n.saturating_sub(1);
@@ -1824,6 +2161,13 @@ impl Worker<'_> {
 
     /// Play the turn of root child `pick`: the next search, or a new game.
     fn play_turn(&mut self, t1: &mut Tier1, pick: u32) -> Result<Next> {
+        if self.cfg.harvest_min > 0 {
+            // Everything below the played turn leaves with this search; the
+            // played turn's own lattice goes on to the next one.
+            for g in t1.nodes[pick as usize].children.clone() {
+                self.harvest_subtree(t1, g)?;
+            }
+        }
         let child = &mut t1.nodes[pick as usize];
         let next = if child.terminal.is_some() || child.state.is_terminal() {
             self.new_game()?
@@ -2023,6 +2367,12 @@ impl Worker<'_> {
         self.flush_logs()?;
         if let Some(b) = self.t2b.as_mut() {
             b.flush()?;
+        }
+        if let Some(h) = self.t2h.as_mut() {
+            h.flush()?;
+        }
+        if let Some(k) = self.t2k.as_mut() {
+            k.flush()?;
         }
         self.t2w.flush()
     }
@@ -2335,6 +2685,30 @@ fn make_worker<'a>(
             x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
             x
         }),
+        t2k: (cfg.kid_floor > 0).then(|| {
+            let mut x = ChunkWriter::new(
+                t2_dir.with_file_name("t2k"),
+                w,
+                b"MLT2",
+                T2_VERSION,
+                T2_REC_BYTES,
+                cfg.chunk_records,
+            );
+            x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
+            x
+        }),
+        t2h: (cfg.harvest_min > 0).then(|| {
+            let mut x = ChunkWriter::new(
+                t2_dir.with_file_name("t2h"),
+                w,
+                b"MLT2",
+                T2_VERSION,
+                T2_REC_BYTES,
+                cfg.chunk_records,
+            );
+            x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
+            x
+        }),
         t2b: (cfg.t2_backfill > 0).then(|| {
             let mut x = ChunkWriter::new(
                 t2_dir.with_file_name("t2b"),
@@ -2377,6 +2751,12 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
     }
     if cfg.t2_backfill > 0 {
         std::fs::create_dir_all(cfg.out.join("t2b"))?;
+    }
+    if cfg.harvest_min > 0 {
+        std::fs::create_dir_all(cfg.out.join("t2h"))?;
+    }
+    if cfg.kid_floor > 0 {
+        std::fs::create_dir_all(cfg.out.join("t2k"))?;
     }
     if cfg.lview {
         std::fs::create_dir_all(cfg.out.join("t1e"))?;
@@ -2511,7 +2891,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                 let ev = c.eval_ns.load(Relaxed) as f64;
                 let cpu = c.cpu_ns.load(Relaxed) as f64;
                 eprintln!(
-                    "  {el:.0}s: games {} ({} pooled) turns {} (+{} opening, {} steps, {} anchors), t1 {} ({} views, {} t2 back-filled) t2 {} ({:.0}/s), expansions {:.0}/s ({:.1} kids), values {:.0}/s, eval share {:.0}%, rounds {}",
+                    "  {el:.0}s: games {} ({} pooled) turns {} (+{} opening, {} steps, {} anchors), t1 {} ({} views, {} t2 back-filled, {} harvested, {} kid records, {} floor visits, {} kids stuck) t2 {} ({:.0}/s), expansions {:.0}/s ({:.1} kids), values {:.0}/s, eval share {:.0}%, rounds {}",
                     c.games.load(Relaxed),
                     c.pooled.load(Relaxed),
                     c.turns.load(Relaxed),
@@ -2521,6 +2901,10 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                     c.t1_records.load(Relaxed),
                     c.view_records.load(Relaxed),
                     c.t2_backfilled.load(Relaxed),
+                    c.harvested.load(Relaxed),
+                    c.kid_records.load(Relaxed),
+                    c.floor_visits.load(Relaxed),
+                    c.floor_stuck.load(Relaxed),
                     t2r,
                     (t2r - last.3) as f64 / dt,
                     (ex - last.1) as f64 / dt,

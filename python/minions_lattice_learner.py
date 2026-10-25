@@ -141,7 +141,7 @@ def read_chunk(path, magic, dtype):
         return np.frombuffer(f.read(), dtype, count=count)
 
 
-def load_t2(dirs, old=False, sub="t2"):
+def load_t2(dirs, old=False, sub="t2", min_turns=0):
     """Records and kids from each dir's `sub` (t2/, t2m/: rooted records
     with mean targets, t2b/: back-filled from tier 1); with `old`, only chunks with `.old` side files
     (--teacher-view) and those too."""
@@ -154,6 +154,14 @@ def load_t2(dirs, old=False, sub="t2"):
         r = read_chunk(p, b"MLT2", T2_DTYPE)
         k = read_chunk(p[:-4] + ".kids", b"MLTK", KID_DTYPE)
         assert int(r["kids"].sum()) == len(k), p
+        if min_turns and os.path.basename(os.path.dirname(p)) == "t2h":
+            # Harvested records: the number of turns behind the value sits in
+            # each kid's pad high byte (lattice-gen kid_tag2); keep those with
+            # at least min_turns (few explored completions = a lower bound).
+            nk = r["kids"].astype(np.int64)
+            off = np.cumsum(nk) - nk
+            keep = (k["pad"][off].astype(np.int64) >> 8) >= min_turns
+            r, k = r[keep], k[np.repeat(keep, nk)]
         recs.append(r)
         kids.append(k)
         if old:
@@ -665,6 +673,34 @@ class Cdf2Head(nn.Module):
         return flat(o[:, :S]), flat(o[:, S:]).clamp(-6, 3)
 
 
+def kid_rank_loss(trunk, t2, ds, idx, tau, grad_trunk=True):
+    """Kid-floor records (lattice-gen --kid-floor, t2k/): kids compared at
+    an equal visit budget. Listwise: within each (record, cell) with at least
+    two targeted kids, cross-entropy from softmax(target / tau) to
+    softmax(kid value / tau) -- the search's priors from kid values
+    (value_prior_tau) are exactly that softmax. Also returns the absolute
+    kid-value BCE and the node-value BCE on these records."""
+    with torch.set_grad_enabled(grad_trunk and torch.is_grad_enabled()):
+        h, _ = trunk(dense(ds.ract[idx], ds.rn[idx], ds.rscal[idx]))
+    _, vlog, v, _ = t2(h, dense(ds.nact[idx], ds.nn[idx], ds.nscal[idx]))
+    rec_of, kid = ds.batch(idx)
+    vl = vlog[rec_of, ds.kflat[kid]]
+    km = ds.kqok[kid]
+    l_abs = masked_bce(vl, ds.kq[kid], km)
+    l_node = masked_bce(v, ds.q[idx], ds.qok[idx])
+    group = (rec_of * CELLS + ds.kcell[kid])[km]
+    ng = len(idx) * CELLS
+    cnt = torch.zeros(ng, device=vl.device).index_add_(0, group, torch.ones_like(group, dtype=torch.float32))
+    ok = cnt[group] >= 2
+    if not bool(ok.any()):
+        return vl.sum() * 0.0, l_abs, l_node
+    g = group[ok]
+    pt = torch.exp(group_log_softmax(ds.kq[kid][km][ok] / tau, g, ng))
+    lp = group_log_softmax(torch.sigmoid(vl[km][ok]) / tau, g, ng)
+    l_rank = -(pt * lp).sum() / (cnt >= 2).sum().clamp(min=1)
+    return l_rank, l_abs, l_node
+
+
 def cdf2_terms(cdf2, t2, rec_of, flat, kq, km):
     """Mean NLL of the children's value targets (logit scale) and the share
     within one predicted sd (0.683 when calibrated)."""
@@ -884,6 +920,13 @@ def main():
     ap.add_argument("--wd", type=float, default=1e-4)
     ap.add_argument("--holdout-every", type=int, default=20)
     ap.add_argument("--export-only", action="store_true", help="export --t1/--init (or random weights) to --out")
+    ap.add_argument("--t2h-min-turns", type=int, default=0, help="harvested (t2h/) records only with at least this many turns behind their value (lattice-gen kid pad high byte)")
+    ap.add_argument("--kid-rank-sub", default="", help="tier-2 records subdir (e.g. t2k, lattice-gen --kid-floor) whose kid targets train the kid values listwise (kid_rank_loss); its node values train too")
+    ap.add_argument("--kid-rank-tau", type=float, default=0.1, help="kid_rank_loss temperature (as the search's value_prior_tau)")
+    ap.add_argument("--kid-rank-weight", type=float, default=1.0)
+    ap.add_argument("--kid-abs-weight", type=float, default=0.1, help="absolute BCE on the --kid-rank-sub kid targets (their level is noise-biased, their ranking is not)")
+    ap.add_argument("--kid-rank-batch", type=int, default=256)
+    ap.add_argument("--dump-preds", default="", help="diagnostic: save the starting net's node values and kid values on every tier-2 record (with their targets) to this .npz and exit")
     ap.add_argument("--average", nargs="+", default=None, help="net dirs: no training; --out gets the mean of their weights (net.pt, t2.pt), BatchNorm re-estimated on --data (--bn-recal) and the holdout reported")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--cdf", action="store_true", help="also train a 64-output head on the trunk image (detached) for P(tier-1 target > (k + 0.5) / 64), saved as cdf.pt and continued from the --init net's directory")
@@ -967,7 +1010,7 @@ def main():
     if args.teacher and not lv_teacher:
         recs, kids, old = load_t2(args.data, old=True)
     else:
-        recs, kids = load_t2(args.data, sub=args.t2_sub)
+        recs, kids = load_t2(args.data, sub=args.t2_sub, min_turns=args.t2h_min_turns)
     ds = T2Set(recs, kids, dev, args.all_visit_targets, t2.slots)
     tv1 = None
     if lv_teacher:
@@ -997,6 +1040,13 @@ def main():
         hoe, tre = eg[eg % args.holdout_every == 0], eg[eg % args.holdout_every != 0]
         print(f"energy: {es.n} groups, {len(es.child)} children ({len(es.child) / max(es.n, 1):.1f}/group)")
     ds.min_support = args.min_cell_support
+    dsk = None
+    if args.kid_rank_sub:
+        krecs, kkids = load_t2(args.data, sub=args.kid_rank_sub)
+        dsk = T2Set(krecs, kkids, dev, args.all_visit_targets, t2.slots)
+        ik = torch.arange(dsk.n, device=dev)
+        hok, trk = ik[ik % args.holdout_every == 0], ik[ik % args.holdout_every != 0]
+        print(f"kid rank ({args.kid_rank_sub}): {dsk.n} records, {len(kkids)} kids, {dsk.kqok.float().mean().item():.3f} with targets")
     all_idx = torch.arange(ds.n, device=dev)
     ho_mask = (all_idx % args.holdout_every) == 0
     ho, tr = all_idx[ho_mask], all_idx[~ho_mask]
@@ -1073,6 +1123,17 @@ def main():
             ex["pos_value_bce_excess"] = pv - h1
         if cdf2 is not None and c2s[2] > 0:
             ex["cdf2_nll"], ex["cdf2_cover1"] = c2s[0] / c2s[2], c2s[1] / c2s[2]
+        if dsk is not None and len(hok):
+            trunk.eval()
+            t2.eval()
+            with torch.no_grad():
+                acc = np.zeros(3)
+                for i in range(0, len(hok), 2048):
+                    acc += np.array([x.item() for x in kid_rank_loss(trunk, t2, dsk, hok[i : i + 2048], args.kid_rank_tau)]) * len(hok[i : i + 2048])
+                acc /= len(hok)
+                ex |= {"kid_rank": acc[0], "kid_abs": acc[1], "kid_node": acc[2]}
+            trunk.train()
+            t2.train()
         if cdf is not None and len(ho1):
             with torch.no_grad():
                 trunk.eval()
@@ -1082,6 +1143,22 @@ def main():
 
     base = holdout()
     print("holdout before:", json.dumps(base))
+    if args.dump_preds:
+        trunk.eval()
+        t2.eval()
+        nv, kv = [], []
+        with torch.no_grad():
+            for i in range(0, ds.n, 4096):
+                idx = all_idx[i : i + 4096]
+                h, _ = trunk(dense(ds.ract[idx], ds.rn[idx], ds.rscal[idx]))
+                _, vlog, v, _ = t2(h, dense(ds.nact[idx], ds.nn[idx], ds.nscal[idx]))
+                rec_of, kid = ds.batch(idx)
+                nv.append(torch.sigmoid(v).cpu().numpy())
+                kv.append(torch.sigmoid(vlog[rec_of, ds.kflat[kid]]).cpu().numpy())
+        np.savez(args.dump_preds, nv=np.concatenate(nv), kv=np.concatenate(kv), q=recs["q"], n=recs["n"], nkids=recs["kids"],
+                 stage=recs["stage"], sink=recs["sink"], turn=recs["turn"], kq=kids["q"], kn=kids["n"])
+        print("predictions saved to", args.dump_preds)
+        return
     mem("load + holdout before")
     if args.average:
         # The mean of the given nets' weights (float tensors; the rest, e.g.
@@ -1178,11 +1255,16 @@ def main():
             loss = loss + args.cdf_weight * lc
         if "cdf2" in aux2:
             loss = loss + args.cdf_weight * aux2["cdf2"]
+        lk = None
+        if dsk is not None and len(trk):
+            lk = kid_rank_loss(trunk, t2, dsk, trk[torch.randint(len(trk), (args.kid_rank_batch,), device=dev)], args.kid_rank_tau,
+                               grad_trunk=not (args.freeze_trunk or args.t2_detach))
+            loss = loss + args.kid_rank_weight * lk[0] + args.kid_abs_weight * lk[1] + args.value_weight * lk[2]
         loss.backward()
         opt.step()
         sched.step()
         if step % max(steps // 10, 1) == 0 or step == steps - 1:
-            cdf_s = (f" cdf {lc.item():.4f}" if lc is not None else "") + (f" cdf2 {aux2['cdf2'].item():.4f} cover {aux2['cdf2_cover'].item():.3f}" if "cdf2" in aux2 else "")
+            cdf_s = (f" kid_rank {lk[0].item():.4f} kid_abs {lk[1].item():.4f} kid_node {lk[2].item():.4f}" if lk is not None else "") + (f" cdf {lc.item():.4f}" if lc is not None else "") + (f" cdf2 {aux2['cdf2'].item():.4f} cover {aux2['cdf2_cover'].item():.3f}" if "cdf2" in aux2 else "")
             print(f"step {step}/{steps} prior {lp.item():.4f} value {lv.item():.4f} node {ln.item():.4f} t1 {l1.item():.4f} energy {le.item():.4f}{cdf_s} ({time.time() - t0:.0f}s)", flush=True)
     if args.bn_recal > 0 and not args.freeze_bn:
         # BatchNorm's moving estimate (momentum 0.1) follows the last few

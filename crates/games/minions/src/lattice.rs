@@ -429,6 +429,9 @@ pub struct LNode {
     /// tier-1 values the training targets average.
     pub ret_n: u32,
     pub ret_w: f64,
+    /// An expanded node's own value from its expansion (for the lattice's
+    /// mover; NaN before): the training target of its parent's kid value.
+    pub own_v: f32,
     /// A sink's energy (its complete declaration's tier-1 prior logit),
     /// once known.
     pub energy: Option<f32>,
@@ -527,6 +530,7 @@ impl LNode {
             lp_n: 0,
             ret_n: 0,
             ret_w: 0.0,
+            own_v: f32::NAN,
             energy: None,
             parents: Vec::new(),
             trunk: None,
@@ -1495,6 +1499,7 @@ impl Lattice {
         }
         node.kid_n = node.kids.len() as u32;
         node.kid_w = kw;
+        node.own_v = out.value;
         node.expanded = true;
         self.stats.expansions += 1;
         self.stats.kids += node.kids.len() as u64;

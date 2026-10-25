@@ -126,6 +126,14 @@ pub struct T1Params {
     /// matching value nets trained toward the best turn; infinity is max
     /// backup over the children.
     pub backup_p: f64,
+    /// Below the root (negative: as `backup_p`; 0: plain means): the user's
+    /// 2026-10-24 depth split -- wide at the root's own turns, narrower and
+    /// deeper below, values there a mix rather than a max over thin replies.
+    pub backup_p_deep: f64,
+    /// Widening below the root: k(N) = ceil(pw_c_deep * N^pw_alpha_deep)
+    /// (0: as `pw_c` / `pw_alpha`).
+    pub pw_c_deep: f32,
+    pub pw_alpha_deep: f32,
     /// Thompson sampling from the --cdf head ([`crate::cdf`]; with `ts`): a
     /// child is drawn around its value for the parent's mover with the
     /// shape and spread of its CDF, shrunk by sqrt(k0 / (k0 + n - 1)); the
@@ -172,6 +180,9 @@ impl Default for T1Params {
             reuse_level: 1,
             keep_trace: false,
             backup_p: 0.0,
+            backup_p_deep: -1.0,
+            pw_c_deep: 0.0,
+            pw_alpha_deep: 0.0,
             ts_cdf: None,
             ts_k0: 1.0,
         }
@@ -319,6 +330,18 @@ pub struct Tier1 {
     pub root_at: u32,
     /// `root_at` turned out a dead end (no turn completes it).
     pub root_dead: bool,
+    /// A lattice node below `root_at` the root's visits are confined to
+    /// (`NONE`: off), without dropping anything ([`Self::restrict_root`]
+    /// frees what it drops): selection only among turns below it, widening
+    /// from it, the widening threshold over the visits and turns below it.
+    /// Stepwise self-play's kid visit floor.
+    pub focus: u32,
+    /// The focus has no turn left to find (dead end, or widening dropped).
+    pub focus_dead: bool,
+    /// Stepwise self-play's kid floor at the current `root_at`: kids (their
+    /// lattice nodes) done or given up, and the last focus with its visits.
+    pub floor_skip: Vec<u32>,
+    pub floor_last: (u32, u32),
     /// Per restriction: the previous `root_at`, children, n and w.
     stash: Vec<(u32, Vec<u32>, u32, f64)>,
     /// Visits in flight. Below the root a node's visits count the ones in
@@ -404,6 +427,10 @@ impl Tier1 {
             root_pending: false,
             root_at: 0,
             root_dead: false,
+            focus: NONE,
+            focus_dead: false,
+            floor_skip: Vec::new(),
+            floor_last: (NONE, 0),
             stash: Vec::new(),
             root_inflight: 0,
             visits_done: 0,
@@ -467,6 +494,17 @@ impl Tier1 {
         root.widen_done = false;
         self.root_at = at;
         self.root_dead = false;
+        self.floor_skip.clear();
+        self.floor_last = (NONE, 0);
+        self.refresh_root_pm();
+    }
+
+    /// The root's power-mean / max value after its children changed.
+    fn refresh_root_pm(&mut self) {
+        self.nodes[0].pm = None;
+        if self.params.backup_p > 0.0 && !self.nodes[0].log.is_empty() {
+            self.power_mean(0);
+        }
     }
 
     /// Undo the last [`Self::restrict_root`].
@@ -479,6 +517,54 @@ impl Tier1 {
         root.widen_done = false;
         self.root_at = at;
         self.root_dead = false;
+        self.floor_skip.clear();
+        self.floor_last = (NONE, 0);
+        self.refresh_root_pm();
+    }
+
+    /// Node `x`'s max-backup value (for its mover) as the tree stood after
+    /// the search's visit `tm`: the best child found by then, else its own
+    /// first value.
+    pub fn max_value_at(&self, x: u32, tm: u32) -> f32 {
+        let nd = &self.nodes[x as usize];
+        if let Some(v) = nd.terminal {
+            return v;
+        }
+        let mut best = f32::NEG_INFINITY;
+        for &c in &nd.children {
+            if self.nodes[c as usize]
+                .log
+                .first()
+                .map_or(false, |e| e.0 <= tm)
+            {
+                best = best.max(1.0 - self.max_value_at(c, tm));
+            }
+        }
+        if best.is_finite() {
+            best
+        } else {
+            nd.log.first().map_or(0.5, |e| e.1)
+        }
+    }
+
+    /// Node `t`'s value for its mover as the max over its children with at
+    /// least `m` visits (None: no such child, or terminal): max backup's
+    /// target without the thinly visited children, whose single noisy values
+    /// bias a plain max up (+0.06 at the root after 800 visits on the deep
+    /// trees, ~0 with m = 16).
+    pub fn max_value_min(&self, t: u32, m: u32) -> Option<f64> {
+        let nd = &self.nodes[t as usize];
+        if nd.terminal.is_some() {
+            return None;
+        }
+        let v = nd
+            .children
+            .iter()
+            .map(|&c| &self.nodes[c as usize])
+            .filter(|c| c.n >= m)
+            .map(|c| 1.0 - c.q())
+            .fold(f64::NEG_INFINITY, f64::max);
+        v.is_finite().then_some(v)
     }
 
     pub fn root_value(&self) -> f64 {
@@ -623,11 +709,16 @@ impl Tier1 {
     fn select(&self, t: u32) -> Option<u32> {
         let nd = &self.nodes[t as usize];
         let pri = self.priors(t);
-        let sq = f64::from(nd.n.max(1)).sqrt();
+        let focused = t == 0 && self.focus != NONE;
+        let n = if focused { self.focus_counts().1 } else { nd.n };
+        let sq = f64::from(n.max(1)).sqrt();
         let c = f64::from(self.params.c_puct);
         let mut best = None;
         let mut best_u = f64::NEG_INFINITY;
         for (i, &ch) in nd.children.iter().enumerate() {
+            if focused && !self.under_focus(ch) {
+                continue;
+            }
             let cn = &self.nodes[ch as usize];
             let u = (1.0 - cn.q()) + c * pri[i] * sq / (1.0 + f64::from(cn.n));
             if u > best_u {
@@ -649,7 +740,7 @@ impl Tier1 {
             nd.log.push((g, v as f32));
             v = 1.0 - v;
         }
-        if self.params.backup_p > 0.0 {
+        if self.params.backup_p > 0.0 || self.params.backup_p_deep > 0.0 {
             for &t in path.iter().rev() {
                 self.power_mean(t);
             }
@@ -663,7 +754,14 @@ impl Tier1 {
     /// Recompute node `t`'s power-mean value from its children's
     /// ([`T1Params::backup_p`]); leaves and terminal nodes keep the mean.
     fn power_mean(&mut self, t: u32) {
-        let p = self.params.backup_p;
+        let p = if t != 0 && self.params.backup_p_deep >= 0.0 {
+            self.params.backup_p_deep
+        } else {
+            self.params.backup_p
+        };
+        if p <= 0.0 {
+            return;
+        }
         let nd = &self.nodes[t as usize];
         if nd.terminal.is_some() || nd.children.is_empty() || nd.log.is_empty() {
             return;
@@ -731,13 +829,55 @@ impl Tier1 {
         }
     }
 
+    /// Node `t`'s widening constants ([`T1Params::pw_c_deep`]).
+    fn pw_at(&self, t: u32) -> (f32, f32) {
+        let p = &self.params;
+        if t != 0 && p.pw_c_deep > 0.0 {
+            let a = if p.pw_alpha_deep > 0.0 {
+                p.pw_alpha_deep
+            } else {
+                p.pw_alpha
+            };
+            (p.pw_c_deep, a)
+        } else {
+            (p.pw_c, p.pw_alpha)
+        }
+    }
+
     fn wants_widen(&self, t: u32) -> bool {
         let nd = &self.nodes[t as usize];
         let p = &self.params;
-        let k = (f64::from(p.pw_c)
-            * f64::from(self.pw_visits(t).max(1)).powf(f64::from(p.pw_alpha)))
-        .ceil();
+        if t == 0 && self.focus != NONE {
+            let (kids, n) = self.focus_counts();
+            let n = n + self.root_inflight.saturating_sub(1);
+            let k = (f64::from(p.pw_c) * f64::from(n.max(1)).powf(f64::from(p.pw_alpha))).ceil();
+            return !self.focus_dead && ((kids + nd.widening) as f64) < k;
+        }
+        let (pc, pa) = self.pw_at(t);
+        let k = (f64::from(pc) * f64::from(self.pw_visits(t).max(1)).powf(f64::from(pa))).ceil();
         !nd.widen_done && ((nd.children.len() + nd.widening as usize) as f64) < k
+    }
+
+    /// The root child `c`'s turn lies below [`Self::focus`].
+    fn under_focus(&self, c: u32) -> bool {
+        let l = self.lattice(0);
+        let fk = l.nodes[self.focus as usize].key;
+        l.nodes[self.nodes[c as usize].sink as usize]
+            .key
+            .includes(&fk)
+    }
+
+    /// The root's turns below [`Self::focus`] and their visits.
+    pub fn focus_counts(&self) -> (u32, u32) {
+        let mut k = 0;
+        let mut n = 0;
+        for &c in &self.nodes[0].children {
+            if self.under_focus(c) {
+                k += 1;
+                n += self.nodes[c as usize].n;
+            }
+        }
+        (k, n)
     }
 
     /// Widenings are in flight and the node has fewer children than its
@@ -747,9 +887,14 @@ impl Tier1 {
     fn short_of_turns(&self, t: u32) -> bool {
         let nd = &self.nodes[t as usize];
         let p = &self.params;
-        let k = (f64::from(p.pw_c)
-            * f64::from(self.pw_visits(t).max(1)).powf(f64::from(p.pw_alpha)))
-        .ceil();
+        if t == 0 && self.focus != NONE {
+            let (kids, n) = self.focus_counts();
+            let n = n + self.root_inflight.saturating_sub(1);
+            let k = (f64::from(p.pw_c) * f64::from(n.max(1)).powf(f64::from(p.pw_alpha))).ceil();
+            return nd.widening > 0 && !self.focus_dead && (kids as f64) < k;
+        }
+        let (pc, pa) = self.pw_at(t);
+        let k = (f64::from(pc) * f64::from(self.pw_visits(t).max(1)).powf(f64::from(pa))).ceil();
         nd.widening > 0 && !nd.widen_done && (nd.children.len() as f64) < k
     }
 
@@ -937,6 +1082,14 @@ impl Tier1 {
                     }
                     Need::Value(n) => return Ok(Need1::SinkValue { t: wt, n }),
                     Need::Wait => return Ok(Need1::Wait),
+                    Need::Dead if wt == 0 && self.focus != NONE => {
+                        // The focus has no completion: stop focusing there.
+                        self.focus_dead = true;
+                        vis.widen = None;
+                        self.nodes[0].widening -= 1;
+                        self.end_visit(vis);
+                        return Ok(Need1::Done);
+                    }
                     Need::Dead if wt == 0 && self.root_at != 0 => {
                         // A restricted root whose commitments no turn
                         // completes: flag it (the caller steps back).
@@ -1004,6 +1157,8 @@ impl Tier1 {
                         if *tries < self.params.retries {
                             let start = if vis.wstart != NONE {
                                 vis.wstart
+                            } else if wt == 0 && self.focus != NONE {
+                                self.focus
                             } else if wt == 0 {
                                 self.root_at
                             } else {
@@ -1019,6 +1174,8 @@ impl Tier1 {
                             // Only this partial turn's completions are known.
                             self.stats.reuse_exhausted += 1;
                             vis.aborted_at = wt;
+                        } else if wt == 0 && self.focus != NONE {
+                            self.focus_dead = true;
                         } else if !nd.widen_done {
                             nd.widen_done = true;
                             self.stats.widen_dropped += 1;
@@ -1074,9 +1231,17 @@ impl Tier1 {
             if widen && vis.aborted_at != t {
                 self.stats.widenings += 1;
                 self.nodes[t as usize].widening += 1;
-                let mut start = if t == 0 { self.root_at } else { 0 };
+                let mut start = if t == 0 && self.focus != NONE {
+                    self.focus
+                } else if t == 0 {
+                    self.root_at
+                } else {
+                    0
+                };
                 vis.wstart = NONE;
-                if self.params.reuse_p > 0.0 && !(t == 0 && self.root_at != 0) {
+                if self.params.reuse_p > 0.0
+                    && !(t == 0 && (self.root_at != 0 || self.focus != NONE))
+                {
                     if let Some(x) = self.reuse_start(t) {
                         start = x;
                         vis.wstart = x;
