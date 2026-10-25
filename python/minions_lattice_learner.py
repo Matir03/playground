@@ -1097,6 +1097,16 @@ def main():
     )
 
     def holdout():
+        # Reported in BCE whatever --value-loss trains with, so runs compare
+        # (and the *_bce_excess readouts stay BCE minus the targets' entropy).
+        g, saved = globals(), VALUE_LOSS
+        g["VALUE_LOSS"] = "bce"
+        try:
+            return holdout_bce()
+        finally:
+            g["VALUE_LOSS"] = saved
+
+    def holdout_bce():
         trunk.eval()
         t2.eval()
         out = np.zeros(5)
