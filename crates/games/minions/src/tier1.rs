@@ -136,6 +136,15 @@ pub struct T1Params {
     /// trees (2026-10-25 replay) n0 2-4 kept the bias against the deep
     /// value ~flat across depth and width, unlike the plain max.
     pub shrink_n0: f64,
+    /// Competition-aware shrinkage: n0 += shrink_kappa * ln(1 + k), k the
+    /// node's visited children. A constant n0 only damps the max over k
+    /// noisy thin children by 1 / (1 + n0), and that max grows like
+    /// sqrt(2 ln k); scaling n0 with ln k makes thin children's influence
+    /// vanish as widening goes on.
+    pub shrink_kappa: f64,
+    /// `shrink_n0` below the root (negative: as `shrink_n0`). The replay
+    /// liked 2 at the root and 1 below (bias within +-0.007 by depth/width).
+    pub shrink_n0_deep: f64,
     /// Widening below the root: k(N) = ceil(pw_c_deep * N^pw_alpha_deep)
     /// (0: as `pw_c` / `pw_alpha`).
     pub pw_c_deep: f32,
@@ -188,6 +197,8 @@ impl Default for T1Params {
             backup_p: 0.0,
             backup_p_deep: -1.0,
             shrink_n0: 0.0,
+            shrink_kappa: 0.0,
+            shrink_n0_deep: -1.0,
             pw_c_deep: 0.0,
             pw_alpha_deep: 0.0,
             ts_cdf: None,
@@ -777,7 +788,22 @@ impl Tier1 {
             // Max backup: the best child for this node's mover (its own net
             // value no longer counts once it has children: it sits above
             // the best turn found).
-            let (n0, own) = (self.params.shrink_n0, f64::from(nd.log[0].1));
+            let own = f64::from(nd.log[0].1);
+            let n0 = if self.params.shrink_kappa > 0.0 {
+                let k = nd
+                    .children
+                    .iter()
+                    .filter(|&&c| !self.nodes[c as usize].log.is_empty())
+                    .count();
+                self.params.shrink_n0 + self.params.shrink_kappa * (1.0 + k as f64).ln()
+            } else {
+                self.params.shrink_n0
+            };
+            let n0 = if t != 0 && self.params.shrink_n0_deep >= 0.0 {
+                self.params.shrink_n0_deep
+            } else {
+                n0
+            };
             let m = nd
                 .children
                 .iter()

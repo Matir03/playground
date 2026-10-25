@@ -28,7 +28,10 @@ PER_DEPTH = int(os.environ.get("PER_DEPTH", 4))
 CLARK = [(float(a), float(r)) for a, r in (x.split(":") for x in os.environ.get("CLARK", "0.05:0,0.1:0,0.1:0.5,0.2:0.5").split(","))]
 MINV = [int(x) for x in os.environ.get("MINV", "4,8").split(",")]
 SHRINK = [int(x) for x in os.environ.get("SHRINK", "4,16,64").split(",")]
-RULES = ["max1", "max16", "mean"] + [f"max{v}" for v in MINV] + [f"shrown:{n}" for n in SHRINK] + [f"shrmean:{n}" for n in SHRINK] + [f"clark:{a}:{r}" for a, r in CLARK]
+# shrk:b:k -- n0 = b + k ln(1 + children); shrd:a:b -- n0 = a at the tree root, b below.
+SHRK = [tuple(float(y) for y in x.split(":")) for x in os.environ.get("SHRK", "0:0.5,0:1,1:0.5,1:1,2:0.5").split(",") if x]
+SHRD = [tuple(float(y) for y in x.split(":")) for x in os.environ.get("SHRD", "2:1,1:2,4:1,2:4").split(",") if x]
+RULES = ["max1", "max16", "mean"] + [f"max{v}" for v in MINV] + [f"shrk:{b:g}:{k:g}" for b, k in SHRK] + [f"shrd:{a:g}:{b:g}" for a, b in SHRD] + [f"shrown:{n}" for n in SHRINK] + [f"shrmean:{n}" for n in SHRINK] + [f"clark:{a}:{r}" for a, r in CLARK]
 
 SQ2 = math.sqrt(2.0)
 
@@ -115,6 +118,14 @@ for p in files:
             for v in MINV:
                 kv = [c for c in ks if out[c][1] >= v]
                 r[f"max{v}"] = max(1 - out[c][0][f"max{v}"] for c in kv) if kv else own[x]
+            for b, kk in SHRK:
+                key = f"shrk:{b:g}:{kk:g}"
+                n0 = b + kk * math.log(1 + len(ks))
+                r[key] = max((out[c][1] * (1 - out[c][0][key]) + n0 * own[x]) / (out[c][1] + n0) for c in ks)
+            for a, bb in SHRD:
+                key = f"shrd:{a:g}:{bb:g}"
+                n0 = a if depth[x] == 0 else bb
+                r[key] = max((out[c][1] * (1 - out[c][0][key]) + n0 * own[x]) / (out[c][1] + n0) for c in ks)
             # Shrinkage: each child's value pulled toward a prior with n0 pseudo-visits before the max --
             # the node's own net value (shrown), or the visit-weighted mean of its children (shrmean).
             for n0 in SHRINK:
