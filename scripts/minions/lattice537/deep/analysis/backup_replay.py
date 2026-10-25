@@ -1,0 +1,207 @@
+"""Offline replay of tier-1 backup rules on saved max-backup trees (2026-10-25: which backup is unbiased?).
+
+Criterion: an unbiased estimator is a martingale under further search -- its expected change from the moment a node
+had s visits to the end of the search (16k root visits) is zero, whatever the node's depth and search shape. For each
+evaluation node (large final visits) and s, every rule's value is rebuilt from the subtree as it stood then (children
+created by then, visit counts by then, leaves at their own net value) and compared with the same rule at the end.
+
+Rules (each node's value for its own mover; a child's value enters its parent as 1 - v):
+  max1      max over children
+  max16     max over children with >= 16 visits (else the node's own net value)
+  mean      the mean of the values backed up through the node so far (mean backup)
+  clark:a:r Bayesian E[max]: child c ~ N(mu_c, sd_c^2), sd_c = a / sqrt(n_c) for a leaf-valued child (its own net
+            value, n_c = its visits), and the propagated Clark sd otherwise (floored at a / sqrt(n_c)); siblings'
+            errors correlated r; folded in decreasing-mean order with Clark's moment matching.
+Output: bias (mean drift) and RMSE per rule and s, by depth and by number of children.
+"""
+import glob, math, os, sys, collections
+import numpy as np
+
+sys.path.insert(0, "/home/matir/playground/python")
+import minions_t1tree as m
+
+T = os.environ.get("TREES", "/home/matir/playground/data/models/minions/lattice537/deep/max16k/trees")
+files = [p for p in sorted(glob.glob(T + "/pos_*.bin.zst")) if ".lat." not in p][: int(os.environ.get("NTREES", 999))]
+S = [int(x) for x in os.environ.get("S", "50,100,200,400,800,1600").split(",")]
+BIG = int(os.environ.get("BIG", 3200))
+PER_DEPTH = int(os.environ.get("PER_DEPTH", 4))
+CLARK = [(float(a), float(r)) for a, r in (x.split(":") for x in os.environ.get("CLARK", "0.05:0,0.1:0,0.1:0.5,0.2:0.5").split(","))]
+MINV = [int(x) for x in os.environ.get("MINV", "4,8").split(",")]
+SHRINK = [int(x) for x in os.environ.get("SHRINK", "4,16,64").split(",")]
+RULES = ["max1", "max16", "mean"] + [f"max{v}" for v in MINV] + [f"shrown:{n}" for n in SHRINK] + [f"shrmean:{n}" for n in SHRINK] + [f"clark:{a}:{r}" for a, r in CLARK]
+
+SQ2 = math.sqrt(2.0)
+
+
+def phi(x):
+    return math.exp(-0.5 * x * x) / math.sqrt(2 * math.pi)
+
+
+def Phi(x):
+    return 0.5 * (1 + math.erf(x / SQ2))
+
+
+def clark_max(items, r):
+    """E and sd of the max of correlated Gaussians [(mu, sd)], folded pairwise (Clark 1961)."""
+    items = sorted(items, key=lambda x: -x[0])
+    mu, sd = items[0]
+    for m2, s2 in items[1:]:
+        th2 = sd * sd + s2 * s2 - 2 * r * sd * s2
+        if th2 <= 1e-12:
+            mu, sd = max(mu, m2), max(sd, s2)
+            continue
+        th = math.sqrt(th2)
+        a = (mu - m2) / th
+        P, p = Phi(a), phi(a)
+        e1 = mu * P + m2 * (1 - P) + th * p
+        e2 = (mu * mu + sd * sd) * P + (m2 * m2 + s2 * s2) * (1 - P) + (mu + m2) * th * p
+        mu, sd = e1, math.sqrt(max(e2 - e1 * e1, 0.0))
+    return mu, sd
+
+
+acc = collections.defaultdict(list)  # (rule, s, depth bucket, k bucket) -> drifts
+rows = collections.defaultdict(list)  # (rule, s) -> (value at s, own net value, refs at the end...)
+REFS = ["max1", "max16", "max8"]
+for p in files:
+    t = m.load(p)
+    N = int(t.n_nodes)
+    nfin = t.n.astype(np.int64)
+    term = t.terminal
+    logs = [t.log(j) for j in range(N)]
+    times = [np.asarray(lg[0]) for lg in logs]
+    vals = [np.asarray(lg[1], dtype=np.float64) for lg in logs]
+    born = np.array([tm[0] if len(tm) else 0 for tm in times])
+    own = np.array([v[0] if len(v) else np.nan for v in vals])
+    kids = [list(t.kids(j)) if callable(t.kids) else list(t.kids[j]) for j in range(N)]
+    depth = np.zeros(N, dtype=np.int64)
+    order = [0]
+    for j in order:
+        for c in kids[j]:
+            depth[c] = depth[j] + 1
+            order.append(c)
+
+    def values(j, Tm):
+        """Every rule's value of node j as of time Tm (post-order over its subtree)."""
+        out = {}
+        stack = [(j, False)]
+        while stack:
+            x, done = stack.pop()
+            if not done:
+                stack.append((x, True))
+                for c in kids[x]:
+                    if born[c] <= Tm:
+                        stack.append((c, False))
+                continue
+            nx = int(np.searchsorted(times[x], Tm, "right"))
+            ks = [c for c in kids[x] if born[c] <= Tm and c in out]
+            r = {}
+            if not np.isnan(term[x]):
+                v = float(term[x])
+                r = {k: v for k in RULES}
+                r["_sd"] = {k: 0.0 for k in RULES}
+                out[x] = (r, nx)
+                continue
+            r["mean"] = float(vals[x][:nx].mean()) if nx else own[x]
+            if not ks:
+                for k in RULES:
+                    if k != "mean":
+                        r[k] = own[x]
+                r["_sd"] = {f"clark:{a}:{rr}": a / math.sqrt(max(nx, 1)) for a, rr in CLARK}
+                out[x] = (r, nx)
+                continue
+            r["max1"] = max(1 - out[c][0]["max1"] for c in ks)
+            k16 = [c for c in ks if out[c][1] >= 16]
+            r["max16"] = max(1 - out[c][0]["max16"] for c in k16) if k16 else own[x]
+            for v in MINV:
+                kv = [c for c in ks if out[c][1] >= v]
+                r[f"max{v}"] = max(1 - out[c][0][f"max{v}"] for c in kv) if kv else own[x]
+            # Shrinkage: each child's value pulled toward a prior with n0 pseudo-visits before the max --
+            # the node's own net value (shrown), or the visit-weighted mean of its children (shrmean).
+            for n0 in SHRINK:
+                for tag in ("shrown", "shrmean"):
+                    key = f"{tag}:{n0}"
+                    cv = [(1 - out[c][0][key], out[c][1]) for c in ks]
+                    if tag == "shrown":
+                        pr = own[x]
+                    else:
+                        tot = sum(nc for _, nc in cv)
+                        pr = sum(v * nc for v, nc in cv) / max(tot, 1)
+                    r[key] = max((nc * v + n0 * pr) / (nc + n0) for v, nc in cv)
+            sdd = {}
+            for a, rr in CLARK:
+                key = f"clark:{a}:{rr}"
+                items = []
+                for c in ks:
+                    rc, nc = out[c]
+                    sc = max(rc["_sd"][key], a / math.sqrt(max(nc, 1)))
+                    items.append((1 - rc[key], sc))
+                r[key], sdd[key] = clark_max(items, rr)
+            r["_sd"] = sdd
+            out[x] = (r, nx)
+        return out[j][0], len([c for c in kids[j] if born[c] <= Tm])
+
+    # Evaluation nodes: the root, then the most visited non-terminal nodes at depths 1 and 2.
+    ev = [0]
+    for d in (1, 2):
+        cand = [j for j in range(N) if depth[j] == d and nfin[j] >= BIG and np.isnan(term[j])]
+        ev += sorted(cand, key=lambda j: -nfin[j])[:PER_DEPTH]
+    for j in ev:
+        fin, _ = values(j, 10**12)
+        for s in S:
+            if s * 4 > nfin[j]:
+                continue
+            Tm = times[j][s - 1]
+            v, k = values(j, Tm)
+            kb = "k<8" if k < 8 else ("k<32" if k < 32 else "k>=32")
+            for rule in RULES:
+                d = v[rule] - fin[rule]
+                acc[(rule, s, min(int(depth[j]), 2), kb)].append(d)
+                rows[(rule, s)].append([v[rule], own[j]] + [fin[r] for r in REFS] + [min(int(depth[j]), 2), k])
+    print(f"{os.path.basename(p)} done", file=sys.stderr, flush=True)
+
+print(f"{len(files)} trees from {T}; drift = value at s visits - value at the end (same rule); bias +- se, rmse")
+for dsel in (0, 1, 2, None):
+    print(f"\n== depth {dsel if dsel is not None else 'all'} ==")
+    print("rule".ljust(16) + "".join(f"s={s}".rjust(26) for s in S))
+    for rule in RULES:
+        row = rule.ljust(16)
+        for s in S:
+            d = np.array([x for (rr, ss, dd, kb), xs in acc.items() if rr == rule and ss == s and (dsel is None or dd == dsel) for x in xs])
+            row += (f"{d.mean():+.3f}+-{d.std() / max(math.sqrt(len(d)), 1):.3f} {math.sqrt((d ** 2).mean()):.3f} (n{len(d)})" if len(d) >= 5 else "-").rjust(26)
+        print(row)
+print("\n== by children at s (all depths) ==")
+for kb in ("k<8", "k<32", "k>=32"):
+    for rule in RULES:
+        d = np.array([x for (rr, ss, dd, kk), xs in acc.items() if rr == rule and kk == kb for x in xs])
+        if len(d) >= 5:
+            print(f"{kb:6s} {rule:16s} bias {d.mean():+.3f} +- {d.std() / math.sqrt(len(d)):.3f}  rmse {math.sqrt((d ** 2).mean()):.3f}  (n {len(d)})")
+
+print("\n== against common deep references (value at the end under a fixed rule) ==")
+print("adj = value - the node's own net value; corr(adj at s, ref adj at the end) = how much of the deep search's")
+print("correction the rule already shows at s (a constant estimator has drift 0 and corr 0)")
+for s_ in S:
+    print(f"-- s={s_}")
+    for rule in RULES:
+        a = np.array(rows[(rule, s_)])
+        if len(a) < 5:
+            continue
+        line = f"   {rule:16s}"
+        for i, r in enumerate(REFS):
+            ref = a[:, 2 + i]
+            e = a[:, 0] - ref
+            adj, radj = a[:, 0] - a[:, 1], ref - a[:, 1]
+            c = np.corrcoef(adj, radj)[0, 1] if adj.std() > 1e-9 else 0.0
+            line += f"  vs {r}: bias {e.mean():+.3f} rmse {np.sqrt((e ** 2).mean()):.3f} corr {c:+.2f}"
+        print(line)
+
+print("\n== vs the max16 reference by depth and by children at s (all s pooled) ==")
+for rule in RULES:
+    a = np.array([x for (rr, ss), xs in rows.items() if rr == rule for x in xs])
+    if len(a) < 5:
+        continue
+    e = a[:, 0] - a[:, 3]
+    parts = []
+    for name, msk in (("d0", a[:, -2] == 0), ("d1", a[:, -2] == 1), ("k<16", a[:, -1] < 16), ("k16-63", (a[:, -1] >= 16) & (a[:, -1] < 64)), ("k>=64", a[:, -1] >= 64)):
+        if msk.sum() >= 5:
+            parts.append(f"{name} {e[msk].mean():+.3f}+-{e[msk].std() / np.sqrt(msk.sum()):.3f} (n{msk.sum()})")
+    print(f"   {rule:16s} " + "  ".join(parts))
