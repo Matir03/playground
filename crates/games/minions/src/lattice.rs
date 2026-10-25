@@ -247,6 +247,13 @@ impl Key {
         o.mask & !self.mask == 0 && !self.conflicts(o)
     }
 
+    /// With variable `v` undecided.
+    pub fn without(mut self, v: usize) -> Key {
+        self.mask &= !(1 << v);
+        self.packed[v / PER_WORD] &= !(63 << (6 * (v % PER_WORD)));
+        self
+    }
+
     /// With variable `v` (decided or not) set to `c`.
     pub fn set(mut self, v: usize, c: u8) -> Key {
         let sh = 6 * (v % PER_WORD);
@@ -3345,6 +3352,28 @@ impl Lattice {
             }
             w.sd_at = NONE;
         }
+    }
+
+    /// The node with commitments `key`, if the lattice has one.
+    pub fn find(&self, key: &Key) -> Option<u32> {
+        self.index.get(&self.nodes, key)
+    }
+
+    /// [`Lattice::reach`], then prepare the node. None: not reachable, not
+    /// an inner node, or dead (then marked so).
+    pub fn reach_prepared(&mut self, key: Key) -> Result<Option<u32>> {
+        let Some(n) = self.reach(key)? else {
+            return Ok(None);
+        };
+        let nd = &self.nodes[n as usize];
+        if nd.kind != Kind::Inner {
+            return Ok(None);
+        }
+        if !nd.prepared && !self.prepare(n)? {
+            self.kill(n)?;
+            return Ok(None);
+        }
+        Ok(Some(n))
     }
 
     /// The node with commitments `key`, reached from the root one

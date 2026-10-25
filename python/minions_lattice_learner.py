@@ -141,7 +141,7 @@ def read_chunk(path, magic, dtype):
         return np.frombuffer(f.read(), dtype, count=count)
 
 
-def load_t2(dirs, old=False, sub="t2", min_turns=0):
+def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False):
     """Records and kids from each dir's `sub` (t2/, t2m/: rooted records
     with mean targets, t2b/: back-filled from tier 1); with `old`, only chunks with `.old` side files
     (--teacher-view) and those too."""
@@ -162,6 +162,10 @@ def load_t2(dirs, old=False, sub="t2", min_turns=0):
             off = np.cumsum(nk) - nk
             keep = (k["pad"][off].astype(np.int64) >> 8) >= min_turns
             r, k = r[keep], k[np.repeat(keep, nk)]
+        if drop_t2h_kids and os.path.basename(os.path.dirname(p)) == "t2h":
+            # Harvested kid targets off: those records train node values only.
+            k = k.copy()
+            k["q"] = -1
         recs.append(r)
         kids.append(k)
         if old:
@@ -528,10 +532,24 @@ class T2Set:
         return rec_of, kid
 
 
+VALUE_LOSS = "bce"
+MSE_SCALE = 2.5
+
+
+def vloss(logit, y):
+    """A value loss on soft targets in [0, 1]: BCE, or with --value-loss mse
+    MSE_SCALE * (sigmoid(logit) - y)^2. Both are minimized at p = E[y]; the
+    scale makes MSE's logit gradient 2 k (p - y) p (1 - p) match BCE's (p - y)
+    at p (1 - p) = 0.2, the targets' mean, so only the tails are reweighted."""
+    if VALUE_LOSS == "mse":
+        return MSE_SCALE * F.mse_loss(torch.sigmoid(logit), y)
+    return F.binary_cross_entropy_with_logits(logit, y)
+
+
 def masked_bce(logit, y, m):
     if not bool(m.any()):
         return logit.sum() * 0.0
-    return F.binary_cross_entropy_with_logits(logit[m], y[m])
+    return vloss(logit[m], y[m])
 
 
 def losses(trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=None, aux=None):
@@ -561,8 +579,8 @@ def losses(trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=None, aux=No
         n_cells = (torch.zeros(ng, device=lg.device).index_add_(0, group, torch.ones_like(tp)) > 0).sum().clamp(min=1)
         h_t = -(tp * torch.log(tp.clamp(min=1e-9))).sum() / n_cells
         l_prior = -(tp * lp).sum() / n_cells
-        l_val = F.binary_cross_entropy_with_logits(vl, tkv)
-        l_node = F.binary_cross_entropy_with_logits(v, tnv)
+        l_val = vloss(vl, tkv)
+        l_node = vloss(v, tnv)
         if counts:
             return l_prior, l_val, l_node, h_t, len(kid), len(idx)
         return l_prior, l_val, l_node, h_t
@@ -583,10 +601,10 @@ def losses(trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=None, aux=No
         n_cells = (torch.zeros(ng, device=lg.device).index_add_(0, group, torch.ones_like(tl)) > 0).sum().clamp(min=1)
         h_t = -(tp * torch.log(tp.clamp(min=1e-9))).sum() / n_cells
         l_prior = -(tp * lp).sum() / n_cells
-        l_val = F.binary_cross_entropy_with_logits(vl, tkv)
-        l_node = F.binary_cross_entropy_with_logits(v, tnv)
+        l_val = vloss(vl, tkv)
+        l_node = vloss(v, tnv)
         pv = t2(h, rx)[3][:, 0]
-        l_root = F.binary_cross_entropy_with_logits(pv, troot)
+        l_root = vloss(pv, troot)
         ds.last_root = l_root
         if counts:
             return l_prior, l_val, l_node, h_t, len(kid), len(idx)
@@ -613,7 +631,7 @@ def losses(trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=None, aux=No
 
 
 def t1_loss(net, xs, ys, idx):
-    return F.binary_cross_entropy_with_logits(net(xs.dense(idx)), ys[idx])
+    return vloss(net(xs.dense(idx)), ys[idx])
 
 
 class RootValue(nn.Module):
@@ -912,6 +930,8 @@ def main():
     ap.add_argument("--t1-root-visits", type=int, default=600, help="holdout also reports tier 1 on targets at least this deep (searched roots)")
     ap.add_argument("--min-cell-support", type=int, default=1, help="prior targets only for cells where at least this many kids have visits")
     ap.add_argument("--value-weight", type=float, default=1.0, help="tier-2 child and node values")
+    ap.add_argument("--value-loss", choices=("bce", "mse"), default="bce", help="loss on every soft value target (tier-2 kid and node values, tier 1, teachers); mse is scaled by --mse-scale (see vloss); the CDF head stays BCE")
+    ap.add_argument("--mse-scale", type=float, default=2.5)
     ap.add_argument("--freeze-trunk", action="store_true", help="train tier 2 only, on a fixed tier 1")
     ap.add_argument("--t2-detach", action="store_true", help="tier-2 losses do not train the shared trunk (tier 1 learns from its own targets only)")
     ap.add_argument("--all-visit-targets", action="store_true", help="also train values on older records, whose values averaged every visit")
@@ -920,6 +940,7 @@ def main():
     ap.add_argument("--wd", type=float, default=1e-4)
     ap.add_argument("--holdout-every", type=int, default=20)
     ap.add_argument("--export-only", action="store_true", help="export --t1/--init (or random weights) to --out")
+    ap.add_argument("--t2h-drop-kids", action="store_true", help="ignore harvested (t2h/) kid targets (lattice-gen --harvest-kid-turns): node values only")
     ap.add_argument("--t2h-min-turns", type=int, default=0, help="harvested (t2h/) records only with at least this many turns behind their value (lattice-gen kid pad high byte)")
     ap.add_argument("--kid-rank-sub", default="", help="tier-2 records subdir (e.g. t2k, lattice-gen --kid-floor) whose kid targets train the kid values listwise (kid_rank_loss); its node values train too")
     ap.add_argument("--kid-rank-tau", type=float, default=0.1, help="kid_rank_loss temperature (as the search's value_prior_tau)")
@@ -936,6 +957,7 @@ def main():
     ap.add_argument("--cdf-lr", type=float, default=1e-3, help="the --cdf head's peak learning rate")
     ap.add_argument("--vram-frac", type=float, default=0.7, help="cap on this process's share of GPU memory (1 = none); a full 8 GB card preceded two host crashes. 0.75 let the caching allocator hold ~4.4 GB beside 3 matches (7.9 GB total, 2026-10-14). Peak allocated grows with children per energy group: 2.8 GB at 18/group (c4 widening), 3.77 GB at 36/group (c16; 0.45 OOMed), 4.46 GB at 49/group (gen 960, with expandable segments; it OOMed at 0.6 without them). Self-play waits for training and no new match chunk starts during it, so the card holds the learner plus at most one running match")
     args = ap.parse_args()
+    globals().update(VALUE_LOSS=args.value_loss, MSE_SCALE=args.mse_scale)
     torch.manual_seed(args.seed)
     ENERGY_TARGET.update(kind=args.energy_target, tau=args.energy_tau)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
@@ -1010,7 +1032,7 @@ def main():
     if args.teacher and not lv_teacher:
         recs, kids, old = load_t2(args.data, old=True)
     else:
-        recs, kids = load_t2(args.data, sub=args.t2_sub, min_turns=args.t2h_min_turns)
+        recs, kids = load_t2(args.data, sub=args.t2_sub, min_turns=args.t2h_min_turns, drop_t2h_kids=args.t2h_drop_kids)
     ds = T2Set(recs, kids, dev, args.all_visit_targets, t2.slots)
     tv1 = None
     if lv_teacher:
@@ -1230,9 +1252,9 @@ def main():
             x1 = xs1.dense(b1)
             with torch.no_grad():
                 y1 = torch.sigmoid(tv1(x1))
-            l1 = F.binary_cross_entropy_with_logits(v1net(x1), y1)
+            l1 = vloss(v1net(x1), y1)
             if pvnet is not None:
-                l1 = l1 + F.binary_cross_entropy_with_logits(pvnet(x1), y1)
+                l1 = l1 + vloss(pvnet(x1), y1)
         elif args.teacher:
             l1 = ds.last_root
         elif args.freeze_trunk:

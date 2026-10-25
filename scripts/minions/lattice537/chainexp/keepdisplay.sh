@@ -1,5 +1,5 @@
 #!/bin/bash
-# While overnight.sh runs, hold Windows awake (system AND display, ES_CONTINUOUS) from ONE long-lived PowerShell
+# While overnight.sh / extend.sh (or the scripts named in $WATCH) run, hold Windows awake (system AND display, ES_CONTINUOUS) from ONE long-lived PowerShell
 # process; when overnight.sh exits, the flag file goes and that process exits, which releases the request.
 # A per-minute SetThreadExecutionState without ES_CONTINUOUS (scripts/wsl-keepawake.sh, and this script's first
 # version) lasts only as long as the calling thread: the host kept cycling Modern Standby (506/507 every ~1-2 min)
@@ -9,6 +9,7 @@ FLAG=/mnt/c/Users/Public/keepdisplay.flag
 touch $FLAG
 cd /mnt/c || exit 1
 "$PS" -NoProfile -NonInteractive -Command "Add-Type -Name P -Namespace W -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint f);'; [void][W.P]::SetThreadExecutionState([uint32]2147483651); while (Test-Path 'C:\Users\Public\keepdisplay.flag') { Start-Sleep -Seconds 20 }; [void][W.P]::SetThreadExecutionState([uint32]2147483648)" > /dev/null 2>&1 &
-while pgrep -x overnight.sh > /dev/null || pgrep -x extend.sh > /dev/null; do sleep 30; done
+running() { for w in ${WATCH:-overnight.sh extend.sh}; do pgrep -x $w > /dev/null && return 0; done; return 1; }
+while running; do sleep 30; done
 rm -f $FLAG
 wait

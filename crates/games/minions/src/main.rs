@@ -1051,6 +1051,9 @@ enum Cmd {
         step_dir_alpha: f64,
         #[arg(long, default_value_t = 0.25)]
         step_dir_frac: f64,
+        /// Step searches: probability of a uniformly random base choice (`GenConfig::step_uniform_frac`).
+        #[arg(long, default_value_t = 0.0)]
+        step_uniform_frac: f64,
         #[arg(long, default_value_t = 0.3)]
         dir1_alpha: f64,
         #[arg(long, default_value_t = 0.25)]
@@ -1133,6 +1136,12 @@ enum Cmd {
         /// Harvested records keep kid targets (`GenConfig::harvest_kids`; default: node values only).
         #[arg(long)]
         harvest_kids: bool,
+        /// Harvested kid targets: every harvested node target also trains its parents' matching kid outputs, given at least this many of its turns with --harvest-turn-min visits; 1 = the node rule (`GenConfig::harvest_kid_turns`; 0 = off).
+        #[arg(long, default_value_t = 0)]
+        harvest_kid_turns: u32,
+        /// With --harvest-kid-turns: also every implicit parent of each harvested node (`GenConfig::harvest_implicit`).
+        #[arg(long)]
+        harvest_implicit: bool,
         /// Tier-1 record targets: max over children with at least this many visits (`GenConfig::t1_turn_min`; 0 = the search's value).
         #[arg(long, default_value_t = 0)]
         t1_turn_min: u32,
@@ -2370,8 +2379,8 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::LatticeGen {
             out, onnx, ep, batcher, workers, games, n1, inflight, n2, c1, c2, pw_c, pw_alpha, backup_p, backup_p_deep, pw_c_deep, pw_alpha_deep, retries,
-            temp1, anchor, game_log, game_log_t2_every, from_start, random_handicap, handicap_std, handicap, ramp_secs, stepwise, step_search, step_n1, step_temp, step_dir_alpha, step_dir_frac, dir1_alpha, dir1_frac, temp2, dir2_alpha, dir2_frac, from_end_mean, from_end_median, start_turn_mean, start_turn_max, even_open_tau, even_open_tol, secs,
-            target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, quick, pipeline, openings, open_workers, pool, refill_to,
+            temp1, anchor, game_log, game_log_t2_every, from_start, random_handicap, handicap_std, handicap, ramp_secs, stepwise, step_search, step_n1, step_temp, step_dir_alpha, step_dir_frac, step_uniform_frac, dir1_alpha, dir1_frac, temp2, dir2_alpha, dir2_frac, from_end_mean, from_end_median, start_turn_mean, start_turn_max, even_open_tau, even_open_tol, secs,
+            target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, harvest_kid_turns, harvest_implicit, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, quick, pipeline, openings, open_workers, pool, refill_to,
         } => {
             minions_engine::steps::LAZY_WITNESS.store(!no_lazy_witness, std::sync::atomic::Ordering::Relaxed);
             if cuda_graph {
@@ -2434,6 +2443,8 @@ async fn main() -> anyhow::Result<()> {
                 harvest_min,
                 harvest_turn_min,
                 harvest_kids,
+                harvest_kid_turns,
+                harvest_implicit,
                 kid_floor,
                 t1_turn_min,
                 view_min_visits,
@@ -2463,6 +2474,7 @@ async fn main() -> anyhow::Result<()> {
                 step_temp,
                 step_dir_alpha,
                 step_dir_frac,
+                step_uniform_frac,
                 rooted: minions_engine::lattice::RootedParams {
                     n: rooted_n,
                     min_per_kid: rooted_min,
