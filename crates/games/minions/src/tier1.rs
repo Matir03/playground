@@ -125,12 +125,20 @@ pub struct T1Params {
     /// node (an unexpanded kid of an expanded node; 2026-10-25, user's
     /// tier-2 design): the one most likely to beat the node's target v* (the
     /// best child's value among children with at least `frontier_est_min`
-    /// visits), each kid's value logit-normal around its net value with sd
-    /// `frontier_sd` scaled by sqrt(undecided share) -- shallow partial turns
-    /// are less certain. The descent goes on from there (quick with
-    /// `quick`). Applies to the widenings `reuse_p` leaves at the root.
+    /// visits), the value of the first turn found below a kid logit-normal
+    /// around its net value plus `frontier_bias` (minus `frontier_bias_shallow`
+    /// more, falling linearly to 0 at decided share 0.4), sd `frontier_sd`.
+    /// Fitted on the saved trees' root lattices (frontier_calib.py,
+    /// 2026-10-26; 308 32k trees): first-turn residuals -0.67 / -0.40 /
+    /// -0.31 / -0.33 / -0.30 logits at decided shares 0.1 / 0.3 / 0.5 /
+    /// 0.7 / 0.9, sd 0.46-0.59 at every depth (it does not shrink as the
+    /// turn fills in; 59 16k trees agree).
+    /// The descent goes on from there (quick with `quick`). Applies to the
+    /// widenings `reuse_p` leaves at the root.
     pub frontier_p: f32,
     pub frontier_sd: f32,
+    pub frontier_bias: f32,
+    pub frontier_bias_shallow: f32,
     pub frontier_est_min: u32,
     /// With `frontier_p`: the user's phase view of rp2 (2026-10-25) -- the
     /// frontier splits into groups, the fates lattice and, per prefix found,
@@ -253,6 +261,8 @@ impl Default for T1Params {
             reuse_level: 1,
             frontier_p: 0.0,
             frontier_sd: 0.5,
+            frontier_bias: -0.31,
+            frontier_bias_shallow: -0.43,
             frontier_est_min: 4,
             frontier_group: false,
             keep_trace: false,
@@ -1821,7 +1831,9 @@ impl Tier1 {
                 continue;
             }
             let d = xn.key.mask.count_ones() as f64 + 1.0;
-            let sd = sd0 * ((total - d).max(1.0) / total).sqrt() + 1e-3;
+            let sd = sd0 + 1e-3;
+            let bias = f64::from(self.params.frontier_bias)
+                + f64::from(self.params.frontier_bias_shallow) * (1.0 - d / total / 0.4).max(0.0);
             // grouped: the node's group, its decided variables of the
             // earlier stages (the fates, or the fates and moves)
             let gk = if grouped {
@@ -1851,7 +1863,7 @@ impl Tier1 {
                     }
                 }
                 // Maximizing P(V > v*) = minimizing the z score.
-                let z = (lv - logit(f64::from(kid.v))) / sd;
+                let z = (lv - logit(f64::from(kid.v)) - bias) / sd;
                 if grouped {
                     let p = 0.5 * libm_erfc(z / std::f64::consts::SQRT_2);
                     let e = groups.entry(gk).or_insert((0.0, f64::INFINITY, NONE, 0));
