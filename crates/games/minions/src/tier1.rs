@@ -221,6 +221,11 @@ pub struct T1Params {
     pub bs_r: u32,
     /// The widening arm's score multiplier.
     pub bs_wk: f32,
+    /// bs selection with each child's uncertainty from its own visits
+    /// (`bs_choose_visits`) instead of propagated distributions: those were
+    /// so narrow that only the leader could cross v* (1 of 114 root
+    /// children with P > 0.01), so selection was greedy on max values.
+    pub bs_visit_sd: bool,
     /// > 0: the played turn is the root child with the best recursive
     /// visit-filtered max value (`filtered_max`: only children with at least
     /// this many visits count, at every level) among those with that many
@@ -302,6 +307,7 @@ impl Default for T1Params {
             bs_m: 64.0,
             bs_r: 8,
             bs_wk: 3.0,
+            bs_visit_sd: false,
             pick_min_visits: 0,
             bs_value: false,
             bs_pick_min: 4,
@@ -2290,11 +2296,76 @@ impl Tier1 {
         f
     }
 
+    /// [`T1Params::bs_visit_sd`]: each child's value for `t`'s mover is
+    /// N(1 - q, ts_a / n + ts_b) (n its own visits; the fitted value-history
+    /// spread); v* is the median of their max; the leader is visited with
+    /// P(below v*), every other child with P(above v*), each divided by
+    /// 1 + its visits in flight -- no visit cost: the spread shrinks with
+    /// visits. Widening as configured (with `ts_select_only`: PW).
+    fn bs_choose_visits(&mut self, t: u32, can_widen: bool) -> TsPick {
+        let (a, b) = (f64::from(self.params.ts_a), f64::from(self.params.ts_b));
+        let arms: Vec<(u32, f64, f64, u32)> = self.nodes[t as usize]
+            .children
+            .iter()
+            .filter(|&&c| !self.nodes[c as usize].log.is_empty())
+            .map(|&c| {
+                let cn = &self.nodes[c as usize];
+                let n = cn.log.len().max(1) as f64;
+                let fly = cn.n.saturating_sub(cn.log.len() as u32);
+                (c, 1.0 - cn.q(), (a / n + b).sqrt(), fly)
+            })
+            .collect();
+        if arms.is_empty() {
+            return if can_widen {
+                TsPick::Widen
+            } else {
+                TsPick::Nothing
+            };
+        }
+        let phi = |z: f64| 0.5 * libm_erfc(-z / std::f64::consts::SQRT_2);
+        let cdf_max = |v: f64| {
+            arms.iter()
+                .map(|&(_, m, sd, _)| phi((v - m) / sd))
+                .product::<f64>()
+        };
+        // v*: the median of the max, by bisection
+        let (mut lo, mut hi) = (-0.5f64, 1.5f64);
+        for _ in 0..40 {
+            let mid = 0.5 * (lo + hi);
+            if cdf_max(mid) < 0.5 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let vstar = 0.5 * (lo + hi);
+        let lead = arms.iter().max_by(|x, y| x.1.total_cmp(&y.1)).unwrap().0;
+        let mut pick = (f64::NEG_INFINITY, TsPick::Nothing);
+        for &(c, m, sd, fly) in &arms {
+            if self.nodes[c as usize].terminal.is_some() {
+                continue;
+            }
+            let below = phi((vstar - m) / sd);
+            let p = if c == lead { below } else { 1.0 - below };
+            let s = p / f64::from(1 + fly);
+            if s > pick.0 {
+                pick = (s, TsPick::Child(c));
+            }
+        }
+        match pick.1 {
+            TsPick::Nothing if can_widen => TsPick::Widen,
+            p => p,
+        }
+    }
+
     /// [`T1Params::bs_sd`]: the child or widening likeliest to move node
     /// `t`'s value across v*, the median of the max of its children found
     /// (the best-of-m pseudo-node, in the value its parent sees, would sit at
     /// v* itself and win every visit; a widening adds one proposal).
     fn bs_choose(&mut self, t: u32, can_widen: bool) -> TsPick {
+        if self.params.bs_visit_sd {
+            return self.bs_choose_visits(t, can_widen);
+        }
         let kids = self.nodes[t as usize].children.clone();
         let mut own = [1f32; BS_G];
         for &c in &kids {
@@ -2687,6 +2758,84 @@ mod tests {
             }
         }
         assert!(inner > 10);
+    }
+
+    /// Diagnostic (ignored): bs selection with PW widening (bsso) -- per root
+    /// child its visits, point value (max backup), distribution median and
+    /// spread, crossing probability and score, to see where visits go.
+    #[test]
+    #[ignore]
+    fn tier1_bsso_dump() {
+        let s = StepState::begin(&MinionsState::with_bid(0), 11);
+        let p = T1Params {
+            backup_p: f64::INFINITY,
+            ts: true,
+            ts_select_only: true,
+            bs_sd: 0.15,
+            pw_c: 4.0,
+            ..T1Params::default()
+        };
+        let mut t = Tier1::new(s, p);
+        t.run_inflight(&HashLatticeEval, 800, 8).unwrap();
+        let kids = t.nodes[0].children.clone();
+        let mut own = [1f32; BS_G];
+        for &c in &kids {
+            let d = bs_for_parent(&t.bs_dist(c));
+            for i in 0..BS_G {
+                own[i] *= d[i];
+            }
+        }
+        own[BS_G - 1] = 1.0;
+        let vstar = bs_quantile(&own, 0.5);
+        let best = *kids
+            .iter()
+            .max_by(|&&a, &&b| t.nodes[b as usize].q().total_cmp(&t.nodes[a as usize].q()))
+            .unwrap();
+        let mut rows: Vec<_> = kids
+            .iter()
+            .map(|&c| {
+                let d = bs_for_parent(&t.bs_dist(c));
+                let below = bs_cdf_at(&d, vstar);
+                let nd = &t.nodes[c as usize];
+                let pc = if c == best { below } else { 1.0 - below };
+                let cost = f64::from(nd.log.len().max(1) as u32);
+                (
+                    nd.log.len(),
+                    1.0 - nd.q(),
+                    bs_quantile(&d, 0.5),
+                    bs_quantile(&d, 0.1),
+                    bs_quantile(&d, 0.9),
+                    pc,
+                    pc / cost,
+                    nd.children.len(),
+                    c == best,
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| b.0.cmp(&a.0));
+        eprintln!("v* {vstar:.3}; root children {}", kids.len());
+        eprintln!("visits  point  median   p10    p90   P(cross)  score  grandkids best");
+        for r in rows.iter().take(15) {
+            eprintln!(
+                "{:6} {:6.3} {:6.3} {:6.3} {:6.3} {:8.3} {:8.4} {:6} {}",
+                r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8
+            );
+        }
+        let live = rows.iter().filter(|r| r.5 > 0.01).count();
+        eprintln!("children with P(cross) > 0.01: {live} of {}", rows.len());
+        let mut by_score = rows.clone();
+        by_score.sort_by(|a, b| b.6.total_cmp(&a.6));
+        eprintln!("top by score:");
+        for r in by_score.iter().take(6) {
+            eprintln!("{:?}", r);
+        }
+        let mut by_v = rows.clone();
+        by_v.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let n: Vec<usize> = by_v.iter().map(|r| r.0).collect();
+        eprintln!(
+            "visits of children ranked by point value (best first): {:?}",
+            &n[..n.len().min(20)]
+        );
     }
 
     /// Refutation-balance selection runs, widens and keeps the counts.

@@ -1614,6 +1614,11 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
             "bsr" => params.bs_r = *v as u32,
             "bswk" => params.bs_wk = *v,
             "bsg" => params.bs_g = *v,
+            "bsn" => {
+                params.ts = true;
+                params.bs_sd = 0.15;
+                params.bs_visit_sd = *v != 0.0;
+            }
             "bspk" => params.bs_pick_min = *v as u32,
             "pkm" => params.pick_min_visits = *v as u32,
             "tsf" => params.ts_floor_c = *v,

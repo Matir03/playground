@@ -3,7 +3,7 @@
 # user): shadow match (both search every position), 120 random disputed positions with both picks' post positions
 # searched to 4000 (qprp2), then the 20 largest pick-quality gaps to 16k with posts and roots trees saved.
 cd /home/matir/playground
-while pgrep -x xchain.sh > /dev/null; do sleep 30; done
+while pgrep -x xchain.sh > /dev/null || pgrep -x bsn.sh > /dev/null; do sleep 30; done
 WATCH=bsso_xy.sh setsid nohup scripts/minions/lattice537/chainexp/keepdisplay.sh < /dev/null > /dev/null 2>&1 &
 source scripts/ort-env.sh > /dev/null 2>&1
 export LATTICE_CUDA_GRAPH=1
