@@ -1,5 +1,5 @@
 """x-vs-y disputed positions, judged by deep searches (2026-10-25, user's method).
-  analyze.py DIR [NAME_A NAME_B]
+  analyze.py DIR [NAME_A NAME_B] [PREFIX]
 DIR holds disputed.json (select.py), posts.jsonl (lattice-pick of posts.bin: per position A's post then B's) and
 roots.jsonl (the positions themselves). A pick's deep value = 1 - the post position's root value at 16k (for the side
 that played it). Reported: which strategy's pick is better by the deep searches and by how much; how each 800-visit
@@ -9,7 +9,8 @@ import numpy as np
 
 d = sys.argv[1]
 na, nb = (sys.argv[2], sys.argv[3]) if len(sys.argv) > 3 else ("A", "B")
-sel = json.load(open(f"{d}/disputed.json"))["selected"]
+pre = sys.argv[4] if len(sys.argv) > 4 else ""
+sel = json.load(open(f"{d}/{pre}disputed.json"))["selected"]
 
 
 def rows(path):
@@ -20,15 +21,18 @@ def rows(path):
     return out
 
 
-posts, roots = rows(f"{d}/posts.jsonl"), rows(f"{d}/roots.jsonl")
+import os
+posts = rows(f"{d}/{pre}posts.jsonl")
+roots = rows(f"{d}/{pre}roots.jsonl") if os.path.exists(f"{d}/{pre}roots.jsonl") else {}
 ck = lambda r, j=-1: r["checkpoints"][j]
 res = []
 for i, s in enumerate(sel):
     pa, pb, rt = posts.get(2 * i), posts.get(2 * i + 1), roots.get(i)
-    if not pa or not pb or not rt:
+    if not pa or not pb:
         continue
+    rt = rt or {"checkpoints": [{"root_q": float("nan")}]}
     da, db = 1 - ck(pa)["root_q"], 1 - ck(pb)["root_q"]
-    da4, db4 = 1 - ck(pa, 1)["root_q"], 1 - ck(pb, 1)["root_q"]
+    da4, db4 = 1 - ck(pa, min(1, len(pa["checkpoints"]) - 1))["root_q"], 1 - ck(pb, min(1, len(pb["checkpoints"]) - 1))["root_q"]
     res.append(dict(i=i, turn=s["turn"], da=da, db=db, da4=da4, db4=db4, deep_root=ck(rt)["root_q"],
                     av=s["a_value"], bv=s["b_value"], aa=s["a_on_a"], ab=s["a_on_b"], bb=s["b_on_b"], ba=s["b_on_a"]))
 diff = np.array([r["da"] - r["db"] for r in res])
