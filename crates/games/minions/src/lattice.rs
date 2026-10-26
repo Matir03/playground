@@ -132,7 +132,7 @@ pub struct Key {
 
 impl Key {
     /// A 64-bit mix of the key (wyhash-style multiply-folds).
-    fn hash64(&self) -> u64 {
+    pub(crate) fn hash64(&self) -> u64 {
         let mut h = self.mask ^ 0x9e37_79b9_7f4a_7c15;
         for &w in &self.packed {
             let m = u128::from(h ^ w) * 0xa076_1d64_78bd_642f;
@@ -1185,6 +1185,15 @@ impl Lattice {
     }
 
     /// The node for the root plus kid `k` of `p`, created on first use.
+    /// Fate variables are 0..n_f, move variables n_f..n_fm, spawns after.
+    pub fn n_f(&self) -> usize {
+        self.n_f
+    }
+
+    pub fn n_fm(&self) -> usize {
+        self.n_fm
+    }
+
     pub fn child(&mut self, p: u32, k: usize) -> Result<u32> {
         let kid = self.nodes[p as usize].kids[k];
         if kid.node != NONE {

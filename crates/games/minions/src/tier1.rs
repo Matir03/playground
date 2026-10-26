@@ -121,6 +121,25 @@ pub struct T1Params {
     /// worked. The child is a Thompson draw (`ts_a`, `ts_b`).
     pub reuse_p: f32,
     pub reuse_level: u8,
+    /// > 0: with this probability a widening starts from a lattice FRONTIER
+    /// node (an unexpanded kid of an expanded node; 2026-10-25, user's
+    /// tier-2 design): the one most likely to beat the node's target v* (the
+    /// best child's value among children with at least `frontier_est_min`
+    /// visits), each kid's value logit-normal around its net value with sd
+    /// `frontier_sd` scaled by sqrt(undecided share) -- shallow partial turns
+    /// are less certain. The descent goes on from there (quick with
+    /// `quick`). Applies to the widenings `reuse_p` leaves at the root.
+    pub frontier_p: f32,
+    pub frontier_sd: f32,
+    pub frontier_est_min: u32,
+    /// With `frontier_p`: the user's phase view of rp2 (2026-10-25) -- the
+    /// frontier splits into groups, the fates lattice and, per prefix found,
+    /// a moves lattice (per fates prefix) and a spawns lattice (per fates +
+    /// moves prefix); each group's pseudo-node (the best of its frontier
+    /// kids) beats v* with P = 1 - prod(1 - P_kid); the widening goes to the
+    /// likeliest group, from its likeliest kid. It then decides every
+    /// widening (`reuse_p` is not used).
+    pub frontier_group: bool,
     /// Keep each child's partial-turn values from the descent that found
     /// it ([`T1Node::trace`]; saved trees).
     pub keep_trace: bool,
@@ -209,6 +228,10 @@ impl Default for T1Params {
             abort_bias: 0.0,
             reuse_p: 0.0,
             reuse_level: 1,
+            frontier_p: 0.0,
+            frontier_sd: 0.5,
+            frontier_est_min: 4,
+            frontier_group: false,
             keep_trace: false,
             backup_p: 0.0,
             backup_p_deep: -1.0,
@@ -299,6 +322,8 @@ pub struct T1Stats {
     /// Widenings that reused a child's partial turn, and those that found
     /// nothing new there ([`T1Params::reuse_p`]).
     pub widen_reused: u64,
+    /// [`T1Params::frontier_p`]: widenings started at a frontier node.
+    pub widen_frontier: u64,
     pub reuse_exhausted: u64,
     pub widenings: u64,
     pub t2_descents: u64,
@@ -1424,14 +1449,31 @@ impl Tier1 {
                     0
                 };
                 vis.wstart = NONE;
+                let free = !(t == 0 && (self.root_at != 0 || self.focus != NONE));
+                // rp first (its share of widenings is unchanged, user
+                // 2026-10-25); the frontier replaces only root starts.
+                let mut chosen = None;
                 if self.params.reuse_p > 0.0
-                    && !(t == 0 && (self.root_at != 0 || self.focus != NONE))
+                    && free
+                    && !(self.params.frontier_group && self.params.frontier_p > 0.0)
                 {
                     if let Some(x) = self.reuse_start(t) {
-                        start = x;
-                        vis.wstart = x;
+                        chosen = Some(x);
                         self.stats.widen_reused += 1;
                     }
+                }
+                if chosen.is_none() && self.params.frontier_p > 0.0 && free {
+                    use rand::Rng;
+                    if self.rng.gen::<f32>() < self.params.frontier_p {
+                        chosen = self.frontier_start(t)?;
+                        if chosen.is_some() {
+                            self.stats.widen_frontier += 1;
+                        }
+                    }
+                }
+                if let Some(x) = chosen {
+                    start = x;
+                    vis.wstart = x;
                 }
                 vis.widen = Some((t, Cursor::at(start, 0.0), 0));
                 vis.work = 0;
@@ -1692,6 +1734,108 @@ impl Tier1 {
             }
         }
         out
+    }
+
+    /// [`T1Params::frontier_p`]: the frontier node of `t`'s lattice most
+    /// likely to beat the target (created as a node if it was only a kid),
+    /// or None while the lattice has no frontier (root not yet expanded).
+    fn frontier_start(&mut self, t: u32) -> Result<Option<u32>> {
+        let nd = &self.nodes[t as usize];
+        let m = self.params.frontier_est_min;
+        let best = |min: u32| {
+            nd.children
+                .iter()
+                .map(|&c| &self.nodes[c as usize])
+                .filter(|c| c.n >= min)
+                .map(|c| 1.0 - c.q())
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
+        let mut vstar = best(m);
+        if !vstar.is_finite() {
+            vstar = best(1);
+        }
+        if !vstar.is_finite() {
+            vstar = nd.log.first().map_or(0.5, |e| f64::from(e.1));
+        }
+        let logit = |v: f64| {
+            let v = v.clamp(1e-4, 1.0 - 1e-4);
+            (v / (1.0 - v)).ln()
+        };
+        let lv = logit(vstar);
+        let sd0 = f64::from(self.params.frontier_sd);
+        let Some(l) = nd.lattice.as_ref() else {
+            return Ok(None);
+        };
+        // Commitments of a complete turn: from the sinks found, else 30.
+        let (mut cs, mut cn) = (0usize, 0usize);
+        for &c in &nd.children {
+            let s = self.nodes[c as usize].sink;
+            if s != NONE {
+                cs += l.nodes[s as usize].key.mask.count_ones() as usize;
+                cn += 1;
+            }
+        }
+        let total = if cn > 0 { (cs / cn).max(1) } else { 30 } as f64;
+        let mut pick: Option<(f64, u32, usize)> = None;
+        let grouped = self.params.frontier_group;
+        let (nf, nfm) = (l.n_f(), l.n_fm());
+        // grouped: per group key, (log prod (1 - P_kid), best z, its node, its kid)
+        let mut groups: std::collections::HashMap<u64, (f64, f64, u32, usize)> = Default::default();
+        for (x, xn) in l.nodes.iter().enumerate() {
+            if !xn.expanded || xn.kind != Kind::Inner {
+                continue;
+            }
+            let d = xn.key.mask.count_ones() as f64 + 1.0;
+            let sd = sd0 * ((total - d).max(1.0) / total).sqrt() + 1e-3;
+            for (k, kid) in xn.kids.iter().enumerate() {
+                if kid.dead {
+                    continue;
+                }
+                if kid.node != NONE {
+                    let c = &l.nodes[kid.node as usize];
+                    if c.expanded || c.busy || c.kind == Kind::Dead || c.value.is_some() {
+                        continue;
+                    }
+                }
+                // Maximizing P(V > v*) = minimizing the z score.
+                let z = (lv - logit(f64::from(kid.v))) / sd;
+                if grouped {
+                    let lim = match xn.state.stage {
+                        Stage::Fates => 0,
+                        Stage::Moves => nf,
+                        _ => nfm,
+                    };
+                    let mut g = crate::lattice::Key::default();
+                    for v in 0..lim {
+                        if xn.key.mask >> v & 1 == 1 {
+                            g = g.with(v, xn.key.get(v));
+                        }
+                    }
+                    let gk = g.hash64() ^ (lim as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    let p = 0.5 * libm_erfc(z / std::f64::consts::SQRT_2);
+                    let e = groups.entry(gk).or_insert((0.0, f64::INFINITY, NONE, 0));
+                    e.0 += (1.0 - p).max(1e-300).ln();
+                    if z < e.1 {
+                        *e = (e.0, z, x as u32, k);
+                    }
+                } else if pick.is_none_or(|p| z < p.0) {
+                    pick = Some((z, x as u32, k));
+                }
+            }
+        }
+        if grouped {
+            // The group whose pseudo-node most likely beats v*: the smallest
+            // prod(1 - P_kid).
+            pick = groups
+                .values()
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|g| (g.1, g.2, g.3));
+        }
+        let Some((_, x, k)) = pick else {
+            return Ok(None);
+        };
+        let l = self.nodes[t as usize].lattice.as_mut().expect("lattice");
+        Ok(Some(l.child(x, k)?))
     }
 
     /// [`T1Params::reuse_p`]: whether this widening at `t` reuses a child's
@@ -2041,6 +2185,48 @@ mod tests {
                 );
             }
             assert!(inner > 10, "{inner} inner nodes");
+        }
+    }
+
+    /// Frontier-start widenings (with rp and quick descents too): the
+    /// search runs, visits add up and frontier starts happen.
+    #[test]
+    fn tier1_frontier() {
+        for (rp, quick, fg) in [(0.0, false, false), (0.5, true, false), (0.0, true, true)] {
+            let s = StepState::begin(&MinionsState::with_bid(0), 11);
+            let p = T1Params {
+                backup_p: f64::INFINITY,
+                frontier_p: 1.0,
+                reuse_p: rp,
+                reuse_level: 2,
+                quick,
+                quick_visited_plain: quick,
+                ..T1Params::default()
+            };
+            let mut t = Tier1::new(s, p);
+            t.run_inflight(&HashLatticeEval, 300, 8).unwrap();
+            assert!(
+                t.stats.widen_frontier > 10,
+                "{} frontier starts",
+                t.stats.widen_frontier
+            );
+            for i in 0..t.nodes.len() {
+                let nd = &t.nodes[i];
+                if nd.terminal.is_none() {
+                    let sum: u32 = 1 + nd
+                        .children
+                        .iter()
+                        .map(|&c| t.nodes[c as usize].n)
+                        .sum::<u32>();
+                    assert_eq!(sum, nd.n, "node {i}");
+                }
+            }
+            eprintln!(
+                "rp {rp} quick {quick}: {} children at the root, {} frontier starts, {} reused",
+                t.nodes[0].children.len(),
+                t.stats.widen_frontier,
+                t.stats.widen_reused
+            );
         }
     }
 
@@ -2601,5 +2787,27 @@ mod tests {
             }
         }
         eprintln!("{rounds} rounds for {total} visits, {:?}", t.stats);
+    }
+}
+
+/// erfc(x), to ~1.2e-7 relative (Numerical Recipes' erfcc, Chebyshev fit).
+fn libm_erfc(x: f64) -> f64 {
+    let z = x.abs();
+    let t = 1.0 / (1.0 + 0.5 * z);
+    let r = t
+        * (-z * z - 1.265_512_23
+            + t * (1.000_023_68
+                + t * (0.374_091_96
+                    + t * (0.096_784_18
+                        + t * (-0.186_288_06
+                            + t * (0.278_868_07
+                                + t * (-1.135_203_98
+                                    + t * (1.488_515_87
+                                        + t * (-0.822_152_23 + t * 0.170_872_77)))))))))
+            .exp();
+    if x >= 0.0 {
+        r
+    } else {
+        2.0 - r
     }
 }
