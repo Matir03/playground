@@ -40,11 +40,17 @@ for p in files:
     depth = np.zeros(N, dtype=np.int64)
     for j in range(1, N):
         depth[j] = depth[t.parent[j]] + 1
-    # final max16 value of each node, bottom-up (children have larger ids than their parent)
+    # final value of each node, bottom-up (children have larger ids than their parent): max16, or with EVAL_N0 the
+    # shrink-to-own max (children (n (1 - v) + n0 own) / (n + n0)), which discounts thin noise-max winners
     v16 = own.copy()
+    N0 = float(os.environ.get("EVAL_N0", 0))
     for j in range(N - 1, -1, -1):
         if not np.isnan(t.terminal[j]):
             v16[j] = t.terminal[j]
+            continue
+        if N0 > 0:
+            if t.kids[j]:
+                v16[j] = max((n[c] * (1 - v16[c]) + N0 * own[j]) / (n[c] + N0) for c in t.kids[j])
             continue
         ks = [c for c in t.kids[j] if n[c] >= 16]
         if ks:
@@ -55,18 +61,19 @@ for p in files:
         d = min(int(depth[x]), 2)
         nodes[d] += 1
         ks = sorted(t.kids[x], key=lambda c: born[c])
-        el = [c for c in ks if n[c] >= 16]
+        el = [c for c in ks if n[c] >= 16] if N0 <= 0 else ks
         if not el:
             continue
-        b = max(el, key=lambda c: 1 - v16[c])
+        sv = lambda c: (n[c] * (1 - v16[c]) + N0 * own[x]) / (n[c] + N0) if N0 > 0 else 1 - v16[c]
+        b = max(el, key=sv)
         best_at[d][bin_of(ks.index(b) + 1)] += 1
         first = np.array([1 - own[c] for c in ks])
         for j in range(1, len(ks)):
             close[d][bin_of(j + 1)].append(first[j] >= first[:j].max() - DELTA)
         if len(ks) > 16:
-            early = [c for c in ks[:16] if n[c] >= 16]
+            early = [c for c in ks[:16] if n[c] >= 16] if N0 <= 0 else ks[:16]
             if early:
-                lead[d].append((1 - v16[b]) - max(1 - v16[c] for c in early))
+                lead[d].append(sv(b) - max(sv(c) for c in early))
 print(f"{len(files)} trees; nodes with >= {MINN} visits and >= 4 children: " + ", ".join(f"depth {d}: {nodes[d]}" for d in sorted(nodes)))
 for d in sorted(nodes):
     tot = sum(best_at[d].values())
