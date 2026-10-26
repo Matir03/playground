@@ -7,7 +7,7 @@
 #        the group whose pseudo-node (best frontier kid) most likely beats v*, from its likeliest kid (no rp).
 #   bs:  tier-1 refutation-balance selection (bs=0.15: leaf logit-normal sd, best-of-64 pseudo-node in the values
 #        passed up; visits go where likeliest to cross v* = median of the max of the children found).
-# First lattice-pick speed on 48 positions, then 64-pair matches at equal visits vs qprp2.
+# First lattice-pick speed on 48 positions, then 64-pair matches at equal visits vs qprp2; then c_puct 3 and pw_c 32.
 cd /home/matir/playground
 while pgrep -x xchain.sh > /dev/null; do sleep 30; done
 WATCH=bsfront.sh setsid nohup scripts/minions/lattice537/chainexp/keepdisplay.sh < /dev/null > /dev/null 2>&1 &
@@ -39,4 +39,10 @@ m() {  # name specA seed
 m bs_vs_qprp2 "quickp:t1x=bp=inf,rp=0.5,rl=2,bs=0.15:" 4501
 m fp1_vs_qprp2 "quickp:t1x=bp=inf,rp=0.5,rl=2,fp=1:" 4502
 m fg_vs_qprp2 "quickp:t1x=bp=inf,fp=1,fg=1:" 4503
+# The replay simulator (policy_sim.py, 59 trees, 800 visits) prefers breadth: c_puct 3 +0.012 +- 0.004 pick regret
+# over 1.5, widening constant 32 +0.009 +- 0.005 over 16.
+m c3_vs_qprp2 "quickp:t1x=bp=inf,rp=0.5,rl=2,c=3:" 4504
+python3 $S/chunked_match.py $BIN steps-match --a pw=32/0.5:${BASE}vprior=100:$G --b pw=16/0.5:${BASE}vprior=100:$G \
+  --pairs 64 --n1 800 --threads 32 --seed 4505 --opening-turns 2 --even-bid --game-log $O/pw32_vs_qprp2.jsonl > $O/pw32_vs_qprp2.log 2>&1 &&
+  echo "$(date +%H:%M) pw32_vs_qprp2 (equal visits): $(grep '^A score' $O/pw32_vs_qprp2.log || tail -2 $O/pw32_vs_qprp2.log)" >> $R
 echo "$(date +%H:%M) done" >> $R
