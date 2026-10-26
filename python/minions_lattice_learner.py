@@ -506,8 +506,9 @@ class T2Set:
         self.q = t(recs["q"], np.float32)
         self.nkids = t(recs["kids"], np.int64)
         self.off = torch.cumsum(self.nkids, 0) - self.nkids
-        self.kflat = t(kids["cell"], np.int64) * slots + t(kids["slot"], np.int64)
-        self.kcell = t(kids["cell"], np.int64)
+        # Per-kid indices as int32 (widened per batch): large-tree data has 40M+ kids (2026-10-26: int64 OOMed).
+        self.kflat = t(kids["cell"].astype(np.int32) * slots + kids["slot"].astype(np.int32))
+        self.kcell = t(kids["cell"], np.int32)
         self.kn = t(kids["n"], np.float32)
         self.kq = t(kids["q"], np.float32)
         # Value targets: sink-return means only (unless the older all-visit
@@ -520,7 +521,7 @@ class T2Set:
         if slots == LV_SLOTS:
             # The old (37 shared slots) slot of each kid, for a teacher.
             off = np.array([LV_FATE_OFF, LV_MOVE_OFF, LV_SPAWN_OFF, LV_SPAWN_OFF])[np.repeat(recs["stage"], recs["kids"].astype(np.int64))]
-            self.kslot_old = t(kids["slot"].astype(np.int64) - off)
+            self.kslot_old = t((kids["slot"].astype(np.int64) - off).astype(np.int32))
 
     def set_old(self, old, dev):
         t = lambda a, dt=None: torch.from_numpy(np.ascontiguousarray(a if dt is None else a.astype(dt))).to(dev)
@@ -566,11 +567,11 @@ def losses(trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=None, aux=No
         h, _ = trunk(rx)
     logit, vlog, v, _ = t2(h, dense(ds.nact[idx], ds.nn[idx], ds.nscal[idx]))
     rec_of, kid = ds.batch(idx)
-    flat = ds.kflat[kid]
+    flat = ds.kflat[kid].long()
     lg = logit[rec_of, flat]
     vl = vlog[rec_of, flat]
     # Groups: (record in batch, cell).
-    group = rec_of * CELLS + ds.kcell[kid]
+    group = rec_of * CELLS + ds.kcell[kid].long()
     ng = len(idx) * CELLS
     lp = group_log_softmax(lg, group, ng)
     teach = getattr(ds, "teacher", None)
@@ -600,7 +601,7 @@ def losses(trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=None, aux=No
         with torch.no_grad():
             th, _ = tt(dense(ds.oract[idx], ds.orn[idx], ds.orscal[idx]))
             tlog, tvlog, tv, _ = tt2(th, dense(ds.onact[idx], ds.onn[idx], ds.onscal[idx]))
-            oflat = ds.kcell[kid] * SLOTS + ds.kslot_old[kid]
+            oflat = ds.kcell[kid].long() * SLOTS + ds.kslot_old[kid].long()
             tl = tlog[rec_of, oflat]
             tp = torch.exp(group_log_softmax(tl, group, ng))
             tkv = torch.sigmoid(tvlog[rec_of, oflat])
@@ -749,11 +750,11 @@ def kid_rank_loss(trunk, t2, ds, idx, tau, grad_trunk=True):
         h, _ = trunk(dense(ds.ract[idx], ds.rn[idx], ds.rscal[idx]))
     _, vlog, v, _ = t2(h, dense(ds.nact[idx], ds.nn[idx], ds.nscal[idx]))
     rec_of, kid = ds.batch(idx)
-    vl = vlog[rec_of, ds.kflat[kid]]
+    vl = vlog[rec_of, ds.kflat[kid].long()]
     km = ds.kqok[kid]
     l_abs = masked_bce(vl, ds.kq[kid], km)
     l_node = masked_bce(v, ds.q[idx], ds.qok[idx])
-    group = (rec_of * CELLS + ds.kcell[kid])[km]
+    group = (rec_of * CELLS + ds.kcell[kid].long())[km]
     ng = len(idx) * CELLS
     cnt = torch.zeros(ng, device=vl.device).index_add_(0, group, torch.ones_like(group, dtype=torch.float32))
     ok = cnt[group] >= 2
@@ -1271,7 +1272,7 @@ def main():
                 _, vlog, v, _ = t2(h, dense(ds.nact[idx], ds.nn[idx], ds.nscal[idx]))
                 rec_of, kid = ds.batch(idx)
                 nv.append(torch.sigmoid(v).cpu().numpy())
-                kv.append(torch.sigmoid(vlog[rec_of, ds.kflat[kid]]).cpu().numpy())
+                kv.append(torch.sigmoid(vlog[rec_of, ds.kflat[kid].long()]).cpu().numpy())
         np.savez(args.dump_preds, nv=np.concatenate(nv), kv=np.concatenate(kv), q=recs["q"], n=recs["n"], nkids=recs["kids"],
                  stage=recs["stage"], sink=recs["sink"], turn=recs["turn"], kq=kids["q"], kn=kids["n"])
         print("predictions saved to", args.dump_preds)
