@@ -1608,6 +1608,9 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
                 params.bs_sd = *v;
             }
             "bsm" => params.bs_m = *v,
+            // leaf sd without bs selection (for bsval)
+            "bsd" => params.bs_sd = *v,
+            "bsval" => params.bs_value = *v != 0.0,
             "bsr" => params.bs_r = *v as u32,
             "bswk" => params.bs_wk = *v,
             "bsg" => params.bs_g = *v,

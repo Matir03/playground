@@ -221,6 +221,13 @@ pub struct T1Params {
     pub bs_r: u32,
     /// The widening arm's score multiplier.
     pub bs_wk: f32,
+    /// With max backup (`backup_p` inf): an inner node's value is the median
+    /// of its propagated distribution (the `bs_sd` leaves, product rule,
+    /// best-of-`bs_m` pseudo-node) instead of its best child's; selection
+    /// stays as configured (PUCT unless `ts`). Offline (backup_replay.py
+    /// bsmed:0.15:64:8) less biased one ply down than max and lower RMSE vs
+    /// the 16k references.
+    pub bs_value: bool,
     /// The played turn: the best valued root child with at least this
     /// many visits (see `best_child`).
     pub bs_pick_min: u32,
@@ -288,6 +295,7 @@ impl Default for T1Params {
             bs_m: 64.0,
             bs_r: 8,
             bs_wk: 3.0,
+            bs_value: false,
             bs_pick_min: 4,
             bs_g: 1.0,
             ts_k0: 1.0,
@@ -987,6 +995,20 @@ impl Tier1 {
         }
         let nd = &self.nodes[t as usize];
         if nd.terminal.is_some() || nd.children.is_empty() || nd.log.is_empty() {
+            return;
+        }
+        if p.is_infinite() && self.params.bs_value {
+            // The median of the node's propagated value distribution
+            // (product rule over its children, with the best-of-bs_m
+            // widening pseudo-node), not the max of point values.
+            if nd
+                .children
+                .iter()
+                .any(|&c| !self.nodes[c as usize].log.is_empty())
+            {
+                let f = self.bs_dist(t);
+                self.nodes[t as usize].pm = Some(bs_quantile(&f, 0.5).clamp(0.0, 1.0));
+            }
             return;
         }
         if p.is_infinite() {
@@ -2552,6 +2574,50 @@ mod tests {
             }
             assert!(bs_quantile(&m, 0.5) > v);
         }
+    }
+
+    /// Propagated-median node values with PUCT: values stay in [0, 1], an
+    /// inner node's value lies within its children's range plus the
+    /// pseudo-node's pull, and the counts hold.
+    #[test]
+    fn tier1_bs_value() {
+        let s = StepState::begin(&MinionsState::with_bid(0), 11);
+        let p = T1Params {
+            backup_p: f64::INFINITY,
+            bs_sd: 0.15,
+            bs_value: true,
+            pw_c: 4.0,
+            ..T1Params::default()
+        };
+        let mut t = Tier1::new(s, p);
+        t.run_inflight(&HashLatticeEval, 400, 8).unwrap();
+        let mut inner = 0;
+        for i in 0..t.nodes.len() {
+            let nd = &t.nodes[i];
+            if nd.terminal.is_some() {
+                continue;
+            }
+            let sum: u32 = 1 + nd
+                .children
+                .iter()
+                .map(|&c| t.nodes[c as usize].n)
+                .sum::<u32>();
+            assert_eq!(sum, nd.n, "node {i}");
+            if let Some(v) = nd.pm {
+                inner += 1;
+                assert!((0.0..=1.0).contains(&v));
+                let lo = nd
+                    .children
+                    .iter()
+                    .map(|&c| 1.0 - t.nodes[c as usize].q())
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    v >= lo - 0.05,
+                    "node {i}: median {v} below its worst child {lo}"
+                );
+            }
+        }
+        assert!(inner > 10);
     }
 
     /// Refutation-balance selection runs, widens and keeps the counts.

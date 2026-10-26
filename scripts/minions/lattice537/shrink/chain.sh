@@ -7,7 +7,7 @@
 # search shrinkage lost every play test (0.44-0.46) because it hides late-found refutations (xy/refute.sh).
 # Compared with the existing control chain c1..c8 (chainexp/nets).
 cd /home/matir/playground
-while pgrep -fx "/bin/bash scripts/minions/lattice537/shrink/run.sh" > /dev/null || pgrep -x run2.sh > /dev/null || pgrep -x xsmoke.sh > /dev/null || pgrep -x xchain.sh > /dev/null || pgrep -x bsfront.sh > /dev/null || pgrep -x bsfront2.sh > /dev/null || pgrep -x bsfix.sh > /dev/null || pgrep -x bs2.sh > /dev/null || pgrep -x shrink_xy.sh > /dev/null || ! grep -q " run2 done$" data/models/minions/lattice537/shrink/results.txt 2>/dev/null; do sleep 30; done
+while pgrep -fx "/bin/bash scripts/minions/lattice537/shrink/run.sh" > /dev/null || pgrep -x run2.sh > /dev/null || pgrep -x xsmoke.sh > /dev/null || pgrep -x xchain.sh > /dev/null || pgrep -x bsfront.sh > /dev/null || pgrep -x bsfront2.sh > /dev/null || pgrep -x bsfix.sh > /dev/null || pgrep -x bs2.sh > /dev/null || pgrep -x bsval.sh > /dev/null || pgrep -x shrink_xy.sh > /dev/null || ! grep -q " run2 done$" data/models/minions/lattice537/shrink/results.txt 2>/dev/null; do sleep 30; done
 WATCH=chain.sh setsid nohup scripts/minions/lattice537/chainexp/keepdisplay.sh < /dev/null > /dev/null 2>&1 &
 source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; S=scripts/minions/lattice537; O=$D/shrink; A=$D/chainexp; PY=python/.venv/bin/python
