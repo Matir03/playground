@@ -2294,7 +2294,16 @@ impl Tier1 {
             let cn = &self.nodes[c as usize];
             let fly = cn.n.saturating_sub(cn.log.len() as u32);
             let cost = f64::from(cn.log.len().max(1) as u32).powf(f64::from(self.params.bs_g));
-            let s = if c == best_q.1 { below } else { 1.0 - below } / f64::from(1 + fly) / cost;
+            // (The crossing probability in parentheses: unbracketed, the
+            // division applied to the else branch only and the best child
+            // took ~all visits, 2026-10-26.) A terminal child's value is
+            // known: visiting it again changes nothing.
+            let p_cross = if c == best_q.1 { below } else { 1.0 - below };
+            let s = if cn.terminal.is_some() {
+                -1.0
+            } else {
+                p_cross / f64::from(1 + fly) / cost
+            };
             if s > pick.0 {
                 pick = (s, TsPick::Child(c));
             }
@@ -2572,6 +2581,26 @@ mod tests {
                 }
             }
             let r = &t.nodes[0];
+            let mv = *r
+                .children
+                .iter()
+                .max_by_key(|&&c| t.nodes[c as usize].n)
+                .unwrap();
+            let bestq = r
+                .children
+                .iter()
+                .map(|&c| 1.0 - t.nodes[c as usize].q())
+                .fold(f64::NEG_INFINITY, f64::max);
+            let top_n = t.nodes[mv as usize].n;
+            eprintln!(
+                "most visited child: {top_n} visits, value {:.3} (best child {bestq:.3})",
+                1.0 - t.nodes[mv as usize].q()
+            );
+            assert!(
+                top_n < r.n * 3 / 4,
+                "one child took {top_n} of {} visits",
+                r.n
+            );
             let mut depth = vec![0u32; t.nodes.len()];
             for i in 1..t.nodes.len() {
                 depth[i] = depth[t.nodes[i].parent as usize] + 1;
