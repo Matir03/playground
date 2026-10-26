@@ -17,7 +17,8 @@ def rows(path):
     out = {}
     for line in open(path):
         r = json.loads(line)
-        out[r["i"]] = r
+        if "checkpoints" in r:  # lattice-pick also writes per-position summary lines
+            out[r["i"]] = r
     return out
 
 
