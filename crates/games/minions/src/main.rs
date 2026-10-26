@@ -1520,7 +1520,8 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
     let (spec, t1x) = match spec.strip_prefix("t1x=").and_then(|r| r.split_once(':')) {
         Some((x, r)) => {
             let mut kv = Vec::new();
-            for e in x.split(',') {
+            // `+` also separates them (a match's `--b` list splits on commas).
+            for e in x.split([',', '+']) {
                 let (k, v) = e.split_once('=').ok_or_else(|| anyhow::anyhow!("t1x: {e}: want key=value"))?;
                 kv.push((k.to_string(), v.parse::<f32>()?));
             }

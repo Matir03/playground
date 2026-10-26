@@ -2432,6 +2432,8 @@ mod tests {
                 reuse_level: 2,
                 quick,
                 quick_visited_plain: quick,
+                frontier_group: fg,
+                frontier_corr: fg,
                 ..T1Params::default()
             };
             let mut t = Tier1::new(s, p);

@@ -15,8 +15,8 @@ source scripts/ort-env.sh > /dev/null 2>&1
 export LATTICE_CUDA_GRAPH=1
 D=data/models/minions/lattice537; S=scripts/minions/lattice537; O=$D/bsfront; BIN=$O/minions-engine; G=$D/nets/gen1365
 R=$O/results.txt
-BASE="quickp:t1x=bp=inf,rp=0.5,rl=2:"
-for v in qprp2:"$BASE" fp1:"quickp:t1x=bp=inf,rp=0.5,rl=2,fp=1:" fg:"quickp:t1x=bp=inf,fp=1,fg=1:" bs:"quickp:t1x=bp=inf,rp=0.5,rl=2,bs=0.15:"; do
+BASE="quickp:t1x=bp=inf+rp=0.5+rl=2:"
+for v in qprp2:"$BASE" fp1:"quickp:t1x=bp=inf+rp=0.5+rl=2+fp=1:" fg:"quickp:t1x=bp=inf+fp=1+fg=1:" bs:"quickp:t1x=bp=inf+rp=0.5+rl=2+bs=0.15:"; do
   n=${v%%:*}; pre=${v#*:}
   [ -f $O/$n.done ] && continue
   $BIN lattice-pick --spec pw=16/0.5:${pre}vprior=100:$G --positions $D/deep/positions.bin --first 0 --count 48 \
@@ -36,8 +36,8 @@ m() {  # name specA seed
   grep -q '^A score' $O/$1.log && touch $O/$1.done
   echo "$(date +%H:%M) $1 vs qprp2 (equal visits): $(grep '^A score' $O/$1.log || tail -2 $O/$1.log)" >> $R
 }
-m bs_vs_qprp2 "quickp:t1x=bp=inf,rp=0.5,rl=2,bs=0.15:" 4501
-m fp1_vs_qprp2 "quickp:t1x=bp=inf,rp=0.5,rl=2,fp=1:" 4502
-m fg_vs_qprp2 "quickp:t1x=bp=inf,fp=1,fg=1:" 4503
+m bs_vs_qprp2 "quickp:t1x=bp=inf+rp=0.5+rl=2+bs=0.15:" 4501
+m fp1_vs_qprp2 "quickp:t1x=bp=inf+rp=0.5+rl=2+fp=1:" 4502
+m fg_vs_qprp2 "quickp:t1x=bp=inf+fp=1+fg=1:" 4503
 # (c_puct 3 / pw_c 32 matches dropped: the replay simulator's +0.012 on 59 trees did not replicate on 308, -0.002.)
 echo "$(date +%H:%M) done" >> $R
