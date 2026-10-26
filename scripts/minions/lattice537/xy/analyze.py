@@ -36,7 +36,7 @@ for i, s in enumerate(sel):
     res.append(dict(i=i, turn=s["turn"], da=da, db=db, da4=da4, db4=db4, deep_root=ck(rt)["root_q"],
                     av=s["a_value"], bv=s["b_value"], aa=s["a_on_a"], ab=s["a_on_b"], bb=s["b_on_b"], ba=s["b_on_a"]))
 diff = np.array([r["da"] - r["db"] for r in res])
-print(f"{len(res)} disputed positions (picks differ, largest root-value gap). Deep (16k) value of {na}'s pick minus {nb}'s:")
+print(f"{len(res)} disputed positions. Deep value (last checkpoint) of {na}'s pick minus {nb}'s:")
 print(f"   mean {diff.mean():+.3f} +- {diff.std(ddof=1) / np.sqrt(len(diff)):.3f}; {na} better by > 0.05 in {np.mean(diff > 0.05):.0%}, "
       f"{nb} better by > 0.05 in {np.mean(diff < -0.05):.0%}; the 4k checkpoint agrees in sign "
       f"{np.mean(np.sign([r['da4'] - r['db4'] for r in res]) == np.sign(diff)):.0%}")
