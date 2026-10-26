@@ -6,7 +6,7 @@
 #   bs05    leaf sd 0.5 logits (the static -> searched spread, frontier_calib.py)
 #   bs05so  both
 cd /home/matir/playground
-while pgrep -x xchain.sh > /dev/null; do sleep 30; done
+# (runs before xchain: xchain waits for bs2.sh)
 WATCH=bs2.sh setsid nohup scripts/minions/lattice537/chainexp/keepdisplay.sh < /dev/null > /dev/null 2>&1 &
 source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; S=scripts/minions/lattice537; O=$D/bs2; BIN=$O/minions-engine; G=$D/nets/gen1365
