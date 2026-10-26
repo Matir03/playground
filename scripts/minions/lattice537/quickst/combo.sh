@@ -2,7 +2,7 @@
 # quickp + rp2 together at equal time (2026-10-25): quickp alone 0.562 at equal time (1840 vs 800), rp2 alone 0.547
 # pooled at equal visits (256 games). quickp+rp2 at 1840 visits vs plain at 800, 64 pairs, gen1365.
 cd /home/matir/playground
-while pgrep -x round2.sh > /dev/null || pgrep -x eqtime.sh > /dev/null; do sleep 30; done
+while pgrep -x round2.sh > /dev/null || pgrep -x eqtime.sh > /dev/null || pgrep -x refute.sh > /dev/null; do sleep 30; done
 WATCH=combo.sh setsid nohup scripts/minions/lattice537/chainexp/keepdisplay.sh < /dev/null > /dev/null 2>&1 &
 source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; S=scripts/minions/lattice537; O=$D/quickst; BIN=$O/minions-engine2; G=$D/nets/gen1365; R=$O/results.txt
