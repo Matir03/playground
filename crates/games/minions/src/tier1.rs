@@ -145,6 +145,16 @@ pub struct T1Params {
     /// `shrink_n0` below the root (negative: as `shrink_n0`). The replay
     /// liked 2 at the root and 1 below (bias within +-0.007 by depth/width).
     pub shrink_n0_deep: f64,
+    /// The asymptotically consistent shrinkage (0: off, shrink toward the
+    /// node's own net value): children shrink toward the ESTABLISHED max --
+    /// the plain max over children with at least this many visits (the own
+    /// value while none has) -- with n0 = shrink_n0 + shrink_kappa ln(1 + k).
+    /// With n0 growing in ln k, thin children's excess over the established
+    /// max vanishes however many widening adds, and established children
+    /// converge, so the value converges to the minimax value (given that
+    /// widening eventually proposes a near-best turn and every child keeps
+    /// being visited).
+    pub shrink_est_min: u32,
     /// Widening below the root: k(N) = ceil(pw_c_deep * N^pw_alpha_deep)
     /// (0: as `pw_c` / `pw_alpha`).
     pub pw_c_deep: f32,
@@ -199,6 +209,7 @@ impl Default for T1Params {
             shrink_n0: 0.0,
             shrink_kappa: 0.0,
             shrink_n0_deep: -1.0,
+            shrink_est_min: 0,
             pw_c_deep: 0.0,
             pw_alpha_deep: 0.0,
             ts_cdf: None,
@@ -788,7 +799,19 @@ impl Tier1 {
             // Max backup: the best child for this node's mover (its own net
             // value no longer counts once it has children: it sits above
             // the best turn found).
-            let own = f64::from(nd.log[0].1);
+            let mut own = f64::from(nd.log[0].1);
+            if self.params.shrink_est_min > 0 {
+                let m = self.params.shrink_est_min as usize;
+                let est = nd
+                    .children
+                    .iter()
+                    .filter(|&&c| self.nodes[c as usize].log.len() >= m)
+                    .map(|&c| 1.0 - self.nodes[c as usize].q())
+                    .fold(f64::NEG_INFINITY, f64::max);
+                if est.is_finite() {
+                    own = est;
+                }
+            }
             let n0 = if self.params.shrink_kappa > 0.0 {
                 let k = nd
                     .children

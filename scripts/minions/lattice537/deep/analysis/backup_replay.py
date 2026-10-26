@@ -31,7 +31,11 @@ SHRINK = [int(x) for x in os.environ.get("SHRINK", "4,16,64").split(",")]
 # shrk:b:k -- n0 = b + k ln(1 + children); shrd:a:b -- n0 = a at the tree root, b below.
 SHRK = [tuple(float(y) for y in x.split(":")) for x in os.environ.get("SHRK", "0:0.5,0:1,1:0.5,1:1,2:0.5").split(",") if x]
 SHRD = [tuple(float(y) for y in x.split(":")) for x in os.environ.get("SHRD", "2:1,1:2,4:1,2:4").split(",") if x]
-RULES = ["max1", "max16", "mean"] + [f"max{v}" for v in MINV] + [f"shrk:{b:g}:{k:g}" for b, k in SHRK] + [f"shrd:{a:g}:{b:g}" for a, b in SHRD] + [f"shrown:{n}" for n in SHRINK] + [f"shrmean:{n}" for n in SHRINK] + [f"clark:{a}:{r}" for a, r in CLARK]
+# shmax:m:b:k -- the asymptotically consistent version: thin children shrink toward the ESTABLISHED max (the max over
+# children with >= m visits, else the node's own net value) with n0 = b + k ln(1 + children).
+SHMAX = [tuple(float(y) for y in x.split(":")) for x in os.environ.get("SHMAX", "8:1:0.5,16:1:0.5,8:0:1,16:0:1,4:1:0.5").split(",") if x]
+RULES = ["max1", "max16", "mean"] + [f"shmax:{a:g}:{b:g}:{c:g}" for a, b, c in SHMAX]
+RULES += [f"max{v}" for v in MINV] + [f"shrk:{b:g}:{k:g}" for b, k in SHRK] + [f"shrd:{a:g}:{b:g}" for a, b in SHRD] + [f"shrown:{n}" for n in SHRINK] + [f"shrmean:{n}" for n in SHRINK] + [f"clark:{a}:{r}" for a, r in CLARK]
 
 SQ2 = math.sqrt(2.0)
 
@@ -118,6 +122,12 @@ for p in files:
             for v in MINV:
                 kv = [c for c in ks if out[c][1] >= v]
                 r[f"max{v}"] = max(1 - out[c][0][f"max{v}"] for c in kv) if kv else own[x]
+            for mm, b, kk in SHMAX:
+                key = f"shmax:{mm:g}:{b:g}:{kk:g}"
+                est = [1 - out[c][0][key] for c in ks if out[c][1] >= mm]
+                pr = max(est) if est else own[x]
+                n0 = b + kk * math.log(1 + len(ks))
+                r[key] = max((out[c][1] * (1 - out[c][0][key]) + n0 * pr) / (out[c][1] + n0) for c in ks)
             for b, kk in SHRK:
                 key = f"shrk:{b:g}:{kk:g}"
                 n0 = b + kk * math.log(1 + len(ks))

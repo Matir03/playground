@@ -984,6 +984,9 @@ enum Cmd {
         /// `T1Params::shrink_n0_deep` (negative: as --shrink-n0).
         #[arg(long, default_value_t = -1.0)]
         shrink_n0_deep: f64,
+        /// `T1Params::shrink_est_min` (0: shrink toward the node's own net value).
+        #[arg(long, default_value_t = 0)]
+        shrink_est_min: u32,
         /// Widening below the root (`T1Params::pw_c_deep`, `pw_alpha_deep`; 0: as --pw-c / --pw-alpha).
         #[arg(long, default_value_t = 0.0)]
         pw_c_deep: f32,
@@ -1555,6 +1558,7 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
             "shr" => params.shrink_n0 = f64::from(*v),
             "shrk" => params.shrink_kappa = f64::from(*v),
             "dshr" => params.shrink_n0_deep = f64::from(*v),
+            "shrm" => params.shrink_est_min = *v as u32,
             "dc" => params.pw_c_deep = *v,
             "da" => params.pw_alpha_deep = *v,
             "rl" => params.reuse_level = *v as u8,
@@ -2389,7 +2393,7 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Cmd::LatticeGen {
-            out, onnx, ep, batcher, workers, games, n1, inflight, n2, c1, c2, pw_c, pw_alpha, backup_p, backup_p_deep, shrink_n0, shrink_kappa, shrink_n0_deep, pw_c_deep, pw_alpha_deep, retries,
+            out, onnx, ep, batcher, workers, games, n1, inflight, n2, c1, c2, pw_c, pw_alpha, backup_p, backup_p_deep, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries,
             temp1, anchor, game_log, game_log_t2_every, from_start, random_handicap, handicap_std, handicap, ramp_secs, stepwise, step_search, step_n1, step_temp, step_dir_alpha, step_dir_frac, step_uniform_frac, dir1_alpha, dir1_frac, temp2, dir2_alpha, dir2_frac, from_end_mean, from_end_median, start_turn_mean, start_turn_max, even_open_tau, even_open_tol, secs,
             target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, harvest_kid_turns, harvest_implicit, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, quick, pipeline, openings, open_workers, pool, refill_to,
         } => {
@@ -2420,7 +2424,7 @@ async fn main() -> anyhow::Result<()> {
                 games,
                 n1,
                 inflight1: inflight,
-                t1: minions_engine::tier1::T1Params { c_puct: c1, pw_c, pw_alpha, backup_p, backup_p_deep, shrink_n0, shrink_kappa, shrink_n0_deep, pw_c_deep, pw_alpha_deep, retries, c2, energy_prior, energy_temp, value_prior_tau, quick, ..Default::default() },
+                t1: minions_engine::tier1::T1Params { c_puct: c1, pw_c, pw_alpha, backup_p, backup_p_deep, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries, c2, energy_prior, energy_temp, value_prior_tau, quick, ..Default::default() },
                 walk: minions_engine::lattice::WalkParams {
                     n2,
                     c2,
