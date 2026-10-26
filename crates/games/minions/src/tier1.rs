@@ -199,14 +199,20 @@ pub struct T1Params {
     /// first values), i.e. the product of their CDFs. The target v* is the
     /// median of the node's distribution; a visit goes where it is likeliest
     /// to cross v*: the best child (P below v*: refuting it), another child
-    /// (P above: a counter-refutation) or one more proposal (P above: a
-    /// widening, times `bs_wk`), each divided by 1 + its visits in flight;
+    /// (P above: a counter-refutation), each divided by its visits^`bs_g`,
+    /// or one more proposal (P above: a widening, times `bs_wk`); all
+    /// divided by 1 + their visits in flight;
     /// v* is the median of the max of the children found (see bs_choose).
     pub bs_sd: f32,
     pub bs_m: f32,
     pub bs_r: u32,
     /// The widening arm's score multiplier.
     pub bs_wk: f32,
+    /// A child's score is divided by its visits^bs_g: a deep child needs
+    /// more visits to move (0 put 398 of 400 visits into one root child of
+    /// 2 in the replay simulator, policy_sim.py: the best child's P below
+    /// v* stays near 0.5 however deep it is).
+    pub bs_g: f32,
 }
 
 impl Default for T1Params {
@@ -262,7 +268,8 @@ impl Default for T1Params {
             bs_sd: 0.0,
             bs_m: 64.0,
             bs_r: 8,
-            bs_wk: 1.0,
+            bs_wk: 3.0,
+            bs_g: 1.0,
             ts_k0: 1.0,
         }
     }
@@ -2211,7 +2218,8 @@ impl Tier1 {
             let below = bs_cdf_at(&d, vstar);
             let cn = &self.nodes[c as usize];
             let fly = cn.n.saturating_sub(cn.log.len() as u32);
-            let s = if c == best_q.1 { below } else { 1.0 - below } / f64::from(1 + fly);
+            let cost = f64::from(cn.log.len().max(1) as u32).powf(f64::from(self.params.bs_g));
+            let s = if c == best_q.1 { below } else { 1.0 - below } / f64::from(1 + fly) / cost;
             if s > pick.0 {
                 pick = (s, TsPick::Child(c));
             }
