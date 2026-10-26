@@ -492,11 +492,30 @@ def group_log_softmax(logit, group, n_groups):
     return logit - m[group] - torch.log(s[group])
 
 
+class HostCol:
+    """A per-kid column kept in pinned host memory: indexing with a device index tensor gathers on the host and
+    moves the rows to the device (a batch's ~13k kids), so large-tree data (40M+ kids) leaves the VRAM free."""
+
+    def __init__(self, a, dev):
+        self.a = torch.from_numpy(np.ascontiguousarray(a)).pin_memory() if torch.cuda.is_available() else torch.from_numpy(np.ascontiguousarray(a))
+        self.dev = dev
+
+    def __getitem__(self, idx):
+        return self.a[idx.cpu()].to(self.dev, non_blocking=True)
+
+
+KIDS_HOST_MIN = int(os.environ.get("KIDS_HOST_MIN", 20_000_000))  # more kids than this: kid columns on the host
+
+
 class T2Set:
-    """Records and kids on the device, with CSR offsets."""
+    """Records and kids on the device, with CSR offsets (kid columns on the host beyond KIDS_HOST_MIN kids)."""
 
     def __init__(self, recs, kids, dev, all_visit_targets=False, slots=SLOTS):
         t = lambda a, dt=None: torch.from_numpy(np.ascontiguousarray(a if dt is None else a.astype(dt))).to(dev)
+        host = len(kids) > KIDS_HOST_MIN
+        tk = (lambda a, dt=None: HostCol(a if dt is None else a.astype(dt), dev)) if host else t
+        if host:
+            print(f"T2Set: {len(kids)} kids > {KIDS_HOST_MIN}: kid columns in pinned host memory")
         self.ract = t(recs["ract"].view(np.int16))
         self.rn = t(recs["rn"])
         self.rscal = t(recs["rscal"], np.float32)
@@ -507,21 +526,23 @@ class T2Set:
         self.nkids = t(recs["kids"], np.int64)
         self.off = torch.cumsum(self.nkids, 0) - self.nkids
         # Per-kid indices as int32 (widened per batch): large-tree data has 40M+ kids (2026-10-26: int64 OOMed).
-        self.kflat = t(kids["cell"].astype(np.int32) * slots + kids["slot"].astype(np.int32))
-        self.kcell = t(kids["cell"], np.int32)
-        self.kn = t(kids["n"], np.float32)
-        self.kq = t(kids["q"], np.float32)
+        self.kflat = tk(kids["cell"].astype(np.int32) * slots + kids["slot"].astype(np.int32))
+        self.kcell = tk(kids["cell"], np.int32)
+        self.kn = tk(kids["n"], np.float32)
+        self.kq = tk(kids["q"], np.float32)
         # Value targets: sink-return means only (unless the older all-visit
         # values are asked for); records without one train the priors only.
         ok = (recs["sink"] == 1) | all_visit_targets
         self.qok = t(ok & (recs["q"] >= 0))
-        self.kqok = t(np.repeat(ok, recs["kids"].astype(np.int64)) & (kids["q"] >= 0))
+        kqok = np.repeat(ok, recs["kids"].astype(np.int64)) & (kids["q"] >= 0)
+        self.kqok_frac = float(kqok.mean()) if len(kqok) else 0.0
+        self.kqok = tk(kqok)
         self.stage = recs["stage"]
         self.n = len(recs)
         if slots == LV_SLOTS:
             # The old (37 shared slots) slot of each kid, for a teacher.
             off = np.array([LV_FATE_OFF, LV_MOVE_OFF, LV_SPAWN_OFF, LV_SPAWN_OFF])[np.repeat(recs["stage"], recs["kids"].astype(np.int64))]
-            self.kslot_old = t((kids["slot"].astype(np.int64) - off).astype(np.int32))
+            self.kslot_old = tk((kids["slot"].astype(np.int64) - off).astype(np.int32))
 
     def set_old(self, old, dev):
         t = lambda a, dt=None: torch.from_numpy(np.ascontiguousarray(a if dt is None else a.astype(dt))).to(dev)
@@ -1137,7 +1158,7 @@ def main():
         dsk = T2Set(krecs, kkids, dev, args.all_visit_targets, t2.slots)
         ik = torch.arange(dsk.n, device=dev)
         hok, trk = ik[ik % args.holdout_every == 0], ik[ik % args.holdout_every != 0]
-        print(f"kid rank ({args.kid_rank_sub}): {dsk.n} records, {len(kkids)} kids, {dsk.kqok.float().mean().item():.3f} with targets")
+        print(f"kid rank ({args.kid_rank_sub}): {dsk.n} records, {len(kkids)} kids, {dsk.kqok_frac:.3f} with targets")
     all_idx = torch.arange(ds.n, device=dev)
     ho_mask = (all_idx % args.holdout_every) == 0
     ho, tr = all_idx[ho_mask], all_idx[~ho_mask]
@@ -1179,7 +1200,7 @@ def main():
     print("t2 stages:", np.bincount(ds.stage, minlength=4).tolist())
     print(
         f"value targets: {ds.qok.float().mean().item():.3f} of records, "
-        f"{ds.kqok.float().mean().item():.3f} of kids (sink-return records {(recs['sink'] == 1).mean():.3f})"
+        f"{ds.kqok_frac:.3f} of kids (sink-return records {(recs['sink'] == 1).mean():.3f})"
     )
 
     def holdout():
