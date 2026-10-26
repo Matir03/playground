@@ -5,7 +5,7 @@
 # Usage: round2.sh DIR (holding match.jsonl).
 cd /home/matir/playground
 O=${1:?}
-while pgrep -x shrink_xy.sh > /dev/null || pgrep -x qbench.sh > /dev/null; do sleep 30; done
+while pgrep -x shrink_xy.sh > /dev/null || pgrep -x qbench.sh > /dev/null || pgrep -x eqtime.sh > /dev/null; do sleep 30; done
 WATCH=round2.sh setsid nohup scripts/minions/lattice537/chainexp/keepdisplay.sh < /dev/null > /dev/null 2>&1 &
 source scripts/ort-env.sh > /dev/null 2>&1
 export LATTICE_CUDA_GRAPH=1
