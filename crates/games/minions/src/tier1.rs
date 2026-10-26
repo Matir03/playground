@@ -1822,6 +1822,24 @@ impl Tier1 {
             }
             let d = xn.key.mask.count_ones() as f64 + 1.0;
             let sd = sd0 * ((total - d).max(1.0) / total).sqrt() + 1e-3;
+            // grouped: the node's group, its decided variables of the
+            // earlier stages (the fates, or the fates and moves)
+            let gk = if grouped {
+                let lim = match xn.state.stage {
+                    Stage::Fates => 0,
+                    Stage::Moves => nf,
+                    _ => nfm,
+                };
+                let mut g = crate::lattice::Key::default();
+                for v in 0..lim {
+                    if xn.key.mask >> v & 1 == 1 {
+                        g = g.with(v, xn.key.get(v));
+                    }
+                }
+                g.hash64() ^ (lim as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            } else {
+                0
+            };
             for (k, kid) in xn.kids.iter().enumerate() {
                 if kid.dead {
                     continue;
@@ -1835,18 +1853,6 @@ impl Tier1 {
                 // Maximizing P(V > v*) = minimizing the z score.
                 let z = (lv - logit(f64::from(kid.v))) / sd;
                 if grouped {
-                    let lim = match xn.state.stage {
-                        Stage::Fates => 0,
-                        Stage::Moves => nf,
-                        _ => nfm,
-                    };
-                    let mut g = crate::lattice::Key::default();
-                    for v in 0..lim {
-                        if xn.key.mask >> v & 1 == 1 {
-                            g = g.with(v, xn.key.get(v));
-                        }
-                    }
-                    let gk = g.hash64() ^ (lim as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
                     let p = 0.5 * libm_erfc(z / std::f64::consts::SQRT_2);
                     let e = groups.entry(gk).or_insert((0.0, f64::INFINITY, NONE, 0));
                     e.0 += (1.0 - p).max(1e-300).ln();
