@@ -963,6 +963,7 @@ def main():
     ap.add_argument("--init", help="tier-2 weights to start from (t2.pt)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--epochs", type=float, default=2.0, help="passes over the tier-2 records")
+    ap.add_argument("--steps-from", choices=("all", "other"), default="all", help="with --t2h-share: 'other' counts --epochs as passes over the non-harvested records at their (1 - share) of each batch, so adding harvested data keeps the steps over the rest unchanged")
     ap.add_argument("--batch", type=int, default=512, help="tier-2 records per step")
     ap.add_argument("--t1-batch", type=int, default=256, help="tier-1 records per step")
     ap.add_argument("--t1-weight", type=float, default=1.0)
@@ -1312,6 +1313,8 @@ def main():
         groups.append({"params": list(cdf2.parameters()), "lr": args.cdf_lr})
     opt = torch.optim.AdamW(groups, lr=args.lr, weight_decay=args.wd)
     steps = 0 if args.average else max(int(args.epochs * len(tr) / args.batch), 1)
+    if not args.average and args.steps_from == "other" and args.t2h_share > 0 and len(tr_h) and len(tr_o):
+        steps = max(int(args.epochs * len(tr_o) / (args.batch * (1 - args.t2h_share))), 1)
     if args.energy_only:
         steps = max(int(args.epochs * len(tre) / args.energy_batch), 1)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=[g["lr"] for g in groups], total_steps=max(steps, 1), pct_start=0.05)

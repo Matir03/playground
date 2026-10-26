@@ -364,6 +364,12 @@ START_MEAN=${START_MEAN:-10}
 train_gen() {
   local g=$1 data="" w try
   for w in $(seq $((g - WINDOW + 1)) $g); do [ -f $D/data/gen$w/DONE ] && { [ "${T2M_ONLY:-0}" = 0 ] || [ -d $D/data/gen$w/t2m ]; } && data="$data $D/data/gen$w"; done
+  # Large-tree data (BIG_SECS): the last BIG_WINDOW generations' harvested records, a fixed BIG_SHARE of each tier-2
+  # batch; the steps over the cycle records stay as without them (--steps-from other).
+  local big="" bflags=""
+  for w in $(seq $((g - ${BIG_WINDOW:-4} + 1)) $g); do [ -f $D/data/big$w/DONE ] && big="$big $D/data/big$w"; done
+  [ -n "$big" ] && bflags="--t2-sub t2,t2h --t2h-share ${BIG_SHARE:-0.25} --steps-from other"
+  data="$data$big"
   local prev=$D/nets/gen$(base)
   # MIN_WINDOW: below that many generations of data, no training -- gen g
   # is a copy of the chain's net (marked COPY; gates and evals skip it).
@@ -377,7 +383,7 @@ train_gen() {
   echo "=== gen $g: train on$data ($(date +%T))"
   for try in 1 2; do
     $PY python/minions_lattice_learner.py --data $data --t1 $prev/net.pt --t1-arch $T1_ARCH --init $prev/t2.pt --arch $T2_ARCH \
-      --out $D/nets/gen$g.tmp --epochs $EPOCHS --lr $LR --seed $g --t1-batch ${T1_BATCH:-256} $LEARN_FLAGS > $D/nets/gen$g.train.log 2>&1 && break
+      --out $D/nets/gen$g.tmp --epochs $EPOCHS --lr $LR --seed $g --t1-batch ${T1_BATCH:-256} $LEARN_FLAGS $bflags > $D/nets/gen$g.train.log 2>&1 && break
     echo "train failed (try $try)"; tail -5 $D/nets/gen$g.train.log
     [ $try = 2 ] && return 1
     sleep 30
@@ -548,6 +554,19 @@ while [ ! -f $D/STOP ]; do
   done
   touch $D/data/gen$gen/DONE
   grep -E '^  [0-9]+s:' $D/data/gen$gen.log | tail -1
+  # Large trees (2026-10-25, user: switch as long as they are no worse; big chain vs control pooled 0.539 +- 0.025):
+  # BIG_SECS of stepwise self-play, each base move searched to BIG_N1 tier-1 visits (inherited visits count), the
+  # tier-2 nodes with >= BIG_HMIN visits below harvested (node targets, and kid targets from them: BIG_FLAGS).
+  if [ "${BIG_SECS:-0}" -gt 0 ]; then
+    rm -rf $D/data/big$gen; cp $D/openings.bin $D/data/big$gen.pool.bin
+    $BIN lattice-gen --out $D/data/big$gen --onnx $(onnx_of $spnet) --secs $BIG_SECS --start-turn-mean $f --seed $((5000 + gen)) \
+      --pool $D/data/big$gen.pool.bin --n1 ${BIG_N1:-4000} --n2 ${N2:-20} --stepwise --step-search --step-n1 ${BIG_N1:-4000} --rooted-frac 0 \
+      --value-prior-tau $VPRIOR $LV --workers 8 --games 2 --inflight 16 --pw-c ${PW_C:-16} --pw-alpha ${PW_ALPHA:-0.5} --game-log --cuda-graph \
+      --backup-p inf --harvest-min ${BIG_HMIN:-400} --random-handicap ${BIG_FLAGS---harvest-kid-turns 1 --harvest-implicit --step-uniform-frac 0.25} \
+      > $D/data/big$gen.log 2>&1 && ls $D/data/big$gen/t2h/chunk_*.bin > /dev/null 2>&1 && touch $D/data/big$gen/DONE
+    rm -f $D/data/big$gen.pool.bin
+    echo "  big trees: $(grep -E '^ *[0-9]+s: games' $D/data/big$gen.log | tail -1 | cut -c1-160) $([ -f $D/data/big$gen/DONE ] || echo FAILED)"
+  fi
   grep -E '^    (thread|lattice runner)' $D/data/gen$gen.log | tail -2
   echo "  data: $(du -sh $D/data/gen$gen | cut -f1)"
   games=$(grep -E '^  [0-9]+s: games' $D/data/gen$gen.log | tail -1 | sed 's/.*games \([0-9]*\).*/\1/')
@@ -557,7 +576,7 @@ while [ ! -f $D/STOP ]; do
   if [ $left -lt $((cap / 2)) ]; then refill $spnet $f $cap; fi
   # Keep the newest KEEP_DATA generations of data.
   for g in $(ls $D/data | sed -n 's/^gen\([0-9]*\)$/\1/p' | sort -n); do
-    [ $g -le $((gen - KEEP_DATA)) ] && rm -rf $D/data/gen$g $D/data/gen$g.log
+    [ $g -le $((gen - KEEP_DATA)) ] && rm -rf $D/data/gen$g $D/data/gen$g.log $D/data/big$g $D/data/big$g.log
   done
   if [ -n "$lagged" ]; then
     wait $lagpid; st=$?

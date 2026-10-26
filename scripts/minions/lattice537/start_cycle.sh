@@ -12,7 +12,7 @@ if ps -eo args | grep -q "^bash $D/cycle.sh"; then
   exit 0
 fi
 source scripts/ort-env.sh >/dev/null
-source $D/cycle_pw
+source $D/cycle_pw; export PW_C PW_ALPHA
 # 2026-10-15 12:40 (user): self-play with the newest chain net every generation (SP_CHAMP=0), not the
 # gated champion: the n512 chain's nets are level with 660 (gate 972 0.516) and fresher data is more diverse.
 # Gates still run (GATE_EVERY) and still set the champion, which no longer plays self-play.
@@ -51,6 +51,9 @@ export T2_RECORDS="--target-t1 9000 --rooted-frac 1.0 --rooted-per-t1 2 --rooted
 # descent with full scans (production-like run, gen 660).
 export OPEN_FLAGS="--start-turn-max 30 --even-open-tau 0.02 --even-open-tol 0.1 --random-handicap --cuda-graph"
 export T1_ARCH=pos:96x8 T2_ARCH=96x6
+# 2026-10-25 (user): large-tree generations beside the cycle's own (cycle.sh BIG_*): 20 min per gen at 4000 visits per
+# base move, harvest >= 400, kid targets from node targets; 4 gens of them at 25% of each tier-2 batch.
+export BIG_SECS=${BIG_SECS:-1200} BIG_N1=${BIG_N1:-4000} BIG_HMIN=${BIG_HMIN:-400} BIG_WINDOW=${BIG_WINDOW:-4} BIG_SHARE=${BIG_SHARE:-0.25}
 # 2026-10-21 (user: "add the cache"): --t2-cache-mb 2048 caches tier-2 expansions across the tier-2
 # phase's fresh lattices (exact: a hit returns the net's own outputs). ABBA on gen1226: tier 2 37.8 -> 50.0
 # nodes/s, 39% hits, peak RSS unchanged.

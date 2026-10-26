@@ -30,6 +30,7 @@ N0 = 1.0
 
 A = collections.defaultdict(list)  # model -> (pred, actual) of later turns' corrections
 Bc = collections.defaultdict(list)
+D = collections.defaultdict(lambda: collections.defaultdict(list))  # anchor kind -> distance bin -> later turns' (searched - best early, beats?)
 C = collections.defaultdict(list)
 stats = collections.Counter()
 for p in files:
@@ -86,6 +87,15 @@ for p in files:
         ocon = ov[i][conf].max() if conf.any() else 0.0
         Bc["near refuted" if oref >= 0.8 and oref > ocon else ("near confirmed" if ocon >= 0.8 and ocon >= oref else "neither")].append(a)
         stats["later"] += 1
+    # D: is it better to propose near the incumbents? later turns by their distance (commitments decided differently)
+    # to the nearest of the early top-4, ranked by searched or by static value; value relative to the best early turn
+    be = searched[E].max()
+    for kind, rank in (("searched", searched), ("static", static), ("random", np.random.default_rng(0).random(len(ks)))):
+        top = np.argsort(-rank[E])[:4]
+        for i in range(K, len(ks)):
+            dd = min(len(cm[i] ^ cm[j]) // 2 for j in top)
+            bn = 0 if dd <= 1 else 2 if dd <= 2 else 4 if dd <= 4 else 8 if dd <= 8 else 99
+            D[kind][bn].append((searched[i] - be, searched[i] > be))
     # C: the eventual best turn vs the early ones
     b = int(np.argmax(searched))
     if b >= K:
@@ -118,3 +128,10 @@ for k in ("near refuted", "near confirmed", "neither"):
 print(f"\nC. eventual best found after the first {K}: {stats['best late']} roots (early: {stats['best early']}); Jaccard overlap of its commitments with")
 for k, xs in C.items():
     print(f"   {k:30s} {np.mean(xs):.3f}")
+print(f"\nD. later turns by distance to the nearest early top-4 turn (commitments changed): share, mean searched - best early, P(beats best early)")
+for kind in D:
+    print(f"   top-4 by {kind}:")
+    for bn in sorted(D[kind]):
+        a = np.array(D[kind][bn])
+        lab = {0: "<=1", 2: "2", 4: "3-4", 8: "5-8", 99: ">8"}[bn]
+        print(f"      {lab:4s} {len(a) / stats['later']:5.1%}  {a[:, 0].mean():+.3f}  {a[:, 1].mean():.3f}")
