@@ -139,6 +139,11 @@ pub struct T1Params {
     pub frontier_sd: f32,
     pub frontier_bias: f32,
     pub frontier_bias_shallow: f32,
+    /// The frontier's predictions move by the node's mean search correction
+    /// (searched - first value of its children with >= `frontier_est_min`
+    /// visits, logits): corrections are mostly a per-root offset
+    /// (t2phase.py), and v* is a searched value.
+    pub frontier_corr: bool,
     pub frontier_est_min: u32,
     /// With `frontier_p`: the user's phase view of rp2 (2026-10-25) -- the
     /// frontier splits into groups, the fates lattice and, per prefix found,
@@ -263,6 +268,7 @@ impl Default for T1Params {
             frontier_sd: 0.5,
             frontier_bias: -0.31,
             frontier_bias_shallow: -0.43,
+            frontier_corr: false,
             frontier_est_min: 4,
             frontier_group: false,
             keep_trace: false,
@@ -1806,7 +1812,26 @@ impl Tier1 {
             let v = v.clamp(1e-4, 1.0 - 1e-4);
             (v / (1.0 - v)).ln()
         };
-        let lv = logit(vstar);
+        // frontier_corr: the turns' search corrections so far (searched -
+        // first value, logits, children with >= frontier_est_min visits)
+        // move the frontier's predictions too.
+        let corr = if self.params.frontier_corr {
+            let xs: Vec<f64> = nd
+                .children
+                .iter()
+                .map(|&c| &self.nodes[c as usize])
+                .filter(|c| c.n >= m && !c.log.is_empty())
+                .map(|c| logit(1.0 - c.q()) - logit(1.0 - f64::from(c.log[0].1)))
+                .collect();
+            if xs.is_empty() {
+                0.0
+            } else {
+                xs.iter().sum::<f64>() / xs.len() as f64
+            }
+        } else {
+            0.0
+        };
+        let lv = logit(vstar) - corr;
         let sd0 = f64::from(self.params.frontier_sd);
         let Some(l) = nd.lattice.as_ref() else {
             return Ok(None);

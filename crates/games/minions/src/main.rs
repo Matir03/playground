@@ -1599,6 +1599,7 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
             "fsd" => params.frontier_sd = *v,
             "fb" => params.frontier_bias = *v,
             "fbs" => params.frontier_bias_shallow = *v,
+            "fcorr" => params.frontier_corr = *v != 0.0,
             "fm" => params.frontier_est_min = *v as u32,
             "fg" => params.frontier_group = *v != 0.0,
             "bs" => {
