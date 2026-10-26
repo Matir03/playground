@@ -22,7 +22,7 @@ python3 - $O <<'PY'
 import json, struct, sys
 o = sys.argv[1]
 sel = json.load(open(f"{o}/r2_disputed.json"))["selected"]
-rows = {json.loads(l)["i"]: json.loads(l) for l in open(f"{o}/r2_posts.jsonl")}
+rows = {r["i"]: r for r in map(json.loads, open(f"{o}/r2_posts.jsonl")) if "checkpoints" in r}  # skip per-position summary lines
 gap = []
 for i, s in enumerate(sel):
     if 2 * i in rows and 2 * i + 1 in rows:

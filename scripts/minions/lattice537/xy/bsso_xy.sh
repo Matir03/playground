@@ -3,7 +3,7 @@
 # value pick, 0.457) to bsn (per-visit N(q, ts_a/n + ts_b) balance, PW widening, most-visited pick; 0.453): shadow match (both search every position), 120 random disputed positions with both picks' post positions
 # searched to 4000 (qprp2), then the 20 largest pick-quality gaps to 16k with posts and roots trees saved.
 cd /home/matir/playground
-while pgrep -x xchain.sh > /dev/null || pgrep -x bsn.sh > /dev/null || pgrep -x xdiag.sh > /dev/null; do sleep 30; done
+while pgrep -x xchain.sh > /dev/null || pgrep -x bsn.sh > /dev/null || pgrep -x xdiag.sh > /dev/null || pgrep -x xhyb.sh > /dev/null; do sleep 30; done
 WATCH=bsso_xy.sh setsid nohup scripts/minions/lattice537/chainexp/keepdisplay.sh < /dev/null > /dev/null 2>&1 &
 source scripts/ort-env.sh > /dev/null 2>&1
 export LATTICE_CUDA_GRAPH=1
@@ -25,7 +25,7 @@ python3 - $O <<'PY'
 import json, struct, sys
 o = sys.argv[1]
 sel = json.load(open(f"{o}/r2_disputed.json"))["selected"]
-rows = {json.loads(l)["i"]: json.loads(l) for l in open(f"{o}/r2_posts.jsonl")}
+rows = {r["i"]: r for r in map(json.loads, open(f"{o}/r2_posts.jsonl")) if "checkpoints" in r}  # skip per-position summary lines
 gap = []
 for i, s in enumerate(sel):
     if 2 * i in rows and 2 * i + 1 in rows:
