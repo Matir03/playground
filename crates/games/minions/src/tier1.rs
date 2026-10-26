@@ -221,6 +221,9 @@ pub struct T1Params {
     pub bs_r: u32,
     /// The widening arm's score multiplier.
     pub bs_wk: f32,
+    /// The played turn: the best valued root child with at least this
+    /// many visits (see `best_child`).
+    pub bs_pick_min: u32,
     /// A child's score is divided by its visits^bs_g: a deep child needs
     /// more visits to move (0 put 398 of 400 visits into one root child of
     /// 2 in the replay simulator, policy_sim.py: the best child's P below
@@ -285,6 +288,7 @@ impl Default for T1Params {
             bs_m: 64.0,
             bs_r: 8,
             bs_wk: 3.0,
+            bs_pick_min: 4,
             bs_g: 1.0,
             ts_k0: 1.0,
         }
@@ -2398,9 +2402,29 @@ impl Tier1 {
         }
     }
 
-    /// The most visited root child (ties: higher mean value).
+    /// The most visited root child (ties: higher mean value). With
+    /// [`T1Params::bs_sd`] the best valued among those with at least
+    /// `bs_pick_min` visits: its visits go to refuting the best child, so the
+    /// most visited one is often a refuted one (it lost 6-122 to qprp2
+    /// picking by visits, 2026-10-26).
     pub fn best_child(&self) -> Option<u32> {
         let root = &self.nodes[0];
+        if self.params.bs_sd > 0.0 {
+            let m = self.params.bs_pick_min as usize;
+            let b = root
+                .children
+                .iter()
+                .copied()
+                .filter(|&c| self.nodes[c as usize].log.len() >= m)
+                .max_by(|&a, &b| {
+                    self.nodes[b as usize]
+                        .q()
+                        .total_cmp(&self.nodes[a as usize].q())
+                });
+            if b.is_some() {
+                return b;
+            }
+        }
         root.children.iter().copied().max_by(|&a, &b| {
             let (x, y) = (&self.nodes[a as usize], &self.nodes[b as usize]);
             x.n.cmp(&y.n).then(y.q().total_cmp(&x.q()))
