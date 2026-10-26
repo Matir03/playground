@@ -190,6 +190,23 @@ pub struct T1Params {
     /// beats every child's draw.
     pub ts_cdf: Option<std::sync::Arc<crate::cdf::CdfHead>>,
     pub ts_k0: f32,
+    /// > 0 (with `ts`): refutation-balance selection (the user's design,
+    /// 2026-10-25; conspiracy numbers / B* / Baum-Smith). Every node has a
+    /// distribution of its value: a leaf logit-normal (sd `bs_sd`) around its
+    /// value, a terminal a step, an inner node the max of its children's
+    /// and of a widening pseudo-node (the best of its next `bs_m`
+    /// proposals, each distributed as one of its last `bs_r` children's
+    /// first values), i.e. the product of their CDFs. The target v* is the
+    /// median of the node's distribution; a visit goes where it is likeliest
+    /// to cross v*: the best child (P below v*: refuting it), another child
+    /// (P above: a counter-refutation) or one more proposal (P above: a
+    /// widening, times `bs_wk`), each divided by 1 + its visits in flight;
+    /// v* is the median of the max of the children found (see bs_choose).
+    pub bs_sd: f32,
+    pub bs_m: f32,
+    pub bs_r: u32,
+    /// The widening arm's score multiplier.
+    pub bs_wk: f32,
 }
 
 impl Default for T1Params {
@@ -242,6 +259,10 @@ impl Default for T1Params {
             pw_c_deep: 0.0,
             pw_alpha_deep: 0.0,
             ts_cdf: None,
+            bs_sd: 0.0,
+            bs_m: 64.0,
+            bs_r: 8,
+            bs_wk: 1.0,
             ts_k0: 1.0,
         }
     }
@@ -304,6 +325,9 @@ pub struct T1Node {
     pub pm: Option<f64>,
     /// [`T1Params::ts_cdf`]: its CDF, once computed.
     pub cdf: Option<Box<crate::cdf::Dist>>,
+    /// [`T1Params::bs_sd`]: its value's CDF for its mover on the BS grid,
+    /// with the (visits logged, children) it was computed at.
+    bs: Option<(u32, u32, Box<[f32; BS_G]>)>,
 }
 
 impl T1Node {
@@ -481,6 +505,7 @@ impl Tier1 {
                 trace: Vec::new(),
                 pm: None,
                 cdf: None,
+                bs: None,
             }],
             params,
             stats: T1Stats::default(),
@@ -1169,6 +1194,7 @@ impl Tier1 {
             trace: Vec::new(),
             pm: None,
             cdf: None,
+            bs: None,
         };
         self.nodes.push(node);
         self.nodes[t as usize].children.push(id);
@@ -1429,7 +1455,9 @@ impl Tier1 {
                 self.nodes[t as usize].lattice = Some(l);
             }
             let ts_pick = if self.params.ts && !self.params.ts_select_only {
-                Some(self.ts_choose(t))
+                // A widening of this node just ended with nothing new (a
+                // reused partial turn had no completion left): choose a child.
+                Some(self.ts_choose(t, vis.aborted_at != t))
             } else {
                 None
             };
@@ -1487,7 +1515,7 @@ impl Tier1 {
             let sel = match ts_pick {
                 Some(TsPick::Child(c)) => Some(c),
                 Some(_) => None,
-                None if self.params.ts => match self.ts_choose(t) {
+                None if self.params.ts => match self.ts_choose(t, false) {
                     TsPick::Child(c) => Some(c),
                     _ => None,
                 },
@@ -1950,11 +1978,12 @@ impl Tier1 {
     /// (for `t`'s mover) and from the widening arm; the best draw wins. At
     /// the root with `ts_beta` < 1, top-two sampling: the winner with
     /// probability `ts_beta`, else the first other winner of fresh draws.
-    fn ts_choose(&mut self, t: u32) -> TsPick {
+    fn ts_choose(&mut self, t: u32, allow_widen: bool) -> TsPick {
         use rand::Rng;
         let p = &self.params;
         let nd = &self.nodes[t as usize];
-        let can_widen = !p.ts_select_only && !nd.widen_done && nd.widening < p.ts_max_widening;
+        let can_widen =
+            allow_widen && !p.ts_select_only && !nd.widen_done && nd.widening < p.ts_max_widening;
         let have = nd.children.len() as u32 + nd.widening;
         let floor = if p.ts_floor_c > 0.0 {
             (f64::from(p.ts_floor_c)
@@ -1969,7 +1998,7 @@ impl Tier1 {
         // Below the floor, widen as progressive widening would, however many
         // widenings are already in flight (`have` counts them), rather than
         // spill the visits onto the children found so far.
-        if !p.ts_select_only && !nd.widen_done && have < floor {
+        if allow_widen && !p.ts_select_only && !nd.widen_done && have < floor {
             return TsPick::Widen;
         }
         if nd.children.is_empty() {
@@ -1978,6 +2007,9 @@ impl Tier1 {
             } else {
                 TsPick::Nothing
             };
+        }
+        if p.bs_sd > 0.0 {
+            return self.bs_choose(t, can_widen);
         }
         if let Some(head) = p.ts_cdf.clone() {
             return self.ts_cdf_choose(t, &head, can_widen);
@@ -2048,6 +2080,154 @@ impl Tier1 {
             TsPick::Widen
         } else {
             TsPick::Child(arms[win].0)
+        }
+    }
+
+    /// [`T1Params::bs_sd`]: a leaf's CDF, logit-normal around `v`.
+    fn bs_leaf(&self, v: f64) -> [f32; BS_G] {
+        let sd = f64::from(self.params.bs_sd);
+        let m = bs_logit(v);
+        let mut f = [0f32; BS_G];
+        for (i, x) in f.iter_mut().enumerate() {
+            *x = (0.5 * libm_erfc(-(bs_x(i) - m) / (sd * std::f64::consts::SQRT_2))) as f32;
+        }
+        f[BS_G - 1] = 1.0;
+        f
+    }
+
+    /// The CDF for `t`'s mover of the best of `t`'s next `m` proposals
+    /// (None: it has no children to draw them like, or stopped widening).
+    fn bs_pseudo(&self, t: u32, m: f32) -> Option<[f32; BS_G]> {
+        let nd = &self.nodes[t as usize];
+        if m <= 0.0 || nd.widen_done {
+            return None;
+        }
+        let firsts: Vec<f64> = nd
+            .children
+            .iter()
+            .filter_map(|&c| {
+                self.nodes[c as usize]
+                    .log
+                    .first()
+                    .map(|e| 1.0 - f64::from(e.1))
+            })
+            .collect();
+        if firsts.is_empty() {
+            return None;
+        }
+        let last = &firsts[firsts
+            .len()
+            .saturating_sub(self.params.bs_r.max(1) as usize)..];
+        let mut f = [0f32; BS_G];
+        for &v in last {
+            let l = self.bs_leaf(v);
+            for i in 0..BS_G {
+                f[i] += l[i] / last.len() as f32;
+            }
+        }
+        for x in f.iter_mut() {
+            *x = x.powf(m);
+        }
+        Some(f)
+    }
+
+    /// Node `t`'s value CDF for its mover ([`T1Params::bs_sd`]), cached
+    /// until its visits or children change.
+    fn bs_dist(&mut self, t: u32) -> [f32; BS_G] {
+        let nd = &self.nodes[t as usize];
+        let key = (nd.log.len() as u32, nd.children.len() as u32);
+        if let Some((a, b, f)) = &nd.bs {
+            if (*a, *b) == key {
+                return **f;
+            }
+        }
+        let f = if let Some(v) = nd.terminal {
+            let mut f = [0f32; BS_G];
+            for (i, x) in f.iter_mut().enumerate() {
+                *x = if bs_g(i) >= f64::from(v) - 1e-9 {
+                    1.0
+                } else {
+                    0.0
+                };
+            }
+            f[BS_G - 1] = 1.0;
+            f
+        } else {
+            let kids: Vec<u32> = nd
+                .children
+                .iter()
+                .copied()
+                .filter(|&c| !self.nodes[c as usize].log.is_empty())
+                .collect();
+            if kids.is_empty() {
+                let v = nd.log.first().map_or(0.5, |e| f64::from(e.1));
+                self.bs_leaf(v)
+            } else {
+                let mut f = self.bs_pseudo(t, self.params.bs_m).unwrap_or([1f32; BS_G]);
+                for c in kids {
+                    let d = bs_for_parent(&self.bs_dist(c));
+                    for i in 0..BS_G {
+                        f[i] *= d[i];
+                    }
+                }
+                f[BS_G - 1] = 1.0;
+                f
+            }
+        };
+        self.nodes[t as usize].bs = Some((key.0, key.1, Box::new(f)));
+        f
+    }
+
+    /// [`T1Params::bs_sd`]: the child or widening likeliest to move node
+    /// `t`'s value across v*, the median of the max of its children found
+    /// (the best-of-m pseudo-node, in the value its parent sees, would sit at
+    /// v* itself and win every visit; a widening adds one proposal).
+    fn bs_choose(&mut self, t: u32, can_widen: bool) -> TsPick {
+        let kids = self.nodes[t as usize].children.clone();
+        let mut own = [1f32; BS_G];
+        for &c in &kids {
+            if !self.nodes[c as usize].log.is_empty() {
+                let d = bs_for_parent(&self.bs_dist(c));
+                for i in 0..BS_G {
+                    own[i] *= d[i];
+                }
+            }
+        }
+        own[BS_G - 1] = 1.0;
+        let vstar = bs_quantile(&own, 0.5);
+        let mut best_q = (f64::NEG_INFINITY, NONE);
+        for &c in &kids {
+            let cn = &self.nodes[c as usize];
+            if !cn.log.is_empty() && 1.0 - cn.q() > best_q.0 {
+                best_q = (1.0 - cn.q(), c);
+            }
+        }
+        let mut pick = (f64::NEG_INFINITY, TsPick::Nothing);
+        for &c in &kids {
+            if self.nodes[c as usize].log.is_empty() {
+                continue;
+            }
+            let d = bs_for_parent(&self.bs_dist(c));
+            let below = bs_cdf_at(&d, vstar);
+            let cn = &self.nodes[c as usize];
+            let fly = cn.n.saturating_sub(cn.log.len() as u32);
+            let s = if c == best_q.1 { below } else { 1.0 - below } / f64::from(1 + fly);
+            if s > pick.0 {
+                pick = (s, TsPick::Child(c));
+            }
+        }
+        if can_widen {
+            if let Some(ps) = self.bs_pseudo(t, 1.0) {
+                let s = f64::from(self.params.bs_wk) * (1.0 - bs_cdf_at(&ps, vstar))
+                    / f64::from(1 + self.nodes[t as usize].widening);
+                if s > pick.0 {
+                    pick = (s, TsPick::Widen);
+                }
+            }
+        }
+        match pick.1 {
+            TsPick::Nothing if can_widen => TsPick::Widen,
+            p => p,
         }
     }
 
@@ -2227,6 +2407,85 @@ mod tests {
                 t.stats.widen_frontier,
                 t.stats.widen_reused
             );
+        }
+    }
+
+    /// The BS grid: a leaf's median is its value, a child's CDF seen from
+    /// its parent is the leaf at 1 - v, and the max of two independent
+    /// equal leaves has median above either.
+    #[test]
+    fn tier1_bs_grid() {
+        let s = StepState::begin(&MinionsState::with_bid(0), 11);
+        let t = Tier1::new(
+            s,
+            T1Params {
+                bs_sd: 0.3,
+                ..T1Params::default()
+            },
+        );
+        for v in [0.1, 0.35, 0.5, 0.8] {
+            let f = t.bs_leaf(v);
+            assert!((bs_quantile(&f, 0.5) - v).abs() < 0.01, "{v}");
+            let d = bs_for_parent(&f);
+            assert!(
+                (bs_quantile(&d, 0.5) - (1.0 - v)).abs() < 0.03,
+                "{v}: {}",
+                bs_quantile(&d, 0.5)
+            );
+            let mut m = f;
+            for i in 0..BS_G {
+                m[i] *= f[i];
+            }
+            assert!(bs_quantile(&m, 0.5) > v);
+        }
+    }
+
+    /// Refutation-balance selection runs, widens and keeps the counts.
+    #[test]
+    fn tier1_bs() {
+        for (m, fp) in [(64.0, 0.0), (8.0, 1.0)] {
+            let s = StepState::begin(&MinionsState::with_bid(0), 11);
+            let p = T1Params {
+                backup_p: f64::INFINITY,
+                ts: true,
+                bs_sd: 0.15,
+                bs_m: m,
+                frontier_p: fp,
+                ..T1Params::default()
+            };
+            let mut t = Tier1::new(s, p);
+            t.run_inflight(&HashLatticeEval, 400, 8).unwrap();
+            for i in 0..t.nodes.len() {
+                let nd = &t.nodes[i];
+                if nd.terminal.is_none() {
+                    let sum: u32 = 1 + nd
+                        .children
+                        .iter()
+                        .map(|&c| t.nodes[c as usize].n)
+                        .sum::<u32>();
+                    assert_eq!(sum, nd.n, "node {i}");
+                }
+            }
+            let r = &t.nodes[0];
+            let mut depth = vec![0u32; t.nodes.len()];
+            for i in 1..t.nodes.len() {
+                depth[i] = depth[t.nodes[i].parent as usize] + 1;
+            }
+            eprintln!("max depth {}", depth.iter().max().unwrap());
+            let top = r
+                .children
+                .iter()
+                .map(|&c| t.nodes[c as usize].n)
+                .max()
+                .unwrap();
+            eprintln!(
+                "bs m {m}: {} root children, top child {top} of {} visits, {} nodes, {} widenings",
+                r.children.len(),
+                r.n,
+                t.nodes.len(),
+                t.stats.widenings
+            );
+            assert!(r.children.len() >= 2);
         }
     }
 
@@ -2810,4 +3069,58 @@ fn libm_erfc(x: f64) -> f64 {
     } else {
         2.0 - r
     }
+}
+
+/// [`T1Params::bs_sd`]: CDF grid points, symmetric in logit space
+/// (1 - g_i = g_(G-1-i)).
+const BS_G: usize = 49;
+
+fn bs_x(i: usize) -> f64 {
+    -6.0 + 12.0 * i as f64 / (BS_G - 1) as f64
+}
+
+fn bs_g(i: usize) -> f64 {
+    1.0 / (1.0 + (-bs_x(i)).exp())
+}
+
+fn bs_logit(v: f64) -> f64 {
+    let v = v.clamp(1e-6, 1.0 - 1e-6);
+    (v / (1.0 - v)).ln()
+}
+
+/// A child's CDF (for its mover) as its parent's: P(1 - V <= g_i) =
+/// 1 - P(V < g_(G-1-i)).
+fn bs_for_parent(f: &[f32; BS_G]) -> [f32; BS_G] {
+    let mut d = [0f32; BS_G];
+    for i in 0..BS_G - 1 {
+        d[i] = 1.0 - f[BS_G - 1 - i];
+    }
+    d[BS_G - 1] = 1.0;
+    d
+}
+
+/// The CDF at value `v`, linear in logit between grid points.
+fn bs_cdf_at(f: &[f32; BS_G], v: f64) -> f64 {
+    let x = bs_logit(v);
+    let p = ((x + 6.0) / 12.0 * (BS_G - 1) as f64).clamp(0.0, (BS_G - 1) as f64);
+    let i = (p.floor() as usize).min(BS_G - 2);
+    let a = p - i as f64;
+    f64::from(f[i]) * (1.0 - a) + f64::from(f[i + 1]) * a
+}
+
+/// The `q`-quantile, linear in logit between grid points.
+fn bs_quantile(f: &[f32; BS_G], q: f64) -> f64 {
+    let q = q as f32;
+    let i = f.iter().position(|&x| x >= q).unwrap_or(BS_G - 1);
+    if i == 0 {
+        return bs_g(0);
+    }
+    let (lo, hi) = (f[i - 1], f[i]);
+    let a = if hi > lo {
+        f64::from((q - lo) / (hi - lo))
+    } else {
+        0.5
+    };
+    let x = bs_x(i - 1) + a * (bs_x(i) - bs_x(i - 1));
+    1.0 / (1.0 + (-x).exp())
 }

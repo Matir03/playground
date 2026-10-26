@@ -1599,6 +1599,15 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
             "fsd" => params.frontier_sd = *v,
             "fm" => params.frontier_est_min = *v as u32,
             "fg" => params.frontier_group = *v != 0.0,
+            "bs" => {
+                params.ts = true;
+                params.bs_sd = *v;
+            }
+            "bsm" => params.bs_m = *v,
+            "bsr" => params.bs_r = *v as u32,
+            "bswk" => params.bs_wk = *v,
+            "bsmc" => params.ts_min_children = *v as u32,
+            "bsmw" => params.ts_max_widening = *v as u32,
             _ => anyhow::bail!("t1x: unknown key {k}"),
         }
     }
