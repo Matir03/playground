@@ -4,7 +4,9 @@ A saved 16k-visit tree is the oracle: a node's children are revealed in discover
 its saved first (net) value; terminals keep their value. A policy runs BUDGET serial visits (max backup, the
 creation of a node its first visit) and plays its most visited root child; the pick is scored by its deep value in the
 full tree (shrink-to-own n0=1 max at 16k, root mover's side; also max16), relative to the best deep root child.
-Where the saved tree has no more children for a node, it stops widening there (data limit; such visits are counted).
+Where the saved tree has no more children for a node, it stops widening there; a node with nothing left to visit
+(no saved children, or all its children frozen and none left to reveal) is frozen: a known value, never chosen
+again, and the visit that found it restarts uncounted (a deterministic policy would otherwise repeat the dead path).
 
 Policies:
   puct:c:pwc         PUCT (uniform prior, as vprior=100) with progressive widening k = ceil(pwc * n^0.5)
@@ -84,6 +86,7 @@ class Sim:
         self.q = {}  # node -> value for its mover (max backup)
         self.cache = {}
         self.exhausted = 0
+        self.frozen = set()
 
     def create(self, j):
         self.r[j] = 0
@@ -108,9 +111,9 @@ class Sim:
         sd, m = float(self.p[1]), float(self.p[2])
         if not np.isnan(self.term[j]):
             f = step(self.term[j])
-        elif not self.kids[j]:
-            # no saved children: its value is all the data has (a known value, not an uncertain leaf)
-            f = step(self.own[j])
+        elif j in self.frozen or not self.kids[j]:
+            # nothing more in the data below it: a known value, not an uncertain one
+            f = step(self.q[j])
         elif self.r[j] == 0:
             f = leaf(self.own[j], sd)
         else:
@@ -138,7 +141,9 @@ class Sim:
                 return "widen"
             if r == 0:
                 return None
-            ks = self.kids[j][:r]
+            ks = [c for c in self.kids[j][:r] if c not in self.frozen]
+            if not ks:
+                return None
             sq = sqrt(max(self.n[j], 1))
             u = [(1 - self.q[c]) + c_puct * (1 / r) * sq / (1 + self.n[c]) for c in ks]
             return ks[int(np.argmax(u))]
@@ -156,8 +161,10 @@ class Sim:
         best = max(range(r), key=lambda i: 1 - self.q[ks[i]])
         g = float(self.p[4]) if len(self.p) > 4 else 0.0
         sc = [(cdf_at(d, vstar) if i == best else 1 - cdf_at(d, vstar)) / max(self.n[ks[i]], 1) ** g
-              if (self.kids[ks[i]] or not np.isnan(self.term[ks[i]])) else -1.0 for i, d in enumerate(ds)]
+              if (self.kids[ks[i]] and ks[i] not in self.frozen) else -1.0 for i, d in enumerate(ds)]
         pick = int(np.argmax(sc))
+        if sc[pick] < 0 and not self.can_widen(j):
+            return None
         if self.can_widen(j):
             ps = self.pseudo(j, 1.0)
             if wk * (1 - cdf_at(ps, vstar)) > sc[pick]:
@@ -180,10 +187,13 @@ class Sim:
                 v = self.q[c]
                 break
             if ch is None:
-                # no saved children: the data ends here
+                # nothing left below j in the data: freeze it and start over (uncounted)
                 self.exhausted += 1
-                v = float(self.own[j])
-                break
+                self.frozen.add(j)
+                self.cache.pop(j, None)
+                for x in path:
+                    self.cache.pop(x, None)
+                return j != 0
             path.append(ch)
             j = ch
         # backup: counts, then max values bottom-up along the path
@@ -191,12 +201,14 @@ class Sim:
             self.n[x] += 1
         for x in reversed(path):
             self.q[x] = self.value(x)
+        return True
 
     def run(self, budget):
         self.create(0)
         self.n[0] = 1
         while self.n[0] < budget:
-            self.visit()
+            if not self.visit():
+                break
         rk = self.kids[0][: self.r[0]]
         if PICK > 0:
             # the best value among children with >= PICK visits
