@@ -536,6 +536,69 @@ impl Tier1 {
         }
     }
 
+    /// Undo every [`Self::restrict_root`]: the whole turn's children again
+    /// (dropped turns with their statistics, not their searches).
+    pub fn unrestrict_all(&mut self) {
+        while !self.stash.is_empty() {
+            self.unrestrict();
+        }
+    }
+
+    /// Node `x`'s subtree as a search of its own, `x` the root: self-play
+    /// keeps the played turn's search for the next turn, so no visit is
+    /// thrown away (2026-10-25, user). Node ids are renumbered breadth
+    /// first; statistics, logs and lattices move as they are, and the visit
+    /// clock goes on. Call with no visit in flight.
+    pub fn reroot(&mut self, x: u32) {
+        let mut old: Vec<Option<T1Node>> = std::mem::take(&mut self.nodes)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let mut map = vec![NONE; old.len()];
+        let mut order = vec![x];
+        map[x as usize] = 0;
+        let mut i = 0;
+        while i < order.len() {
+            let y = order[i] as usize;
+            for &c in &old[y].as_ref().expect("a tree").children {
+                map[c as usize] = order.len() as u32;
+                order.push(c);
+            }
+            i += 1;
+        }
+        let mut nodes = Vec::with_capacity(order.len());
+        for &y in &order {
+            let mut nd = old[y as usize].take().expect("a tree");
+            nd.parent = if y == x {
+                NONE
+            } else {
+                map[nd.parent as usize]
+            };
+            for c in nd.children.iter_mut() {
+                *c = map[*c as usize];
+            }
+            nodes.push(nd);
+        }
+        let r = &mut nodes[0];
+        r.sink = NONE;
+        r.prefix = [NONE; 2];
+        r.option = false;
+        r.pending = 0;
+        r.widening = 0;
+        self.nodes = nodes;
+        self.root_pending = false;
+        self.root_at = 0;
+        self.root_dead = false;
+        self.focus = NONE;
+        self.focus_dead = false;
+        self.floor_skip.clear();
+        self.floor_last = (NONE, 0);
+        self.stash.clear();
+        self.root_inflight = 0;
+        self.recent.clear();
+        self.refresh_root_pm();
+    }
+
     /// Undo the last [`Self::restrict_root`].
     pub fn unrestrict(&mut self) {
         let (at, children, n, w) = self.stash.pop().expect("a restriction to undo");

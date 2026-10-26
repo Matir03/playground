@@ -158,6 +158,19 @@ pub struct GenConfig {
     /// in kid-only records (node value -1), unless the parent is an expanded
     /// node harvested in the same pass (its own record has the kid target).
     pub harvest_implicit: bool,
+    /// Self-play keeps the played turn's tier-1 search for the next turn
+    /// (`Tier1::reroot`; its visits count toward the next budget) instead of
+    /// a fresh tree with only the lattice kept.
+    pub keep_tree: bool,
+    /// Stepwise large trees as the only data (2026-10-25, user: visits
+    /// should not be wasted): every tier-1 node is a tier-1 record once,
+    /// with its final statistics -- when it leaves the search (turns dropped
+    /// at a base move, with their subtrees, at least `t1_min_visits` deep),
+    /// or, for the turn's root, at the end of its turn with every child back
+    /// (not from the first step's search, as plain stepwise records it).
+    /// Energy groups likewise: the root's at the end of its turn, and
+    /// leaving nodes with at least `energy_min_visits` (> 0).
+    pub harvest_t1: bool,
     /// Stepwise self-play with step searches (0 = off): before the base
     /// moves, every live kid of it gets at least this many tier-1 visits
     /// below it (the root focused on the kid, [`Tier1::focus`]), and the base
@@ -375,6 +388,8 @@ pub struct GenCounters {
     pub kid_records: AtomicU64,
     /// [`GenConfig::harvest_min`] records written.
     pub harvested: AtomicU64,
+    /// [`GenConfig::harvest_t1`]: tier-1 records of nodes leaving the search.
+    pub t1_harvested: AtomicU64,
     /// `harvest_implicit`: kid-only records of implicit parents, kid targets
     /// in them, and the time spent reaching and preparing those parents.
     pub harvested_implicit: AtomicU64,
@@ -1489,43 +1504,16 @@ impl Worker<'_> {
             {
                 continue;
             }
-            let (mut act, mut sc) = (Vec::with_capacity(MAX_ACTIVE), [0f32; N_SCALARS]);
-            crate::lview::node_features(&nd.state, &mut act, &mut sc);
-            encode_energy(
-                0,
-                [nd.n as f32, nd.q() as f32, f32::NAN, 1.0],
-                &act,
-                &sc,
-                &mut self.t1e.buf,
-            );
-            let pri = t1.priors(i as u32);
-            let lat = t1.lattice(i as u32);
-            for (k, &c) in nd.children.iter().enumerate() {
-                let ch = &t1.nodes[c as usize];
-                crate::lview::decl_features(&nd.state, &ch.state.done, &mut act, &mut sc);
-                let sv = lat.nodes[ch.sink as usize].value.unwrap_or(f32::NAN);
-                encode_energy(
-                    1,
-                    [ch.n as f32, (1.0 - ch.q()) as f32, sv, pri[k] as f32],
-                    &act,
-                    &sc,
-                    &mut self.t1e.buf,
-                );
-            }
-            // Whole groups per chunk: flush only between groups.
-            self.t1e.n += 1 + nd.children.len();
-            if self.t1e.n >= self.t1e.per_chunk {
-                self.t1e.flush()?;
-            }
-            self.c.energy_groups.fetch_add(1, Relaxed);
+            self.energy_group(t1, i as u32)?;
         }
         self.c.t1_records.fetch_add(1, Relaxed);
         if self.cfg.t2_backfill > 0 {
             self.backfill_t2(t1)?;
         }
         // Interior turns searched deeply enough are value targets too: each
-        // turn's tree is fresh, so they repeat nothing.
-        if self.cfg.t1_min_visits > 0 {
+        // turn's tree is fresh, so they repeat nothing. (With `harvest_t1`
+        // they are recorded when they leave the search.)
+        if self.cfg.t1_min_visits > 0 && !self.cfg.harvest_t1 {
             for (i, node) in t1.nodes.iter().enumerate().skip(1) {
                 if node.n < self.cfg.t1_min_visits
                     || node.terminal.is_some()
@@ -1785,14 +1773,86 @@ impl Worker<'_> {
     /// with fewer visits than [`GenConfig::harvest_min`] hold no node that
     /// qualifies, nor do their descendants).
     fn harvest_subtree(&mut self, t1: &mut Tier1, x: u32) -> Result<()> {
+        let t1min = if self.cfg.harvest_t1 {
+            self.cfg.t1_min_visits.max(1)
+        } else {
+            u32::MAX
+        };
         let mut stack = vec![x];
         while let Some(y) = stack.pop() {
             let nd = &t1.nodes[y as usize];
-            if nd.n < self.cfg.harvest_min || nd.terminal.is_some() {
+            if (nd.n < self.cfg.harvest_min && nd.n < t1min) || nd.terminal.is_some() {
                 continue;
             }
             stack.extend(nd.children.iter().copied());
-            self.harvest_lattice(t1, y, 2, |_: &Key| true)?;
+            if nd.n >= t1min && !nd.state.is_terminal() {
+                self.t1_node_record(t1, y)?;
+            }
+            if t1.nodes[y as usize].n >= self.cfg.harvest_min {
+                self.harvest_lattice(t1, y, 2, |_: &Key| true)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Tier-1 node `i`'s energy group: its children (complete turns), their
+    /// visits and values.
+    fn energy_group(&mut self, t1: &Tier1, i: u32) -> Result<()> {
+        let nd = &t1.nodes[i as usize];
+        let (mut act, mut sc) = (Vec::with_capacity(MAX_ACTIVE), [0f32; N_SCALARS]);
+        crate::lview::node_features(&nd.state, &mut act, &mut sc);
+        encode_energy(
+            0,
+            [nd.n as f32, nd.q() as f32, f32::NAN, 1.0],
+            &act,
+            &sc,
+            &mut self.t1e.buf,
+        );
+        let pri = t1.priors(i);
+        let lat = t1.lattice(i);
+        for (k, &c) in nd.children.iter().enumerate() {
+            let ch = &t1.nodes[c as usize];
+            crate::lview::decl_features(&nd.state, &ch.state.done, &mut act, &mut sc);
+            let sv = lat.nodes[ch.sink as usize].value.unwrap_or(f32::NAN);
+            encode_energy(
+                1,
+                [ch.n as f32, (1.0 - ch.q()) as f32, sv, pri[k] as f32],
+                &act,
+                &sc,
+                &mut self.t1e.buf,
+            );
+        }
+        // Whole groups per chunk: flush only between groups.
+        self.t1e.n += 1 + nd.children.len();
+        if self.t1e.n >= self.t1e.per_chunk {
+            self.t1e.flush()?;
+        }
+        self.c.energy_groups.fetch_add(1, Relaxed);
+        Ok(())
+    }
+
+    /// [`GenConfig::harvest_t1`]: tier-1 node `i`'s value record (as an
+    /// interior turn's in [`Self::record_turn`]) and, with at least
+    /// `energy_min_visits` (> 0), its energy group.
+    fn t1_node_record(&mut self, t1: &Tier1, i: u32) -> Result<()> {
+        let node = &t1.nodes[i as usize];
+        let v = match self.cfg.t1_turn_min {
+            0 => node.q(),
+            m => t1.max_value_min(i, m).unwrap_or_else(|| node.q()),
+        };
+        let mut rec = Vec::new();
+        if self.cfg.lview {
+            encode_turn_lv(&node.state, v as f32, node.n, &mut rec);
+        } else {
+            crate::stepsp::encode_record(&node.state.view(), v as f32, 0.0, node.n, &mut rec);
+        }
+        self.t1w.buf.extend_from_slice(&rec);
+        self.t1w.added()?;
+        self.c.t1_records.fetch_add(1, Relaxed);
+        self.c.t1_harvested.fetch_add(1, Relaxed);
+        let em = self.cfg.energy_min_visits;
+        if self.cfg.lview && em > 0 && node.n >= em && node.children.len() >= 2 {
+            self.energy_group(t1, i)?;
         }
         Ok(())
     }
@@ -2039,8 +2099,11 @@ impl Worker<'_> {
         recorded: &mut u32,
     ) -> Result<Option<Next>> {
         if *step == 0 && t1.root_at == 0 && *recorded == NONE {
-            // The whole turn's search: the records a plain search writes.
-            self.record_turn(t1)?;
+            // The whole turn's search: the records a plain search writes
+            // (with `harvest_t1`, at the end of the turn instead).
+            if !self.cfg.harvest_t1 {
+                self.record_turn(t1)?;
+            }
             *recorded = NONE - 1;
         }
         loop {
@@ -2066,6 +2129,12 @@ impl Worker<'_> {
                     .copied()
                     .find(|&c| t1.nodes[c as usize].sink == at);
                 if let Some(c) = found {
+                    if self.cfg.harvest_t1 {
+                        // The root's records with every child back, as the
+                        // whole turn's search finally stands.
+                        t1.unrestrict_all();
+                        self.record_turn(t1)?;
+                    }
                     return self.play_turn(t1, c).map(Some);
                 }
                 // Not a turn of the search yet: one more visit finds it.
@@ -2324,6 +2393,26 @@ impl Worker<'_> {
 
     /// Play the turn of root child `pick`: the next search, or a new game.
     fn play_turn(&mut self, t1: &mut Tier1, pick: u32) -> Result<Next> {
+        let ended = {
+            let child = &t1.nodes[pick as usize];
+            child.terminal.is_some() || child.state.is_terminal()
+        };
+        if self.cfg.keep_tree && !ended {
+            // The played turn's search goes on as the next turn's.
+            let s = t1.nodes[pick as usize].state.clone();
+            let mut t = std::mem::replace(t1, Tier1::new(s, self.cfg.t1.clone()));
+            t.reroot(pick);
+            let started = t.nodes[0].n.saturating_sub(1);
+            return Ok(Next::Replace(vec![Task::Search {
+                t1: t,
+                started,
+                vis: Vec::new(),
+                step: 0,
+                recorded: NONE,
+                cur: 0,
+                trail: Vec::new(),
+            }]));
+        }
         if self.cfg.harvest_min > 0 {
             // Everything below the played turn leaves with this search; the
             // played turn's own lattice goes on to the next one.
@@ -3054,7 +3143,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                 let ev = c.eval_ns.load(Relaxed) as f64;
                 let cpu = c.cpu_ns.load(Relaxed) as f64;
                 eprintln!(
-                    "  {el:.0}s: games {} ({} pooled) turns {} (+{} opening, {} steps ({} off top), {} anchors), t1 {} ({} views, {} t2 back-filled, {} harvested ({} implicit, {} kid targets, {:.0}s), {} kid records, {} floor visits, {} kids stuck) t2 {} ({:.0}/s), expansions {:.0}/s ({:.1} kids), values {:.0}/s, eval share {:.0}%, rounds {}",
+                    "  {el:.0}s: games {} ({} pooled) turns {} (+{} opening, {} steps ({} off top), {} anchors), t1 {} ({} views, {} t1-harvested, {} t2 back-filled, {} harvested ({} implicit, {} kid targets, {:.0}s), {} kid records, {} floor visits, {} kids stuck) t2 {} ({:.0}/s), expansions {:.0}/s ({:.1} kids), values {:.0}/s, eval share {:.0}%, rounds {}",
                     c.games.load(Relaxed),
                     c.pooled.load(Relaxed),
                     c.turns.load(Relaxed),
@@ -3064,6 +3153,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                     c.anchors.load(Relaxed),
                     c.t1_records.load(Relaxed),
                     c.view_records.load(Relaxed),
+                    c.t1_harvested.load(Relaxed),
                     c.t2_backfilled.load(Relaxed),
                     c.harvested.load(Relaxed),
                     c.harvested_implicit.load(Relaxed),
