@@ -8,7 +8,7 @@
 # 268 steps (2x the control's 134: each round is ~2 control generations of compute), BCE value losses as the control.
 # Final: K4 vs c8, K8 vs c16 (equal compute), K8 vs N8, K8 vs b8 (mixed big chain), K8 vs gen1365.
 cd /home/matir/playground
-while pgrep -x shrink_xy.sh > /dev/null || pgrep -x qbench.sh > /dev/null || pgrep -x round2.sh > /dev/null || pgrep -x eqtime.sh > /dev/null || pgrep -x combo.sh > /dev/null || pgrep -x bsfront.sh > /dev/null || pgrep -x bsfront2.sh > /dev/null || pgrep -x bsfix.sh > /dev/null || pgrep -x bs2.sh > /dev/null || pgrep -x bsval.sh > /dev/null; do sleep 30; done
+while pgrep -x shrink_xy.sh > /dev/null || pgrep -x qbench.sh > /dev/null || pgrep -x round2.sh > /dev/null || pgrep -x eqtime.sh > /dev/null || pgrep -x combo.sh > /dev/null || pgrep -x bsfront.sh > /dev/null || pgrep -x bsfront2.sh > /dev/null || pgrep -x bsfix.sh > /dev/null || pgrep -x bs2.sh > /dev/null || pgrep -x bsval.sh > /dev/null || pgrep -x pick.sh > /dev/null; do sleep 30; done
 WATCH=xchain.sh setsid nohup scripts/minions/lattice537/chainexp/keepdisplay.sh < /dev/null > /dev/null 2>&1 &
 source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; S=scripts/minions/lattice537; O=$D/xchain; A=$D/chainexp; PY=python/.venv/bin/python

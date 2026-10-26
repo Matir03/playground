@@ -96,6 +96,7 @@ def clark_max(items, r):
 acc = collections.defaultdict(list)  # (rule, s, depth bucket, k bucket) -> drifts
 rows = collections.defaultdict(list)  # (rule, s) -> (value at s, own net value, refs at the end...)
 REFS = ["max1", "max16", "max8"]
+picks = collections.defaultdict(list)  # (rule, s) -> pick regret at the root
 for p in files:
     t = m.load(p)
     N = int(t.n_nodes)
@@ -204,6 +205,7 @@ for p in files:
                 r["_F"][key] = F
                 r[f"bsmed:{sd:g}:{mm_:g}:{rr_:g}"], r[f"bsmean:{sd:g}:{mm_:g}:{rr_:g}"] = bs_stats(F)
             out[x] = (r, nx)
+        values.last = out
         return out[j][0], len([c for c in kids[j] if born[c] <= Tm])
 
     # Evaluation nodes: the root, then the most visited non-terminal nodes at depths 1 and 2.
@@ -211,6 +213,27 @@ for p in files:
     for d in (1, 2):
         cand = [j for j in range(N) if depth[j] == d and nfin[j] >= BIG and np.isnan(term[j])]
         ev += sorted(cand, key=lambda j: -nfin[j])[:PER_DEPTH]
+    # Pick regret at the root: each rule's best root child at s (by 1 - its value) vs the child that is best at the
+    # end (shrink-to-own n0=1 at the full budget, robust for thin children); also the most visited child (PUCT's own
+    # pick). The visits were spent by the saved search: this is the value read-out for the pick, not the dynamics.
+    fin0, _ = values(0, 10**12)
+    fall = values.last
+    PREF = "shrown:1" if "shrown:1" in fin0 else "max1"
+    deep = {c: 1 - fall[c][0][PREF] for c in kids[0] if c in fall}
+    for s_ in S:
+        if s_ * 4 > nfin[0]:
+            continue
+        values(0, times[0][s_ - 1])
+        o = values.last
+        ks0 = [c for c in kids[0] if c in o and o[c][1] >= 1 and c in deep]
+        if len(ks0) < 2:
+            continue
+        bd = max(deep[c] for c in ks0)
+        for rule in RULES:
+            pk = max(ks0, key=lambda c: 1 - o[c][0][rule])
+            picks[(rule, s_)].append(deep[pk] - bd)
+        pk = max(ks0, key=lambda c: (o[c][1], 1 - o[c][0]["max1"]))
+        picks[("(most visited)", s_)].append(deep[pk] - bd)
     for j in ev:
         fin, _ = values(j, 10**12)
         for s in S:
@@ -271,3 +294,13 @@ for rule in RULES:
         if msk.sum() >= 5:
             parts.append(f"{name} {e[msk].mean():+.3f}+-{e[msk].std() / np.sqrt(msk.sum()):.3f} (n{msk.sum()})")
     print(f"   {rule:16s} " + "  ".join(parts))
+
+print("\n== pick regret at the root: deep value (shrown:1 at the end) of each rule's best child at s minus the best child's ==")
+print("rule".ljust(16) + "".join(f"s={s_}".rjust(18) for s_ in S))
+for rule in ["(most visited)"] + RULES:
+    row = rule.ljust(16)
+    for s_ in S:
+        d = np.array(picks.get((rule, s_), []))
+        row += (f"{d.mean():+.4f}+-{d.std() / max(math.sqrt(len(d)), 1):.4f}" if len(d) >= 5 else "-").rjust(18)
+    print(row)
+
