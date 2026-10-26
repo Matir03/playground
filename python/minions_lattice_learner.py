@@ -984,6 +984,8 @@ def main():
     ap.add_argument("--energy-min-group-visits", type=int, default=0, help="train and report energy only on groups whose children's visits total at least this (e.g. 800: searched roots only)")
     ap.add_argument("--energy-only", action="store_true", help="train the energy head (T2Net.ehead) alone, on the energy loss, with everything else frozen and BatchNorm statistics fixed (the other outputs stay exactly as they were); steps = --epochs passes over the energy groups")
     ap.add_argument("--energy-recal-kids", type=int, default=0, help="the same for the BatchNorm re-estimate (no gradients; 0 = one pass)")
+    ap.add_argument("--energy-recal-batch", type=int, default=0,
+                    help="energy groups per BatchNorm re-estimate pass (0 = --energy-batch); large-tree groups (~700 children) need fewer")
     ap.add_argument("--t1-min-visits", type=int, default=0, help="train tier 1 only on value targets searched at least this deep (the holdout keeps them all)")
     ap.add_argument("--t1-root-visits", type=int, default=600, help="holdout also reports tier 1 on targets at least this deep (searched roots)")
     ap.add_argument("--min-cell-support", type=int, default=1, help="prior targets only for cells where at least this many kids have visits")
@@ -1435,7 +1437,8 @@ def main():
                 if len(tr1):
                     v1net(xs1.dense(tr1[torch.randint(len(tr1), (args.t1_batch,), device=dev)]))
                 if es is not None and len(tre):
-                    energy_loss(trunk, t2, es, tre[torch.randint(len(tre), (args.energy_batch,), device=dev)], max_kids=args.energy_recal_kids or None)
+                    energy_loss(trunk, t2, es, tre[torch.randint(len(tre), (args.energy_recal_batch or args.energy_batch,), device=dev)],
+                                max_kids=args.energy_recal_kids or None)
         for m in bns:
             m.momentum = 0.1
         print(f"BatchNorm statistics re-estimated over {args.bn_recal} batches")

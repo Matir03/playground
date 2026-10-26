@@ -15,7 +15,7 @@ D=data/models/minions/lattice537; S=scripts/minions/lattice537; O=$D/xchain; A=$
 BIN=$O/minions-engine
 R=$O/results.txt; mkdir -p $O/nets $O/data
 log() { echo "$(date +%H:%M) $*" >> $R; }
-LEARN="--lview --t1-node --energy-weight 0.2 --energy-min-group-visits 800 --cdf --cdf2 --t1-arch pos:96x8 --arch 96x6 --lr 3e-4 --value-loss bce --t2-sub t2,t2h"
+LEARN="--lview --t1-node --energy-weight 0.2 --energy-min-group-visits 800 --cdf --cdf2 --t1-arch pos:96x8 --arch 96x6 --lr 3e-4 --value-loss bce --t2-sub t2,t2h --energy-recal-batch 8"
 biggen() {  # biggen <out> <net> <seed>
   [ -f $1/DONE ] && return
   rm -rf "${1:?}"; cp $D/openings.bin $1.pool.bin
