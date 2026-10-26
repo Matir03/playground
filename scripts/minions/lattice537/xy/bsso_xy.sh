@@ -1,15 +1,15 @@
 #!/bin/bash
-# x-vs-y of bsso (refutation-balance child selection, PW widening, max values; 0.457 vs qprp2) vs qprp2 (2026-10-26,
-# user): shadow match (both search every position), 120 random disputed positions with both picks' post positions
+# x-vs-y of refutation-balance selection vs qprp2 (2026-10-26, user). Re-pointed from bsso (greedy in practice + thin
+# value pick, 0.457) to bsn (per-visit N(q, ts_a/n + ts_b) balance, PW widening, most-visited pick; 0.453): shadow match (both search every position), 120 random disputed positions with both picks' post positions
 # searched to 4000 (qprp2), then the 20 largest pick-quality gaps to 16k with posts and roots trees saved.
 cd /home/matir/playground
 while pgrep -x xchain.sh > /dev/null || pgrep -x bsn.sh > /dev/null || pgrep -x xdiag.sh > /dev/null; do sleep 30; done
 WATCH=bsso_xy.sh setsid nohup scripts/minions/lattice537/chainexp/keepdisplay.sh < /dev/null > /dev/null 2>&1 &
 source scripts/ort-env.sh > /dev/null 2>&1
 export LATTICE_CUDA_GRAPH=1
-D=data/models/minions/lattice537; S=scripts/minions/lattice537; O=$D/xy/bsso; BIN=$O/minions-engine; G=$D/nets/gen1365
+D=data/models/minions/lattice537; S=scripts/minions/lattice537; O=$D/xy/bsn; BIN=$O/minions-engine; G=$D/nets/gen1365
 BASE="pw=16/0.5:quickp:t1x=bp=inf+rp=0.5+rl=2:vprior=100:$G"
-BSSO="pw=16/0.5:quickp:t1x=bp=inf+rp=0.5+rl=2+bs=0.15+tsso=1:vprior=100:$G"
+BSSO="pw=16/0.5:quickp:t1x=bp=inf+rp=0.5+rl=2+bsn=1+tsso=1+bspk=100000:vprior=100:$G"
 if [ ! -f $O/match.done ]; then
   python3 $S/chunked_match.py $BIN steps-match --a $BSSO --b $BASE --pairs 32 --n1 800 --threads 32 --seed 4901 \
     --opening-turns 2 --even-bid --shadow --game-log $O/match.jsonl > $O/match.log 2>&1 && touch $O/match.done
@@ -44,6 +44,6 @@ for w in posts roots; do
     --out $O/r3_$w.jsonl --refs $O/r3_$w.refs.bin --save-trees $O/r3_trees_$w --save-lattice-depth 99 > $O/r3_$w.log 2>&1 && touch $O/r3_$w.done
   echo "$(date +%H:%M) r3 $w 16k: exit $?" >> $O/status
 done
-python3 $S/xy/analyze.py $O bsso qprp2 r2_ > $O/r2_analysis.txt 2>&1
-python3 $S/xy/analyze.py $O bsso qprp2 r3_ > $O/r3_analysis.txt 2>&1
+python3 $S/xy/analyze.py $O bsn qprp2 r2_ > $O/r2_analysis.txt 2>&1
+python3 $S/xy/analyze.py $O bsn qprp2 r3_ > $O/r3_analysis.txt 2>&1
 echo "$(date +%H:%M) bsso_xy done" >> $O/status
