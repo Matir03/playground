@@ -1,9 +1,10 @@
 #!/bin/bash
 # Shrinkage max backup in the chain (2026-10-25, user: does it help over generations?). From gen1365, s1..s8 with the
 # control chain's exact recipe (chainexp/overnight.sh: GEN_FLAGS, T2_RECORDS, LEARN, 134 steps on the last 8 gens,
-# BCE value losses as the control used) except self-play tier 1 backs up with the consistent shrinkage (2026-10-25,
-# user: the true-max + ln k version that is asymptotically correct, whatever the short play tests say): children
-# shrink toward the established max (>= 4 visits) with n0 = 1 + 0.5 ln(1 + k).
+# BCE value losses as the control used) except the tier-1 TARGETS use the consistent shrinkage (2026-10-25, user: the
+# true-max + ln k version; children shrink toward the established max (>= 4 visits) with n0 = 1 + 0.5 ln(1 + k)),
+# recomputed from the tree at record time (--target-shrink 1:0.5:4) while the search keeps plain max: inside the
+# search shrinkage lost every play test (0.44-0.46) because it hides late-found refutations (xy/refute.sh).
 # Compared with the existing control chain c1..c8 (chainexp/nets).
 cd /home/matir/playground
 while pgrep -fx "/bin/bash scripts/minions/lattice537/shrink/run.sh" > /dev/null || pgrep -x run2.sh > /dev/null || pgrep -x xsmoke.sh > /dev/null || pgrep -x xchain.sh > /dev/null || pgrep -x shrink_xy.sh > /dev/null || ! grep -q " run2 done$" data/models/minions/lattice537/shrink/results.txt 2>/dev/null; do sleep 30; done
@@ -12,9 +13,10 @@ source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; S=scripts/minions/lattice537; O=$D/shrink; A=$D/chainexp; PY=python/.venv/bin/python
 R=$O/chain.txt; mkdir -p $O/nets $O/data
 log() { echo "$(date +%H:%M) $*" >> $R; }
-BIN=$O/minions-engine2
-SHR="--shrink-n0 1 --shrink-kappa 0.5 --shrink-est-min 4"
-log "variant: $SHR (play vs max: $(grep -o 'shmax_vs_max: A score [0-9.]*' $O/results.txt | awk '{print $4}'))"
+BIN=$O/minions-engine3
+SHR="--target-shrink 1:0.5:4"
+rm -rf $O/data/s1 $O/data/s1.log
+log "variant: $SHR (targets only; search plain max)"
 GEN_FLAGS="--workers 16 --games 16 --inflight 8 --ramp-secs 60 --random-handicap --lattice-sessions 2 --pw-c 16 --pw-alpha 0.5 --game-log --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --t2-backfill 48 $SHR"
 T2_RECORDS="--target-t1 9000 --rooted-frac 1.0 --rooted-per-t1 2 --rooted-secs 0 --rooted-n 512 --rooted-budget 16000"
 LEARN="--lview --t1-node --energy-weight 0.2 --energy-min-group-visits 800 --cdf --t1-arch pos:96x8 --arch 96x6 --lr 3e-4 --value-loss bce"
@@ -53,6 +55,4 @@ P=pw=16/0.5:t1x=bp=inf:vprior=100:
 m s8_vs_c8 $P$O/nets/s8 $P$A/nets/c8 4021 64
 m s4_vs_c4 $P$O/nets/s4 $P$A/nets/c4 4022 32
 m s8_vs_1365 $P$O/nets/s8 $P$D/nets/gen1365 4023 32
-T=shr=1,shrk=0.5,shrm=4
-m s8own_vs_c8 pw=16/0.5:t1x=bp=inf,$T:vprior=100:$O/nets/s8 $P$A/nets/c8 4024 32
 log done

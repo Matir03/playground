@@ -665,6 +665,52 @@ impl Tier1 {
         v.is_finite().then_some(v)
     }
 
+    /// Node `x`'s value under the consistent shrinkage, recomputed bottom-up
+    /// over its subtree from the visit statistics (the search itself may use
+    /// plain max): a child enters the max as (n_c (1 - v_c) + n0 e) / (n_c +
+    /// n0) with n0 = `n0` + `kappa` ln(1 + k) and e the established max (the
+    /// best child with at least `est_min` visits, else the node's own net
+    /// value). For training targets only (2026-10-25: in the search it hides
+    /// late-found refutations; xy/refute.sh).
+    pub fn shrink_value(&self, x: u32, n0: f64, kappa: f64, est_min: u32) -> f64 {
+        // Post-order over the subtree; children have larger ids than parents
+        // but subtrees interleave, so collect the subtree first.
+        let mut order = vec![x];
+        let mut i = 0;
+        while i < order.len() {
+            order.extend(self.nodes[order[i] as usize].children.iter().copied());
+            i += 1;
+        }
+        let mut v = std::collections::HashMap::with_capacity(order.len());
+        for &y in order.iter().rev() {
+            let nd = &self.nodes[y as usize];
+            let own = nd.log.first().map_or(nd.q(), |e| f64::from(e.1));
+            let val = if let Some(t) = nd.terminal {
+                f64::from(t)
+            } else if nd.children.is_empty() {
+                own
+            } else {
+                let kv: Vec<(f64, f64)> = nd
+                    .children
+                    .iter()
+                    .map(|&c| (f64::from(self.nodes[c as usize].n), 1.0 - v[&c]))
+                    .collect();
+                let est = kv
+                    .iter()
+                    .filter(|&&(n, _)| n >= f64::from(est_min))
+                    .map(|&(_, x)| x)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let e = if est.is_finite() { est } else { own };
+                let n0x = n0 + kappa * (1.0 + kv.len() as f64).ln();
+                kv.iter()
+                    .map(|&(n, x)| (n * x + n0x * e) / (n + n0x))
+                    .fold(f64::NEG_INFINITY, f64::max)
+            };
+            v.insert(y, val);
+        }
+        v[&x]
+    }
+
     pub fn root_value(&self) -> f64 {
         self.nodes[0].q()
     }
@@ -1995,6 +2041,42 @@ mod tests {
                 );
             }
             assert!(inner > 10, "{inner} inner nodes");
+        }
+    }
+
+    /// `shrink_value` with n0 = 0 is the plain max over all children,
+    /// recursively; with a large n0 it approaches the established max.
+    #[test]
+    fn tier1_shrink_value() {
+        let s = StepState::begin(&MinionsState::with_bid(0), 7);
+        let p = T1Params {
+            backup_p: f64::INFINITY,
+            ..T1Params::default()
+        };
+        let mut t = Tier1::new(s, p);
+        t.run_inflight(&HashLatticeEval, 300, 8).unwrap();
+        fn max1(t: &Tier1, x: u32) -> f64 {
+            let nd = &t.nodes[x as usize];
+            if let Some(v) = nd.terminal {
+                return f64::from(v);
+            }
+            if nd.children.is_empty() {
+                return f64::from(nd.log[0].1);
+            }
+            nd.children
+                .iter()
+                .map(|&c| 1.0 - max1(t, c))
+                .fold(f64::NEG_INFINITY, f64::max)
+        }
+        for x in 0..t.nodes.len() as u32 {
+            let a = t.shrink_value(x, 0.0, 0.0, u32::MAX);
+            assert!(
+                (a - max1(&t, x)).abs() < 1e-9,
+                "node {x}: {a} vs {}",
+                max1(&t, x)
+            );
+            let b = t.shrink_value(x, 1.0, 0.5, 4);
+            assert!((0.0..=1.0).contains(&b), "node {x}: {b}");
         }
     }
 

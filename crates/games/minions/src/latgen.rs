@@ -171,6 +171,10 @@ pub struct GenConfig {
     /// Energy groups likewise: the root's at the end of its turn, and
     /// leaving nodes with at least `energy_min_visits` (> 0).
     pub harvest_t1: bool,
+    /// Tier-1 record targets under the consistent shrinkage (n0, kappa,
+    /// est_min; `Tier1::shrink_value`) while the search keeps its own backup.
+    /// Overrides `t1_turn_min` for those records.
+    pub target_shrink: Option<(f64, f64, u32)>,
     /// Stepwise self-play with step searches (0 = off): before the base
     /// moves, every live kid of it gets at least this many tier-1 visits
     /// below it (the root focused on the kid, [`Tier1::focus`]), and the base
@@ -1477,9 +1481,10 @@ impl Worker<'_> {
         let root = &t1.nodes[0];
         self.c.turns.fetch_add(1, Relaxed);
         let mut rec = Vec::new();
-        let rv = match self.cfg.t1_turn_min {
-            0 => t1.root_value(),
-            m => t1.max_value_min(0, m).unwrap_or_else(|| t1.root_value()),
+        let rv = match (self.cfg.target_shrink, self.cfg.t1_turn_min) {
+            (Some((a, b, m)), _) => t1.shrink_value(0, a, b, m),
+            (None, 0) => t1.root_value(),
+            (None, m) => t1.max_value_min(0, m).unwrap_or_else(|| t1.root_value()),
         };
         if self.cfg.lview {
             encode_turn_lv(&root.state, rv as f32, root.n, &mut rec);
@@ -1523,9 +1528,10 @@ impl Worker<'_> {
                 {
                     continue;
                 }
-                let v = match self.cfg.t1_turn_min {
-                    0 => node.q(),
-                    m => t1.max_value_min(i as u32, m).unwrap_or_else(|| node.q()),
+                let v = match (self.cfg.target_shrink, self.cfg.t1_turn_min) {
+                    (Some((a, b, m)), _) => t1.shrink_value(i as u32, a, b, m),
+                    (None, 0) => node.q(),
+                    (None, m) => t1.max_value_min(i as u32, m).unwrap_or_else(|| node.q()),
                 };
                 rec.clear();
                 if self.cfg.lview {
@@ -1838,9 +1844,10 @@ impl Worker<'_> {
     /// `energy_min_visits` (> 0), its energy group.
     fn t1_node_record(&mut self, t1: &Tier1, i: u32) -> Result<()> {
         let node = &t1.nodes[i as usize];
-        let v = match self.cfg.t1_turn_min {
-            0 => node.q(),
-            m => t1.max_value_min(i, m).unwrap_or_else(|| node.q()),
+        let v = match (self.cfg.target_shrink, self.cfg.t1_turn_min) {
+            (Some((a, b, m)), _) => t1.shrink_value(i, a, b, m),
+            (None, 0) => node.q(),
+            (None, m) => t1.max_value_min(i, m).unwrap_or_else(|| node.q()),
         };
         let mut rec = Vec::new();
         if self.cfg.lview {

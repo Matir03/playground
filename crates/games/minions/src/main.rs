@@ -1171,6 +1171,9 @@ enum Cmd {
         /// Stepwise: every tier-1 node is a tier-1 record once, with its final statistics, when it leaves the search (`GenConfig::harvest_t1`).
         #[arg(long)]
         harvest_t1: bool,
+        /// Tier-1 record targets under the consistent shrinkage, n0:kappa:est_min (`GenConfig::target_shrink`; the search keeps its backup).
+        #[arg(long, default_value = "")]
+        target_shrink: String,
         /// Tier-1 record targets: max over children with at least this many visits (`GenConfig::t1_turn_min`; 0 = the search's value).
         #[arg(long, default_value_t = 0)]
         t1_turn_min: u32,
@@ -2425,7 +2428,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::LatticeGen {
             out, onnx, ep, batcher, workers, games, n1, inflight, n2, c1, c2, pw_c, pw_alpha, backup_p, backup_p_deep, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries,
             temp1, anchor, game_log, game_log_t2_every, from_start, random_handicap, handicap_std, handicap, ramp_secs, stepwise, step_search, step_n1, step_temp, step_dir_alpha, step_dir_frac, step_uniform_frac, dir1_alpha, dir1_frac, temp2, dir2_alpha, dir2_frac, from_end_mean, from_end_median, start_turn_mean, start_turn_max, even_open_tau, even_open_tol, secs,
-            target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, harvest_kid_turns, harvest_implicit, keep_tree, harvest_t1, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, quick, quick_stages, quick_visited_plain, reuse_p, reuse_level, pipeline, openings, open_workers, pool, refill_to,
+            target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, harvest_kid_turns, harvest_implicit, keep_tree, harvest_t1, target_shrink, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, quick, quick_stages, quick_visited_plain, reuse_p, reuse_level, pipeline, openings, open_workers, pool, refill_to,
         } => {
             minions_engine::steps::LAZY_WITNESS.store(!no_lazy_witness, std::sync::atomic::Ordering::Relaxed);
             if cuda_graph {
@@ -2492,6 +2495,13 @@ async fn main() -> anyhow::Result<()> {
                 harvest_implicit,
                 keep_tree,
                 harvest_t1,
+                target_shrink: if target_shrink.is_empty() {
+                    None
+                } else {
+                    let f: Vec<&str> = target_shrink.split(':').collect();
+                    anyhow::ensure!(f.len() == 3, "--target-shrink n0:kappa:est_min");
+                    Some((f[0].parse()?, f[1].parse()?, f[2].parse()?))
+                },
                 kid_floor,
                 t1_turn_min,
                 view_min_visits,
