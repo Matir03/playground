@@ -1012,6 +1012,9 @@ enum Cmd {
         /// With --quick: only at nodes of these stages (letters f, m, s; `Lattice::quick_stages`; empty = all).
         #[arg(long, default_value = "")]
         quick_stages: String,
+        /// With --quick: plain PUCT at visited nodes (`Lattice::quick_visited_plain`).
+        #[arg(long)]
+        quick_visited_plain: bool,
         #[arg(long, default_value_t = 1.0)]
         temp1: f64,
         /// Stepwise self-play: play each turn one lattice commitment at a
@@ -1461,6 +1464,12 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
         Some((st, r)) => (r, true, stage_mask(st)?),
         None => (spec, quick, 0u8),
     };
+    // `quickp:<spec>`: quick descents at fresh nodes only, plain PUCT at
+    // visited ones (`Lattice::quick_visited_plain`); combinable with quicks=.
+    let (spec, quick, quick_visited_plain) = match spec.strip_prefix("quickp:") {
+        Some(s) => (s, true, true),
+        None => (spec, quick, false),
+    };
     // `shadowq:<spec>`: plain descents count where quick ones would have
     // diverged (`Lattice::shadow_quick`; reported at the end).
     let (spec, shadow_quick) = match spec.strip_prefix("shadowq:") {
@@ -1523,7 +1532,7 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
     let mut ev = minions_engine::lattice_ort::OrtLatticeEval::load(dir, "trt", true, sessions)?;
     ev.set_t2_prior(t2temp, t2vtau);
     let eval = std::sync::Arc::new(ev);
-    let mut params = minions_engine::tier1::T1Params { energy_prior: energy, value_prior_tau: vtau, random_order, quick, quick_stages, shadow_quick, ..Default::default() };
+    let mut params = minions_engine::tier1::T1Params { energy_prior: energy, value_prior_tau: vtau, random_order, quick, quick_stages, quick_visited_plain, shadow_quick, ..Default::default() };
     if let Some((c, a)) = pw {
         params.pw_c = c;
         params.pw_alpha = a;
@@ -2410,7 +2419,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::LatticeGen {
             out, onnx, ep, batcher, workers, games, n1, inflight, n2, c1, c2, pw_c, pw_alpha, backup_p, backup_p_deep, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries,
             temp1, anchor, game_log, game_log_t2_every, from_start, random_handicap, handicap_std, handicap, ramp_secs, stepwise, step_search, step_n1, step_temp, step_dir_alpha, step_dir_frac, step_uniform_frac, dir1_alpha, dir1_frac, temp2, dir2_alpha, dir2_frac, from_end_mean, from_end_median, start_turn_mean, start_turn_max, even_open_tau, even_open_tol, secs,
-            target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, harvest_kid_turns, harvest_implicit, keep_tree, harvest_t1, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, quick, quick_stages, pipeline, openings, open_workers, pool, refill_to,
+            target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, harvest_kid_turns, harvest_implicit, keep_tree, harvest_t1, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, quick, quick_stages, quick_visited_plain, pipeline, openings, open_workers, pool, refill_to,
         } => {
             minions_engine::steps::LAZY_WITNESS.store(!no_lazy_witness, std::sync::atomic::Ordering::Relaxed);
             if cuda_graph {
@@ -2439,7 +2448,7 @@ async fn main() -> anyhow::Result<()> {
                 games,
                 n1,
                 inflight1: inflight,
-                t1: minions_engine::tier1::T1Params { c_puct: c1, pw_c, pw_alpha, backup_p, backup_p_deep, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries, c2, energy_prior, energy_temp, value_prior_tau, quick, quick_stages: stage_mask(&quick_stages)?, ..Default::default() },
+                t1: minions_engine::tier1::T1Params { c_puct: c1, pw_c, pw_alpha, backup_p, backup_p_deep, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries, c2, energy_prior, energy_temp, value_prior_tau, quick, quick_stages: stage_mask(&quick_stages)?, quick_visited_plain, ..Default::default() },
                 walk: minions_engine::lattice::WalkParams {
                     n2,
                     c2,

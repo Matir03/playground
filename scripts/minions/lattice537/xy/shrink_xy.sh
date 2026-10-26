@@ -17,7 +17,7 @@ python3 $S/xy/select.py $O/match.jsonl $O 30 >> $O/status 2>&1
 for w in roots posts; do
   [ -f $O/$w.done ] && continue
   /usr/bin/time -v $BIN lattice-pick --spec $P:vprior=100:$G --positions $O/$w.bin --first 0 --count 999 --threads 6 --inflight 32 \
-    --checkpoints 800,4000,16000 --out $O/$w.jsonl --save-trees $O/trees_$w > $O/$w.log 2>&1 && touch $O/$w.done
+    --checkpoints 800,4000,16000 --out $O/$w.jsonl --refs $O/$w.refs.bin --save-trees $O/trees_$w > $O/$w.log 2>&1 && touch $O/$w.done
   echo "$(date +%H:%M) deep $w: exit $? $(grep Elapsed $O/$w.log)" >> $O/status
 done
 echo "$(date +%H:%M) done" >> $O/status

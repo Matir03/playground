@@ -700,6 +700,11 @@ pub struct Lattice {
     /// descent took the top-prior kid anyway (t2phase.py), while the moves
     /// are the real choice.
     pub quick_stages: u8,
+    /// With `quick`: only fresh nodes (no completed descent through them)
+    /// descend quickly; a visited node selects by plain PUCT (expansion
+    /// values included) instead of by completed returns alone (2026-10-25,
+    /// user: quick only when exploring wholly new nodes).
+    pub quick_visited_plain: bool,
     /// Plain descents also record what a quick descent would have committed
     /// at each base on their way and whether they diverged from it
     /// ([`SHADOW`]). Diagnostics only: the search is unchanged.
@@ -1000,6 +1005,7 @@ impl Lattice {
             trunk: None,
             quick: false,
             quick_stages: 0,
+            quick_visited_plain: false,
             shadow_quick: false,
             incremental: std::env::var("LATTICE_INCREMENTAL").map_or(true, |v| v != "0"),
             dlog: Vec::new(),
@@ -2367,6 +2373,19 @@ impl Lattice {
                         }
                         // The node reached is the next base.
                         cur.fresh = Some(true);
+                        continue;
+                    }
+                    if self.quick_visited_plain {
+                        match self.select(n, c_puct) {
+                            None => self.kill(n)?,
+                            Some(k) => {
+                                let c = self.child(n, k)?;
+                                cur.lp += f64::from(self.nodes[n as usize].kids[k].logp);
+                                cur.path.push((n, k as u16));
+                                cur.at = c;
+                                cur.fresh = None;
+                            }
+                        }
                         continue;
                     }
                     match self.select_quick(n, c_puct) {
