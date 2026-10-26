@@ -38,10 +38,11 @@ SHMAX = [tuple(float(y) for y in x.split(":")) for x in os.environ.get("SHMAX", 
 # leaf (no children yet) is logit-normal around its own net value with sd s (logit units), a terminal a step; a node's
 # CDF for its mover is the product of its children's (independent: P(max <= t) = prod P(child value for us <= t)).
 # bsmed = the median (the threshold equally likely to be refuted up or down), bsmean = the mean.
-# With a widening term (bsmed:s:w:d): every inner node also faces w unseen proposals, each distributed as its explored
-# children's first values (logit-normal, sd s, around each net value) shifted down by d logits (later proposals are
-# worse) -- the alternatives not tried yet, which weigh most where few have been (thin support).
-BS = [tuple(float(y) for y in x.split(":")) for x in os.environ.get("BS", "0.15:0:0,0.3:0:0,0.15:4:0,0.15:16:0,0.15:4:0.5,0.15:16:0.5,0.3:4:0.5,0.3:16:0.5").split(",") if x]
+# With a widening pseudo-node (bsmed:s:m:r; user 2026-10-25): every inner node has one more child, standing for the
+# turns not proposed yet -- the best of its next m proposals, each distributed as its last r proposals' net values
+# (logit-normal, sd s, around each), so the falling quality of later proposals is in its distribution. In a search
+# it is the widening action. m = 0: no pseudo-node.
+BS = [tuple(float(y) for y in x.split(":")) for x in os.environ.get("BS", "0.15:0:8,0.3:0:8,0.15:2:8,0.15:8:8,0.15:32:8,0.3:2:8,0.3:8:8,0.15:8:32").split(",") if x]
 GRID = np.linspace(0.00625, 0.99375, 159)
 LGRID = np.log(GRID) - np.log1p(-GRID)
 RULES = ["max1", "max16", "mean"] + [f"shmax:{a:g}:{b:g}:{c:g}" for a, b, c in SHMAX]
@@ -187,18 +188,21 @@ for p in files:
                 r[key], sdd[key] = clark_max(items, rr)
             r["_sd"] = sdd
             r["_F"] = {}
-            leafc = {}
+            newest = sorted(ks, key=lambda c: born[c])
+            pseudo = {}
             for key in BS:
-                sd, w, dd = key
+                sd, mm_, rr_ = key
                 # the child's value for us is 1 - its own: P(1 - v_c <= t) = 1 - P(v_c < 1 - t), GRID symmetric
                 F = np.prod([1.0 - out[c][0]["_F"][key][::-1] for c in ks], axis=0)
-                if w > 0:
-                    if (sd, dd) not in leafc:
-                        # the explored children's first (net) values for us, shifted down by dd logits: a mixture
-                        leafc[(sd, dd)] = np.mean([bs_leaf(1 - own[c], sd, -dd) if np.isnan(term[c]) else (GRID >= 1 - term[c]).astype(float) for c in ks], axis=0)
-                    F = F * leafc[(sd, dd)] ** w
+                if mm_ > 0:
+                    pk = (sd, rr_)
+                    if pk not in pseudo:
+                        # one proposal: a mixture over the last r proposals' net values (for us)
+                        last = newest[-int(rr_):]
+                        pseudo[pk] = np.mean([bs_leaf(1 - own[c], sd) if np.isnan(term[c]) else (GRID >= 1 - term[c]).astype(float) for c in last], axis=0)
+                    F = F * pseudo[pk] ** mm_  # the pseudo-node: the best of the next m proposals
                 r["_F"][key] = F
-                r[f"bsmed:{sd:g}:{w:g}:{dd:g}"], r[f"bsmean:{sd:g}:{w:g}:{dd:g}"] = bs_stats(F)
+                r[f"bsmed:{sd:g}:{mm_:g}:{rr_:g}"], r[f"bsmean:{sd:g}:{mm_:g}:{rr_:g}"] = bs_stats(F)
             out[x] = (r, nx)
         return out[j][0], len([c for c in kids[j] if born[c] <= Tm])
 
