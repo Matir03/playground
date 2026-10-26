@@ -141,11 +141,16 @@ def read_chunk(path, magic, dtype):
         return np.frombuffer(f.read(), dtype, count=count)
 
 
+# Per record of the last load_t2 call: from a t2h/ (harvested) chunk.
+LOAD_T2_HARVESTED = np.zeros(0, bool)
+
+
 def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False):
     """Records and kids from each dir's `sub` (t2/, t2m/: rooted records
     with mean targets, t2b/: back-filled from tier 1); with `old`, only chunks with `.old` side files
     (--teacher-view) and those too."""
-    recs, kids, olds = [], [], []
+    global LOAD_T2_HARVESTED
+    recs, kids, olds, harv = [], [], [], []
     # A comma list (e.g. "t2,t2b") reads each; dirs without one skip it.
     paths = [p for d in dirs for sb in sub.split(",") for p in sorted(glob.glob(os.path.join(d, sb, "chunk_*.bin")))]
     for p in paths:
@@ -168,10 +173,12 @@ def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False):
             k["q"] = -1
         recs.append(r)
         kids.append(k)
+        harv.append(np.full(len(r), os.path.basename(os.path.dirname(p)) == "t2h"))
         if old:
             o = read_chunk(p[:-4] + ".old", b"MLTO", OLD_DTYPE)
             assert len(o) == len(r), p
             olds.append(o)
+    LOAD_T2_HARVESTED = np.concatenate(harv) if harv else np.zeros(0, bool)
     if old:
         return np.concatenate(recs), np.concatenate(kids), np.concatenate(olds)
     return np.concatenate(recs), np.concatenate(kids)
@@ -940,6 +947,7 @@ def main():
     ap.add_argument("--wd", type=float, default=1e-4)
     ap.add_argument("--holdout-every", type=int, default=20)
     ap.add_argument("--export-only", action="store_true", help="export --t1/--init (or random weights) to --out")
+    ap.add_argument("--t2h-share", type=float, default=0.0, help="each tier-2 batch takes this fraction from harvested (t2h/) records and the rest from the others (0: uniform over all records)")
     ap.add_argument("--t2h-drop-kids", action="store_true", help="ignore harvested (t2h/) kid targets (lattice-gen --harvest-kid-turns): node values only")
     ap.add_argument("--t2h-min-turns", type=int, default=0, help="harvested (t2h/) records only with at least this many turns behind their value (lattice-gen kid pad high byte)")
     ap.add_argument("--kid-rank-sub", default="", help="tier-2 records subdir (e.g. t2k, lattice-gen --kid-floor) whose kid targets train the kid values listwise (kid_rank_loss); its node values train too")
@@ -1033,6 +1041,7 @@ def main():
         recs, kids, old = load_t2(args.data, old=True)
     else:
         recs, kids = load_t2(args.data, sub=args.t2_sub, min_turns=args.t2h_min_turns, drop_t2h_kids=args.t2h_drop_kids)
+    harvested = torch.from_numpy(LOAD_T2_HARVESTED.copy()) if len(LOAD_T2_HARVESTED) == len(recs) else torch.zeros(len(recs), dtype=torch.bool)
     ds = T2Set(recs, kids, dev, args.all_visit_targets, t2.slots)
     tv1 = None
     if lv_teacher:
@@ -1072,6 +1081,18 @@ def main():
     all_idx = torch.arange(ds.n, device=dev)
     ho_mask = (all_idx % args.holdout_every) == 0
     ho, tr = all_idx[ho_mask], all_idx[~ho_mask]
+    hv = harvested.to(dev)
+    tr_h, tr_o = tr[hv[tr]], tr[~hv[tr]]
+    if args.t2h_share > 0:
+        print(f"t2h share {args.t2h_share}: {len(tr_h)} harvested / {len(tr_o)} other train records")
+
+    def t2_batch():
+        """A tier-2 batch: uniform over the train records, or with --t2h-share that fraction from harvested
+        (t2h/) records and the rest from the others, whatever their counts."""
+        if args.t2h_share > 0 and len(tr_h) and len(tr_o):
+            nh = int(round(args.batch * args.t2h_share))
+            return torch.cat([tr_h[torch.randint(len(tr_h), (nh,), device=dev)], tr_o[torch.randint(len(tr_o), (args.batch - nh,), device=dev)]])
+        return tr[torch.randint(len(tr), (args.batch,), device=dev)]
     r1, _, nf1 = load_chunks([os.path.join(d, "t1") for d in args.data])
     keep = turn_records(r1)
     print(f"t1: {len(r1)} records, {keep.sum()} turn starts kept")
@@ -1253,7 +1274,7 @@ def main():
             if step % max(steps // 10, 1) == 0 or step == steps - 1:
                 print(f"step {step}/{steps} energy {le.item():.4f} ({time.time() - t0:.0f}s)", flush=True)
             continue
-        idx = tr[torch.randint(len(tr), (args.batch,), device=dev)]
+        idx = t2_batch()
         aux2 = {}
         lp, lv, ln, _ = losses(trunk, t2, ds, idx, grad_trunk=not (args.freeze_trunk or args.t2_detach), cdf2=cdf2, aux=aux2)
         lc = None
@@ -1313,7 +1334,7 @@ def main():
         t2.train()
         with torch.no_grad():
             for _ in range(args.bn_recal):
-                idx = tr[torch.randint(len(tr), (args.batch,), device=dev)]
+                idx = t2_batch()
                 losses(trunk, t2, ds, idx)
                 if len(tr1):
                     v1net(xs1.dense(tr1[torch.randint(len(tr1), (args.t1_batch,), device=dev)]))
