@@ -4,7 +4,7 @@
 # instead of its best child's (max backup). Offline (backup_replay.py) bsmed:0.15:64:8 was less biased one ply down
 # than max and had lower RMSE vs the 16k references. 64 pairs each at 800 visits vs qprp2, gen1365: m 64, m 0.
 cd /home/matir/playground
-while pgrep -x xchain.sh > /dev/null; do sleep 30; done
+# (runs before xchain: xchain waits for bsval.sh)
 WATCH=bsval.sh setsid nohup scripts/minions/lattice537/chainexp/keepdisplay.sh < /dev/null > /dev/null 2>&1 &
 source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; S=scripts/minions/lattice537; O=$D/bsval; BIN=$O/minions-engine; G=$D/nets/gen1365
