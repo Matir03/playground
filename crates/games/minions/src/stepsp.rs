@@ -1696,6 +1696,8 @@ pub fn lattice_turn_logged(
                     "picked": c == b,
                     "found": ch.found,
                     "found_visit": ch.found_visit,
+                    // --shadow: the position the turn leads to (for deep re-searches of disputed turns).
+                    "post": MATCH_SHADOW.load(Ordering::Relaxed).then(|| crate::lattice_ui::board_hex(&ch.state.real_base())),
                 })
             })
             .collect();
