@@ -369,8 +369,10 @@ pub struct T1Stats {
     /// Widenings that reused a child's partial turn, and those that found
     /// nothing new there ([`T1Params::reuse_p`]).
     pub widen_reused: u64,
-    /// [`T1Params::frontier_p`]: widenings started at a frontier node.
+    /// [`T1Params::frontier_p`]: widenings started at a frontier node, and
+    /// better-scored kids skipped as included in a known turn.
     pub widen_frontier: u64,
+    pub frontier_skipped: u64,
     pub reuse_exhausted: u64,
     pub widenings: u64,
     pub t2_descents: u64,
@@ -1846,11 +1848,13 @@ impl Tier1 {
             }
         }
         let total = if cn > 0 { (cs / cn).max(1) } else { 30 } as f64;
-        let mut pick: Option<(f64, u32, usize)> = None;
+        // Candidates (z, node, kid): all, or with `grouped` per group key
+        // with the group's log prod (1 - P_kid).
+        let mut cands: Vec<(f64, u32, usize)> = Vec::new();
         let grouped = self.params.frontier_group;
         let (nf, nfm) = (l.n_f(), l.n_fm());
-        // grouped: per group key, (log prod (1 - P_kid), best z, its node, its kid)
-        let mut groups: std::collections::HashMap<u64, (f64, f64, u32, usize)> = Default::default();
+        let mut groups: std::collections::HashMap<u64, (f64, Vec<(f64, u32, usize)>)> =
+            Default::default();
         for (x, xn) in l.nodes.iter().enumerate() {
             if !xn.expanded || xn.kind != Kind::Inner {
                 continue;
@@ -1891,27 +1895,51 @@ impl Tier1 {
                 let z = (lv - logit(f64::from(kid.v)) - bias) / sd;
                 if grouped {
                     let p = 0.5 * libm_erfc(z / std::f64::consts::SQRT_2);
-                    let e = groups.entry(gk).or_insert((0.0, f64::INFINITY, NONE, 0));
+                    let e = groups.entry(gk).or_insert((0.0, Vec::new()));
                     e.0 += (1.0 - p).max(1e-300).ln();
-                    if z < e.1 {
-                        *e = (e.0, z, x as u32, k);
-                    }
-                } else if pick.is_none_or(|p| z < p.0) {
-                    pick = Some((z, x as u32, k));
+                    e.1.push((z, x as u32, k));
+                } else {
+                    cands.push((z, x as u32, k));
                 }
             }
         }
         if grouped {
             // The group whose pseudo-node most likely beats v*: the smallest
             // prod(1 - P_kid).
-            pick = groups
-                .values()
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-                .map(|g| (g.1, g.2, g.3));
+            if let Some(g) = groups.into_values().min_by(|a, b| a.0.total_cmp(&b.0)) {
+                cands = g.1;
+            }
         }
-        let Some((_, x, k)) = pick else {
+        // The likeliest candidates first; a kid whose commitments a turn
+        // found already includes is not unexplored (another lattice path
+        // led there: its descents mostly end on known turns), so the first
+        // one no known turn includes, among the best 64 (else the best).
+        let top = cands.len().min(64);
+        if top == 0 {
             return Ok(None);
-        };
+        }
+        if cands.len() > top {
+            cands.select_nth_unstable_by(top - 1, |a, b| a.0.total_cmp(&b.0));
+            cands.truncate(top);
+        }
+        cands.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let known: Vec<crate::lattice::Key> = nd
+            .children
+            .iter()
+            .map(|&c| self.nodes[c as usize].sink)
+            .filter(|&s| s != NONE)
+            .map(|s| l.nodes[s as usize].key)
+            .collect();
+        let fresh = cands.iter().position(|&(_, x, k)| {
+            let xn = &l.nodes[x as usize];
+            let kid = &xn.kids[k];
+            let key = xn.key.with(kid.var as usize, kid.choice);
+            !known.iter().any(|s| s.includes(&key))
+        });
+        if fresh.is_some_and(|i| i > 0) {
+            self.stats.frontier_skipped += fresh.unwrap() as u64;
+        }
+        let (_, x, k) = cands[fresh.unwrap_or(0)];
         let l = self.nodes[t as usize].lattice.as_mut().expect("lattice");
         Ok(Some(l.child(x, k)?))
     }
