@@ -15,7 +15,6 @@ R=$O/chain.txt; mkdir -p $O/nets $O/data
 log() { echo "$(date +%H:%M) $*" >> $R; }
 BIN=$O/minions-engine3
 SHR="--target-shrink 1:0.5:4"
-rm -rf $O/data/s1 $O/data/s1.log
 log "variant: $SHR (targets only; search plain max)"
 GEN_FLAGS="--workers 16 --games 16 --inflight 8 --ramp-secs 60 --random-handicap --lattice-sessions 2 --pw-c 16 --pw-alpha 0.5 --game-log --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --t2-backfill 48 $SHR"
 T2_RECORDS="--target-t1 9000 --rooted-frac 1.0 --rooted-per-t1 2 --rooted-secs 0 --rooted-n 512 --rooted-budget 16000"
