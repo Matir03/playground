@@ -694,6 +694,12 @@ pub struct Lattice {
     /// the likeliest cell over their variables ([`Lattice::quick_plan`]);
     /// where that stops, the node reached is expanded as the next base.
     pub quick: bool,
+    /// With `quick`: the stages whose nodes descend quickly (bit 0 fates,
+    /// 1 moves, 2 spawns; 0 = every stage); elsewhere plain PUCT. 2026-10-25:
+    /// 73% of root-lattice expansions were spawn-stage chains in which every
+    /// descent took the top-prior kid anyway (t2phase.py), while the moves
+    /// are the real choice.
+    pub quick_stages: u8,
     /// Plain descents also record what a quick descent would have committed
     /// at each base on their way and whether they diverged from it
     /// ([`SHADOW`]). Diagnostics only: the search is unchanged.
@@ -993,6 +999,7 @@ impl Lattice {
             sink_from_kid: false,
             trunk: None,
             quick: false,
+            quick_stages: 0,
             shadow_quick: false,
             incremental: std::env::var("LATTICE_INCREMENTAL").map_or(true, |v| v != "0"),
             dlog: Vec::new(),
@@ -2216,6 +2223,17 @@ impl Lattice {
         plan
     }
 
+    /// Whether node `n`'s stage descends quickly ([`Lattice::quick_stages`]).
+    fn quick_at(&self, n: u32) -> bool {
+        let bit = match self.nodes[n as usize].state.stage {
+            Stage::Fates => 1,
+            Stage::Moves => 2,
+            Stage::Spawns => 4,
+            Stage::Terminal => 0,
+        };
+        self.quick_stages == 0 || self.quick_stages & bit != 0
+    }
+
     /// Commit [`Lattice::quick_plan`] from expanded node `n` one variable at
     /// a time, without expanding the nodes between: each is only prepared
     /// (its options and witnesses), and the chain stops early where the
@@ -2334,7 +2352,7 @@ impl Lattice {
                     }
                     self.kill(n)?;
                 }
-                Kind::Inner if self.quick && !cur.follow => {
+                Kind::Inner if self.quick && !cur.follow && self.quick_at(n) => {
                     let fresh = match cur.fresh {
                         Some(f) => f,
                         None => {
@@ -4368,6 +4386,49 @@ pub(crate) mod tests {
         eprintln!(
             "expansions plain {exp_plain}, quick {exp_quick}; {:.2} commits per chain",
             commits as f64 / chains as f64
+        );
+    }
+
+    /// Quick descents restricted to the spawn stage: descents stay valid,
+    /// chains happen only at spawn-stage nodes, and expansions fall between
+    /// plain and quick everywhere.
+    #[test]
+    fn quick_spawns_only() {
+        let mut exp = [0u64; 3];
+        for s in positions(6, 11) {
+            for (mode, (quick, stages)) in
+                [(false, 0u8), (true, 4), (true, 0)].into_iter().enumerate()
+            {
+                let mut l = Lattice::new(s.clone()).unwrap();
+                if l.terminal.is_some() {
+                    continue;
+                }
+                l.quick = quick;
+                l.quick_stages = stages;
+                for _ in 0..60 {
+                    let (sink, v, _) = l
+                        .descend(&HashLatticeEval, Cursor::at(0, 0.0), 1.0)
+                        .unwrap();
+                    assert_eq!(l.nodes[sink as usize].kind, Kind::Sink);
+                    assert!((0.0..=1.0).contains(&v));
+                }
+                check_stats(&mut l);
+                assert!(
+                    l.nodes.iter().all(|n| n.vl == 0),
+                    "a virtual loss left behind"
+                );
+                exp[mode] += l.stats.expansions;
+            }
+        }
+        eprintln!(
+            "expansions plain {}, quick spawns {}, quick all {}",
+            exp[0], exp[1], exp[2]
+        );
+        assert!(
+            exp[1] < exp[0],
+            "quick spawns {} vs plain {}",
+            exp[1],
+            exp[0]
         );
     }
 
