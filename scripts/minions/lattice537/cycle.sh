@@ -370,6 +370,16 @@ train_gen() {
   for w in $(seq $((g - ${BIG_WINDOW:-4} + 1)) $g); do [ -f $D/data/big$w/DONE ] && big="$big $D/data/big$w"; done
   [ -n "$big" ] && bflags="--t2-sub t2,t2h --t2h-share ${BIG_SHARE:-0.25} --steps-from other"
   data="$data$big"
+  local ep=$EPOCHS
+  if [ "${EXCLUSIVE:-0}" = 1 ]; then
+    # Exclusive large-tree data: every gen dir holds harvested tier-2 records (t2h); TRAIN_STEPS fixed steps per gen
+    # (the record count grows with the harvest, so epochs would not hold the training compute fixed).
+    bflags="--t2-sub t2,t2h"
+    local n=$($PY -c "
+import sys; sys.path.insert(0,'python'); import minions_lattice_learner as L
+r,_=L.load_t2(sys.argv[1:], sub='t2,t2h'); print(len(r))" $data)
+    ep=$(python3 -c "print(${TRAIN_STEPS:-268}*512/(max($n,1)*0.95))")
+  fi
   local prev=$D/nets/gen$(base)
   # MIN_WINDOW: below that many generations of data, no training -- gen g
   # is a copy of the chain's net (marked COPY; gates and evals skip it).
@@ -383,7 +393,7 @@ train_gen() {
   echo "=== gen $g: train on$data ($(date +%T))"
   for try in 1 2; do
     $PY python/minions_lattice_learner.py --data $data --t1 $prev/net.pt --t1-arch $T1_ARCH --init $prev/t2.pt --arch $T2_ARCH \
-      --out $D/nets/gen$g.tmp --epochs $EPOCHS --lr $LR --seed $g --t1-batch ${T1_BATCH:-256} $LEARN_FLAGS $bflags > $D/nets/gen$g.train.log 2>&1 && break
+      --out $D/nets/gen$g.tmp --epochs $ep --lr $LR --seed $g --t1-batch ${T1_BATCH:-256} $LEARN_FLAGS $bflags > $D/nets/gen$g.train.log 2>&1 && break
     echo "train failed (try $try)"; tail -5 $D/nets/gen$g.train.log
     [ $try = 2 ] && return 1
     sleep 30
@@ -544,10 +554,24 @@ while [ ! -f $D/STOP ]; do
   if [ ! -f $POOL ]; then refill $spnet $f ${POOL_MIN:-4096}; fi
   for try in 1 2; do
     rm -rf $D/data/gen$gen
-    $BIN lattice-gen --out $D/data/gen$gen --onnx $(onnx_of $spnet) --secs $GEN_SECS --start-turn-mean $f \
-      --seed $((1000 + gen)) --pool $POOL --n1 ${N1:-800} --n2 ${N2:-20} ${T2_RECORDS:---rooted-frac 0.15 --rooted-secs 190} $LV --value-prior-tau $VPRIOR $GEN_FLAGS > $D/data/gen$gen.log 2>&1
-    st=$?
-    ls $D/data/gen$gen/t2/chunk_*.bin > /dev/null 2>&1 && [ $st = 0 ] && break
+    if [ "${EXCLUSIVE:-0}" = 1 ]; then
+      # Exclusive large trees (2026-10-25, user: the only data, tier 1 and tier 2, so no visit is wasted): BIG_SECS
+      # of stepwise self-play at BIG_N1 visits per base move; --keep-tree (the played turn's search goes on),
+      # --harvest-t1 (each tier-1 node one record with final statistics when it leaves the search), tier-2 harvest
+      # >= BIG_HMIN with kid targets; SEARCH_FLAGS (quickp + rp2: 0.594 vs plain at equal time).
+      $BIN lattice-gen --out $D/data/gen$gen --onnx $(onnx_of $spnet) --secs $BIG_SECS --start-turn-mean $f --seed $((1000 + gen)) \
+        --pool $POOL --n1 ${BIG_N1:-4000} --n2 ${N2:-20} --stepwise --step-search --step-n1 ${BIG_N1:-4000} --rooted-frac 0 \
+        --value-prior-tau $VPRIOR $LV --workers 8 --games 2 --inflight 16 --pw-c ${PW_C:-16} --pw-alpha ${PW_ALPHA:-0.5} --game-log --cuda-graph \
+        --backup-p inf --harvest-min ${BIG_HMIN:-400} --random-handicap --keep-tree --harvest-t1 --energy-min-visits 800 \
+        ${BIG_FLAGS---harvest-kid-turns 1 --harvest-implicit --step-uniform-frac 0.25} $SEARCH_FLAGS > $D/data/gen$gen.log 2>&1
+      st=$?
+      ls $D/data/gen$gen/t2h/chunk_*.bin > /dev/null 2>&1 && [ $st = 0 ] && break
+    else
+      $BIN lattice-gen --out $D/data/gen$gen --onnx $(onnx_of $spnet) --secs $GEN_SECS --start-turn-mean $f \
+        --seed $((1000 + gen)) --pool $POOL --n1 ${N1:-800} --n2 ${N2:-20} ${T2_RECORDS:---rooted-frac 0.15 --rooted-secs 190} $LV --value-prior-tau $VPRIOR $GEN_FLAGS $SEARCH_FLAGS > $D/data/gen$gen.log 2>&1
+      st=$?
+      ls $D/data/gen$gen/t2/chunk_*.bin > /dev/null 2>&1 && [ $st = 0 ] && break
+    fi
     echo "generation failed (status $st, try $try)"; tail -5 $D/data/gen$gen.log
     if [ $try = 2 ]; then [ -n "$lagged" ] && wait $lagpid; exit 1; fi
     sleep 60
@@ -557,7 +581,7 @@ while [ ! -f $D/STOP ]; do
   # Large trees (2026-10-25, user: switch as long as they are no worse; big chain vs control pooled 0.539 +- 0.025):
   # BIG_SECS of stepwise self-play, each base move searched to BIG_N1 tier-1 visits (inherited visits count), the
   # tier-2 nodes with >= BIG_HMIN visits below harvested (node targets, and kid targets from them: BIG_FLAGS).
-  if [ "${BIG_SECS:-0}" -gt 0 ]; then
+  if [ "${BIG_SECS:-0}" -gt 0 ] && [ "${EXCLUSIVE:-0}" != 1 ]; then
     rm -rf $D/data/big$gen; cp $D/openings.bin $D/data/big$gen.pool.bin
     $BIN lattice-gen --out $D/data/big$gen --onnx $(onnx_of $spnet) --secs $BIG_SECS --start-turn-mean $f --seed $((5000 + gen)) \
       --pool $D/data/big$gen.pool.bin --n1 ${BIG_N1:-4000} --n2 ${N2:-20} --stepwise --step-search --step-n1 ${BIG_N1:-4000} --rooted-frac 0 \

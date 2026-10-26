@@ -51,9 +51,24 @@ export T2_RECORDS="--target-t1 9000 --rooted-frac 1.0 --rooted-per-t1 2 --rooted
 # descent with full scans (production-like run, gen 660).
 export OPEN_FLAGS="--start-turn-max 30 --even-open-tau 0.02 --even-open-tol 0.1 --random-handicap --cuda-graph"
 export T1_ARCH=pos:96x8 T2_ARCH=96x6
-# 2026-10-25 (user): large-tree generations beside the cycle's own (cycle.sh BIG_*): 20 min per gen at 4000 visits per
-# base move, harvest >= 400, kid targets from node targets; 4 gens of them at 25% of each tier-2 batch.
-export BIG_SECS=${BIG_SECS:-1200} BIG_N1=${BIG_N1:-4000} BIG_HMIN=${BIG_HMIN:-400} BIG_WINDOW=${BIG_WINDOW:-4} BIG_SHARE=${BIG_SHARE:-0.25}
+# Large trees: exclusive only (2026-10-25, user: large trees are the only data source, not an addition). The additive
+# mode (cycle.sh BIG_* beside the normal generation) stays available but off.
+# 2026-10-25 (user, option 1): at the next restart -- after the exclusive large-tree chain (xchain) decides --
+# EXCLUSIVE=1 makes the large-tree generation the cycle's only data (BIG_SECS per gen, window WINDOW, TRAIN_STEPS fixed
+# steps), and self-play + gates search with quickp + rp2 (quick tier-2 descents at fresh nodes only, plain PUCT at
+# visited ones; widenings restart from a child's fates+moves prefix half the time): 0.594 +- 0.043 vs plain at equal
+# time (1840 vs 800 visits, gen1365). Both stay off until the restart; set EXCLUSIVE=1 SEARCH=qprp2 then.
+export EXCLUSIVE=${EXCLUSIVE:-0} TRAIN_STEPS=${TRAIN_STEPS:-268}
+if [ "$EXCLUSIVE" = 1 ]; then
+  export BIG_SECS=${BIG_SECS:-2400} BIG_N1=${BIG_N1:-4000} BIG_HMIN=${BIG_HMIN:-400} WINDOW=${WINDOW:-3}
+else
+  export BIG_SECS=0
+fi
+if [ "${SEARCH:-plain}" = qprp2 ]; then
+  export SEARCH_FLAGS="--quick --quick-visited-plain --reuse-p 0.5 --reuse-level 2" SEARCH_SPEC="quickp:" SEARCH_T1X=",rp=0.5,rl=2"
+else
+  export SEARCH_FLAGS="" SEARCH_SPEC="" SEARCH_T1X=""
+fi
 # 2026-10-21 (user: "add the cache"): --t2-cache-mb 2048 caches tier-2 expansions across the tier-2
 # phase's fresh lattices (exact: a hit returns the net's own outputs). ABBA on gen1226: tier 2 37.8 -> 50.0
 # nodes/s, 39% hits, peak RSS unchanged.
@@ -63,7 +78,7 @@ export BIG_SECS=${BIG_SECS:-1200} BIG_N1=${BIG_N1:-4000} BIG_HMIN=${BIG_HMIN:-40
 # targets 0.53 -> 0.59), so the node output's two targets agree. --t2-backfill 48 writes back-filled tier-2 records
 # (t2b/, ~110k a gen, 47 MB) for later tests; the learner still reads t2/ only.
 export GEN_FLAGS="--workers 16 --games 16 --inflight 8 --ramp-secs 60 --random-handicap --lattice-sessions 2 --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --t2-backfill 48"
-export PW_SPEC="pw=$PW_C/$PW_ALPHA:t1x=bp=inf:"
+export PW_SPEC="pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=inf${SEARCH_T1X}:"
 echo "=== cycle start: widening c $PW_C alpha $PW_ALPHA ($(date '+%m-%d %T'))" >> $D/cycle.log
 # Launched through the data dir's link to scripts/minions/lattice537/cycle.sh, so the process keeps the command
 # line that monitoring and pause scripts look for ("bash data/models/minions/lattice537/cycle.sh").
