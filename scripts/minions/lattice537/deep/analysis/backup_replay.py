@@ -34,10 +34,36 @@ SHRD = [tuple(float(y) for y in x.split(":")) for x in os.environ.get("SHRD", "2
 # shmax:m:b:k -- the asymptotically consistent version: thin children shrink toward the ESTABLISHED max (the max over
 # children with >= m visits, else the node's own net value) with n0 = b + k ln(1 + children).
 SHMAX = [tuple(float(y) for y in x.split(":")) for x in os.environ.get("SHMAX", "8:1:0.5,16:1:0.5,8:0:1,16:0:1,4:1:0.5").split(",") if x]
+# bsmed:s / bsmean:s -- propagated distributions (Baum & Smith; the user's 2026-10-25 refutation-balance idea): each
+# leaf (no children yet) is logit-normal around its own net value with sd s (logit units), a terminal a step; a node's
+# CDF for its mover is the product of its children's (independent: P(max <= t) = prod P(child value for us <= t)).
+# bsmed = the median (the threshold equally likely to be refuted up or down), bsmean = the mean.
+# With a widening term (bsmed:s:w:d): every inner node also faces w unseen proposals, each distributed as its explored
+# children's first values (logit-normal, sd s, around each net value) shifted down by d logits (later proposals are
+# worse) -- the alternatives not tried yet, which weigh most where few have been (thin support).
+BS = [tuple(float(y) for y in x.split(":")) for x in os.environ.get("BS", "0.15:0:0,0.3:0:0,0.15:4:0,0.15:16:0,0.15:4:0.5,0.15:16:0.5,0.3:4:0.5,0.3:16:0.5").split(",") if x]
+GRID = np.linspace(0.00625, 0.99375, 159)
+LGRID = np.log(GRID) - np.log1p(-GRID)
 RULES = ["max1", "max16", "mean"] + [f"shmax:{a:g}:{b:g}:{c:g}" for a, b, c in SHMAX]
+RULES += [f"bsmed:{a:g}:{w:g}:{d:g}" for a, w, d in BS] + [f"bsmean:{a:g}:{w:g}:{d:g}" for a, w, d in BS]
 RULES += [f"max{v}" for v in MINV] + [f"shrk:{b:g}:{k:g}" for b, k in SHRK] + [f"shrd:{a:g}:{b:g}" for a, b in SHRD] + [f"shrown:{n}" for n in SHRINK] + [f"shrmean:{n}" for n in SHRINK] + [f"clark:{a}:{r}" for a, r in CLARK]
 
 SQ2 = math.sqrt(2.0)
+
+
+def bs_leaf(v, sd, shift=0.0):
+    v = min(max(v, 1e-4), 1 - 1e-4)
+    z = (LGRID - (math.log(v) - math.log1p(-v) + shift)) / sd
+    return 0.5 * (1.0 + np.vectorize(math.erf)(z / math.sqrt(2.0)))
+
+
+def bs_stats(F):
+    """Median and mean of a CDF on GRID."""
+    k = int(np.searchsorted(F, 0.5))
+    med = GRID[min(k, len(GRID) - 1)]
+    pdf = np.diff(np.concatenate([[0.0], F, [1.0]]))
+    mean = float((pdf * np.concatenate([GRID, [1.0]])).sum())
+    return float(med), mean
 
 
 def phi(x):
@@ -106,6 +132,7 @@ for p in files:
                 v = float(term[x])
                 r = {k: v for k in RULES}
                 r["_sd"] = {k: 0.0 for k in RULES}
+                r["_F"] = {key: (GRID >= v).astype(float) for key in BS}
                 out[x] = (r, nx)
                 continue
             r["mean"] = float(vals[x][:nx].mean()) if nx else own[x]
@@ -114,6 +141,7 @@ for p in files:
                     if k != "mean":
                         r[k] = own[x]
                 r["_sd"] = {f"clark:{a}:{rr}": a / math.sqrt(max(nx, 1)) for a, rr in CLARK}
+                r["_F"] = {key: bs_leaf(own[x], key[0]) for key in BS}
                 out[x] = (r, nx)
                 continue
             r["max1"] = max(1 - out[c][0]["max1"] for c in ks)
@@ -158,6 +186,19 @@ for p in files:
                     items.append((1 - rc[key], sc))
                 r[key], sdd[key] = clark_max(items, rr)
             r["_sd"] = sdd
+            r["_F"] = {}
+            leafc = {}
+            for key in BS:
+                sd, w, dd = key
+                # the child's value for us is 1 - its own: P(1 - v_c <= t) = 1 - P(v_c < 1 - t), GRID symmetric
+                F = np.prod([1.0 - out[c][0]["_F"][key][::-1] for c in ks], axis=0)
+                if w > 0:
+                    if (sd, dd) not in leafc:
+                        # the explored children's first (net) values for us, shifted down by dd logits: a mixture
+                        leafc[(sd, dd)] = np.mean([bs_leaf(1 - own[c], sd, -dd) if np.isnan(term[c]) else (GRID >= 1 - term[c]).astype(float) for c in ks], axis=0)
+                    F = F * leafc[(sd, dd)] ** w
+                r["_F"][key] = F
+                r[f"bsmed:{sd:g}:{w:g}:{dd:g}"], r[f"bsmean:{sd:g}:{w:g}:{dd:g}"] = bs_stats(F)
             out[x] = (r, nx)
         return out[j][0], len([c for c in kids[j] if born[c] <= Tm])
 
