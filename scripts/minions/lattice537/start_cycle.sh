@@ -26,7 +26,11 @@ export GEN_SECS=0 LR=3e-4 EPOCHS=0.5 SP_CHAMP=0 MIN_WINDOW=2 T2M_ONLY=0 RESET_MI
 # 2026-10-22 00:55 (user): also learn the tier-1 target's distribution: --cdf trains a 64-output head
 # (P(target > (k + 0.5) / 64), BCE each) on the trunk image, detached -- the nets and ONNX are unchanged;
 # saved as nets/gen<g>/cdf.pt and continued gen to gen (from gen 1257's training on).
-export LEARN_FLAGS="--lview --t1-node --energy-weight 0.2 --energy-min-group-visits 800 --cdf"
+# 2026-10-25 (user): value losses MSE (learner default; MSE vs BCE 0.484 +- 0.044); the distribution heads are
+# 4-scalar sinh-arcsinh on the logit scale (learner defaults --cdf-kind/--cdf2-kind sh4: ~99% of the 64-output head's
+# gain, cdfparam/fit.py), early-stopped on held-out records within each training (--cdf-eval-every 20), for the
+# tier-1 target (cdf_sh4.pt) and per tier-2 child (--cdf2, cdf2_sh4.pt). Both start fresh (new files).
+export LEARN_FLAGS="--lview --t1-node --energy-weight 0.2 --energy-min-group-visits 800 --cdf --cdf2 --value-loss mse"
 # 2026-10-14 23:45 (user): tier-2 phase descents per node 128 -> 512 (budget 16000 expansions).
 # 2026-10-15 00:30 (user): --rooted-secs 900 -> 2400: at n 512 the phase searches ~6.7 nodes/s, and gen 969
 # dropped 7204 of 13777 nodes at 900 s. 2400 s covers ~16k nodes (long generations are fine).

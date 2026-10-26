@@ -33,6 +33,7 @@ plus net.pt / t2.pt and the tier-1 net alone as a steps value net
 """
 
 import argparse
+import copy
 import glob
 import json
 import os
@@ -662,39 +663,78 @@ CDF_BINS = 64
 
 
 class CdfHead(nn.Module):
-    """--cdf: the distribution of a turn start's tier-1 target. Output k is
-    a logit for target > (k + 0.5) / 64, each trained by BCE on that 0/1
-    event. It reads the trunk image detached, so it learns beside the nets
-    without changing them (nor the exported ONNX)."""
+    """--cdf: the distribution of a turn start's tier-1 target. kind "bins":
+    output k is a logit for target > (k + 0.5) / 64, each trained by BCE on
+    that 0/1 event. kind "sh4" (the default since 2026-10-25): 4 scalars of
+    a sinh-arcsinh distribution on the logit scale (sh4_g), trained by the
+    same 64-event BCE; it kept ~99% of the 64-output head's gain over one
+    shared CDF (cdfparam/fit.py, early-stopped). It reads the trunk image
+    detached, so it learns beside the nets without changing them (nor the
+    exported ONNX)."""
 
-    def __init__(self, c):
+    def __init__(self, c, kind="bins"):
         super().__init__()
+        self.kind = kind
         self.conv = nn.Conv2d(c, 8, 1)
         self.fc1 = nn.Linear(8 * CELLS, 128)
-        self.fc2 = nn.Linear(128, CDF_BINS)
+        self.fc2 = nn.Linear(128, CDF_BINS if kind == "bins" else 4)
+        if kind == "sh4":
+            nn.init.zeros_(self.fc2.weight)
 
     def forward(self, h):
         y = F.relu(self.conv(h.detach())).flatten(1)
         return self.fc2(F.relu(self.fc1(y)))
 
 
-class Cdf2Head(nn.Module):
-    """--cdf2: per tier-2 child (cell, slot), a logit-normal distribution of
-    its value target: mean and log-sd on the logit scale, from the tier-2
-    block features (detached, so the nets are unchanged). The tier-1 --cdf
-    analysis kept ~97% of a full CDF's gain with 2 logit-scale numbers."""
+def sh4_g(o, lt):
+    """The standard-normal argument of a sinh-arcsinh distribution on the
+    logit scale at logit thresholds lt: o[..., :4] = location, log scale,
+    skew, log tail weight; P(value <= t) = Phi(sh4_g(o, logit t))."""
+    mu, s = o[..., 0:1], torch.exp(o[..., 1:2].clamp(-4, 3))
+    eps, d = o[..., 2:3].clamp(-5, 5), torch.exp(o[..., 3:4].clamp(-2, 2))
+    return torch.sinh((d * torch.asinh((lt - mu) / s) - eps).clamp(-8, 8))
 
-    def __init__(self, ch, slots):
+
+def sh4_bce(o, y):
+    """Mean BCE of a sh4 distribution ([N, 4]) on the 64 events y > (k + 0.5) / 64."""
+    t = (torch.arange(CDF_BINS, device=y.device) + 0.5) / CDF_BINS
+    g = sh4_g(o, (torch.log(t) - torch.log1p(-t))[None, :])
+    e = (y[:, None] > t[None, :]).float()
+    return -(e * torch.special.log_ndtr(-g) + (1 - e) * torch.special.log_ndtr(g)).mean()
+
+
+def sh4_pit(o, y):
+    """P(value <= y) under each sh4 distribution (uniform when calibrated)."""
+    yc = y.clamp(1e-4, 1 - 1e-4)
+    return torch.special.ndtr(sh4_g(o, (torch.log(yc) - torch.log1p(-yc))[:, None])[:, 0])
+
+
+class Cdf2Head(nn.Module):
+    """--cdf2: per tier-2 child (cell, slot), the distribution of its value
+    target from the tier-2 block features (detached, so the nets are
+    unchanged). kind "ln": logit-normal (mean, log-sd), trained by NLL;
+    kind "sh4" (the default since 2026-10-25): sinh-arcsinh on the logit
+    scale, trained by the 64-event BCE as the tier-1 head."""
+
+    def __init__(self, ch, slots, kind="ln"):
         super().__init__()
         self.slots = slots
-        self.out = nn.Conv2d(ch, 2 * slots, 1)
+        self.kind = kind
+        k = 2 if kind == "ln" else 4
+        self.out = nn.Conv2d(ch, k * slots, 1)
         nn.init.zeros_(self.out.weight)
         nn.init.zeros_(self.out.bias)
+        if kind == "sh4":
+            with torch.no_grad():
+                self.out.bias[:slots] = -0.37  # logit of the kid targets' mean (~0.41)
+                self.out.bias[slots : 2 * slots] = 0.2
 
     def forward(self, y):
         o = self.out(y.detach())
         b, S = o.shape[0], self.slots
         flat = lambda t: t.reshape(b, S, CELLS).transpose(1, 2).reshape(b, CELLS * S)
+        if self.kind == "sh4":
+            return torch.stack([flat(o[:, i * S : (i + 1) * S]) for i in range(4)], -1)
         return flat(o[:, :S]), flat(o[:, S:]).clamp(-6, 3)
 
 
@@ -727,8 +767,16 @@ def kid_rank_loss(trunk, t2, ds, idx, tau, grad_trunk=True):
 
 
 def cdf2_terms(cdf2, t2, rec_of, flat, kq, km):
-    """Mean NLL of the children's value targets (logit scale) and the share
-    within one predicted sd (0.683 when calibrated)."""
+    """The children's value-target loss (ln: mean NLL on the logit scale;
+    sh4: the 64-event BCE) and the share inside the central 68.3% (0.683
+    when calibrated)."""
+    if cdf2.kind == "sh4":
+        o = cdf2(t2.last_y)[rec_of, flat][km]
+        if len(o) == 0:
+            z0 = o.sum() * 0.0
+            return z0, z0
+        pit = sh4_pit(o, kq[km])
+        return sh4_bce(o, kq[km]), ((pit > 0.15866) & (pit < 0.84134)).float().mean()
     mu, ls = cdf2(t2.last_y)
     mu, ls = mu[rec_of, flat][km], ls[rec_of, flat][km]
     if len(mu) == 0:
@@ -750,6 +798,8 @@ def cdf_loss(trunk, head, xs, ys, idx):
         h, _ = trunk(xs.dense(idx))
     for m, t in zip(trunk.modules(), modes):
         m.training = t
+    if head.kind == "sh4":
+        return sh4_bce(head(h), ys[idx])
     t = (torch.arange(CDF_BINS, device=ys.device) + 0.5) / CDF_BINS
     return F.binary_cross_entropy_with_logits(head(h), (ys[idx][:, None] > t[None, :]).float())
 
@@ -960,6 +1010,9 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--cdf", action="store_true", help="also train a 64-output head on the trunk image (detached) for P(tier-1 target > (k + 0.5) / 64), saved as cdf.pt and continued from the --init net's directory")
     ap.add_argument("--cdf2", action="store_true", help="also train a per-child logit-normal head on the tier-2 block features (detached) for the children's value targets, saved as cdf2.pt (continued from beside --init)")
+    ap.add_argument("--cdf-kind", choices=("bins", "sh4"), default="sh4", help="the --cdf head: 64 thresholds (cdf.pt) or 4 sinh-arcsinh scalars (cdf_sh4.pt)")
+    ap.add_argument("--cdf2-kind", choices=("ln", "sh4"), default="sh4", help="the --cdf2 head: logit-normal (cdf2.pt) or sinh-arcsinh (cdf2_sh4.pt)")
+    ap.add_argument("--cdf-eval-every", type=int, default=20, help="early stopping for the --cdf/--cdf2 heads: every this many steps, their loss on held-out records; each keeps its best state of the run (the start included); 0 = off")
     ap.add_argument("--cdf-init", default="", help="cdf.pt to start the --cdf head from (default: beside --init)")
     ap.add_argument("--cdf-weight", type=float, default=1.0, help="the --cdf head's loss weight (it only trains the head)")
     ap.add_argument("--cdf-lr", type=float, default=1e-3, help="the --cdf head's peak learning rate")
@@ -999,31 +1052,34 @@ def main():
     # (beside the node value at the root, which tier 1 reads).
     pvnet = RootValue(trunk, t2) if args.lview and args.t1_node and not args.t1_trunk else None
     cdf2 = None
+    cdf2_file = "cdf2.pt" if args.cdf2_kind == "ln" else "cdf2_sh4.pt"
     if args.cdf2:
-        cdf2 = Cdf2Head(ch, t2.slots).to(dev)
-        src2 = os.path.join(os.path.dirname(args.init), "cdf2.pt") if args.init else ""
+        cdf2 = Cdf2Head(ch, t2.slots, args.cdf2_kind).to(dev)
+        src2 = os.path.join(os.path.dirname(args.init), cdf2_file) if args.init else ""
         if src2 and os.path.exists(src2):
             cdf2.load_state_dict(torch.load(src2, map_location=dev))
             print(f"cdf2 head from {src2}")
         else:
             print("cdf2 head from scratch")
     cdf = None
+    cdf_file = "cdf.pt" if args.cdf_kind == "bins" else "cdf_sh4.pt"
     if args.cdf:
-        cdf = CdfHead(trunk.net.stem[0].out_channels).to(dev)
-        src = args.cdf_init or (os.path.join(os.path.dirname(args.init), "cdf.pt") if args.init else "")
+        cdf = CdfHead(trunk.net.stem[0].out_channels, args.cdf_kind).to(dev)
+        src = args.cdf_init or (os.path.join(os.path.dirname(args.init), cdf_file) if args.init else "")
         if src and os.path.exists(src):
             cdf.load_state_dict(torch.load(src, map_location=dev))
             print(f"cdf head from {src}")
         else:
             print("cdf head from scratch")
+            cdf.fresh = True
 
     def save(meta):
         torch.save(net1.state_dict(), os.path.join(args.out, "net.pt"))
         torch.save(t2.state_dict(), os.path.join(args.out, "t2.pt"))
         if cdf is not None:
-            torch.save(cdf.state_dict(), os.path.join(args.out, "cdf.pt"))
+            torch.save(cdf.state_dict(), os.path.join(args.out, cdf_file))
         if cdf2 is not None:
-            torch.save(cdf2.state_dict(), os.path.join(args.out, "cdf2.pt"))
+            torch.save(cdf2.state_dict(), os.path.join(args.out, cdf2_file))
         export_onnx(trunk, t2, args.out, dev, args.value_prior_tau, args.t1_from_t2, args.t1_node, args.t1_trunk)
         # The tier-1 net alone, as a steps value net (steps-match etc.).
         steps_export_onnx(net1, args.out, dev)
@@ -1099,6 +1155,11 @@ def main():
     r1 = r1[keep]
     xs1 = SparseSet(r1, dev)
     ys1 = torch.from_numpy(r1["target"].astype(np.float32)).to(dev)
+    if cdf is not None and cdf.kind == "sh4" and getattr(cdf, "fresh", False) and len(ys1):
+        # A new sh4 head starts at the targets' logit mean and spread.
+        z = torch.logit(ys1.clamp(1e-4, 1 - 1e-4))
+        with torch.no_grad():
+            cdf.fc2.bias.copy_(torch.tensor([z.mean().item(), z.std().log().item(), 0.0, 0.0], device=dev))
     i1 = torch.arange(len(r1), device=dev)
     ho1, tr1 = i1[i1 % args.holdout_every == 0], i1[i1 % args.holdout_every != 0]
     vis1 = torch.from_numpy(r1["visits"].astype(np.float32)).to(dev)
@@ -1175,7 +1236,7 @@ def main():
         if pvnet is not None:
             ex["pos_value_bce_excess"] = pv - h1
         if cdf2 is not None and c2s[2] > 0:
-            ex["cdf2_nll"], ex["cdf2_cover1"] = c2s[0] / c2s[2], c2s[1] / c2s[2]
+            ex["cdf2_loss"], ex["cdf2_cover1"] = c2s[0] / c2s[2], c2s[1] / c2s[2]
         if dsk is not None and len(hok):
             trunk.eval()
             t2.eval()
@@ -1263,6 +1324,31 @@ def main():
     if args.energy_only:
         trunk.eval()
         t2.eval()
+    def cdf_val():
+        """The --cdf / --cdf2 heads' losses on held-out records (eval mode)."""
+        out = {}
+        with torch.no_grad():
+            if cdf is not None and len(ho1):
+                out["cdf"] = cdf_loss(trunk, cdf, xs1, ys1, ho1[:8192]).item()
+            if cdf2 is not None and len(ho):
+                mods = list(trunk.modules()) + list(t2.modules())
+                modes = [m.training for m in mods]
+                trunk.eval()
+                t2.eval()
+                aux = {}
+                losses(trunk, t2, ds, ho[:2048], cdf2=cdf2, aux=aux)
+                for m, t in zip(mods, modes):
+                    m.training = t
+                if "cdf2" in aux:
+                    out["cdf2"] = aux["cdf2"].item()
+        return out
+
+    # Early stopping for the distribution heads: each keeps its best held-out state of this run.
+    cdf_heads = {k: h for k, h in (("cdf", cdf), ("cdf2", cdf2)) if h is not None}
+    cdf_best = {}
+    if args.cdf_eval_every > 0 and cdf_heads:
+        for k, v in cdf_val().items():
+            cdf_best[k] = (v, 0, copy.deepcopy(cdf_heads[k].state_dict()))
     t0 = time.time()
     for step in range(steps):
         if args.energy_only:
@@ -1319,6 +1405,13 @@ def main():
         if step % max(steps // 10, 1) == 0 or step == steps - 1:
             cdf_s = (f" kid_rank {lk[0].item():.4f} kid_abs {lk[1].item():.4f} kid_node {lk[2].item():.4f}" if lk is not None else "") + (f" cdf {lc.item():.4f}" if lc is not None else "") + (f" cdf2 {aux2['cdf2'].item():.4f} cover {aux2['cdf2_cover'].item():.3f}" if "cdf2" in aux2 else "")
             print(f"step {step}/{steps} prior {lp.item():.4f} value {lv.item():.4f} node {ln.item():.4f} t1 {l1.item():.4f} energy {le.item():.4f}{cdf_s} ({time.time() - t0:.0f}s)", flush=True)
+        if cdf_best and ((step + 1) % args.cdf_eval_every == 0 or step == steps - 1):
+            for k, v in cdf_val().items():
+                if v < cdf_best[k][0]:
+                    cdf_best[k] = (v, step + 1, copy.deepcopy(cdf_heads[k].state_dict()))
+    for k, (v, st, sd) in cdf_best.items():
+        cdf_heads[k].load_state_dict(sd)
+        print(f"{k} head: best held-out {v:.4f} at step {st} of {steps}")
     if args.bn_recal > 0 and not args.freeze_bn:
         # BatchNorm's moving estimate (momentum 0.1) follows the last few
         # dozen batches; a rare feature's channel then gets a near-zero
