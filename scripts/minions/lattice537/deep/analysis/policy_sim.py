@@ -23,6 +23,7 @@ import minions_t1tree as mt
 T = os.environ.get("TREES", "/home/matir/playground/data/models/minions/lattice537/deep/max16k/trees")
 files = [p for p in sorted(glob.glob(T + "/pos_*.bin.zst")) if ".lat." not in p][: int(os.environ.get("NTREES", 999))]
 BUDGET = int(os.environ.get("BUDGET", 800))
+PICK = int(os.environ.get("PICK", 0))  # > 0: play the best value among root children with >= PICK visits
 POLICIES = os.environ.get("POLICIES", "puct:1.5:16,bs:0.15:64:1,bs:0.15:0:1,bs:0.3:64:1,bs:0.15:64:3,bs:0.15:64:0.3").split(",")
 
 G = 49
@@ -197,6 +198,10 @@ class Sim:
         while self.n[0] < budget:
             self.visit()
         rk = self.kids[0][: self.r[0]]
+        if PICK > 0:
+            # the best value among children with >= PICK visits
+            el = [c for c in rk if self.n[c] >= PICK] or rk
+            return max(el, key=lambda c: 1 - self.q[c])
         return max(rk, key=lambda c: (self.n[c], 1 - self.q[c]))
 
 
