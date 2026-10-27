@@ -2,6 +2,7 @@
 # Overnight large-tree variants (2026-10-27, user: try harvest-min 800 vs 400 and the tier-2 prior variants), 8 rounds
 # each with xchain3's checks (a chain that fails a check stops itself):
 #   V1 vp400   value prior tau 0.02, harvest-min 400
+#   V4 vp800r  regular-size trees: 800 visits per base move (harvest-min 80, energy groups 160), big-tree logic kept
 #   V2 vp800   value prior tau 0.02, harvest-min 800
 #   V3 tp<x>   trained prior: the best of pscreen's P1 (visits^1/3) / P2 (softmax q) / P4 (raw) by match score,
 #              harvest-min of the better of V1/V2 (by their last check)
@@ -11,6 +12,7 @@ D=data/models/minions/lattice537; S=scripts/minions/lattice537
 R=$D/xchain3/night.txt; mkdir -p $D/xchain3
 log() { echo "$(date +%H:%M) $*" >> $R; }
 NAME=vp400 TAU=0.02 HMIN=400 $S/xchain3/xchain3.sh; log "vp400 exit $?: $(tail -1 $D/xchain3/vp400/results.txt)"
+NAME=vp800r N1=800 EMIN=160 TAU=0.02 HMIN=80 $S/xchain3/xchain3.sh; log "vp800r exit $?: $(tail -1 $D/xchain3/vp800r/results.txt)"
 NAME=vp800 TAU=0.02 HMIN=800 $S/xchain3/xchain3.sh; log "vp800 exit $?: $(tail -1 $D/xchain3/vp800/results.txt)"
 last() { grep -oP 'match chk_X[0-9]+_vs_1365: A score \K[0-9.]+' $D/xchain3/$1/results.txt | tail -1; }
 H=$(python3 -c "print(800 if float('$(last vp800)' or 0) > float('$(last vp400)' or 0) else 400)")

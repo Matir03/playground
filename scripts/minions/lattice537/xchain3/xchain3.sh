@@ -9,17 +9,19 @@
 # prior); stop if < 0.35. Final: X16 vs c16 (about equal compute) and vs gen1365.
 # Variants (2026-10-27): NAME (output $D/xchain3/NAME), TAU (> 0: value prior, prior head untrained; 0: trained prior with
 # learner flags PRIORF, e.g. "--t2h-prior-temp 3"), HMIN (--harvest-min, 400), ROUNDS (8; checks at 1,2,4,8 and the last).
+# N1 (tier-1 visits per base move, 4000; 800 = a regular-size tree with the big-tree logic kept, ~5x the games: user
+# 2026-10-27, is diversity the issue?) and EMIN (energy-group minimum visits, 800).
 # Usage: NAME=vp400 TAU=0.02 HMIN=400 xchain3.sh
 cd /home/matir/playground
-: "${TAU:?set TAU}" "${NAME:?set NAME}"; ARM=${ARM:-N}; HMIN=${HMIN:-400}; ROUNDS=${ROUNDS:-8}; PRIORF=${PRIORF:-}
+: "${TAU:?set TAU}" "${NAME:?set NAME}"; ARM=${ARM:-N}; HMIN=${HMIN:-400}; ROUNDS=${ROUNDS:-8}; N1=${N1:-4000}; EMIN=${EMIN:-800}; PRIORF=${PRIORF:-}
 WATCH=xchain3.sh setsid nohup scripts/minions/lattice537/chainexp/keepdisplay.sh < /dev/null > /dev/null 2>&1 &
 source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; S=scripts/minions/lattice537; O=$D/xchain3/$NAME; A=$D/chainexp; PY=python/.venv/bin/python
 BIN=$D/xchain3/minions-engine; G=$D/nets/gen1365
 R=$O/results.txt; mkdir -p $O/nets $O/data
 log() { echo "$(date +%H:%M) $*" >> $R; }
-log "start: NAME $NAME TAU $TAU HMIN $HMIN ROUNDS $ROUNDS ARM $ARM PRIORF $PRIORF"
-LEARN="--lview --t1-node --energy-weight 0.2 --energy-min-group-visits 800 --cdf --t1-arch pos:96x8 --arch 96x6 --lr 3e-4 --value-loss bce --energy-recal-batch 8 --freeze-bn --bn-recal 0"
+log "start: NAME $NAME N1 $N1 EMIN $EMIN TAU $TAU HMIN $HMIN ROUNDS $ROUNDS ARM $ARM PRIORF $PRIORF"
+LEARN="--lview --t1-node --energy-weight 0.2 --energy-min-group-visits $EMIN --cdf --t1-arch pos:96x8 --arch 96x6 --lr 3e-4 --value-loss bce --energy-recal-batch 8 --freeze-bn --bn-recal 0"
 if python3 -c "import sys; sys.exit(0 if float('$TAU') > 0 else 1)"; then
   LEARN="$LEARN --prior-weight 0 --min-prior-share 0"; GENVP="--t2-value-prior-tau $TAU"; MVP="+t2vp=$TAU"
 else
@@ -30,9 +32,9 @@ gen() {  # gen <out> <net> <seed>
   [ -f $1/DONE ] && return
   rm -rf "${1:?}"; cp $D/openings.bin $1.pool.bin
   /usr/bin/time -v $BIN lattice-gen --out $1 --onnx $2 --secs 600 --start-turn-mean 10 --seed $3 --pool $1.pool.bin \
-    --n1 4000 --n2 20 --stepwise --step-search --step-n1 4000 --rooted-frac 0 --value-prior-tau 100 --lview --workers 8 --games 2 \
+    --n1 $N1 --n2 20 --stepwise --step-search --step-n1 $N1 --rooted-frac 0 --value-prior-tau 100 --lview --workers 8 --games 2 \
     --inflight 16 --pw-c 16 --pw-alpha 0.5 --game-log --cuda-graph --backup-p inf --harvest-min $HMIN --random-handicap \
-    --keep-tree --harvest-t1 --energy-min-visits 800 --harvest-kid-turns 1 --harvest-prior --harvest-implicit --step-uniform-frac 0.25 \
+    --keep-tree --harvest-t1 --energy-min-visits $EMIN --harvest-kid-turns 1 --harvest-prior --harvest-implicit --step-uniform-frac 0.25 \
     $GENVP > $1.log 2>&1 && touch $1/DONE
   log "gen $(basename $1) by $(basename $2): $(grep -E '^ *[0-9]+s: games' $1.log | tail -1 | cut -c1-200) RSS $(grep Maximum $1.log | awk '{print $NF}')"
 }
