@@ -7,7 +7,7 @@
 #   V3 tp<x>   trained prior: the best of pscreen's P1 (visits^1/3) / P2 (softmax q) / P4 (raw) by match score,
 #              harvest-min of the better of V1/V2 (by their last check)
 cd /home/matir/playground
-while pgrep -x pick2.sh > /dev/null || pgrep -x pscreen.sh > /dev/null; do sleep 30; done
+while pgrep -x pick2.sh > /dev/null || pgrep -x pscreen.sh > /dev/null || pgrep -x phase.sh > /dev/null; do sleep 30; done
 D=data/models/minions/lattice537; S=scripts/minions/lattice537
 R=$D/xchain3/night.txt; mkdir -p $D/xchain3
 log() { echo "$(date +%H:%M) $*" >> $R; }

@@ -71,7 +71,18 @@ for r in $(seq 1 $ROUNDS); do
   [ -f $O/nets/X$r.holdout/meta.json ] || holdout $O/nets/X$r
   case $r in 1|2|4|8|16|$ROUNDS)
     sc=$(cm chk_X${r}_vs_1365 $O/nets/X$r $G $((4600 + r)) 32)
-    if python3 -c "import sys; sys.exit(0 if float('${sc:-0}') < 0.35 else 1)"; then log "STOP at round $r: X$r $sc vs gen1365"; exit 1; fi;;
+    if python3 -c "import sys; sys.exit(0 if float('${sc:-0}') < 0.35 else 1)"; then log "STOP at round $r: X$r $sc vs gen1365"; exit 1; fi
+    # Does the best value-prior tau drift as tier-2 values train on large trees (user 2026-10-27)? X_r at tau/2 and 2 tau
+    # vs X_r at tau, at rounds 4 and the last.
+    if [ -n "$MVP" ] && { [ $r = 4 ] || [ $r = $ROUNDS ]; }; then
+      for f in 0.5 2; do
+        t=$(python3 -c "print($TAU * $f)"); tn=tau${f}_X$r
+        [ -f $O/$tn.done ] || { python3 $S/chunked_match.py $BIN steps-match --a pw=16/0.5:t1x=bp=inf+t2vp=$t:vprior=100:$O/nets/X$r \
+          --b pw=16/0.5:t1x=bp=inf$MVP:vprior=100:$O/nets/X$r --pairs 32 --n1 800 --threads 32 --seed $((4650 + r)) --opening-turns 2 \
+          --even-bid --game-log $O/$tn.jsonl > $O/$tn.log 2>&1 && touch $O/$tn.done
+          log "tau check X$r: tau $t vs $TAU: $(grep '^A score' $O/$tn.log || tail -1 $O/$tn.log)"; }
+      done
+    fi;;
   esac
 done
 cm X${ROUNDS}_vs_c$ROUNDS $O/nets/X$ROUNDS $A/nets/c$ROUNDS 4701 32 > /dev/null

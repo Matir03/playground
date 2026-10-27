@@ -123,6 +123,11 @@ pub struct T1Params {
     /// worked. The child is a Thompson draw (`ts_a`, `ts_b`).
     pub reuse_p: f32,
     pub reuse_level: u8,
+    /// Also (2026-10-27, user: tune where widening effort goes by phase):
+    /// with this probability a widening starts from a child's level-1
+    /// prefix (fates complete) to look for other moves; drawn before
+    /// `reuse_p`.
+    pub reuse_p1: f32,
     /// > 0: with this probability a widening starts from a lattice FRONTIER
     /// node (an unexpanded kid of an expanded node; 2026-10-25, user's
     /// tier-2 design): the one most likely to beat the node's target v* (the
@@ -293,6 +298,7 @@ impl Default for T1Params {
             abort_bias: 0.0,
             reuse_p: 0.0,
             reuse_level: 1,
+            reuse_p1: 0.0,
             frontier_p: 0.0,
             frontier_sd: 0.5,
             frontier_bias: -0.31,
@@ -1556,7 +1562,7 @@ impl Tier1 {
                 // rp first (its share of widenings is unchanged, user
                 // 2026-10-25); the frontier replaces only root starts.
                 let mut chosen = None;
-                if self.params.reuse_p > 0.0
+                if (self.params.reuse_p > 0.0 || self.params.reuse_p1 > 0.0)
                     && free
                     && !(self.params.frontier_group && self.params.frontier_p > 0.0)
                 {
@@ -1999,10 +2005,16 @@ impl Tier1 {
     fn reuse_start(&mut self, t: u32) -> Option<u32> {
         use rand::Rng;
         let p = &self.params;
-        if self.rng.gen::<f32>() >= p.reuse_p {
+        // With probability reuse_p1 from a child's level-1 prefix (its fates:
+        // new moves), else with reuse_p from its reuse_level prefix.
+        let r = self.rng.gen::<f32>();
+        let lvl = if r < p.reuse_p1 {
+            0
+        } else if r < p.reuse_p1 + p.reuse_p {
+            usize::from(p.reuse_level.clamp(1, 2) - 1)
+        } else {
             return None;
-        }
-        let lvl = usize::from(p.reuse_level.clamp(1, 2) - 1);
+        };
         let (a, b) = (f64::from(p.ts_a), f64::from(p.ts_b));
         let nd = &self.nodes[t as usize];
         let l = nd.lattice.as_ref()?;
