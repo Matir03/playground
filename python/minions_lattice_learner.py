@@ -1024,6 +1024,8 @@ def main():
     ap.add_argument("--holdout-every", type=int, default=20)
     ap.add_argument("--export-only", action="store_true", help="export --t1/--init (or random weights) to --out")
     ap.add_argument("--t2h-share", type=float, default=0.0, help="each tier-2 batch takes this fraction from harvested (t2h/) records and the rest from the others (0: uniform over all records)")
+    ap.add_argument("--t2h-prior-q", type=float, default=0.0, help="harvested prior targets = softmax(kid q / TAU) over kids with value targets (0 = their visits)")
+    ap.add_argument("--t2h-prior-temp", type=float, default=1.0, help="harvested prior targets = visits^(1/T)")
     ap.add_argument("--min-prior-share", type=float, default=0.05, help="refuse to train when fewer tier-2 records than this have prior targets (kid visits)")
     ap.add_argument("--t2h-drop-kids", action="store_true", help="ignore harvested (t2h/) kid targets (lattice-gen --harvest-kid-turns): node values only")
     ap.add_argument("--t2h-min-turns", type=int, default=0, help="harvested (t2h/) records only with at least this many turns behind their value (lattice-gen kid pad high byte)")
@@ -1125,6 +1127,28 @@ def main():
     else:
         recs, kids = load_t2(args.data, sub=args.t2_sub, min_turns=args.t2h_min_turns, drop_t2h_kids=args.t2h_drop_kids)
     harvested = torch.from_numpy(LOAD_T2_HARVESTED.copy()) if len(LOAD_T2_HARVESTED) == len(recs) else torch.zeros(len(recs), dtype=torch.bool)
+    if args.t2h_prior_q > 0 or args.t2h_prior_temp != 1.0:
+        # Harvested (t2h/) prior targets rewritten (2026-10-26: their tier-1-visits-below targets are peaked -- 2.0
+        # visited kids per cell vs 4.4 in rooted records -- and training on them degraded the prior): with
+        # --t2h-prior-q TAU, softmax(q / TAU) over the kids with value targets (their deep max-backup values); else
+        # visits^(1 / --t2h-prior-temp). Cells with fewer than 2 such kids get no target.
+        kids = kids.copy()
+        hk = np.repeat(LOAD_T2_HARVESTED[: len(recs)], recs["kids"].astype(np.int64))
+        cellkey = np.repeat(np.arange(len(recs), dtype=np.int64), recs["kids"].astype(np.int64)) * 256 + kids["cell"].astype(np.int64)
+        _, inv = np.unique(cellkey, return_inverse=True)
+        if args.t2h_prior_q > 0:
+            ok = hk & (kids["q"] >= 0)
+            qmax = np.full(inv.max() + 1, -np.inf)
+            np.maximum.at(qmax, inv[ok], kids["q"][ok])
+            w = np.where(ok, np.exp((kids["q"] - qmax[inv]) / args.t2h_prior_q), 0.0)
+        else:
+            ok = hk & (kids["n"] > 0)
+            w = np.where(ok, np.power(np.maximum(kids["n"], 0), 1.0 / args.t2h_prior_temp), 0.0)
+        cnt = np.bincount(inv, weights=ok.astype(float))
+        w = np.where(cnt[inv] >= 2, w, 0.0)
+        kids["n"] = np.where(hk, w * 1000.0, kids["n"]).astype(np.float32)
+        print(f"t2h prior targets rewritten ({'q tau ' + str(args.t2h_prior_q) if args.t2h_prior_q > 0 else 'visit temp ' + str(args.t2h_prior_temp)}): "
+              f"{int(((w > 0) & hk).sum())} harvested kids with targets")
     # Records with prior targets (any kid visits). 2026-10-26: the exclusive large-tree chain had 0.35% (harvested
     # kids carried no visits), so ~2 records per batch trained the tier-2 prior and one round broke the net.
     nk_ = recs["kids"].astype(np.int64)
