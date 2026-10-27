@@ -140,6 +140,12 @@ pub struct GenConfig {
     /// Harvested records keep kid targets (the children's own net values;
     /// -1 otherwise: they train node values only).
     pub harvest_kids: bool,
+    /// Harvested records keep their kids' visits (the tier-1 visits below
+    /// each kid) as prior targets whatever the kid-target mode (2026-10-26:
+    /// with `harvest_kid_turns` they were 0, so in the exclusive large-tree
+    /// chain only 0.35% of tier-2 records trained the prior -- about 2 per
+    /// batch -- and one round broke the tier-2 net: 0.117 vs its start).
+    pub harvest_prior: bool,
     /// Harvested kid targets (0 = off): every node target also trains the
     /// matching kid output of each of the node's parents (the user's design,
     /// 2026-10-25). Kid (v, c) of harvested node P gets P + (v, c)'s own
@@ -1976,7 +1982,7 @@ impl Worker<'_> {
                     };
                     // Node values only (no --harvest-kids): no visits either,
                     // so no prior targets from abandoned branches.
-                    let kn = if self.cfg.harvest_kids && hk == 0 {
+                    let kn = if self.cfg.harvest_prior || (self.cfg.harvest_kids && hk == 0) {
                         kn
                     } else {
                         0.0

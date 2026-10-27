@@ -37,6 +37,7 @@ import copy
 import glob
 import json
 import os
+import sys
 import time
 
 import numpy as np
@@ -1023,6 +1024,7 @@ def main():
     ap.add_argument("--holdout-every", type=int, default=20)
     ap.add_argument("--export-only", action="store_true", help="export --t1/--init (or random weights) to --out")
     ap.add_argument("--t2h-share", type=float, default=0.0, help="each tier-2 batch takes this fraction from harvested (t2h/) records and the rest from the others (0: uniform over all records)")
+    ap.add_argument("--min-prior-share", type=float, default=0.05, help="refuse to train when fewer tier-2 records than this have prior targets (kid visits)")
     ap.add_argument("--t2h-drop-kids", action="store_true", help="ignore harvested (t2h/) kid targets (lattice-gen --harvest-kid-turns): node values only")
     ap.add_argument("--t2h-min-turns", type=int, default=0, help="harvested (t2h/) records only with at least this many turns behind their value (lattice-gen kid pad high byte)")
     ap.add_argument("--kid-rank-sub", default="", help="tier-2 records subdir (e.g. t2k, lattice-gen --kid-floor) whose kid targets train the kid values listwise (kid_rank_loss); its node values train too")
@@ -1123,6 +1125,15 @@ def main():
     else:
         recs, kids = load_t2(args.data, sub=args.t2_sub, min_turns=args.t2h_min_turns, drop_t2h_kids=args.t2h_drop_kids)
     harvested = torch.from_numpy(LOAD_T2_HARVESTED.copy()) if len(LOAD_T2_HARVESTED) == len(recs) else torch.zeros(len(recs), dtype=torch.bool)
+    # Records with prior targets (any kid visits). 2026-10-26: the exclusive large-tree chain had 0.35% (harvested
+    # kids carried no visits), so ~2 records per batch trained the tier-2 prior and one round broke the net.
+    nk_ = recs["kids"].astype(np.int64)
+    has_prior = np.bincount(np.repeat(np.arange(len(recs)), nk_), weights=(kids["n"] > 0).astype(float), minlength=len(recs)) > 0
+    prior_share = float(has_prior.mean()) if len(recs) else 0.0
+    print(f"tier-2 records with prior targets: {has_prior.sum()} of {len(recs)} ({prior_share:.1%})")
+    if prior_share < args.min_prior_share and not args.teacher:
+        sys.exit(f"only {prior_share:.2%} of tier-2 records have prior targets (< --min-prior-share {args.min_prior_share}): "
+                 "the prior would train on a handful of records per batch")
     ds = T2Set(recs, kids, dev, args.all_visit_targets, t2.slots)
     tv1 = None
     if lv_teacher:
