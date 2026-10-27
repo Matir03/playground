@@ -1377,6 +1377,7 @@ impl Worker<'_> {
             let mut lat = Lattice::new(s)?;
             lat.quick = self.cfg.t1.quick;
             lat.quick_stages = self.cfg.t1.quick_stages;
+            lat.value_prior_tau = self.cfg.t1.t2_value_prior_tau;
             lat.quick_visited_plain = self.cfg.t1.quick_visited_plain;
             lat.incremental = true;
             if lat.terminal.is_some() {
@@ -2383,6 +2384,7 @@ impl Worker<'_> {
         let mut fresh = Lattice::new(lat.start.clone())?;
         fresh.quick = self.cfg.t1.quick;
         fresh.quick_stages = self.cfg.t1.quick_stages;
+        fresh.value_prior_tau = self.cfg.t1.t2_value_prior_tau;
         fresh.quick_visited_plain = self.cfg.t1.quick_visited_plain;
         fresh.incremental = true;
         if fresh.terminal.is_some() {

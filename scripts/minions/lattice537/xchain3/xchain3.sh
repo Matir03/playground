@@ -1,0 +1,70 @@
+#!/bin/bash
+# Large-tree chain, 20-minute rounds (2026-10-26, user: rounds as long as a control generation, data generation scaled
+# to match; priors should not be trained from large trees). From gen1365, 16 rounds; per round a 600 s stepwise
+# large-tree generation (xchain2's flags) whose searches use the value-based tier-2 prior (--t2-value-prior-tau TAU),
+# then ONE net trained 134 steps (the control's) on the last 6 rounds (= xchain's 3600 s of searching), with the prior
+# head untrained (--prior-weight 0) and BatchNorm statistics fixed (--freeze-bn --bn-recal 0: re-estimating them on
+# large-tree positions alone cost +0.04 unseen prior excess). ARM=N drops harvested kid targets (N8 beat K8 0.672).
+# Checks: every round a CPU held-out pass on bn8; rounds 1,2,4,8,16 32 pairs vs gen1365 (both sides on the value
+# prior); stop if < 0.35. Final: X16 vs c16 (about equal compute) and vs gen1365.
+# Usage: TAU=0.03 ARM=N xchain3.sh
+cd /home/matir/playground
+: "${TAU:?set TAU}"; ARM=${ARM:-N}
+while pgrep -x t2vp2.sh > /dev/null || pgrep -x bsnw12_xy.sh > /dev/null; do sleep 30; done
+WATCH=xchain3.sh setsid nohup scripts/minions/lattice537/chainexp/keepdisplay.sh < /dev/null > /dev/null 2>&1 &
+source scripts/ort-env.sh > /dev/null 2>&1
+D=data/models/minions/lattice537; S=scripts/minions/lattice537; O=$D/xchain3; A=$D/chainexp; PY=python/.venv/bin/python
+BIN=$O/minions-engine; G=$D/nets/gen1365
+R=$O/results.txt; mkdir -p $O/nets $O/data
+log() { echo "$(date +%H:%M) $*" >> $R; }
+log "start: TAU $TAU ARM $ARM"
+LEARN="--lview --t1-node --energy-weight 0.2 --energy-min-group-visits 800 --cdf --t1-arch pos:96x8 --arch 96x6 --lr 3e-4 --value-loss bce --energy-recal-batch 8 --prior-weight 0 --min-prior-share 0 --freeze-bn --bn-recal 0"
+[ $ARM = N ] && LEARN="$LEARN --t2h-drop-kids"
+gen() {  # gen <out> <net> <seed>
+  [ -f $1/DONE ] && return
+  rm -rf "${1:?}"; cp $D/openings.bin $1.pool.bin
+  /usr/bin/time -v $BIN lattice-gen --out $1 --onnx $2 --secs 600 --start-turn-mean 10 --seed $3 --pool $1.pool.bin \
+    --n1 4000 --n2 20 --stepwise --step-search --step-n1 4000 --rooted-frac 0 --value-prior-tau 100 --lview --workers 8 --games 2 \
+    --inflight 16 --pw-c 16 --pw-alpha 0.5 --game-log --cuda-graph --backup-p inf --harvest-min 400 --random-handicap \
+    --keep-tree --harvest-t1 --energy-min-visits 800 --harvest-kid-turns 1 --harvest-prior --harvest-implicit --step-uniform-frac 0.25 \
+    --t2-value-prior-tau $TAU > $1.log 2>&1 && touch $1/DONE
+  log "gen $(basename $1) by $(basename $2): $(grep -E '^ *[0-9]+s: games' $1.log | tail -1 | cut -c1-200) RSS $(grep Maximum $1.log | awk '{print $NF}')"
+}
+train() {  # train <out> <prev> <seed> <data dirs...>
+  local out=$1 prev=$2 seed=$3; shift 3
+  [ -f $out/meta.json ] && return 0
+  local n=$($PY -c "
+import sys; sys.path.insert(0,'python'); import minions_lattice_learner as L
+r,_=L.load_t2(sys.argv[1:], sub='t2,t2h'); print(len(r))" "$@"); local ep=$(python3 -c "print(134*512/($n*0.95))")
+  LEARNER_MEM=1 $PY python/minions_lattice_learner.py --data "$@" --t1 $prev/net.pt --init $prev/t2.pt --out $out.tmp --epochs $ep --seed $seed \
+    --t2-sub t2,t2h $LEARN > $out.train.log 2>&1 && rm -rf $out && mv $out.tmp $out
+  local st=$?; log "train $(basename $out) on $#: $n records, exit $st"; return $st
+}
+holdout() {
+  local n=$1 o=$1.holdout
+  ( CUDA_VISIBLE_DEVICES= nice -n 19 $PY python/minions_lattice_learner.py --data $A/data/bn8 --t1 $n/net.pt --init $n/t2.pt \
+      --out $o --epochs 0.0001 --seed 1 --lview --t1-node --energy-weight 0.2 --energy-min-group-visits 800 --cdf --t1-arch pos:96x8 \
+      --arch 96x6 --lr 3e-4 --value-loss bce --energy-recal-batch 8 --freeze-bn --bn-recal 0 > $o.log 2>&1
+    log "holdout $(basename $n) on bn8: $($PY -c "
+import json,sys; m=json.load(open(sys.argv[1]))['holdout_before']; print(' '.join(f'{k} {m[k]:.4f}' for k in ('prior_excess','value','node','energy_excess','t1_root_bce_excess')))" $o/meta.json 2>&1 | tail -1) (gen1365: prior_excess 0.2402 value 0.5404 node 0.5746 energy_excess 0.8830 t1_root_bce_excess 0.0274)" ) < /dev/null > /dev/null 2>&1 &
+}
+cm() {  # cm <name> <a net> <b net> <seed> <pairs>: echoes the score
+  [ -f $O/$1.done ] || { python3 $S/chunked_match.py $BIN steps-match --a pw=16/0.5:t1x=bp=inf+t2vp=$TAU:vprior=100:$2 \
+    --b pw=16/0.5:t1x=bp=inf+t2vp=$TAU:vprior=100:$3 --pairs $5 --n1 800 --threads 32 --seed $4 --opening-turns 2 --even-bid \
+    --game-log $O/$1.jsonl > $O/$1.log 2>&1 && touch $O/$1.done; log "match $1: $(grep '^A score' $O/$1.log || tail -1 $O/$1.log)"; }
+  grep -oP '^A score \K[0-9.]+' $O/$1.log
+}
+[ -d $O/nets/X0 ] || cp -r $G $O/nets/X0
+for r in $(seq 1 16); do
+  gen $O/data/x$r $O/nets/X$((r - 1)) $((9000 + r))
+  [ -f $O/data/x$r/DONE ] || { log "gen x$r failed"; exit 1; }
+  W=$(for g in $(seq $((r > 6 ? r - 5 : 1)) $r); do echo -n "$O/data/x$g "; done)
+  train $O/nets/X$r $O/nets/X$((r - 1)) $((9000 + r)) $W || { log "train X$r failed"; exit 1; }
+  [ -f $O/nets/X$r.holdout/meta.json ] || holdout $O/nets/X$r
+  case $r in 1|2|4|8|16)
+    sc=$(cm chk_X${r}_vs_1365 $O/nets/X$r $G $((4600 + r)) 32)
+    if python3 -c "import sys; sys.exit(0 if float('${sc:-0}') < 0.35 else 1)"; then log "STOP at round $r: X$r $sc vs gen1365"; exit 1; fi;;
+  esac
+done
+cm X16_vs_c16 $O/nets/X16 $A/nets/c16 4701 64 > /dev/null
+log "xchain3 done"
