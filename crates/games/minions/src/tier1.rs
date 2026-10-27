@@ -47,6 +47,8 @@ pub struct T1Params {
     pub random_order: bool,
     /// Quick tier-2 descents ([`Lattice::quick`]).
     pub quick: bool,
+    /// [`Lattice::value_prior_tau`] for the tier-2 lattices (0 = the net's prior).
+    pub t2_value_prior_tau: f32,
     /// [`Lattice::quick_stages`].
     pub quick_stages: u8,
     /// [`Lattice::quick_visited_plain`].
@@ -264,6 +266,7 @@ impl Default for T1Params {
             value_prior_tau: 0.0,
             random_order: false,
             quick: false,
+            t2_value_prior_tau: 0.0,
             quick_stages: 0,
             quick_visited_plain: false,
             shadow_quick: false,
@@ -1274,6 +1277,7 @@ impl Tier1 {
             let mut l = Lattice::new(self.nodes[0].state.clone())?;
             l.random_order = self.params.random_order;
             l.quick = self.params.quick;
+            l.value_prior_tau = self.params.t2_value_prior_tau;
             l.quick_stages = self.params.quick_stages;
             l.quick_visited_plain = self.params.quick_visited_plain;
             l.shadow_quick = self.params.shadow_quick;
@@ -1507,6 +1511,7 @@ impl Tier1 {
                 let mut l = Lattice::new(nd.state.clone())?;
                 l.random_order = self.params.random_order;
                 l.quick = self.params.quick;
+                l.value_prior_tau = self.params.t2_value_prior_tau;
                 l.quick_stages = self.params.quick_stages;
                 l.quick_visited_plain = self.params.quick_visited_plain;
                 l.shadow_quick = self.params.shadow_quick;

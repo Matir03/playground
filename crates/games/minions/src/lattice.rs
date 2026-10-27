@@ -694,6 +694,11 @@ pub struct Lattice {
     /// the likeliest cell over their variables ([`Lattice::quick_plan`]);
     /// where that stops, the node reached is expanded as the next base.
     pub quick: bool,
+    /// Tier-2 prior from the kids' values (2026-10-26, user: large trees
+    /// should not have to train priors): when > 0, each variable's choices
+    /// get log_softmax(v / tau) over their expansion values instead of the
+    /// net's prior logits (PUCT, quick descents and path priors all use it).
+    pub value_prior_tau: f32,
     /// With `quick`: the stages whose nodes descend quickly (bit 0 fates,
     /// 1 moves, 2 spawns; 0 = every stage); elsewhere plain PUCT. 2026-10-25:
     /// 73% of root-lattice expansions were spawn-stage chains in which every
@@ -1004,6 +1009,7 @@ impl Lattice {
             sink_from_kid: false,
             trunk: None,
             quick: false,
+            value_prior_tau: 0.0,
             quick_stages: 0,
             quick_visited_plain: false,
             shadow_quick: false,
@@ -1503,21 +1509,33 @@ impl Lattice {
         }
         debug_assert!(node.prepared);
         debug_assert_eq!(out.logits.len(), node.kids.len());
+        let vp: Vec<f32>;
+        let logits: &[f32] = if self.value_prior_tau > 0.0 {
+            vp = out
+                .values
+                .iter()
+                .map(|&v| v / self.value_prior_tau)
+                .collect();
+            &vp
+        } else {
+            &out.logits
+        };
+        let node = &mut self.nodes[n as usize];
         // Log-softmax within each variable's offered choices.
         let mut i = 0;
         while i < node.kids.len() {
             let var = node.kids[i].var;
             let j = i + node.kids[i..].iter().take_while(|k| k.var == var).count();
-            let m = out.logits[i..j]
+            let m = logits[i..j]
                 .iter()
                 .fold(f32::NEG_INFINITY, |a, &b| a.max(b));
-            let lse = m + out.logits[i..j]
+            let lse = m + logits[i..j]
                 .iter()
                 .map(|&l| (l - m).exp())
                 .sum::<f32>()
                 .ln();
             for t in i..j {
-                node.kids[t].logp = out.logits[t] - lse;
+                node.kids[t].logp = logits[t] - lse;
             }
             i = j;
         }
