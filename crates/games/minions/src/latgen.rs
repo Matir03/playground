@@ -146,6 +146,14 @@ pub struct GenConfig {
     /// chain only 0.35% of tier-2 records trained the prior -- about 2 per
     /// batch -- and one round broke the tier-2 net: 0.117 vs its start).
     pub harvest_prior: bool,
+    /// Harvested tier-2 records built as tier 2's own (2026-10-27, user:
+    /// show large trees do at least as well with the same targets first):
+    /// `harvest_min` counts widenings (turns found) below a lattice node
+    /// instead of tier-1 visits; the node's value is the max of those turns'
+    /// initial tier-1 values (not their searched values); each kid's prior
+    /// target counts one per turn below it and its value target is the max
+    /// initial value below it. No implicit records are implied.
+    pub harvest_t2like: bool,
     /// Harvested kid targets (0 = off): every node target also trains the
     /// matching kid output of each of the node's parents (the user's design,
     /// 2026-10-25). Kid (v, c) of harvested node P gets P + (v, c)'s own
@@ -1896,11 +1904,21 @@ impl Worker<'_> {
             .filter_map(|&c| {
                 let ch = &t1.nodes[c as usize];
                 (ch.n > 0).then(|| {
-                    (
-                        lat.nodes[ch.sink as usize].key,
-                        (1.0 - ch.q()) as f32,
-                        ch.n as f32,
-                    )
+                    if self.cfg.harvest_t2like {
+                        // As tier 2's own records: the turn's initial
+                        // (static) tier-1 value, one count per turn.
+                        let v0 = ch
+                            .terminal
+                            .or_else(|| ch.log.first().map(|e| e.1))
+                            .map_or(ch.q(), f64::from);
+                        (lat.nodes[ch.sink as usize].key, (1.0 - v0) as f32, 1.0)
+                    } else {
+                        (
+                            lat.nodes[ch.sink as usize].key,
+                            (1.0 - ch.q()) as f32,
+                            ch.n as f32,
+                        )
+                    }
                 })
             })
             .collect();
@@ -1924,7 +1942,11 @@ impl Worker<'_> {
             if n < min {
                 continue;
             }
-            let tm = self.cfg.harvest_turn_min as f32;
+            let tm = if self.cfg.harvest_t2like {
+                1.0
+            } else {
+                self.cfg.harvest_turn_min as f32
+            };
             let q = below
                 .iter()
                 .filter(|t| t.2 >= tm)
@@ -1950,7 +1972,16 @@ impl Worker<'_> {
                     // The child's own net value: an inner node's expansion
                     // value, a sink's value.
                     let hk = self.cfg.harvest_kid_turns;
-                    let tv = if hk > 0 {
+                    let tv = if self.cfg.harvest_t2like {
+                        // The max initial value of the turns below the kid.
+                        below
+                            .iter()
+                            .filter(|t| {
+                                t.0.mask >> kd.var & 1 == 1 && t.0.get(kd.var as usize) == kd.choice
+                            })
+                            .map(|t| t.1)
+                            .fold(-1.0, f32::max)
+                    } else if hk > 0 {
                         // The child's turns: as a node's harvest target.
                         let ct: Vec<&&(Key, f32, f32)> = below
                             .iter()
@@ -1983,7 +2014,10 @@ impl Worker<'_> {
                     };
                     // Node values only (no --harvest-kids): no visits either,
                     // so no prior targets from abandoned branches.
-                    let kn = if self.cfg.harvest_prior || (self.cfg.harvest_kids && hk == 0) {
+                    let kn = if self.cfg.harvest_t2like
+                        || self.cfg.harvest_prior
+                        || (self.cfg.harvest_kids && hk == 0)
+                    {
                         kn
                     } else {
                         0.0
