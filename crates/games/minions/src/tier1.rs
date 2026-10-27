@@ -234,6 +234,10 @@ pub struct T1Params {
     /// visits, not the most visited. Replay on 308 saved 32k trees at 800
     /// visits (backup_replay.py pick regret, 2026-10-26): -0.042 vs -0.077
     /// for the most visited (59 16k trees: -0.037 vs -0.051).
+    /// With `pick_min_visits`: the filtered-max child is played only when
+    /// its value beats the most visited child's by at least this much (0 =
+    /// always the filtered max).
+    pub pick_margin: f32,
     pub pick_min_visits: u32,
     /// With max backup (`backup_p` inf): an inner node's value is the median
     /// of its propagated distribution (the `bs_sd` leaves, product rule,
@@ -311,6 +315,7 @@ impl Default for T1Params {
             bs_r: 8,
             bs_wk: 3.0,
             bs_visit_sd: false,
+            pick_margin: 0.0,
             pick_min_visits: 0,
             bs_value: false,
             bs_pick_min: 4,
@@ -2557,6 +2562,24 @@ impl Tier1 {
                         .total_cmp(&self.filtered_max(b, m))
                         .reverse()
                 });
+            if self.params.pick_margin > 0.0 {
+                // A higher-rated child replaces the most visited only when it
+                // clears the bar: at least `m` visits and a value at least
+                // `pick_margin` above the most visited child's (both as
+                // filtered maxes).
+                let mv = root.children.iter().copied().max_by(|&a, &b| {
+                    let (x, y) = (&self.nodes[a as usize], &self.nodes[b as usize]);
+                    x.n.cmp(&y.n).then(y.q().total_cmp(&x.q()))
+                });
+                if let (Some(bc), Some(mvc)) = (b, mv) {
+                    let gain = self.filtered_max(mvc, m) - self.filtered_max(bc, m);
+                    return Some(if gain >= f64::from(self.params.pick_margin) {
+                        bc
+                    } else {
+                        mvc
+                    });
+                }
+            }
             if b.is_some() {
                 return b;
             }
