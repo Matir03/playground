@@ -1,0 +1,21 @@
+#!/bin/bash
+# Overnight watchdog (2026-10-27, user: wake up periodically so hangs are caught; pscreen.sh hung 9 h on a final
+# 'wait' that also waited for its keepdisplay helper). Exits -- re-invoking the agent -- after HEARTBEAT seconds
+# (default 3600) with a status line, or as soon as the GPU has been idle for IDLE_MIN minutes (default 10) while any
+# queued experiment script is alive (a hang), or when no queued script is left. Run it in the background, re-arm on exit.
+HEARTBEAT=${HEARTBEAT:-3600}; IDLE_MIN=${IDLE_MIN:-10}
+PAT='pscreen.sh|pick2.sh|phase.sh|xnight.sh|xchain3.sh|xchain2.sh|xchain.sh|bsn.sh|bsnw[0-9]*.sh|t2vp[0-9]*.sh|xscreen.sh|bsnw12_xy.sh|bsso_xy.sh'
+start=$(date +%s); idle=0
+while true; do
+  alive=$(pgrep -xa "$PAT" | awk '{print $NF}' | xargs -n1 basename 2>/dev/null | tr '\n' ' ')
+  util=$(nvidia-smi.exe --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' \r')
+  if [ -z "$alive" ]; then echo "$(date +%H:%M) watchdog: no queued script alive (queue finished or died)"; exit 0; fi
+  if [ "${util:-0}" -lt 3 ] && ! pgrep -x minions-engine > /dev/null && ! pgrep -f "python/minions_lattice_learner" > /dev/null; then
+    idle=$((idle + 1))
+  else
+    idle=0
+  fi
+  if [ $idle -ge $IDLE_MIN ]; then echo "$(date +%H:%M) watchdog: GPU idle and no engine/learner for $IDLE_MIN min while alive: $alive -- possible hang"; exit 0; fi
+  if [ $(( $(date +%s) - start )) -ge $HEARTBEAT ]; then echo "$(date +%H:%M) watchdog heartbeat: alive: $alive; GPU ${util}%"; exit 0; fi
+  sleep 60
+done

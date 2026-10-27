@@ -44,5 +44,5 @@ run P4 "$X"
 run P1 "$X" --t2h-prior-temp 3
 run P2 "$X" --t2h-prior-q 0.03 --min-prior-share 0.03
 run P3 "$C $X" --t2h-share 0.25
-wait
+wait $(jobs -p | grep -v "^$(pgrep -n -x keepdisplay.sh)$") 2>/dev/null  # NOT a bare wait: keepdisplay waits for us (2026-10-27 deadlock)
 log "pscreen done"
