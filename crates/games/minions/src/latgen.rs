@@ -154,6 +154,12 @@ pub struct GenConfig {
     /// target counts one per turn below it and its value target is the max
     /// initial value below it. No implicit records are implied.
     pub harvest_t2like: bool,
+    /// With `harvest_t2like`: count tier-2 descents instead of turns -- a
+    /// node qualifies with `harvest_min` sink returns below it and each kid's
+    /// prior target is the sink returns through it (2026-10-27: counting
+    /// distinct turns left spawn-stage nodes with a median of 1 turn below,
+    /// so t2like records were 88% fates and 0.5% spawns).
+    pub harvest_t2desc: bool,
     /// Harvested kid targets (0 = off): every node target also trains the
     /// matching kid output of each of the node's parents (the user's design,
     /// 2026-10-25). Kid (v, c) of harvested node P gets P + (v, c)'s own
@@ -1893,6 +1899,29 @@ impl Worker<'_> {
         src: u8,
         keep: impl Fn(&Key) -> bool,
     ) -> Result<()> {
+        // `harvest_t2desc`: tier-2 sink returns below each candidate node and
+        // through each of its kids (parallel to the node's kids).
+        let desc: std::collections::HashMap<u32, (f32, Vec<f32>)> =
+            match t1.nodes[x as usize].lattice.as_mut() {
+                Some(l) if self.cfg.harvest_t2desc => {
+                    let cand: Vec<u32> = (0..l.nodes.len() as u32)
+                        .filter(|&i| {
+                            let ln = &l.nodes[i as usize];
+                            ln.kind == Kind::Inner && ln.expanded && keep(&ln.key)
+                        })
+                        .collect();
+                    cand.into_iter()
+                        .map(|i| {
+                            let st = l.stats(i);
+                            (
+                                i,
+                                (st.sn as f32, st.skids.iter().map(|k| k.0 as f32).collect()),
+                            )
+                        })
+                        .collect()
+                }
+                _ => Default::default(),
+            };
         let nd = &t1.nodes[x as usize];
         let Some(lat) = nd.lattice.as_ref() else {
             return Ok(());
@@ -1923,7 +1952,7 @@ impl Worker<'_> {
             })
             .collect();
         let min = self.cfg.harvest_min as f32;
-        if turns.iter().map(|t| t.2).sum::<f32>() < min {
+        if !self.cfg.harvest_t2desc && turns.iter().map(|t| t.2).sum::<f32>() < min {
             return Ok(());
         }
         let lview = self.cfg.lview;
@@ -1932,14 +1961,18 @@ impl Worker<'_> {
         // parents.
         let mut trained: Vec<(Key, f32)> = Vec::new();
         let mut written: std::collections::HashSet<Key> = std::collections::HashSet::new();
-        for ln in &lat.nodes {
+        for (li, ln) in lat.nodes.iter().enumerate() {
             if ln.kind != Kind::Inner || !ln.expanded || !keep(&ln.key) {
                 continue;
             }
             let below: Vec<&(Key, f32, f32)> =
                 turns.iter().filter(|t| t.0.includes(&ln.key)).collect();
-            let n: f32 = below.iter().map(|t| t.2).sum();
-            if n < min {
+            let dsc = desc.get(&(li as u32));
+            let n: f32 = match dsc {
+                Some(d) => d.0,
+                None => below.iter().map(|t| t.2).sum(),
+            };
+            if n < min || below.is_empty() {
                 continue;
             }
             let tm = if self.cfg.harvest_t2like {
@@ -1960,8 +1993,9 @@ impl Worker<'_> {
             let kids = ln
                 .kids
                 .iter()
-                .filter(|kd| !kd.dead)
-                .map(|kd| {
+                .enumerate()
+                .filter(|(_, kd)| !kd.dead)
+                .map(|(ki, kd)| {
                     let kn: f32 = below
                         .iter()
                         .filter(|t| {
@@ -2014,7 +2048,9 @@ impl Worker<'_> {
                     };
                     // Node values only (no --harvest-kids): no visits either,
                     // so no prior targets from abandoned branches.
-                    let kn = if self.cfg.harvest_t2like
+                    let kn = if let Some(d) = dsc {
+                        d.1.get(ki).copied().unwrap_or(0.0)
+                    } else if self.cfg.harvest_t2like
                         || self.cfg.harvest_prior
                         || (self.cfg.harvest_kids && hk == 0)
                     {
