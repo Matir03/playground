@@ -14,7 +14,8 @@
 # GENH overrides the harvest flags (default: xchain2's per-child harvest with --harvest-min $HMIN); FREEZEBN=0 keeps
 # the control's BatchNorm handling. t2like (2026-10-27, user): GENH="--harvest-min 400 --harvest-t2like" -- tier-2
 # records built as tier 2's own (min widenings, max initial values, one count per turn), control recipe, ARM=K.
-# Usage: NAME=vp400 TAU=0.02 HMIN=400 xchain3.sh
+# Training window: as the control chain's -- 8 slots seeded with gen1358..1365's data, large-tree rounds replacing the
+# oldest (2026-10-27). Usage: NAME=vp400 TAU=0.02 HMIN=400 xchain3.sh
 cd /home/matir/playground
 : "${TAU:?set TAU}" "${NAME:?set NAME}"; ARM=${ARM:-N}; HMIN=${HMIN:-400}; ROUNDS=${ROUNDS:-8}; N1=${N1:-4000}; EMIN=${EMIN:-800}; FREEZEBN=${FREEZEBN:-1}; PRIORF=${PRIORF:-}
 WATCH=xchain3.sh setsid nohup scripts/minions/lattice537/chainexp/keepdisplay.sh < /dev/null > /dev/null 2>&1 &
@@ -74,7 +75,11 @@ for r in $(seq 1 $ROUNDS); do
   gen $O/data/x$r $O/nets/X$((r - 1)) $((9000 + r))
   [ -f $O/data/x$r/DONE ] || { log "gen x$r failed"; exit 1; }
   [ -f $O/data/x$r.t2stats ] || { $PY $S/xchain/t2stats.py $O/data/x$r > $O/data/x$r.t2stats 2>/dev/null; log "t2stats x$r: $(grep -v Warn $O/data/x$r.t2stats | grep -E ' t2h? ' | cut -c1-200 | tr '\n' '|')"; }
-  W=$(for g in $(seq $((r > 6 ? r - 5 : 1)) $r); do echo -n "$O/data/x$g "; done)
+  # The control's window (2026-10-27 fix): 8 slots seeded with the cycle data before gen1365 (gen1358..1365, as the
+  # control chain's CWIN); each large-tree round replaces the oldest seed generation. Without the seed, round 1 trained
+  # ~9 epochs on 7k t2like records and broke (0.156).
+  nx=$((r < 8 ? r : 8)); ns=$((8 - nx))
+  W="$(for g in $(seq $((1366 - ns)) 1365); do [ $ns -gt 0 ] && echo -n "$D/data/gen$g "; done)$(for g in $(seq $((r - nx + 1)) $r); do echo -n "$O/data/x$g "; done)"
   train $O/nets/X$r $O/nets/X$((r - 1)) $((9000 + r)) $W || { log "train X$r failed"; exit 1; }
   [ -f $O/nets/X$r.holdout/meta.json ] || holdout $O/nets/X$r
   case $r in 1|2|4|8|16|$ROUNDS)
