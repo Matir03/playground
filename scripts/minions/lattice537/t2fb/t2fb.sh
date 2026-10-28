@@ -7,7 +7,7 @@
 #  B. P0 replication: tier-2-only retrain from gen1365 (frozen trunk/BN, 134 steps on c15+c16) scored 0.641 vs gen1365
 #     on 64 random-opening games; now 128 balanced-opening games vs gen1365 and vs c16 (the jointly trained chain net).
 cd /home/matir/playground
-while pgrep -x ktest.sh > /dev/null; do sleep 30; done
+while pgrep -x ktest.sh > /dev/null || pgrep -x vsmoke.sh > /dev/null; do sleep 30; done
 WATCH=t2fb.sh setsid nohup scripts/minions/lattice537/chainexp/keepdisplay.sh < /dev/null > /dev/null 2>&1 &
 source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; S=scripts/minions/lattice537; O=$D/t2fb; BIN=$O/minions-engine; G=$D/nets/gen1365

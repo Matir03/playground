@@ -145,14 +145,19 @@ def read_chunk(path, magic, dtype):
 
 # Per record of the last load_t2 call: from a t2h/ (harvested) chunk.
 LOAD_T2_HARVESTED = np.zeros(0, bool)
+# Per record of the last load_t2 call: its rank targets (lattice-gen --rank-visits, `.rank` side files of t2r/: the
+# searched values of the turns found below the node, descending; NaN beyond those), or None if no chunk had any.
+RANKS = 512
+RANK_DTYPE = np.dtype([("m", "<u4"), ("v", "<f4", (RANKS,))])
+LOAD_T2_RANKS = None
 
 
 def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False):
     """Records and kids from each dir's `sub` (t2/, t2m/: rooted records
     with mean targets, t2b/: back-filled from tier 1); with `old`, only chunks with `.old` side files
     (--teacher-view) and those too."""
-    global LOAD_T2_HARVESTED
-    recs, kids, olds, harv = [], [], [], []
+    global LOAD_T2_HARVESTED, LOAD_T2_RANKS
+    recs, kids, olds, harv, ranks = [], [], [], [], []
     # A comma list (e.g. "t2,t2b") reads each; dirs without one skip it.
     paths = [p for d in dirs for sb in sub.split(",") for p in sorted(glob.glob(os.path.join(d, sb, "chunk_*.bin")))]
     for p in paths:
@@ -173,6 +178,13 @@ def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False):
             # Harvested kid targets off: those records train node values only.
             k = k.copy()
             k["q"] = -1
+        rk = p[:-4] + ".rank"
+        if os.path.exists(rk):
+            rr = read_chunk(rk, b"MLTR", RANK_DTYPE)
+            assert len(rr) == len(r), p
+            ranks.append(rr["v"].astype(np.float16))
+        else:
+            ranks.append(None)
         recs.append(r)
         kids.append(k)
         harv.append(np.full(len(r), os.path.basename(os.path.dirname(p)) == "t2h"))
@@ -181,6 +193,9 @@ def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False):
             assert len(o) == len(r), p
             olds.append(o)
     LOAD_T2_HARVESTED = np.concatenate(harv) if harv else np.zeros(0, bool)
+    LOAD_T2_RANKS = None
+    if any(x is not None for x in ranks):
+        LOAD_T2_RANKS = np.concatenate([x if x is not None else np.full((len(r), RANKS), np.nan, np.float16) for x, r in zip(ranks, recs)])
     if old:
         return np.concatenate(recs), np.concatenate(kids), np.concatenate(olds)
     return np.concatenate(recs), np.concatenate(kids)
@@ -583,7 +598,7 @@ def masked_bce(logit, y, m):
     return vloss(logit[m], y[m])
 
 
-def losses(trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=None, aux=None):
+def losses(trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=None, aux=None, rank=None):
     with torch.set_grad_enabled(grad_trunk and torch.is_grad_enabled()):
         rx = dense(ds.ract[idx], ds.rn[idx], ds.rscal[idx])
         h, _ = trunk(rx)
@@ -656,6 +671,10 @@ def losses(trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=None, aux=No
     l_node = masked_bce(v, ds.q[idx], qm)
     if cdf2 is not None and aux is not None:
         aux["cdf2"], aux["cdf2_cover"] = cdf2_terms(cdf2, t2, rec_of, flat, ds.kq[kid], km)
+    if rank is not None and aux is not None and getattr(ds, "ranks", None) is not None:
+        rt = rank_terms(rank, t2, ds, idx)
+        if rt is not None:
+            aux["rank"], aux["rank_cover"] = rt
     if counts:
         return l_prior, l_val, l_node, h_tgt, int(km.sum()), int(qm.sum())
     return l_prior, l_val, l_node, h_tgt
@@ -759,6 +778,44 @@ class Cdf2Head(nn.Module):
         if self.kind == "sh4":
             return torch.stack([flat(o[:, i * S : (i + 1) * S]) for i in range(4)], -1)
         return flat(o[:, :S]), flat(o[:, S:]).clamp(-6, 3)
+
+
+class RankHead(nn.Module):
+    """--rank-head (2026-10-27, user): per tier-2 node, the distribution of the k-th best searched value among the
+    turns found below it (k = 1..RANKS; lattice-gen --rank-visits: a rooted search's turns re-searched by tier 1 and
+    sorted), each a sinh-arcsinh distribution (sh4) trained by the 64-event BCE. Reads the tier-2 block features
+    detached (the nets are unchanged). Locations decrease with k: rank 1's, minus a cumulative softplus."""
+
+    def __init__(self, ch, ranks=RANKS):
+        super().__init__()
+        self.ranks = ranks
+        self.conv = nn.Conv2d(ch, 8, 1)
+        self.fc1 = nn.Linear(8 * CELLS, 256)
+        self.fc2 = nn.Linear(256, 4 * ranks)
+        nn.init.zeros_(self.fc2.weight)
+        with torch.no_grad():
+            b = self.fc2.bias.view(ranks, 4)
+            b.zero_()
+            b[0, 0] = 0.0  # rank 1 near even
+            b[1:, 0] = -4.0  # softplus(-4) ~ 0.018 logits per rank
+            b[:, 1] = 0.0
+
+    def forward(self, y):
+        o = self.fc2(F.relu(self.fc1(F.relu(self.conv(y.detach())).flatten(1)))).view(-1, self.ranks, 4)
+        mu = torch.cat([o[:, :1, 0], o[:, :1, 0] - torch.cumsum(F.softplus(o[:, 1:, 0]), 1)], 1)
+        return torch.cat([mu[..., None], o[..., 1:]], -1)
+
+
+def rank_terms(rank, t2, ds, idx):
+    """--rank-head: the 64-event BCE over the (record, rank) pairs of the batch with targets, and the share inside
+    the central 68.3% (0.683 when calibrated); None if the batch has none."""
+    y = ds.ranks[idx].float()
+    m = ~torch.isnan(y)
+    if not bool(m.any()):
+        return None
+    o = rank(t2.last_y)[m]
+    pit = sh4_pit(o, y[m])
+    return sh4_bce(o, y[m]), ((pit > 0.15866) & (pit < 0.84134)).float().mean()
 
 
 def kid_rank_loss(trunk, t2, ds, idx, tau, grad_trunk=True):
@@ -1040,6 +1097,7 @@ def main():
     ap.add_argument("--cdf", action="store_true", help="also train a 64-output head on the trunk image (detached) for P(tier-1 target > (k + 0.5) / 64), saved as cdf.pt and continued from the --init net's directory")
     ap.add_argument("--cdf2", action="store_true", help="also train a per-child logit-normal head on the tier-2 block features (detached) for the children's value targets, saved as cdf2.pt (continued from beside --init)")
     ap.add_argument("--cdf-kind", choices=("bins", "sh4"), default="sh4", help="the --cdf head: 64 thresholds (cdf.pt) or 4 sinh-arcsinh scalars (cdf_sh4.pt)")
+    ap.add_argument("--rank-head", action="store_true", help="also train the rank head (RankHead: the k-th best searched value below a node, k = 1..512, sh4) on records with .rank targets (t2r/), saved as rank.pt (continued from beside --init)")
     ap.add_argument("--cdf2-kind", choices=("ln", "sh4"), default="sh4", help="the --cdf2 head: logit-normal (cdf2.pt) or sinh-arcsinh (cdf2_sh4.pt)")
     ap.add_argument("--cdf-eval-every", type=int, default=20, help="early stopping for the --cdf/--cdf2 heads: every this many steps, their loss on held-out records; each keeps its best state of the run (the start included); 0 = off")
     ap.add_argument("--cdf-init", default="", help="cdf.pt to start the --cdf head from (default: beside --init)")
@@ -1090,6 +1148,15 @@ def main():
             print(f"cdf2 head from {src2}")
         else:
             print("cdf2 head from scratch")
+    rank = None
+    if args.rank_head:
+        rank = RankHead(ch).to(dev)
+        srcr = os.path.join(os.path.dirname(args.init), "rank.pt") if args.init else ""
+        if srcr and os.path.exists(srcr):
+            rank.load_state_dict(torch.load(srcr, map_location=dev))
+            print(f"rank head from {srcr}")
+        else:
+            print("rank head from scratch")
     cdf = None
     cdf_file = "cdf.pt" if args.cdf_kind == "bins" else "cdf_sh4.pt"
     if args.cdf:
@@ -1109,6 +1176,8 @@ def main():
             torch.save(cdf.state_dict(), os.path.join(args.out, cdf_file))
         if cdf2 is not None:
             torch.save(cdf2.state_dict(), os.path.join(args.out, cdf2_file))
+        if rank is not None:
+            torch.save(rank.state_dict(), os.path.join(args.out, "rank.pt"))
         export_onnx(trunk, t2, args.out, dev, args.value_prior_tau, args.t1_from_t2, args.t1_node, args.t1_trunk)
         # The tier-1 net alone, as a steps value net (steps-match etc.).
         steps_export_onnx(net1, args.out, dev)
@@ -1159,6 +1228,12 @@ def main():
         sys.exit(f"only {prior_share:.2%} of tier-2 records have prior targets (< --min-prior-share {args.min_prior_share}): "
                  "the prior would train on a handful of records per batch")
     ds = T2Set(recs, kids, dev, args.all_visit_targets, t2.slots)
+    ds.ranks = None
+    if LOAD_T2_RANKS is not None and len(LOAD_T2_RANKS) == len(recs):
+        ds.ranks = torch.from_numpy(LOAD_T2_RANKS).to(dev)
+        print(f"rank targets: {int((~np.isnan(LOAD_T2_RANKS[:, 0])).sum())} records, mean turns {float((~np.isnan(LOAD_T2_RANKS)).sum(1).mean()):.1f}")
+    elif rank is not None:
+        sys.exit("--rank-head: no .rank targets in the data (lattice-gen --rank-visits writes them in t2r/)")
     tv1 = None
     if lv_teacher:
         # Same view: no side files. Tier 1 (turn-start values, the t1
@@ -1370,6 +1445,8 @@ def main():
         groups.append({"params": list(cdf.parameters()), "lr": args.cdf_lr})
     if cdf2 is not None:
         groups.append({"params": list(cdf2.parameters()), "lr": args.cdf_lr})
+    if rank is not None:
+        groups.append({"params": list(rank.parameters()), "lr": args.cdf_lr})
     opt = torch.optim.AdamW(groups, lr=args.lr, weight_decay=args.wd)
     steps = 0 if args.average else max(int(args.epochs * len(tr) / args.batch), 1)
     if not args.average and args.steps_from == "other" and args.t2h_share > 0 and len(tr_h) and len(tr_o):
@@ -1392,21 +1469,28 @@ def main():
         with torch.no_grad():
             if cdf is not None and len(ho1):
                 out["cdf"] = cdf_loss(trunk, cdf, xs1, ys1, ho1[:8192]).item()
-            if cdf2 is not None and len(ho):
+            if (cdf2 is not None or rank is not None) and len(ho):
                 mods = list(trunk.modules()) + list(t2.modules())
                 modes = [m.training for m in mods]
                 trunk.eval()
                 t2.eval()
                 aux = {}
-                losses(trunk, t2, ds, ho[:2048], cdf2=cdf2, aux=aux)
+                hr = ho
+                if rank is not None and ds.ranks is not None:
+                    # Held-out records with rank targets first (they may be a small share).
+                    hm = ~torch.isnan(ds.ranks[ho, 0].float())
+                    hr = torch.cat([ho[hm], ho[~hm]])
+                losses(trunk, t2, ds, hr[:2048], cdf2=cdf2, aux=aux, rank=rank)
                 for m, t in zip(mods, modes):
                     m.training = t
                 if "cdf2" in aux:
                     out["cdf2"] = aux["cdf2"].item()
+                if "rank" in aux:
+                    out["rank"] = aux["rank"].item()
         return out
 
     # Early stopping for the distribution heads: each keeps its best held-out state of this run.
-    cdf_heads = {k: h for k, h in (("cdf", cdf), ("cdf2", cdf2)) if h is not None}
+    cdf_heads = {k: h for k, h in (("cdf", cdf), ("cdf2", cdf2), ("rank", rank)) if h is not None}
     cdf_best = {}
     if args.cdf_eval_every > 0 and cdf_heads:
         for k, v in cdf_val().items():
@@ -1424,7 +1508,7 @@ def main():
             continue
         idx = t2_batch()
         aux2 = {}
-        lp, lv, ln, _ = losses(trunk, t2, ds, idx, grad_trunk=not (args.freeze_trunk or args.t2_detach), cdf2=cdf2, aux=aux2)
+        lp, lv, ln, _ = losses(trunk, t2, ds, idx, grad_trunk=not (args.freeze_trunk or args.t2_detach), cdf2=cdf2, aux=aux2, rank=rank)
         lc = None
         if tv1 is not None:
             b1 = tr1[torch.randint(len(tr1), (args.t1_batch,), device=dev)]
@@ -1456,6 +1540,8 @@ def main():
             loss = loss + args.cdf_weight * lc
         if "cdf2" in aux2:
             loss = loss + args.cdf_weight * aux2["cdf2"]
+        if "rank" in aux2:
+            loss = loss + args.cdf_weight * aux2["rank"]
         lk = None
         if dsk is not None and len(trk):
             lk = kid_rank_loss(trunk, t2, dsk, trk[torch.randint(len(trk), (args.kid_rank_batch,), device=dev)], args.kid_rank_tau,
@@ -1465,7 +1551,7 @@ def main():
         opt.step()
         sched.step()
         if step % max(steps // 10, 1) == 0 or step == steps - 1:
-            cdf_s = (f" kid_rank {lk[0].item():.4f} kid_abs {lk[1].item():.4f} kid_node {lk[2].item():.4f}" if lk is not None else "") + (f" cdf {lc.item():.4f}" if lc is not None else "") + (f" cdf2 {aux2['cdf2'].item():.4f} cover {aux2['cdf2_cover'].item():.3f}" if "cdf2" in aux2 else "")
+            cdf_s = (f" kid_rank {lk[0].item():.4f} kid_abs {lk[1].item():.4f} kid_node {lk[2].item():.4f}" if lk is not None else "") + (f" cdf {lc.item():.4f}" if lc is not None else "") + (f" cdf2 {aux2['cdf2'].item():.4f} cover {aux2['cdf2_cover'].item():.3f}" if "cdf2" in aux2 else "") + (f" rank {aux2['rank'].item():.4f} cover {aux2['rank_cover'].item():.3f}" if "rank" in aux2 else "")
             print(f"step {step}/{steps} prior {lp.item():.4f} value {lv.item():.4f} node {ln.item():.4f} t1 {l1.item():.4f} energy {le.item():.4f}{cdf_s} ({time.time() - t0:.0f}s)", flush=True)
         if cdf_best and ((step + 1) % args.cdf_eval_every == 0 or step == steps - 1):
             for k, v in cdf_val().items():
