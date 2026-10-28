@@ -63,10 +63,12 @@ import json,sys; m=json.load(open(sys.argv[1]))['holdout_before']; print(' '.joi
 }
 cm() {  # cm <name> <a net> <b net> <seed> <pairs>: echoes the score
   [ -f $O/$1.done ] || { python3 $S/chunked_match.py $BIN steps-match --a pw=16/0.5:t1x=bp=inf$MVP:vprior=100:$2 \
-    --b pw=16/0.5:t1x=bp=inf$MVP:vprior=100:$3 --pairs $5 --n1 800 --threads 32 --seed $4 --opening-turns 2 --even-bid \
+    --b pw=16/0.5:t1x=bp=inf$MVP:vprior=100:$3 --pairs $5 --n1 800 --threads 32 --seed $4 $OPEN \
     --game-log $O/$1.jsonl > $O/$1.log 2>&1 && touch $O/$1.done; log "match $1: $(grep '^A score' $O/$1.log || tail -1 $O/$1.log)"; }
   grep -oP '^A score \K[0-9.]+' $O/$1.log
 }
+# Checks start from balanced openings when available (2026-10-27: random ones were mostly seat-decided).
+OPEN="--opening-turns 2 --even-bid"; [ -f $D/openings_even256.bin ] && OPEN="--openings $D/openings_even256.bin --even-bid"
 [ -d $O/nets/X0 ] || cp -r $G $O/nets/X0
 for r in $(seq 1 $ROUNDS); do
   gen $O/data/x$r $O/nets/X$((r - 1)) $((9000 + r))
@@ -84,8 +86,8 @@ for r in $(seq 1 $ROUNDS); do
       for f in 0.5 2; do
         t=$(python3 -c "print($TAU * $f)"); tn=tau${f}_X$r
         [ -f $O/$tn.done ] || { python3 $S/chunked_match.py $BIN steps-match --a pw=16/0.5:t1x=bp=inf+t2vp=$t:vprior=100:$O/nets/X$r \
-          --b pw=16/0.5:t1x=bp=inf$MVP:vprior=100:$O/nets/X$r --pairs 32 --n1 800 --threads 32 --seed $((4650 + r)) --opening-turns 2 \
-          --even-bid --game-log $O/$tn.jsonl > $O/$tn.log 2>&1 && touch $O/$tn.done
+          --b pw=16/0.5:t1x=bp=inf$MVP:vprior=100:$O/nets/X$r --pairs 32 --n1 800 --threads 32 --seed $((4650 + r)) $OPEN \
+          --game-log $O/$tn.jsonl > $O/$tn.log 2>&1 && touch $O/$tn.done
           log "tau check X$r: tau $t vs $TAU: $(grep '^A score' $O/$tn.log || tail -1 $O/$tn.log)"; }
       done
     fi;;

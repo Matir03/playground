@@ -7,7 +7,7 @@
 #   V4 vp800r  regular-size trees: 800 visits per base move, harvest-min 800 and energy 800 (user: like normal self-play with the cache)
 #   V2 vp800   value prior tau 0.02, harvest-min 800
 cd /home/matir/playground
-while pgrep -x pick2.sh > /dev/null || pgrep -x pscreen.sh > /dev/null || pgrep -x phase.sh > /dev/null; do sleep 30; done
+while pgrep -x pick2.sh > /dev/null || pgrep -x pscreen.sh > /dev/null || pgrep -x phase.sh > /dev/null || pgrep -x fopen.sh > /dev/null; do sleep 30; done
 D=data/models/minions/lattice537; S=scripts/minions/lattice537
 R=$D/xchain3/night.txt; mkdir -p $D/xchain3
 log() { echo "$(date +%H:%M) $*" >> $R; }
