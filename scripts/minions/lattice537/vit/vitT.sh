@@ -4,7 +4,10 @@
 # --vram-frac 0.85 (alone on the GPU). Same distillation as R (gen1365 teacher, c1-c16, 6000 steps); then holdout,
 # TensorRT smoke, throughput ABBA vs R, matches T vs R and T vs gen1365.
 cd /home/matir/playground
-while pgrep -x vit.sh > /dev/null; do sleep 30; done
+# 2026-10-28 12:23: still OOM at batch 256 -- the energy loss runs tier 2 over chunks of up to 2048 children (100k
+# tokens; transformer blocks keep ~6x a conv block's activations per token) -> energy chunks of 512 (256 at half
+# batch); chunks back-propagate separately, so the loss is the same. Queued after vord.sh.
+while pgrep -x vit.sh > /dev/null || pgrep -x vord.sh > /dev/null; do sleep 30; done
 WATCH=vitT.sh setsid nohup scripts/minions/lattice537/chainexp/keepdisplay.sh < /dev/null > /dev/null 2>&1 &
 source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; S=scripts/minions/lattice537; O=$D/vit; BIN=$O/minions-engine; G=$D/nets/gen1365; R=$O/results.txt
@@ -22,7 +25,7 @@ r,_=L.load_t2(sys.argv[1:], sub='t2,t2h'); print(len(r))" $CW); ep=$(python3 -c 
     ep2=$(python3 -c "print($ep * 1.0)")
     rm -rf "${O:?}/T.tmp"
     $PY python/minions_lattice_learner.py --data $CW --t2-sub t2,t2h --teacher $G --out $O/T.tmp --epochs $ep2 --seed 8401 --vram-frac 0.85 \
-      --batch $B --t1-batch $((B / 2)) --energy-batch $((B / 8)) \
+      --batch $B --t1-batch $((B / 2)) --energy-batch $((B / 8)) --energy-chunk-kids $B \
       --lview --t1-node --energy-weight 0.2 --energy-min-group-visits 800 --cdf --t1-arch pos:96x8:tf4 --arch 96x6:tf4 --lr 3e-4 > $O/T.train.log 2>&1 \
       && mv $O/T.tmp $O/T
     log "distill T (retry, batch $B): exit $? ($n records, $STEPS-step sample budget; $(grep '^step' $O/T.train.log | tail -1 | cut -c1-120))"
