@@ -339,7 +339,8 @@ pub struct GenConfig {
     pub rooted_keep: u32,
     pub rank_visits: u32,
     /// With `rank_visits`: also the ordered selections (t2v/ by visits then
-    /// value; t2l<i>/ by the lower bound at each of these c).
+    /// value; t2l<i>/ by the lower bound at each of these c, t2u<i>/ the same
+    /// turns with the lower bound as their values).
     pub rank_orders: bool,
     pub rank_lcb_c: Vec<f64>,
 }
@@ -866,6 +867,7 @@ struct Worker<'a> {
     t2r: Option<ChunkWriter>,
     t2v: Option<ChunkWriter>,
     t2l: Vec<ChunkWriter>,
+    t2u: Vec<ChunkWriter>,
     /// Back-filled tier-2 records ([`GenConfig::t2_backfill`]), in t2b/.
     t2b: Option<ChunkWriter>,
     /// Harvested tier-2 records ([`GenConfig::harvest_min`]), in t2h/.
@@ -1569,7 +1571,7 @@ impl Worker<'_> {
         if let Some(w) = self.t2m.as_mut() {
             w.flush()?;
         }
-        for w in self.t2l.iter_mut() {
+        for w in self.t2l.iter_mut().chain(self.t2u.iter_mut()) {
             w.flush()?;
         }
         for w in [
@@ -2771,13 +2773,27 @@ impl Worker<'_> {
                 }
             }
             for (i, &c) in self.cfg.rank_lcb_c.clone().iter().enumerate() {
-                let top = by(&|sk, v| {
+                let lcb = |sk: u32, v: f32| {
                     let n = f64::from(visits.get(&sk).copied().unwrap_or(0));
                     f64::from(v) - c * n_root.sqrt() / (1.0 + n)
-                });
+                };
+                let top = by(&lcb);
                 if let (Some(rec), Some(w)) = (
                     lat.rooted_record_from(job.at, &top, &self.cfg.rooted, false),
                     self.t2l.get_mut(i),
+                ) {
+                    encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
+                }
+                // The same selection with the lower bound itself (clamped to
+                // [0, 1]) as the turn values, so the targets are the ordering
+                // score (user, 2026-10-28) -- t2u<i>/.
+                let topm: Vec<(u32, f32)> = top
+                    .iter()
+                    .map(|&(sk, v)| (sk, lcb(sk, v).clamp(0.0, 1.0) as f32))
+                    .collect();
+                if let (Some(rec), Some(w)) = (
+                    lat.rooted_record_from(job.at, &topm, &self.cfg.rooted, false),
+                    self.t2u.get_mut(i),
                 ) {
                     encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
                 }
@@ -2988,7 +3004,7 @@ impl Worker<'_> {
         if let Some(w) = self.t2m.as_mut() {
             w.flush()?;
         }
-        for w in self.t2l.iter_mut() {
+        for w in self.t2l.iter_mut().chain(self.t2u.iter_mut()) {
             w.flush()?;
         }
         for w in [
@@ -3353,6 +3369,24 @@ fn make_worker<'a>(
         } else {
             Vec::new()
         },
+        t2u: if cfg.rooted_keep > 0 && cfg.rank_visits > 0 && cfg.rank_orders {
+            (0..cfg.rank_lcb_c.len())
+                .map(|i| {
+                    let mut x = ChunkWriter::new(
+                        t2_dir.with_file_name(format!("t2u{i}")),
+                        w,
+                        b"MLT2",
+                        T2_VERSION,
+                        T2_REC_BYTES,
+                        cfg.chunk_records,
+                    );
+                    x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
+                    x
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
         t2y: (cfg.rooted_keep > 0 && cfg.rank_visits > 0).then(|| {
             let mut x = ChunkWriter::new(
                 t2_dir.with_file_name("t2y"),
@@ -3462,6 +3496,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                 std::fs::create_dir_all(cfg.out.join("t2v"))?;
                 for i in 0..cfg.rank_lcb_c.len() {
                     std::fs::create_dir_all(cfg.out.join(format!("t2l{i}")))?;
+                    std::fs::create_dir_all(cfg.out.join(format!("t2u{i}")))?;
                 }
             }
             std::fs::create_dir_all(cfg.out.join("t2r"))?;

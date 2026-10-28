@@ -3,7 +3,8 @@
 # 0.141 -- an 800-visit pass over ~240 turns leaves most at one visit, so "best searched" favoured unexamined turns.
 # Instead order by visits then value (t2v), or by a PUCT-style lower bound value - c sqrt(N)/(1+n) (t2l0 c=0.01,
 # t2l1 c=0.03; a one-visit turn loses ~0.16 / ~0.48 at N~1040). Each keeps the best 512 of 1024 descents, targets at
-# searched values. Two fresh gen1365 generations (seeds 6103/6104), same recipe as t2var; tier-2-only retrains (P0
+# searched values; t2u0/t2u1 keep the t2l0/t2l1 turns but use the lower bound itself (clamped to [0,1]) as their
+# values, so tier 2 fits the ordering score (user: "should be like the PUCT value, not the actual value; try both"). Two fresh gen1365 generations (seeds 6103/6104), same recipe as t2var; tier-2-only retrains (P0
 # protocol) on t2 (control) and each ordering; matches vs the control (qprp2, 128 balanced games).
 cd /home/matir/playground
 while pgrep -x vit.sh > /dev/null || pgrep -x vitT.sh > /dev/null || pgrep -x vgen2.sh > /dev/null; do sleep 30; done
@@ -27,8 +28,8 @@ r,_=L.load_t2(sys.argv[2:], sub=sys.argv[1]); print(len(r))" "$@" 2>/dev/null ||
 # Smoke: every ordered directory must fill.
 if [ ! -f $O/smoke.ok ]; then
   gen smoke 6100 150
-  for sub in t2 t2v t2l0 t2l1; do log "smoke $sub records: $(count $sub $O/smoke)"; done
-  [ "$(count t2v $O/smoke)" -gt 0 ] && [ "$(count t2l1 $O/smoke)" -gt 0 ] && touch $O/smoke.ok || { log "smoke FAILED"; exit 1; }
+  for sub in t2 t2v t2l0 t2l1 t2u0 t2u1; do log "smoke $sub records: $(count $sub $O/smoke)"; done
+  [ "$(count t2v $O/smoke)" -gt 0 ] && [ "$(count t2l1 $O/smoke)" -gt 0 ] && [ "$(count t2u1 $O/smoke)" -gt 0 ] && touch $O/smoke.ok || { log "smoke FAILED"; exit 1; }
 fi
 gen g1 6103 9000; gen g2 6104 9000
 DATA="$O/g1 $O/g2"
@@ -41,7 +42,7 @@ train() {  # train <sub>
     --seed 8101 $LEARN > $O/$name.train.log 2>&1 && mv $O/$name.tmp $O/$name
   log "train $name: exit $? ($n records)"
 }
-for sub in t2 t2v t2l0 t2l1; do train $sub; done
+for sub in t2 t2v t2l0 t2l1 t2u0 t2u1; do train $sub; done
 OPEN="--openings $D/openings_even256.bin --even-bid"; QP="pw=16/0.5:quickp:t1x=bp=inf+rp=0.5+rl=2:vprior=100"
 match() {  # name a b seed
   [ -f $O/$1.done ] && return
@@ -53,4 +54,6 @@ match() {  # name a b seed
 match R_t2v_vs_R_t2 $O/R_t2v $O/R_t2 6301
 match R_t2l0_vs_R_t2 $O/R_t2l0 $O/R_t2 6302
 match R_t2l1_vs_R_t2 $O/R_t2l1 $O/R_t2 6303
+match R_t2u0_vs_R_t2 $O/R_t2u0 $O/R_t2 6304
+match R_t2u1_vs_R_t2 $O/R_t2u1 $O/R_t2 6305
 log "vord done"
