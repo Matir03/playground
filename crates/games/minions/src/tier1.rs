@@ -128,6 +128,15 @@ pub struct T1Params {
     /// prefix (fates complete) to look for other moves; drawn before
     /// `reuse_p`.
     pub reuse_p1: f32,
+    /// Reuse draws ignore the tier-1 search (2026-10-27, user: does tier-1
+    /// feedback matter for tier 2?): each child's draw centres on its static
+    /// (first) value with the one-visit spread, not its searched value.
+    pub reuse_static: bool,
+    /// > 0: the root's widening rule counts at least this many visits, so
+    /// with the search's budget every root candidate is produced before any
+    /// tier-1 selection (2026-10-27, user: pre-produce the candidates from
+    /// the visit count; reuse draws then see static values only).
+    pub pw_final: u32,
     /// > 0: with this probability a widening starts from a lattice FRONTIER
     /// node (an unexpanded kid of an expanded node; 2026-10-25, user's
     /// tier-2 design): the one most likely to beat the node's target v* (the
@@ -299,6 +308,8 @@ impl Default for T1Params {
             reuse_p: 0.0,
             reuse_level: 1,
             reuse_p1: 0.0,
+            reuse_static: false,
+            pw_final: 0,
             frontier_p: 0.0,
             frontier_sd: 0.5,
             frontier_bias: -0.31,
@@ -1139,6 +1150,16 @@ impl Tier1 {
         }
     }
 
+    /// The visit count node `t`'s widening rule uses: at the root at least
+    /// [`T1Params::pw_final`].
+    fn pw_count(&self, t: u32) -> u32 {
+        if t == 0 {
+            self.pw_visits(t).max(self.params.pw_final)
+        } else {
+            self.pw_visits(t)
+        }
+    }
+
     /// Node `t`'s widening constants ([`T1Params::pw_c_deep`]).
     fn pw_at(&self, t: u32) -> (f32, f32) {
         let p = &self.params;
@@ -1164,7 +1185,7 @@ impl Tier1 {
             return !self.focus_dead && ((kids + nd.widening) as f64) < k;
         }
         let (pc, pa) = self.pw_at(t);
-        let k = (f64::from(pc) * f64::from(self.pw_visits(t).max(1)).powf(f64::from(pa))).ceil();
+        let k = (f64::from(pc) * f64::from(self.pw_count(t).max(1)).powf(f64::from(pa))).ceil();
         !nd.widen_done && ((nd.children.len() + nd.widening as usize) as f64) < k
     }
 
@@ -1204,7 +1225,7 @@ impl Tier1 {
             return nd.widening > 0 && !self.focus_dead && (kids as f64) < k;
         }
         let (pc, pa) = self.pw_at(t);
-        let k = (f64::from(pc) * f64::from(self.pw_visits(t).max(1)).powf(f64::from(pa))).ceil();
+        let k = (f64::from(pc) * f64::from(self.pw_count(t).max(1)).powf(f64::from(pa))).ceil();
         nd.widening > 0 && !nd.widen_done && (nd.children.len() as f64) < k
     }
 
@@ -2025,10 +2046,16 @@ impl Tier1 {
             if x == NONE || cn.terminal.is_some() || l.nodes[x as usize].kind == Kind::Dead {
                 continue;
             }
-            let sd = (a / f64::from(cn.n.max(1)) + b).sqrt();
+            let (n, q) = if p.reuse_static {
+                let v0 = cn.log.first().map_or(cn.q(), |e| f64::from(e.1));
+                (1, v0)
+            } else {
+                (cn.n.max(1), cn.q())
+            };
+            let sd = (a / f64::from(n) + b).sqrt();
             let (u, v): (f64, f64) = (self.rng.gen::<f64>().max(1e-12), self.rng.gen());
             let z = (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos();
-            let draw = 1.0 - cn.q() + sd * z;
+            let draw = 1.0 - q + sd * z;
             if draw > best.0 {
                 best = (draw, Some(x));
             }
