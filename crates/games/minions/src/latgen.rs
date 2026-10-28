@@ -2655,6 +2655,24 @@ impl Worker<'_> {
             let from = t1.nodes[0].state.clone();
             self.log_end(salt, Some(&from), &last)?;
             out.push(self.new_game()?);
+        } else if self.cfg.keep_tree {
+            // The played turn's search goes on as the next turn's (its
+            // visits count toward the next budget).
+            let s = child.state.clone();
+            let mut t = std::mem::replace(t1, Tier1::new(s, self.cfg.t1.clone()));
+            t.reroot(pick);
+            let started = t.nodes[0].n.saturating_sub(1).min(self.step_budget());
+            self.c.kept_turns.fetch_add(1, Relaxed);
+            self.c.kept_visits.fetch_add(u64::from(started), Relaxed);
+            out.push(Task::Search {
+                t1: t,
+                started,
+                vis: Vec::new(),
+                step: 0,
+                recorded: NONE,
+                cur: 0,
+                trail: Vec::new(),
+            });
         } else {
             let s = child.state.clone();
             let lat = child.lattice.take();
