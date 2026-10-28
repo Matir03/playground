@@ -13,7 +13,7 @@ timeout 1500 $BIN lattice-gen --out $O/smoke --onnx $G --secs 60 --start-turn-me
   --lview --value-prior-tau 100 $GEN_FLAGS > $O/smoke.log 2>&1
 echo "$(date +%H:%M) smoke gen exit $?: $(grep 'tier-2 phase' $O/smoke.log | grep searched | tail -1)" >> $R
 ok=1
-for sub in t2 t2x t2y t2r t2c t2xc t2yc; do
+for sub in t2 t2x t2y t2r; do
   n=$(ls $O/smoke/$sub/chunk_*.bin 2>/dev/null | wc -l); echo "  $sub chunks $n" >> $R; [ $n -gt 0 ] || ok=0
 done
 nr=$(ls $O/smoke/t2r/chunk_*.rank 2>/dev/null | wc -l); echo "  t2r rank files $nr" >> $R; [ $nr -gt 0 ] || ok=0

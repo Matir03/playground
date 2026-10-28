@@ -1,10 +1,11 @@
 #!/bin/bash
 # Tier-2 target variants (2026-10-27, user). Two generations of gen1365 data with the control recipe, except each rooted
 # node gets 1024 descents (--rooted-keep 512) and a tier-1 pass of 800 visits over its found turns (--rank-visits 800):
-#   t2  / t2c   the first 512 descents (today's records)          softmax(best/0.02) priors / descent-share priors
-#   t2x / t2xc  the best 512 of 1024 by static value
-#   t2y / t2yc  the best 512 by searched value (tier-1 pass), values searched
-#   t2r         all 1024 at searched values + rank targets (for the rank head)
+#   t2   the first 512 descents (today's records)
+#   t2x  the best 512 of 1024 by static value
+#   t2y  the best 512 by searched value (tier-1 pass), values searched
+#   t2r  all 1024 at searched values + rank targets (for the rank head)
+# Priors are the control's per-cell softmax(best / 0.02) throughout (user, 2026-10-27: no count-based priors).
 # Then: tier-2-only retrains from gen1365 on each (P0 protocol: frozen trunk/BN, 134 steps), matches (qprp2 search,
 # 128 balanced-opening games): R_t2 vs gen1365, every other variant vs R_t2; and the rank + best-below heads fitted on t2r.
 cd /home/matir/playground
@@ -46,7 +47,7 @@ r,_=L.load_t2(sys.argv[2:], sub=sys.argv[1]); print(len(r))" $1 $DATA); local ep
     --seed 8101 $LEARN > $O/$name.train.log 2>&1 && mv $O/$name.tmp $O/$name
   log "train $name: exit $? ($n records)"
 }
-for sub in t2 t2x t2y t2c t2xc t2yc; do train $sub; done
+for sub in t2 t2x t2y; do train $sub; done
 OPEN="--openings $D/openings_even256.bin --even-bid"; QP="pw=16/0.5:quickp:t1x=bp=inf+rp=0.5+rl=2:vprior=100"
 match() {  # name a b seed
   [ -f $O/$1.done ] && return
@@ -58,7 +59,4 @@ match() {  # name a b seed
 match R_t2_vs_1365 $O/R_t2 $G 6201
 match R_t2x_vs_R_t2 $O/R_t2x $O/R_t2 6202
 match R_t2y_vs_R_t2 $O/R_t2y $O/R_t2 6203
-match R_t2c_vs_R_t2 $O/R_t2c $O/R_t2 6204
-match R_t2xc_vs_R_t2 $O/R_t2xc $O/R_t2 6205
-match R_t2yc_vs_R_t2 $O/R_t2yc $O/R_t2 6206
 log "vgen done"
