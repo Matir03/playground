@@ -8,7 +8,7 @@
 # Baseline Rb = R with its BN re-estimated on t2b (search-expanded nodes; J2 showed that is as good as frozen BN).
 # Each: bn8 holdout, then 128 balanced games vs Rb (qprp2). Also Rb vs R (the recal choice on a from-scratch net).
 cd /home/matir/playground
-while pgrep -x vit.sh > /dev/null || pgrep -x vitT.sh > /dev/null || pgrep -x vord.sh > /dev/null; do sleep 30; done
+while pgrep -x vit.sh > /dev/null || pgrep -x vitT.sh > /dev/null || pgrep -x vord.sh > /dev/null || pgrep -x t2r.sh > /dev/null; do sleep 30; done
 WATCH=vnorm.sh setsid nohup scripts/minions/lattice537/chainexp/keepdisplay.sh < /dev/null > /dev/null 2>&1 &
 source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; S=scripts/minions/lattice537; O=$D/norm; BIN=$O/minions-engine; G=$D/nets/gen1365; R=$O/results.txt
