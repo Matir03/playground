@@ -699,6 +699,16 @@ pub struct Lattice {
     /// get log_softmax(v / tau) over their expansion values instead of the
     /// net's prior logits (PUCT, quick descents and path priors all use it).
     pub value_prior_tau: f32,
+    /// Tier-2 PUCT's Q (2026-10-27, user's tier-2 story): 0 the mean of the
+    /// returns through the kid; 1 the kid's own net value only (no history);
+    /// 2 an EWMA (`q_alpha`) of the values of the turns first found through
+    /// the kid, in discovery order (what the next widening below it may
+    /// find; sink values are static, so it updates on each new sink along
+    /// the descent's path), the kid's value before its first.
+    pub q_mode: u8,
+    pub q_alpha: f32,
+    /// `q_mode` 2: the EWMA by (node, kid).
+    q_ewma: HashMap<u64, f32>,
     /// With `quick`: the stages whose nodes descend quickly (bit 0 fates,
     /// 1 moves, 2 spawns; 0 = every stage); elsewhere plain PUCT. 2026-10-25:
     /// 73% of root-lattice expansions were spawn-stage chains in which every
@@ -1010,6 +1020,9 @@ impl Lattice {
             trunk: None,
             quick: false,
             value_prior_tau: 0.0,
+            q_mode: 0,
+            q_alpha: 0.25,
+            q_ewma: HashMap::new(),
             quick_stages: 0,
             quick_visited_plain: false,
             shadow_quick: false,
@@ -2109,6 +2122,27 @@ impl Lattice {
         st
     }
 
+    /// Kid `i` of `p`'s Q for PUCT ([`Self::q_mode`]): `v` its net value,
+    /// `n` / `w` its returns.
+    fn kid_q(&self, p: u32, i: usize, v: f32, n: f64, w: f64) -> f64 {
+        match self.q_mode {
+            1 => f64::from(v),
+            2 => self
+                .q_ewma
+                .get(&(u64::from(p) << 16 | i as u64))
+                .map_or(if n > 0.0 { w / n } else { f64::from(v) }, |&e| {
+                    f64::from(e)
+                }),
+            _ => {
+                if n > 0.0 {
+                    w / n
+                } else {
+                    f64::from(v)
+                }
+            }
+        }
+    }
+
     /// PUCT over the live kids of expanded node `p`. Each variable's kids
     /// are their own set, with priors summing to 1 within it (not
     /// normalized over all kids): one comparison over every kid just picks
@@ -2125,7 +2159,7 @@ impl Lattice {
                 continue;
             }
             let (n, w) = st.kids[i];
-            let q = if n > 0.0 { w / n } else { f64::from(k.v) };
+            let q = self.kid_q(p, i, k.v, n, w);
             let prior = f64::from(k.logp).exp();
             let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
             if u > best_u {
@@ -2164,7 +2198,7 @@ impl Lattice {
                 continue;
             }
             let (n, w) = st.qkids[i];
-            let q = if n > 0.0 { w / n } else { f64::from(k.v) };
+            let q = self.kid_q(p, i, k.v, n, w);
             let u = q + f64::from(c_puct) * f64::from(k.logp).exp() * sq / (1.0 + n);
             if u > best_u {
                 best_u = u;
@@ -2364,6 +2398,15 @@ impl Lattice {
                     let fresh = node.lp_n == 0;
                     node.lp_sum += cur.lp;
                     node.lp_n += 1;
+                    if fresh && self.q_mode == 2 {
+                        let a = self.q_alpha;
+                        for &(p, k) in &cur.path {
+                            self.q_ewma
+                                .entry(u64::from(p) << 16 | u64::from(k))
+                                .and_modify(|e| *e += a * (v - *e))
+                                .or_insert(v);
+                        }
+                    }
                     self.stats.descents += 1;
                     if !cur.shadow.is_empty() {
                         let key = self.nodes[n as usize].key;

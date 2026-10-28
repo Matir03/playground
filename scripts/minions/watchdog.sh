@@ -4,7 +4,7 @@
 # (default 3600) with a status line, or as soon as the GPU has been idle for IDLE_MIN minutes (default 10) while any
 # queued experiment script is alive (a hang), or when no queued script is left. Run it in the background, re-arm on exit.
 HEARTBEAT=${HEARTBEAT:-3600}; IDLE_MIN=${IDLE_MIN:-10}
-PAT='t2fb.sh|ktest.sh|pscreen.sh|pick2.sh|phase.sh|xnight.sh|xnight2.sh|xchain3.sh|xchain2.sh|xchain.sh|bsn.sh|bsnw[0-9]*.sh|t2vp[0-9]*.sh|xscreen.sh|bsnw12_xy.sh|bsso_xy.sh'
+PAT='t2q.sh|t2fb.sh|ktest.sh|pscreen.sh|pick2.sh|phase.sh|xnight.sh|xnight2.sh|xchain3.sh|xchain2.sh|xchain.sh|bsn.sh|bsnw[0-9]*.sh|t2vp[0-9]*.sh|xscreen.sh|bsnw12_xy.sh|bsso_xy.sh'
 start=$(date +%s); idle=0
 while true; do
   alive=$(pgrep -xa "$PAT" | awk '{print $NF}' | xargs -n1 basename 2>/dev/null | tr '\n' ' ')
