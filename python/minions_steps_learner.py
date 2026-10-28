@@ -154,6 +154,67 @@ class ResBlock(nn.Module):
         return F.relu(x + y)
 
 
+class RMSNorm(nn.Module):
+    def __init__(self, ch, eps=1e-6):
+        super().__init__()
+        self.w = nn.Parameter(torch.ones(ch))
+        self.eps = eps
+
+    def forward(self, x):
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps) * self.w
+
+
+def rope2d(n, head_dim, base=100.0):
+    """Axial 2D rotary embedding tables for an n x n board, one token per cell (row-major): the first half of a
+    head's dims rotate with the row, the second with the column. Returns cos, sin [n*n, head_dim]."""
+    half = head_dim // 2
+    assert half % 2 == 0, head_dim
+    freq = base ** (-torch.arange(0, half, 2, dtype=torch.float32) / half)  # [half/2]
+    r = torch.arange(n, dtype=torch.float32).repeat_interleave(n)
+    c = torch.arange(n, dtype=torch.float32).repeat(n)
+    ang = torch.cat([torch.outer(r, freq), torch.outer(c, freq)], 1)  # [n*n, half]
+    ang = torch.cat([ang, ang], 1)  # pairs (i, i + head_dim/2) share an angle
+    return ang.cos(), ang.sin()
+
+
+class TfBlock(nn.Module):
+    """A transformer block on the board image (2026-10-28; KataGo moved to transformers in 2026: cells as tokens,
+    RoPE, gated FFN, no batch statistics): pre-norm RMSNorm, multi-head self-attention over the cells with axial 2D
+    RoPE, then a SwiGLU FFN. Takes and returns [B, C, H, W] like a ResBlock. The output projections start at zero,
+    so a fresh block is the identity."""
+
+    def __init__(self, ch, heads=4, ffn_mult=8 / 3):
+        super().__init__()
+        assert ch % heads == 0, (ch, heads)
+        self.heads, self.hd = heads, ch // heads
+        self.n1, self.n2 = RMSNorm(ch), RMSNorm(ch)
+        self.qkv = nn.Linear(ch, 3 * ch, bias=False)
+        self.o = nn.Linear(ch, ch, bias=False)
+        hid = int(round(ch * ffn_mult / 8)) * 8
+        self.up = nn.Linear(ch, 2 * hid, bias=False)
+        self.down = nn.Linear(hid, ch, bias=False)
+        nn.init.zeros_(self.o.weight)
+        nn.init.zeros_(self.down.weight)
+        cos, sin = rope2d(N, self.hd)
+        self.register_buffer("cos", cos, persistent=False)
+        self.register_buffer("sin", sin, persistent=False)
+
+    def rot(self, x):
+        h = self.hd // 2
+        return x * self.cos + torch.cat([-x[..., h:], x[..., :h]], -1) * self.sin
+
+    def forward(self, x):
+        b, c, hh, ww = x.shape
+        t = x.flatten(2).transpose(1, 2)  # [B, T, C]
+        q, k, v = self.qkv(self.n1(t)).view(b, -1, 3, self.heads, self.hd).permute(2, 0, 3, 1, 4).unbind(0)  # [B, h, T, hd]
+        q, k = self.rot(q), self.rot(k)
+        a = torch.softmax(q @ k.transpose(-1, -2) * self.hd ** -0.5, -1)
+        t = t + self.o((a @ v).transpose(1, 2).reshape(b, -1, c))
+        g, u = self.up(self.n2(t)).chunk(2, -1)
+        t = t + self.down(F.silu(g) * u)
+        return t.transpose(1, 2).reshape(b, c, hh, ww)
+
+
 class ValueHead(nn.Module):
     def __init__(self, ch):
         super().__init__()

@@ -58,6 +58,7 @@ from minions_steps_learner import (
     SPARSE_DIM,
     SPARSE_PLANES,
     ResBlock,
+    TfBlock,
     ResNet,
     SparseSet,
     build,
@@ -261,10 +262,22 @@ def has_gpool(path):
     return bool(path) and os.path.exists(path) and any(".gp." in k for k in torch.load(path, map_location="cpu"))
 
 
+def parse_arch(arch):
+    """"CHxBLOCKS" (ResBlocks) or "CHxBLOCKS:tfHEADS" (TfBlocks with that many heads) -> (ch, blocks, heads; 0 = ResNet)."""
+    body, _, kind = arch.partition(":")
+    ch, blocks = (int(v) for v in body.split("x"))
+    heads = int(kind[2:]) if kind.startswith("tf") else 0
+    assert kind == "" or heads > 0, arch
+    return ch, blocks, heads
+
+
 def build_t1(arch):
     if arch.startswith("pos:"):
-        ch, blocks = (int(v) for v in arch[4:].split("x"))
-        return PosNet(ch, blocks)
+        ch, blocks, heads = parse_arch(arch[4:])
+        net = PosNet(ch, blocks)
+        if heads:
+            net.blocks = nn.Sequential(*[TfBlock(ch, heads) for _ in range(blocks)])
+        return net
     return build(arch)
 
 
@@ -308,7 +321,7 @@ class Trunk(nn.Module):
 
 
 class T2Net(nn.Module):
-    def __init__(self, c_trunk, ch, blocks, lview=False):
+    def __init__(self, c_trunk, ch, blocks, lview=False, heads=0):
         super().__init__()
         self.lview = lview
         self.slots = SLOTS = LV_SLOTS if lview else globals()["SLOTS"]
@@ -318,7 +331,7 @@ class T2Net(nn.Module):
         self.inp = nn.Sequential(
             nn.Conv2d(c_trunk + SPARSE_PLANES + N_SCALARS, ch, 1, bias=False), nn.BatchNorm2d(ch), nn.ReLU()
         )
-        self.blocks = nn.Sequential(*[ResBlock(ch) for _ in range(blocks)])
+        self.blocks = nn.Sequential(*[TfBlock(ch, heads) if heads else ResBlock(ch) for _ in range(blocks)])
         self.kid = nn.Conv2d(ch, 2 * SLOTS, 1)
         self.vconv = nn.Sequential(nn.Conv2d(ch, 4, 1, bias=False), nn.BatchNorm2d(4), nn.ReLU())
         self.vfc = nn.Sequential(nn.Linear(4 * CELLS, 64), nn.ReLU(), nn.Linear(64, self.n_scalar))
@@ -1150,8 +1163,8 @@ def main():
         load_lenient(net1, sd, "tier 1")
     trunk = Trunk(net1).to(dev)
     c_trunk = net1.stem[0].out_channels
-    ch, blocks = (int(v) for v in args.arch.split("x"))
-    t2 = T2Net(c_trunk, ch, blocks, args.lview).to(dev)
+    ch, blocks, heads = parse_arch(args.arch)
+    t2 = T2Net(c_trunk, ch, blocks, args.lview, heads).to(dev)
     if args.init:
         load_lenient(t2, translate_t2(torch.load(args.init, map_location=dev), args.lview), "tier 2")
     v1net = RootValue(trunk, t2, args.t1_node) if (args.t1_from_t2 or args.lview) and not args.t1_trunk else net1
@@ -1259,10 +1272,10 @@ def main():
         # Same view: no side files. Tier 1 (turn-start values, the t1
         # records) matches the teacher's tier 1 too.
         tn1 = build_t1(tm["t1_arch"]).to(dev)
-        tn1.load_state_dict(torch.load(os.path.join(args.teacher, "net.pt"), map_location=dev))
-        tch, tbl = (int(v) for v in tm["arch"].split("x"))
-        tt2 = T2Net(tn1.stem[0].out_channels, tch, tbl, True).to(dev)
-        tt2.load_state_dict(translate_t2(torch.load(os.path.join(args.teacher, "t2.pt"), map_location=dev), True))
+        load_lenient(tn1, torch.load(os.path.join(args.teacher, "net.pt"), map_location=dev), "teacher tier 1")
+        tch, tbl, thd = parse_arch(tm["arch"])
+        tt2 = T2Net(tn1.stem[0].out_channels, tch, tbl, True, thd).to(dev)
+        load_lenient(tt2, translate_t2(torch.load(os.path.join(args.teacher, "t2.pt"), map_location=dev), True), "teacher tier 2")
         ds.teacher = (Trunk(tn1).eval(), tt2.eval())
         ds.teacher_lview = True
         tv1 = RootValue(ds.teacher[0], tt2, args.t1_node).eval()
@@ -1270,10 +1283,10 @@ def main():
         ds.set_old(old, dev)
         del old
         tn1 = build_t1(tm["t1_arch"]).to(dev)
-        tn1.load_state_dict(torch.load(os.path.join(args.teacher, "net.pt"), map_location=dev))
-        tch, tbl = (int(v) for v in tm["arch"].split("x"))
-        tt2 = T2Net(tn1.stem[0].out_channels, tch, tbl).to(dev)
-        tt2.load_state_dict(torch.load(os.path.join(args.teacher, "t2.pt"), map_location=dev))
+        load_lenient(tn1, torch.load(os.path.join(args.teacher, "net.pt"), map_location=dev), "teacher tier 1")
+        tch, tbl, thd = parse_arch(tm["arch"])
+        tt2 = T2Net(tn1.stem[0].out_channels, tch, tbl, heads=thd).to(dev)
+        load_lenient(tt2, torch.load(os.path.join(args.teacher, "t2.pt"), map_location=dev), "teacher tier 2")
         assert tm.get("t1_from_t2"), "teacher's tier-1 value must be its tier-2 root value"
         ds.teacher = (Trunk(tn1).eval(), tt2.eval())
     es = ESet(root_groups(load_energy(args.data), args.energy_min_group_visits), dev) if args.lview else None
