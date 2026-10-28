@@ -1288,14 +1288,15 @@ impl Tier1 {
         self.nodes[0].widen_done = true;
     }
 
-    /// The root's children: (sink, searched value for the root's mover).
-    pub fn root_values(&self) -> Vec<(u32, f32)> {
+    /// The root's children: (sink, searched value for the root's mover,
+    /// visits).
+    pub fn root_values(&self) -> Vec<(u32, f32, u32)> {
         self.nodes[0]
             .children
             .iter()
             .map(|&c| {
                 let cn = &self.nodes[c as usize];
-                (cn.sink, (1.0 - cn.q()) as f32)
+                (cn.sink, (1.0 - cn.q()) as f32, cn.n)
             })
             .collect()
     }

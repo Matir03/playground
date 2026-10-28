@@ -338,6 +338,10 @@ pub struct GenConfig {
     /// up to `RANKS`) in a `.rank` side file.
     pub rooted_keep: u32,
     pub rank_visits: u32,
+    /// With `rank_visits`: also the ordered selections (t2v/ by visits then
+    /// value; t2l<i>/ by the lower bound at each of these c).
+    pub rank_orders: bool,
+    pub rank_lcb_c: Vec<f64>,
 }
 
 /// The `keep` descents with the highest values (all if fewer), in order.
@@ -860,6 +864,8 @@ struct Worker<'a> {
     t2x: Option<ChunkWriter>,
     t2y: Option<ChunkWriter>,
     t2r: Option<ChunkWriter>,
+    t2v: Option<ChunkWriter>,
+    t2l: Vec<ChunkWriter>,
     /// Back-filled tier-2 records ([`GenConfig::t2_backfill`]), in t2b/.
     t2b: Option<ChunkWriter>,
     /// Harvested tier-2 records ([`GenConfig::harvest_min`]), in t2h/.
@@ -1563,9 +1569,17 @@ impl Worker<'_> {
         if let Some(w) = self.t2m.as_mut() {
             w.flush()?;
         }
-        for w in [self.t2x.as_mut(), self.t2y.as_mut(), self.t2r.as_mut()]
-            .into_iter()
-            .flatten()
+        for w in self.t2l.iter_mut() {
+            w.flush()?;
+        }
+        for w in [
+            self.t2x.as_mut(),
+            self.t2y.as_mut(),
+            self.t2r.as_mut(),
+            self.t2v.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
         {
             w.flush()?;
         }
@@ -2699,7 +2713,8 @@ impl Worker<'_> {
     /// A rank pass is over: the t2y/ and t2r/ records of its rooted node
     /// from the turns' searched values ([`GenConfig::rank_visits`]).
     fn rank_done(&mut self, t1: &mut Tier1, job: &RankJob) -> Result<Next> {
-        let searched: HashMap<u32, f32> = t1.root_values().into_iter().collect();
+        let rv = t1.root_values();
+        let searched: HashMap<u32, f32> = rv.iter().map(|x| (x.0, x.1)).collect();
         let sinks: Vec<(u32, f32)> = job
             .sinks
             .iter()
@@ -2732,6 +2747,41 @@ impl Worker<'_> {
             }
             encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
             self.c.rank_records.fetch_add(1, Relaxed);
+        }
+        // Ordered selections (2026-10-28, user: sorting by searched value
+        // favoured unexamined turns): the best `rooted_keep` descents by the
+        // turn's (visits, then value) in t2v/, and by a PUCT-style lower bound
+        // value - c sqrt(N) / (1 + visits) for each `rank_lcb_c` in t2l<i>/;
+        // targets at the searched values.
+        if self.t2v.is_some() || !self.t2l.is_empty() {
+            let n_root: f64 = rv.iter().map(|x| f64::from(x.2)).sum::<f64>().max(1.0);
+            let visits: HashMap<u32, u32> = rv.iter().map(|x| (x.0, x.2)).collect();
+            let by = |key: &dyn Fn(u32, f32) -> f64| -> Vec<(u32, f32)> {
+                let mut v = sinks.clone();
+                v.sort_by(|a, b| key(b.0, b.1).total_cmp(&key(a.0, a.1)));
+                v.truncate(keep);
+                v
+            };
+            if let Some(w) = self.t2v.as_mut() {
+                let top = by(&|sk, v| {
+                    f64::from(visits.get(&sk).copied().unwrap_or(0)) * 4.0 + f64::from(v)
+                });
+                if let Some(rec) = lat.rooted_record_from(job.at, &top, &self.cfg.rooted, false) {
+                    encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
+                }
+            }
+            for (i, &c) in self.cfg.rank_lcb_c.clone().iter().enumerate() {
+                let top = by(&|sk, v| {
+                    let n = f64::from(visits.get(&sk).copied().unwrap_or(0));
+                    f64::from(v) - c * n_root.sqrt() / (1.0 + n)
+                });
+                if let (Some(rec), Some(w)) = (
+                    lat.rooted_record_from(job.at, &top, &self.cfg.rooted, false),
+                    self.t2l.get_mut(i),
+                ) {
+                    encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
+                }
+            }
         }
         Ok(Next::Replace(self.next_rooted()?.into_iter().collect()))
     }
@@ -2938,9 +2988,17 @@ impl Worker<'_> {
         if let Some(w) = self.t2m.as_mut() {
             w.flush()?;
         }
-        for w in [self.t2x.as_mut(), self.t2y.as_mut(), self.t2r.as_mut()]
-            .into_iter()
-            .flatten()
+        for w in self.t2l.iter_mut() {
+            w.flush()?;
+        }
+        for w in [
+            self.t2x.as_mut(),
+            self.t2y.as_mut(),
+            self.t2r.as_mut(),
+            self.t2v.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
         {
             w.flush()?;
         }
@@ -3265,6 +3323,36 @@ fn make_worker<'a>(
             x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
             x
         }),
+        t2v: (cfg.rooted_keep > 0 && cfg.rank_visits > 0 && cfg.rank_orders).then(|| {
+            let mut x = ChunkWriter::new(
+                t2_dir.with_file_name("t2v"),
+                w,
+                b"MLT2",
+                T2_VERSION,
+                T2_REC_BYTES,
+                cfg.chunk_records,
+            );
+            x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
+            x
+        }),
+        t2l: if cfg.rooted_keep > 0 && cfg.rank_visits > 0 && cfg.rank_orders {
+            (0..cfg.rank_lcb_c.len())
+                .map(|i| {
+                    let mut x = ChunkWriter::new(
+                        t2_dir.with_file_name(format!("t2l{i}")),
+                        w,
+                        b"MLT2",
+                        T2_VERSION,
+                        T2_REC_BYTES,
+                        cfg.chunk_records,
+                    );
+                    x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
+                    x
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
         t2y: (cfg.rooted_keep > 0 && cfg.rank_visits > 0).then(|| {
             let mut x = ChunkWriter::new(
                 t2_dir.with_file_name("t2y"),
@@ -3370,6 +3458,12 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         std::fs::create_dir_all(cfg.out.join("t2x"))?;
         if cfg.rank_visits > 0 {
             std::fs::create_dir_all(cfg.out.join("t2y"))?;
+            if cfg.rank_orders {
+                std::fs::create_dir_all(cfg.out.join("t2v"))?;
+                for i in 0..cfg.rank_lcb_c.len() {
+                    std::fs::create_dir_all(cfg.out.join(format!("t2l{i}")))?;
+                }
+            }
             std::fs::create_dir_all(cfg.out.join("t2r"))?;
         }
     }
