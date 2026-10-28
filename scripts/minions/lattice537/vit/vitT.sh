@@ -22,7 +22,7 @@ r,_=L.load_t2(sys.argv[1:], sub='t2,t2h'); print(len(r))" $CW); ep=$(python3 -c 
     ep2=$(python3 -c "print($ep * 1.0)")
     rm -rf "${O:?}/T.tmp"
     $PY python/minions_lattice_learner.py --data $CW --t2-sub t2,t2h --teacher $G --out $O/T.tmp --epochs $ep2 --seed 8401 --vram-frac 0.85 \
-      --batch $B --t1-batch $B --energy-batch $((B / 8)) \
+      --batch $B --t1-batch $((B / 2)) --energy-batch $((B / 8)) \
       --lview --t1-node --energy-weight 0.2 --energy-min-group-visits 800 --cdf --t1-arch pos:96x8:tf4 --arch 96x6:tf4 --lr 3e-4 > $O/T.train.log 2>&1 \
       && mv $O/T.tmp $O/T
     log "distill T (retry, batch $B): exit $? ($n records, $STEPS-step sample budget; $(grep '^step' $O/T.train.log | tail -1 | cut -c1-120))"
