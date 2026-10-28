@@ -424,6 +424,9 @@ pub struct GenCounters {
     pub harvested_implicit: AtomicU64,
     /// `harvest_exhausted`: records harvested only for being exhausted.
     pub harvested_exhausted: AtomicU64,
+    /// `keep_tree`: turns searched on a kept tree, and the visits inherited.
+    pub kept_turns: AtomicU64,
+    pub kept_visits: AtomicU64,
     pub implicit_kids: AtomicU64,
     pub implicit_ns: AtomicU64,
     /// [`GenConfig::t2_backfill`] records written.
@@ -2532,6 +2535,13 @@ impl Worker<'_> {
             let mut t = std::mem::replace(t1, Tier1::new(s, self.cfg.t1.clone()));
             t.reroot(pick);
             let started = t.nodes[0].n.saturating_sub(1);
+            self.c
+                .kept_turns
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.c.kept_visits.fetch_add(
+                u64::from(started.min(self.step_budget())),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             return Ok(Next::Replace(vec![Task::Search {
                 t1: t,
                 started,
@@ -3272,7 +3282,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                 let ev = c.eval_ns.load(Relaxed) as f64;
                 let cpu = c.cpu_ns.load(Relaxed) as f64;
                 eprintln!(
-                    "  {el:.0}s: games {} ({} pooled) turns {} (+{} opening, {} steps ({} off top), {} anchors), t1 {} ({} views, {} t1-harvested, {} t2 back-filled, {} harvested ({} exhausted, {} implicit, {} kid targets, {:.0}s), {} kid records, {} floor visits, {} kids stuck) t2 {} ({:.0}/s), expansions {:.0}/s ({:.1} kids), values {:.0}/s, eval share {:.0}%, rounds {}",
+                    "  {el:.0}s: games {} ({} pooled) turns {} (+{} opening, {} steps ({} off top), {} anchors), t1 {} ({} views, {} t1-harvested, {} t2 back-filled, {} harvested ({} exhausted, {} implicit, {} kid targets, {:.0}s), kept trees {} ({:.0} visits each), {} kid records, {} floor visits, {} kids stuck) t2 {} ({:.0}/s), expansions {:.0}/s ({:.1} kids), values {:.0}/s, eval share {:.0}%, rounds {}",
                     c.games.load(Relaxed),
                     c.pooled.load(Relaxed),
                     c.turns.load(Relaxed),
@@ -3289,6 +3299,8 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                     c.harvested_implicit.load(Relaxed),
                     c.implicit_kids.load(Relaxed),
                     c.implicit_ns.load(Relaxed) as f64 * 1e-9,
+                    c.kept_turns.load(Relaxed),
+                    c.kept_visits.load(Relaxed) as f64 / c.kept_turns.load(Relaxed).max(1) as f64,
                     c.kid_records.load(Relaxed),
                     c.floor_visits.load(Relaxed),
                     c.floor_stuck.load(Relaxed),
