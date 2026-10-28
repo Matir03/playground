@@ -131,13 +131,75 @@ class SparseSet:
 GPOOL = False
 
 
+# Normalization of every net built while this is set (the lattice learner's --norm; 2026-10-28, after KataGo's norm
+# kinds): "bn" = BatchNorm, post-activation blocks (every net before this). The others have NO batch statistics:
+# pre-activation blocks (norm, ReLU, conv twice, plus the input) whose norms are per-channel affine maps, and a final
+# norm + ReLU at the trunk's end (init_trunk):
+#   fixup     block convs scaled 1/sqrt(blocks) (first) and zero (second) at initialization
+#   fixscale  a fixed factor 1/sqrt(i+1) on block i's first norm (1/sqrt(blocks+1) on the final one) bounds the growth
+#             of the residual stream
+#   onenorm   fixscale, but the trunk's final norm is a BatchNorm (KataGo's fixscaleonenorm)
+NORM = "bn"
+
+
+class Affine2d(nn.Module):
+    """A per-channel affine map times a fixed scale: the norm of a net without batch statistics."""
+
+    def __init__(self, ch, scale=1.0):
+        super().__init__()
+        self.gamma = nn.Parameter(torch.ones(1, ch, 1, 1))
+        self.beta = nn.Parameter(torch.zeros(1, ch, 1, 1))
+        self.register_buffer("scale", torch.tensor(float(scale)))
+
+    def forward(self, x):
+        return x * (self.gamma * self.scale) + self.beta
+
+
+def norm2d(ch):
+    """A stem's or head's norm."""
+    return nn.BatchNorm2d(ch) if NORM == "bn" else Affine2d(ch)
+
+
+class TrunkFinal(nn.Module):
+    def __init__(self, norm):
+        super().__init__()
+        self.norm = norm
+
+    def forward(self, x):
+        return F.relu(self.norm(x))
+
+
+def init_trunk(blocks, ch):
+    """With NORM != "bn": KataGo's initialization of the residual blocks (truncated normal, std sqrt(2 / fan_in)
+    before the scaling), and the final norm + ReLU appended to the trunk."""
+    if NORM == "bn":
+        return blocks
+    res = [b for b in blocks if isinstance(b, ResBlock)]
+    with torch.no_grad():
+        for i, b in enumerate(res):
+            for c in (b.c1, b.c2):
+                std = math.sqrt(2.0 / c.weight[0].numel()) / 0.87962566103423978
+                nn.init.trunc_normal_(c.weight, std=std, a=-2 * std, b=2 * std)
+            if NORM == "fixup":
+                b.c1.weight.mul_(1 / math.sqrt(len(res)))
+                b.c2.weight.zero_()
+            else:
+                b.n1.scale.fill_(1 / math.sqrt(i + 1))
+    final = nn.BatchNorm2d(ch) if NORM == "onenorm" else Affine2d(ch, 1.0 if NORM == "fixup" else 1 / math.sqrt(len(res) + 1))
+    return nn.Sequential(*blocks, TrunkFinal(final))
+
+
 class ResBlock(nn.Module):
     def __init__(self, ch, gpool=None):
         super().__init__()
+        self.pre = NORM != "bn"
         self.c1 = nn.Conv2d(ch, ch, 3, padding=1, bias=False)
-        self.b1 = nn.BatchNorm2d(ch)
         self.c2 = nn.Conv2d(ch, ch, 3, padding=1, bias=False)
-        self.b2 = nn.BatchNorm2d(ch)
+        if self.pre:
+            self.n1, self.n2 = Affine2d(ch), Affine2d(ch)
+        else:
+            self.b1 = nn.BatchNorm2d(ch)
+            self.b2 = nn.BatchNorm2d(ch)
         # Global pooling bias (KataGo; 2026-10-27): the first conv's output, mean- and max-pooled over the board,
         # gives a per-channel bias before the second conv. Zero-initialized: a net without it loads unchanged.
         self.gp = None
@@ -147,6 +209,11 @@ class ResBlock(nn.Module):
             nn.init.zeros_(self.gp.bias)
 
     def forward(self, x):
+        if self.pre:
+            y = F.relu(self.n2(self.c1(F.relu(self.n1(x)))))
+            if self.gp is not None:
+                y = y + self.gp(torch.cat([y.mean((2, 3)), y.amax((2, 3))], 1))[:, :, None, None]
+            return x + self.c2(y)
         y = F.relu(self.b1(self.c1(x)))
         if self.gp is not None:
             y = y + self.gp(torch.cat([y.mean((2, 3)), y.amax((2, 3))], 1))[:, :, None, None]
@@ -224,7 +291,7 @@ class ValueHead(nn.Module):
     def __init__(self, ch):
         super().__init__()
         self.conv = nn.Conv2d(ch, 8, 1, bias=False)
-        self.bn = nn.BatchNorm2d(8)
+        self.bn = norm2d(8)
         self.fc1 = nn.Linear(8 * CELLS, 128)
         self.fc2 = nn.Linear(128, 1)
 
@@ -238,8 +305,8 @@ class ResNet(nn.Module):
 
     def __init__(self, ch, blocks):
         super().__init__()
-        self.stem = nn.Sequential(nn.Conv2d(SPARSE_PLANES + N_SCALARS, ch, 3, padding=1, bias=False), nn.BatchNorm2d(ch), nn.ReLU())
-        self.blocks = nn.Sequential(*[ResBlock(ch) for _ in range(blocks)])
+        self.stem = nn.Sequential(nn.Conv2d(SPARSE_PLANES + N_SCALARS, ch, 3, padding=1, bias=False), norm2d(ch), nn.ReLU())
+        self.blocks = init_trunk(nn.Sequential(*[ResBlock(ch) for _ in range(blocks)]), ch)
         self.head = ValueHead(ch)
 
     def forward(self, x):
@@ -258,8 +325,8 @@ class FcResNet(nn.Module):
         super().__init__()
         self.ch = ch
         self.fc = nn.Linear(DENSE_DIM, CELLS * ch)
-        self.bn = nn.BatchNorm2d(ch)
-        self.blocks = nn.Sequential(*[ResBlock(ch) for _ in range(blocks)])
+        self.bn = norm2d(ch)
+        self.blocks = init_trunk(nn.Sequential(*[ResBlock(ch) for _ in range(blocks)]), ch)
         self.head = ValueHead(ch)
 
     def forward(self, x):

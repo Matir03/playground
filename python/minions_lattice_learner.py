@@ -59,6 +59,8 @@ from minions_steps_learner import (
     SPARSE_PLANES,
     ResBlock,
     TfBlock,
+    init_trunk,
+    norm2d,
     ResNet,
     SparseSet,
     build,
@@ -219,7 +221,7 @@ class PosNet(ResNet):
     def __init__(self, ch, blocks):
         super().__init__(ch, blocks)
         self.stem = nn.Sequential(
-            nn.Conv2d(POS_PLANES + POS_SCALARS + 1, ch, 3, padding=1, bias=False), nn.BatchNorm2d(ch), nn.ReLU()
+            nn.Conv2d(POS_PLANES + POS_SCALARS + 1, ch, 3, padding=1, bias=False), norm2d(ch), nn.ReLU()
         )
 
     def inputs(self, x):
@@ -258,6 +260,12 @@ def load_lenient(m, sd, what):
         print(f"{what}: {len(missing)} global-pooling tensors start at zero")
 
 
+def norm_of(path):
+    """The --norm a checkpoint was trained with (its dir's meta.json; "bn" before 2026-10-28)."""
+    m = os.path.join(os.path.dirname(path), "meta.json") if path else ""
+    return json.load(open(m)).get("norm", "bn") if m and os.path.exists(m) else "bn"
+
+
 def has_gpool(path):
     return bool(path) and os.path.exists(path) and any(".gp." in k for k in torch.load(path, map_location="cpu"))
 
@@ -276,7 +284,7 @@ def build_t1(arch):
         ch, blocks, heads = parse_arch(arch[4:])
         net = PosNet(ch, blocks)
         if heads:
-            net.blocks = nn.Sequential(*[TfBlock(ch, heads) for _ in range(blocks)])
+            net.blocks = init_trunk(nn.Sequential(*[TfBlock(ch, heads) for _ in range(blocks)]), ch)
         return net
     return build(arch)
 
@@ -329,17 +337,17 @@ class T2Net(nn.Module):
         # position's value (tier 1) and the energy of a complete turn.
         self.n_scalar = 3 if lview else 1
         self.inp = nn.Sequential(
-            nn.Conv2d(c_trunk + SPARSE_PLANES + N_SCALARS, ch, 1, bias=False), nn.BatchNorm2d(ch), nn.ReLU()
+            nn.Conv2d(c_trunk + SPARSE_PLANES + N_SCALARS, ch, 1, bias=False), norm2d(ch), nn.ReLU()
         )
-        self.blocks = nn.Sequential(*[TfBlock(ch, heads) if heads else ResBlock(ch) for _ in range(blocks)])
+        self.blocks = init_trunk(nn.Sequential(*[TfBlock(ch, heads) if heads else ResBlock(ch) for _ in range(blocks)]), ch)
         self.kid = nn.Conv2d(ch, 2 * SLOTS, 1)
-        self.vconv = nn.Sequential(nn.Conv2d(ch, 4, 1, bias=False), nn.BatchNorm2d(4), nn.ReLU())
+        self.vconv = nn.Sequential(nn.Conv2d(ch, 4, 1, bias=False), norm2d(4), nn.ReLU())
         self.vfc = nn.Sequential(nn.Linear(4 * CELLS, 64), nn.ReLU(), nn.Linear(64, self.n_scalar))
         # --lview: the energy's own head (vfc's third output is unused), so
         # it can be trained alone (--energy-only) without moving the values.
         if lview:
             self.ehead = nn.Sequential(
-                nn.Conv2d(ch, 4, 1, bias=False), nn.BatchNorm2d(4), nn.ReLU(), nn.Flatten(), nn.Linear(4 * CELLS, 64), nn.ReLU(), nn.Linear(64, 1)
+                nn.Conv2d(ch, 4, 1, bias=False), norm2d(4), nn.ReLU(), nn.Flatten(), nn.Linear(4 * CELLS, 64), nn.ReLU(), nn.Linear(64, 1)
             )
         # Start from uniform priors.
         nn.init.zeros_(self.kid.weight[:SLOTS])
@@ -1075,6 +1083,8 @@ def main():
     ap.add_argument("--t1-batch", type=int, default=256, help="tier-1 records per step")
     ap.add_argument("--t1-weight", type=float, default=1.0)
     ap.add_argument("--freeze-bn", action="store_true", help="keep BatchNorm statistics fixed (layers in eval mode) while training the weights")
+    ap.add_argument("--norm", choices=["bn", "fixup", "fixscale", "onenorm"], default=None,
+                    help="normalization (KataGo's kinds; see minions_steps_learner.NORM); default: the --t1/--init checkpoint's, else bn")
     ap.add_argument("--gpool", action="store_true", help="global pooling bias in every residual block (trunk and tier 2; zero-initialized, so older checkpoints load as they were); on automatically for checkpoints that have it")
     ap.add_argument("--bn-recal-sub", default="", help="the BatchNorm re-estimate's tier-2 batches from these record dirs (e.g. t2b: lattice nodes self-play search expanded) instead of the training records")
     ap.add_argument("--bn-recal", type=int, default=200, help="re-estimate BatchNorm statistics exactly over this many batches after training (0 = keep the moving estimate)")
@@ -1153,6 +1163,9 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     import minions_steps_learner as _sl
     _sl.GPOOL = args.gpool or has_gpool(args.t1) or has_gpool(args.init)
+    _sl.NORM = args.norm or norm_of(args.t1 or args.init)
+    if _sl.NORM != "bn":
+        print(f"normalization: {_sl.NORM} (no batch statistics{'' if _sl.NORM != 'onenorm' else ' but the trunk ends'})")
     if _sl.GPOOL:
         print("global pooling bias in every residual block")
     net1 = build_t1(args.t1_arch).to(dev)
@@ -1215,7 +1228,7 @@ def main():
         # The tier-1 net alone, as a steps value net (steps-match etc.).
         steps_export_onnx(net1, args.out, dev)
         with open(os.path.join(args.out, "meta.json"), "w") as f:
-            json.dump(meta | {"t1_arch": args.t1_arch, "arch": args.arch, "t1_from_t2": args.t1_from_t2, "lview": args.lview}, f, indent=1)
+            json.dump(meta | {"t1_arch": args.t1_arch, "arch": args.arch, "t1_from_t2": args.t1_from_t2, "lview": args.lview, "norm": _sl.NORM}, f, indent=1)
 
     if args.export_only:
         save({"t1": args.t1, "init": args.init, "export_only": True})
@@ -1271,10 +1284,12 @@ def main():
     if lv_teacher:
         # Same view: no side files. Tier 1 (turn-start values, the t1
         # records) matches the teacher's tier 1 too.
+        student_norm, _sl.NORM = _sl.NORM, tm.get("norm", "bn")
         tn1 = build_t1(tm["t1_arch"]).to(dev)
         load_lenient(tn1, torch.load(os.path.join(args.teacher, "net.pt"), map_location=dev), "teacher tier 1")
         tch, tbl, thd = parse_arch(tm["arch"])
         tt2 = T2Net(tn1.stem[0].out_channels, tch, tbl, True, thd).to(dev)
+        _sl.NORM = student_norm
         load_lenient(tt2, translate_t2(torch.load(os.path.join(args.teacher, "t2.pt"), map_location=dev), True), "teacher tier 2")
         ds.teacher = (Trunk(tn1).eval(), tt2.eval())
         ds.teacher_lview = True
@@ -1282,10 +1297,12 @@ def main():
     elif args.teacher:
         ds.set_old(old, dev)
         del old
+        student_norm, _sl.NORM = _sl.NORM, tm.get("norm", "bn")
         tn1 = build_t1(tm["t1_arch"]).to(dev)
         load_lenient(tn1, torch.load(os.path.join(args.teacher, "net.pt"), map_location=dev), "teacher tier 1")
         tch, tbl, thd = parse_arch(tm["arch"])
         tt2 = T2Net(tn1.stem[0].out_channels, tch, tbl, heads=thd).to(dev)
+        _sl.NORM = student_norm
         load_lenient(tt2, torch.load(os.path.join(args.teacher, "t2.pt"), map_location=dev), "teacher tier 2")
         assert tm.get("t1_from_t2"), "teacher's tier-1 value must be its tier-2 root value"
         ds.teacher = (Trunk(tn1).eval(), tt2.eval())
