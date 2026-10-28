@@ -709,6 +709,11 @@ pub struct Lattice {
     pub q_alpha: f32,
     /// `q_mode` 2: the EWMA by (node, kid).
     q_ewma: HashMap<u64, f32>,
+    /// Tier-1 feedback (2026-10-27, user): a sink's current searched tier-1
+    /// value (for the lattice's mover), set by the tier-1 search after each
+    /// backup through its turn; later returns at the sink use it instead of
+    /// the static net value (earlier returns keep theirs).
+    sink_fb: HashMap<u32, f32>,
     /// With `quick`: the stages whose nodes descend quickly (bit 0 fates,
     /// 1 moves, 2 spawns; 0 = every stage); elsewhere plain PUCT. 2026-10-25:
     /// 73% of root-lattice expansions were spawn-stage chains in which every
@@ -1023,6 +1028,7 @@ impl Lattice {
             q_mode: 0,
             q_alpha: 0.25,
             q_ewma: HashMap::new(),
+            sink_fb: HashMap::new(),
             quick_stages: 0,
             quick_visited_plain: false,
             shadow_quick: false,
@@ -2122,6 +2128,12 @@ impl Lattice {
         st
     }
 
+    /// Sink `n`'s searched tier-1 value, for the lattice's mover
+    /// ([`Self::sink_fb`]).
+    pub fn set_sink_feedback(&mut self, n: u32, v: f32) {
+        self.sink_fb.insert(n, v);
+    }
+
     /// Kid `i` of `p`'s Q for PUCT ([`Self::q_mode`]): `v` its net value,
     /// `n` / `w` its returns.
     fn kid_q(&self, p: u32, i: usize, v: f32, n: f64, w: f64) -> f64 {
@@ -2389,6 +2401,7 @@ impl Lattice {
                         self.nodes[n as usize].busy = true;
                         return Ok(Need::Value(n));
                     };
+                    let v = self.sink_fb.get(&n).copied().unwrap_or(v);
                     self.move_vl(cur, NONE);
                     self.visit(n, v);
                     self.log(n, Tag::Sink, 0, v.to_bits());

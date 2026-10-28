@@ -52,6 +52,10 @@ pub struct T1Params {
     /// [`Lattice::q_mode`] / [`Lattice::q_alpha`] for the tier-2 lattices.
     pub t2_q_mode: u8,
     pub t2_q_alpha: f32,
+    /// Tier-1 feedback into tier 2 ([`Lattice::set_sink_feedback`]): after
+    /// each backup, every turn on the path has its searched value written to
+    /// its sink in the parent's lattice.
+    pub t2_feedback: bool,
     /// [`Lattice::quick_stages`].
     pub quick_stages: u8,
     /// [`Lattice::quick_visited_plain`].
@@ -290,6 +294,7 @@ impl Default for T1Params {
             t2_value_prior_tau: 0.0,
             t2_q_mode: 0,
             t2_q_alpha: 0.25,
+            t2_feedback: false,
             quick_stages: 0,
             quick_visited_plain: false,
             shadow_quick: false,
@@ -1018,6 +1023,19 @@ impl Tier1 {
         if self.params.backup_p > 0.0 || self.params.backup_p_deep > 0.0 {
             for &t in path.iter().rev() {
                 self.power_mean(t);
+            }
+        }
+        if self.params.t2_feedback {
+            for w in path.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                let bn = &self.nodes[b as usize];
+                let (sink, q) = (bn.sink, 1.0 - bn.q() as f32);
+                if sink == NONE {
+                    continue;
+                }
+                if let Some(l) = self.nodes[a as usize].lattice.as_mut() {
+                    l.set_sink_feedback(sink, q);
+                }
             }
         }
         if self.recent.len() >= 16 {
