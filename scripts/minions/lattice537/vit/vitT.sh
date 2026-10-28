@@ -17,10 +17,18 @@ if [ ! -f $O/T/meta.json ]; then
   n=$($PY -c "
 import sys; sys.path.insert(0,'python'); import minions_lattice_learner as L
 r,_=L.load_t2(sys.argv[1:], sub='t2,t2h'); print(len(r))" $CW); ep=$(python3 -c "print($STEPS*512/($n*0.95))")
-  $PY python/minions_lattice_learner.py --data $CW --t2-sub t2,t2h --teacher $G --out $O/T.tmp --epochs $ep --seed 8401 --vram-frac 0.85 \
-    --lview --t1-node --energy-weight 0.2 --energy-min-group-visits 800 --cdf --t1-arch pos:96x8:tf4 --arch 96x6:tf4 --lr 3e-4 > $O/T.train.log 2>&1 \
-    && mv $O/T.tmp $O/T
-  log "distill T (retry): exit $? ($n records, $STEPS steps; $(grep '^step' $O/T.train.log | tail -1 | cut -c1-120))"
+  # Full batches first; on failure (OOM) half batches with twice the steps (same samples).
+  for B in 512 256; do
+    ep2=$(python3 -c "print($ep * 1.0)")
+    rm -rf "${O:?}/T.tmp"
+    $PY python/minions_lattice_learner.py --data $CW --t2-sub t2,t2h --teacher $G --out $O/T.tmp --epochs $ep2 --seed 8401 --vram-frac 0.85 \
+      --batch $B --t1-batch $B --energy-batch $((B / 8)) \
+      --lview --t1-node --energy-weight 0.2 --energy-min-group-visits 800 --cdf --t1-arch pos:96x8:tf4 --arch 96x6:tf4 --lr 3e-4 > $O/T.train.log 2>&1 \
+      && mv $O/T.tmp $O/T
+    log "distill T (retry, batch $B): exit $? ($n records, $STEPS-step sample budget; $(grep '^step' $O/T.train.log | tail -1 | cut -c1-120))"
+    [ -f $O/T/meta.json ] && break
+    grep -q "OutOfMemoryError" $O/T.train.log || break
+  done
   [ -f $O/T/meta.json ] || { log "T failed: $(tail -1 $O/T.train.log | cut -c1-200)"; exit 1; }
   CUDA_VISIBLE_DEVICES= nice -n 19 $PY python/minions_lattice_learner.py --data $A/data/bn8 --t1-arch pos:96x8:tf4 --arch 96x6:tf4 --t1 $O/T/net.pt \
     --init $O/T/t2.pt --out $O/T.holdout --epochs 0.0001 --seed 1 --lview --t1-node --energy-weight 0.2 --energy-min-group-visits 800 --cdf \
