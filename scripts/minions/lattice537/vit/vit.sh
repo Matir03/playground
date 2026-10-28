@@ -8,7 +8,7 @@
 # Then: held-out losses on unseen bn8 (real targets), a TensorRT smoke + throughput (lattice-gen self-play, ABBA), and
 # matches (qprp2 search, 128 balanced-opening games): T vs R, T vs gen1365, R vs gen1365.
 cd /home/matir/playground
-while pgrep -x vgen.sh > /dev/null || pgrep -x arch.sh > /dev/null || pgrep -x t2fb2.sh > /dev/null || pgrep -x t2q.sh > /dev/null \
+while pgrep -x vgen2.sh > /dev/null || pgrep -x vgen.sh > /dev/null || pgrep -x arch.sh > /dev/null || pgrep -x t2fb2.sh > /dev/null || pgrep -x t2q.sh > /dev/null \
   || pgrep -x t2fb.sh > /dev/null || pgrep -x vsmoke.sh > /dev/null; do sleep 30; done
 WATCH=vit.sh setsid nohup scripts/minions/lattice537/chainexp/keepdisplay.sh < /dev/null > /dev/null 2>&1 &
 source scripts/ort-env.sh > /dev/null 2>&1
