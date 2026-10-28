@@ -1276,6 +1276,30 @@ impl Tier1 {
 
     /// A new child of `t` for its lattice's sink `sink`, worth `value` to
     /// `t`'s mover; its creation is its first visit.
+    /// Give the root these complete turns of its lattice as its children
+    /// (`value` for the root's mover), each as a widening visit would, and
+    /// stop widening there: a search over a fixed candidate set (the tier-2
+    /// phase's rank pass, 2026-10-27).
+    pub fn seed_root(&mut self, turns: &[(u32, f32)]) {
+        for &(sink, v) in turns {
+            self.add_child(0, sink, v);
+            self.backup(&[0], f64::from(v));
+        }
+        self.nodes[0].widen_done = true;
+    }
+
+    /// The root's children: (sink, searched value for the root's mover).
+    pub fn root_values(&self) -> Vec<(u32, f32)> {
+        self.nodes[0]
+            .children
+            .iter()
+            .map(|&c| {
+                let cn = &self.nodes[c as usize];
+                (cn.sink, (1.0 - cn.q()) as f32)
+            })
+            .collect()
+    }
+
     fn add_child(&mut self, t: u32, sink: u32, value: f32) -> u32 {
         // The visit finding it counted (in flight through `t`, as below the
         // root, where `n` holds it as a virtual loss).

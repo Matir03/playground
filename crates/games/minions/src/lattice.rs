@@ -2950,6 +2950,11 @@ pub struct Rooted {
 }
 
 impl Rooted {
+    /// The descents' complete turns and values, in order of arrival.
+    pub fn sinks(&self) -> &[(u32, f32)] {
+        &self.sinks
+    }
+
     /// The complete turns its descents reached: (sink, descents, mean value
     /// for the lattice's mover), in order of first arrival.
     pub fn reached(&self) -> Vec<(u32, u32, f64)> {
@@ -3680,14 +3685,41 @@ impl Lattice {
     /// Targets per kid from the complete turns containing it: the best
     /// value, or with `mean` their mean (over descents, repeats included).
     fn rooted_record(&self, r: &Rooted, p: &RootedParams, mean: bool) -> Option<T2Record> {
+        if mean && p.energy_temp > 0.0 {
+            return self.rooted_record_inner(r, &r.sinks, p, mean);
+        }
+        self.rooted_record_from(r.at, &r.sinks, p, mean)
+    }
+
+    /// A rooted record at node `at` from the descents `sinks` (complete
+    /// turn, value for the lattice's mover): a subset, or the turns at other
+    /// values (the tier-2 phase's variant records).
+    pub fn rooted_record_from(
+        &self,
+        at: u32,
+        sinks: &[(u32, f32)],
+        p: &RootedParams,
+        mean: bool,
+    ) -> Option<T2Record> {
+        let r = Rooted::new(at);
+        self.rooted_record_inner(&r, sinks, p, mean && p.energy_temp <= 0.0)
+    }
+
+    fn rooted_record_inner(
+        &self,
+        r: &Rooted,
+        sinks: &[(u32, f32)],
+        p: &RootedParams,
+        mean: bool,
+    ) -> Option<T2Record> {
         let nd = &self.nodes[r.at as usize];
-        if nd.kind != Kind::Inner || r.sinks.is_empty() {
+        if nd.kind != Kind::Inner || sinks.is_empty() {
             return None;
         }
         let nk = nd.kids.len();
         let (mut best, mut cnt) = (vec![f32::NEG_INFINITY; nk], vec![0f32; nk]);
         let mut sum = vec![0f32; nk];
-        for &(s, v) in &r.sinks {
+        for &(s, v) in sinks {
             let key = self.nodes[s as usize].key;
             for (k, kid) in nd.kids.iter().enumerate() {
                 if key.mask & (1 << kid.var) != 0 && key.get(kid.var as usize) == kid.choice {
@@ -3730,16 +3762,13 @@ impl Lattice {
                 (kid.cell, kid.choice, wt, best[k], cnt[k])
             })
             .collect();
-        let n = r.sinks.len() as f32;
+        let n = sinks.len() as f32;
         let q = if let Some(q) = q_w {
             q
         } else if mean {
-            r.sinks.iter().map(|x| x.1).sum::<f32>() / n
+            sinks.iter().map(|x| x.1).sum::<f32>() / n
         } else {
-            r.sinks
-                .iter()
-                .map(|x| x.1)
-                .fold(f32::NEG_INFINITY, f32::max)
+            sinks.iter().map(|x| x.1).fold(f32::NEG_INFINITY, f32::max)
         };
         Some(T2Record {
             node: nd.state.clone(),

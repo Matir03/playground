@@ -326,6 +326,26 @@ pub struct GenConfig {
     pub rooted_per_t1: f64,
     /// Searches per worker at a time in that phase.
     pub rooted_tasks: usize,
+    /// Variant tier-2 records (2026-10-27, user): each rooted search runs
+    /// `rooted.n` descents (e.g. 1024) and writes, in t2/, the record of its
+    /// first `rooted_keep` (today's search), in t2x/ that of the best
+    /// `rooted_keep` by static value; with `rank_visits` > 0 a tier-1 search
+    /// of that many visits then runs at the turn start over the distinct
+    /// turns found (no further root widening) and writes, in t2y/, the
+    /// record of the best `rooted_keep` descents at their searched values,
+    /// and in t2r/ the record of all descents at their searched values with
+    /// the found turns' searched values sorted descending (the rank targets,
+    /// up to `RANKS`) in a `.rank` side file.
+    pub rooted_keep: u32,
+    pub rank_visits: u32,
+}
+
+/// The `keep` descents with the highest values (all if fewer), in order.
+fn best_descents(sinks: &[(u32, f32)], keep: usize) -> Vec<(u32, f32)> {
+    let mut v = sinks.to_vec();
+    v.sort_by(|a, b| b.1.total_cmp(&a.1));
+    v.truncate(keep);
+    v
 }
 
 /// The continuation probability q of a geometric on 0..n (P(k) ∝ q^k)
@@ -424,6 +444,9 @@ pub struct GenCounters {
     pub harvested_implicit: AtomicU64,
     /// `harvest_exhausted`: records harvested only for being exhausted.
     pub harvested_exhausted: AtomicU64,
+    /// [`GenConfig::rank_visits`]: rank passes begun, t2r records written.
+    pub rank_passes: AtomicU64,
+    pub rank_records: AtomicU64,
     /// `keep_tree`: turns searched on a kept tree, and the visits inherited.
     pub kept_turns: AtomicU64,
     pub kept_visits: AtomicU64,
@@ -486,6 +509,8 @@ enum Task {
         /// to it (node, whether a sampled commitment was made there).
         cur: u32,
         trail: Vec<(u32, bool)>,
+        /// The tier-2 phase's rank pass ([`GenConfig::rank_visits`]).
+        rank: Option<Box<RankJob>>,
     },
     Walk {
         lat: Lattice,
@@ -505,6 +530,17 @@ enum Task {
         fallback: (StepState, bool),
     },
 }
+
+/// A rank pass: the rooted search's node and descents (turn, static value).
+struct RankJob {
+    at: u32,
+    sinks: Vec<(u32, f32)>,
+}
+
+/// Rank targets per t2r record: the count, then that many searched values
+/// (descending), NaN-padded.
+pub const RANKS: usize = 512;
+const RANK_BYTES: usize = 4 + 4 * RANKS;
 
 #[derive(Clone, Copy)]
 enum Req {
@@ -536,6 +572,8 @@ struct ChunkWriter {
     side: Option<(&'static [u8; 4], Vec<u8>, usize)>,
     /// A second side file (`.old`), one record per main record.
     side2: Option<(&'static [u8; 4], Vec<u8>, usize)>,
+    /// A third side file (`.rank`), one record per main record.
+    side3: Option<(&'static [u8; 4], Vec<u8>, usize)>,
     per_chunk: usize,
     /// Written into each kid's pad bytes (0; the harvest's record source,
     /// and the number of turns its value is the max over, capped at 255).
@@ -563,6 +601,7 @@ impl ChunkWriter {
             n: 0,
             side: None,
             side2: None,
+            side3: None,
             per_chunk,
             kid_tag: 0,
             kid_tag2: 0,
@@ -617,6 +656,17 @@ impl ChunkWriter {
         if let Some((magic, body, rec)) = self.side2.as_mut() {
             Self::write(
                 &stem.with_extension("old"),
+                magic,
+                self.version,
+                body.len() / *rec,
+                *rec,
+                body,
+            )?;
+            body.clear();
+        }
+        if let Some((magic, body, rec)) = self.side3.as_mut() {
+            Self::write(
+                &stem.with_extension("rank"),
                 magic,
                 self.version,
                 body.len() / *rec,
@@ -806,6 +856,14 @@ struct Worker<'a> {
     t2w: ChunkWriter,
     /// Rooted records with mean targets (`RootedParams::mean_too`), in t2m/.
     t2m: Option<ChunkWriter>,
+    /// [`GenConfig::rooted_keep`]'s variant records, in t2x/, t2y/, t2r/,
+    /// and with visit-share prior targets (rooted tau 0) t2c/, t2xc/, t2yc/.
+    t2x: Option<ChunkWriter>,
+    t2y: Option<ChunkWriter>,
+    t2r: Option<ChunkWriter>,
+    t2c: Option<ChunkWriter>,
+    t2xc: Option<ChunkWriter>,
+    t2yc: Option<ChunkWriter>,
     /// Back-filled tier-2 records ([`GenConfig::t2_backfill`]), in t2b/.
     t2b: Option<ChunkWriter>,
     /// Harvested tier-2 records ([`GenConfig::harvest_min`]), in t2h/.
@@ -1085,6 +1143,7 @@ impl Worker<'_> {
             recorded: NONE,
             cur: 0,
             trail: Vec::new(),
+            rank: None,
         }
     }
 
@@ -1172,16 +1231,23 @@ impl Worker<'_> {
                 recorded,
                 cur,
                 trail,
+                rank,
             } => {
                 // Visits that already handed in a request wait on it (the
                 // node is busy) when advanced again, so passes repeat until
                 // none finishes and every request is collected once.
                 let mut reqs = Vec::new();
                 loop {
-                    if t1.nodes[0].terminal.is_some() {
+                    if let Some(job) = rank.as_ref() {
+                        if *started >= self.cfg.rank_visits && vis.is_empty() {
+                            return self.rank_done(t1, job);
+                        }
+                    } else if t1.nodes[0].terminal.is_some() {
                         return self.finish_turn(t1);
                     }
-                    let budget = if *step > 0 && self.cfg.step_n1 > 0 {
+                    let budget = if rank.is_some() {
+                        self.cfg.rank_visits
+                    } else if *step > 0 && self.cfg.step_n1 > 0 {
                         self.cfg.step_n1
                     } else {
                         self.cfg.n1
@@ -1372,6 +1438,68 @@ impl Worker<'_> {
                         writeln!(g.t2, "{}", t2_json(&lat.start, rec, r.record_mean.as_ref()))?;
                     }
                 }
+                if self.cfg.rooted_keep > 0 {
+                    // Variant records: today's (the first `rooted_keep`
+                    // descents) in t2/, the best `rooted_keep` by static
+                    // value in t2x/, then the rank pass.
+                    let keep = self.cfg.rooted_keep as usize;
+                    let sinks = r.sinks().to_vec();
+                    let first = &sinks[..sinks.len().min(keep)];
+                    if let Some(rec) = lat.rooted_record_from(r.at, first, &self.cfg.rooted, false)
+                    {
+                        encode_t2(&lat.start, &rec, &mut self.t2w, self.cfg.lview)?;
+                        self.view_targets(&rec)?;
+                        self.c.t2_records.fetch_add(1, Relaxed);
+                    }
+                    let top = best_descents(&sinks, keep);
+                    if let (Some(rec), Some(w)) = (
+                        lat.rooted_record_from(r.at, &top, &self.cfg.rooted, false),
+                        self.t2x.as_mut(),
+                    ) {
+                        encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
+                    }
+                    let counts = RootedParams {
+                        tau: 0.0,
+                        ..self.cfg.rooted.clone()
+                    };
+                    for (d, w) in [(first, self.t2c.as_mut()), (&top[..], self.t2xc.as_mut())] {
+                        if let (Some(rec), Some(w)) =
+                            (lat.rooted_record_from(r.at, d, &counts, false), w)
+                        {
+                            encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
+                        }
+                    }
+                    // The rank pass takes this search's slot and starts the
+                    // next one when it ends (no pile-up of passes).
+                    let mut next: Vec<Task> = Vec::new();
+                    if self.cfg.rank_visits == 0 || sinks.is_empty() {
+                        next.extend(self.next_rooted()?);
+                    } else {
+                        let start = lat.start.clone();
+                        let lat = std::mem::replace(lat, Lattice::new(start.clone())?);
+                        let mut turns: Vec<(u32, f32)> = Vec::new();
+                        for &(sk, v) in &sinks {
+                            if !turns.iter().any(|t| t.0 == sk) {
+                                turns.push((sk, v));
+                            }
+                        }
+                        let mut t1 = Tier1::new(start, self.cfg.t1.clone());
+                        t1.nodes[0].lattice = Some(lat);
+                        t1.seed_root(&turns);
+                        self.c.rank_passes.fetch_add(1, Relaxed);
+                        next.push(Task::Search {
+                            t1,
+                            started: 0,
+                            vis: Vec::new(),
+                            step: 0,
+                            recorded: NONE,
+                            cur: 0,
+                            trail: Vec::new(),
+                            rank: Some(Box::new(RankJob { at: r.at, sinks })),
+                        });
+                    }
+                    return Ok(Next::Replace(next));
+                }
                 if let Some(rec) = r.record.take() {
                     encode_t2(&lat.start, &rec, &mut self.t2w, self.cfg.lview)?;
                     self.view_targets(&rec)?;
@@ -1448,6 +1576,19 @@ impl Worker<'_> {
         }
         self.t1w.flush()?;
         if let Some(w) = self.t2m.as_mut() {
+            w.flush()?;
+        }
+        for w in [
+            self.t2x.as_mut(),
+            self.t2y.as_mut(),
+            self.t2r.as_mut(),
+            self.t2c.as_mut(),
+            self.t2xc.as_mut(),
+            self.t2yc.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             w.flush()?;
         }
         self.flush_logs()?;
@@ -2550,6 +2691,7 @@ impl Worker<'_> {
                 recorded: NONE,
                 cur: 0,
                 trail: Vec::new(),
+                rank: None,
             }]));
         }
         if self.cfg.harvest_min > 0 {
@@ -2573,6 +2715,60 @@ impl Worker<'_> {
     /// Record the searched turn, pick the next one, and hand the root's
     /// lattice to a walk.
     fn finish_turn(&mut self, t1: &mut Tier1) -> Result<Next> {
+        self.finish_turn_inner(t1)
+    }
+
+    /// A rank pass is over: the t2y/ and t2r/ records of its rooted node
+    /// from the turns' searched values ([`GenConfig::rank_visits`]).
+    fn rank_done(&mut self, t1: &mut Tier1, job: &RankJob) -> Result<Next> {
+        let searched: HashMap<u32, f32> = t1.root_values().into_iter().collect();
+        let sinks: Vec<(u32, f32)> = job
+            .sinks
+            .iter()
+            .map(|&(sk, v)| (sk, searched.get(&sk).copied().unwrap_or(v)))
+            .collect();
+        let lat = t1.nodes[0]
+            .lattice
+            .as_ref()
+            .expect("the rank pass's lattice");
+        let keep = self.cfg.rooted_keep as usize;
+        let top = best_descents(&sinks, keep);
+        if let (Some(rec), Some(w)) = (
+            lat.rooted_record_from(job.at, &top, &self.cfg.rooted, false),
+            self.t2y.as_mut(),
+        ) {
+            encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
+        }
+        let counts = RootedParams {
+            tau: 0.0,
+            ..self.cfg.rooted.clone()
+        };
+        if let (Some(rec), Some(w)) = (
+            lat.rooted_record_from(job.at, &top, &counts, false),
+            self.t2yc.as_mut(),
+        ) {
+            encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
+        }
+        if let (Some(rec), Some(w)) = (
+            lat.rooted_record_from(job.at, &sinks, &self.cfg.rooted, false),
+            self.t2r.as_mut(),
+        ) {
+            let mut vals: Vec<f32> = searched.values().copied().collect();
+            vals.sort_by(|a, b| b.total_cmp(a));
+            vals.truncate(RANKS);
+            if let Some((_, body, _)) = w.side3.as_mut() {
+                body.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+                for i in 0..RANKS {
+                    body.extend_from_slice(&vals.get(i).copied().unwrap_or(f32::NAN).to_le_bytes());
+                }
+            }
+            encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
+            self.c.rank_records.fetch_add(1, Relaxed);
+        }
+        Ok(Next::Replace(self.next_rooted()?.into_iter().collect()))
+    }
+
+    fn finish_turn_inner(&mut self, t1: &mut Tier1) -> Result<Next> {
         let salt = t1.nodes[0].state.salt;
         if t1.nodes[0].terminal.is_some() {
             // The mover kills the necromancer: the game ends here.
@@ -2672,6 +2868,7 @@ impl Worker<'_> {
                 recorded: NONE,
                 cur: 0,
                 trail: Vec::new(),
+                rank: None,
             });
         } else {
             let s = child.state.clone();
@@ -2771,6 +2968,19 @@ impl Worker<'_> {
         self.t1w.flush()?;
         self.t1e.flush()?;
         if let Some(w) = self.t2m.as_mut() {
+            w.flush()?;
+        }
+        for w in [
+            self.t2x.as_mut(),
+            self.t2y.as_mut(),
+            self.t2r.as_mut(),
+            self.t2c.as_mut(),
+            self.t2xc.as_mut(),
+            self.t2yc.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             w.flush()?;
         }
         self.flush_logs()?;
@@ -3082,6 +3292,79 @@ fn make_worker<'a>(
             }
             x
         },
+        t2x: (cfg.rooted_keep > 0).then(|| {
+            let mut x = ChunkWriter::new(
+                t2_dir.with_file_name("t2x"),
+                w,
+                b"MLT2",
+                T2_VERSION,
+                T2_REC_BYTES,
+                cfg.chunk_records,
+            );
+            x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
+            x
+        }),
+        t2c: (cfg.rooted_keep > 0).then(|| {
+            let mut x = ChunkWriter::new(
+                t2_dir.with_file_name("t2c"),
+                w,
+                b"MLT2",
+                T2_VERSION,
+                T2_REC_BYTES,
+                cfg.chunk_records,
+            );
+            x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
+            x
+        }),
+        t2xc: (cfg.rooted_keep > 0).then(|| {
+            let mut x = ChunkWriter::new(
+                t2_dir.with_file_name("t2xc"),
+                w,
+                b"MLT2",
+                T2_VERSION,
+                T2_REC_BYTES,
+                cfg.chunk_records,
+            );
+            x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
+            x
+        }),
+        t2yc: (cfg.rooted_keep > 0 && cfg.rank_visits > 0).then(|| {
+            let mut x = ChunkWriter::new(
+                t2_dir.with_file_name("t2yc"),
+                w,
+                b"MLT2",
+                T2_VERSION,
+                T2_REC_BYTES,
+                cfg.chunk_records,
+            );
+            x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
+            x
+        }),
+        t2y: (cfg.rooted_keep > 0 && cfg.rank_visits > 0).then(|| {
+            let mut x = ChunkWriter::new(
+                t2_dir.with_file_name("t2y"),
+                w,
+                b"MLT2",
+                T2_VERSION,
+                T2_REC_BYTES,
+                cfg.chunk_records,
+            );
+            x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
+            x
+        }),
+        t2r: (cfg.rooted_keep > 0 && cfg.rank_visits > 0).then(|| {
+            let mut x = ChunkWriter::new(
+                t2_dir.with_file_name("t2r"),
+                w,
+                b"MLT2",
+                T2_VERSION,
+                T2_REC_BYTES,
+                cfg.chunk_records,
+            );
+            x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
+            x.side3 = Some((b"MLTR", Vec::new(), RANK_BYTES));
+            x
+        }),
         t2m: cfg.rooted.mean_too.then(|| {
             let mut x = ChunkWriter::new(
                 t2_dir.with_file_name("t2m"),
@@ -3157,6 +3440,16 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
     std::fs::create_dir_all(&t2_dir)?;
     if cfg.rooted.mean_too {
         std::fs::create_dir_all(cfg.out.join("t2m"))?;
+    }
+    if cfg.rooted_keep > 0 {
+        std::fs::create_dir_all(cfg.out.join("t2x"))?;
+        std::fs::create_dir_all(cfg.out.join("t2c"))?;
+        std::fs::create_dir_all(cfg.out.join("t2xc"))?;
+        if cfg.rank_visits > 0 {
+            std::fs::create_dir_all(cfg.out.join("t2y"))?;
+            std::fs::create_dir_all(cfg.out.join("t2r"))?;
+            std::fs::create_dir_all(cfg.out.join("t2yc"))?;
+        }
     }
     if cfg.t2_backfill > 0 {
         std::fs::create_dir_all(cfg.out.join("t2b"))?;
@@ -3547,13 +3840,15 @@ fn rooted_phase(
                 last = Instant::now();
                 let el = t0.elapsed().as_secs_f64();
                 eprintln!(
-                    "  tier-2 phase {el:.0}s: {} searched ({:.1}/s), {} records, {} left, {} unreachable, {} abandoned; expansions {:.0}/s, values {:.0}/s",
+                    "  tier-2 phase {el:.0}s: {} searched ({:.1}/s), {} records, {} left, {} unreachable, {} abandoned; rank passes {} ({} done); expansions {:.0}/s, values {:.0}/s",
                     c.rooted_done.load(Relaxed),
                     c.rooted_done.load(Relaxed) as f64 / el.max(1e-9),
                     c.t2_records.load(Relaxed) - t2_0,
                     q.lock().unwrap().len(),
                     c.rooted_unreached.load(Relaxed),
                     c.rooted_abandoned.load(Relaxed),
+                    c.rank_passes.load(Relaxed),
+                    c.rank_records.load(Relaxed),
                     (c.expansions.load(Relaxed) - ex0) as f64 / el.max(1e-9),
                     (c.values.load(Relaxed) - va0) as f64 / el.max(1e-9),
                 );
