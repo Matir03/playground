@@ -160,6 +160,11 @@ pub struct GenConfig {
     /// distinct turns left spawn-stage nodes with a median of 1 turn below,
     /// so t2like records were 88% fates and 0.5% spawns).
     pub harvest_t2desc: bool,
+    /// With `harvest_t2like`: also harvest every exhausted node (all
+    /// completions below it known: expanded, every live kid a sink or
+    /// exhausted) with turns below, whatever its count (2026-10-27, user: a
+    /// widening that exhausts all children should always count).
+    pub harvest_exhausted: bool,
     /// Harvested kid targets (0 = off): every node target also trains the
     /// matching kid output of each of the node's parents (the user's design,
     /// 2026-10-25). Kid (v, c) of harvested node P gets P + (v, c)'s own
@@ -417,6 +422,8 @@ pub struct GenCounters {
     /// `harvest_implicit`: kid-only records of implicit parents, kid targets
     /// in them, and the time spent reaching and preparing those parents.
     pub harvested_implicit: AtomicU64,
+    /// `harvest_exhausted`: records harvested only for being exhausted.
+    pub harvested_exhausted: AtomicU64,
     pub implicit_kids: AtomicU64,
     pub implicit_ns: AtomicU64,
     /// [`GenConfig::t2_backfill`] records written.
@@ -1957,6 +1964,31 @@ impl Worker<'_> {
         }
         let lview = self.cfg.lview;
         let mut k = 0;
+        // Exhausted nodes: expanded, and every live kid leads to a sink or an
+        // exhausted node (memo: 0 unknown, 1 yes, 2 no; the lattice is a DAG).
+        fn exhausted(lat: &Lattice, i: u32, memo: &mut Vec<u8>) -> bool {
+            match memo[i as usize] {
+                1 => return true,
+                2 => return false,
+                _ => {}
+            }
+            let ln = &lat.nodes[i as usize];
+            let r = match ln.kind {
+                Kind::Sink => true,
+                Kind::Dead => false,
+                Kind::Inner => {
+                    ln.expanded
+                        && ln.kids.iter().filter(|kd| !kd.dead).all(|kd| {
+                            kd.node != NONE
+                                && (lat.nodes[kd.node as usize].kind == Kind::Dead
+                                    || exhausted(lat, kd.node, memo))
+                        })
+                }
+            };
+            memo[i as usize] = if r { 1 } else { 2 };
+            r
+        }
+        let mut memo = vec![0u8; lat.nodes.len()];
         // Harvested nodes (key, node target) and their keys, for the implicit
         // parents.
         let mut trained: Vec<(Key, f32)> = Vec::new();
@@ -1972,8 +2004,16 @@ impl Worker<'_> {
                 Some(d) => d.0,
                 None => below.iter().map(|t| t.2).sum(),
             };
-            if n < min || below.is_empty() {
+            // `harvest_exhausted`: every completion below is known, so the
+            // targets are exact whatever the count.
+            let full = self.cfg.harvest_exhausted && exhausted(lat, li as u32, &mut memo);
+            if (n < min && !full) || below.is_empty() {
                 continue;
+            }
+            if full && n < min {
+                self.c
+                    .harvested_exhausted
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let tm = if self.cfg.harvest_t2like {
                 1.0
@@ -3232,7 +3272,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                 let ev = c.eval_ns.load(Relaxed) as f64;
                 let cpu = c.cpu_ns.load(Relaxed) as f64;
                 eprintln!(
-                    "  {el:.0}s: games {} ({} pooled) turns {} (+{} opening, {} steps ({} off top), {} anchors), t1 {} ({} views, {} t1-harvested, {} t2 back-filled, {} harvested ({} implicit, {} kid targets, {:.0}s), {} kid records, {} floor visits, {} kids stuck) t2 {} ({:.0}/s), expansions {:.0}/s ({:.1} kids), values {:.0}/s, eval share {:.0}%, rounds {}",
+                    "  {el:.0}s: games {} ({} pooled) turns {} (+{} opening, {} steps ({} off top), {} anchors), t1 {} ({} views, {} t1-harvested, {} t2 back-filled, {} harvested ({} exhausted, {} implicit, {} kid targets, {:.0}s), {} kid records, {} floor visits, {} kids stuck) t2 {} ({:.0}/s), expansions {:.0}/s ({:.1} kids), values {:.0}/s, eval share {:.0}%, rounds {}",
                     c.games.load(Relaxed),
                     c.pooled.load(Relaxed),
                     c.turns.load(Relaxed),
@@ -3245,6 +3285,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                     c.t1_harvested.load(Relaxed),
                     c.t2_backfilled.load(Relaxed),
                     c.harvested.load(Relaxed),
+                    c.harvested_exhausted.load(Relaxed),
                     c.harvested_implicit.load(Relaxed),
                     c.implicit_kids.load(Relaxed),
                     c.implicit_ns.load(Relaxed) as f64 * 1e-9,
