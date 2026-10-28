@@ -208,8 +208,13 @@ class TfBlock(nn.Module):
         t = x.flatten(2).transpose(1, 2)  # [B, T, C]
         q, k, v = self.qkv(self.n1(t)).view(b, -1, 3, self.heads, self.hd).permute(2, 0, 3, 1, 4).unbind(0)  # [B, h, T, hd]
         q, k = self.rot(q), self.rot(k)
-        a = torch.softmax(q @ k.transpose(-1, -2) * self.hd ** -0.5, -1)
-        t = t + self.o((a @ v).transpose(1, 2).reshape(b, -1, c))
+        if torch.onnx.is_in_onnx_export():
+            # Plain ops for the exported graph (TensorRT fuses them).
+            y = torch.softmax(q @ k.transpose(-1, -2) * self.hd ** -0.5, -1) @ v
+        else:
+            # Fused attention in training: the 49 x 49 maps are not kept for backward (2026-10-28: OOM at step 0).
+            y = F.scaled_dot_product_attention(q, k, v)
+        t = t + self.o(y.transpose(1, 2).reshape(b, -1, c))
         g, u = self.up(self.n2(t)).chunk(2, -1)
         t = t + self.down(F.silu(g) * u)
         return t.transpose(1, 2).reshape(b, c, hh, ww)
