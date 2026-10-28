@@ -9,7 +9,7 @@
 # Then: tier-2-only retrains from gen1365 on each (P0 protocol: frozen trunk/BN, 134 steps), matches (qprp2 search,
 # 128 balanced-opening games): R_t2 vs gen1365, every other variant vs R_t2; and the rank + best-below heads fitted on t2r.
 cd /home/matir/playground
-while pgrep -x vsmoke.sh > /dev/null || pgrep -x t2fb2.sh > /dev/null || pgrep -x t2q.sh > /dev/null || pgrep -x t2fb.sh > /dev/null \
+while pgrep -x arch.sh > /dev/null || pgrep -x vsmoke.sh > /dev/null || pgrep -x t2fb2.sh > /dev/null || pgrep -x t2q.sh > /dev/null || pgrep -x t2fb.sh > /dev/null \
   || pgrep -x ktest.sh > /dev/null; do sleep 30; done
 D=data/models/minions/lattice537; S=scripts/minions/lattice537; O=$D/t2var; BIN=$O/minions-engine; G=$D/nets/gen1365; R=$O/results.txt
 PY=python/.venv/bin/python

@@ -127,16 +127,29 @@ class SparseSet:
         return x
 
 
+# Global pooling bias in every ResBlock built while this is set (the lattice learner's --gpool).
+GPOOL = False
+
+
 class ResBlock(nn.Module):
-    def __init__(self, ch):
+    def __init__(self, ch, gpool=None):
         super().__init__()
         self.c1 = nn.Conv2d(ch, ch, 3, padding=1, bias=False)
         self.b1 = nn.BatchNorm2d(ch)
         self.c2 = nn.Conv2d(ch, ch, 3, padding=1, bias=False)
         self.b2 = nn.BatchNorm2d(ch)
+        # Global pooling bias (KataGo; 2026-10-27): the first conv's output, mean- and max-pooled over the board,
+        # gives a per-channel bias before the second conv. Zero-initialized: a net without it loads unchanged.
+        self.gp = None
+        if GPOOL if gpool is None else gpool:
+            self.gp = nn.Linear(2 * ch, ch)
+            nn.init.zeros_(self.gp.weight)
+            nn.init.zeros_(self.gp.bias)
 
     def forward(self, x):
         y = F.relu(self.b1(self.c1(x)))
+        if self.gp is not None:
+            y = y + self.gp(torch.cat([y.mean((2, 3)), y.amax((2, 3))], 1))[:, :, None, None]
         y = self.b2(self.c2(y))
         return F.relu(x + y)
 

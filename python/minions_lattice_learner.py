@@ -247,6 +247,20 @@ def pos_from_res(sd):
     return sd
 
 
+def load_lenient(m, sd, what):
+    """Load a checkpoint that may predate --gpool: only global-pooling weights may be missing (they start at zero,
+    so the net computes what it did)."""
+    missing = [k for k in m.state_dict() if k not in sd]
+    assert all(".gp." in k for k in missing), (what, [k for k in missing if ".gp." not in k][:5])
+    m.load_state_dict(sd, strict=not missing)
+    if missing:
+        print(f"{what}: {len(missing)} global-pooling tensors start at zero")
+
+
+def has_gpool(path):
+    return bool(path) and os.path.exists(path) and any(".gp." in k for k in torch.load(path, map_location="cpu"))
+
+
 def build_t1(arch):
     if arch.startswith("pos:"):
         ch, blocks = (int(v) for v in arch[4:].split("x"))
@@ -1048,6 +1062,8 @@ def main():
     ap.add_argument("--t1-batch", type=int, default=256, help="tier-1 records per step")
     ap.add_argument("--t1-weight", type=float, default=1.0)
     ap.add_argument("--freeze-bn", action="store_true", help="keep BatchNorm statistics fixed (layers in eval mode) while training the weights")
+    ap.add_argument("--gpool", action="store_true", help="global pooling bias in every residual block (trunk and tier 2; zero-initialized, so older checkpoints load as they were); on automatically for checkpoints that have it")
+    ap.add_argument("--bn-recal-sub", default="", help="the BatchNorm re-estimate's tier-2 batches from these record dirs (e.g. t2b: lattice nodes self-play search expanded) instead of the training records")
     ap.add_argument("--bn-recal", type=int, default=200, help="re-estimate BatchNorm statistics exactly over this many batches after training (0 = keep the moving estimate)")
     ap.add_argument("--prior-weight", type=float, default=1.0)
     ap.add_argument("--t1-from-t2", action="store_true", help="no separate tier-1 value: tier 1 is the tier-2 head's node value at the lattice root (turn records train it there)")
@@ -1122,18 +1138,22 @@ def main():
         # (out of memory) rather than filling the card.
         torch.cuda.set_per_process_memory_fraction(args.vram_frac)
     os.makedirs(args.out, exist_ok=True)
+    import minions_steps_learner as _sl
+    _sl.GPOOL = args.gpool or has_gpool(args.t1) or has_gpool(args.init)
+    if _sl.GPOOL:
+        print("global pooling bias in every residual block")
     net1 = build_t1(args.t1_arch).to(dev)
     if args.t1:
         sd = torch.load(args.t1, map_location=dev)
         if isinstance(net1, PosNet):
             sd = pos_from_res(sd)
-        net1.load_state_dict(sd)
+        load_lenient(net1, sd, "tier 1")
     trunk = Trunk(net1).to(dev)
     c_trunk = net1.stem[0].out_channels
     ch, blocks = (int(v) for v in args.arch.split("x"))
     t2 = T2Net(c_trunk, ch, blocks, args.lview).to(dev)
     if args.init:
-        t2.load_state_dict(translate_t2(torch.load(args.init, map_location=dev), args.lview))
+        load_lenient(t2, translate_t2(torch.load(args.init, map_location=dev), args.lview), "tier 2")
     v1net = RootValue(trunk, t2, args.t1_node) if (args.t1_from_t2 or args.lview) and not args.t1_trunk else net1
     # --t1-node: the position-value output learns the tier-1 targets too
     # (beside the node value at the root, which tier 1 reads).
@@ -1573,10 +1593,15 @@ def main():
             m.momentum = None
         trunk.train()
         t2.train()
+        dsb = ds
+        if args.bn_recal_sub:
+            br, bk = load_t2(args.data, sub=args.bn_recal_sub)
+            dsb = T2Set(br, bk, dev, args.all_visit_targets, t2.slots)
+            print(f"BatchNorm re-estimate: tier-2 batches from {args.bn_recal_sub} ({dsb.n} records)")
         with torch.no_grad():
             for _ in range(args.bn_recal):
-                idx = t2_batch()
-                losses(trunk, t2, ds, idx)
+                idx = t2_batch() if dsb is ds else torch.randint(dsb.n, (args.batch,), device=dev)
+                losses(trunk, t2, dsb, idx)
                 if len(tr1):
                     v1net(xs1.dense(tr1[torch.randint(len(tr1), (args.t1_batch,), device=dev)]))
                 if es is not None and len(tre):
