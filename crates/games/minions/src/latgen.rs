@@ -343,6 +343,9 @@ pub struct GenConfig {
     /// turns with the lower bound as their values).
     pub rank_orders: bool,
     pub rank_lcb_c: Vec<f64>,
+    /// A tier-1 --cdf head (`cdf.bin`): also write the rooted records in
+    /// t2c/ with k-th birth CDF targets ([`Lattice::kth_targets`]).
+    pub kth_cdf: Option<PathBuf>,
 }
 
 /// The `keep` descents with the highest values (all if fewer), in order.
@@ -577,8 +580,10 @@ struct ChunkWriter {
     side: Option<(&'static [u8; 4], Vec<u8>, usize)>,
     /// A second side file (`.old`), one record per main record.
     side2: Option<(&'static [u8; 4], Vec<u8>, usize)>,
-    /// A third side file (`.rank`), one record per main record.
+    /// A third side file (`.rank`, or `side3_ext`), one record per main
+    /// record (`.kth`: one per kid).
     side3: Option<(&'static [u8; 4], Vec<u8>, usize)>,
+    side3_ext: &'static str,
     per_chunk: usize,
     /// Written into each kid's pad bytes (0; the harvest's record source,
     /// and the number of turns its value is the max over, capped at 255).
@@ -607,6 +612,7 @@ impl ChunkWriter {
             side: None,
             side2: None,
             side3: None,
+            side3_ext: "rank",
             per_chunk,
             kid_tag: 0,
             kid_tag2: 0,
@@ -671,7 +677,7 @@ impl ChunkWriter {
         }
         if let Some((magic, body, rec)) = self.side3.as_mut() {
             Self::write(
-                &stem.with_extension("rank"),
+                &stem.with_extension(self.side3_ext),
                 magic,
                 self.version,
                 body.len() / *rec,
@@ -871,6 +877,9 @@ struct Worker<'a> {
     t2n: Vec<ChunkWriter>,
     t2p: Vec<ChunkWriter>,
     t2s: Option<ChunkWriter>,
+    /// k-th birth CDF records (`kth_cdf`): t2/'s records, with a `.kth` file.
+    t2c: Option<ChunkWriter>,
+    kth_head: Option<std::sync::Arc<crate::cdf::CdfHead>>,
     /// Back-filled tier-2 records ([`GenConfig::t2_backfill`]), in t2b/.
     t2b: Option<ChunkWriter>,
     /// Harvested tier-2 records ([`GenConfig::harvest_min`]), in t2h/.
@@ -1500,6 +1509,16 @@ impl Worker<'_> {
                     encode_t2(&lat.start, &rec, &mut self.t2w, self.cfg.lview)?;
                     self.view_targets(&rec)?;
                     self.c.t2_records.fetch_add(1, Relaxed);
+                    if let (Some(w), Some(h)) = (self.t2c.as_mut(), self.kth_head.as_ref()) {
+                        // The side entries first: encode_t2 may flush the chunk.
+                        let side = lat.kth_targets(r.at, r.sinks(), &rec, h);
+                        w.side3
+                            .as_mut()
+                            .expect("the .kth file")
+                            .1
+                            .extend_from_slice(&side);
+                        encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
+                    }
                 }
                 if let (Some(rec), Some(w)) = (r.record_mean.take(), self.t2m.as_mut()) {
                     encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
@@ -1589,6 +1608,7 @@ impl Worker<'_> {
             self.t2r.as_mut(),
             self.t2v.as_mut(),
             self.t2s.as_mut(),
+            self.t2c.as_mut(),
         ]
         .into_iter()
         .flatten()
@@ -3069,6 +3089,7 @@ impl Worker<'_> {
             self.t2r.as_mut(),
             self.t2v.as_mut(),
             self.t2s.as_mut(),
+            self.t2c.as_mut(),
         ]
         .into_iter()
         .flatten()
@@ -3480,6 +3501,24 @@ fn make_worker<'a>(
         } else {
             Vec::new()
         },
+        t2c: cfg.kth_cdf.as_ref().map(|_| {
+            let mut x = ChunkWriter::new(
+                t2_dir.with_file_name("t2c"),
+                w,
+                b"MLT2",
+                T2_VERSION,
+                T2_REC_BYTES,
+                cfg.chunk_records,
+            );
+            x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
+            x.side3 = Some((b"MLTC", Vec::new(), crate::lattice::KTH_KID_BYTES));
+            x.side3_ext = "kth";
+            x
+        }),
+        kth_head: cfg
+            .kth_cdf
+            .as_ref()
+            .map(|p| Arc::new(crate::cdf::CdfHead::load(p).expect("the --kth-cdf head (cdf.bin)"))),
         t2s: (cfg.rooted_keep > 0 && cfg.rank_visits > 0 && cfg.rank_orders).then(|| {
             let mut x = ChunkWriter::new(
                 t2_dir.with_file_name("t2s"),
@@ -3611,6 +3650,9 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
             }
             std::fs::create_dir_all(cfg.out.join("t2r"))?;
         }
+    }
+    if cfg.kth_cdf.is_some() {
+        std::fs::create_dir_all(cfg.out.join("t2c"))?;
     }
     if cfg.t2_backfill > 0 {
         std::fs::create_dir_all(cfg.out.join("t2b"))?;

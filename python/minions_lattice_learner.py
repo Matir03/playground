@@ -153,14 +153,19 @@ LOAD_T2_HARVESTED = np.zeros(0, bool)
 RANKS = 512
 RANK_DTYPE = np.dtype([("m", "<u4"), ("v", "<f4", (RANKS,))])
 LOAD_T2_RANKS = None
+# Per kid of the last load_t2 call: k-th birth CDF targets (lattice-gen --kth-cdf, `.kth` side files of t2c/): the
+# first KTH_BIRTHS turns found through the kid, each (location, scale, static) on the logit scale; NaN padded.
+KTH_BIRTHS = 8
+KTH_DTYPE = np.dtype([("t", "<f2", (KTH_BIRTHS, 3))])
+LOAD_T2_KTH = None
 
 
 def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False):
     """Records and kids from each dir's `sub` (t2/, t2m/: rooted records
     with mean targets, t2b/: back-filled from tier 1); with `old`, only chunks with `.old` side files
     (--teacher-view) and those too."""
-    global LOAD_T2_HARVESTED, LOAD_T2_RANKS
-    recs, kids, olds, harv, ranks = [], [], [], [], []
+    global LOAD_T2_HARVESTED, LOAD_T2_RANKS, LOAD_T2_KTH
+    recs, kids, olds, harv, ranks, kths = [], [], [], [], [], []
     # A comma list (e.g. "t2,t2b") reads each; dirs without one skip it.
     paths = [p for d in dirs for sb in sub.split(",") for p in sorted(glob.glob(os.path.join(d, sb, "chunk_*.bin")))]
     for p in paths:
@@ -188,6 +193,13 @@ def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False):
             ranks.append(rr["v"].astype(np.float16))
         else:
             ranks.append(None)
+        kt = p[:-4] + ".kth"
+        if os.path.exists(kt):
+            kk = read_chunk(kt, b"MLTC", KTH_DTYPE)
+            assert len(kk) == len(k), (p, len(kk), len(k))
+            kths.append(kk["t"])
+        else:
+            kths.append(None)
         recs.append(r)
         kids.append(k)
         harv.append(np.full(len(r), os.path.basename(os.path.dirname(p)) == "t2h"))
@@ -196,6 +208,9 @@ def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False):
             assert len(o) == len(r), p
             olds.append(o)
     LOAD_T2_HARVESTED = np.concatenate(harv) if harv else np.zeros(0, bool)
+    LOAD_T2_KTH = None
+    if any(x is not None for x in kths):
+        LOAD_T2_KTH = np.concatenate([x if x is not None else np.full((len(kk_), KTH_BIRTHS, 3), np.nan, np.float16) for x, kk_ in zip(kths, kids)])
     LOAD_T2_RANKS = None
     if any(x is not None for x in ranks):
         LOAD_T2_RANKS = np.concatenate([x if x is not None else np.full((len(r), RANKS), np.nan, np.float16) for x, r in zip(ranks, recs)])
@@ -705,7 +720,8 @@ def losses(trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=None, aux=No
     l_val = masked_bce(vl, ds.kq[kid], km)
     l_node = masked_bce(v, ds.q[idx], qm)
     if cdf2 is not None and aux is not None:
-        aux["cdf2"], aux["cdf2_cover"] = cdf2_terms(cdf2, t2, rec_of, flat, ds.kq[kid], km)
+        aux["cdf2"], aux["cdf2_cover"] = cdf2_terms(cdf2, t2, rec_of, flat, ds.kq[kid], km,
+                                                    kth=ds.kth[kid] if getattr(ds, "kth", None) is not None else None)
     if rank is not None and aux is not None and getattr(ds, "ranks", None) is not None:
         rt = rank_terms(rank, t2, ds, idx)
         if rt is not None:
@@ -801,6 +817,11 @@ class Cdf2Head(nn.Module):
         self.out = nn.Conv2d(ch, k * slots, 1)
         nn.init.zeros_(self.out.weight)
         nn.init.zeros_(self.out.bias)
+        if kind == "kth":
+            # (a, b, c, d): location a + b log k, log-scale c + d log k, logit scale.
+            with torch.no_grad():
+                self.out.bias[:slots] = -0.4
+                self.out.bias[2 * slots : 3 * slots] = -0.9
         if kind == "sh4":
             with torch.no_grad():
                 self.out.bias[:slots] = -0.37  # logit of the kid targets' mean (~0.41)
@@ -810,7 +831,7 @@ class Cdf2Head(nn.Module):
         o = self.out(y.detach())
         b, S = o.shape[0], self.slots
         flat = lambda t: t.reshape(b, S, CELLS).transpose(1, 2).reshape(b, CELLS * S)
-        if self.kind == "sh4":
+        if self.kind in ("sh4", "kth"):
             return torch.stack([flat(o[:, i * S : (i + 1) * S]) for i in range(4)], -1)
         return flat(o[:, :S]), flat(o[:, S:]).clamp(-6, 3)
 
@@ -881,10 +902,27 @@ def kid_rank_loss(trunk, t2, ds, idx, tau, grad_trunk=True):
     return l_rank, l_abs, l_node
 
 
-def cdf2_terms(cdf2, t2, rec_of, flat, kq, km):
+def cdf2_terms(cdf2, t2, rec_of, flat, kq, km, kth=None):
     """The children's value-target loss (ln: mean NLL on the logit scale;
     sh4: the 64-event BCE) and the share inside the central 68.3% (0.683
-    when calibrated)."""
+    when calibrated). kth (2026-10-28, user): per kid and birth k, the KL from
+    the k-th turn's tier-1 CDF (logit-normal: location, scale) to the head's
+    logit-normal for birth k (location a + b log k, log-scale c + d log k);
+    the share of targets whose location is within one predicted sd."""
+    if cdf2.kind == "kth":
+        o = cdf2(t2.last_y)[rec_of, flat]
+        t = kth.float()
+        mt, st = t[..., 0], t[..., 1]
+        ok = ~torch.isnan(mt) & ~torch.isnan(st)
+        if not bool(ok.any()):
+            z0 = o.sum() * 0.0
+            return z0, z0
+        lk = torch.log(torch.arange(1, t.shape[1] + 1, device=o.device, dtype=o.dtype))[None, :]
+        mp = o[:, :1] + o[:, 1:2] * lk
+        sp = torch.exp((o[:, 2:3] + o[:, 3:4] * lk).clamp(-4, 2))
+        mt, st, mp, sp = mt[ok], st[ok].clamp(min=0.02), mp[ok], sp[ok]
+        kl = torch.log(sp / st) + (st * st + (mt - mp) ** 2) / (2 * sp * sp) - 0.5
+        return kl.mean(), ((mt - mp).abs() < sp).float().mean()
     if cdf2.kind == "sh4":
         o = cdf2(t2.last_y)[rec_of, flat][km]
         if len(o) == 0:
@@ -1137,13 +1175,14 @@ def main():
     ap.add_argument("--cdf2", action="store_true", help="also train a per-child logit-normal head on the tier-2 block features (detached) for the children's value targets, saved as cdf2.pt (continued from beside --init)")
     ap.add_argument("--cdf-kind", choices=("bins", "sh4"), default="sh4", help="the --cdf head: 64 thresholds (cdf.pt) or 4 sinh-arcsinh scalars (cdf_sh4.pt)")
     ap.add_argument("--rank-head", action="store_true", help="also train the rank head (RankHead: the k-th best searched value below a node, k = 1..512, sh4) on records with .rank targets (t2r/), saved as rank.pt (continued from beside --init)")
-    ap.add_argument("--cdf2-kind", choices=("ln", "sh4"), default="sh4", help="the --cdf2 head: logit-normal (cdf2.pt) or sinh-arcsinh (cdf2_sh4.pt)")
+    ap.add_argument("--cdf2-kind", choices=("ln", "sh4", "kth"), default="sh4", help="the --cdf2 head: logit-normal (cdf2.pt) or sinh-arcsinh (cdf2_sh4.pt)")
     ap.add_argument("--ckpt-every", type=int, default=250,
                     help="every this many steps, save the training state to --out/ckpt.pt; a rerun with the same --out and the same run "
                          "(data, archs, steps, seed) resumes from it; removed when training ends (0 = off)")
     ap.add_argument("--cdf-eval-every", type=int, default=20, help="early stopping for the --cdf/--cdf2 heads: every this many steps, their loss on held-out records; each keeps its best state of the run (the start included); 0 = off")
     ap.add_argument("--cdf-init", default="", help="cdf.pt to start the --cdf head from (default: beside --init)")
     ap.add_argument("--cdf-weight", type=float, default=1.0, help="the --cdf head's loss weight (it only trains the head)")
+    ap.add_argument("--kth-dump", default="", help="with --cdf2-kind kth: after training, save the held-out kids' head outputs (a, b, c, d) and their .kth targets to this .npz")
     ap.add_argument("--cdf-lr", type=float, default=1e-3, help="the --cdf head's peak learning rate")
     ap.add_argument("--vram-frac", type=float, default=0.7, help="cap on this process's share of GPU memory (1 = none); a full 8 GB card preceded two host crashes. 0.75 let the caching allocator hold ~4.4 GB beside 3 matches (7.9 GB total, 2026-10-14). Peak allocated grows with children per energy group: 2.8 GB at 18/group (c4 widening), 3.77 GB at 36/group (c16; 0.45 OOMed), 4.46 GB at 49/group (gen 960, with expandable segments; it OOMed at 0.6 without them). Self-play waits for training and no new match chunk starts during it, so the card holds the learner plus at most one running match")
     args = ap.parse_args()
@@ -1188,7 +1227,7 @@ def main():
     # (beside the node value at the root, which tier 1 reads).
     pvnet = RootValue(trunk, t2) if args.lview and args.t1_node and not args.t1_trunk else None
     cdf2 = None
-    cdf2_file = "cdf2.pt" if args.cdf2_kind == "ln" else "cdf2_sh4.pt"
+    cdf2_file = {"ln": "cdf2.pt", "sh4": "cdf2_sh4.pt", "kth": "cdf2_kth.pt"}[args.cdf2_kind]
     if args.cdf2:
         cdf2 = Cdf2Head(ch, t2.slots, args.cdf2_kind).to(dev)
         src2 = os.path.join(os.path.dirname(args.init), cdf2_file) if args.init else ""
@@ -1278,6 +1317,12 @@ def main():
                  "the prior would train on a handful of records per batch")
     ds = T2Set(recs, kids, dev, args.all_visit_targets, t2.slots)
     ds.ranks = None
+    ds.kth = None
+    if LOAD_T2_KTH is not None and len(LOAD_T2_KTH) == len(kids):
+        ds.kth = torch.from_numpy(LOAD_T2_KTH).to(dev)
+        print(f"k-th birth targets: {int((~np.isnan(LOAD_T2_KTH[:, 0, 0])).sum())} of {len(kids)} kids, mean births {float((~np.isnan(LOAD_T2_KTH[:, :, 0])).sum(1).mean()):.2f}")
+    elif args.cdf2 and args.cdf2_kind == "kth":
+        sys.exit("--cdf2-kind kth: no .kth targets in the data (lattice-gen --kth-cdf writes them in t2c/)")
     if LOAD_T2_RANKS is not None and len(LOAD_T2_RANKS) == len(recs):
         ds.ranks = torch.from_numpy(LOAD_T2_RANKS).to(dev)
         print(f"rank targets: {int((~np.isnan(LOAD_T2_RANKS[:, 0])).sum())} records, mean turns {float((~np.isnan(LOAD_T2_RANKS)).sum(1).mean()):.1f}")
@@ -1646,6 +1691,24 @@ def main():
     for k, (v, st, sd) in cdf_best.items():
         cdf_heads[k].load_state_dict(sd)
         print(f"{k} head: best held-out {v:.4f} at step {st} of {steps}")
+    if args.kth_dump and cdf2 is not None and cdf2.kind == "kth" and ds.kth is not None:
+        mods_ = list(trunk.modules()) + list(t2.modules())
+        modes_ = [m.training for m in mods_]
+        trunk.eval()
+        t2.eval()
+        outs, tg, cells = [], [], []
+        with torch.no_grad():
+            for i in range(0, len(ho), 2048):
+                idx_ = ho[i : i + 2048]
+                losses(trunk, t2, ds, idx_, cdf2=cdf2, aux={})
+                rec_of_, kid_ = ds.batch(idx_)
+                outs.append(cdf2(t2.last_y)[rec_of_, ds.kflat[kid_].long()].float().cpu().numpy())
+                tg.append(ds.kth[kid_].float().cpu().numpy())
+                cells.append(np.stack([(idx_[rec_of_]).cpu().numpy(), ds.kcell[kid_].long().cpu().numpy()], 1))
+        for m, t_ in zip(mods_, modes_):
+            m.training = t_
+        np.savez_compressed(args.kth_dump, out=np.concatenate(outs), target=np.concatenate(tg), rec_cell=np.concatenate(cells))
+        print(f"kth dump: {sum(len(o) for o in outs)} held-out kids -> {args.kth_dump}")
     if args.bn_recal > 0 and not args.freeze_bn:
         # BatchNorm's moving estimate (momentum 0.1) follows the last few
         # dozen batches; a rare feature's channel then gets a near-zero

@@ -2818,6 +2818,11 @@ pub struct T2Record {
     pub ns: f32,
 }
 
+/// Births per kid in [`Lattice::kth_targets`], and its bytes per kid
+/// (location, scale, static: f16 each per birth).
+pub const KTH_BIRTHS: usize = 8;
+pub const KTH_KID_BYTES: usize = KTH_BIRTHS * 3 * 2;
+
 /// A sink-return mean, or -1 (no target) without returns.
 fn ret_mean(n: f64, w: f64) -> f32 {
     if n > 0.0 {
@@ -3737,6 +3742,81 @@ impl Lattice {
                 k.2 = (1.0 - mix) * bm + mix * own;
             }
         }
+    }
+
+    /// k-th birth CDF targets (2026-10-28, user): per kid of record `rec`
+    /// (of node `at`, in its order), the first [`KTH_BIRTHS`] distinct turns
+    /// found through it, in birth order (`sinks`: the descents in order),
+    /// each as (location, scale, static) on the logit scale for the root's
+    /// mover: the tier-1 --cdf head's distribution of the turn (its median,
+    /// and half the 16%..84% logit range), and its sink value. NaN where a
+    /// kid has fewer turns or a turn has no trunk image. f16 each,
+    /// [`KTH_KID_BYTES`] per kid.
+    pub fn kth_targets(
+        &self,
+        at: u32,
+        sinks: &[(u32, f32)],
+        rec: &T2Record,
+        head: &crate::cdf::CdfHead,
+    ) -> Vec<u8> {
+        let logit = |v: f64| {
+            let v = v.clamp(1e-3, 1.0 - 1e-3);
+            (v / (1.0 - v)).ln()
+        };
+        // Distinct turns in birth order, with their targets.
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut turns: Vec<(u32, [f32; 3])> = Vec::new();
+        for &(sk, v) in sinks {
+            if !seen.insert(sk) {
+                continue;
+            }
+            let nd = &self.nodes[sk as usize];
+            let mut t = [f32::NAN, f32::NAN, logit(f64::from(v)) as f32];
+            if let Some(d) = nd.trunk.as_ref().and_then(|tr| head.dist(tr)) {
+                // The head is for the turn start's mover.
+                let flip = for_root(&self.start, &nd.state, 1.0) < 0.5;
+                let q = |u: f64| {
+                    if flip {
+                        1.0 - d.quantile(1.0 - u)
+                    } else {
+                        d.quantile(u)
+                    }
+                };
+                t[0] = logit(q(0.5)) as f32;
+                t[1] = (0.5 * (logit(q(0.8413)) - logit(q(0.1587)))).max(0.02) as f32;
+            }
+            turns.push((sk, t));
+        }
+        let node = &self.nodes[at as usize];
+        let mut out = Vec::with_capacity(rec.kids.len() * KTH_KID_BYTES);
+        for &(cell, choice, ..) in &rec.kids {
+            let var = node
+                .kids
+                .iter()
+                .find(|k| k.cell == cell && k.choice == choice)
+                .map(|k| k.var);
+            let mut got = 0;
+            if let Some(var) = var {
+                for (sk, t) in &turns {
+                    let key = self.nodes[*sk as usize].key;
+                    if key.mask & (1 << var) != 0 && key.get(var as usize) == choice {
+                        for x in t {
+                            out.extend_from_slice(&half::f16::from_f32(*x).to_le_bytes());
+                        }
+                        got += 1;
+                        if got == KTH_BIRTHS {
+                            break;
+                        }
+                    }
+                }
+            }
+            for _ in got..KTH_BIRTHS {
+                for _ in 0..3 {
+                    out.extend_from_slice(&half::f16::NAN.to_le_bytes());
+                }
+            }
+        }
+        out
     }
 
     fn rooted_record_inner(
