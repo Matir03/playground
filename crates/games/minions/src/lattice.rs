@@ -20,7 +20,7 @@
 //! search. Training targets average the sinks' returns alone: tier-1 values
 //! of complete turns ([`Stats::sn`], [`Stats::skids`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{bail, Result};
 
@@ -3703,6 +3703,40 @@ impl Lattice {
     ) -> Option<T2Record> {
         let r = Rooted::new(at);
         self.rooted_record_inner(&r, sinks, p, mean && p.energy_temp <= 0.0)
+    }
+
+    /// Best-move prior targets (2026-10-28, user: tier 2 should learn
+    /// first-order, from search, not only guess the tier-1 net's values):
+    /// in each cell of a record of node `at`, the kid on turn `best`'s path
+    /// (the searched best descendant) gets weight 1, the others 0; mixed
+    /// `1 - mix : mix` with the record's own per-cell targets (`mix` 0: pure
+    /// best move). Cells the turn does not pass through keep theirs.
+    pub fn best_move_targets(&self, at: u32, rec: &mut T2Record, best: u32, mix: f32) {
+        let key = self.nodes[best as usize].key;
+        // The node's kids on the turn's path, as records name them (cell, choice).
+        let on: HashSet<(u8, u8)> = self.nodes[at as usize]
+            .kids
+            .iter()
+            .filter(|k| key.mask & (1 << k.var) != 0 && key.get(k.var as usize) == k.choice)
+            .map(|k| (k.cell, k.choice))
+            .collect();
+        let mut tot: HashMap<u8, f32> = HashMap::new();
+        for k in &rec.kids {
+            *tot.entry(k.0).or_default() += k.2;
+        }
+        let hit: HashSet<u8> = rec
+            .kids
+            .iter()
+            .filter(|k| on.contains(&(k.0, k.1)))
+            .map(|k| k.0)
+            .collect();
+        for k in rec.kids.iter_mut() {
+            if hit.contains(&k.0) {
+                let own = k.2 / tot[&k.0].max(1e-12);
+                let bm = if on.contains(&(k.0, k.1)) { 1.0 } else { 0.0 };
+                k.2 = (1.0 - mix) * bm + mix * own;
+            }
+        }
     }
 
     fn rooted_record_inner(

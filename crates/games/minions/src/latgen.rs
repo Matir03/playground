@@ -869,6 +869,7 @@ struct Worker<'a> {
     t2l: Vec<ChunkWriter>,
     t2u: Vec<ChunkWriter>,
     t2n: Vec<ChunkWriter>,
+    t2p: Vec<ChunkWriter>,
     t2s: Option<ChunkWriter>,
     /// Back-filled tier-2 records ([`GenConfig::t2_backfill`]), in t2b/.
     t2b: Option<ChunkWriter>,
@@ -1578,6 +1579,7 @@ impl Worker<'_> {
             .iter_mut()
             .chain(self.t2u.iter_mut())
             .chain(self.t2n.iter_mut())
+            .chain(self.t2p.iter_mut())
         {
             w.flush()?;
         }
@@ -2827,6 +2829,25 @@ impl Worker<'_> {
             ) {
                 encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
             }
+            // Best-move priors (2026-10-28, user: tier 2 learns from search,
+            // first order): t2s with each cell's prior target on the searched
+            // best descendant (most visits, then searched value) -- t2p0/
+            // one-hot, t2p1/ half and half with the static target.
+            let best = rv
+                .iter()
+                .max_by(|a, b| a.2.cmp(&b.2).then(a.1.total_cmp(&b.1)))
+                .map(|x| x.0);
+            if let Some(best) = best {
+                for (i, mix) in [0.0f32, 0.5].into_iter().enumerate() {
+                    if let (Some(mut rec), Some(w)) = (
+                        lat.rooted_record_from(job.at, &job.sinks, &self.cfg.rooted, false),
+                        self.t2p.get_mut(i),
+                    ) {
+                        lat.best_move_targets(job.at, &mut rec, best, mix);
+                        encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
+                    }
+                }
+            }
         }
         Ok(Next::Replace(self.next_rooted()?.into_iter().collect()))
     }
@@ -3038,6 +3059,7 @@ impl Worker<'_> {
             .iter_mut()
             .chain(self.t2u.iter_mut())
             .chain(self.t2n.iter_mut())
+            .chain(self.t2p.iter_mut())
         {
             w.flush()?;
         }
@@ -3440,6 +3462,24 @@ fn make_worker<'a>(
         } else {
             Vec::new()
         },
+        t2p: if cfg.rooted_keep > 0 && cfg.rank_visits > 0 && cfg.rank_orders {
+            (0..2)
+                .map(|i| {
+                    let mut x = ChunkWriter::new(
+                        t2_dir.with_file_name(format!("t2p{i}")),
+                        w,
+                        b"MLT2",
+                        T2_VERSION,
+                        T2_REC_BYTES,
+                        cfg.chunk_records,
+                    );
+                    x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
+                    x
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
         t2s: (cfg.rooted_keep > 0 && cfg.rank_visits > 0 && cfg.rank_orders).then(|| {
             let mut x = ChunkWriter::new(
                 t2_dir.with_file_name("t2s"),
@@ -3564,6 +3604,9 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                     std::fs::create_dir_all(cfg.out.join(format!("t2l{i}")))?;
                     std::fs::create_dir_all(cfg.out.join(format!("t2u{i}")))?;
                     std::fs::create_dir_all(cfg.out.join(format!("t2n{i}")))?;
+                }
+                for i in 0..2 {
+                    std::fs::create_dir_all(cfg.out.join(format!("t2p{i}")))?;
                 }
             }
             std::fs::create_dir_all(cfg.out.join("t2r"))?;
