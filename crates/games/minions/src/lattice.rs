@@ -3751,13 +3751,16 @@ impl Lattice {
     /// mover: the tier-1 --cdf head's distribution of the turn (its median,
     /// and half the 16%..84% logit range), and its sink value. NaN where a
     /// kid has fewer turns or a turn has no trunk image. f16 each,
-    /// [`KTH_KID_BYTES`] per kid.
+    /// [`KTH_KID_BYTES`] per kid. `best` (2026-10-29, user): the kid's
+    /// turns ranked by location instead (the k-th best of all found through
+    /// it; turns without a CDF last).
     pub fn kth_targets(
         &self,
         at: u32,
         sinks: &[(u32, f32)],
         rec: &T2Record,
         head: &crate::cdf::CdfHead,
+        best: bool,
     ) -> Vec<u8> {
         let logit = |v: f64| {
             let v = v.clamp(1e-3, 1.0 - 1e-3);
@@ -3797,17 +3800,29 @@ impl Lattice {
                 .map(|k| k.var);
             let mut got = 0;
             if let Some(var) = var {
-                for (sk, t) in &turns {
-                    let key = self.nodes[*sk as usize].key;
-                    if key.mask & (1 << var) != 0 && key.get(var as usize) == choice {
-                        for x in t {
-                            out.extend_from_slice(&half::f16::from_f32(*x).to_le_bytes());
+                let mut mine: Vec<&[f32; 3]> = turns
+                    .iter()
+                    .filter(|(sk, _)| {
+                        let key = self.nodes[*sk as usize].key;
+                        key.mask & (1 << var) != 0 && key.get(var as usize) == choice
+                    })
+                    .map(|(_, t)| t)
+                    .collect();
+                if best {
+                    let loc = |t: &[f32; 3]| {
+                        if t[0].is_nan() {
+                            f32::NEG_INFINITY
+                        } else {
+                            t[0]
                         }
-                        got += 1;
-                        if got == KTH_BIRTHS {
-                            break;
-                        }
+                    };
+                    mine.sort_by(|a, b| loc(b).total_cmp(&loc(a)));
+                }
+                for t in mine.into_iter().take(KTH_BIRTHS) {
+                    for x in t {
+                        out.extend_from_slice(&half::f16::from_f32(*x).to_le_bytes());
                     }
+                    got += 1;
                 }
             }
             for _ in got..KTH_BIRTHS {

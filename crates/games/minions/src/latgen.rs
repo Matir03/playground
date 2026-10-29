@@ -879,6 +879,8 @@ struct Worker<'a> {
     t2s: Option<ChunkWriter>,
     /// k-th birth CDF records (`kth_cdf`): t2/'s records, with a `.kth` file.
     t2c: Option<ChunkWriter>,
+    /// The same with the k-th BEST turns per kid (t2d/).
+    t2d: Option<ChunkWriter>,
     kth_head: Option<std::sync::Arc<crate::cdf::CdfHead>>,
     /// Back-filled tier-2 records ([`GenConfig::t2_backfill`]), in t2b/.
     t2b: Option<ChunkWriter>,
@@ -1509,15 +1511,17 @@ impl Worker<'_> {
                     encode_t2(&lat.start, &rec, &mut self.t2w, self.cfg.lview)?;
                     self.view_targets(&rec)?;
                     self.c.t2_records.fetch_add(1, Relaxed);
-                    if let (Some(w), Some(h)) = (self.t2c.as_mut(), self.kth_head.as_ref()) {
-                        // The side entries first: encode_t2 may flush the chunk.
-                        let side = lat.kth_targets(r.at, r.sinks(), &rec, h);
-                        w.side3
-                            .as_mut()
-                            .expect("the .kth file")
-                            .1
-                            .extend_from_slice(&side);
-                        encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
+                    for (w, best) in [(self.t2c.as_mut(), false), (self.t2d.as_mut(), true)] {
+                        if let (Some(w), Some(h)) = (w, self.kth_head.as_ref()) {
+                            // The side entries first: encode_t2 may flush the chunk.
+                            let side = lat.kth_targets(r.at, r.sinks(), &rec, h, best);
+                            w.side3
+                                .as_mut()
+                                .expect("the .kth file")
+                                .1
+                                .extend_from_slice(&side);
+                            encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
+                        }
                     }
                 }
                 if let (Some(rec), Some(w)) = (r.record_mean.take(), self.t2m.as_mut()) {
@@ -1609,6 +1613,7 @@ impl Worker<'_> {
             self.t2v.as_mut(),
             self.t2s.as_mut(),
             self.t2c.as_mut(),
+            self.t2d.as_mut(),
         ]
         .into_iter()
         .flatten()
@@ -3090,6 +3095,7 @@ impl Worker<'_> {
             self.t2v.as_mut(),
             self.t2s.as_mut(),
             self.t2c.as_mut(),
+            self.t2d.as_mut(),
         ]
         .into_iter()
         .flatten()
@@ -3515,6 +3521,20 @@ fn make_worker<'a>(
             x.side3_ext = "kth";
             x
         }),
+        t2d: cfg.kth_cdf.as_ref().map(|_| {
+            let mut x = ChunkWriter::new(
+                t2_dir.with_file_name("t2d"),
+                w,
+                b"MLT2",
+                T2_VERSION,
+                T2_REC_BYTES,
+                cfg.chunk_records,
+            );
+            x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
+            x.side3 = Some((b"MLTC", Vec::new(), crate::lattice::KTH_KID_BYTES));
+            x.side3_ext = "kth";
+            x
+        }),
         kth_head: cfg
             .kth_cdf
             .as_ref()
@@ -3653,6 +3673,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
     }
     if cfg.kth_cdf.is_some() {
         std::fs::create_dir_all(cfg.out.join("t2c"))?;
+        std::fs::create_dir_all(cfg.out.join("t2d"))?;
     }
     if cfg.t2_backfill > 0 {
         std::fs::create_dir_all(cfg.out.join("t2b"))?;
