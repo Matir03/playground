@@ -1138,6 +1138,9 @@ def main():
     ap.add_argument("--cdf-kind", choices=("bins", "sh4"), default="sh4", help="the --cdf head: 64 thresholds (cdf.pt) or 4 sinh-arcsinh scalars (cdf_sh4.pt)")
     ap.add_argument("--rank-head", action="store_true", help="also train the rank head (RankHead: the k-th best searched value below a node, k = 1..512, sh4) on records with .rank targets (t2r/), saved as rank.pt (continued from beside --init)")
     ap.add_argument("--cdf2-kind", choices=("ln", "sh4"), default="sh4", help="the --cdf2 head: logit-normal (cdf2.pt) or sinh-arcsinh (cdf2_sh4.pt)")
+    ap.add_argument("--ckpt-every", type=int, default=250,
+                    help="every this many steps, save the training state to --out/ckpt.pt; a rerun with the same --out and the same run "
+                         "(data, archs, steps, seed) resumes from it; removed when training ends (0 = off)")
     ap.add_argument("--cdf-eval-every", type=int, default=20, help="early stopping for the --cdf/--cdf2 heads: every this many steps, their loss on held-out records; each keeps its best state of the run (the start included); 0 = off")
     ap.add_argument("--cdf-init", default="", help="cdf.pt to start the --cdf head from (default: beside --init)")
     ap.add_argument("--cdf-weight", type=float, default=1.0, help="the --cdf head's loss weight (it only trains the head)")
@@ -1545,8 +1548,39 @@ def main():
     if args.cdf_eval_every > 0 and cdf_heads:
         for k, v in cdf_val().items():
             cdf_best[k] = (v, 0, copy.deepcopy(cdf_heads[k].state_dict()))
+    # Checkpoints (2026-10-28: a 3 h distillation was killed to reprioritize the GPU and had to restart from scratch).
+    ckpt = os.path.join(args.out, "ckpt.pt")
+    mods = {k: m for k, m in (("net1", net1), ("t2", t2), ("cdf", cdf), ("cdf2", cdf2), ("rank", rank)) if m is not None}
+    sig = {"steps": steps, "batch": args.batch, "seed": args.seed, "lr": args.lr, "t1_arch": args.t1_arch, "arch": args.arch,
+           "norm": _sl.NORM, "data": [os.path.abspath(d) for d in args.data], "t2_sub": args.t2_sub, "teacher": args.teacher}
+    start = 0
+    if args.ckpt_every > 0 and os.path.exists(ckpt):
+        c = torch.load(ckpt, map_location=dev, weights_only=False)
+        if c["sig"] == sig:
+            for k, m in mods.items():
+                m.load_state_dict(c["mods"][k])
+            opt.load_state_dict(c["opt"])
+            sched.load_state_dict(c["sched"])
+            cdf_best = c["cdf_best"]
+            torch.set_rng_state(c["rng"])
+            if c["cuda_rng"] is not None and torch.cuda.is_available():
+                torch.cuda.set_rng_state(c["cuda_rng"])
+            start = c["step"]
+            print(f"resumed from {ckpt} at step {start}/{steps}", flush=True)
+        else:
+            print(f"ignoring {ckpt}: a different run ({ {k: (c['sig'].get(k), v) for k, v in sig.items() if c['sig'].get(k) != v} })", flush=True)
+
+    def save_ckpt(step):
+        tmp = ckpt + ".tmp"
+        torch.save({"sig": sig, "step": step, "mods": {k: m.state_dict() for k, m in mods.items()}, "opt": opt.state_dict(),
+                    "sched": sched.state_dict(), "cdf_best": cdf_best, "rng": torch.get_rng_state(),
+                    "cuda_rng": torch.cuda.get_rng_state() if torch.cuda.is_available() else None}, tmp)
+        os.replace(tmp, ckpt)
+
     t0 = time.time()
-    for step in range(steps):
+    for step in range(start, steps):
+        if args.ckpt_every > 0 and step > start and step % args.ckpt_every == 0:
+            save_ckpt(step)
         if args.energy_only:
             opt.zero_grad(set_to_none=True)
             le, _ = energy_loss(trunk, t2, es, tre[torch.randint(len(tre), (args.energy_batch,), device=dev)], False,
@@ -1607,6 +1641,8 @@ def main():
             for k, v in cdf_val().items():
                 if v < cdf_best[k][0]:
                     cdf_best[k] = (v, step + 1, copy.deepcopy(cdf_heads[k].state_dict()))
+    if os.path.exists(ckpt):
+        os.remove(ckpt)
     for k, (v, st, sd) in cdf_best.items():
         cdf_heads[k].load_state_dict(sd)
         print(f"{k} head: best held-out {v:.4f} at step {st} of {steps}")

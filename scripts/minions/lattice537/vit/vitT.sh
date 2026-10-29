@@ -16,14 +16,14 @@ log() { echo "$(date +%H:%M) $*" >> $R; }
 CW=$(for k in $(seq 1 16); do [ -d $A/data/c$k ] && echo -n "$A/data/c$k "; done)
 STEPS=${STEPS:-6000}
 if [ ! -f $O/T/meta.json ]; then
-  rm -rf "${O:?}/T.tmp"
+  # (no rm of T.tmp: the learner resumes from T.tmp/ckpt.pt)
   n=$($PY -c "
 import sys; sys.path.insert(0,'python'); import minions_lattice_learner as L
 r,_=L.load_t2(sys.argv[1:], sub='t2,t2h'); print(len(r))" $CW); ep=$(python3 -c "print($STEPS*512/($n*0.95))")
   # Full batches first; on failure (OOM) half batches with twice the steps (same samples).
   for B in 512 256; do
     ep2=$(python3 -c "print($ep * 1.0)")
-    rm -rf "${O:?}/T.tmp"
+    :  # keep T.tmp: the learner resumes from its ckpt.pt (a different batch size starts fresh)
     $PY python/minions_lattice_learner.py --data $CW --t2-sub t2,t2h --teacher $G --out $O/T.tmp --epochs $ep2 --seed 8401 --vram-frac 0.85 \
       --batch $B --t1-batch $((B / 2)) --energy-batch $((B / 8)) --energy-chunk-kids $B \
       --lview --t1-node --energy-weight 0.2 --energy-min-group-visits 800 --cdf --t1-arch pos:96x8:tf4 --arch 96x6:tf4 --lr 3e-4 > $O/T.train.log 2>&1 \

@@ -47,7 +47,7 @@ distill() {  # distill <name> <norm> [extra]
     local n=$($PY -c "
 import sys; sys.path.insert(0,'python'); import minions_lattice_learner as L
 r,_=L.load_t2(sys.argv[1:], sub='t2,t2h'); print(len(r))" $CW); local ep=$(python3 -c "print($STEPS*512/($n*0.95))")
-    rm -rf "${O:?}/$name.tmp"
+    :  # keep $name.tmp: the learner resumes from its ckpt.pt
     $PY python/minions_lattice_learner.py --data $CW --t2-sub t2,t2h --teacher $G --out $O/$name.tmp --epochs $ep --seed 8401 \
       --norm $2 $LEARN $3 > $O/$name.train.log 2>&1 && mv $O/$name.tmp $O/$name
     log "distill $name (--norm $2 $3): exit $? ($n records, $STEPS steps; $(grep '^step' $O/$name.train.log | tail -1 | cut -c1-120))"
