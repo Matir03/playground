@@ -265,12 +265,35 @@ class TfBlock(nn.Module):
         cos, sin = rope2d(N, self.hd)
         self.register_buffer("cos", cos, persistent=False)
         self.register_buffer("sin", sin, persistent=False)
+        # rot() as one matmul (the ONNX export: no slices and concats): x @ rmat = cat(-x[h:], x[:h]).
+        h = self.hd // 2
+        rmat = torch.zeros(self.hd, self.hd)
+        rmat[torch.arange(h) + h, torch.arange(h)] = -1.0
+        rmat[torch.arange(h), torch.arange(h) + h] = 1.0
+        self.register_buffer("rmat", rmat, persistent=False)
 
     def rot(self, x):
         h = self.hd // 2
         return x * self.cos + torch.cat([-x[..., h:], x[..., :h]], -1) * self.sin
 
+    def forward_export(self, x):
+        """forward() for the ONNX export, with constant shapes but the batch (2026-10-29: the dynamic-shape plumbing
+        made T's tier-1 graph 2090 nodes vs the ResNet's 200)."""
+        c, nt = self.heads * self.hd, N * N
+        t = x.reshape(-1, c, nt).transpose(1, 2)
+        qkv = self.qkv(self.n1(t)).reshape(-1, nt, 3, self.heads, self.hd).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv[0], qkv[1], qkv[2]
+        q = q * self.cos + (q @ self.rmat) * self.sin
+        k = k * self.cos + (k @ self.rmat) * self.sin
+        y = torch.softmax(q @ k.transpose(-1, -2) * self.hd ** -0.5, -1) @ v
+        t = t + self.o(y.transpose(1, 2).reshape(-1, nt, c))
+        g, u = self.up(self.n2(t)).chunk(2, -1)
+        t = t + self.down(F.silu(g) * u)
+        return t.transpose(1, 2).reshape(-1, c, N, N)
+
     def forward(self, x):
+        if torch.onnx.is_in_onnx_export():
+            return self.forward_export(x)
         b, c, hh, ww = x.shape
         t = x.flatten(2).transpose(1, 2)  # [B, T, C]
         q, k, v = self.qkv(self.n1(t)).view(b, -1, 3, self.heads, self.hd).permute(2, 0, 3, 1, 4).unbind(0)  # [B, h, T, hd]

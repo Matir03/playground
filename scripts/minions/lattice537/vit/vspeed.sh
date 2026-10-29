@@ -16,6 +16,8 @@ speed() {  # speed <tag> <net> <secs>
   log "speed $1 ($3 s): $(grep -E '^ *[0-9]+s: games' $O/speed_$1.log | tail -1 | cut -c1-200)"
   rm -rf "${O:?}/speed_$1"
 }
-speed Twarm $O/T 60; speed Rwarm $O/R 60
-speed T1c $O/T 180; speed R1c $O/R 180; speed R2c $O/R 180; speed T2c $O/T 180
+# Tc: T re-exported with constant shapes and RoPE as a matmul (tier-1 graph 2090 -> 1224 nodes, outputs identical);
+# its engines are new, so a long warm-up builds them first. Order T R Tc Tc R T.
+speed Twarm $O/T 60; speed Rwarm $O/R 60; speed Tcwarm $O/Tc 300
+speed T1c $O/T 180; speed R1c $O/R 180; speed Tc1 $O/Tc 180; speed Tc2 $O/Tc 180; speed R2c $O/R 180; speed T2c $O/T 180
 log "vspeed done"
