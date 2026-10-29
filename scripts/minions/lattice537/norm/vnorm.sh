@@ -43,13 +43,20 @@ fi
 match Rb_vs_R $O/Rb $RN 6501
 distill() {  # distill <name> <norm> [extra]
   local name=$1
+  # A learner already on this run (2026-10-29: killing this script orphaned its learners): wait for it, then adopt
+  # its finished output (meta.json and no checkpoint left) instead of training again.
+  while pgrep -f "out $O/$name.tmp " > /dev/null; do sleep 60; done
+  if [ ! -f $O/$name/meta.json ] && [ -f $O/$name.tmp/meta.json ] && [ ! -f $O/$name.tmp/ckpt.pt ]; then
+    mv $O/$name.tmp $O/$name && log "adopted $name from an orphaned learner's finished output"
+    holdout $name
+  fi
   if [ ! -f $O/$name/meta.json ]; then
     local n=$($PY -c "
 import sys; sys.path.insert(0,'python'); import minions_lattice_learner as L
 r,_=L.load_t2(sys.argv[1:], sub='t2,t2h'); print(len(r))" $CW); local ep=$(python3 -c "print($STEPS*512/($n*0.95))")
     :  # keep $name.tmp: the learner resumes from its ckpt.pt
     $PY python/minions_lattice_learner.py --data $CW --t2-sub t2,t2h --teacher $G --out $O/$name.tmp --epochs $ep --seed 8401 \
-      --norm $2 $LEARN $3 > $O/$name.train.log 2>&1 && mv $O/$name.tmp $O/$name
+      --norm $2 $LEARN $3 >> $O/$name.train.log 2>&1 && mv $O/$name.tmp $O/$name
     log "distill $name (--norm $2 $3): exit $? ($n records, $STEPS steps; $(grep '^step' $O/$name.train.log | tail -1 | cut -c1-120))"
     [ -f $O/$name/meta.json ] || { log "$name failed: $(tail -1 $O/$name.train.log | cut -c1-200)"; return; }
     holdout $name

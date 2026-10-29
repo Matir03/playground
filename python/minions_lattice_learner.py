@@ -1607,9 +1607,10 @@ def main():
             opt.load_state_dict(c["opt"])
             sched.load_state_dict(c["sched"])
             cdf_best = c["cdf_best"]
-            torch.set_rng_state(c["rng"])
+            # RNG states are CPU ByteTensors (map_location moved them; 2026-10-29: every resume failed).
+            torch.set_rng_state(c["rng"].cpu())
             if c["cuda_rng"] is not None and torch.cuda.is_available():
-                torch.cuda.set_rng_state(c["cuda_rng"])
+                torch.cuda.set_rng_state(c["cuda_rng"].cpu())
             start = c["step"]
             print(f"resumed from {ckpt} at step {start}/{steps}", flush=True)
         else:
