@@ -7,7 +7,7 @@ cd /home/matir/playground
 # 2026-10-28 12:23: still OOM at batch 256 -- the energy loss runs tier 2 over chunks of up to 2048 children (100k
 # tokens; transformer blocks keep ~6x a conv block's activations per token) -> energy chunks of 512 (256 at half
 # batch); chunks back-propagate separately, so the loss is the same. Queued after vord.sh.
-while pgrep -x vit.sh > /dev/null || pgrep -x vord.sh > /dev/null || pgrep -x t2r.sh > /dev/null || pgrep -x vfull.sh > /dev/null; do sleep 30; done
+while pgrep -x vit.sh > /dev/null || pgrep -x vord.sh > /dev/null || pgrep -x t2r.sh > /dev/null || pgrep -x vfull.sh > /dev/null || pgrep -x sweep.sh > /dev/null; do sleep 30; done
 WATCH=vitT.sh setsid nohup scripts/minions/lattice537/chainexp/keepdisplay.sh < /dev/null > /dev/null 2>&1 &
 source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; S=scripts/minions/lattice537; O=$D/vit; BIN=$O/minions-engine; G=$D/nets/gen1365; R=$O/results.txt

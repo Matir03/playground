@@ -30,6 +30,7 @@ pub mod net;
 pub mod net_seat;
 pub mod nnue;
 pub mod pickbench;
+pub mod sweep;
 pub mod ort_net;
 pub mod sampler;
 pub mod sat;

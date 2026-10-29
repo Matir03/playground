@@ -714,6 +714,32 @@ enum Cmd {
         #[arg(long)]
         net: Option<String>,
     },
+    /// Turn-value distributions (`sweep`): a tier-1 search of each root position, then a fresh search of every turn it found,
+    /// read at each checkpoint (JSON lines, resumable).
+    LatticeSweep {
+        #[arg(long)]
+        spec: String,
+        #[arg(long)]
+        positions: String,
+        #[arg(long, default_value_t = 0)]
+        first: usize,
+        #[arg(long, default_value_t = 32)]
+        count: usize,
+        #[arg(long, default_value_t = 1)]
+        stride: usize,
+        #[arg(long, default_value_t = 200)]
+        n_root: u32,
+        #[arg(long, default_value = "1,2,3,4,6,8,12,16,24,32,48,64,96,128,160,200")]
+        checkpoints: String,
+        #[arg(long, default_value_t = 8)]
+        inflight: usize,
+        #[arg(long, default_value_t = 32)]
+        threads: usize,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        #[arg(long)]
+        out: String,
+    },
     LatticePick {
         /// Lattice player spec, as matches take (a bare net dir gets the
         /// cycle's `pw=16/0.5:vprior=100:`).
@@ -2340,6 +2366,17 @@ async fn main() -> anyhow::Result<()> {
             let lp = lat.ok_or_else(|| anyhow::anyhow!("{spec}: not a lattice player"))?;
             let pos = minions_engine::latgen::load_pool(&dir.join(meta["positions"].as_str().unwrap_or("../positions.bin")))?;
             minions_engine::pickbench::dump_root_states(dir, &pos, meta["seed"].as_u64().unwrap_or(1), lp.eval.as_ref(), std::path::Path::new(&out), threads)?;
+        }
+        Cmd::LatticeSweep { spec, positions, first, count, stride, n_root, checkpoints, inflight, threads, seed, out } => {
+            minions_engine::steps::LAZY_WITNESS.store(true, std::sync::atomic::Ordering::Relaxed);
+            let spec = if spec.contains(':') { spec } else { format!("pw=16/0.5:vprior=100:{spec}") };
+            let cps: Vec<u32> = checkpoints.split(',').map(|x| x.trim().parse()).collect::<Result<_, _>>()?;
+            let (_, lat) = lattice_play(&spec, n_root, inflight)?;
+            let lp = lat.ok_or_else(|| anyhow::anyhow!("{spec}: not a lattice player"))?;
+            let pos = minions_engine::latgen::load_pool(std::path::Path::new(&positions))?;
+            eprintln!("lattice-sweep: {spec}, {} positions loaded", pos.len());
+            let cfg = minions_engine::sweep::SweepCfg { n_root, checkpoints: cps, threads, first, count, stride, seed };
+            minions_engine::sweep::sweep(&pos, &lp, &cfg, std::path::Path::new(&out))?;
         }
         Cmd::LatticePick { spec, positions, first, count, n1, inflight, checkpoints, threads, seed, out, refs, reference, cache, save_trees, save_lattice_depth } => {
             minions_engine::steps::LAZY_WITNESS.store(true, std::sync::atomic::Ordering::Relaxed);
