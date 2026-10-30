@@ -1697,18 +1697,22 @@ def main():
         modes_ = [m.training for m in mods_]
         trunk.eval()
         t2.eval()
-        outs, tg, cells = [], [], []
+        outs, tg, cells, kv = [], [], [], []
         with torch.no_grad():
             for i in range(0, len(ho), 2048):
                 idx_ = ho[i : i + 2048]
-                losses(trunk, t2, ds, idx_, cdf2=cdf2, aux={})
+                # The kids' prior logits, value logits and the node's value logit too (tier 2's ranking today).
+                h_, _ = trunk(dense(ds.ract[idx_], ds.rn[idx_], ds.rscal[idx_]))
+                lg_, vl_, v_, _ = t2(h_, dense(ds.nact[idx_], ds.nn[idx_], ds.nscal[idx_]))
                 rec_of_, kid_ = ds.batch(idx_)
-                outs.append(cdf2(t2.last_y)[rec_of_, ds.kflat[kid_].long()].float().cpu().numpy())
+                fl_ = ds.kflat[kid_].long()
+                kv.append(torch.stack([lg_[rec_of_, fl_], vl_[rec_of_, fl_], v_.reshape(-1)[rec_of_]], 1).float().cpu().numpy())
+                outs.append(cdf2(t2.last_y)[rec_of_, fl_].float().cpu().numpy())
                 tg.append(ds.kth[kid_].float().cpu().numpy())
                 cells.append(np.stack([(idx_[rec_of_]).cpu().numpy(), ds.kcell[kid_].long().cpu().numpy()], 1))
         for m, t_ in zip(mods_, modes_):
             m.training = t_
-        np.savez_compressed(args.kth_dump, out=np.concatenate(outs), target=np.concatenate(tg), rec_cell=np.concatenate(cells))
+        np.savez_compressed(args.kth_dump, out=np.concatenate(outs), target=np.concatenate(tg), rec_cell=np.concatenate(cells), kid=np.concatenate(kv))
         print(f"kth dump: {sum(len(o) for o in outs)} held-out kids -> {args.kth_dump}")
     if args.bn_recal > 0 and not args.freeze_bn:
         # BatchNorm's moving estimate (momentum 0.1) follows the last few
