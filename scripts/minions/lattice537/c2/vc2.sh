@@ -18,4 +18,6 @@ m c2_6_vs_1.5 6 7202
 # 2026-10-30 12:00: c2 3 gave 0.543, c2 6 0.477 (+-0.044): replicate 3 over 256 games, and try 2.
 m c2_3_vs_1.5_rep 3 7203 128
 m c2_2_vs_1.5 2 7204 128
+# 12:41: c2 3 pooled 0.530+-0.025 (384), c2 2 0.539+-0.031; 2-3 together 0.533+-0.020 (1.7 SE): settle at 2.5, 512 games.
+m c2_2.5_vs_1.5 2.5 7205 256
 echo "$(date +%H:%M) vc2 done" >> $R
