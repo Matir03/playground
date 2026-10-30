@@ -734,6 +734,10 @@ pub struct Lattice {
     /// [`Lattice::take`] was used: a root all of whose turns are taken is
     /// exhausted (dead), not an error.
     taken_any: bool,
+    /// Nodes dead because every turn below them was taken (not infeasible):
+    /// [`Lattice::path_to`] still walks through them.
+    taken_nodes: HashSet<u32>,
+    taking: bool,
     /// Plain descents also record what a quick descent would have committed
     /// at each base on their way and whether they diverged from it
     /// ([`SHADOW`]). Diagnostics only: the search is unchanged.
@@ -1042,6 +1046,8 @@ impl Lattice {
             quick_visited_plain: false,
             inhibit_repeats: false,
             taken_any: false,
+            taken_nodes: HashSet::new(),
+            taking: false,
             shadow_quick: false,
             incremental: std::env::var("LATTICE_INCREMENTAL").map_or(true, |v| v != "0"),
             dlog: Vec::new(),
@@ -1686,7 +1692,10 @@ impl Lattice {
         if self.nodes[n as usize].kind == Kind::Sink {
             self.taken_any = true;
             self.stats.taken += 1;
-            self.kill_all(vec![n])?;
+            self.taking = true;
+            let r = self.kill_all(vec![n]);
+            self.taking = false;
+            r?;
         }
         Ok(self.nodes[0].kind == Kind::Dead)
     }
@@ -1746,9 +1755,14 @@ impl Lattice {
                 continue;
             }
             self.stats.dead += 1;
+            if self.taking {
+                // Taken, not infeasible: no nogood.
+                self.taken_nodes.insert(x);
+            }
             let nd = &self.nodes[x as usize];
             // No completion: every node including these commitments is dead.
-            if nd.kind == Kind::Inner
+            if !self.taking
+                && nd.kind == Kind::Inner
                 && matches!(nd.state.stage, Stage::Fates | Stage::Moves)
                 && self.nogoods.len() < nogood_cap()
             {
@@ -3287,13 +3301,23 @@ impl Lattice {
         let tk = self.nodes[target as usize].key;
         let mut out = Vec::new();
         let mut at = 0u32;
-        while self.nodes[at as usize].kind == Kind::Inner {
+        // Nodes dead only because their turns were taken (`take`) are walked
+        // through: the target itself is usually one.
+        let alive = |l: &Self, k: &Kid| !k.dead || l.taken_nodes.contains(&k.node);
+        while self.nodes[at as usize].kind == Kind::Inner
+            || self.nodes[at as usize].kind == Kind::Dead && self.taken_nodes.contains(&at)
+        {
             if !self.nodes[at as usize].prepared && !self.prepare(at)? {
                 break;
             }
             out.push(at);
             let nd = &self.nodes[at as usize];
-            let mut vars: Vec<u8> = nd.kids.iter().filter(|k| !k.dead).map(|k| k.var).collect();
+            let mut vars: Vec<u8> = nd
+                .kids
+                .iter()
+                .filter(|k| alive(self, k))
+                .map(|k| k.var)
+                .collect();
             vars.dedup();
             vars.retain(|&v| tk.mask & (1 << v) != 0);
             if vars.is_empty() {
@@ -3304,7 +3328,7 @@ impl Lattice {
             let Some(k) = nd
                 .kids
                 .iter()
-                .position(|k| k.var == var && k.choice == c && !k.dead)
+                .position(|k| k.var == var && k.choice == c && alive(self, k))
             else {
                 break;
             };
