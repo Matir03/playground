@@ -346,6 +346,9 @@ pub struct GenConfig {
     /// A tier-1 --cdf head (`cdf.bin`): also write the rooted records in
     /// t2c/ with k-th birth CDF targets ([`Lattice::kth_targets`]).
     pub kth_cdf: Option<PathBuf>,
+    /// With `kth_cdf`: a kid's turns only from the descents started
+    /// through it ([`Rooted::sink_kids`]).
+    pub kth_own: bool,
 }
 
 /// The `keep` descents with the highest values (all if fewer), in order.
@@ -1514,7 +1517,8 @@ impl Worker<'_> {
                     for (w, best) in [(self.t2c.as_mut(), false), (self.t2d.as_mut(), true)] {
                         if let (Some(w), Some(h)) = (w, self.kth_head.as_ref()) {
                             // The side entries first: encode_t2 may flush the chunk.
-                            let side = lat.kth_targets(r.at, r.sinks(), &rec, h, best);
+                            let own = self.cfg.kth_own.then(|| r.sink_kids());
+                            let side = lat.kth_targets(r.at, r.sinks(), own, &rec, h, best);
                             w.side3
                                 .as_mut()
                                 .expect("the .kth file")

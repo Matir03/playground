@@ -2938,6 +2938,10 @@ pub struct Rooted {
     todo: Vec<usize>,
     left: u32,
     curs: Vec<Cursor>,
+    /// Per cursor, the kid of `at` it was started through (`NONE`: at
+    /// `at`, PUCT); per sink, its descent's.
+    cur_kid: Vec<u32>,
+    sink_kid: Vec<u32>,
     /// The complete turns reached and their values for the lattice's mover.
     sinks: Vec<(u32, f32)>,
     expansions: u32,
@@ -2958,6 +2962,12 @@ impl Rooted {
     /// The descents' complete turns and values, in order of arrival.
     pub fn sinks(&self) -> &[(u32, f32)] {
         &self.sinks
+    }
+
+    /// Per sink, the kid of `at` its descent was started through (`NONE`:
+    /// a PUCT descent from `at`).
+    pub fn sink_kids(&self) -> &[u32] {
+        &self.sink_kid
     }
 
     /// The complete turns its descents reached: (sink, descents, mean value
@@ -2983,6 +2993,8 @@ impl Rooted {
             todo: Vec::new(),
             left: 0,
             curs: Vec::new(),
+            cur_kid: Vec::new(),
+            sink_kid: Vec::new(),
             sinks: Vec::new(),
             expansions: 0,
             abandoned: false,
@@ -3568,25 +3580,27 @@ impl Lattice {
                     self.abandon(c);
                 }
                 r.curs.clear();
+                r.cur_kid.clear();
                 r.todo.clear();
                 r.left = 0;
             }
             while r.curs.len() < p.inflight.max(1) {
-                let mut c = if let Some(k) = r.todo.pop() {
+                let (mut c, kid) = if let Some(k) = r.todo.pop() {
                     if self.nodes[at as usize].kind != Kind::Inner
                         || self.nodes[at as usize].kids[k].dead
                     {
                         continue;
                     }
-                    Cursor::at(self.child(at, k)?, 0.0)
+                    (Cursor::at(self.child(at, k)?, 0.0), k as u32)
                 } else if r.left > 0 {
                     r.left -= 1;
-                    Cursor::at(at, 0.0)
+                    (Cursor::at(at, 0.0), NONE)
                 } else {
                     break;
                 };
                 c.follow = over;
                 r.curs.push(c);
+                r.cur_kid.push(kid);
             }
             let mut progressed = false;
             let mut i = 0;
@@ -3597,11 +3611,14 @@ impl Lattice {
                 match self.advance(&mut r.curs[i], p.c2)? {
                     Need::Done { sink, value, .. } => {
                         r.sinks.push((sink, value));
+                        r.sink_kid.push(r.cur_kid[i]);
                         r.curs.swap_remove(i);
+                        r.cur_kid.swap_remove(i);
                         progressed = true;
                     }
                     Need::Dead => {
                         r.curs.swap_remove(i);
+                        r.cur_kid.swap_remove(i);
                         progressed = true;
                     }
                     Need::Wait => i += 1,
@@ -3758,6 +3775,7 @@ impl Lattice {
         &self,
         at: u32,
         sinks: &[(u32, f32)],
+        own: Option<&[u32]>,
         rec: &T2Record,
         head: &crate::cdf::CdfHead,
         best: bool,
@@ -3769,6 +3787,13 @@ impl Lattice {
         // Distinct turns in birth order, with their targets.
         let mut seen: HashSet<u32> = HashSet::new();
         let mut turns: Vec<(u32, [f32; 3])> = Vec::new();
+        // `own`: per turn, the kids whose own descents reached it.
+        let mut by: HashMap<u32, HashSet<u32>> = HashMap::new();
+        if let Some(own) = own {
+            for (&(sk, _), &k) in sinks.iter().zip(own) {
+                by.entry(sk).or_default().insert(k);
+            }
+        }
         for &(sk, v) in sinks {
             if !seen.insert(sk) {
                 continue;
@@ -3793,18 +3818,21 @@ impl Lattice {
         let node = &self.nodes[at as usize];
         let mut out = Vec::with_capacity(rec.kids.len() * KTH_KID_BYTES);
         for &(cell, choice, ..) in &rec.kids {
-            let var = node
+            let ki = node
                 .kids
                 .iter()
-                .find(|k| k.cell == cell && k.choice == choice)
-                .map(|k| k.var);
+                .position(|k| k.cell == cell && k.choice == choice);
+            let var = ki.map(|i| node.kids[i].var);
             let mut got = 0;
-            if let Some(var) = var {
+            if let (Some(var), Some(ki)) = (var, ki) {
                 let mut mine: Vec<&[f32; 3]> = turns
                     .iter()
                     .filter(|(sk, _)| {
                         let key = self.nodes[*sk as usize].key;
-                        key.mask & (1 << var) != 0 && key.get(var as usize) == choice
+                        key.mask & (1 << var) != 0
+                            && key.get(var as usize) == choice
+                            && (own.is_none()
+                                || by.get(sk).is_some_and(|s| s.contains(&(ki as u32))))
                     })
                     .map(|(_, t)| t)
                     .collect();
