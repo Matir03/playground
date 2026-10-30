@@ -11,7 +11,8 @@ gen() {  # gen <tag> <extra>
   rm -rf "${O:?}/gen_$1"; cp $D/openings.bin $O/gen_$1.pool.bin
   $BIN lattice-gen --out $O/gen_$1 --onnx $G --secs 300 --start-turn-mean 10 --seed 1371 --pool $O/gen_$1.pool.bin --n1 800 --n2 20 \
     --rooted-frac 0.15 --rooted-secs 120 --lview --value-prior-tau 100 $GF $2 > $O/gen_$1.log 2>&1
-  echo "$(date +%H:%M) gen $1 exit $?: $(grep -E '^ *[0-9]+s: games' $O/gen_$1.log | tail -1 | grep -oE 'turns [0-9]+[^,]*anchors\)|widening descents [0-9]+ \([0-9.]+% repeats\)' | tr '\n' ' ') | $(grep 'tier-2 phase' $O/gen_$1.log | grep searched | tail -1 | cut -c1-140) $(grep -iE 'panic' $O/gen_$1.log | head -1 | cut -c1-120)" >> $R
+  echo "$(date +%H:%M) gen $1 exit $?: $(grep -E '^ *[0-9]+s: games' $O/gen_$1.log | tail -1 | grep -oE 'turns [0-9]+ |widening descents [0-9]+ \([0-9.]+% repeats\)' | tr '\n' ' ') | $(grep 'tier-2 phase' $O/gen_$1.log | grep searched | tail -1 | cut -c1-140) $(grep -iE 'panic' $O/gen_$1.log | head -1 | cut -c1-120)" >> $R
 }
-gen plain ""; gen take "--t2-take"
+# 14:29 run 1: take panicked (path_to walked into the taken target sink and prepared it) -- fixed: rerun take only.
+[ -n "$TAKE_ONLY" ] || gen plain ""; gen take "--t2-take"
 echo "$(date +%H:%M) vtakegen done" >> $R

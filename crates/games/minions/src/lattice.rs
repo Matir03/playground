@@ -1755,8 +1755,9 @@ impl Lattice {
                 continue;
             }
             self.stats.dead += 1;
-            if self.taking {
-                // Taken, not infeasible: no nogood.
+            if self.taking && self.nodes[x as usize].kind == Kind::Inner {
+                // Taken, not infeasible: no nogood; still walkable by
+                // `path_to` (inner nodes only -- the target sink ends a path).
                 self.taken_nodes.insert(x);
             }
             let nd = &self.nodes[x as usize];
