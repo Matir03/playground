@@ -62,6 +62,9 @@ pub struct T1Params {
     pub quick_visited_plain: bool,
     /// [`Lattice::inhibit_repeats`].
     pub t2_inhibit: bool,
+    /// Take every turn returned to tier 1 out of its lattice
+    /// ([`Lattice::take`]).
+    pub t2_take: bool,
     /// Plain descents record quick's shadow choices ([`Lattice::shadow_quick`]).
     pub shadow_quick: bool,
     /// Thompson-sampling selection and widening instead of PUCT and
@@ -300,6 +303,7 @@ impl Default for T1Params {
             quick_stages: 0,
             quick_visited_plain: false,
             t2_inhibit: false,
+            t2_take: false,
             shadow_quick: false,
             ts: false,
             ts_beta: 0.5,
@@ -1501,6 +1505,20 @@ impl Tier1 {
                         vis.aborted_at = wt;
                         continue;
                     }
+                    Need::Dead if self.params.t2_take => {
+                        // Every turn of the lattice taken: stop widening.
+                        vis.widen = None;
+                        let nd = &mut self.nodes[wt as usize];
+                        nd.widening -= 1;
+                        if wt == 0 && self.focus != NONE {
+                            self.focus_dead = true;
+                        } else if !nd.widen_done {
+                            nd.widen_done = true;
+                            self.stats.widen_dropped += 1;
+                        }
+                        vis.aborted_at = wt;
+                        continue;
+                    }
                     Need::Dead => bail!("tier-1 node {wt}'s lattice root is a dead end"),
                     Need::Done { sink, value, .. } => {
                         self.stats.t2_descents += 1;
@@ -1545,9 +1563,16 @@ impl Tier1 {
                                 self.backup(&p, f64::from(value));
                             }
                             self.stats.visits += 1;
+                            if self.params.t2_take && self.lattice_mut(wt).take(sink)? {
+                                self.nodes[wt as usize].widen_done = true;
+                            }
                             return Ok(Need1::Done);
                         }
                         self.stats.t2_repeats += 1;
+                        // A repeat adds nothing: take it too.
+                        if self.params.t2_take && self.lattice_mut(wt).take(sink)? {
+                            *tries = self.params.retries;
+                        }
                         T2_COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         *tries += 1;
                         if *tries < self.params.retries {

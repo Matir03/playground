@@ -557,6 +557,8 @@ pub struct LatticeStats {
     pub descents: u64,
     /// Descents that ended on a turn already returned.
     pub repeats: u64,
+    /// Sinks taken ([`Lattice::take`]).
+    pub taken: u64,
     pub dead: u64,
     /// Follow-mode SAT checks and how many refuted their node.
     pub sat_calls: u64,
@@ -729,6 +731,9 @@ pub struct Lattice {
     pub quick_visited_plain: bool,
     /// A turn already returned backs up 0 (see the sink step in `advance`).
     pub inhibit_repeats: bool,
+    /// [`Lattice::take`] was used: a root all of whose turns are taken is
+    /// exhausted (dead), not an error.
+    taken_any: bool,
     /// Plain descents also record what a quick descent would have committed
     /// at each base on their way and whether they diverged from it
     /// ([`SHADOW`]). Diagnostics only: the search is unchanged.
@@ -1036,6 +1041,7 @@ impl Lattice {
             quick_stages: 0,
             quick_visited_plain: false,
             inhibit_repeats: false,
+            taken_any: false,
             shadow_quick: false,
             incremental: std::env::var("LATTICE_INCREMENTAL").map_or(true, |v| v != "0"),
             dlog: Vec::new(),
@@ -1670,6 +1676,21 @@ impl Lattice {
         }
     }
 
+    /// Take sink `n` (user 2026-10-30: hard exclusion of turns tier 1
+    /// already has): it dies, so no descent reaches it again, and so does
+    /// every node all of whose completions are taken -- the next descent
+    /// finds the best turn not yet returned (the k-th value of a path is its
+    /// k-th best turn). Its returns leave the statistics with it. True when
+    /// the whole lattice is exhausted.
+    pub fn take(&mut self, n: u32) -> Result<bool> {
+        if self.nodes[n as usize].kind == Kind::Sink {
+            self.taken_any = true;
+            self.stats.taken += 1;
+            self.kill_all(vec![n])?;
+        }
+        Ok(self.nodes[0].kind == Kind::Dead)
+    }
+
     /// Mark `n` dead, and every parent all of whose kids are.
     fn kill(&mut self, n: u32) -> Result<()> {
         self.kill_all(vec![n])
@@ -1708,7 +1729,14 @@ impl Lattice {
                 continue;
             }
             if x == 0 {
-                bail!("the lattice's root is a dead end");
+                if !self.taken_any {
+                    bail!("the lattice's root is a dead end");
+                }
+                // Every turn taken: the lattice is exhausted.
+                self.stats.dead += 1;
+                self.log_kill(0);
+                self.nodes[0].kind = Kind::Dead;
+                continue;
             }
             self.stats.dead += 1;
             let nd = &self.nodes[x as usize];
