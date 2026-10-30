@@ -555,6 +555,8 @@ pub struct LatticeStats {
     pub kids: u64,
     pub sinks: u64,
     pub descents: u64,
+    /// Descents that ended on a turn already returned.
+    pub repeats: u64,
     pub dead: u64,
     /// Follow-mode SAT checks and how many refuted their node.
     pub sat_calls: u64,
@@ -725,6 +727,8 @@ pub struct Lattice {
     /// values included) instead of by completed returns alone (2026-10-25,
     /// user: quick only when exploring wholly new nodes).
     pub quick_visited_plain: bool,
+    /// A turn already returned backs up 0 (see the sink step in `advance`).
+    pub inhibit_repeats: bool,
     /// Plain descents also record what a quick descent would have committed
     /// at each base on their way and whether they diverged from it
     /// ([`SHADOW`]). Diagnostics only: the search is unchanged.
@@ -1031,6 +1035,7 @@ impl Lattice {
             sink_fb: HashMap::new(),
             quick_stages: 0,
             quick_visited_plain: false,
+            inhibit_repeats: false,
             shadow_quick: false,
             incremental: std::env::var("LATTICE_INCREMENTAL").map_or(true, |v| v != "0"),
             dlog: Vec::new(),
@@ -2402,13 +2407,26 @@ impl Lattice {
                         return Ok(Need::Value(n));
                     };
                     let v = self.sink_fb.get(&n).copied().unwrap_or(v);
+                    let fresh = self.nodes[n as usize].lp_n == 0;
+                    if !fresh {
+                        self.stats.repeats += 1;
+                    }
+                    // `inhibit_repeats` (user 2026-10-30): a turn already
+                    // returned is worth 0 to the statistics from then on, so
+                    // the next descent goes to the next-best turn (the k-th
+                    // value of a path is its k-th best turn, 0 when it has
+                    // fewer); the descent still reports the turn's value.
+                    let vb = if self.inhibit_repeats && !fresh {
+                        0.0
+                    } else {
+                        v
+                    };
                     self.move_vl(cur, NONE);
-                    self.visit(n, v);
-                    self.log(n, Tag::Sink, 0, v.to_bits());
+                    self.visit(n, vb);
+                    self.log(n, Tag::Sink, 0, vb.to_bits());
                     let node = &mut self.nodes[n as usize];
                     node.ret_n += 1;
-                    node.ret_w += f64::from(v);
-                    let fresh = node.lp_n == 0;
+                    node.ret_w += f64::from(vb);
                     node.lp_sum += cur.lp;
                     node.lp_n += 1;
                     if fresh && self.q_mode == 2 {

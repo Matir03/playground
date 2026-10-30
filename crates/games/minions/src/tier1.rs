@@ -60,6 +60,8 @@ pub struct T1Params {
     pub quick_stages: u8,
     /// [`Lattice::quick_visited_plain`].
     pub quick_visited_plain: bool,
+    /// [`Lattice::inhibit_repeats`].
+    pub t2_inhibit: bool,
     /// Plain descents record quick's shadow choices ([`Lattice::shadow_quick`]).
     pub shadow_quick: bool,
     /// Thompson-sampling selection and widening instead of PUCT and
@@ -297,6 +299,7 @@ impl Default for T1Params {
             t2_feedback: false,
             quick_stages: 0,
             quick_visited_plain: false,
+            t2_inhibit: false,
             shadow_quick: false,
             ts: false,
             ts_beta: 0.5,
@@ -1362,6 +1365,7 @@ impl Tier1 {
             l.q_alpha = self.params.t2_q_alpha;
             l.quick_stages = self.params.quick_stages;
             l.quick_visited_plain = self.params.quick_visited_plain;
+            l.inhibit_repeats = self.params.t2_inhibit;
             l.shadow_quick = self.params.shadow_quick;
             l.sink_from_kid = self.params.sink_from_kid;
             let root = &mut self.nodes[0];
@@ -1598,6 +1602,7 @@ impl Tier1 {
                 l.q_alpha = self.params.t2_q_alpha;
                 l.quick_stages = self.params.quick_stages;
                 l.quick_visited_plain = self.params.quick_visited_plain;
+                l.inhibit_repeats = self.params.t2_inhibit;
                 l.shadow_quick = self.params.shadow_quick;
                 l.sink_from_kid = self.params.sink_from_kid;
                 if l.terminal.is_some() {

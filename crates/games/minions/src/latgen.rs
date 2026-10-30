@@ -1562,6 +1562,7 @@ impl Worker<'_> {
             lat.quick_stages = self.cfg.t1.quick_stages;
             lat.value_prior_tau = self.cfg.t1.t2_value_prior_tau;
             lat.quick_visited_plain = self.cfg.t1.quick_visited_plain;
+            lat.inhibit_repeats = self.cfg.t1.t2_inhibit;
             lat.incremental = true;
             if lat.terminal.is_some() {
                 continue;
@@ -2682,6 +2683,7 @@ impl Worker<'_> {
         fresh.quick_stages = self.cfg.t1.quick_stages;
         fresh.value_prior_tau = self.cfg.t1.t2_value_prior_tau;
         fresh.quick_visited_plain = self.cfg.t1.quick_visited_plain;
+        fresh.inhibit_repeats = self.cfg.t1.t2_inhibit;
         fresh.incremental = true;
         if fresh.terminal.is_some() {
             return Ok(None);
