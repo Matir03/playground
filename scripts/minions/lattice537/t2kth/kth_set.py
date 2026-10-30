@@ -21,6 +21,21 @@ recs = collections.defaultdict(list)
 for i, r in enumerate(rc[:, 0]):
     recs[int(r)].append(i)
 seqs = [x[~np.isnan(x)] for x in t]
+import os
+TAKE = os.environ.get("TAKE", "0") == "1"
+if TAKE:
+    # Hard exclusion (Lattice::take, 2026-10-30): a descent never returns a turn already returned, so a kid's draws are
+    # its distinct turns in arrival order; once they run out the kid is exhausted (its next value is 0: user -- a k-th
+    # target with fewer than k turns is 0 / -inf).
+    def distinct(x):
+        out, seen = [], set()
+        for v in x:
+            k = round(float(v), 4)
+            if k not in seen:
+                seen.add(k)
+                out.append(v)
+        return np.array(out)
+    seqs = [distinct(x) for x in seqs]
 first = np.array([s[0] if len(s) else np.nan for s in seqs])
 off = np.nanmean(first - kv[:, 1])  # kid value logit -> location units
 sig = lambda x: 1 / (1 + np.exp(-x))
@@ -120,7 +135,7 @@ for r, ix in recs.items():
         for n, v in res.items():
             reg[name][n].append(truth - v)
             hit[name][n].append(float(v >= truth))
-print(f"{nrec} records, kids per record {np.mean([len(v) for v in recs.values()]):.1f}, own descents per kid "
+print(f"TAKE={TAKE}: {nrec} records, kids per record {np.mean([len(v) for v in recs.values()]):.1f}, own descents per kid "
       f"{np.mean([len(s) for s in seqs]):.1f} (distinct turns are fewer); value->location offset {off:+.2f}")
 for lab, d in (("regret (logit, best of all descents - best revealed)", reg), ("P(found the record's best)", hit)):
     print(f"\n{lab}")
