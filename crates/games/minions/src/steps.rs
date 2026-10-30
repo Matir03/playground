@@ -1339,6 +1339,17 @@ impl StepState {
         }
     }
 
+    /// After [`Self::raw_step`] returned `Leaf` (with `realize`): the next
+    /// turn's start (or the terminal position) the complete turn leads to.
+    pub fn raw_finish(mut self) -> StepState {
+        if self.stage == Stage::Moves && self.idx >= self.friends.len() && !self.finish_moves() {
+            self.stage = Stage::Terminal;
+            return self;
+        }
+        self.settle();
+        self
+    }
+
     /// Whether the decisions so far (fates and moves) complete to a turn
     /// that realizes: the exact search (`exact_budget`); unknown counts as
     /// feasible.

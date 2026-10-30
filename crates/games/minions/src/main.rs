@@ -714,6 +714,28 @@ enum Cmd {
         #[arg(long)]
         net: Option<String>,
     },
+    /// Random turns' values (`randwiden::value_turns`): JSON lines {pos, root, values in the order found}.
+    RwValue {
+        #[arg(long)]
+        positions: String,
+        /// A lattice net dir (tier1.onnx).
+        #[arg(long)]
+        net: String,
+        #[arg(long, default_value_t = 0)]
+        first: usize,
+        #[arg(long, default_value_t = 100)]
+        count: usize,
+        #[arg(long, default_value_t = 4096)]
+        k: usize,
+        #[arg(long, default_value_t = 20.0)]
+        secs: f64,
+        #[arg(long, default_value_t = 8)]
+        threads: usize,
+        #[arg(long, default_value = "cpu")]
+        ep: String,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+    },
     /// Random widening without tier 2 (`randwiden`): per position a fixed-order trie of cheap-filtered random choices with
     /// exhaustion tracking; rates of turns (unchecked, checked at the leaf, or with the exact walk up after an illegal one).
     RwBench {
@@ -2404,6 +2426,14 @@ async fn main() -> anyhow::Result<()> {
             let lp = lat.ok_or_else(|| anyhow::anyhow!("{spec}: not a lattice player"))?;
             let pos = minions_engine::latgen::load_pool(&dir.join(meta["positions"].as_str().unwrap_or("../positions.bin")))?;
             minions_engine::pickbench::dump_root_states(dir, &pos, meta["seed"].as_u64().unwrap_or(1), lp.eval.as_ref(), std::path::Path::new(&out), threads)?;
+        }
+        Cmd::RwValue { positions, net, first, count, k, secs, threads, ep, seed } => {
+            let pos = minions_engine::latgen::load_pool(std::path::Path::new(&positions))?;
+            let eval = minions_engine::lattice_ort::OrtLatticeEval::load(std::path::Path::new(&net), &ep, ep != "cpu", 1)?;
+            let idx: Vec<usize> = (first..(first + count).min(pos.len())).collect();
+            for (i, rv, vals) in minions_engine::randwiden::value_turns(&pos, &idx, k, secs, threads, seed, &eval) {
+                println!("{}", serde_json::json!({"pos": i, "root": rv, "values": vals}));
+            }
         }
         Cmd::RwBench { positions, first, count, threads, secs, max_descents, mode, seed } => {
             use minions_engine::randwiden::{bench, Mode, RwCfg};

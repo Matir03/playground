@@ -645,7 +645,9 @@ pub(crate) fn build(path: &Path, ep: &str, fp16: bool, cache_dir: &str) -> anyho
             }
             vec![cuda().build()]
         }
-        other => anyhow::bail!("unknown --ep {other:?} (use cuda|trt)"),
+        // ONNX Runtime's own CPU provider (no execution provider registered).
+        "cpu" => Vec::new(),
+        other => anyhow::bail!("unknown --ep {other:?} (use cuda|trt|cpu)"),
     };
     let mut b = Session::builder()
         .map_err(e2a)?

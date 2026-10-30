@@ -104,6 +104,17 @@ fn finish(trie: &mut [Node], path: &[(u32, usize)], x: u32) {
 
 /// One position's trie, run to the budget.
 pub fn run_position(root: &StepState, cfg: &RwCfg, seed: u64) -> RwStats {
+    run_position_with(root, cfg, seed, &mut |_| true)
+}
+
+/// [`run_position`], handing each complete turn's final step state to
+/// `on_leaf` (false: stop).
+pub fn run_position_with(
+    root: &StepState,
+    cfg: &RwCfg,
+    seed: u64,
+    on_leaf: &mut dyn FnMut(StepState) -> bool,
+) -> RwStats {
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
     let mut trie = vec![Node::new()];
     let mut st = RwStats::default();
@@ -111,7 +122,8 @@ pub fn run_position(root: &StepState, cfg: &RwCfg, seed: u64) -> RwStats {
     let t0 = Instant::now();
     let mut path: Vec<(u32, usize)> = Vec::new();
     let mut live: Vec<usize> = Vec::new();
-    while !trie[0].done && st.descents < cfg.max_descents {
+    let mut stop = false;
+    while !stop && !trie[0].done && st.descents < cfg.max_descents {
         if st.descents % 64 == 0 && t0.elapsed().as_secs_f64() >= cfg.secs {
             break;
         }
@@ -162,6 +174,7 @@ pub fn run_position(root: &StepState, cfg: &RwCfg, seed: u64) -> RwStats {
                     st.leaves += 1;
                     st.depth_sum += path.len() as u64;
                     finish(&mut trie, &path, x);
+                    stop = !on_leaf(s);
                     break;
                 }
                 RawStep::Illegal => {
@@ -225,6 +238,106 @@ pub fn bench(positions: &[StepState], cfg: &RwCfg) -> Vec<(usize, RwStats)> {
                 }
                 let st = run_position(&root, cfg, cfg.seed.wrapping_add(i as u64));
                 out.lock().unwrap().push((i, st));
+            });
+        }
+    });
+    let mut v = out.into_inner().unwrap();
+    v.sort_by_key(|x| x.0);
+    v
+}
+
+/// `rw-value` (user 2026-10-30: how good are random turns?): per position,
+/// walk-mode random turns (distinct by the position they lead to, as tier 1
+/// counts them) up to `k`, each valued by the net for the root's mover, in
+/// the order found; and the root position's own value. A random sample's
+/// best-of-k against tier 2's first k turns (the saved trees) measures what
+/// a no-net tier 2 would give tier 1.
+pub fn value_turns(
+    positions: &[StepState],
+    idx: &[usize],
+    k: usize,
+    secs: f64,
+    threads: usize,
+    seed: u64,
+    eval: &dyn crate::lattice::LatticeEval,
+) -> Vec<(usize, f32, Vec<f32>)> {
+    let cfg = RwCfg {
+        mode: Mode::Walk,
+        secs,
+        max_descents: u64::MAX,
+        threads: 1,
+        first: 0,
+        count: 0,
+        seed,
+    };
+    let next = AtomicUsize::new(0);
+    let out = Mutex::new(Vec::new());
+    std::thread::scope(|sc| {
+        for _ in 0..threads.max(1) {
+            sc.spawn(|| loop {
+                let j = next.fetch_add(1, Relaxed);
+                if j >= idx.len() {
+                    return;
+                }
+                let i = idx[j];
+                let root = StepState::begin(&positions[i].real_base(), seed ^ i as u64);
+                if root.is_terminal() {
+                    continue;
+                }
+                let mut seen = std::collections::HashSet::new();
+                let mut turns: Vec<StepState> = Vec::new();
+                run_position_with(&root, &cfg, seed.wrapping_add(i as u64), &mut |leaf| {
+                    let nx = leaf.raw_finish();
+                    if seen.insert(crate::pickbench::state_key(&nx)) {
+                        turns.push(nx);
+                    }
+                    turns.len() < k
+                });
+                // Values for the root's mover, oriented as the lattice does a
+                // sink's (`for_root`): flipped relative to the root, 1 - v.
+                let orient = |t: &StepState, v: f32| {
+                    if t.flipped != root.flipped {
+                        1.0 - v
+                    } else {
+                        v
+                    }
+                };
+                let same = turns.iter().filter(|t| t.flipped == root.flipped).count();
+                let mut vals = vec![0f32; turns.len()];
+                let live: Vec<usize> = (0..turns.len())
+                    .filter(|&t| !turns[t].is_terminal())
+                    .collect();
+                for t in 0..turns.len() {
+                    if turns[t].is_terminal() {
+                        vals[t] = orient(&turns[t], turns[t].terminal_value());
+                    }
+                }
+                for ch in live.chunks(256) {
+                    let refs: Vec<&StepState> = ch.iter().map(|&t| &turns[t]).collect();
+                    match eval.both(&[], &refs) {
+                        Ok((_, vs)) => {
+                            for (&t, v) in ch.iter().zip(vs) {
+                                vals[t] = orient(&turns[t], v.v);
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("rw-value: eval failed at position {i}: {e}");
+                            return;
+                        }
+                    }
+                }
+                if same > 0 {
+                    eprintln!(
+                        "  position {i}: {same} of {} turns in the root's frame",
+                        turns.len()
+                    );
+                }
+                let rv = eval
+                    .both(&[], &[&root])
+                    .map(|x| x.1[0].v)
+                    .unwrap_or(f32::NAN);
+                eprintln!("  position {i}: {} turns", vals.len());
+                out.lock().unwrap().push((i, rv, vals));
             });
         }
     });
