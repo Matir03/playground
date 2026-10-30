@@ -7,12 +7,15 @@ source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; S=scripts/minions/lattice537; O=$D/c2; BIN=$O/minions-engine; G=$D/nets/gen1365; R=$O/results.txt
 OPEN="--openings $D/openings_even256.bin --even-bid"
 Q="pw=16/0.5:quickp:t1x=bp=inf+rp=0.5+rl=2"
-m() {  # m <name> <c2> <seed>
+m() {  # m <name> <c2> <seed> [pairs]
   [ -f $O/$1.done ] && return
-  python3 $S/chunked_match.py $BIN steps-match --a "$Q+c2=$2:vprior=100:$G" --b "$Q:vprior=100:$G" --pairs 64 --n1 800 --threads 32 --seed $3 $OPEN \
+  python3 $S/chunked_match.py $BIN steps-match --a "$Q+c2=$2:vprior=100:$G" --b "$Q:vprior=100:$G" --pairs ${4:-64} --n1 800 --threads 32 --seed $3 $OPEN \
     --game-log $O/$1.jsonl > $O/$1.log 2>&1 && touch $O/$1.done
   echo "$(date +%H:%M) $1: $(grep '^A score' $O/$1.log || tail -2 $O/$1.log)" >> $R
 }
 m c2_3_vs_1.5 3 7201
 m c2_6_vs_1.5 6 7202
+# 2026-10-30 12:00: c2 3 gave 0.543, c2 6 0.477 (+-0.044): replicate 3 over 256 games, and try 2.
+m c2_3_vs_1.5_rep 3 7203 128
+m c2_2_vs_1.5 2 7204 128
 echo "$(date +%H:%M) vc2 done" >> $R
