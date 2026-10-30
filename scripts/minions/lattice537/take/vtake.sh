@@ -18,12 +18,19 @@ run() {  # run <tag> <extra>
 }
 # 2026-10-30 13:30: run 1 (results_run1.txt): repeats 66% -> 1%, turns +15%, but takeA panicked -- a taken lattice was
 # handed to the next search without the played child's children (fixed in search()); rerun with the fix.
-run plainA ""; run takeA "--t2-take"; run takeB "--t2-take"; run plainB ""
+[ -n "$SKIP_RUNS" ] || { run plainA ""; run takeA "--t2-take"; run takeB "--t2-take"; run plainB ""; }
 if grep -E "take[AB] exit" $R | grep -qv "exit 0"; then echo "$(date +%H:%M) take runs failed: no match" >> $R; exit 1; fi
 OPEN="--openings $D/openings_even256.bin --even-bid"; Q="pw=16/0.5:quickp:t1x=bp=inf+rp=0.5+rl=2"
 if [ ! -f $O/take_vs_plain.done ]; then
   python3 $S/chunked_match.py $BIN steps-match --a "$Q+take=1:vprior=100:$G" --b "$Q:vprior=100:$G" --pairs 128 --n1 800 --threads 32 --seed 7301 $OPEN \
     --game-log $O/take_vs_plain.jsonl > $O/take_vs_plain.log 2>&1 && touch $O/take_vs_plain.done
   echo "$(date +%H:%M) take_vs_plain: $(grep '^A score' $O/take_vs_plain.log || tail -2 $O/take_vs_plain.log)" >> $R
+fi
+# 13:57: take vs plain at equal visits 0.500+-0.031. Equal time: take is ~20% faster in self-play (1313 vs 1093
+# turns per 150 s), so take n1 960 vs plain 800.
+if [ ! -f $O/take960_vs_plain800.done ]; then
+  python3 $S/chunked_match.py $BIN steps-match --a "$Q+take=1:vprior=100:$G" --b "$Q:vprior=100:$G" --pairs 128 --n1 960 --n1-b 800 --threads 32 --seed 7302 $OPEN \
+    --game-log $O/take960_vs_plain800.jsonl > $O/take960_vs_plain800.log 2>&1 && touch $O/take960_vs_plain800.done
+  echo "$(date +%H:%M) take960_vs_plain800: $(grep '^A score' $O/take960_vs_plain800.log || tail -2 $O/take960_vs_plain800.log)" >> $R
 fi
 echo "$(date +%H:%M) vtake done" >> $R
