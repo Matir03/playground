@@ -714,6 +714,28 @@ enum Cmd {
         #[arg(long)]
         net: Option<String>,
     },
+    /// Random widening without tier 2 (`randwiden`): per position a fixed-order trie of cheap-filtered random choices with
+    /// exhaustion tracking; rates of turns (unchecked, checked at the leaf, or with the exact walk up after an illegal one).
+    RwBench {
+        #[arg(long)]
+        positions: String,
+        #[arg(long, default_value_t = 0)]
+        first: usize,
+        #[arg(long, default_value_t = 200)]
+        count: usize,
+        #[arg(long, default_value_t = 16)]
+        threads: usize,
+        /// Per position.
+        #[arg(long, default_value_t = 1.0)]
+        secs: f64,
+        #[arg(long, default_value_t = u64::MAX)]
+        max_descents: u64,
+        /// unchecked, check or walk.
+        #[arg(long, default_value = "check")]
+        mode: String,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+    },
     /// Turn-value distributions (`sweep`): a tier-1 search of each root position, then a fresh search of every turn it found,
     /// read at each checkpoint (JSON lines, resumable).
     LatticeSweep {
@@ -2377,6 +2399,53 @@ async fn main() -> anyhow::Result<()> {
             let lp = lat.ok_or_else(|| anyhow::anyhow!("{spec}: not a lattice player"))?;
             let pos = minions_engine::latgen::load_pool(&dir.join(meta["positions"].as_str().unwrap_or("../positions.bin")))?;
             minions_engine::pickbench::dump_root_states(dir, &pos, meta["seed"].as_u64().unwrap_or(1), lp.eval.as_ref(), std::path::Path::new(&out), threads)?;
+        }
+        Cmd::RwBench { positions, first, count, threads, secs, max_descents, mode, seed } => {
+            use minions_engine::randwiden::{bench, Mode, RwCfg};
+            let mode = match mode.as_str() {
+                "unchecked" => Mode::Unchecked,
+                "check" => Mode::Check,
+                "walk" => Mode::Walk,
+                m => anyhow::bail!("--mode {m}: unchecked, check or walk"),
+            };
+            let pos = minions_engine::latgen::load_pool(std::path::Path::new(&positions))?;
+            let cfg = RwCfg { mode, secs, max_descents, threads, first, count, seed };
+            let t0 = std::time::Instant::now();
+            let res = bench(&pos, &cfg);
+            let wall = t0.elapsed().as_secs_f64();
+            let mut tot = minions_engine::randwiden::RwStats::default();
+            let mut per: Vec<f64> = Vec::new();
+            let mut leaves: Vec<u64> = Vec::new();
+            let mut exh = 0;
+            for (i, st) in &res {
+                println!("{{\"pos\": {i}, \"descents\": {}, \"leaves\": {}, \"decls\": {}, \"illegal\": {}, \"dead_ends\": {}, \"exact\": {}, \"exact_dead\": {}, \"exact_secs\": {:.4}, \"nodes\": {}, \"exhausted\": {}, \"secs\": {:.4}, \"depth\": {:.2}}}",
+                    st.descents, st.leaves, st.decls, st.illegal, st.dead_ends, st.exact, st.exact_dead, st.exact_secs, st.nodes, st.exhausted, st.secs, st.depth_sum as f64 / st.leaves.max(1) as f64);
+                tot.descents += st.descents;
+                tot.leaves += st.leaves;
+                tot.illegal += st.illegal;
+                tot.decls += st.decls;
+                tot.dead_ends += st.dead_ends;
+                tot.exact += st.exact;
+                tot.exact_dead += st.exact_dead;
+                tot.exact_secs += st.exact_secs;
+                tot.secs += st.secs;
+                per.push(st.leaves as f64 / st.secs.max(1e-9));
+                leaves.push(st.leaves);
+                exh += usize::from(st.exhausted);
+            }
+            per.sort_by(f64::total_cmp);
+            leaves.sort();
+            let q = |v: &[f64], f: f64| v.get(((v.len() as f64 - 1.0) * f) as usize).copied().unwrap_or(0.0);
+            let ql = |v: &[u64], f: f64| v.get(((v.len() as f64 - 1.0) * f) as usize).copied().unwrap_or(0);
+            eprintln!(
+                "rw-bench {mode:?}: {} positions, {threads} threads, {wall:.1}s wall; per thread: {:.0} descents/s, {:.0} distinct legal declarations/s, {:.0} leaves/s (per position median {:.0}, p10 {:.0}, p90 {:.0}); pooled {:.0} leaves/s; illegal {:.1}% of declarations, dead ends {:.1}% of descents; exact checks {} ({:.1} ms each, {:.1}% dead, {:.1}% of time); exhausted {} of {}; leaves per position median {} p10 {} p90 {}",
+                res.len(), tot.descents as f64 / tot.secs, tot.decls as f64 / tot.secs, tot.leaves as f64 / tot.secs, q(&per, 0.5), q(&per, 0.1), q(&per, 0.9),
+                tot.leaves as f64 / wall,
+                100.0 * tot.illegal as f64 / (tot.illegal + tot.leaves).max(1) as f64,
+                100.0 * tot.dead_ends as f64 / tot.descents.max(1) as f64,
+                tot.exact, 1e3 * tot.exact_secs / tot.exact.max(1) as f64, 100.0 * tot.exact_dead as f64 / tot.exact.max(1) as f64,
+                100.0 * tot.exact_secs / tot.secs, exh, res.len(), ql(&leaves, 0.5), ql(&leaves, 0.1), ql(&leaves, 0.9),
+            );
         }
         Cmd::LatticeSweep { spec, positions, first, count, stride, n_root, checkpoints, inflight, threads, seed, out } => {
             minions_engine::steps::LAZY_WITNESS.store(true, std::sync::atomic::Ordering::Relaxed);

@@ -47,6 +47,14 @@ pub enum Stage {
     Terminal,
 }
 
+/// How [`StepState::raw_step`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawStep {
+    More,
+    Illegal,
+    Leaf,
+}
+
 /// What the lattice already knows about deciding the current variable one
 /// way (see [`StepState::lattice_options_with`]).
 pub(crate) enum Known {
@@ -1227,6 +1235,125 @@ impl StepState {
             }
         }
         out
+    }
+
+    // ── Random widening without tier 2 (user 2026-10-30; `randwiden.rs`) ─────
+
+    /// The current variable's options under the cheap per-variable filters
+    /// alone -- no witness, no joint check: a fate is stay, or kill /
+    /// unsummon when some friend could attack it at all (the necromancer
+    /// only stays: its kill is tier 1's terminal check); a move is any
+    /// destination in reach (enemies fated to stay block) not claimed by a
+    /// decided move nor held by a decided stayer or a staying enemy; spawns
+    /// as [`Self::spawn_options`].
+    pub fn raw_options(&self) -> Vec<u8> {
+        match self.stage {
+            Stage::Fates => {
+                let e = self.enemies[self.idx];
+                let (_, t) = self.base.piece_at(e).expect("enemy");
+                let mut o = vec![TARGET_STAY];
+                if t.stats().necromancer {
+                    return o;
+                }
+                if bitboard::cells(side_bb(&self.base, 0)).any(|f| could_attack(&self.base, f, bit(e))) {
+                    o.push(TARGET_KILL);
+                    if !t.stats().persistent {
+                        o.push(TARGET_UNSUMMON);
+                    }
+                }
+                o
+            }
+            Stage::Moves => {
+                let c = self.friends[self.idx];
+                let (_, u) = self.base.piece_at(c).expect("friend");
+                let st = u.stats();
+                let mut staying_enemies: Bb = 0;
+                for e in bitboard::cells(side_bb(&self.base, 1)) {
+                    if self.spec.targets[e as usize] == TARGET_STAY {
+                        staying_enemies |= bit(e);
+                    }
+                }
+                let mut stayers: Bb = 0;
+                for &f in &self.friends[..self.idx] {
+                    if self.spec.moves[f as usize] == 0 {
+                        stayers |= bit(f);
+                    }
+                }
+                let pass = if st.flying { FULL } else { FULL & !staying_enemies };
+                let reach = if self.base.can_move_piece(c) {
+                    bitboard::reachable(bit(c), st.speed, pass)
+                } else {
+                    bit(c)
+                };
+                let blocked = self.claimed | staying_enemies | stayers;
+                let mut o = Vec::new();
+                for k in 0..N_OFFSETS as u8 {
+                    let d = MOVE_DEST[c as usize][k as usize];
+                    if d == NO_CELL || !has(reach, d) {
+                        continue;
+                    }
+                    if k == 0 && has(self.claimed, c) || k != 0 && has(blocked, d) {
+                        continue;
+                    }
+                    o.push(k);
+                }
+                o
+            }
+            Stage::Spawns => self.spawn_options(),
+            Stage::Terminal => Vec::new(),
+        }
+    }
+
+    /// Decide the current variable as `v` with no check. At the end of the
+    /// moves the fates+moves declaration is realized when `realize` (the
+    /// legality check, which also gives the spawn-phase board): `Illegal`
+    /// when it does not realize, `Leaf` without `realize` (a declaration,
+    /// unchecked) or once the turn is complete.
+    pub fn raw_step(&mut self, v: u8, realize: bool) -> RawStep {
+        self.apply_step(v);
+        loop {
+            match self.stage {
+                Stage::Fates if self.idx >= self.enemies.len() => {
+                    self.stage = Stage::Moves;
+                    self.idx = 0;
+                }
+                Stage::Moves if self.idx >= self.friends.len() => {
+                    if !realize {
+                        return RawStep::Leaf;
+                    }
+                    let Some(post) = attack_part(&self.base, &self.spec) else {
+                        return RawStep::Illegal;
+                    };
+                    if post.winner != 0 || post.phase != PHASE_SPAWN {
+                        return RawStep::Leaf;
+                    }
+                    self.spawn_cells = bitboard::cells(post.spawn_bb(0)).collect();
+                    self.post = Some(Box::new(post));
+                    self.stage = Stage::Spawns;
+                    self.idx = 0;
+                }
+                Stage::Spawns if self.idx >= self.spawn_cells.len() => return RawStep::Leaf,
+                Stage::Terminal => return RawStep::Leaf,
+                _ => return RawStep::More,
+            }
+        }
+    }
+
+    /// Whether the decisions so far (fates and moves) complete to a turn
+    /// that realizes: the exact search (`exact_budget`); unknown counts as
+    /// feasible.
+    pub fn prefix_feasible(&self) -> bool {
+        let n_fated = if self.stage == Stage::Fates { self.idx } else { self.enemies.len() };
+        let fated = self.enemies[..n_fated].iter().fold(0, |b, &x| b | bit(x));
+        let decided = if self.stage == Stage::Moves {
+            self.friends[..self.idx].iter().fold(0, |b, &x| b | bit(x))
+        } else {
+            0
+        };
+        !matches!(
+            exact_realize(&self.base, &self.spec, decided, fated, exact_budget()),
+            Exact::Impossible
+        )
     }
 
     // ── Features ─────────────────────────────────────────────────────────────

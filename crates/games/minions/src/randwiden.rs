@@ -1,0 +1,234 @@
+//! `rw-bench`: how fast can tier 2 widen with no net at all (user
+//! 2026-10-30)? Per position, a prefix trie over the turn's variables in the
+//! step tree's fixed order (enemies' fates, friends' moves, spawn cells),
+//! every choice uniform among the options not yet exhausted, each option
+//! filtered only by the cheap per-variable checks
+//! ([`StepState::raw_options`]). A finished path is never repeated: a leaf is
+//! marked done, and a node whose options are all done is done itself.
+//!
+//! Modes:
+//! - `unchecked`: leaves are fates+moves declarations, never realized (the
+//!   upper bound: what a widening costs before anything checks it);
+//! - `check`: each declaration is realized at its leaf (the legality check a
+//!   tier-1 visit would make before valuing it); an illegal one is marked
+//!   done, legal ones go on to random spawns;
+//! - `walk`: as `check`, and after an illegal leaf the path's ancestors are
+//!   checked exactly from the bottom up, each infeasible one marked done
+//!   (its whole subtree), until a feasible one.
+//!
+//! Reported per position and pooled: descents, leaves (complete turns),
+//! illegal declarations, exact checks, trie size, whether the trie was
+//! exhausted (every turn enumerated), and rates.
+
+use crate::steps::{RawStep, Stage, StepState};
+use rand::{Rng, SeedableRng};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::Mutex;
+use std::time::Instant;
+
+const NONE: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Unchecked,
+    Check,
+    Walk,
+}
+
+pub struct RwCfg {
+    pub mode: Mode,
+    /// Per position: stop after this long, or this many descents.
+    pub secs: f64,
+    pub max_descents: u64,
+    pub threads: usize,
+    pub first: usize,
+    pub count: usize,
+    pub seed: u64,
+}
+
+struct Node {
+    /// Options, computed at the first visit (None before).
+    opts: Option<Vec<u8>>,
+    kids: Vec<u32>,
+    /// Options whose subtree is done.
+    n_done: u32,
+    done: bool,
+}
+
+impl Node {
+    fn new() -> Self {
+        Node {
+            opts: None,
+            kids: Vec::new(),
+            n_done: 0,
+            done: false,
+        }
+    }
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct RwStats {
+    pub descents: u64,
+    pub leaves: u64,
+    pub illegal: u64,
+    pub dead_ends: u64,
+    pub exact: u64,
+    pub exact_dead: u64,
+    pub exact_secs: f64,
+    pub nodes: u64,
+    pub exhausted: bool,
+    pub secs: f64,
+    pub depth_sum: u64,
+    /// Distinct fates+moves declarations reached (legal ones, or every one
+    /// unchecked).
+    pub decls: u64,
+}
+
+/// Mark node `x` (reached by `path`, its ancestors' (node, option index))
+/// done and propagate up.
+fn finish(trie: &mut [Node], path: &[(u32, usize)], x: u32) {
+    if trie[x as usize].done {
+        return;
+    }
+    trie[x as usize].done = true;
+    for &(p, _) in path.iter().rev() {
+        let nd = &mut trie[p as usize];
+        nd.n_done += 1;
+        let total = nd.opts.as_ref().map_or(u32::MAX, |o| o.len() as u32);
+        if nd.n_done < total {
+            return;
+        }
+        nd.done = true;
+    }
+}
+
+/// One position's trie, run to the budget.
+pub fn run_position(root: &StepState, cfg: &RwCfg, seed: u64) -> RwStats {
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+    let mut trie = vec![Node::new()];
+    let mut st = RwStats::default();
+    let realize = cfg.mode != Mode::Unchecked;
+    let t0 = Instant::now();
+    let mut path: Vec<(u32, usize)> = Vec::new();
+    let mut live: Vec<usize> = Vec::new();
+    while !trie[0].done && st.descents < cfg.max_descents {
+        if st.descents % 64 == 0 && t0.elapsed().as_secs_f64() >= cfg.secs {
+            break;
+        }
+        st.descents += 1;
+        let mut s = root.clone();
+        let mut x = 0u32;
+        path.clear();
+        loop {
+            if trie[x as usize].opts.is_none() {
+                let o = s.raw_options();
+                trie[x as usize].kids = vec![NONE; o.len()];
+                trie[x as usize].opts = Some(o);
+            }
+            let nd = &trie[x as usize];
+            let opts = nd.opts.as_ref().unwrap();
+            if opts.is_empty() {
+                st.dead_ends += 1;
+                finish(&mut trie, &path, x);
+                break;
+            }
+            live.clear();
+            live.extend(
+                (0..opts.len()).filter(|&i| nd.kids[i] == NONE || !trie[nd.kids[i] as usize].done),
+            );
+            debug_assert!(!live.is_empty(), "a node not done has a live option");
+            let i = live[rng.gen_range(0..live.len())];
+            let v = opts[i];
+            let new = nd.kids[i] == NONE;
+            let last_move = s.stage == Stage::Moves && s.idx + 1 == s.friends.len();
+            let c = match nd.kids[i] {
+                NONE => {
+                    trie.push(Node::new());
+                    let c = (trie.len() - 1) as u32;
+                    trie[x as usize].kids[i] = c;
+                    c
+                }
+                c => c,
+            };
+            path.push((x, i));
+            let r = s.raw_step(v, realize);
+            if new && last_move && r != RawStep::Illegal {
+                st.decls += 1;
+            }
+            x = c;
+            match r {
+                RawStep::More => continue,
+                RawStep::Leaf => {
+                    st.leaves += 1;
+                    st.depth_sum += path.len() as u64;
+                    finish(&mut trie, &path, x);
+                    break;
+                }
+                RawStep::Illegal => {
+                    st.illegal += 1;
+                    let n = path.len();
+                    finish(&mut trie, &path, x);
+                    if cfg.mode == Mode::Walk {
+                        // The ancestors from the leaf's parent up: replay the
+                        // decisions to each prefix and check it exactly.
+                        let decisions: Vec<u8> = path
+                            .iter()
+                            .map(|&(p, i)| trie[p as usize].opts.as_ref().unwrap()[i])
+                            .collect();
+                        for j in (1..n).rev() {
+                            let mut q = root.clone();
+                            for &d in &decisions[..j] {
+                                q.raw_step(d, false);
+                            }
+                            if q.stage != Stage::Fates && q.stage != Stage::Moves {
+                                break;
+                            }
+                            let te = Instant::now();
+                            let ok = q.prefix_feasible();
+                            st.exact += 1;
+                            st.exact_secs += te.elapsed().as_secs_f64();
+                            if ok {
+                                break;
+                            }
+                            st.exact_dead += 1;
+                            // path[j] = (node at depth j, option taken there)
+                            let (node_j, _) = path[j];
+                            finish(&mut trie, &path[..j], node_j);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    st.exhausted = trie[0].done;
+    st.nodes = trie.len() as u64;
+    st.secs = t0.elapsed().as_secs_f64();
+    st
+}
+
+pub fn bench(positions: &[StepState], cfg: &RwCfg) -> Vec<(usize, RwStats)> {
+    let idx: Vec<usize> = (cfg.first..(cfg.first + cfg.count).min(positions.len())).collect();
+    let next = AtomicUsize::new(0);
+    let out = Mutex::new(Vec::new());
+    std::thread::scope(|sc| {
+        for _ in 0..cfg.threads.max(1) {
+            sc.spawn(|| loop {
+                let j = next.fetch_add(1, Relaxed);
+                if j >= idx.len() {
+                    return;
+                }
+                let i = idx[j];
+                let root = StepState::begin(&positions[i].real_base(), cfg.seed ^ i as u64);
+                if root.is_terminal() {
+                    continue;
+                }
+                let st = run_position(&root, cfg, cfg.seed.wrapping_add(i as u64));
+                out.lock().unwrap().push((i, st));
+            });
+        }
+    });
+    let mut v = out.into_inner().unwrap();
+    v.sort_by_key(|x| x.0);
+    v
+}
