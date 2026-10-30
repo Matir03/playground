@@ -3848,7 +3848,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                 let ev = c.eval_ns.load(Relaxed) as f64;
                 let cpu = c.cpu_ns.load(Relaxed) as f64;
                 eprintln!(
-                    "  {el:.0}s: games {} ({} pooled) turns {} (+{} opening, {} steps ({} off top), {} anchors), t1 {} ({} views, {} t1-harvested, {} t2 back-filled, {} harvested ({} exhausted, {} implicit, {} kid targets, {:.0}s), kept trees {} ({:.0} visits each), {} kid records, {} floor visits, {} kids stuck) t2 {} ({:.0}/s), expansions {:.0}/s ({:.1} kids), values {:.0}/s, eval share {:.0}%, rounds {}",
+                    "  {el:.0}s: games {} ({} pooled) turns {} (+{} opening, {} steps ({} off top), {} anchors), t1 {} ({} views, {} t1-harvested, {} t2 back-filled, {} harvested ({} exhausted, {} implicit, {} kid targets, {:.0}s), kept trees {} ({:.0} visits each), {} kid records, {} floor visits, {} kids stuck) t2 {} ({:.0}/s), expansions {:.0}/s ({:.1} kids), values {:.0}/s, eval share {:.0}%, rounds {}, widening descents {} ({:.1}% repeats)",
                     c.games.load(Relaxed),
                     c.pooled.load(Relaxed),
                     c.turns.load(Relaxed),
@@ -3877,6 +3877,9 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                     (va - last.2) as f64 / dt,
                     100.0 * ev / (ev + cpu).max(1.0),
                     c.rounds.load(Relaxed),
+                    crate::tier1::T2_COUNTS[0].load(Relaxed),
+                    100.0 * crate::tier1::T2_COUNTS[1].load(Relaxed) as f64
+                        / crate::tier1::T2_COUNTS[0].load(Relaxed).max(1) as f64,
                 );
                 let pr: Vec<f64> = crate::lattice::PROF
                     .iter()

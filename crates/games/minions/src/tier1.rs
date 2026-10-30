@@ -423,6 +423,11 @@ impl T1Node {
     }
 }
 
+/// Process-wide tier-1 widening descents and those that found a turn
+/// already known (a repeat), for status lines.
+pub static T2_COUNTS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 #[derive(Clone, Debug, Default)]
 pub struct T1Stats {
     pub visits: u64,
@@ -1499,6 +1504,7 @@ impl Tier1 {
                     Need::Dead => bail!("tier-1 node {wt}'s lattice root is a dead end"),
                     Need::Done { sink, value, .. } => {
                         self.stats.t2_descents += 1;
+                        T2_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         // New to this tier-1 node, not to its lattice: a
                         // lattice adopted from the previous turn's search
                         // already knows the sinks it reached there (with few
@@ -1542,6 +1548,7 @@ impl Tier1 {
                             return Ok(Need1::Done);
                         }
                         self.stats.t2_repeats += 1;
+                        T2_COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         *tries += 1;
                         if *tries < self.params.retries {
                             let start = if vis.wstart != NONE {
