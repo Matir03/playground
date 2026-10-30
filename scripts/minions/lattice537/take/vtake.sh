@@ -16,6 +16,8 @@ run() {  # run <tag> <extra>
   echo "$(date +%H:%M) $1 exit $?: $(grep -E '^ *[0-9]+s: games' $O/rep_$1.log | tail -1 | grep -oE 'turns [0-9]+|widening descents [0-9]+ \([0-9.]+% repeats\)' | tr '\n' ' ') $(grep -iE 'panic|error' $O/rep_$1.log | head -1 | cut -c1-150)" >> $R
   rm -rf "${O:?}/rep_$1"
 }
+# 2026-10-30 13:30: run 1 (results_run1.txt): repeats 66% -> 1%, turns +15%, but takeA panicked -- a taken lattice was
+# handed to the next search without the played child's children (fixed in search()); rerun with the fix.
 run plainA ""; run takeA "--t2-take"; run takeB "--t2-take"; run plainB ""
 if grep -E "take[AB] exit" $R | grep -qv "exit 0"; then echo "$(date +%H:%M) take runs failed: no match" >> $R; exit 1; fi
 OPEN="--openings $D/openings_even256.bin --even-bid"; Q="pw=16/0.5:quickp:t1x=bp=inf+rp=0.5+rl=2"

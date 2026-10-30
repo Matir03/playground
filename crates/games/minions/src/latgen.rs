@@ -1158,7 +1158,11 @@ impl Worker<'_> {
 
     fn search(&self, s: StepState, lat: Option<Lattice>) -> Task {
         let mut t1 = Tier1::new(s, self.cfg.t1.clone());
-        t1.nodes[0].lattice = lat;
+        // A lattice with taken turns (`--t2-take`) would hide the turns the
+        // played child had found from the new root, which does not inherit
+        // its children: start afresh. (The rooted records' paths to the
+        // played turn's sink under `--t2-take` are not checked yet.)
+        t1.nodes[0].lattice = lat.filter(|l| !l.taken_any());
         Task::Search {
             t1,
             started: 0,

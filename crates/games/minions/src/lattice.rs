@@ -1691,6 +1691,13 @@ impl Lattice {
         Ok(self.nodes[0].kind == Kind::Dead)
     }
 
+    /// Whether [`Lattice::take`] took any turn: its dead sinks are the
+    /// owning tier-1 node's children, so the lattice must not seed a search
+    /// that does not carry them.
+    pub fn taken_any(&self) -> bool {
+        self.taken_any
+    }
+
     /// Mark `n` dead, and every parent all of whose kids are.
     fn kill(&mut self, n: u32) -> Result<()> {
         self.kill_all(vec![n])
