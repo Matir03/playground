@@ -2931,6 +2931,16 @@ impl Default for RootedParams {
     }
 }
 
+/// What [`Lattice::kth_targets`] writes per kid: its first turns by birth,
+/// its best turns, or (with `own`) its own descents' turn locations in
+/// arrival order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KthMode {
+    Birth,
+    Best,
+    Seq,
+}
+
 pub struct Rooted {
     pub at: u32,
     init: bool,
@@ -3778,8 +3788,9 @@ impl Lattice {
         own: Option<&[u32]>,
         rec: &T2Record,
         head: &crate::cdf::CdfHead,
-        best: bool,
+        mode: KthMode,
     ) -> Vec<u8> {
+        let best = mode == KthMode::Best;
         let logit = |v: f64| {
             let v = v.clamp(1e-3, 1.0 - 1e-3);
             (v / (1.0 - v)).ln()
@@ -3824,6 +3835,23 @@ impl Lattice {
                 .position(|k| k.cell == cell && k.choice == choice);
             let var = ki.map(|i| node.kids[i].var);
             let mut got = 0;
+            if let (KthMode::Seq, Some(ki), Some(own)) = (mode, ki, own) {
+                // The kid's own descents' turns in arrival order (repeats
+                // included), their locations flat in the first 16 slots.
+                let loc: HashMap<u32, f32> = turns.iter().map(|(sk, t)| (*sk, t[0])).collect();
+                let mut xs: Vec<f32> = sinks
+                    .iter()
+                    .zip(own)
+                    .filter(|(_, &k)| k == ki as u32)
+                    .map(|(s, _)| loc.get(&s.0).copied().unwrap_or(f32::NAN))
+                    .take(2 * KTH_BIRTHS)
+                    .collect();
+                xs.resize(3 * KTH_BIRTHS, f32::NAN);
+                for x in xs {
+                    out.extend_from_slice(&half::f16::from_f32(x).to_le_bytes());
+                }
+                continue;
+            }
             if let (Some(var), Some(ki)) = (var, ki) {
                 let mut mine: Vec<&[f32; 3]> = turns
                     .iter()
