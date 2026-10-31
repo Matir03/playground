@@ -63,6 +63,11 @@ pub struct CheapCfg {
     /// value replaces its NNUE value in its parent's walk; 2 also every
     /// later backup (the turn's current value).
     pub fb: u8,
+    /// `ws=1`: spawns are walk variables too (deferred legality's assumed
+    /// post-attack board): a declaration is an inner node, its spawn steps
+    /// are chosen by the walk's PUCT, leaves are complete turns. Off: one
+    /// greedy spawn completion per declaration.
+    pub ws: bool,
     /// The user's spec (2026-10-31): a walk declaration is not realized;
     /// its post-attack board is assumed (StepState::raw_step_assumed) and
     /// the exact check runs at the turn's first tier-1 visit (illegal: the
@@ -90,6 +95,7 @@ impl CheapCfg {
             fpu: None,
             head: None,
             fb: 0,
+            ws: false,
             defer: true,
             lite: 1,
         }
@@ -131,6 +137,9 @@ struct WNode {
 /// Per tier-1 node: the walk over its turn's variables.
 pub struct Walk {
     nodes: Vec<WNode>,
+    /// [`CheapCfg::ws`] and the lite level for declarations' children.
+    ws: bool,
+    lite_level: u8,
     /// The trunk head's accumulator bias for this turn start.
     bias: Option<Vec<i16>>,
     pub exhausted: bool,
@@ -218,9 +227,17 @@ fn child_values_e(
 }
 
 impl Walk {
-    pub fn new(net: &Net8, cx: &mut Ctx, root: &StepState, bias: Option<Vec<i16>>) -> Walk {
+    pub fn new(
+        net: &Net8,
+        cx: &mut Ctx,
+        root: &StepState,
+        bias: Option<Vec<i16>>,
+        cfg: &CheapCfg,
+    ) -> Walk {
         let mut w = Walk {
             nodes: Vec::new(),
+            ws: cfg.ws && cfg.defer,
+            lite_level: cfg.lite,
             bias,
             exhausted: false,
             illegal: 0,
@@ -245,7 +262,9 @@ impl Walk {
         feats: Vec<u16>,
         acc: Acc,
     ) -> u32 {
-        let opts = if matches!(state.stage, Stage::Fates | Stage::Moves) {
+        let opts = if matches!(state.stage, Stage::Fates | Stage::Moves)
+            || (self.ws && state.stage == Stage::Spawns)
+        {
             state.raw_options()
         } else {
             Vec::new()
@@ -296,7 +315,13 @@ impl Walk {
 
     /// One descent to a declaration: the path ((walk node, option) pairs,
     /// the last one choosing the declaration's last move) and its value.
-    fn descend(&mut self, net: &Net8, cx: &mut Ctx, cfg: &CheapCfg) -> Option<Vec<(u32, usize)>> {
+    #[allow(clippy::type_complexity)]
+    fn descend(
+        &mut self,
+        net: &Net8,
+        cx: &mut Ctx,
+        cfg: &CheapCfg,
+    ) -> Option<(Vec<(u32, usize)>, Option<(StepState, RawStep)>)> {
         if self.nodes[0].done {
             self.exhausted = true;
             return None;
@@ -343,13 +368,23 @@ impl Walk {
                 .max_by(|&&a, &&b| score(a).total_cmp(&score(b)))
                 .unwrap();
             path.push((x, i));
-            if nd.last_move {
-                return Some(path);
+            if nd.last_move && !self.ws {
+                return Some((path, None));
             }
             x = match nd.kids[i] {
                 NONE => {
                     let mut c = nd.state.clone();
-                    c.raw_step(nd.opts[i], false);
+                    let o = nd.opts[i];
+                    let r = if nd.last_move {
+                        // ws: the declaration's assumed post-attack board
+                        c.raw_step_assumed(o, self.lite_level)
+                    } else {
+                        c.raw_step(o, nd.state.stage == Stage::Spawns)
+                    };
+                    if r != RawStep::More {
+                        // a complete turn, or an illegal declaration (lite)
+                        return Some((path, Some((c, r))));
+                    }
                     let cf = feats_of(&c);
                     let (pf, pa) = (nd.feats.clone(), nd.acc.clone());
                     diff(&pf, &cf, &mut cx.add, &mut cx.sub);
@@ -423,6 +458,23 @@ impl Walk {
     /// legal marks its ancestors valid; illegal checks them bottom-up
     /// (exact) and kills each infeasible one, until a feasible / valid one.
     pub fn resolve(&mut self, path: &[(u32, usize)], legal: bool) {
+        // ws: the path runs on through the spawn steps; the check is about
+        // its declaration (the prefix through the last-move node)
+        let path = match path
+            .iter()
+            .position(|&(q, _)| self.nodes[q as usize].last_move)
+        {
+            Some(d) => {
+                let (p, i) = path[d];
+                let k = self.nodes[p as usize].kids[i];
+                if !legal && k != NONE && k != LEAF_DONE && !self.nodes[k as usize].done {
+                    // every spawn completion of an illegal declaration
+                    self.finish(&path[..=d], k);
+                }
+                &path[..=d]
+            }
+            None => path,
+        };
         if legal {
             for &(q, _) in path {
                 self.nodes[q as usize].valid = true;
@@ -495,14 +547,20 @@ impl Walk {
             return Some((s.raw_finish(), v, Vec::new()));
         }
         for _ in 0..cfg.max_tries {
-            let path = self.descend(net, cx, cfg)?;
+            let (path, leaf) = self.descend(net, cx, cfg)?;
             let &(p, i) = path.last().unwrap();
-            let mut s = self.nodes[p as usize].state.clone();
-            let o = self.nodes[p as usize].opts[i];
-            let r = if cfg.defer {
-                s.raw_step_assumed(o, cfg.lite)
-            } else {
-                s.raw_step(o, true)
+            let (mut s, r) = match leaf {
+                Some(x) => x,
+                None => {
+                    let mut s = self.nodes[p as usize].state.clone();
+                    let o = self.nodes[p as usize].opts[i];
+                    let r = if cfg.defer {
+                        s.raw_step_assumed(o, cfg.lite)
+                    } else {
+                        s.raw_step(o, true)
+                    };
+                    (s, r)
+                }
             };
             if r == RawStep::Illegal && cfg.defer {
                 // a cheap check failed (or a real realization of a
@@ -746,7 +804,7 @@ pub fn search(
                             (Some(h), Some(t)) => Some(h.bias(&t)),
                             _ => None,
                         };
-                        let w = Walk::new(net, &mut cx, &nodes[x as usize].state, bias);
+                        let w = Walk::new(net, &mut cx, &nodes[x as usize].state, bias, cfg);
                         nodes[x as usize].walk = Some(w);
                     }
                     let tw = std::time::Instant::now();
