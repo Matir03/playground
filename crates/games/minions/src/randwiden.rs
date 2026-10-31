@@ -355,6 +355,7 @@ pub fn value_turns(
     guide_tau: Option<f32>,
     guide_c: f32,
     dump: Option<&Mutex<std::io::BufWriter<std::fs::File>>>,
+    nnue8: Option<&crate::nnue8::Net8>,
 ) -> Vec<(usize, f32, Vec<f32>)> {
     let cfg = RwCfg {
         mode: Mode::Walk,
@@ -406,14 +407,23 @@ pub fn value_turns(
                         let mut c = st.clone();
                         let r = c.raw_step(o, !raw);
                         if dump.is_some() {
-                            let b = match (r, c.stage) {
-                                (RawStep::Leaf, Stage::Moves) if raw => 1,
-                                (RawStep::Leaf, _) => 3,
-                                (_, Stage::Fates) => 0,
-                                (_, Stage::Moves) => 1,
-                                _ => 2,
-                            };
-                            rows.push((b, c.clone()));
+                            // A declaration's last move: the row is the
+                            // unrealized declaration (tier 2 never realizes;
+                            // the label is its realized value, 0 if illegal).
+                            let last_move = st.stage == Stage::Moves && st.idx + 1 == st.friends.len();
+                            if last_move {
+                                let mut u = st.clone();
+                                u.raw_step(o, false);
+                                rows.push((1, u));
+                            } else {
+                                let b = match (r, c.stage) {
+                                    (RawStep::Leaf, _) => 3,
+                                    (_, Stage::Fates) => 0,
+                                    (_, Stage::Moves) => 1,
+                                    _ => 2,
+                                };
+                                rows.push((b, c.clone()));
+                            }
                         }
                         match r {
                             RawStep::More => inner.push((j, c)),
@@ -472,7 +482,50 @@ pub fn value_turns(
                     }
                     out
                 };
-                let g = guide_tau.map(|tau| Guide { value: &value, tau, c: guide_c });
+                // The cheap tier 2 (user 2026-10-30): the quantized NNUE on
+                // each option's child, incrementally from the node's own
+                // accumulator; no legality checks (a declaration's last
+                // move is valued unrealized, stack 1).
+                let n8 = std::cell::RefCell::new(nnue8.map(|n| {
+                    (crate::nnue8::Acc::zeros(n.l1), crate::nnue8::Acc::zeros(n.l1), n.scratch(), Vec::new(), Vec::new())
+                }));
+                let isa = crate::nnue8::detect();
+                let n8_secs = std::cell::Cell::new(0f64);
+                let value8 = |st: &StepState, opts: &[u8]| -> Vec<f32> {
+                    let net = nnue8.unwrap();
+                    let te = Instant::now();
+                    let mut g = n8.borrow_mut();
+                    let (pa, ca, sc, add, sub) = g.as_mut().unwrap();
+                    let pf = crate::nnue8::feats_of(st);
+                    net.refresh(&pf, pa);
+                    let last_move = st.stage == Stage::Moves && st.idx + 1 == st.friends.len();
+                    let out = opts
+                        .iter()
+                        .map(|&o| {
+                            let mut c = st.clone();
+                            let r = c.raw_step(o, false);
+                            let b = match (r, c.stage) {
+                                _ if last_move => 1,
+                                (RawStep::Leaf, _) => 3,
+                                (_, Stage::Fates) => 0,
+                                (_, Stage::Moves) => 1,
+                                _ => 2,
+                            };
+                            let cf = crate::nnue8::feats_of(&c);
+                            crate::nnue8::diff(&pf, &cf, add, sub);
+                            net.update(isa, pa, add, sub, ca);
+                            1.0 / (1.0 + (-net.eval(isa, ca, b, sc)).exp())
+                        })
+                        .collect();
+                    calls.fetch_add(opts.len() as u64, Relaxed);
+                    n8_secs.set(n8_secs.get() + te.elapsed().as_secs_f64());
+                    out
+                };
+                let g = guide_tau.map(|tau| Guide {
+                    value: if nnue8.is_some() { &value8 } else { &value },
+                    tau,
+                    c: guide_c,
+                });
                 let t0 = Instant::now();
                 let st = run_position_with(
                     &root,
@@ -497,6 +550,14 @@ pub fn value_turns(
                     calls.load(Relaxed),
                     t0.elapsed().as_secs_f64()
                 );
+                if nnue8.is_some() {
+                    eprintln!(
+                        "  position {i}: NNUE guide {:.0} rows/s ({:.2}s of {:.2}s)",
+                        calls.load(Relaxed) as f64 / n8_secs.get().max(1e-9),
+                        n8_secs.get(),
+                        t0.elapsed().as_secs_f64()
+                    );
+                }
                 // Values for the root's mover, oriented as the lattice does a
                 // sink's (`for_root`): flipped relative to the root, 1 - v.
                 let orient = |t: &StepState, v: f32| {

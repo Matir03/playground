@@ -456,3 +456,121 @@ mod tests {
         }
     }
 }
+
+/// Feature count of the tier-2 net: 1225 lattice-view plane-cell features,
+/// then one-hot scalar buckets (n8train.py `scalar_features`).
+pub const BASE: usize = 1225;
+pub const N_FEAT: usize = BASE + 176;
+
+/// A step state's features, sorted (the lattice view's active plane-cell
+/// features, then money 2 x 32, reinforcements 10 x 8 and turns left 32
+/// buckets; numpy's round-half-even).
+pub fn feats_of(s: &crate::steps::StepState) -> Vec<u16> {
+    let mut act = Vec::with_capacity(crate::steps::MAX_ACTIVE + 13);
+    let mut sc = [0f32; crate::steps::N_SCALARS];
+    crate::lview::node_features(s, &mut act, &mut sc);
+    act.truncate(crate::steps::MAX_ACTIVE);
+    let b = |x: f32, hi: f32| x.round_ties_even().clamp(0.0, hi) as usize;
+    act.push((BASE + b(sc[0] * 10.0, 31.0)) as u16);
+    act.push((BASE + 32 + b(sc[1] * 10.0, 31.0)) as u16);
+    for k in 0..10 {
+        act.push((BASE + 64 + 8 * k + b(sc[2 + k], 7.0)) as u16);
+    }
+    act.push((BASE + 144 + b(sc[12] * 30.0, 31.0)) as u16);
+    act.sort_unstable();
+    act
+}
+
+/// `a` and `b` sorted: rows to add (in b only) and to remove (in a only).
+pub fn diff(a: &[u16], b: &[u16], add: &mut Vec<u16>, sub: &mut Vec<u16>) {
+    add.clear();
+    sub.clear();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        if j == b.len() || (i < a.len() && a[i] < b[j]) {
+            sub.push(a[i]);
+            i += 1;
+        } else if i == a.len() || b[j] < a[i] {
+            add.push(b[j]);
+            j += 1;
+        } else {
+            i += 1;
+            j += 1;
+        }
+    }
+}
+
+impl Net8 {
+    /// n8train.py's export: magic N8NN, u32 l1, n_feat, stacks; ft_w i16,
+    /// ft_b i16, then per stack fc0_w i8 (blocked), fc0_b i32 [16], fc1_w i8
+    /// (blocked), fc1_b i32 [32], fc2_w i8 [32], fc2_b i32.
+    pub fn load(path: &std::path::Path) -> anyhow::Result<Net8> {
+        let b = std::fs::read(path)?;
+        anyhow::ensure!(
+            b.len() >= 16 && &b[..4] == b"N8NN",
+            "{}: not an N8NN file",
+            path.display()
+        );
+        let u = |i: usize| u32::from_le_bytes(b[4 + 4 * i..8 + 4 * i].try_into().unwrap()) as usize;
+        let (l1, n_feat, stacks) = (u(0), u(1), u(2));
+        anyhow::ensure!(
+            l1 % 64 == 0 && stacks == STACKS,
+            "{}: l1 {l1} stacks {stacks}",
+            path.display()
+        );
+        let mut at = 16usize;
+        let mut bytes = |n: usize| -> anyhow::Result<&[u8]> {
+            anyhow::ensure!(at + n <= b.len(), "truncated");
+            let s = &b[at..at + n];
+            at += n;
+            Ok(s)
+        };
+        let i16s = |s: &[u8]| -> Vec<i16> {
+            s.chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                .collect()
+        };
+        let i32s = |s: &[u8]| -> Vec<i32> {
+            s.chunks_exact(4)
+                .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        };
+        let ft_w = i16s(bytes(2 * n_feat * l1)?);
+        let ft_b = i16s(bytes(2 * l1)?);
+        let mut st = Vec::new();
+        for _ in 0..stacks {
+            let fc0_w: Vec<i8> = bytes(l1 / 2 * FC0_OUT)?.iter().map(|&x| x as i8).collect();
+            let fc0_b: [i32; FC0_OUT] = i32s(bytes(4 * FC0_OUT)?).try_into().unwrap();
+            let fc1_w: Vec<i8> = bytes(FC1_IN * FC1_OUT)?.iter().map(|&x| x as i8).collect();
+            let fc1_b: [i32; FC1_OUT] = i32s(bytes(4 * FC1_OUT)?).try_into().unwrap();
+            let fc2_w: [i8; FC1_OUT] = bytes(FC1_OUT)?
+                .iter()
+                .map(|&x| x as i8)
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let fc2_b = i32s(bytes(4)?)[0];
+            st.push(Stack {
+                fc0_w,
+                fc0_b,
+                fc1_w,
+                fc1_b,
+                fc2_w,
+                fc2_b,
+            });
+        }
+        anyhow::ensure!(
+            at == b.len(),
+            "{}: {} trailing bytes",
+            path.display(),
+            b.len() - at
+        );
+        Ok(Net8 {
+            l1,
+            n_feat,
+            ft_w,
+            ft_b,
+            stacks: st,
+        })
+    }
+}

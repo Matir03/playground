@@ -764,6 +764,16 @@ enum Cmd {
         /// Write every guide row (child features + value) here (randwiden::DUMP_ROW layout).
         #[arg(long)]
         dump: Option<String>,
+        /// Guide by this quantized NNUE (n8train.py's n8.bin) instead of the tier-2 net.
+        #[arg(long)]
+        nnue8: Option<String>,
+    },
+    /// nnue8 parity: n8train.py's parity.jsonl {feats, bucket, logit} vs the integer net.
+    N8Check {
+        #[arg(long)]
+        net: String,
+        #[arg(long)]
+        cases: String,
     },
     /// Random widening without tier 2 (`randwiden`): per position a fixed-order trie of cheap-filtered random choices with
     /// exhaustion tracking; rates of turns (unchecked, checked at the leaf, or with the exact walk up after an illegal one).
@@ -2499,7 +2509,37 @@ async fn main() -> anyhow::Result<()> {
             }
             println!("{n} cases: max |kid value error| {ek:.2e}, max |node value error| {en:.2e}");
         }
-        Cmd::RwValue { positions, net, first, count, k, secs, threads, ep, seed, guide_tau, guide_c, dump } => {
+        Cmd::N8Check { net, cases } => {
+            use minions_engine::nnue8::{detect, Acc, Isa, Net8};
+            let n = Net8::load(std::path::Path::new(&net))?;
+            let mut sc = n.scratch();
+            let mut acc = Acc::zeros(n.l1);
+            let (mut emax, mut esum, mut cnt, mut agree) = (0f32, 0f32, 0usize, 0usize);
+            let isa = detect();
+            for line in std::fs::read_to_string(&cases)?.lines() {
+                let c: serde_json::Value = serde_json::from_str(line)?;
+                let f: Vec<u16> = c["feats"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u16).collect();
+                n.refresh(&f, &mut acc);
+                let b = c["bucket"].as_u64().unwrap() as usize;
+                let got = n.eval(isa, &acc, b, &mut sc);
+                let sc_ = n.eval(Isa::Scalar, &acc, b, &mut sc);
+                if got == sc_ {
+                    agree += 1;
+                }
+                let want = c["logit"].as_f64().unwrap() as f32;
+                let sg = |x: f32| 1.0 / (1.0 + (-x).exp());
+                let e = (sg(got) - sg(want)).abs();
+                emax = emax.max(e);
+                esum += e;
+                cnt += 1;
+            }
+            println!("{cnt} cases ({isa:?}): |int8 - float| in value: mean {:.4}, max {:.4}; SIMD == scalar {agree}/{cnt}", esum / cnt.max(1) as f32, emax);
+        }
+        Cmd::RwValue { positions, net, first, count, k, secs, threads, ep, seed, guide_tau, guide_c, dump, nnue8 } => {
+            let nnue8 = match nnue8 {
+                Some(p) => Some(minions_engine::nnue8::Net8::load(std::path::Path::new(&p))?),
+                None => None,
+            };
             let dump = match dump {
                 Some(p) => Some(std::sync::Mutex::new(std::io::BufWriter::new(std::fs::File::create(p)?))),
                 None => None,
@@ -2507,7 +2547,7 @@ async fn main() -> anyhow::Result<()> {
             let pos = minions_engine::latgen::load_pool(std::path::Path::new(&positions))?;
             let eval = minions_engine::lattice_ort::OrtLatticeEval::load(std::path::Path::new(&net), &ep, ep != "cpu", 1)?;
             let idx: Vec<usize> = (first..(first + count).min(pos.len())).collect();
-            for (i, rv, vals) in minions_engine::randwiden::value_turns(&pos, &idx, k, secs, threads, seed, &eval, guide_tau, guide_c, dump.as_ref()) {
+            for (i, rv, vals) in minions_engine::randwiden::value_turns(&pos, &idx, k, secs, threads, seed, &eval, guide_tau, guide_c, dump.as_ref(), nnue8.as_ref()) {
                 println!("{}", serde_json::json!({"pos": i, "root": rv, "values": vals}));
             }
         }
