@@ -32,6 +32,7 @@ pub mod nnue;
 pub mod pickbench;
 pub mod randwiden;
 pub mod t2nnue;
+pub mod nnue8;
 pub mod sweep;
 pub mod ort_net;
 pub mod sampler;

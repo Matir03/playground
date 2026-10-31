@@ -1,0 +1,458 @@
+//! Quantized NNUE for the cheap tier 2 (2026-10-30, the user's design: a
+//! Stockfish-style network called on each child in the step tree's fixed
+//! order, accumulators kept on the nodes, int8 layers with AVX2 / AVX-VNNI).
+//!
+//! The layout and integer scaling follow Stockfish's NNUE (SFNNv5+): an int16
+//! feature transformer (accumulator), the pairwise product of its two clipped
+//! halves packed to uint8, then per layer stack (here: one per step stage --
+//! fates, moves, spawns, a complete turn) fc0 L1/2 -> 16 (the 16th output a
+//! passthrough added to the result), squared and plain clipped ReLU of the
+//! other 15 -> 30 (+2 zero pad) uint8, fc1 32 -> 32, clipped ReLU, fc2 32 ->
+//! 1. Weights are int8 with scale 64, activations uint8 with 127 = 1.0, the
+//! accumulator int16 with 255 = 1.0; the output is a logit (value for the
+//! root's mover after a sigmoid).
+//!
+//! Float equivalent (the trainer must match): t = clamp(a1, 0, 1) * clamp(a2,
+//! 0, 1) * 127/128 (a = accumulator halves); y0 = W0 t + b0; h = [clamp(y0,
+//! 0, 1)^2 * 127/128, clamp(y0, 0, 1)] (first 15); y1 = clamp(W1 h + b1, 0,
+//! 1); out = W2 y1 + b2 + y0[15].
+//!
+//! Kernels are written from Stockfish's (src/nnue/layers/affine_transform*.h,
+//! nnue_feature_transformer.h) with Rust intrinsics; a scalar path computes
+//! the same integers (tests check equality).
+
+use std::arch::x86_64::*;
+
+pub const STACKS: usize = 4;
+const FC0_OUT: usize = 16;
+const FC1_IN: usize = 32;
+const FC1_OUT: usize = 32;
+/// Output scale: int32 at fc2 / (64 * 127) is the float logit.
+const OUT_SCALE: f32 = 64.0 * 127.0;
+
+pub struct Net8 {
+    pub l1: usize,
+    pub n_feat: usize,
+    /// [n_feat][l1]
+    pub ft_w: Vec<i16>,
+    pub ft_b: Vec<i16>,
+    pub stacks: Vec<Stack>,
+}
+
+/// One layer stack. fc0 weights are stored in Stockfish's blocked order for
+/// the 4-input broadcast kernel: for input chunk i (inputs 4i..4i+4) and
+/// output o, bytes at [(i * FC0_OUT + o) * 4 ..][..4].
+pub struct Stack {
+    pub fc0_w: Vec<i8>,
+    pub fc0_b: [i32; FC0_OUT],
+    /// [(chunk * FC1_OUT + o) * 4 ..][..4], 8 chunks of 4 inputs.
+    pub fc1_w: Vec<i8>,
+    pub fc1_b: [i32; FC1_OUT],
+    pub fc2_w: [i8; FC1_OUT],
+    pub fc2_b: i32,
+}
+
+/// An accumulator (int16, 32-byte aligned via the Vec of __m256i words).
+#[derive(Clone)]
+pub struct Acc {
+    pub v: Vec<__m256i>,
+}
+
+impl Acc {
+    pub fn zeros(l1: usize) -> Acc {
+        Acc {
+            v: vec![unsafe { _mm256_setzero_si256() }; l1 / 16],
+        }
+    }
+    fn as_i16(&self) -> &[i16] {
+        unsafe { std::slice::from_raw_parts(self.v.as_ptr() as *const i16, self.v.len() * 16) }
+    }
+    fn as_i16_mut(&mut self) -> &mut [i16] {
+        unsafe {
+            std::slice::from_raw_parts_mut(self.v.as_mut_ptr() as *mut i16, self.v.len() * 16)
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Isa {
+    Scalar,
+    Avx2,
+    Vnni,
+}
+
+pub fn detect() -> Isa {
+    if is_x86_feature_detected!("avxvnni") && is_x86_feature_detected!("avx2") {
+        Isa::Vnni
+    } else if is_x86_feature_detected!("avx2") {
+        Isa::Avx2
+    } else {
+        Isa::Scalar
+    }
+}
+
+/// Scratch buffers for one evaluation (aligned).
+pub struct Scratch {
+    t: Vec<__m256i>,
+    h: [u8; FC1_IN],
+    y1: [u8; FC1_OUT],
+}
+
+impl Net8 {
+    /// Random weights in Stockfish-like ranges (benchmarks and tests).
+    pub fn random(l1: usize, n_feat: usize, seed: u64) -> Net8 {
+        use rand::{Rng, SeedableRng};
+        assert!(l1 % 64 == 0);
+        let mut r = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+        let mut i8v = |n: usize| -> Vec<i8> { (0..n).map(|_| r.gen_range(-40i8..=40)).collect() };
+        let ft_w: Vec<i16> = {
+            let mut r2 = rand_chacha::ChaCha8Rng::seed_from_u64(seed ^ 1);
+            (0..n_feat * l1)
+                .map(|_| r2.gen_range(-30i16..=30))
+                .collect()
+        };
+        let ft_b = vec![60i16; l1];
+        let stacks = (0..STACKS)
+            .map(|_| Stack {
+                fc0_w: i8v(l1 / 2 * FC0_OUT),
+                fc0_b: [500; FC0_OUT],
+                fc1_w: i8v(FC1_IN * FC1_OUT),
+                fc1_b: [300; FC1_OUT],
+                fc2_w: {
+                    let v = i8v(FC1_OUT);
+                    let mut a = [0i8; FC1_OUT];
+                    a.copy_from_slice(&v);
+                    a
+                },
+                fc2_b: 0,
+            })
+            .collect();
+        Net8 {
+            l1,
+            n_feat,
+            ft_w,
+            ft_b,
+            stacks,
+        }
+    }
+
+    pub fn scratch(&self) -> Scratch {
+        Scratch {
+            t: vec![unsafe { _mm256_setzero_si256() }; self.l1 / 2 / 32],
+            h: [0; FC1_IN],
+            y1: [0; FC1_OUT],
+        }
+    }
+
+    /// The accumulator of a feature set from scratch.
+    pub fn refresh(&self, feats: &[u16], acc: &mut Acc) {
+        let a = acc.as_i16_mut();
+        a.copy_from_slice(&self.ft_b);
+        for &f in feats {
+            let row = &self.ft_w[f as usize * self.l1..(f as usize + 1) * self.l1];
+            for (x, w) in a.iter_mut().zip(row) {
+                *x = x.wrapping_add(*w);
+            }
+        }
+    }
+
+    /// `dst = src + rows(add) - rows(sub)` (a child's accumulator from its
+    /// parent's: the incremental update).
+    pub fn update(&self, isa: Isa, src: &Acc, add: &[u16], sub: &[u16], dst: &mut Acc) {
+        match isa {
+            Isa::Scalar => {
+                let (s, d) = (src.as_i16(), dst.as_i16_mut());
+                d.copy_from_slice(s);
+                for &f in add {
+                    for (x, w) in d.iter_mut().zip(&self.ft_w[f as usize * self.l1..]) {
+                        *x = x.wrapping_add(*w);
+                    }
+                }
+                for &f in sub {
+                    for (x, w) in d.iter_mut().zip(&self.ft_w[f as usize * self.l1..]) {
+                        *x = x.wrapping_sub(*w);
+                    }
+                }
+            }
+            _ => unsafe { self.update_avx2(src, add, sub, dst) },
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn update_avx2(&self, src: &Acc, add: &[u16], sub: &[u16], dst: &mut Acc) {
+        // Stockfish's update in register-sized tiles: each tile of the
+        // accumulator is loaded once, every changed row applied, stored once.
+        const TILE: usize = 8; // 8 ymm = 128 int16
+        let n = self.l1 / 16;
+        let mut t = 0;
+        while t < n {
+            let w = TILE.min(n - t);
+            let mut r = [_mm256_setzero_si256(); TILE];
+            for k in 0..w {
+                r[k] = src.v[t + k];
+            }
+            for &f in add {
+                let p = self.ft_w.as_ptr().add(f as usize * self.l1 + t * 16) as *const __m256i;
+                for k in 0..w {
+                    r[k] = _mm256_add_epi16(r[k], _mm256_loadu_si256(p.add(k)));
+                }
+            }
+            for &f in sub {
+                let p = self.ft_w.as_ptr().add(f as usize * self.l1 + t * 16) as *const __m256i;
+                for k in 0..w {
+                    r[k] = _mm256_sub_epi16(r[k], _mm256_loadu_si256(p.add(k)));
+                }
+            }
+            for k in 0..w {
+                dst.v[t + k] = r[k];
+            }
+            t += w;
+        }
+    }
+
+    /// The network's logit for an accumulator, stack `stack`.
+    pub fn eval(&self, isa: Isa, acc: &Acc, stack: usize, sc: &mut Scratch) -> f32 {
+        let s = &self.stacks[stack];
+        let y = match isa {
+            Isa::Scalar => self.eval_scalar(acc, s),
+            Isa::Avx2 => unsafe { self.eval_simd::<false>(acc, s, sc) },
+            Isa::Vnni => unsafe { self.eval_vnni(acc, s, sc) },
+        };
+        y as f32 / OUT_SCALE
+    }
+
+    fn transform_scalar(&self, acc: &Acc) -> Vec<u8> {
+        let a = acc.as_i16();
+        let h = self.l1 / 2;
+        (0..h)
+            .map(|j| {
+                let x = i32::from(a[j]).clamp(0, 255);
+                let y = i32::from(a[j + h]).clamp(0, 255);
+                ((x * y) >> 9) as u8
+            })
+            .collect()
+    }
+
+    fn eval_scalar(&self, acc: &Acc, s: &Stack) -> i32 {
+        let t = self.transform_scalar(acc);
+        let mut y0 = s.fc0_b;
+        for (i, ch) in t.chunks_exact(4).enumerate() {
+            for (o, y) in y0.iter_mut().enumerate() {
+                let w = &s.fc0_w[(i * FC0_OUT + o) * 4..][..4];
+                *y += (0..4)
+                    .map(|k| i32::from(ch[k]) * i32::from(w[k]))
+                    .sum::<i32>();
+            }
+        }
+        let h = hidden(&y0);
+        let y1 = fc1_scalar(s, &h);
+        fc2(s, &y1) + y0[FC0_OUT - 1]
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn transform_avx2(&self, acc: &Acc, out: &mut [__m256i]) {
+        // Stockfish: clamp both halves to [0, 255], multiply, >> 9, pack to
+        // uint8 (packus interleaves 128-bit lanes: a permute restores order).
+        let half = self.l1 / 2 / 16; // ymm words per half
+        let zero = _mm256_setzero_si256();
+        let max = _mm256_set1_epi16(255);
+        let mut j = 0;
+        while j < half {
+            let a0 = _mm256_min_epi16(_mm256_max_epi16(acc.v[j], zero), max);
+            let b0 = _mm256_min_epi16(_mm256_max_epi16(acc.v[j + half], zero), max);
+            let a1 = _mm256_min_epi16(_mm256_max_epi16(acc.v[j + 1], zero), max);
+            let b1 = _mm256_min_epi16(_mm256_max_epi16(acc.v[j + 1 + half], zero), max);
+            let p0 = _mm256_srli_epi16(_mm256_mullo_epi16(a0, b0), 9);
+            let p1 = _mm256_srli_epi16(_mm256_mullo_epi16(a1, b1), 9);
+            out[j / 2] = _mm256_permute4x64_epi64(_mm256_packus_epi16(p0, p1), 0b11_01_10_00);
+            j += 2;
+        }
+    }
+
+    /// fc0 by Stockfish's sparse kernel: only the nonzero 4-byte input
+    /// chunks, each broadcast against its 16 outputs' weights (2 ymm).
+    #[target_feature(enable = "avx2")]
+    unsafe fn eval_simd<const VNNI: bool>(&self, acc: &Acc, s: &Stack, sc: &mut Scratch) -> i32 {
+        self.transform_avx2(acc, &mut sc.t);
+        let t = std::slice::from_raw_parts(sc.t.as_ptr() as *const i32, self.l1 / 2 / 4);
+        let mut o0 = _mm256_loadu_si256(s.fc0_b.as_ptr() as *const __m256i);
+        let mut o1 = _mm256_loadu_si256(s.fc0_b.as_ptr().add(8) as *const __m256i);
+        let w = s.fc0_w.as_ptr() as *const __m256i;
+        let ones = _mm256_set1_epi16(1);
+        for (i, &chunk) in t.iter().enumerate() {
+            if chunk == 0 {
+                continue;
+            }
+            let x = _mm256_set1_epi32(chunk);
+            let w0 = _mm256_loadu_si256(w.add(2 * i));
+            let w1 = _mm256_loadu_si256(w.add(2 * i + 1));
+            o0 = _mm256_add_epi32(o0, _mm256_madd_epi16(_mm256_maddubs_epi16(x, w0), ones));
+            o1 = _mm256_add_epi32(o1, _mm256_madd_epi16(_mm256_maddubs_epi16(x, w1), ones));
+        }
+        let mut y0 = [0i32; FC0_OUT];
+        _mm256_storeu_si256(y0.as_mut_ptr() as *mut __m256i, o0);
+        _mm256_storeu_si256(y0.as_mut_ptr().add(8) as *mut __m256i, o1);
+        sc.h = hidden(&y0);
+        sc.y1 = fc1_simd(s, &sc.h);
+        fc2(s, &sc.y1) + y0[FC0_OUT - 1]
+    }
+
+    #[target_feature(enable = "avx2,avxvnni")]
+    unsafe fn eval_vnni(&self, acc: &Acc, s: &Stack, sc: &mut Scratch) -> i32 {
+        self.transform_avx2(acc, &mut sc.t);
+        let t = std::slice::from_raw_parts(sc.t.as_ptr() as *const i32, self.l1 / 2 / 4);
+        let mut o0 = _mm256_loadu_si256(s.fc0_b.as_ptr() as *const __m256i);
+        let mut o1 = _mm256_loadu_si256(s.fc0_b.as_ptr().add(8) as *const __m256i);
+        let w = s.fc0_w.as_ptr() as *const __m256i;
+        for (i, &chunk) in t.iter().enumerate() {
+            if chunk == 0 {
+                continue;
+            }
+            let x = _mm256_set1_epi32(chunk);
+            o0 = _mm256_dpbusd_avx_epi32(o0, x, _mm256_loadu_si256(w.add(2 * i)));
+            o1 = _mm256_dpbusd_avx_epi32(o1, x, _mm256_loadu_si256(w.add(2 * i + 1)));
+        }
+        let mut y0 = [0i32; FC0_OUT];
+        _mm256_storeu_si256(y0.as_mut_ptr() as *mut __m256i, o0);
+        _mm256_storeu_si256(y0.as_mut_ptr().add(8) as *mut __m256i, o1);
+        sc.h = hidden(&y0);
+        sc.y1 = fc1_simd(s, &sc.h);
+        fc2(s, &sc.y1) + y0[FC0_OUT - 1]
+    }
+}
+
+/// Squared and plain clipped ReLU of fc0's first 15 outputs (int32 with 64 *
+/// 127 = 1.0) -> 30 uint8 (127 = 1.0), 2 zero pad.
+fn hidden(y0: &[i32; FC0_OUT]) -> [u8; FC1_IN] {
+    let mut h = [0u8; FC1_IN];
+    for k in 0..FC0_OUT - 1 {
+        let c = (y0[k] >> 6).clamp(0, 127);
+        h[k] = ((c * c) >> 7) as u8;
+        h[FC0_OUT - 1 + k] = c as u8;
+    }
+    h
+}
+
+fn fc1_scalar(s: &Stack, h: &[u8; FC1_IN]) -> [u8; FC1_OUT] {
+    let mut y = s.fc1_b;
+    for (i, ch) in h.chunks_exact(4).enumerate() {
+        for (o, yo) in y.iter_mut().enumerate() {
+            let w = &s.fc1_w[(i * FC1_OUT + o) * 4..][..4];
+            *yo += (0..4)
+                .map(|k| i32::from(ch[k]) * i32::from(w[k]))
+                .sum::<i32>();
+        }
+    }
+    let mut out = [0u8; FC1_OUT];
+    for (o, v) in out.iter_mut().zip(y) {
+        *o = (v >> 6).clamp(0, 127) as u8;
+    }
+    out
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn fc1_simd(s: &Stack, h: &[u8; FC1_IN]) -> [u8; FC1_OUT] {
+    let hi = std::slice::from_raw_parts(h.as_ptr() as *const i32, FC1_IN / 4);
+    let w = s.fc1_w.as_ptr() as *const __m256i;
+    let ones = _mm256_set1_epi16(1);
+    let mut o = [_mm256_setzero_si256(); 4];
+    for (k, ok) in o.iter_mut().enumerate() {
+        *ok = _mm256_loadu_si256(s.fc1_b.as_ptr().add(8 * k) as *const __m256i);
+    }
+    for (i, &chunk) in hi.iter().enumerate() {
+        if chunk == 0 {
+            continue;
+        }
+        let x = _mm256_set1_epi32(chunk);
+        for (k, ok) in o.iter_mut().enumerate() {
+            let wk = _mm256_loadu_si256(w.add(4 * i + k));
+            *ok = _mm256_add_epi32(*ok, _mm256_madd_epi16(_mm256_maddubs_epi16(x, wk), ones));
+        }
+    }
+    let mut y = [0i32; FC1_OUT];
+    for (k, ok) in o.iter().enumerate() {
+        _mm256_storeu_si256(y.as_mut_ptr().add(8 * k) as *mut __m256i, *ok);
+    }
+    let mut out = [0u8; FC1_OUT];
+    for (o, v) in out.iter_mut().zip(y) {
+        *o = (v >> 6).clamp(0, 127) as u8;
+    }
+    out
+}
+
+fn fc2(s: &Stack, y1: &[u8; FC1_OUT]) -> i32 {
+    s.fc2_b
+        + y1.iter()
+            .zip(&s.fc2_w)
+            .map(|(&a, &b)| i32::from(a) * i32::from(b))
+            .sum::<i32>()
+}
+
+/// Evaluations per second for one thread: per parent, `kids` children each
+/// = parent accumulator + `add` new rows - `sub` rows, then the layers.
+pub fn bench(
+    l1: usize,
+    n_feat: usize,
+    kids: usize,
+    add: usize,
+    sub: usize,
+    secs: f64,
+    isa: Isa,
+) -> (f64, f64) {
+    use rand::{Rng, SeedableRng};
+    let net = Net8::random(l1, n_feat, 7);
+    let mut r = rand_chacha::ChaCha8Rng::seed_from_u64(3);
+    let feats: Vec<u16> = (0..40).map(|_| r.gen_range(0..n_feat as u16)).collect();
+    let mut parent = Acc::zeros(l1);
+    net.refresh(&feats, &mut parent);
+    let mut child = Acc::zeros(l1);
+    let mut sc = net.scratch();
+    let t0 = std::time::Instant::now();
+    let (mut n, mut sink) = (0u64, 0f32);
+    let adds: Vec<Vec<u16>> = (0..64)
+        .map(|_| (0..add).map(|_| r.gen_range(0..n_feat as u16)).collect())
+        .collect();
+    let subs: Vec<Vec<u16>> = (0..64)
+        .map(|_| (0..sub).map(|_| r.gen_range(0..n_feat as u16)).collect())
+        .collect();
+    while t0.elapsed().as_secs_f64() < secs {
+        for k in 0..kids * 64 {
+            net.update(isa, &parent, &adds[k % 64], &subs[k % 64], &mut child);
+            sink += net.eval(isa, &child, k % STACKS, &mut sc);
+            n += 1;
+        }
+    }
+    let dt = t0.elapsed().as_secs_f64();
+    (n as f64 / dt, sink as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simd_matches_scalar() {
+        let net = Net8::random(512, 1300, 11);
+        let mut sc = net.scratch();
+        let mut acc = Acc::zeros(512);
+        let mut child = Acc::zeros(512);
+        for s in 0..50u16 {
+            let feats: Vec<u16> = (0..40).map(|k| (s * 37 + k * 31) % 1300).collect();
+            net.refresh(&feats, &mut acc);
+            let add = [(s * 7) % 1300, (s * 13 + 5) % 1300];
+            let sub = [feats[3]];
+            let mut c2 = Acc::zeros(512);
+            net.update(Isa::Scalar, &acc, &add, &sub, &mut c2);
+            let want = net.eval(Isa::Scalar, &c2, s as usize % STACKS, &mut sc);
+            for isa in [Isa::Avx2, Isa::Vnni] {
+                if isa == Isa::Vnni && detect() != Isa::Vnni {
+                    continue;
+                }
+                net.update(isa, &acc, &add, &sub, &mut child);
+                assert_eq!(child.as_i16(), c2.as_i16());
+                let got = net.eval(isa, &child, s as usize % STACKS, &mut sc);
+                assert_eq!(got, want, "{isa:?} position {s}");
+            }
+        }
+    }
+}

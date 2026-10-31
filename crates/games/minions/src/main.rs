@@ -714,6 +714,19 @@ enum Cmd {
         #[arg(long)]
         net: Option<String>,
     },
+    /// Quantized NNUE (nnue8) evaluations per second per thread: children from a parent accumulator (+add/-sub rows).
+    Nnue8Bench {
+        #[arg(long, default_value_t = 1024)]
+        l1: usize,
+        #[arg(long, default_value_t = 1300)]
+        feats: usize,
+        #[arg(long, default_value_t = 2)]
+        add: usize,
+        #[arg(long, default_value_t = 1)]
+        sub: usize,
+        #[arg(long, default_value_t = 3.0)]
+        secs: f64,
+    },
     /// t2nnue parity: JSON lines {act, sc, kids: [[cell, slot]], values, value} (the Python model's outputs) -> max errors.
     T2nnueCheck {
         #[arg(long)]
@@ -2447,6 +2460,17 @@ async fn main() -> anyhow::Result<()> {
             let lp = lat.ok_or_else(|| anyhow::anyhow!("{spec}: not a lattice player"))?;
             let pos = minions_engine::latgen::load_pool(&dir.join(meta["positions"].as_str().unwrap_or("../positions.bin")))?;
             minions_engine::pickbench::dump_root_states(dir, &pos, meta["seed"].as_u64().unwrap_or(1), lp.eval.as_ref(), std::path::Path::new(&out), threads)?;
+        }
+        Cmd::Nnue8Bench { l1, feats, add, sub, secs } => {
+            use minions_engine::nnue8::{bench, detect, Isa};
+            let best = detect();
+            for isa in [Isa::Scalar, Isa::Avx2, Isa::Vnni] {
+                if isa == Isa::Vnni && best != Isa::Vnni {
+                    continue;
+                }
+                let (r, _) = bench(l1, feats, 32, add, sub, secs, isa);
+                println!("L1 {l1}, +{add}/-{sub} rows per child, {isa:?}: {:.2}M evals/s/thread ({:.0} ns each)", r / 1e6, 1e9 / r);
+            }
         }
         Cmd::T2nnueCheck { nnue, cases } => {
             let net = minions_engine::t2nnue::T2Nnue::load(std::path::Path::new(&nnue))?;
