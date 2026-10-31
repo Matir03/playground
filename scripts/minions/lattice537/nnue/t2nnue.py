@@ -35,6 +35,7 @@ ap.add_argument("--teacher", default="data/models/minions/lattice537/nets/gen136
 ap.add_argument("--kid-unit", action="store_true", help="kid vectors per (cell, slot, unit on the cell): the exact delta of a move depends on the mover's type")
 ap.add_argument("--distill", type=float, default=0.0, help="weight of gen1365's kid values (every kid) as extra BCE targets; labels cached in OUT/../teacher_labels.pt")
 ap.add_argument("--trunk", action="store_true", help="also read gen1365's tier-1 trunk image of the turn start (computed once per turn by the GPU in play): pooled into the accumulator, and its vector at the kid's cell into the kid head")
+ap.add_argument("--tfeat", action="store_true", help="(user 2026-10-30) embedding tables generated per turn from the trunk image: feature (plane, cell) adds W[plane] T[:, cell]; a kid adds Q[kind] T[:, cell] (+ Qd T[:, dest] for moves) -- per-turn precomputable, so node/kid updates stay accumulator adds")
 ap.add_argument("--taus", default="0.01,0.02,0.03,0.05")
 args = ap.parse_args()
 torch.set_num_threads(args.threads)
@@ -53,6 +54,10 @@ class Nnue(nn.Module):
         s.scal = nn.Linear(NSC, H)
         s.kid = nn.Embedding(L.CELLS * SL * (13 if args.kid_unit else 1), H)
         TC = 96 if args.trunk else 0
+        if args.tfeat:
+            s.wp = nn.Parameter(torch.randn(L.SPARSE_DIM // L.CELLS, H, 96) * 0.01)
+            s.qk = nn.Parameter(torch.randn(3, H, 96) * 0.01)
+            s.qd = nn.Parameter(torch.randn(H, 96) * 0.01)
         if args.trunk:
             s.tpool = nn.Linear(TC, H)
         s.k1, s.k2, s.k3 = nn.Linear(H + TC, l1), nn.Linear(l1, l1), nn.Linear(l1, 1)
@@ -67,6 +72,39 @@ class Nnue(nn.Module):
 
     def forward(s, act, cnt, scal, rec_of, flat, troot=None, kcell=None):
         a = s.acc(act, cnt, scal)
+        if args.tfeat:
+            T = TRUNK[troot].float().transpose(1, 2)  # [B, 49, 96]
+            B, A = act.shape
+            act_ = act.long()
+            valid = torch.arange(A)[None, :] < cnt[:, None].long()
+            bi = torch.arange(B)[:, None].expand(B, A)[valid]
+            f = act_[valid]
+            tv = T[bi, f % L.CELLS]  # [n, 96]
+            pl = f // L.CELLS
+            add = torch.zeros(len(f), a.shape[1])
+            for p_ in pl.unique().tolist():
+                m = pl == p_
+                add[m] = tv[m] @ s.wp[p_].T
+            a = a + torch.zeros_like(a).index_add(0, bi, add)
+            slot = (flat // 13 if args.kid_unit else flat) % SL
+            kind = (slot >= L.LV_MOVE_OFF).long() + (slot >= L.LV_SPAWN_OFF).long()
+            to = T[rec_of, kcell]  # [K, 96]
+            kv_add = torch.zeros(len(flat), a.shape[1])
+            for k_ in range(3):
+                m = kind == k_
+                if m.any():
+                    kv_add[m] = to[m] @ s.qk[k_].T
+            mv = kind == 1
+            if mv.any():
+                dest = MOVE_DEST[kcell[mv], slot[mv] - L.LV_MOVE_OFF]
+                ok = dest >= 0
+                td = torch.zeros(int(mv.sum()), 96)
+                td[ok] = T[rec_of[mv][ok], dest[ok]]
+                kv_add[mv] = kv_add[mv] + td @ s.qd.T
+            c = torch.clamp(a[rec_of] + s.kid(flat) + kv_add, 0, 1)
+            kv = s.k3(F.relu(s.k2(F.relu(s.k1(c))))).squeeze(1)
+            nv = s.n2(F.relu(s.n1(torch.clamp(a, 0, 1)))).squeeze(1)
+            return kv, nv
         if args.trunk:
             T = TRUNK[troot].float()  # [B, 96, 49]
             a = a + s.tpool(T.mean(2))
@@ -192,8 +230,17 @@ if os.path.exists(tpath):
     print(f"gen1365 ({time.time() - t1:.0f}s): " + " ".join(f"{k} {v:.4f}" for k, v in res["gen1365"].items()), flush=True)
 
 
+# turn.rs build_offsets / build_move_dest (7x7, x = c % 7, y = c // 7); -1 off-board
+_off = [(0, 0)] + [(dx, dy) for dy in range(-3, 4) for dx in range(-3, 4) if max(abs(dx), abs(dy), abs(dx + dy)) <= 3 and (dx, dy) != (0, 0)]
+assert len(_off) == 37
+MOVE_DEST = torch.full((L.CELLS, 37), -1, dtype=torch.long)
+for c_ in range(L.CELLS):
+    for k_, (dx, dy) in enumerate(_off):
+        nx, ny = c_ % 7 + dx, c_ // 7 + dy
+        if 0 <= nx < 7 and 0 <= ny < 7:
+            MOVE_DEST[c_, k_] = ny * 7 + nx
 TRUNK = None
-if args.trunk:
+if args.trunk or args.tfeat:
     # one trunk image per distinct turn start (train and test together), fp16 [U, 96, 49]
     key = lambda r: np.concatenate([np.ascontiguousarray(r["ract"]).view(np.uint8).reshape(len(r), -1),
                                     np.ascontiguousarray(r["rscal"]).view(np.uint8).reshape(len(r), -1)], 1)
@@ -219,7 +266,7 @@ if args.trunk:
 
 def student(idx, rec_of, kid):
     kv, nv = net(te.nact[idx], te.nn[idx], scal(te, idx), rec_of, te.kflat[kid].long(),
-                 te.troot[idx] if args.trunk else None, te.kcell[kid].long())
+                 te.troot[idx] if (args.trunk or args.tfeat) else None, te.kcell[kid].long())
     return kv, nv, None
 
 
@@ -252,7 +299,7 @@ for step in range(steps):
     p += args.batch
     rec_of, kid = tr.batch(idx)
     kv, nv = net(tr.nact[idx], tr.nn[idx], scal(tr, idx), rec_of, tr.kflat[kid].long(),
-                 tr.troot[idx] if args.trunk else None, tr.kcell[kid].long())
+                 tr.troot[idx] if (args.trunk or args.tfeat) else None, tr.kcell[kid].long())
     km, qm = tr.kqok[kid], tr.qok[idx]
     loss = L.masked_bce(kv, tr.kq[kid], km) + 0.5 * L.masked_bce(nv, tr.q[idx], qm)
     if tkv is not None:
