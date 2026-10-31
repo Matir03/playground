@@ -2859,7 +2859,15 @@ async fn main() -> anyhow::Result<()> {
             let pa = player(&a, expansions, power, two_tier_a, n1, lattice_inflight)?;
             // `--b x,y,...`: a match against each in turn (seed + its index),
             // A loaded once and each B freed after its match.
-            for (k, b) in b.split(',').enumerate() {
+            // a `cheap=` option list has commas of its own: keep it whole up to its `@`
+            let mut bs: Vec<String> = Vec::new();
+            for x in b.split(',') {
+                match bs.last_mut() {
+                    Some(l) if l.rfind("cheap=").is_some_and(|i| !l[i..].contains('@')) => { l.push(','); l.push_str(x); }
+                    _ => bs.push(x.to_string()),
+                }
+            }
+            for (k, b) in bs.iter().map(String::as_str).enumerate() {
                 let t = std::time::Instant::now();
                 // `greedy`: the heuristic solver (A's net only for bids).
                 let pb = if b == "greedy" {
