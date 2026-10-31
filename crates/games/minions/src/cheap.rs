@@ -59,6 +59,10 @@ pub struct CheapCfg {
     /// The trunk head (n8head.bin beside the net): each tier-1 node's walk
     /// starts from an accumulator biased by its trunk image's projection.
     pub head: Option<Arc<crate::nnue8::TrunkHead>>,
+    /// Tier-1 values back into the walks (`fb=`): 1 a turn's first GPU
+    /// value replaces its NNUE value in its parent's walk; 2 also every
+    /// later backup (the turn's current value).
+    pub fb: u8,
     /// The user's spec (2026-10-31): a walk declaration is not realized;
     /// its post-attack board is assumed (StepState::raw_step_assumed) and
     /// the exact check runs at the turn's first tier-1 visit (illegal: the
@@ -85,6 +89,7 @@ impl CheapCfg {
             pool_k: 0,
             fpu: None,
             head: None,
+            fb: 0,
             defer: true,
             lite: 1,
         }
@@ -368,6 +373,10 @@ impl Walk {
     /// Back up a declaration's value along its path; the declaration (the
     /// last option) is done either way.
     fn close(&mut self, path: &[(u32, usize)], value: Option<f32>) {
+        // a finished leaf's option value is its turn's value (-1: illegal);
+        // done leaves are never selected, so `vals` is free to hold it
+        let &(p0, i0) = path.last().unwrap();
+        self.nodes[p0 as usize].vals[i0] = value.unwrap_or(-1.0);
         if let Some(v) = value {
             for &(q, _) in path {
                 let nd = &mut self.nodes[q as usize];
@@ -383,6 +392,30 @@ impl Walk {
         if nd.n_done >= nd.opts.len() as u32 {
             let pp = path[..path.len() - 1].to_vec();
             self.finish(&pp, p);
+        }
+    }
+
+    /// Tier-1 feedback (`fb=`): the turn at the end of `path` is now worth
+    /// `v` (the GPU's value, walk root mover's side) instead of its NNUE
+    /// value; the max backups along the path are recomputed.
+    pub fn feedback(&mut self, path: &[(u32, usize)], v: f32) {
+        let Some(&(p, i)) = path.last() else {
+            return;
+        };
+        self.nodes[p as usize].vals[i] = v;
+        for &(q, _) in path.iter().rev() {
+            let nd = &self.nodes[q as usize];
+            let b = nd
+                .kids
+                .iter()
+                .enumerate()
+                .map(|(j, &k)| match k {
+                    NONE => -1.0,
+                    LEAF_DONE => nd.vals[j],
+                    k => self.nodes[k as usize].best,
+                })
+                .fold(-1.0f32, f32::max);
+            self.nodes[q as usize].best = b;
         }
     }
 
@@ -574,6 +607,8 @@ struct T1Node {
     /// Its declaration's walk path in the parent's walk, while its exact
     /// check is pending (deferred legality); empty once checked / none.
     check: Vec<(u32, usize)>,
+    /// Its declaration's walk path in the parent's walk (kept, for `fb`).
+    wpath: Vec<(u32, usize)>,
     terminal: Option<f32>,
 }
 
@@ -600,6 +635,7 @@ pub fn search(
         trunk: None,
         pool: Vec::new(),
         check: Vec::new(),
+        wpath: Vec::new(),
         terminal: None,
     }];
     let (mut t_walk, mut t_gpu) = (0f64, 0f64);
@@ -654,6 +690,21 @@ pub fn search(
                 q
             };
             nodes[y as usize].q = q;
+        }
+        if cfg.fb >= 2 {
+            // each path turn's current value into its parent's walk
+            for k in 1..path.len() {
+                let (par, y) = (path[k - 1], path[k]);
+                if nodes[y as usize].own.is_none() || nodes[y as usize].wpath.is_empty() {
+                    continue;
+                }
+                let v = 1.0 - nodes[y as usize].q;
+                let wp = std::mem::take(&mut nodes[y as usize].wpath);
+                if let Some(w) = nodes[par as usize].walk.as_mut() {
+                    w.feedback(&wp, v);
+                }
+                nodes[y as usize].wpath = wp;
+            }
         }
     };
     while done < n1 {
@@ -736,6 +787,7 @@ pub fn search(
                                 walk: None,
                                 trunk: None,
                                 pool: Vec::new(),
+                                wpath: if cfg.fb > 0 { chk.clone() } else { Vec::new() },
                                 check: if term.is_some() { Vec::new() } else { chk },
                                 terminal: term,
                                 state: s,
@@ -905,6 +957,14 @@ pub fn search(
             }
         }
         for ((path, x), (v, tr)) in rows.iter().zip(vals) {
+            if cfg.fb == 1 && path.len() >= 2 && !nodes[*x as usize].wpath.is_empty() {
+                let par = path[path.len() - 2];
+                let wp = std::mem::take(&mut nodes[*x as usize].wpath);
+                if let Some(w) = nodes[par as usize].walk.as_mut() {
+                    w.feedback(&wp, 1.0 - v);
+                }
+                nodes[*x as usize].wpath = wp;
+            }
             let nd = &mut nodes[*x as usize];
             nd.own = Some(v);
             nd.trunk = tr;
