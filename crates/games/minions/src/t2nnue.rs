@@ -7,10 +7,16 @@
 //! the incremental update of committing it -- then clipped ReLU and a small
 //! MLP to a value logit. Tier-1 values still go to the GPU evaluator.
 //!
-//! File (`t2nnue_export.py`): magic `T2NN`, u32 hidden, l1, kid_unit, n_feat,
-//! n_scal, n_kid; then f32 arrays in order: feat [n_feat x H], scal_w
-//! [H x n_scal], scal_b [H], kid [n_kid x H], k1 [l1 x H] + [l1], k2 [l1 x l1]
-//! + [l1], k3 [l1] + [1], n1 [l1 x H] + [l1], n2 [l1] + [1].
+//! File (`t2nnue_export.py`): magic `T2NN`, u32 hidden, l1, flags (1: kid
+//! vectors per unit on the cell, 2: trunk), n_feat, n_scal, n_kid; then f32
+//! arrays in order: feat [n_feat x H], scal_w [H x n_scal], scal_b [H], kid
+//! [n_kid x H], (trunk: tpool [H x C] + [H]), k1 [l1 x (H (+ C))] + [l1], k2
+//! [l1 x l1] + [l1], k3 [l1] + [1], n1 [l1 x H] + [l1], n2 [l1] + [1].
+//!
+//! Trunk models (`--trunk`) read the turn start's tier-1 trunk image (C x 7 x
+//! 7, the GPU's, once per turn): its per-channel mean projected into the
+//! accumulator, and its C-vector at the kid's cell appended to the kid head's
+//! input.
 
 use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, Pending, ValueOut};
 use crate::lview::{net_slot, NET_SLOTS};
@@ -20,11 +26,16 @@ use std::sync::Arc;
 
 const CELLS: usize = 49;
 const UNIT_CODES: usize = 13;
+const TRUNK_C: usize = 96;
 
 pub struct T2Nnue {
     h: usize,
     l1: usize,
     kid_unit: bool,
+    /// Trunk channels (0: no trunk input).
+    tc: usize,
+    tpool_w: Vec<f32>,
+    tpool_b: Vec<f32>,
     n_feat: usize,
     feat: Vec<f32>,
     scal_w: Vec<f32>,
@@ -69,7 +80,9 @@ impl T2Nnue {
             bail!("{}: not a T2NN file", path.display());
         }
         let u = |i: usize| u32::from_le_bytes(b[4 + 4 * i..8 + 4 * i].try_into().unwrap()) as usize;
-        let (h, l1, kid_unit, n_feat, n_scal, n_kid) = (u(0), u(1), u(2) != 0, u(3), u(4), u(5));
+        let (h, l1, flags, n_feat, n_scal, n_kid) = (u(0), u(1), u(2), u(3), u(4), u(5));
+        let kid_unit = flags & 1 != 0;
+        let tc = if flags & 2 != 0 { TRUNK_C } else { 0 };
         if n_scal != N_SCALARS {
             bail!("{}: {n_scal} scalars, want {N_SCALARS}", path.display());
         }
@@ -90,16 +103,25 @@ impl T2Nnue {
             at = end;
             Ok(v)
         };
+        let feat = take(n_feat * h)?;
+        let scal_w = take(h * n_scal)?;
+        let scal_b = take(h)?;
+        let kid = take(n_kid * h)?;
+        let tpool_w = take(h * tc)?;
+        let tpool_b = if tc > 0 { take(h)? } else { Vec::new() };
         let net = T2Nnue {
             h,
             l1,
             kid_unit,
+            tc,
+            tpool_w,
+            tpool_b,
             n_feat,
-            feat: take(n_feat * h)?,
-            scal_w: take(h * n_scal)?,
-            scal_b: take(h)?,
-            kid: take(n_kid * h)?,
-            k1w: take(l1 * h)?,
+            feat,
+            scal_w,
+            scal_b,
+            kid,
+            k1w: take(l1 * (h + tc))?,
             k1b: take(l1)?,
             k2w: take(l1 * l1)?,
             k2b: take(l1)?,
@@ -118,7 +140,12 @@ impl T2Nnue {
 
     /// Per child (`req.slots`) its value for the node's mover, and the
     /// node's own value.
-    pub fn expand(&self, req: &ExpandReq) -> (Vec<f32>, f32) {
+    pub fn needs_trunk(&self) -> bool {
+        self.tc > 0
+    }
+
+    /// `trunk`: the turn start's trunk image (required by trunk models).
+    pub fn expand(&self, req: &ExpandReq, trunk: Option<&[half::f16]>) -> (Vec<f32>, f32) {
         let mut act = Vec::with_capacity(crate::steps::MAX_ACTIVE);
         let mut sc = [0f32; N_SCALARS];
         crate::lview::node_features(req.node, &mut act, &mut sc);
@@ -128,7 +155,8 @@ impl T2Nnue {
             .iter()
             .map(|&(c, ch)| (c, net_slot(stage, ch)))
             .collect();
-        self.eval_features(&act, &sc, &kids)
+        let t: Option<Vec<f32>> = trunk.map(|t| t.iter().map(|x| x.to_f32()).collect());
+        self.eval_features(&act, &sc, &kids, t.as_deref())
     }
 
     /// [`Self::expand`] on a node's features, children as (cell, net slot).
@@ -137,12 +165,27 @@ impl T2Nnue {
         act: &[u16],
         sc: &[f32; N_SCALARS],
         kids: &[(u8, u8)],
+        trunk: Option<&[f32]>,
     ) -> (Vec<f32>, f32) {
         let h = self.h;
+        let tc = self.tc;
         let mut acc = self.scal_b.clone();
         for (o, a) in acc.iter_mut().enumerate() {
             *a += dot(&self.scal_w[o * N_SCALARS..(o + 1) * N_SCALARS], sc);
         }
+        let trunk = if tc > 0 {
+            let t = trunk.expect("a trunk model needs the trunk image");
+            assert_eq!(t.len(), tc * CELLS);
+            let pooled: Vec<f32> = (0..tc)
+                .map(|c| t[c * CELLS..(c + 1) * CELLS].iter().sum::<f32>() / CELLS as f32)
+                .collect();
+            for (o, a) in acc.iter_mut().enumerate() {
+                *a += self.tpool_b[o] + dot(&self.tpool_w[o * tc..(o + 1) * tc], &pooled);
+            }
+            Some(t)
+        } else {
+            None
+        };
         let mut units = [0usize; CELLS];
         for &f in act {
             let f = f as usize;
@@ -156,13 +199,13 @@ impl T2Nnue {
                 units[f % CELLS] = f / CELLS + 1;
             }
         }
-        let mut x = vec![0f32; h];
+        let mut x = vec![0f32; h + tc];
         let mut y1 = vec![0f32; self.l1];
         let mut y2 = vec![0f32; self.l1];
         for (xi, a) in x.iter_mut().zip(&acc) {
             *xi = a.clamp(0.0, 1.0);
         }
-        dense(&self.n1w, &self.n1b, &x, &mut y1, true);
+        dense(&self.n1w, &self.n1b, &x[..h], &mut y1, true);
         let value = sigmoid(self.n2b + dot(&self.n2w, &y1));
         let values = kids
             .iter()
@@ -176,6 +219,11 @@ impl T2Nnue {
                 let row = &self.kid[k * h..(k + 1) * h];
                 for ((xi, a), w) in x.iter_mut().zip(&acc).zip(row) {
                     *xi = (a + w).clamp(0.0, 1.0);
+                }
+                if let Some(t) = trunk {
+                    for c in 0..tc {
+                        x[h + c] = t[c * CELLS + cell as usize];
+                    }
                 }
                 dense(&self.k1w, &self.k1b, &x, &mut y1, true);
                 dense(&self.k2w, &self.k2b, &y1, &mut y2, true);
@@ -197,7 +245,20 @@ impl NnueSplit {
     fn expansions(&self, reqs: &[ExpandReq]) -> Vec<ExpandOut> {
         reqs.iter()
             .map(|r| {
-                let (values, value) = self.nnue.expand(r);
+                let fetched;
+                let t = match (&r.trunk, self.nnue.needs_trunk()) {
+                    (_, false) => None,
+                    (Some(t), true) => Some(&t[..]),
+                    (None, true) => {
+                        fetched = self.gpu.value1(r.root).ok().and_then(|v| v.trunk);
+                        fetched.as_deref()
+                    }
+                };
+                let (values, value) = if self.nnue.needs_trunk() && t.is_none() {
+                    (vec![0.5; r.slots.len()], 0.5)
+                } else {
+                    self.nnue.expand(r, t)
+                };
                 ExpandOut {
                     logits: values.iter().map(|v| v / self.tau).collect(),
                     values,

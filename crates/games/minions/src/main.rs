@@ -2456,7 +2456,8 @@ async fn main() -> anyhow::Result<()> {
                     sc[i] = x.as_f64().unwrap() as f32;
                 }
                 let kids: Vec<(u8, u8)> = c["kids"].as_array().unwrap().iter().map(|k| (k[0].as_u64().unwrap() as u8, k[1].as_u64().unwrap() as u8)).collect();
-                let (vs, v) = net.eval_features(&act, &sc, &kids);
+                let tr: Option<Vec<f32>> = c.get("trunk").and_then(|t| t.as_array()).map(|t| t.iter().map(|x| x.as_f64().unwrap() as f32).collect());
+                let (vs, v) = net.eval_features(&act, &sc, &kids, tr.as_deref());
                 for (a, b) in vs.iter().zip(c["values"].as_array().unwrap()) {
                     ek = ek.max((a - b.as_f64().unwrap() as f32).abs());
                 }
