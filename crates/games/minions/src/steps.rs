@@ -1350,6 +1350,110 @@ impl StepState {
         self
     }
 
+    /// [`Self::raw_step`] with the attack phase *assumed* to realize (the
+    /// user's cheap tier 2, 2026-10-31): at the end of the moves the
+    /// post-attack board is the projected one ([`Self::view`]: movers on
+    /// their destinations, fated enemies gone, rebates and unsummons paid),
+    /// unchecked, so the spawns can be chosen on it; the check comes later
+    /// ([`Self::turn_realizes_from`], at the turn's first tier-1 visit). A
+    /// necromancer kill or the opening turn (no spawn phase) is realized for
+    /// real. Exact for a legal declaration but for `ply` (the action count;
+    /// [`Self::fix_assumed_ply`]).
+    ///
+    /// `lite` (user 2026-10-31: keep the cheap checks): 1 = the declaration
+    /// must pass the kill-reach and Hall bounds ([`Self::lite_feasible`]),
+    /// 2 = also the budgeted positional search; failing is `Illegal`
+    /// (both are necessary conditions).
+    pub fn raw_step_assumed(&mut self, v: u8, lite: u8) -> RawStep {
+        self.apply_step(v);
+        loop {
+            match self.stage {
+                Stage::Fates if self.idx >= self.enemies.len() => {
+                    self.stage = Stage::Moves;
+                    self.idx = 0;
+                }
+                Stage::Moves if self.idx >= self.friends.len() => {
+                    if lite > 0 && !self.lite_feasible(lite >= 2) {
+                        if std::env::var("LITE_DEBUG").is_ok() {
+                            let atk = attackers(&self.base, &self.spec, &self.friends, 0, 0);
+                            eprintln!("lite reject: real {} kt {:?} atk {}", attack_part(&self.base, &self.spec).is_some(), kill_targets(&self.base, &self.spec, &atk).map(|t| t.len()), atk.len());
+                        }
+                        return RawStep::Illegal;
+                    }
+                    let necro = self.enemies.iter().any(|&e| {
+                        self.spec.targets[e as usize] == TARGET_KILL
+                            && self.base.piece_at(e).is_some_and(|(_, u)| u.stats().necromancer)
+                    });
+                    let post = if necro || self.base.turn == 0 {
+                        let Some(post) = attack_part(&self.base, &self.spec) else {
+                            return RawStep::Illegal;
+                        };
+                        if post.winner != 0 || post.phase != PHASE_SPAWN {
+                            return RawStep::Leaf;
+                        }
+                        post
+                    } else {
+                        let mut post = self.view().board;
+                        post.phase = PHASE_SPAWN;
+                        post.ply += 1;
+                        post
+                    };
+                    self.spawn_cells = bitboard::cells(post.spawn_bb(0)).collect();
+                    self.post = Some(Box::new(post));
+                    self.stage = Stage::Spawns;
+                    self.idx = 0;
+                }
+                Stage::Spawns if self.idx >= self.spawn_cells.len() => return RawStep::Leaf,
+                Stage::Terminal => return RawStep::Leaf,
+                _ => return RawStep::More,
+            }
+        }
+    }
+
+    /// Cheap necessary conditions for the decisions so far (no exact
+    /// search): every declared kill has enough reachable attack and the Hall
+    /// deficiency bound holds (unfated enemies count as removable);
+    /// `positional`: the budgeted positional search too.
+    pub fn lite_feasible(&self, positional: bool) -> bool {
+        let n_fated = if self.stage == Stage::Fates { self.idx } else { self.enemies.len() };
+        let open: Bb = self.enemies[n_fated..].iter().fold(0, |b, &x| b | bit(x));
+        let decided: Vec<u8> = match self.stage {
+            Stage::Fates => Vec::new(),
+            Stage::Moves => self.friends[..self.idx].to_vec(),
+            _ => self.friends.clone(),
+        };
+        if positional {
+            return relaxed_feasible(&self.base, &self.spec, &decided, open);
+        }
+        let atk = attackers(&self.base, &self.spec, &decided, 0, open);
+        let Some(targets) = kill_targets(&self.base, &self.spec, &atk) else {
+            return false;
+        };
+        if targets.is_empty() {
+            return true;
+        }
+        let a: Vec<assign::Attacker> = atk.iter().map(|&(c, _, _)| assign::Attacker { cell: c, attacks: 1 }).collect();
+        assign::hall_violation(&targets, &a).is_none()
+    }
+
+    /// Whether the turn that led to this state (its `done` spec, in the
+    /// parent's frame) realizes from `parent`, the turn start it was declared at.
+    pub fn turn_realizes_from(&self, parent: &StepState) -> bool {
+        attack_part(&parent.base, &self.done).is_some()
+    }
+
+    /// A turn completed by [`Self::raw_step_assumed`] counted its attack
+    /// phase as one action: set `ply` to the real realization's count.
+    pub fn fix_assumed_ply(&mut self, parent: &StepState) {
+        if parent.base.turn == 0 || self.is_terminal() {
+            return;
+        }
+        if let Some(real) = attack_part(&parent.base, &self.done) {
+            let assumed = parent.base.ply + 1;
+            self.base.ply = self.base.ply + real.ply - assumed;
+        }
+    }
+
     /// Whether the decisions so far (fates and moves) complete to a turn
     /// that realizes: the exact search (`exact_budget`); unknown counts as
     /// feasible.
@@ -1447,9 +1551,11 @@ impl StepState {
                         b.cells[d as usize] = code;
                         v.dec_friend |= bit(d);
                     }
-                    v.next = bit(self.friends[self.idx]);
+                    // (all moves decided: the declaration's projected board,
+                    // raw_step_assumed)
+                    v.next = self.friends.get(self.idx).map_or(0, |&f| bit(f));
                 } else {
-                    v.next = bit(self.enemies[self.idx]);
+                    v.next = self.enemies.get(self.idx).map_or(0, |&e| bit(e));
                 }
             }
             Stage::Spawns => {

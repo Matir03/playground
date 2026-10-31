@@ -1753,6 +1753,8 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
                     "c1" => c.c1 = x,
                     "fpu" => c.fpu = Some(x),
                     "tries" => c.max_tries = x as u32,
+                    "defer" => c.defer = x != 0.0,
+                    "lite" => c.lite = x as u8,
                     _ => anyhow::bail!("cheap option {k}?"),
                 }
             }

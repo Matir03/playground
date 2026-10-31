@@ -59,6 +59,14 @@ pub struct CheapCfg {
     /// The trunk head (n8head.bin beside the net): each tier-1 node's walk
     /// starts from an accumulator biased by its trunk image's projection.
     pub head: Option<Arc<crate::nnue8::TrunkHead>>,
+    /// The user's spec (2026-10-31): a walk declaration is not realized;
+    /// its post-attack board is assumed (StepState::raw_step_assumed) and
+    /// the exact check runs at the turn's first tier-1 visit (illegal: the
+    /// turn is dropped, its walk ancestors checked bottom-up). false: the
+    /// old realize-at-widening.
+    pub defer: bool,
+    /// Cheap checks kept in the walk (raw_step_assumed's `lite`).
+    pub lite: u8,
 }
 
 impl CheapCfg {
@@ -77,6 +85,8 @@ impl CheapCfg {
             pool_k: 0,
             fpu: None,
             head: None,
+            defer: true,
+            lite: 1,
         }
     }
 }
@@ -119,6 +129,8 @@ pub struct Walk {
     pub exhausted: bool,
     pub illegal: u32,
     pub exact: u32,
+    /// Cheap (lite) prefix checks.
+    pub lite: u32,
 }
 
 /// Thread scratch for NNUE calls.
@@ -179,6 +191,7 @@ impl Walk {
             exhausted: false,
             illegal: 0,
             exact: 0,
+            lite: 0,
         };
         let feats = feats_of(root);
         let mut acc = Acc::zeros(net.l1);
@@ -327,6 +340,32 @@ impl Walk {
         }
     }
 
+    /// A deferred check's outcome for the declaration at the end of `path`:
+    /// legal marks its ancestors valid; illegal checks them bottom-up
+    /// (exact) and kills each infeasible one, until a feasible / valid one.
+    pub fn resolve(&mut self, path: &[(u32, usize)], legal: bool) {
+        if legal {
+            for &(q, _) in path {
+                self.nodes[q as usize].valid = true;
+            }
+            return;
+        }
+        self.illegal += 1;
+        for j in (1..path.len()).rev() {
+            let (q, _) = path[j];
+            if self.nodes[q as usize].valid || self.nodes[q as usize].done {
+                break;
+            }
+            self.exact += 1;
+            if self.nodes[q as usize].state.prefix_feasible() {
+                self.nodes[q as usize].valid = true;
+                break;
+            }
+            let pp = path[..j].to_vec();
+            self.finish(&pp, q);
+        }
+    }
+
     /// The next legal complete turn (its next position and the NNUE's value
     /// of it for the walk root's mover), or None when the walk is exhausted
     /// or `cfg.max_tries` descents found nothing legal.
@@ -335,7 +374,7 @@ impl Walk {
         net: &Net8,
         cx: &mut Ctx,
         cfg: &CheapCfg,
-    ) -> Option<(StepState, f32)> {
+    ) -> Option<(StepState, f32, Vec<(u32, usize)>)> {
         // Nothing to declare (no fates, no moves: the turn starts at its
         // spawns, or is empty): one turn, its spawns by the NNUE.
         if self.nodes[0].opts.is_empty() {
@@ -374,13 +413,39 @@ impl Walk {
                     feats = nf;
                 }
             }
-            return Some((s.raw_finish(), v));
+            return Some((s.raw_finish(), v, Vec::new()));
         }
         for _ in 0..cfg.max_tries {
             let path = self.descend(net, cx, cfg)?;
             let &(p, i) = path.last().unwrap();
             let mut s = self.nodes[p as usize].state.clone();
-            let r = s.raw_step(self.nodes[p as usize].opts[i], true);
+            let o = self.nodes[p as usize].opts[i];
+            let r = if cfg.defer {
+                s.raw_step_assumed(o, cfg.lite)
+            } else {
+                s.raw_step(o, true)
+            };
+            if r == RawStep::Illegal && cfg.defer {
+                // a cheap check failed (or a real realization of a
+                // necromancer kill / opening turn): no exact checks here
+                self.illegal += 1;
+                self.close(&path, None);
+                // ancestors bottom-up by the same cheap test (a necessary
+                // condition for prefixes too): kill each failing subtree
+                for j in (1..path.len()).rev() {
+                    let (q, _) = path[j];
+                    if self.nodes[q as usize].valid || self.nodes[q as usize].done {
+                        break;
+                    }
+                    self.lite += 1;
+                    if cfg.lite == 0 || self.nodes[q as usize].state.lite_feasible(cfg.lite >= 2) {
+                        break;
+                    }
+                    let pp = path[..j].to_vec();
+                    self.finish(&pp, q);
+                }
+                continue;
+            }
             if r == RawStep::Illegal {
                 self.illegal += 1;
                 self.close(&path, None);
@@ -400,8 +465,10 @@ impl Walk {
                 }
                 continue;
             }
-            for &(q, _) in &path {
-                self.nodes[q as usize].valid = true;
+            if !cfg.defer {
+                for &(q, _) in &path {
+                    self.nodes[q as usize].valid = true;
+                }
             }
             // spawns: the NNUE's best child at each step
             let mut v = self.nodes[p as usize].vals[i];
@@ -436,7 +503,8 @@ impl Walk {
                 }
             }
             self.close(&path, Some(v));
-            return Some((s.raw_finish(), v));
+            let check = if cfg.defer { path } else { Vec::new() };
+            return Some((s.raw_finish(), v, check));
         }
         None
     }
@@ -456,7 +524,10 @@ struct T1Node {
     /// Its trunk image (from its GPU call; kept only with a trunk head).
     trunk: Option<crate::lattice::Trunk>,
     /// Pool mode: generated turns not yet adopted (turn, NNUE value).
-    pool: Vec<(StepState, f32)>,
+    pool: Vec<(StepState, f32, Vec<(u32, usize)>)>,
+    /// Its declaration's walk path in the parent's walk, while its exact
+    /// check is pending (deferred legality); empty once checked / none.
+    check: Vec<(u32, usize)>,
     terminal: Option<f32>,
 }
 
@@ -482,12 +553,14 @@ pub fn search(
         walk: None,
         trunk: None,
         pool: Vec::new(),
+        check: Vec::new(),
         terminal: None,
     }];
     let (mut t_walk, mut t_gpu) = (0f64, 0f64);
     let mut pw_c = cfg.pw_c;
     let mut pool_k = cfg.pool_k as f32;
     let mut pooled = 0u64;
+    let (mut t_check, mut t1_illegal) = (0f64, 0u64);
     let tg = std::time::Instant::now();
     // tier-1 values, and trunk images when there is a trunk head
     let gpu_vals =
@@ -604,7 +677,7 @@ pub fn search(
                     };
                     t_walk += tw.elapsed().as_secs_f64();
                     match got {
-                        Some((s, v)) => {
+                        Some((s, v, chk)) => {
                             widens += 1;
                             let term = s.is_terminal().then(|| s.terminal_value());
                             let c = nodes.len() as u32;
@@ -617,6 +690,7 @@ pub fn search(
                                 walk: None,
                                 trunk: None,
                                 pool: Vec::new(),
+                                check: if term.is_some() { Vec::new() } else { chk },
                                 terminal: term,
                                 state: s,
                             });
@@ -629,6 +703,25 @@ pub fn search(
                     }
                 }
                 if cfg.gpu_widen && !fresh.is_empty() {
+                    // (deferred legality: the GPU values only legal turns)
+                    for &c in &fresh {
+                        let chk = std::mem::take(&mut nodes[c as usize].check);
+                        if chk.is_empty() {
+                            continue;
+                        }
+                        let legal = nodes[c as usize]
+                            .state
+                            .turn_realizes_from(&nodes[x as usize].state);
+                        if let Some(w) = nodes[x as usize].walk.as_mut() {
+                            w.resolve(&chk, legal);
+                        }
+                        if !legal {
+                            t1_illegal += 1;
+                            nodes[x as usize].children.retain(|&k| k != c);
+                            nodes[c as usize].terminal = Some(0.0);
+                            nodes[c as usize].own = Some(0.0);
+                        }
+                    }
                     let live: Vec<u32> = fresh
                         .iter()
                         .copied()
@@ -700,6 +793,31 @@ pub fn search(
                 nodes[x as usize].n += 1;
             }
             let _ = widened;
+            if gpu && !nodes[x as usize].check.is_empty() {
+                // the deferred exact check, at the turn's first tier-1 visit
+                let par = path[path.len() - 2];
+                let chk = std::mem::take(&mut nodes[x as usize].check);
+                let tc = std::time::Instant::now();
+                let legal = nodes[x as usize]
+                    .state
+                    .turn_realizes_from(&nodes[par as usize].state);
+                if let Some(w) = nodes[par as usize].walk.as_mut() {
+                    w.resolve(&chk, legal);
+                }
+                t_check += tc.elapsed().as_secs_f64();
+                if !legal {
+                    // dropped; this descent does not count as a visit
+                    t1_illegal += 1;
+                    nodes[par as usize].children.retain(|&c| c != x);
+                    for &y in &path {
+                        nodes[y as usize].n -= 1;
+                    }
+                    if t1_illegal < 100_000 {
+                        tries -= 1;
+                    }
+                    continue;
+                }
+            }
             if gpu {
                 if !pending.insert(x) {
                     // collision with a row already in this batch: undo
@@ -751,19 +869,19 @@ pub fn search(
         }
         done += rows.len() as u32;
     }
+    // the most visited (then best) root turn; one never visited is still
+    // unchecked: checked now, dropped if illegal
+    let mut order = nodes[0].children.clone();
+    order.sort_by(|&a, &c| {
+        let (na, nc) = (&nodes[a as usize], &nodes[c as usize]);
+        nc.n.cmp(&na.n).then((1.0 - nc.q).total_cmp(&(1.0 - na.q)))
+    });
+    let b = order.into_iter().find(|&c| {
+        nodes[c as usize].check.is_empty()
+            || nodes[c as usize].state.turn_realizes_from(&nodes[0].state)
+    });
+    let b = b.ok_or_else(|| anyhow::anyhow!("cheap search: no legal turn found"))?;
     let root = &nodes[0];
-    anyhow::ensure!(
-        !root.children.is_empty(),
-        "cheap search: no legal turn found"
-    );
-    let &b = root
-        .children
-        .iter()
-        .max_by(|&&a, &&c| {
-            let (na, nc) = (&nodes[a as usize], &nodes[c as usize]);
-            na.n.cmp(&nc.n).then((1.0 - na.q).total_cmp(&(1.0 - nc.q)))
-        })
-        .unwrap();
     let w = root.walk.as_ref();
     let log = serde_json::json!({
         "visits": root.n,
@@ -773,6 +891,8 @@ pub fn search(
         "gpu_calls": gpu_calls,
         "gpu_batches": gpu_batches,
         "widens": widens,
+        "t1_illegal": t1_illegal,
+        "t_check": t_check,
         "t_walk": t_walk,
         "t_gpu": t_gpu,
         "pw_c": pw_c,
@@ -786,5 +906,9 @@ pub fn search(
         "picked_nnue": nodes[b as usize].v_in,
         "played": crate::lattice_ui::turn_label(start, &nodes[b as usize].state),
     });
-    Ok((nodes[b as usize].state.clone(), log))
+    let mut next = nodes[b as usize].state.clone();
+    if cfg.defer {
+        next.fix_assumed_ply(start);
+    }
+    Ok((next, log))
 }
