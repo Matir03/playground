@@ -57,6 +57,8 @@ struct Node {
     opts: Option<Vec<u8>>,
     /// With a guide: each option's child valued (root mover's side).
     vals: Vec<f32>,
+    /// With a prior guide: each option's prior logit (PUCT's P).
+    pri: Vec<f32>,
     /// Guided PUCT: descents through this node, and the best complete turn
     /// value found below it (max backup; -1 none yet).
     n: u32,
@@ -72,6 +74,7 @@ impl Node {
         Node {
             opts: None,
             vals: Vec::new(),
+            pri: Vec::new(),
             n: 0,
             best: -1.0,
             kids: Vec::new(),
@@ -135,6 +138,9 @@ pub struct Guide<'a> {
     /// options, q the best turn found below it (its guide value until a
     /// descent has gone through it), n its descents.
     pub c: f32,
+    /// PUCT priors as logits over the node's options (RW_GUIDE_PRIOR: the
+    /// tier-2 net's own prior), instead of softmax(v / tau).
+    pub prior: Option<&'a dyn Fn(&StepState, &[u8]) -> Vec<f32>>,
 }
 
 /// [`run_position`], handing each complete turn's final step state to
@@ -169,6 +175,9 @@ pub fn run_position_with(
                 if let Some(g) = guide {
                     if !o.is_empty() {
                         trie[x as usize].vals = (g.value)(&s, &o);
+                        if let Some(p) = g.prior {
+                            trie[x as usize].pri = p(&s, &o);
+                        }
                     }
                 }
                 trie[x as usize].opts = Some(o);
@@ -189,9 +198,14 @@ pub fn run_position_with(
                 None => live[rng.gen_range(0..live.len())],
                 Some(g) if g.c > 0.0 => {
                     let v = &nd.vals;
-                    let m = v.iter().copied().fold(f32::MIN, f32::max);
-                    let tau = g.tau.max(1e-3);
-                    let z: f32 = v.iter().map(|&a| ((a - m) / tau).exp()).sum();
+                    // P: the prior's softmax, or softmax(v / tau)
+                    let (pl, tau): (&[f32], f32) = if nd.pri.len() == v.len() {
+                        (&nd.pri, 1.0)
+                    } else {
+                        (v, g.tau.max(1e-3))
+                    };
+                    let m = pl.iter().copied().fold(f32::MIN, f32::max);
+                    let z: f32 = pl.iter().map(|&a| ((a - m) / tau).exp()).sum();
                     let sq = (nd.n as f32 + 1.0).sqrt();
                     let score = |a: usize| {
                         let (n, q) = match nd.kids[a] {
@@ -199,7 +213,7 @@ pub fn run_position_with(
                             c if trie[c as usize].n == 0 => (0, v[a]),
                             c => (trie[c as usize].n, trie[c as usize].best.max(0.0)),
                         };
-                        q + g.c * ((v[a] - m) / tau).exp() / z * sq / (1.0 + n as f32)
+                        q + g.c * ((pl[a] - m) / tau).exp() / z * sq / (1.0 + n as f32)
                     };
                     *live
                         .iter()
@@ -358,6 +372,7 @@ pub fn value_turns(
     nnue8: Option<&crate::nnue8::Net8>,
     trunk_dump: Option<&Mutex<std::io::BufWriter<std::fs::File>>>,
     nnue8_head: Option<&crate::nnue8::TrunkHead>,
+    prior_dump: Option<&Mutex<std::io::BufWriter<std::fs::File>>>,
 ) -> Vec<(usize, f32, Vec<f32>)> {
     let cfg = RwCfg {
         mode: Mode::Walk,
@@ -413,8 +428,42 @@ pub fn value_turns(
                 // side) or its terminal value.
                 let raw = std::env::var("RW_GUIDE_RAW").is_ok();
                 let flip = std::env::var("RW_GUIDE_FLIP").is_ok();
+                // RW_GUIDE_PRIOR: the tier-2 net's prior logits over the next
+                // variable's options (the lattice kids (cell, choice)) as PUCT's P
+                let teacher_prior = |st: &StepState, opts: &[u8]| -> Vec<f32> {
+                    let cell = match st.stage {
+                        Stage::Fates => st.enemies.get(st.idx).copied(),
+                        Stage::Moves => st.friends.get(st.idx).copied(),
+                        Stage::Spawns => st.spawn_cells.get(st.idx).copied(),
+                        _ => None,
+                    };
+                    let Some(cell) = cell else {
+                        return vec![0.0; opts.len()];
+                    };
+                    let slots: Vec<(u8, u8)> = opts.iter().map(|&o| (cell, o)).collect();
+                    let req = crate::lattice::ExpandReq { root: &root, node: st, slots: &slots, trunk: trunk.clone() };
+                    calls.fetch_add(1, Relaxed);
+                    match eval.expand(&[req]) {
+                        Ok(mut e) => e.pop().map(|x| x.logits).unwrap_or_else(|| vec![0.0; opts.len()]),
+                        Err(e) => {
+                            eprintln!("rw-value prior: {e}");
+                            vec![0.0; opts.len()]
+                        }
+                    }
+                };
+                let use_prior = std::env::var("RW_GUIDE_PRIOR").is_ok();
+                // the node's prior logits computed by `value` (teacher, for the
+                // dump or RW_GUIDE_PRIOR) or `value8` (an NNUE's energy
+                // stacks), handed to `prior` for the same node right after
+                let stash: std::cell::RefCell<Option<Vec<f32>>> = std::cell::RefCell::new(None);
                 let value = |st: &StepState, opts: &[u8]| -> Vec<f32> {
                     let mut out = vec![0f32; opts.len()];
+                    // the teacher's prior over these options (dumped; reused as
+                    // PUCT's P under RW_GUIDE_PRIOR)
+                    let logits = if prior_dump.is_some() || use_prior { Some(teacher_prior(st, opts)) } else { None };
+                    if use_prior {
+                        *stash.borrow_mut() = logits.clone();
+                    }
                     let mut inner: Vec<(usize, StepState)> = Vec::new();
                     let mut done: Vec<(usize, StepState)> = Vec::new();
                     // --dump: (bucket, child state's features) per option;
@@ -498,7 +547,14 @@ pub fn value_turns(
                             buf.extend_from_slice(&v.to_le_bytes());
                         }
                         use std::io::Write;
-                        let _ = d.lock().unwrap().write_all(&buf);
+                        let mut g = d.lock().unwrap();
+                        let _ = g.write_all(&buf);
+                        // the prior logits, row for row (in the rows' lock: same order)
+                        if let (Some(pd), Some(l)) = (prior_dump, logits.as_ref()) {
+                            let pb: Vec<u8> = l.iter().flat_map(|x| x.to_le_bytes()).collect();
+                            let _ = pd.lock().unwrap().write_all(&pb);
+                        }
+                        drop(g);
                         expansion.set(expansion.get() + 1);
                     }
                     out
@@ -529,6 +585,8 @@ pub fn value_turns(
                         pa.add_i16(b);
                     }
                     let last_move = st.stage == Stage::Moves && st.idx + 1 == st.friends.len();
+                    let energy = net.stacks.len() >= 8;
+                    let mut en: Vec<f32> = Vec::new();
                     let out = opts
                         .iter()
                         .map(|&o| {
@@ -544,17 +602,28 @@ pub fn value_turns(
                             let cf = crate::nnue8::feats_of(&c);
                             crate::nnue8::diff(&pf, &cf, add, sub);
                             net.update(isa, pa, add, sub, ca);
+                            if energy {
+                                en.push(net.eval(isa, ca, 4 + b, sc));
+                            }
                             1.0 / (1.0 + (-net.eval(isa, ca, b, sc)).exp())
                         })
                         .collect();
+                    if energy {
+                        *stash.borrow_mut() = Some(en);
+                    }
                     calls.fetch_add(opts.len() as u64, Relaxed);
                     n8_secs.set(n8_secs.get() + te.elapsed().as_secs_f64());
                     out
                 };
+                let prior = |st: &StepState, opts: &[u8]| -> Vec<f32> {
+                    stash.borrow_mut().take().unwrap_or_else(|| teacher_prior(st, opts))
+                };
+                let n8_energy = nnue8.is_some_and(|n| n.stacks.len() >= 8);
                 let g = guide_tau.map(|tau| Guide {
                     value: if nnue8.is_some() { &value8 } else { &value },
                     tau,
                     c: guide_c,
+                    prior: if (use_prior && nnue8.is_none()) || n8_energy { Some(&prior) } else { None },
                 });
                 let t0 = Instant::now();
                 let st = run_position_with(

@@ -2718,6 +2718,11 @@ async fn main() -> anyhow::Result<()> {
                 Some(p) => Some(minions_engine::nnue8::Net8::load(std::path::Path::new(&p))?),
                 None => None,
             };
+            // the teacher's prior logit per row (energy targets), row for row
+            let prior_dump = match &dump {
+                Some(p) => Some(std::sync::Mutex::new(std::io::BufWriter::new(std::fs::File::create(format!("{p}.prior"))?))),
+                None => None,
+            };
             let trunk_dump = match &dump {
                 Some(p) => Some(std::sync::Mutex::new(std::io::BufWriter::new(std::fs::File::create(format!("{p}.trunk"))?))),
                 None => None,
@@ -2729,7 +2734,7 @@ async fn main() -> anyhow::Result<()> {
             let pos = minions_engine::latgen::load_pool(std::path::Path::new(&positions))?;
             let eval = minions_engine::lattice_ort::OrtLatticeEval::load(std::path::Path::new(&net), &ep, ep != "cpu", 1)?;
             let idx: Vec<usize> = (first..(first + count).min(pos.len())).collect();
-            for (i, rv, vals) in minions_engine::randwiden::value_turns(&pos, &idx, k, secs, threads, seed, &eval, guide_tau, guide_c, dump.as_ref(), nnue8.as_ref(), trunk_dump.as_ref(), nnue8_head.as_ref()) {
+            for (i, rv, vals) in minions_engine::randwiden::value_turns(&pos, &idx, k, secs, threads, seed, &eval, guide_tau, guide_c, dump.as_ref(), nnue8.as_ref(), trunk_dump.as_ref(), nnue8_head.as_ref(), prior_dump.as_ref()) {
                 println!("{}", serde_json::json!({"pos": i, "root": rv, "values": vals}));
             }
         }

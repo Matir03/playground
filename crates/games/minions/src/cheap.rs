@@ -110,6 +110,8 @@ struct WNode {
     opts: Vec<u8>,
     /// Each option's child value (the walk root's mover).
     vals: Vec<f32>,
+    /// The options' energies (prior logits) when the net has energy stacks.
+    pri: Vec<f32>,
     kids: Vec<u32>,
     n: u32,
     best: f32,
@@ -172,6 +174,20 @@ fn child_values(
     acc: &Acc,
     opts: &[u8],
 ) -> Vec<f32> {
+    child_values_e(net, cx, st, feats, acc, opts, None)
+}
+
+/// [`child_values`], and each child's energy (the net's energy stacks,
+/// 4 + bucket: a prior logit) into `energy` when given.
+fn child_values_e(
+    net: &Net8,
+    cx: &mut Ctx,
+    st: &StepState,
+    feats: &[u16],
+    acc: &Acc,
+    opts: &[u8],
+    mut energy: Option<&mut Vec<f32>>,
+) -> Vec<f32> {
     opts.iter()
         .map(|&o| {
             let t0 = crate::clock::Tick::now();
@@ -185,6 +201,9 @@ fn child_values(
             net.update(cx.isa, acc, &cx.add, &cx.sub, &mut cx.tmp);
             cx.evals += 1;
             let v = sigmoid(net.eval(cx.isa, &cx.tmp, b, &mut cx.sc));
+            if let Some(e) = energy.as_deref_mut() {
+                e.push(net.eval(cx.isa, &cx.tmp, 4 + b, &mut cx.sc));
+            }
             cx.ns[0] += t0.ns() - t1.ns();
             cx.ns[1] += t1.ns() - t2.ns();
             cx.ns[2] += t2.ns();
@@ -226,7 +245,17 @@ impl Walk {
         } else {
             Vec::new()
         };
-        let vals = child_values(net, cx, &state, &feats, &acc, &opts);
+        let mut pri = Vec::new();
+        let energy = net.stacks.len() >= 8;
+        let vals = child_values_e(
+            net,
+            cx,
+            &state,
+            &feats,
+            &acc,
+            &opts,
+            energy.then_some(&mut pri),
+        );
         let last_move = state.stage == Stage::Moves && state.idx + 1 == state.friends.len();
         let done = opts.is_empty();
         self.nodes.push(WNode {
@@ -236,6 +265,7 @@ impl Walk {
             acc,
             opts,
             vals,
+            pri,
             n: 0,
             best: -1.0,
             n_done: 0,
@@ -283,8 +313,14 @@ impl Walk {
                 return None;
             }
             let v = &nd.vals;
-            let m = v.iter().copied().fold(f32::MIN, f32::max);
-            let z: f32 = v.iter().map(|&a| ((a - m) / cfg.tau2).exp()).sum();
+            // P: softmax of the energies, or of the values / tau2
+            let (pl, t2): (&[f32], f32) = if nd.pri.len() == v.len() {
+                (&nd.pri, 1.0)
+            } else {
+                (v, cfg.tau2)
+            };
+            let m = pl.iter().copied().fold(f32::MIN, f32::max);
+            let z: f32 = pl.iter().map(|&a| ((a - m) / t2).exp()).sum();
             let sq = (nd.n as f32 + 1.0).sqrt();
             let score = |a: usize| {
                 let (n, q) = match nd.kids[a] {
@@ -295,7 +331,7 @@ impl Walk {
                         self.nodes[c as usize].best.max(0.0),
                     ),
                 };
-                q + cfg.c2 * ((v[a] - m) / cfg.tau2).exp() / z * sq / (1.0 + n as f32)
+                q + cfg.c2 * ((pl[a] - m) / t2).exp() / z * sq / (1.0 + n as f32)
             };
             let i = *live
                 .iter()

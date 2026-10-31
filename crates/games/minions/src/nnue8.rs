@@ -522,7 +522,8 @@ impl Net8 {
         let u = |i: usize| u32::from_le_bytes(b[4 + 4 * i..8 + 4 * i].try_into().unwrap()) as usize;
         let (l1, n_feat, stacks) = (u(0), u(1), u(2));
         anyhow::ensure!(
-            l1 % 64 == 0 && stacks == STACKS,
+            // STACKS value stacks, then optionally as many energy stacks (prior logits)
+            l1 % 64 == 0 && (stacks == STACKS || stacks == 2 * STACKS),
             "{}: l1 {l1} stacks {stacks}",
             path.display()
         );

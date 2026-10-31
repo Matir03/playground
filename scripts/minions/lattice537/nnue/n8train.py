@@ -40,6 +40,8 @@ ap.add_argument("--split-mod", type=int, default=33)
 ap.add_argument("--rank", type=float, default=0.0)
 ap.add_argument("--rank-t", type=float, default=0.25, help="listwise temperature in logit units")
 ap.add_argument("--ids-only", action="store_true", help="only rows with position ids (the control for --trunk)")
+ap.add_argument("--energy", type=float, default=0.0,
+                help="energy stacks 4..7 (2026-10-31): listwise KL to the teacher's tier-2 prior (<rows>.prior) per expansion")
 args = ap.parse_args()
 torch.set_num_threads(args.threads)
 torch.manual_seed(1)
@@ -85,8 +87,21 @@ class Rows:
 
 
 parts = [np.memmap(p, dtype=ROW, mode="r") for p in args.rows]
-if args.trunk or args.ids_only or args.split_pos or args.rank:
-    parts = [x[np.asarray(x["sc"][:, 13]) == 1] for x in parts]
+pris = None
+if args.energy:
+    # rows with a prior logit only (the sidecar may be shorter than the rows after a kill)
+    pris = []
+    for k, p in enumerate(args.rows):
+        pp = np.memmap(p + ".prior", dtype="<f4", mode="r") if os.path.exists(p + ".prior") else np.zeros(0, "<f4")
+        n = min(len(pp), len(parts[k]))
+        parts[k] = parts[k][:n]
+        pris.append(np.asarray(pp[:n]))
+if args.trunk or args.ids_only or args.split_pos or args.rank or args.energy:
+    masks = [np.asarray(x["sc"][:, 13]) == 1 for x in parts]
+    parts = [x[m] for x, m in zip(parts, masks)]
+    if pris is not None:
+        pris = [x[m] for x, m in zip(pris, masks)]
+pri = np.concatenate(pris) if pris is not None else None
 fid = np.concatenate([np.full(len(x), k, np.int64) for k, x in enumerate(parts)])
 rows = Rows(parts)
 pos_id = rows.col("sc", 15).astype(np.int64)
@@ -115,6 +130,8 @@ if args.trunk:
     ok = (tidx < len(keys)) & (keys[np.minimum(tidx, len(keys) - 1)] == rk)
     print(f"trunks for {len(keys)} positions; rows with a trunk {ok.mean():.4f}", flush=True)
     rows, fid, pos_id, exp_id, tidx = rows.select(ok), fid[ok], pos_id[ok], exp_id[ok], tidx[ok]
+    if pri is not None:
+        pri = pri[ok]
 rb, rv = rows.col("b"), rows.col("v")
 print(f"{len(rows)} rows; buckets {np.bincount(rb, minlength=4).tolist()}; value mean {rv.mean():.3f}, "
       f"zeros (illegal) {(rv == 0).mean():.3f}", flush=True)
@@ -130,9 +147,12 @@ tr = np.setdiff1d(np.arange(len(rows)), ho)
 nho = len(ho)
 # sibling groups (--rank): one expansion's children; a complete turn's group is its root (all its complete turns)
 gkey = (fid * (1 << 24) + pos_id) * (1 << 25) + np.where(rb == 3, (1 << 25) - 1, exp_id)
-if args.rank:
-    o = tr[np.argsort(gkey[tr], kind="stable")]
-    cut = np.nonzero(np.diff(gkey[o]))[0] + 1
+# one expansion's rows (the energy's softmax group; complete turns included)
+ekey = (fid * (1 << 24) + pos_id) * (1 << 25) + exp_id
+bkey = ekey if args.energy else gkey
+if args.rank or args.energy:
+    o = tr[np.argsort(bkey[tr], kind="stable")]
+    cut = np.nonzero(np.diff(bkey[o]))[0] + 1
     groups = np.split(o, cut)
     groups = [g for g in groups if len(g) >= 2]
     print(f"{len(groups)} training groups of >= 2 rows (mean {np.mean([len(g) for g in groups]):.1f})", flush=True)
@@ -147,7 +167,8 @@ def batch(idx):
     f = np.concatenate([act, scalar_features(r["sc"])], 1)
     t = lambda a: torch.from_numpy(a).to(dev, non_blocking=True)
     tr_ = trunks[torch.from_numpy(tidx[idx])].to(dev, non_blocking=True) if args.trunk else None
-    return t(f), t(r["b"].astype(np.int64)), t(r["v"].astype(np.float32)), tr_, gkey[idx]
+    pr = t(pri[idx].astype(np.float32)) if pri is not None else None
+    return t(f), t(r["b"].astype(np.int64)), t(r["v"].astype(np.float32)), tr_, gkey[idx], pr, ekey[idx]
 
 
 H = args.l1
@@ -162,9 +183,10 @@ class Net(nn.Module):
         nn.init.normal_(s.ft.weight, 0, 0.02)
         with torch.no_grad():
             s.ft.weight[N_FEAT] = 0
-        s.fc0 = nn.ModuleList([nn.Linear(H // 2, 16) for _ in range(4)])
-        s.fc1 = nn.ModuleList([nn.Linear(30, 32) for _ in range(4)])
-        s.fc2 = nn.ModuleList([nn.Linear(32, 1) for _ in range(4)])
+        ns = 8 if args.energy else 4
+        s.fc0 = nn.ModuleList([nn.Linear(H // 2, 16) for _ in range(ns)])
+        s.fc1 = nn.ModuleList([nn.Linear(30, 32) for _ in range(ns)])
+        s.fc2 = nn.ModuleList([nn.Linear(32, 1) for _ in range(ns)])
         if args.trunk:
             s.h1 = nn.Conv1d(TR_C, 32, 1)
             s.h2 = nn.Linear(32 * TR_CELLS, H)
@@ -174,29 +196,34 @@ class Net(nn.Module):
     def head(s, tr):
         return s.h2(F.relu(s.h1(tr)).flatten(1))
 
-    def forward(s, x, b, tr=None):
+    def forward(s, x, b, tr=None, energy=False):
+        """Value logits (stacks 0..3 by bucket); with energy=True also the energies (stacks 4..7)."""
         a = s.ft(x) + s.ft_b
         if tr is not None:
             a = a + s.head(tr)
         t = a[:, : H // 2].clamp(0, 1) * a[:, H // 2 :].clamp(0, 1)
-        out = torch.zeros(len(x), device=x.device)
-        for k in range(4):
-            m = b == k
-            if not m.any():
-                continue
-            y0 = s.fc0[k](t[m])
-            c = y0[:, :15].clamp(0, 1)
-            h = torch.cat([c * c * (127 / 128), c], 1)
-            y1 = s.fc1[k](h).clamp(0, 1)
-            out[m] = s.fc2[k](y1).squeeze(1) + y0[:, 15]
-        return out
+        outs = []
+        for base in (0, 4) if energy else (0,):
+            out = torch.zeros(len(x), device=x.device)
+            for k in range(4):
+                m = b == k
+                if not m.any():
+                    continue
+                j = base + k
+                y0 = s.fc0[j](t[m])
+                c = y0[:, :15].clamp(0, 1)
+                h = torch.cat([c * c * (127 / 128), c], 1)
+                y1 = s.fc1[j](h).clamp(0, 1)
+                out[m] = s.fc2[j](y1).squeeze(1) + y0[:, 15]
+            outs.append(out)
+        return (outs[0], outs[1]) if energy else outs[0]
 
     def clip(s):
         with torch.no_grad():
             # int16 at 255 = 1.0: <= 109 active rows of |w| <= 1 plus the bias stay inside +-32767
             s.ft.weight.clamp_(-1, 1)
             s.ft_b.clamp_(-1, 1)
-            for k in range(4):
+            for k in range(len(s.fc0)):
                 for l in (s.fc0[k], s.fc1[k], s.fc2[k]):
                     l.weight.clamp_(-WMAX, WMAX)
 
@@ -209,11 +236,17 @@ sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=ste
 
 def evaluate():
     net.eval()
-    os_, ys, bs = [], [], []
+    os_, ys, bs, es, ps = [], [], [], [], []
     with torch.no_grad():
         for i in range(0, nho, 65536):
-            x, b, y, trk, _ = batch(ho[i : i + 65536])
-            os_.append(net(x, b, trk))
+            x, b, y, trk, _, pr, _ = batch(ho[i : i + 65536])
+            if args.energy:
+                o_, e_ = net(x, b, trk, energy=True)
+                es.append(e_.cpu())
+                ps.append(pr.cpu())
+            else:
+                o_ = net(x, b, trk)
+            os_.append(o_)
             ys.append(y)
             bs.append(b)
     net.train()
@@ -234,10 +267,29 @@ def evaluate():
     reg = (np.maximum.reduceat(y2, st_) - y2[st_])[size >= 2]
     t3 = t2_[st_][size >= 2]
     rk = f" | sibling top-1 regret {reg.mean():.4f} (complete turns {reg[t3].mean() if t3.any() else float('nan'):.4f}; {len(reg)} groups)"
+    en = ""
+    if args.energy:
+        # energy vs the teacher's prior per holdout expansion: top-1 agreement, KL
+        e_, p_ = torch.cat(es).numpy(), torch.cat(ps).numpy()
+        ek = ekey[np.sort(ho)][: len(e_)]
+        srt = np.argsort(ek, kind="stable")
+        ek, e_, p_ = ek[srt], e_[srt], p_[srt]
+        st_ = np.concatenate([[0], np.nonzero(np.diff(ek))[0] + 1, [len(ek)]])
+        agree, kl, ng = 0, 0.0, 0
+        for a0, a1 in zip(st_[:-1], st_[1:]):
+            if a1 - a0 < 2:
+                continue
+            pe, pp = e_[a0:a1], p_[a0:a1]
+            qp = np.exp(pp - pp.max()); qp /= qp.sum()
+            le = pe - pe.max(); le = le - np.log(np.exp(le).sum())
+            kl += float((qp * (np.log(np.maximum(qp, 1e-12)) - le)).sum())
+            agree += int(pe.argmax() == pp.argmax())
+            ng += 1
+        en = f" | energy top-1 agree {agree / max(ng, 1):.3f}, KL {kl / max(ng, 1):.3f} ({ng} groups)"
     by = " ".join(f"b{k} mae {(p[bb == k] - y[bb == k]).abs().mean().item():.3f}" for k in range(4) if (bb == k).any())
     ill = y == 0
     il = f" | illegal rows: mean p {p[ill].mean().item():.3f}" if ill.any() else ""
-    return f"holdout bce excess {bce - ent:.4f}, corr {corr:.4f}, mae {(p - y).abs().mean().item():.4f} | {by}{il}{rk}"
+    return f"holdout bce excess {bce - ent:.4f}, corr {corr:.4f}, mae {(p - y).abs().mean().item():.4f} | {by}{il}{rk}{en}"
 
 
 t0 = time.time()
@@ -259,10 +311,24 @@ def rank_loss(o, y, g):
     return -(q * lp).sum() / ng + (q * (q.clamp_min(1e-12)).log()).sum() / ng
 
 
+def kl_loss(o, tgt, g):
+    """Per group: KL(softmax(tgt) || softmax(o)), mean over groups."""
+    g = torch.from_numpy(np.unique(g, return_inverse=True)[1]).to(dev)
+    ng = int(g.max()) + 1
+
+    def lse(v):
+        m = torch.full((ng,), -1e9, device=dev).scatter_reduce(0, g, v, "amax")
+        return m + torch.zeros(ng, device=dev).index_add(0, g, (v - m[g]).exp()).log()
+
+    q = (tgt - lse(tgt)[g]).exp()
+    lp = o - lse(o)[g]
+    return (q * ((q.clamp_min(1e-12)).log() - lp)).sum() / ng
+
+
 gp = 0
-gperm = rng.permutation(len(groups)) if args.rank else None
+gperm = rng.permutation(len(groups)) if (args.rank or args.energy) else None
 for step in range(steps):
-    if args.rank:
+    if args.rank or args.energy:
         # whole groups up to the batch size
         idx, n = [], 0
         while n < args.batch:
@@ -278,9 +344,14 @@ for step in range(steps):
             ptr, p = rng.permutation(tr), 0
         idx = ptr[p : p + args.batch]
         p += args.batch
-    x, b, y, trk, gk = batch(idx)
-    o = net(x, b, trk)
+    x, b, y, trk, gk, pr, ek = batch(idx)
+    if args.energy:
+        o, e = net(x, b, trk, energy=True)
+    else:
+        o = net(x, b, trk)
     loss = F.binary_cross_entropy_with_logits(o, y)
+    if args.energy:
+        loss = loss + args.energy * kl_loss(e, pr, ek)
     if args.rank:
         loss = loss + args.rank * rank_loss(o, y, gk)
     opt.zero_grad()
@@ -310,10 +381,10 @@ def blocked(w, n_in):
 
 
 with open(os.path.join(args.out, "n8.bin"), "wb") as fh:
-    fh.write(b"N8NN" + struct.pack("<3I", H, N_FEAT, 4))
+    fh.write(b"N8NN" + struct.pack("<3I", H, N_FEAT, len(net.fc0)))
     fh.write(q16(sd["ft.weight"][:N_FEAT]).tobytes())
     fh.write(q16(sd["ft_b"]).tobytes())
-    for k in range(4):
+    for k in range(len(net.fc0)):
         fh.write(blocked(sd[f"fc0.{k}.weight"], H // 2).tobytes())
         fh.write(qb(sd[f"fc0.{k}.bias"]).tobytes())
         fh.write(blocked(sd[f"fc1.{k}.weight"], 32).tobytes())
@@ -323,14 +394,22 @@ with open(os.path.join(args.out, "n8.bin"), "wb") as fh:
 # parity cases: float model outputs on holdout rows (the Rust integer net should be close, not equal)
 with open(os.path.join(args.out, "parity.jsonl"), "w") as fh, torch.no_grad():
     net.eval()
-    x, b, y, trk, _ = batch(ho[:300])
-    o = net(x, b, trk).cpu()
+    x, b, y, trk, _, _, _ = batch(ho[:300])
+    if args.energy:
+        o, e = net(x, b, trk, energy=True)
+        o, e = o.cpu(), e.cpu()
+    else:
+        o, e = net(x, b, trk).cpu(), None
     for k in range(len(o)):
         f = [int(v) for v in x[k].tolist() if v != N_FEAT]
         c = {"feats": f, "bucket": int(b[k]), "logit": float(o[k]), "target": float(y[k])}
         if trk is not None and k < 50:
             c["trunk"] = [round(float(v), 4) for v in trk[k].flatten().tolist()]
         fh.write(json.dumps(c) + "\n")
+        if e is not None and k < 100:
+            # the energy stack (4 + bucket); compared like a value (sigmoid), which is fine for parity
+            c = dict(c, bucket=int(b[k]) + 4, logit=float(e[k]))
+            fh.write(json.dumps(c) + "\n")
 if args.trunk:
     # n8head.bin: magic N8TH, u32 c_in, cells, c_mid, l1; f32 h1_w [c_mid][c_in], h1_b [c_mid], h2_w [l1][c_mid * cells]
     # (flattened channel-major: c * cells + cell), h2_b [l1]; its output is added (x 255, rounded) to the accumulator
