@@ -26,7 +26,8 @@ ap.add_argument("--epochs", type=float, default=8)
 ap.add_argument("--batch", type=int, default=4096)
 ap.add_argument("--lr", type=float, default=1e-3)
 ap.add_argument("--threads", type=int, default=8)
-ap.add_argument("--holdout", type=float, default=0.05)
+ap.add_argument("--holdout", type=float, default=0.03, help="the last share of each rows file (mostly unseen positions)")
+ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
 args = ap.parse_args()
 torch.set_num_threads(args.threads)
 torch.manual_seed(1)
@@ -48,19 +49,27 @@ def scalar_features(sc):
     return BASE + np.concatenate([m, r, t], 1)
 
 
-rows = np.concatenate([np.fromfile(p, dtype=ROW) for p in args.rows])
+parts = [np.fromfile(p, dtype=ROW) for p in args.rows]
+rows = np.concatenate(parts)
 print(f"{len(rows)} rows; buckets {np.bincount(rows['b'], minlength=4).tolist()}; value mean {rows['v'].mean():.3f}, "
       f"zeros (illegal) {(rows['v'] == 0).mean():.3f}", flush=True)
-act = rows["act"].astype(np.int64)
-valid = np.arange(MAX_ACTIVE)[None, :] < rows["n"][:, None]
-act = np.where(valid, act, N_FEAT)  # padding index
-feats = np.concatenate([act, scalar_features(rows["sc"])], 1)
-X = torch.from_numpy(feats)
-B = torch.from_numpy(rows["b"].astype(np.int64))
-Y = torch.from_numpy(rows["v"].astype(np.float32))
-perm = torch.randperm(len(rows))
-nho = int(len(rows) * args.holdout)
-ho, tr = perm[:nho], perm[nho:]
+dev = args.device
+off = np.cumsum([0] + [len(x) for x in parts])
+ho = np.concatenate([np.arange(off[k + 1] - int(len(parts[k]) * args.holdout), off[k + 1]) for k in range(len(parts))])
+tr = np.setdiff1d(np.arange(len(rows)), ho)
+nho = len(ho)
+
+
+def batch(idx):
+    """Rows idx -> (features [n, 109] long, bucket, value) on the device, built per batch (all at once would be ~17 GB)."""
+    r = rows[np.sort(idx)]
+    act = r["act"].astype(np.int64)
+    act = np.where(np.arange(MAX_ACTIVE)[None, :] < r["n"][:, None], act, N_FEAT)
+    f = np.concatenate([act, scalar_features(r["sc"])], 1)
+    t = lambda a: torch.from_numpy(a).to(dev, non_blocking=True)
+    return t(f), t(r["b"].astype(np.int64)), t(r["v"].astype(np.float32))
+
+
 H = args.l1
 WMAX = 127 / 64
 
@@ -80,7 +89,7 @@ class Net(nn.Module):
     def forward(s, x, b):
         a = s.ft(x) + s.ft_b
         t = a[:, : H // 2].clamp(0, 1) * a[:, H // 2 :].clamp(0, 1)
-        out = torch.zeros(len(x))
+        out = torch.zeros(len(x), device=x.device)
         for k in range(4):
             m = b == k
             if not m.any():
@@ -102,7 +111,7 @@ class Net(nn.Module):
                     l.weight.clamp_(-WMAX, WMAX)
 
 
-net = Net()
+net = Net().to(dev)
 opt = torch.optim.Adam(net.parameters(), lr=args.lr)
 steps = int(args.epochs * len(tr) / args.batch)
 sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=steps, pct_start=0.05)
@@ -110,28 +119,36 @@ sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=ste
 
 def evaluate():
     net.eval()
+    os_, ys, bs = [], [], []
     with torch.no_grad():
-        o = torch.cat([net(X[ho[i : i + 65536]], B[ho[i : i + 65536]]) for i in range(0, nho, 65536)])
+        for i in range(0, nho, 65536):
+            x, b, y = batch(ho[i : i + 65536])
+            os_.append(net(x, b))
+            ys.append(y)
+            bs.append(b)
     net.train()
-    y = Y[ho]
+    o, y, bb = torch.cat(os_).cpu(), torch.cat(ys).cpu(), torch.cat(bs).cpu()
     bce = F.binary_cross_entropy_with_logits(o, y).item()
     yc = y.clamp(1e-6, 1 - 1e-6)
     ent = -(yc * yc.log() + (1 - yc) * (1 - yc).log()).mean().item()
     p = torch.sigmoid(o)
     corr = np.corrcoef(p.numpy(), y.numpy())[0, 1]
-    by = " ".join(f"b{k} mae {(p[B[ho] == k] - y[B[ho] == k]).abs().mean().item():.3f}" for k in range(4) if (B[ho] == k).any())
-    return f"holdout bce excess {bce - ent:.4f}, corr {corr:.4f}, mae {(p - y).abs().mean().item():.4f} | {by}"
+    by = " ".join(f"b{k} mae {(p[bb == k] - y[bb == k]).abs().mean().item():.3f}" for k in range(4) if (bb == k).any())
+    ill = y == 0
+    il = f" | illegal rows: mean p {p[ill].mean().item():.3f}" if ill.any() else ""
+    return f"holdout bce excess {bce - ent:.4f}, corr {corr:.4f}, mae {(p - y).abs().mean().item():.4f} | {by}{il}"
 
 
 t0 = time.time()
 p = 0
-ptr = tr[torch.randperm(len(tr))]
+rng = np.random.default_rng(1)
+ptr = rng.permutation(tr)
 for step in range(steps):
     if p + args.batch > len(ptr):
-        ptr, p = tr[torch.randperm(len(tr))], 0
-    idx = ptr[p : p + args.batch]
+        ptr, p = rng.permutation(tr), 0
+    x, b, y = batch(ptr[p : p + args.batch])
     p += args.batch
-    loss = F.binary_cross_entropy_with_logits(net(X[idx], B[idx]), Y[idx])
+    loss = F.binary_cross_entropy_with_logits(net(x, b), y)
     opt.zero_grad()
     loss.backward()
     opt.step()
@@ -144,7 +161,7 @@ torch.save(net.state_dict(), os.path.join(args.out, "n8.pt"))
 # Export (nnue8.rs Net8::load): magic N8NN, u32 l1, n_feat, stacks; ft_w i16 [n_feat][l1]; ft_b i16 [l1]; per stack
 # fc0_w i8 in the blocked order [(chunk * 16 + o) * 4 + k] over l1/2 inputs, fc0_b i32 [16], fc1_w i8 blocked over 32
 # inputs (30 + 2 zero) x 32 outputs, fc1_b i32 [32], fc2_w i8 [32], fc2_b i32.
-sd = {k: v.detach().numpy() for k, v in net.state_dict().items()}
+sd = {k: v.detach().cpu().numpy() for k, v in net.state_dict().items()}
 q16 = lambda w: np.clip(np.rint(w * 255), -32767, 32767).astype("<i2")
 q8 = lambda w: np.clip(np.rint(w * 64), -127, 127).astype("i1")
 qb = lambda b: np.rint(b * 64 * 127).astype("<i4")
@@ -172,9 +189,10 @@ with open(os.path.join(args.out, "n8.bin"), "wb") as fh:
 # parity cases: float model outputs on holdout rows (the Rust integer net should be close, not equal)
 with open(os.path.join(args.out, "parity.jsonl"), "w") as fh, torch.no_grad():
     net.eval()
-    for i in ho[:300].tolist():
-        o = net(X[i : i + 1], B[i : i + 1]).item()
-        f = [int(x) for x in X[i].tolist() if x != N_FEAT]
-        fh.write(json.dumps({"feats": f, "bucket": int(B[i]), "logit": o, "target": float(Y[i])}) + "\n")
+    x, b, y = batch(ho[:300])
+    o = net(x, b).cpu()
+    for k in range(len(o)):
+        f = [int(v) for v in x[k].tolist() if v != N_FEAT]
+        fh.write(json.dumps({"feats": f, "bucket": int(b[k]), "logit": float(o[k]), "target": float(y[k])}) + "\n")
 json.dump({"l1": H, "n_feat": N_FEAT, "rows": len(rows), "final": evaluate()}, open(os.path.join(args.out, "meta.json"), "w"))
 print("exported", os.path.join(args.out, "n8.bin"))

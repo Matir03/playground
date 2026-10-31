@@ -1578,6 +1578,9 @@ pub struct LatticePlay {
     pub params: crate::tier1::T1Params,
     /// > 0: search this many seconds a turn instead of `n1` visits.
     pub secs: f64,
+    /// Play by the cheap two-tier search ([`crate::cheap`]; `eval` then only
+    /// gives tier-1 values).
+    pub cheap: Option<crate::cheap::CheapCfg>,
 }
 
 /// Match game logs for the data explorer (`steps-match --game-log`): the
@@ -1647,6 +1650,10 @@ pub fn lattice_turn_logged(
             }));
             return Ok((end.real_base(), log));
         }
+    }
+    if let Some(cc) = &lp.cheap {
+        let (next, log) = crate::cheap::search(&start, cc, lp.eval.as_ref(), lp.n1, lp.inflight)?;
+        return Ok((next.real_base(), match_logging().then_some(log)));
     }
     let mut t = crate::tier1::Tier1::new(start, lp.params.clone());
     let t0 = std::time::Instant::now();

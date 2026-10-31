@@ -1578,7 +1578,7 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
     if let Some(net) = spec.strip_prefix("bridge:") {
         let eval: std::sync::Arc<dyn minions_engine::lattice::LatticeEval> =
             std::sync::Arc::new(minions_engine::lattice::StepsBridge { eval: load_step_eval_runners(net, "trt", 1)? });
-        let play = minions_engine::stepsp::LatticePlay { eval, n1, inflight, params: Default::default(), secs: 0.0 };
+        let play = minions_engine::stepsp::LatticePlay { eval, n1, inflight, params: Default::default(), secs: 0.0, cheap: None };
         return Ok((net.to_string(), Some(play)));
     }
     // `secs=<s>:<spec>`: search s seconds a turn instead of n1 visits;
@@ -1681,6 +1681,18 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
     let (spec, vtau) = match spec.strip_prefix("vprior=").and_then(|r| r.split_once(':')) {
         Some((t, s)) => (s, t.parse::<f32>()?),
         None => (spec, 0.0),
+    };
+    // `cheap=<tau1>@<n8 file>:<lattice dir>`: the cheap two-tier search (cheap.rs): an nnue8 walk as tier 2, tier-1
+    // priors softmax(turn values / tau1), the lattice dir's net for tier-1 values only.
+    let (spec, cheap) = match spec.strip_prefix("cheap=").and_then(|r| r.split_once(':')) {
+        Some((x, r)) => {
+            let (t, f) = x.split_once('@').ok_or_else(|| anyhow::anyhow!("cheap=<tau1>@<file>"))?;
+            let net = std::sync::Arc::new(minions_engine::nnue8::Net8::load(std::path::Path::new(f))?);
+            let mut c = minions_engine::cheap::CheapCfg::new(net);
+            c.tau1 = t.parse::<f32>()?;
+            (r, Some(c))
+        }
+        None => (spec, None),
     };
     // `t2nnue=<tau>@<file>:<lattice dir>`: tier 2 from a CPU NNUE (t2nnue.rs), priors values / tau.
     let (spec, t2nnue) = match spec.strip_prefix("t2nnue=").and_then(|r| r.split_once(':')) {
@@ -1802,7 +1814,12 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
             _ => anyhow::bail!("t1x: unknown key {k}"),
         }
     }
-    let play = minions_engine::stepsp::LatticePlay { eval, n1, inflight, params, secs };
+    let cheap = cheap.map(|mut c| {
+        c.pw_c = params.pw_c;
+        c.pw_alpha = params.pw_alpha;
+        c
+    });
+    let play = minions_engine::stepsp::LatticePlay { eval, n1, inflight, params, secs, cheap };
     Ok((dir.join("value_sparse.onnx").to_string_lossy().into_owned(), Some(play)))
 }
 
