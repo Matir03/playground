@@ -39,6 +39,10 @@ pub struct CheapCfg {
     pub pw_alpha: f32,
     /// Walk descents per widening before giving up (illegal / exhausted).
     pub max_tries: u32,
+    /// Value every new turn by the GPU's tier-1 net at its widening (one
+    /// batched call per node's new turns; the NNUE only proposes), as the
+    /// production search does; the widening ends the visit.
+    pub gpu_widen: bool,
 }
 
 impl CheapCfg {
@@ -52,6 +56,7 @@ impl CheapCfg {
             pw_c: 16.0,
             pw_alpha: 0.5,
             max_tries: 32,
+            gpu_widen: false,
         }
     }
 }
@@ -305,6 +310,43 @@ impl Walk {
         cx: &mut Ctx,
         cfg: &CheapCfg,
     ) -> Option<(StepState, f32)> {
+        // Nothing to declare (no fates, no moves: the turn starts at its
+        // spawns, or is empty): one turn, its spawns by the NNUE.
+        if self.nodes[0].opts.is_empty() {
+            if self.exhausted {
+                return None;
+            }
+            self.exhausted = true;
+            let mut s = self.nodes[0].state.clone();
+            let mut v = 0.5;
+            if s.stage == Stage::Spawns {
+                let mut feats = feats_of(&s);
+                let mut acc = Acc::zeros(net.l1);
+                net.refresh(&feats, &mut acc);
+                loop {
+                    let opts = s.raw_options();
+                    if opts.is_empty() {
+                        break;
+                    }
+                    let vals = child_values(net, cx, &s, &feats, &acc, &opts);
+                    let (k, &bv) = vals
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .unwrap();
+                    v = bv;
+                    if s.raw_step(opts[k], true) == RawStep::Leaf {
+                        break;
+                    }
+                    let nf = feats_of(&s);
+                    diff(&feats, &nf, &mut cx.add, &mut cx.sub);
+                    let a2 = acc.clone();
+                    net.update(cx.isa, &a2, &cx.add, &cx.sub, &mut acc);
+                    feats = nf;
+                }
+            }
+            return Some((s.raw_finish(), v));
+        }
         for _ in 0..cfg.max_tries {
             let path = self.descend(net, cx, cfg)?;
             let &(p, i) = path.last().unwrap();
@@ -447,6 +489,8 @@ pub fn search(
             let mut x = 0u32;
             nodes[0].n += 1;
             let mut gpu = false;
+            let mut fresh: Vec<u32> = Vec::new();
+            let mut widened = false;
             loop {
                 let nd = &nodes[x as usize];
                 if nd.terminal.is_some() {
@@ -491,11 +535,33 @@ pub fn search(
                                 state: s,
                             });
                             nodes[x as usize].children.push(c);
+                            fresh.push(c);
                         }
                         // exhausted (the walk says so), or max_tries illegal
                         // declarations in a row: no more widening this visit
                         None => break,
                     }
+                }
+                if cfg.gpu_widen && !fresh.is_empty() {
+                    let live: Vec<u32> = fresh
+                        .iter()
+                        .copied()
+                        .filter(|&c| nodes[c as usize].own.is_none())
+                        .collect();
+                    if !live.is_empty() {
+                        let states: Vec<&StepState> =
+                            live.iter().map(|&c| &nodes[c as usize].state).collect();
+                        let vals = eval.value(&states)?;
+                        gpu_calls += live.len() as u64;
+                        gpu_batches += 1;
+                        for (&c, v) in live.iter().zip(vals) {
+                            nodes[c as usize].own = Some(v);
+                            nodes[c as usize].q = v;
+                        }
+                    }
+                    fresh.clear();
+                    widened = true;
+                    break;
                 }
                 let nd = &nodes[x as usize];
                 if nd.children.is_empty() {
@@ -527,6 +593,7 @@ pub fn search(
                 path.push(x);
                 nodes[x as usize].n += 1;
             }
+            let _ = widened;
             if gpu {
                 if !pending.insert(x) {
                     // collision with a row already in this batch: undo

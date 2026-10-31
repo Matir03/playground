@@ -1652,8 +1652,11 @@ pub fn lattice_turn_logged(
         }
     }
     if let Some(cc) = &lp.cheap {
-        let (next, log) = crate::cheap::search(&start, cc, lp.eval.as_ref(), lp.n1, lp.inflight)?;
-        return Ok((next.real_base(), match_logging().then_some(log)));
+        match crate::cheap::search(&start, cc, lp.eval.as_ref(), lp.n1, lp.inflight) {
+            Ok((next, log)) => return Ok((next.real_base(), match_logging().then_some(log))),
+            // no legal turn found: this turn by the lattice search
+            Err(e) => eprintln!("cheap search failed ({e}); lattice search for this turn"),
+        }
     }
     let mut t = crate::tier1::Tier1::new(start, lp.params.clone());
     let t0 = std::time::Instant::now();

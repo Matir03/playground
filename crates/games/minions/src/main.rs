@@ -768,6 +768,34 @@ enum Cmd {
         #[arg(long)]
         nnue8: Option<String>,
     },
+    /// Per position: the turn each of two players chooses, each resulting position valued by a reference search
+    /// (the chooser's side). JSON lines {pos, va, vb, same}.
+    TurnCompare {
+        #[arg(long)]
+        positions: String,
+        #[arg(long, default_value_t = 0)]
+        first: usize,
+        #[arg(long, default_value_t = 60)]
+        count: usize,
+        #[arg(long)]
+        a: String,
+        #[arg(long)]
+        b: String,
+        #[arg(long)]
+        reference: String,
+        #[arg(long, default_value_t = 800)]
+        n1_a: u32,
+        #[arg(long, default_value_t = 800)]
+        n1_b: u32,
+        #[arg(long, default_value_t = 3200)]
+        n1_ref: u32,
+        #[arg(long, default_value_t = 16)]
+        inflight: usize,
+        #[arg(long, default_value_t = 8)]
+        threads: usize,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+    },
     /// nnue8 parity: n8train.py's parity.jsonl {feats, bucket, logit} vs the integer net.
     N8Check {
         #[arg(long)]
@@ -1684,12 +1712,20 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
     };
     // `cheap=<tau1>@<n8 file>:<lattice dir>`: the cheap two-tier search (cheap.rs): an nnue8 walk as tier 2, tier-1
     // priors softmax(turn values / tau1), the lattice dir's net for tier-1 values only.
+    // `cheapg=`: the same, every new turn valued by the GPU at its widening.
+    let (spec, cheapg) = match spec.strip_prefix("cheapg=") {
+        Some(r) => (r, true),
+        None => (spec, false),
+    };
+    let spec_c = if cheapg { format!("cheap={spec}") } else { spec.to_string() };
+    let spec = spec_c.as_str();
     let (spec, cheap) = match spec.strip_prefix("cheap=").and_then(|r| r.split_once(':')) {
         Some((x, r)) => {
             let (t, f) = x.split_once('@').ok_or_else(|| anyhow::anyhow!("cheap=<tau1>@<file>"))?;
             let net = std::sync::Arc::new(minions_engine::nnue8::Net8::load(std::path::Path::new(f))?);
             let mut c = minions_engine::cheap::CheapCfg::new(net);
             c.tau1 = t.parse::<f32>()?;
+            c.gpu_widen = cheapg;
             (r, Some(c))
         }
         None => (spec, None),
@@ -2525,6 +2561,55 @@ async fn main() -> anyhow::Result<()> {
                 n += 1;
             }
             println!("{n} cases: max |kid value error| {ek:.2e}, max |node value error| {en:.2e}");
+        }
+        Cmd::TurnCompare { positions, first, count, a, b, reference, n1_a, n1_b, n1_ref, inflight, threads, seed } => {
+            use minions_engine::stepsp::lattice_turn_logged;
+            let pos = minions_engine::latgen::load_pool(std::path::Path::new(&positions))?;
+            let tmp = std::env::temp_dir().join(format!("turn_compare_{}.jsonl", std::process::id()));
+            minions_engine::stepsp::set_match_log(&tmp)?;
+            let pa = lattice_play(&a, n1_a, inflight)?.1.ok_or_else(|| anyhow::anyhow!("--a is not a lattice player"))?;
+            let pb = lattice_play(&b, n1_b, inflight)?.1.ok_or_else(|| anyhow::anyhow!("--b is not a lattice player"))?;
+            let pr = lattice_play(&reference, n1_ref, inflight)?.1.ok_or_else(|| anyhow::anyhow!("--reference is not a lattice player"))?;
+            let idx: Vec<usize> = (first..(first + count).min(pos.len())).collect();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let value_of = |real: &minions_engine::game::MinionsState, salt: u64| -> anyhow::Result<f32> {
+                // the reference's value of `real` for the side that just moved
+                let s = minions_engine::steps::StepState::begin(real, salt);
+                if s.is_terminal() {
+                    return Ok(1.0 - s.terminal_value());
+                }
+                let (_, log) = lattice_turn_logged(real, &pr, salt)?;
+                // a necromancer kill: the mover wins outright
+                let v = log.and_then(|l| if l["necro_kill"].as_bool() == Some(true) { Some(1.0) } else { l["value"].as_f64() }).unwrap_or(f64::NAN) as f32;
+                Ok(1.0 - v)
+            };
+            std::thread::scope(|sc| {
+                for _ in 0..threads.max(1) {
+                    sc.spawn(|| loop {
+                        let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if j >= idx.len() {
+                            return;
+                        }
+                        let i = idx[j];
+                        let real = pos[i].real_base();
+                        let salt = seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                        let r = (|| -> anyhow::Result<serde_json::Value> {
+                            let (na, la) = lattice_turn_logged(&real, &pa, salt)?;
+                            let (nb, lb) = lattice_turn_logged(&real, &pb, salt)?;
+                            let same = { use playground_core::Game; minions_engine::game::Minions::encode_state(&na) == minions_engine::game::Minions::encode_state(&nb) };
+                            let va = value_of(&na, salt)?;
+                            let vb = if same { va } else { value_of(&nb, salt)? };
+                            Ok(serde_json::json!({"pos": i, "va": va, "vb": vb, "same": same,
+                                "a_secs": la.as_ref().and_then(|l| l["secs"].as_f64()), "b_secs": lb.as_ref().and_then(|l| l["secs"].as_f64()),
+                                "a_value": la.as_ref().and_then(|l| l["value"].as_f64()), "b_value": lb.as_ref().and_then(|l| l["value"].as_f64())}))
+                        })();
+                        match r {
+                            Ok(v) => println!("{v}"),
+                            Err(e) => eprintln!("position {i}: {e}"),
+                        }
+                    });
+                }
+            });
         }
         Cmd::N8Check { net, cases } => {
             use minions_engine::nnue8::{detect, Acc, Isa, Net8};
