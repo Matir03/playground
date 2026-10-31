@@ -34,6 +34,7 @@ ap.add_argument("--threads", type=int, default=6)
 ap.add_argument("--teacher", default="data/models/minions/lattice537/nets/gen1365")
 ap.add_argument("--kid-unit", action="store_true", help="kid vectors per (cell, slot, unit on the cell): the exact delta of a move depends on the mover's type")
 ap.add_argument("--distill", type=float, default=0.0, help="weight of gen1365's kid values (every kid) as extra BCE targets; labels cached in OUT/../teacher_labels.pt")
+ap.add_argument("--trunk", action="store_true", help="also read gen1365's tier-1 trunk image of the turn start (computed once per turn by the GPU in play): pooled into the accumulator, and its vector at the kid's cell into the kid head")
 ap.add_argument("--taus", default="0.01,0.02,0.03,0.05")
 args = ap.parse_args()
 torch.set_num_threads(args.threads)
@@ -51,7 +52,10 @@ class Nnue(nn.Module):
         s.feat = nn.EmbeddingBag(NFEAT, H, mode="sum", padding_idx=L.SPARSE_DIM)
         s.scal = nn.Linear(NSC, H)
         s.kid = nn.Embedding(L.CELLS * SL * (13 if args.kid_unit else 1), H)
-        s.k1, s.k2, s.k3 = nn.Linear(H, l1), nn.Linear(l1, l1), nn.Linear(l1, 1)
+        TC = 96 if args.trunk else 0
+        if args.trunk:
+            s.tpool = nn.Linear(TC, H)
+        s.k1, s.k2, s.k3 = nn.Linear(H + TC, l1), nn.Linear(l1, l1), nn.Linear(l1, 1)
         s.n1, s.n2 = nn.Linear(H, l1), nn.Linear(l1, 1)
         nn.init.normal_(s.feat.weight, 0, 0.05)
         nn.init.normal_(s.kid.weight, 0, 0.05)
@@ -61,9 +65,14 @@ class Nnue(nn.Module):
         a = act.long().masked_fill(slots >= cnt[:, None].long(), L.SPARSE_DIM)
         return s.feat(a) + s.scal(scal)
 
-    def forward(s, act, cnt, scal, rec_of, flat):
+    def forward(s, act, cnt, scal, rec_of, flat, troot=None, kcell=None):
         a = s.acc(act, cnt, scal)
+        if args.trunk:
+            T = TRUNK[troot].float()  # [B, 96, 49]
+            a = a + s.tpool(T.mean(2))
         c = torch.clamp(a[rec_of] + s.kid(flat), 0, 1)
+        if args.trunk:
+            c = torch.cat([c, T[rec_of, :, kcell]], 1)
         kv = s.k3(F.relu(s.k2(F.relu(s.k1(c))))).squeeze(1)
         nv = s.n2(F.relu(s.n1(torch.clamp(a, 0, 1)))).squeeze(1)
         return kv, nv
@@ -183,8 +192,34 @@ if os.path.exists(tpath):
     print(f"gen1365 ({time.time() - t1:.0f}s): " + " ".join(f"{k} {v:.4f}" for k, v in res["gen1365"].items()), flush=True)
 
 
+TRUNK = None
+if args.trunk:
+    # one trunk image per distinct turn start (train and test together), fp16 [U, 96, 49]
+    key = lambda r: np.concatenate([np.ascontiguousarray(r["ract"]).view(np.uint8).reshape(len(r), -1),
+                                    np.ascontiguousarray(r["rscal"]).view(np.uint8).reshape(len(r), -1)], 1)
+    kk = np.concatenate([key(trr), key(ter)])
+    uk, first, inv = np.unique(kk, axis=0, return_index=True, return_inverse=True)
+    inv = inv.reshape(-1)
+    tr.troot, te.troot = torch.from_numpy(inv[: tr.n]), torch.from_numpy(inv[tr.n :])
+    src = np.concatenate([np.arange(tr.n), np.arange(te.n)])[first]
+    isd = first >= tr.n
+    TRUNK = torch.empty(len(uk), 96, 49, dtype=torch.float16)
+    t1 = time.time()
+    with torch.no_grad():
+        for i in range(0, len(uk), 2048):
+            sl = slice(i, min(i + 2048, len(uk)))
+            rows, dsel = torch.from_numpy(src[sl]), isd[sl]
+            for ds_, m in ((tr, ~dsel), (te, dsel)):
+                if m.any():
+                    j = rows[torch.from_numpy(m)]
+                    h, _ = trunk(L.dense(ds_.ract[j], ds_.rn[j], ds_.rscal[j]))
+                    TRUNK[torch.arange(sl.start, sl.stop)[torch.from_numpy(m)]] = h.reshape(len(j), 96, 49).half()
+    print(f"trunk images: {len(uk)} turn starts ({time.time() - t1:.0f}s)", flush=True)
+
+
 def student(idx, rec_of, kid):
-    kv, nv = net(te.nact[idx], te.nn[idx], scal(te, idx), rec_of, te.kflat[kid].long())
+    kv, nv = net(te.nact[idx], te.nn[idx], scal(te, idx), rec_of, te.kflat[kid].long(),
+                 te.troot[idx] if args.trunk else None, te.kcell[kid].long())
     return kv, nv, None
 
 
@@ -216,7 +251,8 @@ for step in range(steps):
     idx = perm[p : p + args.batch]
     p += args.batch
     rec_of, kid = tr.batch(idx)
-    kv, nv = net(tr.nact[idx], tr.nn[idx], scal(tr, idx), rec_of, tr.kflat[kid].long())
+    kv, nv = net(tr.nact[idx], tr.nn[idx], scal(tr, idx), rec_of, tr.kflat[kid].long(),
+                 tr.troot[idx] if args.trunk else None, tr.kcell[kid].long())
     km, qm = tr.kqok[kid], tr.qok[idx]
     loss = L.masked_bce(kv, tr.kq[kid], km) + 0.5 * L.masked_bce(nv, tr.q[idx], qm)
     if tkv is not None:

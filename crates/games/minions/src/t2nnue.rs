@@ -210,6 +210,45 @@ impl NnueSplit {
     }
 }
 
+/// T2NNUE_DEBUG=<n>: the first n expansions also go to the GPU net, and
+/// both nets' kid values are printed (stage, node values, kid value pairs).
+static DEBUG_LEFT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+
+impl NnueSplit {
+    fn debug(&self, reqs: &[ExpandReq], ex: &[ExpandOut]) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if DEBUG_LEFT.load(Relaxed) == -1 {
+            let n = std::env::var("T2NNUE_DEBUG")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let _ = DEBUG_LEFT.compare_exchange(-1, n, Relaxed, Relaxed);
+        }
+        if DEBUG_LEFT.load(Relaxed) <= 0 || reqs.is_empty() {
+            return;
+        }
+        let Ok(g) = self.gpu.expand(reqs) else { return };
+        for (i, (a, b)) in ex.iter().zip(&g).enumerate() {
+            if DEBUG_LEFT.fetch_sub(1, Relaxed) <= 0 {
+                return;
+            }
+            let pairs: Vec<String> = a
+                .values
+                .iter()
+                .zip(&b.values)
+                .map(|(x, y)| format!("{x:.3}/{y:.3}"))
+                .collect();
+            eprintln!(
+                "t2nnue debug: stage {:?} node {:.3}/{:.3} kids {}",
+                reqs[i].node.stage,
+                a.value,
+                b.value,
+                pairs.join(" ")
+            );
+        }
+    }
+}
+
 impl LatticeEval for NnueSplit {
     fn both(
         &self,
@@ -217,6 +256,7 @@ impl LatticeEval for NnueSplit {
         states: &[&StepState],
     ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
         let ex = self.expansions(reqs);
+        self.debug(reqs, &ex);
         let vals = if states.is_empty() {
             Vec::new()
         } else {
@@ -227,6 +267,7 @@ impl LatticeEval for NnueSplit {
 
     fn submit(&self, reqs: &[ExpandReq], states: &[&StepState]) -> Result<Pending> {
         let ex = self.expansions(reqs);
+        self.debug(reqs, &ex);
         if states.is_empty() {
             return Ok(Pending::ready(Ok((ex, Vec::new()))));
         }
