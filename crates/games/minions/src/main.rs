@@ -714,6 +714,13 @@ enum Cmd {
         #[arg(long)]
         net: Option<String>,
     },
+    /// t2nnue parity: JSON lines {act, sc, kids: [[cell, slot]], values, value} (the Python model's outputs) -> max errors.
+    T2nnueCheck {
+        #[arg(long)]
+        nnue: String,
+        #[arg(long)]
+        cases: String,
+    },
     /// Random turns' values (`randwiden::value_turns`): JSON lines {pos, root, values in the order found}.
     RwValue {
         #[arg(long)]
@@ -1643,6 +1650,14 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
         Some((t, s)) => (s, t.parse::<f32>()?),
         None => (spec, 0.0),
     };
+    // `t2nnue=<tau>@<file>:<lattice dir>`: tier 2 from a CPU NNUE (t2nnue.rs), priors values / tau.
+    let (spec, t2nnue) = match spec.strip_prefix("t2nnue=").and_then(|r| r.split_once(':')) {
+        Some((x, r)) => {
+            let (t, f) = x.split_once('@').ok_or_else(|| anyhow::anyhow!("t2nnue=<tau>@<file>"))?;
+            (r, Some((t.parse::<f32>()?, std::sync::Arc::new(minions_engine::t2nnue::T2Nnue::load(std::path::Path::new(f))?))))
+        }
+        None => (spec, None),
+    };
     let dir = std::path::Path::new(spec);
     if !dir.join("tier1.onnx").is_file() {
         return Ok((spec.to_string(), None));
@@ -1651,7 +1666,10 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
     let sessions = std::env::var("LATTICE_SESSIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     let mut ev = minions_engine::lattice_ort::OrtLatticeEval::load(dir, "trt", true, sessions)?;
     ev.set_t2_prior(t2temp, t2vtau);
-    let eval = std::sync::Arc::new(ev);
+    let eval: std::sync::Arc<dyn minions_engine::lattice::LatticeEval> = match t2nnue {
+        Some((tau, nnue)) => std::sync::Arc::new(minions_engine::t2nnue::NnueSplit { gpu: std::sync::Arc::new(ev), nnue, tau }),
+        None => std::sync::Arc::new(ev),
+    };
     let mut params = minions_engine::tier1::T1Params { energy_prior: energy, value_prior_tau: vtau, random_order, quick, quick_stages, quick_visited_plain, shadow_quick, ..Default::default() };
     if let Some((c, a)) = pw {
         params.pw_c = c;
@@ -2426,6 +2444,26 @@ async fn main() -> anyhow::Result<()> {
             let lp = lat.ok_or_else(|| anyhow::anyhow!("{spec}: not a lattice player"))?;
             let pos = minions_engine::latgen::load_pool(&dir.join(meta["positions"].as_str().unwrap_or("../positions.bin")))?;
             minions_engine::pickbench::dump_root_states(dir, &pos, meta["seed"].as_u64().unwrap_or(1), lp.eval.as_ref(), std::path::Path::new(&out), threads)?;
+        }
+        Cmd::T2nnueCheck { nnue, cases } => {
+            let net = minions_engine::t2nnue::T2Nnue::load(std::path::Path::new(&nnue))?;
+            let (mut ek, mut en, mut n) = (0f32, 0f32, 0usize);
+            for line in std::fs::read_to_string(&cases)?.lines() {
+                let c: serde_json::Value = serde_json::from_str(line)?;
+                let act: Vec<u16> = c["act"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u16).collect();
+                let mut sc = [0f32; minions_engine::steps::N_SCALARS];
+                for (i, x) in c["sc"].as_array().unwrap().iter().enumerate() {
+                    sc[i] = x.as_f64().unwrap() as f32;
+                }
+                let kids: Vec<(u8, u8)> = c["kids"].as_array().unwrap().iter().map(|k| (k[0].as_u64().unwrap() as u8, k[1].as_u64().unwrap() as u8)).collect();
+                let (vs, v) = net.eval_features(&act, &sc, &kids);
+                for (a, b) in vs.iter().zip(c["values"].as_array().unwrap()) {
+                    ek = ek.max((a - b.as_f64().unwrap() as f32).abs());
+                }
+                en = en.max((v - c["value"].as_f64().unwrap() as f32).abs());
+                n += 1;
+            }
+            println!("{n} cases: max |kid value error| {ek:.2e}, max |node value error| {en:.2e}");
         }
         Cmd::RwValue { positions, net, first, count, k, secs, threads, ep, seed } => {
             let pos = minions_engine::latgen::load_pool(std::path::Path::new(&positions))?;

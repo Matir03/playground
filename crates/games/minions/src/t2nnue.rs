@@ -1,0 +1,236 @@
+//! Tier 2 on the CPU (2026-10-30, the user's idea): an NNUE-size net that
+//! gives each lattice child the best value below it, priors derived from
+//! those values (softmax of v / tau, as `t2vp`). Trained by
+//! scripts/minions/lattice537/nnue/t2nnue.py: the node's lattice-view
+//! features (`lview::node_features`) summed into an accumulator, plus one
+//! learned vector per child choice (cell, net slot[, unit on the cell]) --
+//! the incremental update of committing it -- then clipped ReLU and a small
+//! MLP to a value logit. Tier-1 values still go to the GPU evaluator.
+//!
+//! File (`t2nnue_export.py`): magic `T2NN`, u32 hidden, l1, kid_unit, n_feat,
+//! n_scal, n_kid; then f32 arrays in order: feat [n_feat x H], scal_w
+//! [H x n_scal], scal_b [H], kid [n_kid x H], k1 [l1 x H] + [l1], k2 [l1 x l1]
+//! + [l1], k3 [l1] + [1], n1 [l1 x H] + [l1], n2 [l1] + [1].
+
+use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, Pending, ValueOut};
+use crate::lview::{net_slot, NET_SLOTS};
+use crate::steps::{StepState, N_SCALARS};
+use anyhow::{bail, Result};
+use std::sync::Arc;
+
+const CELLS: usize = 49;
+const UNIT_CODES: usize = 13;
+
+pub struct T2Nnue {
+    h: usize,
+    l1: usize,
+    kid_unit: bool,
+    n_feat: usize,
+    feat: Vec<f32>,
+    scal_w: Vec<f32>,
+    scal_b: Vec<f32>,
+    kid: Vec<f32>,
+    k1w: Vec<f32>,
+    k1b: Vec<f32>,
+    k2w: Vec<f32>,
+    k2b: Vec<f32>,
+    k3w: Vec<f32>,
+    k3b: f32,
+    n1w: Vec<f32>,
+    n1b: Vec<f32>,
+    n2w: Vec<f32>,
+    n2b: f32,
+}
+
+fn dense(w: &[f32], b: &[f32], x: &[f32], out: &mut [f32], relu: bool) {
+    let n = x.len();
+    for (o, y) in out.iter_mut().enumerate() {
+        let row = &w[o * n..(o + 1) * n];
+        let mut s = b[o];
+        for i in 0..n {
+            s += row[i] * x[i];
+        }
+        *y = if relu { s.max(0.0) } else { s };
+    }
+}
+
+fn dot(w: &[f32], x: &[f32]) -> f32 {
+    w.iter().zip(x).map(|(a, b)| a * b).sum()
+}
+
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+impl T2Nnue {
+    pub fn load(path: &std::path::Path) -> Result<Self> {
+        let b = std::fs::read(path)?;
+        if b.len() < 28 || &b[..4] != b"T2NN" {
+            bail!("{}: not a T2NN file", path.display());
+        }
+        let u = |i: usize| u32::from_le_bytes(b[4 + 4 * i..8 + 4 * i].try_into().unwrap()) as usize;
+        let (h, l1, kid_unit, n_feat, n_scal, n_kid) = (u(0), u(1), u(2) != 0, u(3), u(4), u(5));
+        if n_scal != N_SCALARS {
+            bail!("{}: {n_scal} scalars, want {N_SCALARS}", path.display());
+        }
+        let want_kid = CELLS * NET_SLOTS * if kid_unit { UNIT_CODES } else { 1 };
+        if n_kid != want_kid {
+            bail!("{}: {n_kid} kid vectors, want {want_kid}", path.display());
+        }
+        let mut at = 28;
+        let mut take = |n: usize| -> Result<Vec<f32>> {
+            let end = at + 4 * n;
+            if end > b.len() {
+                bail!("{}: truncated", path.display());
+            }
+            let v = b[at..end]
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            at = end;
+            Ok(v)
+        };
+        let net = T2Nnue {
+            h,
+            l1,
+            kid_unit,
+            n_feat,
+            feat: take(n_feat * h)?,
+            scal_w: take(h * n_scal)?,
+            scal_b: take(h)?,
+            kid: take(n_kid * h)?,
+            k1w: take(l1 * h)?,
+            k1b: take(l1)?,
+            k2w: take(l1 * l1)?,
+            k2b: take(l1)?,
+            k3w: take(l1)?,
+            k3b: take(1)?[0],
+            n1w: take(l1 * h)?,
+            n1b: take(l1)?,
+            n2w: take(l1)?,
+            n2b: take(1)?[0],
+        };
+        if at != b.len() {
+            bail!("{}: {} trailing bytes", path.display(), b.len() - at);
+        }
+        Ok(net)
+    }
+
+    /// Per child (`req.slots`) its value for the node's mover, and the
+    /// node's own value.
+    pub fn expand(&self, req: &ExpandReq) -> (Vec<f32>, f32) {
+        let mut act = Vec::with_capacity(crate::steps::MAX_ACTIVE);
+        let mut sc = [0f32; N_SCALARS];
+        crate::lview::node_features(req.node, &mut act, &mut sc);
+        let stage = req.node.stage;
+        let kids: Vec<(u8, u8)> = req
+            .slots
+            .iter()
+            .map(|&(c, ch)| (c, net_slot(stage, ch)))
+            .collect();
+        self.eval_features(&act, &sc, &kids)
+    }
+
+    /// [`Self::expand`] on a node's features, children as (cell, net slot).
+    pub fn eval_features(
+        &self,
+        act: &[u16],
+        sc: &[f32; N_SCALARS],
+        kids: &[(u8, u8)],
+    ) -> (Vec<f32>, f32) {
+        let h = self.h;
+        let mut acc = self.scal_b.clone();
+        for (o, a) in acc.iter_mut().enumerate() {
+            *a += dot(&self.scal_w[o * N_SCALARS..(o + 1) * N_SCALARS], sc);
+        }
+        let mut units = [0usize; CELLS];
+        for &f in act {
+            let f = f as usize;
+            if f < self.n_feat {
+                let row = &self.feat[f * h..(f + 1) * h];
+                for (a, w) in acc.iter_mut().zip(row) {
+                    *a += w;
+                }
+            }
+            if f < 12 * CELLS {
+                units[f % CELLS] = f / CELLS + 1;
+            }
+        }
+        let mut x = vec![0f32; h];
+        let mut y1 = vec![0f32; self.l1];
+        let mut y2 = vec![0f32; self.l1];
+        for (xi, a) in x.iter_mut().zip(&acc) {
+            *xi = a.clamp(0.0, 1.0);
+        }
+        dense(&self.n1w, &self.n1b, &x, &mut y1, true);
+        let value = sigmoid(self.n2b + dot(&self.n2w, &y1));
+        let values = kids
+            .iter()
+            .map(|&(cell, slot)| {
+                let flat = cell as usize * NET_SLOTS + slot as usize;
+                let k = if self.kid_unit {
+                    flat * UNIT_CODES + units[cell as usize]
+                } else {
+                    flat
+                };
+                let row = &self.kid[k * h..(k + 1) * h];
+                for ((xi, a), w) in x.iter_mut().zip(&acc).zip(row) {
+                    *xi = (a + w).clamp(0.0, 1.0);
+                }
+                dense(&self.k1w, &self.k1b, &x, &mut y1, true);
+                dense(&self.k2w, &self.k2b, &y1, &mut y2, true);
+                sigmoid(self.k3b + dot(&self.k3w, &y2))
+            })
+            .collect();
+        (values, value)
+    }
+}
+
+/// Tier 2 from the CPU NNUE, tier 1 from `gpu`. Priors: values / `tau`.
+pub struct NnueSplit {
+    pub gpu: Arc<dyn LatticeEval>,
+    pub nnue: Arc<T2Nnue>,
+    pub tau: f32,
+}
+
+impl NnueSplit {
+    fn expansions(&self, reqs: &[ExpandReq]) -> Vec<ExpandOut> {
+        reqs.iter()
+            .map(|r| {
+                let (values, value) = self.nnue.expand(r);
+                ExpandOut {
+                    logits: values.iter().map(|v| v / self.tau).collect(),
+                    values,
+                    value,
+                    energy: f32::NAN,
+                    trunk: None,
+                }
+            })
+            .collect()
+    }
+}
+
+impl LatticeEval for NnueSplit {
+    fn both(
+        &self,
+        reqs: &[ExpandReq],
+        states: &[&StepState],
+    ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+        let ex = self.expansions(reqs);
+        let vals = if states.is_empty() {
+            Vec::new()
+        } else {
+            self.gpu.both(&[], states)?.1
+        };
+        Ok((ex, vals))
+    }
+
+    fn submit(&self, reqs: &[ExpandReq], states: &[&StepState]) -> Result<Pending> {
+        let ex = self.expansions(reqs);
+        if states.is_empty() {
+            return Ok(Pending::ready(Ok((ex, Vec::new()))));
+        }
+        let p = self.gpu.submit(&[], states)?;
+        Ok(Pending::new(move || Ok((ex, p.wait()?.1))))
+    }
+}
