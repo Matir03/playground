@@ -49,6 +49,8 @@ pub struct RwCfg {
 struct Node {
     /// Options, computed at the first visit (None before).
     opts: Option<Vec<u8>>,
+    /// With a guide: each option's child valued (root mover's side).
+    vals: Vec<f32>,
     kids: Vec<u32>,
     /// Options whose subtree is done.
     n_done: u32,
@@ -59,6 +61,7 @@ impl Node {
     fn new() -> Self {
         Node {
             opts: None,
+            vals: Vec::new(),
             kids: Vec::new(),
             n_done: 0,
             done: false,
@@ -104,7 +107,17 @@ fn finish(trie: &mut [Node], path: &[(u32, usize)], x: u32) {
 
 /// One position's trie, run to the budget.
 pub fn run_position(root: &StepState, cfg: &RwCfg, seed: u64) -> RwStats {
-    run_position_with(root, cfg, seed, &mut |_| true)
+    run_position_with(root, cfg, seed, &mut |_| true, None)
+}
+
+/// A value-guided walk (user 2026-10-30: a cheap net valuing each option's
+/// child in the fixed order, legality left to the leaf): `value(s, opts)`
+/// gives each option's child value for the root's mover, computed once per
+/// trie node; a descent picks among the live options by softmax(v / tau)
+/// (tau 0: the best live one, i.e. best-first enumeration).
+pub struct Guide<'a> {
+    pub value: &'a dyn Fn(&StepState, &[u8]) -> Vec<f32>,
+    pub tau: f32,
 }
 
 /// [`run_position`], handing each complete turn's final step state to
@@ -114,6 +127,7 @@ pub fn run_position_with(
     cfg: &RwCfg,
     seed: u64,
     on_leaf: &mut dyn FnMut(StepState) -> bool,
+    guide: Option<&Guide>,
 ) -> RwStats {
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
     let mut trie = vec![Node::new()];
@@ -135,6 +149,11 @@ pub fn run_position_with(
             if trie[x as usize].opts.is_none() {
                 let o = s.raw_options();
                 trie[x as usize].kids = vec![NONE; o.len()];
+                if let Some(g) = guide {
+                    if !o.is_empty() {
+                        trie[x as usize].vals = (g.value)(&s, &o);
+                    }
+                }
                 trie[x as usize].opts = Some(o);
             }
             let nd = &trie[x as usize];
@@ -149,7 +168,32 @@ pub fn run_position_with(
                 (0..opts.len()).filter(|&i| nd.kids[i] == NONE || !trie[nd.kids[i] as usize].done),
             );
             debug_assert!(!live.is_empty(), "a node not done has a live option");
-            let i = live[rng.gen_range(0..live.len())];
+            let i = match guide {
+                None => live[rng.gen_range(0..live.len())],
+                Some(g) => {
+                    let v = &nd.vals;
+                    if g.tau <= 0.0 {
+                        *live
+                            .iter()
+                            .max_by(|&&a, &&b| v[a].total_cmp(&v[b]))
+                            .unwrap()
+                    } else {
+                        let m = live.iter().map(|&a| v[a]).fold(f32::MIN, f32::max);
+                        let w: Vec<f32> =
+                            live.iter().map(|&a| ((v[a] - m) / g.tau).exp()).collect();
+                        let mut r = rng.gen::<f32>() * w.iter().sum::<f32>();
+                        let mut pick = live[live.len() - 1];
+                        for (&a, &wa) in live.iter().zip(&w) {
+                            if r < wa {
+                                pick = a;
+                                break;
+                            }
+                            r -= wa;
+                        }
+                        pick
+                    }
+                }
+            };
             let v = opts[i];
             let new = nd.kids[i] == NONE;
             let last_move = s.stage == Stage::Moves && s.idx + 1 == s.friends.len();
@@ -260,6 +304,7 @@ pub fn value_turns(
     threads: usize,
     seed: u64,
     eval: &dyn crate::lattice::LatticeEval,
+    guide_tau: Option<f32>,
 ) -> Vec<(usize, f32, Vec<f32>)> {
     let cfg = RwCfg {
         mode: Mode::Walk,
@@ -286,13 +331,64 @@ pub fn value_turns(
                 }
                 let mut seen = std::collections::HashSet::new();
                 let mut turns: Vec<StepState> = Vec::new();
-                run_position_with(&root, &cfg, seed.wrapping_add(i as u64), &mut |leaf| {
-                    let nx = leaf.raw_finish();
-                    if seen.insert(crate::pickbench::state_key(&nx)) {
-                        turns.push(nx);
+                // The teacher guide: the tier-2 net's node value of each
+                // option's child (its own head on the child's lattice view).
+                let trunk = match guide_tau {
+                    Some(_) => eval.value1(&root).ok().and_then(|v| v.trunk),
+                    None => None,
+                };
+                let calls = std::sync::atomic::AtomicU64::new(0);
+                let value = |st: &StepState, opts: &[u8]| -> Vec<f32> {
+                    let kids: Vec<StepState> = opts
+                        .iter()
+                        .map(|&o| {
+                            let mut c = st.clone();
+                            c.raw_step(o, false);
+                            c
+                        })
+                        .collect();
+                    let slots = [(0u8, 0u8)];
+                    let reqs: Vec<crate::lattice::ExpandReq> = kids
+                        .iter()
+                        .map(|c| crate::lattice::ExpandReq { root: &root, node: c, slots: &slots, trunk: trunk.clone() })
+                        .collect();
+                    calls.fetch_add(reqs.len() as u64, Relaxed);
+                    match eval.expand(&reqs) {
+                        Ok(out) => {
+                            let flip = std::env::var("RW_GUIDE_FLIP").is_ok();
+                            out.iter().map(|e| if flip { 1.0 - e.value } else { e.value }).collect()
+                        }
+                        Err(e) => {
+                            eprintln!("rw-value guide: {e}");
+                            vec![0.5; opts.len()]
+                        }
                     }
-                    turns.len() < k
-                });
+                };
+                let g = guide_tau.map(|tau| Guide { value: &value, tau });
+                let t0 = Instant::now();
+                let st = run_position_with(
+                    &root,
+                    &cfg,
+                    seed.wrapping_add(i as u64),
+                    &mut |leaf| {
+                        let nx = leaf.raw_finish();
+                        if seen.insert(crate::pickbench::state_key(&nx)) {
+                            turns.push(nx);
+                        }
+                        turns.len() < k
+                    },
+                    g.as_ref(),
+                );
+                eprintln!(
+                    "  position {i}: {} turns in {} descents ({} illegal declarations, {} exact prefix checks, {} dead), {} guide rows, {:.1}s",
+                    turns.len(),
+                    st.descents,
+                    st.illegal,
+                    st.exact,
+                    st.exact_dead,
+                    calls.load(Relaxed),
+                    t0.elapsed().as_secs_f64()
+                );
                 // Values for the root's mover, oriented as the lattice does a
                 // sink's (`for_root`): flipped relative to the root, 1 - v.
                 let orient = |t: &StepState, v: f32| {
