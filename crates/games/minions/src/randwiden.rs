@@ -356,6 +356,7 @@ pub fn value_turns(
     guide_c: f32,
     dump: Option<&Mutex<std::io::BufWriter<std::fs::File>>>,
     nnue8: Option<&crate::nnue8::Net8>,
+    trunk_dump: Option<&Mutex<std::io::BufWriter<std::fs::File>>>,
 ) -> Vec<(usize, f32, Vec<f32>)> {
     let cfg = RwCfg {
         mode: Mode::Walk,
@@ -388,6 +389,21 @@ pub fn value_turns(
                     Some(_) => eval.value1(&root).ok().and_then(|v| v.trunk),
                     None => None,
                 };
+                // --dump: each position's trunk image once (u32 position,
+                // u32 length, f16s) beside the rows, which carry the position
+                // (sc[15]) and their expansion within it (sc[14]; sc[13] = 1
+                // marks rows with these ids)
+                if let (Some(td), Some(t)) = (trunk_dump, trunk.as_ref()) {
+                    let mut b = Vec::with_capacity(8 + 2 * t.len());
+                    b.extend_from_slice(&(i as u32).to_le_bytes());
+                    b.extend_from_slice(&(t.len() as u32).to_le_bytes());
+                    for x in t.iter() {
+                        b.extend_from_slice(&x.to_bits().to_le_bytes());
+                    }
+                    use std::io::Write;
+                    let _ = td.lock().unwrap().write_all(&b);
+                }
+                let expansion = std::cell::Cell::new(0u32);
                 let calls = std::sync::atomic::AtomicU64::new(0);
                 // Each option's child valued as the search would: an inner
                 // step state by the tier-2 head (its node value); the last
@@ -466,6 +482,9 @@ pub fn value_turns(
                             let mut act = Vec::with_capacity(crate::steps::MAX_ACTIVE);
                             let mut sc = [0f32; crate::steps::N_SCALARS];
                             crate::lview::node_features(c, &mut act, &mut sc);
+                            sc[13] = 1.0;
+                            sc[14] = expansion.get() as f32;
+                            sc[15] = i as f32;
                             act.truncate(crate::steps::MAX_ACTIVE);
                             buf.push(*b);
                             buf.push(act.len() as u8);
@@ -479,6 +498,7 @@ pub fn value_turns(
                         }
                         use std::io::Write;
                         let _ = d.lock().unwrap().write_all(&buf);
+                        expansion.set(expansion.get() + 1);
                     }
                     out
                 };

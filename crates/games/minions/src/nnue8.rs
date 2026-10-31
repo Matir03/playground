@@ -59,6 +59,14 @@ pub struct Acc {
 }
 
 impl Acc {
+    /// Add a per-position bias (the trunk head's projection), wrapping like
+    /// the feature rows.
+    pub fn add_i16(&mut self, b: &[i16]) {
+        for (x, y) in self.as_i16_mut().iter_mut().zip(b) {
+            *x = x.wrapping_add(*y);
+        }
+    }
+
     pub fn zeros(l1: usize) -> Acc {
         Acc {
             v: vec![unsafe { _mm256_setzero_si256() }; l1 / 16],
@@ -572,5 +580,89 @@ impl Net8 {
             ft_b,
             stacks: st,
         })
+    }
+}
+
+/// The trunk head (n8train.py --trunk, 2026-10-31): the root's trunk image
+/// (c_in x cells, channel-major) through a 1x1 conv (c_mid, ReLU) and a
+/// linear layer to l1, added to the accumulator at 255 = 1.0. It runs once
+/// per tier-1 node (float); only the commits are updated incrementally.
+pub struct TrunkHead {
+    pub c_in: usize,
+    pub cells: usize,
+    pub c_mid: usize,
+    pub l1: usize,
+    h1_w: Vec<f32>,
+    h1_b: Vec<f32>,
+    h2_w: Vec<f32>,
+    h2_b: Vec<f32>,
+}
+
+impl TrunkHead {
+    pub fn load(path: &std::path::Path) -> anyhow::Result<TrunkHead> {
+        let b = std::fs::read(path)?;
+        anyhow::ensure!(
+            b.len() >= 20 && &b[..4] == b"N8TH",
+            "{}: not an N8TH file",
+            path.display()
+        );
+        let u = |k: usize| u32::from_le_bytes(b[4 + 4 * k..8 + 4 * k].try_into().unwrap()) as usize;
+        let (c_in, cells, c_mid, l1) = (u(0), u(1), u(2), u(3));
+        let mut o = 20;
+        let mut take = |n: usize| -> anyhow::Result<Vec<f32>> {
+            anyhow::ensure!(b.len() >= o + 4 * n, "{}: truncated", path.display());
+            let v = b[o..o + 4 * n]
+                .chunks(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            o += 4 * n;
+            Ok(v)
+        };
+        let h1_w = take(c_mid * c_in)?;
+        let h1_b = take(c_mid)?;
+        let h2_w = take(l1 * c_mid * cells)?;
+        let h2_b = take(l1)?;
+        Ok(TrunkHead {
+            c_in,
+            cells,
+            c_mid,
+            l1,
+            h1_w,
+            h1_b,
+            h2_w,
+            h2_b,
+        })
+    }
+
+    /// The accumulator bias of a trunk image.
+    pub fn bias(&self, trunk: &[half::f16]) -> Vec<i16> {
+        let t: Vec<f32> = trunk.iter().map(|x| x.to_f32()).collect();
+        self.bias_f32(&t)
+    }
+
+    pub fn bias_f32(&self, t: &[f32]) -> Vec<i16> {
+        assert_eq!(t.len(), self.c_in * self.cells);
+        let mut mid = vec![0f32; self.c_mid * self.cells];
+        for m in 0..self.c_mid {
+            let w = &self.h1_w[m * self.c_in..(m + 1) * self.c_in];
+            let out = &mut mid[m * self.cells..(m + 1) * self.cells];
+            out.fill(self.h1_b[m]);
+            for (c, &wc) in w.iter().enumerate() {
+                for (o, &x) in out.iter_mut().zip(&t[c * self.cells..(c + 1) * self.cells]) {
+                    *o += wc * x;
+                }
+            }
+            for o in out.iter_mut() {
+                *o = o.max(0.0);
+            }
+        }
+        let n = mid.len();
+        (0..self.l1)
+            .map(|j| {
+                let w = &self.h2_w[j * n..(j + 1) * n];
+                let s: f32 = w.iter().zip(&mid).map(|(a, b)| a * b).sum::<f32>() + self.h2_b[j];
+                (s * 255.0).round().clamp(-32767.0, 32767.0) as i16
+            })
+            .collect()
     }
 }

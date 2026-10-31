@@ -789,6 +789,9 @@ enum Cmd {
         n1_b: u32,
         #[arg(long, default_value_t = 3200)]
         n1_ref: u32,
+        /// Reuse B's turns and reference values from an earlier run's output (rows with "b_next").
+        #[arg(long)]
+        b_from: Option<String>,
         #[arg(long, default_value_t = 16)]
         inflight: usize,
         #[arg(long, default_value_t = 8)]
@@ -1724,7 +1727,35 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
             let (t, f) = x.split_once('@').ok_or_else(|| anyhow::anyhow!("cheap=<tau1>@<file>"))?;
             let net = std::sync::Arc::new(minions_engine::nnue8::Net8::load(std::path::Path::new(f))?);
             let mut c = minions_engine::cheap::CheapCfg::new(net);
+            // a trunk-conditioned NNUE: its head beside it
+            let hp = std::path::Path::new(f).with_file_name("n8head.bin");
+            if hp.exists() {
+                c.head = Some(std::sync::Arc::new(minions_engine::nnue8::TrunkHead::load(&hp)?));
+            }
+            // `<tau1>/<ratio>`: equal-time tier 2 (walk time = ratio x GPU time); more options as
+            // `<tau1>,r=<ratio>,k=<pool k>,c2=..,t2=..,c1=..,fpu=..,tries=..`
+            let mut it = t.split(',');
+            let t = it.next().unwrap_or("0.05");
+            let (t, ratio) = match t.split_once('/') {
+                Some((t, r)) => (t, Some(r.parse::<f32>()?)),
+                None => (t, None),
+            };
             c.tau1 = t.parse::<f32>()?;
+            c.t2_ratio = ratio;
+            for kv in it {
+                let (k, v) = kv.split_once('=').ok_or_else(|| anyhow::anyhow!("cheap option {kv}: want key=value"))?;
+                let x = v.parse::<f32>()?;
+                match k {
+                    "r" => c.t2_ratio = Some(x),
+                    "k" => c.pool_k = x as u32,
+                    "c2" => c.c2 = x,
+                    "t2" => c.tau2 = x,
+                    "c1" => c.c1 = x,
+                    "fpu" => c.fpu = Some(x),
+                    "tries" => c.max_tries = x as u32,
+                    _ => anyhow::bail!("cheap option {k}?"),
+                }
+            }
             c.gpu_widen = cheapg;
             (r, Some(c))
         }
@@ -2562,7 +2593,17 @@ async fn main() -> anyhow::Result<()> {
             }
             println!("{n} cases: max |kid value error| {ek:.2e}, max |node value error| {en:.2e}");
         }
-        Cmd::TurnCompare { positions, first, count, a, b, reference, n1_a, n1_b, n1_ref, inflight, threads, seed } => {
+        Cmd::TurnCompare { positions, first, count, a, b, reference, n1_a, n1_b, n1_ref, b_from, inflight, threads, seed } => {
+            let mut bmap: std::collections::HashMap<u64, serde_json::Value> = Default::default();
+            if let Some(f) = &b_from {
+                for l in std::fs::read_to_string(f)?.lines() {
+                    let v: serde_json::Value = serde_json::from_str(l)?;
+                    if v["b_next"].is_string() {
+                        bmap.insert(v["pos"].as_u64().unwrap_or(u64::MAX), v);
+                    }
+                }
+                eprintln!("{} B rows from {f}", bmap.len());
+            }
             use minions_engine::stepsp::lattice_turn_logged;
             let pos = minions_engine::latgen::load_pool(std::path::Path::new(&positions))?;
             let tmp = std::env::temp_dir().join(format!("turn_compare_{}.jsonl", std::process::id()));
@@ -2594,14 +2635,30 @@ async fn main() -> anyhow::Result<()> {
                         let real = pos[i].real_base();
                         let salt = seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
                         let r = (|| -> anyhow::Result<serde_json::Value> {
+                            use playground_core::Game;
                             let (na, la) = lattice_turn_logged(&real, &pa, salt)?;
-                            let (nb, lb) = lattice_turn_logged(&real, &pb, salt)?;
-                            let same = { use playground_core::Game; minions_engine::game::Minions::encode_state(&na) == minions_engine::game::Minions::encode_state(&nb) };
+                            let ha = minions_engine::game::Minions::encode_state(&na).iter().map(|b| format!("{b:02x}")).collect::<String>();
+                            let (hb, lb, vb_known) = match bmap.get(&(i as u64)) {
+                                Some(r) => (r["b_next"].as_str().unwrap().to_string(), Some(serde_json::json!({"secs": r["b_secs"], "value": r["b_value"]})), r["vb"].as_f64().map(|v| v as f32)),
+                                None => {
+                                    let (nb, lb) = lattice_turn_logged(&real, &pb, salt)?;
+                                    (minions_engine::game::Minions::encode_state(&nb).iter().map(|b| format!("{b:02x}")).collect::<String>(), lb, None)
+                                }
+                            };
+                            let same = ha == hb;
                             let va = value_of(&na, salt)?;
-                            let vb = if same { va } else { value_of(&nb, salt)? };
-                            Ok(serde_json::json!({"pos": i, "va": va, "vb": vb, "same": same,
+                            let vb = match vb_known {
+                                Some(v) => v,
+                                None if same => va,
+                                None => {
+                                    let bytes: Vec<u8> = (0..hb.len()).step_by(2).map(|k| u8::from_str_radix(&hb[k..k + 2], 16).unwrap()).collect();
+                                    value_of(&minions_engine::game::Minions::decode_state(&bytes)?, salt)?
+                                }
+                            };
+                            Ok(serde_json::json!({"pos": i, "va": va, "vb": vb, "same": same, "b_next": hb,
                                 "a_secs": la.as_ref().and_then(|l| l["secs"].as_f64()), "b_secs": lb.as_ref().and_then(|l| l["secs"].as_f64()),
-                                "a_value": la.as_ref().and_then(|l| l["value"].as_f64()), "b_value": lb.as_ref().and_then(|l| l["value"].as_f64())}))
+                                "a_value": la.as_ref().and_then(|l| l["value"].as_f64()), "b_value": lb.as_ref().and_then(|l| l["value"].as_f64()),
+                                "a_log": la.as_ref().map(|l| { let mut l = l.clone(); if let Some(o) = l.as_object_mut() { o.remove("cands"); o.remove("played"); } l })}))
                         })();
                         match r {
                             Ok(v) => println!("{v}"),
@@ -2614,6 +2671,8 @@ async fn main() -> anyhow::Result<()> {
         Cmd::N8Check { net, cases } => {
             use minions_engine::nnue8::{detect, Acc, Isa, Net8};
             let n = Net8::load(std::path::Path::new(&net))?;
+            let hp = std::path::Path::new(&net).with_file_name("n8head.bin");
+            let head = if hp.exists() { Some(minions_engine::nnue8::TrunkHead::load(&hp)?) } else { None };
             let mut sc = n.scratch();
             let mut acc = Acc::zeros(n.l1);
             let (mut emax, mut esum, mut cnt, mut agree) = (0f32, 0f32, 0usize, 0usize);
@@ -2622,6 +2681,15 @@ async fn main() -> anyhow::Result<()> {
                 let c: serde_json::Value = serde_json::from_str(line)?;
                 let f: Vec<u16> = c["feats"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u16).collect();
                 n.refresh(&f, &mut acc);
+                match (&head, c["trunk"].as_array()) {
+                    (Some(h), Some(t)) => {
+                        let t: Vec<f32> = t.iter().map(|x| x.as_f64().unwrap() as f32).collect();
+                        acc.add_i16(&h.bias_f32(&t));
+                    }
+                    // a trunk-conditioned case without its trunk (only the first 50 carry one)
+                    (Some(_), None) => continue,
+                    _ => {}
+                }
                 let b = c["bucket"].as_u64().unwrap() as usize;
                 let got = n.eval(isa, &acc, b, &mut sc);
                 let sc_ = n.eval(Isa::Scalar, &acc, b, &mut sc);
@@ -2642,6 +2710,10 @@ async fn main() -> anyhow::Result<()> {
                 Some(p) => Some(minions_engine::nnue8::Net8::load(std::path::Path::new(&p))?),
                 None => None,
             };
+            let trunk_dump = match &dump {
+                Some(p) => Some(std::sync::Mutex::new(std::io::BufWriter::new(std::fs::File::create(format!("{p}.trunk"))?))),
+                None => None,
+            };
             let dump = match dump {
                 Some(p) => Some(std::sync::Mutex::new(std::io::BufWriter::new(std::fs::File::create(p)?))),
                 None => None,
@@ -2649,7 +2721,7 @@ async fn main() -> anyhow::Result<()> {
             let pos = minions_engine::latgen::load_pool(std::path::Path::new(&positions))?;
             let eval = minions_engine::lattice_ort::OrtLatticeEval::load(std::path::Path::new(&net), &ep, ep != "cpu", 1)?;
             let idx: Vec<usize> = (first..(first + count).min(pos.len())).collect();
-            for (i, rv, vals) in minions_engine::randwiden::value_turns(&pos, &idx, k, secs, threads, seed, &eval, guide_tau, guide_c, dump.as_ref(), nnue8.as_ref()) {
+            for (i, rv, vals) in minions_engine::randwiden::value_turns(&pos, &idx, k, secs, threads, seed, &eval, guide_tau, guide_c, dump.as_ref(), nnue8.as_ref(), trunk_dump.as_ref()) {
                 println!("{}", serde_json::json!({"pos": i, "root": rv, "values": vals}));
             }
         }

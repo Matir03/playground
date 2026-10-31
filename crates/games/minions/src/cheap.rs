@@ -43,6 +43,22 @@ pub struct CheapCfg {
     /// batched call per node's new turns; the NNUE only proposes), as the
     /// production search does; the widening ends the visit.
     pub gpu_widen: bool,
+    /// Equal-time tier 2 (`cheap=<tau1>/<ratio>@`): the widening constant
+    /// adapts during the search so that walk time ~= ratio x GPU wait time
+    /// (pw_c is only its starting value; the (n+1)^alpha shape stays).
+    pub t2_ratio: Option<f32>,
+    /// Pool mode (`k=`): each widening runs this many walk descents into the
+    /// node's pool of unadopted turns, and tier 1 adopts the pool's best (by
+    /// NNUE value): heavy tier-2 exploration, narrow tier 1. With `t2_ratio`
+    /// this is the starting value and adapts (pw_c then stays fixed).
+    pub pool_k: u32,
+    /// `fpu=`: a turn the GPU has not valued enters tier-1 selection at the
+    /// parent's value minus this (its NNUE value only sets its prior);
+    /// None: at its NNUE value.
+    pub fpu: Option<f32>,
+    /// The trunk head (n8head.bin beside the net): each tier-1 node's walk
+    /// starts from an accumulator biased by its trunk image's projection.
+    pub head: Option<Arc<crate::nnue8::TrunkHead>>,
 }
 
 impl CheapCfg {
@@ -57,6 +73,10 @@ impl CheapCfg {
             pw_alpha: 0.5,
             max_tries: 32,
             gpu_widen: false,
+            t2_ratio: None,
+            pool_k: 0,
+            fpu: None,
+            head: None,
         }
     }
 }
@@ -94,6 +114,8 @@ struct WNode {
 /// Per tier-1 node: the walk over its turn's variables.
 pub struct Walk {
     nodes: Vec<WNode>,
+    /// The trunk head's accumulator bias for this turn start.
+    bias: Option<Vec<i16>>,
     pub exhausted: bool,
     pub illegal: u32,
     pub exact: u32,
@@ -150,9 +172,10 @@ fn child_values(
 }
 
 impl Walk {
-    pub fn new(net: &Net8, cx: &mut Ctx, root: &StepState) -> Walk {
+    pub fn new(net: &Net8, cx: &mut Ctx, root: &StepState, bias: Option<Vec<i16>>) -> Walk {
         let mut w = Walk {
             nodes: Vec::new(),
+            bias,
             exhausted: false,
             illegal: 0,
             exact: 0,
@@ -160,6 +183,9 @@ impl Walk {
         let feats = feats_of(root);
         let mut acc = Acc::zeros(net.l1);
         net.refresh(&feats, &mut acc);
+        if let Some(b) = &w.bias {
+            acc.add_i16(b);
+        }
         w.push(net, cx, root.clone(), feats, acc);
         w
     }
@@ -323,6 +349,9 @@ impl Walk {
                 let mut feats = feats_of(&s);
                 let mut acc = Acc::zeros(net.l1);
                 net.refresh(&feats, &mut acc);
+                if let Some(b) = &self.bias {
+                    acc.add_i16(b);
+                }
                 loop {
                     let opts = s.raw_options();
                     if opts.is_empty() {
@@ -380,6 +409,9 @@ impl Walk {
                 let mut feats = feats_of(&s);
                 let mut acc = Acc::zeros(net.l1);
                 net.refresh(&feats, &mut acc);
+                if let Some(b) = &self.bias {
+                    acc.add_i16(b);
+                }
                 loop {
                     let opts = s.raw_options();
                     if opts.is_empty() {
@@ -421,6 +453,10 @@ struct T1Node {
     n: u32,
     children: Vec<u32>,
     walk: Option<Walk>,
+    /// Its trunk image (from its GPU call; kept only with a trunk head).
+    trunk: Option<crate::lattice::Trunk>,
+    /// Pool mode: generated turns not yet adopted (turn, NNUE value).
+    pool: Vec<(StepState, f32)>,
     terminal: Option<f32>,
 }
 
@@ -444,9 +480,32 @@ pub fn search(
         n: 0,
         children: Vec::new(),
         walk: None,
+        trunk: None,
+        pool: Vec::new(),
         terminal: None,
     }];
-    let own = eval.value(&[start])?[0];
+    let (mut t_walk, mut t_gpu) = (0f64, 0f64);
+    let mut pw_c = cfg.pw_c;
+    let mut pool_k = cfg.pool_k as f32;
+    let mut pooled = 0u64;
+    let tg = std::time::Instant::now();
+    // tier-1 values, and trunk images when there is a trunk head
+    let gpu_vals =
+        |states: &[&StepState]| -> anyhow::Result<Vec<(f32, Option<crate::lattice::Trunk>)>> {
+            if cfg.head.is_some() {
+                Ok(eval
+                    .both(&[], states)?
+                    .1
+                    .into_iter()
+                    .map(|o| (o.v, o.trunk))
+                    .collect())
+            } else {
+                Ok(eval.value(states)?.into_iter().map(|v| (v, None)).collect())
+            }
+        };
+    let (own, tr0) = gpu_vals(&[start])?.pop().unwrap();
+    nodes[0].trunk = tr0;
+    t_gpu += tg.elapsed().as_secs_f64();
     nodes[0].own = Some(own);
     nodes[0].q = own;
     let (mut gpu_calls, mut widens, mut gpu_batches) = (1u64, 0u64, 0u64);
@@ -503,23 +562,48 @@ pub fn search(
                 // Widenings are free (NNUE-valued turns, no GPU): fill the node up
                 // to its progressive-widening limit, then select; a visit is one
                 // GPU call (the first descent into a turn).
-                let k = (cfg.pw_c * ((nd.n + 1) as f32).powf(cfg.pw_alpha)).ceil() as usize;
+                let k = (pw_c * ((nd.n + 1) as f32).powf(cfg.pw_alpha)).ceil() as usize;
                 while nodes[x as usize].children.len() < k
-                    && nodes[x as usize]
+                    && (nodes[x as usize]
                         .walk
                         .as_ref()
                         .map_or(true, |w| !w.exhausted)
+                        || !nodes[x as usize].pool.is_empty())
                 {
                     if nodes[x as usize].walk.is_none() {
-                        let w = Walk::new(net, &mut cx, &nodes[x as usize].state);
+                        // the trunk image is needed once (the walk's bias)
+                        let bias = match (&cfg.head, nodes[x as usize].trunk.take()) {
+                            (Some(h), Some(t)) => Some(h.bias(&t)),
+                            _ => None,
+                        };
+                        let w = Walk::new(net, &mut cx, &nodes[x as usize].state, bias);
                         nodes[x as usize].walk = Some(w);
                     }
-                    match nodes[x as usize]
-                        .walk
-                        .as_mut()
-                        .unwrap()
-                        .next_turn(net, &mut cx, cfg)
-                    {
+                    let tw = std::time::Instant::now();
+                    let nd = &mut nodes[x as usize];
+                    let got = if cfg.pool_k == 0 {
+                        nd.walk.as_mut().unwrap().next_turn(net, &mut cx, cfg)
+                    } else {
+                        let w = nd.walk.as_mut().unwrap();
+                        for _ in 0..pool_k.round().max(1.0) as u32 {
+                            match w.next_turn(net, &mut cx, cfg) {
+                                Some(t) => {
+                                    nd.pool.push(t);
+                                    pooled += 1;
+                                }
+                                None => break,
+                            }
+                        }
+                        let best = nd
+                            .pool
+                            .iter()
+                            .enumerate()
+                            .max_by(|a, b| a.1 .1.total_cmp(&b.1 .1))
+                            .map(|(i, _)| i);
+                        best.map(|i| nd.pool.swap_remove(i))
+                    };
+                    t_walk += tw.elapsed().as_secs_f64();
+                    match got {
                         Some((s, v)) => {
                             widens += 1;
                             let term = s.is_terminal().then(|| s.terminal_value());
@@ -531,6 +615,8 @@ pub fn search(
                                 n: 0,
                                 children: Vec::new(),
                                 walk: None,
+                                trunk: None,
+                                pool: Vec::new(),
                                 terminal: term,
                                 state: s,
                             });
@@ -551,10 +637,13 @@ pub fn search(
                     if !live.is_empty() {
                         let states: Vec<&StepState> =
                             live.iter().map(|&c| &nodes[c as usize].state).collect();
-                        let vals = eval.value(&states)?;
+                        let tg = std::time::Instant::now();
+                        let vals = gpu_vals(&states)?;
+                        t_gpu += tg.elapsed().as_secs_f64();
                         gpu_calls += live.len() as u64;
                         gpu_batches += 1;
-                        for (&c, v) in live.iter().zip(vals) {
+                        for (&c, (v, tr)) in live.iter().zip(vals) {
+                            nodes[c as usize].trunk = tr;
                             nodes[c as usize].own = Some(v);
                             nodes[c as usize].q = v;
                         }
@@ -575,6 +664,23 @@ pub fn search(
                     .collect();
                 let m = vs.iter().copied().fold(f32::MIN, f32::max);
                 let ps: Vec<f32> = vs.iter().map(|&v| ((v - m) / cfg.tau1).exp()).collect();
+                // selection values: GPU-valued (or terminal) turns at their
+                // value; the rest at their NNUE value, or at the FPU
+                let vs: Vec<f32> = match cfg.fpu {
+                    None => vs,
+                    Some(d) => nd
+                        .children
+                        .iter()
+                        .zip(&vs)
+                        .map(|(&c, &v)| {
+                            if nodes[c as usize].own.is_some() {
+                                v
+                            } else {
+                                nd.q - d
+                            }
+                        })
+                        .collect(),
+                };
                 let z: f32 = ps.iter().sum();
                 let sq = (nd.n as f32 + 1.0).sqrt();
                 let (bi, _) = nd
@@ -618,12 +724,26 @@ pub fn search(
             .iter()
             .map(|(_, x)| &nodes[*x as usize].state)
             .collect();
-        let vals = eval.value(&states)?;
+        let tg = std::time::Instant::now();
+        let vals = gpu_vals(&states)?;
+        t_gpu += tg.elapsed().as_secs_f64();
         gpu_calls += rows.len() as u64;
         gpu_batches += 1;
-        for ((path, x), v) in rows.iter().zip(vals) {
+        if let Some(r) = cfg.t2_ratio {
+            // steer the widening constant toward walk time = r x GPU time
+            let f = ((r as f64 * t_gpu) / t_walk.max(1e-6))
+                .sqrt()
+                .clamp(0.5, 2.0);
+            if cfg.pool_k > 0 {
+                pool_k = (pool_k * f as f32).clamp(1.0, 4096.0);
+            } else {
+                pw_c = (pw_c * f as f32).clamp(1.0, 1e5);
+            }
+        }
+        for ((path, x), (v, tr)) in rows.iter().zip(vals) {
             let nd = &mut nodes[*x as usize];
             nd.own = Some(v);
+            nd.trunk = tr;
             if nd.children.is_empty() {
                 nd.q = v;
             }
@@ -653,6 +773,11 @@ pub fn search(
         "gpu_calls": gpu_calls,
         "gpu_batches": gpu_batches,
         "widens": widens,
+        "t_walk": t_walk,
+        "t_gpu": t_gpu,
+        "pw_c": pw_c,
+        "pool_k": pool_k,
+        "pooled": pooled,
         "nnue_evals": cx.evals,
         "root_illegal": w.map_or(0, |w| w.illegal),
         "root_exact": w.map_or(0, |w| w.exact),

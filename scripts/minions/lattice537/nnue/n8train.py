@@ -11,7 +11,13 @@ The float model is the quantized one exactly (nnue8.rs): a = FT(x) (1.0 = 255 in
 over the two halves; per stack y0 = W0 t + b0 (16; y0[15] passthrough); h = [clamp(y0,0,1)^2 * 127/128, clamp(y0,0,1)]
 (15 + 15); y1 = clamp(W1 h + b1, 0, 1); out = W2 y1 + b2 + y0[15]; value = sigmoid(out). Weights of fc0..fc2 are kept in
 [-127/64, 127/64] (int8 at scale 64); FT weights and bias in [-1, 1] (int16 sums of <= 110 rows cannot overflow).
-Usage: n8train.py --rows a.bin b.bin --out DIR [--l1 1024] [--epochs 8]"""
+Trunk conditioning (--trunk, 2026-10-31, the user's design: the NNUE replaces the tier-2 net on top of the trunk): rows
+with ids (sc[13] = 1, sc[15] = position, sc[14] = expansion) and a `<rows>.trunk` side file (per position: u32 position,
+u32 length, f16 trunk image, 96 x 49) get a float head's projection of their root's trunk image added to the
+accumulator (1x1 conv 96 -> 32, ReLU, linear to L1); at play time it runs once per tier-1 node and only the commits are
+updated incrementally. Exported as n8head.bin. --split-pos: hold out whole positions (pos % 33 == 0). --rank W: a
+listwise loss within sibling groups (one expansion's children; complete turns of one root), batches of whole groups.
+Usage: n8train.py --rows a.bin b.bin --out DIR [--l1 1024] [--epochs 8] [--trunk] [--split-pos] [--rank 0.5]"""
 import argparse, json, os, struct, sys, time
 import numpy as np
 import torch
@@ -28,6 +34,12 @@ ap.add_argument("--lr", type=float, default=1e-3)
 ap.add_argument("--threads", type=int, default=8)
 ap.add_argument("--holdout", type=float, default=0.03, help="the last share of each rows file (mostly unseen positions)")
 ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+ap.add_argument("--trunk", action="store_true")
+ap.add_argument("--split-pos", action="store_true")
+ap.add_argument("--split-mod", type=int, default=33)
+ap.add_argument("--rank", type=float, default=0.0)
+ap.add_argument("--rank-t", type=float, default=0.25, help="listwise temperature in logit units")
+ap.add_argument("--ids-only", action="store_true", help="only rows with position ids (the control for --trunk)")
 args = ap.parse_args()
 torch.set_num_threads(args.threads)
 torch.manual_seed(1)
@@ -50,24 +62,65 @@ def scalar_features(sc):
 
 
 parts = [np.fromfile(p, dtype=ROW) for p in args.rows]
+if args.trunk or args.ids_only or args.split_pos or args.rank:
+    parts = [x[x["sc"][:, 13] == 1] for x in parts]
+fid = np.concatenate([np.full(len(x), k, np.int64) for k, x in enumerate(parts)])
 rows = np.concatenate(parts)
+pos_id = rows["sc"][:, 15].astype(np.int64)
+exp_id = rows["sc"][:, 14].astype(np.int64)
+TR_C, TR_CELLS = 96, 49
+trunks, tidx = None, None
+if args.trunk:
+    keys, imgs = [], []
+    for k, p in enumerate(args.rows):
+        b = open(p + ".trunk", "rb").read()
+        o = 0
+        while o + 8 <= len(b):
+            i, n = struct.unpack_from("<II", b, o)
+            assert n == TR_C * TR_CELLS, n
+            keys.append(k * (1 << 32) + i)
+            imgs.append(np.frombuffer(b, "<f2", n, o + 8))
+            o += 8 + 2 * n
+    keys = np.array(keys)
+    order = np.argsort(keys)
+    keys = keys[order]
+    trunks = torch.from_numpy(np.stack([imgs[j] for j in order]).astype(np.float32)).view(-1, TR_C, TR_CELLS)
+    rk = fid * (1 << 32) + pos_id
+    tidx = np.searchsorted(keys, rk)
+    ok = (tidx < len(keys)) & (keys[np.minimum(tidx, len(keys) - 1)] == rk)
+    print(f"trunks for {len(keys)} positions; rows with a trunk {ok.mean():.4f}", flush=True)
+    rows, fid, pos_id, exp_id, tidx = rows[ok], fid[ok], pos_id[ok], exp_id[ok], tidx[ok]
 print(f"{len(rows)} rows; buckets {np.bincount(rows['b'], minlength=4).tolist()}; value mean {rows['v'].mean():.3f}, "
       f"zeros (illegal) {(rows['v'] == 0).mean():.3f}", flush=True)
 dev = args.device
-off = np.cumsum([0] + [len(x) for x in parts])
-ho = np.concatenate([np.arange(off[k + 1] - int(len(parts[k]) * args.holdout), off[k + 1]) for k in range(len(parts))])
+if args.split_pos:
+    ho = np.nonzero(pos_id % args.split_mod == 0)[0]
+else:
+    counts = np.bincount(fid, minlength=len(parts))
+    off = np.cumsum(np.concatenate([[0], counts]))
+    ho = np.concatenate([np.arange(off[k + 1] - int(counts[k] * args.holdout), off[k + 1]) for k in range(len(parts))])
 tr = np.setdiff1d(np.arange(len(rows)), ho)
 nho = len(ho)
+# sibling groups (--rank): one expansion's children; a complete turn's group is its root (all its complete turns)
+gkey = (fid * (1 << 24) + pos_id) * (1 << 25) + np.where(rows["b"] == 3, (1 << 25) - 1, exp_id)
+if args.rank:
+    o = tr[np.argsort(gkey[tr], kind="stable")]
+    cut = np.nonzero(np.diff(gkey[o]))[0] + 1
+    groups = np.split(o, cut)
+    groups = [g for g in groups if len(g) >= 2]
+    print(f"{len(groups)} training groups of >= 2 rows (mean {np.mean([len(g) for g in groups]):.1f})", flush=True)
 
 
 def batch(idx):
     """Rows idx -> (features [n, 109] long, bucket, value) on the device, built per batch (all at once would be ~17 GB)."""
-    r = rows[np.sort(idx)]
+    idx = np.sort(idx)
+    r = rows[idx]
     act = r["act"].astype(np.int64)
     act = np.where(np.arange(MAX_ACTIVE)[None, :] < r["n"][:, None], act, N_FEAT)
     f = np.concatenate([act, scalar_features(r["sc"])], 1)
     t = lambda a: torch.from_numpy(a).to(dev, non_blocking=True)
-    return t(f), t(r["b"].astype(np.int64)), t(r["v"].astype(np.float32))
+    tr_ = trunks[torch.from_numpy(tidx[idx])].to(dev, non_blocking=True) if args.trunk else None
+    return t(f), t(r["b"].astype(np.int64)), t(r["v"].astype(np.float32)), tr_, gkey[idx]
 
 
 H = args.l1
@@ -85,9 +138,19 @@ class Net(nn.Module):
         s.fc0 = nn.ModuleList([nn.Linear(H // 2, 16) for _ in range(4)])
         s.fc1 = nn.ModuleList([nn.Linear(30, 32) for _ in range(4)])
         s.fc2 = nn.ModuleList([nn.Linear(32, 1) for _ in range(4)])
+        if args.trunk:
+            s.h1 = nn.Conv1d(TR_C, 32, 1)
+            s.h2 = nn.Linear(32 * TR_CELLS, H)
+            nn.init.zeros_(s.h2.weight)
+            nn.init.zeros_(s.h2.bias)
 
-    def forward(s, x, b):
+    def head(s, tr):
+        return s.h2(F.relu(s.h1(tr)).flatten(1))
+
+    def forward(s, x, b, tr=None):
         a = s.ft(x) + s.ft_b
+        if tr is not None:
+            a = a + s.head(tr)
         t = a[:, : H // 2].clamp(0, 1) * a[:, H // 2 :].clamp(0, 1)
         out = torch.zeros(len(x), device=x.device)
         for k in range(4):
@@ -122,8 +185,8 @@ def evaluate():
     os_, ys, bs = [], [], []
     with torch.no_grad():
         for i in range(0, nho, 65536):
-            x, b, y = batch(ho[i : i + 65536])
-            os_.append(net(x, b))
+            x, b, y, trk, _ = batch(ho[i : i + 65536])
+            os_.append(net(x, b, trk))
             ys.append(y)
             bs.append(b)
     net.train()
@@ -133,22 +196,66 @@ def evaluate():
     ent = -(yc * yc.log() + (1 - yc) * (1 - yc).log()).mean().item()
     p = torch.sigmoid(o)
     corr = np.corrcoef(p.numpy(), y.numpy())[0, 1]
+    # ranking on holdout sibling groups: does the top-valued (by the net) sibling have the top target?
+    gk = gkey[np.sort(ho)][: len(o)]
+    gi = np.unique(gk, return_inverse=True)[1]
+    on, yn, b3 = o.numpy(), y.numpy(), bb.numpy() == 3
+    srt = np.lexsort((-on, gi))
+    g2, y2, t2_ = gi[srt], yn[srt], b3[srt]
+    st_ = np.concatenate([[0], np.nonzero(np.diff(g2))[0] + 1])
+    size = np.diff(np.concatenate([st_, [len(g2)]]))
+    reg = (np.maximum.reduceat(y2, st_) - y2[st_])[size >= 2]
+    t3 = t2_[st_][size >= 2]
+    rk = f" | sibling top-1 regret {reg.mean():.4f} (complete turns {reg[t3].mean() if t3.any() else float('nan'):.4f}; {len(reg)} groups)"
     by = " ".join(f"b{k} mae {(p[bb == k] - y[bb == k]).abs().mean().item():.3f}" for k in range(4) if (bb == k).any())
     ill = y == 0
     il = f" | illegal rows: mean p {p[ill].mean().item():.3f}" if ill.any() else ""
-    return f"holdout bce excess {bce - ent:.4f}, corr {corr:.4f}, mae {(p - y).abs().mean().item():.4f} | {by}{il}"
+    return f"holdout bce excess {bce - ent:.4f}, corr {corr:.4f}, mae {(p - y).abs().mean().item():.4f} | {by}{il}{rk}"
 
 
 t0 = time.time()
 p = 0
 rng = np.random.default_rng(1)
 ptr = rng.permutation(tr)
+def rank_loss(o, y, g):
+    """Listwise: per sibling group, KL(softmax(logit(y)/T) || softmax(o/T))."""
+    g = torch.from_numpy(np.unique(g, return_inverse=True)[1]).to(dev)
+    ng = int(g.max()) + 1
+    T = args.rank_t
+    yl = torch.logit(y.clamp(0.01, 0.99)) / T
+    ol = o / T
+    def lse(v):
+        m = torch.full((ng,), -1e9, device=dev).scatter_reduce(0, g, v, "amax")
+        return m + torch.zeros(ng, device=dev).index_add(0, g, (v - m[g]).exp()).log()
+    q = (yl - lse(yl)[g]).exp()
+    lp = ol - lse(ol)[g]
+    return -(q * lp).sum() / ng + (q * (q.clamp_min(1e-12)).log()).sum() / ng
+
+
+gp = 0
+gperm = rng.permutation(len(groups)) if args.rank else None
 for step in range(steps):
-    if p + args.batch > len(ptr):
-        ptr, p = rng.permutation(tr), 0
-    x, b, y = batch(ptr[p : p + args.batch])
-    p += args.batch
-    loss = F.binary_cross_entropy_with_logits(net(x, b), y)
+    if args.rank:
+        # whole groups up to the batch size
+        idx, n = [], 0
+        while n < args.batch:
+            if gp >= len(gperm):
+                gperm, gp = rng.permutation(len(groups)), 0
+            gg = groups[gperm[gp]]
+            gp += 1
+            idx.append(gg)
+            n += len(gg)
+        idx = np.concatenate(idx)
+    else:
+        if p + args.batch > len(ptr):
+            ptr, p = rng.permutation(tr), 0
+        idx = ptr[p : p + args.batch]
+        p += args.batch
+    x, b, y, trk, gk = batch(idx)
+    o = net(x, b, trk)
+    loss = F.binary_cross_entropy_with_logits(o, y)
+    if args.rank:
+        loss = loss + args.rank * rank_loss(o, y, gk)
     opt.zero_grad()
     loss.backward()
     opt.step()
@@ -189,10 +296,20 @@ with open(os.path.join(args.out, "n8.bin"), "wb") as fh:
 # parity cases: float model outputs on holdout rows (the Rust integer net should be close, not equal)
 with open(os.path.join(args.out, "parity.jsonl"), "w") as fh, torch.no_grad():
     net.eval()
-    x, b, y = batch(ho[:300])
-    o = net(x, b).cpu()
+    x, b, y, trk, _ = batch(ho[:300])
+    o = net(x, b, trk).cpu()
     for k in range(len(o)):
         f = [int(v) for v in x[k].tolist() if v != N_FEAT]
-        fh.write(json.dumps({"feats": f, "bucket": int(b[k]), "logit": float(o[k]), "target": float(y[k])}) + "\n")
+        c = {"feats": f, "bucket": int(b[k]), "logit": float(o[k]), "target": float(y[k])}
+        if trk is not None and k < 50:
+            c["trunk"] = [round(float(v), 4) for v in trk[k].flatten().tolist()]
+        fh.write(json.dumps(c) + "\n")
+if args.trunk:
+    # n8head.bin: magic N8TH, u32 c_in, cells, c_mid, l1; f32 h1_w [c_mid][c_in], h1_b [c_mid], h2_w [l1][c_mid * cells]
+    # (flattened channel-major: c * cells + cell), h2_b [l1]; its output is added (x 255, rounded) to the accumulator
+    with open(os.path.join(args.out, "n8head.bin"), "wb") as fh:
+        fh.write(b"N8TH" + struct.pack("<4I", TR_C, TR_CELLS, 32, H))
+        for k in ("h1.weight", "h1.bias", "h2.weight", "h2.bias"):
+            fh.write(sd[k].astype("<f4").reshape(-1).tobytes())
 json.dump({"l1": H, "n_feat": N_FEAT, "rows": len(rows), "final": evaluate()}, open(os.path.join(args.out, "meta.json"), "w"))
 print("exported", os.path.join(args.out, "n8.bin"))
