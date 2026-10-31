@@ -6,7 +6,7 @@
 cd /home/matir/playground
 source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; O=$D/nnue8; R=$O/results.txt; PY=python/.venv/bin/python
-while pgrep -x tgrid.sh > /dev/null || pgrep -x n8game.sh > /dev/null; do sleep 30; done
+while pgrep -x tgrid.sh > /dev/null || pgrep -x tgrid2.sh > /dev/null || pgrep -x n8game.sh > /dev/null; do sleep 30; done
 [ -f $O/trunk_rows.done ] || { $O/minions-engine.trunk rw-value --positions $O/game_pool.bin --net $D/nets/gen1356 --first 6000 --count 3000 --k 16 \
   --secs 30 --threads 16 --ep trt --guide-tau 0.03 --guide-c 1.0 --seed 61 --dump $O/rows_trunk.bin > /dev/null 2> $O/rows_trunk.err && touch $O/trunk_rows.done; }
 n=$(( $(stat -c %s $O/rows_trunk.bin) / 262 * 262 )); truncate -s $n $O/rows_trunk.bin

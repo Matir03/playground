@@ -357,6 +357,7 @@ pub fn value_turns(
     dump: Option<&Mutex<std::io::BufWriter<std::fs::File>>>,
     nnue8: Option<&crate::nnue8::Net8>,
     trunk_dump: Option<&Mutex<std::io::BufWriter<std::fs::File>>>,
+    nnue8_head: Option<&crate::nnue8::TrunkHead>,
 ) -> Vec<(usize, f32, Vec<f32>)> {
     let cfg = RwCfg {
         mode: Mode::Walk,
@@ -510,6 +511,12 @@ pub fn value_turns(
                     (crate::nnue8::Acc::zeros(n.l1), crate::nnue8::Acc::zeros(n.l1), n.scratch(), Vec::new(), Vec::new())
                 }));
                 let isa = crate::nnue8::detect();
+                // a trunk-conditioned NNUE: the root's bias (every walk node
+                // is in this turn)
+                let n8_bias = match (nnue8_head, trunk.as_ref()) {
+                    (Some(h), Some(t)) => Some(h.bias(t)),
+                    _ => None,
+                };
                 let n8_secs = std::cell::Cell::new(0f64);
                 let value8 = |st: &StepState, opts: &[u8]| -> Vec<f32> {
                     let net = nnue8.unwrap();
@@ -518,6 +525,9 @@ pub fn value_turns(
                     let (pa, ca, sc, add, sub) = g.as_mut().unwrap();
                     let pf = crate::nnue8::feats_of(st);
                     net.refresh(&pf, pa);
+                    if let Some(b) = &n8_bias {
+                        pa.add_i16(b);
+                    }
                     let last_move = st.stage == Stage::Moves && st.idx + 1 == st.friends.len();
                     let out = opts
                         .iter()

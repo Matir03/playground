@@ -2708,6 +2708,12 @@ async fn main() -> anyhow::Result<()> {
             println!("{cnt} cases ({isa:?}): |int8 - float| in value: mean {:.4}, max {:.4}; SIMD == scalar {agree}/{cnt}", esum / cnt.max(1) as f32, emax);
         }
         Cmd::RwValue { positions, net, first, count, k, secs, threads, ep, seed, guide_tau, guide_c, dump, nnue8 } => {
+            let nnue8_head = match &nnue8 {
+                Some(p) if std::path::Path::new(p).with_file_name("n8head.bin").exists() => {
+                    Some(minions_engine::nnue8::TrunkHead::load(&std::path::Path::new(p).with_file_name("n8head.bin"))?)
+                }
+                _ => None,
+            };
             let nnue8 = match nnue8 {
                 Some(p) => Some(minions_engine::nnue8::Net8::load(std::path::Path::new(&p))?),
                 None => None,
@@ -2723,7 +2729,7 @@ async fn main() -> anyhow::Result<()> {
             let pos = minions_engine::latgen::load_pool(std::path::Path::new(&positions))?;
             let eval = minions_engine::lattice_ort::OrtLatticeEval::load(std::path::Path::new(&net), &ep, ep != "cpu", 1)?;
             let idx: Vec<usize> = (first..(first + count).min(pos.len())).collect();
-            for (i, rv, vals) in minions_engine::randwiden::value_turns(&pos, &idx, k, secs, threads, seed, &eval, guide_tau, guide_c, dump.as_ref(), nnue8.as_ref(), trunk_dump.as_ref()) {
+            for (i, rv, vals) in minions_engine::randwiden::value_turns(&pos, &idx, k, secs, threads, seed, &eval, guide_tau, guide_c, dump.as_ref(), nnue8.as_ref(), trunk_dump.as_ref(), nnue8_head.as_ref()) {
                 println!("{}", serde_json::json!({"pos": i, "root": rv, "values": vals}));
             }
         }

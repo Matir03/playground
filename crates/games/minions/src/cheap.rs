@@ -141,6 +141,8 @@ pub struct Ctx {
     pub add: Vec<u16>,
     pub sub: Vec<u16>,
     pub evals: u64,
+    /// Child valuation time split (ns): state step, features, NNUE.
+    pub ns: [u64; 3],
 }
 
 impl Ctx {
@@ -152,6 +154,7 @@ impl Ctx {
             add: Vec::new(),
             sub: Vec::new(),
             evals: 0,
+            ns: [0; 3],
         }
     }
 }
@@ -171,14 +174,21 @@ fn child_values(
 ) -> Vec<f32> {
     opts.iter()
         .map(|&o| {
+            let t0 = crate::clock::Tick::now();
             let mut c = st.clone();
             let r = c.raw_step(o, false);
             let b = bucket(st, r, &c);
+            let t1 = crate::clock::Tick::now();
             let cf = feats_of(&c);
             diff(feats, &cf, &mut cx.add, &mut cx.sub);
+            let t2 = crate::clock::Tick::now();
             net.update(cx.isa, acc, &cx.add, &cx.sub, &mut cx.tmp);
             cx.evals += 1;
-            sigmoid(net.eval(cx.isa, &cx.tmp, b, &mut cx.sc))
+            let v = sigmoid(net.eval(cx.isa, &cx.tmp, b, &mut cx.sc));
+            cx.ns[0] += t0.ns() - t1.ns();
+            cx.ns[1] += t1.ns() - t2.ns();
+            cx.ns[2] += t2.ns();
+            v
         })
         .collect()
 }
@@ -899,6 +909,9 @@ pub fn search(
         "pool_k": pool_k,
         "pooled": pooled,
         "nnue_evals": cx.evals,
+        "ns_step": cx.ns[0],
+        "ns_feats": cx.ns[1],
+        "ns_nnue": cx.ns[2],
         "root_illegal": w.map_or(0, |w| w.illegal),
         "root_exact": w.map_or(0, |w| w.exact),
         "picked_n": nodes[b as usize].n,
