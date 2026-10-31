@@ -68,6 +68,9 @@ pub struct CheapCfg {
     /// are chosen by the walk's PUCT, leaves are complete turns. Off: one
     /// greedy spawn completion per declaration.
     pub ws: bool,
+    /// Exact necromancer-kill check at a turn's first tier-1 visit (`nk=`,
+    /// default on).
+    pub necro: bool,
     /// The user's spec (2026-10-31): a walk declaration is not realized;
     /// its post-attack board is assumed (StepState::raw_step_assumed) and
     /// the exact check runs at the turn's first tier-1 visit (illegal: the
@@ -96,6 +99,7 @@ impl CheapCfg {
             head: None,
             fb: 0,
             ws: false,
+            necro: true,
             defer: true,
             lite: 1,
         }
@@ -701,6 +705,7 @@ pub fn search(
     let mut pool_k = cfg.pool_k as f32;
     let mut pooled = 0u64;
     let (mut t_check, mut t1_illegal) = (0f64, 0u64);
+    let (mut t_necro, mut necro_wins) = (0f64, 0u64);
     let tg = std::time::Instant::now();
     // tier-1 values, and trunk images when there is a trunk head
     let gpu_vals =
@@ -974,6 +979,22 @@ pub fn search(
                     continue;
                 }
             }
+            if gpu && cfg.necro && !pending.contains(&x) {
+                // the turn's mover (the opponent here) kills the enemy
+                // necromancer at once: a terminal win for it, no GPU call
+                // (the value net under-prices necromancer exposure)
+                let tn = std::time::Instant::now();
+                let killed = crate::lattice::necro_kill(&nodes[x as usize].state).is_ok();
+                t_necro += tn.elapsed().as_secs_f64();
+                if killed {
+                    necro_wins += 1;
+                    let nd = &mut nodes[x as usize];
+                    nd.terminal = Some(1.0);
+                    nd.own = Some(1.0);
+                    nd.q = 1.0;
+                    gpu = false;
+                }
+            }
             if gpu {
                 if !pending.insert(x) {
                     // collision with a row already in this batch: undo
@@ -1059,6 +1080,8 @@ pub fn search(
         "gpu_batches": gpu_batches,
         "widens": widens,
         "t1_illegal": t1_illegal,
+        "necro_wins": necro_wins,
+        "t_necro": t_necro,
         "t_check": t_check,
         "t_walk": t_walk,
         "t_gpu": t_gpu,

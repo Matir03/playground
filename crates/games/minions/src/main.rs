@@ -1759,6 +1759,7 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
                     "gw" => c.gpu_widen = x != 0.0,
                     "fb" => c.fb = x as u8,
                     "ws" => c.ws = x != 0.0,
+                    "nk" => c.necro = x != 0.0,
                     _ => anyhow::bail!("cheap option {k}?"),
                 }
             }
