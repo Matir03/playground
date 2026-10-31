@@ -932,6 +932,9 @@ pub fn search(
     let log = serde_json::json!({
         "visits": root.n,
         "kids": root.children.len(),
+        // root turns the GPU valued, and visits that went deeper than them
+        "kids_valued": root.children.iter().filter(|&&c| nodes[c as usize].own.is_some()).count(),
+        "deep_visits": root.children.iter().map(|&c| nodes[c as usize].n.saturating_sub(1)).sum::<u32>(),
         "value": root.q,
         "secs": t0.elapsed().as_secs_f64(),
         "gpu_calls": gpu_calls,
