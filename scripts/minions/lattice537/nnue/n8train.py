@@ -61,18 +61,43 @@ def scalar_features(sc):
     return BASE + np.concatenate([m, r, t], 1)
 
 
-parts = [np.fromfile(p, dtype=ROW) for p in args.rows]
+class Rows:
+    """The rows files memory-mapped (all of them in RAM at once, then concatenated, was ~24 GB at 45M rows):
+    whole columns on demand, rows gathered per batch."""
+
+    def __init__(s, parts):
+        s.parts = parts
+        s.off = np.cumsum([0] + [len(x) for x in parts])
+
+    def __len__(s):
+        return int(s.off[-1])
+
+    def col(s, name, c=None):
+        return np.concatenate([np.asarray(x[name] if c is None else x[name][:, c]) for x in s.parts])
+
+    def take(s, idx):
+        """Rows at sorted global indices."""
+        k = np.searchsorted(s.off, idx, side="right") - 1
+        return np.concatenate([s.parts[j][idx[k == j] - s.off[j]] for j in np.unique(k)])
+
+    def select(s, mask):
+        return Rows([x[mask[s.off[j] : s.off[j + 1]]] for j, x in enumerate(s.parts)])
+
+
+parts = [np.memmap(p, dtype=ROW, mode="r") for p in args.rows]
 if args.trunk or args.ids_only or args.split_pos or args.rank:
-    parts = [x[x["sc"][:, 13] == 1] for x in parts]
+    parts = [x[np.asarray(x["sc"][:, 13]) == 1] for x in parts]
 fid = np.concatenate([np.full(len(x), k, np.int64) for k, x in enumerate(parts)])
-rows = np.concatenate(parts)
-pos_id = rows["sc"][:, 15].astype(np.int64)
-exp_id = rows["sc"][:, 14].astype(np.int64)
+rows = Rows(parts)
+pos_id = rows.col("sc", 15).astype(np.int64)
+exp_id = rows.col("sc", 14).astype(np.int64)
 TR_C, TR_CELLS = 96, 49
 trunks, tidx = None, None
 if args.trunk:
     keys, imgs = [], []
     for k, p in enumerate(args.rows):
+        if not os.path.exists(p + ".trunk"):
+            continue  # its rows have no trunk images: dropped below
         b = open(p + ".trunk", "rb").read()
         o = 0
         while o + 8 <= len(b):
@@ -89,9 +114,11 @@ if args.trunk:
     tidx = np.searchsorted(keys, rk)
     ok = (tidx < len(keys)) & (keys[np.minimum(tidx, len(keys) - 1)] == rk)
     print(f"trunks for {len(keys)} positions; rows with a trunk {ok.mean():.4f}", flush=True)
-    rows, fid, pos_id, exp_id, tidx = rows[ok], fid[ok], pos_id[ok], exp_id[ok], tidx[ok]
-print(f"{len(rows)} rows; buckets {np.bincount(rows['b'], minlength=4).tolist()}; value mean {rows['v'].mean():.3f}, "
-      f"zeros (illegal) {(rows['v'] == 0).mean():.3f}", flush=True)
+    rows, fid, pos_id, exp_id, tidx = rows.select(ok), fid[ok], pos_id[ok], exp_id[ok], tidx[ok]
+rb, rv = rows.col("b"), rows.col("v")
+print(f"{len(rows)} rows; buckets {np.bincount(rb, minlength=4).tolist()}; value mean {rv.mean():.3f}, "
+      f"zeros (illegal) {(rv == 0).mean():.3f}", flush=True)
+del rv
 dev = args.device
 if args.split_pos:
     ho = np.nonzero(pos_id % args.split_mod == 0)[0]
@@ -102,7 +129,7 @@ else:
 tr = np.setdiff1d(np.arange(len(rows)), ho)
 nho = len(ho)
 # sibling groups (--rank): one expansion's children; a complete turn's group is its root (all its complete turns)
-gkey = (fid * (1 << 24) + pos_id) * (1 << 25) + np.where(rows["b"] == 3, (1 << 25) - 1, exp_id)
+gkey = (fid * (1 << 24) + pos_id) * (1 << 25) + np.where(rb == 3, (1 << 25) - 1, exp_id)
 if args.rank:
     o = tr[np.argsort(gkey[tr], kind="stable")]
     cut = np.nonzero(np.diff(gkey[o]))[0] + 1
@@ -114,7 +141,7 @@ if args.rank:
 def batch(idx):
     """Rows idx -> (features [n, 109] long, bucket, value) on the device, built per batch (all at once would be ~17 GB)."""
     idx = np.sort(idx)
-    r = rows[idx]
+    r = rows.take(idx)
     act = r["act"].astype(np.int64)
     act = np.where(np.arange(MAX_ACTIVE)[None, :] < r["n"][:, None], act, N_FEAT)
     f = np.concatenate([act, scalar_features(r["sc"])], 1)
