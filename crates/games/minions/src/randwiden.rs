@@ -28,6 +28,12 @@ use std::time::Instant;
 
 const NONE: u32 = u32::MAX;
 
+/// `rw-value --dump` row: u8 bucket (0 fates, 1 moves, 2 spawns, 3 a
+/// complete turn), u8 active count, u16 active features [MAX_ACTIVE], f32
+/// scalars [N_SCALARS], f32 value (root mover's side; 0 = an illegal
+/// declaration).
+pub const DUMP_ROW: usize = 2 + 2 * crate::steps::MAX_ACTIVE + 4 * crate::steps::N_SCALARS + 4;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Unchecked,
@@ -51,6 +57,10 @@ struct Node {
     opts: Option<Vec<u8>>,
     /// With a guide: each option's child valued (root mover's side).
     vals: Vec<f32>,
+    /// Guided PUCT: descents through this node, and the best complete turn
+    /// value found below it (max backup; -1 none yet).
+    n: u32,
+    best: f32,
     kids: Vec<u32>,
     /// Options whose subtree is done.
     n_done: u32,
@@ -62,6 +72,8 @@ impl Node {
         Node {
             opts: None,
             vals: Vec::new(),
+            n: 0,
+            best: -1.0,
             kids: Vec::new(),
             n_done: 0,
             done: false,
@@ -118,6 +130,11 @@ pub fn run_position(root: &StepState, cfg: &RwCfg, seed: u64) -> RwStats {
 pub struct Guide<'a> {
     pub value: &'a dyn Fn(&StepState, &[u8]) -> Vec<f32>,
     pub tau: f32,
+    /// > 0: PUCT over the trie instead (the tier-2 search): an option scores
+    /// q + c P sqrt(N + 1) / (1 + n), P = softmax(v / tau) over the node's
+    /// options, q the best turn found below it (its guide value until a
+    /// descent has gone through it), n its descents.
+    pub c: f32,
 }
 
 /// [`run_position`], handing each complete turn's final step state to
@@ -170,6 +187,25 @@ pub fn run_position_with(
             debug_assert!(!live.is_empty(), "a node not done has a live option");
             let i = match guide {
                 None => live[rng.gen_range(0..live.len())],
+                Some(g) if g.c > 0.0 => {
+                    let v = &nd.vals;
+                    let m = v.iter().copied().fold(f32::MIN, f32::max);
+                    let tau = g.tau.max(1e-3);
+                    let z: f32 = v.iter().map(|&a| ((a - m) / tau).exp()).sum();
+                    let sq = (nd.n as f32 + 1.0).sqrt();
+                    let score = |a: usize| {
+                        let (n, q) = match nd.kids[a] {
+                            NONE => (0, v[a]),
+                            c if trie[c as usize].n == 0 => (0, v[a]),
+                            c => (trie[c as usize].n, trie[c as usize].best.max(0.0)),
+                        };
+                        q + g.c * ((v[a] - m) / tau).exp() / z * sq / (1.0 + n as f32)
+                    };
+                    *live
+                        .iter()
+                        .max_by(|&&a, &&b| score(a).total_cmp(&score(b)))
+                        .unwrap()
+                }
                 Some(g) => {
                     let v = &nd.vals;
                     if g.tau <= 0.0 {
@@ -217,6 +253,18 @@ pub fn run_position_with(
                 RawStep::Leaf => {
                     st.leaves += 1;
                     st.depth_sum += path.len() as u64;
+                    if guide.is_some() {
+                        // The turn's value: its last option's guide value.
+                        let &(p, k) = path.last().unwrap();
+                        let lv = trie[p as usize].vals.get(k).copied().unwrap_or(0.0);
+                        for &(q, _) in &path {
+                            let nq = &mut trie[q as usize];
+                            nq.n += 1;
+                            nq.best = nq.best.max(lv);
+                        }
+                        trie[x as usize].n += 1;
+                        trie[x as usize].best = trie[x as usize].best.max(lv);
+                    }
                     finish(&mut trie, &path, x);
                     stop = !on_leaf(s);
                     break;
@@ -305,6 +353,8 @@ pub fn value_turns(
     seed: u64,
     eval: &dyn crate::lattice::LatticeEval,
     guide_tau: Option<f32>,
+    guide_c: f32,
+    dump: Option<&Mutex<std::io::BufWriter<std::fs::File>>>,
 ) -> Vec<(usize, f32, Vec<f32>)> {
     let cfg = RwCfg {
         mode: Mode::Walk,
@@ -338,33 +388,91 @@ pub fn value_turns(
                     None => None,
                 };
                 let calls = std::sync::atomic::AtomicU64::new(0);
+                // Each option's child valued as the search would: an inner
+                // step state by the tier-2 head (its node value); the last
+                // move realized first (RW_GUIDE_RAW: not), illegal = 0; a
+                // complete turn by tier 1 (its next position, root mover's
+                // side) or its terminal value.
+                let raw = std::env::var("RW_GUIDE_RAW").is_ok();
+                let flip = std::env::var("RW_GUIDE_FLIP").is_ok();
                 let value = |st: &StepState, opts: &[u8]| -> Vec<f32> {
-                    let kids: Vec<StepState> = opts
-                        .iter()
-                        .map(|&o| {
-                            let mut c = st.clone();
-                            c.raw_step(o, false);
-                            c
-                        })
-                        .collect();
-                    let slots = [(0u8, 0u8)];
-                    let reqs: Vec<crate::lattice::ExpandReq> = kids
-                        .iter()
-                        .map(|c| crate::lattice::ExpandReq { root: &root, node: c, slots: &slots, trunk: trunk.clone() })
-                        .collect();
-                    calls.fetch_add(reqs.len() as u64, Relaxed);
-                    match eval.expand(&reqs) {
-                        Ok(out) => {
-                            let flip = std::env::var("RW_GUIDE_FLIP").is_ok();
-                            out.iter().map(|e| if flip { 1.0 - e.value } else { e.value }).collect()
+                    let mut out = vec![0f32; opts.len()];
+                    let mut inner: Vec<(usize, StepState)> = Vec::new();
+                    let mut done: Vec<(usize, StepState)> = Vec::new();
+                    // --dump: (bucket, child state's features) per option;
+                    // buckets 0 fates, 1 moves, 2 spawns, 3 a complete turn.
+                    let mut rows: Vec<(u8, StepState)> = Vec::new();
+                    for (j, &o) in opts.iter().enumerate() {
+                        let mut c = st.clone();
+                        let r = c.raw_step(o, !raw);
+                        if dump.is_some() {
+                            let b = match (r, c.stage) {
+                                (RawStep::Leaf, Stage::Moves) if raw => 1,
+                                (RawStep::Leaf, _) => 3,
+                                (_, Stage::Fates) => 0,
+                                (_, Stage::Moves) => 1,
+                                _ => 2,
+                            };
+                            rows.push((b, c.clone()));
                         }
-                        Err(e) => {
-                            eprintln!("rw-value guide: {e}");
-                            vec![0.5; opts.len()]
+                        match r {
+                            RawStep::More => inner.push((j, c)),
+                            RawStep::Illegal => out[j] = 0.0,
+                            RawStep::Leaf if raw && c.stage == Stage::Moves => inner.push((j, c)),
+                            RawStep::Leaf => done.push((j, c.raw_finish())),
                         }
                     }
+                    let slots = [(0u8, 0u8)];
+                    let reqs: Vec<crate::lattice::ExpandReq> = inner
+                        .iter()
+                        .map(|(_, c)| crate::lattice::ExpandReq { root: &root, node: c, slots: &slots, trunk: trunk.clone() })
+                        .collect();
+                    calls.fetch_add((reqs.len() + done.len()) as u64, Relaxed);
+                    if !reqs.is_empty() {
+                        match eval.expand(&reqs) {
+                            Ok(e) => {
+                                for ((j, _), x) in inner.iter().zip(e) {
+                                    out[*j] = x.value;
+                                }
+                            }
+                            Err(e) => eprintln!("rw-value guide: {e}"),
+                        }
+                    }
+                    let live: Vec<&StepState> = done.iter().filter(|(_, c)| !c.is_terminal()).map(|(_, c)| c).collect();
+                    let vals = if live.is_empty() { Vec::new() } else { eval.value(&live).unwrap_or_default() };
+                    let mut vi = vals.into_iter();
+                    for (j, c) in &done {
+                        let v = if c.is_terminal() { c.terminal_value() } else { vi.next().unwrap_or(0.5) };
+                        out[*j] = if c.flipped != root.flipped { 1.0 - v } else { v };
+                    }
+                    if flip {
+                        for v in out.iter_mut() {
+                            *v = 1.0 - *v;
+                        }
+                    }
+                    if let Some(d) = dump {
+                        let mut buf: Vec<u8> = Vec::with_capacity(rows.len() * DUMP_ROW);
+                        for ((b, c), v) in rows.iter().zip(&out) {
+                            let mut act = Vec::with_capacity(crate::steps::MAX_ACTIVE);
+                            let mut sc = [0f32; crate::steps::N_SCALARS];
+                            crate::lview::node_features(c, &mut act, &mut sc);
+                            act.truncate(crate::steps::MAX_ACTIVE);
+                            buf.push(*b);
+                            buf.push(act.len() as u8);
+                            for k in 0..crate::steps::MAX_ACTIVE {
+                                buf.extend_from_slice(&act.get(k).copied().unwrap_or(0).to_le_bytes());
+                            }
+                            for x in sc {
+                                buf.extend_from_slice(&x.to_le_bytes());
+                            }
+                            buf.extend_from_slice(&v.to_le_bytes());
+                        }
+                        use std::io::Write;
+                        let _ = d.lock().unwrap().write_all(&buf);
+                    }
+                    out
                 };
-                let g = guide_tau.map(|tau| Guide { value: &value, tau });
+                let g = guide_tau.map(|tau| Guide { value: &value, tau, c: guide_c });
                 let t0 = Instant::now();
                 let st = run_position_with(
                     &root,

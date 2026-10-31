@@ -758,6 +758,12 @@ enum Cmd {
         /// Guide the walk by the tier-2 net's node value of each option's child (softmax temperature; 0 = best-first).
         #[arg(long)]
         guide_tau: Option<f32>,
+        /// > 0: PUCT over the trie with this c (the guide values as prior via softmax(v / guide_tau) and as unvisited q).
+        #[arg(long, default_value_t = 0.0)]
+        guide_c: f32,
+        /// Write every guide row (child features + value) here (randwiden::DUMP_ROW layout).
+        #[arg(long)]
+        dump: Option<String>,
     },
     /// Random widening without tier 2 (`randwiden`): per position a fixed-order trie of cheap-filtered random choices with
     /// exhaustion tracking; rates of turns (unchecked, checked at the leaf, or with the exact walk up after an illegal one).
@@ -2493,11 +2499,15 @@ async fn main() -> anyhow::Result<()> {
             }
             println!("{n} cases: max |kid value error| {ek:.2e}, max |node value error| {en:.2e}");
         }
-        Cmd::RwValue { positions, net, first, count, k, secs, threads, ep, seed, guide_tau } => {
+        Cmd::RwValue { positions, net, first, count, k, secs, threads, ep, seed, guide_tau, guide_c, dump } => {
+            let dump = match dump {
+                Some(p) => Some(std::sync::Mutex::new(std::io::BufWriter::new(std::fs::File::create(p)?))),
+                None => None,
+            };
             let pos = minions_engine::latgen::load_pool(std::path::Path::new(&positions))?;
             let eval = minions_engine::lattice_ort::OrtLatticeEval::load(std::path::Path::new(&net), &ep, ep != "cpu", 1)?;
             let idx: Vec<usize> = (first..(first + count).min(pos.len())).collect();
-            for (i, rv, vals) in minions_engine::randwiden::value_turns(&pos, &idx, k, secs, threads, seed, &eval, guide_tau) {
+            for (i, rv, vals) in minions_engine::randwiden::value_turns(&pos, &idx, k, secs, threads, seed, &eval, guide_tau, guide_c, dump.as_ref()) {
                 println!("{}", serde_json::json!({"pos": i, "root": rv, "values": vals}));
             }
         }
