@@ -138,9 +138,10 @@ if args.trunk:
         tidx = np.searchsorted(keys, rk)
     ok = (tidx < len(keys)) & (keys[np.minimum(tidx, len(keys) - 1)] == rk)
     print(f"trunks for {len(keys)} positions; rows with a trunk {ok.mean():.4f}", flush=True)
-    rows, fid, pos_id, exp_id, tidx = rows.select(ok), fid[ok], pos_id[ok], exp_id[ok], tidx[ok]
-    if pri is not None:
-        pri = pri[ok]
+    if not ok.all():  # (a second in-RAM copy of every row: 13.6 GB at 52M rows; OOM-killed m6te 2026-11-01)
+        rows, fid, pos_id, exp_id, tidx = rows.select(ok), fid[ok], pos_id[ok], exp_id[ok], tidx[ok]
+        if pri is not None:
+            pri = pri[ok]
 trunk_net, jact, jsc = None, None, None
 if args.joint:
     # 2026-11-01 (user: can the trunk improve fitting?): each position's trunk input = node_features of any of its

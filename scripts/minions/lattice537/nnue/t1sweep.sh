@@ -6,7 +6,7 @@
 cd /home/matir/playground
 source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; O=$D/nnue8; R=$O/results.txt; T=$O/minions-tests.sweep
-while pgrep -x night6.sh > /dev/null || pgrep -x night3.sh > /dev/null; do sleep 60; done
+while pgrep -x night6.sh > /dev/null || pgrep -x night6b.sh > /dev/null || pgrep -x night3.sh > /dev/null; do sleep 60; done
 W=$O/t1sweep; mkdir -p $W; cp $D/nets/gen1365/tier1.onnx $D/nets/gen1365/lattice.json $W/
 for b in 16 32 64 128 256 512 1024 2048 4096; do
   [ -s $W/b$b.log ] || LATTICE_DIR=$W CG_ROWS=$b timeout 1800 $T cuda_graph_tier1 --ignored --nocapture --test-threads 1 > $W/b$b.log 2>&1
