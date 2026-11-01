@@ -65,6 +65,9 @@ pub struct CheapCfg {
     /// The trunk head (n8head.bin beside the net): each tier-1 node's walk
     /// starts from an accumulator biased by its trunk image's projection.
     pub head: Option<Arc<crate::nnue8::TrunkHead>>,
+    /// A per-node slot head (`slot=<slot.bin>`, trained on this net's transformer): option values and priors from
+    /// one forward per node instead of one per option.
+    pub slot: Option<Arc<crate::nnue8::SlotHead>>,
     /// Tier-1 values back into the walks (`fb=`): 1 a turn's first GPU
     /// value replaces its NNUE value in its parent's walk; 2 also every
     /// later backup (the turn's current value).
@@ -156,6 +159,7 @@ impl CheapCfg {
             ts_a: 0.0135,
             ts_b: 0.0009,
             head: None,
+            slot: None,
             fb: 0,
             ws: false,
             necro: true,
@@ -285,6 +289,10 @@ pub struct Ctx {
     pub delta_fallbacks: u64,
     /// A reused child state (StepState::assign_light) for child valuation.
     pub scratch: Option<StepState>,
+    /// [`CheapCfg::slot`], when set.
+    pub slot: Option<Arc<crate::nnue8::SlotHead>>,
+    /// Nodes valued by the slot head.
+    pub slot_nodes: u64,
     /// Child valuation time split (ns): state step, features, NNUE.
     pub ns: [u64; 3],
 }
@@ -300,6 +308,8 @@ impl Ctx {
             evals: 0,
             delta_fallbacks: 0,
             scratch: None,
+            slot: None,
+            slot_nodes: 0,
             ns: [0; 3],
         }
     }
@@ -333,6 +343,23 @@ fn child_values_e(
     mut energy: Option<&mut Vec<f32>>,
     values: bool,
 ) -> Vec<f32> {
+    if let Some(sh) = cx.slot.clone() {
+        if !opts.is_empty() && st.stage != Stage::Terminal {
+            let (stage, cell) = crate::nnue8::SlotHead::var_of(st);
+            let (mut pri, mut mean) = (Vec::new(), Vec::new());
+            sh.outputs(acc, stage, cell, opts, &mut pri, &mut mean);
+            cx.evals += 1;
+            cx.slot_nodes += 1;
+            if let Some(e) = energy.as_deref_mut() {
+                e.extend_from_slice(&pri);
+            }
+            return if values {
+                mean.iter().map(|&m| sigmoid(m)).collect()
+            } else {
+                vec![f32::NAN; opts.len()]
+            };
+        }
+    }
     opts.iter()
         .map(|&o| {
             let t0 = crate::clock::Tick::now();
@@ -1054,6 +1081,7 @@ pub fn search(
 ) -> anyhow::Result<(StepState, serde_json::Value)> {
     let net = cfg.net.as_ref();
     let mut cx = Ctx::new(net);
+    cx.slot = cfg.slot.clone();
     let t0 = std::time::Instant::now();
     if cfg.et {
         return search_et(start, cfg, eval, n1, inflight);
@@ -1567,6 +1595,7 @@ fn search_et(
 ) -> anyhow::Result<(StepState, serde_json::Value)> {
     let net = cfg.net.as_ref();
     let mut cx = Ctx::new(net);
+    cx.slot = cfg.slot.clone();
     let t0 = std::time::Instant::now();
     let fresh = |state: StepState, v_in: f32, wpath: Vec<(u32, usize)>| T1Node {
         state,
@@ -2012,6 +2041,11 @@ mod walk_bench {
         cfg.wq = Some(true);
         cfg.lazy = true;
         let mut cx = Ctx::new(&net);
+        if let Ok(sp) = std::env::var("CHEAP_SLOT") {
+            cx.slot = Some(Arc::new(
+                crate::nnue8::SlotHead::load(std::path::Path::new(&sp)).unwrap(),
+            ));
+        }
         let (mut made, mut walk_bytes) = (0usize, 0usize);
         let t0 = std::time::Instant::now();
         for (i, p) in pos.iter().take(n).enumerate() {
@@ -2032,7 +2066,7 @@ mod walk_bench {
         let ns: Vec<f64> = cx.ns.iter().map(|&x| x as f64 / 1e9).collect();
         eprintln!(
             "{made} turns in {el:.2}s: {:.0} turns/s, {:.0} evals/turn, {:.2} us/eval of wall | child valuation: step {:.2}s, \
-             features {:.2}s, NNUE {:.2}s (rest of wall {:.2}s) | delta fallbacks {} of {} evals | walk {:.1} MB/position",
+             features {:.2}s, NNUE {:.2}s (rest of wall {:.2}s) | delta fallbacks {} of {} evals | walk {:.1} MB/position | slot nodes {}",
             made as f64 / el,
             cx.evals as f64 / made.max(1) as f64,
             el * 1e6 / cx.evals.max(1) as f64,
@@ -2042,7 +2076,8 @@ mod walk_bench {
             el - ns.iter().sum::<f64>(),
             cx.delta_fallbacks,
             cx.evals,
-            walk_bytes as f64 / 1e6 / n as f64
+            walk_bytes as f64 / 1e6 / n as f64,
+            cx.slot_nodes
         );
     }
 }

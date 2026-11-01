@@ -33,6 +33,8 @@ ap.add_argument("--nll", type=float, default=0.2, help="weight of the sd's Gauss
 ap.add_argument("--threads", type=int, default=8)
 ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
 ap.add_argument("--limit", type=int, default=0, help="expansions per file (0 = all; for smoke tests)")
+ap.add_argument("--ft-from", default=None, help="an nnue8 n8.pt: its feature transformer, frozen (the walk's running "
+                "accumulator then feeds the slot head directly)")
 args = ap.parse_args()
 torch.set_num_threads(args.threads)
 torch.manual_seed(1)
@@ -171,7 +173,16 @@ def losses(net, bt):
 
 
 net = SlotNet().to(dev)
-opt = torch.optim.Adam(net.parameters(), lr=args.lr)
+if args.ft_from:
+    sd = torch.load(args.ft_from, map_location="cpu")
+    assert sd["ft.weight"].shape == net.ft.weight.shape, (sd["ft.weight"].shape, net.ft.weight.shape)
+    with torch.no_grad():
+        net.ft.weight.copy_(sd["ft.weight"])
+        net.ft_b.copy_(sd["ft_b"])
+    net.ft.weight.requires_grad_(False)
+    net.ft_b.requires_grad_(False)
+    print(f"feature transformer from {args.ft_from} (frozen)", flush=True)
+opt = torch.optim.Adam([q for q in net.parameters() if q.requires_grad], lr=args.lr)
 steps = max(1, int(args.epochs * len(tr) / args.batch))
 sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=steps, pct_start=0.05)
 
@@ -235,4 +246,26 @@ for step in range(steps):
         print(f"step {step + 1}/{steps} ({time.time() - t0:.0f}s) kl {kl.item():.4f} bce {bce.item():.4f} nll "
               f"{nll.item():.4f} | {evaluate()}", flush=True)
 torch.save(net.state_dict(), os.path.join(args.out, "slot.pt"))
+# slot.bin (for cheap.rs SlotHead, with --ft-from: the accumulator is the n8.bin's): magic, u32 l1, hid, cells,
+# slots; per stage fc0 [hid][l1/2] + bias, fc1 [hid][hid] + bias; emb [3*cells*slots][3*hid]; bias [3*slots][3]
+with open(os.path.join(args.out, "slot.bin"), "wb") as f:
+    f.write(b"SLOT1\0\0\0")
+    f.write(struct.pack("<4I", H, K, NCELL, NSLOT))
+    w = lambda t: f.write(t.detach().float().cpu().contiguous().numpy().astype("<f4").tobytes())
+    for k in range(3):
+        w(net.fc0[k].weight); w(net.fc0[k].bias); w(net.fc1[k].weight); w(net.fc1[k].bias)
+    w(net.emb.weight); w(net.bias.weight)
+# parity cases: a few holdout nodes' features, stage, cell, slots and the float outputs
+net.eval()
+with torch.no_grad():
+    ix = ho[:20]
+    x, st, cell, grp, slot, _, _, _ = batch(ix)
+    lp, mu, ls = net(x, st, cell, grp, slot)
+    import json
+    with open(os.path.join(args.out, "slot_parity.jsonl"), "w") as f:
+        for k in range(len(ix)):
+            m = (grp == k).cpu().numpy()
+            f.write(json.dumps({"feats": [int(v) for v in x[k].cpu().numpy() if v < N_FEAT], "stage": int(st[k]),
+                                "cell": int(cell[k]), "slots": slot.cpu().numpy()[m].tolist(),
+                                "prior": lp.cpu().numpy()[m].round(5).tolist(), "mean": mu.cpu().numpy()[m].round(5).tolist()}) + "\n")
 print(f"saved {args.out}/slot.pt; params {sum(q.numel() for q in net.parameters())}", flush=True)

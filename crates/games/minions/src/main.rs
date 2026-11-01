@@ -1747,6 +1747,10 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
             c.t2_ratio = ratio;
             for kv in it {
                 let (k, v) = kv.split_once('=').ok_or_else(|| anyhow::anyhow!("cheap option {kv}: want key=value"))?;
+                if k == "slot" {
+                    c.slot = Some(std::sync::Arc::new(minions_engine::nnue8::SlotHead::load(std::path::Path::new(v))?));
+                    continue;
+                }
                 let x = v.parse::<f32>()?;
                 match k {
                     "r" => c.t2_ratio = Some(x),

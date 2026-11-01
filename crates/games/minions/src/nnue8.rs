@@ -839,3 +839,218 @@ impl TrunkHead {
             .collect()
     }
 }
+
+/// Per-node slot head (2026-11-01, user-approved design; slottrain.py --ft-from): reads a node's nnue8 accumulator
+/// (the walk's running one) once -> h (hid) through a per-stage MLP, then each option's prior logit and value mean
+/// (logit) from a slot embedding E[stage, cell, option] . h + b[stage, option]. One forward per node instead of one
+/// per option.
+pub struct SlotHead {
+    pub l1: usize,
+    pub hid: usize,
+    pub cells: usize,
+    pub slots: usize,
+    fc0_w: [Vec<f32>; 3],
+    fc0_b: [Vec<f32>; 3],
+    fc1_w: [Vec<f32>; 3],
+    fc1_b: [Vec<f32>; 3],
+    emb: Vec<f32>,
+    bias: Vec<f32>,
+}
+
+impl SlotHead {
+    pub fn load(path: &std::path::Path) -> anyhow::Result<SlotHead> {
+        let b = std::fs::read(path)?;
+        anyhow::ensure!(
+            b.len() >= 24 && &b[..5] == b"SLOT1",
+            "{}: not a SLOT1 file",
+            path.display()
+        );
+        let u =
+            |k: usize| u32::from_le_bytes(b[8 + 4 * k..12 + 4 * k].try_into().unwrap()) as usize;
+        let (l1, hid, cells, slots) = (u(0), u(1), u(2), u(3));
+        let mut o = 24;
+        let mut take = |n: usize| -> anyhow::Result<Vec<f32>> {
+            anyhow::ensure!(b.len() >= o + 4 * n, "{}: truncated", path.display());
+            let v = b[o..o + 4 * n]
+                .chunks(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            o += 4 * n;
+            Ok(v)
+        };
+        let (mut fc0_w, mut fc0_b, mut fc1_w, mut fc1_b) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..3 {
+            // stored [o][j]; kept transposed ([j][o]) for the column update in `outputs`
+            let w = take(hid * l1 / 2)?;
+            let h2 = l1 / 2;
+            let mut wt = vec![0f32; hid * h2];
+            for o in 0..hid {
+                for j in 0..h2 {
+                    wt[j * hid + o] = w[o * h2 + j];
+                }
+            }
+            fc0_w.push(wt);
+            fc0_b.push(take(hid)?);
+            fc1_w.push(take(hid * hid)?);
+            fc1_b.push(take(hid)?);
+        }
+        let emb = take(3 * cells * slots * 3 * hid)?;
+        let bias = take(3 * slots * 3)?;
+        anyhow::ensure!(
+            o == b.len(),
+            "{}: {} trailing bytes",
+            path.display(),
+            b.len() - o
+        );
+        let arr = |v: Vec<Vec<f32>>| -> [Vec<f32>; 3] { v.try_into().unwrap() };
+        Ok(SlotHead {
+            l1,
+            hid,
+            cells,
+            slots,
+            fc0_w: arr(fc0_w),
+            fc0_b: arr(fc0_b),
+            fc1_w: arr(fc1_w),
+            fc1_b: arr(fc1_b),
+            emb,
+            bias,
+        })
+    }
+
+    /// The prior logits and value means (logits) of `opts` at a node with accumulator `acc`, whose variable is
+    /// `cell` (>= cells - 1: the last row) in `stage` (0 fates, 1 moves, 2 spawns).
+    pub fn outputs(
+        &self,
+        acc: &Acc,
+        stage: usize,
+        cell: usize,
+        opts: &[u8],
+        prior: &mut Vec<f32>,
+        mean: &mut Vec<f32>,
+    ) {
+        let a = acc.as_i16();
+        let h2 = self.l1 / 2;
+        // the float network's clamp(a, 0, 1) * clamp(b, 0, 1), from the int16 accumulator (255 = 1.0)
+        let mut t = [0f32; 1024];
+        let t = &mut t[..h2];
+        for j in 0..h2 {
+            let x = i32::from(a[j]).clamp(0, 255);
+            let y = i32::from(a[j + h2]).clamp(0, 255);
+            t[j] = (x * y) as f32 * (1.0 / 65025.0);
+        }
+        let (k, st) = (self.hid, stage.min(2));
+        let mut h0 = self.fc0_b[st].clone();
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            unsafe { fc0_columns_avx2(&self.fc0_w[st], t, &mut h0) };
+        } else {
+            fc0_columns(&self.fc0_w[st], t, &mut h0);
+        }
+        for y in h0.iter_mut() {
+            *y = y.clamp(0.0, 1.0);
+        }
+        let mut h1 = self.fc1_b[st].clone();
+        for (o, y) in h1.iter_mut().enumerate() {
+            let w = &self.fc1_w[st][o * k..(o + 1) * k];
+            *y += w.iter().zip(&h0).map(|(p, q)| p * q).sum::<f32>();
+            *y = y.clamp(0.0, 1.0);
+        }
+        let cell = cell.min(self.cells - 1);
+        prior.clear();
+        mean.clear();
+        for &op in opts {
+            let s = (op as usize).min(self.slots - 1);
+            let e = &self.emb[((st * self.cells + cell) * self.slots + s) * 3 * k..][..3 * k];
+            let bb = &self.bias[(st * self.slots + s) * 3..][..3];
+            prior.push(e[..k].iter().zip(&h1).map(|(p, q)| p * q).sum::<f32>() + bb[0]);
+            mean.push(e[k..2 * k].iter().zip(&h1).map(|(p, q)| p * q).sum::<f32>() + bb[1]);
+        }
+    }
+
+    /// The (stage, cell) [`Self::outputs`] wants for a step state's current variable (the RW_EXP_DUMP convention).
+    pub fn var_of(s: &crate::steps::StepState) -> (usize, usize) {
+        use crate::steps::Stage;
+        let (st, c) = match s.stage {
+            Stage::Fates => (0, s.enemies.get(s.idx)),
+            Stage::Moves => (1, s.friends.get(s.idx)),
+            _ => (2, s.spawn_cells.get(s.idx)),
+        };
+        (st, c.map_or(255, |&c| c as usize))
+    }
+}
+
+/// y += W^T t with W stored [j][o] (o fastest): one column per nonzero input (the clamped products are often 0).
+#[inline(always)]
+fn fc0_columns(wt: &[f32], t: &[f32], y: &mut [f32]) {
+    let k = y.len();
+    for (j, &x) in t.iter().enumerate() {
+        if x == 0.0 {
+            continue;
+        }
+        for (yy, &w) in y.iter_mut().zip(&wt[j * k..(j + 1) * k]) {
+            *yy += x * w;
+        }
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fc0_columns_avx2(wt: &[f32], t: &[f32], y: &mut [f32]) {
+    fc0_columns(wt, t, y)
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+
+    /// SLOT_DIR (slottrain.py --ft-from output: slot.bin, slot_parity.jsonl) and SLOT_NET (the n8.bin whose
+    /// transformer it was trained on): Rust outputs vs PyTorch's on the parity cases.
+    #[test]
+    #[ignore]
+    fn slot_parity() {
+        let (Ok(dir), Ok(netp)) = (std::env::var("SLOT_DIR"), std::env::var("SLOT_NET")) else {
+            eprintln!("set SLOT_DIR and SLOT_NET");
+            return;
+        };
+        let dir = std::path::Path::new(&dir);
+        let net = Net8::load(std::path::Path::new(&netp)).unwrap();
+        let sh = SlotHead::load(&dir.join("slot.bin")).unwrap();
+        let (mut worst_p, mut worst_m, mut n) = (0f32, 0f32, 0);
+        for l in std::fs::read_to_string(dir.join("slot_parity.jsonl"))
+            .unwrap()
+            .lines()
+        {
+            let c: serde_json::Value = serde_json::from_str(l).unwrap();
+            let mut feats: Vec<u16> = c["feats"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u16)
+                .collect();
+            feats.sort_unstable();
+            let mut acc = Acc::zeros(net.l1);
+            net.refresh(&feats, &mut acc);
+            let slots: Vec<u8> = c["slots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u8)
+                .collect();
+            let (mut p, mut m) = (Vec::new(), Vec::new());
+            sh.outputs(
+                &acc,
+                c["stage"].as_u64().unwrap() as usize,
+                c["cell"].as_u64().unwrap() as usize,
+                &slots,
+                &mut p,
+                &mut m,
+            );
+            for (k, (&pp, &mm)) in p.iter().zip(&m).enumerate() {
+                worst_p = worst_p.max((pp - c["prior"][k].as_f64().unwrap() as f32).abs());
+                worst_m = worst_m.max((mm - c["mean"][k].as_f64().unwrap() as f32).abs());
+                n += 1;
+            }
+        }
+        eprintln!("slot parity over {n} options: max |prior diff| {worst_p:.4}, max |mean diff| {worst_m:.4}");
+        assert!(n > 0 && worst_p < 0.1 && worst_m < 0.1);
+    }
+}
