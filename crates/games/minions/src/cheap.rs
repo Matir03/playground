@@ -79,6 +79,29 @@ pub struct CheapCfg {
     pub defer: bool,
     /// Cheap checks kept in the walk (raw_step_assumed's `lite`).
     pub lite: u8,
+    /// `et=1` (the user's design, 2026-10-31): energy tier 1 with partial
+    /// visits. A tier-1 visit descends the node's walk (its partial
+    /// commitments) by PUCT with the energies as priors; every walk option
+    /// keeps the visit count and mean of the tier-1 values backed up through
+    /// it (a visit to a turn is a visit to each of its prefixes); a leaf
+    /// that is already a tier-1 child goes one turn deeper, a new one is a
+    /// widening (no widening schedule). The pick is the most visited turn.
+    /// Needs `ws=1` and deferred legality.
+    pub et: bool,
+    /// et: an unvisited option's Q -- None: its NNUE value; Some(d): the
+    /// node's mean minus d (`uq=d`).
+    pub uq: Option<f32>,
+    /// `wq=1` (the user's rule, 2026-10-31): a walk node's Q is the max of
+    /// its live options' Qs -- a child node's Q, a tier-1 turn's Q (et), an
+    /// unvisited option's NNUE value -- with exhausted options (dead or
+    /// finished subtrees, illegal / already generated turns) left out.
+    /// Default on with et (wq=0: the mean of the tier-1 values through
+    /// each option); off in the old walk (max of generated turns).
+    pub wq: Option<bool>,
+    /// et `cal=1`: unvisited options' NNUE values shifted by the walk's mean
+    /// (tier-1 first value - NNUE value) over its turns valued so far (the
+    /// NNUE runs optimistic against the GPU).
+    pub cal: bool,
 }
 
 impl CheapCfg {
@@ -102,6 +125,10 @@ impl CheapCfg {
             necro: true,
             defer: true,
             lite: 1,
+            et: false,
+            uq: None,
+            wq: None,
+            cal: false,
         }
     }
 }
@@ -135,6 +162,15 @@ struct WNode {
     valid: bool,
     /// The last move: its options are declarations (leaves of the walk).
     last_move: bool,
+    /// et: per option, tier-1 visits through it and their value sum (walk
+    /// root mover), and the tier-1 child a leaf option became (NONE).
+    en: Vec<u32>,
+    ew: Vec<f32>,
+    t1: Vec<u32>,
+    /// wq: the node's Q (max over its live options), and per option the
+    /// tier-1 Q of the turn it became (et).
+    mq: f32,
+    lq: Vec<f32>,
 }
 
 /// Per tier-1 node: the walk over its turn's variables.
@@ -149,6 +185,12 @@ pub struct Walk {
     /// node): a descent carries a running one, updated from the stored
     /// feature lists.
     root_acc: Acc,
+    /// [`CheapCfg::et`], and the tier-1 child a descent ended at.
+    et: bool,
+    wq: bool,
+    hit: Option<u32>,
+    /// cal: the NNUE offset (sum of tier-1 minus NNUE, and its count).
+    off: (f32, u32),
     pub exhausted: bool,
     pub illegal: u32,
     pub exact: u32,
@@ -268,6 +310,10 @@ impl Walk {
             lite_level: cfg.lite,
             bias,
             root_acc: Acc::zeros(net.l1),
+            et: cfg.et,
+            wq: cfg.wq.unwrap_or(cfg.et),
+            hit: None,
+            off: (0.0, 0),
             exhausted: false,
             illegal: 0,
             exact: 0,
@@ -312,7 +358,13 @@ impl Walk {
         );
         let last_move = state.stage == Stage::Moves && state.idx + 1 == state.friends.len();
         let done = opts.is_empty();
+        let m = if self.et { opts.len() } else { 0 };
         self.nodes.push(WNode {
+            mq: vals.iter().copied().fold(-1.0f32, f32::max) + self.offset(),
+            lq: vec![0.0; m],
+            en: vec![0; m],
+            ew: vec![0.0; m],
+            t1: vec![NONE; m],
             kids: vec![NONE; opts.len()],
             state,
             feats,
@@ -371,6 +423,7 @@ impl Walk {
                 // can happen when a leaf option was finished via its own node
                 let p = path.clone();
                 self.finish(&p, x);
+                self.refresh_q(&p);
                 return None;
             }
             let v = &nd.vals;
@@ -383,10 +436,26 @@ impl Walk {
             let m = pl.iter().copied().fold(f32::MIN, f32::max);
             let z: f32 = pl.iter().map(|&a| ((a - m) / t2).exp()).sum();
             let sq = (nd.n as f32 + 1.0).sqrt();
+            // et: the node's mean over its visited options (unvisited FPU)
+            let (sw, sn) = nd
+                .en
+                .iter()
+                .zip(&nd.ew)
+                .fold((0f32, 0u32), |(w, n), (&k, &x)| (w + x, n + k));
+            let mean = if sn > 0 { sw / sn as f32 } else { 0.5 };
             let score = |a: usize| {
+                if self.et {
+                    let (n, q) = match nd.en[a] {
+                        _ if self.wq => (nd.en[a], self.opt_q(nd, a)),
+                        0 => (0, cfg.uq.map_or(v[a], |d| mean - d)),
+                        k => (k, nd.ew[a] / k as f32),
+                    };
+                    return q + cfg.c2 * ((pl[a] - m) / t2).exp() / z * sq / (1.0 + n as f32);
+                }
                 let (n, q) = match nd.kids[a] {
                     NONE => (0, v[a]),
                     c if self.nodes[c as usize].n == 0 => (0, v[a]),
+                    c if self.wq => (self.nodes[c as usize].n, self.nodes[c as usize].mq),
                     c => (
                         self.nodes[c as usize].n,
                         self.nodes[c as usize].best.max(0.0),
@@ -400,6 +469,11 @@ impl Walk {
                 .unwrap();
             path.push((x, i));
             if nd.last_move && !self.ws {
+                return Some((path, None));
+            }
+            if self.et && nd.t1[i] != NONE {
+                // a turn tier 1 already has: the visit goes on into it
+                self.hit = Some(nd.t1[i]);
                 return Some((path, None));
             }
             x = match nd.kids[i] {
@@ -439,6 +513,7 @@ impl Walk {
                 // an empty node (no options): a dead end
                 let p = path.clone();
                 self.finish(&p, x);
+                self.refresh_q(&p);
                 return None;
             }
         }
@@ -467,6 +542,7 @@ impl Walk {
             let pp = path[..path.len() - 1].to_vec();
             self.finish(&pp, p);
         }
+        self.refresh_q(path);
     }
 
     /// Tier-1 feedback (`fb=`): the turn at the end of `path` is now worth
@@ -533,6 +609,124 @@ impl Walk {
             }
             let pp = path[..j].to_vec();
             self.finish(&pp, q);
+        }
+        self.refresh_q(path);
+    }
+
+    /// et: one descent to a turn. Old(c): an existing tier-1 child; New: a
+    /// complete turn (next position, NNUE value) not yet checked exactly;
+    /// None: exhausted, or `max_tries` illegal descents in a row.
+    pub fn et_select(&mut self, net: &Net8, cx: &mut Ctx, cfg: &CheapCfg) -> EtSel {
+        for _ in 0..cfg.max_tries {
+            let Some((path, leaf)) = self.descend(net, cx, cfg) else {
+                if self.nodes[0].done {
+                    self.exhausted = true;
+                    return EtSel::None;
+                }
+                continue;
+            };
+            if let Some(c) = self.hit.take() {
+                return EtSel::Old(c, path);
+            }
+            let Some((s, r)) = leaf else {
+                return EtSel::None;
+            };
+            if r == RawStep::Illegal {
+                self.illegal += 1;
+                self.close(&path, None);
+                for j in (1..path.len()).rev() {
+                    let (q, _) = path[j];
+                    if self.nodes[q as usize].valid || self.nodes[q as usize].done {
+                        break;
+                    }
+                    self.lite += 1;
+                    if cfg.lite == 0 || self.nodes[q as usize].state.lite_feasible(cfg.lite >= 2) {
+                        break;
+                    }
+                    let pp = path[..j].to_vec();
+                    self.finish(&pp, q);
+                }
+                self.refresh_q(&path);
+                continue;
+            }
+            let &(p, i) = path.last().unwrap();
+            let v = self.nodes[p as usize].vals[i];
+            return EtSel::New(s.raw_finish(), v, path);
+        }
+        EtSel::None
+    }
+
+    /// wq: option `a`'s Q at `nd` (None: exhausted).
+    fn opt_q_live(&self, nd: &WNode, a: usize) -> Option<f32> {
+        match nd.kids[a] {
+            LEAF_DONE => None,
+            NONE if self.et && nd.t1[a] != NONE => Some(nd.lq[a]),
+            NONE => Some(nd.vals[a] + self.offset()),
+            k if self.nodes[k as usize].done => None,
+            k => Some(self.nodes[k as usize].mq),
+        }
+    }
+
+    /// cal: the mean tier-1 minus NNUE gap so far (0 without cal).
+    fn offset(&self) -> f32 {
+        match self.off {
+            (_, 0) => 0.0,
+            (s, n) => s / n as f32,
+        }
+    }
+
+    /// cal: a turn's first tier-1 value `v` against its NNUE value `nnue`.
+    pub fn calibrate(&mut self, v: f32, nnue: f32) {
+        self.off.0 += v - nnue;
+        self.off.1 += 1;
+    }
+
+    fn opt_q(&self, nd: &WNode, a: usize) -> f32 {
+        self.opt_q_live(nd, a).unwrap_or(-1.0)
+    }
+
+    /// wq: recompute the max Qs bottom-up along `path`.
+    pub fn refresh_q(&mut self, path: &[(u32, usize)]) {
+        if !self.wq {
+            return;
+        }
+        for &(q, _) in path.iter().rev() {
+            let nd = &self.nodes[q as usize];
+            let m = (0..nd.opts.len())
+                .filter_map(|a| self.opt_q_live(nd, a))
+                .fold(-1.0f32, f32::max);
+            self.nodes[q as usize].mq = m;
+        }
+    }
+
+    /// et: the turn at the end of `path` now has tier-1 Q `v` (walk root
+    /// mover's side).
+    pub fn et_leaf(&mut self, path: &[(u32, usize)], v: f32) {
+        if let Some(&(p, i)) = path.last() {
+            self.nodes[p as usize].lq[i] = v;
+        }
+        self.refresh_q(path);
+    }
+
+    /// et: the leaf at the end of `path` became tier-1 child `c`.
+    pub fn et_attach(&mut self, path: &[(u32, usize)], c: u32) {
+        let &(p, i) = path.last().unwrap();
+        self.nodes[p as usize].t1[i] = c;
+    }
+
+    /// et: a visit through `path` (virtual until its value is added).
+    pub fn et_visit(&mut self, path: &[(u32, usize)]) {
+        for &(q, i) in path {
+            let nd = &mut self.nodes[q as usize];
+            nd.n += 1;
+            nd.en[i] += 1;
+        }
+    }
+
+    /// et: a visit's value (walk root mover) through `path`.
+    pub fn et_value(&mut self, path: &[(u32, usize)], v: f32) {
+        for &(q, i) in path {
+            self.nodes[q as usize].ew[i] += v;
         }
     }
 
@@ -620,6 +814,7 @@ impl Walk {
                     let pp = path[..j].to_vec();
                     self.finish(&pp, q);
                 }
+                self.refresh_q(&path);
                 continue;
             }
             if r == RawStep::Illegal {
@@ -639,6 +834,7 @@ impl Walk {
                     let pp = path[..j].to_vec();
                     self.finish(&pp, q);
                 }
+                self.refresh_q(&path);
                 continue;
             }
             if !cfg.defer {
@@ -686,8 +882,16 @@ impl Walk {
     }
 }
 
+pub enum EtSel {
+    Old(u32, Vec<(u32, usize)>),
+    New(StepState, f32, Vec<(u32, usize)>),
+    None,
+}
+
 struct T1Node {
     state: StepState,
+    /// et: the sum of its visits' values (its mover's side).
+    w: f32,
     /// Value for this node's mover: the NNUE's estimate until the GPU's
     /// tier-1 value arrives (first descent), then the max backup.
     q: f32,
@@ -721,7 +925,11 @@ pub fn search(
     let net = cfg.net.as_ref();
     let mut cx = Ctx::new(net);
     let t0 = std::time::Instant::now();
+    if cfg.et {
+        return search_et(start, cfg, eval, n1, inflight);
+    }
     let mut nodes = vec![T1Node {
+        w: 0.0,
         state: start.clone(),
         q: 0.5,
         own: None,
@@ -877,6 +1085,7 @@ pub fn search(
                             let term = s.is_terminal().then(|| s.terminal_value());
                             let c = nodes.len() as u32;
                             nodes.push(T1Node {
+                                w: 0.0,
                                 q: term.unwrap_or(1.0 - v),
                                 own: term,
                                 v_in: v,
@@ -1143,5 +1352,300 @@ pub fn search(
     if cfg.defer {
         next.fix_assumed_ply(start);
     }
+    Ok((next, log))
+}
+
+/// [`CheapCfg::et`]: energy tier 1 with partial visits (see there). Each
+/// visit descends walks turn by turn until a turn the GPU has not valued
+/// (one row), a terminal or a node without turns; the batch's rows go out
+/// in one call, then each value is backed up as a mean through every tier-1
+/// node and every walk option (partial commitment) on its path.
+fn search_et(
+    start: &StepState,
+    cfg: &CheapCfg,
+    eval: &dyn crate::lattice::LatticeEval,
+    n1: u32,
+    inflight: usize,
+) -> anyhow::Result<(StepState, serde_json::Value)> {
+    let net = cfg.net.as_ref();
+    let mut cx = Ctx::new(net);
+    let t0 = std::time::Instant::now();
+    let fresh = |state: StepState, v_in: f32, wpath: Vec<(u32, usize)>| T1Node {
+        state,
+        w: 0.0,
+        q: 0.5,
+        own: None,
+        v_in,
+        n: 0,
+        children: Vec::new(),
+        walk: None,
+        trunk: None,
+        pool: Vec::new(),
+        check: Vec::new(),
+        wpath,
+        terminal: None,
+    };
+    let mut nodes = vec![fresh(start.clone(), 0.5, Vec::new())];
+    let (mut t_walk, mut t_gpu, mut t_check, mut t_necro) = (0f64, 0f64, 0f64, 0f64);
+    let (mut gpu_calls, mut gpu_batches, mut widens) = (0u64, 0u64, 0u64);
+    let (mut t1_illegal, mut necro_wins, mut collisions, mut stuck) = (0u64, 0u64, 0u64, 0u64);
+    let mut depth_sum = 0u64;
+    let gpu_vals =
+        |states: &[&StepState]| -> anyhow::Result<Vec<(f32, Option<crate::lattice::Trunk>)>> {
+            if cfg.head.is_some() {
+                Ok(eval
+                    .both(&[], states)?
+                    .1
+                    .into_iter()
+                    .map(|o| (o.v, o.trunk))
+                    .collect())
+            } else {
+                Ok(eval.value(states)?.into_iter().map(|v| (v, None)).collect())
+            }
+        };
+    let tg = std::time::Instant::now();
+    let (own, tr0) = gpu_vals(&[start])?.pop().unwrap();
+    t_gpu += tg.elapsed().as_secs_f64();
+    nodes[0].own = Some(own);
+    nodes[0].trunk = tr0;
+    nodes[0].n = 1;
+    nodes[0].w = own;
+    gpu_calls += 1;
+    // a visit's value `v` (for the mover at the end of `path`) through every
+    // tier-1 node and every walk option on the path
+    let backup = |nodes: &mut Vec<T1Node>, path: &[u32], mut v: f32| {
+        for k in (0..path.len()).rev() {
+            let y = path[k] as usize;
+            nodes[y].w += v;
+            nodes[y].q = nodes[y].w / nodes[y].n.max(1) as f32;
+            if k > 0 {
+                let par = path[k - 1] as usize;
+                let wp = std::mem::take(&mut nodes[y].wpath);
+                let qy = 1.0 - nodes[y].q;
+                if let Some(w) = nodes[par].walk.as_mut() {
+                    w.et_value(&wp, 1.0 - v);
+                    w.et_leaf(&wp, qy);
+                }
+                nodes[y].wpath = wp;
+            }
+            v = 1.0 - v;
+        }
+    };
+    let inflight = inflight.max(1);
+    let mut done = 0u32;
+    while done < n1 {
+        let want = (n1 - done).min(inflight as u32);
+        let mut rows: Vec<Vec<u32>> = Vec::new();
+        let mut known: Vec<(Vec<u32>, f32)> = Vec::new();
+        let mut tries = 0;
+        while (rows.len() + known.len()) < want as usize && tries < 4 * want {
+            tries += 1;
+            let mut path = vec![0u32];
+            let mut x = 0u32;
+            // None: a GPU row; Some(v): the visit's value is known
+            let mut val: Option<f32> = None;
+            let mut collided = false;
+            let mut illegal_here = 0u32;
+            let tw = std::time::Instant::now();
+            loop {
+                let nd = &nodes[x as usize];
+                if let Some(t) = nd.terminal {
+                    val = Some(t);
+                    break;
+                }
+                if nd.own.is_none() {
+                    // a turn already in this batch
+                    collided = true;
+                    break;
+                }
+                if nd.walk.is_none() {
+                    let bias = match (&cfg.head, nodes[x as usize].trunk.take()) {
+                        (Some(h), Some(t)) => Some(h.bias(&t)),
+                        _ => None,
+                    };
+                    let w = Walk::new(net, &mut cx, &nodes[x as usize].state, bias, cfg);
+                    nodes[x as usize].walk = Some(w);
+                }
+                let first = nodes[x as usize].children.first().copied();
+                let w = nodes[x as usize].walk.as_mut().unwrap();
+                let sel = if w.nodes[0].opts.is_empty() {
+                    // nothing to declare: its one turn
+                    match first {
+                        Some(c) => EtSel::Old(c, Vec::new()),
+                        None => match w.next_turn(net, &mut cx, cfg) {
+                            Some((s, v, _)) => EtSel::New(s, v, Vec::new()),
+                            None => EtSel::None,
+                        },
+                    }
+                } else {
+                    w.et_select(net, &mut cx, cfg)
+                };
+                match sel {
+                    EtSel::Old(c, _) => {
+                        x = c;
+                        path.push(c);
+                    }
+                    EtSel::New(s, v, wp) => {
+                        // the exact check at the turn's first tier-1 visit
+                        let tc = std::time::Instant::now();
+                        let legal = wp.is_empty() || s.turn_realizes_from(&nodes[x as usize].state);
+                        t_check += tc.elapsed().as_secs_f64();
+                        let c = nodes.len() as u32;
+                        let w = nodes[x as usize].walk.as_mut().unwrap();
+                        if !legal {
+                            t1_illegal += 1;
+                            w.close(&wp, None);
+                            w.resolve(&wp, false);
+                            illegal_here += 1;
+                            if illegal_here >= cfg.max_tries {
+                                // nothing legal found this visit: the node at its own value
+                                stuck += 1;
+                                val = Some(nodes[x as usize].own.unwrap());
+                                break;
+                            }
+                            continue;
+                        }
+                        if !wp.is_empty() {
+                            w.resolve(&wp, true);
+                        }
+                        widens += 1;
+                        if !wp.is_empty() {
+                            w.et_attach(&wp, c);
+                        }
+                        let mut t = fresh(s, v, wp);
+                        if t.state.is_terminal() {
+                            t.terminal = Some(t.state.terminal_value());
+                        } else if cfg.necro {
+                            let tn = std::time::Instant::now();
+                            if crate::lattice::necro_kill(&t.state).is_ok() {
+                                necro_wins += 1;
+                                t.terminal = Some(1.0);
+                            }
+                            t_necro += tn.elapsed().as_secs_f64();
+                        }
+                        if let Some(tv) = t.terminal {
+                            t.own = Some(tv);
+                            val = Some(tv);
+                        }
+                        nodes.push(t);
+                        nodes[x as usize].children.push(c);
+                        path.push(c);
+                        break;
+                    }
+                    EtSel::None => {
+                        // no (legal) turn found: the node at its own value
+                        stuck += 1;
+                        val = Some(nodes[x as usize].own.unwrap());
+                        break;
+                    }
+                }
+            }
+            t_walk += tw.elapsed().as_secs_f64();
+            if collided {
+                collisions += 1;
+                continue;
+            }
+            // the visit counts (virtually, until its value comes back)
+            for k in 0..path.len() {
+                let y = path[k] as usize;
+                nodes[y].n += 1;
+                if k > 0 {
+                    let par = path[k - 1] as usize;
+                    let wp = std::mem::take(&mut nodes[y].wpath);
+                    if let Some(w) = nodes[par].walk.as_mut() {
+                        w.et_visit(&wp);
+                    }
+                    nodes[y].wpath = wp;
+                }
+            }
+            depth_sum += path.len() as u64 - 1;
+            match val {
+                Some(v) => known.push((path, v)),
+                None => rows.push(path),
+            }
+        }
+        if rows.is_empty() && known.is_empty() {
+            // nothing selectable (collisions only, or nothing legal)
+            done += want;
+            continue;
+        }
+        for (path, v) in known.drain(..) {
+            backup(&mut nodes, &path, v);
+            done += 1;
+        }
+        if rows.is_empty() {
+            continue;
+        }
+        let states: Vec<&StepState> = rows
+            .iter()
+            .map(|p| &nodes[*p.last().unwrap() as usize].state)
+            .collect();
+        let tg = std::time::Instant::now();
+        let vals = gpu_vals(&states)?;
+        t_gpu += tg.elapsed().as_secs_f64();
+        gpu_calls += rows.len() as u64;
+        gpu_batches += 1;
+        for (path, (v, tr)) in rows.iter().zip(vals) {
+            let x = *path.last().unwrap() as usize;
+            nodes[x].own = Some(v);
+            nodes[x].trunk = tr;
+            if cfg.cal && path.len() >= 2 {
+                // its value against its NNUE value, both on the parent mover's side
+                let par = path[path.len() - 2] as usize;
+                let nnue = nodes[x].v_in;
+                if let Some(w) = nodes[par].walk.as_mut() {
+                    w.calibrate(1.0 - v, nnue);
+                }
+            }
+            backup(&mut nodes, path, v);
+            done += 1;
+        }
+    }
+    // the most visited (then best) root turn
+    let b = nodes[0]
+        .children
+        .iter()
+        .copied()
+        .max_by(|&a, &c| {
+            let (na, nc) = (&nodes[a as usize], &nodes[c as usize]);
+            na.n.cmp(&nc.n).then((1.0 - na.q).total_cmp(&(1.0 - nc.q)))
+        })
+        .ok_or_else(|| anyhow::anyhow!("cheap search: no legal turn found"))?;
+    let root = &nodes[0];
+    let mut ns: Vec<u32> = root.children.iter().map(|&c| nodes[c as usize].n).collect();
+    ns.sort_unstable_by(|a, c| c.cmp(a));
+    let log = serde_json::json!({
+        "et": true,
+        "visits": root.n,
+        "kids": root.children.len(),
+        "kids_valued": root.children.iter().filter(|&&c| nodes[c as usize].own.is_some()).count(),
+        "deep_visits": root.children.iter().map(|&c| nodes[c as usize].n.saturating_sub(1)).sum::<u32>(),
+        "top_n": ns.iter().take(5).collect::<Vec<_>>(),
+        "mean_depth": depth_sum as f64 / root.n.max(1) as f64,
+        "t1_nodes": nodes.len(),
+        "walk_nodes": nodes.iter().filter_map(|t| t.walk.as_ref()).map(|w| w.nodes.len()).sum::<usize>(),
+        "value": 1.0 - nodes[b as usize].q,
+        "root_mean": root.q,
+        "secs": t0.elapsed().as_secs_f64(),
+        "gpu_calls": gpu_calls,
+        "gpu_batches": gpu_batches,
+        "widens": widens,
+        "collisions": collisions,
+        "stuck": stuck,
+        "t1_illegal": t1_illegal,
+        "necro_wins": necro_wins,
+        "t_necro": t_necro,
+        "t_check": t_check,
+        "t_walk": t_walk,
+        "t_gpu": t_gpu,
+        "nnue_evals": cx.evals,
+        "root_illegal": root.walk.as_ref().map_or(0, |w| w.illegal),
+        "picked_n": nodes[b as usize].n,
+        "picked_q": 1.0 - nodes[b as usize].q,
+        "picked_nnue": nodes[b as usize].v_in,
+        "played": crate::lattice_ui::turn_label(start, &nodes[b as usize].state),
+    });
+    let mut next = nodes[b as usize].state.clone();
+    next.fix_assumed_ply(start);
     Ok((next, log))
 }

@@ -794,6 +794,9 @@ enum Cmd {
         b_from: Option<String>,
         #[arg(long, default_value_t = 16)]
         inflight: usize,
+        /// A's visits in flight (default: --inflight; B and the reference keep that).
+        #[arg(long)]
+        inflight_a: Option<usize>,
         #[arg(long, default_value_t = 8)]
         threads: usize,
         #[arg(long, default_value_t = 1)]
@@ -1760,6 +1763,10 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
                     "fb" => c.fb = x as u8,
                     "ws" => c.ws = x != 0.0,
                     "nk" => c.necro = x != 0.0,
+                    "et" => c.et = x != 0.0,
+                    "cal" => c.cal = x != 0.0,
+                    "wq" => c.wq = Some(x != 0.0),
+                    "uq" => c.uq = (x >= 0.0).then_some(x as f32),
                     _ => anyhow::bail!("cheap option {k}?"),
                 }
             }
@@ -2600,7 +2607,7 @@ async fn main() -> anyhow::Result<()> {
             }
             println!("{n} cases: max |kid value error| {ek:.2e}, max |node value error| {en:.2e}");
         }
-        Cmd::TurnCompare { positions, first, count, a, b, reference, n1_a, n1_b, n1_ref, b_from, inflight, threads, seed } => {
+        Cmd::TurnCompare { positions, first, count, a, b, reference, n1_a, n1_b, n1_ref, b_from, inflight, inflight_a, threads, seed } => {
             let mut bmap: std::collections::HashMap<u64, serde_json::Value> = Default::default();
             if let Some(f) = &b_from {
                 for l in std::fs::read_to_string(f)?.lines() {
@@ -2615,7 +2622,7 @@ async fn main() -> anyhow::Result<()> {
             let pos = minions_engine::latgen::load_pool(std::path::Path::new(&positions))?;
             let tmp = std::env::temp_dir().join(format!("turn_compare_{}.jsonl", std::process::id()));
             minions_engine::stepsp::set_match_log(&tmp)?;
-            let pa = lattice_play(&a, n1_a, inflight)?.1.ok_or_else(|| anyhow::anyhow!("--a is not a lattice player"))?;
+            let pa = lattice_play(&a, n1_a, inflight_a.unwrap_or(inflight))?.1.ok_or_else(|| anyhow::anyhow!("--a is not a lattice player"))?;
             let pb = lattice_play(&b, n1_b, inflight)?.1.ok_or_else(|| anyhow::anyhow!("--b is not a lattice player"))?;
             let pr = lattice_play(&reference, n1_ref, inflight)?.1.ok_or_else(|| anyhow::anyhow!("--reference is not a lattice player"))?;
             let idx: Vec<usize> = (first..(first + count).min(pos.len())).collect();
