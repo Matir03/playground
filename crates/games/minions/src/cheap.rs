@@ -171,6 +171,11 @@ struct WNode {
     /// tier-1 Q of the turn it became (et).
     mq: f32,
     lq: Vec<f32>,
+    /// wq: the node's seed -- its initial value (the NNUE's value of it from
+    /// its parent; at the walk root the tier-1 node's GPU value): every
+    /// unvisited option's Q (the user's rule, 2026-10-31).
+    seed: f32,
+    seed_nnue: bool,
 }
 
 /// Per tier-1 node: the walk over its turn's variables.
@@ -303,6 +308,7 @@ impl Walk {
         root: &StepState,
         bias: Option<Vec<i16>>,
         cfg: &CheapCfg,
+        seed: f32,
     ) -> Walk {
         let mut w = Walk {
             nodes: Vec::new(),
@@ -325,7 +331,7 @@ impl Walk {
         if let Some(b) = &w.bias {
             acc.add_i16(b);
         }
-        w.push(net, cx, root.clone(), feats, &acc);
+        w.push(net, cx, root.clone(), feats, &acc, seed, false);
         w.root_acc = acc;
         w
     }
@@ -337,6 +343,8 @@ impl Walk {
         state: StepState,
         feats: Vec<u16>,
         acc: &Acc,
+        seed: f32,
+        seed_nnue: bool,
     ) -> u32 {
         let opts = if matches!(state.stage, Stage::Fates | Stage::Moves)
             || (self.ws && state.stage == Stage::Spawns)
@@ -360,7 +368,9 @@ impl Walk {
         let done = opts.is_empty();
         let m = if self.et { opts.len() } else { 0 };
         self.nodes.push(WNode {
-            mq: vals.iter().copied().fold(-1.0f32, f32::max) + self.offset(),
+            mq: seed + if seed_nnue { self.offset() } else { 0.0 },
+            seed,
+            seed_nnue,
             lq: vec![0.0; m],
             en: vec![0; m],
             ew: vec![0.0; m],
@@ -491,9 +501,10 @@ impl Walk {
                         return Some((path, Some((c, r))));
                     }
                     let cf = feats_of(&c);
+                    let sd = nd.vals[i];
                     diff(&nd.feats, &cf, &mut cx.add, &mut cx.sub);
                     net.update(cx.isa, &run, &cx.add, &cx.sub, &mut nxt);
-                    let k = self.push(net, cx, c, cf, &nxt);
+                    let k = self.push(net, cx, c, cf, &nxt, sd, true);
                     self.nodes[x as usize].kids[i] = k;
                     k
                 }
@@ -661,7 +672,7 @@ impl Walk {
         match nd.kids[a] {
             LEAF_DONE => None,
             NONE if self.et && nd.t1[a] != NONE => Some(nd.lq[a]),
-            NONE => Some(nd.vals[a] + self.offset()),
+            NONE => Some(nd.seed + if nd.seed_nnue { self.offset() } else { 0.0 }),
             k if self.nodes[k as usize].done => None,
             k => Some(self.nodes[k as usize].mq),
         }
@@ -1052,7 +1063,8 @@ pub fn search(
                             (Some(h), Some(t)) => Some(h.bias(&t)),
                             _ => None,
                         };
-                        let w = Walk::new(net, &mut cx, &nodes[x as usize].state, bias, cfg);
+                        let sd = nodes[x as usize].own.unwrap_or(0.5);
+                        let w = Walk::new(net, &mut cx, &nodes[x as usize].state, bias, cfg, sd);
                         nodes[x as usize].walk = Some(w);
                     }
                     let tw = std::time::Instant::now();
@@ -1463,7 +1475,8 @@ fn search_et(
                         (Some(h), Some(t)) => Some(h.bias(&t)),
                         _ => None,
                     };
-                    let w = Walk::new(net, &mut cx, &nodes[x as usize].state, bias, cfg);
+                    let sd = nodes[x as usize].own.unwrap_or(0.5);
+                    let w = Walk::new(net, &mut cx, &nodes[x as usize].state, bias, cfg, sd);
                     nodes[x as usize].walk = Some(w);
                 }
                 let first = nodes[x as usize].children.first().copied();
