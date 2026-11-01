@@ -105,6 +105,9 @@ pub struct CheapCfg {
     /// wq `fr=d`: an unvisited option's Q is its parent's seed minus d (an
     /// FPU reduction; 0 = the user's rule as stated).
     pub fr: f32,
+    /// et pick (`pk=`): 0 most visited; 1 best mean among turns with >= 2
+    /// visits; 2 best lower bound mean - 0.1/sqrt(n).
+    pub pick: u8,
 }
 
 impl CheapCfg {
@@ -133,6 +136,7 @@ impl CheapCfg {
             wq: None,
             cal: false,
             fr: 0.0,
+            pick: 0,
         }
     }
 }
@@ -1621,16 +1625,36 @@ fn search_et(
             done += 1;
         }
     }
-    // the most visited (then best) root turn
-    let b = nodes[0]
-        .children
+    // the pick (pk=): most visited (then best), best mean (>= 2 visits) or
+    // best lower bound; values on the root mover's side
+    let kids = &nodes[0].children;
+    let val = |c: u32| 1.0 - nodes[c as usize].q;
+    let most = kids
         .iter()
         .copied()
         .max_by(|&a, &c| {
             let (na, nc) = (&nodes[a as usize], &nodes[c as usize]);
-            na.n.cmp(&nc.n).then((1.0 - na.q).total_cmp(&(1.0 - nc.q)))
+            na.n.cmp(&nc.n).then(val(a).total_cmp(&val(c)))
         })
         .ok_or_else(|| anyhow::anyhow!("cheap search: no legal turn found"))?;
+    let b = match cfg.pick {
+        1 => kids
+            .iter()
+            .copied()
+            .filter(|&c| nodes[c as usize].n >= 2)
+            .max_by(|&a, &c| val(a).total_cmp(&val(c)))
+            .unwrap_or(most),
+        2 => kids
+            .iter()
+            .copied()
+            .filter(|&c| nodes[c as usize].own.is_some())
+            .max_by(|&a, &c| {
+                let lb = |x: u32| val(x) - 0.1 / (nodes[x as usize].n.max(1) as f32).sqrt();
+                lb(a).total_cmp(&lb(c))
+            })
+            .unwrap_or(most),
+        _ => most,
+    };
     let root = &nodes[0];
     let mut ns: Vec<u32> = root.children.iter().map(|&c| nodes[c as usize].n).collect();
     ns.sort_unstable_by(|a, c| c.cmp(a));
@@ -1663,6 +1687,8 @@ fn search_et(
         "picked_n": nodes[b as usize].n,
         "picked_q": 1.0 - nodes[b as usize].q,
         "picked_nnue": nodes[b as usize].v_in,
+        "most_n": nodes[most as usize].n,
+        "most_q": val(most),
         "played": crate::lattice_ui::turn_label(start, &nodes[b as usize].state),
     });
     let mut next = nodes[b as usize].state.clone();
