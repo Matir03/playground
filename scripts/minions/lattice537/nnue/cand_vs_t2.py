@@ -10,9 +10,12 @@ import minions_t1tree as mt
 K = [1, 4, 16, 64, 256, 1024, 2048]
 R, T = {k: [] for k in K}, {k: [] for k in K}
 n = 0
+ev = wd = ru = 0
 for l in open(sys.argv[1]):
     r = json.loads(l)
-    s = (r.get("a_log") or {}).get("root_seq")
+    a = r.get("a_log") or {}
+    ev += a.get("nnue_evals", 0); wd += a.get("widens", 0); ru += a.get("reuses", 0)
+    s = a.get("root_seq")
     p = f"{sys.argv[2]}/pos_{r['pos']:04d}.bin.zst"
     if not s or not os.path.exists(p):
         continue
@@ -25,7 +28,7 @@ for l in open(sys.argv[1]):
     for k in K:
         if len(rv) >= k: R[k].append(rv[:k].max())
         if len(tv) >= k: T[k].append(tv[:k].max())
-print(f"{n} positions")
+print(f"{n} positions; NNUE evals per widening {ev / max(wd, 1):.0f}; reuse share {ru / max(wd, 1):.2f}")
 print(f"{'k':>5s} {'NNUE best-of-k':>16s} {'tier-2 best-of-k':>17s}")
 for k in K:
     f = lambda a: f"{np.mean(a):.3f} ({len(a)})" if a else "-"

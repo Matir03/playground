@@ -124,6 +124,11 @@ pub struct CheapCfg {
     /// leaf turn's value one forward when it is reached. Same search, about
     /// half the layer-stack work.
     pub lazy: bool,
+    /// `rp=p` (qprp2's rp2 in the walk): with probability p a widening starts
+    /// at the declaration-complete walk node of a Thompson-drawn GPU-valued
+    /// child (its spawns re-drawn; ws=1): a new turn sharing a long prefix,
+    /// a few new walk nodes instead of ~10.
+    pub rp: f32,
 }
 
 impl CheapCfg {
@@ -157,6 +162,7 @@ impl CheapCfg {
             shk: 8,
             log_seq: false,
             lazy: false,
+            rp: 0.0,
         }
     }
 }
@@ -222,6 +228,8 @@ pub struct Walk {
     et: bool,
     wq: bool,
     hit: Option<u32>,
+    /// rp: the prefix the next descent starts from (taken by it).
+    pub start: Option<Vec<(u32, usize)>>,
     /// [`CheapCfg::lazy`] (in force).
     lazy: bool,
     /// [`CheapCfg::fr`].
@@ -356,6 +364,7 @@ impl Walk {
             et: cfg.et,
             wq: cfg.wq.unwrap_or(cfg.et),
             hit: None,
+            start: None,
             lazy: cfg.lazy && cfg.ws && cfg.wq.unwrap_or(cfg.et) && net.stacks.len() >= 8,
             fr: cfg.fr,
             off: (0.0, 0),
@@ -461,6 +470,33 @@ impl Walk {
         let mut x = 0u32;
         // the running accumulator (node x's) and a scratch one
         let (mut run, mut nxt) = (self.root_acc.clone(), Acc::zeros(net.l1));
+        if let Some(pre) = self.start.take() {
+            // rp: start below a prefix (the accumulator carried along it)
+            let mut y = 0u32;
+            let mut ok = !pre.is_empty();
+            for &(q, i) in &pre {
+                let k = self.nodes[q as usize].kids[i];
+                if q != y || k == NONE || k == LEAF_DONE || self.nodes[k as usize].done {
+                    ok = false;
+                    break;
+                }
+                diff(
+                    &self.nodes[q as usize].feats,
+                    &self.nodes[k as usize].feats,
+                    &mut cx.add,
+                    &mut cx.sub,
+                );
+                net.update(cx.isa, &run, &cx.add, &cx.sub, &mut nxt);
+                std::mem::swap(&mut run, &mut nxt);
+                y = k;
+            }
+            if ok {
+                path = pre;
+                x = y;
+            } else {
+                run = self.root_acc.clone();
+            }
+        }
         loop {
             let nd = &self.nodes[x as usize];
             let live: Vec<usize> = (0..nd.opts.len())
@@ -1022,6 +1058,8 @@ pub fn search(
     let mut pool_k = cfg.pool_k as f32;
     let mut pooled = 0u64;
     let (mut t_check, mut t1_illegal) = (0f64, 0u64);
+    let mut reuses = 0u64;
+    let mut rng = Rng(start.salt | 1);
     let (mut t_necro, mut necro_wins) = (0f64, 0u64);
     let tg = std::time::Instant::now();
     // tier-1 values, and trunk images when there is a trunk head
@@ -1130,6 +1168,31 @@ pub fn search(
                         let w = Walk::new(net, &mut cx, &nodes[x as usize].state, bias, cfg, sd);
                         nodes[x as usize].walk = Some(w);
                     }
+                    if cfg.rp > 0.0 && rng.f() < cfg.rp {
+                        // Thompson draw over the GPU-valued children with a prefix
+                        let mut best: Option<(f32, u32)> = None;
+                        for &c in &nodes[x as usize].children {
+                            let n = &nodes[c as usize];
+                            if n.own.is_none() || n.wpath.is_empty() || n.terminal.is_some() {
+                                continue;
+                            }
+                            let t = (1.0 - n.q) + 0.1 / ((n.n + 1) as f32).sqrt() * rng.gauss();
+                            if best.map_or(true, |(b, _)| t > b) {
+                                best = Some((t, c));
+                            }
+                        }
+                        if let Some((_, c)) = best {
+                            let w = nodes[x as usize].walk.as_ref().unwrap();
+                            let wp = &nodes[c as usize].wpath;
+                            if let Some(d) =
+                                wp.iter().position(|&(q, _)| w.nodes[q as usize].last_move)
+                            {
+                                let pre = wp[..=d].to_vec();
+                                nodes[x as usize].walk.as_mut().unwrap().start = Some(pre);
+                                reuses += 1;
+                            }
+                        }
+                    }
                     let tw = std::time::Instant::now();
                     let nd = &mut nodes[x as usize];
                     let got = if cfg.pool_k == 0 {
@@ -1169,7 +1232,11 @@ pub fn search(
                                 walk: None,
                                 trunk: None,
                                 pool: Vec::new(),
-                                wpath: if cfg.fb > 0 { chk.clone() } else { Vec::new() },
+                                wpath: if cfg.fb > 0 || cfg.rp > 0.0 {
+                                    chk.clone()
+                                } else {
+                                    Vec::new()
+                                },
                                 check: if term.is_some() { Vec::new() } else { chk },
                                 terminal: term,
                                 state: s,
@@ -1412,6 +1479,7 @@ pub fn search(
         "gpu_batches": gpu_batches,
         "widens": widens,
         "t1_illegal": t1_illegal,
+        "reuses": reuses,
         "necro_wins": necro_wins,
         "t_necro": t_necro,
         "t_check": t_check,
@@ -1816,4 +1884,25 @@ fn search_et(
     let mut next = nodes[b as usize].state.clone();
     next.fix_assumed_ply(start);
     Ok((next, log))
+}
+
+/// A small xorshift generator (rp's Thompson draws).
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn f(&mut self) -> f32 {
+        (self.next() >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    fn gauss(&mut self) -> f32 {
+        let (u, v) = (self.f().max(1e-7), self.f());
+        (-2.0 * u.ln()).sqrt() * (std::f32::consts::TAU * v).cos()
+    }
 }
