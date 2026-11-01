@@ -29,5 +29,21 @@ if [ -f $O/s3/slot.bin ]; then
   [ -f $O/g15_s3.done ] || { python3 $S/chunked_match.py $BIN steps-match --a "$A" --b "$Q" --n1 2000 --n1-b 800 --pairs 32 --threads 32 --seed 9931 \
     --lattice-inflight 16 --openings $D/openings_even256.bin --even-bid --game-log $O/g15_s3.jsonl > $O/g15_s3.log 2>&1 && touch $O/g15_s3.done; }
   echo "$(date +%H:%M) night7 games slot walk s3 (A 2000 vs B 800; per-child seed-rule walk 0.328): $(grep '^A score' $O/g15_s3.log || tail -1 $O/g15_s3.log) | s/turn: $($PY $S/nnue/secs_per_visit.py $O/g15_s3.jsonl | tr '\n' ' ')" >> $R
+  # NNUE-CDF screening (user: save GPU visits with the NNUE's distribution): scr 0.05 / 0.15, same walk and visits
+  for scr in 0.05 0.15; do
+    As="pw=16/0.5:cheap=1.0,lite=2,fpu=0,ws=1,wq=1,lz=1,slot=$O/s3/slot.bin,scr=$scr@$O/m5e/n8.bin:$G"
+    [ -f $O/g15_s3scr$scr.done ] || { python3 $S/chunked_match.py $BIN steps-match --a "$As" --b "$Q" --n1 2000 --n1-b 800 --pairs 32 --threads 32 \
+      --seed 9941 --lattice-inflight 16 --openings $D/openings_even256.bin --even-bid --game-log $O/g15_s3scr$scr.jsonl > $O/g15_s3scr$scr.log 2>&1 \
+      && touch $O/g15_s3scr$scr.done; }
+    sh=$(python3 -c "
+import json
+g=s=n=0
+for l in open('$O/g15_s3scr$scr.jsonl'):
+    for t in json.loads(l)['turns']:
+        se=t.get('search') or {}
+        if t.get('mover')=='a' and 'screened' in se: s+=se['screened']; g+=se.get('gpu_calls',0); n+=1
+print(f'screened {s/max(n,1):.0f}/turn, gpu calls {g/max(n,1):.0f}/turn over {n} turns')" 2>&1 | tail -1)
+    echo "$(date +%H:%M) night7 games slot walk s3 + screening scr=$scr (A 2000 vs B 800): $(grep '^A score' $O/g15_s3scr$scr.log || tail -1 $O/g15_s3scr$scr.log) | $sh | s/turn: $($PY $S/nnue/secs_per_visit.py $O/g15_s3scr$scr.jsonl | tr '\n' ' ')" >> $R
+  done
 fi
 echo "$(date +%H:%M) night7 done" >> $R
