@@ -11,7 +11,7 @@ while pgrep -x night7.sh > /dev/null || pgrep -x t1sweep.sh > /dev/null || pgrep
 SMI=/mnt/c/WINDOWS/system32/nvidia-smi.exe
 PROD="pw=16/0.5:quickp:t1x=bp=inf+rp=0.5+rl=2:vprior=100:$G"
 CHEAP="pw=16/0.5:cheap=1.0,lite=2,fpu=0,ws=1,wq=1,lz=1@$O/m5e/n8.bin:$G"
-for v in "prod|$PROD|1024|800" "cheap1024|$CHEAP|1024|2000" "cheap256|$CHEAP|256|2000" "cheap4096|$CHEAP|4096|2000"; do
+for v in "prod|$PROD|1024|800" "cheap1024|$CHEAP|1024|2000" "cheap256|$CHEAP|256|2000" "cheap512|$CHEAP|512|2000" "cheap4096|$CHEAP|4096|2000"; do
   IFS='|' read -r name spec mr n1 <<< "$v"
   log=$O/gpucap_$name.log; [ -s $log ] && grep -q "^runner:" $log && continue
   ( while true; do $SMI --query-gpu=utilization.gpu,power.draw,clocks.sm --format=csv,noheader,nounits 2>/dev/null; sleep 2; done ) > $O/gpucap_$name.smi &
