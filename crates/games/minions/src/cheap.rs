@@ -37,6 +37,10 @@ pub struct CheapCfg {
     pub tau1: f32,
     pub pw_c: f32,
     pub pw_alpha: f32,
+    /// `pwi=`: the widening constant below the root (pw_c then applies at the root only). Wide interior widening
+    /// costs a walk turn per child at every interior node (2026-11-01: pw64 everywhere built up to 15 GB of walks
+    /// in one search); None: pw_c everywhere.
+    pub pwi: Option<f32>,
     /// Walk descents per widening before giving up (illegal / exhausted).
     pub max_tries: u32,
     /// Value every new turn by the GPU's tier-1 net at its widening (one
@@ -156,6 +160,7 @@ impl CheapCfg {
             c1: 1.5,
             tau1: 0.05,
             pw_c: 16.0,
+            pwi: None,
             pw_alpha: 0.5,
             max_tries: 32,
             gpu_widen: false,
@@ -1248,7 +1253,12 @@ pub fn search(
                 // Widenings are free (NNUE-valued turns, no GPU): fill the node up
                 // to its progressive-widening limit, then select; a visit is one
                 // GPU call (the first descent into a turn).
-                let k = (pw_c * ((nd.n + 1) as f32).powf(cfg.pw_alpha)).ceil() as usize;
+                let c = if x == 0 {
+                    pw_c
+                } else {
+                    cfg.pwi.unwrap_or(pw_c)
+                };
+                let k = (c * ((nd.n + 1) as f32).powf(cfg.pw_alpha)).ceil() as usize;
                 while nodes[x as usize].children.len() < k
                     && (nodes[x as usize]
                         .walk
