@@ -6,7 +6,7 @@ cd /home/matir/playground
 source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; O=$D/nnue8; S=scripts/minions/lattice537; G=$D/nets/gen1365; BIN=$O/minions-engine.slot
 R=$O/results.txt; PY=python/.venv/bin/python
-while pgrep -x night11.sh > /dev/null || pgrep -x night10.sh > /dev/null || pgrep -x night8.sh > /dev/null || pgrep -x night5.sh > /dev/null; do sleep 60; done
+while pgrep -x night5b.sh > /dev/null || pgrep -x night11.sh > /dev/null || pgrep -x night10.sh > /dev/null || pgrep -x night8.sh > /dev/null || pgrep -x night5.sh > /dev/null; do sleep 60; done
 Q="pw=16/0.5:quickp:t1x=bp=inf+rp=0.5+rl=2:vprior=100:$G"
 best=$(grep "night5 tc v_" $R | sed 's/.*night5 tc \(v_[a-z0-9]*\):.*A-B \([-+0-9.]*\) .*/\2 \1/' | sort -gr | head -2 | cut -d' ' -f2)
 echo "$(date +%H:%M) night12 games for: $(echo $best)" >> $R
