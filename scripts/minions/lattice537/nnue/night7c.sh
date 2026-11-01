@@ -5,7 +5,7 @@
 cd /home/matir/playground
 D=data/models/minions/lattice537; O=$D/nnue8; S=scripts/minions/lattice537; G=$D/nets/gen1365; BIN=$O/minions-engine.slot
 R=$O/results.txt; PY=python/.venv/bin/python
-while pgrep -x eqwide.sh > /dev/null || pgrep -x night7b.sh > /dev/null; do sleep 60; done
+while pgrep -x night7b.sh > /dev/null; do sleep 60; done
 [ -f $O/s6/slot.pt ] || $PY $S/nnue/slottrain.py --data $O/rows_slot.bin $O/rows_slot2.bin --out $O/s6 --epochs 8 --batch 2048 --lr 2e-3 --threads 8 \
   --ft-from $O/m5e/n8.pt --delta --hid 64 > $O/s6.log 2>&1
 echo "$(date +%H:%M) night7c slot head + delta s6 (hid 64, 8 epochs): $(grep '^step' $O/s6.log | tail -1 | cut -d'|' -f2-)" >> $R
