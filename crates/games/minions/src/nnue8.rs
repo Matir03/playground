@@ -957,6 +957,21 @@ impl SlotHead {
         prior: &mut Vec<f32>,
         mean: &mut Vec<f32>,
     ) {
+        self.outputs_sd(acc, stage, cell, opts, prior, mean, None)
+    }
+
+    /// [`Self::outputs`], also each option's value sd (logit scale, exp of the log-sd head) into `sd`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn outputs_sd(
+        &self,
+        acc: &Acc,
+        stage: usize,
+        cell: usize,
+        opts: &[u8],
+        prior: &mut Vec<f32>,
+        mean: &mut Vec<f32>,
+        mut sd: Option<&mut Vec<f32>>,
+    ) {
         let a = acc.as_i16();
         let h2 = self.l1 / 2;
         // the float network's clamp(a, 0, 1) * clamp(b, 0, 1), from the int16 accumulator (255 = 1.0)
@@ -999,12 +1014,24 @@ impl SlotHead {
         let cell = cell.min(self.cells - 1);
         prior.clear();
         mean.clear();
+        if let Some(v) = sd.as_deref_mut() {
+            v.clear();
+        }
         for &op in opts {
             let s = (op as usize).min(self.slots - 1);
             let e = &self.emb[((st * self.cells + cell) * self.slots + s) * 3 * k..][..3 * k];
             let bb = &self.bias[(st * self.slots + s) * 3..][..3];
             prior.push(e[..k].iter().zip(&h1).map(|(p, q)| p * q).sum::<f32>() + bb[0]);
             mean.push(e[k..2 * k].iter().zip(&h1).map(|(p, q)| p * q).sum::<f32>() + bb[1]);
+            if let Some(v) = sd.as_deref_mut() {
+                let ls = e[2 * k..3 * k]
+                    .iter()
+                    .zip(&h1)
+                    .map(|(p, q)| p * q)
+                    .sum::<f32>()
+                    + bb[2];
+                v.push(ls.clamp(-5.0, 3.0).exp());
+            }
         }
     }
 

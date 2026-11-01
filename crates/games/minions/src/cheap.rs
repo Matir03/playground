@@ -62,6 +62,10 @@ pub struct CheapCfg {
     pub bsn: bool,
     pub ts_a: f32,
     pub ts_b: f32,
+    /// > 0 (user 2026-11-01: CDFs on the NNUE's output to save GPU visits; needs a slot head): a descent that would
+    /// spend a GPU call on an unvisited turn backs up without one when P(its value > the best GPU-valued sibling)
+    /// < scr, from the NNUE value and the slot head's sd (logit scale). Re-checked at every selection.
+    pub scr: f32,
     /// The trunk head (n8head.bin beside the net): each tier-1 node's walk
     /// starts from an accumulator biased by its trunk image's projection.
     pub head: Option<Arc<crate::nnue8::TrunkHead>>,
@@ -158,6 +162,7 @@ impl CheapCfg {
             bsn: false,
             ts_a: 0.0135,
             ts_b: 0.0009,
+            scr: 0.0,
             head: None,
             slot: None,
             fb: 0,
@@ -200,6 +205,8 @@ struct WNode {
     vals: Vec<f32>,
     /// The options' energies (prior logits) when the net has energy stacks.
     pri: Vec<f32>,
+    /// The options' value sds (logit scale) from the slot head; empty without one.
+    sds: Vec<f32>,
     kids: Vec<u32>,
     n: u32,
     best: f32,
@@ -293,6 +300,8 @@ pub struct Ctx {
     pub slot: Option<Arc<crate::nnue8::SlotHead>>,
     /// Nodes valued by the slot head.
     pub slot_nodes: u64,
+    /// The last slot-valued node's option sds (taken by Walk::push).
+    pub last_sds: Vec<f32>,
     /// Child valuation time split (ns): state step, features, NNUE.
     pub ns: [u64; 3],
 }
@@ -310,6 +319,7 @@ impl Ctx {
             scratch: None,
             slot: None,
             slot_nodes: 0,
+            last_sds: Vec::new(),
             ns: [0; 3],
         }
     }
@@ -343,11 +353,13 @@ fn child_values_e(
     mut energy: Option<&mut Vec<f32>>,
     values: bool,
 ) -> Vec<f32> {
+    cx.last_sds.clear();
     if let Some(sh) = cx.slot.clone() {
         if !opts.is_empty() && st.stage != Stage::Terminal {
             let (stage, cell) = crate::nnue8::SlotHead::var_of(st);
-            let (mut pri, mut mean) = (Vec::new(), Vec::new());
-            sh.outputs(acc, stage, cell, opts, &mut pri, &mut mean);
+            let (mut pri, mut mean, mut sds) = (Vec::new(), Vec::new(), Vec::new());
+            sh.outputs_sd(acc, stage, cell, opts, &mut pri, &mut mean, Some(&mut sds));
+            cx.last_sds = sds;
             cx.evals += 1;
             cx.slot_nodes += 1;
             if let Some(e) = energy.as_deref_mut() {
@@ -477,6 +489,7 @@ impl Walk {
             opts,
             vals,
             pri,
+            sds: std::mem::take(&mut cx.last_sds),
             n: 0,
             best: -1.0,
             n_done: 0,
@@ -1068,6 +1081,8 @@ struct T1Node {
     /// Its declaration's walk path in the parent's walk (kept, for `fb`).
     wpath: Vec<(u32, usize)>,
     terminal: Option<f32>,
+    /// The NNUE value's sd (logit scale) for the turn that led here (slot head), NaN if unknown.
+    nsd: f32,
 }
 
 /// One turn's search: `n1` tier-1 visits from `start`; returns the chosen
@@ -1100,6 +1115,7 @@ pub fn search(
         check: Vec::new(),
         wpath: Vec::new(),
         terminal: None,
+        nsd: f32::NAN,
     }];
     let (mut t_walk, mut t_gpu) = (0f64, 0f64);
     let mut pw_c = cfg.pw_c;
@@ -1130,6 +1146,7 @@ pub fn search(
     nodes[0].own = Some(own);
     nodes[0].q = own;
     let (mut gpu_calls, mut widens, mut gpu_batches) = (1u64, 0u64, 0u64);
+    let mut screened = 0u64;
     // Visits in flight (production's batching): each descent adds a virtual
     // visit along its path (so the next ones spread), stops at a turn the GPU
     // has not valued yet (one GPU row) or at a terminal / childless node;
@@ -1270,6 +1287,15 @@ pub fn search(
                             widens += 1;
                             let term = s.is_terminal().then(|| s.terminal_value());
                             let c = nodes.len() as u32;
+                            // the slot head's sd of the leaf option's value
+                            let nsd = match (chk.last(), nodes[x as usize].walk.as_ref()) {
+                                (Some(&(wn, wo)), Some(w)) => w
+                                    .nodes
+                                    .get(wn as usize)
+                                    .and_then(|n| n.sds.get(wo).copied())
+                                    .unwrap_or(f32::NAN),
+                                _ => f32::NAN,
+                            };
                             nodes.push(T1Node {
                                 w: 0.0,
                                 q: term.unwrap_or(1.0 - v),
@@ -1287,6 +1313,7 @@ pub fn search(
                                 },
                                 check: if term.is_some() { Vec::new() } else { chk },
                                 terminal: term,
+                                nsd,
                                 state: s,
                             });
                             nodes[x as usize].children.push(c);
@@ -1455,6 +1482,28 @@ pub fn search(
                     gpu = false;
                 }
             }
+            if gpu && cfg.scr > 0.0 && nodes[x as usize].nsd.is_finite() && path.len() >= 2 {
+                // screen: P(this turn beats the best GPU-valued sibling) from its NNUE value and sd
+                let par = path[path.len() - 2];
+                let best = nodes[par as usize]
+                    .children
+                    .iter()
+                    .filter(|&&c| nodes[c as usize].own.is_some())
+                    .map(|&c| 1.0 - nodes[c as usize].q)
+                    .fold(f32::MIN, f32::max);
+                if best > f32::MIN {
+                    let lg = |p: f32| {
+                        (p.clamp(1e-4, 1.0 - 1e-4) / (1.0 - p.clamp(1e-4, 1.0 - 1e-4))).ln()
+                    };
+                    let v = 1.0 - nodes[x as usize].q;
+                    let z = f64::from((lg(best) - lg(v)) / nodes[x as usize].nsd);
+                    let p = 0.5 * crate::tier1::libm_erfc(z / std::f64::consts::SQRT_2);
+                    if p < f64::from(cfg.scr) {
+                        screened += 1;
+                        gpu = false;
+                    }
+                }
+            }
             if gpu {
                 if !pending.insert(x) {
                     // collision with a row already in this batch: undo
@@ -1546,6 +1595,7 @@ pub fn search(
         "widens": widens,
         "t1_illegal": t1_illegal,
         "reuses": reuses,
+        "screened": screened,
         "necro_wins": necro_wins,
         "t_necro": t_necro,
         "t_check": t_check,
@@ -1611,6 +1661,7 @@ fn search_et(
         check: Vec::new(),
         wpath,
         terminal: None,
+        nsd: f32::NAN,
     };
     let mut nodes = vec![fresh(start.clone(), 0.5, Vec::new())];
     let (mut t_walk, mut t_gpu, mut t_check, mut t_necro) = (0f64, 0f64, 0f64, 0f64);
