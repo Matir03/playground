@@ -121,7 +121,6 @@ fn bucket(parent: &StepState, r: RawStep, child: &StepState) -> usize {
 struct WNode {
     state: StepState,
     feats: Vec<u16>,
-    acc: Acc,
     opts: Vec<u8>,
     /// Each option's child value (the walk root's mover).
     vals: Vec<f32>,
@@ -146,11 +145,36 @@ pub struct Walk {
     lite_level: u8,
     /// The trunk head's accumulator bias for this turn start.
     bias: Option<Vec<i16>>,
+    /// The root's accumulator. Nodes keep none (2 KB each, over half a
+    /// node): a descent carries a running one, updated from the stored
+    /// feature lists.
+    root_acc: Acc,
     pub exhausted: bool,
     pub illegal: u32,
     pub exact: u32,
     /// Cheap (lite) prefix checks.
     pub lite: u32,
+}
+
+fn st_bytes(s: &StepState) -> usize {
+    let (v, o) = s.heap_bytes();
+    std::mem::size_of::<StepState>() + v + o
+}
+
+impl Walk {
+    /// Approximate heap use (memory diagnostics).
+    pub fn bytes(&self) -> usize {
+        self.nodes
+            .iter()
+            .map(|n| {
+                std::mem::size_of::<WNode>()
+                    + st_bytes(&n.state)
+                    + n.feats.capacity() * 2
+                    + n.opts.capacity()
+                    + (n.vals.capacity() + n.pri.capacity() + n.kids.capacity()) * 4
+            })
+            .sum()
+    }
 }
 
 /// Thread scratch for NNUE calls.
@@ -243,6 +267,7 @@ impl Walk {
             ws: cfg.ws && cfg.defer,
             lite_level: cfg.lite,
             bias,
+            root_acc: Acc::zeros(net.l1),
             exhausted: false,
             illegal: 0,
             exact: 0,
@@ -254,7 +279,8 @@ impl Walk {
         if let Some(b) = &w.bias {
             acc.add_i16(b);
         }
-        w.push(net, cx, root.clone(), feats, acc);
+        w.push(net, cx, root.clone(), feats, &acc);
+        w.root_acc = acc;
         w
     }
 
@@ -264,7 +290,7 @@ impl Walk {
         cx: &mut Ctx,
         state: StepState,
         feats: Vec<u16>,
-        acc: Acc,
+        acc: &Acc,
     ) -> u32 {
         let opts = if matches!(state.stage, Stage::Fates | Stage::Moves)
             || (self.ws && state.stage == Stage::Spawns)
@@ -280,7 +306,7 @@ impl Walk {
             cx,
             &state,
             &feats,
-            &acc,
+            acc,
             &opts,
             energy.then_some(&mut pri),
         );
@@ -290,7 +316,6 @@ impl Walk {
             kids: vec![NONE; opts.len()],
             state,
             feats,
-            acc,
             opts,
             vals,
             pri,
@@ -332,6 +357,8 @@ impl Walk {
         }
         let mut path = Vec::new();
         let mut x = 0u32;
+        // the running accumulator (node x's) and a scratch one
+        let (mut run, mut nxt) = (self.root_acc.clone(), Acc::zeros(net.l1));
         loop {
             let nd = &self.nodes[x as usize];
             let live: Vec<usize> = (0..nd.opts.len())
@@ -390,16 +417,24 @@ impl Walk {
                         return Some((path, Some((c, r))));
                     }
                     let cf = feats_of(&c);
-                    let (pf, pa) = (nd.feats.clone(), nd.acc.clone());
-                    diff(&pf, &cf, &mut cx.add, &mut cx.sub);
-                    let mut acc = Acc::zeros(net.l1);
-                    net.update(cx.isa, &pa, &cx.add, &cx.sub, &mut acc);
-                    let k = self.push(net, cx, c, cf, acc);
+                    diff(&nd.feats, &cf, &mut cx.add, &mut cx.sub);
+                    net.update(cx.isa, &run, &cx.add, &cx.sub, &mut nxt);
+                    let k = self.push(net, cx, c, cf, &nxt);
                     self.nodes[x as usize].kids[i] = k;
                     k
                 }
-                k => k,
+                k => {
+                    diff(
+                        &nd.feats,
+                        &self.nodes[k as usize].feats,
+                        &mut cx.add,
+                        &mut cx.sub,
+                    );
+                    net.update(cx.isa, &run, &cx.add, &cx.sub, &mut nxt);
+                    k
+                }
             };
+            std::mem::swap(&mut run, &mut nxt);
             if self.nodes[x as usize].done {
                 // an empty node (no options): a dead end
                 let p = path.clone();
@@ -1074,6 +1109,11 @@ pub fn search(
         // root turns the GPU valued, and visits that went deeper than them
         "kids_valued": root.children.iter().filter(|&&c| nodes[c as usize].own.is_some()).count(),
         "deep_visits": root.children.iter().map(|&c| nodes[c as usize].n.saturating_sub(1)).sum::<u32>(),
+        "t1_nodes": nodes.len(),
+        "walk_nodes": nodes.iter().filter_map(|t| t.walk.as_ref()).map(|w| w.nodes.len()).sum::<usize>(),
+        "walk_bytes": nodes.iter().filter_map(|t| t.walk.as_ref()).map(Walk::bytes).sum::<usize>(),
+        "t1_bytes": nodes.iter().map(|t| std::mem::size_of::<T1Node>() + st_bytes(&t.state)
+            + t.pool.iter().map(|p| std::mem::size_of_val(p) + st_bytes(&p.0)).sum::<usize>()).sum::<usize>(),
         "value": root.q,
         "secs": t0.elapsed().as_secs_f64(),
         "gpu_calls": gpu_calls,
