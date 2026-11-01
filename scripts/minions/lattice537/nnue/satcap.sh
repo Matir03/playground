@@ -10,6 +10,21 @@ source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; O=$D/nnue8; G=$D/nets/gen1365; BIN=$O/minions-engine.slot; R=$O/results.txt
 while pgrep -x night5.sh > /dev/null; do sleep 60; done
 SMI=/mnt/c/WINDOWS/system32/nvidia-smi.exe
+# Game threads 11, not 22 (user 2026-11-01: 11 real cores; NNUE wants a full core; WSL's 11x2 topology is synthetic,
+# the 185H is 6P(HT)+8E+2LPE). Core scaling first: k concurrent single-thread walk benches (CPU only, nothing else
+# running) -> total turns/s by k; where it stops scaling = the effective NNUE cores.
+TB=$(ls target-ts2/release/deps/minions_engine-6e2606f274fff646)
+if ! grep -q "satcap cores" $R; then
+  line=""
+  for k in 1 2 4 6 8 11 14 16 22; do
+    for i in $(seq $k); do CHEAP_NET=$PWD/$O/m5e/n8.bin CHEAP_POS=$PWD/$O/lost_pos.bin CHEAP_N=60 CHEAP_TURNS=256 $TB walk_throughput --ignored --nocapture > $O/satcap_core_$k.$i 2>&1 & done
+    wait
+    tot=$(cat $O/satcap_core_$k.* | grep -o '[0-9]* turns/s' | awk '{s+=$1} END {print s}')
+    line="$line k$k ${tot}"
+    rm -f $O/satcap_core_$k.*
+  done
+  echo "$(date +%H:%M) satcap cores (total walk turns/s with k concurrent single-thread benches):$line" >> $R
+fi
 PROD="pw=16/0.5:quickp:t1x=bp=inf+rp=0.5+rl=2:vprior=100:$G"
 W="1.0,lite=2,fpu=0,ws=1,wq=1,lz=1"
 cpu() { awk '/^cpu / {print $2+$3+$4+$6+$7+$8, $2+$3+$4+$5+$6+$7+$8}' /proc/stat; }
@@ -21,11 +36,11 @@ for v in "c16|pw=16/0.5:cheap=$W@$O/m5e/n8.bin:$G|16" "c64|pw=16/0.5:cheap=$W@$O
   ( while true; do $SMI --query-gpu=utilization.gpu,power.draw,clocks.sm --format=csv,noheader,nounits 2>/dev/null; sleep 2; done ) > $O/satcap_$name.smi &
   sp=$!
   read b0 t0 <<< "$(cpu)"
-  LATTICE_CUDA_GRAPH=1 LATTICE_MIN_ROWS=512 timeout 1500 $BIN steps-match --a "$spec" --b "$spec" --n1 800 --pairs 11 --threads 22 --seed 9601 \
+  LATTICE_CUDA_GRAPH=1 LATTICE_MIN_ROWS=512 timeout 1500 $BIN steps-match --a "$spec" --b "$spec" --n1 800 --pairs 11 --threads 11 --seed 9601 \
     --lattice-inflight $inf --openings $D/openings_even256.bin --even-bid > $log 2>&1
   read b1 t1 <<< "$(cpu)"
   kill $sp 2>/dev/null
   util=$(awk -F', ' '{u+=$1; p+=$2; c+=$3; n++} END {if (n) printf "GPU %.0f%%, %.0f W, %.0f MHz", u/n, p/n, c/n}' $O/satcap_$name.smi)
-  echo "$(date +%H:%M) satcap $name (in-flight $inf, 22 games, 800 visits): $(grep '^runner:' $log | cut -c1-120) | $util | CPU $(( 100 * (b1 - b0) / (t1 - t0 + 1) ))% | $(grep 'A score' $log | grep -o 'in [0-9]*s')" >> $R
+  echo "$(date +%H:%M) satcap $name (in-flight $inf, 11 games at a time, 800 visits): $(grep '^runner:' $log | cut -c1-120) | $util | CPU $(( 100 * (b1 - b0) / (t1 - t0 + 1) ))% | $(grep 'A score' $log | grep -o 'in [0-9]*s')" >> $R
 done
 echo "$(date +%H:%M) satcap done" >> $R
