@@ -102,6 +102,9 @@ pub struct CheapCfg {
     /// (tier-1 first value - NNUE value) over its turns valued so far (the
     /// NNUE runs optimistic against the GPU).
     pub cal: bool,
+    /// wq `fr=d`: an unvisited option's Q is its parent's seed minus d (an
+    /// FPU reduction; 0 = the user's rule as stated).
+    pub fr: f32,
 }
 
 impl CheapCfg {
@@ -129,6 +132,7 @@ impl CheapCfg {
             uq: None,
             wq: None,
             cal: false,
+            fr: 0.0,
         }
     }
 }
@@ -194,6 +198,8 @@ pub struct Walk {
     et: bool,
     wq: bool,
     hit: Option<u32>,
+    /// [`CheapCfg::fr`].
+    fr: f32,
     /// cal: the NNUE offset (sum of tier-1 minus NNUE, and its count).
     off: (f32, u32),
     pub exhausted: bool,
@@ -319,6 +325,7 @@ impl Walk {
             et: cfg.et,
             wq: cfg.wq.unwrap_or(cfg.et),
             hit: None,
+            fr: cfg.fr,
             off: (0.0, 0),
             exhausted: false,
             illegal: 0,
@@ -368,7 +375,7 @@ impl Walk {
         let done = opts.is_empty();
         let m = if self.et { opts.len() } else { 0 };
         self.nodes.push(WNode {
-            mq: seed + if seed_nnue { self.offset() } else { 0.0 },
+            mq: seed - self.fr + if seed_nnue { self.offset() } else { 0.0 },
             seed,
             seed_nnue,
             lq: vec![0.0; m],
@@ -672,7 +679,7 @@ impl Walk {
         match nd.kids[a] {
             LEAF_DONE => None,
             NONE if self.et && nd.t1[a] != NONE => Some(nd.lq[a]),
-            NONE => Some(nd.seed + if nd.seed_nnue { self.offset() } else { 0.0 }),
+            NONE => Some(nd.seed - self.fr + if nd.seed_nnue { self.offset() } else { 0.0 }),
             k if self.nodes[k as usize].done => None,
             k => Some(self.nodes[k as usize].mq),
         }
