@@ -2142,3 +2142,101 @@ mod walk_bench {
         );
     }
 }
+
+#[cfg(test)]
+mod slot_check {
+    use super::*;
+
+    /// Slot head vs per-child NNUE on real walk nodes (CHEAP_NET, CHEAP_POS, CHEAP_SLOT): per node with >= 3 options,
+    /// the correlation of the slot priors with the per-child energies and of the slot value means with the per-child
+    /// values (logits), by stage; and the softmax top-1 agreement.
+    #[test]
+    #[ignore]
+    fn slot_vs_child() {
+        let (Ok(netp), Ok(posp), Ok(sp)) = (
+            std::env::var("CHEAP_NET"),
+            std::env::var("CHEAP_POS"),
+            std::env::var("CHEAP_SLOT"),
+        ) else {
+            eprintln!("set CHEAP_NET, CHEAP_POS, CHEAP_SLOT");
+            return;
+        };
+        let net = Arc::new(Net8::load(std::path::Path::new(&netp)).unwrap());
+        let sh = crate::nnue8::SlotHead::load(std::path::Path::new(&sp)).unwrap();
+        let pos = crate::latgen::load_pool(std::path::Path::new(&posp)).unwrap();
+        let mut cfg = CheapCfg::new(net.clone());
+        cfg.tau1 = 1.0;
+        cfg.lite = 2;
+        cfg.fpu = Some(0.0);
+        cfg.ws = true;
+        cfg.wq = Some(true);
+        cfg.lazy = true;
+        let mut cx = Ctx::new(&net);
+        let corr = |a: &[f32], b: &[f32]| {
+            let n = a.len() as f64;
+            let (ma, mb) = (
+                a.iter().map(|&x| x as f64).sum::<f64>() / n,
+                b.iter().map(|&x| x as f64).sum::<f64>() / n,
+            );
+            let (mut c, mut va, mut vb) = (0.0, 0.0, 0.0);
+            for (&x, &y) in a.iter().zip(b) {
+                c += (x as f64 - ma) * (y as f64 - mb);
+                va += (x as f64 - ma).powi(2);
+                vb += (y as f64 - mb).powi(2);
+            }
+            c / (va * vb).sqrt().max(1e-12)
+        };
+        let mut st = [[0f64; 4]; 3]; // per stage: nodes, prior corr sum, value corr sum, top-1 agree
+        for (i, p) in pos.iter().take(60).enumerate() {
+            let root = StepState::begin(&p.real_base(), 7 ^ i as u64);
+            if root.is_terminal() {
+                continue;
+            }
+            let mut w = Walk::new(&net, &mut cx, &root, None, &cfg, 0.5);
+            for _ in 0..64 {
+                if w.next_turn(&net, &mut cx, &cfg).is_none() {
+                    break;
+                }
+            }
+            // re-value every walk node's options both ways from its own accumulator
+            for nd in &w.nodes {
+                if nd.opts.len() < 3 || nd.state.stage == Stage::Terminal {
+                    continue;
+                }
+                let mut acc = Acc::zeros(net.l1);
+                net.refresh(&nd.feats, &mut acc);
+                let mut en = Vec::new();
+                let vals = child_values_e(
+                    &net,
+                    &mut cx,
+                    &nd.state,
+                    &nd.feats,
+                    &acc,
+                    &nd.opts,
+                    Some(&mut en),
+                    true,
+                );
+                let (s, c) = crate::nnue8::SlotHead::var_of(&nd.state);
+                let (mut pr, mut mu) = (Vec::new(), Vec::new());
+                sh.outputs(&acc, s, c, &nd.opts, &mut pr, &mut mu);
+                let lv: Vec<f32> = vals
+                    .iter()
+                    .map(|&v| (v.clamp(1e-4, 1.0 - 1e-4) / (1.0 - v.clamp(1e-4, 1.0 - 1e-4))).ln())
+                    .collect();
+                let am = |v: &[f32]| (0..v.len()).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap();
+                let k = s.min(2);
+                st[k][0] += 1.0;
+                st[k][1] += corr(&pr, &en);
+                st[k][2] += corr(&mu, &lv);
+                st[k][3] += (am(&pr) == am(&en)) as u8 as f64;
+            }
+        }
+        for (k, name) in ["fates", "moves", "spawns"].iter().enumerate() {
+            let n = st[k][0].max(1.0);
+            eprintln!(
+                "{name}: {} nodes; corr(slot prior, child energy) {:.3}, corr(slot mean, child value logit) {:.3}, top-1 agree {:.3}",
+                st[k][0], st[k][1] / n, st[k][2] / n, st[k][3] / n
+            );
+        }
+    }
+}

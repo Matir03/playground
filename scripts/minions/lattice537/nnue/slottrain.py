@@ -33,6 +33,8 @@ ap.add_argument("--nll", type=float, default=0.2, help="weight of the sd's Gauss
 ap.add_argument("--threads", type=int, default=8)
 ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
 ap.add_argument("--limit", type=int, default=0, help="expansions per file (0 = all; for smoke tests)")
+ap.add_argument("--delta", action="store_true", help="per option also h . (sum of P[f] over the child's features minus "
+                "the parent's): what the option changes on the board (the walk has these deltas: nnue8::step_delta)")
 ap.add_argument("--ft-from", default=None, help="an nnue8 n8.pt: its feature transformer, frozen (the walk's running "
                 "accumulator then feeds the slot head directly)")
 args = ap.parse_args()
@@ -90,7 +92,7 @@ def load(path):
     bad = (rid != pid).any(1).mean()
     assert bad < 1e-3, f"{path}: {bad:.4f} of option rows disagree with their expansion's ids"
     cell = np.where(h[:, 2] >= 49, 49, h[:, 2])
-    return dict(feats=feats, stage=h[:, 1], cell=cell, pos=pr["sc"][:, 15].astype(np.int64), start=start, n=n,
+    return dict(rows=rows, feats=feats, stage=h[:, 1], cell=cell, pos=pr["sc"][:, 15].astype(np.int64), start=start, n=n,
                 slot=np.concatenate(opts).astype(np.int64), prior=np.asarray(pri[:tot], dtype=np.float32),
                 v=r["v"].astype(np.float32), b=r["b"].astype(np.int64))
 
@@ -98,6 +100,17 @@ def load(path):
 D = [load(p) for p in args.data]
 # concatenate files (option indices offset per file); holdout by position id per file
 off_o = np.cumsum([0] + [len(d["slot"]) for d in D])
+ROWS = [d["rows"] for d in D]
+
+
+def child_feats(oi):
+    """Sorted global option indices -> their child rows' features [n, 109] (as the parents')."""
+    k = np.searchsorted(off_o, oi, side="right") - 1
+    r = np.concatenate([np.asarray(ROWS[j][oi[k == j] - off_o[j]]) for j in np.unique(k)])
+    act = r["act"].astype(np.int64)
+    act = np.where(np.arange(MAX_ACTIVE)[None, :] < r["n"][:, None], act, N_FEAT)
+    return np.concatenate([act, scalar_features(r["sc"])], 1)
+
 E = {k: np.concatenate([d[k] for d in D]) for k in ("feats", "stage", "cell", "pos", "n")}
 E["start"] = np.concatenate([d["start"] + off_o[i] for i, d in enumerate(D)])
 O = {k: np.concatenate([d[k] for d in D]) for k in ("slot", "prior", "v", "b")}
@@ -117,8 +130,9 @@ def batch(ix):
     oi = np.concatenate([np.arange(s, s + k) for s, k in zip(E["start"][ix], n)])
     grp = np.repeat(np.arange(len(ix)), n)
     t = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(dev, non_blocking=True)
+    cf = t(child_feats(oi)) if args.delta else None
     return (t(E["feats"][ix]), t(E["stage"][ix]), t(E["cell"][ix]), t(grp), t(O["slot"][oi]), t(O["prior"][oi]),
-            t(O["v"][oi]), oi)
+            t(O["v"][oi]), oi, cf)
 
 
 H, K = args.l1, args.hid
@@ -138,8 +152,11 @@ class SlotNet(nn.Module):
         nn.init.normal_(s.emb.weight, 0, 0.05)
         s.bias = nn.Embedding(3 * NSLOT, 3)
         nn.init.zeros_(s.bias.weight)
+        if args.delta:
+            s.pd = nn.EmbeddingBag(N_FEAT + 1, 3 * K, mode="sum", padding_idx=N_FEAT)
+            nn.init.zeros_(s.pd.weight)
 
-    def forward(s, x, st, cell, grp, slot):
+    def forward(s, x, st, cell, grp, slot, cf=None):
         a = s.ft(x) + s.ft_b
         t = a[:, : H // 2].clamp(0, 1) * a[:, H // 2 :].clamp(0, 1)
         h = torch.zeros(len(x), K, device=x.device)
@@ -148,7 +165,11 @@ class SlotNet(nn.Module):
             if m.any():
                 h[m] = s.fc1[k](s.fc0[k](t[m]).clamp(0, 1)).clamp(0, 1)
         so = st[grp]
-        e = s.emb(so * NCELL * NSLOT + cell[grp] * NSLOT + slot).view(-1, 3, K)
+        e = s.emb(so * NCELL * NSLOT + cell[grp] * NSLOT + slot)
+        if cf is not None:
+            # the option's feature delta (shared rows cancel): child features minus the parent's
+            e = e + s.pd(cf) - s.pd(x)[grp]
+        e = e.view(-1, 3, K)
         out = (e * h[grp].unsqueeze(1)).sum(2) + s.bias(so * NSLOT + slot)
         return out[:, 0], out[:, 1], out[:, 2]  # prior logit, value mean (logit), value log-sd
 
@@ -159,9 +180,9 @@ def group_lse(v, g, ng):
 
 
 def losses(net, bt):
-    x, st, cell, grp, slot, pri, v, _ = bt
+    x, st, cell, grp, slot, pri, v, _, cf = bt
     ng = len(x)
-    lp, mu, ls = net(x, st, cell, grp, slot)
+    lp, mu, ls = net(x, st, cell, grp, slot, cf)
     q = (pri - group_lse(pri, grp, ng)[grp]).exp()
     kl = (q * (q.clamp_min(1e-12).log() - (lp - group_lse(lp, grp, ng)[grp]))).sum() / ng
     bce = F.binary_cross_entropy_with_logits(mu, v)
@@ -249,23 +270,26 @@ torch.save(net.state_dict(), os.path.join(args.out, "slot.pt"))
 # slot.bin (for cheap.rs SlotHead, with --ft-from: the accumulator is the n8.bin's): magic, u32 l1, hid, cells,
 # slots; per stage fc0 [hid][l1/2] + bias, fc1 [hid][hid] + bias; emb [3*cells*slots][3*hid]; bias [3*slots][3]
 with open(os.path.join(args.out, "slot.bin"), "wb") as f:
-    f.write(b"SLOT1\0\0\0")
+    f.write(b"SLOT2\0\0\0" if args.delta else b"SLOT1\0\0\0")
     f.write(struct.pack("<4I", H, K, NCELL, NSLOT))
     w = lambda t: f.write(t.detach().float().cpu().contiguous().numpy().astype("<f4").tobytes())
     for k in range(3):
         w(net.fc0[k].weight); w(net.fc0[k].bias); w(net.fc1[k].weight); w(net.fc1[k].bias)
     w(net.emb.weight); w(net.bias.weight)
+    if args.delta:
+        w(net.pd.weight[:N_FEAT])  # [N_FEAT][3 * hid]
 # parity cases: a few holdout nodes' features, stage, cell, slots and the float outputs
 net.eval()
 with torch.no_grad():
     ix = ho[:20]
-    x, st, cell, grp, slot, _, _, _ = batch(ix)
-    lp, mu, ls = net(x, st, cell, grp, slot)
+    x, st, cell, grp, slot, _, _, _, cf = batch(ix)
+    lp, mu, ls = net(x, st, cell, grp, slot, cf)
     import json
     with open(os.path.join(args.out, "slot_parity.jsonl"), "w") as f:
         for k in range(len(ix)):
             m = (grp == k).cpu().numpy()
             f.write(json.dumps({"feats": [int(v) for v in x[k].cpu().numpy() if v < N_FEAT], "stage": int(st[k]),
                                 "cell": int(cell[k]), "slots": slot.cpu().numpy()[m].tolist(),
+                                "child_feats": [[int(v) for v in row if v < N_FEAT] for row in cf.cpu().numpy()[m]] if cf is not None else [],
                                 "prior": lp.cpu().numpy()[m].round(5).tolist(), "mean": mu.cpu().numpy()[m].round(5).tolist()}) + "\n")
 print(f"saved {args.out}/slot.pt; params {sum(q.numel() for q in net.parameters())}", flush=True)
