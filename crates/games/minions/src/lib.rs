@@ -11,6 +11,11 @@
 //! and what is spawned where, and [`realize`] compiles that into a legal
 //! sequence of [`MinionsMove`]s. [`bitboard`] is the `u128` hex board it uses.
 
+// The engine binary's allocator (main.rs) for the lib's tests too, so CPU benches measure what runs.
+#[cfg(all(test, feature = "mimalloc"))]
+#[global_allocator]
+static TEST_GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 pub mod assign;
 pub mod bfs;
 pub mod bitboard;
