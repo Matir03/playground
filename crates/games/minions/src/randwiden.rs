@@ -32,6 +32,19 @@ const NONE: u32 = u32::MAX;
 /// complete turn), u8 active count, u16 active features [MAX_ACTIVE], f32
 /// scalars [N_SCALARS], f32 value (root mover's side; 0 = an illegal
 /// declaration).
+/// The RW_EXP_DUMP writer (expansion records; see the dump site).
+fn exp_dump() -> Option<&'static Mutex<std::io::BufWriter<std::fs::File>>> {
+    static W: std::sync::OnceLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> =
+        std::sync::OnceLock::new();
+    W.get_or_init(|| {
+        let p = std::env::var("RW_EXP_DUMP").ok()?;
+        Some(Mutex::new(std::io::BufWriter::new(
+            std::fs::File::create(p).ok()?,
+        )))
+    })
+    .as_ref()
+}
+
 pub const DUMP_ROW: usize = 2 + 2 * crate::steps::MAX_ACTIVE + 4 * crate::steps::N_SCALARS + 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -553,6 +566,44 @@ pub fn value_turns(
                         if let (Some(pd), Some(l)) = (prior_dump, logits.as_ref()) {
                             let pb: Vec<u8> = l.iter().flat_map(|x| x.to_le_bytes()).collect();
                             let _ = pd.lock().unwrap().write_all(&pb);
+                        }
+                        // RW_EXP_DUMP=<path>: per expansion (in the rows' order) u16 n options, u8 stage,
+                        // u8 cell, the parent's row (DUMP_ROW bytes, value 0), then its n option bytes
+                        // (for a per-node policy/value head over slots)
+                        if let Some(ed) = exp_dump() {
+                            let stg = match st.stage {
+                                crate::steps::Stage::Fates => 0u8,
+                                crate::steps::Stage::Moves => 1,
+                                _ => 2,
+                            };
+                            let cell = match st.stage {
+                                crate::steps::Stage::Fates => st.enemies.get(st.idx).copied(),
+                                crate::steps::Stage::Moves => st.friends.get(st.idx).copied(),
+                                _ => st.spawn_cells.get(st.idx).copied(),
+                            }
+                            .unwrap_or(255);
+                            let mut eb: Vec<u8> = Vec::with_capacity(4 + DUMP_ROW + opts.len());
+                            eb.extend_from_slice(&(opts.len() as u16).to_le_bytes());
+                            eb.push(stg);
+                            eb.push(cell);
+                            let mut act = Vec::with_capacity(crate::steps::MAX_ACTIVE);
+                            let mut sc = [0f32; crate::steps::N_SCALARS];
+                            crate::lview::node_features(st, &mut act, &mut sc);
+                            sc[13] = 1.0;
+                            sc[14] = expansion.get() as f32;
+                            sc[15] = i as f32;
+                            act.truncate(crate::steps::MAX_ACTIVE);
+                            eb.push(0);
+                            eb.push(act.len() as u8);
+                            for k in 0..crate::steps::MAX_ACTIVE {
+                                eb.extend_from_slice(&act.get(k).copied().unwrap_or(0).to_le_bytes());
+                            }
+                            for x in sc {
+                                eb.extend_from_slice(&x.to_le_bytes());
+                            }
+                            eb.extend_from_slice(&0f32.to_le_bytes());
+                            eb.extend_from_slice(opts);
+                            let _ = ed.lock().unwrap().write_all(&eb);
                         }
                         drop(g);
                         expansion.set(expansion.get() + 1);
