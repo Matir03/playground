@@ -9,6 +9,8 @@ logs = [x.get("a_log") for x in r if x.get("a_log") and "t_walk" in x["a_log"]]
 if logs:
     m = lambda k: st.median([l[k] for l in logs if k in l] or [float("nan")])
     out += f" | med secs {m('secs'):.2f} walk {m('t_walk'):.2f} gpu {m('t_gpu'):.2f} kids {m('kids'):.0f}"
+    if any("best1" in l for l in logs):
+        out += f" best1 {st.mean(l['best1'] for l in logs if 'best1' in l):.3f}"
     if logs[0].get("et"):
         out += (f" depth {m('mean_depth'):.2f} top1 {st.median(l['top_n'][0] for l in logs if l.get('top_n')):.0f}"
                 f" picked_n {m('picked_n'):.0f} batches {m('gpu_batches'):.0f} stuck {m('stuck'):.0f} illegal {m('t1_illegal'):.0f}")

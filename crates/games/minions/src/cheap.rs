@@ -106,7 +106,8 @@ pub struct CheapCfg {
     /// FPU reduction; 0 = the user's rule as stated).
     pub fr: f32,
     /// et pick (`pk=`): 0 most visited; 1 best mean among turns with >= 2
-    /// visits; 2 best lower bound mean - 0.1/sqrt(n).
+    /// visits; 2 best lower bound mean - 0.1/sqrt(n); 3 best first (1-ply)
+    /// GPU value.
     pub pick: u8,
 }
 
@@ -1366,6 +1367,7 @@ pub fn search(
         "ns_nnue": cx.ns[2],
         "root_illegal": w.map_or(0, |w| w.illegal),
         "root_exact": w.map_or(0, |w| w.exact),
+        "best1": nodes[0].children.iter().filter_map(|&c| nodes[c as usize].own).map(|o| 1.0 - o).fold(-1.0f32, f32::max),
         "picked_n": nodes[b as usize].n,
         "picked_q": 1.0 - nodes[b as usize].q,
         "picked_nnue": nodes[b as usize].v_in,
@@ -1653,6 +1655,15 @@ fn search_et(
                 lb(a).total_cmp(&lb(c))
             })
             .unwrap_or(most),
+        3 => kids
+            .iter()
+            .copied()
+            .filter(|&c| nodes[c as usize].own.is_some())
+            .max_by(|&a, &c| {
+                let o = |x: u32| 1.0 - nodes[x as usize].own.unwrap();
+                o(a).total_cmp(&o(c))
+            })
+            .unwrap_or(most),
         _ => most,
     };
     let root = &nodes[0];
@@ -1687,6 +1698,7 @@ fn search_et(
         "picked_n": nodes[b as usize].n,
         "picked_q": 1.0 - nodes[b as usize].q,
         "picked_nnue": nodes[b as usize].v_in,
+        "best1": nodes[0].children.iter().filter_map(|&c| nodes[c as usize].own).map(|o| 1.0 - o).fold(-1.0f32, f32::max),
         "most_n": nodes[most as usize].n,
         "most_q": val(most),
         "played": crate::lattice_ui::turn_label(start, &nodes[b as usize].state),
