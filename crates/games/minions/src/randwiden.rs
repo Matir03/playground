@@ -756,6 +756,11 @@ pub fn value_turns(
             });
         }
     });
+    // the expansion records' writer is a static (never dropped): flush its tail
+    if let Some(w) = exp_dump() {
+        use std::io::Write;
+        let _ = w.lock().unwrap().flush();
+    }
     let mut v = out.into_inner().unwrap();
     v.sort_by_key(|x| x.0);
     v
