@@ -10,8 +10,7 @@ source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; O=$D/nnue8; G=$D/nets/gen1365; BIN=$O/minions-engine.slot; R=$O/results.txt
 while pgrep -x night5.sh > /dev/null; do sleep 60; done
 SMI=/mnt/c/WINDOWS/system32/nvidia-smi.exe
-# Game threads 11, not 22 (user 2026-11-01: 11 real cores; NNUE wants a full core; WSL's 11x2 topology is synthetic,
-# the 185H is 6P(HT)+8E+2LPE). Core scaling first: k concurrent single-thread walk benches (CPU only, nothing else
+# Game threads 11 (one NNUE walker per full core; the 185H is 6P(HT)+8E+2LPE = 16 cores / 22 threads, LP-E slow). Core scaling first: k concurrent single-thread walk benches (CPU only, nothing else
 # running) -> total turns/s by k; where it stops scaling = the effective NNUE cores.
 TB=$(ls target-ts2/release/deps/minions_engine-6e2606f274fff646)
 if ! grep -q "satcap cores" $R; then
@@ -24,6 +23,17 @@ if ! grep -q "satcap cores" $R; then
     rm -f $O/satcap_core_$k.*
   done
   echo "$(date +%H:%M) satcap cores (total walk turns/s with k concurrent single-thread benches):$line" >> $R
+  # pinned: walker i on vCPU 2i (one per reported core; the user expects pinning to work in WSL)
+  line=""
+  for k in 6 8 11; do
+    for i in $(seq 0 $((k - 1))); do taskset -c $((2 * i)) env CHEAP_NET=$PWD/$O/m5e/n8.bin CHEAP_POS=$PWD/$O/lost_pos.bin CHEAP_N=60 CHEAP_TURNS=256 $TB walk_throughput --ignored --nocapture > $O/satcap_core_$k.$i 2>&1 & done
+    wait
+    tot=$(cat $O/satcap_core_$k.* | grep -o '[0-9]* turns/s' | awk '{s+=$1} END {print s}')
+    per=$(cat $O/satcap_core_$k.* | grep -o '[0-9]* turns/s' | awk '{printf "%s%d", (NR>1?",":""), $1/1000}')
+    line="$line k$k ${tot} (k/s per vCPU 0,2,..: $per)"
+    rm -f $O/satcap_core_$k.*
+  done
+  echo "$(date +%H:%M) satcap cores PINNED to even vCPUs:$line" >> $R
 fi
 PROD="pw=16/0.5:quickp:t1x=bp=inf+rp=0.5+rl=2:vprior=100:$G"
 W="1.0,lite=2,fpu=0,ws=1,wq=1,lz=1"
