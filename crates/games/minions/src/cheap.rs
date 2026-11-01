@@ -487,6 +487,12 @@ impl Walk {
                     return q + cfg.c2 * ((pl[a] - m) / t2).exp() / z * sq / (1.0 + n as f32);
                 }
                 let (n, q) = match nd.kids[a] {
+                    // wq (the user's rule): an unvisited option is worth the parent's seed
+                    NONE if self.wq => (0, self.opt_q(nd, a)),
+                    c if self.wq && c != LEAF_DONE && self.nodes[c as usize].n == 0 => (
+                        0,
+                        nd.seed - self.fr + if nd.seed_nnue { self.offset() } else { 0.0 },
+                    ),
                     NONE => (0, v[a]),
                     c if self.nodes[c as usize].n == 0 => (0, v[a]),
                     c if self.wq => (self.nodes[c as usize].n, self.nodes[c as usize].mq),
