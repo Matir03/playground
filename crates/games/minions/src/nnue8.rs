@@ -258,7 +258,7 @@ impl Net8 {
     }
 
     #[target_feature(enable = "avx2")]
-    unsafe fn transform_avx2(&self, acc: &Acc, out: &mut [__m256i]) {
+    pub(crate) unsafe fn transform_avx2(&self, acc: &Acc, out: &mut [__m256i]) {
         // Stockfish: clamp both halves to [0, 255], multiply, >> 9, pack to
         // uint8 (packus interleaves 128-bit lanes: a permute restores order).
         let half = self.l1 / 2 / 16; // ymm words per half
@@ -855,6 +855,10 @@ pub struct SlotHead {
     fc1_b: [Vec<f32>; 3],
     emb: Vec<f32>,
     bias: Vec<f32>,
+    /// fc0 in int8 (round(w * scale)), laid out [input chunk of 4][output][4] for VNNI dot products on the u8
+    /// transform (t_u8 = (x * y) >> 9, i.e. t * 65025 / 512).
+    fc0_q: [Vec<i8>; 3],
+    fc0_scale: [f32; 3],
 }
 
 impl SlotHead {
@@ -904,6 +908,28 @@ impl SlotHead {
             b.len() - o
         );
         let arr = |v: Vec<Vec<f32>>| -> [Vec<f32>; 3] { v.try_into().unwrap() };
+        anyhow::ensure!(
+            hid % 8 == 0 && hid <= 64 && l1 <= 2048,
+            "{}: hid {hid} / l1 {l1} unsupported",
+            path.display()
+        );
+        let h2 = l1 / 2;
+        let mut fc0_q: Vec<Vec<i8>> = Vec::new();
+        let mut fc0_scale = [0f32; 3];
+        for (st, wt) in fc0_w.iter().enumerate() {
+            // wt is [j][o]
+            let m = wt.iter().fold(0f32, |a, &x| a.max(x.abs())).max(1e-6);
+            let sc = 127.0 / m;
+            fc0_scale[st] = sc;
+            let mut q = vec![0i8; h2 * hid];
+            for j in 0..h2 {
+                for o in 0..hid {
+                    q[((j / 4) * hid + o) * 4 + j % 4] =
+                        (wt[j * hid + o] * sc).round().clamp(-127.0, 127.0) as i8;
+                }
+            }
+            fc0_q.push(q);
+        }
         Ok(SlotHead {
             l1,
             hid,
@@ -915,6 +941,8 @@ impl SlotHead {
             fc1_b: arr(fc1_b),
             emb,
             bias,
+            fc0_q: fc0_q.try_into().unwrap(),
+            fc0_scale,
         })
     }
 
@@ -941,7 +969,20 @@ impl SlotHead {
         }
         let (k, st) = (self.hid, stage.min(2));
         let mut h0 = self.fc0_b[st].clone();
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        if vnni() {
+            let mut tq = [0u8; 1024];
+            for j in 0..h2 {
+                let x = i32::from(a[j]).clamp(0, 255);
+                let y = i32::from(a[j + h2]).clamp(0, 255);
+                tq[j] = ((x * y) >> 9) as u8;
+            }
+            let mut y = [0i32; 64];
+            unsafe { fc0_vnni(&self.fc0_q[st], &tq[..h2], k, &mut y[..k]) };
+            let f = 512.0 / 65025.0 / self.fc0_scale[st];
+            for o in 0..k {
+                h0[o] += y[o] as f32 * f;
+            }
+        } else if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
             unsafe { fc0_columns_avx2(&self.fc0_w[st], t, &mut h0) };
         } else {
             fc0_columns(&self.fc0_w[st], t, &mut h0);
@@ -976,6 +1017,36 @@ impl SlotHead {
             _ => (2, s.spawn_cells.get(s.idx)),
         };
         (st, c.map_or(255, |&c| c as usize))
+    }
+}
+
+fn vnni() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var_os("SLOT_FLOAT").is_none()
+            && is_x86_feature_detected!("avxvnni")
+            && is_x86_feature_detected!("avx2")
+    })
+}
+
+/// y = Wq^T t (int8 weights laid out [chunk][o][4], u8 inputs), skipping all-zero 4-input chunks.
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn fc0_vnni(wq: &[i8], t: &[u8], k: usize, y: &mut [i32]) {
+    let nb = k / 8;
+    let mut acc = [_mm256_setzero_si256(); 8];
+    let w = wq.as_ptr() as *const __m256i;
+    let t4 = std::slice::from_raw_parts(t.as_ptr() as *const i32, t.len() / 4);
+    for (i, &chunk) in t4.iter().enumerate() {
+        if chunk == 0 {
+            continue;
+        }
+        let x = _mm256_set1_epi32(chunk);
+        for b in 0..nb {
+            acc[b] = _mm256_dpbusd_avx_epi32(acc[b], x, _mm256_loadu_si256(w.add(i * nb + b)));
+        }
+    }
+    for b in 0..nb {
+        _mm256_storeu_si256(y.as_mut_ptr().add(8 * b) as *mut __m256i, acc[b]);
     }
 }
 
