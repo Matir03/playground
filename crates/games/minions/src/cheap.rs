@@ -1124,6 +1124,9 @@ struct T1Node {
     bs_v: f64,
     bs_n: u32,
     bs_k: u32,
+    /// Tier-1 visits in flight through this node (in this wave's GPU batch, not yet backed up): virtual loss, as
+    /// production's tier 1 (a pending visit counts as a loss to the parent choosing it).
+    vl: u32,
 }
 
 /// One turn's search: `n1` tier-1 visits from `start`; returns the chosen
@@ -1161,6 +1164,7 @@ pub fn search(
         bs_v: f64::NAN,
         bs_n: 0,
         bs_k: 0,
+        vl: 0,
     }];
     let (mut t_walk, mut t_gpu) = (0f64, 0f64);
     let mut pw_c = cfg.pw_c;
@@ -1367,6 +1371,7 @@ pub fn search(
                                 bs_v: f64::NAN,
                                 bs_n: 0,
                                 bs_k: 0,
+                                vl: 0,
                                 state: s,
                             });
                             nodes[x as usize].children.push(c);
@@ -1457,6 +1462,21 @@ pub fn search(
                         })
                         .collect(),
                 };
+                // virtual loss: each pending visit through a child counts as a loss for the parent
+                let vs: Vec<f32> = vs
+                    .into_iter()
+                    .zip(&nd.children)
+                    .map(|(v, &c)| {
+                        let cn = &nodes[c as usize];
+                        if cn.vl == 0 || cn.n == 0 {
+                            v
+                        } else if v > 0.0 {
+                            v * (cn.n - cn.vl.min(cn.n)) as f32 / cn.n as f32
+                        } else {
+                            v - cn.vl as f32 / cn.n as f32
+                        }
+                    })
+                    .collect();
                 let z: f32 = ps.iter().sum();
                 let sq = (nd.n as f32 + 1.0).sqrt();
                 let (bi, _) = nd
@@ -1478,8 +1498,9 @@ pub fn search(
                         .map(|&c| {
                             let cn = &nodes[c as usize];
                             let n = cn.n.max(1) as f64;
+                            let pend = f64::from(cn.vl.min(cn.n.max(1)));
                             (
-                                1.0 - f64::from(cn.q),
+                                (1.0 - f64::from(cn.q)) * (n - pend) / n,
                                 (f64::from(cfg.ts_a) / n + f64::from(cfg.ts_b)).sqrt(),
                                 cn.terminal.is_some(),
                             )
@@ -1577,6 +1598,9 @@ pub fn search(
                     }
                     continue;
                 }
+                for &y in &path[1..] {
+                    nodes[y as usize].vl += 1;
+                }
                 rows.push((path, x));
             } else {
                 backup(&mut nodes, &path);
@@ -1610,6 +1634,9 @@ pub fn search(
             }
         }
         for ((path, x), (v, tr)) in rows.iter().zip(vals) {
+            for &y in &path[1..] {
+                nodes[y as usize].vl -= 1;
+            }
             if cfg.fb == 1 && path.len() >= 2 && !nodes[*x as usize].wpath.is_empty() {
                 let par = path[path.len() - 2];
                 let wp = std::mem::take(&mut nodes[*x as usize].wpath);
@@ -1731,6 +1758,7 @@ fn search_et(
         bs_v: f64::NAN,
         bs_n: 0,
         bs_k: 0,
+        vl: 0,
     };
     let mut nodes = vec![fresh(start.clone(), 0.5, Vec::new())];
     let (mut t_walk, mut t_gpu, mut t_check, mut t_necro) = (0f64, 0f64, 0f64, 0f64);

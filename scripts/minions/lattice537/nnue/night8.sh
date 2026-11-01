@@ -7,7 +7,7 @@ D=data/models/minions/lattice537; O=$D/nnue8; S=scripts/minions/lattice537; G=$D
 R=$O/results.txt; PY=python/.venv/bin/python
 Q="pw=16/0.5:quickp:t1x=bp=inf+rp=0.5+rl=2:vprior=100:$G"
 W="1.0,lite=2,fpu=0,ws=1,wq=1,lz=1"
-while pgrep -x night5b.sh > /dev/null || pgrep -x night5.sh > /dev/null || pgrep -x night4.sh > /dev/null || pgrep -x eqwide.sh > /dev/null || pgrep -x gpucap.sh > /dev/null \
+while pgrep -x satcap2.sh > /dev/null || pgrep -x night5b.sh > /dev/null || pgrep -x night5.sh > /dev/null || pgrep -x night4.sh > /dev/null || pgrep -x eqwide.sh > /dev/null || pgrep -x gpucap.sh > /dev/null \
   || pgrep -x night7.sh > /dev/null || pgrep -x t1sweep.sh > /dev/null; do sleep 60; done
 J="pw=16/0.5:cheap=$W@$O/m6tj1/n8.bin:$O/jx_m6tj1"
 M="pw=16/0.5:cheap=$W@$O/m5e/n8.bin:$G"
