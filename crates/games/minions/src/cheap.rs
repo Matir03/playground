@@ -109,6 +109,12 @@ pub struct CheapCfg {
     /// visits; 2 best lower bound mean - 0.1/sqrt(n); 3 best first (1-ply)
     /// GPU value.
     pub pick: u8,
+    /// et verification (`sh=f`, `shk=k`): the last fraction f of the visits
+    /// go to the top k root turns by first (1-ply) GPU value, in sequential
+    /// halving rounds by mean; the pick is the best mean among the last
+    /// ones (the 1-ply max over many turns is optimistic). 0: off.
+    pub sh: f32,
+    pub shk: u32,
 }
 
 impl CheapCfg {
@@ -138,6 +144,8 @@ impl CheapCfg {
             cal: false,
             fr: 0.0,
             pick: 0,
+            sh: 0.0,
+            shk: 8,
         }
     }
 }
@@ -1458,8 +1466,40 @@ fn search_et(
     };
     let inflight = inflight.max(1);
     let mut done = 0u32;
+    // verification: (candidates, this round's end, visits per round)
+    let sh_start = n1 - (cfg.sh.clamp(0.0, 0.9) * n1 as f32) as u32;
+    let mut cands: Vec<u32> = Vec::new();
+    let (mut round_end, mut per_round) = (n1, 0u32);
+    let mut next_cand = 0usize;
+    let mean = |nodes: &Vec<T1Node>, c: u32| 1.0 - nodes[c as usize].q;
     while done < n1 {
-        let want = (n1 - done).min(inflight as u32);
+        if cfg.sh > 0.0 && done >= sh_start {
+            if cands.is_empty() {
+                let mut v: Vec<u32> = nodes[0]
+                    .children
+                    .iter()
+                    .copied()
+                    .filter(|&c| nodes[c as usize].own.is_some())
+                    .collect();
+                v.sort_by(|&a, &c| {
+                    let o = |x: u32| 1.0 - nodes[x as usize].own.unwrap();
+                    o(c).total_cmp(&o(a))
+                });
+                v.truncate(cfg.shk.max(2) as usize);
+                let rounds = (v.len() as f32).log2().ceil().max(1.0) as u32;
+                per_round = ((n1 - done) / rounds).max(1);
+                round_end = done + per_round;
+                cands = v;
+            } else if done >= round_end && cands.len() > 1 {
+                cands.sort_by(|&a, &c| mean(&nodes, c).total_cmp(&mean(&nodes, a)));
+                cands.truncate(cands.len().div_ceil(2));
+                round_end = done + per_round;
+            }
+        }
+        let mut want = (n1 - done).min(inflight as u32);
+        if !cands.is_empty() {
+            want = want.min(round_end.saturating_sub(done).max(1));
+        }
         let mut rows: Vec<Vec<u32>> = Vec::new();
         let mut known: Vec<(Vec<u32>, f32)> = Vec::new();
         let mut tries = 0;
@@ -1467,6 +1507,12 @@ fn search_et(
             tries += 1;
             let mut path = vec![0u32];
             let mut x = 0u32;
+            if !cands.is_empty() {
+                // verification: the visit starts in a candidate (round robin)
+                x = cands[next_cand % cands.len()];
+                next_cand += 1;
+                path.push(x);
+            }
             // None: a GPU row; Some(v): the visit's value is known
             let mut val: Option<f32> = None;
             let mut collided = false;
@@ -1640,6 +1686,11 @@ fn search_et(
         })
         .ok_or_else(|| anyhow::anyhow!("cheap search: no legal turn found"))?;
     let b = match cfg.pick {
+        _ if !cands.is_empty() => cands
+            .iter()
+            .copied()
+            .max_by(|&a, &c| val(a).total_cmp(&val(c)))
+            .unwrap(),
         1 => kids
             .iter()
             .copied()
