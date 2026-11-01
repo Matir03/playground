@@ -38,11 +38,16 @@ ap.add_argument("--trunk", action="store_true")
 ap.add_argument("--split-pos", action="store_true")
 ap.add_argument("--split-mod", type=int, default=33)
 ap.add_argument("--rank", type=float, default=0.0)
+ap.add_argument("--joint", default=None, help="tier-1 net.pt: fine-tune its trunk jointly (implies --trunk; images computed live "
+                "from each position's row, BN frozen)")
+ap.add_argument("--joint-lr", type=float, default=0.1, help="the trunk's learning rate as a share of --lr")
 ap.add_argument("--rank-t", type=float, default=0.25, help="listwise temperature in logit units")
 ap.add_argument("--ids-only", action="store_true", help="only rows with position ids (the control for --trunk)")
 ap.add_argument("--energy", type=float, default=0.0,
                 help="energy stacks 4..7 (2026-10-31): listwise KL to the teacher's tier-2 prior (<rows>.prior) per expansion")
 args = ap.parse_args()
+if args.joint:
+    args.trunk = True
 torch.set_num_threads(args.threads)
 torch.manual_seed(1)
 os.makedirs(args.out, exist_ok=True)
@@ -127,11 +132,47 @@ if args.trunk:
     trunks = torch.from_numpy(np.stack([imgs[j] for j in order]).astype(np.float32)).view(-1, TR_C, TR_CELLS)
     rk = fid * (1 << 32) + pos_id
     tidx = np.searchsorted(keys, rk)
+    if args.joint:  # the trunk images come live from the trunk: any position with rows qualifies
+        tidx = np.zeros(len(rk), np.int64)
+        keys = np.unique(rk)
+        tidx = np.searchsorted(keys, rk)
     ok = (tidx < len(keys)) & (keys[np.minimum(tidx, len(keys) - 1)] == rk)
     print(f"trunks for {len(keys)} positions; rows with a trunk {ok.mean():.4f}", flush=True)
     rows, fid, pos_id, exp_id, tidx = rows.select(ok), fid[ok], pos_id[ok], exp_id[ok], tidx[ok]
     if pri is not None:
         pri = pri[ok]
+trunk_net, jact, jsc = None, None, None
+if args.joint:
+    # 2026-11-01 (user: can the trunk improve fitting?): each position's trunk input = node_features of any of its
+    # rows restricted to the position channels (trunk_check.py: corr 0.99998 with the stored images)
+    sys.path.insert(0, "python")
+    import minions_lattice_learner as LL, minions_steps_learner as SL
+    rk = fid * (1 << 32) + pos_id
+    ukeys, first = np.unique(rk, return_index=True)
+    tidx = np.searchsorted(ukeys, rk)
+    order = np.argsort(first)
+    r0s = rows.take(first[order])
+    r0 = np.empty_like(r0s)
+    r0[order] = r0s
+    ja = r0["act"].astype(np.int64)
+    ja = np.where(np.arange(MAX_ACTIVE)[None, :] < r0["n"][:, None], ja, SL.SPARSE_DIM)
+    js = r0["sc"].astype(np.float32).copy()
+    js[:, 13:] = 0
+    jact, jsc = torch.from_numpy(ja).to(args.device), torch.from_numpy(js).to(args.device)
+    n1 = LL.build_t1("pos:96x8")
+    LL.load_lenient(n1, LL.pos_from_res(torch.load(args.joint, map_location="cpu")), "tier 1")
+    trunk_net = LL.Trunk(n1).to(args.device).eval()  # BN stays frozen (running stats), weights train
+    print(f"joint trunk: {len(ukeys)} positions, {sum(p.numel() for p in trunk_net.parameters())} params, lr x{args.joint_lr}", flush=True)
+
+
+def trunk_images(j):
+    """Live trunk images [n, 96, 49] for position indices j (one trunk call per distinct position)."""
+    jt = torch.from_numpy(j).to(args.device)
+    u, inv = torch.unique(jt, return_inverse=True)
+    h, _ = trunk_net(LL.dense_x(jact[u], jsc[u]))
+    return h.reshape(len(u), TR_C, TR_CELLS)[inv]
+
+
 rb, rv = rows.col("b"), rows.col("v")
 print(f"{len(rows)} rows; buckets {np.bincount(rb, minlength=4).tolist()}; value mean {rv.mean():.3f}, "
       f"zeros (illegal) {(rv == 0).mean():.3f}", flush=True)
@@ -166,7 +207,10 @@ def batch(idx):
     act = np.where(np.arange(MAX_ACTIVE)[None, :] < r["n"][:, None], act, N_FEAT)
     f = np.concatenate([act, scalar_features(r["sc"])], 1)
     t = lambda a: torch.from_numpy(a).to(dev, non_blocking=True)
-    tr_ = trunks[torch.from_numpy(tidx[idx])].to(dev, non_blocking=True) if args.trunk else None
+    if args.joint:
+        tr_ = trunk_images(tidx[idx])
+    else:
+        tr_ = trunks[torch.from_numpy(tidx[idx])].to(dev, non_blocking=True) if args.trunk else None
     pr = t(pri[idx].astype(np.float32)) if pri is not None else None
     return t(f), t(r["b"].astype(np.int64)), t(r["v"].astype(np.float32)), tr_, gkey[idx], pr, ekey[idx]
 
@@ -230,8 +274,11 @@ class Net(nn.Module):
 
 net = Net().to(dev)
 opt = torch.optim.Adam(net.parameters(), lr=args.lr)
+if args.joint:
+    opt = torch.optim.Adam([{"params": net.parameters(), "lr": args.lr},
+                            {"params": trunk_net.parameters(), "lr": args.lr * args.joint_lr}])
 steps = int(args.epochs * len(tr) / args.batch)
-sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=steps, pct_start=0.05)
+sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=[g["lr"] for g in opt.param_groups], total_steps=steps, pct_start=0.05)
 
 
 def evaluate():
@@ -362,6 +409,8 @@ for step in range(steps):
     if (step + 1) % max(steps // 10, 1) == 0 or step + 1 == steps:
         print(f"step {step + 1}/{steps} ({time.time() - t0:.0f}s) loss {loss.item():.4f} | {evaluate()}", flush=True)
 torch.save(net.state_dict(), os.path.join(args.out, "n8.pt"))
+if args.joint:
+    torch.save(trunk_net.net.state_dict(), os.path.join(args.out, "trunk.pt"))
 
 # Export (nnue8.rs Net8::load): magic N8NN, u32 l1, n_feat, stacks; ft_w i16 [n_feat][l1]; ft_b i16 [l1]; per stack
 # fc0_w i8 in the blocked order [(chunk * 16 + o) * 4 + k] over l1/2 inputs, fc0_b i32 [16], fc1_w i8 blocked over 32
