@@ -66,6 +66,9 @@ pub struct CheapCfg {
     /// spend a GPU call on an unvisited turn backs up without one when P(its value > the best GPU-valued sibling)
     /// < scr, from the NNUE value and the slot head's sd (logit scale). Re-checked at every selection.
     pub scr: f32,
+    /// With a slot head: option values from its means too (the lazy walk's leaf values included), not per-child
+    /// forwards.
+    pub slot_values: bool,
     /// The trunk head (n8head.bin beside the net): each tier-1 node's walk
     /// starts from an accumulator biased by its trunk image's projection.
     pub head: Option<Arc<crate::nnue8::TrunkHead>>,
@@ -163,6 +166,7 @@ impl CheapCfg {
             ts_a: 0.0135,
             ts_b: 0.0009,
             scr: 0.0,
+            slot_values: false,
             head: None,
             slot: None,
             fb: 0,
@@ -302,6 +306,8 @@ pub struct Ctx {
     pub slot_nodes: u64,
     /// The last slot-valued node's option sds (taken by Walk::push).
     pub last_sds: Vec<f32>,
+    /// [`CheapCfg::slot_values`].
+    pub slot_values: bool,
     /// Child valuation time split (ns): state step, features, NNUE.
     pub ns: [u64; 3],
 }
@@ -320,6 +326,7 @@ impl Ctx {
             slot: None,
             slot_nodes: 0,
             last_sds: Vec::new(),
+            slot_values: false,
             ns: [0; 3],
         }
     }
@@ -365,7 +372,7 @@ fn child_values_e(
             if let Some(e) = energy.as_deref_mut() {
                 e.extend_from_slice(&pri);
             }
-            return if values {
+            return if values || cx.slot_values {
                 mean.iter().map(|&m| sigmoid(m)).collect()
             } else {
                 vec![f32::NAN; opts.len()]
@@ -1097,6 +1104,7 @@ pub fn search(
     let net = cfg.net.as_ref();
     let mut cx = Ctx::new(net);
     cx.slot = cfg.slot.clone();
+    cx.slot_values = cfg.slot_values;
     let t0 = std::time::Instant::now();
     if cfg.et {
         return search_et(start, cfg, eval, n1, inflight);
@@ -1646,6 +1654,7 @@ fn search_et(
     let net = cfg.net.as_ref();
     let mut cx = Ctx::new(net);
     cx.slot = cfg.slot.clone();
+    cx.slot_values = cfg.slot_values;
     let t0 = std::time::Instant::now();
     let fresh = |state: StepState, v_in: f32, wpath: Vec<(u32, usize)>| T1Node {
         state,
