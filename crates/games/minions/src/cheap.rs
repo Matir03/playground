@@ -115,6 +115,9 @@ pub struct CheapCfg {
     /// ones (the 1-ply max over many turns is optimistic). 0: off.
     pub sh: f32,
     pub shk: u32,
+    /// Diagnostic (`sq=1`): log the root turns in creation order -- (first
+    /// GPU value or null, NNUE value), root mover's side.
+    pub log_seq: bool,
 }
 
 impl CheapCfg {
@@ -146,6 +149,7 @@ impl CheapCfg {
             pick: 0,
             sh: 0.0,
             shk: 8,
+            log_seq: false,
         }
     }
 }
@@ -1176,6 +1180,14 @@ pub fn search(
                             nodes[c as usize].trunk = tr;
                             nodes[c as usize].own = Some(v);
                             nodes[c as usize].q = v;
+                            if cfg.fb > 0 && !nodes[c as usize].wpath.is_empty() {
+                                // its GPU value into the walk that proposed it
+                                let wp = std::mem::take(&mut nodes[c as usize].wpath);
+                                if let Some(w) = nodes[x as usize].walk.as_mut() {
+                                    w.feedback(&wp, 1.0 - v);
+                                }
+                                nodes[c as usize].wpath = wp;
+                            }
                         }
                     }
                     fresh.clear();
@@ -1376,6 +1388,14 @@ pub fn search(
         "root_illegal": w.map_or(0, |w| w.illegal),
         "root_exact": w.map_or(0, |w| w.exact),
         "best1": nodes[0].children.iter().filter_map(|&c| nodes[c as usize].own).map(|o| 1.0 - o).fold(-1.0f32, f32::max),
+        "root_seq": if cfg.log_seq {
+            serde_json::json!(nodes[0].children.iter().map(|&c| {
+                let n = &nodes[c as usize];
+                (n.own.map(|o| 1.0 - o), n.v_in)
+            }).collect::<Vec<_>>())
+        } else {
+            serde_json::Value::Null
+        },
         "picked_n": nodes[b as usize].n,
         "picked_q": 1.0 - nodes[b as usize].q,
         "picked_nnue": nodes[b as usize].v_in,
