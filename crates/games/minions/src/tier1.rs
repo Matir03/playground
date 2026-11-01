@@ -3624,7 +3624,7 @@ mod tests {
 }
 
 /// erfc(x), to ~1.2e-7 relative (Numerical Recipes' erfcc, Chebyshev fit).
-fn libm_erfc(x: f64) -> f64 {
+pub(crate) fn libm_erfc(x: f64) -> f64 {
     let z = x.abs();
     let t = 1.0 / (1.0 + 0.5 * z);
     let r = t

@@ -56,6 +56,12 @@ pub struct CheapCfg {
     /// parent's value minus this (its NNUE value only sets its prior);
     /// None: at its NNUE value.
     pub fpu: Option<f32>,
+    /// Tier-1 selection by refutation balance (production's bsn, 2026-11-01 port): each child ~ N(1 - q, ts_a / n
+    /// + ts_b); v* = the median of their max; the leader scores P(below v*), the others P(above v*). Unvisited NNUE
+    /// turns are one-visit arms (cheap widenings do not visit what they add).
+    pub bsn: bool,
+    pub ts_a: f32,
+    pub ts_b: f32,
     /// The trunk head (n8head.bin beside the net): each tier-1 node's walk
     /// starts from an accumulator biased by its trunk image's projection.
     pub head: Option<Arc<crate::nnue8::TrunkHead>>,
@@ -146,6 +152,9 @@ impl CheapCfg {
             t2_ratio: None,
             pool_k: 0,
             fpu: None,
+            bsn: false,
+            ts_a: 0.0135,
+            ts_b: 0.0009,
             head: None,
             fb: 0,
             ws: false,
@@ -1354,6 +1363,24 @@ pub fn search(
                     })
                     .max_by(|a, b| a.1.total_cmp(&b.1))
                     .unwrap();
+                let bi = if cfg.bsn {
+                    let arms: Vec<(f64, f64, bool)> = nd
+                        .children
+                        .iter()
+                        .map(|&c| {
+                            let cn = &nodes[c as usize];
+                            let n = cn.n.max(1) as f64;
+                            (
+                                1.0 - f64::from(cn.q),
+                                (f64::from(cfg.ts_a) / n + f64::from(cfg.ts_b)).sqrt(),
+                                cn.terminal.is_some(),
+                            )
+                        })
+                        .collect();
+                    bsn_pick(&arms).unwrap_or(bi)
+                } else {
+                    bi
+                };
                 x = nd.children[bi];
                 path.push(x);
                 nodes[x as usize].n += 1;
@@ -1916,6 +1943,40 @@ impl Rng {
         let (u, v) = (self.f().max(1e-7), self.f());
         (-2.0 * u.ln()).sqrt() * (std::f32::consts::TAU * v).cos()
     }
+}
+
+/// [`CheapCfg::bsn`]: the arm (mean, sd, terminal) likeliest to move the max across v*, the median of the max.
+fn bsn_pick(arms: &[(f64, f64, bool)]) -> Option<usize> {
+    if arms.is_empty() {
+        return None;
+    }
+    let phi = |z: f64| 0.5 * crate::tier1::libm_erfc(-z / std::f64::consts::SQRT_2);
+    let cdf_max = |v: f64| {
+        arms.iter()
+            .map(|&(m, sd, _)| phi((v - m) / sd))
+            .product::<f64>()
+    };
+    let (mut lo, mut hi) = (-0.5f64, 1.5f64);
+    for _ in 0..40 {
+        let mid = 0.5 * (lo + hi);
+        if cdf_max(mid) < 0.5 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let vstar = 0.5 * (lo + hi);
+    let lead = (0..arms.len()).max_by(|&i, &j| arms[i].0.total_cmp(&arms[j].0))?;
+    let live = arms.iter().any(|a| !a.2);
+    (0..arms.len())
+        .filter(|&i| !(live && arms[i].2))
+        .map(|i| {
+            let (m, sd, _) = arms[i];
+            let below = phi((vstar - m) / sd);
+            (i, if i == lead { below } else { 1.0 - below })
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|x| x.0)
 }
 
 #[cfg(test)]
