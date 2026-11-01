@@ -2909,6 +2909,7 @@ async fn main() -> anyhow::Result<()> {
                 if let Some(r) = minions_engine::lattice::shadow_report() {
                     println!("{r}");
                 }
+                eprintln!("{}", minions_engine::lattice_ort::runner_report(t.elapsed().as_secs_f64()));
             }
         }
         Cmd::StepsVsMcts { a, old, pairs, ep, seed, expansions, heads, sims, candidates, t_steps, resample_every, threads, equal_time, n1, lattice_inflight } => {

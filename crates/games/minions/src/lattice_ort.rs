@@ -52,6 +52,24 @@ fn hist_add(which: usize, x: usize) {
     CALL_HIST[which][b.min(HIST_B - 1)].fetch_add(1, Relaxed);
 }
 
+/// The runner's totals since the process started (2026-11-01, for the cheap player's GPU use): calls/s,
+/// rows/call, the runner's busy share of `secs` (wall), its tier-1 session share, and calls by size.
+pub fn runner_report(secs: f64) -> String {
+    let rp: Vec<f64> = RUN_PROF.iter().map(|x| x.load(Relaxed) as f64).collect();
+    if rp[4] == 0.0 {
+        return "runner: no calls".into();
+    }
+    format!(
+        "runner: {:.0} calls/s, {:.0} rows/call, {:.2} ms/call, busy {:.0}% of wall (tier 1 {:.0}%); calls {}",
+        rp[4] / secs,
+        rp[5] / rp[4],
+        1e-6 * rp[1] / rp[4],
+        100.0 * rp[1] / (secs * 1e9),
+        100.0 * rp[3] / (secs * 1e9),
+        call_hist_report(&[])
+    )
+}
+
 /// [`CALL_HIST`] now, for [`call_hist_report`]'s baseline.
 pub fn call_hist_snapshot() -> Vec<u64> {
     CALL_HIST
