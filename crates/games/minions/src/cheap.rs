@@ -2106,6 +2106,7 @@ mod walk_bench {
                 crate::nnue8::SlotHead::load(std::path::Path::new(&sp)).unwrap(),
             ));
         }
+        cx.slot_values = std::env::var_os("CHEAP_SLV").is_some();
         let (mut made, mut walk_bytes) = (0usize, 0usize);
         let t0 = std::time::Instant::now();
         for (i, p) in pos.iter().take(n).enumerate() {
