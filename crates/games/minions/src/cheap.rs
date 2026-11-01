@@ -1120,6 +1120,10 @@ struct T1Node {
     terminal: Option<f32>,
     /// The NNUE value's sd (logit scale) for the turn that led here (slot head), NaN if unknown.
     nsd: f32,
+    /// bsn: the cached v* and the visits / children it was computed at (recomputed after either grows by 1/16).
+    bs_v: f64,
+    bs_n: u32,
+    bs_k: u32,
 }
 
 /// One turn's search: `n1` tier-1 visits from `start`; returns the chosen
@@ -1154,6 +1158,9 @@ pub fn search(
         wpath: Vec::new(),
         terminal: None,
         nsd: f32::NAN,
+        bs_v: f64::NAN,
+        bs_n: 0,
+        bs_k: 0,
     }];
     let (mut t_walk, mut t_gpu) = (0f64, 0f64);
     let mut pw_c = cfg.pw_c;
@@ -1357,6 +1364,9 @@ pub fn search(
                                 check: if term.is_some() { Vec::new() } else { chk },
                                 terminal: term,
                                 nsd,
+                                bs_v: f64::NAN,
+                                bs_n: 0,
+                                bs_k: 0,
                                 state: s,
                             });
                             nodes[x as usize].children.push(c);
@@ -1475,11 +1485,23 @@ pub fn search(
                             )
                         })
                         .collect();
-                    bsn_pick(&arms).unwrap_or(bi)
+                    let (k, n) = (nd.children.len() as u32, nd.n);
+                    let stale = !nd.bs_v.is_finite()
+                        || n >= nd.bs_n + (nd.bs_n / 16).max(1)
+                        || k >= nd.bs_k + (nd.bs_k / 16).max(1);
+                    let vstar = if stale {
+                        let v = bsn_vstar(&arms);
+                        let ndm = &mut nodes[x as usize];
+                        (ndm.bs_v, ndm.bs_n, ndm.bs_k) = (v, n, k);
+                        v
+                    } else {
+                        nd.bs_v
+                    };
+                    bsn_choose(&arms, vstar).unwrap_or(bi)
                 } else {
                     bi
                 };
-                x = nd.children[bi];
+                x = nodes[x as usize].children[bi];
                 path.push(x);
                 nodes[x as usize].n += 1;
             }
@@ -1706,6 +1728,9 @@ fn search_et(
         wpath,
         terminal: None,
         nsd: f32::NAN,
+        bs_v: f64::NAN,
+        bs_n: 0,
+        bs_k: 0,
     };
     let mut nodes = vec![fresh(start.clone(), 0.5, Vec::new())];
     let (mut t_walk, mut t_gpu, mut t_check, mut t_necro) = (0f64, 0f64, 0f64, 0f64);
@@ -2074,13 +2099,37 @@ fn bsn_pick(arms: &[(f64, f64, bool)]) -> Option<usize> {
     if arms.is_empty() {
         return None;
     }
+    bsn_choose(arms, bsn_vstar(arms))
+}
+
+/// v*: the median of the max of the arms (bisection; see [`bsn_pick`]).
+fn bsn_vstar(arms: &[(f64, f64, bool)]) -> f64 {
+    if arms.is_empty() {
+        return 0.5;
+    }
     let phi = |z: f64| 0.5 * crate::tier1::libm_erfc(-z / std::f64::consts::SQRT_2);
+    // v* lies in [max(m - 6 sd), max(m + 6 sd)]; arms entirely below the bracket (m + 6 sd < lo) contribute
+    // Phi > 1 - 1e-9 to the max's CDF there, so the bisection uses only the contenders (wide roots: 5000+ arms made
+    // this 40 x K erfc per selection, 46 of 56 s per search, 2026-11-01).
+    let lo0 = arms
+        .iter()
+        .map(|&(m, sd, _)| m - 6.0 * sd)
+        .fold(f64::MIN, f64::max);
+    let hi0 = arms
+        .iter()
+        .map(|&(m, sd, _)| m + 6.0 * sd)
+        .fold(f64::MIN, f64::max);
+    let cont: Vec<(f64, f64)> = arms
+        .iter()
+        .filter(|&&(m, sd, _)| m + 6.0 * sd >= lo0)
+        .map(|&(m, sd, _)| (m, sd))
+        .collect();
     let cdf_max = |v: f64| {
-        arms.iter()
-            .map(|&(m, sd, _)| phi((v - m) / sd))
+        cont.iter()
+            .map(|&(m, sd)| phi((v - m) / sd))
             .product::<f64>()
     };
-    let (mut lo, mut hi) = (-0.5f64, 1.5f64);
+    let (mut lo, mut hi) = (lo0 - 1e-9, hi0 + 1e-9);
     for _ in 0..40 {
         let mid = 0.5 * (lo + hi);
         if cdf_max(mid) < 0.5 {
@@ -2089,7 +2138,12 @@ fn bsn_pick(arms: &[(f64, f64, bool)]) -> Option<usize> {
             hi = mid;
         }
     }
-    let vstar = 0.5 * (lo + hi);
+    0.5 * (lo + hi)
+}
+
+/// [`bsn_pick`]'s choice at a given v*.
+fn bsn_choose(arms: &[(f64, f64, bool)], vstar: f64) -> Option<usize> {
+    let phi = |z: f64| 0.5 * crate::tier1::libm_erfc(-z / std::f64::consts::SQRT_2);
     let lead = (0..arms.len()).max_by(|&i, &j| arms[i].0.total_cmp(&arms[j].0))?;
     let live = arms.iter().any(|a| !a.2);
     (0..arms.len())
@@ -2101,6 +2155,64 @@ fn bsn_pick(arms: &[(f64, f64, bool)]) -> Option<usize> {
         })
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .map(|x| x.0)
+}
+
+#[cfg(test)]
+mod bsn_pick_test {
+    use super::*;
+
+    /// The pre-2026-11-01 bsn_pick (full product over all arms on [-0.5, 1.5]).
+    fn bsn_pick_full(arms: &[(f64, f64, bool)]) -> Option<usize> {
+        let phi = |z: f64| 0.5 * crate::tier1::libm_erfc(-z / std::f64::consts::SQRT_2);
+        let cdf_max = |v: f64| {
+            arms.iter()
+                .map(|&(m, sd, _)| phi((v - m) / sd))
+                .product::<f64>()
+        };
+        let (mut lo, mut hi) = (-0.5f64, 1.5f64);
+        for _ in 0..40 {
+            let mid = 0.5 * (lo + hi);
+            if cdf_max(mid) < 0.5 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let vstar = 0.5 * (lo + hi);
+        let lead = (0..arms.len()).max_by(|&i, &j| arms[i].0.total_cmp(&arms[j].0))?;
+        let live = arms.iter().any(|a| !a.2);
+        (0..arms.len())
+            .filter(|&i| !(live && arms[i].2))
+            .map(|i| {
+                let (m, sd, _) = arms[i];
+                let below = phi((vstar - m) / sd);
+                (i, if i == lead { below } else { 1.0 - below })
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|x| x.0)
+    }
+
+    #[test]
+    fn bsn_pick_matches_full() {
+        let mut r = Rng(5);
+        let (mut same, mut tot) = (0, 0);
+        for t in 0..3000 {
+            let k = 1 + (t % 7) * (1 + t % 300);
+            let arms: Vec<(f64, f64, bool)> = (0..k)
+                .map(|_| {
+                    let n = 1 + (r.f() * 60.0) as u32;
+                    let m = 0.2 + 0.6 * r.f() as f64;
+                    (m, (0.0135 / n as f64 + 0.0009).sqrt(), r.f() < 0.02)
+                })
+                .collect();
+            tot += 1;
+            same += (bsn_pick(&arms) == bsn_pick_full(&arms)) as u32;
+        }
+        assert!(
+            same as f64 >= 0.999 * tot as f64,
+            "{same} of {tot} picks agree"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2290,5 +2402,45 @@ mod slot_check {
                 st[k][0], st[k][1] / n, st[k][2] / n, st[k][3] / n
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod bsn_pick_bench {
+    use super::*;
+
+    /// A wide root: 5000 arms, 95% unvisited NNUE turns (one-visit sd) around 0.45 +- 0.08, 5% visited 2..200 times.
+    #[test]
+    #[ignore]
+    fn bsn_pick_speed() {
+        let mut r = Rng(9);
+        let arms: Vec<(f64, f64, bool)> = (0..5000)
+            .map(|i| {
+                let n = if i % 20 == 0 {
+                    2 + (r.f() * 198.0) as u32
+                } else {
+                    1
+                };
+                let m = 0.45 + 0.08 * r.gauss() as f64;
+                (m, (0.0135 / n as f64 + 0.0009).sqrt(), false)
+            })
+            .collect();
+        let t = std::time::Instant::now();
+        let mut s = 0;
+        for _ in 0..200 {
+            s += bsn_pick(&arms).unwrap();
+        }
+        let lo0 = arms
+            .iter()
+            .map(|&(m, sd, _)| m - 6.0 * sd)
+            .fold(f64::MIN, f64::max);
+        let cont = arms
+            .iter()
+            .filter(|&&(m, sd, _)| m + 6.0 * sd >= lo0)
+            .count();
+        eprintln!(
+            "bsn_pick over 5000 arms: {:.1} us/pick, {cont} contenders ({s})",
+            t.elapsed().as_secs_f64() * 1e6 / 200.0
+        );
     }
 }
