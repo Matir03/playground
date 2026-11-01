@@ -682,6 +682,29 @@ impl StepState {
         self.child_with(v, witness.unwrap_or(self.witness))
     }
 
+    /// Overwrite `self` with `src` minus its option cache, reusing `self`'s allocations (2026-11-01: the cheap
+    /// walk values ~30 children per node from one scratch state; a derived clone allocated three vectors and
+    /// copied up to 37 cached witnesses each time). For raw steps, which never read the cache.
+    pub fn assign_light(&mut self, src: &StepState) {
+        self.base.clone_from(&src.base);
+        self.flipped = src.flipped;
+        self.spec = src.spec;
+        self.done.clone_from(&src.done);
+        self.enemies.clone_from(&src.enemies);
+        self.friends.clone_from(&src.friends);
+        self.spawn_cells.clone_from(&src.spawn_cells);
+        self.stage = src.stage;
+        self.idx = src.idx;
+        self.claimed = src.claimed;
+        match (&mut self.post, &src.post) {
+            (Some(d), Some(s)) => d.clone_from(s),
+            (d, s) => *d = s.clone(),
+        }
+        self.salt = src.salt;
+        self.opts = None;
+        self.witness = src.witness;
+    }
+
     /// [`Self::child`] without the option search: the witness is left as
     /// this state's, so the result is only good for its view (which no
     /// witness enters) -- e.g. to rebuild a node as it was created, before

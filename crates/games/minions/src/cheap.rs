@@ -274,6 +274,8 @@ pub struct Ctx {
     pub evals: u64,
     /// Children whose features the incremental delta could not give (recomputed from scratch).
     pub delta_fallbacks: u64,
+    /// A reused child state (StepState::assign_light) for child valuation.
+    pub scratch: Option<StepState>,
     /// Child valuation time split (ns): state step, features, NNUE.
     pub ns: [u64; 3],
 }
@@ -288,6 +290,7 @@ impl Ctx {
             sub: Vec::new(),
             evals: 0,
             delta_fallbacks: 0,
+            scratch: None,
             ns: [0; 3],
         }
     }
@@ -324,7 +327,8 @@ fn child_values_e(
     opts.iter()
         .map(|&o| {
             let t0 = crate::clock::Tick::now();
-            let mut c = st.clone();
+            let mut c = cx.scratch.take().unwrap_or_else(|| st.clone());
+            c.assign_light(st);
             let r = c.raw_step(o, false);
             let b = bucket(st, r, &c);
             let t1 = crate::clock::Tick::now();
@@ -347,6 +351,7 @@ fn child_values_e(
             cx.ns[0] += t0.ns() - t1.ns();
             cx.ns[1] += t1.ns() - t2.ns();
             cx.ns[2] += t2.ns();
+            cx.scratch = Some(c);
             v
         })
         .collect()
@@ -1910,5 +1915,73 @@ impl Rng {
     fn gauss(&mut self) -> f32 {
         let (u, v) = (self.f().max(1e-7), self.f());
         (-2.0 * u.ln()).sqrt() * (std::f32::consts::TAU * v).cos()
+    }
+}
+
+#[cfg(test)]
+mod walk_bench {
+    use super::*;
+
+    /// CPU-only walk throughput (2026-11-01, for profiling): CHEAP_NET (an n8.bin), CHEAP_POS (a positions pool, e.g.
+    /// lost_pos.bin), CHEAP_N positions x CHEAP_TURNS turns each from one root walk (no GPU: no feedback), the
+    /// seed-rule walk's options (tau1 1, lite 2, fpu 0, ws, wq, lz). Prints turns/s, evals/turn, the child-valuation
+    /// split and the incremental-feature fallbacks.
+    #[test]
+    #[ignore]
+    fn walk_throughput() {
+        let (Ok(netp), Ok(posp)) = (std::env::var("CHEAP_NET"), std::env::var("CHEAP_POS")) else {
+            eprintln!("set CHEAP_NET and CHEAP_POS");
+            return;
+        };
+        let n: usize = std::env::var("CHEAP_N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(40);
+        let turns: usize = std::env::var("CHEAP_TURNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(256);
+        let net = Arc::new(Net8::load(std::path::Path::new(&netp)).unwrap());
+        let pos = crate::latgen::load_pool(std::path::Path::new(&posp)).unwrap();
+        let mut cfg = CheapCfg::new(net.clone());
+        cfg.tau1 = 1.0;
+        cfg.lite = 2;
+        cfg.fpu = Some(0.0);
+        cfg.ws = true;
+        cfg.wq = Some(true);
+        cfg.lazy = true;
+        let mut cx = Ctx::new(&net);
+        let (mut made, mut walk_bytes) = (0usize, 0usize);
+        let t0 = std::time::Instant::now();
+        for (i, p) in pos.iter().take(n).enumerate() {
+            let root = StepState::begin(&p.real_base(), 7 ^ i as u64);
+            if root.is_terminal() {
+                continue;
+            }
+            let mut w = Walk::new(&net, &mut cx, &root, None, &cfg, 0.5);
+            for _ in 0..turns {
+                if w.next_turn(&net, &mut cx, &cfg).is_none() {
+                    break;
+                }
+                made += 1;
+            }
+            walk_bytes += w.bytes();
+        }
+        let el = t0.elapsed().as_secs_f64();
+        let ns: Vec<f64> = cx.ns.iter().map(|&x| x as f64 / 1e9).collect();
+        eprintln!(
+            "{made} turns in {el:.2}s: {:.0} turns/s, {:.0} evals/turn, {:.2} us/eval of wall | child valuation: step {:.2}s, \
+             features {:.2}s, NNUE {:.2}s (rest of wall {:.2}s) | delta fallbacks {} of {} evals | walk {:.1} MB/position",
+            made as f64 / el,
+            cx.evals as f64 / made.max(1) as f64,
+            el * 1e6 / cx.evals.max(1) as f64,
+            ns[0],
+            ns[1],
+            ns[2],
+            el - ns.iter().sum::<f64>(),
+            cx.delta_fallbacks,
+            cx.evals,
+            walk_bytes as f64 / 1e6 / n as f64
+        );
     }
 }
