@@ -2,7 +2,7 @@
 # User 2026-11-01: equal-time VERY WIDE NNUE tier 2 vs production. Cheap player (m5e, seed-rule walk wq+lz) with tier-1
 # widening pw=64/0.5 and pw=256/0.5 (16/0.5 is the default): 8 pairs at 2000 visits to measure s/turn, then the visit
 # count giving production's s/turn (both sides measured in the same match), then 32 pairs. Tier 1 is PUCT (bsn not
-# ported to the cheap search yet; in production bsn = PUCT at pw16/32/256).
+# in production bsn = PUCT at pw16/32/256); then the same with bsn tier 1 (cheap bsn=1, ported 2026-11-01).
 cd /home/matir/playground
 source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; O=$D/nnue8; S=scripts/minions/lattice537; G=$D/nets/gen1365; BIN=$O/minions-engine.slot
@@ -23,5 +23,9 @@ for pw in 64/0.5 256/0.5; do
   echo "$(date +%H:%M) eqwide $tag calibration at 2000: A $sa s/turn, B $sb s/turn -> equal time n1 $n1 ($(grep '^A score' $O/eq_${tag}_cal.log | cut -c1-60))" >> $R
   m ${tag}_eq $n1 32 9511
   echo "$(date +%H:%M) eqwide $tag (pw $pw, A $n1 vs B 800, equal time): $(grep '^A score' $O/eq_${tag}_eq.log || tail -1 $O/eq_${tag}_eq.log) | s/turn: $($PY $S/nnue/secs_per_visit.py $O/eq_${tag}_eq.jsonl | tr '\n' ' ')" >> $R
+  W0=$W; W="$W,bsn=1"
+  m ${tag}_bsn $n1 32 9521
+  W=$W0
+  echo "$(date +%H:%M) eqwide $tag + bsn tier 1 (pw $pw, A $n1 vs B 800, equal time): $(grep '^A score' $O/eq_${tag}_bsn.log || tail -1 $O/eq_${tag}_bsn.log) | s/turn: $($PY $S/nnue/secs_per_visit.py $O/eq_${tag}_bsn.jsonl | tr '\n' ' ')" >> $R
 done
 echo "$(date +%H:%M) eqwide done" >> $R
