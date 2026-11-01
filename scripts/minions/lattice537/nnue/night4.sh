@@ -11,12 +11,13 @@ W="1.0,lite=2,fpu=0,ws=1,wq=1,lz=1"
 while pgrep -x night3.sh > /dev/null || pgrep -x night6.sh > /dev/null || pgrep -x t1sweep.sh > /dev/null || pgrep -x night7.sh > /dev/null || pgrep -x gpucap.sh > /dev/null || pgrep -x eqwide.sh > /dev/null || pgrep -x night7c.sh > /dev/null || pgrep -x night7d.sh > /dev/null || pgrep -x eqwide2.sh > /dev/null || pgrep -x seedchk.sh > /dev/null; do sleep 60; done
 # 2026-11-01 08:10: n6000 / lin8 / pw16a75 / pw48 dropped (wide interior widening: 27 GB, memguard kill; eqwide2 answered
 # the width question)
+# 08:15: all arms on seed 9601 (paired with m5e 2000 = 0.328 there; matches are deterministic per seed)
 for v in "n4000|16/0.5|$W@$O/m5e|4000" "m6e|16/0.5|$W@$O/m6e|2000" "et3000|16/0.5|1.0,lite=2,ws=1,et=1,sh=0.5,shk=4@$O/m5e|3000" \
          "pool4000|16/0.5|$W,k=2@$O/m5e|4000"; do
   IFS='|' read -r name pw opts n1 <<< "$v"
   [ -f $O/g13_$name.done ] && continue
   python3 $S/chunked_match.py $BIN steps-match --a "pw=$pw:cheap=${opts}/n8.bin:$G" --b "$Q" --n1 $n1 --n1-b 800 --pairs 32 --threads 16 \
-    --seed $((10000 + ${#name} * 97 + n1)) --lattice-inflight 16 --openings $D/openings_even256.bin --even-bid --game-log $O/g13_$name.jsonl \
+    --seed 9601 --lattice-inflight 16 --openings $D/openings_even256.bin --even-bid --game-log $O/g13_$name.jsonl \
     > $O/g13_$name.log 2>&1 && touch $O/g13_$name.done
   echo "$(date +%H:%M) night4 $name (pw $pw, $opts, A $n1 vs B 800): $(grep '^A score' $O/g13_$name.log || tail -1 $O/g13_$name.log) | s/turn: $($PY $S/nnue/secs_per_visit.py $O/g13_$name.jsonl | tr '\n' ' ')" >> $R
 done
