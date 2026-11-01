@@ -859,16 +859,20 @@ pub struct SlotHead {
     /// transform (t_u8 = (x * y) >> 9, i.e. t * 65025 / 512).
     fc0_q: [Vec<i8>; 3],
     fc0_scale: [f32; 3],
+    /// SLOT2 (slottrain --delta): per input feature a 3 x hid vector; an option adds the sum over the features its
+    /// child gains minus those it loses (nnue8::step_delta) to its slot embedding.
+    pd: Option<Vec<f32>>,
 }
 
 impl SlotHead {
     pub fn load(path: &std::path::Path) -> anyhow::Result<SlotHead> {
         let b = std::fs::read(path)?;
         anyhow::ensure!(
-            b.len() >= 24 && &b[..5] == b"SLOT1",
-            "{}: not a SLOT1 file",
+            b.len() >= 24 && (&b[..5] == b"SLOT1" || &b[..5] == b"SLOT2"),
+            "{}: not a SLOT1/SLOT2 file",
             path.display()
         );
+        let delta = &b[..5] == b"SLOT2";
         let u =
             |k: usize| u32::from_le_bytes(b[8 + 4 * k..12 + 4 * k].try_into().unwrap()) as usize;
         let (l1, hid, cells, slots) = (u(0), u(1), u(2), u(3));
@@ -901,6 +905,11 @@ impl SlotHead {
         }
         let emb = take(3 * cells * slots * 3 * hid)?;
         let bias = take(3 * slots * 3)?;
+        let pd = if delta {
+            Some(take(N_FEAT * 3 * hid)?)
+        } else {
+            None
+        };
         anyhow::ensure!(
             o == b.len(),
             "{}: {} trailing bytes",
@@ -943,6 +952,7 @@ impl SlotHead {
             bias,
             fc0_q: fc0_q.try_into().unwrap(),
             fc0_scale,
+            pd,
         })
     }
 
@@ -957,7 +967,12 @@ impl SlotHead {
         prior: &mut Vec<f32>,
         mean: &mut Vec<f32>,
     ) {
-        self.outputs_sd(acc, stage, cell, opts, prior, mean, None)
+        self.outputs_sd(acc, stage, cell, opts, prior, mean, None, None)
+    }
+
+    /// Whether options need their feature deltas ([`Self::outputs_sd`]'s `deltas`).
+    pub fn has_delta(&self) -> bool {
+        self.pd.is_some()
     }
 
     /// [`Self::outputs`], also each option's value sd (logit scale, exp of the log-sd head) into `sd`.
@@ -971,6 +986,7 @@ impl SlotHead {
         prior: &mut Vec<f32>,
         mean: &mut Vec<f32>,
         mut sd: Option<&mut Vec<f32>>,
+        deltas: Option<&[(Vec<u16>, Vec<u16>)]>,
     ) {
         let a = acc.as_i16();
         let h2 = self.l1 / 2;
@@ -1017,9 +1033,36 @@ impl SlotHead {
         if let Some(v) = sd.as_deref_mut() {
             v.clear();
         }
-        for &op in opts {
+        let mut ed = [0f32; 192];
+        for (oi, &op) in opts.iter().enumerate() {
             let s = (op as usize).min(self.slots - 1);
-            let e = &self.emb[((st * self.cells + cell) * self.slots + s) * 3 * k..][..3 * k];
+            let mut e = &self.emb[((st * self.cells + cell) * self.slots + s) * 3 * k..][..3 * k];
+            if let (Some(pd), Some(ds)) = (self.pd.as_ref(), deltas) {
+                let ed = &mut ed[..3 * k];
+                ed.copy_from_slice(e);
+                let (add, sub) = &ds[oi];
+                for &f in add {
+                    if (f as usize) < N_FEAT {
+                        for (x, w) in ed
+                            .iter_mut()
+                            .zip(&pd[f as usize * 3 * k..(f as usize + 1) * 3 * k])
+                        {
+                            *x += w;
+                        }
+                    }
+                }
+                for &f in sub {
+                    if (f as usize) < N_FEAT {
+                        for (x, w) in ed
+                            .iter_mut()
+                            .zip(&pd[f as usize * 3 * k..(f as usize + 1) * 3 * k])
+                        {
+                            *x -= w;
+                        }
+                    }
+                }
+                e = &ed[..3 * k];
+            }
             let bb = &self.bias[(st * self.slots + s) * 3..][..3];
             prior.push(e[..k].iter().zip(&h1).map(|(p, q)| p * q).sum::<f32>() + bb[0]);
             mean.push(e[k..2 * k].iter().zip(&h1).map(|(p, q)| p * q).sum::<f32>() + bb[1]);
@@ -1134,13 +1177,34 @@ mod slot_tests {
                 .map(|v| v.as_u64().unwrap() as u8)
                 .collect();
             let (mut p, mut m) = (Vec::new(), Vec::new());
-            sh.outputs(
+            let deltas: Vec<(Vec<u16>, Vec<u16>)> = c["child_feats"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|row| {
+                            let mut cf: Vec<u16> = row
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|v| v.as_u64().unwrap() as u16)
+                                .collect();
+                            cf.sort_unstable();
+                            let (mut ad, mut sb) = (Vec::new(), Vec::new());
+                            diff(&feats, &cf, &mut ad, &mut sb);
+                            (ad, sb)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            sh.outputs_sd(
                 &acc,
                 c["stage"].as_u64().unwrap() as usize,
                 c["cell"].as_u64().unwrap() as usize,
                 &slots,
                 &mut p,
                 &mut m,
+                None,
+                (!deltas.is_empty()).then_some(&deltas[..]),
             );
             for (k, (&pp, &mm)) in p.iter().zip(&m).enumerate() {
                 worst_p = worst_p.max((pp - c["prior"][k].as_f64().unwrap() as f32).abs());

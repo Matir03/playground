@@ -365,7 +365,32 @@ fn child_values_e(
         if !opts.is_empty() && st.stage != Stage::Terminal {
             let (stage, cell) = crate::nnue8::SlotHead::var_of(st);
             let (mut pri, mut mean, mut sds) = (Vec::new(), Vec::new(), Vec::new());
-            sh.outputs_sd(acc, stage, cell, opts, &mut pri, &mut mean, Some(&mut sds));
+            // SLOT2: each option's feature delta (its child minus this node), as the per-child path computes it
+            let deltas: Option<Vec<(Vec<u16>, Vec<u16>)>> = sh.has_delta().then(|| {
+                opts.iter()
+                    .map(|&o| {
+                        let mut c = cx.scratch.take().unwrap_or_else(|| st.clone());
+                        c.assign_light(st);
+                        let _ = c.raw_step(o, false);
+                        let (mut ad, mut sb) = (Vec::new(), Vec::new());
+                        if !crate::nnue8::step_delta(st, feats, &c, &mut ad, &mut sb) {
+                            diff(feats, &feats_of(&c), &mut ad, &mut sb);
+                        }
+                        cx.scratch = Some(c);
+                        (ad, sb)
+                    })
+                    .collect()
+            });
+            sh.outputs_sd(
+                acc,
+                stage,
+                cell,
+                opts,
+                &mut pri,
+                &mut mean,
+                Some(&mut sds),
+                deltas.as_deref(),
+            );
             cx.last_sds = sds;
             cx.evals += 1;
             cx.slot_nodes += 1;
@@ -2162,7 +2187,7 @@ mod slot_check {
             return;
         };
         let net = Arc::new(Net8::load(std::path::Path::new(&netp)).unwrap());
-        let sh = crate::nnue8::SlotHead::load(std::path::Path::new(&sp)).unwrap();
+        let sh = Arc::new(crate::nnue8::SlotHead::load(std::path::Path::new(&sp)).unwrap());
         let pos = crate::latgen::load_pool(std::path::Path::new(&posp)).unwrap();
         let mut cfg = CheapCfg::new(net.clone());
         cfg.tau1 = 1.0;
@@ -2216,9 +2241,26 @@ mod slot_check {
                     Some(&mut en),
                     true,
                 );
-                let (s, c) = crate::nnue8::SlotHead::var_of(&nd.state);
-                let (mut pr, mut mu) = (Vec::new(), Vec::new());
-                sh.outputs(&acc, s, c, &nd.opts, &mut pr, &mut mu);
+                let (s, _) = crate::nnue8::SlotHead::var_of(&nd.state);
+                cx.slot = Some(sh.clone());
+                cx.slot_values = true;
+                let mut pr = Vec::new();
+                let sv = child_values_e(
+                    &net,
+                    &mut cx,
+                    &nd.state,
+                    &nd.feats,
+                    &acc,
+                    &nd.opts,
+                    Some(&mut pr),
+                    true,
+                );
+                cx.slot = None;
+                cx.slot_values = false;
+                let mu: Vec<f32> = sv
+                    .iter()
+                    .map(|&v| (v.clamp(1e-4, 1.0 - 1e-4) / (1.0 - v.clamp(1e-4, 1.0 - 1e-4))).ln())
+                    .collect();
                 let lv: Vec<f32> = vals
                     .iter()
                     .map(|&v| (v.clamp(1e-4, 1.0 - 1e-4) / (1.0 - v.clamp(1e-4, 1.0 - 1e-4))).ln())
