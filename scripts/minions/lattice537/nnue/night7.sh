@@ -30,6 +30,11 @@ if [ -f $O/s3/slot.bin ]; then
     --lattice-inflight 16 --openings $D/openings_even256.bin --even-bid --game-log $O/g15_s3.jsonl > $O/g15_s3.log 2>&1 && touch $O/g15_s3.done; }
   echo "$(date +%H:%M) night7 games slot walk s3 (A 2000 vs B 800; per-child seed-rule walk 0.328): $(grep '^A score' $O/g15_s3.log || tail -1 $O/g15_s3.log) | s/turn: $($PY $S/nnue/secs_per_visit.py $O/g15_s3.jsonl | tr '\n' ' ')" >> $R
   # NNUE-CDF screening (user: save GPU visits with the NNUE's distribution): scr 0.05 / 0.15, same walk and visits
+  # slv: option values and seeds from the slot head too (21 vs 44 evals/turn in the walk bench)
+  Av="pw=16/0.5:cheap=1.0,lite=2,fpu=0,ws=1,wq=1,lz=1,slot=$O/s3/slot.bin,slv=1@$O/m5e/n8.bin:$G"
+  [ -f $O/g15_s3slv.done ] || { python3 $S/chunked_match.py $BIN steps-match --a "$Av" --b "$Q" --n1 2000 --n1-b 800 --pairs 32 --threads 32 --seed 9951 \
+    --lattice-inflight 16 --openings $D/openings_even256.bin --even-bid --game-log $O/g15_s3slv.jsonl > $O/g15_s3slv.log 2>&1 && touch $O/g15_s3slv.done; }
+  echo "$(date +%H:%M) night7 games slot walk s3 + slv (A 2000 vs B 800): $(grep '^A score' $O/g15_s3slv.log || tail -1 $O/g15_s3slv.log) | s/turn: $($PY $S/nnue/secs_per_visit.py $O/g15_s3slv.jsonl | tr '\n' ' ')" >> $R
   for scr in 0.05 0.15; do
     As="pw=16/0.5:cheap=1.0,lite=2,fpu=0,ws=1,wq=1,lz=1,slot=$O/s3/slot.bin,scr=$scr@$O/m5e/n8.bin:$G"
     [ -f $O/g15_s3scr$scr.done ] || { python3 $S/chunked_match.py $BIN steps-match --a "$As" --b "$Q" --n1 2000 --n1-b 800 --pairs 32 --threads 32 \

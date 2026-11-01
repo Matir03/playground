@@ -663,8 +663,8 @@ impl Walk {
                     let b = bucket(&nd.state, RawStep::More, &c);
                     diff(&nd.feats, &cf, &mut cx.add, &mut cx.sub);
                     net.update(cx.isa, &run, &cx.add, &cx.sub, &mut nxt);
-                    let sd = if self.lazy {
-                        // lazy: the node's own value (its seed), one forward
+                    let sd = if self.lazy && nd.vals[i].is_nan() {
+                        // lazy: the node's own value (its seed), one forward (slv: the slot mean instead)
                         cx.evals += 1;
                         sigmoid(net.eval(cx.isa, &nxt, b, &mut cx.sc))
                     } else {
