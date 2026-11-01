@@ -14,7 +14,7 @@ for v in "n4000|16/0.5|$W@$O/m5e|4000" "n6000|16/0.5|$W@$O/m5e|6000" "lin8|8/1.0
          "pool4000|16/0.5|$W,k=2@$O/m5e|4000"; do
   IFS='|' read -r name pw opts n1 <<< "$v"
   [ -f $O/g13_$name.done ] && continue
-  python3 $S/chunked_match.py $BIN steps-match --a "pw=$pw:cheap=${opts}/n8.bin:$G" --b "$Q" --n1 $n1 --n1-b 800 --pairs 32 --threads 32 \
+  python3 $S/chunked_match.py $BIN steps-match --a "pw=$pw:cheap=${opts}/n8.bin:$G" --b "$Q" --n1 $n1 --n1-b 800 --pairs 32 --threads 16 \
     --seed $((10000 + ${#name} * 97 + n1)) --lattice-inflight 16 --openings $D/openings_even256.bin --even-bid --game-log $O/g13_$name.jsonl \
     > $O/g13_$name.log 2>&1 && touch $O/g13_$name.done
   echo "$(date +%H:%M) night4 $name (pw $pw, $opts, A $n1 vs B 800): $(grep '^A score' $O/g13_$name.log || tail -1 $O/g13_$name.log) | s/turn: $($PY $S/nnue/secs_per_visit.py $O/g13_$name.jsonl | tr '\n' ' ')" >> $R
