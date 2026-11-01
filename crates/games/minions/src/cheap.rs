@@ -118,6 +118,12 @@ pub struct CheapCfg {
     /// Diagnostic (`sq=1`): log the root turns in creation order -- (first
     /// GPU value or null, NNUE value), root mover's side.
     pub log_seq: bool,
+    /// `lz=1` (needs wq, ws and energy stacks): a new walk node values only
+    /// its options' energies (their own values are never read under the seed
+    /// rule); its own value (its seed) is one forward at its creation, and a
+    /// leaf turn's value one forward when it is reached. Same search, about
+    /// half the layer-stack work.
+    pub lazy: bool,
 }
 
 impl CheapCfg {
@@ -150,6 +156,7 @@ impl CheapCfg {
             sh: 0.0,
             shk: 8,
             log_seq: false,
+            lazy: false,
         }
     }
 }
@@ -215,6 +222,8 @@ pub struct Walk {
     et: bool,
     wq: bool,
     hit: Option<u32>,
+    /// [`CheapCfg::lazy`] (in force).
+    lazy: bool,
     /// [`CheapCfg::fr`].
     fr: f32,
     /// cal: the NNUE offset (sum of tier-1 minus NNUE, and its count).
@@ -286,7 +295,7 @@ fn child_values(
     acc: &Acc,
     opts: &[u8],
 ) -> Vec<f32> {
-    child_values_e(net, cx, st, feats, acc, opts, None)
+    child_values_e(net, cx, st, feats, acc, opts, None, true)
 }
 
 /// [`child_values`], and each child's energy (the net's energy stacks,
@@ -299,6 +308,7 @@ fn child_values_e(
     acc: &Acc,
     opts: &[u8],
     mut energy: Option<&mut Vec<f32>>,
+    values: bool,
 ) -> Vec<f32> {
     opts.iter()
         .map(|&o| {
@@ -312,7 +322,11 @@ fn child_values_e(
             let t2 = crate::clock::Tick::now();
             net.update(cx.isa, acc, &cx.add, &cx.sub, &mut cx.tmp);
             cx.evals += 1;
-            let v = sigmoid(net.eval(cx.isa, &cx.tmp, b, &mut cx.sc));
+            let v = if values {
+                sigmoid(net.eval(cx.isa, &cx.tmp, b, &mut cx.sc))
+            } else {
+                f32::NAN
+            };
             if let Some(e) = energy.as_deref_mut() {
                 e.push(net.eval(cx.isa, &cx.tmp, 4 + b, &mut cx.sc));
             }
@@ -342,6 +356,7 @@ impl Walk {
             et: cfg.et,
             wq: cfg.wq.unwrap_or(cfg.et),
             hit: None,
+            lazy: cfg.lazy && cfg.ws && cfg.wq.unwrap_or(cfg.et) && net.stacks.len() >= 8,
             fr: cfg.fr,
             off: (0.0, 0),
             exhausted: false,
@@ -387,6 +402,7 @@ impl Walk {
             acc,
             &opts,
             energy.then_some(&mut pri),
+            !self.lazy,
         );
         let last_move = state.stage == Stage::Moves && state.idx + 1 == state.friends.len();
         let done = opts.is_empty();
@@ -527,13 +543,30 @@ impl Walk {
                         c.raw_step(o, nd.state.stage == Stage::Spawns)
                     };
                     if r != RawStep::More {
+                        if r == RawStep::Leaf && self.lazy && nd.vals[i].is_nan() {
+                            // lazy: the turn's value, now that it is reached
+                            let b = bucket(&nd.state, r, &c);
+                            let cf = feats_of(&c);
+                            diff(&nd.feats, &cf, &mut cx.add, &mut cx.sub);
+                            net.update(cx.isa, &run, &cx.add, &cx.sub, &mut nxt);
+                            cx.evals += 1;
+                            let v = sigmoid(net.eval(cx.isa, &nxt, b, &mut cx.sc));
+                            self.nodes[x as usize].vals[i] = v;
+                        }
                         // a complete turn, or an illegal declaration (lite)
                         return Some((path, Some((c, r))));
                     }
                     let cf = feats_of(&c);
-                    let sd = nd.vals[i];
+                    let b = bucket(&nd.state, RawStep::More, &c);
                     diff(&nd.feats, &cf, &mut cx.add, &mut cx.sub);
                     net.update(cx.isa, &run, &cx.add, &cx.sub, &mut nxt);
+                    let sd = if self.lazy {
+                        // lazy: the node's own value (its seed), one forward
+                        cx.evals += 1;
+                        sigmoid(net.eval(cx.isa, &nxt, b, &mut cx.sc))
+                    } else {
+                        nd.vals[i]
+                    };
                     let k = self.push(net, cx, c, cf, &nxt, sd, true);
                     self.nodes[x as usize].kids[i] = k;
                     k

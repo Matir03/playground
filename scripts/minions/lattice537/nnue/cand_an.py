@@ -23,6 +23,6 @@ for f in sys.argv[1:]:
     mg, mn = st.mean(g), st.mean(n)
     cov = sum((a - mg) * (b - mn) for a, b in pairs) / len(pairs)
     corr = cov / (st.pstdev(g) * st.pstdev(n))
-    w = [st.correlation([t[0] for t in s], [t[1] for t in s]) for s in seqs if len(s) > 8 and st.pstdev([t[1] for t in s]) > 0]
+    w = [st.correlation([t[0] for t in s], [t[1] for t in s]) for s in seqs if len(s) > 8 and st.pstdev([t[1] for t in s]) > 0 and st.pstdev([t[0] for t in s]) > 0]
     out.append(f"calib: nnue-gpu {mn - mg:+.3f}, corr all {corr:.2f}, within-position {st.mean(w):.2f}")
     print(" | ".join(out))
