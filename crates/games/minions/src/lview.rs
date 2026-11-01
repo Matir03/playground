@@ -100,17 +100,56 @@ fn encode(base: &MinionsState, d: &Decided, act: &mut Vec<u16>, sc: &mut [f32; N
             push(LV_GRAVE, c);
         }
     }
-    let mut money = base.money;
-    let mut reinf = base.reinforcements;
-    for e in bitboard::cells(d.fated) {
-        let t = d.spec.targets[e as usize];
-        let plane = match t {
+    decided_planes(base, d, d.fated, d.movers, d.spawns, act);
+    act.truncate(MAX_ACTIVE);
+    scalars(base, d, sc);
+}
+
+/// The plane features of the decided cells among `fated`, `movers` and
+/// `spawns` (subsets of `d`'s), in [`encode`]'s order.
+fn decided_planes(
+    base: &MinionsState,
+    d: &Decided,
+    fated: Bb,
+    movers: Bb,
+    spawns: Bb,
+    act: &mut Vec<u16>,
+) {
+    let mut push = |p: usize, c: u8| act.push((p * NUM_CELLS + c as usize) as u16);
+    for e in bitboard::cells(fated) {
+        let plane = match d.spec.targets[e as usize] {
             TARGET_STAY => 0,
             TARGET_KILL => 1,
             TARGET_UNSUMMON => 2,
             _ => continue,
         };
         push(LV_FATE + plane, e);
+    }
+    for f in bitboard::cells(movers) {
+        push(LV_DECIDED, f);
+        let k = d.spec.moves[f as usize];
+        let dest = MOVE_DEST[f as usize][k as usize];
+        if let (Some((_, u)), true) = (base.piece_at(f), (dest as usize) < NUM_CELLS) {
+            push(LV_FINAL + u as usize, dest);
+        }
+    }
+    for c in bitboard::cells(spawns) {
+        let code = d.spec.spawns[c as usize];
+        let Some(u) = (code != 0).then(|| Unit::from_index(code)).flatten() else {
+            continue;
+        };
+        push(LV_FINAL + u as usize, c);
+        push(LV_SPAWNED, c);
+    }
+}
+
+/// [`encode`]'s scalars: money and reinforcements after the decided fates'
+/// rebates and unsummons and the decided spawns, and the turns left.
+fn scalars(base: &MinionsState, d: &Decided, sc: &mut [f32; N_SCALARS]) {
+    let mut money = base.money;
+    let mut reinf = base.reinforcements;
+    for e in bitboard::cells(d.fated) {
+        let t = d.spec.targets[e as usize];
         if let Some((side, u)) = base.piece_at(e) {
             if t == TARGET_KILL {
                 money[side as usize] = money[side as usize].saturating_add(u.stats().rebate);
@@ -121,21 +160,11 @@ fn encode(base: &MinionsState, d: &Decided, act: &mut Vec<u16>, sc: &mut [f32; N
             }
         }
     }
-    for f in bitboard::cells(d.movers) {
-        push(LV_DECIDED, f);
-        let k = d.spec.moves[f as usize];
-        let dest = MOVE_DEST[f as usize][k as usize];
-        if let (Some((_, u)), true) = (base.piece_at(f), (dest as usize) < NUM_CELLS) {
-            push(LV_FINAL + u as usize, dest);
-        }
-    }
     for c in bitboard::cells(d.spawns) {
         let code = d.spec.spawns[c as usize];
         let Some(u) = (code != 0).then(|| Unit::from_index(code)).flatten() else {
             continue;
         };
-        push(LV_FINAL + u as usize, c);
-        push(LV_SPAWNED, c);
         // A spawn takes a reinforcement, or buys one first.
         if let Some(slot) = u.reinforcement_slot() {
             if reinf[0][slot] > 0 {
@@ -145,7 +174,6 @@ fn encode(base: &MinionsState, d: &Decided, act: &mut Vec<u16>, sc: &mut [f32; N
             }
         }
     }
-    act.truncate(MAX_ACTIVE);
     sc.fill(0.0);
     sc[0] = f32::from(money[0]) / 10.0;
     sc[1] = f32::from(money[1]) / 10.0;
@@ -160,6 +188,62 @@ fn encode(base: &MinionsState, d: &Decided, act: &mut Vec<u16>, sc: &mut [f32; N
 /// A lattice node's features (a turn start included: nothing decided).
 pub fn node_features(s: &StepState, act: &mut Vec<u16>, sc: &mut [f32; N_SCALARS]) {
     encode(&s.base, &decided_of(s), act, sc);
+    post_scalars(s, sc);
+}
+
+/// [`node_features`]' scalars alone.
+pub fn node_scalars(s: &StepState, sc: &mut [f32; N_SCALARS]) {
+    scalars(&s.base, &decided_of(s), sc);
+    post_scalars(s, sc);
+}
+
+/// The plane features `child` has beyond `parent` (`child` = `parent` plus
+/// decisions, same turn start): false when that does not hold (a decided
+/// cell went away), and the caller recomputes from scratch. Untruncated
+/// (the caller checks the `MAX_ACTIVE` bound).
+pub fn step_added_planes(parent: &StepState, child: &StepState, out: &mut Vec<u16>) -> bool {
+    out.clear();
+    let (p, c) = (decided_of(parent), decided_of(child));
+    if p.fated & !c.fated != 0 || p.movers & !c.movers != 0 || p.spawns & !c.spawns != 0 {
+        return false;
+    }
+    decided_planes(
+        &child.base,
+        &c,
+        c.fated & !p.fated,
+        c.movers & !p.movers,
+        c.spawns & !p.spawns,
+        out,
+    );
+    true
+}
+
+/// [`step_added_planes`] and the child's [`node_scalars`] in one pass.
+pub fn step_delta_parts(
+    parent: &StepState,
+    child: &StepState,
+    out: &mut Vec<u16>,
+    sc: &mut [f32; N_SCALARS],
+) -> bool {
+    out.clear();
+    let (p, c) = (decided_of(parent), decided_of(child));
+    if p.fated & !c.fated != 0 || p.movers & !c.movers != 0 || p.spawns & !c.spawns != 0 {
+        return false;
+    }
+    decided_planes(
+        &child.base,
+        &c,
+        c.fated & !p.fated,
+        c.movers & !p.movers,
+        c.spawns & !p.spawns,
+        out,
+    );
+    scalars(&child.base, &c, sc);
+    post_scalars(child, sc);
+    true
+}
+
+fn post_scalars(s: &StepState, sc: &mut [f32; N_SCALARS]) {
     // In the spawn phase the realized position is known: exact money and
     // reinforcements (the spawns so far applied).
     if let (Stage::Spawns, Some(p)) = (s.stage, s.post.as_ref()) {

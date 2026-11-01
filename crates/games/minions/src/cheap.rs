@@ -272,6 +272,8 @@ pub struct Ctx {
     pub add: Vec<u16>,
     pub sub: Vec<u16>,
     pub evals: u64,
+    /// Children whose features the incremental delta could not give (recomputed from scratch).
+    pub delta_fallbacks: u64,
     /// Child valuation time split (ns): state step, features, NNUE.
     pub ns: [u64; 3],
 }
@@ -285,6 +287,7 @@ impl Ctx {
             add: Vec::new(),
             sub: Vec::new(),
             evals: 0,
+            delta_fallbacks: 0,
             ns: [0; 3],
         }
     }
@@ -325,8 +328,11 @@ fn child_values_e(
             let r = c.raw_step(o, false);
             let b = bucket(st, r, &c);
             let t1 = crate::clock::Tick::now();
-            let cf = feats_of(&c);
-            diff(feats, &cf, &mut cx.add, &mut cx.sub);
+            if !crate::nnue8::step_delta(st, feats, &c, &mut cx.add, &mut cx.sub) {
+                let cf = feats_of(&c);
+                diff(feats, &cf, &mut cx.add, &mut cx.sub);
+                cx.delta_fallbacks += 1;
+            }
             let t2 = crate::clock::Tick::now();
             net.update(cx.isa, acc, &cx.add, &cx.sub, &mut cx.tmp);
             cx.evals += 1;

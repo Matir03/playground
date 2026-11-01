@@ -439,6 +439,139 @@ mod tests {
     use super::*;
 
     #[test]
+    fn step_delta_matches_scratch() {
+        use crate::steps::{RawStep, StepState};
+        let mut rng = 0x9e3779b97f4a7c15u64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let (mut checked, mut fell_back) = (0usize, 0usize);
+        let (mut add, mut sub) = (Vec::new(), Vec::new());
+        for game in 0..40u64 {
+            let mut s = StepState::begin(
+                &crate::game::MinionsState::with_bid((game % 3) as i16),
+                game,
+            );
+            for _ in 0..400 {
+                if s.is_terminal() {
+                    break;
+                }
+                let opts = s.options();
+                if opts.is_empty() {
+                    break;
+                }
+                let pf = feats_of(&s);
+                for &o in &opts {
+                    for realize in [false, true] {
+                        let mut c = s.clone();
+                        let _ = c.raw_step(o, realize);
+                        if step_delta(&s, &pf, &c, &mut add, &mut sub) {
+                            let mut m = pf.clone();
+                            for x in &sub {
+                                let i = m.iter().position(|y| y == x).expect("removed row present");
+                                m.remove(i);
+                            }
+                            m.extend_from_slice(&add);
+                            m.sort_unstable();
+                            assert_eq!(
+                                m,
+                                feats_of(&c),
+                                "delta != scratch (game {game}, option {o}, realize {realize})"
+                            );
+                            checked += 1;
+                        } else {
+                            fell_back += 1;
+                        }
+                    }
+                }
+                let o = opts[(next() % opts.len() as u64) as usize];
+                match s.raw_step(o, true) {
+                    RawStep::Leaf => s = s.clone().raw_finish(),
+                    RawStep::Illegal => break,
+                    _ => {}
+                }
+            }
+        }
+        eprintln!("step_delta: {checked} children exact, {fell_back} fell back");
+        assert!(checked > 1000 && fell_back * 10 < checked);
+    }
+
+    /// Timing: feats_of + diff vs step_delta on the same children (random play, mid-game states only).
+    #[test]
+    #[ignore]
+    fn step_delta_bench() {
+        use crate::steps::{RawStep, StepState};
+        let mut rng = 0x2545f4914f6cdd1du64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut pairs: Vec<(StepState, Vec<u16>, StepState)> = Vec::new();
+        for game in 0..200u64 {
+            let mut s = StepState::begin(
+                &crate::game::MinionsState::with_bid((game % 3) as i16),
+                game,
+            );
+            for step in 0..600 {
+                if s.is_terminal() {
+                    break;
+                }
+                let opts = s.options();
+                if opts.is_empty() {
+                    break;
+                }
+                if step > 60 && pairs.len() < 200_000 {
+                    let pf = feats_of(&s);
+                    for &o in &opts {
+                        let mut c = s.clone();
+                        let _ = c.raw_step(o, false);
+                        pairs.push((s.clone(), pf.clone(), c));
+                    }
+                }
+                let o = opts[(next() % opts.len() as u64) as usize];
+                match s.raw_step(o, true) {
+                    RawStep::Leaf => s = s.clone().raw_finish(),
+                    RawStep::Illegal => break,
+                    _ => {}
+                }
+            }
+        }
+        let units: f64 =
+            pairs.iter().map(|(_, pf, _)| pf.len() as f64).sum::<f64>() / pairs.len() as f64;
+        let (mut add, mut sub) = (Vec::new(), Vec::new());
+        let mut sink = 0usize;
+        let t0 = std::time::Instant::now();
+        for (_, pf, c) in &pairs {
+            let cf = feats_of(c);
+            diff(pf, &cf, &mut add, &mut sub);
+            sink += add.len() + sub.len();
+        }
+        let t1 = std::time::Instant::now();
+        let mut fb = 0;
+        for (p, pf, c) in &pairs {
+            if !step_delta(p, pf, c, &mut add, &mut sub) {
+                fb += 1;
+                let cf = feats_of(c);
+                diff(pf, &cf, &mut add, &mut sub);
+            }
+            sink += add.len() + sub.len();
+        }
+        let t2 = std::time::Instant::now();
+        let n = pairs.len() as f64;
+        eprintln!(
+            "{} children (mean {units:.1} parent features): scratch {:.0} ns, delta {:.0} ns per child; {fb} fallbacks ({sink})",
+            pairs.len(),
+            (t1 - t0).as_nanos() as f64 / n,
+            (t2 - t1).as_nanos() as f64 / n
+        );
+    }
+
+    #[test]
     fn simd_matches_scalar() {
         let net = Net8::random(512, 1300, 11);
         let mut sc = net.scratch();
@@ -478,15 +611,54 @@ pub fn feats_of(s: &crate::steps::StepState) -> Vec<u16> {
     let mut sc = [0f32; crate::steps::N_SCALARS];
     crate::lview::node_features(s, &mut act, &mut sc);
     act.truncate(crate::steps::MAX_ACTIVE);
-    let b = |x: f32, hi: f32| x.round_ties_even().clamp(0.0, hi) as usize;
-    act.push((BASE + b(sc[0] * 10.0, 31.0)) as u16);
-    act.push((BASE + 32 + b(sc[1] * 10.0, 31.0)) as u16);
-    for k in 0..10 {
-        act.push((BASE + 64 + 8 * k + b(sc[2 + k], 7.0)) as u16);
-    }
-    act.push((BASE + 144 + b(sc[12] * 30.0, 31.0)) as u16);
+    act.extend_from_slice(&scalar_feats(&sc));
     act.sort_unstable();
     act
+}
+
+/// The 13 scalar bucket features (ascending: each block's base is above the previous block's range).
+pub fn scalar_feats(sc: &[f32; crate::steps::N_SCALARS]) -> [u16; 13] {
+    let b = |x: f32, hi: f32| x.round_ties_even().clamp(0.0, hi) as usize;
+    let mut out = [0u16; 13];
+    out[0] = (BASE + b(sc[0] * 10.0, 31.0)) as u16;
+    out[1] = (BASE + 32 + b(sc[1] * 10.0, 31.0)) as u16;
+    for k in 0..10 {
+        out[2 + k] = (BASE + 64 + 8 * k + b(sc[2 + k], 7.0)) as u16;
+    }
+    out[12] = (BASE + 144 + b(sc[12] * 30.0, 31.0)) as u16;
+    out
+}
+
+/// Incremental features (2026-11-01): the accumulator rows to add and remove from `parent` (whose sorted features
+/// are `pf`) to `child` = `parent` plus decisions, as [`diff`]`(pf, feats_of(child))` gives them (as multisets):
+/// the new decisions' plane features plus the changed scalar buckets. False (nothing usable) when the delta does
+/// not apply or truncation at `MAX_ACTIVE` could differ; the caller falls back to [`feats_of`].
+pub fn step_delta(
+    parent: &crate::steps::StepState,
+    pf: &[u16],
+    child: &crate::steps::StepState,
+    add: &mut Vec<u16>,
+    sub: &mut Vec<u16>,
+) -> bool {
+    let np = pf.partition_point(|&f| (f as usize) < BASE);
+    if np >= crate::steps::MAX_ACTIVE || pf.len() != np + 13 {
+        return false;
+    }
+    let mut sc = [0f32; crate::steps::N_SCALARS];
+    if !crate::lview::step_delta_parts(parent, child, add, &mut sc)
+        || np + add.len() > crate::steps::MAX_ACTIVE
+    {
+        return false;
+    }
+    let cs = scalar_feats(&sc);
+    sub.clear();
+    for k in 0..13 {
+        if cs[k] != pf[np + k] {
+            add.push(cs[k]);
+            sub.push(pf[np + k]);
+        }
+    }
+    true
 }
 
 /// `a` and `b` sorted: rows to add (in b only) and to remove (in a only).
