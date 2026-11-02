@@ -59,6 +59,7 @@ pub struct CheapCfg {
     /// descents spread on their own): 0 deterministic PUCT; 1 sample from the regularized policy pi-bar
     /// (Grill et al. 2020: pi_a = lambda p_a / (alpha - q_a), lambda = c1 sqrt(N) / (N + K), alpha by bisection);
     /// 2 Thompson: argmax of q_a + N(0, ts_a / n_a + ts_b) draws (bsn's per-child Gaussians).
+    /// 3 / 4: 1 / 2 for a wave's later in-flight descents only (the first stays deterministic).
     pub sel: u8,
     /// Walk descents per widening before giving up (illegal / exhausted).
     pub max_tries: u32,
@@ -1567,7 +1568,14 @@ pub fn search(
                     })
                     .max_by(|a, b| a.1.total_cmp(&b.1))
                     .unwrap();
-                let bi = match cfg.sel {
+                // sel 3/4: as 1/2 but only for the wave's later descents (the first stays deterministic PUCT)
+                let mode = match cfg.sel {
+                    3 | 4 if rows.is_empty() => 0,
+                    3 => 1,
+                    4 => 2,
+                    m => m,
+                };
+                let bi = match mode {
                     1 => {
                         // pi-bar over (selection value, prior)
                         let k = vs.len();
