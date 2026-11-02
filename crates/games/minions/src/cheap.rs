@@ -41,6 +41,11 @@ pub struct CheapCfg {
     /// costs a walk turn per child at every interior node (2026-11-01: pw64 everywhere built up to 15 GB of walks
     /// in one search); None: pw_c everywhere.
     pub pwi: Option<f32>,
+    /// `wod=1` (widen on demand, 2026-11-01): a visit reaching a node allowed to widen generates ONE new turn and
+    /// descends into it -- the new turn is the visit's GPU leaf (in the wave's batch, with virtual loss) -- instead
+    /// of filling the node to its widening limit with NNUE-only children (~2.5 widenings per visit, most never
+    /// GPU-valued). Every generated turn is GPU-valued; widenings per visit <= 1.
+    pub wod: bool,
     /// Walk descents per widening before giving up (illegal / exhausted).
     pub max_tries: u32,
     /// Value every new turn by the GPU's tier-1 net at its widening (one
@@ -161,6 +166,7 @@ impl CheapCfg {
             tau1: 0.05,
             pw_c: 16.0,
             pwi: None,
+            wod: false,
             pw_alpha: 0.5,
             max_tries: 32,
             gpu_widen: false,
@@ -1376,11 +1382,24 @@ pub fn search(
                             });
                             nodes[x as usize].children.push(c);
                             fresh.push(c);
+                            if cfg.wod {
+                                break;
+                            }
                         }
                         // exhausted (the walk says so), or max_tries illegal
                         // declarations in a row: no more widening this visit
                         None => break,
                     }
+                }
+                if cfg.wod && !fresh.is_empty() {
+                    // widen on demand: this visit descends into its one new turn (the GPU leaf below)
+                    let c = fresh[0];
+                    fresh.clear();
+                    x = c;
+                    path.push(c);
+                    nodes[c as usize].n += 1;
+                    gpu = true;
+                    break;
                 }
                 if cfg.gpu_widen && !fresh.is_empty() {
                     // (deferred legality: the GPU values only legal turns)
