@@ -1601,6 +1601,13 @@ pub fn search(
                                 e.into_iter().map(|x| x / ze).collect()
                             }
                         };
+                        // with stau: unvisited turns at their own (NNUE) value, not the fpu tie at the parent's
+                        let raw_q: Vec<f32> = nd
+                            .children
+                            .iter()
+                            .map(|&c| 1.0 - nodes[c as usize].q)
+                            .collect();
+                        let vs: &[f32] = if cfg.stau.is_some() { &raw_q } else { &vs };
                         let qmax = vs.iter().copied().fold(f32::MIN, f32::max);
                         let mut lo = vs
                             .iter()
@@ -1643,7 +1650,12 @@ pub fn search(
                         let mut best = (f32::MIN, bi);
                         for (j, &c) in nd.children.iter().enumerate() {
                             let n = nodes[c as usize].n.max(1) as f32;
-                            let t = vs[j] + (cfg.ts_a / n + cfg.ts_b).sqrt() * rng.gauss();
+                            let q = if cfg.stau.is_some() {
+                                1.0 - nodes[c as usize].q
+                            } else {
+                                vs[j]
+                            };
+                            let t = q + (cfg.ts_a / n + cfg.ts_b).sqrt() * rng.gauss();
                             if t > best.0 {
                                 best = (t, j);
                             }
