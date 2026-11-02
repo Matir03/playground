@@ -43,6 +43,10 @@ ap.add_argument("--joint", default=None, help="tier-1 net.pt: fine-tune its trun
 ap.add_argument("--joint-lr", type=float, default=0.1, help="the trunk's learning rate as a share of --lr")
 ap.add_argument("--rank-t", type=float, default=0.25, help="listwise temperature in logit units")
 ap.add_argument("--ids-only", action="store_true", help="only rows with position ids (the control for --trunk)")
+ap.add_argument("--window", type=int, default=0,
+                help="group batches: split the groups (file order) into this many windows and shuffle within --window-mix "
+                     "random windows at a time, so the memory-mapped working set fits in the page cache (0: global shuffle)")
+ap.add_argument("--window-mix", type=int, default=4)
 ap.add_argument("--energy", type=float, default=0.0,
                 help="energy stacks 4..7 (2026-10-31): listwise KL to the teacher's tier-2 prior (<rows>.prior) per expansion")
 args = ap.parse_args()
@@ -390,15 +394,25 @@ def kl_loss(o, tgt, g):
     return (q * ((q.clamp_min(1e-12)).log() - lp)).sum() / ng
 
 
+def group_order():
+    """An epoch's group order: global shuffle, or windowed (see --window)."""
+    if not args.window:
+        return rng.permutation(len(groups))
+    win = np.array_split(np.arange(len(groups)), args.window)
+    wo = rng.permutation(args.window)
+    return np.concatenate([rng.permutation(np.concatenate([win[j] for j in wo[i : i + args.window_mix]]))
+                           for i in range(0, args.window, args.window_mix)])
+
+
 gp = 0
-gperm = rng.permutation(len(groups)) if (args.rank or args.energy) else None
+gperm = group_order() if (args.rank or args.energy) else None
 for step in range(steps):
     if args.rank or args.energy:
         # whole groups up to the batch size
         idx, n = [], 0
         while n < args.batch:
             if gp >= len(gperm):
-                gperm, gp = rng.permutation(len(groups)), 0
+                gperm, gp = group_order(), 0
             gg = groups[gperm[gp]]
             gp += 1
             idx.append(gg)

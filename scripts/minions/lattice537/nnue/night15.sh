@@ -14,7 +14,7 @@ Q="pw=16/0.5:quickp:t1x=bp=inf+rp=0.5+rl=2:vprior=100:$G"
 n=$(( $(stat -c %s $O/rows_energy5.bin) / 262 * 262 )); truncate -s $n $O/rows_energy5.bin
 echo "$(date +%H:%M) night15 energy5 rows: $((n / 262)) rows, $(grep -c 'turns in' $O/rows_energy5.err) positions" >> $R
 E="$O/rows_energy.bin $O/rows_energy2.bin $O/rows_energy3.bin $O/rows_energy4.bin $O/rows_energy5.bin"
-[ -f $O/m8e/n8.bin ] || $PY $S/nnue/n8train.py --rows $E --out $O/m8e --l1 1024 --epochs 3 --batch 8192 --lr 2e-3 --threads 8 --split-pos --energy 1.0 > $O/m8e.log 2>&1
+[ -f $O/m8e/n8.bin ] || $PY $S/nnue/n8train.py --rows $E --out $O/m8e --l1 1024 --epochs 3 --batch 8192 --lr 2e-3 --threads 8 --split-pos --energy 1.0 --window 16 --window-mix 4 > $O/m8e.log 2>&1
 echo "$(date +%H:%M) night15 train m8e (5 energy files): $(grep '^step' $O/m8e.log | tail -1 | cut -d'|' -f2-6)" >> $R
 game() { # tag net seed
   [ -f $O/$1.done ] || { python3 $S/chunked_match.py $BIN steps-match --a "pw=16/0.5:cheap=1.0,lite=2,fpu=0,ws=1,wq=1,lz=1@$2:$G" \
