@@ -8,7 +8,7 @@ source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; O=$D/nnue8; S=scripts/minions/lattice537; G=$D/nets/gen1365; BIN=$O/minions-engine.slot
 R=$O/results.txt; PY=python/.venv/bin/python
 Q="pw=16/0.5:quickp:t1x=bp=inf+rp=0.5+rl=2:vprior=100:$G"
-while pgrep -x satcap4.sh > /dev/null || pgrep -x satcap3.sh > /dev/null || pgrep -x night13.sh > /dev/null; do sleep 60; done
+while pgrep -x satcap5.sh > /dev/null || pgrep -x satcap4.sh > /dev/null || pgrep -x satcap3.sh > /dev/null || pgrep -x night13.sh > /dev/null; do sleep 60; done
 E="$O/rows_energy.bin $O/rows_energy2.bin $O/rows_energy3.bin $O/rows_energy4.bin"
 [ -f $O/m7e/n8.bin ] || $PY $S/nnue/n8train.py --rows $E --out $O/m7e --l1 1024 --epochs 3 --batch 8192 --lr 2e-3 --threads 8 --split-pos --energy 1.0 > $O/m7e.log 2>&1
 echo "$(date +%H:%M) night14 train m7e (4 energy files): $(grep '^step' $O/m7e.log | tail -1 | cut -d'|' -f2-6)" >> $R
