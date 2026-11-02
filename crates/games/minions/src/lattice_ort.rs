@@ -458,6 +458,16 @@ struct Cuda {
     /// This runner's non-blocking stream: copies must not serialize against
     /// ORT's streams or the other runners'.
     stream: *mut u8,
+    /// Pinned staging (2026-11-01; `LATTICE_PINNED=0` turns it off): copies from pageable `Vec`s are staged by the
+    /// driver and ran ~8x slower than t1sweep's under load (tier-1 copy-out 0.52 ms for ~60 rows). Inputs are
+    /// memcpy'd into `pin_in` and DMA'd from there; outputs DMA'd into `pin_out` and memcpy'd out at `sync`.
+    pin_in: *mut u8,
+    pin_out: *mut u8,
+    pin_cap: usize,
+    in_off: std::cell::Cell<usize>,
+    out_off: std::cell::Cell<usize>,
+    /// Outputs staged in `pin_out` awaiting `sync`: (destination, offset, bytes).
+    pend: std::cell::RefCell<Vec<(usize, usize, usize)>>,
 }
 
 // SAFETY: the stream handle is usable from any thread; one runner owns it.
@@ -482,11 +492,27 @@ impl Cuda {
             // cudaStreamNonBlocking = 1
             let rc = create(&mut stream, 1);
             anyhow::ensure!(rc == 0, "cudaStreamCreateWithFlags failed: {rc}");
+            let pinned = std::env::var("LATTICE_PINNED").map_or(true, |v| v != "0");
+            let (mut pin_in, mut pin_out, mut pin_cap) = (std::ptr::null_mut(), std::ptr::null_mut(), 0usize);
+            if pinned {
+                let host_alloc = *lib.get::<unsafe extern "C" fn(*mut *mut u8, usize, u32) -> i32>(b"cudaHostAlloc\0")?;
+                let cap = 32usize << 20;
+                // cudaHostAllocDefault = 0
+                if host_alloc(&mut pin_in, cap, 0) == 0 && host_alloc(&mut pin_out, cap, 0) == 0 {
+                    pin_cap = cap;
+                }
+            }
             Ok(Cuda {
                 _lib: lib,
                 memcpy_async,
                 stream_sync,
                 stream,
+                pin_in,
+                pin_out,
+                pin_cap,
+                in_off: std::cell::Cell::new(0),
+                out_off: std::cell::Cell::new(0),
+                pend: std::cell::RefCell::new(Vec::new()),
             })
         }
     }
@@ -496,16 +522,19 @@ impl Cuda {
         if src.is_empty() {
             return Ok(());
         }
-        // SAFETY: `dst` is a bound buffer at least this long (the caller
-        // checked the bucket), `src` lives until `sync`.
-        let rc = unsafe {
-            (self.memcpy_async)(
-                dst as *mut u8,
-                src.as_ptr() as *const u8,
-                std::mem::size_of_val(src),
-                1,
-                self.stream,
-            )
+        let n = std::mem::size_of_val(src);
+        let off = self.in_off.get();
+        let rc = if self.pin_cap > 0 && off + n <= self.pin_cap {
+            // SAFETY: `pin_in` holds `pin_cap` bytes; [off, off + n) is unused until `sync` resets the offsets.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr() as *const u8, self.pin_in.add(off), n);
+                self.in_off.set((off + n + 255) & !255);
+                (self.memcpy_async)(dst as *mut u8, self.pin_in.add(off), n, 1, self.stream)
+            }
+        } else {
+            // SAFETY: `dst` is a bound buffer at least this long (the caller
+            // checked the bucket), `src` lives until `sync`.
+            unsafe { (self.memcpy_async)(dst as *mut u8, src.as_ptr() as *const u8, n, 1, self.stream) }
         };
         anyhow::ensure!(rc == 0, "cudaMemcpyAsync (to device) failed: {rc}");
         Ok(())
@@ -516,15 +545,16 @@ impl Cuda {
         if dst.is_empty() {
             return Ok(());
         }
-        // SAFETY: as `h2d`.
-        let rc = unsafe {
-            (self.memcpy_async)(
-                dst.as_mut_ptr() as *mut u8,
-                src as *const u8,
-                std::mem::size_of_val(dst),
-                2,
-                self.stream,
-            )
+        let n = std::mem::size_of_val(dst);
+        let off = self.out_off.get();
+        let rc = if self.pin_cap > 0 && off + n <= self.pin_cap {
+            self.out_off.set((off + n + 255) & !255);
+            self.pend.borrow_mut().push((dst.as_mut_ptr() as usize, off, n));
+            // SAFETY: as `h2d`; `dst` is written at `sync`, before the caller reads it.
+            unsafe { (self.memcpy_async)(self.pin_out.add(off), src as *const u8, n, 2, self.stream) }
+        } else {
+            // SAFETY: as `h2d`.
+            unsafe { (self.memcpy_async)(dst.as_mut_ptr() as *mut u8, src as *const u8, n, 2, self.stream) }
         };
         anyhow::ensure!(rc == 0, "cudaMemcpyAsync (to host) failed: {rc}");
         Ok(())
@@ -535,6 +565,13 @@ impl Cuda {
         // SAFETY: our own stream.
         let rc = unsafe { (self.stream_sync)(self.stream) };
         anyhow::ensure!(rc == 0, "cudaStreamSynchronize failed: {rc}");
+        for (dst, off, n) in self.pend.borrow_mut().drain(..) {
+            // SAFETY: the copy into `pin_out` completed (synchronized above); `dst` is the caller's live buffer
+            // passed to `d2h` in this same phase.
+            unsafe { std::ptr::copy_nonoverlapping(self.pin_out.add(off), dst as *mut u8, n) };
+        }
+        self.in_off.set(0);
+        self.out_off.set(0);
         Ok(())
     }
 }
