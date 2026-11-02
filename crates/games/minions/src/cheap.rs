@@ -46,6 +46,11 @@ pub struct CheapCfg {
     /// of filling the node to its widening limit with NNUE-only children (~2.5 widenings per visit, most never
     /// GPU-valued). Every generated turn is GPU-valued; widenings per visit <= 1.
     pub wod: bool,
+    /// `bpp=p` (2026-11-02): visit-weighted power-mean backup over the GPU-valued children,
+    /// (sum n_c x_c^p / sum n_c)^(1/p) with x_c = 1 - q_c, instead of the max (None = max). The cheap player LOSES
+    /// strength from 2000 to 4000 visits (-0.083 over 3 seeds) while production gains (+0.07): max over many
+    /// one-visit children is the suspect.
+    pub bpp: Option<f32>,
     /// Walk descents per widening before giving up (illegal / exhausted).
     pub max_tries: u32,
     /// Value every new turn by the GPU's tier-1 net at its widening (one
@@ -167,6 +172,7 @@ impl CheapCfg {
             pw_c: 16.0,
             pwi: None,
             wod: false,
+            bpp: None,
             pw_alpha: 0.5,
             max_tries: 32,
             gpu_widen: false,
@@ -1215,6 +1221,22 @@ pub fn search(
             // NNUE-only turns steer selection but never inflate the max.
             let q = if nd.terminal.is_some() {
                 nd.q
+            } else if let Some(p) = cfg.bpp {
+                let (mut sw, mut sx) = (0f64, 0f64);
+                for &c in &nd.children {
+                    let ch = &nodes[c as usize];
+                    if ch.own.is_some() {
+                        let w = ch.n.max(1) as f64;
+                        let x = (1.0 - ch.q).clamp(0.0, 1.0) as f64;
+                        sw += w;
+                        sx += w * x.powf(p as f64);
+                    }
+                }
+                if sw > 0.0 {
+                    (sx / sw).powf(1.0 / p as f64) as f32
+                } else {
+                    f32::MIN
+                }
             } else {
                 nd.children
                     .iter()
