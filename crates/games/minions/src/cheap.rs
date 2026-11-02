@@ -55,6 +55,11 @@ pub struct CheapCfg {
     /// visits over 3 seeds): 0 loss (pending visits scale the child's value toward 0), 1 visit-only (pending
     /// visits count in the exploration term, value unchanged), 2 none.
     pub vlk: u8,
+    /// `sel=` tier-1 selection (2026-11-02, the user's idea: sample instead of virtual loss, so in-flight
+    /// descents spread on their own): 0 deterministic PUCT; 1 sample from the regularized policy pi-bar
+    /// (Grill et al. 2020: pi_a = lambda p_a / (alpha - q_a), lambda = c1 sqrt(N) / (N + K), alpha by bisection);
+    /// 2 Thompson: argmax of q_a + N(0, ts_a / n_a + ts_b) draws (bsn's per-child Gaussians).
+    pub sel: u8,
     /// Walk descents per widening before giving up (illegal / exhausted).
     pub max_tries: u32,
     /// Value every new turn by the GPU's tier-1 net at its widening (one
@@ -178,6 +183,7 @@ impl CheapCfg {
             wod: false,
             bpp: None,
             vlk: 0,
+            sel: 0,
             pw_alpha: 0.5,
             max_tries: 32,
             gpu_widen: false,
@@ -1561,6 +1567,64 @@ pub fn search(
                     })
                     .max_by(|a, b| a.1.total_cmp(&b.1))
                     .unwrap();
+                let bi = match cfg.sel {
+                    1 => {
+                        // pi-bar over (selection value, prior)
+                        let k = vs.len();
+                        let ntot = nd.n.max(1) as f32;
+                        let lam = cfg.c1 * ntot.sqrt() / (ntot + k as f32);
+                        let pr: Vec<f32> = ps.iter().map(|&p| p / z).collect();
+                        let qmax = vs.iter().copied().fold(f32::MIN, f32::max);
+                        let mut lo = vs
+                            .iter()
+                            .zip(&pr)
+                            .map(|(&q, &p)| q + lam * p)
+                            .fold(f32::MIN, f32::max);
+                        let mut hi = qmax + lam;
+                        for _ in 0..40 {
+                            let mid = 0.5 * (lo + hi);
+                            let sum: f32 = vs
+                                .iter()
+                                .zip(&pr)
+                                .map(|(&q, &p)| lam * p / (mid - q).max(1e-9))
+                                .sum();
+                            if sum > 1.0 {
+                                lo = mid;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        let al = hi;
+                        let w: Vec<f32> = vs
+                            .iter()
+                            .zip(&pr)
+                            .map(|(&q, &p)| lam * p / (al - q).max(1e-9))
+                            .collect();
+                        let tot: f32 = w.iter().sum();
+                        let mut u = rng.f() * tot;
+                        let mut pick = k - 1;
+                        for (j, &x) in w.iter().enumerate() {
+                            if u < x {
+                                pick = j;
+                                break;
+                            }
+                            u -= x;
+                        }
+                        pick
+                    }
+                    2 => {
+                        let mut best = (f32::MIN, bi);
+                        for (j, &c) in nd.children.iter().enumerate() {
+                            let n = nodes[c as usize].n.max(1) as f32;
+                            let t = vs[j] + (cfg.ts_a / n + cfg.ts_b).sqrt() * rng.gauss();
+                            if t > best.0 {
+                                best = (t, j);
+                            }
+                        }
+                        best.1
+                    }
+                    _ => bi,
+                };
                 let bi = if cfg.bsn {
                     let arms: Vec<(f64, f64, bool)> = nd
                         .children
