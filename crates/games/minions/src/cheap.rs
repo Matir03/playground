@@ -67,6 +67,8 @@ pub struct CheapCfg {
     /// `sdepth=d`: sel samples only at tree depth < d (1 = the root only); deeper selection stays deterministic.
     /// Sampled descents into fresh subtrees each trigger a full first-visit widening (round 4: 11.7k t1 nodes vs 3.8k).
     pub sdepth: u32,
+    /// `inf=k`: this player's own tier-1 visits in flight (overrides --lattice-inflight, which sets BOTH players).
+    pub inf: Option<usize>,
     /// Walk descents per widening before giving up (illegal / exhausted).
     pub max_tries: u32,
     /// Value every new turn by the GPU's tier-1 net at its widening (one
@@ -193,6 +195,7 @@ impl CheapCfg {
             sel: 0,
             stau: None,
             sdepth: u32::MAX,
+            inf: None,
             pw_alpha: 0.5,
             max_tries: 32,
             gpu_widen: false,
@@ -1248,7 +1251,7 @@ pub fn search(
     // visit along its path (so the next ones spread), stops at a turn the GPU
     // has not valued yet (one GPU row) or at a terminal / childless node;
     // the batch's rows go out in one call, then the paths are backed up.
-    let inflight = inflight.max(1);
+    let inflight = cfg.inf.unwrap_or(inflight).max(1);
     let mut done = 0u32;
     let backup = |nodes: &mut Vec<T1Node>, path: &[u32]| {
         for &y in path.iter().rev() {
@@ -1984,7 +1987,7 @@ fn search_et(
             v = 1.0 - v;
         }
     };
-    let inflight = inflight.max(1);
+    let inflight = cfg.inf.unwrap_or(inflight).max(1);
     let mut done = 0u32;
     // verification: (candidates, this round's end, visits per round)
     let sh_start = n1 - (cfg.sh.clamp(0.0, 0.9) * n1 as f32) as u32;
