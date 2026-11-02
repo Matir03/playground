@@ -64,6 +64,9 @@ pub struct CheapCfg {
     /// `stau=`: the prior temperature for sel's pi-bar (None: tau1). With fpu 0 every unvisited turn ties at the
     /// parent's value, so pi-bar splits them by prior; tau1 1.0 makes that ~uniform over hundreds of children.
     pub stau: Option<f32>,
+    /// `sdepth=d`: sel samples only at tree depth < d (1 = the root only); deeper selection stays deterministic.
+    /// Sampled descents into fresh subtrees each trigger a full first-visit widening (round 4: 11.7k t1 nodes vs 3.8k).
+    pub sdepth: u32,
     /// Walk descents per widening before giving up (illegal / exhausted).
     pub max_tries: u32,
     /// Value every new turn by the GPU's tier-1 net at its widening (one
@@ -189,6 +192,7 @@ impl CheapCfg {
             vlk: 0,
             sel: 0,
             stau: None,
+            sdepth: u32::MAX,
             pw_alpha: 0.5,
             max_tries: 32,
             gpu_widen: false,
@@ -1574,6 +1578,7 @@ pub fn search(
                     .unwrap();
                 // sel 3/4: as 1/2 but only for the wave's later descents (the first stays deterministic PUCT)
                 let mode = match cfg.sel {
+                    _ if path.len() as u32 > cfg.sdepth => 0,
                     3 | 4 if rows.is_empty() => 0,
                     3 => 1,
                     4 => 2,
