@@ -73,7 +73,24 @@ pub fn runner_report(secs: f64) -> String {
         ms(7),
         ms(1) - ms(3) - ms(6) - ms(7),
         ms(2),
-        cg_report(),
+        {
+            let g: Vec<f64> = GRAPH_PROF.iter().map(|x| x.load(Relaxed) as f64).collect();
+            let c: Vec<f64> = CG_CALLS.iter().map(|x| x.load(Relaxed) as f64).collect();
+            if c[0] + c[1] > 0.0 {
+                format!(
+                    "{}; graph ms/replay: tier 1 in {:.3} run {:.3} out {:.3}, tier 2 in {:.3} run {:.3} out {:.3}",
+                    cg_report(),
+                    g[0] / 1e6 / c[0].max(1.0),
+                    g[1] / 1e6 / c[0].max(1.0),
+                    g[2] / 1e6 / c[0].max(1.0),
+                    g[3] / 1e6 / c[1].max(1.0),
+                    g[4] / 1e6 / c[1].max(1.0),
+                    g[5] / 1e6 / c[1].max(1.0)
+                )
+            } else {
+                cg_report()
+            }
+        },
         call_hist_report(&[])
     )
 }
@@ -961,15 +978,21 @@ impl Graphs {
             return Ok(None);
         };
         let hw = self.c * CELLS;
+        let ta = std::time::Instant::now();
         self.cuda.h2d(g.dev["ridx"], ridx)?;
         self.cuda.h2d(g.dev["rscal"], rscal)?;
         self.cuda.sync()?;
+        let tb = std::time::Instant::now();
         g.run()?;
+        let tc = std::time::Instant::now();
         let mut v1 = vec![0f32; n1];
         let mut h = vec![f16::ZERO; n1 * hw];
         self.cuda.d2h(&mut v1, g.dev["v1"])?;
         self.cuda.d2h(&mut h, g.dev["h"])?;
         self.cuda.sync()?;
+        GRAPH_PROF[0].fetch_add((tb - ta).as_nanos() as u64, Relaxed);
+        GRAPH_PROF[1].fetch_add((tc - tb).as_nanos() as u64, Relaxed);
+        GRAPH_PROF[2].fetch_add(tc.elapsed().as_nanos() as u64, Relaxed);
         Ok(Some((v1, h)))
     }
 
@@ -996,13 +1019,16 @@ impl Graphs {
             return Ok(None);
         };
         let cu = &self.cuda;
+        let ta = std::time::Instant::now();
         cu.h2d(g.dev["hs"], hs)?;
         cu.h2d(g.dev["hidx"], hidx)?;
         cu.h2d(g.dev["nidx"], nidx)?;
         cu.h2d(g.dev["nscal"], nscal)?;
         cu.h2d(g.dev["kid"], kid)?;
         cu.sync()?;
+        let tb = std::time::Instant::now();
         g.run()?;
+        let tc = std::time::Instant::now();
         let mut logit = vec![0f32; t];
         let mut value = vec![0f32; t];
         let mut v2 = vec![0f32; n2];
@@ -1018,9 +1044,15 @@ impl Graphs {
             None => vec![f32::NAN; n2],
         };
         cu.sync()?;
+        GRAPH_PROF[3].fetch_add((tb - ta).as_nanos() as u64, Relaxed);
+        GRAPH_PROF[4].fetch_add((tc - tb).as_nanos() as u64, Relaxed);
+        GRAPH_PROF[5].fetch_add(tc.elapsed().as_nanos() as u64, Relaxed);
         Ok(Some((logit, value, v2, energy)))
     }
 }
+
+/// Graph replay phases (ns): tier 1 copy-in+sync, replay (run+sync), copy-out+sync; tier 2 the same.
+pub static GRAPH_PROF: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// Graph replays served (tier 1, tier 2) and calls that fell back to the
 /// plain sessions (tier 1, tier 2).
