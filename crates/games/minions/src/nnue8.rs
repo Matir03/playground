@@ -991,13 +991,16 @@ impl SlotHead {
         let a = acc.as_i16();
         let h2 = self.l1 / 2;
         // the float network's clamp(a, 0, 1) * clamp(b, 0, 1), from the int16 accumulator (255 = 1.0)
-        let mut t = [0f32; 1024];
-        let t = &mut t[..h2];
-        for j in 0..h2 {
-            let x = i32::from(a[j]).clamp(0, 255);
-            let y = i32::from(a[j + h2]).clamp(0, 255);
-            t[j] = (x * y) as f32 * (1.0 / 65025.0);
-        }
+        // the float product (non-VNNI fallback only; computed lazily below: under VNNI it was 512 wasted lanes/node)
+        let float_t = || {
+            let mut t = [0f32; 1024];
+            for j in 0..h2 {
+                let x = i32::from(a[j]).clamp(0, 255);
+                let y = i32::from(a[j + h2]).clamp(0, 255);
+                t[j] = (x * y) as f32 * (1.0 / 65025.0);
+            }
+            t
+        };
         let (k, st) = (self.hid, stage.min(2));
         let mut h0 = self.fc0_b[st].clone();
         if vnni() {
@@ -1014,9 +1017,11 @@ impl SlotHead {
                 h0[o] += y[o] as f32 * f;
             }
         } else if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            unsafe { fc0_columns_avx2(&self.fc0_w[st], t, &mut h0) };
+            let t = float_t();
+            unsafe { fc0_columns_avx2(&self.fc0_w[st], &t[..h2], &mut h0) };
         } else {
-            fc0_columns(&self.fc0_w[st], t, &mut h0);
+            let t = float_t();
+            fc0_columns(&self.fc0_w[st], &t[..h2], &mut h0);
         }
         for y in h0.iter_mut() {
             *y = y.clamp(0.0, 1.0);
