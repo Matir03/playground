@@ -59,13 +59,21 @@ pub fn runner_report(secs: f64) -> String {
     if rp[4] == 0.0 {
         return "runner: no calls".into();
     }
+    let ms = |i: usize| 1e-3 * rp[i] / 1e6 * 1e3 / rp[4];
     format!(
-        "runner: {:.0} calls/s, {:.0} rows/call, {:.2} ms/call, busy {:.0}% of wall (tier 1 {:.0}%); calls {}",
+        "runner: {:.0} calls/s, {:.0} rows/call, {:.2} ms/call, busy {:.0}% of wall (tier 1 {:.0}%); per call ms: collect {:.3}, tier 1 {:.3}, tier-2 prep {:.3}, tier-2 run {:.3}, tier-2 rest {:.3}, unpack+send {:.3}{}; calls {}",
         rp[4] / secs,
         rp[5] / rp[4],
         1e-6 * rp[1] / rp[4],
         100.0 * rp[1] / (secs * 1e9),
         100.0 * rp[3] / (secs * 1e9),
+        ms(0),
+        ms(3),
+        ms(6),
+        ms(7),
+        ms(1) - ms(3) - ms(6) - ms(7),
+        ms(2),
+        cg_report(),
         call_hist_report(&[])
     )
 }
