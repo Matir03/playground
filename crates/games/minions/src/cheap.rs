@@ -61,6 +61,9 @@ pub struct CheapCfg {
     /// 2 Thompson: argmax of q_a + N(0, ts_a / n_a + ts_b) draws (bsn's per-child Gaussians).
     /// 3 / 4: 1 / 2 for a wave's later in-flight descents only (the first stays deterministic).
     pub sel: u8,
+    /// `stau=`: the prior temperature for sel's pi-bar (None: tau1). With fpu 0 every unvisited turn ties at the
+    /// parent's value, so pi-bar splits them by prior; tau1 1.0 makes that ~uniform over hundreds of children.
+    pub stau: Option<f32>,
     /// Walk descents per widening before giving up (illegal / exhausted).
     pub max_tries: u32,
     /// Value every new turn by the GPU's tier-1 net at its widening (one
@@ -185,6 +188,7 @@ impl CheapCfg {
             bpp: None,
             vlk: 0,
             sel: 0,
+            stau: None,
             pw_alpha: 0.5,
             max_tries: 32,
             gpu_widen: false,
@@ -1581,7 +1585,22 @@ pub fn search(
                         let k = vs.len();
                         let ntot = nd.n.max(1) as f32;
                         let lam = cfg.c1 * ntot.sqrt() / (ntot + k as f32);
-                        let pr: Vec<f32> = ps.iter().map(|&p| p / z).collect();
+                        let pr: Vec<f32> = match cfg.stau {
+                            None => ps.iter().map(|&p| p / z).collect(),
+                            Some(t) => {
+                                // prior from the turns' own values (NNUE or GPU) at temperature t
+                                let raw: Vec<f32> = nd
+                                    .children
+                                    .iter()
+                                    .map(|&c| 1.0 - nodes[c as usize].q)
+                                    .collect();
+                                let m = raw.iter().copied().fold(f32::MIN, f32::max);
+                                let e: Vec<f32> =
+                                    raw.iter().map(|&v| ((v - m) / t).exp()).collect();
+                                let ze: f32 = e.iter().sum();
+                                e.into_iter().map(|x| x / ze).collect()
+                            }
+                        };
                         let qmax = vs.iter().copied().fold(f32::MIN, f32::max);
                         let mut lo = vs
                             .iter()
