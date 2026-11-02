@@ -16,7 +16,7 @@ for k in 1 2; do
     [ -f $O/$tag.done ] || { python3 $S/chunked_match.py $BIN steps-match --a "pw=16/0.5:cheap=1.0,lite=2,fpu=0,ws=1,wq=1,lz=1,vlk=2,sel=$k@$O/m6e/n8.bin:$G" \
       --b "$Q" --n1 2000 --n1-b 800 --pairs 32 --threads 32 --seed $sd --lattice-inflight 16 --openings $D/openings_even256.bin --even-bid \
       --game-log $O/$tag.jsonl > $O/$tag.log 2>&1 && touch $O/$tag.done; }
-    echo "$(date +%H:%M) night30 sel=$k seed $sd (no vl; m6e 2000 vs prod 800): $(grep '^A score' $O/$tag.log || tail -1 $O/$tag.log) | paired vs det no-vl: $(pd g30_vlk2_$sd $tag) | vs vl: $(pd g29_n2000_$sd $tag) | $(grep -o '[0-9.]* rows/call' $O/$tag.log | tail -1)" >> $R
+    echo "$(date +%H:%M) night30 sel=$k seed $sd (no vl; m6e 2000 vs prod 800): $(grep '^A score' $O/$tag.log || tail -1 $O/$tag.log) | paired vs det no-vl: $(pd g30_vlk2_$sd $tag) | vs vl: $(pd g29_n2000_$sd $tag) | $(python3 $S/nnue/rows_per_batch.py $O/$tag.jsonl)" >> $R
   done
 done
 echo "$(date +%H:%M) night30 done" >> $R
