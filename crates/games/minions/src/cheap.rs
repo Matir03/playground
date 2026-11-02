@@ -51,6 +51,10 @@ pub struct CheapCfg {
     /// strength from 2000 to 4000 visits (-0.083 over 3 seeds) while production gains (+0.07): max over many
     /// one-visit children is the suspect.
     pub bpp: Option<f32>,
+    /// `vlk=` virtual-loss kind for in-flight tier-1 visits (2026-11-02; the default loss costs ~0.10 at 2000
+    /// visits over 3 seeds): 0 loss (pending visits scale the child's value toward 0), 1 visit-only (pending
+    /// visits count in the exploration term, value unchanged), 2 none.
+    pub vlk: u8,
     /// Walk descents per widening before giving up (illegal / exhausted).
     pub max_tries: u32,
     /// Value every new turn by the GPU's tier-1 net at its widening (one
@@ -173,6 +177,7 @@ impl CheapCfg {
             pwi: None,
             wod: false,
             bpp: None,
+            vlk: 0,
             pw_alpha: 0.5,
             max_tries: 32,
             gpu_widen: false,
@@ -1525,7 +1530,7 @@ pub fn search(
                     .zip(&nd.children)
                     .map(|(v, &c)| {
                         let cn = &nodes[c as usize];
-                        if cn.vl == 0 || cn.n == 0 {
+                        if cn.vl == 0 || cn.n == 0 || cfg.vlk != 0 {
                             v
                         } else if v > 0.0 {
                             v * (cn.n - cn.vl.min(cn.n)) as f32 / cn.n as f32
@@ -1543,7 +1548,15 @@ pub fn search(
                     .map(|(j, &c)| {
                         (
                             j,
-                            vs[j] + cfg.c1 * ps[j] / z * sq / (1.0 + nodes[c as usize].n as f32),
+                            vs[j]
+                                + cfg.c1 * ps[j] / z * sq
+                                    / (1.0
+                                        + nodes[c as usize].n as f32
+                                        + if cfg.vlk == 1 {
+                                            nodes[c as usize].vl as f32
+                                        } else {
+                                            0.0
+                                        }),
                         )
                     })
                     .max_by(|a, b| a.1.total_cmp(&b.1))
