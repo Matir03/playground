@@ -291,6 +291,22 @@ fn st_bytes(s: &StepState) -> usize {
 
 impl Walk {
     /// Approximate heap use (memory diagnostics).
+    /// Memory breakdown: (nodes, WNode structs, StepState inline, StepState heap, feats, other vecs).
+    pub fn bytes_breakdown(&self) -> [usize; 6] {
+        let mut b = [0usize; 6];
+        for n in &self.nodes {
+            let (v, o) = n.state.heap_bytes();
+            b[0] += 1;
+            b[1] += std::mem::size_of::<WNode>();
+            b[2] += std::mem::size_of::<StepState>();
+            b[3] += v + o;
+            b[4] += n.feats.capacity() * 2;
+            b[5] +=
+                n.opts.capacity() + (n.vals.capacity() + n.pri.capacity() + n.kids.capacity()) * 4;
+        }
+        b
+    }
+
     pub fn bytes(&self) -> usize {
         self.nodes
             .iter()
@@ -2324,6 +2340,7 @@ mod walk_bench {
         }
         cx.slot_values = std::env::var_os("CHEAP_SLV").is_some();
         let (mut made, mut walk_bytes) = (0usize, 0usize);
+        let mut bd = [0usize; 6];
         let t0 = std::time::Instant::now();
         for (i, p) in pos.iter().take(n).enumerate() {
             let root = StepState::begin(&p.real_base(), 7 ^ i as u64);
@@ -2338,7 +2355,20 @@ mod walk_bench {
                 made += 1;
             }
             walk_bytes += w.bytes();
+            let b = w.bytes_breakdown();
+            for k in 0..6 {
+                bd[k] += b[k];
+            }
         }
+        eprintln!(
+            "walk memory: {} nodes; per node: WNode {} B, StepState inline {} B, StepState heap {:.0} B, feats {:.0} B, other vecs {:.0} B",
+            bd[0],
+            bd[1] / bd[0].max(1),
+            bd[2] / bd[0].max(1),
+            bd[3] as f64 / bd[0].max(1) as f64,
+            bd[4] as f64 / bd[0].max(1) as f64,
+            bd[5] as f64 / bd[0].max(1) as f64
+        );
         let el = t0.elapsed().as_secs_f64();
         let ns: Vec<f64> = cx.ns.iter().map(|&x| x as f64 / 1e9).collect();
         eprintln!(
