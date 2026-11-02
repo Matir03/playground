@@ -72,23 +72,38 @@ class Rows:
     """The rows files memory-mapped (all of them in RAM at once, then concatenated, was ~24 GB at 45M rows):
     whole columns on demand, rows gathered per batch."""
 
-    def __init__(s, parts):
+    def __init__(s, parts, keep=None):
+        """keep: per part, the sorted indices of its rows in use (None: all). Filtering by index arrays keeps the
+        files memory-mapped -- boolean-indexing a memmap copies every kept row into RAM (27 GB at ~75M rows)."""
         s.parts = parts
-        s.off = np.cumsum([0] + [len(x) for x in parts])
+        s.keep = keep if keep is not None else [None] * len(parts)
+        s.off = np.cumsum([0] + [len(x) if k is None else len(k) for x, k in zip(parts, s.keep)])
 
     def __len__(s):
         return int(s.off[-1])
 
     def col(s, name, c=None):
-        return np.concatenate([np.asarray(x[name] if c is None else x[name][:, c]) for x in s.parts])
+        out = []
+        for x, k in zip(s.parts, s.keep):
+            v = np.asarray(x[name] if c is None else x[name][:, c])
+            out.append(v if k is None else v[k])
+        return np.concatenate(out)
 
     def take(s, idx):
         """Rows at sorted global indices."""
         k = np.searchsorted(s.off, idx, side="right") - 1
-        return np.concatenate([s.parts[j][idx[k == j] - s.off[j]] for j in np.unique(k)])
+        out = []
+        for j in np.unique(k):
+            loc = idx[k == j] - s.off[j]
+            out.append(s.parts[j][loc if s.keep[j] is None else s.keep[j][loc]])
+        return np.concatenate(out)
 
     def select(s, mask):
-        return Rows([x[mask[s.off[j] : s.off[j + 1]]] for j, x in enumerate(s.parts)])
+        keep = []
+        for j, x in enumerate(s.parts):
+            m = np.nonzero(mask[s.off[j] : s.off[j + 1]])[0]
+            keep.append(m if s.keep[j] is None else s.keep[j][m])
+        return Rows(s.parts, keep)
 
 
 parts = [np.memmap(p, dtype=ROW, mode="r") for p in args.rows]
@@ -103,12 +118,14 @@ if args.energy:
         pris.append(np.asarray(pp[:n]))
 if args.trunk or args.ids_only or args.split_pos or args.rank or args.energy:
     masks = [np.asarray(x["sc"][:, 13]) == 1 for x in parts]
-    parts = [x[m] for x, m in zip(parts, masks)]
+    keep = [np.nonzero(m)[0] for m in masks]
     if pris is not None:
-        pris = [x[m] for x, m in zip(pris, masks)]
+        pris = [x[k] for x, k in zip(pris, keep)]
+else:
+    keep = None
 pri = np.concatenate(pris) if pris is not None else None
-fid = np.concatenate([np.full(len(x), k, np.int64) for k, x in enumerate(parts)])
-rows = Rows(parts)
+rows = Rows(parts, keep)
+fid = np.concatenate([np.full(int(rows.off[k + 1] - rows.off[k]), k, np.int64) for k in range(len(parts))])
 pos_id = rows.col("sc", 15).astype(np.int64)
 exp_id = rows.col("sc", 14).astype(np.int64)
 TR_C, TR_CELLS = 96, 49
