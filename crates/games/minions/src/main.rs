@@ -3118,7 +3118,9 @@ async fn main() -> anyhow::Result<()> {
                 kth_own,
                 open_workers: if open_workers > 0 { open_workers } else { std::thread::available_parallelism().map_or(8, |n| n.get()) },
             };
+            let t_gen = std::time::Instant::now();
             minions_engine::latgen::generate(&cfg, bridge)?;
+            eprintln!("{}", minions_engine::lattice_ort::runner_report(t_gen.elapsed().as_secs_f64()));
             // Everything is written. TensorRT/CUDA teardown can hang and
             // crash (signal 11 after a 2.5 min hang, 2026-10-17, past a
             // complete generation), and the cycle takes a non-zero status
