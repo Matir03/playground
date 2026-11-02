@@ -1,0 +1,24 @@
+#!/bin/bash
+# satcap9 (from satcap8). Steady-state SELF-PLAY throughput (2026-11-01 night): lattice-gen with the cycle's generation flags (16 workers x 16
+# games, in-flight 8, 2 sessions, CUDA graphs, t2 cache, max backup) on gen1365, 240 s, no rooted phase; runner report
+# at the end. Arms: default (wait 1500 us, pinned staging on) vs LATTICE_WAIT_US=0 vs pinned off. Output to scratch.
+cd /home/matir/playground
+source scripts/ort-env.sh > /dev/null 2>&1
+D=data/models/minions/lattice537; O=$D/nnue8; G=$D/nets/gen1365; BIN=$O/minions-engine.pin; R=$O/results.txt
+SP=/tmp/claude-1002/-home-matir-playground/4f13305c-c279-48f0-a72f-0d38b0f34cbe/scratchpad
+SMI=/mnt/c/WINDOWS/system32/nvidia-smi.exe
+# satcap9: more independent requests in flight? (satcap8: runners ~69% busy each, GPU ~50%, workers ~half waiting)
+for v in "g32|16|32|8|2" "if16|16|16|16|2" "s3|16|16|8|3" "w22g24|22|24|8|2"; do
+  IFS='|' read -r tag wk gm inf ses <<< "$v"; w=1500; pin=1
+  rm -rf $SP/lg_$tag; log=$O/satcap9_$tag.log
+  ( while true; do $SMI --query-gpu=utilization.gpu,power.draw --format=csv,noheader,nounits 2>/dev/null; sleep 2; done ) > $log.smi &
+  sp=$!
+  LATTICE_WAIT_US=$w LATTICE_PINNED=$pin timeout 900 $BIN lattice-gen --out $SP/lg_$tag --onnx $G --secs 240 --start-turn-mean 10 --seed 4242 \
+    --pool $D/openings.bin --n1 800 --n2 20 --rooted-frac 0 --lview --value-prior-tau 100 --workers $wk --games $gm --inflight $inf --ramp-secs 60 \
+    --random-handicap --lattice-sessions $ses --pw-c 16 --pw-alpha 0.5 --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf > $log 2>&1
+  kill $sp 2>/dev/null
+  util=$(awk -F', ' '{u+=$1; p+=$2; n++} END {if (n) printf "GPU %.0f%%, %.0f W", u/n, p/n}' $log.smi)
+  echo "$(date +%H:%M) satcap9 $tag (lattice-gen self-play, workers $wk, games $gm, in-flight $inf, sessions $ses): $(grep 'self-play totals' $log | cut -c1-120) | RSS peak $(grep -o 'peak RSS [0-9.]* [GM]B' $log | tail -1) | $(grep '^runner:' $log | sed 's/; calls tier-1.*//' | cut -c1-420) | $util" >> $R
+  rm -rf $SP/lg_$tag
+done
+echo "$(date +%H:%M) satcap9 done" >> $R
