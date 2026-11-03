@@ -428,6 +428,8 @@ impl Walk {
 
 /// Thread scratch for NNUE calls.
 pub struct Ctx {
+    /// Walk-step scratch: the options' prior weights.
+    pw: Vec<f32>,
     pub isa: Isa,
     pub sc: Scratch,
     pub tmp: Acc,
@@ -453,6 +455,7 @@ pub struct Ctx {
 impl Ctx {
     pub fn new(net: &Net8) -> Ctx {
         Ctx {
+            pw: Vec::new(),
             isa: crate::nnue8::detect(),
             sc: net.scratch(),
             tmp: Acc::zeros(net.l1),
@@ -769,13 +772,11 @@ impl Walk {
         }
         loop {
             let nd = &self.nodes[x as usize];
-            let live: Vec<usize> = (0..nd.opts.len())
-                .filter(|&i| {
-                    nd.kids[i] == NONE
-                        || (nd.kids[i] != LEAF_DONE && !self.nodes[nd.kids[i] as usize].done)
-                })
-                .collect();
-            if live.is_empty() {
+            let is_live = |i: usize| {
+                nd.kids[i] == NONE
+                    || (nd.kids[i] != LEAF_DONE && !self.nodes[nd.kids[i] as usize].done)
+            };
+            if !(0..nd.opts.len()).any(is_live) {
                 // can happen when a leaf option was finished via its own node
                 let p = path.clone();
                 self.finish(&p, x);
@@ -790,7 +791,11 @@ impl Walk {
                 (v, cfg.tau2)
             };
             let m = pl.iter().copied().fold(f32::MIN, f32::max);
-            let z: f32 = pl.iter().map(|&a| ((a - m) / t2).exp()).sum();
+            // the prior's unnormalized weights, once per step (they were recomputed twice per comparison)
+            let mut ew = std::mem::take(&mut cx.pw);
+            ew.clear();
+            ew.extend(pl.iter().map(|&a| ((a - m) / t2).exp()));
+            let z: f32 = ew.iter().sum();
             let sq = (nd.n as f32 + 1.0).sqrt();
             // et: the node's mean over its visited options (unvisited FPU)
             let (sw, sn) = nd
@@ -806,7 +811,7 @@ impl Walk {
                         0 => (0, cfg.uq.map_or(v[a], |d| mean - d)),
                         k => (k, nd.ew[a] / k as f32),
                     };
-                    return q + cfg.c2 * ((pl[a] - m) / t2).exp() / z * sq / (1.0 + n as f32);
+                    return q + cfg.c2 * ew[a] / z * sq / (1.0 + n as f32);
                 }
                 let (n, q) = match nd.kids[a] {
                     // wq (the user's rule): an unvisited option is worth the parent's seed
@@ -823,12 +828,22 @@ impl Walk {
                         self.nodes[c as usize].best.max(0.0),
                     ),
                 };
-                q + cfg.c2 * ((pl[a] - m) / t2).exp() / z * sq / (1.0 + n as f32)
+                q + cfg.c2 * ew[a] / z * sq / (1.0 + n as f32)
             };
-            let i = *live
-                .iter()
-                .max_by(|&&a, &&b| score(a).total_cmp(&score(b)))
-                .unwrap();
+            // the best live option (the last of equal maxima, as max_by)
+            let mut i = usize::MAX;
+            let mut bs = f32::NEG_INFINITY;
+            for a in 0..nd.opts.len() {
+                if !is_live(a) {
+                    continue;
+                }
+                let sc = score(a);
+                if i == usize::MAX || sc.total_cmp(&bs).is_ge() {
+                    i = a;
+                    bs = sc;
+                }
+            }
+            cx.pw = ew;
             path.push((x, i));
             if nd.last_move && !self.ws {
                 return Some((path, None));
