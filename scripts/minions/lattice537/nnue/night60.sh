@@ -3,7 +3,7 @@
 # bsn and max/power-mean). bsn (bsnw12 flags on qprp2) vs max h2h at 800 / 1600 / 3200, 3 seeds -- the same design as
 # p=16 vs max (0.438 / 0.522 / 0.604; 6400 0.672). Calibration per arm and scale: calib.py on the logs.
 cd /home/matir/playground
-while pgrep -x night58.sh > /dev/null; do sleep 30; done
+while pgrep -x night58.sh > /dev/null || pgrep -x tput1.sh > /dev/null; do sleep 30; done
 source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; O=$D/nnue8; S=scripts/minions/lattice537; G=$D/nets/gen1365; BIN=$O/minions-engine.bpn
 R=$O/results.txt
