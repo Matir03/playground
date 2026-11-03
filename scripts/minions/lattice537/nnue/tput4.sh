@@ -3,7 +3,7 @@
 # CPU-bound with the GPU 85-95% idle. Run both at once: production lattice-gen (240 s) alone, then beside the cheap
 # bench (real TRT evaluator, rx=1 fc=1, 10 threads). Total tier-1 values/s = the box's achievable t1 rate.
 cd /home/matir/playground
-while pgrep -x night61.sh > /dev/null || pgrep -x n8narrow.sh > /dev/null; do sleep 15; done
+while pgrep -x night61.sh > /dev/null || pgrep -x n8narrow.sh > /dev/null || pgrep -x night64.sh > /dev/null; do sleep 15; done
 source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; O=$D/nnue8; G=$D/nets/gen1365; BIN=$O/minions-engine.ceil; R=$O/results.txt; T=$O/ceil_bench.test
 SP=/tmp/claude-1002/-home-matir-playground/4f13305c-c279-48f0-a72f-0d38b0f34cbe/scratchpad
