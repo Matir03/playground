@@ -201,6 +201,9 @@ pub struct T1Params {
     /// With `backup_p_min_n`: swap the split (max at nodes with at least that
     /// many visits, the power mean below it).
     pub backup_p_min_n_swap: bool,
+    /// `t1x lpt=T` (2026-11-03, user: a temperature over the t2 prior): the lattice-path prior's log-probs are divided
+    /// by T (offline best fit T 8-12 on run32k trees). 1.0 = as before.
+    pub lp_temp: f64,
     /// Max backup with shrinkage (0: off): each child's value enters as
     /// (n_c (1 - q_c) + n0 own) / (n_c + n0), pulled toward the node's own
     /// net value with n0 pseudo-visits before the max. On the saved max-backup
@@ -346,6 +349,7 @@ impl Default for T1Params {
             backup_p_deep: -1.0,
             backup_p_min_n: 0,
             backup_p_min_n_swap: false,
+            lp_temp: 1.0,
             shrink_n0: 0.0,
             shrink_kappa: 0.0,
             shrink_n0_deep: -1.0,
@@ -998,7 +1002,7 @@ impl Tier1 {
         let lp: Vec<f64> = vp.or(en).unwrap_or_else(|| {
             nd.children
                 .iter()
-                .map(|&c| l.sink_logp(self.nodes[c as usize].sink))
+                .map(|&c| l.sink_logp(self.nodes[c as usize].sink) / self.params.lp_temp)
                 .collect()
         });
         let m = lp.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
