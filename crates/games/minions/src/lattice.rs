@@ -4689,6 +4689,28 @@ pub(crate) mod tests {
         );
     }
 
+    /// Debug (STEPS_DEFER): node stages and sink kinds after descents.
+    #[test]
+    #[ignore]
+    fn defer_debug() {
+        for s in positions(6, 11).into_iter().take(3) {
+            let mut l = Lattice::new(s).unwrap();
+            if l.terminal.is_some() {
+                continue;
+            }
+            let mut term = 0;
+            for _ in 0..60 {
+                let (sink, _, _) = l.descend(&HashLatticeEval, Cursor::at(0, 0.0), 1.0).unwrap();
+                term += usize::from(l.nodes[sink as usize].state.is_terminal());
+            }
+            let mut h = std::collections::BTreeMap::new();
+            for n in &l.nodes {
+                *h.entry(format!("{:?}/{:?}", n.state.stage, n.kind)).or_insert(0) += 1;
+            }
+            eprintln!("nodes {} terminal sinks {term}/60: {h:?}", l.nodes.len());
+        }
+    }
+
     #[test]
     fn lattice_descents() {
         let mut spawn_nodes = 0;

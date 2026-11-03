@@ -498,7 +498,7 @@ impl StepState {
         // A lazily offered option's witness is found here, when the node is
         // first expanded; none means the node is a dead end.
         let resolved;
-        let wit: &TurnSpec = if is_pending(&self.witness) {
+        let wit: &TurnSpec = if is_pending(&self.witness) && defer_level() == 0 {
             match self.resolve_witness() {
                 Some(w) => {
                     resolved = w;
@@ -589,7 +589,7 @@ impl StepState {
     /// Run the exact search a lazily offered option deferred to this node.
     /// False: the decisions so far cannot be completed (a dead end).
     pub(crate) fn resolve_pending(&mut self) -> bool {
-        if !is_pending(&self.witness) {
+        if !is_pending(&self.witness) || defer_level() > 0 {
             return true;
         }
         match self.resolve_witness() {
@@ -868,9 +868,15 @@ impl StepState {
             }
             let mut spec = self.spec;
             spec.targets[e as usize] = v;
+            if defer_level() >= 2 && !t.stats().necromancer {
+                out.push(v);
+                ws.push(pending(spec));
+                cand_log::add(v, cand_log::PENDING, tc);
+                continue;
+            }
             let mut cand = *wit;
             cand.targets[e as usize] = v;
-            if known_realizable(&self.base, &cand) {
+            if defer_level() == 0 && known_realizable(&self.base, &cand) {
                 out.push(v);
                 ws.push(cand);
                 cand_log::add(v, cand_log::FAST, tc);
@@ -887,6 +893,12 @@ impl StepState {
             if !relaxed_feasible(&self.base, &spec, &[], open) {
                 cand_log::add(v, cand_log::RELAXED, tc);
                 continue; // necessary even with the unfated enemies removable
+            }
+            if defer_level() > 0 && !t.stats().necromancer {
+                out.push(v);
+                ws.push(pending(spec));
+                cand_log::add(v, cand_log::PENDING, tc);
+                continue;
             }
             if !(skip_build() && lazy_witness() && !t.stats().necromancer) && relaxed_feasible(&self.base, &spec, &[], 0) {
                 if let Some(w) = build_witness(&self.base, &spec, &[]) {
@@ -967,7 +979,7 @@ impl StepState {
             }
             // The witness's own choice is certified, whatever the filters below
             // think (a witness may win the game before a conflict matters).
-            if k == wk {
+            if k == wk && !is_pending(wit) {
                 out.push(k);
                 ws.push(*wit);
                 cand_log::add(k, cand_log::OWN, tc);
@@ -1010,10 +1022,16 @@ impl StepState {
                 }
                 continue;
             }
+            if defer_level() >= 2 {
+                out.push(k);
+                ws.push(pending(spec));
+                cand_log::add(k, cand_log::PENDING, tc);
+                continue;
+            }
             // The current witness, with this unit's move swapped in.
             let mut cand = *wit;
             cand.moves[c as usize] = k;
-            if known_realizable(&self.base, &cand) {
+            if defer_level() == 0 && known_realizable(&self.base, &cand) {
                 out.push(k);
                 ws.push(cand);
                 cand_log::add(k, cand_log::FAST, tc);
@@ -1029,6 +1047,12 @@ impl StepState {
             // Not necessary (it routes evacuating units on vertex-disjoint
             // paths, but friends pass through friends), so it only gates the
             // cheap constructor; the exact search decides.
+            if defer_level() > 0 {
+                out.push(k);
+                ws.push(pending(spec));
+                cand_log::add(k, cand_log::PENDING, tc);
+                continue;
+            }
             if !(skip_build() && lazy_witness()) && self.movers_completable(&spec, self.claimed | bit(d), c, k) {
                 if let Some(w) = build_witness(&self.base, &spec, &dec) {
                     out.push(k);
@@ -2068,6 +2092,15 @@ pub static LAZY_WITNESS: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// Lazy witnesses: offered, resolved found, resolved dead.
 pub static LAZY_STATS: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// `STEPS_DEFER` (2026-11-03, tier-1 throughput): defer tier 2's intermediate witness checks to the turn's
+/// end -- the last mover's exact check (`attack_part`) still certifies every complete turn, so turns stay legal;
+/// dead branches are only found later. 1: offer what the relaxation (a necessary condition) passes, without the fast
+/// realizer / constructor, and never run a deferred search; 2: skip the relaxation too. 0 (default): off.
+pub fn defer_level() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("STEPS_DEFER").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
 
 fn lazy_witness() -> bool {
     LAZY_WITNESS.load(std::sync::atomic::Ordering::Relaxed)
