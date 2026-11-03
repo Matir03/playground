@@ -10,6 +10,7 @@
 //! — a [`TurnSpec`] declares where every unit goes, what happens to every enemy
 //! and what is spawned where, and [`realize`] compiles that into a legal
 //! sequence of [`MinionsMove`]s. [`bitboard`] is the `u128` hex board it uses.
+#![recursion_limit = "256"]
 
 // The engine binary's allocator (main.rs) for the lib's tests too, so CPU benches measure what runs.
 #[cfg(all(test, feature = "mimalloc"))]

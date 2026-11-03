@@ -143,6 +143,10 @@ pub struct CheapCfg {
     /// prefix checks were ~85% of the check cost, ~390 us per tier-1 visit): 0 exact (prefix_feasible), 1 cheap
     /// (lite_feasible at the walk's lite level), 2 none (only the declaration dies).
     pub rx: u8,
+    /// `fc=` forward checking in the walk (2026-11-03: ~7 of every 8 walk descents ended in a declaration the
+    /// leaf's lite check rejected, ~25 per tier-1 visit): a new fates/moves node whose prefix fails
+    /// lite_feasible (1 kill-reach + Hall, 2 + positional) is cut before it is built. 0 off.
+    pub fc: u8,
     /// `wq=1` (the user's rule, 2026-10-31): a walk node's Q is the max of
     /// its live options' Qs -- a child node's Q, a tier-1 turn's Q (et), an
     /// unvisited option's NNUE value -- with exhausted options (dead or
@@ -233,6 +237,7 @@ impl CheapCfg {
             "tsb" => self.ts_b = x,
             "uq" => self.uq = (x >= 0.0).then_some(x),
             "rx" => self.rx = x as u8,
+            "fc" => self.fc = x as u8,
             _ => anyhow::bail!("cheap option {k}?"),
         }
         Ok(())
@@ -275,6 +280,7 @@ impl CheapCfg {
             et: false,
             uq: None,
             rx: 0,
+            fc: 0,
             wq: None,
             cal: false,
             fr: 0.0,
@@ -343,6 +349,9 @@ pub struct Walk {
     lite_level: u8,
     /// [`CheapCfg::rx`].
     rx: u8,
+    /// [`CheapCfg::fc`], and the nodes it cut.
+    fc: u8,
+    pub fcut: u32,
     /// The trunk head's accumulator bias for this turn start.
     bias: Option<Vec<i16>>,
     /// The root's accumulator. Nodes keep none (2 KB each, over half a
@@ -568,6 +577,8 @@ impl Walk {
             ws: cfg.ws && cfg.defer,
             lite_level: cfg.lite,
             rx: cfg.rx,
+            fc: cfg.fc,
+            fcut: 0,
             bias,
             root_acc: Acc::zeros(net.l1),
             et: cfg.et,
@@ -801,6 +812,25 @@ impl Walk {
                         }
                         // a complete turn, or an illegal declaration (lite)
                         return Some((path, Some((c, r))));
+                    }
+                    if self.fc > 0
+                        && matches!(c.stage, Stage::Fates | Stage::Moves)
+                        && !c.lite_feasible(self.fc >= 2)
+                    {
+                        // forward checking: the prefix cannot realize; the option dies here
+                        self.fcut += 1;
+                        path.pop();
+                        let nd = &mut self.nodes[x as usize];
+                        nd.kids[i] = LEAF_DONE;
+                        nd.vals[i] = -1.0;
+                        nd.n_done += 1;
+                        if nd.n_done >= nd.opts.len() as u32 {
+                            let p = path.clone();
+                            self.finish(&p, x);
+                            self.refresh_q(&p);
+                            return None;
+                        }
+                        continue;
                     }
                     let cf = feats_of(&c);
                     let b = bucket(&nd.state, RawStep::More, &c);
@@ -1111,7 +1141,15 @@ impl Walk {
             return Some((s.raw_finish(), v, Vec::new()));
         }
         for _ in 0..cfg.max_tries {
-            let (path, leaf) = self.descend(net, cx, cfg)?;
+            let Some((path, leaf)) = self.descend(net, cx, cfg) else {
+                // a dead end (forward checking cut a node's last option, or an empty node) is a failed try;
+                // only a done root is the end of the walk
+                if self.nodes[0].done {
+                    self.exhausted = true;
+                    return None;
+                }
+                continue;
+            };
             let &(p, i) = path.last().unwrap();
             let (mut s, r) = match leaf {
                 Some(x) => x,
@@ -1978,6 +2016,12 @@ pub fn search(
         "deep_visits": root.children.iter().map(|&c| nodes[c as usize].n.saturating_sub(1)).sum::<u32>(),
         "t1_nodes": nodes.len(),
         "walk_nodes": nodes.iter().filter_map(|t| t.walk.as_ref()).map(|w| w.nodes.len()).sum::<usize>(),
+        "walk_illegal": nodes.iter().filter_map(|t| t.walk.as_ref()).map(|w| w.illegal as u64).sum::<u64>(),
+        "walk_lite": nodes.iter().filter_map(|t| t.walk.as_ref()).map(|w| w.lite as u64).sum::<u64>(),
+        "walk_exact": nodes.iter().filter_map(|t| t.walk.as_ref()).map(|w| w.exact as u64).sum::<u64>(),
+        "walk_fcut": nodes.iter().filter_map(|t| t.walk.as_ref()).map(|w| w.fcut as u64).sum::<u64>(),
+        "walks": nodes.iter().filter(|t| t.walk.is_some()).count(),
+        "walks_exhausted": nodes.iter().filter_map(|t| t.walk.as_ref()).filter(|w| w.exhausted).count(),
         "walk_bytes": nodes.iter().filter_map(|t| t.walk.as_ref()).map(Walk::bytes).sum::<usize>(),
         "t1_bytes": nodes.iter().map(|t| std::mem::size_of::<T1Node>() + st_bytes(&t.state)
             + t.pool.iter().map(|p| std::mem::size_of_val(p) + st_bytes(&p.0)).sum::<usize>()).sum::<usize>(),
@@ -2939,6 +2983,13 @@ mod t1_ceiling {
             "t_real_ok",
             "t_real_bad",
             "t_resolve",
+            "walk_illegal",
+            "walk_lite",
+            "walk_exact",
+            "walk_fcut",
+            "kids",
+            "walks",
+            "walks_exhausted",
         ];
         let tot = Mutex::new(vec![0f64; keys.len()]);
         let next = AtomicUsize::new(0);
@@ -2978,10 +3029,17 @@ mod t1_ceiling {
             cpu / wall
         );
         eprintln!(
-            "check split per visit (us): realize legal {:.0}, realize illegal {:.0}, walk resolve {:.0}",
+            "check split per visit (us): realize legal {:.0}, realize illegal {:.0}, walk resolve {:.0} | per visit: walk \
+             illegal declarations {:.2}, lite checks {:.2}, exact prefix checks {:.2}, forward cuts {:.2} | root kids per search {:.0}, walks exhausted {:.3}",
             us(g("t_real_ok")),
             us(g("t_real_bad")),
-            us(g("t_resolve"))
+            us(g("t_resolve")),
+            g("walk_illegal") / v,
+            g("walk_lite") / v,
+            g("walk_exact") / v,
+            g("walk_fcut") / v,
+            g("kids") / starts.len() as f64,
+            g("walks_exhausted") / g("walks").max(1.0)
         );
         eprintln!(
             "per visit (thread time, us): search {:.0} = walk {:.0} (NNUE {:.0}, features {:.0}, step {:.0}) + check {:.0} + \
@@ -3003,6 +3061,89 @@ mod t1_ceiling {
             g("t1_nodes") / v,
             g("t1_illegal") / v,
             g("gpu_calls") / v
+        );
+    }
+}
+
+#[cfg(test)]
+mod fc_soundness {
+    use super::*;
+
+    /// Forward checking must never cut a legal turn (2026-11-03): random descents from real positions (CEIL_POS,
+    /// CEIL_N positions, FC_DESC descents each), realized exactly at the declaration; for every LEGAL declaration,
+    /// each fates/moves prefix on its way must pass lite_feasible (false and true). Prints violations per level.
+    #[test]
+    #[ignore]
+    fn forward_check_is_sound() {
+        let Ok(posp) = std::env::var("CEIL_POS") else {
+            eprintln!("set CEIL_POS");
+            return;
+        };
+        let n: usize = std::env::var("CEIL_N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100);
+        let desc: usize = std::env::var("FC_DESC")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3000);
+        let pool = crate::latgen::load_pool(std::path::Path::new(&posp)).unwrap();
+        let step = (pool.len() / n.max(1)).max(1);
+        let mut rng = Rng(0x5eed);
+        let (mut legal, mut illegal, mut prefixes) = (0u64, 0u64, 0u64);
+        let (mut bad1, mut bad2) = (0u64, 0u64);
+        for i in 0..n {
+            let Some(p) = pool.get(i * step) else { break };
+            let root = StepState::begin(&p.real_base(), 3 ^ i as u64);
+            if root.is_terminal() {
+                continue;
+            }
+            for _ in 0..desc {
+                let mut s = root.clone();
+                let mut trail: Vec<StepState> = Vec::new();
+                let ok = loop {
+                    if !matches!(s.stage, Stage::Fates | Stage::Moves) {
+                        break None;
+                    }
+                    let o = s.raw_options();
+                    if o.is_empty() {
+                        break Some(false);
+                    }
+                    let k = o[(rng.next() % o.len() as u64) as usize];
+                    match s.raw_step(k, true) {
+                        RawStep::Illegal => break Some(false),
+                        RawStep::Leaf => break Some(true),
+                        RawStep::More => {
+                            if matches!(s.stage, Stage::Fates | Stage::Moves) {
+                                trail.push(s.clone());
+                            } else {
+                                // the declaration realized: spawns follow
+                                break Some(true);
+                            }
+                        }
+                    }
+                };
+                match ok {
+                    Some(true) => {
+                        legal += 1;
+                        for t in &trail {
+                            prefixes += 1;
+                            if !t.lite_feasible(false) {
+                                bad1 += 1;
+                            }
+                            if !t.lite_feasible(true) {
+                                bad2 += 1;
+                            }
+                        }
+                    }
+                    Some(false) => illegal += 1,
+                    None => {}
+                }
+            }
+        }
+        eprintln!(
+            "fc soundness: {legal} legal / {illegal} illegal random declarations; {prefixes} prefixes of legal ones: \
+             lite_feasible(false) rejects {bad1}, lite_feasible(true) rejects {bad2}"
         );
     }
 }
