@@ -194,6 +194,13 @@ pub struct T1Params {
     /// 2026-10-24 depth split -- wide at the root's own turns, narrower and
     /// deeper below, values there a mix rather than a max over thin replies.
     pub backup_p_deep: f64,
+    /// Visit-split backup (0: off): nodes with fewer than this many visits
+    /// back up by max; the rest use `backup_p` / `backup_p_deep` (2026-11-03:
+    /// p=16 loses to max at 800 visits but wins from 3200 up, all below the root).
+    pub backup_p_min_n: u32,
+    /// With `backup_p_min_n`: swap the split (max at nodes with at least that
+    /// many visits, the power mean below it).
+    pub backup_p_min_n_swap: bool,
     /// Max backup with shrinkage (0: off): each child's value enters as
     /// (n_c (1 - q_c) + n0 own) / (n_c + n0), pulled toward the node's own
     /// net value with n0 pseudo-visits before the max. On the saved max-backup
@@ -337,6 +344,8 @@ impl Default for T1Params {
             keep_trace: false,
             backup_p: 0.0,
             backup_p_deep: -1.0,
+            backup_p_min_n: 0,
+            backup_p_min_n_swap: false,
             shrink_n0: 0.0,
             shrink_kappa: 0.0,
             shrink_n0_deep: -1.0,
@@ -1063,6 +1072,16 @@ impl Tier1 {
             self.params.backup_p_deep
         } else {
             self.params.backup_p
+        };
+        let p = if self.params.backup_p_min_n > 0 && p > 0.0 {
+            let thin = (self.nodes[t as usize].log.len() as u32) < self.params.backup_p_min_n;
+            if thin != self.params.backup_p_min_n_swap {
+                f64::INFINITY
+            } else {
+                p
+            }
+        } else {
+            p
         };
         if p <= 0.0 {
             return;
