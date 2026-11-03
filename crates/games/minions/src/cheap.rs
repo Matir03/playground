@@ -496,7 +496,8 @@ fn child_feats(
         v.extend(pf.iter().copied().filter(|f| !sub.contains(f)));
         v.extend_from_slice(add);
         v.sort_unstable();
-        if std::env::var_os("CHEAP_FEATCHK").is_some() && v != feats_of(c) {
+        static CHK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *CHK.get_or_init(|| std::env::var_os("CHEAP_FEATCHK").is_some()) && v != feats_of(c) {
             FEAT_MISMATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         return v;
@@ -3102,6 +3103,7 @@ mod t1_ceiling {
             "walks_exhausted",
         ];
         let tot = Mutex::new(vec![0f64; keys.len()]);
+        let per: Mutex<Vec<(f64, usize, f64, f64, f64)>> = Mutex::new(Vec::new());
         let next = AtomicUsize::new(0);
         let (c0, t0) = (cpu_secs(), std::time::Instant::now());
         std::thread::scope(|sc| {
@@ -3116,6 +3118,14 @@ mod t1_ceiling {
                             continue;
                         }
                     };
+                    let gf = |k: &str| log.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    per.lock().unwrap().push((
+                        gf("secs"),
+                        i,
+                        gf("visits"),
+                        gf("t_walk"),
+                        gf("walk_fcut"),
+                    ));
                     let mut t = tot.lock().unwrap();
                     for (k, x) in keys.iter().zip(t.iter_mut()) {
                         *x += log.get(*k).and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -3124,6 +3134,22 @@ mod t1_ceiling {
             }
         });
         let (wall, cpu) = (t0.elapsed().as_secs_f64(), cpu_secs() - c0);
+        let mut per = per.into_inner().unwrap();
+        per.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let all: f64 = per.iter().map(|p| p.0).sum();
+        let top: f64 = per.iter().take(per.len() / 20 + 1).map(|p| p.0).sum();
+        eprintln!(
+            "search secs: total {all:.1}, slowest 5% {:.0}% of it; slowest: {}",
+            100.0 * top / all.max(1e-9),
+            per.iter()
+                .take(6)
+                .map(|p| format!(
+                    "#{} {:.1}s ({:.0} visits, walk {:.1}s, cuts {:.0})",
+                    p.1, p.0, p.2, p.3, p.4
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         if ort.is_some() {
             eprintln!("{}", crate::lattice_ort::runner_report(wall));
         }
