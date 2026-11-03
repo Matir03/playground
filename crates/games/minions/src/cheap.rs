@@ -474,6 +474,38 @@ fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
+/// FEAT_MISMATCH: child_feats results that differed from feats_of (CHEAP_FEATCHK=1 checks every one).
+/// A/B switch for benches: full feats_of for new walk nodes (the old path).
+pub static FULL_FEATS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static FEAT_MISMATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A child's features from its parent's (the incremental step delta, 2026-11-03: a full feats_of per new walk node
+/// was most of the walk's feature time), and in `add`/`sub` the accumulator delta; feats_of + diff when the delta
+/// does not apply.
+fn child_feats(
+    parent: &StepState,
+    pf: &[u16],
+    c: &StepState,
+    add: &mut Vec<u16>,
+    sub: &mut Vec<u16>,
+) -> Vec<u16> {
+    if !FULL_FEATS.load(std::sync::atomic::Ordering::Relaxed)
+        && crate::nnue8::step_delta(parent, pf, c, add, sub)
+    {
+        let mut v: Vec<u16> = Vec::with_capacity(pf.len() + add.len());
+        v.extend(pf.iter().copied().filter(|f| !sub.contains(f)));
+        v.extend_from_slice(add);
+        v.sort_unstable();
+        if std::env::var_os("CHEAP_FEATCHK").is_some() && v != feats_of(c) {
+            FEAT_MISMATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        return v;
+    }
+    let cf = feats_of(c);
+    diff(pf, &cf, add, sub);
+    cf
+}
+
 /// Each option's child value from a node's accumulator.
 fn child_values(
     net: &Net8,
@@ -879,9 +911,8 @@ impl Walk {
                         }
                         continue;
                     }
-                    let cf = feats_of(&c);
+                    let cf = child_feats(&nd.state, &nd.feats, &c, &mut cx.add, &mut cx.sub);
                     let b = bucket(&nd.state, RawStep::More, &c);
-                    diff(&nd.feats, &cf, &mut cx.add, &mut cx.sub);
                     net.update(cx.isa, &run, &cx.add, &cx.sub, &mut nxt);
                     let sd = if self.lazy && nd.vals[i].is_nan() {
                         // lazy: the node's own value (its seed), one forward (slv: the slot mean instead)
@@ -2992,6 +3023,7 @@ mod t1_ceiling {
             return;
         };
         let threads: usize = env("CEIL_THREADS", "16").parse().unwrap();
+        FULL_FEATS.store(env("CEIL_FULLFEATS", "0") == "1", Relaxed);
         let n: usize = env("CEIL_N", "64").parse().unwrap();
         let n1: u32 = env("CEIL_N1", "800").parse().unwrap();
         let inflight: usize = env("CEIL_INF", "16").parse().unwrap();
@@ -3090,6 +3122,10 @@ mod t1_ceiling {
             v / wall / threads as f64,
             cpu * 1e6 / v,
             cpu / wall
+        );
+        eprintln!(
+            "child_feats mismatches: {}",
+            FEAT_MISMATCH.load(std::sync::atomic::Ordering::Relaxed)
         );
         eprintln!(
             "check split per visit (us): realize legal {:.0}, realize illegal {:.0}, walk resolve {:.0} | per visit: walk \
