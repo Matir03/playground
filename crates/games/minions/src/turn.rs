@@ -1077,18 +1077,28 @@ fn attack_pass(
     // the complete search only runs on the residual, and only ever *adds*
     // certainty — it either improves on greedy or proves the declaration was
     // unrealizable in the first place.
-    let kill_cells: Vec<u8> = (0..NUM_CELLS as u8)
-        .filter(|&e| spec.targets[e as usize] == TARGET_KILL && is_enemy(s, e, me))
-        .collect();
+    // (stack buffers: this runs every pass of every realization)
+    let (mut kill_buf, mut nk) = ([0u8; NUM_CELLS], 0usize);
+    for e in 0..NUM_CELLS as u8 {
+        if spec.targets[e as usize] == TARGET_KILL && is_enemy(s, e, me) {
+            kill_buf[nk] = e;
+            nk += 1;
+        }
+    }
+    let kill_cells = &kill_buf[..nk];
     if kill_cells.is_empty() {
         return fired;
     }
-    let atk_cells: Vec<u8> = (0..NUM_CELLS as u8)
-        .filter(|&a| {
-            !bitboard::has(used, a)
-                && s.piece_at(a).is_some_and(|(sd, u)| sd == me && s.can_attack_piece(a, u))
-        })
-        .collect();
+    let (mut atk_buf, mut na) = ([0u8; NUM_CELLS], 0usize);
+    for a in 0..NUM_CELLS as u8 {
+        if !bitboard::has(used, a)
+            && s.piece_at(a).is_some_and(|(sd, u)| sd == me && s.can_attack_piece(a, u))
+        {
+            atk_buf[na] = a;
+            na += 1;
+        }
+    }
+    let atk_cells = &atk_buf[..na];
 
     let attackers: Vec<assign::Attacker> =
         atk_cells.iter().map(|&c| assign::Attacker { cell: c, attacks: 1 }).collect();

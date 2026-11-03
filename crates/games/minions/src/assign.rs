@@ -264,27 +264,34 @@ pub fn greedy(targets: &[Target], attackers: &[Attacker]) -> Vec<Option<Vec<usiz
     loop {
         // Fewest available finishers first: a target with one way to die is
         // served before one with five, so a shared attacker is not squandered.
-        let mut best: Option<(usize, usize, Vec<usize>)> = None;
+        // (count and sum without collecting: this loop runs per target per pick, in every realization)
+        let mut best: Option<(usize, usize)> = None;
         for (i, t) in targets.iter().enumerate() {
             if plan[i].is_some() {
                 continue;
             }
-            let avail: Vec<(usize, u32)> = t
-                .reach
-                .iter()
-                .copied()
-                .filter(|&(a, d)| capacity[a] > 0 && d > 0)
-                .collect();
-            if avail.iter().map(|&(_, d)| d).sum::<u32>() < t.need {
+            let (mut n, mut sum) = (0usize, 0u32);
+            for &(a, d) in &t.reach {
+                if capacity[a] > 0 && d > 0 {
+                    n += 1;
+                    sum += d;
+                }
+            }
+            if sum < t.need {
                 continue;
             }
-            let n = avail.len();
-            if best.as_ref().is_none_or(|(bn, _, _)| n < *bn) {
-                best = Some((n, i, avail.iter().map(|&(a, _)| a).collect()));
+            if best.is_none_or(|(bn, _)| n < bn) {
+                best = Some((n, i));
             }
         }
-        let Some((_, i, order)) = best else { break };
+        let Some((_, i)) = best else { break };
         let t = &targets[i];
+        let order: Vec<usize> = t
+            .reach
+            .iter()
+            .filter(|&&(a, d)| capacity[a] > 0 && d > 0)
+            .map(|&(a, _)| a)
+            .collect();
         let dmg = |a: usize| {
             t.reach
                 .iter()
