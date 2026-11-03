@@ -637,6 +637,32 @@ pub struct Stats {
     pub qkids: Vec<(f64, f64)>,
 }
 
+thread_local! {
+    /// Recycled per-kid buffers of dropped [`Stats`] (2026-11-03: zeroed allocations were ~7% of self-play CPU).
+    static STATS_BUFS: std::cell::RefCell<Vec<Vec<(f64, f64)>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A zeroed per-kid buffer of length `n`, recycled when possible.
+fn stats_buf(n: usize) -> Vec<(f64, f64)> {
+    let mut v = STATS_BUFS.with(|b| b.borrow_mut().pop()).unwrap_or_default();
+    v.clear();
+    v.resize(n, (0.0, 0.0));
+    v
+}
+
+impl Drop for Stats {
+    fn drop(&mut self) {
+        STATS_BUFS.with(|b| {
+            let mut b = b.borrow_mut();
+            for v in [&mut self.kids, &mut self.skids, &mut self.qkids] {
+                if v.capacity() > 0 && b.len() < 64 {
+                    b.push(std::mem::take(v));
+                }
+            }
+        });
+    }
+}
+
 pub struct Lattice {
     /// The turn's start as it was begun (the tier-1 position).
     pub start: StepState,
@@ -2029,14 +2055,14 @@ impl Lattice {
         let mut st = Stats {
             n: 0.0,
             w: 0.0,
-            kids: vec![(0.0, 0.0); pn.kids.len()],
+            kids: stats_buf(pn.kids.len()),
             sn: 0.0,
             sw: 0.0,
-            skids: vec![(0.0, 0.0); pn.kids.len()],
+            skids: stats_buf(pn.kids.len()),
             qn: 0.0,
             qw: 0.0,
             qkids: if self.quick {
-                vec![(0.0, 0.0); pn.kids.len()]
+                stats_buf(pn.kids.len())
             } else {
                 Vec::new()
             },
