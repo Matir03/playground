@@ -64,7 +64,8 @@ if [ "$EXCLUSIVE" = 1 ]; then
 else
   export BIG_SECS=0
 fi
-if [ "${SEARCH:-plain}" = qprp2 ]; then
+# 2026-11-03 (user): quickp + rp2 is THE base tier-2 framework for the cycle and all research -> default qprp2.
+if [ "${SEARCH:-qprp2}" = qprp2 ]; then
   export SEARCH_FLAGS="--quick --quick-visited-plain --reuse-p 0.5 --reuse-level 2" SEARCH_SPEC="quickp:" SEARCH_T1X=",rp=0.5,rl=2"
 else
   export SEARCH_FLAGS="" SEARCH_SPEC="" SEARCH_T1X=""
