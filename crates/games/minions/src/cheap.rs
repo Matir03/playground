@@ -605,8 +605,8 @@ fn child_values_e(
             if let Some(e) = energy.as_deref_mut() {
                 e.push(net.eval(cx.isa, &cx.tmp, 4 + b, &mut cx.sc));
             }
-            cx.ns[0] += t0.ns() - t1.ns();
-            cx.ns[1] += t1.ns() - t2.ns();
+            cx.ns[0] += t0.ns().saturating_sub(t1.ns());
+            cx.ns[1] += t1.ns().saturating_sub(t2.ns());
             cx.ns[2] += t2.ns();
             cx.scratch = Some(c);
             v
