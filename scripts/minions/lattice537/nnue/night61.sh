@@ -3,7 +3,7 @@
 # vs default) at 2000 visits vs production 800 (qprp2), 3 seeds; paired with m6e default (g13_m6e*, same seeds).
 # Expect ~equal quality per visit and faster turns (s/turn logged).
 cd /home/matir/playground
-while pgrep -x night60.sh > /dev/null || pgrep -x tput1.sh > /dev/null || pgrep -x night58.sh > /dev/null; do sleep 30; done
+while pgrep -x night60.sh > /dev/null || pgrep -x tput2.sh > /dev/null || pgrep -x tput1.sh > /dev/null || pgrep -x night58.sh > /dev/null; do sleep 30; done
 source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; O=$D/nnue8; S=scripts/minions/lattice537; G=$D/nets/gen1365; BIN=$O/minions-engine.ceil
 R=$O/results.txt; PY=python/.venv/bin/python

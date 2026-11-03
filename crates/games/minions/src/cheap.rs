@@ -3058,6 +3058,21 @@ mod t1_ceiling {
             ns_enc: AtomicU64::new(0),
             ns_val: AtomicU64::new(0),
         };
+        // CEIL_ONNX=<lattice dir>: the real GPU evaluator (TensorRT, the match runner) instead of the stub
+        let ort: Option<Arc<dyn LatticeEval>> = std::env::var("CEIL_ONNX").ok().map(|d| {
+            Arc::new(
+                crate::lattice_ort::OrtLatticeEval::load(std::path::Path::new(&d), "trt", true, 1)
+                    .unwrap(),
+            ) as Arc<dyn LatticeEval>
+        });
+        if let Some(e) = &ort {
+            // warm-up (engine load, graphs)
+            let _ = search(&starts[0], &cfg, e.as_ref(), 64, inflight);
+        }
+        let ev: &dyn LatticeEval = match &ort {
+            Some(e) => e.as_ref(),
+            None => &stub,
+        };
         let keys = [
             "visits",
             "secs",
@@ -3094,7 +3109,7 @@ mod t1_ceiling {
                 sc.spawn(|| loop {
                     let i = next.fetch_add(1, Relaxed);
                     let Some(s) = starts.get(i) else { break };
-                    let log = match search(s, &cfg, &stub, n1, inflight) {
+                    let log = match search(s, &cfg, ev, n1, inflight) {
                         Ok((_, log)) => log,
                         Err(e) => {
                             eprintln!("search {i} failed: {e}");
@@ -3109,6 +3124,9 @@ mod t1_ceiling {
             }
         });
         let (wall, cpu) = (t0.elapsed().as_secs_f64(), cpu_secs() - c0);
+        if ort.is_some() {
+            eprintln!("{}", crate::lattice_ort::runner_report(wall));
+        }
         let t = tot.into_inner().unwrap();
         let g = |k: &str| t[keys.iter().position(|x| *x == k).unwrap()];
         let v = g("visits").max(1.0);
