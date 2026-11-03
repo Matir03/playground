@@ -3,7 +3,7 @@
 # fc3+slot+pwi4 11.7k, fc3+slot+wod 17.0k.) vs production 800 (qprp2), 3 seeds, s/turn logged: slot+pwi4 at 4000, slot+wod
 # at 6000 visits, each with max and with power-mean bpp=16 backup (p=16 lifted production's deep searches).
 cd /home/matir/playground
-while pgrep -x night61.sh > /dev/null || pgrep -x night60.sh > /dev/null || pgrep -x tput4.sh > /dev/null || pgrep -x night63.sh > /dev/null || pgrep -x tput5.sh > /dev/null || pgrep -x n8narrow.sh > /dev/null; do sleep 30; done
+while pgrep -x night61.sh > /dev/null || pgrep -x night60.sh > /dev/null || pgrep -x tput4.sh > /dev/null || pgrep -x night63.sh > /dev/null || pgrep -x tput5.sh > /dev/null || pgrep -x night65.sh > /dev/null || pgrep -x n8narrow.sh > /dev/null; do sleep 30; done
 source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; O=$D/nnue8; S=scripts/minions/lattice537; G=$D/nets/gen1365; BIN=$O/minions-engine.ceil
 R=$O/results.txt; PY=python/.venv/bin/python
