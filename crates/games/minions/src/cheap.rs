@@ -145,7 +145,9 @@ pub struct CheapCfg {
     pub rx: u8,
     /// `fc=` forward checking in the walk (2026-11-03: ~7 of every 8 walk descents ended in a declaration the
     /// leaf's lite check rejected, ~25 per tier-1 visit): a new fates/moves node whose prefix fails
-    /// lite_feasible (1 kill-reach + Hall, 2 + positional) is cut before it is built. 0 off.
+    /// lite_feasible (1 kill-reach + Hall, 2 + positional) is cut before it is built. 3: 1 + the exact search once
+    /// per complete fate set (the first moves node; a kill set lite allows but no moves achieve otherwise leaves an
+    /// exponential moves subtree to cut through), 4: 2 + that. 0 off.
     pub fc: u8,
     /// `wq=1` (the user's rule, 2026-10-31): a walk node's Q is the max of
     /// its live options' Qs -- a child node's Q, a tier-1 turn's Q (et), an
@@ -815,7 +817,11 @@ impl Walk {
                     }
                     if self.fc > 0
                         && matches!(c.stage, Stage::Fates | Stage::Moves)
-                        && !c.lite_feasible(self.fc >= 2)
+                        && (!c.lite_feasible(self.fc == 2 || self.fc >= 4)
+                            || self.fc >= 3
+                                && c.stage == Stage::Moves
+                                && c.idx == 0
+                                && !c.prefix_feasible())
                     {
                         // forward checking: the prefix cannot realize; the option dies here
                         self.fcut += 1;
@@ -1140,16 +1146,23 @@ impl Walk {
             }
             return Some((s.raw_finish(), v, Vec::new()));
         }
-        for _ in 0..cfg.max_tries {
+        // tries: declarations that came out illegal; dead ends (forward checking cut a node's last option, or an
+        // empty node) prune the walk as they go, so they get their own, larger budget
+        let (mut tries, mut dead) = (0u32, 0u32);
+        while tries < cfg.max_tries {
             let Some((path, leaf)) = self.descend(net, cx, cfg) else {
-                // a dead end (forward checking cut a node's last option, or an empty node) is a failed try;
                 // only a done root is the end of the walk
                 if self.nodes[0].done {
                     self.exhausted = true;
                     return None;
                 }
+                dead += 1;
+                if dead >= 4 * cfg.max_tries {
+                    return None;
+                }
                 continue;
             };
+            tries += 1;
             let &(p, i) = path.last().unwrap();
             let (mut s, r) = match leaf {
                 Some(x) => x,
@@ -1261,6 +1274,7 @@ fn fallback_turn(
     let net = cfg.net.as_ref();
     let mut c2 = cfg.clone();
     c2.rx = 0;
+    c2.fc = 0;
     c2.defer = false;
     c2.slot = None;
     c2.max_tries = 4096;
@@ -2954,7 +2968,13 @@ mod t1_ceiling {
             .filter_map(|i| pool.get(i * step))
             .enumerate()
             .map(|(i, p)| StepState::begin(&p.real_base(), 11 ^ i as u64))
-            .filter(|s| !s.is_terminal())
+            .enumerate()
+            .filter(|(i, s)| {
+                !s.is_terminal()
+                    && std::env::var("CEIL_ONLY")
+                        .map_or(true, |o| o.parse::<usize>().ok() == Some(*i))
+            })
+            .map(|(_, s)| s)
             .collect();
         let stub = StubEval {
             net: net.clone(),
@@ -3089,12 +3109,24 @@ mod fc_soundness {
             .unwrap_or(3000);
         let pool = crate::latgen::load_pool(std::path::Path::new(&posp)).unwrap();
         let step = (pool.len() / n.max(1)).max(1);
+        // FC_ONLY=i: only position i (with t1_cpu_ceiling's indexing for CEIL_N = n)
+        let only: Option<usize> = std::env::var("FC_ONLY").ok().and_then(|v| v.parse().ok());
         let mut rng = Rng(0x5eed);
         let (mut legal, mut illegal, mut prefixes) = (0u64, 0u64, 0u64);
         let (mut bad1, mut bad2) = (0u64, 0u64);
         for i in 0..n {
+            if only.is_some_and(|o| o != i) {
+                continue;
+            }
             let Some(p) = pool.get(i * step) else { break };
-            let root = StepState::begin(&p.real_base(), 3 ^ i as u64);
+            let root = StepState::begin(
+                &p.real_base(),
+                if only.is_some() {
+                    11 ^ i as u64
+                } else {
+                    3 ^ i as u64
+                },
+            );
             if root.is_terminal() {
                 continue;
             }
@@ -3145,5 +3177,65 @@ mod fc_soundness {
             "fc soundness: {legal} legal / {illegal} illegal random declarations; {prefixes} prefixes of legal ones: \
              lite_feasible(false) rejects {bad1}, lite_feasible(true) rejects {bad2}"
         );
+    }
+}
+
+#[cfg(test)]
+mod fc_debug {
+    use super::*;
+
+    /// One position's root walk with and without forward checking (CHEAP_NET, CEIL_POS, CEIL_N, CEIL_ONLY): turns
+    /// produced in 64 next_turn calls and the walk's counters.
+    #[test]
+    #[ignore]
+    fn walk_fc_debug() {
+        let (Ok(netp), Ok(posp)) = (std::env::var("CHEAP_NET"), std::env::var("CEIL_POS")) else {
+            return;
+        };
+        let n: usize = std::env::var("CEIL_N").unwrap().parse().unwrap();
+        let i: usize = std::env::var("CEIL_ONLY").unwrap().parse().unwrap();
+        let net = Arc::new(Net8::load(std::path::Path::new(&netp)).unwrap());
+        let pool = crate::latgen::load_pool(std::path::Path::new(&posp)).unwrap();
+        let step = (pool.len() / n).max(1);
+        let root = StepState::begin(&pool[i * step].real_base(), 11 ^ i as u64);
+        eprintln!(
+            "root stage {:?}, enemies {}, friends {}, root options {:?}",
+            root.stage,
+            root.enemies.len(),
+            root.friends.len(),
+            root.raw_options()
+        );
+        for fc in [0u8, 1, 3] {
+            let mut cfg = CheapCfg::new(net.clone());
+            for kv in "lite=2,fpu=0,ws=1,wq=1,lz=1,rx=1".split(',') {
+                let (k, v) = kv.split_once('=').unwrap();
+                cfg.set_opt(k, v).unwrap();
+            }
+            cfg.tau1 = 1.0;
+            cfg.fc = fc;
+            let mut cx = Ctx::new(&net);
+            let mut w = Walk::new(&net, &mut cx, &root, None, &cfg, 0.5);
+            let (mut got, mut legal) = (0, 0);
+            for _ in 0..64 {
+                match w.next_turn(&net, &mut cx, &cfg) {
+                    Some((s, _, _)) => {
+                        got += 1;
+                        if s.turn_realizes_from(&root) {
+                            legal += 1;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            eprintln!(
+                "fc {fc}: {got} turns ({legal} legal), walk nodes {}, illegal {}, lite {}, fcut {}, exhausted {}, root done {}",
+                w.nodes.len(),
+                w.illegal,
+                w.lite,
+                w.fcut,
+                w.exhausted,
+                w.nodes[0].done
+            );
+        }
     }
 }
