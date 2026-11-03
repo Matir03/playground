@@ -139,6 +139,10 @@ pub struct CheapCfg {
     /// et: an unvisited option's Q -- None: its NNUE value; Some(d): the
     /// node's mean minus d (`uq=d`).
     pub uq: Option<f32>,
+    /// `rx=` how a deferred check's illegal turn kills its walk ancestors (2026-11-03: the exact bottom-up
+    /// prefix checks were ~85% of the check cost, ~390 us per tier-1 visit): 0 exact (prefix_feasible), 1 cheap
+    /// (lite_feasible at the walk's lite level), 2 none (only the declaration dies).
+    pub rx: u8,
     /// `wq=1` (the user's rule, 2026-10-31): a walk node's Q is the max of
     /// its live options' Qs -- a child node's Q, a tier-1 turn's Q (et), an
     /// unvisited option's NNUE value -- with exhausted options (dead or
@@ -180,6 +184,60 @@ pub struct CheapCfg {
 }
 
 impl CheapCfg {
+    /// One `key=value` option of the `cheap=` spec (main.rs; the GPU-free bench).
+    pub fn set_opt(&mut self, k: &str, v: &str) -> anyhow::Result<()> {
+        if k == "slot" {
+            self.slot = Some(Arc::new(crate::nnue8::SlotHead::load(
+                std::path::Path::new(v),
+            )?));
+            return Ok(());
+        }
+        let x = v.parse::<f32>()?;
+        match k {
+            "r" => self.t2_ratio = Some(x),
+            "k" => self.pool_k = x as u32,
+            "c2" => self.c2 = x,
+            "t2" => self.tau2 = x,
+            "c1" => self.c1 = x,
+            "fpu" => self.fpu = Some(x),
+            "tries" => self.max_tries = x as u32,
+            "defer" => self.defer = x != 0.0,
+            "lite" => self.lite = x as u8,
+            // diagnostic: GPU-value every widened turn (as cheapg=)
+            "gw" => self.gpu_widen = x != 0.0,
+            "fb" => self.fb = x as u8,
+            "ws" => self.ws = x != 0.0,
+            "nk" => self.necro = x != 0.0,
+            "et" => self.et = x != 0.0,
+            "cal" => self.cal = x != 0.0,
+            "fr" => self.fr = x,
+            "pk" => self.pick = x as u8,
+            "sq" => self.log_seq = x != 0.0,
+            "lz" => self.lazy = x != 0.0,
+            "rp" => self.rp = x,
+            "sh" => self.sh = x,
+            "shk" => self.shk = x as u32,
+            "wq" => self.wq = Some(x != 0.0),
+            "bsn" => self.bsn = x != 0.0,
+            "pwi" => self.pwi = Some(x),
+            "wod" => self.wod = x != 0.0,
+            "bpp" => self.bpp = Some(x),
+            "vlk" => self.vlk = x as u8,
+            "sel" => self.sel = x as u8,
+            "stau" => self.stau = Some(x),
+            "sdepth" => self.sdepth = x as u32,
+            "inf" => self.inf = Some(x as usize),
+            "scr" => self.scr = x,
+            "slv" => self.slot_values = x != 0.0,
+            "tsa" => self.ts_a = x,
+            "tsb" => self.ts_b = x,
+            "uq" => self.uq = (x >= 0.0).then_some(x),
+            "rx" => self.rx = x as u8,
+            _ => anyhow::bail!("cheap option {k}?"),
+        }
+        Ok(())
+    }
+
     pub fn new(net: Arc<Net8>) -> Self {
         CheapCfg {
             net,
@@ -216,6 +274,7 @@ impl CheapCfg {
             lite: 1,
             et: false,
             uq: None,
+            rx: 0,
             wq: None,
             cal: false,
             fr: 0.0,
@@ -282,6 +341,8 @@ pub struct Walk {
     /// [`CheapCfg::ws`] and the lite level for declarations' children.
     ws: bool,
     lite_level: u8,
+    /// [`CheapCfg::rx`].
+    rx: u8,
     /// The trunk head's accumulator bias for this turn start.
     bias: Option<Vec<i16>>,
     /// The root's accumulator. Nodes keep none (2 KB each, over half a
@@ -506,6 +567,7 @@ impl Walk {
             nodes: Vec::new(),
             ws: cfg.ws && cfg.defer,
             lite_level: cfg.lite,
+            rx: cfg.rx,
             bias,
             root_acc: Acc::zeros(net.l1),
             et: cfg.et,
@@ -857,13 +919,24 @@ impl Walk {
         self.illegal += 1;
         for j in (1..path.len()).rev() {
             let (q, _) = path[j];
-            if self.nodes[q as usize].valid || self.nodes[q as usize].done {
+            if self.rx >= 2 || self.nodes[q as usize].valid || self.nodes[q as usize].done {
                 break;
             }
-            self.exact += 1;
-            if self.nodes[q as usize].state.prefix_feasible() {
-                self.nodes[q as usize].valid = true;
-                break;
+            if self.rx == 1 {
+                self.lite += 1;
+                if self.lite_level == 0
+                    || self.nodes[q as usize]
+                        .state
+                        .lite_feasible(self.lite_level >= 2)
+                {
+                    break;
+                }
+            } else {
+                self.exact += 1;
+                if self.nodes[q as usize].state.prefix_feasible() {
+                    self.nodes[q as usize].valid = true;
+                    break;
+                }
             }
             let pp = path[..j].to_vec();
             self.finish(&pp, q);
@@ -1140,6 +1213,40 @@ impl Walk {
     }
 }
 
+/// A legal turn when a search found none (see `search`): a fresh walk with exact legality.
+fn fallback_turn(
+    start: &StepState,
+    cfg: &CheapCfg,
+    cx: &mut Ctx,
+    t0: std::time::Instant,
+) -> anyhow::Result<(StepState, serde_json::Value)> {
+    let net = cfg.net.as_ref();
+    let mut c2 = cfg.clone();
+    c2.rx = 0;
+    c2.defer = false;
+    c2.slot = None;
+    c2.max_tries = 4096;
+    let slot = cx.slot.take();
+    let mut w = Walk::new(net, cx, start, None, &c2, 0.5);
+    let mut out = None;
+    for _ in 0..4096 {
+        let Some((s, _, _)) = w.next_turn(net, cx, &c2) else {
+            break;
+        };
+        if s.turn_realizes_from(start) {
+            out = Some(s);
+            break;
+        }
+    }
+    cx.slot = slot;
+    let s =
+        out.ok_or_else(|| anyhow::anyhow!("cheap search: no legal turn found (even exactly)"))?;
+    Ok((
+        s,
+        serde_json::json!({"fallback": true, "visits": 0, "secs": t0.elapsed().as_secs_f64()}),
+    ))
+}
+
 pub enum EtSel {
     Old(u32, Vec<(u32, usize)>),
     New(StepState, f32, Vec<(u32, usize)>),
@@ -1222,6 +1329,8 @@ pub fn search(
     let mut pool_k = cfg.pool_k as f32;
     let mut pooled = 0u64;
     let (mut t_check, mut t1_illegal) = (0f64, 0u64);
+    // the check split: realize time (legal / illegal turns) and the walk's resolve after it
+    let (mut t_real_ok, mut t_real_bad, mut t_resolve) = (0f64, 0f64, 0f64);
     let mut reuses = 0u64;
     let mut rng = Rng(start.salt | 1);
     let (mut t_necro, mut necro_wins) = (0f64, 0u64);
@@ -1716,10 +1825,17 @@ pub fn search(
                 let legal = nodes[x as usize]
                     .state
                     .turn_realizes_from(&nodes[par as usize].state);
+                let tr = tc.elapsed().as_secs_f64();
+                if legal {
+                    t_real_ok += tr;
+                } else {
+                    t_real_bad += tr;
+                }
                 if let Some(w) = nodes[par as usize].walk.as_mut() {
                     w.resolve(&chk, legal);
                 }
                 t_check += tc.elapsed().as_secs_f64();
+                t_resolve += tc.elapsed().as_secs_f64() - tr;
                 if !legal {
                     // dropped; this descent does not count as a visit
                     t1_illegal += 1;
@@ -1847,7 +1963,11 @@ pub fn search(
         nodes[c as usize].check.is_empty()
             || nodes[c as usize].state.turn_realizes_from(&nodes[0].state)
     });
-    let b = b.ok_or_else(|| anyhow::anyhow!("cheap search: no legal turn found"))?;
+    let Some(b) = b else {
+        // cheap legality (rx >= 1) or a slot head can leave no legal root turn: fall back to a walk with exact
+        // legality at every widening (defer off, exact resolve, per-child NNUE)
+        return fallback_turn(start, cfg, &mut cx, t0);
+    };
     let root = &nodes[0];
     let w = root.walk.as_ref();
     let log = serde_json::json!({
@@ -1872,6 +1992,9 @@ pub fn search(
         "necro_wins": necro_wins,
         "t_necro": t_necro,
         "t_check": t_check,
+        "t_real_ok": t_real_ok,
+        "t_real_bad": t_real_bad,
+        "t_resolve": t_resolve,
         "t_walk": t_walk,
         "t_gpu": t_gpu,
         "pw_c": pw_c,
@@ -2664,6 +2787,222 @@ mod bsn_pick_bench {
         eprintln!(
             "bsn_pick over 5000 arms: {:.1} us/pick, {cont} contenders ({s})",
             t.elapsed().as_secs_f64() * 1e6 / 200.0
+        );
+    }
+}
+
+#[cfg(test)]
+mod t1_ceiling {
+    use super::*;
+    use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, ValueOut};
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+    use std::sync::Mutex;
+
+    /// GPU-free tier-1 values: the NNUE's value of each turn start (its own mover), after encoding the rows exactly as
+    /// the ORT evaluator would (the CPU side of a value batch). Times both.
+    struct StubEval {
+        net: Arc<Net8>,
+        lview: bool,
+        encode: bool,
+        rows: AtomicU64,
+        ns_enc: AtomicU64,
+        ns_val: AtomicU64,
+    }
+
+    thread_local! {
+        static SC: RefCell<Option<(Scratch, Acc)>> = const { RefCell::new(None) };
+    }
+
+    impl LatticeEval for StubEval {
+        fn both(
+            &self,
+            reqs: &[ExpandReq],
+            states: &[&StepState],
+        ) -> anyhow::Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+            assert!(reqs.is_empty(), "the cheap tier 1 asks values only");
+            let t = std::time::Instant::now();
+            if self.encode {
+                let live: Vec<&StepState> = states
+                    .iter()
+                    .copied()
+                    .filter(|s| !s.is_terminal())
+                    .collect();
+                let (mut idx, mut scal) = (Vec::new(), Vec::new());
+                crate::lattice_ort::encode_value_rows(&live, self.lview, &mut idx, &mut scal);
+                std::hint::black_box((&idx, &scal));
+            }
+            let t2 = std::time::Instant::now();
+            self.ns_enc.fetch_add((t2 - t).as_nanos() as u64, Relaxed);
+            let isa = crate::nnue8::detect();
+            let out = SC.with(|c| {
+                let mut c = c.borrow_mut();
+                let (sc, acc) =
+                    c.get_or_insert_with(|| (self.net.scratch(), Acc::zeros(self.net.l1)));
+                states
+                    .iter()
+                    .map(|s| {
+                        let v = if s.is_terminal() {
+                            0.5
+                        } else {
+                            let f = feats_of(s);
+                            self.net.refresh(&f, acc);
+                            let b = match s.stage {
+                                Stage::Fates => 0,
+                                Stage::Moves => 1,
+                                _ => 2,
+                            };
+                            sigmoid(self.net.eval(isa, acc, b, sc))
+                        };
+                        ValueOut { v, trunk: None }
+                    })
+                    .collect::<Vec<_>>()
+            });
+            self.ns_val
+                .fetch_add(t2.elapsed().as_nanos() as u64, Relaxed);
+            self.rows.fetch_add(states.len() as u64, Relaxed);
+            Ok((Vec::new(), out))
+        }
+    }
+
+    fn cpu_secs() -> f64 {
+        // this process's user + system CPU (from /proc/self/stat, clock ticks of 1/100 s)
+        let s = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+        let f: Vec<&str> = s
+            .rsplit(')')
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect();
+        let t = |i: usize| f.get(i).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+        (t(11) + t(12)) / 100.0
+    }
+
+    /// GPU-free tier-1 throughput ceiling of the cheap player (2026-11-03, the user: show the maximum t1 throughput):
+    /// CEIL_THREADS threads each run whole searches (CEIL_N1 visits, CEIL_INF in flight) on positions from CEIL_POS
+    /// (CEIL_N of them, spread over the pool), tier-1 values from the NNUE stub. Env: CHEAP_NET, CEIL_POS, CEIL_OPTS
+    /// (the cheap= options after tau1, e.g. "1.0,lite=2,fpu=0,ws=1,wq=1,lz=1"), CEIL_LV (lattice-view rows, 1),
+    /// CEIL_ENC (encode rows, 1). Prints visits/s and the per-visit split from the searches' own timers.
+    #[test]
+    #[ignore]
+    fn t1_cpu_ceiling() {
+        let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
+        let (Ok(netp), Ok(posp)) = (std::env::var("CHEAP_NET"), std::env::var("CEIL_POS")) else {
+            eprintln!("set CHEAP_NET and CEIL_POS");
+            return;
+        };
+        let threads: usize = env("CEIL_THREADS", "16").parse().unwrap();
+        let n: usize = env("CEIL_N", "64").parse().unwrap();
+        let n1: u32 = env("CEIL_N1", "800").parse().unwrap();
+        let inflight: usize = env("CEIL_INF", "16").parse().unwrap();
+        let net = Arc::new(Net8::load(std::path::Path::new(&netp)).unwrap());
+        let mut cfg = CheapCfg::new(net.clone());
+        let opts = env("CEIL_OPTS", "1.0,lite=2,fpu=0,ws=1,wq=1,lz=1");
+        let mut it = opts.split(',');
+        cfg.tau1 = it.next().unwrap().parse().unwrap();
+        for kv in it {
+            let (k, v) = kv.split_once('=').unwrap();
+            cfg.set_opt(k, v).unwrap();
+        }
+        let pool = crate::latgen::load_pool(std::path::Path::new(&posp)).unwrap();
+        let step = (pool.len() / n.max(1)).max(1);
+        let starts: Vec<StepState> = (0..n)
+            .filter_map(|i| pool.get(i * step))
+            .enumerate()
+            .map(|(i, p)| StepState::begin(&p.real_base(), 11 ^ i as u64))
+            .filter(|s| !s.is_terminal())
+            .collect();
+        let stub = StubEval {
+            net: net.clone(),
+            lview: env("CEIL_LV", "1") == "1",
+            encode: env("CEIL_ENC", "1") == "1",
+            rows: AtomicU64::new(0),
+            ns_enc: AtomicU64::new(0),
+            ns_val: AtomicU64::new(0),
+        };
+        let keys = [
+            "visits",
+            "secs",
+            "t_walk",
+            "t_check",
+            "t_necro",
+            "t_gpu",
+            "widens",
+            "nnue_evals",
+            "ns_step",
+            "ns_feats",
+            "ns_nnue",
+            "t1_nodes",
+            "walk_nodes",
+            "t1_illegal",
+            "gpu_calls",
+            "t_real_ok",
+            "t_real_bad",
+            "t_resolve",
+        ];
+        let tot = Mutex::new(vec![0f64; keys.len()]);
+        let next = AtomicUsize::new(0);
+        let (c0, t0) = (cpu_secs(), std::time::Instant::now());
+        std::thread::scope(|sc| {
+            for _ in 0..threads {
+                sc.spawn(|| loop {
+                    let i = next.fetch_add(1, Relaxed);
+                    let Some(s) = starts.get(i) else { break };
+                    let log = match search(s, &cfg, &stub, n1, inflight) {
+                        Ok((_, log)) => log,
+                        Err(e) => {
+                            eprintln!("search {i} failed: {e}");
+                            continue;
+                        }
+                    };
+                    let mut t = tot.lock().unwrap();
+                    for (k, x) in keys.iter().zip(t.iter_mut()) {
+                        *x += log.get(*k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    }
+                });
+            }
+        });
+        let (wall, cpu) = (t0.elapsed().as_secs_f64(), cpu_secs() - c0);
+        let t = tot.into_inner().unwrap();
+        let g = |k: &str| t[keys.iter().position(|x| *x == k).unwrap()];
+        let v = g("visits").max(1.0);
+        let us = |x: f64| x * 1e6 / v;
+        eprintln!(
+            "t1 ceiling: {} searches x {n1} visits, {threads} threads, in-flight {inflight}, opts {opts}: {:.0} visits in \
+             {wall:.1}s = {:.0} visits/s ({:.0}/s per thread); CPU {cpu:.1}s = {:.0} us CPU per visit ({:.1} cores busy)",
+            starts.len(),
+            v,
+            v / wall,
+            v / wall / threads as f64,
+            cpu * 1e6 / v,
+            cpu / wall
+        );
+        eprintln!(
+            "check split per visit (us): realize legal {:.0}, realize illegal {:.0}, walk resolve {:.0}",
+            us(g("t_real_ok")),
+            us(g("t_real_bad")),
+            us(g("t_resolve"))
+        );
+        eprintln!(
+            "per visit (thread time, us): search {:.0} = walk {:.0} (NNUE {:.0}, features {:.0}, step {:.0}) + check {:.0} + \
+             necro {:.0} + value stub {:.0} (row encode {:.1}, NNUE value {:.1}) + rest; widens {:.2}, NNUE evals {:.0}, \
+             walk nodes {:.1}, t1 nodes {:.2}, illegal at t1 {:.4}, value calls {:.3}",
+            us(g("secs")),
+            us(g("t_walk")),
+            g("ns_nnue") / 1e3 / v,
+            g("ns_feats") / 1e3 / v,
+            g("ns_step") / 1e3 / v,
+            us(g("t_check")),
+            us(g("t_necro")),
+            us(g("t_gpu")),
+            stub.ns_enc.load(Relaxed) as f64 / 1e3 / v,
+            stub.ns_val.load(Relaxed) as f64 / 1e3 / v,
+            g("widens") / v,
+            g("nnue_evals") / v,
+            g("walk_nodes") / v,
+            g("t1_nodes") / v,
+            g("t1_illegal") / v,
+            g("gpu_calls") / v
         );
     }
 }

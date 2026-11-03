@@ -1747,52 +1747,7 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
             c.t2_ratio = ratio;
             for kv in it {
                 let (k, v) = kv.split_once('=').ok_or_else(|| anyhow::anyhow!("cheap option {kv}: want key=value"))?;
-                if k == "slot" {
-                    c.slot = Some(std::sync::Arc::new(minions_engine::nnue8::SlotHead::load(std::path::Path::new(v))?));
-                    continue;
-                }
-                let x = v.parse::<f32>()?;
-                match k {
-                    "r" => c.t2_ratio = Some(x),
-                    "k" => c.pool_k = x as u32,
-                    "c2" => c.c2 = x,
-                    "t2" => c.tau2 = x,
-                    "c1" => c.c1 = x,
-                    "fpu" => c.fpu = Some(x),
-                    "tries" => c.max_tries = x as u32,
-                    "defer" => c.defer = x != 0.0,
-                    "lite" => c.lite = x as u8,
-                    // diagnostic: GPU-value every widened turn (as cheapg=)
-                    "gw" => c.gpu_widen = x != 0.0,
-                    "fb" => c.fb = x as u8,
-                    "ws" => c.ws = x != 0.0,
-                    "nk" => c.necro = x != 0.0,
-                    "et" => c.et = x != 0.0,
-                    "cal" => c.cal = x != 0.0,
-                    "fr" => c.fr = x as f32,
-                    "pk" => c.pick = x as u8,
-                    "sq" => c.log_seq = x != 0.0,
-                    "lz" => c.lazy = x != 0.0,
-                    "rp" => c.rp = x as f32,
-                    "sh" => c.sh = x as f32,
-                    "shk" => c.shk = x as u32,
-                    "wq" => c.wq = Some(x != 0.0),
-                    "bsn" => c.bsn = x != 0.0,
-                    "pwi" => c.pwi = Some(x as f32),
-                    "wod" => c.wod = x != 0.0,
-                    "bpp" => c.bpp = Some(x as f32),
-                    "vlk" => c.vlk = x as u8,
-                    "sel" => c.sel = x as u8,
-                    "stau" => c.stau = Some(x as f32),
-                    "sdepth" => c.sdepth = x as u32,
-                    "inf" => c.inf = Some(x as usize),
-                    "scr" => c.scr = x,
-                    "slv" => c.slot_values = x != 0.0,
-                    "tsa" => c.ts_a = x,
-                    "tsb" => c.ts_b = x,
-                    "uq" => c.uq = (x >= 0.0).then_some(x as f32),
-                    _ => anyhow::bail!("cheap option {k}?"),
-                }
+                c.set_opt(k, v)?;
             }
             c.gpu_widen |= cheapg;
             (r, Some(c))

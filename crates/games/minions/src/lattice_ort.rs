@@ -145,6 +145,17 @@ fn push_act(act: &[u16], sc: &[f32; N_SCALARS], idx: &mut Vec<i32>, scal: &mut V
     scal.extend_from_slice(sc);
 }
 
+/// Tier-1 value rows for `states` (the CPU side of a value batch; the GPU-free throughput bench, 2026-11-03).
+pub(crate) fn encode_value_rows(states: &[&StepState], lview: bool, idx: &mut Vec<i32>, scal: &mut Vec<f32>) {
+    for s in states {
+        if lview {
+            push_lview(s, idx, scal);
+        } else {
+            push_view(&s.view(), idx, scal);
+        }
+    }
+}
+
 /// A lattice node's (or turn start's) features in the lattice view.
 fn push_lview(s: &StepState, idx: &mut Vec<i32>, scal: &mut Vec<f32>) {
     let mut act = Vec::with_capacity(MAX_ACTIVE);
