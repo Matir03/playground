@@ -12,9 +12,9 @@ cpu() { awk '/^cpu / {print $2+$3+$4+$6+$7+$8, $2+$3+$4+$5+$6+$7+$8}' /proc/stat
 W="1.0,lite=2,fpu=0,ws=1,wq=1,lz=1"
 for v in "default_m6e|pw=16/0.5:cheap=$W@$O/m6e/n8.bin:$G" \
          "rx1_m6e|pw=16/0.5:cheap=$W,rx=1@$O/m6e/n8.bin:$G" \
-         "rx1fc1_m6e|pw=16/0.5:cheap=$W,rx=1,fc=1@$O/m6e/n8.bin:$G" \
-         "fc1_slot_pwi4|pw=16/0.5:cheap=$W,rx=1,fc=1,pwi=4,slot=$O/s3/slot.bin@$O/m5e/n8.bin:$G" \
-         "fc1_slot_wod|pw=16/0.5:cheap=$W,rx=1,fc=1,wod=1,slot=$O/s3/slot.bin@$O/m5e/n8.bin:$G" \
+         "fc3x64_m6e|pw=16/0.5:cheap=$W,rx=1,fc=3,fxt=64@$O/m6e/n8.bin:$G" \
+         "fc3_slot_pwi4|pw=16/0.5:cheap=$W,rx=1,fc=3,fxt=64,pwi=4,slot=$O/s3/slot.bin@$O/m5e/n8.bin:$G" \
+         "fc3_slot_wod|pw=16/0.5:cheap=$W,rx=1,fc=3,fxt=64,wod=1,slot=$O/s3/slot.bin@$O/m5e/n8.bin:$G" \
          "slot_pwi4|pw=16/0.5:cheap=$W,rx=1,pwi=4,slot=$O/s3/slot.bin@$O/m5e/n8.bin:$G" \
          "slot_wod|pw=16/0.5:cheap=$W,rx=1,wod=1,slot=$O/s3/slot.bin@$O/m5e/n8.bin:$G"; do
   IFS='|' read -r name spec <<< "$v"

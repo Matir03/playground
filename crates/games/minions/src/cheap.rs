@@ -149,6 +149,9 @@ pub struct CheapCfg {
     /// per complete fate set (the first moves node; a kill set lite allows but no moves achieve otherwise leaves an
     /// exponential moves subtree to cut through), 4: 2 + that. 0 off.
     pub fc: u8,
+    /// `fxt=T` (with fc): a fates/moves walk node with T forward cuts below it gets one exact prefix check, killing
+    /// its subtree when the prefix cannot realize (the hard tail: lite passes kill sets no moves achieve). 0 off.
+    pub fxt: u32,
     /// `wq=1` (the user's rule, 2026-10-31): a walk node's Q is the max of
     /// its live options' Qs -- a child node's Q, a tier-1 turn's Q (et), an
     /// unvisited option's NNUE value -- with exhausted options (dead or
@@ -240,6 +243,7 @@ impl CheapCfg {
             "uq" => self.uq = (x >= 0.0).then_some(x),
             "rx" => self.rx = x as u8,
             "fc" => self.fc = x as u8,
+            "fxt" => self.fxt = x as u32,
             _ => anyhow::bail!("cheap option {k}?"),
         }
         Ok(())
@@ -283,6 +287,7 @@ impl CheapCfg {
             uq: None,
             rx: 0,
             fc: 0,
+            fxt: 0,
             wq: None,
             cal: false,
             fr: 0.0,
@@ -341,6 +346,9 @@ struct WNode {
     /// unvisited option's Q (the user's rule, 2026-10-31).
     seed: f32,
     seed_nnue: bool,
+    /// fxt: forward cuts below this node, and whether it had its exact check.
+    cuts: u32,
+    xchk: bool,
 }
 
 /// Per tier-1 node: the walk over its turn's variables.
@@ -354,6 +362,8 @@ pub struct Walk {
     /// [`CheapCfg::fc`], and the nodes it cut.
     fc: u8,
     pub fcut: u32,
+    fxt: u32,
+    pub fxt_kills: u32,
     /// The trunk head's accumulator bias for this turn start.
     bias: Option<Vec<i16>>,
     /// The root's accumulator. Nodes keep none (2 KB each, over half a
@@ -581,6 +591,8 @@ impl Walk {
             rx: cfg.rx,
             fc: cfg.fc,
             fcut: 0,
+            fxt: cfg.fxt,
+            fxt_kills: 0,
             bias,
             root_acc: Acc::zeros(net.l1),
             et: cfg.et,
@@ -659,6 +671,8 @@ impl Walk {
             done,
             valid: false,
             last_move,
+            cuts: 0,
+            xchk: false,
         });
         (self.nodes.len() - 1) as u32
     }
@@ -835,6 +849,33 @@ impl Walk {
                             self.finish(&p, x);
                             self.refresh_q(&p);
                             return None;
+                        }
+                        if self.fxt > 0 {
+                            // cuts piling up below a prefix: one exact check of the highest such ancestor
+                            self.nodes[x as usize].cuts += 1;
+                            for &(q, _) in &path {
+                                self.nodes[q as usize].cuts += 1;
+                            }
+                            let chain: Vec<u32> = path.iter().map(|&(q, _)| q).chain([x]).collect();
+                            for (j, &q) in chain.iter().enumerate() {
+                                let nq = &self.nodes[q as usize];
+                                if q == 0 || nq.xchk || nq.valid || nq.done || nq.cuts < self.fxt {
+                                    continue;
+                                }
+                                if !matches!(nq.state.stage, Stage::Fates | Stage::Moves) {
+                                    continue;
+                                }
+                                self.nodes[q as usize].xchk = true;
+                                self.exact += 1;
+                                if self.nodes[q as usize].state.prefix_feasible() {
+                                    continue;
+                                }
+                                self.fxt_kills += 1;
+                                let pp = path[..j].to_vec();
+                                self.finish(&pp, q);
+                                self.refresh_q(&pp);
+                                return None;
+                            }
                         }
                         continue;
                     }
@@ -2034,6 +2075,7 @@ pub fn search(
         "walk_lite": nodes.iter().filter_map(|t| t.walk.as_ref()).map(|w| w.lite as u64).sum::<u64>(),
         "walk_exact": nodes.iter().filter_map(|t| t.walk.as_ref()).map(|w| w.exact as u64).sum::<u64>(),
         "walk_fcut": nodes.iter().filter_map(|t| t.walk.as_ref()).map(|w| w.fcut as u64).sum::<u64>(),
+        "walk_fxt_kills": nodes.iter().filter_map(|t| t.walk.as_ref()).map(|w| w.fxt_kills as u64).sum::<u64>(),
         "walks": nodes.iter().filter(|t| t.walk.is_some()).count(),
         "walks_exhausted": nodes.iter().filter_map(|t| t.walk.as_ref()).filter(|w| w.exhausted).count(),
         "walk_bytes": nodes.iter().filter_map(|t| t.walk.as_ref()).map(Walk::bytes).sum::<usize>(),
@@ -3007,6 +3049,7 @@ mod t1_ceiling {
             "walk_lite",
             "walk_exact",
             "walk_fcut",
+            "walk_fxt_kills",
             "kids",
             "walks",
             "walks_exhausted",
@@ -3050,7 +3093,7 @@ mod t1_ceiling {
         );
         eprintln!(
             "check split per visit (us): realize legal {:.0}, realize illegal {:.0}, walk resolve {:.0} | per visit: walk \
-             illegal declarations {:.2}, lite checks {:.2}, exact prefix checks {:.2}, forward cuts {:.2} | root kids per search {:.0}, walks exhausted {:.3}",
+             illegal declarations {:.2}, lite checks {:.2}, exact prefix checks {:.2}, forward cuts {:.2}, fxt kills {:.3} | root kids per search {:.0}, walks exhausted {:.3}",
             us(g("t_real_ok")),
             us(g("t_real_bad")),
             us(g("t_resolve")),
@@ -3058,6 +3101,7 @@ mod t1_ceiling {
             g("walk_lite") / v,
             g("walk_exact") / v,
             g("walk_fcut") / v,
+            g("walk_fxt_kills") / v,
             g("kids") / starts.len() as f64,
             g("walks_exhausted") / g("walks").max(1.0)
         );
