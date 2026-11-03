@@ -482,6 +482,9 @@ fn sigmoid(x: f32) -> f32 {
 pub static FULL_FEATS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static FEAT_MISMATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Bench: thread time in walk options cut by forward checking (clone + step + lite check).
+pub static FC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A child's features from its parent's (the incremental step delta, 2026-11-03: a full feats_of per new walk node
 /// was most of the walk's feature time), and in `add`/`sub` the accumulator delta; feats_of + diff when the delta
 /// does not apply.
@@ -855,6 +858,7 @@ impl Walk {
             }
             x = match nd.kids[i] {
                 NONE => {
+                    let tfc = crate::clock::Tick::now();
                     let mut c = nd.state.clone();
                     let o = nd.opts[i];
                     let r = if nd.last_move {
@@ -887,6 +891,7 @@ impl Walk {
                     {
                         // forward checking: the prefix cannot realize; the option dies here
                         self.fcut += 1;
+                        FC_NS.fetch_add(tfc.ns(), std::sync::atomic::Ordering::Relaxed);
                         path.pop();
                         let nd = &mut self.nodes[x as usize];
                         nd.kids[i] = LEAF_DONE;
@@ -3181,6 +3186,10 @@ mod t1_ceiling {
             v / wall / threads as f64,
             cpu * 1e6 / v,
             cpu / wall
+        );
+        eprintln!(
+            "forward-cut time per visit: {:.0} us",
+            FC_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e3 / v
         );
         eprintln!(
             "child_feats mismatches: {}",
