@@ -250,14 +250,15 @@ struct Queue {
     sessions: std::sync::atomic::AtomicUsize,
 }
 
-/// `LATTICE_PIPE=1` (2026-11-04, user: batching should never wait beyond the first batches; pick a size successive
+/// `LATTICE_PIPE` (default ON since 2026-11-04 03:25: in-process flip vs the old wait-for-1024 policy, adaptive per-session
+/// wave +5.0%, fixed 256 +2.8%, 128 +0.4%, A/A 0.999; `LATTICE_PIPE=0` restores the old policy) (2026-11-04, user: batching should never wait beyond the first batches; pick a size successive
 /// waves always fill): a session fires as soon as no other call is running (the GPU would otherwise idle); while
 /// one is, it gathers up to the steady-state wave (`LATTICE_PIPE_ROWS`, or adaptively the rows that had queued when
 /// the GPU last went idle), with `LATTICE_PIPE_CAP_US` (1500) as a safety cap. Off: wait up to `LATTICE_WAIT_US`
 /// for `LATTICE_MIN_ROWS`.
 fn pipe_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *V.get_or_init(|| std::env::var("LATTICE_PIPE").is_ok_and(|v| v == "1"));
+    let on = *V.get_or_init(|| std::env::var("LATTICE_PIPE").map_or(true, |v| v != "0"));
     // `LATTICE_FLIP_WHAT=pipe`: the pipeline in arm 1 only
     on && (!crate::lattice::flip_applies("pipe") || crate::lattice::flip_arm() == 1)
 }

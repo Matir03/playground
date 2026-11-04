@@ -1014,10 +1014,10 @@ pub fn necro_kill(start: &StepState) -> std::result::Result<StepState, StepState
     r
 }
 
-/// `LATTICE_NK_MEMO` (default on): [`necro_kill`]'s per-thread memo (under `LATTICE_FLIP_WHAT=nk`, arm 1 only).
+/// `LATTICE_NK_MEMO` (default OFF: tput34 in-process flip 0.983, 9% hits -- the clones cost more than they save): [`necro_kill`]'s per-thread memo (under `LATTICE_FLIP_WHAT=nk`, arm 1 only).
 pub fn necro_memo_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var("LATTICE_NK_MEMO").map_or(true, |v| v != "0"));
+    let on = *ON.get_or_init(|| std::env::var("LATTICE_NK_MEMO").is_ok_and(|v| v == "1"));
     on && (!flip_applies("nk") || flip_arm() == 1)
 }
 
