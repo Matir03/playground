@@ -4052,6 +4052,13 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
             .collect::<Vec<_>>()
     );
     eprintln!(
+        "  flip arms (LATTICE_FLIP_SECS): new t1 turns arm0 {} arm1 {} (arm1/arm0 {:.4})",
+        crate::lattice::FLIP_TURNS[0].load(Relaxed),
+        crate::lattice::FLIP_TURNS[1].load(Relaxed),
+        crate::lattice::FLIP_TURNS[1].load(Relaxed) as f64
+            / crate::lattice::FLIP_TURNS[0].load(Relaxed).max(1) as f64
+    );
+    eprintln!(
         "  necro_kill memo: {} hits, {} misses",
         crate::lattice::NK_STATS[0].load(Relaxed),
         crate::lattice::NK_STATS[1].load(Relaxed)

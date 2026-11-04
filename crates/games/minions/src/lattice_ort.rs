@@ -257,7 +257,9 @@ struct Queue {
 /// for `LATTICE_MIN_ROWS`.
 fn pipe_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("LATTICE_PIPE").is_ok_and(|v| v == "1"))
+    let on = *V.get_or_init(|| std::env::var("LATTICE_PIPE").is_ok_and(|v| v == "1"));
+    // `LATTICE_FLIP_WHAT=pipe`: the pipeline in arm 1 only
+    on && (!crate::lattice::flip_applies("pipe") || crate::lattice::flip_arm() == 1)
 }
 
 fn pipe_rows() -> usize {

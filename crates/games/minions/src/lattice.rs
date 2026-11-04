@@ -1014,11 +1014,67 @@ pub fn necro_kill(start: &StepState) -> std::result::Result<StepState, StepState
     r
 }
 
-/// `LATTICE_NK_MEMO` (default on): [`necro_kill`]'s per-thread memo.
+/// `LATTICE_NK_MEMO` (default on): [`necro_kill`]'s per-thread memo (under `LATTICE_FLIP_WHAT=nk`, arm 1 only).
 pub fn necro_memo_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LATTICE_NK_MEMO").map_or(true, |v| v != "0"))
+    let on = *ON.get_or_init(|| std::env::var("LATTICE_NK_MEMO").map_or(true, |v| v != "0"));
+    on && (!flip_applies("nk") || flip_arm() == 1)
 }
+
+/// In-process A/B (2026-11-04: cross-run throughput A/Bs drift ~10%, hump-shaped, so even mirrored orders mislead):
+/// `LATTICE_FLIP_SECS=T` alternates arm 0 and arm 1 every T seconds of the process; `LATTICE_FLIP_WHAT` names what
+/// arm 1 switches on (`pipe`: the pipeline runner; `nk`: the necro_kill memo). New tier-1 turns are counted per arm.
+pub fn flip_secs() -> f64 {
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("LATTICE_FLIP_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0)
+    })
+}
+
+pub fn flip_applies(what: &str) -> bool {
+    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    flip_secs() > 0.0
+        && V.get_or_init(|| std::env::var("LATTICE_FLIP_WHAT").unwrap_or_default()) == what
+}
+
+static FLIP_T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// The current arm (0 when not flipping).
+pub fn flip_arm() -> usize {
+    let f = flip_secs();
+    if f <= 0.0 {
+        return 0;
+    }
+    let t = FLIP_T0
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f64();
+    ((t / f) as u64 % 2) as usize
+}
+
+/// Whether arm counts are kept yet: not during the first `LATTICE_FLIP_SKIP` seconds (default 60, the ramp).
+pub fn flip_counting() -> bool {
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let skip = *V.get_or_init(|| {
+        std::env::var("LATTICE_FLIP_SKIP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60.0)
+    });
+    flip_secs() > 0.0
+        && FLIP_T0
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_secs_f64()
+            >= skip
+}
+
+/// New tier-1 turns (fresh-sink descents) per flip arm.
+pub static FLIP_TURNS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// [`necro_kill`] memo: hits, misses.
 pub static NK_STATS: [std::sync::atomic::AtomicU64; 2] =
@@ -2748,6 +2804,9 @@ impl Lattice {
                             }
                         }
                         BRANCH_STATS[0].fetch_add(1, Relaxed);
+                        if flip_counting() {
+                            FLIP_TURNS[flip_arm()].fetch_add(1, Relaxed);
+                        }
                         BRANCH_STATS[11].fetch_add(u64::from(cur.nexp), Relaxed);
                         BRANCH_STATS[1].fetch_add(cur.path.len() as u64, Relaxed);
                         BRANCH_STATS[2].fetch_add(first as u64, Relaxed);
