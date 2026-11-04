@@ -406,6 +406,9 @@ pub struct LNode {
     /// exact prefix check passed), so dead-end resolution stops here.
     pub valid: bool,
     pub expanded: bool,
+    /// Branch-depth diagnostics: SEQ stamps at creation and at expansion.
+    pub born: u64,
+    pub exp_at: u64,
     /// A net request for this node (expansion or sink value) is in flight.
     pub busy: bool,
     /// Listed in the lattice's touched nodes.
@@ -525,6 +528,8 @@ impl LNode {
             prepared: false,
             valid: false,
             expanded: false,
+            born: SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            exp_at: 0,
             busy: false,
             ever: false,
             kids: Vec::new(),
@@ -592,6 +597,8 @@ pub struct Cursor {
     /// Shadow quick chains along this (plain) descent, the last one open
     /// until the descent has made as many picks.
     shadow: Vec<ShadowPlan>,
+    /// SEQ stamp at the descent's start (branch-depth diagnostics).
+    born: u64,
 }
 
 impl Cursor {
@@ -604,6 +611,7 @@ impl Cursor {
             vl: NONE,
             fresh: None,
             shadow: Vec::new(),
+            born: SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
 }
@@ -857,6 +865,13 @@ pub static SCAN_VISITED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 pub static TAKE_ON_ARRIVAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `STEPS_DEFER` dead-end resolution: prefix checks run, prefixes killed; sinks reached (paths marked valid).
+/// Global stamp sequence (node creation, expansion, descent start).
+pub static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Fresh-sink descents: count, sum path length, sum depth of the first node created by the descent, sum nodes
+/// created, sum nodes expanded; then a histogram of first-new depth / path length in quarters (0-1/4 .. 3/4-1, none).
+pub static BRANCH_STATS: [std::sync::atomic::AtomicU64; 10] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
 /// Expansions by the lattice's age: turns already taken from it (0, 1-3, 4-15, 16-63, 64+).
 pub static EXP_BY_AGE: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
@@ -1635,6 +1650,7 @@ impl Lattice {
         node.kid_w = kw;
         node.own_v = out.value;
         node.expanded = true;
+        node.exp_at = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.stats.expansions += 1;
         self.stats.kids += node.kids.len() as u64;
         {
@@ -2570,6 +2586,35 @@ impl Lattice {
                     };
                     let v = self.sink_fb.get(&n).copied().unwrap_or(v);
                     let fresh = self.nodes[n as usize].lp_n == 0;
+                    if fresh {
+                        // where the new turn leaves the existing lattice: path length, the depth of the first node
+                        // created by this descent, nodes created and nodes expanded by it
+                        use std::sync::atomic::Ordering::Relaxed;
+                        let b = cur.born;
+                        let mut first = cur.path.len();
+                        let (mut created, mut expanded) = (0u64, 0u64);
+                        for (i, &(q, _)) in cur.path.iter().enumerate() {
+                            let nd = &self.nodes[q as usize];
+                            if nd.born > b {
+                                created += 1;
+                                first = first.min(i);
+                            }
+                            if nd.exp_at > b {
+                                expanded += 1;
+                            }
+                        }
+                        BRANCH_STATS[0].fetch_add(1, Relaxed);
+                        BRANCH_STATS[1].fetch_add(cur.path.len() as u64, Relaxed);
+                        BRANCH_STATS[2].fetch_add(first as u64, Relaxed);
+                        BRANCH_STATS[3].fetch_add(created, Relaxed);
+                        BRANCH_STATS[4].fetch_add(expanded, Relaxed);
+                        let rel = if cur.path.is_empty() {
+                            0
+                        } else {
+                            4 * first / cur.path.len()
+                        };
+                        BRANCH_STATS[5 + rel.min(4)].fetch_add(1, Relaxed);
+                    }
                     if fresh && crate::steps::defer_level() > 0 {
                         // a legal turn through these commitments: every node on the path completes
                         DEFER_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
