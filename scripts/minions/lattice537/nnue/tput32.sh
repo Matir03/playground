@@ -7,10 +7,11 @@ while pgrep -x tput30.sh > /dev/null || pgrep -x t2curve.sh > /dev/null || pgrep
 source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; O=$D/nnue8; G=$D/nets/gen1365; R=$O/results.txt; BIN=$O/minions-engine.pipe2
 SP=/tmp/claude-1002/-home-matir-playground/4f13305c-c279-48f0-a72f-0d38b0f34cbe/scratchpad
-# tput32: pipeline runner with the adaptive wave divided by the sessions (tput32 pipeA: target ~335 rows was 3x too
-# big, 56% of calls hit the cap) and a 1.5 ms cap, vs no wait (tput32 wt0 +6%), ABBA x2.
+# tput32: pipeline runner sizes after tput30 (mirrored ABBA; new t1 turns / 180 s: default 2.231M, no wait 2.298M,
+# pipe adaptive (3x too big) 2.258M, pipe 128 2.352M, pipe 256 2.481M (+11%)). Arms: pipe 256 / 384 / 512 and the
+# per-session adaptive wave (1.5 ms cap), mirrored.
 i=0
-for v in "pipeA2|1500|1024|1|0" "wt0|0|1024|0|0" "wt0|0|1024|0|0" "pipeA2|1500|1024|1|0" "pipeA2|1500|1024|1|0" "wt0|0|1024|0|0"; do
+for v in "pipe256|1500|1024|1|256" "pipe384|1500|1024|1|384" "pipe512|1500|1024|1|512" "pipeA2|1500|1024|1|0" "pipeA2|1500|1024|1|0" "pipe512|1500|1024|1|512" "pipe384|1500|1024|1|384" "pipe256|1500|1024|1|256"; do
   IFS='|' read -r tag wt mr pipe prow <<< "$v"; rp=0.25; rl=2; ss=3; inf=16; wk=16
   i=$((i + 1)); rm -rf $SP/lg_t32; log=$O/tput32_${i}_$tag.log
   LATTICE_PIPE=$pipe LATTICE_PIPE_ROWS=$prow LATTICE_WAIT_US=$wt LATTICE_MIN_ROWS=$mr timeout 600 $BIN lattice-gen --out $SP/lg_t32 --onnx $G --secs 180 --start-turn-mean 10 --seed 4242 --pool $D/openings.bin \
