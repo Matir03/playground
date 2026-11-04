@@ -67,7 +67,9 @@ fi
 # 2026-11-03 (user): quickp + rp2 is THE base tier-2 framework for the cycle and all research -> default qprp2.
 if [ "${SEARCH:-qprp2}" = qprp2 ]; then
   # 2026-11-03 (user): take (hard exclusion of returned turns) fully enabled in all contexts: --t2-take / t1x take=1
-  export SEARCH_FLAGS="--quick --quick-visited-plain --reuse-p 0.5 --reuse-level 2 --t2-take" SEARCH_SPEC="quickp:" SEARCH_T1X=",rp=0.5,rl=2,take=1"
+  # 2026-11-04 (user): reuse probability 0.5 -> 0.25 (tput13-15: +8.5% t1 turns; night71/72: 0.535 +- 0.031 vs 0.5 at
+  # equal visits over 4 seeds, 7-13% less time per turn)
+  export SEARCH_FLAGS="--quick --quick-visited-plain --reuse-p 0.25 --reuse-level 2 --t2-take" SEARCH_SPEC="quickp:" SEARCH_T1X=",rp=0.25,rl=2,take=1"
 else
   export SEARCH_FLAGS="--t2-take" SEARCH_SPEC="" SEARCH_T1X=",take=1"
 fi
@@ -81,7 +83,9 @@ fi
 # (t2b/, ~110k a gen, 47 MB) for later tests; the learner still reads t2/ only.
 # 2026-11-03: --lattice-sessions 3 (tput9/10: +8% t1 values vs 2; 4 is +11% but 5.1 GB VRAM vs 3.9 GB, and the gate
 # match runs beside self-play on the 8 GB card)
-export GEN_FLAGS="--workers 16 --games 16 --inflight 8 --ramp-secs 60 --random-handicap --lattice-sessions 3 --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --t2-backfill 48"
+# 2026-11-04 (user): --inflight 16 (tput25/26: +8-13% new t1 turns vs 8; matches already search with 16 in flight,
+# ~ serial in strength). Recommended config (rp 0.25 + inflight 16) vs old: +21% t1 turns, +22.5% game turns (tput27).
+export GEN_FLAGS="--workers 16 --games 16 --inflight 16 --ramp-secs 60 --random-handicap --lattice-sessions 3 --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --t2-backfill 48"
 export PW_SPEC="pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=inf${SEARCH_T1X}:"
 echo "=== cycle start: widening c $PW_C alpha $PW_ALPHA ($(date '+%m-%d %T'))" >> $D/cycle.log
 # Launched through the data dir's link to scripts/minions/lattice537/cycle.sh, so the process keeps the command
