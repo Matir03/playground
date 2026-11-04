@@ -1211,6 +1211,7 @@ impl Worker<'_> {
                     Kind::Dead => *at = 0,
                     Kind::Inner => {
                         if let Some(Need::Expand(e)) = lat.ensure_expanded(n)? {
+                            crate::lattice::BRANCH_STATS[12].fetch_add(1, Relaxed);
                             return Ok(Next::Wait(vec![Req::Expand { t1: NONE, n: e }]));
                         }
                         let nd = &lat.nodes[n as usize];
@@ -2559,6 +2560,8 @@ impl Worker<'_> {
             let unseen = rec.kids.iter().all(|k| k.2 <= 0.0);
             if unseen {
                 if let Some(Need::Expand(e)) = lat.ensure_expanded(at)? {
+                    crate::lattice::BRANCH_STATS[13]
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return Ok(Next::Wait(vec![Req::Expand { t1: 0, n: e }]));
                 }
                 if !lat.nodes[at as usize].expanded {
@@ -4005,9 +4008,11 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         crate::steps::KR_MEMO[1].load(Relaxed)
     );
     eprintln!(
-        "  expansions requested by descents: {}, by descents that ended at a new turn: {}",
+        "  expansions requested by descents: {}, by descents that ended at a new turn: {}; opening walk {}, played-turn pick {}",
         crate::lattice::BRANCH_STATS[10].load(Relaxed),
-        crate::lattice::BRANCH_STATS[11].load(Relaxed)
+        crate::lattice::BRANCH_STATS[11].load(Relaxed),
+        crate::lattice::BRANCH_STATS[12].load(Relaxed),
+        crate::lattice::BRANCH_STATS[13].load(Relaxed)
     );
     eprintln!(
         "  pruned before expansion: {} dead kids, {} nodes left with none",

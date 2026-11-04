@@ -901,8 +901,8 @@ pub static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 /// Fresh-sink descents: count, sum path length, sum depth of the first node created by the descent, sum nodes
 /// created, sum nodes expanded; then a histogram of first-new depth / path length in quarters (0-1/4 .. 3/4-1, none).
 /// [10]: expansions requested by `advance`; [11]: of them, by descents that ended at a new turn.
-pub static BRANCH_STATS: [std::sync::atomic::AtomicU64; 12] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+pub static BRANCH_STATS: [std::sync::atomic::AtomicU64; 14] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 14];
 
 /// Expansions by the lattice's age: turns already taken from it (0, 1-3, 4-15, 16-63, 64+).
 pub static EXP_BY_AGE: [std::sync::atomic::AtomicU64; 5] =
