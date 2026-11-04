@@ -7,7 +7,8 @@ D=data/models/minions/lattice537; O=$D/nnue8; G=$D/nets/gen1365; R=$O/results.tx
 SP=/tmp/claude-1002/-home-matir-playground/4f13305c-c279-48f0-a72f-0d38b0f34cbe/scratchpad
 SMI=/mnt/c/WINDOWS/system32/nvidia-smi.exe
 i=0
-for v in "base|16|16|2" "g24|16|24|2" "s3|16|16|3" "w20g24s3|20|24|3" "base|16|16|2" "g24s3|16|24|3"; do
+# 16:51 base RSS 16.7 GB -> no 24-game configs (RAM budget ~24 GB)
+for v in "s3|16|16|3" "w20|20|16|2" "base|16|16|2" "s3|16|16|3" "w20s3|20|16|3"; do
   IFS='|' read -r tag w g s <<< "$v"
   i=$((i + 1)); rm -rf $SP/lg_t9; log=$O/tput9_${i}_$tag.log
   ( while true; do $SMI --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null; sleep 2; done ) > $log.smi &
