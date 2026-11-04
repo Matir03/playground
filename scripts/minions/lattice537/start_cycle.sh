@@ -78,7 +78,9 @@ fi
 # 800 and 1600 visits) and p=16 56/96 = 0.583; it also puts the tier-1 targets on the node value's scale (root
 # targets 0.53 -> 0.59), so the node output's two targets agree. --t2-backfill 48 writes back-filled tier-2 records
 # (t2b/, ~110k a gen, 47 MB) for later tests; the learner still reads t2/ only.
-export GEN_FLAGS="--workers 16 --games 16 --inflight 8 --ramp-secs 60 --random-handicap --lattice-sessions 2 --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --t2-backfill 48"
+# 2026-11-03: --lattice-sessions 3 (tput9/10: +8% t1 values vs 2; 4 is +11% but 5.1 GB VRAM vs 3.9 GB, and the gate
+# match runs beside self-play on the 8 GB card)
+export GEN_FLAGS="--workers 16 --games 16 --inflight 8 --ramp-secs 60 --random-handicap --lattice-sessions 3 --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --t2-backfill 48"
 export PW_SPEC="pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=inf${SEARCH_T1X}:"
 echo "=== cycle start: widening c $PW_C alpha $PW_ALPHA ($(date '+%m-%d %T'))" >> $D/cycle.log
 # Launched through the data dir's link to scripts/minions/lattice537/cycle.sh, so the process keeps the command
