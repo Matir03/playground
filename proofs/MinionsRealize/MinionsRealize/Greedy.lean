@@ -55,6 +55,7 @@ def cx : Inst (Fin 3) (Fin 2) where
     | 2, 1 => 1
     | _, _ => 0
   hp e := if e = 0 then 1 else 3
+  hp_pos e := by split_ifs <;> norm_num
   kill _ := true
   necro _ := false
   canMove u D _ := u = 2 ∧ (0 : Fin 2) ∈ D

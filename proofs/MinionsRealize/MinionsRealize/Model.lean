@@ -39,6 +39,8 @@ structure Inst (U E : Type) [Fintype U] [Fintype E] [DecidableEq U] [DecidableEq
   dmg : U → E → ℕ
   /-- Damage still needed to remove the target. -/
   hp : E → ℕ
+  /-- Every enemy on the board still stands (damage below its defense). -/
+  hp_pos : ∀ e, 0 < hp e
   /-- The target is declared to be killed or unsummoned (otherwise it stays). -/
   kill : E → Bool
   /-- The target is the enemy necromancer: removing it wins the game. -/
