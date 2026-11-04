@@ -3,12 +3,13 @@
 # lattice): reuse settings (widenings restarting from a child's partial turn) vs expansions per turn and t1 values.
 # Throughput only (a search change -> strength later, user's call). take on, 3 sessions, 180 s each.
 cd /home/matir/playground
-while pgrep -x night70.sh > /dev/null; do sleep 30; done
+sleep 60
 source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; O=$D/nnue8; G=$D/nets/gen1365; R=$O/results.txt; BIN=$O/minions-engine.take
 SP=/tmp/claude-1002/-home-matir-playground/4f13305c-c279-48f0-a72f-0d38b0f34cbe/scratchpad
-i=0
-for v in "rp05rl2|0.5|2" "rp10rl2|1.0|2" "rp05rl3|0.5|3" "rp10rl3|1.0|3" "rp0|0|2" "rp05rl2|0.5|2"; do
+# 20:21 rp 1.0 rl 2: 320k values, 28.7 expansions/value, stats 50% -> dropped; resumed from run 3
+i=2
+for v in "rp05rl3|0.5|3" "rp0|0|2" "rp025rl2|0.25|2" "rp05rl2|0.5|2"; do
   IFS='|' read -r tag rp rl <<< "$v"
   i=$((i + 1)); rm -rf $SP/lg_t13; log=$O/tput13_${i}_$tag.log
   timeout 600 $BIN lattice-gen --out $SP/lg_t13 --onnx $G --secs 180 --start-turn-mean 10 --seed 4242 --pool $D/openings.bin \
