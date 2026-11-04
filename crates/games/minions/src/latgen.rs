@@ -3178,10 +3178,20 @@ impl Worker<'_> {
         let mut slots: Vec<Vec<(u8, u8)>> = Vec::new();
         let mut ex_idx = Vec::new();
         let mut val_idx = Vec::new();
+        // expansions the NNUE router takes (LATTICE_NNUE): computed here, fed after the GPU call is submitted
+        let mut cpu_outs: Vec<(usize, u32, u32, crate::lattice::ExpandOut)> = Vec::new();
+        let router = crate::t2route::global();
         for (k, &(ti, r)) in reqs.iter().enumerate() {
             match r {
                 Req::Expand { t1, n } => {
                     let l = lat_of(&tasks[ti], t1);
+                    if let Some(rt) = router {
+                        if rt.routes(&l.nodes[n as usize].state) {
+                            let (sl, st) = l.request(n);
+                            cpu_outs.push((ti, t1, n, rt.expand(st, &sl)));
+                            continue;
+                        }
+                    }
                     slots.push(l.request(n).0);
                     ex_idx.push(k);
                 }
@@ -3266,6 +3276,17 @@ impl Worker<'_> {
             states.push(s);
         }
         let pending = eval.submit(&ex_reqs, &states)?;
+        drop(ex_reqs);
+        drop(states);
+        for (ti, t1, n, out) in &cpu_outs {
+            match &mut tasks[*ti] {
+                Task::Search { t1: s, .. } => s.feed_expand(*t1, *n, out),
+                Task::Opening { lat, .. }
+                | Task::Walk { lat, .. }
+                | Task::Rooted { lat, .. }
+                | Task::Anchor { lat, .. } => lat.feed_expand(*n, out),
+            }
+        }
         let kids = slots.iter().map(|s| s.len()).sum();
         self.c
             .cpu_ns
@@ -4086,6 +4107,12 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         crate::steps::EXACT_OUTCOME[0][1].load(Relaxed),
         crate::steps::EXACT_OUTCOME[1][1].load(Relaxed),
         crate::steps::EXACT_OUTCOME[2][1].load(Relaxed)
+    );
+    eprintln!(
+        "  NNUE tier-2 router (LATTICE_NNUE): {} expansions, {} kids, {:.1} thread-s",
+        crate::t2route::ROUTE_STATS[0].load(Relaxed),
+        crate::t2route::ROUTE_STATS[1].load(Relaxed),
+        crate::t2route::ROUTE_STATS[2].load(Relaxed) as f64 * 1e-9
     );
     {
         let c = &crate::lattice::EXP_CENSUS;

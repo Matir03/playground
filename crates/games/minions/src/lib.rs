@@ -51,6 +51,7 @@ pub mod steps_analysis;
 pub mod stepsp;
 pub mod sweep;
 pub mod t2nnue;
+pub mod t2route;
 pub mod tier1;
 pub mod tree_save;
 pub mod tree_serve;

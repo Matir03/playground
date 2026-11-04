@@ -1763,6 +1763,15 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
         }
         None => (spec, None),
     };
+    // `t2r=<stages>@<n8.bin>:`: tier-2 expansions of the listed stages (f, m, s) from the CPU NNUE, the rest on the
+    // GPU (t2route.rs; the self-play side is LATTICE_NNUE).
+    let (spec, t2r) = match spec.strip_prefix("t2r=").and_then(|r| r.split_once(':')) {
+        Some((x, r)) => {
+            let (st, f) = x.split_once('@').ok_or_else(|| anyhow::anyhow!("t2r=<stages>@<n8.bin>"))?;
+            (r, Some(std::sync::Arc::new(minions_engine::t2route::T2Route::new(std::path::Path::new(f), st)?)))
+        }
+        None => (spec, None),
+    };
     let dir = std::path::Path::new(spec);
     if !dir.join("tier1.onnx").is_file() {
         return Ok((spec.to_string(), None));
@@ -1774,6 +1783,10 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
     let eval: std::sync::Arc<dyn minions_engine::lattice::LatticeEval> = match t2nnue {
         Some((tau, nnue)) => std::sync::Arc::new(minions_engine::t2nnue::NnueSplit { gpu: std::sync::Arc::new(ev), nnue, tau }),
         None => std::sync::Arc::new(ev),
+    };
+    let eval: std::sync::Arc<dyn minions_engine::lattice::LatticeEval> = match t2r {
+        Some(route) => std::sync::Arc::new(minions_engine::t2route::RoutedEval { gpu: eval, route }),
+        None => eval,
     };
     let mut params = minions_engine::tier1::T1Params { energy_prior: energy, value_prior_tau: vtau, random_order, quick, quick_stages, quick_visited_plain, shadow_quick, ..Default::default() };
     if let Some((c, a)) = pw {
