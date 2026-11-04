@@ -3999,6 +3999,11 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         c.turns.load(Relaxed),
         c.games.load(Relaxed)
     );
+    eprintln!(
+        "  fast-realizer memo: {} hits, {} misses",
+        crate::steps::KR_MEMO[0].load(Relaxed),
+        crate::steps::KR_MEMO[1].load(Relaxed)
+    );
     if cfg.rooted_frac > 0.0 {
         rooted_phase(cfg, bid, eval, &c, rooted_q, &t1_dir, &t2_dir)?;
     }

@@ -1811,8 +1811,36 @@ fn exact_complete(base: &MinionsState, spec: &TurnSpec) -> Option<Vec<MinionsMov
 
 /// The fast realizers, then the exact-path cache: never searches.
 fn known_realizable(base: &MinionsState, spec: &TurnSpec) -> bool {
-    exact_cache_has(base, spec) || attack_part_fast(base, spec).is_some()
+    // 2026-11-03: a per-thread memo of the fast realizer's verdicts (`STEPS_KR_MEMO=0` off). The fast realizer was
+    // ~17% of self-play CPU, and witness swaps repeat the same candidate at many nodes of one lattice. Keyed like the
+    // exact cache (the position and each unit's destination / fate), which is what the realizer reads.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("STEPS_KR_MEMO").map_or(true, |v| v != "0")) {
+        return exact_cache_has(base, spec) || attack_part_fast(base, spec).is_some();
+    }
+    thread_local! {
+        static MEMO: std::cell::RefCell<std::collections::HashMap<u64, bool, KeyBuild>> =
+            std::cell::RefCell::new(std::collections::HashMap::with_hasher(KeyBuild::default()));
+    }
+    let k = exact_key(base, spec);
+    if let Some(v) = MEMO.with(|m| m.borrow().get(&k).copied()) {
+        KR_MEMO[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return v;
+    }
+    KR_MEMO[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let v = exact_cache_has(base, spec) || attack_part_fast(base, spec).is_some();
+    MEMO.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() >= 1 << 20 {
+            m.clear();
+        }
+        m.insert(k, v);
+    });
+    v
 }
+
+/// [`known_realizable`]'s memo: hits, misses.
+pub static KR_MEMO: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The two fast realizers: all kills planned at once, then one kill at a
 /// time (six rotations of which target goes first). Incomplete: a miss is not
