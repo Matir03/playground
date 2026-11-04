@@ -1641,6 +1641,8 @@ pub fn lattice_turn_logged(
     salt: u64,
 ) -> anyhow::Result<(crate::game::MinionsState, Option<serde_json::Value>)> {
     let start = StepState::begin(real, salt);
+    // This player's hand-off setting for everything below on this thread (2026-11-04: it leaked from the other player).
+    crate::steps::set_no_handoff_tl(lp.params.no_handoff);
     // The mover kills the enemy necromancer: that ends the game.
     if !start.is_terminal() {
         if let Ok(end) = crate::lattice::necro_kill(&start) {
@@ -1668,12 +1670,21 @@ pub fn lattice_turn_logged(
     }
     // Without the atomic hand-off (`nh=1`) a position whose every option the plan search leaves unknown has no
     // turn at all (2026-11-04, night73): search it again with the hand-off.
-    if t.best_child().is_none() && lp.params.no_handoff.unwrap_or_else(crate::steps::no_handoff_env) {
-        eprintln!("no turn without the atomic hand-off; searching again with it");
+    if t.best_child().is_none() {
+        if let Ok(path) = std::env::var("STEPS_NO_TURN_DUMP") {
+            let _ = crate::latgen::save_pool(std::path::Path::new(&path), std::slice::from_ref(&start));
+        }
+        eprintln!(
+            "no turn (nh {:?}, root children {}, tier-1 nodes {}); searching again with the atomic hand-off",
+            lp.params.no_handoff,
+            t.nodes[0].children.len(),
+            t.nodes.len()
+        );
         let mut p = lp.params.clone();
         p.no_handoff = Some(false);
         t = crate::tier1::Tier1::new(start, p);
         t.run_inflight(lp.eval.as_ref(), lp.n1, lp.inflight)?;
+        eprintln!("  again: root children {}, tier-1 nodes {}", t.nodes[0].children.len(), t.nodes.len());
     }
     // STEPS_SLOW_TURN_SECS: report turns slower than that (match hangs).
     if let Some(lim) = std::env::var("STEPS_SLOW_TURN_SECS").ok().and_then(|v| v.parse::<f64>().ok()) {
@@ -1690,9 +1701,16 @@ pub fn lattice_turn_logged(
             );
         }
     }
-    let b = t
-        .best_child()
-        .ok_or_else(|| anyhow::anyhow!("no turn found\n{}", real.render()))?;
+    let b = t.best_child().ok_or_else(|| {
+        anyhow::anyhow!(
+            "no turn found (nh {:?}, env {}, root children {}, tier-1 nodes {})\n{}",
+            lp.params.no_handoff,
+            crate::steps::no_handoff_env(),
+            t.nodes[0].children.len(),
+            t.nodes.len(),
+            real.render()
+        )
+    })?;
     let log = match_logging().then(|| {
         use crate::lattice_ui::turn_label;
         let root = &t.nodes[0];

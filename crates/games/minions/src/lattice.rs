@@ -1000,7 +1000,13 @@ pub fn necro_kill(start: &StepState) -> std::result::Result<StepState, StepState
             return r;
         }
     }
+    // A kill of the enemy necromancer ends the game, so it is always looked for with the atomic hand-off (2026-11-04,
+    // night73: with `nh=1` a missed kill left a root with no turn at all, and the player's setting leaked into the
+    // other player's check on the same thread).
+    let saved = crate::steps::get_no_handoff_tl();
+    crate::steps::set_no_handoff_tl(Some(false));
     let r = necro_kill_inner(start);
+    crate::steps::set_no_handoff_tl(saved);
     if on && start.stage == Stage::Fates && start.idx == 0 {
         NK_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         NK_MEMO.with(|m| {

@@ -2041,6 +2041,11 @@ pub fn set_no_handoff_tl(v: Option<bool>) {
     NO_HANDOFF_TL.with(|c| c.set(v));
 }
 
+/// This thread's current override (see [`set_no_handoff_tl`]).
+pub fn get_no_handoff_tl() -> Option<bool> {
+    NO_HANDOFF_TL.with(|c| c.get())
+}
+
 /// Queries the plan-space search handed on, by the atomic search's outcome (found, impossible, unknown): count,
 /// nanoseconds. Says what skipping the atomic search after a plan "unknown" would cost.
 pub static PLAN_HANDOFF: [[std::sync::atomic::AtomicU64; 2]; 3] =
