@@ -4395,6 +4395,362 @@ pub fn dp_win_log(
     Some(r)
 }
 
+/// A cheap refutation for PARTIAL declarations (2026-11-04): the exact DP run on a relaxation of the declaration.
+/// Undecided friends attack with their damage from any hex they could reach (no move needed, no hex taken, never
+/// in anyone's way); unfated enemies count as already removed (they block nothing and need no attack); decided
+/// moves, declared kills and the one-attack-per-unit rule are kept. Every completion of the declaration that
+/// realizes is simulated by the relaxation (more damage, more room: `Relax.lean`), so `Some(false)` proves the
+/// declaration impossible. Declarations that remove the necromancer are not judged (`Some(true)`: the game can
+/// end before the other removals). `None` when out of `max_nodes`.
+pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, max_nodes: u32) -> Option<bool> {
+    if necro_declared(base, spec) {
+        return Some(true);
+    }
+    let friends = side_bb(base, 0);
+    let enemies = side_bb(base, 1);
+    // declared targets (fated, not staying)
+    let mut tg = [0u8; 32];
+    let mut need = [0u32; 32];
+    let mut nt = 0;
+    let mut staying: Bb = 0;
+    for e in bitboard::cells(enemies & fated) {
+        let t = spec.targets[e as usize];
+        if t == TARGET_STAY {
+            staying |= bit(e);
+            continue;
+        }
+        let Some((_, tu)) = base.piece_at(e) else {
+            continue;
+        };
+        if nt == 32 {
+            return None;
+        }
+        tg[nt] = e;
+        need[nt] = if t == TARGET_UNSUMMON {
+            1
+        } else {
+            u32::from(tu.stats().defense.saturating_sub(base.damage_on(e)))
+        };
+        nt += 1;
+    }
+    let declared_mask: u32 = if nt == 32 { u32::MAX } else { (1u32 << nt) - 1 };
+    let declared_n = nt;
+    // unfated enemies: optional targets (removable by a group, blocking until removed); RELAXED_DP_OPEN=0 treats
+    // them as removed already
+    let open_optional = std::env::var("RELAXED_DP_OPEN").map_or(true, |v| v != "0");
+    let open = enemies & !fated;
+    for e in bitboard::cells(open) {
+        if !open_optional {
+            break;
+        }
+        let Some((_, tu)) = base.piece_at(e) else {
+            continue;
+        };
+        if nt == 32 {
+            return None;
+        }
+        tg[nt] = e;
+        need[nt] = u32::from(tu.stats().defense.saturating_sub(base.damage_on(e)));
+        nt += 1;
+    }
+    // decided friends: origin, destination
+    let mut claimed: Bb = 0;
+    for c in bitboard::cells(friends & decided) {
+        let k = spec.moves[c as usize];
+        claimed |= bit(if k == NO_MOVE || k == 0 { c } else { MOVE_DEST[c as usize][k as usize] });
+    }
+    // an undecided unit on a decided destination must leave; one that cannot move makes that destination unreachable
+    for c in bitboard::cells(friends & !decided & claimed) {
+        let Some((_, u)) = base.piece_at(c) else {
+            continue;
+        };
+        let st = u.stats();
+        if !base.can_move_piece(c) {
+            return Some(false);
+        }
+        let pass = if st.flying { FULL } else { FULL & !staying };
+        if bitboard::reachable(bit(c), st.speed, pass) & !bit(c) & !claimed & !staying == 0 {
+            return Some(false);
+        }
+    }
+    // attackers: (origin, final hex for decided movers or NO_CELL, damage per target)
+    let mut ao = [0u8; 32];
+    let mut ad = [NO_CELL; 32];
+    let mut dm = [[0u32; 32]; 32];
+    let mut na = 0;
+    let mut movers: u32 = 0; // attackers that are decided movers (must move first)
+    for c in bitboard::cells(friends) {
+        let Some((_, u)) = base.piece_at(c) else {
+            continue;
+        };
+        if na == 32 {
+            return None;
+        }
+        let st = u.stats();
+        let can_atk = base.can_attack_piece(c, u);
+        let dec = has(decided, c);
+        let (dest, ends): (u8, Bb) = if dec {
+            let k = spec.moves[c as usize];
+            let d = if k == NO_MOVE || k == 0 { c } else { MOVE_DEST[c as usize][k as usize] };
+            (d, if !can_atk || (st.lumbering && d != c) { 0 } else { bit(d) })
+        } else {
+            let stay = if has(claimed, c) { 0 } else { bit(c) };
+            let ends = if !can_atk {
+                0
+            } else if st.lumbering || !base.can_move_piece(c) {
+                stay
+            } else {
+                let pass = if st.flying { FULL } else { FULL & !staying };
+                stay | (bitboard::reachable(bit(c), st.speed, pass) & !bit(c) & !claimed & !staying)
+            };
+            (NO_CELL, ends)
+        };
+        let i = na;
+        na += 1;
+        ao[i] = c;
+        if dec && dest != c {
+            ad[i] = dest;
+            movers |= 1 << i;
+        }
+        if ends == 0 {
+            continue;
+        }
+        for ti in 0..nt {
+            let t = tg[ti];
+            let ring = bitboard::reachable(bit(t), st.range, FULL) & !bit(t);
+            if ends & ring == 0 {
+                continue;
+            }
+            let (_, tu) = base.piece_at(t).expect("target");
+            dm[i][ti] = if ti >= declared_n {
+                // unfated: removable by a kill or (generously) by any unsummoning attack
+                if matches!(st.attack, Attack::Unsummon) {
+                    need[ti].max(1)
+                } else {
+                    kill_damage_against(u, tu) as u32
+                }
+            } else if spec.targets[t as usize] == TARGET_UNSUMMON {
+                u32::from(matches!(st.attack, Attack::Unsummon))
+            } else {
+                kill_damage_against(u, tu) as u32
+            };
+        }
+    }
+    struct R<'a> {
+        base: &'a MinionsState,
+        staying: Bb,
+        tg: [u8; 32],
+        need: [u32; 32],
+        nt: usize,
+        ao: [u8; 32],
+        ad: [u8; 32],
+        dm: [[u32; 32]; 32],
+        na: usize,
+        movers: u32,
+        decided_stayers: Bb,
+        declared: u32,
+        failed: std::collections::HashSet<(u32, u32), KeyBuildPair>,
+        nodes: u32,
+        max: u32,
+        out: bool,
+    }
+    // the decided moves possible once targets `dead` are gone and movers `moved` have left
+    fn close(r: &R, dead: u32, mut moved: u32) -> u32 {
+        let mut alive = r.staying;
+        for ti in 0..r.nt {
+            if dead & (1 << ti) == 0 {
+                alive |= bit(r.tg[ti]);
+            }
+        }
+        loop {
+            let mut any = false;
+            for i in 0..r.na {
+                if r.movers & (1 << i) == 0 || moved & (1 << i) != 0 {
+                    continue;
+                }
+                let (o, d) = (r.ao[i], r.ad[i]);
+                if has(alive, d) || has(r.decided_stayers, d) {
+                    continue;
+                }
+                // a decided mover still standing on d must leave first
+                if (0..r.na).any(|j| r.movers & (1 << j) != 0 && moved & (1 << j) == 0 && r.ao[j] == d) {
+                    continue;
+                }
+                let Some((_, u)) = r.base.piece_at(o) else {
+                    continue;
+                };
+                if !r.base.can_move_piece(o) {
+                    continue;
+                }
+                let st = u.stats();
+                let pass = if st.flying { FULL } else { FULL & !alive };
+                if has(bitboard::reachable(bit(o), st.speed, pass), d) {
+                    moved |= 1 << i;
+                    any = true;
+                }
+            }
+            if !any {
+                // declared cycles (one simultaneous action in the engine): every member can reach its hex
+                for i in 0..r.na {
+                    if r.movers & (1 << i) == 0 || moved & (1 << i) != 0 {
+                        continue;
+                    }
+                    let mut members = 0u32;
+                    let mut j = i;
+                    let closed = loop {
+                        members |= 1 << j;
+                        let d = r.ad[j];
+                        if has(alive, d) || has(r.decided_stayers, d) {
+                            break false;
+                        }
+                        let Some((_, u)) = r.base.piece_at(r.ao[j]) else {
+                            break false;
+                        };
+                        let st = u.stats();
+                        let pass = if st.flying { FULL } else { FULL & !alive };
+                        if !r.base.can_move_piece(r.ao[j])
+                            || !has(bitboard::reachable(bit(r.ao[j]), st.speed, pass), d)
+                        {
+                            break false;
+                        }
+                        let Some(k) = (0..r.na)
+                            .find(|&k| r.movers & (1 << k) != 0 && moved & (1 << k) == 0 && r.ao[k] == d)
+                        else {
+                            break false;
+                        };
+                        if k == i {
+                            break true;
+                        }
+                        if members & (1 << k) != 0 {
+                            break false;
+                        }
+                        j = k;
+                    };
+                    if closed {
+                        moved |= members;
+                        any = true;
+                    }
+                }
+                if !any {
+                    return moved;
+                }
+            }
+        }
+    }
+    fn go(r: &mut R, dead: u32, used: u32) -> bool {
+        let moved = close(r, dead, 0);
+        if dead & r.declared == r.declared && moved == r.movers {
+            return true;
+        }
+        let all = if r.nt == 32 { u32::MAX } else { (1u32 << r.nt) - 1 };
+        if dead == all {
+            return false;
+        }
+        if r.out || r.failed.contains(&(dead, used)) {
+            return false;
+        }
+        r.nodes += 1;
+        if r.nodes > r.max {
+            r.out = true;
+            return false;
+        }
+        for ti in 0..r.nt {
+            if dead & (1 << ti) != 0 {
+                continue;
+            }
+            let need = r.need[ti];
+            let mut av = [(0usize, 0u32); 32];
+            let mut n = 0;
+            let (mut total, mut later) = (0, 0);
+            for i in 0..r.na {
+                if used & (1 << i) != 0 {
+                    continue;
+                }
+                let d = r.dm[i][ti];
+                if r.movers & (1 << i) != 0 && moved & (1 << i) == 0 {
+                    later += d; // may arrive once more targets fall
+                    continue;
+                }
+                if d > 0 {
+                    av[n] = (i, d);
+                    n += 1;
+                    total += d;
+                }
+            }
+            if total + later < need {
+                if r.declared & (1 << ti) == 0 {
+                    continue; // an unfated enemy that cannot be removed simply stays
+                }
+                // this target can never fall from here: unused attackers only get fewer
+                r.failed.insert((dead, used));
+                return false;
+            }
+            if total < need {
+                continue;
+            }
+            let av = &mut av[..n];
+            av.sort_by_key(|&(_, d)| std::cmp::Reverse(d));
+            let mut suffix = [0u32; 33];
+            for j in (0..n).rev() {
+                suffix[j] = suffix[j + 1] + av[j].1;
+            }
+            let mut stack = crate::arena::InlineStack::<(usize, u32, u32, u32), 72>::new();
+            stack.push((0, 0, 0, u32::MAX));
+            while let Some((j, got, g, mind)) = stack.pop() {
+                if got >= need {
+                    if got - mind < need && go(r, dead | (1 << ti), used | g) {
+                        return true;
+                    }
+                    continue;
+                }
+                if j == n || got + suffix[j] < need {
+                    continue;
+                }
+                stack.push((j + 1, got, g, mind));
+                let (i, d) = av[j];
+                stack.push((j + 1, got + d, g | (1 << i), mind.min(d)));
+            }
+        }
+        if !r.out {
+            r.failed.insert((dead, used));
+        }
+        false
+    }
+    let mut decided_stayers: Bb = 0;
+    for c in bitboard::cells(friends & decided) {
+        let k = spec.moves[c as usize];
+        if k == NO_MOVE || k == 0 {
+            decided_stayers |= bit(c);
+        }
+    }
+    let mut r = R {
+        base,
+        staying,
+        tg,
+        need,
+        nt,
+        ao,
+        ad,
+        dm,
+        na,
+        movers,
+        decided_stayers,
+        declared: declared_mask,
+        failed: std::collections::HashSet::default(),
+        nodes: 0,
+        max: max_nodes,
+        out: false,
+    };
+    let ok = go(&mut r, 0, 0);
+    if ok {
+        Some(true)
+    } else if r.out {
+        None
+    } else {
+        Some(false)
+    }
+}
+
 /// A complete declaration decided by the DP realizers: the realization (actions in `log`), or `Some(None)` when
 /// none exists; `None` only when the won-game search ran out of nodes.
 pub fn dp_decide_log(
@@ -5263,6 +5619,11 @@ mod tests {
         let mut leak = [[0u64; 2]; 2];
         let mut imp_by = [[0u64; 2]; 2];
         let (mut t_rel, mut t_ex) = (0f64, 0f64);
+        let mut t_rdp = 0f64;
+        // relaxed_dp: [Some(true), Some(false), None] x [exact found, impossible, unknown]
+        let mut rd = [[0u64; 3]; 3];
+        let mut rd_shown = 0;
+        let mut leak_shown = 0;
         let mut shown = 0;
         for r in bytes.chunks_exact(QUERY_BYTES) {
             let q = decode_query(r);
@@ -5278,6 +5639,8 @@ mod tests {
             let t0 = std::time::Instant::now();
             let rel = relaxed_feasible(base, spec, &dl, open);
             let t1 = std::time::Instant::now();
+            let rdp = relaxed_dp(base, spec, decided, fated, 4096);
+            t_rdp += t1.elapsed().as_secs_f64();
             let ex = exact_realize(base, spec, decided, fated, budget);
             let t2 = std::time::Instant::now();
             t_rel += (t1 - t0).as_secs_f64();
@@ -5288,6 +5651,49 @@ mod tests {
                 _ => 2,
             };
             m[usize::from(!rel)][col] += 1;
+            rd[match rdp {
+                Some(true) => 0,
+                Some(false) => 1,
+                None => 2,
+            }][col] += 1;
+            let n_und = (side_bb(base, 0) & !decided).count_ones();
+            if rdp == Some(true) && col == 1 && open == 0 && n_und <= 2 && leak_shown < 4 {
+                leak_shown += 1;
+                let decl: Vec<(u8, u8)> = bitboard::cells(decided)
+                    .map(|c| {
+                        let k = spec.moves[c as usize];
+                        (c, if k == NO_MOVE || k == 0 { c } else { MOVE_DEST[c as usize][k as usize] })
+                    })
+                    .collect();
+                let tgs: Vec<(u8, u8)> = bitboard::cells(fated)
+                    .filter(|&e| spec.targets[e as usize] != TARGET_STAY)
+                    .map(|e| (e, spec.targets[e as usize]))
+                    .collect();
+                println!(
+                    "LEAK: undecided {:?} decided moves {decl:?} declared {tgs:?}\n{}",
+                    bitboard::cells(side_bb(base, 0) & !decided).collect::<Vec<_>>(),
+                    base.render()
+                );
+            }
+            if rdp == Some(false) && col == 0 && rd_shown < 4 {
+                rd_shown += 1;
+                let path = match &ex {
+                    Exact::Found(_, p) => format!("{p:?}"),
+                    _ => String::new(),
+                };
+                let decl: Vec<(u8, u8)> = bitboard::cells(decided)
+                    .map(|c| {
+                        let k = spec.moves[c as usize];
+                        (c, if k == NO_MOVE || k == 0 { c } else { MOVE_DEST[c as usize][k as usize] })
+                    })
+                    .collect();
+                let tgs: Vec<(u8, u8)> =
+                    bitboard::cells(fated).map(|e| (e, spec.targets[e as usize])).collect();
+                println!(
+                    "RELAXED DP UNSOUND: decided moves {decl:?} fated {tgs:?} (stay={TARGET_STAY} kill={TARGET_KILL})\n{}\nexact: {path}",
+                    base.render()
+                );
+            }
             let has_open = usize::from(open != 0);
             let has_und = usize::from(decided != side_bb(base, 0));
             if col == 1 {
@@ -5329,6 +5735,20 @@ mod tests {
             imp_by[1][1],
             t_rel / n.max(1) as f64 * 1e6,
             t_ex / n.max(1) as f64 * 1e6
+        );
+        println!(
+            "relaxed_dp: pass found {} impossible {} unknown {} | REFUTES found {} impossible {} unknown {} | out of \
+             nodes found {} impossible {} unknown {}; mean us {:.2}",
+            rd[0][0],
+            rd[0][1],
+            rd[0][2],
+            rd[1][0],
+            rd[1][1],
+            rd[1][2],
+            rd[2][0],
+            rd[2][1],
+            rd[2][2],
+            t_rdp / n.max(1) as f64 * 1e6
         );
     }
 
