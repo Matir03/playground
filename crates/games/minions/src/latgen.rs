@@ -4005,6 +4005,10 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         crate::steps::KR_MEMO[1].load(Relaxed)
     );
     eprintln!(
+        "  sinks taken on arrival (in-flight repeats + transpositions): {}",
+        crate::lattice::TAKE_ON_ARRIVAL.load(Relaxed)
+    );
+    eprintln!(
         "  deferred legality: {} prefix checks, {} prefixes killed, {} sinks certified paths",
         crate::lattice::DEFER_STATS[0].load(Relaxed),
         crate::lattice::DEFER_STATS[1].load(Relaxed),

@@ -1164,8 +1164,9 @@ enum Cmd {
         /// Tier 2: a turn already returned backs up 0 (`Lattice::inhibit_repeats`).
         #[arg(long)]
         t2_inhibit: bool,
-        /// Tier 2: turns returned to tier 1 are taken out of the lattice (`Lattice::take`).
-        #[arg(long)]
+        /// Tier 2: turns returned to tier 1 are taken out of the lattice (`Lattice::take`). Default ON (user
+        /// 2026-11-03: repeats must be structurally impossible); `--t2-take false` to disable.
+        #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
         t2_take: bool,
         /// Widenings restart from a child's partial turn with this probability (`T1Params::reuse_p`; 0 = off).
         #[arg(long, default_value_t = 0.0)]

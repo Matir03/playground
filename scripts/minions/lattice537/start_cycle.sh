@@ -66,9 +66,10 @@ else
 fi
 # 2026-11-03 (user): quickp + rp2 is THE base tier-2 framework for the cycle and all research -> default qprp2.
 if [ "${SEARCH:-qprp2}" = qprp2 ]; then
-  export SEARCH_FLAGS="--quick --quick-visited-plain --reuse-p 0.5 --reuse-level 2" SEARCH_SPEC="quickp:" SEARCH_T1X=",rp=0.5,rl=2"
+  # 2026-11-03 (user): take (hard exclusion of returned turns) fully enabled in all contexts: --t2-take / t1x take=1
+  export SEARCH_FLAGS="--quick --quick-visited-plain --reuse-p 0.5 --reuse-level 2 --t2-take" SEARCH_SPEC="quickp:" SEARCH_T1X=",rp=0.5,rl=2,take=1"
 else
-  export SEARCH_FLAGS="" SEARCH_SPEC="" SEARCH_T1X=""
+  export SEARCH_FLAGS="--t2-take" SEARCH_SPEC="" SEARCH_T1X=",take=1"
 fi
 # 2026-10-21 (user: "add the cache"): --t2-cache-mb 2048 caches tier-2 expansions across the tier-2
 # phase's fresh lattices (exact: a hit returns the net's own outputs). ABBA on gen1226: tier 2 37.8 -> 50.0

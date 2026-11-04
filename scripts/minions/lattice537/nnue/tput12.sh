@@ -14,7 +14,7 @@ for d in 0 1 1 0 0 1 1 0; do
     --n1 800 --n2 20 --rooted-frac 0 --lview --value-prior-tau 100 --workers 16 --games 16 --inflight 8 --ramp-secs 60 --random-handicap \
     --lattice-sessions 3 --pw-c 16 --pw-alpha 0.5 --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --quick \
     --quick-visited-plain --reuse-p 0.5 --reuse-level 2 > $log 2>&1
-  echo "$(date +%H:%M) tput12 run $i STEPS_DEFER=$d: $(grep 'self-play totals' $log | cut -c1-100) | $(grep 'deferred legality' $log) | $(grep 'thread time:' $log | tail -1 | cut -c1-80) | $(grep 'widening descents' $log | tail -1 | grep -o 'widening descents [0-9]* ([0-9.]*% repeats)')" >> $R
+  echo "$(date +%H:%M) tput12 run $i STEPS_DEFER=$d: $(grep 'self-play totals' $log | cut -c1-100) | $(grep "deferred legality" $log) | $(grep "taken on arrival" $log) | $(grep 'thread time:' $log | tail -1 | cut -c1-80) | $(grep 'widening descents' $log | tail -1 | grep -o 'widening descents [0-9]* ([0-9.]*% repeats)')" >> $R
   rm -rf $SP/lg_t12
   [ $i = 2 ] && grep -q "STEPS_DEFER=1: *self-play totals: [0-9]* expansions, [0-9]\{1,6\} values" $R && { echo "$(date +%H:%M) tput12 stopped early: defer run 2 under 1M values" >> $R; break; }
   sleep 60

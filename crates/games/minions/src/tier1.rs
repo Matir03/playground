@@ -313,7 +313,8 @@ impl Default for T1Params {
             quick_stages: 0,
             quick_visited_plain: false,
             t2_inhibit: false,
-            t2_take: false,
+            // default on (user 2026-11-03: repeats must be structurally impossible; t1x take=0 disables)
+            t2_take: true,
             shadow_quick: false,
             ts: false,
             ts_beta: 0.5,
@@ -1398,6 +1399,7 @@ impl Tier1 {
             l.quick_stages = self.params.quick_stages;
             l.quick_visited_plain = self.params.quick_visited_plain;
             l.inhibit_repeats = self.params.t2_inhibit;
+            l.take_mode = self.params.t2_take;
             l.shadow_quick = self.params.shadow_quick;
             l.sink_from_kid = self.params.sink_from_kid;
             let root = &mut self.nodes[0];
@@ -1658,6 +1660,7 @@ impl Tier1 {
                 l.quick_stages = self.params.quick_stages;
                 l.quick_visited_plain = self.params.quick_visited_plain;
                 l.inhibit_repeats = self.params.t2_inhibit;
+                l.take_mode = self.params.t2_take;
                 l.shadow_quick = self.params.shadow_quick;
                 l.sink_from_kid = self.params.sink_from_kid;
                 if l.terminal.is_some() {

@@ -763,6 +763,12 @@ pub struct Lattice {
     pub quick_visited_plain: bool,
     /// A turn already returned backs up 0 (see the sink step in `advance`).
     pub inhibit_repeats: bool,
+    /// `take` mode (user 2026-11-03: repeats structurally impossible): a descent reaching a sink that was already
+    /// returned (an in-flight race) or whose position a taken sink already has (a transposition) takes it on the spot
+    /// and continues to another turn; nothing already in tier 1 is ever returned again.
+    pub take_mode: bool,
+    /// Positions (and side) of the taken sinks.
+    taken_pos: std::collections::HashSet<(u128, bool)>,
     /// [`Lattice::take`] was used: a root all of whose turns are taken is
     /// exhausted (dead), not an error.
     taken_any: bool,
@@ -847,6 +853,9 @@ struct StatsCache {
 /// cleared, the node's kids changed, the cache fell too far behind.
 /// Positions full stats scans visited (after the commitment index).
 pub static SCAN_VISITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Sinks taken on arrival in `take_mode` (in-flight repeats and transpositions).
+pub static TAKE_ON_ARRIVAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// `STEPS_DEFER` dead-end resolution: prefix checks run, prefixes killed; sinks reached (paths marked valid).
 pub static DEFER_STATS: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
@@ -1081,6 +1090,8 @@ impl Lattice {
             quick_stages: 0,
             quick_visited_plain: false,
             inhibit_repeats: false,
+            take_mode: false,
+            taken_pos: std::collections::HashSet::new(),
             taken_any: false,
             taken_nodes: HashSet::new(),
             taking: false,
@@ -1726,6 +1737,8 @@ impl Lattice {
     /// the whole lattice is exhausted.
     pub fn take(&mut self, n: u32) -> Result<bool> {
         if self.nodes[n as usize].kind == Kind::Sink {
+            let st = &self.nodes[n as usize].state;
+            self.taken_pos.insert((st.base.key(), st.flipped));
             self.taken_any = true;
             self.stats.taken += 1;
             self.taking = true;
@@ -2509,6 +2522,17 @@ impl Lattice {
                     }
                 }
                 Kind::Sink => {
+                    if self.take_mode
+                        && (node.lp_n > 0
+                            || self
+                                .taken_pos
+                                .contains(&(node.state.base.key(), node.state.flipped)))
+                    {
+                        // already returned, or a transposition of a taken turn: take it, the descent goes on
+                        TAKE_ON_ARRIVAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.take(n)?;
+                        continue;
+                    }
                     if node.value.is_none() && self.sink_from_kid && !node.busy {
                         if let Some(&(p, k)) = cur.path.last() {
                             let v = self.nodes[p as usize].kids[k as usize].v;
