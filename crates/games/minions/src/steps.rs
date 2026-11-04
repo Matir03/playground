@@ -4587,6 +4587,74 @@ mod tests {
         );
     }
 
+    /// Greedy completeness on complete declarations (2026-11-04, user: prove the greedy realizer marks every legal
+    /// complete turn legal). On a dumped corpus (`GREEDY_CORPUS`, xcorpus45 q.bin): every complete declaration
+    /// (all friends decided, all enemies fated) is checked by the fast realizers and by the exact search at a large
+    /// budget; counts where exact finds a witness the greedy misses and prints the first few. Ignored (needs a corpus).
+    #[test]
+    #[ignore]
+    fn greedy_completeness_on_corpus() {
+        let Ok(path) = std::env::var("GREEDY_CORPUS") else { return };
+        let budget: u32 = std::env::var("GREEDY_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(200_000);
+        let show: usize = std::env::var("GREEDY_SHOW").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+        let bytes = std::fs::read(path).unwrap();
+        let (mut n, mut fast_ok, mut exact_found, mut exact_imp, mut exact_unk, mut miss, mut fast_bad) =
+            (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+        let mut seen = std::collections::HashSet::new();
+        for r in bytes.chunks_exact(QUERY_BYTES) {
+            let q = decode_query(r);
+            let (base, spec, decided, fated) = (&q.0, &q.1, q.2, q.3);
+            if decided != side_bb(base, 0) || fated != side_bb(base, 1) {
+                continue;
+            }
+            let k = exact_key(base, spec);
+            if !seen.insert(k) {
+                continue;
+            }
+            n += 1;
+            let fast = attack_part_fast(base, spec);
+            let ex = exact_realize(base, spec, decided, fated, budget);
+            match &ex {
+                Exact::Found(..) => exact_found += 1,
+                Exact::Impossible => exact_imp += 1,
+                Exact::Unknown => exact_unk += 1,
+            }
+            if fast.is_some() {
+                fast_ok += 1;
+                if matches!(ex, Exact::Impossible) {
+                    fast_bad += 1;
+                }
+            } else if matches!(ex, Exact::Found(..)) {
+                miss += 1;
+                if (miss as usize) <= show {
+                    let mut decl = String::new();
+                    for c in bitboard::cells(decided) {
+                        let k = spec.moves[c as usize];
+                        let d = if k == NO_MOVE || k == 0 { c } else { MOVE_DEST[c as usize][k as usize] };
+                        decl += &format!(" {c}->{d}");
+                    }
+                    decl += " |";
+                    for e in bitboard::cells(fated) {
+                        let t = spec.targets[e as usize];
+                        if t != TARGET_STAY {
+                            decl += &format!(" {e}:{}", if t == TARGET_KILL { "kill" } else { "unsummon" });
+                        }
+                    }
+                    let path = match &ex {
+                        Exact::Found(_, p) => format!("{p:?}"),
+                        _ => String::new(),
+                    };
+                    println!("MISS {miss}: moves/kills{decl}\n{}\nexact witness: {path}\n", base.render());
+                }
+            }
+        }
+        println!(
+            "complete declarations {n} (distinct): fast realizes {fast_ok}; exact found {exact_found} impossible \
+             {exact_imp} unknown {exact_unk}; GREEDY MISSES (exact found, fast failed) {miss}; fast-but-impossible \
+             {fast_bad}"
+        );
+    }
+
     /// `turn_actions` replays each turn the step tree plays: the atomic moves
     /// lead from the turn's real start to the real position the tree reached.
     #[test]
