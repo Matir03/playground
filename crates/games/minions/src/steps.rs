@@ -2019,6 +2019,14 @@ fn filtered_gen() -> bool {
     *V.get_or_init(|| std::env::var("STEPS_EXACT_FILTERED_GEN").map_or(true, |v| v != "0"))
 }
 
+/// End a query the plan-space search left unknown instead of handing it to the atomic search
+/// (`STEPS_PLAN_NO_HANDOFF=1`; exact46, 2026-11-04: of 91k hand-offs per 180 s the atomic search found 1140 witnesses
+/// (0.09% of the plan's 1.33M) for ~86 thread-s, ~3% of worker time; impossible and unknown are both dead ends).
+fn no_handoff() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("STEPS_PLAN_NO_HANDOFF").is_ok_and(|v| v == "1"))
+}
+
 /// Queries the plan-space search handed on, by the atomic search's outcome (found, impossible, unknown): count,
 /// nanoseconds. Says what skipping the atomic search after a plan "unknown" would cost.
 pub static PLAN_HANDOFF: [[std::sync::atomic::AtomicU64; 2]; 3] =
@@ -3641,7 +3649,7 @@ fn exact_realize_inner(
         }
         PLAN_STATS[2].fetch_add(1, Relaxed);
         plan_ns = ns;
-        if past_deadline() || (decided == 0 && !fates_atomic()) {
+        if past_deadline() || (decided == 0 && !fates_atomic()) || no_handoff() {
             if past_deadline() && _deadline.0 {
                 DEADLINE_HITS.fetch_add(1, Relaxed);
             }
