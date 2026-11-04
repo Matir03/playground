@@ -3698,6 +3698,9 @@ fn make_worker<'a>(
 }
 
 pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
+    if std::env::var("STEPS_EXACT_DUP").is_ok() {
+        let _ = crate::steps::EXACT_DUP.set(Default::default());
+    }
     let t1_dir = cfg.out.join("t1");
     let t2_dir = cfg.out.join("t2");
     std::fs::create_dir_all(&t1_dir)?;
@@ -4077,6 +4080,26 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         crate::lattice::flip_arm_secs()[1],
         (crate::lattice::FLIP_TURNS[1].load(Relaxed) as f64 / crate::lattice::flip_arm_secs()[1].max(1e-9))
             / (crate::lattice::FLIP_TURNS[0].load(Relaxed).max(1) as f64 / crate::lattice::flip_arm_secs()[0].max(1e-9))
+    );
+    eprintln!(
+        "  exact search: queries found {} impossible {} unknown {} ({:.1} thread-s); plan-space found {} impossible {} handed on {}; time by outcome found {:.1}s impossible {:.1}s unknown {:.1}s; repeated queries {} (STEPS_EXACT_DUP); sites fates {} ({:.1}s) moves {} ({:.1}s) complete {} ({:.1}s)",
+        crate::steps::EXACT_STATS[0].load(Relaxed),
+        crate::steps::EXACT_STATS[1].load(Relaxed),
+        crate::steps::EXACT_STATS[2].load(Relaxed),
+        crate::steps::EXACT_STATS[3].load(Relaxed) as f64 * 1e-9,
+        crate::steps::PLAN_STATS[0].load(Relaxed),
+        crate::steps::PLAN_STATS[1].load(Relaxed),
+        crate::steps::PLAN_STATS[2].load(Relaxed),
+        crate::steps::EXACT_OUTCOME[0][0].load(Relaxed) as f64 * 1e-9,
+        crate::steps::EXACT_OUTCOME[1][0].load(Relaxed) as f64 * 1e-9,
+        crate::steps::EXACT_OUTCOME[2][0].load(Relaxed) as f64 * 1e-9,
+        crate::steps::EXACT_OUTCOME[3][0].load(Relaxed),
+        crate::steps::EXACT_SITES[0][0].load(Relaxed),
+        crate::steps::EXACT_SITES[0][1].load(Relaxed) as f64 * 1e-9,
+        crate::steps::EXACT_SITES[1][0].load(Relaxed),
+        crate::steps::EXACT_SITES[1][1].load(Relaxed) as f64 * 1e-9,
+        crate::steps::EXACT_SITES[2][0].load(Relaxed),
+        crate::steps::EXACT_SITES[2][1].load(Relaxed) as f64 * 1e-9
     );
     eprintln!(
         "  necro_kill memo: {} hits, {} misses",
