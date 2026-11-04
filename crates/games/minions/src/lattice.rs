@@ -397,6 +397,8 @@ pub struct Kid {
     pub node: u32,
 }
 
+use crate::arena::{Arena, ArenaVec};
+
 pub struct LNode {
     pub key: Key,
     pub state: StepState,
@@ -414,14 +416,14 @@ pub struct LNode {
     /// Listed in the lattice's touched nodes.
     ever: bool,
     /// Sorted by `(var, choice)`.
-    pub kids: Vec<Kid>,
+    pub kids: ArenaVec<Kid>,
     /// The kids whose witness is not this node's own with the kid's choice
     /// swapped in (see [`swapped`]), by kid index: (kid, diff length, diff
     /// start in `wit_diff`).
-    wit_ex: Vec<(u16, u16, u32)>,
+    wit_ex: ArenaVec<(u16, u16, u32)>,
     /// The exceptions' differences from that base: (spec byte, value) pairs
     /// ([`spec_diff`]).
-    wit_diff: Vec<u8>,
+    wit_diff: ArenaVec<u8>,
     /// The live kids' direct visits from this node's expansion.
     kid_n: u32,
     kid_w: f64,
@@ -448,7 +450,7 @@ pub struct LNode {
     /// A sink's energy (its complete declaration's tier-1 prior logit),
     /// once known.
     pub energy: Option<f32>,
-    parents: Vec<(u32, u16)>,
+    parents: ArenaVec<(u32, u16)>,
     /// A sink's trunk image (from its tier-1 value), for its own lattice.
     pub trunk: Option<Trunk>,
 }
@@ -467,14 +469,14 @@ fn swapped(own: &TurnSpec, stage: Stage, cell: u8, v: u8) -> TurnSpec {
 
 /// `w`'s bytes that differ from `base`, as (index into the spec's three
 /// arrays, value) pairs, appended to `out`.
-fn spec_diff(base: &TurnSpec, w: &TurnSpec, out: &mut Vec<u8>) {
+fn spec_diff(base: &TurnSpec, w: &TurnSpec, mut push: impl FnMut(u8)) {
     let arrs = |t: &TurnSpec| [t.moves, t.targets, t.spawns];
     let (b, x) = (arrs(base), arrs(w));
     for a in 0..3 {
         for c in 0..NUM_CELLS {
             if b[a][c] != x[a][c] {
-                out.push((a * NUM_CELLS + c) as u8);
-                out.push(x[a][c]);
+                push((a * NUM_CELLS + c) as u8);
+                push(x[a][c]);
             }
         }
     }
@@ -510,13 +512,14 @@ impl LNode {
     }
 
     /// Kid `k`'s witness is `w`.
-    fn set_kid_witness(&mut self, k: usize, w: &TurnSpec) {
+    fn set_kid_witness(&mut self, arena: &mut Arena, k: usize, w: &TurnSpec) {
         let at = self.wit_diff.len();
-        spec_diff(&self.kid_base(k), w, &mut self.wit_diff);
+        let base = self.kid_base(k);
+        spec_diff(&base, w, |x| self.wit_diff.push(arena, x));
         let e = (k as u16, (self.wit_diff.len() - at) as u16, at as u32);
         match self.wit_ex.binary_search_by_key(&(k as u16), |x| x.0) {
             Ok(i) => self.wit_ex[i] = e,
-            Err(i) => self.wit_ex.insert(i, e),
+            Err(i) => self.wit_ex.insert(arena, i, e),
         }
     }
 
@@ -532,9 +535,9 @@ impl LNode {
             exp_at: 0,
             busy: false,
             ever: false,
-            kids: Vec::new(),
-            wit_ex: Vec::new(),
-            wit_diff: Vec::new(),
+            kids: ArenaVec::new(),
+            wit_ex: ArenaVec::new(),
+            wit_diff: ArenaVec::new(),
             kid_n: 0,
             kid_w: 0.0,
             n: 0,
@@ -548,7 +551,7 @@ impl LNode {
             ret_w: 0.0,
             own_v: f32::NAN,
             energy: None,
-            parents: Vec::new(),
+            parents: ArenaVec::new(),
             trunk: None,
         }
     }
@@ -815,6 +818,9 @@ pub struct Lattice {
     /// losses) and expansion mass (kid n, kid w), all to subtract.
     dsnap: Vec<[f64; 7]>,
     scache: HashMap<u32, StatsCache>,
+    /// Every node's lists (kids, witness exceptions, parents): freed with the lattice. Declared last, so it is
+    /// dropped after the nodes that point into it.
+    arena: Arena,
 }
 
 /// One change to the direct-visit atoms at node `node`'s commitments
@@ -1237,6 +1243,7 @@ impl Lattice {
         let mut l = Lattice {
             start: start.clone(),
             nodes: Vec::new(),
+            arena: Arena::new(),
             index: KeyIndex::default(),
             touched: Vec::new(),
             tkeys: Vec::new(),
@@ -1507,7 +1514,9 @@ impl Lattice {
                 id
             }
         };
-        self.nodes[id as usize].parents.push((p, k as u16));
+        self.nodes[id as usize]
+            .parents
+            .push(&mut self.arena, (p, k as u16));
         self.nodes[p as usize].kids[k].node = id;
         if self.nodes[id as usize].kind == Kind::Dead {
             // Reached another way and refuted already: this kid is dead too.
@@ -1685,14 +1694,15 @@ impl Lattice {
         LIVE[2].fetch_add(kids.len() as i64, std::sync::atomic::Ordering::Relaxed);
         let own = *node.state.witness();
         let stage = node.state.stage;
-        let mut ex = Vec::new();
-        let mut diff = Vec::new();
+        let arena = &mut self.arena;
+        let mut ex = ArenaVec::new();
+        let mut diff = ArenaVec::new();
         for (i, (k, w)) in kids.iter().enumerate() {
             let base = swapped(&own, stage, k.cell, k.choice);
             if *w != base {
                 let at = diff.len();
-                spec_diff(&base, w, &mut diff);
-                ex.push((i as u16, (diff.len() - at) as u16, at as u32));
+                spec_diff(&base, w, |x| diff.push(arena, x));
+                ex.push(arena, (i as u16, (diff.len() - at) as u16, at as u32));
             }
         }
         node.wit_ex = ex;
@@ -1701,9 +1711,7 @@ impl Lattice {
             node.wit_ex.len() as i64,
             std::sync::atomic::Ordering::Relaxed,
         );
-        // Not `into_iter().collect()`: that reuses the (Kid, TurnSpec)
-        // allocation in place, ~10x the bytes the kids need.
-        node.kids = kids.iter().map(|x| x.0).collect();
+        node.kids = ArenaVec::from_iter(arena, kids.iter().map(|x| x.0));
         let alive = !node.kids.is_empty();
         if fm {
             let cap = nogood_cap();
@@ -2099,7 +2107,7 @@ impl Lattice {
             }
             self.log_kill(x);
             self.nodes[x as usize].kind = Kind::Dead;
-            for (p, k) in self.nodes[x as usize].parents.clone() {
+            for (p, k) in self.nodes[x as usize].parents.to_vec() {
                 self.drop_kid(p, k as usize, &mut stack);
             }
         }
@@ -3027,7 +3035,7 @@ impl Lattice {
                     // refuted inexactly): any live kid.
                     return self.select(n, c_puct);
                 };
-                self.nodes[n as usize].set_kid_witness(k, &w);
+                self.nodes[n as usize].set_kid_witness(&mut self.arena, k, &w);
                 Some(k)
             }
             crate::sat::SatResult::Refuted(_) => {
@@ -4966,7 +4974,7 @@ pub(crate) mod tests {
                 continue;
             }
             assert!(l.prepare(0).unwrap());
-            let kids = l.nodes[0].kids.clone();
+            let kids = l.nodes[0].kids.to_vec();
             let (Some(i), Some(j)) = (
                 kids.iter().position(|k| k.var == kids[0].var),
                 kids.iter().position(|k| k.var != kids[0].var),
