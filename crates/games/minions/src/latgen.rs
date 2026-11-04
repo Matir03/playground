@@ -64,7 +64,23 @@ pub const HANDICAP_STD: f64 = 1.0;
 pub const T2_REC_BYTES: usize = 528;
 pub const T2_KID_BYTES: usize = 12;
 
+/// Widenings in flight per game now: `LATTICE_FLIP_WHAT=inflight` uses `LATTICE_INFLIGHT2` in arm 1 (in-process A/B).
+fn inflight_now(base: usize) -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    if crate::lattice::flip_applies("inflight") && crate::lattice::flip_arm() == 1 {
+        *V.get_or_init(|| {
+            std::env::var("LATTICE_INFLIGHT2")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(base)
+        })
+    } else {
+        base
+    }
+}
+
 #[derive(Clone, Debug)]
+
 pub struct GenConfig {
     pub out: PathBuf,
     pub workers: usize,
@@ -1297,7 +1313,7 @@ impl Worker<'_> {
                         }
                         continue;
                     }
-                    while *started < budget && vis.len() < self.cfg.inflight1.max(1) {
+                    while *started < budget && vis.len() < inflight_now(self.cfg.inflight1).max(1) {
                         vis.push(t1.visit());
                         *started += 1;
                     }
