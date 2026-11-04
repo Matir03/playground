@@ -274,13 +274,31 @@ fn pipe_rows() -> usize {
 }
 
 fn pipe_cap() -> std::time::Duration {
-    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    std::time::Duration::from_micros(*V.get_or_init(|| {
-        std::env::var("LATTICE_PIPE_CAP_US")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1500)
-    }))
+    static V: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    let (a, b) = *V.get_or_init(|| {
+        let f = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let a = f("LATTICE_PIPE_CAP_US", 1500);
+        (a, f("LATTICE_PIPE_CAP2_US", a))
+    });
+    // `LATTICE_FLIP_WHAT=cap`: arm 1 uses LATTICE_PIPE_CAP2_US
+    let flip = crate::lattice::flip_applies("cap") && crate::lattice::flip_arm() == 1;
+    std::time::Duration::from_micros(if flip { b } else { a })
+}
+
+/// `LATTICE_PIPE_SCALE` (1.0): multiplies the adaptive wave target; `LATTICE_FLIP_WHAT=scale` applies
+/// `LATTICE_PIPE_SCALE2` in arm 1.
+fn pipe_scale() -> f64 {
+    static V: std::sync::OnceLock<(f64, f64)> = std::sync::OnceLock::new();
+    let (a, b) = *V.get_or_init(|| {
+        let f = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let a = f("LATTICE_PIPE_SCALE", 1.0);
+        (a, f("LATTICE_PIPE_SCALE2", a))
+    });
+    if crate::lattice::flip_applies("scale") && crate::lattice::flip_arm() == 1 {
+        b
+    } else {
+        a
+    }
 }
 
 /// `LATTICE_PIPE` fires: [GPU idle, wave reached, cap, full].
@@ -1223,9 +1241,10 @@ fn runner(
                     let busy = q.busy.load(std::sync::atomic::Ordering::Acquire);
                     let target = match pipe_rows() {
                         // the rows arriving during one call are shared by the sessions
-                        0 => ((q.wave16.load(Relaxed) / 16) as usize
-                            / q.sessions.load(Relaxed).max(1))
-                        .max(16),
+                        0 => {
+                            let per = (q.wave16.load(Relaxed) / 16) as usize / q.sessions.load(Relaxed).max(1);
+                            ((per as f64 * pipe_scale()) as usize).max(16)
+                        }
                         r => r,
                     };
                     let why = if busy == 0 {

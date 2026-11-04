@@ -1,0 +1,22 @@
+#!/bin/bash
+# tput35: in-process tuning of the pipeline runner (default ON since 03:25, adaptive wave per session, cap 1.5 ms):
+# adaptive vs old policy again (pipe flip), cap 750 / 3000 vs 1500, wave scale 1.5 / 0.67 vs 1. 300 s each, 10 s arms.
+cd /home/matir/playground
+while pgrep -x tput34.sh > /dev/null; do sleep 15; done
+source scripts/ort-env.sh > /dev/null 2>&1
+D=data/models/minions/lattice537; O=$D/nnue8; G=$D/nets/gen1365; R=$O/results.txt; BIN=$O/minions-engine.flip2
+SP=/tmp/claude-1002/-home-matir-playground/4f13305c-c279-48f0-a72f-0d38b0f34cbe/scratchpad
+i=0
+for v in "pipeA|pipe|1|0|LATTICE_PIPE_CAP_US=1500" "cap750|cap|1|0|LATTICE_PIPE_CAP2_US=750" "cap3000|cap|1|0|LATTICE_PIPE_CAP2_US=3000" "scale15|scale|1|0|LATTICE_PIPE_SCALE2=1.5" "scale067|scale|1|0|LATTICE_PIPE_SCALE2=0.67"; do
+  IFS='|' read -r tag what pipe prow extra <<< "$v"
+  i=$((i + 1)); rm -rf $SP/lg_t35; log=$O/tput35_${i}_$tag.log
+  LATTICE_FLIP_SECS=10 LATTICE_FLIP_WHAT=$what LATTICE_PIPE=$pipe LATTICE_PIPE_ROWS=$prow env $extra timeout 900 $BIN lattice-gen \
+    --out $SP/lg_t35 --onnx $G --secs 300 --start-turn-mean 10 --seed 4242 --pool $D/openings.bin \
+    --n1 800 --n2 20 --rooted-frac 0.000001 --rooted-secs 0 --lview --value-prior-tau 100 --workers 16 --games 16 --inflight 16 --ramp-secs 60 \
+    --random-handicap --lattice-sessions 3 --pw-c 16 --pw-alpha 0.5 --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --quick \
+    --quick-visited-plain --reuse-p 0.25 --reuse-level 2 > $log 2>&1
+  echo "$(date +%H:%M) tput35 run $i $tag (flip $what): $(grep 'flip arms' $log | sed 's/^ *//') | $(grep 'new-turn descents' $log | grep -o 'new-turn descents: [0-9]*') | $(grep 'necro_kill memo' $log | sed 's/^ *//') | $(grep -a '^runner:' $log | tail -1 | grep -o 'pipe fires.*')" >> $R
+  rm -rf $SP/lg_t35
+  sleep 30
+done
+echo "$(date +%H:%M) tput35 done" >> $R
