@@ -4005,6 +4005,10 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         crate::steps::KR_MEMO[1].load(Relaxed)
     );
     eprintln!(
+        "  kills: {:?} (infeasible unexpanded/expanded, taken unexpanded/expanded, sinks infeasible/taken)",
+        crate::lattice::KILLS.iter().map(|a| a.load(Relaxed)).collect::<Vec<_>>()
+    );
+    eprintln!(
         "  dead-end backtracks: {:?} (total, dead node created by the descent, expanded by it, whole descent dead)",
         crate::lattice::BACKTRACK.iter().map(|a| a.load(Relaxed)).collect::<Vec<_>>()
     );

@@ -865,6 +865,11 @@ pub static SCAN_VISITED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 pub static TAKE_ON_ARRIVAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `STEPS_DEFER` dead-end resolution: prefix checks run, prefixes killed; sinks reached (paths marked valid).
+/// Kills: [not taking, unexpanded], [not taking, expanded], [taking, unexpanded], [taking, expanded], sinks killed
+/// not taking, sinks killed taking.
+pub static KILLS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
 /// Descent backtracks from dead nodes: total, the dead node created by this descent, expanded by it, whole
 /// descent dead (no parent to back up to).
 pub static BACKTRACK: [std::sync::atomic::AtomicU64; 4] =
@@ -1872,6 +1877,15 @@ impl Lattice {
                 continue;
             }
             self.stats.dead += 1;
+            {
+                let nd = &self.nodes[x as usize];
+                let i = 2 * usize::from(self.taking) + usize::from(nd.expanded);
+                KILLS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if nd.kind == Kind::Sink {
+                    KILLS[4 + usize::from(self.taking)]
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             if self.taking && self.nodes[x as usize].kind == Kind::Inner {
                 // Taken, not infeasible: no nogood; still walkable by
                 // `path_to` (inner nodes only -- the target sink ends a path).
