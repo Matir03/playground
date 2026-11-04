@@ -1658,12 +1658,21 @@ pub fn lattice_turn_logged(
             Err(e) => eprintln!("cheap search failed ({e}); lattice search for this turn"),
         }
     }
-    let mut t = crate::tier1::Tier1::new(start, lp.params.clone());
+    let mut t = crate::tier1::Tier1::new(start.clone(), lp.params.clone());
     let t0 = std::time::Instant::now();
     if lp.secs > 0.0 {
         let dl = t0 + std::time::Duration::from_secs_f64(lp.secs);
         t.run_until(lp.eval.as_ref(), u32::MAX, lp.inflight, Some(dl))?;
     } else {
+        t.run_inflight(lp.eval.as_ref(), lp.n1, lp.inflight)?;
+    }
+    // Without the atomic hand-off (`nh=1`) a position whose every option the plan search leaves unknown has no
+    // turn at all (2026-11-04, night73): search it again with the hand-off.
+    if t.best_child().is_none() && lp.params.no_handoff.unwrap_or_else(crate::steps::no_handoff_env) {
+        eprintln!("no turn without the atomic hand-off; searching again with it");
+        let mut p = lp.params.clone();
+        p.no_handoff = Some(false);
+        t = crate::tier1::Tier1::new(start, p);
         t.run_inflight(lp.eval.as_ref(), lp.n1, lp.inflight)?;
     }
     // STEPS_SLOW_TURN_SECS: report turns slower than that (match hangs).

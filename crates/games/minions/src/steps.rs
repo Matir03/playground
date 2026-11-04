@@ -2023,10 +2023,13 @@ fn filtered_gen() -> bool {
 /// (`STEPS_PLAN_NO_HANDOFF=1`; exact46, 2026-11-04: of 91k hand-offs per 180 s the atomic search found 1140 witnesses
 /// (0.09% of the plan's 1.33M) for ~86 thread-s, ~3% of worker time; impossible and unknown are both dead ends).
 fn no_handoff() -> bool {
+    NO_HANDOFF_TL.with(|c| c.get()).unwrap_or_else(no_handoff_env)
+}
+
+/// `STEPS_PLAN_NO_HANDOFF=1`.
+pub fn no_handoff_env() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    NO_HANDOFF_TL.with(|c| c.get()).unwrap_or_else(|| {
-        *V.get_or_init(|| std::env::var("STEPS_PLAN_NO_HANDOFF").is_ok_and(|v| v == "1"))
-    })
+    *V.get_or_init(|| std::env::var("STEPS_PLAN_NO_HANDOFF").is_ok_and(|v| v == "1"))
 }
 
 thread_local! {
