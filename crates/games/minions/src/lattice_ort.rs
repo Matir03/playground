@@ -246,12 +246,14 @@ struct Queue {
     wave16: AtomicU64,
     /// Rows ever enqueued.
     enq_rows: AtomicU64,
+    /// Runner sessions sharing the queue.
+    sessions: std::sync::atomic::AtomicUsize,
 }
 
 /// `LATTICE_PIPE=1` (2026-11-04, user: batching should never wait beyond the first batches; pick a size successive
 /// waves always fill): a session fires as soon as no other call is running (the GPU would otherwise idle); while
 /// one is, it gathers up to the steady-state wave (`LATTICE_PIPE_ROWS`, or adaptively the rows that had queued when
-/// the GPU last went idle), with `LATTICE_PIPE_CAP_US` (3000) as a safety cap. Off: wait up to `LATTICE_WAIT_US`
+/// the GPU last went idle), with `LATTICE_PIPE_CAP_US` (1500) as a safety cap. Off: wait up to `LATTICE_WAIT_US`
 /// for `LATTICE_MIN_ROWS`.
 fn pipe_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -274,7 +276,7 @@ fn pipe_cap() -> std::time::Duration {
         std::env::var("LATTICE_PIPE_CAP_US")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(3000)
+            .unwrap_or(1500)
     }))
 }
 
@@ -1217,7 +1219,10 @@ fn runner(
                 if pipe {
                     let busy = q.busy.load(std::sync::atomic::Ordering::Acquire);
                     let target = match pipe_rows() {
-                        0 => ((q.wave16.load(Relaxed) / 16) as usize).max(16),
+                        // the rows arriving during one call are shared by the sessions
+                        0 => ((q.wave16.load(Relaxed) / 16) as usize
+                            / q.sessions.load(Relaxed).max(1))
+                        .max(16),
                         r => r,
                     };
                     let why = if busy == 0 {
@@ -1376,6 +1381,9 @@ impl OrtLatticeEval {
         };
         let queue = Arc::new(Queue::default());
         let mut hs = Vec::new();
+        queue
+            .sessions
+            .store(runners.max(1), std::sync::atomic::Ordering::Relaxed);
         for _ in 0..runners.max(1) {
             let s1 = build("tier1.onnx", p1(1), p1(128), p1(MAX_ROWS))?;
             let s2 = build(
