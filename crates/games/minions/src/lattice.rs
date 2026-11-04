@@ -865,6 +865,11 @@ pub static SCAN_VISITED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 pub static TAKE_ON_ARRIVAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `STEPS_DEFER` dead-end resolution: prefix checks run, prefixes killed; sinks reached (paths marked valid).
+/// Descent backtracks from dead nodes: total, the dead node created by this descent, expanded by it, whole
+/// descent dead (no parent to back up to).
+pub static BACKTRACK: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// Global stamp sequence (node creation, expansion, descent start).
 pub static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 /// Fresh-sink descents: count, sum path length, sum depth of the first node created by the descent, sum nodes
@@ -2537,6 +2542,20 @@ impl Lattice {
             let node = &self.nodes[n as usize];
             match node.kind {
                 Kind::Dead => {
+                    {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        let nd = &self.nodes[n as usize];
+                        BACKTRACK[0].fetch_add(1, Relaxed);
+                        if nd.born > cur.born {
+                            BACKTRACK[1].fetch_add(1, Relaxed);
+                        }
+                        if nd.exp_at > cur.born {
+                            BACKTRACK[2].fetch_add(1, Relaxed);
+                        }
+                        if cur.path.is_empty() {
+                            BACKTRACK[3].fetch_add(1, Relaxed);
+                        }
+                    }
                     let Some((p, k)) = cur.path.pop() else {
                         self.move_vl(cur, NONE);
                         return Ok(Need::Dead);

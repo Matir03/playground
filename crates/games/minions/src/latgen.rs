@@ -4005,6 +4005,10 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         crate::steps::KR_MEMO[1].load(Relaxed)
     );
     eprintln!(
+        "  dead-end backtracks: {:?} (total, dead node created by the descent, expanded by it, whole descent dead)",
+        crate::lattice::BACKTRACK.iter().map(|a| a.load(Relaxed)).collect::<Vec<_>>()
+    );
+    eprintln!(
         "  new-turn descents: {} | mean path {:.2}, first created node at depth {:.2}, created {:.2}, expanded {:.2} | first-new quarter of path [0-1/4, 1/4-1/2, 1/2-3/4, 3/4-1, none]: {:?}",
         { let b = &crate::lattice::BRANCH_STATS; b[0].load(Relaxed) },
         { let b = &crate::lattice::BRANCH_STATS; b[1].load(Relaxed) as f64 / b[0].load(Relaxed).max(1) as f64 },
