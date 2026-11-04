@@ -402,6 +402,9 @@ pub struct LNode {
     pub state: StepState,
     pub kind: Kind,
     pub prepared: bool,
+    /// `STEPS_DEFER`: the commitments are known to complete (a legal turn was reached through this node, or the
+    /// exact prefix check passed), so dead-end resolution stops here.
+    pub valid: bool,
     pub expanded: bool,
     /// A net request for this node (expansion or sink value) is in flight.
     pub busy: bool,
@@ -520,6 +523,7 @@ impl LNode {
             state,
             kind,
             prepared: false,
+            valid: false,
             expanded: false,
             busy: false,
             ever: false,
@@ -644,7 +648,9 @@ thread_local! {
 
 /// A zeroed per-kid buffer of length `n`, recycled when possible.
 fn stats_buf(n: usize) -> Vec<(f64, f64)> {
-    let mut v = STATS_BUFS.with(|b| b.borrow_mut().pop()).unwrap_or_default();
+    let mut v = STATS_BUFS
+        .with(|b| b.borrow_mut().pop())
+        .unwrap_or_default();
     v.clear();
     v.resize(n, (0.0, 0.0));
     v
@@ -841,6 +847,10 @@ struct StatsCache {
 /// cleared, the node's kids changed, the cache fell too far behind.
 /// Positions full stats scans visited (after the commitment index).
 pub static SCAN_VISITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `STEPS_DEFER` dead-end resolution: prefix checks run, prefixes killed; sinks reached (paths marked valid).
+pub static DEFER_STATS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 pub static SCAN_WHY: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
@@ -1734,6 +1744,33 @@ impl Lattice {
     }
 
     /// Mark `n` dead, and every parent all of whose kids are.
+    /// [`crate::steps::defer_level`]: after a dead end below `p` (reached along `path` then `p`), check `p` and its
+    /// ancestors bottom up with the exact prefix search; each infeasible one is killed (a nogood: its supersets die
+    /// everywhere in the lattice), the first feasible one is marked valid and ends the climb.
+    fn resolve_up(&mut self, p: u32, path: &[(u32, u16)]) -> Result<()> {
+        let chain: Vec<u32> = std::iter::once(p)
+            .chain(path.iter().rev().map(|&(q, _)| q))
+            .collect();
+        for x in chain {
+            let nd = &self.nodes[x as usize];
+            if x == 0
+                || nd.valid
+                || nd.kind != Kind::Inner
+                || !matches!(nd.state.stage, Stage::Fates | Stage::Moves)
+            {
+                break;
+            }
+            DEFER_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if nd.state.prefix_feasible() {
+                self.nodes[x as usize].valid = true;
+                break;
+            }
+            DEFER_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.kill(x)?;
+        }
+        Ok(())
+    }
+
     fn kill(&mut self, n: u32) -> Result<()> {
         self.kill_all(vec![n])
     }
@@ -2455,6 +2492,11 @@ impl Lattice {
                         self.move_vl(cur, NONE);
                         return Ok(Need::Dead);
                     };
+                    if crate::steps::defer_level() > 0 {
+                        // Deferred legality: the dead end's ancestors, bottom up, by the exact prefix check -- kill
+                        // (and record as nogoods) the infeasible ones, stop at the first feasible / known-valid one.
+                        self.resolve_up(p, &cur.path)?;
+                    }
                     cur.lp -= f64::from(self.nodes[p as usize].kids[k as usize].logp);
                     cur.at = p;
                     cur.fresh = None;
@@ -2484,6 +2526,13 @@ impl Lattice {
                     };
                     let v = self.sink_fb.get(&n).copied().unwrap_or(v);
                     let fresh = self.nodes[n as usize].lp_n == 0;
+                    if fresh && crate::steps::defer_level() > 0 {
+                        // a legal turn through these commitments: every node on the path completes
+                        DEFER_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        for &(q, _) in &cur.path {
+                            self.nodes[q as usize].valid = true;
+                        }
+                    }
                     if !fresh {
                         self.stats.repeats += 1;
                     }
@@ -4726,12 +4775,15 @@ pub(crate) mod tests {
             }
             let mut term = 0;
             for _ in 0..60 {
-                let (sink, _, _) = l.descend(&HashLatticeEval, Cursor::at(0, 0.0), 1.0).unwrap();
+                let (sink, _, _) = l
+                    .descend(&HashLatticeEval, Cursor::at(0, 0.0), 1.0)
+                    .unwrap();
                 term += usize::from(l.nodes[sink as usize].state.is_terminal());
             }
             let mut h = std::collections::BTreeMap::new();
             for n in &l.nodes {
-                *h.entry(format!("{:?}/{:?}", n.state.stage, n.kind)).or_insert(0) += 1;
+                *h.entry(format!("{:?}/{:?}", n.state.stage, n.kind))
+                    .or_insert(0) += 1;
             }
             eprintln!("nodes {} terminal sinks {term}/60: {h:?}", l.nodes.len());
         }

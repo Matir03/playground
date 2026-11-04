@@ -4004,6 +4004,12 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         crate::steps::KR_MEMO[0].load(Relaxed),
         crate::steps::KR_MEMO[1].load(Relaxed)
     );
+    eprintln!(
+        "  deferred legality: {} prefix checks, {} prefixes killed, {} sinks certified paths",
+        crate::lattice::DEFER_STATS[0].load(Relaxed),
+        crate::lattice::DEFER_STATS[1].load(Relaxed),
+        crate::lattice::DEFER_STATS[2].load(Relaxed)
+    );
     if cfg.rooted_frac > 0.0 {
         rooted_phase(cfg, bid, eval, &c, rooted_q, &t1_dir, &t2_dir)?;
     }
