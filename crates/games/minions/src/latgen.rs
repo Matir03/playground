@@ -4005,6 +4005,11 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         crate::steps::KR_MEMO[1].load(Relaxed)
     );
     eprintln!(
+        "  expansions requested by descents: {}, by descents that ended at a new turn: {}",
+        crate::lattice::BRANCH_STATS[10].load(Relaxed),
+        crate::lattice::BRANCH_STATS[11].load(Relaxed)
+    );
+    eprintln!(
         "  pruned before expansion: {} dead kids, {} nodes left with none",
         crate::lattice::PRUNE_DEAD[0].load(Relaxed),
         crate::lattice::PRUNE_DEAD[1].load(Relaxed)
@@ -4032,7 +4037,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         { let b = &crate::lattice::BRANCH_STATS; b[2].load(Relaxed) as f64 / b[0].load(Relaxed).max(1) as f64 },
         { let b = &crate::lattice::BRANCH_STATS; b[3].load(Relaxed) as f64 / b[0].load(Relaxed).max(1) as f64 },
         { let b = &crate::lattice::BRANCH_STATS; b[4].load(Relaxed) as f64 / b[0].load(Relaxed).max(1) as f64 },
-        crate::lattice::BRANCH_STATS[5..].iter().map(|a| a.load(Relaxed)).collect::<Vec<_>>()
+        crate::lattice::BRANCH_STATS[5..10].iter().map(|a| a.load(Relaxed)).collect::<Vec<_>>()
     );
     eprintln!(
         "  expansions by lattice age (turns already taken: 0 / 1-3 / 4-15 / 16-63 / 64+): {:?}",

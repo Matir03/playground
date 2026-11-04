@@ -599,6 +599,8 @@ pub struct Cursor {
     shadow: Vec<ShadowPlan>,
     /// SEQ stamp at the descent's start (branch-depth diagnostics).
     born: u64,
+    /// Expansions this descent requested.
+    nexp: u32,
 }
 
 impl Cursor {
@@ -612,6 +614,7 @@ impl Cursor {
             fresh: None,
             shadow: Vec::new(),
             born: SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            nexp: 0,
         }
     }
 }
@@ -865,10 +868,10 @@ pub static SCAN_VISITED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 pub static TAKE_ON_ARRIVAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `STEPS_DEFER` dead-end resolution: prefix checks run, prefixes killed; sinks reached (paths marked valid).
-/// `LATTICE_PRUNE_DEAD` (default on): [`Lattice::prune_dead_kids`] before every expansion request.
+/// `LATTICE_PRUNE_DEAD` (default OFF: 2026-11-03 tput21 null, 12M kids pruned but expansions/value unchanged): [`Lattice::prune_dead_kids`] before every expansion request.
 pub fn prune_dead_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LATTICE_PRUNE_DEAD").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| std::env::var("LATTICE_PRUNE_DEAD").map_or(false, |v| v != "0"))
 }
 /// Kids pruned as already dead before an expansion request; nodes left with none (killed unexpanded).
 pub static PRUNE_DEAD: [std::sync::atomic::AtomicU64; 2] =
@@ -897,8 +900,9 @@ pub static BACKTRACK: [std::sync::atomic::AtomicU64; 4] =
 pub static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 /// Fresh-sink descents: count, sum path length, sum depth of the first node created by the descent, sum nodes
 /// created, sum nodes expanded; then a histogram of first-new depth / path length in quarters (0-1/4 .. 3/4-1, none).
-pub static BRANCH_STATS: [std::sync::atomic::AtomicU64; 10] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+/// [10]: expansions requested by `advance`; [11]: of them, by descents that ended at a new turn.
+pub static BRANCH_STATS: [std::sync::atomic::AtomicU64; 12] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 
 /// Expansions by the lattice's age: turns already taken from it (0, 1-3, 4-15, 16-63, 64+).
 pub static EXP_BY_AGE: [std::sync::atomic::AtomicU64; 5] =
@@ -2705,6 +2709,7 @@ impl Lattice {
                             }
                         }
                         BRANCH_STATS[0].fetch_add(1, Relaxed);
+                        BRANCH_STATS[11].fetch_add(u64::from(cur.nexp), Relaxed);
                         BRANCH_STATS[1].fetch_add(cur.path.len() as u64, Relaxed);
                         BRANCH_STATS[2].fetch_add(first as u64, Relaxed);
                         BRANCH_STATS[3].fetch_add(created, Relaxed);
@@ -2770,6 +2775,8 @@ impl Lattice {
                     }
                     if (node.prepared || self.prepare(n)?) && self.prune_dead_kids(n)? {
                         self.nodes[n as usize].busy = true;
+                        cur.nexp += 1;
+                        BRANCH_STATS[10].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         return Ok(Need::Expand(n));
                     }
                     if self.nodes[n as usize].kind != Kind::Dead {
