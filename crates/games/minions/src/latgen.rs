@@ -4005,6 +4005,14 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         crate::steps::KR_MEMO[1].load(Relaxed)
     );
     eprintln!(
+        "  kill sites (root unexp/exp, cascade unexp/exp): other {:?} transposed-dead {:?} no-kid {:?} quick-0 {:?} take {:?}",
+        &crate::lattice::KILL_SITE[0..4].iter().map(|a| a.load(Relaxed)).collect::<Vec<_>>(),
+        &crate::lattice::KILL_SITE[4..8].iter().map(|a| a.load(Relaxed)).collect::<Vec<_>>(),
+        &crate::lattice::KILL_SITE[8..12].iter().map(|a| a.load(Relaxed)).collect::<Vec<_>>(),
+        &crate::lattice::KILL_SITE[12..16].iter().map(|a| a.load(Relaxed)).collect::<Vec<_>>(),
+        &crate::lattice::KILL_SITE[16..20].iter().map(|a| a.load(Relaxed)).collect::<Vec<_>>()
+    );
+    eprintln!(
         "  kills: {:?} (infeasible unexpanded/expanded, taken unexpanded/expanded, sinks infeasible/taken)",
         crate::lattice::KILLS.iter().map(|a| a.load(Relaxed)).collect::<Vec<_>>()
     );

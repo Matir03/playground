@@ -865,6 +865,15 @@ pub static SCAN_VISITED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 pub static TAKE_ON_ARRIVAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `STEPS_DEFER` dead-end resolution: prefix checks run, prefixes killed; sinks reached (paths marked valid).
+thread_local! {
+    /// The kill call site for [`KILL_SITE`]: 0 other, 1 child reached already dead, 2 no selectable kid, 3 quick
+    /// chain with no commit, 4 take.
+    static KSITE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+/// Kills by site (5) x [root, cascade] x [unexpanded, expanded].
+pub static KILL_SITE: [std::sync::atomic::AtomicU64; 20] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 20];
+
 /// Kills: [not taking, unexpanded], [not taking, expanded], [taking, unexpanded], [taking, expanded], sinks killed
 /// not taking, sinks killed taking.
 pub static KILLS: [std::sync::atomic::AtomicU64; 6] =
@@ -1366,6 +1375,7 @@ impl Lattice {
             // Reached another way and refuted already: this kid is dead too.
             let mut stack = Vec::new();
             self.drop_kid(p, k, &mut stack);
+            KSITE.with(|c| c.set(1));
             self.kill_all(stack)?;
         }
         Ok(id)
@@ -1788,6 +1798,7 @@ impl Lattice {
             self.taken_any = true;
             self.stats.taken += 1;
             self.taking = true;
+            KSITE.with(|c| c.set(4));
             let r = self.kill_all(vec![n]);
             self.taking = false;
             r?;
@@ -1862,7 +1873,17 @@ impl Lattice {
     }
 
     fn kill_all(&mut self, mut stack: Vec<u32>) -> Result<()> {
+        // diagnostics: the call site (KSITE, reset to 0 = other) and root vs cascade kills
+        let site = KSITE.with(|c| c.replace(0)) as usize;
+        let mut roots = stack.len();
         while let Some(x) = stack.pop() {
+            if self.nodes[x as usize].kind != Kind::Dead {
+                let e = usize::from(self.nodes[x as usize].expanded);
+                let casc = usize::from(roots == 0);
+                KILL_SITE[site * 4 + casc * 2 + e]
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            roots = roots.saturating_sub(1);
             if self.nodes[x as usize].kind == Kind::Dead {
                 continue;
             }
@@ -2717,6 +2738,7 @@ impl Lattice {
                     };
                     if fresh {
                         if self.quick_commit(n, cur)? == 0 {
+                            KSITE.with(|c| c.set(3));
                             self.kill(n)?;
                         }
                         // The node reached is the next base.
@@ -2725,7 +2747,10 @@ impl Lattice {
                     }
                     if self.quick_visited_plain {
                         match self.select(n, c_puct) {
-                            None => self.kill(n)?,
+                            None => {
+                                KSITE.with(|c| c.set(2));
+                                self.kill(n)?
+                            }
                             Some(k) => {
                                 let c = self.child(n, k)?;
                                 cur.lp += f64::from(self.nodes[n as usize].kids[k].logp);
@@ -2737,7 +2762,10 @@ impl Lattice {
                         continue;
                     }
                     match self.select_quick(n, c_puct) {
-                        None => self.kill(n)?,
+                        None => {
+                            KSITE.with(|c| c.set(2));
+                            self.kill(n)?
+                        }
                         Some((k, kid_fresh)) => {
                             let c = self.child(n, k)?;
                             cur.lp += f64::from(self.nodes[n as usize].kids[k].logp);
@@ -2755,7 +2783,10 @@ impl Lattice {
                     }
                     self.select(n, c_puct)
                 } {
-                    None => self.kill(n)?,
+                    None => {
+                        KSITE.with(|c| c.set(2));
+                        self.kill(n)?
+                    }
                     Some(k) => {
                         if self.shadow_quick && !cur.follow {
                             self.shadow_pick(n, k, cur);
@@ -3632,7 +3663,10 @@ impl Lattice {
                         }
                     }
                     match best {
-                        None => self.kill(n)?,
+                        None => {
+                            KSITE.with(|c| c.set(2));
+                            self.kill(n)?
+                        }
                         Some(k) => {
                             let c = self.child(n, k)?;
                             cur.lp += f64::from(self.nodes[n as usize].kids[k].logp);
@@ -3664,7 +3698,10 @@ impl Lattice {
                         }
                     }
                     match best {
-                        None => self.kill(n)?,
+                        None => {
+                            KSITE.with(|c| c.set(2));
+                            self.kill(n)?
+                        }
                         Some(k) => {
                             let c = self.child(n, k)?;
                             cur.lp += f64::from(self.nodes[n as usize].kids[k].logp);
