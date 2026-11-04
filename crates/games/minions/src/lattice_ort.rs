@@ -59,6 +59,13 @@ pub fn runner_report(secs: f64) -> String {
     if rp[4] == 0.0 {
         return "runner: no calls".into();
     }
+    let pf: Vec<u64> = PIPE_FIRES.iter().map(|x| x.load(Relaxed)).collect();
+    let pipe = if pipe_on() {
+        format!("; pipe fires: gpu-idle {} wave {} cap {} full {}; target {}", pf[0], pf[1], pf[2], pf[3],
+            match pipe_rows() { 0 => format!("adaptive (last wave {})", PIPE_WAVE.load(Relaxed)), r => r.to_string() })
+    } else {
+        String::new()
+    };
     let ms = |i: usize| 1e-3 * rp[i] / 1e6 * 1e3 / rp[4];
     format!(
         "runner: {:.0} calls/s, {:.0} rows/call, {:.2} ms/call, busy {:.0}% of wall (tier 1 {:.0}%); per call ms: collect {:.3}, tier 1 {:.3}, tier-2 prep {:.3}, tier-2 run {:.3}, tier-2 rest {:.3}, unpack+send {:.3}{}; calls {}",
@@ -92,7 +99,7 @@ pub fn runner_report(secs: f64) -> String {
             }
         },
         call_hist_report(&[])
-    )
+    ) + &pipe
 }
 
 /// [`CALL_HIST`] now, for [`call_hist_report`]'s baseline.
@@ -233,7 +240,48 @@ struct Queue {
     q: Mutex<std::collections::VecDeque<Job>>,
     cv: std::sync::Condvar,
     closed: std::sync::atomic::AtomicBool,
+    /// `LATTICE_PIPE`: calls running now (all sessions).
+    busy: std::sync::atomic::AtomicUsize,
+    /// `LATTICE_PIPE`: EWMA (x16) of the rows enqueued while one call ran -- the steady-state wave.
+    wave16: AtomicU64,
+    /// Rows ever enqueued.
+    enq_rows: AtomicU64,
 }
+
+/// `LATTICE_PIPE=1` (2026-11-04, user: batching should never wait beyond the first batches; pick a size successive
+/// waves always fill): a session fires as soon as no other call is running (the GPU would otherwise idle); while
+/// one is, it gathers up to the steady-state wave (`LATTICE_PIPE_ROWS`, or adaptively the rows that had queued when
+/// the GPU last went idle), with `LATTICE_PIPE_CAP_US` (3000) as a safety cap. Off: wait up to `LATTICE_WAIT_US`
+/// for `LATTICE_MIN_ROWS`.
+fn pipe_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("LATTICE_PIPE").is_ok_and(|v| v == "1"))
+}
+
+fn pipe_rows() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("LATTICE_PIPE_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+fn pipe_cap() -> std::time::Duration {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    std::time::Duration::from_micros(*V.get_or_init(|| {
+        std::env::var("LATTICE_PIPE_CAP_US")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3000)
+    }))
+}
+
+/// `LATTICE_PIPE` fires: [GPU idle, wave reached, cap, full].
+pub static PIPE_FIRES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The adaptive wave (rows), for the report.
+pub static PIPE_WAVE: AtomicU64 = AtomicU64::new(0);
 
 pub struct OrtLatticeEval {
     queue: Arc<Queue>,
@@ -1161,11 +1209,34 @@ fn runner(
                 }
                 g = q.cv.wait(g).unwrap_or_else(|p| p.into_inner());
             }
-            let deadline = std::time::Instant::now() + batch_wait();
+            let pipe = pipe_on();
+            let deadline = std::time::Instant::now() + if pipe { pipe_cap() } else { batch_wait() };
             loop {
                 let queued: usize = g.iter().map(|j| j.batch.rows()).sum();
                 let now = std::time::Instant::now();
-                if queued >= min_rows() || now >= deadline {
+                if pipe {
+                    let busy = q.busy.load(std::sync::atomic::Ordering::Acquire);
+                    let target = match pipe_rows() {
+                        0 => ((q.wave16.load(Relaxed) / 16) as usize).max(16),
+                        r => r,
+                    };
+                    let why = if busy == 0 {
+                        // the GPU is idle: fire whatever is here
+                        Some(0)
+                    } else if queued >= MAX_ROWS {
+                        Some(3)
+                    } else if queued >= target {
+                        Some(1)
+                    } else if now >= deadline {
+                        Some(2)
+                    } else {
+                        None
+                    };
+                    if let Some(i) = why {
+                        PIPE_FIRES[i].fetch_add(1, Relaxed);
+                        break;
+                    }
+                } else if queued >= min_rows() || now >= deadline {
                     break;
                 }
                 g =
@@ -1184,7 +1255,9 @@ fn runner(
                 t2 += j.batch.kids.len();
                 jobs.push(g.pop_front().expect("front"));
             }
+            q.busy.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
+        let enq0 = q.enq_rows.load(Relaxed);
         let t0 = std::time::Instant::now();
         let sizes: Vec<(usize, usize)> = jobs
             .iter()
@@ -1230,6 +1303,16 @@ fn runner(
                     let _ = tx.send(Err(anyhow::anyhow!("{err}")));
                 }
             }
+        }
+        // the call is done: a session waiting on a busy GPU may fire now; the rows that arrived during it are the wave
+        let wave = q.enq_rows.load(Relaxed).saturating_sub(enq0);
+        let w = q.wave16.load(Relaxed);
+        let nw = if w == 0 { 16 * wave } else { (15 * w + 16 * wave) / 16 };
+        q.wave16.store(nw, Relaxed);
+        PIPE_WAVE.store(nw / 16, Relaxed);
+        q.busy.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if pipe_on() {
+            q.cv.notify_all();
         }
     }
 }
@@ -1326,6 +1409,7 @@ impl OrtLatticeEval {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         {
             let mut g = self.queue.q.lock().unwrap_or_else(|p| p.into_inner());
+            self.queue.enq_rows.fetch_add(batch.rows() as u64, Relaxed);
             g.push_back(Job { batch, tx });
         }
         self.queue.cv.notify_all();
