@@ -3906,8 +3906,6 @@ pub fn set_dp_tl(v: Option<bool>) {
     DP_TL.with(|c| c.set(v));
 }
 
-/// [`dp_realize`], appending the actions it plays (moves, attacks, the closing `EndPhase` unless the game was won)
-/// to `log` on success.
 thread_local! {
     /// The DP searches' failure memos, reused across calls (allocation-free once warm).
     static DP_FAILED: std::cell::Cell<std::collections::HashSet<(u32, u32), KeyBuildPair>> =
@@ -3916,6 +3914,8 @@ thread_local! {
         std::cell::Cell::new(std::collections::HashSet::default());
 }
 
+/// [`dp_realize`], appending the actions it plays (moves, attacks, the closing `EndPhase` unless the game was won)
+/// to `log` on success.
 pub fn dp_realize_log(
     base: &MinionsState,
     spec: &TurnSpec,

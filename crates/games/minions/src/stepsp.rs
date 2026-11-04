@@ -1051,7 +1051,11 @@ pub fn greedy_turn(
 /// `n` uniformly random turns from the standard start with `handicap`
 /// dollars to blue, resampled while they end the game: a match's short,
 /// distinct opening.
-pub fn short_opening(n: u32, handicap: i16, rng: &mut rand_chacha::ChaCha8Rng) -> crate::game::MinionsState {
+pub fn short_opening(
+    n: u32,
+    handicap: i16,
+    rng: &mut rand_chacha::ChaCha8Rng,
+) -> crate::game::MinionsState {
     use playground_core::Game;
     loop {
         let mut s = crate::game::MinionsState::with_bid(handicap);
@@ -1095,7 +1099,12 @@ pub fn sampled_opening(
                     Kind::Inner => {
                         if let Some(Need::Expand(e)) = lat.ensure_expanded(at)? {
                             let (slots, node) = lat.request(e);
-                            let req = ExpandReq { root: &lat.start, node, slots: &slots, trunk: lat.trunk.clone() };
+                            let req = ExpandReq {
+                                root: &lat.start,
+                                node,
+                                slots: &slots,
+                                trunk: lat.trunk.clone(),
+                            };
                             let out = eval.expand(&[req])?.pop().expect("one output");
                             lat.feed_expand(e, &out);
                         }
@@ -1103,10 +1112,13 @@ pub fn sampled_opening(
                         if nd.kind != Kind::Inner {
                             continue;
                         }
-                        let mut vars: Vec<u8> = nd.kids.iter().filter(|k| !k.dead).map(|k| k.var).collect();
+                        let mut vars: Vec<u8> =
+                            nd.kids.iter().filter(|k| !k.dead).map(|k| k.var).collect();
                         vars.dedup();
                         let var = vars[rng.gen_range(0..vars.len())];
-                        let idx: Vec<usize> = (0..nd.kids.len()).filter(|&i| nd.kids[i].var == var && !nd.kids[i].dead).collect();
+                        let idx: Vec<usize> = (0..nd.kids.len())
+                            .filter(|&i| nd.kids[i].var == var && !nd.kids[i].dead)
+                            .collect();
                         let vals: Vec<f32> = idx.iter().map(|&i| nd.kids[i].v).collect();
                         let k = idx[crate::latgen::pick_ordinal(&vals, rng)];
                         at = lat.child(at, k)?;
@@ -1157,7 +1169,11 @@ fn player_bid(p: &Player, salt: u64) -> anyhow::Result<i16> {
 /// trunk's own value head, which `--lview` training never updates (tier 1
 /// reads the tier-2 head at the root): stale, and blind to money (slope ~0
 /// vs 0.09 per dollar here, 2026-10-11). Bids and money probes read this.
-pub fn lattice_even_bid(lat: &dyn crate::lattice::LatticeEval, s: &crate::game::MinionsState, salt: u64) -> anyhow::Result<i16> {
+pub fn lattice_even_bid(
+    lat: &dyn crate::lattice::LatticeEval,
+    s: &crate::game::MinionsState,
+    salt: u64,
+) -> anyhow::Result<i16> {
     let yellow = |x: i16| -> anyhow::Result<f32> {
         let t = with_money_bid(s, x);
         let v = lat.value(&[&StepState::begin(&t, salt)])?[0];
@@ -1178,13 +1194,21 @@ pub fn lattice_even_bid(lat: &dyn crate::lattice::LatticeEval, s: &crate::game::
             hi = mid
         }
     }
-    Ok(if (yellow(lo)? - 0.5).abs() <= (0.5 - yellow(hi)?).abs() { lo } else { hi })
+    Ok(if (yellow(lo)? - 0.5).abs() <= (0.5 - yellow(hi)?).abs() {
+        lo
+    } else {
+        hi
+    })
 }
 
 /// A side's bid for position `s`: the dollars `x` (to blue if positive, to
 /// yellow if negative, on top of the money `s` has) at which its evaluator
 /// rates the position even, by binary search on yellow's (decreasing) value.
-pub fn even_bid(eval: &dyn Evaluator, s: &crate::game::MinionsState, salt: u64) -> anyhow::Result<i16> {
+pub fn even_bid(
+    eval: &dyn Evaluator,
+    s: &crate::game::MinionsState,
+    salt: u64,
+) -> anyhow::Result<i16> {
     let yellow = |x: i16| -> anyhow::Result<f32> {
         let t = with_money_bid(s, x);
         let v = eval.eval(&[StepState::begin(&t, salt).view()])?[0];
@@ -1195,7 +1219,12 @@ pub fn even_bid(eval: &dyn Evaluator, s: &crate::game::MinionsState, salt: u64) 
         for x in (-EVEN_BID_MAX..=EVEN_BID_MAX).step_by(5) {
             c.push(format!("{x}:{:.2}", yellow(x)?));
         }
-        eprintln!("yellow value by $ to blue (turn {}, money {:?}): {}", s.turn, s.money, c.join(" "));
+        eprintln!(
+            "yellow value by $ to blue (turn {}, money {:?}): {}",
+            s.turn,
+            s.money,
+            c.join(" ")
+        );
     }
     let (mut lo, mut hi) = (-EVEN_BID_MAX, EVEN_BID_MAX);
     if yellow(lo)? < 0.5 {
@@ -1213,7 +1242,11 @@ pub fn even_bid(eval: &dyn Evaluator, s: &crate::game::MinionsState, salt: u64) 
         }
     }
     // The closer of the two to even.
-    Ok(if (yellow(lo)? - 0.5).abs() <= (0.5 - yellow(hi)?).abs() { lo } else { hi })
+    Ok(if (yellow(lo)? - 0.5).abs() <= (0.5 - yellow(hi)?).abs() {
+        lo
+    } else {
+        hi
+    })
 }
 
 /// How a net values money: over `positions` openings sampled as matches
@@ -1247,7 +1280,8 @@ pub fn money_probe(
             s.turn = t;
         }
         let salt = seed ^ u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let ts: Vec<crate::game::MinionsState> = GRID.iter().map(|&x| with_money_bid(&s, x)).collect();
+        let ts: Vec<crate::game::MinionsState> =
+            GRID.iter().map(|&x| with_money_bid(&s, x)).collect();
         let ss: Vec<StepState> = ts.iter().map(|t| StepState::begin(t, salt)).collect();
         let views: Vec<View> = ss.iter().map(|x| x.view()).collect();
         // MONEY_PROBE_STEPS=1: the old path, the tier-1 net exported as a
@@ -1270,26 +1304,41 @@ pub fn money_probe(
             mono += 1;
         }
         slopes.push((y[2] - y[6]) / 8.0);
-        bids.push(f64::from(if std::env::var("MONEY_PROBE_STEPS").is_ok_and(|x| x == "1") {
-            even_bid(value, &s, salt)?
-        } else {
-            lattice_even_bid(lat, &s, salt)?
-        }));
+        bids.push(f64::from(
+            if std::env::var("MONEY_PROBE_STEPS").is_ok_and(|x| x == "1") {
+                even_bid(value, &s, salt)?
+            } else {
+                lattice_even_bid(lat, &s, salt)?
+            },
+        ));
     }
     let n = f64::from(positions.max(1));
-    let curve: Vec<String> = GRID.iter().zip(&sum).map(|(x, s)| format!("{x}:{:.3}", s / n)).collect();
+    let curve: Vec<String> = GRID
+        .iter()
+        .zip(&sum)
+        .map(|(x, s)| format!("{x}:{:.3}", s / n))
+        .collect();
     let ms = |v: &[f64]| {
         let m = v.iter().sum::<f64>() / v.len().max(1) as f64;
-        (m, (v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / v.len().max(1) as f64).sqrt())
+        (
+            m,
+            (v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / v.len().max(1) as f64).sqrt(),
+        )
     };
     let ((sm, ssd), (bm, bsd)) = (ms(&slopes), ms(&bids));
-    let bound = bids.iter().filter(|b| b.abs() >= f64::from(EVEN_BID_MAX)).count();
+    let bound = bids
+        .iter()
+        .filter(|b| b.abs() >= f64::from(EVEN_BID_MAX))
+        .count();
     println!(
         "money probe: {positions} positions after {opening_turns} sampled turns at handicap {handicap}{}",
         turns_left.map_or(String::new(), |k| format!(", {k} turns left"))
     );
     println!("  yellow value by $ to blue: {}", curve.join(" "));
-    println!("  monotone (falling) in {:.0}% of positions", 100.0 * f64::from(mono) / n);
+    println!(
+        "  monotone (falling) in {:.0}% of positions",
+        100.0 * f64::from(mono) / n
+    );
     println!("  slope -4..+4: {sm:.4} per dollar (sd {ssd:.4})");
     println!("  even bid: mean {bm:.1}, sd {bsd:.1}, at the +-{EVEN_BID_MAX} bound in {bound} of {positions}");
     Ok(())
@@ -1585,8 +1634,9 @@ pub struct LatticePlay {
 
 /// Match game logs for the data explorer (`steps-match --game-log`): the
 /// file, and the current match's two players' names.
-static MATCH_LOG: std::sync::OnceLock<std::sync::Mutex<(std::io::BufWriter<std::fs::File>, String, String)>> =
-    std::sync::OnceLock::new();
+static MATCH_LOG: std::sync::OnceLock<
+    std::sync::Mutex<(std::io::BufWriter<std::fs::File>, String, String)>,
+> = std::sync::OnceLock::new();
 
 /// Log every game of this process's matches to `path` (JSON lines).
 pub fn set_match_log(path: &std::path::Path) -> anyhow::Result<()> {
@@ -1618,7 +1668,8 @@ pub fn set_match_shadow(on: bool) {
 }
 
 /// `steps-match --openings`: pair i starts from entry i.
-static MATCH_STARTS: std::sync::OnceLock<Vec<crate::game::MinionsState>> = std::sync::OnceLock::new();
+static MATCH_STARTS: std::sync::OnceLock<Vec<crate::game::MinionsState>> =
+    std::sync::OnceLock::new();
 
 pub fn set_match_starts(starts: Vec<crate::game::MinionsState>) {
     let _ = MATCH_STARTS.set(starts);
@@ -1644,13 +1695,16 @@ pub fn lattice_turn_logged(
     // This player's hand-off setting for everything below on this thread (2026-11-04: it leaked from the other player).
     crate::steps::set_no_handoff_tl(lp.params.no_handoff);
     crate::steps::set_dp_tl(lp.params.dp);
+    crate::lattice::set_spawn_inherit_tl(lp.params.spawn_inherit);
     // The mover kills the enemy necromancer: that ends the game.
     if !start.is_terminal() {
         if let Ok(end) = crate::lattice::necro_kill(&start) {
-            let log = match_logging().then(|| serde_json::json!({
-                "necro_kill": true,
-                "played": crate::lattice_ui::turn_label(&start, &end),
-            }));
+            let log = match_logging().then(|| {
+                serde_json::json!({
+                    "necro_kill": true,
+                    "played": crate::lattice_ui::turn_label(&start, &end),
+                })
+            });
             return Ok((end.real_base(), log));
         }
     }
@@ -1673,7 +1727,8 @@ pub fn lattice_turn_logged(
     // turn at all (2026-11-04, night73): search it again with the hand-off.
     if t.best_child().is_none() {
         if let Ok(path) = std::env::var("STEPS_NO_TURN_DUMP") {
-            let _ = crate::latgen::save_pool(std::path::Path::new(&path), std::slice::from_ref(&start));
+            let _ =
+                crate::latgen::save_pool(std::path::Path::new(&path), std::slice::from_ref(&start));
         }
         eprintln!(
             "no turn (nh {:?}, root children {}, tier-1 nodes {}); searching again with the atomic hand-off",
@@ -1685,13 +1740,25 @@ pub fn lattice_turn_logged(
         p.no_handoff = Some(false);
         t = crate::tier1::Tier1::new(start, p);
         t.run_inflight(lp.eval.as_ref(), lp.n1, lp.inflight)?;
-        eprintln!("  again: root children {}, tier-1 nodes {}", t.nodes[0].children.len(), t.nodes.len());
+        eprintln!(
+            "  again: root children {}, tier-1 nodes {}",
+            t.nodes[0].children.len(),
+            t.nodes.len()
+        );
     }
     // STEPS_SLOW_TURN_SECS: report turns slower than that (match hangs).
-    if let Some(lim) = std::env::var("STEPS_SLOW_TURN_SECS").ok().and_then(|v| v.parse::<f64>().ok()) {
+    if let Some(lim) = std::env::var("STEPS_SLOW_TURN_SECS")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+    {
         let el = t0.elapsed().as_secs_f64();
         if el > lim {
-            let nodes: usize = t.nodes.iter().filter_map(|n| n.lattice.as_ref()).map(|l| l.nodes.len()).sum();
+            let nodes: usize = t
+                .nodes
+                .iter()
+                .filter_map(|n| n.lattice.as_ref())
+                .map(|l| l.nodes.len())
+                .sum();
             eprintln!(
                 "slow turn: {el:.1}s, turn {}, {} tier-1 nodes, {} root children, {nodes} lattice nodes; lazy {:?}\n{}",
                 real.turn,
@@ -1834,15 +1901,21 @@ pub fn play_match(
                     // Both sides' nets in turn, so neither picks every opening.
                     Some(_) => {
                         let p = if rng.gen::<bool>() { a } else { b };
-                        let l = p.lattice.as_ref().or(a.lattice.as_ref()).or(b.lattice.as_ref()).expect("a lattice player");
+                        let l = p
+                            .lattice
+                            .as_ref()
+                            .or(a.lattice.as_ref())
+                            .or(b.lattice.as_ref())
+                            .expect("a lattice player");
                         sampled_opening(opening_turns, handicap, l.eval.as_ref(), &mut rng)
                             .unwrap_or_else(|_| short_opening(opening_turns, handicap, &mut rng))
                     }
                     None => short_opening(opening_turns, handicap, &mut rng),
                 })
             } else {
-                (opening_max != 0)
-                    .then(|| crate::selfplay::random_opening(opening_max, opening_decay, &mut rng).0)
+                (opening_max != 0).then(|| {
+                    crate::selfplay::random_opening(opening_max, opening_decay, &mut rng).0
+                })
             };
             (start, rng.gen())
         })
@@ -1865,7 +1938,8 @@ pub fn play_match(
                 let game = |a_first: bool| -> anyhow::Result<(Outcome, bool)> {
                     let mut real = match start {
                         Some(s) if opening_turns > 0 && even_bid_on => {
-                            let (ba, bb) = (player_even_bid(a, s, *salt)?, player_even_bid(b, s, *salt)?);
+                            let (ba, bb) =
+                                (player_even_bid(a, s, *salt)?, player_even_bid(b, s, *salt)?);
                             let x = (ba + bb) / 2;
                             if a_first {
                                 bids_log.lock().unwrap().push(x);
@@ -1938,7 +2012,11 @@ pub fn play_match(
                 let (g1, g2) = std::thread::scope(|s2| {
                     let h = s2.spawn(|| game(false));
                     let g1 = game(true);
-                    (g1, h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("game thread panicked"))))
+                    (
+                        g1,
+                        h.join()
+                            .unwrap_or_else(|_| Err(anyhow::anyhow!("game thread panicked"))),
+                    )
                 });
                 match g1.and_then(|g1| Ok((g1, g2?))) {
                     Ok(((r1, _), (r2, _))) => results.lock().unwrap().push((
@@ -2228,7 +2306,11 @@ pub fn print_search_tree(
     // chose the turn into c, i.e. the mover at c's parent.
     let mine = |c: u32, depth: usize| {
         let q = 1.0 - t.nodes[c as usize].q();
-        if depth % 2 == 1 { q } else { 1.0 - q }
+        if depth % 2 == 1 {
+            q
+        } else {
+            1.0 - q
+        }
     };
     let sorted = |p: u32| {
         let mut k: Vec<u32> = t.nodes[p as usize].children.clone();
@@ -2287,7 +2369,11 @@ pub fn print_search_tree(
             mine(c, d),
             turn_label(&t.nodes[p as usize].state, &cn.state),
             money(&cs),
-            if cs.winner != 0 { format!("  [ends: winner {}]", cs.winner) } else { String::new() }
+            if cs.winner != 0 {
+                format!("  [ends: winner {}]", cs.winner)
+            } else {
+                String::new()
+            }
         );
         p = c;
     }

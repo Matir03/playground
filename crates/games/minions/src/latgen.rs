@@ -4109,6 +4109,10 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         crate::steps::EXACT_OUTCOME[2][1].load(Relaxed)
     );
     eprintln!(
+        "  spawn-prior inheritance (LATTICE_SPAWN_INHERIT): {} expansions without a tier-2 row",
+        crate::lattice::INHERIT_STATS.load(Relaxed)
+    );
+    eprintln!(
         "  NNUE tier-2 router (LATTICE_NNUE): {} expansions, {} kids, {:.1} thread-s",
         crate::t2route::ROUTE_STATS[0].load(Relaxed),
         crate::t2route::ROUTE_STATS[1].load(Relaxed),

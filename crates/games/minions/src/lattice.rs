@@ -1036,6 +1036,30 @@ pub fn necro_memo_on() -> bool {
 /// In-process A/B (2026-11-04: cross-run throughput A/Bs drift ~10%, hump-shaped, so even mirrored orders mislead):
 /// `LATTICE_FLIP_SECS=T` alternates arm 0 and arm 1 every T seconds of the process; `LATTICE_FLIP_WHAT` names what
 /// arm 1 switches on (`pipe`: the pipeline runner; `nk`: the necro_kill memo). New tier-1 turns are counted per arm.
+/// Spawn-prior inheritance ([`Lattice::try_inherit`]): `LATTICE_SPAWN_INHERIT=1`, a player's `t1x si=` (thread-local),
+/// or arm 1 of `LATTICE_FLIP_WHAT=si`.
+pub fn spawn_inherit_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(v) = SI_TL.with(|c| c.get()) {
+        return v;
+    }
+    if flip_applies("si") {
+        return flip_arm() == 1;
+    }
+    *V.get_or_init(|| std::env::var("LATTICE_SPAWN_INHERIT").is_ok_and(|v| v == "1"))
+}
+
+thread_local! {
+    static SI_TL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn set_spawn_inherit_tl(v: Option<bool>) {
+    SI_TL.with(|c| c.set(v));
+}
+
+/// Expansions taken by spawn-prior inheritance.
+pub static INHERIT_STATS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn flip_secs() -> f64 {
     static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
@@ -1792,12 +1816,61 @@ impl Lattice {
     /// Make sure node `n` is expanded: `Some(Expand)` if it needs the net,
     /// `None` if it already is (or is not an inner node). A dead end is
     /// marked dead and reported as an error-free `None`.
+    /// Spawn-prior inheritance (2026-11-04): a spawn-stage node created by a GPU-expanded spawn-stage node takes its
+    /// kids' priors and values from that parent's kids (the order-free parent already scored every remaining
+    /// spawn cell; only the newest spawn and the money it spent are unseen) -- no tier-2 row for chained spawns.
+    /// True when node `n` is now expanded that way.
+    fn try_inherit(&mut self, n: u32) -> bool {
+        if !spawn_inherit_on() {
+            return false;
+        }
+        let nd = &self.nodes[n as usize];
+        if nd.state.stage != Stage::Spawns || nd.kids.is_empty() {
+            return false;
+        }
+        let Some(&(p, k)) = nd.parents.first() else {
+            return false;
+        };
+        let pn = &self.nodes[p as usize];
+        if pn.state.stage != Stage::Spawns || !pn.expanded || pn.state.flipped != nd.state.flipped {
+            return false;
+        }
+        let mut logits = Vec::with_capacity(nd.kids.len());
+        let mut values = Vec::with_capacity(nd.kids.len());
+        for kid in nd.kids.iter() {
+            match pn
+                .kids
+                .iter()
+                .find(|x| x.cell == kid.cell && x.choice == kid.choice)
+            {
+                Some(x) => {
+                    logits.push(x.logp);
+                    values.push(x.v);
+                }
+                None => return false,
+            }
+        }
+        let out = ExpandOut {
+            logits,
+            values,
+            value: pn.kids[k as usize].v,
+            energy: f32::NAN,
+            trunk: None,
+        };
+        self.feed_expand(n, &out);
+        INHERIT_STATS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
     pub fn ensure_expanded(&mut self, n: u32) -> Result<Option<Need>> {
         let node = &self.nodes[n as usize];
         if node.kind != Kind::Inner || node.expanded {
             return Ok(None);
         }
         if (node.prepared || self.prepare(n)?) && self.prune_dead_kids(n)? {
+            if self.try_inherit(n) {
+                return Ok(None);
+            }
             return Ok(Some(Need::Expand(n)));
         }
         if self.nodes[n as usize].kind != Kind::Dead {
@@ -2957,6 +3030,9 @@ impl Lattice {
                         return Ok(Need::Wait);
                     }
                     if (node.prepared || self.prepare(n)?) && self.prune_dead_kids(n)? {
+                        if self.try_inherit(n) {
+                            continue;
+                        }
                         self.nodes[n as usize].busy = true;
                         cur.nexp += 1;
                         BRANCH_STATS[10].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3877,6 +3953,9 @@ impl Lattice {
                         return Ok(Need::Wait);
                     }
                     if (node.prepared || self.prepare(n)?) && self.prune_dead_kids(n)? {
+                        if self.try_inherit(n) {
+                            continue;
+                        }
                         self.nodes[n as usize].busy = true;
                         return Ok(Need::Expand(n));
                     }

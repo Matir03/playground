@@ -17,6 +17,9 @@ pub struct T2Route {
     net: Net8,
     isa: Isa,
     stages: [bool; 3],
+    /// A slot head on `net`'s accumulator: one forward per variable instead of one per child (~10x cheaper; the
+    /// per-child path costs ~3.8 us per kid and spawn nodes have ~30 kids).
+    slot: Option<crate::nnue8::SlotHead>,
 }
 
 struct Cx {
@@ -79,10 +82,15 @@ impl T2Route {
         anyhow::ensure!(net.stacks.len() >= 8, "{path}: the router needs energy stacks (4..7)");
         let spec = std::env::var("LATTICE_NNUE_STAGES").unwrap_or_else(|_| "s".into());
         let stages = [spec.contains('f'), spec.contains('m'), spec.contains('s')];
+        let slot = match std::env::var("LATTICE_NNUE_SLOT") {
+            Ok(p) => Some(crate::nnue8::SlotHead::load(std::path::Path::new(&p))?),
+            Err(_) => None,
+        };
         Ok(Some(T2Route {
             net,
             isa: crate::nnue8::detect(),
             stages,
+            slot,
         }))
     }
 
@@ -124,6 +132,19 @@ impl T2Route {
                 // the parent with this variable next, then each choice as a step from it
                 let p = node.with_next(cell);
                 let pf = feats_of(&p);
+                if let Some(sh) = &self.slot {
+                    // one forward for the variable: the node's accumulator plus the next-variable change
+                    diff(&nf, &pf, &mut cx.add, &mut cx.sub);
+                    net.update(self.isa, &cx.acc, &cx.add, &cx.sub, &mut cx.tmp);
+                    let (stage, c) = crate::nnue8::SlotHead::var_of(&p);
+                    let opts: Vec<u8> = slots[i..j].iter().map(|s| s.1).collect();
+                    let (mut pri, mut mean) = (Vec::new(), Vec::new());
+                    sh.outputs(&cx.tmp, stage, c, &opts, &mut pri, &mut mean);
+                    logits.extend_from_slice(&pri);
+                    values.extend(mean.iter().map(|&m| sigmoid(m)));
+                    i = j;
+                    continue;
+                }
                 net.refresh(&pf, &mut cx.acc);
                 for &(_, choice) in &slots[i..j] {
                     let mut ch = p.clone();
@@ -157,13 +178,23 @@ impl T2Route {
 
 impl T2Route {
     /// A router for one player (`t2r=<stages>@<n8.bin>:` in a match spec).
+    /// `stages` may end in `,slot=<slot.bin>` (a slot head on this net's accumulator).
     pub fn new(path: &std::path::Path, stages: &str) -> anyhow::Result<T2Route> {
+        let (stages, slot) = match stages.split_once(",slot=") {
+            Some((st, f)) => (st, Some(crate::nnue8::SlotHead::load(std::path::Path::new(f))?)),
+            None => (stages, None),
+        };
         let net = Net8::load(path)?;
-        anyhow::ensure!(net.stacks.len() >= 8, "{}: the router needs energy stacks (4..7)", path.display());
+        anyhow::ensure!(
+            slot.is_some() || net.stacks.len() >= 8,
+            "{}: the router needs energy stacks (4..7) or a slot head",
+            path.display()
+        );
         Ok(T2Route {
             net,
             isa: crate::nnue8::detect(),
             stages: [stages.contains('f'), stages.contains('m'), stages.contains('s')],
+            slot,
         })
     }
 }
@@ -185,7 +216,13 @@ impl RoutedEval {
         let mut gpu = Vec::new();
         for r in reqs {
             if !r.slots.is_empty() && self.route.routes(r.node) {
-                outs.push(Some(self.route.expand(r.node, r.slots)));
+                let o = self.route.expand(r.node, r.slots);
+                if cmp_left() {
+                    if let Ok(g) = self.gpu.expand(std::slice::from_ref(r)) {
+                        compare(r.slots, &o, &g[0]);
+                    }
+                }
+                outs.push(Some(o));
             } else {
                 outs.push(None);
                 gpu.push(crate::lattice::ExpandReq {
@@ -197,6 +234,52 @@ impl RoutedEval {
             }
         }
         (outs, gpu)
+    }
+}
+
+/// `T2ROUTE_CMP=<n>`: the first n routed expansions also go to the GPU; every 500 the running agreement prints
+/// (per variable: same top prior choice; the kids' value gap; the node value gap).
+static CMP: [std::sync::atomic::AtomicI64; 1] = [const { std::sync::atomic::AtomicI64::new(-1) }; 1];
+static CMP_STATS: std::sync::Mutex<[f64; 6]> = std::sync::Mutex::new([0.0; 6]);
+
+fn cmp_left() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if CMP[0].load(Relaxed) == -1 {
+        let n = std::env::var("T2ROUTE_CMP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let _ = CMP[0].compare_exchange(-1, n, Relaxed, Relaxed);
+    }
+    CMP[0].fetch_sub(1, Relaxed) > 0
+}
+
+fn compare(slots: &[(u8, u8)], a: &ExpandOut, g: &ExpandOut) {
+    let mut st = CMP_STATS.lock().unwrap();
+    // [vars, same top, kids, sum |kid value diff|, nodes, sum |node value diff|]
+    let mut i = 0;
+    while i < slots.len() {
+        let j = i + slots[i..].iter().take_while(|s| s.0 == slots[i].0).count();
+        let am = (i..j).max_by(|&x, &y| a.logits[x].total_cmp(&a.logits[y])).unwrap();
+        let gm = (i..j).max_by(|&x, &y| g.logits[x].total_cmp(&g.logits[y])).unwrap();
+        if j - i > 1 {
+            st[0] += 1.0;
+            st[1] += f64::from(u8::from(am == gm));
+        }
+        for k in i..j {
+            st[2] += 1.0;
+            st[3] += f64::from((a.values[k] - g.values[k]).abs());
+        }
+        i = j;
+    }
+    st[4] += 1.0;
+    st[5] += f64::from((a.value - g.value).abs());
+    if st[4] as u64 % 500 == 0 {
+        eprintln!(
+            "t2route cmp: {} nodes, top-1 agree {:.3} over {} variables, kid value |diff| {:.4}, node value |diff| {:.4}",
+            st[4],
+            st[1] / st[0].max(1.0),
+            st[0],
+            st[3] / st[2].max(1.0),
+            st[5] / st[4]
+        );
     }
 }
 

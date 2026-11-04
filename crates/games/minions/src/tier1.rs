@@ -69,6 +69,8 @@ pub struct T1Params {
     pub no_handoff: Option<bool>,
     /// Per-player override of `STEPS_DP_REALIZE` (`t1x=dp=0|1`; None = the env).
     pub dp: Option<bool>,
+    /// Per-player spawn-prior inheritance (`t1x=si=0|1`; None = the env).
+    pub spawn_inherit: Option<bool>,
     /// Plain descents record quick's shadow choices ([`Lattice::shadow_quick`]).
     pub shadow_quick: bool,
     /// Thompson-sampling selection and widening instead of PUCT and
@@ -321,6 +323,7 @@ impl Default for T1Params {
             t2_take: true,
             no_handoff: None,
             dp: None,
+            spawn_inherit: None,
             shadow_quick: false,
             ts: false,
             ts_beta: 0.5,
@@ -898,6 +901,7 @@ impl Tier1 {
     pub fn feed_node_value(&mut self, t: u32, out: &ValueOut) {
         crate::steps::set_no_handoff_tl(self.params.no_handoff);
         crate::steps::set_dp_tl(self.params.dp);
+        crate::lattice::set_spawn_inherit_tl(self.params.spawn_inherit);
         if t != 0 {
             // An option's own value, for its first proper visit.
             let nd = &mut self.nodes[t as usize];
@@ -954,12 +958,14 @@ impl Tier1 {
     pub fn feed_expand(&mut self, t: u32, n: u32, out: &crate::lattice::ExpandOut) {
         crate::steps::set_no_handoff_tl(self.params.no_handoff);
         crate::steps::set_dp_tl(self.params.dp);
+        crate::lattice::set_spawn_inherit_tl(self.params.spawn_inherit);
         self.lattice_mut(t).feed_expand(n, out);
     }
 
     pub fn feed_sink_value(&mut self, t: u32, n: u32, out: &ValueOut) {
         crate::steps::set_no_handoff_tl(self.params.no_handoff);
         crate::steps::set_dp_tl(self.params.dp);
+        crate::lattice::set_spawn_inherit_tl(self.params.spawn_inherit);
         self.lattice_mut(t).feed_value(n, out);
     }
 
@@ -1403,6 +1409,7 @@ impl Tier1 {
     pub fn advance(&mut self, vis: &mut Visit) -> Result<Need1> {
         crate::steps::set_no_handoff_tl(self.params.no_handoff);
         crate::steps::set_dp_tl(self.params.dp);
+        crate::lattice::set_spawn_inherit_tl(self.params.spawn_inherit);
         if self.nodes[0].lattice.is_none() {
             let mut l = Lattice::new(self.nodes[0].state.clone())?;
             l.random_order = self.params.random_order;
