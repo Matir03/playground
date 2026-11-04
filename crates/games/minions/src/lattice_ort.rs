@@ -1505,6 +1505,85 @@ fn unpack(
 mod tests {
     use super::*;
 
+    /// Tier-2 net cost by rows and by kids per row (plain TRT sessions, median of 30): where the tier-2 GPU time goes
+    /// (2026-11-04). `LATTICE_DIR` names the nets.
+    #[test]
+    #[ignore]
+    fn t2_cost_curve() {
+        let Ok(dir) = std::env::var("LATTICE_DIR") else {
+            eprintln!("set LATTICE_DIR");
+            return;
+        };
+        let dir = Path::new(&dir);
+        let meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("lattice.json")).unwrap())
+                .unwrap();
+        let c = meta["c_trunk"].as_u64().unwrap() as usize;
+        let gather = meta["trunk_gather"].as_bool().unwrap_or(false);
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("ort=warn"))
+            .try_init();
+        let p1 = |b: usize| format!("ridx:{b}x{MAX_ACTIVE},rscal:{b}x{N_SCALARS}");
+        let p2 = |b: usize, t: usize, u: usize| {
+            let h = if gather {
+                format!("hs:{u}x{c}x7x7,hidx:{b}")
+            } else {
+                format!("h:{b}x{c}x7x7")
+            };
+            format!("{h},nidx:{b}x{MAX_ACTIVE},nscal:{b}x{N_SCALARS},kid:{t}")
+        };
+        let build = |name: &str, min: String, opt: String, max: String| {
+            let p = dir.join(name);
+            let cache = p.with_extension("trt_cache").to_string_lossy().into_owned();
+            crate::ort_net::build_trt_profile(&p, true, &cache, &min, &opt, &max).unwrap()
+        };
+        let mut s1 = build("tier1.onnx", p1(1), p1(128), p1(MAX_ROWS));
+        let mut s2 = build(
+            "tier2.onnx",
+            p2(1, 1, 1),
+            p2(1024, 32 * 1024, 64),
+            p2(MAX_ROWS, MAX_TOTAL_KIDS, MAX_ROWS),
+        );
+        // trunks shared by 8 rows each, as self-play's in-flight widenings share their tier-1 node's trunk
+        let trunks: Vec<Trunk> = (0..128)
+            .map(|i| vec![half::f16::from_f32(0.01 * i as f32); c * CELLS].into())
+            .collect();
+        let batch = |n2: usize, k: usize| Batch {
+            ridx: Vec::new(),
+            rscal: Vec::new(),
+            n1: 0,
+            trunk: (0..n2).map(|i| TrunkSrc::Given(trunks[(i / 8) % trunks.len()].clone())).collect(),
+            nidx: vec![SPARSE_DIM as i32; n2 * MAX_ACTIVE],
+            nscal: vec![0.0; n2 * N_SCALARS],
+            kids: (0..n2).map(|_| (0..k as i32).collect()).collect(),
+            slots: SLOTS,
+        };
+        let mut shapes: Vec<(usize, usize)> = Vec::new();
+        for n in [16, 32, 64, 128, 256, 512, 1024] {
+            shapes.push((n, 25));
+        }
+        for k in [1, 4, 8, 16, 48, 64] {
+            shapes.push((256, k));
+        }
+        for &(n2, k) in &shapes {
+            let mut t = Vec::new();
+            for round in 0..32 {
+                let t0 = std::time::Instant::now();
+                run_batch(&mut s1, &mut s2, None, c, gather, batch(n2, k)).unwrap();
+                if round >= 2 {
+                    t.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+            t.sort_by(|a, b| a.total_cmp(b));
+            let ms = t[t.len() / 2];
+            eprintln!(
+                "tier2 rows {n2:5} kids/row {k:3}: {ms:7.3} ms = {:6.2} us/row, {:6.3} us/kid",
+                1e3 * ms / n2 as f64,
+                1e3 * ms / (n2 * k) as f64
+            );
+        }
+    }
+
     /// `LATTICE_DIR`'s tier-1 value matches `STEPS_ONNX` (the dense steps
     /// net its trunk came from) on turn starts; expansions are finite and
     /// the same with a cached trunk as with one computed in the call, alone

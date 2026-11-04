@@ -7,12 +7,14 @@ while pgrep -x tput29.sh > /dev/null; do sleep 15; done
 source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; O=$D/nnue8; G=$D/nets/gen1365; R=$O/results.txt; BIN=$O/minions-engine.nexp2
 SP=/tmp/claude-1002/-home-matir-playground/4f13305c-c279-48f0-a72f-0d38b0f34cbe/scratchpad
-# tput30: runner batching (fewer, bigger calls: tier 1 costs ~1 ms per call even at <=31 rows) -- LATTICE_WAIT_US 1500 (default) vs 3000 vs 6000, rec config, ABBA
+# tput30 (rewritten 01:05, user: batches should never wait -- pick a size successive waves always fill): the runner waits up
+# to LATTICE_WAIT_US (1500) for LATTICE_MIN_ROWS (1024) rows; calls average ~169 rows, so nearly every call waits the full
+# 1.5 ms (sessions ~61% busy = 3 ms call / (3 + 1.5)). Sweep min rows 1024 (default) / 256 / 128 and no wait, ABBA.
 i=0
-for v in "wt1500|0.25|2|3|16|16|1500" "wt3000|0.25|2|3|16|16|3000" "wt6000|0.25|2|3|16|16|6000" "wt6000|0.25|2|3|16|16|6000" "wt3000|0.25|2|3|16|16|3000" "wt1500|0.25|2|3|16|16|1500"; do
-  IFS='|' read -r tag rp rl ss inf wk wt <<< "$v"
+for v in "mr1024|0.25|2|3|16|16|1500|1024" "mr256|0.25|2|3|16|16|1500|256" "mr128|0.25|2|3|16|16|1500|128" "wt0|0.25|2|3|16|16|0|1024" "wt0|0.25|2|3|16|16|0|1024" "mr128|0.25|2|3|16|16|1500|128" "mr256|0.25|2|3|16|16|1500|256" "mr1024|0.25|2|3|16|16|1500|1024"; do
+  IFS='|' read -r tag rp rl ss inf wk wt mr <<< "$v"
   i=$((i + 1)); rm -rf $SP/lg_t30; log=$O/tput30_${i}_$tag.log
-  LATTICE_WAIT_US=$wt timeout 600 $BIN lattice-gen --out $SP/lg_t30 --onnx $G --secs 180 --start-turn-mean 10 --seed 4242 --pool $D/openings.bin \
+  LATTICE_WAIT_US=$wt LATTICE_MIN_ROWS=$mr timeout 600 $BIN lattice-gen --out $SP/lg_t30 --onnx $G --secs 180 --start-turn-mean 10 --seed 4242 --pool $D/openings.bin \
     --n1 800 --n2 20 --rooted-frac 0.000001 --rooted-secs 0 --lview --value-prior-tau 100 --workers $wk --games 16 --inflight $inf --ramp-secs 60 --random-handicap \
     --lattice-sessions $ss --pw-c 16 --pw-alpha 0.5 --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --quick \
     --quick-visited-plain --reuse-p $rp --reuse-level $rl > $log 2>&1
