@@ -3,3 +3,4 @@ import MinionsRealize.Greedy
 import MinionsRealize.MovesFirst
 import MinionsRealize.Groups
 import MinionsRealize.DP
+import MinionsRealize.HallBound
