@@ -4088,6 +4088,12 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         crate::steps::EXACT_OUTCOME[2][1].load(Relaxed)
     );
     eprintln!(
+        "  relaxed DP pre-check (STEPS_RELAXED_DP): {} partial queries, {} refuted, {:.1} thread-s",
+        crate::steps::RELAXED_DP_STATS[0].load(Relaxed),
+        crate::steps::RELAXED_DP_STATS[1].load(Relaxed),
+        crate::steps::RELAXED_DP_STATS[2].load(Relaxed) as f64 * 1e-9
+    );
+    eprintln!(
         "  plan hand-offs to the atomic search: found {} ({:.1}s) impossible {} ({:.1}s) unknown {} ({:.1}s)",
         crate::steps::PLAN_HANDOFF[0][0].load(Relaxed),
         crate::steps::PLAN_HANDOFF[0][1].load(Relaxed) as f64 * 1e-9,

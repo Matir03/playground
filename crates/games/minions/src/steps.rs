@@ -3732,6 +3732,19 @@ fn exact_realize_inner(
             EXACT_OUTCOME[3][0].fetch_add(1, Relaxed);
         }
     }
+    // A partial declaration the relaxed DP refutes is impossible (STEPS_RELAXED_DP; ~2-3 us, never wrong on the
+    // corpus, see `relaxed_dp`).
+    if relaxed_dp_on() && (decided != side_bb(base, 0) || fated != side_bb(base, 1)) {
+        let t0 = std::time::Instant::now();
+        let r = relaxed_dp(base, spec, decided, fated, 4096);
+        RELAXED_DP_STATS[0].fetch_add(1, Relaxed);
+        RELAXED_DP_STATS[2].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        if r == Some(false) {
+            RELAXED_DP_STATS[1].fetch_add(1, Relaxed);
+            EXACT_STATS[1].fetch_add(1, Relaxed);
+            return Exact::Impossible;
+        }
+    }
     // A partial declaration goes to the plan-space search first (see
     // `plan`); its complete declarations come back here for verification.
     let mut plan_ns = 0;
@@ -4402,6 +4415,15 @@ pub fn dp_win_log(
 /// realizes is simulated by the relaxation (more damage, more room: `Relax.lean`), so `Some(false)` proves the
 /// declaration impossible. Declarations that remove the necromancer are not judged (`Some(true)`: the game can
 /// end before the other removals). `None` when out of `max_nodes`.
+/// `STEPS_RELAXED_DP=1`: partial declarations go through [`relaxed_dp`] before the plan-space search.
+pub fn relaxed_dp_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("STEPS_RELAXED_DP").is_ok_and(|v| v == "1"))
+}
+
+/// [`relaxed_dp`] pre-checks: calls, refutations, nanoseconds.
+pub static RELAXED_DP_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, max_nodes: u32) -> Option<bool> {
     if necro_declared(base, spec) {
         return Some(true);
