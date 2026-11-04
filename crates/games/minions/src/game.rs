@@ -570,7 +570,7 @@ impl MinionsState {
 
     /// Append the cyclic moves of two and three units, each cycle once
     /// (starting from its lowest cell; a 3-cycle in both directions).
-    fn push_short_cycles(&self, out: &mut Vec<MinionsMove>) {
+    pub(crate) fn push_short_cycles(&self, out: &mut Vec<MinionsMove>) {
         use crate::bitboard::{cells, has};
         let edges = self.cycle_edges(self.side);
         let mut reach = [0 as crate::bitboard::Bb; NUM_CELLS];
@@ -630,6 +630,47 @@ impl MinionsState {
 
     /// True if the piece on `i` may still move this turn.
     #[inline]
+    /// The attack phase's moves and attacks in [`Minions::legal_moves`]'s order with those the caller rejects left out
+    /// (`keep_move(from, to)`, `keep_attack(to)`), then every short cycle, and no `EndPhase`. Not for terminal
+    /// positions or the spawn phase (the caller checks). The exact witness search spent ~5% of self-play CPU listing
+    /// moves it then dropped (2026-11-04).
+    pub(crate) fn attack_moves_filtered(
+        &self,
+        keep_move: impl Fn(u8, u8) -> bool,
+        keep_attack: impl Fn(u8) -> bool,
+        out: &mut Vec<MinionsMove>,
+    ) {
+        let side = self.side;
+        let (enemies, empty) = (self.side_bb(1 - side), self.empty_bb());
+        for i in crate::bitboard::cells(self.side_bb(side)) {
+            if self.can_move_piece(i) {
+                for to in crate::bitboard::cells(self.move_target_bb_in(i, enemies, empty)) {
+                    if keep_move(i, to) {
+                        out.push(MinionsMove::Move { from: i, to });
+                    }
+                }
+            }
+            let (_, unit) = self.piece_at(i).expect("own unit");
+            if unit.stats().range == 1 {
+                if self.can_attack_piece(i, unit) {
+                    let near = enemies & crate::bitboard::dilate(crate::bitboard::bit(i));
+                    for to in crate::bitboard::cells(near) {
+                        if keep_attack(to) {
+                            out.push(MinionsMove::Attack { from: i, to });
+                        }
+                    }
+                }
+            } else {
+                for to in self.attack_targets(i) {
+                    if keep_attack(to) {
+                        out.push(MinionsMove::Attack { from: i, to });
+                    }
+                }
+            }
+        }
+        self.push_short_cycles(out);
+    }
+
     pub fn can_move_piece(&self, i: u8) -> bool {
         let p = self.pstate[i as usize];
         p & (MOVED | EXHAUSTED | ATTACKED) == 0

@@ -2012,6 +2012,13 @@ fn plan_retry_scale() -> u32 {
     })
 }
 
+/// The exact search lists only the actions it would keep (`STEPS_EXACT_FILTERED_GEN`, default on; 0 = every legal
+/// move, the reference for byte-for-byte checks).
+fn filtered_gen() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("STEPS_EXACT_FILTERED_GEN").map_or(true, |v| v != "0"))
+}
+
 /// Plan-space search outcomes: found, impossible, handed to the atomic
 /// search.
 pub static PLAN_STATS: [std::sync::atomic::AtomicU64; 3] = [
@@ -3405,7 +3412,35 @@ fn exact_realize_inner(
         for t in bitboard::cells(open_targets) {
             rings |= bitboard::reachable(bit(t), rmax, FULL) & !bit(t);
         }
-        let mut legal = Minions::legal_moves(&st.s);
+        // The candidate actions: `legal_moves` minus those the loop below drops anyway, in the same order (so the
+        // search is unchanged), or all of them under `STEPS_EXACT_FILTERED_GEN=0` (the reference).
+        let mut legal = if filtered_gen() && !full_moves() {
+            if st.s.phase != crate::game::PHASE_ATTACK || Minions::outcome(&st.s).is_terminal() {
+                Vec::new()
+            } else {
+                let wr = want | rings;
+                let mut v = Vec::with_capacity(32);
+                st.s.attack_moves_filtered(
+                    |from, to| {
+                        let o = st.origin_at[from as usize];
+                        if has(c.decided, o) {
+                            return dest_of(c.spec, o) == to && to != o;
+                        }
+                        if has(wr, from) {
+                            return true;
+                        }
+                        let range = st.s.piece_at(from).map_or(0, |(_, u)| u.stats().range);
+                        bitboard::cells(open_targets)
+                            .any(|t| crate::map::dist(to, t) <= range as u32 && to != t)
+                    },
+                    |to| has(open_targets, to),
+                    &mut v,
+                );
+                v
+            }
+        } else {
+            Minions::legal_moves(&st.s)
+        };
         // The declared cycles of any length (legal_moves lists two and three
         // units only): decided units still on their origins whose
         // destinations close a ring.
