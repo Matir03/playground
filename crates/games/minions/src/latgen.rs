@@ -4082,6 +4082,12 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
             / (crate::lattice::FLIP_TURNS[0].load(Relaxed).max(1) as f64 / crate::lattice::flip_arm_secs()[0].max(1e-9))
     );
     eprintln!(
+        "  exact search nodes (atomic dfs): found {} impossible {} out-of-budget {}",
+        crate::steps::EXACT_OUTCOME[0][1].load(Relaxed),
+        crate::steps::EXACT_OUTCOME[1][1].load(Relaxed),
+        crate::steps::EXACT_OUTCOME[2][1].load(Relaxed)
+    );
+    eprintln!(
         "  exact memo: {} hits, {} misses",
         crate::steps::XMEMO_STATS[0].load(Relaxed),
         crate::steps::XMEMO_STATS[1].load(Relaxed)

@@ -2286,13 +2286,25 @@ fn exact_hit_mult() -> u64 {
 
 /// [`EXACT_BUDGET`], or `STEPS_EXACT_BUDGET` if set (for benchmarks).
 pub fn exact_budget() -> u32 {
-    static B: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *B.get_or_init(|| {
-        std::env::var("STEPS_EXACT_BUDGET")
+    static B: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    let (a, b) = *B.get_or_init(|| {
+        let a = std::env::var("STEPS_EXACT_BUDGET")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(EXACT_BUDGET)
-    })
+            .unwrap_or(EXACT_BUDGET);
+        let b = std::env::var("STEPS_EXACT_BUDGET2")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(a);
+        (a, b)
+    });
+    // `LATTICE_FLIP_WHAT=xbudget`: arm 1 uses STEPS_EXACT_BUDGET2 (in-process throughput A/B; it changes which options
+    // count as legal, so strength is a separate test)
+    if crate::lattice::flip_applies("xbudget") && crate::lattice::flip_arm() == 1 {
+        b
+    } else {
+        a
+    }
 }
 
 /// Outcome of [`exact_realize`].
