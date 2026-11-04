@@ -2019,6 +2019,11 @@ fn filtered_gen() -> bool {
     *V.get_or_init(|| std::env::var("STEPS_EXACT_FILTERED_GEN").map_or(true, |v| v != "0"))
 }
 
+/// Queries the plan-space search handed on, by the atomic search's outcome (found, impossible, unknown): count,
+/// nanoseconds. Says what skipping the atomic search after a plan "unknown" would cost.
+pub static PLAN_HANDOFF: [[std::sync::atomic::AtomicU64; 2]; 3] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 3];
+
 /// Plan-space search outcomes: found, impossible, handed to the atomic
 /// search.
 pub static PLAN_STATS: [std::sync::atomic::AtomicU64; 3] = [
@@ -3689,6 +3694,10 @@ fn exact_realize_inner(
         budget - c.budget,
         plan_ns + ns,
     );
+    if plan_ns > 0 {
+        PLAN_HANDOFF[o][0].fetch_add(1, Relaxed);
+        PLAN_HANDOFF[o][1].fetch_add(ns, Relaxed);
+    }
     EXACT_OUTCOME[o][0].fetch_add(ns, Relaxed);
     EXACT_OUTCOME[o][1].fetch_add(u64::from(budget - c.budget), Relaxed);
     {
