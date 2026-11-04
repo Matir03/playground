@@ -4005,6 +4005,11 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         crate::steps::KR_MEMO[1].load(Relaxed)
     );
     eprintln!(
+        "  pruned before expansion: {} dead kids, {} nodes left with none",
+        crate::lattice::PRUNE_DEAD[0].load(Relaxed),
+        crate::lattice::PRUNE_DEAD[1].load(Relaxed)
+    );
+    eprintln!(
         "  kill sites (root unexp/exp, cascade unexp/exp): other {:?} transposed-dead {:?} no-kid {:?} quick-0 {:?} take {:?}",
         &crate::lattice::KILL_SITE[0..4].iter().map(|a| a.load(Relaxed)).collect::<Vec<_>>(),
         &crate::lattice::KILL_SITE[4..8].iter().map(|a| a.load(Relaxed)).collect::<Vec<_>>(),

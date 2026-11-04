@@ -865,6 +865,15 @@ pub static SCAN_VISITED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 pub static TAKE_ON_ARRIVAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `STEPS_DEFER` dead-end resolution: prefix checks run, prefixes killed; sinks reached (paths marked valid).
+/// `LATTICE_PRUNE_DEAD` (default on): [`Lattice::prune_dead_kids`] before every expansion request.
+pub fn prune_dead_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LATTICE_PRUNE_DEAD").map_or(true, |v| v != "0"))
+}
+/// Kids pruned as already dead before an expansion request; nodes left with none (killed unexpanded).
+pub static PRUNE_DEAD: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 thread_local! {
     /// The kill call site for [`KILL_SITE`]: 0 other, 1 child reached already dead, 2 no selectable kid, 3 quick
     /// chain with no commit, 4 take.
@@ -1604,11 +1613,49 @@ impl Lattice {
         if node.kind != Kind::Inner || node.expanded {
             return Ok(None);
         }
-        if node.prepared || self.prepare(n)? {
+        if (node.prepared || self.prepare(n)?) && self.prune_dead_kids(n)? {
             return Ok(Some(Need::Expand(n)));
         }
-        self.kill(n)?;
+        if self.nodes[n as usize].kind != Kind::Dead {
+            self.kill(n)?;
+        }
         Ok(None)
+    }
+
+    /// Before node `n`'s expansion is requested: drop each kid whose node already exists, dead (taken or refuted),
+    /// reached another way -- otherwise the descent finds it only after paying the expansion, one kid at a time.
+    /// False (and `n` killed) when no kid is left (2026-11-03: 2.8M expanded nodes per 180 s died that way).
+    fn prune_dead_kids(&mut self, n: u32) -> Result<bool> {
+        if !prune_dead_on() {
+            return Ok(true);
+        }
+        let mut stack = Vec::new();
+        let mut pruned = 0u64;
+        for k in 0..self.nodes[n as usize].kids.len() {
+            let nd = &self.nodes[n as usize];
+            let kid = nd.kids[k];
+            if kid.dead || kid.node != NONE {
+                continue;
+            }
+            let key = nd.key.with(kid.var as usize, kid.choice);
+            if let Some(id) = self.index.get(&self.nodes, &key) {
+                if self.nodes[id as usize].kind == Kind::Dead {
+                    self.nodes[n as usize].kids[k].node = id;
+                    self.drop_kid(n, k, &mut stack);
+                    pruned += 1;
+                }
+            }
+        }
+        if pruned > 0 {
+            PRUNE_DEAD[0].fetch_add(pruned, std::sync::atomic::Ordering::Relaxed);
+        }
+        if !stack.is_empty() {
+            PRUNE_DEAD[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            KSITE.with(|c| c.set(1));
+            self.kill_all(stack)?;
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// The request to expand prepared node `n`.
@@ -2721,11 +2768,13 @@ impl Lattice {
                     if node.busy {
                         return Ok(Need::Wait);
                     }
-                    if node.prepared || self.prepare(n)? {
+                    if (node.prepared || self.prepare(n)?) && self.prune_dead_kids(n)? {
                         self.nodes[n as usize].busy = true;
                         return Ok(Need::Expand(n));
                     }
-                    self.kill(n)?;
+                    if self.nodes[n as usize].kind != Kind::Dead {
+                        self.kill(n)?;
+                    }
                 }
                 Kind::Inner if self.quick && !cur.follow && self.quick_at(n) => {
                     let fresh = match cur.fresh {
@@ -3637,11 +3686,13 @@ impl Lattice {
                     if node.busy {
                         return Ok(Need::Wait);
                     }
-                    if node.prepared || self.prepare(n)? {
+                    if (node.prepared || self.prepare(n)?) && self.prune_dead_kids(n)? {
                         self.nodes[n as usize].busy = true;
                         return Ok(Need::Expand(n));
                     }
-                    self.kill(n)?;
+                    if self.nodes[n as usize].kind != Kind::Dead {
+                        self.kill(n)?;
+                    }
                 }
                 Kind::Inner if root.is_some_and(|r| r.0 == n) && cur.path.is_empty() => {
                     let sq = (edges.len() as f64).max(1.0).sqrt();
