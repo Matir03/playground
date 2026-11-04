@@ -1169,9 +1169,56 @@ fn shadow_finish(key: &Key, plans: &mut Vec<ShadowPlan>) {
     }
 }
 
+/// Expansion census at lattice drop (2026-11-04, for routing tier 2 between the NNUE and the GPU): expanded nodes
+/// by stage (fates, moves, spawns, other) x (no child created, only top-prior children created, some
+/// non-top child created).
+pub static EXP_CENSUS: [[std::sync::atomic::AtomicU64; 3]; 4] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 4];
+
 impl Drop for Lattice {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
+        for n in &self.nodes {
+            if !n.expanded || n.kids.is_empty() {
+                continue;
+            }
+            let st = match n.state.stage {
+                Stage::Fates => 0,
+                Stage::Moves => 1,
+                Stage::Spawns => 2,
+                _ => 3,
+            };
+            let (mut created, mut non_top) = (0, 0);
+            let kids = &n.kids[..];
+            let mut i = 0;
+            while i < kids.len() {
+                let mut j = i;
+                let mut best = i;
+                while j < kids.len() && kids[j].var == kids[i].var {
+                    if kids[j].logp > kids[best].logp {
+                        best = j;
+                    }
+                    j += 1;
+                }
+                for (k, kid) in kids[i..j].iter().enumerate() {
+                    if kid.node != NONE {
+                        created += 1;
+                        if i + k != best {
+                            non_top += 1;
+                        }
+                    }
+                }
+                i = j;
+            }
+            let b = if created == 0 {
+                0
+            } else if non_top == 0 {
+                1
+            } else {
+                2
+            };
+            EXP_CENSUS[st][b].fetch_add(1, Relaxed);
+        }
         LIVE[0].fetch_sub(1, Relaxed);
         LIVE[1].fetch_sub(self.nodes.len() as i64, Relaxed);
         LIVE[2].fetch_sub(

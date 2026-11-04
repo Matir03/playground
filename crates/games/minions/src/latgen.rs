@@ -4087,6 +4087,15 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         crate::steps::EXACT_OUTCOME[1][1].load(Relaxed),
         crate::steps::EXACT_OUTCOME[2][1].load(Relaxed)
     );
+    {
+        let c = &crate::lattice::EXP_CENSUS;
+        let g = |s: usize, b: usize| c[s][b].load(Relaxed);
+        eprintln!(
+            "  expansion census (dropped lattices; none / top-only / non-top child created): fates {}/{}/{} moves \
+             {}/{}/{} spawns {}/{}/{} other {}/{}/{}",
+            g(0, 0), g(0, 1), g(0, 2), g(1, 0), g(1, 1), g(1, 2), g(2, 0), g(2, 1), g(2, 2), g(3, 0), g(3, 1), g(3, 2)
+        );
+    }
     eprintln!(
         "  relaxed DP pre-check (STEPS_RELAXED_DP): {} partial queries, {} refuted, {:.1} thread-s",
         crate::steps::RELAXED_DP_STATS[0].load(Relaxed),
