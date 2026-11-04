@@ -5240,6 +5240,98 @@ mod tests {
         );
     }
 
+    /// The cheap check on partial declarations against the exact search (see the body). Ignored (needs a corpus).
+    #[test]
+    #[ignore]
+    fn relaxed_on_corpus() {
+        // The cheap necessary condition (`relaxed_feasible`: reach, Hall bound, positional search) on the corpus's
+        // PARTIAL declarations, against the exact search: does it ever reject a realizable one (unsound), and
+        // which impossible ones does it let through? RELAXED_CORPUS=q.bin, RELAXED_BUDGET (exact, default 200k).
+        let Ok(path) = std::env::var("RELAXED_CORPUS") else {
+            return;
+        };
+        let budget: u32 = std::env::var("RELAXED_BUDGET")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(200_000);
+        let bytes = std::fs::read(path).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        // [relaxed pass, relaxed reject] x [exact found, impossible, unknown]
+        let mut m = [[0u64; 3]; 2];
+        let mut unsound_necro = 0u64;
+        // impossible-but-passed, by (open enemies > 0, undecided friends > 0)
+        let mut leak = [[0u64; 2]; 2];
+        let mut imp_by = [[0u64; 2]; 2];
+        let (mut t_rel, mut t_ex) = (0f64, 0f64);
+        let mut shown = 0;
+        for r in bytes.chunks_exact(QUERY_BYTES) {
+            let q = decode_query(r);
+            let (base, spec, decided, fated) = (&q.0, &q.1, q.2, q.3);
+            if decided == side_bb(base, 0) && fated == side_bb(base, 1) {
+                continue;
+            }
+            if !seen.insert((exact_key(base, spec), decided, fated)) {
+                continue;
+            }
+            let dl: Vec<u8> = bitboard::cells(decided).collect();
+            let open = side_bb(base, 1) & !fated;
+            let t0 = std::time::Instant::now();
+            let rel = relaxed_feasible(base, spec, &dl, open);
+            let t1 = std::time::Instant::now();
+            let ex = exact_realize(base, spec, decided, fated, budget);
+            let t2 = std::time::Instant::now();
+            t_rel += (t1 - t0).as_secs_f64();
+            t_ex += (t2 - t1).as_secs_f64();
+            let col = match ex {
+                Exact::Found(..) => 0,
+                Exact::Impossible => 1,
+                _ => 2,
+            };
+            m[usize::from(!rel)][col] += 1;
+            let has_open = usize::from(open != 0);
+            let has_und = usize::from(decided != side_bb(base, 0));
+            if col == 1 {
+                imp_by[has_open][has_und] += 1;
+                if rel {
+                    leak[has_open][has_und] += 1;
+                }
+            }
+            if !rel && col == 0 {
+                if necro_declared(base, spec) {
+                    unsound_necro += 1;
+                } else if shown < 4 {
+                    shown += 1;
+                    println!(
+                        "UNSOUND: decided {decided:x} fated {fated:x}\n{}\nspec moves {:?}\ntargets {:?}",
+                        base.render(),
+                        spec.moves,
+                        spec.targets
+                    );
+                }
+            }
+        }
+        let n: u64 = m.iter().flatten().sum();
+        println!(
+            "relaxed_feasible on {n} partial declarations: pass found {} impossible {} unknown {} | reject found {} \
+             (necromancer declared {unsound_necro}) impossible {} unknown {}",
+            m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2]
+        );
+        println!(
+            "impossible ones let through, by (open enemies, undecided friends): none/none {}/{} none/some {}/{} \
+             some/none {}/{} some/some {}/{}; mean us relaxed {:.2} exact {:.2}",
+            leak[0][0],
+            imp_by[0][0],
+            leak[0][1],
+            imp_by[0][1],
+            leak[1][0],
+            imp_by[1][0],
+            leak[1][1],
+            imp_by[1][1],
+            t_rel / n.max(1) as f64 * 1e6,
+            t_ex / n.max(1) as f64 * 1e6
+        );
+    }
+
     /// Greedy completeness on complete declarations (2026-11-04, user: prove the greedy realizer marks every legal
     /// complete turn legal). On a dumped corpus (`GREEDY_CORPUS`, xcorpus45 q.bin): every complete declaration
     /// (all friends decided, all enemies fated) is checked by the fast realizers and by the exact search at a large
