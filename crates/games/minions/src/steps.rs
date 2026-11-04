@@ -1856,11 +1856,9 @@ fn attack_part_fast_inner(base: &MinionsState, spec: &TurnSpec) -> Option<Minion
     let mut sp = *spec;
     sp.spawns = [0; NUM_CELLS];
     if dp_on() {
-        if let Some(s) = dp_realize(base, &sp) {
-            return Some(s);
-        }
-        if !necro_declared(base, &sp) {
-            return None; // exact: nothing realizes it
+        match dp_decide_log(base, &sp, &mut Vec::new()) {
+            Some(r) => return r, // exact either way
+            None => {}
         }
     }
     let r = crate::turn::realize_attack_quiet(base, &sp);
@@ -3083,12 +3081,13 @@ fn exact_realize_inner(
     budget: u32,
 ) -> Exact {
     // A complete declaration without the necromancer declared: the DP realizer is exact (STEPS_DP_REALIZE).
-    if dp_on() && decided == side_bb(base, 0) && fated == side_bb(base, 1) && !necro_declared(base, spec) {
+    if dp_on() && decided == side_bb(base, 0) && fated == side_bb(base, 1) {
         let mut path = Vec::new();
-        return match dp_realize_log(base, spec, &mut path) {
-            Some(_) => Exact::Found(*spec, path),
-            None => Exact::Impossible,
-        };
+        match dp_decide_log(base, spec, &mut path) {
+            Some(Some(_)) => return Exact::Found(*spec, path),
+            Some(None) => return Exact::Impossible,
+            None => {} // the won-game search ran out: the atomic search decides
+        }
     }
     use std::collections::HashSet;
     use std::hash::{Hash, Hasher};
@@ -3803,7 +3802,18 @@ pub fn necro_declared(base: &MinionsState, spec: &TurnSpec) -> bool {
 /// (exact there, ~2 us vs ~112 us for the 1000-node search), in the exact search and the fast realizers.
 pub fn dp_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("STEPS_DP_REALIZE").is_ok_and(|v| v == "1"))
+    DP_TL.with(|c| c.get())
+        .unwrap_or_else(|| *V.get_or_init(|| std::env::var("STEPS_DP_REALIZE").is_ok_and(|v| v == "1")))
+}
+
+thread_local! {
+    static DP_TL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// This thread's override of [`dp_on`] (a player's `t1x=dp=`), set with the hand-off switch at each entry into a
+/// player's search.
+pub fn set_dp_tl(v: Option<bool>) {
+    DP_TL.with(|c| c.set(v));
 }
 
 /// [`dp_realize`], appending the actions it plays (moves, attacks, the closing `EndPhase` unless the game was won)
@@ -4032,8 +4042,271 @@ pub fn dp_realize_log(base: &MinionsState, spec: &TurnSpec, log: &mut Vec<Minion
     r
 }
 
+/// The won-game half of a declaration that removes the enemy necromancer (2026-11-04): reaching the necromancer's
+/// removal completes the declaration, so declared moves become optional and a unit still waiting to move may
+/// attack from where it stands (then it never moves). Search over (dead targets, used units, moved units) with
+/// moves as choices and kills as minimal groups (the group argument holds here too: `Groups.lean`), failures
+/// memoized; gives up (None, `Some(false)` never claimed) past `max_nodes`. Returns `Some(Some(state))` on a win,
+/// `Some(None)` when no win exists, `None` when out of nodes.
+pub fn dp_win_log(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    max_nodes: u32,
+    log: &mut Vec<MinionsMove>,
+) -> Option<Option<MinionsState>> {
+    let mut fo = [0u8; 32];
+    let mut fd = [0u8; 32];
+    let mut nf = 0;
+    for c in bitboard::cells(side_bb(base, 0)) {
+        let k = spec.moves[c as usize];
+        let d = if k == NO_MOVE || k == 0 {
+            c
+        } else {
+            MOVE_DEST[c as usize][k as usize]
+        };
+        if d == NO_CELL || nf == 31 {
+            return None;
+        }
+        fo[nf] = c;
+        fd[nf] = d;
+        nf += 1;
+    }
+    let mut tg = [0u8; 32];
+    let mut nt = 0;
+    for e in bitboard::cells(side_bb(base, 1)) {
+        if spec.targets[e as usize] != TARGET_STAY {
+            if nt == 31 {
+                return None;
+            }
+            tg[nt] = e;
+            nt += 1;
+        }
+    }
+    struct W<'a> {
+        spec: &'a TurnSpec,
+        fo: [u8; 32],
+        fd: [u8; 32],
+        nf: usize,
+        tg: [u8; 32],
+        nt: usize,
+        failed: std::collections::HashSet<(u32, u32, u32), KeyBuildPair>,
+        nodes: u32,
+        max: u32,
+        out: bool,
+    }
+    // where unit i stands: its destination once moved, else its origin
+    fn at(w: &W, moved: u32, i: usize) -> u8 {
+        if moved & (1 << i) != 0 {
+            w.fd[i]
+        } else {
+            w.fo[i]
+        }
+    }
+    fn go(
+        w: &mut W,
+        s: &MinionsState,
+        dead: u32,
+        used: u32,
+        moved: u32,
+        log: &mut Vec<MinionsMove>,
+    ) -> Option<MinionsState> {
+        if s.winner != 0 {
+            return Some(s.clone());
+        }
+        if w.out || w.failed.contains(&(dead, used, moved)) {
+            return None;
+        }
+        w.nodes += 1;
+        if w.nodes > w.max {
+            w.out = true;
+            return None;
+        }
+        // moves (a choice: moving can take a unit out of range)
+        let enemy = side_bb(s, 1);
+        for i in 0..w.nf {
+            let (o, d) = (w.fo[i], w.fd[i]);
+            if o == d || moved & (1 << i) != 0 || used & (1 << i) != 0 {
+                continue;
+            }
+            let Some((sd, u)) = s.piece_at(o) else {
+                continue;
+            };
+            if sd != 0 || !s.can_move_piece(o) || s.piece_at(d).is_some() {
+                continue;
+            }
+            let st = u.stats();
+            let pass = if st.flying { FULL } else { FULL & !enemy };
+            if !has(bitboard::reachable(bit(o), st.speed, pass), d) {
+                continue;
+            }
+            let mv = MinionsMove::Move { from: o, to: d };
+            let s2 = Minions::apply(s, &mv);
+            log.push(mv);
+            if let Some(r) = go(w, &s2, dead, used, moved | (1 << i), log) {
+                return Some(r);
+            }
+            log.pop();
+        }
+        // declared cycles among the units still waiting (one simultaneous action in the engine)
+        {
+            let mut want = [NO_CELL; NUM_CELLS];
+            for i in 0..w.nf {
+                if w.fo[i] != w.fd[i] && moved & (1 << i) == 0 && used & (1 << i) == 0 {
+                    want[w.fo[i] as usize] = w.fd[i];
+                }
+            }
+            for mv in crate::turn::declared_cycles(s, &want, 0) {
+                let mut m2 = moved;
+                for (o, _) in mv.relocations() {
+                    if let Some(i) = (0..w.nf).find(|&i| w.fo[i] == o) {
+                        m2 |= 1 << i;
+                    }
+                }
+                let s2 = Minions::apply(s, &mv);
+                log.push(mv);
+                if let Some(r) = go(w, &s2, dead, used, m2, log) {
+                    return Some(r);
+                }
+                log.pop();
+            }
+        }
+        // kills by minimal groups, attackers from where they stand
+        for ti in 0..w.nt {
+            if dead & (1 << ti) != 0 {
+                continue;
+            }
+            let t = w.tg[ti];
+            let Some((tsd, tu)) = s.piece_at(t) else {
+                continue;
+            };
+            if tsd == 0 {
+                continue;
+            }
+            let unsummon = w.spec.targets[t as usize] == TARGET_UNSUMMON;
+            let need = if unsummon {
+                1
+            } else {
+                u32::from(tu.stats().defense.saturating_sub(s.damage_on(t)))
+            };
+            let mut av = [(0usize, 0u8, 0u32); 32];
+            let mut na = 0;
+            let mut total = 0;
+            for i in 0..w.nf {
+                if used & (1 << i) != 0 {
+                    continue;
+                }
+                let a = at(w, moved, i);
+                let Some((sd, u)) = s.piece_at(a) else {
+                    continue;
+                };
+                if sd != 0 || !s.can_attack_piece(a, u) || crate::map::dist(a, t) > u.stats().range as u32 {
+                    continue;
+                }
+                let d = if unsummon {
+                    u32::from(matches!(u.stats().attack, Attack::Unsummon))
+                } else {
+                    kill_damage_against(u, tu) as u32
+                };
+                if d > 0 {
+                    av[na] = (i, a, d);
+                    na += 1;
+                    total += d;
+                }
+            }
+            if total < need {
+                continue;
+            }
+            let av = &mut av[..na];
+            av.sort_by_key(|&(_, _, d)| std::cmp::Reverse(d));
+            let mut suffix = [0u32; 33];
+            for j in (0..na).rev() {
+                suffix[j] = suffix[j + 1] + av[j].2;
+            }
+            let mut stack: Vec<(usize, u32, u32, u32)> = vec![(0, 0, 0, u32::MAX)];
+            while let Some((j, got, g, mind)) = stack.pop() {
+                if got >= need {
+                    if got - mind >= need {
+                        continue;
+                    }
+                    let mut s2 = s.clone();
+                    let gmark = log.len();
+                    for (i, a, _) in av.iter() {
+                        if g & (1 << i) != 0 {
+                            let mv = MinionsMove::Attack { from: *a, to: t };
+                            s2 = Minions::apply(&s2, &mv);
+                            log.push(mv);
+                            if s2.winner != 0 {
+                                return Some(s2);
+                            }
+                        }
+                    }
+                    if s2.piece_at(t).is_some_and(|(sd, _)| sd != 0) {
+                        log.truncate(gmark);
+                        continue;
+                    }
+                    if let Some(r) = go(w, &s2, dead | (1 << ti), used | g, moved, log) {
+                        return Some(r);
+                    }
+                    log.truncate(gmark);
+                    continue;
+                }
+                if j == na || got + suffix[j] < need {
+                    continue;
+                }
+                stack.push((j + 1, got, g, mind));
+                let (i, _, d) = av[j];
+                stack.push((j + 1, got + d, g | (1 << i), mind.min(d)));
+            }
+        }
+        if !w.out {
+            w.failed.insert((dead, used, moved));
+        }
+        None
+    }
+    let mut w = W {
+        spec,
+        fo,
+        fd,
+        nf,
+        tg,
+        nt,
+        failed: std::collections::HashSet::default(),
+        nodes: 0,
+        max: max_nodes,
+        out: false,
+    };
+    let mark = log.len();
+    let r = go(&mut w, base, 0, 0, 0, log);
+    DP_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    DP_STATS[3].fetch_add(u64::from(w.nodes), std::sync::atomic::Ordering::Relaxed);
+    if r.is_none() {
+        log.truncate(mark);
+        if w.out {
+            DP_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+    }
+    Some(r)
+}
+
+/// A complete declaration decided by the DP realizers: the realization (actions in `log`), or `Some(None)` when
+/// none exists; `None` only when the won-game search ran out of nodes.
+pub fn dp_decide_log(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    log: &mut Vec<MinionsMove>,
+) -> Option<Option<MinionsState>> {
+    if let Some(s) = dp_realize_log(base, spec, log) {
+        return Some(Some(s));
+    }
+    if !necro_declared(base, spec) {
+        return Some(None);
+    }
+    dp_win_log(base, spec, 4096, log)
+}
+
 /// [`dp_realize`] calls and search nodes.
-pub static DP_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub static DP_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 type KeyBuildPair = std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>;
 
@@ -4880,6 +5153,8 @@ mod tests {
         // ns: fast realizers, exact at budget 1000, dp; declarations without the necromancer declared, dp misses there
         let mut ns = [0u64; 3];
         let mut no_necro = [0u64; 2];
+        // dp_decide: found & exact found, found & exact not, MISSES (exact found), both none, out of nodes
+        let mut decide_agree = [0u64; 5];
         for r in bytes.chunks_exact(QUERY_BYTES) {
             let q = decode_query(r);
             let (base, spec, decided, fated) = (&q.0, &q.1, q.2, q.3);
@@ -4912,6 +5187,43 @@ mod tests {
             ns[1] += (t2 - t1).as_nanos() as u64;
             ns[2] += (t3 - t2).as_nanos() as u64;
             let ex = if matches!(ex, Exact::Unknown) { exact_realize(base, spec, decided, fated, budget) } else { ex };
+            {
+                let mut wl = Vec::new();
+                match (dp_decide_log(base, spec, &mut wl), &ex) {
+                    (Some(Some(end)), _) => {
+                        decide_agree[usize::from(!matches!(ex, Exact::Found(..)))] += 1;
+                        let mut st = base.clone();
+                        for mv in &wl {
+                            assert!(Minions::is_legal(&st, mv), "dp_decide action {mv:?} illegal\n{}", st.render());
+                            st = Minions::apply(&st, mv);
+                        }
+                        assert_eq!(st, end, "dp_decide log does not replay");
+                    }
+                    (Some(None), Exact::Found(_, p)) => {
+                        decide_agree[2] += 1;
+                        if decide_agree[2] <= 4 {
+                            let mut decl = String::new();
+                            for c in bitboard::cells(decided) {
+                                let k = spec.moves[c as usize];
+                                let d = if k == NO_MOVE || k == 0 { c } else { MOVE_DEST[c as usize][k as usize] };
+                                if d != c {
+                                    decl += &format!(" {c}->{d}");
+                                }
+                            }
+                            decl += " |";
+                            for e in bitboard::cells(fated) {
+                                let t = spec.targets[e as usize];
+                                if t != TARGET_STAY {
+                                    decl += &format!(" {e}:{}", if t == TARGET_KILL { "kill" } else { "unsummon" });
+                                }
+                            }
+                            println!("DECIDE MISS:{decl}\n{}\nexact: {p:?}\n", base.render());
+                        }
+                    }
+                    (Some(None), _) => decide_agree[3] += 1,
+                    (None, _) => decide_agree[4] += 1,
+                }
+            }
             let necro_declared = bitboard::cells(fated).any(|e| {
                 spec.targets[e as usize] != TARGET_STAY && base.piece_at(e).is_some_and(|(_, u)| u.stats().necromancer)
             });
@@ -5001,6 +5313,18 @@ mod tests {
             ns[0] as f64 / n.max(1) as f64 / 1e3,
             ns[1] as f64 / n.max(1) as f64 / 1e3,
             ns[2] as f64 / n.max(1) as f64 / 1e3
+        );
+        println!(
+            "dp_decide vs exact: both found {}, found but exact not {}, MISSES {}, both none {}, won-game search out of \
+             nodes {}; win searches {} with {:.1} nodes each",
+            decide_agree[0],
+            decide_agree[1],
+            decide_agree[2],
+            decide_agree[3],
+            decide_agree[4],
+            DP_STATS[2].load(std::sync::atomic::Ordering::Relaxed),
+            DP_STATS[3].load(std::sync::atomic::Ordering::Relaxed) as f64
+                / DP_STATS[2].load(std::sync::atomic::Ordering::Relaxed).max(1) as f64
         );
     }
 

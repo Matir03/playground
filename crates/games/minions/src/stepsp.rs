@@ -1643,6 +1643,7 @@ pub fn lattice_turn_logged(
     let start = StepState::begin(real, salt);
     // This player's hand-off setting for everything below on this thread (2026-11-04: it leaked from the other player).
     crate::steps::set_no_handoff_tl(lp.params.no_handoff);
+    crate::steps::set_dp_tl(lp.params.dp);
     // The mover kills the enemy necromancer: that ends the game.
     if !start.is_terminal() {
         if let Ok(end) = crate::lattice::necro_kill(&start) {
