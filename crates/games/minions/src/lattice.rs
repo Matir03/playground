@@ -986,6 +986,45 @@ fn for_root(root: &StepState, s: &StepState, v: f32) -> f32 {
 /// necromancer, else the state with the necromancer spared (its fate is
 /// never a choice). `start` must be a fresh [`StepState::begin`].
 pub fn necro_kill(start: &StepState) -> std::result::Result<StepState, StepState> {
+    // 2026-11-04 (prof31: necro_kill 7.8% of tier-2 CPU): every new turn runs it twice -- as a sink in its parent's
+    // lattice (`sink_value`) and again as the next lattice's start -- so remember recent results per position.
+    type Memo = HashMap<(u128, bool), std::result::Result<StepState, StepState>>;
+    thread_local! {
+        static NK_MEMO: std::cell::RefCell<Memo> = std::cell::RefCell::new(HashMap::new());
+    }
+    let on = necro_memo_on();
+    let k = (start.base.key(), start.flipped);
+    if on && start.stage == Stage::Fates && start.idx == 0 {
+        if let Some(r) = NK_MEMO.with(|m| m.borrow().get(&k).cloned()) {
+            NK_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return r;
+        }
+    }
+    let r = necro_kill_inner(start);
+    if on && start.stage == Stage::Fates && start.idx == 0 {
+        NK_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        NK_MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.len() >= 8192 {
+                m.clear();
+            }
+            m.insert(k, r.clone());
+        });
+    }
+    r
+}
+
+/// `LATTICE_NK_MEMO` (default on): [`necro_kill`]'s per-thread memo.
+pub fn necro_memo_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LATTICE_NK_MEMO").map_or(true, |v| v != "0"))
+}
+
+/// [`necro_kill`] memo: hits, misses.
+pub static NK_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn necro_kill_inner(start: &StepState) -> std::result::Result<StepState, StepState> {
     let s = start;
     if s.stage != Stage::Fates
         || s.idx != 0

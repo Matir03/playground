@@ -4052,6 +4052,11 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
             .collect::<Vec<_>>()
     );
     eprintln!(
+        "  necro_kill memo: {} hits, {} misses",
+        crate::lattice::NK_STATS[0].load(Relaxed),
+        crate::lattice::NK_STATS[1].load(Relaxed)
+    );
+    eprintln!(
         "  sinks taken on arrival (in-flight repeats + transpositions): {}",
         crate::lattice::TAKE_ON_ARRIVAL.load(Relaxed)
     );
