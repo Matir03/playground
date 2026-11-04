@@ -128,7 +128,13 @@ fn decided_planes(
     for f in bitboard::cells(movers) {
         push(LV_DECIDED, f);
         let k = d.spec.moves[f as usize];
-        let dest = MOVE_DEST[f as usize][k as usize];
+        // a decided mover that stays (NO_MOVE) ends on its own cell (2026-11-04: indexed MOVE_DEST with 255 and
+        // panicked two workers in a 32-in-flight run)
+        let dest = if k == crate::turn::NO_MOVE {
+            f
+        } else {
+            MOVE_DEST[f as usize][k as usize]
+        };
         if let (Some((_, u)), true) = (base.piece_at(f), (dest as usize) < NUM_CELLS) {
             push(LV_FINAL + u as usize, dest);
         }

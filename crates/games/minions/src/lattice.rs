@@ -1072,6 +1072,30 @@ pub fn flip_counting() -> bool {
             >= skip
 }
 
+/// Seconds each arm has been counted so far (after the skip), for per-second rates: arms need not get equal time
+/// (2026-11-04: 600 s with 60 s arms after a 60 s skip gave arm 1 five periods to arm 0's four).
+pub fn flip_arm_secs() -> [f64; 2] {
+    let f = flip_secs();
+    let mut out = [0.0; 2];
+    let Some(t0) = FLIP_T0.get() else { return out };
+    if f <= 0.0 {
+        return out;
+    }
+    let skip: f64 = std::env::var("LATTICE_FLIP_SKIP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60.0);
+    let now = t0.elapsed().as_secs_f64();
+    let mut t = skip;
+    while t < now {
+        let arm = ((t / f) as u64 % 2) as usize;
+        let end = (((t / f).floor() + 1.0) * f).min(now);
+        out[arm] += end - t;
+        t = end;
+    }
+    out
+}
+
 /// New tier-1 turns (fresh-sink descents) per flip arm.
 pub static FLIP_TURNS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
