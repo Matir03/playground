@@ -2296,6 +2296,7 @@ pub fn exact_budget() -> u32 {
 }
 
 /// Outcome of [`exact_realize`].
+#[derive(Clone)]
 pub enum Exact {
     /// A completed declaration and the attack-phase actions that realize it
     /// (ending with the `EndPhase` into the spawn phase unless the game was
@@ -2946,7 +2947,70 @@ pub fn decode_query(r: &[u8]) -> Query {
 /// from `Minions::legal_moves`, so this is complete up to the budget: unlike
 /// the fast realizers and the witness constructor it never misses an
 /// ordering, an attacker choice or a blocker that has to move.
+/// Exact-query memo (2026-11-04, exact39: 23% of exact queries repeat exactly; exact search is ~25% of tier-2 CPU and
+/// impossible / out-of-budget answers were never cached): every outcome, keyed by the position, the decided units'
+/// moves, the fated enemies' targets and the budget. `STEPS_EXACT_MEMO=1`, or arm 1 of `LATTICE_FLIP_WHAT=xmemo`.
+fn exact_memo_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *V.get_or_init(|| std::env::var("STEPS_EXACT_MEMO").is_ok_and(|v| v == "1"));
+    if crate::lattice::flip_applies("xmemo") {
+        return crate::lattice::flip_arm() == 1;
+    }
+    on
+}
+
+const XMEMO_SHARDS: usize = 64;
+type XMemoShard = std::sync::Mutex<Option<std::collections::HashMap<u64, Exact, KeyBuild>>>;
+static XMEMO: [XMemoShard; XMEMO_SHARDS] = [const { std::sync::Mutex::new(None) }; XMEMO_SHARDS];
+/// Exact memo: hits, misses.
+pub static XMEMO_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+fn exact_query_key(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, budget: u32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    base.key().hash(&mut h);
+    decided.hash(&mut h);
+    fated.hash(&mut h);
+    budget.hash(&mut h);
+    for o in bitboard::cells(decided) {
+        spec.moves[o as usize].hash(&mut h);
+    }
+    for e in bitboard::cells(fated) {
+        spec.targets[e as usize].hash(&mut h);
+    }
+    h.finish()
+}
+
 pub fn exact_realize(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    decided: Bb,
+    fated: Bb,
+    budget: u32,
+) -> Exact {
+    if !exact_memo_on() {
+        return exact_realize_inner(base, spec, decided, fated, budget);
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    let k = exact_query_key(base, spec, decided, fated, budget);
+    let shard = &XMEMO[(k >> 58) as usize % XMEMO_SHARDS];
+    if let Some(e) = shard.lock().unwrap().as_ref().and_then(|m| m.get(&k).cloned()) {
+        XMEMO_STATS[0].fetch_add(1, Relaxed);
+        return e;
+    }
+    XMEMO_STATS[1].fetch_add(1, Relaxed);
+    let e = exact_realize_inner(base, spec, decided, fated, budget);
+    let mut g = shard.lock().unwrap();
+    let m = g.get_or_insert_with(Default::default);
+    if m.len() >= 1_000_000 / XMEMO_SHARDS {
+        m.clear();
+    }
+    m.insert(k, e.clone());
+    e
+}
+
+fn exact_realize_inner(
     base: &MinionsState,
     spec: &TurnSpec,
     decided: Bb,

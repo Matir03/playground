@@ -4082,6 +4082,11 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
             / (crate::lattice::FLIP_TURNS[0].load(Relaxed).max(1) as f64 / crate::lattice::flip_arm_secs()[0].max(1e-9))
     );
     eprintln!(
+        "  exact memo: {} hits, {} misses",
+        crate::steps::XMEMO_STATS[0].load(Relaxed),
+        crate::steps::XMEMO_STATS[1].load(Relaxed)
+    );
+    eprintln!(
         "  exact search: queries found {} impossible {} unknown {} ({:.1} thread-s); plan-space found {} impossible {} handed on {}; time by outcome found {:.1}s impossible {:.1}s unknown {:.1}s; repeated queries {} (STEPS_EXACT_DUP); sites fates {} ({:.1}s) moves {} ({:.1}s) complete {} ({:.1}s)",
         crate::steps::EXACT_STATS[0].load(Relaxed),
         crate::steps::EXACT_STATS[1].load(Relaxed),
