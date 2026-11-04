@@ -857,6 +857,10 @@ pub static SCAN_VISITED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 pub static TAKE_ON_ARRIVAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `STEPS_DEFER` dead-end resolution: prefix checks run, prefixes killed; sinks reached (paths marked valid).
+/// Expansions by the lattice's age: turns already taken from it (0, 1-3, 4-15, 16-63, 64+).
+pub static EXP_BY_AGE: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 pub static DEFER_STATS: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
@@ -1633,6 +1637,22 @@ impl Lattice {
         node.expanded = true;
         self.stats.expansions += 1;
         self.stats.kids += node.kids.len() as u64;
+        {
+            // lattice age at this expansion: turns already returned (taken) from it
+            let t = self.stats.taken;
+            let b = if t == 0 {
+                0
+            } else if t < 4 {
+                1
+            } else if t < 16 {
+                2
+            } else if t < 64 {
+                3
+            } else {
+                4
+            };
+            EXP_BY_AGE[b].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.log(n, Tag::Expand, 0, 0);
         self.visit(n, out.value);
     }

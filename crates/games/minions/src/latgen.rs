@@ -4005,6 +4005,13 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         crate::steps::KR_MEMO[1].load(Relaxed)
     );
     eprintln!(
+        "  expansions by lattice age (turns already taken: 0 / 1-3 / 4-15 / 16-63 / 64+): {:?}",
+        crate::lattice::EXP_BY_AGE
+            .iter()
+            .map(|a| a.load(Relaxed))
+            .collect::<Vec<_>>()
+    );
+    eprintln!(
         "  sinks taken on arrival (in-flight repeats + transpositions): {}",
         crate::lattice::TAKE_ON_ARRIVAL.load(Relaxed)
     );
