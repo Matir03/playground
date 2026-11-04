@@ -1935,6 +1935,12 @@ pub fn turn_actions(real: &MinionsState, done: &TurnSpec) -> anyhow::Result<Vec<
 
 /// Exact-search nanoseconds and nodes by outcome (found, impossible,
 /// out of budget); `[3][0]` counts repeated queries when [`EXACT_DUP`] is on.
+/// Atomic exact-search (dfs) queries by budget class (<=100 = plan's shallow verifies, <=1000 = the step budget,
+/// <=10k = plan's deep verifies, more = tools) x outcome (found, impossible, out of budget): queries, budget nodes,
+/// nanoseconds (2026-11-04: lazy witness resolution -> plan search -> verify dfs is ~14% of self-play CPU).
+pub static EXACT_BY_BUDGET: [[[std::sync::atomic::AtomicU64; 3]; 3]; 4] =
+    [const { [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 3] }; 4];
+
 pub static EXACT_OUTCOME: [[std::sync::atomic::AtomicU64; 2]; 4] = [
     [
         std::sync::atomic::AtomicU64::new(0),
@@ -3650,6 +3656,17 @@ fn exact_realize_inner(
     );
     EXACT_OUTCOME[o][0].fetch_add(ns, Relaxed);
     EXACT_OUTCOME[o][1].fetch_add(u64::from(budget - c.budget), Relaxed);
+    {
+        let bk = match budget {
+            0..=100 => 0,
+            101..=1_000 => 1,
+            1_001..=10_000 => 2,
+            _ => 3,
+        };
+        EXACT_BY_BUDGET[bk][o][0].fetch_add(1, Relaxed);
+        EXACT_BY_BUDGET[bk][o][1].fetch_add(u64::from(budget - c.budget), Relaxed);
+        EXACT_BY_BUDGET[bk][o][2].fetch_add(ns, Relaxed);
+    }
     EXACT_OUTCOME[3][1].fetch_add(c.hits, Relaxed);
     if ok {
         let mut path = c.path;

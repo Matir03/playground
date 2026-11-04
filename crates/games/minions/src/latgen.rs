@@ -4088,6 +4088,29 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         crate::steps::EXACT_OUTCOME[2][1].load(Relaxed)
     );
     eprintln!(
+        "  exact dfs by budget (queries/knodes/s for found|impossible|unknown): {}",
+        ["<=100", "<=1k", "<=10k", ">10k"]
+            .iter()
+            .enumerate()
+            .map(|(b, l)| {
+                let e = &crate::steps::EXACT_BY_BUDGET[b];
+                format!(
+                    "{l}: {}/{}/{:.1} | {}/{}/{:.1} | {}/{}/{:.1}",
+                    e[0][0].load(Relaxed),
+                    e[0][1].load(Relaxed) / 1000,
+                    e[0][2].load(Relaxed) as f64 * 1e-9,
+                    e[1][0].load(Relaxed),
+                    e[1][1].load(Relaxed) / 1000,
+                    e[1][2].load(Relaxed) as f64 * 1e-9,
+                    e[2][0].load(Relaxed),
+                    e[2][1].load(Relaxed) / 1000,
+                    e[2][2].load(Relaxed) as f64 * 1e-9
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+    eprintln!(
         "  exact memo: {} hits, {} misses",
         crate::steps::XMEMO_STATS[0].load(Relaxed),
         crate::steps::XMEMO_STATS[1].load(Relaxed)
