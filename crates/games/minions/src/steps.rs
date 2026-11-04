@@ -2024,7 +2024,18 @@ fn filtered_gen() -> bool {
 /// (0.09% of the plan's 1.33M) for ~86 thread-s, ~3% of worker time; impossible and unknown are both dead ends).
 fn no_handoff() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("STEPS_PLAN_NO_HANDOFF").is_ok_and(|v| v == "1"))
+    NO_HANDOFF_TL.with(|c| c.get()).unwrap_or_else(|| {
+        *V.get_or_init(|| std::env::var("STEPS_PLAN_NO_HANDOFF").is_ok_and(|v| v == "1"))
+    })
+}
+
+thread_local! {
+    static NO_HANDOFF_TL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// This thread's override of [`no_handoff`] (a player's `t1x=nh=`), set at each entry into its tier-1 search.
+pub fn set_no_handoff_tl(v: Option<bool>) {
+    NO_HANDOFF_TL.with(|c| c.set(v));
 }
 
 /// Queries the plan-space search handed on, by the atomic search's outcome (found, impossible, unknown): count,

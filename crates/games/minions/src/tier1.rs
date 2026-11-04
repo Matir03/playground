@@ -65,6 +65,8 @@ pub struct T1Params {
     /// Take every turn returned to tier 1 out of its lattice
     /// ([`Lattice::take`]).
     pub t2_take: bool,
+    /// Per-player override of `STEPS_PLAN_NO_HANDOFF` for this search's tier-2 work (`t1x=nh=0|1`; None = the env).
+    pub no_handoff: Option<bool>,
     /// Plain descents record quick's shadow choices ([`Lattice::shadow_quick`]).
     pub shadow_quick: bool,
     /// Thompson-sampling selection and widening instead of PUCT and
@@ -315,6 +317,7 @@ impl Default for T1Params {
             t2_inhibit: false,
             // default on (user 2026-11-03: repeats must be structurally impossible; t1x take=0 disables)
             t2_take: true,
+            no_handoff: None,
             shadow_quick: false,
             ts: false,
             ts_beta: 0.5,
@@ -890,6 +893,7 @@ impl Tier1 {
     }
 
     pub fn feed_node_value(&mut self, t: u32, out: &ValueOut) {
+        crate::steps::set_no_handoff_tl(self.params.no_handoff);
         if t != 0 {
             // An option's own value, for its first proper visit.
             let nd = &mut self.nodes[t as usize];
@@ -944,10 +948,12 @@ impl Tier1 {
     }
 
     pub fn feed_expand(&mut self, t: u32, n: u32, out: &crate::lattice::ExpandOut) {
+        crate::steps::set_no_handoff_tl(self.params.no_handoff);
         self.lattice_mut(t).feed_expand(n, out);
     }
 
     pub fn feed_sink_value(&mut self, t: u32, n: u32, out: &ValueOut) {
+        crate::steps::set_no_handoff_tl(self.params.no_handoff);
         self.lattice_mut(t).feed_value(n, out);
     }
 
@@ -1389,6 +1395,7 @@ impl Tier1 {
     /// request, or is done. Visits may run concurrently (virtual loss keeps
     /// them apart).
     pub fn advance(&mut self, vis: &mut Visit) -> Result<Need1> {
+        crate::steps::set_no_handoff_tl(self.params.no_handoff);
         if self.nodes[0].lattice.is_none() {
             let mut l = Lattice::new(self.nodes[0].state.clone())?;
             l.random_order = self.params.random_order;
