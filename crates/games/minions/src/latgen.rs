@@ -1313,7 +1313,9 @@ impl Worker<'_> {
                         }
                         continue;
                     }
-                    while *started < budget && vis.len() < inflight_now(self.cfg.inflight1).max(1) {
+                    // the per-search in-flight ramp (t1x ifr/ifm; lattice-gen: LATTICE_IFR / LATTICE_IFM) in self-play
+                    let cap = t1.inflight_cap(inflight_now(self.cfg.inflight1));
+                    while *started < budget && vis.len() < cap.max(1) {
                         vis.push(t1.visit());
                         *started += 1;
                     }

@@ -84,6 +84,10 @@ pub struct T1Params {
     /// search's in-flight (0 = off).
     pub if_ratio: f32,
     pub if_min: u32,
+    /// `t1x wxr=R` (+ `wxm=M`, default 4): visits choosing among a node's children are capped at max(M, its completed
+    /// visits / R); further visits widen it (beyond progressive widening) or wait (0 = off).
+    pub wx_ratio: f32,
+    pub wx_min: u32,
     /// Plain descents record quick's shadow choices ([`Lattice::shadow_quick`]).
     pub shadow_quick: bool,
     /// Thompson-sampling selection and widening instead of PUCT and
@@ -343,6 +347,8 @@ impl Default for T1Params {
             vl_q: 0.0,
             if_ratio: 0.0,
             if_min: 16,
+            wx_ratio: 0.0,
+            wx_min: 4,
             shadow_quick: false,
             ts: false,
             ts_beta: 0.5,
@@ -1372,6 +1378,31 @@ impl Tier1 {
         nd.widening > 0 && !nd.widen_done && (nd.children.len() as f64) < k
     }
 
+    /// The visits to keep in flight now, out of `inflight` ([`T1Params::if_ratio`]): at most visits_done / R (at
+    /// least `if_min`), so a search gets enough feedback rounds (equal-visit matches lost at visits / in-flight
+    /// 12.5, were even at 25 and 50).
+    pub fn inflight_cap(&self, inflight: usize) -> usize {
+        if self.params.if_ratio > 0.0 {
+            let c = (f64::from(self.visits_done) / f64::from(self.params.if_ratio)) as usize;
+            c.max(self.params.if_min as usize).min(inflight)
+        } else {
+            inflight
+        }
+    }
+
+    /// `t1x wxr=R, wxm=M`: the visits in flight through t's children are at their cap, max(M, t's completed visits / R).
+    fn sel_full(&self, t: u32) -> bool {
+        let nd = &self.nodes[t as usize];
+        let sel: u32 = nd
+            .children
+            .iter()
+            .map(|&c| self.nodes[c as usize].inflight)
+            .sum();
+        let done = nd.n.saturating_sub(nd.inflight);
+        let cap = (f64::from(done) / f64::from(self.params.wx_ratio)) as u32;
+        sel >= cap.max(self.params.wx_min)
+    }
+
     /// Visits in flight weigh on their path: each node below the root
     /// counts a pending visit worth a win to its own mover (a loss to the
     /// parent choosing it).
@@ -1799,6 +1830,11 @@ impl Tier1 {
                             && vis.aborted_at != t
                             && self.short_of_turns(t)
                             && self.nodes[t as usize].widening < self.params.widen_cap)
+                        // `t1x wxr=R` (2026-11-05): selections in flight below t are capped; the rest widen
+                        || (self.params.wx_ratio > 0.0
+                            && vis.aborted_at != t
+                            && !self.nodes[t as usize].widen_done
+                            && self.sel_full(t))
                 }
             };
             if widen && vis.aborted_at != t {
@@ -1845,6 +1881,13 @@ impl Tier1 {
             if ts_pick.is_none() && vis.aborted_at != t && self.short_of_turns(t) {
                 // A serial search would have the turn that widening is
                 // finding: wait for it rather than choose among fewer.
+                return Ok(Need1::Wait);
+            }
+            if ts_pick.is_none()
+                && vis.aborted_at != t
+                && self.params.wx_ratio > 0.0
+                && self.sel_full(t)
+            {
                 return Ok(Need1::Wait);
             }
             let sel = match ts_pick {
@@ -1985,13 +2028,7 @@ impl Tier1 {
             loop {
                 // `t1x ifr=R` (2026-11-05): at most visits_done / R in flight (at least `if_min`), so a search gets
                 // enough feedback rounds: equal-visit matches lost at visits / in-flight 12.5, were even at 25 and 50
-                let cap = if self.params.if_ratio > 0.0 {
-                    let c =
-                        (f64::from(self.visits_done) / f64::from(self.params.if_ratio)) as usize;
-                    c.max(self.params.if_min as usize).min(inflight)
-                } else {
-                    inflight
-                };
+                let cap = self.inflight_cap(inflight);
                 while vis.len() < cap.max(1) && open(started) {
                     vis.push(self.visit());
                     started += 1;
