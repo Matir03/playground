@@ -78,6 +78,8 @@ pub struct T1Params {
     /// Speculative widening (`t1x=wc=N`): a node short of turns starts up to N widenings in flight instead of
     /// making visits wait (0 = off: visits wait on the widening in flight).
     pub widen_cap: u32,
+    /// `t1x vlq=w`: in-flight visits weigh on a power-mean child's Q in selection (w losses each; 0 = off).
+    pub vl_q: f32,
     /// Plain descents record quick's shadow choices ([`Lattice::shadow_quick`]).
     pub shadow_quick: bool,
     /// Thompson-sampling selection and widening instead of PUCT and
@@ -334,6 +336,7 @@ impl Default for T1Params {
             nnue_walk: None,
             t1_nnue: None,
             widen_cap: 0,
+            vl_q: 0.0,
             shadow_quick: false,
             ts: false,
             ts_beta: 0.5,
@@ -432,6 +435,8 @@ pub struct T1Node {
     /// one below it: the visits that went through it without counting in
     /// `n` (a choice backs up a value found by an earlier visit).
     pending: u32,
+    /// Visits in flight through it (its virtual losses), for [`T1Params::vl_q`].
+    inflight: u32,
     chose: u32,
     /// [`T1Params::option_value1`]: its own tier-1 value, requested
     /// (`value_pending`) or in.
@@ -653,6 +658,7 @@ impl Tier1 {
                 trunk: None,
                 option: false,
                 pending: 0,
+                inflight: 0,
                 chose: 0,
                 value_pending: false,
                 fresh_v: None,
@@ -1089,7 +1095,16 @@ impl Tier1 {
                 continue;
             }
             let cn = &self.nodes[ch as usize];
-            let u = (1.0 - cn.q()) + c * pri[i] * sq / (1.0 + f64::from(cn.n));
+            let q = if self.params.vl_q > 0.0 && cn.inflight > 0 && cn.pm.is_some() {
+                // `t1x vlq=w` (2026-11-04): under a power-mean backup the virtual loss only reaches `n`, so parallel
+                // visits pile onto one child; count each in-flight visit as w losses (for the parent) in Q too
+                let k = f64::from(self.params.vl_q) * f64::from(cn.inflight);
+                let done = f64::from(cn.n.saturating_sub(cn.inflight));
+                (cn.q() * done + k) / (done + k)
+            } else {
+                cn.q()
+            };
+            let u = (1.0 - q) + c * pri[i] * sq / (1.0 + f64::from(cn.n));
             if u > best_u {
                 best_u = u;
                 best = Some(ch);
@@ -1358,8 +1373,10 @@ impl Tier1 {
         let nd = &mut self.nodes[t as usize];
         if sign > 0.0 {
             nd.n += 1;
+            nd.inflight += 1;
         } else {
             nd.n -= 1;
+            nd.inflight -= 1;
         }
         nd.w += sign;
     }
@@ -1434,6 +1451,7 @@ impl Tier1 {
             trunk: sn.trunk.clone(),
             option: false,
             pending: 0,
+            inflight: 0,
             chose: 0,
             value_pending: false,
             fresh_v: None,
