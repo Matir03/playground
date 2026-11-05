@@ -13,7 +13,7 @@ for c in D P P D; do
     --n1 800 --n2 20 --rooted-frac 0.000001 --rooted-secs 0 --lview --value-prior-tau 100 --workers 16 --games 24 --inflight 16 --ramp-secs 60 \
     --random-handicap --lattice-sessions 3 --pw-c 16 --pw-alpha 0.5 --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --quick \
     --quick-visited-plain --reuse-p 0.25 --reuse-level 2 > $log 2>&1 &
-  pid=$!; sleep 200; rss=$(ps -o rss= -p $pid); wait $pid
+  pid=$!; sleep 200; rss=$(ps -o rss= -p $(pgrep -P $pid | head -1)); wait $pid
   echo "$(date +%H:%M) mem76 run $i $c (purge delay ${MIMALLOC_PURGE_DELAY:-default}): rss at 200 s $(( ${rss:-0} / 1024 )) MB | $(grep -a 'new-turn descents' $log | grep -o 'new-turn descents: [0-9]*') | $(grep -a 'memory (GB)' $log | tail -1 | grep -o '= [0-9.]* accounted')" >> $R
   rm -rf $SP/lg_m76; sleep 30
 done
