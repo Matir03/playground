@@ -1336,7 +1336,7 @@ impl Drop for Lattice {
 /// Memory accounting categories ([`Lattice::mem`]): node structs, state
 /// heap vectors, cached options, kids, witness exceptions, parent lists,
 /// index and lattice-level lists, trunk images (shared ones split).
-pub const MEM_NAMES: [&str; 16] = [
+pub const MEM_NAMES: [&str; 22] = [
     "nodes",
     "state-vecs",
     "opts",
@@ -1353,11 +1353,20 @@ pub const MEM_NAMES: [&str; 16] = [
     "cidx+tkeys",
     "maps",
     "of which root-lattice nodes",
+    // (2026-11-04) liveness, in bytes of node struct + kids: never visited and never expanded (prepared-only:
+    // quick-chain intermediates, PW kids made but not entered), visited but not expanded, expanded but no
+    // sink return through it, on a returned turn's path (ret_n > 0); dead nodes; node counts (x1e-9 = count)
+    "never-visited bytes",
+    "visited-unexpanded bytes",
+    "expanded-unreturned bytes",
+    "returned-path bytes",
+    "dead bytes",
+    "node count",
 ];
 
 /// Live bytes per category, summed by the workers' periodic scans.
-pub static MEM: [std::sync::atomic::AtomicU64; 16] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+pub static MEM: [std::sync::atomic::AtomicU64; 22] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 22];
 
 fn trunk_bytes(t: &Option<Trunk>) -> f64 {
     t.as_ref().map_or(0.0, |a| {
@@ -1367,7 +1376,7 @@ fn trunk_bytes(t: &Option<Trunk>) -> f64 {
 
 impl Lattice {
     /// Bytes this lattice holds, by [`MEM_NAMES`] category, added to `out`.
-    pub fn mem(&self, out: &mut [f64; 16]) {
+    pub fn mem(&self, out: &mut [f64; 22]) {
         out[0] += (self.nodes.len() * std::mem::size_of::<LNode>()) as f64;
         out[8] +=
             ((self.nodes.capacity() - self.nodes.len()) * std::mem::size_of::<LNode>()) as f64;
@@ -1388,6 +1397,23 @@ impl Lattice {
         // (2026-11-04) arena chunks in full (kids / wit-ex / parents above are their used part), the commitment
         // index, maps, the struct itself
         out[12] += self.arena.reserved() as f64;
+        for n in &self.nodes {
+            let b = (std::mem::size_of::<LNode>() + n.kids.capacity() * std::mem::size_of::<Kid>())
+                as f64;
+            let cls = if n.kind == Kind::Dead {
+                20
+            } else if n.ret_n > 0 {
+                19
+            } else if n.expanded {
+                18
+            } else if n.n > 0 || n.ever {
+                17
+            } else {
+                16
+            };
+            out[cls] += b;
+            out[21] += 1.0;
+        }
         out[13] += (self.tkeys.capacity() * std::mem::size_of::<Key>()) as f64
             + self.cidx.capacity() as f64 * 40.0
             + self.cidx.values().map(|v| v.capacity() * 4).sum::<usize>() as f64;

@@ -3064,7 +3064,7 @@ impl Worker<'_> {
         let mut started = 0usize;
         let mut g = 0;
         let mut scanned = Instant::now();
-        let mut mine = [0f64; 16];
+        let mut mine = [0f64; 22];
         while !stop.load(Relaxed) {
             while started < self.cfg.games
                 && (ramp == 0.0
@@ -3076,7 +3076,7 @@ impl Worker<'_> {
             if std::env::var_os("LATGEN_MEM").is_some() && scanned.elapsed().as_secs_f64() > 10.0 {
                 // Memory accounting: this worker's live searches, by category.
                 scanned = Instant::now();
-                let mut m = [0f64; 16];
+                let mut m = [0f64; 22];
                 for grp in &groups {
                     for t in &grp.tasks {
                         match t {
@@ -3088,7 +3088,7 @@ impl Worker<'_> {
                         }
                     }
                 }
-                for i in 0..16 {
+                for i in 0..22 {
                     let (new, old) = (m[i] as i64, mine[i] as i64);
                     if new >= old {
                         crate::lattice::MEM[i].fetch_add((new - old) as u64, Relaxed);
@@ -4066,10 +4066,19 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                     let m: Vec<String> = crate::lattice::MEM
                         .iter()
                         .zip(crate::lattice::MEM_NAMES)
-                        .map(|(x, n)| format!("{n} {:.2}", x.load(Relaxed) as f64 / 1e9))
+                        .enumerate()
+                        .map(|(i, (x, n))| {
+                            if i == 21 {
+                                format!("{n} {:.2}M", x.load(Relaxed) as f64 / 1e6)
+                            } else {
+                                format!("{n} {:.2}", x.load(Relaxed) as f64 / 1e9)
+                            }
+                        })
                         .collect();
+                    // the first 12 categories are disjoint (the rest re-slice them)
                     let tot: f64 = crate::lattice::MEM
                         .iter()
+                        .take(12)
                         .map(|x| x.load(Relaxed) as f64)
                         .sum();
                     eprintln!(

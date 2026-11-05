@@ -75,6 +75,9 @@ pub struct T1Params {
     pub nnue_walk: Option<bool>,
     /// Per-player tier-1 NNUE hybrid (`t1x=t1n=0|1`; None = the env; needs LATTICE_T1_NNUE).
     pub t1_nnue: Option<bool>,
+    /// Speculative widening (`t1x=wc=N`): a node short of turns starts up to N widenings in flight instead of
+    /// making visits wait (0 = off: visits wait on the widening in flight).
+    pub widen_cap: u32,
     /// Plain descents record quick's shadow choices ([`Lattice::shadow_quick`]).
     pub shadow_quick: bool,
     /// Thompson-sampling selection and widening instead of PUCT and
@@ -330,6 +333,7 @@ impl Default for T1Params {
             spawn_inherit: None,
             nnue_walk: None,
             t1_nnue: None,
+            widen_cap: 0,
             shadow_quick: false,
             ts: false,
             ts_beta: 0.5,
@@ -958,7 +962,7 @@ impl Tier1 {
 
     /// Bytes this search holds (see [`crate::lattice::MEM_NAMES`]); tier-1
     /// node structs count as "nodes".
-    pub fn mem(&self, out: &mut [f64; 16]) {
+    pub fn mem(&self, out: &mut [f64; 22]) {
         out[0] += (self.nodes.capacity() * std::mem::size_of::<T1Node>()) as f64;
         for n in &self.nodes {
             out[0] += (n.children.capacity() * 4 + n.log.capacity() * 8) as f64;
@@ -1763,7 +1767,15 @@ impl Tier1 {
             let widen = match ts_pick {
                 Some(TsPick::Widen) => true,
                 Some(_) => false,
-                None => self.wants_widen(t),
+                None => {
+                    self.wants_widen(t)
+                        // speculative widening (2026-11-04, single-game scaling): a node short of turns starts
+                        // another widening instead of making the visit wait, up to `widen_cap` in flight
+                        || (self.params.widen_cap > 0
+                            && vis.aborted_at != t
+                            && self.short_of_turns(t)
+                            && self.nodes[t as usize].widening < self.params.widen_cap)
+                }
             };
             if widen && vis.aborted_at != t {
                 self.stats.widenings += 1;
