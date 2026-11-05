@@ -507,6 +507,10 @@ pub struct T1Stats {
     pub tail_dropped: u64,
     /// Rounds whose lattice steps ran on worker threads ([`T1Params::par_lattice`]).
     pub prefetched: u64,
+    /// run_until phase times (ns): visit advancing, request building, feeding outputs back.
+    pub advance_ns: u64,
+    pub prep_ns: u64,
+    pub feed_ns: u64,
     /// Widening descents stopped early ([`T1Params::abort_z`]).
     pub widen_early_aborted: u64,
     /// Options chosen ([`T1Params::widen_option`]).
@@ -2183,6 +2187,7 @@ impl Tier1 {
                 self.drop_visits(&mut vis);
                 return Ok(started);
             }
+            let ta = std::time::Instant::now();
             self.prefetch(&mut vis);
             // Advance every visit until none finishes; the rest wait on a
             // request (handed in once: a busy node makes the next pass Wait).
@@ -2223,12 +2228,14 @@ impl Tier1 {
                     break;
                 }
             }
+            self.stats.advance_ns += ta.elapsed().as_nanos() as u64;
             if reqs.is_empty() {
                 if vis.is_empty() {
                     continue;
                 }
                 bail!("{} visits wait on nothing", vis.len());
             }
+            let tp = std::time::Instant::now();
             let slots: Vec<Vec<(u8, u8)>> = reqs
                 .iter()
                 .filter_map(|r| match *r {
@@ -2287,18 +2294,112 @@ impl Tier1 {
             self.stats.expand_rows += n_rows0 as u64;
             self.stats.value_rows += n_rows1 as u64;
             self.stats.eval_ns += t_eval.as_nanos() as u64;
+            self.stats.prep_ns += tp.elapsed().saturating_sub(t_eval).as_nanos() as u64;
             let n_ex = outs.len() - decls.len();
             for ((t, n, _), o) in decls.iter().zip(&outs[n_ex..]) {
                 self.lattice_mut(*t).feed_energy(*n, o.energy);
             }
+            let tf = std::time::Instant::now();
             let (mut e, mut v) = (outs.iter(), vals.iter());
-            for r in reqs {
-                match r {
-                    R::Expand(t, n) => self.feed_expand(t, n, e.next().expect("an output")),
-                    R::Sink(t, n) => self.feed_sink_value(t, n, v.next().expect("a value")),
-                    R::Node(t) => self.feed_node_value(t, v.next().expect("a value")),
+            if self.params.par_lattice >= 2 {
+                // `plat=W`: feed each lattice's outputs on a worker thread (in request order within the lattice)
+                enum F<'a> {
+                    X(u32, &'a crate::lattice::ExpandOut),
+                    V(u32, &'a ValueOut),
+                }
+                let mut by_lat: std::collections::HashMap<u32, Vec<F>> =
+                    std::collections::HashMap::new();
+                let mut nodes_v = Vec::new();
+                for r in reqs {
+                    match r {
+                        R::Expand(t, n) => by_lat
+                            .entry(t)
+                            .or_default()
+                            .push(F::X(n, e.next().expect("an output"))),
+                        R::Sink(t, n) => by_lat
+                            .entry(t)
+                            .or_default()
+                            .push(F::V(n, v.next().expect("a value"))),
+                        R::Node(t) => nodes_v.push((t, v.next().expect("a value"))),
+                    }
+                }
+                let w = self.params.par_lattice as usize;
+                let mut jobs: Vec<(u32, Lattice, Vec<F>)> = by_lat
+                    .into_iter()
+                    .map(|(t, fs)| {
+                        (
+                            t,
+                            self.nodes[t as usize].lattice.take().expect("lattice"),
+                            fs,
+                        )
+                    })
+                    .collect();
+                jobs.sort_by_key(|j| std::cmp::Reverse(j.2.len()));
+                let nc = w.min(jobs.len()).max(1);
+                let mut chunks: Vec<Vec<(u32, Lattice, Vec<F>)>> =
+                    (0..nc).map(|_| Vec::new()).collect();
+                for (i, j) in jobs.into_iter().enumerate() {
+                    chunks[i % nc].push(j);
+                }
+                let back: Vec<(u32, Lattice)> = if nc == 1 {
+                    let mut out = Vec::new();
+                    for (t, mut l, fs) in chunks.pop().unwrap() {
+                        for f in fs {
+                            match f {
+                                F::X(n, o) => l.feed_expand(n, o),
+                                F::V(n, o) => l.feed_value(n, o),
+                            }
+                        }
+                        out.push((t, l));
+                    }
+                    out
+                } else {
+                    std::thread::scope(|sc| {
+                        let hs: Vec<_> = chunks
+                            .into_iter()
+                            .map(|chunk| {
+                                let p = self.params.clone();
+                                sc.spawn(move || {
+                                    crate::steps::set_no_handoff_tl(p.no_handoff);
+                                    crate::steps::set_dp_tl(p.dp);
+                                    crate::lattice::set_spawn_inherit_tl(p.spawn_inherit);
+                                    crate::lattice::set_nnue_walk_tl(p.nnue_walk);
+                                    set_t1_nnue_tl(p.t1_nnue);
+                                    let mut out = Vec::new();
+                                    for (t, mut l, fs) in chunk {
+                                        for f in fs {
+                                            match f {
+                                                F::X(n, o) => l.feed_expand(n, o),
+                                                F::V(n, o) => l.feed_value(n, o),
+                                            }
+                                        }
+                                        out.push((t, l));
+                                    }
+                                    out
+                                })
+                            })
+                            .collect();
+                        hs.into_iter()
+                            .flat_map(|h| h.join().expect("feed worker panicked"))
+                            .collect()
+                    })
+                };
+                for (t, l) in back {
+                    self.nodes[t as usize].lattice = Some(l);
+                }
+                for (t, o) in nodes_v {
+                    self.feed_node_value(t, o);
+                }
+            } else {
+                for r in reqs {
+                    match r {
+                        R::Expand(t, n) => self.feed_expand(t, n, e.next().expect("an output")),
+                        R::Sink(t, n) => self.feed_sink_value(t, n, v.next().expect("a value")),
+                        R::Node(t) => self.feed_node_value(t, v.next().expect("a value")),
+                    }
                 }
             }
+            self.stats.feed_ns += tf.elapsed().as_nanos() as u64;
         }
     }
 
