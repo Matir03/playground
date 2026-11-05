@@ -1721,6 +1721,33 @@ mod tests {
             kids: (0..n2).map(|_| (0..k as i32).collect()).collect(),
             slots: SLOTS,
         };
+        // tier 1 alone (turn starts: trunk + value), by rows
+        for n1 in [8, 16, 32, 64, 128, 256, 512, 1024, 2048] {
+            let mut t = Vec::new();
+            for round in 0..32 {
+                let b = Batch {
+                    ridx: vec![SPARSE_DIM as i32; n1 * MAX_ACTIVE],
+                    rscal: vec![0.0; n1 * N_SCALARS],
+                    n1,
+                    trunk: Vec::new(),
+                    nidx: Vec::new(),
+                    nscal: Vec::new(),
+                    kids: Vec::new(),
+                    slots: SLOTS,
+                };
+                let t0 = std::time::Instant::now();
+                run_batch(&mut s1, &mut s2, None, c, gather, b).unwrap();
+                if round >= 2 {
+                    t.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+            t.sort_by(|a, b| a.total_cmp(b));
+            let ms = t[t.len() / 2];
+            eprintln!(
+                "tier1 rows {n1:5}: {ms:7.3} ms = {:6.2} us/row",
+                1e3 * ms / n1 as f64
+            );
+        }
         let mut shapes: Vec<(usize, usize)> = Vec::new();
         for n in [16, 32, 64, 128, 256, 512, 1024, 1536, 2048, 3072, 4096] {
             shapes.push((n, 25));
