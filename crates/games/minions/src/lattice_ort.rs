@@ -723,6 +723,13 @@ impl Graph {
     }
 }
 
+/// `LATTICE_ONE_STREAM=1` (2026-11-04): the graph sessions run on the runner's copy stream, so a call's input
+/// copies are ordered before its replay without a host sync (one fewer GPU round trip per tier).
+fn one_stream() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("LATTICE_ONE_STREAM").is_ok_and(|v| v == "1"))
+}
+
 /// CUDA-graph replays for the lattice nets (`LATTICE_CUDA_GRAPH=1`;
 /// TensorRT, trunk-gather nets): one graph per row-count bucket and tier.
 /// A call goes to the smallest bucket it fits, its real rows copied over
@@ -972,13 +979,16 @@ impl Graphs {
         let p2 = |b: usize, t: usize| {
             format!("hs:{b}x{c}x7x7,hidx:{b},nidx:{b}x{MAX_ACTIVE},nscal:{b}x{N_SCALARS},kid:{t}")
         };
+        let cuda = Cuda::load()?;
+        let one = one_stream();
+        let st = one.then_some(cuda.stream as usize);
         let mk1 = || {
             let p = dir.join("tier1.onnx");
             let cache = dir
                 .join("tier1_cg.trt_cache")
                 .to_string_lossy()
                 .into_owned();
-            crate::ort_net::build_trt_profile_graph(
+            crate::ort_net::build_trt_profile_stream(
                 &p,
                 fp16,
                 &cache,
@@ -986,6 +996,7 @@ impl Graphs {
                 &p1(m1.min(128)),
                 &p1(m1),
                 true,
+                st,
             )
         };
         let mk2 = || {
@@ -994,7 +1005,7 @@ impl Graphs {
                 .join("tier2_cg.trt_cache")
                 .to_string_lossy()
                 .into_owned();
-            crate::ort_net::build_trt_profile_graph(
+            crate::ort_net::build_trt_profile_stream(
                 &p,
                 fp16,
                 &cache,
@@ -1002,9 +1013,9 @@ impl Graphs {
                 &p2(m2.min(128), m2.min(128) * kpr),
                 &p2(m2, m2 * kpr),
                 true,
+                st,
             )
         };
-        let cuda = Cuda::load()?;
         let first = mk1()?;
         let mem = MemoryInfo::new(
             AllocationDevice::CUDA,
@@ -1142,7 +1153,9 @@ impl Graphs {
         let ta = std::time::Instant::now();
         self.cuda.h2d(g.dev["ridx"], ridx)?;
         self.cuda.h2d(g.dev["rscal"], rscal)?;
-        self.cuda.sync()?;
+        if !one_stream() {
+            self.cuda.sync()?;
+        }
         let tb = std::time::Instant::now();
         g.run()?;
         let tc = std::time::Instant::now();
@@ -1186,7 +1199,9 @@ impl Graphs {
         cu.h2d(g.dev["nidx"], nidx)?;
         cu.h2d(g.dev["nscal"], nscal)?;
         cu.h2d(g.dev["kid"], kid)?;
-        cu.sync()?;
+        if !one_stream() {
+            cu.sync()?;
+        }
         let tb = std::time::Instant::now();
         g.run()?;
         let tc = std::time::Instant::now();

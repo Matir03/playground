@@ -526,6 +526,22 @@ pub(crate) fn build_trt_profile_graph(
     max: &str,
     cuda_graph: bool,
 ) -> anyhow::Result<Session> {
+    build_trt_profile_stream(path, fp16, cache_dir, min, opt, max, cuda_graph, None)
+}
+
+/// [`build_trt_profile_graph`] running on `stream` (a CUDA stream handle) when given: TensorRT's work and the
+/// caller's copies on that stream are then ordered without host synchronization between them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_trt_profile_stream(
+    path: &Path,
+    fp16: bool,
+    cache_dir: &str,
+    min: &str,
+    opt: &str,
+    max: &str,
+    cuda_graph: bool,
+    stream: Option<usize>,
+) -> anyhow::Result<Session> {
     std::fs::create_dir_all(cache_dir).ok();
     // LATTICE_T2_INT8=1 (an experiment): tier2.onnx in INT8 with the ranges
     // in `cache_dir`/calibration.flatbuffers (onnxruntime.quantization's
@@ -546,8 +562,13 @@ pub(crate) fn build_trt_profile_graph(
         .with_engine_cache_path(cache_dir.to_string())
         .with_profile_min_shapes(min)
         .with_profile_opt_shapes(opt)
-        .with_profile_max_shapes(max)
-        .build();
+        .with_profile_max_shapes(max);
+    // SAFETY: the stream belongs to the runner that owns this session and outlives it.
+    let trt = match stream {
+        Some(st) => unsafe { trt.with_compute_stream(st as *mut ()) },
+        None => trt,
+    }
+    .build();
     let cuda = CUDA::default().with_device_id(0).build();
     // One intra-op thread, not spinning: TensorRT runs the graph, and the
     // default pool (a spinning thread per core) competes with the callers.
