@@ -97,6 +97,8 @@ pub struct T1Params {
     pub lattice_wcap: u32,
     /// `t1x rpar=K`: the lattice player runs K searches of n1/K visits on K threads, merged at the root (stepsp).
     pub root_par: u32,
+    /// `t1x plat=W`: lattice steps of the visits in flight on up to W threads per round ([`Tier1::prefetch`]; 0/1 = off).
+    pub par_lattice: u32,
     /// Plain descents record quick's shadow choices ([`Lattice::shadow_quick`]).
     pub shadow_quick: bool,
     /// Thompson-sampling selection and widening instead of PUCT and
@@ -362,6 +364,7 @@ impl Default for T1Params {
             vl_scale: f64::NAN,
             lattice_wcap: 0,
             root_par: 1,
+            par_lattice: 0,
             shadow_quick: false,
             ts: false,
             ts_beta: 0.5,
@@ -502,6 +505,8 @@ pub struct T1Stats {
     pub waits: u64,
     /// Visits dropped at the end of a search ([`T1Params::tail_frac`]).
     pub tail_dropped: u64,
+    /// Rounds whose lattice steps ran on worker threads ([`T1Params::par_lattice`]).
+    pub prefetched: u64,
     /// Widening descents stopped early ([`T1Params::abort_z`]).
     pub widen_early_aborted: u64,
     /// Options chosen ([`T1Params::widen_option`]).
@@ -546,6 +551,8 @@ pub struct Visit {
     /// The lattice node the current widening started from when it reuses
     /// a child's partial turn ([`T1Params::reuse_p`]; `NONE`: the root).
     wstart: u32,
+    /// [`T1Params::par_lattice`]: the widening's next lattice step, already taken on a worker thread.
+    pre: Option<Result<Need>>,
 }
 
 pub enum Need1 {
@@ -964,7 +971,80 @@ impl Tier1 {
             trace: Vec::new(),
             aborted_at: NONE,
             wstart: NONE,
+            pre: None,
         }
+    }
+
+    /// `t1x plat=W` (2026-11-05: with CUDA graphs a single game is CPU-bound, and most of its CPU is lattice descents):
+    /// advance every widening visit one lattice step, the lattices on up to W threads (each lattice's visits in order
+    /// on one thread). The serial pass then consumes those steps ([`Visit::pre`]).
+    pub fn prefetch(&mut self, vis: &mut [Visit]) {
+        let w = self.params.par_lattice as usize;
+        if w < 2 {
+            return;
+        }
+        let budget = self.params.widen_budget;
+        let mut groups: std::collections::HashMap<u32, Vec<&mut Visit>> =
+            std::collections::HashMap::new();
+        for v in vis.iter_mut() {
+            if v.pre.is_some() || v.work > budget {
+                continue;
+            }
+            if let Some((wt, _, _)) = v.widen.as_ref() {
+                groups.entry(*wt).or_default().push(v);
+            }
+        }
+        if groups.len() < 2 {
+            return;
+        }
+        let mut jobs: Vec<(u32, Lattice, Vec<&mut Visit>)> = groups
+            .into_iter()
+            .map(|(wt, vs)| {
+                let l = self.nodes[wt as usize].lattice.take().expect("lattice");
+                (wt, l, vs)
+            })
+            .collect();
+        // biggest groups first, dealt round robin
+        jobs.sort_by_key(|j| std::cmp::Reverse(j.2.len()));
+        let mut chunks: Vec<Vec<(u32, Lattice, Vec<&mut Visit>)>> =
+            (0..w.min(jobs.len())).map(|_| Vec::new()).collect();
+        let nc = chunks.len();
+        for (i, j) in jobs.into_iter().enumerate() {
+            chunks[i % nc].push(j);
+        }
+        let c2 = self.params.c2;
+        let back: Vec<(u32, Lattice)> = std::thread::scope(|sc| {
+            let hs: Vec<_> = chunks
+                .into_iter()
+                .map(|mut chunk| {
+                    let p = self.params.clone();
+                    sc.spawn(move || {
+                        crate::steps::set_no_handoff_tl(p.no_handoff);
+                        crate::steps::set_dp_tl(p.dp);
+                        crate::lattice::set_spawn_inherit_tl(p.spawn_inherit);
+                        crate::lattice::set_nnue_walk_tl(p.nnue_walk);
+                        set_t1_nnue_tl(p.t1_nnue);
+                        for (_, l, vs) in chunk.iter_mut() {
+                            for v in vs.iter_mut() {
+                                let (_, cur, _) = v.widen.as_mut().expect("widening");
+                                v.pre = Some(l.advance(cur, c2));
+                            }
+                        }
+                        chunk
+                            .into_iter()
+                            .map(|(wt, l, _)| (wt, l))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            hs.into_iter()
+                .flat_map(|h| h.join().expect("prefetch worker panicked"))
+                .collect()
+        });
+        for (wt, l) in back {
+            self.nodes[wt as usize].lattice = Some(l);
+        }
+        self.stats.prefetched += 1;
     }
 
     pub fn feed_node_value(&mut self, t: u32, out: &ValueOut) {
@@ -1410,11 +1490,12 @@ impl Tier1 {
     pub fn drop_visits(&mut self, vis: &mut Vec<Visit>) {
         for mut v in vis.drain(..) {
             if let Some((wt, mut cur, _)) = v.widen.take() {
-                self.nodes[wt as usize]
-                    .lattice
-                    .as_mut()
-                    .expect("lattice")
-                    .abandon(&mut cur);
+                let l = self.nodes[wt as usize].lattice.as_mut().expect("lattice");
+                // a prefetched request is never made
+                if let Some(Ok(Need::Expand(n) | Need::Value(n))) = v.pre.take() {
+                    l.nodes[n as usize].busy = false;
+                }
+                l.abandon(&mut cur);
                 self.nodes[wt as usize].widening -= 1;
             }
             self.end_visit(&v);
@@ -1638,11 +1719,15 @@ impl Tier1 {
                     }
                 }
             }
+            let pre = vis.pre.take();
             if let Some((wt, cur, _)) = vis.widen.as_mut() {
                 let wt = *wt;
                 let c2 = self.params.c2;
                 let l = self.nodes[wt as usize].lattice.as_mut().expect("lattice");
-                let need = l.advance(cur, c2)?;
+                let need = match pre {
+                    Some(r) => r?,
+                    None => l.advance(cur, c2)?,
+                };
                 if let Need::Expand(_) | Need::Value(_) | Need::Done { .. } = need {
                     // The partial turn's value: its last commitment's kid value.
                     if let Some(&(pn, k)) = cur.path.last() {
@@ -2098,6 +2183,7 @@ impl Tier1 {
                 self.drop_visits(&mut vis);
                 return Ok(started);
             }
+            self.prefetch(&mut vis);
             // Advance every visit until none finishes; the rest wait on a
             // request (handed in once: a busy node makes the next pass Wait).
             let mut reqs = Vec::new();
@@ -3789,6 +3875,41 @@ mod tests {
             "tail dropped {} of 400, {:?}",
             t.stats.tail_dropped, t.stats.visits
         );
+    }
+
+    /// `plat=W` (lattice steps on worker threads): the search completes with the same invariants as a serial one.
+    #[test]
+    fn tier1_prefetch_clean() {
+        for tail in [0.0, 0.8] {
+            let s = StepState::begin(&MinionsState::with_bid(0), 5);
+            let p = T1Params {
+                par_lattice: 4,
+                tail_frac: tail,
+                ..T1Params::default()
+            };
+            let mut t = Tier1::new(s, p);
+            t.run_inflight(&HashLatticeEval, 600, 64).unwrap();
+            assert!(t.best_child().is_some());
+            assert!(t.stats.prefetched > 0, "never prefetched");
+            if tail == 0.0 {
+                assert_eq!(t.nodes[0].n, 601);
+            }
+            for (i, nd) in t.nodes.iter().enumerate() {
+                assert_eq!(nd.widening, 0, "node {i}");
+                assert_eq!(nd.inflight, 0, "node {i}");
+                if nd.terminal.is_none() {
+                    let kids: u32 = nd.children.iter().map(|&c| t.nodes[c as usize].n).sum();
+                    assert_eq!(nd.n, 1 + kids, "node {i}");
+                }
+                if let Some(l) = nd.lattice.as_ref() {
+                    assert_eq!(l.vl_total(), 0, "node {i}: lattice virtual losses left");
+                }
+            }
+            eprintln!(
+                "tail {tail}: prefetched rounds {}, {:?}",
+                t.stats.prefetched, t.stats.visits
+            );
+        }
     }
 
     /// A search that adopts the lattice of the turn just played (as
