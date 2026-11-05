@@ -485,6 +485,8 @@ pub static T2_COUNTS: [std::sync::atomic::AtomicU64; 2] =
 #[derive(Clone, Debug, Default)]
 pub struct T1Stats {
     pub visits: u64,
+    /// Visit advances that had to wait (run_until), for in-flight diagnostics (2026-11-05).
+    pub waits: u64,
     /// Widening descents stopped early ([`T1Params::abort_z`]).
     pub widen_early_aborted: u64,
     /// Options chosen ([`T1Params::widen_option`]).
@@ -1378,6 +1380,19 @@ impl Tier1 {
         nd.widening > 0 && !nd.widen_done && (nd.children.len() as f64) < k
     }
 
+    /// The deepest tier-1 node below the root (root = 0).
+    pub fn max_depth(&self) -> usize {
+        let mut best = 0;
+        let mut stack = vec![(0u32, 0usize)];
+        while let Some((t, d)) = stack.pop() {
+            best = best.max(d);
+            for &c in &self.nodes[t as usize].children {
+                stack.push((c, d + 1));
+            }
+        }
+        best
+    }
+
     /// The visits to keep in flight now, out of `inflight` ([`T1Params::if_ratio`]): at most visits_done / R (at
     /// least `if_min`), so a search gets enough feedback rounds (equal-visit matches lost at visits / in-flight
     /// 12.5, were even at 25 and 50).
@@ -2048,7 +2063,7 @@ impl Tier1 {
                         }
                         Need1::SinkValue { t, n } => reqs.push(R::Sink(t, n)),
                         Need1::NodeValue { t } => reqs.push(R::Node(t)),
-                        Need1::Wait => {}
+                        Need1::Wait => self.stats.waits += 1,
                         Need1::Done => {
                             vis.swap_remove(i);
                             progressed = true;
