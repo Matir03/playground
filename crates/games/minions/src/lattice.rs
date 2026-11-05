@@ -39,6 +39,8 @@ pub static LIVE: [std::sync::atomic::AtomicI64; 4] =
     [const { std::sync::atomic::AtomicI64::new(0) }; 4];
 
 pub static SCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `t1x fdiv` variant chains taken, process-wide (diagnostics).
+pub static DIV_CHAINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Shadow quick descents ([`Lattice::shadow_quick`]), summed over the
 /// process: 0 plans (quick chains a plain descent passed the base of), 1
@@ -578,6 +580,8 @@ pub struct LatticeStats {
     /// Quick mode: greedy chains from a base, and their commits.
     pub quick_chains: u64,
     pub quick_commits: u64,
+    /// `t1x fdiv` chains: a variant plan for a concurrent descent at an unreturned base.
+    pub div_chains: u64,
 }
 
 /// One descent in progress: where it is, the `(node, kid)` path from where
@@ -813,6 +817,9 @@ pub struct Lattice {
     pub vl_scale: f64,
     /// Quick mode: freshness from completed returns only (`t1x frr=1`; see [`Lattice::select_quick`]).
     pub fresh_ret: bool,
+    /// Quick mode: up to this many concurrent descents at a base without completed returns take variant quick
+    /// plans instead of a plain descent (`t1x fdiv=K`; [`Lattice::quick_plan_variant`]).
+    pub fresh_div: u32,
     /// A non-terminal sink's value is its last commitment's kid value (the
     /// tier-2 net's) instead of a tier-1 value call; it then has no trunk
     /// image until its own lattice computes one (plain descents only).
@@ -1483,6 +1490,7 @@ impl Lattice {
             shadow_quick: false,
             vl_scale: f64::NAN,
             fresh_ret: false,
+            fresh_div: 0,
             incremental: std::env::var("LATTICE_INCREMENTAL").map_or(true, |v| v != "0"),
             dlog: Vec::new(),
             depoch: 0,
@@ -3022,6 +3030,43 @@ impl Lattice {
     /// made (0: `n` has no live kid).
     fn quick_commit(&mut self, n: u32, cur: &mut Cursor) -> Result<u64> {
         let plan = self.quick_plan(n);
+        self.quick_commit_plan(n, cur, plan)
+    }
+
+    /// `t1x fdiv` (2026-11-05): variant `j` (>= 1) of node `n`'s quick plan, for the `j`-th concurrent descent at
+    /// a base with no completed returns -- the plan with its `j`-th most contested variable (highest second-best
+    /// prior) switched to that second choice. None when the plan has fewer than `j` contested variables.
+    pub fn quick_plan_variant(&self, n: u32, j: usize) -> Option<Vec<(u8, u8, f32)>> {
+        let mut plan = self.quick_plan(n);
+        if j == 0 {
+            return Some(plan);
+        }
+        let node = &self.nodes[n as usize];
+        // (second-best logp, plan index, its choice)
+        let mut alts: Vec<(f32, usize, u8)> = Vec::new();
+        for (i, &(var, choice, _)) in plan.iter().enumerate() {
+            let alt = node
+                .kids
+                .iter()
+                .filter(|k| k.var == var && k.choice != choice && !k.dead)
+                .max_by(|a, b| a.logp.total_cmp(&b.logp));
+            if let Some(k) = alt {
+                alts.push((k.logp, i, k.choice));
+            }
+        }
+        alts.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let &(lp, i, c) = alts.get(j - 1)?;
+        plan[i].1 = c;
+        plan[i].2 = lp;
+        Some(plan)
+    }
+
+    fn quick_commit_plan(
+        &mut self,
+        n: u32,
+        cur: &mut Cursor,
+        plan: Vec<(u8, u8, f32)>,
+    ) -> Result<u64> {
         let mut x = n;
         let mut commits = 0;
         for (var, choice, logp) in plan {
@@ -3373,6 +3418,25 @@ impl Lattice {
                             }
                         }
                     };
+                    if !fresh && self.fresh_div > 0 && cur.fresh.is_none() && self.vls() > 0.0 {
+                        let st = self.stats(n);
+                        if st.sn <= 0.0 {
+                            let own = f64::from(u8::from(cur.vl == n)) * self.vls();
+                            let j = ((st.qn - own) / self.vls()).round() as usize;
+                            if (1..=self.fresh_div as usize).contains(&j) {
+                                if let Some(plan) = self.quick_plan_variant(n, j) {
+                                    if self.quick_commit_plan(n, cur, plan)? > 0 {
+                                        self.stats.div_chains += 1;
+                                        DIV_CHAINS
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        cur.fresh = Some(true);
+                                        cur.chained = true;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if fresh {
                         if self.quick_commit(n, cur)? == 0 {
                             KSITE.with(|c| c.set(3));
@@ -5800,6 +5864,56 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// Variant `j` of a quick plan differs from the plan in exactly one variable, switched to a live non-best
+    /// choice, and the variants are distinct.
+    #[test]
+    fn quick_plan_variants() {
+        let mut seen = 0;
+        for s in positions(4, 5) {
+            let mut l = Lattice::new(s).unwrap();
+            if l.terminal.is_some() {
+                continue;
+            }
+            for _ in 0..30 {
+                if l.descend(&HashLatticeEval, Cursor::at(0, 0.0), 1.0)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            for n in 0..l.nodes.len() as u32 {
+                if l.nodes[n as usize].kids.iter().all(|k| k.dead) {
+                    continue;
+                }
+                let plan = l.quick_plan(n);
+                assert_eq!(l.quick_plan_variant(n, 0), Some(plan.clone()));
+                let mut variants = Vec::new();
+                for j in 1..=plan.len() + 1 {
+                    let Some(v) = l.quick_plan_variant(n, j) else {
+                        break;
+                    };
+                    assert_eq!(v.len(), plan.len());
+                    let diff: Vec<usize> = (0..plan.len()).filter(|&i| v[i] != plan[i]).collect();
+                    assert_eq!(diff.len(), 1, "a variant switches exactly one variable");
+                    let i = diff[0];
+                    assert_eq!(v[i].0, plan[i].0);
+                    assert_ne!(v[i].1, plan[i].1);
+                    let k = l.nodes[n as usize]
+                        .kids
+                        .iter()
+                        .find(|k| k.var == v[i].0 && k.choice == v[i].1)
+                        .unwrap();
+                    assert!(!k.dead);
+                    assert!((k.logp - v[i].2).abs() < 1e-6);
+                    assert!(!variants.contains(&v), "variants repeat");
+                    variants.push(v);
+                    seen += 1;
+                }
+            }
+        }
+        assert!(seen > 0);
     }
 
     /// The walk ends on a full turn, records one node per locked ply, and

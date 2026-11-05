@@ -101,6 +101,8 @@ pub struct T1Params {
     pub par_lattice: u32,
     /// `t1x frr=1`: the lattices' quick-mode freshness counts completed returns only ([`Lattice::fresh_ret`]).
     pub fresh_ret: bool,
+    /// `t1x fdiv=K`: concurrent descents take variant quick plans ([`Lattice::fresh_div`]).
+    pub fresh_div: u32,
     /// Plain descents record quick's shadow choices ([`Lattice::shadow_quick`]).
     pub shadow_quick: bool,
     /// Thompson-sampling selection and widening instead of PUCT and
@@ -368,6 +370,7 @@ impl Default for T1Params {
             root_par: 1,
             par_lattice: 0,
             fresh_ret: false,
+            fresh_div: 0,
             shadow_quick: false,
             ts: false,
             ts_beta: 0.5,
@@ -1676,6 +1679,7 @@ impl Tier1 {
             l.shadow_quick = self.params.shadow_quick;
             l.vl_scale = self.params.vl_scale;
             l.fresh_ret = self.params.fresh_ret;
+            l.fresh_div = self.params.fresh_div;
             l.sink_from_kid = self.params.sink_from_kid;
             let root = &mut self.nodes[0];
             if let Some(v) = l.terminal {
@@ -1966,6 +1970,7 @@ impl Tier1 {
                 l.shadow_quick = self.params.shadow_quick;
                 l.vl_scale = self.params.vl_scale;
                 l.fresh_ret = self.params.fresh_ret;
+                l.fresh_div = self.params.fresh_div;
                 l.sink_from_kid = self.params.sink_from_kid;
                 if l.terminal.is_some() {
                     // The parent's lattice scores such turns itself, so a

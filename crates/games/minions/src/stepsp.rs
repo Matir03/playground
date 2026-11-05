@@ -1891,7 +1891,7 @@ pub fn lattice_turn_logged(
             // in-flight diagnostics (2026-11-05)
             "t1": {"nodes": t.nodes.len(), "widenings": t.stats.widenings, "dropped": t.stats.widen_dropped,
                    "abandoned": t.stats.widen_abandoned, "waits": t.stats.waits, "tail_dropped": t.stats.tail_dropped, "expand_rows": t.stats.expand_rows,
-                   "value_rows": t.stats.value_rows, "eval_calls": t.stats.eval_calls, "eval_secs": t.stats.eval_ns as f64 * 1e-9, "advance_secs": t.stats.advance_ns as f64 * 1e-9, "prep_secs": t.stats.prep_ns as f64 * 1e-9, "feed_secs": t.stats.feed_ns as f64 * 1e-9, "adv_calls": t.stats.adv_calls, "passes": t.stats.passes, "lat_secs": t.stats.lat_ns as f64 * 1e-9, "root_expand_rows": t.stats.root_expand_rows,
+                   "value_rows": t.stats.value_rows, "eval_calls": t.stats.eval_calls, "eval_secs": t.stats.eval_ns as f64 * 1e-9, "advance_secs": t.stats.advance_ns as f64 * 1e-9, "prep_secs": t.stats.prep_ns as f64 * 1e-9, "feed_secs": t.stats.feed_ns as f64 * 1e-9, "adv_calls": t.stats.adv_calls, "passes": t.stats.passes, "lat_secs": t.stats.lat_ns as f64 * 1e-9, "root_expand_rows": t.stats.root_expand_rows, "div_chains_total": crate::lattice::DIV_CHAINS.load(std::sync::atomic::Ordering::Relaxed),
                    "max_depth": t.max_depth()},
             "cands": cands,
             "played": turn_label(&root.state, &t.nodes[b as usize].state),
