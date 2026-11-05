@@ -511,6 +511,10 @@ pub struct T1Stats {
     pub advance_ns: u64,
     pub prep_ns: u64,
     pub feed_ns: u64,
+    /// advance() calls, inner passes over the visits in flight, and time inside Lattice::advance (ns).
+    pub adv_calls: u64,
+    pub passes: u64,
+    pub lat_ns: u64,
     /// Widening descents stopped early ([`T1Params::abort_z`]).
     pub widen_early_aborted: u64,
     /// Options chosen ([`T1Params::widen_option`]).
@@ -1730,7 +1734,12 @@ impl Tier1 {
                 let l = self.nodes[wt as usize].lattice.as_mut().expect("lattice");
                 let need = match pre {
                     Some(r) => r?,
-                    None => l.advance(cur, c2)?,
+                    None => {
+                        let tl = std::time::Instant::now();
+                        let r = l.advance(cur, c2)?;
+                        self.stats.lat_ns += tl.elapsed().as_nanos() as u64;
+                        r
+                    }
                 };
                 if let Need::Expand(_) | Need::Value(_) | Need::Done { .. } = need {
                     // The partial turn's value: its last commitment's kid value.
@@ -2202,7 +2211,9 @@ impl Tier1 {
                 }
                 let mut progressed = false;
                 let mut i = 0;
+                self.stats.passes += 1;
                 while i < vis.len() {
+                    self.stats.adv_calls += 1;
                     match self.advance(&mut vis[i])? {
                         Need1::Expand { t, n } => {
                             // spawn-prior inheritance: fed at once, no evaluator call

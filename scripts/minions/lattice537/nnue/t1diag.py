@@ -3,7 +3,7 @@ Usage: t1diag.py K log.jsonl"""
 import json, sys
 import numpy as np
 K = int(sys.argv[1])
-keys = ["nodes", "max_depth", "widenings", "dropped", "abandoned", "waits", "expand_rows", "value_rows", "eval_calls", "eval_secs", "advance_secs", "prep_secs", "feed_secs"]
+keys = ["nodes", "max_depth", "widenings", "dropped", "abandoned", "waits", "expand_rows", "value_rows", "eval_calls", "eval_secs", "advance_secs", "prep_secs", "feed_secs", "adv_calls", "passes", "lat_secs"]
 st = {}
 for l in open(sys.argv[2]):
     g = json.loads(l)
