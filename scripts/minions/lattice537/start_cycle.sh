@@ -85,7 +85,11 @@ fi
 # match runs beside self-play on the 8 GB card)
 # 2026-11-04 (user): --inflight 16 (tput25/26: +8-13% new t1 turns vs 8; matches already search with 16 in flight,
 # ~ serial in strength). Recommended config (rp 0.25 + inflight 16) vs old: +21% t1 turns, +22.5% game turns (tput27).
-export GEN_FLAGS="--workers 16 --games 16 --inflight 16 --ramp-secs 60 --random-handicap --lattice-sessions 3 --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --t2-backfill 48"
+# 2026-11-04 (user: enable the throughput work for the cycle): the research build (exact DP legality, arena lattices,
+# slim nodes, spawn-prior inheritance; everything else it adds is opt-in and off), spawn-prior inheritance on
+# (+29% self-play turns/s, strength 0.516 over 192 games), the DP realizer on (exact; +8-16%), 24 games (+2.7%).
+export BIN=$D/bin/minions-engine.cycle LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1
+export GEN_FLAGS="--workers 16 --games 24 --inflight 16 --ramp-secs 60 --random-handicap --lattice-sessions 3 --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --t2-backfill 48"
 export PW_SPEC="pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=inf${SEARCH_T1X}:"
 echo "=== cycle start: widening c $PW_C alpha $PW_ALPHA ($(date '+%m-%d %T'))" >> $D/cycle.log
 # Launched through the data dir's link to scripts/minions/lattice537/cycle.sh, so the process keeps the command

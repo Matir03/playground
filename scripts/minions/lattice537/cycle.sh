@@ -271,7 +271,8 @@ D=data/models/minions/lattice537
 # The lineage's scripts (tracked; data stays in $D, which links back to them).
 S=scripts/minions/lattice537
 S537=data/models/minions/steps/nets/gen537
-BIN=./target/release/minions-engine
+# BIN may come from start_cycle.sh (2026-11-04: the research build, not target/release).
+BIN=${BIN:-./target/release/minions-engine}
 PY=python/.venv/bin/python
 GEN_SECS=${GEN_SECS:-400}
 WINDOW=${WINDOW:-8}
