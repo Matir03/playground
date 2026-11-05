@@ -1623,7 +1623,7 @@ impl Worker<'_> {
                 self.feed(&mut grp.tasks, f)?;
             }
             if !grp.tasks.is_empty() {
-                grp.inflight = Some(self.submit_round(&mut grp.tasks, eval)?);
+                grp.inflight = Some(self.submit_round(&mut grp.tasks, &mut grp.deferred, eval)?);
             }
             g = (g + 1) % p;
         }
@@ -3044,7 +3044,7 @@ impl Worker<'_> {
                 self.feed(&mut grp.tasks, f)?;
             }
             if !grp.tasks.is_empty() {
-                grp.inflight = Some(self.submit_round(&mut grp.tasks, eval)?);
+                grp.inflight = Some(self.submit_round(&mut grp.tasks, &mut grp.deferred, eval)?);
             }
             g = (g + 1) % p;
         }
@@ -3103,7 +3103,7 @@ impl Worker<'_> {
                 self.feed(&mut grp.tasks, f)?;
             }
             if !grp.tasks.is_empty() {
-                grp.inflight = Some(self.submit_round(&mut grp.tasks, eval)?);
+                grp.inflight = Some(self.submit_round(&mut grp.tasks, &mut grp.deferred, eval)?);
             }
             g = (g + 1) % n;
         }
@@ -3156,7 +3156,12 @@ impl Worker<'_> {
 
     /// Advance `tasks` until each waits on the net, and submit their
     /// requests as one call.
-    fn submit_round(&mut self, tasks: &mut Vec<Task>, eval: &dyn LatticeEval) -> Result<InFlight> {
+    fn submit_round(
+        &mut self,
+        tasks: &mut Vec<Task>,
+        deferred: &mut Vec<(usize, Req, Instant)>,
+        eval: &dyn LatticeEval,
+    ) -> Result<InFlight> {
         let t0 = Instant::now();
         let mut reqs: Vec<(usize, Req)> = Vec::with_capacity(tasks.len());
         let mut i = 0;
@@ -3169,9 +3174,44 @@ impl Worker<'_> {
                 Next::Replace(v) => {
                     // Queued requests are all for tasks before `i`; the
                     // one moved into `i` and the new ones come next.
+                    let last = tasks.len() - 1;
+                    deferred.retain(|d| d.0 != i);
+                    for d in deferred.iter_mut() {
+                        if d.0 == last {
+                            d.0 = i;
+                        }
+                    }
                     tasks.swap_remove(i);
                     tasks.extend(v);
                 }
+            }
+        }
+        // tier-1 batching: hold sink values back until enough are waiting (or the oldest has waited long enough)
+        if let Some((k, wait)) = t1_batch() {
+            let is_t1 = |r: &Req| matches!(r, Req::T1Value { n, .. } if *n != NONE);
+            let fresh = reqs.iter().filter(|(_, r)| is_t1(r)).count();
+            let oldest = deferred.first().map(|d| d.2.elapsed());
+            let others = reqs.len() - fresh;
+            let send = fresh + deferred.len() >= k
+                || oldest.is_some_and(|a| a >= wait)
+                || (others == 0 && fresh + deferred.len() > 0);
+            if send {
+                if !deferred.is_empty() {
+                    T1_BATCH[1].fetch_add(1, Relaxed);
+                }
+                reqs.extend(deferred.drain(..).map(|(ti, r, _)| (ti, r)));
+            } else if fresh > 0 {
+                T1_BATCH[0].fetch_add(1, Relaxed);
+                let now = Instant::now();
+                let mut keep = Vec::with_capacity(reqs.len());
+                for (ti, r) in reqs.drain(..) {
+                    if is_t1(&r) {
+                        deferred.push((ti, r, now));
+                    } else {
+                        keep.push((ti, r));
+                    }
+                }
+                reqs = keep;
             }
         }
         // Expansions and values, one call.
@@ -3397,7 +3437,36 @@ impl Worker<'_> {
 struct Group {
     tasks: Vec<Task>,
     inflight: Option<InFlight>,
+    /// Tier-1 sink value requests held back for a bigger tier-1 batch ([`t1_batch`]): (task, request, since).
+    deferred: Vec<(usize, Req, Instant)>,
 }
+
+/// Tier-1 batching (2026-11-04): a group holds its tier-1 sink value requests until it has `LATTICE_T1_MIN` of them
+/// or the oldest has waited `LATTICE_T1_WAIT_US` (default 3000), so most calls carry no tier-1 rows and skip the
+/// tier-1 replay (a fixed ~0.6-0.85 ms however few rows). 0 = off. `LATTICE_FLIP_WHAT=t1b`: on in arm 1 only.
+fn t1_batch() -> Option<(usize, std::time::Duration)> {
+    static V: std::sync::OnceLock<(usize, u64)> = std::sync::OnceLock::new();
+    let (k, us) = *V.get_or_init(|| {
+        let f = |n: &str, d: u64| {
+            std::env::var(n)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(d)
+        };
+        (
+            f("LATTICE_T1_MIN", 0) as usize,
+            f("LATTICE_T1_WAIT_US", 3000),
+        )
+    });
+    if k == 0 || (crate::lattice::flip_applies("t1b") && crate::lattice::flip_arm() == 0) {
+        return None;
+    }
+    Some((k, std::time::Duration::from_micros(us)))
+}
+
+/// Tier-1 batching: rounds that held their sink values back, and that sent them.
+pub static T1_BATCH: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// A submitted round: the call, and which task asked for each result.
 struct InFlight {
@@ -4130,6 +4199,11 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
             e[2].load(Relaxed) as f64 * 1e-9
         );
     }
+    eprintln!(
+        "  tier-1 batching (LATTICE_T1_MIN): {} rounds held sink values back, {} sent held ones",
+        T1_BATCH[0].load(Relaxed),
+        T1_BATCH[1].load(Relaxed)
+    );
     eprintln!(
         "  tier-1 NNUE hybrid (LATTICE_T1_NNUE): {} sink values from the CPU leaf net",
         crate::tier1::T1_NNUE_STATS.load(Relaxed)
