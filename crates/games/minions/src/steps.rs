@@ -72,7 +72,8 @@ pub(crate) type Oracle<'a> = &'a dyn Fn(u8) -> Known;
 #[derive(Clone, Debug)]
 pub struct StepState {
     /// Start-of-turn position, canonical (mover = side 0).
-    pub base: MinionsState,
+    /// Shared (2026-11-04 node slimming): every state of a turn has the same one.
+    pub base: std::sync::Arc<MinionsState>,
     /// Whether `base` is the real position rotated (the real mover is side 1).
     pub flipped: bool,
     pub spec: TurnSpec,
@@ -216,7 +217,7 @@ impl StepState {
         let flipped = real.side == 1;
         let base = real.canonical();
         let mut s = Self {
-            base,
+            base: std::sync::Arc::new(base),
             flipped,
             spec: TurnSpec::empty(),
             done: std::sync::Arc::new(TurnSpec::empty()),
@@ -236,18 +237,19 @@ impl StepState {
             return s;
         }
         let mut rng = s.rng(1);
-        s.enemies = bitboard::cells(side_bb(&s.base, 1)).collect();
-        s.enemies.shuffle(&mut rng);
+        let mut en: crate::arena::CellList = bitboard::cells(side_bb(&s.base, 1)).collect();
+        en.shuffle(&mut rng);
         // The necromancer's fate first: "kill it" ends the game, and "spare
         // it" keeps every later witness from winning its way past the rest.
-        if let Some(i) = s.enemies.iter().position(|&e| {
+        if let Some(i) = en.iter().position(|&e| {
             s.base
                 .piece_at(e)
                 .is_some_and(|(_, u)| u.stats().necromancer)
         }) {
-            let n = s.enemies.remove(i);
-            s.enemies.insert(0, n);
+            let n = en.remove(i);
+            en.insert(0, n);
         }
+        s.enemies = en;
         // Units that could in theory attack some enemy this turn decide first
         // (their moves constrain the rest most); shuffled within each group.
         let enemies = side_bb(&s.base, 1);
@@ -275,7 +277,7 @@ impl StepState {
         if self.flipped {
             self.base.rotated()
         } else {
-            self.base.clone()
+            (*self.base).clone()
         }
     }
 
@@ -1547,7 +1549,8 @@ impl StepState {
         }
         if let Some(real) = attack_part(&parent.base, &self.done) {
             let assumed = parent.base.ply + 1;
-            self.base.ply = self.base.ply + real.ply - assumed;
+            let ply = self.base.ply + real.ply - assumed;
+            std::sync::Arc::make_mut(&mut self.base).ply = ply;
         }
     }
 
@@ -1577,7 +1580,7 @@ impl StepState {
     /// The projected position and decision markers.
     pub fn view(&self) -> View {
         let mut v = View {
-            board: self.base.clone(),
+            board: (*self.base).clone(),
             dec_friend: 0,
             dec_enemy: 0,
             dec_spawn: 0,

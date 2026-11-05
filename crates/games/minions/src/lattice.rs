@@ -6186,3 +6186,21 @@ pub(crate) mod tests {
         eprintln!("dead nodes: {dead}");
     }
 }
+
+#[cfg(test)]
+mod size_tests {
+    #[test]
+    #[ignore]
+    fn print_sizes() {
+        eprintln!(
+            "LNode {} StepState {} MinionsState {} TurnSpec {} CellList {} Kid {} Key {}",
+            std::mem::size_of::<super::LNode>(),
+            std::mem::size_of::<crate::steps::StepState>(),
+            std::mem::size_of::<crate::game::MinionsState>(),
+            std::mem::size_of::<crate::turn::TurnSpec>(),
+            std::mem::size_of::<crate::arena::CellList>(),
+            std::mem::size_of::<super::Kid>(),
+            std::mem::size_of::<super::Key>()
+        );
+    }
+}
