@@ -3192,7 +3192,15 @@ impl Worker<'_> {
             let fresh = reqs.iter().filter(|(_, r)| is_t1(r)).count();
             let oldest = deferred.first().map(|d| d.2.elapsed());
             let others = reqs.len() - fresh;
-            let send = fresh + deferred.len() >= k
+            // `LATTICE_T1_EPOCH_US` > 0: every group releases at the same clock boundaries (one period), so the
+            // tier-1 rows of all groups meet in the same calls and the calls between carry none.
+            let ep = t1_epoch();
+            let epoch_turned = ep > 0
+                && deferred
+                    .first()
+                    .is_some_and(|d| epoch_of(d.2, ep) != epoch_of(Instant::now(), ep));
+            let send = (ep == 0 && fresh + deferred.len() >= k)
+                || epoch_turned
                 || oldest.is_some_and(|a| a >= wait)
                 || (others == 0 && fresh + deferred.len() > 0);
             if send {
@@ -3462,6 +3470,23 @@ fn t1_batch() -> Option<(usize, std::time::Duration)> {
         return None;
     }
     Some((k, std::time::Duration::from_micros(us)))
+}
+
+fn t1_epoch() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("LATTICE_T1_EPOCH_US")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// The release period `t` falls in (microseconds since the process's first call).
+fn epoch_of(t: Instant, period_us: u64) -> u64 {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let t0 = *T0.get_or_init(Instant::now);
+    t.saturating_duration_since(t0).as_micros() as u64 / period_us
 }
 
 /// Tier-1 batching: rounds that held their sink values back, and that sent them.
