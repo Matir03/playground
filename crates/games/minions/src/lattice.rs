@@ -658,6 +658,18 @@ pub struct Stats {
     pub qkids: Vec<(f64, f64)>,
 }
 
+/// `LATTICE_VL_SCALE` (2026-11-05, night114: 256 in flight cost 1.8x the tier-2 expansions of 16): the weight of a
+/// descent in flight in the quick-mode statistics (1 = a zero-value return, the default; 0 = invisible).
+pub fn vl_scale() -> f64 {
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("LATTICE_VL_SCALE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1.0)
+    })
+}
+
 thread_local! {
     /// Recycled per-kid buffers of dropped [`Stats`] (2026-11-03: zeroed allocations were ~7% of self-play CPU).
     static STATS_BUFS: std::cell::RefCell<Vec<Vec<(f64, f64)>>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -797,6 +809,8 @@ pub struct Lattice {
     /// at each base on their way and whether they diverged from it
     /// ([`SHADOW`]). Diagnostics only: the search is unchanged.
     pub shadow_quick: bool,
+    /// Weight of a descent in flight in the quick statistics (`t1x vls=`; [`vl_scale`] when NaN).
+    pub vl_scale: f64,
     /// A non-terminal sink's value is its last commitment's kid value (the
     /// tier-2 net's) instead of a tier-1 value call; it then has no trunk
     /// image until its own lattice computes one (plain descents only).
@@ -1465,6 +1479,7 @@ impl Lattice {
             taken_nodes: HashSet::new(),
             taking: false,
             shadow_quick: false,
+            vl_scale: f64::NAN,
             incremental: std::env::var("LATTICE_INCREMENTAL").map_or(true, |v| v != "0"),
             dlog: Vec::new(),
             depoch: 0,
@@ -2508,6 +2523,7 @@ impl Lattice {
         let slot = &*slot_m;
         let st = &mut c.st;
         let quick = self.quick;
+        let vls = self.vls();
         // Credit P's kids for an atom at commitments `xk` (the variables
         // decided there but not at P).
         let credit = |kids: &mut Vec<(f64, f64)>, xk: &Key, cn: f64, cw: f64| {
@@ -2547,6 +2563,7 @@ impl Lattice {
                     credit(&mut st.skids, xk, rn, rw);
                 }
                 if quick && (rn != 0.0 || rw != 0.0 || vl != 0.0) {
+                    let vl = vl * vls;
                     st.qn += rn + vl;
                     st.qw += rw;
                     credit(&mut st.qkids, xk, rn + vl, rw);
@@ -2732,7 +2749,10 @@ impl Lattice {
             if missing == 0 {
                 credit(&mut st, xk, extra, f64::from(xn.n), xn.w);
                 if self.quick && (xn.ret_n > 0 || xn.vl > 0) {
-                    let (cn, cw) = (f64::from(xn.ret_n + xn.vl), xn.ret_w);
+                    let (cn, cw) = (
+                        f64::from(xn.ret_n) + f64::from(xn.vl) * self.vls(),
+                        xn.ret_w,
+                    );
                     st.qn += cn;
                     st.qw += cw;
                     let mut e = extra;
@@ -3329,8 +3349,8 @@ impl Lattice {
                         Some(f) => f,
                         None => {
                             // Not counting this descent's own virtual loss.
-                            let own = f64::from(u8::from(cur.vl == n));
-                            self.stats(n).qn - own <= 0.0
+                            let own = f64::from(u8::from(cur.vl == n)) * self.vls();
+                            self.stats(n).qn - own <= 1e-9
                         }
                     };
                     if fresh {
@@ -3455,6 +3475,15 @@ impl Lattice {
     pub fn feed_energy(&mut self, n: u32, e: f32) {
         if e.is_finite() {
             self.nodes[n as usize].energy = Some(e);
+        }
+    }
+
+    /// The weight of a descent in flight in the quick statistics.
+    pub fn vls(&self) -> f64 {
+        if self.vl_scale.is_nan() {
+            vl_scale()
+        } else {
+            self.vl_scale
         }
     }
 

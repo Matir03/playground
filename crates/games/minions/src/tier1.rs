@@ -91,6 +91,8 @@ pub struct T1Params {
     /// `t1x tail=f`: end the search once a fraction f of its visits are backed up and none is left to start, dropping
     /// the ones in flight (0 = off: wait for all).
     pub tail_frac: f32,
+    /// `t1x vls=s`: the lattices' weight of a descent in flight in the quick statistics (NaN: LATTICE_VL_SCALE, else 1).
+    pub vl_scale: f64,
     /// Plain descents record quick's shadow choices ([`Lattice::shadow_quick`]).
     pub shadow_quick: bool,
     /// Thompson-sampling selection and widening instead of PUCT and
@@ -353,6 +355,7 @@ impl Default for T1Params {
             wx_ratio: 0.0,
             wx_min: 4,
             tail_frac: 0.0,
+            vl_scale: f64::NAN,
             shadow_quick: false,
             ts: false,
             ts_beta: 0.5,
@@ -1561,6 +1564,7 @@ impl Tier1 {
             l.inhibit_repeats = self.params.t2_inhibit;
             l.take_mode = self.params.t2_take;
             l.shadow_quick = self.params.shadow_quick;
+            l.vl_scale = self.params.vl_scale;
             l.sink_from_kid = self.params.sink_from_kid;
             let root = &mut self.nodes[0];
             if let Some(v) = l.terminal {
@@ -1840,6 +1844,7 @@ impl Tier1 {
                 l.inhibit_repeats = self.params.t2_inhibit;
                 l.take_mode = self.params.t2_take;
                 l.shadow_quick = self.params.shadow_quick;
+                l.vl_scale = self.params.vl_scale;
                 l.sink_from_kid = self.params.sink_from_kid;
                 if l.terminal.is_some() {
                     // The parent's lattice scores such turns itself, so a
