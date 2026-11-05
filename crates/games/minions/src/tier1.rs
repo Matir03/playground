@@ -80,6 +80,10 @@ pub struct T1Params {
     pub widen_cap: u32,
     /// `t1x vlq=w`: in-flight visits weigh on a power-mean child's Q in selection (w losses each; 0 = off).
     pub vl_q: f32,
+    /// `t1x ifr=R`: in-flight cap of `visits_done / R`, at least `if_min` (`t1x ifm=`, default 16), at most the
+    /// search's in-flight (0 = off).
+    pub if_ratio: f32,
+    pub if_min: u32,
     /// Plain descents record quick's shadow choices ([`Lattice::shadow_quick`]).
     pub shadow_quick: bool,
     /// Thompson-sampling selection and widening instead of PUCT and
@@ -337,6 +341,8 @@ impl Default for T1Params {
             t1_nnue: None,
             widen_cap: 0,
             vl_q: 0.0,
+            if_ratio: 0.0,
+            if_min: 16,
             shadow_quick: false,
             ts: false,
             ts_beta: 0.5,
@@ -1977,7 +1983,16 @@ impl Tier1 {
             // request (handed in once: a busy node makes the next pass Wait).
             let mut reqs = Vec::new();
             loop {
-                while vis.len() < inflight.max(1) && open(started) {
+                // `t1x ifr=R` (2026-11-05): at most visits_done / R in flight (at least `if_min`), so a search gets
+                // enough feedback rounds: equal-visit matches lost at visits / in-flight 12.5, were even at 25 and 50
+                let cap = if self.params.if_ratio > 0.0 {
+                    let c =
+                        (f64::from(self.visits_done) / f64::from(self.params.if_ratio)) as usize;
+                    c.max(self.params.if_min as usize).min(inflight)
+                } else {
+                    inflight
+                };
+                while vis.len() < cap.max(1) && open(started) {
                     vis.push(self.visit());
                     started += 1;
                 }
