@@ -1843,7 +1843,7 @@ pub fn lattice_turn_logged(
             "secs": t0.elapsed().as_secs_f64(),
             // in-flight diagnostics (2026-11-05)
             "t1": {"nodes": t.nodes.len(), "widenings": t.stats.widenings, "dropped": t.stats.widen_dropped,
-                   "abandoned": t.stats.widen_abandoned, "waits": t.stats.waits, "expand_rows": t.stats.expand_rows,
+                   "abandoned": t.stats.widen_abandoned, "waits": t.stats.waits, "tail_dropped": t.stats.tail_dropped, "expand_rows": t.stats.expand_rows,
                    "value_rows": t.stats.value_rows, "eval_calls": t.stats.eval_calls,
                    "max_depth": t.max_depth()},
             "cands": cands,

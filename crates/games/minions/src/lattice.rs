@@ -3458,6 +3458,11 @@ impl Lattice {
         }
     }
 
+    /// Virtual losses held by descents in flight, summed over nodes (tests).
+    pub fn vl_total(&self) -> u32 {
+        self.nodes.iter().map(|n| n.vl).sum()
+    }
+
     /// Give up descent `cur`: drop its virtual loss.
     pub fn abandon(&mut self, cur: &mut Cursor) {
         self.move_vl(cur, NONE);

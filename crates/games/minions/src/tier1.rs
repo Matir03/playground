@@ -88,6 +88,9 @@ pub struct T1Params {
     /// visits / R); further visits widen it (beyond progressive widening) or wait (0 = off).
     pub wx_ratio: f32,
     pub wx_min: u32,
+    /// `t1x tail=f`: end the search once a fraction f of its visits are backed up and none is left to start, dropping
+    /// the ones in flight (0 = off: wait for all).
+    pub tail_frac: f32,
     /// Plain descents record quick's shadow choices ([`Lattice::shadow_quick`]).
     pub shadow_quick: bool,
     /// Thompson-sampling selection and widening instead of PUCT and
@@ -349,6 +352,7 @@ impl Default for T1Params {
             if_min: 16,
             wx_ratio: 0.0,
             wx_min: 4,
+            tail_frac: 0.0,
             shadow_quick: false,
             ts: false,
             ts_beta: 0.5,
@@ -487,6 +491,8 @@ pub struct T1Stats {
     pub visits: u64,
     /// Visit advances that had to wait (run_until), for in-flight diagnostics (2026-11-05).
     pub waits: u64,
+    /// Visits dropped at the end of a search ([`T1Params::tail_frac`]).
+    pub tail_dropped: u64,
     /// Widening descents stopped early ([`T1Params::abort_z`]).
     pub widen_early_aborted: u64,
     /// Options chosen ([`T1Params::widen_option`]).
@@ -1380,6 +1386,22 @@ impl Tier1 {
         nd.widening > 0 && !nd.widen_done && (nd.children.len() as f64) < k
     }
 
+    /// Give up the visits in `vis` (between rounds: none has a request outstanding): their widenings' tier-2 descents
+    /// drop their virtual losses, their paths' virtual losses go, and nothing is backed up.
+    pub fn drop_visits(&mut self, vis: &mut Vec<Visit>) {
+        for mut v in vis.drain(..) {
+            if let Some((wt, mut cur, _)) = v.widen.take() {
+                self.nodes[wt as usize]
+                    .lattice
+                    .as_mut()
+                    .expect("lattice")
+                    .abandon(&mut cur);
+                self.nodes[wt as usize].widening -= 1;
+            }
+            self.end_visit(&v);
+        }
+    }
+
     /// The deepest tier-1 node below the root (root = 0).
     pub fn max_depth(&self) -> usize {
         let mut best = 0;
@@ -2036,6 +2058,20 @@ impl Tier1 {
                     sizes.iter().max().unwrap_or(&0),
                     sizes.first().unwrap_or(&0)
                 );
+            }
+            // `t1x tail=f` (2026-11-05): once every visit has started and a fraction f of the budget is backed up (or a
+            // deadline has passed), drop the stragglers instead of waiting on their long tier-2 descents: a wide search's
+            // end otherwise waits on its slowest visits (hang112: in flight 51 -> 9 over two minutes).
+            if self.params.tail_frac > 0.0
+                && !vis.is_empty()
+                && !open(started)
+                && (deadline.is_some_and(|d| std::time::Instant::now() >= d)
+                    || f64::from(self.visits_done)
+                        >= f64::from(self.params.tail_frac) * f64::from(visits))
+            {
+                self.stats.tail_dropped += vis.len() as u64;
+                self.drop_visits(&mut vis);
+                return Ok(started);
             }
             // Advance every visit until none finishes; the rest wait on a
             // request (handed in once: a busy node makes the next pass Wait).
@@ -3700,6 +3736,36 @@ mod tests {
 
     /// Several visits in flight, fed in rounds: the same invariants hold,
     /// and every virtual loss and widening count is gone at the end.
+    /// `tail=f` drops the visits still in flight at the end: no virtual loss, widening count or lattice virtual
+    /// visit is left behind, and the tree's counts stay consistent.
+    #[test]
+    fn tier1_tail_drop_clean() {
+        let s = StepState::begin(&MinionsState::with_bid(0), 5);
+        let p = T1Params {
+            tail_frac: 0.8,
+            ..T1Params::default()
+        };
+        let mut t = Tier1::new(s, p);
+        t.run_inflight(&HashLatticeEval, 400, 64).unwrap();
+        assert!(t.best_child().is_some());
+        for (i, nd) in t.nodes.iter().enumerate() {
+            assert_eq!(nd.widening, 0, "node {i}");
+            assert_eq!(nd.inflight, 0, "node {i}");
+            if nd.terminal.is_none() {
+                let kids: u32 = nd.children.iter().map(|&c| t.nodes[c as usize].n).sum();
+                assert_eq!(nd.n, 1 + kids, "node {i}");
+            }
+            if let Some(l) = nd.lattice.as_ref() {
+                assert_eq!(l.vl_total(), 0, "node {i}: lattice virtual losses left");
+            }
+        }
+        assert_eq!(t.root_inflight, 0);
+        eprintln!(
+            "tail dropped {} of 400, {:?}",
+            t.stats.tail_dropped, t.stats.visits
+        );
+    }
+
     /// A search that adopts the lattice of the turn just played (as
     /// `latgen` does) widens its root, and its children are distinct turns.
     /// (Widening once asked the lattice whether a sink was new; an adopted
