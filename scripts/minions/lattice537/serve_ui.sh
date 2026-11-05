@@ -2,7 +2,7 @@
 # The lattice player for the UI (bot vs human / bot vs bot), with the best single-game settings found 2026-11-05 (overnight.md, sgq122,
 # m116, m120): CUDA graphs (serve now defaults them on; 3.3x), p=16 backup (scales with visits), 64 in flight + drop end stragglers
 # (tail .95; ~free in strength at 3200, 1.7x faster), 3200 visits a turn (~1.2-1.5 s/turn on this laptop). The panel can change visits.
-# Below ~1600 visits use bp=inf (max) and ifr=12 (in-flight ramp) instead: high fixed in-flight hurts small budgets.
+# Keep in flight <= visits/50 (64 at 3200; at 1600 use 32 -- 64 pooled 0.42 there). Below ~1600 visits use bp=inf (max) and ifr=12.
 # Usage: scripts/minions/lattice537/serve_ui.sh [net dir] [visits]
 cd /home/matir/playground
 source scripts/ort-env.sh > /dev/null 2>&1
