@@ -1111,6 +1111,29 @@ pub fn t1_cmp_on() -> bool {
 /// Tier-1 lattices built below the root (their turn's trunk is needed) -- compare with sink values fed.
 pub static T1_LATTICES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The stages inheritance applies to: `LATTICE_INHERIT_STAGES` (letters f, m, s; default "s"); arm 1 of
+/// `LATTICE_FLIP_WHAT=sx` uses `LATTICE_INHERIT_STAGES2` (2026-11-04: moves and fates as well as spawns).
+fn inherit_stage(st: Stage) -> bool {
+    static V: std::sync::OnceLock<([bool; 3], [bool; 3])> = std::sync::OnceLock::new();
+    let (a, b) = *V.get_or_init(|| {
+        let p = |v: String| [v.contains('f'), v.contains('m'), v.contains('s')];
+        let a = p(std::env::var("LATTICE_INHERIT_STAGES").unwrap_or_else(|_| "s".into()));
+        let b = std::env::var("LATTICE_INHERIT_STAGES2").map_or(a, p);
+        (a, b)
+    });
+    let m = if flip_applies("sx") && flip_arm() == 1 {
+        b
+    } else {
+        a
+    };
+    match st {
+        Stage::Fates => m[0],
+        Stage::Moves => m[1],
+        Stage::Spawns => m[2],
+        Stage::Terminal => false,
+    }
+}
+
 /// Expansions taken by spawn-prior inheritance.
 pub static INHERIT_STATS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -1891,14 +1914,15 @@ impl Lattice {
             return None;
         }
         let nd = &self.nodes[n as usize];
-        if nd.state.stage != Stage::Spawns || nd.kids.is_empty() {
+        if !inherit_stage(nd.state.stage) || nd.kids.is_empty() {
             return None;
         }
         let Some(&(p, k)) = nd.parents.first() else {
             return None;
         };
         let pn = &self.nodes[p as usize];
-        if pn.state.stage != Stage::Spawns || !pn.expanded || pn.state.flipped != nd.state.flipped {
+        if pn.state.stage != nd.state.stage || !pn.expanded || pn.state.flipped != nd.state.flipped
+        {
             return None;
         }
         let mut logits = Vec::with_capacity(nd.kids.len());
