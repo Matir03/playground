@@ -3,7 +3,7 @@
 # (LATTICE_PIPE=0, LATTICE_MIN_ROWS 1536, wait cap 25 ms) fed by 32 games x 48 in flight (1536 descents) and tier-1 rows
 # released in 15 ms epochs, vs A = production (24 x 16, adaptive pipeline). si on both; 180 s runs, mirrored A B B A A B.
 cd /home/matir/playground
-while pgrep -x t1h94.sh > /dev/null; do sleep 20; done
+while pgrep -x t1src96.sh > /dev/null; do sleep 20; done
 source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; O=$D/nnue8; G=$D/nets/gen1365; R=$O/results.txt
 SP=/tmp/claude-1002/-home-matir-playground/4f13305c-c279-48f0-a72f-0d38b0f34cbe/scratchpad

@@ -325,6 +325,10 @@ fn pipe_scale() -> f64 {
     }
 }
 
+/// Tier-1 rows by source (2026-11-04): values asked for, trunk rows for expansions without a trunk, expansion
+/// requests without a trunk, submits.
+pub static T1_SRC: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 /// `LATTICE_PIPE` fires: [GPU idle, wave reached, cap, full].
 pub static PIPE_FIRES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The adaptive wave (rows), for the report.
@@ -1535,6 +1539,8 @@ impl LatticeEval for OrtLatticeEval {
             }
             b.n1 += 1;
         }
+        T1_SRC[0].fetch_add(b.n1 as u64, Relaxed);
+        T1_SRC[3].fetch_add(1, Relaxed);
         let mut root_row: HashMap<*const StepState, usize> = HashMap::new();
         let mut root_key: HashMap<*const StepState, u128> = HashMap::new();
         let cache = self.cache.clone().filter(|_| T2_CACHE_ON.load(Relaxed));
@@ -1581,9 +1587,11 @@ impl LatticeEval for OrtLatticeEval {
                     TrunkSrc::Given(t.clone())
                 }
                 None => {
+                    T1_SRC[2].fetch_add(1, Relaxed);
                     let row = *root_row
                         .entry(r.root as *const StepState)
                         .or_insert_with(|| {
+                            T1_SRC[1].fetch_add(1, Relaxed);
                             if lv {
                                 push_lview(r.root, &mut b.ridx, &mut b.rscal);
                             } else {

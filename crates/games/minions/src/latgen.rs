@@ -4231,6 +4231,16 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
             e[2].load(Relaxed) as f64 * 1e-9
         );
     }
+    {
+        let t = &crate::lattice_ort::T1_SRC;
+        eprintln!(
+            "  tier-1 rows by source: {} values, {} trunk rows (for {} trunk-less expansion requests), over {} submits",
+            t[0].load(Relaxed),
+            t[1].load(Relaxed),
+            t[2].load(Relaxed),
+            t[3].load(Relaxed)
+        );
+    }
     eprintln!(
         "  tier-1 batching (LATTICE_T1_MIN): {} rounds held sink values back, {} sent held ones",
         T1_BATCH[0].load(Relaxed),
