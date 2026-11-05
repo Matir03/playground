@@ -1287,7 +1287,7 @@ impl Drop for Lattice {
 /// Memory accounting categories ([`Lattice::mem`]): node structs, state
 /// heap vectors, cached options, kids, witness exceptions, parent lists,
 /// index and lattice-level lists, trunk images (shared ones split).
-pub const MEM_NAMES: [&str; 12] = [
+pub const MEM_NAMES: [&str; 16] = [
     "nodes",
     "state-vecs",
     "opts",
@@ -1300,11 +1300,15 @@ pub const MEM_NAMES: [&str; 12] = [
     "pool",
     "nogoods",
     "touched",
+    "arena-held",
+    "cidx+tkeys",
+    "maps",
+    "lattice-structs",
 ];
 
 /// Live bytes per category, summed by the workers' periodic scans.
-pub static MEM: [std::sync::atomic::AtomicU64; 12] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+pub static MEM: [std::sync::atomic::AtomicU64; 16] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
 fn trunk_bytes(t: &Option<Trunk>) -> f64 {
     t.as_ref().map_or(0.0, |a| {
@@ -1314,7 +1318,7 @@ fn trunk_bytes(t: &Option<Trunk>) -> f64 {
 
 impl Lattice {
     /// Bytes this lattice holds, by [`MEM_NAMES`] category, added to `out`.
-    pub fn mem(&self, out: &mut [f64; 12]) {
+    pub fn mem(&self, out: &mut [f64; 16]) {
         out[0] += (self.nodes.len() * std::mem::size_of::<LNode>()) as f64;
         out[8] +=
             ((self.nodes.capacity() - self.nodes.len()) * std::mem::size_of::<LNode>()) as f64;
@@ -1332,6 +1336,14 @@ impl Lattice {
         out[9] += (self.pool.capacity() * 8 + self.pool_seen.capacity() * 9) as f64;
         out[10] += (self.nogoods.capacity() * std::mem::size_of::<Key>()) as f64;
         out[11] += (self.touched.capacity() * 4) as f64;
+        // (2026-11-04) arena chunks in full (kids / wit-ex / parents above are their used part), the commitment
+        // index, maps, the struct itself
+        out[12] += self.arena.reserved() as f64;
+        out[13] += (self.tkeys.capacity() * std::mem::size_of::<Key>()) as f64
+            + self.cidx.capacity() as f64 * 40.0
+            + self.cidx.values().map(|v| v.capacity() * 4).sum::<usize>() as f64;
+        out[14] += (self.q_ewma.capacity() * 16 + self.sink_fb.capacity() * 12) as f64;
+        out[15] += std::mem::size_of::<Lattice>() as f64;
         out[7] += trunk_bytes(&self.trunk);
     }
 

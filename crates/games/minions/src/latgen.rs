@@ -3064,7 +3064,7 @@ impl Worker<'_> {
         let mut started = 0usize;
         let mut g = 0;
         let mut scanned = Instant::now();
-        let mut mine = [0f64; 12];
+        let mut mine = [0f64; 16];
         while !stop.load(Relaxed) {
             while started < self.cfg.games
                 && (ramp == 0.0
@@ -3076,7 +3076,7 @@ impl Worker<'_> {
             if std::env::var_os("LATGEN_MEM").is_some() && scanned.elapsed().as_secs_f64() > 10.0 {
                 // Memory accounting: this worker's live searches, by category.
                 scanned = Instant::now();
-                let mut m = [0f64; 12];
+                let mut m = [0f64; 16];
                 for grp in &groups {
                     for t in &grp.tasks {
                         match t {
@@ -3088,7 +3088,7 @@ impl Worker<'_> {
                         }
                     }
                 }
-                for i in 0..12 {
+                for i in 0..16 {
                     let (new, old) = (m[i] as i64, mine[i] as i64);
                     if new >= old {
                         crate::lattice::MEM[i].fetch_add((new - old) as u64, Relaxed);
