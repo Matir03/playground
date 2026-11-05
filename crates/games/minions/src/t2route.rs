@@ -262,7 +262,21 @@ impl T2Route {
         WALK_EVAL_STATS[2].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
     }
 
-    /// The NNUE's value of `node` itself (its own stage's value stack; for a complete turn, the leaf stack).
+    /// The value of `node` from layer stack `b` (3: a complete turn -- a lattice sink, which is the next turn's
+    /// start, so [`Self::own_value`] would read the fates stack).
+    pub fn stack_value(&self, node: &StepState, b: usize) -> f32 {
+        let net = &self.net;
+        CX.with(|c| {
+            let mut c = c.borrow_mut();
+            let cx = c.get_or_insert_with(|| Cx::new(net));
+            cx.last = None;
+            let nf = feats_of(node);
+            net.refresh(&nf, &mut cx.acc);
+            sigmoid(net.eval(self.isa, &cx.acc, b, &mut cx.sc))
+        })
+    }
+
+    /// The NNUE's value of `node` itself (its own stage's value stack).
     pub fn own_value(&self, node: &StepState) -> f32 {
         let net = &self.net;
         CX.with(|c| {

@@ -2,7 +2,7 @@
 # t1n84 (after t1d83): tier-1 NNUE hybrid with the better distilled leaf net (holdout corr): 1. in-process flip t1n (60 s arms, 600 s);
 # 2. strength t1x t1n=1 vs 0 at 800 visits each, 3 seeds x 64 (si on both).
 cd /home/matir/playground
-while pgrep -x t1d83.sh > /dev/null; do sleep 20; done
+
 source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; O=$D/nnue8; S=scripts/minions/lattice537; G=$D/nets/gen1365; R=$O/results.txt
 SP=/tmp/claude-1002/-home-matir-playground/4f13305c-c279-48f0-a72f-0d38b0f34cbe/scratchpad

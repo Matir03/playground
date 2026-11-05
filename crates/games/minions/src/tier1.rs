@@ -1572,7 +1572,8 @@ impl Tier1 {
                         // trunk is computed in the first tier-2 call of the turn's lattice, if one is ever built.
                         if t1_nnue_on() {
                             if let Some(rt) = crate::t2route::t1_global() {
-                                let v = rt.own_value(&self.lattice(wt).nodes[n as usize].state);
+                                let v =
+                                    rt.stack_value(&self.lattice(wt).nodes[n as usize].state, 3);
                                 self.feed_sink_value(
                                     wt,
                                     n,
