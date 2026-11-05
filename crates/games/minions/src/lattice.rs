@@ -1089,6 +1089,20 @@ pub fn set_nnue_walk_tl(v: Option<bool>) {
 /// n, sums x, y, xx, yy, xy, |x - y|, |x - (1 - y)|.
 pub static T1_CMP: std::sync::Mutex<[f64; 8]> = std::sync::Mutex::new([0.0; 8]);
 
+/// `T1_DUMP=<path>`: every tier-1 sink value as an NNUE training row (see [`Lattice::feed_value`]).
+pub fn t1_dump() -> Option<&'static std::sync::Mutex<std::io::BufWriter<std::fs::File>>> {
+    static D: std::sync::OnceLock<Option<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>> =
+        std::sync::OnceLock::new();
+    D.get_or_init(|| {
+        let p = std::env::var("T1_DUMP").ok()?;
+        Some(std::sync::Mutex::new(std::io::BufWriter::with_capacity(
+            1 << 20,
+            std::fs::File::create(p).ok()?,
+        )))
+    })
+    .as_ref()
+}
+
 pub fn t1_cmp_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("T1_CMP").is_ok_and(|v| v == "1"))
@@ -2048,6 +2062,25 @@ impl Lattice {
     /// Record sink `n`'s value (`v` for the sink's own mover) and trunk.
     pub fn feed_value(&mut self, n: u32, out: &ValueOut) {
         let v = out.v;
+        if let Some(d) = t1_dump() {
+            // NNUE distillation rows (n8train.py format): bucket 3 (complete turn), the sink's features, tier-1 value
+            let mut act = Vec::with_capacity(crate::steps::MAX_ACTIVE);
+            let mut sc = [0f32; crate::steps::N_SCALARS];
+            crate::lview::node_features(&self.nodes[n as usize].state, &mut act, &mut sc);
+            act.truncate(crate::steps::MAX_ACTIVE);
+            let mut buf: Vec<u8> = Vec::with_capacity(crate::randwiden::DUMP_ROW);
+            buf.push(3);
+            buf.push(act.len() as u8);
+            for k in 0..crate::steps::MAX_ACTIVE {
+                buf.extend_from_slice(&act.get(k).copied().unwrap_or(0).to_le_bytes());
+            }
+            for x in sc {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+            buf.extend_from_slice(&v.to_le_bytes());
+            use std::io::Write;
+            let _ = d.lock().unwrap().write_all(&buf);
+        }
         if t1_cmp_on() {
             if let Some(rt) = crate::t2route::global() {
                 let nv = f64::from(rt.own_value(&self.nodes[n as usize].state));

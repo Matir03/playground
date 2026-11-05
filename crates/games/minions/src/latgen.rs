@@ -4130,6 +4130,10 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
             e[2].load(Relaxed) as f64 * 1e-9
         );
     }
+    if let Some(d) = crate::lattice::t1_dump() {
+        use std::io::Write;
+        let _ = d.lock().unwrap().flush();
+    }
     {
         let m = *crate::lattice::T1_CMP.lock().unwrap();
         let n = m[0].max(1.0);
