@@ -3188,7 +3188,14 @@ impl Worker<'_> {
         }
         // tier-1 batching: hold sink values back until enough are waiting (or the oldest has waited long enough)
         if let Some((k, wait)) = t1_batch() {
-            let is_t1 = |r: &Req| matches!(r, Req::T1Value { n, .. } if *n != NONE);
+            // `LATTICE_T1_ALL=1`: every value request (openings' and rooted searches' sinks, node values), not only
+            // tier-1 search sinks
+            let all = t1_all();
+            let is_t1 = |r: &Req| match r {
+                Req::T1Value { n, .. } => all || *n != NONE,
+                Req::LatValue { .. } => all,
+                Req::Expand { .. } => false,
+            };
             let fresh = reqs.iter().filter(|(_, r)| is_t1(r)).count();
             let oldest = deferred.first().map(|d| d.2.elapsed());
             let others = reqs.len() - fresh;
@@ -3474,6 +3481,11 @@ fn t1_batch() -> Option<(usize, std::time::Duration)> {
 
 /// `LATTICE_T1_HOLD_IDLE=1`: keep holding even when the group has nothing else to send (its round is then an empty
 /// call, a one-call delay); the wait cap still releases.
+fn t1_all() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("LATTICE_T1_ALL").is_ok_and(|v| v == "1"))
+}
+
 fn t1_hold_idle() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("LATTICE_T1_HOLD_IDLE").is_ok_and(|v| v == "1"))
