@@ -1942,6 +1942,11 @@ async fn main() -> anyhow::Result<()> {
             lattice_http,
         } => {
             if let Some(spec) = lattice_net {
+                // CUDA graphs on unless set (2026-11-05: a single game is 3.3x faster with them; matches had them via
+                // chunked_match.py, the UI did not)
+                if std::env::var_os("LATTICE_CUDA_GRAPH").is_none() {
+                    std::env::set_var("LATTICE_CUDA_GRAPH", "1");
+                }
                 minions_engine::steps::LAZY_WITNESS.store(true, std::sync::atomic::Ordering::Relaxed);
                 // A bare dir: the cycle's gate settings (start_cycle.sh's PW_SPEC, VPRIOR).
                 let spec = if spec.contains(':') { spec } else { format!("pw=16/0.5:vprior=100:{spec}") };
@@ -2846,6 +2851,10 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Cmd::StepsMatch { a, b, pairs, opening_turns, handicap, even_bid, opening_max, opening_decay, ep, seed, expansions, expansions_b, power, power_b, heads, threads, two_tier_a, two_tier_b, t2_c, t2_retries, t2_widen, n1, n1_b, lattice_inflight, lattice_inflight_b, no_lazy_witness, game_log, shadow, openings } => {
+            // CUDA graphs on unless set (as chunked_match.py does; 2026-11-05)
+            if std::env::var_os("LATTICE_CUDA_GRAPH").is_none() {
+                std::env::set_var("LATTICE_CUDA_GRAPH", "1");
+            }
             minions_engine::steps::LAZY_WITNESS.store(!no_lazy_witness, std::sync::atomic::Ordering::Relaxed);
             if let Some(p) = &game_log {
                 minions_engine::stepsp::set_match_log(std::path::Path::new(p))?;
