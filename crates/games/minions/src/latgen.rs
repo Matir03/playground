@@ -3202,7 +3202,7 @@ impl Worker<'_> {
             let send = (ep == 0 && fresh + deferred.len() >= k)
                 || epoch_turned
                 || oldest.is_some_and(|a| a >= wait)
-                || (others == 0 && fresh + deferred.len() > 0);
+                || (others == 0 && fresh + deferred.len() > 0 && !t1_hold_idle());
             if send {
                 if !deferred.is_empty() {
                     T1_BATCH[1].fetch_add(1, Relaxed);
@@ -3470,6 +3470,13 @@ fn t1_batch() -> Option<(usize, std::time::Duration)> {
         return None;
     }
     Some((k, std::time::Duration::from_micros(us)))
+}
+
+/// `LATTICE_T1_HOLD_IDLE=1`: keep holding even when the group has nothing else to send (its round is then an empty
+/// call, a one-call delay); the wait cap still releases.
+fn t1_hold_idle() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("LATTICE_T1_HOLD_IDLE").is_ok_and(|v| v == "1"))
 }
 
 fn t1_epoch() -> u64 {
