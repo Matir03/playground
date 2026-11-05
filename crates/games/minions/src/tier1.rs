@@ -95,6 +95,8 @@ pub struct T1Params {
     pub vl_scale: f64,
     /// `t1x lwc=K`: at most K widenings in flight per tier-1 node; further visits choose among its children (0 = off).
     pub lattice_wcap: u32,
+    /// `t1x rpar=K`: the lattice player runs K searches of n1/K visits on K threads, merged at the root (stepsp).
+    pub root_par: u32,
     /// Plain descents record quick's shadow choices ([`Lattice::shadow_quick`]).
     pub shadow_quick: bool,
     /// Thompson-sampling selection and widening instead of PUCT and
@@ -359,6 +361,7 @@ impl Default for T1Params {
             tail_frac: 0.0,
             vl_scale: f64::NAN,
             lattice_wcap: 0,
+            root_par: 1,
             shadow_quick: false,
             ts: false,
             ts_beta: 0.5,

@@ -1747,9 +1747,31 @@ pub fn lattice_turn_logged(
         }
         Some(G(done))
     });
+    // `t1x rpar=K` (2026-11-05, single-game CPU bound once CUDA graphs are on): K searches of n1/K visits on K threads
+    // (different turn-order salts), sharing the evaluator; their root children are merged by the position they reach.
+    let mut extra: Vec<crate::tier1::Tier1> = Vec::new();
+    let k = lp.params.root_par.max(1) as usize;
     if lp.secs > 0.0 {
         let dl = t0 + std::time::Duration::from_secs_f64(lp.secs);
         t.run_until(lp.eval.as_ref(), u32::MAX, lp.inflight, Some(dl))?;
+    } else if k > 1 {
+        let n = (lp.n1 / k as u32).max(1);
+        extra = std::thread::scope(|sc| -> anyhow::Result<Vec<crate::tier1::Tier1>> {
+            let hs: Vec<_> = (1..k)
+                .map(|i| {
+                    let mut st = start.clone();
+                    st.salt ^= (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    let (p, ev, inf) = (lp.params.clone(), lp.eval.clone(), lp.inflight);
+                    sc.spawn(move || -> anyhow::Result<crate::tier1::Tier1> {
+                        let mut tt = crate::tier1::Tier1::new(st, p);
+                        tt.run_inflight(ev.as_ref(), n, inf)?;
+                        Ok(tt)
+                    })
+                })
+                .collect();
+            t.run_inflight(lp.eval.as_ref(), n, lp.inflight)?;
+            hs.into_iter().map(|h| h.join().expect("root-parallel search panicked")).collect()
+        })?;
     } else {
         t.run_inflight(lp.eval.as_ref(), lp.n1, lp.inflight)?;
     }
@@ -1809,6 +1831,31 @@ pub fn lattice_turn_logged(
             real.render()
         )
     })?;
+    // root-parallel merge: visits summed over the searches by the position each root child reaches
+    let mut b = b;
+    let mut merged_pick: Option<crate::game::MinionsState> = None;
+    if !extra.is_empty() {
+        let mut agg: std::collections::HashMap<u128, (u64, f64, crate::game::MinionsState)> = std::collections::HashMap::new();
+        for tt in std::iter::once(&t).chain(extra.iter()) {
+            for &c in &tt.nodes[0].children {
+                let nd = &tt.nodes[c as usize];
+                let rb = nd.state.real_base();
+                let e = agg.entry(rb.key()).or_insert((0, 0.0, rb));
+                e.0 += u64::from(nd.n);
+                e.1 += nd.q() * f64::from(nd.n);
+            }
+        }
+        if let Some((key, _)) = agg
+            .iter()
+            .max_by(|a, b| (a.1 .0, a.1 .1).partial_cmp(&(b.1 .0, b.1 .1)).unwrap_or(std::cmp::Ordering::Equal))
+        {
+            let key = *key;
+            match t.nodes[0].children.iter().copied().find(|&c| t.nodes[c as usize].state.real_base().key() == key) {
+                Some(c) => b = c,
+                None => merged_pick = agg.remove(&key).map(|x| x.2),
+            }
+        }
+    }
     let log = match_logging().then(|| {
         use crate::lattice_ui::turn_label;
         let root = &t.nodes[0];
@@ -1850,7 +1897,7 @@ pub fn lattice_turn_logged(
             "played": turn_label(&root.state, &t.nodes[b as usize].state),
         })
     });
-    Ok((t.nodes[b as usize].state.real_base(), log))
+    Ok((merged_pick.unwrap_or_else(|| t.nodes[b as usize].state.real_base()), log))
 }
 
 impl Player {
