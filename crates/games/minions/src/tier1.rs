@@ -99,6 +99,8 @@ pub struct T1Params {
     pub root_par: u32,
     /// `t1x plat=W`: lattice steps of the visits in flight on up to W threads per round ([`Tier1::prefetch`]; 0/1 = off).
     pub par_lattice: u32,
+    /// `t1x frr=1`: the lattices' quick-mode freshness counts completed returns only ([`Lattice::fresh_ret`]).
+    pub fresh_ret: bool,
     /// Plain descents record quick's shadow choices ([`Lattice::shadow_quick`]).
     pub shadow_quick: bool,
     /// Thompson-sampling selection and widening instead of PUCT and
@@ -365,6 +367,7 @@ impl Default for T1Params {
             lattice_wcap: 0,
             root_par: 1,
             par_lattice: 0,
+            fresh_ret: false,
             shadow_quick: false,
             ts: false,
             ts_beta: 0.5,
@@ -1670,6 +1673,7 @@ impl Tier1 {
             l.take_mode = self.params.t2_take;
             l.shadow_quick = self.params.shadow_quick;
             l.vl_scale = self.params.vl_scale;
+            l.fresh_ret = self.params.fresh_ret;
             l.sink_from_kid = self.params.sink_from_kid;
             let root = &mut self.nodes[0];
             if let Some(v) = l.terminal {
@@ -1959,6 +1963,7 @@ impl Tier1 {
                 l.take_mode = self.params.t2_take;
                 l.shadow_quick = self.params.shadow_quick;
                 l.vl_scale = self.params.vl_scale;
+                l.fresh_ret = self.params.fresh_ret;
                 l.sink_from_kid = self.params.sink_from_kid;
                 if l.terminal.is_some() {
                     // The parent's lattice scores such turns itself, so a

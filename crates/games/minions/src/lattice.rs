@@ -811,6 +811,8 @@ pub struct Lattice {
     pub shadow_quick: bool,
     /// Weight of a descent in flight in the quick statistics (`t1x vls=`; [`vl_scale`] when NaN).
     pub vl_scale: f64,
+    /// Quick mode: freshness from completed returns only (`t1x frr=1`; see [`Lattice::select_quick`]).
+    pub fresh_ret: bool,
     /// A non-terminal sink's value is its last commitment's kid value (the
     /// tier-2 net's) instead of a tier-1 value call; it then has no trunk
     /// image until its own lattice computes one (plain descents only).
@@ -1480,6 +1482,7 @@ impl Lattice {
             taking: false,
             shadow_quick: false,
             vl_scale: f64::NAN,
+            fresh_ret: false,
             incremental: std::env::var("LATTICE_INCREMENTAL").map_or(true, |v| v != "0"),
             dlog: Vec::new(),
             depoch: 0,
@@ -2901,7 +2904,20 @@ impl Lattice {
                 best = Some(i);
             }
         }
-        best.map(|i| (i, st.qkids[i].0 <= 0.0))
+        // `t1x frr=1` (2026-11-05): a fresh base is one without completed returns, whatever is in flight through it
+        // (the virtual losses still steer selection): concurrent descents otherwise make each other's bases non-fresh and
+        // descend plainly (night114: 1.8x the expansions per turn at 256 in flight; vls=0 cut them to 0.6x but piled up)
+        let fresh_ret = self.fresh_ret;
+        best.map(|i| {
+            (
+                i,
+                if fresh_ret {
+                    st.skids[i].0 <= 0.0
+                } else {
+                    st.qkids[i].0 <= 0.0
+                },
+            )
+        })
     }
 
     /// Shadow quick mode: at expanded node `n` with no completed descent
@@ -3350,7 +3366,11 @@ impl Lattice {
                         None => {
                             // Not counting this descent's own virtual loss.
                             let own = f64::from(u8::from(cur.vl == n)) * self.vls();
-                            self.stats(n).qn - own <= 1e-9
+                            if self.fresh_ret {
+                                self.stats(n).sn <= 0.0
+                            } else {
+                                self.stats(n).qn - own <= 1e-9
+                            }
                         }
                     };
                     if fresh {
