@@ -93,6 +93,8 @@ pub struct T1Params {
     pub tail_frac: f32,
     /// `t1x vls=s`: the lattices' weight of a descent in flight in the quick statistics (NaN: LATTICE_VL_SCALE, else 1).
     pub vl_scale: f64,
+    /// `t1x lwc=K`: at most K widenings in flight per tier-1 node; further visits choose among its children (0 = off).
+    pub lattice_wcap: u32,
     /// Plain descents record quick's shadow choices ([`Lattice::shadow_quick`]).
     pub shadow_quick: bool,
     /// Thompson-sampling selection and widening instead of PUCT and
@@ -356,6 +358,7 @@ impl Default for T1Params {
             wx_min: 4,
             tail_frac: 0.0,
             vl_scale: f64::NAN,
+            lattice_wcap: 0,
             shadow_quick: false,
             ts: false,
             ts_beta: 0.5,
@@ -1346,7 +1349,17 @@ impl Tier1 {
         }
         let (pc, pa) = self.pw_at(t);
         let k = (f64::from(pc) * f64::from(self.pw_count(t).max(1)).powf(f64::from(pa))).ceil();
-        !nd.widen_done && ((nd.children.len() + nd.widening as usize) as f64) < k
+        !nd.widen_done
+            && ((nd.children.len() + nd.widening as usize) as f64) < k
+            && !self.lattice_full(t)
+    }
+
+    /// `t1x lwc=K` (2026-11-05, night114: wide in-flight costs 1.4-1.8x the tier-2 expansions per turn): node t already has
+    /// K widenings (tier-2 descents in its lattice) in flight; a visit then chooses among its children instead of waiting.
+    fn lattice_full(&self, t: u32) -> bool {
+        self.params.lattice_wcap > 0
+            && self.nodes[t as usize].widening >= self.params.lattice_wcap
+            && !self.nodes[t as usize].children.is_empty()
     }
 
     /// The root child `c`'s turn lies below [`Self::focus`].
@@ -1920,7 +1933,11 @@ impl Tier1 {
                 vis.work = 0;
                 continue;
             }
-            if ts_pick.is_none() && vis.aborted_at != t && self.short_of_turns(t) {
+            if ts_pick.is_none()
+                && vis.aborted_at != t
+                && self.short_of_turns(t)
+                && !self.lattice_full(t)
+            {
                 // A serial search would have the turn that widening is
                 // finding: wait for it rather than choose among fewer.
                 return Ok(Need1::Wait);
