@@ -518,6 +518,8 @@ pub struct T1Stats {
     pub adv_calls: u64,
     pub passes: u64,
     pub lat_ns: u64,
+    /// Expansion rows requested for the root's lattice (the rest: tier-1 children's lattices).
+    pub root_expand_rows: u64,
     /// Widening descents stopped early ([`T1Params::abort_z`]).
     pub widen_early_aborted: u64,
     /// Options chosen ([`T1Params::widen_option`]).
@@ -2226,6 +2228,9 @@ impl Tier1 {
                                 self.feed_expand(t, n, &o);
                                 progressed = true;
                             } else {
+                                if t == 0 {
+                                    self.stats.root_expand_rows += 1;
+                                }
                                 reqs.push(R::Expand(t, n));
                             }
                         }
