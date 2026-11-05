@@ -4112,6 +4112,24 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         crate::steps::EXACT_OUTCOME[1][1].load(Relaxed),
         crate::steps::EXACT_OUTCOME[2][1].load(Relaxed)
     );
+    {
+        let w = &crate::lattice::WALK_STATS;
+        let e = &crate::t2route::WALK_EVAL_STATS;
+        let walks = w[0].load(Relaxed);
+        eprintln!(
+            "  NNUE walks (LATTICE_NNUE_WALK): {} walks, {} fell back to the net, {:.1} steps per walk, {:.1} thread-s \
+             ({:.1} us each); NNUE {} steps / {} children / {} refreshes, {:.1} thread-s",
+            walks,
+            w[2].load(Relaxed),
+            w[1].load(Relaxed) as f64 / (walks - w[2].load(Relaxed)).max(1) as f64,
+            w[3].load(Relaxed) as f64 * 1e-9,
+            w[3].load(Relaxed) as f64 * 1e-3 / walks.max(1) as f64,
+            e[0].load(Relaxed),
+            e[1].load(Relaxed),
+            e[3].load(Relaxed),
+            e[2].load(Relaxed) as f64 * 1e-9
+        );
+    }
     eprintln!(
         "  spawn-prior inheritance (LATTICE_SPAWN_INHERIT): {} expansions without a tier-2 row",
         crate::lattice::INHERIT_STATS.load(Relaxed)

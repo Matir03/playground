@@ -28,14 +28,37 @@ struct Cx {
     tmp: Acc,
     add: Vec<u16>,
     sub: Vec<u16>,
+    /// The walk's last variable-parent: its features and accumulator (`acc` holds it after [`T2Route::child_values`]),
+    /// so the next step updates incrementally instead of refreshing.
+    last: Option<Vec<u16>>,
+    acc2: Acc,
 }
+
+/// NNUE walk counters: child_values calls, children valued, nanoseconds, refreshes.
+pub static WALK_EVAL_STATS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 thread_local! {
     static CX: RefCell<Option<Cx>> = const { RefCell::new(None) };
 }
 
+impl Cx {
+    fn new(net: &Net8) -> Cx {
+        Cx {
+            sc: net.scratch(),
+            acc: Acc::zeros(net.l1),
+            tmp: Acc::zeros(net.l1),
+            add: Vec::new(),
+            sub: Vec::new(),
+            last: None,
+            acc2: Acc::zeros(net.l1),
+        }
+    }
+}
+
 /// Routed expansions and their CPU nanoseconds.
-pub static ROUTE_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+pub static ROUTE_STATS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
@@ -79,7 +102,10 @@ impl T2Route {
             return Ok(None);
         };
         let net = Net8::load(std::path::Path::new(&path))?;
-        anyhow::ensure!(net.stacks.len() >= 8, "{path}: the router needs energy stacks (4..7)");
+        anyhow::ensure!(
+            net.stacks.len() >= 8,
+            "{path}: the router needs energy stacks (4..7)"
+        );
         let spec = std::env::var("LATTICE_NNUE_STAGES").unwrap_or_else(|_| "s".into());
         let stages = [spec.contains('f'), spec.contains('m'), spec.contains('s')];
         let slot = match std::env::var("LATTICE_NNUE_SLOT") {
@@ -112,13 +138,8 @@ impl T2Route {
         let net = &self.net;
         let out = CX.with(|c| {
             let mut c = c.borrow_mut();
-            let cx = c.get_or_insert_with(|| Cx {
-                sc: net.scratch(),
-                acc: Acc::zeros(net.l1),
-                tmp: Acc::zeros(net.l1),
-                add: Vec::new(),
-                sub: Vec::new(),
-            });
+            let cx = c.get_or_insert_with(|| Cx::new(net));
+            cx.last = None;
             // the node's own value
             let nf = feats_of(node);
             net.refresh(&nf, &mut cx.acc);
@@ -177,11 +198,59 @@ impl T2Route {
 }
 
 impl T2Route {
+    /// The NNUE walk's step (2026-11-04, the user's design): the values (for the lattice's mover) of `node` with
+    /// variable `cell` set to each of `choices`. The variable-parent's accumulator is updated from the previous
+    /// call's when their features are close (successive walk steps), else refreshed.
+    pub fn child_values(&self, node: &StepState, cell: u8, choices: &[u8], out: &mut Vec<f32>) {
+        let t0 = std::time::Instant::now();
+        let net = &self.net;
+        out.clear();
+        CX.with(|c| {
+            let mut c = c.borrow_mut();
+            let cx = c.get_or_insert_with(|| Cx::new(net));
+            let p = node.with_next(cell);
+            let pf = feats_of(&p);
+            let mut refreshed = true;
+            if let Some(lf) = &cx.last {
+                diff(lf, &pf, &mut cx.add, &mut cx.sub);
+                if cx.add.len() + cx.sub.len() <= 48 {
+                    net.update(self.isa, &cx.acc, &cx.add, &cx.sub, &mut cx.acc2);
+                    std::mem::swap(&mut cx.acc, &mut cx.acc2);
+                    refreshed = false;
+                }
+            }
+            if refreshed {
+                net.refresh(&pf, &mut cx.acc);
+            }
+            for &choice in choices {
+                let mut ch = p.clone();
+                let r = ch.raw_step(choice, false);
+                let b = bucket(&p, r, &ch);
+                if !step_delta(&p, &pf, &ch, &mut cx.add, &mut cx.sub) {
+                    let cf = feats_of(&ch);
+                    diff(&pf, &cf, &mut cx.add, &mut cx.sub);
+                }
+                net.update(self.isa, &cx.acc, &cx.add, &cx.sub, &mut cx.tmp);
+                out.push(sigmoid(net.eval(self.isa, &cx.tmp, b, &mut cx.sc)));
+            }
+            cx.last = Some(pf);
+            use std::sync::atomic::Ordering::Relaxed;
+            WALK_EVAL_STATS[3].fetch_add(u64::from(refreshed), Relaxed);
+        });
+        use std::sync::atomic::Ordering::Relaxed;
+        WALK_EVAL_STATS[0].fetch_add(1, Relaxed);
+        WALK_EVAL_STATS[1].fetch_add(choices.len() as u64, Relaxed);
+        WALK_EVAL_STATS[2].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+    }
+
     /// A router for one player (`t2r=<stages>@<n8.bin>:` in a match spec).
     /// `stages` may end in `,slot=<slot.bin>` (a slot head on this net's accumulator).
     pub fn new(path: &std::path::Path, stages: &str) -> anyhow::Result<T2Route> {
         let (stages, slot) = match stages.split_once(",slot=") {
-            Some((st, f)) => (st, Some(crate::nnue8::SlotHead::load(std::path::Path::new(f))?)),
+            Some((st, f)) => (
+                st,
+                Some(crate::nnue8::SlotHead::load(std::path::Path::new(f))?),
+            ),
             None => (stages, None),
         };
         let net = Net8::load(path)?;
@@ -193,7 +262,11 @@ impl T2Route {
         Ok(T2Route {
             net,
             isa: crate::nnue8::detect(),
-            stages: [stages.contains('f'), stages.contains('m'), stages.contains('s')],
+            stages: [
+                stages.contains('f'),
+                stages.contains('m'),
+                stages.contains('s'),
+            ],
             slot,
         })
     }
@@ -239,13 +312,17 @@ impl RoutedEval {
 
 /// `T2ROUTE_CMP=<n>`: the first n routed expansions also go to the GPU; every 500 the running agreement prints
 /// (per variable: same top prior choice; the kids' value gap; the node value gap).
-static CMP: [std::sync::atomic::AtomicI64; 1] = [const { std::sync::atomic::AtomicI64::new(-1) }; 1];
+static CMP: [std::sync::atomic::AtomicI64; 1] =
+    [const { std::sync::atomic::AtomicI64::new(-1) }; 1];
 static CMP_STATS: std::sync::Mutex<[f64; 6]> = std::sync::Mutex::new([0.0; 6]);
 
 fn cmp_left() -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     if CMP[0].load(Relaxed) == -1 {
-        let n = std::env::var("T2ROUTE_CMP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let n = std::env::var("T2ROUTE_CMP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
         let _ = CMP[0].compare_exchange(-1, n, Relaxed, Relaxed);
     }
     CMP[0].fetch_sub(1, Relaxed) > 0
@@ -257,8 +334,12 @@ fn compare(slots: &[(u8, u8)], a: &ExpandOut, g: &ExpandOut) {
     let mut i = 0;
     while i < slots.len() {
         let j = i + slots[i..].iter().take_while(|s| s.0 == slots[i].0).count();
-        let am = (i..j).max_by(|&x, &y| a.logits[x].total_cmp(&a.logits[y])).unwrap();
-        let gm = (i..j).max_by(|&x, &y| g.logits[x].total_cmp(&g.logits[y])).unwrap();
+        let am = (i..j)
+            .max_by(|&x, &y| a.logits[x].total_cmp(&a.logits[y]))
+            .unwrap();
+        let gm = (i..j)
+            .max_by(|&x, &y| g.logits[x].total_cmp(&g.logits[y]))
+            .unwrap();
         if j - i > 1 {
             st[0] += 1.0;
             st[1] += f64::from(u8::from(am == gm));
@@ -301,7 +382,11 @@ impl crate::lattice::LatticeEval for RoutedEval {
         Ok((merge(outs, g), vals))
     }
 
-    fn submit(&self, reqs: &[crate::lattice::ExpandReq], states: &[&StepState]) -> anyhow::Result<crate::lattice::Pending> {
+    fn submit(
+        &self,
+        reqs: &[crate::lattice::ExpandReq],
+        states: &[&StepState],
+    ) -> anyhow::Result<crate::lattice::Pending> {
         let (outs, gpu) = self.split(reqs);
         let p = self.gpu.submit(&gpu, states)?;
         Ok(crate::lattice::Pending::new(move || {

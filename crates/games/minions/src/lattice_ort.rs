@@ -61,8 +61,17 @@ pub fn runner_report(secs: f64) -> String {
     }
     let pf: Vec<u64> = PIPE_FIRES.iter().map(|x| x.load(Relaxed)).collect();
     let pipe = if pipe_on() {
-        format!("; pipe fires: gpu-idle {} wave {} cap {} full {}; target {}", pf[0], pf[1], pf[2], pf[3],
-            match pipe_rows() { 0 => format!("adaptive (last wave {})", PIPE_WAVE.load(Relaxed)), r => r.to_string() })
+        format!(
+            "; pipe fires: gpu-idle {} wave {} cap {} full {}; target {}",
+            pf[0],
+            pf[1],
+            pf[2],
+            pf[3],
+            match pipe_rows() {
+                0 => format!("adaptive (last wave {})", PIPE_WAVE.load(Relaxed)),
+                r => r.to_string(),
+            }
+        )
     } else {
         String::new()
     };
@@ -153,7 +162,12 @@ fn push_act(act: &[u16], sc: &[f32; N_SCALARS], idx: &mut Vec<i32>, scal: &mut V
 }
 
 /// Tier-1 value rows for `states` (the CPU side of a value batch; the GPU-free throughput bench, 2026-11-03).
-pub(crate) fn encode_value_rows(states: &[&StepState], lview: bool, idx: &mut Vec<i32>, scal: &mut Vec<f32>) {
+pub(crate) fn encode_value_rows(
+    states: &[&StepState],
+    lview: bool,
+    idx: &mut Vec<i32>,
+    scal: &mut Vec<f32>,
+) {
     for s in states {
         if lview {
             push_lview(s, idx, scal);
@@ -276,7 +290,12 @@ fn pipe_rows() -> usize {
 fn pipe_cap() -> std::time::Duration {
     static V: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     let (a, b) = *V.get_or_init(|| {
-        let f = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let f = |k: &str, d: u64| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(d)
+        };
         let a = f("LATTICE_PIPE_CAP_US", 1500);
         (a, f("LATTICE_PIPE_CAP2_US", a))
     });
@@ -290,7 +309,12 @@ fn pipe_cap() -> std::time::Duration {
 fn pipe_scale() -> f64 {
     static V: std::sync::OnceLock<(f64, f64)> = std::sync::OnceLock::new();
     let (a, b) = *V.get_or_init(|| {
-        let f = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let f = |k: &str, d: f64| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(d)
+        };
         let a = f("LATTICE_PIPE_SCALE", 1.0);
         (a, f("LATTICE_PIPE_SCALE2", a))
     });
@@ -575,9 +599,13 @@ impl Cuda {
             let rc = create(&mut stream, 1);
             anyhow::ensure!(rc == 0, "cudaStreamCreateWithFlags failed: {rc}");
             let pinned = std::env::var("LATTICE_PINNED").map_or(true, |v| v != "0");
-            let (mut pin_in, mut pin_out, mut pin_cap) = (std::ptr::null_mut(), std::ptr::null_mut(), 0usize);
+            let (mut pin_in, mut pin_out, mut pin_cap) =
+                (std::ptr::null_mut(), std::ptr::null_mut(), 0usize);
             if pinned {
-                let host_alloc = *lib.get::<unsafe extern "C" fn(*mut *mut u8, usize, u32) -> i32>(b"cudaHostAlloc\0")?;
+                let host_alloc = *lib
+                    .get::<unsafe extern "C" fn(*mut *mut u8, usize, u32) -> i32>(
+                        b"cudaHostAlloc\0",
+                    )?;
                 let cap = 32usize << 20;
                 // cudaHostAllocDefault = 0
                 if host_alloc(&mut pin_in, cap, 0) == 0 && host_alloc(&mut pin_out, cap, 0) == 0 {
@@ -616,7 +644,9 @@ impl Cuda {
         } else {
             // SAFETY: `dst` is a bound buffer at least this long (the caller
             // checked the bucket), `src` lives until `sync`.
-            unsafe { (self.memcpy_async)(dst as *mut u8, src.as_ptr() as *const u8, n, 1, self.stream) }
+            unsafe {
+                (self.memcpy_async)(dst as *mut u8, src.as_ptr() as *const u8, n, 1, self.stream)
+            }
         };
         anyhow::ensure!(rc == 0, "cudaMemcpyAsync (to device) failed: {rc}");
         Ok(())
@@ -631,12 +661,24 @@ impl Cuda {
         let off = self.out_off.get();
         let rc = if self.pin_cap > 0 && off + n <= self.pin_cap {
             self.out_off.set((off + n + 255) & !255);
-            self.pend.borrow_mut().push((dst.as_mut_ptr() as usize, off, n));
+            self.pend
+                .borrow_mut()
+                .push((dst.as_mut_ptr() as usize, off, n));
             // SAFETY: as `h2d`; `dst` is written at `sync`, before the caller reads it.
-            unsafe { (self.memcpy_async)(self.pin_out.add(off), src as *const u8, n, 2, self.stream) }
+            unsafe {
+                (self.memcpy_async)(self.pin_out.add(off), src as *const u8, n, 2, self.stream)
+            }
         } else {
             // SAFETY: as `h2d`.
-            unsafe { (self.memcpy_async)(dst.as_mut_ptr() as *mut u8, src as *const u8, n, 2, self.stream) }
+            unsafe {
+                (self.memcpy_async)(
+                    dst.as_mut_ptr() as *mut u8,
+                    src as *const u8,
+                    n,
+                    2,
+                    self.stream,
+                )
+            }
         };
         anyhow::ensure!(rc == 0, "cudaMemcpyAsync (to host) failed: {rc}");
         Ok(())
@@ -1242,7 +1284,8 @@ fn runner(
                     let target = match pipe_rows() {
                         // the rows arriving during one call are shared by the sessions
                         0 => {
-                            let per = (q.wave16.load(Relaxed) / 16) as usize / q.sessions.load(Relaxed).max(1);
+                            let per = (q.wave16.load(Relaxed) / 16) as usize
+                                / q.sessions.load(Relaxed).max(1);
                             ((per as f64 * pipe_scale()) as usize).max(16)
                         }
                         r => r,
@@ -1334,7 +1377,11 @@ fn runner(
         // the call is done: a session waiting on a busy GPU may fire now; the rows that arrived during it are the wave
         let wave = q.enq_rows.load(Relaxed).saturating_sub(enq0);
         let w = q.wave16.load(Relaxed);
-        let nw = if w == 0 { 16 * wave } else { (15 * w + 16 * wave) / 16 };
+        let nw = if w == 0 {
+            16 * wave
+        } else {
+            (15 * w + 16 * wave) / 16
+        };
         q.wave16.store(nw, Relaxed);
         PIPE_WAVE.store(nw / 16, Relaxed);
         q.busy.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
@@ -1666,14 +1713,16 @@ mod tests {
             ridx: Vec::new(),
             rscal: Vec::new(),
             n1: 0,
-            trunk: (0..n2).map(|i| TrunkSrc::Given(trunks[(i / 8) % trunks.len()].clone())).collect(),
+            trunk: (0..n2)
+                .map(|i| TrunkSrc::Given(trunks[(i / 8) % trunks.len()].clone()))
+                .collect(),
             nidx: vec![SPARSE_DIM as i32; n2 * MAX_ACTIVE],
             nscal: vec![0.0; n2 * N_SCALARS],
             kids: (0..n2).map(|_| (0..k as i32).collect()).collect(),
             slots: SLOTS,
         };
         let mut shapes: Vec<(usize, usize)> = Vec::new();
-        for n in [16, 32, 64, 128, 256, 512, 1024] {
+        for n in [16, 32, 64, 128, 256, 512, 1024, 1536, 2048, 3072, 4096] {
             shapes.push((n, 25));
         }
         for k in [1, 4, 8, 16, 48, 64] {

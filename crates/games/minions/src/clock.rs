@@ -46,7 +46,10 @@ fn ns_per_tick() -> f64 {
         while t0.elapsed() < std::time::Duration::from_millis(20) {
             std::hint::spin_loop();
         }
-        let (dt, dr) = (t0.elapsed().as_nanos() as f64, raw().wrapping_sub(r0) as f64);
+        let (dt, dr) = (
+            t0.elapsed().as_nanos() as f64,
+            raw().wrapping_sub(r0) as f64,
+        );
         if dr > 0.0 {
             dt / dr
         } else {

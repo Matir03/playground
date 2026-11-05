@@ -58,7 +58,10 @@ pub const N_BUYABLE: usize = 5;
 /// costs nothing -- fast rows store none -- and 160 would have cost ~24 KB per
 /// example at a fixed stride, 24 GB over the buffer.
 pub const TOP_K: usize = 160;
-const _: () = assert!(TOP_K <= u8::MAX as usize, "the record counts children in a u8");
+const _: () = assert!(
+    TOP_K <= u8::MAX as usize,
+    "the record counts children in a u8"
+);
 pub const SPEC_BYTES: usize = 3 * NUM_CELLS;
 /// One recorded child: its turn, then its target probability.
 pub const CAND_BYTES: usize = SPEC_BYTES + 4;
@@ -428,26 +431,28 @@ pub fn drive_pool(
     let mut chunks: Vec<&mut [Slot]> = slots.chunks_mut(per).collect();
     chunks.truncate(workers);
 
-    let results: Vec<anyhow::Result<(Vec<Example>, PoolStats, u64)>> =
-        std::thread::scope(|sc| {
-            let handles: Vec<_> = chunks
-                .into_iter()
-                .enumerate()
-                .map(|(w, chunk)| {
-                    sc.spawn(move || {
-                        // Disjoint seed streams: worker `w` counts from its own
-                        // base, so two workers never draw the same batch seed.
-                        let mut seed = base.wrapping_add((w as u64) << 40);
-                        let mut st = PoolStats::default();
-                        let out = drive_pool_worker(
-                            model, cfg, chunk, max_batch, &mut seed, deadline, &mut st,
-                        )?;
-                        Ok((out, st, seed))
-                    })
+    let results: Vec<anyhow::Result<(Vec<Example>, PoolStats, u64)>> = std::thread::scope(|sc| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .enumerate()
+            .map(|(w, chunk)| {
+                sc.spawn(move || {
+                    // Disjoint seed streams: worker `w` counts from its own
+                    // base, so two workers never draw the same batch seed.
+                    let mut seed = base.wrapping_add((w as u64) << 40);
+                    let mut st = PoolStats::default();
+                    let out = drive_pool_worker(
+                        model, cfg, chunk, max_batch, &mut seed, deadline, &mut st,
+                    )?;
+                    Ok((out, st, seed))
                 })
-                .collect();
-            handles.into_iter().map(|h| h.join().expect("pool worker panicked")).collect()
-        });
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("pool worker panicked"))
+            .collect()
+    });
 
     let mut out = Vec::new();
     for r in results {
@@ -582,7 +587,9 @@ fn drive_pool_worker(
             if shape_q == 0 {
                 max_batch
             } else {
-                ((n + shape_q - 1) / shape_q * shape_q).max(shape_q).min(max_batch)
+                ((n + shape_q - 1) / shape_q * shape_q)
+                    .max(shape_q)
+                    .min(max_batch)
             }
         };
         while ids.len() + rs_ids.len() < max_batch && scanned < pool_size {
@@ -666,7 +673,10 @@ fn drive_pool_worker(
         }
         gathered_either = true;
         let keys: Vec<u128> = if cache_budget > 0 {
-            states.iter().map(<MinionsTurns as SampledGame>::state_key).collect()
+            states
+                .iter()
+                .map(<MinionsTurns as SampledGame>::state_key)
+                .collect()
         } else {
             Vec::new()
         };
@@ -732,12 +742,18 @@ fn drive_pool_worker(
                 Vec::new()
             };
             let cached: Vec<Option<crate::sampler::CachedRow>> = if use_cache {
-                pairs.iter().map(|&(i, key)| cache_row(&slots[i], key)).collect()
+                pairs
+                    .iter()
+                    .map(|&(i, key)| cache_row(&slots[i], key))
+                    .collect()
             } else {
                 Vec::new()
             };
             stats.cache_hits += cached.iter().filter(|c| c.is_some()).count() as u64;
-            stats.step1_hits += cached.iter().filter(|c| c.is_some_and(|c| c.step1.is_some())).count() as u64;
+            stats.step1_hits += cached
+                .iter()
+                .filter(|c| c.is_some_and(|c| c.step1.is_some()))
+                .count() as u64;
             let got = model.run_wave(
                 &crate::sampler::Wave {
                     exp: &exp_st,
@@ -767,9 +783,25 @@ fn drive_pool_worker(
                 if use_cache {
                     cache_touch(slots, &pairs, tick);
                 }
-                cache_store_pairs(slots, &pairs, &got.trunk, cache_budget, &mut cache_bytes, tick, stats);
+                cache_store_pairs(
+                    slots,
+                    &pairs,
+                    &got.trunk,
+                    cache_budget,
+                    &mut cache_bytes,
+                    tick,
+                    stats,
+                );
                 let (a, b) = (exp_idx.len(), exp_idx.len() + wid_idx.len());
-                cache_store_step1(slots, &pairs[a..b], &got.step1, cache_budget, &mut cache_bytes, tick, stats);
+                cache_store_step1(
+                    slots,
+                    &pairs[a..b],
+                    &got.step1,
+                    cache_budget,
+                    &mut cache_bytes,
+                    tick,
+                    stats,
+                );
             }
             continue;
         }
@@ -782,10 +814,21 @@ fn drive_pool_worker(
                 st.push(st[n - 1].clone());
             }
             let exp_k = playground_core::sampled_mcts::expansion_k(&wave);
-            let cached = if use_cache { cache_lookup(&*slots, &ids, &keys, &exp_idx) } else { Vec::new() };
+            let cached = if use_cache {
+                cache_lookup(&*slots, &ids, &keys, &exp_idx)
+            } else {
+                Vec::new()
+            };
             stats.cache_hits += cached.iter().filter(|c| c.is_some()).count() as u64;
             let (r, fresh) = model.expand_batch_cached(
-                &st, exp_k, want_full, *next_seed, &cached, &width_for, cache_budget > 0, &[],
+                &st,
+                exp_k,
+                want_full,
+                *next_seed,
+                &cached,
+                &width_for,
+                cache_budget > 0,
+                &[],
             )?;
             drop(cached);
             *next_seed = next_seed.wrapping_add(1);
@@ -793,10 +836,21 @@ fn drive_pool_worker(
                 values[*slot] = v;
             }
             if use_cache {
-                let pairs: Vec<(usize, u128)> = exp_idx.iter().map(|&j| (ids[j], keys[j])).collect();
+                let pairs: Vec<(usize, u128)> =
+                    exp_idx.iter().map(|&j| (ids[j], keys[j])).collect();
                 cache_touch(slots, &pairs, tick);
             }
-            cache_store(slots, &ids, &keys, &exp_idx, &fresh, cache_budget, &mut cache_bytes, tick, stats);
+            cache_store(
+                slots,
+                &ids,
+                &keys,
+                &exp_idx,
+                &fresh,
+                cache_budget,
+                &mut cache_bytes,
+                tick,
+                stats,
+            );
         }
         let mut cands_for: Vec<Option<Vec<(crate::turn::TurnSpec, f32, bool)>>> =
             (0..real).map(|_| None).collect();
@@ -807,7 +861,11 @@ fn drive_pool_worker(
             while st.len() < w {
                 st.push(st[n - 1].clone());
             }
-            let cached = if use_cache { cache_lookup(&*slots, &ids, &keys, &wid_idx) } else { Vec::new() };
+            let cached = if use_cache {
+                cache_lookup(&*slots, &ids, &keys, &wid_idx)
+            } else {
+                Vec::new()
+            };
             stats.cache_hits += cached.iter().filter(|c| c.is_some()).count() as u64;
             // Padding rows are proposals; their output is dropped either way.
             let fill: Vec<bool> = wid_idx.iter().map(|&i| fills[i]).collect();
@@ -820,14 +878,27 @@ fn drive_pool_worker(
                 cands_for[*slot] = Some(c);
             }
             if use_cache {
-                let pairs: Vec<(usize, u128)> = wid_idx.iter().map(|&j| (ids[j], keys[j])).collect();
+                let pairs: Vec<(usize, u128)> =
+                    wid_idx.iter().map(|&j| (ids[j], keys[j])).collect();
                 cache_touch(slots, &pairs, tick);
             }
-            cache_store(slots, &ids, &keys, &wid_idx, &fresh, cache_budget, &mut cache_bytes, tick, stats);
+            cache_store(
+                slots,
+                &ids,
+                &keys,
+                &wid_idx,
+                &fresh,
+                cache_budget,
+                &mut cache_bytes,
+                tick,
+                stats,
+            );
         }
         for (n, (i, widen)) in ids.into_iter().zip(is_widen).enumerate() {
             if widen {
-                slots[i].search.provide_widen(cands_for[n].take().unwrap_or_default());
+                slots[i]
+                    .search
+                    .provide_widen(cands_for[n].take().unwrap_or_default());
             } else {
                 slots[i].search.provide(values[n], Vec::new());
             }
@@ -845,17 +916,26 @@ fn drive_pool_worker(
                 rs_from.push(rs_from[n - 1]);
             }
             let rkeys: Vec<u128> = if use_cache {
-                rs_states.iter().map(<MinionsTurns as SampledGame>::state_key).collect()
+                rs_states
+                    .iter()
+                    .map(<MinionsTurns as SampledGame>::state_key)
+                    .collect()
             } else {
                 Vec::new()
             };
             let ridx: Vec<usize> = (0..n).collect();
-            let cached = if use_cache { cache_lookup(&*slots, &rs_ids, &rkeys, &ridx) } else { Vec::new() };
+            let cached = if use_cache {
+                cache_lookup(&*slots, &rs_ids, &rkeys, &ridx)
+            } else {
+                Vec::new()
+            };
             stats.cache_hits += cached.iter().filter(|c| c.is_some()).count() as u64;
-            let got = model.resample_batch_seq(&rs_states, &rs_from, *next_seed, &cached, &width_for)?;
+            let got =
+                model.resample_batch_seq(&rs_states, &rs_from, *next_seed, &cached, &width_for)?;
             drop(cached);
             if use_cache {
-                let pairs: Vec<(usize, u128)> = rs_ids.iter().copied().zip(rkeys.iter().copied()).collect();
+                let pairs: Vec<(usize, u128)> =
+                    rs_ids.iter().copied().zip(rkeys.iter().copied()).collect();
                 cache_touch(slots, &pairs, tick);
             }
             *next_seed = next_seed.wrapping_add(1);
@@ -970,7 +1050,10 @@ fn take_blocks(n: usize) -> Vec<Box<[half::f16]>> {
 
 fn return_blocks(mut blocks: Vec<Box<[half::f16]>>) {
     if !blocks.is_empty() {
-        BLOCK_POOL.lock().unwrap_or_else(|e| e.into_inner()).append(&mut blocks);
+        BLOCK_POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .append(&mut blocks);
     }
 }
 
@@ -1022,8 +1105,17 @@ fn cache_drop(slot: &mut Slot) -> usize {
 
 /// Drop every entry of `slot`'s cache whose position is not in `keep`;
 /// returns the bytes freed.
-fn cache_prune(slot: &mut Slot, keep: &std::collections::HashSet<u128>, stats: &mut PoolStats) -> usize {
-    let dead: Vec<u128> = slot.trunk_cache.keys().filter(|k| !keep.contains(k)).copied().collect();
+fn cache_prune(
+    slot: &mut Slot,
+    keep: &std::collections::HashSet<u128>,
+    stats: &mut PoolStats,
+) -> usize {
+    let dead: Vec<u128> = slot
+        .trunk_cache
+        .keys()
+        .filter(|k| !keep.contains(k))
+        .copied()
+        .collect();
     let (mut h, mut l, mut freed) = (Vec::new(), Vec::new(), 0);
     for key in dead {
         let e = slot.trunk_cache.remove(&key).expect("just listed");
@@ -1068,7 +1160,14 @@ fn cache_evict(slots: &mut [Slot], now: u32, stats: &mut PoolStats) -> usize {
 }
 
 /// Make room for `b` more bytes, evicting if needed; whether it fits.
-fn cache_room(slots: &mut [Slot], b: usize, budget: usize, bytes: &mut usize, now: u32, stats: &mut PoolStats) -> bool {
+fn cache_room(
+    slots: &mut [Slot],
+    b: usize,
+    budget: usize,
+    bytes: &mut usize,
+    now: u32,
+    stats: &mut PoolStats,
+) -> bool {
     while *bytes + b > budget {
         let freed = cache_evict(slots, now, stats);
         if freed == 0 {
@@ -1081,11 +1180,13 @@ fn cache_room(slots: &mut [Slot], b: usize, budget: usize, bytes: &mut usize, no
 
 /// A slot's cached row for `key`, as `run_wave` takes it.
 fn cache_row(slot: &Slot, key: u128) -> Option<crate::sampler::CachedRow<'_>> {
-    slot.trunk_cache.get(&key).map(|e| crate::sampler::CachedRow {
-        value: e.value,
-        h: &e.h[..],
-        step1: e.step1.as_ref().map(|l| &l[..e.step1_len as usize]),
-    })
+    slot.trunk_cache
+        .get(&key)
+        .map(|e| crate::sampler::CachedRow {
+            value: e.value,
+            h: &e.h[..],
+            step1: e.step1.as_ref().map(|l| &l[..e.step1_len as usize]),
+        })
 }
 
 /// Mark the entries this wave read as used now.
@@ -1109,7 +1210,12 @@ fn cache_lookup<'a>(
         return Vec::new();
     }
     idx.iter()
-        .map(|&j| slots[ids[j]].trunk_cache.get(&keys[j]).map(|e| (e.value, &e.h[..])))
+        .map(|&j| {
+            slots[ids[j]]
+                .trunk_cache
+                .get(&keys[j])
+                .map(|e| (e.value, &e.h[..]))
+        })
         .collect()
 }
 
@@ -1143,11 +1249,18 @@ fn cache_store_pairs(
     now: u32,
     stats: &mut PoolStats,
 ) {
-    let want = rows.fresh.iter().take(pairs.len()).filter(|f| f.is_some()).count();
+    let want = rows
+        .fresh
+        .iter()
+        .take(pairs.len())
+        .filter(|f| f.is_some())
+        .count();
     let mut blocks = take_blocks(want);
     let b = entry_bytes(rows.stride);
     for (n, &(slot, key)) in pairs.iter().enumerate() {
-        let Some(v) = rows.fresh.get(n).copied().flatten() else { continue };
+        let Some(v) = rows.fresh.get(n).copied().flatten() else {
+            continue;
+        };
         stats.cache_misses += 1;
         if let Some(seen) = &mut slots[slot].seen {
             if seen.insert(key) {
@@ -1168,7 +1281,13 @@ fn cache_store_pairs(
             _ => vec![half::f16::ZERO; rows.stride].into_boxed_slice(),
         };
         blk.copy_from_slice(rows.row(n));
-        let e = CacheEntry { value: v, tick: now, h: blk, step1: None, step1_len: 0 };
+        let e = CacheEntry {
+            value: v,
+            tick: now,
+            h: blk,
+            step1: None,
+            step1_len: 0,
+        };
         slots[slot].trunk_cache.insert(key, e);
         *bytes += b;
     }
@@ -1497,7 +1616,14 @@ fn advance_turn(
 ) -> bool {
     let finished = std::mem::replace(
         &mut slot.search,
-        Search::new(slot.state.clone(), &SampledParams { simulations: 0, ..Default::default() }, 0),
+        Search::new(
+            slot.state.clone(),
+            &SampledParams {
+                simulations: 0,
+                ..Default::default()
+            },
+            0,
+        ),
     );
     let result = finished.finish();
     // Only the played move's subtree can come round again; the rest of the
@@ -1572,7 +1698,10 @@ fn advance_turn(
         let canon = slot.state.canonical();
         let flip = slot.state.side == 1;
         let policy = if flip {
-            policy.into_iter().map(|(spec, w)| (spec.rotated(), w)).collect()
+            policy
+                .into_iter()
+                .map(|(spec, w)| (spec.rotated(), w))
+                .collect()
         } else {
             policy
         };
@@ -1628,11 +1757,7 @@ fn advance_turn(
 /// - **unit selection** — mean purchases of each buyable per *own* turn.
 ///   Dividing by that side's own turns rather than all turns keeps the quantity
 ///   independent of who happens to move next.
-fn aux_targets(
-    trace: &[TurnTrace],
-    t0: usize,
-    side: u8,
-) -> (Vec<u8>, Vec<u8>) {
+fn aux_targets(trace: &[TurnTrace], t0: usize, side: u8) -> (Vec<u8>, Vec<u8>) {
     let rest = &trace[t0.min(trace.len())..];
     let sides = [side, 1 - side];
 
@@ -1686,13 +1811,25 @@ fn examples_from(
                 }
                 out
             };
-            let hex_control = if flip { rot_cells(&hex_control, 2) } else { hex_control };
+            let hex_control = if flip {
+                rot_cells(&hex_control, 2)
+            } else {
+                hex_control
+            };
             let z = match outcome {
                 Outcome::FirstWins => {
-                    if side == 0 { 1.0 } else { -1.0 }
+                    if side == 0 {
+                        1.0
+                    } else {
+                        -1.0
+                    }
                 }
                 Outcome::SecondWins => {
-                    if side == 1 { 1.0 } else { -1.0 }
+                    if side == 1 {
+                        1.0
+                    } else {
+                        -1.0
+                    }
                 }
                 _ => 0.0,
             };
@@ -1854,7 +1991,9 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// Delete the oldest archived chunks (by mtime, which a rename preserves) until
 /// the archive fits in `max_bytes`.
 fn trim_archive(a: &Archive) {
-    let Ok(rd) = std::fs::read_dir(&a.dir) else { return };
+    let Ok(rd) = std::fs::read_dir(&a.dir) else {
+        return;
+    };
     let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = rd
         .filter_map(|e| e.ok())
         .filter(|e| e.path().extension().is_some_and(|x| x == "bin"))
@@ -1904,7 +2043,13 @@ pub fn run_loop(
 
     // Generate from the champion when there is one — that indirection *is* the
     // promotion gate, so data never comes from a net that lost its match.
-    let resolve = || if best.exists() { best.clone() } else { weights.clone() };
+    let resolve = || {
+        if best.exists() {
+            best.clone()
+        } else {
+            weights.clone()
+        }
+    };
 
     // Every root child is recorded, and a record holds `TOP_K` of them. Widening
     // stops at `k_candidates`, so this bound is the whole guarantee that nothing
@@ -1964,8 +2109,10 @@ pub fn run_loop(
         .max()
         .map_or(0, |m| m + 1);
     let mut last_mtime = None;
-    let mut model =
-        MinionsModel::new(crate::net::load_backend(live, &cfg.backend, &cache_dir)?, sampler);
+    let mut model = MinionsModel::new(
+        crate::net::load_backend(live, &cfg.backend, &cache_dir)?,
+        sampler,
+    );
     model.net.warm()?;
     let mut produced = 0usize;
     // One persistent pool. Games that do not finish inside a chunk carry over —
@@ -2012,12 +2159,21 @@ pub fn run_loop(
         let deadline = Instant::now() + Duration::from_secs(chunk_secs);
         let mut stats = PoolStats::default();
         let t0 = Instant::now();
-        let examples =
-            drive_pool(&model, &cfg, &mut pool, max_batch, &mut pool_seed, deadline, &mut stats)?;
+        let examples = drive_pool(
+            &model,
+            &cfg,
+            &mut pool,
+            max_batch,
+            &mut pool_seed,
+            deadline,
+            &mut stats,
+        )?;
         println!("  {}", stats.report(t0.elapsed().as_secs_f64()));
         println!(
             "  {}",
-            model.phases.report_wall(t0.elapsed().as_secs_f64(), cfg.workers)
+            model
+                .phases
+                .report_wall(t0.elapsed().as_secs_f64(), cfg.workers)
         );
         model.phases.reset();
         println!("  {}", stats.explore_report());
@@ -2115,7 +2271,10 @@ mod tests {
         }
         // chunk 2 is already hard-linked into the archive, as the bridge does.
         std::fs::hard_link(buf.join("chunk_000002.bin"), arc.join("chunk_000002.bin")).unwrap();
-        let a = Archive { dir: arc.clone(), max_bytes: 250 };
+        let a = Archive {
+            dir: arc.clone(),
+            max_bytes: 250,
+        };
         prune_buffer(&buf, 20, 100, Some(&a)).unwrap();
         let names = |d: &Path| {
             let mut v: Vec<String> = std::fs::read_dir(d)
@@ -2159,8 +2318,14 @@ mod tests {
         }
         let mean = total as f64 / n as f64;
         let want = crate::game::MAX_TURNS as f64 / 4.0;
-        assert!((mean - want).abs() < 0.3, "opening length mean {mean:.2}, wanted ~{want}");
-        assert_eq!(seen_max, cfg.random_opening_max, "the deepest opening must occur");
+        assert!(
+            (mean - want).abs() < 0.3,
+            "opening length mean {mean:.2}, wanted ~{want}"
+        );
+        assert_eq!(
+            seen_max, cfg.random_opening_max,
+            "the deepest opening must occur"
+        );
         assert!(
             cfg.random_opening_max < crate::game::MAX_TURNS as u32,
             "an opening cannot be longer than the game"
@@ -2177,19 +2342,28 @@ mod tests {
 
         let mut counts = vec![0u32; max as usize + 1];
         for _ in 0..4000 {
-            counts[playground_core::batch_search::sample_geometric_len(max, decay, &mut rng) as usize] += 1;
+            counts[playground_core::batch_search::sample_geometric_len(max, decay, &mut rng)
+                as usize] += 1;
         }
-        assert!(counts.iter().all(|&c| c > 0), "every length must be reachable: {counts:?}");
-        assert!(counts[0] > counts[max as usize],
-                "decay must favour short openings: {counts:?}");
+        assert!(
+            counts.iter().all(|&c| c > 0),
+            "every length must be reachable: {counts:?}"
+        );
+        assert!(
+            counts[0] > counts[max as usize],
+            "decay must favour short openings: {counts:?}"
+        );
         // A tilt, not a cutoff — the deep tail has to stay usable.
-        assert!(counts[max as usize] * 6 > counts[0],
-                "decay {decay} truncates the tail too hard: {counts:?}");
+        assert!(
+            counts[max as usize] * 6 > counts[0],
+            "decay {decay} truncates the tail too hard: {counts:?}"
+        );
 
         // Uniform when the decay is 1.
         let mut flat = vec![0u32; max as usize + 1];
         for _ in 0..4000 {
-            flat[playground_core::batch_search::sample_geometric_len(max, 1.0, &mut rng) as usize] += 1;
+            flat[playground_core::batch_search::sample_geometric_len(max, 1.0, &mut rng)
+                as usize] += 1;
         }
         let (lo, hi) = (*flat.iter().min().unwrap(), *flat.iter().max().unwrap());
         assert!(hi < lo * 2, "decay 1.0 must be uniform: {flat:?}");
@@ -2197,8 +2371,10 @@ mod tests {
         for _ in 0..40 {
             let (state, n) = random_opening(max, decay, &mut rng);
             assert!(n <= max);
-            assert!(!Minions::outcome(&state).is_terminal(),
-                    "an opening that ends the game leaves nothing to train on");
+            assert!(
+                !Minions::outcome(&state).is_terminal(),
+                "an opening that ends the game leaves nothing to train on"
+            );
             assert_eq!(state.turn as u32, n, "turn counter must follow the opening");
         }
 
@@ -2207,7 +2383,11 @@ mod tests {
         let (s0, n0) = random_opening(0, decay, &mut rng);
         assert_eq!(n0, 0);
         assert_eq!(s0.turn, 0);
-        assert_eq!(s0.cells, Minions::initial_state().cells, "board must be the opening one");
+        assert_eq!(
+            s0.cells,
+            Minions::initial_state().cells,
+            "board must be the opening one"
+        );
         let bid = s0.money[1] as i16 - s0.money[0] as i16;
         assert!(
             (crate::game::BID_MIN..=crate::game::BID_MAX).contains(&bid),
@@ -2239,8 +2419,7 @@ mod tests {
         // side 1's necromancer dies at the third; side 0 buys two zombies on its
         // own turns.
         let mut trace = vec![blank.clone(), blank.clone(), blank.clone(), blank.clone()];
-        for (i, t) in trace.iter_mut().enumerate() {
-        }
+        for (i, t) in trace.iter_mut().enumerate() {}
         trace[2].owner[5] = 1;
         trace[3].owner[5] = 1;
         trace[2].necro_alive[1] = false;
@@ -2257,7 +2436,10 @@ mod tests {
         assert_eq!(safety[NECRO_HORIZON + 1], 0, "m=2: not yet dead");
         assert_eq!(safety[NECRO_HORIZON + 2], 1, "m=3: dead by now");
         assert_eq!(safety[NECRO_HORIZON + 9], 1, "monotone in m");
-        assert!(safety[..NECRO_HORIZON].iter().all(|&v| v == 0), "own necro survives");
+        assert!(
+            safety[..NECRO_HORIZON].iter().all(|&v| v == 0),
+            "own necro survives"
+        );
 
         // Side 0 moved on 2 of the 4 turns and bought 2 zombies across them.
 
@@ -2314,11 +2496,18 @@ mod tests {
         target[4] = 0.40;
         target[5] = 0.25;
         let zeros = target.iter().filter(|&&p| p == 0.0).count();
-        assert!(zeros > TOP_K / 2, "fixture must be mostly zeros, like a real root");
+        assert!(
+            zeros > TOP_K / 2,
+            "fixture must be mostly zeros, like a real root"
+        );
 
         let rec = policy_record(target.iter().map(|&p| (TurnSpec::empty(), p)));
         assert_eq!(rec.len(), TOP_K, "no child may be dropped");
-        assert_eq!(rec.iter().filter(|(_, p)| *p == 0.0).count(), zeros, "zeros are kept");
+        assert_eq!(
+            rec.iter().filter(|(_, p)| *p == 0.0).count(),
+            zeros,
+            "zeros are kept"
+        );
         assert!(
             (rec.iter().map(|(_, p)| p).sum::<f32>() - 1.0).abs() < 1e-6,
             "the search's own normalisation is stored unchanged"
@@ -2372,7 +2561,9 @@ mod tests {
             to_move: 2,
             value: 1.0,
             live: vec![3u8; NUM_CELLS],
-            candidates: (0..n).map(|_| (TurnSpec::empty(), 1.0 / n as f32)).collect(),
+            candidates: (0..n)
+                .map(|_| (TurnSpec::empty(), 1.0 / n as f32))
+                .collect(),
             hex_control: vec![0u8; HEX_CONTROL_BYTES],
             necro_safety: vec![0u8; NECRO_SAFETY_BYTES],
             score: 0.0,
@@ -2383,7 +2574,11 @@ mod tests {
             e.write(&mut fixed);
             e.write_candidates(&mut cands);
             assert_eq!(fixed.len(), EXAMPLE_BYTES, "{n} children");
-            assert_eq!(fixed[PLANE_BYTES + 1 + 4 + NUM_CELLS] as usize, kept, "count byte");
+            assert_eq!(
+                fixed[PLANE_BYTES + 1 + 4 + NUM_CELLS] as usize,
+                kept,
+                "count byte"
+            );
             assert_eq!(cands.len(), kept * CAND_BYTES, "{n} children");
         }
     }
@@ -2420,7 +2615,10 @@ mod tests {
             })
             .max()
             .map_or(0, |m| m + 1);
-        assert_eq!(next, 50, "must continue past 49, not restart at the count (3)");
+        assert_eq!(
+            next, 50,
+            "must continue past 49, not restart at the count (3)"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2436,11 +2634,11 @@ mod tests {
                 planes: vec![i as u8; PLANE_BYTES],
                 to_move: 1,
                 value: 0.25,
-                    live: vec![1u8; NUM_CELLS],
+                live: vec![1u8; NUM_CELLS],
                 candidates: vec![(TurnSpec::empty(), 1.0)],
-            hex_control: vec![0u8; HEX_CONTROL_BYTES],
-            necro_safety: vec![0u8; NECRO_SAFETY_BYTES],
-            score: 0.0,
+                hex_control: vec![0u8; HEX_CONTROL_BYTES],
+                necro_safety: vec![0u8; NECRO_SAFETY_BYTES],
+                score: 0.0,
             })
             .collect();
         let p = write_chunk(&dir, 0, &ex).unwrap();
@@ -2451,8 +2649,15 @@ mod tests {
         assert_eq!(raw.len(), 16 + 3 * EXAMPLE_BYTES + 3 * CAND_BYTES);
         // The first child starts right after the last fixed part.
         let first = 16 + 3 * EXAMPLE_BYTES;
-        assert_eq!(&raw[first..first + SPEC_BYTES], &TurnSpec::empty().to_bytes()[..]);
-        let p = f32::from_le_bytes(raw[first + SPEC_BYTES..first + CAND_BYTES].try_into().unwrap());
+        assert_eq!(
+            &raw[first..first + SPEC_BYTES],
+            &TurnSpec::empty().to_bytes()[..]
+        );
+        let p = f32::from_le_bytes(
+            raw[first + SPEC_BYTES..first + CAND_BYTES]
+                .try_into()
+                .unwrap(),
+        );
         assert_eq!(p, 1.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2476,7 +2681,9 @@ mod tests {
                 to_move: 1 + (r % 2) as u8,
                 value: r as f32 * 0.1 - 0.2,
                 live: vec![r as u8; NUM_CELLS],
-                candidates: (0..n).map(|i| (TurnSpec::empty(), (r * 1000 + i) as f32)).collect(),
+                candidates: (0..n)
+                    .map(|i| (TurnSpec::empty(), (r * 1000 + i) as f32))
+                    .collect(),
                 hex_control: vec![(r * 3) as u8; HEX_CONTROL_BYTES],
                 necro_safety: vec![(r % 2) as u8; NECRO_SAFETY_BYTES],
                 score: r as f32 * 1.5,

@@ -192,7 +192,9 @@ fn set_search(json: Option<&str>) -> anyhow::Result<playground_core::SearchConfi
 }
 
 pub fn is_configured() -> bool {
-    CONFIG.lock().unwrap().is_some() || STEPS.lock().unwrap().is_some() || crate::lattice_ui::is_configured()
+    CONFIG.lock().unwrap().is_some()
+        || STEPS.lock().unwrap().is_some()
+        || crate::lattice_ui::is_configured()
 }
 
 /// Plan a whole turn with the step search, then return its first action.
@@ -212,7 +214,9 @@ fn plan_steps_turn(
     let salt = SEARCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ^ Minions::encode_state(state)
             .iter()
-            .fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+                (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
+            });
     let t = crate::stepsp::search_turn(state, seat.eval.as_ref(), &seat.params, cap, secs, salt)?;
     let mut actions: VecDeque<MinionsMove> = crate::steps::turn_actions(state, &t.done)?.into();
     let first = actions
@@ -1075,7 +1079,11 @@ fn turn_from_moves(
             "action {} comes after the turn has ended",
             i + 1
         );
-        anyhow::ensure!(Minions::is_legal(&cur, mv), "action {} ({mv}) is not legal there", i + 1);
+        anyhow::ensure!(
+            Minions::is_legal(&cur, mv),
+            "action {} ({mv}) is not legal there",
+            i + 1
+        );
         cur = Minions::apply(&cur, mv);
     }
     anyhow::ensure!(

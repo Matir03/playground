@@ -173,13 +173,16 @@ pub fn game_score(state: &MinionsState, side: u8) -> f32 {
     // the aux head sees for every non-terminal example.
     let sign = match state.winner {
         1 | 2 => {
-            if state.winner - 1 == side { 1.0f32 } else { -1.0f32 }
+            if state.winner - 1 == side {
+                1.0f32
+            } else {
+                -1.0f32
+            }
         }
         _ => 0.0f32,
     };
     let speed = 10.0 * (MAX_TURNS.saturating_sub(state.turn)) as f32;
-    let material =
-        net_worth(state, side) as f32 - net_worth(state, 1 - side) as f32;
+    let material = net_worth(state, side) as f32 - net_worth(state, 1 - side) as f32;
     sign * speed + material
 }
 
@@ -243,7 +246,10 @@ fn byte_mask(cells: &[u8; NUM_CELLS], lo: u8, hi: u8) -> u64 {
             let (vlo, span) = (_mm_set1_epi8(lo as i8), _mm_set1_epi8((hi - lo) as i8));
             let mut k = 0;
             while k < full {
-                let v = _mm_sub_epi8(_mm_loadu_si128(cells.as_ptr().add(k) as *const __m128i), vlo);
+                let v = _mm_sub_epi8(
+                    _mm_loadu_si128(cells.as_ptr().add(k) as *const __m128i),
+                    vlo,
+                );
                 // Unsigned v <= span: min(v, span) == v.
                 let inside = _mm_cmpeq_epi8(_mm_min_epu8(v, span), v);
                 m |= u64::from(_mm_movemask_epi8(inside) as u16) << k;
@@ -360,14 +366,20 @@ impl MinionsState {
         for w in buf.chunks_exact(8) {
             let w = u64::from_le_bytes(w.try_into().unwrap());
             a = (a ^ w).wrapping_mul(0x87c37b91114253d5).rotate_left(31);
-            b = (b ^ w.rotate_left(29)).wrapping_mul(0x4cf5ad432745937f).rotate_left(27);
+            b = (b ^ w.rotate_left(29))
+                .wrapping_mul(0x4cf5ad432745937f)
+                .rotate_left(27);
         }
         let (a, b) = (fmix(a ^ b.rotate_left(17)), fmix(b ^ STATE_BYTES as u64));
         ((a as u128) << 64) | b as u128
     }
 
     pub fn canonical(&self) -> Self {
-        if self.side == 0 { self.clone() } else { self.rotated() }
+        if self.side == 0 {
+            self.clone()
+        } else {
+            self.rotated()
+        }
     }
 
     /// The position rotated 180° with the two seats swapped.
@@ -381,7 +393,11 @@ impl MinionsState {
             let j = crate::map::rot(i);
             let c = self.cells[i];
             // Flip the owner so the mover's pieces are always side 0.
-            out.cells[j] = if c == 0 { 0 } else { encode_cell(1 - cell_side(c), cell_unit(c)) };
+            out.cells[j] = if c == 0 {
+                0
+            } else {
+                encode_cell(1 - cell_side(c), cell_unit(c))
+            };
             out.pstate[j] = self.pstate[i];
         }
         out.money.swap(0, 1);
@@ -547,7 +563,11 @@ impl MinionsState {
             return 0;
         };
         let stats = unit.stats();
-        let pass = if stats.flying { crate::bitboard::FULL } else { !enemies };
+        let pass = if stats.flying {
+            crate::bitboard::FULL
+        } else {
+            !enemies
+        };
         crate::bitboard::reachable(crate::bitboard::bit(from), stats.speed, pass) & empty
     }
 
@@ -561,7 +581,11 @@ impl MinionsState {
         crate::bitboard::cells(movable)
             .map(|i| {
                 let st = self.piece_at(i).expect("own unit").1.stats();
-                let pass = if st.flying { crate::bitboard::FULL } else { !enemies };
+                let pass = if st.flying {
+                    crate::bitboard::FULL
+                } else {
+                    !enemies
+                };
                 let r = crate::bitboard::reachable(crate::bitboard::bit(i), st.speed, pass);
                 (i, r & movable & !crate::bitboard::bit(i))
             })
@@ -609,7 +633,9 @@ impl MinionsState {
                 return false;
             }
             seen |= bit(c);
-            let Some((sd, unit)) = self.piece_at(c) else { return false };
+            let Some((sd, unit)) = self.piece_at(c) else {
+                return false;
+            };
             if sd != self.side || !self.can_move_piece(c) {
                 return false;
             }
@@ -732,10 +758,18 @@ impl MinionsState {
                 let i = map::idx(x as u8, y as u8) as usize;
                 let c = self.cells[i];
                 let ch = if c == 0 {
-                    if IS_GRAVEYARD[i] { '$' } else { '.' }
+                    if IS_GRAVEYARD[i] {
+                        '$'
+                    } else {
+                        '.'
+                    }
                 } else {
                     let u = cell_unit(c).stats().ch;
-                    if cell_side(c) == 0 { u } else { u.to_ascii_lowercase() }
+                    if cell_side(c) == 0 {
+                        u
+                    } else {
+                        u.to_ascii_lowercase()
+                    }
                 };
                 s.push(ch);
                 s.push(' ');
@@ -745,7 +779,11 @@ impl MinionsState {
         s.push_str(&format!(
             "side={} phase={} turn={} money={:?} gy={}:{}\n",
             if self.side == 0 { "first" } else { "second" },
-            if self.phase == PHASE_ATTACK { "attack" } else { "spawn" },
+            if self.phase == PHASE_ATTACK {
+                "attack"
+            } else {
+                "spawn"
+            },
             self.turn,
             self.money,
             self.graveyards_held(0),
@@ -788,10 +826,17 @@ pub enum MinionsMove {
 impl MinionsMove {
     /// The cyclic move through `cells` (2..=[`MAX_CYCLE`] of them).
     pub fn cycle(cells: &[u8]) -> Self {
-        assert!((2..=MAX_CYCLE).contains(&cells.len()), "cycle of {} cells", cells.len());
+        assert!(
+            (2..=MAX_CYCLE).contains(&cells.len()),
+            "cycle of {} cells",
+            cells.len()
+        );
         let mut c = [0u8; MAX_CYCLE];
         c[..cells.len()].copy_from_slice(cells);
-        MinionsMove::Cycle { cells: c, len: cells.len() as u8 }
+        MinionsMove::Cycle {
+            cells: c,
+            len: cells.len() as u8,
+        }
     }
 
     /// A cyclic move's cells, in order (empty for any other move).
@@ -824,8 +869,14 @@ impl MinionsMove {
                 }
                 MinionsMove::Cycle { cells, len }
             }
-            MinionsMove::Move { from, to } => MinionsMove::Move { from: r(from), to: r(to) },
-            MinionsMove::Attack { from, to } => MinionsMove::Attack { from: r(from), to: r(to) },
+            MinionsMove::Move { from, to } => MinionsMove::Move {
+                from: r(from),
+                to: r(to),
+            },
+            MinionsMove::Attack { from, to } => MinionsMove::Attack {
+                from: r(from),
+                to: r(to),
+            },
             MinionsMove::Spawn { unit, at } => MinionsMove::Spawn { unit, at: r(at) },
             MinionsMove::Buy(u) => MinionsMove::Buy(u),
             MinionsMove::EndPhase => MinionsMove::EndPhase,
@@ -836,7 +887,9 @@ impl MinionsMove {
 impl std::fmt::Display for MinionsMove {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            MinionsMove::Move { from, to } => write!(f, "move {}{}", cell_name(*from), cell_name(*to)),
+            MinionsMove::Move { from, to } => {
+                write!(f, "move {}{}", cell_name(*from), cell_name(*to))
+            }
             MinionsMove::Cycle { .. } => {
                 write!(f, "cycle")?;
                 for &c in self.cycle_cells() {
@@ -844,9 +897,13 @@ impl std::fmt::Display for MinionsMove {
                 }
                 Ok(())
             }
-            MinionsMove::Attack { from, to } => write!(f, "attack {}{}", cell_name(*from), cell_name(*to)),
+            MinionsMove::Attack { from, to } => {
+                write!(f, "attack {}{}", cell_name(*from), cell_name(*to))
+            }
             MinionsMove::Buy(u) => write!(f, "buy {}", u.stats().name),
-            MinionsMove::Spawn { unit, at } => write!(f, "spawn {} {}", unit.stats().name, cell_name(*at)),
+            MinionsMove::Spawn { unit, at } => {
+                write!(f, "spawn {} {}", unit.stats().name, cell_name(*at))
+            }
             MinionsMove::EndPhase => write!(f, "end"),
         }
     }
@@ -888,7 +945,9 @@ impl Minions {
         state.pstate[to as usize] = 0;
 
         if bounce {
-            let slot = def_unit.reinforcement_slot().expect("necromancers are persistent");
+            let slot = def_unit
+                .reinforcement_slot()
+                .expect("necromancers are persistent");
             state.reinforcements[def_side as usize][slot] += 1;
         } else if def_stats.necromancer {
             // Killing the necromancer takes the board, and the board is the game.
@@ -941,7 +1000,11 @@ impl Game for Minions {
     }
 
     fn to_move(state: &Self::State) -> Player {
-        if state.side == 0 { Player::First } else { Player::Second }
+        if state.side == 0 {
+            Player::First
+        } else {
+            Player::Second
+        }
     }
 
     fn outcome(state: &Self::State) -> Outcome {
@@ -997,7 +1060,9 @@ impl Game for Minions {
             let cells = state.spawn_cells(side);
             if !cells.is_empty() {
                 for unit in BUYABLE {
-                    let slot = unit.reinforcement_slot().expect("buyable units have a slot");
+                    let slot = unit
+                        .reinforcement_slot()
+                        .expect("buyable units have a slot");
                     if state.reinforcements[side as usize][slot] == 0 {
                         continue;
                     }
@@ -1030,7 +1095,10 @@ impl Game for Minions {
             MinionsMove::Cycle { .. } => {
                 let cyc = mv.cycle_cells();
                 let n = cyc.len();
-                let units: Vec<(u8, u8)> = cyc.iter().map(|&c| (next.cells[c as usize], next.pstate[c as usize])).collect();
+                let units: Vec<(u8, u8)> = cyc
+                    .iter()
+                    .map(|&c| (next.cells[c as usize], next.pstate[c as usize]))
+                    .collect();
                 for i in 0..n {
                     let to = cyc[(i + 1) % n] as usize;
                     next.cells[to] = units[i].0;
@@ -1134,7 +1202,10 @@ impl Game for Minions {
 
     fn decode_state(bytes: &[u8]) -> anyhow::Result<Self::State> {
         if bytes.len() != STATE_BYTES {
-            anyhow::bail!("minions state: expected {STATE_BYTES} bytes, got {}", bytes.len());
+            anyhow::bail!(
+                "minions state: expected {STATE_BYTES} bytes, got {}",
+                bytes.len()
+            );
         }
         let mut s = MinionsState {
             cells: [0; NUM_CELLS],
@@ -1206,7 +1277,9 @@ impl Game for Minions {
             [2, u] => MinionsMove::Buy(unit(u)?),
             [3, u, at] => MinionsMove::Spawn { unit: unit(u)?, at },
             [4] => MinionsMove::EndPhase,
-            [5, ref cells @ ..] if (2..=MAX_CYCLE).contains(&cells.len()) => MinionsMove::cycle(cells),
+            [5, ref cells @ ..] if (2..=MAX_CYCLE).contains(&cells.len()) => {
+                MinionsMove::cycle(cells)
+            }
             _ => anyhow::bail!("invalid minions move bytes (len={})", bytes.len()),
         })
     }
@@ -1285,7 +1358,10 @@ mod tests {
     fn opening_turn_has_no_spawn_phase() {
         let s = Minions::initial_state();
         let s = Minions::apply(&s, &MinionsMove::EndPhase);
-        assert_eq!(s.side, 1, "opening EndPhase should hand over, not open a spawn phase");
+        assert_eq!(
+            s.side, 1,
+            "opening EndPhase should hand over, not open a spawn phase"
+        );
         assert_eq!(s.phase, PHASE_ATTACK);
         // The second player does get one.
         let s = Minions::apply(&s, &MinionsMove::EndPhase);
@@ -1338,13 +1414,25 @@ mod tests {
 
         let mut blocked = s.clone();
         blocked.cells[corridor as usize] = encode_cell(1, Unit::Zombie);
-        assert!(!blocked.move_targets(from).contains(&behind), "an enemy blocks the path");
-        assert!(!blocked.move_targets(from).contains(&corridor), "and cannot be landed on");
+        assert!(
+            !blocked.move_targets(from).contains(&behind),
+            "an enemy blocks the path"
+        );
+        assert!(
+            !blocked.move_targets(from).contains(&corridor),
+            "and cannot be landed on"
+        );
 
         let mut friendly = s.clone();
         friendly.cells[corridor as usize] = encode_cell(0, Unit::Zombie);
-        assert!(friendly.move_targets(from).contains(&behind), "a friend does not block");
-        assert!(!friendly.move_targets(from).contains(&corridor), "but still occupies the cell");
+        assert!(
+            friendly.move_targets(from).contains(&behind),
+            "a friend does not block"
+        );
+        assert!(
+            !friendly.move_targets(from).contains(&corridor),
+            "but still occupies the cell"
+        );
     }
 
     #[test]
@@ -1354,14 +1442,22 @@ mod tests {
         // faster flier or water is added, and this pins the mechanic itself.
         let mut s = Minions::initial_state();
         for u in [Unit::Skeleton, Unit::Ghost] {
-            assert_eq!(u.stats().speed, 1, "{} is no longer speed 1", u.stats().name);
+            assert_eq!(
+                u.stats().speed,
+                1,
+                "{} is no longer speed 1",
+                u.stats().name
+            );
         }
         let from = idx(5, 2);
         let occupied = idx(5, 3);
         s.cells[from as usize] = encode_cell(0, Unit::Ghost);
         s.cells[occupied as usize] = encode_cell(1, Unit::Zombie);
         let targets = s.move_targets(from);
-        assert!(!targets.contains(&occupied), "no unit lands on an occupied cell");
+        assert!(
+            !targets.contains(&occupied),
+            "no unit lands on an occupied cell"
+        );
         assert!(targets.iter().all(|&t| s.cells[t as usize] == 0));
     }
 
@@ -1376,9 +1472,18 @@ mod tests {
         s.cells[ghost as usize] = encode_cell(0, Unit::Ghost);
         s.cells[warg as usize] = encode_cell(1, Unit::Warg); // 1 damage per hit
 
-        let s1 = Minions::apply(&s, &MinionsMove::Attack { from: warg, to: ghost });
+        let s1 = Minions::apply(
+            &s,
+            &MinionsMove::Attack {
+                from: warg,
+                to: ghost,
+            },
+        );
         assert_eq!(damage_of(s1.pstate[ghost as usize]), 1);
-        assert!(s1.attack_targets(warg).is_empty(), "one attack per unit per turn");
+        assert!(
+            s1.attack_targets(warg).is_empty(),
+            "one attack per unit per turn"
+        );
 
         // End the turn: damage is wiped.
         let s2 = play(&s1, &[MinionsMove::EndPhase, MinionsMove::EndPhase]);
@@ -1396,9 +1501,19 @@ mod tests {
         s.cells[serpent as usize] = encode_cell(1, Unit::Serpent);
         let before = s.money[1];
 
-        let s = Minions::apply(&s, &MinionsMove::Attack { from: skeleton, to: serpent });
+        let s = Minions::apply(
+            &s,
+            &MinionsMove::Attack {
+                from: skeleton,
+                to: serpent,
+            },
+        );
         assert_eq!(s.cells[serpent as usize], 0, "serpent should be dead");
-        assert_eq!(s.money[1], before + 2, "rebate goes to the dead unit's owner");
+        assert_eq!(
+            s.money[1],
+            before + 2,
+            "rebate goes to the dead unit's owner"
+        );
     }
 
     #[test]
@@ -1411,15 +1526,30 @@ mod tests {
         // Non-persistent target: back to its owner's reinforcements.
         let mut a = s.clone();
         a.cells[victim as usize] = encode_cell(1, Unit::Warg);
-        let a = Minions::apply(&a, &MinionsMove::Attack { from: necro, to: victim });
+        let a = Minions::apply(
+            &a,
+            &MinionsMove::Attack {
+                from: necro,
+                to: victim,
+            },
+        );
         assert_eq!(a.cells[victim as usize], 0);
-        assert_eq!(a.reinforcements[1][Unit::Warg.reinforcement_slot().unwrap()], 1);
+        assert_eq!(
+            a.reinforcements[1][Unit::Warg.reinforcement_slot().unwrap()],
+            1
+        );
         assert_eq!(a.money[1], s.money[1], "an unsummon pays no rebate");
 
         // Persistent target: 1 damage, stays put.
         let mut b = s.clone();
         b.cells[victim as usize] = encode_cell(1, Unit::Ghost); // persistent, defense 4
-        let b = Minions::apply(&b, &MinionsMove::Attack { from: necro, to: victim });
+        let b = Minions::apply(
+            &b,
+            &MinionsMove::Attack {
+                from: necro,
+                to: victim,
+            },
+        );
         assert_eq!(b.piece_at(victim), Some((1, Unit::Ghost)));
         assert_eq!(damage_of(b.pstate[victim as usize]), 1);
     }
@@ -1435,10 +1565,22 @@ mod tests {
         s.cells[a as usize] = encode_cell(0, Unit::Skeleton);
         s.cells[b as usize] = encode_cell(0, Unit::Skeleton);
 
-        let s1 = Minions::apply(&s, &MinionsMove::Attack { from: a, to: target });
+        let s1 = Minions::apply(
+            &s,
+            &MinionsMove::Attack {
+                from: a,
+                to: target,
+            },
+        );
         assert_eq!(Minions::outcome(&s1), Outcome::InProgress);
         assert_eq!(damage_of(s1.pstate[target as usize]), 5);
-        let s2 = Minions::apply(&s1, &MinionsMove::Attack { from: b, to: target });
+        let s2 = Minions::apply(
+            &s1,
+            &MinionsMove::Attack {
+                from: b,
+                to: target,
+            },
+        );
         assert_eq!(Minions::outcome(&s2), Outcome::FirstWins);
         assert!(Minions::legal_moves(&s2).is_empty());
     }
@@ -1472,23 +1614,47 @@ mod tests {
     fn buying_and_spawning_moves_money_to_the_board() {
         let mut s = after_opening();
         s.money[1] = 10;
-        let s = play(&s, &[MinionsMove::EndPhase, MinionsMove::Buy(Unit::Skeleton)]);
+        let s = play(
+            &s,
+            &[MinionsMove::EndPhase, MinionsMove::Buy(Unit::Skeleton)],
+        );
         assert_eq!(s.money[1], 6);
-        assert_eq!(s.reinforcements[1][Unit::Skeleton.reinforcement_slot().unwrap()], 1);
+        assert_eq!(
+            s.reinforcements[1][Unit::Skeleton.reinforcement_slot().unwrap()],
+            1
+        );
 
-        let at = *s.spawn_cells(1).first().expect("second player has spawn cells");
-        let s = play(&s, &[MinionsMove::Spawn { unit: Unit::Skeleton, at }]);
+        let at = *s
+            .spawn_cells(1)
+            .first()
+            .expect("second player has spawn cells");
+        let s = play(
+            &s,
+            &[MinionsMove::Spawn {
+                unit: Unit::Skeleton,
+                at,
+            }],
+        );
         assert_eq!(s.piece_at(at), Some((1, Unit::Skeleton)));
-        assert_eq!(s.pstate[at as usize] & EXHAUSTED, EXHAUSTED, "spawned units are exhausted");
+        assert_eq!(
+            s.pstate[at as usize] & EXHAUSTED,
+            EXHAUSTED,
+            "spawned units are exhausted"
+        );
         assert!(!s.move_targets(at).is_empty());
-        assert!(!s.can_move_piece(at), "an exhausted unit cannot move this turn");
+        assert!(
+            !s.can_move_piece(at),
+            "an exhausted unit cannot move this turn"
+        );
     }
 
     /// The two necromancers only; the first player to move, attack phase.
     fn bare() -> MinionsState {
         let mut s = Minions::initial_state();
         for i in 0..NUM_CELLS {
-            if s.piece_at(i as u8).is_some_and(|(_, u)| u != Unit::Necromancer) {
+            if s.piece_at(i as u8)
+                .is_some_and(|(_, u)| u != Unit::Necromancer)
+            {
                 s.cells[i] = 0;
             }
         }
@@ -1538,7 +1704,10 @@ mod tests {
             .iter()
             .filter(|m| m.cycle_cells().len() == 3 && m.cycle_cells().iter().all(|x| r.contains(x)))
             .count();
-        assert_eq!(threes, 2, "the ring's 3-cycle, listed once in each direction");
+        assert_eq!(
+            threes, 2,
+            "the ring's 3-cycle, listed once in each direction"
+        );
         let t = Minions::apply(&s, &MinionsMove::cycle(&[a, b, c]));
         assert_eq!(t.piece_at(b), Some((0, Unit::Zombie)));
         assert_eq!(t.piece_at(c), Some((0, Unit::Warg)));
@@ -1546,7 +1715,10 @@ mod tests {
         for x in [a, b, c] {
             assert!(!t.can_move_piece(x), "every member has moved");
         }
-        assert!(!Minions::is_legal(&t, &MinionsMove::cycle(&[a, b])), "no second move");
+        assert!(
+            !Minions::is_legal(&t, &MinionsMove::cycle(&[a, b])),
+            "no second move"
+        );
         // Wire format and rotation.
         let m = MinionsMove::cycle(&[a, b, c]);
         assert_eq!(Minions::decode_move(&Minions::encode_move(&m)).unwrap(), m);
@@ -1575,7 +1747,9 @@ mod tests {
         assert!(Minions::is_legal(&s, &m));
         assert!(!Minions::legal_moves(&s).contains(&m));
         let t = Minions::apply(&s, &m);
-        assert!(r.iter().all(|&c| t.piece_at(c) == Some((0, Unit::Ghost)) && !t.can_move_piece(c)));
+        assert!(r
+            .iter()
+            .all(|&c| t.piece_at(c) == Some((0, Unit::Ghost)) && !t.can_move_piece(c)));
     }
 
     /// Spawn chaining is illegal: a zombie spawned this turn opens no new
@@ -1593,14 +1767,33 @@ mod tests {
             .find_map(|c| {
                 NEIGHBORS[c as usize]
                     .iter()
-                    .find(|&&n| n != NO_CELL && s.cells[n as usize] == 0 && before & crate::bitboard::bit(n) == 0)
+                    .find(|&&n| {
+                        n != NO_CELL
+                            && s.cells[n as usize] == 0
+                            && before & crate::bitboard::bit(n) == 0
+                    })
                     .map(|&n| (c, n))
             })
             .expect("a spawn cell with an empty cell beyond the zone");
-        let s = play(&s, &[MinionsMove::Spawn { unit: Unit::Zombie, at }]);
-        assert!(!s.spawn_cells(1).contains(&beyond), "the new zombie opened {beyond}");
+        let s = play(
+            &s,
+            &[MinionsMove::Spawn {
+                unit: Unit::Zombie,
+                at,
+            }],
+        );
         assert!(
-            !Minions::is_legal(&s, &MinionsMove::Spawn { unit: Unit::Zombie, at: beyond }),
+            !s.spawn_cells(1).contains(&beyond),
+            "the new zombie opened {beyond}"
+        );
+        assert!(
+            !Minions::is_legal(
+                &s,
+                &MinionsMove::Spawn {
+                    unit: Unit::Zombie,
+                    at: beyond
+                }
+            ),
             "chained spawn at {beyond} is legal"
         );
     }
@@ -1616,7 +1809,8 @@ mod tests {
             assert_eq!(s.cells[c as usize], 0);
             let touches_spawner = NEIGHBORS[c as usize].iter().any(|&n| {
                 n != NO_CELL
-                    && s.piece_at(n).is_some_and(|(sd, u)| sd == 1 && u.stats().spawn)
+                    && s.piece_at(n)
+                        .is_some_and(|(sd, u)| sd == 1 && u.stats().spawn)
             });
             assert!(touches_spawner);
         }
@@ -1628,7 +1822,10 @@ mod tests {
         }
         assert!(s.spawn_cells(1).is_empty());
         assert_eq!(
-            Minions::legal_moves(&s).iter().filter(|m| matches!(m, MinionsMove::Spawn { .. })).count(),
+            Minions::legal_moves(&s)
+                .iter()
+                .filter(|m| matches!(m, MinionsMove::Spawn { .. }))
+                .count(),
             0
         );
     }
@@ -1649,14 +1846,33 @@ mod tests {
         let before = net_worth(&s, 0);
 
         let bought = Minions::apply(&s, &MinionsMove::Buy(Unit::Skeleton));
-        assert_eq!(bought.money[0], s.money[0] - Unit::Skeleton.stats().cost,
-                   "buying must actually cost gold");
-        assert_eq!(net_worth(&bought, 0), before, "gold -> reinforcements is not par");
+        assert_eq!(
+            bought.money[0],
+            s.money[0] - Unit::Skeleton.stats().cost,
+            "buying must actually cost gold"
+        );
+        assert_eq!(
+            net_worth(&bought, 0),
+            before,
+            "gold -> reinforcements is not par"
+        );
 
         // ...and the reinforcement converting to a unit on the board is also par.
-        let at = (0..NUM_CELLS).find(|&i| bought.cells[i] == 0).expect("an empty cell") as u8;
-        let spawned = Minions::apply(&bought, &MinionsMove::Spawn { unit: Unit::Skeleton, at });
-        assert_eq!(net_worth(&spawned, 0), before, "reinforcements -> board is not par");
+        let at = (0..NUM_CELLS)
+            .find(|&i| bought.cells[i] == 0)
+            .expect("an empty cell") as u8;
+        let spawned = Minions::apply(
+            &bought,
+            &MinionsMove::Spawn {
+                unit: Unit::Skeleton,
+                at,
+            },
+        );
+        assert_eq!(
+            net_worth(&spawned, 0),
+            before,
+            "reinforcements -> board is not par"
+        );
     }
 
     /// The behaviour that changed: material beats a bank balance.
@@ -1669,15 +1885,26 @@ mod tests {
         // Both sides open symmetrically, so their starting material cancels and
         // only the gold and the added unit move the comparison.
         s.money = [0, 4];
-        assert_eq!(net_worth(&s, 0) + 4, net_worth(&s, 1), "setup: second is 4 ahead");
-        let cell = (0..NUM_CELLS).find(|&i| s.cells[i] == 0).expect("an empty cell");
+        assert_eq!(
+            net_worth(&s, 0) + 4,
+            net_worth(&s, 1),
+            "setup: second is 4 ahead"
+        );
+        let cell = (0..NUM_CELLS)
+            .find(|&i| s.cells[i] == 0)
+            .expect("an empty cell");
         s.cells[cell] = encode_cell(0, Unit::Skeleton);
         s.prime_nw_hist();
-        assert!(s.money[1] > s.money[0], "second player must be ahead on raw gold");
+        assert!(
+            s.money[1] > s.money[0],
+            "second player must be ahead on raw gold"
+        );
         assert_eq!(adjudicate(&s), 3, "a skeleton exactly offsets 4 gold");
 
         // One more zombie of material and the first player is simply ahead.
-        let cell2 = (0..NUM_CELLS).find(|&i| s.cells[i] == 0).expect("another empty cell");
+        let cell2 = (0..NUM_CELLS)
+            .find(|&i| s.cells[i] == 0)
+            .expect("another empty cell");
         s.cells[cell2] = encode_cell(0, Unit::Zombie);
         s.prime_nw_hist();
         assert_eq!(adjudicate(&s), 1);
@@ -1689,7 +1916,9 @@ mod tests {
     #[test]
     fn unsummon_preserves_net_worth_but_a_kill_does_not() {
         let mut s = after_opening();
-        let cell = (0..NUM_CELLS).find(|&i| s.cells[i] == 0).expect("an empty cell");
+        let cell = (0..NUM_CELLS)
+            .find(|&i| s.cells[i] == 0)
+            .expect("an empty cell");
         s.cells[cell] = encode_cell(0, Unit::Skeleton);
         let with_unit = net_worth(&s, 0);
 
@@ -1698,7 +1927,11 @@ mod tests {
         unsummoned.cells[cell] = 0;
         let slot = BUYABLE.iter().position(|u| *u == Unit::Skeleton).unwrap();
         unsummoned.reinforcements[0][slot] += 1;
-        assert_eq!(net_worth(&unsummoned, 0), with_unit, "unsummon must not cost material");
+        assert_eq!(
+            net_worth(&unsummoned, 0),
+            with_unit,
+            "unsummon must not cost material"
+        );
 
         // Killed: gone entirely.
         let mut killed = s.clone();
@@ -1753,11 +1986,19 @@ mod tests {
     fn a_bid_hands_the_starting_money_to_the_named_side() {
         let even = MinionsState::with_bid(0);
         assert_eq!(even.money, [0, 0]);
-        assert_eq!(adjudicate(&even), 3, "no handicap, identical armies: a draw");
+        assert_eq!(
+            adjudicate(&even),
+            3,
+            "no handicap, identical armies: a draw"
+        );
 
         let blue = MinionsState::with_bid(7);
         assert_eq!(blue.money, [0, 7]);
-        assert_eq!(adjudicate(&blue), 2, "blue's handicap must win the tiebreak");
+        assert_eq!(
+            adjudicate(&blue),
+            2,
+            "blue's handicap must win the tiebreak"
+        );
 
         let yellow = MinionsState::with_bid(-4);
         assert_eq!(yellow.money, [4, 0]);
@@ -1766,8 +2007,14 @@ mod tests {
         // The adjudication window is primed from the position, so a handicap
         // applied after construction has to be reflected in it — otherwise
         // adjudication reads a balance the game never had.
-        assert!(blue.nw_hist.iter().all(|&v| v < 0), "window must see blue ahead");
-        assert!(yellow.nw_hist.iter().all(|&v| v > 0), "window must see yellow ahead");
+        assert!(
+            blue.nw_hist.iter().all(|&v| v < 0),
+            "window must see blue ahead"
+        );
+        assert!(
+            yellow.nw_hist.iter().all(|&v| v > 0),
+            "window must see yellow ahead"
+        );
     }
 
     #[test]
@@ -1815,11 +2062,17 @@ mod tests {
             MinionsMove::Move { from: 4, to: 14 },
             MinionsMove::Attack { from: 22, to: 23 },
             MinionsMove::Buy(Unit::Ghost),
-            MinionsMove::Spawn { unit: Unit::Zombie, at: 77 },
+            MinionsMove::Spawn {
+                unit: Unit::Zombie,
+                at: 77,
+            },
             MinionsMove::EndPhase,
         ];
         for mv in mvs {
-            assert_eq!(Minions::decode_move(&Minions::encode_move(&mv)).unwrap(), mv);
+            assert_eq!(
+                Minions::decode_move(&Minions::encode_move(&mv)).unwrap(),
+                mv
+            );
         }
     }
 
@@ -1998,7 +2251,11 @@ mod move_targets_bench {
             let t0 = std::time::Instant::now();
             for _ in 0..reps {
                 for &i in &own {
-                    let v = if legacy { legacy_move_targets(&st, i) } else { st.move_targets(i) };
+                    let v = if legacy {
+                        legacy_move_targets(&st, i)
+                    } else {
+                        st.move_targets(i)
+                    };
                     std::hint::black_box(v.len());
                 }
             }
@@ -2021,7 +2278,6 @@ mod move_targets_bench {
             own.len()
         );
     }
-
 }
 
 #[cfg(test)]

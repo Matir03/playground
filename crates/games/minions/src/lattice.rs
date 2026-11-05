@@ -604,6 +604,8 @@ pub struct Cursor {
     born: u64,
     /// Expansions this descent requested.
     nexp: u32,
+    /// Quick mode: the descent just finished a commit chain (the node it is at is where certainty ran out).
+    chained: bool,
 }
 
 impl Cursor {
@@ -618,6 +620,7 @@ impl Cursor {
             shadow: Vec::new(),
             born: SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             nexp: 0,
+            chained: false,
         }
     }
 }
@@ -1055,6 +1058,31 @@ thread_local! {
 
 pub fn set_spawn_inherit_tl(v: Option<bool>) {
     SI_TL.with(|c| c.set(v));
+}
+
+/// NNUE walks ([`Lattice::nnue_walk`]): walks, steps of the successful ones, fallbacks to the tier-2 net, nanoseconds.
+pub static WALK_STATS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The NNUE walk ([`Lattice::nnue_walk`]; needs `LATTICE_NNUE`): `LATTICE_NNUE_WALK=1`, a player's `t1x nw=`, or arm 1
+/// of `LATTICE_FLIP_WHAT=nw`.
+pub fn nnue_walk_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(v) = NW_TL.with(|c| c.get()) {
+        return v;
+    }
+    if flip_applies("nw") {
+        return flip_arm() == 1;
+    }
+    *V.get_or_init(|| std::env::var("LATTICE_NNUE_WALK").is_ok_and(|v| v == "1"))
+}
+
+thread_local! {
+    static NW_TL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn set_nnue_walk_tl(v: Option<bool>) {
+    NW_TL.with(|c| c.set(v));
 }
 
 /// Expansions taken by spawn-prior inheritance.
@@ -2865,10 +2893,130 @@ impl Lattice {
         Ok(commits)
     }
 
+    /// The user's NNUE completion (2026-11-04): from `x0`, where a quick chain ran out of certainty, walk to a
+    /// complete turn without the tier-2 net. Each step prepares the node (legal options), takes its first
+    /// undecided variable (the fixed order), values that variable's children with the NNUE and descends into the
+    /// best one not dead and not visited before; a level with nothing left backtracks. True with `cur` on the
+    /// fresh sink reached (path extended); false (cursor restored) when the walk found none within its budget.
+    fn nnue_walk(&mut self, x0: u32, cur: &mut Cursor) -> Result<bool> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(rt) = crate::t2route::global() else {
+            return Ok(false);
+        };
+        let t0 = std::time::Instant::now();
+        let (path0, lp0) = (cur.path.len(), cur.lp);
+        // levels: (node, candidate kids best first, next candidate)
+        let mut levels: Vec<(u32, Vec<u16>, usize)> = Vec::new();
+        let mut x = x0;
+        let mut vals = Vec::new();
+        let mut steps = 0u32;
+        let ok = 'walk: loop {
+            steps += 1;
+            if steps > 400 {
+                break 'walk false;
+            }
+            // judge node x: a fresh sink ends the walk; an inner node opens a level
+            let mut opened = false;
+            match self.nodes[x as usize].kind {
+                Kind::Sink => {
+                    let nd = &self.nodes[x as usize];
+                    let taken = self.take_mode
+                        && self
+                            .taken_pos
+                            .contains(&(nd.state.base.key(), nd.state.flipped));
+                    if nd.lp_n == 0 && nd.n == 0 && nd.vl == 0 && !taken {
+                        cur.at = x;
+                        break 'walk true;
+                    }
+                }
+                Kind::Dead => {}
+                Kind::Inner => {
+                    let live = self.nodes[x as usize].prepared || self.prepare(x)?;
+                    if !live {
+                        self.kill(x)?;
+                    } else {
+                        let nd = &self.nodes[x as usize];
+                        let first = nd.kids.iter().position(|k| !k.dead);
+                        if let Some(i0) = first {
+                            let var = nd.kids[i0].var;
+                            let cell = nd.kids[i0].cell;
+                            let mut cand: Vec<u16> = Vec::new();
+                            let mut choices: Vec<u8> = Vec::new();
+                            for (i, k) in nd.kids.iter().enumerate().skip(i0) {
+                                if k.var != var {
+                                    break;
+                                }
+                                if k.dead {
+                                    continue;
+                                }
+                                if k.node != NONE {
+                                    let c = &self.nodes[k.node as usize];
+                                    if c.kind == Kind::Dead || c.n > 0 || c.vl > 0 || c.lp_n > 0 {
+                                        continue;
+                                    }
+                                }
+                                cand.push(i as u16);
+                                choices.push(k.choice);
+                            }
+                            if !cand.is_empty() {
+                                rt.child_values(&nd.state, cell, &choices, &mut vals);
+                                let mut order: Vec<usize> = (0..cand.len()).collect();
+                                order.sort_by(|&a, &b| vals[b].total_cmp(&vals[a]));
+                                let cand = order.iter().map(|&j| cand[j]).collect();
+                                levels.push((x, cand, 0));
+                                opened = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !opened && x != x0 {
+                // x rejected: undo the edge into it
+                let (p, k) = cur.path.pop().expect("an edge into a walk node");
+                cur.lp -= f64::from(self.nodes[p as usize].kids[k as usize].logp);
+            }
+            // the next candidate, backtracking through exhausted levels
+            loop {
+                let Some(top) = levels.last_mut() else {
+                    break 'walk false;
+                };
+                if top.2 < top.1.len() {
+                    let p = top.0;
+                    let k = top.1[top.2] as usize;
+                    top.2 += 1;
+                    let c = self.child(p, k)?;
+                    cur.path.push((p, k as u16));
+                    cur.lp += f64::from(self.nodes[p as usize].kids[k].logp);
+                    x = c;
+                    break;
+                }
+                let (node, _, _) = levels.pop().expect("a level");
+                if node != x0 {
+                    let (p, k) = cur.path.pop().expect("an edge into a walk node");
+                    cur.lp -= f64::from(self.nodes[p as usize].kids[k as usize].logp);
+                }
+            }
+        };
+        if !ok {
+            while cur.path.len() > path0 {
+                cur.path.pop();
+            }
+            cur.lp = lp0;
+            cur.at = x0;
+            WALK_STATS[2].fetch_add(1, Relaxed);
+        } else {
+            WALK_STATS[1].fetch_add(u64::from(steps), Relaxed);
+        }
+        WALK_STATS[0].fetch_add(1, Relaxed);
+        WALK_STATS[3].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        Ok(ok)
+    }
+
     /// Run descent `cur` until it needs the net or reaches a sink.
     pub fn advance(&mut self, cur: &mut Cursor, c_puct: f32) -> Result<Need> {
         for _ in 0..1_000_000 {
             let n = cur.at;
+            let chained = std::mem::replace(&mut cur.chained, false);
             // Virtual loss: a pending zero-value visit where the descent is,
             // which counts against every node below it as well.
             if cur.vl != n {
@@ -3025,6 +3173,18 @@ impl Lattice {
                     if node.busy {
                         return Ok(Need::Wait);
                     }
+                    if chained
+                        && self.quick
+                        && !cur.follow
+                        && nnue_walk_on()
+                        && self.quick_at(n)
+                        && self.nnue_walk(n, cur)?
+                    {
+                        // the walk ended on a fresh sink; its value comes as usual
+                        cur.fresh = None;
+                        continue;
+                    }
+                    let node = &self.nodes[n as usize];
                     if (node.prepared || self.prepare(n)?) && self.prune_dead_kids(n)? {
                         self.nodes[n as usize].busy = true;
                         cur.nexp += 1;
@@ -3051,6 +3211,7 @@ impl Lattice {
                         }
                         // The node reached is the next base.
                         cur.fresh = Some(true);
+                        cur.chained = true;
                         continue;
                     }
                     if self.quick_visited_plain {

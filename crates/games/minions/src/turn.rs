@@ -254,7 +254,11 @@ impl TurnSpec {
 
     pub fn from_bytes(b: &[u8]) -> anyhow::Result<Self> {
         if b.len() != 3 * NUM_CELLS {
-            anyhow::bail!("turn spec: expected {} bytes, got {}", 3 * NUM_CELLS, b.len());
+            anyhow::bail!(
+                "turn spec: expected {} bytes, got {}",
+                3 * NUM_CELLS,
+                b.len()
+            );
         }
         let mut s = Self::empty();
         s.moves.copy_from_slice(&b[..NUM_CELLS]);
@@ -354,7 +358,10 @@ impl TurnSpec {
             match mv {
                 MinionsMove::Move { .. } | MinionsMove::Cycle { .. } => {
                     // All at once: a cycle's members trade cells.
-                    let moved: Vec<(u8, u8)> = mv.relocations().map(|(f, t)| (origin[f as usize], t)).collect();
+                    let moved: Vec<(u8, u8)> = mv
+                        .relocations()
+                        .map(|(f, t)| (origin[f as usize], t))
+                        .collect();
                     for (f, _) in mv.relocations() {
                         origin[f as usize] = NO_CELL;
                     }
@@ -377,8 +384,11 @@ impl TurnSpec {
                         let unsummon = cur
                             .piece_at(from)
                             .is_some_and(|(_, u)| matches!(u.stats().attack, Attack::Unsummon));
-                        spec.targets[to as usize] =
-                            if unsummon { TARGET_UNSUMMON } else { TARGET_KILL };
+                        spec.targets[to as usize] = if unsummon {
+                            TARGET_UNSUMMON
+                        } else {
+                            TARGET_KILL
+                        };
                     }
                     cur = after;
                     continue;
@@ -400,7 +410,9 @@ impl TurnSpec {
         let mut claimed: Bb = 0;
 
         for c in 0..NUM_CELLS as u8 {
-            let Some((side, unit)) = state.piece_at(c) else { continue };
+            let Some((side, unit)) = state.piece_at(c) else {
+                continue;
+            };
             if side != me {
                 continue;
             }
@@ -505,7 +517,11 @@ impl LiveMask {
     pub fn of(state: &MinionsState) -> Self {
         let me = state.side;
         let spawns = state.spawn_bb(me);
-        Self { moves: side_bb(state, me), targets: side_bb(state, 1 - me), spawns }
+        Self {
+            moves: side_bb(state, me),
+            targets: side_bb(state, 1 - me),
+            spawns,
+        }
     }
 
     /// Total number of variables to decide — the `n` that sets `T = n` in the
@@ -535,7 +551,10 @@ impl Default for Partial {
 
 impl Partial {
     pub const fn new() -> Self {
-        Self { spec: TurnSpec::empty(), committed: [0; NUM_CELLS] }
+        Self {
+            spec: TurnSpec::empty(),
+            committed: [0; NUM_CELLS],
+        }
     }
 
     #[inline]
@@ -556,7 +575,10 @@ impl Partial {
     /// A [`Partial`] with every live variable of `spec` marked committed — the
     /// form the energy head scores, since `f` sees whole declarations.
     pub fn fully_committed(spec: &TurnSpec, live: &LiveMask) -> Self {
-        let mut p = Self { spec: *spec, committed: [0; NUM_CELLS] };
+        let mut p = Self {
+            spec: *spec,
+            committed: [0; NUM_CELLS],
+        };
         for c in crate::bitboard::cells(live.moves) {
             p.committed[c as usize] |= C_MOVE;
         }
@@ -582,7 +604,11 @@ impl Partial {
     }
 
     fn write_planes_inner(&self, out: &mut [f32], commit_plane: bool) {
-        let width = if commit_plane { DECL_PLANES } else { ENERGY_PLANES };
+        let width = if commit_plane {
+            DECL_PLANES
+        } else {
+            ENERGY_PLANES
+        };
         debug_assert_eq!(out.len(), width * NUM_CELLS);
         out.fill(0.0);
         // Everything after the move fields shifts down one when the commit
@@ -763,9 +789,21 @@ pub fn distance(state: &MinionsState, a: &TurnSpec, b: &TurnSpec) -> f32 {
     // MAX_SPEED normalises the move term: 3 is the largest hex distance any unit
     // can declare, so a unit sent to opposite extremes contributes 1.0.
     const MAX_SPEED: f32 = 3.0;
-    let mv = if n_units == 0 { 0.0 } else { move_sum / (MAX_SPEED * n_units as f32) };
-    let tg = if n_enemies == 0 { 0.0 } else { target_diff as f32 / n_enemies as f32 };
-    let sp = if n_spawn == 0 { 0.0 } else { spawn_diff as f32 / n_spawn as f32 };
+    let mv = if n_units == 0 {
+        0.0
+    } else {
+        move_sum / (MAX_SPEED * n_units as f32)
+    };
+    let tg = if n_enemies == 0 {
+        0.0
+    } else {
+        target_diff as f32 / n_enemies as f32
+    };
+    let sp = if n_spawn == 0 {
+        0.0
+    } else {
+        spawn_diff as f32 / n_spawn as f32
+    };
     W_MOVE * mv + W_TARGET * tg + W_SPAWN * sp
 }
 
@@ -829,7 +867,12 @@ pub fn realize_attack_quiet(state: &MinionsState, spec: &TurnSpec) -> Realized {
         let mut b = b.borrow_mut();
         b.clear();
         let (next, spec, fidelity) = realize_canonical_into(state, spec, true, &mut b);
-        Realized { actions: Vec::new(), next, spec, fidelity }
+        Realized {
+            actions: Vec::new(),
+            next,
+            spec,
+            fidelity,
+        }
     })
 }
 
@@ -837,7 +880,12 @@ pub fn realize_attack_quiet(state: &MinionsState, spec: &TurnSpec) -> Realized {
 fn realize_canonical_to(state: &MinionsState, spec: &TurnSpec, stop_at_spawn: bool) -> Realized {
     let mut actions = Vec::with_capacity(32);
     let (next, spec, fidelity) = realize_canonical_into(state, spec, stop_at_spawn, &mut actions);
-    Realized { actions, next, spec, fidelity }
+    Realized {
+        actions,
+        next,
+        spec,
+        fidelity,
+    }
 }
 
 /// The realizer, appending the actions to `actions`: the end state, what
@@ -962,8 +1010,12 @@ fn realize_canonical_into(
             if code == 0 || !has(open, at) {
                 continue;
             }
-            let Some(unit) = Unit::from_index(code) else { continue };
-            let Some(slot) = unit.reinforcement_slot() else { continue };
+            let Some(unit) = Unit::from_index(code) else {
+                continue;
+            };
+            let Some(slot) = unit.reinforcement_slot() else {
+                continue;
+            };
             if s.reinforcements[me as usize][slot] == 0 {
                 if s.money[me as usize] < unit.stats().cost {
                     continue;
@@ -987,7 +1039,11 @@ fn realize_canonical_into(
 
 /// The cyclic moves among the pending declared moves `want` (by origin;
 /// units that have not moved stand on their origins) that are legal now.
-pub(crate) fn declared_cycles(s: &MinionsState, want: &[u8; NUM_CELLS], me: u8) -> Vec<MinionsMove> {
+pub(crate) fn declared_cycles(
+    s: &MinionsState,
+    want: &[u8; NUM_CELLS],
+    me: u8,
+) -> Vec<MinionsMove> {
     let mut out = Vec::new();
     let mut done: Bb = 0;
     for o in 0..NUM_CELLS as u8 {
@@ -1054,7 +1110,9 @@ fn attack_pass(
         if target.stats().persistent {
             continue; // would be 1 wasted damage, not a removal
         }
-        let Some(n) = find_necromancer(s, me) else { continue };
+        let Some(n) = find_necromancer(s, me) else {
+            continue;
+        };
         if bitboard::has(used, n) || !s.can_attack_piece(n, Unit::Necromancer) {
             continue;
         }
@@ -1092,7 +1150,8 @@ fn attack_pass(
     let (mut atk_buf, mut na) = ([0u8; NUM_CELLS], 0usize);
     for a in 0..NUM_CELLS as u8 {
         if !bitboard::has(used, a)
-            && s.piece_at(a).is_some_and(|(sd, u)| sd == me && s.can_attack_piece(a, u))
+            && s.piece_at(a)
+                .is_some_and(|(sd, u)| sd == me && s.can_attack_piece(a, u))
         {
             atk_buf[na] = a;
             na += 1;
@@ -1100,8 +1159,13 @@ fn attack_pass(
     }
     let atk_cells = &atk_buf[..na];
 
-    let attackers: Vec<assign::Attacker> =
-        atk_cells.iter().map(|&c| assign::Attacker { cell: c, attacks: 1 }).collect();
+    let attackers: Vec<assign::Attacker> = atk_cells
+        .iter()
+        .map(|&c| assign::Attacker {
+            cell: c,
+            attacks: 1,
+        })
+        .collect();
     let targets: Vec<assign::Target> = kill_cells
         .iter()
         .map(|&e| {
@@ -1118,7 +1182,11 @@ fn attack_pass(
             // Preference order, honoured by the greedy tier: units with no
             // pending move first, since spending their attack costs nothing.
             reach.sort_by_key(|&(i, d)| {
-                (want[atk_cells[i] as usize] != NO_CELL, std::cmp::Reverse(d), i)
+                (
+                    want[atk_cells[i] as usize] != NO_CELL,
+                    std::cmp::Reverse(d),
+                    i,
+                )
             });
             assign::Target {
                 cell: e,
@@ -1156,7 +1224,10 @@ fn attack_pass(
         let Some(chosen) = slot else { continue };
         let e = kill_cells[ti];
         for &ai in chosen {
-            let mv = MinionsMove::Attack { from: atk_cells[ai], to: e };
+            let mv = MinionsMove::Attack {
+                from: atk_cells[ai],
+                to: e,
+            };
             *s = Minions::apply(s, &mv);
             actions.push(mv);
             if s.winner != 0 {
@@ -1172,12 +1243,12 @@ fn attack_pass(
     fired
 }
 
-
 fn find_necromancer(s: &MinionsState, side: u8) -> Option<u8> {
-    (0..NUM_CELLS as u8)
-        .find(|&c| s.piece_at(c).is_some_and(|(sd, u)| sd == side && u.stats().necromancer))
+    (0..NUM_CELLS as u8).find(|&c| {
+        s.piece_at(c)
+            .is_some_and(|(sd, u)| sd == side && u.stats().necromancer)
+    })
 }
-
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1187,7 +1258,10 @@ pub(crate) mod tests {
     use rand::SeedableRng;
 
     fn offset_of(dx: i8, dy: i8) -> u8 {
-        OFFSETS.iter().position(|&o| o == (dx, dy)).expect("offset exists") as u8
+        OFFSETS
+            .iter()
+            .position(|&o| o == (dx, dy))
+            .expect("offset exists") as u8
     }
 
     /// The invariant the whole design rests on: whatever the declaration, every
@@ -1210,7 +1284,9 @@ pub(crate) mod tests {
     pub(crate) fn bare_with_ring(n: usize) -> (MinionsState, Vec<u8>) {
         let mut s = Minions::initial_state();
         for i in 0..NUM_CELLS {
-            if s.piece_at(i as u8).is_some_and(|(_, u)| u != Unit::Necromancer) {
+            if s.piece_at(i as u8)
+                .is_some_and(|(_, u)| u != Unit::Necromancer)
+            {
                 s.cells[i] = 0;
             }
         }
@@ -1220,7 +1296,8 @@ pub(crate) mod tests {
                 return crate::map::dist(last, ring[0]) == 1;
             }
             for c in 0..NUM_CELLS as u8 {
-                if s.cells[c as usize] == 0 && crate::map::dist(last, c) == 1 && !ring.contains(&c) {
+                if s.cells[c as usize] == 0 && crate::map::dist(last, c) == 1 && !ring.contains(&c)
+                {
                     ring.push(c);
                     if grow(s, n, ring) {
                         return true;
@@ -1253,8 +1330,15 @@ pub(crate) mod tests {
             }
             let r = realize(&s, &spec);
             assert_all_legal(&s, &r);
-            assert_eq!((r.fidelity.declared_moves, r.fidelity.done_moves), (n as u32, n as u32));
-            assert!(r.actions.iter().any(|m| m.cycle_cells().len() == n), "{:?}", r.actions);
+            assert_eq!(
+                (r.fidelity.declared_moves, r.fidelity.done_moves),
+                (n as u32, n as u32)
+            );
+            assert!(
+                r.actions.iter().any(|m| m.cycle_cells().len() == n),
+                "{:?}",
+                r.actions
+            );
             for i in 0..n {
                 assert_eq!(r.next.piece_at(ring[(i + 1) % n]), Some((0, units[i])));
             }
@@ -1394,7 +1478,10 @@ pub(crate) mod tests {
         assert_eq!(r.fidelity.done_kills, 2, "both ghosts should die");
         assert_eq!(r.next.cells[g1 as usize], 0);
         assert_eq!(r.next.cells[g2 as usize], 0);
-        assert_eq!(r.fidelity.unresolved, 0, "never guess when it can be settled");
+        assert_eq!(
+            r.fidelity.unresolved, 0,
+            "never guess when it can be settled"
+        );
     }
 
     #[test]
@@ -1412,7 +1499,10 @@ pub(crate) mod tests {
 
         let r = realize(&s, &spec);
         assert_eq!(r.fidelity.done_kills, 0);
-        assert_eq!(r.fidelity.certified_infeasible, 1, "should be proven, not guessed");
+        assert_eq!(
+            r.fidelity.certified_infeasible, 1,
+            "should be proven, not guessed"
+        );
         assert_eq!(r.fidelity.unresolved, 0);
     }
 
@@ -1430,11 +1520,17 @@ pub(crate) mod tests {
 
         let r = realize(&s, &spec);
         assert_all_legal(&s, &r);
-        assert_eq!(r.next.piece_at(target), Some((1, Unit::Ghost)), "still alive");
+        assert_eq!(
+            r.next.piece_at(target),
+            Some((1, Unit::Ghost)),
+            "still alive"
+        );
         assert_eq!(r.fidelity.done_kills, 0);
         assert_eq!(r.fidelity.declared_kills, 1);
         assert!(
-            !r.actions.iter().any(|m| matches!(m, MinionsMove::Attack { .. })),
+            !r.actions
+                .iter()
+                .any(|m| matches!(m, MinionsMove::Attack { .. })),
             "no attack should be spent on a kill that cannot complete"
         );
     }
@@ -1459,8 +1555,15 @@ pub(crate) mod tests {
         let r = realize(&s, &spec);
         assert_all_legal(&s, &r);
         assert_eq!(r.fidelity.done_kills, 1);
-        assert_eq!(r.next.piece_at(blocker), Some((0, Unit::Serpent)), "mover took the hex");
-        assert!(r.fidelity.iterations >= 2, "should have needed a second pass");
+        assert_eq!(
+            r.next.piece_at(blocker),
+            Some((0, Unit::Serpent)),
+            "mover took the hex"
+        );
+        assert!(
+            r.fidelity.iterations >= 2,
+            "should have needed a second pass"
+        );
     }
 
     #[test]
@@ -1504,7 +1607,10 @@ pub(crate) mod tests {
         let mut s = Minions::initial_state();
         s = Minions::apply(&s, &MinionsMove::EndPhase); // past the opening turn
         s.money[1] = 10;
-        let at = *s.spawn_cells(1).first().expect("second player has spawn cells");
+        let at = *s
+            .spawn_cells(1)
+            .first()
+            .expect("second player has spawn cells");
         let mut spec = TurnSpec::empty();
         spec.spawns[at as usize] = Unit::Skeleton as u8;
 
@@ -1520,7 +1626,11 @@ pub(crate) mod tests {
         let target = crate::map::NECRO_START[1];
         let mut spec = TurnSpec::empty();
         // Two skeletons (5 each) beat defense 7.
-        for (i, &n) in crate::map::NEIGHBORS[target as usize].iter().take(2).enumerate() {
+        for (i, &n) in crate::map::NEIGHBORS[target as usize]
+            .iter()
+            .take(2)
+            .enumerate()
+        {
             let _ = i;
             s.cells[n as usize] = 1 + Unit::Skeleton as u8;
         }
@@ -1653,7 +1763,10 @@ mod turn_game_tests {
             }
         }
         assert!(checked[0] > 1000 && checked[1] > 1000, "{checked:?}");
-        assert_eq!(unfixed, 0, "realized specs that do not reproduce their position");
+        assert_eq!(
+            unfixed, 0,
+            "realized specs that do not reproduce their position"
+        );
     }
 
     /// Proposes plausible random declarations — the stand-in for the diffusion
@@ -1705,7 +1818,10 @@ mod turn_game_tests {
             let t0 = std::time::Instant::now();
             for (i, p) in positions.iter().enumerate() {
                 let r = playground_core::sampled_mcts::search::<MinionsTurns, _>(
-                    &model, p.clone(), &params, i as u32,
+                    &model,
+                    p.clone(),
+                    &params,
+                    i as u32,
                 )
                 .unwrap();
                 std::hint::black_box(r.chosen);
@@ -1715,7 +1831,11 @@ mod turn_game_tests {
         run();
         let mut t: Vec<f64> = (0..5).map(|_| run()).collect();
         t.sort_by(f64::total_cmp);
-        println!("search_cpu_cost: median {:.2} ms/search over {} positions", t[2], positions.len());
+        println!(
+            "search_cpu_cost: median {:.2} ms/search over {} positions",
+            t[2],
+            positions.len()
+        );
     }
 
     #[test]
@@ -1805,7 +1925,10 @@ mod turn_game_tests {
                 st = next;
             }
         }
-        eprintln!("checked {checked} terminal transitions, {} violations", violations.len());
+        eprintln!(
+            "checked {checked} terminal transitions, {} violations",
+            violations.len()
+        );
         for (g, cs, mv, w, v) in violations.iter().take(5) {
             eprintln!("  game {g}: child.side={cs} mover={mv} winner={w} terminal_value={v}");
         }
@@ -1822,7 +1945,10 @@ mod turn_game_tests {
         let a = Minions::initial_state();
         let b = Minions::apply(&a, &MinionsMove::EndPhase);
         assert_ne!(MinionsTurns::state_key(&a), MinionsTurns::state_key(&b));
-        assert_eq!(MinionsTurns::state_key(&a), MinionsTurns::state_key(&a.clone()));
+        assert_eq!(
+            MinionsTurns::state_key(&a),
+            MinionsTurns::state_key(&a.clone())
+        );
     }
 
     #[test]
@@ -1831,7 +1957,10 @@ mod turn_game_tests {
         let mut buf = vec![0f32; MinionsTurns::PLANES];
         MinionsTurns::encode_planes(&s, &mut buf);
         assert_eq!(buf.len(), Minions::to_features(&s).len());
-        assert!(buf.iter().any(|&v| v != 0.0), "features should not be empty");
+        assert!(
+            buf.iter().any(|&v| v != 0.0),
+            "features should not be empty"
+        );
     }
 
     #[test]
@@ -1852,10 +1981,16 @@ mod turn_game_tests {
         let mut turns = 0u32;
         while !Minions::outcome(&s).is_terminal() {
             let r = playground_core::sampled_mcts::search::<MinionsTurns, _>(
-                &model, s.clone(), &params, turns,
+                &model,
+                s.clone(),
+                &params,
+                turns,
             )
             .unwrap();
-            assert!(!r.candidates.is_empty(), "sampler should always propose something");
+            assert!(
+                !r.candidates.is_empty(),
+                "sampler should always propose something"
+            );
             let spec = &r.candidates[r.chosen].0;
 
             let realized = realize(&s, spec);
@@ -1900,9 +2035,24 @@ mod coverage_tests {
         assert_eq!(dist(serpent, ghost), 1);
 
         // The turn is legal when played by hand: 3 + 1 >= 4.
-        let by_hand = Minions::apply(&s, &MinionsMove::Attack { from: serpent, to: ghost });
-        let by_hand = Minions::apply(&by_hand, &MinionsMove::Attack { from: necro, to: ghost });
-        assert_eq!(by_hand.cells[ghost as usize], 0, "the rules allow this kill");
+        let by_hand = Minions::apply(
+            &s,
+            &MinionsMove::Attack {
+                from: serpent,
+                to: ghost,
+            },
+        );
+        let by_hand = Minions::apply(
+            &by_hand,
+            &MinionsMove::Attack {
+                from: necro,
+                to: ghost,
+            },
+        );
+        assert_eq!(
+            by_hand.cells[ghost as usize], 0,
+            "the rules allow this kill"
+        );
 
         let mut spec = TurnSpec::empty();
         spec.targets[ghost as usize] = TARGET_KILL;
@@ -1956,7 +2106,13 @@ mod coverage_tests {
         // And the rules agree: the freshly spawned unit is not a spawn source.
         let mid = Minions::apply(&s, &MinionsMove::EndPhase);
         let mid = Minions::apply(&mid, &MinionsMove::Buy(Unit::Zombie));
-        let mid = Minions::apply(&mid, &MinionsMove::Spawn { unit: Unit::Zombie, at: high });
+        let mid = Minions::apply(
+            &mid,
+            &MinionsMove::Spawn {
+                unit: Unit::Zombie,
+                at: high,
+            },
+        );
         assert!(!mid.spawn_cells(1).contains(&low));
     }
 }
@@ -2048,12 +2204,18 @@ mod playout_tests {
         let n = 2000;
         let t = Instant::now();
         for i in 0..n {
-            std::hint::black_box(TurnSpec::random_plausible(&states[i % states.len()], &mut rng));
+            std::hint::black_box(TurnSpec::random_plausible(
+                &states[i % states.len()],
+                &mut rng,
+            ));
         }
         let plaus = t.elapsed().as_nanos() as f64 / n as f64;
         let t = Instant::now();
         for i in 0..n {
-            std::hint::black_box(TurnSpec::random_playout(&states[i % states.len()], &mut rng));
+            std::hint::black_box(TurnSpec::random_playout(
+                &states[i % states.len()],
+                &mut rng,
+            ));
         }
         let play = t.elapsed().as_nanos() as f64 / n as f64;
         eprintln!("mid-game:  random_plausible {plaus:.0} ns   random_playout {play:.0} ns   ratio {:.1}x",
@@ -2104,12 +2266,18 @@ mod playout_tests {
         }
         assert!(declared > 0, "playouts must declare moves");
         let mv = done as f64 / declared as f64;
-        assert!(mv > 0.95, "move fidelity {mv:.3} — playouts should be achievable");
+        assert!(
+            mv > 0.95,
+            "move fidelity {mv:.3} — playouts should be achievable"
+        );
         // Combat is the whole reason this generator exists; if no kill was ever
         // declared across 40 games the test is not measuring what it claims.
         assert!(kills_declared > 0, "playouts must sometimes kill");
         let kl = kills_done as f64 / kills_declared as f64;
-        assert!(kl > 0.9, "kill fidelity {kl:.3} — far below the ~0.996 measured");
+        assert!(
+            kl > 0.9,
+            "kill fidelity {kl:.3} — far below the ~0.996 measured"
+        );
     }
 }
 
@@ -2140,8 +2308,9 @@ mod playout_bench {
             let st = position(plies);
             let mut rng = ChaCha8Rng::seed_from_u64(9);
             // Realistic specs: what the sampler actually feeds `realize`.
-            let specs: Vec<TurnSpec> =
-                (0..200).map(|_| TurnSpec::random_playout(&st, &mut rng)).collect();
+            let specs: Vec<TurnSpec> = (0..200)
+                .map(|_| TurnSpec::random_playout(&st, &mut rng))
+                .collect();
             let reps = 2000;
             let t0 = std::time::Instant::now();
             for r in 0..reps {
@@ -2195,7 +2364,9 @@ mod playout_bench {
             let mut m = 0usize;
             for _ in 0..reps {
                 for i in 0..crate::map::NUM_CELLS as u8 {
-                    let Some((s, _)) = st.piece_at(i) else { continue };
+                    let Some((s, _)) = st.piece_at(i) else {
+                        continue;
+                    };
                     if s != st.side {
                         continue;
                     }
@@ -2209,7 +2380,14 @@ mod playout_bench {
                  ({} moves)   its targets {targets_us:5.2} us   [{} {}]",
                 n / reps,
                 m / reps,
-                if legal_us > 0.0 { format!("{:.0}% of legal_moves is targets", targets_us / legal_us * 100.0) } else { String::new() },
+                if legal_us > 0.0 {
+                    format!(
+                        "{:.0}% of legal_moves is targets",
+                        targets_us / legal_us * 100.0
+                    )
+                } else {
+                    String::new()
+                },
             );
         }
     }
@@ -2241,7 +2419,11 @@ mod canonical_tests {
                 assert!(
                     st.pstate.iter().all(|&p| p == 0),
                     "pstate not clear at a turn boundary: {:?}",
-                    st.pstate.iter().enumerate().filter(|(_, &p)| p != 0).collect::<Vec<_>>()
+                    st.pstate
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, &p)| p != 0)
+                        .collect::<Vec<_>>()
                 );
                 assert_eq!(
                     st.phase,
@@ -2299,7 +2481,10 @@ mod canonical_tests {
                 (-dx, -dy),
                 "offset {i} = ({dx},{dy}) has no negation"
             );
-            assert_eq!(NEG_OFFSET[j] as usize, i, "negation is not self-inverse at {i}");
+            assert_eq!(
+                NEG_OFFSET[j] as usize, i,
+                "negation is not self-inverse at {i}"
+            );
         }
     }
 
@@ -2316,9 +2501,16 @@ mod canonical_tests {
             }
             let a = realize(&st, &TurnSpec::random_playout(&st, &mut rng)).spec;
             let b = realize(&st, &TurnSpec::random_playout(&st, &mut rng)).spec;
-            assert_eq!(distance(&st, &a, &a), 0.0, "a turn is at distance 0 from itself");
+            assert_eq!(
+                distance(&st, &a, &a),
+                0.0,
+                "a turn is at distance 0 from itself"
+            );
             let ab = distance(&st, &a, &b);
-            assert!((ab - distance(&st, &b, &a)).abs() < 1e-6, "distance must be symmetric");
+            assert!(
+                (ab - distance(&st, &b, &a)).abs() < 1e-6,
+                "distance must be symmetric"
+            );
             assert!(
                 (0.0..=W_MOVE + W_TARGET + W_SPAWN + 1e-6).contains(&ab),
                 "distance {ab} out of range"
@@ -2364,7 +2556,10 @@ mod canonical_tests {
         assert_eq!(kernel(&st, &a, &a, 0.0), 1.0);
         assert_eq!(kernel(&st, &a, &b, 0.0), 0.0);
         // And a positive bandwidth must actually share something between them.
-        assert!(kernel(&st, &a, &b, 1.0) > 0.0, "a wide kernel must not be a delta");
+        assert!(
+            kernel(&st, &a, &b, 1.0) > 0.0,
+            "a wide kernel must not be a delta"
+        );
     }
 
     fn canonical_round_trips() {
@@ -2381,9 +2576,17 @@ mod canonical_tests {
                 st.canonical(),
                 "canonicalisation must be idempotent"
             );
-            assert_eq!(st.canonical().side, 0, "the mover is side 0 in the canonical frame");
+            assert_eq!(
+                st.canonical().side,
+                0,
+                "the mover is side 0 in the canonical frame"
+            );
             let spec = TurnSpec::random_playout(&st, &mut rng);
-            assert_eq!(spec.rotated().rotated(), spec, "rotation must be self-inverse");
+            assert_eq!(
+                spec.rotated().rotated(),
+                spec,
+                "rotation must be self-inverse"
+            );
             st = realize(&st, &spec).next;
         }
     }

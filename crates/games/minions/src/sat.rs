@@ -555,7 +555,12 @@ impl TurnSat {
                 let group: Vec<usize> = (0..nf)
                     .filter(|&j| fdest[j] != self.friends[j].cell && find(&mut root, j) == i)
                     .collect();
-                for m in group_moves(&group.iter().map(|&j| (self.friends[j].cell, fdest[j])).collect::<Vec<_>>()) {
+                for m in group_moves(
+                    &group
+                        .iter()
+                        .map(|&j| (self.friends[j].cell, fdest[j]))
+                        .collect::<Vec<_>>(),
+                ) {
                     evs.push((f.ev_move, m));
                 }
             }
@@ -584,7 +589,12 @@ impl TurnSat {
             let group: Vec<usize> = (0..nf)
                 .filter(|&j| fdest[j] != self.friends[j].cell && find(&mut root, j) == r)
                 .collect();
-            for m in group_moves(&group.iter().map(|&j| (self.friends[j].cell, fdest[j])).collect::<Vec<_>>()) {
+            for m in group_moves(
+                &group
+                    .iter()
+                    .map(|&j| (self.friends[j].cell, fdest[j]))
+                    .collect::<Vec<_>>(),
+            ) {
                 evs.push((self.friends[i].ev_move, m));
             }
         }
@@ -613,7 +623,10 @@ fn group_moves(group: &[(u8, u8)]) -> Vec<MinionsMove> {
     let mut left: Vec<(u8, u8)> = group.to_vec();
     let mut out = Vec::with_capacity(left.len());
     loop {
-        let Some(i) = left.iter().position(|&(_, d)| !left.iter().any(|&(o, _)| o == d)) else {
+        let Some(i) = left
+            .iter()
+            .position(|&(_, d)| !left.iter().any(|&(o, _)| o == d))
+        else {
             break;
         };
         let (from, to) = left.remove(i);
@@ -921,14 +934,23 @@ mod tests {
             match sat.complete(&fixes) {
                 SatResult::Witness(spec, order) => {
                     verify(&base, &spec, &order).unwrap();
-                    assert!(order.iter().any(|m| m.cycle_cells().len() == n), "{order:?}");
+                    assert!(
+                        order.iter().any(|m| m.cycle_cells().len() == n),
+                        "{order:?}"
+                    );
                 }
                 SatResult::Refuted(f) => panic!("ring of {n} refuted: {f:?}"),
             }
             // The last unit stays instead: nobody can enter its cell.
             let mut stuck = fixes.clone();
-            stuck[n - 1] = Fix::Move { cell: ring[n - 1], k: 0 };
-            assert!(matches!(sat.complete(&stuck), SatResult::Refuted(_)), "ring of {n}");
+            stuck[n - 1] = Fix::Move {
+                cell: ring[n - 1],
+                k: 0,
+            };
+            assert!(
+                matches!(sat.complete(&stuck), SatResult::Refuted(_)),
+                "ring of {n}"
+            );
         }
     }
 

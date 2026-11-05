@@ -534,7 +534,9 @@ pub(crate) fn build_trt_profile_graph(
         && path.file_name().is_some_and(|f| f == "tier2.onnx");
     let mut trt = TensorRT::default();
     if int8 {
-        trt = trt.with_int8(true).with_int8_calibration_table_name("calibration.flatbuffers");
+        trt = trt
+            .with_int8(true)
+            .with_int8_calibration_table_name("calibration.flatbuffers");
     }
     let trt = trt
         .with_device_id(0)
