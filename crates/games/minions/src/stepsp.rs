@@ -1697,6 +1697,7 @@ pub fn lattice_turn_logged(
     crate::steps::set_dp_tl(lp.params.dp);
     crate::lattice::set_spawn_inherit_tl(lp.params.spawn_inherit);
     crate::lattice::set_nnue_walk_tl(lp.params.nnue_walk);
+    crate::tier1::set_t1_nnue_tl(lp.params.t1_nnue);
     // The mover kills the enemy necromancer: that ends the game.
     if !start.is_terminal() {
         if let Ok(end) = crate::lattice::necro_kill(&start) {

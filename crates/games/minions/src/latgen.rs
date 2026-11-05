@@ -4130,6 +4130,10 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
             e[2].load(Relaxed) as f64 * 1e-9
         );
     }
+    eprintln!(
+        "  tier-1 NNUE hybrid (LATTICE_T1_NNUE): {} sink values from the CPU leaf net",
+        crate::tier1::T1_NNUE_STATS.load(Relaxed)
+    );
     if let Some(d) = crate::lattice::t1_dump() {
         use std::io::Write;
         let _ = d.lock().unwrap().flush();

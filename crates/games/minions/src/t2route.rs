@@ -88,6 +88,25 @@ fn own_bucket(s: &StepState) -> usize {
 
 static GLOBAL: std::sync::OnceLock<Option<T2Route>> = std::sync::OnceLock::new();
 
+static T1_GLOBAL: std::sync::OnceLock<Option<T2Route>> = std::sync::OnceLock::new();
+
+/// The tier-1 leaf-value NNUE (`LATTICE_T1_NNUE`: an n8 net whose stack 3 is distilled from the tier-1 value of
+/// complete turns), loaded once; panics on a bad file.
+pub fn t1_global() -> Option<&'static T2Route> {
+    T1_GLOBAL
+        .get_or_init(|| {
+            let path = std::env::var("LATTICE_T1_NNUE").ok()?;
+            let net = Net8::load(std::path::Path::new(&path)).expect("LATTICE_T1_NNUE");
+            Some(T2Route {
+                net,
+                isa: crate::nnue8::detect(),
+                stages: [false; 3],
+                slot: None,
+            })
+        })
+        .as_ref()
+}
+
 /// The process's router (from the environment, loaded once; panics on a bad `LATTICE_NNUE` file).
 pub fn global() -> Option<&'static T2Route> {
     GLOBAL

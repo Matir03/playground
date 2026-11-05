@@ -73,6 +73,8 @@ pub struct T1Params {
     pub spawn_inherit: Option<bool>,
     /// Per-player NNUE walk after quick chains (`t1x=nw=0|1`; None = the env; needs LATTICE_NNUE).
     pub nnue_walk: Option<bool>,
+    /// Per-player tier-1 NNUE hybrid (`t1x=t1n=0|1`; None = the env; needs LATTICE_T1_NNUE).
+    pub t1_nnue: Option<bool>,
     /// Plain descents record quick's shadow choices ([`Lattice::shadow_quick`]).
     pub shadow_quick: bool,
     /// Thompson-sampling selection and widening instead of PUCT and
@@ -327,6 +329,7 @@ impl Default for T1Params {
             dp: None,
             spawn_inherit: None,
             nnue_walk: None,
+            t1_nnue: None,
             shadow_quick: false,
             ts: false,
             ts_beta: 0.5,
@@ -525,6 +528,30 @@ pub enum Need1 {
     /// Waiting on another visit's request in flight.
     Wait,
     Done,
+}
+
+/// Sink values taken from the tier-1 leaf NNUE ([`t1_nnue_on`]).
+pub static T1_NNUE_STATS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    static T1N_TL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tier-1 NNUE hybrid (needs `LATTICE_T1_NNUE`): `LATTICE_T1_NNUE_ON=1`, a player's `t1x t1n=` (thread-local), or arm 1
+/// of `LATTICE_FLIP_WHAT=t1n`.
+pub fn t1_nnue_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(v) = T1N_TL.with(|c| c.get()) {
+        return v;
+    }
+    if crate::lattice::flip_applies("t1n") {
+        return crate::lattice::flip_arm() == 1;
+    }
+    *V.get_or_init(|| std::env::var("LATTICE_T1_NNUE_ON").is_ok_and(|v| v == "1"))
+}
+
+pub fn set_t1_nnue_tl(v: Option<bool>) {
+    T1N_TL.with(|c| c.set(v));
 }
 
 pub struct Tier1 {
@@ -906,6 +933,7 @@ impl Tier1 {
         crate::steps::set_dp_tl(self.params.dp);
         crate::lattice::set_spawn_inherit_tl(self.params.spawn_inherit);
         crate::lattice::set_nnue_walk_tl(self.params.nnue_walk);
+        set_t1_nnue_tl(self.params.t1_nnue);
         if t != 0 {
             // An option's own value, for its first proper visit.
             let nd = &mut self.nodes[t as usize];
@@ -969,6 +997,7 @@ impl Tier1 {
         crate::steps::set_dp_tl(self.params.dp);
         crate::lattice::set_spawn_inherit_tl(self.params.spawn_inherit);
         crate::lattice::set_nnue_walk_tl(self.params.nnue_walk);
+        set_t1_nnue_tl(self.params.t1_nnue);
         self.lattice_mut(t).feed_expand(n, out);
     }
 
@@ -977,6 +1006,7 @@ impl Tier1 {
         crate::steps::set_dp_tl(self.params.dp);
         crate::lattice::set_spawn_inherit_tl(self.params.spawn_inherit);
         crate::lattice::set_nnue_walk_tl(self.params.nnue_walk);
+        set_t1_nnue_tl(self.params.t1_nnue);
         self.lattice_mut(t).feed_value(n, out);
     }
 
@@ -1422,6 +1452,7 @@ impl Tier1 {
         crate::steps::set_dp_tl(self.params.dp);
         crate::lattice::set_spawn_inherit_tl(self.params.spawn_inherit);
         crate::lattice::set_nnue_walk_tl(self.params.nnue_walk);
+        set_t1_nnue_tl(self.params.t1_nnue);
         if self.nodes[0].lattice.is_none() {
             let mut l = Lattice::new(self.nodes[0].state.clone())?;
             l.random_order = self.params.random_order;
@@ -1536,7 +1567,23 @@ impl Tier1 {
                         vis.work += 1;
                         return Ok(Need1::Expand { t: wt, n });
                     }
-                    Need::Value(n) => return Ok(Need1::SinkValue { t: wt, n }),
+                    Need::Value(n) => {
+                        // Tier-1 NNUE hybrid (2026-11-04): the new turn's value from the CPU leaf net, no trunk; the
+                        // trunk is computed in the first tier-2 call of the turn's lattice, if one is ever built.
+                        if t1_nnue_on() {
+                            if let Some(rt) = crate::t2route::t1_global() {
+                                let v = rt.own_value(&self.lattice(wt).nodes[n as usize].state);
+                                self.feed_sink_value(
+                                    wt,
+                                    n,
+                                    &crate::lattice::ValueOut { v, trunk: None },
+                                );
+                                T1_NNUE_STATS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                continue;
+                            }
+                        }
+                        return Ok(Need1::SinkValue { t: wt, n });
+                    }
                     Need::Wait => return Ok(Need1::Wait),
                     Need::Dead if wt == 0 && self.focus != NONE => {
                         // The focus has no completion: stop focusing there.
