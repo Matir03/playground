@@ -1303,7 +1303,7 @@ pub const MEM_NAMES: [&str; 16] = [
     "arena-held",
     "cidx+tkeys",
     "maps",
-    "lattice-structs",
+    "of which root-lattice nodes",
 ];
 
 /// Live bytes per category, summed by the workers' periodic scans.
@@ -1343,7 +1343,7 @@ impl Lattice {
             + self.cidx.capacity() as f64 * 40.0
             + self.cidx.values().map(|v| v.capacity() * 4).sum::<usize>() as f64;
         out[14] += (self.q_ewma.capacity() * 16 + self.sink_fb.capacity() * 12) as f64;
-        out[15] += std::mem::size_of::<Lattice>() as f64;
+
         out[7] += trunk_bytes(&self.trunk);
     }
 

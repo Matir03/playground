@@ -938,7 +938,12 @@ impl Tier1 {
             out[1] += v as f64;
             out[2] += o as f64;
             if let Some(l) = &n.lattice {
+                let before = out[0];
                 l.mem(out);
+                // (2026-11-04) the root's lattice nodes, a subset of "nodes" (in place of the lattice-structs slot)
+                if std::ptr::eq(n, &self.nodes[0]) {
+                    out[15] += out[0] - before;
+                }
             }
             out[7] += n.trunk.as_ref().map_or(0.0, |a| {
                 (a.len() * 2) as f64 / std::sync::Arc::strong_count(a) as f64
