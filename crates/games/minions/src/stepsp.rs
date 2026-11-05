@@ -1719,6 +1719,34 @@ pub fn lattice_turn_logged(
     }
     let mut t = crate::tier1::Tier1::new(start.clone(), lp.params.clone());
     let t0 = std::time::Instant::now();
+    // STEPS_SLOW_DUMP=prefix:secs (2026-11-05, m109b hang): a search still running after secs saves its start position
+    // to prefix_<pid>_<k>.bin (a pool file, latgen::save_pool) for an offline repro.
+    let _slow_guard = std::env::var("STEPS_SLOW_DUMP").ok().and_then(|v| {
+        let (pre, secs) = v.rsplit_once(':')?;
+        let secs: u64 = secs.parse().ok()?;
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (d2, st, pre) = (done.clone(), start.clone(), pre.to_string());
+        std::thread::spawn(move || {
+            for _ in 0..secs {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                if d2.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+            }
+            static K: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let k = K.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = format!("{pre}_{}_{k}.bin", std::process::id());
+            let _ = crate::latgen::save_pool(std::path::Path::new(&path), std::slice::from_ref(&st));
+            eprintln!("slow search: start position saved to {path}");
+        });
+        struct G(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for G {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        Some(G(done))
+    });
     if lp.secs > 0.0 {
         let dl = t0 + std::time::Duration::from_secs_f64(lp.secs);
         t.run_until(lp.eval.as_ref(), u32::MAX, lp.inflight, Some(dl))?;
