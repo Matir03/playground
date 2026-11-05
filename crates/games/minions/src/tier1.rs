@@ -1788,15 +1788,20 @@ impl Tier1 {
             loop {
                 match self.advance(&mut vis)? {
                     Need1::Expand { t, n } => {
-                        let l = self.lattice(t);
-                        let (slots, node) = l.request(n);
-                        let req = ExpandReq {
-                            root: &l.start,
-                            node,
-                            slots: &slots,
-                            trunk: l.trunk.clone(),
+                        let out = match self.lattice(t).inherit_out(n) {
+                            Some(o) => o,
+                            None => {
+                                let l = self.lattice(t);
+                                let (slots, node) = l.request(n);
+                                let req = ExpandReq {
+                                    root: &l.start,
+                                    node,
+                                    slots: &slots,
+                                    trunk: l.trunk.clone(),
+                                };
+                                eval.expand(&[req])?.pop().expect("one output")
+                            }
                         };
-                        let out = eval.expand(&[req])?.pop().expect("one output");
                         self.feed_expand(t, n, &out);
                     }
                     Need1::SinkValue { t, n } => {
@@ -1889,7 +1894,15 @@ impl Tier1 {
                 let mut i = 0;
                 while i < vis.len() {
                     match self.advance(&mut vis[i])? {
-                        Need1::Expand { t, n } => reqs.push(R::Expand(t, n)),
+                        Need1::Expand { t, n } => {
+                            // spawn-prior inheritance: fed at once, no evaluator call
+                            if let Some(o) = self.lattice(t).inherit_out(n) {
+                                self.feed_expand(t, n, &o);
+                                progressed = true;
+                            } else {
+                                reqs.push(R::Expand(t, n));
+                            }
+                        }
                         Need1::SinkValue { t, n } => reqs.push(R::Sink(t, n)),
                         Need1::NodeValue { t } => reqs.push(R::Node(t)),
                         Need1::Wait => {}

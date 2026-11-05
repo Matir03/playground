@@ -1820,20 +1820,20 @@ impl Lattice {
     /// kids' priors and values from that parent's kids (the order-free parent already scored every remaining
     /// spawn cell; only the newest spawn and the money it spent are unseen) -- no tier-2 row for chained spawns.
     /// True when node `n` is now expanded that way.
-    fn try_inherit(&mut self, n: u32) -> bool {
+    pub fn inherit_out(&self, n: u32) -> Option<ExpandOut> {
         if !spawn_inherit_on() {
-            return false;
+            return None;
         }
         let nd = &self.nodes[n as usize];
         if nd.state.stage != Stage::Spawns || nd.kids.is_empty() {
-            return false;
+            return None;
         }
         let Some(&(p, k)) = nd.parents.first() else {
-            return false;
+            return None;
         };
         let pn = &self.nodes[p as usize];
         if pn.state.stage != Stage::Spawns || !pn.expanded || pn.state.flipped != nd.state.flipped {
-            return false;
+            return None;
         }
         let mut logits = Vec::with_capacity(nd.kids.len());
         let mut values = Vec::with_capacity(nd.kids.len());
@@ -1847,7 +1847,7 @@ impl Lattice {
                     logits.push(x.logp);
                     values.push(x.v);
                 }
-                None => return false,
+                None => return None,
             }
         }
         let out = ExpandOut {
@@ -1857,9 +1857,8 @@ impl Lattice {
             energy: f32::NAN,
             trunk: None,
         };
-        self.feed_expand(n, &out);
         INHERIT_STATS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        true
+        Some(out)
     }
 
     pub fn ensure_expanded(&mut self, n: u32) -> Result<Option<Need>> {
@@ -1868,9 +1867,6 @@ impl Lattice {
             return Ok(None);
         }
         if (node.prepared || self.prepare(n)?) && self.prune_dead_kids(n)? {
-            if self.try_inherit(n) {
-                return Ok(None);
-            }
             return Ok(Some(Need::Expand(n)));
         }
         if self.nodes[n as usize].kind != Kind::Dead {
@@ -3030,9 +3026,6 @@ impl Lattice {
                         return Ok(Need::Wait);
                     }
                     if (node.prepared || self.prepare(n)?) && self.prune_dead_kids(n)? {
-                        if self.try_inherit(n) {
-                            continue;
-                        }
                         self.nodes[n as usize].busy = true;
                         cur.nexp += 1;
                         BRANCH_STATS[10].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3953,9 +3946,6 @@ impl Lattice {
                         return Ok(Need::Wait);
                     }
                     if (node.prepared || self.prepare(n)?) && self.prune_dead_kids(n)? {
-                        if self.try_inherit(n) {
-                            continue;
-                        }
                         self.nodes[n as usize].busy = true;
                         return Ok(Need::Expand(n));
                     }

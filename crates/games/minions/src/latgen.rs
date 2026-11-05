@@ -3185,6 +3185,10 @@ impl Worker<'_> {
             match r {
                 Req::Expand { t1, n } => {
                     let l = lat_of(&tasks[ti], t1);
+                    if let Some(out) = l.inherit_out(n) {
+                        cpu_outs.push((ti, t1, n, out));
+                        continue;
+                    }
                     if let Some(rt) = router {
                         if rt.routes(&l.nodes[n as usize].state) {
                             let (sl, st) = l.request(n);
