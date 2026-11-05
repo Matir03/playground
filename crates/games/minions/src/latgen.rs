@@ -4130,6 +4130,22 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
             e[2].load(Relaxed) as f64 * 1e-9
         );
     }
+    {
+        let m = *crate::lattice::T1_CMP.lock().unwrap();
+        let n = m[0].max(1.0);
+        let cov = m[5] / n - (m[1] / n) * (m[2] / n);
+        let vx = m[3] / n - (m[1] / n).powi(2);
+        let vy = m[4] / n - (m[2] / n).powi(2);
+        eprintln!(
+            "  tier-1 vs NNUE sink values (T1_CMP): {} sinks, r {:.4}, MAE {:.4} (same side) / {:.4} (flipped); \
+             tier-1 lattices built below roots {}",
+            m[0],
+            cov / (vx * vy).sqrt().max(1e-12),
+            m[6] / n,
+            m[7] / n,
+            crate::lattice::T1_LATTICES.load(Relaxed)
+        );
+    }
     eprintln!(
         "  spawn-prior inheritance (LATTICE_SPAWN_INHERIT): {} expansions without a tier-2 row",
         crate::lattice::INHERIT_STATS.load(Relaxed)

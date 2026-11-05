@@ -1684,6 +1684,7 @@ impl Tier1 {
                 return Ok(Need1::Done);
             }
             if nd.lattice.is_none() {
+                crate::lattice::T1_LATTICES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let mut l = Lattice::new(nd.state.clone())?;
                 l.random_order = self.params.random_order;
                 l.quick = self.params.quick;

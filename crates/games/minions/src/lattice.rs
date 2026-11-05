@@ -1085,6 +1085,18 @@ pub fn set_nnue_walk_tl(v: Option<bool>) {
     NW_TL.with(|c| c.set(v));
 }
 
+/// `T1_CMP=1` (with `LATTICE_NNUE`): every tier-1 sink value is compared with the NNUE's own value of the sink:
+/// n, sums x, y, xx, yy, xy, |x - y|, |x - (1 - y)|.
+pub static T1_CMP: std::sync::Mutex<[f64; 8]> = std::sync::Mutex::new([0.0; 8]);
+
+pub fn t1_cmp_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("T1_CMP").is_ok_and(|v| v == "1"))
+}
+
+/// Tier-1 lattices built below the root (their turn's trunk is needed) -- compare with sink values fed.
+pub static T1_LATTICES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Expansions taken by spawn-prior inheritance.
 pub static INHERIT_STATS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -2036,6 +2048,28 @@ impl Lattice {
     /// Record sink `n`'s value (`v` for the sink's own mover) and trunk.
     pub fn feed_value(&mut self, n: u32, out: &ValueOut) {
         let v = out.v;
+        if t1_cmp_on() {
+            if let Some(rt) = crate::t2route::global() {
+                let nv = f64::from(rt.own_value(&self.nodes[n as usize].state));
+                let x = f64::from(v);
+                let mut m = T1_CMP.lock().unwrap();
+                for (i, d) in [
+                    1.0,
+                    x,
+                    nv,
+                    x * x,
+                    nv * nv,
+                    x * nv,
+                    (x - nv).abs(),
+                    (x - (1.0 - nv)).abs(),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    m[i] += d;
+                }
+            }
+        }
         self.nodes[n as usize].trunk.clone_from(&out.trunk);
         let s = &self.nodes[n as usize].state;
         let v = for_root(&self.start, s, v);
