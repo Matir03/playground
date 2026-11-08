@@ -223,25 +223,21 @@ fn search_with(
         s.kill = Some(end);
     } else {
         let mut t = Tier1::new(start, params);
-        // In chunks, publishing the search as it goes (`/live`).
+        // One run, publishing the search as it goes (`/live`) from the progress callback (2026-11-08: it ran in chunks
+        // of 4 x in flight, which drained the pipeline at every chunk and, with `t1x tail`, dropped each chunk's
+        // stragglers).
         let inflight = b.inflight.max(1);
-        let chunk = (4 * inflight as u32).max(8);
-        let (mut done, mut shown) = (0u32, std::time::Instant::now());
-        // A time budget stops starting visits at the deadline (the visits in
-        // flight then finish), not at the next chunk's end.
+        let mut shown = std::time::Instant::now();
+        // A time budget stops starting visits at the deadline (`t1x tail` > 0 then drops the visits in flight; without
+        // it they finish).
         let deadline = (b.secs > 0.0).then(|| t0 + std::time::Duration::from_secs_f64(b.secs));
         *LIVE.lock().unwrap() = Some(live_json(&t, &s, 0, true, t0, b));
-        while done < n1
-            && t.nodes[0].terminal.is_none()
-            && (b.secs <= 0.0 || t0.elapsed().as_secs_f64() < b.secs)
-        {
-            let k = chunk.min(n1 - done);
-            done += t.run_until(play.eval.as_ref(), k, inflight, deadline)?;
+        let done = t.run_until_cb(play.eval.as_ref(), n1, inflight, deadline, &mut |t, started| {
             if shown.elapsed().as_millis() >= 150 {
                 shown = std::time::Instant::now();
-                *LIVE.lock().unwrap() = Some(live_json(&t, &s, done, true, t0, b));
+                *LIVE.lock().unwrap() = Some(live_json(t, &s, started, true, t0, b));
             }
-        }
+        })?;
         s.n1 = done;
         s.chosen = t.best_child();
         *LIVE.lock().unwrap() = Some(live_json(&t, &s, done, false, t0, b));

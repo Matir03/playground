@@ -2155,6 +2155,20 @@ impl Tier1 {
         inflight: usize,
         deadline: Option<std::time::Instant>,
     ) -> Result<u32> {
+        self.run_until_cb(eval, visits, inflight, deadline, &mut |_, _| {})
+    }
+
+    /// [`Self::run_until`], calling `cb(self, visits started)` once per pass (the UI publishes the search as it goes
+    /// from it, instead of running in chunks: each chunk drained the pipeline, and `t1x tail` dropped every chunk's
+    /// stragglers, until 2026-11-08).
+    pub fn run_until_cb(
+        &mut self,
+        eval: &dyn LatticeEval,
+        visits: u32,
+        inflight: usize,
+        deadline: Option<std::time::Instant>,
+        cb: &mut dyn FnMut(&Tier1, u32),
+    ) -> Result<u32> {
         enum R {
             Expand(u32, u32),
             Sink(u32, u32),
@@ -2162,6 +2176,8 @@ impl Tier1 {
         }
         let mut vis: Vec<Visit> = Vec::new();
         let mut started = 0;
+        // Visits backed up before this call: `t1x tail` counts this call's own.
+        let done0 = self.visits_done;
         // STEPS_SLOW_TURN_SECS: progress reports while a search runs long.
         let slow = std::env::var("STEPS_SLOW_TURN_SECS")
             .ok()
@@ -2175,6 +2191,7 @@ impl Tier1 {
             if self.nodes[0].terminal.is_some() || (!open(started) && vis.is_empty()) {
                 return Ok(started);
             }
+            cb(self, started);
             if t0.elapsed().as_secs_f64() > next {
                 next += slow.unwrap_or(f64::MAX);
                 let sizes: Vec<usize> = self
@@ -2201,7 +2218,7 @@ impl Tier1 {
                 && !vis.is_empty()
                 && !open(started)
                 && (deadline.is_some_and(|d| std::time::Instant::now() >= d)
-                    || f64::from(self.visits_done)
+                    || f64::from(self.visits_done - done0)
                         >= f64::from(self.params.tail_frac) * f64::from(visits))
             {
                 self.stats.tail_dropped += vis.len() as u64;
@@ -4002,6 +4019,31 @@ mod tests {
             "tail dropped {} of 400, {:?}",
             t.stats.tail_dropped, t.stats.visits
         );
+    }
+
+    /// Consecutive calls (the UI ran in chunks until 2026-11-08): `tail=f` counts each call's own completed visits, so a
+    /// later call is not cut off as soon as its last visit starts; the callback sees every pass.
+    #[test]
+    fn tier1_tail_per_call() {
+        let s = StepState::begin(&MinionsState::with_bid(0), 5);
+        let p = T1Params {
+            tail_frac: 0.95,
+            ..T1Params::default()
+        };
+        let mut t = Tier1::new(s, p);
+        t.run_until(&HashLatticeEval, 200, 16, None).unwrap();
+        let (d0, v0) = (t.stats.tail_dropped, t.visits_done);
+        let mut passes = 0;
+        let started = t
+            .run_until_cb(&HashLatticeEval, 200, 16, None, &mut |_, _| passes += 1)
+            .unwrap();
+        assert_eq!(started, 200);
+        let dropped = t.stats.tail_dropped - d0;
+        let done = t.visits_done - v0;
+        // at most 5% of the call's visits (+ rounding) are dropped; before the fix all 16 in flight were
+        assert!(dropped <= 11, "dropped {dropped}, done {done}");
+        assert!(done >= 189, "done {done}");
+        assert!(passes > 0);
     }
 
     /// `plat=W` (lattice steps on worker threads): the search completes with the same invariants as a serial one.
