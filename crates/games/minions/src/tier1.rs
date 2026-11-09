@@ -702,6 +702,19 @@ enum TsPick {
     Nothing,
 }
 
+/// (2026-11-09) The worker pool for `plat=W` lattice steps and feeds: persistent (the 11-05 version spawned W threads per
+/// pass, ~2500 passes a search, and its spawn/join overhead ate most of the gain). Sized by the first W asked for.
+fn lat_pool(w: usize) -> &'static rayon::ThreadPool {
+    static P: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(w.max(2))
+            .thread_name(|i| format!("lat-pool-{i}"))
+            .build()
+            .expect("lattice worker pool")
+    })
+}
+
 impl Tier1 {
     /// A search from turn start `root` (a fresh [`StepState::begin`]); the
     /// root's value comes through the first [`Need1::NodeValue`].
@@ -1046,12 +1059,14 @@ impl Tier1 {
             chunks[i % nc].push(j);
         }
         let c2 = self.params.c2;
-        let back: Vec<(u32, Lattice)> = std::thread::scope(|sc| {
-            let hs: Vec<_> = chunks
-                .into_iter()
+        let p0 = self.params.clone();
+        let back: Vec<(u32, Lattice)> = lat_pool(w).install(|| {
+            use rayon::prelude::*;
+            let hs: Vec<Vec<(u32, Lattice)>> = chunks
+                .into_par_iter()
                 .map(|mut chunk| {
-                    let p = self.params.clone();
-                    sc.spawn(move || {
+                    let p = &p0;
+                    {
                         crate::steps::set_no_handoff_tl(p.no_handoff);
                         crate::steps::set_dp_tl(p.dp);
                         crate::lattice::set_spawn_inherit_tl(p.spawn_inherit);
@@ -1067,12 +1082,10 @@ impl Tier1 {
                             .into_iter()
                             .map(|(wt, l, _)| (wt, l))
                             .collect::<Vec<_>>()
-                    })
+                    }
                 })
                 .collect();
-            hs.into_iter()
-                .flat_map(|h| h.join().expect("prefetch worker panicked"))
-                .collect()
+            hs.into_iter().flatten().collect()
         });
         for (wt, l) in back {
             self.nodes[wt as usize].lattice = Some(l);
@@ -2470,12 +2483,14 @@ impl Tier1 {
                 }
                 out
             } else {
-                std::thread::scope(|sc| {
-                    let hs: Vec<_> = chunks
-                        .into_iter()
+                let p0 = self.params.clone();
+                lat_pool(w).install(|| {
+                    use rayon::prelude::*;
+                    let hs: Vec<Vec<(u32, Lattice)>> = chunks
+                        .into_par_iter()
                         .map(|chunk| {
-                            let p = self.params.clone();
-                            sc.spawn(move || {
+                            let p = &p0;
+                            {
                                 crate::steps::set_no_handoff_tl(p.no_handoff);
                                 crate::steps::set_dp_tl(p.dp);
                                 crate::lattice::set_spawn_inherit_tl(p.spawn_inherit);
@@ -2492,12 +2507,10 @@ impl Tier1 {
                                     out.push((t, l));
                                 }
                                 out
-                            })
+                            }
                         })
                         .collect();
-                    hs.into_iter()
-                        .flat_map(|h| h.join().expect("feed worker panicked"))
-                        .collect()
+                    hs.into_iter().flatten().collect()
                 })
             };
             for (t, l) in back {

@@ -38,6 +38,8 @@ libloading = "0.8"
 cadical = "0.1.16"
 # Opt-in global allocator (`--features mimalloc`); see main.rs.
 mimalloc = { version = "0.1", optional = true, default-features = false }
+# (2026-11-09) persistent worker pool for t1x plat (threaded lattice steps in one search)
+rayon = "1.12"
 
 # In-process NN inference, as for hex/amazons: the gRPC model server is ~40x
 # slower than an embedded net, so nothing on a training path goes through it.
