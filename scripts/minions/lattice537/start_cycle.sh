@@ -93,6 +93,7 @@ fi
 # Tier-1 value batching (2026-11-09, user: yes after a data-quality check): hold all tier-1 values and release them every
 # 50 ms (t1all98 / t1b134 / t1b136: +3-8% self-play turns/s). vb154 data check: a net trained on batched data vs one trained on
 # plain data (equal records): 0.531 +- 0.044 over 128 games, held-out losses on unseen bn9 equal to +-0.001. Same binary caveat.
+# t1b156: with LATTICE_SINK_TRUNKS=0 already on, batching adds only +1.9% (the two overlap).
 export BIN=$D/bin/minions-engine.cycle LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 LATTICE_SINK_TRUNKS=0 LATTICE_T1_ALL=1 LATTICE_T1_MIN=100000 LATTICE_T1_WAIT_US=150000 LATTICE_T1_EPOCH_US=50000 LATTICE_T1_HOLD_IDLE=1
 export GEN_FLAGS="--workers 16 --games 24 --inflight 16 --ramp-secs 60 --random-handicap --lattice-sessions 3 --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --t2-backfill 48"
 export PW_SPEC="pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=inf${SEARCH_T1X}:"
