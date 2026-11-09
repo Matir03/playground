@@ -17,6 +17,13 @@ use anyhow::{bail, Result};
 use crate::lattice::{Cursor, ExpandReq, Kind, Lattice, LatticeEval, Need, ValueOut, NONE};
 use crate::steps::{Stage, StepState};
 
+/// A tier-1 search's evaluator request ([`Tier1::run_until_cb`]).
+enum T1Req {
+    Expand(u32, u32),
+    Sink(u32, u32),
+    Node(u32),
+}
+
 #[derive(Clone, Debug)]
 pub struct T1Params {
     pub c_puct: f32,
@@ -103,6 +110,9 @@ pub struct T1Params {
     pub fresh_ret: bool,
     /// `t1x fdiv=K`: concurrent descents take variant quick plans ([`Lattice::fresh_div`]).
     pub fresh_div: u32,
+    /// `t1x async=1` (2026-11-08): submit each pass's evaluator batch without waiting and feed it back next pass, so
+    /// the GPU evaluates one batch while the search advances the visits fed from the previous one.
+    pub async_eval: bool,
     /// Plain descents record quick's shadow choices ([`Lattice::shadow_quick`]).
     pub shadow_quick: bool,
     /// Thompson-sampling selection and widening instead of PUCT and
@@ -371,6 +381,7 @@ impl Default for T1Params {
             par_lattice: 0,
             fresh_ret: false,
             fresh_div: 0,
+            async_eval: false,
             shadow_quick: false,
             ts: false,
             ts_beta: 0.5,
@@ -2169,12 +2180,10 @@ impl Tier1 {
         deadline: Option<std::time::Instant>,
         cb: &mut dyn FnMut(&Tier1, u32),
     ) -> Result<u32> {
-        enum R {
-            Expand(u32, u32),
-            Sink(u32, u32),
-            Node(u32),
-        }
+        use crate::tier1::T1Req as R;
         let mut vis: Vec<Visit> = Vec::new();
+        // `t1x async=1` (2026-11-08): the batch submitted last pass, still on the GPU (requests, energy decls).
+        let mut pend: Option<(crate::lattice::Pending, Vec<R>, Vec<(u32, u32, StepState)>)> = None;
         let mut started = 0;
         // Visits backed up before this call: `t1x tail` counts this call's own.
         let done0 = self.visits_done;
@@ -2221,6 +2230,12 @@ impl Tier1 {
                     || f64::from(self.visits_done - done0)
                         >= f64::from(self.params.tail_frac) * f64::from(visits))
             {
+                if let Some((p, rq, dc)) = pend.take() {
+                    let tw = std::time::Instant::now();
+                    let (o, v) = p.wait()?;
+                    self.stats.eval_ns += tw.elapsed().as_nanos() as u64;
+                    self.feed_batch(rq, dc, o, v);
+                }
                 self.stats.tail_dropped += vis.len() as u64;
                 self.drop_visits(&mut vis);
                 return Ok(started);
@@ -2273,6 +2288,13 @@ impl Tier1 {
             }
             self.stats.advance_ns += ta.elapsed().as_nanos() as u64;
             if reqs.is_empty() {
+                if let Some((p, rq, dc)) = pend.take() {
+                    let tw = std::time::Instant::now();
+                    let (o, v) = p.wait()?;
+                    self.stats.eval_ns += tw.elapsed().as_nanos() as u64;
+                    self.feed_batch(rq, dc, o, v);
+                    continue;
+                }
                 if vis.is_empty() {
                     continue;
                 }
@@ -2302,7 +2324,8 @@ impl Tier1 {
             } else {
                 Vec::new()
             };
-            let ((outs, vals), n_rows0, n_rows1, t_eval) = {
+            let async_eval = self.params.async_eval;
+            let (res, n_rows0, n_rows1, t_eval) = {
                 let mut ex = Vec::with_capacity(slots.len());
                 let mut states = Vec::new();
                 for r in &reqs {
@@ -2330,7 +2353,12 @@ impl Tier1 {
                     });
                 }
                 let te = std::time::Instant::now();
-                let r = eval.both(&ex, &states)?;
+                // async: the requests are read now (the borrows end here); the results come back next pass
+                let r = if async_eval {
+                    Err(eval.submit(&ex, &states)?)
+                } else {
+                    Ok(eval.both(&ex, &states)?)
+                };
                 (r, ex.len(), states.len(), te.elapsed())
             };
             self.stats.eval_calls += 1;
@@ -2338,112 +2366,135 @@ impl Tier1 {
             self.stats.value_rows += n_rows1 as u64;
             self.stats.eval_ns += t_eval.as_nanos() as u64;
             self.stats.prep_ns += tp.elapsed().saturating_sub(t_eval).as_nanos() as u64;
-            let n_ex = outs.len() - decls.len();
-            for ((t, n, _), o) in decls.iter().zip(&outs[n_ex..]) {
-                self.lattice_mut(*t).feed_energy(*n, o.energy);
-            }
-            let tf = std::time::Instant::now();
-            let (mut e, mut v) = (outs.iter(), vals.iter());
-            if self.params.par_lattice >= 2 {
-                // `plat=W`: feed each lattice's outputs on a worker thread (in request order within the lattice)
-                enum F<'a> {
-                    X(u32, &'a crate::lattice::ExpandOut),
-                    V(u32, &'a ValueOut),
-                }
-                let mut by_lat: std::collections::HashMap<u32, Vec<F>> =
-                    std::collections::HashMap::new();
-                let mut nodes_v = Vec::new();
-                for r in reqs {
-                    match r {
-                        R::Expand(t, n) => by_lat
-                            .entry(t)
-                            .or_default()
-                            .push(F::X(n, e.next().expect("an output"))),
-                        R::Sink(t, n) => by_lat
-                            .entry(t)
-                            .or_default()
-                            .push(F::V(n, v.next().expect("a value"))),
-                        R::Node(t) => nodes_v.push((t, v.next().expect("a value"))),
+            match res {
+                Ok((outs, vals)) => self.feed_batch(reqs, decls, outs, vals),
+                Err(p) => {
+                    if let Some((pp, rq, dc)) = pend.take() {
+                        let tw = std::time::Instant::now();
+                        let (o, v) = pp.wait()?;
+                        self.stats.eval_ns += tw.elapsed().as_nanos() as u64;
+                        self.feed_batch(rq, dc, o, v);
                     }
-                }
-                let w = self.params.par_lattice as usize;
-                let mut jobs: Vec<(u32, Lattice, Vec<F>)> = by_lat
-                    .into_iter()
-                    .map(|(t, fs)| {
-                        (
-                            t,
-                            self.nodes[t as usize].lattice.take().expect("lattice"),
-                            fs,
-                        )
-                    })
-                    .collect();
-                jobs.sort_by_key(|j| std::cmp::Reverse(j.2.len()));
-                let nc = w.min(jobs.len()).max(1);
-                let mut chunks: Vec<Vec<(u32, Lattice, Vec<F>)>> =
-                    (0..nc).map(|_| Vec::new()).collect();
-                for (i, j) in jobs.into_iter().enumerate() {
-                    chunks[i % nc].push(j);
-                }
-                let back: Vec<(u32, Lattice)> = if nc == 1 {
-                    let mut out = Vec::new();
-                    for (t, mut l, fs) in chunks.pop().unwrap() {
-                        for f in fs {
-                            match f {
-                                F::X(n, o) => l.feed_expand(n, o),
-                                F::V(n, o) => l.feed_value(n, o),
-                            }
-                        }
-                        out.push((t, l));
-                    }
-                    out
-                } else {
-                    std::thread::scope(|sc| {
-                        let hs: Vec<_> = chunks
-                            .into_iter()
-                            .map(|chunk| {
-                                let p = self.params.clone();
-                                sc.spawn(move || {
-                                    crate::steps::set_no_handoff_tl(p.no_handoff);
-                                    crate::steps::set_dp_tl(p.dp);
-                                    crate::lattice::set_spawn_inherit_tl(p.spawn_inherit);
-                                    crate::lattice::set_nnue_walk_tl(p.nnue_walk);
-                                    set_t1_nnue_tl(p.t1_nnue);
-                                    let mut out = Vec::new();
-                                    for (t, mut l, fs) in chunk {
-                                        for f in fs {
-                                            match f {
-                                                F::X(n, o) => l.feed_expand(n, o),
-                                                F::V(n, o) => l.feed_value(n, o),
-                                            }
-                                        }
-                                        out.push((t, l));
-                                    }
-                                    out
-                                })
-                            })
-                            .collect();
-                        hs.into_iter()
-                            .flat_map(|h| h.join().expect("feed worker panicked"))
-                            .collect()
-                    })
-                };
-                for (t, l) in back {
-                    self.nodes[t as usize].lattice = Some(l);
-                }
-                for (t, o) in nodes_v {
-                    self.feed_node_value(t, o);
-                }
-            } else {
-                for r in reqs {
-                    match r {
-                        R::Expand(t, n) => self.feed_expand(t, n, e.next().expect("an output")),
-                        R::Sink(t, n) => self.feed_sink_value(t, n, v.next().expect("a value")),
-                        R::Node(t) => self.feed_node_value(t, v.next().expect("a value")),
-                    }
+                    pend = Some((p, reqs, decls));
                 }
             }
-            self.stats.feed_ns += tf.elapsed().as_nanos() as u64;
         }
+    }
+
+    /// Feed one evaluator batch's outputs back (requests in order; energy decls' outputs after the expansions).
+    fn feed_batch(
+        &mut self,
+        reqs: Vec<T1Req>,
+        decls: Vec<(u32, u32, StepState)>,
+        outs: Vec<crate::lattice::ExpandOut>,
+        vals: Vec<ValueOut>,
+    ) {
+        use crate::tier1::T1Req as R;
+        let n_ex = outs.len() - decls.len();
+        for ((t, n, _), o) in decls.iter().zip(&outs[n_ex..]) {
+            self.lattice_mut(*t).feed_energy(*n, o.energy);
+        }
+        let tf = std::time::Instant::now();
+        let (mut e, mut v) = (outs.iter(), vals.iter());
+        if self.params.par_lattice >= 2 {
+            // `plat=W`: feed each lattice's outputs on a worker thread (in request order within the lattice)
+            enum F<'a> {
+                X(u32, &'a crate::lattice::ExpandOut),
+                V(u32, &'a ValueOut),
+            }
+            let mut by_lat: std::collections::HashMap<u32, Vec<F>> =
+                std::collections::HashMap::new();
+            let mut nodes_v = Vec::new();
+            for r in reqs {
+                match r {
+                    R::Expand(t, n) => by_lat
+                        .entry(t)
+                        .or_default()
+                        .push(F::X(n, e.next().expect("an output"))),
+                    R::Sink(t, n) => by_lat
+                        .entry(t)
+                        .or_default()
+                        .push(F::V(n, v.next().expect("a value"))),
+                    R::Node(t) => nodes_v.push((t, v.next().expect("a value"))),
+                }
+            }
+            let w = self.params.par_lattice as usize;
+            let mut jobs: Vec<(u32, Lattice, Vec<F>)> = by_lat
+                .into_iter()
+                .map(|(t, fs)| {
+                    (
+                        t,
+                        self.nodes[t as usize].lattice.take().expect("lattice"),
+                        fs,
+                    )
+                })
+                .collect();
+            jobs.sort_by_key(|j| std::cmp::Reverse(j.2.len()));
+            let nc = w.min(jobs.len()).max(1);
+            let mut chunks: Vec<Vec<(u32, Lattice, Vec<F>)>> =
+                (0..nc).map(|_| Vec::new()).collect();
+            for (i, j) in jobs.into_iter().enumerate() {
+                chunks[i % nc].push(j);
+            }
+            let back: Vec<(u32, Lattice)> = if nc == 1 {
+                let mut out = Vec::new();
+                for (t, mut l, fs) in chunks.pop().unwrap() {
+                    for f in fs {
+                        match f {
+                            F::X(n, o) => l.feed_expand(n, o),
+                            F::V(n, o) => l.feed_value(n, o),
+                        }
+                    }
+                    out.push((t, l));
+                }
+                out
+            } else {
+                std::thread::scope(|sc| {
+                    let hs: Vec<_> = chunks
+                        .into_iter()
+                        .map(|chunk| {
+                            let p = self.params.clone();
+                            sc.spawn(move || {
+                                crate::steps::set_no_handoff_tl(p.no_handoff);
+                                crate::steps::set_dp_tl(p.dp);
+                                crate::lattice::set_spawn_inherit_tl(p.spawn_inherit);
+                                crate::lattice::set_nnue_walk_tl(p.nnue_walk);
+                                set_t1_nnue_tl(p.t1_nnue);
+                                let mut out = Vec::new();
+                                for (t, mut l, fs) in chunk {
+                                    for f in fs {
+                                        match f {
+                                            F::X(n, o) => l.feed_expand(n, o),
+                                            F::V(n, o) => l.feed_value(n, o),
+                                        }
+                                    }
+                                    out.push((t, l));
+                                }
+                                out
+                            })
+                        })
+                        .collect();
+                    hs.into_iter()
+                        .flat_map(|h| h.join().expect("feed worker panicked"))
+                        .collect()
+                })
+            };
+            for (t, l) in back {
+                self.nodes[t as usize].lattice = Some(l);
+            }
+            for (t, o) in nodes_v {
+                self.feed_node_value(t, o);
+            }
+        } else {
+            for r in reqs {
+                match r {
+                    R::Expand(t, n) => self.feed_expand(t, n, e.next().expect("an output")),
+                    R::Sink(t, n) => self.feed_sink_value(t, n, v.next().expect("a value")),
+                    R::Node(t) => self.feed_node_value(t, v.next().expect("a value")),
+                }
+            }
+        }
+        self.stats.feed_ns += tf.elapsed().as_nanos() as u64;
     }
 
     /// The lattice nodes of tier-1 node `wt` where a descent along `path`
@@ -4019,6 +4070,42 @@ mod tests {
             "tail dropped {} of 400, {:?}",
             t.stats.tail_dropped, t.stats.visits
         );
+    }
+
+    /// `async=1` (results fed one pass late): every visit is backed up or dropped cleanly, with and without `tail`,
+    /// and the tree's counts stay consistent.
+    #[test]
+    fn tier1_async_clean() {
+        for tail in [0.0, 0.9] {
+            let s = StepState::begin(&MinionsState::with_bid(0), 5);
+            let p = T1Params {
+                async_eval: true,
+                tail_frac: tail,
+                ..T1Params::default()
+            };
+            let mut t = Tier1::new(s, p);
+            t.run_inflight(&HashLatticeEval, 500, 64).unwrap();
+            assert!(t.best_child().is_some());
+            for (i, nd) in t.nodes.iter().enumerate() {
+                assert_eq!(nd.widening, 0, "tail {tail} node {i}");
+                assert_eq!(nd.inflight, 0, "tail {tail} node {i}");
+                if nd.terminal.is_none() {
+                    let kids: u32 = nd.children.iter().map(|&c| t.nodes[c as usize].n).sum();
+                    assert_eq!(nd.n, 1 + kids, "tail {tail} node {i}");
+                }
+                if let Some(l) = nd.lattice.as_ref() {
+                    assert_eq!(
+                        l.vl_total(),
+                        0,
+                        "tail {tail} node {i}: lattice virtual losses left"
+                    );
+                }
+            }
+            assert_eq!(t.root_inflight, 0);
+            if tail == 0.0 {
+                assert_eq!(t.visits_done, 500);
+            }
+        }
     }
 
     /// Consecutive calls (the UI ran in chunks until 2026-11-08): `tail=f` counts each call's own completed visits, so a
