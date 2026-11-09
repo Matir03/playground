@@ -2091,15 +2091,22 @@ pub fn play_match(
                 };
                 // A pair's two games at once (2026-10-24): played in turn, a match's wall time was
                 // twice its longest game, each turn's search being latency-bound.
-                let (g1, g2) = std::thread::scope(|s2| {
-                    let h = s2.spawn(|| game(false));
-                    let g1 = game(true);
-                    (
-                        g1,
-                        h.join()
-                            .unwrap_or_else(|_| Err(anyhow::anyhow!("game thread panicked"))),
-                    )
-                });
+                // STEPS_PAIR_SERIAL=1 (2026-11-08): in turn after all, for single-game timings (two games at once share
+                // the CPU and the process-wide lattice timers).
+                let serial = std::env::var("STEPS_PAIR_SERIAL").is_ok_and(|v| v == "1");
+                let (g1, g2) = if serial {
+                    (game(true), game(false))
+                } else {
+                    std::thread::scope(|s2| {
+                        let h = s2.spawn(|| game(false));
+                        let g1 = game(true);
+                        (
+                            g1,
+                            h.join()
+                                .unwrap_or_else(|_| Err(anyhow::anyhow!("game thread panicked"))),
+                        )
+                    })
+                };
                 match g1.and_then(|g1| Ok((g1, g2?))) {
                     Ok(((r1, _), (r2, _))) => results.lock().unwrap().push((
                         i,
