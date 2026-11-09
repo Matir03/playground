@@ -123,6 +123,9 @@ pub struct T1Params {
     /// `t1x ap=W` (2026-11-09): under `cb`, lattice prepares go to a pool of W worker threads (fed back like evaluator
     /// results) instead of running inline on the search thread. 0: off.
     pub async_prep: usize,
+    /// `t1x wake=1` (2026-11-09): a waiting visit is not polled again until what it waits on changes (a busy lattice
+    /// node fed; the counters of a tier-1 node short of turns). Off: every pass polls every visit.
+    pub wake: bool,
     /// Plain descents record quick's shadow choices ([`Lattice::shadow_quick`]).
     pub shadow_quick: bool,
     /// Thompson-sampling selection and widening instead of PUCT and
@@ -394,6 +397,7 @@ impl Default for T1Params {
             async_eval: false,
             cb_rows: 0,
             async_prep: 0,
+            wake: false,
             shadow_quick: false,
             ts: false,
             ts_beta: 0.5,
@@ -565,6 +569,11 @@ pub struct T1Stats {
     pub lat_by: [[u64; 2]; 6],
     /// (2026-11-09) Prepares sent to the worker pool (`t1x ap=W`).
     pub prep_jobs: u64,
+    /// (2026-11-09, `t1x wake=1`) Polls skipped because the visit's wait still held.
+    pub wake_skips: u64,
+    /// (2026-11-09) ns: pool prepares' main-thread parts (prep_job + prep_done) and their compute on the workers.
+    pub prep_main_ns: u64,
+    pub prep_pool_ns: u64,
     /// (2026-11-09) Waits by site: root value pending, lattice node busy, option value pending, short of turns (waiting
     /// on a widening in flight), selection full (wx_ratio), first turns still being found.
     pub wait_by: [u64; 6],
@@ -625,6 +634,16 @@ pub struct Visit {
     req_batch: u64,
     /// (2026-11-09, `t1x ap`) The lattice node (tier-1 node, node) whose prepare this visit waits on.
     prep_at: (u32, u32),
+    /// (2026-11-09) What this visit's last Wait was on: skipped by the passes while it holds (a re-poll would wait
+    /// again). Lattice: (tier-1 node, lattice node) busy; tier-1: (node, its counters' key).
+    wake: Wake,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Wake {
+    None,
+    Lat(u32, u32),
+    T1(u32, u64),
 }
 
 pub enum Need1 {
@@ -768,6 +787,9 @@ fn powp(x: f64, p: f64) -> f64 {
 /// (2026-11-09) The worker pool for `plat=W` lattice steps and feeds: persistent (the 11-05 version spawned W threads per
 /// pass, ~2500 passes a search, and its spawn/join overhead ate most of the gain). Sized by the first W asked for.
 /// A prepare back from the pool: tier-1 node, lattice node, its context and result.
+/// Worker ns in pool prepares (all searches; `t1x ap`).
+pub static PREP_POOL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 type PrepBack = (u32, u32, crate::lattice::PrepCtx, crate::lattice::PrepOut);
 
 /// An evaluator batch in flight under `t1x cb`: its pending result, requests and energy decls.
@@ -1098,6 +1120,7 @@ impl Tier1 {
             pre: None,
             req_batch: 0,
             prep_at: (NONE, NONE),
+            wake: Wake::None,
         }
     }
 
@@ -1524,6 +1547,40 @@ impl Tier1 {
 
     /// The visit count node `t`'s widening rule uses: at the root at least
     /// [`T1Params::pw_final`].
+    /// Node `t`'s counters that its widen-or-wait decision reads ([`Wake::T1`]).
+    fn wake_key(&self, t: u32) -> u64 {
+        let nd = &self.nodes[t as usize];
+        let mut h = u64::from(nd.n);
+        for x in [
+            u64::from(nd.pending),
+            u64::from(nd.chose),
+            nd.children.len() as u64,
+            u64::from(nd.widening),
+            u64::from(nd.widen_done),
+            if t == 0 {
+                u64::from(self.root_inflight)
+            } else {
+                0
+            },
+            u64::from(self.focus_dead),
+        ] {
+            h = (h ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23);
+        }
+        h
+    }
+
+    /// Whether visit `v`'s last wait still holds (the passes skip it).
+    fn still_waiting(&self, v: &Visit) -> bool {
+        match v.wake {
+            Wake::None => false,
+            Wake::Lat(t, n) => self.nodes[t as usize]
+                .lattice
+                .as_ref()
+                .is_some_and(|l| l.nodes[n as usize].busy),
+            Wake::T1(t, k) => self.wake_key(t) == k,
+        }
+    }
+
     fn pw_count(&self, t: u32) -> u32 {
         if t == 0 {
             self.pw_visits(t).max(self.params.pw_final)
@@ -1791,6 +1848,7 @@ impl Tier1 {
             l.fresh_ret = self.params.fresh_ret;
             l.fresh_div = self.params.fresh_div;
             l.sink_from_kid = self.params.sink_from_kid;
+            l.async_prep = self.async_lat;
             let root = &mut self.nodes[0];
             if let Some(v) = l.terminal {
                 root.terminal = Some(v);
@@ -1938,12 +1996,18 @@ impl Tier1 {
                     }
                     Need::Wait => {
                         self.stats.wait_by[1] += 1;
+                        if self.params.wake {
+                            vis.wake = Wake::Lat(wt, cur.at);
+                        }
                         return Ok(Need1::Wait);
                     }
                     Need::Prepare(n) => {
                         // (2026-11-09, `t1x ap=W`) the node's prepare goes to the worker pool; the visit waits on it
                         let l = self.nodes[wt as usize].lattice.as_mut().expect("lattice");
-                        let Some((ctx, st)) = l.prep_job(n)? else {
+                        let tj = std::time::Instant::now();
+                        let job = l.prep_job(n)?;
+                        self.stats.prep_main_ns += tj.elapsed().as_nanos() as u64;
+                        let Some((ctx, st)) = job else {
                             continue;
                         };
                         let Some(tx) = self.prep_tx.clone() else {
@@ -1959,7 +2023,12 @@ impl Tier1 {
                             crate::lattice::set_spawn_inherit_tl(tl.2);
                             crate::lattice::set_nnue_walk_tl(tl.3);
                             set_t1_nnue_tl(tl.4);
+                            let tc = std::time::Instant::now();
                             let out = crate::lattice::prep_compute(&st, &ctx);
+                            PREP_POOL_NS.fetch_add(
+                                tc.elapsed().as_nanos() as u64,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
                             let _ = tx.send((wt, n, ctx, out));
                         });
                         vis.prep_at = (wt, n);
@@ -2213,6 +2282,9 @@ impl Tier1 {
                 // A serial search would have the turn that widening is
                 // finding: wait for it rather than choose among fewer.
                 self.stats.wait_by[3] += 1;
+                if self.params.wake {
+                    vis.wake = Wake::T1(t, self.wake_key(t));
+                }
                 return Ok(Need1::Wait);
             }
             if ts_pick.is_none()
@@ -2427,6 +2499,14 @@ impl Tier1 {
                         i += 1;
                         continue;
                     }
+                    if vis[i].wake != Wake::None {
+                        if self.still_waiting(&vis[i]) {
+                            self.stats.wake_skips += 1;
+                            i += 1;
+                            continue;
+                        }
+                        vis[i].wake = Wake::None;
+                    }
                     self.stats.adv_calls += 1;
                     match self.advance(&mut vis[i])? {
                         Need1::Expand { t, n } => {
@@ -2582,6 +2662,7 @@ impl Tier1 {
         } else {
             None
         };
+        let pool0 = PREP_POOL_NS.load(std::sync::atomic::Ordering::Relaxed);
         let r = self.run_stream_inner(
             eval,
             visits,
@@ -2615,6 +2696,7 @@ impl Tier1 {
         })();
         self.prep_tx = None;
         self.set_async_lat(false);
+        self.stats.prep_pool_ns += PREP_POOL_NS.load(std::sync::atomic::Ordering::Relaxed) - pool0;
         let started = r?;
         drained?;
         Ok(started)
@@ -2657,11 +2739,13 @@ impl Tier1 {
         let mut fed = false;
         while let Ok((t, n, ctx, out)) = rx.try_recv() {
             self.preps_out -= 1;
+            let td = std::time::Instant::now();
             self.nodes[t as usize]
                 .lattice
                 .as_mut()
                 .expect("lattice")
                 .prep_done(n, ctx, out)?;
+            self.stats.prep_main_ns += td.elapsed().as_nanos() as u64;
             fed = true;
         }
         Ok(fed)
@@ -2742,6 +2826,14 @@ impl Tier1 {
                         continue;
                     }
                     vis[i].prep_at = (NONE, NONE);
+                }
+                if vis[i].wake != Wake::None {
+                    if self.still_waiting(&vis[i]) {
+                        self.stats.wake_skips += 1;
+                        i += 1;
+                        continue;
+                    }
+                    vis[i].wake = Wake::None;
                 }
                 self.stats.adv_calls += 1;
                 let mut asked = false;
@@ -4651,12 +4743,16 @@ mod tests {
     /// nothing is left in flight or waiting on a prepare, and a second call (tree reused) works too.
     #[test]
     fn tier1_stream_async_prepare() {
-        for ap in [0usize, 4] {
-            for rows in [1usize, 8] {
+        for (ap, wake) in [(0usize, false), (4, false), (4, true), (0, true)] {
+            for rows in [0usize, 1, 8] {
+                if rows == 0 && ap > 0 {
+                    continue;
+                }
                 let s = StepState::begin(&MinionsState::with_bid(0), 5);
                 let p = T1Params {
                     cb_rows: rows,
                     async_prep: ap,
+                    wake,
                     ..T1Params::default()
                 };
                 let mut t = Tier1::new(s, p);
