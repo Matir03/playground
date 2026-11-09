@@ -120,6 +120,9 @@ pub struct T1Params {
     /// evaluator in chunks of R as a pass makes them, several batches queue on the GPU, each is fed as soon as it is
     /// back (non-blocking probe), and the search blocks only when no visit can move. 0: off (one batch per round).
     pub cb_rows: usize,
+    /// `t1x ap=W` (2026-11-09): under `cb`, lattice prepares go to a pool of W worker threads (fed back like evaluator
+    /// results) instead of running inline on the search thread. 0: off.
+    pub async_prep: usize,
     /// Plain descents record quick's shadow choices ([`Lattice::shadow_quick`]).
     pub shadow_quick: bool,
     /// Thompson-sampling selection and widening instead of PUCT and
@@ -390,6 +393,7 @@ impl Default for T1Params {
             fresh_div: 0,
             async_eval: false,
             cb_rows: 0,
+            async_prep: 0,
             shadow_quick: false,
             ts: false,
             ts_beta: 0.5,
@@ -558,7 +562,9 @@ pub struct T1Stats {
     /// (2026-11-09) Searches run under continuous batching (`t1x cb`; LATTICE_CB_ALT=1 pairs it with plain in one game).
     pub cb_used: u64,
     /// (2026-11-09) Lattice advance calls and ns by outcome: Expand, Value, Done, Dead, Wait.
-    pub lat_by: [[u64; 2]; 5],
+    pub lat_by: [[u64; 2]; 6],
+    /// (2026-11-09) Prepares sent to the worker pool (`t1x ap=W`).
+    pub prep_jobs: u64,
     /// (2026-11-09) Waits by site: root value pending, lattice node busy, option value pending, short of turns (waiting
     /// on a widening in flight), selection full (wx_ratio), first turns still being found.
     pub wait_by: [u64; 6],
@@ -617,6 +623,8 @@ pub struct Visit {
     /// (2026-11-09) The evaluator batch holding this visit's own request (0: none). Until that batch is fed the visit
     /// can only answer Wait, so the passes skip it.
     req_batch: u64,
+    /// (2026-11-09, `t1x ap`) The lattice node (tier-1 node, node) whose prepare this visit waits on.
+    prep_at: (u32, u32),
 }
 
 pub enum Need1 {
@@ -694,6 +702,11 @@ pub struct Tier1 {
     /// (2026-11-09) Evaluator batches submitted / fed by `run_until_cb` (fed in order): see `Visit::req_batch`.
     batch_seq: u64,
     batch_fed: u64,
+    /// (2026-11-09, `t1x ap`) Where the pool's prepares come back, and how many are out.
+    prep_tx: Option<std::sync::mpsc::Sender<PrepBack>>,
+    preps_out: usize,
+    /// New lattices hand prepares back ([`Lattice::async_prep`]).
+    async_lat: bool,
     /// Visits backed up so far: the number of the latest (see
     /// [`T1Node::log`]).
     pub visits_done: u32,
@@ -754,6 +767,16 @@ fn powp(x: f64, p: f64) -> f64 {
 
 /// (2026-11-09) The worker pool for `plat=W` lattice steps and feeds: persistent (the 11-05 version spawned W threads per
 /// pass, ~2500 passes a search, and its spawn/join overhead ate most of the gain). Sized by the first W asked for.
+/// A prepare back from the pool: tier-1 node, lattice node, its context and result.
+type PrepBack = (u32, u32, crate::lattice::PrepCtx, crate::lattice::PrepOut);
+
+/// An evaluator batch in flight under `t1x cb`: its pending result, requests and energy decls.
+type StreamPend = (
+    crate::lattice::Pending,
+    Vec<T1Req>,
+    Vec<(u32, u32, StepState)>,
+);
+
 fn lat_pool(w: usize) -> &'static rayon::ThreadPool {
     static P: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
     P.get_or_init(|| {
@@ -813,6 +836,9 @@ impl Tier1 {
             root_inflight: 0,
             batch_seq: 0,
             batch_fed: 0,
+            prep_tx: None,
+            preps_out: 0,
+            async_lat: false,
             visits_done: 0,
             recent: Default::default(),
             rng,
@@ -1071,6 +1097,7 @@ impl Tier1 {
             wstart: NONE,
             pre: None,
             req_batch: 0,
+            prep_at: (NONE, NONE),
         }
     }
 
@@ -1840,6 +1867,7 @@ impl Tier1 {
                             Need::Done { .. } => 2,
                             Need::Dead => 3,
                             Need::Wait => 4,
+                            Need::Prepare(_) => 5,
                         };
                         self.stats.lat_by[o][0] += 1;
                         self.stats.lat_by[o][1] += dt;
@@ -1910,6 +1938,33 @@ impl Tier1 {
                     }
                     Need::Wait => {
                         self.stats.wait_by[1] += 1;
+                        return Ok(Need1::Wait);
+                    }
+                    Need::Prepare(n) => {
+                        // (2026-11-09, `t1x ap=W`) the node's prepare goes to the worker pool; the visit waits on it
+                        let l = self.nodes[wt as usize].lattice.as_mut().expect("lattice");
+                        let Some((ctx, st)) = l.prep_job(n)? else {
+                            continue;
+                        };
+                        let Some(tx) = self.prep_tx.clone() else {
+                            let out = crate::lattice::prep_compute(&st, &ctx);
+                            l.prep_done(n, ctx, out)?;
+                            continue;
+                        };
+                        let p = &self.params;
+                        let tl = (p.no_handoff, p.dp, p.spawn_inherit, p.nnue_walk, p.t1_nnue);
+                        lat_pool(p.async_prep).spawn(move || {
+                            crate::steps::set_no_handoff_tl(tl.0);
+                            crate::steps::set_dp_tl(tl.1);
+                            crate::lattice::set_spawn_inherit_tl(tl.2);
+                            crate::lattice::set_nnue_walk_tl(tl.3);
+                            set_t1_nnue_tl(tl.4);
+                            let out = crate::lattice::prep_compute(&st, &ctx);
+                            let _ = tx.send((wt, n, ctx, out));
+                        });
+                        vis.prep_at = (wt, n);
+                        self.preps_out += 1;
+                        self.stats.prep_jobs += 1;
                         return Ok(Need1::Wait);
                     }
                     Need::Dead if wt == 0 && self.focus != NONE => {
@@ -2075,6 +2130,7 @@ impl Tier1 {
                 l.fresh_ret = self.params.fresh_ret;
                 l.fresh_div = self.params.fresh_div;
                 l.sink_from_kid = self.params.sink_from_kid;
+                l.async_prep = self.async_lat;
                 if l.terminal.is_some() {
                     // The parent's lattice scores such turns itself, so a
                     // child is never a necromancer kill it missed.
@@ -2505,7 +2561,8 @@ impl Tier1 {
         }
     }
 
-    /// [`Self::run_until_cb`] under `t1x cb=R` ([`T1Params::cb_rows`]): continuous batching.
+    /// [`Self::run_until_cb`] under `t1x cb=R` ([`T1Params::cb_rows`]): continuous batching. With `t1x ap=W` the
+    /// lattice prepares go to a worker pool too, fed back the same way.
     fn run_stream(
         &mut self,
         eval: &dyn LatticeEval,
@@ -2514,41 +2571,125 @@ impl Tier1 {
         deadline: Option<std::time::Instant>,
         cb: &mut dyn FnMut(&Tier1, u32),
     ) -> Result<u32> {
-        use crate::tier1::T1Req as R;
-        type Pend = (crate::lattice::Pending, Vec<R>, Vec<(u32, u32, StepState)>);
-        let rows = self.params.cb_rows;
         let mut vis: Vec<Visit> = Vec::new();
         // batches on the evaluator, oldest first (fed in order: `batch_fed` counts them)
-        let mut pend: std::collections::VecDeque<Pend> = std::collections::VecDeque::new();
+        let mut pend: std::collections::VecDeque<StreamPend> = std::collections::VecDeque::new();
+        let prep_rx = if self.params.async_prep > 0 {
+            let (tx, rx) = std::sync::mpsc::channel::<PrepBack>();
+            self.prep_tx = Some(tx);
+            self.set_async_lat(true);
+            Some(rx)
+        } else {
+            None
+        };
+        let r = self.run_stream_inner(
+            eval,
+            visits,
+            inflight,
+            deadline,
+            cb,
+            &mut vis,
+            &mut pend,
+            prep_rx.as_ref(),
+        );
+        // never leave work out: what is in flight is fed before returning (also after an error)
+        let drained = (|| -> Result<()> {
+            while let Some((p, rq, dc)) = pend.pop_front() {
+                let (o, v) = p.wait()?;
+                self.feed_batch(rq, dc, o, v);
+            }
+            if let Some(rx) = &prep_rx {
+                while self.preps_out > 0 {
+                    let (t, n, ctx, out) = rx
+                        .recv()
+                        .map_err(|_| anyhow::anyhow!("prepare pool gone"))?;
+                    self.preps_out -= 1;
+                    self.nodes[t as usize]
+                        .lattice
+                        .as_mut()
+                        .expect("lattice")
+                        .prep_done(n, ctx, out)?;
+                }
+            }
+            Ok(())
+        })();
+        self.prep_tx = None;
+        self.set_async_lat(false);
+        let started = r?;
+        drained?;
+        Ok(started)
+    }
+
+    /// Lattices hand prepares back (or not): the existing ones and the ones made from now on.
+    fn set_async_lat(&mut self, on: bool) {
+        self.async_lat = on;
+        for nd in self.nodes.iter_mut() {
+            if let Some(l) = nd.lattice.as_mut() {
+                l.async_prep = on;
+            }
+        }
+    }
+
+    /// Feed the evaluator batches that are back (in order); with `block`, wait for the oldest first.
+    fn stream_feed(
+        &mut self,
+        pend: &mut std::collections::VecDeque<StreamPend>,
+        block: bool,
+    ) -> Result<bool> {
+        let mut fed = false;
+        while let Some(front) = pend.front_mut() {
+            if !(block && !fed) && !front.0.is_ready() {
+                break;
+            }
+            let (p, rq, dc) = pend.pop_front().expect("front");
+            let tw = std::time::Instant::now();
+            let (o, v) = p.wait()?;
+            self.stats.eval_ns += tw.elapsed().as_nanos() as u64;
+            self.feed_batch(rq, dc, o, v);
+            fed = true;
+        }
+        Ok(fed)
+    }
+
+    /// Feed the pool's prepares that are back.
+    fn stream_preps(&mut self, rx: Option<&std::sync::mpsc::Receiver<PrepBack>>) -> Result<bool> {
+        let Some(rx) = rx else { return Ok(false) };
+        let mut fed = false;
+        while let Ok((t, n, ctx, out)) = rx.try_recv() {
+            self.preps_out -= 1;
+            self.nodes[t as usize]
+                .lattice
+                .as_mut()
+                .expect("lattice")
+                .prep_done(n, ctx, out)?;
+            fed = true;
+        }
+        Ok(fed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_stream_inner(
+        &mut self,
+        eval: &dyn LatticeEval,
+        visits: u32,
+        inflight: usize,
+        deadline: Option<std::time::Instant>,
+        cb: &mut dyn FnMut(&Tier1, u32),
+        vis: &mut Vec<Visit>,
+        pend: &mut std::collections::VecDeque<StreamPend>,
+        prep_rx: Option<&std::sync::mpsc::Receiver<PrepBack>>,
+    ) -> Result<u32> {
+        use crate::tier1::T1Req as R;
+        let rows = self.params.cb_rows;
         let mut started = 0;
         let done0 = self.visits_done;
         let open = |started: u32| {
             started < visits && deadline.map_or(true, |d| std::time::Instant::now() < d)
         };
-        // Feed the batches that are back; with `block`, wait for the oldest first. Whether any was fed.
-        fn feed_ready(
-            t1: &mut Tier1,
-            pend: &mut std::collections::VecDeque<Pend>,
-            block: bool,
-        ) -> Result<bool> {
-            let mut fed = false;
-            while let Some(front) = pend.front_mut() {
-                if !(block && !fed) && !front.0.is_ready() {
-                    break;
-                }
-                let (p, rq, dc) = pend.pop_front().expect("front");
-                let tw = std::time::Instant::now();
-                let (o, v) = p.wait()?;
-                t1.stats.eval_ns += tw.elapsed().as_nanos() as u64;
-                t1.feed_batch(rq, dc, o, v);
-                fed = true;
-            }
-            Ok(fed)
-        }
         loop {
-            feed_ready(self, &mut pend, false)?;
+            self.stream_feed(pend, false)?;
+            self.stream_preps(prep_rx)?;
             if self.nodes[0].terminal.is_some() || (!open(started) && vis.is_empty()) {
-                while feed_ready(self, &mut pend, true)? {}
                 return Ok(started);
             }
             cb(self, started);
@@ -2559,9 +2700,23 @@ impl Tier1 {
                     || f64::from(self.visits_done - done0)
                         >= f64::from(self.params.tail_frac) * f64::from(visits))
             {
-                while feed_ready(self, &mut pend, true)? {}
+                // nothing may be in flight when visits are dropped
+                while self.stream_feed(pend, true)? {}
+                if let Some(rx) = prep_rx {
+                    while self.preps_out > 0 {
+                        let (t, n, ctx, out) = rx
+                            .recv()
+                            .map_err(|_| anyhow::anyhow!("prepare pool gone"))?;
+                        self.preps_out -= 1;
+                        self.nodes[t as usize]
+                            .lattice
+                            .as_mut()
+                            .expect("lattice")
+                            .prep_done(n, ctx, out)?;
+                    }
+                }
                 self.stats.tail_dropped += vis.len() as u64;
-                self.drop_visits(&mut vis);
+                self.drop_visits(vis);
                 return Ok(started);
             }
             let ta = std::time::Instant::now();
@@ -2579,6 +2734,14 @@ impl Tier1 {
                 if vis[i].req_batch > self.batch_fed {
                     i += 1;
                     continue;
+                }
+                let (pt, pn) = vis[i].prep_at;
+                if pt != NONE {
+                    if self.lattice(pt).nodes[pn as usize].prep_wait {
+                        i += 1;
+                        continue;
+                    }
+                    vis[i].prep_at = (NONE, NONE);
                 }
                 self.stats.adv_calls += 1;
                 let mut asked = false;
@@ -2620,7 +2783,7 @@ impl Tier1 {
                     let b = self.submit_stream(eval, std::mem::take(&mut reqs), vis.len())?;
                     pend.push_back(b);
                     // what is back already frees visits for the rest of this pass
-                    if feed_ready(self, &mut pend, false)? {
+                    if self.stream_feed(pend, false)? | self.stream_preps(prep_rx)? {
                         moved = true;
                     }
                     sub_ns += ts.elapsed().as_nanos() as u64;
@@ -2636,10 +2799,25 @@ impl Tier1 {
             if moved {
                 continue;
             }
-            // nothing could move: wait for the oldest batch
-            if !feed_ready(self, &mut pend, true)? && !vis.is_empty() {
-                bail!("{} visits wait on nothing", vis.len());
+            // nothing could move: wait for whatever comes back first, a batch or a prepare
+            let tw = std::time::Instant::now();
+            loop {
+                if pend.is_empty() && self.preps_out == 0 {
+                    if !vis.is_empty() {
+                        bail!("{} visits wait on nothing", vis.len());
+                    }
+                    break;
+                }
+                if self.preps_out == 0 {
+                    self.stream_feed(pend, true)?;
+                    break;
+                }
+                if self.stream_feed(pend, false)? | self.stream_preps(prep_rx)? {
+                    break;
+                }
+                std::hint::spin_loop();
             }
+            self.stats.eval_ns += tw.elapsed().as_nanos() as u64;
         }
     }
 
@@ -4467,6 +4645,52 @@ mod tests {
         assert!(dropped <= 11, "dropped {dropped}, done {done}");
         assert!(done >= 189, "done {done}");
         assert!(passes > 0);
+    }
+
+    /// `cb=R` (continuous batching) with and without `ap=W` (prepares on a worker pool): every visit is backed up,
+    /// nothing is left in flight or waiting on a prepare, and a second call (tree reused) works too.
+    #[test]
+    fn tier1_stream_async_prepare() {
+        for ap in [0usize, 4] {
+            for rows in [1usize, 8] {
+                let s = StepState::begin(&MinionsState::with_bid(0), 5);
+                let p = T1Params {
+                    cb_rows: rows,
+                    async_prep: ap,
+                    ..T1Params::default()
+                };
+                let mut t = Tier1::new(s, p);
+                for call in 0..2 {
+                    let started = t.run_until(&HashLatticeEval, 300, 32, None).unwrap();
+                    assert_eq!(started, 300, "ap {ap} rows {rows} call {call}");
+                    assert_eq!(
+                        t.visits_done,
+                        300 * (call + 1),
+                        "ap {ap} rows {rows} call {call}"
+                    );
+                    assert_eq!(t.preps_out, 0);
+                    assert!(!t.async_lat);
+                    for (i, nd) in t.nodes.iter().enumerate() {
+                        if let Some(l) = nd.lattice.as_ref() {
+                            assert!(!l.async_prep);
+                            for (j, x) in l.nodes.iter().enumerate() {
+                                assert!(
+                                    !x.prep_wait,
+                                    "node {i} lattice node {j} still waits on its prepare"
+                                );
+                            }
+                        }
+                    }
+                    assert_eq!(t.root_inflight, 0);
+                }
+                if ap > 0 {
+                    assert!(
+                        t.stats.prep_jobs > 0,
+                        "rows {rows}: no prepare went to the pool"
+                    );
+                }
+            }
+        }
     }
 
     /// `plat=W` (lattice steps on worker threads): the search completes with the same invariants as a serial one.

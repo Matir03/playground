@@ -479,6 +479,8 @@ pub struct LNode {
     pinned: bool,
     /// (2026-11-09) Time its `prepare` took (ns, saturating), tallied by fate when the lattice drops ([`PREP_BY`]).
     prep_ns: u32,
+    /// (2026-11-09, async prepare) Its prepare is out on a worker ([`Need::Prepare`]): kids not filled yet.
+    pub prep_wait: bool,
     /// Cached from the state (fixed for a node's life): read without rebuilding it.
     pub stage: Stage,
     pub flipped: bool,
@@ -613,6 +615,7 @@ impl LNode {
             wit_set: false,
             pinned: false,
             prep_ns: 0,
+            prep_wait: false,
             kind,
             prepared: false,
             valid: false,
@@ -715,6 +718,10 @@ pub struct Cursor {
     nexp: u32,
     /// Quick mode: the descent just finished a commit chain (the node it is at is where certainty ran out).
     chained: bool,
+    /// (2026-11-09, async prepare) A quick chain halted at `at` (its prepare out, or another's): the plan's rest,
+    /// resumed when the descent goes on; `halt` what the halt returned (1 Prepare, 2 Wait).
+    plan_rest: Vec<(u8, u8, f32)>,
+    halt: u8,
 }
 
 impl Cursor {
@@ -730,6 +737,8 @@ impl Cursor {
             born: SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             nexp: 0,
             chained: false,
+            plan_rest: Vec::new(),
+            halt: 0,
         }
     }
 }
@@ -746,6 +755,9 @@ pub enum Need {
     /// Another descent's request for this node is in flight: try again
     /// after it is fed.
     Wait,
+    /// (2026-11-09, [`Lattice::async_prep`]) Prepare this node: [`Lattice::prep_job`], [`prep_compute`] anywhere,
+    /// [`Lattice::prep_done`]; the descent then goes on.
+    Prepare(u32),
 }
 
 /// Children statistics at a node, from [`Lattice::stats`].
@@ -859,6 +871,9 @@ pub struct Lattice {
     /// fixed per lattice (by the start's salt), so the lattice is a tree
     /// over a random variable order.
     pub random_order: bool,
+    /// (2026-11-09) Descents hand unprepared nodes back as [`Need::Prepare`] (tier-1 streaming with a worker pool)
+    /// instead of preparing them inline.
+    pub async_prep: bool,
     /// The turn start's tier-1 trunk image, once known.
     pub trunk: Option<Trunk>,
     /// Quick descents (the user's design, 2026-10-15): PUCT counts only
@@ -1649,6 +1664,7 @@ impl Lattice {
             follow_sat_only: false,
             stats: LatticeStats::default(),
             random_order: false,
+            async_prep: false,
             sink_from_kid: false,
             trunk: None,
             quick: false,
@@ -2052,6 +2068,10 @@ impl Lattice {
 
     /// List a node's children with their witnesses. False: none (dead).
     fn prepare(&mut self, n: u32) -> Result<bool> {
+        assert!(
+            !self.nodes[n as usize].prep_wait,
+            "node {n} prepared while its async prepare is out"
+        );
         let t0 = std::time::Instant::now();
         let nd = &self.nodes[n as usize];
         let cells = if nd.has_state() {
@@ -2265,6 +2285,41 @@ impl Lattice {
             }
         }
         Ok(alive)
+    }
+
+    /// (2026-11-09) A halted node's prepare ([`Need::Prepare`]): its context and a copy of its state for
+    /// [`prep_compute`], or None when it was decided here (the node is then done: prepared, or dead).
+    pub fn prep_job(&mut self, n: u32) -> Result<Option<(PrepCtx, StepState)>> {
+        self.ensure_state(n);
+        let t0 = std::time::Instant::now();
+        let r = self.prep_begin(n)?;
+        prof(0, t0);
+        match r {
+            Ok(ctx) => Ok(Some((ctx, self.nodes[n as usize].state().clone()))),
+            Err(alive) => {
+                self.prep_release(n, alive)?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// The computed prepare of node `n` back in: the node is prepared (or dead) and its descents go on.
+    pub fn prep_done(&mut self, n: u32, ctx: PrepCtx, out: PrepOut) -> Result<()> {
+        self.ensure_state(n);
+        let t0 = std::time::Instant::now();
+        let alive = self.prep_finish(n, &ctx, out)?;
+        prof(0, t0);
+        self.prep_release(n, alive)
+    }
+
+    fn prep_release(&mut self, n: u32, alive: bool) -> Result<()> {
+        let nd = &mut self.nodes[n as usize];
+        nd.busy = false;
+        nd.prep_wait = false;
+        if !alive && nd.kind != Kind::Dead {
+            self.kill(n)?;
+        }
+        Ok(())
     }
 
     /// Make sure node `n` is expanded: `Some(Expand)` if it needs the net,
@@ -3386,11 +3441,33 @@ impl Lattice {
         cur: &mut Cursor,
         plan: Vec<(u8, u8, f32)>,
     ) -> Result<u64> {
+        self.quick_commit_plan_r(n, cur, plan, false)
+    }
+
+    /// [`Self::quick_commit_plan`]; `resume`: the rest of a halted chain (not counted as a new chain).
+    fn quick_commit_plan_r(
+        &mut self,
+        n: u32,
+        cur: &mut Cursor,
+        plan: Vec<(u8, u8, f32)>,
+        resume: bool,
+    ) -> Result<u64> {
         let mut x = n;
         let mut commits = 0;
-        for (var, choice, logp) in plan {
+        for (i, &(var, choice, logp)) in plan.iter().enumerate() {
             let xn = &self.nodes[x as usize];
             if xn.kind != Kind::Inner {
+                break;
+            }
+            if self.async_prep && (xn.prep_wait || !xn.prepared) {
+                // halt here: the prepare goes out (or is out already); the rest of the plan waits in the cursor
+                cur.halt = if xn.prep_wait { 2 } else { 1 };
+                if !xn.prep_wait {
+                    let xn = &mut self.nodes[x as usize];
+                    xn.busy = true;
+                    xn.prep_wait = true;
+                }
+                cur.plan_rest = plan[i..].to_vec();
                 break;
             }
             if !xn.prepared && !self.prepare(x)? {
@@ -3416,7 +3493,9 @@ impl Lattice {
             x = c;
             commits += 1;
         }
-        self.stats.quick_chains += 1;
+        if !resume {
+            self.stats.quick_chains += 1;
+        }
         self.stats.quick_commits += commits;
         cur.at = x;
         Ok(commits)
@@ -3549,6 +3628,23 @@ impl Lattice {
             let n = cur.at;
             if self.nodes[n as usize].kind == Kind::Inner {
                 self.ensure_state(n);
+            }
+            if !cur.plan_rest.is_empty() {
+                // a quick chain halted here (async prepare): go on with it once the node is prepared
+                if self.nodes[n as usize].prep_wait {
+                    return Ok(Need::Wait);
+                }
+                if cur.vl != n {
+                    self.move_vl(cur, n);
+                }
+                let rest = std::mem::take(&mut cur.plan_rest);
+                self.quick_commit_plan_r(n, cur, rest, true)?;
+                cur.fresh = Some(true);
+                cur.chained = true;
+                if cur.halt != 0 {
+                    return Ok(halt_need(cur));
+                }
+                continue;
             }
             let chained = std::mem::replace(&mut cur.chained, false);
             // Virtual loss: a pending zero-value visit where the descent is,
@@ -3719,6 +3815,12 @@ impl Lattice {
                         continue;
                     }
                     let node = &self.nodes[n as usize];
+                    if !node.prepared && self.async_prep {
+                        let nd = &mut self.nodes[n as usize];
+                        nd.busy = true;
+                        nd.prep_wait = true;
+                        return Ok(Need::Prepare(n));
+                    }
                     if (node.prepared || self.prepare(n)?) && self.prune_dead_kids(n)? {
                         self.nodes[n as usize].busy = true;
                         cur.nexp += 1;
@@ -3755,6 +3857,9 @@ impl Lattice {
                                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                         cur.fresh = Some(true);
                                         cur.chained = true;
+                                        if cur.halt != 0 {
+                                            return Ok(halt_need(cur));
+                                        }
                                         continue;
                                     }
                                 }
@@ -3762,13 +3867,16 @@ impl Lattice {
                         }
                     }
                     if fresh {
-                        if self.quick_commit(n, cur)? == 0 {
+                        if self.quick_commit(n, cur)? == 0 && cur.halt == 0 {
                             KSITE.with(|c| c.set(3));
                             self.kill(n)?;
                         }
                         // The node reached is the next base.
                         cur.fresh = Some(true);
                         cur.chained = true;
+                        if cur.halt != 0 {
+                            return Ok(halt_need(cur));
+                        }
                         continue;
                     }
                     if self.quick_visited_plain {
@@ -3966,6 +4074,12 @@ impl Lattice {
                 Need::Done { sink, value, fresh } => return Ok((sink, value, fresh)),
                 Need::Dead => bail!("descent started at a dead node"),
                 Need::Wait => bail!("a lone descent waited on itself"),
+                Need::Prepare(n) => {
+                    if let Some((ctx, st)) = self.prep_job(n)? {
+                        let out = prep_compute(&st, &ctx);
+                        self.prep_done(n, ctx, out)?;
+                    }
+                }
             }
         }
     }
@@ -5574,6 +5688,14 @@ impl Lattice {
             w.started = 0;
             w.finished = 0;
         }
+    }
+}
+
+/// The need a halted quick chain returns ([`Cursor::halt`]), clearing the halt.
+fn halt_need(cur: &mut Cursor) -> Need {
+    match std::mem::replace(&mut cur.halt, 0) {
+        1 => Need::Prepare(cur.at),
+        _ => Need::Wait,
     }
 }
 
