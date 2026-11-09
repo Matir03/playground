@@ -8,7 +8,7 @@ D=data/models/minions/lattice537; O=$D/vb154; S=scripts/minions/lattice537; G=$D
 BIN=$D/nnue8/minions-engine.strunk; PY=python/.venv/bin/python; A=$D/chainexp
 mkdir -p $O
 log() { echo "$(date +%H:%M) vb154 $*" >> $R; }
-common="--onnx $G --secs 1200 --start-turn-mean 10 --seed 4242 --pool $D/openings.bin --n1 800 --n2 20 --rooted-frac 0.000001 --rooted-secs 0 --lview --value-prior-tau 100 --workers 16 --ramp-secs 60 --random-handicap --lattice-sessions 3 --pw-c 16 --pw-alpha 0.5 --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --quick --quick-visited-plain --reuse-p 0.25 --reuse-level 2 --games 24 --inflight 16"
+common="--onnx $G --secs 1200 --start-turn-mean 10 --seed 4242 --pool $D/openings.bin --n1 800 --n2 20 --rooted-frac 0.15 --rooted-secs 190 --t2-take --lview --value-prior-tau 100 --workers 16 --ramp-secs 60 --random-handicap --lattice-sessions 3 --pw-c 16 --pw-alpha 0.5 --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --quick --quick-visited-plain --reuse-p 0.25 --reuse-level 2 --games 24 --inflight 16"
 for arm in off on; do
   [ -f $O/$arm.gen.done ] && continue
   rm -rf $O/$arm
