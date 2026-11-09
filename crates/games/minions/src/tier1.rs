@@ -523,6 +523,17 @@ impl T1Node {
 pub static T2_COUNTS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// LATTICE_CB_ALT=1 (2026-11-09): `t1x cb` applies to searches 0, 1, 4, 5, 8, ... of the process (each player of a
+/// serial game alternates, so neighbouring positions pair the arms); otherwise always.
+fn cb_alt_on() -> bool {
+    static ALT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !*ALT.get_or_init(|| std::env::var("LATTICE_CB_ALT").is_ok_and(|v| v == "1")) {
+        return true;
+    }
+    (N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) / 2) % 2 == 0
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct T1Stats {
     pub visits: u64,
@@ -544,6 +555,8 @@ pub struct T1Stats {
     /// visit makes at most one per batch; the rest are blocked on another visit's busy node, or on the root's value).
     pub batch_vis: u64,
     pub batch_reqs: u64,
+    /// (2026-11-09) Searches run under continuous batching (`t1x cb`; LATTICE_CB_ALT=1 pairs it with plain in one game).
+    pub cb_used: u64,
     /// (2026-11-09) Waits by site: root value pending, lattice node busy, option value pending, short of turns (waiting
     /// on a widening in flight), selection full (wx_ratio), first turns still being found.
     pub wait_by: [u64; 6],
@@ -2253,7 +2266,8 @@ impl Tier1 {
         deadline: Option<std::time::Instant>,
         cb: &mut dyn FnMut(&Tier1, u32),
     ) -> Result<u32> {
-        if self.params.cb_rows > 0 {
+        if self.params.cb_rows > 0 && cb_alt_on() {
+            self.stats.cb_used += 1;
             return self.run_stream(eval, visits, inflight, deadline, cb);
         }
         use crate::tier1::T1Req as R;
