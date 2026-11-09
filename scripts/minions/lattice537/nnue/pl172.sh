@@ -1,5 +1,5 @@
 #!/bin/bash
-# pl172 (2026-11-09): pp170 found 79% of lattice time outside the root lattice (0.48 of 0.61 s/search), so retime t1x plat=W
+# pl172 (2026-11-09): pl171 with a PERSISTENT rayon pool for plat (pl171: spawn/join per pass ate the gain); plat 0/8/16 twice, 2 pairs.
 # (lattice steps on W threads; 'no faster' on 11-05 when the root dominated and clocks were governed): serial single game, 3200,
 # 64 in flight, plat 0 / 4 / 8 / 0.
 cd /home/matir/playground

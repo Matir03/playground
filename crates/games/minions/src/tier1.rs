@@ -112,8 +112,9 @@ pub struct T1Params {
     pub fresh_div: u32,
     /// `t1x async=1` (2026-11-08): submit each pass's evaluator batch without waiting and feed it back next pass.
     /// mt149a: with every visit in flight in the one batch the next pass had nothing to advance (identical search, 10%
-    /// slower). Since 2026-11-09 it ping-pongs two halves: at most half the cap starts per batch, so one half advances
-    /// on the CPU while the other's batch is on the GPU (worth it now that clocks are locked and the CPU dominates).
+    /// slower). Since 2026-11-09 it ping-pongs two halves (at most half the cap starts per batch). MEASURED USELESS
+    /// again (pp170: 1.33/1.36 vs 1.15/1.28 s/search): visits wait on each other's busy nodes, so the halves re-merge
+    /// into one batch (537 vs 521 calls a search) and the GPU wait is not hidden.
     pub async_eval: bool,
     /// Plain descents record quick's shadow choices ([`Lattice::shadow_quick`]).
     pub shadow_quick: bool,

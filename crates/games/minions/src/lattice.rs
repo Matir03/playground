@@ -109,6 +109,11 @@ pub static WIT_RESOLVE: [std::sync::atomic::AtomicU64; 5] =
 pub static WIT_INHERIT: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// (2026-11-09) `prepare` time (ns) and count of prepared nodes by fate when their lattice dropped: never visited
+/// (quick-chain intermediates), visited but not expanded, expanded, dead.
+pub static PREP_BY: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
 /// (2026-11-09) Lattice state eviction: states evicted, rebuilt, found not rebuildable, rebuild ns; witnesses kept.
 pub static ST_EVICT: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
@@ -429,6 +434,8 @@ pub struct LNode {
     wit_set: bool,
     /// Never evicted: its creating parent's record of its witness changed after it was made (`follow_kid`).
     pinned: bool,
+    /// (2026-11-09) Time its `prepare` took (ns, saturating), tallied by fate when the lattice drops ([`PREP_BY`]).
+    prep_ns: u32,
     /// Cached from the state (fixed for a node's life): read without rebuilding it.
     pub stage: Stage,
     pub flipped: bool,
@@ -562,6 +569,7 @@ impl LNode {
             st_hash: 0,
             wit_set: false,
             pinned: false,
+            prep_ns: 0,
             kind,
             prepared: false,
             valid: false,
@@ -1379,6 +1387,21 @@ impl Drop for Lattice {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
         for n in &self.nodes {
+            if n.prepared {
+                let c = if n.kind == Kind::Dead {
+                    3
+                } else if n.expanded {
+                    2
+                } else if n.n > 0 || n.ever {
+                    1
+                } else {
+                    0
+                };
+                PREP_BY[c].fetch_add(u64::from(n.prep_ns), Relaxed);
+                PREP_BY[4 + c].fetch_add(1, Relaxed);
+            }
+        }
+        for n in &self.nodes {
             if !n.expanded || n.kids.is_empty() {
                 continue;
             }
@@ -1988,6 +2011,8 @@ impl Lattice {
     fn prepare(&mut self, n: u32) -> Result<bool> {
         let t0 = std::time::Instant::now();
         let r = self.prepare_inner(n);
+        let dt = t0.elapsed().as_nanos().min(u128::from(u32::MAX)) as u32;
+        self.nodes[n as usize].prep_ns = dt;
         prof(0, t0);
         r
     }

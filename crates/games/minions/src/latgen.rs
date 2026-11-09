@@ -4096,6 +4096,15 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                         ev(4),
                         ev(3) as f64 / 1e9
                     );
+                    let pb = |i: usize| crate::lattice::PREP_BY[i].load(Relaxed) as f64;
+                    let tot = (0..4).map(pb).sum::<f64>().max(1.0);
+                    eprintln!(
+                        "    prepare by fate (dropped lattices): never visited {:.1} s ({:.0}%, {:.0} nodes) | visited unexpanded {:.1} s ({:.0}%) | expanded {:.1} s ({:.0}%, {:.0} nodes) | dead {:.1} s ({:.0}%)",
+                        pb(0) / 1e9, 100.0 * pb(0) / tot, pb(4),
+                        pb(1) / 1e9, 100.0 * pb(1) / tot,
+                        pb(2) / 1e9, 100.0 * pb(2) / tot, pb(6),
+                        pb(3) / 1e9, 100.0 * pb(3) / tot
+                    );
                 }
                 {
                     use crate::lattice::{WIT_CLASS, WIT_INHERIT, WIT_RESOLVE};
