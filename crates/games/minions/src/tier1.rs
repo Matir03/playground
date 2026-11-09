@@ -110,8 +110,10 @@ pub struct T1Params {
     pub fresh_ret: bool,
     /// `t1x fdiv=K`: concurrent descents take variant quick plans ([`Lattice::fresh_div`]).
     pub fresh_div: u32,
-    /// `t1x async=1` (2026-11-08): submit each pass's evaluator batch without waiting and feed it back next pass, so
-    /// the GPU evaluates one batch while the search advances the visits fed from the previous one.
+    /// `t1x async=1` (2026-11-08): submit each pass's evaluator batch without waiting and feed it back next pass.
+    /// MEASURED USELESS (mt149a): every visit in flight waits on the one batch, so the next pass has nothing to advance
+    /// and the search is identical to the synchronous one (10% slower from the empty passes). Overlap would need two
+    /// visit groups, which halves the batches; the GPU is per-call latency-bound, so that does not pay either.
     pub async_eval: bool,
     /// Plain descents record quick's shadow choices ([`Lattice::shadow_quick`]).
     pub shadow_quick: bool,
