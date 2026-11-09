@@ -4088,6 +4088,14 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                         m.join(", "),
                         tot / 1e9
                     );
+                    let ev = |i: usize| crate::lattice::ST_EVICT[i].load(Relaxed);
+                    eprintln!(
+                        "    state eviction: evicted {} rebuilt {} witnesses kept {} rebuild {:.2} s",
+                        ev(0),
+                        ev(1),
+                        ev(4),
+                        ev(3) as f64 / 1e9
+                    );
                 }
                 {
                     use crate::lattice::{WIT_CLASS, WIT_INHERIT, WIT_RESOLVE};
