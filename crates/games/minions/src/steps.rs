@@ -4819,7 +4819,45 @@ pub fn dp_decide_log(
 pub static DP_STATS: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
-type KeyBuildPair = std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>;
+/// (2026-11-09) The DP failure memos hash small integer tuples: SipHash (DefaultHasher) was ~1.5% of a single game's
+/// search thread (perf). An Fx-style multiplicative hash; the memos are only queried, never iterated, so results are
+/// unchanged.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct FxHasher(u64);
+
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.add(u64::from(b));
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, x: u32) {
+        self.add(u64::from(x));
+    }
+    #[inline]
+    fn write_u64(&mut self, x: u64) {
+        self.add(x);
+    }
+    #[inline]
+    fn write_usize(&mut self, x: usize) {
+        self.add(x as u64);
+    }
+}
+
+type KeyBuildPair = std::hash::BuildHasherDefault<FxHasher>;
 
 /// Moves whenever possible, then a single declared kill (targets tried from
 /// `first` onward), repeat. Returns the position after the attack phase if every
