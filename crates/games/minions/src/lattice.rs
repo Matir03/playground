@@ -114,7 +114,8 @@ pub static ST_EVICT: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Which lattice states to evict (`LATTICE_EVICT`): 0 none (default); 1 dead nodes and never-visited prepared inner
-/// nodes; 2 every prepared inner node not in use (a stress test of the rebuild path).
+/// nodes; 3 every prepared inner node not in use, once (when the sweep first sees it; a rebuilt one stays); 2 the
+/// same, re-offering every node each sweep (a stress test of the rebuild path).
 pub fn evict_level() -> u8 {
     static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
@@ -1921,10 +1922,10 @@ impl Lattice {
             return;
         }
         let len = self.nodes.len() as u32;
-        if lvl == 1 && len < self.evict_from + 64 {
+        if lvl != 2 && len < self.evict_from + 64 {
             return;
         }
-        let lo = if lvl >= 2 { 1 } else { self.evict_from.max(1) };
+        let lo = if lvl == 2 { 1 } else { self.evict_from.max(1) };
         for n in lo..len {
             let nd = &self.nodes[n as usize];
             // a complete turn (a sink, even one killed later) keeps its state: tier 1 reads it
