@@ -111,9 +111,9 @@ pub struct T1Params {
     /// `t1x fdiv=K`: concurrent descents take variant quick plans ([`Lattice::fresh_div`]).
     pub fresh_div: u32,
     /// `t1x async=1` (2026-11-08): submit each pass's evaluator batch without waiting and feed it back next pass.
-    /// MEASURED USELESS (mt149a): every visit in flight waits on the one batch, so the next pass has nothing to advance
-    /// and the search is identical to the synchronous one (10% slower from the empty passes). Overlap would need two
-    /// visit groups, which halves the batches; the GPU is per-call latency-bound, so that does not pay either.
+    /// mt149a: with every visit in flight in the one batch the next pass had nothing to advance (identical search, 10%
+    /// slower). Since 2026-11-09 it ping-pongs two halves: at most half the cap starts per batch, so one half advances
+    /// on the CPU while the other's batch is on the GPU (worth it now that clocks are locked and the CPU dominates).
     pub async_eval: bool,
     /// Plain descents record quick's shadow choices ([`Lattice::shadow_quick`]).
     pub shadow_quick: bool,
@@ -534,6 +534,10 @@ pub struct T1Stats {
     pub adv_calls: u64,
     pub passes: u64,
     pub lat_ns: u64,
+    /// (2026-11-09) Of `lat_ns`: the root's lattice; and the lattice advance calls (all / root).
+    pub lat_root_ns: u64,
+    pub lat_calls: u64,
+    pub lat_root_calls: u64,
     /// Expansion rows requested for the root's lattice (the rest: tier-1 children's lattices).
     pub root_expand_rows: u64,
     /// Widening descents stopped early ([`T1Params::abort_z`]).
@@ -1760,7 +1764,13 @@ impl Tier1 {
                     None => {
                         let tl = std::time::Instant::now();
                         let r = l.advance(cur, c2)?;
-                        self.stats.lat_ns += tl.elapsed().as_nanos() as u64;
+                        let dt = tl.elapsed().as_nanos() as u64;
+                        self.stats.lat_ns += dt;
+                        self.stats.lat_calls += 1;
+                        if wt == 0 {
+                            self.stats.lat_root_ns += dt;
+                            self.stats.lat_root_calls += 1;
+                        }
                         r
                     }
                 };
@@ -2247,13 +2257,22 @@ impl Tier1 {
             // Advance every visit until none finishes; the rest wait on a
             // request (handed in once: a busy node makes the next pass Wait).
             let mut reqs = Vec::new();
+            // (2026-11-09) async ping-pong: at most half the cap starts per batch, so while one half's batch is on the
+            // GPU the other half has work for the CPU (with every visit in one batch, async had nothing to overlap)
+            let mut starts = 0usize;
             loop {
                 // `t1x ifr=R` (2026-11-05): at most visits_done / R in flight (at least `if_min`), so a search gets
                 // enough feedback rounds: equal-visit matches lost at visits / in-flight 12.5, were even at 25 and 50
                 let cap = self.inflight_cap(inflight);
-                while vis.len() < cap.max(1) && open(started) {
+                let per_batch = if self.params.async_eval {
+                    (cap / 2).max(1)
+                } else {
+                    usize::MAX
+                };
+                while vis.len() < cap.max(1) && open(started) && starts < per_batch {
                     vis.push(self.visit());
                     started += 1;
+                    starts += 1;
                 }
                 let mut progressed = false;
                 let mut i = 0;
