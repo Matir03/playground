@@ -25,7 +25,8 @@ for arm in off on_eq; do
   n=$($PY -c "
 import sys; sys.path.insert(0,'python'); import minions_lattice_learner as L
 r,_=L.load_t2(sys.argv[2:], sub=sys.argv[1]); print(len(r))" t2 $O/$arm 2>/dev/null); ep=$(python3 -c "print(134*512/(max(${n:-1},1)*0.95))")
-  $PY python/minions_lattice_learner.py --data $O/$arm --t2-sub t2 --t1 $G/net.pt --init $G/t2.pt --out $O/net_$arm.tmp --epochs $ep --seed 8301 $LEARN \
+  # 11-08 22:30 the host hung (forced restart) training on the GPU at 100% / 82 C without the cooling pad: train on the CPU
+  CUDA_VISIBLE_DEVICES= nice -n 10 $PY python/minions_lattice_learner.py --data $O/$arm --t2-sub t2 --t1 $G/net.pt --init $G/t2.pt --out $O/net_$arm.tmp --epochs $ep --seed 8301 $LEARN \
     > $O/net_$arm.train.log 2>&1 && mv $O/net_$arm.tmp $O/net_$arm
   log "train $arm: exit $? ($n t2 records, epochs $ep)"
   CUDA_VISIBLE_DEVICES= nice -n 19 $PY python/minions_lattice_learner.py --data $A/data/bn8 --t1 $O/net_$arm/net.pt --init $O/net_$arm/t2.pt \
@@ -37,7 +38,7 @@ done
 QP="pw=16/0.5:quickp:t1x=bp=inf+rp=0.25+rl=2+take=1:vprior=100"
 if [ -f $O/net_on_eq/meta.json ] && [ -f $O/net_off/meta.json ] && [ ! -f $O/match.done ]; then
   LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 python3 $S/chunked_match.py $BIN steps-match --a "$QP:$O/net_on_eq" --b "$QP:$O/net_off" --pairs 64 --n1 800 \
-    --threads 32 --seed 6401 --openings $D/openings_even256.bin --even-bid --game-log $O/match.jsonl > $O/match.log 2>&1 && touch $O/match.done
+    --threads 16 --seed 6401 --openings $D/openings_even256.bin --even-bid --game-log $O/match.jsonl > $O/match.log 2>&1 && touch $O/match.done
   log "match net_on_eq vs net_off (800, 128 games): $(grep '^A score' $O/match.log || tail -2 $O/match.log)"
 fi
 log "done"
