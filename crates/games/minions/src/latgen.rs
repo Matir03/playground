@@ -3090,7 +3090,7 @@ impl Worker<'_> {
                         }
                     }
                 }
-                for i in 0..22 {
+                for i in 0..m.len() {
                     let (new, old) = (m[i] as i64, mine[i] as i64);
                     if new >= old {
                         crate::lattice::MEM[i].fetch_add((new - old) as u64, Relaxed);
