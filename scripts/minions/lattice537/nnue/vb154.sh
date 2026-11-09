@@ -18,7 +18,9 @@ for arm in off on; do
   log "gen $arm: exit $? | $(grep -a -iE 'records|turns' $O/$arm.gen.log | tail -1 | cut -c1-160) | $(du -sh $O/$arm | cut -f1)"
 done
 LEARN="--lview --t1-node --energy-weight 0.2 --energy-min-group-visits 800 --cdf --t1-arch pos:96x8 --arch 96x6 --lr 3e-4 --freeze-bn --bn-recal 0"
-for arm in off on; do
+# 22:20: the arms' tier-2 phases ran at different thermal states (13.3k vs 29.1k records); training uses on_eq (the on arm's
+# tier-1 data + the first 45.8% of each tier-2 chunk = 13.3k records) so both nets see equal data.
+for arm in off on_eq; do
   [ -f $O/net_$arm/meta.json ] && continue
   n=$($PY -c "
 import sys; sys.path.insert(0,'python'); import minions_lattice_learner as L
@@ -33,9 +35,9 @@ r,_=L.load_t2(sys.argv[2:], sub=sys.argv[1]); print(len(r))" t2 $O/$arm 2>/dev/n
 import json,sys; m=json.load(open(sys.argv[1]))['holdout_before']; print(' '.join(f'{k} {m[k]:.4f}' for k in ('prior_excess','value','node','t1_root_bce_excess')))" $O/net_$arm.holdout/meta.json 2>&1 | tail -1)"
 done
 QP="pw=16/0.5:quickp:t1x=bp=inf+rp=0.25+rl=2+take=1:vprior=100"
-if [ -f $O/net_on/meta.json ] && [ -f $O/net_off/meta.json ] && [ ! -f $O/match.done ]; then
-  LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 python3 $S/chunked_match.py $BIN steps-match --a "$QP:$O/net_on" --b "$QP:$O/net_off" --pairs 64 --n1 800 \
+if [ -f $O/net_on_eq/meta.json ] && [ -f $O/net_off/meta.json ] && [ ! -f $O/match.done ]; then
+  LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 python3 $S/chunked_match.py $BIN steps-match --a "$QP:$O/net_on_eq" --b "$QP:$O/net_off" --pairs 64 --n1 800 \
     --threads 32 --seed 6401 --openings $D/openings_even256.bin --even-bid --game-log $O/match.jsonl > $O/match.log 2>&1 && touch $O/match.done
-  log "match net_on vs net_off (800, 128 games): $(grep '^A score' $O/match.log || tail -2 $O/match.log)"
+  log "match net_on_eq vs net_off (800, 128 games): $(grep '^A score' $O/match.log || tail -2 $O/match.log)"
 fi
 log "done"
