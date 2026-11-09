@@ -539,6 +539,9 @@ pub struct T1Stats {
     /// visit makes at most one per batch; the rest are blocked on another visit's busy node, or on the root's value).
     pub batch_vis: u64,
     pub batch_reqs: u64,
+    /// (2026-11-09) Waits by site: root value pending, lattice node busy, option value pending, short of turns (waiting
+    /// on a widening in flight), selection full (wx_ratio), first turns still being found.
+    pub wait_by: [u64; 6],
     /// (2026-11-09) Of `lat_ns`: the root's lattice; and the lattice advance calls (all / root).
     pub lat_root_ns: u64,
     pub lat_calls: u64,
@@ -591,6 +594,9 @@ pub struct Visit {
     wstart: u32,
     /// [`T1Params::par_lattice`]: the widening's next lattice step, already taken on a worker thread.
     pre: Option<Result<Need>>,
+    /// (2026-11-09) The evaluator batch holding this visit's own request (0: none). Until that batch is fed the visit
+    /// can only answer Wait, so the passes skip it.
+    req_batch: u64,
 }
 
 pub enum Need1 {
@@ -665,6 +671,9 @@ pub struct Tier1 {
     /// Visits in flight. Below the root a node's visits count the ones in
     /// flight through it (virtual loss); the root's widening counts these.
     root_inflight: u32,
+    /// (2026-11-09) Evaluator batches submitted / fed by `run_until_cb` (fed in order): see `Visit::req_batch`.
+    batch_seq: u64,
+    batch_fed: u64,
     /// Visits backed up so far: the number of the latest (see
     /// [`T1Node::log`]).
     pub visits_done: u32,
@@ -782,6 +791,8 @@ impl Tier1 {
             floor_last: (NONE, 0),
             stash: Vec::new(),
             root_inflight: 0,
+            batch_seq: 0,
+            batch_fed: 0,
             visits_done: 0,
             recent: Default::default(),
             rng,
@@ -1039,6 +1050,7 @@ impl Tier1 {
             aborted_at: NONE,
             wstart: NONE,
             pre: None,
+            req_batch: 0,
         }
     }
 
@@ -1743,6 +1755,7 @@ impl Tier1 {
         }
         if self.nodes[0].n == 0 {
             if self.root_pending {
+                self.stats.wait_by[0] += 1;
                 return Ok(Need1::Wait);
             }
             self.root_pending = true;
@@ -1866,7 +1879,10 @@ impl Tier1 {
                         }
                         return Ok(Need1::SinkValue { t: wt, n });
                     }
-                    Need::Wait => return Ok(Need1::Wait),
+                    Need::Wait => {
+                        self.stats.wait_by[1] += 1;
+                        return Ok(Need1::Wait);
+                    }
                     Need::Dead if wt == 0 && self.focus != NONE => {
                         // The focus has no completion: stop focusing there.
                         self.focus_dead = true;
@@ -1996,6 +2012,7 @@ impl Tier1 {
                 let nd = &mut self.nodes[t as usize];
                 if self.params.option_value1 && nd.terminal.is_none() && nd.fresh_v.is_none() {
                     if nd.value_pending {
+                        self.stats.wait_by[2] += 1;
                         return Ok(Need1::Wait);
                     }
                     nd.value_pending = true;
@@ -2110,6 +2127,7 @@ impl Tier1 {
             {
                 // A serial search would have the turn that widening is
                 // finding: wait for it rather than choose among fewer.
+                self.stats.wait_by[3] += 1;
                 return Ok(Need1::Wait);
             }
             if ts_pick.is_none()
@@ -2117,6 +2135,7 @@ impl Tier1 {
                 && self.params.wx_ratio > 0.0
                 && self.sel_full(t)
             {
+                self.stats.wait_by[4] += 1;
                 return Ok(Need1::Wait);
             }
             let sel = match ts_pick {
@@ -2134,7 +2153,10 @@ impl Tier1 {
                     vis.path.push(c);
                 }
                 // Its first turns are still being found by other visits.
-                None if self.nodes[t as usize].widening > 0 => return Ok(Need1::Wait),
+                None if self.nodes[t as usize].widening > 0 => {
+                    self.stats.wait_by[5] += 1;
+                    return Ok(Need1::Wait);
+                }
                 // Its widening was abandoned before any turn was found: a
                 // leaf, worth its own value again.
                 None if self.nodes[t as usize].n > 0 => {
@@ -2312,6 +2334,10 @@ impl Tier1 {
                 let mut i = 0;
                 self.stats.passes += 1;
                 while i < vis.len() {
+                    if vis[i].req_batch > self.batch_fed {
+                        i += 1;
+                        continue;
+                    }
                     self.stats.adv_calls += 1;
                     match self.advance(&mut vis[i])? {
                         Need1::Expand { t, n } => {
@@ -2324,10 +2350,17 @@ impl Tier1 {
                                     self.stats.root_expand_rows += 1;
                                 }
                                 reqs.push(R::Expand(t, n));
+                                vis[i].req_batch = self.batch_seq + 1;
                             }
                         }
-                        Need1::SinkValue { t, n } => reqs.push(R::Sink(t, n)),
-                        Need1::NodeValue { t } => reqs.push(R::Node(t)),
+                        Need1::SinkValue { t, n } => {
+                            reqs.push(R::Sink(t, n));
+                            vis[i].req_batch = self.batch_seq + 1;
+                        }
+                        Need1::NodeValue { t } => {
+                            reqs.push(R::Node(t));
+                            vis[i].req_batch = self.batch_seq + 1;
+                        }
                         Need1::Wait => self.stats.waits += 1,
                         Need1::Done => {
                             vis.swap_remove(i);
@@ -2419,6 +2452,7 @@ impl Tier1 {
                 (r, ex.len(), states.len(), te.elapsed())
             };
             self.stats.eval_calls += 1;
+            self.batch_seq += 1;
             self.stats.expand_rows += n_rows0 as u64;
             self.stats.value_rows += n_rows1 as u64;
             self.stats.eval_ns += t_eval.as_nanos() as u64;
@@ -2446,6 +2480,7 @@ impl Tier1 {
         outs: Vec<crate::lattice::ExpandOut>,
         vals: Vec<ValueOut>,
     ) {
+        self.batch_fed += 1;
         use crate::tier1::T1Req as R;
         let n_ex = outs.len() - decls.len();
         for ((t, n, _), o) in decls.iter().zip(&outs[n_ex..]) {
