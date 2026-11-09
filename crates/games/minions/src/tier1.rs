@@ -703,6 +703,22 @@ enum TsPick {
     Nothing,
 }
 
+/// (2026-11-09) `x^p` for the power-mean backup, which recomputes over every child on every backup: libm `pow` was
+/// ~5% of a single game's search thread (perf). Integer p (production 16) by repeated squaring / `powi`.
+#[inline]
+fn powp(x: f64, p: f64) -> f64 {
+    if p == 16.0 {
+        let x2 = x * x;
+        let x4 = x2 * x2;
+        let x8 = x4 * x4;
+        x8 * x8
+    } else if p.fract() == 0.0 && p.abs() <= 64.0 {
+        x.powi(p as i32)
+    } else {
+        x.powf(p)
+    }
+}
+
 /// (2026-11-09) The worker pool for `plat=W` lattice steps and feeds: persistent (the 11-05 version spawned W threads per
 /// pass, ~2500 passes a search, and its spawn/join overhead ate most of the gain). Sized by the first W asked for.
 fn lat_pool(w: usize) -> &'static rayon::ThreadPool {
@@ -1396,7 +1412,7 @@ impl Tier1 {
             return;
         }
         let own = f64::from(nd.log[0].1).clamp(0.0, 1.0);
-        let (mut sw, mut sx) = (1.0, own.powf(p));
+        let (mut sw, mut sx) = (1.0, powp(own, p));
         for &c in &nd.children {
             let cn = &self.nodes[c as usize];
             if cn.log.is_empty() {
@@ -1404,7 +1420,7 @@ impl Tier1 {
             }
             let w = f64::from(cn.log.len() as u32);
             sw += w;
-            sx += w * (1.0 - cn.q()).clamp(0.0, 1.0).powf(p);
+            sx += w * powp((1.0 - cn.q()).clamp(0.0, 1.0), p);
         }
         self.nodes[t as usize].pm = Some((sx / sw).powf(1.0 / p));
     }
