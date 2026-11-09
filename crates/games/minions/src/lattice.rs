@@ -1170,6 +1170,20 @@ pub fn flip_secs() -> f64 {
     })
 }
 
+/// Whether a valued sink keeps its tier-1 trunk image for the tier-1 node it becomes (default yes).
+/// `LATTICE_SINK_TRUNKS=0` (2026-11-08, memory at 3200 visits: trunks 3.45 GB of 14.1 accounted at 16 games, and only
+/// ~10% of tier-1 nodes ever build a lattice): drop it; a lattice built later has its trunk computed in its first
+/// expansion call (one tier-1 row riding along, as for any turn start without one). `LATTICE_FLIP_WHAT=sinktrunk`: drop
+/// in arm 1 only.
+pub fn keep_sink_trunks() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keep = *V.get_or_init(|| std::env::var("LATTICE_SINK_TRUNKS").map_or(true, |v| v != "0"));
+    if flip_applies("sinktrunk") {
+        return flip_arm() == 0;
+    }
+    keep
+}
+
 pub fn flip_applies(what: &str) -> bool {
     static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     flip_secs() > 0.0
@@ -2179,7 +2193,9 @@ impl Lattice {
                 }
             }
         }
-        self.nodes[n as usize].trunk.clone_from(&out.trunk);
+        if keep_sink_trunks() {
+            self.nodes[n as usize].trunk.clone_from(&out.trunk);
+        }
         let s = &self.nodes[n as usize].state;
         let v = for_root(&self.start, s, v);
         let node = &mut self.nodes[n as usize];
