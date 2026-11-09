@@ -114,6 +114,13 @@ pub static WIT_INHERIT: [std::sync::atomic::AtomicU64; 3] =
 pub static PREP_BY: [std::sync::atomic::AtomicU64; 8] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
+/// (2026-11-09) prepare() durations: [count, ns] by bucket floor(log2(us)) (0: under 2 us ... 15: 32 ms and over) and
+/// [count, ns] by undecided cells (0..15, 15: 15 or more).
+pub static PREP_HIST: [[std::sync::atomic::AtomicU64; 2]; 16] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 16];
+pub static PREP_CELLS: [[std::sync::atomic::AtomicU64; 2]; 16] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 16];
+
 /// (2026-11-09) Lattice state eviction: states evicted, rebuilt, found not rebuildable, rebuild ns; witnesses kept.
 pub static ST_EVICT: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
@@ -2046,14 +2053,39 @@ impl Lattice {
     /// List a node's children with their witnesses. False: none (dead).
     fn prepare(&mut self, n: u32) -> Result<bool> {
         let t0 = std::time::Instant::now();
+        let nd = &self.nodes[n as usize];
+        let cells = if nd.has_state() {
+            nd.state().undecided().len().min(15)
+        } else {
+            0
+        };
         let r = self.prepare_inner(n);
         let dt = t0.elapsed().as_nanos().min(u128::from(u32::MAX)) as u32;
         self.nodes[n as usize].prep_ns = dt;
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let b = ((u64::from(dt) / 1000).max(1).ilog2() as usize).min(15);
+            PREP_HIST[b][0].fetch_add(1, Relaxed);
+            PREP_HIST[b][1].fetch_add(u64::from(dt), Relaxed);
+            PREP_CELLS[cells][0].fetch_add(1, Relaxed);
+            PREP_CELLS[cells][1].fetch_add(u64::from(dt), Relaxed);
+        }
         prof(0, t0);
         r
     }
 
     fn prepare_inner(&mut self, n: u32) -> Result<bool> {
+        let ctx = match self.prep_begin(n)? {
+            Ok(ctx) => ctx,
+            Err(alive) => return Ok(alive),
+        };
+        let out = prep_compute(self.nodes[n as usize].state(), &ctx);
+        self.prep_finish(n, &ctx, out)
+    }
+
+    /// (2026-11-09) [`Self::prepare`]'s first part, on the lattice: Err(alive) when it is already decided (a nogood
+    /// kills the node, or its pending witness does not resolve); else what [`prep_compute`] needs besides the state.
+    fn prep_begin(&mut self, n: u32) -> Result<std::result::Result<PrepCtx, bool>> {
         let (var_of, n_fm) = (self.var_of, self.n_fm);
         use std::sync::atomic::Ordering::Relaxed;
         self.nodes[n as usize].prepared = true;
@@ -2070,7 +2102,7 @@ impl Lattice {
                 if extra.count_ones() <= 1 && !g.conflicts(&xk) {
                     if extra == 0 {
                         WIT_RESOLVE[3].fetch_add(1, Relaxed);
-                        return Ok(false);
+                        return Ok(Err(false));
                     }
                     let v = extra.trailing_zeros() as usize;
                     refuted.push((v as u8, g.get(v)));
@@ -2100,14 +2132,8 @@ impl Lattice {
             WIT_RESOLVE[2].fetch_add(t_res.elapsed().as_nanos() as u64, Relaxed);
         }
         if !ok {
-            return Ok(false);
+            return Ok(Err(false));
         }
-        // The creating parent, when it decides the same stage's variables.
-        let parent = self.nodes[n as usize]
-            .parents
-            .first()
-            .map(|&(p, _)| p)
-            .filter(|&p| self.nodes[p as usize].stage == self.nodes[n as usize].stage);
         let node = &self.nodes[n as usize];
         let st = &node.state();
         // `random_order`: the one variable this node decides.
@@ -2123,90 +2149,70 @@ impl Lattice {
                 })
                 .expect("an inner node has an undecided variable")
         });
-        let mut kids: Vec<(Kid, TurnSpec)> = Vec::new();
-        let mut new_nogoods: Vec<Key> = Vec::new();
-        let kid = |var: usize, choice: u8, cell: u8| Kid {
-            var: var as u8,
-            choice,
-            cell,
-            dead: false,
-            logp: 0.0,
-            v: 0.0,
-            node: NONE,
-        };
-        match st.stage {
-            Stage::Fates | Stage::Moves => {
-                crate::steps::cand_log::on(true);
-                let mut cls = [[0u64; 2]; crate::steps::cand_log::N];
-                let mut inh = [0u64; 3];
-                for &c in st
-                    .undecided()
-                    .iter()
-                    .filter(|&&c| only.map_or(true, |o| o == c))
-                {
-                    let v = var_of[c as usize] as usize;
-                    let oracle = |choice: u8| -> crate::steps::Known {
-                        if refuted.contains(&(v as u8, choice)) {
-                            crate::steps::Known::Refuted
-                        } else if let Some(w) = hits.iter().find(|w| w.get(v) == choice) {
-                            crate::steps::Known::Witness(self.key_witness(w))
-                        } else {
-                            crate::steps::Known::Nothing
-                        }
-                    };
-                    let (o, w) = st.with_next(c).lattice_options_with(&oracle);
-                    let log = crate::steps::cand_log::take();
-                    for &(choice, class, _) in &log {
-                        use crate::steps::cand_log::{EXACT_NO, RELAXED};
-                        if class == RELAXED || class == EXACT_NO {
-                            new_nogoods.push(xk.with(v, choice));
-                        }
-                    }
-                    let pk: Option<&[Kid]> = parent.map(|p| {
-                        let ks = &self.nodes[p as usize].kids;
-                        let a = ks.partition_point(|k| (k.var as usize) < v);
-                        let b = ks.partition_point(|k| (k.var as usize) <= v);
-                        &ks[a..b]
-                    });
-                    for &(choice, class, ns) in &log {
-                        cls[class as usize][0] += 1;
-                        cls[class as usize][1] += u64::from(ns);
-                        if let Some(pk) = pk {
-                            let live = pk.iter().any(|k| k.choice == choice && !k.dead);
-                            if !live {
-                                inh[0] += 1;
-                                inh[1] += u64::from(ns);
-                                inh[2] += u64::from(crate::steps::cand_log::offers(class));
-                            }
+        Ok(Ok(PrepCtx {
+            xk,
+            fm,
+            stage: st.stage,
+            var_of,
+            n_f: self.n_f,
+            n_fm,
+            wit0: self.wit0,
+            only,
+            refuted,
+            hits,
+        }))
+    }
+
+    /// [`Self::prepare`]'s last part: the computed kids and witnesses into the node and the lattice's pools.
+    fn prep_finish(&mut self, n: u32, ctx: &PrepCtx, out: PrepOut) -> Result<bool> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let PrepOut {
+            mut kids,
+            new_nogoods,
+            logs,
+            err,
+        } = out;
+        if let Some(e) = err {
+            return Err(e);
+        }
+        let fm = ctx.fm;
+        // The creating parent, when it decides the same stage's variables.
+        let parent = self.nodes[n as usize]
+            .parents
+            .first()
+            .map(|&(p, _)| p)
+            .filter(|&p| self.nodes[p as usize].stage == self.nodes[n as usize].stage);
+        if fm {
+            let mut cls = [[0u64; 2]; crate::steps::cand_log::N];
+            let mut inh = [0u64; 3];
+            for (v, log) in &logs {
+                let v = *v;
+                let pk: Option<&[Kid]> = parent.map(|p| {
+                    let ks = &self.nodes[p as usize].kids;
+                    let a = ks.partition_point(|k| (k.var as usize) < v);
+                    let b = ks.partition_point(|k| (k.var as usize) <= v);
+                    &ks[a..b]
+                });
+                for &(choice, class, ns) in log {
+                    cls[class as usize][0] += 1;
+                    cls[class as usize][1] += u64::from(ns);
+                    if let Some(pk) = pk {
+                        let live = pk.iter().any(|k| k.choice == choice && !k.dead);
+                        if !live {
+                            inh[0] += 1;
+                            inh[1] += u64::from(ns);
+                            inh[2] += u64::from(crate::steps::cand_log::offers(class));
                         }
                     }
-                    kids.extend(o.into_iter().zip(w).map(|(x, w)| (kid(v, x, c), w)));
-                }
-                crate::steps::cand_log::on(false);
-                for (a, b) in WIT_CLASS.iter().zip(cls) {
-                    a[0].fetch_add(b[0], Relaxed);
-                    a[1].fetch_add(b[1], Relaxed);
-                }
-                for (a, b) in WIT_INHERIT.iter().zip(inh) {
-                    a.fetch_add(b, Relaxed);
                 }
             }
-            Stage::Spawns => {
-                // The same options at every cell: they depend on money only.
-                let (o, w) = st.lattice_options();
-                for &c in st
-                    .undecided()
-                    .iter()
-                    .filter(|&&c| only.map_or(true, |o| o == c))
-                {
-                    let v = var_index(&var_of, n_fm, st, c);
-                    if v >= MAX_VARS {
-                        bail!("spawn variable {v}");
-                    }
-                    kids.extend(o.iter().zip(&w).map(|(&x, &w)| (kid(v, x, c), w)));
-                }
+            for (a, b) in WIT_CLASS.iter().zip(cls) {
+                a[0].fetch_add(b[0], Relaxed);
+                a[1].fetch_add(b[1], Relaxed);
             }
-            Stage::Terminal => {}
+            for (a, b) in WIT_INHERIT.iter().zip(inh) {
+                a.fetch_add(b, Relaxed);
+            }
         }
         kids.sort_unstable_by_key(|(k, _)| (k.var, k.choice));
         let node = &mut self.nodes[n as usize];
@@ -5568,6 +5574,129 @@ impl Lattice {
             w.started = 0;
             w.finished = 0;
         }
+    }
+}
+
+/// (2026-11-09) What [`prep_compute`] needs besides the node's state: everything it reads from the lattice, copied.
+pub struct PrepCtx {
+    xk: Key,
+    fm: bool,
+    stage: Stage,
+    var_of: [u8; NUM_CELLS],
+    n_f: usize,
+    n_fm: usize,
+    wit0: TurnSpec,
+    only: Option<u8>,
+    refuted: Vec<(u8, u8)>,
+    hits: Vec<Key>,
+}
+
+impl PrepCtx {
+    /// [`Lattice::key_witness`] from the copied fields.
+    fn key_witness(&self, k: &Key) -> TurnSpec {
+        let mut w = self.wit0;
+        for (c, &v) in self.var_of.iter().enumerate() {
+            let v = v as usize;
+            if v < self.n_f {
+                w.targets[c] = k.get(v);
+            } else if v < self.n_fm {
+                let m = k.get(v);
+                if !(m == 0 && w.moves[c] == crate::turn::NO_MOVE) {
+                    w.moves[c] = m;
+                }
+            }
+        }
+        w
+    }
+}
+
+/// [`prep_compute`]'s result: the kids with their witnesses, the nogoods found, and per variable the candidates'
+/// classification log (for the statistics).
+pub struct PrepOut {
+    kids: Vec<(Kid, TurnSpec)>,
+    new_nogoods: Vec<Key>,
+    logs: Vec<(usize, Vec<(u8, u8, u32)>)>,
+    err: Option<anyhow::Error>,
+}
+
+/// (2026-11-09) A prepare's expensive part -- every undecided variable's options and their witnesses -- as a function
+/// of the node's state and [`PrepCtx`] only, so it can run off the lattice's thread.
+pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
+    let (var_of, n_fm) = (&ctx.var_of, ctx.n_fm);
+    let xk = ctx.xk;
+    let only = ctx.only;
+    let refuted = &ctx.refuted;
+    let hits = &ctx.hits;
+    let mut kids: Vec<(Kid, TurnSpec)> = Vec::new();
+    let mut new_nogoods: Vec<Key> = Vec::new();
+    let mut logs = Vec::new();
+    let kid = |var: usize, choice: u8, cell: u8| Kid {
+        var: var as u8,
+        choice,
+        cell,
+        dead: false,
+        logp: 0.0,
+        v: 0.0,
+        node: NONE,
+    };
+    match ctx.stage {
+        Stage::Fates | Stage::Moves => {
+            crate::steps::cand_log::on(true);
+            for &c in st
+                .undecided()
+                .iter()
+                .filter(|&&c| only.map_or(true, |o| o == c))
+            {
+                let v = var_of[c as usize] as usize;
+                let oracle = |choice: u8| -> crate::steps::Known {
+                    if refuted.contains(&(v as u8, choice)) {
+                        crate::steps::Known::Refuted
+                    } else if let Some(w) = hits.iter().find(|w| w.get(v) == choice) {
+                        crate::steps::Known::Witness(ctx.key_witness(w))
+                    } else {
+                        crate::steps::Known::Nothing
+                    }
+                };
+                let (o, w) = st.with_next(c).lattice_options_with(&oracle);
+                let log = crate::steps::cand_log::take();
+                for &(choice, class, _) in &log {
+                    use crate::steps::cand_log::{EXACT_NO, RELAXED};
+                    if class == RELAXED || class == EXACT_NO {
+                        new_nogoods.push(xk.with(v, choice));
+                    }
+                }
+                logs.push((v, log));
+                kids.extend(o.into_iter().zip(w).map(|(x, w)| (kid(v, x, c), w)));
+            }
+            crate::steps::cand_log::on(false);
+        }
+        Stage::Spawns => {
+            // The same options at every cell: they depend on money only.
+            let (o, w) = st.lattice_options();
+            for &c in st
+                .undecided()
+                .iter()
+                .filter(|&&c| only.map_or(true, |o| o == c))
+            {
+                let v = var_index(var_of, n_fm, st, c);
+                if v >= MAX_VARS {
+                    return PrepOut {
+                        kids,
+                        new_nogoods,
+                        logs,
+                        err: Some(anyhow::anyhow!("spawn variable {v}")),
+                    };
+                }
+                kids.extend(o.iter().zip(&w).map(|(&x, &w)| (kid(v, x, c), w)));
+            }
+        }
+        Stage::Terminal => {}
+    }
+    PrepOut {
+        kids,
+        new_nogoods,
+        logs,
+        err: None,
     }
 }
 

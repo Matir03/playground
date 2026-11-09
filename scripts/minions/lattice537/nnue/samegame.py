@@ -4,8 +4,11 @@ import json, sys
 
 def strip(x):
     if isinstance(x, dict):
-        return {k: strip(v) for k, v in x.items()
-                if not any(t in k.lower() for t in ('sec', 'ms', 'time', 'wall', 'rate', '_s', 'per_s', 'prof', 'clock'))}
+        return {k: strip(v) for k, v in x.items() if k not in ('prep_by', 'prep_hist')
+                and not any(t in k.lower() for t in ('sec', 'ms', 'time', 'wall', 'rate', '_s', 'per_s', 'prof', 'clock'))}
+    # [count, ns] pairs (lat_by, prep_hist, prep_cells): compare the counts only; prep_by is ns per node fate
+    if isinstance(x, list) and x and all(isinstance(v, list) and len(v) == 2 for v in x):
+        return [v[0] for v in x]
     if isinstance(x, list):
         return [strip(v) for v in x]
     return x

@@ -557,6 +557,8 @@ pub struct T1Stats {
     pub batch_reqs: u64,
     /// (2026-11-09) Searches run under continuous batching (`t1x cb`; LATTICE_CB_ALT=1 pairs it with plain in one game).
     pub cb_used: u64,
+    /// (2026-11-09) Lattice advance calls and ns by outcome: Expand, Value, Done, Dead, Wait.
+    pub lat_by: [[u64; 2]; 5],
     /// (2026-11-09) Waits by site: root value pending, lattice node busy, option value pending, short of turns (waiting
     /// on a widening in flight), selection full (wx_ratio), first turns still being found.
     pub wait_by: [u64; 6],
@@ -1832,6 +1834,15 @@ impl Tier1 {
                         let dt = tl.elapsed().as_nanos() as u64;
                         self.stats.lat_ns += dt;
                         self.stats.lat_calls += 1;
+                        let o = match &r {
+                            Need::Expand(_) => 0,
+                            Need::Value(_) => 1,
+                            Need::Done { .. } => 2,
+                            Need::Dead => 3,
+                            Need::Wait => 4,
+                        };
+                        self.stats.lat_by[o][0] += 1;
+                        self.stats.lat_by[o][1] += dt;
                         if wt == 0 {
                             self.stats.lat_root_ns += dt;
                             self.stats.lat_root_calls += 1;
