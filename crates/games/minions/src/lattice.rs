@@ -348,22 +348,58 @@ pub struct ExpandOut {
 }
 
 /// The results of a submitted net call, to collect later.
-pub struct Pending(Box<dyn FnOnce() -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> + Send>);
+type EvalResult = Result<(Vec<ExpandOut>, Vec<ValueOut>)>;
+
+pub struct Pending {
+    f: Box<dyn FnOnce() -> EvalResult + Send>,
+    /// (2026-11-09, continuous batching) Whether the results are in, without blocking; None: unknown, treated as
+    /// ready (then `wait` may block).
+    probe: Option<Box<dyn FnMut() -> bool + Send>>,
+}
 
 impl Pending {
-    pub fn ready(r: Result<(Vec<ExpandOut>, Vec<ValueOut>)>) -> Self {
-        Pending(Box::new(move || r))
+    pub fn ready(r: EvalResult) -> Self {
+        Pending {
+            f: Box::new(move || r),
+            probe: None,
+        }
     }
 
-    pub fn new(
-        f: impl FnOnce() -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> + Send + 'static,
+    pub fn new(f: impl FnOnce() -> EvalResult + Send + 'static) -> Self {
+        Pending {
+            f: Box::new(f),
+            probe: None,
+        }
+    }
+
+    /// A pending result whose readiness `probe` reports without blocking.
+    pub fn with_probe(
+        f: impl FnOnce() -> EvalResult + Send + 'static,
+        probe: impl FnMut() -> bool + Send + 'static,
     ) -> Self {
-        Pending(Box::new(f))
+        Pending {
+            f: Box::new(f),
+            probe: Some(Box::new(probe)),
+        }
+    }
+
+    /// The result passed through `g` once in; readiness is this one's.
+    pub fn map(self, g: impl FnOnce(EvalResult) -> EvalResult + Send + 'static) -> Self {
+        let f = self.f;
+        Pending {
+            f: Box::new(move || g(f())),
+            probe: self.probe,
+        }
+    }
+
+    /// Whether `wait` would return without blocking (true when unknown).
+    pub fn is_ready(&mut self) -> bool {
+        self.probe.as_mut().map_or(true, |p| p())
     }
 
     /// Block until the results are in.
-    pub fn wait(self) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
-        (self.0)()
+    pub fn wait(self) -> EvalResult {
+        (self.f)()
     }
 }
 
@@ -3974,13 +4010,10 @@ impl LatticeEval for HybridEval {
         } else {
             self.values.both(&[], states)?.1
         };
-        Ok(Pending::new(move || {
-            let e = match p {
-                Some(p) => p.wait()?.0,
-                None => Vec::new(),
-            };
-            Ok((e, v))
-        }))
+        Ok(match p {
+            Some(p) => p.map(move |r| Ok((r?.0, v))),
+            None => Pending::ready(Ok((Vec::new(), v))),
+        })
     }
 }
 

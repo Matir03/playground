@@ -435,8 +435,8 @@ impl crate::lattice::LatticeEval for RoutedEval {
     ) -> anyhow::Result<crate::lattice::Pending> {
         let (outs, gpu) = self.split(reqs);
         let p = self.gpu.submit(&gpu, states)?;
-        Ok(crate::lattice::Pending::new(move || {
-            let (g, vals) = p.wait()?;
+        Ok(p.map(move |r| {
+            let (g, vals) = r?;
             Ok((merge(outs, g), vals))
         }))
     }

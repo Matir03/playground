@@ -116,6 +116,10 @@ pub struct T1Params {
     /// again (pp170: 1.33/1.36 vs 1.15/1.28 s/search): visits wait on each other's busy nodes, so the halves re-merge
     /// into one batch (537 vs 521 calls a search) and the GPU wait is not hidden.
     pub async_eval: bool,
+    /// `t1x cb=R` (2026-11-09, continuous batching, user: GPU and CPU never blocked on each other): requests go to the
+    /// evaluator in chunks of R as a pass makes them, several batches queue on the GPU, each is fed as soon as it is
+    /// back (non-blocking probe), and the search blocks only when no visit can move. 0: off (one batch per round).
+    pub cb_rows: usize,
     /// Plain descents record quick's shadow choices ([`Lattice::shadow_quick`]).
     pub shadow_quick: bool,
     /// Thompson-sampling selection and widening instead of PUCT and
@@ -385,6 +389,7 @@ impl Default for T1Params {
             fresh_ret: false,
             fresh_div: 0,
             async_eval: false,
+            cb_rows: 0,
             shadow_quick: false,
             ts: false,
             ts_beta: 0.5,
@@ -2248,6 +2253,9 @@ impl Tier1 {
         deadline: Option<std::time::Instant>,
         cb: &mut dyn FnMut(&Tier1, u32),
     ) -> Result<u32> {
+        if self.params.cb_rows > 0 {
+            return self.run_stream(eval, visits, inflight, deadline, cb);
+        }
         use crate::tier1::T1Req as R;
         let mut vis: Vec<Visit> = Vec::new();
         // `t1x async=1` (2026-11-08): the batch submitted last pass, still on the GPU (requests, energy decls).
@@ -2470,6 +2478,217 @@ impl Tier1 {
                 }
             }
         }
+    }
+
+    /// [`Self::run_until_cb`] under `t1x cb=R` ([`T1Params::cb_rows`]): continuous batching.
+    fn run_stream(
+        &mut self,
+        eval: &dyn LatticeEval,
+        visits: u32,
+        inflight: usize,
+        deadline: Option<std::time::Instant>,
+        cb: &mut dyn FnMut(&Tier1, u32),
+    ) -> Result<u32> {
+        use crate::tier1::T1Req as R;
+        type Pend = (crate::lattice::Pending, Vec<R>, Vec<(u32, u32, StepState)>);
+        let rows = self.params.cb_rows;
+        let mut vis: Vec<Visit> = Vec::new();
+        // batches on the evaluator, oldest first (fed in order: `batch_fed` counts them)
+        let mut pend: std::collections::VecDeque<Pend> = std::collections::VecDeque::new();
+        let mut started = 0;
+        let done0 = self.visits_done;
+        let open = |started: u32| {
+            started < visits && deadline.map_or(true, |d| std::time::Instant::now() < d)
+        };
+        // Feed the batches that are back; with `block`, wait for the oldest first. Whether any was fed.
+        fn feed_ready(
+            t1: &mut Tier1,
+            pend: &mut std::collections::VecDeque<Pend>,
+            block: bool,
+        ) -> Result<bool> {
+            let mut fed = false;
+            while let Some(front) = pend.front_mut() {
+                if !(block && !fed) && !front.0.is_ready() {
+                    break;
+                }
+                let (p, rq, dc) = pend.pop_front().expect("front");
+                let tw = std::time::Instant::now();
+                let (o, v) = p.wait()?;
+                t1.stats.eval_ns += tw.elapsed().as_nanos() as u64;
+                t1.feed_batch(rq, dc, o, v);
+                fed = true;
+            }
+            Ok(fed)
+        }
+        loop {
+            feed_ready(self, &mut pend, false)?;
+            if self.nodes[0].terminal.is_some() || (!open(started) && vis.is_empty()) {
+                while feed_ready(self, &mut pend, true)? {}
+                return Ok(started);
+            }
+            cb(self, started);
+            if self.params.tail_frac > 0.0
+                && !vis.is_empty()
+                && !open(started)
+                && (deadline.is_some_and(|d| std::time::Instant::now() >= d)
+                    || f64::from(self.visits_done - done0)
+                        >= f64::from(self.params.tail_frac) * f64::from(visits))
+            {
+                while feed_ready(self, &mut pend, true)? {}
+                self.stats.tail_dropped += vis.len() as u64;
+                self.drop_visits(&mut vis);
+                return Ok(started);
+            }
+            let ta = std::time::Instant::now();
+            let mut sub_ns = 0u64;
+            let cap = self.inflight_cap(inflight).max(1);
+            while vis.len() < cap && open(started) {
+                vis.push(self.visit());
+                started += 1;
+            }
+            let mut reqs: Vec<R> = Vec::new();
+            let mut moved = false;
+            self.stats.passes += 1;
+            let mut i = 0;
+            while i < vis.len() {
+                if vis[i].req_batch > self.batch_fed {
+                    i += 1;
+                    continue;
+                }
+                self.stats.adv_calls += 1;
+                let mut asked = false;
+                match self.advance(&mut vis[i])? {
+                    Need1::Expand { t, n } => {
+                        if let Some(o) = self.lattice(t).inherit_out(n) {
+                            self.feed_expand(t, n, &o);
+                            moved = true;
+                        } else {
+                            if t == 0 {
+                                self.stats.root_expand_rows += 1;
+                            }
+                            reqs.push(R::Expand(t, n));
+                            asked = true;
+                        }
+                    }
+                    Need1::SinkValue { t, n } => {
+                        reqs.push(R::Sink(t, n));
+                        asked = true;
+                    }
+                    Need1::NodeValue { t } => {
+                        reqs.push(R::Node(t));
+                        asked = true;
+                    }
+                    Need1::Wait => self.stats.waits += 1,
+                    Need1::Done => {
+                        vis.swap_remove(i);
+                        moved = true;
+                        continue;
+                    }
+                }
+                if asked {
+                    vis[i].req_batch = self.batch_seq + 1;
+                    moved = true;
+                }
+                i += 1;
+                if reqs.len() >= rows {
+                    let ts = std::time::Instant::now();
+                    let b = self.submit_stream(eval, std::mem::take(&mut reqs), vis.len())?;
+                    pend.push_back(b);
+                    // what is back already frees visits for the rest of this pass
+                    if feed_ready(self, &mut pend, false)? {
+                        moved = true;
+                    }
+                    sub_ns += ts.elapsed().as_nanos() as u64;
+                }
+            }
+            if !reqs.is_empty() {
+                let ts = std::time::Instant::now();
+                let b = self.submit_stream(eval, reqs, vis.len())?;
+                pend.push_back(b);
+                sub_ns += ts.elapsed().as_nanos() as u64;
+            }
+            self.stats.advance_ns += (ta.elapsed().as_nanos() as u64).saturating_sub(sub_ns);
+            if moved {
+                continue;
+            }
+            // nothing could move: wait for the oldest batch
+            if !feed_ready(self, &mut pend, true)? && !vis.is_empty() {
+                bail!("{} visits wait on nothing", vis.len());
+            }
+        }
+    }
+
+    /// Hand `reqs` to the evaluator without waiting ([`Self::run_stream`]).
+    fn submit_stream(
+        &mut self,
+        eval: &dyn LatticeEval,
+        reqs: Vec<T1Req>,
+        n_vis: usize,
+    ) -> Result<(
+        crate::lattice::Pending,
+        Vec<T1Req>,
+        Vec<(u32, u32, StepState)>,
+    )> {
+        use crate::tier1::T1Req as R;
+        self.stats.batch_vis += n_vis as u64;
+        self.stats.batch_reqs += reqs.len() as u64;
+        let tp = std::time::Instant::now();
+        let slots: Vec<Vec<(u8, u8)>> = reqs
+            .iter()
+            .filter_map(|r| match *r {
+                R::Expand(t, n) => Some(self.lattice(t).request(n).0),
+                _ => None,
+            })
+            .collect();
+        let decls: Vec<(u32, u32, StepState)> = if self.params.energy_prior {
+            reqs.iter()
+                .filter_map(|r| match *r {
+                    R::Sink(t, n) => {
+                        let l = self.lattice(t);
+                        let s = &l.nodes[n as usize].state();
+                        Some((t, n, crate::lview::decl_state(&l.start, &s.done)))
+                    }
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (p, n_rows0, n_rows1) = {
+            let mut ex = Vec::with_capacity(slots.len());
+            let mut states = Vec::new();
+            for r in &reqs {
+                match *r {
+                    R::Expand(t, n) => {
+                        let l = self.lattice(t);
+                        ex.push(ExpandReq {
+                            root: &l.start,
+                            node: l.nodes[n as usize].state(),
+                            slots: &slots[ex.len()],
+                            trunk: l.trunk.clone(),
+                        });
+                    }
+                    R::Sink(t, n) => states.push(self.lattice(t).nodes[n as usize].state()),
+                    R::Node(t) => states.push(&self.nodes[t as usize].state),
+                }
+            }
+            for (t, _, d) in &decls {
+                let l = self.lattice(*t);
+                ex.push(ExpandReq {
+                    root: &l.start,
+                    node: d,
+                    slots: &[],
+                    trunk: l.trunk.clone(),
+                });
+            }
+            (eval.submit(&ex, &states)?, ex.len(), states.len())
+        };
+        self.stats.eval_calls += 1;
+        self.batch_seq += 1;
+        self.stats.expand_rows += n_rows0 as u64;
+        self.stats.value_rows += n_rows1 as u64;
+        self.stats.prep_ns += tp.elapsed().as_nanos() as u64;
+        Ok((p, reqs, decls))
     }
 
     /// Feed one evaluator batch's outputs back (requests in order; energy decls' outputs after the expansions).

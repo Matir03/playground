@@ -1613,12 +1613,40 @@ impl LatticeEval for OrtLatticeEval {
         let tau = self.value_prior_tau;
         let temp = self.prior_temp;
         let terminal: Vec<f32> = states.iter().map(|s| s.terminal_value()).collect();
-        Ok(Pending::new(move || {
-            let o = match rx {
-                Some(rx) => rx
+        // (2026-11-09, continuous batching) The receiver is shared with a readiness probe (try_recv), which keeps
+        // what it takes for the wait.
+        type Slot = (Option<std::sync::mpsc::Receiver<Result<Outs>>>, Option<Result<Outs>>);
+        let slot: std::sync::Arc<std::sync::Mutex<Slot>> = std::sync::Arc::new(std::sync::Mutex::new((rx, None)));
+        let probe_slot = slot.clone();
+        let probe = move || {
+            let mut g = probe_slot.lock().unwrap_or_else(|p| p.into_inner());
+            if g.1.is_some() {
+                return true;
+            }
+            let got = match &g.0 {
+                None => return true,
+                Some(rx) => rx.try_recv(),
+            };
+            match got {
+                Ok(o) => {
+                    g.1 = Some(o);
+                    true
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => false,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => true,
+            }
+        };
+        Ok(Pending::with_probe(move || {
+            let (rx, got) = {
+                let mut g = slot.lock().unwrap_or_else(|p| p.into_inner());
+                (g.0.take(), g.1.take())
+            };
+            let o = match (got, rx) {
+                (Some(r), _) => r?,
+                (None, Some(rx)) => rx
                     .recv()
                     .map_err(|_| anyhow::anyhow!("lattice runner gone"))??,
-                None => Outs::default(),
+                (None, None) => Outs::default(),
             };
             let (outs, vals) = unpack(o, n_reqs, &computed, &terminal, &live, tau, temp);
             if let Some(c) = &cache {
@@ -1634,7 +1662,7 @@ impl LatticeEval for OrtLatticeEval {
                 .map(|h| h.unwrap_or_else(|| outs.next().expect("row")))
                 .collect();
             Ok((all, vals))
-        }))
+        }, probe))
     }
 }
 

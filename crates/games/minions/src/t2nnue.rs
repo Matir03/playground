@@ -333,6 +333,6 @@ impl LatticeEval for NnueSplit {
             return Ok(Pending::ready(Ok((ex, Vec::new()))));
         }
         let p = self.gpu.submit(&[], states)?;
-        Ok(Pending::new(move || Ok((ex, p.wait()?.1))))
+        Ok(p.map(move |r| Ok((ex, r?.1))))
     }
 }

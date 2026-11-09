@@ -35,7 +35,7 @@ selfc = collections.Counter(); incl = collections.Counter(); total = 0
 comm = None; chain = []
 def flush():
     global total
-    if comm is None or not chain or (want and want not in comm):
+    if comm is None or not chain or (want and not any(w in comm for w in want.split(','))):
         return
     total += 1
     selfc[chain[0]] += 1
