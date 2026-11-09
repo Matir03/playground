@@ -109,6 +109,22 @@ pub static WIT_RESOLVE: [std::sync::atomic::AtomicU64; 5] =
 pub static WIT_INHERIT: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// (2026-11-09) Lattice state eviction: states evicted, rebuilt, found not rebuildable, rebuild ns; witnesses kept.
+pub static ST_EVICT: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Which lattice states to evict (`LATTICE_EVICT`): 0 none (default); 1 dead nodes and never-visited prepared inner
+/// nodes; 2 every prepared inner node not in use (a stress test of the rebuild path).
+pub fn evict_level() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("LATTICE_EVICT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
 fn prof(i: usize, t0: std::time::Instant) {
     PROF[i].fetch_add(
         t0.elapsed().as_nanos() as u64,
@@ -403,7 +419,16 @@ use crate::arena::{Arena, ArenaVec};
 
 pub struct LNode {
     pub key: Key,
-    pub state: StepState,
+    /// (2026-11-09 state eviction) The node's step state, or `None` once evicted: [`Lattice::ensure_state`] rebuilds
+    /// it exactly from the creating parent (the first of `parents`), which eviction checks first (`st_hash`).
+    st: Option<Box<StepState>>,
+    /// The state's hash when it was evicted (0: never evicted), checked on rebuild.
+    st_hash: u64,
+    /// `prepare` changed the witness the node was made with.
+    wit_set: bool,
+    /// Cached from the state (fixed for a node's life): read without rebuilding it.
+    pub stage: Stage,
+    pub flipped: bool,
     pub kind: Kind,
     pub prepared: bool,
     /// `STEPS_DEFER`: the commitments are known to complete (a legal turn was reached through this node, or the
@@ -498,7 +523,7 @@ fn spec_patch(base: &mut TurnSpec, d: &[u8]) {
 impl LNode {
     fn kid_base(&self, k: usize) -> TurnSpec {
         let kid = &self.kids[k];
-        swapped(self.state.witness(), self.state.stage, kid.cell, kid.choice)
+        swapped(self.state().witness(), self.stage, kid.cell, kid.choice)
     }
 
     fn kid_witness(&self, k: usize) -> TurnSpec {
@@ -528,7 +553,11 @@ impl LNode {
     fn new(key: Key, state: StepState, kind: Kind) -> Self {
         LNode {
             key,
-            state,
+            stage: state.stage,
+            flipped: state.flipped,
+            st: Some(Box::new(state)),
+            st_hash: 0,
+            wit_set: false,
             kind,
             prepared: false,
             valid: false,
@@ -560,6 +589,27 @@ impl LNode {
 
     pub fn q(&self) -> f64 {
         self.w / f64::from(self.n.max(1))
+    }
+
+    /// The node's step state; it must be present (see [`Lattice::ensure_state`]).
+    #[inline]
+    pub fn state(&self) -> &StepState {
+        match &self.st {
+            Some(s) => s,
+            None => panic!("lattice node state evicted ({:?})", self.stage),
+        }
+    }
+
+    #[inline]
+    pub fn state_mut(&mut self) -> &mut StepState {
+        match &mut self.st {
+            Some(s) => s,
+            None => panic!("lattice node state evicted ({:?})", self.stage),
+        }
+    }
+
+    pub fn has_state(&self) -> bool {
+        self.st.is_some()
     }
 }
 
@@ -778,6 +828,14 @@ pub struct Lattice {
     pub q_alpha: f32,
     /// `q_mode` 2: the EWMA by (node, kid).
     q_ewma: HashMap<u64, f32>,
+    /// Evicted nodes whose `prepare` changed the witness they were made with: that witness (see `ensure_state`).
+    wit_keep: HashMap<u32, TurnSpec>,
+    /// Nodes below this index were already offered to the eviction sweep.
+    evict_from: u32,
+    /// Nodes whose state is evicted now.
+    evicted: u32,
+    /// Eviction is off for this lattice ([`Self::no_evict`]).
+    evict_off: bool,
     /// Tier-1 feedback (2026-10-27, user): a sink's current searched tier-1
     /// value (for the lattice's mover), set by the tier-1 search after each
     /// backup through its turn; later returns at the sink use it instead of
@@ -1320,7 +1378,7 @@ impl Drop for Lattice {
             if !n.expanded || n.kids.is_empty() {
                 continue;
             }
-            let st = match n.state.stage {
+            let st = match n.stage {
                 Stage::Fates => 0,
                 Stage::Moves => 1,
                 Stage::Spawns => 2,
@@ -1373,7 +1431,7 @@ impl Drop for Lattice {
 /// Memory accounting categories ([`Lattice::mem`]): node structs, state
 /// heap vectors, cached options, kids, witness exceptions, parent lists,
 /// index and lattice-level lists, trunk images (shared ones split).
-pub const MEM_NAMES: [&str; 24] = [
+pub const MEM_NAMES: [&str; 28] = [
     "nodes",
     "state-vecs",
     "opts",
@@ -1403,11 +1461,18 @@ pub const MEM_NAMES: [&str; 24] = [
     // chunk tails = arena-held - this), and lattices (x1e-9 = count)
     "arena-used",
     "lattices",
+    // (2026-11-09) StepState bytes (inline struct) by what an eviction policy could drop: dead nodes; sinks; prepared
+    // inner nodes whose kids are all entered or dead ("closed"); every other inner node (unprepared or with kids not
+    // yet entered: a later descent may need its state to make a child)
+    "state: dead",
+    "state: sinks",
+    "state: closed inner",
+    "state: open inner",
 ];
 
 /// Live bytes per category, summed by the workers' periodic scans.
-pub static MEM: [std::sync::atomic::AtomicU64; 24] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 24];
+pub static MEM: [std::sync::atomic::AtomicU64; 28] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 28];
 
 fn trunk_bytes(t: &Option<Trunk>) -> f64 {
     t.as_ref().map_or(0.0, |a| {
@@ -1417,12 +1482,22 @@ fn trunk_bytes(t: &Option<Trunk>) -> f64 {
 
 impl Lattice {
     /// Bytes this lattice holds, by [`MEM_NAMES`] category, added to `out`.
-    pub fn mem(&self, out: &mut [f64; 24]) {
+    pub fn mem(&self, out: &mut [f64; 28]) {
         out[0] += (self.nodes.len() * std::mem::size_of::<LNode>()) as f64;
         out[8] +=
             ((self.nodes.capacity() - self.nodes.len()) * std::mem::size_of::<LNode>()) as f64;
         for n in &self.nodes {
-            let (v, o) = n.state.heap_bytes();
+            // (2026-11-09) states live boxed (evicted ones not at all): counted with the nodes
+            let Some(st) = &n.st else {
+                out[3] += (n.kids.capacity() * std::mem::size_of::<Kid>()) as f64;
+                out[4] += (n.wit_ex.capacity() * std::mem::size_of::<(u16, u16, u32)>()
+                    + n.wit_diff.capacity()) as f64;
+                out[5] += (n.parents.capacity() * std::mem::size_of::<(u32, u16)>()) as f64;
+                out[7] += trunk_bytes(&n.trunk);
+                continue;
+            };
+            out[0] += std::mem::size_of::<StepState>() as f64;
+            let (v, o) = st.heap_bytes();
             out[1] += v as f64;
             out[2] += o as f64;
             out[3] += (n.kids.capacity() * std::mem::size_of::<Kid>()) as f64;
@@ -1456,6 +1531,19 @@ impl Lattice {
             };
             out[cls] += b;
             out[21] += 1.0;
+            let sb = std::mem::size_of::<StepState>() as f64;
+            let sc = if n.kind == Kind::Dead {
+                24
+            } else if n.kind == Kind::Sink {
+                25
+            } else if n.prepared && n.kids.iter().all(|k| k.dead || k.node != NONE) {
+                26
+            } else {
+                27
+            };
+            if n.st.is_some() {
+                out[sc] += sb;
+            }
         }
         out[13] += (self.tkeys.capacity() * std::mem::size_of::<Key>()) as f64
             + self.cidx.capacity() as f64 * 40.0
@@ -1498,6 +1586,10 @@ impl Lattice {
             q_mode: 0,
             q_alpha: 0.25,
             q_ewma: HashMap::new(),
+            wit_keep: HashMap::new(),
+            evict_from: 0,
+            evicted: 0,
+            evict_off: false,
             sink_fb: HashMap::new(),
             quick_stages: 0,
             quick_visited_plain: false,
@@ -1674,7 +1766,7 @@ impl Lattice {
     /// A sink's value if it needs no net: the end of the game, or a turn
     /// after which the opponent can kill our necromancer.
     fn sink_value(&self, node: &mut LNode) {
-        let s = &node.state;
+        let s = &node.state();
         if s.is_terminal() {
             node.value = Some(for_root(&self.start, s, s.terminal_value()));
             node.terminal = true;
@@ -1709,11 +1801,14 @@ impl Lattice {
         r
     }
 
-    fn make_child(&mut self, p: u32, k: usize, kid: Kid) -> Result<u32> {
+    /// Kid `k` of `p`'s key and state as created (before the child's own `prepare`): the kid's commitment, then
+    /// any forced empty spawns. `p`'s state must be present.
+    fn child_state(&self, p: u32, k: usize) -> Result<(Key, StepState)> {
         let pn = &self.nodes[p as usize];
+        let kid = pn.kids[k];
         let mut key = pn.key.with(kid.var as usize, kid.choice);
         let mut st = pn
-            .state
+            .state()
             .with_next(kid.cell)
             .lattice_child(kid.choice, pn.kid_witness(k));
         // Nothing left to buy: the remaining spawn cells stay empty.
@@ -1730,6 +1825,131 @@ impl Lattice {
             key = key.with(v, 0);
             st = st.with_next(c).lattice_child(0, w[0]);
         }
+        Ok((key, st))
+    }
+
+    /// (2026-11-09) Make sure node `n`'s state is present, rebuilding it (and any evicted creating ancestors) from
+    /// the nearest ancestor that still has one: the same [`Self::child_state`] the node was made with, plus the
+    /// witness its `prepare` settled on when that differs (`wit_keep`). Checked against the evicted digest.
+    pub fn ensure_state(&mut self, n: u32) {
+        if self.nodes[n as usize].st.is_some() {
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        let mut chain = Vec::new();
+        let mut x = n;
+        while self.nodes[x as usize].st.is_none() {
+            chain.push(x);
+            x = self.nodes[x as usize].parents[0].0;
+        }
+        for &c in chain.iter().rev() {
+            let (p, k) = self.nodes[c as usize].parents[0];
+            let (_, mut st) = self
+                .child_state(p, k as usize)
+                .expect("rebuilding an evicted state");
+            if let Some(w) = self.wit_keep.get(&c) {
+                st.set_witness(*w);
+            }
+            let want = self.nodes[c as usize].st_hash;
+            assert_eq!(
+                st.digest(),
+                want,
+                "rebuilt lattice state differs from the evicted one"
+            );
+            self.nodes[c as usize].st = Some(Box::new(st));
+            self.evicted -= 1;
+            ST_EVICT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        ST_EVICT[3].fetch_add(
+            t0.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Drop node `n`'s state (rebuilt by [`Self::ensure_state`] when next needed). Every node but the root was made
+    /// by `make_child` from its creating parent, so the rebuild matches except where `prepare` changed the witness
+    /// (`wit_set`), which is kept aside. True: dropped.
+    fn evict_state(&mut self, n: u32) -> bool {
+        let nd = &self.nodes[n as usize];
+        if n == 0 || nd.parents.is_empty() || nd.busy {
+            return false;
+        }
+        let Some(st) = &nd.st else {
+            return false;
+        };
+        let want = st.digest();
+        if nd.wit_set {
+            let w = *st.witness();
+            self.wit_keep.insert(n, w);
+            ST_EVICT[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let nd = &mut self.nodes[n as usize];
+        nd.st_hash = want;
+        nd.st = None;
+        self.evicted += 1;
+        ST_EVICT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    /// Rebuild every evicted state and evict nothing more in this lattice: for the descents that read states
+    /// without [`Self::ensure_state`] (rooted, walks, self-distillation) and the tests.
+    pub fn no_evict(&mut self) {
+        self.evict_off = true;
+        self.restore_states();
+    }
+
+    /// Rebuild every evicted state (for the paths that read states without [`Self::ensure_state`]: everything but
+    /// [`Self::advance`]); free when nothing was evicted.
+    pub fn restore_states(&mut self) {
+        if self.evicted == 0 {
+            return;
+        }
+        for n in 0..self.nodes.len() as u32 {
+            if self.nodes[n as usize].st.is_none() {
+                self.ensure_state(n);
+            }
+        }
+        debug_assert_eq!(self.evicted, 0);
+    }
+
+    /// (2026-11-09) Offer the nodes made since the last sweep to eviction ([`evict_level`]). Level 1: dead nodes and
+    /// prepared inner nodes never visited (quick-chain intermediates); level 2 (stress test): every node not in use,
+    /// all of them each sweep.
+    fn evict_sweep(&mut self) {
+        let lvl = evict_level();
+        if lvl == 0 || self.evict_off {
+            return;
+        }
+        let len = self.nodes.len() as u32;
+        if lvl == 1 && len < self.evict_from + 64 {
+            return;
+        }
+        let lo = if lvl >= 2 { 1 } else { self.evict_from.max(1) };
+        for n in lo..len {
+            let nd = &self.nodes[n as usize];
+            // a complete turn (a sink, even one killed later) keeps its state: tier 1 reads it
+            let turn = nd.stage == Stage::Terminal || nd.flipped != self.start.flipped;
+            let ok = nd.st.is_some()
+                && !turn
+                && match nd.kind {
+                    Kind::Dead => true,
+                    Kind::Inner => {
+                        nd.prepared
+                            && !nd.busy
+                            && (lvl >= 2 || (nd.n == 0 && !nd.ever && !nd.expanded))
+                    }
+                    Kind::Sink => false,
+                };
+            if ok {
+                self.evict_state(n);
+            }
+        }
+        self.evict_from = len;
+    }
+
+    fn make_child(&mut self, p: u32, k: usize, _kid: Kid) -> Result<u32> {
+        self.ensure_state(p);
+        let (key, st) = self.child_state(p, k)?;
         let id = match self.index.get(&self.nodes, &key) {
             Some(id) => id,
             None => {
@@ -1773,10 +1993,7 @@ impl Lattice {
         use std::sync::atomic::Ordering::Relaxed;
         self.nodes[n as usize].prepared = true;
         let xk = self.nodes[n as usize].key;
-        let fm = matches!(
-            self.nodes[n as usize].state.stage,
-            Stage::Fates | Stage::Moves
-        );
+        let fm = matches!(self.nodes[n as usize].stage, Stage::Fates | Stage::Moves);
         // What the lattice knows about this node's commitments: a nogood
         // inside them kills it; one short of them by a single commitment
         // refutes that choice; a known witness including them certifies it.
@@ -1799,15 +2016,20 @@ impl Lattice {
         let pool_wit = hits.first().map(|w| self.key_witness(w));
         let node = &mut self.nodes[n as usize];
         let t_res = std::time::Instant::now();
-        let was_pending = !node.state.resolve_pending_is_noop();
+        let was_pending = !node.state().resolve_pending_is_noop();
         if was_pending {
             if let Some(w) = pool_wit {
-                node.state.set_witness(w);
+                node.state_mut().set_witness(w);
+                node.wit_set = true;
                 WIT_RESOLVE[4].fetch_add(1, Relaxed);
             }
         }
-        let was_pending = !node.state.resolve_pending_is_noop();
-        let ok = node.state.resolve_pending();
+        let was_pending = !node.state().resolve_pending_is_noop();
+        let w0 = *node.state().witness();
+        let ok = node.state_mut().resolve_pending();
+        if *node.state().witness() != w0 {
+            node.wit_set = true;
+        }
         if was_pending {
             WIT_RESOLVE[usize::from(!ok)].fetch_add(1, Relaxed);
             WIT_RESOLVE[2].fetch_add(t_res.elapsed().as_nanos() as u64, Relaxed);
@@ -1820,9 +2042,9 @@ impl Lattice {
             .parents
             .first()
             .map(|&(p, _)| p)
-            .filter(|&p| self.nodes[p as usize].state.stage == self.nodes[n as usize].state.stage);
+            .filter(|&p| self.nodes[p as usize].stage == self.nodes[n as usize].stage);
         let node = &self.nodes[n as usize];
-        let st = &node.state;
+        let st = &node.state();
         // `random_order`: the one variable this node decides.
         let only: Option<u8> = self.random_order.then(|| {
             let salt = self.start.salt;
@@ -1924,8 +2146,8 @@ impl Lattice {
         kids.sort_unstable_by_key(|(k, _)| (k.var, k.choice));
         let node = &mut self.nodes[n as usize];
         LIVE[2].fetch_add(kids.len() as i64, std::sync::atomic::Ordering::Relaxed);
-        let own = *node.state.witness();
-        let stage = node.state.stage;
+        let own = *node.state().witness();
+        let stage = node.stage;
         let arena = &mut self.arena;
         let mut ex = ArenaVec::new();
         let mut diff = ArenaVec::new();
@@ -1986,15 +2208,14 @@ impl Lattice {
             return None;
         }
         let nd = &self.nodes[n as usize];
-        if !inherit_stage(nd.state.stage) || nd.kids.is_empty() {
+        if !inherit_stage(nd.stage) || nd.kids.is_empty() {
             return None;
         }
         let Some(&(p, k)) = nd.parents.first() else {
             return None;
         };
         let pn = &self.nodes[p as usize];
-        if pn.state.stage != nd.state.stage || !pn.expanded || pn.state.flipped != nd.state.flipped
-        {
+        if pn.stage != nd.stage || !pn.expanded || pn.flipped != nd.flipped {
             return None;
         }
         let mut logits = Vec::with_capacity(nd.kids.len());
@@ -2024,6 +2245,9 @@ impl Lattice {
     }
 
     pub fn ensure_expanded(&mut self, n: u32) -> Result<Option<Need>> {
+        if self.nodes[n as usize].kind == Kind::Inner {
+            self.ensure_state(n);
+        }
         let node = &self.nodes[n as usize];
         if node.kind != Kind::Inner || node.expanded {
             return Ok(None);
@@ -2078,7 +2302,7 @@ impl Lattice {
         let node = &self.nodes[n as usize];
         (
             node.kids.iter().map(|k| (k.cell, k.choice)).collect(),
-            &node.state,
+            &node.state(),
         )
     }
 
@@ -2162,7 +2386,7 @@ impl Lattice {
             // NNUE distillation rows (n8train.py format): bucket 3 (complete turn), the sink's features, tier-1 value
             let mut act = Vec::with_capacity(crate::steps::MAX_ACTIVE);
             let mut sc = [0f32; crate::steps::N_SCALARS];
-            crate::lview::node_features(&self.nodes[n as usize].state, &mut act, &mut sc);
+            crate::lview::node_features(&self.nodes[n as usize].state(), &mut act, &mut sc);
             act.truncate(crate::steps::MAX_ACTIVE);
             let mut buf: Vec<u8> = Vec::with_capacity(crate::randwiden::DUMP_ROW);
             buf.push(3);
@@ -2179,7 +2403,7 @@ impl Lattice {
         }
         if t1_cmp_on() {
             if let Some(rt) = crate::t2route::global() {
-                let nv = f64::from(rt.own_value(&self.nodes[n as usize].state));
+                let nv = f64::from(rt.own_value(&self.nodes[n as usize].state()));
                 let x = f64::from(v);
                 let mut m = T1_CMP.lock().unwrap();
                 for (i, d) in [
@@ -2202,7 +2426,7 @@ impl Lattice {
         if keep_sink_trunks() {
             self.nodes[n as usize].trunk.clone_from(&out.trunk);
         }
-        let s = &self.nodes[n as usize].state;
+        let s = &self.nodes[n as usize].state();
         let v = for_root(&self.start, s, v);
         let node = &mut self.nodes[n as usize];
         node.busy = false;
@@ -2298,7 +2522,7 @@ impl Lattice {
     /// the whole lattice is exhausted.
     pub fn take(&mut self, n: u32) -> Result<bool> {
         if self.nodes[n as usize].kind == Kind::Sink {
-            let st = &self.nodes[n as usize].state;
+            let st = &self.nodes[n as usize].state();
             self.taken_pos.insert((st.base.key(), st.flipped));
             self.taken_any = true;
             self.stats.taken += 1;
@@ -2331,12 +2555,14 @@ impl Lattice {
             if x == 0
                 || nd.valid
                 || nd.kind != Kind::Inner
-                || !matches!(nd.state.stage, Stage::Fates | Stage::Moves)
+                || !matches!(nd.stage, Stage::Fates | Stage::Moves)
             {
                 break;
             }
             DEFER_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if nd.state.prefix_feasible() {
+            self.ensure_state(x);
+            let nd = &self.nodes[x as usize];
+            if nd.state().prefix_feasible() {
                 self.nodes[x as usize].valid = true;
                 break;
             }
@@ -2421,7 +2647,7 @@ impl Lattice {
             // No completion: every node including these commitments is dead.
             if !self.taking
                 && nd.kind == Kind::Inner
-                && matches!(nd.state.stage, Stage::Fates | Stage::Moves)
+                && matches!(nd.stage, Stage::Fates | Stage::Moves)
                 && self.nogoods.len() < nogood_cap()
             {
                 self.nogoods.push(nd.key);
@@ -3034,7 +3260,7 @@ impl Lattice {
 
     /// Whether node `n`'s stage descends quickly ([`Lattice::quick_stages`]).
     fn quick_at(&self, n: u32) -> bool {
-        let bit = match self.nodes[n as usize].state.stage {
+        let bit = match self.nodes[n as usize].stage {
             Stage::Fates => 1,
             Stage::Moves => 2,
             Stage::Spawns => 4,
@@ -3155,7 +3381,7 @@ impl Lattice {
                     let taken = self.take_mode
                         && self
                             .taken_pos
-                            .contains(&(nd.state.base.key(), nd.state.flipped));
+                            .contains(&(nd.state().base.key(), nd.flipped));
                     if nd.lp_n == 0 && nd.n == 0 && nd.vl == 0 && !taken {
                         cur.at = x;
                         break 'walk true;
@@ -3167,6 +3393,7 @@ impl Lattice {
                     if !live {
                         self.kill(x)?;
                     } else {
+                        self.ensure_state(x);
                         let nd = &self.nodes[x as usize];
                         let first = nd.kids.iter().position(|k| !k.dead);
                         if let Some(i0) = first {
@@ -3191,7 +3418,7 @@ impl Lattice {
                                 choices.push(k.choice);
                             }
                             if !cand.is_empty() {
-                                rt.child_values(&nd.state, cell, &choices, &mut vals);
+                                rt.child_values(&nd.state(), cell, &choices, &mut vals);
                                 let mut order: Vec<usize> = (0..cand.len()).collect();
                                 order.sort_by(|&a, &b| vals[b].total_cmp(&vals[a]));
                                 let cand = order.iter().map(|&j| cand[j]).collect();
@@ -3246,8 +3473,12 @@ impl Lattice {
 
     /// Run descent `cur` until it needs the net or reaches a sink.
     pub fn advance(&mut self, cur: &mut Cursor, c_puct: f32) -> Result<Need> {
+        self.evict_sweep();
         for _ in 0..1_000_000 {
             let n = cur.at;
+            if self.nodes[n as usize].kind == Kind::Inner {
+                self.ensure_state(n);
+            }
             let chained = std::mem::replace(&mut cur.chained, false);
             // Virtual loss: a pending zero-value visit where the descent is,
             // which counts against every node below it as well.
@@ -3296,7 +3527,7 @@ impl Lattice {
                         && (node.lp_n > 0
                             || self
                                 .taken_pos
-                                .contains(&(node.state.base.key(), node.state.flipped)))
+                                .contains(&(node.state().base.key(), node.flipped)))
                     {
                         // already returned, or a transposition of a taken turn: take it, the descent goes on
                         TAKE_ON_ARRIVAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3531,7 +3762,7 @@ impl Lattice {
         let node = &self.nodes[n as usize];
         node.kids.iter().position(|k| {
             !k.dead
-                && match node.state.stage {
+                && match node.stage {
                     Stage::Fates => w.targets[k.cell as usize] == k.choice,
                     Stage::Moves => w.moves[k.cell as usize] == k.choice,
                     _ => w.spawns[k.cell as usize] == k.choice,
@@ -3544,7 +3775,7 @@ impl Lattice {
     /// of its decisions (which the kid then inherits); None: SAT refuted
     /// the node. In the spawn phase (moves all decided), any kid by PUCT.
     fn follow_kid(&mut self, n: u32, c_puct: f32) -> Option<usize> {
-        let st = &self.nodes[n as usize].state;
+        let st = &self.nodes[n as usize].state();
         if matches!(st.stage, Stage::Spawns | Stage::Terminal) {
             return self.select(n, c_puct);
         }
@@ -3648,7 +3879,7 @@ impl Lattice {
                 }
                 Need::Value(n) => {
                     let o = eval
-                        .both(&[], &[&self.nodes[n as usize].state])?
+                        .both(&[], &[&self.nodes[n as usize].state()])?
                         .1
                         .pop()
                         .expect("one value");
@@ -4136,6 +4367,7 @@ impl Lattice {
             if !self.nodes[at as usize].prepared && !self.prepare(at)? {
                 break;
             }
+            self.ensure_state(at);
             let nd = &self.nodes[at as usize];
             let (n, w) = sum(&nd.key);
             if n <= 0.0 {
@@ -4151,7 +4383,7 @@ impl Lattice {
                 })
                 .collect();
             out.push(T2Record {
-                node: nd.state.clone(),
+                node: nd.state().clone(),
                 kids,
                 n: n as f32,
                 q: ret_mean(n, w),
@@ -4221,6 +4453,7 @@ impl Lattice {
             self.kill(at)?;
             return Ok(None);
         }
+        self.ensure_state(at);
         let nd = &self.nodes[at as usize];
         if nd.kind != Kind::Inner || nd.kids.iter().all(|k| k.dead) {
             return Ok(None);
@@ -4234,7 +4467,7 @@ impl Lattice {
             .map(|(k, (kn, kw))| (k.cell, k.choice, kn as f32, ret_mean(kn, kw), kn as f32))
             .collect();
         Ok(Some(T2Record {
-            node: nd.state.clone(),
+            node: nd.state().clone(),
             kids,
             n: n as f32,
             q: ret_mean(n, w),
@@ -4319,6 +4552,7 @@ impl Lattice {
         root: Option<(u32, &[(u16, f32)])>,
         c_puct: f32,
     ) -> Result<Need> {
+        self.no_evict();
         // Edge statistics at the root (completed-Q walks): finished first
         // steps, plus the other descents in flight as virtual losses.
         let mut edges: Vec<(u16, f32)> = Vec::new();
@@ -4467,6 +4701,7 @@ impl Lattice {
         p: &WalkParams,
         out: &mut Vec<Need>,
     ) -> Result<bool> {
+        self.no_evict();
         loop {
             if w.sd_at == NONE {
                 let Some(n) = w.sd.pop() else {
@@ -4547,7 +4782,7 @@ impl Lattice {
                     .map(|&k| w.sd_best[k])
                     .fold(f32::NEG_INFINITY, f32::max);
                 w.records.push(T2Record {
-                    node: nd.state.clone(),
+                    node: nd.state().clone(),
                     kids,
                     n: 1.0,
                     q,
@@ -4617,6 +4852,7 @@ impl Lattice {
         p: &RootedParams,
         out: &mut Vec<Need>,
     ) -> Result<bool> {
+        self.no_evict();
         let at = r.at;
         if !r.init {
             r.init = true;
@@ -4865,7 +5101,7 @@ impl Lattice {
             let mut t = [f32::NAN, f32::NAN, logit(f64::from(v)) as f32];
             if let Some(d) = nd.trunk.as_ref().and_then(|tr| head.dist(tr)) {
                 // The head is for the turn start's mover.
-                let flip = for_root(&self.start, &nd.state, 1.0) < 0.5;
+                let flip = for_root(&self.start, &nd.state(), 1.0) < 0.5;
                 let q = |u: f64| {
                     if flip {
                         1.0 - d.quantile(1.0 - u)
@@ -5008,7 +5244,7 @@ impl Lattice {
             sinks.iter().map(|x| x.1).fold(f32::NEG_INFINITY, f32::max)
         };
         Some(T2Record {
-            node: nd.state.clone(),
+            node: nd.state().clone(),
             kids,
             n,
             q,
@@ -5081,6 +5317,7 @@ impl Lattice {
         rng: &mut impl rand::Rng,
         out: &mut Vec<Need>,
     ) -> Result<bool> {
+        self.no_evict();
         loop {
             if w.done {
                 return Ok(true);
@@ -5235,7 +5472,7 @@ impl Lattice {
                     .collect()
             };
             w.records.push(T2Record {
-                node: nd.state.clone(),
+                node: nd.state().clone(),
                 kids,
                 n: n as f32,
                 q: ret_mean(n, wsum),
@@ -5296,7 +5533,7 @@ pub(crate) mod tests {
                 let base = &l.start.base;
                 let full = crate::steps::exact_realize(
                     base,
-                    &s.state.done,
+                    &s.state().done,
                     base.side_bb(0),
                     base.side_bb(1),
                     5_000_000,
@@ -5494,7 +5731,7 @@ pub(crate) mod tests {
                 );
             }
             let pick = sinks[rng.gen_range(0..sinks.len())];
-            s = l.nodes[pick as usize].state.clone();
+            s = l.nodes[pick as usize].state().clone();
             if s.is_terminal() {
                 break;
             }
@@ -5617,10 +5854,11 @@ pub(crate) mod tests {
                 l.descend(&HashLatticeEval, Cursor::at(0, 0.0), 1.0)
                     .unwrap();
             }
+            l.no_evict();
             for nd in &l.nodes {
                 if !nd.prepared
                     || nd.kind != Kind::Inner
-                    || !matches!(nd.state.stage, Stage::Fates | Stage::Moves)
+                    || !matches!(nd.stage, Stage::Fates | Stage::Moves)
                 {
                     continue;
                 }
@@ -5635,14 +5873,14 @@ pub(crate) mod tests {
                         "a witness misses its kid's commitments"
                     );
                     assert!(
-                        crate::steps::attack_part(&nd.state.base, &w).is_some(),
+                        crate::steps::attack_part(&nd.state().base, &w).is_some(),
                         "a witness does not realize"
                     );
                     witnesses += 1;
                 }
-                for &c in nd.state.undecided() {
+                for &c in nd.state().undecided() {
                     let v = l.var_of[c as usize] as usize;
-                    let (o, ws) = nd.state.with_next(c).lattice_options();
+                    let (o, ws) = nd.state().with_next(c).lattice_options();
                     for (&x, w) in o.iter().zip(&ws) {
                         if crate::steps::witness_is_pending(w) {
                             continue;
@@ -5677,12 +5915,11 @@ pub(crate) mod tests {
                 let (sink, _, _) = l
                     .descend(&HashLatticeEval, Cursor::at(0, 0.0), 1.0)
                     .unwrap();
-                term += usize::from(l.nodes[sink as usize].state.is_terminal());
+                term += usize::from(l.nodes[sink as usize].state().is_terminal());
             }
             let mut h = std::collections::BTreeMap::new();
             for n in &l.nodes {
-                *h.entry(format!("{:?}/{:?}", n.state.stage, n.kind))
-                    .or_insert(0) += 1;
+                *h.entry(format!("{:?}/{:?}", n.stage, n.kind)).or_insert(0) += 1;
             }
             eprintln!("nodes {} terminal sinks {term}/60: {h:?}", l.nodes.len());
         }
@@ -5703,18 +5940,14 @@ pub(crate) mod tests {
                     .unwrap();
                 let sn = &l.nodes[sink as usize];
                 assert_eq!(sn.kind, Kind::Sink);
-                assert!(sn.state.is_terminal() || sn.state.flipped != l.start.flipped);
+                assert!(sn.state().is_terminal() || sn.flipped != l.start.flipped);
                 assert!((0.0..=1.0).contains(&v));
                 assert_eq!(fresh, sinks.insert(sink), "fresh flag wrong at descent {i}");
                 if i % 20 == 19 {
                     check_stats(&mut l);
                 }
             }
-            spawn_nodes += l
-                .nodes
-                .iter()
-                .filter(|n| n.state.stage == Stage::Spawns)
-                .count();
+            spawn_nodes += l.nodes.iter().filter(|n| n.stage == Stage::Spawns).count();
             let keys: std::collections::HashSet<Key> = l.nodes.iter().map(|n| n.key).collect();
             assert_eq!(keys.len(), l.nodes.len());
             assert!(
@@ -5746,7 +5979,7 @@ pub(crate) mod tests {
                         .unwrap();
                     let sn = &l.nodes[sink as usize];
                     assert_eq!(sn.kind, Kind::Sink);
-                    assert!(sn.state.is_terminal() || sn.state.flipped != l.start.flipped);
+                    assert!(sn.state().is_terminal() || sn.flipped != l.start.flipped);
                     assert!((0.0..=1.0).contains(&v));
                     assert_eq!(fresh, sinks.insert(sink), "fresh flag wrong at descent {i}");
                     if i % 20 == 19 {
@@ -5982,7 +6215,7 @@ pub(crate) mod tests {
                             }
                             Need::Value(n) => {
                                 let o = HashLatticeEval
-                                    .both(&[], &[&l.nodes[n as usize].state])
+                                    .both(&[], &[&l.nodes[n as usize].state()])
                                     .unwrap()
                                     .1
                                     .pop()
@@ -6035,7 +6268,7 @@ pub(crate) mod tests {
                 }
                 Need::Value(n) => {
                     let o = HashLatticeEval
-                        .both(&[], &[&l.nodes[n as usize].state])
+                        .both(&[], &[&l.nodes[n as usize].state()])
                         .unwrap()
                         .1
                         .pop()
@@ -6161,14 +6394,15 @@ pub(crate) mod tests {
                 let (sink, _, _) = l
                     .descend(&HashLatticeEval, Cursor::at(0, 0.0), 1.5)
                     .unwrap();
+                l.no_evict();
                 for n in l.path_to(sink, &mut rng).unwrap() {
                     let key = l.nodes[n as usize].key;
                     let mut f = Lattice::new(s.clone()).unwrap();
                     let at = f.reach(key).unwrap().expect("reachable in a fresh lattice");
                     assert_eq!(f.nodes[at as usize].key, key);
                     assert_eq!(
-                        f.nodes[at as usize].state.spec,
-                        l.nodes[n as usize].state.spec
+                        f.nodes[at as usize].state().spec,
+                        l.nodes[n as usize].state().spec
                     );
                     reached += 1;
                     let mut r = Rooted::new(at);
@@ -6419,7 +6653,7 @@ pub(crate) mod tests {
                             }
                             Need::Value(n) => {
                                 let o = HashLatticeEval
-                                    .both(&[], &[&l.nodes[n as usize].state])
+                                    .both(&[], &[&l.nodes[n as usize].state()])
                                     .unwrap()
                                     .1
                                     .pop()

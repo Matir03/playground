@@ -607,6 +607,29 @@ impl StepState {
         self.witness = w;
     }
 
+    /// (2026-11-09 lattice state eviction) A digest of everything but the cached options: equal digests mean a
+    /// rebuilt state is the evicted one.
+    pub(crate) fn digest(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.base.key().hash(&mut h);
+        self.flipped.hash(&mut h);
+        for t in [&self.spec, &*self.done, &self.witness] {
+            t.moves.hash(&mut h);
+            t.targets.hash(&mut h);
+            t.spawns.hash(&mut h);
+        }
+        self.enemies.hash(&mut h);
+        self.friends.hash(&mut h);
+        self.spawn_cells.hash(&mut h);
+        (self.stage as u8).hash(&mut h);
+        self.idx.hash(&mut h);
+        self.claimed.hash(&mut h);
+        self.post.as_ref().map(|p| p.key()).hash(&mut h);
+        self.salt.hash(&mut h);
+        h.finish()
+    }
+
     /// Whether [`Self::resolve_pending`] has nothing to do.
     pub(crate) fn resolve_pending_is_noop(&self) -> bool {
         !is_pending(&self.witness)

@@ -2651,7 +2651,7 @@ mod tests {
                 }
                 reqs.push(ExpandReq {
                     root: &l.start,
-                    node: &l.nodes[n as usize].state,
+                    node: &l.nodes[n as usize].state(),
                     slots: &slots[k],
                     // Odd lattices: computed in the call.
                     trunk: if li % 2 == 0 { l.trunk.clone() } else { None },
@@ -2717,7 +2717,7 @@ mod tests {
                 .zip(&slots)
                 .map(|(&n, sl)| ExpandReq {
                     root: &l.start,
-                    node: &l.nodes[n as usize].state,
+                    node: &l.nodes[n as usize].state(),
                     slots: sl,
                     trunk: None,
                 })
@@ -3097,7 +3097,7 @@ mod tests {
                 .descend(&le, crate::lattice::Cursor::at(0, 0.0), 1.5)
                 .unwrap();
             assert!(l.trunk.is_some(), "the descent never got a trunk");
-            s = l.nodes[sink as usize].state.clone();
+            s = l.nodes[sink as usize].state().clone();
             if s.is_terminal() {
                 break;
             }

@@ -1125,7 +1125,7 @@ pub fn sampled_opening(
                     }
                 }
             }
-            s = lat.nodes[at as usize].state.clone();
+            s = lat.nodes[at as usize].state().clone();
             if s.is_terminal() {
                 continue 'again;
             }

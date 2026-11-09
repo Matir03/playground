@@ -1106,7 +1106,7 @@ impl Tier1 {
 
     /// Bytes this search holds (see [`crate::lattice::MEM_NAMES`]); tier-1
     /// node structs count as "nodes".
-    pub fn mem(&self, out: &mut [f64; 24]) {
+    pub fn mem(&self, out: &mut [f64; 28]) {
         out[0] += (self.nodes.capacity() * std::mem::size_of::<T1Node>()) as f64;
         for n in &self.nodes {
             out[0] += (n.children.capacity() * 4 + n.log.capacity() * 8) as f64;
@@ -1636,7 +1636,7 @@ impl Tier1 {
         let v = 1.0 - value;
         let id = self.nodes.len() as u32;
         let node = T1Node {
-            state: sn.state.clone(),
+            state: sn.state().clone(),
             parent: t,
             sink,
             lattice: None,
@@ -1810,7 +1810,7 @@ impl Tier1 {
                         if t1_nnue_on() {
                             if let Some(rt) = crate::t2route::t1_global() {
                                 let v =
-                                    rt.stack_value(&self.lattice(wt).nodes[n as usize].state, 3);
+                                    rt.stack_value(&self.lattice(wt).nodes[n as usize].state(), 3);
                                 self.feed_sink_value(
                                     wt,
                                     n,
@@ -1873,7 +1873,7 @@ impl Tier1 {
                         // never got a child). Nor a known position: turns that
                         // differ only in which of two identical units went
                         // where (a cyclic move of zombies, say) are one child.
-                        let to = &self.lattice(wt).nodes[sink as usize].state;
+                        let to = &self.lattice(wt).nodes[sink as usize].state();
                         let fresh = !self.nodes[wt as usize].children.iter().any(|&c| {
                             let cn = &self.nodes[c as usize];
                             cn.sink == sink
@@ -2130,7 +2130,7 @@ impl Tier1 {
                         self.feed_expand(t, n, &out);
                     }
                     Need1::SinkValue { t, n } => {
-                        let o = eval.value1(&self.lattice(t).nodes[n as usize].state)?;
+                        let o = eval.value1(&self.lattice(t).nodes[n as usize].state())?;
                         self.feed_sink_value(t, n, &o);
                     }
                     Need1::NodeValue { t } => {
@@ -2317,7 +2317,7 @@ impl Tier1 {
                     .filter_map(|r| match *r {
                         R::Sink(t, n) => {
                             let l = self.lattice(t);
-                            let s = &l.nodes[n as usize].state;
+                            let s = &l.nodes[n as usize].state();
                             Some((t, n, crate::lview::decl_state(&l.start, &s.done)))
                         }
                         _ => None,
@@ -2336,12 +2336,12 @@ impl Tier1 {
                             let l = self.lattice(t);
                             ex.push(ExpandReq {
                                 root: &l.start,
-                                node: &l.nodes[n as usize].state,
+                                node: l.nodes[n as usize].state(),
                                 slots: &slots[ex.len()],
                                 trunk: l.trunk.clone(),
                             });
                         }
-                        R::Sink(t, n) => states.push(&self.lattice(t).nodes[n as usize].state),
+                        R::Sink(t, n) => states.push(self.lattice(t).nodes[n as usize].state()),
                         R::Node(t) => states.push(&self.nodes[t as usize].state),
                     }
                 }
@@ -2506,7 +2506,7 @@ impl Tier1 {
         let l = self.lattice(wt);
         let mut out = [NONE; 2];
         for x in path.iter().map(|e| e.0).chain(std::iter::once(sink)) {
-            let st = l.nodes[x as usize].state.stage;
+            let st = l.nodes[x as usize].stage;
             if out[0] == NONE && st != Stage::Fates {
                 out[0] = x;
             }
@@ -2594,7 +2594,7 @@ impl Tier1 {
             // grouped: the node's group, its decided variables of the
             // earlier stages (the fates, or the fates and moves)
             let gk = if grouped {
-                let lim = match xn.state.stage {
+                let lim = match xn.stage {
                     Stage::Fates => 0,
                     Stage::Moves => nf,
                     _ => nfm,
@@ -3694,7 +3694,7 @@ mod tests {
             assert!((0.0..=1.0).contains(&nd.q()), "node {i} q {}", nd.q());
             if i > 0 {
                 let p = &t.nodes[nd.parent as usize];
-                let st = &p.lattice.as_ref().unwrap().nodes[nd.sink as usize].state;
+                let st = &p.lattice.as_ref().unwrap().nodes[nd.sink as usize].state();
                 assert!(st.is_terminal() || st.flipped != p.state.flipped);
             }
         }
@@ -4277,7 +4277,7 @@ mod tests {
                     }
                     Need1::SinkValue { t: tt, n } => {
                         let o = HashLatticeEval
-                            .value1(&t.lattice(tt).nodes[n as usize].state)
+                            .value1(&t.lattice(tt).nodes[n as usize].state())
                             .unwrap();
                         t.feed_sink_value(tt, n, &o);
                     }

@@ -686,7 +686,7 @@ pub fn dump_root_states(
                                         && !l.nodes[n as usize].terminal =>
                                 {
                                     rebuilt.fetch_add(1, Relaxed);
-                                    Some(l.nodes[n as usize].state.clone())
+                                    Some(l.nodes[n as usize].state().clone())
                                 }
                                 _ => {
                                     missed.fetch_add(1, Relaxed);

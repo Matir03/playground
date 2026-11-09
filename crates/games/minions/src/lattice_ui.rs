@@ -722,7 +722,7 @@ fn lat_node(s: &mut Search, tn: u32, n: u32) -> anyhow::Result<Value> {
     let inner = l.nodes[n as usize].kind == Kind::Inner && l.nodes[n as usize].expanded;
     let st = inner.then(|| l.stats(n));
     let node = &l.nodes[n as usize];
-    let state = &node.state;
+    let state = &node.state();
     // "turns": the tier-1 turns through each commitment, as generation
     // computes them (Lattice::turn_marginals).
     let ((mn, mw), marg) = l.turn_marginals(n, &turns);

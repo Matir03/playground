@@ -1200,7 +1200,7 @@ impl Worker<'_> {
                 let n = *at;
                 match lat.nodes[n as usize].kind {
                     Kind::Sink => {
-                        let s = lat.nodes[n as usize].state.clone();
+                        let s = lat.nodes[n as usize].state().clone();
                         self.c.opening_turns.fetch_add(1, Relaxed);
                         if s.is_terminal() {
                             return Ok(Next::Replace(vec![self.new_game()?]));
@@ -1411,7 +1411,7 @@ impl Worker<'_> {
                     );
                     chosen = Some(i);
                     let sn = &lat.nodes[reached[i].0 as usize];
-                    (sn.state.clone(), sn.terminal)
+                    (sn.state().clone(), sn.terminal)
                 };
                 let salt = lat.start.salt;
                 if let Some(record) = logged {
@@ -1423,7 +1423,7 @@ impl Worker<'_> {
                         .take(12)
                         .map(|&i| {
                             serde_json::json!({
-                                "label": turn_label(&lat.start, &lat.nodes[reached[i].0 as usize].state),
+                                "label": turn_label(&lat.start, &lat.nodes[reached[i].0 as usize].state()),
                                 "n": reached[i].1,
                                 "v": reached[i].2,
                                 "played": Some(i) == chosen,
@@ -1853,7 +1853,7 @@ impl Worker<'_> {
                 continue;
             }
             let rec = T2Record {
-                node: nd.state.clone(),
+                node: nd.state().clone(),
                 kids,
                 n,
                 q,
@@ -1975,7 +1975,7 @@ impl Worker<'_> {
             vals.iter().map(|x| x.0).fold(f32::NEG_INFINITY, f32::max)
         };
         let rec = T2Record {
-            node: ln.state.clone(),
+            node: ln.state().clone(),
             kids,
             n: vals.iter().map(|x| x.1).sum(),
             q,
@@ -2312,7 +2312,7 @@ impl Worker<'_> {
                 })
                 .collect();
             let rec = T2Record {
-                node: ln.state.clone(),
+                node: ln.state().clone(),
                 kids,
                 n,
                 q,
@@ -2402,7 +2402,7 @@ impl Worker<'_> {
             }
             let below: Vec<&(Key, f32, f32)> = turns.iter().filter(|t| t.0.includes(&pk)).collect();
             let rec = T2Record {
-                node: nd.state.clone(),
+                node: nd.state().clone(),
                 kids,
                 n: below.iter().map(|t| t.2).sum(),
                 q: -1.0,
@@ -2663,10 +2663,10 @@ impl Worker<'_> {
         }
         // A turn the search never visited.
         let sn = &lat.nodes[at as usize];
-        let next = if sn.terminal || sn.state.is_terminal() {
+        let next = if sn.terminal || sn.state().is_terminal() {
             self.new_game()?
         } else {
-            let s = sn.state.clone();
+            let s = sn.state().clone();
             self.search(s, None)
         };
         Ok(Next::Replace(vec![next]))
@@ -3066,7 +3066,7 @@ impl Worker<'_> {
         let mut started = 0usize;
         let mut g = 0;
         let mut scanned = Instant::now();
-        let mut mine = [0f64; 24];
+        let mut mine = [0f64; 28];
         while !stop.load(Relaxed) {
             while started < self.cfg.games
                 && (ramp == 0.0
@@ -3078,7 +3078,7 @@ impl Worker<'_> {
             if std::env::var_os("LATGEN_MEM").is_some() && scanned.elapsed().as_secs_f64() > 10.0 {
                 // Memory accounting: this worker's live searches, by category.
                 scanned = Instant::now();
-                let mut m = [0f64; 24];
+                let mut m = [0f64; 28];
                 for grp in &groups {
                     for t in &grp.tasks {
                         match t {
@@ -3247,7 +3247,7 @@ impl Worker<'_> {
                         continue;
                     }
                     if let Some(rt) = router {
-                        if rt.routes(&l.nodes[n as usize].state) {
+                        if rt.routes(&l.nodes[n as usize].state()) {
                             let (sl, st) = l.request(n);
                             cpu_outs.push((ti, t1, n, rt.expand(st, &sl)));
                             continue;
@@ -3267,7 +3267,7 @@ impl Worker<'_> {
             let l = lat_of(&tasks[ti], t1);
             ex_reqs.push(ExpandReq {
                 root: &l.start,
-                node: &l.nodes[n as usize].state,
+                node: &l.nodes[n as usize].state(),
                 slots: &slots[j],
                 trunk: l.trunk.clone(),
             });
@@ -3297,7 +3297,7 @@ impl Worker<'_> {
                 if let Some((l, n)) = l {
                     decls.push(crate::lview::decl_state(
                         &l.start,
-                        &l.nodes[n as usize].state.done,
+                        &l.nodes[n as usize].state().done,
                     ));
                     en_idx.push(k);
                 }
@@ -3325,13 +3325,13 @@ impl Worker<'_> {
                     if n == NONE {
                         &s.nodes[t1 as usize].state
                     } else {
-                        &s.lattice(t1).nodes[n as usize].state
+                        &s.lattice(t1).nodes[n as usize].state()
                     }
                 }
                 (
                     Req::LatValue { n },
                     Task::Walk { lat, .. } | Task::Rooted { lat, .. } | Task::Anchor { lat, .. },
-                ) => &lat.nodes[n as usize].state,
+                ) => &lat.nodes[n as usize].state(),
                 _ => unreachable!("request and task disagree"),
             };
             states.push(s);
@@ -3391,7 +3391,7 @@ impl Worker<'_> {
                     })
                     .collect();
                 let rec = T2Record {
-                    node: l.nodes[n as usize].state.clone(),
+                    node: l.nodes[n as usize].state().clone(),
                     kids,
                     n: 1.0,
                     q: o.value,
