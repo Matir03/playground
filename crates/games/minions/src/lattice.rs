@@ -427,6 +427,8 @@ pub struct LNode {
     st_hash: u64,
     /// `prepare` changed the witness the node was made with.
     wit_set: bool,
+    /// Never evicted: its creating parent's record of its witness changed after it was made (`follow_kid`).
+    pinned: bool,
     /// Cached from the state (fixed for a node's life): read without rebuilding it.
     pub stage: Stage,
     pub flipped: bool,
@@ -559,6 +561,7 @@ impl LNode {
             st: Some(Box::new(state)),
             st_hash: 0,
             wit_set: false,
+            pinned: false,
             kind,
             prepared: false,
             valid: false,
@@ -1872,7 +1875,7 @@ impl Lattice {
     /// (`wit_set`), which is kept aside. True: dropped.
     fn evict_state(&mut self, n: u32) -> bool {
         let nd = &self.nodes[n as usize];
-        if n == 0 || nd.parents.is_empty() || nd.busy {
+        if n == 0 || nd.parents.is_empty() || nd.busy || nd.pinned {
             return false;
         }
         let Some(st) = &nd.st else {
@@ -3799,6 +3802,13 @@ impl Lattice {
                     // refuted inexactly): any live kid.
                     return self.select(n, c_puct);
                 };
+                // (2026-11-09) an existing child keeps the state it was made with: rebuild it now if evicted (the
+                // rebuild reads this record) and pin it, since its rebuild would no longer match
+                let c = self.nodes[n as usize].kids[k].node;
+                if c != NONE {
+                    self.ensure_state(c);
+                    self.nodes[c as usize].pinned = true;
+                }
                 self.nodes[n as usize].set_kid_witness(&mut self.arena, k, &w);
                 Some(k)
             }

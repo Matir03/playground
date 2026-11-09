@@ -1,12 +1,12 @@
 #!/bin/bash
-# thr168 (2026-11-09): does the eviction build cost self-play throughput? Production config (start_cycle's env: no sink trunks, value
+# thr168 (2026-11-09; rerun with evict4 after the follow-mode rebuild mismatch): does the eviction build cost self-play throughput? Production config (start_cycle's env: no sink trunks, value
 # batching; 800 visits, 24 games x 16 in flight), current cycle binary (A, 38b7977, no boxed states) vs the eviction build with
 # LATTICE_EVICT=1 (B), order ABBA BAAB, 300 s each; new-turn descents per run.
 cd /home/matir/playground
-while pgrep -x clk167.sh > /dev/null; do sleep 20; done
+while pgrep -x soak169.sh > /dev/null; do sleep 20; done
 source scripts/ort-env.sh > /dev/null 2>&1
 D=data/models/minions/lattice537; O=$D/nnue8; G=$D/nets/gen1365; R=$O/results.txt
-A=$D/bin/minions-engine.cycle; B=$O/minions-engine.evict3
+A=$D/bin/minions-engine.cycle; B=$O/minions-engine.evict4
 i=0
 for arm in A B B A B A A B; do
   i=$((i+1)); SP=$O/tmp_t168; rm -rf $SP; log=$O/thr168_$i.log
