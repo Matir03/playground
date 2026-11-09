@@ -1106,7 +1106,7 @@ impl Tier1 {
 
     /// Bytes this search holds (see [`crate::lattice::MEM_NAMES`]); tier-1
     /// node structs count as "nodes".
-    pub fn mem(&self, out: &mut [f64; 22]) {
+    pub fn mem(&self, out: &mut [f64; 24]) {
         out[0] += (self.nodes.capacity() * std::mem::size_of::<T1Node>()) as f64;
         for n in &self.nodes {
             out[0] += (n.children.capacity() * 4 + n.log.capacity() * 8) as f64;

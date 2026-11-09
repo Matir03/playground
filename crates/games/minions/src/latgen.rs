@@ -3066,7 +3066,7 @@ impl Worker<'_> {
         let mut started = 0usize;
         let mut g = 0;
         let mut scanned = Instant::now();
-        let mut mine = [0f64; 22];
+        let mut mine = [0f64; 24];
         while !stop.load(Relaxed) {
             while started < self.cfg.games
                 && (ramp == 0.0
@@ -3078,7 +3078,7 @@ impl Worker<'_> {
             if std::env::var_os("LATGEN_MEM").is_some() && scanned.elapsed().as_secs_f64() > 10.0 {
                 // Memory accounting: this worker's live searches, by category.
                 scanned = Instant::now();
-                let mut m = [0f64; 22];
+                let mut m = [0f64; 24];
                 for grp in &groups {
                     for t in &grp.tasks {
                         match t {
@@ -4070,7 +4070,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                         .zip(crate::lattice::MEM_NAMES)
                         .enumerate()
                         .map(|(i, (x, n))| {
-                            if i == 21 {
+                            if i == 21 || i == 23 {
                                 format!("{n} {:.2}M", x.load(Relaxed) as f64 / 1e6)
                             } else {
                                 format!("{n} {:.2}", x.load(Relaxed) as f64 / 1e9)

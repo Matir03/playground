@@ -1373,7 +1373,7 @@ impl Drop for Lattice {
 /// Memory accounting categories ([`Lattice::mem`]): node structs, state
 /// heap vectors, cached options, kids, witness exceptions, parent lists,
 /// index and lattice-level lists, trunk images (shared ones split).
-pub const MEM_NAMES: [&str; 22] = [
+pub const MEM_NAMES: [&str; 24] = [
     "nodes",
     "state-vecs",
     "opts",
@@ -1399,11 +1399,15 @@ pub const MEM_NAMES: [&str; 22] = [
     "returned-path bytes",
     "dead bytes",
     "node count",
+    // (2026-11-09) arena bytes handed out, abandoned growth copies included (abandoned = this - kids - wit-ex - parents;
+    // chunk tails = arena-held - this), and lattices (x1e-9 = count)
+    "arena-used",
+    "lattices",
 ];
 
 /// Live bytes per category, summed by the workers' periodic scans.
-pub static MEM: [std::sync::atomic::AtomicU64; 22] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 22];
+pub static MEM: [std::sync::atomic::AtomicU64; 24] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 24];
 
 fn trunk_bytes(t: &Option<Trunk>) -> f64 {
     t.as_ref().map_or(0.0, |a| {
@@ -1413,7 +1417,7 @@ fn trunk_bytes(t: &Option<Trunk>) -> f64 {
 
 impl Lattice {
     /// Bytes this lattice holds, by [`MEM_NAMES`] category, added to `out`.
-    pub fn mem(&self, out: &mut [f64; 22]) {
+    pub fn mem(&self, out: &mut [f64; 24]) {
         out[0] += (self.nodes.len() * std::mem::size_of::<LNode>()) as f64;
         out[8] +=
             ((self.nodes.capacity() - self.nodes.len()) * std::mem::size_of::<LNode>()) as f64;
@@ -1434,6 +1438,8 @@ impl Lattice {
         // (2026-11-04) arena chunks in full (kids / wit-ex / parents above are their used part), the commitment
         // index, maps, the struct itself
         out[12] += self.arena.reserved() as f64;
+        out[22] += self.arena.used() as f64;
+        out[23] += 1.0;
         for n in &self.nodes {
             let b = (std::mem::size_of::<LNode>() + n.kids.capacity() * std::mem::size_of::<Kid>())
                 as f64;
