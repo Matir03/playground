@@ -535,6 +535,10 @@ pub struct T1Stats {
     pub adv_calls: u64,
     pub passes: u64,
     pub lat_ns: u64,
+    /// (2026-11-09) Summed over evaluator batches: visits in flight at the submit, and the requests in the batch (each
+    /// visit makes at most one per batch; the rest are blocked on another visit's busy node, or on the root's value).
+    pub batch_vis: u64,
+    pub batch_reqs: u64,
     /// (2026-11-09) Of `lat_ns`: the root's lattice; and the lattice advance calls (all / root).
     pub lat_root_ns: u64,
     pub lat_calls: u64,
@@ -2351,6 +2355,8 @@ impl Tier1 {
                 }
                 bail!("{} visits wait on nothing", vis.len());
             }
+            self.stats.batch_vis += vis.len() as u64;
+            self.stats.batch_reqs += reqs.len() as u64;
             let tp = std::time::Instant::now();
             let slots: Vec<Vec<(u8, u8)>> = reqs
                 .iter()
