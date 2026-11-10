@@ -34,7 +34,7 @@
 
 use rand::{Rng, SeedableRng};
 
-pub const CELLS: usize = 49;
+pub const CELLS: usize = crate::map::NUM_CELLS;
 pub const N_UNIT_PLANES: usize = 12;
 pub const N_FEATURES: usize = N_UNIT_PLANES * CELLS; // 588
 pub const N_SCALARS: usize = 13;
@@ -672,6 +672,7 @@ mod tests {
     /// Skipped when the weights are absent: `data/` is not in the repo, so a
     /// clean checkout must not fail here.
     #[test]
+    #[cfg_attr(feature = "board10", ignore = "7x7 positions or fixtures")]
     fn trained_weights_match_torch() {
         let path = std::path::Path::new("../../../data/minions_nnue/student_512_long.bin");
         let path = if path.exists() {

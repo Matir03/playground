@@ -25,6 +25,7 @@ use ort::session::Session;
 use crate::latgen::t2_view;
 use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, Pending, Trunk, ValueOut};
 use crate::steps::{StepState, View, MAX_ACTIVE, N_SCALARS, SPARSE_DIM};
+use crate::map::N as MAPN;
 
 pub const SLOTS: usize = 37;
 /// The TensorRT profiles' limits: rows per call and children per row.
@@ -476,7 +477,7 @@ fn run_batch(
             }
             let outs = if gather {
                 s2.run(ort::inputs![
-                    "hs" => Tensor::from_array((vec![nh, c as i64, 7, 7], h)).map_err(e)?,
+                    "hs" => Tensor::from_array((vec![nh, c as i64, crate::map::N as i64, crate::map::N as i64], h)).map_err(e)?,
                     "hidx" => Tensor::from_array((vec![n], hidx)).map_err(e)?,
                     "nidx" => Tensor::from_array((vec![n, a], b.nidx)).map_err(e)?,
                     "nscal" => Tensor::from_array((vec![n, sc], b.nscal)).map_err(e)?,
@@ -484,7 +485,7 @@ fn run_batch(
                 ])
             } else {
                 s2.run(ort::inputs![
-                    "h" => Tensor::from_array((vec![n, c as i64, 7, 7], h)).map_err(e)?,
+                    "h" => Tensor::from_array((vec![n, c as i64, crate::map::N as i64, crate::map::N as i64], h)).map_err(e)?,
                     "nidx" => Tensor::from_array((vec![n, a], b.nidx)).map_err(e)?,
                     "nscal" => Tensor::from_array((vec![n, sc], b.nscal)).map_err(e)?,
                     "kid" => Tensor::from_array((vec![t as i64], kid)).map_err(e)?,
@@ -981,7 +982,7 @@ impl Graphs {
         let m2 = *b2.iter().max().unwrap_or(&16);
         let p1 = |b: usize| format!("ridx:{b}x{MAX_ACTIVE},rscal:{b}x{N_SCALARS}");
         let p2 = |b: usize, t: usize| {
-            format!("hs:{b}x{c}x7x7,hidx:{b},nidx:{b}x{MAX_ACTIVE},nscal:{b}x{N_SCALARS},kid:{t}")
+            format!("hs:{b}x{c}x{MAPN}x{MAPN},hidx:{b},nidx:{b}x{MAX_ACTIVE},nscal:{b}x{N_SCALARS},kid:{t}")
         };
         let cuda = Cuda::load()?;
         let one = one_stream();
@@ -1040,7 +1041,7 @@ impl Graphs {
             let mut ridx = Tensor::<i32>::new(&alloc, [b, MAX_ACTIVE]).map_err(e)?;
             let mut rscal = Tensor::<f32>::new(&alloc, [b, N_SCALARS]).map_err(e)?;
             let mut v1 = Tensor::<f32>::new(&alloc, [b]).map_err(e)?;
-            let mut h = Tensor::<f16>::new(&alloc, [b, c, 7, 7]).map_err(e)?;
+            let mut h = Tensor::<f16>::new(&alloc, [b, c, crate::map::N, crate::map::N]).map_err(e)?;
             let mut dev = HashMap::new();
             dev.insert("ridx", ridx.data_ptr_mut() as usize);
             dev.insert("rscal", rscal.data_ptr_mut() as usize);
@@ -1074,7 +1075,7 @@ impl Graphs {
             let sess = mk2()?;
             let t = b * kpr;
             let has_energy = sess.outputs().iter().any(|o| o.name() == "energy");
-            let mut hs = Tensor::<f16>::new(&alloc, [b, c, 7, 7]).map_err(e)?;
+            let mut hs = Tensor::<f16>::new(&alloc, [b, c, crate::map::N, crate::map::N]).map_err(e)?;
             let mut hidx = Tensor::<i32>::new(&alloc, [b]).map_err(e)?;
             let mut nidx = Tensor::<i32>::new(&alloc, [b, MAX_ACTIVE]).map_err(e)?;
             let mut nscal = Tensor::<f32>::new(&alloc, [b, N_SCALARS]).map_err(e)?;
@@ -1448,9 +1449,9 @@ impl OrtLatticeEval {
         // `u`: distinct trunk images (gather nets).
         let p2 = |b: usize, t: usize, u: usize| {
             let h = if gather {
-                format!("hs:{u}x{c}x7x7,hidx:{b}")
+                format!("hs:{u}x{c}x{MAPN}x{MAPN},hidx:{b}")
             } else {
-                format!("h:{b}x{c}x7x7")
+                format!("h:{b}x{c}x{MAPN}x{MAPN}")
             };
             let _ = slots;
             format!("{h},nidx:{b}x{MAX_ACTIVE},nscal:{b}x{N_SCALARS},kid:{t}")
@@ -1738,9 +1739,9 @@ mod tests {
         let p1 = |b: usize| format!("ridx:{b}x{MAX_ACTIVE},rscal:{b}x{N_SCALARS}");
         let p2 = |b: usize, t: usize, u: usize| {
             let h = if gather {
-                format!("hs:{u}x{c}x7x7,hidx:{b}")
+                format!("hs:{u}x{c}x{MAPN}x{MAPN},hidx:{b}")
             } else {
-                format!("h:{b}x{c}x7x7")
+                format!("h:{b}x{c}x{MAPN}x{MAPN}")
             };
             format!("{h},nidx:{b}x{MAX_ACTIVE},nscal:{b}x{N_SCALARS},kid:{t}")
         };
@@ -1861,9 +1862,9 @@ mod tests {
         let p1 = |b: usize| format!("ridx:{b}x{MAX_ACTIVE},rscal:{b}x{N_SCALARS}");
         let p2 = |b: usize, t: usize, u: usize| {
             let h = if gather {
-                format!("hs:{u}x{c}x7x7,hidx:{b}")
+                format!("hs:{u}x{c}x{MAPN}x{MAPN},hidx:{b}")
             } else {
-                format!("h:{b}x{c}x7x7")
+                format!("h:{b}x{c}x{MAPN}x{MAPN}")
             };
             format!("{h},nidx:{b}x{MAX_ACTIVE},nscal:{b}x{N_SCALARS},kid:{t}")
         };
@@ -1946,7 +1947,7 @@ mod tests {
         };
         let p1 = |b: usize| format!("ridx:{b}x{MAX_ACTIVE},rscal:{b}x{N_SCALARS}");
         let p2 = |b: usize, t: usize, u: usize| {
-            format!("hs:{u}x{c}x7x7,hidx:{b},nidx:{b}x{MAX_ACTIVE},nscal:{b}x{N_SCALARS},kid:{t}")
+            format!("hs:{u}x{c}x{MAPN}x{MAPN},hidx:{b},nidx:{b}x{MAX_ACTIVE},nscal:{b}x{N_SCALARS},kid:{t}")
         };
         let build = |name: &str, min: String, opt: String, max: String| {
             let p = dir.join(name);
@@ -2198,7 +2199,7 @@ mod tests {
                     .unwrap();
             meta["c_trunk"].as_u64().unwrap() as usize
         };
-        let h_d = Tensor::<f16>::new(&alloc, [b, c, 7, 7]).unwrap();
+        let h_d = Tensor::<f16>::new(&alloc, [b, c, crate::map::N, crate::map::N]).unwrap();
         // Raw device addresses of the bound buffers, for the cudaMemcpy path.
         let (ridx_p, rscal_p) = (
             ridx_d.data_ptr_mut() as usize,
@@ -2452,7 +2453,7 @@ mod tests {
             let mut ridx_d = Tensor::<i32>::new(&alloc, [b, MAX_ACTIVE]).unwrap();
             let mut rscal_d = Tensor::<f32>::new(&alloc, [b, N_SCALARS]).unwrap();
             let v1_d = Tensor::<f32>::new(&alloc, [b]).unwrap();
-            let h_d = Tensor::<f16>::new(&alloc, [b, c, 7, 7]).unwrap();
+            let h_d = Tensor::<f16>::new(&alloc, [b, c, crate::map::N, crate::map::N]).unwrap();
             let ptrs = (
                 ridx_d.data_ptr_mut() as usize,
                 rscal_d.data_ptr_mut() as usize,

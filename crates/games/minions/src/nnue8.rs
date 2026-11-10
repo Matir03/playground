@@ -439,6 +439,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(feature = "board10", ignore = "7x7 positions or fixtures")]
     fn step_delta_matches_scratch() {
         use crate::steps::{RawStep, StepState};
         let mut rng = 0x9e3779b97f4a7c15u64;

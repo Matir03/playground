@@ -98,7 +98,7 @@ E_DTYPE = np.dtype(
         ("scalars", "<f4", (N_SCALARS,)),
     ]
 )
-T2_REC_BYTES = 528
+T2_REC_BYTES = 16 + 4 * MAX_ACTIVE + 8 * N_SCALARS  # 528 at 7x7
 T2_KID_BYTES = 12
 
 T2_DTYPE = np.dtype(

@@ -106,7 +106,11 @@ pub struct StepState {
 pub const SPARSE_PLANES: usize = 25;
 pub const SPARSE_DIM: usize = SPARSE_PLANES * NUM_CELLS;
 pub const N_SCALARS: usize = 16;
+#[cfg(not(feature = "board10"))]
 pub const MAX_ACTIVE: usize = 96;
+/// board10 (2026-11-10): bigger armies on 100 cells.
+#[cfg(feature = "board10")]
+pub const MAX_ACTIVE: usize = 192;
 
 /// Plane indices.
 pub const P_UNITS: usize = 0; // 12 planes: mover units 0..6, opponent 6..12
@@ -2517,13 +2521,13 @@ fn dump_query(
 }
 
 /// Bytes per [`encode_query`] record.
-pub const QUERY_BYTES: usize = 49 * 2
+pub const QUERY_BYTES: usize = NUM_CELLS * 2
     + 4
     + 2 * crate::units::BUYABLE.len()
     + 4
     + 2 * crate::game::ADJ_WINDOW
     + 5
-    + 49 * 3
+    + NUM_CELLS * 3
     + 32
     + 1
     + 4
@@ -3058,8 +3062,8 @@ pub fn decode_query(r: &[u8]) -> Query {
         s
     };
     let mut base = MinionsState::with_bid(0);
-    base.cells.copy_from_slice(take(49));
-    base.pstate.copy_from_slice(take(49));
+    base.cells.copy_from_slice(take(NUM_CELLS));
+    base.pstate.copy_from_slice(take(NUM_CELLS));
     for m in base.money.iter_mut() {
         *m = u16::from_le_bytes(take(2).try_into().unwrap());
     }
@@ -3076,9 +3080,9 @@ pub fn decode_query(r: &[u8]) -> Query {
     base.ply = u32::from_le_bytes(take(4).try_into().unwrap());
     base.winner = take(1)[0];
     let mut spec = TurnSpec::empty();
-    spec.moves.copy_from_slice(take(49));
-    spec.targets.copy_from_slice(take(49));
-    spec.spawns.copy_from_slice(take(49));
+    spec.moves.copy_from_slice(take(NUM_CELLS));
+    spec.targets.copy_from_slice(take(NUM_CELLS));
+    spec.spawns.copy_from_slice(take(NUM_CELLS));
     let decided = Bb::from_le_bytes(take(16).try_into().unwrap());
     let fated = Bb::from_le_bytes(take(16).try_into().unwrap());
     let outcome = take(1)[0];

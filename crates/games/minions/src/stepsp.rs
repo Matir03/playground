@@ -28,7 +28,7 @@ use rand::SeedableRng;
 use crate::bfs::{Evaluator, Params, SearchStats, Tree};
 use crate::steps::{Stage, StepState, View, MAX_ACTIVE, N_SCALARS};
 
-pub const REC_BYTES: usize = 272;
+pub const REC_BYTES: usize = 16 + 2 * crate::steps::MAX_ACTIVE + 4 * crate::steps::N_SCALARS; // 272 at 7x7
 static DEAD_SHOWN: AtomicU64 = AtomicU64::new(0);
 pub const VERSION: u32 = 1;
 

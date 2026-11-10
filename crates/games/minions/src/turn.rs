@@ -1413,6 +1413,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg_attr(feature = "board10", ignore = "7x7 positions or fixtures")]
     fn a_declared_move_is_executed() {
         let s = Minions::initial_state();
         let mut spec = TurnSpec::empty();

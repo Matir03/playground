@@ -61,7 +61,7 @@ pub const HANDICAP_MEAN: f64 = 3.5;
 /// artefact (the steps-format export), the nets price money at ~0.09 value
 /// per dollar, so a std of 3 mostly made lopsided games. Back to 1.
 pub const HANDICAP_STD: f64 = 1.0;
-pub const T2_REC_BYTES: usize = 528;
+pub const T2_REC_BYTES: usize = 16 + 4 * crate::steps::MAX_ACTIVE + 8 * crate::steps::N_SCALARS; // 528 at 7x7
 pub const T2_KID_BYTES: usize = 12;
 
 /// Widenings in flight per game now: `LATTICE_FLIP_WHAT=inflight` uses `LATTICE_INFLIGHT2` in arm 1 (in-process A/B).

@@ -24,7 +24,7 @@ use crate::steps::{StepState, N_SCALARS};
 use anyhow::{bail, Result};
 use std::sync::Arc;
 
-const CELLS: usize = 49;
+const CELLS: usize = crate::map::NUM_CELLS;
 const UNIT_CODES: usize = 13;
 const TRUNK_C: usize = 96;
 

@@ -146,9 +146,18 @@ fn prof(i: usize, t0: std::time::Instant) {
 }
 
 /// Variables per turn the key can hold.
+/// Variables per turn (enemies, friendly units, spawn cells): 64 on 7x7; 128 for board10 (2026-11-10: random 10x10
+/// games reached 68), with a u128 mask.
+#[cfg(not(feature = "board10"))]
 pub const MAX_VARS: usize = 64;
+#[cfg(feature = "board10")]
+pub const MAX_VARS: usize = 128;
+#[cfg(not(feature = "board10"))]
+pub type KMask = u64;
+#[cfg(feature = "board10")]
+pub type KMask = u128;
 const PER_WORD: usize = 10;
-const WORDS: usize = 7;
+const WORDS: usize = MAX_VARS.div_ceil(PER_WORD);
 pub const NONE: u32 = u32::MAX;
 
 /// A node's commitments: one bit per decided variable and its choice in a
@@ -157,14 +166,14 @@ pub const NONE: u32 = u32::MAX;
 /// by cell; only ever compared between nodes whose fates and moves agree).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Key {
-    pub mask: u64,
+    pub mask: KMask,
     pub packed: [u64; WORDS],
 }
 
 impl Key {
     /// A 64-bit mix of the key (wyhash-style multiply-folds).
     pub(crate) fn hash64(&self) -> u64 {
-        let mut h = self.mask ^ 0x9e37_79b9_7f4a_7c15;
+        let mut h = (self.mask as u64 ^ (self.mask >> 32 >> 32) as u64) ^ 0x9e37_79b9_7f4a_7c15;
         for &w in &self.packed {
             let m = u128::from(h ^ w) * 0xa076_1d64_78bd_642f;
             h = (m as u64) ^ ((m >> 64) as u64);
@@ -857,7 +866,7 @@ pub struct Lattice {
     /// hashes, to keep them distinct.
     /// Packed: each key's mask, then its first `pool_words` words (the
     /// fate and move variables'; the rest are zero).
-    pool: Vec<u64>,
+    pool: Vec<KMask>,
     pool_words: usize,
     pool_seen: std::collections::HashSet<u64>,
     /// Known infeasible commitment sets: every node including one is dead.
@@ -1807,7 +1816,9 @@ impl Lattice {
             mask: r[0],
             ..Key::default()
         };
-        k.packed[..self.pool_words].copy_from_slice(&r[1..]);
+        for (d, &w) in k.packed[..self.pool_words].iter_mut().zip(&r[1..]) {
+            *d = w as u64;
+        }
         k
     }
 
@@ -1828,7 +1839,7 @@ impl Lattice {
                 if m == 0 {
                     break;
                 }
-                if (pw ^ x.packed[w]) & FIELD[(m & 1023) as usize] != 0 {
+                if (pw as u64 ^ x.packed[w]) & FIELD[(m & 1023) as usize] != 0 {
                     ok = false;
                     break;
                 }
@@ -1851,7 +1862,7 @@ impl Lattice {
         if self.pool_seen.insert(h.finish()) {
             debug_assert!(k.packed[self.pool_words..].iter().all(|&w| w == 0));
             self.pool.push(k.mask);
-            self.pool.extend_from_slice(&k.packed[..self.pool_words]);
+            self.pool.extend(k.packed[..self.pool_words].iter().map(|&w| w as KMask));
         }
     }
 
@@ -2999,7 +3010,7 @@ impl Lattice {
     fn apply_log(&self, p: u32, c: &mut StatsCache, slot_m: &mut [u16]) {
         let pn = &self.nodes[p as usize];
         let pk = pn.key;
-        let mut allowed = 0u64;
+        let mut allowed: KMask = 0;
         for (i, k) in pn.kids.iter().enumerate() {
             if !k.dead {
                 allowed |= 1 << k.var;
@@ -3131,7 +3142,7 @@ impl Lattice {
     fn stats_with(&self, p: u32, slot_m: &mut [u16], use_index: bool) -> Stats {
         let pn = &self.nodes[p as usize];
         let pk = pn.key;
-        let mut allowed = 0u64;
+        let mut allowed: KMask = 0;
         for (i, k) in pn.kids.iter().enumerate() {
             if !k.dead {
                 allowed |= 1 << k.var;
@@ -3154,7 +3165,7 @@ impl Lattice {
             },
         };
         let slot = &*slot_m;
-        let credit = |st: &mut Stats, x: &Key, mut extra: u64, cn: f64, cw: f64| {
+        let credit = |st: &mut Stats, x: &Key, mut extra: KMask, cn: f64, cw: f64| {
             st.n += cn;
             st.w += cw;
             while extra != 0 {

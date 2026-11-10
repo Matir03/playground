@@ -66,6 +66,8 @@ default = ["mimalloc"]
 cuda = ["candle-core/cuda", "candle-nn/cuda"]
 # mimalloc as the global allocator, for the self-play malloc churn.
 mimalloc = ["dep:mimalloc"]
+# The full game's 10x10 board (map.rs); a separate build with its own nets.
+board10 = []
 
 [dev-dependencies]
 libloading = "0.8"

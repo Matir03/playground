@@ -233,9 +233,10 @@ fn cell_unit(c: u8) -> Unit {
 /// (the exact search's move generation calls this per node), a scalar loop
 /// elsewhere.
 #[inline]
-fn byte_mask(cells: &[u8; NUM_CELLS], lo: u8, hi: u8) -> u64 {
-    const _: () = assert!(NUM_CELLS <= 64);
-    let mut m = 0u64;
+fn byte_mask(cells: &[u8; NUM_CELLS], lo: u8, hi: u8) -> u128 {
+    // u128 since 2026-11-10 (board10: 100 cells)
+    const _: () = assert!(NUM_CELLS <= 128);
+    let mut m = 0u128;
     #[cfg(target_arch = "x86_64")]
     let full = {
         use std::arch::x86_64::*;
@@ -252,7 +253,7 @@ fn byte_mask(cells: &[u8; NUM_CELLS], lo: u8, hi: u8) -> u64 {
                 );
                 // Unsigned v <= span: min(v, span) == v.
                 let inside = _mm_cmpeq_epi8(_mm_min_epu8(v, span), v);
-                m |= u64::from(_mm_movemask_epi8(inside) as u16) << k;
+                m |= u128::from(_mm_movemask_epi8(inside) as u16) << k;
                 k += 16;
             }
         }
@@ -261,7 +262,7 @@ fn byte_mask(cells: &[u8; NUM_CELLS], lo: u8, hi: u8) -> u64 {
     #[cfg(not(target_arch = "x86_64"))]
     let full = 0;
     for (i, &c) in cells.iter().enumerate().skip(full) {
-        m |= u64::from(c.wrapping_sub(lo) <= hi - lo) << i;
+        m |= u128::from(c.wrapping_sub(lo) <= hi - lo) << i;
     }
     m
 }
@@ -1402,6 +1403,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(feature = "board10", ignore = "7x7 positions or fixtures")]
     fn enemies_block_a_path_but_friends_do_not() {
         let mut s = Minions::initial_state();
         // From d0 the only two-step route to d2 runs through d1, so whatever

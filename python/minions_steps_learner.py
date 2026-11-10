@@ -29,8 +29,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-N = 7
-CELLS = 49
+# Board side: 7, or 10 for the board10 build (2026-11-10; MINIONS_N=10 in its scripts).
+N = int(os.environ.get("MINIONS_N", "7"))
+CELLS = N * N
 # 12 unit planes, graveyards, 4 decision markers, then (from 2026-09-27) the
 # fated enemies: killed, unsummoned, and a one-hot of the unit removed (6).
 # Mirrors steps.rs (SPARSE_PLANES, P_*). Records written before the fated
@@ -39,8 +40,8 @@ SPARSE_PLANES = 25
 SPARSE_DIM = SPARSE_PLANES * CELLS  # 1225
 N_SCALARS = 16
 DENSE_DIM = SPARSE_DIM + N_SCALARS  # 1241
-MAX_ACTIVE = 96
-REC_BYTES = 272
+MAX_ACTIVE = 96 if N == 7 else 192  # steps.rs (board10: 192)
+REC_BYTES = 16 + 2 * MAX_ACTIVE + 4 * N_SCALARS  # 272 at 7x7 (stepsp.rs)
 
 REC_DTYPE = np.dtype(
     [

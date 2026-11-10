@@ -18,24 +18,57 @@
 //! of a cell, so the per-cell move head is unchanged) while cutting the cells
 //! from 100 to 49.
 
+//! **`board10` feature (2026-11-10):** the full game's 10×10 board instead --
+//! the crate's original layout (commit 780623c): ten graveyards, eight to win,
+//! necromancers on `c2` / `h7`; everything else (units, rules, turn cap) is
+//! unchanged. It is a separate build (its own target dir and nets).
+
+#[cfg(not(feature = "board10"))]
 pub const N: usize = 7;
+#[cfg(feature = "board10")]
+pub const N: usize = 10;
 pub const NUM_CELLS: usize = N * N;
 
 /// Graveyards a side must occupy at the end of its opponent's turn to take the
 /// board that way. Four of six, keeping the full game's "clear majority, not
 /// all" shape.
+#[cfg(not(feature = "board10"))]
 pub const GRAVEYARDS_TO_WIN: u32 = 4;
+/// 10×10: eight of ten, the full game's threshold.
+#[cfg(feature = "board10")]
+pub const GRAVEYARDS_TO_WIN: u32 = 8;
 
 /// The six graveyards, as `(x, y)`: three rotation-symmetric pairs, none
 /// adjacent to another (minimum pairwise hex distance 2) and none on a starting
 /// cell. Two flank the centre diagonal, two sit on the short flanks, and one
 /// pair holds the board's opposite edges.
+#[cfg(not(feature = "board10"))]
 pub const GRAVEYARD_XY: [(u8, u8); 6] = [(1, 4), (5, 2), (4, 1), (2, 5), (0, 3), (6, 3)];
+/// 10×10: five rotation-symmetric pairs -- two near each side's home, one pair
+/// either side of the centre, and two contested pairs on the long diagonal's
+/// flanks.
+#[cfg(feature = "board10")]
+pub const GRAVEYARD_XY: [(u8, u8); 10] = [
+    (4, 4),
+    (5, 5),
+    (2, 6),
+    (7, 3),
+    (6, 2),
+    (3, 7),
+    (0, 4),
+    (9, 5),
+    (4, 0),
+    (5, 9),
+];
 
 /// Necromancer start cells: `b1` for the first player, `f5` for the second —
 /// each a full hex in from its corner, so all six neighbours exist for the
 /// opening zombies.
+#[cfg(not(feature = "board10"))]
 pub const NECRO_START: [u8; 2] = [idx(1, 1), idx(5, 5)];
+/// 10×10: `c2` / `h7`.
+#[cfg(feature = "board10")]
+pub const NECRO_START: [u8; 2] = [idx(2, 2), idx(7, 7)];
 
 #[inline]
 pub const fn idx(x: u8, y: u8) -> u8 {
@@ -199,6 +232,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(feature = "board10", ignore = "7x7 positions or fixtures")]
     fn cell_names_round_trip() {
         assert_eq!(cell_name(NECRO_START[0]), "b1");
         assert_eq!(cell_name(NECRO_START[1]), "f5");
