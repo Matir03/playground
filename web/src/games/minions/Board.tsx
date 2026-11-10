@@ -439,6 +439,12 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
    *  after the move it was meant to stop. */
   const [paused, setPaused] = useState(false);
   const engineAbort = useRef<AbortController | null>(null);
+  /** The game, record position and seats as of the latest render: an engine move is applied only if they are still
+   *  what its search started from (2026-11-10: a move searched on a game that was replaced, re-seated or moved on
+   *  landed in the new game's record but on the old server game, so record and server diverged and the next replay --
+   *  any undo -- hit "move is not legal"). */
+  const liveRef = useRef({ handleId: "", node: -1, seats: "" });
+  liveRef.current = { handleId: handle?.handleId ?? "", node: hist ? hist.current : -1, seats: `${firstSeat}/${secondSeat}` };
   const [syncing, setSyncing] = useState(false);
 
   // ── Timed match ───────────────────────────────────────────────────────────
@@ -485,6 +491,8 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
   );
 
   const newGame = useCallback(async () => {
+    engineAbort.current?.abort();
+    engineTurnRef.current = null;
     setError(null);
     setBusy(true);
     setEvalTurn(null);
@@ -662,6 +670,11 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     const tag = `${handle.handleId}:${state.ply}`;
     if (engineTurnRef.current === tag) return;
     engineTurnRef.current = tag;
+    const start = { handleId: handle.handleId, node: hist ? hist.current : -1, seats: `${firstSeat}/${secondSeat}` };
+    const moved = () => {
+      const l = liveRef.current;
+      return l.handleId !== start.handleId || l.node !== start.node || l.seats !== start.seats;
+    };
 
     const fromPly = state.ply;
     (async () => {
@@ -721,6 +734,11 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
             if (!chosen) throw streamErr;
           }
           if (ac.signal.aborted) break;
+          if (moved()) {
+            // the game moved on under the search: drop its move, and let the seat search again if it is to move
+            if (engineTurnRef.current === tag) engineTurnRef.current = null;
+            break;
+          }
           if (!chosen) throw new Error("engine returned no move");
           const next = await client.applyMove(
             create(ApplyMoveRequestSchema, { handle, move: chosen }),
@@ -735,7 +753,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
           });
           break;
         } catch (e) {
-          if (ac.signal.aborted) break;
+          if (ac.signal.aborted || moved()) break;
           const cur = await client.getState(handle, { signal: AbortSignal.timeout(8000) }).catch(() => null);
           if (cur && cur.ply > fromPly) {
             setState(cur);
@@ -1260,8 +1278,8 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
   return (
     <section>
       <div style={{ display: "flex", gap: "1.5rem", marginBottom: "0.75rem", flexWrap: "wrap", alignItems: "flex-end" }}>
-        <SeatPicker label={SIDE_NAME[0]} seat={firstSeat} onChange={setFirstSeat} />
-        <SeatPicker label={SIDE_NAME[1]} seat={secondSeat} onChange={setSecondSeat} />
+        <SeatPicker label={SIDE_NAME[0]} seat={firstSeat} onChange={(v) => { engineAbort.current?.abort(); engineTurnRef.current = null; setFirstSeat(v); }} />
+        <SeatPicker label={SIDE_NAME[1]} seat={secondSeat} onChange={(v) => { engineAbort.current?.abort(); engineTurnRef.current = null; setSecondSeat(v); }} />
         <button onClick={() => {
             if (tcOn) resetClock();
             void newGame();
