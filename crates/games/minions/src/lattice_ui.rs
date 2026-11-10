@@ -664,7 +664,10 @@ fn t1_node(s: &Search, tn: u32, k: u32) -> anyhow::Result<Value> {
                 "t": c,
                 "label": turn_label(&nd.state, &ch.state),
                 "n": n,
-                "q": (n > 0).then(|| 1.0 - w / f64::from(n)),
+                // (2026-11-10, user) the value the search backs up and selects by (the power mean under bp=p, else
+                // the mean); a snapshot before the search's end (k) has only the mean
+                "q": (n > 0).then(|| if n == ch.n { 1.0 - ch.q() } else { 1.0 - w / f64::from(n) }),
+                "mean": (n > 0).then(|| 1.0 - w / f64::from(n)),
                 "prior": pri.get(i),
                 "found": ch.found,
                 "found_visit": ch.found_visit,
@@ -682,7 +685,8 @@ fn t1_node(s: &Search, tn: u32, k: u32) -> anyhow::Result<Value> {
     Ok(json!({
         "t": tn,
         "n": n,
-        "q": if n > 0 { w / f64::from(n) } else { nd.q() },
+        "q": if n > 0 && n < nd.n { w / f64::from(n) } else { nd.q() },
+        "mean": (n > 0).then(|| w / f64::from(n)),
         "side": nd.state.real_base().side,
         "turn": nd.state.real_base().turn,
         "board": board_hex(&nd.state.real_base()),

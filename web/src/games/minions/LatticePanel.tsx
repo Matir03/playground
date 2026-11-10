@@ -51,7 +51,9 @@ interface T1Child {
   t: number;
   label: string;
   n: number;
+  /** The value the search backs up and selects by (power mean under bp=p); `mean`: the plain mean of its returns. */
   q: number | null;
+  mean?: number | null;
   prior: number | null;
   /** The found-th turn found under its parent, during the parent's
    *  found_visit-th visit. */
@@ -785,7 +787,7 @@ function LatticePanelInner({ state, auto = false }: { state: GameState | null; a
                   <tr>
                     <th style={th}>turn</th>
                     <th style={th} title="visit share (blue) over prior (gold)">visits</th>
-                    <th style={th} title="search value: the mean of every value backed up through this turn, 0 = loss .. 1 = win for the side choosing it">Q</th>
+                    <th style={th} title="search value as the search backs it up and selects by (the power mean of the replies' values under bp=p, so it follows the opponent's best replies; hover a cell for the plain mean), 0 = loss .. 1 = win for the side choosing it">Q</th>
                     <th style={th} title="the net's own value of the position after this turn (no search), 0 = loss .. 1 = win for the side choosing it">net</th>
                     <th style={th} title={FOUND_TITLE}>found</th>
                     <th style={th} title={LATEST_TITLE}>latest</th>
@@ -810,7 +812,9 @@ function LatticePanelInner({ state, auto = false }: { state: GameState | null; a
                         <td style={td}>
                           <Bar share={t1Sc.v(c.n)} ghost={t1Sc.p(c.prior)} /> <span style={{ fontSize: 12 }}>{c.n}</span>
                         </td>
-                        <td style={td}><Val v={c.q} /></td>
+                        <td style={td} title={c.mean != null ? `plain mean of its returns: ${c.mean.toFixed(3)}` : undefined}>
+                          <Val v={c.q} />
+                        </td>
                         <td style={td}><Val v={c.sv} /></td>
                         <td style={td}><Found c={c} /></td>
                         <td style={td}><Latest c={c} /></td>
