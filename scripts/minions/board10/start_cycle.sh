@@ -10,7 +10,7 @@ if ps -eo args | grep -q "^bash $D/cycle.sh"; then
 fi
 source scripts/ort-env.sh > /dev/null
 export MINIONS_N=10 PW_C=16 PW_ALPHA=0.5
-export LEARN_FLAGS="--lview --t1-node --energy-weight 0.2 --energy-min-group-visits 800 --cdf --cdf2 --value-loss mse"
+export LEARN_FLAGS="--lview --t1-node --energy-weight 0.2 --energy-min-group-visits 800 --cdf --cdf2 --value-loss mse --energy-chunk-kids 1024 --energy-recal-batch 32"
 export T2_RECORDS="--target-t1 ${TARGET_T1:-3000} --rooted-frac 1.0 --rooted-per-t1 2 --rooted-secs 0 --rooted-n 512 --rooted-budget 16000"
 export OPEN_FLAGS="--start-turn-max 30 --even-open-tau 0.02 --even-open-tol 0.1 --random-handicap --cuda-graph"
 export T1_ARCH=pos:96x8 T2_ARCH=96x6
