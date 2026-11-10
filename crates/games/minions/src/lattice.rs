@@ -722,6 +722,8 @@ pub struct Cursor {
     /// resumed when the descent goes on; `halt` what the halt returned (1 Prepare, 2 Wait).
     plan_rest: Vec<(u8, u8, f32)>,
     halt: u8,
+    /// With `halt` 3: the kid of `at` whose node is being made on the pool ([`Need::Child`]).
+    halt_kid: u16,
 }
 
 impl Cursor {
@@ -739,6 +741,7 @@ impl Cursor {
             chained: false,
             plan_rest: Vec::new(),
             halt: 0,
+            halt_kid: 0,
         }
     }
 }
@@ -758,6 +761,9 @@ pub enum Need {
     /// (2026-11-09, [`Lattice::async_prep`]) Prepare this node: [`Lattice::prep_job`], [`prep_compute`] anywhere,
     /// [`Lattice::prep_done`]; the descent then goes on.
     Prepare(u32),
+    /// (2026-11-10, [`Lattice::async_prep`]) Make node `p`'s kid `k`'s node: [`Lattice::child_job`],
+    /// [`child_compute`] anywhere, [`Lattice::child_done`]; the descent then goes on.
+    Child(u32, u16),
 }
 
 /// Children statistics at a node, from [`Lattice::stats`].
@@ -874,6 +880,11 @@ pub struct Lattice {
     /// (2026-11-09) Descents hand unprepared nodes back as [`Need::Prepare`] (tier-1 streaming with a worker pool)
     /// instead of preparing them inline.
     pub async_prep: bool,
+    /// (2026-11-10) With `async_prep`: kids' nodes are made on the pool too ([`Need::Child`]).
+    pub async_child: bool,
+    /// Kids whose node is being made on the pool (parent, kid), and per parent how many.
+    child_out: std::collections::HashSet<(u32, u16)>,
+    child_par: HashMap<u32, u16>,
     /// The turn start's tier-1 trunk image, once known.
     pub trunk: Option<Trunk>,
     /// Quick descents (the user's design, 2026-10-15): PUCT counts only
@@ -1665,6 +1676,9 @@ impl Lattice {
             stats: LatticeStats::default(),
             random_order: false,
             async_prep: false,
+            async_child: true,
+            child_out: std::collections::HashSet::new(),
+            child_par: HashMap::new(),
             sink_from_kid: false,
             trunk: None,
             quick: false,
@@ -2310,6 +2324,93 @@ impl Lattice {
         let alive = self.prep_finish(n, &ctx, out)?;
         prof(0, t0);
         self.prep_release(n, alive)
+    }
+
+    /// (2026-11-10) A halted kid's node ([`Need::Child`]): what [`child_compute`] needs, or None when it exists
+    /// already (made another way meanwhile; the job is then released).
+    pub fn child_job(&mut self, p: u32, k: u16) -> Result<Option<ChildJob>> {
+        if self.nodes[p as usize].kids[k as usize].node != NONE {
+            self.child_release(p, k);
+            return Ok(None);
+        }
+        self.ensure_state(p);
+        let pn = &self.nodes[p as usize];
+        Ok(Some(ChildJob {
+            pst: pn.state().clone(),
+            pkey: pn.key,
+            kid: pn.kids[k as usize],
+            wit: pn.kid_witness(k as usize),
+            start_flipped: self.start.flipped,
+            var_of: self.var_of,
+            n_fm: self.n_fm,
+        }))
+    }
+
+    /// The pool's [`child_compute`] for kid `k` of `p` back in: the node joins the lattice (or the existing one with
+    /// that key is linked), as [`Self::make_child`] does.
+    pub fn child_done(&mut self, p: u32, k: u16, out: ChildOut) -> Result<()> {
+        self.child_release(p, k);
+        if self.nodes[p as usize].kids[k as usize].node != NONE
+            || self.nodes[p as usize].kind == Kind::Dead
+        {
+            return Ok(());
+        }
+        let t0 = std::time::Instant::now();
+        let ChildNode {
+            key,
+            st,
+            kind,
+            value,
+            terminal,
+        } = out?;
+        let id = match self.index.get(&self.nodes, &key) {
+            Some(id) => id,
+            None => {
+                let mut node = LNode::new(key, st, kind);
+                if kind == Kind::Sink {
+                    node.value = value;
+                    node.terminal = terminal;
+                    self.stats.sinks += 1;
+                }
+                let id = self.nodes.len() as u32;
+                self.push_node(node);
+                LIVE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.index.insert(&self.nodes, key, id);
+                id
+            }
+        };
+        self.nodes[id as usize]
+            .parents
+            .push(&mut self.arena, (p, k));
+        self.nodes[p as usize].kids[k as usize].node = id;
+        if self.nodes[id as usize].kind == Kind::Dead {
+            let mut stack = Vec::new();
+            self.drop_kid(p, k as usize, &mut stack);
+            KSITE.with(|c| c.set(1));
+            self.kill_all(stack)?;
+        }
+        prof(2, t0);
+        Ok(())
+    }
+
+    fn child_release(&mut self, p: u32, k: u16) {
+        if self.child_out.remove(&(p, k)) {
+            if let Some(c) = self.child_par.get_mut(&p) {
+                *c -= 1;
+                if *c == 0 {
+                    self.child_par.remove(&p);
+                }
+            }
+        }
+    }
+
+    /// Whether a descent halted at `n` still waits: its request or prepare is out, or a kid's node is being made.
+    pub fn child_pending(&self, p: u32, k: u16) -> bool {
+        self.child_out.contains(&(p, k))
+    }
+
+    pub fn waiting_at(&self, n: u32) -> bool {
+        self.nodes[n as usize].busy || self.child_par.contains_key(&n)
     }
 
     fn prep_release(&mut self, n: u32, alive: bool) -> Result<()> {
@@ -3487,6 +3588,18 @@ impl Lattice {
             if !xn.expanded {
                 self.nodes[x as usize].kids[k].logp = logp;
             }
+            if self.async_prep && self.async_child && self.nodes[x as usize].kids[k].node == NONE {
+                // halt here: the kid's node is made on the pool (or is being made already)
+                let out = self.child_out.contains(&(x, k as u16));
+                cur.halt = if out { 2 } else { 3 };
+                if !out {
+                    self.child_out.insert((x, k as u16));
+                    *self.child_par.entry(x).or_insert(0) += 1;
+                }
+                cur.halt_kid = k as u16;
+                cur.plan_rest = plan[i..].to_vec();
+                break;
+            }
             let c = self.child(x, k)?;
             cur.lp += f64::from(self.nodes[x as usize].kids[k].logp);
             cur.path.push((x, k as u16));
@@ -4078,6 +4191,12 @@ impl Lattice {
                     if let Some((ctx, st)) = self.prep_job(n)? {
                         let out = prep_compute(&st, &ctx);
                         self.prep_done(n, ctx, out)?;
+                    }
+                }
+                Need::Child(p, k) => {
+                    if let Some(j) = self.child_job(p, k)? {
+                        let out = child_compute(&j);
+                        self.child_done(p, k, out)?;
                     }
                 }
             }
@@ -5691,10 +5810,80 @@ impl Lattice {
     }
 }
 
+/// (2026-11-10) What [`child_compute`] needs: the parent's state and key, the kid with its witness, and the lattice's
+/// constants.
+pub struct ChildJob {
+    pst: StepState,
+    pkey: Key,
+    kid: Kid,
+    wit: TurnSpec,
+    start_flipped: bool,
+    var_of: [u8; NUM_CELLS],
+    n_fm: usize,
+}
+
+/// A kid's node as [`Lattice::make_child`] makes it: key, state, kind, and a sink's value and terminal flag.
+pub type ChildOut = Result<ChildNode>;
+
+pub struct ChildNode {
+    key: Key,
+    st: StepState,
+    kind: Kind,
+    value: Option<f32>,
+    terminal: bool,
+}
+
+/// (2026-11-10) [`Lattice::child_state`] + `classify` + `sink_value` from a [`ChildJob`] alone (off the lattice's
+/// thread): the expensive part of making a node (a complete turn's end-of-turn kills, `necro_kill`).
+pub fn child_compute(j: &ChildJob) -> ChildOut {
+    let kid = j.kid;
+    let mut key = j.pkey.with(kid.var as usize, kid.choice);
+    let mut st = j.pst.with_next(kid.cell).lattice_child(kid.choice, j.wit);
+    while st.stage == Stage::Spawns && st.flipped == j.start_flipped {
+        let (o, w) = st.lattice_options();
+        if o != [0] {
+            break;
+        }
+        let c = st.undecided()[0];
+        let v = var_index(&j.var_of, j.n_fm, &st, c);
+        if v >= MAX_VARS {
+            bail!("spawn variable {v}");
+        }
+        key = key.with(v, 0);
+        st = st.with_next(c).lattice_child(0, w[0]);
+    }
+    let sink = st.is_terminal() || st.flipped != j.start_flipped;
+    let (mut value, mut terminal) = (None, false);
+    if sink {
+        let flip = |s: &StepState, v: f32| {
+            if s.flipped != j.start_flipped {
+                1.0 - v
+            } else {
+                v
+            }
+        };
+        if st.is_terminal() {
+            value = Some(flip(&st, st.terminal_value()));
+            terminal = true;
+        } else if let Ok(end) = necro_kill(&st) {
+            value = Some(flip(&end, end.terminal_value()));
+            terminal = true;
+        }
+    }
+    Ok(ChildNode {
+        key,
+        st,
+        kind: if sink { Kind::Sink } else { Kind::Inner },
+        value,
+        terminal,
+    })
+}
+
 /// The need a halted quick chain returns ([`Cursor::halt`]), clearing the halt.
 fn halt_need(cur: &mut Cursor) -> Need {
     match std::mem::replace(&mut cur.halt, 0) {
         1 => Need::Prepare(cur.at),
+        3 => Need::Child(cur.at, cur.halt_kid),
         _ => Need::Wait,
     }
 }

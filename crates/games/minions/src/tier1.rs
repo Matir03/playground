@@ -123,6 +123,8 @@ pub struct T1Params {
     /// `t1x ap=W` (2026-11-09): under `cb`, lattice prepares go to a pool of W worker threads (fed back like evaluator
     /// results) instead of running inline on the search thread. 0: off.
     pub async_prep: usize,
+    /// `t1x ach=0` (2026-11-10): with `ap`, kids' nodes are made inline (only prepares go to the pool).
+    pub async_child: bool,
     /// `t1x wake=1` (2026-11-09): a waiting visit is not polled again until what it waits on changes (a busy lattice
     /// node fed; the counters of a tier-1 node short of turns). Off: every pass polls every visit.
     pub wake: bool,
@@ -397,6 +399,7 @@ impl Default for T1Params {
             async_eval: false,
             cb_rows: 0,
             async_prep: 0,
+            async_child: true,
             wake: false,
             shadow_quick: false,
             ts: false,
@@ -566,7 +569,9 @@ pub struct T1Stats {
     /// (2026-11-09) Searches run under continuous batching (`t1x cb`; LATTICE_CB_ALT=1 pairs it with plain in one game).
     pub cb_used: u64,
     /// (2026-11-09) Lattice advance calls and ns by outcome: Expand, Value, Done, Dead, Wait.
-    pub lat_by: [[u64; 2]; 6],
+    pub lat_by: [[u64; 2]; 7],
+    /// (2026-11-10) Kids' nodes made on the pool (`t1x ap`).
+    pub child_jobs: u64,
     /// (2026-11-09) Prepares sent to the worker pool (`t1x ap=W`).
     pub prep_jobs: u64,
     /// (2026-11-09, `t1x wake=1`) Polls skipped because the visit's wait still held.
@@ -634,6 +639,8 @@ pub struct Visit {
     req_batch: u64,
     /// (2026-11-09, `t1x ap`) The lattice node (tier-1 node, node) whose prepare this visit waits on.
     prep_at: (u32, u32),
+    /// (2026-11-10) The kid (tier-1 node, parent, kid) whose node this visit waits on.
+    child_at: (u32, u32, u16),
     /// (2026-11-09) What this visit's last Wait was on: skipped by the passes while it holds (a re-poll would wait
     /// again). Lattice: (tier-1 node, lattice node) busy; tier-1: (node, its counters' key).
     wake: Wake,
@@ -790,7 +797,11 @@ fn powp(x: f64, p: f64) -> f64 {
 /// Worker ns in pool prepares (all searches; `t1x ap`).
 pub static PREP_POOL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-type PrepBack = (u32, u32, crate::lattice::PrepCtx, crate::lattice::PrepOut);
+enum PrepBack {
+    Prep(u32, u32, crate::lattice::PrepCtx, crate::lattice::PrepOut),
+    /// (2026-11-10) A kid's node: tier-1 node, parent, kid, the node.
+    Child(u32, u32, u16, crate::lattice::ChildOut),
+}
 
 /// An evaluator batch in flight under `t1x cb`: its pending result, requests and energy decls.
 type StreamPend = (
@@ -1120,6 +1131,7 @@ impl Tier1 {
             pre: None,
             req_batch: 0,
             prep_at: (NONE, NONE),
+            child_at: (NONE, NONE, 0),
             wake: Wake::None,
         }
     }
@@ -1576,7 +1588,7 @@ impl Tier1 {
             Wake::Lat(t, n) => self.nodes[t as usize]
                 .lattice
                 .as_ref()
-                .is_some_and(|l| l.nodes[n as usize].busy),
+                .is_some_and(|l| l.waiting_at(n)),
             Wake::T1(t, k) => self.wake_key(t) == k,
         }
     }
@@ -1849,6 +1861,7 @@ impl Tier1 {
             l.fresh_div = self.params.fresh_div;
             l.sink_from_kid = self.params.sink_from_kid;
             l.async_prep = self.async_lat;
+            l.async_child = self.params.async_child;
             let root = &mut self.nodes[0];
             if let Some(v) = l.terminal {
                 root.terminal = Some(v);
@@ -1926,6 +1939,7 @@ impl Tier1 {
                             Need::Dead => 3,
                             Need::Wait => 4,
                             Need::Prepare(_) => 5,
+                            Need::Child(..) => 6,
                         };
                         self.stats.lat_by[o][0] += 1;
                         self.stats.lat_by[o][1] += dt;
@@ -2029,11 +2043,52 @@ impl Tier1 {
                                 tc.elapsed().as_nanos() as u64,
                                 std::sync::atomic::Ordering::Relaxed,
                             );
-                            let _ = tx.send((wt, n, ctx, out));
+                            let _ = tx.send(PrepBack::Prep(wt, n, ctx, out));
                         });
                         vis.prep_at = (wt, n);
                         self.preps_out += 1;
                         self.stats.prep_jobs += 1;
+                        return Ok(Need1::Wait);
+                    }
+                    Need::Child(p, k) => {
+                        // (2026-11-10) the kid's node is made on the pool; the visit waits on it
+                        let l = self.nodes[wt as usize].lattice.as_mut().expect("lattice");
+                        let tj = std::time::Instant::now();
+                        let job = l.child_job(p, k)?;
+                        self.stats.prep_main_ns += tj.elapsed().as_nanos() as u64;
+                        let Some(job) = job else {
+                            continue;
+                        };
+                        let Some(tx) = self.prep_tx.clone() else {
+                            let out = crate::lattice::child_compute(&job);
+                            l.child_done(p, k, out)?;
+                            continue;
+                        };
+                        let pp = &self.params;
+                        let tl = (
+                            pp.no_handoff,
+                            pp.dp,
+                            pp.spawn_inherit,
+                            pp.nnue_walk,
+                            pp.t1_nnue,
+                        );
+                        lat_pool(pp.async_prep).spawn(move || {
+                            crate::steps::set_no_handoff_tl(tl.0);
+                            crate::steps::set_dp_tl(tl.1);
+                            crate::lattice::set_spawn_inherit_tl(tl.2);
+                            crate::lattice::set_nnue_walk_tl(tl.3);
+                            set_t1_nnue_tl(tl.4);
+                            let tc = std::time::Instant::now();
+                            let out = crate::lattice::child_compute(&job);
+                            PREP_POOL_NS.fetch_add(
+                                tc.elapsed().as_nanos() as u64,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            let _ = tx.send(PrepBack::Child(wt, p, k, out));
+                        });
+                        vis.child_at = (wt, p, k);
+                        self.preps_out += 1;
+                        self.stats.child_jobs += 1;
                         return Ok(Need1::Wait);
                     }
                     Need::Dead if wt == 0 && self.focus != NONE => {
@@ -2200,6 +2255,7 @@ impl Tier1 {
                 l.fresh_div = self.params.fresh_div;
                 l.sink_from_kid = self.params.sink_from_kid;
                 l.async_prep = self.async_lat;
+                l.async_child = self.params.async_child;
                 if l.terminal.is_some() {
                     // The parent's lattice scores such turns itself, so a
                     // child is never a necromancer kill it missed.
@@ -2681,15 +2737,10 @@ impl Tier1 {
             }
             if let Some(rx) = &prep_rx {
                 while self.preps_out > 0 {
-                    let (t, n, ctx, out) = rx
+                    let b = rx
                         .recv()
                         .map_err(|_| anyhow::anyhow!("prepare pool gone"))?;
-                    self.preps_out -= 1;
-                    self.nodes[t as usize]
-                        .lattice
-                        .as_mut()
-                        .expect("lattice")
-                        .prep_done(n, ctx, out)?;
+                    self.feed_back(b)?;
                 }
             }
             Ok(())
@@ -2708,6 +2759,7 @@ impl Tier1 {
         for nd in self.nodes.iter_mut() {
             if let Some(l) = nd.lattice.as_mut() {
                 l.async_prep = on;
+                l.async_child = self.params.async_child;
             }
         }
     }
@@ -2733,19 +2785,32 @@ impl Tier1 {
         Ok(fed)
     }
 
+    /// One pool job back: a prepare or a kid's node into its lattice.
+    fn feed_back(&mut self, b: PrepBack) -> Result<()> {
+        self.preps_out -= 1;
+        let td = std::time::Instant::now();
+        match b {
+            PrepBack::Prep(t, n, ctx, out) => self.nodes[t as usize]
+                .lattice
+                .as_mut()
+                .expect("lattice")
+                .prep_done(n, ctx, out)?,
+            PrepBack::Child(t, p, k, out) => self.nodes[t as usize]
+                .lattice
+                .as_mut()
+                .expect("lattice")
+                .child_done(p, k, out)?,
+        }
+        self.stats.prep_main_ns += td.elapsed().as_nanos() as u64;
+        Ok(())
+    }
+
     /// Feed the pool's prepares that are back.
     fn stream_preps(&mut self, rx: Option<&std::sync::mpsc::Receiver<PrepBack>>) -> Result<bool> {
         let Some(rx) = rx else { return Ok(false) };
         let mut fed = false;
-        while let Ok((t, n, ctx, out)) = rx.try_recv() {
-            self.preps_out -= 1;
-            let td = std::time::Instant::now();
-            self.nodes[t as usize]
-                .lattice
-                .as_mut()
-                .expect("lattice")
-                .prep_done(n, ctx, out)?;
-            self.stats.prep_main_ns += td.elapsed().as_nanos() as u64;
+        while let Ok(b) = rx.try_recv() {
+            self.feed_back(b)?;
             fed = true;
         }
         Ok(fed)
@@ -2788,15 +2853,10 @@ impl Tier1 {
                 while self.stream_feed(pend, true)? {}
                 if let Some(rx) = prep_rx {
                     while self.preps_out > 0 {
-                        let (t, n, ctx, out) = rx
+                        let b = rx
                             .recv()
                             .map_err(|_| anyhow::anyhow!("prepare pool gone"))?;
-                        self.preps_out -= 1;
-                        self.nodes[t as usize]
-                            .lattice
-                            .as_mut()
-                            .expect("lattice")
-                            .prep_done(n, ctx, out)?;
+                        self.feed_back(b)?;
                     }
                 }
                 self.stats.tail_dropped += vis.len() as u64;
@@ -2826,6 +2886,14 @@ impl Tier1 {
                         continue;
                     }
                     vis[i].prep_at = (NONE, NONE);
+                }
+                let (ct, cp, ck) = vis[i].child_at;
+                if ct != NONE {
+                    if self.lattice(ct).child_pending(cp, ck) {
+                        i += 1;
+                        continue;
+                    }
+                    vis[i].child_at = (NONE, NONE, 0);
                 }
                 if vis[i].wake != Wake::None {
                     if self.still_waiting(&vis[i]) {
