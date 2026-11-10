@@ -3130,7 +3130,10 @@ async fn main() -> anyhow::Result<()> {
                 open_workers: if open_workers > 0 { open_workers } else { std::thread::available_parallelism().map_or(8, |n| n.get()) },
             };
             let t_gen = std::time::Instant::now();
-            minions_engine::latgen::generate(&cfg, bridge)?;
+            // A clone: main keeps the evaluator (ORT/TensorRT runners) alive to the _exit below. Moved, its last reference
+            // dropped inside generate and ran the teardown anyway (2026-11-10, board10 gen 3: glibc heap corruption
+            // reported there, past a complete generation).
+            minions_engine::latgen::generate(&cfg, bridge.clone())?;
             eprintln!("{}", minions_engine::lattice_ort::runner_report(t_gen.elapsed().as_secs_f64()));
             // Everything is written. TensorRT/CUDA teardown can hang and
             // crash (signal 11 after a 2.5 min hang, 2026-10-17, past a
