@@ -1,6 +1,7 @@
 #!/bin/bash
 # cal1 (2026-11-10, user: calibrate self-play for throughput with the small 64x6 / 32x4 net before the 12k-record cycle).
-# Net: gen 7 (bootstrapped on the 96x8 gens 1-7 data). Openings: endgame-heavy pool (from-end median 5) from gen 7.
+# Net: the size sweep's pick, trunk 128x10 + tier 2 32x4 (cal/nets/t128x10_s32x4: 160x12 OOMs the learner at batch 512; tier 2
+# 64x4+ costs ~15% on tier 2). Openings: the size sweep's endgame-heavy pool (cal/pool.bin).
 # Self-play phase configs (SP_*): --target-t1 2000, 0.25 tier-2 nodes per record; rate = tier-1 records/s after the 60 s ramp.
 # Tier-2 phase configs (T2_*): --target-t1 1000, 3 nodes per record; rate = the phase's final nodes/s.
 # Each config: peak RSS (sampled). Results: cal1.txt; each config twice, interleaved (run-level noise ~15%).
@@ -9,7 +10,7 @@ source scripts/ort-env.sh > /dev/null
 D=data/models/minions/board10; C=$D/cal; mkdir -p $C; R=$C/cal1.txt
 eval "$(grep '^export' scripts/minions/board10/start_cycle.sh)"
 export MINIONS_N=10
-BIN=$D/bin/minions-engine; NET=$D/nets/gen7
+BIN=$D/bin/minions-engine; NET=$C/nets/t128x10_s32x4
 if [ ! -f $C/pool.bin ]; then
   $BIN lattice-gen --out $C/refill --onnx $NET --seed 77 --pool $C/pool.bin --refill-to 4096 $OPEN_FLAGS > $C/refill.log 2>&1
   rm -rf $C/refill; echo "$(date +%H:%M) pool: $(grep 'openings:' $C/refill.log | head -1)" >> $R
@@ -24,7 +25,21 @@ run() {  # run <tag> <records args> <gen flags>
   local st=$?; kill $W
   local sp=$(grep -E '^  [0-9]+s: games' $C/$tag.log | sed -E 's/^  ([0-9]+)s:.* t1 ([0-9]+) .*/\1 \2/' | awk '$1 >= 60 && !a {a=$1; b=$2} {c=$1; d=$2} END {if (c > a) printf "%.1f", (d - b) / (c - a); else print "na"}')
   local t2=$(grep -E 'tier-2 phase [0-9]+s:' $C/$tag.log | tail -1 | sed -E 's/.*searched \(([0-9.]+)\/s\).*/\1/')
-  echo "$(date +%H:%M) $tag: self-play t1 $sp/s, tier-2 $t2 nodes/s, peak RSS $(cat $C/peak) MB, status $st" >> $R
+  # hardware throughput (the measure; records per turn vary): self-play expansions + values per second, tier-2 phase expansions/s
+  local hw=$(python3 - $C/$tag.log <<'PY'
+import re, sys
+t = open(sys.argv[1]).read()
+sp = [l for l in t.splitlines() if re.match(r'^  \d+s: games', l)]
+tot = re.search(r'self-play totals: (\d+) expansions, (\d+) values, (\d+) turns', t)
+t2 = re.findall(r'tier-2 phase \d+s: .*?expansions (\d+)/s, values (\d+)/s', t)
+if sp and tot:
+    s = int(re.match(r'^  (\d+)s', sp[-1])[1])
+    print(f"sp exp {int(tot[1]) / s:.0f}/s val {int(tot[2]) / s:.0f}/s turns {int(tot[3]) / s:.2f}/s; t2 exp {t2[-1][0] if t2 else 'na'}/s")
+else:
+    print("na")
+PY
+)
+  echo "$(date +%H:%M) $tag: $hw | t1 $sp/s, tier-2 $t2 nodes/s, peak RSS $(cat $C/peak) MB, status $st" >> $R
 }
 base="--workers 16 --games 12 --inflight 16 --ramp-secs 60 --random-handicap --lattice-sessions 3 --pw-c 16 --pw-alpha 0.5 --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf"
 SPREC="--target-t1 2000 --rooted-per-t1 0.25"
