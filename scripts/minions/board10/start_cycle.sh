@@ -12,7 +12,7 @@ if ps -eo args | grep -q "^bash $D/cycle.sh"; then
 fi
 source scripts/ort-env.sh > /dev/null
 export MINIONS_N=10 PW_C=16 PW_ALPHA=0.5
-export LEARN_FLAGS="--lview --t1-node --energy-weight 0.2 --energy-min-group-visits 800 --cdf --cdf2 --value-loss mse --energy-chunk-kids 1024 --energy-recal-batch 32 --batch ${T2_BATCH:-1024}"
+export LEARN_FLAGS="--lview --t1-node --energy-weight 0.2 --energy-min-group-visits ${EMIN:-200} --cdf --cdf2 --value-loss mse --energy-chunk-kids 1024 --energy-recal-batch 32 --batch ${T2_BATCH:-512}"
 export T1_BATCH=${T1_BATCH:-512}
 export T2_RECORDS="--target-t1 ${TARGET_T1:-12000} --rooted-frac 1.0 --rooted-per-t1 2 --rooted-secs 0 --rooted-n 512 --rooted-budget 16000"
 # Endgame-heavy openings (user 2026-11-10 12:40): start turn MAX_TURNS - G, G geometric with median FROM_END (5: median start
@@ -20,10 +20,15 @@ export T2_RECORDS="--target-t1 ${TARGET_T1:-12000} --rooted-frac 1.0 --rooted-pe
 export START_MEAN=0
 export OPEN_FLAGS="--from-end-median ${FROM_END:-5} --even-open-tau 0.02 --even-open-tol 0.1 --random-handicap --cuda-graph"
 # Small net until it converges (user 2026-11-10 12:40; the 96x8/96x6 nets of gens 0-7 are in archive_nets_96x8_gen7).
-export T1_ARCH=${T1_ARCH:-pos:64x6} T2_ARCH=${T2_ARCH:-32x4}
+# 2026-11-10 18:35: size sweep pick (cal/size1-3): trunk 128x10 = 64x6 on throughput; 160x12 OOMs the learner at batch 512;
+# tier 2 64x4+ costs ~15% on tier 2. Tier-2 batch 512 (1024 OOMs with this trunk).
+export T1_ARCH=${T1_ARCH:-pos:128x10} T2_ARCH=${T2_ARCH:-32x4}
+# 2026-11-10 18:55 (user, from cal1): 8 games per worker, 8 in flight; 200 visits per move at first (faster convergence; energy groups
+# need >= EMIN 200 child visits, was 800 at 800 visits).
+export N1=${N1:-200}
 export SEARCH_FLAGS="--quick --quick-visited-plain --reuse-p 0.25 --reuse-level 2 --t2-take"
 export LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 LATTICE_SINK_TRUNKS=0 LATTICE_EVICT=1 LATTICE_T1_ALL=1 LATTICE_T1_MIN=100000 LATTICE_T1_WAIT_US=150000 LATTICE_T1_EPOCH_US=50000 LATTICE_T1_HOLD_IDLE=1
-export GEN_FLAGS="--workers 16 --games ${GAMES:-12} --inflight 16 --ramp-secs 60 --random-handicap --lattice-sessions 3 --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --t2-backfill 0"
+export GEN_FLAGS="--workers 16 --games ${GAMES:-8} --inflight ${INFLIGHT:-8} --ramp-secs 60 --random-handicap --lattice-sessions 3 --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --t2-backfill 0"
 # + separators: a match's --b list splits on commas (gen 6's eval vs gen 0 broke on them)
 export PW_SPEC="pw=$PW_C/$PW_ALPHA:quickp:t1x=bp=inf+rp=0.25+rl=2+take=1:"
 echo "=== cycle start ($(date '+%m-%d %T'))" >> $D/cycle.log
