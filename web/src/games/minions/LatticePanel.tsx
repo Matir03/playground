@@ -11,7 +11,7 @@
  * probabilities for the mover of the node shown.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type GameState } from "../../gen/playground/game/game_pb";
 import { SIDE_FILL, SVG_W } from "./Board";
 import { TurnBoard } from "./TurnBoard";
@@ -342,8 +342,16 @@ function LiveSearch() {
 
 /** `auto` (analysis): search `state` whenever it changes, instead of
  *  following the net's moves. */
-export function LatticePanel({ state, auto = false }: { state: GameState | null; auto?: boolean }) {
+/** Rows of a node's turns shown before "show all" (a search can find 1000+ turns; rendering them all made every
+ *  re-render -- row hovers, the clock -- lag the page). */
+const ROWS = 60;
+
+/** Memoized: the board re-renders five times a second while a clock runs, and the panel need not follow. */
+export const LatticePanel = memo(LatticePanelInner);
+
+function LatticePanelInner({ state, auto = false }: { state: GameState | null; auto?: boolean }) {
   const [follow, setFollow] = useState(!auto);
+  const [allRows, setAllRows] = useState(false);
   const [n1, setN1] = useState(400);
   /** "visits": n1 tier-1 visits; "time": `secs` per move. */
   const [mode, setMode] = useState<"visits" | "time">("visits");
@@ -785,7 +793,7 @@ export function LatticePanel({ state, auto = false }: { state: GameState | null;
                   </tr>
                 </thead>
                 <tbody>
-                  {t1.children.map((c) => {
+                  {(allRows ? t1.children : t1.children.slice(0, ROWS)).map((c) => {
                     const chosen = t1.chosen === c.t;
                     return (
                       <tr
@@ -825,6 +833,11 @@ export function LatticePanel({ state, auto = false }: { state: GameState | null;
                   })}
                 </tbody>
               </table>
+              {t1.children.length > ROWS && (
+                <button style={{ marginTop: 4, fontSize: 12 }} onClick={() => setAllRows(!allRows)}>
+                  {allRows ? `show the top ${ROWS}` : `show all ${t1.children.length} turns`}
+                </button>
+              )}
             </div>
           </div>
 
