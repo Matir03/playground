@@ -1,7 +1,8 @@
 #!/bin/bash
 # Launch the board10 cycle (2026-11-10) with lattice537's current recipe (scripts/minions/lattice537/start_cycle.sh,
 # qprp2 branch, EXCLUSIVE=0) apart from the from-scratch settings: LR 1e-3, 1 epoch, window 4 (cycle.sh) and 3000 tier-1
-# records per gen (lattice537: 9000; on 10x10 the tier-2 phase runs ~6 nodes/s, so 9000 would be ~1 h per gen).
+# records per gen at first (lattice537: 9000); from 2026-11-10 12:40 (user: bigger gens and batches) 12000 records, tier-2
+# batch 1024 (was 512) and tier-1 batch 512 (was 256).
 # 12 games per worker (lattice537: 24): gen 2 at 24 reached 23 GB RSS and memguard killed it (gen 1, random net: 15 GB).
 cd /home/matir/playground
 D=data/models/minions/board10
@@ -11,10 +12,15 @@ if ps -eo args | grep -q "^bash $D/cycle.sh"; then
 fi
 source scripts/ort-env.sh > /dev/null
 export MINIONS_N=10 PW_C=16 PW_ALPHA=0.5
-export LEARN_FLAGS="--lview --t1-node --energy-weight 0.2 --energy-min-group-visits 800 --cdf --cdf2 --value-loss mse --energy-chunk-kids 1024 --energy-recal-batch 32"
-export T2_RECORDS="--target-t1 ${TARGET_T1:-3000} --rooted-frac 1.0 --rooted-per-t1 2 --rooted-secs 0 --rooted-n 512 --rooted-budget 16000"
-export OPEN_FLAGS="--start-turn-max 30 --even-open-tau 0.02 --even-open-tol 0.1 --random-handicap --cuda-graph"
-export T1_ARCH=pos:96x8 T2_ARCH=96x6
+export LEARN_FLAGS="--lview --t1-node --energy-weight 0.2 --energy-min-group-visits 800 --cdf --cdf2 --value-loss mse --energy-chunk-kids 1024 --energy-recal-batch 32 --batch ${T2_BATCH:-1024}"
+export T1_BATCH=${T1_BATCH:-512}
+export T2_RECORDS="--target-t1 ${TARGET_T1:-12000} --rooted-frac 1.0 --rooted-per-t1 2 --rooted-secs 0 --rooted-n 512 --rooted-budget 16000"
+# Endgame-heavy openings (user 2026-11-10 12:40): start turn MAX_TURNS - G, G geometric with median FROM_END (5: median start
+# turn 25); START_MEAN=0 so the cycle's --start-turn-mean does not override it. (Was uniform on turns 1-28 via --start-turn-max.)
+export START_MEAN=0
+export OPEN_FLAGS="--from-end-median ${FROM_END:-5} --even-open-tau 0.02 --even-open-tol 0.1 --random-handicap --cuda-graph"
+# Small net until it converges (user 2026-11-10 12:40; the 96x8/96x6 nets of gens 0-7 are in archive_nets_96x8_gen7).
+export T1_ARCH=${T1_ARCH:-pos:64x6} T2_ARCH=${T2_ARCH:-32x4}
 export SEARCH_FLAGS="--quick --quick-visited-plain --reuse-p 0.25 --reuse-level 2 --t2-take"
 export LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 LATTICE_SINK_TRUNKS=0 LATTICE_EVICT=1 LATTICE_T1_ALL=1 LATTICE_T1_MIN=100000 LATTICE_T1_WAIT_US=150000 LATTICE_T1_EPOCH_US=50000 LATTICE_T1_HOLD_IDLE=1
 export GEN_FLAGS="--workers 16 --games ${GAMES:-12} --inflight 16 --ramp-secs 60 --random-handicap --lattice-sessions 3 --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --t2-backfill 0"
