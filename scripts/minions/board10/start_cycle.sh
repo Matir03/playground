@@ -18,6 +18,7 @@ export T1_ARCH=pos:96x8 T2_ARCH=96x6
 export SEARCH_FLAGS="--quick --quick-visited-plain --reuse-p 0.25 --reuse-level 2 --t2-take"
 export LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 LATTICE_SINK_TRUNKS=0 LATTICE_EVICT=1 LATTICE_T1_ALL=1 LATTICE_T1_MIN=100000 LATTICE_T1_WAIT_US=150000 LATTICE_T1_EPOCH_US=50000 LATTICE_T1_HOLD_IDLE=1
 export GEN_FLAGS="--workers 16 --games ${GAMES:-12} --inflight 16 --ramp-secs 60 --random-handicap --lattice-sessions 3 --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --t2-backfill 0"
-export PW_SPEC="pw=$PW_C/$PW_ALPHA:quickp:t1x=bp=inf,rp=0.25,rl=2,take=1:"
+# + separators: a match's --b list splits on commas (gen 6's eval vs gen 0 broke on them)
+export PW_SPEC="pw=$PW_C/$PW_ALPHA:quickp:t1x=bp=inf+rp=0.25+rl=2+take=1:"
 echo "=== cycle start ($(date '+%m-%d %T'))" >> $D/cycle.log
 exec setsid bash $D/cycle.sh >> $D/cycle.log 2>&1 < /dev/null
