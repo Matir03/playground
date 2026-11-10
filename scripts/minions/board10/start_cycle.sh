@@ -2,6 +2,7 @@
 # Launch the board10 cycle (2026-11-10) with lattice537's current recipe (scripts/minions/lattice537/start_cycle.sh,
 # qprp2 branch, EXCLUSIVE=0) apart from the from-scratch settings: LR 1e-3, 1 epoch, window 4 (cycle.sh) and 3000 tier-1
 # records per gen (lattice537: 9000; on 10x10 the tier-2 phase runs ~6 nodes/s, so 9000 would be ~1 h per gen).
+# 12 games per worker (lattice537: 24): gen 2 at 24 reached 23 GB RSS and memguard killed it (gen 1, random net: 15 GB).
 cd /home/matir/playground
 D=data/models/minions/board10
 if ps -eo args | grep -q "^bash $D/cycle.sh"; then
@@ -16,7 +17,7 @@ export OPEN_FLAGS="--start-turn-max 30 --even-open-tau 0.02 --even-open-tol 0.1 
 export T1_ARCH=pos:96x8 T2_ARCH=96x6
 export SEARCH_FLAGS="--quick --quick-visited-plain --reuse-p 0.25 --reuse-level 2 --t2-take"
 export LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 LATTICE_SINK_TRUNKS=0 LATTICE_EVICT=1 LATTICE_T1_ALL=1 LATTICE_T1_MIN=100000 LATTICE_T1_WAIT_US=150000 LATTICE_T1_EPOCH_US=50000 LATTICE_T1_HOLD_IDLE=1
-export GEN_FLAGS="--workers 16 --games ${GAMES:-24} --inflight 16 --ramp-secs 60 --random-handicap --lattice-sessions 3 --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --t2-backfill 0"
+export GEN_FLAGS="--workers 16 --games ${GAMES:-12} --inflight 16 --ramp-secs 60 --random-handicap --lattice-sessions 3 --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --t2-backfill 0"
 export PW_SPEC="pw=$PW_C/$PW_ALPHA:quickp:t1x=bp=inf,rp=0.25,rl=2,take=1:"
 echo "=== cycle start ($(date '+%m-%d %T'))" >> $D/cycle.log
 exec setsid bash $D/cycle.sh >> $D/cycle.log 2>&1 < /dev/null
