@@ -701,6 +701,18 @@ pub struct LatticeStats {
     pub div_chains: u64,
 }
 
+/// Follow-mode steps per descent before it gives up in take mode (`LATTICE_FOLLOW_MAX`, default 600; 0 = no cap).
+pub fn follow_max() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    match *V.get_or_init(|| std::env::var("LATTICE_FOLLOW_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(600)) {
+        0 => u32::MAX,
+        v => v,
+    }
+}
+
+/// Follow descents given up at [`follow_max`], process-wide.
+pub static FOLLOW_GIVEUP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// One descent in progress: where it is, the `(node, kid)` path from where
 /// it started, and the summed log prior from the lattice's root.
 #[derive(Clone, Debug)]
@@ -712,6 +724,8 @@ pub struct Cursor {
     /// agreeing with it keeps that witness, so the descent cannot dead-end.
     /// The fallback for a descent lost among lazily refuted options.
     pub follow: bool,
+    /// Follow-mode steps (SAT calls) this descent has made ([`follow_max`]).
+    follow_calls: u32,
     /// The node holding this descent's virtual loss (`NONE`: none yet).
     vl: u32,
     /// Quick mode: whether the node the descent is at has no completed
@@ -742,6 +756,7 @@ impl Cursor {
             path: Vec::new(),
             lp,
             follow: false,
+            follow_calls: 0,
             vl: NONE,
             fresh: None,
             shadow: Vec::new(),
@@ -4034,6 +4049,16 @@ impl Lattice {
                     }
                 }
                 Kind::Inner => match if cur.follow {
+                    // (2026-11-11) A follow descent that keeps dead-ending (witness -> quick chain -> dead -> back) used
+                    // to loop here for up to 1e6 steps, a SAT call each, without ever returning to the caller's budget
+                    // (10x10 match "hangs": lattices with 16k dead nodes, 5000+ SAT calls, 1 descent). In take mode,
+                    // past `follow_max` steps the descent ends as if no new turn were left (tier 1 stops widening there).
+                    cur.follow_calls += 1;
+                    if self.take_mode && cur.follow_calls > follow_max() {
+                        FOLLOW_GIVEUP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.move_vl(cur, NONE);
+                        return Ok(Need::Dead);
+                    }
                     self.follow_kid(n, c_puct)
                 } else {
                     if self.shadow_quick {
@@ -6091,6 +6116,58 @@ pub(crate) mod tests {
             assert!(l.stats.sat_calls > 0);
         }
         assert!(sinks > 100);
+    }
+
+    /// (2026-11-11) Replays a stuck lattice from a `T1_ROOT_STUCK` report (`FOLLOW_REPLAY=<file>`, its first line's
+    /// `base`): follow-mode descents with hash priors, printing after each how it ended and the lattice's counters.
+    /// `FOLLOW_QUICK=0` turns the quick chain off, `FOLLOW_PLAIN=n` runs n ordinary descents first.
+    /// `cargo test --release --features board10 follow_replay -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn follow_replay() {
+        let path = std::env::var("FOLLOW_REPLAY").expect("FOLLOW_REPLAY");
+        let line = std::fs::read_to_string(&path).unwrap();
+        let v: serde_json::Value = serde_json::from_str(line.lines().next().unwrap()).unwrap();
+        let hx = v["base"].as_str().unwrap();
+        let bytes: Vec<u8> = (0..hx.len()).step_by(2).map(|j| u8::from_str_radix(&hx[j..j + 2], 16).unwrap()).collect();
+        use playground_core::Game;
+        let real = crate::game::Minions::decode_state(&bytes).unwrap();
+        eprintln!("{}", real.render());
+        let start = StepState::begin(&real, 0);
+        let mut l = Lattice::new(start).unwrap();
+        assert!(l.terminal.is_none());
+        let env = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        l.quick = env("FOLLOW_QUICK", 1) == 1;
+        l.quick_visited_plain = true;
+        l.incremental = true;
+        l.follow_sat_only = env("FOLLOW_SAT_ONLY", 0) == 1;
+        let plain = env("FOLLOW_PLAIN", 0);
+        for i in 0..env("FOLLOW_N", 40) {
+            let mut cur = Cursor::at(0, 0.0);
+            cur.follow = i >= plain;
+            let t = std::time::Instant::now();
+            let dead0 = l.stats.dead;
+            let r = l.descend(&HashLatticeEval, cur, 1.5);
+            match r {
+                Ok((sink, _, _)) => {
+                    let s = &l.nodes[sink as usize];
+                    let base = &l.start.base;
+                    let full = crate::steps::exact_realize(base, &s.state().done, base.side_bb(0), base.side_bb(1), 5_000_000);
+                    eprintln!(
+                        "descent {i} (follow {}): sink {sink} in {:.2}s, +{} dead, realizes {}; {:?}",
+                        i >= plain,
+                        t.elapsed().as_secs_f64(),
+                        l.stats.dead - dead0,
+                        !matches!(full, crate::steps::Exact::Impossible),
+                        l.stats
+                    );
+                }
+                Err(e) => {
+                    eprintln!("descent {i}: error {e} after {:.2}s; {:?}", t.elapsed().as_secs_f64(), l.stats);
+                    break;
+                }
+            }
+        }
     }
 
     pub(crate) struct HashLatticeEval;
