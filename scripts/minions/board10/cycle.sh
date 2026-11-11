@@ -60,12 +60,17 @@ train_gen() {  # train_gen <g>: gen g from gen g-1 on the last WINDOW gens of da
 }
 eval_gen() {  # gen g vs gen g-EVAL_EVERY and vs greedy, 32 games each, one at a time
   local g=$1 b=$(($1 - EVAL_EVERY)) VP="$PW_SPEC"vprior=$VPRIOR:
-  for opp in greedy gen$b; do
-    local spec=greedy
-    [ $opp != greedy ] && spec=$VP$D/nets/$opp
-    [ $opp != greedy ] && [ ! -f $D/nets/$opp/meta.json ] && continue
+  # greedy_late (2026-11-11): vs greedy from turn 20 (random turns), where the endgame-heavy curriculum trains first.
+  # LATE_EVAL=1 adds greedy_late: off by default -- the first run (gen 0, 2026-11-11) hung in the unbounded SAT fallback on
+  # random-20-turn 10x10 positions (2 games stuck in CaDiCaL for 25+ min, 14.6 GB).
+  local opps="greedy gen$b"; [ "${LATE_EVAL:-0}" = 1 ] && opps="greedy greedy_late gen$b"
+  for opp in $opps; do
+    local spec=greedy ot=2
+    [ $opp = greedy_late ] && ot=${LATE_TURNS:-20}
+    [ ${opp#greedy} = $opp ] && spec=$VP$D/nets/$opp
+    [ ${opp#greedy} = $opp ] && [ ! -f $D/nets/$opp/meta.json ] && continue
     MATCH_LOCKS=gpu_match.lock timeout ${EVAL_TIMEOUT:-7200} python3 $S7/chunked_match.py $BIN steps-match --a $VP$D/nets/gen$g --b $spec \
-      --pairs ${EVAL_PAIRS:-16} --n1 ${EVAL_N1:-800} --threads 16 --seed $((g * 1000 + 7)) --opening-turns 2 --even-bid \
+      --pairs ${EVAL_PAIRS:-16} --n1 ${EVAL_N1:-800} --threads 16 --seed $((g * 1000 + 7)) --opening-turns $ot --even-bid \
       --game-log $D/explorer/eval${g}_$opp.jsonl > $D/explorer/eval${g}_$opp.log 2>&1
     echo "  eval: gen $g vs $opp $(grep '^A score' $D/explorer/eval${g}_$opp.log || tail -1 $D/explorer/eval${g}_$opp.log) ($(date +%T))"
   done
