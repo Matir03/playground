@@ -26,6 +26,8 @@ export T1_ARCH=${T1_ARCH:-pos:128x10} T2_ARCH=${T2_ARCH:-32x4}
 # 2026-11-10 18:55 (user, from cal1): 8 games per worker, 8 in flight; 200 visits per move at first (faster convergence; energy groups
 # need >= EMIN 200 child visits, was 800 at 800 visits).
 export N1=${N1:-200}
+# 2026-11-11 (user): no evals until the nets converge (set EVAL_EVERY=6 to bring them back).
+export EVAL_EVERY=${EVAL_EVERY:-100000}
 # 2026-11-10 21:06 (t2cal2): tier-2 phase --rooted-tasks 8 (11.9 vs 10.7 searches/s at 16, 4.5 GB less RSS; concurrency only).
 # 2026-11-11 00:20 (twin1, gen 9 net, 2006 nodes searched at 4/8/16 in flight): 16 vs 8 differs no more than 4 vs 8 (node target
 # diff -0.0002 both, r 0.998/0.997, kids targeted equal, best-choice agreement 0.883/0.884, prior KL 0.0177 both) -> --rooted-inflight 16.
