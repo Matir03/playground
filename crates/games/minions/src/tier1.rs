@@ -1918,6 +1918,35 @@ impl Tier1 {
                         eprintln!("widening still over budget at tier-1 node {wt}: abandoned");
                     }
                 }
+                // (2026-11-11) A root without turns is never abandoned: if it stays over budget in follow mode, say
+                // so (at most every 20 s per thread) with the position -- the 10x10 match hangs sat here, in a loop of
+                // fast SAT calls. `T1_ROOT_STUCK=<file>` appends the report there too.
+                else if vis.work > self.params.widen_budget && cur.follow {
+                    thread_local!(static LAST: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) });
+                    if LAST.with(|c| c.get().map_or(true, |t| t.elapsed().as_secs() >= 20)) {
+                        LAST.with(|c| c.set(Some(std::time::Instant::now())));
+                        let l = self.nodes[*wt as usize].lattice.as_ref().expect("lattice");
+                        let line = serde_json::json!({
+                            "pos": crate::lattice_ui::board_hex(&l.start.real_base()),
+                            "base": crate::lattice_ui::board_hex(&l.start.base),
+                            "turn": l.start.base.turn,
+                            "work": vis.work,
+                            "budget": self.params.widen_budget,
+                            "lattice_nodes": l.nodes.len(),
+                            "sat_calls": l.stats.sat_calls,
+                            "sat_refuted": l.stats.sat_refuted,
+                            "sat_unknown": crate::sat::SAT_UNKNOWN.load(std::sync::atomic::Ordering::Relaxed),
+                            "lat_stats": format!("{:?}", l.stats),
+                        });
+                        eprintln!("root widening stuck over budget in follow mode: {line}");
+                        if let Ok(p) = std::env::var("T1_ROOT_STUCK") {
+                            use std::io::Write;
+                            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+                                let _ = writeln!(f, "{line}");
+                            }
+                        }
+                    }
+                }
             }
             let pre = vis.pre.take();
             if let Some((wt, cur, _)) = vis.widen.as_mut() {

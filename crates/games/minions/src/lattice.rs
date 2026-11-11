@@ -4094,6 +4094,28 @@ impl Lattice {
             .sat
             .get_or_insert_with(|| Box::new(crate::sat::TurnSat::new(base)));
         self.stats.sat_calls += 1;
+        // (2026-11-11) a lattice asking SAT thousands of times is the match hang's signature: report it with the position
+        // (`T1_ROOT_STUCK=<file>` appends it there too).
+        if self.stats.sat_calls % 5000 == 0 {
+            let line = serde_json::json!({
+                "where": "follow_kid",
+                "base": crate::lattice_ui::board_hex(base),
+                "turn": base.turn,
+                "node": n,
+                "fixes": fixes.len(),
+                "lattice_nodes": self.nodes.len(),
+                "sat_calls": self.stats.sat_calls,
+                "sat_refuted": self.stats.sat_refuted,
+                "lat_stats": format!("{:?}", self.stats),
+            });
+            eprintln!("lattice with {} SAT calls: {line}", self.stats.sat_calls);
+            if let Ok(p) = std::env::var("T1_ROOT_STUCK") {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+        }
         match sat.complete(&fixes) {
             crate::sat::SatResult::Witness(w, _) => {
                 let Some(k) = self.agreeing_kid(n, &w) else {
