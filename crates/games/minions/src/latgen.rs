@@ -547,6 +547,8 @@ enum Task {
     Rooted {
         lat: Lattice,
         r: Rooted,
+        /// (2026-11-10) Twin mode (`LATTICE_ROOTED_TWIN`): the queued node's id and this search's descents in flight.
+        tw: Option<(u64, usize)>,
     },
     /// Anchored turn choice: the rooted search whose turns the played turn
     /// is drawn from; `fallback` (the turn picked from the full search,
@@ -918,6 +920,11 @@ struct Worker<'a> {
     /// The tier-2 phase's queue (turn start, node), and when it stops
     /// starting searches.
     rooted_q: Option<&'a Mutex<Vec<(StepState, Key)>>>,
+    /// Twin searches waiting to start, the next node id, and the twin log (`LATTICE_ROOTED_TWIN`).
+    twin: Vec<Task>,
+    wid: usize,
+    twin_n: u64,
+    twin_w: Option<std::io::BufWriter<std::fs::File>>,
     deadline: Option<Instant>,
     glog: Option<GameLogs>,
 }
@@ -1447,9 +1454,18 @@ impl Worker<'_> {
                 };
                 Ok(Next::Replace(vec![next]))
             }
-            Task::Rooted { lat, r } => {
+            Task::Rooted { lat, r, tw } => {
                 let mut needs = Vec::new();
-                if !lat.advance_rooted(r, &self.cfg.rooted, &mut needs)? {
+                let twin_params = tw.filter(|t| t.1 != self.cfg.rooted.inflight).map(|t| {
+                    let mut p = self.cfg.rooted.clone();
+                    p.inflight = t.1;
+                    p
+                });
+                if !lat.advance_rooted(
+                    r,
+                    twin_params.as_ref().unwrap_or(&self.cfg.rooted),
+                    &mut needs,
+                )? {
                     return Ok(Next::Wait(
                         needs
                             .into_iter()
@@ -1460,6 +1476,24 @@ impl Worker<'_> {
                             })
                             .collect(),
                     ));
+                }
+                if let (Some((id, inf)), Some(w)) = (*tw, self.twin_w.as_mut()) {
+                    use std::io::Write;
+                    let rec = r.record.as_ref();
+                    let j = serde_json::json!({
+                        "id": id,
+                        "w": self.wid,
+                        "inflight": inf,
+                        "q": rec.map(|x| x.q),
+                        "n": rec.map(|x| x.n),
+                        "expansions": r.expansions,
+                        "kids": rec.map(|x| x.kids.iter().map(|k| (k.0, k.1, k.2, k.3)).collect::<Vec<_>>()),
+                    });
+                    writeln!(w, "{j}")?;
+                    if inf != self.cfg.rooted.inflight {
+                        // a twin: only its log line, no training records
+                        return Ok(Next::Replace(self.next_rooted()?.into_iter().collect()));
+                    }
                 }
                 self.c.rooted_done.fetch_add(1, Relaxed);
                 if let Some(d) = r.ediag {
@@ -1573,6 +1607,9 @@ impl Worker<'_> {
         let Some(q) = self.rooted_q else {
             return Ok(None);
         };
+        if let Some(t) = self.twin.pop() {
+            return Ok(Some(t));
+        }
         loop {
             if self.deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(None);
@@ -1592,10 +1629,33 @@ impl Worker<'_> {
             }
             match lat.reach(key)? {
                 Some(at) => {
+                    let mut tw = None;
+                    if let Some(infs) = rooted_twin() {
+                        let id = self.twin_n * 64 + self.wid as u64;
+                        self.twin_n += 1;
+                        tw = Some((id, self.cfg.rooted.inflight));
+                        for &inf in infs {
+                            let mut l2 = Lattice::new(lat.start.clone())?;
+                            l2.quick = lat.quick;
+                            l2.quick_stages = lat.quick_stages;
+                            l2.value_prior_tau = lat.value_prior_tau;
+                            l2.quick_visited_plain = lat.quick_visited_plain;
+                            l2.inhibit_repeats = lat.inhibit_repeats;
+                            l2.incremental = true;
+                            if let Some(at2) = l2.reach(key)? {
+                                self.twin.push(Task::Rooted {
+                                    lat: l2,
+                                    r: Rooted::new(at2),
+                                    tw: Some((id, inf)),
+                                });
+                            }
+                        }
+                    }
                     return Ok(Some(Task::Rooted {
                         lat,
                         r: Rooted::new(at),
-                    }))
+                        tw,
+                    }));
                 }
                 None => {
                     self.c.rooted_unreached.fetch_add(1, Relaxed);
@@ -3828,6 +3888,15 @@ fn make_worker<'a>(
         collect: None,
         pool: None,
         rooted_q: None,
+        twin: Vec::new(),
+        wid: w,
+        twin_n: 0,
+        twin_w: rooted_twin().is_some().then(|| {
+            std::io::BufWriter::new(
+                std::fs::File::create(t1_dir.with_file_name(format!("twin_w{w:02}.jsonl")))
+                    .expect("twin log"),
+            )
+        }),
         deadline: None,
         glog: cfg
             .game_log
@@ -4411,6 +4480,18 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         rooted_phase(cfg, bid, eval, &c, rooted_q, &t1_dir, &t2_dir)?;
     }
     Ok(())
+}
+
+/// (2026-11-10) `LATTICE_ROOTED_TWIN=4,16`: every tier-2-phase search also runs at these descents in flight on the
+/// same node (twins write only a line to twin_w*.jsonl; the main search writes its records as usual and a line too).
+fn rooted_twin() -> Option<&'static [usize]> {
+    static V: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+    let v = V.get_or_init(|| {
+        std::env::var("LATTICE_ROOTED_TWIN")
+            .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .unwrap_or_default()
+    });
+    (!v.is_empty()).then_some(v.as_slice())
 }
 
 /// The separate tier-2 phase: every queued node (in random order; with

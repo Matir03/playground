@@ -4538,7 +4538,7 @@ pub struct Rooted {
     sink_kid: Vec<u32>,
     /// The complete turns reached and their values for the lattice's mover.
     sinks: Vec<(u32, f32)>,
-    expansions: u32,
+    pub expansions: u32,
     pub abandoned: bool,
     pub record: Option<T2Record>,
     /// With `RootedParams::mean_too`: the record with mean targets.
