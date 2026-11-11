@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare twin tier-2 searches (LATTICE_ROOTED_TWIN): the same queued node searched at several descents in flight.
 
-Usage: twin_cmp.py <lattice-gen out dir>   (reads twin_w*.jsonl there)
+Usage: twin_cmp.py <lattice-gen out dir> [base in flight]   (reads twin_w*.jsonl there)
 
 Each line: id (node), inflight, q (the node's value target), n, expansions, kids [[cell, slot, weight, target], ...]
 (target -1: no complete turn below that kid; weight: the per-variable prior weight the learner normalizes).
@@ -58,7 +58,13 @@ def main():
     if not counts:
         print("no twin lines")
         return
-    base = counts.most_common(1)[0][0]
+    # base: argv[2] if given, else the most common setting (ties: the median one, so 4/8/16 twins compare to 8)
+    if len(sys.argv) > 2:
+        base = int(sys.argv[2])
+    else:
+        top = max(counts.values())
+        tied = sorted(k for k, v in counts.items() if v == top)
+        base = tied[len(tied) // 2]
     print(f"twin_cmp: {len(by)} nodes; searches per in-flight setting {dict(sorted(counts.items()))}; base {base}")
     for other in sorted(k for k in counts if k != base):
         dq, kb, ko, top_n, top_ok, kls, eb, eo = [], [], [], 0, 0, [], [], []
