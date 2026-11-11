@@ -696,11 +696,53 @@ impl StepState {
                 LAZY_STATS[1].fetch_add(1, Relaxed);
                 Some(w)
             }
+            // (2026-11-11, user: the cheap check never rejects a valid turn) Out of budget is not a refutation: it used
+            // to end the node like `Impossible` (legal turns pruned; on crowded 10x10 boards whole lattices died and
+            // follow mode looped on them). The exact SAT check decides instead (`STEPS_SAT_HANDOFF=0`: the old rule).
+            Exact::Unknown if sat_handoff_on() => {
+                let w = self.sat_handoff();
+                LAZY_STATS[if w.is_some() { 1 } else { 2 }].fetch_add(1, Relaxed);
+                w
+            }
             _ => {
                 LAZY_STATS[2].fetch_add(1, Relaxed);
                 None
             }
         }
+    }
+
+    /// The exact SAT answer for this node's decisions so far: a completing declaration, or None when SAT refutes them.
+    /// A capped SAT call (`SAT_SECS` / `SAT_CONFLICTS`; counted in `SAT_HANDOFF[3]`) still ends the node: the one case
+    /// left where "unknown" is treated as "impossible" (none seen: these calls take milliseconds).
+    fn sat_handoff(&self) -> Option<TurnSpec> {
+        use std::sync::atomic::Ordering::Relaxed;
+        thread_local! {
+            // the last turn start's encoding (a lattice asks about one turn start many times)
+            static SAT: std::cell::RefCell<Option<(u128, Box<crate::sat::TurnSat>)>> = const { std::cell::RefCell::new(None) };
+        }
+        SAT_HANDOFF[0].fetch_add(1, Relaxed);
+        let key = self.base.key();
+        let fixes = crate::sat::fixes_of(self);
+        SAT.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.as_ref().map_or(true, |x| x.0 != key) {
+                *c = Some((key, Box::new(crate::sat::TurnSat::new(&self.base))));
+            }
+            match c.as_mut().expect("encoded").1.complete(&fixes) {
+                crate::sat::SatResult::Witness(w, _) => {
+                    SAT_HANDOFF[1].fetch_add(1, Relaxed);
+                    Some(w)
+                }
+                crate::sat::SatResult::Refuted(_) => {
+                    SAT_HANDOFF[2].fetch_add(1, Relaxed);
+                    None
+                }
+                crate::sat::SatResult::Unknown => {
+                    SAT_HANDOFF[3].fetch_add(1, Relaxed);
+                    None
+                }
+            }
+        })
     }
 
     /// Apply one option from [`Self::children`], then settle.
@@ -2256,6 +2298,14 @@ fn exact_old_bound() -> bool {
 pub static LAZY_WITNESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Lazy witnesses: offered, resolved found, resolved dead.
+/// Exact-search timeouts handed to SAT ([`StepState::sat_handoff`]): calls, witnesses, refuted, capped.
+pub static SAT_HANDOFF: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn sat_handoff_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("STEPS_SAT_HANDOFF").map_or(true, |v| v != "0"))
+}
+
 pub static LAZY_STATS: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
