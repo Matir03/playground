@@ -26,9 +26,11 @@ export T1_ARCH=${T1_ARCH:-pos:128x10} T2_ARCH=${T2_ARCH:-32x4}
 # 2026-11-10 18:55 (user, from cal1): 8 games per worker, 8 in flight; 200 visits per move at first (faster convergence; energy groups
 # need >= EMIN 200 child visits, was 800 at 800 visits).
 export N1=${N1:-200}
+# 2026-11-10 21:06 (t2cal2): tier-2 phase --rooted-tasks 8 (11.9 vs 10.7 searches/s at 16, 4.5 GB less RSS; concurrency only).
+# --rooted-inflight 16 was +25% but changes each search: pending a tier-2 target quality check.
 export SEARCH_FLAGS="--quick --quick-visited-plain --reuse-p 0.25 --reuse-level 2 --t2-take"
 export LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 LATTICE_SINK_TRUNKS=0 LATTICE_EVICT=1 LATTICE_T1_ALL=1 LATTICE_T1_MIN=100000 LATTICE_T1_WAIT_US=150000 LATTICE_T1_EPOCH_US=50000 LATTICE_T1_HOLD_IDLE=1
-export GEN_FLAGS="--workers 16 --games ${GAMES:-8} --inflight ${INFLIGHT:-8} --ramp-secs 60 --random-handicap --lattice-sessions 3 --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --t2-backfill 0"
+export GEN_FLAGS="--workers 16 --games ${GAMES:-8} --inflight ${INFLIGHT:-8} --rooted-tasks ${RTASKS:-8} --ramp-secs 60 --random-handicap --lattice-sessions 3 --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --t2-backfill 0"
 # + separators: a match's --b list splits on commas (gen 6's eval vs gen 0 broke on them)
 export PW_SPEC="pw=$PW_C/$PW_ALPHA:quickp:t1x=bp=inf+rp=0.25+rl=2+take=1:"
 echo "=== cycle start ($(date '+%m-%d %T'))" >> $D/cycle.log
