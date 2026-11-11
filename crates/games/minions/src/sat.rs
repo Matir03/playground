@@ -98,6 +98,8 @@ pub struct TurnSat {
     /// While encoding: (destination variable, friend there, its move event,
     /// the mover's move event) -- tied once every friend has its variables.
     pending_vacate: Vec<(i32, usize, usize, usize)>,
+    /// Clauses added (for the slow-call dump).
+    pub n_clauses: u64,
     /// The `tie` variables of pairs of friends' moves (indices, lower first).
     ties: Vec<(usize, usize, i32)>,
     pub calls: u64,
@@ -110,6 +112,7 @@ impl TurnSat {
     }
 
     fn clause(&mut self, c: &[i32]) {
+        self.n_clauses += 1;
         self.s.add_clause(c.iter().copied());
     }
 
@@ -138,6 +141,7 @@ impl TurnSat {
             before: Vec::new(),
             n_ev: 0,
             pending_vacate: Vec::new(),
+            n_clauses: 0,
             ties: Vec::new(),
             calls: 0,
         };
@@ -503,6 +507,7 @@ impl TurnSat {
                 None => return SatResult::Refuted(vec![f]),
             }
         }
+        let t0 = std::time::Instant::now();
         let cap = sat_conflicts();
         if cap > 0 {
             // per solve call: CaDiCaL resets its limits after each one
@@ -510,20 +515,69 @@ impl TurnSat {
         }
         match self.s.solve_with(assume.iter().map(|&(l, _)| l)) {
             Some(true) => {
+                self.dump_slow(fixes, t0.elapsed().as_secs_f64(), "sat");
                 let (spec, order) = self.model();
                 SatResult::Witness(spec, order)
             }
             None => {
                 SAT_UNKNOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.dump_slow(fixes, t0.elapsed().as_secs_f64(), "unknown");
                 SatResult::Unknown
             }
-            Some(false) => SatResult::Refuted(
-                assume
-                    .iter()
-                    .filter(|&&(l, _)| self.s.failed(l))
-                    .map(|&(_, f)| f)
-                    .collect(),
-            ),
+            Some(false) => {
+                self.dump_slow(fixes, t0.elapsed().as_secs_f64(), "unsat");
+                SatResult::Refuted(
+                    assume
+                        .iter()
+                        .filter(|&&(l, _)| self.s.failed(l))
+                        .map(|&(_, f)| f)
+                        .collect(),
+                )
+            }
+        }
+    }
+
+    /// (2026-11-11) `SAT_DUMP=<file>`: a call slower than `SAT_SLOW_SECS` (default 2) or capped appends a JSON line -- the
+    /// turn start (`Minions::encode_state`, hex), the fixes, the encoding's size and the outcome -- for offline replay
+    /// ([`tests::sat_replay`]).
+    fn dump_slow(&self, fixes: &[Fix], secs: f64, outcome: &str) {
+        static PATH: std::sync::OnceLock<Option<(String, f64)>> = std::sync::OnceLock::new();
+        let Some((path, slow)) = PATH.get_or_init(|| {
+            std::env::var("SAT_DUMP").ok().map(|p| {
+                let slow = std::env::var("SAT_SLOW_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(2.0);
+                (p, slow)
+            })
+        }) else {
+            return;
+        };
+        if secs < *slow && outcome != "unknown" {
+            return;
+        }
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let fx: Vec<serde_json::Value> = fixes
+            .iter()
+            .map(|f| match *f {
+                Fix::Move { cell, k } => serde_json::json!(["m", cell, k]),
+                Fix::Fate { cell, t } => serde_json::json!(["f", cell, t]),
+            })
+            .collect();
+        let line = serde_json::json!({
+            "base": Minions::encode_state(&self.base).iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "fixes": fx,
+            "friends": self.friends.len(),
+            "enemies": self.enemies.len(),
+            "events": self.n_ev,
+            "vars": self.nv,
+            "clauses": self.n_clauses,
+            "ties": self.ties.len(),
+            "secs": secs,
+            "outcome": outcome,
+            "cap": sat_conflicts(),
+        });
+        let _g = LOCK.lock();
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{line}");
         }
     }
 
@@ -786,6 +840,63 @@ pub fn verify(base: &MinionsState, spec: &TurnSpec, order: &[MinionsMove]) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (2026-11-11) Replays `SAT_DUMP` lines (`SAT_REPLAY=<file>`, optional `SAT_REPLAY_N` lines): re-encodes each turn start,
+    /// re-solves its fixes at the current `SAT_CONFLICTS` and prints the encoding size, the time to encode and to solve.
+    /// `cargo test --release sat_replay -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn sat_replay() {
+        let Ok(path) = std::env::var("SAT_REPLAY") else {
+            eprintln!("set SAT_REPLAY");
+            return;
+        };
+        let n: usize = std::env::var("SAT_REPLAY_N").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+        for (i, line) in std::fs::read_to_string(&path).unwrap().lines().take(n).enumerate() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            let hx = v["base"].as_str().unwrap();
+            let bytes: Vec<u8> = (0..hx.len()).step_by(2).map(|j| u8::from_str_radix(&hx[j..j + 2], 16).unwrap()).collect();
+            let base = Minions::decode_state(&bytes).unwrap();
+            let fixes: Vec<Fix> = v["fixes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| {
+                    let (c, x) = (f[1].as_u64().unwrap() as u8, f[2].as_u64().unwrap() as u8);
+                    if f[0] == "m" {
+                        Fix::Move { cell: c, k: x }
+                    } else {
+                        Fix::Fate { cell: c, t: x }
+                    }
+                })
+                .collect();
+            let t = std::time::Instant::now();
+            let mut ts = TurnSat::new(&base);
+            let enc = t.elapsed().as_secs_f64();
+            let t = std::time::Instant::now();
+            let r = ts.complete(&fixes);
+            let out = match r {
+                SatResult::Witness(w, order) => {
+                    verify(&base, &w, &order).unwrap();
+                    "sat (verified)"
+                }
+                SatResult::Refuted(_) => "unsat",
+                SatResult::Unknown => "unknown (cap)",
+            };
+            eprintln!(
+                "{i}: {} friends, {} enemies, {} events, {} vars, {} clauses, {} fixes; encode {enc:.2}s, solve {:.2}s -> {out} (dumped: {} in {:.1}s)",
+                ts.friends.len(),
+                ts.enemies.len(),
+                ts.n_ev,
+                ts.nv,
+                ts.n_clauses,
+                fixes.len(),
+                t.elapsed().as_secs_f64(),
+                v["outcome"],
+                v["secs"].as_f64().unwrap_or(0.0)
+            );
+        }
+    }
     use crate::steps::{exact_realize, Exact, StepState};
     use rand::{Rng, SeedableRng};
 

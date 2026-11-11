@@ -9,6 +9,8 @@ while ps -eo args | grep -q "^bash data/models/minions/board10/cycle.sh"; do sle
 source scripts/ort-env.sh > /dev/null
 eval "$(grep '^export' scripts/minions/board10/start_cycle.sh)"
 export MINIONS_N=10
+# slow / capped SAT calls dumped for offline replay (sat.rs tests::sat_replay)
+export SAT_DUMP=$D/cal/sat_dump.jsonl SAT_SLOW_SECS=2
 S7=scripts/minions/lattice537; VP="$PW_SPEC"vprior=100:
 ok=1
 for g in 0 12 13; do
