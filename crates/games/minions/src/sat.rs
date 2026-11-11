@@ -93,6 +93,18 @@ struct Enemy {
     ev_rem: usize,
 }
 
+/// Calls in flight under `SAT_DUMP`: start, their dump line, already dumped.
+static INFLIGHT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u64, (std::time::Instant, String, bool)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+struct InFlight(u64);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        INFLIGHT.lock().unwrap().remove(&self.0);
+    }
+}
+
 pub struct TurnSat {
     s: cadical::Solver,
     nv: i32,
@@ -515,6 +527,7 @@ impl TurnSat {
             }
         }
         let t0 = std::time::Instant::now();
+        let _inflight = self.watch(fixes);
         let cap = sat_conflicts();
         if cap > 0 {
             // per solve call: CaDiCaL resets its limits after each one
@@ -549,6 +562,68 @@ impl TurnSat {
         }
     }
 
+    /// (2026-11-11) With `SAT_DUMP`: registers this call so that a watchdog thread dumps it (outcome "running") if it is
+    /// still going after `SAT_SLOW_SECS` -- the stalled 10x10 calls never returned, caps or not, so a dump made on return
+    /// never saw them. The guard unregisters it.
+    fn watch(&self, fixes: &[Fix]) -> Option<InFlight> {
+        std::env::var_os("SAT_DUMP")?;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let line = self.dump_line(fixes, 0.0, "running");
+        INFLIGHT.lock().unwrap().insert(id, (std::time::Instant::now(), line, false));
+        STARTED.call_once(|| {
+            std::thread::spawn(|| {
+                let path = std::env::var("SAT_DUMP").unwrap();
+                let slow: f64 = std::env::var("SAT_SLOW_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(2.0);
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    let mut out = Vec::new();
+                    for (_, (t, line, done)) in INFLIGHT.lock().unwrap().iter_mut() {
+                        if !*done && t.elapsed().as_secs_f64() >= slow {
+                            *done = true;
+                            out.push(line.clone());
+                        }
+                    }
+                    if !out.is_empty() {
+                        use std::io::Write;
+                        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                            for l in out {
+                                let _ = writeln!(f, "{l}");
+                            }
+                        }
+                    }
+                }
+            });
+        });
+        Some(InFlight(id))
+    }
+
+    fn dump_line(&self, fixes: &[Fix], secs: f64, outcome: &str) -> String {
+        let fx: Vec<serde_json::Value> = fixes
+            .iter()
+            .map(|f| match *f {
+                Fix::Move { cell, k } => serde_json::json!(["m", cell, k]),
+                Fix::Fate { cell, t } => serde_json::json!(["f", cell, t]),
+            })
+            .collect();
+        serde_json::json!({
+            "base": Minions::encode_state(&self.base).iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "fixes": fx,
+            "friends": self.friends.len(),
+            "enemies": self.enemies.len(),
+            "events": self.n_ev,
+            "vars": self.nv,
+            "clauses": self.n_clauses,
+            "ties": self.ties.len(),
+            "calls": self.calls,
+            "secs": secs,
+            "outcome": outcome,
+            "cap": sat_conflicts(),
+        })
+        .to_string()
+    }
+
     /// (2026-11-11) `SAT_DUMP=<file>`: a call slower than `SAT_SLOW_SECS` (default 2) or capped appends a JSON line -- the
     /// turn start (`Minions::encode_state`, hex), the fixes, the encoding's size and the outcome -- for offline replay
     /// ([`tests::sat_replay`]).
@@ -566,26 +641,7 @@ impl TurnSat {
             return;
         }
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let fx: Vec<serde_json::Value> = fixes
-            .iter()
-            .map(|f| match *f {
-                Fix::Move { cell, k } => serde_json::json!(["m", cell, k]),
-                Fix::Fate { cell, t } => serde_json::json!(["f", cell, t]),
-            })
-            .collect();
-        let line = serde_json::json!({
-            "base": Minions::encode_state(&self.base).iter().map(|b| format!("{b:02x}")).collect::<String>(),
-            "fixes": fx,
-            "friends": self.friends.len(),
-            "enemies": self.enemies.len(),
-            "events": self.n_ev,
-            "vars": self.nv,
-            "clauses": self.n_clauses,
-            "ties": self.ties.len(),
-            "secs": secs,
-            "outcome": outcome,
-            "cap": sat_conflicts(),
-        });
+        let line = self.dump_line(fixes, secs, outcome);
         let _g = LOCK.lock();
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
