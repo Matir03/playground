@@ -57,6 +57,13 @@ pub enum SatResult {
     Unknown,
 }
 
+/// Seconds per `complete` call before giving up (`SAT_SECS`, default 10; 0 = no time cap): the conflict cap alone never
+/// fired on the late 10x10 calls that hung (25 min without an answer, 2026-11-11).
+pub fn sat_secs() -> f32 {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SAT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(10.0))
+}
+
 /// (2026-11-11) Calls that hit the conflict cap (unknown), process-wide.
 pub static SAT_UNKNOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -513,6 +520,11 @@ impl TurnSat {
             // per solve call: CaDiCaL resets its limits after each one
             let _ = self.s.set_limit("conflicts", cap);
         }
+        let secs = sat_secs();
+        if secs > 0.0 {
+            // the terminate callback's clock restarts at each solve call
+            self.s.set_callbacks(Some(cadical::Timeout::new(secs)));
+        }
         match self.s.solve_with(assume.iter().map(|&(l, _)| l)) {
             Some(true) => {
                 self.dump_slow(fixes, t0.elapsed().as_secs_f64(), "sat");
@@ -840,6 +852,173 @@ pub fn verify(base: &MinionsState, spec: &TurnSpec, order: &[MinionsMove]) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (2026-11-11) Hunts slow SAT calls on random openings (CPU only): `SAT_HUNT_POS` positions after `SAT_HUNT_TURNS`
+    /// random turns (default 40 / 22), each encoded once and asked 6 played declarations and 6 perturbed ones; prints the
+    /// encoding size and the slowest calls. With `SAT_DUMP` the slow ones are dumped for [`sat_replay`].
+    /// `cargo test --release --features board10 sat_hunt -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn sat_hunt() {
+        use rand::seq::SliceRandom;
+        let env = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (npos, turns) = (env("SAT_HUNT_POS", 40), env("SAT_HUNT_TURNS", 22) as u32);
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(env("SAT_HUNT_SEED", 5));
+        let mut all: Vec<(f64, &str, usize)> = Vec::new();
+        // SAT_HUNT_GAMES=<dir>: turn starts from lattice-gen game logs (`games/*.jsonl`, `turns[].pos`) instead, the
+        // `npos` with the most units.
+        let mut from_logs: Vec<MinionsState> = Vec::new();
+        if let Ok(dir) = std::env::var("SAT_HUNT_GAMES") {
+            for e in std::fs::read_dir(&dir).unwrap() {
+                let p = e.unwrap().path();
+                if !p.file_name().unwrap().to_string_lossy().starts_with('w') {
+                    continue;
+                }
+                for line in std::fs::read_to_string(&p).unwrap().lines() {
+                    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+                    for t in v["turns"].as_array().into_iter().flatten() {
+                        let Some(hx) = t["pos"].as_str() else { continue };
+                        let b: Vec<u8> = (0..hx.len()).step_by(2).map(|j| u8::from_str_radix(&hx[j..j + 2], 16).unwrap()).collect();
+                        if let Ok(st) = Minions::decode_state(&b) {
+                            from_logs.push(st);
+                        }
+                    }
+                }
+            }
+            let units = |s: &MinionsState| (0..NUM_CELLS as u8).filter(|&c| s.piece_at(c).is_some()).count();
+            from_logs.sort_by_key(|s| std::cmp::Reverse(units(s)));
+            from_logs.truncate(npos as usize);
+            eprintln!("{} turn starts from {dir} (most units first)", from_logs.len());
+        }
+        let npos = if from_logs.is_empty() { npos } else { from_logs.len() as u64 };
+        for g in 0..npos {
+            let real = if from_logs.is_empty() {
+                crate::selfplay::random_opening(turns, 1.0884, &mut rng).0
+            } else {
+                from_logs[g as usize].clone()
+            };
+            let mut base = StepState::begin(&real, g).base;
+            if crate::lattice::necro_kill(&StepState::begin(&real, g)).is_ok() {
+                continue;
+            }
+            // SAT_HUNT_FILL=p: each empty cell gets a copy of a random non-necromancer piece already on the board with
+            // probability p (both sides alike): denser boards than self-play reaches, for the encoding's scaling.
+            let fill: f64 = std::env::var("SAT_HUNT_FILL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            if fill > 0.0 {
+                let base = std::sync::Arc::make_mut(&mut base);
+                let pieces: Vec<u8> = (0..NUM_CELLS)
+                    .filter(|&c| base.cells[c] != 0 && !base.piece_at(c as u8).unwrap().1.stats().necromancer)
+                    .map(|c| base.cells[c])
+                    .collect();
+                for c in 0..NUM_CELLS {
+                    if base.cells[c] == 0 && !pieces.is_empty() && rng.gen_bool(fill) {
+                        base.cells[c] = pieces[rng.gen_range(0..pieces.len())];
+                    }
+                }
+            }
+            let t = std::time::Instant::now();
+            let mut ts = TurnSat::new(&base);
+            let enc = t.elapsed().as_secs_f64();
+            let mut slow = (0.0f64, "");
+            // SAT_HUNT_KILLS=q: instead, fates-only fixes declaring each killable enemy killed with probability q
+            // (6 draws), as a fates-first lattice node does: infeasible ones are damage-assignment refutations.
+            let kills: f64 = std::env::var("SAT_HUNT_KILLS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            for i in 0..12 {
+                if kills > 0.0 {
+                    if i >= 6 {
+                        break;
+                    }
+                    // among the enemies killable on their own, a random subset of size frac (i+1)/6 x kills x |K|
+                    let cand: Vec<u8> = ts.enemies.iter().filter(|e| !e.unit.stats().necromancer).map(|e| e.cell).collect();
+                    let killable: Vec<u8> = cand
+                        .into_iter()
+                        .filter(|&c| matches!(ts.complete(&[Fix::Fate { cell: c, t: TARGET_KILL }]), SatResult::Witness(..)))
+                        .collect();
+                    let m = (((i + 1) as f64 / 6.0) * kills * killable.len() as f64).ceil() as usize;
+                    let mut pick = killable.clone();
+                    pick.shuffle(&mut rng);
+                    pick.truncate(m.max(1));
+                    let fx: Vec<Fix> = pick.iter().map(|&c| Fix::Fate { cell: c, t: TARGET_KILL }).collect();
+                    eprint!("  {} killable;", killable.len());
+                    let t = std::time::Instant::now();
+                    let r = ts.complete(&fx);
+                    let el = t.elapsed().as_secs_f64();
+                    let o = match r {
+                        SatResult::Witness(..) => "sat",
+                        SatResult::Refuted(_) => "unsat",
+                        SatResult::Unknown => "unknown",
+                    };
+                    eprintln!("  {} kills -> {o} in {el:.3}s", fx.len());
+                    all.push((el, o, ts.n_ev));
+                    if el > slow.0 {
+                        slow = (el, o);
+                    }
+                    continue;
+                }
+                let Some((spec, _)) = random_turn(&base, &mut rng) else {
+                    continue;
+                };
+                let fx = if i < 6 {
+                    let p = rng.gen_range(0.0..1.0);
+                    fixes_of(&base, &spec, |_| rng.gen_bool(p)).0
+                } else {
+                    let mut q = spec;
+                    for c in 0..NUM_CELLS as u8 {
+                        if rng.gen_bool(0.15) {
+                            match base.piece_at(c) {
+                                Some((0, _)) => q.moves[c as usize] = rng.gen_range(0..N_OFFSETS as u8),
+                                Some((_, u)) => {
+                                    let st = u.stats();
+                                    let ok: Vec<u8> = [TARGET_STAY, TARGET_KILL, TARGET_UNSUMMON]
+                                        .into_iter()
+                                        .filter(|&t| !(t == TARGET_UNSUMMON && st.persistent) && !(t == TARGET_KILL && st.necromancer))
+                                        .collect();
+                                    q.targets[c as usize] = ok[rng.gen_range(0..ok.len())];
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                    let keep: Vec<bool> = (0..NUM_CELLS).map(|_| rng.gen_bool(0.6)).collect();
+                    fixes_of(&base, &q, |c| keep[c as usize])
+                        .0
+                        .into_iter()
+                        .filter(|f| !matches!(f, Fix::Move { cell, k } if MOVE_DEST[*cell as usize][*k as usize] as usize >= NUM_CELLS))
+                        .collect()
+                };
+                let t = std::time::Instant::now();
+                let r = ts.complete(&fx);
+                let el = t.elapsed().as_secs_f64();
+                let o = match r {
+                    SatResult::Witness(..) => "sat",
+                    SatResult::Refuted(_) => "unsat",
+                    SatResult::Unknown => "unknown",
+                };
+                all.push((el, o, ts.n_ev));
+                if el > slow.0 {
+                    slow = (el, o);
+                }
+            }
+            eprintln!(
+                "pos {g}: {} friends, {} enemies, {} events, {} vars, {} clauses, encode {enc:.2}s; slowest call {:.3}s ({})",
+                ts.friends.len(),
+                ts.enemies.len(),
+                ts.n_ev,
+                ts.nv,
+                ts.n_clauses,
+                slow.0,
+                slow.1
+            );
+        }
+        all.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let n = all.len().max(1);
+        eprintln!(
+            "{} calls; median {:.4}s; slowest {:?}",
+            all.len(),
+            all[n / 2].0,
+            &all[..all.len().min(10)]
+        );
+    }
 
     /// (2026-11-11) Replays `SAT_DUMP` lines (`SAT_REPLAY=<file>`, optional `SAT_REPLAY_N` lines): re-encodes each turn start,
     /// re-solves its fixes at the current `SAT_CONFLICTS` and prints the encoding size, the time to encode and to solve.
