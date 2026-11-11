@@ -4115,6 +4115,8 @@ impl Lattice {
                 self.stats.sat_refuted += 1;
                 None
             }
+            // (2026-11-11) conflict cap hit: no exact answer, so any live kid (as when the witness's choice is missing)
+            crate::sat::SatResult::Unknown => self.select(n, c_puct),
         }
     }
 

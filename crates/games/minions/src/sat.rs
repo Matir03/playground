@@ -53,6 +53,18 @@ pub enum SatResult {
     Witness(TurnSpec, Vec<MinionsMove>),
     /// No completion: the fixes whose assumptions the refutation used.
     Refuted(Vec<Fix>),
+    /// (2026-11-11) The solver hit its conflict cap ([`sat_conflicts`]) before deciding: neither a witness nor a refutation.
+    Unknown,
+}
+
+/// (2026-11-11) Calls that hit the conflict cap (unknown), process-wide.
+pub static SAT_UNKNOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Conflicts per `complete` call before giving up (`SAT_CONFLICTS`, default 50000; 0 = no cap). Uncapped, 10x10 late-game
+/// positions from random openings kept CaDiCaL busy for 25+ minutes per call (2026-11-11).
+pub fn sat_conflicts() -> i32 {
+    static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SAT_CONFLICTS").ok().and_then(|v| v.parse().ok()).unwrap_or(50_000))
 }
 
 struct Friend {
@@ -491,12 +503,21 @@ impl TurnSat {
                 None => return SatResult::Refuted(vec![f]),
             }
         }
+        let cap = sat_conflicts();
+        if cap > 0 {
+            // per solve call: CaDiCaL resets its limits after each one
+            let _ = self.s.set_limit("conflicts", cap);
+        }
         match self.s.solve_with(assume.iter().map(|&(l, _)| l)) {
             Some(true) => {
                 let (spec, order) = self.model();
                 SatResult::Witness(spec, order)
             }
-            _ => SatResult::Refuted(
+            None => {
+                SAT_UNKNOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                SatResult::Unknown
+            }
+            Some(false) => SatResult::Refuted(
                 assume
                     .iter()
                     .filter(|&&(l, _)| self.s.failed(l))
@@ -940,6 +961,7 @@ mod tests {
                     );
                 }
                 SatResult::Refuted(f) => panic!("ring of {n} refuted: {f:?}"),
+                SatResult::Unknown => panic!("ring of {n}: conflict cap"),
             }
             // The last unit stays instead: nobody can enter its cell.
             let mut stuck = fixes.clone();
@@ -986,6 +1008,7 @@ mod tests {
                     SatResult::Refuted(core) => {
                         panic!("a played declaration refuted\n{}\nfixes {fx:?}\nplayed {played:?}\ncore {core:?}", base.render())
                     }
+                    SatResult::Unknown => panic!("a played declaration hit the conflict cap\n{}", base.render()),
                 }
                 // Perturbed: random other choices for a few variables.
                 let mut q = spec;
