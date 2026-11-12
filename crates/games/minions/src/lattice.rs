@@ -712,6 +712,14 @@ pub fn follow_max() -> u32 {
 
 /// Follow descents given up at [`follow_max`], process-wide.
 pub static FOLLOW_GIVEUP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Follow steps: witness choices excluded for having no kid, and steps that still found no agreeing kid.
+pub static FOLLOW_EXCLUDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static FOLLOW_NO_KID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn follow_exclude() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("LATTICE_FOLLOW_EXCLUDE").map_or(true, |v| v != "0"))
+}
 
 /// One descent in progress: where it is, the `(node, kid)` path from where
 /// it started, and the summed log prior from the lattice's root.
@@ -4141,11 +4149,62 @@ impl Lattice {
                 }
             }
         }
-        match sat.complete(&fixes) {
+        // (2026-11-12) The witness must run through a LIVE kid. SAT knows nothing of the lattice's dead kids (taken turns,
+        // exhausted subtrees): asked with the decisions alone it kept returning a completion through a dead kid, the
+        // step then fell back to any live kid (mostly impossible options, one lattice node each to find out) and backed
+        // up into the same answer -- the 10x10 match's slow turns (31k SAT calls, 838k dead nodes in one turn). So the
+        // dead kids' choices are excluded, and when the node decides one variable, so is any choice the witness makes
+        // that no kid offers; a refutation then means no live kid has a completion: the node is exhausted.
+        // `LATTICE_FOLLOW_EXCLUDE=0`: the old query.
+        let exclude = follow_exclude();
+        let mut fixes = fixes;
+        let stage = self.nodes[n as usize].stage;
+        let not = |cell: u8, choice: u8| match stage {
+            Stage::Fates => crate::sat::Fix::NotFate { cell, t: choice },
+            _ => crate::sat::Fix::NotMove { cell, k: choice },
+        };
+        let mut one_cell = None;
+        if exclude {
+            let kids = &self.nodes[n as usize].kids;
+            fixes.extend(kids.iter().filter(|k| k.dead).map(|k| not(k.cell, k.choice)));
+            if let Some(c) = kids.first().map(|k| k.cell) {
+                if kids.iter().all(|k| k.cell == c) {
+                    one_cell = Some(c);
+                }
+            }
+        }
+        let mut tries = 0u64;
+        let r = loop {
+            let r = sat.complete(&fixes);
+            tries += 1;
+            let crate::sat::SatResult::Witness(w, _) = &r else { break r };
+            let agrees = self.nodes[n as usize].kids.iter().any(|k| {
+                !k.dead
+                    && match stage {
+                        Stage::Fates => w.targets[k.cell as usize] == k.choice,
+                        _ => w.moves[k.cell as usize] == k.choice,
+                    }
+            });
+            let Some(c) = one_cell else { break r };
+            if agrees || tries >= 64 {
+                break r;
+            }
+            FOLLOW_EXCLUDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            fixes.push(not(
+                c,
+                match stage {
+                    Stage::Fates => w.targets[c as usize],
+                    _ => w.moves[c as usize],
+                },
+            ));
+        };
+        self.stats.sat_calls += tries - 1;
+        match r {
             crate::sat::SatResult::Witness(w, _) => {
                 let Some(k) = self.agreeing_kid(n, &w) else {
                     // The witness's choice is not among the kids (an option
                     // refuted inexactly): any live kid.
+                    FOLLOW_NO_KID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return self.select(n, c_puct);
                 };
                 // (2026-11-09) an existing child keeps the state it was made with: rebuild it now if evicted (the
@@ -6131,7 +6190,12 @@ pub(crate) mod tests {
         let hx = v["base"].as_str().unwrap();
         let bytes: Vec<u8> = (0..hx.len()).step_by(2).map(|j| u8::from_str_radix(&hx[j..j + 2], 16).unwrap()).collect();
         use playground_core::Game;
-        let real = crate::game::Minions::decode_state(&bytes).unwrap();
+        let mut real = crate::game::Minions::decode_state(&bytes).unwrap();
+        // FOLLOW_BROKE=1: the mover has no money, so (nearly) one turn per attack phase -- every taken turn kills its
+        // whole attack-phase path, which the follow mode must then avoid
+        if std::env::var("FOLLOW_BROKE").is_ok_and(|v| v == "1") {
+            real.money[real.side as usize] = 0;
+        }
         eprintln!("{}", real.render());
         let start = StepState::begin(&real, 0);
         let mut l = Lattice::new(start).unwrap();
@@ -6141,6 +6205,9 @@ pub(crate) mod tests {
         l.quick_visited_plain = true;
         l.incremental = true;
         l.follow_sat_only = env("FOLLOW_SAT_ONLY", 0) == 1;
+        // FOLLOW_TAKE=1: as tier 1 uses the lattice -- each returned turn is taken (dies), the next descent must find another
+        let take = env("FOLLOW_TAKE", 0) == 1;
+        l.take_mode = take;
         let plain = env("FOLLOW_PLAIN", 0);
         for i in 0..env("FOLLOW_N", 40) {
             let mut cur = Cursor::at(0, 0.0);
@@ -6150,6 +6217,10 @@ pub(crate) mod tests {
             let r = l.descend(&HashLatticeEval, cur, 1.5);
             match r {
                 Ok((sink, _, _)) => {
+                    if take {
+                        let gone = l.take(sink).unwrap();
+                        eprintln!("  took sink {sink} (lattice exhausted: {gone}); follow give-ups {}", FOLLOW_GIVEUP.load(std::sync::atomic::Ordering::Relaxed));
+                    }
                     let s = &l.nodes[sink as usize];
                     let base = &l.start.base;
                     let full = crate::steps::exact_realize(base, &s.state().done, base.side_bb(0), base.side_bb(1), 5_000_000);

@@ -45,6 +45,11 @@ pub enum Fix {
     Move { cell: u8, k: u8 },
     /// The enemy on `cell` gets `TARGET_*` fate `t`.
     Fate { cell: u8, t: u8 },
+    /// (2026-11-12) The friend on `cell` does NOT move by offset `k` (the lattice's follow mode: a choice whose kid is
+    /// dead -- taken or exhausted -- so the witness must avoid it).
+    NotMove { cell: u8, k: u8 },
+    /// The enemy on `cell` does NOT get fate `t`.
+    NotFate { cell: u8, t: u8 },
 }
 
 pub enum SatResult {
@@ -513,21 +518,24 @@ impl TurnSat {
         let mut assume: Vec<(i32, Fix)> = Vec::with_capacity(fixes.len());
         for &f in fixes {
             let lit = match f {
-                Fix::Move { cell, k } => {
+                Fix::Move { cell, k } | Fix::NotMove { cell, k } => {
                     let d = MOVE_DEST[cell as usize][k as usize];
                     self.friends
                         .iter()
                         .find(|x| x.cell == cell)
                         .and_then(|x| x.dest.iter().find(|&&(c, _)| c == d).map(|&(_, v)| v))
                 }
-                Fix::Fate { cell, t } => self
+                Fix::Fate { cell, t } | Fix::NotFate { cell, t } => self
                     .enemies
                     .iter()
                     .find(|x| x.cell == cell)
                     .and_then(|x| (x.fate[t as usize] != 0).then_some(x.fate[t as usize])),
             };
+            let neg = matches!(f, Fix::NotMove { .. } | Fix::NotFate { .. });
             match lit {
-                Some(l) => assume.push((l, f)),
+                Some(l) => assume.push((if neg { -l } else { l }, f)),
+                // a choice the encoding does not have: excluding it changes nothing, requiring it refutes
+                None if neg => {}
                 None => return SatResult::Refuted(vec![f]),
             }
         }
@@ -617,6 +625,8 @@ impl TurnSat {
             .map(|f| match *f {
                 Fix::Move { cell, k } => serde_json::json!(["m", cell, k]),
                 Fix::Fate { cell, t } => serde_json::json!(["f", cell, t]),
+                Fix::NotMove { cell, k } => serde_json::json!(["nm", cell, k]),
+                Fix::NotFate { cell, t } => serde_json::json!(["nf", cell, t]),
             })
             .collect();
         serde_json::json!({
