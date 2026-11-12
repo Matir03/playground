@@ -6199,6 +6199,7 @@ pub(crate) mod tests {
             let mut sat = crate::sat::TurnSat::new(&start.base);
             // per stage (fates, moves): options, certified, pending, sat ok, sat refuted, sat unknown, kept, kept&refuted, dead&ok
             let mut t = [[0u64; 9]; 2];
+            let (mut vd, mut ver, mut unsound, mut shown) = ([[0u64; 3]; 2], [[0u64; 2]; 2], [0u64; 2], 0);
             let t0 = std::time::Instant::now();
             let (mut sat_s, mut res_s) = (0.0f64, 0.0f64);
             for _ in 0..env("CENSUS_WALKS", 20) {
@@ -6224,6 +6225,29 @@ pub(crate) mod tests {
                         let a = std::time::Instant::now();
                         let r = sat.complete(&crate::sat::fixes_of(&c));
                         sat_s += a.elapsed().as_secs_f64();
+                        // the budgeted exact search's own verdict, and the SAT witness replayed through the rules:
+                        // "impossible" against a verified witness is an unsound rejection
+                        let verdict = c.resolve_verdict(crate::steps::exact_budget());
+                        vd[st][verdict as usize] += 1;
+                        if let crate::sat::SatResult::Witness(w, order) = &r {
+                            let good = crate::sat::verify(&start.base, w, order).is_ok();
+                            ver[st][usize::from(good)] += 1;
+                            if good && verdict == 1 {
+                                unsound[st] += 1;
+                                if shown < 3 {
+                                    shown += 1;
+                                    eprintln!(
+                                        "UNSOUND impossible: stage {:?} idx {} fixes {:?}\n  witness order {:?}",
+                                        c.stage,
+                                        c.idx,
+                                        crate::sat::fixes_of(&c),
+                                        order
+                                    );
+                                    let big = c.resolve_verdict(50_000_000);
+                                    eprintln!("  same query with a 50M budget: verdict {big} (0 found, 1 impossible, 2 unknown)");
+                                }
+                            }
+                        }
                         let ok = match r {
                             crate::sat::SatResult::Witness(..) => Some(true),
                             crate::sat::SatResult::Refuted(_) => Some(false),
@@ -6266,6 +6290,9 @@ pub(crate) mod tests {
                     x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8]
                 );
             }
+            eprintln!(
+                "  pending options, budgeted exact verdict (found, impossible, unknown) by stage {vd:?}; SAT witnesses (failed replay, verified) {ver:?}; exact 'impossible' against a verified witness {unsound:?}"
+            );
             eprintln!(
                 "  exact search (found, impossible, unknown) {:?}; SAT hand-offs {:?}",
                 crate::steps::EXACT_STATS[..3].iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect::<Vec<_>>(),

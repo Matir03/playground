@@ -673,6 +673,23 @@ impl StepState {
         }
     }
 
+    /// The budgeted exact search's verdict on this node's decisions so far, as [`Self::resolve_witness`] asks it
+    /// (census tests): 0 found, 1 impossible, 2 unknown.
+    pub(crate) fn resolve_verdict(&self, budget: u32) -> u8 {
+        let n_fated = if self.stage == Stage::Fates { self.idx } else { self.enemies.len() };
+        let fated = self.enemies[..n_fated].iter().fold(0, |b, &x| b | bit(x));
+        let decided = if self.stage == Stage::Moves {
+            self.friends[..self.idx].iter().fold(0, |b, &x| b | bit(x))
+        } else {
+            0
+        };
+        match exact_realize(&self.base, &self.spec, decided, fated, budget) {
+            Exact::Found(..) => 0,
+            Exact::Impossible => 1,
+            Exact::Unknown => 2,
+        }
+    }
+
     /// The exact search for this node's decisions so far (the query its
     /// parent deferred under [`LAZY_WITNESS`]).
     fn resolve_witness(&self) -> Option<TurnSpec> {
