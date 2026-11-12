@@ -715,6 +715,8 @@ pub static FOLLOW_GIVEUP: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// Follow steps: witness choices excluded for having no kid, and steps that still found no agreeing kid.
 pub static FOLLOW_EXCLUDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static FOLLOW_NO_KID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Spawn-stage kids of follow steps found to lead to an existing dead node and dropped without a step.
+pub static FOLLOW_SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Nodes ended undecided (no witness, no refutation): they record no nogood.
 pub static UNDECIDED_ENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 thread_local! {
@@ -4160,6 +4162,32 @@ impl Lattice {
         let st = &self.nodes[n as usize].state();
         if matches!(st.stage, Stage::Spawns | Stage::Terminal) {
             FEV.with(|c| c.set(4));
+            // (2026-11-12) The spawn phase needs no solver, but in take mode its sets are reached in many orders: a kid
+            // not linked yet may lead to a node that is already dead (its turns all taken). The pick used to find
+            // that out one kid per step -- most follow give-ups in self-play were 600 such steps. Link every kid
+            // whose node exists and is dead now (`make_child` drops it), then pick among the rest.
+            if self.take_mode && st.stage == Stage::Spawns && follow_exclude() {
+                self.ensure_state(n);
+                let m = self.nodes[n as usize].kids.len();
+                for k in 0..m {
+                    let kid = self.nodes[n as usize].kids[k];
+                    if kid.dead || kid.node != NONE {
+                        continue;
+                    }
+                    let Ok((key, _)) = self.child_state(n, k) else { continue };
+                    if let Some(id) = self.index.get(&self.nodes, &key) {
+                        if self.nodes[id as usize].kind == Kind::Dead {
+                            FOLLOW_SWEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if self.child(n, k).is_err() {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                if self.nodes[n as usize].kind == Kind::Dead {
+                    return None;
+                }
+            }
             return self.select(n, c_puct);
         }
         let own = *st.witness();
