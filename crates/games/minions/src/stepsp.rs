@@ -1812,11 +1812,23 @@ pub fn lattice_turn_logged(
                 .map(|l| l.nodes.len())
                 .sum();
             eprintln!(
-                "slow turn: {el:.1}s, turn {}, {} tier-1 nodes, {} root children, {nodes} lattice nodes; lazy {:?}\n{}",
+                "slow turn: {el:.1}s, turn {}, {} tier-1 nodes, {} root children, {nodes} lattice nodes; lazy {:?}; exact (found, impossible, unknown, ns) {:?}; exact sites {:?}; sat hand-offs {:?}; wit resolve {:?}; follow give-ups {}; lattices (expansions, dead, sat calls, sat refuted, quick chains, quick commits) {:?}\n{}",
                 real.turn,
                 t.nodes.len(),
                 t.nodes[0].children.len(),
                 crate::steps::LAZY_STATS.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect::<Vec<_>>(),
+                crate::steps::EXACT_STATS.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect::<Vec<_>>(),
+                crate::steps::EXACT_SITES.iter().map(|x| (x[0].load(std::sync::atomic::Ordering::Relaxed), x[1].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000)).collect::<Vec<_>>(),
+                crate::steps::SAT_HANDOFF.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect::<Vec<_>>(),
+                crate::lattice::WIT_RESOLVE.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect::<Vec<_>>(),
+                crate::lattice::FOLLOW_GIVEUP.load(std::sync::atomic::Ordering::Relaxed),
+                t.nodes.iter().filter_map(|n| n.lattice.as_ref()).fold([0u64; 6], |mut a, l| {
+                    let x = &l.stats;
+                    for (i, v) in [x.expansions, x.dead, x.sat_calls, x.sat_refuted, x.quick_chains, x.quick_commits].into_iter().enumerate() {
+                        a[i] += v as u64;
+                    }
+                    a
+                }),
                 real.render()
             );
         }
