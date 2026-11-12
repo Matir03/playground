@@ -343,7 +343,9 @@ impl Flow {
     /// Max flow from `s` to `t`; afterwards `reach_from(s)` is a minimum cut's source side.
     fn run(&mut self, s: usize, t: usize) -> u32 {
         let mut total = 0;
-        loop {
+        // every augmentation carries at least one unit out of the source
+        let out: u32 = self.head[s].iter().map(|&ei| self.cap[ei]).sum();
+        for _ in 0..=out {
             let mut prev = vec![usize::MAX; self.head.len()];
             prev[s] = usize::MAX - 1;
             let mut queue = std::collections::VecDeque::from([s]);
@@ -379,6 +381,7 @@ impl Flow {
             }
             total += b;
         }
+        total
     }
     fn reach_from(&self, s: usize) -> Vec<bool> {
         let mut seen = vec![false; self.head.len()];
@@ -452,6 +455,9 @@ fn deficiency(root: &Root, q: &Query, targets: &[(usize, Mode)], open_bb: Bb) ->
     let mut slots = Vec::new();
     // damage bound bookkeeping: per target, per friend its best damage
     let mut best: Vec<Vec<(usize, u32)>> = Vec::with_capacity(nt);
+    // per target: its fewest attackers and its slots (for the cover certificate)
+    let mut ms: Vec<u32> = Vec::with_capacity(nt);
+    let mut tslots: Vec<Vec<(usize, u8)>> = Vec::with_capacity(nt);
     for (ti, &(e, mode)) in targets.iter().enumerate() {
         relaxed_slots(root, q, e, mode, open_bb, stays, &mut slots);
         // the fewest attackers: best damage per distinct friend, largest first
@@ -482,6 +488,8 @@ fn deficiency(root: &Root, q: &Query, targets: &[(usize, Mode)], open_bb: Bb) ->
             return Some(Reason::Deficient(vec![e]));
         }
         demand += m;
+        ms.push(m);
+        tslots.push(slots.iter().map(|s| (s.0, s.1)).collect());
         g.add(tgt_base + ti, 1, m);
         for &(f, h, _) in &slots {
             if !friend_edge[f] {
@@ -529,9 +537,44 @@ fn deficiency(root: &Root, q: &Query, targets: &[(usize, Mode)], open_bb: Bb) ->
         }
         let v = h2.run(0, 1);
         if v < demand {
+            // The minimum cut as a cover certificate (Lean: `cover_bound`): the targets T on the sink side; friends A
+            // cut off from the source or with a cut edge to a hex; hexes B whose gate is cut off from them, or whose
+            // gate reaches a target of T. Every slot of T crosses the cut, so A and B meet it, and |A| + |B| is at most
+            // the cut's value less the source-side targets' demand, so below what T needs. Checked before it is used:
+            // the rejection rests on the check, not on the flow code.
             let side = h2.reach_from(0);
-            let bad: Vec<usize> = (0..nt).filter(|&ti| side[tgt_base + ti]).map(|ti| targets[ti].0).collect();
-            return Some(Reason::Deficient(if bad.is_empty() { targets.iter().map(|t| t.0).collect() } else { bad }));
+            let tset: Vec<usize> = (0..nt).filter(|&ti| !side[tgt_base + ti]).collect();
+            let mut a = vec![false; nf];
+            for f in 0..nf {
+                if friend_edge[f] && !side[2 + f] {
+                    a[f] = true;
+                }
+            }
+            for &(f, h) in &fh_seen {
+                if side[2 + f] && !side[hex_base + h as usize] {
+                    a[f] = true;
+                }
+            }
+            let mut b: Bb = 0;
+            for h in 0..NUM_CELLS {
+                if hex_edge[h] && side[hex_base + h] && !side[gate_base + h] {
+                    b |= bit(h as u8);
+                }
+            }
+            for &ti in &tset {
+                for &(_, h) in &tslots[ti] {
+                    if side[gate_base + h as usize] {
+                        b |= bit(h);
+                    }
+                }
+            }
+            let covered = tset.iter().all(|&ti| tslots[ti].iter().all(|&(f, h)| a[f] || has(b, h)));
+            let lhs: u32 = tset.iter().map(|&ti| ms[ti]).sum();
+            let rhs = a.iter().filter(|&&x| x).count() as u32 + b.count_ones();
+            if covered && lhs > rhs {
+                return Some(Reason::Deficient(tset.iter().map(|&ti| targets[ti].0).collect()));
+            }
+            debug_assert!(false, "a minimum cut without a cover certificate");
         }
         v
     };
@@ -1007,7 +1050,8 @@ fn construct_in(root: &Root, q: &Query, targets: &[(usize, Mode)], layer: &[u8],
             return Err("no hex to step aside to");
         };
         d.taken |= bit(c);
-        loop {
+        // the chain back to `f` along the search tree: each friend at most once
+        for _ in 0..nf {
             move_needs(root, x, c, bb, &mut need);
             d.deps[ne + x] = need.clone();
             d.fin[x] = Some(c);
@@ -1036,13 +1080,14 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
     let mut gone = vec![false; ne];
     let me = root.base.side;
     let group = |e: usize| (0..nf).filter(move |&f| d.attack[f] == Some(e));
-    loop {
+    // every round but the last moves a friend or completes a target (Lean: `scheduleCost`)
+    for _round in 0..=nf + ne {
         if s.winner != 0 {
             break;
         }
         let mut progress = false;
-        // single moves to a free hex
-        loop {
+        // single moves to a free hex, one friend per pass
+        for _ in 0..nf {
             let mut any = false;
             let enemies = s.side_bb(1 - me);
             let empty = s.empty_bb();
@@ -1392,10 +1437,8 @@ pub fn decide(root: &Root, q: &Query) -> Verdict {
                 return Verdict::Reject(Reason::MoverUnreachable(f));
             }
         }
-        if let Some(r) = deficiency(root, q, &targets, all_dead) {
-            return Verdict::Reject(r);
-        }
     }
+    // accept first (most nodes are legal); the costlier rejections only when the construction fails
     match construct(root, q, &targets, &layer, all_dead, false) {
         Ok(p) => Verdict::Accept(Box::new(p)),
         Err(w) => {
@@ -1405,6 +1448,9 @@ pub fn decide(root: &Root, q: &Query) -> Verdict {
                 }
             }
             if !necro_open {
+                if let Some(r) = deficiency(root, q, &targets, all_dead) {
+                    return Verdict::Reject(r);
+                }
                 if let Some(r) = implied_reject(root, q, &targets, all_dead) {
                     return Verdict::Reject(r);
                 }
@@ -1642,6 +1688,7 @@ mod tests {
         let mut unsound = 0u64;
         let mut reasons: std::collections::BTreeMap<String, u64> = Default::default();
         let (mut t_new, mut t_sat, mut n_q) = (0.0f64, 0.0f64, 0u64);
+        let nosat = std::env::var("LEGAL_NOSAT").is_ok();
         let mut shown = 0;
         let mut shown_u = 0;
         for (pi, real) in starts.iter().enumerate() {
@@ -1651,7 +1698,7 @@ mod tests {
             let st0 = StepState::begin(real, pi as u64);
             let base = st0.base.clone();
             let root = Root::new(&base);
-            let mut sat = TurnSat::new(&base);
+            let mut sat = if nosat { None } else { Some(TurnSat::new(&base)) };
             for _ in 0..walks {
                 let mut q = Query::open(&root);
                 // variables in the lattice's order
@@ -1692,7 +1739,16 @@ mod tests {
                         let v = decide(&root, &k);
                         t_new += t0.elapsed().as_secs_f64();
                         let t1 = std::time::Instant::now();
-                        let sr = sat.complete(&fixes(&root, &k));
+                        // LEGAL_NOSAT=1: timing only -- no SAT truth (walks follow accepted kids)
+                        let sr = if nosat {
+                            if matches!(v, Verdict::Accept(_)) {
+                                SatResult::Witness(TurnSpec::empty(), Vec::new())
+                            } else {
+                                SatResult::Unknown
+                            }
+                        } else {
+                            sat.as_mut().unwrap().complete(&fixes(&root, &k))
+                        };
                         let truth = matches!(sr, SatResult::Witness(..));
                         let empty_order = Vec::new();
                         let order = match &sr {
@@ -1728,7 +1784,7 @@ mod tests {
                         cnt[stage][v.tag() as usize] += 1;
                         sat_yes[stage][v.tag() as usize] += u64::from(truth);
                         let bad = match &v {
-                            Verdict::Accept(p) => !replay_ok(&root, &k, p),
+                            Verdict::Accept(p) => !nosat && !replay_ok(&root, &k, p),
                             Verdict::Reject(_) => truth,
                             Verdict::Undecided(_) => false,
                         };
