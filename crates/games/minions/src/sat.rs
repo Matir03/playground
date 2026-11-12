@@ -66,6 +66,11 @@ pub fn sat_secs() -> f32 {
 
 /// (2026-11-11) Calls that hit the conflict cap (unknown), process-wide.
 pub static SAT_UNKNOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `complete` models dropped for a simultaneous ring longer than [`crate::game::MAX_CYCLE`] (returned as `Unknown`).
+pub static SAT_LONG_RING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    static LONG_RING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Conflicts per `complete` call before giving up (`SAT_CONFLICTS`, default 50000; 0 = no cap). Uncapped, 10x10 late-game
 /// positions from random openings kept CaDiCaL busy for 25+ minutes per call (2026-11-11).
@@ -541,7 +546,14 @@ impl TurnSat {
         match self.s.solve_with(assume.iter().map(|&(l, _)| l)) {
             Some(true) => {
                 self.dump_slow(fixes, t0.elapsed().as_secs_f64(), "sat");
+                LONG_RING.with(|c| c.set(false));
                 let (spec, order) = self.model();
+                if LONG_RING.with(|c| c.get()) {
+                    // (2026-11-12) the model moves a ring of more than MAX_CYCLE units at once: not an action the
+                    // engine takes (gen 20 on 10x10 panicked on a ring of 17). Undecided, not a witness.
+                    SAT_LONG_RING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return SatResult::Unknown;
+                }
                 SatResult::Witness(spec, order)
             }
             None => {
@@ -783,6 +795,10 @@ fn group_moves(group: &[(u8, u8)]) -> Vec<MinionsMove> {
             x = left.iter().find(|&&(a, _)| a == x).expect("a ring").1;
         }
         left.retain(|&(a, _)| !ring.contains(&a));
+        if ring.len() > crate::game::MAX_CYCLE {
+            LONG_RING.with(|c| c.set(true));
+            continue;
+        }
         out.push(MinionsMove::cycle(&ring));
     }
     out

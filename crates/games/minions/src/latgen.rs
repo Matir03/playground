@@ -4405,8 +4405,9 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         crate::steps::RELAXED_DP_STATS[2].load(Relaxed) as f64 * 1e-9
     );
     eprintln!(
-        "  exact-search timeouts handed to SAT: {:?} (calls, witness, refuted, capped)",
-        crate::steps::SAT_HANDOFF.iter().map(|x| x.load(Relaxed)).collect::<Vec<_>>()
+        "  exact-search timeouts handed to SAT: {:?} (calls, witness, refuted, capped); long-ring models {}",
+        crate::steps::SAT_HANDOFF.iter().map(|x| x.load(Relaxed)).collect::<Vec<_>>(),
+        crate::sat::SAT_LONG_RING.load(Relaxed)
     );
     eprintln!(
         "  plan hand-offs to the atomic search: found {} ({:.1}s) impossible {} ({:.1}s) unknown {} ({:.1}s)",
