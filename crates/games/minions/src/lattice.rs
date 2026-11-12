@@ -6170,6 +6170,110 @@ pub(crate) mod tests {
         }
     }
 
+    /// (2026-11-12) What the lazily offered options of a captured position are: random walks down the step tree from
+    /// each `LAZY_CENSUS` report's turn start (`T1_ROOT_STUCK` lines); at every node each option is applied and, when its
+    /// witness is pending, judged by the exact SAT check and by `resolve_pending` (the budgeted exact search; run with
+    /// `STEPS_SAT_HANDOFF=0` to see its verdict alone). Prints per stage: options, certified at offer, pending, and of the
+    /// pending the SAT-feasible / SAT-refuted / resolve-kept counts and disagreements.
+    /// `MINIONS_N=10 LAZY_CENSUS=<file> [CENSUS_POS=4 CENSUS_WALKS=20] cargo test --release --features board10 lazy_census -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn lazy_census() {
+        use playground_core::Game;
+        use rand::{Rng, SeedableRng};
+        crate::steps::LAZY_WITNESS.store(true, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::var("LAZY_CENSUS").expect("LAZY_CENSUS");
+        let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        for line in text.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            let hx = v["base"].as_str().unwrap().to_string();
+            if !seen.insert(hx.clone()) || seen.len() > env("CENSUS_POS", 4) {
+                continue;
+            }
+            let bytes: Vec<u8> = (0..hx.len()).step_by(2).map(|j| u8::from_str_radix(&hx[j..j + 2], 16).unwrap()).collect();
+            let real = crate::game::Minions::decode_state(&bytes).unwrap();
+            let start = StepState::begin(&real, 0);
+            let mut sat = crate::sat::TurnSat::new(&start.base);
+            // per stage (fates, moves): options, certified, pending, sat ok, sat refuted, sat unknown, kept, kept&refuted, dead&ok
+            let mut t = [[0u64; 9]; 2];
+            let t0 = std::time::Instant::now();
+            let (mut sat_s, mut res_s) = (0.0f64, 0.0f64);
+            for _ in 0..env("CENSUS_WALKS", 20) {
+                let mut s = start.clone();
+                loop {
+                    let st = match s.stage {
+                        Stage::Fates => 0,
+                        Stage::Moves => 1,
+                        _ => break,
+                    };
+                    let kids = s.children();
+                    let mut live = Vec::new();
+                    for &k in &kids {
+                        let mut c = s.clone();
+                        c.apply(k);
+                        t[st][0] += 1;
+                        if !crate::steps::witness_is_pending(c.witness()) {
+                            t[st][1] += 1;
+                            live.push(c);
+                            continue;
+                        }
+                        t[st][2] += 1;
+                        let a = std::time::Instant::now();
+                        let r = sat.complete(&crate::sat::fixes_of(&c));
+                        sat_s += a.elapsed().as_secs_f64();
+                        let ok = match r {
+                            crate::sat::SatResult::Witness(..) => Some(true),
+                            crate::sat::SatResult::Refuted(_) => Some(false),
+                            crate::sat::SatResult::Unknown => None,
+                        };
+                        t[st][3 + match ok {
+                            Some(true) => 0,
+                            Some(false) => 1,
+                            None => 2,
+                        }] += 1;
+                        let a = std::time::Instant::now();
+                        let kept = c.resolve_pending();
+                        res_s += a.elapsed().as_secs_f64();
+                        t[st][6] += u64::from(kept);
+                        t[st][7] += u64::from(kept && ok == Some(false));
+                        t[st][8] += u64::from(!kept && ok == Some(true));
+                        if kept {
+                            live.push(c);
+                        }
+                    }
+                    if live.is_empty() {
+                        break;
+                    }
+                    s = live.swap_remove(rng.gen_range(0..live.len()));
+                }
+            }
+            eprintln!(
+                "turn {} ({} friends, {} enemies), {:.1}s (sat {:.1}s, resolve {:.1}s):",
+                v["turn"],
+                start.friends.len(),
+                start.enemies.len(),
+                t0.elapsed().as_secs_f64(),
+                sat_s,
+                res_s
+            );
+            for (i, nm) in ["fates", "moves"].iter().enumerate() {
+                let x = t[i];
+                eprintln!(
+                    "  {nm}: options {} certified {} pending {} | pending: SAT feasible {} refuted {} unknown {}; resolve kept {} (kept but SAT-refuted {}, killed but SAT-feasible {})",
+                    x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8]
+                );
+            }
+            eprintln!(
+                "  exact search (found, impossible, unknown) {:?}; SAT hand-offs {:?}",
+                crate::steps::EXACT_STATS[..3].iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect::<Vec<_>>(),
+                crate::steps::SAT_HANDOFF.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect::<Vec<_>>()
+            );
+        }
+    }
+
     pub(crate) struct HashLatticeEval;
 
     fn h(v: &crate::steps::View, salt: u64) -> u64 {
