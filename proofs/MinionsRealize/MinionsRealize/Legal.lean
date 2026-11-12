@@ -74,6 +74,13 @@ structure Run where
   stay_ok : ∀ e ∈ R, G.stay e = false
   remove_ok : ∀ e, G.remove e = true → e ∈ R
   dest_ok : ∀ u h, G.dest u = some h → G.opens u h R = true
+  /-- Where every friend ends the turn: distinct hexes, each reachable with `R` gone (a friend that stays ends on its
+  own hex, which always opens), an attacker where it attacked from, a committed friend on its hex. -/
+  fin : U → H
+  fin_inj : Function.Injective fin
+  fin_opens : ∀ u, G.opens u (fin u) R = true
+  fin_atk : ∀ u h e, atk u = some (h, e) → fin u = h
+  fin_dest : ∀ u h, G.dest u = some h → fin u = h
 
 /-- The node has a legal completion (in the relaxed sense). -/
 def Feasible : Prop := Nonempty (Run G)
@@ -396,6 +403,11 @@ def Run.toStay (r : Run G) {x : E} (hx : x ∉ r.R) : Run (G.withStay x) where
     simp [Geo.withStay, hne, r.stay_ok e he]
   remove_ok := r.remove_ok
   dest_ok := r.dest_ok
+  fin := r.fin
+  fin_inj := r.fin_inj
+  fin_opens := r.fin_opens
+  fin_atk := r.fin_atk
+  fin_dest := r.fin_dest
 
 /-- **Implied by layers** (`legal::implied_reject`): if with `x` made to stay some removed enemy `e` falls out of
 the layers, every run removes `x`. -/
@@ -412,12 +424,18 @@ theorem implied_of_mover (r : Run G) {u : U} {h : H} {x : E} (hd : G.dest u = so
 
 variable (G) in
 /-- What the bounded search looks for: each friend at most one target of `T` through a slot, distinct hexes, every
-target of `T` receiving what it needs. -/
+target of `T` receiving what it needs; and every friend a distinct final hex it can reach with the layered enemies
+gone, not another friend's committed hex (its own if committed), an attacker's where it attacks from (the leaf's
+bipartite matching). -/
 structure Assign (T : Finset E) where
   atk : U → Option (H × E)
   hex_inj : ∀ u v h e e', atk u = some (h, e) → atk v = some (h, e') → u = v
   slot_ok : ∀ u h e, atk u = some (h, e) → e ∈ T ∧ slot G u h e
   enough : ∀ e ∈ T, G.need e ≤ ∑ u, dealt G atk u e
+  fin : U → H
+  fin_inj : Function.Injective fin
+  fin_ok : ∀ u, G.opens u (fin u) (lfp G) = true ∧ ∀ v, G.dest v = some (fin u) → v = u
+  fin_atk : ∀ u h e, atk u = some (h, e) → fin u = h
 
 /-- Every run restricts to an assignment for any set of enemies it removes: so when the search shows there is none
 for the committed and implied removals, the node has no legal completion. -/
@@ -466,6 +484,21 @@ def Run.assign (r : Run G) {T : Finset E} (hT : T ⊆ r.R) : Assign G T where
             exact hc ⟨he, Nat.pos_of_ne_zero h0⟩
           simp [this, ha]
         · simp [he1, ha]
+  fin := r.fin
+  fin_inj := r.fin_inj
+  fin_ok u := by
+    refine ⟨G.opens_mono u _ _ _ (fun e he => mem_lfp r e he) (r.fin_opens u), fun v hv => ?_⟩
+    exact r.fin_inj ((r.fin_dest v _ hv).trans rfl)
+  fin_atk u h e hu := by
+    cases ha : r.atk u with
+    | none => simp [ha] at hu
+    | some p =>
+      obtain ⟨h1, e1⟩ := p
+      simp only [ha] at hu
+      split_ifs at hu
+      simp only [Option.some.injEq, Prod.mk.injEq] at hu
+      obtain ⟨rfl, rfl⟩ := hu
+      exact r.fin_atk u _ _ ha
 
 theorem infeasible_of_no_assign {T : Finset E} (hT : ∀ r : Run G, T ⊆ r.R) (h : IsEmpty (Assign G T)) :
     ¬ Feasible G := fun ⟨r⟩ => h.false (r.assign (hT r))
@@ -529,8 +562,10 @@ def flowCost : ℕ :=
 /-- `implied_reject`: each enemy enters the work list once, gathers its candidates, and tests each with one layer
 computation. -/
 def impliedCost : ℕ := E * (6 * F * PATHS + E * layersCost F E)
-/-- `relaxed_assignment`: the targets' slots, then at most `RELAXED_BUDGET` search nodes. -/
-def relaxedCost : ℕ := E * 6 * F * PATHS + RELAXED_BUDGET * (6 * F + 1)
+/-- `relaxed_assignment`: the targets' slots and the friends' final-hex lists, then at most `RELAXED_BUDGET` search
+nodes (a node: a slot choice, or one friend's augmenting search in a leaf's matching, over its hexes and the friends
+holding them). -/
+def relaxedCost : ℕ := E * 6 * F * PATHS + F * DESTS * (PATHS + F) + RELAXED_BUDGET * (6 * F + DESTS * F + 1)
 
 /-- One decision, after the turn start's `Root`: the layers, the cheap checks, `construct` (twice when the enemy
 necromancer may be killed instead), then the rejections that only run when it fails. -/

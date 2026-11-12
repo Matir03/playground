@@ -1339,8 +1339,27 @@ fn relaxed_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
     }
     // most constrained first
     per.sort_by_key(|(n, v)| (v.len(), std::cmp::Reverse(*n)));
+    // Final hexes (Lean: `Run.fin`): every friend ends on its own hex, reachable with the layered enemies gone, not
+    // where an enemy committed to stay stands, not another friend's committed hex; a committed friend on its own;
+    // an attacker where it attacks from. Checked at each leaf as a bipartite matching of the other friends.
+    let nf = root.friends.len();
+    let homes: Vec<Vec<u8>> = (0..nf)
+        .map(|f| match q.dest[f] {
+            Some(c) => vec![c],
+            None => root.reach[f]
+                .iter()
+                .filter(|d| {
+                    !has(stays, d.cell)
+                        && !q.dest.iter().any(|x| *x == Some(d.cell))
+                        && d.blockers.iter().any(|&b| b & !all_dead == 0)
+                })
+                .map(|d| d.cell)
+                .collect(),
+        })
+        .collect();
     struct S<'a> {
         per: &'a [(u32, Vec<(usize, u8, u32)>)],
+        homes: &'a [Vec<u8>],
         used_f: Vec<bool>,
         used_h: Bb,
         nodes: u32,
@@ -1348,9 +1367,39 @@ fn relaxed_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
     }
     fn target(s: &mut S, t: usize) -> bool {
         if t == s.per.len() {
-            return true;
+            return homes_match(s);
         }
         group(s, t, 0, 0)
+    }
+    // Kuhn's augmenting paths: each non-attacking friend a distinct hex outside the attackers'
+    fn homes_match(s: &mut S) -> bool {
+        let nf = s.homes.len();
+        let mut owner = [u16::MAX; NUM_CELLS];
+        fn aug(s: &S, f: usize, seen: &mut Bb, owner: &mut [u16; NUM_CELLS]) -> bool {
+            for &c in &s.homes[f] {
+                if has(s.used_h, c) || has(*seen, c) {
+                    continue;
+                }
+                *seen |= bit(c);
+                let o = owner[c as usize];
+                if o == u16::MAX || aug(s, o as usize, seen, owner) {
+                    owner[c as usize] = f as u16;
+                    return true;
+                }
+            }
+            false
+        }
+        for f in 0..nf {
+            if s.used_f[f] {
+                continue;
+            }
+            s.nodes += 1;
+            let mut seen: Bb = 0;
+            if !aug(s, f, &mut seen, &mut owner) {
+                return false;
+            }
+        }
+        true
     }
     // choose attackers for target t among its slots from index i on, with `acc` so far
     fn group(s: &mut S, t: usize, i: usize, acc: u32) -> bool {
@@ -1386,7 +1435,7 @@ fn relaxed_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
         }
         false
     }
-    let mut st = S { per: &per, used_f: vec![false; root.friends.len()], used_h: 0, nodes: 0, out: false };
+    let mut st = S { per: &per, homes: &homes, used_f: vec![false; nf], used_h: 0, nodes: 0, out: false };
     let found = target(&mut st, 0);
     if found {
         Some(true)
