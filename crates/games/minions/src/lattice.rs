@@ -715,6 +715,9 @@ pub static FOLLOW_GIVEUP: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// Follow steps: witness choices excluded for having no kid, and steps that still found no agreeing kid.
 pub static FOLLOW_EXCLUDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static FOLLOW_NO_KID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    static FEV: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
 
 fn follow_exclude() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -734,6 +737,9 @@ pub struct Cursor {
     pub follow: bool,
     /// Follow-mode steps (SAT calls) this descent has made ([`follow_max`]).
     follow_calls: u32,
+    /// follow-step events (diagnostics): own witness, SAT witness, SAT witness without a kid, refuted, spawn-stage pick,
+    /// SAT unknown, backtracks from dead nodes, taken sinks met
+    fev: [u32; 8],
     /// The node holding this descent's virtual loss (`NONE`: none yet).
     vl: u32,
     /// Quick mode: whether the node the descent is at has no completed
@@ -765,6 +771,7 @@ impl Cursor {
             lp,
             follow: false,
             follow_calls: 0,
+            fev: [0; 8],
             vl: NONE,
             fresh: None,
             shadow: Vec::new(),
@@ -3806,6 +3813,9 @@ impl Lattice {
                         use std::sync::atomic::Ordering::Relaxed;
                         let nd = &self.nodes[n as usize];
                         BACKTRACK[0].fetch_add(1, Relaxed);
+                        if cur.follow {
+                            cur.fev[6] += 1;
+                        }
                         if nd.born > cur.born {
                             BACKTRACK[1].fetch_add(1, Relaxed);
                         }
@@ -3845,6 +3855,9 @@ impl Lattice {
                     {
                         // already returned, or a transposition of a taken turn: take it, the descent goes on
                         TAKE_ON_ARRIVAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if cur.follow {
+                            cur.fev[7] += 1;
+                        }
                         self.take(n)?;
                         continue;
                     }
@@ -4063,11 +4076,27 @@ impl Lattice {
                     // past `follow_max` steps the descent ends as if no new turn were left (tier 1 stops widening there).
                     cur.follow_calls += 1;
                     if self.take_mode && cur.follow_calls > follow_max() {
+                        if FOLLOW_GIVEUP.load(std::sync::atomic::Ordering::Relaxed) < 40 {
+                            let nd = &self.nodes[n as usize];
+                            eprintln!(
+                                "follow give-up: events (own, sat, sat no kid, refuted, spawn pick, unknown, backtracks, taken sinks) {:?}; path {} at stage {:?}; node kids {} live {}; lattice nodes {} taken {} dead {}",
+                                cur.fev,
+                                cur.path.len(),
+                                nd.stage,
+                                nd.kids.len(),
+                                nd.kids.iter().filter(|k| !k.dead).count(),
+                                self.nodes.len(),
+                                self.stats.taken,
+                                self.stats.dead
+                            );
+                        }
                         FOLLOW_GIVEUP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         self.move_vl(cur, NONE);
                         return Ok(Need::Dead);
                     }
-                    self.follow_kid(n, c_puct)
+                    let r = self.follow_kid(n, c_puct);
+                    cur.fev[FEV.with(|c| c.get()) as usize] += 1;
+                    r
                 } else {
                     if self.shadow_quick {
                         self.shadow_at(n, cur);
@@ -4113,11 +4142,13 @@ impl Lattice {
     fn follow_kid(&mut self, n: u32, c_puct: f32) -> Option<usize> {
         let st = &self.nodes[n as usize].state();
         if matches!(st.stage, Stage::Spawns | Stage::Terminal) {
+            FEV.with(|c| c.set(4));
             return self.select(n, c_puct);
         }
         let own = *st.witness();
         if !self.follow_sat_only && !crate::steps::witness_is_pending(&own) {
             if let Some(k) = self.agreeing_kid(n, &own) {
+                FEV.with(|c| c.set(0));
                 return Some(k);
             }
         }
@@ -4205,8 +4236,10 @@ impl Lattice {
                     // The witness's choice is not among the kids (an option
                     // refuted inexactly): any live kid.
                     FOLLOW_NO_KID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    FEV.with(|c| c.set(2));
                     return self.select(n, c_puct);
                 };
+                FEV.with(|c| c.set(1));
                 // (2026-11-09) an existing child keeps the state it was made with: rebuild it now if evicted (the
                 // rebuild reads this record) and pin it, since its rebuild would no longer match
                 let c = self.nodes[n as usize].kids[k].node;
@@ -4219,10 +4252,14 @@ impl Lattice {
             }
             crate::sat::SatResult::Refuted(_) => {
                 self.stats.sat_refuted += 1;
+                FEV.with(|c| c.set(3));
                 None
             }
             // (2026-11-11) conflict cap hit: no exact answer, so any live kid (as when the witness's choice is missing)
-            crate::sat::SatResult::Unknown => self.select(n, c_puct),
+            crate::sat::SatResult::Unknown => {
+                FEV.with(|c| c.set(5));
+                self.select(n, c_puct)
+            }
         }
     }
 
