@@ -715,6 +715,8 @@ pub static FOLLOW_GIVEUP: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// Follow steps: witness choices excluded for having no kid, and steps that still found no agreeing kid.
 pub static FOLLOW_EXCLUDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static FOLLOW_NO_KID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Nodes ended undecided (no witness, no refutation): they record no nogood.
+pub static UNDECIDED_ENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 thread_local! {
     static FEV: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
@@ -907,6 +909,8 @@ pub struct Lattice {
     /// The exact SAT check of this turn ([`crate::sat`]), built on first
     /// use: the follow mode's fallback.
     sat: Option<Box<crate::sat::TurnSat>>,
+    /// A node about to be killed as undecided (see `prep_begin`): its kill records no nogood.
+    no_nogood: Option<u32>,
     /// Follow mode always asks SAT, even past a verified own witness
     /// (tests).
     pub follow_sat_only: bool,
@@ -1711,6 +1715,7 @@ impl Lattice {
             nogoods: Vec::new(),
             terminal: None,
             sat: None,
+            no_nogood: None,
             follow_sat_only: false,
             stats: LatticeStats::default(),
             random_order: false,
@@ -2207,6 +2212,13 @@ impl Lattice {
             WIT_RESOLVE[2].fetch_add(t_res.elapsed().as_nanos() as u64, Relaxed);
         }
         if !ok {
+            // (2026-11-12, user: unknown is not a refutation) ended without an answer (the exact search out of budget
+            // and SAT capped or returning an over-long ring): the node still ends here -- it has no witness to offer
+            // options from -- but as "undecided": no nogood is recorded, so no other node dies on its account.
+            if crate::steps::take_undecided() {
+                UNDECIDED_ENDS.fetch_add(1, Relaxed);
+                self.no_nogood = Some(n);
+            }
             return Ok(Err(false));
         }
         let node = &self.nodes[n as usize];
@@ -2913,7 +2925,12 @@ impl Lattice {
             }
             let nd = &self.nodes[x as usize];
             // No completion: every node including these commitments is dead.
+            let undecided = self.no_nogood == Some(x);
+            if undecided {
+                self.no_nogood = None;
+            }
             if !self.taking
+                && !undecided
                 && nd.kind == Kind::Inner
                 && matches!(nd.stage, Stage::Fates | Stage::Moves)
                 && self.nogoods.len() < nogood_cap()

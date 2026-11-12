@@ -756,6 +756,7 @@ impl StepState {
                 }
                 crate::sat::SatResult::Unknown => {
                     SAT_HANDOFF[3].fetch_add(1, Relaxed);
+                    UNDECIDED.with(|c| c.set(true));
                     None
                 }
             }
@@ -2317,6 +2318,16 @@ pub static LAZY_WITNESS: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// Lazy witnesses: offered, resolved found, resolved dead.
 /// Exact-search timeouts handed to SAT ([`StepState::sat_handoff`]): calls, witnesses, refuted, capped.
 pub static SAT_HANDOFF: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+thread_local! {
+    static UNDECIDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread's last failed [`StepState::resolve_pending`] ended undecided (SAT gave no answer) rather than
+/// refuted; reading clears it.
+pub(crate) fn take_undecided() -> bool {
+    UNDECIDED.with(|c| c.replace(false))
+}
 
 fn sat_handoff_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
