@@ -6454,6 +6454,77 @@ pub(crate) mod tests {
         }
     }
 
+    /// (2026-11-12) CPU-only tier-2 workload for A/Bs of the legality check (`STEPS_LEGAL`): from turn starts sampled
+    /// out of lattice-gen game logs, a fresh lattice each, `BENCH_DESC` descents with the hash evaluator. Prints the
+    /// wall time, nodes built, and the legality / exact / SAT counters. Run the arms as separate processes in ABBA
+    /// order (thermals and the cycle drift).
+    /// `MINIONS_N=10 BENCH_GAMES=<games dir> [BENCH_POS=40 BENCH_DESC=200] STEPS_LEGAL=0|1 <test bin> legal_lattice_bench --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn legal_lattice_bench() {
+        use playground_core::Game;
+        use rand::{Rng, SeedableRng};
+        crate::steps::LAZY_WITNESS.store(true, std::sync::atomic::Ordering::Relaxed);
+        let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (npos, ndesc) = (env("BENCH_POS", 40), env("BENCH_DESC", 200));
+        let dir = std::env::var("BENCH_GAMES").expect("BENCH_GAMES");
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(env("BENCH_SEED", 1) as u64);
+        let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        files.sort();
+        let mut starts = Vec::new();
+        'outer: for p in files {
+            if !p.file_name().unwrap().to_string_lossy().starts_with('w') {
+                continue;
+            }
+            for line in std::fs::read_to_string(&p).unwrap().lines() {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+                for t in v["turns"].as_array().into_iter().flatten() {
+                    let Some(hx) = t["pos"].as_str() else { continue };
+                    let b: Vec<u8> = (0..hx.len()).step_by(2).map(|j| u8::from_str_radix(&hx[j..j + 2], 16).unwrap()).collect();
+                    if let Ok(st) = crate::game::Minions::decode_state(&b) {
+                        if rng.gen_bool(0.05) {
+                            starts.push(st);
+                        }
+                    }
+                    if starts.len() >= npos {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let (mut nodes, mut sinks, mut errs) = (0usize, 0usize, 0usize);
+        for (g, real) in starts.iter().enumerate() {
+            let start = StepState::begin(real, g as u64);
+            let Ok(mut l) = Lattice::new(start) else { continue };
+            if l.terminal.is_some() {
+                continue;
+            }
+            for _ in 0..ndesc {
+                match l.descend(&HashLatticeEval, Cursor::at(0, 0.0), 1.5) {
+                    Ok(_) => sinks += 1,
+                    Err(_) => {
+                        errs += 1;
+                        break;
+                    }
+                }
+            }
+            nodes += l.nodes.len();
+        }
+        let secs = t0.elapsed().as_secs_f64();
+        let ld = |a: &[std::sync::atomic::AtomicU64]| a.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect::<Vec<_>>();
+        eprintln!(
+            "BENCH legal={} {} starts, {sinks} descents ({errs} errors), {nodes} nodes in {secs:.2}s = {:.1} descents/s, {:.0} nodes/s; legal (acc, rej, und, won) {:?}; exact {:?}; SAT hand-offs {:?}",
+            crate::legal::on(),
+            starts.len(),
+            sinks as f64 / secs,
+            nodes as f64 / secs,
+            ld(&crate::legal::LEGAL_STATS),
+            ld(&crate::steps::EXACT_STATS[..3]),
+            ld(&crate::steps::SAT_HANDOFF)
+        );
+    }
+
     pub(crate) struct HashLatticeEval;
 
     fn h(v: &crate::steps::View, salt: u64) -> u64 {

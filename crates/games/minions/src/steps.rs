@@ -705,6 +705,21 @@ impl StepState {
         } else {
             0
         };
+        if crate::legal::on() {
+            let moved: &[u8] = if self.stage == Stage::Moves { &self.friends[..self.idx] } else { &[] };
+            match crate::legal::check(&self.base, &self.spec, &self.enemies[..n_fated], moved) {
+                Some(Ok((w, path))) => {
+                    exact_cache_put(&self.base, &w, &path);
+                    LAZY_STATS[1].fetch_add(1, Relaxed);
+                    return Some(w);
+                }
+                Some(Err(_)) => {
+                    LAZY_STATS[2].fetch_add(1, Relaxed);
+                    return None;
+                }
+                None => {}
+            }
+        }
         let t0 = std::time::Instant::now();
         let r = exact_realize(&self.base, &self.spec, decided, fated, exact_budget());
         exact_site(usize::from(self.stage != Stage::Fates), t0);
@@ -995,6 +1010,24 @@ impl StepState {
                 cand_log::add(v, cand_log::FAST, tc);
                 continue;
             }
+            // (2026-11-12) the polynomial three-verdict decision (`STEPS_LEGAL=1`) in place of the searches below;
+            // undecided falls through to them
+            if crate::legal::eager() {
+                match crate::legal::check(&self.base, &spec, &self.enemies[..=self.idx], &[]) {
+                    Some(Ok((w, path))) => {
+                        exact_cache_put(&self.base, &w, &path);
+                        out.push(v);
+                        ws.push(w);
+                        cand_log::add(v, cand_log::BUILT, tc);
+                        continue;
+                    }
+                    Some(Err(_)) => {
+                        cand_log::add(v, cand_log::RELAXED, tc);
+                        continue;
+                    }
+                    None => {}
+                }
+            }
             // With the unfated enemies treated as removable the relaxation is
             // a necessary condition; treating them as staying (as the
             // constructor does) is not -- killing one can open a path -- so
@@ -1151,6 +1184,22 @@ impl StepState {
                 ws.push(cand);
                 cand_log::add(k, cand_log::FAST, tc);
                 continue;
+            }
+            if crate::legal::eager() {
+                match crate::legal::check(&self.base, &spec, &self.enemies, &self.friends[..=self.idx]) {
+                    Some(Ok((w, path))) => {
+                        exact_cache_put(&self.base, &w, &path);
+                        out.push(k);
+                        ws.push(w);
+                        cand_log::add(k, cand_log::BUILT, tc);
+                        continue;
+                    }
+                    Some(Err(_)) => {
+                        cand_log::add(k, cand_log::RELAXED, tc);
+                        continue;
+                    }
+                    None => {}
+                }
             }
             // A necessary condition here: every enemy is fated by now, so
             // the relaxation's "undecided enemies stay" is vacuous.
@@ -1938,6 +1987,14 @@ fn exact_complete(base: &MinionsState, spec: &TurnSpec) -> Option<Vec<MinionsMov
     }
     let mut sp = *spec;
     sp.spawns = [0; NUM_CELLS];
+    if crate::legal::on() {
+        let fated: Vec<u8> = bitboard::cells(side_bb(base, 1)).collect();
+        let moved: Vec<u8> = bitboard::cells(side_bb(base, 0)).collect();
+        if let Some(Ok((_, path))) = crate::legal::check(base, &sp, &fated, &moved) {
+            exact_cache_put(base, spec, &path);
+            return Some(path);
+        }
+    }
     let t0 = std::time::Instant::now();
     let r = exact_realize(
         base,

@@ -196,6 +196,8 @@ pub enum Reason {
 pub struct Plan {
     pub actions: Vec<MinionsMove>,
     pub spec: TurnSpec,
+    /// The plan kills the enemy necromancer: the game ends there, so `spec`'s later moves are not realized.
+    pub won: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1176,8 +1178,7 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
             },
         };
     }
-    let _ = NO_MOVE;
-    Ok(Plan { actions, spec })
+    Ok(Plan { actions, spec, won })
 }
 
 // ── The decision ─────────────────────────────────────────────────────────────
@@ -1409,6 +1410,95 @@ pub fn decide(root: &Root, q: &Query) -> Verdict {
                 }
             }
             Verdict::Undecided(Reason::NoPlan(w))
+        }
+    }
+}
+
+/// The decisions of `spec` on the enemies `fated` and the friends `moved` (canonical cells) as a [`Query`].
+pub fn query_from(root: &Root, spec: &TurnSpec, fated: &[u8], moved: &[u8]) -> Query {
+    let mut q = Query::open(root);
+    for &c in fated {
+        let e = root.enemy_at[c as usize] as usize;
+        q.fate[e] = match spec.targets[c as usize] {
+            TARGET_KILL => Fate::Kill,
+            TARGET_UNSUMMON => Fate::Unsummon,
+            _ => Fate::Stay,
+        };
+    }
+    for &c in moved {
+        let f = root.friend_at[c as usize] as usize;
+        let k = spec.moves[c as usize];
+        q.dest[f] = Some(if k == NO_MOVE { c } else { MOVE_DEST[c as usize][k as usize] });
+    }
+    q
+}
+
+/// `STEPS_LEGAL`: 0 off; 1 the lattice consults [`check`] where it resolves a pending witness and where a complete
+/// declaration's path is missing from the exact cache (in place of the exact search); 2 also on every option the
+/// witness swap does not certify (eager: slower under lazy witnesses, which leave those options pending).
+fn level() -> u8 {
+    static L: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *L.get_or_init(|| std::env::var("STEPS_LEGAL").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+pub fn on() -> bool {
+    level() >= 1
+}
+
+pub fn eager() -> bool {
+    level() >= 2
+}
+
+/// [`check`]'s verdicts: accepted, rejected, undecided, accepted by a necromancer kill (passed on as undecided).
+pub static LEGAL_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The lattice's entry: the decisions of `spec` on `fated` enemies and `moved` friends at the canonical turn start
+/// `base`. `Some(Ok((witness, actions)))`: a complete fates+moves declaration extending them and its attack-phase
+/// actions; `Some(Err(reason))`: no completion exists; `None`: undecided. The turn start's [`Root`] is kept per
+/// thread.
+pub fn check(base: &MinionsState, spec: &TurnSpec, fated: &[u8], moved: &[u8]) -> Option<Result<(TurnSpec, Vec<MinionsMove>), Reason>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    thread_local! {
+        static ROOT: std::cell::RefCell<Option<(u128, std::rc::Rc<Root>)>> = const { std::cell::RefCell::new(None) };
+    }
+    let key = base.key();
+    let root = ROOT.with(|r| {
+        let mut r = r.borrow_mut();
+        if r.as_ref().is_none_or(|x| x.0 != key) {
+            *r = Some((key, std::rc::Rc::new(Root::new(base))));
+        }
+        r.as_ref().unwrap().1.clone()
+    });
+    let q = query_from(&root, spec, fated, moved);
+    match decide(&root, &q) {
+        Verdict::Accept(p) if !p.won => {
+            LEGAL_STATS[0].fetch_add(1, Relaxed);
+            debug_assert!({
+                let mut s = base.clone();
+                p.actions.iter().all(|mv| {
+                    let ok = Minions::is_legal(&s, mv);
+                    s = Minions::apply(&s, mv);
+                    ok
+                })
+            });
+            let mut w = p.spec;
+            w.spawns = spec.spawns;
+            // the attack-phase path as the exact cache holds them: closed by the `EndPhase` into the spawn phase
+            let mut actions = p.actions;
+            actions.push(MinionsMove::EndPhase);
+            Some(Ok((w, actions)))
+        }
+        Verdict::Accept(_) => {
+            LEGAL_STATS[3].fetch_add(1, Relaxed);
+            None
+        }
+        Verdict::Reject(r) => {
+            LEGAL_STATS[1].fetch_add(1, Relaxed);
+            Some(Err(r))
+        }
+        Verdict::Undecided(_) => {
+            LEGAL_STATS[2].fetch_add(1, Relaxed);
+            None
         }
     }
 }
