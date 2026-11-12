@@ -30,6 +30,7 @@ pub mod game;
 pub mod genpos;
 pub mod latgen;
 pub mod lattice;
+pub mod legal;
 pub mod lattice_ort;
 pub mod lattice_ui;
 pub mod lview;
