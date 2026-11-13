@@ -27,8 +27,11 @@ export T1_ARCH=${T1_ARCH:-pos:128x10} T2_ARCH=${T2_ARCH:-32x4}
 # 2026-11-10 18:55 (user, from cal1): 8 games per worker, 8 in flight; 200 visits per move at first (faster convergence; energy groups
 # need >= EMIN 200 child visits, was 800 at 800 visits).
 export N1=${N1:-200}
-# 2026-11-11 (user): no evals until the nets converge (set EVAL_EVERY=6 to bring them back).
-export EVAL_EVERY=${EVAL_EVERY:-100000}
+# 2026-11-11 (user): no evals until the nets converge. 2026-11-13 (user): self-play evals (gen g vs gen g-6) from 3 gens
+# after the curriculum's final medians (cycle.sh eval_due); EVAL_GREEDY=1 adds the greedy bot.
+export EVAL_EVERY=${EVAL_EVERY:-6} EVAL_AFTER=${EVAL_AFTER:-3}
+# 2026-11-13 09:40 (user): back to real 30-turn games (no turns-left relabel; the curriculum moves the depth only).
+export FULL_GAMES=${FULL_GAMES:-1}
 # 2026-11-11: the 4096-opening pool lasted ~2.6 gens of 10 (gens 10, 13 partly, 14-15 fully played inline openings, which
 # do not get OPEN_FLAGS = a different start distribution). Refill every 2 gens, 6144 openings.
 export REFILL_EVERY=${REFILL_EVERY:-2} POOL_MIN=${POOL_MIN:-6144}

@@ -44,8 +44,12 @@ POOL=$D/openings.bin
 # median rises by one (to LEFT_MAX). The opening pool is rebuilt whenever it was made under other medians.
 CURR=$D/curriculum
 [ -f $CURR ] || echo "${OPEN_MEDIAN:-16} ${LEFT_MEDIAN:-6} 0" > $CURR
+# 2026-11-13 09:40 (user): "back to 30-turn games instead of 22" -- FULL_GAMES=1 (start_cycle.sh): no turns-left relabel,
+# the opening's end keeps its real turn counter, so a game runs from depth D to the real cap (30 - D turns left); the
+# curriculum then moves only the depth median (the second field is unused).
 curr_flags() {
   local o l s; read o l s < $CURR
+  if [ "${FULL_GAMES:-0}" = 1 ]; then echo "--open-turns-median $o --open-turns-spread ${OPEN_SPREAD:-3}"; return; fi
   echo "--open-turns-median $o --open-turns-spread ${OPEN_SPREAD:-3} --turns-left-median $l"
 }
 curr_step() {  # curr_step <g>: after gen g trained
@@ -54,14 +58,31 @@ curr_step() {  # curr_step <g>: after gen g trained
   ex=$(grep '^holdout after' $D/nets/gen$g.train.log | sed 's/^holdout after: //' | python3 -c "import sys,json; h=json.load(sys.stdin); print(h.get('t1_excess', h.get('t1_bce_excess', 1)))" 2>/dev/null)
   [ -z "$ex" ] && return
   if [ $((g - s)) -ge ${CURR_EVERY:-2} ] && python3 -c "import sys; sys.exit(0 if $ex < ${CURR_MAX_EXCESS:-0.01} else 1)" \
-     && { [ $o -gt ${OPEN_MIN:-4} ] || [ $l -lt ${LEFT_MAX:-18} ]; }; then
+     && { [ $o -gt ${OPEN_MIN:-4} ] || { [ "${FULL_GAMES:-0}" != 1 ] && [ $l -lt ${LEFT_MAX:-18} ]; }; }; then
     [ $o -gt ${OPEN_MIN:-4} ] && o=$((o - 1))
-    [ $l -lt ${LEFT_MAX:-18} ] && l=$((l + 1))
+    [ "${FULL_GAMES:-0}" != 1 ] && [ $l -lt ${LEFT_MAX:-18} ] && l=$((l + 1))
     echo "$o $l $g" > $CURR
-    echo "  curriculum: t1_excess $ex -> opening depth median $o, turns left median $l (from gen $((g + 1)))"
+    echo "  curriculum: t1_excess $ex -> $(curr_desc) (from gen $((g + 1)))"
   else
-    echo "  curriculum: t1_excess $ex, holding depth $o / turns left $l (last step at gen $s)"
+    echo "  curriculum: t1_excess $ex, holding $(curr_desc) (last step at gen $s)"
   fi
+  # The end of the curriculum: the first gen trained under its final medians (gates the self-play evals).
+  if [ ! -f $CURR.done ] && [ $o -le ${OPEN_MIN:-4} ] && { [ "${FULL_GAMES:-0}" = 1 ] || [ $l -ge ${LEFT_MAX:-18} ]; }; then
+    echo $((g + 1)) > $CURR.done
+    echo "  curriculum: final medians from gen $((g + 1)); evals vs gen g-$EVAL_EVERY from gen $((g + 1 + ${EVAL_AFTER:-3}))"
+  fi
+}
+curr_desc() {
+  local o l s; read o l s < $CURR
+  if [ "${FULL_GAMES:-0}" = 1 ]; then echo "opening depth median $o, real 30-turn games"; else echo "opening depth median $o, turns left median $l"; fi
+}
+# Evals (user 2026-11-13: "start self evaluation after a few gens of the full curriculum"): from EVAL_AFTER gens after
+# the curriculum's final medians, every EVAL_EVERY gens, gen g vs gen g-EVAL_EVERY (EVAL_GREEDY=1 adds the greedy bot).
+eval_due() {
+  local g=$1 d
+  [ -f $CURR.done ] || return 1
+  d=$(cat $CURR.done)
+  [ $g -ge $((d + ${EVAL_AFTER:-3})) ] && [ $(((g - d - ${EVAL_AFTER:-3}) % EVAL_EVERY)) = 0 ]
 }
 refill() {  # refill <net> <cap>
   local t=$(date +%s)
@@ -89,7 +110,7 @@ eval_gen() {  # gen g vs gen g-EVAL_EVERY and vs greedy, 32 games each, one at a
   # greedy_late (2026-11-11): vs greedy from turn 20 (random turns), where the endgame-heavy curriculum trains first.
   # LATE_EVAL=1 adds greedy_late: off by default -- the first run (gen 0, 2026-11-11) hung in the unbounded SAT fallback on
   # random-20-turn 10x10 positions (2 games stuck in CaDiCaL for 25+ min, 14.6 GB).
-  local opps="greedy gen$b"; [ "${LATE_EVAL:-0}" = 1 ] && opps="greedy greedy_late gen$b"
+  local opps="gen$b"; [ "${EVAL_GREEDY:-0}" = 1 ] && opps="greedy gen$b"; [ "${LATE_EVAL:-0}" = 1 ] && opps="$opps greedy_late"
   for opp in $opps; do
     local spec=greedy ot=2
     [ $opp = greedy_late ] && ot=${LATE_TURNS:-20}
@@ -122,7 +143,7 @@ while [ ! -f $D/STOP ]; do
   train_gen $gen || exit 1
   curr_step $gen
   # evals in line (one GPU job at a time; ~10 min per 6 gens)
-  [ $((gen % EVAL_EVERY)) = 0 ] && eval_gen $gen
+  eval_due $gen && eval_gen $gen
   old=$((gen - KEEP_DATA))
   [ $old -ge 1 ] && rm -rf $D/data/gen$old
   gen=$((gen + 1))
