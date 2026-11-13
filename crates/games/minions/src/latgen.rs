@@ -111,6 +111,9 @@ pub struct GenConfig {
     /// If positive, overrides the above: openings of D turns from the start, D geometric on 1, 2, ... with this
     /// median (redrawn above `MAX_TURNS - 2`).
     pub open_turns_median: f64,
+    /// If positive: D centred on `open_turns_median` instead, `median +- G` with G geometric on 0, 1, ... with this
+    /// median and a fair sign (redrawn outside 1..=MAX_TURNS - 2).
+    pub open_turns_spread: f64,
     /// With `open_turns_median`: the opening's end position gets L turns left (counter `MAX_TURNS - L`, the side to
     /// move's parity kept), L geometric on 1, 2, ... with this median (redrawn at `MAX_TURNS` or more), whatever D.
     pub turns_left_median: f64,
@@ -1144,7 +1147,23 @@ impl Worker<'_> {
         let h = self.handicap();
         let s = StepState::begin(&crate::game::MinionsState::with_bid(h), salt);
         if self.cfg.open_turns_median > 0.0 {
-            let k = geometric_median(&mut self.rng, self.cfg.open_turns_median, u32::from(crate::game::MAX_TURNS) - 2);
+            let max = u32::from(crate::game::MAX_TURNS) - 2;
+            let k = if self.cfg.open_turns_spread > 0.0 {
+                let c = self.cfg.open_turns_median.round() as i64;
+                let p = 1.0 - 0.5f64.powf(1.0 / self.cfg.open_turns_spread.max(0.5));
+                loop {
+                    let mut g = 0i64;
+                    while g < 1000 && self.rng.gen::<f64>() >= p {
+                        g += 1;
+                    }
+                    let d = if self.rng.gen::<bool>() { c + g } else { c - g };
+                    if (1..=i64::from(max)).contains(&d) {
+                        break d as u32;
+                    }
+                }
+            } else {
+                geometric_median(&mut self.rng, self.cfg.open_turns_median, max)
+            };
             return self.start(s, k);
         }
         if self.cfg.start_turn_max > 0 {
