@@ -6514,12 +6514,16 @@ pub(crate) mod tests {
         let secs = t0.elapsed().as_secs_f64();
         let ld = |a: &[std::sync::atomic::AtomicU64]| a.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect::<Vec<_>>();
         eprintln!(
-            "BENCH legal={} {} starts, {sinks} descents ({errs} errors), {nodes} nodes in {secs:.2}s = {:.1} descents/s, {:.0} nodes/s; legal (acc, rej, und, won) {:?}; exact {:?}; SAT hand-offs {:?}",
+            "BENCH legal={} inc={} {} starts, {sinks} descents ({errs} errors), {nodes} nodes in {secs:.2}s = {:.1} descents/s, {:.0} nodes/s; legal (acc, rej, und, won) {:?}; inc (hit, rebuilt, none, fate, move, fate-passed, move-passed, fate-noctx, move-noctx) {:?}; move passed (moved, attacked, friend, enemy, unreachable) {:?}; verify (ok, bad) {:?}; exact {:?}; SAT hand-offs {:?}",
             crate::legal::on(),
+            crate::legal::inc_on(),
             starts.len(),
             sinks as f64 / secs,
             nodes as f64 / secs,
             ld(&crate::legal::LEGAL_STATS),
+            ld(&crate::legal::INC_STATS),
+            ld(&crate::legal::MOVE_PASS),
+            ld(&crate::legal::INC_VERIFY),
             ld(&crate::steps::EXACT_STATS[..3]),
             ld(&crate::steps::SAT_HANDOFF)
         );

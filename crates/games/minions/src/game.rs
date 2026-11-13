@@ -208,8 +208,8 @@ pub const PHASE_SPAWN: u8 = 1;
 // cells[i]: 0 = empty, otherwise 1 + unit_index + 6*side.
 // pstate[i]: bit0 moved, bit1 attacked, bit2 exhausted, bits3..5 damage taken.
 
-const MOVED: u8 = 1 << 0;
-const ATTACKED: u8 = 1 << 1;
+pub(crate) const MOVED: u8 = 1 << 0;
+pub(crate) const ATTACKED: u8 = 1 << 1;
 const EXHAUSTED: u8 = 1 << 2;
 const DAMAGE_SHIFT: u8 = 3;
 const DAMAGE_MASK: u8 = 0b111 << DAMAGE_SHIFT;

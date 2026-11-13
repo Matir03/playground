@@ -975,6 +975,11 @@ impl StepState {
         // may kill an undecided enemy to open a path.
         let own = wit.targets[e as usize];
         let (mut out, mut ws) = (vec![own], vec![*wit]);
+        // (2026-11-12) the witness's cached end position: options answered by appending actions (`STEPS_INC=1`)
+        let ictx = if crate::legal::inc_on() && !is_pending(wit) { crate::legal::ctx_of(&self.base, wit) } else { None };
+        if crate::legal::inc_on() && ictx.is_none() {
+            crate::legal::INC_STATS[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         cand_log::add(own, cand_log::OWN, crate::clock::Tick::now());
         for v in [TARGET_STAY, TARGET_KILL, TARGET_UNSUMMON] {
             let tc = crate::clock::Tick::now();
@@ -993,6 +998,16 @@ impl StepState {
                     continue;
                 }
                 Known::Nothing => {}
+            }
+            if let Some(end) = &ictx {
+                if let Some((w2, e2)) = crate::legal::fate_try(wit, end, e, v) {
+                    crate::legal::ctx_record(&self.base, &w2, e2);
+                    out.push(v);
+                    ws.push(w2);
+                    cand_log::add(v, cand_log::FAST, tc);
+                    continue;
+                }
+                crate::legal::INC_STATS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let mut spec = self.spec;
             spec.targets[e as usize] = v;
@@ -1119,6 +1134,10 @@ impl StepState {
             NO_MOVE => 0,
             k => k,
         };
+        let ictx = if crate::legal::inc_on() && !is_pending(wit) { crate::legal::ctx_of(&self.base, wit) } else { None };
+        if crate::legal::inc_on() && ictx.is_none() {
+            crate::legal::INC_STATS[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         for k in 0..N_OFFSETS as u8 {
             let tc = crate::clock::Tick::now();
             let d = MOVE_DEST[c as usize][k as usize];
@@ -1157,6 +1176,16 @@ impl StepState {
                     continue;
                 }
                 Known::Nothing => {}
+            }
+            if let Some(end) = &ictx {
+                if let Some((w2, e2)) = crate::legal::move_try(&self.base, wit, end, c, k, self.friends[..self.idx].iter().fold(0, |b, &x| b | bit(x))) {
+                    crate::legal::ctx_record(&self.base, &w2, e2);
+                    out.push(k);
+                    ws.push(w2);
+                    cand_log::add(k, cand_log::FAST, tc);
+                    continue;
+                }
+                crate::legal::INC_STATS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let mut spec = self.spec;
             spec.moves[c as usize] = k;
@@ -1897,7 +1926,7 @@ pub fn attack_part(base: &MinionsState, spec: &TurnSpec) -> Option<MinionsState>
 
 /// Key of a complete declaration at `base`: the position, every friend's
 /// destination and every enemy's fate (spawns ignored).
-fn exact_key(base: &MinionsState, spec: &TurnSpec) -> u64 {
+pub(crate) fn exact_key(base: &MinionsState, spec: &TurnSpec) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = key_hasher();
     base.key().hash(&mut h);

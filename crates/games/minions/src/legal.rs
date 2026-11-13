@@ -198,6 +198,8 @@ pub struct Plan {
     pub spec: TurnSpec,
     /// The plan kills the enemy necromancer: the game ends there, so `spec`'s later moves are not realized.
     pub won: bool,
+    /// The position after `actions` (the attack phase not yet closed): the incremental queries' context.
+    pub end: MinionsState,
 }
 
 #[derive(Clone, Debug)]
@@ -1223,7 +1225,7 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
             },
         };
     }
-    Ok(Plan { actions, spec, won })
+    Ok(Plan { actions, spec, won, end: s })
 }
 
 // ── The decision ─────────────────────────────────────────────────────────────
@@ -1547,23 +1549,28 @@ pub fn eager() -> bool {
 /// [`check`]'s verdicts: accepted, rejected, undecided, accepted by a necromancer kill (passed on as undecided).
 pub static LEGAL_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// The turn start's [`Root`], kept per thread (a lattice asks about one turn start many times).
+fn root_of(base: &MinionsState) -> std::rc::Rc<Root> {
+    thread_local! {
+        static ROOT: std::cell::RefCell<Option<(u128, std::rc::Rc<Root>)>> = const { std::cell::RefCell::new(None) };
+    }
+    let key = base.key();
+    ROOT.with(|r| {
+        let mut r = r.borrow_mut();
+        if r.as_ref().is_none_or(|x| x.0 != key) {
+            *r = Some((key, std::rc::Rc::new(Root::new(base))));
+        }
+        r.as_ref().unwrap().1.clone()
+    })
+}
+
 /// The lattice's entry: the decisions of `spec` on `fated` enemies and `moved` friends at the canonical turn start
 /// `base`. `Some(Ok((witness, actions)))`: a complete fates+moves declaration extending them and its attack-phase
 /// actions; `Some(Err(reason))`: no completion exists; `None`: undecided. The turn start's [`Root`] is kept per
 /// thread.
 pub fn check(base: &MinionsState, spec: &TurnSpec, fated: &[u8], moved: &[u8]) -> Option<Result<(TurnSpec, Vec<MinionsMove>), Reason>> {
     use std::sync::atomic::Ordering::Relaxed;
-    thread_local! {
-        static ROOT: std::cell::RefCell<Option<(u128, std::rc::Rc<Root>)>> = const { std::cell::RefCell::new(None) };
-    }
-    let key = base.key();
-    let root = ROOT.with(|r| {
-        let mut r = r.borrow_mut();
-        if r.as_ref().is_none_or(|x| x.0 != key) {
-            *r = Some((key, std::rc::Rc::new(Root::new(base))));
-        }
-        r.as_ref().unwrap().1.clone()
-    });
+    let root = root_of(base);
     let q = query_from(&root, spec, fated, moved);
     match decide(&root, &q) {
         Verdict::Accept(p) if !p.won => {
@@ -1623,6 +1630,294 @@ pub fn query_of(root: &Root, s: &crate::steps::StepState) -> Query {
     let _ = TARGET_STAY;
     q
 }
+
+// ── Incremental queries (2026-11-12, user: cached context while traversing the tier-2 tree) ──────────────────────
+//
+// A lattice node's witness is a complete declaration that some legal action list realizes. Its context is where that
+// list ends: the position after it, the attack phase not yet closed (who stands where, damage taken, who has moved or
+// attacked). A query for one more decision is answered by appending a few actions to the list, each checked by the
+// game's own rules, so an accept is sound by construction: the extended list realizes the child's witness. The
+// child's context is the new end position, so its own queries are answered the same way. What cannot be reached by
+// appending (undoing a removal, moving a friend that already moved or attacked, a necromancer kill) is not decided
+// here: the caller falls back to its other checks.
+
+/// `STEPS_INC=1`: the lattice answers option queries from cached contexts first.
+pub fn inc_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("STEPS_INC").is_ok_and(|v| v == "1"))
+}
+
+/// Incremental query counters: context hits, context misses rebuilt by [`decide`], misses not rebuilt, fate accepts,
+/// move accepts, fate queries passed on, move queries passed on, fate calls without a context, move calls without one.
+pub static INC_STATS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+thread_local! {
+    static CTX: std::cell::RefCell<std::collections::HashMap<u64, Box<MinionsState>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+const CTX_CAP: usize = 1 << 15;
+
+fn ctx_put(key: u64, end: MinionsState) {
+    CTX.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= CTX_CAP {
+            c.clear();
+        }
+        c.insert(key, Box::new(end));
+    });
+}
+
+/// The context of the witness `wit` at the canonical turn start `base`: cached, else rebuilt by [`decide`] on the
+/// complete declaration (None when that is not accepted, or `wit` kills the enemy necromancer).
+pub fn ctx_of(base: &MinionsState, wit: &TurnSpec) -> Option<MinionsState> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let key = crate::steps::exact_key(base, wit);
+    if let Some(e) = CTX.with(|c| c.borrow().get(&key).map(|b| (**b).clone())) {
+        INC_STATS[0].fetch_add(1, Relaxed);
+        return Some(e);
+    }
+    let root = root_of(base);
+    let fated: Vec<u8> = root.enemies.iter().map(|e| e.cell).collect();
+    let moved: Vec<u8> = root.friends.iter().map(|f| f.cell).collect();
+    let q = query_from(&root, wit, &fated, &moved);
+    match decide(&root, &q) {
+        Verdict::Accept(p) if !p.won => {
+            INC_STATS[1].fetch_add(1, Relaxed);
+            ctx_put(key, p.end.clone());
+            Some(p.end)
+        }
+        _ => {
+            INC_STATS[2].fetch_add(1, Relaxed);
+            None
+        }
+    }
+}
+
+/// The move offset from `from` to `to` (`NO_MOVE` beyond reach).
+fn offset_to(from: u8, to: u8) -> u8 {
+    static T: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let t = T.get_or_init(|| {
+        let mut t = vec![NO_MOVE; NUM_CELLS * NUM_CELLS];
+        for a in 0..NUM_CELLS {
+            for k in 0..N_OFFSETS {
+                let d = MOVE_DEST[a][k];
+                if d != NO_CELL {
+                    t[a * NUM_CELLS + d as usize] = k as u8;
+                }
+            }
+        }
+        t
+    });
+    t[from as usize * NUM_CELLS + to as usize]
+}
+
+/// The child of `wit` with enemy `c`'s fate `v`, by appending to the plan ending at `end`: a stay if `c` still stands;
+/// a removal by attacks from friends standing next to it, then by friends that have not acted moving next to it and
+/// attacking (a non-lumbering one). Returns the child's witness and context.
+pub fn fate_try(wit: &TurnSpec, end: &MinionsState, c: u8, v: u8) -> Option<(TurnSpec, MinionsState)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (side, eu) = end.piece_at(c)?;
+    if side == end.side {
+        return None;
+    }
+    let mut w = *wit;
+    w.targets[c as usize] = v;
+    if v == TARGET_STAY {
+        INC_STATS[3].fetch_add(1, Relaxed);
+        return Some((w, end.clone()));
+    }
+    let unsummon = v == TARGET_UNSUMMON;
+    if eu.stats().necromancer || (unsummon && eu.stats().persistent) {
+        return None;
+    }
+    let useful = |u: Unit| if unsummon { can_unsummon(u, eu) } else { kill_dmg(u, eu) > 0 };
+    let mut s = end.clone();
+    let gone = |s: &MinionsState| s.piece_at(c).is_none();
+    // friends already next to it, strongest first
+    let mut here: Vec<(u32, u8)> = Vec::new();
+    for &h in &NEIGHBORS[c as usize] {
+        if h == NO_CELL {
+            continue;
+        }
+        if let Some((sd, u)) = s.piece_at(h) {
+            if sd == s.side && s.can_attack_piece(h, u) && useful(u) {
+                here.push((if unsummon { 1 } else { kill_dmg(u, eu) }, h));
+            }
+        }
+    }
+    here.sort_unstable_by(|a, b| b.cmp(a));
+    for &(_, h) in &here {
+        s = Minions::apply(&s, &MinionsMove::Attack { from: h, to: c });
+        if gone(&s) {
+            break;
+        }
+    }
+    // then friends that have not acted, moving onto an empty hex next to it
+    if !gone(&s) {
+        let mine = s.side_bb(s.side);
+        'hexes: for &h in &NEIGHBORS[c as usize] {
+            if h == NO_CELL || s.piece_at(h).is_some() {
+                continue;
+            }
+            for p in cells(mine) {
+                let Some((_, u)) = s.piece_at(p) else { continue };
+                if u.stats().lumbering || !useful(u) || !s.can_move_piece(p) || !s.can_attack_piece(p, u) {
+                    continue;
+                }
+                if !has(s.move_target_bb(p), h) {
+                    continue;
+                }
+                let k = offset_to(p, h);
+                if k == NO_MOVE || wit.moves[p as usize] == NO_MOVE {
+                    continue;
+                }
+                s = Minions::apply(&s, &MinionsMove::Move { from: p, to: h });
+                s = Minions::apply(&s, &MinionsMove::Attack { from: h, to: c });
+                w.moves[p as usize] = k; // it had not moved, so `p` is its origin
+                if gone(&s) {
+                    break 'hexes;
+                }
+                continue 'hexes;
+            }
+        }
+    }
+    if !gone(&s) || s.winner != 0 {
+        return None;
+    }
+    INC_STATS[3].fetch_add(1, Relaxed);
+    Some((w, s))
+}
+
+/// Where the friend from origin `x` stands at the end of `wit`'s plan.
+fn plan_pos(wit: &TurnSpec, x: u8) -> u8 {
+    match wit.moves[x as usize] {
+        NO_MOVE | 0 => x,
+        k => MOVE_DEST[x as usize][k as usize],
+    }
+}
+
+/// Take back the move of the friend from origin `x` now on `at`, when the rest of the plan does not need it: it has
+/// not attacked, and nobody ended on `x` (so nobody moved there after it left). Friends never block friends' paths and
+/// attacks do not depend on where other friends stand, so the plan without that move is still legal and ends with the
+/// friend home, unmoved.
+fn undo_move(s: &mut MinionsState, base: &MinionsState, x: u8, at: u8) -> bool {
+    if s.pstate[at as usize] & crate::game::ATTACKED != 0 || s.piece_at(x).is_some() {
+        return false;
+    }
+    s.cells[x as usize] = s.cells[at as usize];
+    s.pstate[x as usize] = base.pstate[x as usize];
+    s.cells[at as usize] = 0;
+    s.pstate[at as usize] = 0;
+    true
+}
+
+/// The child of `wit` with the friend from `o` ending at offset `k`, from the plan ending at `end`: its move appended
+/// when it is home, has not attacked, and the hex is reachable and empty there. If the plan moved it elsewhere, that
+/// move is taken back first ([`undo_move`]); if an undecided friend holds the hex, that friend's move is taken back,
+/// or it steps to an empty hex it can reach, or the two swap places (a two-cycle). `decided`: origins of the friends
+/// whose ends the node has fixed.
+pub fn move_try(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb) -> Option<(TurnSpec, MinionsState)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let d = MOVE_DEST[o as usize][k as usize];
+    if d == NO_CELL {
+        return None;
+    }
+    let mut s = end.clone();
+    let mut w = *wit;
+    let p = plan_pos(wit, o);
+    if p != o {
+        if !undo_move(&mut s, base, o, p) {
+            MOVE_PASS[0].fetch_add(1, Relaxed);
+            return None;
+        }
+        w.moves[o as usize] = 0;
+    }
+    if k == 0 {
+        INC_STATS[4].fetch_add(1, Relaxed);
+        return Some((w, s));
+    }
+    if !s.can_move_piece(o) {
+        MOVE_PASS[1].fetch_add(1, Relaxed);
+        return None;
+    }
+    if !has(s.move_target_bb(o), d) {
+        match s.piece_at(d) {
+            Some((sd, _)) if sd == s.side => {
+                // the friend there: its origin (home if it has not moved, else the decided-free origin that ends here)
+                let x = if s.pstate[d as usize] & crate::game::MOVED == 0 {
+                    d
+                } else {
+                    match cells(base.side_bb(base.side)).find(|&x| x != o && plan_pos(wit, x) == d) {
+                        Some(x) => x,
+                        None => return None,
+                    }
+                };
+                if has(decided, x) || s.pstate[d as usize] & crate::game::ATTACKED != 0 {
+                    MOVE_PASS[2].fetch_add(1, Relaxed);
+                    return None;
+                }
+                if x != d {
+                    if !undo_move(&mut s, base, x, d) {
+                        MOVE_PASS[2].fetch_add(1, Relaxed);
+                        return None;
+                    }
+                    w.moves[x as usize] = 0;
+                } else if let Some(t) = cells(if s.can_move_piece(d) { s.move_target_bb(d) } else { 0 }).next() {
+                    // it steps aside to an empty hex it can reach
+                    s = Minions::apply(&s, &MinionsMove::Move { from: d, to: t });
+                    w.moves[d as usize] = offset_to(d, t);
+                } else if s.cycle_ok(&[o, d]) {
+                    s = Minions::apply(&s, &MinionsMove::cycle(&[o, d]));
+                    w.moves[o as usize] = k;
+                    w.moves[d as usize] = offset_to(d, o);
+                    INC_STATS[4].fetch_add(1, Relaxed);
+                    return (w.moves[d as usize] != NO_MOVE).then_some((w, s));
+                } else {
+                    MOVE_PASS[2].fetch_add(1, Relaxed);
+                    return None;
+                }
+                if !has(s.move_target_bb(o), d) {
+                    MOVE_PASS[2].fetch_add(1, Relaxed);
+                    return None;
+                }
+            }
+            Some(_) => {
+                MOVE_PASS[3].fetch_add(1, Relaxed);
+                return None;
+            }
+            None => {
+                MOVE_PASS[4].fetch_add(1, Relaxed);
+                return None;
+            }
+        }
+    }
+    s = Minions::apply(&s, &MinionsMove::Move { from: o, to: d });
+    w.moves[o as usize] = k;
+    INC_STATS[4].fetch_add(1, Relaxed);
+    Some((w, s))
+}
+
+/// Why [`move_try`] passed: the plan moves the friend elsewhere, it attacked, the hex holds a friend at the end, an
+/// enemy, or is empty but out of reach there.
+pub static MOVE_PASS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Record a child's context (its witness at `base`).
+pub fn ctx_record(base: &MinionsState, wit: &TurnSpec, end: MinionsState) {
+    // STEPS_INC_VERIFY=1 (tests, benches): every incremental accept re-checked by the exact realizer
+    static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *VERIFY.get_or_init(|| std::env::var("STEPS_INC_VERIFY").is_ok_and(|v| v == "1")) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let ok = crate::steps::attack_part(base, wit).is_some();
+        INC_VERIFY[usize::from(!ok)].fetch_add(1, Relaxed);
+        if !ok && INC_VERIFY[1].load(Relaxed) <= 3 {
+            eprintln!("INC_VERIFY: an incremental witness the exact realizer does not realize\n{}", base.render());
+        }
+    }
+    ctx_put(crate::steps::exact_key(base, wit), end);
+}
+
+/// With `STEPS_INC_VERIFY=1`: incremental accepts the exact realizer confirmed, and those it did not.
+pub static INC_VERIFY: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 #[cfg(test)]
 mod tests {
