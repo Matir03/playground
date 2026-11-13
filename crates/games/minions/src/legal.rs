@@ -1657,6 +1657,31 @@ thread_local! {
 }
 const CTX_CAP: usize = 1 << 15;
 
+/// The context cache's key: the turn start's key (memoized per thread, reused while the cells and unit states are
+/// the same -- what legality reads) and the witness's moves and fates.
+fn ctx_key(base: &MinionsState, wit: &TurnSpec) -> u64 {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    thread_local! {
+        static BASE: std::cell::RefCell<Option<Box<(u128, [u8; NUM_CELLS], [u8; NUM_CELLS])>>> = const { std::cell::RefCell::new(None) };
+    }
+    let bk = BASE.with(|b| {
+        let mut b = b.borrow_mut();
+        match b.as_ref() {
+            Some(x) if x.1 == base.cells && x.2 == base.pstate => x.0,
+            _ => {
+                let k = base.key();
+                *b = Some(Box::new((k, base.cells, base.pstate)));
+                k
+            }
+        }
+    });
+    let mut h = foldhash::quality::FixedState::with_seed(0x6c65_6761_6c63_7478).build_hasher();
+    bk.hash(&mut h);
+    wit.moves.hash(&mut h);
+    wit.targets.hash(&mut h);
+    h.finish()
+}
+
 fn ctx_put(key: u64, end: MinionsState) {
     CTX.with(|c| {
         let mut c = c.borrow_mut();
@@ -1671,7 +1696,7 @@ fn ctx_put(key: u64, end: MinionsState) {
 /// complete declaration (None when that is not accepted, or `wit` kills the enemy necromancer).
 pub fn ctx_of(base: &MinionsState, wit: &TurnSpec) -> Option<MinionsState> {
     use std::sync::atomic::Ordering::Relaxed;
-    let key = crate::steps::exact_key(base, wit);
+    let key = ctx_key(base, wit);
     if let Some(e) = CTX.with(|c| c.borrow().get(&key).map(|b| (**b).clone())) {
         INC_STATS[0].fetch_add(1, Relaxed);
         return Some(e);
@@ -1811,6 +1836,40 @@ fn undo_move(s: &mut MinionsState, base: &MinionsState, x: u8, at: u8) -> bool {
     true
 }
 
+/// Empty the hex `x` (a friend's origin) by taking back the move of the friend that ended there, and recursively of
+/// the friend that ended on that one's origin (at most `depth` deep): only undecided friends that did not attack.
+fn vacate(s: &mut MinionsState, w: &mut TurnSpec, base: &MinionsState, wit: &TurnSpec, x: u8, decided: Bb, depth: u32) -> bool {
+    let Some((sd, _)) = s.piece_at(x) else { return true };
+    if sd != s.side || depth == 0 || s.pstate[x as usize] & crate::game::MOVED == 0 {
+        return false;
+    }
+    // the friend on `x` came from `y`
+    let Some(y) = cells(base.side_bb(base.side)).find(|&y| y != x && plan_pos(wit, y) == x) else { return false };
+    if has(decided, y) || !vacate(s, w, base, wit, y, decided, depth - 1) || !undo_move(s, base, y, x) {
+        return false;
+    }
+    w.moves[y as usize] = 0;
+    true
+}
+
+/// Send the move of the friend from `o` (now on `p`, not having attacked) to `d` instead, at the same moment of the
+/// plan: sound when `d` was empty at the turn start and is empty at the end (nobody entered it in between: a unit that
+/// enters a hex stays there) and `o` reaches `d` through the turn start's position (at the move's moment at most the
+/// same enemies stand). Friends never block friends, and nothing later needs the friend on `p`.
+fn relocate(s: &mut MinionsState, base: &MinionsState, o: u8, p: u8, d: u8) -> bool {
+    if s.pstate[p as usize] & crate::game::ATTACKED != 0 || s.piece_at(d).is_some() || base.piece_at(d).is_some() {
+        return false;
+    }
+    if !has(base.move_target_bb(o), d) {
+        return false;
+    }
+    s.cells[d as usize] = s.cells[p as usize];
+    s.pstate[d as usize] = s.pstate[p as usize];
+    s.cells[p as usize] = 0;
+    s.pstate[p as usize] = 0;
+    true
+}
+
 /// The child of `wit` with the friend from `o` ending at offset `k`, from the plan ending at `end`: its move appended
 /// when it is home, has not attacked, and the hex is reachable and empty there. If the plan moved it elsewhere, that
 /// move is taken back first ([`undo_move`]); if an undecided friend holds the hex, that friend's move is taken back,
@@ -1826,11 +1885,21 @@ pub fn move_try(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, 
     let mut w = *wit;
     let p = plan_pos(wit, o);
     if p != o {
-        if !undo_move(&mut s, base, o, p) {
+        let mut s2 = s.clone();
+        let mut w2 = w;
+        if vacate(&mut s2, &mut w2, base, wit, o, decided, 4) && undo_move(&mut s2, base, o, p) {
+            w2.moves[o as usize] = 0;
+            s = s2;
+            w = w2;
+        } else if k != 0 && relocate(&mut s, base, o, p, d) {
+            // the plan's move goes to `d` instead, at the same moment
+            w.moves[o as usize] = k;
+            INC_STATS[4].fetch_add(1, Relaxed);
+            return Some((w, s));
+        } else {
             MOVE_PASS[0].fetch_add(1, Relaxed);
             return None;
         }
-        w.moves[o as usize] = 0;
     }
     if k == 0 {
         INC_STATS[4].fetch_add(1, Relaxed);
@@ -1913,7 +1982,7 @@ pub fn ctx_record(base: &MinionsState, wit: &TurnSpec, end: MinionsState) {
             eprintln!("INC_VERIFY: an incremental witness the exact realizer does not realize\n{}", base.render());
         }
     }
-    ctx_put(crate::steps::exact_key(base, wit), end);
+    ctx_put(ctx_key(base, wit), end);
 }
 
 /// With `STEPS_INC_VERIFY=1`: incremental accepts the exact realizer confirmed, and those it did not.
