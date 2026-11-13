@@ -114,6 +114,8 @@ pub struct GenConfig {
     /// If positive: D centred on `open_turns_median` instead, `median +- G` with G geometric on 0, 1, ... with this
     /// median and a fair sign (redrawn outside 1..=MAX_TURNS - 2).
     pub open_turns_spread: f64,
+    /// With `open_turns_median`: this fraction of games starts at the start position (depth 0).
+    pub open_turns_zero_frac: f64,
     /// With `open_turns_median`: the opening's end position gets L turns left (counter `MAX_TURNS - L`, the side to
     /// move's parity kept), L geometric on 1, 2, ... with this median (redrawn at `MAX_TURNS` or more), whatever D.
     pub turns_left_median: f64,
@@ -1148,7 +1150,9 @@ impl Worker<'_> {
         let s = StepState::begin(&crate::game::MinionsState::with_bid(h), salt);
         if self.cfg.open_turns_median > 0.0 {
             let max = u32::from(crate::game::MAX_TURNS) - 2;
-            let k = if self.cfg.open_turns_spread > 0.0 {
+            let k = if self.cfg.open_turns_zero_frac > 0.0 && self.rng.gen::<f64>() < self.cfg.open_turns_zero_frac {
+                0
+            } else if self.cfg.open_turns_spread > 0.0 {
                 let c = self.cfg.open_turns_median.round() as i64;
                 let p = 1.0 - 0.5f64.powf(1.0 / self.cfg.open_turns_spread.max(0.5));
                 loop {
