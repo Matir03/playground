@@ -1255,14 +1255,15 @@ enum Cmd {
         /// positive (overrides the above).
         #[arg(long, default_value_t = 0)]
         start_turn_max: u32,
-        /// Openings of exactly this many turns from the start, if positive (overrides the above; user 2026-11-12:
-        /// positions as deep as real games reach, less crowded than near the turn cap).
-        #[arg(long, default_value_t = 0)]
-        open_turns: u32,
-        /// With --open-turns: the opening's end position is relabelled so this many turns are left before the cap
-        /// (its turn counter set to MAX_TURNS - this, same parity), if positive.
-        #[arg(long, default_value_t = 0)]
-        turns_left: u32,
+        /// Openings played from the start for D turns, D geometric on 1, 2, ... with this median, if positive
+        /// (overrides the above; user 2026-11-12: boards as deep as real games reach, less crowded than near the cap).
+        #[arg(long, default_value_t = 0.0)]
+        open_turns_median: f64,
+        /// With --open-turns-median: the opening's end position gets L turns left before the cap (its counter set to
+        /// MAX_TURNS - L, keeping the side to move's parity), L geometric on 1, 2, ... with this median, independent of
+        /// how deep the board is (positions are defined by turns left, not turns elapsed).
+        #[arg(long, default_value_t = 0.0)]
+        turns_left_median: f64,
         /// Even openings (if positive): each opening commitment drawn with
         /// weight exp(-|v - 0.5| / this), v the net's value right after it.
         #[arg(long, default_value_t = 0.0)]
@@ -3007,7 +3008,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::LatticeGen {
             out, onnx, ep, batcher, workers, games, n1, inflight, n2, c1, c2, pw_c, pw_alpha, backup_p, backup_p_deep, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries,
-            temp1, anchor, game_log, game_log_t2_every, from_start, random_handicap, handicap_std, handicap, ramp_secs, stepwise, step_search, step_n1, step_temp, step_dir_alpha, step_dir_frac, step_uniform_frac, dir1_alpha, dir1_frac, temp2, dir2_alpha, dir2_frac, from_end_mean, from_end_median, start_turn_mean, start_turn_max, open_turns, turns_left, even_open_tau, even_open_tol, secs,
+            temp1, anchor, game_log, game_log_t2_every, from_start, random_handicap, handicap_std, handicap, ramp_secs, stepwise, step_search, step_n1, step_temp, step_dir_alpha, step_dir_frac, step_uniform_frac, dir1_alpha, dir1_frac, temp2, dir2_alpha, dir2_frac, from_end_mean, from_end_median, start_turn_mean, start_turn_max, open_turns_median, turns_left_median, even_open_tau, even_open_tol, secs,
             target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, harvest_prior, harvest_t2like, harvest_t2desc, harvest_exhausted, harvest_kid_turns, harvest_implicit, keep_tree, harvest_t1, target_shrink, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_keep, rank_visits, rank_orders, rank_lcb_c, kth_cdf, kth_own, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, t2_value_prior_tau, quick, quick_stages, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, pipeline, openings, open_workers, pool, refill_to,
         } => {
             minions_engine::steps::LAZY_WITNESS.store(!no_lazy_witness, std::sync::atomic::Ordering::Relaxed);
@@ -3059,8 +3060,8 @@ async fn main() -> anyhow::Result<()> {
                 from_end_median,
                 start_turn_mean,
                 start_turn_max,
-                open_turns,
-                turns_left,
+                open_turns_median,
+                turns_left_median,
                 even_open_tau,
                 even_open_tol,
                 secs,

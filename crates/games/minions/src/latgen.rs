@@ -108,11 +108,12 @@ pub struct GenConfig {
     /// If positive, overrides the above: the start turn is uniform on
     /// 0..=min(this, MAX_TURNS - 2).
     pub start_turn_max: u32,
-    /// If positive, overrides the above: openings of exactly this many turns from the start.
-    pub open_turns: u32,
-    /// With `open_turns`: the opening's end position gets its turn counter set to `MAX_TURNS - turns_left` (keeping
-    /// the turn's parity), so that many turns are left before the cap.
-    pub turns_left: u32,
+    /// If positive, overrides the above: openings of D turns from the start, D geometric on 1, 2, ... with this
+    /// median (redrawn above `MAX_TURNS - 2`).
+    pub open_turns_median: f64,
+    /// With `open_turns_median`: the opening's end position gets L turns left (counter `MAX_TURNS - L`, the side to
+    /// move's parity kept), L geometric on 1, 2, ... with this median (redrawn at `MAX_TURNS` or more), whatever D.
+    pub turns_left_median: f64,
     /// If positive, opening commitments are drawn with weight
     /// exp(-|v - 0.5| / this), v the net's value right after the commitment
     /// (the kid's), so the position stays even, instead of by rank.
@@ -382,6 +383,20 @@ fn best_descents(sinks: &[(u32, f32)], keep: usize) -> Vec<(u32, f32)> {
 
 /// The continuation probability q of a geometric on 0..n (P(k) ∝ q^k)
 /// whose mean is `mean`, by bisection.
+/// G geometric on 1, 2, ... with median `m` (P(G <= g) = 1 - (1 - p)^g, (1 - p)^m = 1/2), redrawn above `max`.
+fn geometric_median(rng: &mut impl rand::Rng, m: f64, max: u32) -> u32 {
+    let p = 1.0 - 0.5f64.powf(1.0 / m.max(1.0));
+    loop {
+        let mut g = 1u32;
+        while g <= max && rng.gen::<f64>() >= p {
+            g += 1;
+        }
+        if g <= max {
+            return g;
+        }
+    }
+}
+
 fn truncated_geometric_q(mean: f64, n: u32) -> f64 {
     let m = |q: f64| {
         let (mut num, mut den, mut w) = (0.0, 0.0, 1.0);
@@ -1128,8 +1143,8 @@ impl Worker<'_> {
         let salt: u64 = self.rng.gen();
         let h = self.handicap();
         let s = StepState::begin(&crate::game::MinionsState::with_bid(h), salt);
-        if self.cfg.open_turns > 0 {
-            let k = self.cfg.open_turns.min(u32::from(crate::game::MAX_TURNS).saturating_sub(2));
+        if self.cfg.open_turns_median > 0.0 {
+            let k = geometric_median(&mut self.rng, self.cfg.open_turns_median, u32::from(crate::game::MAX_TURNS) - 2);
             return self.start(s, k);
         }
         if self.cfg.start_turn_max > 0 {
@@ -1171,19 +1186,21 @@ impl Worker<'_> {
         self.start(s, k)
     }
 
-    /// With `turns_left`: the opening's end position with its turn counter moved to `MAX_TURNS - turns_left` (the
-    /// same parity; never earlier than it is), so the game is adjudicated that many turns later.
-    fn relabel(&self, s: StepState) -> StepState {
-        let left = self.cfg.turns_left;
-        if left == 0 || self.cfg.open_turns == 0 {
+    /// With `turns_left_median`: the opening's end position with L turns left (its counter `MAX_TURNS - L`), L drawn
+    /// afresh, whatever the board's depth: a position is defined by the turns left. The side to move's parity is kept
+    /// (moving L by one if needed, never to 0 left or to turn 0, which has no spawn phase).
+    fn relabel(&mut self, s: StepState) -> StepState {
+        if self.cfg.turns_left_median <= 0.0 || self.cfg.open_turns_median <= 0.0 {
             return s;
         }
+        let cap = u32::from(crate::game::MAX_TURNS);
+        let left = geometric_median(&mut self.rng, self.cfg.turns_left_median, cap - 1);
         let mut real = if s.flipped { s.base.rotated() } else { (*s.base).clone() };
-        let mut t = u32::from(crate::game::MAX_TURNS).saturating_sub(left);
+        let mut t = cap - left;
         if (t + u32::from(real.turn)) % 2 == 1 {
-            t -= 1;
+            t = if t + 1 < cap { t + 1 } else { t - 1 };
         }
-        real.turn = real.turn.max(t as u16);
+        real.turn = t as u16;
         StepState::begin(&real, s.salt)
     }
 
