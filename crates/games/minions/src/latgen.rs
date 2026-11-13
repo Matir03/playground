@@ -1217,7 +1217,9 @@ impl Worker<'_> {
         let mut real = if s.flipped { s.base.rotated() } else { (*s.base).clone() };
         let mut t = cap - left;
         if (t + u32::from(real.turn)) % 2 == 1 {
-            t = if t + 1 < cap { t + 1 } else { t - 1 };
+            // Up or down a turn at random (2026-11-13: always down skewed the turns left, 1 -> 2 had twice its share).
+            let up = t + 1 < cap && (t <= 1 || self.rng.gen::<bool>());
+            t = if up { t + 1 } else { t - 1 };
         }
         real.turn = t as u16;
         StepState::begin(&real, s.salt)

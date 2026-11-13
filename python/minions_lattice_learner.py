@@ -639,6 +639,11 @@ def vloss(logit, y):
     at p (1 - p) = 0.2, the targets' mean, so only the tails are reweighted."""
     if VALUE_LOSS == "mse":
         return MSE_SCALE * F.mse_loss(torch.sigmoid(logit), y)
+    if VALUE_LOSS == "mse_raw":  # holdout readout only: unscaled MSE
+        return F.mse_loss(torch.sigmoid(logit), y)
+    if VALUE_LOSS == "bce_excess":  # holdout readout only: BCE minus the targets' entropy (its floor)
+        yc = y.clamp(1e-6, 1 - 1e-6)
+        return F.binary_cross_entropy_with_logits(logit, y) + (yc * yc.log() + (1 - yc) * (1 - yc).log()).mean()
     return F.binary_cross_entropy_with_logits(logit, y)
 
 
@@ -1414,12 +1419,40 @@ def main():
     def holdout():
         # Reported in BCE whatever --value-loss trains with, so runs compare
         # (and the *_bce_excess readouts stay BCE minus the targets' entropy).
+        # 2026-11-13 (user): also the value losses minus their targets' entropy (BCE's floor; ~0.57 of the ~0.58
+        # BCE is entropy, cap wins being worth 0.75) and as plain MSE: value_excess, node_excess, t1_excess,
+        # value_mse, node_mse, t1_mse.
         g, saved = globals(), VALUE_LOSS
         g["VALUE_LOSS"] = "bce"
         try:
-            return holdout_bce()
+            out = holdout_bce()
+            for mode, tag in (("bce_excess", "excess"), ("mse_raw", "mse")):
+                g["VALUE_LOSS"] = mode
+                out |= dict(zip((f"value_{tag}", f"node_{tag}", f"t1_{tag}"), holdout_values()))
+            return out
         finally:
             g["VALUE_LOSS"] = saved
+
+    def holdout_values():
+        # The tier-2 kid and node value losses and tier 1's, weighted by their target counts, in the current mode.
+        trunk.eval()
+        t2.eval()
+        try:
+            with torch.no_grad():
+                v = np.zeros(3)
+                w = np.zeros(3)
+                for i in range(0, len(ho), 4096):
+                    _, lv, ln, _, nk, nq = losses(trunk, t2, ds, ho[i : i + 4096], counts=True)
+                    v[:2] += np.array([lv.item() * nk, ln.item() * nq])
+                    w[:2] += np.array([nk, nq])
+                for i in range(0, len(ho1), 8192):
+                    b = ho1[i : i + 8192]
+                    v[2] += t1_loss(v1net, xs1, ys1, b).item() * len(b)
+                    w[2] += len(b)
+                return (v / np.maximum(w, 1)).tolist()
+        finally:
+            trunk.train()
+            t2.train()
 
     def holdout_bce():
         trunk.eval()
