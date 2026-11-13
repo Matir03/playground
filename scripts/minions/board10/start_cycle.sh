@@ -18,7 +18,8 @@ export T2_RECORDS="--target-t1 ${TARGET_T1:-12000} --rooted-frac 1.0 --rooted-pe
 # Endgame-heavy openings (user 2026-11-10 12:40): start turn MAX_TURNS - G, G geometric with median FROM_END (5: median start
 # turn 25); START_MEAN=0 so the cycle's --start-turn-mean does not override it. (Was uniform on turns 1-28 via --start-turn-max.)
 export START_MEAN=0
-export OPEN_FLAGS="--from-end-median ${FROM_END:-5} --even-open-tau 0.02 --even-open-tol 0.1 --random-handicap --cuda-graph"
+export OPEN_FLAGS="--even-open-tau 0.02 --even-open-tol 0.1 --random-handicap --cuda-graph"
+# Opening depth and turns left: the curriculum in cycle.sh ($D/curriculum, from 2026-11-13).
 # Small net until it converges (user 2026-11-10 12:40; the 96x8/96x6 nets of gens 0-7 are in archive_nets_96x8_gen7).
 # 2026-11-10 18:35: size sweep pick (cal/size1-3): trunk 128x10 = 64x6 on throughput; 160x12 OOMs the learner at batch 512;
 # tier 2 64x4+ costs ~15% on tier 2. Tier-2 batch 512 (1024 OOMs with this trunk).
@@ -35,7 +36,7 @@ export REFILL_EVERY=${REFILL_EVERY:-2} POOL_MIN=${POOL_MIN:-6144}
 # 2026-11-11 00:20 (twin1, gen 9 net, 2006 nodes searched at 4/8/16 in flight): 16 vs 8 differs no more than 4 vs 8 (node target
 # diff -0.0002 both, r 0.998/0.997, kids targeted equal, best-choice agreement 0.883/0.884, prior KL 0.0177 both) -> --rooted-inflight 16.
 export SEARCH_FLAGS="--quick --quick-visited-plain --reuse-p 0.25 --reuse-level 2 --t2-take"
-export LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 LATTICE_SINK_TRUNKS=0 LATTICE_EVICT=1 LATTICE_T1_ALL=1 LATTICE_T1_MIN=100000 LATTICE_T1_WAIT_US=150000 LATTICE_T1_EPOCH_US=50000 LATTICE_T1_HOLD_IDLE=1
+export STEPS_INC=1 LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 LATTICE_SINK_TRUNKS=0 LATTICE_EVICT=1 LATTICE_T1_ALL=1 LATTICE_T1_MIN=100000 LATTICE_T1_WAIT_US=150000 LATTICE_T1_EPOCH_US=50000 LATTICE_T1_HOLD_IDLE=1
 export GEN_FLAGS="--workers 16 --games ${GAMES:-8} --inflight ${INFLIGHT:-8} --rooted-tasks ${RTASKS:-8} --rooted-inflight ${RINFLIGHT:-16} --ramp-secs 60 --random-handicap --lattice-sessions 3 --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --t2-backfill 0"
 # + separators: a match's --b list splits on commas (gen 6's eval vs gen 0 broke on them)
 export PW_SPEC="pw=$PW_C/$PW_ALPHA:quickp:t1x=bp=inf+rp=0.25+rl=2+take=1:"

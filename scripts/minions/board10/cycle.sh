@@ -37,10 +37,36 @@ if [ -z "$START" ]; then
 fi
 gen=$START
 POOL=$D/openings.bin
+# Curriculum (user 2026-11-13: "if it's fitting so well, slowly move the distribution earlier and increase the turns
+# left"): $D/curriculum holds "<opening depth median> <turns-left median> <gen of the last step>". After each trained
+# gen, if tier 1's value fit (holdout t1_excess = BCE minus the targets' entropy) is below CURR_MAX_EXCESS and at
+# least CURR_EVERY gens passed since the last step, the depth median drops by one (to OPEN_MIN) and the turns-left
+# median rises by one (to LEFT_MAX). The opening pool is rebuilt whenever it was made under other medians.
+CURR=$D/curriculum
+[ -f $CURR ] || echo "${OPEN_MEDIAN:-16} ${LEFT_MEDIAN:-6} 0" > $CURR
+curr_flags() {
+  local o l s; read o l s < $CURR
+  echo "--open-turns-median $o --open-turns-spread ${OPEN_SPREAD:-3} --turns-left-median $l"
+}
+curr_step() {  # curr_step <g>: after gen g trained
+  local g=$1 o l s ex
+  read o l s < $CURR
+  ex=$(grep '^holdout after' $D/nets/gen$g.train.log | sed 's/^holdout after: //' | python3 -c "import sys,json; h=json.load(sys.stdin); print(h.get('t1_excess', h.get('t1_bce_excess', 1)))" 2>/dev/null)
+  [ -z "$ex" ] && return
+  if [ $((g - s)) -ge ${CURR_EVERY:-2} ] && python3 -c "import sys; sys.exit(0 if $ex < ${CURR_MAX_EXCESS:-0.01} else 1)" \
+     && { [ $o -gt ${OPEN_MIN:-4} ] || [ $l -lt ${LEFT_MAX:-18} ]; }; then
+    [ $o -gt ${OPEN_MIN:-4} ] && o=$((o - 1))
+    [ $l -lt ${LEFT_MAX:-18} ] && l=$((l + 1))
+    echo "$o $l $g" > $CURR
+    echo "  curriculum: t1_excess $ex -> opening depth median $o, turns left median $l (from gen $((g + 1)))"
+  else
+    echo "  curriculum: t1_excess $ex, holding depth $o / turns left $l (last step at gen $s)"
+  fi
+}
 refill() {  # refill <net> <cap>
   local t=$(date +%s)
   $BIN lattice-gen --out $D/data/refill --onnx $D/nets/gen$1 --start-turn-mean $START_MEAN --seed $RANDOM \
-    --pool $POOL --refill-to $2 $OPEN_FLAGS > $D/data/refill.log 2>&1 || { echo "  pool refill failed"; tail -3 $D/data/refill.log; }
+    --pool $POOL --refill-to $2 $OPEN_FLAGS $(curr_flags) > $D/data/refill.log 2>&1 || { echo "  pool refill failed"; tail -3 $D/data/refill.log; }
   rm -rf $D/data/refill
   echo "  pool refilled (cap $2) in $(($(date +%s) - t))s with gen$1"
 }
@@ -78,11 +104,13 @@ eval_gen() {  # gen g vs gen g-EVAL_EVERY and vs greedy, 32 games each, one at a
 while [ ! -f $D/STOP ]; do
   sp=$((gen - 1))
   echo "=== gen $gen: generate with gen$sp ($(date +%T))"
-  if [ ! -f $POOL ] || [ $((gen % ${REFILL_EVERY:-10})) = 1 ]; then rm -f $POOL; refill $sp ${POOL_MIN:-4096}; fi
+  if [ ! -f $POOL ] || [ $((gen % ${REFILL_EVERY:-10})) = 1 ] || [ "$(cat $POOL.curr 2>/dev/null)" != "$(curr_flags)" ]; then
+    rm -f $POOL; refill $sp ${POOL_MIN:-4096}; curr_flags > $POOL.curr
+  fi
   for try in 1 2; do
     rm -rf $D/data/gen$gen
     $BIN lattice-gen --out $D/data/gen$gen --onnx $D/nets/gen$sp --secs ${GEN_SECS:-0} --start-turn-mean $START_MEAN \
-      --seed $((1000 + gen)) --pool $POOL --n1 ${N1:-800} --n2 ${N2:-20} $T2_RECORDS --lview --value-prior-tau $VPRIOR $GEN_FLAGS $SEARCH_FLAGS > $D/data/gen$gen.log 2>&1
+      --seed $((1000 + gen)) --pool $POOL --n1 ${N1:-800} --n2 ${N2:-20} $T2_RECORDS --lview --value-prior-tau $VPRIOR $GEN_FLAGS $(curr_flags) $SEARCH_FLAGS > $D/data/gen$gen.log 2>&1
     st=$?
     ls $D/data/gen$gen/t2/chunk_*.bin > /dev/null 2>&1 && [ $st = 0 ] && break
     echo "generation failed (status $st, try $try)"; tail -5 $D/data/gen$gen.log
@@ -92,6 +120,7 @@ while [ ! -f $D/STOP ]; do
   touch $D/data/gen$gen/DONE
   grep -E '^  [0-9]+s:' $D/data/gen$gen.log | tail -1
   train_gen $gen || exit 1
+  curr_step $gen
   # evals in line (one GPU job at a time; ~10 min per 6 gens)
   [ $((gen % EVAL_EVERY)) = 0 ] && eval_gen $gen
   old=$((gen - KEEP_DATA))
