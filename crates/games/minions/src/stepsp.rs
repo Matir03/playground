@@ -1989,8 +1989,12 @@ pub fn play_match(
     // random openings / standard bid. Lattice players bid by their lattice
     // value (`player_even_bid`); the bid is off by default (gates use the
     // champion's even openings, --openings).
-    let starts: Vec<(Option<crate::game::MinionsState>, u64)> = (0..pairs)
-        .map(|i| {
+    // MATCH_NET_UNPAIRED=1 (user 2026-11-13): between two nets, every game gets its own opening (a pair's second
+    // seat order plays a fresh one) instead of both seat orders on the same position; a match with the greedy solver
+    // keeps the pairs.
+    let unpaired = std::env::var("MATCH_NET_UNPAIRED").is_ok_and(|v| v == "1") && !a.solver && !b.solver;
+    let mut mk_start = |i: usize| -> (Option<crate::game::MinionsState>, u64) {
+        {
             if let Some(fixed) = MATCH_STARTS.get() {
                 return (Some(fixed[i % fixed.len()].clone()), rng.gen());
             }
@@ -2016,8 +2020,11 @@ pub fn play_match(
                 })
             };
             (start, rng.gen())
-        })
-        .collect();
+        }
+    };
+    let starts: Vec<(Option<crate::game::MinionsState>, u64)> = (0..pairs).map(&mut mk_start).collect();
+    let starts2: Vec<(Option<crate::game::MinionsState>, u64)> =
+        if unpaired { (pairs..2 * pairs).map(&mut mk_start).collect() } else { Vec::new() };
     let bids_log: Mutex<Vec<i16>> = Mutex::new(Vec::new());
     let next = std::sync::atomic::AtomicUsize::new(0);
     // STEPS_SHOW=1: print every position (use with --threads 1).
@@ -2032,8 +2039,8 @@ pub fn play_match(
                 if i >= pairs || err.lock().unwrap().is_some() {
                     return;
                 }
-                let (start, salt) = &starts[i];
                 let game = |a_first: bool| -> anyhow::Result<(Outcome, bool)> {
+                    let (start, salt) = if unpaired && !a_first { &starts2[i] } else { &starts[i] };
                     let mut real = match start {
                         Some(s) if opening_turns > 0 && even_bid_on => {
                             // The greedy solver has no net of its own: its "bid" read A's stale steps-format value head
