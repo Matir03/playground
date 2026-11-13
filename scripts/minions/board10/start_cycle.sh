@@ -32,6 +32,8 @@ export N1=${N1:-200}
 export EVAL_EVERY=${EVAL_EVERY:-6} EVAL_AFTER=${EVAL_AFTER:-3}
 # 2026-11-13 11:45 (user): evals also against the greedy bot.
 export EVAL_GREEDY=${EVAL_GREEDY:-1}
+# 2026-11-13 (user: randomize the cash too): each eval pair's even bid moves by a uniform +-3 dollars (both seat orders alike).
+export MATCH_MONEY_JITTER=${MATCH_MONEY_JITTER:-3}
 # 2026-11-13 09:40 (user): back to real 30-turn games (no turns-left relabel; the curriculum moves the depth only).
 export FULL_GAMES=${FULL_GAMES:-1}
 # 2026-11-13 11:25 (user): the opening depth stays at a fixed median (the curriculum's end) with 10% of games from the

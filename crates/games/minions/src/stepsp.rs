@@ -1978,6 +1978,10 @@ pub fn play_match(
     use rand::Rng;
     use std::sync::Mutex;
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+    // MATCH_MONEY_JITTER=J (user 2026-11-13: randomize the cash too): each pair's even bid is moved by a uniform
+    // integer in [-J, J] dollars (the same for both seat orders, so the pair stays balanced).
+    let jitter: i16 = std::env::var("MATCH_MONEY_JITTER").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let jitters: Vec<i16> = (0..pairs).map(|_| if jitter > 0 { rng.gen_range(-jitter..=jitter) } else { 0 }).collect();
     // Starts drawn up front so results do not depend on the thread count.
     // `opening_turns` > 0: that many random turns from the standard start
     // at `handicap`, then (`even_bid_on`) each side bids money to even the
@@ -2032,9 +2036,15 @@ pub fn play_match(
                 let game = |a_first: bool| -> anyhow::Result<(Outcome, bool)> {
                     let mut real = match start {
                         Some(s) if opening_turns > 0 && even_bid_on => {
-                            let (ba, bb) =
-                                (player_even_bid(a, s, *salt)?, player_even_bid(b, s, *salt)?);
-                            let x = (ba + bb) / 2;
+                            // The greedy solver has no net of its own: its "bid" read A's stale steps-format value head
+                            // (money-blind), which pinned it near a bound and left one seat dollars ahead (gen 68 vs
+                            // greedy: the first mover won 30 of 32, 2026-11-13). A solver seat takes the other's bid.
+                            let x = match (a.solver, b.solver) {
+                                (false, true) => player_even_bid(a, s, *salt)?,
+                                (true, false) => player_even_bid(b, s, *salt)?,
+                                _ => (player_even_bid(a, s, *salt)? + player_even_bid(b, s, *salt)?) / 2,
+                            };
+                            let x = (x + jitters[i]).clamp(-EVEN_BID_MAX, EVEN_BID_MAX);
                             if a_first {
                                 bids_log.lock().unwrap().push(x);
                             }
