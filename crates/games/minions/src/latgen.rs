@@ -108,6 +108,11 @@ pub struct GenConfig {
     /// If positive, overrides the above: the start turn is uniform on
     /// 0..=min(this, MAX_TURNS - 2).
     pub start_turn_max: u32,
+    /// If positive, overrides the above: openings of exactly this many turns from the start.
+    pub open_turns: u32,
+    /// With `open_turns`: the opening's end position gets its turn counter set to `MAX_TURNS - turns_left` (keeping
+    /// the turn's parity), so that many turns are left before the cap.
+    pub turns_left: u32,
     /// If positive, opening commitments are drawn with weight
     /// exp(-|v - 0.5| / this), v the net's value right after the commitment
     /// (the kid's), so the position stays even, instead of by rank.
@@ -1123,6 +1128,10 @@ impl Worker<'_> {
         let salt: u64 = self.rng.gen();
         let h = self.handicap();
         let s = StepState::begin(&crate::game::MinionsState::with_bid(h), salt);
+        if self.cfg.open_turns > 0 {
+            let k = self.cfg.open_turns.min(u32::from(crate::game::MAX_TURNS).saturating_sub(2));
+            return self.start(s, k);
+        }
         if self.cfg.start_turn_max > 0 {
             let hi = self
                 .cfg
@@ -1160,6 +1169,22 @@ impl Worker<'_> {
         }
         let k = u32::from(crate::game::MAX_TURNS).saturating_sub(g);
         self.start(s, k)
+    }
+
+    /// With `turns_left`: the opening's end position with its turn counter moved to `MAX_TURNS - turns_left` (the
+    /// same parity; never earlier than it is), so the game is adjudicated that many turns later.
+    fn relabel(&self, s: StepState) -> StepState {
+        let left = self.cfg.turns_left;
+        if left == 0 || self.cfg.open_turns == 0 {
+            return s;
+        }
+        let mut real = if s.flipped { s.base.rotated() } else { (*s.base).clone() };
+        let mut t = u32::from(crate::game::MAX_TURNS).saturating_sub(left);
+        if (t + u32::from(real.turn)) % 2 == 1 {
+            t -= 1;
+        }
+        real.turn = real.turn.max(t as u16);
+        StepState::begin(&real, s.salt)
     }
 
     /// A game at the start position `s` after `k` opening turns.
@@ -1221,6 +1246,7 @@ impl Worker<'_> {
                             self.c.open_rejects.fetch_add(1, Relaxed);
                             return Ok(Next::Replace(vec![self.new_game()?]));
                         }
+                        let s = if *left == 0 { self.relabel(s) } else { s };
                         if *left == 0 {
                             if let Some(out) = self.collect.as_mut() {
                                 out.push(s);
