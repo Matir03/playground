@@ -131,6 +131,10 @@ pub struct GenConfig {
     /// Half the games start with the turn counter at 1 (user 2026-11-14): with the cap fixed at `MAX_TURNS`, the
     /// parity of the turns left otherwise tells the net which seat it is (first or second mover).
     pub random_start_parity: bool,
+    /// Visits that end by adding a root child (its first value) do not count toward the tier-1 budget (user
+    /// 2026-11-14): with a fixed root widening (root `pw_alpha` 0, `pw_c` K; `pw_*_deep` below) the root finds K
+    /// turns, then spends the whole budget choosing among them.
+    pub free_root_widen: bool,
     /// If positive, opening commitments are drawn with weight
     /// exp(-|v - 0.5| / this), v the net's value right after the commitment
     /// (the kid's), so the position stays even, instead of by rank.
@@ -526,6 +530,8 @@ pub struct GenCounters {
     pub final_games: AtomicU64,
     /// [`GenConfig::t1_final`]: records left pending when a worker ended (games cut off: should be 0).
     pub final_dropped: AtomicU64,
+    /// [`GenConfig::free_root_widen`]: root widenings not counted as visits.
+    pub free_widens: AtomicU64,
     pub t2_records: AtomicU64,
     pub energy_groups: AtomicU64,
     pub expansions: AtomicU64,
@@ -1489,6 +1495,11 @@ impl Worker<'_> {
                             Need1::NodeValue { t } => reqs.push(Req::T1Value { t1: t, n: NONE }),
                             Need1::Wait => {}
                             Need1::Done => {
+                                // A root widening is the new turn's value, not a visit (user 2026-11-14).
+                                if self.cfg.free_root_widen && vis[i].widened_root {
+                                    *started -= 1;
+                                    self.c.free_widens.fetch_add(1, Relaxed);
+                                }
                                 vis.swap_remove(i);
                                 progressed = true;
                                 continue;
@@ -4440,6 +4451,9 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         c.turns.load(Relaxed),
         c.games.load(Relaxed)
     );
+    if cfg.free_root_widen {
+        eprintln!("  root widenings not counted as visits (--free-root-widen): {}", c.free_widens.load(Relaxed));
+    }
     if cfg.t1_final {
         eprintln!(
             "  final-result targets (--t1-final): {} records from {} finished games, {} cut off",

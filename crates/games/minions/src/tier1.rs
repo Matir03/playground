@@ -644,6 +644,9 @@ pub struct Visit {
     /// (2026-11-09) What this visit's last Wait was on: skipped by the passes while it holds (a re-poll would wait
     /// again). Lattice: (tier-1 node, lattice node) busy; tier-1: (node, its counters' key).
     wake: Wake,
+    /// (2026-11-14) The visit ended by adding a new child of the root (a root widening): with
+    /// `GenConfig::free_root_widen` it does not count toward the budget.
+    pub widened_root: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1133,6 +1136,7 @@ impl Tier1 {
             prep_at: (NONE, NONE),
             child_at: (NONE, NONE, 0),
             wake: Wake::None,
+            widened_root: false,
         }
     }
 
@@ -2185,6 +2189,7 @@ impl Tier1 {
                             vis.widen = None;
                             self.nodes[wt as usize].widening -= 1;
                             let c = self.add_child(wt, sink, value);
+                            vis.widened_root |= wt == 0;
                             self.nodes[c as usize].prefix = prefix;
                             if self.params.keep_trace {
                                 self.nodes[c as usize].trace = trace;

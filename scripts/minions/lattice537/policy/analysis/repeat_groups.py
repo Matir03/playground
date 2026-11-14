@@ -31,9 +31,10 @@ def shares(g, drop_first):
     s = sum(v.values())
     return {k: x / s for k, x in v.items()} if s > 0 else None
 
+MIN_VISITS = float(sys.argv[3]) if len(sys.argv) > 3 else 400.0
 a, b = groups(sys.argv[1]), groups(sys.argv[2])
-common = [k for k in a if k in b and len(a[k]) > 1 and len(b[k]) > 1 and sum(a[k].values()) >= float(sys.argv[3]) if len(sys.argv) > 3 else sum(a[k].values()) >= 400]
-print(f"root groups: run1 {len(a)}, run2 {len(b)}, matched (>= 400 visits) {len(common)}")
+common = [k for k in a if k in b and len(a[k]) > 1 and len(b[k]) > 1 and sum(a[k].values()) >= MIN_VISITS]
+print(f"root groups: run1 {len(a)}, run2 {len(b)}, matched (>= {MIN_VISITS:.0f} visits) {len(common)}")
 for drop in (False, True):
     agree = mass = tv = cov = 0.0; t10 = []; n = 0
     for k in common:
