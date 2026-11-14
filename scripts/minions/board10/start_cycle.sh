@@ -30,8 +30,9 @@ export N1=${N1:-200}
 # 2026-11-11 (user): no evals until the nets converge. 2026-11-13 (user): self-play evals (gen g vs gen g-6) from 3 gens
 # after the curriculum's final medians (cycle.sh eval_due); EVAL_GREEDY=1 adds the greedy bot.
 export EVAL_EVERY=${EVAL_EVERY:-6} EVAL_AFTER=${EVAL_AFTER:-3}
-# 2026-11-13 11:45 (user): evals also against the greedy bot.
-export EVAL_GREEDY=${EVAL_GREEDY:-1}
+# 2026-11-13 11:45 (user): evals also against the greedy bot; 21:30 (user): dropped again -- the nets crush it
+# (gens 74 and 80: 32-0), so it no longer measures anything. EVAL_GREEDY=1 brings it back.
+export EVAL_GREEDY=${EVAL_GREEDY:-0}
 # 2026-11-13 16:00 (user): no cash jitter -- the nets' even bid only (greedy matches: the net's bid, both seat orders
 # on each position); net-vs-net evals give every game its own opening (MATCH_NET_UNPAIRED).
 export MATCH_MONEY_JITTER=${MATCH_MONEY_JITTER:-0} MATCH_NET_UNPAIRED=${MATCH_NET_UNPAIRED:-1}
