@@ -123,6 +123,11 @@ pub struct GenConfig {
     /// position, at the end of its opening (depth 0 too), gets d extra dollars for one side, d uniform on -J..=J
     /// (positive: side 0), the adjudication window shifted by d to match.
     pub open_money_jitter: u16,
+    /// Final-result value targets (user 2026-11-14: unbiased, unlike search values): a searched turn's tier-1
+    /// record waits for its game to end and takes the game's result for its mover (`StepState::terminal_value`,
+    /// depth reinforcement included); at the stop every game in play is finished instead of dropped (dropping
+    /// would over-represent short games). Not with `stepwise`, `anchor` or `keep_tree`.
+    pub t1_final: bool,
     /// If positive, opening commitments are drawn with weight
     /// exp(-|v - 0.5| / this), v the net's value right after the commitment
     /// (the kid's), so the position stays even, instead of by rank.
@@ -513,6 +518,11 @@ pub struct GenCounters {
     pub games: AtomicU64,
     pub turns: AtomicU64,
     pub t1_records: AtomicU64,
+    /// [`GenConfig::t1_final`]: records written with game results, and the finished games they came from.
+    pub final_records: AtomicU64,
+    pub final_games: AtomicU64,
+    /// [`GenConfig::t1_final`]: records left pending when a worker ended (games cut off: should be 0).
+    pub final_dropped: AtomicU64,
     pub t2_records: AtomicU64,
     pub energy_groups: AtomicU64,
     pub expansions: AtomicU64,
@@ -956,6 +966,10 @@ struct Worker<'a> {
     twin_w: Option<std::io::BufWriter<std::fs::File>>,
     deadline: Option<Instant>,
     glog: Option<GameLogs>,
+    /// [`GenConfig::t1_final`]: each game's searched turn starts (and visits), by the game's salt.
+    pending: std::collections::HashMap<u64, Vec<(StepState, u32)>>,
+    /// [`GenConfig::t1_final`]: stopping -- no new games, the ones in play finish.
+    draining: bool,
 }
 
 /// A worker's explorer logs ([`GenConfig::game_log`]): the games in play,
@@ -1253,6 +1267,34 @@ impl Worker<'_> {
         StepState::begin(&real, s.salt)
     }
 
+    /// [`GenConfig::t1_final`]: game `salt` ended with value `v` for the mover of `last`; its searched turn starts
+    /// get that result, each for its own mover.
+    fn finish_pending(&mut self, salt: u64, last: &StepState, v: f32) -> Result<()> {
+        let Some(recs) = self.pending.remove(&salt) else {
+            return Ok(());
+        };
+        let mut rec = Vec::new();
+        for (s, n) in recs {
+            let z = if s.flipped != last.flipped { 1.0 - v } else { v };
+            rec.clear();
+            if self.cfg.lview {
+                encode_turn_lv(&s, z, n, &mut rec);
+            } else {
+                crate::stepsp::encode_record(&s.view(), z, 0.0, n, &mut rec);
+            }
+            self.t1w.buf.extend_from_slice(&rec);
+            self.t1w.added()?;
+            self.c.final_records.fetch_add(1, Relaxed);
+        }
+        self.c.final_games.fetch_add(1, Relaxed);
+        Ok(())
+    }
+
+    /// The next game, or none once draining ([`GenConfig::t1_final`]).
+    fn fresh(&mut self) -> Result<Vec<Task>> {
+        Ok(if self.draining { Vec::new() } else { vec![self.new_game()?] })
+    }
+
     /// A game at the start position `s` after `k` opening turns.
     fn start(&mut self, s: StepState, k: u32) -> Result<Task> {
         if k == 0 {
@@ -1294,7 +1336,7 @@ impl Worker<'_> {
         match task {
             Task::Opening { lat, at, left, v } => loop {
                 if lat.terminal.is_some() {
-                    return Ok(Next::Replace(vec![self.new_game()?]));
+                    return Ok(Next::Replace(self.fresh()?));
                 }
                 let n = *at;
                 match lat.nodes[n as usize].kind {
@@ -1302,7 +1344,7 @@ impl Worker<'_> {
                         let s = lat.nodes[n as usize].state().clone();
                         self.c.opening_turns.fetch_add(1, Relaxed);
                         if s.is_terminal() {
-                            return Ok(Next::Replace(vec![self.new_game()?]));
+                            return Ok(Next::Replace(self.fresh()?));
                         }
                         *left -= 1;
                         if *left == 0
@@ -1311,7 +1353,7 @@ impl Worker<'_> {
                             && (f64::from(*v) - 0.5).abs() > self.cfg.even_open_tol
                         {
                             self.c.open_rejects.fetch_add(1, Relaxed);
-                            return Ok(Next::Replace(vec![self.new_game()?]));
+                            return Ok(Next::Replace(self.fresh()?));
                         }
                         let s = if *left == 0 {
                             let s = self.relabel(s);
@@ -1882,13 +1924,17 @@ impl Worker<'_> {
             (None, 0) => t1.root_value(),
             (None, m) => t1.max_value_min(0, m).unwrap_or_else(|| t1.root_value()),
         };
-        if self.cfg.lview {
+        if self.cfg.t1_final {
+            self.pending.entry(root.state.salt).or_default().push((root.state.clone(), root.n));
+        } else if self.cfg.lview {
             encode_turn_lv(&root.state, rv as f32, root.n, &mut rec);
         } else {
             crate::stepsp::encode_record(&root.state.view(), rv as f32, 0.0, root.n, &mut rec);
         }
-        self.t1w.buf.extend_from_slice(&rec);
-        self.t1w.added()?;
+        if !self.cfg.t1_final {
+            self.t1w.buf.extend_from_slice(&rec);
+            self.t1w.added()?;
+        }
         // Energy targets: a turn start's children (complete turns) and their
         // visits -- the root's, and interior turns' searched at least
         // `energy_min_visits` deep (0: the root only).
@@ -3081,7 +3127,11 @@ impl Worker<'_> {
             // The mover kills the necromancer: the game ends here.
             let last = t1.nodes[0].state.clone();
             self.log_end(salt, None, &last)?;
-            return Ok(Next::Replace(vec![self.new_game()?]));
+            if self.cfg.t1_final {
+                let v = t1.nodes[0].terminal.unwrap_or(1.0);
+                self.finish_pending(salt, &last, v)?;
+            }
+            return Ok(Next::Replace(self.fresh()?));
         }
         self.record_turn(t1)?;
         let root = &t1.nodes[0];
@@ -3155,9 +3205,13 @@ impl Worker<'_> {
         let child = &mut t1.nodes[pick as usize];
         if child.terminal.is_some() || child.state.is_terminal() {
             let last = child.state.clone();
+            let v = child.terminal.unwrap_or_else(|| last.terminal_value());
             let from = t1.nodes[0].state.clone();
             self.log_end(salt, Some(&from), &last)?;
-            out.push(self.new_game()?);
+            if self.cfg.t1_final {
+                self.finish_pending(salt, &last, v)?;
+            }
+            out.extend(self.fresh()?);
         } else if self.cfg.keep_tree {
             // The played turn's search goes on as the next turn's (its
             // visits count toward the next budget).
@@ -3225,8 +3279,18 @@ impl Worker<'_> {
         let mut g = 0;
         let mut scanned = Instant::now();
         let mut mine = [0f64; 28];
-        while !stop.load(Relaxed) {
-            while started < self.cfg.games
+        loop {
+            if stop.load(Relaxed) {
+                if !self.cfg.t1_final {
+                    break;
+                }
+                self.draining = true;
+                if groups.iter().all(|x| x.tasks.is_empty() && x.inflight.is_none()) {
+                    break;
+                }
+            }
+            while !self.draining
+                && started < self.cfg.games
                 && (ramp == 0.0
                     || t0.elapsed().as_secs_f64() >= ramp * started as f64 / self.cfg.games as f64)
             {
@@ -3272,6 +3336,8 @@ impl Worker<'_> {
                 f.pending.wait()?;
             }
         }
+        let cut: usize = self.pending.values().map(Vec::len).sum();
+        self.c.final_dropped.fetch_add(cut as u64, Relaxed);
         self.t1w.flush()?;
         self.t1e.flush()?;
         if let Some(w) = self.t2m.as_mut() {
@@ -4001,6 +4067,8 @@ fn make_worker<'a>(
             .then(|| GameLogs::new(&t1_dir.with_file_name("games"), w))
             .transpose()
             .expect("the explorer game logs"),
+        pending: Default::default(),
+        draining: false,
     }
 }
 
@@ -4051,6 +4119,10 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
     if cfg.lview {
         std::fs::create_dir_all(cfg.out.join("t1e"))?;
     }
+    anyhow::ensure!(
+        !(cfg.t1_final && (cfg.stepwise || cfg.anchor)),
+        "--t1-final finishes games only on the plain turn path (not --stepwise or --anchor)"
+    );
     let bid = match cfg.handicap {
         Some(h) => h,
         None => lattice_bid(eval.as_ref())?,
@@ -4354,6 +4426,14 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         c.turns.load(Relaxed),
         c.games.load(Relaxed)
     );
+    if cfg.t1_final {
+        eprintln!(
+            "  final-result targets (--t1-final): {} records from {} finished games, {} cut off",
+            c.final_records.load(Relaxed),
+            c.final_games.load(Relaxed),
+            c.final_dropped.load(Relaxed)
+        );
+    }
     eprintln!(
         "  fast-realizer memo: {} hits, {} misses",
         crate::steps::KR_MEMO[0].load(Relaxed),
