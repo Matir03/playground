@@ -35,7 +35,9 @@ export EVAL_EVERY=${EVAL_EVERY:-6} EVAL_AFTER=${EVAL_AFTER:-3}
 export EVAL_GREEDY=${EVAL_GREEDY:-0}
 # 2026-11-13 16:00 (user): no cash jitter -- the nets' even bid only (greedy matches: the net's bid, both seat orders
 # on each position); net-vs-net evals give every game its own opening (MATCH_NET_UNPAIRED).
-export MATCH_MONEY_JITTER=${MATCH_MONEY_JITTER:-0} MATCH_NET_UNPAIRED=${MATCH_NET_UNPAIRED:-1}
+# 22:00 (user): back to seat-swapped pairs for net-vs-net too -- unpaired, the nets' bid left the second seat winning
+# ~3/4 (gens 80, 86: first mover won 8/32, 7/32), noise a pair cancels.
+export MATCH_MONEY_JITTER=${MATCH_MONEY_JITTER:-0} MATCH_NET_UNPAIRED=${MATCH_NET_UNPAIRED:-0}
 # 2026-11-13 09:40 (user): back to real 30-turn games (no turns-left relabel; the curriculum moves the depth only).
 export FULL_GAMES=${FULL_GAMES:-1}
 # 2026-11-13 11:25 (user): the opening depth stays at a fixed median (the curriculum's end) with 10% of games from the
