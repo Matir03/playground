@@ -9,7 +9,7 @@ cd /home/matir/playground; source scripts/ort-env.sh > /dev/null
 D=data/models/minions/lattice537; O=$D/policy; mkdir -p $O
 PY=python/.venv/bin/python; BIN=$D/bin/minions-engine.cycle; S=scripts/minions/lattice537
 BASE=$D/nets/gen1356
-SP="pw=16/0.5:quickp:"; T1X="t1x=bp=inf,rp=0.25,rl=2,take=1:"
+SP="pw=16/0.5:quickp:"; T1X="t1x=bp=inf+rp=0.25+rl=2+take=1:"
 data=""; for g in $(seq 1357 1365); do data="$data $D/data/gen$g"; done
 for tgt in ${ARMS:-visits1 cq visits}; do
   if [ ! -f $O/e_$tgt/tier2.onnx ]; then
