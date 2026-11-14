@@ -128,6 +128,9 @@ pub struct GenConfig {
     /// depth reinforcement included); at the stop every game in play is finished instead of dropped (dropping
     /// would over-represent short games). Not with `stepwise`, `anchor` or `keep_tree`.
     pub t1_final: bool,
+    /// Half the games start with the turn counter at 1 (user 2026-11-14): with the cap fixed at `MAX_TURNS`, the
+    /// parity of the turns left otherwise tells the net which seat it is (first or second mover).
+    pub random_start_parity: bool,
     /// If positive, opening commitments are drawn with weight
     /// exp(-|v - 0.5| / this), v the net's value right after the commitment
     /// (the kid's), so the position stays even, instead of by rank.
@@ -1133,6 +1136,17 @@ impl Worker<'_> {
         Ok(())
     }
 
+    /// A new game's start position with handicap `h`; with `random_start_parity`, half of them start at turn 1
+    /// (the game one turn shorter), so turns left no longer tells which seat moves.
+    fn start_state(&mut self, h: i16, salt: u64) -> StepState {
+        let mut s = crate::game::MinionsState::with_bid(h);
+        if self.cfg.random_start_parity && self.rng.gen::<bool>() {
+            s.turn = 1;
+            s.prime_nw_hist();
+        }
+        StepState::begin(&s, salt)
+    }
+
     /// A new game's handicap: drawn per game, or the net's bid.
     fn handicap(&mut self) -> i16 {
         if self.cfg.random_handicap {
@@ -1153,7 +1167,7 @@ impl Worker<'_> {
             self.c.games.fetch_add(1, Relaxed);
             let salt: u64 = self.rng.gen();
             let h = self.handicap();
-            let s = StepState::begin(&crate::game::MinionsState::with_bid(h), salt);
+            let s = self.start_state(h, salt);
             return self.start(s, 0);
         }
         if self.collect.is_none() {
@@ -1165,7 +1179,7 @@ impl Worker<'_> {
         }
         let salt: u64 = self.rng.gen();
         let h = self.handicap();
-        let s = StepState::begin(&crate::game::MinionsState::with_bid(h), salt);
+        let s = self.start_state(h, salt);
         if self.cfg.open_turns_median > 0.0 {
             let max = u32::from(crate::game::MAX_TURNS) - 2;
             let k = if self.cfg.open_turns_zero_frac > 0.0 && self.rng.gen::<f64>() < self.cfg.open_turns_zero_frac {
