@@ -43,6 +43,9 @@ export FULL_GAMES=${FULL_GAMES:-1}
 # 2026-11-13 11:25 (user): the opening depth stays at a fixed median (the curriculum's end) with 10% of games from the
 # start position (depth 0); 11:35 (user): median 6, not 10 ($D/curriculum set to 6 directly).
 export OPEN_MIN=${OPEN_MIN:-6} OPEN_ZERO=${OPEN_ZERO:-0.1}
+# 2026-11-14 (user): randomize the money difference at every game start -- the nets misjudge opening money (evals:
+# the even bid left the second seat winning 24-29/32), likely from seeing too few uneven starts. Changing it rebuilds the pool.
+export OPEN_MONEY=${OPEN_MONEY:-4}
 # 2026-11-11: the 4096-opening pool lasted ~2.6 gens of 10 (gens 10, 13 partly, 14-15 fully played inline openings, which
 # do not get OPEN_FLAGS = a different start distribution). Refill every 2 gens, 6144 openings.
 export REFILL_EVERY=${REFILL_EVERY:-2} POOL_MIN=${POOL_MIN:-6144}

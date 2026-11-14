@@ -51,7 +51,8 @@ curr_flags() {
   local o l s; read o l s < $CURR
   # OPEN_ZERO (user 2026-11-13 11:25: "keep median 10 as long as there's non-trivial mass at 0"): that share starts at
   # the start position (depth 0).
-  if [ "${FULL_GAMES:-0}" = 1 ]; then echo "--open-turns-median $o --open-turns-spread ${OPEN_SPREAD:-3} --open-turns-zero-frac ${OPEN_ZERO:-0}"; return; fi
+  # OPEN_MONEY J (user 2026-11-14): each game's start position gets d extra dollars for one side, d uniform on -J..=J.
+  if [ "${FULL_GAMES:-0}" = 1 ]; then echo "--open-turns-median $o --open-turns-spread ${OPEN_SPREAD:-3} --open-turns-zero-frac ${OPEN_ZERO:-0} --open-money-jitter ${OPEN_MONEY:-0}"; return; fi
   echo "--open-turns-median $o --open-turns-spread ${OPEN_SPREAD:-3} --turns-left-median $l"
 }
 curr_step() {  # curr_step <g>: after gen g trained

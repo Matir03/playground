@@ -119,6 +119,10 @@ pub struct GenConfig {
     /// With `open_turns_median`: the opening's end position gets L turns left (counter `MAX_TURNS - L`, the side to
     /// move's parity kept), L geometric on 1, 2, ... with this median (redrawn at `MAX_TURNS` or more), whatever D.
     pub turns_left_median: f64,
+    /// If positive (user 2026-11-14: the nets misjudge opening money differences, too few seen): every game's start
+    /// position, at the end of its opening (depth 0 too), gets d extra dollars for one side, d uniform on -J..=J
+    /// (positive: side 0), the adjudication window shifted by d to match.
+    pub open_money_jitter: u16,
     /// If positive, opening commitments are drawn with weight
     /// exp(-|v - 0.5| / this), v the net's value right after the commitment
     /// (the kid's), so the position stays even, instead of by rank.
@@ -1229,9 +1233,30 @@ impl Worker<'_> {
         StepState::begin(&real, s.salt)
     }
 
+    /// With `open_money_jitter` J: `s` with d extra dollars for one side, d uniform on -J..=J (positive: side 0),
+    /// its adjudication window (net-worth differences, side 0 minus side 1) shifted by d to match.
+    fn jitter_money(&mut self, s: StepState) -> StepState {
+        let j = i32::from(self.cfg.open_money_jitter);
+        if j == 0 {
+            return s;
+        }
+        let d = self.rng.gen_range(-j..=j);
+        if d == 0 {
+            return s;
+        }
+        let mut real = if s.flipped { s.base.rotated() } else { (*s.base).clone() };
+        let side = usize::from(d < 0);
+        real.money[side] = real.money[side].saturating_add(d.unsigned_abs() as u16);
+        for h in real.nw_hist.iter_mut() {
+            *h = h.saturating_add(d as i16);
+        }
+        StepState::begin(&real, s.salt)
+    }
+
     /// A game at the start position `s` after `k` opening turns.
     fn start(&mut self, s: StepState, k: u32) -> Result<Task> {
         if k == 0 {
+            let s = self.jitter_money(s);
             if let Some(out) = self.collect.as_mut() {
                 out.push(s);
                 return self.new_game();
@@ -1288,7 +1313,12 @@ impl Worker<'_> {
                             self.c.open_rejects.fetch_add(1, Relaxed);
                             return Ok(Next::Replace(vec![self.new_game()?]));
                         }
-                        let s = if *left == 0 { self.relabel(s) } else { s };
+                        let s = if *left == 0 {
+                            let s = self.relabel(s);
+                            self.jitter_money(s)
+                        } else {
+                            s
+                        };
                         if *left == 0 {
                             if let Some(out) = self.collect.as_mut() {
                                 out.push(s);
