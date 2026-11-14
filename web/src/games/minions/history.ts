@@ -21,6 +21,7 @@
  * a node can be named in a URL, a key, or a ref without carrying the subtree.
  */
 
+import { N, CELLS } from "./size";
 import { type GameState, Outcome } from "../../gen/playground/game/game_pb";
 import { UNITS } from "./units";
 
@@ -267,12 +268,12 @@ export function drop(h: History, id: number): History {
 
 // ── move rendering ──────────────────────────────────────────────────────────
 
-const FILES = "abcdefg";
+const FILES = "abcdefghij";
 
 /** Cell index to a board coordinate, e.g. 0 -> "a1". Row-major over the 7x7. */
 export function cellName(i: number): string {
-  if (i < 0 || i >= 49) return "??";
-  return `${FILES[i % 7]}${Math.floor(i / 7) + 1}`;
+  if (i < 0 || i >= CELLS) return "??";
+  return `${FILES[i % N]}${Math.floor(i / N) + 1}`;
 }
 
 /** A unit's one-letter symbol (Z, S, P, W, G, N), from the shared table

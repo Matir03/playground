@@ -27,6 +27,7 @@ import * as H from "./history";
 import { UNITS, BUYABLE } from "./units";
 import { MoveList } from "./MoveList";
 import { LatticePanel } from "./LatticePanel";
+import { N, CELLS, GRAVEYARD_XY, GRAVEYARDS_TO_WIN } from "./size";
 import { create } from "@bufbuild/protobuf";
 import type { Client } from "@connectrpc/connect";
 import { ConnectError } from "@connectrpc/connect";
@@ -76,8 +77,6 @@ const turnInfo: H.TurnInfo = (st) => {
 
 // ── Rules mirror ──────────────────────────────────────────────────────────────
 
-const N = 7;
-const CELLS = N * N;
 const PHASE_ATTACK = 0;
 
 const DIRS: [number, number][] = [[-1, 0], [-1, 1], [0, 1], [1, 0], [1, -1], [0, -1]];
@@ -103,18 +102,11 @@ const NEIGHBORS: number[][] = Array.from({ length: CELLS }, (_, i) => {
   return out;
 });
 
-/** Must match map::GRAVEYARD_XY. */
-const GRAVEYARD_XY: [number, number][] = [
-  [1, 4], [5, 2],
-  [4, 1], [2, 5],
-  [0, 3], [6, 3],
-];
 export const IS_GRAVEYARD = (() => {
   const m = new Array<boolean>(CELLS).fill(false);
   for (const [x, y] of GRAVEYARD_XY) m[cellIdx(x, y)] = true;
   return m;
 })();
-const GRAVEYARDS_TO_WIN = 4;
 
 
 interface Decoded {
@@ -1534,7 +1526,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
                     <span style={{ color: "#666" }}>${d.money[side]}</span>
                   </div>
                   <div style={{ color: "#666", marginTop: 2 }}>
-                    graveyards {graveyardsHeld(d, side)}/6 (win at {GRAVEYARDS_TO_WIN}) · income{" "}
+                    graveyards {graveyardsHeld(d, side)}/{GRAVEYARD_XY.length} (win at {GRAVEYARDS_TO_WIN}) · income{" "}
                     ${graveyardsHeld(d, side) + 3}/turn
                   </div>
                   <div style={{ color: "#666", marginTop: 2 }}>

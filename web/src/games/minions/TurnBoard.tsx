@@ -12,11 +12,12 @@
  */
 
 import { decode, px, py, HEX_POINTS, SVG_W, SVG_H, Piece, IS_GRAVEYARD } from "./Board";
+import { N, CELLS } from "./size";
 
 /** The engine's cell names (`map::cell_name`: file a-g, row 0-6), which the
  *  labels use -- not `history.ts`'s 1-based ones. */
-export const cellName = (i: number) => `${"abcdefg"[i % 7]}${Math.floor(i / 7)}`;
-const CELL_OF = new Map(Array.from({ length: 49 }, (_, i) => [cellName(i), i]));
+export const cellName = (i: number) => `${String.fromCharCode(97 + (i % N))}${Math.floor(i / N)}`;
+const CELL_OF = new Map(Array.from({ length: CELLS }, (_, i) => [cellName(i), i]));
 
 export interface Marks {
   moves: [number, number][];
