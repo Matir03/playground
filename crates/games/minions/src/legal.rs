@@ -2728,6 +2728,12 @@ pub fn move_fast_targets(wit: &TurnSpec, end: &MinionsState, o: u8) -> Bb {
 }
 
 pub fn move_try(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb) -> Option<(TurnSpec, MinionsState)> {
+    move_try_f(base, wit, end, o, k, decided, None)
+}
+
+/// [`move_try`] given `fast` = [`move_fast_targets`]`(wit, end, o)` when the caller has it (2026-11-15): while the
+/// position is still `end` and the plan leaves `o` home, `o`'s reach there is `fast` (no flood fill).
+pub fn move_try_f(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb, fast: Option<Bb>) -> Option<(TurnSpec, MinionsState)> {
     use std::sync::atomic::Ordering::Relaxed;
     let d = MOVE_DEST[o as usize][k as usize];
     if d == NO_CELL {
@@ -2762,7 +2768,12 @@ pub fn move_try(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, 
         MOVE_PASS[1].fetch_add(1, Relaxed);
         return None;
     }
-    if !has(s.move_target_bb(o), d) {
+    // (fast holds o's own hex too, but d != o here: k != 0)
+    let reach = match fast {
+        Some(f) if p == o => has(f, d),
+        _ => has(s.move_target_bb(o), d),
+    };
+    if !reach {
         match s.piece_at(d) {
             Some((sd, _)) if sd == s.side => {
                 // the friend there: its origin (home if it has not moved, else the decided-free origin that ends here)
