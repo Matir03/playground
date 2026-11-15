@@ -631,7 +631,8 @@ impl StepState {
     /// rebuilt state is the evicted one.
     pub(crate) fn digest(&self) -> u64 {
         use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        // (2026-11-15) foldhash, not SipHash: only compared with itself (the eviction rebuild check)
+        let mut h = key_hasher();
         self.base.key().hash(&mut h);
         self.flipped.hash(&mut h);
         for t in [&self.spec, &*self.done, &self.witness] {

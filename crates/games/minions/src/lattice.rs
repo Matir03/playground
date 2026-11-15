@@ -182,6 +182,9 @@ impl Key {
     }
 }
 
+/// (2026-11-15) Maps that are only queried, never iterated (so results do not depend on the hasher): Fx, not SipHash.
+type FxBuild = std::hash::BuildHasherDefault<crate::steps::FxHasher>;
+
 /// Hashes as their own hash (they already are one).
 #[derive(Default, Clone, Copy)]
 struct Prehashed(u64);
@@ -962,7 +965,7 @@ pub struct Lattice {
     pool_seen: std::collections::HashSet<u64, std::hash::BuildHasherDefault<Prehashed>>,
     /// Pool rows by commitment, `var << 6 | choice` -> ascending row indices (2026-11-15): `pool_including` scans
     /// only the rows sharing the node's rarest commitment instead of all of them.
-    pool_post: HashMap<u16, Vec<u32>, std::hash::BuildHasherDefault<crate::steps::FxHasher>>,
+    pool_post: HashMap<u16, Vec<u32>, FxBuild>,
     /// Known infeasible commitment sets: every node including one is dead.
     nogoods: Vec<Key>,
     /// The mover can kill the enemy necromancer: the turn is terminal with
@@ -1083,11 +1086,11 @@ pub struct Lattice {
     /// When each kid that died after its parent's expansion died (its
     /// [`Tag::Drop`] entry's sequence number): an expansion entry counts
     /// the kids alive when it was logged. Cleared with the log.
-    kdeath: HashMap<(u32, u16), u64>,
+    kdeath: HashMap<(u32, u16), u64, FxBuild>,
     /// [`Tag::Kill`] entries' atoms: own (n, w, ret n, ret w, virtual
     /// losses) and expansion mass (kid n, kid w), all to subtract.
     dsnap: Vec<[f64; 7]>,
-    scache: HashMap<u32, StatsCache>,
+    scache: HashMap<u32, StatsCache, FxBuild>,
     /// Every node's lists (kids, witness exceptions, parents): freed with the lattice. Declared last, so it is
     /// dropped after the nodes that point into it.
     arena: Arena,
@@ -1815,9 +1818,9 @@ impl Lattice {
             dlog: Vec::new(),
             depoch: 0,
             dseq0: 0,
-            kdeath: HashMap::new(),
+            kdeath: HashMap::default(),
             dsnap: Vec::new(),
-            scache: HashMap::new(),
+            scache: HashMap::default(),
         };
         if start.is_terminal() {
             l.terminal = Some(start.terminal_value());
