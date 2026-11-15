@@ -2545,6 +2545,10 @@ impl Lattice {
             let (a, b) = wloc[j as usize];
             &wits[a as usize][b as usize]
         };
+        // (2026-11-15) spawn kids have no swap and every cell shares one witness list: each entry is compared once,
+        // its kids sharing the verdict and the diff bytes
+        let mut memo: Vec<Option<(bool, u16, u32)>> =
+            if stage == Stage::Spawns && wits.len() == 1 { vec![None; wits[0].len()] } else { Vec::new() };
         for (i, &j) in ord.iter().enumerate() {
             let (k, w) = (&kids[j as usize], wit(j));
             // the kid's base is the own witness with its choice swapped in (as `swapped`)
@@ -2553,11 +2557,22 @@ impl Lattice {
                 Stage::Moves => Some((0, k.cell as usize, k.choice)),
                 _ => None,
             };
-            let at = diff.len();
-            let differs = spec_diff_swap(&own, swap, w, |x| diff.push(arena, x));
+            let b = wloc[j as usize].1 as usize;
+            let (differs, len, at) = match memo.get(b).copied().flatten() {
+                Some(m) => m,
+                None => {
+                    let at = diff.len();
+                    let differs = spec_diff_swap(&own, swap, w, |x| diff.push(arena, x));
+                    let m = (differs, (diff.len() - at) as u16, at as u32);
+                    if let Some(slot) = memo.get_mut(b) {
+                        *slot = Some(m);
+                    }
+                    m
+                }
+            };
             same.push(!differs);
             if differs {
-                ex.push(arena, (i as u16, (diff.len() - at) as u16, at as u32));
+                ex.push(arena, (i as u16, len, at));
             }
         }
         node.wit_ex = ex;
