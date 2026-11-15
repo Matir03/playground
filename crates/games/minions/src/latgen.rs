@@ -2292,6 +2292,14 @@ impl Worker<'_> {
                 for &c in &nd.children {
                     let ch = &t1.nodes[c as usize];
                     write!(w, " {:016x}:{}", h(&ch.state), ch.n)?;
+                    if ch.n >= 3 {
+                        // Well-visited children's whole position (near-duplicate turns, 2026-11-14).
+                        let b = crate::game::Minions::encode_state(&ch.state.real_base());
+                        write!(w, ":")?;
+                        for x in b {
+                            write!(w, "{x:02x}")?;
+                        }
+                    }
                 }
                 writeln!(w)?;
             }
