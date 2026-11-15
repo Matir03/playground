@@ -394,7 +394,7 @@ impl OccView {
     }
     #[inline]
     fn has_left(&self, g: usize) -> bool {
-        self.left >> g & 1 != 0
+        has(self.left, g as u8)
     }
 }
 
@@ -435,7 +435,7 @@ fn occupancy_fix(root: &Root, q: &Query, excl: Option<usize>, before: Option<&[B
             fin_of[c as usize] = f as u8;
         }
     }
-    let xb: u128 = excl.map_or(0, |f| 1u128 << f);
+    let xb: u128 = excl.map_or(0, |f| bit(f as u8));
     let mut removed: u128 = 0;
     let mut dead: Bb = 0;
     // movers: committed to leave their hex (and not excluded); left: can have left their turn-start hex
@@ -443,8 +443,8 @@ fn occupancy_fix(root: &Root, q: &Query, excl: Option<usize>, before: Option<&[B
     let mut left: u128 = 0;
     for f in 0..nf {
         match q.dest[f] {
-            None => left |= 1u128 << f,
-            Some(c) if c != root.friends[f].cell => movers |= 1u128 << f,
+            None => left |= bit(f as u8),
+            Some(c) if c != root.friends[f].cell => movers |= bit(f as u8),
             _ => {}
         }
     }
@@ -454,7 +454,7 @@ fn occupancy_fix(root: &Root, q: &Query, excl: Option<usize>, before: Option<&[B
     let mut todo: u128 = 0;
     for e in 0..ne {
         if q.fate[e] != Fate::Stay {
-            todo |= 1u128 << e;
+            todo |= bit(e as u8);
         }
     }
     loop {
@@ -467,7 +467,7 @@ fn occupancy_fix(root: &Root, q: &Query, excl: Option<usize>, before: Option<&[B
             let c = q.dest[f].expect("a mover");
             let open = before.map_or(dead, |b| dead & b[f]);
             if root.dest_index(f, c).is_some_and(|di| root.reach[f][di].blockers.iter().any(|&b| b & !open == 0)) {
-                ready |= 1u128 << f;
+                ready |= bit(f as u8);
             }
         }
         // movers that have left stay ready
@@ -483,17 +483,17 @@ fn occupancy_fix(root: &Root, q: &Query, excl: Option<usize>, before: Option<&[B
             for _ in 0..nf {
                 let c = q.dest[x].expect("a mover");
                 let g = root.friend_at[c as usize];
-                if g == u8::MAX || g as usize == x || g as usize == f || left >> g & 1 != 0 {
+                if g == u8::MAX || g as usize == x || g as usize == f || has(left, g as u8) {
                     ok = true;
                     break;
                 }
-                if ready >> g & 1 == 0 {
+                if !has(ready, g as u8) {
                     break;
                 }
                 x = g as usize;
             }
             if ok {
-                left |= 1u128 << f;
+                left |= bit(f as u8);
                 changed = true;
             }
         }
@@ -518,10 +518,10 @@ fn occupancy_fix(root: &Root, q: &Query, excl: Option<usize>, before: Option<&[B
                     let (_, f, di, kd, cu) = sl[i];
                     i += 1;
                     let (f, di) = (f as usize, di as usize);
-                    if xb >> f & 1 != 0 || q.dest[f].is_some_and(|d| d != h) || (fh != u8::MAX && fh as usize != f) {
+                    if has(xb, f as u8) || q.dest[f].is_some_and(|d| d != h) || (fh != u8::MAX && fh as usize != f) {
                         continue;
                     }
-                    if g != u8::MAX && g as usize != f && left >> g & 1 == 0 {
+                    if g != u8::MAX && g as usize != f && !has(left, g as u8) {
                         continue;
                     }
                     let open = if h == root.friends[f].cell { dead } else { before.map_or(dead, |b| dead & b[f]) };
@@ -545,7 +545,7 @@ fn occupancy_fix(root: &Root, q: &Query, excl: Option<usize>, before: Option<&[B
                 }
             }
             if uns || (kl && total >= nd) {
-                removed |= 1u128 << e;
+                removed |= bit(e as u8);
                 dead |= bit(en.cell);
                 changed = true;
             }
@@ -1890,12 +1890,12 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
                 dest[f] = c;
             }
         }
-        let ev = |b: Bb| cells(b).fold(0u128, |m, c| m | 1u128 << root.enemy_at[c as usize]);
+        let ev = |b: Bb| cells(b).fold(0u128, |m, c| m | bit(root.enemy_at[c as usize] as u8));
         for &(f, h, e, b) in &s.chosen {
-            chosen_f |= 1u128 << f;
+            chosen_f |= bit(f as u8);
             if h != root.friends[f].cell {
                 dest[f] = h;
-                hard[e] |= 1u128 << (ne + f);
+                hard[e] |= bit((ne + f) as u8);
                 hard[ne + f] |= ev(b);
                 any = true;
             }
@@ -1905,7 +1905,7 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
             if c == u8::MAX {
                 continue;
             }
-            if chosen_f >> f & 1 == 0 {
+            if !has(chosen_f, f as u8) {
                 if let Some(di) = root.dest_index(f, c) {
                     let common = root.reach[f][di].blockers.iter().filter(|&&b| b & !cx.all_dead == 0).fold(!0 as Bb, |a, &b| a & b);
                     if common != !0 && common != 0 {
@@ -1916,7 +1916,7 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
             }
             let g = root.friend_at[c as usize];
             if g != u8::MAX && g as usize != f && dest[g as usize] != u8::MAX {
-                soft[ne + f] |= 1u128 << (ne + g as usize);
+                soft[ne + f] |= bit((ne + g as usize) as u8);
             }
         }
         // only soft edges (moves onto movers' hexes): every cycle is a rotation
@@ -1933,8 +1933,8 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
                     return false;
                 }
                 // does u (transitively) need v?
-                let mut seen: u128 = 1u128 << u;
-                let mut front: u128 = 1u128 << u;
+                let mut seen: u128 = bit(u as u8);
+                let mut front: u128 = bit(u as u8);
                 while front != 0 {
                     let mut next: u128 = 0;
                     let mut fr = front;
@@ -1943,7 +1943,7 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
                         fr &= fr - 1;
                         next |= hard[x] | soft[x];
                     }
-                    if next >> v & 1 != 0 {
+                    if has(next, v as u8) {
                         return false;
                     }
                     front = next & !seen;
@@ -1969,14 +1969,14 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
         // (2026-11-15) first every friend that can keep its own (or committed) hex, then augmenting paths for the rest
         let mut rest: u128 = 0;
         for f in 0..cx.homes.len() {
-            if s.used_f >> f & 1 != 0 {
+            if has(s.used_f, f as u8) {
                 continue;
             }
             let c = cx.q.dest[f].unwrap_or(cx.root.friends[f].cell);
             if has(cx.homes[f] & !s.used_h, c) && owner[c as usize] == u16::MAX {
                 owner[c as usize] = f as u16;
             } else {
-                rest |= 1u128 << f;
+                rest |= bit(f as u8);
             }
         }
         while rest != 0 {
@@ -2001,21 +2001,21 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
             return alts(cx, s, t, cur, 0);
         }
         let (lo, hi) = ((tg.s0 as usize) + i, (tg.s0 + tg.sn) as usize);
-        let rest: u32 = s.slots[lo..hi].iter().filter(|x| s.used_f >> x.f & 1 == 0 && !has(s.used_h, x.h)).map(|x| x.d).sum();
+        let rest: u32 = s.slots[lo..hi].iter().filter(|x| !has(s.used_f, x.f as u8) && !has(s.used_h, x.h)).map(|x| x.d).sum();
         if acc + rest < tg.need {
             return false;
         }
         for j in lo..hi {
             let sl = s.slots[j];
-            if s.used_f >> sl.f & 1 != 0 || has(s.used_h, sl.h) {
+            if has(s.used_f, sl.f as u8) || has(s.used_h, sl.h) {
                 continue;
             }
-            s.used_f |= 1u128 << sl.f;
+            s.used_f |= bit(sl.f as u8);
             s.used_h |= bit(sl.h);
             cur.push(j);
             let ok = group(cx, s, t, j + 1 - tg.s0 as usize, acc + sl.d, cur);
             cur.pop();
-            s.used_f &= !(1u128 << sl.f);
+            s.used_f &= !(bit(sl.f as u8));
             s.used_h &= !bit(sl.h);
             if ok {
                 return true;
