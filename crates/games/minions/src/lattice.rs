@@ -157,6 +157,23 @@ pub type KMask = u64;
 #[cfg(feature = "board10")]
 pub type KMask = u128;
 const PER_WORD: usize = 10;
+
+/// (2026-11-15) `1 << v` as a [`KMask`] by table (a variable 128-bit shift is a multi-instruction sequence on
+/// board10); `v & (MAX_VARS - 1)`, the shift amount release builds use.
+static KBITS: [KMask; MAX_VARS] = {
+    let mut t = [0 as KMask; MAX_VARS];
+    let mut i = 0;
+    while i < MAX_VARS {
+        t[i] = (1 as KMask) << i;
+        i += 1;
+    }
+    t
+};
+
+#[inline]
+fn kbit(v: u8) -> KMask {
+    KBITS[v as usize & (MAX_VARS - 1)]
+}
 /// Per variable: its key word and bit shift.
 const FIELD_AT: [(u8, u8); MAX_VARS] = {
     let mut t = [(0u8, 0u8); MAX_VARS];
@@ -2610,7 +2627,7 @@ impl Lattice {
             std::sync::atomic::Ordering::Relaxed,
         );
         node.kids = ArenaVec::from_iter(arena, ord.iter().map(|&j| kids[j as usize]));
-        node.kvars = node.kids.iter().fold(0, |m, k| m | (1 as KMask) << k.var);
+        node.kvars = node.kids.iter().fold(0, |m, k| m | kbit(k.var));
         let alive = !node.kids.is_empty();
         if fm {
             let cap = nogood_cap();
@@ -3391,7 +3408,7 @@ impl Lattice {
         let mut allowed: KMask = 0;
         for (i, k) in pn.kids.iter().enumerate() {
             if !k.dead {
-                allowed |= 1 << k.var;
+                allowed |= kbit(k.var);
                 slot_m[k.var as usize * 64 + k.choice as usize] = i as u16;
             }
         }
@@ -3526,14 +3543,14 @@ impl Lattice {
                 let kid = |st: &mut Stats, k: &Kid, sign: f64| {
                     let w = sign * f64::from(k.v);
                     if missing == 0 {
-                        if allowed & (1 << k.var) != 0 {
+                        if allowed & kbit(k.var) != 0 {
                             let s = slot[k.var as usize * 64 + k.choice as usize];
                             if s != u16::MAX {
                                 st.kids[s as usize].0 += sign;
                                 st.kids[s as usize].1 += w;
                             }
                         }
-                    } else if missing == 1 << k.var && pk.get(k.var as usize) == k.choice {
+                    } else if missing == kbit(k.var) && pk.get(k.var as usize) == k.choice {
                         st.n += sign;
                         st.w += w;
                         credit(&mut st.kids, xk, sign, w);
@@ -3635,7 +3652,7 @@ impl Lattice {
         let mut allowed: KMask = 0;
         for (i, k) in pn.kids.iter().enumerate() {
             if !k.dead {
-                allowed |= 1 << k.var;
+                allowed |= kbit(k.var);
                 slot_m[k.var as usize * 64 + k.choice as usize] = i as u16;
             }
         }
