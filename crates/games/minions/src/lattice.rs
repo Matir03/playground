@@ -3223,6 +3223,42 @@ impl Lattice {
     /// log (a full scan when there is no cache, it is stale, or the log
     /// since is longer than a scan).
     fn stats_incr(&mut self, p: u32) -> Stats {
+        self.stats_refresh(p);
+        let st = self.scache[&p].st.clone();
+        self.stats_finish(p, st)
+    }
+
+    /// (2026-11-15) The (sn, qn) of [`Lattice::stats`] without copying the kid vectors (the descent's freshness
+    /// tests read only these).
+    pub fn stats_sq(&mut self, p: u32) -> (f64, f64) {
+        if !self.incremental || check_stats() {
+            let st = self.stats(p);
+            return (st.sn, st.qn);
+        }
+        let t0 = std::time::Instant::now();
+        self.stats_refresh(p);
+        let c = &self.scache[&p];
+        let r = (c.st.sn, c.st.qn);
+        prof(1, t0);
+        r
+    }
+
+    /// (2026-11-15) Brings `p`'s stats cache up to date for a reader that skips dead kids itself (the PUCT
+    /// selections), so it can read the cache in place instead of a copy; false: no cache to read (not incremental,
+    /// or LATTICE_CHECK_STATS, which checks the copy [`Lattice::stats`] returns).
+    fn stats_cached(&mut self, p: u32) -> bool {
+        if !self.incremental || check_stats() {
+            return false;
+        }
+        let t0 = std::time::Instant::now();
+        self.stats_refresh(p);
+        prof(1, t0);
+        true
+    }
+
+    /// Node `p`'s stats cache brought up to date (a full scan when there is none, it is stale, or the log since is
+    /// longer than a scan).
+    fn stats_refresh(&mut self, p: u32) {
         let nk = self.nodes[p as usize].kids.len();
         let why = match self.scache.get(&p) {
             None => Some(0),
@@ -3235,7 +3271,7 @@ impl Lattice {
             SCAN_WHY[w].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let fresh = why.is_some();
-        let mut st = if fresh {
+        if fresh {
             PROF[4].fetch_add(
                 self.touched.len() as u64,
                 std::sync::atomic::Ordering::Relaxed,
@@ -3253,17 +3289,19 @@ impl Lattice {
                     epoch: self.depoch,
                     pos: self.dlog.len(),
                     nkids: nk,
-                    st: st.clone(),
+                    st,
                 },
             );
-            st
         } else {
             let mut c = self.scache.remove(&p).unwrap();
             SLOT.with(|slot| self.apply_log(p, &mut c, &mut slot.borrow_mut()));
-            let st = c.st.clone();
             self.scache.insert(p, c);
-            st
-        };
+        }
+    }
+
+    /// The returned copy of a node's cached stats: dead kids zeroed (and checked against a full scan under
+    /// LATTICE_CHECK_STATS).
+    fn stats_finish(&self, p: u32, mut st: Stats) -> Stats {
         for (i, k) in self.nodes[p as usize].kids.iter().enumerate() {
             if k.dead {
                 st.kids[i] = (0.0, 0.0);
@@ -3713,7 +3751,14 @@ impl Lattice {
     /// a variable and its choice at once, and how the variable is picked
     /// may change later.
     pub fn select(&mut self, p: u32, c_puct: f32) -> Option<usize> {
-        let st = self.stats(p);
+        let owned;
+        let st = match self.stats_cached(p) {
+            true => &self.scache[&p].st,
+            false => {
+                owned = self.stats(p);
+                &owned
+            }
+        };
         let pn = &self.nodes[p as usize];
         let sq = st.n.max(1.0).sqrt();
         let mut best = None;
@@ -3752,7 +3797,14 @@ impl Lattice {
     /// kid's value is its expansion value. Also whether the kid has no
     /// completed descent below it (a fresh base).
     pub fn select_quick(&mut self, p: u32, c_puct: f32) -> Option<(usize, bool)> {
-        let st = self.stats(p);
+        let owned;
+        let st = match self.stats_cached(p) {
+            true => &self.scache[&p].st,
+            false => {
+                owned = self.stats(p);
+                &owned
+            }
+        };
         let pn = &self.nodes[p as usize];
         let sq = st.qn.max(1.0).sqrt();
         let mut best = None;
@@ -3789,7 +3841,7 @@ impl Lattice {
     /// below it (a quick base) and no chain open, open the chain quick would
     /// commit here.
     fn shadow_at(&mut self, n: u32, cur: &mut Cursor) {
-        if cur.shadow.last().is_some_and(|p| p.same.is_none()) || self.stats(n).sn > 0.0 {
+        if cur.shadow.last().is_some_and(|p| p.same.is_none()) || self.stats_sq(n).0 > 0.0 {
             return;
         }
         let cells = self
@@ -4339,9 +4391,9 @@ impl Lattice {
                             // Not counting this descent's own virtual loss.
                             let own = f64::from(u8::from(cur.vl == n)) * self.vls();
                             if self.fresh_ret {
-                                self.stats(n).sn <= 0.0
+                                self.stats_sq(n).0 <= 0.0
                             } else {
-                                self.stats(n).qn - own <= 1e-9
+                                self.stats_sq(n).1 - own <= 1e-9
                             }
                         }
                     };
