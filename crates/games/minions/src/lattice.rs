@@ -561,14 +561,28 @@ fn swapped(own: &TurnSpec, stage: Stage, cell: u8, v: u8) -> TurnSpec {
 /// `w`'s bytes that differ from `base`, as (index into the spec's three
 /// arrays, value) pairs, appended to `out`.
 fn spec_diff(base: &TurnSpec, w: &TurnSpec, mut push: impl FnMut(u8)) {
-    let arrs = |t: &TurnSpec| [t.moves, t.targets, t.spawns];
-    let (b, x) = (arrs(base), arrs(w));
+    let (b, x) = ([&base.moves, &base.targets, &base.spawns], [&w.moves, &w.targets, &w.spawns]);
     for a in 0..3 {
-        for c in 0..NUM_CELLS {
-            if b[a][c] != x[a][c] {
-                push((a * NUM_CELLS + c) as u8);
-                push(x[a][c]);
+        // (2026-11-15) 8 cells at a time, byte by byte only inside differing words (same output)
+        let (ba, xa) = (&b[a][..], &x[a][..]);
+        let mut c0 = 0;
+        while c0 < NUM_CELLS {
+            let c1 = (c0 + 8).min(NUM_CELLS);
+            let differs = if c1 - c0 == 8 {
+                let word = |s: &[u8]| u64::from_ne_bytes(s[c0..c1].try_into().expect("8 bytes"));
+                word(ba) != word(xa)
+            } else {
+                ba[c0..c1] != xa[c0..c1]
+            };
+            if differs {
+                for c in c0..c1 {
+                    if ba[c] != xa[c] {
+                        push((a * NUM_CELLS + c) as u8);
+                        push(xa[c]);
+                    }
+                }
             }
+            c0 = c1;
         }
     }
 }
@@ -2339,11 +2353,14 @@ impl Lattice {
         }
         // (2026-11-15) sort an index permutation, not the 300-byte (Kid, TurnSpec) tuples (callgrind: the sort and
         // its element moves were ~10% of tier-2 instructions on 10x10); iteration order is unchanged
-        let mut ord: Vec<u32> = (0..kids.len() as u32).collect();
-        ord.sort_unstable_by_key(|&i| {
-            let k = &kids[i as usize].0;
-            (k.var, k.choice)
-        });
+        // packed (var, choice, index) keys: the comparisons read no kid
+        let mut keys: Vec<u64> = kids
+            .iter()
+            .enumerate()
+            .map(|(i, (k, _))| u64::from(k.var) << 40 | u64::from(k.choice) << 32 | i as u64)
+            .collect();
+        keys.sort_unstable();
+        let ord: Vec<u32> = keys.iter().map(|&x| x as u32).collect();
         let node = &mut self.nodes[n as usize];
         LIVE[2].fetch_add(kids.len() as i64, std::sync::atomic::Ordering::Relaxed);
         let own = *node.state().witness();
@@ -2351,9 +2368,13 @@ impl Lattice {
         let arena = &mut self.arena;
         let mut ex = ArenaVec::new();
         let mut diff = ArenaVec::new();
+        // (2026-11-15) whether each kid's witness is the swapped own one, computed once (the pool loop below rebuilt
+        // and compared it again)
+        let mut same: Vec<bool> = Vec::with_capacity(ord.len());
         for (i, &j) in ord.iter().enumerate() {
             let (k, w) = &kids[j as usize];
             let base = swapped(&own, stage, k.cell, k.choice);
+            same.push(*w == base);
             if *w != base {
                 let at = diff.len();
                 spec_diff(&base, w, |x| diff.push(arena, x));
@@ -2381,12 +2402,12 @@ impl Lattice {
             if pool_cap() > 0 && !crate::steps::witness_is_pending(&own) {
                 let ok = self.witness_key(&own);
                 self.pool_add(ok);
-                for &j in &ord {
+                for (i, &j) in ord.iter().enumerate() {
                     let (k, w) = &kids[j as usize];
                     if crate::steps::witness_is_pending(w) {
                         continue;
                     }
-                    let key = if *w == swapped(&own, stage, k.cell, k.choice) {
+                    let key = if same[i] {
                         ok.set(k.var as usize, k.choice)
                     } else {
                         self.witness_key(w)
