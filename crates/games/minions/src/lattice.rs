@@ -2501,13 +2501,35 @@ impl Lattice {
         // (2026-11-15) sort an index permutation, not the 300-byte (Kid, TurnSpec) tuples (callgrind: the sort and
         // its element moves were ~10% of tier-2 instructions on 10x10); iteration order is unchanged
         // packed (var, choice, index) keys: the comparisons read no kid
-        let mut keys: Vec<u64> = kids
-            .iter()
-            .enumerate()
-            .map(|(i, k)| u64::from(k.var) << 40 | u64::from(k.choice) << 32 | i as u64)
-            .collect();
-        keys.sort_unstable();
-        let ord: Vec<u32> = keys.iter().map(|&x| x as u32).collect();
+        // (2026-11-15) the kids arrive as one run per variable, each ascending by choice: the runs sorted by variable
+        // give the same order without sorting every kid (falls back to the full sort otherwise)
+        let ord: Vec<u32> = 'ord: {
+            let mut runs: Vec<(u8, u32, u32)> = Vec::new();
+            let mut i = 0;
+            while i < kids.len() {
+                let v = kids[i].var;
+                let mut j = i + 1;
+                while j < kids.len() && kids[j].var == v {
+                    if kids[j].choice <= kids[j - 1].choice {
+                        break;
+                    }
+                    j += 1;
+                }
+                runs.push((v, i as u32, j as u32));
+                i = j;
+            }
+            runs.sort_unstable_by_key(|r| r.0);
+            if runs.windows(2).all(|w| w[0].0 < w[1].0) {
+                break 'ord runs.iter().flat_map(|&(_, a, b)| a..b).collect();
+            }
+            let mut keys: Vec<u64> = kids
+                .iter()
+                .enumerate()
+                .map(|(i, k)| u64::from(k.var) << 40 | u64::from(k.choice) << 32 | i as u64)
+                .collect();
+            keys.sort_unstable();
+            keys.iter().map(|&x| x as u32).collect()
+        };
         let node = &mut self.nodes[n as usize];
         LIVE[2].fetch_add(kids.len() as i64, std::sync::atomic::Ordering::Relaxed);
         let own = *node.state().witness();
