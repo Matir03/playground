@@ -6575,7 +6575,13 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
                         crate::steps::Known::Nothing
                     }
                 };
-                let (o, w) = st.with_next(c).lattice_options_with(&oracle);
+                // (2026-11-15) nothing known about this variable (the usual case): no oracle to ask per candidate (the
+                // same as one answering Nothing)
+                let (o, w) = if hits.is_empty() && !refuted.iter().any(|r| usize::from(r.0) == v) {
+                    st.with_next(c).lattice_options()
+                } else {
+                    st.with_next(c).lattice_options_with(&oracle)
+                };
                 let log = crate::steps::cand_log::take();
                 for &(choice, class, _) in &log {
                     use crate::steps::cand_log::{EXACT_NO, RELAXED};
