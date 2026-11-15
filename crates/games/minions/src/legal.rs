@@ -1551,16 +1551,27 @@ pub static LEGAL_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::
 
 /// The turn start's [`Root`], kept per thread (a lattice asks about one turn start many times).
 fn root_of(base: &MinionsState) -> std::rc::Rc<Root> {
+    // (2026-11-15) a small most-recent-first list, not one slot: sink checks query the opponent's turn start between
+    // the lattice's own queries, and a worker interleaves several games, so one slot rebuilt the Root (~86k
+    // instructions) on 77% of decide calls in legal_lattice_bench
+    const ROOTS: usize = 8;
     thread_local! {
-        static ROOT: std::cell::RefCell<Option<(u128, std::rc::Rc<Root>)>> = const { std::cell::RefCell::new(None) };
+        static ROOT: std::cell::RefCell<Vec<(u128, std::rc::Rc<Root>)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let key = base.key();
     ROOT.with(|r| {
         let mut r = r.borrow_mut();
-        if r.as_ref().is_none_or(|x| x.0 != key) {
-            *r = Some((key, std::rc::Rc::new(Root::new(base))));
+        match r.iter().position(|x| x.0 == key) {
+            Some(i) => {
+                let e = r.remove(i);
+                r.insert(0, e);
+            }
+            None => {
+                r.truncate(ROOTS - 1);
+                r.insert(0, (key, std::rc::Rc::new(Root::new(base))));
+            }
         }
-        r.as_ref().unwrap().1.clone()
+        r[0].1.clone()
     })
 }
 
