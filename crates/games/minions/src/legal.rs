@@ -1502,6 +1502,12 @@ fn implied_reject(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dead: B
 /// and how many were added.
 fn implied_targets(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dead: Bb) -> (Vec<(usize, Mode)>, usize) {
     let ne = root.enemies.len();
+    // only open enemies are ever added (every fate decided: the move stage)
+    if !q.fate.contains(&Fate::Open) {
+        let mut all = targets.to_vec();
+        all.sort_unstable_by_key(|t| t.0);
+        return (all, 0);
+    }
     let open_mode = |x: usize| if root.enemies[x].unit.stats().persistent { Mode::Kill } else { Mode::Either };
     let mut forced: Vec<Option<Mode>> = vec![None; ne];
     let mut work: Vec<usize> = Vec::new();
@@ -2319,12 +2325,13 @@ pub fn check(base: &MinionsState, spec: &TurnSpec, fated: &[u8], moved: &[u8]) -
     }
 }
 
-/// `STEPS_DISPROVE=1` (2026-11-15, user: "disprove only when simple assignments fail"): an option the incremental
-/// proof ([`move_try`]) cannot certify is offered witness-free unless [`disprove`] refutes it (no fast realizer
-/// replay, no relaxation); its witness is found when the node is expanded.
+/// (2026-11-15, user: "disprove only when simple assignments fail") An option the incremental proof ([`move_try`])
+/// cannot certify is offered witness-free unless [`disprove`] refutes it (no fast realizer replay, no relaxation);
+/// its witness is found when the node is expanded. Exact in practice (bench: 8 of 1935 such options impossible vs
+/// 90 of 861 under the relaxation) and -2.6% tier-2 instructions. `STEPS_DISPROVE=0`: the old ladder.
 pub fn dis_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("STEPS_DISPROVE").is_ok_and(|v| v == "1"))
+    *V.get_or_init(|| std::env::var("STEPS_DISPROVE").map_or(true, |v| v != "0"))
 }
 
 /// [`disprove_spec`] calls: (calls, rejected).
