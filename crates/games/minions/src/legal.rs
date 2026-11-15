@@ -1739,6 +1739,7 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
         occ: Option<&'a OccView>,
         homes: Vec<Bb>,
         win: bool,
+        committed: Bb,
     }
     struct St {
         tl: Vec<Tg>,
@@ -1755,13 +1756,35 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
     }
     fn push_target(cx: &Cx, s: &mut St, e: usize, m: Mode) {
         let (root, en) = (cx.root, cx.root.enemies[e]);
-        let mut sl = std::mem::take(&mut s.scratch);
-        relaxed_slots(root, cx.q, e, m, cx.all_dead, cx.stays, cx.occ, &mut sl);
         let s0 = s.slots.len();
-        for &(f, h, d) in &sl {
-            let Some(di) = root.dest_index(f, h) else { continue };
+        // (2026-11-15) [`relaxed_slots`] fused in: one pass over each slot's blocker sets (every alternative kept
+        // here passes its "some set open" tests, so a slot it drops would have no alternative here either; the
+        // same slots in the same order)
+        let committed = cx.committed;
+        for &h in &NEIGHBORS[en.cell as usize] {
+            if h == NO_CELL || has(cx.stays, h) {
+                continue;
+            }
+            for &(f, di) in &root.at_cell[h as usize] {
+            let (f, di) = (f as usize, di as usize);
+            let u = root.friends[f].unit;
+            let d = match m {
+                Mode::Kill => kill_dmg(u, en.unit),
+                Mode::Unsummon => u32::from(can_unsummon(u, en.unit)),
+                Mode::Either if can_unsummon(u, en.unit) => need(en.unit),
+                Mode::Either => kill_dmg(u, en.unit),
+            };
+            if d == 0 || (has(committed, h) && cx.q.dest[f] != Some(h)) || !attacks_from(root, cx.q, f, h) {
+                continue;
+            }
             let open = match cx.occ {
-                Some(o) => o.open(root, f, h),
+                Some(o) => {
+                    let g = root.friend_at[h as usize];
+                    if g != u8::MAX && g as usize != f && !o.has_left(g as usize) {
+                        continue;
+                    }
+                    o.open(root, f, h)
+                }
                 None => cx.all_dead,
             };
             let a0 = s.alts.len();
@@ -1795,8 +1818,8 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
             if an > 0 {
                 s.slots.push(Slot { f: f as u8, h, d, a0: a0 as u32, an: an as u32 });
             }
+            }
         }
-        s.scratch = sl;
         s.slots[s0..].sort_by_key(|x| std::cmp::Reverse(x.d));
         s.tl.push(Tg { e, need: need_of(root, e, m), s0: s0 as u32, sn: (s.slots.len() - s0) as u32 });
     }
@@ -2001,10 +2024,23 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
         }
         false
     }
+    // (2026-11-15) the work vectors come from a per-thread pool (taken, so a nested call gets its own): ~5
+    // allocations per call before
+    type Bufs = (Vec<Bb>, Vec<Tg>, Vec<Slot>, Vec<Bb>, Vec<(usize, u8, u32)>, Vec<(usize, u8, usize, Bb)>);
+    thread_local! {
+        static POOL: std::cell::RefCell<Vec<Bufs>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let (mut homes, mut tl, mut slots, mut alts, mut scratch, mut chosen) = POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
+    homes.clear();
+    tl.clear();
+    slots.clear();
+    alts.clear();
+    scratch.clear();
+    chosen.clear();
     let stays = stay_bb(root, q);
     let nf = root.friends.len();
     let committed: Bb = q.dest.iter().flatten().fold(0, |b, &c| b | bit(c));
-    let homes: Vec<Bb> = (0..nf)
+    homes.extend((0..nf)
         .map(|f| match q.dest[f] {
             Some(c) => bit(c),
             None if win => 0,
@@ -2018,35 +2054,35 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
                 }
                 h & !(stays | committed)
             }
-        })
-        .collect();
-    let cx = Cx { root, q, all_dead, stays, occ, homes, win };
+        }));
+    let cx = Cx { root, q, all_dead, stays, occ, homes, win, committed };
     let mut st = St {
-        tl: Vec::with_capacity(targets.len() + 4),
-        slots: Vec::with_capacity(32),
-        alts: Vec::with_capacity(32),
-        scratch: Vec::with_capacity(32),
+        tl,
+        slots,
+        alts,
+        scratch,
         inlist: targets.iter().fold(0, |b, &(e, _)| b | bit(root.enemies[e].cell)),
         used_f: 0,
         used_h: 0,
         nodes: 0,
         out: false,
-        chosen: Vec::new(),
+        chosen,
     };
     for &(e, m) in targets {
         push_target(&cx, &mut st, e, m);
     }
     // most constrained first (the targets added for blockers are searched in the order they arrive)
-    let mut order: Vec<Tg> = st.tl.clone();
-    order.sort_by_key(|x| (x.sn, std::cmp::Reverse(x.need)));
-    st.tl = order;
-    if target(&cx, &mut st, 0) {
+    st.tl.sort_by_key(|x| (x.sn, std::cmp::Reverse(x.need)));
+    let r = if target(&cx, &mut st, 0) {
         Some(true)
     } else if st.out {
         None
     } else {
         Some(false)
-    }
+    };
+    let bufs: Bufs = (cx.homes, st.tl, st.slots, st.alts, st.scratch, st.chosen);
+    POOL.with(|p| p.borrow_mut().push(bufs));
+    r
 }
 
 /// Whether no turn kills the enemy necromancer `n` (then wins): the occupancy fixpoint cannot remove it, or the
