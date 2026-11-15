@@ -6661,6 +6661,13 @@ pub(crate) mod tests {
             if l.terminal.is_some() {
                 continue;
             }
+            // BENCH_QUICKP=1 / BENCH_TAKE=1 (2026-11-15): production's `quickp:` (quick at fresh nodes, plain PUCT
+            // elsewhere) and `t1x take=1`
+            if env("BENCH_QUICKP", 0) == 1 {
+                l.quick = true;
+                l.quick_visited_plain = true;
+            }
+            l.take_mode = env("BENCH_TAKE", 0) == 1;
             for _ in 0..ndesc {
                 match l.descend(&HashLatticeEval, Cursor::at(0, 0.0), 1.5) {
                     Ok(_) => sinks += 1,
