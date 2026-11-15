@@ -85,6 +85,11 @@ pub struct Root {
     free_bb: Vec<Bb>,
     /// Per friend: `reach` indices of the hexes it reaches only with enemies removed.
     blocked_di: Vec<Vec<u8>>,
+    /// (2026-11-15) Per enemy, the hexes next to it with the friends able to reach them, in [`NEIGHBORS`] then
+    /// `at_cell` order: (hex, friend, dest index, kill damage, can unsummon); lumbering friends only on their own hex,
+    /// and no friend that can neither damage nor unsummon it (the query-independent part of the blocker assignment's
+    /// slots).
+    eslots: Vec<Vec<(u8, u16, u16, u32, bool)>>,
 }
 
 fn insert_minimal(sets: &mut Vec<Bb>, b: Bb) {
@@ -170,7 +175,29 @@ impl Root {
                 }
             }
         }
-        Root { base: base.clone(), friends, enemies, enemy_at, friend_at, reach, at_cell, enemy_necro, own_necro, di_of, free_bb, blocked_di }
+        let eslots = enemies
+            .iter()
+            .map(|en| {
+                let mut v = Vec::new();
+                for &h in &NEIGHBORS[en.cell as usize] {
+                    if h == NO_CELL {
+                        continue;
+                    }
+                    for &(f, di) in &at_cell[h as usize] {
+                        let fr = friends[f as usize];
+                        if fr.unit.stats().lumbering && h != fr.cell {
+                            continue;
+                        }
+                        let (kd, un) = (kill_dmg(fr.unit, en.unit), can_unsummon(fr.unit, en.unit));
+                        if kd > 0 || un {
+                            v.push((h, f, di, kd, un));
+                        }
+                    }
+                }
+                v
+            })
+            .collect();
+        Root { base: base.clone(), friends, enemies, enemy_at, friend_at, reach, at_cell, enemy_necro, own_necro, di_of, free_bb, blocked_di, eslots }
     }
 
     #[inline]
@@ -1761,20 +1788,20 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
         // here passes its "some set open" tests, so a slot it drops would have no alternative here either; the
         // same slots in the same order)
         let committed = cx.committed;
-        for &h in &NEIGHBORS[en.cell as usize] {
-            if h == NO_CELL || has(cx.stays, h) {
+        // (2026-11-15) the enemy's precomputed slots ([`Root::eslots`]): only the query's filters here
+        for &(h, f, di, kd, un) in &root.eslots[e] {
+            if has(cx.stays, h) {
                 continue;
             }
-            for &(f, di) in &root.at_cell[h as usize] {
             let (f, di) = (f as usize, di as usize);
-            let u = root.friends[f].unit;
             let d = match m {
-                Mode::Kill => kill_dmg(u, en.unit),
-                Mode::Unsummon => u32::from(can_unsummon(u, en.unit)),
-                Mode::Either if can_unsummon(u, en.unit) => need(en.unit),
-                Mode::Either => kill_dmg(u, en.unit),
+                Mode::Kill => kd,
+                Mode::Unsummon => u32::from(un),
+                Mode::Either if un => need(en.unit),
+                Mode::Either => kd,
             };
-            if d == 0 || (has(committed, h) && cx.q.dest[f] != Some(h)) || !attacks_from(root, cx.q, f, h) {
+            // attacks_from's query part: a committed friend only from its committed hex
+            if d == 0 || cx.q.dest[f].is_some_and(|x| x != h) || (has(committed, h) && cx.q.dest[f] != Some(h)) {
                 continue;
             }
             let open = match cx.occ {
@@ -1817,7 +1844,6 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
             let an = s.alts.len() - a0;
             if an > 0 {
                 s.slots.push(Slot { f: f as u8, h, d, a0: a0 as u32, an: an as u32 });
-            }
             }
         }
         s.slots[s0..].sort_by_key(|x| std::cmp::Reverse(x.d));
