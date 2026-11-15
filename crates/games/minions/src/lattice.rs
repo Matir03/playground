@@ -561,39 +561,68 @@ fn swapped(own: &TurnSpec, stage: Stage, cell: u8, v: u8) -> TurnSpec {
 /// `w`'s bytes that differ from `base`, as (index into the spec's three
 /// arrays, value) pairs, appended to `out`.
 fn spec_diff(base: &TurnSpec, w: &TurnSpec, mut push: impl FnMut(u8)) {
-    let (b, x) = ([&base.moves, &base.targets, &base.spawns], [&w.moves, &w.targets, &w.spawns]);
+    let arrs = |t: &TurnSpec| [t.moves, t.targets, t.spawns];
+    let (b, x) = (arrs(base), arrs(w));
     for a in 0..3 {
-        // (2026-11-15) 8 cells at a time, byte by byte only inside differing words (same output)
-        let (ba, xa) = (&b[a][..], &x[a][..]);
-        let mut c0 = 0;
-        while c0 < NUM_CELLS {
-            let c1 = (c0 + 8).min(NUM_CELLS);
-            let differs = if c1 - c0 == 8 {
-                let word = |s: &[u8]| u64::from_ne_bytes(s[c0..c1].try_into().expect("8 bytes"));
-                word(ba) != word(xa)
-            } else {
-                ba[c0..c1] != xa[c0..c1]
-            };
-            if differs {
-                for c in c0..c1 {
-                    if ba[c] != xa[c] {
-                        push((a * NUM_CELLS + c) as u8);
-                        push(xa[c]);
-                    }
-                }
+        for c in 0..NUM_CELLS {
+            if b[a][c] != x[a][c] {
+                diff_index(a * NUM_CELLS + c, &mut push);
+                push(x[a][c]);
             }
-            c0 = c1;
         }
     }
 }
 
+/// [`spec_diff`] against `base` with one byte overridden (`(array, cell, value)`; arrays moves, targets, spawns);
+/// true when anything differs. (2026-11-15) The common equal case is decided by slice compares (memcmp) without
+/// building the overridden spec.
+fn spec_diff_swap(base: &TurnSpec, swap: Option<(usize, usize, u8)>, w: &TurnSpec, push: impl FnMut(u8)) -> bool {
+    let (b, x) = ([&base.moves, &base.targets, &base.spawns], [&w.moves, &w.targets, &w.spawns]);
+    let equal = (0..3).all(|a| match swap {
+        Some((sa, sc, sv)) if sa == a => b[a][..sc] == x[a][..sc] && x[a][sc] == sv && b[a][sc + 1..] == x[a][sc + 1..],
+        _ => b[a] == x[a],
+    });
+    if equal {
+        return false;
+    }
+    let mut sb = *base;
+    match swap {
+        Some((0, c, v)) => sb.moves[c] = v,
+        Some((1, c, v)) => sb.targets[c] = v,
+        Some((_, c, v)) => sb.spawns[c] = v,
+        None => {}
+    }
+    spec_diff(&sb, w, push);
+    true
+}
+
+/// A diff entry's index into the spec's three arrays: one byte below 255, else 255 and the rest (2026-11-15: on
+/// 10x10 the index reaches 299 and `as u8` wrapped spawn cells 56+ onto moves; 7x7 never reaches 255, so its
+/// encoding is unchanged).
+fn diff_index(i: usize, push: &mut impl FnMut(u8)) {
+    if i < 255 {
+        push(i as u8);
+    } else {
+        push(255);
+        push((i - 255) as u8);
+    }
+}
+
 fn spec_patch(base: &mut TurnSpec, d: &[u8]) {
-    for p in d.chunks_exact(2) {
-        let (a, c) = (p[0] as usize / NUM_CELLS, p[0] as usize % NUM_CELLS);
+    let mut q = 0;
+    while q < d.len() {
+        let mut i = d[q] as usize;
+        q += 1;
+        if i == 255 {
+            i += d[q] as usize;
+            q += 1;
+        }
+        let (a, c, v) = (i / NUM_CELLS, i % NUM_CELLS, d[q]);
+        q += 1;
         match a {
-            0 => base.moves[c] = p[1],
-            1 => base.targets[c] = p[1],
-            _ => base.spawns[c] = p[1],
+            0 => base.moves[c] = v,
+            1 => base.targets[c] = v,
+            _ => base.spawns[c] = v,
         }
     }
 }
@@ -2373,11 +2402,16 @@ impl Lattice {
         let mut same: Vec<bool> = Vec::with_capacity(ord.len());
         for (i, &j) in ord.iter().enumerate() {
             let (k, w) = &kids[j as usize];
-            let base = swapped(&own, stage, k.cell, k.choice);
-            same.push(*w == base);
-            if *w != base {
-                let at = diff.len();
-                spec_diff(&base, w, |x| diff.push(arena, x));
+            // the kid's base is the own witness with its choice swapped in (as `swapped`)
+            let swap = match stage {
+                Stage::Fates => Some((1, k.cell as usize, k.choice)),
+                Stage::Moves => Some((0, k.cell as usize, k.choice)),
+                _ => None,
+            };
+            let at = diff.len();
+            let differs = spec_diff_swap(&own, swap, w, |x| diff.push(arena, x));
+            same.push(!differs);
+            if differs {
                 ex.push(arena, (i as u16, (diff.len() - at) as u16, at as u32));
             }
         }
@@ -6310,6 +6344,37 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// Witness diffs round-trip at every array position (10x10 indices pass 255).
+    #[test]
+    fn spec_diff_roundtrip() {
+        let base = TurnSpec { moves: [0; NUM_CELLS], targets: [0; NUM_CELLS], spawns: [0; NUM_CELLS] };
+        for a in 0..3 {
+            for c in 0..NUM_CELLS {
+                let mut w = base;
+                w.moves[(c + 1) % NUM_CELLS] = 7;
+                match a {
+                    0 => w.moves[c] = 3,
+                    1 => w.targets[c] = 3,
+                    _ => w.spawns[c] = 3,
+                }
+                let mut d = Vec::new();
+                super::spec_diff(&base, &w, |x| d.push(x));
+                let mut t = base;
+                super::spec_patch(&mut t, &d);
+                assert!(t == w, "array {a} cell {c}");
+                // the one-pass diff against a swapped base gives the same bytes
+                for (stage, sa) in [(Stage::Fates, 1), (Stage::Moves, 0)] {
+                    let sc = (c * 7 + 3) % NUM_CELLS;
+                    let sb = super::swapped(&base, stage, sc as u8, 5);
+                    let (mut d1, mut d2) = (Vec::new(), Vec::new());
+                    super::spec_diff(&sb, &w, |x| d1.push(x));
+                    let any = super::spec_diff_swap(&base, Some((sa, sc, 5)), &w, |x| d2.push(x));
+                    assert!(d1 == d2 && any == (sb != w), "swap array {sa} cell {sc}");
+                }
+            }
+        }
+    }
+
     use super::*;
     use crate::game::MinionsState;
     use rand::{Rng, SeedableRng};
