@@ -1261,7 +1261,7 @@ impl StepState {
             .filter(|&f| !has(f, c));
         let last = self.idx + 1 == self.friends.len();
         // The decided units with this one: the same for every candidate.
-        let dec: Vec<u8> = self.friends[..=self.idx].to_vec();
+        let dec: &[u8] = &self.friends[..=self.idx];
         // (2026-11-15) at most one option per reachable hex: allocate once (300-byte witnesses were regrown)
         let cap = reach.count_ones() as usize;
         let (mut out, mut ws) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
@@ -2760,7 +2760,12 @@ pub mod cand_log {
 
     /// The entries logged since the last take: (choice, class, ns).
     pub fn take() -> Vec<(u8, u8, u32)> {
-        LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))
+        // (2026-11-15) the next variable's log starts at the size this one reached (it regrew from empty each time)
+        LOG.with(|l| {
+            let mut l = l.borrow_mut();
+            let cap = l.capacity().max(8);
+            std::mem::replace(&mut *l, Vec::with_capacity(cap))
+        })
     }
 }
 
