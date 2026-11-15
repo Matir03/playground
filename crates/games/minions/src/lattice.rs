@@ -322,14 +322,16 @@ impl Key {
 
 /// Known witnesses kept per lattice (complete fates+moves declarations as
 /// keys), and known infeasible keys (`LATTICE_POOL`, `LATTICE_NOGOODS`: caps,
-/// 0 = off).
+/// 0 = off). The pool is off by default since 2026-11-15: with node contexts and the exhaustive disproof its 34k
+/// certifications per bench run cost ~500M instructions of inserts for ~25M of incremental proofs saved (-8.3%
+/// tier-2 instructions on 10x10, -7.0% on 7x7, same nodes); `LATTICE_POOL=2048` restores it.
 fn pool_cap() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
         std::env::var("LATTICE_POOL")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(2048)
+            .unwrap_or(0)
     })
 }
 
@@ -6813,6 +6815,10 @@ pub(crate) mod tests {
             ld(&crate::steps::LAZY_STATS),
             ld(&crate::steps::NODECTX_STATS)
         );
+        eprintln!(
+            "BENCH candidate classes {:?}",
+            crate::steps::cand_log::NAMES.iter().zip(&WIT_CLASS).map(|(n, x)| (n, x[0].load(std::sync::atomic::Ordering::Relaxed))).collect::<Vec<_>>()
+        );
     }
 
     pub(crate) struct HashLatticeEval;
@@ -7159,7 +7165,8 @@ pub(crate) mod tests {
                     }
                 }
             }
-            assert!(l.pool_len() > 1, "the pool stayed empty");
+            // the pool is off by default (LATTICE_POOL=2048 tests it)
+            assert!(pool_cap() == 0 || l.pool_len() > 1, "the pool stayed empty");
         }
         assert!(
             witnesses > 100 && certified > 100,
