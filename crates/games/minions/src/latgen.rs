@@ -142,6 +142,8 @@ pub struct GenConfig {
     pub deep_games: usize,
     pub deep_n1: u32,
     pub deep_backup_p: f64,
+    /// This config is the deep policy games' (set on the derived config only): tier-1 requests are never held.
+    pub deep_game: bool,
     /// If positive, opening commitments are drawn with weight
     /// exp(-|v - 0.5| / this), v the net's value right after the commitment
     /// (the kid's), so the position stays even, instead of by rank.
@@ -3506,8 +3508,10 @@ impl Worker<'_> {
                 }
             }
         }
-        // tier-1 batching: hold sink values back until enough are waiting (or the oldest has waited long enough)
-        if let Some((k, wait)) = t1_batch() {
+        // tier-1 batching: hold sink values back until enough are waiting (or the oldest has waited long enough);
+        // never for deep policy games (GenConfig::deep_workers): a 32k search with 16 in flight would wait an epoch
+        // per visit (~100 s per turn at LATTICE_T1_EPOCH_US=50000)
+        if let Some((k, wait)) = t1_batch().filter(|_| !self.cfg.deep_game) {
             // `LATTICE_T1_ALL=1`: every value request (openings' and rooted searches' sinks, node values), not only
             // tier-1 search sinks
             let all = t1_all();
@@ -4326,6 +4330,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         d.keep_tree = true;
         d.t2_backfill = 0;
         d.deep_workers = 0;
+        d.deep_game = true;
         d
     });
     let dc = Arc::new(GenCounters::default());
