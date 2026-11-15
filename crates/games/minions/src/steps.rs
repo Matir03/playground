@@ -633,7 +633,7 @@ impl StepState {
         let ictx = if nodectx_on() { self.child_ictx(v, &w) } else { None };
         let mut c = self.child_with(v, w);
         // only while the child is in the same turn with that witness (settling may start the next turn)
-        if ictx.is_some() && std::sync::Arc::ptr_eq(&c.base, &self.base) && c.witness == w {
+        if ictx.is_some() && (std::sync::Arc::ptr_eq(&c.base, &self.base) || *c.base == *self.base) && c.witness == w {
             c.ictx = ictx;
         }
         c

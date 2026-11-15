@@ -968,6 +968,10 @@ pub struct Lattice {
     pool_post: HashMap<u16, Vec<u32>, FxBuild>,
     /// Known infeasible commitment sets: every node including one is dead.
     nogoods: Vec<Key>,
+    /// (2026-11-15) `nogoods` grouped by commitment mask (indices), so prep_begin's "inside or one short" test runs
+    /// once per mask: a node's kids' nogoods share their parent's mask plus one variable.
+    ng_groups: Vec<(KMask, Vec<u32>)>,
+    ng_index: HashMap<KMask, u32, FxBuild>,
     /// The mover can kill the enemy necromancer: the turn is terminal with
     /// this value and has no lattice.
     pub terminal: Option<f32>,
@@ -1780,6 +1784,8 @@ impl Lattice {
             pool_seen: Default::default(),
             pool_post: HashMap::default(),
             nogoods: Vec::new(),
+            ng_groups: Vec::new(),
+            ng_index: HashMap::default(),
             terminal: None,
             sat: None,
             no_nogood: None,
@@ -2221,6 +2227,16 @@ impl Lattice {
         Ok(id)
     }
 
+    fn nogood_push(&mut self, g: Key) {
+        let i = self.nogoods.len() as u32;
+        self.nogoods.push(g);
+        let gi = *self.ng_index.entry(g.mask).or_insert_with(|| {
+            self.ng_groups.push((g.mask, Vec::new()));
+            (self.ng_groups.len() - 1) as u32
+        });
+        self.ng_groups[gi as usize].1.push(i);
+    }
+
     /// List a node's children with their witnesses. False: none (dead).
     fn prepare(&mut self, n: u32) -> Result<bool> {
         assert!(
@@ -2272,15 +2288,21 @@ impl Lattice {
         let mut refuted: Vec<(u8, u8)> = Vec::new();
         let mut hits: Vec<Key> = Vec::new();
         if fm {
-            for g in &self.nogoods {
-                let extra = g.mask & !xk.mask;
-                if extra.count_ones() <= 1 && !g.conflicts(&xk) {
-                    if extra == 0 {
-                        WIT_RESOLVE[3].fetch_add(1, Relaxed);
-                        return Ok(Err(false));
+            for (mask, ids) in &self.ng_groups {
+                let extra = mask & !xk.mask;
+                if extra.count_ones() > 1 {
+                    continue;
+                }
+                for &i in ids {
+                    let g = &self.nogoods[i as usize];
+                    if !g.conflicts(&xk) {
+                        if extra == 0 {
+                            WIT_RESOLVE[3].fetch_add(1, Relaxed);
+                            return Ok(Err(false));
+                        }
+                        let v = extra.trailing_zeros() as usize;
+                        refuted.push((v as u8, g.get(v)));
                     }
-                    let v = extra.trailing_zeros() as usize;
-                    refuted.push((v as u8, g.get(v)));
                 }
             }
             hits = self.pool_including(&xk);
@@ -2443,7 +2465,7 @@ impl Lattice {
             let cap = nogood_cap();
             for g in new_nogoods {
                 if self.nogoods.len() < cap {
-                    self.nogoods.push(g);
+                    self.nogood_push(g);
                 }
             }
             // Every verified witness here joins the pool: the node's own, and
@@ -3050,7 +3072,8 @@ impl Lattice {
                 && matches!(nd.stage, Stage::Fates | Stage::Moves)
                 && self.nogoods.len() < nogood_cap()
             {
-                self.nogoods.push(nd.key);
+                let k = nd.key;
+                self.nogood_push(k);
             }
             self.log_kill(x);
             self.nodes[x as usize].kind = Kind::Dead;
