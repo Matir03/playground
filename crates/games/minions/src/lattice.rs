@@ -2477,11 +2477,13 @@ impl Lattice {
                     let b = ks.partition_point(|k| (k.var as usize) <= v);
                     &ks[a..b]
                 });
+                // (2026-11-15) the parent's live choices of this variable as a mask (scanned per candidate before)
+                let live_m: Option<u64> = pk.map(|pk| pk.iter().filter(|k| !k.dead).fold(0u64, |m, k| m | 1u64 << k.choice));
                 for &(choice, class, ns) in log {
                     cls[class as usize][0] += 1;
                     cls[class as usize][1] += u64::from(ns);
-                    if let Some(pk) = pk {
-                        let live = pk.iter().any(|k| k.choice == choice && !k.dead);
+                    if let Some(lm) = live_m {
+                        let live = lm >> choice & 1 != 0;
                         if !live {
                             inh[0] += 1;
                             inh[1] += u64::from(ns);
