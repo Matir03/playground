@@ -1187,7 +1187,7 @@ struct Delta {
     tag: Tag,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 enum Tag {
     /// A visit with value `x`: n += 1, w += x.
     Visit,
@@ -1211,6 +1211,9 @@ enum Tag {
     /// cache that had not read the VlUp, so it reads neither (the VlDown's `x` is the VlUp's position; caches that
     /// read the VlUp before it was cancelled apply the VlDown).
     Nop,
+    /// (2026-11-15) A [`Tag::VlDown`] whose VlUp (at `x`) became a [`Tag::Nop`]: a VlDown for caches that read
+    /// position `x`, nothing for the rest. Last with Nop, so a scan tells every other entry by one compare.
+    VlDownC,
 }
 
 struct StatsCache {
@@ -3402,11 +3405,9 @@ impl Lattice {
         }
         let (pf, pp) = (&pf[..nw], &pk.packed[..nw]);
         for (j, d) in self.dlog[c.pos..].iter().enumerate() {
-            match d.tag {
-                Tag::Nop => continue,
-                // its VlUp was cancelled before this cache read it
-                Tag::VlDown if d.x != u32::MAX && d.x as usize >= start => continue,
-                _ => {}
+            // its VlUp was cancelled before this cache read it (a VlDownC whose VlUp this cache read is a VlDown)
+            if d.tag >= Tag::Nop && (d.tag == Tag::Nop || d.x as usize >= start) {
+                continue;
             }
             let xn = &self.nodes[d.node as usize];
             let xk = &xn.key;
@@ -3492,7 +3493,7 @@ impl Lattice {
                     own(st, 1.0, f64::from(f32::from_bits(d.x)), 0.0, 0.0, 0.0)
                 }
                 Tag::VlUp if missing == 0 => own(st, 1.0, 0.0, 0.0, 0.0, 1.0),
-                Tag::VlDown if missing == 0 => own(st, -1.0, 0.0, 0.0, 0.0, -1.0),
+                Tag::VlDown | Tag::VlDownC if missing == 0 => own(st, -1.0, 0.0, 0.0, 0.0, -1.0),
                 Tag::Sink if missing == 0 => {
                     own(st, 0.0, 0.0, 1.0, f64::from(f32::from_bits(d.x)), 0.0)
                 }
@@ -4786,6 +4787,7 @@ impl Lattice {
                 let last = self.dlog.len() - 1;
                 if p < last && self.dlog[p].tag == Tag::VlUp && self.dlog[p].node == cur.vl {
                     self.dlog[p].tag = Tag::Nop;
+                    self.dlog[last].tag = Tag::VlDownC;
                     self.dlog[last].x = p as u32;
                 }
             }
