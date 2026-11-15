@@ -2550,7 +2550,8 @@ impl Lattice {
         // (2026-11-15) the kids arrive as one run per variable, each ascending by choice: the runs sorted by variable
         // give the same order without sorting every kid (falls back to the full sort otherwise)
         let ord: Vec<u32> = 'ord: {
-            let mut runs: Vec<(u8, u32, u32)> = Vec::new();
+            // (2026-11-15) sized up front (flat_map's collect grew one push at a time)
+            let mut runs: Vec<(u8, u32, u32)> = Vec::with_capacity(wits.len().max(8));
             let mut i = 0;
             while i < kids.len() {
                 let v = kids[i].var;
@@ -2566,7 +2567,11 @@ impl Lattice {
             }
             runs.sort_unstable_by_key(|r| r.0);
             if runs.windows(2).all(|w| w[0].0 < w[1].0) {
-                break 'ord runs.iter().flat_map(|&(_, a, b)| a..b).collect();
+                let mut o = Vec::with_capacity(kids.len());
+                for &(_, a, b) in &runs {
+                    o.extend(a..b);
+                }
+                break 'ord o;
             }
             let mut keys: Vec<u64> = kids
                 .iter()
@@ -4020,7 +4025,8 @@ impl Lattice {
         // Per variable: (best prior, var, its choice, its logp, second-best prior).
         // (2026-11-15) plus the second best's logp: a kid below it changes neither (exp is monotone), so its exp is
         // skipped
-        let mut vars: Vec<(f32, u8, u8, f32, f32, f32)> = Vec::new();
+        // (2026-11-15) sized by the kid-variable mask (it grew one push at a time)
+        let mut vars: Vec<(f32, u8, u8, f32, f32, f32)> = Vec::with_capacity(node.kvars.count_ones() as usize);
         for k in node.kids.iter().filter(|k| !k.dead) {
             match vars.last_mut() {
                 Some(v) if v.1 == k.var => {
@@ -4045,6 +4051,7 @@ impl Lattice {
         vars.sort_by(|a, b| b.0.total_cmp(&a.0));
         let (mut a_sum, mut b_max) = (0f32, 0f32);
         let mut plan = Vec::new();
+        plan.reserve_exact(vars.len());
         for (p, var, choice, logp, b, _) in vars {
             a_sum += 1.0 - p;
             b_max = b_max.max(b);
@@ -6693,7 +6700,9 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
             crate::steps::cand_log::on(true);
             // (2026-11-15) per variable first, then one exact allocation: growing a Vec of 300-byte witnesses by
             // `extend` copied every element at each growth (callgrind: ~8% of tier-2 instructions on 10x10)
-            let mut parts: Vec<(usize, u8, Vec<u8>, Vec<TurnSpec>)> = Vec::new();
+            // (2026-11-15) one entry per undecided variable: sized once (with the logs)
+            let mut parts: Vec<(usize, u8, Vec<u8>, Vec<TurnSpec>)> = Vec::with_capacity(st.undecided().len());
+            logs.reserve_exact(st.undecided().len());
             // (2026-11-15) one working copy of the state for every variable's query (a clone per variable before)
             let mut work = st.scratch();
             for &c in st
