@@ -1487,6 +1487,7 @@ impl Worker<'_> {
                     while *started < budget && vis.len() < cap.max(1) {
                         vis.push(t1.visit());
                         *started += 1;
+                        t1.budget_left = budget - *started;
                     }
                     let mut progressed = false;
                     let mut i = 0;

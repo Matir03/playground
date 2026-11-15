@@ -304,6 +304,9 @@ pub struct T1Params {
     /// turn's value) is refunded to the budget, so a fixed root width (`pw=K/0` with `dc`/`da` below) is set up
     /// for free and the budget goes to PUCT over it.
     pub free_root_widen: bool,
+    /// Early widening stop at the root (`t1x ews=1`, user 2026-11-15): no new root turn once it could not overtake the
+    /// most visited one (the pick) even with every visit not yet started -- 1 + `budget_left` < its visits.
+    pub early_widen_stop: bool,
     /// Thompson sampling from the --cdf head ([`crate::cdf`]; with `ts`): a
     /// child is drawn around its value for the parent's mover with the
     /// shape and spread of its CDF, shrunk by sqrt(k0 / (k0 + n - 1)); the
@@ -452,6 +455,7 @@ impl Default for T1Params {
             shrink_est_min: 0,
             pw_c_deep: 0.0,
             free_root_widen: false,
+            early_widen_stop: false,
             pw_alpha_deep: 0.0,
             ts_cdf: None,
             bs_sd: 0.0,
@@ -738,6 +742,8 @@ pub struct Tier1 {
     /// Visits in flight. Below the root a node's visits count the ones in
     /// flight through it (virtual loss); the root's widening counts these.
     root_inflight: u32,
+    /// Visits of this search not yet started (`T1Params::early_widen_stop`; u32::MAX: unknown). Set by the search loops.
+    pub budget_left: u32,
     /// (2026-11-09) Evaluator batches submitted / fed by `run_until_cb` (fed in order): see `Visit::req_batch`.
     batch_seq: u64,
     batch_fed: u64,
@@ -880,6 +886,7 @@ impl Tier1 {
             floor_last: (NONE, 0),
             stash: Vec::new(),
             root_inflight: 0,
+            budget_left: u32::MAX,
             batch_seq: 0,
             batch_fed: 0,
             prep_tx: None,
@@ -1641,6 +1648,12 @@ impl Tier1 {
         }
         let (pc, pa) = self.pw_at(t);
         let k = (f64::from(pc) * f64::from(self.pw_count(t).max(1)).powf(f64::from(pa))).ceil();
+        if t == 0 && p.early_widen_stop && self.budget_left != u32::MAX {
+            let lead = nd.children.iter().map(|&c| self.nodes[c as usize].n).max().unwrap_or(0);
+            if u64::from(self.budget_left) + 1 < u64::from(lead) {
+                return false;
+            }
+        }
         !nd.widen_done
             && ((nd.children.len() + nd.widening as usize) as f64) < k
             && !self.lattice_full(t)
@@ -2592,6 +2605,7 @@ impl Tier1 {
                 while vis.len() < cap.max(1) && open(started) && starts < per_batch {
                     vis.push(self.visit());
                     started += 1;
+                    self.budget_left = visits.saturating_sub(started);
                     starts += 1;
                 }
                 let mut progressed = false;
@@ -2919,6 +2933,7 @@ impl Tier1 {
             while vis.len() < cap && open(started) {
                 vis.push(self.visit());
                 started += 1;
+                self.budget_left = visits.saturating_sub(started);
             }
             let mut reqs: Vec<R> = Vec::new();
             let mut moved = false;
