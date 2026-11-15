@@ -1787,6 +1787,9 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
         out: bool,
         /// (friend, attack hex, target, chosen blocker set) of every chosen slot
         chosen: Vec<(usize, u8, usize, Bb)>,
+        /// (2026-11-15) the chosen slots of every target level, one stack (each level's from its base): a fresh Vec
+        /// per level before
+        cstack: Vec<usize>,
     }
     fn push_target(cx: &Cx, s: &mut St, e: usize, m: Mode) {
         let (root, en) = (cx.root, cx.root.enemies[e]);
@@ -1868,7 +1871,8 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
         if t == s.tl.len() {
             return ordered(cx, s) && (cx.win || homes_ok(cx, s));
         }
-        group(cx, s, t, 0, 0, &mut Vec::new())
+        let base = s.cstack.len();
+        group(cx, s, t, 0, 0, base)
     }
     // The chosen events can be put in an order: a removal after its moving attackers' moves, a move after its
     // chosen (an attacker) or certain (a committed mover: every blocker set's common enemies) blockers' removals, a
@@ -1990,7 +1994,7 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
         }
         true
     }
-    fn group(cx: &Cx, s: &mut St, t: usize, i: usize, acc: u32, cur: &mut Vec<usize>) -> bool {
+    fn group(cx: &Cx, s: &mut St, t: usize, i: usize, acc: u32, base: usize) -> bool {
         s.nodes += 1;
         if s.nodes > RELAXED_BUDGET {
             s.out = true;
@@ -1998,7 +2002,7 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
         }
         let tg = s.tl[t];
         if acc >= tg.need {
-            return alts(cx, s, t, cur, 0);
+            return alts(cx, s, t, base, 0);
         }
         let (lo, hi) = ((tg.s0 as usize) + i, (tg.s0 + tg.sn) as usize);
         let rest: u32 = s.slots[lo..hi].iter().filter(|x| !has(s.used_f, x.f as u8) && !has(s.used_h, x.h)).map(|x| x.d).sum();
@@ -2012,9 +2016,9 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
             }
             s.used_f |= bit(sl.f as u8);
             s.used_h |= bit(sl.h);
-            cur.push(j);
-            let ok = group(cx, s, t, j + 1 - tg.s0 as usize, acc + sl.d, cur);
-            cur.pop();
+            s.cstack.push(j);
+            let ok = group(cx, s, t, j + 1 - tg.s0 as usize, acc + sl.d, base);
+            s.cstack.pop();
             s.used_f &= !(bit(sl.f as u8));
             s.used_h &= !bit(sl.h);
             if ok {
@@ -2027,11 +2031,11 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
         false
     }
     // one blocker set per chosen slot; its new enemies join the targets
-    fn alts(cx: &Cx, s: &mut St, t: usize, cur: &mut Vec<usize>, k: usize) -> bool {
-        if k == cur.len() {
+    fn alts(cx: &Cx, s: &mut St, t: usize, base: usize, k: usize) -> bool {
+        if base + k == s.cstack.len() {
             return target(cx, s, t + 1);
         }
-        let sl = s.slots[cur[k]];
+        let sl = s.slots[s.cstack[base + k]];
         let e = s.tl[t].e;
         for ai in sl.a0..sl.a0 + sl.an {
             let b = s.alts[ai as usize];
@@ -2043,7 +2047,7 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
                 push_target(cx, s, x, mode_of(cx, x));
             }
             s.inlist |= new;
-            if alts(cx, s, t, cur, k + 1) {
+            if alts(cx, s, t, base, k + 1) {
                 return true;
             }
             s.chosen.pop();
@@ -2059,11 +2063,12 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
     }
     // (2026-11-15) the work vectors come from a per-thread pool (taken, so a nested call gets its own): ~5
     // allocations per call before
-    type Bufs = (Vec<Bb>, Vec<Tg>, Vec<Slot>, Vec<Bb>, Vec<(usize, u8, u32)>, Vec<(usize, u8, usize, Bb)>);
+    type Bufs = (Vec<Bb>, Vec<Tg>, Vec<Slot>, Vec<Bb>, Vec<(usize, u8, u32)>, Vec<(usize, u8, usize, Bb)>, Vec<usize>);
     thread_local! {
         static POOL: std::cell::RefCell<Vec<Bufs>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let (mut homes, mut tl, mut slots, mut alts, mut scratch, mut chosen) = POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
+    let (mut homes, mut tl, mut slots, mut alts, mut scratch, mut chosen, mut cstack) = POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
+    cstack.clear();
     homes.clear();
     tl.clear();
     slots.clear();
@@ -2100,6 +2105,7 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
         nodes: 0,
         out: false,
         chosen,
+        cstack,
     };
     for &(e, m) in targets {
         push_target(&cx, &mut st, e, m);
@@ -2113,7 +2119,7 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
     } else {
         Some(false)
     };
-    let bufs: Bufs = (cx.homes, st.tl, st.slots, st.alts, st.scratch, st.chosen);
+    let bufs: Bufs = (cx.homes, st.tl, st.slots, st.alts, st.scratch, st.chosen, st.cstack);
     POOL.with(|p| p.borrow_mut().push(bufs));
     r
 }
