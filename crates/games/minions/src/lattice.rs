@@ -6560,6 +6560,8 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
             // (2026-11-15) per variable first, then one exact allocation: growing a Vec of 300-byte witnesses by
             // `extend` copied every element at each growth (callgrind: ~8% of tier-2 instructions on 10x10)
             let mut parts: Vec<(usize, u8, Vec<u8>, Vec<TurnSpec>)> = Vec::new();
+            // (2026-11-15) one working copy of the state for every variable's query (a clone per variable before)
+            let mut work = st.scratch();
             for &c in st
                 .undecided()
                 .iter()
@@ -6578,9 +6580,9 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
                 // (2026-11-15) nothing known about this variable (the usual case): no oracle to ask per candidate (the
                 // same as one answering Nothing)
                 let (o, w) = if hits.is_empty() && !refuted.iter().any(|r| usize::from(r.0) == v) {
-                    st.with_next(c).lattice_options()
+                    work.options_of(c, None)
                 } else {
-                    st.with_next(c).lattice_options_with(&oracle)
+                    work.options_of(c, Some(&oracle))
                 };
                 let log = crate::steps::cand_log::take();
                 for &(choice, class, _) in &log {

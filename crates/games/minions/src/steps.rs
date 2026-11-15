@@ -612,6 +612,37 @@ impl StepState {
         s
     }
 
+    /// (2026-11-15) A working copy for [`Self::options_of`] (one per prepare instead of one per variable).
+    pub(crate) fn scratch(&self) -> StepState {
+        self.bare_clone()
+    }
+
+    /// `self.with_next(h).compute_options_with(oracle)` in place: `h` swapped into the current slot for the query
+    /// and swapped back after (the query only reads the state).
+    pub(crate) fn options_of(&mut self, h: u8, oracle: Option<Oracle>) -> (Vec<u8>, Vec<TurnSpec>) {
+        let i = self.idx;
+        let list = match self.stage {
+            Stage::Fates => &mut self.enemies,
+            Stage::Moves => &mut self.friends,
+            Stage::Spawns => &mut self.spawn_cells,
+            Stage::Terminal => return self.compute_options_with(oracle),
+        };
+        let j = list[i..].iter().position(|&x| x == h).map(|j| i + j);
+        if let Some(j) = j {
+            list.swap(i, j);
+        }
+        let r = self.compute_options_with(oracle);
+        if let Some(j) = j {
+            let list = match self.stage {
+                Stage::Fates => &mut self.enemies,
+                Stage::Moves => &mut self.friends,
+                _ => &mut self.spawn_cells,
+            };
+            list.swap(i, j);
+        }
+        r
+    }
+
     /// The witness certifying this node's decisions so far.
     pub(crate) fn witness(&self) -> &TurnSpec {
         &self.witness
