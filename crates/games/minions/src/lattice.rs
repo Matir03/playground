@@ -2256,7 +2256,7 @@ impl Lattice {
     fn prep_finish(&mut self, n: u32, ctx: &PrepCtx, out: PrepOut) -> Result<bool> {
         use std::sync::atomic::Ordering::Relaxed;
         let PrepOut {
-            mut kids,
+            kids,
             new_nogoods,
             logs,
             err,
@@ -2303,7 +2303,13 @@ impl Lattice {
                 a.fetch_add(b, Relaxed);
             }
         }
-        kids.sort_unstable_by_key(|(k, _)| (k.var, k.choice));
+        // (2026-11-15) sort an index permutation, not the 300-byte (Kid, TurnSpec) tuples (callgrind: the sort and
+        // its element moves were ~10% of tier-2 instructions on 10x10); iteration order is unchanged
+        let mut ord: Vec<u32> = (0..kids.len() as u32).collect();
+        ord.sort_unstable_by_key(|&i| {
+            let k = &kids[i as usize].0;
+            (k.var, k.choice)
+        });
         let node = &mut self.nodes[n as usize];
         LIVE[2].fetch_add(kids.len() as i64, std::sync::atomic::Ordering::Relaxed);
         let own = *node.state().witness();
@@ -2311,7 +2317,8 @@ impl Lattice {
         let arena = &mut self.arena;
         let mut ex = ArenaVec::new();
         let mut diff = ArenaVec::new();
-        for (i, (k, w)) in kids.iter().enumerate() {
+        for (i, &j) in ord.iter().enumerate() {
+            let (k, w) = &kids[j as usize];
             let base = swapped(&own, stage, k.cell, k.choice);
             if *w != base {
                 let at = diff.len();
@@ -2325,7 +2332,7 @@ impl Lattice {
             node.wit_ex.len() as i64,
             std::sync::atomic::Ordering::Relaxed,
         );
-        node.kids = ArenaVec::from_iter(arena, kids.iter().map(|x| x.0));
+        node.kids = ArenaVec::from_iter(arena, ord.iter().map(|&j| kids[j as usize].0));
         let alive = !node.kids.is_empty();
         if fm {
             let cap = nogood_cap();
@@ -2340,7 +2347,8 @@ impl Lattice {
             if pool_cap() > 0 && !crate::steps::witness_is_pending(&own) {
                 let ok = self.witness_key(&own);
                 self.pool_add(ok);
-                for (k, w) in &kids {
+                for &j in &ord {
+                    let (k, w) = &kids[j as usize];
                     if crate::steps::witness_is_pending(w) {
                         continue;
                     }
@@ -6154,6 +6162,9 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
     match ctx.stage {
         Stage::Fates | Stage::Moves => {
             crate::steps::cand_log::on(true);
+            // (2026-11-15) per variable first, then one exact allocation: growing a Vec of 300-byte witnesses by
+            // `extend` copied every element at each growth (callgrind: ~8% of tier-2 instructions on 10x10)
+            let mut parts: Vec<(usize, u8, Vec<u8>, Vec<TurnSpec>)> = Vec::new();
             for &c in st
                 .undecided()
                 .iter()
@@ -6178,6 +6189,10 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
                     }
                 }
                 logs.push((v, log));
+                parts.push((v, c, o, w));
+            }
+            kids.reserve_exact(parts.iter().map(|p| p.2.len()).sum());
+            for (v, c, o, w) in parts {
                 kids.extend(o.into_iter().zip(w).map(|(x, w)| (kid(v, x, c), w)));
             }
             crate::steps::cand_log::on(false);
