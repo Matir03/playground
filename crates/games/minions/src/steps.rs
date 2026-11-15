@@ -2025,10 +2025,10 @@ fn key_hasher() -> impl std::hash::Hasher {
 }
 
 /// Sets and maps keyed by [`key_hasher`] values, which need no second hash.
-type KeyBuild = std::hash::BuildHasherDefault<KeyPass>;
+pub(crate) type KeyBuild = std::hash::BuildHasherDefault<KeyPass>;
 
 #[derive(Default)]
-struct KeyPass(u64);
+pub(crate) struct KeyPass(u64);
 
 impl std::hash::Hasher for KeyPass {
     fn finish(&self) -> u64 {

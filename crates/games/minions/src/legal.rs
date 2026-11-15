@@ -1663,8 +1663,10 @@ pub fn inc_on() -> bool {
 pub static INC_STATS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
 
 thread_local! {
-    static CTX: std::cell::RefCell<std::collections::HashMap<u64, Box<MinionsState>>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    // (2026-11-15) states inline under a pass-through hasher (the keys are foldhash values): a SipHash per lookup and
+    // a Box per record (~560k records per legal_lattice_bench run) were ~2% of tier 2
+    static CTX: std::cell::RefCell<std::collections::HashMap<u64, MinionsState, crate::steps::KeyBuild>> =
+        std::cell::RefCell::new(std::collections::HashMap::default());
 }
 const CTX_CAP: usize = 1 << 15;
 
@@ -1699,7 +1701,7 @@ fn ctx_put(key: u64, end: MinionsState) {
         if c.len() >= CTX_CAP {
             c.clear();
         }
-        c.insert(key, Box::new(end));
+        c.insert(key, end);
     });
 }
 
@@ -1708,7 +1710,7 @@ fn ctx_put(key: u64, end: MinionsState) {
 pub fn ctx_of(base: &MinionsState, wit: &TurnSpec) -> Option<MinionsState> {
     use std::sync::atomic::Ordering::Relaxed;
     let key = ctx_key(base, wit);
-    if let Some(e) = CTX.with(|c| c.borrow().get(&key).map(|b| (**b).clone())) {
+    if let Some(e) = CTX.with(|c| c.borrow().get(&key).cloned()) {
         INC_STATS[0].fetch_add(1, Relaxed);
         return Some(e);
     }
