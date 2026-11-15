@@ -2056,7 +2056,11 @@ fn exact_cache_get(base: &MinionsState, spec: &TurnSpec) -> Option<Vec<MinionsMo
 }
 
 fn exact_cache_has(base: &MinionsState, spec: &TurnSpec) -> bool {
-    let k = exact_key(base, spec);
+    exact_cache_has_key(exact_key(base, spec))
+}
+
+/// [`exact_cache_has`] for a key already computed.
+fn exact_cache_has_key(k: u64) -> bool {
     exact_shard(k)
         .lock()
         .unwrap()
@@ -2124,7 +2128,7 @@ fn known_realizable(base: &MinionsState, spec: &TurnSpec) -> bool {
         return v;
     }
     KR_MEMO[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let v = exact_cache_has(base, spec) || attack_part_fast(base, spec).is_some();
+    let v = exact_cache_has_key(k) || attack_part_fast(base, spec).is_some();
     MEMO.with(|m| {
         let mut m = m.borrow_mut();
         if m.len() >= 1 << 20 {
