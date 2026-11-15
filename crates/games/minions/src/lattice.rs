@@ -903,6 +903,9 @@ pub struct Lattice {
     pool: Vec<KMask>,
     pool_words: usize,
     pool_seen: std::collections::HashSet<u64>,
+    /// Pool rows by commitment, `var << 6 | choice` -> ascending row indices (2026-11-15): `pool_including` scans
+    /// only the rows sharing the node's rarest commitment instead of all of them.
+    pool_post: HashMap<u16, Vec<u32>>,
     /// Known infeasible commitment sets: every node including one is dead.
     nogoods: Vec<Key>,
     /// The mover can kill the enemy necromancer: the turn is terminal with
@@ -1649,6 +1652,7 @@ impl Lattice {
         }
         out[6] += self.index.bytes() as f64;
         out[9] += (self.pool.capacity() * 8 + self.pool_seen.capacity() * 9) as f64;
+        out[9] += self.pool_post.values().map(|l| l.capacity() * 4 + 40).sum::<usize>() as f64;
         out[10] += (self.nogoods.capacity() * std::mem::size_of::<Key>()) as f64;
         out[11] += (self.touched.capacity() * 4) as f64;
         // (2026-11-04) arena chunks in full (kids / wit-ex / parents above are their used part), the commitment
@@ -1714,6 +1718,7 @@ impl Lattice {
             pool: Vec::new(),
             pool_words: WORDS,
             pool_seen: Default::default(),
+            pool_post: HashMap::default(),
             nogoods: Vec::new(),
             terminal: None,
             sat: None,
@@ -1866,7 +1871,29 @@ impl Lattice {
         // fates and moves).
         debug_assert!(x.packed[self.pool_words..].iter().all(|&w| w == 0));
         let mut out = Vec::new();
-        for (i, r) in self.pool.chunks_exact(st).enumerate() {
+        // The rows sharing x's rarest commitment (in row order, as the full scan); all rows when x has none.
+        let mut cand: Option<&[u32]> = None;
+        let mut m = x.mask;
+        while m != 0 {
+            let v = m.trailing_zeros() as usize;
+            m &= m - 1;
+            match self.pool_post.get(&((v as u16) << 6 | u16::from(x.get(v)))) {
+                None => return out,
+                Some(l) if cand.is_none_or(|c| l.len() < c.len()) => cand = Some(l),
+                Some(_) => {}
+            }
+        }
+        let all: Vec<u32>;
+        let rows: &[u32] = match cand {
+            Some(c) => c,
+            None => {
+                all = (0..self.pool_len() as u32).collect();
+                &all
+            }
+        };
+        for &i in rows {
+            let i = i as usize;
+            let r = &self.pool[i * st..(i + 1) * st];
             if x.mask & !r[0] != 0 {
                 continue;
             }
@@ -1898,6 +1925,13 @@ impl Lattice {
         k.hash(&mut h);
         if self.pool_seen.insert(h.finish()) {
             debug_assert!(k.packed[self.pool_words..].iter().all(|&w| w == 0));
+            let row = self.pool_len() as u32;
+            let mut m = k.mask;
+            while m != 0 {
+                let v = m.trailing_zeros() as usize;
+                m &= m - 1;
+                self.pool_post.entry((v as u16) << 6 | u16::from(k.get(v))).or_default().push(row);
+            }
             self.pool.push(k.mask);
             self.pool.extend(k.packed[..self.pool_words].iter().map(|&w| w as KMask));
         }
