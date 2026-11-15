@@ -1947,6 +1947,8 @@ impl Lattice {
                 &all
             }
         };
+        // (2026-11-15) sized for the candidates up front (growing a list of ~120-byte keys re-copied it)
+        out.reserve_exact(rows.len().min(256));
         for &i in rows {
             let i = i as usize;
             let r = &self.pool[i * st..(i + 1) * st];
