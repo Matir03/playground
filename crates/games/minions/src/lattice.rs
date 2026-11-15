@@ -1014,7 +1014,7 @@ pub struct Lattice {
     /// (`var * 64 + choice`), ascending. A node's full scan needs only the
     /// nodes holding all but at most one of its commitments, so with two
     /// or more it walks the union of its two shortest lists.
-    cidx: HashMap<u16, Vec<u32>>,
+    cidx: HashMap<u16, Vec<u32>, FxBuild>,
     /// Touched positions listed in `cidx` so far (caught up before each
     /// indexed scan).
     cidx_n: usize,
@@ -1305,7 +1305,7 @@ fn check_stats() -> bool {
 }
 
 /// List `key`'s commitments at touched position `pos` in `cidx`.
-fn index_key(cidx: &mut HashMap<u16, Vec<u32>>, key: &Key, pos: u32) {
+fn index_key(cidx: &mut HashMap<u16, Vec<u32>, FxBuild>, key: &Key, pos: u32) {
     let mut m = key.mask;
     while m != 0 {
         let v = m.trailing_zeros() as usize;
@@ -1847,7 +1847,7 @@ impl Lattice {
             index: KeyIndex::default(),
             touched: Vec::new(),
             tkeys: Vec::new(),
-            cidx: HashMap::new(),
+            cidx: HashMap::default(),
             cidx_n: 0,
             var_of: [u8::MAX; NUM_CELLS],
             n_fm: 0,
