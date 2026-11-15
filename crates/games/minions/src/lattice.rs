@@ -2492,8 +2492,9 @@ impl Lattice {
             }
             for (a, b) in WIT_CLASS.iter().zip(cls) {
                 a[0].fetch_add(b[0], Relaxed);
-                a[1].fetch_add(b[1], Relaxed);
+                a[1].fetch_add(crate::clock::ticks_to_ns(b[1]), Relaxed);
             }
+            inh[1] = crate::clock::ticks_to_ns(inh[1]);
             for (a, b) in WIT_INHERIT.iter().zip(inh) {
                 a.fetch_add(b, Relaxed);
             }

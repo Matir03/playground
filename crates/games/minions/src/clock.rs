@@ -20,6 +20,12 @@ impl Tick {
     pub fn ns(self) -> u64 {
         (raw().wrapping_sub(self.0) as f64 * ns_per_tick()) as u64
     }
+
+    /// (2026-11-15) Raw ticks since `self` ([`ticks_to_ns`] converts a sum of them at once).
+    #[inline]
+    pub fn ticks(self) -> u64 {
+        raw().wrapping_sub(self.0)
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -70,4 +76,9 @@ mod tests {
         let (a, b) = (t.ns() as f64, i.elapsed().as_nanos() as f64);
         assert!((a / b - 1.0).abs() < 0.05, "tick {a} ns vs wall {b} ns");
     }
+}
+
+/// Nanoseconds in `t` ticks (of [`Tick::ticks`]).
+pub fn ticks_to_ns(t: u64) -> u64 {
+    (t as f64 * ns_per_tick()) as u64
 }

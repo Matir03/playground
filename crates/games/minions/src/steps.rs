@@ -2753,12 +2753,13 @@ pub mod cand_log {
     #[inline]
     pub fn add(choice: u8, class: u8, t0: crate::clock::Tick) {
         if ON.with(|o| o.get()) {
-            let ns = t0.ns().min(u64::from(u32::MAX)) as u32;
+            // (2026-11-15) raw ticks (the per-candidate float conversion was ~0.5% of tier 2); summed then converted
+            let ns = t0.ticks().min(u64::from(u32::MAX)) as u32;
             LOG.with(|l| l.borrow_mut().push((choice, class, ns)));
         }
     }
 
-    /// The entries logged since the last take: (choice, class, ns).
+    /// The entries logged since the last take: (choice, class, clock ticks).
     pub fn take() -> Vec<(u8, u8, u32)> {
         // (2026-11-15) the next variable's log starts at the size this one reached (it regrew from empty each time)
         LOG.with(|l| {
