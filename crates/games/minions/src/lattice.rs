@@ -958,10 +958,11 @@ pub struct Lattice {
     /// fate and move variables'; the rest are zero).
     pool: Vec<KMask>,
     pool_words: usize,
-    pool_seen: std::collections::HashSet<u64>,
+    /// (2026-11-15) Key::hash64 values under the pass-through hasher (was SipHash twice: the key, then the u64).
+    pool_seen: std::collections::HashSet<u64, std::hash::BuildHasherDefault<Prehashed>>,
     /// Pool rows by commitment, `var << 6 | choice` -> ascending row indices (2026-11-15): `pool_including` scans
     /// only the rows sharing the node's rarest commitment instead of all of them.
-    pool_post: HashMap<u16, Vec<u32>>,
+    pool_post: HashMap<u16, Vec<u32>, std::hash::BuildHasherDefault<crate::steps::FxHasher>>,
     /// Known infeasible commitment sets: every node including one is dead.
     nogoods: Vec<Key>,
     /// The mover can kill the enemy necromancer: the turn is terminal with
@@ -1947,8 +1948,8 @@ impl Lattice {
                 &all
             }
         };
-        // (2026-11-15) sized for the candidates up front (growing a list of ~120-byte keys re-copied it)
-        out.reserve_exact(rows.len().min(256));
+        // (2026-11-15) sized for the candidate rows up front (growing a list of ~120-byte keys re-copied it)
+        out.reserve_exact(rows.len());
         for &i in rows {
             let i = i as usize;
             let r = &self.pool[i * st..(i + 1) * st];
@@ -1978,10 +1979,7 @@ impl Lattice {
         if self.pool_len() >= pool_cap() {
             return;
         }
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        k.hash(&mut h);
-        if self.pool_seen.insert(h.finish()) {
+        if self.pool_seen.insert(k.hash64()) {
             debug_assert!(k.packed[self.pool_words..].iter().all(|&w| w == 0));
             let row = self.pool_len() as u32;
             let mut m = k.mask;
