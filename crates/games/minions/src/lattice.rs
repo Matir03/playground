@@ -2381,9 +2381,25 @@ impl Lattice {
                 if extra.count_ones() > 1 {
                     continue;
                 }
-                for &(_, i) in grp.run(&xk) {
+                // (2026-11-15) every nogood here has the group's mask: the fields both decide built once per group
+                // (Key::conflicts looked them up per word per nogood)
+                let run = grp.run(&xk);
+                if run.is_empty() {
+                    continue;
+                }
+                let mut pf = [0u64; WORDS];
+                let mut nw = 0;
+                let mut cm = grp.mask & xk.mask;
+                while cm != 0 {
+                    pf[nw] = FIELD[(cm & 1023) as usize];
+                    cm >>= PER_WORD;
+                    nw += 1;
+                }
+                let (pf, xp) = (&pf[..nw], &xk.packed[..nw]);
+                for &(_, i) in run {
                     let g = &self.nogoods[i as usize];
-                    if !g.conflicts(&xk) {
+                    debug_assert_eq!(g.mask, grp.mask);
+                    if !pf.iter().zip(xp).zip(&g.packed[..nw]).any(|((&f, &a), &b)| (a ^ b) & f != 0) {
                         if extra == 0 {
                             WIT_RESOLVE[3].fetch_add(1, Relaxed);
                             return Ok(Err(false));
