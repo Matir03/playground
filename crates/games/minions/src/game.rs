@@ -256,8 +256,19 @@ fn byte_mask(cells: &[u8; NUM_CELLS], lo: u8, hi: u8) -> u128 {
                 m |= u128::from(_mm_movemask_epi8(inside) as u16) << k;
                 k += 16;
             }
+            // (2026-11-15) the tail by one overlapping load ending at the last cell (its bits below `full` are the
+            // same cells again); the scalar loop below then has nothing left
+            if full < NUM_CELLS && NUM_CELLS >= 16 {
+                let v = _mm_sub_epi8(_mm_loadu_si128(cells.as_ptr().add(NUM_CELLS - 16) as *const __m128i), vlo);
+                let inside = _mm_cmpeq_epi8(_mm_min_epu8(v, span), v);
+                m |= u128::from(_mm_movemask_epi8(inside) as u16) << (NUM_CELLS - 16);
+            }
         }
-        full
+        if NUM_CELLS >= 16 {
+            NUM_CELLS
+        } else {
+            full
+        }
     };
     #[cfg(not(target_arch = "x86_64"))]
     let full = 0;
@@ -1318,6 +1329,27 @@ impl Solver for Minions {
 mod tests {
     use super::*;
     use crate::map::idx;
+
+    /// (2026-11-15) byte_mask (SIMD with an overlapping tail load) against the scalar definition.
+    #[test]
+    fn byte_mask_matches_scalar() {
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..2000 {
+            let mut cells = [0u8; NUM_CELLS];
+            for c in cells.iter_mut() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *c = if x & 3 == 0 { 0 } else { (x >> 8) as u8 % 40 };
+            }
+            for lo in 0..40u8 {
+                for hi in lo..40u8 {
+                    let want = cells.iter().enumerate().fold(0u128, |m, (i, &c)| m | u128::from(lo <= c && c <= hi) << i);
+                    assert_eq!(byte_mask(&cells, lo, hi), want, "lo {lo} hi {hi}");
+                }
+            }
+        }
+    }
 
     fn play(state: &MinionsState, mvs: &[MinionsMove]) -> MinionsState {
         let mut s = state.clone();
