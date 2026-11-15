@@ -2056,6 +2056,34 @@ fn win_disproved(root: &Root, q: &Query, n: usize, all_dead: Bb) -> bool {
 /// (2026-11-15, user: "no disproof = possible") Every rejection of [`decide`] and none of its construction: `Some`
 /// is a proof that no completion exists; `None` is the verdict "possible" without a witness.
 pub fn disprove(root: &Root, q: &Query) -> Option<Reason> {
+    // (2026-11-15) with the enemy necromancer staying (no win to consider), the occupancy fixpoint replaces the
+    // layers: its removable set is a subset of theirs (the same removal rule with friends' hexes counted), so its
+    // rejections cover Unremovable and MoverUnreachable, and the later stages may count only its enemies as gone
+    if occ_on() && root.enemy_necro.is_none_or(|n| q.fate[n] == Fate::Stay) {
+        let targets = targets_of(root, q);
+        let o = occ_view(root, q);
+        if let Some(r) = occupancy_reject(root, q, &targets, &o) {
+            return Some(r);
+        }
+        let all_dead = o.dead;
+        let (all, _) = implied_targets(root, q, &targets, all_dead);
+        if blk_on() {
+            match blocker_assignment(root, q, &all, all_dead, Some(&o), false) {
+                Some(false) => return Some(Reason::NoBlockerAssignment(all.iter().map(|t| t.0).collect())),
+                Some(true) => return None,
+                None => {}
+            }
+        }
+        if let Some(r) = deficiency(root, q, &targets, all_dead, Some(&o)) {
+            return Some(r);
+        }
+        return implied_reject(root, q, &targets, all_dead, Some(&o));
+    }
+    disprove_layered(root, q)
+}
+
+/// [`disprove`] with the removal layers first (needed for necromancer wins).
+fn disprove_layered(root: &Root, q: &Query) -> Option<Reason> {
     let stays = stay_bb(root, q);
     let (layer, all_dead) = layers(root, q);
     let necro = root.enemy_necro;
