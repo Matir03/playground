@@ -526,6 +526,8 @@ pub struct LNode {
     ever: bool,
     /// Sorted by `(var, choice)`.
     pub kids: ArenaVec<Kid>,
+    /// (2026-11-15) The variables of `kids` (the stats' expansion credit visits only those its node also has).
+    kvars: KMask,
     /// The kids whose witness is not this node's own with the kid's choice
     /// swapped in (see [`swapped`]), by kid index: (kid, diff length, diff
     /// start in `wit_diff`).
@@ -708,6 +710,7 @@ impl LNode {
             busy: false,
             ever: false,
             kids: ArenaVec::new(),
+            kvars: 0,
             wit_ex: ArenaVec::new(),
             wit_diff: ArenaVec::new(),
             kid_n: 0,
@@ -2494,6 +2497,7 @@ impl Lattice {
             std::sync::atomic::Ordering::Relaxed,
         );
         node.kids = ArenaVec::from_iter(arena, ord.iter().map(|&j| kids[j as usize]));
+        node.kvars = node.kids.iter().fold(0, |m, k| m | (1 as KMask) << k.var);
         let alive = !node.kids.is_empty();
         if fm {
             let cap = nogood_cap();
@@ -3371,20 +3375,16 @@ impl Lattice {
                     if missing == 0 {
                         // (2026-11-15) `kid`'s missing == 0 case inlined, cheap filters first (same additions in
                         // the same order)
-                        // (2026-11-15) kids are sorted by variable: skip whole variables P has no live kid for (93% of
-                        // the kids scanned on the 10x10 bench) on their variable alone (a variable with no live kid at P has
-                        // no slot either; same additions in the same order)
+                        // (2026-11-15) only the variables P has a live kid for (93% of the kids on the 10x10 bench are
+                        // of others; a variable with no live kid at P has no slot either): kids are sorted by variable,
+                        // so each such variable's run is found by a search (same additions in the same order)
                         let ks = &xn.kids[..];
+                        let mut m = allowed & xn.kvars;
                         let mut i = 0;
-                        while i < ks.len() {
-                            let v = ks[i].var;
-                            if allowed & ((1 as KMask) << v) == 0 {
-                                i += 1;
-                                while i < ks.len() && ks[i].var == v {
-                                    i += 1;
-                                }
-                                continue;
-                            }
+                        while m != 0 {
+                            let v = m.trailing_zeros() as u8;
+                            m &= m - 1;
+                            i += ks[i..].partition_point(|k| k.var < v);
                             while i < ks.len() && ks[i].var == v {
                                 let k = &ks[i];
                                 let sl = slot[v as usize * 64 + k.choice as usize];
@@ -3571,18 +3571,14 @@ impl Lattice {
                 }
                 if xn.expanded && xn.kid_n > 0 {
                     credit(&mut st, xk, extra, f64::from(xn.kid_n), xn.kid_w);
-                    // whole variables P has no live kid for skipped on their variable alone (as in apply_log)
+                    // only the variables P has a live kid for (as in apply_log)
                     let ks = &xn.kids[..];
+                    let mut m = allowed & xn.kvars;
                     let mut i = 0;
-                    while i < ks.len() {
-                        let v = ks[i].var;
-                        if allowed & ((1 as KMask) << v) == 0 {
-                            i += 1;
-                            while i < ks.len() && ks[i].var == v {
-                                i += 1;
-                            }
-                            continue;
-                        }
+                    while m != 0 {
+                        let v = m.trailing_zeros() as u8;
+                        m &= m - 1;
+                        i += ks[i..].partition_point(|k| k.var < v);
                         while i < ks.len() && ks[i].var == v {
                             let kid = &ks[i];
                             i += 1;
