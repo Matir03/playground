@@ -13,7 +13,7 @@ SEARCH_FLAGS="--quick --quick-visited-plain --reuse-p 0.25 --reuse-level 2 --t2-
 if [ ! -f $O/data/DONE ]; then
   cp $D/openings_std1.bin $O/pool.bin; rm -rf $O/data
   echo "=== self-play with smoothed targets ($(date +%T))"
-  LATGEN_ENERGY_SMOOTH=2 $D/policy/minions-engine.sm lattice-gen --out $O/data --onnx $BASE --secs ${GEN_SECS:-900} --start-turn-mean 10 --seed 1414 \
+  LATGEN_ENERGY_SMOOTH=2 $D/policy/minions-engine.sm lattice-gen --out $O/data --onnx $BASE --secs ${SMOOTH_SECS:-900} --start-turn-mean 10 --seed 1414 \
     --pool $O/pool.bin --n1 800 --n2 20 --rooted-frac 0 --lview --value-prior-tau 100 $GEN_FLAGS $SEARCH_FLAGS > $O/gen.log 2>&1
   touch $O/data/DONE
 fi
@@ -23,7 +23,7 @@ for tgt in smooth visits1; do
     echo "=== train $tgt ($(date +%T))"
     $PY python/minions_lattice_learner.py --data $O/data --t1 $BASE/net.pt --t1-arch pos:96x8 --init $BASE/t2.pt --arch 96x6 \
       --out $O/e_$tgt.tmp --lview --t1-node --cdf --cdf2 --value-loss mse --energy-only --energy-weight 1.0 \
-      --energy-min-group-visits 800 --energy-target $tgt --epochs ${EPOCHS:-2} --lr 1e-3 --seed 77 > $O/e_$tgt.train.log 2>&1 \
+      --energy-min-group-visits 800 --energy-target $tgt --epochs ${SMOOTH_EPOCHS:-2} --lr 1e-3 --seed 77 > $O/e_$tgt.train.log 2>&1 \
       || { echo "$tgt: training failed"; tail -5 $O/e_$tgt.train.log; continue; }
     rm -rf $O/e_$tgt; cp -r $BASE $O/e_$tgt; rm -rf $O/e_$tgt/tier2*.trt_cache
     cp $O/e_$tgt.tmp/t2.pt $O/e_$tgt.tmp/tier2.onnx $O/e_$tgt/

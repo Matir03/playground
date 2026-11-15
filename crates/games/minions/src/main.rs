@@ -701,6 +701,13 @@ enum Cmd {
     /// The saved deep trees' root turns rebuilt and valued with their trunk
     /// images (`pickbench::dump_root_states`), for heads outside the search
     /// (the --cdf head).
+    /// Saved deep trees' root turns as positions (pickbench::dump_root_positions; no net).
+    DeepPositions {
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        out: String,
+    },
     DeepStates {
         /// A deep run's directory (with deep.json and trees/).
         #[arg(long)]
@@ -2620,6 +2627,12 @@ async fn main() -> anyhow::Result<()> {
             eprintln!("filter-openings: kept {} of {} tried (searched value mean {m:.3})", k.len(), next.load(std::sync::atomic::Ordering::Relaxed).min(uniq.len()));
             let states: Vec<_> = k.into_iter().map(|x| x.1).collect();
             minions_engine::latgen::save_pool(std::path::Path::new(&out), &states)?;
+        }
+        Cmd::DeepPositions { run, out } => {
+            let dir = std::path::Path::new(&run);
+            let meta: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("deep.json"))?)?;
+            let pos = minions_engine::latgen::load_pool(&dir.join(meta["positions"].as_str().unwrap_or("../positions.bin")))?;
+            minions_engine::pickbench::dump_root_positions(dir, &pos, meta["seed"].as_u64().unwrap_or(1), std::path::Path::new(&out))?;
         }
         Cmd::DeepStates { run, out, threads, net } => {
             minions_engine::steps::LAZY_WITNESS.store(true, std::sync::atomic::Ordering::Relaxed);

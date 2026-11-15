@@ -638,6 +638,55 @@ pub fn read_saved_tree(path: &Path) -> Result<SavedTree> {
 /// per tree u32 position, u32 rows, u32 trunk length; per row u32 tree node
 /// (0 = the root), f32 value for the position's mover (NaN: not rebuilt or
 /// terminal), then the trunk image (f16; zeros when missing).
+/// `deep-positions` (2026-11-14, policy repeatability): per saved tree, a line `i root_hash` then, per root turn
+/// rebuilt from its commitments, `node:hash:hex` (hash of the whole encoded position as LATGEN_ROOT_DUMP's; hex of
+/// its cell and unit-state bytes). No net calls.
+pub fn dump_root_positions(dir: &Path, positions: &[StepState], seed: u64, out: &Path) -> Result<()> {
+    use crate::lattice::{Key, Kind, Lattice};
+    use playground_core::Game;
+    use std::hash::{Hash, Hasher};
+    use std::io::Write;
+    let h = |s: &crate::game::MinionsState| {
+        let mut x = std::collections::hash_map::DefaultHasher::new();
+        crate::game::Minions::encode_state(s).hash(&mut x);
+        x.finish()
+    };
+    let n = crate::map::NUM_CELLS;
+    let mut w = std::io::BufWriter::new(std::fs::File::create(out)?);
+    for (i, p) in positions.iter().enumerate() {
+        let f = dir.join(format!("trees/pos_{i:04}.bin.zst"));
+        if !f.is_file() {
+            continue;
+        }
+        let tree = read_saved_tree(&f)?;
+        let start = StepState::begin(&p.real_base(), salt(seed, i as u64));
+        let mut l = Lattice::new(start.clone())?;
+        write!(w, "{i} {:016x}", h(&start.real_base()))?;
+        for (c, &par) in tree.parent.iter().enumerate() {
+            if par != 0 || c == 0 {
+                continue;
+            }
+            let mut key = Key::default();
+            for &(v, ch) in &tree.commits[c] {
+                key = key.set(v as usize, ch);
+            }
+            if let Some(k) = l.reach(key)? {
+                let nd = &l.nodes[k as usize];
+                if nd.kind == Kind::Sink && !nd.terminal {
+                    let real = nd.state().real_base();
+                    let b = crate::game::Minions::encode_state(&real);
+                    write!(w, " {c}:{:016x}:", h(&real))?;
+                    for x in &b[..2 * n] {
+                        write!(w, "{x:02x}")?;
+                    }
+                }
+            }
+        }
+        writeln!(w)?;
+    }
+    Ok(())
+}
+
 pub fn dump_root_states(
     dir: &Path,
     positions: &[StepState],
