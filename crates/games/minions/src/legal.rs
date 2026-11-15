@@ -504,16 +504,21 @@ fn occupancy_fix(root: &Root, q: &Query, excl: Option<usize>, before: Option<&[B
             let en = root.enemies[e];
             let (kl, un) = modes(q.fate[e], en.unit);
             let (mut total, mut uns) = (0u32, false);
-            for &h in &NEIGHBORS[en.cell as usize] {
-                if h == NO_CELL {
-                    continue;
-                }
+            // (2026-11-15) the enemy's precomputed slots ([`Root::eslots`]: neighbour hexes in order, the lumbering
+            // test and the zero-damage slots done) in runs per hex; stops once removable (the verdict is the same)
+            let sl = &root.eslots[e];
+            let nd = need(en.unit);
+            let mut i = 0;
+            while i < sl.len() && (kl || un) {
+                let h = sl[i].0;
                 let fh = fin_of[h as usize];
                 let g = root.friend_at[h as usize];
                 let mut best = 0u32;
-                for &(f, di) in &root.at_cell[h as usize] {
+                while i < sl.len() && sl[i].0 == h {
+                    let (_, f, di, kd, cu) = sl[i];
+                    i += 1;
                     let (f, di) = (f as usize, di as usize);
-                    if xb >> f & 1 != 0 || !attacks_from(root, q, f, h) || (fh != u8::MAX && fh as usize != f) {
+                    if xb >> f & 1 != 0 || q.dest[f].is_some_and(|d| d != h) || (fh != u8::MAX && fh as usize != f) {
                         continue;
                     }
                     if g != u8::MAX && g as usize != f && left >> g & 1 == 0 {
@@ -523,21 +528,23 @@ fn occupancy_fix(root: &Root, q: &Query, excl: Option<usize>, before: Option<&[B
                     if !root.reach[f][di].blockers.iter().any(|&b| b & !open == 0) {
                         continue;
                     }
-                    let u = root.friends[f].unit;
-                    if un && can_unsummon(u, en.unit) {
+                    if un && cu {
                         uns = true;
                         break;
                     }
                     if kl {
-                        best = best.max(kill_dmg(u, en.unit));
+                        best = best.max(kd);
                     }
                 }
                 if uns {
                     break;
                 }
                 total += best;
+                if kl && total >= nd {
+                    break;
+                }
             }
-            if uns || (kl && total >= need(en.unit)) {
+            if uns || (kl && total >= nd) {
                 removed |= 1u128 << e;
                 dead |= bit(en.cell);
                 changed = true;
