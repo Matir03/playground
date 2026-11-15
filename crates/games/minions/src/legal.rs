@@ -187,6 +187,13 @@ pub enum Reason {
     ImpliedHall(Vec<usize>),
     /// No relaxed assignment of attackers to the (committed and implied) targets exists ([`relaxed_assignment`]).
     NoAssignment(Vec<usize>),
+    /// [`occupancy_reject`]: the committed removal of this enemy, or the committed move of this friend, can never
+    /// happen once friends' hexes count.
+    OccupiedTarget(usize),
+    OccupiedMover(usize),
+    /// [`blocker_assignment`]: no assignment of attackers exists once the enemies each attacker's path needs removed
+    /// need attackers of their own.
+    NoBlockerAssignment(Vec<usize>),
     /// The construction failed at this step.
     NoPlan(&'static str),
 }
@@ -294,6 +301,162 @@ fn modes(f: Fate, u: Unit) -> (bool, bool) {
         Fate::Open => (true, !u.stats().persistent),
         Fate::Stay => (false, false),
     }
+}
+
+/// `LEGAL_OCC=0` turns [`occupancy_reject`] off.
+fn occ_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("LEGAL_OCC").map_or(true, |v| v != "0"))
+}
+
+/// (2026-11-15, user: "no disproof = possible") [`layers`] with friends' hexes counted: the least set of events
+/// closed under
+///
+/// * a removal, once friends can attack it from distinct hexes next to it dealing enough (or one can unsummon it),
+///   each from a usable slot;
+/// * a slot (friend `f` attacking from hex `h`): `f` may end on `h` (its commitment, lumbering), no other friend is
+///   committed to end on `h`, some blocker set of `f`'s path there is removed, and the friend standing on `h` at the
+///   turn start (if any, not `f`) has left;
+/// * a friend leaving its hex: always for an uncommitted friend (a relaxation), never for one committed to stay; a
+///   committed mover once some blocker set of its path is removed and the friend on its destination has left -- or
+///   is a committed mover in a rotation of such movers back to it (one cycle move).
+///
+/// Every event of a legal turn is in that set (by induction along the turn: each event's preconditions happen before
+/// it, a rotation's members at once), so a committed removal or committed move outside it cannot happen. Ignored
+/// (relaxations): an attacker counted on several targets and hexes, uncommitted friends always able to step aside.
+/// [`occupancy_reject`]'s fixpoints, also used to narrow the slots of the other rejections ([`relaxed_slots`]).
+pub(crate) struct OccView {
+    /// Per friend: hexes of the enemies removable before it moves (its attack takes no part, it holds its hex).
+    before: Vec<Bb>,
+    /// Hexes of the enemies removable at all, and which friends can leave their hexes.
+    dead: Bb,
+    left: Vec<bool>,
+}
+
+fn occ_view(root: &Root, q: &Query) -> OccView {
+    let nf = root.friends.len();
+    // Removals possible before friend f moves: f's attack takes no part in them (a friend cannot move after
+    // attacking) and f still stands on its hex. A slot of f off its own hex needs its path opened by those.
+    let all: Bb = !0;
+    let before: Vec<Bb> = if occ_before_on() {
+        (0..nf).map(|f| if root.reach[f].len() > 1 { occupancy_fix(root, q, Some(f), None).0 } else { 0 }).collect()
+    } else {
+        vec![all; nf]
+    };
+    let (dead, left) = occupancy_fix(root, q, None, Some(&before));
+    OccView { before, dead, left }
+}
+
+fn occupancy_reject(root: &Root, q: &Query, targets: &[(usize, Mode)], o: &OccView) -> Option<Reason> {
+    if let Some(&(e, _)) = targets.iter().find(|&&(e, _)| !has(o.dead, root.enemies[e].cell)) {
+        return Some(Reason::OccupiedTarget(e));
+    }
+    (0..root.friends.len()).find(|&f| q.dest[f].is_some_and(|c| c != root.friends[f].cell) && !o.left[f]).map(Reason::OccupiedMover)
+}
+
+/// `LEGAL_OCC_BEFORE=0`: [`occupancy_reject`] without the "removed before the attacker moves" refinement.
+fn occ_before_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("LEGAL_OCC_BEFORE").map_or(true, |v| v != "0"))
+}
+
+/// [`occupancy_reject`]'s least fixpoint: the hexes of the enemies that can be removed, and which friends can have
+/// left their hexes. `excl`: a friend that neither attacks nor leaves. `before[f]`: removals possible before friend
+/// `f` moves (a slot of `f` off its own hex needs its path blockers among them).
+fn occupancy_fix(root: &Root, q: &Query, excl: Option<usize>, before: Option<&[Bb]>) -> (Bb, Vec<bool>) {
+    let (ne, nf) = (root.enemies.len(), root.friends.len());
+    let mut fin_of = [u8::MAX; NUM_CELLS];
+    for (f, d) in q.dest.iter().enumerate() {
+        if let Some(c) = *d {
+            fin_of[c as usize] = f as u8;
+        }
+    }
+    let mut removed = vec![false; ne];
+    let mut dead: Bb = 0;
+    // left[f]: friend f can have left its turn-start hex
+    let mut left: Vec<bool> = (0..nf).map(|f| q.dest[f].is_none() && excl != Some(f)).collect();
+    let mover = |f: usize| q.dest[f].filter(|&c| c != root.friends[f].cell && excl != Some(f));
+    loop {
+        let mut changed = false;
+        let ready: Vec<bool> = (0..nf)
+            .map(|f| {
+                mover(f).is_some_and(|c| {
+                    let open = before.map_or(dead, |b| dead & b[f]);
+                    root.dest_index(f, c).is_some_and(|di| root.reach[f][di].blockers.iter().any(|&b| b & !open == 0))
+                })
+            })
+            .collect();
+        for f in 0..nf {
+            if left[f] || !ready[f] {
+                continue;
+            }
+            // the chain of friends standing on each next destination: it ends on a hex nobody holds, a friend that
+            // has left, or back at `f` through ready movers (a rotation)
+            let mut x = f;
+            let mut ok = false;
+            for _ in 0..nf {
+                let c = q.dest[x].expect("a mover");
+                let g = root.friend_at[c as usize];
+                if g == u8::MAX || g as usize == x || g as usize == f || left[g as usize] {
+                    ok = true;
+                    break;
+                }
+                if !ready[g as usize] {
+                    break;
+                }
+                x = g as usize;
+            }
+            if ok {
+                left[f] = true;
+                changed = true;
+            }
+        }
+        for e in 0..ne {
+            if removed[e] || q.fate[e] == Fate::Stay {
+                continue;
+            }
+            let en = root.enemies[e];
+            let (kl, un) = modes(q.fate[e], en.unit);
+            let (mut total, mut uns) = (0u32, false);
+            for &h in &NEIGHBORS[en.cell as usize] {
+                if h == NO_CELL {
+                    continue;
+                }
+                let mut best = 0u32;
+                for &(f, di) in &root.at_cell[h as usize] {
+                    let (f, di) = (f as usize, di as usize);
+                    if excl == Some(f) || !attacks_from(root, q, f, h) || (fin_of[h as usize] != u8::MAX && fin_of[h as usize] as usize != f) {
+                        continue;
+                    }
+                    let open = if h == root.friends[f].cell { dead } else { before.map_or(dead, |b| dead & b[f]) };
+                    if !root.reach[f][di].blockers.iter().any(|&b| b & !open == 0) {
+                        continue;
+                    }
+                    let g = root.friend_at[h as usize];
+                    if g != u8::MAX && g as usize != f && !left[g as usize] {
+                        continue;
+                    }
+                    let u = root.friends[f].unit;
+                    if un && can_unsummon(u, en.unit) {
+                        uns = true;
+                    }
+                    if kl {
+                        best = best.max(kill_dmg(u, en.unit));
+                    }
+                }
+                total += best;
+            }
+            if uns || (kl && total >= need(en.unit)) {
+                removed[e] = true;
+                dead |= bit(en.cell);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (dead, left)
 }
 
 /// Per enemy its layer (`u8::MAX`: in none), and the hexes of all enemies in some layer.
@@ -404,7 +567,7 @@ impl Flow {
 
 /// The relaxed slots of target `e`: friends that could attack it usefully from a hex next to it, with every
 /// non-staying enemy (`removable_bb`) gone. Returns (friend, hex, damage or 1 for an unsummon).
-fn relaxed_slots(root: &Root, q: &Query, e: usize, mode: Mode, open_bb: Bb, stays: Bb, out: &mut Vec<(usize, u8, u32)>) {
+fn relaxed_slots(root: &Root, q: &Query, e: usize, mode: Mode, open_bb: Bb, stays: Bb, occ: Option<&OccView>, out: &mut Vec<(usize, u8, u32)>) {
     out.clear();
     let en = root.enemies[e];
     for &h in &NEIGHBORS[en.cell as usize] {
@@ -415,6 +578,15 @@ fn relaxed_slots(root: &Root, q: &Query, e: usize, mode: Mode, open_bb: Bb, stay
             let (f, di) = (f as usize, di as usize);
             if !attacks_from(root, q, f, h) || !root.reach[f][di].blockers.iter().any(|&b| b & !open_bb == 0) {
                 continue;
+            }
+            // (2026-11-15) with the occupancy fixpoint: the path opened by removals possible before `f` moves, and the
+            // friend on `h` (not `f`) able to leave
+            if let Some(o) = occ {
+                let open = if h == root.friends[f].cell { o.dead } else { o.dead & o.before[f] };
+                let g = root.friend_at[h as usize];
+                if !root.reach[f][di].blockers.iter().any(|&b| b & !open == 0) || (g != u8::MAX && g as usize != f && !o.left[g as usize]) {
+                    continue;
+                }
             }
             // another committed friend ends on h: only it can use h
             if q.dest.iter().enumerate().any(|(g, d)| g != f && *d == Some(h)) {
@@ -439,7 +611,7 @@ fn relaxed_slots(root: &Root, q: &Query, e: usize, mode: Mode, open_bb: Bb, stay
 /// attack once and end on one hex. A max flow source -> friend -> hex -> target -> sink below `sum m_e` refutes; its
 /// minimum cut names the deficient targets. Then the damage bound per connected group of targets
 /// (`hall_bound` in Lean): the targets' total defense against the best damage each friend able to hit them deals.
-fn deficiency(root: &Root, q: &Query, targets: &[(usize, Mode)], open_bb: Bb) -> Option<Reason> {
+fn deficiency(root: &Root, q: &Query, targets: &[(usize, Mode)], open_bb: Bb, occ: Option<&OccView>) -> Option<Reason> {
     if targets.is_empty() {
         return None;
     }
@@ -461,7 +633,7 @@ fn deficiency(root: &Root, q: &Query, targets: &[(usize, Mode)], open_bb: Bb) ->
     let mut ms: Vec<u32> = Vec::with_capacity(nt);
     let mut tslots: Vec<Vec<(usize, u8)>> = Vec::with_capacity(nt);
     for (ti, &(e, mode)) in targets.iter().enumerate() {
-        relaxed_slots(root, q, e, mode, open_bb, stays, &mut slots);
+        relaxed_slots(root, q, e, mode, open_bb, stays, occ, &mut slots);
         // the fewest attackers: best damage per distinct friend, largest first
         let mut per_friend: Vec<(usize, u32)> = Vec::new();
         for &(f, _, d) in &slots {
@@ -1244,7 +1416,7 @@ fn targets_of(root: &Root, q: &Query) -> Vec<(usize, Mode)> {
 /// committed ones, then the slot/damage bounds over all of them jointly. An open enemy `x` is implied when, with
 /// `x` made to stay, some needed target is in no layer (layers over-approximate what any realization can remove),
 /// or when it lies on every opened path of a committed mover.
-fn implied_reject(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dead: Bb) -> Option<Reason> {
+fn implied_reject(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dead: Bb, occ: Option<&OccView>) -> Option<Reason> {
     let ne = root.enemies.len();
     let open_mode = |x: usize| if root.enemies[x].unit.stats().persistent { Mode::Kill } else { Mode::Either };
     let mut forced: Vec<Option<Mode>> = vec![None; ne];
@@ -1308,7 +1480,7 @@ fn implied_reject(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dead: B
     }
     let all: Vec<(usize, Mode)> = (0..ne).filter_map(|x| forced[x].map(|m| (x, m))).collect();
     if extra > 0 {
-        if let Some(r) = deficiency(root, q, &all, all_dead) {
+        if let Some(r) = deficiency(root, q, &all, all_dead, occ) {
             return Some(match r {
                 Reason::Deficient(v) => Reason::ImpliedDeficient(v),
                 Reason::Hall(v) => Reason::ImpliedHall(v),
@@ -1316,7 +1488,7 @@ fn implied_reject(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dead: B
             });
         }
     }
-    match relaxed_assignment(root, q, &all, all_dead) {
+    match relaxed_assignment(root, q, &all, all_dead, occ) {
         Some(false) => Some(Reason::NoAssignment(all.iter().map(|t| t.0).collect())),
         _ => None,
     }
@@ -1329,12 +1501,12 @@ const RELAXED_BUDGET: u32 = 4096;
 /// next to it that no other attacker uses, with every non-staying enemy counted as removed (paths, order and
 /// occupancy ignored), and each target receives enough (`relaxed_slots`). `Some(false)`: no assignment exists, so
 /// no realization does; `Some(true)`: one exists; `None`: out of budget.
-fn relaxed_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dead: Bb) -> Option<bool> {
+fn relaxed_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dead: Bb, occ: Option<&OccView>) -> Option<bool> {
     let stays = stay_bb(root, q);
     let mut per: Vec<(u32, Vec<(usize, u8, u32)>)> = Vec::with_capacity(targets.len());
     let mut sl = Vec::new();
     for &(e, m) in targets {
-        relaxed_slots(root, q, e, m, all_dead, stays, &mut sl);
+        relaxed_slots(root, q, e, m, all_dead, stays, occ, &mut sl);
         let mut v = sl.clone();
         v.sort_by_key(|s| std::cmp::Reverse(s.2));
         per.push((need_of(root, e, m), v));
@@ -1448,6 +1620,310 @@ fn relaxed_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
     }
 }
 
+/// `LEGAL_BLK=0` turns [`blocker_assignment`] off.
+fn blk_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("LEGAL_BLK").map_or(true, |v| v != "0"))
+}
+
+/// (2026-11-15) [`relaxed_assignment`] with path blockers paying their way: choosing an attacker's slot also chooses
+/// one of its path's minimal blocker sets, and those enemies (not already targets; never one committed to stay)
+/// become targets needing attacking groups of their own -- from friends not used anywhere else (a friend attacks
+/// once) on hexes not used anywhere else (an attacker ends where it attacks from). Exhaustive within
+/// `RELAXED_BUDGET` nodes: `Some(false)` means no assignment exists, so no legal turn does (a legal turn's removals,
+/// attackers and the blockers each attacker's path actually had removed form one); `None`: out of budget.
+/// Relaxed: the order of events (beyond a blocker before its attacker's move), final hexes of non-attackers only by
+/// the matching of [`relaxed_assignment`].
+fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dead: Bb, occ: Option<&OccView>, win: bool) -> Option<bool> {
+    struct Slot {
+        f: usize,
+        h: u8,
+        d: u32,
+        alts: Vec<Bb>,
+    }
+    struct Cx<'a> {
+        root: &'a Root,
+        q: &'a Query,
+        all_dead: Bb,
+        stays: Bb,
+        occ: Option<&'a OccView>,
+        homes: Vec<Vec<u8>>,
+        win: bool,
+    }
+    struct St {
+        tl: Vec<(usize, u32, Vec<Slot>)>,
+        inlist: Bb,
+        used_f: Vec<bool>,
+        used_h: Bb,
+        nodes: u32,
+        out: bool,
+        /// (friend, attack hex, target, chosen blocker set) of every chosen slot
+        chosen: Vec<(usize, u8, usize, Bb)>,
+    }
+    fn slots_of(cx: &Cx, e: usize, m: Mode) -> Vec<Slot> {
+        let (root, en) = (cx.root, cx.root.enemies[e]);
+        let mut sl = Vec::new();
+        relaxed_slots(root, cx.q, e, m, cx.all_dead, cx.stays, cx.occ, &mut sl);
+        let mut out: Vec<Slot> = sl
+            .into_iter()
+            .filter_map(|(f, h, d)| {
+                let di = root.dest_index(f, h)?;
+                let open = match cx.occ {
+                    Some(o) if h != root.friends[f].cell => o.dead & o.before[f],
+                    Some(o) => o.dead,
+                    None => cx.all_dead,
+                };
+                let alts: Vec<Bb> = root.reach[f][di]
+                    .blockers
+                    .iter()
+                    .copied()
+                    .filter(|&b| b & !open == 0 && b & !cx.all_dead == 0 && b & cx.stays == 0 && !has(b, en.cell))
+                    .collect();
+                (!alts.is_empty()).then_some(Slot { f, h, d, alts })
+            })
+            .collect();
+        out.sort_by_key(|s| std::cmp::Reverse(s.d));
+        out
+    }
+    fn mode_of(cx: &Cx, x: usize) -> Mode {
+        match cx.q.fate[x] {
+            Fate::Kill => Mode::Kill,
+            Fate::Unsummon => Mode::Unsummon,
+            _ if cx.root.enemies[x].unit.stats().persistent => Mode::Kill,
+            _ => Mode::Either,
+        }
+    }
+    fn target(cx: &Cx, s: &mut St, t: usize) -> bool {
+        if t == s.tl.len() {
+            return ordered(cx, s) && (cx.win || homes_ok(cx, s));
+        }
+        group(cx, s, t, 0, 0, &mut Vec::new())
+    }
+    // The chosen events can be put in an order: a removal after its moving attackers' moves, a move after its
+    // chosen (an attacker) or certain (a committed mover: every blocker set's common enemies) blockers' removals, a
+    // move onto a friend's hex after that friend's move (soft: a rotation moves together). A cycle through a hard
+    // edge has no order. A friend's "move" exists if it attacks off its hex or is a committed mover; an uncommitted
+    // non-attacker stepping aside adds no edge (a relaxation).
+    fn ordered(cx: &Cx, s: &St) -> bool {
+        let (root, q) = (cx.root, cx.q);
+        let (ne, nf) = (root.enemies.len(), root.friends.len());
+        let mut dest: Vec<Option<u8>> = (0..nf).map(|f| q.dest[f].filter(|&c| c != root.friends[f].cell)).collect();
+        let mut deps: Vec<Vec<u16>> = vec![Vec::new(); ne + nf];
+        for &(f, h, e, b) in &s.chosen {
+            if h != root.friends[f].cell {
+                dest[f] = Some(h);
+                deps[e].push((ne + f) as u16);
+                deps[ne + f].extend(cells(b).map(|c| u16::from(root.enemy_at[c as usize])));
+            }
+        }
+        for f in 0..nf {
+            let Some(c) = dest[f] else { continue };
+            if !s.chosen.iter().any(|x| x.0 == f) {
+                if let Some(di) = root.dest_index(f, c) {
+                    let common = root.reach[f][di].blockers.iter().filter(|&&b| b & !cx.all_dead == 0).fold(!0 as Bb, |a, &b| a & b);
+                    if common != !0 {
+                        deps[ne + f].extend(cells(common).map(|x| u16::from(root.enemy_at[x as usize])));
+                    }
+                }
+            }
+            let g = root.friend_at[c as usize];
+            if g != u8::MAX && g as usize != f && dest[g as usize].is_some() {
+                deps[ne + f].push((ne + g as usize) as u16 | SOFT);
+            }
+        }
+        let d = Draft { fin: Vec::new(), attack: Vec::new(), removed: Vec::new(), taken: 0, deps };
+        for v in 0..ne + nf {
+            for &x in &d.deps[v] {
+                let (u, soft) = ((x & !SOFT) as usize, x & SOFT != 0);
+                // v needs u: a cycle exists if u (transitively) needs v, hard unless every edge is soft
+                if if soft { reaches_hard(&d, u, v) } else { reaches(&d, u, v) } {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+    fn homes_ok(cx: &Cx, s: &mut St) -> bool {
+        let mut owner = [u16::MAX; NUM_CELLS];
+        fn aug(cx: &Cx, s: &St, f: usize, seen: &mut Bb, owner: &mut [u16; NUM_CELLS]) -> bool {
+            for &c in &cx.homes[f] {
+                if has(s.used_h, c) || has(*seen, c) {
+                    continue;
+                }
+                *seen |= bit(c);
+                let o = owner[c as usize];
+                if o == u16::MAX || aug(cx, s, o as usize, seen, owner) {
+                    owner[c as usize] = f as u16;
+                    return true;
+                }
+            }
+            false
+        }
+        for f in 0..cx.homes.len() {
+            if s.used_f[f] {
+                continue;
+            }
+            s.nodes += 1;
+            let mut seen: Bb = 0;
+            if !aug(cx, s, f, &mut seen, &mut owner) {
+                return false;
+            }
+        }
+        true
+    }
+    fn group(cx: &Cx, s: &mut St, t: usize, i: usize, acc: u32, cur: &mut Vec<usize>) -> bool {
+        s.nodes += 1;
+        if s.nodes > RELAXED_BUDGET {
+            s.out = true;
+            return false;
+        }
+        let need = s.tl[t].1;
+        if acc >= need {
+            return alts(cx, s, t, cur, 0);
+        }
+        let rest: u32 = s.tl[t].2[i..].iter().filter(|x| !s.used_f[x.f] && !has(s.used_h, x.h)).map(|x| x.d).sum();
+        if acc + rest < need {
+            return false;
+        }
+        for j in i..s.tl[t].2.len() {
+            let (f, h, d) = (s.tl[t].2[j].f, s.tl[t].2[j].h, s.tl[t].2[j].d);
+            if s.used_f[f] || has(s.used_h, h) {
+                continue;
+            }
+            s.used_f[f] = true;
+            s.used_h |= bit(h);
+            cur.push(j);
+            let ok = group(cx, s, t, j + 1, acc + d, cur);
+            cur.pop();
+            s.used_f[f] = false;
+            s.used_h &= !bit(h);
+            if ok {
+                return true;
+            }
+            if s.out {
+                return false;
+            }
+        }
+        false
+    }
+    // one blocker set per chosen slot; its new enemies join the targets
+    fn alts(cx: &Cx, s: &mut St, t: usize, cur: &mut Vec<usize>, k: usize) -> bool {
+        if k == cur.len() {
+            return target(cx, s, t + 1);
+        }
+        let options: Vec<Bb> = s.tl[t].2[cur[k]].alts.clone();
+        for b in options {
+            let new = b & !s.inlist;
+            let len0 = s.tl.len();
+            let sl = &s.tl[t].2[cur[k]];
+            s.chosen.push((sl.f, sl.h, s.tl[t].0, b));
+            for c in cells(new) {
+                let x = cx.root.enemy_at[c as usize] as usize;
+                let m = mode_of(cx, x);
+                s.tl.push((x, need_of(cx.root, x, m), slots_of(cx, x, m)));
+            }
+            s.inlist |= new;
+            if alts(cx, s, t, cur, k + 1) {
+                return true;
+            }
+            s.chosen.pop();
+            s.tl.truncate(len0);
+            s.inlist &= !new;
+            if s.out {
+                return false;
+            }
+        }
+        false
+    }
+    let stays = stay_bb(root, q);
+    let nf = root.friends.len();
+    let homes: Vec<Vec<u8>> = (0..nf)
+        .map(|f| match q.dest[f] {
+            Some(c) => vec![c],
+            None => root.reach[f]
+                .iter()
+                .filter(|d| !has(stays, d.cell) && !q.dest.iter().any(|x| *x == Some(d.cell)) && d.blockers.iter().any(|&b| b & !all_dead == 0))
+                .map(|d| d.cell)
+                .collect(),
+        })
+        .collect();
+    let cx = Cx { root, q, all_dead, stays, occ, homes, win };
+    let mut tl: Vec<(usize, u32, Vec<Slot>)> = targets.iter().map(|&(e, m)| (e, need_of(root, e, m), slots_of(&cx, e, m))).collect();
+    tl.sort_by_key(|x| (x.2.len(), std::cmp::Reverse(x.1)));
+    let inlist = targets.iter().fold(0, |b, &(e, _)| b | bit(root.enemies[e].cell));
+    let mut st = St { tl, inlist, used_f: vec![false; nf], used_h: 0, nodes: 0, out: false, chosen: Vec::new() };
+    if target(&cx, &mut st, 0) {
+        Some(true)
+    } else if st.out {
+        None
+    } else {
+        Some(false)
+    }
+}
+
+/// Whether no turn kills the enemy necromancer `n` (then wins): the occupancy fixpoint cannot remove it, or the
+/// blocker-aware assignment has no group for it (non-attackers' final hexes do not matter once the game is won).
+fn win_disproved(root: &Root, q: &Query, n: usize, all_dead: Bb) -> bool {
+    if !occ_on() || !blk_on() {
+        return false;
+    }
+    let o = occ_view(root, q);
+    !has(o.dead, root.enemies[n].cell) || blocker_assignment(root, q, &[(n, Mode::Kill)], all_dead, Some(&o), true) == Some(false)
+}
+
+/// (2026-11-15, user: "no disproof = possible") Every rejection of [`decide`] and none of its construction: `Some`
+/// is a proof that no completion exists; `None` is the verdict "possible" without a witness.
+pub fn disprove(root: &Root, q: &Query) -> Option<Reason> {
+    let stays = stay_bb(root, q);
+    let (layer, all_dead) = layers(root, q);
+    let necro = root.enemy_necro;
+    if let Some(n) = necro {
+        if q.fate[n] == Fate::Kill {
+            if layer[n] == u8::MAX {
+                return Some(Reason::Unremovable(n));
+            }
+            if let Some(r) = deficiency(root, q, &[(n, Mode::Kill)], all_dead, None) {
+                return Some(r);
+            }
+            return win_disproved(root, q, n, all_dead).then(|| Reason::NoBlockerAssignment(vec![n]));
+        }
+    }
+    let necro_open = necro.is_some_and(|n| matches!(q.fate[n], Fate::Open | Fate::Kill) && layer[n] != u8::MAX);
+    if necro_open && !necro.is_some_and(|n| win_disproved(root, q, n, all_dead)) {
+        return None;
+    }
+    let targets = targets_of(root, q);
+    for &(e, _) in &targets {
+        if layer[e] == u8::MAX {
+            return Some(Reason::Unremovable(e));
+        }
+    }
+    for (f, dst) in q.dest.iter().enumerate() {
+        let Some(c) = *dst else { continue };
+        if c == root.friends[f].cell {
+            continue;
+        }
+        let ok = root.dest_index(f, c).is_some_and(|di| !has(stays, c) && root.reach[f][di].blockers.iter().any(|&b| b & !all_dead == 0));
+        if !ok {
+            return Some(Reason::MoverUnreachable(f));
+        }
+    }
+    let occ = occ_on().then(|| occ_view(root, q));
+    if let Some(r) = occ.as_ref().and_then(|o| occupancy_reject(root, q, &targets, o)) {
+        return Some(r);
+    }
+    if let Some(r) = deficiency(root, q, &targets, all_dead, occ.as_ref()) {
+        return Some(r);
+    }
+    if let Some(r) = implied_reject(root, q, &targets, all_dead, occ.as_ref()) {
+        return Some(r);
+    }
+    if blk_on() && blocker_assignment(root, q, &targets, all_dead, occ.as_ref(), false) == Some(false) {
+        return Some(Reason::NoBlockerAssignment(targets.iter().map(|t| t.0).collect()));
+    }
+    None
+}
+
 /// Accept, reject or leave undecided the node `q` (see the module docs).
 pub fn decide(root: &Root, q: &Query) -> Verdict {
     let stays = stay_bb(root, q);
@@ -1460,12 +1936,17 @@ pub fn decide(root: &Root, q: &Query) -> Verdict {
             if layer[n] == u8::MAX {
                 return Verdict::Reject(Reason::Unremovable(n));
             }
-            if let Some(r) = deficiency(root, q, &[(n, Mode::Kill)], all_dead) {
+            if let Some(r) = deficiency(root, q, &[(n, Mode::Kill)], all_dead, None) {
                 return Verdict::Reject(r);
             }
             return match construct(root, q, &[(n, Mode::Kill)], &layer, all_dead, true) {
                 Ok(p) => Verdict::Accept(Box::new(p)),
-                Err(w) => Verdict::Undecided(Reason::NoPlan(w)),
+                Err(w) => {
+                    if win_disproved(root, q, n, all_dead) {
+                        return Verdict::Reject(Reason::NoBlockerAssignment(vec![n]));
+                    }
+                    Verdict::Undecided(Reason::NoPlan(w))
+                }
             };
         }
     }
@@ -1498,12 +1979,20 @@ pub fn decide(root: &Root, q: &Query) -> Verdict {
                     return Verdict::Accept(Box::new(p));
                 }
             }
-            if !necro_open {
-                if let Some(r) = deficiency(root, q, &targets, all_dead) {
+            // (2026-11-15) an open necromancer win that is disproved leaves the ordinary rejections
+            if !necro_open || necro.is_some_and(|n| win_disproved(root, q, n, all_dead)) {
+                let occ = occ_on().then(|| occ_view(root, q));
+                if let Some(r) = occ.as_ref().and_then(|o| occupancy_reject(root, q, &targets, o)) {
                     return Verdict::Reject(r);
                 }
-                if let Some(r) = implied_reject(root, q, &targets, all_dead) {
+                if let Some(r) = deficiency(root, q, &targets, all_dead, occ.as_ref()) {
                     return Verdict::Reject(r);
+                }
+                if let Some(r) = implied_reject(root, q, &targets, all_dead, occ.as_ref()) {
+                    return Verdict::Reject(r);
+                }
+                if blk_on() && blocker_assignment(root, q, &targets, all_dead, occ.as_ref(), false) == Some(false) {
+                    return Verdict::Reject(Reason::NoBlockerAssignment(targets.iter().map(|t| t.0).collect()));
                 }
             }
             Verdict::Undecided(Reason::NoPlan(w))
@@ -2114,6 +2603,7 @@ mod tests {
         let mut unsound = 0u64;
         let mut reasons: std::collections::BTreeMap<String, u64> = Default::default();
         let (mut t_new, mut t_sat, mut n_q) = (0.0f64, 0.0f64, 0u64);
+        let (mut t_dis, mut dis) = (0.0f64, [0u64; 3]);
         let nosat = std::env::var("LEGAL_NOSAT").is_ok();
         let mut shown = 0;
         let mut shown_u = 0;
@@ -2164,6 +2654,9 @@ mod tests {
                         let t0 = std::time::Instant::now();
                         let v = decide(&root, &k);
                         t_new += t0.elapsed().as_secs_f64();
+                        let t2 = std::time::Instant::now();
+                        let dv = disprove(&root, &k);
+                        t_dis += t2.elapsed().as_secs_f64();
                         let t1 = std::time::Instant::now();
                         // LEGAL_NOSAT=1: timing only -- no SAT truth (walks follow accepted kids)
                         let sr = if nosat {
@@ -2176,6 +2669,14 @@ mod tests {
                             sat.as_mut().unwrap().complete(&fixes(&root, &k))
                         };
                         let truth = matches!(sr, SatResult::Witness(..));
+                        // disprove-only: [false possible, wrong reject, rejects]
+                        dis[0] += u64::from(dv.is_none() && !truth && !nosat);
+                        dis[1] += u64::from(dv.is_some() && truth);
+                        dis[2] += u64::from(dv.is_some());
+                        if dv.is_some() && truth && shown < 5 {
+                            shown += 1;
+                            eprintln!("UNSOUND disprove {dv:?} at\n{}\nq {:?}", root.base.render(), k);
+                        }
                         let empty_order = Vec::new();
                         let order = match &sr {
                             SatResult::Witness(_, o) => Some(o),
@@ -2183,7 +2684,7 @@ mod tests {
                             _ => None,
                         };
                         if let (Verdict::Undecided(Reason::NoPlan(w)), Some(order)) = (&v, order) {
-                            if std::env::var("LEGAL_SHOW").is_ok_and(|x| w.contains(x.as_str())) && shown_u < 6 {
+                            if std::env::var("LEGAL_SHOW").is_ok_and(|x| w.contains(x.as_str())) && shown_u < env("LEGAL_SHOW_N", 6) {
                                 shown_u += 1;
                                 let (lay, _) = layers(&root, &k);
                                 let fates: Vec<String> = (0..root.enemies.len())
@@ -2198,11 +2699,30 @@ mod tests {
                                 let slots_txt: Vec<String> = targets_of(&root, &k)
                                     .iter()
                                     .map(|&(e, m)| {
-                                        relaxed_slots(&root, &k, e, m, ad, stays, &mut sl);
+                                        relaxed_slots(&root, &k, e, m, ad, stays, None, &mut sl);
                                         format!("{}: {:?}", root.enemies[e].cell, sl.iter().map(|s| format!("{}{:?}@{}={}", root.friends[s.0].cell, root.friends[s.0].unit, s.1, s.2)).collect::<Vec<_>>())
                                     })
                                     .collect();
-                                eprintln!("UNDECIDED {w}\n{}fates {fates:?}\ndests {dests:?}\nslots {slots_txt:#?}\nsat order {order:?}\n", root.base.render());
+                                // LEGAL_MUS=1: for an infeasible node, a minimal infeasible subset of its commitments (deletion
+                                // over the SAT fixes) -- what actually conflicts
+                                let mut mus_txt = String::new();
+                                if order.is_empty() && std::env::var("LEGAL_MUS").is_ok() {
+                                    if let Some(sat) = sat.as_mut() {
+                                        let mut core = fixes(&root, &k);
+                                        let mut i = 0;
+                                        while i < core.len() {
+                                            let mut t = core.clone();
+                                            t.remove(i);
+                                            if matches!(sat.complete(&t), SatResult::Witness(..)) {
+                                                i += 1;
+                                            } else {
+                                                core = t;
+                                            }
+                                        }
+                                        mus_txt = format!("core {core:?}\n");
+                                    }
+                                }
+                                eprintln!("UNDECIDED {w}\n{}fates {fates:?}\ndests {dests:?}\nslots {slots_txt:#?}\nsat order {order:?}\n{mus_txt}", root.base.render());
                             }
                         }
                         t_sat += t1.elapsed().as_secs_f64();
@@ -2249,7 +2769,15 @@ mod tests {
         for (r, n) in &reasons {
             eprintln!("  {n:8} {r}");
         }
+        eprintln!(
+            "disprove only: {:.1} us/node; rejects {}; possible but infeasible {}; wrong rejects {}",
+            1e6 * t_dis / n_q as f64,
+            dis[2],
+            dis[0],
+            dis[1]
+        );
         eprintln!("unsound verdicts: {unsound}");
+        assert_eq!(dis[1], 0);
         assert_eq!(unsound, 0);
     }
 }
