@@ -116,6 +116,17 @@ pub struct StepState {
     /// A realizable completion of the decisions so far (see `opts`). Every
     /// option offered has one, so the step tree has no dead ends.
     witness: TurnSpec,
+    /// (2026-11-15) The witness's end-of-plan position (`STEPS_INC`'s context), carried by the
+    /// node: derived from the parent's by the same append ([`crate::legal::move_try`] / `fate_try`) that certified
+    /// the option, instead of the witness-keyed cache. Not part of the digest (a cache).
+    ictx: Option<std::sync::Arc<MinionsState>>,
+}
+
+/// Lattice nodes carry their incremental context (see `StepState::ictx`); `STEPS_NODECTX=0`: the witness-keyed
+/// cache only (as before 2026-11-15; same options and nodes, ~6% more tier-2 instructions).
+pub fn nodectx_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("STEPS_NODECTX").map_or(true, |v| v != "0"))
 }
 
 /// Features of a node, for the value nets. Sparse indices are `plane * 49 + cell`.
@@ -251,6 +262,7 @@ impl StepState {
             salt,
             opts: None,
             witness: TurnSpec::empty(),
+            ictx: None,
         };
         if Minions::outcome(&s.base).is_terminal() {
             s.stage = Stage::Terminal;
@@ -618,12 +630,71 @@ impl StepState {
 
     /// The child deciding the current variable as `v`, certified by `w`.
     pub(crate) fn lattice_child(&self, v: u8, w: TurnSpec) -> StepState {
-        self.child_with(v, w)
+        let ictx = if nodectx_on() { self.child_ictx(v, &w) } else { None };
+        let mut c = self.child_with(v, w);
+        c.ictx = ictx;
+        c
+    }
+
+    /// The incremental context of the child deciding the current variable as `v` with witness `w`: this node's
+    /// context when `w` is its own witness, else the append that certified the option, rerun (kept only when it
+    /// gives `w` again; otherwise the child falls back to the cache).
+    fn child_ictx(&self, v: u8, w: &TurnSpec) -> Option<std::sync::Arc<MinionsState>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !crate::legal::inc_on() || is_pending(w) || is_pending(&self.witness) {
+            return None;
+        }
+        // a node without one (a turn's root, an option certified another way) asks the cache once for its own
+        let end: std::sync::Arc<MinionsState> = match &self.ictx {
+            Some(e) => e.clone(),
+            None => std::sync::Arc::new(crate::legal::ctx_of(&self.base, &self.witness)?),
+        };
+        if *w == self.witness {
+            NODECTX_STATS[0].fetch_add(1, Relaxed);
+            return Some(end);
+        }
+        let end = &*end;
+        let r = match self.stage {
+            Stage::Fates => crate::legal::fate_try(&self.witness, end, self.enemies[self.idx], v),
+            Stage::Moves => {
+                let decided = self.friends[..self.idx].iter().fold(0, |b, &x| b | bit(x));
+                crate::legal::move_try(&self.base, &self.witness, end, self.friends[self.idx], v, decided)
+            }
+            _ => None,
+        };
+        match r {
+            Some((w2, e2)) if w2 == *w => {
+                NODECTX_STATS[1].fetch_add(1, Relaxed);
+                Some(std::sync::Arc::new(e2))
+            }
+            _ => {
+                NODECTX_STATS[2].fetch_add(1, Relaxed);
+                None
+            }
+        }
+    }
+
+    /// The incremental context for options computed from `wit`: the node's own when `wit` is its witness, else the
+    /// cache ([`crate::legal::ctx_of`]).
+    fn ictx_for(&self, wit: &TurnSpec) -> Option<std::borrow::Cow<'_, MinionsState>> {
+        if !crate::legal::inc_on() || is_pending(wit) {
+            return None;
+        }
+        if nodectx_on() && std::ptr::eq(wit, &self.witness) {
+            if let Some(e) = &self.ictx {
+                NODECTX_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Some(std::borrow::Cow::Borrowed(&**e));
+            }
+        }
+        crate::legal::ctx_of(&self.base, wit).map(std::borrow::Cow::Owned)
     }
 
     /// Take `w` (a known completion of the decisions so far) as this node's
     /// witness, in place of a deferred search.
     pub(crate) fn set_witness(&mut self, w: TurnSpec) {
+        if w != self.witness {
+            self.ictx = None;
+        }
         self.witness = w;
     }
 
@@ -687,6 +758,7 @@ impl StepState {
             salt: self.salt,
             opts: None,
             witness: self.witness,
+            ictx: self.ictx.clone(),
         }
     }
 
@@ -874,6 +946,7 @@ impl StepState {
             salt: self.salt,
             opts: None,
             witness,
+            ictx: None,
         };
         c.apply_step(v);
         c.settle();
@@ -993,7 +1066,7 @@ impl StepState {
         let own = wit.targets[e as usize];
         let (mut out, mut ws) = (vec![own], vec![*wit]);
         // (2026-11-12) the witness's cached end position: options answered by appending actions (`STEPS_INC=1`)
-        let ictx = if crate::legal::inc_on() && !is_pending(wit) { crate::legal::ctx_of(&self.base, wit) } else { None };
+        let ictx = self.ictx_for(wit);
         if crate::legal::inc_on() && ictx.is_none() {
             crate::legal::INC_STATS[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1018,7 +1091,9 @@ impl StepState {
             }
             if let Some(end) = &ictx {
                 if let Some((w2, e2)) = crate::legal::fate_try(wit, end, e, v) {
-                    crate::legal::ctx_record(&self.base, &w2, e2);
+                    if !nodectx_on() {
+                        crate::legal::ctx_record(&self.base, &w2, e2);
+                    }
                     out.push(v);
                     ws.push(w2);
                     cand_log::add(v, cand_log::FAST, tc);
@@ -1185,7 +1260,7 @@ impl StepState {
             NO_MOVE => 0,
             k => k,
         };
-        let ictx = if crate::legal::inc_on() && !is_pending(wit) { crate::legal::ctx_of(&self.base, wit) } else { None };
+        let ictx = self.ictx_for(wit);
         if crate::legal::inc_on() && ictx.is_none() {
             crate::legal::INC_STATS[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1244,7 +1319,9 @@ impl StepState {
             }
             if let Some(end) = &ictx {
                 if let Some((w2, e2)) = crate::legal::move_try(&self.base, wit, end, c, k, self.friends[..self.idx].iter().fold(0, |b, &x| b | bit(x))) {
-                    crate::legal::ctx_record(&self.base, &w2, e2);
+                    if !nodectx_on() {
+                        crate::legal::ctx_record(&self.base, &w2, e2);
+                    }
                     out.push(k);
                     ws.push(w2);
                     cand_log::add(k, cand_log::FAST, tc);
@@ -2499,6 +2576,10 @@ fn sat_handoff_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("STEPS_SAT_HANDOFF").map_or(true, |v| v != "0"))
 }
+
+/// `STEPS_NODECTX` children: context shared (own witness), re-derived, not re-derived (cache fallback); option
+/// calls served by the node's context.
+pub static NODECTX_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 pub static LAZY_STATS: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
