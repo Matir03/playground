@@ -135,6 +135,13 @@ pub struct GenConfig {
     /// 2026-11-14): with a fixed root widening (root `pw_alpha` 0, `pw_c` K; `pw_*_deep` below) the root finds K
     /// turns, then spends the whole budget choosing among them.
     pub free_root_widen: bool,
+    /// Deep policy games in the same process (user 2026-11-15: their GPU calls batch with the value games'):
+    /// `deep_workers` extra workers x `deep_games` games each search `deep_n1` visits per turn with tier-1 backup
+    /// `deep_backup_p` and keep the played turn's subtree (keep_tree), writing under `out/deep/` (policy: deep/t1e).
+    pub deep_workers: usize,
+    pub deep_games: usize,
+    pub deep_n1: u32,
+    pub deep_backup_p: f64,
     /// If positive, opening commitments are drawn with weight
     /// exp(-|v - 0.5| / this), v the net's value right after the commitment
     /// (the kid's), so the position stays even, instead of by rank.
@@ -4308,7 +4315,49 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
     let rooted_q = &rooted_q;
     let stop = Arc::new(AtomicBool::new(false));
     let t0 = Instant::now();
+    // Deep policy games beside the value games (GenConfig::deep_workers): their own config, counters and out/deep/.
+    let dcfg: Option<GenConfig> = (cfg.deep_workers > 0).then(|| {
+        let mut d = cfg.clone();
+        d.out = cfg.out.join("deep");
+        d.workers = cfg.deep_workers;
+        d.games = cfg.deep_games.max(1);
+        d.n1 = cfg.deep_n1;
+        d.t1.backup_p = cfg.deep_backup_p;
+        d.keep_tree = true;
+        d.t2_backfill = 0;
+        d.deep_workers = 0;
+        d
+    });
+    let dc = Arc::new(GenCounters::default());
+    let (dt1_dir, dt2_dir) = (cfg.out.join("deep/t1"), cfg.out.join("deep/t2"));
+    if dcfg.is_some() {
+        // the same record directories as the value games'
+        for e in std::fs::read_dir(&cfg.out)? {
+            let e = e?;
+            if e.file_type()?.is_dir() && e.file_name() != "deep" {
+                std::fs::create_dir_all(cfg.out.join("deep").join(e.file_name()))?;
+            }
+        }
+    }
+    let dcfg = dcfg.as_ref();
     let res: Vec<Result<()>> = std::thread::scope(|sc| {
+        let mut deep_hs = Vec::new();
+        if let Some(d) = dcfg {
+            for w in 0..d.workers {
+                let (dc, stop, eval) = (dc.clone(), stop.clone(), eval.clone());
+                let (t1_dir, t2_dir) = (dt1_dir.clone(), dt2_dir.clone());
+                deep_hs.push(sc.spawn(move || {
+                    let mut wk = make_worker(d, bid, 2000 + w, &t1_dir, &t2_dir, &dc);
+                    wk.pool = Some(pool);
+                    wk.rooted_q = Some(rooted_q);
+                    let r = wk.run(eval.as_ref(), &stop);
+                    if r.is_err() {
+                        stop.store(true, Relaxed);
+                    }
+                    r
+                }));
+            }
+        }
         let hs: Vec<_> = (0..cfg.workers)
             .map(|w| {
                 let (c, stop, eval) = (c.clone(), stop.clone(), eval.clone());
@@ -4336,7 +4385,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
             {
                 stop.store(true, Relaxed);
             }
-            let done = hs.iter().all(|h| h.is_finished());
+            let done = hs.iter().all(|h| h.is_finished()) && deep_hs.iter().all(|h| h.is_finished());
             if last.0.elapsed().as_secs_f64() >= 10.0 || stop.load(Relaxed) && done {
                 let dt = last.0.elapsed().as_secs_f64();
                 let ex = c.expansions.load(Relaxed);
@@ -4496,6 +4545,18 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                         crate::lattice_ort::cg_report()
                     );
                 }
+                if dcfg.is_some() {
+                    let kt = dc.kept_turns.load(Relaxed);
+                    eprintln!(
+                        "  deep policy games: games {} turns {} ({:.2}/s), kept trees {} ({:.0} visits each), energy groups {}",
+                        dc.games.load(Relaxed),
+                        dc.turns.load(Relaxed),
+                        dc.turns.load(Relaxed) as f64 / el.max(1.0),
+                        kt,
+                        dc.kept_visits.load(Relaxed) as f64 / kt.max(1) as f64,
+                        dc.energy_groups.load(Relaxed)
+                    );
+                }
                 last = (Instant::now(), ex, va, t2r);
             }
             if done {
@@ -4503,6 +4564,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
             }
         }
         hs.into_iter()
+            .chain(deep_hs)
             .map(|h| h.join().expect("worker panicked"))
             .collect()
     });

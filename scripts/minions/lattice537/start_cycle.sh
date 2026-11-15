@@ -30,7 +30,8 @@ export GEN_SECS=0 LR=3e-4 EPOCHS=0.5 SP_CHAMP=0 MIN_WINDOW=2 T2M_ONLY=0 RESET_MI
 # 4-scalar sinh-arcsinh on the logit scale (learner defaults --cdf-kind/--cdf2-kind sh4: ~99% of the 64-output head's
 # gain, cdfparam/fit.py), early-stopped on held-out records within each training (--cdf-eval-every 20), for the
 # tier-1 target (cdf_sh4.pt) and per tier-2 child (--cdf2, cdf2_sh4.pt). Both start fresh (new files).
-export LEARN_FLAGS="--lview --t1-node --energy-weight 0.2 --energy-min-group-visits 800 --cdf --cdf2 --value-loss mse"
+# --freeze-bn (2026-11-15, user): frozen BN beat the --bn-recal 200 re-estimate 0.586 over 128 games (arch.sh J1, 10-28).
+export LEARN_FLAGS="--lview --t1-node --energy-weight 0.2 --energy-min-group-visits 800 --cdf --cdf2 --value-loss mse --freeze-bn"
 # 2026-10-14 23:45 (user): tier-2 phase descents per node 128 -> 512 (budget 16000 expansions).
 # 2026-10-15 00:30 (user): --rooted-secs 900 -> 2400: at n 512 the phase searches ~6.7 nodes/s, and gen 969
 # dropped 7204 of 13777 nodes at 900 s. 2400 s covers ~16k nodes (long generations are fine).
@@ -97,7 +98,9 @@ fi
 # t1b156: with LATTICE_SINK_TRUNKS=0 already on, batching adds only +1.9% (the two overlap).
 # LATTICE_EVICT=1 (2026-11-09): drop the state of dead and never-visited lattice nodes, rebuilt exactly on demand (ev163/ev165:
 # bit-identical games); mem164 ABBA at 3200 x 8: -1.06 GB RSS (-6.3%), rebuild cost <0.1%. Needs a binary with commit 03c5f05 (evictable lattice node states).
-export BIN=$D/bin/minions-engine.cycle LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 LATTICE_SINK_TRUNKS=0 LATTICE_EVICT=1 LATTICE_T1_ALL=1 LATTICE_T1_MIN=100000 LATTICE_T1_WAIT_US=150000 LATTICE_T1_EPOCH_US=50000 LATTICE_T1_HOLD_IDLE=1
+# STEPS_INC=1 (2026-11-15, user): incremental tier-2 option queries (+34-42% tier 2 on 10x10, ~+5% here); needs a
+# cycle binary from 5984c78 or later.
+export BIN=$D/bin/minions-engine.cycle STEPS_INC=1 LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 LATTICE_SINK_TRUNKS=0 LATTICE_EVICT=1 LATTICE_T1_ALL=1 LATTICE_T1_MIN=100000 LATTICE_T1_WAIT_US=150000 LATTICE_T1_EPOCH_US=50000 LATTICE_T1_HOLD_IDLE=1
 export GEN_FLAGS="--workers 16 --games 24 --inflight 16 --ramp-secs 60 --random-handicap --lattice-sessions 3 --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --t2-backfill 48"
 export PW_SPEC="pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=inf${SEARCH_T1X}:"
 echo "=== cycle start: widening c $PW_C alpha $PW_ALPHA ($(date '+%m-%d %T'))" >> $D/cycle.log
