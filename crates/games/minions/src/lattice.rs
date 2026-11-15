@@ -157,6 +157,16 @@ pub type KMask = u64;
 #[cfg(feature = "board10")]
 pub type KMask = u128;
 const PER_WORD: usize = 10;
+/// Per variable: its key word and bit shift.
+const FIELD_AT: [(u8, u8); MAX_VARS] = {
+    let mut t = [(0u8, 0u8); MAX_VARS];
+    let mut v = 0;
+    while v < MAX_VARS {
+        t[v] = ((v / PER_WORD) as u8, (6 * (v % PER_WORD)) as u8);
+        v += 1;
+    }
+    t
+};
 const WORDS: usize = MAX_VARS.div_ceil(PER_WORD);
 pub const NONE: u32 = u32::MAX;
 
@@ -259,8 +269,11 @@ const fn build_field() -> [u64; 1024] {
 }
 
 impl Key {
+    #[inline]
     pub fn get(&self, v: usize) -> u8 {
-        ((self.packed[v / PER_WORD] >> (6 * (v % PER_WORD))) & 63) as u8
+        // (2026-11-15) word and shift from a table (the division by PER_WORD was on the stats' hottest path)
+        let (w, sh) = FIELD_AT[v];
+        ((self.packed[w as usize] >> sh) & 63) as u8
     }
 
     pub fn with(mut self, v: usize, c: u8) -> Key {
@@ -805,6 +818,8 @@ pub struct Cursor {
     fev: [u32; 8],
     /// The node holding this descent's virtual loss (`NONE`: none yet).
     vl: u32,
+    /// The sequence number of that virtual loss's [`Tag::VlUp`] entry (`u64::MAX`: none logged).
+    vl_seq: u64,
     /// Quick mode: whether the node the descent is at has no completed
     /// descents below it (a base: expanded, then committed greedily from its
     /// priors); None: not known yet.
@@ -836,6 +851,7 @@ impl Cursor {
             follow_calls: 0,
             fev: [0; 8],
             vl: NONE,
+            vl_seq: u64::MAX,
             fresh: None,
             shadow: Vec::new(),
             born: SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -889,6 +905,12 @@ pub struct Stats {
 
 /// `LATTICE_VL_SCALE` (2026-11-05, night114: 256 in flight cost 1.8x the tier-2 expansions of 16): the weight of a
 /// descent in flight in the quick-mode statistics (1 = a zero-value return, the default; 0 = invisible).
+/// `LATTICE_VL_CANCEL=0`: log every virtual-loss move in full (no [`Tag::Nop`] cancelling).
+fn vl_cancel_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("LATTICE_VL_CANCEL").map_or(true, |v| v != "0"))
+}
+
 pub fn vl_scale() -> f64 {
     static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
@@ -1134,6 +1156,10 @@ enum Tag {
     Kill,
     /// The node died: kid `kid`'s visit out (one per kid alive then).
     Unkid,
+    /// (2026-11-15) A [`Tag::VlUp`] whose [`Tag::VlDown`] came later in the same log: the pair cancels for every
+    /// cache that had not read the VlUp, so it reads neither (the VlDown's `x` is the VlUp's position; caches that
+    /// read the VlUp before it was cancelled apply the VlDown).
+    Nop,
 }
 
 struct StatsCache {
@@ -3221,7 +3247,14 @@ impl Lattice {
             }
         };
         let seq0 = self.dseq0 + c.pos as u64;
+        let start = c.pos;
         for (j, d) in self.dlog[c.pos..].iter().enumerate() {
+            match d.tag {
+                Tag::Nop => continue,
+                // its VlUp was cancelled before this cache read it
+                Tag::VlDown if d.x != u32::MAX && d.x as usize >= start => continue,
+                _ => {}
+            }
             let xn = &self.nodes[d.node as usize];
             let xk = &xn.key;
             let missing = pk.mask & !xk.mask;
@@ -3330,10 +3363,8 @@ impl Lattice {
                     if missing == 0 {
                         // (2026-11-15) `kid`'s missing == 0 case inlined, cheap filters first (same additions in
                         // the same order)
+                        // (no `allowed` test: a variable with no live kid at P has no slot either)
                         for (i, k) in xn.kids.iter().enumerate() {
-                            if allowed & (1 << k.var) == 0 {
-                                continue;
-                            }
                             let sl = slot[k.var as usize * 64 + k.choice as usize];
                             if sl != u16::MAX && alive(i, k) {
                                 st.kids[sl as usize].0 += 1.0;
@@ -4524,11 +4555,22 @@ impl Lattice {
     /// Move `cur`'s virtual loss to node `to` (`NONE`: drop it).
     fn move_vl(&mut self, cur: &mut Cursor, to: u32) {
         if cur.vl != NONE {
-            self.log(cur.vl, Tag::VlDown, 0, 0);
+            let logged = self.incremental && self.nodes[cur.vl as usize].kind != Kind::Dead;
+            self.log(cur.vl, Tag::VlDown, 0, u32::MAX);
+            // cancel the pair when the VlUp is still in this log (the log may have been cleared since, or just now)
+            if logged && vl_cancel_on() && cur.vl_seq != u64::MAX && cur.vl_seq >= self.dseq0 {
+                let p = (cur.vl_seq - self.dseq0) as usize;
+                let last = self.dlog.len() - 1;
+                if p < last && self.dlog[p].tag == Tag::VlUp && self.dlog[p].node == cur.vl {
+                    self.dlog[p].tag = Tag::Nop;
+                    self.dlog[last].x = p as u32;
+                }
+            }
             let node = &mut self.nodes[cur.vl as usize];
             node.n -= 1;
             node.vl -= 1;
         }
+        cur.vl_seq = u64::MAX;
         if to != NONE {
             let node = &mut self.nodes[to as usize];
             if !node.ever {
@@ -4538,7 +4580,11 @@ impl Lattice {
             }
             node.n += 1;
             node.vl += 1;
-            self.log(to, Tag::VlUp, 0, 0);
+            let logged = self.incremental && node.kind != Kind::Dead;
+            let seq = self.log(to, Tag::VlUp, 0, 0);
+            if logged {
+                cur.vl_seq = seq;
+            }
         }
         cur.vl = to;
     }
