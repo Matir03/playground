@@ -3168,11 +3168,34 @@ impl Lattice {
                         st.w += kw;
                         credit(&mut st.kids, xk, kn, kw);
                     }
-                    for (i, k) in xn.kids.iter().enumerate() {
-                        let alive =
-                            !k.dead || self.kdeath.get(&(d.node, i as u16)).is_some_and(|&t| t > s);
-                        if alive {
-                            kid(st, k, 1.0);
+                    let alive = |i: usize, k: &Kid| {
+                        !k.dead || self.kdeath.get(&(d.node, i as u16)).is_some_and(|&t| t > s)
+                    };
+                    if missing == 0 {
+                        // (2026-11-15) `kid`'s missing == 0 case inlined, cheap filters first (same additions in
+                        // the same order)
+                        for (i, k) in xn.kids.iter().enumerate() {
+                            if allowed & (1 << k.var) == 0 {
+                                continue;
+                            }
+                            let sl = slot[k.var as usize * 64 + k.choice as usize];
+                            if sl != u16::MAX && alive(i, k) {
+                                st.kids[sl as usize].0 += 1.0;
+                                st.kids[sl as usize].1 += f64::from(k.v);
+                            }
+                        }
+                    } else {
+                        // Only kids at P's choice for the one missing variable count: node kids are sorted by
+                        // (var, choice) (prep_finish), so find their range instead of scanning every kid.
+                        let mv = missing.trailing_zeros() as u8;
+                        let key = (mv, pk.get(mv as usize));
+                        let lo = xn.kids.partition_point(|k| (k.var, k.choice) < key);
+                        let hi = lo + xn.kids[lo..].partition_point(|k| (k.var, k.choice) == key);
+                        for i in lo..hi {
+                            let k = &xn.kids[i];
+                            if alive(i, k) {
+                                kid(st, k, 1.0);
+                            }
                         }
                     }
                 }
