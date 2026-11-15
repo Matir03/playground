@@ -3197,19 +3197,47 @@ impl Lattice {
             }
             // Own atoms: (n, w, ret n, ret w, virtual losses).
             let own = |st: &mut Stats, n: f64, w: f64, rn: f64, rw: f64, vl: f64| {
+                let ret = rn != 0.0 || rw != 0.0;
+                let q = quick && (ret || vl != 0.0);
+                if !ret && !q {
+                    st.n += n;
+                    st.w += w;
+                    credit(&mut st.kids, xk, n, w);
+                    return;
+                }
+                // (2026-11-15) two or three passes over the same kids: their slots once (same additions, same order)
+                let mut sl = [0u16; MAX_VARS];
+                let mut ns = 0;
+                let mut e = xk.mask & !pk.mask & allowed;
+                while e != 0 {
+                    let v = e.trailing_zeros() as usize;
+                    e &= e - 1;
+                    let s = slot[v * 64 + xk.get(v) as usize];
+                    if s != u16::MAX {
+                        sl[ns] = s;
+                        ns += 1;
+                    }
+                }
+                let sl = &sl[..ns];
+                let add = |kids: &mut Vec<(f64, f64)>, cn: f64, cw: f64| {
+                    for &s in sl {
+                        kids[s as usize].0 += cn;
+                        kids[s as usize].1 += cw;
+                    }
+                };
                 st.n += n;
                 st.w += w;
-                credit(&mut st.kids, xk, n, w);
-                if rn != 0.0 || rw != 0.0 {
+                add(&mut st.kids, n, w);
+                if ret {
                     st.sn += rn;
                     st.sw += rw;
-                    credit(&mut st.skids, xk, rn, rw);
+                    add(&mut st.skids, rn, rw);
                 }
-                if quick && (rn != 0.0 || rw != 0.0 || vl != 0.0) {
+                if q {
                     let vl = vl * vls;
                     st.qn += rn + vl;
                     st.qw += rw;
-                    credit(&mut st.qkids, xk, rn + vl, rw);
+                    add(&mut st.qkids, rn + vl, rw);
                 }
             };
             // One kid's expansion visit (`sign` 1 in, -1 out).
