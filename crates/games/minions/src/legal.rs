@@ -2445,18 +2445,23 @@ pub fn ctx_of(base: &MinionsState, wit: &TurnSpec) -> Option<MinionsState> {
         INC_STATS[0].fetch_add(1, Relaxed);
         return Some(e);
     }
-    let root = root_of(base);
-    let fated: Vec<u8> = root.enemies.iter().map(|e| e.cell).collect();
-    let moved: Vec<u8> = root.friends.iter().map(|f| f.cell).collect();
-    let q = query_from(&root, wit, &fated, &moved);
     // (2026-11-15) an idle declaration (every enemy stays, every friend keeps its hex: a new turn's starting witness)
     // has no actions, so its plan ends where the turn starts (checked equal to decide's on every such rebuild in
-    // legal_lattice_bench: 2404 of 2404)
-    if q.fate.iter().all(|f| *f == Fate::Stay) && q.dest.iter().enumerate().all(|(f, d)| *d == Some(root.friends[f].cell)) {
+    // legal_lattice_bench: 2404 of 2404); read off the declaration, without the turn start's Root
+    let idle = (0..NUM_CELLS as u8).all(|c| match base.piece_at(c) {
+        Some((sd, _)) if sd == base.side => matches!(wit.moves[c as usize], 0 | NO_MOVE),
+        Some(_) => wit.targets[c as usize] == TARGET_STAY,
+        None => true,
+    });
+    if idle {
         INC_STATS[1].fetch_add(1, Relaxed);
         ctx_put(key, base.clone());
         return Some(base.clone());
     }
+    let root = root_of(base);
+    let fated: Vec<u8> = root.enemies.iter().map(|e| e.cell).collect();
+    let moved: Vec<u8> = root.friends.iter().map(|f| f.cell).collect();
+    let q = query_from(&root, wit, &fated, &moved);
     match decide(&root, &q) {
         Verdict::Accept(p) if !p.won => {
             INC_STATS[1].fetch_add(1, Relaxed);
