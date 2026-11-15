@@ -2700,21 +2700,22 @@ pub fn move_try(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, 
     if d == NO_CELL {
         return None;
     }
-    let mut s = end.clone();
+    // (2026-11-15) the end position copied only once the try changes it (most tries fail on read-only checks)
+    let mut s: std::borrow::Cow<MinionsState> = std::borrow::Cow::Borrowed(end);
     let mut w = *wit;
     let p = plan_pos(wit, o);
     if p != o {
-        let mut s2 = s.clone();
+        let mut s2 = end.clone();
         let mut w2 = w;
         if vacate(&mut s2, &mut w2, base, wit, o, decided, 4) && undo_move(&mut s2, base, o, p) {
             w2.moves[o as usize] = 0;
-            s = s2;
+            s = std::borrow::Cow::Owned(s2);
             w = w2;
-        } else if k != 0 && relocate(&mut s, base, o, p, d) {
+        } else if k != 0 && relocate(s.to_mut(), base, o, p, d) {
             // the plan's move goes to `d` instead, at the same moment
             w.moves[o as usize] = k;
             INC_STATS[4].fetch_add(1, Relaxed);
-            return Some((w, s));
+            return Some((w, s.into_owned()));
         } else {
             MOVE_PASS[0].fetch_add(1, Relaxed);
             return None;
@@ -2722,7 +2723,7 @@ pub fn move_try(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, 
     }
     if k == 0 {
         INC_STATS[4].fetch_add(1, Relaxed);
-        return Some((w, s));
+        return Some((w, s.into_owned()));
     }
     if !s.can_move_piece(o) {
         MOVE_PASS[1].fetch_add(1, Relaxed);
@@ -2745,17 +2746,17 @@ pub fn move_try(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, 
                     return None;
                 }
                 if x != d {
-                    if !undo_move(&mut s, base, x, d) {
+                    if !undo_move(s.to_mut(), base, x, d) {
                         MOVE_PASS[2].fetch_add(1, Relaxed);
                         return None;
                     }
                     w.moves[x as usize] = 0;
                 } else if let Some(t) = cells(if s.can_move_piece(d) { s.move_target_bb(d) } else { 0 }).next() {
                     // it steps aside to an empty hex it can reach
-                    s = Minions::apply(&s, &MinionsMove::Move { from: d, to: t });
+                    s = std::borrow::Cow::Owned(Minions::apply(&s, &MinionsMove::Move { from: d, to: t }));
                     w.moves[d as usize] = offset_to(d, t);
                 } else if s.cycle_ok(&[o, d]) {
-                    s = Minions::apply(&s, &MinionsMove::cycle(&[o, d]));
+                    let s = Minions::apply(&s, &MinionsMove::cycle(&[o, d]));
                     w.moves[o as usize] = k;
                     w.moves[d as usize] = offset_to(d, o);
                     INC_STATS[4].fetch_add(1, Relaxed);
@@ -2779,7 +2780,7 @@ pub fn move_try(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, 
             }
         }
     }
-    s = Minions::apply(&s, &MinionsMove::Move { from: o, to: d });
+    let s = Minions::apply(&s, &MinionsMove::Move { from: o, to: d });
     w.moves[o as usize] = k;
     INC_STATS[4].fetch_add(1, Relaxed);
     Some((w, s))
