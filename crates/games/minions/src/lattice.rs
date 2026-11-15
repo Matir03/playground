@@ -3889,27 +3889,34 @@ impl Lattice {
     pub fn quick_plan(&self, n: u32) -> Vec<(u8, u8, f32)> {
         let node = &self.nodes[n as usize];
         // Per variable: (best prior, var, its choice, its logp, second-best prior).
-        let mut vars: Vec<(f32, u8, u8, f32, f32)> = Vec::new();
+        // (2026-11-15) plus the second best's logp: a kid below it changes neither (exp is monotone), so its exp is
+        // skipped
+        let mut vars: Vec<(f32, u8, u8, f32, f32, f32)> = Vec::new();
         for k in node.kids.iter().filter(|k| !k.dead) {
-            let p = k.logp.exp();
             match vars.last_mut() {
                 Some(v) if v.1 == k.var => {
+                    if k.logp < v.5 {
+                        continue;
+                    }
+                    let p = k.logp.exp();
                     if p > v.0 {
                         v.4 = v.0;
+                        v.5 = v.3;
                         v.0 = p;
                         v.2 = k.choice;
                         v.3 = k.logp;
                     } else if p > v.4 {
                         v.4 = p;
+                        v.5 = k.logp;
                     }
                 }
-                _ => vars.push((p, k.var, k.choice, k.logp, 0.0)),
+                _ => vars.push((k.logp.exp(), k.var, k.choice, k.logp, 0.0, f32::NEG_INFINITY)),
             }
         }
         vars.sort_by(|a, b| b.0.total_cmp(&a.0));
         let (mut a_sum, mut b_max) = (0f32, 0f32);
         let mut plan = Vec::new();
-        for (p, var, choice, logp, b) in vars {
+        for (p, var, choice, logp, b, _) in vars {
             a_sum += 1.0 - p;
             b_max = b_max.max(b);
             if !plan.is_empty() && b_max > 1.0 - a_sum {
@@ -6633,6 +6640,21 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// (2026-11-15) quick_plan skips the exp of a log prior below the second best's: valid only if f32::exp never
+    /// decreases. Checked over every non-positive f32 (log priors are <= 0): `cargo test --release expf_monotone --
+    /// --ignored`.
+    #[test]
+    #[ignore]
+    fn expf_monotone() {
+        // negative floats: bit patterns ascending from -0.0 are values descending to -inf
+        let mut prev = f32::from_bits(0x8000_0000).exp();
+        for b in 0x8000_0001u32..=0xFF80_0000 {
+            let e = f32::from_bits(b).exp();
+            assert!(e <= prev, "exp({}) = {e} > exp of the next larger float = {prev}", f32::from_bits(b));
+            prev = e;
+        }
+    }
+
     /// Witness diffs round-trip at every array position (10x10 indices pass 255).
     #[test]
     fn spec_diff_roundtrip() {
