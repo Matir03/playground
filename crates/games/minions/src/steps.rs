@@ -1271,6 +1271,16 @@ impl StepState {
                 cand_log::add(k, cand_log::PENDING, tc);
                 continue;
             }
+            if crate::legal::dis_on() {
+                if crate::legal::disprove_spec(&self.base, &spec, &self.enemies, &self.friends[..=self.idx]).is_some() {
+                    cand_log::add(k, cand_log::RELAXED, tc);
+                } else {
+                    out.push(k);
+                    ws.push(pending(spec));
+                    cand_log::add(k, cand_log::PENDING, tc);
+                }
+                continue;
+            }
             // The current witness, with this unit's move swapped in.
             let mut cand = *wit;
             cand.moves[c as usize] = k;

@@ -354,10 +354,12 @@ fn occupancy_reject(root: &Root, q: &Query, targets: &[(usize, Mode)], o: &OccVi
     (0..root.friends.len()).find(|&f| q.dest[f].is_some_and(|c| c != root.friends[f].cell) && !o.left[f]).map(Reason::OccupiedMover)
 }
 
-/// `LEGAL_OCC_BEFORE=0`: [`occupancy_reject`] without the "removed before the attacker moves" refinement.
+/// `LEGAL_OCC_BEFORE=1`: [`occupancy_reject`] with the "removed before the attacker moves" refinement (one more
+/// fixpoint per friend). Off by default since 2026-11-15: [`blocker_assignment`] (an attacker never removes its own
+/// blockers) covers it -- 0 infeasible-but-possible without it on 470k board10 census nodes, at 40% of the cost.
 fn occ_before_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("LEGAL_OCC_BEFORE").map_or(true, |v| v != "0"))
+    *V.get_or_init(|| std::env::var("LEGAL_OCC_BEFORE").is_ok_and(|v| v == "1"))
 }
 
 /// [`occupancy_reject`]'s least fixpoint: the hexes of the enemies that can be removed, and which friends can have
@@ -1417,6 +1419,25 @@ fn targets_of(root: &Root, q: &Query) -> Vec<(usize, Mode)> {
 /// `x` made to stay, some needed target is in no layer (layers over-approximate what any realization can remove),
 /// or when it lies on every opened path of a committed mover.
 fn implied_reject(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dead: Bb, occ: Option<&OccView>) -> Option<Reason> {
+    let (all, extra) = implied_targets(root, q, targets, all_dead);
+    if extra > 0 {
+        if let Some(r) = deficiency(root, q, &all, all_dead, occ) {
+            return Some(match r {
+                Reason::Deficient(v) => Reason::ImpliedDeficient(v),
+                Reason::Hall(v) => Reason::ImpliedHall(v),
+                r => r,
+            });
+        }
+    }
+    match relaxed_assignment(root, q, &all, all_dead, occ) {
+        Some(false) => Some(Reason::NoAssignment(all.iter().map(|t| t.0).collect())),
+        _ => None,
+    }
+}
+
+/// The targets with the enemies their removal or a committed mover's path forces removed (each with the open mode),
+/// and how many were added.
+fn implied_targets(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dead: Bb) -> (Vec<(usize, Mode)>, usize) {
     let ne = root.enemies.len();
     let open_mode = |x: usize| if root.enemies[x].unit.stats().persistent { Mode::Kill } else { Mode::Either };
     let mut forced: Vec<Option<Mode>> = vec![None; ne];
@@ -1479,19 +1500,7 @@ fn implied_reject(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dead: B
         }
     }
     let all: Vec<(usize, Mode)> = (0..ne).filter_map(|x| forced[x].map(|m| (x, m))).collect();
-    if extra > 0 {
-        if let Some(r) = deficiency(root, q, &all, all_dead, occ) {
-            return Some(match r {
-                Reason::Deficient(v) => Reason::ImpliedDeficient(v),
-                Reason::Hall(v) => Reason::ImpliedHall(v),
-                r => r,
-            });
-        }
-    }
-    match relaxed_assignment(root, q, &all, all_dead, occ) {
-        Some(false) => Some(Reason::NoAssignment(all.iter().map(|t| t.0).collect())),
-        _ => None,
-    }
+    (all, extra)
 }
 
 /// Nodes the exact relaxed-assignment search may visit (a constant, so it is polynomial; past it: undecided).
@@ -1635,11 +1644,23 @@ fn blk_on() -> bool {
 /// Relaxed: the order of events (beyond a blocker before its attacker's move), final hexes of non-attackers only by
 /// the matching of [`relaxed_assignment`].
 fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dead: Bb, occ: Option<&OccView>, win: bool) -> Option<bool> {
+    // (2026-11-15) flat arenas, no per-slot allocations: the search usually succeeds on its first path, so its setup
+    // was most of its cost
+    #[derive(Clone, Copy)]
     struct Slot {
-        f: usize,
+        f: u8,
         h: u8,
         d: u32,
-        alts: Vec<Bb>,
+        a0: u32,
+        an: u32,
+    }
+    /// a target: enemy, its need, its slots `slots[s0..s0 + sn]` (by damage, best first)
+    #[derive(Clone, Copy)]
+    struct Tg {
+        e: usize,
+        need: u32,
+        s0: u32,
+        sn: u32,
     }
     struct Cx<'a> {
         root: &'a Root,
@@ -1647,43 +1668,69 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
         all_dead: Bb,
         stays: Bb,
         occ: Option<&'a OccView>,
-        homes: Vec<Vec<u8>>,
+        homes: Vec<Bb>,
         win: bool,
     }
     struct St {
-        tl: Vec<(usize, u32, Vec<Slot>)>,
+        tl: Vec<Tg>,
+        slots: Vec<Slot>,
+        alts: Vec<Bb>,
+        scratch: Vec<(usize, u8, u32)>,
         inlist: Bb,
-        used_f: Vec<bool>,
+        used_f: u128,
         used_h: Bb,
         nodes: u32,
         out: bool,
         /// (friend, attack hex, target, chosen blocker set) of every chosen slot
         chosen: Vec<(usize, u8, usize, Bb)>,
     }
-    fn slots_of(cx: &Cx, e: usize, m: Mode) -> Vec<Slot> {
+    fn push_target(cx: &Cx, s: &mut St, e: usize, m: Mode) {
         let (root, en) = (cx.root, cx.root.enemies[e]);
-        let mut sl = Vec::new();
+        let mut sl = std::mem::take(&mut s.scratch);
         relaxed_slots(root, cx.q, e, m, cx.all_dead, cx.stays, cx.occ, &mut sl);
-        let mut out: Vec<Slot> = sl
-            .into_iter()
-            .filter_map(|(f, h, d)| {
-                let di = root.dest_index(f, h)?;
-                let open = match cx.occ {
-                    Some(o) if h != root.friends[f].cell => o.dead & o.before[f],
-                    Some(o) => o.dead,
-                    None => cx.all_dead,
-                };
-                let alts: Vec<Bb> = root.reach[f][di]
-                    .blockers
-                    .iter()
-                    .copied()
-                    .filter(|&b| b & !open == 0 && b & !cx.all_dead == 0 && b & cx.stays == 0 && !has(b, en.cell))
-                    .collect();
-                (!alts.is_empty()).then_some(Slot { f, h, d, alts })
-            })
-            .collect();
-        out.sort_by_key(|s| std::cmp::Reverse(s.d));
-        out
+        let s0 = s.slots.len();
+        for &(f, h, d) in &sl {
+            let Some(di) = root.dest_index(f, h) else { continue };
+            let open = match cx.occ {
+                Some(o) if h != root.friends[f].cell => o.dead & o.before[f],
+                Some(o) => o.dead,
+                None => cx.all_dead,
+            };
+            let a0 = s.alts.len();
+            let mut zero = false;
+            for &b in &root.reach[f][di].blockers {
+                if b & !open == 0 && b & !cx.all_dead == 0 && b & cx.stays == 0 && !has(b, en.cell) {
+                    if b == 0 {
+                        zero = true;
+                        break;
+                    }
+                    s.alts.push(b);
+                }
+            }
+            if zero {
+                // an open path dominates every blocker set
+                s.alts.truncate(a0);
+                s.alts.push(0);
+            } else if s.alts.len() - a0 > 1 {
+                // a superset of another alternative never helps (more targets, more order constraints)
+                let mut k = a0;
+                while k < s.alts.len() {
+                    let b = s.alts[k];
+                    if s.alts[a0..].iter().enumerate().any(|(x, &c)| a0 + x != k && c != b && c & !b == 0) {
+                        s.alts.remove(k);
+                    } else {
+                        k += 1;
+                    }
+                }
+            }
+            let an = s.alts.len() - a0;
+            if an > 0 {
+                s.slots.push(Slot { f: f as u8, h, d, a0: a0 as u32, an: an as u32 });
+            }
+        }
+        s.scratch = sl;
+        s.slots[s0..].sort_by_key(|x| std::cmp::Reverse(x.d));
+        s.tl.push(Tg { e, need: need_of(root, e, m), s0: s0 as u32, sn: (s.slots.len() - s0) as u32 });
     }
     fn mode_of(cx: &Cx, x: usize) -> Mode {
         match cx.q.fate[x] {
@@ -1709,11 +1756,13 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
         let (ne, nf) = (root.enemies.len(), root.friends.len());
         let mut dest: Vec<Option<u8>> = (0..nf).map(|f| q.dest[f].filter(|&c| c != root.friends[f].cell)).collect();
         let mut deps: Vec<Vec<u16>> = vec![Vec::new(); ne + nf];
+        let mut any = false;
         for &(f, h, e, b) in &s.chosen {
             if h != root.friends[f].cell {
                 dest[f] = Some(h);
                 deps[e].push((ne + f) as u16);
                 deps[ne + f].extend(cells(b).map(|c| u16::from(root.enemy_at[c as usize])));
+                any = true;
             }
         }
         for f in 0..nf {
@@ -1721,8 +1770,9 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
             if !s.chosen.iter().any(|x| x.0 == f) {
                 if let Some(di) = root.dest_index(f, c) {
                     let common = root.reach[f][di].blockers.iter().filter(|&&b| b & !cx.all_dead == 0).fold(!0 as Bb, |a, &b| a & b);
-                    if common != !0 {
+                    if common != !0 && common != 0 {
                         deps[ne + f].extend(cells(common).map(|x| u16::from(root.enemy_at[x as usize])));
+                        any = true;
                     }
                 }
             }
@@ -1730,6 +1780,10 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
             if g != u8::MAX && g as usize != f && dest[g as usize].is_some() {
                 deps[ne + f].push((ne + g as usize) as u16 | SOFT);
             }
+        }
+        // only soft edges (moves onto movers' hexes): every cycle is a rotation
+        if !any {
+            return true;
         }
         let d = Draft { fin: Vec::new(), attack: Vec::new(), removed: Vec::new(), taken: 0, deps };
         for v in 0..ne + nf {
@@ -1746,10 +1800,7 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
     fn homes_ok(cx: &Cx, s: &mut St) -> bool {
         let mut owner = [u16::MAX; NUM_CELLS];
         fn aug(cx: &Cx, s: &St, f: usize, seen: &mut Bb, owner: &mut [u16; NUM_CELLS]) -> bool {
-            for &c in &cx.homes[f] {
-                if has(s.used_h, c) || has(*seen, c) {
-                    continue;
-                }
+            for c in cells(cx.homes[f] & !s.used_h & !*seen) {
                 *seen |= bit(c);
                 let o = owner[c as usize];
                 if o == u16::MAX || aug(cx, s, o as usize, seen, owner) {
@@ -1760,7 +1811,7 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
             false
         }
         for f in 0..cx.homes.len() {
-            if s.used_f[f] {
+            if s.used_f >> f & 1 != 0 {
                 continue;
             }
             s.nodes += 1;
@@ -1777,26 +1828,27 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
             s.out = true;
             return false;
         }
-        let need = s.tl[t].1;
-        if acc >= need {
+        let tg = s.tl[t];
+        if acc >= tg.need {
             return alts(cx, s, t, cur, 0);
         }
-        let rest: u32 = s.tl[t].2[i..].iter().filter(|x| !s.used_f[x.f] && !has(s.used_h, x.h)).map(|x| x.d).sum();
-        if acc + rest < need {
+        let (lo, hi) = ((tg.s0 as usize) + i, (tg.s0 + tg.sn) as usize);
+        let rest: u32 = s.slots[lo..hi].iter().filter(|x| s.used_f >> x.f & 1 == 0 && !has(s.used_h, x.h)).map(|x| x.d).sum();
+        if acc + rest < tg.need {
             return false;
         }
-        for j in i..s.tl[t].2.len() {
-            let (f, h, d) = (s.tl[t].2[j].f, s.tl[t].2[j].h, s.tl[t].2[j].d);
-            if s.used_f[f] || has(s.used_h, h) {
+        for j in lo..hi {
+            let sl = s.slots[j];
+            if s.used_f >> sl.f & 1 != 0 || has(s.used_h, sl.h) {
                 continue;
             }
-            s.used_f[f] = true;
-            s.used_h |= bit(h);
+            s.used_f |= 1u128 << sl.f;
+            s.used_h |= bit(sl.h);
             cur.push(j);
-            let ok = group(cx, s, t, j + 1, acc + d, cur);
+            let ok = group(cx, s, t, j + 1 - tg.s0 as usize, acc + sl.d, cur);
             cur.pop();
-            s.used_f[f] = false;
-            s.used_h &= !bit(h);
+            s.used_f &= !(1u128 << sl.f);
+            s.used_h &= !bit(sl.h);
             if ok {
                 return true;
             }
@@ -1811,23 +1863,25 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
         if k == cur.len() {
             return target(cx, s, t + 1);
         }
-        let options: Vec<Bb> = s.tl[t].2[cur[k]].alts.clone();
-        for b in options {
+        let sl = s.slots[cur[k]];
+        let e = s.tl[t].e;
+        for ai in sl.a0..sl.a0 + sl.an {
+            let b = s.alts[ai as usize];
             let new = b & !s.inlist;
-            let len0 = s.tl.len();
-            let sl = &s.tl[t].2[cur[k]];
-            s.chosen.push((sl.f, sl.h, s.tl[t].0, b));
+            let (tl0, sl0, al0) = (s.tl.len(), s.slots.len(), s.alts.len());
+            s.chosen.push((sl.f as usize, sl.h, e, b));
             for c in cells(new) {
                 let x = cx.root.enemy_at[c as usize] as usize;
-                let m = mode_of(cx, x);
-                s.tl.push((x, need_of(cx.root, x, m), slots_of(cx, x, m)));
+                push_target(cx, s, x, mode_of(cx, x));
             }
             s.inlist |= new;
             if alts(cx, s, t, cur, k + 1) {
                 return true;
             }
             s.chosen.pop();
-            s.tl.truncate(len0);
+            s.tl.truncate(tl0);
+            s.slots.truncate(sl0);
+            s.alts.truncate(al0);
             s.inlist &= !new;
             if s.out {
                 return false;
@@ -1837,21 +1891,37 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
     }
     let stays = stay_bb(root, q);
     let nf = root.friends.len();
-    let homes: Vec<Vec<u8>> = (0..nf)
+    let committed: Bb = q.dest.iter().flatten().fold(0, |b, &c| b | bit(c));
+    let homes: Vec<Bb> = (0..nf)
         .map(|f| match q.dest[f] {
-            Some(c) => vec![c],
+            Some(c) => bit(c),
+            None if win => 0,
             None => root.reach[f]
                 .iter()
-                .filter(|d| !has(stays, d.cell) && !q.dest.iter().any(|x| *x == Some(d.cell)) && d.blockers.iter().any(|&b| b & !all_dead == 0))
-                .map(|d| d.cell)
-                .collect(),
+                .filter(|d| !has(stays | committed, d.cell) && d.blockers.iter().any(|&b| b & !all_dead == 0))
+                .fold(0, |b, d| b | bit(d.cell)),
         })
         .collect();
     let cx = Cx { root, q, all_dead, stays, occ, homes, win };
-    let mut tl: Vec<(usize, u32, Vec<Slot>)> = targets.iter().map(|&(e, m)| (e, need_of(root, e, m), slots_of(&cx, e, m))).collect();
-    tl.sort_by_key(|x| (x.2.len(), std::cmp::Reverse(x.1)));
-    let inlist = targets.iter().fold(0, |b, &(e, _)| b | bit(root.enemies[e].cell));
-    let mut st = St { tl, inlist, used_f: vec![false; nf], used_h: 0, nodes: 0, out: false, chosen: Vec::new() };
+    let mut st = St {
+        tl: Vec::with_capacity(targets.len() + 4),
+        slots: Vec::with_capacity(32),
+        alts: Vec::with_capacity(32),
+        scratch: Vec::with_capacity(32),
+        inlist: targets.iter().fold(0, |b, &(e, _)| b | bit(root.enemies[e].cell)),
+        used_f: 0,
+        used_h: 0,
+        nodes: 0,
+        out: false,
+        chosen: Vec::new(),
+    };
+    for &(e, m) in targets {
+        push_target(&cx, &mut st, e, m);
+    }
+    // most constrained first (the targets added for blockers are searched in the order they arrive)
+    let mut order: Vec<Tg> = st.tl.clone();
+    order.sort_by_key(|x| (x.sn, std::cmp::Reverse(x.need)));
+    st.tl = order;
     if target(&cx, &mut st, 0) {
         Some(true)
     } else if st.out {
@@ -1912,16 +1982,20 @@ pub fn disprove(root: &Root, q: &Query) -> Option<Reason> {
     if let Some(r) = occ.as_ref().and_then(|o| occupancy_reject(root, q, &targets, o)) {
         return Some(r);
     }
+    // (2026-11-15) within its budget the blocker-aware assignment on the implied targets is stronger than the flow
+    // bounds and the plain assignment on either target set, so those only run when it gives up
+    let (all, _) = implied_targets(root, q, &targets, all_dead);
+    if blk_on() {
+        match blocker_assignment(root, q, &all, all_dead, occ.as_ref(), false) {
+            Some(false) => return Some(Reason::NoBlockerAssignment(all.iter().map(|t| t.0).collect())),
+            Some(true) => return None,
+            None => {}
+        }
+    }
     if let Some(r) = deficiency(root, q, &targets, all_dead, occ.as_ref()) {
         return Some(r);
     }
-    if let Some(r) = implied_reject(root, q, &targets, all_dead, occ.as_ref()) {
-        return Some(r);
-    }
-    if blk_on() && blocker_assignment(root, q, &targets, all_dead, occ.as_ref(), false) == Some(false) {
-        return Some(Reason::NoBlockerAssignment(targets.iter().map(|t| t.0).collect()));
-    }
-    None
+    implied_reject(root, q, &targets, all_dead, occ.as_ref())
 }
 
 /// Accept, reject or leave undecided the node `q` (see the module docs).
@@ -2103,6 +2177,27 @@ pub fn check(base: &MinionsState, spec: &TurnSpec, fated: &[u8], moved: &[u8]) -
             None
         }
     }
+}
+
+/// `STEPS_DISPROVE=1` (2026-11-15, user: "disprove only when simple assignments fail"): an option the incremental
+/// proof ([`move_try`]) cannot certify is offered witness-free unless [`disprove`] refutes it (no fast realizer
+/// replay, no relaxation); its witness is found when the node is expanded.
+pub fn dis_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("STEPS_DISPROVE").is_ok_and(|v| v == "1"))
+}
+
+/// [`disprove_spec`] calls: (calls, rejected).
+pub static DIS_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`disprove`] on the decisions of `spec` on `fated` enemies and `moved` friends at the canonical turn start `base`.
+pub fn disprove_spec(base: &MinionsState, spec: &TurnSpec, fated: &[u8], moved: &[u8]) -> Option<Reason> {
+    let root = root_of(base);
+    let q = query_from(&root, spec, fated, moved);
+    let r = disprove(&root, &q);
+    DIS_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    DIS_STATS[1].fetch_add(u64::from(r.is_some()), std::sync::atomic::Ordering::Relaxed);
+    r
 }
 
 /// The node of a [`crate::steps::StepState`] (fates and moves decided so far) as a [`Query`].
@@ -2670,9 +2765,20 @@ mod tests {
                         };
                         let truth = matches!(sr, SatResult::Witness(..));
                         // disprove-only: [false possible, wrong reject, rejects]
-                        dis[0] += u64::from(dv.is_none() && !truth && !nosat);
+                        // a necromancer kill realizes any declaration (the game ends); SAT models complete turns only
+                        let won = matches!(&v, Verdict::Accept(p) if p.won);
+                        dis[0] += u64::from(dv.is_none() && !truth && !nosat && !won);
                         dis[1] += u64::from(dv.is_some() && truth);
                         dis[2] += u64::from(dv.is_some());
+                        if dv.is_none() && !truth && !nosat && !won && std::env::var("LEGAL_DISDIFF").is_ok() {
+                            let kind = match &v {
+                                Verdict::Accept(p) if p.won => "accept-won".to_string(),
+                                Verdict::Accept(_) => "accept".to_string(),
+                                Verdict::Reject(r) => format!("reject {r:?}"),
+                                Verdict::Undecided(r) => format!("undecided {r:?}"),
+                            };
+                            eprintln!("DISDIFF {kind}");
+                        }
                         if dv.is_some() && truth && shown < 5 {
                             shown += 1;
                             eprintln!("UNSOUND disprove {dv:?} at\n{}\nq {:?}", root.base.render(), k);
@@ -2770,7 +2876,7 @@ mod tests {
             eprintln!("  {n:8} {r}");
         }
         eprintln!(
-            "disprove only: {:.1} us/node; rejects {}; possible but infeasible {}; wrong rejects {}",
+            "disprove only: {:.1} us/node; rejects {}; possible but infeasible {} (necromancer wins excluded); wrong rejects {}",
             1e6 * t_dis / n_q as f64,
             dis[2],
             dis[0],
