@@ -1155,6 +1155,9 @@ pub struct Lattice {
     /// time in it). Same sums, up to float rounding.
     pub incremental: bool,
     dlog: Vec<Delta>,
+    /// (2026-11-15) Per 64 log entries: which are [`Tag::Nop`]s, which are [`Tag::VlDownC`]s, and the least `x` of
+    /// those VlDownCs (cache scans step over both by bit iteration: 68% of the entries they visited).
+    dskip: Vec<(u64, u64, u32)>,
     /// Bumped when the log is cleared (every cache goes stale).
     depoch: u32,
     /// The sequence number of `dlog[0]` (entries are numbered across
@@ -1902,6 +1905,7 @@ impl Lattice {
             fresh_div: 0,
             incremental: std::env::var("LATTICE_INCREMENTAL").map_or(true, |v| v != "0"),
             dlog: Vec::new(),
+            dskip: Vec::new(),
             depoch: 0,
             dseq0: 0,
             kdeath: HashMap::default(),
@@ -3003,6 +3007,9 @@ impl Lattice {
             return 0;
         }
         self.clear_log_if_full();
+        if self.dlog.len() % 64 == 0 {
+            self.dskip.push((0, 0, u32::MAX));
+        }
         self.dlog.push(Delta {
             node: x,
             x: val,
@@ -3017,6 +3024,7 @@ impl Lattice {
         if self.dlog.len() >= dlog_cap(self.touched.len()) {
             self.dseq0 += self.dlog.len() as u64;
             self.dlog.clear();
+            self.dskip.clear();
             self.kdeath.clear();
             self.dsnap.clear();
             self.depoch = self.depoch.wrapping_add(1);
@@ -3404,171 +3412,199 @@ impl Lattice {
             }
         }
         let (pf, pp) = (&pf[..nw], &pk.packed[..nw]);
-        for (j, d) in self.dlog[c.pos..].iter().enumerate() {
-            // its VlUp was cancelled before this cache read it (a VlDownC whose VlUp this cache read is a VlDown)
-            if d.tag >= Tag::Nop && (d.tag == Tag::Nop || d.x as usize >= start) {
-                continue;
+        // (2026-11-15) the entries by bit iteration over [`Lattice::dskip`]: no Nop, and a VlDownC only when this
+        // cache read its VlUp (x < start; else the pair cancels for it)
+        let len = self.dlog.len();
+        let mut wi = start / 64;
+        while wi * 64 < len {
+            let (nop, dc, minx) = self.dskip[wi];
+            let base = wi * 64;
+            wi += 1;
+            let mut m: u64 = !0;
+            if base < start {
+                m &= !0u64 << (start - base);
             }
-            let xn = &self.nodes[d.node as usize];
-            let xk = &xn.key;
-            let missing = pk.mask & !xk.mask;
-            // Kid atoms (at X + the kid) can complete P's one missing
-            // variable; every other atom needs X to include P.
-            let kid_atoms = matches!(d.tag, Tag::Expand | Tag::Drop | Tag::Unkid);
-            if missing != 0 && !(kid_atoms && missing.is_power_of_two()) {
-                continue;
+            if len - base < 64 {
+                m &= (1u64 << (len - base)) - 1;
             }
-            if missing == 0 {
-                let xp = &xk.packed[..nw];
-                if pf.iter().zip(pp).zip(xp).any(|((&f, &a), &b)| (a ^ b) & f != 0) {
+            let mut todo = m & !nop & !dc;
+            if m & dc != 0 && (minx as usize) < start {
+                let mut t = m & dc;
+                while t != 0 {
+                    let b = t.trailing_zeros() as usize;
+                    t &= t - 1;
+                    if (self.dlog[base + b].x as usize) < start {
+                        todo |= 1 << b;
+                    }
+                }
+            }
+            while todo != 0 {
+                let b = todo.trailing_zeros() as usize;
+                todo &= todo - 1;
+                let j = base + b - start;
+                let d = &self.dlog[base + b];
+                debug_assert!(d.tag != Tag::Nop && (d.tag != Tag::VlDownC || (d.x as usize) < start));
+                let xn = &self.nodes[d.node as usize];
+                let xk = &xn.key;
+                let missing = pk.mask & !xk.mask;
+                // Kid atoms (at X + the kid) can complete P's one missing
+                // variable; every other atom needs X to include P.
+                let kid_atoms = matches!(d.tag, Tag::Expand | Tag::Drop | Tag::Unkid);
+                if missing != 0 && !(kid_atoms && missing.is_power_of_two()) {
                     continue;
                 }
-            } else if xk.conflicts(&pk) {
-                continue;
-            }
-            // Own atoms: (n, w, ret n, ret w, virtual losses).
-            let own = |st: &mut Stats, n: f64, w: f64, rn: f64, rw: f64, vl: f64| {
-                let ret = rn != 0.0 || rw != 0.0;
-                let q = quick && (ret || vl != 0.0);
-                if !ret && !q {
+                if missing == 0 {
+                    let xp = &xk.packed[..nw];
+                    if pf.iter().zip(pp).zip(xp).any(|((&f, &a), &b)| (a ^ b) & f != 0) {
+                        continue;
+                    }
+                } else if xk.conflicts(&pk) {
+                    continue;
+                }
+                // Own atoms: (n, w, ret n, ret w, virtual losses).
+                let own = |st: &mut Stats, n: f64, w: f64, rn: f64, rw: f64, vl: f64| {
+                    let ret = rn != 0.0 || rw != 0.0;
+                    let q = quick && (ret || vl != 0.0);
+                    if !ret && !q {
+                        st.n += n;
+                        st.w += w;
+                        credit(&mut st.kids, xk, n, w);
+                        return;
+                    }
+                    // (2026-11-15) two or three passes over the same kids: their slots once (same additions, same order)
+                    let mut sl = [0u16; MAX_VARS];
+                    let mut ns = 0;
+                    let mut e = xk.mask & !pk.mask & allowed;
+                    while e != 0 {
+                        let v = e.trailing_zeros() as usize;
+                        e &= e - 1;
+                        let s = slot[v * 64 + xk.get(v) as usize];
+                        if s != u16::MAX {
+                            sl[ns] = s;
+                            ns += 1;
+                        }
+                    }
+                    let sl = &sl[..ns];
+                    let add = |kids: &mut Vec<(f64, f64)>, cn: f64, cw: f64| {
+                        for &s in sl {
+                            kids[s as usize].0 += cn;
+                            kids[s as usize].1 += cw;
+                        }
+                    };
                     st.n += n;
                     st.w += w;
-                    credit(&mut st.kids, xk, n, w);
-                    return;
-                }
-                // (2026-11-15) two or three passes over the same kids: their slots once (same additions, same order)
-                let mut sl = [0u16; MAX_VARS];
-                let mut ns = 0;
-                let mut e = xk.mask & !pk.mask & allowed;
-                while e != 0 {
-                    let v = e.trailing_zeros() as usize;
-                    e &= e - 1;
-                    let s = slot[v * 64 + xk.get(v) as usize];
-                    if s != u16::MAX {
-                        sl[ns] = s;
-                        ns += 1;
+                    add(&mut st.kids, n, w);
+                    if ret {
+                        st.sn += rn;
+                        st.sw += rw;
+                        add(&mut st.skids, rn, rw);
                     }
-                }
-                let sl = &sl[..ns];
-                let add = |kids: &mut Vec<(f64, f64)>, cn: f64, cw: f64| {
-                    for &s in sl {
-                        kids[s as usize].0 += cn;
-                        kids[s as usize].1 += cw;
+                    if q {
+                        let vl = vl * vls;
+                        st.qn += rn + vl;
+                        st.qw += rw;
+                        add(&mut st.qkids, rn + vl, rw);
                     }
                 };
-                st.n += n;
-                st.w += w;
-                add(&mut st.kids, n, w);
-                if ret {
-                    st.sn += rn;
-                    st.sw += rw;
-                    add(&mut st.skids, rn, rw);
-                }
-                if q {
-                    let vl = vl * vls;
-                    st.qn += rn + vl;
-                    st.qw += rw;
-                    add(&mut st.qkids, rn + vl, rw);
-                }
-            };
-            // One kid's expansion visit (`sign` 1 in, -1 out).
-            let kid = |st: &mut Stats, k: &Kid, sign: f64| {
-                let w = sign * f64::from(k.v);
-                if missing == 0 {
-                    if allowed & (1 << k.var) != 0 {
-                        let s = slot[k.var as usize * 64 + k.choice as usize];
-                        if s != u16::MAX {
-                            st.kids[s as usize].0 += sign;
-                            st.kids[s as usize].1 += w;
+                // One kid's expansion visit (`sign` 1 in, -1 out).
+                let kid = |st: &mut Stats, k: &Kid, sign: f64| {
+                    let w = sign * f64::from(k.v);
+                    if missing == 0 {
+                        if allowed & (1 << k.var) != 0 {
+                            let s = slot[k.var as usize * 64 + k.choice as usize];
+                            if s != u16::MAX {
+                                st.kids[s as usize].0 += sign;
+                                st.kids[s as usize].1 += w;
+                            }
+                        }
+                    } else if missing == 1 << k.var && pk.get(k.var as usize) == k.choice {
+                        st.n += sign;
+                        st.w += w;
+                        credit(&mut st.kids, xk, sign, w);
+                    }
+                };
+                match d.tag {
+                    Tag::Visit if missing == 0 => {
+                        own(st, 1.0, f64::from(f32::from_bits(d.x)), 0.0, 0.0, 0.0)
+                    }
+                    Tag::VlUp if missing == 0 => own(st, 1.0, 0.0, 0.0, 0.0, 1.0),
+                    Tag::VlDown | Tag::VlDownC if missing == 0 => own(st, -1.0, 0.0, 0.0, 0.0, -1.0),
+                    Tag::Sink if missing == 0 => {
+                        own(st, 0.0, 0.0, 1.0, f64::from(f32::from_bits(d.x)), 0.0)
+                    }
+                    Tag::Kill if missing == 0 => {
+                        let sn = &self.dsnap[d.x as usize];
+                        own(st, -sn[0], -sn[1], -sn[2], -sn[3], -sn[4]);
+                        if sn[5] != 0.0 || sn[6] != 0.0 {
+                            st.n -= sn[5];
+                            st.w -= sn[6];
+                            credit(&mut st.kids, xk, -sn[5], -sn[6]);
                         }
                     }
-                } else if missing == 1 << k.var && pk.get(k.var as usize) == k.choice {
-                    st.n += sign;
-                    st.w += w;
-                    credit(&mut st.kids, xk, sign, w);
-                }
-            };
-            match d.tag {
-                Tag::Visit if missing == 0 => {
-                    own(st, 1.0, f64::from(f32::from_bits(d.x)), 0.0, 0.0, 0.0)
-                }
-                Tag::VlUp if missing == 0 => own(st, 1.0, 0.0, 0.0, 0.0, 1.0),
-                Tag::VlDown | Tag::VlDownC if missing == 0 => own(st, -1.0, 0.0, 0.0, 0.0, -1.0),
-                Tag::Sink if missing == 0 => {
-                    own(st, 0.0, 0.0, 1.0, f64::from(f32::from_bits(d.x)), 0.0)
-                }
-                Tag::Kill if missing == 0 => {
-                    let sn = &self.dsnap[d.x as usize];
-                    own(st, -sn[0], -sn[1], -sn[2], -sn[3], -sn[4]);
-                    if sn[5] != 0.0 || sn[6] != 0.0 {
-                        st.n -= sn[5];
-                        st.w -= sn[6];
-                        credit(&mut st.kids, xk, -sn[5], -sn[6]);
-                    }
-                }
-                Tag::Expand => {
-                    let s = seq0 + j as u64;
-                    if missing == 0 {
-                        // The mass: every kid, as `kid_n` / `kid_w` were set.
-                        let kw: f64 = xn.kids.iter().map(|k| f64::from(k.v)).sum();
-                        let kn = xn.kids.len() as f64;
-                        st.n += kn;
-                        st.w += kw;
-                        credit(&mut st.kids, xk, kn, kw);
-                    }
-                    let alive = |i: usize, k: &Kid| {
-                        !k.dead || self.kdeath.get(&(d.node, i as u16)).is_some_and(|&t| t > s)
-                    };
-                    if missing == 0 {
-                        // (2026-11-15) `kid`'s missing == 0 case inlined, cheap filters first (same additions in
-                        // the same order)
-                        // (2026-11-15) only the variables P has a live kid for (93% of the kids on the 10x10 bench are
-                        // of others; a variable with no live kid at P has no slot either): kids are sorted by variable,
-                        // so each such variable's run is found by a search (same additions in the same order)
-                        let ks = &xn.kids[..];
-                        let mut m = allowed & xn.kvars;
-                        let mut i = 0;
-                        while m != 0 {
-                            let v = m.trailing_zeros() as u8;
-                            m &= m - 1;
-                            i += ks[i..].partition_point(|k| k.var < v);
-                            while i < ks.len() && ks[i].var == v {
-                                let k = &ks[i];
-                                let sl = slot[v as usize * 64 + k.choice as usize];
-                                if sl != u16::MAX && alive(i, k) {
-                                    st.kids[sl as usize].0 += 1.0;
-                                    st.kids[sl as usize].1 += f64::from(k.v);
+                    Tag::Expand => {
+                        let s = seq0 + j as u64;
+                        if missing == 0 {
+                            // The mass: every kid, as `kid_n` / `kid_w` were set.
+                            let kw: f64 = xn.kids.iter().map(|k| f64::from(k.v)).sum();
+                            let kn = xn.kids.len() as f64;
+                            st.n += kn;
+                            st.w += kw;
+                            credit(&mut st.kids, xk, kn, kw);
+                        }
+                        let alive = |i: usize, k: &Kid| {
+                            !k.dead || self.kdeath.get(&(d.node, i as u16)).is_some_and(|&t| t > s)
+                        };
+                        if missing == 0 {
+                            // (2026-11-15) `kid`'s missing == 0 case inlined, cheap filters first (same additions in
+                            // the same order)
+                            // (2026-11-15) only the variables P has a live kid for (93% of the kids on the 10x10 bench are
+                            // of others; a variable with no live kid at P has no slot either): kids are sorted by variable,
+                            // so each such variable's run is found by a search (same additions in the same order)
+                            let ks = &xn.kids[..];
+                            let mut m = allowed & xn.kvars;
+                            let mut i = 0;
+                            while m != 0 {
+                                let v = m.trailing_zeros() as u8;
+                                m &= m - 1;
+                                i += ks[i..].partition_point(|k| k.var < v);
+                                while i < ks.len() && ks[i].var == v {
+                                    let k = &ks[i];
+                                    let sl = slot[v as usize * 64 + k.choice as usize];
+                                    if sl != u16::MAX && alive(i, k) {
+                                        st.kids[sl as usize].0 += 1.0;
+                                        st.kids[sl as usize].1 += f64::from(k.v);
+                                    }
+                                    i += 1;
                                 }
-                                i += 1;
                             }
-                        }
-                    } else {
-                        // Only kids at P's choice for the one missing variable count: node kids are sorted by
-                        // (var, choice) (prep_finish), so find their range instead of scanning every kid.
-                        let mv = missing.trailing_zeros() as u8;
-                        let key = (mv, pk.get(mv as usize));
-                        let lo = xn.kids.partition_point(|k| (k.var, k.choice) < key);
-                        let hi = lo + xn.kids[lo..].partition_point(|k| (k.var, k.choice) == key);
-                        for i in lo..hi {
-                            let k = &xn.kids[i];
-                            if alive(i, k) {
-                                kid(st, k, 1.0);
+                        } else {
+                            // Only kids at P's choice for the one missing variable count: node kids are sorted by
+                            // (var, choice) (prep_finish), so find their range instead of scanning every kid.
+                            let mv = missing.trailing_zeros() as u8;
+                            let key = (mv, pk.get(mv as usize));
+                            let lo = xn.kids.partition_point(|k| (k.var, k.choice) < key);
+                            let hi = lo + xn.kids[lo..].partition_point(|k| (k.var, k.choice) == key);
+                            for i in lo..hi {
+                                let k = &xn.kids[i];
+                                if alive(i, k) {
+                                    kid(st, k, 1.0);
+                                }
                             }
                         }
                     }
-                }
-                Tag::Drop => {
-                    let k = &xn.kids[d.kid as usize];
-                    if missing == 0 {
-                        let w = f64::from(k.v);
-                        st.n -= 1.0;
-                        st.w -= w;
-                        credit(&mut st.kids, xk, -1.0, -w);
+                    Tag::Drop => {
+                        let k = &xn.kids[d.kid as usize];
+                        if missing == 0 {
+                            let w = f64::from(k.v);
+                            st.n -= 1.0;
+                            st.w -= w;
+                            credit(&mut st.kids, xk, -1.0, -w);
+                        }
+                        kid(st, k, -1.0);
                     }
-                    kid(st, k, -1.0);
+                    Tag::Unkid => kid(st, &xn.kids[d.kid as usize], -1.0),
+                    _ => {}
                 }
-                Tag::Unkid => kid(st, &xn.kids[d.kid as usize], -1.0),
-                _ => {}
             }
         }
         c.pos = self.dlog.len();
@@ -4789,6 +4825,10 @@ impl Lattice {
                     self.dlog[p].tag = Tag::Nop;
                     self.dlog[last].tag = Tag::VlDownC;
                     self.dlog[last].x = p as u32;
+                    self.dskip[p / 64].0 |= 1 << (p % 64);
+                    let w = &mut self.dskip[last / 64];
+                    w.1 |= 1 << (last % 64);
+                    w.2 = w.2.min(p as u32);
                 }
             }
             let node = &mut self.nodes[cur.vl as usize];
