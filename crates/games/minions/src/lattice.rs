@@ -626,8 +626,8 @@ fn swapped(own: &TurnSpec, stage: Stage, cell: u8, v: u8) -> TurnSpec {
 fn spec_diff(base: &TurnSpec, w: &TurnSpec, mut push: impl FnMut(u8)) {
     let (b, x) = ([&base.moves, &base.targets, &base.spawns], [&w.moves, &w.targets, &w.spawns]);
     for a in 0..3 {
-        // (2026-11-15) 8 cells per compare, bytes only inside differing words (diffs touch few cells; the byte loop
-        // over all 300 was ~5% of tier 2 on 10x10)
+        // (2026-11-15) words compared, bytes only inside differing words (diffs touch few cells; the byte loop over all
+        // 300 was ~5% of tier 2 on 10x10)
         let (ba, xa) = (&b[a][..], &x[a][..]);
         let mut at = |c: usize, push: &mut dyn FnMut(u8)| {
             if ba[c] != xa[c] {
@@ -635,15 +635,18 @@ fn spec_diff(base: &TurnSpec, w: &TurnSpec, mut push: impl FnMut(u8)) {
                 push(xa[c]);
             }
         };
-        for (i, (bw, xw)) in ba.chunks_exact(8).zip(xa.chunks_exact(8)).enumerate() {
-            let word = |s: &[u8]| u64::from_ne_bytes(s.try_into().expect("8 bytes"));
-            if word(bw) != word(xw) {
-                for c in 8 * i..8 * i + 8 {
-                    at(c, &mut push);
-                }
+        // (2026-11-15) 16 cells per compare, and only the differing bytes of a differing word visited (ascending, as
+        // the byte loop)
+        for (i, (bw, xw)) in ba.chunks_exact(16).zip(xa.chunks_exact(16)).enumerate() {
+            let word = |s: &[u8]| u128::from_le_bytes(s.try_into().expect("16 bytes"));
+            let mut d = word(bw) ^ word(xw);
+            while d != 0 {
+                let c = 16 * i + d.trailing_zeros() as usize / 8;
+                at(c, &mut push);
+                d &= !(0xFFu128 << (8 * (c - 16 * i)));
             }
         }
-        for c in NUM_CELLS / 8 * 8..NUM_CELLS {
+        for c in NUM_CELLS / 16 * 16..NUM_CELLS {
             at(c, &mut push);
         }
     }
