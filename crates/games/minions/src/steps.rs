@@ -1177,7 +1177,9 @@ impl StepState {
         let last = self.idx + 1 == self.friends.len();
         // The decided units with this one: the same for every candidate.
         let dec: Vec<u8> = self.friends[..=self.idx].to_vec();
-        let (mut out, mut ws) = (Vec::new(), Vec::new());
+        // (2026-11-15) at most one option per reachable hex: allocate once (300-byte witnesses were regrown)
+        let cap = reach.count_ones() as usize;
+        let (mut out, mut ws) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
         let wk = match wit.moves[c as usize] {
             NO_MOVE => 0,
             k => k,

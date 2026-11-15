@@ -6223,6 +6223,9 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
         Stage::Spawns => {
             // The same options at every cell: they depend on money only.
             let (o, w) = st.lattice_options();
+            // (2026-11-15) one allocation for every cell's copy (the 300-byte witnesses were regrown per cell)
+            let cells = st.undecided().iter().filter(|&&c| only.map_or(true, |o| o == c)).count();
+            kids.reserve_exact(cells * o.len());
             for &c in st
                 .undecided()
                 .iter()
