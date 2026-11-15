@@ -2400,6 +2400,8 @@ impl Lattice {
         use std::sync::atomic::Ordering::Relaxed;
         let PrepOut {
             kids,
+            wits,
+            wloc,
             new_nogoods,
             logs,
             err,
@@ -2452,7 +2454,7 @@ impl Lattice {
         let mut keys: Vec<u64> = kids
             .iter()
             .enumerate()
-            .map(|(i, (k, _))| u64::from(k.var) << 40 | u64::from(k.choice) << 32 | i as u64)
+            .map(|(i, k)| u64::from(k.var) << 40 | u64::from(k.choice) << 32 | i as u64)
             .collect();
         keys.sort_unstable();
         let ord: Vec<u32> = keys.iter().map(|&x| x as u32).collect();
@@ -2466,8 +2468,12 @@ impl Lattice {
         // (2026-11-15) whether each kid's witness is the swapped own one, computed once (the pool loop below rebuilt
         // and compared it again)
         let mut same: Vec<bool> = Vec::with_capacity(ord.len());
+        let wit = |j: u32| {
+            let (a, b) = wloc[j as usize];
+            &wits[a as usize][b as usize]
+        };
         for (i, &j) in ord.iter().enumerate() {
-            let (k, w) = &kids[j as usize];
+            let (k, w) = (&kids[j as usize], wit(j));
             // the kid's base is the own witness with its choice swapped in (as `swapped`)
             let swap = match stage {
                 Stage::Fates => Some((1, k.cell as usize, k.choice)),
@@ -2487,7 +2493,7 @@ impl Lattice {
             node.wit_ex.len() as i64,
             std::sync::atomic::Ordering::Relaxed,
         );
-        node.kids = ArenaVec::from_iter(arena, ord.iter().map(|&j| kids[j as usize].0));
+        node.kids = ArenaVec::from_iter(arena, ord.iter().map(|&j| kids[j as usize]));
         let alive = !node.kids.is_empty();
         if fm {
             let cap = nogood_cap();
@@ -2503,7 +2509,7 @@ impl Lattice {
                 let ok = self.witness_key(&own);
                 self.pool_add(ok);
                 for (i, &j) in ord.iter().enumerate() {
-                    let (k, w) = &kids[j as usize];
+                    let (k, w) = (&kids[j as usize], wit(j));
                     if crate::steps::witness_is_pending(w) {
                         continue;
                     }
@@ -6360,7 +6366,11 @@ impl PrepCtx {
 /// [`prep_compute`]'s result: the kids with their witnesses, the nogoods found, and per variable the candidates'
 /// classification log (for the statistics).
 pub struct PrepOut {
-    kids: Vec<(Kid, TurnSpec)>,
+    kids: Vec<Kid>,
+    /// (2026-11-15) The witness lists as the option queries returned them (one per variable; one shared by every spawn
+    /// cell), and each kid's place in them: concatenating them copied every 300-byte witness once more.
+    wits: Vec<Vec<TurnSpec>>,
+    wloc: Vec<(u32, u32)>,
     new_nogoods: Vec<Key>,
     logs: Vec<(usize, Vec<(u8, u8, u32)>)>,
     err: Option<anyhow::Error>,
@@ -6374,7 +6384,9 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
     let only = ctx.only;
     let refuted = &ctx.refuted;
     let hits = &ctx.hits;
-    let mut kids: Vec<(Kid, TurnSpec)> = Vec::new();
+    let mut kids: Vec<Kid> = Vec::new();
+    let mut wits: Vec<Vec<TurnSpec>> = Vec::new();
+    let mut wloc: Vec<(u32, u32)> = Vec::new();
     let mut new_nogoods: Vec<Key> = Vec::new();
     let mut logs = Vec::new();
     let kid = |var: usize, choice: u8, cell: u8| Kid {
@@ -6418,9 +6430,15 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
                 logs.push((v, log));
                 parts.push((v, c, o, w));
             }
-            kids.reserve_exact(parts.iter().map(|p| p.2.len()).sum());
+            let total = parts.iter().map(|p| p.2.len()).sum();
+            kids.reserve_exact(total);
+            wloc.reserve_exact(total);
+            wits.reserve_exact(parts.len());
             for (v, c, o, w) in parts {
-                kids.extend(o.into_iter().zip(w).map(|(x, w)| (kid(v, x, c), w)));
+                let pi = wits.len() as u32;
+                kids.extend(o.iter().map(|&x| kid(v, x, c)));
+                wloc.extend((0..o.len() as u32).map(|i| (pi, i)));
+                wits.push(w);
             }
             crate::steps::cand_log::on(false);
         }
@@ -6430,6 +6448,7 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
             // (2026-11-15) one allocation for every cell's copy (the 300-byte witnesses were regrown per cell)
             let cells = st.undecided().iter().filter(|&&c| only.map_or(true, |o| o == c)).count();
             kids.reserve_exact(cells * o.len());
+            wloc.reserve_exact(cells * o.len());
             for &c in st
                 .undecided()
                 .iter()
@@ -6439,18 +6458,24 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
                 if v >= MAX_VARS {
                     return PrepOut {
                         kids,
+                        wits,
+                        wloc,
                         new_nogoods,
                         logs,
                         err: Some(anyhow::anyhow!("spawn variable {v}")),
                     };
                 }
-                kids.extend(o.iter().zip(&w).map(|(&x, &w)| (kid(v, x, c), w)));
+                kids.extend(o.iter().map(|&x| kid(v, x, c)));
+                wloc.extend((0..o.len() as u32).map(|i| (0, i)));
             }
+            wits.push(w);
         }
         Stage::Terminal => {}
     }
     PrepOut {
         kids,
+        wits,
+        wloc,
         new_nogoods,
         logs,
         err: None,
