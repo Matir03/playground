@@ -4588,6 +4588,13 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
     if cfg.free_root_widen {
         eprintln!("  root widenings not counted as visits (--free-root-widen): {}", c.free_widens.load(Relaxed));
     }
+    if std::env::var("STEPS_INC_VERIFY").is_ok_and(|v| v == "1") {
+        eprintln!(
+            "  STEPS_INC_VERIFY: incremental accepts realized {}, not realized {}",
+            crate::legal::INC_VERIFY[0].load(Relaxed),
+            crate::legal::INC_VERIFY[1].load(Relaxed)
+        );
+    }
     if cfg.t1_final {
         eprintln!(
             "  final-result targets (--t1-final): {} records from {} finished games, {} cut off",
