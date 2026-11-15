@@ -1274,15 +1274,18 @@ impl StepState {
             crate::legal::INC_STATS[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let mut fast_t: Option<Bb> = None;
+        let own_ok = !is_pending(wit);
         for k in 0..N_OFFSETS as u8 {
-            let tc = crate::clock::Tick::now();
             let d = MOVE_DEST[c as usize][k as usize];
-            if d == NO_CELL {
+            // (2026-11-15) out-of-reach hexes dropped before the clock read (only the witness's own choice passes
+            // without reach, as below)
+            if d == NO_CELL || (!(k == wk && own_ok) && !has(reach, d)) {
                 continue;
             }
+            let tc = crate::clock::Tick::now();
             // The witness's own choice is certified, whatever the filters below
             // think (a witness may win the game before a conflict matters).
-            if k == wk && !is_pending(wit) {
+            if k == wk && own_ok {
                 out.push(k);
                 ws.push(*wit);
                 cand_log::add(k, cand_log::OWN, tc);
