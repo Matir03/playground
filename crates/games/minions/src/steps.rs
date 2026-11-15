@@ -1328,10 +1328,23 @@ impl StepState {
                 Known::Nothing => {}
             }
             if let Some(end) = &ictx {
+                // (2026-11-15) the common append written straight into the output (each 300-byte witness was copied
+                // three or four times on its way there)
+                if nodectx_on() && has(*fast_t.get_or_insert_with(|| crate::legal::move_fast_targets(wit, end, c)), d) {
+                    crate::legal::INC_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ws.push(*wit);
+                    let w2 = ws.last_mut().expect("just pushed");
+                    if k != 0 {
+                        w2.moves[c as usize] = k;
+                    }
+                    crate::legal::inc_verify(&self.base, w2);
+                    out.push(k);
+                    cand_log::add(k, cand_log::FAST, tc);
+                    continue;
+                }
                 let decided = self.friends[..self.idx].iter().fold(0, |b, &x| b | bit(x));
                 let r = if nodectx_on() {
-                    let fast = *fast_t.get_or_insert_with(|| crate::legal::move_fast_targets(wit, end, c));
-                    crate::legal::move_try_spec(&self.base, wit, end, c, k, decided, fast)
+                    crate::legal::move_try(&self.base, wit, end, c, k, decided).map(|(w2, _)| w2)
                 } else {
                     crate::legal::move_try(&self.base, wit, end, c, k, decided).map(|(w2, e2)| {
                         crate::legal::ctx_record(&self.base, &w2, e2);
