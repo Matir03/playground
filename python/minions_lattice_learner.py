@@ -1015,6 +1015,8 @@ class ESet:
         self.visits = t(recs["visits"].astype(np.float32))
         self.q = t(recs["q"].astype(np.float32))
         self.prior = t(recs["prior"].astype(np.float32))
+        # Static values -- or, from LATGEN_ENERGY_SMOOTH data, visits beyond the first pooled over near-duplicates.
+        self.sv = t(recs["sv"].astype(np.float32))
         self.root = t(start.astype(np.int64))
         # Children in CSR order per group.
         self.child = t(child.astype(np.int64))
@@ -1045,6 +1047,11 @@ def energy_targets(es, rows, grp, n_groups):
     kind = ENERGY_TARGET["kind"]
     if kind == "visits":
         return vis
+    if kind == "smooth":
+        # LATGEN_ENERGY_SMOOTH data (2026-11-14): visits beyond the first pooled over near-duplicate turns.
+        m = torch.nan_to_num(es.sv[rows], nan=0.0).clamp(min=0.0)
+        mt = torch.zeros(n_groups, device=dev).index_add_(0, grp, m)
+        return torch.where(mt[grp] > 0, m / mt[grp].clamp(min=1e-9), vis)
     if kind == "visits1":
         # Without each child's first visit (its value evaluation when widening found it; user 2026-11-14, as
         # KataGo's policy target pruning): ~half of a root's visit target was that floor over ~450 sampled turns.
@@ -1090,7 +1097,7 @@ def energy_sharpness(trunk, t2, es, g, max_kids=None):
     mass on children with one visit, and the energies' sd within a group. Sums over the groups (divide by len(g))."""
     h, _ = trunk(es.x(es.root[g]))
     cnt = es.nkids[g]
-    out = torch.zeros(5, device=g.device)
+    out = torch.zeros(7, device=g.device)
     ranges = energy_chunks(cnt, max_kids) if max_kids else [(0, len(g))]
     for a, b in ranges:
         gc, cc = g[a:b], cnt[a:b]
@@ -1111,6 +1118,12 @@ def energy_sharpness(trunk, t2, es, g, max_kids=None):
             out[2] += float(torch.argmax(ek) == order[0] or nk[torch.argmax(ek)] == nk[order[0]])
             out[3] += pk[nk <= 1].sum()
             out[4] += ek.std() if len(ek) > 1 else 0.0
+            # Plan-family read-outs (meaningful on LATGEN_ENERGY_SMOOTH data, where sv is pooled visits): mass on
+            # children at least half as visited as the top family, and whether the top energy is one of them.
+            sk = torch.nan_to_num(es.sv[rows][s], nan=0.0)
+            fam = sk >= 0.5 * sk.max()
+            out[5] += pk[fam].sum()
+            out[6] += float(fam[torch.argmax(ek)])
     return out
 
 
@@ -1177,7 +1190,7 @@ def main():
     ap.add_argument("--t1-node", action="store_true", help="--lview: export tier 1 as the node value at the root (as --t1-from-t2) instead of the position-value output")
     ap.add_argument("--teacher", help="an old-view lattice net dir (net.pt, t2.pt, meta.json): tier-2 targets are its outputs on the same nodes (records need --teacher-view .old files); the position value learns its tier-1 value")
     ap.add_argument("--energy-weight", type=float, default=1.0)
-    ap.add_argument("--energy-target", choices=["visits", "visits1", "value", "cq"], default="visits", help="energy targets over a turn start's tier-1 children: visit shares (visits1: without each child's first visit), softmax(value / --energy-tau), or completed-Q (Gumbel)")
+    ap.add_argument("--energy-target", choices=["visits", "visits1", "smooth", "value", "cq"], default="visits", help="energy targets over a turn start's tier-1 children: visit shares (visits1: without each child's first visit), softmax(value / --energy-tau), or completed-Q (Gumbel)")
     ap.add_argument("--energy-tau", type=float, default=0.02)
     ap.add_argument("--energy-batch", type=int, default=64, help="energy groups per step")
     ap.add_argument("--energy-chunk-kids", type=int, default=2048, help="tier 2 runs the energy batch in chunks of whole groups with at most this many children, back-propagating each (same loss; bounds VRAM; 0 = one pass)")
@@ -1535,7 +1548,7 @@ def main():
                     hf += h_.item() * len(hoe[i : i + 128])
                 ex |= {"energy": ce / len(hoe), "energy_excess": (ce - hf) / len(hoe)}
                 sh = sum(energy_sharpness(trunk, t2, es, hoe[i : i + 128], args.energy_chunk_kids) for i in range(0, len(hoe), 128))
-                ex |= {k: (sh[j] / len(hoe)).item() for j, k in enumerate(("e_p_top", "e_p_top10", "e_top1_agree", "e_p_one_visit", "e_sd"))}
+                ex |= {k: (sh[j] / len(hoe)).item() for j, k in enumerate(("e_p_top", "e_p_top10", "e_top1_agree", "e_p_one_visit", "e_sd", "e_p_topfam", "e_topfam_agree"))}
         trunk.train()
         t2.train()
         o = out

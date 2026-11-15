@@ -2315,10 +2315,41 @@ impl Worker<'_> {
         );
         let pri = t1.priors(i);
         let lat = t1.lattice(i);
+        // LATGEN_ENERGY_SMOOTH=D (2026-11-14): near-duplicate turns (positions within D board cells, cell or unit
+        // state) split a plan's visits, and two searches' top turns are the same plan only half the time. Each
+        // child's record then carries, in its static-value slot, the visits beyond the first pooled over its
+        // siblings within D cells (learner --energy-target smooth).
+        let smooth: Option<Vec<f32>> = std::env::var("LATGEN_ENERGY_SMOOTH")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|d| {
+                use playground_core::Game;
+                let n = crate::map::NUM_CELLS;
+                let pos: Vec<Vec<u8>> = nd
+                    .children
+                    .iter()
+                    .map(|&c| crate::game::Minions::encode_state(&t1.nodes[c as usize].state.real_base())[..2 * n].to_vec())
+                    .collect();
+                let vis: Vec<f32> = nd.children.iter().map(|&c| (t1.nodes[c as usize].n as f32 - 1.0).max(0.0)).collect();
+                (0..pos.len())
+                    .map(|a| {
+                        (0..pos.len())
+                            .filter(|&b| {
+                                vis[b] > 0.0
+                                    && (0..n).filter(|&x| pos[a][x] != pos[b][x] || pos[a][n + x] != pos[b][n + x]).count() <= d
+                            })
+                            .map(|b| vis[b])
+                            .sum()
+                    })
+                    .collect()
+            });
         for (k, &c) in nd.children.iter().enumerate() {
             let ch = &t1.nodes[c as usize];
             crate::lview::decl_features(&nd.state, &ch.state.done, &mut act, &mut sc);
-            let sv = lat.nodes[ch.sink as usize].value.unwrap_or(f32::NAN);
+            let sv = match &smooth {
+                Some(s) => s[k],
+                None => lat.nodes[ch.sink as usize].value.unwrap_or(f32::NAN),
+            };
             encode_energy(
                 1,
                 [ch.n as f32, (1.0 - ch.q()) as f32, sv, pri[k] as f32],
