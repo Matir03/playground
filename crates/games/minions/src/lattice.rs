@@ -3388,6 +3388,19 @@ impl Lattice {
         };
         let seq0 = self.dseq0 + c.pos as u64;
         let start = c.pos;
+        // (2026-11-15) P's commitment fields per key word, built once: an atom at X with every P variable decided
+        // (missing == 0) conflicts iff X differs inside them (Key::conflicts looked the field mask up per word)
+        let mut pf = [0u64; WORDS];
+        let mut nw = 0;
+        {
+            let mut m = pk.mask;
+            while m != 0 {
+                pf[nw] = FIELD[(m & 1023) as usize];
+                m >>= PER_WORD;
+                nw += 1;
+            }
+        }
+        let (pf, pp) = (&pf[..nw], &pk.packed[..nw]);
         for (j, d) in self.dlog[c.pos..].iter().enumerate() {
             match d.tag {
                 Tag::Nop => continue,
@@ -3404,7 +3417,12 @@ impl Lattice {
             if missing != 0 && !(kid_atoms && missing.is_power_of_two()) {
                 continue;
             }
-            if xk.conflicts(&pk) {
+            if missing == 0 {
+                let xp = &xk.packed[..nw];
+                if pf.iter().zip(pp).zip(xp).any(|((&f, &a), &b)| (a ^ b) & f != 0) {
+                    continue;
+                }
+            } else if xk.conflicts(&pk) {
                 continue;
             }
             // Own atoms: (n, w, ret n, ret w, virtual losses).
