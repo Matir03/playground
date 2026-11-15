@@ -979,6 +979,8 @@ struct Worker<'a> {
     pending: std::collections::HashMap<u64, Vec<(StepState, u32)>>,
     /// [`GenConfig::t1_final`]: stopping -- no new games, the ones in play finish.
     draining: bool,
+    /// LATGEN_ROOT_DUMP: root children by position, per searched turn (`energy_group`).
+    rootdump: Option<std::io::BufWriter<std::fs::File>>,
 }
 
 /// A worker's explorer logs ([`GenConfig::game_log`]): the games in play,
@@ -2274,6 +2276,26 @@ impl Worker<'_> {
     /// visits and values.
     fn energy_group(&mut self, t1: &Tier1, i: u32) -> Result<()> {
         let nd = &t1.nodes[i as usize];
+        if i == 0 {
+            if let Some(w) = self.rootdump.as_mut() {
+                // LATGEN_ROOT_DUMP (2026-11-14, repeatability): the root and each child by position (resulting state),
+                // with visits -- turns that reach one position are one child, whatever their declarations.
+                use playground_core::Game;
+                use std::hash::{Hash, Hasher};
+                use std::io::Write;
+                let h = |s: &StepState| {
+                    let mut x = std::collections::hash_map::DefaultHasher::new();
+                    crate::game::Minions::encode_state(&s.real_base()).hash(&mut x);
+                    x.finish()
+                };
+                write!(w, "{:016x}", h(&nd.state))?;
+                for &c in &nd.children {
+                    let ch = &t1.nodes[c as usize];
+                    write!(w, " {:016x}:{}", h(&ch.state), ch.n)?;
+                }
+                writeln!(w)?;
+            }
+        }
         let (mut act, mut sc) = (Vec::with_capacity(MAX_ACTIVE), [0f32; N_SCALARS]);
         crate::lview::node_features(&nd.state, &mut act, &mut sc);
         encode_energy(
@@ -4094,6 +4116,11 @@ fn make_worker<'a>(
             .expect("the explorer game logs"),
         pending: Default::default(),
         draining: false,
+        rootdump: std::env::var_os("LATGEN_ROOT_DUMP").map(|_| {
+            let d = t1_dir.with_file_name("rootdump");
+            std::fs::create_dir_all(&d).expect("rootdump dir");
+            std::io::BufWriter::new(std::fs::File::create(d.join(format!("w{w}.txt"))).expect("rootdump file"))
+        }),
     }
 }
 
