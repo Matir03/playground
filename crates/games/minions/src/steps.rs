@@ -47,6 +47,22 @@ pub enum Stage {
     Terminal,
 }
 
+/// `STEPS_NC=1`: non-combat units' move options from the witness without a replay ([`StepState::move_options`]);
+/// `STEPS_NC_VERIFY=1` replays each such accept into [`NC_STATS`] (realized, not).
+fn nc_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("STEPS_NC").is_ok_and(|v| v == "1"))
+}
+fn nc_verify() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("STEPS_NC_VERIFY").is_ok_and(|v| v == "1"))
+}
+pub static NC_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Move-stage option work by combat relevance (index +0 relevant, +1 not): [nodes, candidates past the reach filter,
+/// candidates past the incremental check (the slow path)], as pairs.
+pub static COMBAT_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
 /// How [`StepState::raw_step`] ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RawStep {
@@ -1126,6 +1142,38 @@ impl StepState {
             bit(c)
         };
         let blocked = self.claimed | staying_enemies | stayers;
+        // Combat relevance (2026-11-15 measurement for the user's move-ordering split): the unit can reach a hex next
+        // to an enemy committed to removal (then it may attack, or hold a hex an attacker needs).
+        let removal: Bb = bitboard::cells(enemies)
+            .filter(|&e| matches!(self.spec.targets[e as usize], TARGET_KILL | TARGET_UNSUMMON))
+            .fold(0, |b, e| b | bit(e));
+        let combat = usize::from(reach & bitboard::dilate(removal) == 0);
+        COMBAT_STATS[combat].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // STEPS_NC=1 (2026-11-15, the user's move-ordering split): a non-combat unit (it cannot reach a hex next to an
+        // enemy committed to removal; not our necromancer) takes any candidate hex no other unit or spawn of the
+        // witness ends on, provided nobody ends on its own hex: drop its actions from the witness's realization and
+        // move it last, when exactly the staying enemies remain (all fates are decided here), so `reach` is exact.
+        let nc_finals: Option<Bb> = (nc_on() && combat == 1 && !is_pending(wit) && u != Unit::Necromancer)
+            .then(|| {
+                let mut f: Bb = 0;
+                for &x in &self.friends {
+                    if x == c {
+                        continue;
+                    }
+                    let k = match wit.moves[x as usize] {
+                        NO_MOVE => 0,
+                        k => k,
+                    };
+                    f |= bit(MOVE_DEST[x as usize][k as usize]);
+                }
+                for x in 0..NUM_CELLS {
+                    if wit.spawns[x] != 0 {
+                        f |= bit(x as u8);
+                    }
+                }
+                f
+            })
+            .filter(|&f| !has(f, c));
         let last = self.idx + 1 == self.friends.len();
         // The decided units with this one: the same for every candidate.
         let dec: Vec<u8> = self.friends[..=self.idx].to_vec();
@@ -1155,6 +1203,7 @@ impl StepState {
             if !has(reach, d) {
                 continue;
             }
+            COMBAT_STATS[2 + combat].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if k == 0 {
                 if has(self.claimed, c) {
                     cand_log::add(k, cand_log::CHEAP, tc);
@@ -1163,6 +1212,19 @@ impl StepState {
             } else if has(blocked, d) {
                 cand_log::add(k, cand_log::CHEAP, tc);
                 continue;
+            }
+            if let Some(f) = nc_finals {
+                if !has(f, d) {
+                    let mut w2 = *wit;
+                    w2.moves[c as usize] = k;
+                    if nc_verify() {
+                        NC_STATS[usize::from(attack_part(&self.base, &w2).is_none())].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    out.push(k);
+                    ws.push(w2);
+                    cand_log::add(k, cand_log::FAST, tc);
+                    continue;
+                }
             }
             match oracle.map_or(Known::Nothing, |f| f(k)) {
                 Known::Refuted => {
@@ -1187,6 +1249,7 @@ impl StepState {
                 }
                 crate::legal::INC_STATS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
+            COMBAT_STATS[4 + combat].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut spec = self.spec;
             spec.moves[c as usize] = k;
             if last {
