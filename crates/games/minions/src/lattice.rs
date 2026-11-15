@@ -247,6 +247,49 @@ impl KeyIndex {
     }
 }
 
+/// (2026-11-15) One commitment mask's nogoods, sorted by their choice at the mask's lowest variable (`by1`) and at its
+/// second lowest (`by2`; empty for one-variable masks), as (choice, index) with indices ascending per choice: a node
+/// can only include (or be one short of) the nogoods agreeing with it at a variable it decides, so prep_begin reads
+/// one run instead of every nogood (they were ~255 per prepare on the 10x10 bench, 1.3% of them agreeing).
+struct NgGroup {
+    mask: KMask,
+    p1: u8,
+    p2: u8,
+    by1: Vec<(u8, u32)>,
+    by2: Vec<(u8, u32)>,
+}
+
+impl NgGroup {
+    fn new(mask: KMask) -> Self {
+        let p1 = mask.trailing_zeros() as u8;
+        let rest = mask & (mask - 1);
+        let p2 = if rest == 0 { u8::MAX } else { rest.trailing_zeros() as u8 };
+        NgGroup { mask, p1, p2, by1: Vec::new(), by2: Vec::new() }
+    }
+
+    fn insert(v: &mut Vec<(u8, u32)>, c: u8, i: u32) {
+        let at = v.partition_point(|x| x.0 <= c);
+        v.insert(at, (c, i));
+    }
+
+    /// The nogoods agreeing with `xk` at a pivot `xk` decides (all of them when the mask's one variable is the
+    /// undecided one).
+    fn run(&self, xk: &Key) -> &[(u8, u32)] {
+        let p = if xk.mask >> self.p1 & 1 != 0 {
+            self.p1
+        } else if self.p2 == u8::MAX {
+            return &self.by1;
+        } else {
+            self.p2
+        };
+        let v = if p == self.p1 { &self.by1 } else { &self.by2 };
+        let c = xk.get(p as usize);
+        let lo = v.partition_point(|x| x.0 < c);
+        let hi = lo + v[lo..].partition_point(|x| x.0 == c);
+        &v[lo..hi]
+    }
+}
+
 /// For each 10-bit group of a variable mask, the 6-bit fields it covers.
 const FIELD: [u64; 1024] = build_field();
 
@@ -997,7 +1040,7 @@ pub struct Lattice {
     nogoods: Vec<Key>,
     /// (2026-11-15) `nogoods` grouped by commitment mask (indices), so prep_begin's "inside or one short" test runs
     /// once per mask: a node's kids' nogoods share their parent's mask plus one variable.
-    ng_groups: Vec<(KMask, Vec<u32>)>,
+    ng_groups: Vec<NgGroup>,
     ng_index: HashMap<KMask, u32, FxBuild>,
     /// The mover can kill the enemy necromancer: the turn is terminal with
     /// this value and has no lattice.
@@ -2262,10 +2305,14 @@ impl Lattice {
         let i = self.nogoods.len() as u32;
         self.nogoods.push(g);
         let gi = *self.ng_index.entry(g.mask).or_insert_with(|| {
-            self.ng_groups.push((g.mask, Vec::new()));
+            self.ng_groups.push(NgGroup::new(g.mask));
             (self.ng_groups.len() - 1) as u32
         });
-        self.ng_groups[gi as usize].1.push(i);
+        let grp = &mut self.ng_groups[gi as usize];
+        NgGroup::insert(&mut grp.by1, g.get(grp.p1 as usize), i);
+        if grp.p2 != u8::MAX {
+            NgGroup::insert(&mut grp.by2, g.get(grp.p2 as usize), i);
+        }
     }
 
     /// List a node's children with their witnesses. False: none (dead).
@@ -2319,12 +2366,12 @@ impl Lattice {
         let mut refuted: Vec<(u8, u8)> = Vec::new();
         let mut hits: Vec<Key> = Vec::new();
         if fm {
-            for (mask, ids) in &self.ng_groups {
-                let extra = mask & !xk.mask;
+            for grp in &self.ng_groups {
+                let extra = grp.mask & !xk.mask;
                 if extra.count_ones() > 1 {
                     continue;
                 }
-                for &i in ids {
+                for &(_, i) in grp.run(&xk) {
                     let g = &self.nogoods[i as usize];
                     if !g.conflicts(&xk) {
                         if extra == 0 {
