@@ -2742,7 +2742,12 @@ pub static MOVE_PASS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::at
 
 /// Record a child's context (its witness at `base`).
 pub fn ctx_record(base: &MinionsState, wit: &TurnSpec, end: MinionsState) {
-    // STEPS_INC_VERIFY=1 (tests, benches): every incremental accept re-checked by the exact realizer
+    inc_verify(base, wit);
+    ctx_put(ctx_key(base, wit), end);
+}
+
+/// `STEPS_INC_VERIFY=1` (tests, benches): every incremental accept re-checked by the exact realizer.
+pub fn inc_verify(base: &MinionsState, wit: &TurnSpec) {
     static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *VERIFY.get_or_init(|| std::env::var("STEPS_INC_VERIFY").is_ok_and(|v| v == "1")) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -2752,7 +2757,6 @@ pub fn ctx_record(base: &MinionsState, wit: &TurnSpec, end: MinionsState) {
             eprintln!("INC_VERIFY: an incremental witness the exact realizer does not realize\n{}", base.render());
         }
     }
-    ctx_put(ctx_key(base, wit), end);
 }
 
 /// With `STEPS_INC_VERIFY=1`: incremental accepts the exact realizer confirmed, and those it did not.

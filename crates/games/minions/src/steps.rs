@@ -632,7 +632,10 @@ impl StepState {
     pub(crate) fn lattice_child(&self, v: u8, w: TurnSpec) -> StepState {
         let ictx = if nodectx_on() { self.child_ictx(v, &w) } else { None };
         let mut c = self.child_with(v, w);
-        c.ictx = ictx;
+        // only while the child is in the same turn with that witness (settling may start the next turn)
+        if ictx.is_some() && std::sync::Arc::ptr_eq(&c.base, &self.base) && c.witness == w {
+            c.ictx = ictx;
+        }
         c
     }
 
@@ -736,6 +739,7 @@ impl StepState {
         match self.resolve_witness() {
             Some(w) => {
                 self.witness = w;
+                self.ictx = None;
                 true
             }
             None => false,
@@ -881,6 +885,10 @@ impl StepState {
             None => self.compute_options(),
         };
         if let Some(i) = o.iter().position(|&x| x == v) {
+            // (2026-11-15) the node context belongs to the old witness
+            if w[i] != self.witness {
+                self.ictx = None;
+            }
             self.witness = w[i];
         }
         self.apply_step(v);
@@ -920,6 +928,7 @@ impl StepState {
         self.salt = src.salt;
         self.opts = None;
         self.witness = src.witness;
+        self.ictx.clone_from(&src.ictx);
     }
 
     /// [`Self::child`] without the option search: the witness is left as
@@ -1330,6 +1339,9 @@ impl StepState {
                     })
                 };
                 if let Some(w2) = r {
+                    if nodectx_on() {
+                        crate::legal::inc_verify(&self.base, &w2);
+                    }
                     out.push(k);
                     ws.push(w2);
                     cand_log::add(k, cand_log::FAST, tc);
