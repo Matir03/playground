@@ -3663,6 +3663,18 @@ impl Lattice {
             self.touched.len()
         };
         SCAN_VISITED.fetch_add(n_pos as u64, std::sync::atomic::Ordering::Relaxed);
+        // (2026-11-15) P's commitment fields per key word (as apply_log): the conflict test when nothing is missing
+        let mut pf = [0u64; WORDS];
+        let mut nw = 0;
+        {
+            let mut m = pk.mask;
+            while m != 0 {
+                pf[nw] = FIELD[(m & 1023) as usize];
+                m >>= PER_WORD;
+                nw += 1;
+            }
+        }
+        let (pf, pp) = (&pf[..nw], &pk.packed[..nw]);
         for q in 0..n_pos {
             let t = if indexed { pos[q] as usize } else { q };
             let (x, tk) = (self.touched[t], &self.tkeys[t]);
@@ -3670,7 +3682,16 @@ impl Lattice {
             // but at most one (a kid's commitment completing it), and
             // agreeing on the rest.
             let miss = pk.mask & !tk.mask;
-            if miss & miss.wrapping_sub(1) != 0 || tk.conflicts(&pk) {
+            if miss & miss.wrapping_sub(1) != 0 {
+                continue;
+            }
+            let clash = if miss == 0 {
+                let xp = &tk.packed[..nw];
+                pf.iter().zip(pp).zip(xp).any(|((&f, &a), &b)| (a ^ b) & f != 0)
+            } else {
+                tk.conflicts(&pk)
+            };
+            if clash {
                 continue;
             }
             let xn = &self.nodes[x as usize];
