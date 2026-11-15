@@ -8,7 +8,9 @@ import glob, sys, statistics as st, numpy as np
 sys.path.insert(0, '/home/matir/playground/python')
 import minions_t1tree as m
 N = 49
-D = '/home/matir/playground/data/models/minions/lattice537/deep/run32k/trees'
+import os
+D = os.environ.get('DEEP_TREES', '/home/matir/playground/data/models/minions/lattice537/deep/run32k/trees')
+ROOTS = os.environ.get('DEEP_ROOTS', 'deep_roots.txt')
 d = sys.argv[1]; prefix = sys.argv[2]
 runs = sorted(glob.glob(f'{d}/{prefix}_[0-9]'))
 
@@ -16,7 +18,7 @@ def dist(a, b):
     return sum(a[i] != b[i] or a[N + i] != b[N + i] for i in range(N))
 
 deep = {}
-for line in open(f'{d}/deep_roots.txt'):
+for line in open(f'{d}/{ROOTS}'):
     p = line.split()
     if len(p) < 3:
         continue
