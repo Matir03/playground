@@ -19,13 +19,25 @@ pub type Bb = u128;
 /// Every on-board cell set.
 pub const FULL: Bb = (1u128 << NUM_CELLS) - 1;
 
+/// (2026-11-15) `1 << i` by table: a variable 128-bit shift is a multi-instruction sequence on x86 and `bit` is on
+/// every hot path. Indexed by `i & 127`, the shift amount release builds use, so every `i` gives the same bit.
+static BITS: [Bb; 128] = {
+    let mut t = [0u128; 128];
+    let mut i = 0;
+    while i < 128 {
+        t[i] = 1u128 << i;
+        i += 1;
+    }
+    t
+};
+
 #[inline]
-pub const fn bit(i: u8) -> Bb {
-    1u128 << i
+pub fn bit(i: u8) -> Bb {
+    BITS[(i & 127) as usize]
 }
 
 #[inline]
-pub const fn has(b: Bb, i: u8) -> bool {
+pub fn has(b: Bb, i: u8) -> bool {
     b & bit(i) != 0
 }
 
