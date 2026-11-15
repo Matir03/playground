@@ -79,6 +79,12 @@ pub struct Root {
     /// The enemy necromancer's index (removing it wins at once) and ours.
     pub enemy_necro: Option<usize>,
     pub own_necro: Option<usize>,
+    /// (2026-11-15) Per friend: `reach` index of each hex (`u8::MAX`: none), and the hexes it reaches with no enemy
+    /// removed (a blocker set is empty).
+    di_of: Vec<[u8; NUM_CELLS]>,
+    free_bb: Vec<Bb>,
+    /// Per friend: `reach` indices of the hexes it reaches only with enemies removed.
+    blocked_di: Vec<Vec<u8>>,
 }
 
 fn insert_minimal(sets: &mut Vec<Bb>, b: Bb) {
@@ -150,11 +156,27 @@ impl Root {
         }
         let enemy_necro = enemies.iter().position(|e| e.unit.stats().necromancer);
         let own_necro = friends.iter().position(|f| f.unit.stats().necromancer);
-        Root { base: base.clone(), friends, enemies, enemy_at, friend_at, reach, at_cell, enemy_necro, own_necro }
+        let mut di_of = vec![[u8::MAX; NUM_CELLS]; friends.len()];
+        let mut free_bb = vec![0 as Bb; friends.len()];
+        let mut blocked_di = vec![Vec::new(); friends.len()];
+        for (f, ds) in reach.iter().enumerate() {
+            debug_assert!(ds.len() < u8::MAX as usize);
+            for (di, d) in ds.iter().enumerate() {
+                di_of[f][d.cell as usize] = di as u8;
+                if d.blockers.contains(&0) {
+                    free_bb[f] |= bit(d.cell);
+                } else {
+                    blocked_di[f].push(di as u8);
+                }
+            }
+        }
+        Root { base: base.clone(), friends, enemies, enemy_at, friend_at, reach, at_cell, enemy_necro, own_necro, di_of, free_bb, blocked_di }
     }
 
+    #[inline]
     fn dest_index(&self, f: usize, cell: u8) -> Option<usize> {
-        self.reach[f].iter().position(|d| d.cell == cell)
+        let d = self.di_of[f][cell as usize];
+        (d != u8::MAX).then_some(d as usize)
     }
 }
 
@@ -326,24 +348,36 @@ fn occ_on() -> bool {
 /// (relaxations): an attacker counted on several targets and hexes, uncommitted friends always able to step aside.
 /// [`occupancy_reject`]'s fixpoints, also used to narrow the slots of the other rejections ([`relaxed_slots`]).
 pub(crate) struct OccView {
-    /// Per friend: hexes of the enemies removable before it moves (its attack takes no part, it holds its hex).
-    before: Vec<Bb>,
-    /// Hexes of the enemies removable at all, and which friends can leave their hexes.
+    /// Per friend (`LEGAL_OCC_BEFORE=1` only): hexes of the enemies removable before it moves (its attack takes no
+    /// part, it holds its hex).
+    before: Option<Vec<Bb>>,
+    /// Hexes of the enemies removable at all, and which friends (bit per friend index) can leave their hexes.
     dead: Bb,
-    left: Vec<bool>,
+    left: u128,
+}
+
+impl OccView {
+    /// The enemies a slot of friend `f` on hex `h` may count as gone on its path.
+    #[inline]
+    fn open(&self, root: &Root, f: usize, h: u8) -> Bb {
+        match &self.before {
+            Some(b) if h != root.friends[f].cell => self.dead & b[f],
+            _ => self.dead,
+        }
+    }
+    #[inline]
+    fn has_left(&self, g: usize) -> bool {
+        self.left >> g & 1 != 0
+    }
 }
 
 fn occ_view(root: &Root, q: &Query) -> OccView {
     let nf = root.friends.len();
     // Removals possible before friend f moves: f's attack takes no part in them (a friend cannot move after
     // attacking) and f still stands on its hex. A slot of f off its own hex needs its path opened by those.
-    let all: Bb = !0;
-    let before: Vec<Bb> = if occ_before_on() {
-        (0..nf).map(|f| if root.reach[f].len() > 1 { occupancy_fix(root, q, Some(f), None).0 } else { 0 }).collect()
-    } else {
-        vec![all; nf]
-    };
-    let (dead, left) = occupancy_fix(root, q, None, Some(&before));
+    let before: Option<Vec<Bb>> = occ_before_on()
+        .then(|| (0..nf).map(|f| if root.reach[f].len() > 1 { occupancy_fix(root, q, Some(f), None).0 } else { 0 }).collect());
+    let (dead, left) = occupancy_fix(root, q, None, before.as_deref());
     OccView { before, dead, left }
 }
 
@@ -351,7 +385,7 @@ fn occupancy_reject(root: &Root, q: &Query, targets: &[(usize, Mode)], o: &OccVi
     if let Some(&(e, _)) = targets.iter().find(|&&(e, _)| !has(o.dead, root.enemies[e].cell)) {
         return Some(Reason::OccupiedTarget(e));
     }
-    (0..root.friends.len()).find(|&f| q.dest[f].is_some_and(|c| c != root.friends[f].cell) && !o.left[f]).map(Reason::OccupiedMover)
+    (0..root.friends.len()).find(|&f| q.dest[f].is_some_and(|c| c != root.friends[f].cell) && !o.has_left(f)).map(Reason::OccupiedMover)
 }
 
 /// `LEGAL_OCC_BEFORE=1`: [`occupancy_reject`] with the "removed before the attacker moves" refinement (one more
@@ -365,7 +399,8 @@ fn occ_before_on() -> bool {
 /// [`occupancy_reject`]'s least fixpoint: the hexes of the enemies that can be removed, and which friends can have
 /// left their hexes. `excl`: a friend that neither attacks nor leaves. `before[f]`: removals possible before friend
 /// `f` moves (a slot of `f` off its own hex needs its path blockers among them).
-fn occupancy_fix(root: &Root, q: &Query, excl: Option<usize>, before: Option<&[Bb]>) -> (Bb, Vec<bool>) {
+fn occupancy_fix(root: &Root, q: &Query, excl: Option<usize>, before: Option<&[Bb]>) -> (Bb, u128) {
+    // (2026-11-15) friend sets as bitmasks (friends < 128): the per-pass Vecs were a third of its cost
     let (ne, nf) = (root.enemies.len(), root.friends.len());
     let mut fin_of = [u8::MAX; NUM_CELLS];
     for (f, d) in q.dest.iter().enumerate() {
@@ -373,25 +408,47 @@ fn occupancy_fix(root: &Root, q: &Query, excl: Option<usize>, before: Option<&[B
             fin_of[c as usize] = f as u8;
         }
     }
-    let mut removed = vec![false; ne];
+    let xb: u128 = excl.map_or(0, |f| 1u128 << f);
+    let mut removed: u128 = 0;
     let mut dead: Bb = 0;
-    // left[f]: friend f can have left its turn-start hex
-    let mut left: Vec<bool> = (0..nf).map(|f| q.dest[f].is_none() && excl != Some(f)).collect();
-    let mover = |f: usize| q.dest[f].filter(|&c| c != root.friends[f].cell && excl != Some(f));
+    // movers: committed to leave their hex (and not excluded); left: can have left their turn-start hex
+    let mut movers: u128 = 0;
+    let mut left: u128 = 0;
+    for f in 0..nf {
+        match q.dest[f] {
+            None => left |= 1u128 << f,
+            Some(c) if c != root.friends[f].cell => movers |= 1u128 << f,
+            _ => {}
+        }
+    }
+    left &= !xb;
+    movers &= !xb;
+    // enemies still to decide (not committed to stay)
+    let mut todo: u128 = 0;
+    for e in 0..ne {
+        if q.fate[e] != Fate::Stay {
+            todo |= 1u128 << e;
+        }
+    }
     loop {
         let mut changed = false;
-        let ready: Vec<bool> = (0..nf)
-            .map(|f| {
-                mover(f).is_some_and(|c| {
-                    let open = before.map_or(dead, |b| dead & b[f]);
-                    root.dest_index(f, c).is_some_and(|di| root.reach[f][di].blockers.iter().any(|&b| b & !open == 0))
-                })
-            })
-            .collect();
-        for f in 0..nf {
-            if left[f] || !ready[f] {
-                continue;
+        let mut ready: u128 = 0;
+        let mut m = movers & !left;
+        while m != 0 {
+            let f = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let c = q.dest[f].expect("a mover");
+            let open = before.map_or(dead, |b| dead & b[f]);
+            if root.dest_index(f, c).is_some_and(|di| root.reach[f][di].blockers.iter().any(|&b| b & !open == 0)) {
+                ready |= 1u128 << f;
             }
+        }
+        // movers that have left stay ready
+        ready |= movers & left;
+        let mut m = ready & !left;
+        while m != 0 {
+            let f = m.trailing_zeros() as usize;
+            m &= m - 1;
             // the chain of friends standing on each next destination: it ends on a hex nobody holds, a friend that
             // has left, or back at `f` through ready movers (a rotation)
             let mut x = f;
@@ -399,24 +456,24 @@ fn occupancy_fix(root: &Root, q: &Query, excl: Option<usize>, before: Option<&[B
             for _ in 0..nf {
                 let c = q.dest[x].expect("a mover");
                 let g = root.friend_at[c as usize];
-                if g == u8::MAX || g as usize == x || g as usize == f || left[g as usize] {
+                if g == u8::MAX || g as usize == x || g as usize == f || left >> g & 1 != 0 {
                     ok = true;
                     break;
                 }
-                if !ready[g as usize] {
+                if ready >> g & 1 == 0 {
                     break;
                 }
                 x = g as usize;
             }
             if ok {
-                left[f] = true;
+                left |= 1u128 << f;
                 changed = true;
             }
         }
-        for e in 0..ne {
-            if removed[e] || q.fate[e] == Fate::Stay {
-                continue;
-            }
+        let mut t = todo & !removed;
+        while t != 0 {
+            let e = t.trailing_zeros() as usize;
+            t &= t - 1;
             let en = root.enemies[e];
             let (kl, un) = modes(q.fate[e], en.unit);
             let (mut total, mut uns) = (0u32, false);
@@ -424,32 +481,37 @@ fn occupancy_fix(root: &Root, q: &Query, excl: Option<usize>, before: Option<&[B
                 if h == NO_CELL {
                     continue;
                 }
+                let fh = fin_of[h as usize];
+                let g = root.friend_at[h as usize];
                 let mut best = 0u32;
                 for &(f, di) in &root.at_cell[h as usize] {
                     let (f, di) = (f as usize, di as usize);
-                    if excl == Some(f) || !attacks_from(root, q, f, h) || (fin_of[h as usize] != u8::MAX && fin_of[h as usize] as usize != f) {
+                    if xb >> f & 1 != 0 || !attacks_from(root, q, f, h) || (fh != u8::MAX && fh as usize != f) {
+                        continue;
+                    }
+                    if g != u8::MAX && g as usize != f && left >> g & 1 == 0 {
                         continue;
                     }
                     let open = if h == root.friends[f].cell { dead } else { before.map_or(dead, |b| dead & b[f]) };
                     if !root.reach[f][di].blockers.iter().any(|&b| b & !open == 0) {
                         continue;
                     }
-                    let g = root.friend_at[h as usize];
-                    if g != u8::MAX && g as usize != f && !left[g as usize] {
-                        continue;
-                    }
                     let u = root.friends[f].unit;
                     if un && can_unsummon(u, en.unit) {
                         uns = true;
+                        break;
                     }
                     if kl {
                         best = best.max(kill_dmg(u, en.unit));
                     }
                 }
+                if uns {
+                    break;
+                }
                 total += best;
             }
             if uns || (kl && total >= need(en.unit)) {
-                removed[e] = true;
+                removed |= 1u128 << e;
                 dead |= bit(en.cell);
                 changed = true;
             }
@@ -572,6 +634,7 @@ impl Flow {
 fn relaxed_slots(root: &Root, q: &Query, e: usize, mode: Mode, open_bb: Bb, stays: Bb, occ: Option<&OccView>, out: &mut Vec<(usize, u8, u32)>) {
     out.clear();
     let en = root.enemies[e];
+    let committed: Bb = q.dest.iter().flatten().fold(0, |b, &c| b | bit(c));
     for &h in &NEIGHBORS[en.cell as usize] {
         if h == NO_CELL || has(stays, h) {
             continue;
@@ -584,14 +647,14 @@ fn relaxed_slots(root: &Root, q: &Query, e: usize, mode: Mode, open_bb: Bb, stay
             // (2026-11-15) with the occupancy fixpoint: the path opened by removals possible before `f` moves, and the
             // friend on `h` (not `f`) able to leave
             if let Some(o) = occ {
-                let open = if h == root.friends[f].cell { o.dead } else { o.dead & o.before[f] };
+                let open = o.open(root, f, h);
                 let g = root.friend_at[h as usize];
-                if !root.reach[f][di].blockers.iter().any(|&b| b & !open == 0) || (g != u8::MAX && g as usize != f && !o.left[g as usize]) {
+                if !root.reach[f][di].blockers.iter().any(|&b| b & !open == 0) || (g != u8::MAX && g as usize != f && !o.has_left(g as usize)) {
                     continue;
                 }
             }
             // another committed friend ends on h: only it can use h
-            if q.dest.iter().enumerate().any(|(g, d)| g != f && *d == Some(h)) {
+            if has(committed, h) && q.dest[f] != Some(h) {
                 continue;
             }
             let u = root.friends[f].unit;
@@ -1692,8 +1755,7 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
         for &(f, h, d) in &sl {
             let Some(di) = root.dest_index(f, h) else { continue };
             let open = match cx.occ {
-                Some(o) if h != root.friends[f].cell => o.dead & o.before[f],
-                Some(o) => o.dead,
+                Some(o) => o.open(root, f, h),
                 None => cx.all_dead,
             };
             let a0 = s.alts.len();
@@ -1752,46 +1814,78 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
     // edge has no order. A friend's "move" exists if it attacks off its hex or is a committed mover; an uncommitted
     // non-attacker stepping aside adds no edge (a relaxation).
     fn ordered(cx: &Cx, s: &St) -> bool {
+        // (2026-11-15) the event graph as bitmasks (events = enemies then friends, < 128): `hard[v]` / `soft[v]` are
+        // the events v needs first. Some cycle has a hard edge iff some hard edge v -> u has u reaching v.
         let (root, q) = (cx.root, cx.q);
         let (ne, nf) = (root.enemies.len(), root.friends.len());
-        let mut dest: Vec<Option<u8>> = (0..nf).map(|f| q.dest[f].filter(|&c| c != root.friends[f].cell)).collect();
-        let mut deps: Vec<Vec<u16>> = vec![Vec::new(); ne + nf];
+        let mut hard = [0u128; 128];
+        let mut soft = [0u128; 128];
+        let mut dest = [u8::MAX; 128];
+        let mut chosen_f: u128 = 0;
         let mut any = false;
+        for f in 0..nf {
+            if let Some(c) = q.dest[f].filter(|&c| c != root.friends[f].cell) {
+                dest[f] = c;
+            }
+        }
+        let ev = |b: Bb| cells(b).fold(0u128, |m, c| m | 1u128 << root.enemy_at[c as usize]);
         for &(f, h, e, b) in &s.chosen {
+            chosen_f |= 1u128 << f;
             if h != root.friends[f].cell {
-                dest[f] = Some(h);
-                deps[e].push((ne + f) as u16);
-                deps[ne + f].extend(cells(b).map(|c| u16::from(root.enemy_at[c as usize])));
+                dest[f] = h;
+                hard[e] |= 1u128 << (ne + f);
+                hard[ne + f] |= ev(b);
                 any = true;
             }
         }
         for f in 0..nf {
-            let Some(c) = dest[f] else { continue };
-            if !s.chosen.iter().any(|x| x.0 == f) {
+            let c = dest[f];
+            if c == u8::MAX {
+                continue;
+            }
+            if chosen_f >> f & 1 == 0 {
                 if let Some(di) = root.dest_index(f, c) {
                     let common = root.reach[f][di].blockers.iter().filter(|&&b| b & !cx.all_dead == 0).fold(!0 as Bb, |a, &b| a & b);
                     if common != !0 && common != 0 {
-                        deps[ne + f].extend(cells(common).map(|x| u16::from(root.enemy_at[x as usize])));
+                        hard[ne + f] |= ev(common);
                         any = true;
                     }
                 }
             }
             let g = root.friend_at[c as usize];
-            if g != u8::MAX && g as usize != f && dest[g as usize].is_some() {
-                deps[ne + f].push((ne + g as usize) as u16 | SOFT);
+            if g != u8::MAX && g as usize != f && dest[g as usize] != u8::MAX {
+                soft[ne + f] |= 1u128 << (ne + g as usize);
             }
         }
         // only soft edges (moves onto movers' hexes): every cycle is a rotation
         if !any {
             return true;
         }
-        let d = Draft { fin: Vec::new(), attack: Vec::new(), removed: Vec::new(), taken: 0, deps };
-        for v in 0..ne + nf {
-            for &x in &d.deps[v] {
-                let (u, soft) = ((x & !SOFT) as usize, x & SOFT != 0);
-                // v needs u: a cycle exists if u (transitively) needs v, hard unless every edge is soft
-                if if soft { reaches_hard(&d, u, v) } else { reaches(&d, u, v) } {
+        let n = ne + nf;
+        for v in 0..n {
+            let mut hv = hard[v];
+            while hv != 0 {
+                let u = hv.trailing_zeros() as usize;
+                hv &= hv - 1;
+                if u == v {
                     return false;
+                }
+                // does u (transitively) need v?
+                let mut seen: u128 = 1u128 << u;
+                let mut front: u128 = 1u128 << u;
+                while front != 0 {
+                    let mut next: u128 = 0;
+                    let mut fr = front;
+                    while fr != 0 {
+                        let x = fr.trailing_zeros() as usize;
+                        fr &= fr - 1;
+                        next |= hard[x] | soft[x];
+                    }
+                    if next >> v & 1 != 0 {
+                        return false;
+                    }
+                    front = next & !seen;
+                    seen |= next;
                 }
             }
         }
@@ -1810,10 +1904,22 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
             }
             false
         }
+        // (2026-11-15) first every friend that can keep its own (or committed) hex, then augmenting paths for the rest
+        let mut rest: u128 = 0;
         for f in 0..cx.homes.len() {
             if s.used_f >> f & 1 != 0 {
                 continue;
             }
+            let c = cx.q.dest[f].unwrap_or(cx.root.friends[f].cell);
+            if has(cx.homes[f] & !s.used_h, c) && owner[c as usize] == u16::MAX {
+                owner[c as usize] = f as u16;
+            } else {
+                rest |= 1u128 << f;
+            }
+        }
+        while rest != 0 {
+            let f = rest.trailing_zeros() as usize;
+            rest &= rest - 1;
             s.nodes += 1;
             let mut seen: Bb = 0;
             if !aug(cx, s, f, &mut seen, &mut owner) {
@@ -1896,10 +2002,16 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
         .map(|f| match q.dest[f] {
             Some(c) => bit(c),
             None if win => 0,
-            None => root.reach[f]
-                .iter()
-                .filter(|d| !has(stays | committed, d.cell) && d.blockers.iter().any(|&b| b & !all_dead == 0))
-                .fold(0, |b, d| b | bit(d.cell)),
+            None => {
+                let mut h = root.free_bb[f];
+                for &di in &root.blocked_di[f] {
+                    let d = &root.reach[f][di as usize];
+                    if d.blockers.iter().any(|&b| b & !all_dead == 0) {
+                        h |= bit(d.cell);
+                    }
+                }
+                h & !(stays | committed)
+            }
         })
         .collect();
     let cx = Cx { root, q, all_dead, stays, occ, homes, win };
