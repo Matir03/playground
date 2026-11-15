@@ -39,6 +39,10 @@ pub struct T1Params {
     /// options can otherwise wander dead ends without end (2026-10-07: one
     /// grew a lattice past 88k nodes inside a single descent; match hangs).
     pub widen_budget: u32,
+    /// `t1x wms=M` (2026-11-14): each M ms of lattice time in a widening also counts as one expansion of
+    /// `widen_budget` (0: off). Some positions make the exact realizer ~100 ms per expansion (vs ~35 us), and a
+    /// count-only budget then lets a few in-flight widenings run for minutes (fixed root width hung a match).
+    pub widen_ms_work: f32,
     /// Children's priors from their energies (softmax of energy / temp)
     /// instead of their lattice paths' mean log prior. Needs a lattice-view
     /// net with an energy output; falls back while any child lacks one.
@@ -368,6 +372,7 @@ impl Default for T1Params {
             retries: 20,
             c2: 1.5,
             widen_budget: 1000,
+            widen_ms_work: 0.0,
             energy_prior: false,
             energy_temp: 1.0,
             value_prior_tau: 0.0,
@@ -1970,6 +1975,9 @@ impl Tier1 {
                         let dt = tl.elapsed().as_nanos() as u64;
                         self.stats.lat_ns += dt;
                         self.stats.lat_calls += 1;
+                        if self.params.widen_ms_work > 0.0 {
+                            vis.work += (dt as f64 / (f64::from(self.params.widen_ms_work) * 1e6)) as u32;
+                        }
                         let o = match &r {
                             Need::Expand(_) => 0,
                             Need::Value(_) => 1,

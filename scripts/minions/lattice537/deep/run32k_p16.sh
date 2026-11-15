@@ -7,10 +7,11 @@
 cd /home/matir/playground
 D=data/models/minions/lattice537; O=$D/deep/run32k_p16; mkdir -p $O
 source scripts/ort-env.sh > /dev/null 2>&1
+export PW_C=16 PW_ALPHA=0.5; source <(grep '^export' scripts/minions/lattice537/start_cycle.sh)   # production engine env
 export LATTICE_CUDA_GRAPH=1
 B=$O/bin/minions-engine; NET=$D/nets/gen1356
 SPEC="pw=16/0.5:quickp:t1x=bp=16+rp=0.25+rl=2+take=1:vprior=100:$NET"
-while ps -eo args | grep -q "^/bin/bash scripts/minions/lattice537/policy/frw_match.sh"; do sleep 30; done
+sleep 5; while ps -eo args | grep -q "^/bin/bash scripts/minions/lattice537/policy/frw_match.sh"; do sleep 30; done
 cat > $O/deep.json <<J
 {"positions": "../positions.bin", "net": "$NET", "spec": "$SPEC", "seed": 1, "inflight": 16, "threads": 5,
  "checkpoints": [800, 1600, 3200, 8000, 16000, 32000]}
