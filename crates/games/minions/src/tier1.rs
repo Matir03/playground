@@ -296,6 +296,10 @@ pub struct T1Params {
     /// (0: as `pw_c` / `pw_alpha`).
     pub pw_c_deep: f32,
     pub pw_alpha_deep: f32,
+    /// Root widenings are not visits (`t1x frw=1`, user 2026-11-14): a visit that only widened the root (the new
+    /// turn's value) is refunded to the budget, so a fixed root width (`pw=K/0` with `dc`/`da` below) is set up
+    /// for free and the budget goes to PUCT over it.
+    pub free_root_widen: bool,
     /// Thompson sampling from the --cdf head ([`crate::cdf`]; with `ts`): a
     /// child is drawn around its value for the parent's mover with the
     /// shape and spread of its CDF, shrunk by sqrt(k0 / (k0 + n - 1)); the
@@ -442,6 +446,7 @@ impl Default for T1Params {
             shrink_n0_deep: -1.0,
             shrink_est_min: 0,
             pw_c_deep: 0.0,
+            free_root_widen: false,
             pw_alpha_deep: 0.0,
             ts_cdf: None,
             bs_sd: 0.0,
@@ -2622,6 +2627,9 @@ impl Tier1 {
                         }
                         Need1::Wait => self.stats.waits += 1,
                         Need1::Done => {
+                            if self.params.free_root_widen && vis[i].widened_root {
+                                started -= 1;
+                            }
                             vis.swap_remove(i);
                             progressed = true;
                             continue;
@@ -2962,6 +2970,9 @@ impl Tier1 {
                     }
                     Need1::Wait => self.stats.waits += 1,
                     Need1::Done => {
+                        if self.params.free_root_widen && vis[i].widened_root {
+                            started -= 1;
+                        }
                         vis.swap_remove(i);
                         moved = true;
                         continue;
