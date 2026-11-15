@@ -2584,6 +2584,32 @@ fn relocate(s: &mut MinionsState, base: &MinionsState, o: u8, p: u8, d: u8) -> b
 /// move is taken back first ([`undo_move`]); if an undecided friend holds the hex, that friend's move is taken back,
 /// or it steps to an empty hex it can reach, or the two swap places (a two-cycle). `decided`: origins of the friends
 /// whose ends the node has fixed.
+/// [`move_try`]'s witness alone (the option's certificate; with node contexts the end position is rebuilt only for
+/// kids that become nodes): the common appends -- the plan leaves `o` where it stands, and it stays or `d` is a hex
+/// it can move to at the plan's end -- without copying or advancing the position. Same verdicts and witnesses.
+/// `fast`: [`move_fast_targets`] for `o` (the same for each of its candidates).
+pub fn move_try_spec(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb, fast: Bb) -> Option<TurnSpec> {
+    let d = MOVE_DEST[o as usize][k as usize];
+    if d != NO_CELL && has(fast, d) {
+        INC_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut w = *wit;
+        if k != 0 {
+            w.moves[o as usize] = k;
+        }
+        return Some(w);
+    }
+    move_try(base, wit, end, o, k, decided).map(|(w, _)| w)
+}
+
+/// The hexes [`move_try_spec`] accepts for `o` without a replay: none if the plan moves `o`; else its own hex and the
+/// hexes it can move to at the plan's end.
+pub fn move_fast_targets(wit: &TurnSpec, end: &MinionsState, o: u8) -> Bb {
+    if plan_pos(wit, o) != o {
+        return 0;
+    }
+    bit(o) | if end.can_move_piece(o) { end.move_target_bb(o) } else { 0 }
+}
+
 pub fn move_try(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb) -> Option<(TurnSpec, MinionsState)> {
     use std::sync::atomic::Ordering::Relaxed;
     let d = MOVE_DEST[o as usize][k as usize];

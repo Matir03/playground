@@ -1264,6 +1264,7 @@ impl StepState {
         if crate::legal::inc_on() && ictx.is_none() {
             crate::legal::INC_STATS[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        let mut fast_t: Option<Bb> = None;
         for k in 0..N_OFFSETS as u8 {
             let tc = crate::clock::Tick::now();
             let d = MOVE_DEST[c as usize][k as usize];
@@ -1318,10 +1319,17 @@ impl StepState {
                 Known::Nothing => {}
             }
             if let Some(end) = &ictx {
-                if let Some((w2, e2)) = crate::legal::move_try(&self.base, wit, end, c, k, self.friends[..self.idx].iter().fold(0, |b, &x| b | bit(x))) {
-                    if !nodectx_on() {
+                let decided = self.friends[..self.idx].iter().fold(0, |b, &x| b | bit(x));
+                let r = if nodectx_on() {
+                    let fast = *fast_t.get_or_insert_with(|| crate::legal::move_fast_targets(wit, end, c));
+                    crate::legal::move_try_spec(&self.base, wit, end, c, k, decided, fast)
+                } else {
+                    crate::legal::move_try(&self.base, wit, end, c, k, decided).map(|(w2, e2)| {
                         crate::legal::ctx_record(&self.base, &w2, e2);
-                    }
+                        w2
+                    })
+                };
+                if let Some(w2) = r {
                     out.push(k);
                     ws.push(w2);
                     cand_log::add(k, cand_log::FAST, tc);
