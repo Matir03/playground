@@ -3371,12 +3371,28 @@ impl Lattice {
                     if missing == 0 {
                         // (2026-11-15) `kid`'s missing == 0 case inlined, cheap filters first (same additions in
                         // the same order)
-                        // (no `allowed` test: a variable with no live kid at P has no slot either)
-                        for (i, k) in xn.kids.iter().enumerate() {
-                            let sl = slot[k.var as usize * 64 + k.choice as usize];
-                            if sl != u16::MAX && alive(i, k) {
-                                st.kids[sl as usize].0 += 1.0;
-                                st.kids[sl as usize].1 += f64::from(k.v);
+                        // (2026-11-15) kids are sorted by variable: skip whole variables P has no live kid for (93% of
+                        // the kids scanned on the 10x10 bench) on their variable alone (a variable with no live kid at P has
+                        // no slot either; same additions in the same order)
+                        let ks = &xn.kids[..];
+                        let mut i = 0;
+                        while i < ks.len() {
+                            let v = ks[i].var;
+                            if allowed & ((1 as KMask) << v) == 0 {
+                                i += 1;
+                                while i < ks.len() && ks[i].var == v {
+                                    i += 1;
+                                }
+                                continue;
+                            }
+                            while i < ks.len() && ks[i].var == v {
+                                let k = &ks[i];
+                                let sl = slot[v as usize * 64 + k.choice as usize];
+                                if sl != u16::MAX && alive(i, k) {
+                                    st.kids[sl as usize].0 += 1.0;
+                                    st.kids[sl as usize].1 += f64::from(k.v);
+                                }
+                                i += 1;
                             }
                         }
                     } else {
@@ -3555,14 +3571,29 @@ impl Lattice {
                 }
                 if xn.expanded && xn.kid_n > 0 {
                     credit(&mut st, xk, extra, f64::from(xn.kid_n), xn.kid_w);
-                    for kid in &xn.kids {
-                        if kid.dead || allowed & (1 << kid.var) == 0 {
+                    // whole variables P has no live kid for skipped on their variable alone (as in apply_log)
+                    let ks = &xn.kids[..];
+                    let mut i = 0;
+                    while i < ks.len() {
+                        let v = ks[i].var;
+                        if allowed & ((1 as KMask) << v) == 0 {
+                            i += 1;
+                            while i < ks.len() && ks[i].var == v {
+                                i += 1;
+                            }
                             continue;
                         }
-                        let s = slot[kid.var as usize * 64 + kid.choice as usize];
-                        if s != u16::MAX {
-                            st.kids[s as usize].0 += 1.0;
-                            st.kids[s as usize].1 += f64::from(kid.v);
+                        while i < ks.len() && ks[i].var == v {
+                            let kid = &ks[i];
+                            i += 1;
+                            if kid.dead {
+                                continue;
+                            }
+                            let s = slot[v as usize * 64 + kid.choice as usize];
+                            if s != u16::MAX {
+                                st.kids[s as usize].0 += 1.0;
+                                st.kids[s as usize].1 += f64::from(kid.v);
+                            }
                         }
                     }
                 }
