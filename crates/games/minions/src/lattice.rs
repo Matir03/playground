@@ -1136,7 +1136,9 @@ pub struct Lattice {
     /// (`var * 64 + choice`), ascending. A node's full scan needs only the
     /// nodes holding all but at most one of its commitments, so with two
     /// or more it walks the union of its two shortest lists.
-    cidx: HashMap<u16, Vec<u32>, FxBuild>,
+    /// (2026-11-16) indexed `[var][choice]` directly (rows grown on first use; a hash map keyed `var * 64 + choice`
+    /// before)
+    cidx: Vec<Vec<Vec<u32>>>,
     /// Touched positions listed in `cidx` so far (caught up before each
     /// indexed scan).
     cidx_n: usize,
@@ -1433,14 +1435,20 @@ fn check_stats() -> bool {
 }
 
 /// List `key`'s commitments at touched position `pos` in `cidx`.
-fn index_key(cidx: &mut HashMap<u16, Vec<u32>, FxBuild>, key: &Key, pos: u32) {
+fn index_key(cidx: &mut Vec<Vec<Vec<u32>>>, key: &Key, pos: u32) {
     let mut m = key.mask;
     while m != 0 {
         let v = m.trailing_zeros() as usize;
         m &= m - 1;
-        cidx.entry((v * 64 + key.get(v) as usize) as u16)
-            .or_default()
-            .push(pos);
+        let c = key.get(v) as usize;
+        if cidx.len() <= v {
+            cidx.resize_with(v + 1, Vec::new);
+        }
+        let row = &mut cidx[v];
+        if row.len() <= c {
+            row.resize_with(c + 1, Vec::new);
+        }
+        row[c].push(pos);
     }
 }
 
@@ -2019,8 +2027,8 @@ impl Lattice {
             }
         }
         out[13] += (self.tkeys.capacity() * std::mem::size_of::<Key>()) as f64
-            + self.cidx.capacity() as f64 * 40.0
-            + self.cidx.values().map(|v| v.capacity() * 4).sum::<usize>() as f64;
+            + (self.cidx.capacity() * 24) as f64
+            + self.cidx.iter().map(|r| r.capacity() * 24 + r.iter().map(|v| v.capacity() * 4).sum::<usize>()).sum::<usize>() as f64;
         out[14] += (self.q_ewma.capacity() * 16 + self.sink_fb.capacity() * 12) as f64;
 
         out[7] += trunk_bytes(&self.trunk);
@@ -2037,7 +2045,7 @@ impl Lattice {
             index: KeyIndex::default(),
             touched: Vec::new(),
             tkeys: Vec::new(),
-            cidx: HashMap::default(),
+            cidx: Vec::new(),
             cidx_n: 0,
             var_of: [u8::MAX; NUM_CELLS],
             n_fm: 0,
@@ -3899,7 +3907,8 @@ impl Lattice {
             for v in kbits(m) {
                 let l = self
                     .cidx
-                    .get(&((v * 64 + pk.get(v) as usize) as u16))
+                    .get(v)
+                    .and_then(|r| r.get(pk.get(v) as usize))
                     .map_or(EMPTY, |x| x.as_slice());
                 if l.len() < la {
                     (b, lb) = (a, la);
