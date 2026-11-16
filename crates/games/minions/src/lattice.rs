@@ -6896,8 +6896,12 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
                 .filter(|&&c| only.map_or(true, |o| o == c))
             {
                 let v = var_of[c as usize] as usize;
+                // (2026-11-16) this variable's refuted choices as a mask (choices < 64; the list was searched per
+                // candidate)
+                let rm: u64 = refuted.iter().filter(|r| usize::from(r.0) == v).fold(0, |m, r| m | 1u64 << (r.1 & 63));
+                debug_assert!(refuted.iter().all(|r| r.1 < 64));
                 let oracle = |choice: u8| -> crate::steps::Known {
-                    if refuted.contains(&(v as u8, choice)) {
+                    if choice < 64 && rm >> choice & 1 != 0 {
                         crate::steps::Known::Refuted
                     } else if let Some(w) = hits.iter().find(|w| w.get(v) == choice) {
                         crate::steps::Known::Witness(ctx.key_witness(w))
@@ -6907,7 +6911,7 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
                 };
                 // (2026-11-15) nothing known about this variable (the usual case): no oracle to ask per candidate (the
                 // same as one answering Nothing)
-                let (o, w) = if hits.is_empty() && !refuted.iter().any(|r| usize::from(r.0) == v) {
+                let (o, w) = if hits.is_empty() && rm == 0 {
                     work.options_of(c, None)
                 } else {
                     work.options_of(c, Some(&oracle))
