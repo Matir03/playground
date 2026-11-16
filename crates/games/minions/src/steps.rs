@@ -234,7 +234,12 @@ fn could_attack(base: &MinionsState, c: u8, enemies: Bb) -> bool {
     } else {
         bitboard::reachable(bit(c), st.speed, FULL)
     };
-    bitboard::cells(enemies)
+    // (2026-11-15) one flood fill from `from` for the enemies outside it (some hex of `from` within range); only an
+    // enemy inside `from` needs another hex of it, tested alone (was a flood fill per enemy)
+    if enemies & !from & bitboard::reachable(from, st.range, FULL) != 0 {
+        return true;
+    }
+    bitboard::cells(enemies & from)
         .any(|e| from & bitboard::reachable(bit(e), st.range, FULL) & !bit(e) != 0)
 }
 
@@ -5425,15 +5430,8 @@ fn attackers(
     block: Bb,
     open: Bb,
 ) -> Vec<(u8, Unit, Bb)> {
-    let mut staying_enemies: Bb = 0;
-    for e in 0..NUM_CELLS as u8 {
-        if base.piece_at(e).is_some_and(|(sd, _)| sd != 0)
-            && spec.targets[e as usize] == TARGET_STAY
-            && !has(open, e)
-        {
-            staying_enemies |= bit(e);
-        }
-    }
+    // (2026-11-15) by side bitboards and a byte compare (two loops over every cell before)
+    let staying_enemies: Bb = side_bb(base, 1) & crate::game::byte_mask(&spec.targets, TARGET_STAY, TARGET_STAY) & !open;
     let mut claimed: Bb = 0;
     for &f in decided {
         let k = spec.moves[f as usize];
@@ -5444,11 +5442,9 @@ fn attackers(
         });
     }
     let mut out = Vec::with_capacity(decided.len() + 4);
-    for c in 0..NUM_CELLS as u8 {
-        let Some((sd, u)) = base.piece_at(c) else {
-            continue;
-        };
-        if sd != 0 || !base.can_attack_piece(c, u) {
+    for c in bitboard::cells(side_bb(base, 0)) {
+        let (_, u) = base.piece_at(c).expect("own unit");
+        if !base.can_attack_piece(c, u) {
             continue;
         }
         let st = u.stats();
