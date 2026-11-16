@@ -1342,6 +1342,23 @@ struct Delta {
     /// [`Tag::Drop`] / [`Tag::Unkid`]: the kid's index.
     kid: u16,
     tag: Tag,
+    /// (2026-11-16, in the padding byte) the node's choices at variables 0..4, two bits each ([`low_sig`]): lets a
+    /// stats scan pass most conflicting entries without reading the node.
+    sig: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<Delta>() == 12);
+
+/// Variables 0..4 of `k`, two bits each: the choice when decided and below 3, else 3 (unknown). Two keys conflict
+/// whenever a lane both know (not 3 in `a`, P's own mask for `b`) differs.
+#[inline]
+fn low_sig(k: &Key) -> u8 {
+    let mut s = 0u8;
+    for v in 0..4 {
+        let c = if k.mask >> v & 1 != 0 { k.get(v) } else { 3 };
+        s |= c.min(3) << (2 * v);
+    }
+    s
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
@@ -3291,11 +3308,13 @@ impl Lattice {
         if self.dlog.len() % 64 == 0 {
             self.dskip.push((0, 0, u32::MAX));
         }
+        let sig = low_sig(&self.nodes[x as usize].key);
         self.dlog.push(Delta {
             node: x,
             x: val,
             kid,
             tag,
+            sig,
         });
         self.dseq0 + self.dlog.len() as u64 - 1
     }
@@ -3694,6 +3713,13 @@ impl Lattice {
             }
         }
         let (pf, pp) = (&pf[..nw], &pk.packed[..nw]);
+        // (2026-11-16) P's known lanes of [`low_sig`]: an entry whose node decides one of them differently conflicts
+        // with P (skipped below on every path), found without reading the node
+        let psig = low_sig(&pk);
+        let pknown: u8 = {
+            let u = psig & (psig >> 1) & 0x55;
+            !(u | u << 1)
+        };
         // (2026-11-15) the entries by bit iteration over [`Lattice::dskip`]: no Nop, and a VlDownC only when this
         // cache read its VlUp (x < start; else the pair cancels for it)
         let len = self.dlog.len();
@@ -3726,6 +3752,13 @@ impl Lattice {
                 let j = base + b - start;
                 let d = &self.dlog[base + b];
                 debug_assert!(d.tag != Tag::Nop && (d.tag != Tag::VlDownC || (d.x as usize) < start));
+                {
+                    let u = d.sig & (d.sig >> 1) & 0x55;
+                    if (d.sig ^ psig) & pknown & !(u | u << 1) != 0 {
+                        debug_assert!(self.nodes[d.node as usize].key.conflicts(&pk));
+                        continue;
+                    }
+                }
                 let xn = &self.nodes[d.node as usize];
                 let xk = &xn.key;
                 let missing = pk.mask & !xk.mask;
