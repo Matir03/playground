@@ -1064,9 +1064,15 @@ pub(crate) fn declared_cycles(
     me: u8,
 ) -> Vec<MinionsMove> {
     let mut out = Vec::new();
+    // (2026-11-16) a cycle is emitted only on `me`'s turn; and only cells with a pending move start one (found by
+    // one SIMD mask, ascending as the loop over every cell was)
+    if s.side != me {
+        return out;
+    }
     let mut done: Bb = 0;
-    for o in 0..NUM_CELLS as u8 {
-        if want[o as usize] == NO_CELL || has(done, o) {
+    let pending = !crate::game::byte_mask(want, NO_CELL, NO_CELL) & crate::bitboard::FULL;
+    for o in crate::bitboard::cells(pending) {
+        if has(done, o) {
             continue;
         }
         // On the stack: this runs for every pending move.
@@ -1083,7 +1089,7 @@ pub(crate) fn declared_cycles(
             x = want[x as usize];
         }
         let cyc = &buf[..len];
-        if x == o && cyc.len() >= 2 && s.side == me && s.cycle_ok(cyc) {
+        if x == o && cyc.len() >= 2 && s.cycle_ok(cyc) {
             for &c in cyc {
                 done |= bit(c);
             }
