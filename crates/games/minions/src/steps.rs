@@ -1340,6 +1340,8 @@ impl StepState {
         // (2026-11-15) the candidate offsets as a mask from the reachable hexes (and the witness's own choice, which
         // passes without reach), walked in offset order: the same candidates as testing all 37 offsets
         const _: () = assert!(N_OFFSETS <= 64);
+        // (2026-11-15) the decided friends, once per call (it was rebuilt per candidate)
+        let decided: Bb = self.friends[..self.idx].iter().fold(0, |b, &x| b | bit(x));
         let mut km: u64 = 0;
         for d in bitboard::cells(reach) {
             let o = crate::turn::MOVE_OFF[c as usize][d as usize];
@@ -1417,7 +1419,6 @@ impl StepState {
                     cand_log::add(k, cand_log::FAST, tc);
                     continue;
                 }
-                let decided = self.friends[..self.idx].iter().fold(0, |b, &x| b | bit(x));
                 let r = if nodectx_on() {
                     crate::legal::move_try_f(&self.base, wit, end, c, k, decided, fast_t)
                 } else {
