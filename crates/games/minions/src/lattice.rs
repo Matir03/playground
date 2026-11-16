@@ -2763,13 +2763,23 @@ impl Lattice {
                     }
                 }
             }
+            // (2026-11-16) only the classes seen here (adding zero is a no-op; ticks_to_ns(0) is 0): two atomic adds and a
+            // conversion per class per node before
             for (a, b) in WIT_CLASS.iter().zip(cls) {
-                a[0].fetch_add(b[0], Relaxed);
-                a[1].fetch_add(crate::clock::ticks_to_ns(b[1]), Relaxed);
+                if b[0] != 0 {
+                    a[0].fetch_add(b[0], Relaxed);
+                    if b[1] != 0 {
+                        a[1].fetch_add(crate::clock::ticks_to_ns(b[1]), Relaxed);
+                    }
+                }
             }
-            inh[1] = crate::clock::ticks_to_ns(inh[1]);
-            for (a, b) in WIT_INHERIT.iter().zip(inh) {
-                a.fetch_add(b, Relaxed);
+            if inh[0] != 0 {
+                inh[1] = crate::clock::ticks_to_ns(inh[1]);
+                for (a, b) in WIT_INHERIT.iter().zip(inh) {
+                    if b != 0 {
+                        a.fetch_add(b, Relaxed);
+                    }
+                }
             }
         }
         // (2026-11-15) sort an index permutation, not the 300-byte (Kid, TurnSpec) tuples (callgrind: the sort and
