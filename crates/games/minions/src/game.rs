@@ -233,7 +233,7 @@ fn cell_unit(c: u8) -> Unit {
 /// (the exact search's move generation calls this per node), a scalar loop
 /// elsewhere.
 #[inline]
-fn byte_mask(cells: &[u8; NUM_CELLS], lo: u8, hi: u8) -> u128 {
+pub(crate) fn byte_mask(cells: &[u8; NUM_CELLS], lo: u8, hi: u8) -> u128 {
     // u128 since 2026-11-10 (board10: 100 cells)
     const _: () = assert!(NUM_CELLS <= 128);
     let mut m = 0u128;

@@ -1233,12 +1233,8 @@ impl StepState {
         let (_, u) = self.base.piece_at(c).expect("friend");
         let st = u.stats();
         let enemies = side_bb(&self.base, 1);
-        let mut staying_enemies: Bb = 0;
-        for e in bitboard::cells(enemies) {
-            if self.spec.targets[e as usize] == TARGET_STAY {
-                staying_enemies |= bit(e);
-            }
-        }
+        // (2026-11-15) by SIMD byte compares over the target array (a loop over the enemies before)
+        let staying_enemies: Bb = crate::game::byte_mask(&self.spec.targets, TARGET_STAY, TARGET_STAY) & enemies;
         // Friendly origins already committed to staying.
         let mut stayers: Bb = 0;
         for &f in &self.friends[..self.idx] {
@@ -1260,9 +1256,8 @@ impl StepState {
         let blocked = self.claimed | staying_enemies | stayers;
         // Combat relevance (2026-11-15 measurement for the user's move-ordering split): the unit can reach a hex next
         // to an enemy committed to removal (then it may attack, or hold a hex an attacker needs).
-        let removal: Bb = bitboard::cells(enemies)
-            .filter(|&e| matches!(self.spec.targets[e as usize], TARGET_KILL | TARGET_UNSUMMON))
-            .fold(0, |b, e| b | bit(e));
+        const _: () = assert!(TARGET_UNSUMMON == TARGET_KILL + 1);
+        let removal: Bb = crate::game::byte_mask(&self.spec.targets, TARGET_KILL, TARGET_UNSUMMON) & enemies;
         let combat = usize::from(reach & bitboard::dilate(removal) == 0);
         COMBAT_STATS[combat].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // STEPS_NC=1 (2026-11-15, the user's move-ordering split): a non-combat unit (it cannot reach a hex next to an
