@@ -174,6 +174,36 @@ static KBITS: [KMask; MAX_VARS] = {
 fn kbit(v: u8) -> KMask {
     KBITS[v as usize & (MAX_VARS - 1)]
 }
+
+/// (2026-11-15) The variables of a [`KMask`], ascending, by 64-bit halves (u128 trailing_zeros and `m &= m - 1` are
+/// multi-instruction sequences).
+#[derive(Clone, Copy)]
+struct KBits(u64, u64);
+
+impl Iterator for KBits {
+    type Item = usize;
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        if self.0 != 0 {
+            let v = self.0.trailing_zeros() as usize;
+            self.0 &= self.0 - 1;
+            Some(v)
+        } else if self.1 != 0 {
+            let v = self.1.trailing_zeros() as usize;
+            self.1 &= self.1 - 1;
+            Some(64 + v)
+        } else {
+            None
+        }
+    }
+}
+
+#[inline]
+fn kbits(m: KMask) -> KBits {
+    #[allow(clippy::unnecessary_cast)]
+    let m = m as u128;
+    KBits(m as u64, (m >> 64) as u64)
+}
 /// Per variable: its key word and bit shift.
 const FIELD_AT: [(u8, u8); MAX_VARS] = {
     let mut t = [(0u8, 0u8); MAX_VARS];
@@ -3424,10 +3454,8 @@ impl Lattice {
         // Credit P's kids for an atom at commitments `xk` (the variables
         // decided there but not at P).
         let credit = |kids: &mut Vec<(f64, f64)>, xk: &Key, cn: f64, cw: f64| {
-            let mut e = xk.mask & !pk.mask & allowed;
-            while e != 0 {
-                let v = e.trailing_zeros() as usize;
-                e &= e - 1;
+            let e = xk.mask & !pk.mask & allowed;
+            for v in kbits(e) {
                 let s = slot[v * 64 + xk.get(v) as usize];
                 if s != u16::MAX {
                     kids[s as usize].0 += cn;
@@ -3512,10 +3540,8 @@ impl Lattice {
                     // (2026-11-15) two or three passes over the same kids: their slots once (same additions, same order)
                     let mut sl = [0u16; MAX_VARS];
                     let mut ns = 0;
-                    let mut e = xk.mask & !pk.mask & allowed;
-                    while e != 0 {
-                        let v = e.trailing_zeros() as usize;
-                        e &= e - 1;
+                    let e = xk.mask & !pk.mask & allowed;
+                    for v in kbits(e) {
                         let s = slot[v * 64 + xk.get(v) as usize];
                         if s != u16::MAX {
                             sl[ns] = s;
@@ -3599,11 +3625,10 @@ impl Lattice {
                             // of others; a variable with no live kid at P has no slot either): kids are sorted by variable,
                             // so each such variable's run is found by a search (same additions in the same order)
                             let ks = &xn.kids[..];
-                            let mut m = allowed & xn.kvars;
+                            let m = allowed & xn.kvars;
                             let mut i = 0;
-                            while m != 0 {
-                                let v = m.trailing_zeros() as u8;
-                                m &= m - 1;
+                            for v in kbits(m) {
+                                let v = v as u8;
                                 i += ks[i..].partition_point(|k| k.var < v);
                                 while i < ks.len() && ks[i].var == v {
                                     let k = &ks[i];
@@ -3677,12 +3702,10 @@ impl Lattice {
             },
         };
         let slot = &*slot_m;
-        let credit = |st: &mut Stats, x: &Key, mut extra: KMask, cn: f64, cw: f64| {
+        let credit = |st: &mut Stats, x: &Key, extra: KMask, cn: f64, cw: f64| {
             st.n += cn;
             st.w += cw;
-            while extra != 0 {
-                let v = extra.trailing_zeros() as usize;
-                extra &= extra - 1;
+            for v in kbits(extra) {
                 let s = slot[v * 64 + x.get(v) as usize];
                 if s != u16::MAX {
                     st.kids[s as usize].0 += cn;
@@ -3701,10 +3724,8 @@ impl Lattice {
             const EMPTY: &[u32] = &[];
             let (mut a, mut b): (&[u32], &[u32]) = (&[], &[]);
             let (mut la, mut lb) = (usize::MAX, usize::MAX);
-            let mut m = pk.mask;
-            while m != 0 {
-                let v = m.trailing_zeros() as usize;
-                m &= m - 1;
+            let m = pk.mask;
+            for v in kbits(m) {
                 let l = self
                     .cidx
                     .get(&((v * 64 + pk.get(v) as usize) as u16))
@@ -3785,10 +3806,8 @@ impl Lattice {
                     );
                     st.qn += cn;
                     st.qw += cw;
-                    let mut e = extra;
-                    while e != 0 {
-                        let v = e.trailing_zeros() as usize;
-                        e &= e - 1;
+                    let e = extra;
+                    for v in kbits(e) {
                         let s = slot[v * 64 + xk.get(v) as usize];
                         if s != u16::MAX {
                             st.qkids[s as usize].0 += cn;
@@ -3800,10 +3819,8 @@ impl Lattice {
                     let (cn, cw) = (f64::from(xn.ret_n), xn.ret_w);
                     st.sn += cn;
                     st.sw += cw;
-                    let mut e = extra;
-                    while e != 0 {
-                        let v = e.trailing_zeros() as usize;
-                        e &= e - 1;
+                    let e = extra;
+                    for v in kbits(e) {
                         let s = slot[v * 64 + xk.get(v) as usize];
                         if s != u16::MAX {
                             st.skids[s as usize].0 += cn;
@@ -3815,11 +3832,10 @@ impl Lattice {
                     credit(&mut st, xk, extra, f64::from(xn.kid_n), xn.kid_w);
                     // only the variables P has a live kid for (as in apply_log)
                     let ks = &xn.kids[..];
-                    let mut m = allowed & xn.kvars;
+                    let m = allowed & xn.kvars;
                     let mut i = 0;
-                    while m != 0 {
-                        let v = m.trailing_zeros() as u8;
-                        m &= m - 1;
+                    for v in kbits(m) {
+                        let v = v as u8;
                         i += ks[i..].partition_point(|k| k.var < v);
                         while i < ks.len() && ks[i].var == v {
                             let kid = &ks[i];
