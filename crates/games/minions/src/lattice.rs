@@ -738,6 +738,24 @@ fn diff_array(a: usize, ba: &[u8; NUM_CELLS], xa: &[u8; NUM_CELLS], ov: Option<(
     }
 }
 
+/// A witness's array `a` (moves, targets, spawns).
+#[inline]
+fn spec_arr(t: &mut TurnSpec, a: usize) -> &mut [u8; NUM_CELLS] {
+    match a {
+        0 => &mut t.moves,
+        1 => &mut t.targets,
+        _ => &mut t.spawns,
+    }
+}
+
+/// (2026-11-16) A witness's bytes, for whole-spec compares (one memcmp instead of one per array).
+#[inline]
+fn spec_bytes(s: &TurnSpec) -> &[u8; 3 * NUM_CELLS] {
+    const _: () = assert!(std::mem::size_of::<TurnSpec>() == 3 * NUM_CELLS && std::mem::align_of::<TurnSpec>() == 1);
+    // SAFETY: TurnSpec is three u8 arrays (size and alignment asserted): no padding, every byte initialized.
+    unsafe { &*(s as *const TurnSpec as *const [u8; 3 * NUM_CELLS]) }
+}
+
 /// [`spec_diff`] against `base` with one byte overridden (`(array, cell, value)`; arrays moves, targets, spawns);
 /// true when anything differs. (2026-11-15) Each array's equality by slice compares (memcmp), and only the unequal
 /// arrays diffed, the override applied in place (same bytes in the same order as diffing the overridden copy).
@@ -2731,6 +2749,9 @@ impl Lattice {
         // its kids sharing the verdict and the diff bytes
         let mut memo: Vec<Option<(bool, u16, u32)>> =
             if stage == Stage::Spawns && wits.len() == 1 { vec![None; wits[0].len()] } else { Vec::new() };
+        // (2026-11-16) the own witness with the kid's choice patched in, compared whole (one 300-byte memcmp; equal
+        // for over half the kids); only unequal kids are diffed
+        let mut sw = own;
         for (i, &j) in ord.iter().enumerate() {
             let (k, w) = (&kids[j as usize], wit(j));
             // the kid's base is the own witness with its choice swapped in (as `swapped`)
@@ -2744,7 +2765,16 @@ impl Lattice {
                 Some(m) => m,
                 None => {
                     let at = diff.len();
-                    let differs = spec_diff_swap(&own, swap, w, |x| diff.push(arena, x));
+                    let same_whole = match swap {
+                        Some((a, c, v)) => {
+                            let old = std::mem::replace(&mut spec_arr(&mut sw, a)[c], v);
+                            let eq = spec_bytes(&sw) == spec_bytes(w);
+                            spec_arr(&mut sw, a)[c] = old;
+                            eq
+                        }
+                        None => spec_bytes(&own) == spec_bytes(w),
+                    };
+                    let differs = !same_whole && spec_diff_swap(&own, swap, w, |x| diff.push(arena, x));
                     let m = (differs, (diff.len() - at) as u16, at as u32);
                     if let Some(slot) = memo.get_mut(b) {
                         *slot = Some(m);
