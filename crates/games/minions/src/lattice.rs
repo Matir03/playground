@@ -6941,12 +6941,18 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
             let cells = st.undecided().iter().filter(|&&c| only.map_or(true, |o| o == c)).count();
             kids.reserve_exact(cells * o.len());
             wloc.reserve_exact(cells * o.len());
+            // (2026-11-16) a spawn cell's variable is n_fm + its rank among the (distinct) spawn cells: one bitboard and
+            // a popcount per cell (var_index counted the whole list per cell)
+            debug_assert_eq!(st.stage, Stage::Spawns);
+            use crate::bitboard::{bit, Bb};
+            let sbb: Bb = st.spawn_cells.iter().fold(0, |b, &x| b | bit(x));
             for &c in st
                 .undecided()
                 .iter()
                 .filter(|&&c| only.map_or(true, |o| o == c))
             {
-                let v = var_index(var_of, n_fm, st, c);
+                let v = n_fm + (sbb & (bit(c) - 1)).count_ones() as usize;
+                debug_assert_eq!(v, var_index(var_of, n_fm, st, c));
                 if v >= MAX_VARS {
                     return PrepOut {
                         kids,
