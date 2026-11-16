@@ -1165,6 +1165,8 @@ pub struct Lattice {
     /// in one contiguous sweep and loads only the nodes that pass (the
     /// nodes themselves are large and scattered).
     tkeys: Vec<Key>,
+    /// (2026-11-16) [`low_sig`] of each `tkeys` entry: full scans pass most conflicting positions on one byte.
+    tsig: Vec<u8>,
     /// Incremental stats only: positions in `touched` by commitment
     /// (`var * 64 + choice`), ascending. A node's full scan needs only the
     /// nodes holding all but at most one of its commitments, so with two
@@ -2095,6 +2097,7 @@ impl Lattice {
             index: KeyIndex::default(),
             touched: Vec::new(),
             tkeys: Vec::new(),
+            tsig: Vec::new(),
             cidx: Vec::new(),
             cidx_n: 0,
             var_of: [u8::MAX; NUM_CELLS],
@@ -3291,6 +3294,7 @@ impl Lattice {
             node.ever = true;
             self.touched.push(n);
             self.tkeys.push(node.key);
+            self.tsig.push(low_sig(&node.key));
         }
         node.n += 1;
         node.w += f64::from(v);
@@ -4003,9 +4007,21 @@ impl Lattice {
             }
         }
         let (pf, pp) = (&pf[..nw], &pk.packed[..nw]);
+        let psig = low_sig(&pk);
+        let pknown: u8 = {
+            let u = psig & (psig >> 1) & 0x55;
+            !(u | u << 1)
+        };
         for t in positions {
             let t = t as usize;
             n_pos += 1;
+            // (2026-11-16) a known low-variable lane disagreeing with P's: a conflict (skipped below too)
+            let sx = self.tsig[t];
+            let u = sx & (sx >> 1) & 0x55;
+            if (sx ^ psig) & pknown & !(u | u << 1) != 0 {
+                debug_assert!(self.tkeys[t].conflicts(&pk));
+                continue;
+            }
             let (x, tk) = (self.touched[t], &self.tkeys[t]);
             // Atoms count for P only at nodes deciding all of P's variables
             // but at most one (a kid's commitment completing it), and
@@ -5131,6 +5147,7 @@ impl Lattice {
                 node.ever = true;
                 self.touched.push(to);
                 self.tkeys.push(node.key);
+                self.tsig.push(low_sig(&node.key));
             }
             node.n += 1;
             node.vl += 1;
