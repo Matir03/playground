@@ -628,6 +628,9 @@ pub struct LNode {
     /// The live kids' direct visits from this node's expansion.
     kid_n: u32,
     kid_w: f64,
+    /// (2026-11-15) The kids' value sum at the expansion (kid_w loses dead kids; kids and their values never change
+    /// after it): the mass every cache scan of the node's [`Tag::Expand`] adds, summed once instead of per scan.
+    kid_w0: f64,
     /// Direct visits: the expansion's own value, and a sink's returns.
     pub n: u32,
     pub w: f64,
@@ -808,6 +811,7 @@ impl LNode {
             wit_diff: ArenaVec::new(),
             kid_n: 0,
             kid_w: 0.0,
+            kid_w0: 0.0,
             n: 0,
             w: 0.0,
             vl: 0,
@@ -2974,6 +2978,7 @@ impl Lattice {
         }
         node.kid_n = node.kids.len() as u32;
         node.kid_w = kw;
+        node.kid_w0 = node.kids.iter().map(|k| f64::from(k.v)).sum();
         node.own_v = out.value;
         node.expanded = true;
         node.exp_at = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3609,7 +3614,8 @@ impl Lattice {
                         let s = seq0 + j as u64;
                         if missing == 0 {
                             // The mass: every kid, as `kid_n` / `kid_w` were set.
-                            let kw: f64 = xn.kids.iter().map(|k| f64::from(k.v)).sum();
+                            let kw: f64 = xn.kid_w0;
+                            debug_assert!(kw.to_bits() == xn.kids.iter().map(|k| f64::from(k.v)).sum::<f64>().to_bits());
                             let kn = xn.kids.len() as f64;
                             st.n += kn;
                             st.w += kw;
