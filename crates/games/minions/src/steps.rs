@@ -658,12 +658,6 @@ impl StepState {
         self.compute_options()
     }
 
-    /// [`Self::lattice_options`], asking `oracle` before checking each
-    /// choice that the cheap filters let through.
-    pub(crate) fn lattice_options_with(&self, oracle: Oracle) -> (Vec<u8>, Vec<TurnSpec>) {
-        self.compute_options_with(Some(oracle))
-    }
-
     /// The child deciding the current variable as `v`, certified by `w`.
     pub(crate) fn lattice_child(&self, v: u8, w: TurnSpec) -> StepState {
         self.lattice_child_at(None, v, w)
