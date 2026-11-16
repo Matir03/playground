@@ -1419,20 +1419,25 @@ impl StepState {
                     cand_log::add(k, cand_log::FAST, tc);
                     continue;
                 }
-                let r = if nodectx_on() {
-                    crate::legal::move_try_f(&self.base, wit, end, c, k, decided, fast_t)
-                } else {
-                    crate::legal::move_try(&self.base, wit, end, c, k, decided).map(|(w2, e2)| {
-                        crate::legal::ctx_record(&self.base, &w2, e2);
-                        w2
-                    })
-                };
-                if let Some(w2) = r {
-                    if nodectx_on() {
-                        crate::legal::inc_verify(&self.base, &w2);
+                // (2026-11-16) the node-context try builds its witness straight in `ws`
+                let ok = if nodectx_on() {
+                    let ok = crate::legal::move_try_into(&self.base, wit, end, c, k, decided, fast_t, &mut ws);
+                    if ok {
+                        crate::legal::inc_verify(&self.base, ws.last().expect("just pushed"));
                     }
+                    ok
+                } else {
+                    match crate::legal::move_try(&self.base, wit, end, c, k, decided) {
+                        Some((w2, e2)) => {
+                            crate::legal::ctx_record(&self.base, &w2, e2);
+                            ws.push(w2);
+                            true
+                        }
+                        None => false,
+                    }
+                };
+                if ok {
                     out.push(k);
-                    ws.push(w2);
                     cand_log::add(k, cand_log::FAST, tc);
                     continue;
                 }
