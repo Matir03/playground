@@ -302,8 +302,11 @@ struct NgGroup {
     mask: KMask,
     p1: u8,
     p2: u8,
-    by1: Vec<(u8, u32)>,
-    by2: Vec<(u8, u32)>,
+    by1: Vec<(u16, u32)>,
+    by2: Vec<(u16, u32)>,
+    /// (2026-11-16) by both pivots' choices (`c1 * 64 + c2`), indices ascending per key: a node deciding both reads
+    /// only the nogoods agreeing on both (the same ones, in the same order, that agree there in `by1`'s run)
+    by12: Vec<(u16, u32)>,
 }
 
 impl NgGroup {
@@ -311,17 +314,24 @@ impl NgGroup {
         let p1 = mask.trailing_zeros() as u8;
         let rest = mask & (mask - 1);
         let p2 = if rest == 0 { u8::MAX } else { rest.trailing_zeros() as u8 };
-        NgGroup { mask, p1, p2, by1: Vec::new(), by2: Vec::new() }
+        NgGroup { mask, p1, p2, by1: Vec::new(), by2: Vec::new(), by12: Vec::new() }
     }
 
-    fn insert(v: &mut Vec<(u8, u32)>, c: u8, i: u32) {
+    fn insert<C: Ord + Copy>(v: &mut Vec<(C, u32)>, c: C, i: u32) {
         let at = v.partition_point(|x| x.0 <= c);
         v.insert(at, (c, i));
     }
 
     /// The nogoods agreeing with `xk` at a pivot `xk` decides (all of them when the mask's one variable is the
     /// undecided one).
-    fn run(&self, xk: &Key) -> &[(u8, u32)] {
+    fn run(&self, xk: &Key) -> &[(u16, u32)] {
+        if self.p2 != u8::MAX && xk.mask >> self.p1 & 1 != 0 && xk.mask >> self.p2 & 1 != 0 {
+            let c = u16::from(xk.get(self.p1 as usize)) * 64 + u16::from(xk.get(self.p2 as usize));
+            let v = &self.by12;
+            let lo = v.partition_point(|x| x.0 < c);
+            let hi = lo + v[lo..].partition_point(|x| x.0 == c);
+            return &v[lo..hi];
+        }
         let p = if xk.mask >> self.p1 & 1 != 0 {
             self.p1
         } else if self.p2 == u8::MAX {
@@ -330,7 +340,7 @@ impl NgGroup {
             self.p2
         };
         let v = if p == self.p1 { &self.by1 } else { &self.by2 };
-        let c = xk.get(p as usize);
+        let c = u16::from(xk.get(p as usize));
         let lo = v.partition_point(|x| x.0 < c);
         let hi = lo + v[lo..].partition_point(|x| x.0 == c);
         &v[lo..hi]
@@ -2479,9 +2489,12 @@ impl Lattice {
             (self.ng_groups.len() - 1) as u32
         });
         let grp = &mut self.ng_groups[gi as usize];
-        NgGroup::insert(&mut grp.by1, g.get(grp.p1 as usize), i);
+        let c1 = u16::from(g.get(grp.p1 as usize));
+        NgGroup::insert(&mut grp.by1, c1, i);
         if grp.p2 != u8::MAX {
-            NgGroup::insert(&mut grp.by2, g.get(grp.p2 as usize), i);
+            let c2 = u16::from(g.get(grp.p2 as usize));
+            NgGroup::insert(&mut grp.by2, c2, i);
+            NgGroup::insert(&mut grp.by12, c1 * 64 + c2, i);
         }
     }
 
