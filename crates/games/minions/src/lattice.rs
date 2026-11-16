@@ -1839,7 +1839,28 @@ impl Drop for Lattice {
             self.nodes.iter().map(|n| n.wit_ex.len() as i64).sum(),
             Relaxed,
         );
+        // (2026-11-16) the node vector, emptied, for this thread's next lattice (each regrew from empty by 1.25x,
+        // copying ~4x its final size: ~0.8% of tier-2 instructions); one spare per thread (the latest), at most
+        // NODE_POOL_BYTES, cut to 1.25x this lattice's nodes (the slack push_node's growth leaves)
+        let n = self.nodes.len();
+        let mut v = std::mem::take(&mut self.nodes);
+        v.clear();
+        let keep = n + n / 4 + 8;
+        if v.capacity() > keep {
+            v.shrink_to(keep);
+        }
+        if v.capacity() * std::mem::size_of::<LNode>() <= NODE_POOL_BYTES {
+            NODE_POOL.with(|p| *p.borrow_mut() = v);
+        }
     }
+}
+
+/// The largest node vector [`NODE_POOL`] keeps.
+const NODE_POOL_BYTES: usize = 32 << 20;
+
+thread_local! {
+    /// (2026-11-16) A dropped lattice's emptied node vector, for the thread's next [`Lattice::new`].
+    static NODE_POOL: std::cell::RefCell<Vec<LNode>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Memory accounting categories ([`Lattice::mem`]): node structs, state
@@ -1974,7 +1995,7 @@ impl Lattice {
         LIVE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut l = Lattice {
             start: start.clone(),
-            nodes: Vec::new(),
+            nodes: NODE_POOL.with(|p| std::mem::take(&mut *p.borrow_mut())),
             arena: Arena::new(),
             index: KeyIndex::default(),
             touched: Vec::new(),
