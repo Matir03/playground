@@ -2229,10 +2229,8 @@ impl Lattice {
         let pn = &self.nodes[p as usize];
         let kid = pn.kids[k];
         let mut key = pn.key.with(kid.var as usize, kid.choice);
-        let mut st = pn
-            .state()
-            .with_next(kid.cell)
-            .lattice_child(kid.choice, pn.kid_witness(k));
+        // (2026-11-15) the cell swapped into the child's own lists (no intermediate copy of the parent's state)
+        let mut st = pn.state().lattice_child_at(Some(kid.cell), kid.choice, pn.kid_witness(k));
         // Nothing left to buy: the remaining spawn cells stay empty.
         while st.stage == Stage::Spawns && st.flipped == self.start.flipped {
             let (o, w) = st.lattice_options();
@@ -2245,7 +2243,7 @@ impl Lattice {
                 bail!("spawn variable {v}");
             }
             key = key.with(v, 0);
-            st = st.with_next(c).lattice_child(0, w[0]);
+            st = st.lattice_child_at(Some(c), 0, w[0]);
         }
         Ok((key, st))
     }
@@ -6639,7 +6637,7 @@ pub struct ChildNode {
 pub fn child_compute(j: &ChildJob) -> ChildOut {
     let kid = j.kid;
     let mut key = j.pkey.with(kid.var as usize, kid.choice);
-    let mut st = j.pst.with_next(kid.cell).lattice_child(kid.choice, j.wit);
+    let mut st = j.pst.lattice_child_at(Some(kid.cell), kid.choice, j.wit);
     while st.stage == Stage::Spawns && st.flipped == j.start_flipped {
         let (o, w) = st.lattice_options();
         if o != [0] {
@@ -6651,7 +6649,7 @@ pub fn child_compute(j: &ChildJob) -> ChildOut {
             bail!("spawn variable {v}");
         }
         key = key.with(v, 0);
-        st = st.with_next(c).lattice_child(0, w[0]);
+        st = st.lattice_child_at(Some(c), 0, w[0]);
     }
     let sink = st.is_terminal() || st.flipped != j.start_flipped;
     let (mut value, mut terminal) = (None, false);

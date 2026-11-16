@@ -666,8 +666,14 @@ impl StepState {
 
     /// The child deciding the current variable as `v`, certified by `w`.
     pub(crate) fn lattice_child(&self, v: u8, w: TurnSpec) -> StepState {
-        let ictx = if nodectx_on() { self.child_ictx(v, &w) } else { None };
-        let mut c = self.child_with(v, w);
+        self.lattice_child_at(None, v, w)
+    }
+
+    /// (2026-11-15) `self.with_next(h).lattice_child(v, w)` without the intermediate copy of the state: `h` is
+    /// swapped into the current slot of the child's own lists (None: as [`Self::lattice_child`]).
+    pub(crate) fn lattice_child_at(&self, h: Option<u8>, v: u8, w: TurnSpec) -> StepState {
+        let ictx = if nodectx_on() { self.child_ictx(h, v, &w) } else { None };
+        let mut c = self.child_with_at(h, v, w);
         // only while the child is in the same turn with that witness (settling may start the next turn)
         if ictx.is_some() && (std::sync::Arc::ptr_eq(&c.base, &self.base) || *c.base == *self.base) && c.witness == w {
             c.ictx = ictx;
@@ -678,7 +684,7 @@ impl StepState {
     /// The incremental context of the child deciding the current variable as `v` with witness `w`: this node's
     /// context when `w` is its own witness, else the append that certified the option, rerun (kept only when it
     /// gives `w` again; otherwise the child falls back to the cache).
-    fn child_ictx(&self, v: u8, w: &TurnSpec) -> Option<std::sync::Arc<MinionsState>> {
+    fn child_ictx(&self, h: Option<u8>, v: u8, w: &TurnSpec) -> Option<std::sync::Arc<MinionsState>> {
         use std::sync::atomic::Ordering::Relaxed;
         if !crate::legal::inc_on() || is_pending(w) || is_pending(&self.witness) {
             return None;
@@ -694,10 +700,10 @@ impl StepState {
         }
         let end = &*end;
         let r = match self.stage {
-            Stage::Fates => crate::legal::fate_try(&self.witness, end, self.enemies[self.idx], v),
+            Stage::Fates => crate::legal::fate_try(&self.witness, end, self.cur_at(h), v),
             Stage::Moves => {
                 let decided = self.friends[..self.idx].iter().fold(0, |b, &x| b | bit(x));
-                crate::legal::move_try(&self.base, &self.witness, end, self.friends[self.idx], v, decided)
+                crate::legal::move_try(&self.base, &self.witness, end, self.cur_at(h), v, decided)
             }
             _ => None,
         };
@@ -975,7 +981,24 @@ impl StepState {
         self.child_with(v, self.witness)
     }
 
+    /// The current variable's cell once `h` is swapped in (as [`Self::with_next`]).
+    fn cur_at(&self, h: Option<u8>) -> u8 {
+        let list = match self.stage {
+            Stage::Fates => &self.enemies,
+            Stage::Moves => &self.friends,
+            _ => &self.spawn_cells,
+        };
+        match h {
+            Some(h) if list[self.idx..].contains(&h) => h,
+            _ => list[self.idx],
+        }
+    }
+
     fn child_with(&self, v: u8, witness: TurnSpec) -> StepState {
+        self.child_with_at(None, v, witness)
+    }
+
+    fn child_with_at(&self, h: Option<u8>, v: u8, witness: TurnSpec) -> StepState {
         let mut c = StepState {
             base: self.base.clone(),
             flipped: self.flipped,
@@ -993,6 +1016,20 @@ impl StepState {
             witness,
             ictx: None,
         };
+        if let Some(h) = h {
+            let i = c.idx;
+            let list = match c.stage {
+                Stage::Fates => Some(&mut c.enemies),
+                Stage::Moves => Some(&mut c.friends),
+                Stage::Spawns => Some(&mut c.spawn_cells),
+                Stage::Terminal => None,
+            };
+            if let Some(list) = list {
+                if let Some(j) = list[i..].iter().position(|&x| x == h) {
+                    list.swap(i, i + j);
+                }
+            }
+        }
         c.apply_step(v);
         c.settle();
         c
