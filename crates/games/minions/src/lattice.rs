@@ -1418,9 +1418,41 @@ fn index_key(cidx: &mut HashMap<u16, Vec<u32>, FxBuild>, key: &Key, pos: u32) {
 
 thread_local! {
     /// Touched positions a full stats scan visits (reused buffer).
-    static SCAN_POS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Kid index by `var * 64 + choice` during a stats scan.
     static SLOT: std::cell::RefCell<Vec<u16>> = std::cell::RefCell::new(vec![u16::MAX; MAX_VARS * 64]);
+}
+
+/// (2026-11-15) A full stats scan's touched positions: all, or the ascending union of two ascending lists (equal
+/// entries once).
+enum PosIter<'a> {
+    All(std::ops::Range<u32>),
+    Merge(&'a [u32], &'a [u32], usize, usize),
+}
+
+impl Iterator for PosIter<'_> {
+    type Item = u32;
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        match self {
+            PosIter::All(r) => r.next(),
+            PosIter::Merge(a, b, i, j) => {
+                if *i >= a.len() && *j >= b.len() {
+                    return None;
+                }
+                Some(if *j == b.len() || (*i < a.len() && a[*i] < b[*j]) {
+                    *i += 1;
+                    a[*i - 1]
+                } else if *i == a.len() || b[*j] < a[*i] {
+                    *j += 1;
+                    b[*j - 1]
+                } else {
+                    *i += 1;
+                    *j += 1;
+                    a[*i - 1]
+                })
+            }
+        }
+    }
 }
 
 fn var_index(var_of: &[u8; NUM_CELLS], n_fm: usize, s: &StepState, cell: u8) -> usize {
@@ -3781,8 +3813,8 @@ impl Lattice {
         // variables, and the index kept) the union of the two shortest
         // commitment lists of P's, ascending, so the sums run in the same
         // order as a full sweep.
-        let mut pos = SCAN_POS.with(|b| std::mem::take(&mut *b.borrow_mut()));
-        pos.clear();
+        // (2026-11-15) the positions straight from the merge (they were collected into a vector first)
+        let mut positions = PosIter::All(0..self.touched.len() as u32);
         let indexed = use_index && self.cidx_n == self.touched.len() && pk.mask.count_ones() >= 2;
         if indexed {
             const EMPTY: &[u32] = &[];
@@ -3801,28 +3833,9 @@ impl Lattice {
                     (b, lb) = (l, l.len());
                 }
             }
-            let (mut i, mut j) = (0, 0);
-            while i < a.len() || j < b.len() {
-                let x = if j == b.len() || (i < a.len() && a[i] < b[j]) {
-                    i += 1;
-                    a[i - 1]
-                } else if i == a.len() || b[j] < a[i] {
-                    j += 1;
-                    b[j - 1]
-                } else {
-                    i += 1;
-                    j += 1;
-                    a[i - 1]
-                };
-                pos.push(x);
-            }
+            positions = PosIter::Merge(a, b, 0, 0);
         }
-        let n_pos = if indexed {
-            pos.len()
-        } else {
-            self.touched.len()
-        };
-        SCAN_VISITED.fetch_add(n_pos as u64, std::sync::atomic::Ordering::Relaxed);
+        let mut n_pos = 0u64;
         // (2026-11-15) P's commitment fields per key word (as apply_log): the conflict test when nothing is missing
         let mut pf = [0u64; WORDS];
         let mut nw = 0;
@@ -3835,8 +3848,9 @@ impl Lattice {
             }
         }
         let (pf, pp) = (&pf[..nw], &pk.packed[..nw]);
-        for q in 0..n_pos {
-            let t = if indexed { pos[q] as usize } else { q };
+        for t in positions {
+            let t = t as usize;
+            n_pos += 1;
             let (x, tk) = (self.touched[t], &self.tkeys[t]);
             // Atoms count for P only at nodes deciding all of P's variables
             // but at most one (a kid's commitment completing it), and
@@ -3926,7 +3940,7 @@ impl Lattice {
                 }
             }
         }
-        SCAN_POS.with(|b| *b.borrow_mut() = pos);
+        SCAN_VISITED.fetch_add(n_pos, std::sync::atomic::Ordering::Relaxed);
         for k in &pn.kids {
             slot_m[k.var as usize * 64 + k.choice as usize] = u16::MAX;
         }
