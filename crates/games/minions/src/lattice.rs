@@ -2584,16 +2584,18 @@ impl Lattice {
         if fm {
             let mut cls = [[0u64; 2]; crate::steps::cand_log::N];
             let mut inh = [0u64; 3];
+            // (2026-11-15) the parent's live choices per variable as masks, in one pass over its kids (two searches
+            // and a scan per variable before)
+            let live_by_var: Option<[u64; MAX_VARS]> = parent.map(|p| {
+                let mut t = [0u64; MAX_VARS];
+                for k in self.nodes[p as usize].kids.iter().filter(|k| !k.dead) {
+                    t[k.var as usize] |= 1u64 << k.choice;
+                }
+                t
+            });
             for (v, log) in &logs {
                 let v = *v;
-                let pk: Option<&[Kid]> = parent.map(|p| {
-                    let ks = &self.nodes[p as usize].kids;
-                    let a = ks.partition_point(|k| (k.var as usize) < v);
-                    let b = ks.partition_point(|k| (k.var as usize) <= v);
-                    &ks[a..b]
-                });
-                // (2026-11-15) the parent's live choices of this variable as a mask (scanned per candidate before)
-                let live_m: Option<u64> = pk.map(|pk| pk.iter().filter(|k| !k.dead).fold(0u64, |m, k| m | 1u64 << k.choice));
+                let live_m: Option<u64> = live_by_var.as_ref().map(|t| t[v]);
                 for &(choice, class, ns) in log {
                     cls[class as usize][0] += 1;
                     cls[class as usize][1] += u64::from(ns);
