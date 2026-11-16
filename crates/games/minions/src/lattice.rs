@@ -3138,7 +3138,9 @@ impl Lattice {
         }
         node.kid_n = node.kids.len() as u32;
         node.kid_w = kw;
-        node.kid_w0 = node.kids.iter().map(|k| f64::from(k.v)).sum();
+        // (2026-11-16) kw is the same sum in the same order when it covered every kid and is not zero (`sum` starts
+        // from -0.0, which only an all-zero sum can tell apart)
+        node.kid_w0 = if out.values.len() >= node.kids.len() && kw != 0.0 { kw } else { node.kids.iter().map(|k| f64::from(k.v)).sum() };
         node.own_v = out.value;
         node.expanded = true;
         node.exp_at = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
