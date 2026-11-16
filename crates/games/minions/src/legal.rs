@@ -2721,7 +2721,7 @@ pub fn move_try_spec(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o:
         }
         return Some(w);
     }
-    move_try(base, wit, end, o, k, decided).map(|(w, _)| w)
+    move_try_core::<false>(base, wit, end, o, k, decided, None).map(|(w, _)| w)
 }
 
 /// The hexes [`move_try_spec`] accepts for `o` without a replay: none if the plan moves `o`; else its own hex and the
@@ -2734,12 +2734,18 @@ pub fn move_fast_targets(wit: &TurnSpec, end: &MinionsState, o: u8) -> Bb {
 }
 
 pub fn move_try(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb) -> Option<(TurnSpec, MinionsState)> {
-    move_try_f(base, wit, end, o, k, decided, None)
+    move_try_core::<true>(base, wit, end, o, k, decided, None).map(|(w, s)| (w, s.expect("state wanted")))
 }
 
-/// [`move_try`] given `fast` = [`move_fast_targets`]`(wit, end, o)` when the caller has it (2026-11-15): while the
-/// position is still `end` and the plan leaves `o` home, `o`'s reach there is `fast` (no flood fill).
-pub fn move_try_f(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb, fast: Option<Bb>) -> Option<(TurnSpec, MinionsState)> {
+/// [`move_try`]'s witness alone, given `fast` = [`move_fast_targets`]`(wit, end, o)` when the caller has it
+/// (2026-11-15): while the position is still `end` and the plan leaves `o` home, `o`'s reach there is `fast` (no
+/// flood fill); the end position is not built (the node-context path throws it away).
+pub fn move_try_f(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb, fast: Option<Bb>) -> Option<TurnSpec> {
+    move_try_core::<false>(base, wit, end, o, k, decided, fast).map(|(w, _)| w)
+}
+
+/// [`move_try`] with the end position built only when `STATE` (same verdicts and witnesses either way).
+fn move_try_core<const STATE: bool>(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb, fast: Option<Bb>) -> Option<(TurnSpec, Option<MinionsState>)> {
     use std::sync::atomic::Ordering::Relaxed;
     let d = MOVE_DEST[o as usize][k as usize];
     if d == NO_CELL {
@@ -2760,7 +2766,7 @@ pub fn move_try_f(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8
             // the plan's move goes to `d` instead, at the same moment
             w.moves[o as usize] = k;
             INC_STATS[4].fetch_add(1, Relaxed);
-            return Some((w, s.into_owned()));
+            return Some((w, STATE.then(|| s.into_owned())));
         } else {
             MOVE_PASS[0].fetch_add(1, Relaxed);
             return None;
@@ -2768,7 +2774,7 @@ pub fn move_try_f(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8
     }
     if k == 0 {
         INC_STATS[4].fetch_add(1, Relaxed);
-        return Some((w, s.into_owned()));
+        return Some((w, STATE.then(|| s.into_owned())));
     }
     if !s.can_move_piece(o) {
         MOVE_PASS[1].fetch_add(1, Relaxed);
@@ -2806,7 +2812,7 @@ pub fn move_try_f(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8
                     s = std::borrow::Cow::Owned(Minions::apply(&s, &MinionsMove::Move { from: d, to: t }));
                     w.moves[d as usize] = offset_to(d, t);
                 } else if s.cycle_ok(&[o, d]) {
-                    let s = Minions::apply(&s, &MinionsMove::cycle(&[o, d]));
+                    let s = STATE.then(|| Minions::apply(&s, &MinionsMove::cycle(&[o, d])));
                     w.moves[o as usize] = k;
                     w.moves[d as usize] = offset_to(d, o);
                     INC_STATS[4].fetch_add(1, Relaxed);
@@ -2830,7 +2836,7 @@ pub fn move_try_f(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8
             }
         }
     }
-    let s = Minions::apply(&s, &MinionsMove::Move { from: o, to: d });
+    let s = STATE.then(|| Minions::apply(&s, &MinionsMove::Move { from: o, to: d }));
     w.moves[o as usize] = k;
     INC_STATS[4].fetch_add(1, Relaxed);
     Some((w, s))

@@ -1378,7 +1378,7 @@ impl StepState {
                 }
                 let decided = self.friends[..self.idx].iter().fold(0, |b, &x| b | bit(x));
                 let r = if nodectx_on() {
-                    crate::legal::move_try_f(&self.base, wit, end, c, k, decided, fast_t).map(|(w2, _)| w2)
+                    crate::legal::move_try_f(&self.base, wit, end, c, k, decided, fast_t)
                 } else {
                     crate::legal::move_try(&self.base, wit, end, c, k, decided).map(|(w2, e2)| {
                         crate::legal::ctx_record(&self.base, &w2, e2);
