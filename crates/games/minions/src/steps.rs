@@ -668,11 +668,24 @@ impl StepState {
     pub(crate) fn lattice_child_at(&self, h: Option<u8>, v: u8, w: TurnSpec) -> StepState {
         let ictx = if nodectx_on() { self.child_ictx(h, v, &w) } else { None };
         let mut c = self.child_with_at(h, v, w);
+        self.keep_ictx(&mut c, ictx, &w);
+        c
+    }
+
+    /// (2026-11-16) [`Self::lattice_child_at`] built in a box (for lattice nodes, which keep their states boxed).
+    pub(crate) fn lattice_child_at_box(&self, h: Option<u8>, v: u8, w: TurnSpec) -> Box<StepState> {
+        let ictx = if nodectx_on() { self.child_ictx(h, v, &w) } else { None };
+        let mut c = self.child_box(h, v, w);
+        self.keep_ictx(&mut c, ictx, &w);
+        c
+    }
+
+    #[inline(always)]
+    fn keep_ictx(&self, c: &mut StepState, ictx: Option<std::sync::Arc<MinionsState>>, w: &TurnSpec) {
         // only while the child is in the same turn with that witness (settling may start the next turn)
-        if ictx.is_some() && (std::sync::Arc::ptr_eq(&c.base, &self.base) || *c.base == *self.base) && c.witness == w {
+        if ictx.is_some() && (std::sync::Arc::ptr_eq(&c.base, &self.base) || *c.base == *self.base) && c.witness == *w {
             c.ictx = ictx;
         }
-        c
     }
 
     /// The incremental context of the child deciding the current variable as `v` with witness `w`: this node's
@@ -993,7 +1006,23 @@ impl StepState {
     }
 
     fn child_with_at(&self, h: Option<u8>, v: u8, witness: TurnSpec) -> StepState {
-        let mut c = StepState {
+        let mut c = self.child_raw(witness);
+        c.finish_child(h, v);
+        c
+    }
+
+    /// (2026-11-16) [`Self::child_with_at`] built in a box (the ~1 KB state was copied through several return values
+    /// on its way into a lattice node's box).
+    fn child_box(&self, h: Option<u8>, v: u8, witness: TurnSpec) -> Box<StepState> {
+        let mut c = Box::new(self.child_raw(witness));
+        c.finish_child(h, v);
+        c
+    }
+
+    /// The child's state before its decision: this state with `witness` and no options or context.
+    #[inline(always)]
+    fn child_raw(&self, witness: TurnSpec) -> StepState {
+        StepState {
             base: self.base.clone(),
             flipped: self.flipped,
             spec: self.spec,
@@ -1009,13 +1038,17 @@ impl StepState {
             opts: None,
             witness,
             ictx: None,
-        };
+        }
+    }
+
+    /// The child's decision `v` (with `h` swapped into the current slot first) and settling.
+    fn finish_child(&mut self, h: Option<u8>, v: u8) {
         if let Some(h) = h {
-            let i = c.idx;
-            let list = match c.stage {
-                Stage::Fates => Some(&mut c.enemies),
-                Stage::Moves => Some(&mut c.friends),
-                Stage::Spawns => Some(&mut c.spawn_cells),
+            let i = self.idx;
+            let list = match self.stage {
+                Stage::Fates => Some(&mut self.enemies),
+                Stage::Moves => Some(&mut self.friends),
+                Stage::Spawns => Some(&mut self.spawn_cells),
                 Stage::Terminal => None,
             };
             if let Some(list) = list {
@@ -1024,9 +1057,8 @@ impl StepState {
                 }
             }
         }
-        c.apply_step(v);
-        c.settle();
-        c
+        self.apply_step(v);
+        self.settle();
     }
 
     /// Record decision `v` for the current variable (no witness bookkeeping).

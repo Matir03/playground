@@ -826,12 +826,12 @@ impl LNode {
         }
     }
 
-    fn new(key: Key, state: StepState, kind: Kind) -> Self {
+    fn new(key: Key, state: Box<StepState>, kind: Kind) -> Self {
         LNode {
             key,
             stage: state.stage,
             flipped: state.flipped,
-            st: Some(Box::new(state)),
+            st: Some(state),
             st_hash: 0,
             wit_set: false,
             pinned: false,
@@ -2086,7 +2086,7 @@ impl Lattice {
             bail!("{} fate and move variables", l.n_fm);
         }
         let kind = l.classify(&root);
-        let mut node = LNode::new(Key::default(), root, kind);
+        let mut node = LNode::new(Key::default(), Box::new(root), kind);
         if kind == Kind::Sink {
             l.sink_value(&mut node);
         }
@@ -2278,12 +2278,12 @@ impl Lattice {
 
     /// Kid `k` of `p`'s key and state as created (before the child's own `prepare`): the kid's commitment, then
     /// any forced empty spawns. `p`'s state must be present.
-    fn child_state(&self, p: u32, k: usize) -> Result<(Key, StepState)> {
+    fn child_state(&self, p: u32, k: usize) -> Result<(Key, Box<StepState>)> {
         let pn = &self.nodes[p as usize];
         let kid = pn.kids[k];
         let mut key = pn.key.with(kid.var as usize, kid.choice);
         // (2026-11-15) the cell swapped into the child's own lists (no intermediate copy of the parent's state)
-        let mut st = pn.state().lattice_child_at(Some(kid.cell), kid.choice, pn.kid_witness(k));
+        let mut st = pn.state().lattice_child_at_box(Some(kid.cell), kid.choice, pn.kid_witness(k));
         // Nothing left to buy: the remaining spawn cells stay empty.
         while st.stage == Stage::Spawns && st.flipped == self.start.flipped {
             let (o, w) = st.lattice_options();
@@ -2296,7 +2296,7 @@ impl Lattice {
                 bail!("spawn variable {v}");
             }
             key = key.with(v, 0);
-            st = st.lattice_child_at(Some(c), 0, w[0]);
+            st = st.lattice_child_at_box(Some(c), 0, w[0]);
         }
         Ok((key, st))
     }
@@ -2329,7 +2329,7 @@ impl Lattice {
                 want,
                 "rebuilt lattice state differs from the evicted one"
             );
-            self.nodes[c as usize].st = Some(Box::new(st));
+            self.nodes[c as usize].st = Some(st);
             self.evicted -= 1;
             ST_EVICT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -6681,7 +6681,7 @@ pub type ChildOut = Result<ChildNode>;
 
 pub struct ChildNode {
     key: Key,
-    st: StepState,
+    st: Box<StepState>,
     kind: Kind,
     value: Option<f32>,
     terminal: bool,
@@ -6692,7 +6692,7 @@ pub struct ChildNode {
 pub fn child_compute(j: &ChildJob) -> ChildOut {
     let kid = j.kid;
     let mut key = j.pkey.with(kid.var as usize, kid.choice);
-    let mut st = j.pst.lattice_child_at(Some(kid.cell), kid.choice, j.wit);
+    let mut st = j.pst.lattice_child_at_box(Some(kid.cell), kid.choice, j.wit);
     while st.stage == Stage::Spawns && st.flipped == j.start_flipped {
         let (o, w) = st.lattice_options();
         if o != [0] {
@@ -6704,7 +6704,7 @@ pub fn child_compute(j: &ChildJob) -> ChildOut {
             bail!("spawn variable {v}");
         }
         key = key.with(v, 0);
-        st = st.lattice_child_at(Some(c), 0, w[0]);
+        st = st.lattice_child_at_box(Some(c), 0, w[0]);
     }
     let sink = st.is_terminal() || st.flipped != j.start_flipped;
     let (mut value, mut terminal) = (None, false);
