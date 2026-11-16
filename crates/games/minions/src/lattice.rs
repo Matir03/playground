@@ -7401,7 +7401,9 @@ pub(crate) mod tests {
                 }
             }
         }
-        let t0 = std::time::Instant::now();
+        // BENCH_THREADS=T (2026-11-16): T-1 more threads run the same descents concurrently (shared counters and
+        // allocator, as in multi-worker self-play); the times and the line are the main thread's
+        let run = || {
         let (mut nodes, mut sinks, mut errs) = (0usize, 0usize, 0usize);
         for (g, real) in starts.iter().enumerate() {
             let start = StepState::begin(real, g as u64);
@@ -7427,7 +7429,19 @@ pub(crate) mod tests {
             }
             nodes += l.nodes.len();
         }
-        let secs = t0.elapsed().as_secs_f64();
+        (nodes, sinks, errs)
+        };
+        let threads = env("BENCH_THREADS", 1);
+        let ((nodes, sinks, errs), secs) = std::thread::scope(|sc| {
+            for _ in 1..threads {
+                sc.spawn(|| run());
+            }
+            let t0 = std::time::Instant::now();
+            let r = run();
+            (r, t0.elapsed().as_secs_f64())
+        });
+        // this thread's per-thread tallies into the shared counters (the other threads flushed as they exited)
+        crate::tally::flush();
         let ld = |a: &[std::sync::atomic::AtomicU64]| a.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect::<Vec<_>>();
         eprintln!(
             "BENCH legal={} inc={} {} starts, {sinks} descents ({errs} errors), {nodes} nodes in {secs:.2}s = {:.1} descents/s, {:.0} nodes/s; legal (acc, rej, und, won) {:?}; inc (hit, rebuilt, none, fate, move, fate-passed, move-passed, fate-noctx, move-noctx) {:?}; move passed (moved, attacked, friend, enemy, unreachable) {:?}; verify (ok, bad) {:?}; exact {:?}; SAT hand-offs {:?}; move nodes/cands/slow (combat, not) {:?}; nc verify (ok, bad) {:?}; disprove (calls, rej) {:?}; lazy (resolves, found, none) {:?}; nodectx (own, derived, fallback, served) {:?}",

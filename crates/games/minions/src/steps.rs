@@ -57,11 +57,11 @@ fn nc_verify() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("STEPS_NC_VERIFY").is_ok_and(|v| v == "1"))
 }
-pub static NC_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub static NC_STATS: [std::sync::atomic::AtomicU64; crate::tally::NC_N] = [const { std::sync::atomic::AtomicU64::new(0) }; crate::tally::NC_N];
 
 /// Move-stage option work by combat relevance (index +0 relevant, +1 not): [nodes, candidates past the reach filter,
 /// candidates past the incremental check (the slow path)], as pairs.
-pub static COMBAT_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+pub static COMBAT_STATS: [std::sync::atomic::AtomicU64; crate::tally::COMBAT_N] = [const { std::sync::atomic::AtomicU64::new(0) }; crate::tally::COMBAT_N];
 
 /// How [`StepState::raw_step`] ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1176,7 +1176,7 @@ impl StepState {
         // (2026-11-12) the witness's cached end position: options answered by appending actions (`STEPS_INC=1`)
         let ictx = self.ictx_for(wit);
         if crate::legal::inc_on() && ictx.is_none() {
-            crate::legal::INC_STATS[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::tally::add(crate::tally::INC + 7, 1);
         }
         cand_log::add(own, cand_log::OWN, crate::clock::Tick::now());
         for v in [TARGET_STAY, TARGET_KILL, TARGET_UNSUMMON] {
@@ -1207,7 +1207,7 @@ impl StepState {
                     cand_log::add(v, cand_log::FAST, tc);
                     continue;
                 }
-                crate::legal::INC_STATS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::tally::add(crate::tally::INC + 5, 1);
             }
             let mut spec = self.spec;
             spec.targets[e as usize] = v;
@@ -1327,7 +1327,7 @@ impl StepState {
         const _: () = assert!(TARGET_UNSUMMON == TARGET_KILL + 1);
         let removal: Bb = crate::game::byte_mask(&self.spec.targets, TARGET_KILL, TARGET_UNSUMMON) & enemies;
         let combat = usize::from(reach & bitboard::dilate(removal) == 0);
-        COMBAT_STATS[combat].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::tally::add(crate::tally::COMBAT + combat, 1);
         // STEPS_NC=1 (2026-11-15, the user's move-ordering split): a non-combat unit (it cannot reach a hex next to an
         // enemy committed to removal; not our necromancer) takes any candidate hex no other unit or spawn of the
         // witness ends on, provided nobody ends on its own hex: drop its actions from the witness's realization and
@@ -1365,7 +1365,7 @@ impl StepState {
         };
         let ictx = self.ictx_for(wit);
         if crate::legal::inc_on() && ictx.is_none() {
-            crate::legal::INC_STATS[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::tally::add(crate::tally::INC + 8, 1);
         }
         let mut fast_t: Option<Bb> = None;
         let own_ok = !is_pending(wit);
@@ -1400,7 +1400,7 @@ impl StepState {
             if !has(reach, d) {
                 continue;
             }
-            COMBAT_STATS[2 + combat].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::tally::add(crate::tally::COMBAT + 2 + combat, 1);
             if k == 0 {
                 if has(self.claimed, c) {
                     cand_log::add(k, cand_log::CHEAP, tc);
@@ -1415,7 +1415,7 @@ impl StepState {
                     let mut w2 = *wit;
                     w2.moves[c as usize] = k;
                     if nc_verify() {
-                        NC_STATS[usize::from(attack_part(&self.base, &w2).is_none())].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        crate::tally::add(crate::tally::NC + usize::from(attack_part(&self.base, &w2).is_none()), 1);
                     }
                     out.push(k);
                     ws.push(w2);
@@ -1440,7 +1440,7 @@ impl StepState {
                 // (2026-11-15) the common append written straight into the output (each 300-byte witness was copied
                 // three or four times on its way there)
                 if nodectx_on() && has(*fast_t.get_or_insert_with(|| crate::legal::move_fast_targets(wit, end, c)), d) {
-                    crate::legal::INC_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    crate::tally::add(crate::tally::INC + 4, 1);
                     ws.push(*wit);
                     let w2 = ws.last_mut().expect("just pushed");
                     if k != 0 {
@@ -1473,9 +1473,9 @@ impl StepState {
                     cand_log::add(k, cand_log::FAST, tc);
                     continue;
                 }
-                crate::legal::INC_STATS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::tally::add(crate::tally::INC + 6, 1);
             }
-            COMBAT_STATS[4 + combat].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::tally::add(crate::tally::COMBAT + 4 + combat, 1);
             let mut spec = self.spec;
             spec.moves[c as usize] = k;
             if last {

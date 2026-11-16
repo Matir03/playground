@@ -2345,7 +2345,7 @@ pub fn eager() -> bool {
 }
 
 /// [`check`]'s verdicts: accepted, rejected, undecided, accepted by a necromancer kill (passed on as undecided).
-pub static LEGAL_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+pub static LEGAL_STATS: [std::sync::atomic::AtomicU64; crate::tally::LEGAL_N] = [const { std::sync::atomic::AtomicU64::new(0) }; crate::tally::LEGAL_N];
 
 /// The turn start's [`Root`], kept per thread (a lattice asks about one turn start many times).
 fn root_of(base: &MinionsState) -> std::rc::Rc<Root> {
@@ -2389,7 +2389,7 @@ pub fn check(base: &MinionsState, spec: &TurnSpec, fated: &[u8], moved: &[u8]) -
     let q = query_from(&root, spec, fated, moved);
     match decide(&root, &q) {
         Verdict::Accept(p) if !p.won => {
-            LEGAL_STATS[0].fetch_add(1, Relaxed);
+            crate::tally::add(crate::tally::LEGAL + 0, 1);
             debug_assert!({
                 let mut s = base.clone();
                 p.actions.iter().all(|mv| {
@@ -2406,15 +2406,15 @@ pub fn check(base: &MinionsState, spec: &TurnSpec, fated: &[u8], moved: &[u8]) -
             Some(Ok((w, actions)))
         }
         Verdict::Accept(_) => {
-            LEGAL_STATS[3].fetch_add(1, Relaxed);
+            crate::tally::add(crate::tally::LEGAL + 3, 1);
             None
         }
         Verdict::Reject(r) => {
-            LEGAL_STATS[1].fetch_add(1, Relaxed);
+            crate::tally::add(crate::tally::LEGAL + 1, 1);
             Some(Err(r))
         }
         Verdict::Undecided(_) => {
-            LEGAL_STATS[2].fetch_add(1, Relaxed);
+            crate::tally::add(crate::tally::LEGAL + 2, 1);
             None
         }
     }
@@ -2430,15 +2430,15 @@ pub fn dis_on() -> bool {
 }
 
 /// [`disprove_spec`] calls: (calls, rejected).
-pub static DIS_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub static DIS_STATS: [std::sync::atomic::AtomicU64; crate::tally::DIS_N] = [const { std::sync::atomic::AtomicU64::new(0) }; crate::tally::DIS_N];
 
 /// [`disprove`] on the decisions of `spec` on `fated` enemies and `moved` friends at the canonical turn start `base`.
 pub fn disprove_spec(base: &MinionsState, spec: &TurnSpec, fated: &[u8], moved: &[u8]) -> Option<Reason> {
     let root = root_of(base);
     let q = query_from(&root, spec, fated, moved);
     let r = disprove(&root, &q);
-    DIS_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    DIS_STATS[1].fetch_add(u64::from(r.is_some()), std::sync::atomic::Ordering::Relaxed);
+    crate::tally::add(crate::tally::DIS + 0, 1);
+    crate::tally::add(crate::tally::DIS + 1, u64::from(r.is_some()));
     r
 }
 
@@ -2486,7 +2486,7 @@ pub fn inc_on() -> bool {
 
 /// Incremental query counters: context hits, context misses rebuilt by [`decide`], misses not rebuilt, fate accepts,
 /// move accepts, fate queries passed on, move queries passed on, fate calls without a context, move calls without one.
-pub static INC_STATS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+pub static INC_STATS: [std::sync::atomic::AtomicU64; crate::tally::INC_N] = [const { std::sync::atomic::AtomicU64::new(0) }; crate::tally::INC_N];
 
 thread_local! {
     // (2026-11-15) states inline under a pass-through hasher (the keys are foldhash values): a SipHash per lookup and
@@ -2537,7 +2537,7 @@ pub fn ctx_of(base: &MinionsState, wit: &TurnSpec) -> Option<MinionsState> {
     use std::sync::atomic::Ordering::Relaxed;
     let key = ctx_key(base, wit);
     if let Some(e) = CTX.with(|c| c.borrow().get(&key).cloned()) {
-        INC_STATS[0].fetch_add(1, Relaxed);
+        crate::tally::add(crate::tally::INC + 0, 1);
         return Some(e);
     }
     // (2026-11-15) an idle declaration (every enemy stays, every friend keeps its hex: a new turn's starting witness)
@@ -2549,7 +2549,7 @@ pub fn ctx_of(base: &MinionsState, wit: &TurnSpec) -> Option<MinionsState> {
         None => true,
     });
     if idle {
-        INC_STATS[1].fetch_add(1, Relaxed);
+        crate::tally::add(crate::tally::INC + 1, 1);
         ctx_put(key, base.clone());
         return Some(base.clone());
     }
@@ -2559,12 +2559,12 @@ pub fn ctx_of(base: &MinionsState, wit: &TurnSpec) -> Option<MinionsState> {
     let q = query_from(&root, wit, &fated, &moved);
     match decide(&root, &q) {
         Verdict::Accept(p) if !p.won => {
-            INC_STATS[1].fetch_add(1, Relaxed);
+            crate::tally::add(crate::tally::INC + 1, 1);
             ctx_put(key, p.end.clone());
             Some(p.end)
         }
         _ => {
-            INC_STATS[2].fetch_add(1, Relaxed);
+            crate::tally::add(crate::tally::INC + 2, 1);
             None
         }
     }
@@ -2600,7 +2600,7 @@ pub fn fate_try(wit: &TurnSpec, end: &MinionsState, c: u8, v: u8) -> Option<(Tur
     let mut w = *wit;
     w.targets[c as usize] = v;
     if v == TARGET_STAY {
-        INC_STATS[3].fetch_add(1, Relaxed);
+        crate::tally::add(crate::tally::INC + 3, 1);
         return Some((w, end.clone()));
     }
     let unsummon = v == TARGET_UNSUMMON;
@@ -2661,7 +2661,7 @@ pub fn fate_try(wit: &TurnSpec, end: &MinionsState, c: u8, v: u8) -> Option<(Tur
     if !gone(&s) || s.winner != 0 {
         return None;
     }
-    INC_STATS[3].fetch_add(1, Relaxed);
+    crate::tally::add(crate::tally::INC + 3, 1);
     Some((w, s))
 }
 
@@ -2734,7 +2734,7 @@ fn relocate(s: &mut MinionsState, base: &MinionsState, o: u8, p: u8, d: u8) -> b
 pub fn move_try_spec(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb, fast: Bb) -> Option<TurnSpec> {
     let d = MOVE_DEST[o as usize][k as usize];
     if d != NO_CELL && has(fast, d) {
-        INC_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::tally::add(crate::tally::INC + 4, 1);
         let mut w = *wit;
         if k != 0 {
             w.moves[o as usize] = k;
@@ -2802,19 +2802,19 @@ fn move_try_core<const STATE: bool>(base: &MinionsState, wit: &TurnSpec, end: &M
         } else if k != 0 && relocate(s.to_mut(), base, o, p, d) {
             // the plan's move goes to `d` instead, at the same moment
             w.moves[o as usize] = k;
-            INC_STATS[4].fetch_add(1, Relaxed);
+            crate::tally::add(crate::tally::INC + 4, 1);
             return Some(STATE.then(|| s.into_owned()));
         } else {
-            MOVE_PASS[0].fetch_add(1, Relaxed);
+            crate::tally::add(crate::tally::MOVE_PASS + 0, 1);
             return None;
         }
     }
     if k == 0 {
-        INC_STATS[4].fetch_add(1, Relaxed);
+        crate::tally::add(crate::tally::INC + 4, 1);
         return Some(STATE.then(|| s.into_owned()));
     }
     if !s.can_move_piece(o) {
-        MOVE_PASS[1].fetch_add(1, Relaxed);
+        crate::tally::add(crate::tally::MOVE_PASS + 1, 1);
         return None;
     }
     // (fast holds o's own hex too, but d != o here: k != 0)
@@ -2835,12 +2835,12 @@ fn move_try_core<const STATE: bool>(base: &MinionsState, wit: &TurnSpec, end: &M
                     }
                 };
                 if has(decided, x) || s.pstate[d as usize] & crate::game::ATTACKED != 0 {
-                    MOVE_PASS[2].fetch_add(1, Relaxed);
+                    crate::tally::add(crate::tally::MOVE_PASS + 2, 1);
                     return None;
                 }
                 if x != d {
                     if !undo_move(s.to_mut(), base, x, d) {
-                        MOVE_PASS[2].fetch_add(1, Relaxed);
+                        crate::tally::add(crate::tally::MOVE_PASS + 2, 1);
                         return None;
                     }
                     w.moves[x as usize] = 0;
@@ -2852,36 +2852,36 @@ fn move_try_core<const STATE: bool>(base: &MinionsState, wit: &TurnSpec, end: &M
                     let s = STATE.then(|| Minions::apply(&s, &MinionsMove::cycle(&[o, d])));
                     w.moves[o as usize] = k;
                     w.moves[d as usize] = offset_to(d, o);
-                    INC_STATS[4].fetch_add(1, Relaxed);
+                    crate::tally::add(crate::tally::INC + 4, 1);
                     return (w.moves[d as usize] != NO_MOVE).then_some(s);
                 } else {
-                    MOVE_PASS[2].fetch_add(1, Relaxed);
+                    crate::tally::add(crate::tally::MOVE_PASS + 2, 1);
                     return None;
                 }
                 if !has(s.move_target_bb(o), d) {
-                    MOVE_PASS[2].fetch_add(1, Relaxed);
+                    crate::tally::add(crate::tally::MOVE_PASS + 2, 1);
                     return None;
                 }
             }
             Some(_) => {
-                MOVE_PASS[3].fetch_add(1, Relaxed);
+                crate::tally::add(crate::tally::MOVE_PASS + 3, 1);
                 return None;
             }
             None => {
-                MOVE_PASS[4].fetch_add(1, Relaxed);
+                crate::tally::add(crate::tally::MOVE_PASS + 4, 1);
                 return None;
             }
         }
     }
     let s = STATE.then(|| Minions::apply(&s, &MinionsMove::Move { from: o, to: d }));
     w.moves[o as usize] = k;
-    INC_STATS[4].fetch_add(1, Relaxed);
+    crate::tally::add(crate::tally::INC + 4, 1);
     Some(s)
 }
 
 /// Why [`move_try`] passed: the plan moves the friend elsewhere, it attacked, the hex holds a friend at the end, an
 /// enemy, or is empty but out of reach there.
-pub static MOVE_PASS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+pub static MOVE_PASS: [std::sync::atomic::AtomicU64; crate::tally::MOVE_PASS_N] = [const { std::sync::atomic::AtomicU64::new(0) }; crate::tally::MOVE_PASS_N];
 
 /// Record a child's context (its witness at `base`).
 pub fn ctx_record(base: &MinionsState, wit: &TurnSpec, end: MinionsState) {
