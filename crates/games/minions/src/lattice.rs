@@ -3436,9 +3436,12 @@ impl Lattice {
                 },
             );
         } else {
-            let mut c = self.scache.remove(&p).unwrap();
-            SLOT.with(|slot| self.apply_log(p, &mut c, &mut slot.borrow_mut()));
-            self.scache.insert(p, c);
+            // (2026-11-15) updated in place, the map moved out for the call (apply_log never reads it): a remove and
+            // re-insert moved the whole cache entry twice per refresh
+            let mut sc = std::mem::take(&mut self.scache);
+            let c = sc.get_mut(&p).expect("a cached node");
+            SLOT.with(|slot| self.apply_log(p, c, &mut slot.borrow_mut()));
+            self.scache = sc;
         }
     }
 
