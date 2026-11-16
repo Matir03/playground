@@ -2621,6 +2621,8 @@ impl Lattice {
         // packed (var, choice, index) keys: the comparisons read no kid
         // (2026-11-15) the kids arrive as one run per variable, each ascending by choice: the runs sorted by variable
         // give the same order without sorting every kid (falls back to the full sort otherwise)
+        // (2026-11-15) the variable runs when they give the order (the kids are then copied run by run)
+        let mut fast_runs: Option<Vec<(u8, u32, u32)>> = None;
         let ord: Vec<u32> = 'ord: {
             // (2026-11-15) sized up front (flat_map's collect grew one push at a time)
             let mut runs: Vec<(u8, u32, u32)> = Vec::with_capacity(wits.len().max(8));
@@ -2643,6 +2645,7 @@ impl Lattice {
                 for &(_, a, b) in &runs {
                     o.extend(a..b);
                 }
+                fast_runs = Some(runs);
                 break 'ord o;
             }
             let mut keys: Vec<u64> = kids
@@ -2662,7 +2665,9 @@ impl Lattice {
         let mut diff = ArenaVec::new();
         // (2026-11-15) whether each kid's witness is the swapped own one, computed once (the pool loop below rebuilt
         // and compared it again)
-        let mut same: Vec<bool> = Vec::with_capacity(ord.len());
+        // (only the pool reads them: none built while it is off)
+        let want_same = fm && pool_cap() > 0;
+        let mut same: Vec<bool> = Vec::with_capacity(if want_same { ord.len() } else { 0 });
         let wit = |j: u32| {
             let (a, b) = wloc[j as usize];
             &wits[a as usize][b as usize]
@@ -2692,7 +2697,9 @@ impl Lattice {
                     m
                 }
             };
-            same.push(!differs);
+            if want_same {
+                same.push(!differs);
+            }
             if differs {
                 ex.push(arena, (i as u16, len, at));
             }
@@ -2703,8 +2710,16 @@ impl Lattice {
             node.wit_ex.len() as i64,
             std::sync::atomic::Ordering::Relaxed,
         );
-        node.kids = ArenaVec::from_iter(arena, ord.iter().map(|&j| kids[j as usize]));
-        node.kvars = node.kids.iter().fold(0, |m, k| m | kbit(k.var));
+        match &fast_runs {
+            Some(runs) => {
+                node.kids = ArenaVec::from_slices(arena, runs.iter().map(|&(_, a, b)| &kids[a as usize..b as usize]), kids.len());
+                node.kvars = runs.iter().fold(0, |m, r| m | kbit(r.0));
+            }
+            None => {
+                node.kids = ArenaVec::from_iter(arena, ord.iter().map(|&j| kids[j as usize]));
+                node.kvars = node.kids.iter().fold(0, |m, k| m | kbit(k.var));
+            }
+        }
         let alive = !node.kids.is_empty();
         if fm {
             let cap = nogood_cap();

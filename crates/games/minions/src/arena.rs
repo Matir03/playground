@@ -214,6 +214,30 @@ impl<T: Copy> ArenaVec<T> {
         }
     }
 
+    /// (2026-11-15) The concatenation of `parts` (`n` values in all), copied slice by slice.
+    pub fn from_slices<'s>(a: &mut Arena, parts: impl Iterator<Item = &'s [T]>, n: usize) -> Self
+    where
+        T: 's,
+    {
+        if n == 0 {
+            return ArenaVec::new();
+        }
+        let p = a.alloc::<T>(n);
+        let mut k = 0;
+        for s in parts {
+            assert!(k + s.len() <= n, "from_slices: more than n values");
+            // SAFETY: k + s.len() <= n, inside the fresh room, not overlapping s.
+            unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), p.add(k), s.len()) };
+            k += s.len();
+        }
+        assert_eq!(k, n, "from_slices: fewer than n values");
+        ArenaVec {
+            ptr: p,
+            len: n as u32,
+            cap: n as u32,
+        }
+    }
+
     pub fn from_iter<I: IntoIterator<Item = T>>(a: &mut Arena, it: I) -> Self
     where
         I::IntoIter: ExactSizeIterator,
