@@ -2356,6 +2356,12 @@ fn root_of(base: &MinionsState) -> std::rc::Rc<Root> {
     thread_local! {
         static ROOT: std::cell::RefCell<Vec<(u128, std::rc::Rc<Root>)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+    // (2026-11-16) the most recent Root's own turn start compared first (two short memcmps): equal states have equal
+    // keys and it heads the list, so the key search would return it unchanged; the key (~300 instructions) only on
+    // a miss
+    if let Some(hit) = ROOT.with(|r| r.borrow().first().filter(|x| x.1.base == *base).map(|x| x.1.clone())) {
+        return hit;
+    }
     let key = base.key();
     ROOT.with(|r| {
         let mut r = r.borrow_mut();
