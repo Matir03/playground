@@ -1830,13 +1830,22 @@ impl Drop for Lattice {
             let kids = &n.kids[..];
             let mut i = 0;
             while i < kids.len() {
+                // (2026-11-16) the variable's run first; its best kid only when one of its kids was made a node
                 let mut j = i;
-                let mut best = i;
+                let mut any = false;
                 while j < kids.len() && kids[j].var == kids[i].var {
-                    if kids[j].logp > kids[best].logp {
-                        best = j;
-                    }
+                    any |= kids[j].node != NONE;
                     j += 1;
+                }
+                if !any {
+                    i = j;
+                    continue;
+                }
+                let mut best = i;
+                for b in i + 1..j {
+                    if kids[b].logp > kids[best].logp {
+                        best = b;
+                    }
                 }
                 for (k, kid) in kids[i..j].iter().enumerate() {
                     if kid.node != NONE {
