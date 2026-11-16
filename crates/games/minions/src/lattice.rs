@@ -683,7 +683,7 @@ fn spec_diff(base: &TurnSpec, w: &TurnSpec, mut push: impl FnMut(u8)) {
 /// [`diff_array`] without an override.
 #[inline]
 fn diff_plain(a: usize, ba: &[u8; NUM_CELLS], xa: &[u8; NUM_CELLS], push: &mut impl FnMut(u8)) {
-    let mut at = |c: usize, push: &mut dyn FnMut(u8)| {
+    let at = |c: usize, push: &mut dyn FnMut(u8)| {
         if ba[c] != xa[c] {
             diff_index(a * NUM_CELLS + c, &mut |v| push(v));
             push(xa[c]);
@@ -713,7 +713,7 @@ fn diff_array(a: usize, ba: &[u8; NUM_CELLS], xa: &[u8; NUM_CELLS], ov: Option<(
         Some((oc, v)) if oc == c => v,
         _ => ba[c],
     };
-    let mut at = |c: usize, push: &mut dyn FnMut(u8)| {
+    let at = |c: usize, push: &mut dyn FnMut(u8)| {
         if bv(c) != xa[c] {
             diff_index(a * NUM_CELLS + c, &mut |v| push(v));
             push(xa[c]);
