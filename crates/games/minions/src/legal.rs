@@ -1790,6 +1790,9 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
         /// (2026-11-15) the chosen slots of every target level, one stack (each level's from its base): a fresh Vec
         /// per level before
         cstack: Vec<usize>,
+        /// (2026-11-16) [`ordered`]'s event graph, (hard, soft) per event: sized to the events each call (two
+        /// zeroed 128-entry arrays before)
+        graph: Vec<(u128, u128)>,
     }
     fn push_target(cx: &Cx, s: &mut St, e: usize, m: Mode) {
         let (root, en) = (cx.root, cx.root.enemies[e]);
@@ -1869,7 +1872,10 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
     }
     fn target(cx: &Cx, s: &mut St, t: usize) -> bool {
         if t == s.tl.len() {
-            return ordered(cx, s) && (cx.win || homes_ok(cx, s));
+            let mut g = std::mem::take(&mut s.graph);
+            let ok = ordered(cx, s, &mut g);
+            s.graph = g;
+            return ok && (cx.win || homes_ok(cx, s));
         }
         let base = s.cstack.len();
         group(cx, s, t, 0, 0, base)
@@ -1879,13 +1885,15 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
     // move onto a friend's hex after that friend's move (soft: a rotation moves together). A cycle through a hard
     // edge has no order. A friend's "move" exists if it attacks off its hex or is a committed mover; an uncommitted
     // non-attacker stepping aside adds no edge (a relaxation).
-    fn ordered(cx: &Cx, s: &St) -> bool {
-        // (2026-11-15) the event graph as bitmasks (events = enemies then friends, < 128): `hard[v]` / `soft[v]` are
-        // the events v needs first. Some cycle has a hard edge iff some hard edge v -> u has u reaching v.
+    fn ordered(cx: &Cx, s: &St, g: &mut Vec<(u128, u128)>) -> bool {
+        // (2026-11-15) the event graph as bitmasks (events = enemies then friends, < 128): `g[v].0` / `g[v].1` (hard
+        // / soft) are the events v needs first. Some cycle has a hard edge iff some hard edge v -> u has u reaching v.
         let (root, q) = (cx.root, cx.q);
         let (ne, nf) = (root.enemies.len(), root.friends.len());
-        let mut hard = [0u128; 128];
-        let mut soft = [0u128; 128];
+        g.clear();
+        g.resize(ne + nf, (0, 0));
+        // the events with hard edges
+        let mut hm: u128 = 0;
         let mut dest = [u8::MAX; 128];
         let mut chosen_f: u128 = 0;
         let mut any = false;
@@ -1899,8 +1907,9 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
             chosen_f |= bit(f as u8);
             if h != root.friends[f].cell {
                 dest[f] = h;
-                hard[e] |= bit((ne + f) as u8);
-                hard[ne + f] |= ev(b);
+                g[e].0 |= bit((ne + f) as u8);
+                g[ne + f].0 |= ev(b);
+                hm |= bit(e as u8) | bit((ne + f) as u8);
                 any = true;
             }
         }
@@ -1913,23 +1922,25 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
                 if let Some(di) = root.dest_index(f, c) {
                     let common = root.reach[f][di].blockers.iter().filter(|&&b| b & !cx.all_dead == 0).fold(!0 as Bb, |a, &b| a & b);
                     if common != !0 && common != 0 {
-                        hard[ne + f] |= ev(common);
+                        g[ne + f].0 |= ev(common);
+                        hm |= bit((ne + f) as u8);
                         any = true;
                     }
                 }
             }
-            let g = root.friend_at[c as usize];
-            if g != u8::MAX && g as usize != f && dest[g as usize] != u8::MAX {
-                soft[ne + f] |= bit((ne + g as usize) as u8);
+            let gi = root.friend_at[c as usize];
+            if gi != u8::MAX && gi as usize != f && dest[gi as usize] != u8::MAX {
+                g[ne + f].1 |= bit((ne + gi as usize) as u8);
             }
         }
         // only soft edges (moves onto movers' hexes): every cycle is a rotation
         if !any {
             return true;
         }
-        let n = ne + nf;
-        for v in 0..n {
-            let mut hv = hard[v];
+        while hm != 0 {
+            let v = hm.trailing_zeros() as usize;
+            hm &= hm - 1;
+            let mut hv = g[v].0;
             while hv != 0 {
                 let u = hv.trailing_zeros() as usize;
                 hv &= hv - 1;
@@ -1945,7 +1956,7 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
                     while fr != 0 {
                         let x = fr.trailing_zeros() as usize;
                         fr &= fr - 1;
-                        next |= hard[x] | soft[x];
+                        next |= g[x].0 | g[x].1;
                     }
                     if has(next, v as u8) {
                         return false;
@@ -1972,10 +1983,12 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
         }
         // (2026-11-15) first every friend that can keep its own (or committed) hex, then augmenting paths for the rest
         let mut rest: u128 = 0;
-        for f in 0..cx.homes.len() {
-            if has(s.used_f, f as u8) {
-                continue;
-            }
+        let nf = cx.homes.len();
+        let mut fm: u128 = if nf >= 128 { !0 } else { (1u128 << nf) - 1 };
+        fm &= !s.used_f;
+        while fm != 0 {
+            let f = fm.trailing_zeros() as usize;
+            fm &= fm - 1;
             let c = cx.q.dest[f].unwrap_or(cx.root.friends[f].cell);
             if has(cx.homes[f] & !s.used_h, c) && owner[c as usize] == u16::MAX {
                 owner[c as usize] = f as u16;
@@ -2063,11 +2076,11 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
     }
     // (2026-11-15) the work vectors come from a per-thread pool (taken, so a nested call gets its own): ~5
     // allocations per call before
-    type Bufs = (Vec<Bb>, Vec<Tg>, Vec<Slot>, Vec<Bb>, Vec<(usize, u8, u32)>, Vec<(usize, u8, usize, Bb)>, Vec<usize>);
+    type Bufs = (Vec<Bb>, Vec<Tg>, Vec<Slot>, Vec<Bb>, Vec<(usize, u8, u32)>, Vec<(usize, u8, usize, Bb)>, Vec<usize>, Vec<(u128, u128)>);
     thread_local! {
         static POOL: std::cell::RefCell<Vec<Bufs>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let (mut homes, mut tl, mut slots, mut alts, mut scratch, mut chosen, mut cstack) = POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
+    let (mut homes, mut tl, mut slots, mut alts, mut scratch, mut chosen, mut cstack, graph) = POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
     cstack.clear();
     homes.clear();
     tl.clear();
@@ -2106,6 +2119,7 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
         out: false,
         chosen,
         cstack,
+        graph,
     };
     for &(e, m) in targets {
         push_target(&cx, &mut st, e, m);
@@ -2119,7 +2133,7 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
     } else {
         Some(false)
     };
-    let bufs: Bufs = (cx.homes, st.tl, st.slots, st.alts, st.scratch, st.chosen, st.cstack);
+    let bufs: Bufs = (cx.homes, st.tl, st.slots, st.alts, st.scratch, st.chosen, st.cstack, st.graph);
     POOL.with(|p| p.borrow_mut().push(bufs));
     r
 }
