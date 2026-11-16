@@ -1337,13 +1337,23 @@ impl StepState {
         }
         let mut fast_t: Option<Bb> = None;
         let own_ok = !is_pending(wit);
-        for k in 0..N_OFFSETS as u8 {
-            let d = MOVE_DEST[c as usize][k as usize];
-            // (2026-11-15) out-of-reach hexes dropped before the clock read (only the witness's own choice passes
-            // without reach, as below)
-            if d == NO_CELL || (!(k == wk && own_ok) && !has(reach, d)) {
-                continue;
+        // (2026-11-15) the candidate offsets as a mask from the reachable hexes (and the witness's own choice, which
+        // passes without reach), walked in offset order: the same candidates as testing all 37 offsets
+        const _: () = assert!(N_OFFSETS <= 64);
+        let mut km: u64 = 0;
+        for d in bitboard::cells(reach) {
+            let o = crate::turn::MOVE_OFF[c as usize][d as usize];
+            if o != 255 {
+                km |= 1u64 << o;
             }
+        }
+        if own_ok && (wk as usize) < N_OFFSETS && MOVE_DEST[c as usize][wk as usize] != NO_CELL {
+            km |= 1u64 << wk;
+        }
+        while km != 0 {
+            let k = km.trailing_zeros() as u8;
+            km &= km - 1;
+            let d = MOVE_DEST[c as usize][k as usize];
             let tc = crate::clock::Tick::now();
             // The witness's own choice is certified, whatever the filters below
             // think (a witness may win the game before a conflict matters).

@@ -138,6 +138,25 @@ const fn build_offsets() -> [(i8, i8); N_OFFSETS] {
 /// `MOVE_DEST[cell][offset]` — the destination cell, or [`NO_CELL`] off-board.
 pub const MOVE_DEST: [[u8; N_OFFSETS]; NUM_CELLS] = build_move_dest();
 
+/// (2026-11-15) `MOVE_OFF[cell][dest]` — the offset slot walking `cell` to `dest` (255: none); the inverse of
+/// [`MOVE_DEST`] as a table, for walking a reach bitboard in offset order.
+pub const MOVE_OFF: [[u8; NUM_CELLS]; NUM_CELLS] = {
+    let mut t = [[255u8; NUM_CELLS]; NUM_CELLS];
+    let mut c = 0;
+    while c < NUM_CELLS {
+        let mut k = 0;
+        while k < N_OFFSETS {
+            let d = MOVE_DEST[c][k];
+            if d != NO_CELL {
+                t[c][d as usize] = k as u8;
+            }
+            k += 1;
+        }
+        c += 1;
+    }
+    t
+};
+
 /// The offset slot that walks `from` to `to`, if one exists.
 ///
 /// The inverse of [`MOVE_DEST`]; a linear scan over 37 entries, which is cheaper
