@@ -2834,9 +2834,14 @@ impl Lattice {
         // (only the pool reads them: none built while it is off)
         let want_same = fm && pool_cap() > 0;
         let mut same: Vec<bool> = Vec::with_capacity(if want_same { ord.len() } else { 0 });
+        // None: the swapped own witness (SAME_WIT)
         let wit = |j: u32| {
             let (a, b) = wloc[j as usize];
-            &wits[a as usize][b as usize]
+            if b == SAME_WIT {
+                None
+            } else {
+                Some(&wits[a as usize][b as usize])
+            }
         };
         // (2026-11-15) spawn kids have no swap and every cell shares one witness list: each entry is compared once,
         // its kids sharing the verdict and the diff bytes
@@ -2854,9 +2859,10 @@ impl Lattice {
                 _ => None,
             };
             let b = wloc[j as usize].1 as usize;
-            let (differs, len, at) = match memo.get(b).copied().flatten() {
-                Some(m) => m,
-                None => {
+            let (differs, len, at) = match (w, memo.get(b).copied().flatten()) {
+                (None, _) => (false, 0, diff.len() as u32),
+                (_, Some(m)) => m,
+                (Some(w), None) => {
                     let at = diff.len();
                     // (2026-11-16) an unequal kid diffed against the patched copy array by array (an equal array adds
                     // nothing): the bytes spec_diff_swap gave, without its per-array compares
@@ -2919,13 +2925,12 @@ impl Lattice {
                 self.pool_add(ok);
                 for (i, &j) in ord.iter().enumerate() {
                     let (k, w) = (&kids[j as usize], wit(j));
-                    if crate::steps::witness_is_pending(w) {
+                    if w.is_some_and(crate::steps::witness_is_pending) {
                         continue;
                     }
-                    let key = if same[i] {
-                        ok.set(k.var as usize, k.choice)
-                    } else {
-                        self.witness_key(w)
+                    let key = match w {
+                        Some(w) if !same[i] => self.witness_key(w),
+                        _ => ok.set(k.var as usize, k.choice),
                     };
                     self.pool_add(key);
                 }
@@ -6938,6 +6943,9 @@ impl PrepCtx {
 
 /// [`prep_compute`]'s result: the kids with their witnesses, the nogoods found, and per variable the candidates'
 /// classification log (for the statistics).
+/// (2026-11-16) A [`PrepOut::wloc`] index meaning "the node's own witness with the kid's choice swapped in" (not stored).
+const SAME_WIT: u32 = u32::MAX;
+
 pub struct PrepOut {
     kids: Vec<Kid>,
     /// (2026-11-15) The witness lists as the option queries returned them (one per variable; one shared by every spawn
@@ -6977,7 +6985,7 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
             // (2026-11-15) per variable first, then one exact allocation: growing a Vec of 300-byte witnesses by
             // `extend` copied every element at each growth (callgrind: ~8% of tier-2 instructions on 10x10)
             // (2026-11-15) one entry per undecided variable: sized once (with the logs)
-            let mut parts: Vec<(usize, u8, Vec<u8>, Vec<TurnSpec>)> = Vec::with_capacity(st.undecided().len());
+            let mut parts: Vec<(usize, u8, Vec<u8>, Vec<TurnSpec>, u64)> = Vec::with_capacity(st.undecided().len());
             logs.reserve_exact(st.undecided().len());
             // (2026-11-15) one working copy of the state for every variable's query (a clone per variable before)
             let mut work = st.scratch();
@@ -7002,10 +7010,12 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
                 };
                 // (2026-11-15) nothing known about this variable (the usual case): no oracle to ask per candidate (the
                 // same as one answering Nothing)
+                // (2026-11-16) the options whose witness is the swapped own one come back marked, not copied
+                let mut same = 0u64;
                 let (o, w) = if hits.is_empty() && rm == 0 {
-                    work.options_of(c, None)
+                    work.options_of(c, None, Some(&mut same))
                 } else {
-                    work.options_of(c, Some(&oracle))
+                    work.options_of(c, Some(&oracle), Some(&mut same))
                 };
                 let log = crate::steps::cand_log::take();
                 for &(choice, class, _) in &log {
@@ -7015,23 +7025,37 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
                     }
                 }
                 logs.push((v, log));
-                parts.push((v, c, o, w));
+                parts.push((v, c, o, w, same));
             }
             let total = parts.iter().map(|p| p.2.len()).sum();
             kids.reserve_exact(total);
             wloc.reserve_exact(total);
             wits.reserve_exact(parts.len());
-            for (v, c, o, w) in parts {
+            for (v, c, o, w, same) in parts {
                 let pi = wits.len() as u32;
                 kids.extend(o.iter().map(|&x| kid(v, x, c)));
-                wloc.extend((0..o.len() as u32).map(|i| (pi, i)));
+                if same == 0 {
+                    wloc.extend((0..o.len() as u32).map(|i| (pi, i)));
+                } else {
+                    let mut b = 0u32;
+                    wloc.extend((0..o.len()).map(|i| {
+                        if same >> i & 1 != 0 {
+                            (pi, SAME_WIT)
+                        } else {
+                            b += 1;
+                            (pi, b - 1)
+                        }
+                    }));
+                }
+                debug_assert_eq!(w.len(), o.len() - same.count_ones() as usize);
                 wits.push(w);
             }
             crate::steps::cand_log::on(false);
         }
         Stage::Spawns => {
             // The same options at every cell: they depend on money only.
-            let (o, w) = st.lattice_options();
+            let mut same = 0u64;
+            let (o, w) = st.lattice_options_sparse(&mut same);
             // (2026-11-15) one allocation for every cell's copy (the 300-byte witnesses were regrown per cell)
             let cells = st.undecided().iter().filter(|&&c| only.map_or(true, |o| o == c)).count();
             kids.reserve_exact(cells * o.len());
@@ -7059,7 +7083,13 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
                     };
                 }
                 kids.extend(o.iter().map(|&x| kid(v, x, c)));
-                wloc.extend((0..o.len() as u32).map(|i| (0, i)));
+                // (2026-11-16) every spawn option's witness is the own one (unless it was resolved here)
+                if same == 0 {
+                    wloc.extend((0..o.len() as u32).map(|i| (0, i)));
+                } else {
+                    debug_assert!(w.is_empty() && same.count_ones() as usize == o.len());
+                    wloc.extend((0..o.len()).map(|_| (0, SAME_WIT)));
+                }
             }
             wits.push(w);
         }

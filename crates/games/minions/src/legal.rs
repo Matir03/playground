@@ -2890,9 +2890,15 @@ pub fn ctx_record(base: &MinionsState, wit: &TurnSpec, end: MinionsState) {
 }
 
 /// `STEPS_INC_VERIFY=1` (tests, benches): every incremental accept re-checked by the exact realizer.
+static INC_VERIFY_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Whether `STEPS_INC_VERIFY=1` (then [`inc_verify`] replays each incremental witness).
+pub fn inc_verify_on() -> bool {
+    *INC_VERIFY_ON.get_or_init(|| std::env::var("STEPS_INC_VERIFY").is_ok_and(|v| v == "1"))
+}
+
 pub fn inc_verify(base: &MinionsState, wit: &TurnSpec) {
-    static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *VERIFY.get_or_init(|| std::env::var("STEPS_INC_VERIFY").is_ok_and(|v| v == "1")) {
+    if inc_verify_on() {
         use std::sync::atomic::Ordering::Relaxed;
         let ok = crate::steps::attack_part(base, wit).is_some();
         INC_VERIFY[usize::from(!ok)].fetch_add(1, Relaxed);
