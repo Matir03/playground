@@ -2795,16 +2795,23 @@ impl Lattice {
                 Some(m) => m,
                 None => {
                     let at = diff.len();
-                    let same_whole = match swap {
+                    // (2026-11-16) an unequal kid diffed against the patched copy array by array (an equal array adds
+                    // nothing): the bytes spec_diff_swap gave, without its per-array compares
+                    let mut push = |x| diff.push(arena, x);
+                    let differs = match swap {
                         Some((a, c, v)) => {
                             let old = std::mem::replace(&mut spec_arr(&mut sw, a)[c], v);
-                            let eq = spec_bytes(&sw) == spec_bytes(w);
+                            let ne = spec_bytes(&sw) != spec_bytes(w);
+                            if ne {
+                                diff_plain(0, &sw.moves, &w.moves, &mut push);
+                                diff_plain(1, &sw.targets, &w.targets, &mut push);
+                                diff_plain(2, &sw.spawns, &w.spawns, &mut push);
+                            }
                             spec_arr(&mut sw, a)[c] = old;
-                            eq
+                            ne
                         }
-                        None => spec_bytes(&own) == spec_bytes(w),
+                        None => spec_diff_swap(&own, None, w, push),
                     };
-                    let differs = !same_whole && spec_diff_swap(&own, swap, w, |x| diff.push(arena, x));
                     let m = (differs, (diff.len() - at) as u16, at as u32);
                     if let Some(slot) = memo.get_mut(b) {
                         *slot = Some(m);
