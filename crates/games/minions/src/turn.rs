@@ -191,7 +191,10 @@ const fn build_move_dest() -> [[u8; N_OFFSETS]; NUM_CELLS] {
 
 // ── The declaration ───────────────────────────────────────────────────────────
 
+/// (2026-11-16) `repr(C)`: the arrays in declaration order, so a spec's bytes are moves, targets, spawns (the lattice's
+/// witness diffs index them as `array * NUM_CELLS + cell`).
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
 pub struct TurnSpec {
     /// Offset index into [`OFFSETS`] for the unit here, or [`NO_MOVE`].
     pub moves: [u8; NUM_CELLS],

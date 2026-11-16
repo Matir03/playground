@@ -748,6 +748,39 @@ fn diff_array(a: usize, ba: &[u8; NUM_CELLS], xa: &[u8; NUM_CELLS], ov: Option<(
     }
 }
 
+/// (2026-11-16) [`diff_plain`] over all three arrays as one 300-byte span (byte offset = `array * NUM_CELLS + cell`,
+/// the diff index): 16 bytes per compare, the tail by an overlapping load; the same bytes in the same order.
+fn diff_spec(b: &TurnSpec, x: &TurnSpec, push: &mut impl FnMut(u8)) {
+    const N3: usize = 3 * NUM_CELLS;
+    const _: () = assert!(
+        std::mem::offset_of!(TurnSpec, moves) == 0
+            && std::mem::offset_of!(TurnSpec, targets) == NUM_CELLS
+            && std::mem::offset_of!(TurnSpec, spawns) == 2 * NUM_CELLS
+            && N3 >= 16
+    );
+    let (bb, xb) = (spec_bytes(b), spec_bytes(x));
+    let word = |s: &[u8; N3], k: usize| u128::from_le_bytes(s[k..k + 16].try_into().expect("16 bytes"));
+    let mut k = 0;
+    loop {
+        let (k0, mut d) = if k + 16 <= N3 {
+            (k, word(bb, k) ^ word(xb, k))
+        } else if k < N3 {
+            // the last 16 bytes, those before `k` (already compared) masked off
+            let k0 = N3 - 16;
+            (k0, (word(bb, k0) ^ word(xb, k0)) & !((1u128 << (8 * (k - k0))) - 1))
+        } else {
+            break;
+        };
+        k += 16;
+        while d != 0 {
+            let i = k0 + d.trailing_zeros() as usize / 8;
+            diff_index(i, push);
+            push(xb[i]);
+            d &= !(0xFFu128 << (8 * (i - k0)));
+        }
+    }
+}
+
 /// A witness's array `a` (moves, targets, spawns).
 #[inline]
 fn spec_arr(t: &mut TurnSpec, a: usize) -> &mut [u8; NUM_CELLS] {
@@ -2803,9 +2836,7 @@ impl Lattice {
                             let old = std::mem::replace(&mut spec_arr(&mut sw, a)[c], v);
                             let ne = spec_bytes(&sw) != spec_bytes(w);
                             if ne {
-                                diff_plain(0, &sw.moves, &w.moves, &mut push);
-                                diff_plain(1, &sw.targets, &w.targets, &mut push);
-                                diff_plain(2, &sw.spawns, &w.spawns, &mut push);
+                                diff_spec(&sw, w, &mut push);
                             }
                             spec_arr(&mut sw, a)[c] = old;
                             ne
