@@ -676,52 +676,92 @@ fn swapped(own: &TurnSpec, stage: Stage, cell: u8, v: u8) -> TurnSpec {
 fn spec_diff(base: &TurnSpec, w: &TurnSpec, mut push: impl FnMut(u8)) {
     let (b, x) = ([&base.moves, &base.targets, &base.spawns], [&w.moves, &w.targets, &w.spawns]);
     for a in 0..3 {
-        // (2026-11-15) words compared, bytes only inside differing words (diffs touch few cells; the byte loop over all
-        // 300 was ~5% of tier 2 on 10x10)
-        let (ba, xa) = (&b[a][..], &x[a][..]);
-        let mut at = |c: usize, push: &mut dyn FnMut(u8)| {
-            if ba[c] != xa[c] {
-                diff_index(a * NUM_CELLS + c, &mut |v| push(v));
-                push(xa[c]);
-            }
-        };
-        // (2026-11-15) 16 cells per compare, and only the differing bytes of a differing word visited (ascending, as
-        // the byte loop)
-        for (i, (bw, xw)) in ba.chunks_exact(16).zip(xa.chunks_exact(16)).enumerate() {
-            let word = |s: &[u8]| u128::from_le_bytes(s.try_into().expect("16 bytes"));
-            let mut d = word(bw) ^ word(xw);
-            while d != 0 {
-                let c = 16 * i + d.trailing_zeros() as usize / 8;
-                at(c, &mut push);
-                d &= !(0xFFu128 << (8 * (c - 16 * i)));
+        diff_plain(a, b[a], x[a], &mut push);
+    }
+}
+
+/// [`diff_array`] without an override.
+#[inline]
+fn diff_plain(a: usize, ba: &[u8; NUM_CELLS], xa: &[u8; NUM_CELLS], push: &mut impl FnMut(u8)) {
+    let mut at = |c: usize, push: &mut dyn FnMut(u8)| {
+        if ba[c] != xa[c] {
+            diff_index(a * NUM_CELLS + c, &mut |v| push(v));
+            push(xa[c]);
+        }
+    };
+    for (i, (bw, xw)) in ba.chunks_exact(16).zip(xa.chunks_exact(16)).enumerate() {
+        let word = |s: &[u8]| u128::from_le_bytes(s.try_into().expect("16 bytes"));
+        let mut d = word(bw) ^ word(xw);
+        while d != 0 {
+            let c = 16 * i + d.trailing_zeros() as usize / 8;
+            at(c, &mut *push);
+            d &= !(0xFFu128 << (8 * (c - 16 * i)));
+        }
+    }
+    for c in NUM_CELLS / 16 * 16..NUM_CELLS {
+        at(c, &mut *push);
+    }
+}
+
+/// [`spec_diff`]'s pass over array `a` (0 moves, 1 targets, 2 spawns), with base cell `ov.0` read as `ov.1`.
+/// (2026-11-15) words compared, bytes only inside differing words (diffs touch few cells; the byte loop over all 300
+/// was ~5% of tier 2 on 10x10); 16 cells per compare, only the differing bytes of a differing word visited
+/// (ascending, as the byte loop); the override is an XOR fix-up of its word (no copy of the base).
+#[inline]
+fn diff_array(a: usize, ba: &[u8; NUM_CELLS], xa: &[u8; NUM_CELLS], ov: Option<(usize, u8)>, push: &mut impl FnMut(u8)) {
+    let bv = |c: usize| match ov {
+        Some((oc, v)) if oc == c => v,
+        _ => ba[c],
+    };
+    let mut at = |c: usize, push: &mut dyn FnMut(u8)| {
+        if bv(c) != xa[c] {
+            diff_index(a * NUM_CELLS + c, &mut |v| push(v));
+            push(xa[c]);
+        }
+    };
+    for (i, (bw, xw)) in ba.chunks_exact(16).zip(xa.chunks_exact(16)).enumerate() {
+        let word = |s: &[u8]| u128::from_le_bytes(s.try_into().expect("16 bytes"));
+        let mut d = word(bw) ^ word(xw);
+        if let Some((oc, v)) = ov {
+            if oc / 16 == i {
+                d ^= u128::from(ba[oc] ^ v) << (8 * (oc % 16));
             }
         }
-        for c in NUM_CELLS / 16 * 16..NUM_CELLS {
-            at(c, &mut push);
+        while d != 0 {
+            let c = 16 * i + d.trailing_zeros() as usize / 8;
+            at(c, &mut *push);
+            d &= !(0xFFu128 << (8 * (c - 16 * i)));
         }
+    }
+    for c in NUM_CELLS / 16 * 16..NUM_CELLS {
+        at(c, &mut *push);
     }
 }
 
 /// [`spec_diff`] against `base` with one byte overridden (`(array, cell, value)`; arrays moves, targets, spawns);
-/// true when anything differs. (2026-11-15) The common equal case is decided by slice compares (memcmp) without
-/// building the overridden spec.
-fn spec_diff_swap(base: &TurnSpec, swap: Option<(usize, usize, u8)>, w: &TurnSpec, push: impl FnMut(u8)) -> bool {
+/// true when anything differs. (2026-11-15) Each array's equality by slice compares (memcmp), and only the unequal
+/// arrays diffed, the override applied in place (same bytes in the same order as diffing the overridden copy).
+fn spec_diff_swap(base: &TurnSpec, swap: Option<(usize, usize, u8)>, w: &TurnSpec, mut push: impl FnMut(u8)) -> bool {
     let (b, x) = ([&base.moves, &base.targets, &base.spawns], [&w.moves, &w.targets, &w.spawns]);
-    let equal = (0..3).all(|a| match swap {
-        Some((sa, sc, sv)) if sa == a => b[a][..sc] == x[a][..sc] && x[a][sc] == sv && b[a][sc + 1..] == x[a][sc + 1..],
-        _ => b[a] == x[a],
-    });
-    if equal {
+    let ov = |a: usize| match swap {
+        Some((sa, sc, sv)) if sa == a => Some((sc, sv)),
+        _ => None,
+    };
+    let neq = |a: usize| match ov(a) {
+        Some((sc, sv)) => !(b[a][..sc] == x[a][..sc] && x[a][sc] == sv && b[a][sc + 1..] == x[a][sc + 1..]),
+        None => b[a] != x[a],
+    };
+    let Some(first) = (0..3).find(|&a| neq(a)) else {
         return false;
+    };
+    for a in first..3 {
+        if a == first || neq(a) {
+            match ov(a) {
+                Some(o) => diff_array(a, b[a], x[a], Some(o), &mut push),
+                None => diff_plain(a, b[a], x[a], &mut push),
+            }
+        }
     }
-    let mut sb = *base;
-    match swap {
-        Some((0, c, v)) => sb.moves[c] = v,
-        Some((1, c, v)) => sb.targets[c] = v,
-        Some((_, c, v)) => sb.spawns[c] = v,
-        None => {}
-    }
-    spec_diff(&sb, w, push);
     true
 }
 
