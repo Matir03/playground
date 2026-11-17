@@ -758,15 +758,22 @@ fn diff_spec(b: &TurnSpec, x: &TurnSpec, push: &mut impl FnMut(u8)) {
             && std::mem::offset_of!(TurnSpec, spawns) == 2 * NUM_CELLS
             && N3 >= 16
     );
-    let (bb, xb) = (spec_bytes(b), spec_bytes(x));
-    let word = |s: &[u8; N3], k: usize| u128::from_le_bytes(s[k..k + 16].try_into().expect("16 bytes"));
+    diff_span::<N3>(spec_bytes(b), spec_bytes(x), 0, push);
+}
+
+/// (2026-11-16) [`diff_spec`]'s scan over an `N`-byte span starting at diff index `off` (the whole witness, or its
+/// moves array alone when nothing else can differ: then the same bytes).
+#[inline]
+fn diff_span<const N: usize>(bb: &[u8; N], xb: &[u8; N], off: usize, push: &mut impl FnMut(u8)) {
+    const { assert!(N >= 16) };
+    let word = |s: &[u8; N], k: usize| u128::from_le_bytes(s[k..k + 16].try_into().expect("16 bytes"));
     let mut k = 0;
     loop {
-        let (k0, mut d) = if k + 16 <= N3 {
+        let (k0, mut d) = if k + 16 <= N {
             (k, word(bb, k) ^ word(xb, k))
-        } else if k < N3 {
+        } else if k < N {
             // the last 16 bytes, those before `k` (already compared) masked off
-            let k0 = N3 - 16;
+            let k0 = N - 16;
             (k0, (word(bb, k0) ^ word(xb, k0)) & !((1u128 << (8 * (k - k0))) - 1))
         } else {
             break;
@@ -774,7 +781,7 @@ fn diff_spec(b: &TurnSpec, x: &TurnSpec, push: &mut impl FnMut(u8)) {
         k += 16;
         while d != 0 {
             let i = k0 + d.trailing_zeros() as usize / 8;
-            diff_index(i, push);
+            diff_index(off + i, push);
             push(xb[i]);
             d &= !(0xFFu128 << (8 * (i - k0)));
         }
@@ -2840,7 +2847,7 @@ impl Lattice {
             if b == SAME_WIT {
                 None
             } else {
-                Some(&wits[a as usize][b as usize])
+                Some(&wits[a as usize][(b & !MOVES_ONLY) as usize])
             }
         };
         // (2026-11-15) spawn kids have no swap and every cell shares one witness list: each entry is compared once,
@@ -2868,6 +2875,17 @@ impl Lattice {
                     // nothing): the bytes spec_diff_swap gave, without its per-array compares
                     let mut push = |x| diff.push(arena, x);
                     let differs = match swap {
+                        // (2026-11-16) a witness known to differ in moves only: those 100 bytes compared and diffed
+                        Some((a, c, v)) if b as u32 & MOVES_ONLY != 0 => {
+                            let old = std::mem::replace(&mut spec_arr(&mut sw, a)[c], v);
+                            debug_assert!(sw.targets == w.targets && sw.spawns == w.spawns);
+                            let ne = sw.moves != w.moves;
+                            if ne {
+                                diff_span::<NUM_CELLS>(&sw.moves, &w.moves, 0, &mut push);
+                            }
+                            spec_arr(&mut sw, a)[c] = old;
+                            ne
+                        }
                         Some((a, c, v)) => {
                             let old = std::mem::replace(&mut spec_arr(&mut sw, a)[c], v);
                             let ne = spec_bytes(&sw) != spec_bytes(w);
@@ -6945,6 +6963,9 @@ impl PrepCtx {
 /// classification log (for the statistics).
 /// (2026-11-16) A [`PrepOut::wloc`] index meaning "the node's own witness with the kid's choice swapped in" (not stored).
 const SAME_WIT: u32 = u32::MAX;
+/// (2026-11-16) A [`PrepOut::wloc`] index flag: the witness differs from the node's own one only in `moves` (the
+/// index is the low bits).
+const MOVES_ONLY: u32 = 1 << 31;
 
 pub struct PrepOut {
     kids: Vec<Kid>,
@@ -6985,7 +7006,7 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
             // (2026-11-15) per variable first, then one exact allocation: growing a Vec of 300-byte witnesses by
             // `extend` copied every element at each growth (callgrind: ~8% of tier-2 instructions on 10x10)
             // (2026-11-15) one entry per undecided variable: sized once (with the logs)
-            let mut parts: Vec<(usize, u8, Vec<u8>, Vec<TurnSpec>, u64)> = Vec::with_capacity(st.undecided().len());
+            let mut parts: Vec<(usize, u8, Vec<u8>, Vec<TurnSpec>, [u64; 2])> = Vec::with_capacity(st.undecided().len());
             logs.reserve_exact(st.undecided().len());
             // (2026-11-15) one working copy of the state for every variable's query (a clone per variable before)
             let mut work = st.scratch();
@@ -7011,7 +7032,7 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
                 // (2026-11-15) nothing known about this variable (the usual case): no oracle to ask per candidate (the
                 // same as one answering Nothing)
                 // (2026-11-16) the options whose witness is the swapped own one come back marked, not copied
-                let mut same = 0u64;
+                let mut same = [0u64; 2];
                 let (o, w) = if hits.is_empty() && rm == 0 {
                     work.options_of(c, None, Some(&mut same))
                 } else {
@@ -7031,10 +7052,10 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
             kids.reserve_exact(total);
             wloc.reserve_exact(total);
             wits.reserve_exact(parts.len());
-            for (v, c, o, w, same) in parts {
+            for (v, c, o, w, [same, mo]) in parts {
                 let pi = wits.len() as u32;
                 kids.extend(o.iter().map(|&x| kid(v, x, c)));
-                if same == 0 {
+                if same | mo == 0 {
                     wloc.extend((0..o.len() as u32).map(|i| (pi, i)));
                 } else {
                     let mut b = 0u32;
@@ -7043,7 +7064,7 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
                             (pi, SAME_WIT)
                         } else {
                             b += 1;
-                            (pi, b - 1)
+                            (pi, (b - 1) | if mo >> i & 1 != 0 { MOVES_ONLY } else { 0 })
                         }
                     }));
                 }
@@ -7054,8 +7075,9 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
         }
         Stage::Spawns => {
             // The same options at every cell: they depend on money only.
-            let mut same = 0u64;
-            let (o, w) = st.lattice_options_sparse(&mut same);
+            let mut same2 = [0u64; 2];
+            let (o, w) = st.lattice_options_sparse(&mut same2);
+            let same = same2[0];
             // (2026-11-15) one allocation for every cell's copy (the 300-byte witnesses were regrown per cell)
             let cells = st.undecided().iter().filter(|&&c| only.map_or(true, |o| o == c)).count();
             kids.reserve_exact(cells * o.len());
