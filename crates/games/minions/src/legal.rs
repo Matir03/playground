@@ -90,6 +90,9 @@ pub struct Root {
     /// and no friend that can neither damage nor unsummon it (the query-independent part of the blocker assignment's
     /// slots).
     eslots: Vec<Vec<(u8, u16, u16, u32, bool)>>,
+    /// (2026-11-16) [`blocker_assignment`]'s per-friend hexes before the query's masks for the last `all_dead` it
+    /// saw: the free hexes and those whose some blocker set is all dead (consecutive queries usually share it)
+    homes_memo: std::cell::RefCell<Option<(Bb, Vec<Bb>)>>,
 }
 
 fn insert_minimal(sets: &mut Vec<Bb>, b: Bb) {
@@ -197,7 +200,7 @@ impl Root {
                 v
             })
             .collect();
-        Root { base: base.clone(), friends, enemies, enemy_at, friend_at, reach, at_cell, enemy_necro, own_necro, di_of, free_bb, blocked_di, eslots }
+        Root { base: base.clone(), friends, enemies, enemy_at, friend_at, reach, at_cell, enemy_necro, own_necro, di_of, free_bb, blocked_di, eslots, homes_memo: std::cell::RefCell::new(None) }
     }
 
     #[inline]
@@ -2091,11 +2094,13 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
     let stays = stay_bb(root, q);
     let nf = root.friends.len();
     let committed: Bb = q.dest.iter().flatten().fold(0, |b, &c| b | bit(c));
-    homes.extend((0..nf)
-        .map(|f| match q.dest[f] {
-            Some(c) => bit(c),
-            None if win => 0,
-            None => {
+    {
+        let mut memo = root.homes_memo.borrow_mut();
+        if memo.as_ref().is_none_or(|m| m.0 != all_dead) {
+            let raw = memo.take().map(|m| m.1).unwrap_or_default();
+            let mut raw = raw;
+            raw.clear();
+            raw.extend((0..nf).map(|f| {
                 let mut h = root.free_bb[f];
                 for &di in &root.blocked_di[f] {
                     let d = &root.reach[f][di as usize];
@@ -2103,9 +2108,17 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
                         h |= bit(d.cell);
                     }
                 }
-                h & !(stays | committed)
-            }
+                h
+            }));
+            *memo = Some((all_dead, raw));
+        }
+        let raw = &memo.as_ref().expect("just set").1;
+        homes.extend((0..nf).map(|f| match q.dest[f] {
+            Some(c) => bit(c),
+            None if win => 0,
+            None => raw[f] & !(stays | committed),
         }));
+    }
     let cx = Cx { root, q, all_dead, stays, occ, homes, win, committed };
     let mut st = St {
         tl,
