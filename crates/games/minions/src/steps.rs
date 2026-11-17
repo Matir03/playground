@@ -750,15 +750,25 @@ impl StepState {
             return None;
         }
         // a node without one (a turn's root, an option certified another way) asks the cache once for its own
-        let end: std::sync::Arc<MinionsState> = match &self.ictx {
-            Some(e) => e.clone(),
-            None => std::sync::Arc::new(crate::legal::ctx_of(&self.base, &self.witness)?),
+        // (2026-11-17) shared (a reference count) only when handed on: a derived child needs it borrowed
+        let same = *w == self.witness;
+        let owned;
+        let end: &MinionsState = match &self.ictx {
+            Some(e) if same => {
+                crate::tally::add(crate::tally::NODECTX + 0, 1);
+                return Some(e.clone());
+            }
+            Some(e) => e,
+            None => {
+                let e = crate::legal::ctx_of(&self.base, &self.witness)?;
+                if same {
+                    crate::tally::add(crate::tally::NODECTX + 0, 1);
+                    return Some(std::sync::Arc::new(e));
+                }
+                owned = e;
+                &owned
+            }
         };
-        if *w == self.witness {
-            crate::tally::add(crate::tally::NODECTX + 0, 1);
-            return Some(end);
-        }
-        let end = &*end;
         let r = match self.stage {
             Stage::Fates => crate::legal::fate_try(&self.witness, end, self.cur_at(h), v),
             Stage::Moves => {
