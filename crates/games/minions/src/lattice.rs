@@ -2916,6 +2916,13 @@ impl Lattice {
         let mut rep: Option<(u8, TurnSpec, u16, u32)> = None;
         let mut rbuf: Vec<u8> = Vec::new();
         for (i, &j) in ord.iter().enumerate() {
+            // (2026-11-16) the swapped own witness (most kids): equal, nothing to diff or record
+            if wloc[j as usize].1 == SAME_WIT {
+                if want_same {
+                    same.push(true);
+                }
+                continue;
+            }
             let (k, w) = (&kids[j as usize], wit(j));
             // the kid's base is the own witness with its choice swapped in (as `swapped`)
             let swap = match stage {
