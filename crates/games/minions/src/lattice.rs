@@ -1551,10 +1551,8 @@ fn check_stats() -> bool {
 
 /// List `key`'s commitments at touched position `pos` in `cidx`.
 fn index_key(cidx: &mut Vec<Vec<Vec<u32>>>, key: &Key, pos: u32) {
-    let mut m = key.mask;
-    while m != 0 {
-        let v = m.trailing_zeros() as usize;
-        m &= m - 1;
+    // (2026-11-16) by the two-word bit iterator (a 128-bit trailing-zero count per commitment on board10)
+    for v in kbits(key.mask) {
         let c = key.get(v) as usize;
         if cidx.len() <= v {
             cidx.resize_with(v + 1, Vec::new);
