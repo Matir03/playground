@@ -138,11 +138,10 @@ pub fn evict_level() -> u8 {
     })
 }
 
-fn prof(i: usize, t0: std::time::Instant) {
-    PROF[i].fetch_add(
-        t0.elapsed().as_nanos() as u64,
-        std::sync::atomic::Ordering::Relaxed,
-    );
+/// (2026-11-16) TSC ticks ([`crate::clock::Tick`]), not `Instant`: these timers run several times per descent step,
+/// and a vDSO clock read costs several times a TSC read.
+fn prof(i: usize, t0: crate::clock::Tick) {
+    PROF[i].fetch_add(t0.ns(), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Variables per turn the key can hold.
@@ -2409,7 +2408,7 @@ impl Lattice {
         if kid.node != NONE {
             return Ok(kid.node);
         }
-        let t0 = std::time::Instant::now();
+        let t0 = crate::clock::Tick::now();
         let r = self.make_child(p, k, kid);
         prof(2, t0);
         r
@@ -2619,7 +2618,7 @@ impl Lattice {
             !self.nodes[n as usize].prep_wait,
             "node {n} prepared while its async prepare is out"
         );
-        let t0 = std::time::Instant::now();
+        let t0 = crate::clock::Tick::now();
         let nd = &self.nodes[n as usize];
         let cells = if nd.has_state() {
             nd.state().undecided().len().min(15)
@@ -2627,7 +2626,7 @@ impl Lattice {
             0
         };
         let r = self.prepare_inner(n);
-        let dt = t0.elapsed().as_nanos().min(u128::from(u32::MAX)) as u32;
+        let dt = t0.ns().min(u64::from(u32::MAX)) as u32;
         self.nodes[n as usize].prep_ns = dt;
         {
             use std::sync::atomic::Ordering::Relaxed;
@@ -2637,7 +2636,7 @@ impl Lattice {
             PREP_CELLS[cells][0].fetch_add(1, Relaxed);
             PREP_CELLS[cells][1].fetch_add(u64::from(dt), Relaxed);
         }
-        prof(0, t0);
+        PROF[0].fetch_add(u64::from(dt), std::sync::atomic::Ordering::Relaxed);
         r
     }
 
@@ -2701,7 +2700,7 @@ impl Lattice {
         }
         let pool_wit = hits.first().map(|w| self.key_witness(w));
         let node = &mut self.nodes[n as usize];
-        let t_res = std::time::Instant::now();
+        let t_res = crate::clock::Tick::now();
         let was_pending = !node.state().resolve_pending_is_noop();
         if was_pending {
             if let Some(w) = pool_wit {
@@ -2718,7 +2717,7 @@ impl Lattice {
         }
         if was_pending {
             WIT_RESOLVE[usize::from(!ok)].fetch_add(1, Relaxed);
-            WIT_RESOLVE[2].fetch_add(t_res.elapsed().as_nanos() as u64, Relaxed);
+            WIT_RESOLVE[2].fetch_add(t_res.ns(), Relaxed);
         }
         if !ok {
             // (2026-11-12, user: unknown is not a refutation) ended without an answer (the exact search out of budget
@@ -3081,7 +3080,7 @@ impl Lattice {
     /// [`prep_compute`], or None when it was decided here (the node is then done: prepared, or dead).
     pub fn prep_job(&mut self, n: u32) -> Result<Option<(PrepCtx, StepState)>> {
         self.ensure_state(n);
-        let t0 = std::time::Instant::now();
+        let t0 = crate::clock::Tick::now();
         let r = self.prep_begin(n)?;
         prof(0, t0);
         match r {
@@ -3096,7 +3095,7 @@ impl Lattice {
     /// The computed prepare of node `n` back in: the node is prepared (or dead) and its descents go on.
     pub fn prep_done(&mut self, n: u32, ctx: PrepCtx, out: PrepOut) -> Result<()> {
         self.ensure_state(n);
-        let t0 = std::time::Instant::now();
+        let t0 = crate::clock::Tick::now();
         let alive = self.prep_finish(n, &ctx, out)?;
         prof(0, t0);
         self.prep_release(n, alive)
@@ -3131,7 +3130,7 @@ impl Lattice {
         {
             return Ok(());
         }
-        let t0 = std::time::Instant::now();
+        let t0 = crate::clock::Tick::now();
         let ChildNode {
             key,
             st,
@@ -3688,7 +3687,7 @@ impl Lattice {
     /// touched node's own visits, plus one per live kid of each expanded
     /// node (its expansion's visit to that child, at commitments X + kid).
     pub fn stats(&mut self, p: u32) -> Stats {
-        let t0 = std::time::Instant::now();
+        let t0 = crate::clock::Tick::now();
         if !self.incremental {
             PROF[4].fetch_add(
                 self.touched.len() as u64,
@@ -3724,7 +3723,7 @@ impl Lattice {
             let st = self.stats(p);
             return (st.sn, st.qn);
         }
-        let t0 = std::time::Instant::now();
+        let t0 = crate::clock::Tick::now();
         self.stats_refresh(p);
         let c = &self.scache[&p];
         let r = (c.st.sn, c.st.qn);
@@ -3739,7 +3738,7 @@ impl Lattice {
         if !self.incremental || check_stats() {
             return false;
         }
-        let t0 = std::time::Instant::now();
+        let t0 = crate::clock::Tick::now();
         self.stats_refresh(p);
         prof(1, t0);
         true
@@ -4631,7 +4630,7 @@ impl Lattice {
         let Some(rt) = crate::t2route::global() else {
             return Ok(false);
         };
-        let t0 = std::time::Instant::now();
+        let t0 = crate::clock::Tick::now();
         let (path0, lp0) = (cur.path.len(), cur.lp);
         // levels: (node, candidate kids best first, next candidate)
         let mut levels: Vec<(u32, Vec<u16>, usize)> = Vec::new();
@@ -4737,7 +4736,7 @@ impl Lattice {
             WALK_STATS[1].fetch_add(u64::from(steps), Relaxed);
         }
         WALK_STATS[0].fetch_add(1, Relaxed);
-        WALK_STATS[3].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        WALK_STATS[3].fetch_add(t0.ns(), Relaxed);
         Ok(ok)
     }
 
@@ -5438,7 +5437,7 @@ impl LatticeEval for StepsBridge {
         reqs: &[ExpandReq],
         states: &[&StepState],
     ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
-        let t0 = std::time::Instant::now();
+        let t0 = crate::clock::Tick::now();
         let mut views = Vec::new();
         let mut flip = Vec::new();
         let mut term = Vec::new();
