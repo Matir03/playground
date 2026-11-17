@@ -1194,6 +1194,7 @@ impl StepState {
     // ── Fates ────────────────────────────────────────────────────────────────
 
     fn fate_options(&self, wit: &TurnSpec, oracle: Option<Oracle>) -> (Vec<u8>, Vec<TurnSpec>) {
+        let mut lg = cand_log::Local::begin();
         let e = self.enemies[self.idx];
         let (_, t) = self.base.piece_at(e).expect("enemy");
         // The current witness's own fate for `e` is always completable (the
@@ -1206,7 +1207,7 @@ impl StepState {
         if crate::legal::inc_on() && ictx.is_none() {
             crate::tally::add(crate::tally::INC + 7, 1);
         }
-        cand_log::add(own, cand_log::OWN, crate::clock::Tick::now());
+        lg.add(own, cand_log::OWN, crate::clock::Tick::now());
         for v in [TARGET_STAY, TARGET_KILL, TARGET_UNSUMMON] {
             let tc = crate::clock::Tick::now();
             if v == own || v == TARGET_UNSUMMON && t.stats().persistent {
@@ -1214,13 +1215,13 @@ impl StepState {
             }
             match oracle.map_or(Known::Nothing, |f| f(v)) {
                 Known::Refuted => {
-                    cand_log::add(v, cand_log::NOGOOD, tc);
+                    lg.add(v, cand_log::NOGOOD, tc);
                     continue;
                 }
                 Known::Witness(w) => {
                     out.push(v);
                     ws.push(w);
-                    cand_log::add(v, cand_log::POOL, tc);
+                    lg.add(v, cand_log::POOL, tc);
                     continue;
                 }
                 Known::Nothing => {}
@@ -1232,7 +1233,7 @@ impl StepState {
                     }
                     out.push(v);
                     ws.push(w2);
-                    cand_log::add(v, cand_log::FAST, tc);
+                    lg.add(v, cand_log::FAST, tc);
                     continue;
                 }
                 crate::tally::add(crate::tally::INC + 5, 1);
@@ -1242,7 +1243,7 @@ impl StepState {
             if defer_level() >= 2 && !t.stats().necromancer {
                 out.push(v);
                 ws.push(pending(spec));
-                cand_log::add(v, cand_log::PENDING, tc);
+                lg.add(v, cand_log::PENDING, tc);
                 continue;
             }
             let mut cand = *wit;
@@ -1250,7 +1251,7 @@ impl StepState {
             if defer_level() == 0 && known_realizable(&self.base, &cand) {
                 out.push(v);
                 ws.push(cand);
-                cand_log::add(v, cand_log::FAST, tc);
+                lg.add(v, cand_log::FAST, tc);
                 continue;
             }
             // (2026-11-12) the polynomial three-verdict decision (`STEPS_LEGAL=1`) in place of the searches below;
@@ -1261,11 +1262,11 @@ impl StepState {
                         exact_cache_put(&self.base, &w, &path);
                         out.push(v);
                         ws.push(w);
-                        cand_log::add(v, cand_log::BUILT, tc);
+                        lg.add(v, cand_log::BUILT, tc);
                         continue;
                     }
                     Some(Err(_)) => {
-                        cand_log::add(v, cand_log::RELAXED, tc);
+                        lg.add(v, cand_log::RELAXED, tc);
                         continue;
                     }
                     None => {}
@@ -1280,13 +1281,13 @@ impl StepState {
                 .iter()
                 .fold(0, |b, &x| b | bit(x));
             if !relaxed_feasible(&self.base, &spec, &[], open) {
-                cand_log::add(v, cand_log::RELAXED, tc);
+                lg.add(v, cand_log::RELAXED, tc);
                 continue; // necessary even with the unfated enemies removable
             }
             if defer_level() > 0 && !t.stats().necromancer {
                 out.push(v);
                 ws.push(pending(spec));
-                cand_log::add(v, cand_log::PENDING, tc);
+                lg.add(v, cand_log::PENDING, tc);
                 continue;
             }
             if !(skip_build() && lazy_witness() && !t.stats().necromancer)
@@ -1295,7 +1296,7 @@ impl StepState {
                 if let Some(w) = build_witness(&self.base, &spec, &[]) {
                     out.push(v);
                     ws.push(w);
-                    cand_log::add(v, cand_log::BUILT, tc);
+                    lg.add(v, cand_log::BUILT, tc);
                     continue;
                 }
             }
@@ -1304,7 +1305,7 @@ impl StepState {
             if lazy_witness() && !t.stats().necromancer {
                 out.push(v);
                 ws.push(pending(spec));
-                cand_log::add(v, cand_log::PENDING, tc);
+                lg.add(v, cand_log::PENDING, tc);
                 continue;
             }
             let fated = self.enemies[..=self.idx].iter().fold(0, |b, &x| b | bit(x));
@@ -1314,9 +1315,9 @@ impl StepState {
             if let Exact::Found(w, _) = r {
                 out.push(v);
                 ws.push(w);
-                cand_log::add(v, cand_log::EXACT_OK, tc);
+                lg.add(v, cand_log::EXACT_OK, tc);
             } else {
-                cand_log::add(v, cand_log::EXACT_NO, tc);
+                lg.add(v, cand_log::EXACT_NO, tc);
             }
         }
         (out, ws)
@@ -1329,6 +1330,7 @@ impl StepState {
     }
 
     fn move_options_sparse(&self, wit: &TurnSpec, oracle: Option<Oracle>, same: Option<&mut [u64; 2]>) -> (Vec<u8>, Vec<TurnSpec>) {
+        let mut lg = cand_log::Local::begin();
         let c = self.friends[self.idx];
         let (_, u) = self.base.piece_at(c).expect("friend");
         let st = u.stats();
@@ -1439,7 +1441,7 @@ impl StepState {
                     None => ws.push(*wit),
                 }
                 out.push(k);
-                cand_log::add(k, cand_log::OWN, tc);
+                lg.add(k, cand_log::OWN, tc);
                 continue;
             }
             if !has(reach, d) {
@@ -1448,11 +1450,11 @@ impl StepState {
             crate::tally::add(crate::tally::COMBAT + 2 + combat, 1);
             if k == 0 {
                 if has(self.claimed, c) {
-                    cand_log::add(k, cand_log::CHEAP, tc);
+                    lg.add(k, cand_log::CHEAP, tc);
                     continue; // someone is moving onto this unit's origin
                 }
             } else if has(blocked, d) {
-                cand_log::add(k, cand_log::CHEAP, tc);
+                lg.add(k, cand_log::CHEAP, tc);
                 continue;
             }
             if let Some(f) = nc_finals {
@@ -1464,19 +1466,19 @@ impl StepState {
                     }
                     out.push(k);
                     ws.push(w2);
-                    cand_log::add(k, cand_log::FAST, tc);
+                    lg.add(k, cand_log::FAST, tc);
                     continue;
                 }
             }
             match oracle.map_or(Known::Nothing, |f| f(k)) {
                 Known::Refuted => {
-                    cand_log::add(k, cand_log::NOGOOD, tc);
+                    lg.add(k, cand_log::NOGOOD, tc);
                     continue;
                 }
                 Known::Witness(w) => {
                     out.push(k);
                     ws.push(w);
-                    cand_log::add(k, cand_log::POOL, tc);
+                    lg.add(k, cand_log::POOL, tc);
                     continue;
                 }
                 Known::Nothing => {}
@@ -1518,7 +1520,7 @@ impl StepState {
                         }
                     }
                     out.push(k);
-                    cand_log::add(k, cand_log::FAST, tc);
+                    lg.add(k, cand_log::FAST, tc);
                     continue;
                 }
                 // (2026-11-16) the node-context try builds its witness straight in `ws`
@@ -1544,7 +1546,7 @@ impl StepState {
                 };
                 if ok {
                     out.push(k);
-                    cand_log::add(k, cand_log::FAST, tc);
+                    lg.add(k, cand_log::FAST, tc);
                     continue;
                 }
                 crate::tally::add(crate::tally::INC + 6, 1);
@@ -1556,25 +1558,25 @@ impl StepState {
                 if attack_part(&self.base, &spec).is_some() {
                     out.push(k);
                     ws.push(spec);
-                    cand_log::add(k, cand_log::LAST_OK, tc);
+                    lg.add(k, cand_log::LAST_OK, tc);
                 } else {
-                    cand_log::add(k, cand_log::LAST_NO, tc);
+                    lg.add(k, cand_log::LAST_NO, tc);
                 }
                 continue;
             }
             if defer_level() >= 2 {
                 out.push(k);
                 ws.push(pending(spec));
-                cand_log::add(k, cand_log::PENDING, tc);
+                lg.add(k, cand_log::PENDING, tc);
                 continue;
             }
             if crate::legal::dis_on() {
                 if crate::legal::disprove_spec(&self.base, &spec, &self.enemies, &self.friends[..=self.idx]).is_some() {
-                    cand_log::add(k, cand_log::RELAXED, tc);
+                    lg.add(k, cand_log::RELAXED, tc);
                 } else {
                     out.push(k);
                     ws.push(pending(spec));
-                    cand_log::add(k, cand_log::PENDING, tc);
+                    lg.add(k, cand_log::PENDING, tc);
                 }
                 continue;
             }
@@ -1584,7 +1586,7 @@ impl StepState {
             if defer_level() == 0 && known_realizable(&self.base, &cand) {
                 out.push(k);
                 ws.push(cand);
-                cand_log::add(k, cand_log::FAST, tc);
+                lg.add(k, cand_log::FAST, tc);
                 continue;
             }
             if crate::legal::eager() {
@@ -1593,11 +1595,11 @@ impl StepState {
                         exact_cache_put(&self.base, &w, &path);
                         out.push(k);
                         ws.push(w);
-                        cand_log::add(k, cand_log::BUILT, tc);
+                        lg.add(k, cand_log::BUILT, tc);
                         continue;
                     }
                     Some(Err(_)) => {
-                        cand_log::add(k, cand_log::RELAXED, tc);
+                        lg.add(k, cand_log::RELAXED, tc);
                         continue;
                     }
                     None => {}
@@ -1607,7 +1609,7 @@ impl StepState {
             // the relaxation's "undecided enemies stay" is vacuous.
             // (`witness_drop_rate` checks it.)
             if !relaxed_feasible(&self.base, &spec, &dec, 0) {
-                cand_log::add(k, cand_log::RELAXED, tc);
+                lg.add(k, cand_log::RELAXED, tc);
                 continue;
             }
             // Not necessary (it routes evacuating units on vertex-disjoint
@@ -1616,7 +1618,7 @@ impl StepState {
             if defer_level() > 0 {
                 out.push(k);
                 ws.push(pending(spec));
-                cand_log::add(k, cand_log::PENDING, tc);
+                lg.add(k, cand_log::PENDING, tc);
                 continue;
             }
             if !(skip_build() && lazy_witness())
@@ -1625,14 +1627,14 @@ impl StepState {
                 if let Some(w) = build_witness(&self.base, &spec, &dec) {
                     out.push(k);
                     ws.push(w);
-                    cand_log::add(k, cand_log::BUILT, tc);
+                    lg.add(k, cand_log::BUILT, tc);
                     continue;
                 }
             }
             if lazy_witness() {
                 out.push(k);
                 ws.push(pending(spec));
-                cand_log::add(k, cand_log::PENDING, tc);
+                lg.add(k, cand_log::PENDING, tc);
                 continue;
             }
             let decided_bb = dec.iter().fold(0, |b, &x| b | bit(x));
@@ -1643,9 +1645,9 @@ impl StepState {
             if let Exact::Found(w, _) = r {
                 out.push(k);
                 ws.push(w);
-                cand_log::add(k, cand_log::EXACT_OK, tc);
+                lg.add(k, cand_log::EXACT_OK, tc);
             } else {
-                cand_log::add(k, cand_log::EXACT_NO, tc);
+                lg.add(k, cand_log::EXACT_NO, tc);
             }
         }
         (out, ws)
@@ -2935,6 +2937,41 @@ pub mod cand_log {
     pub fn on(v: bool) {
         ON.with(|o| o.set(v));
         LOG.with(|l| l.borrow_mut().clear());
+    }
+
+    /// (2026-11-16) The log held by one option query for its duration (two thread-local lookups and a RefCell borrow
+    /// per candidate before); put back, in order, when dropped. Nothing the query calls logs.
+    pub struct Local(Option<Vec<(u8, u8, u32)>>);
+
+    impl Local {
+        #[inline]
+        pub fn begin() -> Local {
+            if ON.with(|o| o.get()) {
+                Local(Some(LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))))
+            } else {
+                Local(None)
+            }
+        }
+
+        #[inline]
+        pub fn add(&mut self, choice: u8, class: u8, t0: crate::clock::Tick) {
+            if let Some(v) = &mut self.0 {
+                let ns = t0.ticks().min(u64::from(u32::MAX)) as u32;
+                v.push((choice, class, ns));
+            }
+        }
+    }
+
+    impl Drop for Local {
+        fn drop(&mut self) {
+            if let Some(v) = self.0.take() {
+                LOG.with(|l| {
+                    let mut l = l.borrow_mut();
+                    debug_assert!(l.is_empty(), "a nested option query logged");
+                    *l = v;
+                });
+            }
+        }
     }
 
     #[inline]
