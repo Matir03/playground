@@ -93,6 +93,9 @@ pub struct Root {
     /// (2026-11-16) [`blocker_assignment`]'s per-friend hexes before the query's masks for the last `all_dead` it
     /// saw: the free hexes and those whose some blocker set is all dead (consecutive queries usually share it)
     homes_memo: std::cell::RefCell<Option<(Bb, Vec<Bb>)>>,
+    /// (2026-11-16) [`blocker_assignment`]'s order check: per (friend, hex) the enemies every open blocker set of that
+    /// move shares (as events) under `.0` = all_dead, valid while an entry's stamp is `.1`
+    ord_memo: std::cell::RefCell<(Bb, u32, Vec<(u32, bool, u128)>)>,
 }
 
 fn insert_minimal(sets: &mut Vec<Bb>, b: Bb) {
@@ -200,7 +203,7 @@ impl Root {
                 v
             })
             .collect();
-        Root { base: base.clone(), friends, enemies, enemy_at, friend_at, reach, at_cell, enemy_necro, own_necro, di_of, free_bb, blocked_di, eslots, homes_memo: std::cell::RefCell::new(None) }
+        Root { base: base.clone(), friends, enemies, enemy_at, friend_at, reach, at_cell, enemy_necro, own_necro, di_of, free_bb, blocked_di, eslots, homes_memo: std::cell::RefCell::new(None), ord_memo: std::cell::RefCell::new((0, 0, Vec::new())) }
     }
 
     #[inline]
@@ -1906,6 +1909,17 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
             }
         }
         let ev = |b: Bb| cells(b).fold(0u128, |m, c| m | bit(root.enemy_at[c as usize] as u8));
+        let mut om = root.ord_memo.borrow_mut();
+        if om.2.len() != nf * NUM_CELLS || om.0 != cx.all_dead || om.1 == u32::MAX {
+            if om.2.len() != nf * NUM_CELLS || om.1 == u32::MAX {
+                om.2.clear();
+                om.2.resize(nf * NUM_CELLS, (0, false, 0));
+                om.1 = 0;
+            }
+            om.0 = cx.all_dead;
+            om.1 += 1;
+        }
+        let om_stamp = om.1;
         for &(f, h, e, b) in &s.chosen {
             chosen_f |= bit(f as u8);
             if h != root.friends[f].cell {
@@ -1922,13 +1936,25 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
                 continue;
             }
             if !has(chosen_f, f as u8) {
-                if let Some(di) = root.dest_index(f, c) {
-                    let common = root.reach[f][di].blockers.iter().filter(|&&b| b & !cx.all_dead == 0).fold(!0 as Bb, |a, &b| a & b);
-                    if common != !0 && common != 0 {
-                        g[ne + f].0 |= ev(common);
-                        hm |= bit((ne + f) as u8);
-                        any = true;
-                    }
+                // (2026-11-16) memoized per turn start and all_dead (a leaf per call; the same movers recur across calls)
+                let slot = &mut om.2[f * NUM_CELLS + c as usize];
+                let (edge, e) = if slot.0 == om_stamp {
+                    (slot.1, slot.2)
+                } else {
+                    let r = match root.dest_index(f, c) {
+                        Some(di) => {
+                            let common = root.reach[f][di].blockers.iter().filter(|&&b| b & !cx.all_dead == 0).fold(!0 as Bb, |a, &b| a & b);
+                            if common != !0 && common != 0 { (true, ev(common)) } else { (false, 0) }
+                        }
+                        None => (false, 0),
+                    };
+                    *slot = (om_stamp, r.0, r.1);
+                    r
+                };
+                if edge {
+                    g[ne + f].0 |= e;
+                    hm |= bit((ne + f) as u8);
+                    any = true;
                 }
             }
             let gi = root.friend_at[c as usize];
