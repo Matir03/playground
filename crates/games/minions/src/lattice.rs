@@ -607,6 +607,8 @@ pub struct LNode {
     prep_ns: u32,
     /// (2026-11-09, async prepare) Its prepare is out on a worker ([`Need::Prepare`]): kids not filled yet.
     pub prep_wait: bool,
+    /// (2026-11-16) [`low_sig`] of the key, set when the node joins the lattice (read per log entry).
+    sig: u8,
     /// Cached from the state (fixed for a node's life): read without rebuilding it.
     pub stage: Stage,
     pub flipped: bool,
@@ -926,6 +928,7 @@ impl LNode {
     fn new(key: Key, state: Box<StepState>, kind: Kind) -> Self {
         LNode {
             key,
+            sig: 0xff,
             stage: state.stage,
             flipped: state.flipped,
             st: Some(state),
@@ -2290,7 +2293,8 @@ impl Lattice {
     }
 
     /// Nodes are big (~800 bytes): grow by a quarter, not double.
-    fn push_node(&mut self, node: LNode) {
+    fn push_node(&mut self, mut node: LNode) {
+        node.sig = low_sig(&node.key);
         if self.nodes.len() == self.nodes.capacity() {
             self.nodes.reserve_exact(self.nodes.len() / 4 + 8);
         }
@@ -3461,7 +3465,7 @@ impl Lattice {
             node.ever = true;
             self.touched.push(n);
             self.tkeys.push(node.key);
-            self.tsig.push(low_sig(&node.key));
+            self.tsig.push(node.sig);
         }
         node.n += 1;
         node.w += f64::from(v);
@@ -3480,7 +3484,8 @@ impl Lattice {
             self.dskip.push((0, 0, u32::MAX));
             self.dlane.push(([0; 16], 0));
         }
-        let sig = low_sig(&self.nodes[x as usize].key);
+        let sig = self.nodes[x as usize].sig;
+        debug_assert_eq!(sig, low_sig(&self.nodes[x as usize].key));
         if let Some(b) = self.dlane.last_mut() {
             lane_count(b, sig, true);
         }
@@ -5352,7 +5357,7 @@ impl Lattice {
                 node.ever = true;
                 self.touched.push(to);
                 self.tkeys.push(node.key);
-                self.tsig.push(low_sig(&node.key));
+                self.tsig.push(node.sig);
             }
             node.n += 1;
             node.vl += 1;
