@@ -2897,13 +2897,22 @@ pub fn move_try_f(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8
 /// witness per try instead of three per success); false (and `out` unchanged) when it fails.
 /// (2026-11-16) `raw`: [`move_fast_raw`]'s reach with `fast`; `base_t`: a per-unit cache for [`relocate`].
 pub fn move_try_into(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb, fast: Option<Bb>, raw: Option<Bb>, base_t: &mut Option<Bb>, out: &mut Vec<TurnSpec>) -> bool {
+    move_try_sparse(base, wit, end, o, k, decided, fast, raw, base_t, out, false) != 0
+}
+
+/// (2026-11-16) [`move_try_into`]: 0 failed, 1 witness pushed; with `swap_ok`, 2 when the witness is `wit` with
+/// `moves[o] = k` alone (nothing pushed: the caller marks it as the swapped own witness).
+pub fn move_try_sparse(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb, fast: Option<Bb>, raw: Option<Bb>, base_t: &mut Option<Bb>, out: &mut Vec<TurnSpec>, swap_ok: bool) -> u8 {
     let mut e = Edits::new();
     if move_try_core::<false>(base, wit, end, o, k, decided, fast, raw, base_t, &mut e).is_some() {
+        if swap_ok && e.n == 1 && e.e[0] == (o, k) {
+            return 2;
+        }
         out.push(*wit);
         e.apply(out.last_mut().expect("just pushed"));
-        true
+        1
     } else {
-        false
+        0
     }
 }
 

@@ -1533,15 +1533,29 @@ impl StepState {
                 }
                 // (2026-11-16) the node-context try builds its witness straight in `ws`
                 let ok = if nodectx_on() {
-                    let ok = crate::legal::move_try_into(&self.base, wit, end, c, k, decided, fast_t, raw_t, &mut base_t, &mut ws);
-                    if ok {
-                        crate::legal::inc_verify(&self.base, ws.last().expect("just pushed"));
-                        // (move_try writes moves only)
-                        if let Some(m) = &mut sm {
-                            m[1] |= 1u64 << out.len();
+                    match crate::legal::move_try_sparse(&self.base, wit, end, c, k, decided, fast_t, raw_t, &mut base_t, &mut ws, sm.is_some()) {
+                        0 => false,
+                        1 => {
+                            crate::legal::inc_verify(&self.base, ws.last().expect("just pushed"));
+                            // (move_try writes moves only)
+                            if let Some(m) = &mut sm {
+                                m[1] |= 1u64 << out.len();
+                            }
+                            true
+                        }
+                        _ => {
+                            // (2026-11-16) the swapped own witness: marked, not stored
+                            if let Some(m) = &mut sm {
+                                m[0] |= 1u64 << out.len();
+                            }
+                            if crate::legal::inc_verify_on() {
+                                let mut w2 = *wit;
+                                w2.moves[c as usize] = k;
+                                crate::legal::inc_verify(&self.base, &w2);
+                            }
+                            true
                         }
                     }
-                    ok
                 } else {
                     match crate::legal::move_try(&self.base, wit, end, c, k, decided) {
                         Some((w2, e2)) => {
