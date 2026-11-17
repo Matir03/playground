@@ -3880,8 +3880,10 @@ impl Lattice {
                     let sl = &sl[..ns];
                     let add = |kids: &mut Vec<(f64, f64)>, cn: f64, cw: f64| {
                         for &s in sl {
-                            kids[s as usize].0 += cn;
-                            kids[s as usize].1 += cw;
+                            if let Some(k) = kids.get_mut(s as usize) {
+                                k.0 += cn;
+                                k.1 += cw;
+                            }
                         }
                     };
                     st.n += n;
@@ -3904,10 +3906,10 @@ impl Lattice {
                     let w = sign * f64::from(k.v);
                     if missing == 0 {
                         if allowed & kbit(k.var) != 0 {
-                            let s = slot[k.var as usize * 64 + k.choice as usize];
-                            if s != u16::MAX {
-                                st.kids[s as usize].0 += sign;
-                                st.kids[s as usize].1 += w;
+                            let s = slot[(k.var as usize * 64 + k.choice as usize) & (SLOTS - 1)];
+                            if let Some(x) = st.kids.get_mut(s as usize) {
+                                x.0 += sign;
+                                x.1 += w;
                             }
                         }
                     } else if missing == kbit(k.var) && pk.get(k.var as usize) == k.choice {
@@ -4091,17 +4093,20 @@ impl Lattice {
             let u = psig & (psig >> 1) & 0x55;
             !(u | u << 1)
         };
+        // (2026-11-16) the per-position arrays at one common length: one bounds check per position for all three
+        let nt = self.touched.len();
+        let (tsig, touched, tkeys) = (&self.tsig[..nt], &self.touched[..nt], &self.tkeys[..nt]);
         for t in positions {
             let t = t as usize;
             n_pos += 1;
             // (2026-11-16) a known low-variable lane disagreeing with P's: a conflict (skipped below too)
-            let sx = self.tsig[t];
+            let sx = tsig[t];
             let u = sx & (sx >> 1) & 0x55;
             if (sx ^ psig) & pknown & !(u | u << 1) != 0 {
                 debug_assert!(self.tkeys[t].conflicts(&pk));
                 continue;
             }
-            let (x, tk) = (self.touched[t], &self.tkeys[t]);
+            let (x, tk) = (touched[t], &tkeys[t]);
             // Atoms count for P only at nodes deciding all of P's variables
             // but at most one (a kid's commitment completing it), and
             // agreeing on the rest.
