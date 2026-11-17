@@ -3265,8 +3265,8 @@ impl Lattice {
                 .map(|&l| (l - m).exp())
                 .sum::<f32>()
                 .ln();
-            for t in i..j {
-                node.kids[t].logp = logits[t] - lse;
+            for (k, &l) in node.kids[i..j].iter_mut().zip(&logits[i..j]) {
+                k.logp = l - lse;
             }
             i = j;
         }
@@ -4247,11 +4247,11 @@ impl Lattice {
         let sq = st.n.max(1.0).sqrt();
         let mut best = None;
         let mut best_u = f64::NEG_INFINITY;
-        for (i, k) in pn.kids.iter().enumerate() {
+        debug_assert_eq!(st.kids.len(), pn.kids.len());
+        for (i, (k, &(n, w))) in pn.kids.iter().zip(&st.kids).enumerate() {
             if k.dead {
                 continue;
             }
-            let (n, w) = st.kids[i];
             let q = self.kid_q(p, i, k.v, n, w);
             let prior = f64::from(k.logp).exp();
             let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
