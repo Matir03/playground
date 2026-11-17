@@ -45,7 +45,9 @@ class XHead(nn.Module):
     def __init__(self, ch, cells):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Conv2d(ch, 8, 1, bias=False), nn.BatchNorm2d(8), nn.ReLU(), nn.Flatten(), nn.Linear(8 * cells, 128), nn.ReLU(), nn.Linear(128, 2)
+            # no BatchNorm: its batches alternate between complete turns (t1e) and lattice nodes (t2b), so running
+            # statistics would match neither at evaluation (the first run's held-out R error was 36 vs 0.74 in training)
+            nn.Conv2d(ch, 8, 1), nn.ReLU(), nn.Flatten(), nn.Linear(8 * cells, 128), nn.ReLU(), nn.Linear(128, 2)
         )
 
     def forward(self, y):
@@ -284,9 +286,13 @@ def main():
     # chase the offset)
     with torch.no_grad():
         if es is not None:
-            g = tr_g[: min(len(tr_g), 32)]
-            _, _, _, _, ct, rt_, _, _, _ = energy_chunk(trunk, t2, xh, es, g)
-            xh.net[-1].bias.copy_(torch.tensor([ct.mean().item(), rt_.mean().item()], device=dev))
+            g = tr_g[: min(len(tr_g), 16)]
+            cs, rs = [], []
+            for a, b in L.energy_chunks(es.nkids[g], args.chunk_kids):
+                _, _, _, _, ct, rt_, _, _, _ = energy_chunk(trunk, t2, xh, es, g[a:b])
+                cs.append(ct)
+                rs.append(rt_)
+            xh.net[-1].bias.copy_(torch.tensor([torch.cat(cs).mean().item(), torch.cat(rs).mean().item()], device=dev))
     print(f"load {time.time() - t0:.0f}s", flush=True)
     params_t2 = [p for p in t2.parameters()]
     opt = torch.optim.AdamW([{"params": params_t2, "lr": args.lr}, {"params": list(xh.parameters()), "lr": args.xh_lr}], weight_decay=args.wd)
