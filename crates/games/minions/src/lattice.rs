@@ -2846,6 +2846,9 @@ impl Lattice {
         let want_same = fm && pool_cap() > 0;
         let mut same: Vec<bool> = Vec::with_capacity(if want_same { ord.len() } else { 0 });
         // None: the swapped own witness (SAME_WIT)
+        // (2026-11-16) one length for the per-kid arrays (one bounds check per kid for both)
+        let nk = kids.len();
+        let (kids, wloc) = (&kids[..nk], &wloc[..nk]);
         let wit = |j: u32| {
             let (a, b) = wloc[j as usize];
             if b == SAME_WIT {
