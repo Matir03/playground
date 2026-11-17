@@ -1511,6 +1511,10 @@ fn index_key(cidx: &mut Vec<Vec<Vec<u32>>>, key: &Key, pos: u32) {
     }
 }
 
+/// The stats scans' kid-slot table size (`var * 64 + choice`), a power of two.
+const SLOTS: usize = MAX_VARS * 64;
+const _: () = assert!(SLOTS.is_power_of_two());
+
 thread_local! {
     /// Touched positions a full stats scan visits (reused buffer).
     /// Kid index by `var * 64 + choice` during a stats scan.
@@ -3755,7 +3759,10 @@ impl Lattice {
                 slot_m[k.var as usize * 64 + k.choice as usize] = i as u16;
             }
         }
-        let slot = &*slot_m;
+        // (2026-11-16) the slot table as a fixed-size array indexed under a mask (indices are below its length anyway) and
+        // kids looked up by `get_mut` (u16::MAX is never an index): no bounds-check panic paths in the credit loops
+        // (-1% tier-2 instructions)
+        let slot: &[u16; SLOTS] = (&slot_m[..SLOTS]).try_into().expect("slot table");
         let st = &mut c.st;
         let quick = self.quick;
         let vls = self.vls();
@@ -3764,10 +3771,10 @@ impl Lattice {
         let credit = |kids: &mut Vec<(f64, f64)>, xk: &Key, cn: f64, cw: f64| {
             let e = xk.mask & !pk.mask & allowed;
             for v in kbits(e) {
-                let s = slot[v * 64 + xk.get(v) as usize];
-                if s != u16::MAX {
-                    kids[s as usize].0 += cn;
-                    kids[s as usize].1 += cw;
+                let s = slot[(v * 64 + xk.get(v) as usize) & (SLOTS - 1)];
+                if let Some(k) = kids.get_mut(s as usize) {
+                    k.0 += cn;
+                    k.1 += cw;
                 }
             }
         };
@@ -3864,7 +3871,7 @@ impl Lattice {
                     let mut ns = 0;
                     let e = xk.mask & !pk.mask & allowed;
                     for v in kbits(e) {
-                        let s = slot[v * 64 + xk.get(v) as usize];
+                        let s = slot[(v * 64 + xk.get(v) as usize) & (SLOTS - 1)];
                         if s != u16::MAX {
                             sl[ns] = s;
                             ns += 1;
@@ -3955,7 +3962,7 @@ impl Lattice {
                                 i += ks[i..].partition_point(|k| k.var < v);
                                 while i < ks.len() && ks[i].var == v {
                                     let k = &ks[i];
-                                    let sl = slot[v as usize * 64 + k.choice as usize];
+                                    let sl = slot[(v as usize * 64 + k.choice as usize) & (SLOTS - 1)];
                                     if sl != u16::MAX && alive(i, k) {
                                         st.kids[sl as usize].0 += 1.0;
                                         st.kids[sl as usize].1 += f64::from(k.v);
@@ -4024,15 +4031,18 @@ impl Lattice {
                 Vec::new()
             },
         };
-        let slot = &*slot_m;
+        // (2026-11-16) the slot table as a fixed-size array indexed under a mask (indices are below its length anyway) and
+        // kids looked up by `get_mut` (u16::MAX is never an index): no bounds-check panic paths in the credit loops
+        // (-1% tier-2 instructions)
+        let slot: &[u16; SLOTS] = (&slot_m[..SLOTS]).try_into().expect("slot table");
         let credit = |st: &mut Stats, x: &Key, extra: KMask, cn: f64, cw: f64| {
             st.n += cn;
             st.w += cw;
             for v in kbits(extra) {
-                let s = slot[v * 64 + x.get(v) as usize];
-                if s != u16::MAX {
-                    st.kids[s as usize].0 += cn;
-                    st.kids[s as usize].1 += cw;
+                let s = slot[(v * 64 + x.get(v) as usize) & (SLOTS - 1)];
+                if let Some(k) = st.kids.get_mut(s as usize) {
+                    k.0 += cn;
+                    k.1 += cw;
                 }
             }
         };
@@ -4126,10 +4136,10 @@ impl Lattice {
                     st.qw += cw;
                     let e = extra;
                     for v in kbits(e) {
-                        let s = slot[v * 64 + xk.get(v) as usize];
-                        if s != u16::MAX {
-                            st.qkids[s as usize].0 += cn;
-                            st.qkids[s as usize].1 += cw;
+                        let s = slot[(v * 64 + xk.get(v) as usize) & (SLOTS - 1)];
+                        if let Some(k) = st.qkids.get_mut(s as usize) {
+                            k.0 += cn;
+                            k.1 += cw;
                         }
                     }
                 }
@@ -4139,10 +4149,10 @@ impl Lattice {
                     st.sw += cw;
                     let e = extra;
                     for v in kbits(e) {
-                        let s = slot[v * 64 + xk.get(v) as usize];
-                        if s != u16::MAX {
-                            st.skids[s as usize].0 += cn;
-                            st.skids[s as usize].1 += cw;
+                        let s = slot[(v * 64 + xk.get(v) as usize) & (SLOTS - 1)];
+                        if let Some(k) = st.skids.get_mut(s as usize) {
+                            k.0 += cn;
+                            k.1 += cw;
                         }
                     }
                 }
@@ -4161,10 +4171,10 @@ impl Lattice {
                             if kid.dead {
                                 continue;
                             }
-                            let s = slot[v as usize * 64 + kid.choice as usize];
-                            if s != u16::MAX {
-                                st.kids[s as usize].0 += 1.0;
-                                st.kids[s as usize].1 += f64::from(kid.v);
+                            let s = slot[(v as usize * 64 + kid.choice as usize) & (SLOTS - 1)];
+                            if let Some(k) = st.kids.get_mut(s as usize) {
+                                k.0 += 1.0;
+                                k.1 += f64::from(kid.v);
                             }
                         }
                     }
