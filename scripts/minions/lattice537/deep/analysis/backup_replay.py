@@ -43,10 +43,17 @@ SHMAX = [tuple(float(y) for y in x.split(":")) for x in os.environ.get("SHMAX", 
 # (logit-normal, sd s, around each), so the falling quality of later proposals is in its distribution. In a search
 # it is the widening action. m = 0: no pseudo-node.
 BS = [tuple(float(y) for y in x.split(":")) for x in os.environ.get("BS", "0.15:0:8,0.3:0:8,0.15:2:8,0.15:8:8,0.15:32:8,0.3:2:8,0.3:8:8,0.15:8:32").split(",") if x]
+# pib:c -- the user's pi-bar backup (2026-10-29; Grill et al. 2020, arXiv 2007.12509): pi-bar = argmax_y q.y -
+# lambda_N KL(pi, y), lambda_N = c sqrt(N) / (|A| + N), pi uniform over the children found (production's prior); a
+# node's value is the weighted mean of its own net value (weight 1) and its children's values, a thin child (no
+# visits beyond its creation) weighing min(1, N pi-bar_a), a fuller child its effective count (1 + its children's
+# weights, recursively).
+PIB = [float(x) for x in os.environ.get("PIB", "0.5,1,2.5,10").split(",") if x]
 GRID = np.linspace(0.00625, 0.99375, 159)
 LGRID = np.log(GRID) - np.log1p(-GRID)
 RULES = ["max1", "max16", "mean"] + [f"shmax:{a:g}:{b:g}:{c:g}" for a, b, c in SHMAX]
 RULES += [f"bsmed:{a:g}:{w:g}:{d:g}" for a, w, d in BS] + [f"bsmean:{a:g}:{w:g}:{d:g}" for a, w, d in BS]
+RULES += [f"pib:{c:g}" for c in PIB]
 RULES += [f"max{v}" for v in MINV] + [f"shrk:{b:g}:{k:g}" for b, k in SHRK] + [f"shrd:{a:g}:{b:g}" for a, b in SHRD] + [f"shrown:{n}" for n in SHRINK] + [f"shrmean:{n}" for n in SHRINK] + [f"clark:{a}:{r}" for a, r in CLARK]
 
 SQ2 = math.sqrt(2.0)
@@ -65,6 +72,20 @@ def bs_stats(F):
     pdf = np.diff(np.concatenate([[0.0], F, [1.0]]))
     mean = float((pdf * np.concatenate([GRID, [1.0]])).sum())
     return float(med), mean
+
+
+def pibar(q, prior, lam):
+    """Grill et al.'s pi-bar: lam * prior / (alpha - q) summing to 1, by bisection on alpha."""
+    lo = float(np.max(q + lam * prior))
+    hi = float(np.max(q)) + lam
+    for _ in range(50):
+        a = 0.5 * (lo + hi)
+        if (lam * prior / np.maximum(a - q, 1e-12)).sum() > 1:
+            lo = a
+        else:
+            hi = a
+    p = lam * prior / np.maximum(0.5 * (lo + hi) - q, 1e-12)
+    return p / p.sum()
 
 
 def phi(x):
@@ -135,6 +156,7 @@ for p in files:
                 r = {k: v for k in RULES}
                 r["_sd"] = {k: 0.0 for k in RULES}
                 r["_F"] = {key: (GRID >= v).astype(float) for key in BS}
+                r["_eff"] = {f"pib:{c:g}": float(max(nx, 1)) for c in PIB}
                 out[x] = (r, nx)
                 continue
             r["mean"] = float(vals[x][:nx].mean()) if nx else own[x]
@@ -144,8 +166,19 @@ for p in files:
                         r[k] = own[x]
                 r["_sd"] = {f"clark:{a}:{rr}": a / math.sqrt(max(nx, 1)) for a, rr in CLARK}
                 r["_F"] = {key: bs_leaf(own[x], key[0]) for key in BS}
+                r["_eff"] = {f"pib:{c:g}": 1.0 for c in PIB}
                 out[x] = (r, nx)
                 continue
+            r["_eff"] = {}
+            for cp in PIB:
+                key = f"pib:{cp:g}"
+                qa = np.array([1 - out[c][0][key] for c in ks])
+                N_ = max(nx, 1)
+                lam = cp * math.sqrt(N_) / (len(ks) + N_)
+                pb = pibar(qa, np.full(len(ks), 1.0 / len(ks)), lam)
+                w = np.array([min(1.0, N_ * pb[i]) if out[c][1] <= 1 and np.isnan(term[c]) else out[c][0]["_eff"][key] for i, c in enumerate(ks)])
+                r[key] = float((own[x] + (w * qa).sum()) / (1.0 + w.sum()))
+                r["_eff"][key] = float(1.0 + w.sum())
             r["max1"] = max(1 - out[c][0]["max1"] for c in ks)
             k16 = [c for c in ks if out[c][1] >= 16]
             r["max16"] = max(1 - out[c][0]["max16"] for c in k16) if k16 else own[x]
