@@ -106,7 +106,8 @@ pub struct StepState {
     /// Destinations claimed by decided friendly moves.
     pub claimed: Bb,
     /// During `Spawns`: the spawn-phase position with the spawns so far applied.
-    pub post: Option<Box<MinionsState>>,
+    /// (2026-11-16) shared: children clone it per spawn-stage child, and a spawn replaces it whole
+    pub post: Option<std::sync::Arc<MinionsState>>,
     /// Turn-order salt; the same salt and position give the same orders.
     pub salt: u64,
     /// The current step's options and, parallel, a witness for each: a
@@ -376,7 +377,7 @@ impl StepState {
         let mut cells: crate::arena::CellList = bitboard::cells(post.spawn_bb(0)).collect();
         cells.shuffle(&mut self.rng(2));
         self.spawn_cells = cells;
-        self.post = Some(Box::new(post));
+        self.post = Some(std::sync::Arc::new(post));
         self.stage = Stage::Spawns;
         self.idx = 0;
         true
@@ -1127,10 +1128,17 @@ impl StepState {
                     let post = self.post.as_mut().expect("spawn phase state");
                     let unit = Unit::from_index(v).expect("spawn code");
                     let slot = unit.reinforcement_slot().expect("buyable");
-                    if post.reinforcements[0][slot] == 0 {
-                        **post = Minions::apply(post, &MinionsMove::Buy(unit));
-                    }
-                    **post = Minions::apply(post, &MinionsMove::Spawn { unit, at });
+                    let next = {
+                        let bought;
+                        let src: &MinionsState = if post.reinforcements[0][slot] == 0 {
+                            bought = Minions::apply(post, &MinionsMove::Buy(unit));
+                            &bought
+                        } else {
+                            post
+                        };
+                        Minions::apply(src, &MinionsMove::Spawn { unit, at })
+                    };
+                    *post = std::sync::Arc::new(next);
                     self.spec.spawns[at as usize] = v;
                 }
                 self.idx += 1;
@@ -1951,7 +1959,7 @@ impl StepState {
                         return RawStep::Leaf;
                     }
                     self.spawn_cells = bitboard::cells(post.spawn_bb(0)).collect();
-                    self.post = Some(Box::new(post));
+                    self.post = Some(std::sync::Arc::new(post));
                     self.stage = Stage::Spawns;
                     self.idx = 0;
                 }
@@ -2030,7 +2038,7 @@ impl StepState {
                         post
                     };
                     self.spawn_cells = bitboard::cells(post.spawn_bb(0)).collect();
-                    self.post = Some(Box::new(post));
+                    self.post = Some(std::sync::Arc::new(post));
                     self.stage = Stage::Spawns;
                     self.idx = 0;
                 }
