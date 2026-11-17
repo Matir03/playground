@@ -62,3 +62,4 @@ python/src/playground/gen/playground/
 .vscode/
 *.swp
 .venv-*/
+/target-*/
