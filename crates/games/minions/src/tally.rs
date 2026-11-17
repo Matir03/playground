@@ -10,7 +10,8 @@
 //!
 //! (2026-11-16) Also the lattice's per-node diagnostic counters ([`crate::lattice::PROF`], `WIT_CLASS`,
 //! `WIT_INHERIT`, `PREP_BY`, `PREP_HIST`, `PREP_CELLS`, `EXP_CENSUS`, `EXP_BY_AGE`, `BRANCH_STATS`,
-//! [`crate::steps::NODECTX_STATS`], `LAZY_STATS`): their atomic adds cost ~6% of 8-thread wall time. A thread
+//! [`crate::steps::NODECTX_STATS`], `LAZY_STATS`, and the [`crate::lattice::LIVE`] gauges, signed: [`add_signed`]):
+//! their atomic adds cost ~6% of 8-thread wall time. A thread
 //! also flushes every [`FLUSH_EVERY`] [`tick`]s (one per lattice node prepared or made), so readers of a running
 //! search see totals at most that far behind.
 
@@ -42,7 +43,8 @@ pub const EAGE: usize = ECENS + 12;
 pub const BRANCH: usize = EAGE + 5;
 pub const NODECTX: usize = BRANCH + 14;
 pub const LAZY: usize = NODECTX + 4;
-const N: usize = LAZY + 3;
+pub const LIVE: usize = LAZY + 3;
+const N: usize = LIVE + 4;
 
 /// [`tick`]s per thread between automatic flushes.
 pub const FLUSH_EVERY: u32 = 1 << 12;
@@ -73,9 +75,15 @@ thread_local! {
 pub fn add(i: usize, v: u64) {
     let _ = ACC.try_with(|a| {
         if let Some(c) = a.0.get(i) {
-            c.set(c.get() + v);
+            c.set(c.get().wrapping_add(v));
         }
     });
+}
+
+/// [`add`] for a signed counter (the [`LIVE`] gauges): two's-complement sums, moved as `i64`.
+#[inline]
+pub fn add_signed(i: usize, v: i64) {
+    add(i, v as u64);
 }
 
 /// One unit of work done on this thread (a lattice node prepared or made): flushes every [`FLUSH_EVERY`].
@@ -118,7 +126,11 @@ fn put(i: usize, v: u64) {
         _ if i < BRANCH => &l::EXP_BY_AGE[i - EAGE],
         _ if i < NODECTX => &l::BRANCH_STATS[i - BRANCH],
         _ if i < LAZY => &crate::steps::NODECTX_STATS[i - NODECTX],
-        _ => &crate::steps::LAZY_STATS[i - LAZY],
+        _ if i < LIVE => &crate::steps::LAZY_STATS[i - LAZY],
+        _ => {
+            l::LIVE[i - LIVE].fetch_add(v as i64, Relaxed);
+            return;
+        }
     };
     t.fetch_add(v, Relaxed);
 }

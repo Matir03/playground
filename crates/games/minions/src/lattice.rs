@@ -1900,7 +1900,6 @@ pub static EXP_CENSUS: [[std::sync::atomic::AtomicU64; 3]; 4] =
 
 impl Drop for Lattice {
     fn drop(&mut self) {
-        use std::sync::atomic::Ordering::Relaxed;
         for n in &self.nodes {
             if n.prepared {
                 let c = if n.kind == Kind::Dead {
@@ -1966,16 +1965,10 @@ impl Drop for Lattice {
             };
             crate::tally::add(crate::tally::ECENS + 3 * st + b, 1);
         }
-        LIVE[0].fetch_sub(1, Relaxed);
-        LIVE[1].fetch_sub(self.nodes.len() as i64, Relaxed);
-        LIVE[2].fetch_sub(
-            self.nodes.iter().map(|n| n.kids.len() as i64).sum(),
-            Relaxed,
-        );
-        LIVE[3].fetch_sub(
-            self.nodes.iter().map(|n| n.wit_ex.len() as i64).sum(),
-            Relaxed,
-        );
+        crate::tally::add_signed(crate::tally::LIVE, -1);
+        crate::tally::add_signed(crate::tally::LIVE + 1, -(self.nodes.len() as i64));
+        crate::tally::add_signed(crate::tally::LIVE + 2, -self.nodes.iter().map(|n| n.kids.len() as i64).sum::<i64>());
+        crate::tally::add_signed(crate::tally::LIVE + 3, -self.nodes.iter().map(|n| n.wit_ex.len() as i64).sum::<i64>());
         // (2026-11-16) the node vector, emptied, for this thread's next lattice (each regrew from empty by 1.25x,
         // copying ~4x its final size: ~0.8% of tier-2 instructions); one spare per thread (the latest), at most
         // NODE_POOL_BYTES, cut to 1.25x this lattice's nodes (the slack push_node's growth leaves)
@@ -2129,7 +2122,7 @@ impl Lattice {
     /// The lattice of the turn starting at `start` (a fresh
     /// [`StepState::begin`]).
     pub fn new(start: StepState) -> Result<Self> {
-        LIVE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::tally::add_signed(crate::tally::LIVE + 0, 1);
         let mut l = Lattice {
             start: start.clone(),
             nodes: NODE_POOL.with(|p| std::mem::take(&mut *p.borrow_mut())),
@@ -2229,7 +2222,7 @@ impl Lattice {
             l.sink_value(&mut node);
         }
         l.push_node(node);
-        LIVE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::tally::add_signed(crate::tally::LIVE + 1, 1);
         l.index.insert(&l.nodes, Key::default(), 0);
         Ok(l)
     }
@@ -2576,7 +2569,7 @@ impl Lattice {
                 }
                 let id = self.nodes.len() as u32;
                 self.push_node(node);
-                LIVE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::tally::add_signed(crate::tally::LIVE + 1, 1);
                 self.index.insert(&self.nodes, key, id);
                 id
             }
@@ -2880,7 +2873,7 @@ impl Lattice {
             o
         };
         let node = &mut self.nodes[n as usize];
-        LIVE[2].fetch_add(kids.len() as i64, std::sync::atomic::Ordering::Relaxed);
+        crate::tally::add_signed(crate::tally::LIVE + 2, kids.len() as i64);
         let own = *node.state().witness();
         let stage = node.stage;
         let arena = &mut self.arena;
@@ -3013,10 +3006,7 @@ impl Lattice {
         }
         node.wit_ex = ex;
         node.wit_diff = diff;
-        LIVE[3].fetch_add(
-            node.wit_ex.len() as i64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        crate::tally::add_signed(crate::tally::LIVE + 3, node.wit_ex.len() as i64);
         match &fast_runs {
             Some(runs) => {
                 node.kids = ArenaVec::from_slices(arena, runs.iter().map(|&(_, a, b)| &kids[a as usize..b as usize]), kids.len());
@@ -3149,7 +3139,7 @@ impl Lattice {
                 }
                 let id = self.nodes.len() as u32;
                 self.push_node(node);
-                LIVE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::tally::add_signed(crate::tally::LIVE + 1, 1);
                 self.index.insert(&self.nodes, key, id);
                 id
             }
