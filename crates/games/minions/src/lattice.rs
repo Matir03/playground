@@ -2857,6 +2857,12 @@ impl Lattice {
         // (2026-11-16) the own witness with the kid's choice patched in, compared whole (one 300-byte memcmp; equal
         // for over half the kids); only unequal kids are diffed
         let mut sw = own;
+        // (2026-11-16) the variable's last fully diffed kid: (variable, its witness, its diff range). A kid of the same
+        // variable holding its own choice at the swapped slot whose witness equals that one elsewhere has the same
+        // diff bytes (both witnesses agree with their patched own copies at the slot; elsewhere the same bytes are
+        // compared): copied, not recomputed (the witness-free options of one variable are its spec, choice aside)
+        let mut rep: Option<(u8, TurnSpec, u16, u32)> = None;
+        let mut rbuf: Vec<u8> = Vec::new();
         for (i, &j) in ord.iter().enumerate() {
             let (k, w) = (&kids[j as usize], wit(j));
             // the kid's base is the own witness with its choice swapped in (as `swapped`)
@@ -2887,13 +2893,43 @@ impl Lattice {
                             ne
                         }
                         Some((a, c, v)) => {
-                            let old = std::mem::replace(&mut spec_arr(&mut sw, a)[c], v);
-                            let ne = spec_bytes(&sw) != spec_bytes(w);
-                            if ne {
-                                diff_spec(&sw, w, &mut push);
+                            let own_at = spec_bytes(w)[a * NUM_CELLS + c] == v;
+                            let hit = match &mut rep {
+                                Some((rv, rw, rlen, rat)) if *rv == k.var && own_at => {
+                                    spec_arr(rw, a)[c] = v;
+                                    (spec_bytes(rw) == spec_bytes(w)).then_some((*rlen, *rat))
+                                }
+                                _ => None,
+                            };
+                            match hit {
+                                Some((rlen, rat)) => {
+                                    rbuf.clear();
+                                    rbuf.extend_from_slice(&diff[rat as usize..rat as usize + rlen as usize]);
+                                    #[cfg(debug_assertions)]
+                                    {
+                                        let mut chk = Vec::new();
+                                        let mut s2 = own;
+                                        spec_arr(&mut s2, a)[c] = v;
+                                        diff_spec(&s2, w, &mut |x| chk.push(x));
+                                        debug_assert_eq!(chk, rbuf, "reused witness diff");
+                                    }
+                                    diff.extend_from_slice(arena, &rbuf);
+                                    true
+                                }
+                                None => {
+                                    let mut push = |x| diff.push(arena, x);
+                                    let old = std::mem::replace(&mut spec_arr(&mut sw, a)[c], v);
+                                    let ne = spec_bytes(&sw) != spec_bytes(w);
+                                    if ne {
+                                        diff_spec(&sw, w, &mut push);
+                                    }
+                                    spec_arr(&mut sw, a)[c] = old;
+                                    if ne && own_at {
+                                        rep = Some((k.var, *w, (diff.len() - at) as u16, at as u32));
+                                    }
+                                    ne
+                                }
                             }
-                            spec_arr(&mut sw, a)[c] = old;
-                            ne
                         }
                         None => spec_diff_swap(&own, None, w, push),
                     };
