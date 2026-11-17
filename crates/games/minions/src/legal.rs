@@ -2494,9 +2494,11 @@ pub fn check(base: &MinionsState, spec: &TurnSpec, fated: &[u8], moved: &[u8]) -
 /// cannot certify is offered witness-free unless [`disprove`] refutes it (no fast realizer replay, no relaxation);
 /// its witness is found when the node is expanded. Exact in practice (bench: 8 of 1935 such options impossible vs
 /// 90 of 861 under the relaxation) and -2.6% tier-2 instructions. `STEPS_DISPROVE=0`: the old ladder.
+/// (2026-11-17) Unset, it follows [`crate::steps::dp_on`]: a witness-free option is completed only by the exact
+/// realizer, so without STEPS_DP_REALIZE some offered options had no completion (random_step_paths_are_legal_turns).
 pub fn dis_on() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("STEPS_DISPROVE").map_or(true, |v| v != "0"))
+    static V: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    V.get_or_init(|| std::env::var("STEPS_DISPROVE").ok().map(|v| v != "0")).unwrap_or_else(crate::steps::dp_on)
 }
 
 /// [`disprove_spec`] calls: (calls, rejected).
