@@ -2911,10 +2911,10 @@ pub(crate) fn wit_vec(cap: usize) -> Vec<TurnSpec> {
 }
 
 /// (2026-11-16) Witness lists back for [`wit_vec`] (emptied; at most 64 kept per thread).
-pub(crate) fn recycle_wits(lists: Vec<Vec<TurnSpec>>) {
+pub(crate) fn recycle_wits(lists: &mut Vec<Vec<TurnSpec>>) {
     WIT_SPARE.with(|p| {
         let mut p = p.borrow_mut();
-        for mut l in lists {
+        for mut l in lists.drain(..) {
             if p.len() >= 64 {
                 break;
             }

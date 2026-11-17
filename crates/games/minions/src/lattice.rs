@@ -2729,9 +2729,9 @@ impl Lattice {
     fn prep_finish(&mut self, n: u32, ctx: &PrepCtx, out: PrepOut) -> Result<bool> {
         use std::sync::atomic::Ordering::Relaxed;
         let PrepOut {
-            kids,
+            kids: kids_v,
             wits,
-            wloc,
+            wloc: wloc_v,
             new_nogoods,
             logs,
             err,
@@ -2739,6 +2739,10 @@ impl Lattice {
         if let Some(e) = err {
             return Err(e);
         }
+        // (2026-11-16) one length for the per-kid arrays (one bounds check per kid for both); the vectors are
+        // recycled at the end
+        let nk = kids_v.len();
+        let (kids, wloc) = (&kids_v[..nk], &wloc_v[..nk]);
         let fm = ctx.fm;
         // The creating parent, when it decides the same stage's variables.
         let parent = self.nodes[n as usize]
@@ -2801,9 +2805,13 @@ impl Lattice {
         // give the same order without sorting every kid (falls back to the full sort otherwise)
         // (2026-11-15) the variable runs when they give the order (the kids are then copied run by run)
         let mut fast_runs: Option<Vec<(u8, u32, u32)>> = None;
+        // (2026-11-16) the order and run vectors recycled across prepares
+        let (ord_buf, runs_buf) = FIN_SPARE.with(|p| p.borrow_mut().pop()).unwrap_or_default();
         let ord: Vec<u32> = 'ord: {
             // (2026-11-15) sized up front (flat_map's collect grew one push at a time)
-            let mut runs: Vec<(u8, u32, u32)> = Vec::with_capacity(wits.len().max(8));
+            let mut runs = runs_buf;
+            runs.clear();
+            runs.reserve(wits.len().max(8));
             let mut i = 0;
             while i < kids.len() {
                 let v = kids[i].var;
@@ -2818,8 +2826,10 @@ impl Lattice {
                 i = j;
             }
             runs.sort_unstable_by_key(|r| r.0);
+            let mut o = ord_buf;
+            o.clear();
             if runs.windows(2).all(|w| w[0].0 < w[1].0) {
-                let mut o = Vec::with_capacity(kids.len());
+                o.reserve(kids.len());
                 for &(_, a, b) in &runs {
                     o.extend(a..b);
                 }
@@ -2832,7 +2842,8 @@ impl Lattice {
                 .map(|(i, k)| u64::from(k.var) << 40 | u64::from(k.choice) << 32 | i as u64)
                 .collect();
             keys.sort_unstable();
-            keys.iter().map(|&x| x as u32).collect()
+            o.extend(keys.iter().map(|&x| x as u32));
+            o
         };
         let node = &mut self.nodes[n as usize];
         LIVE[2].fetch_add(kids.len() as i64, std::sync::atomic::Ordering::Relaxed);
@@ -2847,9 +2858,6 @@ impl Lattice {
         let want_same = fm && pool_cap() > 0;
         let mut same: Vec<bool> = Vec::with_capacity(if want_same { ord.len() } else { 0 });
         // None: the swapped own witness (SAME_WIT)
-        // (2026-11-16) one length for the per-kid arrays (one bounds check per kid for both)
-        let nk = kids.len();
-        let (kids, wloc) = (&kids[..nk], &wloc[..nk]);
         let wit = |j: u32| {
             let (a, b) = wloc[j as usize];
             if b == SAME_WIT {
@@ -2998,7 +3006,15 @@ impl Lattice {
                 }
             }
         }
-        crate::steps::recycle_wits(wits);
+        let mut wits = wits;
+        crate::steps::recycle_wits(&mut wits);
+        recycle_prep(kids_v, wloc_v, wits);
+        FIN_SPARE.with(|p| {
+            let mut p = p.borrow_mut();
+            if p.len() < 8 {
+                p.push((ord, fast_runs.unwrap_or_default()));
+            }
+        });
         Ok(alive)
     }
 
@@ -7017,6 +7033,31 @@ impl PrepCtx {
 
 /// [`prep_compute`]'s result: the kids with their witnesses, the nogoods found, and per variable the candidates'
 /// classification log (for the statistics).
+thread_local! {
+    static PREP_SPARE: std::cell::RefCell<Vec<PrepBufs>> = const { std::cell::RefCell::new(Vec::new()) };
+    static FIN_SPARE: std::cell::RefCell<Vec<(Vec<u32>, Vec<(u8, u32, u32)>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+type PrepBufs = (Vec<Kid>, Vec<(u32, u32)>, Vec<Vec<TurnSpec>>);
+
+/// (2026-11-16) A prepare's empty kid and witness-location lists, recycled ([`recycle_prep`]) when there are some
+/// (allocated per prepare and freed by `prep_finish` before).
+fn prep_vecs() -> PrepBufs {
+    PREP_SPARE.with(|p| p.borrow_mut().pop()).unwrap_or_default()
+}
+
+fn recycle_prep(mut kids: Vec<Kid>, mut wloc: Vec<(u32, u32)>, wits: Vec<Vec<TurnSpec>>) {
+    debug_assert!(wits.is_empty());
+    PREP_SPARE.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.len() < 8 {
+            kids.clear();
+            wloc.clear();
+            p.push((kids, wloc, wits));
+        }
+    });
+}
+
 /// (2026-11-16) A [`PrepOut::wloc`] index meaning "the node's own witness with the kid's choice swapped in" (not stored).
 const SAME_WIT: u32 = u32::MAX;
 /// (2026-11-16) A [`PrepOut::wloc`] index flag: the witness differs from the node's own one only in `moves` (the
@@ -7042,9 +7083,7 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
     let only = ctx.only;
     let refuted = &ctx.refuted;
     let hits = &ctx.hits;
-    let mut kids: Vec<Kid> = Vec::new();
-    let mut wits: Vec<Vec<TurnSpec>> = Vec::new();
-    let mut wloc: Vec<(u32, u32)> = Vec::new();
+    let (mut kids, mut wloc, mut wits) = prep_vecs();
     let mut new_nogoods: Vec<Key> = Vec::new();
     let mut logs = Vec::new();
     let kid = |var: usize, choice: u8, cell: u8| Kid {
