@@ -472,7 +472,8 @@ fn occupancy_fix(root: &Root, q: &Query, excl: Option<usize>, before: Option<&[B
             m &= m - 1;
             let c = q.dest[f].expect("a mover");
             let open = before.map_or(dead, |b| dead & b[f]);
-            if root.dest_index(f, c).is_some_and(|di| root.reach[f][di].blockers.iter().any(|&b| b & !open == 0)) {
+            // (2026-11-16) a hex with an empty blocker set (free_bb) passes whatever is open
+            if has(root.free_bb[f], c) || root.dest_index(f, c).is_some_and(|di| root.reach[f][di].blockers.iter().any(|&b| b & !open == 0)) {
                 ready |= bit(f as u8);
             }
         }
@@ -531,7 +532,8 @@ fn occupancy_fix(root: &Root, q: &Query, excl: Option<usize>, before: Option<&[B
                         continue;
                     }
                     let open = if h == root.friends[f].cell { dead } else { before.map_or(dead, |b| dead & b[f]) };
-                    if !root.reach[f][di].blockers.iter().any(|&b| b & !open == 0) {
+                    debug_assert_eq!(root.reach[f][di].cell, h);
+                    if !has(root.free_bb[f], h) && !root.reach[f][di].blockers.iter().any(|&b| b & !open == 0) {
                         continue;
                     }
                     if un && cu {
