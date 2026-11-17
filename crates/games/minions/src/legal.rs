@@ -2202,7 +2202,16 @@ pub fn disprove(root: &Root, q: &Query) -> Option<Reason> {
             return Some(r);
         }
         let all_dead = o.dead;
-        let (all, _) = implied_targets(root, q, &targets, all_dead);
+        // (2026-11-16) with every fate decided implied_targets returns the targets sorted by enemy, as targets_of
+        // lists them: no copy
+        let implied;
+        let all: &[(usize, Mode)] = if q.fate.contains(&Fate::Open) {
+            implied = implied_targets(root, q, &targets, all_dead).0;
+            &implied
+        } else {
+            debug_assert!(targets.windows(2).all(|w| w[0].0 < w[1].0));
+            &targets
+        };
         if blk_on() {
             match blocker_assignment(root, q, &all, all_dead, Some(&o), false) {
                 Some(false) => return Some(Reason::NoBlockerAssignment(all.iter().map(|t| t.0).collect())),
@@ -2260,7 +2269,15 @@ fn disprove_layered(root: &Root, q: &Query) -> Option<Reason> {
     }
     // (2026-11-15) within its budget the blocker-aware assignment on the implied targets is stronger than the flow
     // bounds and the plain assignment on either target set, so those only run when it gives up
-    let (all, _) = implied_targets(root, q, &targets, all_dead);
+    // (2026-11-16) no copy with every fate decided (as in disprove)
+    let implied;
+    let all: &[(usize, Mode)] = if q.fate.contains(&Fate::Open) {
+        implied = implied_targets(root, q, &targets, all_dead).0;
+        &implied
+    } else {
+        debug_assert!(targets.windows(2).all(|w| w[0].0 < w[1].0));
+        &targets
+    };
     if blk_on() {
         match blocker_assignment(root, q, &all, all_dead, occ.as_ref(), false) {
             Some(false) => return Some(Reason::NoBlockerAssignment(all.iter().map(|t| t.0).collect())),
@@ -2353,6 +2370,20 @@ pub fn decide(root: &Root, q: &Query) -> Verdict {
 /// The decisions of `spec` on the enemies `fated` and the friends `moved` (canonical cells) as a [`Query`].
 pub fn query_from(root: &Root, spec: &TurnSpec, fated: &[u8], moved: &[u8]) -> Query {
     let mut q = Query::open(root);
+    query_fill(&mut q, root, spec, fated, moved);
+    q
+}
+
+/// (2026-11-16) [`query_from`] into `q` (reset to open first; its vectors reused).
+fn query_into(q: &mut Query, root: &Root, spec: &TurnSpec, fated: &[u8], moved: &[u8]) {
+    q.fate.clear();
+    q.fate.resize(root.enemies.len(), Fate::Open);
+    q.dest.clear();
+    q.dest.resize(root.friends.len(), None);
+    query_fill(q, root, spec, fated, moved);
+}
+
+fn query_fill(q: &mut Query, root: &Root, spec: &TurnSpec, fated: &[u8], moved: &[u8]) {
     for &c in fated {
         let e = root.enemy_at[c as usize] as usize;
         q.fate[e] = match spec.targets[c as usize] {
@@ -2366,7 +2397,6 @@ pub fn query_from(root: &Root, spec: &TurnSpec, fated: &[u8], moved: &[u8]) -> Q
         let k = spec.moves[c as usize];
         q.dest[f] = Some(if k == NO_MOVE { c } else { MOVE_DEST[c as usize][k as usize] });
     }
-    q
 }
 
 /// `STEPS_LEGAL`: 0 off; 1 the lattice consults [`check`] where it resolves a pending witness and where a complete
@@ -2475,8 +2505,14 @@ pub static DIS_STATS: [std::sync::atomic::AtomicU64; crate::tally::DIS_N] = [con
 /// [`disprove`] on the decisions of `spec` on `fated` enemies and `moved` friends at the canonical turn start `base`.
 pub fn disprove_spec(base: &MinionsState, spec: &TurnSpec, fated: &[u8], moved: &[u8]) -> Option<Reason> {
     let root = root_of(base);
-    let q = query_from(&root, spec, fated, moved);
+    // (2026-11-16) the query's vectors reused per thread (two allocations per call before)
+    thread_local! {
+        static Q: std::cell::RefCell<Option<Query>> = const { std::cell::RefCell::new(None) };
+    }
+    let mut q = Q.with(|x| x.borrow_mut().take()).unwrap_or_else(|| Query { fate: Vec::new(), dest: Vec::new() });
+    query_into(&mut q, &root, spec, fated, moved);
     let r = disprove(&root, &q);
+    Q.with(|x| *x.borrow_mut() = Some(q));
     crate::tally::add(crate::tally::DIS + 0, 1);
     crate::tally::add(crate::tally::DIS + 1, u64::from(r.is_some()));
     r
