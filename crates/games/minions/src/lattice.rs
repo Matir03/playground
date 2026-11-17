@@ -2395,17 +2395,21 @@ impl Lattice {
         let mut st = pn.state().lattice_child_at_box(Some(kid.cell), kid.choice, pn.kid_witness(k));
         // Nothing left to buy: the remaining spawn cells stay empty.
         while st.stage == Stage::Spawns && st.flipped == self.start.flipped {
-            let (o, w) = st.lattice_options();
+            // (2026-11-16) the sparse query: a spawn option's witness is the state's own unless resolved here (no
+            // copies of it)
+            let mut same = [0u64; 2];
+            let (o, w) = st.lattice_options_sparse(&mut same);
             if o != [0] {
                 break;
             }
+            let w0 = if same[0] & 1 != 0 { *st.witness() } else { w[0] };
             let c = st.undecided()[0];
             let v = self.var(&st, c);
             if v >= MAX_VARS {
                 bail!("spawn variable {v}");
             }
             key = key.with(v, 0);
-            st = st.lattice_child_at_box(Some(c), 0, w[0]);
+            st = st.lattice_child_at_box(Some(c), 0, w0);
         }
         Ok((key, st))
     }
@@ -6950,17 +6954,20 @@ pub fn child_compute(j: &ChildJob) -> ChildOut {
     let mut key = j.pkey.with(kid.var as usize, kid.choice);
     let mut st = j.pst.lattice_child_at_box(Some(kid.cell), kid.choice, j.wit);
     while st.stage == Stage::Spawns && st.flipped == j.start_flipped {
-        let (o, w) = st.lattice_options();
+        // (2026-11-16) the sparse query, as in Lattice::child_state
+        let mut same = [0u64; 2];
+        let (o, w) = st.lattice_options_sparse(&mut same);
         if o != [0] {
             break;
         }
+        let w0 = if same[0] & 1 != 0 { *st.witness() } else { w[0] };
         let c = st.undecided()[0];
         let v = var_index(&j.var_of, j.n_fm, &st, c);
         if v >= MAX_VARS {
             bail!("spawn variable {v}");
         }
         key = key.with(v, 0);
-        st = st.lattice_child_at_box(Some(c), 0, w[0]);
+        st = st.lattice_child_at_box(Some(c), 0, w0);
     }
     let sink = st.is_terminal() || st.flipped != j.start_flipped;
     let (mut value, mut terminal) = (None, false);
