@@ -1842,7 +1842,9 @@ impl StepState {
 
     fn spawn_options(&self) -> Vec<u8> {
         let post = self.post.as_ref().expect("spawn phase state");
-        let mut out = vec![0u8];
+        // (2026-11-16) room for every option up front (it regrew from one)
+        let mut out = Vec::with_capacity(1 + BUYABLE.len());
+        out.push(0u8);
         for &u in BUYABLE.iter() {
             let slot = u.reinforcement_slot().expect("buyable");
             if post.reinforcements[0][slot] > 0 || post.money[0] >= u.stats().cost {
