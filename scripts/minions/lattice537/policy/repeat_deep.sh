@@ -1,22 +1,23 @@
 #!/bin/bash
 # Winner's-curse check of the deep policy targets (2026-11-17, user: can the 32k visit distribution be trusted as a
 # policy target?): two independent self-play runs of gen 1356 at the deep games' search (32k visits, p=16), different
-# seeds, same pool positions, no inherited trees; first-turn root groups matched across runs (repeat_groups.py and
-# repeat_ce.py). 16 workers x 4 games (~64 trees in memory), memguard, SECS per run.
+# seeds, same pool positions, no inherited trees; first-turn root groups matched across runs (repeat_groups.py).
+# 16 workers x 4 games (~64 trees in memory), memguard, SECS per run. Env: BP (backup exponent, 16; 0 = plain mean),
+# EXTRA (e.g. --widen-option: widenings are not visits), RBIN (binary), TAG (output dir suffix).
 cd /home/matir/playground; source scripts/ort-env.sh > /dev/null
-D=data/models/minions/lattice537; O=$D/policy/repeat_deep; mkdir -p $O
+D=data/models/minions/lattice537; O=$D/policy/repeat_deep${TAG:+_$TAG}; mkdir -p $O
 export PW_C=16 PW_ALPHA=0.5; source <(grep '^export' scripts/minions/lattice537/start_cycle.sh)
-GF=${GEN_FLAGS/--backup-p inf/--backup-p 16}; GF=${GF/--games 24/--games 4}
+GF=${GEN_FLAGS/--backup-p inf/--backup-p ${BP:-16}}; GF=${GF/--games 24/--games 4}
 SEARCH_FLAGS="--quick --quick-visited-plain --reuse-p 0.25 --reuse-level 2 --t2-take"
-B=$D/bin/minions-engine.cycle
+B=${RBIN:-$D/bin/minions-engine.cycle}; BN=$(basename $B)
 for s in 1 2; do
   [ -f $O/run$s/DONE ] && continue
   cp $D/openings_std1.bin $O/pool$s.bin; rm -rf $O/run$s
-  ( while :; do A=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo); P=$(ps -eo pid,args | awk -v o="$O/run$s" '$2 ~ /minions-engine.cycle$/ && index($0, o) {print $1}' | head -1)
-    [ -z "$P" ] && { sleep 30; P=$(ps -eo pid,args | awk -v o="$O/run$s" '$2 ~ /minions-engine.cycle$/ && index($0, o) {print $1}' | head -1); [ -z "$P" ] && exit 0; }
+  ( while :; do A=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo); P=$(ps -eo pid,args | awk -v o="$O/run$s" -v bn="$BN" '$2 ~ ("/" bn "$") && index($0, o) {print $1}' | head -1)
+    [ -z "$P" ] && { sleep 30; P=$(ps -eo pid,args | awk -v o="$O/run$s" -v bn="$BN" '$2 ~ ("/" bn "$") && index($0, o) {print $1}' | head -1); [ -z "$P" ] && exit 0; }
     if [ "$A" -lt 3000 ]; then echo "$(date +%T) memguard: avail ${A} MB, killing $P"; kill $P; exit 0; fi; sleep 5; done ) &
   $B lattice-gen --out $O/run$s --onnx $D/nets/gen1356 --secs ${SECS:-1500} --start-turn-mean 10 --seed $((700 + s)) \
-    --pool $O/pool$s.bin --n1 32000 --n2 20 --rooted-frac 0 --lview --value-prior-tau 100 $GF $SEARCH_FLAGS > $O/run$s.log 2>&1
+    --pool $O/pool$s.bin --n1 32000 --n2 20 --rooted-frac 0 --lview --value-prior-tau 100 $GF $SEARCH_FLAGS $EXTRA > $O/run$s.log 2>&1
   echo "run$s exit $? ($(date +%T))"
   touch $O/run$s/DONE
   wait
