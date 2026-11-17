@@ -9,6 +9,9 @@ cd /home/matir/playground; source scripts/ort-env.sh > /dev/null
 D=data/models/minions/lattice537; O=$D/policy/repeat_deep${TAG:+_$TAG}; mkdir -p $O
 export PW_C=16 PW_ALPHA=0.5; source <(grep '^export' scripts/minions/lattice537/start_cycle.sh)
 GF=${GEN_FLAGS/--backup-p inf/--backup-p ${BP:-16}}; GF=${GF/--games 24/--games 1}; GF=${GF/--workers 16/--workers 8}; export LATGEN_FIRST_TURN_ONLY=1
+# the production env holds tier-1 requests for batching (150 ms); with 8 searches every request waited it out (11
+# searches in 250 s). Deep games are exempt; so are these.
+unset LATTICE_T1_ALL LATTICE_T1_MIN LATTICE_T1_WAIT_US LATTICE_T1_EPOCH_US LATTICE_T1_HOLD_IDLE
 SEARCH_FLAGS="--quick --quick-visited-plain --reuse-p 0.25 --reuse-level 2 --t2-take"
 B=${RBIN:-$D/policy/minions-engine.wopt}; BN=$(basename $B)
 for s in 1 2; do

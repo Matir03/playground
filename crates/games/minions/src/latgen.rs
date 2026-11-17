@@ -1626,7 +1626,7 @@ impl Worker<'_> {
                     });
                     self.log_played(salt, turn_label(&lat.start, &s), Some(a));
                 }
-                let next = if end || s.is_terminal() {
+                let next = if end || s.is_terminal() || first_turn_only() {
                     let from = lat.start.clone();
                     self.log_end(salt, Some(&from), &s)?;
                     self.new_game()?
@@ -2968,7 +2968,7 @@ impl Worker<'_> {
         }
         // A turn the search never visited.
         let sn = &lat.nodes[at as usize];
-        let next = if sn.terminal || sn.state().is_terminal() {
+        let next = if sn.terminal || sn.state().is_terminal() || first_turn_only() {
             self.new_game()?
         } else {
             let s = sn.state().clone();
