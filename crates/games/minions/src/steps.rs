@@ -724,7 +724,6 @@ impl StepState {
     /// context when `w` is its own witness, else the append that certified the option, rerun (kept only when it
     /// gives `w` again; otherwise the child falls back to the cache).
     fn child_ictx(&self, h: Option<u8>, v: u8, w: &TurnSpec) -> Option<std::sync::Arc<MinionsState>> {
-        use std::sync::atomic::Ordering::Relaxed;
         if !crate::legal::inc_on() || is_pending(w) || is_pending(&self.witness) {
             return None;
         }
@@ -734,7 +733,7 @@ impl StepState {
             None => std::sync::Arc::new(crate::legal::ctx_of(&self.base, &self.witness)?),
         };
         if *w == self.witness {
-            NODECTX_STATS[0].fetch_add(1, Relaxed);
+            crate::tally::add(crate::tally::NODECTX + 0, 1);
             return Some(end);
         }
         let end = &*end;
@@ -748,11 +747,11 @@ impl StepState {
         };
         match r {
             Some((w2, e2)) if w2 == *w => {
-                NODECTX_STATS[1].fetch_add(1, Relaxed);
+                crate::tally::add(crate::tally::NODECTX + 1, 1);
                 Some(std::sync::Arc::new(e2))
             }
             _ => {
-                NODECTX_STATS[2].fetch_add(1, Relaxed);
+                crate::tally::add(crate::tally::NODECTX + 2, 1);
                 None
             }
         }
@@ -766,7 +765,7 @@ impl StepState {
         }
         if nodectx_on() && std::ptr::eq(wit, &self.witness) {
             if let Some(e) = &self.ictx {
-                NODECTX_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::tally::add(crate::tally::NODECTX + 3, 1);
                 return Some(std::borrow::Cow::Borrowed(&**e));
             }
         }
@@ -867,7 +866,6 @@ impl StepState {
     /// The exact search for this node's decisions so far (the query its
     /// parent deferred under [`LAZY_WITNESS`]).
     fn resolve_witness(&self) -> Option<TurnSpec> {
-        use std::sync::atomic::Ordering::Relaxed;
         let n_fated = if self.stage == Stage::Fates {
             self.idx
         } else {
@@ -884,11 +882,11 @@ impl StepState {
             match crate::legal::check(&self.base, &self.spec, &self.enemies[..n_fated], moved) {
                 Some(Ok((w, path))) => {
                     exact_cache_put(&self.base, &w, &path);
-                    LAZY_STATS[1].fetch_add(1, Relaxed);
+                    crate::tally::add(crate::tally::LAZY + 1, 1);
                     return Some(w);
                 }
                 Some(Err(_)) => {
-                    LAZY_STATS[2].fetch_add(1, Relaxed);
+                    crate::tally::add(crate::tally::LAZY + 2, 1);
                     return None;
                 }
                 None => {}
@@ -899,7 +897,7 @@ impl StepState {
         exact_site(usize::from(self.stage != Stage::Fates), t0);
         match r {
             Exact::Found(w, _) => {
-                LAZY_STATS[1].fetch_add(1, Relaxed);
+                crate::tally::add(crate::tally::LAZY + 1, 1);
                 Some(w)
             }
             // (2026-11-11, user: the cheap check never rejects a valid turn) Out of budget is not a refutation: it used
@@ -907,11 +905,11 @@ impl StepState {
             // follow mode looped on them). The exact SAT check decides instead (`STEPS_SAT_HANDOFF=0`: the old rule).
             Exact::Unknown if sat_handoff_on() => {
                 let w = self.sat_handoff();
-                LAZY_STATS[if w.is_some() { 1 } else { 2 }].fetch_add(1, Relaxed);
+                crate::tally::add(crate::tally::LAZY + if w.is_some() { 1 } else { 2 }, 1);
                 w
             }
             _ => {
-                LAZY_STATS[2].fetch_add(1, Relaxed);
+                crate::tally::add(crate::tally::LAZY + 2, 1);
                 None
             }
         }
@@ -2875,7 +2873,7 @@ fn skip_build() -> bool {
 const PENDING_MARK: u8 = u8::MAX;
 
 fn pending(spec: TurnSpec) -> TurnSpec {
-    LAZY_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::tally::add(crate::tally::LAZY + 0, 1);
     let mut w = spec;
     w.spawns = [0; NUM_CELLS];
     w.spawns[0] = PENDING_MARK;

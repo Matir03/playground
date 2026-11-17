@@ -141,7 +141,7 @@ pub fn evict_level() -> u8 {
 /// (2026-11-16) TSC ticks ([`crate::clock::Tick`]), not `Instant`: these timers run several times per descent step,
 /// and a vDSO clock read costs several times a TSC read.
 fn prof(i: usize, t0: crate::clock::Tick) {
-    PROF[i].fetch_add(t0.ns(), std::sync::atomic::Ordering::Relaxed);
+    crate::tally::add(crate::tally::PROF + i, t0.ns());
 }
 
 /// Variables per turn the key can hold.
@@ -1912,8 +1912,8 @@ impl Drop for Lattice {
                 } else {
                     0
                 };
-                PREP_BY[c].fetch_add(u64::from(n.prep_ns), Relaxed);
-                PREP_BY[4 + c].fetch_add(1, Relaxed);
+                crate::tally::add(crate::tally::PBY + c, u64::from(n.prep_ns));
+                crate::tally::add(crate::tally::PBY + 4 + c, 1);
             }
         }
         for n in &self.nodes {
@@ -1964,7 +1964,7 @@ impl Drop for Lattice {
             } else {
                 2
             };
-            EXP_CENSUS[st][b].fetch_add(1, Relaxed);
+            crate::tally::add(crate::tally::ECENS + 3 * st + b, 1);
         }
         LIVE[0].fetch_sub(1, Relaxed);
         LIVE[1].fetch_sub(self.nodes.len() as i64, Relaxed);
@@ -2629,14 +2629,14 @@ impl Lattice {
         let dt = t0.ns().min(u64::from(u32::MAX)) as u32;
         self.nodes[n as usize].prep_ns = dt;
         {
-            use std::sync::atomic::Ordering::Relaxed;
             let b = ((u64::from(dt) / 1000).max(1).ilog2() as usize).min(15);
-            PREP_HIST[b][0].fetch_add(1, Relaxed);
-            PREP_HIST[b][1].fetch_add(u64::from(dt), Relaxed);
-            PREP_CELLS[cells][0].fetch_add(1, Relaxed);
-            PREP_CELLS[cells][1].fetch_add(u64::from(dt), Relaxed);
+            crate::tally::add(crate::tally::PHIST + 2 * b + 0, 1);
+            crate::tally::add(crate::tally::PHIST + 2 * b + 1, u64::from(dt));
+            crate::tally::add(crate::tally::PCELLS + 2 * cells + 0, 1);
+            crate::tally::add(crate::tally::PCELLS + 2 * cells + 1, u64::from(dt));
         }
-        PROF[0].fetch_add(u64::from(dt), std::sync::atomic::Ordering::Relaxed);
+        crate::tally::add(crate::tally::PROF, u64::from(dt));
+        crate::tally::tick();
         r
     }
 
@@ -2760,7 +2760,6 @@ impl Lattice {
 
     /// [`Self::prepare`]'s last part: the computed kids and witnesses into the node and the lattice's pools.
     fn prep_finish(&mut self, n: u32, ctx: &PrepCtx, out: PrepOut) -> Result<bool> {
-        use std::sync::atomic::Ordering::Relaxed;
         let PrepOut {
             kids: kids_v,
             wits,
@@ -2814,19 +2813,20 @@ impl Lattice {
             }
             // (2026-11-16) only the classes seen here (adding zero is a no-op; ticks_to_ns(0) is 0): two atomic adds and a
             // conversion per class per node before
-            for (a, b) in WIT_CLASS.iter().zip(cls) {
+            // (2026-11-16) per-thread tallies ([`crate::tally`])
+            for (c, b) in cls.iter().enumerate() {
                 if b[0] != 0 {
-                    a[0].fetch_add(b[0], Relaxed);
+                    crate::tally::add(crate::tally::WCLS + 2 * c, b[0]);
                     if b[1] != 0 {
-                        a[1].fetch_add(crate::clock::ticks_to_ns(b[1]), Relaxed);
+                        crate::tally::add(crate::tally::WCLS + 2 * c + 1, crate::clock::ticks_to_ns(b[1]));
                     }
                 }
             }
             if inh[0] != 0 {
                 inh[1] = crate::clock::ticks_to_ns(inh[1]);
-                for (a, b) in WIT_INHERIT.iter().zip(inh) {
+                for (i, &b) in inh.iter().enumerate() {
                     if b != 0 {
-                        a.fetch_add(b, Relaxed);
+                        crate::tally::add(crate::tally::WINH + i, b);
                     }
                 }
             }
@@ -2954,7 +2954,7 @@ impl Lattice {
                     let at = diff.len();
                     // (2026-11-16) an unequal kid diffed against the patched copy array by array (an equal array adds
                     // nothing): the bytes spec_diff_swap gave, without its per-array compares
-                    let mut push = |x| diff.push(arena, x);
+                    let push = |x| diff.push(arena, x);
                     let differs = match swap {
                         Some((a, c, v)) => {
                             let own_at = spec_bytes(w)[a * NUM_CELLS + c] == v;
@@ -3378,7 +3378,7 @@ impl Lattice {
             } else {
                 4
             };
-            EXP_BY_AGE[b].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::tally::add(crate::tally::EAGE + b, 1);
         }
         self.log(n, Tag::Expand, 0, 0);
         self.visit(n, out.value);
@@ -3689,10 +3689,7 @@ impl Lattice {
     pub fn stats(&mut self, p: u32) -> Stats {
         let t0 = crate::clock::Tick::now();
         if !self.incremental {
-            PROF[4].fetch_add(
-                self.touched.len() as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            crate::tally::add(crate::tally::PROF + 4, self.touched.len() as u64);
             SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let r = self.stats_inner(p);
@@ -3760,10 +3757,7 @@ impl Lattice {
         }
         let fresh = why.is_some();
         if fresh {
-            PROF[4].fetch_add(
-                self.touched.len() as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            crate::tally::add(crate::tally::PROF + 4, self.touched.len() as u64);
             SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             while self.cidx_n < self.touched.len() {
                 let k = self.tkeys[self.cidx_n];
@@ -4860,21 +4854,21 @@ impl Lattice {
                                 expanded += 1;
                             }
                         }
-                        BRANCH_STATS[0].fetch_add(1, Relaxed);
+                        crate::tally::add(crate::tally::BRANCH + 0, 1);
                         if flip_counting() {
                             FLIP_TURNS[flip_arm()].fetch_add(1, Relaxed);
                         }
-                        BRANCH_STATS[11].fetch_add(u64::from(cur.nexp), Relaxed);
-                        BRANCH_STATS[1].fetch_add(cur.path.len() as u64, Relaxed);
-                        BRANCH_STATS[2].fetch_add(first as u64, Relaxed);
-                        BRANCH_STATS[3].fetch_add(created, Relaxed);
-                        BRANCH_STATS[4].fetch_add(expanded, Relaxed);
+                        crate::tally::add(crate::tally::BRANCH + 11, u64::from(cur.nexp));
+                        crate::tally::add(crate::tally::BRANCH + 1, cur.path.len() as u64);
+                        crate::tally::add(crate::tally::BRANCH + 2, first as u64);
+                        crate::tally::add(crate::tally::BRANCH + 3, created);
+                        crate::tally::add(crate::tally::BRANCH + 4, expanded);
                         let rel = if cur.path.is_empty() {
                             0
                         } else {
                             4 * first / cur.path.len()
                         };
-                        BRANCH_STATS[5 + rel.min(4)].fetch_add(1, Relaxed);
+                        crate::tally::add(crate::tally::BRANCH + 5 + rel.min(4), 1);
                     }
                     if fresh && crate::steps::defer_level() > 0 {
                         // a legal turn through these commitments: every node on the path completes
@@ -4949,7 +4943,7 @@ impl Lattice {
                     if (node.prepared || self.prepare(n)?) && self.prune_dead_kids(n)? {
                         self.nodes[n as usize].busy = true;
                         cur.nexp += 1;
-                        BRANCH_STATS[10].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        crate::tally::add(crate::tally::BRANCH + 10, 1);
                         return Ok(Need::Expand(n));
                     }
                     if self.nodes[n as usize].kind != Kind::Dead {
@@ -7004,6 +6998,7 @@ pub struct ChildNode {
 /// (2026-11-10) [`Lattice::child_state`] + `classify` + `sink_value` from a [`ChildJob`] alone (off the lattice's
 /// thread): the expensive part of making a node (a complete turn's end-of-turn kills, `necro_kill`).
 pub fn child_compute(j: &ChildJob) -> ChildOut {
+    crate::tally::tick();
     let kid = j.kid;
     let mut key = j.pkey.with(kid.var as usize, kid.choice);
     let mut st = j.pst.lattice_child_at_box(Some(kid.cell), kid.choice, j.wit);
@@ -7141,6 +7136,7 @@ pub struct PrepOut {
 /// (2026-11-09) A prepare's expensive part -- every undecided variable's options and their witnesses -- as a function
 /// of the node's state and [`PrepCtx`] only, so it can run off the lattice's thread.
 pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
+    crate::tally::tick();
     let (var_of, n_fm) = (&ctx.var_of, ctx.n_fm);
     let xk = ctx.xk;
     let only = ctx.only;
@@ -8453,6 +8449,7 @@ pub(crate) mod tests {
                 jobs.push((s.clone(), l.nodes[n as usize].key));
             }
         }
+        crate::tally::flush();
         let (s0, t0) = (SCANS.load(Relaxed), PROF[4].load(Relaxed));
         let v0 = SCAN_VISITED.load(Relaxed);
         let p0: Vec<u64> = PROF.iter().map(|x| x.load(Relaxed)).collect();
@@ -8482,6 +8479,7 @@ pub(crate) mod tests {
         }
         let el = t.elapsed().as_secs_f64();
         let scans = SCANS.load(Relaxed) - s0;
+        crate::tally::flush();
         let touched = PROF[4].load(Relaxed) - t0;
         eprintln!(
             "rooted bench (quick {quick}, incremental {incr}, n {n}): {} jobs, {recs} records, {exps} expansions in {el:.2}s ({:.1} searches/s); {scans} full stats scans ({:?} new/cleared/kids/behind), {:.0} touched per scan; digest {:016x}",

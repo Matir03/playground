@@ -2523,6 +2523,7 @@ async fn main() -> anyhow::Result<()> {
                 use std::sync::atomic::Ordering::Relaxed;
                 let start = minions_engine::steps::StepState::begin(s, salt);
                 let mut t = minions_engine::tier1::Tier1::new(start, lp.params.clone());
+                minions_engine::tally::flush();
                 let p0: Vec<u64> = minions_engine::lattice::PROF.iter().map(|x| x.load(Relaxed)).collect();
                 let t0 = std::time::Instant::now();
                 let (out, visits) = if tsecs > 0.0 {
@@ -2534,6 +2535,7 @@ async fn main() -> anyhow::Result<()> {
                     (t0.elapsed().as_secs_f64(), f64::from(n1))
                 };
                 let wall = t0.elapsed().as_secs_f64();
+                minions_engine::tally::flush();
                 let pd: Vec<f64> = minions_engine::lattice::PROF.iter().zip(&p0).map(|(x, a)| (x.load(Relaxed) - a) as f64 * 1e-9).collect();
                 let st = &t.stats;
                 let row = [wall, st.eval_ns as f64 * 1e-9, pd[0], pd[1], pd[2], st.eval_calls as f64, st.expand_rows as f64, st.value_rows as f64, visits, st.widenings as f64, st.t2_descents as f64, st.t2_repeats as f64];

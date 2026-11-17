@@ -1405,7 +1405,7 @@ impl Worker<'_> {
                     Kind::Dead => *at = 0,
                     Kind::Inner => {
                         if let Some(Need::Expand(e)) = lat.ensure_expanded(n)? {
-                            crate::lattice::BRANCH_STATS[12].fetch_add(1, Relaxed);
+                            crate::tally::add(crate::tally::BRANCH + 12, 1);
                             return Ok(Next::Wait(vec![Req::Expand { t1: NONE, n: e }]));
                         }
                         let nd = &lat.nodes[n as usize];
@@ -2878,8 +2878,7 @@ impl Worker<'_> {
             let unseen = rec.kids.iter().all(|k| k.2 <= 0.0);
             if unseen {
                 if let Some(Need::Expand(e)) = lat.ensure_expanded(at)? {
-                    crate::lattice::BRANCH_STATS[13]
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    crate::tally::add(crate::tally::BRANCH + 13, 1);
                     return Ok(Next::Wait(vec![Req::Expand { t1: 0, n: e }]));
                 }
                 if !lat.nodes[at as usize].expanded {
@@ -4359,6 +4358,8 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                     if r.is_err() {
                         stop.store(true, Relaxed);
                     }
+                    // (2026-11-16) this worker's tallies before it reports finished (the final stats line)
+                    crate::tally::flush();
                     r
                 }));
             }
@@ -4375,6 +4376,8 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                     if r.is_err() {
                         stop.store(true, Relaxed);
                     }
+                    // (2026-11-16) this worker's tallies before it reports finished (the final stats line)
+                    crate::tally::flush();
                     r
                 })
             })
