@@ -4408,8 +4408,10 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                 let ex = c.expansions.load(Relaxed);
                 let va = c.values.load(Relaxed);
                 let kids = c.kids.load(Relaxed);
-                let ev = c.eval_ns.load(Relaxed) as f64;
-                let cpu = c.cpu_ns.load(Relaxed) as f64;
+                // (2026-11-17) with the deep games' workers: the thread-time shares below divide global timers (all
+                // workers') by this, and a deep-only run (--workers 0) printed them over ~0 (10^15 %)
+                let ev = (c.eval_ns.load(Relaxed) + dc.eval_ns.load(Relaxed)) as f64;
+                let cpu = (c.cpu_ns.load(Relaxed) + dc.cpu_ns.load(Relaxed)) as f64;
                 eprintln!(
                     "  {el:.0}s: games {} ({} pooled) turns {} (+{} opening, {} steps ({} off top), {} anchors), t1 {} ({} views, {} t1-harvested, {} t2 back-filled, {} harvested ({} exhausted, {} implicit, {} kid targets, {:.0}s), kept trees {} ({:.0} visits each), {} kid records, {} floor visits, {} kids stuck) t2 {} ({:.0}/s), expansions {:.0}/s ({:.1} kids), values {:.0}/s, eval share {:.0}%, rounds {}, widening descents {} ({:.1}% repeats)",
                     c.games.load(Relaxed),

@@ -3064,7 +3064,10 @@ pub mod cand_log {
                     c.set(if n + 1 == SAMPLE { 0 } else { n + 1 });
                     n == 0
                 });
-                Local(Some(LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))), 0, timed)
+                // (2026-11-17) a timed query's clock starts here: an add before any mark measured from tick 0 (the
+                // counter since boot, capped at u32::MAX per candidate), which wrecked latgen's check-time shares
+                let t0 = if timed { crate::clock::Tick::now().raw_ticks() } else { 0 };
+                Local(Some(LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))), t0, timed)
             } else {
                 Local(None, 0, false)
             }
