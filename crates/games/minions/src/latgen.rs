@@ -142,6 +142,10 @@ pub struct GenConfig {
     pub deep_games: usize,
     pub deep_n1: u32,
     pub deep_backup_p: f64,
+    /// (2026-11-17, user: distil deep trees into tier 2 too) The deep games' [`GenConfig::t2_backfill`]: records in
+    /// out/deep/t2b/ whose node `n` is the node's share of the root's tier-1 visits (the prior from the root, for a
+    /// root-mass head) rather than a count; kids keep their visits below (the child-prior target).
+    pub deep_t2_backfill: u32,
     /// This config is the deep policy games' (set on the derived config only): tier-1 requests are never held.
     pub deep_game: bool,
     /// If positive, opening commitments are drawn with weight
@@ -2052,6 +2056,8 @@ impl Worker<'_> {
             })
             .collect();
         let l = t1.lattice(0);
+        // deep games: each record's n is its share of the root's visits (GenConfig::deep_t2_backfill)
+        let ntot: f32 = turns.iter().map(|t| t.2).sum();
         // (visits below, node) for expanded inner nodes with a turn below.
         let mut cand: Vec<(f32, u32)> = Vec::new();
         for (j, nd) in l.nodes.iter().enumerate() {
@@ -2096,7 +2102,7 @@ impl Worker<'_> {
             let rec = T2Record {
                 node: nd.state().clone(),
                 kids,
-                n,
+                n: if self.cfg.deep_game { n / ntot.max(1.0) } else { n },
                 q,
                 ns: below.len() as f32,
             };
@@ -4327,13 +4333,16 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         d.n1 = cfg.deep_n1;
         d.t1.backup_p = cfg.deep_backup_p;
         d.keep_tree = true;
-        d.t2_backfill = 0;
+        d.t2_backfill = cfg.deep_t2_backfill;
         d.deep_workers = 0;
         d.deep_game = true;
         d
     });
     let dc = Arc::new(GenCounters::default());
     let (dt1_dir, dt2_dir) = (cfg.out.join("deep/t1"), cfg.out.join("deep/t2"));
+    if dcfg.is_some() && cfg.deep_t2_backfill > 0 {
+        std::fs::create_dir_all(cfg.out.join("deep/t2b"))?;
+    }
     if dcfg.is_some() {
         // the same record directories as the value games'
         for e in std::fs::read_dir(&cfg.out)? {
