@@ -566,10 +566,13 @@ impl StepState {
     /// witness with the option swapped in (`moves[cell] = k` at a move; the witness itself at a spawn) are left out of
     /// the witness list and marked in `*same` by option index instead (the list then holds the others, in order):
     /// [`prep_compute`](crate::lattice::prep_compute) stored and compared a 300-byte copy of each.
-    /// `same[1]` marks (by option index) the listed witnesses that differ from this node's only in `moves`.
-    pub(crate) fn compute_options_sparse(&self, oracle: Option<Oracle>, mut same: Option<&mut [u64; 2]>) -> (Vec<u8>, Vec<TurnSpec>) {
+    /// `same.ed` marks (by option index) the options whose witness is this node's with `same.edits[j]` applied (the
+    /// j-th marked one; `moves` writes): not listed either.
+    pub(crate) fn compute_options_sparse(&self, oracle: Option<Oracle>, mut same: Option<&mut SparseOut>) -> (Vec<u8>, Vec<TurnSpec>) {
         if let Some(m) = same.as_deref_mut() {
-            *m = [0; 2];
+            m.same = 0;
+            m.ed = 0;
+            m.edits.clear();
         }
         // A lazily offered option's witness is found here, when the node is
         // first expanded; none means the node is a dead end.
@@ -595,7 +598,7 @@ impl StepState {
                 let o = self.spawn_options();
                 match same {
                     Some(m) if o.len() <= 64 => {
-                        m[0] = if o.len() == 64 { u64::MAX } else { (1u64 << o.len()) - 1 };
+                        m.same = if o.len() == 64 { u64::MAX } else { (1u64 << o.len()) - 1 };
                         (o, Vec::new())
                     }
                     _ => {
@@ -647,7 +650,7 @@ impl StepState {
 
     /// `self.with_next(h).compute_options_with(oracle)` in place: `h` swapped into the current slot for the query
     /// and swapped back after (the query only reads the state).
-    pub(crate) fn options_of(&mut self, h: u8, oracle: Option<Oracle>, same: Option<&mut [u64; 2]>) -> (Vec<u8>, Vec<TurnSpec>) {
+    pub(crate) fn options_of(&mut self, h: u8, oracle: Option<Oracle>, same: Option<&mut SparseOut>) -> (Vec<u8>, Vec<TurnSpec>) {
         let i = self.idx;
         let list = match self.stage {
             Stage::Fates => &mut self.enemies,
@@ -683,7 +686,7 @@ impl StepState {
 
     /// [`Self::lattice_options`] with the witnesses equal to the swapped own one left out (see
     /// [`Self::compute_options_sparse`]).
-    pub(crate) fn lattice_options_sparse(&self, same: &mut [u64; 2]) -> (Vec<u8>, Vec<TurnSpec>) {
+    pub(crate) fn lattice_options_sparse(&self, same: &mut SparseOut) -> (Vec<u8>, Vec<TurnSpec>) {
         self.compute_options_sparse(None, Some(same))
     }
 
@@ -1337,7 +1340,7 @@ impl StepState {
         self.move_options_sparse(wit, oracle, None)
     }
 
-    fn move_options_sparse(&self, wit: &TurnSpec, oracle: Option<Oracle>, same: Option<&mut [u64; 2]>) -> (Vec<u8>, Vec<TurnSpec>) {
+    fn move_options_sparse(&self, wit: &TurnSpec, oracle: Option<Oracle>, same: Option<&mut SparseOut>) -> (Vec<u8>, Vec<TurnSpec>) {
         let mut lg = cand_log::Local::begin();
         let c = self.friends[self.idx];
         let (_, u) = self.base.piece_at(c).expect("friend");
@@ -1440,11 +1443,11 @@ impl StepState {
             if k == wk && own_ok {
                 // (2026-11-16) the swapped own witness exactly when the witness names this offset (NO_MOVE does not)
                 match &mut sm {
-                    Some(m) if wit.moves[c as usize] == k => m[0] |= 1u64 << out.len(),
+                    Some(m) if wit.moves[c as usize] == k => m.same |= 1u64 << out.len(),
                     Some(m) => {
-                        // the own witness (differs from the swapped one in moves[c] only)
-                        m[1] |= 1u64 << out.len();
-                        ws.push(*wit);
+                        // the own witness: no edits
+                        m.ed |= 1u64 << out.len();
+                        m.edits.push(crate::legal::Edits::new());
                     }
                     None => ws.push(*wit),
                 }
@@ -1508,17 +1511,20 @@ impl StepState {
                     match &mut sm {
                         // (2026-11-16) a nonzero offset swapped into the own witness: the swapped own witness itself
                         Some(m) if k != 0 => {
-                            m[0] |= 1u64 << out.len();
+                            m.same |= 1u64 << out.len();
                             if crate::legal::inc_verify_on() {
                                 let mut w2 = *wit;
                                 w2.moves[c as usize] = k;
                                 crate::legal::inc_verify(&self.base, &w2);
                             }
                         }
-                        _ => {
-                            if let Some(m) = &mut sm {
-                                m[1] |= 1u64 << out.len();
-                            }
+                        Some(m) => {
+                            // k = 0: the own witness unchanged (no edits)
+                            m.ed |= 1u64 << out.len();
+                            m.edits.push(crate::legal::Edits::new());
+                            crate::legal::inc_verify(&self.base, wit);
+                        }
+                        None => {
                             ws.push(*wit);
                             let w2 = ws.last_mut().expect("just pushed");
                             if k != 0 {
@@ -1533,27 +1539,32 @@ impl StepState {
                 }
                 // (2026-11-16) the node-context try builds its witness straight in `ws`
                 let ok = if nodectx_on() {
-                    match crate::legal::move_try_sparse(&self.base, wit, end, c, k, decided, fast_t, raw_t, &mut base_t, &mut ws, sm.is_some()) {
-                        0 => false,
-                        1 => {
-                            crate::legal::inc_verify(&self.base, ws.last().expect("just pushed"));
-                            // (move_try writes moves only)
-                            if let Some(m) = &mut sm {
-                                m[1] |= 1u64 << out.len();
+                    match &mut sm {
+                        // (2026-11-16) sparse: the witness as its edits of the own one (the swapped own witness
+                        // when that is all they are), not built
+                        Some(m) => match crate::legal::move_try_edits(&self.base, wit, end, c, k, decided, fast_t, raw_t, &mut base_t) {
+                            None => false,
+                            Some(e) => {
+                                if e.only(c, k) {
+                                    m.same |= 1u64 << out.len();
+                                } else {
+                                    m.ed |= 1u64 << out.len();
+                                    m.edits.push(e);
+                                }
+                                if crate::legal::inc_verify_on() {
+                                    let mut w2 = *wit;
+                                    e.apply(&mut w2);
+                                    crate::legal::inc_verify(&self.base, &w2);
+                                }
+                                true
                             }
-                            true
-                        }
-                        _ => {
-                            // (2026-11-16) the swapped own witness: marked, not stored
-                            if let Some(m) = &mut sm {
-                                m[0] |= 1u64 << out.len();
+                        },
+                        None => {
+                            let ok = crate::legal::move_try_into(&self.base, wit, end, c, k, decided, fast_t, raw_t, &mut base_t, &mut ws);
+                            if ok {
+                                crate::legal::inc_verify(&self.base, ws.last().expect("just pushed"));
                             }
-                            if crate::legal::inc_verify_on() {
-                                let mut w2 = *wit;
-                                w2.moves[c as usize] = k;
-                                crate::legal::inc_verify(&self.base, &w2);
-                            }
-                            true
+                            ok
                         }
                     }
                 } else {
@@ -2918,6 +2929,16 @@ pub mod prof {
 
 /// Per-candidate outcomes of the option checks, logged while a lattice
 /// prepares a node (`cand_log::on`), for `lattice.rs`'s cost breakdown.
+/// (2026-11-16) What a sparse option query ([`StepState::compute_options_sparse`]) reports beside its lists.
+#[derive(Default)]
+pub(crate) struct SparseOut {
+    /// Options whose witness is the node's own with the option swapped in (not listed).
+    pub same: u64,
+    /// Options whose witness is the node's own with `edits[j]` applied, j counting the marked options (not listed).
+    pub ed: u64,
+    pub edits: Vec<crate::legal::Edits>,
+}
+
 thread_local! {
     static WIT_SPARE: std::cell::RefCell<Vec<Vec<TurnSpec>>> = const { std::cell::RefCell::new(Vec::new()) };
 }

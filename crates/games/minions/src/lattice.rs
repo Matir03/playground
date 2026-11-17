@@ -761,6 +761,38 @@ fn diff_spec(b: &TurnSpec, x: &TurnSpec, push: &mut impl FnMut(u8)) {
     diff_span::<N3>(spec_bytes(b), spec_bytes(x), 0, push);
 }
 
+/// (2026-11-16) [`diff_spec`] of the own witness with `moves[c] = k` against the own witness with the edits applied:
+/// the two differ at most at the edited cells and `c`, so only those are compared (ascending, as the scan would).
+fn edits_diff(own: &TurnSpec, c: u8, k: u8, e: &crate::legal::Edits, push: &mut impl FnMut(u8)) -> bool {
+    let mut cv = [(0u8, 0u8); 13];
+    let mut n = 0;
+    for &(i, v) in e.writes() {
+        match cv[..n].iter().position(|x| x.0 == i) {
+            Some(p) => cv[p].1 = v,
+            None => {
+                cv[n] = (i, v);
+                n += 1;
+            }
+        }
+    }
+    if !cv[..n].iter().any(|x| x.0 == c) {
+        cv[n] = (c, own.moves[c as usize]);
+        n += 1;
+    }
+    let cv = &mut cv[..n];
+    cv.sort_unstable_by_key(|x| x.0);
+    let mut differs = false;
+    for &(i, wv) in cv.iter() {
+        let sv = if i == c { k } else { own.moves[i as usize] };
+        if wv != sv {
+            diff_index(i as usize, push);
+            push(wv);
+            differs = true;
+        }
+    }
+    differs
+}
+
 /// (2026-11-16) [`diff_spec`]'s scan over an `N`-byte span starting at diff index `off` (the whole witness, or its
 /// moves array alone when nothing else can differ: then the same bytes).
 #[inline]
@@ -2395,12 +2427,12 @@ impl Lattice {
         while st.stage == Stage::Spawns && st.flipped == self.start.flipped {
             // (2026-11-16) the sparse query: a spawn option's witness is the state's own unless resolved here (no
             // copies of it)
-            let mut same = [0u64; 2];
+            let mut same = crate::steps::SparseOut::default();
             let (o, w) = st.lattice_options_sparse(&mut same);
             if o != [0] {
                 break;
             }
-            let w0 = if same[0] & 1 != 0 { *st.witness() } else { w[0] };
+            let w0 = if same.same & 1 != 0 { *st.witness() } else { w[0] };
             let c = st.undecided()[0];
             let v = self.var(&st, c);
             if v >= MAX_VARS {
@@ -2734,6 +2766,7 @@ impl Lattice {
             kids: kids_v,
             wits,
             wloc: wloc_v,
+            edits,
             new_nogoods,
             logs,
             err,
@@ -2860,12 +2893,13 @@ impl Lattice {
         let want_same = fm && pool_cap() > 0;
         let mut same: Vec<bool> = Vec::with_capacity(if want_same { ord.len() } else { 0 });
         // None: the swapped own witness (SAME_WIT)
+        // (None also for EDITS: the witness is the own one with its edits applied)
         let wit = |j: u32| {
             let (a, b) = wloc[j as usize];
-            if b == SAME_WIT {
+            if b & EDITS != 0 {
                 None
             } else {
-                Some(&wits[a as usize][(b & !MOVES_ONLY) as usize])
+                Some(&wits[a as usize][b as usize])
             }
         };
         // (2026-11-15) spawn kids have no swap and every cell shares one witness list: each entry is compared once,
@@ -2890,7 +2924,24 @@ impl Lattice {
                 _ => None,
             };
             let b = wloc[j as usize].1 as usize;
+            let eb = wloc[j as usize].1;
             let (differs, len, at) = match (w, memo.get(b).copied().flatten()) {
+                // (2026-11-16) a witness given as edits of the own one: its diff from the edits alone
+                (None, _) if eb != SAME_WIT => {
+                    let e = &edits[(eb & !EDITS) as usize];
+                    let at = diff.len();
+                    let differs = edits_diff(&own, k.cell, k.choice, e, &mut |x| diff.push(arena, x));
+                    #[cfg(debug_assertions)]
+                    {
+                        let mut chk = Vec::new();
+                        let (mut s2, mut w2) = (own, own);
+                        s2.moves[k.cell as usize] = k.choice;
+                        e.apply(&mut w2);
+                        diff_spec(&s2, &w2, &mut |x| chk.push(x));
+                        debug_assert_eq!(&chk[..], &diff[at..], "edits diff");
+                    }
+                    (differs, (diff.len() - at) as u16, at as u32)
+                }
                 (None, _) => (false, 0, diff.len() as u32),
                 (_, Some(m)) => m,
                 (Some(w), None) => {
@@ -2899,17 +2950,6 @@ impl Lattice {
                     // nothing): the bytes spec_diff_swap gave, without its per-array compares
                     let mut push = |x| diff.push(arena, x);
                     let differs = match swap {
-                        // (2026-11-16) a witness known to differ in moves only: those 100 bytes compared and diffed
-                        Some((a, c, v)) if b as u32 & MOVES_ONLY != 0 => {
-                            let old = std::mem::replace(&mut spec_arr(&mut sw, a)[c], v);
-                            debug_assert!(sw.targets == w.targets && sw.spawns == w.spawns);
-                            let ne = sw.moves != w.moves;
-                            if ne {
-                                diff_span::<NUM_CELLS>(&sw.moves, &w.moves, 0, &mut push);
-                            }
-                            spec_arr(&mut sw, a)[c] = old;
-                            ne
-                        }
                         Some((a, c, v)) => {
                             let own_at = spec_bytes(w)[a * NUM_CELLS + c] == v;
                             let hit = match &mut rep {
@@ -2997,6 +3037,16 @@ impl Lattice {
                 self.pool_add(ok);
                 for (i, &j) in ord.iter().enumerate() {
                     let (k, w) = (&kids[j as usize], wit(j));
+                    let wb;
+                    let eb = wloc[j as usize].1;
+                    let w = if w.is_none() && eb != SAME_WIT {
+                        let mut x = own;
+                        edits[(eb & !EDITS) as usize].apply(&mut x);
+                        wb = x;
+                        Some(&wb)
+                    } else {
+                        w
+                    };
                     if w.is_some_and(crate::steps::witness_is_pending) {
                         continue;
                     }
@@ -6953,12 +7003,12 @@ pub fn child_compute(j: &ChildJob) -> ChildOut {
     let mut st = j.pst.lattice_child_at_box(Some(kid.cell), kid.choice, j.wit);
     while st.stage == Stage::Spawns && st.flipped == j.start_flipped {
         // (2026-11-16) the sparse query, as in Lattice::child_state
-        let mut same = [0u64; 2];
+        let mut same = crate::steps::SparseOut::default();
         let (o, w) = st.lattice_options_sparse(&mut same);
         if o != [0] {
             break;
         }
-        let w0 = if same[0] & 1 != 0 { *st.witness() } else { w[0] };
+        let w0 = if same.same & 1 != 0 { *st.witness() } else { w[0] };
         let c = st.undecided()[0];
         let v = var_index(&j.var_of, j.n_fm, &st, c);
         if v >= MAX_VARS {
@@ -7036,8 +7086,6 @@ impl PrepCtx {
     }
 }
 
-/// [`prep_compute`]'s result: the kids with their witnesses, the nogoods found, and per variable the candidates'
-/// classification log (for the statistics).
 thread_local! {
     static PREP_SPARE: std::cell::RefCell<Vec<PrepBufs>> = const { std::cell::RefCell::new(Vec::new()) };
     static FIN_SPARE: std::cell::RefCell<Vec<(Vec<u32>, Vec<(u8, u32, u32)>)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -7065,16 +7113,20 @@ fn recycle_prep(mut kids: Vec<Kid>, mut wloc: Vec<(u32, u32)>, wits: Vec<Vec<Tur
 
 /// (2026-11-16) A [`PrepOut::wloc`] index meaning "the node's own witness with the kid's choice swapped in" (not stored).
 const SAME_WIT: u32 = u32::MAX;
-/// (2026-11-16) A [`PrepOut::wloc`] index flag: the witness differs from the node's own one only in `moves` (the
-/// index is the low bits).
-const MOVES_ONLY: u32 = 1 << 31;
+/// (2026-11-16) A [`PrepOut::wloc`] index flag: the witness is the node's own with [`PrepOut::edits`]`[index]` applied
+/// (the low bits; not stored).
+const EDITS: u32 = 1 << 31;
 
+/// [`prep_compute`]'s result: the kids with their witnesses, the nogoods found, and per variable the candidates'
+/// classification log (for the statistics).
 pub struct PrepOut {
     kids: Vec<Kid>,
     /// (2026-11-15) The witness lists as the option queries returned them (one per variable; one shared by every spawn
     /// cell), and each kid's place in them: concatenating them copied every 300-byte witness once more.
     wits: Vec<Vec<TurnSpec>>,
     wloc: Vec<(u32, u32)>,
+    /// (2026-11-16) The edit lists the [`EDITS`] locations name.
+    edits: Vec<crate::legal::Edits>,
     new_nogoods: Vec<Key>,
     logs: Vec<(usize, Vec<(u8, u8, u32)>)>,
     err: Option<anyhow::Error>,
@@ -7089,6 +7141,7 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
     let refuted = &ctx.refuted;
     let hits = &ctx.hits;
     let (mut kids, mut wloc, mut wits) = prep_vecs();
+    let mut edits: Vec<crate::legal::Edits> = Vec::new();
     let mut new_nogoods: Vec<Key> = Vec::new();
     let mut logs = Vec::new();
     let kid = |var: usize, choice: u8, cell: u8| Kid {
@@ -7106,7 +7159,9 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
             // (2026-11-15) per variable first, then one exact allocation: growing a Vec of 300-byte witnesses by
             // `extend` copied every element at each growth (callgrind: ~8% of tier-2 instructions on 10x10)
             // (2026-11-15) one entry per undecided variable: sized once (with the logs)
-            let mut parts: Vec<(usize, u8, Vec<u8>, Vec<TurnSpec>, [u64; 2])> = Vec::with_capacity(st.undecided().len());
+            let mut parts: Vec<(usize, u8, Vec<u8>, Vec<TurnSpec>, u64, u64, u32)> = Vec::with_capacity(st.undecided().len());
+            // (2026-11-16) one sparse report for every variable; its edit lists are appended to `edits`
+            let mut sp = crate::steps::SparseOut::default();
             logs.reserve_exact(st.undecided().len());
             // (2026-11-15) one working copy of the state for every variable's query (a clone per variable before)
             let mut work = st.scratch();
@@ -7132,12 +7187,13 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
                 // (2026-11-15) nothing known about this variable (the usual case): no oracle to ask per candidate (the
                 // same as one answering Nothing)
                 // (2026-11-16) the options whose witness is the swapped own one come back marked, not copied
-                let mut same = [0u64; 2];
                 let (o, w) = if hits.is_empty() && rm == 0 {
-                    work.options_of(c, None, Some(&mut same))
+                    work.options_of(c, None, Some(&mut sp))
                 } else {
-                    work.options_of(c, Some(&oracle), Some(&mut same))
+                    work.options_of(c, Some(&oracle), Some(&mut sp))
                 };
+                let e0 = edits.len() as u32;
+                edits.extend_from_slice(&sp.edits);
                 let log = crate::steps::cand_log::take();
                 for &(choice, class, _) in &log {
                     use crate::steps::cand_log::{EXACT_NO, RELAXED};
@@ -7146,38 +7202,41 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
                     }
                 }
                 logs.push((v, log));
-                parts.push((v, c, o, w, same));
+                parts.push((v, c, o, w, sp.same, sp.ed, e0));
             }
             let total = parts.iter().map(|p| p.2.len()).sum();
             kids.reserve_exact(total);
             wloc.reserve_exact(total);
             wits.reserve_exact(parts.len());
-            for (v, c, o, w, [same, mo]) in parts {
+            for (v, c, o, w, same, ed, e0) in parts {
                 let pi = wits.len() as u32;
                 kids.extend(o.iter().map(|&x| kid(v, x, c)));
-                if same | mo == 0 {
+                if same | ed == 0 {
                     wloc.extend((0..o.len() as u32).map(|i| (pi, i)));
                 } else {
-                    let mut b = 0u32;
+                    let (mut b, mut e) = (0u32, e0);
                     wloc.extend((0..o.len()).map(|i| {
                         if same >> i & 1 != 0 {
                             (pi, SAME_WIT)
+                        } else if ed >> i & 1 != 0 {
+                            e += 1;
+                            (pi, EDITS | (e - 1))
                         } else {
                             b += 1;
-                            (pi, (b - 1) | if mo >> i & 1 != 0 { MOVES_ONLY } else { 0 })
+                            (pi, b - 1)
                         }
                     }));
                 }
-                debug_assert_eq!(w.len(), o.len() - same.count_ones() as usize);
+                debug_assert_eq!(w.len(), o.len() - (same | ed).count_ones() as usize);
                 wits.push(w);
             }
             crate::steps::cand_log::on(false);
         }
         Stage::Spawns => {
             // The same options at every cell: they depend on money only.
-            let mut same2 = [0u64; 2];
+            let mut same2 = crate::steps::SparseOut::default();
             let (o, w) = st.lattice_options_sparse(&mut same2);
-            let same = same2[0];
+            let same = same2.same;
             // (2026-11-15) one allocation for every cell's copy (the 300-byte witnesses were regrown per cell)
             let cells = st.undecided().iter().filter(|&&c| only.map_or(true, |o| o == c)).count();
             kids.reserve_exact(cells * o.len());
@@ -7199,6 +7258,7 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
                         kids,
                         wits,
                         wloc,
+                        edits,
                         new_nogoods,
                         logs,
                         err: Some(anyhow::anyhow!("spawn variable {v}")),
@@ -7221,6 +7281,7 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
         kids,
         wits,
         wloc,
+        edits,
         new_nogoods,
         logs,
         err: None,

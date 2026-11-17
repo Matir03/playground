@@ -2781,13 +2781,13 @@ fn vacate(s: &mut MinionsState, w: &mut Edits, base: &MinionsState, wit: &TurnSp
 /// (2026-11-16) The `moves` entries a move try writes, in order (at most one per [`vacate`] level and four more): the
 /// witness is copied and patched only when the try succeeds (most fail; a 300-byte copy per try before).
 #[derive(Clone, Copy)]
-struct Edits {
+pub(crate) struct Edits {
     n: usize,
     e: [(u8, u8); 12],
 }
 
 impl Edits {
-    fn new() -> Edits {
+    pub(crate) fn new() -> Edits {
         Edits { n: 0, e: [(0, 0); 12] }
     }
     #[inline]
@@ -2795,10 +2795,18 @@ impl Edits {
         self.e[self.n] = (i, v);
         self.n += 1;
     }
-    fn apply(&self, w: &mut TurnSpec) {
+    pub(crate) fn apply(&self, w: &mut TurnSpec) {
         for &(i, v) in &self.e[..self.n] {
             w.moves[i as usize] = v;
         }
+    }
+    /// The recorded `(cell, offset)` writes, in order (a later write to a cell wins).
+    pub(crate) fn writes(&self) -> &[(u8, u8)] {
+        &self.e[..self.n]
+    }
+    /// (2026-11-16) Exactly the one write `moves[o] = k`.
+    pub(crate) fn only(&self, o: u8, k: u8) -> bool {
+        self.n == 1 && self.e[0] == (o, k)
     }
 }
 
@@ -2898,6 +2906,12 @@ pub fn move_try_f(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8
 /// (2026-11-16) `raw`: [`move_fast_raw`]'s reach with `fast`; `base_t`: a per-unit cache for [`relocate`].
 pub fn move_try_into(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb, fast: Option<Bb>, raw: Option<Bb>, base_t: &mut Option<Bb>, out: &mut Vec<TurnSpec>) -> bool {
     move_try_sparse(base, wit, end, o, k, decided, fast, raw, base_t, out, false) != 0
+}
+
+/// (2026-11-16) [`move_try_into`]'s verdict and its witness as edits of `wit` (`moves` writes), not built.
+pub(crate) fn move_try_edits(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb, fast: Option<Bb>, raw: Option<Bb>, base_t: &mut Option<Bb>) -> Option<Edits> {
+    let mut e = Edits::new();
+    move_try_core::<false>(base, wit, end, o, k, decided, fast, raw, base_t, &mut e).map(|_| e)
 }
 
 /// (2026-11-16) [`move_try_into`]: 0 failed, 1 witness pushed; with `swap_ok`, 2 when the witness is `wit` with
