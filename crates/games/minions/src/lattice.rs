@@ -2793,6 +2793,7 @@ impl Lattice {
                 }
             }
         }
+        crate::steps::cand_log::recycle(logs);
         // (2026-11-15) sort an index permutation, not the 300-byte (Kid, TurnSpec) tuples (callgrind: the sort and
         // its element moves were ~10% of tier-2 instructions on 10x10); iteration order is unchanged
         // packed (var, choice, index) keys: the comparisons read no kid
@@ -2997,6 +2998,7 @@ impl Lattice {
                 }
             }
         }
+        crate::steps::recycle_wits(wits);
         Ok(alive)
     }
 

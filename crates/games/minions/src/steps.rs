@@ -1392,7 +1392,7 @@ impl StepState {
         let dec: &[u8] = &self.friends[..=self.idx];
         // (2026-11-15) at most one option per reachable hex: allocate once (300-byte witnesses were regrown)
         let cap = reach.count_ones() as usize;
-        let (mut out, mut ws) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
+        let (mut out, mut ws) = (Vec::with_capacity(cap), wit_vec(cap));
         let wk = match wit.moves[c as usize] {
             NO_MOVE => 0,
             k => k,
@@ -2894,6 +2894,36 @@ pub mod prof {
 
 /// Per-candidate outcomes of the option checks, logged while a lattice
 /// prepares a node (`cand_log::on`), for `lattice.rs`'s cost breakdown.
+thread_local! {
+    static WIT_SPARE: std::cell::RefCell<Vec<Vec<TurnSpec>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// (2026-11-16) An empty witness list with room for `cap`, from the recycled ones when there is one
+/// ([`recycle_wits`]; an allocation per option query, freed after its prepare, before).
+pub(crate) fn wit_vec(cap: usize) -> Vec<TurnSpec> {
+    match WIT_SPARE.with(|p| p.borrow_mut().pop()) {
+        Some(mut v) => {
+            v.reserve(cap);
+            v
+        }
+        None => Vec::with_capacity(cap),
+    }
+}
+
+/// (2026-11-16) Witness lists back for [`wit_vec`] (emptied; at most 64 kept per thread).
+pub(crate) fn recycle_wits(lists: Vec<Vec<TurnSpec>>) {
+    WIT_SPARE.with(|p| {
+        let mut p = p.borrow_mut();
+        for mut l in lists {
+            if p.len() >= 64 {
+                break;
+            }
+            l.clear();
+            p.push(l);
+        }
+    });
+}
+
 pub mod cand_log {
     use std::cell::{Cell, RefCell};
 
@@ -2932,6 +2962,7 @@ pub mod cand_log {
     thread_local! {
         static ON: Cell<bool> = const { Cell::new(false) };
         static LOG: RefCell<Vec<(u8, u8, u32)>> = const { RefCell::new(Vec::new()) };
+        static SPARE: RefCell<Vec<Vec<(u8, u8, u32)>>> = const { RefCell::new(Vec::new()) };
     }
 
     pub fn on(v: bool) {
@@ -2986,11 +3017,30 @@ pub mod cand_log {
     /// The entries logged since the last take: (choice, class, clock ticks).
     pub fn take() -> Vec<(u8, u8, u32)> {
         // (2026-11-15) the next variable's log starts at the size this one reached (it regrew from empty each time)
+        // (2026-11-16) from the recycled logs when there is one (an allocation and a free per variable before)
+        let spare = SPARE.with(|p| p.borrow_mut().pop());
         LOG.with(|l| {
             let mut l = l.borrow_mut();
-            let cap = l.capacity().max(8);
-            std::mem::replace(&mut *l, Vec::with_capacity(cap))
+            let next = match spare {
+                Some(v) => v,
+                None => Vec::with_capacity(l.capacity().max(8)),
+            };
+            std::mem::replace(&mut *l, next)
         })
+    }
+
+    /// (2026-11-16) Logs [`take`] handed out, back for reuse (emptied; at most 64 kept per thread).
+    pub fn recycle<T>(logs: Vec<(T, Vec<(u8, u8, u32)>)>) {
+        SPARE.with(|p| {
+            let mut p = p.borrow_mut();
+            for (_, mut l) in logs {
+                if p.len() >= 64 {
+                    break;
+                }
+                l.clear();
+                p.push(l);
+            }
+        });
     }
 }
 
