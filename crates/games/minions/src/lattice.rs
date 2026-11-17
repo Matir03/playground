@@ -1350,6 +1350,12 @@ pub struct Lattice {
     /// (2026-11-15) Per 64 log entries: which are [`Tag::Nop`]s, which are [`Tag::VlDownC`]s, and the least `x` of
     /// those VlDownCs (cache scans step over both by bit iteration: 68% of the entries they visited).
     dskip: Vec<(u64, u64, u32)>,
+    /// (2026-11-16) Per 64 log entries: how many live entries (neither [`Tag::Nop`] nor [`Tag::VlDownC`]) show each
+    /// [`low_sig`] code in each of the four lanes (index `4 * lane + code`), and those nonzero as bits. A cache whose
+    /// node knows a lane where no live entry of a block holds its value or unknown skips the block when none of the
+    /// block's VlDownCs is due to it: each entry it would visit fails the signature test (blocks failing whole held
+    /// 90% of those failures).
+    dlane: Vec<([u8; 16], u16)>,
     /// Bumped when the log is cleared (every cache goes stale).
     depoch: u32,
     /// The sequence number of `dlog[0]` (entries are numbered across
@@ -1397,6 +1403,24 @@ fn low_sig(k: &Key) -> u8 {
         s |= c.min(3) << (2 * v);
     }
     s
+}
+
+/// (2026-11-16) Count a live log entry with signature `sig` into (or out of) its block's lane counts
+/// ([`Lattice::dlane`]), keeping the nonzero bits.
+#[inline]
+fn lane_count(b: &mut ([u8; 16], u16), sig: u8, add: bool) {
+    for l in 0..4 {
+        let i = 4 * l + ((sig >> (2 * l)) & 3) as usize;
+        if add {
+            b.0[i] += 1;
+            b.1 |= 1 << i;
+        } else {
+            b.0[i] -= 1;
+            if b.0[i] == 0 {
+                b.1 &= !(1 << i);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
@@ -2181,6 +2205,7 @@ impl Lattice {
             incremental: std::env::var("LATTICE_INCREMENTAL").map_or(true, |v| v != "0"),
             dlog: Vec::new(),
             dskip: Vec::new(),
+            dlane: Vec::new(),
             depoch: 0,
             dseq0: 0,
             kdeath: HashMap::default(),
@@ -3453,8 +3478,12 @@ impl Lattice {
         self.clear_log_if_full();
         if self.dlog.len() % 64 == 0 {
             self.dskip.push((0, 0, u32::MAX));
+            self.dlane.push(([0; 16], 0));
         }
         let sig = low_sig(&self.nodes[x as usize].key);
+        if let Some(b) = self.dlane.last_mut() {
+            lane_count(b, sig, true);
+        }
         self.dlog.push(Delta {
             node: x,
             x: val,
@@ -3471,6 +3500,7 @@ impl Lattice {
             self.dseq0 += self.dlog.len() as u64;
             self.dlog.clear();
             self.dskip.clear();
+            self.dlane.clear();
             self.kdeath.clear();
             self.dsnap.clear();
             self.depoch = self.depoch.wrapping_add(1);
@@ -3865,12 +3895,36 @@ impl Lattice {
         };
         // (2026-11-15) the entries by bit iteration over [`Lattice::dskip`]: no Nop, and a VlDownC only when this
         // cache read its VlUp (x < start; else the pair cancels for it)
+        // (2026-11-16) per known lane of P: the codes an entry must show there to pass (P's or unknown), and the
+        // lanes' low nibble bits ([`Lattice::dlane`])
+        let (lane_need, lane_low) = {
+            let (mut need, mut low) = (0u16, 0u16);
+            for l in 0..4 {
+                if (pknown >> (2 * l)) & 3 == 3 {
+                    need |= (1 << (4 * l + ((psig >> (2 * l)) & 3) as usize)) | (1 << (4 * l + 3));
+                    low |= 1 << (4 * l);
+                }
+            }
+            (need, low)
+        };
         let len = self.dlog.len();
         let mut wi = start / 64;
         while wi * 64 < len {
             let (nop, dc, minx) = self.dskip[wi];
             let base = wi * 64;
+            let lx = self.dlane[wi].1 & lane_need;
             wi += 1;
+            if (lx | lx >> 1 | lx >> 2 | lx >> 3) & lane_low != lane_low && (dc == 0 || minx as usize >= start) {
+                #[cfg(debug_assertions)]
+                for d in &self.dlog[base.max(start)..(base + 64).min(len)] {
+                    let u = d.sig & (d.sig >> 1) & 0x55;
+                    debug_assert!(
+                        matches!(d.tag, Tag::Nop | Tag::VlDownC) || (d.sig ^ psig) & pknown & !(u | u << 1) != 0,
+                        "a skipped log block holds a passing entry"
+                    );
+                }
+                continue;
+            }
             let mut m: u64 = !0;
             if base < start {
                 m &= !0u64 << (start - base);
@@ -5278,6 +5332,10 @@ impl Lattice {
                     self.dlog[last].tag = Tag::VlDownC;
                     self.dlog[last].x = p as u32;
                     self.dskip[p / 64].0 |= 1 << (p % 64);
+                    // (both leave the live lane counts)
+                    let (sp, sl) = (self.dlog[p].sig, self.dlog[last].sig);
+                    lane_count(&mut self.dlane[p / 64], sp, false);
+                    lane_count(&mut self.dlane[last / 64], sl, false);
                     let w = &mut self.dskip[last / 64];
                     w.1 |= 1 << (last % 64);
                     w.2 = w.2.min(p as u32);
