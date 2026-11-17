@@ -193,7 +193,7 @@ const fn build_move_dest() -> [[u8; N_OFFSETS]; NUM_CELLS] {
 
 /// (2026-11-16) `repr(C)`: the arrays in declaration order, so a spec's bytes are moves, targets, spawns (the lattice's
 /// witness diffs index them as `array * NUM_CELLS + cell`).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Eq)]
 #[repr(C)]
 pub struct TurnSpec {
     /// Offset index into [`OFFSETS`] for the unit here, or [`NO_MOVE`].
@@ -202,6 +202,24 @@ pub struct TurnSpec {
     pub targets: [u8; NUM_CELLS],
     /// 0 = nothing, else `unit as u8` (1..=5) to create here.
     pub spawns: [u8; NUM_CELLS],
+}
+
+impl TurnSpec {
+    /// (2026-11-16) The spec's bytes: moves, targets, spawns (`repr(C)`, three u8 arrays, no padding).
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8; 3 * NUM_CELLS] {
+        const _: () = assert!(std::mem::size_of::<TurnSpec>() == 3 * NUM_CELLS && std::mem::align_of::<TurnSpec>() == 1);
+        // SAFETY: three u8 arrays in declaration order (repr(C); size and alignment asserted): every byte initialized.
+        unsafe { &*(self as *const TurnSpec as *const [u8; 3 * NUM_CELLS]) }
+    }
+}
+
+/// (2026-11-16) Equal iff all three arrays are (the derived one): one 300-byte compare instead of three calls.
+impl PartialEq for TurnSpec {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
 }
 
 impl Default for TurnSpec {

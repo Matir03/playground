@@ -801,9 +801,7 @@ fn spec_arr(t: &mut TurnSpec, a: usize) -> &mut [u8; NUM_CELLS] {
 /// (2026-11-16) A witness's bytes, for whole-spec compares (one memcmp instead of one per array).
 #[inline]
 fn spec_bytes(s: &TurnSpec) -> &[u8; 3 * NUM_CELLS] {
-    const _: () = assert!(std::mem::size_of::<TurnSpec>() == 3 * NUM_CELLS && std::mem::align_of::<TurnSpec>() == 1);
-    // SAFETY: TurnSpec is three u8 arrays (size and alignment asserted): no padding, every byte initialized.
-    unsafe { &*(s as *const TurnSpec as *const [u8; 3 * NUM_CELLS]) }
+    s.as_bytes()
 }
 
 /// [`spec_diff`] against `base` with one byte overridden (`(array, cell, value)`; arrays moves, targets, spawns);
