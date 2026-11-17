@@ -4739,7 +4739,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         crate::t2route::ROUTE_STATS[1].load(Relaxed),
         crate::t2route::ROUTE_STATS[2].load(Relaxed) as f64 * 1e-9
     );
-    {
+    if crate::lattice::census_on() {
         let c = &crate::lattice::EXP_CENSUS;
         let g = |s: usize, b: usize| c[s][b].load(Relaxed);
         eprintln!(

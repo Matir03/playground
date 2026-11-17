@@ -1917,6 +1917,12 @@ fn shadow_finish(key: &Key, plans: &mut Vec<ShadowPlan>) {
     }
 }
 
+/// (2026-11-17) [`EXP_CENSUS`] is taken only under `LATTICE_EXP_CENSUS=1`.
+pub fn census_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("LATTICE_EXP_CENSUS").is_ok_and(|v| v == "1"))
+}
+
 /// Expansion census at lattice drop (2026-11-04, for routing tier 2 between the NNUE and the GPU): expanded nodes
 /// by stage (fates, moves, spawns, other) x (no child created, only top-prior children created, some
 /// non-top child created).
@@ -1940,7 +1946,9 @@ impl Drop for Lattice {
                 crate::tally::add(crate::tally::PBY + 4 + c, 1);
             }
         }
-        for n in &self.nodes {
+        // (2026-11-17) opt-in: it re-read every expanded node's kids, cold by the time the lattice drops (13.5% of the
+        // tier-2 bench's simulated last-level read misses)
+        for n in self.nodes.iter().filter(|_| census_on()) {
             if !n.expanded || n.kids.is_empty() {
                 continue;
             }
@@ -1996,26 +2004,63 @@ impl Drop for Lattice {
         crate::tally::add_signed(crate::tally::LIVE + 3, -self.nodes.iter().map(|n| n.wit_ex.len() as i64).sum::<i64>());
         // (2026-11-16) the node vector, emptied, for this thread's next lattice (each regrew from empty by 1.25x,
         // copying ~4x its final size: ~0.8% of tier-2 instructions); one spare per thread (the latest), at most
-        // NODE_POOL_BYTES, cut to 1.25x this lattice's nodes (the slack push_node's growth leaves)
-        let n = self.nodes.len();
-        let mut v = std::mem::take(&mut self.nodes);
-        v.clear();
-        let keep = n + n / 4 + 8;
-        if v.capacity() > keep {
-            v.shrink_to(keep);
+        // NODE_POOL_BYTES. (2026-11-17) Every large per-lattice vector too, at the capacity it reached (a small
+        // lattice no longer shrinks it for the next large one): their regrowth copied each into fresh memory, ~16% of
+        // the tier-2 bench's simulated last-level write misses.
+        fn keep<T>(mut v: Vec<T>, cap_bytes: usize) -> Vec<T> {
+            v.clear();
+            if v.capacity() * std::mem::size_of::<T>() > cap_bytes {
+                return Vec::new();
+            }
+            v
         }
-        if v.capacity() * std::mem::size_of::<LNode>() <= NODE_POOL_BYTES {
-            NODE_POOL.with(|p| *p.borrow_mut() = v);
+        let mut cidx = std::mem::take(&mut self.cidx);
+        let mut cidx_bytes = cidx.capacity() * 24;
+        for row in &mut cidx {
+            cidx_bytes += row.capacity() * 24;
+            for v in row.iter_mut() {
+                cidx_bytes += v.capacity() * 4;
+                v.clear();
+            }
         }
+        if cidx_bytes > LAT_POOL_BYTES {
+            cidx = Vec::new();
+        }
+        let b = LatBufs {
+            nodes: keep(std::mem::take(&mut self.nodes), NODE_POOL_BYTES),
+            touched: keep(std::mem::take(&mut self.touched), LAT_POOL_BYTES),
+            tkeys: keep(std::mem::take(&mut self.tkeys), LAT_POOL_BYTES),
+            tsig: keep(std::mem::take(&mut self.tsig), LAT_POOL_BYTES),
+            cidx,
+            dlog: keep(std::mem::take(&mut self.dlog), LAT_POOL_BYTES),
+            dskip: keep(std::mem::take(&mut self.dskip), LAT_POOL_BYTES),
+            dlane: keep(std::mem::take(&mut self.dlane), LAT_POOL_BYTES),
+        };
+        LAT_POOL.with(|p| *p.borrow_mut() = b);
     }
 }
 
-/// The largest node vector [`NODE_POOL`] keeps.
+/// The largest node vector [`LAT_POOL`] keeps.
 const NODE_POOL_BYTES: usize = 32 << 20;
+/// (2026-11-17) The largest of each other vector [`LAT_POOL`] keeps.
+const LAT_POOL_BYTES: usize = 8 << 20;
+
+/// (2026-11-17) A dropped lattice's emptied large vectors (capacity kept), for the thread's next [`Lattice::new`].
+#[derive(Default)]
+struct LatBufs {
+    nodes: Vec<LNode>,
+    touched: Vec<u32>,
+    tkeys: Vec<Key>,
+    tsig: Vec<u8>,
+    cidx: Vec<Vec<Vec<u32>>>,
+    dlog: Vec<Delta>,
+    dskip: Vec<(u64, u64, u32)>,
+    dlane: Vec<([u8; 16], u16)>,
+}
 
 thread_local! {
-    /// (2026-11-16) A dropped lattice's emptied node vector, for the thread's next [`Lattice::new`].
-    static NODE_POOL: std::cell::RefCell<Vec<LNode>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// (2026-11-16) One spare set of [`LatBufs`] per thread (the latest dropped lattice's).
+    static LAT_POOL: std::cell::RefCell<LatBufs> = std::cell::RefCell::new(LatBufs::default());
 }
 
 /// Memory accounting categories ([`Lattice::mem`]): node structs, state
@@ -2148,15 +2193,17 @@ impl Lattice {
     /// [`StepState::begin`]).
     pub fn new(start: StepState) -> Result<Self> {
         crate::tally::add_signed(crate::tally::LIVE + 0, 1);
+        let bufs = LAT_POOL.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        debug_assert!(bufs.nodes.is_empty() && bufs.touched.is_empty() && bufs.dlog.is_empty());
         let mut l = Lattice {
             start: start.clone(),
-            nodes: NODE_POOL.with(|p| std::mem::take(&mut *p.borrow_mut())),
+            nodes: bufs.nodes,
             arena: Arena::new(),
             index: KeyIndex::default(),
-            touched: Vec::new(),
-            tkeys: Vec::new(),
-            tsig: Vec::new(),
-            cidx: Vec::new(),
+            touched: bufs.touched,
+            tkeys: bufs.tkeys,
+            tsig: bufs.tsig,
+            cidx: bufs.cidx,
             cidx_n: 0,
             var_of: [u8::MAX; NUM_CELLS],
             n_fm: 0,
@@ -2204,9 +2251,9 @@ impl Lattice {
             fresh_ret: false,
             fresh_div: 0,
             incremental: std::env::var("LATTICE_INCREMENTAL").map_or(true, |v| v != "0"),
-            dlog: Vec::new(),
-            dskip: Vec::new(),
-            dlane: Vec::new(),
+            dlog: bufs.dlog,
+            dskip: bufs.dskip,
+            dlane: bufs.dlane,
             depoch: 0,
             dseq0: 0,
             kdeath: HashMap::default(),
