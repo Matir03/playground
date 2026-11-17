@@ -1267,7 +1267,7 @@ impl Worker<'_> {
         }
         let cap = u32::from(crate::game::MAX_TURNS);
         let left = geometric_median(&mut self.rng, self.cfg.turns_left_median, cap - 1);
-        let mut real = if s.flipped { s.base.rotated() } else { (*s.base).clone() };
+        let mut real = if s.flipped { s.base.rotated() } else { s.base.state.clone() };
         let mut t = cap - left;
         if (t + u32::from(real.turn)) % 2 == 1 {
             // Up or down a turn at random (2026-11-13: always down skewed the turns left, 1 -> 2 had twice its share).
@@ -1289,7 +1289,7 @@ impl Worker<'_> {
         if d == 0 {
             return s;
         }
-        let mut real = if s.flipped { s.base.rotated() } else { (*s.base).clone() };
+        let mut real = if s.flipped { s.base.rotated() } else { s.base.state.clone() };
         let side = usize::from(d < 0);
         real.money[side] = real.money[side].saturating_add(d.unsigned_abs() as u16);
         for h in real.nw_hist.iter_mut() {
@@ -2355,7 +2355,7 @@ impl Worker<'_> {
             });
         for (k, &c) in nd.children.iter().enumerate() {
             let ch = &t1.nodes[c as usize];
-            crate::lview::decl_features(&nd.state, &ch.state.done, &mut act, &mut sc);
+            crate::lview::decl_features(&nd.state, ch.state.done(), &mut act, &mut sc);
             let sv = match &smooth {
                 Some(s) => s[k],
                 None => lat.nodes[ch.sink as usize].value.unwrap_or(f32::NAN),
@@ -3618,7 +3618,7 @@ impl Worker<'_> {
                 if let Some((l, n)) = l {
                     decls.push(crate::lview::decl_state(
                         &l.start,
-                        &l.nodes[n as usize].state().done,
+                        l.nodes[n as usize].state().done(),
                     ));
                     en_idx.push(k);
                 }

@@ -7454,7 +7454,7 @@ pub(crate) mod tests {
                 let base = &l.start.base;
                 let full = crate::steps::exact_realize(
                     base,
-                    &s.state().done,
+                    s.state().done(),
                     base.side_bb(0),
                     base.side_bb(1),
                     5_000_000,
@@ -7516,7 +7516,7 @@ pub(crate) mod tests {
                     }
                     let s = &l.nodes[sink as usize];
                     let base = &l.start.base;
-                    let full = crate::steps::exact_realize(base, &s.state().done, base.side_bb(0), base.side_bb(1), 5_000_000);
+                    let full = crate::steps::exact_realize(base, s.state().done(), base.side_bb(0), base.side_bb(1), 5_000_000);
                     eprintln!(
                         "descent {i} (follow {}): sink {sink} in {:.2}s, +{} dead, realizes {}; {:?}",
                         i >= plain,

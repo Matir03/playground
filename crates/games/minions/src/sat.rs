@@ -987,7 +987,7 @@ mod tests {
             // probability p (both sides alike): denser boards than self-play reaches, for the encoding's scaling.
             let fill: f64 = std::env::var("SAT_HUNT_FILL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
             if fill > 0.0 {
-                let base = std::sync::Arc::make_mut(&mut base);
+                let base = &mut std::sync::Arc::make_mut(&mut base).state;
                 let pieces: Vec<u8> = (0..NUM_CELLS)
                     .filter(|&c| base.cells[c] != 0 && !base.piece_at(c as u8).unwrap().1.stats().necromancer)
                     .map(|c| base.cells[c])

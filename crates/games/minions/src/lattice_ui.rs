@@ -470,13 +470,13 @@ pub fn plan(
     let s = s.lock().unwrap();
     LAST_SEAT.store(s.id, Relaxed);
     if let Some(end) = &s.kill {
-        return Ok((crate::steps::turn_actions(real, &end.done)?, 1.0));
+        return Ok((crate::steps::turn_actions(real, end.done())?, 1.0));
     }
     let t = s.t.as_ref().expect("searched");
     let c = s
         .chosen
         .ok_or_else(|| anyhow::anyhow!("no turn found\n{}", real.render()))?;
-    let actions = crate::steps::turn_actions(real, &t.nodes[c as usize].state.done)?;
+    let actions = crate::steps::turn_actions(real, t.nodes[c as usize].state.done())?;
     Ok((actions, 2.0 * t.root_value() - 1.0))
 }
 
@@ -564,7 +564,7 @@ pub(crate) fn board_hex(s: &MinionsState) -> String {
 /// `to`, played out.
 pub(crate) fn post_position(from: &StepState, to: &StepState) -> Option<MinionsState> {
     let mut s = from.real_base();
-    for m in &crate::steps::turn_actions(&s, &to.done).ok()? {
+    for m in &crate::steps::turn_actions(&s, to.done()).ok()? {
         s = Minions::apply(&s, m);
     }
     Some(s)
@@ -573,7 +573,7 @@ pub(crate) fn post_position(from: &StepState, to: &StepState) -> Option<MinionsS
 pub(crate) fn turn_label(from: &StepState, to: &StepState) -> String {
     use crate::map::cell_name;
     let real = from.real_base();
-    let Ok(actions) = crate::steps::turn_actions(&real, &to.done) else {
+    let Ok(actions) = crate::steps::turn_actions(&real, to.done()) else {
         return "?".to_string();
     };
     let letter = |u: crate::units::Unit| u.stats().ch.to_ascii_uppercase();

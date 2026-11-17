@@ -84,20 +84,34 @@ pub(crate) enum Known {
 /// The lattice's knowledge per choice of the current variable.
 pub(crate) type Oracle<'a> = &'a dyn Fn(u8) -> Known;
 
+/// (2026-11-17) A turn's start position and the declaration that led to it ([`StepState::base`]); derefs to the
+/// position. No `PartialEq`: compare `.state`.
+#[derive(Clone, Debug)]
+pub struct TurnBase {
+    pub state: MinionsState,
+    /// The complete declaration of the turn that led to this one, in that turn's canonical frame (empty at a tree's
+    /// start): what [`turn_actions`] turns back into atomic moves.
+    pub done: TurnSpec,
+}
+
+impl std::ops::Deref for TurnBase {
+    type Target = MinionsState;
+    #[inline]
+    fn deref(&self) -> &MinionsState {
+        &self.state
+    }
+}
+
 /// One turn under construction.
 #[derive(Clone, Debug)]
 pub struct StepState {
-    /// Start-of-turn position, canonical (mover = side 0).
-    /// Shared (2026-11-04 node slimming): every state of a turn has the same one.
-    pub base: std::sync::Arc<MinionsState>,
+    /// Start-of-turn position, canonical (mover = side 0), with the declaration that led to it ([`Self::done`]).
+    /// Shared (2026-11-04 node slimming): every state of a turn has the same one. (2026-11-17) One Arc for both
+    /// (they are replaced together): half the reference counting per state copy.
+    pub base: std::sync::Arc<TurnBase>,
     /// Whether `base` is the real position rotated (the real mover is side 1).
     pub flipped: bool,
     pub spec: TurnSpec,
-    /// The complete declaration of the turn that led to this one, in that
-    /// turn's canonical frame (empty at a tree's start): what
-    /// [`turn_actions`] turns back into atomic moves.
-    /// Shared: every state of a turn has the same one.
-    pub done: std::sync::Arc<TurnSpec>,
     pub enemies: crate::arena::CellList,
     pub friends: crate::arena::CellList,
     pub spawn_cells: crate::arena::CellList,
@@ -251,13 +265,23 @@ fn side_bb(s: &MinionsState, side: u8) -> Bb {
 impl StepState {
     /// The step tree of the turn starting at `real` (any seat to move).
     pub fn begin(real: &MinionsState, salt: u64) -> Self {
+        Self::begin_after(real, salt, TurnSpec::empty())
+    }
+
+    /// The complete declaration of the turn that led to this one (see [`TurnBase::done`]).
+    #[inline]
+    pub fn done(&self) -> &TurnSpec {
+        &self.base.done
+    }
+
+    /// (2026-11-17) [`Self::begin`] with `done` as the declaration that led here.
+    pub fn begin_after(real: &MinionsState, salt: u64, done: TurnSpec) -> Self {
         let flipped = real.side == 1;
         let base = real.canonical();
         let mut s = Self {
-            base: std::sync::Arc::new(base),
+            base: std::sync::Arc::new(TurnBase { state: base, done }),
             flipped,
             spec: TurnSpec::empty(),
-            done: std::sync::Arc::new(TurnSpec::empty()),
             enemies: crate::arena::CellList::new(),
             friends: crate::arena::CellList::new(),
             spawn_cells: crate::arena::CellList::new(),
@@ -315,7 +339,7 @@ impl StepState {
         if self.flipped {
             self.base.rotated()
         } else {
-            (*self.base).clone()
+            self.base.state.clone()
         }
     }
 
@@ -352,8 +376,7 @@ impl StepState {
     fn next_turn(&mut self, next: MinionsState) {
         let real = if self.flipped { next.rotated() } else { next };
         let done = self.spec;
-        *self = StepState::begin(&real, self.salt);
-        self.done = std::sync::Arc::new(done);
+        *self = StepState::begin_after(&real, self.salt, done);
     }
 
     /// Realize the fates and moves. On success moves to `Spawns` (or on to the
@@ -367,8 +390,7 @@ impl StepState {
             if post.winner != 0 {
                 let real = if self.flipped { post.rotated() } else { post };
                 let done = self.spec;
-                *self = StepState::begin(&real, self.salt);
-                self.done = std::sync::Arc::new(done);
+                *self = StepState::begin_after(&real, self.salt, done);
             } else {
                 self.next_turn(post);
             }
@@ -715,7 +737,7 @@ impl StepState {
     #[inline(always)]
     fn keep_ictx(&self, c: &mut StepState, ictx: Option<std::sync::Arc<MinionsState>>, w: &TurnSpec) {
         // only while the child is in the same turn with that witness (settling may start the next turn)
-        if ictx.is_some() && (std::sync::Arc::ptr_eq(&c.base, &self.base) || *c.base == *self.base) && c.witness == *w {
+        if ictx.is_some() && (std::sync::Arc::ptr_eq(&c.base, &self.base) || c.base.state == self.base.state) && c.witness == *w {
             c.ictx = ictx;
         }
     }
@@ -789,7 +811,7 @@ impl StepState {
         let mut h = key_hasher();
         self.base.key().hash(&mut h);
         self.flipped.hash(&mut h);
-        for t in [&self.spec, &*self.done, &self.witness] {
+        for t in [&self.spec, self.done(), &self.witness] {
             t.moves.hash(&mut h);
             t.targets.hash(&mut h);
             t.spawns.hash(&mut h);
@@ -831,7 +853,6 @@ impl StepState {
             base: self.base.clone(),
             flipped: self.flipped,
             spec: self.spec,
-            done: self.done.clone(),
             enemies: self.enemies.clone(),
             friends: self.friends.clone(),
             spawn_cells: self.spawn_cells.clone(),
@@ -993,7 +1014,6 @@ impl StepState {
         self.base.clone_from(&src.base);
         self.flipped = src.flipped;
         self.spec = src.spec;
-        self.done.clone_from(&src.done);
         self.enemies.clone_from(&src.enemies);
         self.friends.clone_from(&src.friends);
         self.spawn_cells.clone_from(&src.spawn_cells);
@@ -1056,7 +1076,6 @@ impl StepState {
             base: self.base.clone(),
             flipped: self.flipped,
             spec: self.spec,
-            done: self.done.clone(),
             enemies: self.enemies.clone(),
             friends: self.friends.clone(),
             spawn_cells: self.spawn_cells.clone(),
@@ -1111,8 +1130,7 @@ impl StepState {
                         if post.winner != 0 {
                             let real = if self.flipped { post.rotated() } else { post };
                             let done = self.witness;
-                            *self = StepState::begin(&real, self.salt);
-                            self.done = std::sync::Arc::new(done);
+                            *self = StepState::begin_after(&real, self.salt, done);
                         }
                     }
                 }
@@ -2111,7 +2129,7 @@ impl StepState {
     /// Whether the turn that led to this state (its `done` spec, in the
     /// parent's frame) realizes from `parent`, the turn start it was declared at.
     pub fn turn_realizes_from(&self, parent: &StepState) -> bool {
-        attack_part(&parent.base, &self.done).is_some()
+        attack_part(&parent.base, self.done()).is_some()
     }
 
     /// A turn completed by [`Self::raw_step_assumed`] counted its attack
@@ -2120,10 +2138,10 @@ impl StepState {
         if parent.base.turn == 0 || self.is_terminal() {
             return;
         }
-        if let Some(real) = attack_part(&parent.base, &self.done) {
+        if let Some(real) = attack_part(&parent.base, self.done()) {
             let assumed = parent.base.ply + 1;
             let ply = self.base.ply + real.ply - assumed;
-            std::sync::Arc::make_mut(&mut self.base).ply = ply;
+            std::sync::Arc::make_mut(&mut self.base).state.ply = ply;
         }
     }
 
@@ -2153,7 +2171,7 @@ impl StepState {
     /// The projected position and decision markers.
     pub fn view(&self) -> View {
         let mut v = View {
-            board: (*self.base).clone(),
+            board: self.base.state.clone(),
             dec_friend: 0,
             dec_enemy: 0,
             dec_spawn: 0,
@@ -6805,7 +6823,7 @@ mod tests {
                 let turn_no = s.base.turn;
                 s = s.child(ch[rng.gen_range(0..ch.len())]);
                 if s.flipped != before || s.is_terminal() || s.base.turn != turn_no {
-                    let acts = turn_actions(&real, &s.done).unwrap();
+                    let acts = turn_actions(&real, s.done()).unwrap();
                     let mut r = real.clone();
                     for a in &acts {
                         assert!(Minions::is_legal(&r, a), "illegal {a:?} in turn {turns}");

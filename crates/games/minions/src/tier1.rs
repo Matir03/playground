@@ -2204,7 +2204,7 @@ impl Tier1 {
                         let fresh = !self.nodes[wt as usize].children.iter().any(|&c| {
                             let cn = &self.nodes[c as usize];
                             cn.sink == sink
-                                || (cn.state.flipped == to.flipped && cn.state.base == to.base)
+                                || (cn.state.flipped == to.flipped && cn.state.base.state == to.base.state)
                         });
                         if WIDEN_DUMP.lock().unwrap().is_some() {
                             self.dump_widen(wt, &vis.trace, Some((value, fresh)));
@@ -2695,7 +2695,7 @@ impl Tier1 {
                         R::Sink(t, n) => {
                             let l = self.lattice(t);
                             let s = &l.nodes[n as usize].state();
-                            Some((t, n, crate::lview::decl_state(&l.start, &s.done)))
+                            Some((t, n, crate::lview::decl_state(&l.start, s.done())))
                         }
                         _ => None,
                     })
@@ -3077,7 +3077,7 @@ impl Tier1 {
                     R::Sink(t, n) => {
                         let l = self.lattice(t);
                         let s = &l.nodes[n as usize].state();
-                        Some((t, n, crate::lview::decl_state(&l.start, &s.done)))
+                        Some((t, n, crate::lview::decl_state(&l.start, s.done())))
                     }
                     _ => None,
                 })
