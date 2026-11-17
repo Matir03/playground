@@ -3313,6 +3313,9 @@ impl Worker<'_> {
                 self.finish_pending(salt, &last, v)?;
             }
             out.extend(self.fresh()?);
+        } else if first_turn_only() {
+            // LATGEN_FIRST_TURN_ONLY: the game ends after its one searched turn
+            out.extend(self.fresh()?);
         } else if self.cfg.keep_tree {
             // The played turn's search goes on as the next turn's (its
             // visits count toward the next budget).
