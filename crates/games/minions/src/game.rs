@@ -560,6 +560,21 @@ impl MinionsState {
         self.move_target_bb_in(from, self.side_bb(1 - side), self.empty_bb())
     }
 
+    /// (2026-11-16) [`Self::move_target_bb`] before the empty-cell mask: the cells the unit's flood fill reaches
+    /// (it changes only with the enemies, not when friends move).
+    pub fn move_reach_raw(&self, from: u8) -> crate::bitboard::Bb {
+        let Some((side, unit)) = self.piece_at(from) else {
+            return 0;
+        };
+        let stats = unit.stats();
+        let pass = if stats.flying {
+            crate::bitboard::FULL
+        } else {
+            !self.side_bb(1 - side)
+        };
+        crate::bitboard::reachable(crate::bitboard::bit(from), stats.speed, pass)
+    }
+
     /// [`Self::move_target_bb`] given the mover's enemies and the empty cells.
     /// A flood fill through cells that are empty or friendly (anything, if
     /// flying) -- the breadth-first search it replaced, three bitboard

@@ -2384,7 +2384,6 @@ fn root_of(base: &MinionsState) -> std::rc::Rc<Root> {
 /// actions; `Some(Err(reason))`: no completion exists; `None`: undecided. The turn start's [`Root`] is kept per
 /// thread.
 pub fn check(base: &MinionsState, spec: &TurnSpec, fated: &[u8], moved: &[u8]) -> Option<Result<(TurnSpec, Vec<MinionsMove>), Reason>> {
-    use std::sync::atomic::Ordering::Relaxed;
     let root = root_of(base);
     let q = query_from(&root, spec, fated, moved);
     match decide(&root, &q) {
@@ -2534,7 +2533,6 @@ fn ctx_put(key: u64, end: MinionsState) {
 /// The context of the witness `wit` at the canonical turn start `base`: cached, else rebuilt by [`decide`] on the
 /// complete declaration (None when that is not accepted, or `wit` kills the enemy necromancer).
 pub fn ctx_of(base: &MinionsState, wit: &TurnSpec) -> Option<MinionsState> {
-    use std::sync::atomic::Ordering::Relaxed;
     let key = ctx_key(base, wit);
     if let Some(e) = CTX.with(|c| c.borrow().get(&key).cloned()) {
         crate::tally::add(crate::tally::INC + 0, 1);
@@ -2592,7 +2590,6 @@ fn offset_to(from: u8, to: u8) -> u8 {
 /// a removal by attacks from friends standing next to it, then by friends that have not acted moving next to it and
 /// attacking (a non-lumbering one). Returns the child's witness and context.
 pub fn fate_try(wit: &TurnSpec, end: &MinionsState, c: u8, v: u8) -> Option<(TurnSpec, MinionsState)> {
-    use std::sync::atomic::Ordering::Relaxed;
     let (side, eu) = end.piece_at(c)?;
     if side == end.side {
         return None;
@@ -2708,11 +2705,12 @@ fn vacate(s: &mut MinionsState, w: &mut TurnSpec, base: &MinionsState, wit: &Tur
 /// plan: sound when `d` was empty at the turn start and is empty at the end (nobody entered it in between: a unit that
 /// enters a hex stays there) and `o` reaches `d` through the turn start's position (at the move's moment at most the
 /// same enemies stand). Friends never block friends, and nothing later needs the friend on `p`.
-fn relocate(s: &mut MinionsState, base: &MinionsState, o: u8, p: u8, d: u8) -> bool {
+fn relocate(s: &mut MinionsState, base: &MinionsState, o: u8, p: u8, d: u8, base_t: &mut Option<Bb>) -> bool {
     if s.pstate[p as usize] & crate::game::ATTACKED != 0 || s.piece_at(d).is_some() || base.piece_at(d).is_some() {
         return false;
     }
-    if !has(base.move_target_bb(o), d) {
+    // (2026-11-16) `base_t`: `o`'s targets at the turn start, the same for each of its candidates (kept by the caller)
+    if !has(*base_t.get_or_insert_with(|| base.move_target_bb(o)), d) {
         return false;
     }
     s.cells[d as usize] = s.cells[p as usize];
@@ -2742,7 +2740,22 @@ pub fn move_try_spec(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o:
         return Some(w);
     }
     let mut w = *wit;
-    move_try_core::<false>(base, wit, end, o, k, decided, None, &mut w).map(|_| w)
+    move_try_core::<false>(base, wit, end, o, k, decided, None, None, &mut None, &mut w).map(|_| w)
+}
+
+/// (2026-11-16) [`move_fast_targets`] and, when `o` is home and can move, its unmasked reach at the plan's end
+/// ([`MinionsState::move_reach_raw`]; the fast targets are it masked by the empty cells, plus `o`'s hex).
+pub fn move_fast_raw(wit: &TurnSpec, end: &MinionsState, o: u8) -> (Bb, Option<Bb>) {
+    if plan_pos(wit, o) != o {
+        return (0, None);
+    }
+    if !end.can_move_piece(o) {
+        return (bit(o), None);
+    }
+    let raw = end.move_reach_raw(o);
+    let f = bit(o) | raw & end.empty_bb();
+    debug_assert_eq!(f, move_fast_targets(wit, end, o));
+    (f, Some(raw))
 }
 
 /// The hexes [`move_try_spec`] accepts for `o` without a replay: none if the plan moves `o`; else its own hex and the
@@ -2756,7 +2769,7 @@ pub fn move_fast_targets(wit: &TurnSpec, end: &MinionsState, o: u8) -> Bb {
 
 pub fn move_try(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb) -> Option<(TurnSpec, MinionsState)> {
     let mut w = *wit;
-    move_try_core::<true>(base, wit, end, o, k, decided, None, &mut w).map(|s| (w, s.expect("state wanted")))
+    move_try_core::<true>(base, wit, end, o, k, decided, None, None, &mut None, &mut w).map(|s| (w, s.expect("state wanted")))
 }
 
 /// [`move_try`]'s witness alone, given `fast` = [`move_fast_targets`]`(wit, end, o)` when the caller has it
@@ -2764,15 +2777,16 @@ pub fn move_try(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, 
 /// flood fill); the end position is not built (the node-context path throws it away).
 pub fn move_try_f(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb, fast: Option<Bb>) -> Option<TurnSpec> {
     let mut w = *wit;
-    move_try_core::<false>(base, wit, end, o, k, decided, fast, &mut w).map(|_| w)
+    move_try_core::<false>(base, wit, end, o, k, decided, fast, None, &mut None, &mut w).map(|_| w)
 }
 
 /// (2026-11-16) [`move_try_f`] pushing its witness onto `out` (built in place there: one copy of the 300-byte
 /// witness per try instead of three per success); false (and `out` unchanged) when it fails.
-pub fn move_try_into(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb, fast: Option<Bb>, out: &mut Vec<TurnSpec>) -> bool {
+/// (2026-11-16) `raw`: [`move_fast_raw`]'s reach with `fast`; `base_t`: a per-unit cache for [`relocate`].
+pub fn move_try_into(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb, fast: Option<Bb>, raw: Option<Bb>, base_t: &mut Option<Bb>, out: &mut Vec<TurnSpec>) -> bool {
     out.push(*wit);
     let w = out.last_mut().expect("just pushed");
-    if move_try_core::<false>(base, wit, end, o, k, decided, fast, w).is_some() {
+    if move_try_core::<false>(base, wit, end, o, k, decided, fast, raw, base_t, w).is_some() {
         true
     } else {
         out.pop();
@@ -2783,8 +2797,7 @@ pub fn move_try_into(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o:
 /// [`move_try`] with the end position built only when `STATE` (same verdicts and witnesses either way).
 /// (2026-11-16) The witness is built in `w`, which holds `*wit` on entry (callers write it straight into their
 /// output; it was copied out through the return value before); on `None` it holds garbage.
-fn move_try_core<const STATE: bool>(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb, fast: Option<Bb>, w: &mut TurnSpec) -> Option<Option<MinionsState>> {
-    use std::sync::atomic::Ordering::Relaxed;
+fn move_try_core<const STATE: bool>(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb, fast: Option<Bb>, raw: Option<Bb>, base_t: &mut Option<Bb>, w: &mut TurnSpec) -> Option<Option<MinionsState>> {
     let d = MOVE_DEST[o as usize][k as usize];
     if d == NO_CELL {
         return None;
@@ -2799,7 +2812,7 @@ fn move_try_core<const STATE: bool>(base: &MinionsState, wit: &TurnSpec, end: &M
             w2.moves[o as usize] = 0;
             s = std::borrow::Cow::Owned(s2);
             *w = w2;
-        } else if k != 0 && relocate(s.to_mut(), base, o, p, d) {
+        } else if k != 0 && relocate(s.to_mut(), base, o, p, d, base_t) {
             // the plan's move goes to `d` instead, at the same moment
             w.moves[o as usize] = k;
             crate::tally::add(crate::tally::INC + 4, 1);
@@ -2848,6 +2861,19 @@ fn move_try_core<const STATE: bool>(base: &MinionsState, wit: &TurnSpec, end: &M
                     // it steps aside to an empty hex it can reach
                     s = std::borrow::Cow::Owned(Minions::apply(&s, &MinionsMove::Move { from: d, to: t }));
                     w.moves[d as usize] = offset_to(d, t);
+                    // (2026-11-16) from the plan's end (`o` home): a friend's step leaves `o`'s flood fill as it was
+                    // and empties `d`, so `o` reaches `d` iff its unmasked reach there holds it
+                    if let (Some(r), Some(_), true) = (raw, fast, p == o) {
+                        debug_assert_eq!(has(r, d), has(s.move_target_bb(o), d));
+                        if !has(r, d) {
+                            crate::tally::add(crate::tally::MOVE_PASS + 2, 1);
+                            return None;
+                        }
+                        let s = STATE.then(|| Minions::apply(&s, &MinionsMove::Move { from: o, to: d }));
+                        w.moves[o as usize] = k;
+                        crate::tally::add(crate::tally::INC + 4, 1);
+                        return Some(s);
+                    }
                 } else if s.cycle_ok(&[o, d]) {
                     let s = STATE.then(|| Minions::apply(&s, &MinionsMove::cycle(&[o, d])));
                     w.moves[o as usize] = k;

@@ -1401,6 +1401,8 @@ impl StepState {
             crate::tally::add(crate::tally::INC + 8, 1);
         }
         let mut fast_t: Option<Bb> = None;
+        // (2026-11-16) with fast_t: c's unmasked reach at the plan's end; c's targets at the turn start (relocations)
+        let (mut raw_t, mut base_t): (Option<Bb>, Option<Bb>) = (None, None);
         let own_ok = !is_pending(wit);
         // (2026-11-15) the candidate offsets as a mask from the reachable hexes (and the witness's own choice, which
         // passes without reach), walked in offset order: the same candidates as testing all 37 offsets
@@ -1476,7 +1478,16 @@ impl StepState {
             if let Some(end) = &ictx {
                 // (2026-11-15) the common append written straight into the output (each 300-byte witness was copied
                 // three or four times on its way there)
-                if nodectx_on() && has(*fast_t.get_or_insert_with(|| crate::legal::move_fast_targets(wit, end, c)), d) {
+                if nodectx_on()
+                    && has(
+                        *fast_t.get_or_insert_with(|| {
+                            let (f, r) = crate::legal::move_fast_raw(wit, end, c);
+                            raw_t = r;
+                            f
+                        }),
+                        d,
+                    )
+                {
                     crate::tally::add(crate::tally::INC + 4, 1);
                     match &mut sm {
                         // (2026-11-16) a nonzero offset swapped into the own witness: the swapped own witness itself
@@ -1503,7 +1514,7 @@ impl StepState {
                 }
                 // (2026-11-16) the node-context try builds its witness straight in `ws`
                 let ok = if nodectx_on() {
-                    let ok = crate::legal::move_try_into(&self.base, wit, end, c, k, decided, fast_t, &mut ws);
+                    let ok = crate::legal::move_try_into(&self.base, wit, end, c, k, decided, fast_t, raw_t, &mut base_t, &mut ws);
                     if ok {
                         crate::legal::inc_verify(&self.base, ws.last().expect("just pushed"));
                     }
