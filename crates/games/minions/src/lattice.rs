@@ -4497,39 +4497,73 @@ impl Lattice {
         // (2026-11-15) plus the second best's logp: a kid below it changes neither (exp is monotone), so its exp is
         // skipped
         // (2026-11-15) sized by the kid-variable mask (it grew one push at a time)
-        let mut vars: Vec<(f32, u8, u8, f32, f32, f32)> = Vec::with_capacity(node.kvars.count_ones() as usize);
+        // (2026-11-16) the second-best prior is exp of the second-best logp (exp is monotone: the largest exp is the
+        // exp of the largest logp), taken only for the variables the plan reaches; exp is taken per kid only for a
+        // new best candidate (above the best logp; an equal exp keeps the first kid, as before). Same plans.
+        let mut vars: Vec<(f32, u8, u8, f32, f32)> = Vec::with_capacity(node.kvars.count_ones() as usize);
         for k in node.kids.iter().filter(|k| !k.dead) {
             match vars.last_mut() {
                 Some(v) if v.1 == k.var => {
-                    if k.logp < v.5 {
+                    if k.logp <= v.4 {
                         continue;
                     }
-                    let p = k.logp.exp();
-                    if p > v.0 {
-                        v.4 = v.0;
-                        v.5 = v.3;
-                        v.0 = p;
-                        v.2 = k.choice;
-                        v.3 = k.logp;
-                    } else if p > v.4 {
-                        v.4 = p;
-                        v.5 = k.logp;
+                    if k.logp > v.3 {
+                        let p = k.logp.exp();
+                        if p > v.0 {
+                            v.4 = v.3;
+                            v.0 = p;
+                            v.2 = k.choice;
+                            v.3 = k.logp;
+                            continue;
+                        }
                     }
+                    v.4 = k.logp;
                 }
-                _ => vars.push((k.logp.exp(), k.var, k.choice, k.logp, 0.0, f32::NEG_INFINITY)),
+                _ => vars.push((k.logp.exp(), k.var, k.choice, k.logp, f32::NEG_INFINITY)),
             }
         }
         vars.sort_by(|a, b| b.0.total_cmp(&a.0));
         let (mut a_sum, mut b_max) = (0f32, 0f32);
         let mut plan = Vec::new();
         plan.reserve_exact(vars.len());
-        for (p, var, choice, logp, b, _) in vars {
+        for (p, var, choice, logp, blogp) in vars {
+            let b = blogp.exp();
             a_sum += 1.0 - p;
             b_max = b_max.max(b);
             if !plan.is_empty() && b_max > 1.0 - a_sum {
                 break;
             }
             plan.push((var, choice, logp));
+        }
+        #[cfg(debug_assertions)]
+        {
+            // the per-kid-exp version this replaced
+            let mut vars: Vec<(f32, u8, u8, f32, f32, f32)> = Vec::new();
+            for k in node.kids.iter().filter(|k| !k.dead) {
+                match vars.last_mut() {
+                    Some(v) if v.1 == k.var => {
+                        let p = k.logp.exp();
+                        if p > v.0 {
+                            (v.4, v.5, v.0, v.2, v.3) = (v.0, v.3, p, k.choice, k.logp);
+                        } else if p > v.4 {
+                            (v.4, v.5) = (p, k.logp);
+                        }
+                    }
+                    _ => vars.push((k.logp.exp(), k.var, k.choice, k.logp, 0.0, f32::NEG_INFINITY)),
+                }
+            }
+            vars.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let (mut a_sum, mut b_max) = (0f32, 0f32);
+            let mut want = Vec::new();
+            for (p, var, choice, logp, b, _) in vars {
+                a_sum += 1.0 - p;
+                b_max = b_max.max(b);
+                if !want.is_empty() && b_max > 1.0 - a_sum {
+                    break;
+                }
+                want.push((var, choice, logp));
+            }
+            debug_assert!(want.len() == plan.len() && want.iter().zip(&plan).all(|(x, y)| x.0 == y.0 && x.1 == y.1 && x.2.to_bits() == y.2.to_bits()), "quick plan differs");
         }
         plan
     }
