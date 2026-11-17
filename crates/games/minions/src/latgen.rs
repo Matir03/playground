@@ -3076,7 +3076,7 @@ impl Worker<'_> {
             }
         }
         let child = &mut t1.nodes[pick as usize];
-        let next = if child.terminal.is_some() || child.state.is_terminal() {
+        let next = if child.terminal.is_some() || child.state.is_terminal() || first_turn_only() {
             self.new_game()?
         } else {
             let s = child.state.clone();
@@ -5097,4 +5097,11 @@ fn dump_t1_log(t1: &Tier1) {
         }
     }
     f.write_all(&b).expect("LATTICE_DUMP_T1LOG write");
+}
+
+/// `LATGEN_FIRST_TURN_ONLY=1` (2026-11-17, repeatability tests): a game ends after its first searched turn, so every
+/// search starts from a pool position (matched across runs of different seeds).
+fn first_turn_only() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("LATGEN_FIRST_TURN_ONLY").is_ok_and(|v| v == "1"))
 }

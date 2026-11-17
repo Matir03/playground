@@ -2,14 +2,15 @@
 # Winner's-curse check of the deep policy targets (2026-11-17, user: can the 32k visit distribution be trusted as a
 # policy target?): two independent self-play runs of gen 1356 at the deep games' search (32k visits, p=16), different
 # seeds, same pool positions, no inherited trees; first-turn root groups matched across runs (repeat_groups.py).
-# 16 workers x 4 games (~64 trees in memory), memguard, SECS per run. Env: BP (backup exponent, 16; 0 = plain mean),
+# 8 workers x 1 game (32k trees take ~1.4 GB each with their lattices: 64 at once hit memguard in 2-5 min), every game
+# one searched turn (LATGEN_FIRST_TURN_ONLY: each search from a pool position), memguard, SECS per run. Env: BP (backup exponent, 16; 0 = plain mean),
 # EXTRA (e.g. --widen-option: widenings are not visits), RBIN (binary), TAG (output dir suffix).
 cd /home/matir/playground; source scripts/ort-env.sh > /dev/null
 D=data/models/minions/lattice537; O=$D/policy/repeat_deep${TAG:+_$TAG}; mkdir -p $O
 export PW_C=16 PW_ALPHA=0.5; source <(grep '^export' scripts/minions/lattice537/start_cycle.sh)
-GF=${GEN_FLAGS/--backup-p inf/--backup-p ${BP:-16}}; GF=${GF/--games 24/--games 4}
+GF=${GEN_FLAGS/--backup-p inf/--backup-p ${BP:-16}}; GF=${GF/--games 24/--games 1}; GF=${GF/--workers 16/--workers 8}; export LATGEN_FIRST_TURN_ONLY=1
 SEARCH_FLAGS="--quick --quick-visited-plain --reuse-p 0.25 --reuse-level 2 --t2-take"
-B=${RBIN:-$D/bin/minions-engine.cycle}; BN=$(basename $B)
+B=${RBIN:-$D/policy/minions-engine.wopt}; BN=$(basename $B)
 for s in 1 2; do
   [ -f $O/run$s/DONE ] && continue
   cp $D/openings_std1.bin $O/pool$s.bin; rm -rf $O/run$s
