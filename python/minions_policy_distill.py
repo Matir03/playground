@@ -243,6 +243,8 @@ def main():
     ap.add_argument("--no-t1", action="store_true", help="tier-2 targets only (no energy groups)")
     ap.add_argument("--evals", type=int, default=12, help="held-out read-outs over the run (and one before)")
     ap.add_argument("--seed", type=int, default=1117)
+    ap.add_argument("--init", help="start from a distill run's t2.pt + xhead.pt (e.g. to read it out on other held-out data)")
+    ap.add_argument("--eval-only", action="store_true", help="one held-out read-out (of --init or the base), no training")
     args = ap.parse_args()
     torch.manual_seed(args.seed)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
@@ -293,6 +295,10 @@ def main():
                 cs.append(ct)
                 rs.append(rt_)
             xh.net[-1].bias.copy_(torch.tensor([torch.cat(cs).mean().item(), torch.cat(rs).mean().item()], device=dev))
+    if args.init:
+        # after the bias init above, so a loaded head keeps its own
+        t2.load_state_dict(torch.load(os.path.join(args.init, "t2.pt"), map_location=dev))
+        xh.load_state_dict(torch.load(os.path.join(args.init, "xhead.pt"), map_location=dev))
     print(f"load {time.time() - t0:.0f}s", flush=True)
     params_t2 = [p for p in t2.parameters()]
     opt = torch.optim.AdamW([{"params": params_t2, "lr": args.lr}, {"params": list(xh.parameters()), "lr": args.xh_lr}], weight_decay=args.wd)
@@ -312,6 +318,9 @@ def main():
         keys = ("epoch", "e_excess", "e_p_top", "e_top1", "e_entropy", "t1_target_entropy", "c_mse", "r_mse", "r_lse", "t2_prior_excess", "t2p_p_top", "t2p_top1", "t2p_entropy", "t2_target_entropy_cells", "t2_r_mse", "t2_r_corr")
         print("eval " + " ".join(f"{k} {r[k]:.4f}" for k in keys if k in r), flush=True)
     log_eval(0)
+    if args.eval_only:
+        print(f"done ({time.time() - t0:.0f}s)", flush=True)
+        return
     every = max(n_steps // args.evals, 1)
     for step in range(n_steps):
         opt.zero_grad(set_to_none=True)
