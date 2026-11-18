@@ -4,10 +4,10 @@
 # seeds, same pool positions, no inherited trees; first-turn root groups matched across runs (repeat_groups.py).
 # 8 workers x 1 game (32k trees take ~1.4 GB each with their lattices: 64 at once hit memguard in 2-5 min), every game
 # one searched turn (LATGEN_FIRST_TURN_ONLY: each search from a pool position), memguard, SECS per run. Env: BP (backup exponent, 16; 0 = plain mean),
-# EXTRA (e.g. --widen-option: widenings are not visits), RBIN (binary), TAG (output dir suffix).
+# EXTRA (e.g. --widen-option: widenings are not visits), RBIN (binary), TAG (output dir suffix), PWC (widening c, 16).
 cd /home/matir/playground; source scripts/ort-env.sh > /dev/null
 D=data/models/minions/lattice537; O=$D/policy/repeat_deep${TAG:+_$TAG}; mkdir -p $O
-export PW_C=16 PW_ALPHA=0.5; source <(grep '^export' scripts/minions/lattice537/start_cycle.sh)
+export PW_C=${PWC:-16} PW_ALPHA=0.5; source <(grep '^export' scripts/minions/lattice537/start_cycle.sh)
 GF=${GEN_FLAGS/--backup-p inf/--backup-p ${BP:-16}}; GF=${GF/--games 24/--games 1}; GF=${GF/--workers 16/--workers 8}; export LATGEN_FIRST_TURN_ONLY=1
 # the production env holds tier-1 requests for batching (150 ms); with 8 searches every request waited it out (11
 # searches in 250 s). Deep games are exempt; so are these.
