@@ -2051,7 +2051,7 @@ impl Worker<'_> {
                 (
                     t1.lattice(0).nodes[ch.sink as usize].key,
                     (1.0 - ch.q()) as f32,
-                    ch.n as f32,
+                    ch.ne() as f32,
                 )
             })
             .collect();
@@ -2206,7 +2206,7 @@ impl Worker<'_> {
             .iter()
             .map(|t| {
                 let ch = &t1.nodes[t.1 as usize];
-                ((1.0 - ch.q()) as f32, ch.n as f32)
+                ((1.0 - ch.q()) as f32, ch.ne() as f32)
             })
             .filter(|x| x.1 > 0.0)
             .collect();
@@ -2324,7 +2324,7 @@ impl Worker<'_> {
         crate::lview::node_features(&nd.state, &mut act, &mut sc);
         encode_energy(
             0,
-            [nd.n as f32, nd.q() as f32, f32::NAN, 1.0],
+            [nd.ne() as f32, nd.q() as f32, f32::NAN, 1.0],
             &act,
             &sc,
             &mut self.t1e.buf,
@@ -2368,7 +2368,7 @@ impl Worker<'_> {
             };
             encode_energy(
                 1,
-                [ch.n as f32, (1.0 - ch.q()) as f32, sv, pri[k] as f32],
+                [ch.ne() as f32, (1.0 - ch.q()) as f32, sv, pri[k] as f32],
                 &act,
                 &sc,
                 &mut self.t1e.buf,

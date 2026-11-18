@@ -175,6 +175,15 @@ pub struct T1Params {
     /// 800 visits).
     pub widen_option: bool,
     pub option_pw_through: bool,
+    /// Fractional widening visits (user 2026-11-18; 1 = off, every widening a
+    /// full visit): a widening's sample counts as this many visits of
+    /// evidence everywhere a count weighs it -- its value in each node's mean
+    /// on its path, the power-mean and shrinkage weights, progressive
+    /// widening's count, PUCT's counts and the visit-share targets
+    /// ([`T1Node::ne`]). Proper visits count 1. Widenings are informative but
+    /// noisy; as full visits they over-contribute, as options (`widen_option`)
+    /// they are wasted.
+    pub widen_weight: f64,
     /// With `widen_option`: a child's first proper visit replaces the value
     /// it was found with by its own tier-1 value (one net call) and backs
     /// that up (with `sink_from_kid`, the tier-2 estimate is only what
@@ -424,6 +433,7 @@ impl Default for T1Params {
             ts_floor_c: 0.0,
             ts_select_only: false,
             widen_option: false,
+            widen_weight: 1.0,
             option_pw_through: false,
             option_value1: false,
             sink_from_kid: false,
@@ -485,6 +495,9 @@ pub struct T1Node {
     /// Visits and value sum for this node's mover, its creation included.
     pub n: u32,
     pub w: f64,
+    /// Visits in `n` discounted by fractional widenings
+    /// ([`T1Params::widen_weight`]): each widening sample counts `1 - w` less.
+    pub short: f64,
     pub children: Vec<u32>,
     pub widen_done: bool,
     /// This turn was the `found`-th found under its parent (1-based, in
@@ -539,7 +552,13 @@ pub struct T1Node {
 
 impl T1Node {
     pub fn q(&self) -> f64 {
-        self.pm.unwrap_or(self.w / f64::from(self.n.max(1)))
+        self.pm.unwrap_or(if self.short > 0.0 { self.w / self.ne().max(1e-9) } else { self.w / f64::from(self.n.max(1)) })
+    }
+
+    /// Visits as evidence: `n` with each widening sample at
+    /// [`T1Params::widen_weight`] (= `n` when that is 1).
+    pub fn ne(&self) -> f64 {
+        f64::from(self.n) - self.short
     }
 }
 
@@ -855,6 +874,7 @@ impl Tier1 {
                 terminal: None,
                 n: 0,
                 w: 0.0,
+                short: 0.0,
                 children: Vec::new(),
                 widen_done: false,
                 found: 0,
@@ -1376,8 +1396,8 @@ impl Tier1 {
         let nd = &self.nodes[t as usize];
         let pri = self.priors(t);
         let focused = t == 0 && self.focus != NONE;
-        let n = if focused { self.focus_counts().1 } else { nd.n };
-        let sq = f64::from(n.max(1)).sqrt();
+        let n = if focused { f64::from(self.focus_counts().1) } else { nd.ne() };
+        let sq = n.max(1.0).sqrt();
         let c = f64::from(self.params.c_puct);
         let mut best = None;
         let mut best_u = f64::NEG_INFINITY;
@@ -1395,7 +1415,7 @@ impl Tier1 {
             } else {
                 cn.q()
             };
-            let u = (1.0 - q) + c * pri[i] * sq / (1.0 + f64::from(cn.n));
+            let u = (1.0 - q) + c * pri[i] * sq / (1.0 + cn.ne());
             if u > best_u {
                 best_u = u;
                 best = Some(ch);
@@ -1405,13 +1425,20 @@ impl Tier1 {
     }
 
     /// Add `v` (for the last node's mover) to every node on `path`.
-    fn backup(&mut self, path: &[u32], mut v: f64) {
+    fn backup(&mut self, path: &[u32], v: f64) {
+        self.backup_w(path, v, 1.0)
+    }
+
+    /// [`Self::backup`] of a sample worth `wt` visits of evidence
+    /// ([`T1Params::widen_weight`]; `n` still counts it as one visit).
+    fn backup_w(&mut self, path: &[u32], mut v: f64, wt: f64) {
         self.visits_done += 1;
         let g = self.visits_done;
         for &t in path.iter().rev() {
             let nd = &mut self.nodes[t as usize];
             nd.n += 1;
-            nd.w += v;
+            nd.w += wt * v;
+            nd.short += 1.0 - wt;
             nd.log.push((g, v as f32));
             v = 1.0 - v;
         }
@@ -1518,7 +1545,7 @@ impl Tier1 {
                     let cn = &self.nodes[c as usize];
                     let v = 1.0 - cn.q();
                     if n0 > 0.0 {
-                        let k = cn.log.len() as f64;
+                        let k = if cn.short > 0.0 { cn.ne() } else { cn.log.len() as f64 };
                         (k * v + n0 * own) / (k + n0)
                     } else {
                         v
@@ -1537,7 +1564,7 @@ impl Tier1 {
             if cn.log.is_empty() {
                 continue;
             }
-            let w = f64::from(cn.log.len() as u32);
+            let w = if cn.short > 0.0 { cn.ne() } else { f64::from(cn.log.len() as u32) };
             sw += w;
             sx += w * powp((1.0 - cn.q()).clamp(0.0, 1.0), p);
         }
@@ -1568,6 +1595,8 @@ impl Tier1 {
         let nd = &self.nodes[t as usize];
         let n = if self.params.option_pw_through {
             nd.n + nd.pending + nd.chose
+        } else if nd.short > 0.0 {
+            nd.ne().round().max(1.0) as u32
         } else {
             nd.n
         };
@@ -1836,6 +1865,7 @@ impl Tier1 {
             terminal: sn.terminal.then_some(v),
             n: 1,
             w: f64::from(v),
+            short: 0.0,
             children: Vec::new(),
             widen_done: false,
             found,
@@ -2231,7 +2261,13 @@ impl Tier1 {
                                 self.visits_done += 1;
                             } else {
                                 let p = vis.path.clone();
-                                self.backup(&p, f64::from(value));
+                                let ww = self.params.widen_weight;
+                                if ww != 1.0 {
+                                    let cn = &mut self.nodes[c as usize];
+                                    cn.w *= ww;
+                                    cn.short = 1.0 - ww;
+                                }
+                                self.backup_w(&p, f64::from(value), ww);
                             }
                             self.stats.visits += 1;
                             if self.params.t2_take && self.lattice_mut(wt).take(sink)? {
@@ -4398,6 +4434,30 @@ mod tests {
             );
             let b = t.shrink_value(x, 1.0, 0.5, 4);
             assert!((0.0..=1.0).contains(&b), "node {x}: {b}");
+        }
+    }
+
+    /// Fractional widening visits ([`T1Params::widen_weight`]): every node's
+    /// evidence is its creation (the root's own value 1, a widening's `ww`)
+    /// plus its children's, its plain mean is w / ne, and values stay
+    /// probabilities; the search still spends its whole budget.
+    #[test]
+    fn tier1_widen_weight() {
+        for ww in [0.25, 0.5] {
+            let s = StepState::begin(&MinionsState::with_bid(0), 7);
+            let mut t = Tier1::new(s, T1Params { widen_weight: ww, ..T1Params::default() });
+            t.run(&HashLatticeEval, 200).unwrap();
+            assert_eq!(t.stats.visits, 200);
+            assert!(t.nodes[0].ne() < f64::from(t.nodes[0].n) - 1.0, "ww {ww}: no discount at the root");
+            for (i, nd) in t.nodes.iter().enumerate() {
+                if nd.terminal.is_some() {
+                    continue;
+                }
+                let kids: f64 = nd.children.iter().map(|&c| t.nodes[c as usize].ne()).sum();
+                let own = if i == 0 { 1.0 } else { ww };
+                assert!((nd.ne() - own - kids).abs() < 1e-6, "ww {ww} node {i}: ne {} vs {own} + {kids}", nd.ne());
+                assert!((0.0..=1.0).contains(&nd.q()), "ww {ww} node {i} q {}", nd.q());
+            }
         }
     }
 
