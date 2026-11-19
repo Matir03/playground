@@ -4,7 +4,7 @@
 # seeds, same pool positions, no inherited trees; first-turn root groups matched across runs (repeat_groups.py).
 # 8 workers x 1 game (32k trees take ~1.4 GB each with their lattices: 64 at once hit memguard in 2-5 min), every game
 # one searched turn (LATGEN_FIRST_TURN_ONLY: each search from a pool position), memguard, SECS per run. Env: BP (backup exponent, 16; 0 = plain mean),
-# EXTRA (e.g. --widen-option: widenings are not visits), RBIN (binary), TAG (output dir suffix), PWC (widening c, 16).
+# EXTRA (e.g. --widen-option: widenings are not visits), RBIN (binary), TAG (output dir suffix), PWC (widening c, 16), RUNS (seeds, "1 2").
 cd /home/matir/playground; source scripts/ort-env.sh > /dev/null
 D=data/models/minions/lattice537; O=$D/policy/repeat_deep${TAG:+_$TAG}; mkdir -p $O
 export PW_C=${PWC:-16} PW_ALPHA=0.5; source <(grep '^export' scripts/minions/lattice537/start_cycle.sh)
@@ -14,7 +14,7 @@ GF=${GEN_FLAGS/--backup-p inf/--backup-p ${BP:-16}}; GF=${GF/--games 24/--games 
 unset LATTICE_T1_ALL LATTICE_T1_MIN LATTICE_T1_WAIT_US LATTICE_T1_EPOCH_US LATTICE_T1_HOLD_IDLE
 SEARCH_FLAGS="--quick --quick-visited-plain --reuse-p 0.25 --reuse-level 2 --t2-take"
 B=${RBIN:-$D/policy/minions-engine.wopt}; BN=$(basename $B)
-for s in 1 2; do
+for s in ${RUNS:-1 2}; do
   [ -f $O/run$s/DONE ] && continue
   cp $D/openings_std1.bin $O/pool$s.bin; rm -rf $O/run$s
   ( while :; do A=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo); P=$(ps -eo pid,args | awk -v o="$O/run$s" -v bn="$BN" '$2 ~ ("/" bn "$") && index($0, o) {print $1}' | head -1)
@@ -26,5 +26,5 @@ for s in 1 2; do
   touch $O/run$s/DONE
   wait
 done
-python3 scripts/minions/lattice537/policy/analysis/repeat_groups.py $O/run1 $O/run2
+[ -d $O/run2 ] && python3 scripts/minions/lattice537/policy/analysis/repeat_groups.py $O/run1 $O/run2
 echo done

@@ -3314,7 +3314,27 @@ impl Worker<'_> {
             }
             out.extend(self.fresh()?);
         } else if first_turn_only() {
-            // LATGEN_FIRST_TURN_ONLY: the game ends after its one searched turn
+            // LATGEN_FIRST_TURN_ONLY: the game ends after its one searched turn; first_turns.jsonl gets the start
+            // position and the played turn's resulting one (2026-11-19: deep verdicts on each search's choice)
+            let root = &t1.nodes[0];
+            let ch = &t1.nodes[pick as usize];
+            let line = serde_json::json!({
+                "pos": crate::lattice_ui::board_hex(&root.state.real_base()),
+                "post": crate::lattice_ui::board_hex(&ch.state.real_base()),
+                "root_n": root.n, "root_ne": root.ne(), "root_v": root.q(),
+                "n": ch.n, "ne": ch.ne(), "v": 1.0 - ch.q(), "kids": root.children.len(),
+                // the search's own choice (played turns are drawn by temp1): the most visits as evidence
+                "best": root.children.iter().copied().max_by(|&a, &b| t1.nodes[a as usize].ne().total_cmp(&t1.nodes[b as usize].ne())).map(|b| {
+                    let bn = &t1.nodes[b as usize];
+                    serde_json::json!({"post": crate::lattice_ui::board_hex(&bn.state.real_base()), "n": bn.n, "ne": bn.ne(), "v": 1.0 - bn.q()})
+                }),
+            });
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.cfg.out.join("first_turns.jsonl"))
+                .and_then(|mut f| writeln!(f, "{line}"))?;
             out.extend(self.fresh()?);
         } else if self.cfg.keep_tree {
             // The played turn's search goes on as the next turn's (its
