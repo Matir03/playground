@@ -222,6 +222,13 @@ pub struct T1Params {
     /// worked. The child is a Thompson draw (`ts_a`, `ts_b`).
     pub reuse_p: f32,
     pub reuse_level: u8,
+    /// > 0: with this probability (drawn first) a widening is a single-
+    /// commitment mutant (user 2026-11-19): a child (Thompson draw, as
+    /// `reuse_p`) loses one random commitment and the descent starts at
+    /// that lattice node, so it re-decides that one variable (`t2_take`
+    /// keeps the child itself out). Short descents: cheap tier-2 work per
+    /// new turn, so many in flight can fill the GPU with value calls.
+    pub mutant_p: f32,
     /// Also (2026-10-27, user: tune where widening effort goes by phase):
     /// with this probability a widening starts from a child's level-1
     /// prefix (fates complete) to look for other moves; drawn before
@@ -445,6 +452,7 @@ impl Default for T1Params {
             ts_select_only: false,
             widen_option: false,
             widen_weight: 1.0,
+            mutant_p: 0.0,
             frac_visits: 0,
             frac_temp: 1.0,
             option_pw_through: false,
@@ -644,6 +652,8 @@ pub struct T1Stats {
     /// Widenings that reused a child's partial turn, and those that found
     /// nothing new there ([`T1Params::reuse_p`]).
     pub widen_reused: u64,
+    /// Widenings started as single-commitment mutants (`mutant_p`).
+    pub widen_mutant: u64,
     /// [`T1Params::frontier_p`]: widenings started at a frontier node, and
     /// better-scored kids skipped as included in a known turn.
     pub widen_frontier: u64,
@@ -2492,7 +2502,14 @@ impl Tier1 {
                 // rp first (its share of widenings is unchanged, user
                 // 2026-10-25); the frontier replaces only root starts.
                 let mut chosen = None;
-                if (self.params.reuse_p > 0.0 || self.params.reuse_p1 > 0.0)
+                if self.params.mutant_p > 0.0 && free {
+                    if let Some(x) = self.mutant_start(t)? {
+                        chosen = Some(x);
+                        self.stats.widen_mutant += 1;
+                    }
+                }
+                if chosen.is_none()
+                    && (self.params.reuse_p > 0.0 || self.params.reuse_p1 > 0.0)
                     && free
                     && !(self.params.frontier_group && self.params.frontier_p > 0.0)
                 {
@@ -3542,6 +3559,51 @@ impl Tier1 {
 
     /// [`T1Params::reuse_p`]: whether this widening at `t` reuses a child's
     /// partial turn, and the lattice node to start from (a live one).
+    /// [`T1Params::mutant_p`]: the lattice node one commitment short of a
+    /// child's turn (child by Thompson draw, the dropped variable at random;
+    /// a few tries), or None.
+    fn mutant_start(&mut self, t: u32) -> Result<Option<u32>> {
+        use rand::Rng;
+        if self.rng.gen::<f32>() >= self.params.mutant_p {
+            return Ok(None);
+        }
+        let (a, b) = (f64::from(self.params.ts_a), f64::from(self.params.ts_b));
+        let mut best = (f64::NEG_INFINITY, NONE);
+        for &c in &self.nodes[t as usize].children {
+            let cn = &self.nodes[c as usize];
+            if cn.terminal.is_some() || cn.sink == NONE {
+                continue;
+            }
+            let sd = (a / f64::from(cn.n.max(1)) + b).sqrt();
+            let (u, v): (f64, f64) = (self.rng.gen::<f64>().max(1e-12), self.rng.gen());
+            let z = (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos();
+            let draw = 1.0 - cn.q() + sd * z;
+            if draw > best.0 {
+                best = (draw, c);
+            }
+        }
+        if best.1 == NONE || self.nodes[t as usize].lattice.is_none() {
+            return Ok(None);
+        }
+        let sink = self.nodes[best.1 as usize].sink;
+        let key = self.lattice(t).nodes[sink as usize].key;
+        #[allow(clippy::unnecessary_cast)]
+        let m = key.mask as u128;
+        let vars: Vec<usize> = (0..128).filter(|&i| (m >> i) & 1 == 1).collect();
+        if vars.is_empty() {
+            return Ok(None);
+        }
+        for _ in 0..4 {
+            let v = vars[self.rng.gen_range(0..vars.len())];
+            if let Some(x) = self.lattice_mut(t).reach_prepared(key.without(v))? {
+                if self.lattice(t).nodes[x as usize].kind != Kind::Dead {
+                    return Ok(Some(x));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn reuse_start(&mut self, t: u32) -> Option<u32> {
         use rand::Rng;
         let p = &self.params;
@@ -4551,6 +4613,28 @@ mod tests {
                 assert!((0.0..=1.0).contains(&nd.q()), "ww {ww} node {i} q {}", nd.q());
             }
         }
+    }
+
+    /// Single-commitment mutant widenings ([`T1Params::mutant_p`]): they
+    /// happen, each finds a turn one commitment from an existing child's
+    /// (mostly), every visit is spent and children stay distinct turns.
+    #[test]
+    fn tier1_mutants() {
+        let s = StepState::begin(&MinionsState::with_bid(0), 7);
+        let mut t = Tier1::new(s, T1Params { mutant_p: 0.7, t2_take: true, ..T1Params::default() });
+        t.run(&HashLatticeEval, 300).unwrap();
+        assert_eq!(t.stats.visits, 300);
+        assert!(t.stats.widen_mutant > 20, "mutants {}", t.stats.widen_mutant);
+        let root = &t.nodes[0];
+        let sinks: std::collections::HashSet<u32> = root.children.iter().map(|&c| t.nodes[c as usize].sink).collect();
+        assert_eq!(sinks.len(), root.children.len(), "repeated turns");
+        let l = t.lattice(0);
+        let keys: Vec<_> = root.children.iter().map(|&c| l.nodes[t.nodes[c as usize].sink as usize].key).collect();
+        let near = keys.iter().enumerate().filter(|(i, k)| keys.iter().enumerate().any(|(j, o)| {
+            j != *i && k.mask == o.mask && (0..128usize).filter(|&v| (k.mask as u128 >> v) & 1 == 1 && k.get(v) != o.get(v)).count() == 1
+        })).count();
+        eprintln!("mutants {} root children {} one commitment from a sibling {near}", t.stats.widen_mutant, keys.len());
+        assert!(near * 3 > keys.len(), "few single-commitment neighbours: {near} of {}", keys.len());
     }
 
     /// pi'-fractional visits ([`T1Params::frac_visits`]): evidence adds up
