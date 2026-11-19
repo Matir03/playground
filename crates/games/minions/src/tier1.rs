@@ -393,6 +393,14 @@ pub struct T1Params {
     pub bs_g: f32,
 }
 
+impl T1Params {
+    /// Sink value requests also ask for the declaration's energy: the energy
+    /// prior, or pi' from energies ([`Self::frac_visits`] 2).
+    pub fn wants_energy(&self) -> bool {
+        self.energy_prior || self.frac_visits == 2
+    }
+}
+
 impl Default for T1Params {
     fn default() -> Self {
         T1Params {
@@ -2834,7 +2842,7 @@ impl Tier1 {
                 .collect();
             // With energy priors, each sink value request also asks for its
             // declaration's energy (a kid-less tier-2 row).
-            let decls: Vec<(u32, u32, StepState)> = if self.params.energy_prior {
+            let decls: Vec<(u32, u32, StepState)> = if self.params.wants_energy() {
                 reqs.iter()
                     .filter_map(|r| match *r {
                         R::Sink(t, n) => {
@@ -3216,7 +3224,7 @@ impl Tier1 {
                 _ => None,
             })
             .collect();
-        let decls: Vec<(u32, u32, StepState)> = if self.params.energy_prior {
+        let decls: Vec<(u32, u32, StepState)> = if self.params.wants_energy() {
             reqs.iter()
                 .filter_map(|r| match *r {
                     R::Sink(t, n) => {

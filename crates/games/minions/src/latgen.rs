@@ -3628,12 +3628,12 @@ impl Worker<'_> {
         let mut en_idx = Vec::new();
         let mut decls = Vec::new();
         let rooted_energy = self.cfg.rooted.mean_too && self.cfg.rooted.energy_temp > 0.0;
-        if self.cfg.t1.energy_prior || rooted_energy {
+        if self.cfg.t1.wants_energy() || rooted_energy {
             for &k in &val_idx {
                 let (ti, r) = reqs[k];
                 let l = match (r, &tasks[ti]) {
                     (Req::T1Value { t1, n }, Task::Search { t1: s, .. })
-                        if n != NONE && self.cfg.t1.energy_prior =>
+                        if n != NONE && self.cfg.t1.wants_energy() =>
                     {
                         Some((s.lattice(t1), n))
                     }
