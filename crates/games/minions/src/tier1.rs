@@ -184,6 +184,17 @@ pub struct T1Params {
     /// noisy; as full visits they over-contribute, as options (`widen_option`)
     /// they are wasted.
     pub widen_weight: f64,
+    /// pi'-fractional widening visits (user 2026-11-19; 0 = off): a widening
+    /// is visited at once, but its sample counts as f = min(1, pi'(c) n_t)
+    /// visits of evidence (pi'(c): the child's share under the predicted
+    /// policy, n_t its parent's visits), in every mean, power-mean weight and
+    /// visit-share target on its path; f is raised on every later visit
+    /// through the parent until it reaches 1. PUCT and progressive widening
+    /// keep counting visits. 1: pi' = the PUCT prior ([`Self::priors`]);
+    /// 2: pi' = softmax(energy / frac_temp) (the energy head; PUCT's own
+    /// prior unchanged).
+    pub frac_visits: u8,
+    pub frac_temp: f32,
     /// With `widen_option`: a child's first proper visit replaces the value
     /// it was found with by its own tier-1 value (one net call) and backs
     /// that up (with `sink_from_kid`, the tier-2 estimate is only what
@@ -434,6 +445,8 @@ impl Default for T1Params {
             ts_select_only: false,
             widen_option: false,
             widen_weight: 1.0,
+            frac_visits: 0,
+            frac_temp: 1.0,
             option_pw_through: false,
             option_value1: false,
             sink_from_kid: false,
@@ -498,6 +511,9 @@ pub struct T1Node {
     /// Visits in `n` discounted by fractional widenings
     /// ([`T1Params::widen_weight`]): each widening sample counts `1 - w` less.
     pub short: f64,
+    /// [`T1Params::frac_visits`]: the weight of this node's discovery sample
+    /// (1 = a full visit).
+    pub frac: f64,
     pub children: Vec<u32>,
     pub widen_done: bool,
     /// This turn was the `found`-th found under its parent (1-based, in
@@ -875,6 +891,7 @@ impl Tier1 {
                 n: 0,
                 w: 0.0,
                 short: 0.0,
+                frac: 1.0,
                 children: Vec::new(),
                 widen_done: false,
                 found: 0,
@@ -1396,7 +1413,8 @@ impl Tier1 {
         let nd = &self.nodes[t as usize];
         let pri = self.priors(t);
         let focused = t == 0 && self.focus != NONE;
-        let n = if focused { f64::from(self.focus_counts().1) } else { nd.ne() };
+        let ww = self.params.widen_weight != 1.0;
+        let n = if focused { f64::from(self.focus_counts().1) } else if ww { nd.ne() } else { f64::from(nd.n) };
         let sq = n.max(1.0).sqrt();
         let c = f64::from(self.params.c_puct);
         let mut best = None;
@@ -1415,7 +1433,7 @@ impl Tier1 {
             } else {
                 cn.q()
             };
-            let u = (1.0 - q) + c * pri[i] * sq / (1.0 + cn.ne());
+            let u = (1.0 - q) + c * pri[i] * sq / (1.0 + if ww { cn.ne() } else { f64::from(cn.n) });
             if u > best_u {
                 best_u = u;
                 best = Some(ch);
@@ -1441,6 +1459,11 @@ impl Tier1 {
             nd.short += 1.0 - wt;
             nd.log.push((g, v as f32));
             v = 1.0 - v;
+        }
+        if self.params.frac_visits > 0 {
+            for &t in path {
+                self.raise_fracs(t);
+            }
         }
         if self.params.backup_p > 0.0 || self.params.backup_p_deep > 0.0 {
             for &t in path.iter().rev() {
@@ -1571,6 +1594,67 @@ impl Tier1 {
         self.nodes[t as usize].pm = Some((sx / sw).powf(1.0 / p));
     }
 
+    /// [`T1Params::frac_visits`]' predicted policy over node `t`'s children.
+    fn pi_prime(&self, t: u32) -> Vec<f64> {
+        if self.params.frac_visits == 2 {
+            let nd = &self.nodes[t as usize];
+            if let Some(l) = nd.lattice.as_ref() {
+                let e: Vec<Option<f32>> = nd.children.iter().map(|&c| l.nodes[self.nodes[c as usize].sink as usize].energy).collect();
+                let known: Vec<f32> = e.iter().flatten().copied().collect();
+                if !known.is_empty() {
+                    let m = known.iter().sum::<f32>() / known.len() as f32;
+                    let x: Vec<f64> = e.iter().map(|v| f64::from(v.unwrap_or(m) / self.params.frac_temp)).collect();
+                    let mx = x.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                    let ex: Vec<f64> = x.iter().map(|&v| (v - mx).exp()).collect();
+                    let s: f64 = ex.iter().sum();
+                    return ex.into_iter().map(|v| v / s).collect();
+                }
+            }
+        }
+        let p = self.priors(t);
+        if p.len() == self.nodes[t as usize].children.len() {
+            p
+        } else {
+            let k = self.nodes[t as usize].children.len().max(1);
+            vec![1.0 / k as f64; k]
+        }
+    }
+
+    /// [`T1Params::frac_visits`]: after a visit through `t`, raise its
+    /// children's discovery weights to min(1, pi'(c) n_t) and carry each
+    /// increase into the child and every node above it.
+    fn raise_fracs(&mut self, t: u32) {
+        if !self.nodes[t as usize].children.iter().any(|&c| self.nodes[c as usize].frac < 1.0) {
+            return;
+        }
+        let pi = self.pi_prime(t);
+        let nt = f64::from(self.nodes[t as usize].n);
+        for (k, c) in self.nodes[t as usize].children.clone().into_iter().enumerate() {
+            let cn = &mut self.nodes[c as usize];
+            if cn.frac >= 1.0 {
+                continue;
+            }
+            let f = (pi[k] * nt).min(1.0);
+            if f <= cn.frac {
+                continue;
+            }
+            let d = f - cn.frac;
+            cn.frac = f;
+            // the discovery sample, for the child's mover
+            let mut v = f64::from(cn.log[0].1);
+            cn.w += d * v;
+            cn.short -= d;
+            let mut a = t;
+            while a != NONE {
+                v = 1.0 - v;
+                let an = &mut self.nodes[a as usize];
+                an.w += d * v;
+                an.short -= d;
+                a = an.parent;
+            }
+        }
+    }
+
     /// Node `t`'s visits among the search's first `k` (see [`T1Node::log`]):
     /// their count and value sum for its mover.
     pub fn visits_upto(&self, t: u32, k: u32) -> (u32, f64) {
@@ -1595,7 +1679,7 @@ impl Tier1 {
         let nd = &self.nodes[t as usize];
         let n = if self.params.option_pw_through {
             nd.n + nd.pending + nd.chose
-        } else if nd.short > 0.0 {
+        } else if nd.short > 0.0 && self.params.widen_weight != 1.0 {
             nd.ne().round().max(1.0) as u32
         } else {
             nd.n
@@ -1866,6 +1950,7 @@ impl Tier1 {
             n: 1,
             w: f64::from(v),
             short: 0.0,
+            frac: 1.0,
             children: Vec::new(),
             widen_done: false,
             found,
@@ -2261,7 +2346,14 @@ impl Tier1 {
                                 self.visits_done += 1;
                             } else {
                                 let p = vis.path.clone();
-                                let ww = self.params.widen_weight;
+                                let ww = if self.params.frac_visits > 0 {
+                                    let pi = self.pi_prime(wt);
+                                    let k = self.nodes[wt as usize].children.iter().position(|&x| x == c).unwrap();
+                                    (pi[k] * f64::from(self.nodes[wt as usize].n + 1)).clamp(1e-6, 1.0)
+                                } else {
+                                    self.params.widen_weight
+                                };
+                                self.nodes[c as usize].frac = ww;
                                 if ww != 1.0 {
                                     let cn = &mut self.nodes[c as usize];
                                     cn.w *= ww;
@@ -4458,6 +4550,31 @@ mod tests {
                 assert!((nd.ne() - own - kids).abs() < 1e-6, "ww {ww} node {i}: ne {} vs {own} + {kids}", nd.ne());
                 assert!((0.0..=1.0).contains(&nd.q()), "ww {ww} node {i} q {}", nd.q());
             }
+        }
+    }
+
+    /// pi'-fractional visits ([`T1Params::frac_visits`]): evidence adds up
+    /// (a node's discovery weight plus its children's), weights stay in
+    /// (0, 1], some stay below 1, every visit is still spent, and values
+    /// stay probabilities.
+    #[test]
+    fn tier1_frac_visits() {
+        let s = StepState::begin(&MinionsState::with_bid(0), 7);
+        let mut t = Tier1::new(s, T1Params { frac_visits: 1, ..T1Params::default() });
+        t.run(&HashLatticeEval, 300).unwrap();
+        assert_eq!(t.stats.visits, 300);
+        assert_eq!(t.nodes[0].n, 301);
+        assert!(t.nodes.iter().any(|nd| nd.frac < 1.0), "no fractional discovery left");
+        for (i, nd) in t.nodes.iter().enumerate() {
+            assert!(nd.frac > 0.0 && nd.frac <= 1.0, "node {i} frac {}", nd.frac);
+            if nd.terminal.is_some() {
+                continue;
+            }
+            let kids: f64 = nd.children.iter().map(|&c| t.nodes[c as usize].ne()).sum();
+            let own = if i == 0 { 1.0 } else { nd.frac };
+            assert!((nd.ne() - own - kids).abs() < 1e-6, "node {i}: ne {} vs {own} + {kids}", nd.ne());
+            assert!((0.0..=1.0).contains(&nd.q()), "node {i} q {}", nd.q());
+            // raised on every visit through the parent: no child below min(1, pi' n_parent) (pi' then = prior)
         }
     }
 
