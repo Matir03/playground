@@ -36,6 +36,7 @@
 //!   mean value`.
 
 use std::collections::HashMap;
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -44,11 +45,13 @@ use std::time::Instant;
 
 use anyhow::Result;
 use rand::{Rng, SeedableRng};
+use serde_json::json;
 
 use crate::lattice::{
     noisy_pick, ExpandReq, Key, Kind, Lattice, LatticeEval, Need, Rooted, RootedParams, T2Record,
     Walk, WalkParams, NONE,
 };
+use crate::lattice_ui::board_hex;
 use crate::steps::{Stage, StepState, View, MAX_ACTIVE, N_SCALARS};
 use crate::tier1::{Need1, T1Params, Tier1, Visit};
 
@@ -3318,23 +3321,23 @@ impl Worker<'_> {
             // position and the played turn's resulting one (2026-11-19: deep verdicts on each search's choice)
             let root = &t1.nodes[0];
             let ch = &t1.nodes[pick as usize];
-            let line = serde_json::json!({
-                "pos": crate::lattice_ui::board_hex(&root.state.real_base()),
-                "post": crate::lattice_ui::board_hex(&ch.state.real_base()),
+            let line = json!({
+                "pos": board_hex(&root.state.real_base()),
+                "post": board_hex(&ch.state.real_base()),
                 "root_n": root.n, "root_ne": root.ne(), "root_v": root.q(),
                 "n": ch.n, "ne": ch.ne(), "v": 1.0 - ch.q(), "kids": root.children.len(),
                 // the search's own choice (played turns are drawn by temp1): the most visits as evidence
                 "best": root.children.iter().copied().max_by(|&a, &b| t1.nodes[a as usize].ne().total_cmp(&t1.nodes[b as usize].ne())).map(|b| {
                     let bn = &t1.nodes[b as usize];
-                    serde_json::json!({"post": crate::lattice_ui::board_hex(&bn.state.real_base()), "n": bn.n, "ne": bn.ne(), "v": 1.0 - bn.q()})
+                    json!({"post": board_hex(&bn.state.real_base()), "n": bn.n, "ne": bn.ne(), "v": 1.0 - bn.q()})
                 }),
             });
-            use std::io::Write;
-            std::fs::OpenOptions::new()
+            let buf = format!("{line}\n");
+            OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(self.cfg.out.join("first_turns.jsonl"))
-                .and_then(|mut f| writeln!(f, "{line}"))?;
+                .and_then(|mut f| f.write_all(buf.as_bytes()))?;
             out.extend(self.fresh()?);
         } else if self.cfg.keep_tree {
             // The played turn's search goes on as the next turn's (its

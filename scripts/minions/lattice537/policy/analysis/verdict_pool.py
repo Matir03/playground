@@ -8,10 +8,17 @@ out, dirs = sys.argv[1], sys.argv[2:]
 arms = {}
 for d in dirs:
     m = {}
+    bad = 0
     for l in open(f"{d}/first_turns.jsonl"):
-        r = json.loads(l)
+        try:
+            r = json.loads(l)
+        except json.JSONDecodeError:
+            bad += 1
+            continue
         if r.get("best"):
             m.setdefault(r["pos"], r)
+    if bad:
+        print(f"warning: skipped {bad} malformed lines in {d}/first_turns.jsonl", file=sys.stderr)
     arms[d.rstrip("/").split("/")[-2]] = m
 common = set.intersection(*(set(m) for m in arms.values()))
 posts, idx, rows = [], {}, []
