@@ -35,12 +35,12 @@ use rand_chacha::ChaCha8Rng;
 
 use crate::arena::{give_back, take_set, CellList, InlineStack};
 use crate::assign;
-use crate::bitboard::{self, bit, cells, has, reachable, Bb, FULL};
-use crate::game::{Minions, MinionsMove, MinionsState, MOVED, PHASE_ATTACK, PHASE_SPAWN};
+use crate::bitboard::{self, bit, cells, dilate, has, reachable, Bb, FULL};
+use crate::game::{byte_mask, Minions, MinionsMove, MinionsState, MOVED, PHASE_ATTACK, PHASE_SPAWN};
 use crate::map::{dist, IS_GRAVEYARD, N, NO_CELL, NUM_CELLS};
 use crate::turn::{
     declared_cycles, kill_damage_against, realize, realize_attack_quiet, TurnSpec, MOVE_DEST,
-    NO_MOVE, N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
+    MOVE_OFF, NO_MOVE, N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
 };
 use crate::units::{Attack, Unit, BUYABLE};
 use playground_core::Game;
@@ -1434,6 +1434,222 @@ impl StepState {
             }
         }
         (out, ws)
+    }
+
+    /// Lean-verified (`CombatSplit.lean`) combat-relevant move split for `Stage::Moves`.
+    /// Returns `(combat_mask, open_combat, committed_dests, undecided_bb)`:
+    /// - `combat_mask`: seed `C₀` (any friend able to reach an attack hex on `removal`,
+    ///   respecting `lumbering` and `range`) closed under dynamic displacement
+    ///   (`u ∈ C` already decided with `dest(u) == orig(v)` promotes `v` into `C`).
+    /// - `open_combat`: undecided friends in `combat_mask` (`!= 0` => Phase 2a, `== 0` => Phase 2b).
+    /// - `committed_dests`: final hexes claimed by already-decided friends (`claimed | stayers`).
+    /// - `undecided_bb`: origin cells of undecided friends.
+    pub(crate) fn combat_move_masks(&self) -> (Bb, Bb, Bb, Bb) {
+        debug_assert_eq!(self.stage, Stage::Moves);
+        let enemies = side_bb(&self.base, 1);
+        let staying_enemies = byte_mask(&self.spec.targets, TARGET_STAY, TARGET_STAY) & enemies;
+        let removal = byte_mask(&self.spec.targets, TARGET_KILL, TARGET_UNSUMMON) & enemies;
+        let mut all_friends: Bb = 0;
+        let mut combat: Bb = 0;
+        if removal != 0 {
+            let dil1 = dilate(removal);
+            for &c in &self.friends {
+                all_friends |= bit(c);
+                let (_, u) = self.base.piece_at(c).expect("friend");
+                let st = u.stats();
+                let atk_from = if st.lumbering || !self.base.can_move_piece(c) {
+                    bit(c)
+                } else {
+                    let pass = if st.flying { FULL } else { FULL & !staying_enemies };
+                    reachable(bit(c), st.speed, pass)
+                };
+                let mut zone = dil1;
+                for _ in 1..st.range {
+                    zone = dilate(zone);
+                }
+                if atk_from & zone != 0 {
+                    combat |= bit(c);
+                }
+            }
+        } else {
+            for &c in &self.friends {
+                all_friends |= bit(c);
+            }
+        }
+        // Dynamic displacement closure (`no_combat_onto_noncombat` in CombatSplit.lean):
+        // if a decided unit in `combat` ends on another friend's origin, promote that friend.
+        let mut stayers: Bb = 0;
+        for &f in &self.friends[..self.idx] {
+            if self.spec.moves[f as usize] == 0 {
+                stayers |= bit(f);
+            }
+        }
+        if combat != 0 {
+            loop {
+                let mut added: Bb = 0;
+                for &f in &self.friends[..self.idx] {
+                    if !has(combat, f) {
+                        continue;
+                    }
+                    let k = self.spec.moves[f as usize];
+                    let d = if k == NO_MOVE || k == 0 {
+                        f
+                    } else {
+                        MOVE_DEST[f as usize][k as usize]
+                    };
+                    if has(all_friends, d) && !has(combat, d) {
+                        added |= bit(d);
+                    }
+                }
+                if added == 0 {
+                    break;
+                }
+                combat |= added;
+            }
+        }
+        let mut undecided_bb: Bb = 0;
+        for &f in &self.friends[self.idx..] {
+            undecided_bb |= bit(f);
+        }
+        let committed_dests = self.claimed | stayers;
+        (combat, undecided_bb & combat, committed_dests, undecided_bb)
+    }
+
+    /// Check-free Phase 2b (`NonCombatMoves`) move options certified by `CombatSplit.lean`:
+    /// requires `open_combat == 0`, `committed_dests & undecided_bb == 0`, and a resolved witness.
+    /// Returns `None` only on the rare case where a candidate lands on an uncommitted friend `w`
+    /// that needs a >=3-unit displacement chain (caller falls back to `options_of`).
+    pub(crate) fn noncombat_move_options(
+        &self,
+        c: u8,
+        committed_dests: Bb,
+        undecided_bb: Bb,
+        same: Option<&mut SparseOut>,
+    ) -> Option<(Vec<u8>, Vec<TurnSpec>)> {
+        let wit = self.witness();
+        if is_pending(wit) {
+            return None;
+        }
+        let enemies = side_bb(&self.base, 1);
+        let staying_enemies = byte_mask(&self.spec.targets, TARGET_STAY, TARGET_STAY) & enemies;
+        let removal = byte_mask(&self.spec.targets, TARGET_KILL, TARGET_UNSUMMON) & enemies;
+        // On necromancer-kill turns, post-win declarations can include unreachable/colliding
+        // witness moves; fall back to standard `options_of` to preserve exact option parity.
+        for e in cells(removal) {
+            if matches!(self.base.piece_at(e), Some((_, Unit::Necromancer))) {
+                return None;
+            }
+        }
+        let (_, u) = self.base.piece_at(c).expect("friend");
+        let st = u.stats();
+        let pass = if st.flying {
+            FULL
+        } else {
+            FULL & !staying_enemies
+        };
+        let reach = if self.base.can_move_piece(c) {
+            reachable(bit(c), st.speed, pass)
+        } else {
+            bit(c)
+        };
+        let other_uncomm = undecided_bb & !bit(c);
+        // Check if `wit` is already a null completion for all other undecided friends and spawns:
+        // then every non-colliding choice's witness is literally `wit` with `moves[c] = k` (`SAME_WIT`),
+        // avoiding TurnSpec copies and 300-byte witness diffs in `prep_finish`.
+        let own_is_null = wit.spawns == [0; NUM_CELLS]
+            && cells(other_uncomm).all(|w| {
+                let m = wit.moves[w as usize];
+                m == 0 || m == NO_MOVE
+            });
+        // Null completion outside `C ∪ M` (guaranteed realizable by `null_completion_of_realizable`).
+        let mut wit_null = *wit;
+        if !own_is_null {
+            for w in cells(undecided_bb) {
+                wit_null.moves[w as usize] = 0;
+            }
+            wit_null.spawns = [0; NUM_CELLS];
+        }
+
+        let mut sm = same.filter(|_| N_OFFSETS <= 64);
+        if let Some(sp) = sm.as_deref_mut() {
+            sp.same = 0;
+            sp.ed = 0;
+            sp.edits.clear();
+        }
+
+        let blocked = staying_enemies | committed_dests;
+        let mut km: u64 = 0;
+        for d in cells(reach & !blocked) {
+            let o = MOVE_OFF[c as usize][d as usize];
+            if o != 255 {
+                km |= 1u64 << o;
+            }
+        }
+        let cap = km.count_ones() as usize;
+        let (mut out, mut ws) = (
+            Vec::with_capacity(cap),
+            wit_vec(if own_is_null && sm.is_some() { 0 } else { cap }),
+        );
+        while km != 0 {
+            let k = km.trailing_zeros() as u8;
+            km &= km - 1;
+            let d = MOVE_DEST[c as usize][k as usize];
+            if !has(other_uncomm, d) {
+                // `partial_noncombat_null_safe`: guaranteed legal with zero legality checks!
+                let idx = out.len();
+                out.push(k);
+                if own_is_null {
+                    if let Some(sp) = sm.as_deref_mut() {
+                        sp.same |= 1u64 << idx;
+                        continue;
+                    }
+                }
+                let mut w2 = wit_null;
+                w2.moves[c as usize] = k;
+                ws.push(w2);
+            } else {
+                // Rare: `c` lands on `orig(w)` of uncommitted non-combat unit `w = d`.
+                // Try 2-cycle swap (`c <-> w`) or 1-step escape (`w -> free hex`); else fallback.
+                let (_, uw) = self.base.piece_at(d).expect("uncommitted friend");
+                let stw = uw.stats();
+                if !self.base.can_move_piece(d) {
+                    continue; // `w` cannot vacate `d`, so `d` is impossible
+                }
+                let pass_w = if stw.flying {
+                    FULL
+                } else {
+                    FULL & !staying_enemies
+                };
+                let reach_w = reachable(bit(d), stw.speed, pass_w);
+                if has(reach_w, c) {
+                    let kw = MOVE_OFF[d as usize][c as usize];
+                    if kw != 255 {
+                        let mut w2 = wit_null;
+                        w2.moves[c as usize] = k;
+                        w2.moves[d as usize] = kw;
+                        out.push(k);
+                        ws.push(w2);
+                        continue;
+                    }
+                }
+                let free_esc = reach_w & !(staying_enemies | committed_dests | undecided_bb);
+                if free_esc != 0 {
+                    let d2 = free_esc.trailing_zeros() as u8;
+                    let kw = MOVE_OFF[d as usize][d2 as usize];
+                    if kw != 255 {
+                        let mut w2 = wit_null;
+                        w2.moves[c as usize] = k;
+                        w2.moves[d as usize] = kw;
+                        out.push(k);
+                        ws.push(w2);
+                        continue;
+                    }
+                }
+                // `w` can only vacate into another uncommitted unit (>=3-unit chain): fallback cleanly.
+                return None;
+            }
+        }
+        Some((out, ws))
     }
 
     // ── Moves ────────────────────────────────────────────────────────────────

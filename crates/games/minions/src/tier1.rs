@@ -76,6 +76,8 @@ pub struct T1Params {
     pub t2_puct_cool: f32,
     /// [`Lattice::var_order`] variable selection order in tier-2 `select`/`select_quick` (0=all, 1=max-H, 2=min-H, 3=rand-node, 4=rand-visit).
     pub t2_var_order: u8,
+    /// [`Lattice::combat_split`] split `Stage::Moves` into combat-relevant moves then check-free non-combat moves.
+    pub combat_split: bool,
     /// [`Lattice::q_mode`] / [`Lattice::q_alpha`] for the tier-2 lattices.
     pub t2_q_mode: u8,
     pub t2_q_alpha: f32,
@@ -448,6 +450,7 @@ impl Default for T1Params {
             t2_puct_temp: 1.0,
             t2_puct_cool: 0.0,
             t2_var_order: 0,
+            combat_split: false,
             t2_q_mode: 0,
             t2_q_alpha: 0.25,
             t2_feedback: false,
@@ -3561,6 +3564,7 @@ impl Tier1 {
             l.puct_temp = self.params.t2_puct_temp;
             l.puct_cool = self.params.t2_puct_cool;
             l.var_order = self.params.t2_var_order;
+            l.combat_split = self.params.combat_split;
             l.q_mode = self.params.t2_q_mode;
             l.q_alpha = self.params.t2_q_alpha;
             l.quick_stages = self.params.quick_stages;
@@ -4111,6 +4115,7 @@ impl Tier1 {
                 l.puct_temp = self.params.t2_puct_temp;
             l.puct_cool = self.params.t2_puct_cool;
             l.var_order = self.params.t2_var_order;
+            l.combat_split = self.params.combat_split;
                 l.q_mode = self.params.t2_q_mode;
                 l.q_alpha = self.params.t2_q_alpha;
                 l.quick_stages = self.params.quick_stages;

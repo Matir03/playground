@@ -1324,6 +1324,9 @@ pub struct Lattice {
     /// 3 = fixed random live variable per node,
     /// 4 = re-randomized live variable per visit.
     pub var_order: u8,
+    /// Split `Stage::Moves` into Phase 2a (`CombatMoves`: combat-relevant + displaced units)
+    /// then Phase 2b (`NonCombatMoves`: check-free moves certified by `CombatSplit.lean`).
+    pub combat_split: bool,
     /// Tier-2 PUCT's Q (2026-10-27, user's tier-2 story): 0 the mean of the
     /// returns through the kid; 1 the kid's own net value only (no history);
     /// 2 an EWMA (`q_alpha`) of the values of the turns first found through
@@ -2432,6 +2435,7 @@ impl Lattice {
             puct_temp: 1.0,
             puct_cool: 0.0,
             var_order: 0,
+            combat_split: false,
             q_mode: 0,
             q_alpha: 0.25,
             q_ewma: HashMap::new(),
@@ -3010,8 +3014,14 @@ impl Lattice {
         // `random_order`: the one variable this node decides.
         let only: Option<u8> = self.random_order.then(|| {
             let salt = self.start.salt;
+            let open_combat = if self.combat_split && st.stage == Stage::Moves {
+                st.combat_move_masks().1
+            } else {
+                0
+            };
             *st.undecided()
                 .iter()
+                .filter(|&&c| open_combat == 0 || has(open_combat, c))
                 .min_by_key(|&&c| {
                     let mut z = salt ^ u64::from(c).wrapping_mul(0x9E37_79B9_7F4A_7C15);
                     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -3029,6 +3039,7 @@ impl Lattice {
             n_fm,
             wit0: self.wit0,
             only,
+            combat_split: self.combat_split,
             refuted,
             hits,
         }))
@@ -8203,6 +8214,7 @@ pub struct PrepCtx {
     n_fm: usize,
     wit0: TurnSpec,
     only: Option<u8>,
+    combat_split: bool,
     refuted: Vec<(u8, u8)>,
     hits: Vec<Key>,
 }
@@ -8306,12 +8318,29 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
             logs.reserve_exact(st.undecided().len());
             // (2026-11-15) one working copy of the state for every variable's query (a clone per variable before)
             let mut work = st.scratch();
+            let (open_combat, committed_dests, undecided_bb, nc_fast_ok) =
+                if ctx.combat_split && ctx.stage == Stage::Moves {
+                    let (_, oc, cd, ub) = st.combat_move_masks();
+                    (oc, cd, ub, oc == 0 && (cd & ub) == 0)
+                } else {
+                    (0, 0, 0, false)
+                };
             for &c in st
                 .undecided()
                 .iter()
                 .filter(|&&c| only.map_or(true, |o| o == c))
+                .filter(|&&c| open_combat == 0 || has(open_combat, c))
             {
                 let v = var_of[c as usize] as usize;
+                if nc_fast_ok {
+                    if let Some((o, w)) =
+                        st.noncombat_move_options(c, committed_dests, undecided_bb, Some(&mut sp))
+                    {
+                        logs.push((v, Vec::new()));
+                        parts.push((v, c, o, w, sp.same, 0, edits.len() as u32));
+                        continue;
+                    }
+                }
                 // (2026-11-16) this variable's refuted choices as a mask (choices < 64; the list was searched per
                 // candidate)
                 let rm: u64 = refuted.iter().filter(|r| usize::from(r.0) == v).fold(0, |m, r| m | 1u64 << (r.1 & 63));
@@ -10385,6 +10414,94 @@ pub(crate) mod tests {
             lat.select(node_id, 1.5).unwrap(),
             base_pick,
             "puct_cool at 0 extra descents has ln(1)=0 so T_eff==1.0"
+        );
+    }
+
+    #[test]
+    fn combat_split_soundness_and_parity() {
+        let mut rng = ChaCha8Rng::seed_from_u64(1337);
+        let mut checked_nc_nodes = 0usize;
+        let mut checked_nc_cands = 0usize;
+        let mut checked_c_nodes = 0usize;
+        let mut checked_sinks = 0usize;
+        for g in 0..16u64 {
+            let state = random_opening(16, 1.0884, &mut rng).0;
+            // 1. Verify full Tier1 search with combat_split=true produces 100% realizable turns.
+            let params = T1Params {
+                pw_c: 8.0,
+                quick: true,
+                quick_visited_plain: true,
+                t2_take: true,
+                combat_split: true,
+                ..Default::default()
+            };
+            let mut t = Tier1::new(StepState::begin(&state, 100 + g), params);
+            t.run_inflight(&HashLatticeEval, 200, 16).unwrap();
+            let root_children: Vec<u32> = t.nodes[0].children.clone();
+            let root_sinks: Vec<u32> = root_children.iter().map(|&ch| t.nodes[ch as usize].sink).collect();
+            let lat = t.nodes[0].lattice.as_mut().expect("root lattice");
+            for sink in root_sinks {
+                lat.ensure_state(sink);
+                let st = lat.nodes[sink as usize].state();
+                assert!(
+                    turn_actions(&st.base, &st.spec).is_ok(),
+                    "combat_split produced an unrealizable turn on game {g}"
+                );
+                checked_sinks += 1;
+            }
+            for nd in &lat.nodes {
+                if nd.kind == Kind::Sink && nd.has_state() {
+                    let st = nd.state();
+                    assert!(
+                        turn_actions(&st.base, &st.spec).is_ok(),
+                        "combat_split produced an unrealizable sink on game {g}"
+                    );
+                    checked_sinks += 1;
+                } else if nd.prepared && nd.has_state() && nd.stage == Stage::Moves {
+                    let st = nd.state();
+                    let (_, oc, cd, ub) = st.combat_move_masks();
+                    if oc != 0 {
+                        checked_c_nodes += 1;
+                        // Phase 2a invariant: every kid offered belongs to `open_combat`.
+                        for k in &nd.kids {
+                            assert!(
+                                has(oc, k.cell),
+                                "Phase 2a offered non-combat cell {} outside open_combat {oc:#x} on game {g}",
+                                k.cell
+                            );
+                        }
+                    } else if (cd & ub) == 0 {
+                        checked_nc_nodes += 1;
+                        let mut work = st.scratch();
+                        for &c in st.undecided() {
+                            if let Some((o_nc, w_nc)) =
+                                st.noncombat_move_options(c, cd, ub, None)
+                            {
+                                let (o_ref, _) = work.options_of(c, None, None);
+                                assert_eq!(
+                                    o_nc, o_ref,
+                                    "noncombat_move_options options mismatch on game {g} cell {c}"
+                                );
+                                for (&k, w) in o_nc.iter().zip(&w_nc) {
+                                    assert!(
+                                        attack_part_fast(&st.base, w).is_some(),
+                                        "noncombat_move_options witness unrealizable on game {g} cell {c} k {k}"
+                                    );
+                                    checked_nc_cands += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked_sinks > 50, "expected >50 sinks, got {checked_sinks}");
+        assert!(
+            checked_c_nodes > 10 && checked_nc_nodes > 20 && checked_nc_cands > 100,
+            "expected Phase 2a+2b coverage, got c_nodes={checked_c_nodes} nc_nodes={checked_nc_nodes} cands={checked_nc_cands}"
+        );
+        eprintln!(
+            "combat_split_soundness_and_parity PASSED: sinks={checked_sinks} c_nodes={checked_c_nodes} nc_nodes={checked_nc_nodes} nc_cands={checked_nc_cands}"
         );
     }
 }
