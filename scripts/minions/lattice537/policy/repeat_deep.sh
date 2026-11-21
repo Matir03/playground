@@ -21,7 +21,7 @@ for s in ${RUNS:-1 2}; do
     [ -z "$P" ] && { sleep 30; P=$(ps -eo pid,args | awk -v o="$O/run$s" -v bn="$BN" '$2 ~ ("/" bn "$") && index($0, o) {print $1}' | head -1); [ -z "$P" ] && exit 0; }
     if [ "$A" -lt 3000 ]; then echo "$(date +%T) memguard: avail ${A} MB, killing $P"; kill $P; exit 0; fi; sleep 5; done ) &
   $B lattice-gen --out $O/run$s --onnx $D/nets/gen1356 --secs ${SECS:-1500} --start-turn-mean 10 --seed $((700 + s)) \
-    --pool $O/pool$s.bin --n1 32000 --n2 20 --rooted-frac 0 --lview --value-prior-tau 100 $GF $SEARCH_FLAGS $EXTRA > $O/run$s.log 2>&1
+    --pool $O/pool$s.bin --n1 ${N1:-32000} --n2 20 --rooted-frac 0 --lview --value-prior-tau 100 $GF $SEARCH_FLAGS $EXTRA > $O/run$s.log 2>&1
   echo "run$s exit $? ($(date +%T))"
   touch $O/run$s/DONE
   wait
