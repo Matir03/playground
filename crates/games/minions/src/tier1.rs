@@ -12,7 +12,10 @@
 //! it, normalized over the node's children. Values alternate perspective at
 //! every edge (each edge is a turn); backups are means.
 
+use std::f64::consts::TAU;
+
 use anyhow::{bail, Result};
+use rand::Rng;
 
 use crate::lattice::{Cursor, ExpandReq, Kind, Lattice, LatticeEval, Need, ValueOut, NONE};
 use crate::steps::{Stage, StepState};
@@ -229,6 +232,15 @@ pub struct T1Params {
     /// keeps the child itself out). Short descents: cheap tier-2 work per
     /// new turn, so many in flight can fill the GPU with value calls.
     pub mutant_p: f32,
+    /// Fast direct single-commitment mutants: mutate one commitment of a child
+    /// directly via `attack_part_fast` + spawn realization and insert a direct
+    /// `Kind::Sink` (zero `reach()` prepares, zero tier-2 net evals).
+    pub mutant_fast: bool,
+    /// Speculative concurrent fast-mutant widenings (`> 0`): when a node is
+    /// `short_of_turns` waiting on widenings, additional in-flight visits up to
+    /// `mutant_cap` spawn fast mutants directly instead of waiting (never adds
+    /// extra tier-2 descents).
+    pub mutant_cap: u32,
     /// Also (2026-10-27, user: tune where widening effort goes by phase):
     /// with this probability a widening starts from a child's level-1
     /// prefix (fates complete) to look for other moves; drawn before
@@ -461,6 +473,8 @@ impl Default for T1Params {
             widen_option: false,
             widen_weight: 1.0,
             mutant_p: 0.0,
+            mutant_fast: false,
+            mutant_cap: 0,
             frac_visits: 0,
             frac_temp: 1.0,
             option_pw_through: false,
@@ -2548,6 +2562,22 @@ impl Tier1 {
                 && self.short_of_turns(t)
                 && !self.lattice_full(t)
             {
+                let free = !(t == 0 && (self.root_at != 0 || self.focus != NONE));
+                if free
+                    && self.params.mutant_fast
+                    && self.params.mutant_cap > 0
+                    && self.nodes[t as usize].widening < self.params.mutant_cap
+                {
+                    if let Some(x) = self.mutant_start_inner(t, false)? {
+                        self.stats.widenings += 1;
+                        self.stats.widen_mutant += 1;
+                        self.nodes[t as usize].widening += 1;
+                        vis.wstart = x;
+                        vis.widen = Some((t, Cursor::at(x, 0.0), 0));
+                        vis.work = 0;
+                        continue;
+                    }
+                }
                 // A serial search would have the turn that widening is
                 // finding: wait for it rather than choose among fewer.
                 self.stats.wait_by[3] += 1;
@@ -3571,8 +3601,11 @@ impl Tier1 {
     /// child's turn (child by Thompson draw, the dropped variable at random;
     /// a few tries), or None.
     fn mutant_start(&mut self, t: u32) -> Result<Option<u32>> {
-        use rand::Rng;
-        if self.rng.gen::<f32>() >= self.params.mutant_p {
+        self.mutant_start_inner(t, true)
+    }
+
+    fn mutant_start_inner(&mut self, t: u32, check_p: bool) -> Result<Option<u32>> {
+        if check_p && self.rng.gen::<f32>() >= self.params.mutant_p {
             return Ok(None);
         }
         let (a, b) = (f64::from(self.params.ts_a), f64::from(self.params.ts_b));
@@ -3584,7 +3617,7 @@ impl Tier1 {
             }
             let sd = (a / f64::from(cn.n.max(1)) + b).sqrt();
             let (u, v): (f64, f64) = (self.rng.gen::<f64>().max(1e-12), self.rng.gen());
-            let z = (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos();
+            let z = (-2.0 * u.ln()).sqrt() * (TAU * v).cos();
             let draw = 1.0 - cn.q() + sd * z;
             if draw > best.0 {
                 best = (draw, c);
@@ -3594,6 +3627,10 @@ impl Tier1 {
             return Ok(None);
         }
         let sink = self.nodes[best.1 as usize].sink;
+        if self.params.mutant_fast {
+            let l = self.nodes[t as usize].lattice.as_mut().expect("lattice");
+            return Ok(l.fast_mutant_sink(sink, &mut self.rng));
+        }
         let key = self.lattice(t).nodes[sink as usize].key;
         #[allow(clippy::unnecessary_cast)]
         let m = key.mask as u128;
@@ -4237,9 +4274,14 @@ impl Tier1 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
     use crate::game::MinionsState;
     use crate::lattice::tests::HashLatticeEval;
+    use crate::selfplay::random_opening;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
 
     /// Power-mean backup: every inner node's value is the power mean of its
     /// children's (and its own first value), up to date after the search,
@@ -4643,6 +4685,118 @@ mod tests {
         })).count();
         eprintln!("mutants {} root children {} one commitment from a sibling {near}", t.stats.widen_mutant, keys.len());
         assert!(near * 3 > keys.len(), "few single-commitment neighbours: {near} of {}", keys.len());
+    }
+
+    /// Direct fast single-commitment mutants ([`T1Params::mutant_fast`] and
+    /// [`T1Params::mutant_cap`]): far fewer tier-2 expansions, distinct legal
+    /// turns, valid evidence sums, and clean concurrent in-flight execution.
+    #[test]
+    fn tier1_fast_mutants() {
+        let mut rng = ChaCha8Rng::seed_from_u64(19);
+        let real = random_opening(16, 1.0884, &mut rng).0;
+        let base_p = T1Params {
+            pw_c: 8.0,
+            pw_alpha: 0.5,
+            mutant_p: 0.7,
+            t2_take: true,
+            ..T1Params::default()
+        };
+        let mut t_slow = Tier1::new(StepState::begin(&real, 7), base_p.clone());
+        t_slow.run(&HashLatticeEval, 300).unwrap();
+
+        let mut t_fast = Tier1::new(
+            StepState::begin(&real, 7),
+            T1Params {
+                mutant_fast: true,
+                ..base_p.clone()
+            },
+        );
+        t_fast.run(&HashLatticeEval, 300).unwrap();
+        assert_eq!(t_fast.stats.visits, 300);
+        assert!(t_fast.stats.widen_mutant > 40, "mutants {}", t_fast.stats.widen_mutant);
+        let sum_exp = |t: &Tier1| -> u64 {
+            t.nodes
+                .iter()
+                .filter_map(|n| n.lattice.as_ref())
+                .map(|l| l.stats.expansions)
+                .sum()
+        };
+        let sum_nodes = |t: &Tier1| -> usize {
+            t.nodes
+                .iter()
+                .filter_map(|n| n.lattice.as_ref())
+                .map(|l| l.nodes.len())
+                .sum()
+        };
+        let (fast_exp, slow_exp) = (sum_exp(&t_fast), sum_exp(&t_slow));
+        let (fast_root_exp, slow_root_exp) = (
+            t_fast.lattice(0).stats.expansions,
+            t_slow.lattice(0).stats.expansions,
+        );
+        let (fast_ln, slow_ln) = (sum_nodes(&t_fast), sum_nodes(&t_slow));
+        eprintln!(
+            "fast mutants: {} mutants (slow {}), root_exp {fast_root_exp} vs {slow_root_exp}, total_exp {fast_exp} vs {slow_exp}, lat_nodes {fast_ln} vs {slow_ln}, root children {}",
+            t_fast.stats.widen_mutant,
+            t_slow.stats.widen_mutant,
+            t_fast.nodes[0].children.len()
+        );
+        assert!(
+            fast_root_exp * 2 < slow_root_exp,
+            "fast mutants did not slash root tier-2 expansions: fast {fast_root_exp} vs slow {slow_root_exp}",
+        );
+        assert!(
+            fast_exp * 4 < slow_exp * 3,
+            "fast mutants did not cut total tier-2 expansions: fast {fast_exp} vs slow {slow_exp}",
+        );
+        assert!(
+            fast_ln * 2 < slow_ln,
+            "fast mutants did not slash lattice nodes: fast {fast_ln} vs slow {slow_ln}",
+        );
+        let root = &t_fast.nodes[0];
+        let sinks: HashSet<u32> =
+            root.children.iter().map(|&c| t_fast.nodes[c as usize].sink).collect();
+        assert_eq!(sinks.len(), root.children.len(), "repeated sinks");
+        let posts: HashSet<(u128, bool)> = root
+            .children
+            .iter()
+            .map(|&c| {
+                let st = &t_fast.nodes[c as usize].state;
+                (st.base.key(), st.flipped)
+            })
+            .collect();
+        assert_eq!(posts.len(), root.children.len(), "repeated post positions");
+
+        // Concurrent in-flight visits with frac_visits + speculative mutant_cap.
+        let mut t_par = Tier1::new(
+            StepState::begin(&real, 7),
+            T1Params {
+                mutant_fast: true,
+                mutant_cap: 16,
+                frac_visits: 1,
+                ..base_p
+            },
+        );
+        t_par.run_inflight(&HashLatticeEval, 300, 16).unwrap();
+        assert_eq!(t_par.stats.visits, 300);
+        let root_p = &t_par.nodes[0];
+        let posts_p: HashSet<(u128, bool)> = root_p
+            .children
+            .iter()
+            .map(|&c| {
+                let st = &t_par.nodes[c as usize].state;
+                (st.base.key(), st.flipped)
+            })
+            .collect();
+        assert_eq!(posts_p.len(), root_p.children.len(), "repeated posts under inflight");
+        for (i, nd) in t_par.nodes.iter().enumerate() {
+            let own = if i == 0 { 1.0 } else { nd.frac };
+            let kids: f64 = nd.children.iter().map(|&c| t_par.nodes[c as usize].ne()).sum();
+            assert!(
+                (nd.ne() - own - kids).abs() < 1e-6,
+                "node {i}: ne {} vs {own} + {kids}",
+                nd.ne()
+            );
+        }
     }
 
     /// pi'-fractional visits ([`T1Params::frac_visits`]): evidence adds up

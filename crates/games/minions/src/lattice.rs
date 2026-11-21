@@ -23,10 +23,18 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{bail, Result};
+use playground_core::Game;
+use rand::Rng;
 
-use crate::map::NUM_CELLS;
-use crate::steps::{Stage, StepState};
-use crate::turn::{TurnSpec, TARGET_STAY};
+use crate::bitboard::{bit, cells, has, reachable, Bb, FULL};
+use crate::game::{Minions, MinionsMove, MinionsState, PHASE_SPAWN};
+use crate::map::{NO_CELL, NUM_CELLS};
+use crate::steps::{attack_part_fast, Stage, StepState};
+use crate::tally;
+use crate::turn::{
+    TurnSpec, MOVE_DEST, NO_MOVE, N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
+};
+use crate::units::{Unit, BUYABLE};
 
 /// Time profile (ns) of the lattice's CPU work: prepare (children and
 /// witnesses), stats scans, child creation, the bridge's child views; and
@@ -1217,6 +1225,7 @@ pub struct Lattice {
     /// indexed scan).
     cidx_n: usize,
     var_of: [u8; NUM_CELLS],
+    cell_of: [u8; MAX_VARS],
     n_fm: usize,
     /// Fate variables (the first `n_f`).
     n_f: usize,
@@ -2206,6 +2215,7 @@ impl Lattice {
             cidx: bufs.cidx,
             cidx_n: 0,
             var_of: [u8::MAX; NUM_CELLS],
+            cell_of: [NO_CELL; MAX_VARS],
             n_fm: 0,
             n_f: 0,
             wit0: TurnSpec::default(),
@@ -2281,6 +2291,9 @@ impl Lattice {
         friends.sort_unstable();
         for (i, &c) in fates.iter().chain(&friends).enumerate() {
             l.var_of[c as usize] = i as u8;
+            if i < MAX_VARS {
+                l.cell_of[i] = c;
+            }
         }
         l.n_fm = fates.len() + friends.len();
         l.pool_words = l.n_fm.div_ceil(PER_WORD).max(1);
@@ -6439,6 +6452,300 @@ impl Lattice {
         }
     }
 
+    /// Realize spawns on a post-attack state and compute the complete sink key
+    /// (fates + moves + open spawn cells, matching normal lattice descents).
+    fn apply_spawns_and_key(
+        &self,
+        post: &MinionsState,
+        spec: &TurnSpec,
+    ) -> (MinionsState, TurnSpec, Key) {
+        let mut key = self.witness_key(spec);
+        let mut out_spec = *spec;
+        out_spec.spawns = [0; NUM_CELLS];
+        if post.winner != 0 || post.phase != PHASE_SPAWN {
+            return (post.clone(), out_spec, key);
+        }
+        let mut s = post.clone();
+        let open = s.spawn_bb(0);
+        for (si, at) in cells(open).enumerate() {
+            let v = self.n_fm + si;
+            let mut code = 0u8;
+            let want = spec.spawns[at as usize];
+            if want != 0 {
+                if let Some(unit) = Unit::from_index(want) {
+                    if let Some(slot) = unit.reinforcement_slot() {
+                        if s.reinforcements[0][slot] > 0 || s.money[0] >= unit.stats().cost {
+                            if s.reinforcements[0][slot] == 0 {
+                                s = Minions::apply(&s, &MinionsMove::Buy(unit));
+                            }
+                            s = Minions::apply(&s, &MinionsMove::Spawn { unit, at });
+                            code = want;
+                            out_spec.spawns[at as usize] = code;
+                        }
+                    }
+                }
+            }
+            if v < MAX_VARS {
+                key = key.with(v, code);
+            }
+        }
+        s = Minions::apply(&s, &MinionsMove::EndPhase);
+        (s, out_spec, key)
+    }
+
+    /// Insert a complete turn directly as a fresh `Kind::Sink` node (no
+    /// intermediate lattice nodes or tier-2 expansions). None if the key or
+    /// post-position is already present/taken.
+    fn insert_direct_sink(&mut self, key: Key, next: MinionsState, done: TurnSpec) -> Option<u32> {
+        if self.index.get(&self.nodes, &key).is_some() {
+            return None;
+        }
+        let real = if self.start.flipped {
+            next.rotated()
+        } else {
+            next
+        };
+        let st = StepState::begin_after(&real, self.start.salt, done);
+        if self.take_mode && self.taken_pos.contains(&(st.base.key(), st.flipped)) {
+            return None;
+        }
+        if self.classify(&st) != Kind::Sink {
+            return None;
+        }
+        let mut node = LNode::new(key, Box::new(st), Kind::Sink);
+        self.sink_value(&mut node);
+        self.stats.sinks += 1;
+        let id = self.nodes.len() as u32;
+        self.push_node(node);
+        tally::add_signed(tally::LIVE + 1, 1);
+        self.index.insert(&self.nodes, key, id);
+        Some(id)
+    }
+
+    /// Fast single-commitment mutant of an existing sink turn: mutates one
+    /// commitment (spawn, move, or fate) directly via `attack_part_fast` +
+    /// spawn application and inserts the resulting legal turn as a direct
+    /// `Kind::Sink` (zero `reach()` prepares, zero tier-2 evaluations).
+    pub fn fast_mutant_sink<R: Rng>(&mut self, source_sink: u32, rng: &mut R) -> Option<u32> {
+        let source_key = self.nodes[source_sink as usize].key;
+        let spec = *self.nodes[source_sink as usize].state().done();
+        let mut vars = [0u8; MAX_VARS];
+        let mut nvars = 0usize;
+        let mut m = source_key.mask;
+        while m != 0 {
+            let v = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if v < MAX_VARS {
+                vars[nvars] = v as u8;
+                nvars += 1;
+            }
+        }
+        if nvars == 0 {
+            return None;
+        }
+        let mut post_attack: Option<Option<MinionsState>> = None;
+        let tries = nvars.min(8);
+        for t in 0..tries {
+            let j = t + rng.gen_range(0..(nvars - t));
+            vars.swap(t, j);
+            let v = vars[t] as usize;
+            if v >= self.n_fm {
+                // Spawn mutation: keep attack phase + all other spawns fixed.
+                let post_opt = post_attack
+                    .get_or_insert_with(|| attack_part_fast(&self.start.base.state, &spec));
+                let Some(post) = post_opt.as_ref() else {
+                    continue;
+                };
+                if post.winner != 0 || post.phase != PHASE_SPAWN {
+                    continue;
+                }
+                let open = post.spawn_bb(0);
+                let si = v - self.n_fm;
+                let Some(cell) = cells(open).nth(si) else {
+                    continue;
+                };
+                let old_code = spec.spawns[cell as usize];
+                let mut s_other = post.clone();
+                let mut done_base = spec;
+                done_base.spawns = [0; NUM_CELLS];
+                for at in cells(open) {
+                    if at == cell {
+                        continue;
+                    }
+                    let want = spec.spawns[at as usize];
+                    if want == 0 {
+                        continue;
+                    }
+                    if let Some(unit) = Unit::from_index(want) {
+                        if let Some(slot) = unit.reinforcement_slot() {
+                            if s_other.reinforcements[0][slot] > 0
+                                || s_other.money[0] >= unit.stats().cost
+                            {
+                                if s_other.reinforcements[0][slot] == 0 {
+                                    s_other = Minions::apply(&s_other, &MinionsMove::Buy(unit));
+                                }
+                                s_other =
+                                    Minions::apply(&s_other, &MinionsMove::Spawn { unit, at });
+                                done_base.spawns[at as usize] = want;
+                            }
+                        }
+                    }
+                }
+                let mut cands = [0u8; 8];
+                let mut nc = 0usize;
+                if old_code != 0 {
+                    cands[nc] = 0;
+                    nc += 1;
+                }
+                for &u in BUYABLE.iter() {
+                    let code = u as u8;
+                    if code == old_code {
+                        continue;
+                    }
+                    let slot = u.reinforcement_slot().expect("buyable");
+                    if s_other.reinforcements[0][slot] > 0 || s_other.money[0] >= u.stats().cost {
+                        cands[nc] = code;
+                        nc += 1;
+                    }
+                }
+                for ci in 0..nc {
+                    let cj = ci + rng.gen_range(0..(nc - ci));
+                    cands.swap(ci, cj);
+                    let new_code = cands[ci];
+                    let cand_key = source_key.set(v, new_code);
+                    if self.index.get(&self.nodes, &cand_key).is_some() {
+                        continue;
+                    }
+                    let mut next = s_other.clone();
+                    if new_code != 0 {
+                        let unit = Unit::from_index(new_code).expect("buyable");
+                        let slot = unit.reinforcement_slot().expect("buyable");
+                        if next.reinforcements[0][slot] == 0 {
+                            next = Minions::apply(&next, &MinionsMove::Buy(unit));
+                        }
+                        next = Minions::apply(&next, &MinionsMove::Spawn { unit, at: cell });
+                    }
+                    next = Minions::apply(&next, &MinionsMove::EndPhase);
+                    let mut done = done_base;
+                    done.spawns[cell as usize] = new_code;
+                    if let Some(id) = self.insert_direct_sink(cand_key, next, done) {
+                        return Some(id);
+                    }
+                }
+            } else if v >= self.n_f {
+                // Move mutation for friendly unit `u`.
+                let u = self.cell_of[v];
+                if u == NO_CELL {
+                    continue;
+                }
+                let base = &self.start.base.state;
+                let Some((0, unit)) = base.piece_at(u) else {
+                    continue;
+                };
+                let old_k = if spec.moves[u as usize] == NO_MOVE {
+                    0
+                } else {
+                    spec.moves[u as usize]
+                };
+                let mut staying_enemies: Bb = 0;
+                for e in cells(base.side_bb(1)) {
+                    if spec.targets[e as usize] == TARGET_STAY {
+                        staying_enemies |= bit(e);
+                    }
+                }
+                let mut other_dests: Bb = 0;
+                for i in self.n_f..self.n_fm {
+                    let f = self.cell_of[i];
+                    if f == u || f == NO_CELL {
+                        continue;
+                    }
+                    let mk = spec.moves[f as usize];
+                    let d = if mk == NO_MOVE || mk == 0 {
+                        f
+                    } else {
+                        MOVE_DEST[f as usize][mk as usize]
+                    };
+                    if d != NO_CELL {
+                        other_dests |= bit(d);
+                    }
+                }
+                let st = unit.stats();
+                let pass = if st.flying {
+                    FULL
+                } else {
+                    FULL & !staying_enemies
+                };
+                let reach = if base.can_move_piece(u) {
+                    reachable(bit(u), st.speed, pass)
+                } else {
+                    bit(u)
+                };
+                let blocked = other_dests | staying_enemies;
+                let mut cands = [0u8; N_OFFSETS];
+                let mut nc = 0usize;
+                for k in 0..N_OFFSETS as u8 {
+                    if k == old_k {
+                        continue;
+                    }
+                    let d = MOVE_DEST[u as usize][k as usize];
+                    if d == NO_CELL || !has(reach, d) || has(blocked, d) {
+                        continue;
+                    }
+                    cands[nc] = k;
+                    nc += 1;
+                }
+                let mut_tries = nc.min(6);
+                for ci in 0..mut_tries {
+                    let cj = ci + rng.gen_range(0..(nc - ci));
+                    cands.swap(ci, cj);
+                    let k = cands[ci];
+                    let mut mspec = spec;
+                    mspec.moves[u as usize] = k;
+                    if let Some(post) = attack_part_fast(&self.start.base.state, &mspec) {
+                        let (next, done, key) = self.apply_spawns_and_key(&post, &mspec);
+                        if let Some(id) = self.insert_direct_sink(key, next, done) {
+                            return Some(id);
+                        }
+                    }
+                }
+            } else {
+                // Fate mutation for enemy `e`.
+                let e = self.cell_of[v];
+                if e == NO_CELL {
+                    continue;
+                }
+                let base = &self.start.base.state;
+                let Some((1, enemy)) = base.piece_at(e) else {
+                    continue;
+                };
+                let old_f = spec.targets[e as usize];
+                let mut cands = [0u8; 3];
+                let mut nc = 0usize;
+                for f in [TARGET_STAY, TARGET_KILL, TARGET_UNSUMMON] {
+                    if f == old_f || (f == TARGET_UNSUMMON && enemy.stats().persistent) {
+                        continue;
+                    }
+                    cands[nc] = f;
+                    nc += 1;
+                }
+                for ci in 0..nc {
+                    let cj = ci + rng.gen_range(0..(nc - ci));
+                    cands.swap(ci, cj);
+                    let f = cands[ci];
+                    let mut mspec = spec;
+                    mspec.targets[e as usize] = f;
+                    if let Some(post) = attack_part_fast(&self.start.base.state, &mspec) {
+                        let (next, done, key) = self.apply_spawns_and_key(&post, &mspec);
+                        if let Some(id) = self.insert_direct_sink(key, next, done) {
+                            return Some(id);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// A from-scratch search rooted at `r.at` (in a lattice of its own, so
     /// nothing but this search's descents is in its statistics):
     /// `p.min_per_kid` descents from each live kid, then PUCT descents from
@@ -7472,7 +7779,10 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::game::MinionsState;
+    use crate::selfplay::random_opening;
+    use crate::steps::turn_actions;
     use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
 
     /// Deterministic pseudo-random logits and values from the node's view.
     /// Follow-mode descents (SAT at every step) always reach a complete
@@ -9006,6 +9316,60 @@ pub(crate) mod tests {
             dead += l.stats.dead;
         }
         eprintln!("dead nodes: {dead}");
+    }
+
+    #[test]
+    fn fast_mutant_sink_keys_and_legality() {
+        let mut rng = ChaCha8Rng::seed_from_u64(41);
+        let mut checked_keys = 0usize;
+        let mut checked_mutants = 0usize;
+        for g in 0..12u64 {
+            let real = random_opening(16, 1.0884, &mut rng).0;
+            let start = StepState::begin(&real, g);
+            let mut l = Lattice::new(start).unwrap();
+            if l.terminal.is_some() {
+                continue;
+            }
+            l.take_mode = true;
+            let mut sinks = Vec::new();
+            for _ in 0..10 {
+                let (sink, _, _) = l
+                    .descend(&HashLatticeEval, Cursor::at(0, 0.0), 1.5)
+                    .unwrap();
+                let sn = &l.nodes[sink as usize];
+                let done = *sn.state().done();
+                if let Some(post) = attack_part_fast(&l.start.base.state, &done) {
+                    let (_, _, k) = l.apply_spawns_and_key(&post, &done);
+                    assert_eq!(k, sn.key, "direct key mismatch on game {g}");
+                    checked_keys += 1;
+                }
+                sinks.push(sink);
+                if l.take(sink).unwrap() {
+                    break;
+                }
+            }
+            for &src in &sinks {
+                for _ in 0..8 {
+                    let Some(ms) = l.fast_mutant_sink(src, &mut rng) else {
+                        continue;
+                    };
+                    let sn = &l.nodes[ms as usize];
+                    assert_eq!(sn.kind, Kind::Sink);
+                    let done = *sn.state().done();
+                    let actions = turn_actions(&real, &done).unwrap();
+                    let mut s = real.clone();
+                    for mv in &actions {
+                        s = Minions::apply(&s, mv);
+                    }
+                    assert_eq!(s.key(), sn.state().real_base().key(), "realized post mismatch");
+                    checked_mutants += 1;
+                    l.take(ms).unwrap();
+                }
+            }
+        }
+        eprintln!("fast_mutant_sink: checked {checked_keys} descent keys, {checked_mutants} legal mutants");
+        assert!(checked_keys >= 40, "too few keys checked: {checked_keys}");
+        assert!(checked_mutants >= 80, "too few mutants produced: {checked_mutants}");
     }
 }
 
