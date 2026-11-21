@@ -2487,26 +2487,27 @@ impl Tier1 {
         if nd.terminal.is_some() || nd.children.is_empty() || nd.log.is_empty() {
             return;
         }
-        if p.is_infinite() && self.params.bs_value {
-            // The median of the node's propagated value distribution
-            // (product rule over its children, with the best-of-bs_m
-            // widening pseudo-node), not the max of point values.
-            if nd
-                .children
-                .iter()
-                .any(|&c| !self.nodes[c as usize].log.is_empty())
-            {
-                let f = self.bs_dist(t);
-                self.nodes[t as usize].pm = Some(bs_quantile(&f, 0.5).clamp(0.0, 1.0));
-                self.sync_child(t);
-            }
-            return;
-        }
         if p.is_infinite() {
+            self.materialize_lazy_parent(t);
             if let Some(cache) = self.nodes[t as usize].cache.as_mut() {
                 cache.pm_p = 0.0;
             }
             let nd = &self.nodes[t as usize];
+            if self.params.bs_value {
+                // The median of the node's propagated value distribution
+                // (product rule over its children, with the best-of-bs_m
+                // widening pseudo-node), not the max of point values.
+                if nd
+                    .children
+                    .iter()
+                    .any(|&c| !self.nodes[c as usize].log.is_empty())
+                {
+                    let f = self.bs_dist(t);
+                    self.nodes[t as usize].pm = Some(bs_quantile(&f, 0.5).clamp(0.0, 1.0));
+                    self.sync_child(t);
+                }
+                return;
+            }
             // Max backup: the best child for this node's mover (its own net
             // value no longer counts once it has children: it sits above
             // the best turn found).
@@ -7327,6 +7328,18 @@ mod tests {
                 backup_p: 16.0,
                 frac_visits: 1,
                 t2_take: false,
+                ..T1Params::default()
+            },
+            // Finite -> infinite backup_p transition (backup_p_min_n_swap) + shrink_n0 + fv=2
+            T1Params {
+                pw_c: 8.0,
+                pw_alpha: 0.5,
+                backup_p: 16.0,
+                backup_p_min_n: 32,
+                backup_p_min_n_swap: true,
+                shrink_n0: 2.0,
+                frac_visits: 2,
+                frac_temp: 1.0,
                 ..T1Params::default()
             },
         ];
