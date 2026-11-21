@@ -72,6 +72,10 @@ pub struct T1Params {
     pub t2_value_prior_tau: f32,
     /// [`Lattice::puct_temp`] for tier-2 PUCT selection (`select`/`select_quick`), leaving `quick_plan` untouched (1.0 = off).
     pub t2_puct_temp: f32,
+    /// [`Lattice::puct_cool`] visit-adaptive temperature cooling in tier-2 `select`/`select_quick` (0.0 = off).
+    pub t2_puct_cool: f32,
+    /// [`Lattice::var_order`] variable selection order in tier-2 `select`/`select_quick` (0=all, 1=max-H, 2=min-H, 3=rand-node, 4=rand-visit).
+    pub t2_var_order: u8,
     /// [`Lattice::q_mode`] / [`Lattice::q_alpha`] for the tier-2 lattices.
     pub t2_q_mode: u8,
     pub t2_q_alpha: f32,
@@ -442,6 +446,8 @@ impl Default for T1Params {
             quick: false,
             t2_value_prior_tau: 0.0,
             t2_puct_temp: 1.0,
+            t2_puct_cool: 0.0,
+            t2_var_order: 0,
             t2_q_mode: 0,
             t2_q_alpha: 0.25,
             t2_feedback: false,
@@ -3553,6 +3559,8 @@ impl Tier1 {
             l.quick = self.params.quick;
             l.value_prior_tau = self.params.t2_value_prior_tau;
             l.puct_temp = self.params.t2_puct_temp;
+            l.puct_cool = self.params.t2_puct_cool;
+            l.var_order = self.params.t2_var_order;
             l.q_mode = self.params.t2_q_mode;
             l.q_alpha = self.params.t2_q_alpha;
             l.quick_stages = self.params.quick_stages;
@@ -4101,6 +4109,8 @@ impl Tier1 {
                 l.quick = self.params.quick;
                 l.value_prior_tau = self.params.t2_value_prior_tau;
                 l.puct_temp = self.params.t2_puct_temp;
+            l.puct_cool = self.params.t2_puct_cool;
+            l.var_order = self.params.t2_var_order;
                 l.q_mode = self.params.t2_q_mode;
                 l.q_alpha = self.params.t2_q_alpha;
                 l.quick_stages = self.params.quick_stages;

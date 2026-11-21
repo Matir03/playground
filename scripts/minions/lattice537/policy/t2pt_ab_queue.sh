@@ -12,7 +12,7 @@ export MINIONS_N=7 PW_C=16 PW_ALPHA=0.5
 source <(grep '^export' scripts/minions/lattice537/start_cycle.sh)
 export LATTICE_CUDA_GRAPH=1
 D=data/models/minions/lattice537; P=$D/policy; S=scripts/minions/lattice537
-BIN=$P/minions-engine.t2pt; BASE=$D/nets/gen1356
+BIN=$P/minions-engine.sel1; BASE=$D/nets/gen1356
 BSPEC="pw=16/0.5:quickp:t1x=bp=inf+rp=0.25+rl=2+take=1:vprior=100:$BASE"
 M=$P/t2pt_match; mkdir -p $M
 

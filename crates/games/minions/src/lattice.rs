@@ -1314,6 +1314,16 @@ pub struct Lattice {
     /// leaving `k.logp` untouched for deterministic `quick_plan` (1.0 = off;
     /// > 1.0 softens per-variable PUCT priors to prevent overconcentration).
     pub puct_temp: f32,
+    /// Visit-adaptive temperature cooling in `select` / `select_quick`:
+    /// `T_eff = puct_temp + puct_cool * ln(1 + descents)` (0.0 = off).
+    pub puct_cool: f32,
+    /// Variable selection ordering in `select` / `select_quick`:
+    /// 0 = all variables compete in PUCT (default),
+    /// 1 = highest-entropy live variable first,
+    /// 2 = lowest-entropy (most trivial) live variable first,
+    /// 3 = fixed random live variable per node,
+    /// 4 = re-randomized live variable per visit.
+    pub var_order: u8,
     /// Tier-2 PUCT's Q (2026-10-27, user's tier-2 story): 0 the mean of the
     /// returns through the kid; 1 the kid's own net value only (no history);
     /// 2 an EWMA (`q_alpha`) of the values of the turns first found through
@@ -2420,6 +2430,8 @@ impl Lattice {
             quick: false,
             value_prior_tau: 0.0,
             puct_temp: 1.0,
+            puct_cool: 0.0,
+            var_order: 0,
             q_mode: 0,
             q_alpha: 0.25,
             q_ewma: HashMap::new(),
@@ -4662,6 +4674,144 @@ impl Lattice {
         }
     }
 
+    /// Pick a single live variable's contiguous kid range `(lo, hi)` according to `self.var_order` (1..=4).
+    fn pick_var_range(&self, p: u32, pn: &LNode, extra_n: f64) -> Option<(usize, usize)> {
+        let mut chosen: Option<(usize, usize)> = None;
+        let mut best_score = f64::NEG_INFINITY;
+        let mut best_hash = 0u64;
+        let mut i = 0;
+        while i < pn.kids.len() {
+            let var = pn.kids[i].var;
+            let j = i + pn.kids[i..].iter().take_while(|k| k.var == var).count();
+            let mut live_cnt = 0u32;
+            let mut sum_p = 0.0f64;
+            let mut sum_plogp = 0.0f64;
+            for k in &pn.kids[i..j] {
+                if !k.dead {
+                    live_cnt += 1;
+                    let lp = f64::from(k.logp);
+                    let pr = lp.exp();
+                    sum_p += pr;
+                    if pr > 0.0 {
+                        sum_plogp += pr * lp;
+                    }
+                }
+            }
+            if live_cnt > 0 {
+                match self.var_order {
+                    1 | 2 => {
+                        // Shannon entropy over live kids of `var` (renormalized).
+                        let h = if live_cnt <= 1 || sum_p <= 0.0 {
+                            0.0
+                        } else {
+                            (sum_p.ln() - sum_plogp / sum_p).max(0.0)
+                        };
+                        let score = if self.var_order == 1 { h } else { -h };
+                        if score > best_score {
+                            best_score = score;
+                            chosen = Some((i, j));
+                        }
+                    }
+                    3 | 4 => {
+                        let seed = if self.var_order == 4 {
+                            (u64::from(p) << 32) ^ extra_n.to_bits() ^ u64::from(var)
+                        } else {
+                            (u64::from(p) << 8) ^ u64::from(var)
+                        };
+                        let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                        z ^= z >> 31;
+                        if chosen.is_none() || z > best_hash {
+                            best_hash = z;
+                            chosen = Some((i, j));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i = j;
+        }
+        chosen
+    }
+
+    /// Core PUCT selection over `pn.kids`, applying optional `var_order`, `puct_temp`, and `puct_cool`.
+    fn select_over_kids(
+        &self,
+        p: u32,
+        pn: &LNode,
+        kid_stats: &[(f64, f64)],
+        sq: f64,
+        extra_n: f64,
+        c_puct: f32,
+    ) -> Option<usize> {
+        let base_t = if self.puct_temp > 0.0 {
+            f64::from(self.puct_temp)
+        } else {
+            1.0
+        };
+        let eff_t = if self.puct_cool > 0.0 {
+            base_t + f64::from(self.puct_cool) * (1.0 + extra_n.max(0.0)).ln()
+        } else {
+            base_t
+        };
+        let (lo, hi) = if self.var_order != 0 {
+            self.pick_var_range(p, pn, extra_n)?
+        } else {
+            (0, pn.kids.len())
+        };
+        let mut best = None;
+        let mut best_u = f64::NEG_INFINITY;
+        if (eff_t - 1.0).abs() < 1e-12 {
+            for idx in lo..hi {
+                let k = &pn.kids[idx];
+                if k.dead {
+                    continue;
+                }
+                let (n, w) = kid_stats[idx];
+                let q = self.kid_q(p, idx, k.v, n, w);
+                let prior = f64::from(k.logp).exp();
+                let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
+                if u > best_u {
+                    best_u = u;
+                    best = Some(idx);
+                }
+            }
+        } else {
+            let inv_t = 1.0 / eff_t;
+            let mut i = lo;
+            while i < hi {
+                let var = pn.kids[i].var;
+                let j = i + pn.kids[i..hi].iter().take_while(|k| k.var == var).count();
+                let mut m = f64::NEG_INFINITY;
+                for k in &pn.kids[i..j] {
+                    m = m.max(f64::from(k.logp) * inv_t);
+                }
+                let mut z = 0.0f64;
+                for k in &pn.kids[i..j] {
+                    z += (f64::from(k.logp) * inv_t - m).exp();
+                }
+                let inv_z = 1.0 / z;
+                for idx in i..j {
+                    let k = &pn.kids[idx];
+                    if k.dead {
+                        continue;
+                    }
+                    let (n, w) = kid_stats[idx];
+                    let q = self.kid_q(p, idx, k.v, n, w);
+                    let prior = (f64::from(k.logp) * inv_t - m).exp() * inv_z;
+                    let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
+                    if u > best_u {
+                        best_u = u;
+                        best = Some(idx);
+                    }
+                }
+                i = j;
+            }
+        }
+        best
+    }
+
     /// PUCT over the live kids of expanded node `p`. Each variable's kids
     /// are their own set, with priors summing to 1 within it (not
     /// normalized over all kids): one comparison over every kid just picks
@@ -4678,54 +4828,9 @@ impl Lattice {
         };
         let pn = &self.nodes[p as usize];
         let sq = st.n.max(1.0).sqrt();
-        let mut best = None;
-        let mut best_u = f64::NEG_INFINITY;
         debug_assert_eq!(st.kids.len(), pn.kids.len());
-        if self.puct_temp == 1.0 || self.puct_temp <= 0.0 {
-            for (i, (k, &(n, w))) in pn.kids.iter().zip(&st.kids).enumerate() {
-                if k.dead {
-                    continue;
-                }
-                let q = self.kid_q(p, i, k.v, n, w);
-                let prior = f64::from(k.logp).exp();
-                let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
-                if u > best_u {
-                    best_u = u;
-                    best = Some(i);
-                }
-            }
-        } else {
-            let inv_t = 1.0 / f64::from(self.puct_temp);
-            let mut i = 0;
-            while i < pn.kids.len() {
-                let var = pn.kids[i].var;
-                let j = i + pn.kids[i..].iter().take_while(|k| k.var == var).count();
-                let mut m = f64::NEG_INFINITY;
-                for k in &pn.kids[i..j] {
-                    m = m.max(f64::from(k.logp) * inv_t);
-                }
-                let mut z = 0.0f64;
-                for k in &pn.kids[i..j] {
-                    z += (f64::from(k.logp) * inv_t - m).exp();
-                }
-                let inv_z = 1.0 / z;
-                for idx in i..j {
-                    let k = &pn.kids[idx];
-                    if k.dead {
-                        continue;
-                    }
-                    let (n, w) = st.kids[idx];
-                    let q = self.kid_q(p, idx, k.v, n, w);
-                    let prior = (f64::from(k.logp) * inv_t - m).exp() * inv_z;
-                    let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
-                    if u > best_u {
-                        best_u = u;
-                        best = Some(idx);
-                    }
-                }
-                i = j;
-            }
-        }
+        let extra_n = (st.n - f64::from(pn.kid_n)).max(0.0);
+        let best = self.select_over_kids(p, pn, &st.kids, sq, extra_n, c_puct);
         if best.is_none() && pn.kids.iter().any(|k| !k.dead) {
             let live: Vec<_> = pn
                 .kids
@@ -4757,53 +4862,7 @@ impl Lattice {
         };
         let pn = &self.nodes[p as usize];
         let sq = st.qn.max(1.0).sqrt();
-        let mut best = None;
-        let mut best_u = f64::NEG_INFINITY;
-        if self.puct_temp == 1.0 || self.puct_temp <= 0.0 {
-            for (i, k) in pn.kids.iter().enumerate() {
-                if k.dead {
-                    continue;
-                }
-                let (n, w) = st.qkids[i];
-                let q = self.kid_q(p, i, k.v, n, w);
-                let u = q + f64::from(c_puct) * f64::from(k.logp).exp() * sq / (1.0 + n);
-                if u > best_u {
-                    best_u = u;
-                    best = Some(i);
-                }
-            }
-        } else {
-            let inv_t = 1.0 / f64::from(self.puct_temp);
-            let mut i = 0;
-            while i < pn.kids.len() {
-                let var = pn.kids[i].var;
-                let j = i + pn.kids[i..].iter().take_while(|k| k.var == var).count();
-                let mut m = f64::NEG_INFINITY;
-                for k in &pn.kids[i..j] {
-                    m = m.max(f64::from(k.logp) * inv_t);
-                }
-                let mut z = 0.0f64;
-                for k in &pn.kids[i..j] {
-                    z += (f64::from(k.logp) * inv_t - m).exp();
-                }
-                let inv_z = 1.0 / z;
-                for idx in i..j {
-                    let k = &pn.kids[idx];
-                    if k.dead {
-                        continue;
-                    }
-                    let (n, w) = st.qkids[idx];
-                    let q = self.kid_q(p, idx, k.v, n, w);
-                    let prior = (f64::from(k.logp) * inv_t - m).exp() * inv_z;
-                    let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
-                    if u > best_u {
-                        best_u = u;
-                        best = Some(idx);
-                    }
-                }
-                i = j;
-            }
-        }
+        let best = self.select_over_kids(p, pn, &st.qkids, sq, st.qn, c_puct);
         // `t1x frr=1` (2026-11-05): a fresh base is one without completed returns, whatever is in flight through it
         // (the virtual losses still steer selection): concurrent descents otherwise make each other's bases non-fresh and
         // descend plainly (night114: 1.8x the expansions per turn at 256 in flight; vls=0 cut them to 0.6x but piled up)
@@ -10230,6 +10289,102 @@ pub(crate) mod tests {
             lat.select(node_id, c_puct).unwrap(),
             k1,
             "softened PUCT prior should allow higher-Q k1 to win"
+        );
+    }
+
+    #[test]
+    fn puct_cool_and_var_order_selection() {
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        let state = random_opening(12, 1.0884, &mut rng).0;
+        let mut lat = Lattice::new(StepState::begin(&state, 42)).unwrap();
+        // Find a node with >= 2 variables that each have >= 2 choices.
+        let mut node_id = 0u32;
+        let (v0_range, v1_range) = loop {
+            assert!(lat.prepare(node_id).unwrap());
+            let kids = &lat.nodes[node_id as usize].kids;
+            let mut ranges = Vec::new();
+            let mut i = 0;
+            while i < kids.len() {
+                let v = kids[i].var;
+                let j = i + kids[i..].iter().take_while(|k| k.var == v).count();
+                if j - i >= 2 {
+                    ranges.push((i, j));
+                }
+                i = j;
+            }
+            if ranges.len() >= 2 {
+                break (ranges[0], ranges[1]);
+            }
+            node_id = lat.child(node_id, 0).unwrap();
+        };
+        let n_kids = lat.nodes[node_id as usize].kids.len();
+        let mut logits = vec![-20.0f32; n_kids];
+        let values = vec![0.5f32; n_kids];
+        // Give v0 very low entropy (sharp: +6 vs 0), v1 high entropy (flat: 0 vs 0 vs ...).
+        logits[v0_range.0] = 6.0;
+        logits[v0_range.0 + 1] = 0.0;
+        for idx in v1_range.0..v1_range.1 {
+            logits[idx] = 0.0;
+        }
+        // Give any other variables very sharp logits (+10 on first choice) so v1 is uniquely max-H.
+        let mut i = 0;
+        while i < n_kids {
+            let v = lat.nodes[node_id as usize].kids[i].var;
+            let j = i + lat.nodes[node_id as usize].kids[i..]
+                .iter()
+                .take_while(|k| k.var == v)
+                .count();
+            if (i, j) != v0_range && (i, j) != v1_range {
+                logits[i] = 10.0;
+                if j - i >= 2 {
+                    logits[i + 1] = 0.0;
+                }
+            }
+            i = j;
+        }
+        lat.feed_expand(
+            node_id,
+            &ExpandOut {
+                logits,
+                values,
+                value: 0.5,
+                energy: 0.0,
+                trunk: None,
+            },
+        );
+        // var_order = 1 (max-entropy) must pick from v1_range.
+        lat.var_order = 1;
+        let pick_hi = lat.select(node_id, 1.5).unwrap();
+        assert!(
+            pick_hi >= v1_range.0 && pick_hi < v1_range.1,
+            "max-entropy var_order=1 must pick from v1_range {v1_range:?}, got {pick_hi}"
+        );
+        // var_order = 2 (min-entropy) must NOT pick from v1_range.
+        lat.var_order = 2;
+        let pick_lo = lat.select(node_id, 1.5).unwrap();
+        assert!(
+            !(pick_lo >= v1_range.0 && pick_lo < v1_range.1),
+            "min-entropy var_order=2 must avoid max-H v1_range {v1_range:?}, got {pick_lo}"
+        );
+        // var_order = 3 (fixed random per node) must be deterministic across calls.
+        lat.var_order = 3;
+        let r1 = lat.select(node_id, 1.5).unwrap();
+        let r2 = lat.select(node_id, 1.5).unwrap();
+        assert_eq!(r1, r2, "var_order=3 must be deterministic for a fixed node");
+        // var_order = 4 (re-randomized per visit) must return a valid live kid.
+        lat.var_order = 4;
+        let r4 = lat.select(node_id, 1.5).unwrap();
+        assert!(!lat.nodes[node_id as usize].kids[r4].dead);
+        // puct_cool > 0: at extra_n = 0, T_eff == 1.0 (matches baseline).
+        lat.var_order = 0;
+        lat.puct_temp = 1.0;
+        lat.puct_cool = 0.0;
+        let base_pick = lat.select(node_id, 1.5).unwrap();
+        lat.puct_cool = 2.0;
+        assert_eq!(
+            lat.select(node_id, 1.5).unwrap(),
+            base_pick,
+            "puct_cool at 0 extra descents has ln(1)=0 so T_eff==1.0"
         );
     }
 }
