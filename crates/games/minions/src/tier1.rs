@@ -248,6 +248,9 @@ pub struct T1Params {
     /// `mutant_cap` spawn fast mutants directly instead of waiting (never adds
     /// extra tier-2 descents).
     pub mutant_cap: u32,
+    /// > 0: guide fast-mutant candidate choice sampling by cached tier-2 `logp`
+    /// from `feed_expand` via Plackett-Luce (`logp + temp * Gumbel`; 0 = uniform).
+    pub mutant_guide_temp: f32,
     /// Also (2026-10-27, user: tune where widening effort goes by phase):
     /// with this probability a widening starts from a child's level-1
     /// prefix (fates complete) to look for other moves; drawn before
@@ -482,6 +485,7 @@ impl Default for T1Params {
             mutant_p: 0.0,
             mutant_fast: false,
             mutant_cap: 0,
+            mutant_guide_temp: 0.0,
             frac_visits: 0,
             frac_temp: 1.0,
             option_pw_through: false,
@@ -3551,6 +3555,7 @@ impl Tier1 {
             l.quick_visited_plain = self.params.quick_visited_plain;
             l.inhibit_repeats = self.params.t2_inhibit;
             l.take_mode = self.params.t2_take;
+            l.mutant_guide_temp = self.params.mutant_guide_temp;
             l.shadow_quick = self.params.shadow_quick;
             l.vl_scale = self.params.vl_scale;
             l.fresh_ret = self.params.fresh_ret;
@@ -4097,6 +4102,7 @@ impl Tier1 {
                 l.quick_visited_plain = self.params.quick_visited_plain;
                 l.inhibit_repeats = self.params.t2_inhibit;
                 l.take_mode = self.params.t2_take;
+            l.mutant_guide_temp = self.params.mutant_guide_temp;
                 l.shadow_quick = self.params.shadow_quick;
                 l.vl_scale = self.params.vl_scale;
                 l.fresh_ret = self.params.fresh_ret;

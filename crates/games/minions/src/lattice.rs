@@ -1408,9 +1408,99 @@ pub struct Lattice {
     /// Cached `attack_part_fast` post-attack states keyed by fate+move subkey hash
     /// (verified by exact `Key` equality), bounded at `POST_CACHE_CAP`.
     post_cache: HashMap<u64, (Key, Option<MinionsState>), BuildHasherDefault<Prehashed>>,
+    /// > 0: guide `fast_mutant_sink` candidate choice ordering by cached tier-2
+    /// `logp` from `feed_expand` via Plackett-Luce (`logp + temp * Gumbel`).
+    pub mutant_guide_temp: f32,
+    /// Cached per-variable tier-2 `logp` (quantized `logp * 1000`, `i16::MIN` unseen),
+    /// allocated lazily only when `mutant_guide_temp > 0`.
+    var_priors: Option<Box<VarPriors>>,
     /// Every node's lists (kids, witness exceptions, parents): freed with the lattice. Declared last, so it is
     /// dropped after the nodes that point into it.
     arena: Arena,
+}
+
+/// Compact per-lattice tier-2 prior cache for prior-guided fast mutants.
+struct VarPriors {
+    /// Fates (`0..n_f`) and moves (`n_f..n_fm`), indexed `[var][choice]`.
+    fm_lp: Vec<[i16; 38]>,
+    /// Spawns indexed by physical board cell `[cell][choice]` (`0..6`).
+    sp_lp: [[i16; 6]; NUM_CELLS],
+}
+
+impl VarPriors {
+    fn new(n_fm: usize) -> Self {
+        Self {
+            fm_lp: vec![[i16::MIN; 38]; n_fm],
+            sp_lp: [[i16::MIN; 6]; NUM_CELLS],
+        }
+    }
+
+    #[inline]
+    fn update_slot(slot: &mut i16, logp: f32) {
+        let q = (logp * 1000.0).clamp(-32000.0, 0.0) as i16;
+        *slot = if *slot == i16::MIN {
+            q
+        } else {
+            ((i32::from(*slot) * 3 + i32::from(q)) >> 2) as i16
+        };
+    }
+}
+
+/// Order `cands` in place: if `temp > 0` and at least one candidate has a cached
+/// tier-2 prior in `lp_row`, sort descending by `logp + temp * Gumbel(0, 1)`
+/// (Plackett-Luce sampling without replacement); returns true if already ordered.
+fn order_cands_by_prior<R: Rng>(
+    cands: &mut [u8],
+    lp_row: Option<&[i16]>,
+    temp: f32,
+    rng: &mut R,
+) -> bool {
+    if temp <= 0.0 || cands.len() <= 1 {
+        return false;
+    }
+    let Some(row) = lp_row else {
+        return false;
+    };
+    let mut min_seen = f32::INFINITY;
+    for &c in cands.iter() {
+        let idx = c as usize;
+        if idx < row.len() && row[idx] != i16::MIN {
+            let lp = f32::from(row[idx]) * 0.001;
+            if lp < min_seen {
+                min_seen = lp;
+            }
+        }
+    }
+    if !min_seen.is_finite() {
+        return false;
+    }
+    let unseen = min_seen - 1.0;
+    let mut scores = [0.0f32; N_OFFSETS];
+    for (i, &c) in cands.iter().enumerate() {
+        let idx = c as usize;
+        let lp = if idx < row.len() && row[idx] != i16::MIN {
+            f32::from(row[idx]) * 0.001
+        } else {
+            unseen
+        };
+        let u = rng.gen::<f32>().clamp(1e-7, 1.0 - 1e-7);
+        let g = -(-u.ln()).ln();
+        scores[i] = lp + temp * g;
+    }
+    // Insertion sort descending by score (nc <= 37, zero alloc).
+    for i in 1..cands.len() {
+        let kc = cands[i];
+        let ks = scores[i];
+        let mut j = i;
+        while j > 0 && scores[j - 1] < ks {
+            cands[j] = cands[j - 1];
+            scores[j] = scores[j - 1];
+            j -= 1;
+        }
+        cands[j] = kc;
+        scores[j] = ks;
+    }
+    true
 }
 
 /// One change to the direct-visit atoms at node `node`'s commitments
@@ -2356,6 +2446,8 @@ impl Lattice {
             scache: HashMap::default(),
             scache_max_pos: 0,
             post_cache: HashMap::default(),
+            mutant_guide_temp: 0.0,
+            var_priors: None,
         };
         if start.is_terminal() {
             l.terminal = Some(start.terminal_value());
@@ -3513,6 +3605,24 @@ impl Lattice {
             }
             i = j;
         }
+        if self.mutant_guide_temp > 0.0 {
+            let n_fm = self.n_fm;
+            let vp = self
+                .var_priors
+                .get_or_insert_with(|| Box::new(VarPriors::new(n_fm)));
+            for k in self.nodes[n as usize].kids.iter() {
+                let v = k.var as usize;
+                let ch = k.choice as usize;
+                if v < n_fm {
+                    if ch < 38 {
+                        VarPriors::update_slot(&mut vp.fm_lp[v][ch], k.logp);
+                    }
+                } else if (k.cell as usize) < NUM_CELLS && ch < 6 {
+                    VarPriors::update_slot(&mut vp.sp_lp[k.cell as usize][ch], k.logp);
+                }
+            }
+        }
+        let node = &mut self.nodes[n as usize];
         let mut kw = 0.0;
         for (k, &v) in node.kids.iter_mut().zip(&out.values) {
             k.v = v;
@@ -6914,9 +7024,19 @@ impl Lattice {
                     }
                     s_other = Minions::apply(&s_other, &MinionsMove::Spawn { unit, at });
                 }
+                let guided = order_cands_by_prior(
+                    &mut cands[..nc],
+                    self.var_priors
+                        .as_deref()
+                        .map(|vp| &vp.sp_lp[cell as usize][..]),
+                    self.mutant_guide_temp,
+                    rng,
+                );
                 for ci in 0..nc {
-                    let cj = ci + rng.gen_range(0..(nc - ci));
-                    cands.swap(ci, cj);
+                    if !guided {
+                        let cj = ci + rng.gen_range(0..(nc - ci));
+                        cands.swap(ci, cj);
+                    }
                     let new_code = cands[ci];
                     let cand_key = source_key.set(v, new_code);
                     let mut next = s_other.clone();
@@ -7032,13 +7152,23 @@ impl Lattice {
                             nc += 1;
                         }
                     }
+                    let guided = order_cands_by_prior(
+                        &mut cands[..nc],
+                        self.var_priors
+                            .as_deref()
+                            .and_then(|vp| vp.fm_lp.get(v).map(|r| &r[..])),
+                        self.mutant_guide_temp,
+                        rng,
+                    );
                     let mut attempts = 0usize;
                     for ci in 0..nc {
                         if attempts >= 6 {
                             break;
                         }
-                        let cj = ci + rng.gen_range(0..(nc - ci));
-                        cands.swap(ci, cj);
+                        if !guided {
+                            let cj = ci + rng.gen_range(0..(nc - ci));
+                            cands.swap(ci, cj);
+                        }
                         let k = cands[ci];
                         let fm_cand_key = fm_key.set(v, k);
                         if !ctx.has_necro_kill {
@@ -7132,9 +7262,19 @@ impl Lattice {
                         cands[nc] = f;
                         nc += 1;
                     }
+                    let guided = order_cands_by_prior(
+                        &mut cands[..nc],
+                        self.var_priors
+                            .as_deref()
+                            .and_then(|vp| vp.fm_lp.get(v).map(|r| &r[..])),
+                        self.mutant_guide_temp,
+                        rng,
+                    );
                     for ci in 0..nc {
-                        let cj = ci + rng.gen_range(0..(nc - ci));
-                        cands.swap(ci, cj);
+                        if !guided {
+                            let cj = ci + rng.gen_range(0..(nc - ci));
+                            cands.swap(ci, cj);
+                        }
                         let f = cands[ci];
                         let fm_cand_key = fm_key.set(v, f);
                         if !est.necromancer && !ctx.has_necro_kill {
@@ -9802,6 +9942,61 @@ pub(crate) mod tests {
         eprintln!("fast_mutant_sink: checked {checked_keys} descent keys, {checked_mutants} legal mutants");
         assert!(checked_keys >= 40, "too few keys checked: {checked_keys}");
         assert!(checked_mutants >= 80, "too few mutants produced: {checked_mutants}");
+    }
+
+    #[test]
+    fn fast_mutant_prior_guided() {
+        let mut rng = ChaCha8Rng::seed_from_u64(99);
+        // Unit-test Plackett-Luce ordering prefers higher logp choices.
+        let mut row = [i16::MIN; 8];
+        row[1] = -3000;
+        row[3] = -100;
+        row[5] = -2500;
+        let mut top3 = 0usize;
+        for _ in 0..200 {
+            let mut cands = [1u8, 3, 5, 6];
+            assert!(order_cands_by_prior(&mut cands, Some(&row), 0.5, &mut rng));
+            if cands[0] == 3 {
+                top3 += 1;
+            }
+        }
+        assert!(top3 > 180, "expected choice 3 to dominate, got {top3}/200");
+
+        // End-to-end guided fast mutants populate var_priors and stay 100% legal.
+        let real = random_opening(16, 1.0884, &mut rng).0;
+        let mut l = Lattice::new(StepState::begin(&real, 11)).unwrap();
+        if l.terminal.is_none() {
+            l.take_mode = true;
+            l.mutant_guide_temp = 0.5;
+            let mut sinks = Vec::new();
+            for _ in 0..8 {
+                let (sink, _, _) = l
+                    .descend(&HashLatticeEval, Cursor::at(0, 0.0), 1.5)
+                    .unwrap();
+                sinks.push(sink);
+                if l.take(sink).unwrap() {
+                    break;
+                }
+            }
+            assert!(l.var_priors.is_some(), "var_priors not populated on feed_expand");
+            let mut ok = 0usize;
+            for &src in &sinks {
+                for _ in 0..6 {
+                    if let Some(ms) = l.fast_mutant_sink(src, &mut rng) {
+                        let sn = &l.nodes[ms as usize];
+                        let actions = turn_actions(&real, sn.state().done()).unwrap();
+                        let mut s = real.clone();
+                        for mv in &actions {
+                            s = Minions::apply(&s, mv);
+                        }
+                        assert_eq!(s.key(), sn.state().real_base().key());
+                        l.take(ms).unwrap();
+                        ok += 1;
+                    }
+                }
+            }
+            assert!(ok >= 10, "too few guided mutants: {ok}");
+        }
     }
 
     #[test]
