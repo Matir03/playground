@@ -57,9 +57,11 @@
 //! dropped and reported back through [`Realized::spec`], which is what the nets
 //! train on.
 
+use std::cmp::Reverse;
+
 use crate::assign;
-use crate::bitboard::{self, bit, has, Bb, FULL};
-use crate::game::{Minions, MinionsMove, MinionsState, PHASE_SPAWN};
+use crate::bitboard::{self, bit, cells, has, reachable, Bb, FULL};
+use crate::game::{Minions, MinionsMove, MinionsState, MOVED, PHASE_ATTACK, PHASE_SPAWN};
 use crate::map::{cell_name, dist, NO_CELL, NUM_CELLS};
 use crate::units::{Attack, Unit, BUYABLE};
 use playground_core::Game;
@@ -158,11 +160,10 @@ pub const MOVE_OFF: [[u8; NUM_CELLS]; NUM_CELLS] = {
 };
 
 /// The offset slot that walks `from` to `to`, if one exists.
-///
-/// The inverse of [`MOVE_DEST`]; a linear scan over 37 entries, which is cheaper
-/// than carrying a second table.
+#[inline]
 pub fn offset_index(from: u8, to: u8) -> Option<u8> {
-    (0..N_OFFSETS as u8).find(|&k| MOVE_DEST[from as usize][k as usize] == to)
+    let k = MOVE_OFF[from as usize][to as usize];
+    (k != 255).then_some(k)
 }
 
 const fn build_move_dest() -> [[u8; N_OFFSETS]; NUM_CELLS] {
@@ -946,10 +947,8 @@ fn realize_canonical_into(
     // Pending declared moves, indexed by *origin*: each unit moves at most once,
     // so the origin identifies it for the whole turn.
     let mut want = [NO_CELL; NUM_CELLS];
-    for c in 0..NUM_CELLS as u8 {
-        if s.piece_at(c).is_none_or(|(sd, _)| sd != me) {
-            continue;
-        }
+    let mut pending: Bb = 0;
+    for c in cells(side_bb(&s, me)) {
         let k = spec.moves[c as usize];
         if k == NO_MOVE || k as usize >= N_OFFSETS {
             continue;
@@ -957,14 +956,17 @@ fn realize_canonical_into(
         let d = MOVE_DEST[c as usize][k as usize];
         if d != NO_CELL && d != c {
             want[c as usize] = d;
+            pending |= bit(c);
             fid.declared_moves += 1;
         } else if k == 0 {
             out.moves[c as usize] = 0; // an honoured "stay"
         }
     }
-    fid.declared_kills = (0..NUM_CELLS)
-        .filter(|&c| spec.targets[c] != TARGET_STAY && is_enemy(&s, c as u8, me))
-        .count() as u32;
+    for c in cells(side_bb(&s, 1 - me)) {
+        if spec.targets[c as usize] != TARGET_STAY {
+            fid.declared_kills += 1;
+        }
+    }
 
     loop {
         fid.iterations += 1;
@@ -973,51 +975,59 @@ fn realize_canonical_into(
         // ── M: every pending move whose destination is now free and reachable.
         // `enemy` is fixed for this pass (only kills change it), so the movement
         // mask is computed once; only emptiness shifts as units move.
-        let enemy = side_bb(&s, 1 - me);
-        let ground_pass = FULL & !enemy;
-        let mut empty = empty_bb(&s);
-        for o in 0..NUM_CELLS as u8 {
-            let d = want[o as usize];
-            if d == NO_CELL {
-                continue;
+        if pending != 0 {
+            let enemy = side_bb(&s, 1 - me);
+            let ground_pass = FULL & !enemy;
+            let mut empty = empty_bb(&s);
+            for o in cells(pending) {
+                let d = want[o as usize];
+                let Some((sd, unit)) = s.piece_at(o) else {
+                    want[o as usize] = NO_CELL; // died before it could move
+                    pending &= !bit(o);
+                    continue;
+                };
+                if sd != me || !s.can_move_piece(o) {
+                    continue;
+                }
+                if !has(empty, d) {
+                    continue; // occupied for now; a later iteration may free it
+                }
+                let st = unit.stats();
+                let pass = if st.flying { FULL } else { ground_pass };
+                if !has(reachable(bit(o), st.speed, pass), d) {
+                    continue; // blocked; killing the blocker may open it later
+                }
+                let mv = MinionsMove::Move { from: o, to: d };
+                s.cells[d as usize] = s.cells[o as usize];
+                s.pstate[d as usize] = s.pstate[o as usize] | MOVED;
+                s.cells[o as usize] = 0;
+                s.pstate[o as usize] = 0;
+                s.ply += 1;
+                actions.push(mv);
+                empty = (empty | bit(o)) & !bit(d);
+                out.moves[o as usize] = spec.moves[o as usize];
+                want[o as usize] = NO_CELL;
+                pending &= !bit(o);
+                fid.done_moves += 1;
+                progress = true;
             }
-            let Some((sd, unit)) = s.piece_at(o) else {
-                want[o as usize] = NO_CELL; // died before it could move
-                continue;
-            };
-            if sd != me || !s.can_move_piece(o) {
-                continue;
-            }
-            if !bitboard::has(empty, d) {
-                continue; // occupied for now; a later iteration may free it
-            }
-            let st = unit.stats();
-            let pass = if st.flying { FULL } else { ground_pass };
-            if !bitboard::has(bitboard::reachable(bit(o), st.speed, pass), d) {
-                continue; // blocked; killing the blocker may open it later
-            }
-            let mv = MinionsMove::Move { from: o, to: d };
-            s = Minions::apply(&s, &mv);
-            actions.push(mv);
-            empty = (empty | bit(o)) & !bit(d);
-            out.moves[o as usize] = spec.moves[o as usize];
-            want[o as usize] = NO_CELL;
-            fid.done_moves += 1;
-            progress = true;
         }
 
         // ── A: every declared kill/unsummon that can now be completed.
-        progress |= attack_pass(&mut s, spec, &mut out, actions, &mut fid, &want, me);
+        if fid.done_kills < fid.declared_kills {
+            progress |= attack_pass(&mut s, spec, &mut out, actions, &mut fid, &want, me);
+        }
 
         // ── C: when nothing else moves, the declared cycles (each unit's
         // destination the origin of the next, still standing there).
-        if !progress && s.winner == 0 {
+        if !progress && s.winner == 0 && pending != 0 {
             for mv in declared_cycles(&s, &want, me) {
                 s = Minions::apply(&s, &mv);
                 actions.push(mv);
                 for (o, _) in mv.relocations() {
                     out.moves[o as usize] = spec.moves[o as usize];
                     want[o as usize] = NO_CELL;
+                    pending &= !bit(o);
                     fid.done_moves += 1;
                 }
                 progress = true;
@@ -1032,7 +1042,12 @@ fn realize_canonical_into(
     // ── Close the attack phase. On turn 0 this ends the turn outright.
     if s.winner == 0 {
         actions.push(MinionsMove::EndPhase);
-        s = Minions::apply(&s, &MinionsMove::EndPhase);
+        if s.phase == PHASE_ATTACK && s.turn > 0 {
+            s.phase = PHASE_SPAWN;
+            s.ply += 1;
+        } else {
+            s = Minions::apply(&s, &MinionsMove::EndPhase);
+        }
     }
 
     // ── S: spawns.
@@ -1148,8 +1163,9 @@ fn attack_pass(
 
     // Unsummon first: only the necromancer can do it, so it competes with
     // nothing, and spending it early never costs a kill.
-    for e in 0..NUM_CELLS as u8 {
-        if spec.targets[e as usize] != TARGET_UNSUMMON || !is_enemy(s, e, me) {
+    let enemies = side_bb(s, 1 - me);
+    for e in cells(enemies) {
+        if spec.targets[e as usize] != TARGET_UNSUMMON {
             continue;
         }
         let (_, target) = s.piece_at(e).expect("checked");
@@ -1157,10 +1173,10 @@ fn attack_pass(
             continue; // would be 1 wasted damage, not a removal
         }
         let Some(n) = find_necromancer(s, me) else {
-            continue;
+            break;
         };
-        if bitboard::has(used, n) || !s.can_attack_piece(n, Unit::Necromancer) {
-            continue;
+        if has(used, n) || !s.can_attack_piece(n, Unit::Necromancer) {
+            break;
         }
         if dist(n, e) > Unit::Necromancer.stats().range as u32 {
             continue;
@@ -1175,6 +1191,7 @@ fn attack_pass(
         if s.winner != 0 {
             return true;
         }
+        break; // necromancer attacks at most once
     }
 
     // Kills: plan first, then execute. Greedy handles essentially everything;
@@ -1183,7 +1200,7 @@ fn attack_pass(
     // unrealizable in the first place.
     // (stack buffers: this runs every pass of every realization)
     let (mut kill_buf, mut nk) = ([0u8; NUM_CELLS], 0usize);
-    for e in 0..NUM_CELLS as u8 {
+    for e in cells(enemies) {
         if spec.targets[e as usize] == TARGET_KILL && is_enemy(s, e, me) {
             kill_buf[nk] = e;
             nk += 1;
@@ -1194,10 +1211,9 @@ fn attack_pass(
         return fired;
     }
     let (mut atk_buf, mut na) = ([0u8; NUM_CELLS], 0usize);
-    for a in 0..NUM_CELLS as u8 {
-        if !bitboard::has(used, a)
-            && s.piece_at(a)
-                .is_some_and(|(sd, u)| sd == me && s.can_attack_piece(a, u))
+    for a in cells(side_bb(s, me) & !used) {
+        if s.piece_at(a)
+            .is_some_and(|(_, u)| s.can_attack_piece(a, u))
         {
             atk_buf[na] = a;
             na += 1;
@@ -1227,13 +1243,7 @@ fn attack_pass(
                 .collect();
             // Preference order, honoured by the greedy tier: units with no
             // pending move first, since spending their attack costs nothing.
-            reach.sort_by_key(|&(i, d)| {
-                (
-                    want[atk_cells[i] as usize] != NO_CELL,
-                    std::cmp::Reverse(d),
-                    i,
-                )
-            });
+            reach.sort_by_key(|&(i, d)| (want[atk_cells[i] as usize] != NO_CELL, Reverse(d), i));
             assign::Target {
                 cell: e,
                 need: tgt.stats().defense.saturating_sub(s.damage_on(e)) as u32,
@@ -1290,10 +1300,8 @@ fn attack_pass(
 }
 
 fn find_necromancer(s: &MinionsState, side: u8) -> Option<u8> {
-    (0..NUM_CELLS as u8).find(|&c| {
-        s.piece_at(c)
-            .is_some_and(|(sd, u)| sd == side && u.stats().necromancer)
-    })
+    cells(side_bb(s, side))
+        .find(|&c| s.piece_at(c).is_some_and(|(_, u)| u.stats().necromancer))
 }
 
 #[cfg(test)]

@@ -22,16 +22,25 @@
 //!
 //! Everything runs in the mover's canonical frame (the mover is side 0).
 
+use std::cell::RefCell;
+use std::cmp::Reverse;
+use std::collections::HashSet;
+use std::mem::take;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
 
+use crate::arena::{give_back, take_set, CellList, InlineStack};
 use crate::assign;
-use crate::bitboard::{self, bit, has, Bb, FULL};
-use crate::game::{Minions, MinionsMove, MinionsState, PHASE_SPAWN};
-use crate::map::{IS_GRAVEYARD, NO_CELL, NUM_CELLS};
+use crate::bitboard::{self, bit, cells, has, reachable, Bb, FULL};
+use crate::game::{Minions, MinionsMove, MinionsState, MOVED, PHASE_ATTACK, PHASE_SPAWN};
+use crate::map::{dist, IS_GRAVEYARD, N, NO_CELL, NUM_CELLS};
 use crate::turn::{
-    kill_damage_against, realize, TurnSpec, MOVE_DEST, NO_MOVE, N_OFFSETS, TARGET_KILL,
-    TARGET_STAY, TARGET_UNSUMMON,
+    declared_cycles, kill_damage_against, realize, realize_attack_quiet, TurnSpec, MOVE_DEST,
+    NO_MOVE, N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
 };
 use crate::units::{Attack, Unit, BUYABLE};
 use playground_core::Game;
@@ -233,6 +242,43 @@ impl View {
     }
 }
 
+/// Precomputed hex balls `REACH_BALL[c][r]`: every cell within hex distance `r` of `c`.
+const REACH_BALL: [[Bb; 5]; NUM_CELLS] = {
+    let mut t = [[0u128; 5]; NUM_CELLS];
+    let n = N as i32;
+    let mut c = 0;
+    while c < NUM_CELLS {
+        let cx = (c as i32) % n;
+        let cy = (c as i32) / n;
+        let mut x = 0;
+        while x < NUM_CELLS {
+            let dx = (x as i32) % n - cx;
+            let dy = (x as i32) / n - cy;
+            let s = dx + dy;
+            let ax = if dx < 0 { -dx } else { dx };
+            let ay = if dy < 0 { -dy } else { dy };
+            let asum = if s < 0 { -s } else { s };
+            let mut d = ax;
+            if ay > d {
+                d = ay;
+            }
+            if asum > d {
+                d = asum;
+            }
+            if d <= 4 {
+                let mut r = d as usize;
+                while r <= 4 {
+                    t[c][r] |= 1u128 << x;
+                    r += 1;
+                }
+            }
+            x += 1;
+        }
+        c += 1;
+    }
+    t
+};
+
 /// Whether the friendly unit on `c` could attack some enemy in `enemies` this
 /// turn, optimistically: from any hex within its speed ignoring blockers
 /// (from `c` only if lumbering or unable to move).
@@ -244,18 +290,26 @@ fn could_attack(base: &MinionsState, c: u8, enemies: Bb) -> bool {
         return false;
     }
     let st = u.stats();
+    if st.range == 0 {
+        return false;
+    }
+    let r = if st.lumbering || !base.can_move_piece(c) {
+        st.range as usize
+    } else {
+        (st.speed + st.range) as usize
+    };
+    if r < REACH_BALL[0].len() {
+        return enemies & REACH_BALL[c as usize][r] != 0;
+    }
     let from = if st.lumbering || !base.can_move_piece(c) {
         bit(c)
     } else {
-        bitboard::reachable(bit(c), st.speed, FULL)
+        reachable(bit(c), st.speed, FULL)
     };
-    // (2026-11-15) one flood fill from `from` for the enemies outside it (some hex of `from` within range); only an
-    // enemy inside `from` needs another hex of it, tested alone (was a flood fill per enemy)
-    if enemies & !from & bitboard::reachable(from, st.range, FULL) != 0 {
+    if enemies & !from & reachable(from, st.range, FULL) != 0 {
         return true;
     }
-    bitboard::cells(enemies & from)
-        .any(|e| from & bitboard::reachable(bit(e), st.range, FULL) & !bit(e) != 0)
+    cells(enemies & from).any(|e| from & reachable(bit(e), st.range, FULL) & !bit(e) != 0)
 }
 
 fn side_bb(s: &MinionsState, side: u8) -> Bb {
@@ -278,13 +332,26 @@ impl StepState {
     pub fn begin_after(real: &MinionsState, salt: u64, done: TurnSpec) -> Self {
         let flipped = real.side == 1;
         let base = real.canonical();
+        Self::begin_canonical(base, flipped, None, salt, done)
+    }
+
+    /// Like [`Self::begin_after`], taking an already-canonical `base` (`side == 0`)
+    /// and its `flipped` bit (plus optional precomputed `base_key`) so callers avoid
+    /// redundant rotations and double `base.key()` hashes.
+    pub(crate) fn begin_canonical(
+        base: MinionsState,
+        flipped: bool,
+        base_key: Option<u128>,
+        salt: u64,
+        done: TurnSpec,
+    ) -> Self {
         let mut s = Self {
-            base: std::sync::Arc::new(TurnBase { state: base, done }),
+            base: Arc::new(TurnBase { state: base, done }),
             flipped,
             spec: TurnSpec::empty(),
-            enemies: crate::arena::CellList::new(),
-            friends: crate::arena::CellList::new(),
-            spawn_cells: crate::arena::CellList::new(),
+            enemies: CellList::new(),
+            friends: CellList::new(),
+            spawn_cells: CellList::new(),
             stage: Stage::Fates,
             idx: 0,
             claimed: 0,
@@ -298,8 +365,10 @@ impl StepState {
             s.stage = Stage::Terminal;
             return s;
         }
-        let mut rng = s.rng(1);
-        let mut en: crate::arena::CellList = bitboard::cells(side_bb(&s.base, 1)).collect();
+        let k = base_key.unwrap_or_else(|| s.base.key());
+        let mut rng = Self::rng_for_key(k, salt, 1);
+        let enemies = side_bb(&s.base, 1);
+        let mut en: CellList = cells(enemies).collect();
         en.shuffle(&mut rng);
         // The necromancer's fate first: "kill it" ends the game, and "spare
         // it" keeps every later witness from winning its way past the rest.
@@ -314,24 +383,36 @@ impl StepState {
         s.enemies = en;
         // Units that could in theory attack some enemy this turn decide first
         // (their moves constrain the rest most); shuffled within each group.
-        let enemies = side_bb(&s.base, 1);
-        let (mut threats, mut others): (Vec<u8>, Vec<u8>) =
-            bitboard::cells(side_bb(&s.base, 0)).partition(|&c| could_attack(&s.base, c, enemies));
+        let mut threats = CellList::new();
+        let mut others = CellList::new();
+        for c in cells(side_bb(&s.base, 0)) {
+            if could_attack(&s.base, c, enemies) {
+                threats.push(c);
+            } else {
+                others.push(c);
+            }
+        }
         threats.shuffle(&mut rng);
         others.shuffle(&mut rng);
-        threats.extend(others);
-        s.friends = threats.into();
+        for &c in others.iter() {
+            threats.push(c);
+        }
+        s.friends = threats;
         s.settle();
         s
     }
 
-    fn rng(&self, tag: u64) -> rand_chacha::ChaCha8Rng {
-        let k = self.base.key();
+    #[inline]
+    fn rng_for_key(k: u128, salt: u64, tag: u64) -> ChaCha8Rng {
         let seed = (k as u64)
             ^ ((k >> 64) as u64).rotate_left(17)
-            ^ self.salt
+            ^ salt
             ^ tag.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        rand_chacha::ChaCha8Rng::seed_from_u64(seed)
+        ChaCha8Rng::seed_from_u64(seed)
+    }
+
+    fn rng(&self, tag: u64) -> ChaCha8Rng {
+        Self::rng_for_key(self.base.key(), self.salt, tag)
     }
 
     /// The real position this turn started from.
@@ -374,9 +455,10 @@ impl StepState {
 
     /// Start the next turn from `next` (in this turn's canonical frame).
     fn next_turn(&mut self, next: MinionsState) {
-        let real = if self.flipped { next.rotated() } else { next };
+        let flipped = (next.side == 1) ^ self.flipped;
+        let base = if next.side == 1 { next.rotated() } else { next };
         let done = self.spec;
-        *self = StepState::begin_after(&real, self.salt, done);
+        *self = StepState::begin_canonical(base, flipped, None, self.salt, done);
     }
 
     /// Realize the fates and moves. On success moves to `Spawns` (or on to the
@@ -387,13 +469,7 @@ impl StepState {
         };
         if post.winner != 0 || post.phase != PHASE_SPAWN {
             // Game over, or turn 0 (no spawn phase): `post` is already the next turn.
-            if post.winner != 0 {
-                let real = if self.flipped { post.rotated() } else { post };
-                let done = self.spec;
-                *self = StepState::begin_after(&real, self.salt, done);
-            } else {
-                self.next_turn(post);
-            }
+            self.next_turn(post);
             return true;
         }
         let mut cells: crate::arena::CellList = bitboard::cells(post.spawn_bb(0)).collect();
@@ -2523,16 +2599,115 @@ pub fn attack_part_fast(base: &MinionsState, spec: &TurnSpec) -> Option<MinionsS
     r
 }
 
+/// Fast path for acyclic move-only declarations (no declared kills/unsummons):
+/// returns `Some(Some(post))` if realizable, `Some(None)` if provably impossible,
+/// or `None` to fall back (has kills, a movement cycle, or unusual offsets).
+fn try_move_only_fast(base: &MinionsState, spec: &TurnSpec) -> Option<Option<MinionsState>> {
+    if base.winner != 0 || !spec.targets.iter().all(|&t| t == TARGET_STAY) {
+        return None;
+    }
+    let enemies = side_bb(base, 1);
+    let ground_pass = FULL & !enemies;
+    let mut seen_dest: Bb = 0;
+    let mut moving_origins: Bb = 0;
+    let mut moving_dests: Bb = 0;
+    let mut dest_of = [NO_CELL; NUM_CELLS];
+    let mut movers = [(0u8, 0u8); NUM_CELLS];
+    let mut nm = 0usize;
+    for f in cells(side_bb(base, 0)) {
+        let k = spec.moves[f as usize];
+        let d = if k == NO_MOVE || k == 0 {
+            f
+        } else if (k as usize) < N_OFFSETS {
+            let dst = MOVE_DEST[f as usize][k as usize];
+            if dst == NO_CELL {
+                return None;
+            }
+            dst
+        } else {
+            return None;
+        };
+        if has(enemies, d) || has(seen_dest, d) {
+            return Some(None);
+        }
+        seen_dest |= bit(d);
+        if d != f {
+            if !base.can_move_piece(f) {
+                return Some(None);
+            }
+            let Some((_, u)) = base.piece_at(f) else {
+                return Some(None);
+            };
+            let st = u.stats();
+            let pass = if st.flying { FULL } else { ground_pass };
+            if !has(reachable(bit(f), st.speed, pass), d) {
+                return Some(None);
+            }
+            moving_origins |= bit(f);
+            moving_dests |= bit(d);
+            dest_of[f as usize] = d;
+            movers[nm] = (f, d);
+            nm += 1;
+        }
+    }
+    // Check acyclicity of the mover graph (if a cycle exists, fall back to exact cycle handling).
+    if moving_origins & moving_dests != 0 {
+        let mut left = moving_origins;
+        let mut visited: Bb = 0;
+        while left != 0 {
+            let start = left.trailing_zeros() as u8;
+            let mut cur = start;
+            let mut path: Bb = 0;
+            while has(moving_origins, cur) && !has(visited, cur) {
+                if has(path, cur) {
+                    return None;
+                }
+                path |= bit(cur);
+                cur = dest_of[cur as usize];
+            }
+            visited |= path;
+            left &= !path;
+        }
+    }
+    let mut s = base.clone();
+    for &(f, _) in &movers[..nm] {
+        s.cells[f as usize] = 0;
+        s.pstate[f as usize] = 0;
+    }
+    for &(f, d) in &movers[..nm] {
+        s.cells[d as usize] = base.cells[f as usize];
+        s.pstate[d as usize] = base.pstate[f as usize] | MOVED;
+    }
+    s.ply += nm as u32;
+    if s.phase == PHASE_ATTACK && s.turn > 0 {
+        s.phase = PHASE_SPAWN;
+        s.ply += 1;
+    } else {
+        s = Minions::apply(&s, &MinionsMove::EndPhase);
+    }
+    Some(Some(s))
+}
+
 fn attack_part_fast_inner(base: &MinionsState, spec: &TurnSpec) -> Option<MinionsState> {
+    if let Some(res) = try_move_only_fast(base, spec) {
+        return res;
+    }
     let mut sp = *spec;
     sp.spawns = [0; NUM_CELLS];
     if dp_on() {
-        match dp_decide_log(base, &sp, &mut Vec::new()) {
-            Some(r) => return r, // exact either way
-            None => {}
+        thread_local! {
+            static DP_BUF: RefCell<Vec<MinionsMove>> = RefCell::new(Vec::with_capacity(64));
+        }
+        let decided = DP_BUF.with(|b| {
+            let mut log = b.borrow_mut();
+            log.clear();
+            dp_decide_log(base, &sp, &mut log)
+        });
+        if let Some(r) = decided {
+            return r; // exact either way
         }
     }
-    let r = crate::turn::realize_attack_quiet(base, &sp);
+    let r = realize_attack_quiet(base, &sp);
     let s = r.next;
     if s.winner != 0 {
         return Some(s); // a won game needs nothing else declared to happen
@@ -4646,7 +4821,14 @@ fn exact_realize_inner(
 /// (it plays engine actions and checks the result); complete for turns without declared cycles under the model
 /// (`Model.lean`), with failures memoized per (dead, used). Returns the position after the attack phase.
 pub fn dp_realize(base: &MinionsState, spec: &TurnSpec) -> Option<MinionsState> {
-    dp_realize_log(base, spec, &mut Vec::new())
+    thread_local! {
+        static BUF: RefCell<Vec<MinionsMove>> = RefCell::new(Vec::with_capacity(64));
+    }
+    BUF.with(|b| {
+        let mut log = b.borrow_mut();
+        log.clear();
+        dp_realize_log(base, spec, &mut log)
+    })
 }
 
 /// The enemy necromancer is among the declared removals: the only declarations where a won game lets declared
@@ -4696,11 +4878,17 @@ pub fn dp_realize_log(
     let me = 0u8;
     let mut want = [NO_CELL; NUM_CELLS];
     let mut pending: Bb = 0;
-    // friends by index: origin, destination
+    // friends by index: origin, destination, unit, whether able to attack at destination
     let mut fo = [0u8; 32];
     let mut fd = [0u8; 32];
+    let mut fu = [Unit::Zombie; 32];
+    let mut fu_dmg = [0u8; 32];
+    let mut can_atk = [false; 32];
     let mut nf = 0;
-    for c in bitboard::cells(side_bb(base, me)) {
+    let mut seen_dest: Bb = 0;
+    let mut dest_conflict = false;
+    let mut bad_mover = false;
+    for c in cells(side_bb(base, me)) {
         let k = spec.moves[c as usize];
         let d = if k == NO_MOVE || k == 0 {
             c
@@ -4710,33 +4898,105 @@ pub fn dp_realize_log(
         if d == NO_CELL || nf == 31 {
             return None;
         }
+        if has(seen_dest, d) {
+            dest_conflict = true;
+        }
+        seen_dest |= bit(d);
+        let (_, unit) = base.piece_at(c).expect("friend");
         if d != c {
+            if !base.can_move_piece(c) {
+                bad_mover = true;
+            }
             want[c as usize] = d;
             pending |= bit(c);
         }
         fo[nf] = c;
         fd[nf] = d;
+        fu[nf] = unit;
+        fu_dmg[nf] = match unit.stats().attack {
+            Attack::Damage(dmg) => dmg,
+            Attack::Unsummon => 1,
+        };
+        can_atk[nf] = base.can_attack_piece(c, unit) && !(unit.stats().lumbering && d != c);
         nf += 1;
     }
     let mut tg = [0u8; 32];
     let mut nt = 0;
-    for e in bitboard::cells(side_bb(base, 1)) {
+    let mut staying_enemies: Bb = 0;
+    let mut has_necro_target = false;
+    for e in cells(side_bb(base, 1)) {
         if spec.targets[e as usize] != TARGET_STAY {
             if nt == 31 {
                 return None;
             }
+            if base.piece_at(e).is_some_and(|(_, u)| u.stats().necromancer) {
+                has_necro_target = true;
+            }
             tg[nt] = e;
             nt += 1;
+        } else {
+            staying_enemies |= bit(e);
         }
     }
-    struct Dp<'a> {
-        spec: &'a TurnSpec,
+    if !has_necro_target && (dest_conflict || bad_mover || (seen_dest & staying_enemies) != 0) {
+        return None;
+    }
+    // Precompute per-target need and attacker bitmask (each attacker in `hit_mask[ti]`
+    // deals `fu_dmg[i]` — 1 for unsummon or persistent-vs-unsummon, `d` for Damage(d)).
+    let mut need_t = [0u32; 32];
+    let mut hit_mask = [0u32; 32];
+    for ti in 0..nt {
+        let t = tg[ti];
+        let (_, tu) = base.piece_at(t).expect("target");
+        let unsummon = spec.targets[t as usize] == TARGET_UNSUMMON;
+        let need = if unsummon {
+            if tu.stats().persistent {
+                if !has_necro_target {
+                    return None;
+                }
+                u32::MAX
+            } else {
+                1
+            }
+        } else {
+            u32::from(tu.stats().defense.saturating_sub(base.damage_on(t)))
+        };
+        need_t[ti] = need;
+        let mut mask = 0u32;
+        let mut total = 0u32;
+        for i in 0..nf {
+            if !can_atk[i] {
+                continue;
+            }
+            let u = fu[i];
+            if dist(fd[i], t) > u32::from(u.stats().range) {
+                continue;
+            }
+            let d = if unsummon {
+                u8::from(matches!(u.stats().attack, Attack::Unsummon))
+            } else {
+                kill_damage_against(u, tu)
+            };
+            if d > 0 {
+                mask |= 1u32 << i;
+                total += u32::from(d);
+            }
+        }
+        if !has_necro_target && total < need {
+            return None;
+        }
+        hit_mask[ti] = mask;
+    }
+    struct Dp {
         fo: [u8; 32],
         fd: [u8; 32],
-        nf: usize,
+        fu_dmg: [u8; 32],
         tg: [u8; 32],
+        need_t: [u32; 32],
+        hit_mask: [u32; 32],
         nt: usize,
-        failed: std::collections::HashSet<(u32, u32), KeyBuildPair>,
+        use_memo: bool,
+        failed: HashSet<(u32, u32), KeyBuildPair>,
         nodes: u32,
     }
     fn close(
@@ -4745,11 +5005,10 @@ pub fn dp_realize_log(
         pending: &mut Bb,
         log: &mut Vec<MinionsMove>,
     ) {
-        let mut moved = true;
-        while moved {
-            moved = false;
+        while *pending != 0 {
+            let mut moved = false;
             let enemy = side_bb(s, 1);
-            for o in bitboard::cells(*pending) {
+            for o in cells(*pending) {
                 let d = want[o as usize];
                 let Some((sd, u)) = s.piece_at(o) else {
                     continue;
@@ -4759,18 +5018,22 @@ pub fn dp_realize_log(
                 }
                 let st = u.stats();
                 let pass = if st.flying { FULL } else { FULL & !enemy };
-                if !has(bitboard::reachable(bit(o), st.speed, pass), d) {
+                if !has(reachable(bit(o), st.speed, pass), d) {
                     continue;
                 }
                 let mv = MinionsMove::Move { from: o, to: d };
-                *s = Minions::apply(s, &mv);
+                s.cells[d as usize] = s.cells[o as usize];
+                s.pstate[d as usize] = s.pstate[o as usize] | MOVED;
+                s.cells[o as usize] = 0;
+                s.pstate[o as usize] = 0;
+                s.ply += 1;
                 log.push(mv);
                 want[o as usize] = NO_CELL;
                 *pending &= !bit(o);
                 moved = true;
             }
             if !moved {
-                for mv in crate::turn::declared_cycles(s, want, 0) {
+                for mv in declared_cycles(s, want, 0) {
                     *s = Minions::apply(s, &mv);
                     log.push(mv);
                     for (o, _) in mv.relocations() {
@@ -4778,6 +5041,9 @@ pub fn dp_realize_log(
                         *pending &= !bit(o);
                     }
                     moved = true;
+                }
+                if !moved {
+                    break;
                 }
             }
         }
@@ -4801,12 +5067,17 @@ pub fn dp_realize_log(
         if all_dead {
             if pending == 0 {
                 log.push(MinionsMove::EndPhase);
+                if s.phase == PHASE_ATTACK && s.turn > 0 {
+                    s.phase = PHASE_SPAWN;
+                    s.ply += 1;
+                    return Some(s);
+                }
                 return Some(Minions::apply(&s, &MinionsMove::EndPhase));
             }
             log.truncate(mark);
             return None;
         }
-        if dp.failed.contains(&(dead, used)) {
+        if dp.use_memo && dp.failed.contains(&(dead, used)) {
             log.truncate(mark);
             return None;
         }
@@ -4815,52 +5086,34 @@ pub fn dp_realize_log(
                 continue;
             }
             let t = dp.tg[ti];
-            let Some((tsd, tu)) = s.piece_at(t) else {
-                continue;
-            };
-            if tsd == 0 {
-                continue;
-            }
-            let unsummon = dp.spec.targets[t as usize] == TARGET_UNSUMMON;
-            let need = if unsummon {
-                1
-            } else {
-                u32::from(tu.stats().defense.saturating_sub(s.damage_on(t)))
-            };
+            let need = dp.need_t[ti];
             // available attackers: unused, at their final hex (not waiting to move), able to hit t
             let mut av = [(0usize, 0u8, 0u32); 32];
             let mut na = 0;
             let mut total = 0;
-            for i in 0..dp.nf {
-                if used & (1 << i) != 0 || has(pending, dp.fo[i]) {
+            let mut m = dp.hit_mask[ti] & !used;
+            while m != 0 {
+                let i = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if has(pending, dp.fo[i]) {
                     continue;
                 }
-                let a = dp.fd[i];
-                let Some((sd, u)) = s.piece_at(a) else {
-                    continue;
-                };
-                if sd != 0
-                    || !s.can_attack_piece(a, u)
-                    || crate::map::dist(a, t) > u.stats().range as u32
-                {
-                    continue;
-                }
-                let d = if unsummon {
-                    u32::from(matches!(u.stats().attack, Attack::Unsummon))
-                } else {
-                    kill_damage_against(u, tu) as u32
-                };
-                if d > 0 {
-                    av[na] = (i, a, d);
-                    na += 1;
-                    total += d;
-                }
+                let d = u32::from(dp.fu_dmg[i]);
+                av[na] = (i, dp.fd[i], d);
+                na += 1;
+                total += d;
             }
             if total < need {
                 continue;
             }
             let av = &mut av[..na];
-            av.sort_by_key(|&(_, _, d)| std::cmp::Reverse(d));
+            if na == 2 {
+                if av[0].2 < av[1].2 {
+                    av.swap(0, 1);
+                }
+            } else if na > 2 {
+                av.sort_by_key(|&(_, _, d)| Reverse(d));
+            }
             // minimal groups: include/exclude in order, stop once need is met, keep only groups where every
             // member is needed (the smallest damage in the group is necessary)
             let mut suffix = [0u32; 33];
@@ -4868,7 +5121,7 @@ pub fn dp_realize_log(
                 suffix[j] = suffix[j + 1] + av[j].2;
             }
             // depth-first: each pop pushes at most two, the depth is at most na + 1
-            let mut stack = crate::arena::InlineStack::<(usize, u32, u32, u32), 72>::new();
+            let mut stack = InlineStack::<(usize, u32, u32, u32), 72>::new();
             stack.push((0, 0, 0, u32::MAX));
             while let Some((j, got, g, mind)) = stack.pop() {
                 if got >= need {
@@ -4906,24 +5159,35 @@ pub fn dp_realize_log(
                 stack.push((j + 1, got + d, g | (1 << i), mind.min(d)));
             }
         }
-        dp.failed.insert((dead, used));
+        if dp.use_memo {
+            dp.failed.insert((dead, used));
+        }
         log.truncate(mark);
         None
     }
+    let use_memo = nt > 1;
     let mut dp = Dp {
-        spec,
         fo,
         fd,
-        nf,
+        fu_dmg,
         tg,
+        need_t,
+        hit_mask,
         nt,
-        failed: DP_FAILED.with(crate::arena::take_set),
+        use_memo,
+        failed: if use_memo {
+            DP_FAILED.with(take_set)
+        } else {
+            HashSet::default()
+        },
         nodes: 0,
     };
     let r = go(&mut dp, base.clone(), want, pending, 0, 0, log);
-    DP_FAILED.with(|c| crate::arena::give_back(c, std::mem::take(&mut dp.failed), 4096));
-    DP_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    DP_STATS[1].fetch_add(u64::from(dp.nodes), std::sync::atomic::Ordering::Relaxed);
+    if use_memo {
+        DP_FAILED.with(|c| give_back(c, take(&mut dp.failed), 4096));
+    }
+    DP_STATS[0].fetch_add(1, Ordering::Relaxed);
+    DP_STATS[1].fetch_add(u64::from(dp.nodes), Ordering::Relaxed);
     r
 }
 
@@ -5596,6 +5860,11 @@ impl std::hash::Hasher for FxHasher {
     #[inline]
     fn write_u64(&mut self, x: u64) {
         self.add(x);
+    }
+    #[inline]
+    fn write_u128(&mut self, x: u128) {
+        self.add(x as u64);
+        self.add((x >> 64) as u64);
     }
     #[inline]
     fn write_usize(&mut self, x: usize) {

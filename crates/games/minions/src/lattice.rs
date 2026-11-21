@@ -21,20 +21,22 @@
 //! of complete turns ([`Stats::sn`], [`Stats::skids`]).
 
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 
 use anyhow::{bail, Result};
 use playground_core::Game;
 use rand::Rng;
 
-use crate::bitboard::{bit, cells, has, reachable, Bb, FULL};
+use crate::bitboard::{bit, cells, dilate, has, reachable, Bb, FULL};
 use crate::game::{Minions, MinionsMove, MinionsState, PHASE_SPAWN};
-use crate::map::{NO_CELL, NUM_CELLS};
+use crate::map::{dist, NO_CELL, NUM_CELLS};
 use crate::steps::{attack_part_fast, Stage, StepState};
 use crate::tally;
 use crate::turn::{
-    TurnSpec, MOVE_DEST, NO_MOVE, N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
+    kill_damage_against, TurnSpec, MOVE_DEST, MOVE_OFF, NO_MOVE, N_OFFSETS, TARGET_KILL,
+    TARGET_STAY, TARGET_UNSUMMON,
 };
-use crate::units::{Unit, BUYABLE};
+use crate::units::{Attack, Unit, BUYABLE};
 
 /// Time profile (ns) of the lattice's CPU work: prepare (children and
 /// witnesses), stats scans, child creation, the bridge's child views; and
@@ -383,10 +385,12 @@ impl Key {
         ((self.packed[w as usize] >> sh) & 63) as u8
     }
 
+    #[inline]
     pub fn with(mut self, v: usize, c: u8) -> Key {
-        debug_assert!(v < MAX_VARS && c < 64 && self.mask & (1 << v) == 0);
-        self.mask |= 1 << v;
-        self.packed[v / PER_WORD] |= u64::from(c) << (6 * (v % PER_WORD));
+        debug_assert!(v < MAX_VARS && c < 64 && self.mask & KBITS[v] == 0);
+        let (w, sh) = FIELD_AT[v];
+        self.mask |= KBITS[v];
+        self.packed[w as usize] |= u64::from(c) << sh;
         self
     }
 
@@ -411,19 +415,37 @@ impl Key {
     }
 
     /// With variable `v` undecided.
+    #[inline]
     pub fn without(mut self, v: usize) -> Key {
-        self.mask &= !(1 << v);
-        self.packed[v / PER_WORD] &= !(63 << (6 * (v % PER_WORD)));
+        let (w, sh) = FIELD_AT[v];
+        self.mask &= !KBITS[v];
+        self.packed[w as usize] &= !(63 << sh);
         self
     }
 
     /// With variable `v` (decided or not) set to `c`.
+    #[inline]
     pub fn set(mut self, v: usize, c: u8) -> Key {
-        let sh = 6 * (v % PER_WORD);
-        self.mask |= 1 << v;
-        self.packed[v / PER_WORD] =
-            (self.packed[v / PER_WORD] & !(63 << sh)) | (u64::from(c) << sh);
+        let (w, sh) = FIELD_AT[v];
+        self.mask |= KBITS[v];
+        self.packed[w as usize] = (self.packed[w as usize] & !(63 << sh)) | (u64::from(c) << sh);
         self
+    }
+
+    /// Sub-key restricted to variables `< n`.
+    #[inline]
+    fn prefix(&self, n: usize) -> Key {
+        let mut out = Key::default();
+        let keep: KMask = if n >= MAX_VARS { !0 } else { KBITS[n] - 1 };
+        let mut m = self.mask & keep;
+        out.mask = m;
+        let mut i = 0;
+        while m != 0 {
+            out.packed[i] = self.packed[i] & FIELD[(m & 1023) as usize];
+            m >>= PER_WORD;
+            i += 1;
+        }
+        out
     }
 }
 
@@ -1329,7 +1351,7 @@ pub struct Lattice {
     /// and continues to another turn; nothing already in tier 1 is ever returned again.
     pub take_mode: bool,
     /// Positions (and side) of the taken sinks.
-    taken_pos: std::collections::HashSet<(u128, bool)>,
+    taken_pos: HashSet<(u128, bool), FxBuild>,
     /// [`Lattice::take`] was used: a root all of whose turns are taken is
     /// exhausted (dead), not an error.
     taken_any: bool,
@@ -1381,6 +1403,11 @@ pub struct Lattice {
     /// losses) and expansion mass (kid n, kid w), all to subtract.
     dsnap: Vec<[f64; 7]>,
     scache: HashMap<u32, StatsCache, FxBuild>,
+    /// Highest `dlog` length read by any `scache` entry since the last log clear.
+    scache_max_pos: usize,
+    /// Cached `attack_part_fast` post-attack states keyed by fate+move subkey hash
+    /// (verified by exact `Key` equality), bounded at `POST_CACHE_CAP`.
+    post_cache: HashMap<u64, (Key, Option<MinionsState>), BuildHasherDefault<Prehashed>>,
     /// Every node's lists (kids, witness exceptions, parents): freed with the lattice. Declared last, so it is
     /// dropped after the nodes that point into it.
     arena: Arena,
@@ -1873,6 +1900,60 @@ pub static FLIP_TURNS: [std::sync::atomic::AtomicU64; 2] =
 pub static NK_STATS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Fast necessary check: can side 0 possibly deal enough damage to kill the
+/// enemy necromancer at `e` in one turn (ignoring all blockers)?
+fn can_possibly_kill_necro(base: &MinionsState, e: u8) -> bool {
+    let Some((_, necro)) = base.piece_at(e) else {
+        return false;
+    };
+    let need = necro.stats().defense.saturating_sub(base.damage_on(e));
+    if need == 0 {
+        return true;
+    }
+    let mut max_dmg = 0u32;
+    for c in cells(base.side_bb(0)) {
+        let Some((_, u)) = base.piece_at(c) else {
+            continue;
+        };
+        if !base.can_attack_piece(c, u) {
+            continue;
+        }
+        let st = u.stats();
+        let reach = if st.lumbering || !base.can_move_piece(c) {
+            u32::from(st.range)
+        } else {
+            u32::from(st.speed + st.range)
+        };
+        if dist(c, e) <= reach {
+            max_dmg += u32::from(kill_damage_against(u, necro));
+            if max_dmg >= u32::from(need) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Like [`necro_kill`], returning only `Some(end)` when the mover can kill the
+/// enemy necromancer (avoids building the discarded `Err(StepState)`).
+fn necro_kill_only(start: &StepState) -> Option<StepState> {
+    if start.stage != Stage::Fates || start.idx != 0 {
+        return None;
+    }
+    let &e = start.enemies.first()?;
+    if !start
+        .base
+        .piece_at(e)
+        .is_some_and(|(_, u)| u.stats().necromancer)
+    {
+        return None;
+    }
+    if !can_possibly_kill_necro(&start.base, e) {
+        return None;
+    }
+    necro_kill(start).ok()
+}
+
 fn necro_kill_inner(start: &StepState) -> std::result::Result<StepState, StepState> {
     let s = start;
     if s.stage != Stage::Fates
@@ -1884,6 +1965,10 @@ fn necro_kill_inner(start: &StepState) -> std::result::Result<StepState, StepSta
         })
     {
         return Err(s.clone());
+    }
+    let e = s.enemies[0];
+    if !can_possibly_kill_necro(&s.base, e) && s.witness().targets[e as usize] == TARGET_STAY {
+        return Err(s.lattice_child(TARGET_STAY, *s.witness()));
     }
     let (opts, wits) = s.lattice_options();
     let mut spare = None;
@@ -2252,7 +2337,7 @@ impl Lattice {
             quick_visited_plain: false,
             inhibit_repeats: false,
             take_mode: false,
-            taken_pos: std::collections::HashSet::new(),
+            taken_pos: HashSet::default(),
             taken_any: false,
             taken_nodes: HashSet::new(),
             taking: false,
@@ -2269,6 +2354,8 @@ impl Lattice {
             kdeath: HashMap::default(),
             dsnap: Vec::new(),
             scache: HashMap::default(),
+            scache_max_pos: 0,
+            post_cache: HashMap::default(),
         };
         if start.is_terminal() {
             l.terminal = Some(start.terminal_value());
@@ -2463,7 +2550,7 @@ impl Lattice {
         if s.is_terminal() {
             node.value = Some(for_root(&self.start, s, s.terminal_value()));
             node.terminal = true;
-        } else if let Ok(end) = necro_kill(s) {
+        } else if let Some(end) = necro_kill_only(s) {
             node.value = Some(for_root(&self.start, &end, end.terminal_value()));
             node.terminal = true;
         }
@@ -3566,7 +3653,20 @@ impl Lattice {
             self.dlane.clear();
             self.kdeath.clear();
             self.dsnap.clear();
+            self.scache_max_pos = 0;
             self.depoch = self.depoch.wrapping_add(1);
+        }
+    }
+
+    /// Undo the last `dlog` entry (must have zero `dskip` bits set and no `scache`
+    /// entry having read past it).
+    fn pop_dlog(&mut self) {
+        let d = self.dlog.pop().expect("dlog entry");
+        let wi = self.dlog.len() / 64;
+        lane_count(&mut self.dlane[wi], d.sig, false);
+        if self.dlog.len() % 64 == 0 {
+            self.dskip.pop();
+            self.dlane.pop();
         }
     }
 
@@ -3577,6 +3677,9 @@ impl Lattice {
             return;
         }
         let nd = &self.nodes[x as usize];
+        if !nd.ever && !nd.expanded {
+            return;
+        }
         let snap = [
             f64::from(nd.n),
             nd.w,
@@ -3621,6 +3724,39 @@ impl Lattice {
             self.taken_pos.insert((st.base.key(), st.flipped));
             self.taken_any = true;
             self.stats.taken += 1;
+            // If this sink was just visited on the descent that returned it and
+            // no stats cache has read its log entries yet, pop it cleanly from
+            // `touched` and `dlog` so dead taken sinks never bloat full scans or
+            // churn `depoch` via `Tag::Kill`.
+            let can_undo = {
+                let nd = &self.nodes[n as usize];
+                nd.ever
+                    && nd.n == 1
+                    && nd.ret_n == 1
+                    && nd.vl == 0
+                    && !nd.expanded
+                    && self.touched.last() == Some(&n)
+                    && self.cidx_n < self.touched.len()
+                    && (!self.incremental
+                        || (self.dlog.len() >= 2
+                            && self.scache_max_pos <= self.dlog.len() - 2
+                            && self.dlog[self.dlog.len() - 2].node == n
+                            && self.dlog[self.dlog.len() - 2].tag == Tag::Visit
+                            && self.dlog[self.dlog.len() - 1].node == n
+                            && self.dlog[self.dlog.len() - 1].tag == Tag::Sink))
+            };
+            if can_undo {
+                if self.incremental {
+                    self.pop_dlog();
+                    self.pop_dlog();
+                }
+                self.touched.pop();
+                self.tkeys.pop();
+                self.tsig.pop();
+                // Keep `n`/`w`/`ret_n`/`ret_w` intact for visit-accounting invariants;
+                // clearing `ever` tells `log_kill` this node has no live log entries.
+                self.nodes[n as usize].ever = false;
+            }
             self.taking = true;
             KSITE.with(|c| c.set(4));
             let r = self.kill_all(vec![n]);
@@ -3857,6 +3993,7 @@ impl Lattice {
                     st,
                 },
             );
+            self.scache_max_pos = self.scache_max_pos.max(self.dlog.len());
         } else {
             // (2026-11-15) updated in place, the map moved out for the call (apply_log never reads it): a remove and
             // re-insert moved the whole cache entry twice per refresh
@@ -3864,6 +4001,7 @@ impl Lattice {
             let c = sc.get_mut(&p).expect("a cached node");
             SLOT.with(|slot| self.apply_log(p, c, &mut slot.borrow_mut()));
             self.scache = sc;
+            self.scache_max_pos = self.scache_max_pos.max(self.dlog.len());
         }
     }
 
@@ -6454,6 +6592,7 @@ impl Lattice {
 
     /// Realize spawns on a post-attack state and compute the complete sink key
     /// (fates + moves + open spawn cells, matching normal lattice descents).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn apply_spawns_and_key(
         &self,
         post: &MinionsState,
@@ -6493,6 +6632,122 @@ impl Lattice {
         (s, out_spec, key)
     }
 
+    /// Predict the full sink key (fates + moves + open spawn cells) from a
+    /// fate+move subkey `fm_key` and predicted post-attack open spawn bitboard
+    /// `open`, with zero `MinionsState` clones.
+    fn predict_spawn_key(&self, fm_key: Key, open: Bb, spec: &TurnSpec) -> Key {
+        let base = &self.start.base.state;
+        let mut key = fm_key;
+        let mut money = base.money[0];
+        let mut reinf = base.reinforcements[0];
+        for (si, at) in cells(open).enumerate() {
+            let v = self.n_fm + si;
+            let mut code = 0u8;
+            let want = spec.spawns[at as usize];
+            if want != 0 {
+                if let Some(unit) = Unit::from_index(want) {
+                    if let Some(slot) = unit.reinforcement_slot() {
+                        let cost = unit.stats().cost;
+                        if reinf[slot] > 0 {
+                            reinf[slot] -= 1;
+                            code = want;
+                        } else if money >= cost {
+                            money -= cost;
+                            code = want;
+                        }
+                    }
+                }
+            }
+            if v < MAX_VARS {
+                key = key.with(v, code);
+            }
+        }
+        key
+    }
+
+    /// Ensure `fm_key`'s `attack_part_fast` result is in `self.post_cache`,
+    /// returning its hash key for immutable lookup.
+    fn populate_post_cache(&mut self, fm_key: Key, spec: &TurnSpec) -> u64 {
+        const POST_CACHE_CAP: usize = 4096;
+        let h = fm_key.hash64();
+        let hit = self.post_cache.get(&h).is_some_and(|(k, _)| *k == fm_key);
+        if !hit {
+            let res = attack_part_fast(&self.start.base.state, spec);
+            if self.post_cache.len() >= POST_CACHE_CAP {
+                self.post_cache.clear();
+            }
+            self.post_cache.insert(h, (fm_key, res));
+        }
+        h
+    }
+
+    /// Realize spawns from `post` and insert as a direct sink, checking
+    /// `self.index` BEFORE cloning `post` or applying any `MinionsMove`s.
+    fn finish_mutant_from_post(
+        &mut self,
+        fm_key: Key,
+        post: &MinionsState,
+        spec: &TurnSpec,
+    ) -> Option<u32> {
+        let mut out_spec = *spec;
+        out_spec.spawns = [0; NUM_CELLS];
+        if post.winner != 0 || post.phase != PHASE_SPAWN {
+            if self.index.get(&self.nodes, &fm_key).is_some() {
+                return None;
+            }
+            return self.insert_direct_sink(fm_key, post.clone(), out_spec);
+        }
+        let open = post.spawn_bb(0);
+        let mut key = fm_key;
+        let mut money = post.money[0];
+        let mut reinf = post.reinforcements[0];
+        let mut spawns = [(0u8, Unit::Zombie); NUM_CELLS];
+        let mut ns = 0usize;
+        for (si, at) in cells(open).enumerate() {
+            let v = self.n_fm + si;
+            let mut code = 0u8;
+            let want = spec.spawns[at as usize];
+            if want != 0 {
+                if let Some(unit) = Unit::from_index(want) {
+                    if let Some(slot) = unit.reinforcement_slot() {
+                        let cost = unit.stats().cost;
+                        if reinf[slot] > 0 {
+                            reinf[slot] -= 1;
+                            code = want;
+                            out_spec.spawns[at as usize] = code;
+                            spawns[ns] = (at, unit);
+                            ns += 1;
+                        } else if money >= cost {
+                            money -= cost;
+                            code = want;
+                            out_spec.spawns[at as usize] = code;
+                            spawns[ns] = (at, unit);
+                            ns += 1;
+                        }
+                    }
+                }
+            }
+            if v < MAX_VARS {
+                key = key.with(v, code);
+            }
+        }
+        if self.index.get(&self.nodes, &key).is_some() {
+            return None;
+        }
+        let mut s = post.clone();
+        for &(at, unit) in &spawns[..ns] {
+            let slot = unit.reinforcement_slot().expect("buyable");
+            if s.reinforcements[0][slot] == 0 {
+                s.money[0] -= unit.stats().cost;
+                s.reinforcements[0][slot] += 1;
+                s.ply += 1;
+            }
+            s = Minions::apply(&s, &MinionsMove::Spawn { unit, at });
+        }
+        s = Minions::apply(&s, &MinionsMove::EndPhase);
+        self.insert_direct_sink(key, s, out_spec)
+    }
+
     /// Insert a complete turn directly as a fresh `Kind::Sink` node (no
     /// intermediate lattice nodes or tier-2 expansions). None if the key or
     /// post-position is already present/taken.
@@ -6500,18 +6755,21 @@ impl Lattice {
         if self.index.get(&self.nodes, &key).is_some() {
             return None;
         }
-        let real = if self.start.flipped {
+        let flipped = (next.side == 1) ^ self.start.flipped;
+        let base = if next.side == 1 {
             next.rotated()
         } else {
             next
         };
-        let st = StepState::begin_after(&real, self.start.salt, done);
-        if self.take_mode && self.taken_pos.contains(&(st.base.key(), st.flipped)) {
+        let terminal = Minions::outcome(&base).is_terminal();
+        if !terminal && flipped == self.start.flipped {
             return None;
         }
-        if self.classify(&st) != Kind::Sink {
+        let base_key = base.key();
+        if self.take_mode && self.taken_pos.contains(&(base_key, flipped)) {
             return None;
         }
+        let st = StepState::begin_canonical(base, flipped, Some(base_key), self.start.salt, done);
         let mut node = LNode::new(key, Box::new(st), Kind::Sink);
         self.sink_value(&mut node);
         self.stats.sinks += 1;
@@ -6531,10 +6789,7 @@ impl Lattice {
         let spec = *self.nodes[source_sink as usize].state().done();
         let mut vars = [0u8; MAX_VARS];
         let mut nvars = 0usize;
-        let mut m = source_key.mask;
-        while m != 0 {
-            let v = m.trailing_zeros() as usize;
-            m &= m - 1;
+        for v in kbits(source_key.mask) {
             if v < MAX_VARS {
                 vars[nvars] = v as u8;
                 nvars += 1;
@@ -6543,7 +6798,32 @@ impl Lattice {
         if nvars == 0 {
             return None;
         }
-        let mut post_attack: Option<Option<MinionsState>> = None;
+        let fm_mask: KMask = if self.n_fm >= MAX_VARS {
+            !0
+        } else {
+            KBITS[self.n_fm] - 1
+        };
+        let fm_key = if source_key.mask & fm_mask == fm_mask {
+            source_key.prefix(self.n_fm)
+        } else {
+            self.witness_key(&spec)
+        };
+        debug_assert_eq!(fm_key, self.witness_key(&spec));
+
+        struct MutCtx {
+            staying_enemies: Bb,
+            all_dests: Bb,
+            spawn_sources: Bb,
+            has_necro_kill: bool,
+            friends: [(u8, u8, Unit); NUM_CELLS],
+            nf: usize,
+        }
+        let mut mut_ctx: Option<MutCtx> = None;
+        let base_turn = self.start.base.state.turn;
+        let can_predict_spawns = base_turn > 0
+            && self.start.base.state.winner == 0
+            && self.start.base.state.pstate.iter().all(|&p| p == 0);
+
         let tries = nvars.min(8);
         for t in 0..tries {
             let j = t + rng.gen_range(0..(nvars - t));
@@ -6551,23 +6831,29 @@ impl Lattice {
             let v = vars[t] as usize;
             if v >= self.n_fm {
                 // Spawn mutation: keep attack phase + all other spawns fixed.
-                let post_opt = post_attack
-                    .get_or_insert_with(|| attack_part_fast(&self.start.base.state, &spec));
-                let Some(post) = post_opt.as_ref() else {
+                let h = self.populate_post_cache(fm_key, &spec);
+                let Some(post_ref) = self
+                    .post_cache
+                    .get(&h)
+                    .and_then(|(k, p)| (*k == fm_key).then_some(p.as_ref()).flatten())
+                else {
                     continue;
                 };
-                if post.winner != 0 || post.phase != PHASE_SPAWN {
+                if post_ref.winner != 0 || post_ref.phase != PHASE_SPAWN {
                     continue;
                 }
-                let open = post.spawn_bb(0);
+                let open = post_ref.spawn_bb(0);
                 let si = v - self.n_fm;
                 let Some(cell) = cells(open).nth(si) else {
                     continue;
                 };
                 let old_code = spec.spawns[cell as usize];
-                let mut s_other = post.clone();
+                let mut rem_money = post_ref.money[0];
+                let mut rem_reinf = post_ref.reinforcements[0];
                 let mut done_base = spec;
                 done_base.spawns = [0; NUM_CELLS];
+                let mut other_spawns = [(0u8, Unit::Zombie); NUM_CELLS];
+                let mut nos = 0usize;
                 for at in cells(open) {
                     if at == cell {
                         continue;
@@ -6578,22 +6864,24 @@ impl Lattice {
                     }
                     if let Some(unit) = Unit::from_index(want) {
                         if let Some(slot) = unit.reinforcement_slot() {
-                            if s_other.reinforcements[0][slot] > 0
-                                || s_other.money[0] >= unit.stats().cost
-                            {
-                                if s_other.reinforcements[0][slot] == 0 {
-                                    s_other = Minions::apply(&s_other, &MinionsMove::Buy(unit));
-                                }
-                                s_other =
-                                    Minions::apply(&s_other, &MinionsMove::Spawn { unit, at });
+                            let cost = unit.stats().cost;
+                            if rem_reinf[slot] > 0 {
+                                rem_reinf[slot] -= 1;
                                 done_base.spawns[at as usize] = want;
+                                other_spawns[nos] = (at, unit);
+                                nos += 1;
+                            } else if rem_money >= cost {
+                                rem_money -= cost;
+                                done_base.spawns[at as usize] = want;
+                                other_spawns[nos] = (at, unit);
+                                nos += 1;
                             }
                         }
                     }
                 }
                 let mut cands = [0u8; 8];
                 let mut nc = 0usize;
-                if old_code != 0 {
+                if old_code != 0 && self.index.get(&self.nodes, &source_key.set(v, 0)).is_none() {
                     cands[nc] = 0;
                     nc += 1;
                 }
@@ -6603,25 +6891,42 @@ impl Lattice {
                         continue;
                     }
                     let slot = u.reinforcement_slot().expect("buyable");
-                    if s_other.reinforcements[0][slot] > 0 || s_other.money[0] >= u.stats().cost {
+                    if (rem_reinf[slot] > 0 || rem_money >= u.stats().cost)
+                        && self
+                            .index
+                            .get(&self.nodes, &source_key.set(v, code))
+                            .is_none()
+                    {
                         cands[nc] = code;
                         nc += 1;
                     }
+                }
+                if nc == 0 {
+                    continue;
+                }
+                let mut s_other = post_ref.clone();
+                for &(at, unit) in &other_spawns[..nos] {
+                    let slot = unit.reinforcement_slot().expect("buyable");
+                    if s_other.reinforcements[0][slot] == 0 {
+                        s_other.money[0] -= unit.stats().cost;
+                        s_other.reinforcements[0][slot] += 1;
+                        s_other.ply += 1;
+                    }
+                    s_other = Minions::apply(&s_other, &MinionsMove::Spawn { unit, at });
                 }
                 for ci in 0..nc {
                     let cj = ci + rng.gen_range(0..(nc - ci));
                     cands.swap(ci, cj);
                     let new_code = cands[ci];
                     let cand_key = source_key.set(v, new_code);
-                    if self.index.get(&self.nodes, &cand_key).is_some() {
-                        continue;
-                    }
                     let mut next = s_other.clone();
                     if new_code != 0 {
                         let unit = Unit::from_index(new_code).expect("buyable");
                         let slot = unit.reinforcement_slot().expect("buyable");
                         if next.reinforcements[0][slot] == 0 {
-                            next = Minions::apply(&next, &MinionsMove::Buy(unit));
+                            next.money[0] -= unit.stats().cost;
+                            next.reinforcements[0][slot] += 1;
+                            next.ply += 1;
                         }
                         next = Minions::apply(&next, &MinionsMove::Spawn { unit, at: cell });
                     }
@@ -6632,112 +6937,237 @@ impl Lattice {
                         return Some(id);
                     }
                 }
-            } else if v >= self.n_f {
-                // Move mutation for friendly unit `u`.
-                let u = self.cell_of[v];
-                if u == NO_CELL {
-                    continue;
-                }
-                let base = &self.start.base.state;
-                let Some((0, unit)) = base.piece_at(u) else {
-                    continue;
-                };
-                let old_k = if spec.moves[u as usize] == NO_MOVE {
-                    0
-                } else {
-                    spec.moves[u as usize]
-                };
-                let mut staying_enemies: Bb = 0;
-                for e in cells(base.side_bb(1)) {
-                    if spec.targets[e as usize] == TARGET_STAY {
-                        staying_enemies |= bit(e);
-                    }
-                }
-                let mut other_dests: Bb = 0;
-                for i in self.n_f..self.n_fm {
-                    let f = self.cell_of[i];
-                    if f == u || f == NO_CELL {
-                        continue;
-                    }
-                    let mk = spec.moves[f as usize];
-                    let d = if mk == NO_MOVE || mk == 0 {
-                        f
-                    } else {
-                        MOVE_DEST[f as usize][mk as usize]
-                    };
-                    if d != NO_CELL {
-                        other_dests |= bit(d);
-                    }
-                }
-                let st = unit.stats();
-                let pass = if st.flying {
-                    FULL
-                } else {
-                    FULL & !staying_enemies
-                };
-                let reach = if base.can_move_piece(u) {
-                    reachable(bit(u), st.speed, pass)
-                } else {
-                    bit(u)
-                };
-                let blocked = other_dests | staying_enemies;
-                let mut cands = [0u8; N_OFFSETS];
-                let mut nc = 0usize;
-                for k in 0..N_OFFSETS as u8 {
-                    if k == old_k {
-                        continue;
-                    }
-                    let d = MOVE_DEST[u as usize][k as usize];
-                    if d == NO_CELL || !has(reach, d) || has(blocked, d) {
-                        continue;
-                    }
-                    cands[nc] = k;
-                    nc += 1;
-                }
-                let mut_tries = nc.min(6);
-                for ci in 0..mut_tries {
-                    let cj = ci + rng.gen_range(0..(nc - ci));
-                    cands.swap(ci, cj);
-                    let k = cands[ci];
-                    let mut mspec = spec;
-                    mspec.moves[u as usize] = k;
-                    if let Some(post) = attack_part_fast(&self.start.base.state, &mspec) {
-                        let (next, done, key) = self.apply_spawns_and_key(&post, &mspec);
-                        if let Some(id) = self.insert_direct_sink(key, next, done) {
-                            return Some(id);
+            } else {
+                let ctx = mut_ctx.get_or_insert_with(|| {
+                    let base = &self.start.base.state;
+                    let mut staying_enemies: Bb = 0;
+                    let mut has_necro_kill = false;
+                    for e in cells(base.side_bb(1)) {
+                        if spec.targets[e as usize] == TARGET_STAY {
+                            staying_enemies |= bit(e);
+                        } else if base.piece_at(e).is_some_and(|(_, u)| u.stats().necromancer) {
+                            has_necro_kill = true;
                         }
                     }
-                }
-            } else {
-                // Fate mutation for enemy `e`.
-                let e = self.cell_of[v];
-                if e == NO_CELL {
-                    continue;
-                }
-                let base = &self.start.base.state;
-                let Some((1, enemy)) = base.piece_at(e) else {
-                    continue;
-                };
-                let old_f = spec.targets[e as usize];
-                let mut cands = [0u8; 3];
-                let mut nc = 0usize;
-                for f in [TARGET_STAY, TARGET_KILL, TARGET_UNSUMMON] {
-                    if f == old_f || (f == TARGET_UNSUMMON && enemy.stats().persistent) {
+                    let mut all_dests: Bb = 0;
+                    let mut spawn_sources: Bb = 0;
+                    let mut friends = [(0u8, 0u8, Unit::Zombie); NUM_CELLS];
+                    let mut nf = 0usize;
+                    for i in self.n_f..self.n_fm {
+                        let f = self.cell_of[i];
+                        if f == NO_CELL {
+                            continue;
+                        }
+                        let Some((0, u)) = base.piece_at(f) else {
+                            continue;
+                        };
+                        let mk = spec.moves[f as usize];
+                        let d = if mk == NO_MOVE || mk == 0 {
+                            f
+                        } else {
+                            MOVE_DEST[f as usize][mk as usize]
+                        };
+                        if d != NO_CELL {
+                            all_dests |= bit(d);
+                            if u.stats().spawn {
+                                spawn_sources |= bit(d);
+                            }
+                            friends[nf] = (f, d, u);
+                            nf += 1;
+                        }
+                    }
+                    MutCtx {
+                        staying_enemies,
+                        all_dests,
+                        spawn_sources,
+                        has_necro_kill,
+                        friends,
+                        nf,
+                    }
+                });
+                if v >= self.n_f {
+                    // Move mutation for friendly unit `u`.
+                    let u = self.cell_of[v];
+                    if u == NO_CELL {
                         continue;
                     }
-                    cands[nc] = f;
-                    nc += 1;
-                }
-                for ci in 0..nc {
-                    let cj = ci + rng.gen_range(0..(nc - ci));
-                    cands.swap(ci, cj);
-                    let f = cands[ci];
-                    let mut mspec = spec;
-                    mspec.targets[e as usize] = f;
-                    if let Some(post) = attack_part_fast(&self.start.base.state, &mspec) {
-                        let (next, done, key) = self.apply_spawns_and_key(&post, &mspec);
-                        if let Some(id) = self.insert_direct_sink(key, next, done) {
-                            return Some(id);
+                    let base = &self.start.base.state;
+                    let Some((0, unit)) = base.piece_at(u) else {
+                        continue;
+                    };
+                    let old_k = if spec.moves[u as usize] == NO_MOVE {
+                        0
+                    } else {
+                        spec.moves[u as usize]
+                    };
+                    let old_dest = if old_k == 0 {
+                        u
+                    } else {
+                        MOVE_DEST[u as usize][old_k as usize]
+                    };
+                    let other_dests = if old_dest == NO_CELL {
+                        ctx.all_dests
+                    } else {
+                        ctx.all_dests & !bit(old_dest)
+                    };
+                    let st = unit.stats();
+                    let pass = if st.flying {
+                        FULL
+                    } else {
+                        FULL & !ctx.staying_enemies
+                    };
+                    let reach = if base.can_move_piece(u) {
+                        reachable(bit(u), st.speed, pass)
+                    } else {
+                        bit(u)
+                    };
+                    let blocked = other_dests | ctx.staying_enemies;
+                    let valid = reach & !blocked & !bit(old_dest);
+                    let mut cands = [0u8; N_OFFSETS];
+                    let mut nc = 0usize;
+                    for d in cells(valid) {
+                        let k = MOVE_OFF[u as usize][d as usize];
+                        if k != 255 && k != old_k {
+                            cands[nc] = k;
+                            nc += 1;
+                        }
+                    }
+                    let mut attempts = 0usize;
+                    for ci in 0..nc {
+                        if attempts >= 6 {
+                            break;
+                        }
+                        let cj = ci + rng.gen_range(0..(nc - ci));
+                        cands.swap(ci, cj);
+                        let k = cands[ci];
+                        let fm_cand_key = fm_key.set(v, k);
+                        if !ctx.has_necro_kill {
+                            if base_turn == 0 {
+                                if self.index.get(&self.nodes, &fm_cand_key).is_some() {
+                                    continue;
+                                }
+                            } else if can_predict_spawns {
+                                let new_dest = MOVE_DEST[u as usize][k as usize];
+                                let new_sp = if st.spawn {
+                                    (ctx.spawn_sources & !bit(old_dest)) | bit(new_dest)
+                                } else {
+                                    ctx.spawn_sources
+                                };
+                                let new_occ = other_dests | bit(new_dest) | ctx.staying_enemies;
+                                let open_new = dilate(new_sp) & (FULL & !new_occ);
+                                let pred_key = self.predict_spawn_key(fm_cand_key, open_new, &spec);
+                                if self.index.get(&self.nodes, &pred_key).is_some() {
+                                    continue;
+                                }
+                            }
+                        }
+                        attempts += 1;
+                        let mut mspec = spec;
+                        mspec.moves[u as usize] = k;
+                        let h = self.populate_post_cache(fm_cand_key, &mspec);
+                        let post = self
+                            .post_cache
+                            .get(&h)
+                            .and_then(|(pk, p)| (*pk == fm_cand_key).then_some(p.as_ref()).flatten())
+                            .cloned();
+                        if let Some(post) = post {
+                            if let Some(id) = self.finish_mutant_from_post(fm_cand_key, &post, &mspec) {
+                                return Some(id);
+                            }
+                        }
+                    }
+                } else {
+                    // Fate mutation for enemy `e`.
+                    let e = self.cell_of[v];
+                    if e == NO_CELL {
+                        continue;
+                    }
+                    let base = &self.start.base.state;
+                    let Some((1, enemy)) = base.piece_at(e) else {
+                        continue;
+                    };
+                    let old_f = spec.targets[e as usize];
+                    let est = enemy.stats();
+                    let need = u32::from(est.defense.saturating_sub(base.damage_on(e)));
+                    let mut cands = [0u8; 3];
+                    let mut nc = 0usize;
+                    for f in [TARGET_STAY, TARGET_KILL, TARGET_UNSUMMON] {
+                        if f == old_f || (f == TARGET_UNSUMMON && est.persistent) {
+                            continue;
+                        }
+                        if f == TARGET_STAY {
+                            if has(ctx.all_dests, e) {
+                                continue;
+                            }
+                        } else if f == TARGET_UNSUMMON {
+                            let can_unsummon = ctx.friends[..ctx.nf].iter().any(|&(fo, fd, fu)| {
+                                let fst = fu.stats();
+                                matches!(fst.attack, Attack::Unsummon)
+                                    && base.can_attack_piece(fo, fu)
+                                    && (dist(fo, e) <= u32::from(fst.range)
+                                        || dist(fd, e) <= u32::from(fst.range))
+                            });
+                            if !can_unsummon {
+                                continue;
+                            }
+                        } else {
+                            // TARGET_KILL: sum optimistic damage from units whose origin or destination is in range.
+                            let mut dmg = 0u32;
+                            for &(fo, fd, fu) in &ctx.friends[..ctx.nf] {
+                                if !base.can_attack_piece(fo, fu) {
+                                    continue;
+                                }
+                                let r = u32::from(fu.stats().range);
+                                if dist(fo, e) <= r || dist(fd, e) <= r {
+                                    dmg += u32::from(kill_damage_against(fu, enemy));
+                                    if dmg >= need {
+                                        break;
+                                    }
+                                }
+                            }
+                            if dmg < need {
+                                continue;
+                            }
+                        }
+                        cands[nc] = f;
+                        nc += 1;
+                    }
+                    for ci in 0..nc {
+                        let cj = ci + rng.gen_range(0..(nc - ci));
+                        cands.swap(ci, cj);
+                        let f = cands[ci];
+                        let fm_cand_key = fm_key.set(v, f);
+                        if !est.necromancer && !ctx.has_necro_kill {
+                            if base_turn == 0 {
+                                if self.index.get(&self.nodes, &fm_cand_key).is_some() {
+                                    continue;
+                                }
+                            } else if can_predict_spawns {
+                                let new_staying = if f == TARGET_STAY {
+                                    ctx.staying_enemies | bit(e)
+                                } else {
+                                    ctx.staying_enemies & !bit(e)
+                                };
+                                let open_new =
+                                    dilate(ctx.spawn_sources) & (FULL & !(ctx.all_dests | new_staying));
+                                let pred_key = self.predict_spawn_key(fm_cand_key, open_new, &spec);
+                                if self.index.get(&self.nodes, &pred_key).is_some() {
+                                    continue;
+                                }
+                            }
+                        }
+                        let mut mspec = spec;
+                        mspec.targets[e as usize] = f;
+                        let h = self.populate_post_cache(fm_cand_key, &mspec);
+                        let post = self
+                            .post_cache
+                            .get(&h)
+                            .and_then(|(pk, p)| (*pk == fm_cand_key).then_some(p.as_ref()).flatten())
+                            .cloned();
+                        if let Some(post) = post {
+                            if let Some(id) = self.finish_mutant_from_post(fm_cand_key, &post, &mspec) {
+                                return Some(id);
+                            }
                         }
                     }
                 }
@@ -7470,7 +7900,7 @@ pub fn child_compute(j: &ChildJob) -> ChildOut {
         if st.is_terminal() {
             value = Some(flip(&st, st.terminal_value()));
             terminal = true;
-        } else if let Ok(end) = necro_kill(&st) {
+        } else if let Some(end) = necro_kill_only(&st) {
             value = Some(flip(&end, end.terminal_value()));
             terminal = true;
         }
@@ -7781,8 +8211,10 @@ pub(crate) mod tests {
     use crate::game::MinionsState;
     use crate::selfplay::random_opening;
     use crate::steps::turn_actions;
+    use crate::tier1::{T1Params, Tier1};
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
+    use std::time::Instant;
 
     /// Deterministic pseudo-random logits and values from the node's view.
     /// Follow-mode descents (SAT at every step) always reach a complete
@@ -9370,6 +9802,85 @@ pub(crate) mod tests {
         eprintln!("fast_mutant_sink: checked {checked_keys} descent keys, {checked_mutants} legal mutants");
         assert!(checked_keys >= 40, "too few keys checked: {checked_keys}");
         assert!(checked_mutants >= 80, "too few mutants produced: {checked_mutants}");
+    }
+
+    #[test]
+    #[ignore]
+    fn fast_mutant_cpu_bench() {
+        // Part 1: direct fast_mutant_sink micro-bench across 16 mid-game positions
+        let mut rng = ChaCha8Rng::seed_from_u64(101);
+        let mut total_calls = 0u64;
+        let mut total_ok = 0u64;
+        let mut micro_ns = 0u128;
+        for g in 0..16u64 {
+            let real = random_opening(16, 1.0884, &mut rng).0;
+            let start = StepState::begin(&real, g);
+            let mut l = Lattice::new(start).unwrap();
+            if l.terminal.is_some() {
+                continue;
+            }
+            l.take_mode = true;
+            let mut sinks = Vec::new();
+            for _ in 0..8 {
+                let (sink, _, _) = l
+                    .descend(&HashLatticeEval, Cursor::at(0, 0.0), 1.5)
+                    .unwrap();
+                sinks.push(sink);
+                if l.take(sink).unwrap() {
+                    break;
+                }
+            }
+            if sinks.is_empty() {
+                continue;
+            }
+            let t0 = Instant::now();
+            for _ in 0..400 {
+                // Skew toward early sinks like Thompson sampling does
+                let idx = rng.gen_range(0..sinks.len().min(32));
+                let src = sinks[idx];
+                total_calls += 1;
+                if let Some(ms) = l.fast_mutant_sink(src, &mut rng) {
+                    total_ok += 1;
+                    sinks.push(ms);
+                    let _ = l.take(ms);
+                }
+            }
+            micro_ns += t0.elapsed().as_nanos();
+        }
+        eprintln!(
+            "BENCH_MICRO: calls={total_calls} ok={total_ok} ms={:.2} us/call={:.2} us/ok={:.2}",
+            micro_ns as f64 / 1e6,
+            micro_ns as f64 / (total_calls.max(1) as f64 * 1e3),
+            micro_ns as f64 / (total_ok.max(1) as f64 * 1e3),
+        );
+
+        // Part 2: Tier1 fmut80_mc32_i64 CPU search (4 positions x 4000 visits)
+        let mut rng2 = ChaCha8Rng::seed_from_u64(202);
+        let params = T1Params {
+            pw_c: 16.0,
+            pw_alpha: 0.5,
+            frac_visits: 2,
+            frac_temp: 1.0,
+            mutant_p: 0.8,
+            mutant_fast: true,
+            mutant_cap: 32,
+            t2_take: true,
+            ..T1Params::default()
+        };
+        let t1 = Instant::now();
+        let mut total_mut = 0u64;
+        let mut total_children = 0usize;
+        for g in 0..4u64 {
+            let real = random_opening(16, 1.0884, &mut rng2).0;
+            let mut t = Tier1::new(StepState::begin(&real, 7 + g), params.clone());
+            t.run_inflight(&HashLatticeEval, 4000, 64).unwrap();
+            total_mut += t.stats.widen_mutant;
+            total_children += t.nodes[0].children.len();
+        }
+        let t1_ms = t1.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "BENCH_T1: 4x4000 visits ms={t1_ms:.2} mutants={total_mut} root_children={total_children}"
+        );
     }
 }
 
