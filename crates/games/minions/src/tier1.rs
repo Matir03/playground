@@ -12,10 +12,17 @@
 //! it, normalized over the node's children. Values alternate perspective at
 //! every edge (each edge is a turn); backups are means.
 
-use std::f64::consts::TAU;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::env;
+use std::mem;
+use std::result::Result as StdResult;
+use std::sync::OnceLock;
 
 use anyhow::{bail, Result};
-use rand::Rng;
+use foldhash::fast::FixedState;
+use rand::{Error as RngError, Rng, RngCore};
+use rand_distr::{Distribution, StandardNormal};
 
 use crate::lattice::{Cursor, ExpandReq, Kind, Lattice, LatticeEval, Need, ValueOut, NONE};
 use crate::steps::{Stage, StepState};
@@ -594,6 +601,210 @@ pub struct T1Node {
     /// [`T1Params::bs_sd`]: its value's CDF for its mover on the BS grid,
     /// with the (visits logged, children) it was computed at.
     bs: Option<(u32, u32, Box<[f32; BS_G]>)>,
+    /// Index of this node in its parent's `children` (`NONE` for root).
+    child_idx: u32,
+    /// This child's `(w_c, x_c)` currently accumulated in its parent's
+    /// incremental finite-p power-mean cache.
+    pm_contrib: (f64, f64),
+    /// Non-zero (`p_exp > 0`) while this child's fractional discovery weight is
+    /// tracked in its parent's O(1) linear-scale lazy bucket.
+    lazy_p: f64,
+    /// Cached `powp(1 - q, pm_p)` summed into parent's `lazy_sum_px`.
+    lazy_pow: f64,
+    /// Per-parent incremental caches for child dedup, priors, energies,
+    /// selection/mutation SoA, fractional discovery weights, and power-mean.
+    cache: Option<Box<ChildCache>>,
+}
+
+#[derive(Clone, Copy)]
+struct LazyFracItem {
+    p_exp: f64,
+    child: u32,
+}
+
+impl PartialEq for LazyFracItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.p_exp.to_bits() == other.p_exp.to_bits() && self.child == other.child
+    }
+}
+
+impl Eq for LazyFracItem {}
+
+impl PartialOrd for LazyFracItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for LazyFracItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.p_exp
+            .total_cmp(&other.p_exp)
+            .then_with(|| self.child.cmp(&other.child))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PriMode {
+    None,
+    ValuePrior,
+    EnergyPrior,
+    SinkLogp,
+}
+
+struct FracOpen {
+    child: u32,
+    idx: u32,
+    v0: f64,
+    pow_1mv0: f64,
+    p_exp: f64,
+    frac: f64,
+}
+
+struct ChildCache {
+    sinks: HashSet<u32, FixedState>,
+    pos: HashMap<(u128, bool), u32, FixedState>,
+    dedup_ready: bool,
+
+    pri_mode: PriMode,
+    pri_valid: bool,
+    pri_descents: u64,
+    pri_max: f64,
+    pri_sum: f64,
+    pri_en_known_cnt: u32,
+    pri_en_known_sum: f32,
+    pri_en_miss_cnt: u32,
+    pri_exp: Vec<f64>,
+
+    sel_q_p: Vec<f64>,
+    mut_q_p: Vec<f64>,
+    mut_sd: Vec<f64>,
+    sel_denom: Vec<f64>,
+    pri_over_denom: Vec<f64>,
+    last_mut_idx: u32,
+
+    en_valid: bool,
+    en_max: f64,
+    en_known_sum_exp: f64,
+    en_known_cnt: u32,
+    en_known_sum_f32: f32,
+    en_miss_cnt: u32,
+    en_exp: Vec<f64>,
+
+    frac_open: Vec<FracOpen>,
+    frac_scale_done: f64,
+    frac_dirty: bool,
+    frac_p_valid: bool,
+    lazy_scale: f64,
+    lazy_sum_p: f64,
+    lazy_sum_pv: f64,
+    lazy_sum_px: f64,
+    lazy_count: u32,
+    lazy_listed: bool,
+    lazy_heap: BinaryHeap<LazyFracItem>,
+
+    pm_p: f64,
+    pm_sw: f64,
+    pm_sx: f64,
+    pm_ops: u32,
+}
+
+impl ChildCache {
+    fn new(cap: usize) -> Self {
+        ChildCache {
+            sinks: HashSet::with_hasher(FixedState::with_seed(0x7431_7369_6e6b_7331)),
+            pos: HashMap::with_hasher(FixedState::with_seed(0x7431_706f_7369_7431)),
+            dedup_ready: false,
+            pri_mode: PriMode::None,
+            pri_valid: false,
+            pri_descents: 0,
+            pri_max: f64::NEG_INFINITY,
+            pri_sum: 0.0,
+            pri_en_known_cnt: 0,
+            pri_en_known_sum: 0.0,
+            pri_en_miss_cnt: 0,
+            pri_exp: Vec::new(),
+            sel_q_p: Vec::with_capacity(cap),
+            mut_q_p: Vec::with_capacity(cap),
+            mut_sd: Vec::with_capacity(cap),
+            sel_denom: Vec::with_capacity(cap),
+            pri_over_denom: Vec::new(),
+            last_mut_idx: 0,
+            en_valid: false,
+            en_max: f64::NEG_INFINITY,
+            en_known_sum_exp: 0.0,
+            en_known_cnt: 0,
+            en_known_sum_f32: 0.0,
+            en_miss_cnt: 0,
+            en_exp: Vec::new(),
+            frac_open: Vec::new(),
+            frac_scale_done: 0.0,
+            frac_dirty: true,
+            frac_p_valid: false,
+            lazy_scale: 0.0,
+            lazy_sum_p: 0.0,
+            lazy_sum_pv: 0.0,
+            lazy_sum_px: 0.0,
+            lazy_count: 0,
+            lazy_listed: false,
+            lazy_heap: BinaryHeap::new(),
+            pm_p: 0.0,
+            pm_sw: 0.0,
+            pm_sx: 0.0,
+            pm_ops: 0,
+        }
+    }
+}
+
+/// Exact `P(Z > 2) * 2^64` and `P(Z > 3) * 2^64` for standard normal `Z`.
+const NORMAL_P_GT_2: u64 = 419_665_861_691_185_344;
+const NORMAL_P_GT_3: u64 = 24_901_223_515_084_656;
+
+/// Exact draw from `N(0, 1) | Z > r` (`r > 0`) via Marsaglia's tail algorithm.
+#[inline]
+fn sample_normal_gt(rng: &mut FastRng, r: f64) -> f64 {
+    let inv_r = 1.0 / r;
+    const INV_2_53: f64 = 1.0 / ((1u64 << 53) as f64);
+    loop {
+        let u1 = ((rng.next_u64() >> 11) as f64 + 0.5) * INV_2_53;
+        let u2 = ((rng.next_u64() >> 11) as f64 + 0.5) * INV_2_53;
+        let x = -u1.ln() * inv_r;
+        let y = -u2.ln();
+        if 2.0 * y > x * x {
+            return r + x;
+        }
+    }
+}
+
+/// Fast SplitMix64 PRNG seeded from `Tier1::rng` for hot-loop Gaussian draws.
+struct FastRng(u64);
+
+impl RngCore for FastRng {
+    #[inline]
+    fn next_u32(&mut self) -> u32 {
+        self.next_u64() as u32
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        for chunk in dest.chunks_mut(8) {
+            let b = self.next_u64().to_le_bytes();
+            chunk.copy_from_slice(&b[..chunk.len()]);
+        }
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> StdResult<(), RngError> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
 }
 
 impl T1Node {
@@ -827,6 +1038,17 @@ pub struct Tier1 {
     pub recent: std::collections::VecDeque<(Vec<u32>, f64)>,
     /// Thompson sampling's draws (seeded from the root's salt).
     rng: rand_chacha::ChaCha8Rng,
+    /// Precomputed `(ts_a / n + ts_b).sqrt()` for `n = 0..65` (`0` mirrors `1`).
+    sd_lut: [f64; 65],
+    /// Parent nodes that currently hold lazy linear-scale fractional children.
+    lazy_parents: Vec<u32>,
+}
+
+/// Fast lock-free check for whether `LATTICE_DUMP_WIDEN` is enabled.
+#[inline]
+fn widen_dump_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env::var_os("LATTICE_DUMP_WIDEN").is_some())
 }
 
 /// `LATTICE_DUMP_WIDEN`: the file widening descents are logged to
@@ -877,6 +1099,88 @@ fn powp(x: f64, p: f64) -> f64 {
     }
 }
 
+#[inline]
+fn inv_powp(x: f64, p: f64) -> f64 {
+    if p == 16.0 {
+        x.sqrt().sqrt().sqrt().sqrt()
+    } else if p == 8.0 {
+        x.sqrt().sqrt().sqrt()
+    } else if p == 4.0 {
+        x.sqrt().sqrt()
+    } else if p == 2.0 {
+        x.sqrt()
+    } else {
+        x.powf(1.0 / p)
+    }
+}
+
+#[inline]
+fn pw_limit(pc: f32, pa: f32, n: u32) -> f64 {
+    let nf = f64::from(n.max(1));
+    let p = if pa == 0.5 {
+        nf.sqrt()
+    } else if pa == 0.0 {
+        1.0
+    } else {
+        nf.powf(f64::from(pa))
+    };
+    (f64::from(pc) * p).ceil()
+}
+
+/// Append one log-weight `x` to an incremental unnormalized softmax array,
+/// rescaling existing entries only when `x` establishes a new maximum.
+/// Returns `true` if existing entries were rescaled.
+#[inline]
+fn push_softmax_exp(
+    exp: &mut Vec<f64>,
+    over_denom: Option<(&mut Vec<f64>, f64)>,
+    max: &mut f64,
+    sum: &mut f64,
+    x: f64,
+) -> bool {
+    if !max.is_finite() {
+        *max = x;
+        *sum = 1.0;
+        exp.push(1.0);
+        if let Some((pod, denom)) = over_denom {
+            pod.push(1.0 / denom);
+        }
+        true
+    } else if x <= *max {
+        let e = (x - *max).exp();
+        *sum += e;
+        exp.push(e);
+        if let Some((pod, denom)) = over_denom {
+            pod.push(e / denom);
+        }
+        false
+    } else {
+        let scale = (*max - x).exp();
+        if let Some((pod, denom)) = over_denom {
+            for (pe, p) in exp.iter_mut().zip(pod.iter_mut()) {
+                if *pe >= 0.0 {
+                    *pe *= scale;
+                    *p *= scale;
+                }
+            }
+            *sum = *sum * scale + 1.0;
+            *max = x;
+            exp.push(1.0);
+            pod.push(1.0 / denom);
+        } else {
+            for pe in exp.iter_mut() {
+                if *pe >= 0.0 {
+                    *pe *= scale;
+                }
+            }
+            *sum = *sum * scale + 1.0;
+            *max = x;
+            exp.push(1.0);
+        }
+        true
+    }
+}
+
 /// (2026-11-09) The worker pool for `plat=W` lattice steps and feeds: persistent (the 11-05 version spawned W threads per
 /// pass, ~2500 passes a search, and its spawn/join overhead ate most of the gain). Sized by the first W asked for.
 /// A prepare back from the pool: tier-1 node, lattice node, its context and result.
@@ -913,6 +1217,11 @@ impl Tier1 {
     pub fn new(root: StepState, params: T1Params) -> Self {
         use rand::SeedableRng;
         let rng = rand_chacha::ChaCha8Rng::seed_from_u64(root.salt ^ 0x7473_5f73_6565_64);
+        let (ta, tb) = (f64::from(params.ts_a), f64::from(params.ts_b));
+        let mut sd_lut = [0.0f64; 65];
+        for (i, slot) in sd_lut.iter_mut().enumerate() {
+            *slot = (ta / f64::from(i.max(1) as u32) + tb).sqrt();
+        }
         Tier1 {
             nodes: vec![T1Node {
                 state: root,
@@ -943,6 +1252,11 @@ impl Tier1 {
                 pm: None,
                 cdf: None,
                 bs: None,
+                child_idx: NONE,
+                pm_contrib: (0.0, 0.0),
+                lazy_p: 0.0,
+                lazy_pow: 0.0,
+                cache: None,
             }],
             params,
             stats: T1Stats::default(),
@@ -964,6 +1278,8 @@ impl Tier1 {
             visits_done: 0,
             recent: Default::default(),
             rng,
+            sd_lut,
+            lazy_parents: Vec::new(),
         }
     }
 
@@ -973,6 +1289,7 @@ impl Tier1 {
     /// statistics), the rest keep their subtrees, and new turns are searched
     /// below `at`. No visits may be in flight.
     pub fn restrict_root(&mut self, at: u32) {
+        self.flush_all_lazy();
         let key = self.lattice(0).nodes[at as usize].key;
         let old = self.nodes[0].children.clone();
         let (rn, rw) = (self.nodes[0].n, self.nodes[0].w);
@@ -1013,13 +1330,19 @@ impl Tier1 {
             nd.lattice = None;
             nd.trunk = None;
             nd.widen_done = false;
+            nd.cache = None;
             stack.append(&mut nd.children);
+        }
+        for (idx, &c) in keep.iter().enumerate() {
+            self.nodes[c as usize].child_idx = idx as u32;
+            self.nodes[c as usize].pm_contrib = (0.0, 0.0);
         }
         let root = &mut self.nodes[0];
         root.children = keep;
         root.n = n.round().max(1.0) as u32;
         root.w = w;
         root.widen_done = false;
+        root.cache = None;
         self.root_at = at;
         self.root_dead = false;
         self.floor_skip.clear();
@@ -1049,6 +1372,7 @@ impl Tier1 {
     /// first; statistics, logs and lattices move as they are, and the visit
     /// clock goes on. Call with no visit in flight.
     pub fn reroot(&mut self, x: u32) {
+        self.flush_all_lazy();
         let mut old: Vec<Option<T1Node>> = std::mem::take(&mut self.nodes)
             .into_iter()
             .map(Some)
@@ -1076,10 +1400,20 @@ impl Tier1 {
             for c in nd.children.iter_mut() {
                 *c = map[*c as usize];
             }
+            nd.cache = None;
+            nd.pm_contrib = (0.0, 0.0);
             nodes.push(nd);
+        }
+        for p in 0..nodes.len() {
+            let len = nodes[p].children.len();
+            for idx in 0..len {
+                let c = nodes[p].children[idx];
+                nodes[c as usize].child_idx = idx as u32;
+            }
         }
         let r = &mut nodes[0];
         r.sink = NONE;
+        r.child_idx = NONE;
         r.prefix = [NONE; 2];
         r.option = false;
         r.pending = 0;
@@ -1100,12 +1434,18 @@ impl Tier1 {
 
     /// Undo the last [`Self::restrict_root`].
     pub fn unrestrict(&mut self) {
+        self.flush_all_lazy();
         let (at, children, n, w) = self.stash.pop().expect("a restriction to undo");
+        for (idx, &c) in children.iter().enumerate() {
+            self.nodes[c as usize].child_idx = idx as u32;
+            self.nodes[c as usize].pm_contrib = (0.0, 0.0);
+        }
         let root = &mut self.nodes[0];
         root.children = children;
         root.n = n;
         root.w = w;
         root.widen_done = false;
+        root.cache = None;
         self.root_at = at;
         self.root_dead = false;
         self.floor_skip.clear();
@@ -1388,12 +1728,575 @@ impl Tier1 {
         self.nodes[t as usize].lattice.as_mut().expect("lattice")
     }
 
+    #[inline]
+    fn ts_sd(&self, n: u32) -> f64 {
+        let idx = n.max(1) as usize;
+        if idx < self.sd_lut.len() {
+            self.sd_lut[idx]
+        } else {
+            (f64::from(self.params.ts_a) / idx as f64 + f64::from(self.params.ts_b)).sqrt()
+        }
+    }
+
+    #[inline]
+    fn child_sel_vals(&self, cn: &T1Node) -> (f64, f64, f64, f64) {
+        let cq = cn.q();
+        let q_eff = if self.params.vl_q > 0.0 && cn.inflight > 0 && cn.pm.is_some() {
+            let k = f64::from(self.params.vl_q) * f64::from(cn.inflight);
+            let done = f64::from(cn.n.saturating_sub(cn.inflight));
+            (cq * done + k) / (done + k)
+        } else {
+            cq
+        };
+        let sel_q_p = 1.0 - q_eff;
+        let mut_q_p = if cn.terminal.is_some() || cn.sink == NONE {
+            f64::NEG_INFINITY
+        } else {
+            1.0 - cq
+        };
+        let mut_sd = self.ts_sd(cn.n);
+        let denom = 1.0
+            + if self.params.widen_weight != 1.0 {
+                cn.ne()
+            } else {
+                f64::from(cn.n)
+            };
+        (sel_q_p, mut_q_p, mut_sd, denom)
+    }
+
+    /// Lazily allocate and populate `ChildCache` SoA + `frac_open` for parent `t`.
+    fn ensure_cache(&mut self, t: u32) {
+        if self.nodes[t as usize].cache.is_some() {
+            return;
+        }
+        let len = self.nodes[t as usize].children.len();
+        let mut cache = Box::new(ChildCache::new(len.max(8)));
+        for idx in 0..len {
+            let c = self.nodes[t as usize].children[idx];
+            let cn = &self.nodes[c as usize];
+            let (sel_q_p, mut_q_p, mut_sd, denom) = self.child_sel_vals(cn);
+            cache.sel_q_p.push(sel_q_p);
+            cache.mut_q_p.push(mut_q_p);
+            cache.mut_sd.push(mut_sd);
+            cache.sel_denom.push(denom);
+            if cn.frac < 1.0 {
+                let v0 = cn.log.first().map_or(0.5, |e| f64::from(e.1));
+                cache.frac_open.push(FracOpen {
+                    child: c,
+                    idx: idx as u32,
+                    v0,
+                    pow_1mv0: 0.0,
+                    p_exp: 0.0,
+                    frac: cn.frac,
+                });
+            }
+        }
+        self.nodes[t as usize].cache = Some(cache);
+    }
+
+    /// Ensure `sinks` and `pos` hash tables are populated for `t`.
+    fn ensure_dedup_cache(&mut self, t: u32) {
+        self.ensure_cache(t);
+        if self.nodes[t as usize]
+            .cache
+            .as_ref()
+            .is_some_and(|c| c.dedup_ready)
+        {
+            return;
+        }
+        let len = self.nodes[t as usize].children.len();
+        let mut sinks = HashSet::with_capacity_and_hasher(
+            len.max(16),
+            FixedState::with_seed(0x7431_7369_6e6b_7331),
+        );
+        let mut pos = HashMap::with_capacity_and_hasher(
+            len.max(16),
+            FixedState::with_seed(0x7431_706f_7369_7431),
+        );
+        for idx in 0..len {
+            let c = self.nodes[t as usize].children[idx];
+            let cn = &self.nodes[c as usize];
+            sinks.insert(cn.sink);
+            pos.insert((cn.state.base.key(), cn.state.flipped), c);
+        }
+        let cache = self.nodes[t as usize].cache.as_mut().expect("cache");
+        cache.sinks = sinks;
+        cache.pos = pos;
+        cache.dedup_ready = true;
+    }
+
+    /// Materialize a single child `c` out of its parent's O(1) lazy linear-scale
+    /// fractional bucket (called before any visit mutates `c`).
+    #[inline]
+    fn materialize_lazy_child(&mut self, c: u32) {
+        let p_exp = self.nodes[c as usize].lazy_p;
+        if p_exp == 0.0 {
+            return;
+        }
+        let parent = self.nodes[c as usize].parent;
+        let lazy_pow = self.nodes[c as usize].lazy_pow;
+        let v0 = f64::from(self.nodes[c as usize].log[0].1);
+        let c_idx = self.nodes[c as usize].child_idx;
+        let (scale, pm_p) = {
+            let cache = self.nodes[parent as usize].cache.as_mut().expect("cache");
+            cache.lazy_count -= 1;
+            cache.lazy_sum_p -= p_exp;
+            cache.lazy_sum_pv -= p_exp * (1.0 - v0);
+            cache.lazy_sum_px -= p_exp * lazy_pow;
+            if cache.lazy_count == 0 {
+                cache.lazy_sum_p = 0.0;
+                cache.lazy_sum_pv = 0.0;
+                cache.lazy_sum_px = 0.0;
+            }
+            (cache.lazy_scale, cache.pm_p)
+        };
+        let f = (p_exp * scale).min(1.0);
+        let cn = &mut self.nodes[c as usize];
+        cn.lazy_p = 0.0;
+        cn.lazy_pow = 0.0;
+        let d = (f - cn.frac).max(0.0);
+        if d > 0.0 {
+            cn.frac = f;
+            cn.w += d * v0;
+            cn.short -= d;
+            if pm_p > 0.0 {
+                cn.pm_contrib.0 += d;
+                cn.pm_contrib.1 += d * lazy_pow;
+            }
+        }
+        let cur_frac = cn.frac;
+        if cur_frac < 1.0 {
+            let pow_1mv0 = if pm_p > 0.0 {
+                powp((1.0 - v0).clamp(0.0, 1.0), pm_p)
+            } else {
+                0.0
+            };
+            let cache = self.nodes[parent as usize].cache.as_mut().expect("cache");
+            cache.frac_open.push(FracOpen {
+                child: c,
+                idx: c_idx,
+                v0,
+                pow_1mv0,
+                p_exp,
+                frac: cur_frac,
+            });
+            cache.frac_dirty = true;
+        }
+    }
+
+    /// Materialize all lazy fractional children of parent `t` back into `frac_open`
+    /// and their `T1Node` structs.
+    fn materialize_lazy_parent(&mut self, t: u32) {
+        let Some(cache) = self.nodes[t as usize].cache.as_mut() else {
+            return;
+        };
+        if cache.lazy_count == 0 && cache.lazy_heap.is_empty() {
+            cache.lazy_scale = 0.0;
+            return;
+        }
+        let scale = cache.lazy_scale;
+        let pm_p = cache.pm_p;
+        let mut heap = mem::take(&mut cache.lazy_heap);
+        cache.lazy_count = 0;
+        cache.lazy_sum_p = 0.0;
+        cache.lazy_sum_pv = 0.0;
+        cache.lazy_sum_px = 0.0;
+        cache.lazy_scale = 0.0;
+        let mut restored = Vec::new();
+        while let Some(item) = heap.pop() {
+            let c = item.child;
+            let p_exp = self.nodes[c as usize].lazy_p;
+            if p_exp == 0.0 {
+                continue;
+            }
+            let lazy_pow = self.nodes[c as usize].lazy_pow;
+            let v0 = f64::from(self.nodes[c as usize].log[0].1);
+            let c_idx = self.nodes[c as usize].child_idx;
+            let f = (p_exp * scale).min(1.0);
+            let cn = &mut self.nodes[c as usize];
+            cn.lazy_p = 0.0;
+            cn.lazy_pow = 0.0;
+            let d = (f - cn.frac).max(0.0);
+            if d > 0.0 {
+                cn.frac = f;
+                cn.w += d * v0;
+                cn.short -= d;
+                if pm_p > 0.0 {
+                    cn.pm_contrib.0 += d;
+                    cn.pm_contrib.1 += d * lazy_pow;
+                }
+            }
+            if cn.frac < 1.0 {
+                let pow_1mv0 = if pm_p > 0.0 {
+                    powp((1.0 - v0).clamp(0.0, 1.0), pm_p)
+                } else {
+                    0.0
+                };
+                restored.push(FracOpen {
+                    child: c,
+                    idx: c_idx,
+                    v0,
+                    pow_1mv0,
+                    p_exp,
+                    frac: cn.frac,
+                });
+            }
+        }
+        let cache = self.nodes[t as usize].cache.as_mut().expect("cache");
+        cache.frac_open.extend(restored);
+        cache.frac_dirty = true;
+    }
+
+    /// Flush all parents holding lazy fractional children (called whenever
+    /// `root_inflight` drops to 0 or before structural tree mutations).
+    fn flush_all_lazy(&mut self) {
+        if self.lazy_parents.is_empty() {
+            return;
+        }
+        let parents = mem::take(&mut self.lazy_parents);
+        for t in parents {
+            if let Some(cache) = self.nodes[t as usize].cache.as_mut() {
+                cache.lazy_listed = false;
+            }
+            self.materialize_lazy_parent(t);
+        }
+    }
+
+    /// Ensure `t`'s PUCT prior softmax cache (`pri_exp`, `pri_over_denom`, `pri_sum`) is up to date.
+    fn ensure_pri_cache(&mut self, t: u32) {
+        self.ensure_cache(t);
+        let len = self.nodes[t as usize].children.len();
+        let descents = self.nodes[t as usize]
+            .lattice
+            .as_ref()
+            .map(|l| l.stats.descents);
+        let valid = {
+            let cache = self.nodes[t as usize].cache.as_ref().expect("cache");
+            cache.pri_valid
+                && cache.pri_exp.len() == len
+                && (cache.pri_mode != PriMode::SinkLogp || Some(cache.pri_descents) == descents)
+        };
+        if valid {
+            return;
+        }
+        self.materialize_lazy_parent(t);
+        let Some(l) = self.nodes[t as usize].lattice.as_ref() else {
+            let cache = self.nodes[t as usize].cache.as_mut().expect("cache");
+            cache.pri_mode = PriMode::None;
+            cache.pri_valid = true;
+            cache.pri_exp.clear();
+            cache.pri_over_denom.clear();
+            cache.pri_sum = 0.0;
+            cache.pri_max = f64::NEG_INFINITY;
+            return;
+        };
+        let mut pri_exp = Vec::with_capacity(len);
+        let mut pri_over_denom = Vec::with_capacity(len);
+        let mut pri_max = f64::NEG_INFINITY;
+        let mut pri_sum = 0.0;
+        let mut pri_en_known_cnt = 0u32;
+        let mut pri_en_known_sum = 0.0f32;
+        let mut pri_en_miss_cnt = 0u32;
+        let pri_descents = l.stats.descents;
+
+        // 1. Try value_prior_tau (all children must have sink value).
+        let use_vp = self.params.value_prior_tau != 0.0
+            && self.nodes[t as usize]
+                .children
+                .iter()
+                .all(|&c| l.nodes[self.nodes[c as usize].sink as usize].value.is_some());
+        let pri_mode = if use_vp {
+            let tau = self.params.value_prior_tau;
+            for &c in &self.nodes[t as usize].children {
+                let v = l.nodes[self.nodes[c as usize].sink as usize]
+                    .value
+                    .expect("value");
+                let x = f64::from(v / tau);
+                if x > pri_max {
+                    pri_max = x;
+                }
+            }
+            for (idx, &c) in self.nodes[t as usize].children.iter().enumerate() {
+                let v = l.nodes[self.nodes[c as usize].sink as usize]
+                    .value
+                    .expect("value");
+                let e = (f64::from(v / tau) - pri_max).exp();
+                pri_sum += e;
+                pri_exp.push(e);
+                let denom = self.nodes[t as usize]
+                    .cache
+                    .as_ref()
+                    .expect("cache")
+                    .sel_denom[idx];
+                pri_over_denom.push(e / denom);
+            }
+            PriMode::ValuePrior
+        } else if self.params.energy_prior
+            && self.nodes[t as usize]
+                .children
+                .iter()
+                .any(|&c| l.nodes[self.nodes[c as usize].sink as usize].energy.is_some())
+        {
+            let temp = self.params.energy_temp;
+            for &c in &self.nodes[t as usize].children {
+                if let Some(en) = l.nodes[self.nodes[c as usize].sink as usize].energy {
+                    pri_en_known_cnt += 1;
+                    pri_en_known_sum += en;
+                    let x = f64::from(en / temp);
+                    if x > pri_max {
+                        pri_max = x;
+                    }
+                } else {
+                    pri_en_miss_cnt += 1;
+                }
+            }
+            for (idx, &c) in self.nodes[t as usize].children.iter().enumerate() {
+                if let Some(en) = l.nodes[self.nodes[c as usize].sink as usize].energy {
+                    let e = (f64::from(en / temp) - pri_max).exp();
+                    pri_sum += e;
+                    pri_exp.push(e);
+                    let denom = self.nodes[t as usize]
+                        .cache
+                        .as_ref()
+                        .expect("cache")
+                        .sel_denom[idx];
+                    pri_over_denom.push(e / denom);
+                } else {
+                    pri_exp.push(-1.0);
+                    pri_over_denom.push(0.0);
+                }
+            }
+            PriMode::EnergyPrior
+        } else {
+            let inv_t = 1.0 / self.params.lp_temp;
+            for &c in &self.nodes[t as usize].children {
+                let x = l.sink_logp(self.nodes[c as usize].sink) * inv_t;
+                if x > pri_max {
+                    pri_max = x;
+                }
+            }
+            for (idx, &c) in self.nodes[t as usize].children.iter().enumerate() {
+                let x = l.sink_logp(self.nodes[c as usize].sink) * inv_t;
+                let e = (x - pri_max).exp();
+                pri_sum += e;
+                pri_exp.push(e);
+                let denom = self.nodes[t as usize]
+                    .cache
+                    .as_ref()
+                    .expect("cache")
+                    .sel_denom[idx];
+                pri_over_denom.push(e / denom);
+            }
+            PriMode::SinkLogp
+        };
+
+        let cache = self.nodes[t as usize].cache.as_mut().expect("cache");
+        cache.pri_mode = pri_mode;
+        cache.pri_valid = true;
+        cache.pri_descents = pri_descents;
+        cache.pri_max = pri_max;
+        cache.pri_sum = pri_sum;
+        cache.pri_en_known_cnt = pri_en_known_cnt;
+        cache.pri_en_known_sum = pri_en_known_sum;
+        cache.pri_en_miss_cnt = pri_en_miss_cnt;
+        cache.pri_exp = pri_exp;
+        cache.pri_over_denom = pri_over_denom;
+        cache.frac_scale_done = 0.0;
+        cache.frac_dirty = true;
+        cache.frac_p_valid = false;
+    }
+
+    /// Ensure `t`'s energy softmax cache (for `frac_visits == 2`) is up to date.
+    fn ensure_en_cache(&mut self, t: u32) {
+        self.ensure_cache(t);
+        let len = self.nodes[t as usize].children.len();
+        if self.nodes[t as usize]
+            .cache
+            .as_ref()
+            .is_some_and(|c| c.en_valid && c.en_exp.len() == len)
+        {
+            return;
+        }
+        self.materialize_lazy_parent(t);
+        let mut en_exp = Vec::with_capacity(len);
+        let mut en_max = f64::NEG_INFINITY;
+        let mut en_known_sum_exp = 0.0;
+        let mut en_known_cnt = 0u32;
+        let mut en_known_sum_f32 = 0.0f32;
+        let mut en_miss_cnt = 0u32;
+        if let Some(l) = self.nodes[t as usize].lattice.as_ref() {
+            let temp = self.params.frac_temp;
+            for &c in &self.nodes[t as usize].children {
+                if let Some(en) = l.nodes[self.nodes[c as usize].sink as usize].energy {
+                    en_known_cnt += 1;
+                    en_known_sum_f32 += en;
+                    let x = f64::from(en / temp);
+                    if x > en_max {
+                        en_max = x;
+                    }
+                } else {
+                    en_miss_cnt += 1;
+                }
+            }
+            for &c in &self.nodes[t as usize].children {
+                if let Some(en) = l.nodes[self.nodes[c as usize].sink as usize].energy {
+                    let e = (f64::from(en / temp) - en_max).exp();
+                    en_known_sum_exp += e;
+                    en_exp.push(e);
+                } else {
+                    en_exp.push(-1.0);
+                }
+            }
+        }
+        let cache = self.nodes[t as usize].cache.as_mut().expect("cache");
+        cache.en_valid = true;
+        cache.en_max = en_max;
+        cache.en_known_sum_exp = en_known_sum_exp;
+        cache.en_known_cnt = en_known_cnt;
+        cache.en_known_sum_f32 = en_known_sum_f32;
+        cache.en_miss_cnt = en_miss_cnt;
+        cache.en_exp = en_exp;
+        cache.frac_scale_done = 0.0;
+        cache.frac_dirty = true;
+        cache.frac_p_valid = false;
+    }
+
+    /// Incrementally sync child `c`'s cached selection, mutation, and finite-p
+    /// power-mean stats inside its parent's `ChildCache` in O(1).
+    #[inline]
+    fn sync_child(&mut self, c: u32) {
+        if self.nodes[c as usize].lazy_p > 0.0 {
+            self.materialize_lazy_child(c);
+        }
+        let (parent, idx) = {
+            let cn = &self.nodes[c as usize];
+            (cn.parent, cn.child_idx)
+        };
+        if parent == NONE || idx == NONE {
+            return;
+        }
+        if self.nodes[parent as usize].cache.is_none() {
+            return;
+        }
+        let idx_u = idx as usize;
+        let (sel_q_p, mut_q_p, mut_sd, denom) = self.child_sel_vals(&self.nodes[c as usize]);
+        let pm_p = self.nodes[parent as usize]
+            .cache
+            .as_ref()
+            .expect("cache")
+            .pm_p;
+        let pm_delta = if pm_p > 0.0 {
+            let cn = &self.nodes[c as usize];
+            let (new_w, new_x) = if cn.log.is_empty() {
+                (0.0, 0.0)
+            } else {
+                let w = if cn.short > 0.0 {
+                    cn.ne()
+                } else {
+                    f64::from(cn.log.len() as u32)
+                };
+                (w, w * powp((1.0 - cn.q()).clamp(0.0, 1.0), pm_p))
+            };
+            let (old_w, old_x) = cn.pm_contrib;
+            if new_w != old_w || new_x != old_x {
+                self.nodes[c as usize].pm_contrib = (new_w, new_x);
+                Some((new_w - old_w, new_x - old_x))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let cache = self.nodes[parent as usize].cache.as_mut().expect("cache");
+        if idx_u < cache.sel_q_p.len() {
+            cache.sel_q_p[idx_u] = sel_q_p;
+            cache.mut_q_p[idx_u] = mut_q_p;
+            cache.mut_sd[idx_u] = mut_sd;
+            cache.sel_denom[idx_u] = denom;
+            if cache.pri_valid && idx_u < cache.pri_over_denom.len() {
+                let pe = cache.pri_exp[idx_u];
+                cache.pri_over_denom[idx_u] = if pe < 0.0 { 0.0 } else { pe / denom };
+            }
+        }
+        if let Some((dw, dx)) = pm_delta {
+            cache.pm_sw += dw;
+            cache.pm_sx += dx;
+            cache.pm_ops += 1;
+        }
+    }
+
+    /// Invalidate `t`'s prior cache (e.g., on a repeat sink descent that changed `sink_logp`).
+    #[inline]
+    fn invalidate_pri_cache(&mut self, t: u32) {
+        let need = self.nodes[t as usize]
+            .cache
+            .as_ref()
+            .is_some_and(|c| c.pri_mode == PriMode::SinkLogp);
+        if need {
+            self.materialize_lazy_parent(t);
+            let cache = self.nodes[t as usize].cache.as_mut().expect("cache");
+            cache.pri_valid = false;
+            cache.frac_scale_done = 0.0;
+            cache.frac_dirty = true;
+            cache.frac_p_valid = false;
+        }
+    }
+
+    /// Invalidate `t`'s energy caches if `sink` is already a child of `t`.
+    #[inline]
+    fn invalidate_en_if_child(&mut self, t: u32, sink: u32) {
+        let nd = &self.nodes[t as usize];
+        let Some(cache) = nd.cache.as_ref() else {
+            return;
+        };
+        let hit = if cache.dedup_ready {
+            cache.sinks.contains(&sink)
+        } else {
+            nd.children
+                .iter()
+                .any(|&c| self.nodes[c as usize].sink == sink)
+        };
+        if hit {
+            self.materialize_lazy_parent(t);
+            let cache = self.nodes[t as usize].cache.as_mut().expect("cache");
+            cache.en_valid = false;
+            cache.frac_scale_done = 0.0;
+            cache.frac_dirty = true;
+            cache.frac_p_valid = false;
+            if cache.pri_mode == PriMode::EnergyPrior {
+                cache.pri_valid = false;
+            }
+        }
+    }
+
     /// Normalized priors of `t`'s children.
     pub fn priors(&self, t: u32) -> Vec<f64> {
         let nd = &self.nodes[t as usize];
         let Some(l) = nd.lattice.as_ref() else {
             return Vec::new();
         };
+        if let Some(cache) = nd.cache.as_ref() {
+            if cache.pri_valid
+                && cache.pri_exp.len() == nd.children.len()
+                && cache.pri_mode != PriMode::None
+                && (cache.pri_mode != PriMode::SinkLogp || cache.pri_descents == l.stats.descents)
+            {
+                if cache.pri_mode == PriMode::EnergyPrior && cache.pri_en_miss_cnt > 0 {
+                    let m = cache.pri_en_known_sum / cache.pri_en_known_cnt as f32;
+                    let e_miss =
+                        (f64::from(m / self.params.energy_temp) - cache.pri_max).exp();
+                    let inv_s =
+                        1.0 / (cache.pri_sum + f64::from(cache.pri_en_miss_cnt) * e_miss);
+                    return cache
+                        .pri_exp
+                        .iter()
+                        .map(|&e| (if e < 0.0 { e_miss } else { e }) * inv_s)
+                        .collect();
+                }
+                let inv_s = 1.0 / cache.pri_sum;
+                return cache.pri_exp.iter().map(|&e| e * inv_s).collect();
+            }
+        }
         let en: Option<Vec<f64>> = self
             .params
             .energy_prior
@@ -1441,31 +2344,63 @@ impl Tier1 {
         e.into_iter().map(|x| x / s).collect()
     }
 
-    fn select(&self, t: u32) -> Option<u32> {
-        let nd = &self.nodes[t as usize];
-        let pri = self.priors(t);
+    fn select(&mut self, t: u32) -> Option<u32> {
+        if self.nodes[t as usize].children.is_empty() {
+            return None;
+        }
+        self.ensure_pri_cache(t);
         let focused = t == 0 && self.focus != NONE;
         let ww = self.params.widen_weight != 1.0;
-        let n = if focused { f64::from(self.focus_counts().1) } else if ww { nd.ne() } else { f64::from(nd.n) };
+        let n = if focused {
+            f64::from(self.focus_counts().1)
+        } else if ww {
+            self.nodes[t as usize].ne()
+        } else {
+            f64::from(self.nodes[t as usize].n)
+        };
         let sq = n.max(1.0).sqrt();
         let c = f64::from(self.params.c_puct);
+        let nd = &self.nodes[t as usize];
+        let cache = nd.cache.as_ref().expect("cache");
+        let len = nd.children.len();
+        let has_miss = cache.pri_mode == PriMode::EnergyPrior && cache.pri_en_miss_cnt > 0;
+        if !focused && !has_miss {
+            let scale = c * sq / cache.pri_sum;
+            let sel_q = &cache.sel_q_p[..len];
+            let pod = &cache.pri_over_denom[..len];
+            let mut best_u = f64::NEG_INFINITY;
+            let mut best_i = usize::MAX;
+            for (i, (&q, &p)) in sel_q.iter().zip(pod).enumerate() {
+                let u = q + scale * p;
+                if u > best_u {
+                    best_u = u;
+                    best_i = i;
+                }
+            }
+            return (best_i != usize::MAX).then(|| nd.children[best_i]);
+        }
+        let (e_miss, total_sum) = if has_miss {
+            let m = cache.pri_en_known_sum / cache.pri_en_known_cnt as f32;
+            let em = (f64::from(m / self.params.energy_temp) - cache.pri_max).exp();
+            (em, cache.pri_sum + f64::from(cache.pri_en_miss_cnt) * em)
+        } else {
+            (0.0, cache.pri_sum)
+        };
+        let scale = c * sq / total_sum;
         let mut best = None;
         let mut best_u = f64::NEG_INFINITY;
-        for (i, &ch) in nd.children.iter().enumerate() {
+        for i in 0..len {
+            let ch = self.nodes[t as usize].children[i];
             if focused && !self.under_focus(ch) {
                 continue;
             }
-            let cn = &self.nodes[ch as usize];
-            let q = if self.params.vl_q > 0.0 && cn.inflight > 0 && cn.pm.is_some() {
-                // `t1x vlq=w` (2026-11-04): under a power-mean backup the virtual loss only reaches `n`, so parallel
-                // visits pile onto one child; count each in-flight visit as w losses (for the parent) in Q too
-                let k = f64::from(self.params.vl_q) * f64::from(cn.inflight);
-                let done = f64::from(cn.n.saturating_sub(cn.inflight));
-                (cn.q() * done + k) / (done + k)
+            let cache = self.nodes[t as usize].cache.as_ref().expect("cache");
+            let pod_i = if has_miss && cache.pri_exp[i] < 0.0 {
+                e_miss / cache.sel_denom[i]
             } else {
-                cn.q()
+                cache.pri_over_denom[i]
             };
-            let u = (1.0 - q) + c * pri[i] * sq / (1.0 + if ww { cn.ne() } else { f64::from(cn.n) });
+            let u = cache.sel_q_p[i] + scale * pod_i;
             if u > best_u {
                 best_u = u;
                 best = Some(ch);
@@ -1490,6 +2425,7 @@ impl Tier1 {
             nd.w += wt * v;
             nd.short += 1.0 - wt;
             nd.log.push((g, v as f32));
+            self.sync_child(t);
             v = 1.0 - v;
         }
         if self.params.frac_visits > 0 {
@@ -1515,10 +2451,15 @@ impl Tier1 {
                 }
             }
         }
-        if self.recent.len() >= 16 {
-            self.recent.pop_front();
-        }
-        self.recent.push_back((path.to_vec(), 1.0 - v));
+        let mut buf = if self.recent.len() >= 16 {
+            let mut old = self.recent.pop_front().expect("recent").0;
+            old.clear();
+            old
+        } else {
+            Vec::with_capacity(path.len())
+        };
+        buf.extend_from_slice(path);
+        self.recent.push_back((buf, 1.0 - v));
     }
 
     /// Recompute node `t`'s power-mean value from its children's
@@ -1557,10 +2498,15 @@ impl Tier1 {
             {
                 let f = self.bs_dist(t);
                 self.nodes[t as usize].pm = Some(bs_quantile(&f, 0.5).clamp(0.0, 1.0));
+                self.sync_child(t);
             }
             return;
         }
         if p.is_infinite() {
+            if let Some(cache) = self.nodes[t as usize].cache.as_mut() {
+                cache.pm_p = 0.0;
+            }
+            let nd = &self.nodes[t as usize];
             // Max backup: the best child for this node's mover (its own net
             // value no longer counts once it has children: it sits above
             // the best turn found).
@@ -1609,80 +2555,478 @@ impl Tier1 {
                 .fold(f64::NEG_INFINITY, f64::max);
             if m.is_finite() {
                 self.nodes[t as usize].pm = Some(m.clamp(0.0, 1.0));
+                self.sync_child(t);
             }
             return;
         }
-        let own = f64::from(nd.log[0].1).clamp(0.0, 1.0);
-        let (mut sw, mut sx) = (1.0, powp(own, p));
-        for &c in &nd.children {
-            let cn = &self.nodes[c as usize];
-            if cn.log.is_empty() {
-                continue;
+        // Finite-p power-mean: incremental O(1) maintenance with periodic exact resync.
+        self.ensure_cache(t);
+        let len = self.nodes[t as usize].children.len();
+        let resync_at = (len as u32).max(256);
+        let need_resync = {
+            let cache = self.nodes[t as usize].cache.as_ref().expect("cache");
+            cache.pm_p != p
+                || cache.pm_ops >= resync_at
+                || cache.pm_sw <= 0.0
+                || cache.pm_sx < 0.0
+        };
+        if need_resync {
+            self.materialize_lazy_parent(t);
+            let own = f64::from(self.nodes[t as usize].log[0].1).clamp(0.0, 1.0);
+            let (mut sw, mut sx) = (1.0, powp(own, p));
+            for idx in 0..len {
+                let c = self.nodes[t as usize].children[idx];
+                let cn = &self.nodes[c as usize];
+                let (w, x) = if cn.log.is_empty() {
+                    (0.0, 0.0)
+                } else {
+                    let w = if cn.short > 0.0 {
+                        cn.ne()
+                    } else {
+                        f64::from(cn.log.len() as u32)
+                    };
+                    (w, w * powp((1.0 - cn.q()).clamp(0.0, 1.0), p))
+                };
+                self.nodes[c as usize].pm_contrib = (w, x);
+                sw += w;
+                sx += x;
             }
-            let w = if cn.short > 0.0 { cn.ne() } else { f64::from(cn.log.len() as u32) };
-            sw += w;
-            sx += w * powp((1.0 - cn.q()).clamp(0.0, 1.0), p);
-        }
-        self.nodes[t as usize].pm = Some((sx / sw).powf(1.0 / p));
-    }
-
-    /// [`T1Params::frac_visits`]' predicted policy over node `t`'s children.
-    fn pi_prime(&self, t: u32) -> Vec<f64> {
-        if self.params.frac_visits == 2 {
-            let nd = &self.nodes[t as usize];
-            if let Some(l) = nd.lattice.as_ref() {
-                let e: Vec<Option<f32>> = nd.children.iter().map(|&c| l.nodes[self.nodes[c as usize].sink as usize].energy).collect();
-                let known: Vec<f32> = e.iter().flatten().copied().collect();
-                if !known.is_empty() {
-                    let m = known.iter().sum::<f32>() / known.len() as f32;
-                    let x: Vec<f64> = e.iter().map(|v| f64::from(v.unwrap_or(m) / self.params.frac_temp)).collect();
-                    let mx = x.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-                    let ex: Vec<f64> = x.iter().map(|&v| (v - mx).exp()).collect();
-                    let s: f64 = ex.iter().sum();
-                    return ex.into_iter().map(|v| v / s).collect();
+            let cache = self.nodes[t as usize].cache.as_mut().expect("cache");
+            if cache.pm_p != p {
+                for entry in &mut cache.frac_open {
+                    entry.pow_1mv0 = powp((1.0 - entry.v0).clamp(0.0, 1.0), p);
                 }
             }
+            cache.pm_p = p;
+            cache.pm_sw = sw;
+            cache.pm_sx = sx;
+            cache.pm_ops = 0;
         }
-        let p = self.priors(t);
-        if p.len() == self.nodes[t as usize].children.len() {
-            p
-        } else {
-            let k = self.nodes[t as usize].children.len().max(1);
-            vec![1.0 / k as f64; k]
+        let (sw, sx) = {
+            let cache = self.nodes[t as usize].cache.as_ref().expect("cache");
+            (cache.pm_sw, cache.pm_sx.max(0.0))
+        };
+        self.nodes[t as usize].pm = Some(inv_powp(sx / sw, p));
+        self.sync_child(t);
+    }
+
+    /// O(1) single-child lookup of `pi_prime(t)[idx]` using cached incremental softmaxes.
+    fn pi_prime_at(&mut self, t: u32, idx: usize) -> f64 {
+        if self.params.frac_visits == 2 {
+            self.ensure_en_cache(t);
+            let cache = self.nodes[t as usize].cache.as_ref().expect("cache");
+            if cache.en_known_cnt > 0 {
+                let (e_miss, total_sum) = if cache.en_miss_cnt > 0 {
+                    let m = cache.en_known_sum_f32 / cache.en_known_cnt as f32;
+                    let em = (f64::from(m / self.params.frac_temp) - cache.en_max).exp();
+                    (em, cache.en_known_sum_exp + f64::from(cache.en_miss_cnt) * em)
+                } else {
+                    (0.0, cache.en_known_sum_exp)
+                };
+                let pe = cache.en_exp[idx];
+                return (if pe < 0.0 { e_miss } else { pe }) / total_sum;
+            }
         }
+        self.ensure_pri_cache(t);
+        let nd = &self.nodes[t as usize];
+        let cache = nd.cache.as_ref().expect("cache");
+        if cache.pri_mode == PriMode::None || cache.pri_exp.len() != nd.children.len() {
+            return 1.0 / nd.children.len().max(1) as f64;
+        }
+        if cache.pri_mode == PriMode::EnergyPrior && cache.pri_en_miss_cnt > 0 {
+            let m = cache.pri_en_known_sum / cache.pri_en_known_cnt as f32;
+            let em = (f64::from(m / self.params.energy_temp) - cache.pri_max).exp();
+            let total_sum = cache.pri_sum + f64::from(cache.pri_en_miss_cnt) * em;
+            let pe = cache.pri_exp[idx];
+            return (if pe < 0.0 { em } else { pe }) / total_sum;
+        }
+        cache.pri_exp[idx] / cache.pri_sum
     }
 
     /// [`T1Params::frac_visits`]: after a visit through `t`, raise its
     /// children's discovery weights to min(1, pi'(c) n_t) and carry each
     /// increase into the child and every node above it.
     fn raise_fracs(&mut self, t: u32) {
-        if !self.nodes[t as usize].children.iter().any(|&c| self.nodes[c as usize].frac < 1.0) {
+        if self.nodes[t as usize].children.is_empty() {
             return;
         }
-        let pi = self.pi_prime(t);
+        if self.nodes[t as usize].cache.is_none() {
+            if !self.nodes[t as usize]
+                .children
+                .iter()
+                .any(|&c| self.nodes[c as usize].frac < 1.0)
+            {
+                return;
+            }
+            self.ensure_cache(t);
+        }
+        if self.nodes[t as usize]
+            .cache
+            .as_ref()
+            .is_some_and(|c| c.frac_open.is_empty() && c.lazy_count == 0)
+        {
+            return;
+        }
+        let mut use_en = false;
+        let mut use_uniform = false;
+        let mut e_miss = 0.0;
+        let mut has_miss = false;
+        let total_sum: f64;
+        if self.params.frac_visits == 2 {
+            self.ensure_en_cache(t);
+            let cache = self.nodes[t as usize].cache.as_ref().expect("cache");
+            if cache.en_known_cnt > 0 {
+                use_en = true;
+                if cache.en_miss_cnt > 0 {
+                    has_miss = true;
+                    let m = cache.en_known_sum_f32 / cache.en_known_cnt as f32;
+                    e_miss = (f64::from(m / self.params.frac_temp) - cache.en_max).exp();
+                    total_sum = cache.en_known_sum_exp + f64::from(cache.en_miss_cnt) * e_miss;
+                } else {
+                    total_sum = cache.en_known_sum_exp;
+                }
+            } else {
+                self.ensure_pri_cache(t);
+                let nd = &self.nodes[t as usize];
+                let cache = nd.cache.as_ref().expect("cache");
+                if cache.pri_mode == PriMode::None || cache.pri_exp.len() != nd.children.len() {
+                    use_uniform = true;
+                    total_sum = nd.children.len().max(1) as f64;
+                } else if cache.pri_mode == PriMode::EnergyPrior && cache.pri_en_miss_cnt > 0 {
+                    has_miss = true;
+                    let m = cache.pri_en_known_sum / cache.pri_en_known_cnt as f32;
+                    e_miss = (f64::from(m / self.params.energy_temp) - cache.pri_max).exp();
+                    total_sum = cache.pri_sum + f64::from(cache.pri_en_miss_cnt) * e_miss;
+                } else {
+                    total_sum = cache.pri_sum;
+                }
+            }
+        } else {
+            self.ensure_pri_cache(t);
+            let nd = &self.nodes[t as usize];
+            let cache = nd.cache.as_ref().expect("cache");
+            if cache.pri_mode == PriMode::None || cache.pri_exp.len() != nd.children.len() {
+                use_uniform = true;
+                total_sum = nd.children.len().max(1) as f64;
+            } else if cache.pri_mode == PriMode::EnergyPrior && cache.pri_en_miss_cnt > 0 {
+                has_miss = true;
+                let m = cache.pri_en_known_sum / cache.pri_en_known_cnt as f32;
+                e_miss = (f64::from(m / self.params.energy_temp) - cache.pri_max).exp();
+                total_sum = cache.pri_sum + f64::from(cache.pri_en_miss_cnt) * e_miss;
+            } else {
+                total_sum = cache.pri_sum;
+            }
+        }
         let nt = f64::from(self.nodes[t as usize].n);
-        for (k, c) in self.nodes[t as usize].children.clone().into_iter().enumerate() {
+        let scale = nt / total_sum;
+        let (pm_p, refresh_p) = {
+            let cache = self.nodes[t as usize].cache.as_ref().expect("cache");
+            if !has_miss && !cache.frac_dirty && scale <= cache.frac_scale_done {
+                return;
+            }
+            (cache.pm_p, !cache.frac_p_valid || has_miss || use_uniform)
+        };
+        let ww = self.params.widen_weight != 1.0;
+        let can_lazy = !ww
+            && self.root_inflight > 0
+            && !use_uniform
+            && (pm_p > 0.0 || (self.params.backup_p <= 0.0 && self.params.backup_p_deep <= 0.0));
+        let mut total_d = 0.0;
+        let mut total_dv = 0.0;
+        let mut delta_pm_sw = 0.0;
+        let mut delta_pm_sx = 0.0;
+
+        // 1. O(1) amortized advance of the lazy linear-scale bucket (pops only children crossing 1.0).
+        let cur_lazy_scale = self.nodes[t as usize]
+            .cache
+            .as_ref()
+            .expect("cache")
+            .lazy_scale;
+        let cur_lazy_count = self.nodes[t as usize]
+            .cache
+            .as_ref()
+            .expect("cache")
+            .lazy_count;
+        if cur_lazy_count > 0 && scale > cur_lazy_scale {
+            loop {
+                let top = {
+                    let cache = self.nodes[t as usize].cache.as_ref().expect("cache");
+                    cache.lazy_heap.peek().copied()
+                };
+                let Some(item) = top else {
+                    break;
+                };
+                if item.p_exp * scale < 1.0 {
+                    break;
+                }
+                self.nodes[t as usize]
+                    .cache
+                    .as_mut()
+                    .expect("cache")
+                    .lazy_heap
+                    .pop();
+                let c = item.child;
+                let p_exp = self.nodes[c as usize].lazy_p;
+                if p_exp == 0.0 {
+                    continue;
+                }
+                let lazy_pow = self.nodes[c as usize].lazy_pow;
+                let v0 = f64::from(self.nodes[c as usize].log[0].1);
+                let f_old = p_exp * cur_lazy_scale;
+                let d_rem = (1.0 - f_old).max(0.0);
+                {
+                    let cache = self.nodes[t as usize].cache.as_mut().expect("cache");
+                    cache.lazy_count -= 1;
+                    cache.lazy_sum_p -= p_exp;
+                    cache.lazy_sum_pv -= p_exp * (1.0 - v0);
+                    cache.lazy_sum_px -= p_exp * lazy_pow;
+                    if cache.lazy_count == 0 {
+                        cache.lazy_sum_p = 0.0;
+                        cache.lazy_sum_pv = 0.0;
+                        cache.lazy_sum_px = 0.0;
+                    }
+                }
+                let cn = &mut self.nodes[c as usize];
+                cn.lazy_p = 0.0;
+                cn.lazy_pow = 0.0;
+                let d_stored = (1.0 - cn.frac).max(0.0);
+                cn.frac = 1.0;
+                cn.w += d_stored * v0;
+                cn.short -= d_stored;
+                if pm_p > 0.0 {
+                    cn.pm_contrib.0 += d_stored;
+                    cn.pm_contrib.1 += d_stored * lazy_pow;
+                }
+                total_d += d_rem;
+                total_dv += d_rem * (1.0 - v0);
+                if pm_p > 0.0 {
+                    delta_pm_sw += d_rem;
+                    delta_pm_sx += d_rem * lazy_pow;
+                }
+            }
+            let cache = self.nodes[t as usize].cache.as_mut().expect("cache");
+            if cache.lazy_count > 0 {
+                let ds = scale - cur_lazy_scale;
+                cache.lazy_scale = scale;
+                total_d += ds * cache.lazy_sum_p;
+                total_dv += ds * cache.lazy_sum_pv;
+                if pm_p > 0.0 {
+                    delta_pm_sw += ds * cache.lazy_sum_p;
+                    delta_pm_sx += ds * cache.lazy_sum_px;
+                }
+            } else {
+                cache.lazy_scale = scale;
+                cache.lazy_sum_p = 0.0;
+                cache.lazy_sum_pv = 0.0;
+                cache.lazy_sum_px = 0.0;
+            }
+        } else if cur_lazy_count == 0 {
+            self.nodes[t as usize]
+                .cache
+                .as_mut()
+                .expect("cache")
+                .lazy_scale = scale;
+        }
+        let target_lazy_scale = self.nodes[t as usize]
+            .cache
+            .as_ref()
+            .expect("cache")
+            .lazy_scale;
+
+        // 2. Process the small eager `frac_open` list and graduate eligible children into the lazy bucket.
+        let mut open = mem::take(
+            &mut self.nodes[t as usize]
+                .cache
+                .as_mut()
+                .expect("cache")
+                .frac_open,
+        );
+        if refresh_p && !open.is_empty() {
+            let cache = self.nodes[t as usize].cache.as_ref().expect("cache");
+            for entry in &mut open {
+                entry.p_exp = if use_uniform {
+                    1.0
+                } else {
+                    let raw = if use_en {
+                        cache.en_exp[entry.idx as usize]
+                    } else {
+                        cache.pri_exp[entry.idx as usize]
+                    };
+                    if raw < 0.0 {
+                        e_miss
+                    } else {
+                        raw
+                    }
+                };
+            }
+        }
+        let mut grad: Vec<(u32, f64, f64, f64)> = Vec::new();
+        let mut i = 0;
+        while i < open.len() {
+            let entry = &open[i];
+            let p_exp = entry.p_exp;
+            let f = (p_exp * scale).min(1.0);
+            if f <= entry.frac {
+                if entry.frac >= 1.0 {
+                    open.swap_remove(i);
+                    continue;
+                }
+                // Already synced with `target_lazy_scale`? Graduate immediately.
+                if can_lazy && p_exp > 0.0 && (entry.frac - p_exp * target_lazy_scale).abs() <= 1e-12
+                {
+                    let c = entry.child;
+                    let idx = entry.idx as usize;
+                    let is_known = {
+                        let cache = self.nodes[t as usize].cache.as_ref().expect("cache");
+                        let raw = if use_en {
+                            cache.en_exp[idx]
+                        } else {
+                            cache.pri_exp[idx]
+                        };
+                        raw > 0.0
+                    };
+                    if is_known {
+                        let cn = &self.nodes[c as usize];
+                        if cn.inflight == 0 && !cn.option && (cn.pm.is_some() || cn.n == 1) {
+                            let lazy_pow = if pm_p > 0.0 {
+                                if let Some(pm) = cn.pm {
+                                    powp((1.0 - pm).clamp(0.0, 1.0), pm_p)
+                                } else {
+                                    entry.pow_1mv0
+                                }
+                            } else {
+                                0.0
+                            };
+                            grad.push((c, p_exp, entry.v0, lazy_pow));
+                            open.swap_remove(i);
+                            continue;
+                        }
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            let c = entry.child;
+            let idx = entry.idx as usize;
+            let v0 = entry.v0;
+            let pow_1mv0 = entry.pow_1mv0;
+            let d = f - entry.frac;
+            open[i].frac = f;
             let cn = &mut self.nodes[c as usize];
-            if cn.frac >= 1.0 {
-                continue;
-            }
-            let f = (pi[k] * nt).min(1.0);
-            if f <= cn.frac {
-                continue;
-            }
-            let d = f - cn.frac;
             cn.frac = f;
-            // the discovery sample, for the child's mover
-            let mut v = f64::from(cn.log[0].1);
-            cn.w += d * v;
+            cn.w += d * v0;
             cn.short -= d;
+            total_d += d;
+            total_dv += d * (1.0 - v0);
+            let mut grad_pow = None;
+            if !ww && cn.inflight == 0 {
+                if let Some(pm) = cn.pm {
+                    let lp = if pm_p > 0.0 {
+                        let lp = powp((1.0 - pm).clamp(0.0, 1.0), pm_p);
+                        let dx = d * lp;
+                        cn.pm_contrib.0 += d;
+                        cn.pm_contrib.1 += dx;
+                        delta_pm_sw += d;
+                        delta_pm_sx += dx;
+                        lp
+                    } else {
+                        0.0
+                    };
+                    if !cn.option {
+                        grad_pow = Some(lp);
+                    }
+                } else if cn.n == 1 {
+                    if pm_p > 0.0 {
+                        let dx = d * pow_1mv0;
+                        cn.pm_contrib.0 += d;
+                        cn.pm_contrib.1 += dx;
+                        delta_pm_sw += d;
+                        delta_pm_sx += dx;
+                    }
+                    if !cn.option {
+                        grad_pow = Some(pow_1mv0);
+                    }
+                } else {
+                    self.sync_child(c);
+                }
+            } else {
+                self.sync_child(c);
+            }
+            if f >= 1.0 {
+                open.swap_remove(i);
+            } else if can_lazy
+                && p_exp > 0.0
+                && (f - p_exp * target_lazy_scale).abs() <= 1e-12
+                && grad_pow.is_some()
+            {
+                let is_known = {
+                    let cache = self.nodes[t as usize].cache.as_ref().expect("cache");
+                    let raw = if use_en {
+                        cache.en_exp[idx]
+                    } else {
+                        cache.pri_exp[idx]
+                    };
+                    raw > 0.0
+                };
+                if is_known {
+                    grad.push((c, p_exp, v0, grad_pow.unwrap()));
+                    open.swap_remove(i);
+                } else {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        let mut need_list = false;
+        {
+            for &(c, p_exp, _, lazy_pow) in &grad {
+                let cn = &mut self.nodes[c as usize];
+                cn.lazy_p = p_exp;
+                cn.lazy_pow = lazy_pow;
+            }
+            let cache = self.nodes[t as usize].cache.as_mut().expect("cache");
+            for (c, p_exp, v0, lazy_pow) in grad {
+                cache.lazy_count += 1;
+                cache.lazy_sum_p += p_exp;
+                cache.lazy_sum_pv += p_exp * (1.0 - v0);
+                cache.lazy_sum_px += p_exp * lazy_pow;
+                cache.lazy_heap.push(LazyFracItem { p_exp, child: c });
+            }
+            if cache.lazy_count > 0 && !cache.lazy_listed {
+                cache.lazy_listed = true;
+                need_list = true;
+            }
+            cache.frac_open = open;
+            if delta_pm_sw > 0.0 {
+                cache.pm_sw += delta_pm_sw;
+                cache.pm_sx += delta_pm_sx;
+                cache.pm_ops += 1;
+            }
+            if !has_miss && !use_uniform {
+                cache.frac_scale_done = scale;
+                cache.frac_dirty = false;
+                cache.frac_p_valid = true;
+            } else {
+                cache.frac_scale_done = 0.0;
+                cache.frac_dirty = true;
+                cache.frac_p_valid = false;
+            }
+        }
+        if need_list {
+            self.lazy_parents.push(t);
+        }
+        if total_d > 0.0 {
             let mut a = t;
+            let mut dv = total_dv;
             while a != NONE {
-                v = 1.0 - v;
                 let an = &mut self.nodes[a as usize];
-                an.w += d * v;
-                an.short -= d;
-                a = an.parent;
+                an.w += dv;
+                an.short -= total_d;
+                let next = an.parent;
+                self.sync_child(a);
+                dv = total_d - dv;
+                a = next;
             }
         }
     }
@@ -1788,11 +3132,11 @@ impl Tier1 {
         if t == 0 && self.focus != NONE {
             let (kids, n) = self.focus_counts();
             let n = n + self.root_inflight.saturating_sub(1);
-            let k = (f64::from(p.pw_c) * f64::from(n.max(1)).powf(f64::from(p.pw_alpha))).ceil();
+            let k = pw_limit(p.pw_c, p.pw_alpha, n);
             return !self.focus_dead && ((kids + nd.widening) as f64) < k;
         }
         let (pc, pa) = self.pw_at(t);
-        let k = (f64::from(pc) * f64::from(self.pw_count(t).max(1)).powf(f64::from(pa))).ceil();
+        let k = pw_limit(pc, pa, self.pw_count(t));
         if t == 0 && p.early_widen_stop && self.budget_left != u32::MAX {
             let lead = nd.children.iter().map(|&c| self.nodes[c as usize].n).max().unwrap_or(0);
             if u64::from(self.budget_left) + 1 < u64::from(lead) {
@@ -1844,11 +3188,11 @@ impl Tier1 {
         if t == 0 && self.focus != NONE {
             let (kids, n) = self.focus_counts();
             let n = n + self.root_inflight.saturating_sub(1);
-            let k = (f64::from(p.pw_c) * f64::from(n.max(1)).powf(f64::from(p.pw_alpha))).ceil();
+            let k = pw_limit(p.pw_c, p.pw_alpha, n);
             return nd.widening > 0 && !self.focus_dead && (kids as f64) < k;
         }
         let (pc, pa) = self.pw_at(t);
-        let k = (f64::from(pc) * f64::from(self.pw_count(t).max(1)).powf(f64::from(pa))).ceil();
+        let k = pw_limit(pc, pa, self.pw_count(t));
         nd.widening > 0 && !nd.widen_done && (nd.children.len() as f64) < k
     }
 
@@ -1866,6 +3210,9 @@ impl Tier1 {
                 self.nodes[wt as usize].widening -= 1;
             }
             self.end_visit(&v);
+        }
+        if self.root_inflight == 0 {
+            self.flush_all_lazy();
         }
     }
 
@@ -1911,6 +3258,9 @@ impl Tier1 {
     /// counts a pending visit worth a win to its own mover (a loss to the
     /// parent choosing it).
     fn virtual_loss(&mut self, t: u32, sign: f64) {
+        if self.nodes[t as usize].lazy_p > 0.0 {
+            self.materialize_lazy_child(t);
+        }
         let nd = &mut self.nodes[t as usize];
         if sign > 0.0 {
             nd.n += 1;
@@ -1920,6 +3270,7 @@ impl Tier1 {
             nd.inflight -= 1;
         }
         nd.w += sign;
+        self.sync_child(t);
     }
 
     fn end_visit(&mut self, vis: &Visit) {
@@ -1959,6 +3310,16 @@ impl Tier1 {
     }
 
     fn add_child(&mut self, t: u32, sink: u32, value: f32) -> u32 {
+        self.add_child_with_pos(t, sink, value, None)
+    }
+
+    fn add_child_with_pos(
+        &mut self,
+        t: u32,
+        sink: u32,
+        value: f32,
+        pos_key: Option<(u128, bool)>,
+    ) -> u32 {
         // The visit finding it counted (in flight through `t`, as below the
         // root, where `n` holds it as a virtual loss).
         let found_visit = if t == 0 {
@@ -1969,8 +3330,13 @@ impl Tier1 {
         let pt = &mut self.nodes[t as usize];
         pt.turns_found += 1;
         let found = pt.turns_found;
+        let child_idx = pt.children.len() as u32;
         let l = self.lattice(t);
         let sn = &l.nodes[sink as usize];
+        let sn_val = sn.value;
+        let sn_energy = sn.energy;
+        let sn_logp = l.sink_logp(sink);
+        let lat_descents = l.stats.descents;
         let v = 1.0 - value;
         let id = self.nodes.len() as u32;
         let node = T1Node {
@@ -2003,9 +3369,164 @@ impl Tier1 {
             pm: None,
             cdf: None,
             bs: None,
+            child_idx,
+            pm_contrib: (0.0, 0.0),
+            lazy_p: 0.0,
+            lazy_pow: 0.0,
+            cache: None,
+        };
+        let (sel_q_p, mut_q_p, mut_sd, denom) = self.child_sel_vals(&node);
+        let need_pos = self.nodes[t as usize]
+            .cache
+            .as_ref()
+            .is_some_and(|c| c.dedup_ready);
+        let pk = if need_pos {
+            Some(pos_key.unwrap_or_else(|| (node.state.base.key(), node.state.flipped)))
+        } else {
+            None
         };
         self.nodes.push(node);
         self.nodes[t as usize].children.push(id);
+        let value_prior_tau = self.params.value_prior_tau;
+        let energy_prior = self.params.energy_prior;
+        let energy_temp = self.params.energy_temp;
+        let lp_temp = self.params.lp_temp;
+        let frac_temp = self.params.frac_temp;
+        let will_rescale = self.nodes[t as usize].cache.as_ref().is_some_and(|c| {
+            if c.lazy_count == 0 {
+                return false;
+            }
+            let pri_r = c.pri_valid
+                && match c.pri_mode {
+                    PriMode::ValuePrior => sn_val.is_none_or(|sv| {
+                        !c.pri_max.is_finite() || f64::from(sv / value_prior_tau) > c.pri_max
+                    }),
+                    PriMode::EnergyPrior => sn_energy.is_some_and(|en| {
+                        !c.pri_max.is_finite() || f64::from(en / energy_temp) > c.pri_max
+                    }),
+                    PriMode::SinkLogp => {
+                        (energy_prior && sn_energy.is_some())
+                            || !(c.pri_descents == lat_descents
+                                || c.pri_descents + 1 == lat_descents)
+                            || !c.pri_max.is_finite()
+                            || sn_logp / lp_temp > c.pri_max
+                    }
+                    PriMode::None => true,
+                };
+            let en_r = c.en_valid
+                && sn_energy.is_some_and(|en| {
+                    !c.en_max.is_finite() || f64::from(en / frac_temp) > c.en_max
+                });
+            pri_r || en_r
+        });
+        if will_rescale {
+            self.materialize_lazy_parent(t);
+        }
+        if let Some(cache) = self.nodes[t as usize].cache.as_mut() {
+            if let Some(pk) = pk {
+                cache.sinks.insert(sink);
+                cache.pos.insert(pk, id);
+            }
+            cache.sel_q_p.push(sel_q_p);
+            cache.mut_q_p.push(mut_q_p);
+            cache.mut_sd.push(mut_sd);
+            cache.sel_denom.push(denom);
+            if cache.pri_valid {
+                match cache.pri_mode {
+                    PriMode::ValuePrior => {
+                        if let Some(sv) = sn_val {
+                            let x = f64::from(sv / value_prior_tau);
+                            let rescaled = push_softmax_exp(
+                                &mut cache.pri_exp,
+                                Some((&mut cache.pri_over_denom, denom)),
+                                &mut cache.pri_max,
+                                &mut cache.pri_sum,
+                                x,
+                            );
+                            if rescaled {
+                                cache.frac_scale_done = 0.0;
+                                cache.frac_dirty = true;
+                                cache.frac_p_valid = false;
+                            }
+                        } else {
+                            cache.pri_valid = false;
+                        }
+                    }
+                    PriMode::EnergyPrior => {
+                        if let Some(en) = sn_energy {
+                            cache.pri_en_known_cnt += 1;
+                            cache.pri_en_known_sum += en;
+                            let x = f64::from(en / energy_temp);
+                            let rescaled = push_softmax_exp(
+                                &mut cache.pri_exp,
+                                Some((&mut cache.pri_over_denom, denom)),
+                                &mut cache.pri_max,
+                                &mut cache.pri_sum,
+                                x,
+                            );
+                            if rescaled {
+                                cache.frac_scale_done = 0.0;
+                                cache.frac_dirty = true;
+                                cache.frac_p_valid = false;
+                            }
+                        } else {
+                            cache.pri_en_miss_cnt += 1;
+                            cache.pri_exp.push(-1.0);
+                            cache.pri_over_denom.push(0.0);
+                        }
+                    }
+                    PriMode::SinkLogp => {
+                        if (energy_prior && sn_energy.is_some())
+                            || !(cache.pri_descents == lat_descents
+                                || cache.pri_descents + 1 == lat_descents)
+                        {
+                            cache.pri_valid = false;
+                        } else {
+                            let x = sn_logp / lp_temp;
+                            let rescaled = push_softmax_exp(
+                                &mut cache.pri_exp,
+                                Some((&mut cache.pri_over_denom, denom)),
+                                &mut cache.pri_max,
+                                &mut cache.pri_sum,
+                                x,
+                            );
+                            cache.pri_descents = lat_descents;
+                            if rescaled {
+                                cache.frac_scale_done = 0.0;
+                                cache.frac_dirty = true;
+                                cache.frac_p_valid = false;
+                            }
+                        }
+                    }
+                    PriMode::None => {
+                        cache.pri_valid = false;
+                    }
+                }
+            }
+            if cache.en_valid {
+                if let Some(en) = sn_energy {
+                    cache.en_known_cnt += 1;
+                    cache.en_known_sum_f32 += en;
+                    let x = f64::from(en / frac_temp);
+                    let rescaled = push_softmax_exp(
+                        &mut cache.en_exp,
+                        None,
+                        &mut cache.en_max,
+                        &mut cache.en_known_sum_exp,
+                        x,
+                    );
+                    if rescaled {
+                        cache.frac_scale_done = 0.0;
+                        cache.frac_dirty = true;
+                        cache.frac_p_valid = false;
+                    }
+                } else {
+                    cache.en_miss_cnt += 1;
+                    cache.en_exp.push(-1.0);
+                }
+            }
+        }
+        self.sync_child(id);
         id
     }
 
@@ -2178,7 +3699,7 @@ impl Tier1 {
                             l.abandon(&mut cur);
                             self.nodes[wt as usize].widening -= 1;
                             self.stats.widen_early_aborted += 1;
-                            if WIDEN_DUMP.lock().unwrap().is_some() {
+                            if widen_dump_on() {
                                 self.dump_widen(wt, &vis.trace, None);
                             }
                             vis.trace.clear();
@@ -2303,6 +3824,9 @@ impl Tier1 {
                         vis.widen = None;
                         self.nodes[0].widening -= 1;
                         self.end_visit(vis);
+                        if self.root_inflight == 0 {
+                            self.flush_all_lazy();
+                        }
                         return Ok(Need1::Done);
                     }
                     Need::Dead if wt == 0 && self.root_at != 0 => {
@@ -2312,6 +3836,9 @@ impl Tier1 {
                         vis.widen = None;
                         self.nodes[0].widening -= 1;
                         self.end_visit(vis);
+                        if self.root_inflight == 0 {
+                            self.flush_all_lazy();
+                        }
                         return Ok(Need1::Done);
                     }
                     Need::Dead if vis.wstart != NONE => {
@@ -2347,21 +3874,62 @@ impl Tier1 {
                         // never got a child). Nor a known position: turns that
                         // differ only in which of two identical units went
                         // where (a cyclic move of zombies, say) are one child.
-                        let to = &self.lattice(wt).nodes[sink as usize].state();
-                        let fresh = !self.nodes[wt as usize].children.iter().any(|&c| {
-                            let cn = &self.nodes[c as usize];
-                            cn.sink == sink
-                                || (cn.state.flipped == to.flipped && cn.state.base.state == to.base.state)
-                        });
-                        if WIDEN_DUMP.lock().unwrap().is_some() {
+                        let (fresh, pos_key) = if self.nodes[wt as usize].children.len() < 8 {
+                            let to = self.lattice(wt).nodes[sink as usize].state();
+                            let dup = self.nodes[wt as usize].children.iter().any(|&c| {
+                                let cn = &self.nodes[c as usize];
+                                cn.sink == sink
+                                    || (cn.state.flipped == to.flipped
+                                        && cn.state.base.state == to.base.state)
+                            });
+                            (!dup, None)
+                        } else {
+                            self.ensure_dedup_cache(wt);
+                            let sink_hit = self.nodes[wt as usize]
+                                .cache
+                                .as_ref()
+                                .expect("cache")
+                                .sinks
+                                .contains(&sink);
+                            if sink_hit {
+                                (false, None)
+                            } else {
+                                let to = self.lattice(wt).nodes[sink as usize].state();
+                                let pk = (to.base.key(), to.flipped);
+                                let pos_hit = self.nodes[wt as usize]
+                                    .cache
+                                    .as_ref()
+                                    .expect("cache")
+                                    .pos
+                                    .get(&pk)
+                                    .copied();
+                                let dup = match pos_hit {
+                                    None => false,
+                                    Some(c) => {
+                                        if self.nodes[c as usize].state.base.state == to.base.state
+                                        {
+                                            true
+                                        } else {
+                                            self.nodes[wt as usize].children.iter().any(|&x| {
+                                                let cn = &self.nodes[x as usize];
+                                                cn.state.flipped == to.flipped
+                                                    && cn.state.base.state == to.base.state
+                                            })
+                                        }
+                                    }
+                                };
+                                (!dup, Some(pk))
+                            }
+                        };
+                        if widen_dump_on() {
                             self.dump_widen(wt, &vis.trace, Some((value, fresh)));
                         }
-                        let trace = std::mem::take(&mut vis.trace);
+                        let trace = mem::take(&mut vis.trace);
                         if fresh {
                             let prefix = self.phase_prefix(wt, &cur.path, sink);
                             vis.widen = None;
                             self.nodes[wt as usize].widening -= 1;
-                            let c = self.add_child(wt, sink, value);
+                            let c = self.add_child_with_pos(wt, sink, value, pos_key);
                             vis.widened_root |= wt == 0;
                             self.nodes[c as usize].prefix = prefix;
                             if self.params.keep_trace {
@@ -2377,11 +3945,12 @@ impl Tier1 {
                                 }
                                 self.visits_done += 1;
                             } else {
-                                let p = vis.path.clone();
+                                let p = mem::take(&mut vis.path);
                                 let ww = if self.params.frac_visits > 0 {
-                                    let pi = self.pi_prime(wt);
-                                    let k = self.nodes[wt as usize].children.iter().position(|&x| x == c).unwrap();
-                                    (pi[k] * f64::from(self.nodes[wt as usize].n + 1)).clamp(1e-6, 1.0)
+                                    let k = self.nodes[wt as usize].children.len() - 1;
+                                    let pi_k = self.pi_prime_at(wt, k);
+                                    (pi_k * f64::from(self.nodes[wt as usize].n + 1))
+                                        .clamp(1e-6, 1.0)
                                 } else {
                                     self.params.widen_weight
                                 };
@@ -2390,6 +3959,54 @@ impl Tier1 {
                                     let cn = &mut self.nodes[c as usize];
                                     cn.w *= ww;
                                     cn.short = 1.0 - ww;
+                                    let v0 = f64::from(cn.log[0].1);
+                                    let c_idx = cn.child_idx;
+                                    if self.params.frac_visits > 0 {
+                                        let use_fv2 = self.params.frac_visits == 2;
+                                        if let Some(cache) = self.nodes[wt as usize].cache.as_mut()
+                                        {
+                                            let pow_1mv0 = if cache.pm_p > 0.0 {
+                                                powp((1.0 - v0).clamp(0.0, 1.0), cache.pm_p)
+                                            } else {
+                                                0.0
+                                            };
+                                            let p_exp = if use_fv2
+                                                && cache.en_valid
+                                                && cache.en_known_cnt > 0
+                                            {
+                                                let raw = cache.en_exp[c_idx as usize];
+                                                if raw < 0.0 {
+                                                    cache.frac_p_valid = false;
+                                                    0.0
+                                                } else {
+                                                    raw
+                                                }
+                                            } else if cache.pri_valid
+                                                && (c_idx as usize) < cache.pri_exp.len()
+                                            {
+                                                let raw = cache.pri_exp[c_idx as usize];
+                                                if raw < 0.0 {
+                                                    cache.frac_p_valid = false;
+                                                    0.0
+                                                } else {
+                                                    raw
+                                                }
+                                            } else {
+                                                cache.frac_p_valid = false;
+                                                0.0
+                                            };
+                                            cache.frac_open.push(FracOpen {
+                                                child: c,
+                                                idx: c_idx,
+                                                v0,
+                                                pow_1mv0,
+                                                p_exp,
+                                                frac: ww,
+                                            });
+                                            cache.frac_dirty = true;
+                                        }
+                                    }
+                                    self.sync_child(c);
                                 }
                                 self.backup_w(&p, f64::from(value), ww);
                             }
@@ -2397,8 +4014,12 @@ impl Tier1 {
                             if self.params.t2_take && self.lattice_mut(wt).take(sink)? {
                                 self.nodes[wt as usize].widen_done = true;
                             }
+                            if self.root_inflight == 0 {
+                                self.flush_all_lazy();
+                            }
                             return Ok(Need1::Done);
                         }
+                        self.invalidate_pri_cache(wt);
                         self.stats.t2_repeats += 1;
                         // A repeat adds nothing: take it too.
                         if self.params.t2_take && self.lattice_mut(wt).take(sink)? {
@@ -2447,14 +4068,20 @@ impl Tier1 {
                     return Ok(Need1::NodeValue { t });
                 }
                 self.choose_option(vis, t);
+                if self.root_inflight == 0 {
+                    self.flush_all_lazy();
+                }
                 return Ok(Need1::Done);
             }
             let nd = &self.nodes[t as usize];
             if let Some(v) = nd.terminal {
                 self.end_visit(vis);
-                let p = vis.path.clone();
+                let p = mem::take(&mut vis.path);
                 self.backup(&p, f64::from(v));
                 self.stats.visits += 1;
+                if self.root_inflight == 0 {
+                    self.flush_all_lazy();
+                }
                 return Ok(Need1::Done);
             }
             if nd.lattice.is_none() {
@@ -2618,9 +4245,12 @@ impl Tier1 {
                 None if self.nodes[t as usize].n > 0 => {
                     let v = self.nodes[t as usize].q();
                     self.end_visit(vis);
-                    let p = vis.path.clone();
+                    let p = mem::take(&mut vis.path);
                     self.backup(&p, v);
                     self.stats.visits += 1;
+                    if self.root_inflight == 0 {
+                        self.flush_all_lazy();
+                    }
                     return Ok(Need1::Done);
                 }
                 None => bail!("tier-1 node {t} has no children and stopped widening"),
@@ -3318,6 +4948,7 @@ impl Tier1 {
         let n_ex = outs.len() - decls.len();
         for ((t, n, _), o) in decls.iter().zip(&outs[n_ex..]) {
             self.lattice_mut(*t).feed_energy(*n, o.energy);
+            self.invalidate_en_if_child(*t, *n);
         }
         let tf = std::time::Instant::now();
         let (mut e, mut v) = (outs.iter(), vals.iter());
@@ -3608,25 +5239,63 @@ impl Tier1 {
         if check_p && self.rng.gen::<f32>() >= self.params.mutant_p {
             return Ok(None);
         }
-        let (a, b) = (f64::from(self.params.ts_a), f64::from(self.params.ts_b));
-        let mut best = (f64::NEG_INFINITY, NONE);
-        for &c in &self.nodes[t as usize].children {
-            let cn = &self.nodes[c as usize];
-            if cn.terminal.is_some() || cn.sink == NONE {
-                continue;
-            }
-            let sd = (a / f64::from(cn.n.max(1)) + b).sqrt();
-            let (u, v): (f64, f64) = (self.rng.gen::<f64>().max(1e-12), self.rng.gen());
-            let z = (-2.0 * u.ln()).sqrt() * (TAU * v).cos();
-            let draw = 1.0 - cn.q() + sd * z;
-            if draw > best.0 {
-                best = (draw, c);
-            }
-        }
-        if best.1 == NONE || self.nodes[t as usize].lattice.is_none() {
+        if self.nodes[t as usize].children.is_empty() || self.nodes[t as usize].lattice.is_none() {
             return Ok(None);
         }
-        let sink = self.nodes[best.1 as usize].sink;
+        self.ensure_cache(t);
+        let mut frng = FastRng(self.rng.gen());
+        let best_idx = {
+            let cache = self.nodes[t as usize].cache.as_ref().expect("cache");
+            let len = cache.mut_q_p.len();
+            let mut_q = &cache.mut_q_p[..len];
+            let mut_sd = &cache.mut_sd[..len];
+            let start = (cache.last_mut_idx as usize).min(len - 1);
+            let mut best = (f64::NEG_INFINITY, usize::MAX);
+            if mut_q[start].is_finite() {
+                let z: f64 = StandardNormal.sample(&mut frng);
+                best = (mut_q[start] + mut_sd[start] * z, start);
+            }
+            for (i, (&q, &sd)) in mut_q.iter().zip(mut_sd).enumerate() {
+                if i == start {
+                    continue;
+                }
+                // Exact 2-stage conditional tail rejection: P(Z > 7.5) < 3.2e-14
+                // (original Box-Muller clamped u >= 1e-12 -> |z| <= 7.434);
+                // for gap >= 3*sd or 2*sd, reject in 1 FastRng u64 (99.86% / 97.7% skip)
+                // and sample exact N(0, 1) | Z > r via Marsaglia tail on hit.
+                if q + 7.5 * sd <= best.0 {
+                    continue;
+                }
+                let z = if q + 3.0 * sd <= best.0 {
+                    if frng.next_u64() >= NORMAL_P_GT_3 {
+                        continue;
+                    }
+                    sample_normal_gt(&mut frng, 3.0)
+                } else if q + 2.0 * sd <= best.0 {
+                    if frng.next_u64() >= NORMAL_P_GT_2 {
+                        continue;
+                    }
+                    sample_normal_gt(&mut frng, 2.0)
+                } else {
+                    StandardNormal.sample(&mut frng)
+                };
+                let draw = q + sd * z;
+                if draw > best.0 {
+                    best = (draw, i);
+                }
+            }
+            best.1
+        };
+        if best_idx == usize::MAX {
+            return Ok(None);
+        }
+        self.nodes[t as usize]
+            .cache
+            .as_mut()
+            .expect("cache")
+            .last_mut_idx = best_idx as u32;
+        let best_c = self.nodes[t as usize].children[best_idx];
+        let sink = self.nodes[best_c as usize].sink;
         if self.params.mutant_fast {
             let l = self.nodes[t as usize].lattice.as_mut().expect("lattice");
             return Ok(l.fast_mutant_sink(sink, &mut self.rng));
@@ -3650,7 +5319,6 @@ impl Tier1 {
     }
 
     fn reuse_start(&mut self, t: u32) -> Option<u32> {
-        use rand::Rng;
         let p = &self.params;
         // With probability reuse_p1 from a child's level-1 prefix (its fates:
         // new moves), else with reuse_p from its reuse_level prefix.
@@ -3662,7 +5330,8 @@ impl Tier1 {
         } else {
             return None;
         };
-        let (a, b) = (f64::from(p.ts_a), f64::from(p.ts_b));
+        let reuse_static = p.reuse_static;
+        let mut frng = FastRng(self.rng.gen());
         let nd = &self.nodes[t as usize];
         let l = nd.lattice.as_ref()?;
         let mut best = (f64::NEG_INFINITY, None);
@@ -3672,16 +5341,31 @@ impl Tier1 {
             if x == NONE || cn.terminal.is_some() || l.nodes[x as usize].kind == Kind::Dead {
                 continue;
             }
-            let (n, q) = if p.reuse_static {
+            let (n, q) = if reuse_static {
                 let v0 = cn.log.first().map_or(cn.q(), |e| f64::from(e.1));
                 (1, v0)
             } else {
                 (cn.n.max(1), cn.q())
             };
-            let sd = (a / f64::from(n) + b).sqrt();
-            let (u, v): (f64, f64) = (self.rng.gen::<f64>().max(1e-12), self.rng.gen());
-            let z = (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos();
-            let draw = 1.0 - q + sd * z;
+            let sd = self.ts_sd(n);
+            let mean = 1.0 - q;
+            if mean + 7.5 * sd <= best.0 {
+                continue;
+            }
+            let z = if mean + 3.0 * sd <= best.0 {
+                if frng.next_u64() >= NORMAL_P_GT_3 {
+                    continue;
+                }
+                sample_normal_gt(&mut frng, 3.0)
+            } else if mean + 2.0 * sd <= best.0 {
+                if frng.next_u64() >= NORMAL_P_GT_2 {
+                    continue;
+                }
+                sample_normal_gt(&mut frng, 2.0)
+            } else {
+                StandardNormal.sample(&mut frng)
+            };
+            let draw = mean + sd * z;
             if draw > best.0 {
                 best = (draw, Some(x));
             }
@@ -3702,6 +5386,7 @@ impl Tier1 {
             }
         }
         let v = nd.q();
+        self.sync_child(t);
         self.end_visit(vis);
         let p = &vis.path[..vis.path.len() - 1];
         for &a in p {
@@ -4275,10 +5960,12 @@ impl Tier1 {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::time::Instant;
 
     use super::*;
     use crate::game::MinionsState;
     use crate::lattice::tests::HashLatticeEval;
+    use crate::lattice::ExpandOut;
     use crate::selfplay::random_opening;
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
@@ -5521,6 +7208,328 @@ mod tests {
             }
         }
         eprintln!("{rounds} rounds for {total} visits, {:?}", t.stats);
+    }
+
+    /// Verify that all incremental caches (priors, energy `pi_prime`,
+    /// `raise_fracs`, incremental finite-p `power_mean`, and dedup) match
+    /// uncached brute-force recomputation across `frac_visits=2`, `backup_p=16`,
+    /// `value_prior_tau=100`, `energy_prior`, and `SinkLogp` (with repeats).
+    #[test]
+    fn tier1_cache_invariants() {
+        struct SynthEnergyEval;
+        impl LatticeEval for SynthEnergyEval {
+            fn both(
+                &self,
+                reqs: &[ExpandReq],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                let mix = |mut x: u64| -> u64 {
+                    x ^= x >> 33;
+                    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+                    x ^= x >> 33;
+                    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+                    x ^ (x >> 33)
+                };
+                let e = reqs
+                    .iter()
+                    .map(|r| {
+                        let k = r.node.base.key();
+                        let mut h = mix((k as u64) ^ ((k >> 64) as u64));
+                        for chunk in r.node.spec.as_bytes().chunks(8) {
+                            let mut w = 0u64;
+                            for (j, &b) in chunk.iter().enumerate() {
+                                w |= u64::from(b) << (j * 8);
+                            }
+                            h = mix(h ^ w);
+                        }
+                        let unit = |z: u64| (z % 1_000_000) as f32 / 1e6;
+                        // Exercise both finite energies in [-6, 6] and occasional NaN (missing) energies.
+                        let energy = if h % 11 == 0 {
+                            f32::NAN
+                        } else {
+                            (unit(mix(h ^ 0x1234)) - 0.5) * 12.0
+                        };
+                        ExpandOut {
+                            logits: r
+                                .slots
+                                .iter()
+                                .map(|s| {
+                                    4.0 * unit(mix(h ^ ((u64::from(s.0) << 8) | u64::from(s.1))))
+                                })
+                                .collect(),
+                            values: r
+                                .slots
+                                .iter()
+                                .map(|s| {
+                                    unit(mix(h ^ 0x9e37 ^ ((u64::from(s.0) << 8) | u64::from(s.1))))
+                                })
+                                .collect(),
+                            value: unit(h),
+                            energy,
+                            trunk: None,
+                        }
+                    })
+                    .collect();
+                let v = states
+                    .iter()
+                    .map(|s| {
+                        let k = s.base.key();
+                        let h = mix((k as u64) ^ ((k >> 64) as u64));
+                        ValueOut {
+                            v: (h % 1_000_000) as f32 / 1e6,
+                            trunk: None,
+                        }
+                    })
+                    .collect();
+                Ok((e, v))
+            }
+        }
+
+        let mut rng = ChaCha8Rng::seed_from_u64(19);
+        let real = random_opening(16, 1.0884, &mut rng).0;
+        let configs = [
+            // Production fast-mutant config: fv=2, bp=16, vprior=100, mutant_fast+cap, inflight=32
+            T1Params {
+                pw_c: 16.0,
+                pw_alpha: 0.5,
+                backup_p: 16.0,
+                value_prior_tau: 100.0,
+                frac_visits: 2,
+                frac_temp: 1.0,
+                mutant_p: 0.8,
+                mutant_fast: true,
+                mutant_cap: 16,
+                t2_take: true,
+                quick: true,
+                quick_visited_plain: true,
+                reuse_p: 0.25,
+                reuse_level: 2,
+                ..T1Params::default()
+            },
+            // Energy prior + fv=2 + bp=4 + missing energies
+            T1Params {
+                pw_c: 8.0,
+                pw_alpha: 0.5,
+                backup_p: 4.0,
+                energy_prior: true,
+                energy_temp: 1.5,
+                frac_visits: 2,
+                frac_temp: 1.0,
+                mutant_p: 0.5,
+                mutant_fast: true,
+                t2_take: true,
+                ..T1Params::default()
+            },
+            // SinkLogp + fv=1 + t2_take=false (repeats update sink_logp!)
+            T1Params {
+                pw_c: 8.0,
+                pw_alpha: 0.5,
+                backup_p: 16.0,
+                frac_visits: 1,
+                t2_take: false,
+                ..T1Params::default()
+            },
+        ];
+        for (ci, params) in configs.into_iter().enumerate() {
+            let mut t = Tier1::new(StepState::begin(&real, 7), params);
+            t.run_inflight(&SynthEnergyEval, 600, 32).unwrap();
+            assert_eq!(t.stats.visits, 600, "cfg {ci}");
+            assert!(
+                t.nodes.iter().any(|nd| nd.frac < 1.0),
+                "cfg {ci}: expected some fractional children"
+            );
+            for i in 0..t.nodes.len() {
+                let nd = &t.nodes[i];
+                if nd.terminal.is_some() {
+                    continue;
+                }
+                let kids_ne: f64 = nd.children.iter().map(|&c| t.nodes[c as usize].ne()).sum();
+                let own = if i == 0 { 1.0 } else { nd.frac };
+                assert!(
+                    (nd.ne() - own - kids_ne).abs() < 1e-6,
+                    "cfg {ci} node {i}: ne {} vs {own} + {kids_ne}",
+                    nd.ne()
+                );
+                if nd.children.is_empty() {
+                    continue;
+                }
+                // Check distinct sinks and positions.
+                let sinks: HashSet<u32> =
+                    nd.children.iter().map(|&c| t.nodes[c as usize].sink).collect();
+                assert_eq!(sinks.len(), nd.children.len(), "cfg {ci} node {i} dup sinks");
+                let posts: HashSet<(u128, bool)> = nd
+                    .children
+                    .iter()
+                    .map(|&c| {
+                        let st = &t.nodes[c as usize].state;
+                        (st.base.key(), st.flipped)
+                    })
+                    .collect();
+                assert_eq!(posts.len(), nd.children.len(), "cfg {ci} node {i} dup posts");
+
+                // Check cached priors == uncached brute-force priors.
+                let cached_pri = t.priors(i as u32);
+                let cached_pm = t.nodes[i].pm;
+                let saved_cache = t.nodes[i].cache.take();
+                let brute_pri = t.priors(i as u32);
+                assert_eq!(cached_pri.len(), brute_pri.len(), "cfg {ci} node {i} pri len");
+                for (k, (a, b)) in cached_pri.iter().zip(&brute_pri).enumerate() {
+                    assert!(
+                        (a - b).abs() < 1e-11,
+                        "cfg {ci} node {i} pri[{k}]: cached {a} vs brute {b}"
+                    );
+                }
+
+                // Check incremental power_mean == brute-force power_mean from scratch.
+                t.power_mean(i as u32);
+                let brute_pm = t.nodes[i].pm;
+                assert!(
+                    (cached_pm.unwrap() - brute_pm.unwrap()).abs() < 1e-9,
+                    "cfg {ci} node {i} pm: cached {:?} vs brute {:?}",
+                    cached_pm,
+                    brute_pm
+                );
+
+                // Check raise_fracs invariant: every child has frac >= min(1, pi'(c) * n_parent).
+                let nt = f64::from(t.nodes[i].n);
+                for (k, &c) in t.nodes[i].children.clone().iter().enumerate() {
+                    let pi_k = t.pi_prime_at(i as u32, k);
+                    let want = (pi_k * nt).min(1.0);
+                    assert!(
+                        t.nodes[c as usize].frac + 1e-9 >= want,
+                        "cfg {ci} node {i} child {k}: frac {} < want {want}",
+                        t.nodes[c as usize].frac
+                    );
+                }
+                t.nodes[i].cache = saved_cache;
+            }
+        }
+    }
+
+    /// CPU-only release benchmark for fast-mutant deep searches (both synthetic
+    /// fast eval with finite energies for `frac_visits=2` and `HashLatticeEval`).
+    #[test]
+    #[ignore]
+    fn tier1_fast_mutants_cpu_bench() {
+        struct FastEnergyEval;
+        impl LatticeEval for FastEnergyEval {
+            fn both(
+                &self,
+                reqs: &[ExpandReq],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                let mix = |mut x: u64| -> u64 {
+                    x ^= x >> 33;
+                    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+                    x ^= x >> 33;
+                    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+                    x ^ (x >> 33)
+                };
+                let e = reqs
+                    .iter()
+                    .map(|r| {
+                        let k = r.node.base.key();
+                        let mut h = mix((k as u64) ^ ((k >> 64) as u64) ^ (r.slots.len() as u64));
+                        for chunk in r.node.spec.as_bytes().chunks(8) {
+                            let mut w = 0u64;
+                            for (j, &b) in chunk.iter().enumerate() {
+                                w |= u64::from(b) << (j * 8);
+                            }
+                            h = mix(h ^ w);
+                        }
+                        let unit = |z: u64| (z % 1_000_000) as f32 / 1e6;
+                        let energy = (unit(mix(h ^ 0x1234)) - 0.5) * 12.0;
+                        ExpandOut {
+                            logits: r
+                                .slots
+                                .iter()
+                                .map(|s| {
+                                    4.0 * unit(mix(h ^ ((u64::from(s.0) << 8) | u64::from(s.1))))
+                                })
+                                .collect(),
+                            values: r
+                                .slots
+                                .iter()
+                                .map(|s| {
+                                    unit(mix(h ^ 0x9e37 ^ ((u64::from(s.0) << 8) | u64::from(s.1))))
+                                })
+                                .collect(),
+                            value: unit(h),
+                            energy,
+                            trunk: None,
+                        }
+                    })
+                    .collect();
+                let v = states
+                    .iter()
+                    .map(|s| {
+                        let k = s.base.key();
+                        let h = mix((k as u64) ^ ((k >> 64) as u64));
+                        ValueOut {
+                            v: (h % 1_000_000) as f32 / 1e6,
+                            trunk: None,
+                        }
+                    })
+                    .collect();
+                Ok((e, v))
+            }
+        }
+
+        let mut rng = ChaCha8Rng::seed_from_u64(19);
+        let pos0 = random_opening(16, 1.0884, &mut rng).0;
+        let pos1 = random_opening(12, 1.0884, &mut rng).0;
+        let prod_p = T1Params {
+            pw_c: 16.0,
+            pw_alpha: 0.5,
+            backup_p: 16.0,
+            value_prior_tau: 100.0,
+            frac_visits: 2,
+            frac_temp: 1.0,
+            mutant_p: 0.8,
+            mutant_fast: true,
+            mutant_cap: 32,
+            t2_take: true,
+            quick: true,
+            quick_visited_plain: true,
+            reuse_p: 0.25,
+            reuse_level: 2,
+            ..T1Params::default()
+        };
+
+        let only = env::var("T1_BENCH_ONLY").ok();
+        for (label, pos, visits, use_hash) in [
+            ("fast_eval_16k_pos0", &pos0, 16_000u32, false),
+            ("fast_eval_16k_pos1", &pos1, 16_000u32, false),
+            ("hash_eval_4k_pos0", &pos0, 4_000u32, true),
+        ] {
+            if let Some(ref f) = only {
+                if !label.contains(f.as_str()) {
+                    continue;
+                }
+            }
+            let mut t = Tier1::new(StepState::begin(pos, 7), prod_p.clone());
+            let t0 = Instant::now();
+            if use_hash {
+                t.run_inflight(&HashLatticeEval, visits, 64).unwrap();
+            } else {
+                t.run_inflight(&FastEnergyEval, visits, 64).unwrap();
+            }
+            let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let adv_ms = t.stats.advance_ns as f64 / 1e6;
+            let lat_ms = t.stats.lat_ns as f64 / 1e6;
+            let t1_ms = adv_ms - lat_ms;
+            let prep_ms = t.stats.prep_ns as f64 / 1e6;
+            let feed_ms = t.stats.feed_ns as f64 / 1e6;
+            let eval_ms = t.stats.eval_ns as f64 / 1e6;
+            let cpu_ms = wall_ms - eval_ms;
+            eprintln!(
+                "{label}: wall={wall_ms:.1}ms cpu={cpu_ms:.1}ms adv={adv_ms:.1}ms (t1_only={t1_ms:.1}ms lat={lat_ms:.1}ms) prep={prep_ms:.1}ms feed={feed_ms:.1}ms eval={eval_ms:.1}ms | root_kids={} nodes={} mut={} wid={}",
+                t.nodes[0].children.len(),
+                t.nodes.len(),
+                t.stats.widen_mutant,
+                t.stats.widenings,
+            );
+        }
     }
 }
 
