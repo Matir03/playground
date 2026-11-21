@@ -114,11 +114,46 @@ def energy_losses(e, c, r, tgt, ctgt, rtgt, grp, n):
     return ce, hf, lc, lr
 
 
+def t2_prior_and_r(trunk, t2, xh, ds, rshare, idx, t2_base=None, kl_w=0.0, need_r=True):
+    """Prior cross-entropy (and target entropy), optional KL anchor to frozen t2_base, and optional R regression."""
+    with torch.no_grad():
+        rx = L.dense(ds.ract[idx], ds.rn[idx], ds.rscal[idx])
+        h, _ = trunk(rx)
+    nx = L.dense(ds.nact[idx], ds.nn[idx], ds.nscal[idx])
+    logit, _, _, _ = t2(h, nx)
+    rec_of, kid = ds.batch(idx)
+    flat = ds.kflat[kid].long()
+    lg = logit[rec_of, flat]
+    group = rec_of * L.CELLS + ds.kcell[kid].long()
+    ng = len(idx) * L.CELLS
+    lp = L.group_log_softmax(lg, group, ng)
+    kn = ds.kn[kid]
+    tot = torch.zeros(ng, device=lg.device).index_add_(0, group, kn)
+    supp = torch.zeros(ng, device=lg.device).index_add_(0, group, (kn > 0).float())
+    cell_ok = (tot > 0) & (supp >= getattr(ds, "min_support", 1))
+    tgt = (kn / tot[group].clamp(min=1e-9)) * cell_ok[group]
+    n_cells = cell_ok.sum().clamp(min=1)
+    l_prior = -(tgt * lp).sum() / n_cells
+    h_tgt = -(tgt * torch.log(tgt.clamp(min=1e-9))).sum() / n_cells
+    l_kl = l_prior.new_tensor(0.0)
+    if t2_base is not None and kl_w > 0.0:
+        with torch.no_grad():
+            lg_b, _, _, _ = t2_base(h, nx)
+            lp_b = L.group_log_softmax(lg_b[rec_of, flat], group, ng)
+            p_b = torch.exp(lp_b) * cell_ok[group]
+        l_kl = (p_b * (lp_b - lp)).sum() / n_cells
+    if need_r and rshare is not None:
+        r = xh(t2.last_y)[:, 1]
+        lr = ((r - torch.log(rshare[idx].clamp(min=1e-6))) ** 2).mean()
+    else:
+        r = l_prior.new_zeros(len(idx))
+        lr = l_prior.new_tensor(0.0)
+    return l_prior, h_tgt, lr, r, l_kl
+
+
 def t2_losses(trunk, t2, xh, ds, rshare, idx):
     """Prior cross-entropy (and its targets' entropy) and R's regression to log(root share) on t2b records."""
-    lp, _, _, ht = L.losses(trunk, t2, ds, idx)
-    r = xh(t2.last_y)[:, 1]
-    lr = ((r - torch.log(rshare[idx].clamp(min=1e-6))) ** 2).mean()
+    lp, ht, lr, r, _ = t2_prior_and_r(trunk, t2, xh, ds, rshare, idx, need_r=True)
     return lp, ht, lr, r
 
 
@@ -142,7 +177,50 @@ def sharp(logit, visits, grp, n):
 
 
 @torch.no_grad()
-def evaluate(trunk, t2, xh, es, ds, rshare, hold_g, hold_r, chunk_kids):
+def eval_t2_stages(trunk, t2, ds, idx_all, prefix):
+    """Per-stage (Fates/Moves/Spawns) excess CE and top-1 over cells with >= 2 offered kids."""
+    out = {}
+    st_names = ((0, "fate"), (1, "move"), (2, "spawn"))
+    acc = {s: [0.0, 0.0, 0.0] for s, _ in st_names}  # [exc_sum, top1_sum, count]
+    for i in range(0, len(idx_all), 2048):
+        idx = idx_all[i : i + 2048]
+        h, _ = trunk(L.dense(ds.ract[idx], ds.rn[idx], ds.rscal[idx]))
+        logit, _, _, _ = t2(h, L.dense(ds.nact[idx], ds.nn[idx], ds.nscal[idx]))
+        rec_of, kid = ds.batch(idx)
+        lg = logit[rec_of, ds.kflat[kid].long()]
+        kn = ds.kn[kid]
+        cell = rec_of * L.CELLS + ds.kcell[kid].long()
+        ng = len(idx) * L.CELLS
+        lp = L.group_log_softmax(lg, cell, ng)
+        tsum = torch.zeros(ng, device=lg.device).index_add_(0, cell, kn)
+        cnt = torch.zeros(ng, device=lg.device).index_add_(0, cell, torch.ones_like(kn))
+        valid = (cnt >= 2) & (tsum > 0)
+        if not valid.any():
+            continue
+        tp = kn / tsum[cell].clamp(min=1e-9)
+        ce = torch.zeros(ng, device=lg.device).index_add_(0, cell, -tp * lp)
+        ent = torch.zeros(ng, device=lg.device).index_add_(0, cell, -tp * tp.clamp(min=1e-9).log())
+        max_t = gmax(tp, cell, ng)
+        max_m = gmax(lp, cell, ng)
+        hit = ((tp >= max_t[cell] - 1e-7) & (lp >= max_m[cell] - 1e-7)).float()
+        hit_g = (torch.zeros(ng, device=lg.device).index_add_(0, cell, hit) > 0).float()
+        g_rec = (torch.arange(ng, device=lg.device) // L.CELLS).cpu().numpy()
+        g_st = torch.from_numpy(ds.stage[idx.cpu().numpy()][g_rec]).to(lg.device)
+        for s, _ in st_names:
+            m = valid & (g_st == s)
+            if m.any():
+                acc[s][0] += float((ce[m] - ent[m]).sum())
+                acc[s][1] += float(hit_g[m].sum())
+                acc[s][2] += float(m.sum())
+    for s, sn in st_names:
+        if acc[s][2] > 0:
+            out[f"{prefix}_{sn}_exc"] = acc[s][0] / acc[s][2]
+            out[f"{prefix}_{sn}_top1"] = acc[s][1] / acc[s][2]
+    return out
+
+
+@torch.no_grad()
+def evaluate(trunk, t2, xh, es, ds, rshare, hold_g, hold_r, chunk_kids, nds=None, n_hold_r=None):
     t2.eval()
     xh.eval()
     acc = {}
@@ -207,9 +285,14 @@ def evaluate(trunk, t2, xh, es, ds, rshare, hold_g, hold_r, chunk_kids):
                 add("t2_visited_kids_per_cell", nv[cell[keep]].float().mean(), len(u))
         r, t = torch.cat(rs), torch.cat(ts)
         add("t2_r_corr", torch.corrcoef(torch.stack([r, t]))[0, 1], 1)
+    res = {k: v[0] / max(v[1], 1e-9) for k, v in acc.items()}
+    if ds is not None and len(hold_r):
+        res.update(eval_t2_stages(trunk, t2, ds, hold_r, "t2b"))
+    if nds is not None and n_hold_r is not None and len(n_hold_r):
+        res.update(eval_t2_stages(trunk, t2, nds, n_hold_r, "nt2"))
     t2.train()
     xh.train()
-    return {k: v[0] / max(v[1], 1e-9) for k, v in acc.items()}
+    return res
 
 
 def freeze_bn(*mods):
@@ -241,6 +324,14 @@ def main():
     ap.add_argument("--w-rnode", type=float, default=0.1)
     ap.add_argument("--no-t2", action="store_true", help="tier-1 targets only (no t2b records)")
     ap.add_argument("--no-t1", action="store_true", help="tier-2 targets only (no energy groups)")
+    ap.add_argument("--min-cell-support", type=int, default=1, help="t2b/t2 prior loss only on cells with >= this many visited kids")
+    ap.add_argument("--stage-balance", action="store_true", help="sample t2b training records uniformly across stages 0/1/2 (Fates/Moves/Spawns)")
+    ap.add_argument("--normal-t2", nargs="+", default=None, help="optional normal self-play data dirs (sub='t2') mixed into prior training")
+    ap.add_argument("--normal-t2-hold", nargs="+", default=None, help="optional normal self-play data dirs (sub='t2') for held-out per-stage eval")
+    ap.add_argument("--normal-t2-frac", type=float, default=0.5, help="weight of normal t2 prior loss relative to deep t2b when --normal-t2 is set")
+    ap.add_argument("--kl-base", type=float, default=0.0, help="KL(p_base || p_model) anchor weight on t2 prior cells")
+    ap.add_argument("--blocks-lr-scale", type=float, default=1.0, help="LR multiplier for t2 inp+blocks (0 freezes them, <1 slows drift)")
+    ap.add_argument("--steps", type=int, default=0, help="override total optimizer steps (0 = compute from --epochs)")
     ap.add_argument("--evals", type=int, default=12, help="held-out read-outs over the run (and one before)")
     ap.add_argument("--seed", type=int, default=1117)
     ap.add_argument("--init", help="start from a distill run's t2.pt + xhead.pt (e.g. to read it out on other held-out data)")
@@ -254,6 +345,16 @@ def main():
     for p in trunk.parameters():
         p.requires_grad_(False)
     trunk.eval()
+    # Freeze t2 BatchNorm stats BEFORE any forward pass (including bias init below!),
+    # otherwise complete-turn energy chunks corrupt t2's running_mean/running_var.
+    t2.eval()
+    freeze_bn(t2)
+    t2_base = None
+    if args.kl_base > 0.0:
+        _, t2_base, _, _ = load_nets(args.base, dev)
+        for p in t2_base.parameters():
+            p.requires_grad_(False)
+        t2_base.eval()
     L.ENERGY_TARGET.update(kind=args.target)
     t0 = time.time()
 
@@ -272,6 +373,7 @@ def main():
         tr_g = ho_g = torch.zeros(0, dtype=torch.long, device=dev)
     ds = None
     tr_r = ho_r = torch.zeros(0, dtype=torch.long, device=dev)
+    tr_by_stage = None
     rshare = None
     if not args.no_t2:
         rt, kt = L.load_t2(args.train, sub="t2b")
@@ -279,11 +381,29 @@ def main():
         if len(rt) == 0:
             sys.exit("no t2b records in --train (lattice-gen --deep-t2-backfill)")
         ds = L.T2Set(np.concatenate([rt, rh]), np.concatenate([kt, kh]), dev, False, t2.slots)
+        ds.min_support = args.min_cell_support
         rshare = torch.from_numpy(np.concatenate([rt["n"], rh["n"]]).astype(np.float32)).to(dev)
         assert float(rshare.max()) <= 1.0 + 1e-4, "t2b record n is not a root share (not a --deep-t2-backfill run?)"
         tr_r = torch.arange(len(rt), device=dev)
         ho_r = torch.arange(len(rt), len(rt) + len(rh), device=dev)
-        print(f"t2b: {len(rt)} train records ({len(kt)} kids), {len(rh)} held-out; root share median {float(np.median(rt['n'])):.4f}", flush=True)
+        if args.stage_balance:
+            st_tr = rt["stage"]
+            tr_by_stage = [torch.from_numpy(np.where(st_tr == s)[0]).to(dev) for s in (0, 1, 2)]
+            tr_by_stage = [x for x in tr_by_stage if len(x) > 0]
+        print(f"t2b: {len(rt)} train records ({len(kt)} kids), {len(rh)} held-out; root share median {float(np.median(rt['n'])):.4f}; min_support={args.min_cell_support} stage_bal={args.stage_balance}", flush=True)
+    nds_tr = nds_ho = None
+    ntr_r = nho_r = torch.zeros(0, dtype=torch.long, device=dev)
+    if args.normal_t2:
+        nrt, nkt = L.load_t2(args.normal_t2, sub="t2")
+        nds_tr = L.T2Set(nrt, nkt, dev, False, t2.slots)
+        nds_tr.min_support = max(args.min_cell_support, 2)
+        ntr_r = torch.arange(len(nrt), device=dev)
+        print(f"normal_t2 train: {len(nrt)} records ({len(nkt)} kids), min_support={nds_tr.min_support}", flush=True)
+    if args.normal_t2_hold:
+        nrh, nkh = L.load_t2(args.normal_t2_hold, sub="t2")
+        nds_ho = L.T2Set(nrh, nkh, dev, False, t2.slots)
+        nho_r = torch.arange(len(nrh), device=dev)
+        print(f"normal_t2 hold: {len(nrh)} records ({len(nkh)} kids)", flush=True)
     # R starts at the mean log share, C at the mean log ratio to the top (a fresh head's first steps otherwise only
     # chase the offset)
     with torch.no_grad():
@@ -300,22 +420,47 @@ def main():
         t2.load_state_dict(torch.load(os.path.join(args.init, "t2.pt"), map_location=dev))
         xh.load_state_dict(torch.load(os.path.join(args.init, "xhead.pt"), map_location=dev))
     print(f"load {time.time() - t0:.0f}s", flush=True)
-    params_t2 = [p for p in t2.parameters()]
-    opt = torch.optim.AdamW([{"params": params_t2, "lr": args.lr}, {"params": list(xh.parameters()), "lr": args.xh_lr}], weight_decay=args.wd)
-    n_steps = max(int(args.epochs * max(len(tr_g), 1) / args.groups), 1) if es is not None else max(int(args.epochs * len(tr_r) / args.t2_batch), 1)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=[args.lr, args.xh_lr], total_steps=n_steps, pct_start=0.05)
+    head_params, body_params = [], []
+    for name, p in t2.named_parameters():
+        if name.startswith("kid.") or name.startswith("ehead."):
+            head_params.append(p)
+        else:
+            if args.blocks_lr_scale <= 0.0:
+                p.requires_grad_(False)
+            else:
+                body_params.append(p)
+    param_groups = [{"params": head_params, "lr": args.lr}]
+    max_lrs = [args.lr]
+    if body_params:
+        param_groups.append({"params": body_params, "lr": args.lr * args.blocks_lr_scale})
+        max_lrs.append(args.lr * args.blocks_lr_scale)
+    if args.w_c > 0.0 or args.w_r > 0.0 or args.w_rnode > 0.0:
+        param_groups.append({"params": list(xh.parameters()), "lr": args.xh_lr})
+        max_lrs.append(args.xh_lr)
+    opt = torch.optim.AdamW(param_groups, weight_decay=args.wd)
+    if args.steps > 0:
+        n_steps = args.steps
+    else:
+        n_steps = max(int(args.epochs * max(len(tr_g), 1) / args.groups), 1) if es is not None else max(int(args.epochs * len(tr_r) / args.t2_batch), 1)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=max_lrs, total_steps=n_steps, pct_start=0.05)
     t2.train()
     xh.train()
     freeze_bn(t2)
     curve = open(os.path.join(args.out, "curve.jsonl"), "a")
     def log_eval(step):
-        r = evaluate(trunk, t2, xh, es, ds, rshare, ho_g, ho_r, args.chunk_kids)
+        r = evaluate(trunk, t2, xh, es, ds, rshare, ho_g, ho_r, args.chunk_kids, nds=nds_ho, n_hold_r=nho_r)
         freeze_bn(t2)
         r |= {"step": step, "epoch": step * args.groups / max(len(tr_g), 1) if es is not None else step * args.t2_batch / max(len(tr_r), 1),
               "secs": round(time.time() - t0)}
         curve.write(json.dumps(r) + "\n")
         curve.flush()
-        keys = ("epoch", "e_excess", "e_p_top", "e_top1", "e_entropy", "t1_target_entropy", "c_mse", "r_mse", "r_lse", "t2_prior_excess", "t2p_p_top", "t2p_top1", "t2p_entropy", "t2_target_entropy_cells", "t2_r_mse", "t2_r_corr")
+        keys = (
+            "epoch", "e_excess", "e_p_top", "e_top1", "e_entropy", "t1_target_entropy",
+            "c_mse", "r_mse", "r_lse", "t2_prior_excess", "t2p_p_top", "t2p_top1", "t2p_entropy",
+            "t2b_fate_exc", "t2b_fate_top1", "t2b_move_exc", "t2b_move_top1", "t2b_spawn_exc", "t2b_spawn_top1",
+            "nt2_fate_exc", "nt2_fate_top1", "nt2_move_exc", "nt2_move_top1", "nt2_spawn_exc", "nt2_spawn_top1",
+            "t2_r_mse", "t2_r_corr",
+        )
         print("eval " + " ".join(f"{k} {r[k]:.4f}" for k in keys if k in r), flush=True)
     log_eval(0)
     if args.eval_only:
@@ -336,10 +481,27 @@ def main():
                 for k, v in (("e", ce - hf), ("c", lc), ("r", lr)):
                     msg[k] = msg.get(k, 0.0) + w * v.item()
         if ds is not None:
-            idx = tr_r[torch.randint(len(tr_r), (args.t2_batch,), device=dev)]
-            lp, ht, lr, _ = t2_losses(trunk, t2, xh, ds, rshare, idx)
-            (args.w_prior * lp + args.w_rnode * lr).backward()
-            msg["prior"], msg["rnode"] = (lp - ht).item(), lr.item()
+            if tr_by_stage is not None:
+                per = max(args.t2_batch // len(tr_by_stage), 1)
+                idx = torch.cat([s[torch.randint(len(s), (per,), device=dev)] for s in tr_by_stage])
+            else:
+                idx = tr_r[torch.randint(len(tr_r), (args.t2_batch,), device=dev)]
+            need_r = args.w_rnode > 0.0
+            lp, ht, lr, _, lkl = t2_prior_and_r(trunk, t2, xh, ds, rshare, idx, t2_base=t2_base, kl_w=args.kl_base, need_r=need_r)
+            w_deep = (1.0 - args.normal_t2_frac) if nds_tr is not None else 1.0
+            loss_d = args.w_prior * w_deep * lp + (args.w_rnode * lr if need_r else 0.0) + args.kl_base * w_deep * lkl
+            loss_d.backward()
+            msg["prior"] = (lp - ht).item()
+            if need_r:
+                msg["rnode"] = lr.item()
+            if args.kl_base > 0.0:
+                msg["kl"] = lkl.item()
+        if nds_tr is not None:
+            nidx = ntr_r[torch.randint(len(ntr_r), (args.t2_batch,), device=dev)]
+            nlp, nht, _, _, nlkl = t2_prior_and_r(trunk, t2, xh, nds_tr, None, nidx, t2_base=t2_base, kl_w=args.kl_base, need_r=False)
+            w_norm = args.normal_t2_frac
+            (args.w_prior * w_norm * nlp + args.kl_base * w_norm * nlkl).backward()
+            msg["nprior"] = (nlp - nht).item()
         opt.step()
         sched.step()
         if step % max(n_steps // 50, 1) == 0:
