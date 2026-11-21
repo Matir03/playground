@@ -60,19 +60,17 @@ $PY python/export_hybrid_t2.py --base $D/nets/gen1356 --distill $P/pdistill/t2cl
 $PY python/export_hybrid_t2.py --base $D/nets/gen1356 --distill $P/pdistill/t2clean_head/t2.pt --out $P/nets/gen1356_t2clean_head --swap-logit --logit-temp 1.0 --logit-alpha 1.0
 
 echo "=== Part 3: 128-game 800v matches vs gen1356 ($(date +%T))"
-source <(grep '^export' scripts/minions/lattice537/start_cycle.sh)
-export LATTICE_CUDA_GRAPH=1
-BIN=$D/bin/minions-engine.cycle
-BASE="pw=16/0.5:quickp:t1x=bp=inf+rp=0.25+rl=2+take=1:vprior=100:$D/nets/gen1356"
+export PW_C=16 PW_ALPHA=0.5; source <(grep '^export' scripts/minions/lattice537/start_cycle.sh); export LATTICE_CUDA_GRAPH=1
+BIN=$P/minions-engine.fmut2; S=scripts/minions/lattice537; BASE=$D/nets/gen1356
+SPEC="pw=16/0.5:quickp:t1x=bp=inf+rp=0.25+rl=2+take=1:vprior=100:"
 M=$P/t2pol_match; mkdir -p $M
 
 for tag in t2clean_mix t2clean_mix_a05 t2clean_deep t2clean_head; do
   [ -f $M/$tag.done ] && continue
   echo "--- match $tag vs gen1356 ($(date +%T))"
-  CAND="pw=16/0.5:quickp:t1x=bp=inf+rp=0.25+rl=2+take=1:vprior=100:$P/nets/gen1356_$tag"
-  $BIN match "$CAND" "$BASE" --games 128 --visits 800 --inflight 16 --openings 8 --open-workers 8 --seed 1122 \
-    --out $M/$tag.jsonl > $M/$tag.log 2>&1 && touch $M/$tag.done
-  grep -E "A score|wins|draws|final" $M/$tag.log | tail -n 5
+  timeout 7200 python3 $S/chunked_match.py $BIN steps-match --a "${SPEC}$P/nets/gen1356_$tag" --b "${SPEC}$BASE" \
+    --n1 800 --pairs 64 --threads 24 --seed 20261121 --opening-turns 2 --even-bid \
+    --game-log $M/$tag.jsonl 2>&1 | tee $M/$tag.log | grep -E '^A score|rror' | sed "s/^/  $tag: /" && touch $M/$tag.done
 done
 
 echo "done ($(date +%T))"
