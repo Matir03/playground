@@ -1310,6 +1310,10 @@ pub struct Lattice {
     /// get log_softmax(v / tau) over their expansion values instead of the
     /// net's prior logits (PUCT, quick descents and path priors all use it).
     pub value_prior_tau: f32,
+    /// Temperature applied ONLY to PUCT selection (`select` / `select_quick`),
+    /// leaving `k.logp` untouched for deterministic `quick_plan` (1.0 = off;
+    /// > 1.0 softens per-variable PUCT priors to prevent overconcentration).
+    pub puct_temp: f32,
     /// Tier-2 PUCT's Q (2026-10-27, user's tier-2 story): 0 the mean of the
     /// returns through the kid; 1 the kid's own net value only (no history);
     /// 2 an EWMA (`q_alpha`) of the values of the turns first found through
@@ -2415,6 +2419,7 @@ impl Lattice {
             trunk: None,
             quick: false,
             value_prior_tau: 0.0,
+            puct_temp: 1.0,
             q_mode: 0,
             q_alpha: 0.25,
             q_ewma: HashMap::new(),
@@ -4676,16 +4681,49 @@ impl Lattice {
         let mut best = None;
         let mut best_u = f64::NEG_INFINITY;
         debug_assert_eq!(st.kids.len(), pn.kids.len());
-        for (i, (k, &(n, w))) in pn.kids.iter().zip(&st.kids).enumerate() {
-            if k.dead {
-                continue;
+        if self.puct_temp == 1.0 || self.puct_temp <= 0.0 {
+            for (i, (k, &(n, w))) in pn.kids.iter().zip(&st.kids).enumerate() {
+                if k.dead {
+                    continue;
+                }
+                let q = self.kid_q(p, i, k.v, n, w);
+                let prior = f64::from(k.logp).exp();
+                let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
+                if u > best_u {
+                    best_u = u;
+                    best = Some(i);
+                }
             }
-            let q = self.kid_q(p, i, k.v, n, w);
-            let prior = f64::from(k.logp).exp();
-            let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
-            if u > best_u {
-                best_u = u;
-                best = Some(i);
+        } else {
+            let inv_t = 1.0 / f64::from(self.puct_temp);
+            let mut i = 0;
+            while i < pn.kids.len() {
+                let var = pn.kids[i].var;
+                let j = i + pn.kids[i..].iter().take_while(|k| k.var == var).count();
+                let mut m = f64::NEG_INFINITY;
+                for k in &pn.kids[i..j] {
+                    m = m.max(f64::from(k.logp) * inv_t);
+                }
+                let mut z = 0.0f64;
+                for k in &pn.kids[i..j] {
+                    z += (f64::from(k.logp) * inv_t - m).exp();
+                }
+                let inv_z = 1.0 / z;
+                for idx in i..j {
+                    let k = &pn.kids[idx];
+                    if k.dead {
+                        continue;
+                    }
+                    let (n, w) = st.kids[idx];
+                    let q = self.kid_q(p, idx, k.v, n, w);
+                    let prior = (f64::from(k.logp) * inv_t - m).exp() * inv_z;
+                    let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
+                    if u > best_u {
+                        best_u = u;
+                        best = Some(idx);
+                    }
+                }
+                i = j;
             }
         }
         if best.is_none() && pn.kids.iter().any(|k| !k.dead) {
@@ -4721,16 +4759,49 @@ impl Lattice {
         let sq = st.qn.max(1.0).sqrt();
         let mut best = None;
         let mut best_u = f64::NEG_INFINITY;
-        for (i, k) in pn.kids.iter().enumerate() {
-            if k.dead {
-                continue;
+        if self.puct_temp == 1.0 || self.puct_temp <= 0.0 {
+            for (i, k) in pn.kids.iter().enumerate() {
+                if k.dead {
+                    continue;
+                }
+                let (n, w) = st.qkids[i];
+                let q = self.kid_q(p, i, k.v, n, w);
+                let u = q + f64::from(c_puct) * f64::from(k.logp).exp() * sq / (1.0 + n);
+                if u > best_u {
+                    best_u = u;
+                    best = Some(i);
+                }
             }
-            let (n, w) = st.qkids[i];
-            let q = self.kid_q(p, i, k.v, n, w);
-            let u = q + f64::from(c_puct) * f64::from(k.logp).exp() * sq / (1.0 + n);
-            if u > best_u {
-                best_u = u;
-                best = Some(i);
+        } else {
+            let inv_t = 1.0 / f64::from(self.puct_temp);
+            let mut i = 0;
+            while i < pn.kids.len() {
+                let var = pn.kids[i].var;
+                let j = i + pn.kids[i..].iter().take_while(|k| k.var == var).count();
+                let mut m = f64::NEG_INFINITY;
+                for k in &pn.kids[i..j] {
+                    m = m.max(f64::from(k.logp) * inv_t);
+                }
+                let mut z = 0.0f64;
+                for k in &pn.kids[i..j] {
+                    z += (f64::from(k.logp) * inv_t - m).exp();
+                }
+                let inv_z = 1.0 / z;
+                for idx in i..j {
+                    let k = &pn.kids[idx];
+                    if k.dead {
+                        continue;
+                    }
+                    let (n, w) = st.qkids[idx];
+                    let q = self.kid_q(p, idx, k.v, n, w);
+                    let prior = (f64::from(k.logp) * inv_t - m).exp() * inv_z;
+                    let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
+                    if u > best_u {
+                        best_u = u;
+                        best = Some(idx);
+                    }
+                }
+                i = j;
             }
         }
         // `t1x frr=1` (2026-11-05): a fresh base is one without completed returns, whatever is in flight through it
@@ -10075,6 +10146,90 @@ pub(crate) mod tests {
         let t1_ms = t1.elapsed().as_secs_f64() * 1e3;
         eprintln!(
             "BENCH_T1: 4x4000 visits ms={t1_ms:.2} mutants={total_mut} root_children={total_children}"
+        );
+    }
+
+    #[test]
+    fn puct_temp_softens_select_not_quick_plan() {
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        let state = random_opening(12, 1.0884, &mut rng).0;
+        let mut lat = Lattice::new(StepState::begin(&state, 42)).unwrap();
+        // Advance through any forced single-choice variables (e.g. Fates with no attacks)
+        // until we hit an Inner node that has a variable with >= 2 choices.
+        let mut node_id = 0u32;
+        let chosen_pair = loop {
+            assert!(lat.prepare(node_id).unwrap());
+            let kids = &lat.nodes[node_id as usize].kids;
+            let mut found = None;
+            let mut i = 0;
+            while i < kids.len() {
+                let v = kids[i].var;
+                let j = i + kids[i..].iter().take_while(|k| k.var == v).count();
+                if j - i >= 2 {
+                    found = Some((i, i + 1));
+                    break;
+                }
+                i = j;
+            }
+            if let Some(pair) = found {
+                break pair;
+            }
+            node_id = lat.child(node_id, 0).unwrap();
+        };
+        let n_kids = lat.nodes[node_id as usize].kids.len();
+        let (k0, k1) = chosen_pair;
+        let mut logits = vec![-20.0f32; n_kids];
+        let mut values = vec![0.1f32; n_kids];
+        let mut i = 0;
+        while i < n_kids {
+            let v = lat.nodes[node_id as usize].kids[i].var;
+            let j = i + lat.nodes[node_id as usize].kids[i..]
+                .iter()
+                .take_while(|k| k.var == v)
+                .count();
+            if i == k0 {
+                logits[k0] = 2.0;
+                values[k0] = 0.40;
+                logits[k1] = 0.0;
+                values[k1] = 0.85;
+            } else {
+                for idx in i..j {
+                    logits[idx] = 0.0;
+                    values[idx] = 0.10;
+                }
+            }
+            i = j;
+        }
+        lat.feed_expand(
+            node_id,
+            &ExpandOut {
+                logits,
+                values,
+                value: 0.5,
+                energy: 0.0,
+                trunk: None,
+            },
+        );
+        // `st.n` includes initial kid_n (~20-40), so use c_puct scaled to make prior and Q comparable.
+        let c_puct = 0.2f32;
+        lat.puct_temp = 1.0;
+        let qp_base = lat.quick_plan(node_id);
+        let s_base = lat.select(node_id, c_puct).unwrap();
+        assert_eq!(s_base, k0, "sharp prior should pick k0 at T=1.0");
+        lat.puct_temp = 1.0001;
+        assert_eq!(
+            lat.select(node_id, c_puct).unwrap(),
+            s_base,
+            "tempered path must match fast path at T~1.0"
+        );
+        // High temperature flattens priors so higher-value k1 wins in select(),
+        // while quick_plan() stays bit-for-bit identical.
+        lat.puct_temp = 8.0;
+        assert_eq!(lat.quick_plan(node_id), qp_base, "quick_plan must ignore puct_temp");
+        assert_eq!(
+            lat.select(node_id, c_puct).unwrap(),
+            k1,
+            "softened PUCT prior should allow higher-Q k1 to win"
         );
     }
 }

@@ -1805,6 +1805,7 @@ impl Worker<'_> {
             lat.quick = self.cfg.t1.quick;
             lat.quick_stages = self.cfg.t1.quick_stages;
             lat.value_prior_tau = self.cfg.t1.t2_value_prior_tau;
+            lat.puct_temp = self.cfg.t1.t2_puct_temp;
             lat.quick_visited_plain = self.cfg.t1.quick_visited_plain;
             lat.inhibit_repeats = self.cfg.t1.t2_inhibit;
             lat.incremental = true;
@@ -1823,6 +1824,7 @@ impl Worker<'_> {
                             l2.quick = lat.quick;
                             l2.quick_stages = lat.quick_stages;
                             l2.value_prior_tau = lat.value_prior_tau;
+                            l2.puct_temp = lat.puct_temp;
                             l2.quick_visited_plain = lat.quick_visited_plain;
                             l2.inhibit_repeats = lat.inhibit_repeats;
                             l2.incremental = true;
@@ -3015,6 +3017,7 @@ impl Worker<'_> {
         fresh.quick = self.cfg.t1.quick;
         fresh.quick_stages = self.cfg.t1.quick_stages;
         fresh.value_prior_tau = self.cfg.t1.t2_value_prior_tau;
+        fresh.puct_temp = self.cfg.t1.t2_puct_temp;
         fresh.quick_visited_plain = self.cfg.t1.quick_visited_plain;
         fresh.inhibit_repeats = self.cfg.t1.t2_inhibit;
         fresh.incremental = true;

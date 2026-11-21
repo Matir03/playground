@@ -70,6 +70,8 @@ pub struct T1Params {
     pub quick: bool,
     /// [`Lattice::value_prior_tau`] for the tier-2 lattices (0 = the net's prior).
     pub t2_value_prior_tau: f32,
+    /// [`Lattice::puct_temp`] for tier-2 PUCT selection (`select`/`select_quick`), leaving `quick_plan` untouched (1.0 = off).
+    pub t2_puct_temp: f32,
     /// [`Lattice::q_mode`] / [`Lattice::q_alpha`] for the tier-2 lattices.
     pub t2_q_mode: u8,
     pub t2_q_alpha: f32,
@@ -439,6 +441,7 @@ impl Default for T1Params {
             random_order: false,
             quick: false,
             t2_value_prior_tau: 0.0,
+            t2_puct_temp: 1.0,
             t2_q_mode: 0,
             t2_q_alpha: 0.25,
             t2_feedback: false,
@@ -3549,6 +3552,7 @@ impl Tier1 {
             l.random_order = self.params.random_order;
             l.quick = self.params.quick;
             l.value_prior_tau = self.params.t2_value_prior_tau;
+            l.puct_temp = self.params.t2_puct_temp;
             l.q_mode = self.params.t2_q_mode;
             l.q_alpha = self.params.t2_q_alpha;
             l.quick_stages = self.params.quick_stages;
@@ -4096,6 +4100,7 @@ impl Tier1 {
                 l.random_order = self.params.random_order;
                 l.quick = self.params.quick;
                 l.value_prior_tau = self.params.t2_value_prior_tau;
+                l.puct_temp = self.params.t2_puct_temp;
                 l.q_mode = self.params.t2_q_mode;
                 l.q_alpha = self.params.t2_q_alpha;
                 l.quick_stages = self.params.quick_stages;
