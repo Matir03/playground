@@ -78,6 +78,8 @@ pub struct T1Params {
     pub t2_var_order: u8,
     /// [`Lattice::combat_split`] split `Stage::Moves` into combat-relevant moves then check-free non-combat moves.
     pub combat_split: bool,
+    /// [`Lattice::r_synergy`] weight on child-node `R` (log root-mass) synergy residual in tier-2 PUCT (0.0 = off).
+    pub t2_r_synergy: f32,
     /// [`Lattice::q_mode`] / [`Lattice::q_alpha`] for the tier-2 lattices.
     pub t2_q_mode: u8,
     pub t2_q_alpha: f32,
@@ -451,6 +453,7 @@ impl Default for T1Params {
             t2_puct_cool: 0.0,
             t2_var_order: 0,
             combat_split: false,
+            t2_r_synergy: 0.0,
             t2_q_mode: 0,
             t2_q_alpha: 0.25,
             t2_feedback: false,
@@ -3565,6 +3568,7 @@ impl Tier1 {
             l.puct_cool = self.params.t2_puct_cool;
             l.var_order = self.params.t2_var_order;
             l.combat_split = self.params.combat_split;
+            l.r_synergy = self.params.t2_r_synergy;
             l.q_mode = self.params.t2_q_mode;
             l.q_alpha = self.params.t2_q_alpha;
             l.quick_stages = self.params.quick_stages;
@@ -4116,6 +4120,7 @@ impl Tier1 {
             l.puct_cool = self.params.t2_puct_cool;
             l.var_order = self.params.t2_var_order;
             l.combat_split = self.params.combat_split;
+            l.r_synergy = self.params.t2_r_synergy;
                 l.q_mode = self.params.t2_q_mode;
                 l.q_alpha = self.params.t2_q_alpha;
                 l.quick_stages = self.params.quick_stages;

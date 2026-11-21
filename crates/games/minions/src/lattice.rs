@@ -1327,6 +1327,10 @@ pub struct Lattice {
     /// Split `Stage::Moves` into Phase 2a (`CombatMoves`: combat-relevant + displaced units)
     /// then Phase 2b (`NonCombatMoves`: check-free moves certified by `CombatSplit.lean`).
     pub combat_split: bool,
+    /// Weight on child-node `R` (log root-mass, `LNode::energy`) Bayes-rule synergy residual
+    /// `delta = clamp(R(child) - (R(parent) + k.logp), -4, 4)` in `select` / `select_quick`
+    /// (0.0 = off). Unexpanded kids receive `delta = 0`.
+    pub r_synergy: f32,
     /// Tier-2 PUCT's Q (2026-10-27, user's tier-2 story): 0 the mean of the
     /// returns through the kid; 1 the kid's own net value only (no history);
     /// 2 an EWMA (`q_alpha`) of the values of the turns first found through
@@ -2436,6 +2440,7 @@ impl Lattice {
             puct_cool: 0.0,
             var_order: 0,
             combat_split: false,
+            r_synergy: 0.0,
             q_mode: 0,
             q_alpha: 0.25,
             q_ewma: HashMap::new(),
@@ -3600,6 +3605,9 @@ impl Lattice {
         node.busy = false;
         if node.expanded || node.kind != Kind::Inner {
             return;
+        }
+        if out.energy.is_finite() {
+            node.energy = Some(out.energy);
         }
         debug_assert!(node.prepared);
         debug_assert_eq!(out.logits.len(), node.kids.len());
@@ -4773,7 +4781,10 @@ impl Lattice {
         };
         let mut best = None;
         let mut best_u = f64::NEG_INFINITY;
-        if (eff_t - 1.0).abs() < 1e-12 {
+        let r_syn = f64::from(self.r_synergy);
+        let r_p = pn.energy;
+        let use_r = r_syn != 0.0 && r_p.is_some();
+        if (eff_t - 1.0).abs() < 1e-12 && !use_r {
             for idx in lo..hi {
                 let k = &pn.kids[idx];
                 if k.dead {
@@ -4790,17 +4801,28 @@ impl Lattice {
             }
         } else {
             let inv_t = 1.0 / eff_t;
+            let eff_logit = |k: &Kid| -> f64 {
+                let mut l = f64::from(k.logp) * inv_t;
+                if use_r && !k.dead && k.node != NONE {
+                    if let (Some(rp), Some(ru)) = (r_p, self.nodes[k.node as usize].energy) {
+                        let delta =
+                            (f64::from(ru) - f64::from(rp) - f64::from(k.logp)).clamp(-4.0, 4.0);
+                        l += r_syn * delta;
+                    }
+                }
+                l
+            };
             let mut i = lo;
             while i < hi {
                 let var = pn.kids[i].var;
                 let j = i + pn.kids[i..hi].iter().take_while(|k| k.var == var).count();
                 let mut m = f64::NEG_INFINITY;
                 for k in &pn.kids[i..j] {
-                    m = m.max(f64::from(k.logp) * inv_t);
+                    m = m.max(eff_logit(k));
                 }
                 let mut z = 0.0f64;
                 for k in &pn.kids[i..j] {
-                    z += (f64::from(k.logp) * inv_t - m).exp();
+                    z += (eff_logit(k) - m).exp();
                 }
                 let inv_z = 1.0 / z;
                 for idx in i..j {
@@ -4810,7 +4832,7 @@ impl Lattice {
                     }
                     let (n, w) = kid_stats[idx];
                     let q = self.kid_q(p, idx, k.v, n, w);
-                    let prior = (f64::from(k.logp) * inv_t - m).exp() * inv_z;
+                    let prior = (eff_logit(k) - m).exp() * inv_z;
                     let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
                     if u > best_u {
                         best_u = u;
@@ -10503,6 +10525,70 @@ pub(crate) mod tests {
         eprintln!(
             "combat_split_soundness_and_parity PASSED: sinks={checked_sinks} c_nodes={checked_c_nodes} nc_nodes={checked_nc_nodes} nc_cands={checked_nc_cands}"
         );
+    }
+
+    #[test]
+    fn r_synergy_adjusts_select_by_child_r() {
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        let state = random_opening(16, 1.0884, &mut rng).0;
+        let mut lat = Lattice::new(StepState::begin(&state, 42)).unwrap();
+        let mut node_id = 0u32;
+        lat.prepare(node_id).unwrap();
+        let mut v_range = None;
+        for _ in 0..16 {
+            let mut i = 0;
+            let nk = lat.nodes[node_id as usize].kids.len();
+            while i < nk {
+                let v = lat.nodes[node_id as usize].kids[i].var;
+                let j = i + lat.nodes[node_id as usize].kids[i..]
+                    .iter()
+                    .take_while(|k| k.var == v)
+                    .count();
+                if j - i >= 2 {
+                    v_range = Some((i, j));
+                    break;
+                }
+                i = j;
+            }
+            if v_range.is_some() {
+                break;
+            }
+            node_id = lat.child(node_id, 0).unwrap();
+            lat.prepare(node_id).unwrap();
+        }
+        let (a, b) = v_range.expect("expected a variable with >=2 choices");
+        let nk = lat.nodes[node_id as usize].kids.len();
+        let mut logits = vec![-10.0f32; nk];
+        logits[a] = 1.0;
+        logits[a + 1] = 0.0;
+        for idx in (a + 2)..b {
+            logits[idx] = -10.0;
+        }
+        let values = vec![0.5f32; nk];
+        lat.feed_expand(
+            node_id,
+            &ExpandOut {
+                logits,
+                values,
+                value: 0.5,
+                energy: 0.0,
+                trunk: None,
+            },
+        );
+        assert_eq!(lat.nodes[node_id as usize].energy, Some(0.0));
+        // Materialize child for kid `a` and give it a strongly negative R(u) = -6.0.
+        let ch = lat.child(node_id, a).unwrap();
+        lat.nodes[ch as usize].energy = Some(-6.0);
+        // At r_synergy = 0.0, kid `a` (higher prior logit) still wins.
+        lat.r_synergy = 0.0;
+        assert_eq!(lat.select(node_id, 1.5).unwrap(), a);
+        // At r_synergy = 1.0, negative synergy residual shifts selection to sibling `a + 1`.
+        lat.r_synergy = 1.0;
+        assert_eq!(lat.select(node_id, 1.5).unwrap(), a + 1);
+        // When R(child) matches R(parent) + k.logp (zero residual), kid `a` wins again.
+        let lp_a = lat.nodes[node_id as usize].kids[a].logp;
+        lat.nodes[ch as usize].energy = Some(lp_a);
+        assert_eq!(lat.select(node_id, 1.5).unwrap(), a);
     }
 }
 
