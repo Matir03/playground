@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Export a hybrid lattice net directory that keeps base's trunk, tier1.onnx,
+and tier-2 value/v2 outputs bit-for-bit identical, while swapping tier-2 child
+prior logits (--swap-logit, with optional temperature/blend) and/or tier-1
+energy (--swap-energy) from a distilled t2.pt checkpoint.
+
+Usage:
+  MINIONS_N=7 python/.venv/bin/python python/export_hybrid_t2.py \
+    --base data/models/minions/lattice537/nets/gen1356 \
+    --distill data/models/minions/lattice537/policy/pdistill/visits/t2.pt \
+    --out data/models/minions/lattice537/policy/nets/gen1356_t2pol_t10 \
+    --swap-logit --logit-temp 1.0
+"""
+import argparse
+import os
+import shutil
+import sys
+
+import torch
+import torch.nn as nn
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import minions_lattice_learner as L  # noqa: E402
+import minions_policy_distill as D  # noqa: E402
+
+
+class Tier2HybridExport(nn.Module):
+    def __init__(self, t2_base, t2_pol, swap_logit=False, swap_energy=False, logit_temp=1.0, logit_alpha=1.0):
+        super().__init__()
+        self.t2_base = t2_base
+        self.t2_pol = t2_pol
+        self.swap_logit = swap_logit
+        self.swap_energy = swap_energy
+        self.logit_temp = float(logit_temp)
+        self.logit_alpha = float(logit_alpha)
+
+    def forward(self, hs, hidx, nidx, nscal, kid):
+        h = hs.index_select(0, hidx.long()).float()
+        x = L.dense_x(nidx, nscal)
+        logit_b, vlog_b, v2_b, extra_b = self.t2_base(h, x)
+        logit_p, _, _, extra_p = self.t2_pol(h, x)
+        if self.swap_logit:
+            if self.logit_alpha < 1.0:
+                logit = (1.0 - self.logit_alpha) * logit_b + self.logit_alpha * (logit_p / self.logit_temp)
+            elif self.logit_temp != 1.0:
+                logit = logit_p / self.logit_temp
+            else:
+                logit = logit_p
+        else:
+            logit = logit_b
+        k = kid.long()
+        out = (
+            logit.reshape(-1).gather(0, k),
+            torch.sigmoid(vlog_b.reshape(-1).gather(0, k)),
+            torch.sigmoid(v2_b),
+        )
+        if self.t2_base.lview:
+            en = extra_p[:, 1] if self.swap_energy else extra_b[:, 1]
+            out = out + (en,)
+        return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base", required=True)
+    ap.add_argument("--distill", required=True, help="path to distilled t2.pt")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--swap-logit", action="store_true")
+    ap.add_argument("--swap-energy", action="store_true")
+    ap.add_argument("--logit-temp", type=float, default=1.0)
+    ap.add_argument("--logit-alpha", type=float, default=1.0)
+    args = ap.parse_args()
+    if not (args.swap_logit or args.swap_energy):
+        sys.exit("specify --swap-logit and/or --swap-energy")
+
+    dev = torch.device("cpu")
+    trunk, t2_base, ch, meta = D.load_nets(args.base, dev)
+    _, t2_pol, _, _ = D.load_nets(args.base, dev)
+    t2_pol.load_state_dict(torch.load(args.distill, map_location=dev))
+    trunk.eval()
+    t2_base.eval()
+    t2_pol.eval()
+
+    os.makedirs(args.out, exist_ok=True)
+    # Copy/symlink base files untouched (tier1.onnx, value*.onnx, lattice.json, meta.json, cdf.bin, trt caches for tier1)
+    for fn in ["tier1.onnx", "value.onnx", "value_sparse.onnx", "lattice.json", "meta.json", "cdf.bin", "net.pt", "t2.pt"]:
+        src = os.path.join(args.base, fn)
+        dst = os.path.join(args.out, fn)
+        if os.path.exists(src) and not os.path.exists(dst):
+            shutil.copy2(src, dst)
+    for dn in ["tier1.trt_cache", "tier1_cg.trt_cache", "value_sparse.trt_cache"]:
+        src = os.path.abspath(os.path.join(args.base, dn))
+        dst = os.path.join(args.out, dn)
+        if os.path.isdir(src) and not os.path.exists(dst):
+            os.symlink(src, dst)
+
+    b, k = 64, 24
+    c = trunk.net.stem[0].out_channels
+    pad = torch.full((b, L.MAX_ACTIVE), L.SPARSE_DIM, dtype=torch.int32, device=dev)
+    sc = torch.zeros(b, L.N_SCALARS, device=dev)
+    mod = Tier2HybridExport(
+        t2_base, t2_pol,
+        swap_logit=args.swap_logit,
+        swap_energy=args.swap_energy,
+        logit_temp=args.logit_temp,
+        logit_alpha=args.logit_alpha,
+    ).eval()
+    out_onnx = os.path.join(args.out, "tier2.onnx")
+    torch.onnx.export(
+        mod,
+        (
+            torch.zeros(8, c, L.N, L.N, dtype=torch.float16, device=dev),
+            torch.zeros(b, dtype=torch.int32, device=dev),
+            pad,
+            sc,
+            torch.zeros(b * k, dtype=torch.int32, device=dev),
+        ),
+        out_onnx,
+        input_names=["hs", "hidx", "nidx", "nscal", "kid"],
+        output_names=["logit", "value", "v2"] + (["energy"] if t2_base.lview else []),
+        dynamic_axes={
+            "hs": {0: "u"},
+            "hidx": {0: "b"},
+            "nidx": {0: "b"},
+            "nscal": {0: "b"},
+            "kid": {0: "t"},
+            "logit": {0: "t"},
+            "value": {0: "t"},
+            "v2": {0: "b"},
+            "energy": {0: "b"},
+        },
+        opset_version=17,
+        dynamo=False,
+    )
+    # Sanity check: verify value and v2 match base to 1e-6 on random inputs
+    with torch.no_grad():
+        hs = torch.randn(4, c, L.N, L.N).half()
+        hidx = torch.randint(0, 4, (8,), dtype=torch.int32)
+        nidx = torch.full((8, L.MAX_ACTIVE), L.SPARSE_DIM, dtype=torch.int32)
+        nscal = torch.randn(8, L.N_SCALARS)
+        kid = torch.arange(8 * 10, dtype=torch.int32)
+        ob = L.Tier2Export(t2_base).eval()(hs, hidx, nidx, nscal, kid)
+        oh = mod(hs, hidx, nidx, nscal, kid)
+        dv = (ob[1] - oh[1]).abs().max().item()
+        dv2 = (ob[2] - oh[2]).abs().max().item()
+        dl = (ob[0] - oh[0]).abs().max().item()
+        de = (ob[3] - oh[3]).abs().max().item()
+        assert dv < 1e-6 and dv2 < 1e-6, f"value drift: dv={dv} dv2={dv2}"
+        print(f"exported {out_onnx}: dv={dv:.1e} dv2={dv2:.1e} d_logit={dl:.4f} d_energy={de:.4f}")
+
+
+if __name__ == "__main__":
+    main()
