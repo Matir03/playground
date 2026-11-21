@@ -24,8 +24,31 @@ import minions_lattice_learner as L  # noqa: E402
 import minions_policy_distill as D  # noqa: E402
 
 
+def stage_slot_mask(stages_csv, slots):
+    """Return a [1, slots] float mask selecting which LV_SLOTS channels to swap."""
+    if not stages_csv or stages_csv == "all":
+        return None
+    if slots != L.LV_SLOTS:
+        raise ValueError("--swap-stages requires lattice-view (46 slots)")
+    mask = torch.zeros(slots, dtype=torch.float32)
+    ranges = {
+        "fates": (L.LV_FATE_OFF, L.LV_FATE_OFF + 3),
+        "moves": (L.LV_MOVE_OFF, L.LV_MOVE_OFF + 37),
+        "spawns": (L.LV_SPAWN_OFF, L.LV_SPAWN_OFF + 6),
+    }
+    for tok in stages_csv.split(","):
+        tok = tok.strip().lower()
+        if not tok:
+            continue
+        if tok not in ranges:
+            raise ValueError(f"unknown stage '{tok}', expected subset of fates,moves,spawns or all")
+        a, b = ranges[tok]
+        mask[a:b] = 1.0
+    return mask.repeat(L.CELLS).unsqueeze(0)  # [1, CELLS * slots]
+
+
 class Tier2HybridExport(nn.Module):
-    def __init__(self, t2_base, t2_pol, swap_logit=False, swap_energy=False, logit_temp=1.0, logit_alpha=1.0):
+    def __init__(self, t2_base, t2_pol, swap_logit=False, swap_energy=False, logit_temp=1.0, logit_alpha=1.0, swap_stages="all"):
         super().__init__()
         self.t2_base = t2_base
         self.t2_pol = t2_pol
@@ -33,6 +56,11 @@ class Tier2HybridExport(nn.Module):
         self.swap_energy = swap_energy
         self.logit_temp = float(logit_temp)
         self.logit_alpha = float(logit_alpha)
+        sm = stage_slot_mask(swap_stages, t2_base.slots) if swap_logit else None
+        if sm is not None:
+            self.register_buffer("stage_mask", sm)
+        else:
+            self.stage_mask = None
 
     def forward(self, hs, hidx, nidx, nscal, kid):
         h = hs.index_select(0, hidx.long()).float()
@@ -41,11 +69,15 @@ class Tier2HybridExport(nn.Module):
         logit_p, _, _, extra_p = self.t2_pol(h, x)
         if self.swap_logit:
             if self.logit_alpha < 1.0:
-                logit = (1.0 - self.logit_alpha) * logit_b + self.logit_alpha * (logit_p / self.logit_temp)
+                logit_new = (1.0 - self.logit_alpha) * logit_b + self.logit_alpha * (logit_p / self.logit_temp)
             elif self.logit_temp != 1.0:
-                logit = logit_p / self.logit_temp
+                logit_new = logit_p / self.logit_temp
             else:
-                logit = logit_p
+                logit_new = logit_p
+            if self.stage_mask is not None:
+                logit = logit_b * (1.0 - self.stage_mask) + logit_new * self.stage_mask
+            else:
+                logit = logit_new
         else:
             logit = logit_b
         k = kid.long()
@@ -69,6 +101,7 @@ def main():
     ap.add_argument("--swap-energy", action="store_true")
     ap.add_argument("--logit-temp", type=float, default=1.0)
     ap.add_argument("--logit-alpha", type=float, default=1.0)
+    ap.add_argument("--swap-stages", default="all", help="comma-separated subset of fates,moves,spawns (or all)")
     args = ap.parse_args()
     if not (args.swap_logit or args.swap_energy):
         sys.exit("specify --swap-logit and/or --swap-energy")
@@ -104,6 +137,7 @@ def main():
         swap_energy=args.swap_energy,
         logit_temp=args.logit_temp,
         logit_alpha=args.logit_alpha,
+        swap_stages=args.swap_stages,
     ).eval()
     out_onnx = os.path.join(args.out, "tier2.onnx")
     torch.onnx.export(
