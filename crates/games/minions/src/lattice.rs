@@ -5532,37 +5532,66 @@ impl Lattice {
     pub fn quick_plan(&self, n: u32) -> Vec<(u8, u8, f32)> {
         let node = &self.nodes[n as usize];
         if self.canon_at(node) {
-            // (Item 3b) Legacy-exact canonical quick plan: commit ascending live buys where the net prefers buying over
-            // leaving the cell empty (`k.logp > stop_lp`, i.e. `logit(c, u) > logit(c, 0)`), then a trailing STOP if
-            // open cells remain above the last buy (so `quick_commit_plan_r` reaches the sink without extra expansions;
-            // any unaffordable later buy stops the chain early at its parent). If no cell prefers buying, commit STOP
+            // (Item 3b) Legacy-exact canonical quick plan: rank open cells with `k.logp > stop_lp` by best `logp`
+            // descending (highest marginal odds first, matching legacy's certainty priority), greedily pick the
+            // highest-`logp` affordable buy per cell under remaining `(money, reinforcements)` so weak back-rank buys
+            // never starve stronger front-line buys or abort mid-chain, sort selected buys by `var` ascending, and
+            // append a trailing STOP if open cells remain above the last buy. If no cell prefers buying, commit STOP
             // (or the likeliest live kid when STOP is already dead).
             let stop = node.kids.iter().find(|k| canon_is_stop(k));
             let stop_lp = stop.map_or(f32::NEG_INFINITY, |k| k.logp);
-            let mut plan: Vec<(u8, u8, f32)> = Vec::new();
             let mut open_vars: Vec<u8> = Vec::new();
-            let mut best_for_var: Option<(u8, u8, f32)> = None;
+            let mut groups: Vec<(u8, Vec<(u8, f32)>)> = Vec::new();
             for k in node.kids.iter() {
                 if canon_is_stop(k) {
                     continue;
                 }
                 if open_vars.last() != Some(&k.var) {
-                    if let Some(b) = best_for_var.take() {
-                        if b.2 > stop_lp {
-                            plan.push(b);
-                        }
-                    }
                     open_vars.push(k.var);
                 }
-                if !k.dead && best_for_var.is_none_or(|b| k.logp > b.2) {
-                    best_for_var = Some((k.var, k.choice, k.logp));
+                if !k.dead && k.logp > stop_lp {
+                    match groups.last_mut() {
+                        Some(g) if g.0 == k.var => g.1.push((k.choice, k.logp)),
+                        _ => groups.push((k.var, vec![(k.choice, k.logp)])),
+                    }
                 }
             }
-            if let Some(b) = best_for_var {
-                if b.2 > stop_lp {
-                    plan.push(b);
+            for (_, g) in &mut groups {
+                g.sort_by(|a, b| b.1.total_cmp(&a.1));
+            }
+            groups.sort_by(|a, b| b.1[0].1.total_cmp(&a.1[0].1).then(a.0.cmp(&b.0)));
+
+            let mut plan: Vec<(u8, u8, f32)> = Vec::new();
+            if let Some(post) = node.st.as_deref().and_then(|s| s.post.as_ref()) {
+                let mut money = post.money[0];
+                let mut reinf = post.reinforcements[0];
+                for (var, cands) in groups {
+                    for (choice, logp) in cands {
+                        let Some(unit) = Unit::from_index(choice) else {
+                            continue;
+                        };
+                        let Some(slot) = unit.reinforcement_slot() else {
+                            continue;
+                        };
+                        let cost = unit.stats().cost;
+                        if reinf[slot] > 0 {
+                            reinf[slot] -= 1;
+                            plan.push((var, choice, logp));
+                            break;
+                        } else if money >= cost {
+                            money -= cost;
+                            plan.push((var, choice, logp));
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for (var, cands) in groups {
+                    let (choice, logp) = cands[0];
+                    plan.push((var, choice, logp));
                 }
             }
+            plan.sort_by_key(|&(v, _, _)| v);
             if let Some(&(last_v, _, _)) = plan.last() {
                 if let Some(&next_v) = open_vars.iter().find(|&&v| v > last_v) {
                     plan.push((next_v, 0, stop_lp));
@@ -5685,6 +5714,9 @@ impl Lattice {
     /// they are expanded. `cur` ends on the last node reached. The commits
     /// made (0: `n` has no live kid).
     fn quick_commit(&mut self, n: u32, cur: &mut Cursor) -> Result<u64> {
+        if self.canon_at(&self.nodes[n as usize]) {
+            self.ensure_state(n);
+        }
         let plan = self.quick_plan(n);
         self.quick_commit_plan(n, cur, plan)
     }
@@ -12621,6 +12653,7 @@ pub(crate) mod tests {
     fn canon_spawns_quick_plan_legacy_parity_and_no_inversion() {
         let mut rng = ChaCha8Rng::seed_from_u64(1940);
         let mut checked = 0usize;
+        let mut tight_checked = 0usize;
         for tries in 0..60u64 {
             let mut state = random_opening(16, 1.0884, &mut rng).0;
             let side = state.side as usize;
@@ -12711,13 +12744,80 @@ pub(crate) mod tests {
             assert_eq!(plan_stop.len(), 1);
             assert_eq!(plan_stop[0].1, 0, "all-empty logits must choose STOP");
 
+            // Case C (#201): tight budget (`money = 3`, zero reinforcements): weak back-rank `open[0]` Zombie
+            // (`+0.2` odds, cost 2) vs strong front-line `c_hi2` Warg (`+2.0` odds, cost 3). The front-line Warg
+            // MUST win the budget instead of being starved by back-rank Zombie, and `quick_commit` must land
+            // directly on `Kind::Sink` with 0 extra expansions!
+            let mut state3 = state.clone();
+            state3.money[side] = 3;
+            state3.reinforcements[side] = [0; 5];
+            let mut l3 = Lattice::new(StepState::begin(&state3, 2940 + tries)).unwrap();
+            l3.canon_spawns = true;
+            l3.quick = true;
+            l3.no_evict();
+            if let Some(r3) = l3.reach(l.nodes[r as usize].key).unwrap() {
+                if l3.nodes[r3 as usize].kind == Kind::Inner
+                    && l3.nodes[r3 as usize].stage == Stage::Spawns
+                    && l3.prepare(r3).unwrap()
+                {
+                    let open3 = canon_open_vars(&l3.nodes[r3 as usize].kids[..]);
+                    let post3 = l3.nodes[r3 as usize].state().post.as_ref().expect("post");
+                    if open3.len() >= 4 && post3.money[0] == 3 && post3.reinforcements[0] == [0; 5] {
+                        let m3 = open3.len();
+                        let c_lo = open3[0].1;
+                        let (v_hi, c_hi) = open3[m3 - 2];
+                        let (v_after3, _) = open3[m3 - 1];
+                        let unit_w = Unit::Warg as u8;
+                        let (slots3, _) = l3.request(r3);
+                        let nb3 = l3.nodes[r3 as usize].kids.len() - 1;
+                        let mut logits3 = vec![-1.0f32; slots3.len()];
+                        for ci in 0..m3 {
+                            logits3[nb3 + ci] = 0.0;
+                        }
+                        for (bi, &(c, u)) in slots3[..nb3].iter().enumerate() {
+                            if c == c_lo && u == unit_z {
+                                logits3[bi] = 0.2;
+                            } else if c == c_hi && u == unit_w {
+                                logits3[bi] = 2.0;
+                            }
+                        }
+                        l3.feed_expand(
+                            r3,
+                            &ExpandOut {
+                                logits: logits3,
+                                values: vec![0.5; slots3.len()],
+                                value: 0.5,
+                                energy: f32::NAN,
+                                trunk: None,
+                            },
+                        );
+                        let plan3 = l3.quick_plan(r3);
+                        assert_eq!(
+                            plan3.iter().map(|&(v, u, _)| (v, u)).collect::<Vec<_>>(),
+                            vec![(v_hi, unit_w), (v_after3, 0)],
+                            "tight budget: strong front-line Warg (+2.0) must beat weak back-rank Zombie (+0.2)"
+                        );
+                        let exp3 = l3.stats.expansions;
+                        let mut cur3 = Cursor::at(r3, 0.0);
+                        let cm3 = l3.quick_commit(r3, &mut cur3).unwrap();
+                        assert_eq!(cm3, 1, "spending all 3 gold auto-stops to Sink on commit 1");
+                        assert_eq!(l3.stats.expansions, exp3, "zero extra expansions");
+                        assert_eq!(l3.nodes[cur3.at as usize].kind, Kind::Sink);
+                        let sp3 = l3.nodes[cur3.at as usize].state().done().spawns;
+                        assert_eq!(sp3[c_hi as usize], unit_w);
+                        assert_eq!(sp3[c_lo as usize], 0);
+                        tight_checked += 1;
+                    }
+                }
+            }
+
             checked += 1;
-            if checked >= 6 {
+            if checked >= 6 && tight_checked >= 3 {
                 break;
             }
         }
-        assert!(checked >= 4, "only {checked} quick_plan parity positions");
-        eprintln!("canon_spawns_quick_plan_legacy_parity_and_no_inversion PASSED: {checked} positions");
+        assert!(checked >= 4 && tight_checked >= 2, "only {checked} parity / {tight_checked} tight-budget positions");
+        eprintln!("canon_spawns_quick_plan_legacy_parity_and_no_inversion PASSED: {checked} positions ({tight_checked} tight-budget)");
     }
 
     /// Item 3b: the legal turns of a spawn stage by the step tree (cells in a fixed order, each empty or an affordable
