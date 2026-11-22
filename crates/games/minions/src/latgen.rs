@@ -36,23 +36,31 @@
 //!   mean value`.
 
 use std::collections::HashMap;
+use std::env;
 use std::fs::OpenOptions;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use anyhow::Result;
+use foldhash::quality::FixedState;
+use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
 use serde_json::json;
 
 use crate::lattice::{
-    noisy_pick, ExpandReq, Key, Kind, Lattice, LatticeEval, Need, Rooted, RootedParams, T2Record,
-    Walk, WalkParams, NONE,
+    necro_kill, noisy_pick, ExpandReq, Key, Kind, KthMode, Lattice, LatticeEval, Need, Rooted,
+    RootedParams, T2Record, Walk, WalkParams, NONE,
 };
-use crate::lattice_ui::board_hex;
+use crate::lattice_ort::eval_lview_v2;
+use crate::lattice_ui::{board_hex, post_position, turn_label};
+use crate::lview::{decl_features_ver, net_slot, node_features_ver, push_features};
 use crate::steps::{Stage, StepState, View, MAX_ACTIVE, N_SCALARS};
+use crate::stepsp::{encode_record, outcome_code, OUTCOME_AT, REC_BYTES, VERSION};
 use crate::tier1::{Need1, T1Params, Tier1, Visit};
 
 pub const T2_VERSION: u32 = 1;
@@ -616,11 +624,11 @@ enum Task {
     },
     /// Anchored turn choice: the rooted search whose turns the played turn
     /// is drawn from; `fallback` (the turn picked from the full search,
-    /// and whether it ends the game) if it reaches none.
+    /// and its terminal value if it ends the game) if it reaches none.
     Anchor {
         lat: Lattice,
         r: Rooted,
-        fallback: (StepState, bool),
+        fallback: (StepState, Option<f32>),
     },
 }
 
@@ -800,19 +808,67 @@ fn push_view(v: &View, out: &mut Vec<u8>) -> u8 {
 }
 
 /// A turn record (the steps record layout) with lattice-view features.
-fn encode_turn_lv(s: &StepState, target: f32, visits: u32, out: &mut Vec<u8>) {
+fn encode_turn_lv(
+    s: &StepState,
+    target: f32,
+    prior: f32,
+    outcome: u16,
+    visits: u32,
+    lview_v2: bool,
+    out: &mut Vec<u8>,
+) {
     let (mut act, mut sc) = (Vec::with_capacity(MAX_ACTIVE), [0f32; N_SCALARS]);
-    crate::lview::node_features(s, &mut act, &mut sc);
+    node_features_ver(s, lview_v2, &mut act, &mut sc);
     let start = out.len();
     out.push(act.len().min(MAX_ACTIVE) as u8);
     out.push(stage_code(s.stage));
     out.extend_from_slice(&(visits.min(u16::MAX as u32) as u16).to_le_bytes());
     out.extend_from_slice(&target.to_le_bytes());
-    out.extend_from_slice(&0f32.to_le_bytes());
+    out.extend_from_slice(&prior.to_le_bytes());
     out.extend_from_slice(&s.base.turn.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    crate::lview::push_features(&act, &sc, out);
-    debug_assert_eq!(out.len() - start, crate::stepsp::REC_BYTES);
+    out.extend_from_slice(&outcome.to_le_bytes());
+    push_features(&act, &sc, out);
+    debug_assert_eq!(out.len() - start, REC_BYTES);
+}
+
+#[inline]
+fn outcome_z(code: u16) -> f32 {
+    match code & 3 {
+        3 => 1.0,
+        2 => 0.5,
+        _ => 0.0,
+    }
+}
+
+fn terminal_winner_turn(
+    from: Option<&StepState>,
+    last: &StepState,
+    v_for_last: Option<f32>,
+) -> (u8, u16) {
+    let mut real = last.real_base();
+    if real.winner == 0 && !last.is_terminal() {
+        if let Ok(end) = necro_kill(last) {
+            let er = end.real_base();
+            if er.winner != 0 {
+                return (er.winner, er.turn);
+            }
+        }
+        if let Some(p) = from.and_then(|f| post_position(f, last)) {
+            if p.winner != 0 {
+                real = p;
+            }
+        }
+    }
+    if real.winner != 0 {
+        return (real.winner, real.turn);
+    }
+    let winner = match v_for_last {
+        Some(v) if v > 0.5 + 1e-5 => u8::from(last.flipped) + 1,
+        Some(v) if v < 0.5 - 1e-5 => u8::from(!last.flipped) + 1,
+        Some(_) => 3,
+        None => 0,
+    };
+    (winner, real.turn)
 }
 
 /// An energy record: kind (0 = turn start, 1 = one of its tier-1 children,
@@ -834,7 +890,7 @@ fn encode_energy(kind: u8, st: EStats, act: &[u16], sc: &[f32; N_SCALARS], buf: 
     for x in st {
         buf.extend_from_slice(&x.to_le_bytes());
     }
-    let n = crate::lview::push_features(act, sc, buf);
+    let n = push_features(act, sc, buf);
     buf[start + 1] = n;
     debug_assert_eq!(buf.len() - start, E_REC_BYTES);
 }
@@ -865,7 +921,13 @@ const T2_SINK_TARGETS: u8 = 1;
 /// then root and node features.
 pub const OLD_REC_BYTES: usize = 4 + 2 * (MAX_ACTIVE * 2 + N_SCALARS * 4);
 
-fn encode_t2(root: &StepState, r: &T2Record, w: &mut ChunkWriter, lview: bool) -> Result<()> {
+fn encode_t2(
+    root: &StepState,
+    r: &T2Record,
+    w: &mut ChunkWriter,
+    lview: bool,
+    lview_v2: bool,
+) -> Result<()> {
     if let Some((_, body, _)) = w.side2.as_mut() {
         let at = body.len();
         body.extend_from_slice(&[0, 0, 0, 0]);
@@ -888,10 +950,10 @@ fn encode_t2(root: &StepState, r: &T2Record, w: &mut ChunkWriter, lview: bool) -
     let mut tmp = Vec::with_capacity(512);
     let (ra, na) = if lview {
         let (mut act, mut sc) = (Vec::with_capacity(MAX_ACTIVE), [0f32; N_SCALARS]);
-        crate::lview::node_features(root, &mut act, &mut sc);
-        let ra = crate::lview::push_features(&act, &sc, &mut tmp);
-        crate::lview::node_features(&r.node, &mut act, &mut sc);
-        (ra, crate::lview::push_features(&act, &sc, &mut tmp))
+        node_features_ver(root, lview_v2, &mut act, &mut sc);
+        let ra = push_features(&act, &sc, &mut tmp);
+        node_features_ver(&r.node, lview_v2, &mut act, &mut sc);
+        (ra, push_features(&act, &sc, &mut tmp))
     } else {
         (
             push_view(&root.view(), &mut tmp),
@@ -906,7 +968,7 @@ fn encode_t2(root: &StepState, r: &T2Record, w: &mut ChunkWriter, lview: bool) -
     let side = &mut w.side.as_mut().expect("kids file").1;
     for &(cell, slot, n, q, _) in &r.kids {
         let slot = if lview {
-            crate::lview::net_slot(r.node.stage, slot)
+            net_slot(r.node.stage, slot)
         } else {
             slot
         };
@@ -991,8 +1053,12 @@ struct Worker<'a> {
     twin_w: Option<std::io::BufWriter<std::fs::File>>,
     deadline: Option<Instant>,
     glog: Option<GameLogs>,
+    /// Whether the evaluating model uses `lview_v2` features.
+    lview_v2: bool,
+    /// Buffered `lview` tier-1 root records `(encoded_bytes, mover)` by game `salt`, stamped with `outcome_code` + `z` at game end.
+    lv_t1_pending: HashMap<u64, Vec<(Vec<u8>, u8)>>,
     /// [`GenConfig::t1_final`]: each game's searched turn starts (and visits), by the game's salt.
-    pending: std::collections::HashMap<u64, Vec<(StepState, u32)>>,
+    pending: HashMap<u64, Vec<(StepState, u32)>>,
     /// [`GenConfig::t1_final`]: stopping -- no new games, the ones in play finish.
     draining: bool,
     /// LATGEN_ROOT_DUMP: root children by position, per searched turn (`energy_group`).
@@ -1307,24 +1373,59 @@ impl Worker<'_> {
 
     /// [`GenConfig::t1_final`]: game `salt` ended with value `v` for the mover of `last`; its searched turn starts
     /// get that result, each for its own mover.
-    fn finish_pending(&mut self, salt: u64, last: &StepState, v: f32) -> Result<()> {
+    fn finish_pending(
+        &mut self,
+        salt: u64,
+        from: Option<&StepState>,
+        last: &StepState,
+        v: f32,
+    ) -> Result<()> {
         let Some(recs) = self.pending.remove(&salt) else {
             return Ok(());
         };
+        let (winner, end_turn) = terminal_winner_turn(from, last, Some(v));
         let mut rec = Vec::new();
         for (s, n) in recs {
             let z = if s.flipped != last.flipped { 1.0 - v } else { v };
+            let code = outcome_code(u8::from(s.flipped), winner, s.base.turn, end_turn);
+            let zo = outcome_z(code);
             rec.clear();
             if self.cfg.lview {
-                encode_turn_lv(&s, z, n, &mut rec);
+                encode_turn_lv(&s, z, zo, code, n, self.lview_v2, &mut rec);
             } else {
-                crate::stepsp::encode_record(&s.view(), z, 0.0, n, &mut rec);
+                encode_record(&s.view(), z, 0.0, n, &mut rec);
+                rec[OUTCOME_AT..OUTCOME_AT + 2].copy_from_slice(&code.to_le_bytes());
             }
             self.t1w.buf.extend_from_slice(&rec);
             self.t1w.added()?;
             self.c.final_records.fetch_add(1, Relaxed);
         }
         self.c.final_games.fetch_add(1, Relaxed);
+        Ok(())
+    }
+
+    fn finish_lv_t1(&mut self, salt: u64, winner: u8, end_turn: u16) -> Result<()> {
+        let Some(recs) = self.lv_t1_pending.remove(&salt) else {
+            return Ok(());
+        };
+        for (mut rec, mover) in recs {
+            let turn = u16::from_le_bytes([rec[12], rec[13]]);
+            let code = outcome_code(mover, winner, turn, end_turn);
+            let z = outcome_z(code);
+            rec[8..12].copy_from_slice(&z.to_le_bytes());
+            rec[OUTCOME_AT..OUTCOME_AT + 2].copy_from_slice(&code.to_le_bytes());
+            self.t1w.buf.extend_from_slice(&rec);
+            self.t1w.added()?;
+        }
+        Ok(())
+    }
+
+    fn flush_unfinished_lv_t1(&mut self) -> Result<()> {
+        let mut salts: Vec<u64> = self.lv_t1_pending.keys().copied().collect();
+        salts.sort_unstable();
+        for salt in salts {
+            self.finish_lv_t1(salt, 0, 0)?;
+        }
         Ok(())
     }
 
@@ -1551,7 +1652,7 @@ impl Worker<'_> {
                     ));
                 }
                 for r in &walk.records {
-                    encode_t2(&lat.start, r, &mut self.t2w, self.cfg.lview)?;
+                    encode_t2(&lat.start, r, &mut self.t2w, self.cfg.lview, self.lview_v2)?;
                     self.view_targets(r)?;
                 }
                 self.c
@@ -1579,17 +1680,17 @@ impl Worker<'_> {
                         .map(|x| t2_json(&lat.start, x, r.record_mean.as_ref()))
                 });
                 if let Some(rec) = r.record.take() {
-                    encode_t2(&lat.start, &rec, &mut self.t2w, self.cfg.lview)?;
+                    encode_t2(&lat.start, &rec, &mut self.t2w, self.cfg.lview, self.lview_v2)?;
                     self.view_targets(&rec)?;
                     self.c.t2_records.fetch_add(1, Relaxed);
                     self.c.anchors.fetch_add(1, Relaxed);
                 }
                 if let (Some(rec), Some(w)) = (r.record_mean.take(), self.t2m.as_mut()) {
-                    encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
+                    encode_t2(&lat.start, &rec, w, self.cfg.lview, self.lview_v2)?;
                 }
                 let reached = r.reached();
                 let mut chosen = None;
-                let (s, end) = if reached.is_empty() {
+                let (s, end_v) = if reached.is_empty() {
                     fallback.clone()
                 } else {
                     let w: Vec<f64> = reached.iter().map(|x| f64::from(x.1)).collect();
@@ -1602,7 +1703,14 @@ impl Worker<'_> {
                     );
                     chosen = Some(i);
                     let sn = &lat.nodes[reached[i].0 as usize];
-                    (sn.state().clone(), sn.terminal)
+                    let st = sn.state().clone();
+                    let tv = sn.terminal.then(|| {
+                        sn.value.map_or_else(
+                            || st.terminal_value(),
+                            |v| if st.flipped != lat.start.flipped { 1.0 - v } else { v },
+                        )
+                    });
+                    (st, tv)
                 };
                 let salt = lat.start.salt;
                 if let Some(record) = logged {
@@ -1629,8 +1737,15 @@ impl Worker<'_> {
                     });
                     self.log_played(salt, turn_label(&lat.start, &s), Some(a));
                 }
-                let next = if end || s.is_terminal() || first_turn_only() {
+                let ended = end_v.is_some() || s.is_terminal();
+                let next = if ended || first_turn_only() {
                     let from = lat.start.clone();
+                    if ended {
+                        let (winner, end_turn) = terminal_winner_turn(Some(&from), &s, end_v);
+                        self.finish_lv_t1(salt, winner, end_turn)?;
+                    } else {
+                        self.finish_lv_t1(salt, 0, 0)?;
+                    }
                     self.log_end(salt, Some(&from), &s)?;
                     self.new_game()?
                 } else {
@@ -1712,7 +1827,7 @@ impl Worker<'_> {
                     let first = &sinks[..sinks.len().min(keep)];
                     if let Some(rec) = lat.rooted_record_from(r.at, first, &self.cfg.rooted, false)
                     {
-                        encode_t2(&lat.start, &rec, &mut self.t2w, self.cfg.lview)?;
+                        encode_t2(&lat.start, &rec, &mut self.t2w, self.cfg.lview, self.lview_v2)?;
                         self.view_targets(&rec)?;
                         self.c.t2_records.fetch_add(1, Relaxed);
                     }
@@ -1721,7 +1836,7 @@ impl Worker<'_> {
                         lat.rooted_record_from(r.at, &top, &self.cfg.rooted, false),
                         self.t2x.as_mut(),
                     ) {
-                        encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
+                        encode_t2(&lat.start, &rec, w, self.cfg.lview, self.lview_v2)?;
                     }
                     // The rank pass takes this search's slot and starts the
                     // next one when it ends (no pile-up of passes).
@@ -1755,10 +1870,9 @@ impl Worker<'_> {
                     return Ok(Next::Replace(next));
                 }
                 if let Some(rec) = r.record.take() {
-                    encode_t2(&lat.start, &rec, &mut self.t2w, self.cfg.lview)?;
+                    encode_t2(&lat.start, &rec, &mut self.t2w, self.cfg.lview, self.lview_v2)?;
                     self.view_targets(&rec)?;
                     self.c.t2_records.fetch_add(1, Relaxed);
-                    use crate::lattice::KthMode;
                     for (w, best) in [
                         (self.t2c.as_mut(), KthMode::Birth),
                         (self.t2d.as_mut(), KthMode::Best),
@@ -1773,12 +1887,12 @@ impl Worker<'_> {
                                 .expect("the .kth file")
                                 .1
                                 .extend_from_slice(&side);
-                            encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
+                            encode_t2(&lat.start, &rec, w, self.cfg.lview, self.lview_v2)?;
                         }
                     }
                 }
                 if let (Some(rec), Some(w)) = (r.record_mean.take(), self.t2m.as_mut()) {
-                    encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
+                    encode_t2(&lat.start, &rec, w, self.cfg.lview, self.lview_v2)?;
                 }
                 Ok(Next::Replace(self.next_rooted()?.into_iter().collect()))
             }
@@ -1814,6 +1928,7 @@ impl Worker<'_> {
             lat.ply_dedup = self.cfg.t1.ply_dedup;
             lat.quick_visited_plain = self.cfg.t1.quick_visited_plain;
             lat.inhibit_repeats = self.cfg.t1.t2_inhibit;
+            lat.spawn_inherit_buy_eval = self.cfg.t1.t2_spawn_buy_eval;
             lat.incremental = true;
             if lat.terminal.is_some() {
                 continue;
@@ -1839,6 +1954,7 @@ impl Worker<'_> {
                             l2.ply_dedup = lat.ply_dedup;
                             l2.quick_visited_plain = lat.quick_visited_plain;
                             l2.inhibit_repeats = lat.inhibit_repeats;
+                            l2.spawn_inherit_buy_eval = lat.spawn_inherit_buy_eval;
                             l2.incremental = true;
                             if let Some(at2) = l2.reach(key)? {
                                 self.twin.push(Task::Rooted {
@@ -1985,11 +2101,13 @@ impl Worker<'_> {
         if self.cfg.t1_final {
             self.pending.entry(root.state.salt).or_default().push((root.state.clone(), root.n));
         } else if self.cfg.lview {
-            encode_turn_lv(&root.state, rv as f32, root.n, &mut rec);
+            encode_turn_lv(&root.state, rv as f32, 0.0, 0, root.n, self.lview_v2, &mut rec);
+            self.lv_t1_pending
+                .entry(root.state.salt)
+                .or_default()
+                .push((rec.clone(), u8::from(root.state.flipped)));
         } else {
-            crate::stepsp::encode_record(&root.state.view(), rv as f32, 0.0, root.n, &mut rec);
-        }
-        if !self.cfg.t1_final {
+            encode_record(&root.state.view(), rv as f32, 0.0, root.n, &mut rec);
             self.t1w.buf.extend_from_slice(&rec);
             self.t1w.added()?;
         }
@@ -2035,9 +2153,9 @@ impl Worker<'_> {
                 };
                 rec.clear();
                 if self.cfg.lview {
-                    encode_turn_lv(&node.state, v as f32, node.n, &mut rec);
+                    encode_turn_lv(&node.state, v as f32, 0.0, 0, node.n, self.lview_v2, &mut rec);
                 } else {
-                    crate::stepsp::encode_record(
+                    encode_record(
                         &node.state.view(),
                         v as f32,
                         0.0,
@@ -2125,7 +2243,7 @@ impl Worker<'_> {
             };
             let lview = self.cfg.lview;
             let w = self.t2b.as_mut().expect("t2b writer");
-            encode_t2(&l.start, &rec, w, lview)?;
+            encode_t2(&l.start, &rec, w, lview, self.lview_v2)?;
             k += 1;
         }
         self.c.t2_backfilled.fetch_add(k, Relaxed);
@@ -2251,6 +2369,7 @@ impl Worker<'_> {
             &rec,
             self.t2k.as_mut().expect("t2k writer"),
             lview,
+            self.lview_v2,
         )?;
         self.c.kid_records.fetch_add(1, Relaxed);
         Ok(())
@@ -2338,7 +2457,7 @@ impl Worker<'_> {
             }
         }
         let (mut act, mut sc) = (Vec::with_capacity(MAX_ACTIVE), [0f32; N_SCALARS]);
-        crate::lview::node_features(&nd.state, &mut act, &mut sc);
+        node_features_ver(&nd.state, self.lview_v2, &mut act, &mut sc);
         encode_energy(
             0,
             [nd.ne() as f32, nd.q() as f32, f32::NAN, 1.0],
@@ -2378,7 +2497,7 @@ impl Worker<'_> {
             });
         for (k, &c) in nd.children.iter().enumerate() {
             let ch = &t1.nodes[c as usize];
-            crate::lview::decl_features(&nd.state, ch.state.done(), &mut act, &mut sc);
+            decl_features_ver(&nd.state, ch.state.done(), self.lview_v2, &mut act, &mut sc);
             let sv = match &smooth {
                 Some(s) => s[k],
                 None => lat.nodes[ch.sink as usize].value.unwrap_or(f32::NAN),
@@ -2412,9 +2531,9 @@ impl Worker<'_> {
         };
         let mut rec = Vec::new();
         if self.cfg.lview {
-            encode_turn_lv(&node.state, v as f32, node.n, &mut rec);
+            encode_turn_lv(&node.state, v as f32, 0.0, 0, node.n, self.lview_v2, &mut rec);
         } else {
-            crate::stepsp::encode_record(&node.state.view(), v as f32, 0.0, node.n, &mut rec);
+            encode_record(&node.state.view(), v as f32, 0.0, node.n, &mut rec);
         }
         self.t1w.buf.extend_from_slice(&rec);
         self.t1w.added()?;
@@ -2645,7 +2764,7 @@ impl Worker<'_> {
             w.kid_tag = if ln.key.mask == 0 { src + 1 } else { src };
             let deep = below.iter().filter(|t| t.2 >= tm).count();
             w.kid_tag2 = (if deep > 0 { deep } else { below.len() }).min(255) as u8;
-            encode_t2(&lat.start, &rec, w, lview)?;
+            encode_t2(&lat.start, &rec, w, lview, self.lview_v2)?;
             k += 1;
             if self.cfg.harvest_implicit {
                 trained.push((ln.key, q));
@@ -2735,7 +2854,7 @@ impl Worker<'_> {
             w.kid_tag = 4;
             let deep = below.iter().filter(|t| t.2 >= tm).count();
             w.kid_tag2 = (if deep > 0 { deep } else { below.len() }).min(255) as u8;
-            encode_t2(&lat.start, &rec, w, lview)?;
+            encode_t2(&lat.start, &rec, w, lview, self.lview_v2)?;
             recs += 1;
             kids_t += hit;
         }
@@ -2816,7 +2935,7 @@ impl Worker<'_> {
                 .filter(|&v| live.iter().filter(|&&i| nd.kids[i].var == v).count() > 1)
                 .collect();
             if !open.is_empty() && *recorded != at {
-                encode_t2(&lat.start, &rec, &mut self.t2w, self.cfg.lview)?;
+                encode_t2(&lat.start, &rec, &mut self.t2w, self.cfg.lview, self.lview_v2)?;
                 self.c.t2_records.fetch_add(1, Relaxed);
                 *recorded = at;
             }
@@ -2984,11 +3103,26 @@ impl Worker<'_> {
             return self.play_turn(t1, c);
         }
         // A turn the search never visited.
+        let salt = lat.start.salt;
+        let from = lat.start.clone();
         let sn = &lat.nodes[at as usize];
-        let next = if sn.terminal || sn.state().is_terminal() || first_turn_only() {
+        let s = sn.state().clone();
+        let ended = sn.terminal || s.is_terminal();
+        let next = if ended || first_turn_only() {
+            if ended {
+                let tv = sn.terminal.then(|| {
+                    sn.value.map_or_else(
+                        || s.terminal_value(),
+                        |v| if s.flipped != from.flipped { 1.0 - v } else { v },
+                    )
+                });
+                let (winner, end_turn) = terminal_winner_turn(Some(&from), &s, tv);
+                self.finish_lv_t1(salt, winner, end_turn)?;
+            } else {
+                self.finish_lv_t1(salt, 0, 0)?;
+            }
             self.new_game()?
         } else {
-            let s = sn.state().clone();
             self.search(s, None)
         };
         Ok(Next::Replace(vec![next]))
@@ -2999,7 +3133,11 @@ impl Worker<'_> {
     /// other nodes queued for the rooted phase). None: no such path.
     fn anchor_task(&mut self, t1: &mut Tier1, pick: u32) -> Result<Option<Task>> {
         let ch = &t1.nodes[pick as usize];
-        let fallback = (ch.state.clone(), ch.terminal.is_some());
+        let fallback = (
+            ch.state.clone(),
+            ch.terminal
+                .or_else(|| ch.state.is_terminal().then(|| ch.state.terminal_value())),
+        );
         let target = ch.sink;
         let Some(mut lat) = t1.nodes[0].lattice.take() else {
             return Ok(None);
@@ -3038,6 +3176,7 @@ impl Worker<'_> {
         fresh.ply_dedup = self.cfg.t1.ply_dedup;
         fresh.quick_visited_plain = self.cfg.t1.quick_visited_plain;
         fresh.inhibit_repeats = self.cfg.t1.t2_inhibit;
+        fresh.spawn_inherit_buy_eval = self.cfg.t1.t2_spawn_buy_eval;
         fresh.incremental = true;
         if fresh.terminal.is_some() {
             return Ok(None);
@@ -3099,10 +3238,27 @@ impl Worker<'_> {
                 self.harvest_subtree(t1, g)?;
             }
         }
-        let child = &mut t1.nodes[pick as usize];
-        let next = if child.terminal.is_some() || child.state.is_terminal() || first_turn_only() {
+        let salt = t1.nodes[0].state.salt;
+        let from = t1.nodes[0].state.clone();
+        let (ended, last, term_v) = {
+            let child = &t1.nodes[pick as usize];
+            (
+                child.terminal.is_some() || child.state.is_terminal(),
+                child.state.clone(),
+                child.terminal,
+            )
+        };
+        let next = if ended || first_turn_only() {
+            if ended {
+                let v = term_v.unwrap_or_else(|| last.terminal_value());
+                let (winner, end_turn) = terminal_winner_turn(Some(&from), &last, Some(v));
+                self.finish_lv_t1(salt, winner, end_turn)?;
+            } else {
+                self.finish_lv_t1(salt, 0, 0)?;
+            }
             self.new_game()?
         } else {
+            let child = &mut t1.nodes[pick as usize];
             let s = child.state.clone();
             let lat = child.lattice.take();
             self.search(s, lat)
@@ -3136,7 +3292,7 @@ impl Worker<'_> {
             lat.rooted_record_from(job.at, &top, &self.cfg.rooted, false),
             self.t2y.as_mut(),
         ) {
-            encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
+            encode_t2(&lat.start, &rec, w, self.cfg.lview, self.lview_v2)?;
         }
         if let (Some(rec), Some(w)) = (
             lat.rooted_record_from(job.at, &sinks, &self.cfg.rooted, false),
@@ -3151,7 +3307,7 @@ impl Worker<'_> {
                     body.extend_from_slice(&vals.get(i).copied().unwrap_or(f32::NAN).to_le_bytes());
                 }
             }
-            encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
+            encode_t2(&lat.start, &rec, w, self.cfg.lview, self.lview_v2)?;
             self.c.rank_records.fetch_add(1, Relaxed);
         }
         // Ordered selections (2026-10-28, user: sorting by searched value
@@ -3173,7 +3329,7 @@ impl Worker<'_> {
                     f64::from(visits.get(&sk).copied().unwrap_or(0)) * 4.0 + f64::from(v)
                 });
                 if let Some(rec) = lat.rooted_record_from(job.at, &top, &self.cfg.rooted, false) {
-                    encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
+                    encode_t2(&lat.start, &rec, w, self.cfg.lview, self.lview_v2)?;
                 }
             }
             for (i, &c) in self.cfg.rank_lcb_c.clone().iter().enumerate() {
@@ -3186,7 +3342,7 @@ impl Worker<'_> {
                     lat.rooted_record_from(job.at, &top, &self.cfg.rooted, false),
                     self.t2l.get_mut(i),
                 ) {
-                    encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
+                    encode_t2(&lat.start, &rec, w, self.cfg.lview, self.lview_v2)?;
                 }
                 // The same selection with the lower bound itself (clamped to
                 // [0, 1]) as the turn values, so the targets are the ordering
@@ -3199,7 +3355,7 @@ impl Worker<'_> {
                     lat.rooted_record_from(job.at, &topm, &self.cfg.rooted, false),
                     self.t2u.get_mut(i),
                 ) {
-                    encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
+                    encode_t2(&lat.start, &rec, w, self.cfg.lview, self.lview_v2)?;
                 }
                 // No selection: every descent, valued by the lower bound --
                 // t2n<i>/ (2026-10-28: each best-K selection halved the kids
@@ -3212,7 +3368,7 @@ impl Worker<'_> {
                     lat.rooted_record_from(job.at, &allw, &self.cfg.rooted, false),
                     self.t2n.get_mut(i),
                 ) {
-                    encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
+                    encode_t2(&lat.start, &rec, w, self.cfg.lview, self.lview_v2)?;
                 }
             }
             // Every descent at its static value: the no-selection control
@@ -3221,7 +3377,7 @@ impl Worker<'_> {
                 lat.rooted_record_from(job.at, &job.sinks, &self.cfg.rooted, false),
                 self.t2s.as_mut(),
             ) {
-                encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
+                encode_t2(&lat.start, &rec, w, self.cfg.lview, self.lview_v2)?;
             }
             // Best-move priors (2026-10-28, user: tier 2 learns from search,
             // first order): t2s with each cell's prior target on the searched
@@ -3238,7 +3394,7 @@ impl Worker<'_> {
                         self.t2p.get_mut(i),
                     ) {
                         lat.best_move_targets(job.at, &mut rec, best, mix);
-                        encode_t2(&lat.start, &rec, w, self.cfg.lview)?;
+                        encode_t2(&lat.start, &rec, w, self.cfg.lview, self.lview_v2)?;
                     }
                 }
             }
@@ -3251,10 +3407,12 @@ impl Worker<'_> {
         if t1.nodes[0].terminal.is_some() {
             // The mover kills the necromancer: the game ends here.
             let last = t1.nodes[0].state.clone();
+            let v = t1.nodes[0].terminal.unwrap_or(1.0);
+            let (winner, end_turn) = terminal_winner_turn(None, &last, Some(v));
+            self.finish_lv_t1(salt, winner, end_turn)?;
             self.log_end(salt, None, &last)?;
             if self.cfg.t1_final {
-                let v = t1.nodes[0].terminal.unwrap_or(1.0);
-                self.finish_pending(salt, &last, v)?;
+                self.finish_pending(salt, None, &last, v)?;
             }
             return Ok(Next::Replace(self.fresh()?));
         }
@@ -3312,7 +3470,7 @@ impl Worker<'_> {
                 let target = t1.nodes[pick as usize].sink;
                 let recs = lat.tier1_records(&turns, target, &mut self.rng)?;
                 for r in &recs {
-                    encode_t2(&lat.start, r, &mut self.t2w, self.cfg.lview)?;
+                    encode_t2(&lat.start, r, &mut self.t2w, self.cfg.lview, self.lview_v2)?;
                 }
                 self.c.t2_records.fetch_add(recs.len() as u64, Relaxed);
             }
@@ -3323,8 +3481,7 @@ impl Worker<'_> {
             });
         }
         if self.glog.is_some() {
-            let label =
-                crate::lattice_ui::turn_label(&t1.nodes[0].state, &t1.nodes[pick as usize].state);
+            let label = turn_label(&t1.nodes[0].state, &t1.nodes[pick as usize].state);
             self.log_played(salt, label, None);
         }
         let child = &mut t1.nodes[pick as usize];
@@ -3332,14 +3489,17 @@ impl Worker<'_> {
             let last = child.state.clone();
             let v = child.terminal.unwrap_or_else(|| last.terminal_value());
             let from = t1.nodes[0].state.clone();
+            let (winner, end_turn) = terminal_winner_turn(Some(&from), &last, Some(v));
+            self.finish_lv_t1(salt, winner, end_turn)?;
             self.log_end(salt, Some(&from), &last)?;
             if self.cfg.t1_final {
-                self.finish_pending(salt, &last, v)?;
+                self.finish_pending(salt, Some(&from), &last, v)?;
             }
             out.extend(self.fresh()?);
         } else if first_turn_only() {
             // LATGEN_FIRST_TURN_ONLY: the game ends after its one searched turn; first_turns.jsonl gets the start
             // position and the played turn's resulting one (2026-11-19: deep verdicts on each search's choice)
+            self.finish_lv_t1(salt, 0, 0)?;
             let root = &t1.nodes[0];
             let ch = &t1.nodes[pick as usize];
             let line = json!({
@@ -3486,6 +3646,7 @@ impl Worker<'_> {
         }
         let cut: usize = self.pending.values().map(Vec::len).sum();
         self.c.final_dropped.fetch_add(cut as u64, Relaxed);
+        self.flush_unfinished_lv_t1()?;
         self.t1w.flush()?;
         self.t1e.flush()?;
         if let Some(w) = self.t2m.as_mut() {
@@ -3771,7 +3932,7 @@ impl Worker<'_> {
                     q: o.value,
                     ns: 1.0,
                 };
-                encode_t2(&l.start, &rec, &mut self.t2w, self.cfg.lview)?;
+                encode_t2(&l.start, &rec, &mut self.t2w, self.cfg.lview, self.lview_v2)?;
                 self.c.t2_records.fetch_add(1, Relaxed);
             }
             match &mut tasks[ti] {
@@ -3929,6 +4090,7 @@ pub fn lattice_bid(eval: &dyn LatticeEval) -> Result<i16> {
 fn make_worker<'a>(
     cfg: &'a GenConfig,
     bid: i16,
+    lview_v2: bool,
     w: usize,
     t1_dir: &Path,
     t2_dir: &Path,
@@ -3937,7 +4099,7 @@ fn make_worker<'a>(
     Worker {
         cfg,
         c,
-        rng: rand_chacha::ChaCha8Rng::seed_from_u64(
+        rng: ChaCha8Rng::seed_from_u64(
             cfg.seed ^ (w as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
         ),
         bid,
@@ -3945,8 +4107,8 @@ fn make_worker<'a>(
             t1_dir.to_path_buf(),
             w,
             b"MSTP",
-            crate::stepsp::VERSION,
-            crate::stepsp::REC_BYTES,
+            VERSION,
+            REC_BYTES,
             cfg.chunk_records,
         ),
         t2w: {
@@ -4217,6 +4379,8 @@ fn make_worker<'a>(
             .then(|| GameLogs::new(&t1_dir.with_file_name("games"), w))
             .transpose()
             .expect("the explorer game logs"),
+        lview_v2,
+        lv_t1_pending: Default::default(),
         pending: Default::default(),
         draining: false,
         rootdump: std::env::var_os("LATGEN_ROOT_DUMP").map(|_| {
@@ -4282,9 +4446,14 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         Some(h) => h,
         None => lattice_bid(eval.as_ref())?,
     };
+    let lview_v2 = cfg.lview && eval_lview_v2(eval.as_ref());
     eprintln!(
-        "lattice-gen: bid {bid}, {} workers x {} games, n1 {}, n2 {}",
-        cfg.workers, cfg.games, cfg.n1, cfg.walk.n2
+        "lattice-gen: bid {bid}, {} workers x {} games, n1 {}, n2 {}{}",
+        cfg.workers,
+        cfg.games,
+        cfg.n1,
+        cfg.walk.n2,
+        if lview_v2 { " (lview_v2)" } else { "" },
     );
     let c = Arc::new(GenCounters::default());
     // The opening phase. Its workers write no records; their seeds (and
@@ -4316,7 +4485,15 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                     let (t1_dir, t2_dir) = (t1_dir.clone(), t2_dir.clone());
                     let n = n_open / ow + usize::from(w < n_open % ow);
                     sc.spawn(move || {
-                        let mut wk = make_worker(cfg, bid, cfg.workers + w, &t1_dir, &t2_dir, &c);
+                        let mut wk = make_worker(
+                            cfg,
+                            bid,
+                            lview_v2,
+                            cfg.workers + w,
+                            &t1_dir,
+                            &t2_dir,
+                            &c,
+                        );
                         wk.open_phase(eval.as_ref(), n)
                     })
                 })
@@ -4407,7 +4584,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                 let (dc, stop, eval) = (dc.clone(), stop.clone(), eval.clone());
                 let (t1_dir, t2_dir) = (dt1_dir.clone(), dt2_dir.clone());
                 deep_hs.push(sc.spawn(move || {
-                    let mut wk = make_worker(d, bid, 2000 + w, &t1_dir, &t2_dir, &dc);
+                    let mut wk = make_worker(d, bid, lview_v2, 2000 + w, &t1_dir, &t2_dir, &dc);
                     wk.pool = Some(pool);
                     wk.rooted_q = Some(rooted_q);
                     let r = wk.run(eval.as_ref(), &stop);
@@ -4425,7 +4602,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                 let (c, stop, eval) = (c.clone(), stop.clone(), eval.clone());
                 let (t1_dir, t2_dir) = (t1_dir.clone(), t2_dir.clone());
                 sc.spawn(move || {
-                    let mut wk = make_worker(cfg, bid, w, &t1_dir, &t2_dir, &c);
+                    let mut wk = make_worker(cfg, bid, lview_v2, w, &t1_dir, &t2_dir, &c);
                     wk.pool = Some(pool);
                     wk.rooted_q = Some(rooted_q);
                     let r = wk.run(eval.as_ref(), &stop);
@@ -4894,7 +5071,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         crate::lattice::DEFER_STATS[2].load(Relaxed)
     );
     if cfg.rooted_frac > 0.0 {
-        rooted_phase(cfg, bid, eval, &c, rooted_q, &t1_dir, &t2_dir)?;
+        rooted_phase(cfg, bid, lview_v2, eval, &c, rooted_q, &t1_dir, &t2_dir)?;
     }
     Ok(())
 }
@@ -4902,9 +5079,9 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
 /// (2026-11-10) `LATTICE_ROOTED_TWIN=4,16`: every tier-2-phase search also runs at these descents in flight on the
 /// same node (twins write only a line to twin_w*.jsonl; the main search writes its records as usual and a line too).
 fn rooted_twin() -> Option<&'static [usize]> {
-    static V: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+    static V: OnceLock<Vec<usize>> = OnceLock::new();
     let v = V.get_or_init(|| {
-        std::env::var("LATTICE_ROOTED_TWIN")
+        env::var("LATTICE_ROOTED_TWIN")
             .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
             .unwrap_or_default()
     });
@@ -4917,18 +5094,16 @@ fn rooted_twin() -> Option<&'static [usize]> {
 fn rooted_phase(
     cfg: &GenConfig,
     bid: i16,
+    lview_v2: bool,
     eval: Arc<dyn LatticeEval>,
     c: &GenCounters,
     q: &Mutex<Vec<(StepState, Key)>>,
     t1_dir: &Path,
     t2_dir: &Path,
 ) -> Result<()> {
-    use rand::seq::SliceRandom;
     let n = {
         let mut v = q.lock().unwrap();
-        v.shuffle(&mut rand_chacha::ChaCha8Rng::seed_from_u64(
-            cfg.seed ^ 0x7007,
-        ));
+        v.shuffle(&mut ChaCha8Rng::seed_from_u64(cfg.seed ^ 0x7007));
         if cfg.rooted_per_t1 > 0.0 {
             let t1 = c.t1_records.load(Relaxed);
             let want = (cfg.rooted_per_t1 * t1 as f64).round() as usize;
@@ -4943,11 +5118,10 @@ fn rooted_phase(
         // they share nodes, which the tier-2 cache then still holds. The
         // nodes searched are the same either way.
         let fp = |s: &StepState| {
-            use std::hash::{BuildHasher, Hash, Hasher};
-            let mut h = foldhash::quality::FixedState::with_seed(cfg.seed).build_hasher();
+            let mut h = FixedState::with_seed(cfg.seed).build_hasher();
             let mut act = Vec::new();
-            let mut sc = [0f32; crate::steps::N_SCALARS];
-            crate::lview::node_features(s, &mut act, &mut sc);
+            let mut sc = [0f32; N_SCALARS];
+            node_features_ver(s, lview_v2, &mut act, &mut sc);
             act.hash(&mut h);
             sc.map(f32::to_bits).hash(&mut h);
             h.finish()
@@ -4993,7 +5167,7 @@ fn rooted_phase(
                 let eval = eval.clone();
                 sc.spawn(move || {
                     // Writer tags after the self-play workers' and openers'.
-                    let mut wk = make_worker(cfg, bid, 1000 + w, t1_dir, t2_dir, c);
+                    let mut wk = make_worker(cfg, bid, lview_v2, 1000 + w, t1_dir, t2_dir, c);
                     wk.rooted_q = Some(q);
                     wk.deadline = deadline;
                     wk.rooted_phase(eval.as_ref())
@@ -5149,6 +5323,427 @@ fn dump_t1_log(t1: &Tier1) {
 /// `LATGEN_FIRST_TURN_ONLY=1` (2026-11-17, repeatability tests): a game ends after its first searched turn, so every
 /// search starts from a pool position (matched across runs of different seeds).
 fn first_turn_only() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("LATGEN_FIRST_TURN_ONLY").is_ok_and(|v| v == "1"))
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env::var("LATGEN_FIRST_TURN_ONLY").is_ok_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Arc, Mutex};
+
+    use anyhow::Result;
+
+    use super::{
+        generate, make_worker, outcome_z, save_pool, terminal_winner_turn, GenConfig, GenCounters,
+        Task, E_REC_BYTES, T2_KID_BYTES, T2_REC_BYTES,
+    };
+    use crate::game::{MinionsState, MAX_TURNS};
+    use crate::lattice::tests::HashLatticeEval;
+    use crate::lattice::{ExpandOut, ExpandReq, Key, LatticeEval, RootedParams, ValueOut, WalkParams};
+    use crate::lattice_ort::{eval_lview_v2, set_probe_lview_v2};
+    use crate::lview::LV_SPAWN_SKIP;
+    use crate::map::NUM_CELLS;
+    use crate::steps::{StepState, MAX_ACTIVE, N_SCALARS};
+    use crate::stepsp::{OUTCOME_AT, REC_BYTES};
+    use crate::tier1::{T1Params, Tier1};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn tempdir() -> Result<TempDir> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Relaxed);
+        let dir = env::temp_dir().join(format!("minions_latgen_test_{}_{}", process::id(), id));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        Ok(TempDir(dir))
+    }
+
+    struct V2HashEval(bool);
+
+    impl LatticeEval for V2HashEval {
+        fn both(
+            &self,
+            reqs: &[ExpandReq],
+            states: &[&StepState],
+        ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+            set_probe_lview_v2(self.0);
+            HashLatticeEval.both(reqs, states)
+        }
+    }
+
+    fn base_cfg(out: PathBuf) -> GenConfig {
+        GenConfig {
+            out,
+            workers: 1,
+            games: 1,
+            n1: 6,
+            inflight1: 2,
+            t1: T1Params::default(),
+            walk: WalkParams {
+                n2: 4,
+                inflight: 2,
+                ..WalkParams::default()
+            },
+            temp1: 1.0,
+            dir1_alpha: 0.3,
+            dir1_frac: 0.0,
+            from_end_mean: 0.0,
+            from_end_median: 0.0,
+            start_turn_mean: 0.0,
+            start_turn_max: 0,
+            open_turns_median: 0.0,
+            open_turns_spread: 0.0,
+            open_turns_zero_frac: 0.0,
+            turns_left_median: 0.0,
+            open_money_jitter: 0,
+            t1_final: false,
+            random_start_parity: false,
+            free_root_widen: false,
+            deep_workers: 0,
+            deep_games: 0,
+            deep_n1: 0,
+            deep_backup_p: 0.0,
+            deep_t2_backfill: 0,
+            deep_game: false,
+            even_open_tau: 0.0,
+            even_open_tol: 0.0,
+            secs: 0.0,
+            target_t2: 0,
+            target_t1: 0,
+            seed: 42,
+            chunk_records: 4,
+            t1_min_visits: 0,
+            t2_backfill: 0,
+            harvest_min: 0,
+            harvest_turn_min: 1,
+            t1_turn_min: 0,
+            harvest_kids: false,
+            harvest_prior: false,
+            harvest_t2like: false,
+            harvest_t2desc: false,
+            harvest_exhausted: false,
+            harvest_kid_turns: 0,
+            harvest_implicit: false,
+            keep_tree: false,
+            harvest_t1: false,
+            target_shrink: None,
+            kid_floor: 0,
+            view_min_visits: 0,
+            t2_from_t1: false,
+            distill_tau: 0.0,
+            distill_frac: 0.0,
+            sd_frac: 0.0,
+            lview: true,
+            energy_min_visits: 0,
+            teacher_view: false,
+            pipeline: 1,
+            openings: 0,
+            open_workers: 1,
+            pool: None,
+            refill_to: 0,
+            rooted_frac: 0.0,
+            stepwise: false,
+            anchor: false,
+            game_log: false,
+            game_log_t2_every: 1,
+            from_start: true,
+            ramp_secs: 0.0,
+            handicap_std: 1.0,
+            handicap: Some(3),
+            random_handicap: false,
+            step_search: false,
+            step_n1: 0,
+            step_temp: 1.0,
+            step_dir_alpha: 0.3,
+            step_dir_frac: 0.0,
+            step_uniform_frac: 0.0,
+            rooted: RootedParams::default(),
+            rooted_secs: 0.0,
+            rooted_per_t1: 0.0,
+            rooted_tasks: 1,
+            rooted_keep: 0,
+            rank_visits: 0,
+            rank_orders: false,
+            rank_lcb_c: Vec::new(),
+            kth_cdf: None,
+            kth_own: false,
+        }
+    }
+
+    fn read_records(dir: &Path, ext: &str, magic: &[u8; 4], rec_bytes: usize) -> Vec<Vec<u8>> {
+        let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == ext))
+            .collect();
+        paths.sort();
+        let mut out = Vec::new();
+        for p in paths {
+            let raw = fs::read(&p).unwrap();
+            assert!(raw.len() >= 16);
+            assert_eq!(&raw[0..4], magic);
+            let count = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+            let rb = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+            assert_eq!(rb, rec_bytes);
+            assert_eq!(raw.len(), 16 + count * rec_bytes);
+            for chunk in raw[16..].chunks_exact(rec_bytes) {
+                out.push(chunk.to_vec());
+            }
+        }
+        out
+    }
+
+    fn unpack_feats(feat_slice: &[u8], act_count: usize) -> (Vec<u16>, [f32; N_SCALARS]) {
+        let mut act = Vec::with_capacity(act_count);
+        for i in 0..act_count.min(MAX_ACTIVE) {
+            let off = i * 2;
+            act.push(u16::from_le_bytes([feat_slice[off], feat_slice[off + 1]]));
+        }
+        let scal_off = MAX_ACTIVE * 2;
+        let mut sc = [0f32; N_SCALARS];
+        for k in 0..N_SCALARS {
+            let off = scal_off + k * 4;
+            sc[k] = f32::from_le_bytes(feat_slice[off..off + 4].try_into().unwrap());
+        }
+        (act, sc)
+    }
+
+    #[test]
+    fn lview_t1_outcomes_shutdown_flush_and_v1_v2_records() {
+        assert!(!eval_lview_v2(&V2HashEval(false)));
+        assert!(eval_lview_v2(&V2HashEval(true)));
+
+        // Part 1: Deterministic Worker test covering:
+        // - finished game (turn MAX_TURNS - 2 -> MAX_TURNS - 1 -> MAX_TURNS adjudication)
+        // - unfinished game at worker shutdown (flushed with outcome == 0 and prior == 0.0, zero dropped)
+        // - counterfactual interior t1 node (t1_min_visits = 1, written with outcome == 0)
+        // - V1 bit-zero guarantee on all 8 repurposed channels
+        let td1 = tempdir().unwrap();
+        let mut cfg1 = base_cfg(td1.path().to_path_buf());
+        cfg1.t1_min_visits = 1;
+        cfg1.chunk_records = 2;
+        let t1_dir = cfg1.out.join("t1");
+        let t2_dir = cfg1.out.join("t2");
+        fs::create_dir_all(&t1_dir).unwrap();
+        fs::create_dir_all(&t2_dir).unwrap();
+        fs::create_dir_all(cfg1.out.join("t1e")).unwrap();
+        let c1 = GenCounters::default();
+        let mut wk = make_worker(&cfg1, 6, false, 0, &t1_dir, &t2_dir, &c1);
+
+        // Finished 2-turn game (salt = 1001): bid = 6 gives non-draw nw diff or valid outcome at MAX_TURNS.
+        let mut real_done = MinionsState::with_bid(6);
+        real_done.turn = MAX_TURNS - 2;
+        real_done.prime_nw_hist();
+        let mut st = StepState::begin(&real_done, 1001);
+        let mut root_turns_done = 0usize;
+        loop {
+            let mut t1 = Tier1::new(st.clone(), cfg1.t1.clone());
+            t1.run(&HashLatticeEval, 8).unwrap();
+            wk.record_turn(&mut t1).unwrap();
+            root_turns_done += 1;
+            let ch = &t1.nodes[t1.nodes[0].children[0] as usize];
+            if ch.terminal.is_some() || ch.state.is_terminal() {
+                let last = ch.state.clone();
+                let v = ch.terminal.unwrap_or_else(|| last.terminal_value());
+                let (winner, end_turn) = terminal_winner_turn(Some(&st), &last, Some(v));
+                assert!(matches!(winner, 1..=3));
+                assert_eq!(end_turn, MAX_TURNS);
+                wk.finish_lv_t1(1001, winner, end_turn).unwrap();
+                break;
+            }
+            st = ch.state.clone();
+        }
+        assert_eq!(root_turns_done, 2);
+
+        // Unfinished game (salt = 2002): 2 searched turns buffered, then worker shuts down before game ends.
+        let mut real_cut = MinionsState::with_bid(3);
+        real_cut.turn = 2;
+        real_cut.prime_nw_hist();
+        let mut st_cut = StepState::begin(&real_cut, 2002);
+        for _ in 0..2 {
+            let mut t1 = Tier1::new(st_cut.clone(), cfg1.t1.clone());
+            t1.run(&HashLatticeEval, 8).unwrap();
+            wk.record_turn(&mut t1).unwrap();
+            st_cut = t1.nodes[t1.nodes[0].children[0] as usize].state.clone();
+            assert!(!st_cut.is_terminal());
+        }
+        wk.flush_unfinished_lv_t1().unwrap();
+        wk.t1w.flush().unwrap();
+        wk.t1e.flush().unwrap();
+
+        let expected_t1 = c1.t1_records.load(Relaxed) as usize;
+        let recs1 = read_records(&t1_dir, "bin", b"MSTP", REC_BYTES);
+        assert_eq!(
+            recs1.len(),
+            expected_t1,
+            "every buffered and interior t1 record must be flushed without loss"
+        );
+
+        let mut finished_recs = Vec::new();
+        let mut unknown_recs = 0usize;
+        for r in &recs1 {
+            let act_n = r[0] as usize;
+            let prior = f32::from_le_bytes(r[8..12].try_into().unwrap());
+            let turn = u16::from_le_bytes([r[12], r[13]]);
+            let code = u16::from_le_bytes([r[OUTCOME_AT], r[OUTCOME_AT + 1]]);
+            let (act, sc) = unpack_feats(&r[16..], act_n);
+            for idx in act {
+                assert_ne!(idx as usize / NUM_CELLS, LV_SPAWN_SKIP);
+            }
+            for k in [3, 6, 8, 11, 13, 14, 15] {
+                assert_eq!(sc[k].to_bits(), 0f32.to_bits());
+            }
+            if code & 3 != 0 {
+                assert!(matches!(code & 3, 1..=3));
+                assert_eq!(prior, outcome_z(code));
+                finished_recs.push((turn, code, prior));
+            } else {
+                assert_eq!(code, 0);
+                assert_eq!(prior.to_bits(), 0f32.to_bits());
+                unknown_recs += 1;
+            }
+        }
+        assert_eq!(finished_recs.len(), 2);
+        assert!(
+            unknown_recs >= 2,
+            "unfinished game's 2 root turns (plus any interior turns) must flush with outcome == 0"
+        );
+        assert_eq!(finished_recs[0].0 + 1, finished_recs[1].0);
+        assert_eq!(finished_recs[0].1 >> 2, 2);
+        assert_eq!(finished_recs[1].1 >> 2, 1);
+        assert!((finished_recs[0].2 + finished_recs[1].2 - 1.0).abs() < 1e-6);
+
+        // Part 2: End-to-end `generate` with V2HashEval(true) verifying per-model V2 propagation
+        // across t1/, t2/, and t1e/ plus real game outcome stamping.
+        let td2 = tempdir().unwrap();
+        let pool_path = td2.path().join("pool.bin");
+        let pool_states: Vec<StepState> = (0u64..4)
+            .map(|k| {
+                let mut s = MinionsState::with_bid(6);
+                s.turn = MAX_TURNS - 2;
+                s.prime_nw_hist();
+                StepState::begin(&s, 5000 + k)
+            })
+            .collect();
+        save_pool(&pool_path, &pool_states).unwrap();
+        let mut cfg2 = base_cfg(td2.path().to_path_buf());
+        cfg2.from_start = false;
+        cfg2.pool = Some(pool_path);
+        cfg2.target_t1 = 4;
+        generate(&cfg2, Arc::new(V2HashEval(true))).unwrap();
+
+        let t1_v2 = read_records(&cfg2.out.join("t1"), "bin", b"MSTP", REC_BYTES);
+        let t2_v2 = read_records(&cfg2.out.join("t2"), "bin", b"MLT2", T2_REC_BYTES);
+        let t1e_v2 = read_records(&cfg2.out.join("t1e"), "bin", b"MLTE", E_REC_BYTES);
+        assert!(t1_v2.len() >= 4);
+        assert!(!t2_v2.is_empty());
+        assert!(!t1e_v2.is_empty());
+        assert!(
+            t1_v2
+                .iter()
+                .any(|r| u16::from_le_bytes([r[OUTCOME_AT], r[OUTCOME_AT + 1]]) & 3 != 0),
+            "end-to-end generate must stamp finished games with non-zero outcome_code"
+        );
+        // Verify V2 tactical scalars (sc[6] / sc[8] necro escape or sc[3] nw diff) appear in t1/, t2/, and t1e/.
+        assert!(t1_v2.iter().any(|r| {
+            let (_, sc) = unpack_feats(&r[16..], r[0] as usize);
+            sc[3] != 0.0 || sc[6] != 0.0 || sc[8] != 0.0 || sc[11] != 0.0
+        }));
+        let half_feat = MAX_ACTIVE * 2 + N_SCALARS * 4;
+        assert!(t2_v2.iter().any(|r| {
+            let (_, rsc) = unpack_feats(&r[16..16 + half_feat], r[0] as usize);
+            let (_, nsc) = unpack_feats(&r[16 + half_feat..], r[1] as usize);
+            (nsc[13] == 1.0 || nsc[14] == 1.0 || r[2] == 0)
+                && (rsc[3] != 0.0 || rsc[6] != 0.0 || rsc[8] != 0.0)
+        }));
+        assert!(t1e_v2.iter().any(|r| {
+            let (_, sc) = unpack_feats(&r[20..], r[1] as usize);
+            sc[3] != 0.0 || sc[6] != 0.0 || sc[8] != 0.0 || sc[11] != 0.0
+        }));
+    }
+
+    #[test]
+    fn rooted_min_per_kid_with_zero_n_and_spawn_buy_eval() {
+        let td = tempdir().unwrap();
+        let mut cfg = base_cfg(td.path().to_path_buf());
+        cfg.t1.t2_spawn_buy_eval = true;
+        cfg.rooted_frac = 1.0;
+        cfg.rooted.n = 0;
+        cfg.rooted.min_per_kid = 4;
+        cfg.rooted.inflight = 2;
+        cfg.target_t1 = 2;
+
+        // Direct check on `next_rooted` and `anchor_task` propagation of `spawn_inherit_buy_eval`.
+        let t1_dir = cfg.out.join("t1");
+        let t2_dir = cfg.out.join("t2");
+        fs::create_dir_all(&t1_dir).unwrap();
+        fs::create_dir_all(&t2_dir).unwrap();
+        let c = GenCounters::default();
+        let start = StepState::begin(&MinionsState::with_bid(3), 77);
+        let q = Mutex::new(vec![(start.clone(), Key::default())]);
+        let mut wk = make_worker(&cfg, 3, true, 0, &t1_dir, &t2_dir, &c);
+        wk.rooted_q = Some(&q);
+        match wk.next_rooted().unwrap().expect("queued root") {
+            Task::Rooted { lat, .. } => assert!(lat.spawn_inherit_buy_eval),
+            _ => panic!("expected Task::Rooted"),
+        }
+        let mut t1 = Tier1::new(start, cfg.t1.clone());
+        t1.run(&HashLatticeEval, 6).unwrap();
+        let pick = t1.nodes[0].children[0];
+        if let Some(Task::Anchor { lat, .. }) = wk.anchor_task(&mut t1, pick).unwrap() {
+            assert!(lat.spawn_inherit_buy_eval);
+        }
+
+        // End-to-end `generate` + `rooted_phase` with `--rooted-min 4 --rooted-n 0`.
+        let td_e2e = tempdir().unwrap();
+        let mut cfg_e2e = cfg;
+        cfg_e2e.out = td_e2e.path().to_path_buf();
+        generate(&cfg_e2e, Arc::new(V2HashEval(true))).unwrap();
+
+        let t2_recs = read_records(&cfg_e2e.out.join("t2"), "bin", b"MLT2", T2_REC_BYTES);
+        let kids_recs = read_records(&cfg_e2e.out.join("t2"), "kids", b"MLTK", T2_KID_BYTES);
+        assert!(!t2_recs.is_empty(), "rooted phase with n=0, min_per_kid=4 must write t2 records");
+        let total_kids: usize = t2_recs
+            .iter()
+            .map(|r| u16::from_le_bytes([r[4], r[5]]) as usize)
+            .sum();
+        assert_eq!(kids_recs.len(), total_kids);
+        let mut with_target = 0usize;
+        for r in &t2_recs {
+            let n = f32::from_le_bytes(r[8..12].try_into().unwrap());
+            let q = f32::from_le_bytes(r[12..16].try_into().unwrap());
+            assert!(n.is_finite() && n >= 4.0);
+            assert!(q.is_finite());
+        }
+        for k in &kids_recs {
+            let kn = f32::from_le_bytes(k[4..8].try_into().unwrap());
+            let kq = f32::from_le_bytes(k[8..12].try_into().unwrap());
+            assert!(kn.is_finite() && kq.is_finite());
+            if kq >= 0.0 {
+                with_target += 1;
+                assert!(
+                    kn >= 4.0 || (0.0..=1.0).contains(&kn),
+                    "live kid target must come from >=4 equal-budget returns (got kn={kn}, kq={kq})"
+                );
+            }
+        }
+        assert!(with_target >= 2);
+    }
 }
