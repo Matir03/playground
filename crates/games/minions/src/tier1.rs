@@ -275,9 +275,11 @@ pub struct T1Params {
     pub core_pool_burst: u32,
     /// Root-only 2-level `Core -> Followup` hierarchical PUCT selection.
     pub core_bandit: bool,
-    /// Per-Core prior-denominator cap in Level-2 PUCT of `core_bandit`:
-    /// `0.0` = uncapped within-Core normalization (default), `> 0.0` = fixed cap,
-    /// `< 0.0` = visit-scaled cap `|core_pdc| * sqrt(N_{C*})`.
+    /// Level-1 Core exploration constant in `core_bandit` (default `0.35`).
+    pub core_c: f32,
+    /// Optional Level-2 prior-denominator cap override in `core_bandit`:
+    /// `0.0` = use global `pri_denom_cap` (default), `> 0.0` = fixed cap,
+    /// `< 0.0` = visit-scaled cap `|core_pdc| * sqrt(N)`.
     pub core_pdc: f64,
     /// Root-only decaying `1/n_i` additive z-scored energy bonus in `select()`
     /// (`energy_1n * z(E_i) / n_i.max(1)`; 0.0 = off).
@@ -573,6 +575,7 @@ impl Default for T1Params {
             core_pool_c: 2.5,
             core_pool_burst: 0,
             core_bandit: false,
+            core_c: 0.35,
             core_pdc: 0.0,
             energy_1n: 0.0,
             reuse_p1: 0.0,
@@ -1125,9 +1128,6 @@ impl CorePoolState {
 fn core_pool_cap(core_pool_c: f32, core_visits: u32) -> usize {
     2 + (f64::from(core_pool_c.max(0.0)) * f64::from(core_visits).sqrt()).ceil() as usize
 }
-
-/// Softmax temperature over free `core_v2 in [0, 1]` for Level-1 Core priors in `core_bandit`.
-const CORE_V2_PRIOR_TAU: f64 = 0.5;
 
 pub struct Tier1 {
     pub nodes: Vec<T1Node>,
@@ -2567,39 +2567,55 @@ impl Tier1 {
     }
 
     /// Root-only 2-level `Core -> Followup` hierarchical PUCT (`T1Params::core_bandit`).
+    ///
+    /// Minimal-deviation design: Level 1 pools children into Cores (`core_key`) with
+    /// `backup_p` power-mean `Q_C`, Core prior mass share `P_C = pri_mass(C) / pri_mass_total`,
+    /// and exploration constant `core_c` (default `0.35`); Level 2 runs flat PUCT restricted
+    /// to `C*`'s members (global `sqrt(N)`, global `pri_sum`, global `pri_denom_cap` unless
+    /// overridden by `core_pdc`). Both levels respect `vl_q` (`0.0` = denominator-only VL on
+    /// `pm`-backed nodes, matching flat `bp=16`).
     fn select_core_bandit(
         &mut self,
         focused: bool,
         z_stats: Option<(f64, f64)>,
     ) -> Option<u32> {
+        let ww = self.params.widen_weight != 1.0;
+        let n_global = if focused {
+            f64::from(self.focus_counts().1)
+        } else if ww {
+            self.nodes[0].ne()
+        } else {
+            f64::from(self.nodes[0].n)
+        };
+        let sq_global = n_global.max(1.0).sqrt();
         let nd = &self.nodes[0];
         let cache = nd.cache.as_ref().expect("cache");
         let len = nd.children.len();
-        let ww = self.params.widen_weight != 1.0;
         let bp = self.params.backup_p;
-        let vl_w = if self.params.vl_q > 0.0 {
-            f64::from(self.params.vl_q)
-        } else {
-            1.0
-        };
         let c_puct = f64::from(self.params.c_puct);
+        let c_core = f64::from(self.params.core_c);
+
+        let has_miss = cache.pri_mode == PriMode::EnergyPrior && cache.pri_en_miss_cnt > 0;
+        let (e_miss, total_sum) = if has_miss {
+            let m = cache.pri_en_known_sum / cache.pri_en_known_cnt as f32;
+            let em = (f64::from(m / self.params.energy_temp) - cache.pri_max).exp();
+            (em, cache.pri_sum + f64::from(cache.pri_en_miss_cnt) * em)
+        } else {
+            (0.0, cache.pri_sum)
+        };
 
         struct CoreGroup {
-            /// `(child_idx, child_done, child_vl, q_done)` for each member.
-            members: Vec<(usize, f64, f64, f64)>,
-            n_done: f64,
-            vl: f64,
+            members: Vec<usize>,
             n_tot: f64,
+            pri_mass: f64,
             q_acc_w: f64,
             q_acc_x: f64,
             q_max: f64,
-            core_v2: Option<f32>,
         }
 
         let mut core_idx: HashMap<u64, usize, FixedState> =
             HashMap::with_hasher(FixedState::with_seed(0x6362_616e_6469_7431));
         let mut cores: Vec<CoreGroup> = Vec::new();
-        let lat = nd.lattice.as_ref();
         for i in 0..len {
             let ch = nd.children[i];
             if focused && !self.under_focus(ch) {
@@ -2607,24 +2623,17 @@ impl Tier1 {
             }
             let cn = &self.nodes[ch as usize];
             let child_n = if ww { cn.ne() } else { f64::from(cn.n) };
-            let child_vl = f64::from(cn.inflight);
-            let child_done = (child_n - child_vl).max(0.0);
-            let q_done = if let Some(pm) = cn.pm {
-                1.0 - pm
-            } else if child_done > 0.0 {
-                let w_done = cn.w - child_vl;
-                (1.0 - w_done / child_done).clamp(0.0, 1.0)
+            let child_done = (child_n - f64::from(cn.inflight)).max(0.0);
+            // Reuse `cache.sel_q_p[i]` so Level 1 honors `vl_q` identically to flat `select`:
+            // `pm.is_some()` children have zero Q damping when `vl_q == 0.0` (and exact `vl_q`
+            // damping when `vl_q > 0.0`), while unexpanded `pm.is_none()` leaves retain their
+            // standard `cn.w += 1.0` leaf virtual loss.
+            let q_i = cache.sel_q_p[i];
+            let pe = if has_miss && cache.pri_exp[i] < 0.0 {
+                e_miss
             } else {
-                (1.0 - cn.log.first().map_or(0.5, |e| f64::from(e.1))).clamp(0.0, 1.0)
+                cache.pri_exp[i]
             };
-            let v2 = cn.core_v2.filter(|v| v.is_finite()).or_else(|| {
-                if cn.prefix[2] != NONE {
-                    lat.and_then(|l| l.core_v2_of(cn.prefix[2]))
-                        .filter(|v| v.is_finite())
-                } else {
-                    None
-                }
-            });
             let gi = if let Some(&idx) = core_idx.get(&cn.core_key) {
                 idx
             } else {
@@ -2632,98 +2641,53 @@ impl Tier1 {
                 core_idx.insert(cn.core_key, idx);
                 cores.push(CoreGroup {
                     members: Vec::new(),
-                    n_done: 0.0,
-                    vl: 0.0,
                     n_tot: 0.0,
+                    pri_mass: 0.0,
                     q_acc_w: 0.0,
                     q_acc_x: 0.0,
                     q_max: f64::NEG_INFINITY,
-                    core_v2: None,
                 });
                 idx
             };
             let g = &mut cores[gi];
-            g.members.push((i, child_done, child_vl, q_done));
-            g.n_done += child_done;
-            g.vl += child_vl;
+            g.members.push(i);
             g.n_tot += child_n;
-            if g.core_v2.is_none() {
-                g.core_v2 = v2;
-            }
+            g.pri_mass += pe;
             let wt = child_done.max(1e-9);
             if bp.is_infinite() {
-                if q_done > g.q_max {
-                    g.q_max = q_done;
+                if q_i > g.q_max {
+                    g.q_max = q_i;
                 }
             } else if bp > 0.0 {
                 g.q_acc_w += wt;
-                g.q_acc_x += wt * powp(q_done.clamp(0.0, 1.0), bp);
+                g.q_acc_x += wt * powp(q_i.clamp(0.0, 1.0), bp);
             } else {
                 g.q_acc_w += wt;
-                g.q_acc_x += wt * q_done;
+                g.q_acc_x += wt * q_i;
             }
         }
         if cores.is_empty() {
             return None;
         }
 
-        // Level 1: Select Core C* via PUCT (1-core quiet root skips straight to Level 2).
+        // Level 1: Select Core C* via PUCT weighted by Core prior mass share P_C
+        // (1-core quiet root skips straight to Level 2, bit-identical to flat select).
         let best_core = if cores.len() == 1 {
             0
         } else {
-            let mut v2_cnt = 0u32;
-            let mut v2_sum = 0.0f64;
-            for g in &cores {
-                if let Some(v) = g.core_v2 {
-                    v2_cnt += 1;
-                    v2_sum += f64::from(v);
-                }
-            }
-            let mut core_pri = vec![0.0f64; cores.len()];
-            if v2_cnt > 0 {
-                let v2_mean = v2_sum / f64::from(v2_cnt);
-                let mut max_x = f64::NEG_INFINITY;
-                for g in &cores {
-                    let v = g.core_v2.map_or(v2_mean, f64::from);
-                    let x = v / CORE_V2_PRIOR_TAU;
-                    if x > max_x {
-                        max_x = x;
-                    }
-                }
-                let mut sum_e = 0.0;
-                for (gi, g) in cores.iter().enumerate() {
-                    let v = g.core_v2.map_or(v2_mean, f64::from);
-                    let e = (v / CORE_V2_PRIOR_TAU - max_x).exp();
-                    core_pri[gi] = e;
-                    sum_e += e;
-                }
-                let inv_s = 1.0 / sum_e.max(1e-30);
-                for p in &mut core_pri {
-                    *p *= inv_s;
-                }
-            } else {
-                let u = 1.0 / cores.len() as f64;
-                core_pri.fill(u);
-            }
-
-            let n_root: f64 = cores.iter().map(|g| g.n_tot).sum::<f64>().max(1.0);
-            let sq_root = n_root.sqrt();
+            let mass_sum: f64 = cores.iter().map(|g| g.pri_mass).sum::<f64>().max(1e-300);
             let mut best_gi = 0;
             let mut best_u = f64::NEG_INFINITY;
             for (gi, g) in cores.iter().enumerate() {
-                let q_done = if bp.is_infinite() {
+                let q_c = if bp.is_infinite() {
                     g.q_max.clamp(0.0, 1.0)
                 } else if bp > 0.0 {
                     inv_powp((g.q_acc_x / g.q_acc_w.max(1e-30)).max(0.0), bp)
                 } else {
                     g.q_acc_x / g.q_acc_w.max(1e-30)
                 };
-                let q_eff = if g.vl > 0.0 {
-                    (q_done * g.n_done) / (g.n_done + vl_w * g.vl).max(1e-30)
-                } else {
-                    q_done
-                };
-                let u = q_eff + c_puct * core_pri[gi] * sq_root / (1.0 + g.n_tot);
+                let p_c = g.pri_mass / mass_sum;
+                let u = q_c + c_core * p_c * sq_global / (1.0 + g.n_tot);
                 if u > best_u {
                     best_u = u;
                     best_gi = gi;
@@ -2732,63 +2696,33 @@ impl Tier1 {
             best_gi
         };
 
-        // Level 2: Select child i in C* via PUCT driven by N_{C*} with per-Core core_pdc.
+        // Level 2: Flat PUCT restricted to C*'s members (global sqrt(N), pri_sum, pdc).
         let g = &cores[best_core];
         if g.members.len() == 1 {
-            return Some(nd.children[g.members[0].0]);
+            return Some(nd.children[g.members[0]]);
         }
-        let has_miss = cache.pri_mode == PriMode::EnergyPrior && cache.pri_en_miss_cnt > 0;
-        let e_miss = if has_miss {
-            let m = cache.pri_en_known_sum / cache.pri_en_known_cnt as f32;
-            (f64::from(m / self.params.energy_temp) - cache.pri_max).exp()
-        } else {
-            0.0
-        };
-        let mut pri_sum_c = 0.0;
-        let mut pri_max_c = 0.0f64;
-        for &(idx, _, _, _) in &g.members {
-            let pe = if has_miss && cache.pri_exp[idx] < 0.0 {
-                e_miss
-            } else {
-                cache.pri_exp[idx]
-            };
-            pri_sum_c += pe;
-            if pe > pri_max_c {
-                pri_max_c = pe;
-            }
-        }
-        let pri_max_c = pri_max_c.max(1e-300);
-        let eff_count = pri_sum_c / pri_max_c;
-        let sq_c = g.n_tot.max(1.0).sqrt();
-        let capped_count = if self.params.core_pdc > 0.0 {
-            eff_count.min(self.params.core_pdc)
+        let denom_global = if self.params.core_pdc > 0.0 {
+            total_sum.min(self.params.core_pdc)
         } else if self.params.core_pdc < 0.0 {
-            eff_count.min(((-self.params.core_pdc) * sq_c).max(1.0))
+            total_sum.min(((-self.params.core_pdc) * sq_global).max(1.0))
+        } else if self.params.pri_denom_cap > 0.0 {
+            total_sum.min(self.params.pri_denom_cap)
         } else {
-            eff_count
+            total_sum
         };
-        let denom_c = (pri_max_c * capped_count).max(1e-300);
-        let scale_c = c_puct * sq_c / denom_c;
+        let scale = c_puct * sq_global / denom_global.max(1e-300);
 
         let mut best = None;
         let mut best_u = f64::NEG_INFINITY;
-        for &(idx, child_done, child_vl, q_done) in &g.members {
+        for &idx in &g.members {
             let ch = nd.children[idx];
             let pod_i = if has_miss && cache.pri_exp[idx] < 0.0 {
                 e_miss / cache.sel_denom[idx]
             } else {
                 cache.pri_over_denom[idx]
             };
-            let base_q = if child_vl > 0.0
-                && self.params.vl_q == 0.0
-                && self.nodes[ch as usize].pm.is_some()
-            {
-                (q_done * child_done) / (child_done + vl_w * child_vl).max(1e-30)
-            } else {
-                cache.sel_q_p[idx]
-            };
-            let q_i = base_q + self.root_energy_bonus(ch, z_stats);
-            let u = q_i + scale_c * pod_i;
+            let q_i = cache.sel_q_p[idx] + self.root_energy_bonus(ch, z_stats);
+            let u = q_i + scale * pod_i;
             if u > best_u {
                 best_u = u;
                 best = Some(ch);
@@ -9074,19 +9008,22 @@ mod tests {
         assert_tier1_tree_invariants(&t_ex, 60, "cpool_widen_done");
     }
 
-    /// Opus's root-only 2-level `Core -> Followup` hierarchical PUCT (`core_bandit`):
-    /// verify active multi-core search (serial & inflight=8), 2-level virtual-loss
-    /// spreading across Cores & children, `core_v2` preference, and 1-core quiet root.
+    /// Root-only 2-level `Core -> Followup` hierarchical PUCT (`core_bandit`):
+    /// verify active multi-core search, bit-identical 1-core quiet root parity with
+    /// flat `select(0)` at `inflight = 16/32`, multi-core CPU concentration gate
+    /// (`max_n / visits >= 0.85 * flat` at `inflight = 16/32`), Level-1 `P_C` prior
+    /// mass preference, and `vl_q` fidelity (`vl_q = 0.0` default vs `vl_q = 1.0`).
     #[test]
     fn tier1_core_bandit_hierarchical_puct() {
         let mut rng = ChaCha8Rng::seed_from_u64(123);
         let pos = random_opening(8, 1.0884, &mut rng).0;
 
-        // 1. Active multi-core search (serial & inflight=8; uncapped default & scaled core_pdc).
-        for (inflight, cpdc) in [(0usize, 0.0), (8, 0.0), (8, -7.5)] {
+        // 1. Active multi-core search (serial, inflight=16, inflight=32; default & scaled core_pdc).
+        for (inflight, cpdc) in [(0usize, 0.0), (16, 0.0), (32, -7.5)] {
             let p = T1Params {
                 combat_split: true,
                 core_bandit: true,
+                core_c: 0.35,
                 core_pdc: cpdc,
                 pw_c: 6.0,
                 pw_alpha: 0.5,
@@ -9107,37 +9044,177 @@ mod tests {
             );
         }
 
-        // 2. 1-core quiet root (opening turn 0 has 0 combat moves -> single Core).
-        let quiet_p = T1Params {
+        // 2. 1-core quiet root must be bit-identical to flat select(0) at inflight=16 and 32.
+        for inflight in [16usize, 32] {
+            let base_p = T1Params {
+                combat_split: true,
+                core_bandit: false,
+                core_c: 0.35,
+                core_pdc: 0.0,
+                pw_c: 1.0,
+                pw_alpha: 0.5,
+                backup_p: 16.0,
+                value_prior_tau: 100.0,
+                reuse_p: 0.25,
+                reuse_level: 2,
+                t2_take: true,
+                ..T1Params::default()
+            };
+            let mut cb_p = base_p.clone();
+            cb_p.core_bandit = true;
+            let mut t_flat = Tier1::new(StepState::begin(&MinionsState::with_bid(0), 7), base_p);
+            let mut t_cb = Tier1::new(StepState::begin(&MinionsState::with_bid(0), 7), cb_p);
+            t_flat.run_inflight(&HashLatticeEval, 200, inflight).unwrap();
+            t_cb.run_inflight(&HashLatticeEval, 200, inflight).unwrap();
+            assert_tier1_tree_invariants(&t_cb, 200, &format!("cbandit_1core_inf{inflight}"));
+            let quiet_cores: HashSet<u64> = t_cb.nodes[0]
+                .children
+                .iter()
+                .map(|&c| t_cb.nodes[c as usize].core_key)
+                .collect();
+            assert_eq!(quiet_cores.len(), 1, "turn-0 quiet root should have 1 Core");
+            let flat_dist: Vec<(u32, u32)> = t_flat.nodes[0]
+                .children
+                .iter()
+                .map(|&c| (t_flat.nodes[c as usize].sink, t_flat.nodes[c as usize].n))
+                .collect();
+            let cb_dist: Vec<(u32, u32)> = t_cb.nodes[0]
+                .children
+                .iter()
+                .map(|&c| (t_cb.nodes[c as usize].sink, t_cb.nodes[c as usize].n))
+                .collect();
+            assert_eq!(
+                cb_dist, flat_dist,
+                "1-core quiet root must be bit-identical to flat select(0) at inflight={inflight}"
+            );
+            assert_eq!(t_cb.best_child(), t_flat.best_child());
+        }
+
+        // 3. Multi-core concentration gate at inflight=16 and 32:
+        //    collect 5 genuine multi-core mid-game roots (works on both 7x7 and board10)
+        //    and assert mean(max_n / visits) for core_bandit >= 0.85 * flat.
+        let mut gate_positions = Vec::new();
+        let mut gate_rng = ChaCha8Rng::seed_from_u64(4242);
+        let probe_p = T1Params {
             combat_split: true,
-            core_bandit: true,
-            core_pdc: 0.0,
-            pw_c: 6.0,
+            pw_c: 4.0,
             pw_alpha: 0.5,
-            backup_p: 16.0,
-            value_prior_tau: 100.0,
             ..T1Params::default()
         };
-        let mut tq = Tier1::new(StepState::begin(&MinionsState::with_bid(0), 7), quiet_p);
-        tq.run_inflight(&HashLatticeEval, 80, 8).unwrap();
-        assert_tier1_tree_invariants(&tq, 80, "cbandit_1core_quiet");
-        let quiet_cores: HashSet<u64> = tq.nodes[0]
-            .children
-            .iter()
-            .map(|&c| tq.nodes[c as usize].core_key)
-            .collect();
-        assert_eq!(quiet_cores.len(), 1, "turn-0 quiet root should have 1 Core");
+        for attempt in 0..64u32 {
+            let ply = 12 + (attempt % 6) * 2;
+            let cand = random_opening(ply, 1.0884, &mut gate_rng).0;
+            let mut probe = Tier1::new(StepState::begin(&cand, 1), probe_p.clone());
+            probe.run(&HashLatticeEval, 25).unwrap();
+            let cores: HashSet<u64> = probe.nodes[0]
+                .children
+                .iter()
+                .map(|&c| probe.nodes[c as usize].core_key)
+                .collect();
+            if cores.len() >= 2 {
+                gate_positions.push(cand);
+                if gate_positions.len() == 5 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            gate_positions.len(),
+            5,
+            "expected 5 multi-core mid-game roots in gate suite"
+        );
+        let gate_visits = 250u32;
+        for inflight in [16usize, 32] {
+            let mut sum_flat_max = 0.0f64;
+            let mut sum_cb_max = 0.0f64;
+            let mut multi_core_cnt = 0usize;
+            for (idx, gpos) in gate_positions.iter().enumerate() {
+                let flat_p = T1Params {
+                    combat_split: true,
+                    core_bandit: false,
+                    core_c: 0.35,
+                    core_pdc: 0.0,
+                    pw_c: 1.0,
+                    pw_alpha: 0.5,
+                    backup_p: 16.0,
+                    value_prior_tau: 100.0,
+                    reuse_p: 0.25,
+                    reuse_level: 2,
+                    t2_take: true,
+                    ..T1Params::default()
+                };
+                let mut cb_p = flat_p.clone();
+                cb_p.core_bandit = true;
+                let seed = 100 + idx as u64;
+                let mut t_flat = Tier1::new(StepState::begin(gpos, seed), flat_p);
+                let mut t_cb = Tier1::new(StepState::begin(gpos, seed), cb_p);
+                t_flat
+                    .run_inflight(&HashLatticeEval, gate_visits, inflight)
+                    .unwrap();
+                t_cb.run_inflight(&HashLatticeEval, gate_visits, inflight)
+                    .unwrap();
+                assert_tier1_tree_invariants(
+                    &t_cb,
+                    gate_visits,
+                    &format!("cbandit_gate_p{idx}_inf{inflight}"),
+                );
+                let n_cores: HashSet<u64> = t_cb.nodes[0]
+                    .children
+                    .iter()
+                    .map(|&c| t_cb.nodes[c as usize].core_key)
+                    .collect();
+                if n_cores.len() >= 2 {
+                    multi_core_cnt += 1;
+                }
+                let flat_max = t_flat.nodes[0]
+                    .children
+                    .iter()
+                    .map(|&c| t_flat.nodes[c as usize].n)
+                    .max()
+                    .unwrap_or(0);
+                let cb_max = t_cb.nodes[0]
+                    .children
+                    .iter()
+                    .map(|&c| t_cb.nodes[c as usize].n)
+                    .max()
+                    .unwrap_or(0);
+                sum_flat_max += f64::from(flat_max) / f64::from(gate_visits);
+                sum_cb_max += f64::from(cb_max) / f64::from(gate_visits);
+            }
+            assert!(
+                multi_core_cnt >= 3,
+                "expected multi-core mid-game roots in gate suite (got {multi_core_cnt})"
+            );
+            let ratio = sum_cb_max / sum_flat_max.max(1e-9);
+            eprintln!(
+                "cbandit gate inflight={inflight} multi_core={multi_core_cnt}/{}: \
+                 cb_mean={:.3} flat_mean={:.3} ratio={ratio:.3}",
+                gate_positions.len(),
+                sum_cb_max / gate_positions.len() as f64,
+                sum_flat_max / gate_positions.len() as f64,
+            );
+            assert!(
+                ratio >= 0.85,
+                "core_bandit concentration collapsed at inflight={inflight}: \
+                 cb_mean={:.3} vs flat_mean={:.3} (ratio={ratio:.3} < 0.85)",
+                sum_cb_max / gate_positions.len() as f64,
+                sum_flat_max / gate_positions.len() as f64,
+            );
+        }
 
-        // 3. Virtual-loss spreading across 2 Cores & children under inflight=8,
-        //    plus core_v2 prior preference when Cores are tied.
+        // 4. Level-1 prior-mass share P_C preference on tied Q/N, plus vl_q fidelity:
+        //    - vl_q = 0.0 (default): honors denominator VL without smashing pm-backed Q.
+        //    - vl_q = 1.0 (explicit): spreads inflight visits across Cores and non-tied pm children.
         let p_vl = T1Params {
             combat_split: true,
             core_bandit: true,
+            core_c: 0.35,
             core_pdc: 0.0,
+            vl_q: 1.0,
             pw_c: 4.0,
             pw_alpha: 0.5,
             backup_p: 16.0,
-            value_prior_tau: 100.0,
+            value_prior_tau: 1.0,
             ..T1Params::default()
         };
         let mut tv = Tier1::new(StepState::begin(&pos, 19), p_vl);
@@ -9152,18 +9229,17 @@ mod tests {
             cn.pm = Some(0.5);
             cn.inflight = 0;
             cn.core_key = if i < 4 { 0x1111 } else { 0x2222 };
-            cn.core_v2 = Some(if i < 4 { 0.70 } else { 0.50 });
             let s = cn.sink;
-            tv.lattice_mut(0).nodes[s as usize].value = Some(0.5);
+            // Higher sink value gives Core 0x1111 larger P_C = pri_mass / mass_sum.
+            tv.lattice_mut(0).nodes[s as usize].value = Some(if i < 4 { 0.8 } else { 0.2 });
         }
         tv.nodes[0].cache = None;
-        // First pick (0 VL) must prefer higher core_v2 (Core 0x1111).
         let first = tv.select(0).unwrap();
         assert_eq!(
             tv.nodes[first as usize].core_key, 0x1111,
-            "higher core_v2 Core must be chosen first on tied Q/N"
+            "higher prior-mass Core must be chosen first on tied Q/N"
         );
-        // Simulate 8 concurrent in-flight selections with virtual_loss(c, 1.0).
+        // With vl_q = 1.0, 8 inflight picks must spread across both Cores & distinct children.
         let mut picked = Vec::new();
         for _ in 0..8 {
             let c = tv.select(0).unwrap();
@@ -9181,11 +9257,11 @@ mod tests {
         let unique_kids: HashSet<u32> = picked.iter().copied().collect();
         assert!(
             c1_hits >= 2 && c2_hits >= 2,
-            "inflight=8 VL must spread across both Cores (got {c1_hits} vs {c2_hits})"
+            "vl_q=1.0 inflight=8 must spread across both Cores (got {c1_hits} vs {c2_hits})"
         );
         assert!(
             unique_kids.len() >= 6,
-            "inflight=8 VL must spread across distinct children (got {})",
+            "vl_q=1.0 inflight=8 must spread across distinct children (got {})",
             unique_kids.len()
         );
         for c in picked {
@@ -9195,8 +9271,9 @@ mod tests {
             assert_eq!(tv.nodes[c as usize].inflight, 0);
         }
 
-        // 4. Non-tied pm=Some(0.38) vs Some(0.40) at n=20 with vl_q=0.0 (Carbon P1-a):
-        //    Level-2 VL must damp pm-backed Q so inflight visits spread instead of piling on child 0.
+        // Non-tied pm=Some(0.38) vs Some(0.40) at n=20 inside one Core:
+        // - vl_q = 0.0 (default): bit-identical to flat select(0) (denominator VL only, no pm Q damping).
+        // - vl_q = 1.0 (explicit): damps pm-backed Q and spreads to challenger k1 immediately.
         tv.nodes[0].children.truncate(2);
         let (k0, k1) = (tv.nodes[0].children[0], tv.nodes[0].children[1]);
         for (idx, (c, pm)) in [(k0, 0.38), (k1, 0.40)].into_iter().enumerate() {
@@ -9207,21 +9284,58 @@ mod tests {
             cn.pm = Some(pm);
             cn.inflight = 0;
             cn.core_key = 0x3333;
-            cn.core_v2 = Some(0.60);
+            let s = cn.sink;
+            tv.lattice_mut(0).nodes[s as usize].value = Some(0.5);
         }
+        tv.params.vl_q = 0.0;
+        tv.params.core_bandit = false;
         tv.nodes[0].cache = None;
-        let mut nt_picked = Vec::new();
+        let mut flat_vl0_picked = Vec::new();
         for _ in 0..8 {
             let c = tv.select(0).unwrap();
             tv.virtual_loss(c, 1.0);
-            nt_picked.push(c);
+            flat_vl0_picked.push(c);
         }
-        assert_eq!(nt_picked[0], k0, "stronger child (1-pm=0.62) picked first");
-        assert!(
-            nt_picked.contains(&k1),
-            "Level-2 VL must spread to 1-pm=0.60 challenger even with vl_q=0.0 (picks={nt_picked:?})"
+        for c in &flat_vl0_picked {
+            tv.virtual_loss(*c, -1.0);
+        }
+
+        tv.params.core_bandit = true;
+        tv.nodes[0].cache = None;
+        let mut cb_vl0_picked = Vec::new();
+        for _ in 0..8 {
+            let c = tv.select(0).unwrap();
+            tv.virtual_loss(c, 1.0);
+            cb_vl0_picked.push(c);
+        }
+        assert_eq!(
+            cb_vl0_picked, flat_vl0_picked,
+            "vl_q=0.0 1-core picks must match flat select(0) bit-for-bit"
         );
-        for c in nt_picked {
+        for c in &cb_vl0_picked {
+            tv.virtual_loss(*c, -1.0);
+        }
+
+        tv.params.vl_q = 1.0;
+        tv.nodes[0].cache = None;
+        let mut vl1_picked = Vec::new();
+        for _ in 0..8 {
+            let c = tv.select(0).unwrap();
+            tv.virtual_loss(c, 1.0);
+            vl1_picked.push(c);
+        }
+        assert_eq!(vl1_picked[0], k0, "stronger child (1-pm=0.62) picked first");
+        assert_eq!(
+            vl1_picked[1], k1,
+            "vl_q=1.0 must damp pm-backed Q and switch to challenger immediately (picks={vl1_picked:?})"
+        );
+        let k0_vl0 = cb_vl0_picked.iter().filter(|&&c| c == k0).count();
+        let k0_vl1 = vl1_picked.iter().filter(|&&c| c == k0).count();
+        assert!(
+            k0_vl0 > k0_vl1,
+            "vl_q=0.0 must retain stronger leader concentration than vl_q=1.0 ({k0_vl0} vs {k0_vl1})"
+        );
+        for c in vl1_picked {
             tv.virtual_loss(c, -1.0);
         }
     }
