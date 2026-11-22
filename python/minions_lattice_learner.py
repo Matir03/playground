@@ -338,20 +338,51 @@ def pos_from_res(sd):
     return sd
 
 
-def load_lenient(m, sd, what):
-    """Load a checkpoint that may predate --gpool: only global-pooling weights may be missing (they start at zero,
-    so the net computes what it did)."""
-    missing = [k for k in m.state_dict() if k not in sd]
-    assert all(".gp." in k for k in missing), (what, [k for k in missing if ".gp." not in k][:5])
+def load_lenient(m, sd, what, allow_fresh_ehead=False):
+    """Load a checkpoint that may predate --gpool (missing .gp. weights start at zero),
+    or when `allow_fresh_ehead=True`, a checkpoint whose `ehead.*` architecture differs
+    from `m`'s (mismatched `ehead.*` keys are dropped so `m.ehead` starts fresh).
+    Returns True if `ehead` started fresh."""
+    cur = m.state_dict()
+    fresh_ehead = False
+    if allow_fresh_ehead:
+        cur_e = {k: v.shape for k, v in cur.items() if k.startswith("ehead.")}
+        sd_e = {k: v.shape for k, v in sd.items() if k.startswith("ehead.")}
+        if cur_e and cur_e != sd_e:
+            sd = {k: v for k, v in sd.items() if not k.startswith("ehead.")}
+            fresh_ehead = True
+            arch = getattr(m, "energy_arch", "orig")
+            print(f"{what}: fresh {arch} ehead (dropped {len(sd_e)} mismatched ehead tensors from checkpoint)")
+    missing = [k for k in cur if k not in sd]
+    ok_missing = lambda k: ".gp." in k or (fresh_ehead and k.startswith("ehead."))
+    assert all(ok_missing(k) for k in missing), (what, [k for k in missing if not ok_missing(k)][:5])
     m.load_state_dict(sd, strict=not missing)
-    if missing:
-        print(f"{what}: {len(missing)} global-pooling tensors start at zero")
+    gp_missing = [k for k in missing if ".gp." in k]
+    if gp_missing:
+        print(f"{what}: {len(gp_missing)} global-pooling tensors start at zero")
+    return fresh_ehead
 
 
 def norm_of(path):
     """The --norm a checkpoint was trained with (its dir's meta.json; "bn" before 2026-10-28)."""
     m = os.path.join(os.path.dirname(path), "meta.json") if path else ""
     return json.load(open(m)).get("norm", "bn") if m and os.path.exists(m) else "bn"
+
+
+def energy_arch_of(path):
+    """The --energy-arch a checkpoint was trained with (its dir's meta.json, else inspect t2.pt keys; default 'orig')."""
+    if not path:
+        return "orig"
+    m = os.path.join(os.path.dirname(path), "meta.json")
+    if os.path.exists(m):
+        ea = json.load(open(m)).get("energy_arch")
+        if ea:
+            return ea
+    if os.path.exists(path):
+        sd = torch.load(path, map_location="cpu")
+        if any(k.startswith("ehead.c3.") for k in sd):
+            return "conv3x3_pool"
+    return "orig"
 
 
 def has_gpool(path):
@@ -523,10 +554,37 @@ class Trunk(nn.Module):
         return h, self.net.head(h)
 
 
+def _has_training_bn(mod):
+    return any(isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d)) and m.training for m in mod.modules())
+
+
+class Conv3x3PoolEHead(nn.Module):
+    """--energy-arch conv3x3_pool: local 3x3 spatial conv (16ch) + 4ch spatial flatten + GAP/GMP(16)
+    -> LayerNorm -> MLP(4*CELLS+32 -> 64 -> 1). Works for both 7x7 (CELLS=49) and board10 (CELLS=100),
+    emitting the exact same [B, 1] energy scalar (0 Rust/ONNX API change)."""
+
+    def __init__(self, ch):
+        super().__init__()
+        self.c3 = nn.Sequential(nn.Conv2d(ch, 16, 3, padding=1, bias=False), norm2d(16), nn.SiLU())
+        self.sp = nn.Sequential(nn.Conv2d(16, 4, 1, bias=False), norm2d(4), nn.SiLU(), nn.Flatten())
+        self.mlp = nn.Sequential(
+            nn.LayerNorm(4 * CELLS + 32),
+            nn.Linear(4 * CELLS + 32, 64),
+            nn.SiLU(),
+            nn.Linear(64, 1),
+        )
+
+    def forward(self, y):
+        z = self.c3(y)
+        feat = torch.cat([self.sp(z), z.mean(dim=(2, 3)), z.amax(dim=(2, 3))], dim=1)
+        return self.mlp(feat)
+
+
 class T2Net(nn.Module):
-    def __init__(self, c_trunk, ch, blocks, lview=False, heads=0):
+    def __init__(self, c_trunk, ch, blocks, lview=False, heads=0, energy_arch="orig"):
         super().__init__()
         self.lview = lview
+        self.energy_arch = energy_arch
         self.slots = SLOTS = LV_SLOTS if lview else globals()["SLOTS"]
         # Scalar outputs: the node value; with --lview also the input
         # position's value (tier 1) and the energy of a complete turn.
@@ -541,9 +599,14 @@ class T2Net(nn.Module):
         # --lview: the energy's own head (vfc's third output is unused), so
         # it can be trained alone (--energy-only) without moving the values.
         if lview:
-            self.ehead = nn.Sequential(
-                nn.Conv2d(ch, 4, 1, bias=False), norm2d(4), nn.ReLU(), nn.Flatten(), nn.Linear(4 * CELLS, 64), nn.ReLU(), nn.Linear(64, 1)
-            )
+            if energy_arch == "conv3x3_pool":
+                self.ehead = Conv3x3PoolEHead(ch)
+            elif energy_arch == "orig":
+                self.ehead = nn.Sequential(
+                    nn.Conv2d(ch, 4, 1, bias=False), norm2d(4), nn.ReLU(), nn.Flatten(), nn.Linear(4 * CELLS, 64), nn.ReLU(), nn.Linear(64, 1)
+                )
+            else:
+                raise ValueError(f"unknown energy_arch: {energy_arch}")
         # Start from uniform priors.
         nn.init.zeros_(self.kid.weight[:SLOTS])
         nn.init.zeros_(self.kid.bias[:SLOTS])
@@ -551,10 +614,10 @@ class T2Net(nn.Module):
     def _run_unused_head_bn(self, y, skip_vconv=False, skip_ehead=False):
         if not self.training:
             return
-        if not skip_vconv and isinstance(self.vconv[1], nn.BatchNorm2d) and self.vconv[1].training:
+        if not skip_vconv and _has_training_bn(self.vconv):
             with torch.no_grad():
                 self.vconv(y)
-        if not skip_ehead and self.lview and isinstance(self.ehead[1], nn.BatchNorm2d) and self.ehead[1].training:
+        if not skip_ehead and self.lview and _has_training_bn(self.ehead):
             with torch.no_grad():
                 self.ehead(y)
 
@@ -662,7 +725,7 @@ def translate_t2(sd, lview):
 def with_ehead(sd):
     """`T2Net.ehead` for --lview weights without one: the value head's conv,
     BatchNorm and hidden layer, and the energy row of its output layer."""
-    if "ehead.0.weight" in sd:
+    if any(k.startswith("ehead.") for k in sd):
         return sd
     sd = dict(sd)
     for k, v in list(sd.items()):
@@ -1357,8 +1420,12 @@ class ESet:
         self.cnt = host(recs["n_active"])
         _mask_inactive_(self.act, self.cnt)
         self.scal = host(recs["scalars"], np.float32)
-        self.visits = t(recs["visits"], np.float32)
-        self.q = t(recs["q"], np.float32)
+        v_np = np.ascontiguousarray(recs["visits"], dtype=np.float32)
+        q_np = np.ascontiguousarray(recs["q"], dtype=np.float32)
+        self.visits_cpu_np = v_np
+        self.q_cpu_np = q_np
+        self.visits = torch.from_numpy(v_np).to(dev)
+        self.q = torch.from_numpy(q_np).to(dev)
         self.prior = t(recs["prior"], np.float32)
         # Static values -- or, from LATGEN_ENERGY_SMOOTH data, visits beyond the first pooled over near-duplicates.
         self.sv = t(recs["sv"], np.float32)
@@ -1417,15 +1484,17 @@ class ESet:
         return self.x_cpu(r)
 
 
-ENERGY_TARGET = {"kind": "visits", "tau": 0.02, "cq_visit": 50.0, "cq_scale": 0.1}
+ENERGY_TARGET = {"kind": "visits", "tau": 0.02, "cq_visit": 50.0, "cq_scale": 0.1, "rng": np.random.default_rng(0)}
 
 
 def energy_targets(es, rows, grp, n_groups):
     """Per child its target share in its group. `visits`: visit shares.
     `value`: softmax of searched values / tau. `cq` (Gumbel MuZero's
     completed-Q policy): softmax(log prior + (cq_visit + max visits) *
-    cq_scale * q), q min-max normalized per group. Groups from records
-    without values (version 1) fall back to visit shares."""
+    cq_scale * q), q min-max normalized per group. `boltz_ver_neg` /
+    `pairwise_ver` use their compact subset path in `energy_loss`, and report
+    standard full-group Boltzmann `softmax(q / tau)` here (e.g. in `holdout`).
+    Groups from records without values (version 1) fall back to visit shares."""
     with _fp32():
         dev = rows.device
         n = es.visits[rows]
@@ -1449,7 +1518,7 @@ def energy_targets(es, rows, grp, n_groups):
         q = es.q[rows]
         bad = torch.zeros(n_groups, device=dev).index_add_(0, grp, torch.isnan(q).float()) > 0
         q = torch.nan_to_num(q, nan=0.0)
-        if kind == "value":
+        if kind in ("value", "boltz_ver_neg", "pairwise_ver"):
             score = q / ENERGY_TARGET["tau"]
         else:
             big = torch.full((n_groups,), -1e30, device=dev)
@@ -1462,6 +1531,52 @@ def energy_targets(es, rows, grp, n_groups):
             score = lp + sigma * qn
         t = torch.exp(group_log_softmax(score, grp, n_groups))
         return torch.where(bad[grp], vis, t)
+
+
+def _energy_subset_batch(es, g_cpu, kind, rng):
+    """Pre-select verified (`visits >= 2`) + up to 48 bad unverified (`visits < 2`,
+    `q < max_ver_q - 0.02`, or lowest-q fallback for `pairwise_ver`) children per group
+    BEFORE `T2Net.forward_energy` (3.5x-5x fewer rows/step; exact `minions_energy_lab.py` rules)."""
+    g_list = g_cpu.tolist()
+    child_np = es.child_cpu.numpy()
+    off_np = es.off_cpu.numpy()
+    nk_np = es.nkids_cpu.numpy()
+    v_np = es.visits_cpu_np
+    q_np = es.q_cpu_np
+    kept_g, counts, nvers, rows_parts = [], [], [], []
+    is_pair = kind == "pairwise_ver"
+    for gi in g_list:
+        nk = int(nk_np[gi])
+        if nk < 2:
+            continue
+        o = int(off_np[gi])
+        rg = child_np[o : o + nk]
+        qg = q_np[rg]
+        vg = v_np[rg]
+        valid = ~np.isnan(qg)
+        vi = rg[valid & (vg >= 2.0)]
+        if len(vi) < 2:
+            continue
+        if is_pair and len(vi) > 96:
+            vi = rng.choice(vi, size=96, replace=False)
+        q_vi = q_np[vi]
+        if is_pair and float(q_vi.max() - q_vi.min()) <= 0.015:
+            continue
+        ui = rg[valid & (vg < 2.0)]
+        bad_u = ui[q_np[ui] < float(q_vi.max()) - 0.02] if len(ui) > 0 else ui
+        if len(bad_u) > 48:
+            bad_u = rng.choice(bad_u, size=48, replace=False)
+        elif is_pair and len(bad_u) == 0 and len(ui) > 0:
+            k_take = min(48, len(ui))
+            bad_u = ui[np.argpartition(q_np[ui], k_take - 1)[:k_take]] if len(ui) > k_take else ui
+        rows_g = np.concatenate([vi, bad_u]) if len(bad_u) > 0 else vi
+        kept_g.append(gi)
+        counts.append(len(rows_g))
+        nvers.append(len(vi))
+        rows_parts.append(rows_g)
+    if not kept_g:
+        return torch.empty(0, dtype=torch.int64), [], [], []
+    return torch.tensor(kept_g, dtype=torch.int64), counts, nvers, rows_parts
 
 
 def energy_chunks(cnt, max_kids):
@@ -1541,30 +1656,41 @@ def energy_sharpness(trunk, t2, es, g, max_kids=None):
 
 
 def energy_loss(trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale=None, amp_ctx=None, scaler=None):
-    """Cross-entropy of the softmax over each group's children's energies
-    against their targets (`energy_targets`); and its floor (the targets'
-    entropy).
+    """Energy head loss over groups `g` (`energy_targets`, or compact verified+negatives
+    subset path for `boltz_ver_neg` / `pairwise_ver`, cutting T2Net rows 3.5x-5x);
+    and its floor (the targets' entropy, 0 for `pairwise_ver`).
 
     `max_kids`: tier 2 runs over chunks of whole groups of at most that many
-    children. The softmax is per group, so the loss is unchanged; in training
-    mode only BatchNorm's batch statistics differ. `backward_scale`: each
-    chunk's share of backward_scale * ce is back-propagated as soon as it is
-    computed, so only one chunk's activations are held, and the returned ce is
-    detached. Trunk gradients are accumulated into `h_grad` and back-propagated
-    through `trunk` ONCE after the chunk loop (exact chain rule, avoiding
-    N_chunks redundant trunk backwards). c16 widening raised children per group
-    from 18 to 85 (64 groups: 5.5k children a step, ~6.5 GB; 2026-10-14)."""
+    children. The loss is per group, so chunking is exact; in training mode
+    only BatchNorm's batch statistics differ. `backward_scale`: each chunk's
+    share of backward_scale * ce is back-propagated as soon as it is computed,
+    so only one chunk's activations are held, and the returned ce is detached.
+    Trunk gradients are accumulated into `h_grad` and back-propagated through
+    `trunk` ONCE after the chunk loop (exact chain rule, avoiding N_chunks
+    redundant trunk backwards)."""
     g_cpu = g.cpu() if g.device.type != "cpu" else g
     dev = es.visits.device
     if len(g_cpu) == 0:
         z = torch.zeros((), device=dev)
         return z, z
     ctx = amp_ctx if amp_ctx is not None else _fp32
+    kind = ENERGY_TARGET["kind"]
+    use_subset = kind in ("boltz_ver_neg", "pairwise_ver")
+    if use_subset:
+        rng = ENERGY_TARGET.get("rng")
+        if rng is None:
+            rng = np.random.default_rng()
+        g_cpu, counts, nvers, rows_parts = _energy_subset_batch(es, g_cpu, kind, rng)
+        if len(g_cpu) == 0:
+            z = torch.zeros((), device=dev)
+            return z, z
+        cnt_cpu = torch.tensor(counts, dtype=torch.int64)
+    else:
+        cnt_cpu = es.nkids_cpu[g_cpu]
     rx = es.x_cpu(es.root_cpu[g_cpu])
     with torch.set_grad_enabled(grad_trunk and torch.is_grad_enabled()):
         with ctx():
             h = trunk.forward_trunk(rx) if hasattr(trunk, "forward_trunk") else trunk(rx)[0]
-    cnt_cpu = es.nkids_cpu[g_cpu]
     ng = max(len(g_cpu), 1)
     ranges = energy_chunks(cnt_cpu, max_kids) if max_kids else [(0, len(g_cpu))]
     decouple_trunk = backward_scale is not None and grad_trunk and torch.is_grad_enabled() and h.requires_grad
@@ -1574,9 +1700,15 @@ def energy_loss(trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale
     hf = torch.zeros((), device=dev)
     for a, b in ranges:
         gc_cpu, cc_cpu = g_cpu[a:b], cnt_cpu[a:b]
-        grp_cpu, rows_cpu = _energy_chunk_rows_cpu(es, gc_cpu, cc_cpu)
-        if len(rows_cpu) == 0:
-            continue
+        if use_subset:
+            grp_cpu = torch.repeat_interleave(torch.arange(b - a, dtype=torch.int64), cc_cpu)
+            if len(grp_cpu) == 0:
+                continue
+            rows_cpu = torch.from_numpy(np.concatenate(rows_parts[a:b]).astype(np.int64, copy=False))
+        else:
+            grp_cpu, rows_cpu = _energy_chunk_rows_cpu(es, gc_cpu, cc_cpu)
+            if len(rows_cpu) == 0:
+                continue
         grp_dev = grp_cpu.to(dev, non_blocking=True)
         rows_dev = rows_cpu.to(dev, non_blocking=True)
         planes, scal = es.planes_scal_cpu(rows_cpu)
@@ -1584,10 +1716,51 @@ def energy_loss(trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale
         with ctx():
             e = t2.forward_energy(h_in, grp_dev, planes, scal)
         with _fp32():
-            lp = group_log_softmax(e, grp_dev, b - a)
-            tgt = energy_targets(es, rows_dev, grp_dev, b - a)
-            c_ce = -(tgt * lp).sum() / ng
-            c_hf = -(tgt * torch.log(tgt.clamp(min=1e-9))).sum() / ng
+            if kind == "boltz_ver_neg":
+                is_neg_np = np.empty(len(rows_cpu), dtype=np.float32)
+                lo = 0
+                for cnt_k, nv_k in zip(counts[a:b], nvers[a:b]):
+                    is_neg_np[lo : lo + nv_k] = 0.0
+                    is_neg_np[lo + nv_k : lo + cnt_k] = 1.0
+                    lo += cnt_k
+                is_neg_dev = torch.from_numpy(is_neg_np).to(dev, non_blocking=True)
+                q_sub = es.q[rows_dev].float() - 0.01 * is_neg_dev
+                lp = group_log_softmax(e, grp_dev, b - a)
+                tgt = torch.exp(group_log_softmax(q_sub / ENERGY_TARGET["tau"], grp_dev, b - a))
+                c_ce = -(tgt * lp).sum() / ng
+                c_hf = -(tgt * torch.log(tgt.clamp(min=1e-9))).sum() / ng
+            elif kind == "pairwise_ver":
+                q_all = es.q[rows_dev].float()
+                e_all = e.float()
+                c_ce = e_all.new_tensor(0.0)
+                lo = 0
+                for cnt_k, nv_k in zip(counts[a:b], nvers[a:b]):
+                    hi = lo + cnt_k
+                    eg = e_all[lo:hi]
+                    qg = q_all[lo:hi]
+                    lo = hi
+                    qv, ev = qg[:nv_k], eg[:nv_k]
+                    dq = qv[:, None] - qv[None, :]
+                    de = ev[:, None] - ev[None, :]
+                    w = torch.where(dq > 0.015, dq, 0.0)
+                    loss_vv = (w * F.softplus(-de)).sum() / w.sum().clamp(min=1e-6)
+                    if nv_k < cnt_k:
+                        dq2 = qv[:, None] - qg[nv_k:][None, :]
+                        de2 = ev[:, None] - eg[nv_k:][None, :]
+                        w2 = torch.where(dq2 > 0.04, dq2, 0.0)
+                        w2_sum = w2.sum()
+                        loss_vu = (w2 * F.softplus(-de2)).sum() / w2_sum.clamp(min=1e-6)
+                        lg_k = torch.where(w2_sum > 0, 0.7 * loss_vv + 0.3 * loss_vu, loss_vv)
+                    else:
+                        lg_k = loss_vv
+                    c_ce = c_ce + lg_k
+                c_ce = c_ce / ng
+                c_hf = e_all.new_tensor(0.0)
+            else:
+                lp = group_log_softmax(e, grp_dev, b - a)
+                tgt = energy_targets(es, rows_dev, grp_dev, b - a)
+                c_ce = -(tgt * lp).sum() / ng
+                c_hf = -(tgt * torch.log(tgt.clamp(min=1e-9))).sum() / ng
         if backward_scale is not None and c_ce.requires_grad:
             loss_chunk = backward_scale * c_ce
             if scaler is not None and scaler.is_enabled():
@@ -1635,12 +1808,16 @@ def main():
     ap.add_argument("--t1-node", action="store_true", help="--lview: export tier 1 as the node value at the root (as --t1-from-t2) instead of the position-value output")
     ap.add_argument("--teacher", help="an old-view lattice net dir (net.pt, t2.pt, meta.json): tier-2 targets are its outputs on the same nodes (records need --teacher-view .old files); the position value learns its tier-1 value")
     ap.add_argument("--energy-weight", type=float, default=1.0)
-    ap.add_argument("--energy-target", choices=["visits", "visits1", "smooth", "value", "cq"], default="visits", help="energy targets over a turn start's tier-1 children: visit shares (visits1: without each child's first visit), softmax(value / --energy-tau), or completed-Q (Gumbel)")
+    ap.add_argument("--energy-arch", choices=("orig", "conv3x3_pool"), default=None,
+                    help="T2Net.ehead architecture (default: --init dir's meta.json energy_arch, else orig)")
+    ap.add_argument("--energy-target", choices=["visits", "visits1", "smooth", "value", "cq", "boltz_ver_neg", "pairwise_ver"], default="visits",
+                    help="energy targets over a turn start's tier-1 children: visit shares (visits1: without each child's first visit), softmax(value / --energy-tau), completed-Q (Gumbel), boltz_ver_neg (verified n>=2 + up to 48 bad n<2 negatives), or pairwise_ver (verified-vs-verified + verified-vs-bad-unverified logistic ranking)")
     ap.add_argument("--energy-tau", type=float, default=0.02)
     ap.add_argument("--energy-batch", type=int, default=64, help="energy groups per step")
     ap.add_argument("--energy-chunk-kids", type=int, default=2048, help="tier 2 runs the energy batch in chunks of whole groups with at most this many children, back-propagating each (same loss; bounds VRAM; 0 = one pass)")
     ap.add_argument("--energy-min-group-visits", type=int, default=0, help="train and report energy only on groups whose children's visits total at least this (e.g. 800: searched roots only)")
-    ap.add_argument("--energy-only", action="store_true", help="train the energy head (T2Net.ehead) alone, on the energy loss, with everything else frozen and BatchNorm statistics fixed (the other outputs stay exactly as they were); steps = --epochs passes over the energy groups")
+    ap.add_argument("--energy-only", action="store_true", help="train the energy head (T2Net.ehead) alone, on the energy loss, with trunk/body frozen (ehead's own BatchNorm trains and re-calibrates before save; the other outputs stay exactly as they were); steps = --epochs passes over the energy groups")
+    ap.add_argument("--energy-bn-recal", type=int, default=100, help="cumulative BatchNorm re-estimate batches for t2.ehead alone when --energy-only or fresh ehead under --freeze-bn (0 = off)")
     ap.add_argument("--energy-recal-kids", type=int, default=0, help="the same for the BatchNorm re-estimate (no gradients; 0 = one pass)")
     ap.add_argument("--energy-recal-batch", type=int, default=0,
                     help="energy groups per BatchNorm re-estimate pass (0 = --energy-batch); large-tree groups (~700 children) need fewer")
@@ -1691,11 +1868,11 @@ def main():
     args = ap.parse_args()
     if not (0.0 <= args.outcome_weight <= 1.0):
         sys.exit(f"--outcome-weight must be in [0, 1], got {args.outcome_weight}")
-    if args.energy_target == "value" and args.energy_tau <= 0.0:
-        sys.exit(f"--energy-tau must be > 0 with --energy-target value, got {args.energy_tau}")
+    if args.energy_target in ("value", "boltz_ver_neg") and args.energy_tau <= 0.0:
+        sys.exit(f"--energy-tau must be > 0 with --energy-target {args.energy_target}, got {args.energy_tau}")
     globals().update(VALUE_LOSS=args.value_loss, MSE_SCALE=args.mse_scale)
     torch.manual_seed(args.seed)
-    ENERGY_TARGET.update(kind=args.energy_target, tau=args.energy_tau)
+    ENERGY_TARGET.update(kind=args.energy_target, tau=args.energy_tau, rng=np.random.default_rng(args.seed + 1337))
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     amp_mode = args.amp
     if amp_mode == "auto":
@@ -1753,9 +1930,13 @@ def main():
     trunk = Trunk(net1).to(dev)
     c_trunk = net1.stem[0].out_channels
     ch, blocks, heads = parse_arch(args.arch)
-    t2 = T2Net(c_trunk, ch, blocks, args.lview, heads).to(dev)
+    energy_arch = args.energy_arch or energy_arch_of(args.init or (os.path.join(args.average[0], "t2.pt") if args.average else ""))
+    if args.lview and energy_arch != "orig":
+        print(f"energy_arch: {energy_arch}")
+    t2 = T2Net(c_trunk, ch, blocks, args.lview, heads, energy_arch=energy_arch).to(dev)
+    fresh_ehead = args.lview and not bool(args.init)
     if args.init:
-        load_lenient(t2, translate_t2(torch.load(args.init, map_location=dev), args.lview), "tier 2")
+        fresh_ehead = load_lenient(t2, translate_t2(torch.load(args.init, map_location=dev), args.lview), "tier 2", allow_fresh_ehead=args.lview)
     if lview_v2:
         if args.t1 and not lview_v2_of(args.t1) and hasattr(net1, "stem"):
             z1 = zero_v2_dead_channels(net1=net1)
@@ -1822,6 +2003,7 @@ def main():
         if args.lview:
             extra_meta["energy_target"] = args.energy_target
             extra_meta["energy_tau"] = args.energy_tau
+            extra_meta["energy_arch"] = energy_arch
         if use_amp:
             extra_meta["amp"] = amp_mode
         with open(os.path.join(args.out, "meta.json"), "w") as f:
@@ -1903,7 +2085,7 @@ def main():
         tn1 = build_t1(tm["t1_arch"]).to(dev)
         load_lenient(tn1, torch.load(os.path.join(args.teacher, "net.pt"), map_location=dev), "teacher tier 1")
         tch, tbl, thd = parse_arch(tm["arch"])
-        tt2 = T2Net(tn1.stem[0].out_channels, tch, tbl, True, thd).to(dev)
+        tt2 = T2Net(tn1.stem[0].out_channels, tch, tbl, True, thd, energy_arch=tm.get("energy_arch", "orig")).to(dev)
         _sl.NORM = student_norm
         load_lenient(tt2, translate_t2(torch.load(os.path.join(args.teacher, "t2.pt"), map_location=dev), True), "teacher tier 2")
         ds.teacher = (Trunk(tn1).eval(), tt2.eval())
@@ -2302,12 +2484,17 @@ def main():
     trunk.train(not args.freeze_trunk)
     t2.train()
     bn_all = [m for m in list(net1.modules()) + list(t2.modules()) if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d))]
+    ehead_bns = [m for m in t2.ehead.modules() if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d))] if args.lview else []
+    train_ehead_bn = bool(ehead_bns) and (args.energy_only or fresh_ehead)
     if args.freeze_bn:
         for m in bn_all:
             m.eval()
     if args.energy_only:
         trunk.eval()
         t2.eval()
+    if train_ehead_bn:
+        for m in ehead_bns:
+            m.train()
     bn_frozen_in_trunk = args.freeze_bn or _sl.NORM != "bn" or args.freeze_trunk
 
     def cdf_val():
@@ -2354,7 +2541,7 @@ def main():
     mods = {k: m for k, m in (("net1", net1), ("t2", t2), ("cdf", cdf), ("cdf2", cdf2), ("rank", rank)) if m is not None}
     sig = {"steps": steps, "batch": args.batch, "seed": args.seed, "lr": args.lr, "t1_arch": args.t1_arch, "arch": args.arch,
            "norm": _sl.NORM, "gpool": _sl.GPOOL, "lview_v2": lview_v2, "t1_trunk": args.t1_trunk, "outcome_weight": args.outcome_weight,
-           "energy_target": args.energy_target, "energy_tau": args.energy_tau, "amp": amp_mode,
+           "energy_arch": energy_arch, "energy_target": args.energy_target, "energy_tau": args.energy_tau, "amp": amp_mode,
            "data": [os.path.abspath(d) for d in args.data], "t2_sub": args.t2_sub, "teacher": args.teacher}
     start = 0
     if args.ckpt_every > 0 and os.path.exists(ckpt):
@@ -2460,7 +2647,7 @@ def main():
                 l1 = torch.zeros((), device=dev)
         le = torch.zeros((), device=dev)
         # Energy chunks back-propagate as they go (with single trunk backward at the end).
-        if es is not None and len(tre_cpu):
+        if es is not None and len(tre_cpu) and args.energy_weight > 0:
             eg_b = tre_cpu[torch.randint(len(tre_cpu), (args.energy_batch,))]
             le, _ = energy_loss(trunk, t2, es, eg_b, not (args.freeze_trunk or args.t2_detach),
                                 max_kids=args.energy_chunk_kids, backward_scale=args.energy_weight,
@@ -2559,6 +2746,37 @@ def main():
                 for k, v in sd.items():
                     if v.dtype.is_floating_point:
                         v.mul_(1 - a).add_(w0[pre + k], alpha=a)
+    if train_ehead_bn and (args.energy_only or args.freeze_bn or args.bn_recal == 0) and es is not None and len(tre_cpu) and not args.average and args.energy_bn_recal > 0:
+        # Cumulative BatchNorm re-estimate for t2.ehead ONLY (trunk & t2 body stay strictly in eval mode).
+        mods_ = list(trunk.modules()) + list(t2.modules())
+        modes_ = [m.training for m in mods_]
+        trunk.eval()
+        t2.eval()
+        for m in ehead_bns:
+            m.reset_running_stats()
+            m.momentum = None
+            m.train()
+        recal_kids = args.energy_chunk_kids or 2048
+        avg_k = max(float(es.nkids_cpu[tre_cpu].float().mean().item()), 1.0)
+        g_per_step = max(1, min(len(tre_cpu), int(round(recal_kids / avg_k))))
+        with torch.no_grad(), _fp32():
+            for _ in range(args.energy_bn_recal):
+                gb_cpu = tre_cpu[torch.randint(len(tre_cpu), (g_per_step,))]
+                he = trunk.forward_trunk(es.x_cpu(es.root_cpu[gb_cpu]))
+                cnt_cpu = es.nkids_cpu[gb_cpu]
+                for a, b_ in energy_chunks(cnt_cpu, recal_kids):
+                    gc_cpu, cc_cpu = gb_cpu[a:b_], cnt_cpu[a:b_]
+                    grp_cpu, rows_cpu = _energy_chunk_rows_cpu(es, gc_cpu, cc_cpu)
+                    if len(rows_cpu) == 0:
+                        continue
+                    grp_dev = grp_cpu.to(dev, non_blocking=True)
+                    planes, scal = es.planes_scal_cpu(rows_cpu)
+                    t2.forward_energy(he[a:b_], grp_dev, planes, scal)
+        for m in ehead_bns:
+            m.momentum = 0.1
+        for m, t_ in zip(mods_, modes_):
+            m.training = t_
+        print(f"ehead BatchNorm statistics re-estimated over {args.energy_bn_recal} batches ({g_per_step} groups/batch)")
     final = holdout()
     print("holdout after:", json.dumps(final))
     mem("holdout after")
