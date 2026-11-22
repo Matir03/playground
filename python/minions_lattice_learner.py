@@ -1225,7 +1225,7 @@ def main():
     ap.add_argument("--value-prior-tau", type=float, default=0.0, help="export with value-based search priors at this temperature (lattice.json); the prior head is then unused")
     ap.add_argument("--lview", action="store_true", help="lattice-view records (lview.rs): per-kind output slots, a position-value output (tier 1 reads it) and an energy output trained on t1e/ groups")
     ap.add_argument("--lview-v2", action="store_true", help="lattice-view v2 encoding (plane 24 spawn-skip, stage/net-worth/necro-escape/gy scalars); auto-preserved whenever input checkpoint meta.json/lattice.json has lview_v2: true")
-    ap.add_argument("--outcome-weight", type=float, default=0.0, help="blend weight in [0, 1] on real game outcome loss for t1 records with reserved bit 0 set (offset-8 f32 holds z in [0, 1]); legacy records with reserved bit 0 == 0 use search target only")
+    ap.add_argument("--outcome-weight", type=float, default=0.0, help="blend weight in [0, 1] on real game outcome loss for t1 records stamped with stepsp::outcome_code at offset 14 (bits 0-1: 1=loss 0.0, 2=draw 0.5, 3=win 1.0; 0=unknown/legacy uses search target only)")
     ap.add_argument("--t1-trunk", action="store_true", help="tier 1 is the trunk's own value head, trained on the tier-1 targets alone (not the tier-2 node value, whose rooted records carry best-completion targets); overrides --t1-node / --lview's position value for export")
     ap.add_argument("--t1-node", action="store_true", help="--lview: export tier 1 as the node value at the root (as --t1-from-t2) instead of the position-value output")
     ap.add_argument("--teacher", help="an old-view lattice net dir (net.pt, t2.pt, meta.json): tier-2 targets are its outputs on the same nodes (records need --teacher-view .old files); the position value learns its tier-1 value")
@@ -1505,12 +1505,11 @@ def main():
     r1 = r1[keep]
     xs1 = SparseSet(r1, dev)
     ys1 = torch.from_numpy(r1["target"].astype(np.float32)).to(dev)
-    # latgen.rs lview t1 records: offset-14 u16 (REC_DTYPE "outcome") bit 0 marks that
-    # offset-8 f32 (REC_DTYPE "prior") stores the real game outcome z in [0, 1] from the mover's POV.
-    has_out1 = torch.from_numpy((r1["outcome"] & 1) != 0).to(dev)
-    out1 = torch.from_numpy(r1["prior"].astype(np.float32)).to(dev)
-    if bool(has_out1.any()):
-        assert bool(torch.isfinite(out1[has_out1]).all()), "non-finite t1 game outcome"
+    # Unified stepsp::outcome_code at offset 14 (REC_DTYPE "outcome"): bits 0-1 encode
+    # 0 = unknown/legacy/unfinished, 1 = loss (0.0), 2 = draw (0.5), 3 = win (1.0).
+    out1_np, has_out1_np = _sl.outcome_value(r1)
+    has_out1 = torch.from_numpy(has_out1_np).to(dev)
+    out1 = torch.from_numpy(out1_np).to(dev)
     if bool(has_out1.any()) or args.outcome_weight > 0.0:
         n_out = int(has_out1.sum().item())
         print(f"t1 outcomes: {n_out} of {len(r1)} records ({n_out / max(len(r1), 1):.1%}) carry real game outcomes (outcome_weight={args.outcome_weight})")
