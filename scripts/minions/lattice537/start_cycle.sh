@@ -16,7 +16,10 @@ source $D/cycle_pw; export PW_C PW_ALPHA
 # 2026-10-15 12:40 (user): self-play with the newest chain net every generation (SP_CHAMP=0), not the
 # gated champion: the n512 chain's nets are level with 660 (gate 972 0.516) and fresher data is more diverse.
 # Gates still run (GATE_EVERY) and still set the champion, which no longer plays self-play.
-export GEN_SECS=0 LR=3e-4 EPOCHS=0.5 SP_CHAMP=0 MIN_WINDOW=2 T2M_ONLY=0 RESET_MIN=0
+export GEN_SECS=${GEN_SECS:-0} LR=${LR:-3e-4} EPOCHS=${EPOCHS:-0.5} SP_CHAMP=${SP_CHAMP:-0} MIN_WINDOW=${MIN_WINDOW:-2} T2M_ONLY=${T2M_ONLY:-0} RESET_MIN=${RESET_MIN:-0}
+# Item 1 (2026-11-21): --even-bid target 0.60 eliminates the 74-78% Blue bias in gate/eval matches.
+export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.60}
+if [ -n "${DATA_MIN_GEN:-}" ]; then export DATA_MIN_GEN; fi
 # 2026-10-18 (user): energy trains on searched roots only (--energy-min-group-visits 800; self-play
 # writes root groups only, --energy-min-visits 0): interior turns under ~256 visits have one visit per
 # child under c16 widening, so 87% of groups had uniform targets and the energy learned flat logits.
@@ -31,7 +34,34 @@ export GEN_SECS=0 LR=3e-4 EPOCHS=0.5 SP_CHAMP=0 MIN_WINDOW=2 T2M_ONLY=0 RESET_MI
 # gain, cdfparam/fit.py), early-stopped on held-out records within each training (--cdf-eval-every 20), for the
 # tier-1 target (cdf_sh4.pt) and per tier-2 child (--cdf2, cdf2_sh4.pt). Both start fresh (new files).
 # --freeze-bn (2026-11-15, user): frozen BN beat the --bn-recal 200 re-estimate 0.586 over 128 games (arch.sh J1, 10-28).
-export LEARN_FLAGS="--lview --t1-node --energy-weight 0.2 --energy-min-group-visits 800 --cdf --cdf2 --value-loss mse --freeze-bn"
+# Section 5 training upgrades (all env-overridable): lview_v2, global pooling bias, 8-block --t1-trunk,
+# and real game outcome blending (--outcome-weight 0.2).
+# NOTE on T1_TRUNK=1: warm-fitting ValueHead (1x1->8 conv) on frozen 8-block trunk shifts Tier-1 outputs by
+# ~0.04 MAE vs gen1356's 14-block t2 root value (though MAE_vs_t1 is competitive). A/B test the --t1-trunk
+# seed against gen1356 before relying on it, or set T1_TRUNK=0 (--t1-node, with prepare_v2_resume.py --t1-node)
+# for exact 0.0000 step-0 Tier-1 function preservation.
+LVIEW_V2=${LVIEW_V2:-1}
+GPOOL=${GPOOL:-1}
+T1_TRUNK=${T1_TRUNK:-1}
+OUTCOME_WEIGHT=${OUTCOME_WEIGHT:-0.2}
+# Clean Boltzmann bp=16 energy targets: softmax(Q / tau) over searched root children (t1e q values).
+ENERGY_TARGET=${ENERGY_TARGET:-value}
+ENERGY_TAU=${ENERGY_TAU:-0.05}
+if [ -z "${LEARN_FLAGS+x}" ]; then
+  LEARN_FLAGS="--lview"
+  if [ "$LVIEW_V2" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --lview-v2"; fi
+  if [ "$GPOOL" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --gpool"; fi
+  if [ "$T1_TRUNK" = 1 ]; then
+    LEARN_FLAGS="$LEARN_FLAGS --t1-trunk"
+  else
+    LEARN_FLAGS="$LEARN_FLAGS --t1-node"
+  fi
+  if [ "$OUTCOME_WEIGHT" != 0 ] && [ "$OUTCOME_WEIGHT" != "0.0" ]; then
+    LEARN_FLAGS="$LEARN_FLAGS --outcome-weight $OUTCOME_WEIGHT"
+  fi
+  LEARN_FLAGS="$LEARN_FLAGS --energy-weight 0.2 --energy-target $ENERGY_TARGET --energy-tau $ENERGY_TAU --energy-min-group-visits 800 --cdf --cdf2 --value-loss mse --freeze-bn"
+fi
+export LEARN_FLAGS
 # 2026-10-14 23:45 (user): tier-2 phase descents per node 128 -> 512 (budget 16000 expansions).
 # 2026-10-15 00:30 (user): --rooted-secs 900 -> 2400: at n 512 the phase searches ~6.7 nodes/s, and gen 969
 # dropped 7204 of 13777 nodes at 900 s. 2400 s covers ~16k nodes (long generations are fine).
@@ -39,7 +69,12 @@ export LEARN_FLAGS="--lview --t1-node --energy-weight 0.2 --energy-min-group-vis
 # 7.9-9.9k in 800 s), and the tier-2 phase searches 3 nodes per tier-1 record (27k), drawn at random from
 # every path node (--rooted-frac 1.0; the old frac 0.5 queued ~3.0 per record, and 2400 s dropped ~3.5k of them).
 # 2026-10-16 09:30 (user): 3 -> 2 tier-2 nodes per tier-1 record (18k; tier 2 was 69% of a ~67 min gen).
-export T2_RECORDS="--target-t1 9000 --rooted-frac 1.0 --rooted-per-t1 2 --rooted-secs 0 --rooted-n 512 --rooted-budget 16000"
+# Section 5 Item 5c: equal-budget rooted t2 targets (--rooted-min 16 --rooted-n 0 --rooted-budget 16000;
+# 16 descents per live kid, ~1.0-1.1x old n=512 cost without prior-echo bias).
+ROOTED_MIN=${ROOTED_MIN:-16}
+ROOTED_N=${ROOTED_N:-0}
+ROOTED_BUDGET=${ROOTED_BUDGET:-16000}
+export T2_RECORDS="${T2_RECORDS:---target-t1 9000 --rooted-frac 1.0 --rooted-per-t1 2 --rooted-secs 0 --rooted-min $ROOTED_MIN --rooted-n $ROOTED_N --rooted-budget $ROOTED_BUDGET}"
 # 2026-10-18 (user): t2m targets weight each distinct complete turn a rooted search reached by
 # softmax(energy) (--rooted-energy-temp 1) instead of every descent equally: the equal mean over the
 # 512 descents overweighted bad turns. Restarted from gen 660 with its energy head retrained alone on
@@ -66,14 +101,77 @@ else
   export BIG_SECS=0
 fi
 # 2026-11-03 (user): quickp + rp2 is THE base tier-2 framework for the cycle and all research -> default qprp2.
+# Note: use '+' (not ',') inside t1x=...: steps-match splits --b on commas (main.rs:1818, 3038).
 if [ "${SEARCH:-qprp2}" = qprp2 ]; then
   # 2026-11-03 (user): take (hard exclusion of returned turns) fully enabled in all contexts: --t2-take / t1x take=1
   # 2026-11-04 (user): reuse probability 0.5 -> 0.25 (tput13-15: +8.5% t1 turns; night71/72: 0.535 +- 0.031 vs 0.5 at
   # equal visits over 4 seeds, 7-13% less time per turn)
-  export SEARCH_FLAGS="--quick --quick-visited-plain --reuse-p 0.25 --reuse-level 2 --t2-take" SEARCH_SPEC="quickp:" SEARCH_T1X=",rp=0.25,rl=2,take=1"
+  SEARCH_FLAGS="--quick --quick-visited-plain --reuse-p 0.25 --reuse-level 2 --t2-take"
+  SEARCH_SPEC="quickp:"
+  SEARCH_T1X="+rp=0.25+rl=2+take=1"
 else
-  export SEARCH_FLAGS="--t2-take" SEARCH_SPEC="" SEARCH_T1X=",take=1"
+  SEARCH_FLAGS="--t2-take"
+  SEARCH_SPEC=""
+  SEARCH_T1X="+take=1"
 fi
+# Section 5 search upgrades (all configurable via env overrides before launching):
+#   BACKUP_P=16              (--backup-p 16 / t1x bp=16; eliminates bp=inf winner's-curse inflation)
+#   PW_C_DEEP=4              (--pw-c-deep 4 / t1x dc=4; opens ply-2/3 depth instead of 256-visit widening wall)
+#   PLY_DEDUP=1              (--ply-dedup / t1x pd=1; dedup post-turn states ignoring ply)
+#   KILL_REUSE_DEAD=1        (--kill-reuse-dead / t1x kws=1; clear dead vis.wstart links)
+#   COMBAT_SPLIT=1           (--combat-split / t1x csplit=1; split Stage::Moves into combat then check-free non-combat)
+#   T2_SPAWN_BUY_EVAL=1      (--t2-spawn-buy-eval / t1x t2si=1; fresh GPU eval on actual spawn purchases)
+#   T2_EXP_CREDIT=1          (--t2-exp-credit 1 / t1x t2ec=1; 1-count prior-weighted expansion credit)
+#   T2_KEEP_TAKEN_RETURNS=1  (--t2-keep-taken-returns / t1x t2kr=1; preserve taken sink returns for t2 PUCT & freshness)
+#   PRI_DENOM_CAP=256        (--pri-denom-cap 256 / t1x pdc=256; prevent asymptotic root exploration cancellation)
+#   CANON_SPAWNS=1           (--canon-spawns / t1x cspawns=1; canonical strictly-increasing purchase-action Stage::Spawns)
+export BACKUP_P=${BACKUP_P:-16}
+PW_C_DEEP=${PW_C_DEEP:-4}
+PLY_DEDUP=${PLY_DEDUP:-1}
+KILL_REUSE_DEAD=${KILL_REUSE_DEAD:-1}
+COMBAT_SPLIT=${COMBAT_SPLIT:-1}
+T2_SPAWN_BUY_EVAL=${T2_SPAWN_BUY_EVAL:-1}
+T2_EXP_CREDIT=${T2_EXP_CREDIT:-1}
+T2_KEEP_TAKEN_RETURNS=${T2_KEEP_TAKEN_RETURNS:-1}
+PRI_DENOM_CAP=${PRI_DENOM_CAP:-256}
+CANON_SPAWNS=${CANON_SPAWNS:-1}
+if [ "$PW_C_DEEP" != 0 ] && [ "$PW_C_DEEP" != "0.0" ]; then
+  SEARCH_FLAGS="$SEARCH_FLAGS --pw-c-deep $PW_C_DEEP"
+  SEARCH_T1X="${SEARCH_T1X}+dc=$PW_C_DEEP"
+fi
+if [ "$PLY_DEDUP" = 1 ]; then
+  SEARCH_FLAGS="$SEARCH_FLAGS --ply-dedup"
+  SEARCH_T1X="${SEARCH_T1X}+pd=1"
+fi
+if [ "$KILL_REUSE_DEAD" = 1 ]; then
+  SEARCH_FLAGS="$SEARCH_FLAGS --kill-reuse-dead"
+  SEARCH_T1X="${SEARCH_T1X}+kws=1"
+fi
+if [ "$COMBAT_SPLIT" = 1 ]; then
+  SEARCH_FLAGS="$SEARCH_FLAGS --combat-split"
+  SEARCH_T1X="${SEARCH_T1X}+csplit=1"
+fi
+if [ "$T2_SPAWN_BUY_EVAL" = 1 ]; then
+  SEARCH_FLAGS="$SEARCH_FLAGS --t2-spawn-buy-eval"
+  SEARCH_T1X="${SEARCH_T1X}+t2si=1"
+fi
+if [ "$T2_EXP_CREDIT" != 0 ]; then
+  SEARCH_FLAGS="$SEARCH_FLAGS --t2-exp-credit $T2_EXP_CREDIT"
+  SEARCH_T1X="${SEARCH_T1X}+t2ec=$T2_EXP_CREDIT"
+fi
+if [ "$T2_KEEP_TAKEN_RETURNS" = 1 ]; then
+  SEARCH_FLAGS="$SEARCH_FLAGS --t2-keep-taken-returns"
+  SEARCH_T1X="${SEARCH_T1X}+t2kr=1"
+fi
+if [ "$PRI_DENOM_CAP" != 0 ] && [ "$PRI_DENOM_CAP" != "0.0" ]; then
+  SEARCH_FLAGS="$SEARCH_FLAGS --pri-denom-cap $PRI_DENOM_CAP"
+  SEARCH_T1X="${SEARCH_T1X}+pdc=$PRI_DENOM_CAP"
+fi
+if [ "$CANON_SPAWNS" = 1 ]; then
+  SEARCH_FLAGS="$SEARCH_FLAGS --canon-spawns"
+  SEARCH_T1X="${SEARCH_T1X}+cspawns=1"
+fi
+export SEARCH_FLAGS SEARCH_SPEC SEARCH_T1X
 # 2026-10-21 (user: "add the cache"): --t2-cache-mb 2048 caches tier-2 expansions across the tier-2
 # phase's fresh lattices (exact: a hit returns the net's own outputs). ABBA on gen1226: tier 2 37.8 -> 50.0
 # nodes/s, 39% hits, peak RSS unchanged.
@@ -100,10 +198,13 @@ fi
 # bit-identical games); mem164 ABBA at 3200 x 8: -1.06 GB RSS (-6.3%), rebuild cost <0.1%. Needs a binary with commit 03c5f05 (evictable lattice node states).
 # STEPS_INC=1 (2026-11-15, user): incremental tier-2 option queries (+34-42% tier 2 on 10x10, ~+5% here); needs a
 # cycle binary from 5984c78 or later.
-export BIN=$D/bin/minions-engine.cycle STEPS_INC=1 LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 LATTICE_SINK_TRUNKS=0 LATTICE_EVICT=1 LATTICE_T1_ALL=1 LATTICE_T1_MIN=100000 LATTICE_T1_WAIT_US=150000 LATTICE_T1_EPOCH_US=50000 LATTICE_T1_HOLD_IDLE=1
-export GEN_FLAGS="--workers 16 --games 24 --inflight 16 --ramp-secs 60 --random-handicap --lattice-sessions 3 --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p inf --t2-backfill 48"
-export PW_SPEC="pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=inf${SEARCH_T1X}:"
-echo "=== cycle start: widening c $PW_C alpha $PW_ALPHA ($(date '+%m-%d %T'))" >> $D/cycle.log
+export BIN=${BIN:-$D/bin/minions-engine.cycle} STEPS_INC=1 LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 LATTICE_SINK_TRUNKS=0 LATTICE_EVICT=1 LATTICE_T1_ALL=1 LATTICE_T1_MIN=100000 LATTICE_T1_WAIT_US=150000 LATTICE_T1_EPOCH_US=50000 LATTICE_T1_HOLD_IDLE=1
+export GEN_FLAGS="--workers 16 --games 24 --inflight 16 --ramp-secs 60 --random-handicap --lattice-sessions 3 --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t2-cache-mb 2048 --backup-p $BACKUP_P --t2-backfill 48"
+export PW_SPEC="pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=${BACKUP_P}${SEARCH_T1X}:"
+echo "=== cycle start: widening c $PW_C alpha $PW_ALPHA bp $BACKUP_P even_bid $EVEN_BID_TARGET ($(date '+%m-%d %T'))" >> $D/cycle.log
+echo "===   PW_SPEC=$PW_SPEC" >> $D/cycle.log
+echo "===   LEARN_FLAGS=$LEARN_FLAGS" >> $D/cycle.log
+echo "===   T2_RECORDS=$T2_RECORDS" >> $D/cycle.log
 # Launched through the data dir's link to scripts/minions/lattice537/cycle.sh, so the process keeps the command
 # line that monitoring and pause scripts look for ("bash data/models/minions/lattice537/cycle.sh").
 exec setsid bash $D/cycle.sh >> $D/cycle.log 2>&1 < /dev/null
