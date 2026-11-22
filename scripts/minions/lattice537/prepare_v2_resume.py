@@ -50,55 +50,21 @@ sys.path.insert(0, os.path.join(REPO_ROOT, "python"))
 import minions_lattice_learner as L  # noqa: E402
 import minions_steps_learner as SL  # noqa: E402
 
-# Exact dead V1 channels activated by lview_v2 (must stay 1-to-1 with crates/games/minions/src/lview.rs):
-# - plane 24: LV_SPAWN_SKIP (decided spawn == 0)
-# - sc[3, 6, 8, 11]: 4 persistent reinforcement slots (Skeleton=slot 1, Ghost=slot 4 for mover & opp),
-#   repurposed in lview_v2 for net-worth diff, mover/opp necro escape counts, and graveyard diff
-# - sc[13, 14, 15]: Stage::Moves flag, Stage::Spawns flag, and remaining undecided spawn cells / 10
-V2_DEAD_PLANES = (24,)
-V2_DEAD_POS_SCALARS = (3, 6, 8, 11)
-V2_DEAD_EXTRA_SCALARS = (13, 14, 15)
-V2_DEAD_ALL_SCALARS = V2_DEAD_POS_SCALARS + V2_DEAD_EXTRA_SCALARS
-
-
-def t2_dead_input_indices(c_trunk):
-    """Input channel indices in T2Net.inp[0].weight corresponding to V1-dead lview_v2 channels."""
-    return [c_trunk + p for p in V2_DEAD_PLANES] + [c_trunk + SL.SPARSE_PLANES + s for s in V2_DEAD_ALL_SCALARS]
-
-
-def net1_dead_input_indices(net1):
-    """Input channel indices in net1.stem[0].weight corresponding to V1-dead lview_v2 channels."""
-    if isinstance(net1, L.PosNet):
-        # PosNet.inputs concatenates planes[0:13], scalars[0:13], and 1 constant plane.
-        return [L.POS_PLANES + s for s in V2_DEAD_POS_SCALARS]
-    # Full ResNet reads all SPARSE_PLANES (25) followed by all N_SCALARS (16).
-    return list(V2_DEAD_PLANES) + [SL.SPARSE_PLANES + s for s in V2_DEAD_ALL_SCALARS]
+# Re-export canonical V1-dead lview_v2 channel definitions from minions_lattice_learner (single source of truth).
+V2_DEAD_PLANES = L.V2_DEAD_PLANES
+V2_DEAD_POS_SCALARS = L.V2_DEAD_POS_SCALARS
+V2_DEAD_EXTRA_SCALARS = L.V2_DEAD_EXTRA_SCALARS
+V2_DEAD_ALL_SCALARS = L.V2_DEAD_ALL_SCALARS
+t2_dead_input_indices = L.t2_dead_input_indices
+net1_dead_input_indices = L.net1_dead_input_indices
 
 
 def zero_v2_dead_channels(net1, t2):
-    """Zero untouched V1-dead columns in net1.stem[0].weight and t2.inp[0].weight."""
-    c_trunk = net1.stem[0].out_channels
-    t2_cols = t2_dead_input_indices(c_trunk)
-    n1_cols = net1_dead_input_indices(net1)
-    with torch.no_grad():
-        w_t2 = t2.inp[0].weight
-        w_n1 = net1.stem[0].weight
-        t2_before = {c: float(w_t2[:, c].norm().item()) for c in t2_cols}
-        n1_before = {c: float(w_n1[:, c].norm().item()) for c in n1_cols}
-        w_t2[:, t2_cols] = 0.0
-        w_n1[:, n1_cols] = 0.0
-        t2_after = {c: float(w_t2[:, c].norm().item()) for c in t2_cols}
-        n1_after = {c: float(w_n1[:, c].norm().item()) for c in n1_cols}
-    assert all(v == 0.0 for v in t2_after.values()), f"t2 dead columns not zeroed: {t2_after}"
-    assert all(v == 0.0 for v in n1_after.values()), f"net1 dead columns not zeroed: {n1_after}"
-    return {
-        "t2_cols": t2_cols,
-        "net1_cols": n1_cols,
-        "t2_norm_before": t2_before,
-        "net1_norm_before": n1_before,
-        "t2_norm_after": t2_after,
-        "net1_norm_after": n1_after,
-    }
+    """Zero untouched V1-dead columns in net1.stem[0].weight and t2.inp[0].weight and assert exact 0.0."""
+    info = L.zero_v2_dead_channels(net1=net1, t2=t2, c_trunk=net1.stem[0].out_channels)
+    assert all(v == 0.0 for v in info["t2_norm_after"].values()), f"t2 dead columns not zeroed: {info['t2_norm_after']}"
+    assert all(v == 0.0 for v in info["net1_norm_after"].values()), f"net1 dead columns not zeroed: {info['net1_norm_after']}"
+    return info
 
 
 def verify_gpool_state(net1, t2, expect_zero=True):
@@ -238,7 +204,7 @@ def _load_t1_records(data_dirs, max_records=0, seed=0):
 
 
 @torch.no_grad()
-def _eval_head_metrics(head, h_fp16, y_t2, y_t1, dev, batch=1024):
+def _eval_head_metrics(head, h_fp16, y_t2, y_t1, y_tgt, dev, batch=1024):
     head.eval()
     preds = []
     for i in range(0, len(h_fp16), batch):
@@ -246,6 +212,7 @@ def _eval_head_metrics(head, h_fp16, y_t2, y_t1, dev, batch=1024):
     p = torch.cat(preds)
     yt2 = y_t2.cpu()
     yt1 = y_t1.cpu()
+    ytgt = y_tgt.cpu()
 
     def stats(target):
         err = p - target
@@ -257,6 +224,7 @@ def _eval_head_metrics(head, h_fp16, y_t2, y_t1, dev, batch=1024):
 
     mae_t2, rmse_t2, r2_t2 = stats(yt2)
     mae_t1, rmse_t1, r2_t1 = stats(yt1)
+    mae_tgt, rmse_tgt, r2_tgt = stats(ytgt)
     return {
         "mae_vs_t2": mae_t2,
         "rmse_vs_t2": rmse_t2,
@@ -264,6 +232,9 @@ def _eval_head_metrics(head, h_fp16, y_t2, y_t1, dev, batch=1024):
         "mae_vs_t1": mae_t1,
         "rmse_vs_t1": rmse_t1,
         "r2_vs_t1": r2_t1,
+        "mae_vs_tgt": mae_tgt,
+        "rmse_vs_tgt": rmse_tgt,
+        "r2_vs_tgt": r2_tgt,
     }
 
 
@@ -279,6 +250,8 @@ def warmfit_t1_head(
     t1_target_blend=0.0,
     match_pos_value=False,
     reinit_head=False,
+    target_mae=0.008,
+    target_r2=0.99,
     seed=0,
 ):
     """Freeze trunk & t2, precompute (h, t2_root_val), and fit net1.head for --t1-trunk."""
@@ -335,8 +308,20 @@ def warmfit_t1_head(
     y_tgt_all = (1.0 - t1_target_blend) * y_t2_all + t1_target_blend * y_t1_all
     y_logit_all = torch.logit(y_tgt_all.clamp(1e-4, 1.0 - 1e-4))
 
-    before = _eval_head_metrics(head, h_all[val_idx], y_t2_all[val_idx], y_t1_all[val_idx], dev)
-    print(f"net1.head before warm-fit: val MAE_vs_t2={before['mae_vs_t2']:.5f} R2_vs_t2={before['r2_vs_t2']:.5f}")
+    # Baseline on the exact same val split: how closely t2's own root value matches t1 search targets.
+    t2_err = y_t2_all[val_idx] - y_t1_all[val_idx]
+    t1_var = float(((y_t1_all[val_idx] - y_t1_all[val_idx].mean()).pow(2)).mean().item())
+    t2_baseline = {
+        "mae_vs_t1": float(t2_err.abs().mean().item()),
+        "rmse_vs_t1": float(t2_err.pow(2).mean().sqrt().item()),
+        "r2_vs_t1": float(1.0 - t2_err.pow(2).mean().item() / max(t1_var, 1e-12)),
+    }
+
+    before = _eval_head_metrics(head, h_all[val_idx], y_t2_all[val_idx], y_t1_all[val_idx], y_tgt_all[val_idx], dev)
+    print(
+        f"net1.head before warm-fit: val MAE_vs_t2={before['mae_vs_t2']:.5f} R2_vs_t2={before['r2_vs_t2']:.5f} "
+        f"| baseline t2 MAE_vs_t1={t2_baseline['mae_vs_t1']:.5f} R2_vs_t1={t2_baseline['r2_vs_t1']:.5f}"
+    )
 
     steps_per_epoch = max((len(tr_idx) + batch - 1) // batch, 1)
     total_steps = max(epochs * steps_per_epoch, 1)
@@ -366,13 +351,13 @@ def warmfit_t1_head(
             ep_loss += float(loss.item())
             n_batches += 1
         if (ep + 1) % max(epochs // 5, 1) == 0 or ep == epochs - 1:
-            m = _eval_head_metrics(head, h_all[val_idx], y_t2_all[val_idx], y_t1_all[val_idx], dev)
-            if m["mae_vs_t2"] < best_mae:
-                best_mae = m["mae_vs_t2"]
+            m = _eval_head_metrics(head, h_all[val_idx], y_t2_all[val_idx], y_t1_all[val_idx], y_tgt_all[val_idx], dev)
+            if m["mae_vs_tgt"] < best_mae:
+                best_mae = m["mae_vs_tgt"]
                 best_sd = copy.deepcopy(head.state_dict())
             print(
                 f"  epoch {ep + 1:2d}/{epochs} loss={ep_loss / max(n_batches, 1):.6f} "
-                f"val MAE_vs_t2={m['mae_vs_t2']:.5f} R2_vs_t2={m['r2_vs_t2']:.5f} "
+                f"val MAE_vs_tgt={m['mae_vs_tgt']:.5f} MAE_vs_t2={m['mae_vs_t2']:.5f} R2_vs_t2={m['r2_vs_t2']:.5f} "
                 f"MAE_vs_t1={m['mae_vs_t1']:.5f} ({time.time() - t0:.1f}s)",
                 flush=True,
             )
@@ -394,23 +379,49 @@ def warmfit_t1_head(
             m.momentum = 0.1
     head.eval()
 
-    after = _eval_head_metrics(head, h_all[val_idx], y_t2_all[val_idx], y_t1_all[val_idx], dev)
+    after = _eval_head_metrics(head, h_all[val_idx], y_t2_all[val_idx], y_t1_all[val_idx], y_tgt_all[val_idx], dev)
+    passed = after["mae_vs_t2"] < target_mae and after["r2_vs_t2"] > target_r2
     print(
         f"net1.head after warm-fit + BN recal: val MAE_vs_t2={after['mae_vs_t2']:.5f} "
-        f"R2_vs_t2={after['r2_vs_t2']:.5f} MAE_vs_t1={after['mae_vs_t1']:.5f} ({time.time() - t0:.1f}s)"
+        f"R2_vs_t2={after['r2_vs_t2']:.5f} MAE_vs_t1={after['mae_vs_t1']:.5f} "
+        f"(baseline t2 MAE_vs_t1={t2_baseline['mae_vs_t1']:.5f}) ({time.time() - t0:.1f}s)"
     )
-    return {"before": before, "after": after, "n_records": n, "n_val": n_val, "epochs": epochs, "blend": t1_target_blend}
+    if passed:
+        print(
+            f"[PASS] net1.head warm-fit meets exact-match threshold "
+            f"(MAE_vs_t2 {after['mae_vs_t2']:.5f} < {target_mae}, R2_vs_t2 {after['r2_vs_t2']:.5f} > {target_r2})"
+        )
+    else:
+        print(
+            f"[WARN] net1.head warm-fit did NOT reach exact-match threshold "
+            f"(MAE_vs_t2={after['mae_vs_t2']:.5f} vs <{target_mae}, R2_vs_t2={after['r2_vs_t2']:.5f} vs >{target_r2}): "
+            f"ValueHead (8-ch 1x1 conv on frozen 8-block trunk) shifts Tier-1 vs 14-block t2 root value. "
+            f"A/B test this --t1-trunk seed against --src (or try --t1-target-blend 0.3), or export with --t1-node "
+            f"(and T1_TRUNK=0) for exact 0.0000 step-0 Tier-1 preservation."
+        )
+    return {
+        "before": before,
+        "after": after,
+        "t2_baseline": t2_baseline,
+        "meets_exact_threshold": passed,
+        "target_mae": target_mae,
+        "target_r2": target_r2,
+        "n_records": n,
+        "n_val": n_val,
+        "epochs": epochs,
+        "blend": t1_target_blend,
+    }
 
 
-def export_seed_checkpoint(net1, t2, out_dir, dev, meta_info, src_dir=None):
-    """Save weights, export ONNX (--t1-trunk, lview_v2=True), and copy auxiliary heads."""
+def export_seed_checkpoint(net1, t2, out_dir, dev, meta_info, src_dir=None, t1_trunk=True):
+    """Save weights, export ONNX (--t1-trunk or --t1-node, lview_v2=True), and copy auxiliary heads."""
     os.makedirs(out_dir, exist_ok=True)
     net1.eval()
     t2.eval()
     trunk = L.Trunk(net1).to(dev).eval()
     torch.save(net1.state_dict(), os.path.join(out_dir, "net.pt"))
     torch.save(t2.state_dict(), os.path.join(out_dir, "t2.pt"))
-    L.export_onnx(trunk, t2, out_dir, dev, t1_trunk=True, lview_v2=True)
+    L.export_onnx(trunk, t2, out_dir, dev, t1_node=not t1_trunk, t1_trunk=t1_trunk, lview_v2=True)
     SL.export_onnx(net1, out_dir, dev)
 
     # Copy auxiliary distribution heads (cdf/cdf2/rank) from source checkpoint if present.
@@ -425,14 +436,15 @@ def export_seed_checkpoint(net1, t2, out_dir, dev, meta_info, src_dir=None):
     full_meta = meta_info | {
         "lview": True,
         "lview_v2": True,
-        "t1_trunk": True,
+        "t1_trunk": t1_trunk,
         "gpool": True,
         "t1_from_t2": False,
         "copied_aux": copied_aux,
     }
     with open(os.path.join(out_dir, "meta.json"), "w") as f:
         json.dump(full_meta, f, indent=1)
-    print(f"exported V2 warm-start seed to {out_dir} (lview_v2=true, t1_trunk=true, gpool=true)")
+    mode = "t1_trunk=true" if t1_trunk else "t1_trunk=false (exact t1_node)"
+    print(f"exported V2 warm-start seed to {out_dir} (lview_v2=true, {mode}, gpool=true)")
 
 
 def run_self_test():
@@ -542,7 +554,10 @@ def main():
     ap.add_argument("--head-epochs", type=int, default=25, help="warm-fit epochs for net1.head (default 25)")
     ap.add_argument("--head-batch", type=int, default=512, help="warm-fit batch size (default 512)")
     ap.add_argument("--head-lr", type=float, default=3e-3, help="warm-fit peak learning rate (default 3e-3)")
-    ap.add_argument("--t1-target-blend", type=float, default=0.0, help="blend weight on dataset t1 targets vs t2 root value (default 0.0)")
+    ap.add_argument("--t1-target-blend", type=float, default=0.0, help="blend weight on dataset t1 targets vs t2 root value (default 0.0; e.g. 0.3 for target-blended warm-fit)")
+    ap.add_argument("--target-mae", type=float, default=0.008, help="exact-match PASS/WARN threshold on val MAE_vs_t2 (default 0.008)")
+    ap.add_argument("--target-r2", type=float, default=0.99, help="exact-match PASS/WARN threshold on val R2_vs_t2 (default 0.99)")
+    ap.add_argument("--no-t1-trunk", "--t1-node", dest="t1_node", action="store_true", help="export tier1.onnx using t2 root node value (exact 0.0000 step-0 T1 preservation; skips net1.head warm-fit)")
     ap.add_argument("--match-pos-value", action="store_true", help="match t2 position-value output (sv[:,1]) instead of node value (sv[:,0])")
     ap.add_argument("--reinit-head", action="store_true", help="re-initialize net1.head weights before warm-fitting")
     ap.add_argument("--skip-warmfit", action="store_true", help="skip net1.head warm-fit (only zero dead cols, enable gpool, export)")
@@ -619,8 +634,9 @@ def main():
     print(f"step-0 function preservation verified: max abs diff = {max_diff:.2e}")
     del net1_ref, t2_ref
 
+    t1_trunk = not args.t1_node
     wf_info = None
-    if not args.skip_warmfit:
+    if t1_trunk and not args.skip_warmfit:
         data_dirs = args.data
         if not data_dirs:
             # Default to data/gen1356..gen1365 beside the source nets/ directory if present.
@@ -628,7 +644,7 @@ def main():
             data_dirs = sorted(glob.glob(os.path.join(parent, "data", "gen13[56][0-9]")))
             data_dirs = [d for d in data_dirs if int(os.path.basename(d)[3:]) >= 1356 and os.path.isdir(os.path.join(d, "t1"))]
         if not data_dirs:
-            sys.exit("no --data dirs given (and no default data/gen1356..gen1365 found); pass --data or --skip-warmfit")
+            sys.exit("no --data dirs given (and no default data/gen1356..gen1365 found); pass --data, --t1-node, or --skip-warmfit")
         r1 = _load_t1_records(data_dirs, max_records=args.max_records, seed=args.seed)
         trunk = L.Trunk(net1).to(dev)
         wf_info = warmfit_t1_head(
@@ -642,6 +658,8 @@ def main():
             t1_target_blend=args.t1_target_blend,
             match_pos_value=args.match_pos_value,
             reinit_head=args.reinit_head,
+            target_mae=args.target_mae,
+            target_r2=args.target_r2,
             seed=args.seed,
         )
 
@@ -662,15 +680,16 @@ def main():
 
     if args.dry_run and not args.out:
         with tempfile.TemporaryDirectory(prefix="v2_resume_dryrun_") as tmp:
-            export_seed_checkpoint(net1, t2, tmp, dev, meta_out, src_dir=args.src)
+            export_seed_checkpoint(net1, t2, tmp, dev, meta_out, src_dir=args.src, t1_trunk=t1_trunk)
             meta_chk = json.load(open(os.path.join(tmp, "meta.json")))
             lat_chk = json.load(open(os.path.join(tmp, "lattice.json")))
             assert meta_chk["lview_v2"] is True and lat_chk["lview_v2"] is True
+            assert meta_chk["t1_trunk"] is t1_trunk
             assert os.path.getsize(os.path.join(tmp, "tier1.onnx")) > 0
             assert os.path.getsize(os.path.join(tmp, "tier2.onnx")) > 0
             print("dry-run export check PASSED (temporary dir cleaned up)")
     else:
-        export_seed_checkpoint(net1, t2, args.out, dev, meta_out, src_dir=args.src)
+        export_seed_checkpoint(net1, t2, args.out, dev, meta_out, src_dir=args.src, t1_trunk=t1_trunk)
 
 
 if __name__ == "__main__":

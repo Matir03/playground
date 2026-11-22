@@ -36,6 +36,10 @@ if [ -n "${DATA_MIN_GEN:-}" ]; then export DATA_MIN_GEN; fi
 # --freeze-bn (2026-11-15, user): frozen BN beat the --bn-recal 200 re-estimate 0.586 over 128 games (arch.sh J1, 10-28).
 # Section 5 training upgrades (all env-overridable): lview_v2, global pooling bias, 8-block --t1-trunk,
 # and real game outcome blending (--outcome-weight 0.2).
+# NOTE on T1_TRUNK=1: warm-fitting ValueHead (1x1->8 conv) on frozen 8-block trunk shifts Tier-1 outputs by
+# ~0.04 MAE vs gen1356's 14-block t2 root value (though MAE_vs_t1 is competitive). A/B test the --t1-trunk
+# seed against gen1356 before relying on it, or set T1_TRUNK=0 (--t1-node, with prepare_v2_resume.py --t1-node)
+# for exact 0.0000 step-0 Tier-1 function preservation.
 LVIEW_V2=${LVIEW_V2:-1}
 GPOOL=${GPOOL:-1}
 T1_TRUNK=${T1_TRUNK:-1}
@@ -94,17 +98,18 @@ else
   export BIG_SECS=0
 fi
 # 2026-11-03 (user): quickp + rp2 is THE base tier-2 framework for the cycle and all research -> default qprp2.
+# Note: use '+' (not ',') inside t1x=...: steps-match splits --b on commas (main.rs:1818, 3038).
 if [ "${SEARCH:-qprp2}" = qprp2 ]; then
   # 2026-11-03 (user): take (hard exclusion of returned turns) fully enabled in all contexts: --t2-take / t1x take=1
   # 2026-11-04 (user): reuse probability 0.5 -> 0.25 (tput13-15: +8.5% t1 turns; night71/72: 0.535 +- 0.031 vs 0.5 at
   # equal visits over 4 seeds, 7-13% less time per turn)
   SEARCH_FLAGS="--quick --quick-visited-plain --reuse-p 0.25 --reuse-level 2 --t2-take"
   SEARCH_SPEC="quickp:"
-  SEARCH_T1X=",rp=0.25,rl=2,take=1"
+  SEARCH_T1X="+rp=0.25+rl=2+take=1"
 else
   SEARCH_FLAGS="--t2-take"
   SEARCH_SPEC=""
-  SEARCH_T1X=",take=1"
+  SEARCH_T1X="+take=1"
 fi
 # Section 5 search upgrades (all configurable via env overrides before launching):
 #   BACKUP_P=16              (--backup-p 16 / t1x bp=16; eliminates bp=inf winner's-curse inflation)
@@ -129,39 +134,39 @@ PRI_DENOM_CAP=${PRI_DENOM_CAP:-256}
 CANON_SPAWNS=${CANON_SPAWNS:-1}
 if [ "$PW_C_DEEP" != 0 ] && [ "$PW_C_DEEP" != "0.0" ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --pw-c-deep $PW_C_DEEP"
-  SEARCH_T1X="${SEARCH_T1X},dc=$PW_C_DEEP"
+  SEARCH_T1X="${SEARCH_T1X}+dc=$PW_C_DEEP"
 fi
 if [ "$PLY_DEDUP" = 1 ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --ply-dedup"
-  SEARCH_T1X="${SEARCH_T1X},pd=1"
+  SEARCH_T1X="${SEARCH_T1X}+pd=1"
 fi
 if [ "$KILL_REUSE_DEAD" = 1 ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --kill-reuse-dead"
-  SEARCH_T1X="${SEARCH_T1X},kws=1"
+  SEARCH_T1X="${SEARCH_T1X}+kws=1"
 fi
 if [ "$COMBAT_SPLIT" = 1 ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --combat-split"
-  SEARCH_T1X="${SEARCH_T1X},csplit=1"
+  SEARCH_T1X="${SEARCH_T1X}+csplit=1"
 fi
 if [ "$T2_SPAWN_BUY_EVAL" = 1 ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --t2-spawn-buy-eval"
-  SEARCH_T1X="${SEARCH_T1X},t2si=1"
+  SEARCH_T1X="${SEARCH_T1X}+t2si=1"
 fi
 if [ "$T2_EXP_CREDIT" != 0 ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --t2-exp-credit $T2_EXP_CREDIT"
-  SEARCH_T1X="${SEARCH_T1X},t2ec=$T2_EXP_CREDIT"
+  SEARCH_T1X="${SEARCH_T1X}+t2ec=$T2_EXP_CREDIT"
 fi
 if [ "$T2_KEEP_TAKEN_RETURNS" = 1 ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --t2-keep-taken-returns"
-  SEARCH_T1X="${SEARCH_T1X},t2kr=1"
+  SEARCH_T1X="${SEARCH_T1X}+t2kr=1"
 fi
 if [ "$PRI_DENOM_CAP" != 0 ] && [ "$PRI_DENOM_CAP" != "0.0" ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --pri-denom-cap $PRI_DENOM_CAP"
-  SEARCH_T1X="${SEARCH_T1X},pdc=$PRI_DENOM_CAP"
+  SEARCH_T1X="${SEARCH_T1X}+pdc=$PRI_DENOM_CAP"
 fi
 if [ "$CANON_SPAWNS" = 1 ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --canon-spawns"
-  SEARCH_T1X="${SEARCH_T1X},cspawns=1"
+  SEARCH_T1X="${SEARCH_T1X}+cspawns=1"
 fi
 export SEARCH_FLAGS SEARCH_SPEC SEARCH_T1X
 # 2026-10-21 (user: "add the cache"): --t2-cache-mb 2048 caches tier-2 expansions across the tier-2

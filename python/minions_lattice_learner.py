@@ -299,6 +299,55 @@ def lview_v2_of(path):
     return False
 
 
+# Exact V1-dead input channels activated by lview_v2 (1-to-1 with crates/games/minions/src/lview.rs):
+# - plane 24: LV_SPAWN_SKIP (decided spawn == 0)
+# - sc[3, 6, 8, 11]: 4 persistent reinforcement slots (Skeleton=slot 1, Ghost=slot 4 for mover & opp),
+#   repurposed in lview_v2 for net-worth diff, mover/opp necro escapes, and graveyard diff
+# - sc[13, 14, 15]: Stage::Moves flag, Stage::Spawns flag, remaining undecided spawn cells / 10
+V2_DEAD_PLANES = (24,)
+V2_DEAD_POS_SCALARS = (3, 6, 8, 11)
+V2_DEAD_EXTRA_SCALARS = (13, 14, 15)
+V2_DEAD_ALL_SCALARS = V2_DEAD_POS_SCALARS + V2_DEAD_EXTRA_SCALARS
+
+
+def t2_dead_input_indices(c_trunk):
+    """Input channel indices in T2Net.inp[0].weight corresponding to V1-dead lview_v2 channels."""
+    return [c_trunk + p for p in V2_DEAD_PLANES] + [c_trunk + SPARSE_PLANES + s for s in V2_DEAD_ALL_SCALARS]
+
+
+def net1_dead_input_indices(net1):
+    """Input channel indices in net1.stem[0].weight corresponding to V1-dead lview_v2 channels."""
+    if isinstance(net1, PosNet):
+        return [POS_PLANES + s for s in V2_DEAD_POS_SCALARS]
+    return list(V2_DEAD_PLANES) + [SPARSE_PLANES + s for s in V2_DEAD_ALL_SCALARS]
+
+
+def zero_v2_dead_channels(net1=None, t2=None, c_trunk=None):
+    """Zero V1-dead lview_v2 input columns in net1.stem[0].weight and/or t2.inp[0].weight."""
+    info = {}
+    with torch.no_grad():
+        if net1 is not None and hasattr(net1, "stem"):
+            cols = net1_dead_input_indices(net1)
+            w = net1.stem[0].weight
+            before = {c: float(w[:, c].norm().item()) for c in cols}
+            w[:, cols] = 0.0
+            after = {c: float(w[:, c].norm().item()) for c in cols}
+            info["net1_cols"] = cols
+            info["net1_norm_before"] = before
+            info["net1_norm_after"] = after
+        if t2 is not None:
+            ct = c_trunk if c_trunk is not None else (t2.inp[0].weight.shape[1] - SPARSE_PLANES - N_SCALARS)
+            cols = t2_dead_input_indices(ct)
+            w = t2.inp[0].weight
+            before = {c: float(w[:, c].norm().item()) for c in cols}
+            w[:, cols] = 0.0
+            after = {c: float(w[:, c].norm().item()) for c in cols}
+            info["t2_cols"] = cols
+            info["t2_norm_before"] = before
+            info["t2_norm_after"] = after
+    return info
+
+
 def parse_arch(arch):
     """"CHxBLOCKS" (ResBlocks) or "CHxBLOCKS:tfHEADS" (TfBlocks with that many heads) -> (ch, blocks, heads; 0 = ResNet)."""
     body, _, kind = arch.partition(":")
@@ -1328,6 +1377,15 @@ def main():
     t2 = T2Net(c_trunk, ch, blocks, args.lview, heads).to(dev)
     if args.init:
         load_lenient(t2, translate_t2(torch.load(args.init, map_location=dev), args.lview), "tier 2")
+    if lview_v2:
+        if args.t1 and not lview_v2_of(args.t1) and hasattr(net1, "stem"):
+            z1 = zero_v2_dead_channels(net1=net1)
+            mx = max(z1["net1_norm_before"].values())
+            print(f"lview_v2 guard: zeroed V1-dead net1 stem columns {z1['net1_cols']} from non-v2 checkpoint {args.t1} (before max norm {mx:.4f} -> 0.0)")
+        if args.init and not lview_v2_of(args.init):
+            z2 = zero_v2_dead_channels(t2=t2, c_trunk=c_trunk)
+            mx = max(z2["t2_norm_before"].values())
+            print(f"lview_v2 guard: zeroed V1-dead t2 inp columns {z2['t2_cols']} from non-v2 checkpoint {args.init} (before max norm {mx:.4f} -> 0.0)")
     v1net = RootValue(trunk, t2, args.t1_node) if (args.t1_from_t2 or args.lview) and not args.t1_trunk else net1
     # --t1-node: the position-value output learns the tier-1 targets too
     # (beside the node value at the root, which tier 1 reads).
