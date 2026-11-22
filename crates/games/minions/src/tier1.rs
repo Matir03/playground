@@ -86,6 +86,11 @@ pub struct T1Params {
     pub ply_dedup: bool,
     /// Clear `prefix` references to exhausted `vis.wstart` when `reuse_start` hits `Need::Dead` (stops Stage::Spawns follow give-up thrash).
     pub kill_reuse_dead: bool,
+    /// [`Lattice::spawn_inherit_buy_eval`] bypass `inherit_out` on actual purchases (`choice != 0`).
+    pub t2_spawn_buy_eval: bool,
+    /// Cap `cache.pri_sum` denominator in Tier-1 PUCT `select()` (0.0 = uncapped).
+    /// Prevents `vprior=100` + `pw=16/0.5` from cancelling `sqrt(N)` and freezing deep winners.
+    pub pri_denom_cap: f64,
     /// [`Lattice::q_mode`] / [`Lattice::q_alpha`] for the tier-2 lattices.
     pub t2_q_mode: u8,
     pub t2_q_alpha: f32,
@@ -463,6 +468,8 @@ impl Default for T1Params {
             t2_exp_credit: 0,
             ply_dedup: false,
             kill_reuse_dead: false,
+            t2_spawn_buy_eval: false,
+            pri_denom_cap: 0.0,
             t2_q_mode: 0,
             t2_q_alpha: 0.25,
             t2_feedback: false,
@@ -2397,8 +2404,15 @@ impl Tier1 {
         let cache = nd.cache.as_ref().expect("cache");
         let len = nd.children.len();
         let has_miss = cache.pri_mode == PriMode::EnergyPrior && cache.pri_en_miss_cnt > 0;
+        let cap_denom = |d: f64| {
+            if self.params.pri_denom_cap > 0.0 {
+                d.min(self.params.pri_denom_cap)
+            } else {
+                d
+            }
+        };
         if !focused && !has_miss {
-            let scale = c * sq / cache.pri_sum;
+            let scale = c * sq / cap_denom(cache.pri_sum);
             let sel_q = &cache.sel_q_p[..len];
             let pod = &cache.pri_over_denom[..len];
             let mut best_u = f64::NEG_INFINITY;
@@ -2419,7 +2433,7 @@ impl Tier1 {
         } else {
             (0.0, cache.pri_sum)
         };
-        let scale = c * sq / total_sum;
+        let scale = c * sq / cap_denom(total_sum);
         let mut best = None;
         let mut best_u = f64::NEG_INFINITY;
         for i in 0..len {
@@ -3592,6 +3606,7 @@ impl Tier1 {
             l.r_synergy = self.params.t2_r_synergy;
             l.exp_credit = self.params.t2_exp_credit;
             l.ply_dedup = self.params.ply_dedup;
+            l.spawn_inherit_buy_eval = self.params.t2_spawn_buy_eval;
             l.q_mode = self.params.t2_q_mode;
             l.q_alpha = self.params.t2_q_alpha;
             l.quick_stages = self.params.quick_stages;
@@ -4179,6 +4194,7 @@ impl Tier1 {
             l.r_synergy = self.params.t2_r_synergy;
             l.exp_credit = self.params.t2_exp_credit;
             l.ply_dedup = self.params.ply_dedup;
+            l.spawn_inherit_buy_eval = self.params.t2_spawn_buy_eval;
                 l.q_mode = self.params.t2_q_mode;
                 l.q_alpha = self.params.t2_q_alpha;
                 l.quick_stages = self.params.quick_stages;

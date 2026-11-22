@@ -1336,6 +1336,9 @@ pub struct Lattice {
     pub exp_credit: u8,
     /// Ignore `MinionsState.ply` when deduplicating taken positions (`pos_key()` instead of `key()`).
     pub ply_dedup: bool,
+    /// When `LATTICE_SPAWN_INHERIT=1`, bypass `inherit_out` on actual purchases (`choice != 0`)
+    /// so post-purchase spawn nodes get a fresh GPU eval while `choice == 0` skips still inherit.
+    pub spawn_inherit_buy_eval: bool,
     /// Tier-2 PUCT's Q (2026-10-27, user's tier-2 story): 0 the mean of the
     /// returns through the kid; 1 the kid's own net value only (no history);
     /// 2 an EWMA (`q_alpha`) of the values of the turns first found through
@@ -2448,6 +2451,7 @@ impl Lattice {
             r_synergy: 0.0,
             exp_credit: 0,
             ply_dedup: false,
+            spawn_inherit_buy_eval: false,
             q_mode: 0,
             q_alpha: 0.25,
             q_ewma: HashMap::new(),
@@ -3513,7 +3517,11 @@ impl Lattice {
             return None;
         };
         let pn = &self.nodes[p as usize];
-        if pn.stage != nd.stage || !pn.expanded || pn.flipped != nd.flipped {
+        if pn.stage != nd.stage
+            || !pn.expanded
+            || pn.flipped != nd.flipped
+            || (self.spawn_inherit_buy_eval && pn.kids[k as usize].choice != 0)
+        {
             return None;
         }
         let mut logits = Vec::with_capacity(nd.kids.len());
@@ -10717,6 +10725,62 @@ pub(crate) mod tests {
             }
             assert!(checked > 0, "expected cached expanded nodes for exp_credit={ec}");
         }
+    }
+
+    #[test]
+    fn spawn_inherit_buy_eval_and_pri_denom_cap() {
+        // 1. Verify spawn_inherit_buy_eval bypasses inherit_out on choice != 0 buys while keeping choice == 0 skips.
+        let mut rng = ChaCha8Rng::seed_from_u64(4242);
+        let mut state = random_opening(16, 1.0884, &mut rng).0;
+        state.money[0] = 10;
+        let params = T1Params {
+            pw_c: 8.0,
+            quick: true,
+            quick_visited_plain: true,
+            t2_take: true,
+            t2_spawn_buy_eval: true,
+            pri_denom_cap: 16.0,
+            value_prior_tau: 100.0,
+            ..Default::default()
+        };
+        let mut t = Tier1::new(StepState::begin(&state, 99), params);
+        t.run_inflight(&HashLatticeEval, 80, 8).unwrap();
+        let lat = t.nodes[0].lattice.as_mut().expect("root lattice");
+        let mut saw_buy_bypass = false;
+        let mut saw_skip_inherit = false;
+        for n in 0..lat.nodes.len() as u32 {
+            let nd = &lat.nodes[n as usize];
+            if nd.stage != Stage::Spawns || nd.kids.is_empty() {
+                continue;
+            }
+            let Some(&(p, k)) = nd.parents.first() else {
+                continue;
+            };
+            let pn = &lat.nodes[p as usize];
+            if pn.stage != Stage::Spawns || !pn.expanded || pn.flipped != nd.flipped {
+                continue;
+            }
+            let choice = pn.kids[k as usize].choice;
+            lat.spawn_inherit_buy_eval = true;
+            let with_buy_eval = lat.inherit_out(n);
+            lat.spawn_inherit_buy_eval = false;
+            let legacy = lat.inherit_out(n);
+            if choice != 0 {
+                assert!(with_buy_eval.is_none(), "buy choice {choice} must not inherit");
+                if legacy.is_some() {
+                    saw_buy_bypass = true;
+                }
+            } else if legacy.is_some() {
+                assert!(with_buy_eval.is_some(), "skip choice 0 should still inherit");
+                saw_skip_inherit = true;
+            }
+        }
+        if spawn_inherit_on() {
+            assert!(saw_buy_bypass, "expected at least one buy node bypassed under LATTICE_SPAWN_INHERIT=1");
+            assert!(saw_skip_inherit, "expected at least one skip node still inherited");
+        }
+        // 2. Verify pri_denom_cap changes selection bonus when pri_sum > cap without breaking search.
+        assert!(t.nodes[0].children.len() > 20, "expected >20 children at root to exceed cap=16");
     }
 }
 

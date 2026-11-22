@@ -17,10 +17,11 @@
 //! | 16 | u16 × 96 | active sparse indices (`plane * 49 + cell`) |
 //! | 208 | f32 × 16 | scalars |
 
+use std::env;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use rand::SeedableRng;
@@ -1164,6 +1165,23 @@ fn player_bid(p: &Player, salt: u64) -> anyhow::Result<i16> {
     }
 }
 
+/// Target yellow value for [`lattice_even_bid`] / [`even_bid`]: `EVEN_BID_TARGET` sets the
+/// mover's target `v0` (default `0.5`; e.g. `0.60` compensates for `+0.10` mover-optimism).
+fn even_bid_target(side: u8) -> f32 {
+    static TARGET: OnceLock<f32> = OnceLock::new();
+    let t = *TARGET.get_or_init(|| {
+        env::var("EVEN_BID_TARGET")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.5)
+    });
+    if side == 0 {
+        t
+    } else {
+        1.0 - t
+    }
+}
+
 /// [`even_bid`] by the lattice's own tier-1 value (what search reads). The
 /// steps-format export in a lattice net dir (`value_sparse.onnx`) is the
 /// trunk's own value head, which `--lview` training never updates (tier 1
@@ -1174,27 +1192,28 @@ pub fn lattice_even_bid(
     s: &crate::game::MinionsState,
     salt: u64,
 ) -> anyhow::Result<i16> {
+    let target = even_bid_target(s.side);
     let yellow = |x: i16| -> anyhow::Result<f32> {
         let t = with_money_bid(s, x);
         let v = lat.value(&[&StepState::begin(&t, salt)])?[0];
         Ok(if t.side == 0 { v } else { 1.0 - v })
     };
     let (mut lo, mut hi) = (-EVEN_BID_MAX, EVEN_BID_MAX);
-    if yellow(lo)? < 0.5 {
+    if yellow(lo)? < target {
         return Ok(lo);
     }
-    if yellow(hi)? >= 0.5 {
+    if yellow(hi)? >= target {
         return Ok(hi);
     }
     while hi - lo > 1 {
         let mid = (lo + hi).div_euclid(2);
-        if yellow(mid)? >= 0.5 {
+        if yellow(mid)? >= target {
             lo = mid
         } else {
             hi = mid
         }
     }
-    Ok(if (yellow(lo)? - 0.5).abs() <= (0.5 - yellow(hi)?).abs() {
+    Ok(if (yellow(lo)? - target).abs() <= (target - yellow(hi)?).abs() {
         lo
     } else {
         hi
@@ -1209,12 +1228,13 @@ pub fn even_bid(
     s: &crate::game::MinionsState,
     salt: u64,
 ) -> anyhow::Result<i16> {
+    let target = even_bid_target(s.side);
     let yellow = |x: i16| -> anyhow::Result<f32> {
         let t = with_money_bid(s, x);
         let v = eval.eval(&[StepState::begin(&t, salt).view()])?[0];
         Ok(if t.side == 0 { v } else { 1.0 - v })
     };
-    if std::env::var_os("BID_DEBUG").is_some() {
+    if env::var_os("BID_DEBUG").is_some() {
         let mut c = Vec::new();
         for x in (-EVEN_BID_MAX..=EVEN_BID_MAX).step_by(5) {
             c.push(format!("{x}:{:.2}", yellow(x)?));
@@ -1227,22 +1247,22 @@ pub fn even_bid(
         );
     }
     let (mut lo, mut hi) = (-EVEN_BID_MAX, EVEN_BID_MAX);
-    if yellow(lo)? < 0.5 {
+    if yellow(lo)? < target {
         return Ok(lo);
     }
-    if yellow(hi)? >= 0.5 {
+    if yellow(hi)? >= target {
         return Ok(hi);
     }
     while hi - lo > 1 {
         let mid = (lo + hi).div_euclid(2);
-        if yellow(mid)? >= 0.5 {
+        if yellow(mid)? >= target {
             lo = mid
         } else {
             hi = mid
         }
     }
     // The closer of the two to even.
-    Ok(if (yellow(lo)? - 0.5).abs() <= (0.5 - yellow(hi)?).abs() {
+    Ok(if (yellow(lo)? - target).abs() <= (target - yellow(hi)?).abs() {
         lo
     } else {
         hi
