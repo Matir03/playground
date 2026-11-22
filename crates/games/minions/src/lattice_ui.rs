@@ -15,6 +15,8 @@
 //!   board, which of T's visits first and last went through it), most
 //!   visited first; with `k`, as the tree stood after the search's first K
 //!   visits (the summary's `visits` is the total).
+//! - `/t1/curves?id=S&t=T`: convergence curves over T's visit log (up to 64
+//!   checkpoints) for T and its top children plus the chosen turn.
 //! - `/lat?id=S&t=T&node=N`: node N of tier-1 node T's lattice (the search
 //!   over T's turn): stage, statistics, its projected board, and its kids
 //!   (commitments) with prior, net value, visits, search value and the
@@ -42,16 +44,23 @@
 //!
 //! Values are win probabilities in [0, 1] for the mover of the node shown.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
-use serde_json::{json, Value};
+use anyhow::{anyhow, bail, ensure, Result};
+use serde_json::{json, to_vec, Value};
 
 use crate::game::{Minions, MinionsMove, MinionsState};
-use crate::lattice::{Kind, NONE};
+#[cfg(test)]
+use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, ValueOut};
+use crate::lattice::{Key, Kind, LNode, Lattice, NONE};
+use crate::map::{cell_name, rot, N};
 use crate::steps::{Stage, StepState};
 use crate::stepsp::LatticePlay;
 use crate::tier1::{T1Params, Tier1};
@@ -169,6 +178,9 @@ pub struct Search {
     pub kill: Option<StepState>,
     /// A deep search's position and its check against the saved tree.
     pub deep: Option<(usize, Value)>,
+    /// Cached `refuted_dead_count` per tier-1 node so `?k=K` slider drags
+    /// never rescan `l.nodes × taken_sinks` under the search mutex.
+    refuted_dead: Mutex<HashMap<u32, u64>>,
 }
 
 pub fn configure(play: LatticePlay) {
@@ -213,6 +225,7 @@ fn search_with(
         chosen: None,
         kill: None,
         deep: None,
+        refuted_dead: Mutex::new(HashMap::new()),
     };
     let kill = if start.is_terminal() {
         None
@@ -405,6 +418,7 @@ fn deep_search(i: usize) -> anyhow::Result<Arc<Mutex<Search>>> {
         chosen: None,
         kill: None,
         deep: None,
+        refuted_dead: Mutex::new(HashMap::new()),
     };
     let mut t = Tier1::new(start, play.params.clone());
     let b = Budget {
@@ -529,6 +543,7 @@ fn live_json(
         .collect();
     json!({
         "id": s.id,
+        "board_n": N,
         "running": running,
         "visits": done,
         "n1": b.n1,
@@ -613,6 +628,7 @@ pub(crate) fn turn_label(from: &StepState, to: &StepState) -> String {
 fn summary(s: &Search) -> Value {
     json!({
         "id": s.id,
+        "board_n": N,
         "n1": s.n1,
         "ms": s.ms,
         "turn": s.real.turn,
@@ -634,18 +650,172 @@ fn summary(s: &Search) -> Value {
     })
 }
 
+fn is_sink_node(l: &Lattice, nd: &LNode) -> bool {
+    nd.kind == Kind::Sink || nd.stage == Stage::Terminal || nd.flipped != l.start.flipped
+}
+
+fn taken_sink_keys(l: &Lattice) -> Vec<Key> {
+    if !l.taken_any() {
+        return Vec::new();
+    }
+    l.nodes
+        .iter()
+        .filter(|nd| nd.kind == Kind::Dead && is_sink_node(l, nd))
+        .map(|nd| nd.key)
+        .collect()
+}
+
+fn is_taken_node(l: &Lattice, taken_sinks: &[Key], id: u32) -> bool {
+    let nd = &l.nodes[id as usize];
+    if nd.kind != Kind::Dead {
+        return false;
+    }
+    if is_sink_node(l, nd) {
+        return true;
+    }
+    (id == 0 && l.taken_any()) || taken_sinks.iter().any(|sk| sk.includes(&nd.key))
+}
+
+fn refuted_dead_count(l: &Lattice) -> u64 {
+    if !l.taken_any() || l.stats.taken == 0 {
+        return l.stats.dead;
+    }
+    if l.stats.dead <= l.stats.taken {
+        return 0;
+    }
+    let taken_sinks = taken_sink_keys(l);
+    l.nodes
+        .iter()
+        .enumerate()
+        .filter(|&(i, nd)| {
+            nd.kind == Kind::Dead
+                && !is_sink_node(l, nd)
+                && !is_taken_node(l, &taken_sinks, i as u32)
+        })
+        .count() as u64
+}
+
+fn cached_refuted_dead(s: &Search, tn: u32, l: &Lattice) -> u64 {
+    if let Some(&cnt) = s.refuted_dead.lock().unwrap().get(&tn) {
+        return cnt;
+    }
+    let cnt = refuted_dead_count(l);
+    s.refuted_dead.lock().unwrap().insert(tn, cnt);
+    cnt
+}
+
+const CURVE_MAX_POINTS: usize = 64;
+const CURVE_TOP_CHILDREN: usize = 10;
+
+fn sample_checkpoints(total: u32, max_pts: usize) -> Vec<u32> {
+    if total == 0 || max_pts == 0 {
+        return Vec::new();
+    }
+    if (total as usize) <= max_pts {
+        return (1..=total).collect();
+    }
+    if max_pts == 1 {
+        return vec![total];
+    }
+    let span = u64::from(total - 1);
+    let denom = (max_pts - 1) as u64;
+    (0..max_pts)
+        .map(|i| 1 + ((span * i as u64) / denom) as u32)
+        .collect()
+}
+
+fn t1_curves_from_tier1(t: &Tier1, tn: u32, chosen: Option<u32>) -> Result<Value> {
+    let nd = t
+        .nodes
+        .get(tn as usize)
+        .ok_or_else(|| anyhow!("no tier-1 node {tn}"))?;
+    let log_len = nd.log.len() as u32;
+    let xs = sample_checkpoints(log_len, CURVE_MAX_POINTS);
+
+    let mut node_q: Vec<Option<f64>> = Vec::with_capacity(xs.len());
+    let mut gs: Vec<u32> = Vec::with_capacity(xs.len());
+    let mut cur = 0usize;
+    let mut w_sum = 0.0f64;
+    for &x in &xs {
+        let target = x as usize;
+        while cur < target {
+            w_sum += f64::from(nd.log[cur].1);
+            cur += 1;
+        }
+        gs.push(nd.log[target - 1].0);
+        let q = if x == log_len && log_len == nd.n {
+            nd.q()
+        } else {
+            w_sum / f64::from(x)
+        };
+        node_q.push(Some(q));
+    }
+
+    let mut ordered: Vec<u32> = nd.children.clone();
+    ordered.sort_by_key(|&c| Reverse(t.nodes[c as usize].n));
+    let mut pick_kids: Vec<u32> = ordered.into_iter().take(CURVE_TOP_CHILDREN).collect();
+    if tn == 0 {
+        if let Some(ch_id) = chosen {
+            if nd.children.contains(&ch_id) && !pick_kids.contains(&ch_id) {
+                pick_kids.push(ch_id);
+            }
+        }
+    }
+
+    let children: Vec<Value> = pick_kids
+        .into_iter()
+        .map(|c| {
+            let ch = &t.nodes[c as usize];
+            let mut cn_vec: Vec<u32> = Vec::with_capacity(gs.len());
+            let mut cq_vec: Vec<Option<f64>> = Vec::with_capacity(gs.len());
+            let mut j = 0usize;
+            let mut cw = 0.0f64;
+            for &g in &gs {
+                while j < ch.log.len() && ch.log[j].0 <= g {
+                    cw += f64::from(ch.log[j].1);
+                    j += 1;
+                }
+                let cn = j as u32;
+                cn_vec.push(cn);
+                let cq = (cn > 0).then(|| {
+                    if cn == ch.n {
+                        1.0 - ch.q()
+                    } else {
+                        1.0 - cw / f64::from(cn)
+                    }
+                });
+                cq_vec.push(cq);
+            }
+            json!({
+                "t": c,
+                "label": turn_label(&nd.state, &ch.state),
+                "total_n": ch.n,
+                "final_q": (ch.n > 0).then(|| 1.0 - ch.q()),
+                "n": cn_vec,
+                "q": cq_vec,
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "t": tn,
+        "total_visits": nd.n,
+        "xs": xs,
+        "node_q": node_q,
+        "children": children,
+    }))
+}
+
 /// Tier-1 node `tn` and its turns, as the tree stood after the search's
 /// first `k` visits (all: `u32::MAX`). `found_at` / `last_at`: which of this
 /// node's visits (0-based, completed ones) first and last went through the
 /// turn, by then.
-fn t1_node(s: &Search, tn: u32, k: u32) -> anyhow::Result<Value> {
-    let t =
-        s.t.as_ref()
-            .ok_or_else(|| anyhow::anyhow!("no tier-1 search"))?;
+fn t1_node(s: &Search, tn: u32, k: u32) -> Result<Value> {
+    let t = s.t.as_ref().ok_or_else(|| anyhow!("no tier-1 search"))?;
     let nd = t
         .nodes
         .get(tn as usize)
-        .ok_or_else(|| anyhow::anyhow!("no tier-1 node {tn}"))?;
+        .ok_or_else(|| anyhow!("no tier-1 node {tn}"))?;
     let pri = t.priors(tn);
     let lat = nd.lattice.as_ref();
     let found_by = |c: u32| t.nodes[c as usize].log.first().is_some_and(|e| e.0 <= k);
@@ -684,8 +854,9 @@ fn t1_node(s: &Search, tn: u32, k: u32) -> anyhow::Result<Value> {
     let (n, w) = t.visits_upto(tn, k);
     Ok(json!({
         "t": tn,
+        "board_n": N,
         "n": n,
-        "q": if n > 0 && n < nd.n { w / f64::from(n) } else { nd.q() },
+        "q": (n > 0).then(|| if n < nd.n { w / f64::from(n) } else { nd.q() }),
         "mean": (n > 0).then(|| w / f64::from(n)),
         "side": nd.state.real_base().side,
         "turn": nd.state.real_base().turn,
@@ -697,6 +868,8 @@ fn t1_node(s: &Search, tn: u32, k: u32) -> anyhow::Result<Value> {
             "expansions": l.stats.expansions,
             "sinks": l.stats.sinks,
             "descents": l.stats.descents,
+            "taken": l.stats.taken,
+            "dead": cached_refuted_dead(s, tn, l),
         })),
         "children": kids,
     }))
@@ -711,22 +884,24 @@ fn stage_name(s: Stage) -> &'static str {
     }
 }
 
-fn lat_node(s: &mut Search, tn: u32, n: u32) -> anyhow::Result<Value> {
-    let t =
-        s.t.as_mut()
-            .ok_or_else(|| anyhow::anyhow!("no tier-1 search"))?;
-    anyhow::ensure!((tn as usize) < t.nodes.len(), "no tier-1 node {tn}");
+fn lat_node(s: &mut Search, tn: u32, n: u32) -> Result<Value> {
+    let t = s.t.as_mut().ok_or_else(|| anyhow!("no tier-1 search"))?;
+    ensure!((tn as usize) < t.nodes.len(), "no tier-1 node {tn}");
     let turns = t.turns(tn);
     let nd = &mut t.nodes[tn as usize];
     let l = nd
         .lattice
         .as_mut()
-        .ok_or_else(|| anyhow::anyhow!("tier-1 node {tn} has no lattice (never searched)"))?;
-    anyhow::ensure!((n as usize) < l.nodes.len(), "no lattice node {n}");
+        .ok_or_else(|| anyhow!("tier-1 node {tn} has no lattice (never searched)"))?;
+    ensure!((n as usize) < l.nodes.len(), "no lattice node {n}");
+    l.ensure_state(n);
     let inner = l.nodes[n as usize].kind == Kind::Inner && l.nodes[n as usize].expanded;
     let st = inner.then(|| l.stats(n));
+    let taken_sinks = taken_sink_keys(l);
+    let is_sink = is_sink_node(l, &l.nodes[n as usize]);
+    let node_taken = is_taken_node(l, &taken_sinks, n);
     let node = &l.nodes[n as usize];
-    let state = &node.state();
+    let state = node.state();
     // "turns": the tier-1 turns through each commitment, as generation
     // computes them (Lattice::turn_marginals).
     let ((mn, mw), marg) = l.turn_marginals(n, &turns);
@@ -737,11 +912,20 @@ fn lat_node(s: &mut Search, tn: u32, n: u32) -> anyhow::Result<Value> {
         .map(|(k, kid)| {
             let (kn, kw) = st.as_ref().map_or((0.0, 0.0), |s| s.kids[k]);
             let (sn, sw) = marg[k];
+            let kid_taken = if !kid.dead {
+                false
+            } else if kid.node != NONE {
+                is_taken_node(l, &taken_sinks, kid.node)
+            } else {
+                let kk = node.key.with(kid.var as usize, kid.choice);
+                taken_sinks.iter().any(|sk| sk.includes(&kk))
+            };
+            let kid_dead = kid.dead && !kid_taken;
             json!({
                 "k": k,
                 "var": kid.var,
-                "cell": crate::map::cell_name(if state.flipped {
-                    crate::map::rot(kid.cell as usize) as u8
+                "cell": cell_name(if state.flipped {
+                    rot(kid.cell as usize) as u8
                 } else {
                     kid.cell
                 }),
@@ -752,18 +936,23 @@ fn lat_node(s: &mut Search, tn: u32, n: u32) -> anyhow::Result<Value> {
                 "q": (kn > 0.0).then(|| kw / kn),
                 "sn": sn,
                 "sq": (sn > 0.0).then(|| sw / sn),
-                "dead": kid.dead,
+                "taken": kid_taken,
+                "dead": kid_dead,
                 "child": (kid.node != NONE).then_some(kid.node),
             })
         })
         .collect();
+    let kind_str = if is_sink {
+        "sink"
+    } else if node.kind == Kind::Inner || node_taken {
+        "inner"
+    } else {
+        "dead"
+    };
     Ok(json!({
         "node": n,
-        "kind": match node.kind {
-            Kind::Inner => "inner",
-            Kind::Sink => "sink",
-            Kind::Dead => "dead",
-        },
+        "kind": kind_str,
+        "taken": node_taken,
         "stage": stage_name(state.stage),
         "expanded": node.expanded,
         "decided": node.key.mask.count_ones(),
@@ -771,21 +960,24 @@ fn lat_node(s: &mut Search, tn: u32, n: u32) -> anyhow::Result<Value> {
         "q": st.as_ref().and_then(|s| (s.n > 0.0).then(|| s.w / s.n)),
         "sn": mn,
         "sq": (mn > 0.0).then(|| mw / mn),
+        "own_v": (node.expanded && node.own_v.is_finite()).then_some(node.own_v),
         "value": node.value,
+        "energy": node.energy.filter(|e| e.is_finite()),
+        "ret_n": is_sink.then_some(node.ret_n),
         "board": board_hex(&board_of(state, false)),
         "kids": kids,
     }))
 }
 
-fn handle(path: &str, q: &HashMap<String, String>) -> anyhow::Result<Value> {
-    let num = |k: &str| -> anyhow::Result<u64> {
+fn handle(path: &str, q: &HashMap<String, String>) -> Result<Value> {
+    let num = |k: &str| -> Result<u64> {
         q.get(k)
-            .ok_or_else(|| anyhow::anyhow!("missing {k}"))?
+            .ok_or_else(|| anyhow!("missing {k}"))?
             .parse::<u64>()
-            .map_err(|e| anyhow::anyhow!("{k}: {e}"))
+            .map_err(|e| anyhow!("{k}: {e}"))
     };
     match path {
-        "/last" => Ok(json!({ "id": LAST_SEAT.load(Relaxed) })),
+        "/last" => Ok(json!({ "id": LAST_SEAT.load(Relaxed), "board_n": N })),
         "/live" => Ok(LIVE.lock().unwrap().clone().unwrap_or(Value::Null)),
         "/config" => {
             // Set any of n1, secs (0: visits), inflight; answer the budget.
@@ -814,6 +1006,7 @@ fn handle(path: &str, q: &HashMap<String, String>) -> anyhow::Result<Value> {
                 *PARAMS.lock().unwrap() = Some(p.clone());
             }
             Ok(json!({
+                "board_n": N,
                 "n1": b.n1,
                 "secs": b.secs,
                 "inflight": b.inflight,
@@ -851,13 +1044,58 @@ fn handle(path: &str, q: &HashMap<String, String>) -> anyhow::Result<Value> {
             num("t")? as u32,
             num("k").map_or(u32::MAX, |k| k.min(u64::from(u32::MAX)) as u32),
         ),
+        "/t1/curves" => {
+            let s = find(num("id")?)?;
+            let s = s.lock().unwrap();
+            let t = s.t.as_ref().ok_or_else(|| anyhow!("no tier-1 search"))?;
+            let tn = q
+                .get("t")
+                .map_or(Ok(0u32), |v| v.parse::<u32>().map_err(|e| anyhow!("t: {e}")))?;
+            t1_curves_from_tier1(t, tn, s.chosen)
+        }
         "/lat" => lat_node(
             &mut find(num("id")?)?.lock().unwrap(),
             num("t")? as u32,
             num("node")? as u32,
         ),
-        _ => anyhow::bail!("unknown path {path}"),
+        _ => bail!("unknown path {path}"),
     }
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hex_val = |c: u8| match c {
+                b'0'..=b'9' => Some(c - b'0'),
+                b'a'..=b'f' => Some(c - b'a' + 10),
+                b'A'..=b'F' => Some(c - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        } else if b[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_query(query: &str) -> HashMap<String, String> {
+    query
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (percent_decode(k), percent_decode(v)))
+        .collect()
 }
 
 fn respond(mut s: TcpStream, status: &str, body: &[u8]) {
@@ -870,6 +1108,7 @@ fn respond(mut s: TcpStream, status: &str, body: &[u8]) {
 }
 
 fn serve_one(s: TcpStream) {
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
     let mut r = BufReader::new(match s.try_clone() {
         Ok(c) => c,
         Err(_) => return,
@@ -889,28 +1128,208 @@ fn serve_one(s: TcpStream) {
     let target = line.split_whitespace().nth(1).unwrap_or("/");
     let target = target.strip_prefix("/latapi").unwrap_or(target);
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let q: HashMap<String, String> = query
-        .split('&')
-        .filter_map(|kv| kv.split_once('='))
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
+    let q = parse_query(query);
     match handle(path, &q) {
-        Ok(v) => respond(s, "200 OK", &serde_json::to_vec(&v).unwrap_or_default()),
+        Ok(v) => respond(s, "200 OK", &to_vec(&v).unwrap_or_default()),
         Err(e) => respond(
             s,
             "400 Bad Request",
-            &serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+            &to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
         ),
     }
 }
 
 /// Serve the panel's JSON on `addr` (blocks; run it on its own thread).
-pub fn serve_http(addr: &str) -> anyhow::Result<()> {
+pub fn serve_http(addr: &str) -> Result<()> {
     let listener = TcpListener::bind(addr)?;
     eprintln!("lattice panel: http on {addr}");
     for s in listener.incoming() {
         let Ok(s) = s else { continue };
-        std::thread::spawn(move || serve_one(s));
+        thread::spawn(move || serve_one(s));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyEval;
+
+    impl LatticeEval for DummyEval {
+        fn both(
+            &self,
+            reqs: &[ExpandReq],
+            states: &[&StepState],
+        ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+            let exps = reqs
+                .iter()
+                .map(|r| ExpandOut {
+                    logits: (0..r.slots.len()).map(|i| -(i as f32) * 0.1).collect(),
+                    values: vec![0.55; r.slots.len()],
+                    value: 0.52,
+                    energy: 0.75,
+                    trunk: None,
+                })
+                .collect();
+            let vals = states
+                .iter()
+                .enumerate()
+                .map(|(i, _)| ValueOut {
+                    v: 0.4 + (i % 5) as f32 * 0.05,
+                    trunk: None,
+                })
+                .collect();
+            Ok((exps, vals))
+        }
+    }
+
+    #[test]
+    fn percent_decode_and_query_parsing() {
+        assert_eq!(percent_decode("1%2C2%2c3"), "1,2,3");
+        assert_eq!(percent_decode("hello+world%21"), "hello world!");
+        assert_eq!(percent_decode("Zc0%E2%86%92d1"), "Zc0→d1");
+        assert_eq!(percent_decode("bad%ZZ%2"), "bad%ZZ%2");
+
+        let q = parse_query("id=42&state=0a%2Cb1&label=a+b%2fc");
+        assert_eq!(q.get("id").map(String::as_str), Some("42"));
+        assert_eq!(q.get("state").map(String::as_str), Some("0a,b1"));
+        assert_eq!(q.get("label").map(String::as_str), Some("a b/c"));
+    }
+
+    #[test]
+    fn curve_checkpoint_sampling_properties() {
+        assert!(sample_checkpoints(0, 64).is_empty());
+        assert_eq!(sample_checkpoints(1, 64), vec![1]);
+        assert_eq!(sample_checkpoints(5, 64), vec![1, 2, 3, 4, 5]);
+
+        let exact64 = sample_checkpoints(64, 64);
+        assert_eq!(exact64.len(), 64);
+        assert_eq!(exact64[0], 1);
+        assert_eq!(exact64[63], 64);
+
+        for total in [65u32, 128, 801, 32_000] {
+            let xs = sample_checkpoints(total, 64);
+            assert_eq!(xs.len(), 64);
+            assert_eq!(*xs.first().unwrap(), 1);
+            assert_eq!(*xs.last().unwrap(), total);
+            for w in xs.windows(2) {
+                assert!(w[0] < w[1], "not strictly monotonic at total={total}: {xs:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn t1_q_null_before_visit_curves_and_taken_vs_dead() {
+        let real = Minions::initial_state();
+        let start = StepState::begin(&real, 7);
+        let mut params = T1Params::default();
+        params.pw_c = 4.0;
+        params.t2_take = true;
+        let mut t = Tier1::new(start, params.clone());
+        let eval = DummyEval;
+        t.run_inflight(&eval, 28, 4).unwrap();
+        let chosen = t.best_child();
+        assert!(chosen.is_some());
+        assert!(!t.nodes[0].children.is_empty());
+
+        let first_child = t.nodes[0].children[0];
+        let first_sink = t.nodes[first_child as usize].sink;
+        t.lattice_mut(0).feed_energy(first_sink, 1.75);
+
+        let mut s = Search {
+            id: 99,
+            n1: 28,
+            ms: 5,
+            real,
+            t: Some(t),
+            params,
+            chosen,
+            kill: None,
+            deep: None,
+            refuted_dead: Mutex::new(HashMap::new()),
+        };
+
+        let sum = summary(&s);
+        assert_eq!(sum["board_n"], json!(N));
+        let last = handle("/last", &HashMap::new()).unwrap();
+        assert_eq!(last["board_n"], json!(N));
+
+        // Before `first_child` was ever visited (`k = 0`, while root visit 0 is its own eval),
+        // `t1_node` on `first_child` has `n == 0` and must return `q: null`, NOT `nd.q()`.
+        let child_first_g = s.t.as_ref().unwrap().nodes[first_child as usize].log[0].0;
+        assert!(child_first_g >= 1);
+        let before = t1_node(&s, first_child, child_first_g - 1).unwrap();
+        assert_eq!(before["n"], json!(0));
+        assert!(before["q"].is_null(), "expected null q at n=0, got {before}");
+        assert!(before["mean"].is_null());
+
+        // Root `t1_node` exposes `board_n` and `lattice.{taken, dead}` without conflating taken sinks as dead,
+        // and caches `refuted_dead` per `tn` across `?k=K` slider queries.
+        assert!(s.refuted_dead.lock().unwrap().get(&0).is_none());
+        let root_t1 = t1_node(&s, 0, u32::MAX).unwrap();
+        assert_eq!(root_t1["board_n"], json!(N));
+        let lat_summary = &root_t1["lattice"];
+        let taken_cnt = lat_summary["taken"].as_u64().unwrap();
+        let dead_cnt = lat_summary["dead"].as_u64().unwrap();
+        assert!(taken_cnt > 0, "expected taken sinks under t2_take=true");
+        assert_eq!(dead_cnt, 0, "taken sinks must not be counted as refuted dead");
+        assert_eq!(s.refuted_dead.lock().unwrap().get(&0).copied(), Some(dead_cnt));
+        let slider_t1 = t1_node(&s, 0, 5).unwrap();
+        assert_eq!(slider_t1["lattice"]["dead"].as_u64(), Some(dead_cnt));
+
+        // Convergence curves match final state and report null before child discovery.
+        let curves = t1_curves_from_tier1(s.t.as_ref().unwrap(), 0, s.chosen).unwrap();
+        let xs = curves["xs"].as_array().unwrap();
+        let node_q = curves["node_q"].as_array().unwrap();
+        assert_eq!(xs.len(), node_q.len());
+        assert_eq!(xs.first().and_then(Value::as_u64), Some(1));
+        assert_eq!(
+            xs.last().and_then(Value::as_u64),
+            Some(u64::from(s.t.as_ref().unwrap().nodes[0].n))
+        );
+        let curve_kids = curves["children"].as_array().unwrap();
+        assert!(!curve_kids.is_empty());
+        for ck in curve_kids {
+            let ns = ck["n"].as_array().unwrap();
+            let qs = ck["q"].as_array().unwrap();
+            assert_eq!(ns.len(), xs.len());
+            assert_eq!(qs.len(), xs.len());
+            // At x=1 (root's own initial value at g=0), no child has visits yet.
+            assert_eq!(ns[0].as_u64(), Some(0));
+            assert!(qs[0].is_null());
+            assert_eq!(ns.last(), Some(&ck["total_n"]));
+            assert_eq!(qs.last(), Some(&ck["final_q"]));
+        }
+
+        // `lat_node` on the taken sink preserves `kind: "sink"`, sets `taken: true`, and exposes `energy` & `ret_n`.
+        let sink_json = lat_node(&mut s, 0, first_sink).unwrap();
+        assert_eq!(sink_json["kind"], json!("sink"));
+        assert_eq!(sink_json["taken"], json!(true));
+        assert!((sink_json["energy"].as_f64().unwrap() - 1.75).abs() < 1e-5);
+        assert!(sink_json["ret_n"].as_u64().is_some());
+
+        // `lat_node` on root exposes `own_v`, and any taken kid has `taken: true, dead: false`.
+        let root_lat = lat_node(&mut s, 0, 0).unwrap();
+        assert_eq!(root_lat["kind"], json!("inner"));
+        assert_eq!(root_lat["taken"], json!(false));
+        assert!(root_lat["own_v"].as_f64().is_some());
+
+        // Find a parent in the lattice that links directly to `first_sink` and check its `LatKid` flags.
+        let parent_id = {
+            let l = s.t.as_ref().unwrap().lattice(0);
+            (0..l.nodes.len() as u32)
+                .find(|&i| l.nodes[i as usize].kids.iter().any(|k| k.node == first_sink))
+                .expect("parent of taken sink")
+        };
+        let parent_lat = lat_node(&mut s, 0, parent_id).unwrap();
+        let sink_kid = parent_lat["kids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["child"] == json!(first_sink))
+            .expect("kid pointing to taken sink");
+        assert_eq!(sink_kid["taken"], json!(true));
+        assert_eq!(sink_kid["dead"], json!(false));
+    }
 }

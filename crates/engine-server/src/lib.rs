@@ -4,20 +4,84 @@
 //! RequestMove, PlayMatch, and StartSelfPlay are stubbed for M2.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::marker::PhantomData;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use playground_core::{Analyzable, Game, ModelClient, Outcome, Player, Solver, SolverBudget};
+use playground_core::{
+    Analyzable, AnalysisOptions, Game, ModelClient, Outcome, Player, SessionOp, Solver,
+    SolverBudget,
+};
 use playground_protocol::engine_pb::engine_service_server::{EngineService, EngineServiceServer};
+use playground_protocol::engine_pb::session_request::Op;
 use playground_protocol::engine_pb::*;
 use playground_protocol::game_pb::{self, GameHandle, GameState};
 use tokio::sync::RwLock;
 use tonic::{Request, Response, Status};
 
-// ── Game registry ─────────────────────────────────────────────────────────────
+// ── Bounded registries ────────────────────────────────────────────────────────
 
-type Registry = Arc<RwLock<HashMap<String, Vec<u8>>>>;
+pub const MAX_GAMES: usize = 256;
+pub const MAX_SESSIONS: usize = 64;
+
+/// Bounded in-memory LRU map: tracks access order via a monotonic counter and
+/// evicts the least-recently-used entry when inserting a new key at capacity.
+struct BoundedRegistry<K, V> {
+    cap: usize,
+    clock: u64,
+    entries: HashMap<K, (V, u64)>,
+}
+
+impl<K: Eq + Hash + Clone, V> BoundedRegistry<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            clock: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        self.clock += 1;
+        let now = self.clock;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            *entry = (value, now);
+            return;
+        }
+        while self.entries.len() >= self.cap {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(key, (value, now));
+    }
+
+    fn get_touch(&mut self, key: &K) -> Option<&V> {
+        self.clock += 1;
+        let now = self.clock;
+        let entry = self.entries.get_mut(key)?;
+        entry.1 = now;
+        Some(&entry.0)
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        self.entries.remove(key).map(|(v, _)| v)
+    }
+}
+
+type GameRegistry = Arc<RwLock<BoundedRegistry<String, Vec<u8>>>>;
+type SessionRegistry = Arc<RwLock<BoundedRegistry<u64, String>>>;
+
+fn is_session_expired_error(msg: &str) -> bool {
+    msg.contains("has expired")
+}
 
 fn new_handle_id() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -125,7 +189,8 @@ where
     /// NN models by name (e.g. "random", "trained"). The NN player picks one
     /// per RequestMove; empty name = the first inserted.
     models: HashMap<String, Arc<M>>,
-    games: Registry,
+    games: GameRegistry,
+    sessions: SessionRegistry,
     _game: PhantomData<G>,
 }
 
@@ -137,7 +202,8 @@ where
     pub fn new(models: HashMap<String, M>) -> Self {
         Self {
             models: models.into_iter().map(|(k, v)| (k, Arc::new(v))).collect(),
-            games: Arc::new(RwLock::new(HashMap::new())),
+            games: Arc::new(RwLock::new(BoundedRegistry::new(MAX_GAMES))),
+            sessions: Arc::new(RwLock::new(BoundedRegistry::new(MAX_SESSIONS))),
             _game: PhantomData,
         }
     }
@@ -227,7 +293,7 @@ where
 
         let mut games = self.games.write().await;
         let bytes = games
-            .get(&handle_id)
+            .get_touch(&handle_id)
             .ok_or_else(|| Status::not_found(format!("unknown handle {handle_id}")))?
             .clone();
 
@@ -290,9 +356,9 @@ where
             .ok_or_else(|| Status::invalid_argument("analyze: no handle"))?;
 
         let mut state = {
-            let games = self.games.read().await;
+            let mut games = self.games.write().await;
             let bytes = games
-                .get(&handle.handle_id)
+                .get_touch(&handle.handle_id)
                 .ok_or_else(|| Status::not_found("analyze: unknown handle"))?;
             G::decode_state(bytes).map_err(|e| Status::internal(e.to_string()))?
         };
@@ -310,7 +376,7 @@ where
             max_visits: inner.budget.as_ref().and_then(|b| b.max_visits),
             max_millis: inner.budget.as_ref().and_then(|b| b.max_millis),
         };
-        let opts = playground_core::AnalysisOptions {
+        let opts = AnalysisOptions {
             candidates: (inner.candidates > 0).then_some(inner.candidates as usize),
             eval_only: inner.eval_only,
             kernel_sigma: (inner.kernel_sigma > 0.0).then_some(inner.kernel_sigma),
@@ -332,17 +398,16 @@ where
         &self,
         req: Request<SessionRequest>,
     ) -> Result<Response<SessionResponse>, Status> {
-        use playground_core::SessionOp;
-        use session_request::Op;
         let inner = req.into_inner();
+        let mut started_handle = None;
         let op = if inner.session == 0 {
             let handle = inner
                 .handle
                 .ok_or_else(|| Status::invalid_argument("session: starting one needs a handle"))?;
             let mut state = {
-                let games = self.games.read().await;
+                let mut games = self.games.write().await;
                 let bytes = games
-                    .get(&handle.handle_id)
+                    .get_touch(&handle.handle_id)
                     .ok_or_else(|| Status::not_found("session: unknown handle"))?;
                 G::decode_state(bytes).map_err(|e| Status::internal(e.to_string()))?
             };
@@ -360,6 +425,7 @@ where
                     ))
                 }
             };
+            started_handle = Some(handle.handle_id);
             SessionOp::Start {
                 root: state,
                 simulations,
@@ -367,6 +433,16 @@ where
             }
         } else {
             let id = inner.session;
+            let tracked_handle = self
+                .sessions
+                .write()
+                .await
+                .get_touch(&id)
+                .cloned()
+                .ok_or_else(|| {
+                    Status::invalid_argument(format!("session: analysis session {id} has expired"))
+                })?;
+            let _ = self.games.write().await.get_touch(&tracked_handle);
             let owned = |v: &[_]| {
                 v.iter()
                     .map(|b: &_| AsRef::<[u8]>::as_ref(b).to_vec())
@@ -386,11 +462,22 @@ where
                 },
             }
         };
-        let res = G::session(op)
-            .ok_or_else(|| {
-                Status::failed_precondition("session: this engine has no analysable net configured")
-            })?
-            .map_err(|e| Status::invalid_argument(format!("session: {e}")))?;
+        let existing_id = inner.session;
+        let res = match G::session(op).ok_or_else(|| {
+            Status::failed_precondition("session: this engine has no analysable net configured")
+        })? {
+            Ok(res) => res,
+            Err(e) => {
+                let msg = e.to_string();
+                if existing_id != 0 && is_session_expired_error(&msg) {
+                    let _ = self.sessions.write().await.remove(&existing_id);
+                }
+                return Err(Status::invalid_argument(format!("session: {msg}")));
+            }
+        };
+        if let Some(hid) = started_handle {
+            self.sessions.write().await.insert(res.id, hid);
+        }
         Ok(Response::new(SessionResponse {
             session: res.id,
             analysis: Some(analysis_to_proto::<G>(&res.root, res.analysis)),
@@ -419,9 +506,9 @@ where
 
     async fn get_state(&self, req: Request<GameHandle>) -> Result<Response<GameState>, Status> {
         let handle_id = req.into_inner().handle_id;
-        let games = self.games.read().await;
+        let mut games = self.games.write().await;
         let bytes = games
-            .get(&handle_id)
+            .get_touch(&handle_id)
             .ok_or_else(|| Status::not_found(format!("unknown handle {handle_id}")))?;
         let state = G::decode_state(bytes).map_err(|e| Status::internal(e.to_string()))?;
         Ok(Response::new(state_to_proto::<G>(&state)))
@@ -442,7 +529,7 @@ where
         let handle_id = handle.handle_id.clone();
         let mut games = self.games.write().await;
         let bytes = games
-            .get(&handle_id)
+            .get_touch(&handle_id)
             .ok_or_else(|| Status::not_found(format!("unknown handle {handle_id}")))?
             .clone();
 
@@ -480,9 +567,9 @@ where
 
         let bytes = self
             .games
-            .read()
+            .write()
             .await
-            .get(&handle_id)
+            .get_touch(&handle_id)
             .cloned()
             .ok_or_else(|| Status::not_found(format!("unknown handle {handle_id}")))?;
 
@@ -622,4 +709,65 @@ where
         .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_registry_evicts_least_recently_used() {
+        let mut reg = BoundedRegistry::new(3);
+        reg.insert("a".to_string(), 1);
+        reg.insert("b".to_string(), 2);
+        reg.insert("c".to_string(), 3);
+
+        // Touch "a" so "b" becomes the oldest entry.
+        assert_eq!(reg.get_touch(&"a".to_string()), Some(&1));
+
+        // Inserting "d" must evict "b", keeping "a", "c", "d".
+        reg.insert("d".to_string(), 4);
+        assert_eq!(reg.entries.len(), 3);
+        assert!(reg.get_touch(&"b".to_string()).is_none());
+        assert_eq!(reg.get_touch(&"a".to_string()), Some(&1));
+        assert_eq!(reg.get_touch(&"c".to_string()), Some(&3));
+        assert_eq!(reg.get_touch(&"d".to_string()), Some(&4));
+
+        // Updating an existing key refreshes its value without growing past capacity.
+        reg.insert("a".to_string(), 10);
+        assert_eq!(reg.entries.len(), 3);
+        assert_eq!(reg.get_touch(&"a".to_string()), Some(&10));
+
+        assert_eq!(reg.remove(&"c".to_string()), Some(3));
+        assert_eq!(reg.entries.len(), 2);
+    }
+
+    #[test]
+    fn bounded_registry_respects_game_and_session_caps() {
+        let mut games = BoundedRegistry::new(MAX_GAMES);
+        for i in 0..(MAX_GAMES + 40) {
+            games.insert(format!("g{i}"), vec![i as u8]);
+        }
+        assert_eq!(games.entries.len(), MAX_GAMES);
+        assert!(games.get_touch(&"g0".to_string()).is_none());
+        assert!(games.get_touch(&format!("g{}", MAX_GAMES + 39)).is_some());
+
+        let mut sessions = BoundedRegistry::new(MAX_SESSIONS);
+        for i in 1..=(MAX_SESSIONS as u64 + 20) {
+            sessions.insert(i, format!("g{i}"));
+        }
+        assert_eq!(sessions.entries.len(), MAX_SESSIONS);
+        assert!(sessions.get_touch(&1).is_none());
+        assert!(sessions.get_touch(&(MAX_SESSIONS as u64 + 20)).is_some());
+    }
+
+    #[test]
+    fn session_error_only_evicts_on_expiry() {
+        assert!(is_session_expired_error("analysis session 7 has expired"));
+        assert!(is_session_expired_error(
+            "analysis session 7 has expired; start a new one"
+        ));
+        assert!(!is_session_expired_error("empty line"));
+        assert!(!is_session_expired_error("not a step-search edge"));
+    }
 }

@@ -21,12 +21,17 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
-use serde_json::{json, Value};
+use anyhow::{anyhow, bail, Error, Result};
+use serde_json::{json, to_vec, Value};
 
 use crate::game::Minions;
-use crate::steps::StepState;
+use crate::map::N;
+use crate::steps::{StepState, LAZY_WITNESS};
 use crate::tree_save::{board_of, hex, unhex, Meta, NODE_BYTES};
 use playground_core::Game;
 
@@ -396,12 +401,19 @@ impl Server {
         }))
     }
 
-    fn handle(&self, path: &str, q: &HashMap<String, String>) -> anyhow::Result<Value> {
+    fn handle(&self, path: &str, q: &HashMap<String, String>) -> Result<Value> {
         let get = |k: &str| {
             q.get(k)
                 .map(String::as_str)
-                .ok_or_else(|| anyhow::anyhow!("missing {k}"))
+                .ok_or_else(|| anyhow!("missing {k}"))
         };
+        if path == "/meta" {
+            if let (Ok(run), Ok(batch)) = (get("run"), get("batch")) {
+                let meta = self.meta(run, batch)?;
+                return Ok(json!({ "board_n": N, "meta": &*meta }));
+            }
+            return Ok(json!({ "board_n": N }));
+        }
         let (run, batch) = (get("run")?, get("batch")?);
         let round: usize = get("round")?.parse()?;
         let game: usize = get("game")?.parse()?;
@@ -413,16 +425,52 @@ impl Server {
             "/line" => played.clone(),
             "/nodes" => get("idx")?
                 .split(',')
-                .map(|x| x.parse::<u32>().map_err(anyhow::Error::from))
-                .collect::<anyhow::Result<_>>()?,
-            _ => anyhow::bail!("unknown path {path}"),
+                .map(|x| x.parse::<u32>().map_err(Error::from))
+                .collect::<Result<_>>()?,
+            _ => bail!("unknown path {path}"),
         };
         let nodes = idx
             .iter()
             .map(|&i| self.node(key, &meta, &snap, i, &played))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        Ok(json!({ "nodes": nodes, "tree_nodes": snap.len() }))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(json!({ "nodes": nodes, "tree_nodes": snap.len(), "board_n": N }))
     }
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hex_val = |c: u8| match c {
+                b'0'..=b'9' => Some(c - b'0'),
+                b'a'..=b'f' => Some(c - b'a' + 10),
+                b'A'..=b'F' => Some(c - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        } else if b[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_query(query: &str) -> HashMap<String, String> {
+    query
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (percent_decode(k), percent_decode(v)))
+        .collect()
 }
 
 fn respond(mut s: TcpStream, status: &str, body: &[u8]) {
@@ -435,6 +483,7 @@ fn respond(mut s: TcpStream, status: &str, body: &[u8]) {
 }
 
 fn serve_one(server: &Server, s: TcpStream) {
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
     let mut r = BufReader::new(match s.try_clone() {
         Ok(c) => c,
         Err(_) => return,
@@ -455,25 +504,21 @@ fn serve_one(server: &Server, s: TcpStream) {
     let target = line.split_whitespace().nth(1).unwrap_or("/");
     let target = target.strip_prefix("/treeapi").unwrap_or(target);
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let q: HashMap<String, String> = query
-        .split('&')
-        .filter_map(|kv| kv.split_once('='))
-        .map(|(k, v)| (k.to_string(), v.replace("%2C", ",")))
-        .collect();
+    let q = parse_query(query);
     match server.handle(path, &q) {
-        Ok(v) => respond(s, "200 OK", &serde_json::to_vec(&v).unwrap_or_default()),
+        Ok(v) => respond(s, "200 OK", &to_vec(&v).unwrap_or_default()),
         Err(e) => respond(
             s,
             "400 Bad Request",
-            &serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+            &to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
         ),
     }
 }
 
-pub fn serve(dir: &Path, addr: &str) -> anyhow::Result<()> {
+pub fn serve(dir: &Path, addr: &str) -> Result<()> {
     // Replays must enumerate options exactly as the self-play that saved the
     // trees did (the cycle runs with lazy witnesses).
-    crate::steps::LAZY_WITNESS.store(true, std::sync::atomic::Ordering::Relaxed);
+    LAZY_WITNESS.store(true, Relaxed);
     let server = Arc::new(Server {
         dir: dir.to_path_buf(),
         cache: Mutex::new(Cache::default()),
@@ -483,7 +528,25 @@ pub fn serve(dir: &Path, addr: &str) -> anyhow::Result<()> {
     for s in listener.incoming() {
         let Ok(s) = s else { continue };
         let server = server.clone();
-        std::thread::spawn(move || serve_one(&server, s));
+        thread::spawn(move || serve_one(&server, s));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decode_and_meta_board_n() {
+        let q = parse_query("run=r1&batch=b2&idx=0%2C4%2c9");
+        assert_eq!(q.get("idx").map(String::as_str), Some("0,4,9"));
+
+        let srv = Server {
+            dir: PathBuf::from("."),
+            cache: Mutex::new(Cache::default()),
+        };
+        let meta = srv.handle("/meta", &HashMap::new()).unwrap();
+        assert_eq!(meta["board_n"], json!(N));
+    }
 }
