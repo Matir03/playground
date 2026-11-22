@@ -44,6 +44,10 @@
 //!
 //! Values are win probabilities in [0, 1] for the mover of the node shown.
 
+#[cfg(test)]
+use std::env::var;
+#[cfg(test)]
+use std::path::Path;
 use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
@@ -56,15 +60,20 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, ensure, Result};
 use serde_json::{json, to_vec, Value};
 
-use crate::game::{Minions, MinionsMove, MinionsState};
+use crate::game::{Minions, MinionsMove, MinionsState, PHASE_ATTACK};
 #[cfg(test)]
-use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, ValueOut};
+use crate::lattice::{necro_kill, ExpandOut, ExpandReq, LatticeEval, ValueOut};
 use crate::lattice::{Key, Kind, LNode, Lattice, NONE};
-use crate::map::{cell_name, rot, N};
-use crate::steps::{Stage, StepState};
+#[cfg(test)]
+use crate::lattice_ort::OrtLatticeEval;
+#[cfg(test)]
+use crate::map::idx;
+use crate::map::{cell_name, cell_x, cell_y, rot, N};
+use crate::steps::{turn_actions, Stage, StepState};
 use crate::stepsp::LatticePlay;
 use crate::tier1::{T1Params, Tier1};
 use crate::tree_save::{board_of, hex, unhex};
+use crate::units::Unit;
 use playground_core::Game;
 
 /// The seat's player, set by `serve --lattice-net`.
@@ -969,6 +978,133 @@ fn lat_node(s: &mut Search, tn: u32, n: u32) -> Result<Value> {
     }))
 }
 
+fn unit_letter(u: Unit) -> String {
+    u.stats().ch.to_ascii_uppercase().to_string()
+}
+
+fn move_json(state: &MinionsState, mv: &MinionsMove) -> Value {
+    let mv_hex = hex(&Minions::encode_move(mv));
+    match *mv {
+        MinionsMove::Move { from, to } => {
+            let unit = state.piece_at(from).map(|(_, u)| unit_letter(u));
+            json!({
+                "type": "move",
+                "from": cell_name(from),
+                "to": cell_name(to),
+                "from_xy": [cell_x(from), cell_y(from)],
+                "to_xy": [cell_x(to), cell_y(to)],
+                "unit": unit,
+                "mv_hex": mv_hex,
+            })
+        }
+        MinionsMove::Cycle { .. } => {
+            let cells: Vec<String> = mv.cycle_cells().iter().map(|&c| cell_name(c)).collect();
+            let cells_xy: Vec<[i32; 2]> = mv
+                .cycle_cells()
+                .iter()
+                .map(|&c| [cell_x(c), cell_y(c)])
+                .collect();
+            json!({
+                "type": "cycle",
+                "cells": cells,
+                "cells_xy": cells_xy,
+                "mv_hex": mv_hex,
+            })
+        }
+        MinionsMove::Attack { from, to } => {
+            let unit = state.piece_at(from).map(|(_, u)| unit_letter(u));
+            json!({
+                "type": "attack",
+                "from": cell_name(from),
+                "to": cell_name(to),
+                "from_xy": [cell_x(from), cell_y(from)],
+                "to_xy": [cell_x(to), cell_y(to)],
+                "unit": unit,
+                "mv_hex": mv_hex,
+            })
+        }
+        MinionsMove::Buy(u) => json!({
+            "type": "buy",
+            "unit": unit_letter(u),
+            "mv_hex": mv_hex,
+        }),
+        MinionsMove::Spawn { unit, at } => json!({
+            "type": "spawn",
+            "unit": unit_letter(unit),
+            "at": cell_name(at),
+            "at_xy": [cell_x(at), cell_y(at)],
+            "mv_hex": mv_hex,
+        }),
+        MinionsMove::EndPhase => json!({
+            "type": "end_phase",
+            "mv_hex": mv_hex,
+        }),
+    }
+}
+
+fn plan_json(s: &Search) -> Result<Value> {
+    let (raw_actions, label, value, candidates) = if let Some(end) = &s.kill {
+        let actions = turn_actions(&s.real, end.done())?;
+        let label = turn_label(&StepState::begin(&s.real, 0), end);
+        (actions, label, 1.0f64, Vec::new())
+    } else {
+        let t = s.t.as_ref().ok_or_else(|| anyhow!("no tier-1 search"))?;
+        let c = s.chosen.ok_or_else(|| anyhow!("no turn found"))?;
+        let actions = turn_actions(&s.real, t.nodes[c as usize].state.done())?;
+        let label = turn_label(&t.nodes[0].state, &t.nodes[c as usize].state);
+        let value = f64::from(t.root_value());
+        let root = &t.nodes[0];
+        let lat = root.lattice.as_ref();
+        let pri = t.priors(0);
+        let mut kids: Vec<(usize, u32)> = root.children.iter().copied().enumerate().collect();
+        kids.sort_by_key(|&(_, cid)| Reverse(t.nodes[cid as usize].n));
+        let candidates: Vec<Value> = kids
+            .into_iter()
+            .take(12)
+            .map(|(idx, cid)| {
+                let ch = &t.nodes[cid as usize];
+                let q = (ch.n > 0).then(|| 1.0 - f64::from(ch.q()));
+                let sv = lat
+                    .and_then(|l| l.nodes.get(ch.sink as usize))
+                    .and_then(|nd| nd.value);
+                let post = post_position(&root.state, &ch.state).map(|st| board_hex(&st));
+                json!({
+                    "t": cid,
+                    "label": turn_label(&root.state, &ch.state),
+                    "n": ch.n,
+                    "q": q,
+                    "prior": pri.get(idx).copied(),
+                    "sv": sv,
+                    "terminal": ch.terminal.is_some() || ch.state.is_terminal(),
+                    "chosen": s.chosen == Some(cid),
+                    "board": post,
+                })
+            })
+            .collect();
+        (actions, label, value, candidates)
+    };
+
+    let mut cur = s.real.clone();
+    let mut action_vals = Vec::with_capacity(raw_actions.len());
+    for mv in &raw_actions {
+        action_vals.push(move_json(&cur, mv));
+        cur = Minions::apply(&cur, mv);
+    }
+
+    let mut out = summary(s);
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("value".to_string(), json!(value));
+        obj.insert("label".to_string(), json!(label));
+        obj.insert("actions".to_string(), Value::Array(action_vals));
+        obj.insert("post_board".to_string(), json!(board_hex(&cur)));
+        obj.insert("post_winner".to_string(), json!(cur.winner));
+        obj.insert("post_side".to_string(), json!(cur.side));
+        obj.insert("post_turn".to_string(), json!(cur.turn));
+        obj.insert("candidates".to_string(), Value::Array(candidates));
+    }
+    Ok(out)
+}
+
 fn handle(path: &str, q: &HashMap<String, String>) -> Result<Value> {
     let num = |k: &str| -> Result<u64> {
         q.get(k)
@@ -979,6 +1115,77 @@ fn handle(path: &str, q: &HashMap<String, String>) -> Result<Value> {
     match path {
         "/last" => Ok(json!({ "id": LAST_SEAT.load(Relaxed), "board_n": N })),
         "/live" => Ok(LIVE.lock().unwrap().clone().unwrap_or(Value::Null)),
+        "/legal" => {
+            let raw = q.get("state").ok_or_else(|| anyhow!("missing state"))?;
+            let real = Minions::decode_state(&unhex(raw)?)?;
+            let terminal = Minions::outcome(&real).is_terminal();
+            let moves: Vec<Value> = if terminal {
+                Vec::new()
+            } else {
+                Minions::legal_moves(&real)
+                    .iter()
+                    .map(|mv| move_json(&real, mv))
+                    .collect()
+            };
+            Ok(json!({
+                "board_n": N,
+                "terminal": terminal,
+                "winner": real.winner,
+                "side": real.side,
+                "phase": real.phase,
+                "turn": real.turn,
+                "ply": real.ply,
+                "moves": moves,
+            }))
+        }
+        "/apply" => {
+            let raw = q.get("state").ok_or_else(|| anyhow!("missing state"))?;
+            let mv_raw = q.get("mv").ok_or_else(|| anyhow!("missing mv"))?;
+            let real = Minions::decode_state(&unhex(raw)?)?;
+            let mv = Minions::decode_move(&unhex(mv_raw)?)?;
+            ensure!(Minions::is_legal(&real, &mv), "illegal move");
+            let next = Minions::apply(&real, &mv);
+            Ok(json!({
+                "board_n": N,
+                "state": board_hex(&next),
+                "terminal": Minions::outcome(&next).is_terminal(),
+                "winner": next.winner,
+                "side": next.side,
+                "phase": next.phase,
+                "turn": next.turn,
+                "ply": next.ply,
+            }))
+        }
+        "/plan" => {
+            let raw = q.get("state").ok_or_else(|| anyhow!("missing state"))?;
+            let real = Minions::decode_state(&unhex(raw)?)?;
+            ensure!(
+                !Minions::outcome(&real).is_terminal(),
+                "position is already terminal"
+            );
+            ensure!(
+                real.phase == PHASE_ATTACK && real.pstate.iter().all(|&p| p == 0),
+                "plan requires a turn-start position"
+            );
+            let mut b = budget()?;
+            if let Some(v) = q.get("n1").and_then(|v| v.parse::<u32>().ok()) {
+                b.n1 = v.clamp(1, 65_536);
+            }
+            if let Some(v) = q.get("secs").and_then(|v| v.parse::<f64>().ok()) {
+                if v.is_finite() {
+                    b.secs = v.clamp(0.0, 60.0);
+                }
+            }
+            if let Some(v) = q.get("inflight").and_then(|v| v.parse::<usize>().ok()) {
+                b.inflight = v.clamp(1, 256);
+            }
+            let mut p = params()?;
+            set_params(&mut p, q);
+            let s = search_with(&real, b, p)?;
+            let s = s.lock().unwrap();
+            LAST_SEAT.store(s.id, Relaxed);
+            plan_json(&s)
+        }
         "/config" => {
             // Set any of n1, secs (0: visits), inflight; answer the budget.
             let mut b = budget()?;
@@ -1016,15 +1223,25 @@ fn handle(path: &str, q: &HashMap<String, String>) -> Result<Value> {
         }
         "/analyze" => {
             let real = Minions::decode_state(&unhex(q.get("state").map_or("", |s| s.as_str()))?)?;
+            ensure!(
+                !Minions::outcome(&real).is_terminal(),
+                "position is already terminal"
+            );
+            ensure!(
+                real.phase == PHASE_ATTACK && real.pstate.iter().all(|&p| p == 0),
+                "analyze requires a turn-start position"
+            );
             let mut b = budget()?;
-            if let Some(v) = q.get("n1").and_then(|v| v.parse().ok()) {
-                b.n1 = v;
+            if let Some(v) = q.get("n1").and_then(|v| v.parse::<u32>().ok()) {
+                b.n1 = v.max(1);
             }
-            if let Some(v) = q.get("secs").and_then(|v| v.parse().ok()) {
-                b.secs = v;
+            if let Some(v) = q.get("secs").and_then(|v| v.parse::<f64>().ok()) {
+                if v.is_finite() {
+                    b.secs = v.max(0.0);
+                }
             }
-            if let Some(v) = q.get("inflight").and_then(|v| v.parse().ok()) {
-                b.inflight = v;
+            if let Some(v) = q.get("inflight").and_then(|v| v.parse::<usize>().ok()) {
+                b.inflight = v.clamp(1, 256);
             }
             let mut p = params()?;
             set_params(&mut p, q);
@@ -1331,5 +1548,124 @@ mod tests {
             .expect("kid pointing to taken sink");
         assert_eq!(sink_kid["taken"], json!(true));
         assert_eq!(sink_kid["dead"], json!(false));
+
+        // `plan_json` on normal Tier-1 search produces valid structured actions and matching `post_board`.
+        let planned = plan_json(&s).unwrap();
+        assert_eq!(planned["board_n"], json!(N));
+        assert!(planned["actions"].as_array().map_or(false, |a| !a.is_empty()));
+        assert!(planned["post_board"].as_str().is_some());
+        assert!(planned["candidates"].as_array().map_or(false, |c| !c.is_empty()));
+
+        // Replay `actions` via `/legal` and `/apply` to verify exact wire parity.
+        let mut cur_hex = board_hex(&s.real);
+        for act in planned["actions"].as_array().unwrap() {
+            let mv_hex = act["mv_hex"].as_str().unwrap();
+            let legal_res = handle(
+                "/legal",
+                &HashMap::from([("state".to_string(), cur_hex.clone())]),
+            )
+            .unwrap();
+            let legal_hexes: Vec<&str> = legal_res["moves"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|m| m["mv_hex"].as_str())
+                .collect();
+            if act["type"] != "cycle" {
+                assert!(legal_hexes.contains(&mv_hex), "move {act} not in /legal");
+            }
+            let applied = handle(
+                "/apply",
+                &HashMap::from([
+                    ("state".to_string(), cur_hex.clone()),
+                    ("mv".to_string(), mv_hex.to_string()),
+                ]),
+            )
+            .unwrap();
+            cur_hex = applied["state"].as_str().unwrap().to_string();
+        }
+        assert_eq!(cur_hex, planned["post_board"].as_str().unwrap());
+
+        // Reject wrong-length / bad-hex / terminal states cleanly without panicking.
+        assert!(handle("/legal", &HashMap::from([("state".to_string(), "deadbeef".to_string())])).is_err());
+        assert!(handle("/plan", &HashMap::from([("state".to_string(), "deadbeef".to_string())])).is_err());
+        let mut term = Minions::initial_state();
+        term.winner = 1;
+        assert!(handle("/plan", &HashMap::from([("state".to_string(), board_hex(&term))])).is_err());
+        assert!(handle("/analyze", &HashMap::from([("state".to_string(), board_hex(&term))])).is_err());
+        let mut mid = Minions::initial_state();
+        mid.turn = 1;
+        mid.phase = 1;
+        assert!(handle("/plan", &HashMap::from([("state".to_string(), board_hex(&mid))])).is_err());
+        assert!(handle("/analyze", &HashMap::from([("state".to_string(), board_hex(&mid))])).is_err());
+
+        // `plan_json` on a necromancer-kill Search (`s.kill = Some(end)`, `s.t = None`) must not panic.
+        let mut kill_state = MinionsState::default();
+        kill_state.cells.fill(0);
+        let y_necro = idx(1, 1);
+        let b_necro = idx(2, 2);
+        let y_skel1 = idx(1, 2);
+        let y_skel2 = idx(2, 1);
+        // Unit::Necromancer = 0, Unit::Skeleton = 2; cell = 1 + unit + 6*side
+        kill_state.cells[y_necro as usize] = 1;
+        kill_state.cells[b_necro as usize] = 7;
+        kill_state.cells[y_skel1 as usize] = 3;
+        kill_state.cells[y_skel2 as usize] = 3;
+        let kill_start = StepState::begin(&kill_state, 1);
+        let kill_end = necro_kill(&kill_start).expect("expected lethal skeleton kill");
+        let kill_search = Search {
+            id: 100,
+            n1: 1,
+            ms: 1,
+            real: kill_state,
+            t: None,
+            params: T1Params::default(),
+            chosen: None,
+            kill: Some(kill_end),
+            deep: None,
+            refuted_dead: Mutex::new(HashMap::new()),
+        };
+        let kill_planned = plan_json(&kill_search).unwrap();
+        assert_eq!(kill_planned["value"], json!(1.0));
+        assert_eq!(kill_planned["post_winner"], json!(1));
+        assert_eq!(kill_planned["candidates"].as_array().unwrap().len(), 0);
+        assert!(kill_planned["actions"].as_array().unwrap().iter().all(|a| a["type"] != "end_phase"));
+    }
+
+    /// Launch a pure-CPU `lattice_ui::serve_http` instance for CPU-only E2E and differential tests
+    /// (and `scripts/minions-ui.sh --cpu`). Uses `OrtLatticeEval` with the CPU EP when
+    /// `MINIONS_CPU_SERVE_NET` points to a lattice net dir, or `DummyEval` otherwise.
+    #[test]
+    #[ignore = "long-running local CPU HTTP server invoked by tests / scripts/minions-ui.sh --cpu"]
+    fn serve_cpu_for_test() {
+        let addr = var("MINIONS_CPU_SERVE_ADDR").unwrap_or_else(|_| "127.0.0.1:7107".to_string());
+        let n1 = var("MINIONS_CPU_SERVE_N1")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(64);
+        let inflight = var("MINIONS_CPU_SERVE_INFLIGHT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4);
+        let eval: Arc<dyn LatticeEval> = match var("MINIONS_CPU_SERVE_NET") {
+            Ok(dir) if !dir.trim().is_empty() => Arc::new(
+                OrtLatticeEval::load(Path::new(dir.trim()), "cpu", false, 1)
+                    .expect("load CPU OrtLatticeEval"),
+            ),
+            _ => Arc::new(DummyEval),
+        };
+        let mut params = T1Params::default();
+        params.pw_c = 16.0;
+        params.pw_alpha = 0.5;
+        params.value_prior_tau = 100.0;
+        configure(LatticePlay {
+            eval,
+            n1,
+            inflight,
+            params,
+            secs: 0.0,
+            cheap: None,
+        });
+        serve_http(&addr).expect("serve_http failed");
     }
 }

@@ -287,6 +287,23 @@ function Menu({
             games, generation by generation, with side-by-side stats.
           </div>
         </button>
+        <a
+          className="panel-card"
+          href={`${(import.meta.env?.VITE_MINIONS_UI_URL ?? "http://127.0.0.1:8000").replace(/\/$/, "")}/playground`}
+          target="_blank"
+          rel="noopener noreferrer"
+          style={{ ...CARD, textDecoration: "none", color: "inherit" }}
+        >
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: "0.75rem" }}>
+            <strong style={{ fontSize: "1.1rem" }}>Minions of Darkness UI (Playground AI) ↗</strong>
+            <span className="badge badge--muted">submodule</span>
+          </div>
+          <div style={BLURB}>
+            Play against our trained <code>minions-engine</code> lattice net directly inside the full Minions of Darkness
+            web UI (7×7 &amp; 10×10), with live search candidates and 1-click deep links back to this Lattice Inspector.
+            Start both together with <code>scripts/minions-ui.sh --web</code>.
+          </div>
+        </a>
       </div>
     </>
   );

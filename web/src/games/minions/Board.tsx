@@ -37,6 +37,7 @@ import {
   GameId,
   type GameHandle,
   type GameState,
+  GameStateSchema,
   type Move,
   MoveSchema,
   Outcome,
@@ -59,6 +60,7 @@ import {
   AddChildSchema,
 } from "../../gen/playground/engine/engine_pb";
 import { useShortcuts } from "../../lib/shortcuts";
+import { getUrlParam } from "../../lib/urlState";
 import * as H from "./history";
 import { BUYABLE, SIDE_FILL, UNITS } from "./units";
 import { MoveList } from "./MoveList";
@@ -68,10 +70,13 @@ import {
   type DecodedBoard,
   PHASE_ATTACK,
   attackTargets,
+  bytesToHex,
   canMovePiece,
+  decodeBoard,
   decodeGameState,
   getBoardSpec,
   graveyardsHeld,
+  hexToBytes,
   moveTargets,
   netWorth,
   pieceSide,
@@ -122,6 +127,30 @@ function safeDecode(st: GameState | null | undefined): DecodedBoard | null {
   if (!st) return null;
   try {
     return decodeGameState(st);
+  } catch {
+    return null;
+  }
+}
+
+function gameStateFromHex(hex: string): GameState | null {
+  try {
+    const payload = hexToBytes(hex);
+    const decoded = decodeBoard(payload);
+    const outcome =
+      decoded.winner === 1
+        ? Outcome.FIRST_WINS
+        : decoded.winner === 2
+          ? Outcome.SECOND_WINS
+          : decoded.winner === 3
+            ? Outcome.DRAW
+            : Outcome.IN_PROGRESS;
+    return create(GameStateSchema, {
+      gameId: GameId.MINIONS,
+      payload,
+      toMove: decoded.side === 0 ? Player.FIRST : Player.SECOND,
+      outcome,
+      ply: decoded.ply,
+    });
   } catch {
     return null;
   }
@@ -285,6 +314,27 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
   // game — the engine applies it to a copy and the board renders what comes
   // back.
   const [analysisOn, setAnalysisOn] = useState(false);
+  // Optional deep-link params from the Minions UI (`/playground` -> `?view=play&game=minions&search=ID&state=HEX`).
+  const deepLinkSearchId = useMemo(() => {
+    const raw = getUrlParam("search");
+    if (!raw) return null;
+    const parsed = Number(raw);
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+  }, []);
+  const deepLinkStateHex = useMemo(() => {
+    const raw = getUrlParam("state")?.trim() ?? "";
+    return /^[0-9a-fA-F]{266}$|^[0-9a-fA-F]{470}$/.test(raw) ? raw : null;
+  }, []);
+  const minionsUiHref = useMemo(() => {
+    const base = (import.meta.env?.VITE_MINIONS_UI_URL ?? "http://127.0.0.1:8000").replace(/\/$/, "");
+    let linkState = state;
+    if (hist && state) {
+      const startId = H.turnStart(hist, hist.current, turnInfo);
+      linkState = H.node(hist, startId)?.state ?? state;
+    }
+    const hex = linkState ? bytesToHex(linkState.payload) : deepLinkStateHex;
+    return hex ? `${base}/playground?state=${encodeURIComponent(hex)}` : `${base}/playground`;
+  }, [hist, state, deepLinkStateHex]);
   // The lattice player's searches (engine started with --lattice-net): shown
   // whenever that engine answers, unless hidden.
   const [latticeAvail, setLatticeAvail] = useState(false);
@@ -464,7 +514,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     setRing([]);
   }, []);
 
-  const newGame = useCallback(async () => {
+  const newGame = useCallback(async (initialHex?: string | null) => {
     engineAbort.current?.abort();
     engineTurnRef.current = null;
     invalidateView();
@@ -479,8 +529,12 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     setNote(null);
     leaveRing();
     dropAnalysis();
+    const initialState = initialHex ? gameStateFromHex(initialHex) : null;
     try {
-      const h = await client.newGame(create(NewGameRequestSchema, { gameId: GameId.MINIONS }));
+      const req = initialState
+        ? create(NewGameRequestSchema, { gameId: GameId.MINIONS, initialState })
+        : create(NewGameRequestSchema, { gameId: GameId.MINIONS });
+      const h = await client.newGame(req);
       const st = await client.getState(h);
       if (unmounted.current || seq !== gameSeq.current) return;
       setHandle(h);
@@ -488,15 +542,23 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
       commitHist(H.newHistory(st));
       invalidateView();
     } catch (e) {
-      if (!unmounted.current) setError(errText(e));
+      if (unmounted.current || seq !== gameSeq.current) return;
+      if (initialState) {
+        setHandle(null);
+        handleAt.current = null;
+        commitHist(H.newHistory(initialState));
+        invalidateView();
+      } else {
+        setError(errText(e));
+      }
     } finally {
       setBusy(false);
     }
   }, [client, commitHist, dropAnalysis, invalidateView, leaveRing, setBusy, setHandle]);
 
   useEffect(() => {
-    void newGame();
-  }, [newGame]);
+    void newGame(deepLinkStateHex);
+  }, [newGame, deepLinkStateHex]);
 
   /** Move the board to a recorded position.
    *
@@ -1600,6 +1662,16 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
           <button type="button" className="btn btn--sm btn--primary" onClick={restart} disabled={busy}>
             New game
           </button>
+          <a
+            className="btn btn--sm"
+            href={minionsUiHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            style={{ textDecoration: "none" }}
+            title="Open this position in the Minions of Darkness web UI"
+          >
+            Minions UI ↗
+          </a>
           {/* Pause is not analysis: the seats and the record stay as they are,
               and an in-flight search is cut off rather than allowed to land the
               move it was already committed to. */}
@@ -2198,7 +2270,12 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
         (analysisOn ? (
           <LatticePanel key="analysis" state={canAnalyse && !compose ? shownState : null} auto />
         ) : (
-          <LatticePanel key="play" state={state} />
+          <LatticePanel
+            key="play"
+            state={state}
+            initialSearchId={deepLinkSearchId}
+            initialStateHex={deepLinkStateHex}
+          />
         ))}
     </section>
   );

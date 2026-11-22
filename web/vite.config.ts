@@ -33,19 +33,19 @@ export default defineConfig({
         rewrite: (p) => p.replace(/^\/hex/, ""),
       },
       "/mi": {
-        target: "http://127.0.0.1:7105",
+        target: `http://127.0.0.1:${process.env.VITE_ENGINE_PORT ?? "7105"}`,
         changeOrigin: true,
         rewrite: (p) => p.replace(/^\/mi/, ""),
       },
       // Saved self-play trees, node by node (`minions-engine steps-tree-serve`).
       "/treeapi": {
-        target: "http://127.0.0.1:7106",
+        target: `http://127.0.0.1:${process.env.VITE_TREE_PORT ?? "7106"}`,
         changeOrigin: true,
         rewrite: (p) => p.replace(/^\/treeapi/, ""),
       },
       // The lattice seat's searches (`minions-engine serve --lattice-net`).
       "/latapi": {
-        target: "http://127.0.0.1:7107",
+        target: `http://127.0.0.1:${process.env.VITE_LATTICE_PORT ?? "7107"}`,
         changeOrigin: true,
         rewrite: (p) => p.replace(/^\/latapi/, ""),
       },

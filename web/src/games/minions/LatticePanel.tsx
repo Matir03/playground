@@ -2713,6 +2713,10 @@ export interface LatticePanelProps {
   board?: GameState | null;
   /** Analysis mode: search `state` automatically whenever it changes, instead of following the net's moves. */
   auto?: boolean;
+  /** Optional deep-linked search ID from `?search=<id>` (falls back to `initialStateHex` if evicted). */
+  initialSearchId?: number | null;
+  /** Optional deep-linked state hex from `?state=<hex>`. */
+  initialStateHex?: string | null;
   /** Optional commit callback preserved for caller compatibility. */
   onCommit?: (turn: Uint8Array, label: string) => void;
 }
@@ -2734,10 +2738,17 @@ export const LatticePanel = memo(function LatticePanel(props: LatticePanelProps)
   );
 });
 
-function LatticePanelInner({ state: stateProp, board: boardAlias, auto = false }: LatticePanelProps) {
+function LatticePanelInner({
+  state: stateProp,
+  board: boardAlias,
+  auto = false,
+  initialSearchId = null,
+  initialStateHex = null,
+}: LatticePanelProps) {
   const activeState = stateProp ?? boardAlias ?? null;
 
-  const [follow, setFollow] = useState(!auto);
+  const hasDeepLink = Boolean(initialSearchId || initialStateHex);
+  const [follow, setFollow] = useState(!auto && !hasDeepLink);
   const [coords, setCoords] = useState(false);
   const [n1, setN1] = useState(400);
   const [mode, setMode] = useState<"visits" | "time">("visits");
@@ -2888,6 +2899,63 @@ function LatticePanelInner({ state: stateProp, board: boardAlias, auto = false }
     },
     [applySummary],
   );
+
+  // One-shot deep-link hydration (`?search=<id>&state=<hex>` from Minions UI).
+  // Falls back cleanly to `/analyze?state=<hex>` if the search ID was evicted or belongs to a different board.
+  const deepLinkLoadedRef = useRef(false);
+  useEffect(() => {
+    if (deepLinkLoadedRef.current || (!initialSearchId && !initialStateHex)) return;
+    deepLinkLoadedRef.current = true;
+    let completed = false;
+    const ac = new AbortController();
+    openAbortRef.current?.abort();
+    openAbortRef.current = ac;
+    setBusy(true);
+    setError(null);
+    const sameBoardIgnoringPly = (a: string, b: string) =>
+      a.length === b.length
+      && a.length >= 10
+      && a.slice(0, -10).toLowerCase() === b.slice(0, -10).toLowerCase()
+      && a.slice(-2).toLowerCase() === b.slice(-2).toLowerCase();
+    (async () => {
+      try {
+        if (initialSearchId) {
+          try {
+            const s = await api<Summary>(`/search?id=${initialSearchId}`, ac.signal);
+            if (ac.signal.aborted) return;
+            if (initialStateHex && s.board && !sameBoardIgnoringPly(s.board, initialStateHex)) {
+              throw new Error("cached search id belongs to a different position");
+            }
+            completed = true;
+            applySummary(s, `search #${s.id}, turn ${s.turn}`);
+            return;
+          } catch (e) {
+            if (isAbortError(e) || !initialStateHex) throw e;
+          }
+        }
+        if (initialStateHex) {
+          const s = await api<Summary>(
+            `/analyze?state=${encodeURIComponent(initialStateHex)}`,
+            ac.signal,
+          );
+          if (ac.signal.aborted) return;
+          completed = true;
+          applySummary(s, `linked turn ${s.turn}`);
+        }
+      } catch (e) {
+        if (!isAbortError(e)) setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (openAbortRef.current === ac) {
+          openAbortRef.current = null;
+          setBusy(false);
+        }
+      }
+    })();
+    return () => {
+      ac.abort();
+      if (!completed) deepLinkLoadedRef.current = false;
+    };
+  }, [initialSearchId, initialStateHex, applySummary]);
 
   // Follow the net seat with clean sequential setTimeout + exponential backoff + engine restart detection.
   const liveHexRef = useRef<string | null>(liveHex);
