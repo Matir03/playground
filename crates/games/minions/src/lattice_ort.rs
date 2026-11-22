@@ -18,7 +18,7 @@ use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs;
 use std::hash::{BuildHasher, Hash, Hasher};
-use std::mem::{align_of, forget, size_of, size_of_val, swap, take};
+use std::mem::{align_of, forget, size_of, size_of_val, swap};
 use std::path::Path;
 use std::ptr::copy_nonoverlapping;
 use std::sync::atomic::{
@@ -728,6 +728,7 @@ fn run_batch(
         let t_prep = Instant::now();
         let (nh, t) = prepare_t2_indices(b, gather, scratch)?;
         let use_direct = gather
+            && t2_direct_on()
             && dump_cfg().is_none()
             && g.as_ref()
                 .is_some_and(|gr| gr.can_tier2_direct(n2, t, nh, hw));
@@ -1129,6 +1130,14 @@ impl Graph {
 fn one_stream() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| env::var("LATTICE_ONE_STREAM").is_ok_and(|v| v == "1"))
+}
+
+/// `LATTICE_T2_DIRECT=0`: disable direct-to-pinned trunk gathering in
+/// [`Graphs::tier2_direct`], falling back to `materialize_t2_h` + `Graphs::tier2`
+/// (default ON; lets a fixed-seed GPU run diff direct vs materialized outputs).
+fn t2_direct_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env::var("LATTICE_T2_DIRECT").map_or(true, |v| v != "0"))
 }
 
 /// CUDA-graph replays for the lattice nets (`LATTICE_CUDA_GRAPH=1`;
@@ -2457,6 +2466,7 @@ mod tests {
     use super::*;
     use std::hint::black_box;
     use std::iter::repeat_n;
+    use std::mem::take;
     use std::process;
     use std::sync::atomic::Ordering::SeqCst;
     use std::sync::Barrier;
