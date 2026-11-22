@@ -2209,6 +2209,48 @@ impl StepState {
         out
     }
 
+    /// (Item 3b, canonical spawns) The units a spawn could place now: the nonzero [`Self::spawn_options`] (the same
+    /// at every open cell: they depend on money and reinforcements only).
+    pub(crate) fn canon_spawn_units(&self) -> Vec<u8> {
+        let mut o = self.spawn_options();
+        o.retain(|&u| u != 0);
+        o
+    }
+
+    /// (Item 3b) The canonical spawn step from this spawn-stage state, certified by `w`: `Some(cell)` decides every
+    /// undecided spawn cell below `cell` empty (ascending), then buys `unit` at `cell`; None (stop) decides every
+    /// undecided spawn cell empty, completing the turn. Settled, in a box (for lattice nodes).
+    pub(crate) fn canon_spawn_child_box(&self, cell: Option<u8>, unit: u8, w: TurnSpec) -> Box<StepState> {
+        debug_assert_eq!(self.stage, Stage::Spawns);
+        debug_assert!(cell.map_or(true, |h| self.undecided().contains(&h) && unit != 0));
+        let ictx = if nodectx_on() { self.child_ictx(None, unit, &w) } else { None };
+        let mut c = Box::new(self.child_raw(w));
+        let mut skip: CellList = c.spawn_cells[c.idx..]
+            .iter()
+            .copied()
+            .filter(|&x| cell.map_or(true, |h| x < h))
+            .collect();
+        skip.sort_unstable();
+        for &x in skip.iter() {
+            c.decide_spawn(x, 0);
+        }
+        if let Some(h) = cell {
+            c.decide_spawn(h, unit);
+        }
+        c.settle();
+        self.keep_ictx(&mut c, ictx, &w);
+        c
+    }
+
+    /// Decide undecided spawn cell `x` as `v` (swapped into the current slot first), without settling.
+    fn decide_spawn(&mut self, x: u8, v: u8) {
+        let i = self.idx;
+        if let Some(j) = self.spawn_cells[i..].iter().position(|&y| y == x) {
+            self.spawn_cells.swap(i, i + j);
+        }
+        self.apply_step(v);
+    }
+
     // ── Random widening without tier 2 (user 2026-10-30; `randwiden.rs`) ─────
 
     /// The current variable's options under the cheap per-variable filters

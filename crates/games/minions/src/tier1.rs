@@ -88,6 +88,10 @@ pub struct T1Params {
     pub kill_reuse_dead: bool,
     /// [`Lattice::spawn_inherit_buy_eval`] bypass `inherit_out` on actual purchases (`choice != 0`).
     pub t2_spawn_buy_eval: bool,
+    /// [`Lattice::keep_taken_returns`] (`t1x t2kr=1`): taken sinks keep their returns in the tier-2 statistics.
+    pub t2_keep_taken_returns: bool,
+    /// [`Lattice::canon_spawns`] (`t1x cspawns=1`): the canonical purchase-action spawn stage.
+    pub canon_spawns: bool,
     /// Cap `cache.pri_sum` denominator in Tier-1 PUCT `select()` (0.0 = uncapped).
     /// Prevents `vprior=100` + `pw=16/0.5` from cancelling `sqrt(N)` and freezing deep winners.
     pub pri_denom_cap: f64,
@@ -469,6 +473,8 @@ impl Default for T1Params {
             ply_dedup: false,
             kill_reuse_dead: false,
             t2_spawn_buy_eval: false,
+            t2_keep_taken_returns: false,
+            canon_spawns: false,
             pri_denom_cap: 0.0,
             t2_q_mode: 0,
             t2_q_alpha: 0.25,
@@ -3607,6 +3613,8 @@ impl Tier1 {
             l.exp_credit = self.params.t2_exp_credit;
             l.ply_dedup = self.params.ply_dedup;
             l.spawn_inherit_buy_eval = self.params.t2_spawn_buy_eval;
+            l.keep_taken_returns = self.params.t2_keep_taken_returns;
+            l.canon_spawns = self.params.canon_spawns;
             l.q_mode = self.params.t2_q_mode;
             l.q_alpha = self.params.t2_q_alpha;
             l.quick_stages = self.params.quick_stages;
@@ -4195,6 +4203,8 @@ impl Tier1 {
             l.exp_credit = self.params.t2_exp_credit;
             l.ply_dedup = self.params.ply_dedup;
             l.spawn_inherit_buy_eval = self.params.t2_spawn_buy_eval;
+            l.keep_taken_returns = self.params.t2_keep_taken_returns;
+            l.canon_spawns = self.params.canon_spawns;
                 l.q_mode = self.params.t2_q_mode;
                 l.q_alpha = self.params.t2_q_alpha;
                 l.quick_stages = self.params.quick_stages;
