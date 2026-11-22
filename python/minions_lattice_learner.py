@@ -57,7 +57,6 @@ from minions_steps_learner import (
     N_SCALARS,
     SPARSE_DIM,
     SPARSE_PLANES,
-    RMSNorm,
     ResBlock,
     TfBlock,
     init_trunk,
@@ -305,8 +304,8 @@ HEX_PLANES_COUNT = 3
 
 
 def make_hex_planes(n=None):
-    """3 canonical static [1, 3, N, N] hex geometry planes (180°-flip canonical & x<->y symmetric):
-    (0) hex neighbor degree / 6, (1) forward progress (x+y)/(2N-2), (2) flank distance |x-y|/(N-1)."""
+    """3 canonical static [1, 3, N, N] hex geometry planes (all x<->y symmetric; inputs are mover-relative):
+    (0) hex neighbor degree / 6 (180°-invariant), (1) mover forward progress (x+y)/(2N-2), (2) flank distance |x-y|/(N-1) (180°-invariant)."""
     n = N if n is None else n
     dirs = ((-1, 0), (-1, 1), (0, 1), (1, 0), (1, -1), (0, -1))
     out = torch.zeros(1, HEX_PLANES_COUNT, n, n, dtype=torch.float32)
@@ -367,18 +366,19 @@ def build_move_dest(n=None):
 
 class HexBiasTfBlock(nn.Module):
     """Zero-init transformer block for PosNet (--pos-tf) with static learned relative hex-distance bias
-    (no RoPE matmuls -> clean TRT/ONNX export). Takes and returns [B, C, N, N]."""
+    and native opset-17 LayerNorm (TRT FP32-accumulated, no FP16 Pow/ReduceMean overflow, no RoPE matmuls).
+    Takes and returns [B, C, N, N]."""
 
     def __init__(self, ch, heads=4, ffn_mult=8 / 3):
         super().__init__()
         assert ch % heads == 0, (ch, heads)
         self.heads, self.hd = heads, ch // heads
-        self.n1, self.n2 = RMSNorm(ch), RMSNorm(ch)
+        self.n1, self.n2 = nn.LayerNorm(ch), nn.LayerNorm(ch)
         self.qkv = nn.Linear(ch, 3 * ch, bias=False)
         self.o = nn.Linear(ch, ch, bias=False)
-        hid = int(round(ch * ffn_mult / 8)) * 8
-        self.up = nn.Linear(ch, 2 * hid, bias=False)
-        self.down = nn.Linear(hid, ch, bias=False)
+        self.hid = int(round(ch * ffn_mult / 8)) * 8
+        self.up = nn.Linear(ch, 2 * self.hid, bias=False)
+        self.down = nn.Linear(self.hid, ch, bias=False)
         self.rel_bias = nn.Parameter(torch.zeros(heads, 2 * N - 1))
         self.register_buffer("dist_idx", build_hex_dist_matrix(N), persistent=False)
         nn.init.zeros_(self.o.weight)
@@ -395,7 +395,8 @@ class HexBiasTfBlock(nn.Module):
         else:
             y = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
         t = t + self.o(y.transpose(1, 2).reshape(-1, nt, c))
-        g, u = self.up(self.n2(t)).chunk(2, -1)
+        gu = self.up(self.n2(t))
+        g, u = gu[..., : self.hid], gu[..., self.hid :]
         t = t + self.down(F.silu(g) * u)
         return t.transpose(1, 2).reshape(-1, c, N, N)
 
@@ -861,6 +862,7 @@ class T2Net(nn.Module):
             nn.Conv2d(c_trunk + SPARSE_PLANES + N_SCALARS, ch, 1, bias=False), norm2d(ch), nn.ReLU()
         )
         self.blocks = init_trunk(nn.Sequential(*[TfBlock(ch, heads) if heads else ResBlock(ch) for _ in range(blocks)]), ch)
+        assert not kid_move_gather or lview, "--kid-move-gather requires --lview (move slots are shared with fates/spawns in legacy 37-slot layout)"
         self.kid = nn.Conv2d(ch, 2 * SLOTS, 1)
         self.move_gather = MoveGather(ch, dim=16) if kid_move_gather else None
         self.vconv = nn.Sequential(nn.Conv2d(ch, 4, 1, bias=False), norm2d(4), nn.ReLU())
@@ -2067,10 +2069,11 @@ def energy_loss(trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale
     return ce, hf
 
 
-def load_t1_teacher(teacher_dir, dev):
-    """Load a frozen teacher directory (net.pt + optional t2.pt + meta.json) for --distill-t1,
-    auto-detecting its arch/norm/gpool/gpool_se/hex_planes/t1_rich_head/pos_tf/vhead_res/
-    kid_move_gather/kid_adv/lview/lview_v2/t1_trunk/t1_node without mutating student globals."""
+def load_teacher_models(teacher_dir, dev, need_t2=False, tag="teacher"):
+    """Load a frozen teacher directory (net.pt + optional t2.pt + meta.json), auto-detecting
+    its arch/norm/gpool/gpool_se/hex_planes/t1_rich_head/pos_tf/vhead_res/kid_move_gather/
+    kid_adv/lview/lview_v2/t1_trunk/t1_node without mutating student globals.
+    Returns (t_trunk, tt2, tv1, info)."""
     import minions_steps_learner as _sl
 
     tm_path = os.path.join(teacher_dir, "meta.json")
@@ -2101,13 +2104,13 @@ def load_t1_teacher(teacher_dir, dev):
         sd1 = torch.load(tn1_path, map_location=dev)
         if isinstance(tn1, PosNet):
             sd1 = pos_from_res(sd1)
-        load_lenient(tn1, sd1, "distill-t1 net1")
+        load_lenient(tn1, sd1, f"{tag} net1")
         tn1.eval()
         for p in tn1.parameters():
             p.requires_grad_(False)
-        if t_t1_trunk or not (t_t1_from_t2 or t_lview):
-            model = tn1
-        else:
+        t_trunk = Trunk(tn1).eval()
+        tt2 = None
+        if need_t2 or not (t_t1_trunk or not (t_t1_from_t2 or t_lview)):
             tch, tbl, thd = parse_arch(t_arch)
             tt2 = T2Net(
                 tn1.stem[0].out_channels,
@@ -2120,11 +2123,14 @@ def load_t1_teacher(teacher_dir, dev):
                 kid_move_gather=bool(tm.get("kid_move_gather") or has_kid_move_gather(tt2_path)),
                 kid_adv=bool(tm.get("kid_adv") or has_kid_adv(tt2_path)),
             ).to(dev)
-            load_lenient(tt2, translate_t2(torch.load(tt2_path, map_location=dev), t_lview), "distill-t1 t2")
+            load_lenient(tt2, translate_t2(torch.load(tt2_path, map_location=dev), t_lview), f"{tag} t2")
             tt2.eval()
             for p in tt2.parameters():
                 p.requires_grad_(False)
-            model = RootValue(Trunk(tn1).eval(), tt2, t_t1_node).eval()
+        if t_t1_trunk or not (t_t1_from_t2 or t_lview):
+            tv1 = tn1
+        else:
+            tv1 = RootValue(t_trunk, tt2, t_t1_node).eval()
     finally:
         _sl.NORM, _sl.GPOOL, _sl.GPOOL_SE = saved
     info = {
@@ -2135,7 +2141,13 @@ def load_t1_teacher(teacher_dir, dev):
         "lview": t_lview,
         "lview_v2": bool(tm.get("lview_v2") or lview_v2_of(tn1_path)),
     }
-    return model, info
+    return t_trunk, tt2, tv1, info
+
+
+def load_t1_teacher(teacher_dir, dev):
+    """Load a frozen teacher's tier-1 value model for --distill-t1."""
+    _, _, tv1, info = load_teacher_models(teacher_dir, dev, need_t2=False, tag="distill-t1")
+    return tv1, info
 
 
 def main():
@@ -2241,6 +2253,8 @@ def main():
         sys.exit(f"--distill-weight must be in [0, 1], got {args.distill_weight}")
     if args.pos_tf < 0:
         sys.exit(f"--pos-tf must be >= 0, got {args.pos_tf}")
+    if args.kid_move_gather and not args.lview:
+        sys.exit("--kid-move-gather requires --lview")
     if args.energy_target in ("value", "boltz_ver_neg") and args.energy_tau <= 0.0:
         sys.exit(f"--energy-tau must be > 0 with --energy-target {args.energy_target}, got {args.energy_tau}")
     globals().update(VALUE_LOSS=args.value_loss, MSE_SCALE=args.mse_scale)
@@ -2499,30 +2513,20 @@ def main():
         sys.exit("--rank-head: no .rank targets in the data (lattice-gen --rank-visits writes them in t2r/)")
     tv1 = None
     if lv_teacher:
-        # Same view: no side files. Tier 1 (turn-start values, the t1
-        # records) matches the teacher's tier 1 too.
-        student_norm, _sl.NORM = _sl.NORM, tm.get("norm", "bn")
-        tn1 = build_t1(tm["t1_arch"]).to(dev)
-        load_lenient(tn1, torch.load(os.path.join(args.teacher, "net.pt"), map_location=dev), "teacher tier 1")
-        tch, tbl, thd = parse_arch(tm["arch"])
-        tt2 = T2Net(tn1.stem[0].out_channels, tch, tbl, True, thd, energy_arch=tm.get("energy_arch", "orig")).to(dev)
-        _sl.NORM = student_norm
-        load_lenient(tt2, translate_t2(torch.load(os.path.join(args.teacher, "t2.pt"), map_location=dev), True), "teacher tier 2")
-        ds.teacher = (Trunk(tn1).eval(), tt2.eval())
+        # Same view: no side files. Tier 1 (turn-start values, the t1 records) matches the teacher's own tier 1.
+        t_trunk, tt2, tv1, t_info = load_teacher_models(args.teacher, dev, need_t2=True, tag="teacher")
+        ds.teacher = (t_trunk, tt2)
         ds.teacher_lview = True
-        tv1 = RootValue(ds.teacher[0], tt2, args.t1_node).eval()
+        print(
+            f"teacher (lview) from {args.teacher}: t1_arch={t_info['t1_arch']} arch={t_info['arch']} "
+            f"t1_trunk={t_info['t1_trunk']} t1_node={t_info['t1_node']} lview_v2={t_info['lview_v2']}"
+        )
     elif args.teacher:
         ds.set_old(old, dev)
         del old
-        student_norm, _sl.NORM = _sl.NORM, tm.get("norm", "bn")
-        tn1 = build_t1(tm["t1_arch"]).to(dev)
-        load_lenient(tn1, torch.load(os.path.join(args.teacher, "net.pt"), map_location=dev), "teacher tier 1")
-        tch, tbl, thd = parse_arch(tm["arch"])
-        tt2 = T2Net(tn1.stem[0].out_channels, tch, tbl, heads=thd).to(dev)
-        _sl.NORM = student_norm
-        load_lenient(tt2, torch.load(os.path.join(args.teacher, "t2.pt"), map_location=dev), "teacher tier 2")
+        t_trunk, tt2, _, _ = load_teacher_models(args.teacher, dev, need_t2=True, tag="teacher")
         assert tm.get("t1_from_t2"), "teacher's tier-1 value must be its tier-2 root value"
-        ds.teacher = (Trunk(tn1).eval(), tt2.eval())
+        ds.teacher = (t_trunk, tt2)
     distill_tv1 = None
     if args.distill_t1:
         distill_tv1, dt_info = load_t1_teacher(args.distill_t1, dev)
