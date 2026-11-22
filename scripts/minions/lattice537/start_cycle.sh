@@ -17,8 +17,8 @@ source $D/cycle_pw; export PW_C PW_ALPHA
 # gated champion: the n512 chain's nets are level with 660 (gate 972 0.516) and fresher data is more diverse.
 # Gates still run (GATE_EVERY) and still set the champion, which no longer plays self-play.
 export GEN_SECS=${GEN_SECS:-0} LR=${LR:-3e-4} EPOCHS=${EPOCHS:-0.5} SP_CHAMP=${SP_CHAMP:-0} MIN_WINDOW=${MIN_WINDOW:-2} T2M_ONLY=${T2M_ONLY:-0} RESET_MIN=${RESET_MIN:-0}
-# Item 1 (2026-11-21): --even-bid target 0.60 eliminates the 74-78% Blue bias in gate/eval matches.
-export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.60}
+# Item 1 (2026-11-21): --even-bid target 0.615 balances Yellow/Blue ~50/50 (0.50=78.5% B, 0.60=62.5% B, 0.63=39.1% B).
+export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.615}
 if [ -n "${DATA_MIN_GEN:-}" ]; then export DATA_MIN_GEN; fi
 # 2026-10-18 (user): energy trains on searched roots only (--energy-min-group-visits 800; self-play
 # writes root groups only, --energy-min-visits 0): interior turns under ~256 visits have one visit per
@@ -42,7 +42,9 @@ if [ -n "${DATA_MIN_GEN:-}" ]; then export DATA_MIN_GEN; fi
 # for exact 0.0000 step-0 Tier-1 function preservation.
 LVIEW_V2=${LVIEW_V2:-1}
 GPOOL=${GPOOL:-1}
-T1_TRUNK=${T1_TRUNK:-1}
+# Empirical 128g check (2026-11-21): frozen-trunk ValueHead (--t1-trunk) scored 0.297 vs gen1365;
+# exact --t1-node (v2_seed_node, 0.00e+00 diff) scored 0.484. Keep T1_TRUNK=0 until trunk is jointly trained.
+T1_TRUNK=${T1_TRUNK:-0}
 OUTCOME_WEIGHT=${OUTCOME_WEIGHT:-0.2}
 # Clean Boltzmann bp=16 energy targets: softmax(Q / tau) over searched root children (t1e q values).
 ENERGY_TARGET=${ENERGY_TARGET:-value}
@@ -126,15 +128,18 @@ fi
 #   PRI_DENOM_CAP=256        (--pri-denom-cap 256 / t1x pdc=256; prevent asymptotic root exploration cancellation)
 #   CANON_SPAWNS=1           (--canon-spawns / t1x cspawns=1; canonical strictly-increasing purchase-action Stage::Spawns)
 export BACKUP_P=${BACKUP_P:-16}
-PW_C_DEEP=${PW_C_DEEP:-4}
+# Empirical 800v checks (2026-11-21): dc=4 hurt at 800v (0.398 bp=inf, 0.445 bp=16; reserve dc=4 for >=4k deep),
+# t2si=1 hurt V1 net OOD (0.422), cspawns=1 hurt V1 net before canon_fold fix (0.387).
+# Enabled verified winners: pd=1 (0.527), t2ec=1 (0.523, +13% speed), pdc=256 (0.531), t2kr=1 (0.520), csplit=1 (0.518), kws=1 (0.500).
+PW_C_DEEP=${PW_C_DEEP:-0}
 PLY_DEDUP=${PLY_DEDUP:-1}
 KILL_REUSE_DEAD=${KILL_REUSE_DEAD:-1}
 COMBAT_SPLIT=${COMBAT_SPLIT:-1}
-T2_SPAWN_BUY_EVAL=${T2_SPAWN_BUY_EVAL:-1}
+T2_SPAWN_BUY_EVAL=${T2_SPAWN_BUY_EVAL:-0}
 T2_EXP_CREDIT=${T2_EXP_CREDIT:-1}
 T2_KEEP_TAKEN_RETURNS=${T2_KEEP_TAKEN_RETURNS:-1}
 PRI_DENOM_CAP=${PRI_DENOM_CAP:-256}
-CANON_SPAWNS=${CANON_SPAWNS:-1}
+CANON_SPAWNS=${CANON_SPAWNS:-0}
 if [ "$PW_C_DEEP" != 0 ] && [ "$PW_C_DEEP" != "0.0" ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --pw-c-deep $PW_C_DEEP"
   SEARCH_T1X="${SEARCH_T1X}+dc=$PW_C_DEEP"
