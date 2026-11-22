@@ -13,19 +13,27 @@
 //! A call costs ~1 ms of host overhead however small, so a runner can wait
 //! for more rows (`LATTICE_MIN_ROWS`, `LATTICE_WAIT_US`).
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::env;
+use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::{Arc, Mutex};
+use std::thread::{spawn, JoinHandle};
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use half::f16;
 use ort::session::Session;
+use serde_json::{from_str, Value};
 
 use crate::latgen::t2_view;
 use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, Pending, Trunk, ValueOut};
-use crate::steps::{StepState, View, MAX_ACTIVE, N_SCALARS, SPARSE_DIM};
+use crate::lview::{net_slot, node_features_ver, NET_SLOTS};
 use crate::map::N as MAPN;
+use crate::ort_net::{build as build_ort, build_trt_profile};
+use crate::steps::{StepState, View, MAX_ACTIVE, N_SCALARS, SPARSE_DIM};
 
 pub const SLOTS: usize = 37;
 /// The TensorRT profiles' limits: rows per call and children per row.
@@ -171,7 +179,7 @@ pub(crate) fn encode_value_rows(
 ) {
     for s in states {
         if lview {
-            push_lview(s, idx, scal);
+            push_lview(s, false, idx, scal);
         } else {
             push_view(&s.view(), idx, scal);
         }
@@ -179,10 +187,10 @@ pub(crate) fn encode_value_rows(
 }
 
 /// A lattice node's (or turn start's) features in the lattice view.
-fn push_lview(s: &StepState, idx: &mut Vec<i32>, scal: &mut Vec<f32>) {
+fn push_lview(s: &StepState, lview_v2: bool, idx: &mut Vec<i32>, scal: &mut Vec<f32>) {
     let mut act = Vec::with_capacity(MAX_ACTIVE);
     let mut sc = [0f32; N_SCALARS];
-    crate::lview::node_features(s, &mut act, &mut sc);
+    node_features_ver(s, lview_v2, &mut act, &mut sc);
     push_act(&act, &sc, idx, scal);
 }
 
@@ -335,9 +343,35 @@ pub static PIPE_FIRES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The adaptive wave (rows), for the report.
 pub static PIPE_WAVE: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    static PROBE_LVIEW_V2: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_probe_lview_v2(v: bool) {
+    PROBE_LVIEW_V2.with(|c| c.set(Some(v)));
+}
+
+/// Probe whether `eval` uses `lview_v2` features (from `LATTICE_LVIEW_V2=1`/`0`
+/// env override, or `OrtLatticeEval`'s per-model `meta.json` / `lattice.json`).
+/// Returns `None` if an evaluator wrapper swallowed the zero-row probe.
+pub fn eval_lview_v2_opt(eval: &dyn LatticeEval) -> Option<bool> {
+    if let Ok(v) = env::var("LATTICE_LVIEW_V2") {
+        return Some(v == "1" || v.eq_ignore_ascii_case("true"));
+    }
+    PROBE_LVIEW_V2.with(|c| c.set(None));
+    let _ = eval.submit(&[], &[]);
+    PROBE_LVIEW_V2.with(|c| c.take())
+}
+
+/// Whether `eval` uses `lview_v2` features (defaults to `false` if unanswered).
+pub fn eval_lview_v2(eval: &dyn LatticeEval) -> bool {
+    eval_lview_v2_opt(eval).unwrap_or(false)
+}
+
 pub struct OrtLatticeEval {
     queue: Arc<Queue>,
-    runners: Vec<std::thread::JoinHandle<()>>,
+    runners: Vec<JoinHandle<()>>,
     /// If positive (lattice.json `value_prior_tau`), the children's prior
     /// logits are their values over this temperature: the prior head is not
     /// used.
@@ -348,6 +382,10 @@ pub struct OrtLatticeEval {
     /// lattice.json `lview`: the net reads [`crate::lview`] features and has
     /// `lview::NET_SLOTS` output slots per cell.
     lview: bool,
+    /// `meta.json` / `lattice.json` `lview_v2` (default `false`): per-model
+    /// V2 lattice-view encoding so V1 champions and V2 candidates coexist in
+    /// the same gate match process.
+    lview_v2: bool,
     cache: Option<Arc<T2Cache>>,
 }
 
@@ -924,17 +962,22 @@ fn t2_key(fp: u128, act: &[u16], sc: &[f32; N_SCALARS], kids: &[i32]) -> u128 {
 }
 
 /// A turn start's key part: a hash of the features its trunk reads.
-fn root_fp(s: &StepState, lview: bool) -> u128 {
-    let (act, sc) = node_feats(s, lview, true);
+fn root_fp(s: &StepState, lview: bool, lview_v2: bool) -> u128 {
+    let (act, sc) = node_feats(s, lview, lview_v2, true);
     t2_key(0, &act, &sc, &[])
 }
 
 /// A node's features as the net reads them (`root`: as a tier-1 row).
-fn node_feats(s: &StepState, lview: bool, root: bool) -> (Vec<u16>, [f32; N_SCALARS]) {
+fn node_feats(
+    s: &StepState,
+    lview: bool,
+    lview_v2: bool,
+    root: bool,
+) -> (Vec<u16>, [f32; N_SCALARS]) {
     let mut act = Vec::with_capacity(MAX_ACTIVE);
     let mut sc = [0f32; N_SCALARS];
     if lview {
-        crate::lview::node_features(s, &mut act, &mut sc);
+        node_features_ver(s, lview_v2, &mut act, &mut sc);
     } else if root {
         s.view().features(&mut act, &mut sc);
     } else {
@@ -1411,7 +1454,162 @@ fn runner(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ModelMeta {
+    c_trunk: usize,
+    gather: bool,
+    value_prior_tau: f32,
+    prior_temp: f32,
+    lview: bool,
+    lview_v2: bool,
+}
+
+fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
+    let meta: Value = from_str(&fs::read_to_string(dir.join("lattice.json"))?)?;
+    let c_trunk = meta["c_trunk"]
+        .as_u64()
+        .ok_or_else(|| anyhow!("lattice.json has no c_trunk"))? as usize;
+    let gather = meta["trunk_gather"].as_bool().unwrap_or(false);
+    let value_prior_tau = meta["value_prior_tau"].as_f64().unwrap_or(0.0) as f32;
+    let prior_temp = meta["prior_temp"].as_f64().unwrap_or(1.0) as f32;
+    let full_meta: Option<Value> = fs::read_to_string(dir.join("meta.json"))
+        .ok()
+        .and_then(|s| from_str(&s).ok());
+    let lview_v2 = full_meta
+        .as_ref()
+        .and_then(|m| m["lview_v2"].as_bool())
+        .or_else(|| meta["lview_v2"].as_bool())
+        .unwrap_or(false);
+    let lview = meta["lview"].as_bool().unwrap_or(false)
+        || full_meta
+            .as_ref()
+            .and_then(|m| m["lview"].as_bool())
+            .unwrap_or(false)
+        || lview_v2;
+    Ok(ModelMeta {
+        c_trunk,
+        gather,
+        value_prior_tau,
+        prior_temp,
+        lview,
+        lview_v2,
+    })
+}
+
+struct PreparedBatch {
+    batch: Batch,
+    live: Vec<usize>,
+    hits: Vec<Option<ExpandOut>>,
+    keys: Vec<Option<u128>>,
+    computed: Vec<Option<usize>>,
+}
+
+fn prepare_batch(
+    reqs: &[ExpandReq],
+    states: &[&StepState],
+    lv: bool,
+    lv2: bool,
+    value_prior_tau: f32,
+    cache: Option<&T2Cache>,
+) -> PreparedBatch {
+    let mut b = Batch::default();
+    b.slots = if lv { NET_SLOTS } else { SLOTS };
+    // Tier-1 rows: the values asked for, then each turn start an
+    // expansion needs a trunk for (once per turn start).
+    let live: Vec<usize> = (0..states.len())
+        .filter(|&i| !states[i].is_terminal())
+        .collect();
+    for &i in &live {
+        if lv {
+            push_lview(states[i], lv2, &mut b.ridx, &mut b.rscal);
+        } else {
+            push_view(&states[i].view(), &mut b.ridx, &mut b.rscal);
+        }
+        b.n1 += 1;
+    }
+    T1_SRC[0].fetch_add(b.n1 as u64, Relaxed);
+    T1_SRC[3].fetch_add(1, Relaxed);
+    let mut root_row: HashMap<*const StepState, usize> = HashMap::new();
+    let mut root_key: HashMap<*const StepState, u128> = HashMap::new();
+    // Per request a cache hit, or None: its row is in the batch (`keys`
+    // parallel to the rows: what to store it under).
+    let mut hits: Vec<Option<ExpandOut>> = Vec::with_capacity(reqs.len());
+    let mut keys: Vec<Option<u128>> = Vec::new();
+    let mut computed = Vec::with_capacity(reqs.len());
+    for r in reqs {
+        let (act, sc) = node_feats(r.node, lv, lv2, false);
+        let kids: Vec<i32> = if lv {
+            let st = r.node.stage;
+            let ns = NET_SLOTS as i32;
+            r.slots
+                .iter()
+                .map(|&(c, s)| c as i32 * ns + i32::from(net_slot(st, s)))
+                .collect()
+        } else {
+            r.slots
+                .iter()
+                .map(|&(c, s)| c as i32 * SLOTS as i32 + i32::from(s))
+                .collect()
+        };
+        // Only requests with a trunk: the others want it back.
+        let key = match (cache, &r.trunk) {
+            (Some(c), Some(_)) => {
+                let fp = *root_key
+                    .entry(r.root as *const StepState)
+                    .or_insert_with(|| root_fp(r.root, lv, lv2));
+                let k = t2_key(fp, &act, &sc, &kids);
+                if let Some(h) = c.get(k, value_prior_tau) {
+                    hits.push(Some(h));
+                    continue;
+                }
+                Some(k)
+            }
+            _ => None,
+        };
+        hits.push(None);
+        keys.push(key);
+        let src = match &r.trunk {
+            Some(t) => {
+                computed.push(None);
+                TrunkSrc::Given(t.clone())
+            }
+            None => {
+                T1_SRC[2].fetch_add(1, Relaxed);
+                let row = *root_row
+                    .entry(r.root as *const StepState)
+                    .or_insert_with(|| {
+                        T1_SRC[1].fetch_add(1, Relaxed);
+                        if lv {
+                            push_lview(r.root, lv2, &mut b.ridx, &mut b.rscal);
+                        } else {
+                            push_view(&r.root.view(), &mut b.ridx, &mut b.rscal);
+                        }
+                        b.n1 += 1;
+                        b.n1 - 1
+                    });
+                computed.push(Some(row));
+                TrunkSrc::Row(row)
+            }
+        };
+        b.trunk.push(src);
+        push_act(&act, &sc, &mut b.nidx, &mut b.nscal);
+        b.kids.push(kids);
+    }
+    PreparedBatch {
+        batch: b,
+        live,
+        hits,
+        keys,
+        computed,
+    }
+}
+
 impl OrtLatticeEval {
+    /// Whether this loaded model uses `lview_v2` feature encoding.
+    pub fn lview_v2(&self) -> bool {
+        self.lview_v2
+    }
+
     /// Override lattice.json's tier-2 prior settings: `temp` divides the
     /// prior head's logits (infinite: uniform priors within each variable),
     /// `value_tau` > 0 takes the kids' values over it instead.
@@ -1428,23 +1626,17 @@ impl OrtLatticeEval {
         }
     }
 
-    /// `dir` holds `tier1.onnx`, `tier2.onnx` and `lattice.json`.
+    /// `dir` holds `tier1.onnx`, `tier2.onnx` and `lattice.json` (plus optional `meta.json`).
     pub fn load(dir: &Path, ep: &str, fp16: bool, runners: usize) -> Result<Self> {
-        let meta: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("lattice.json"))?)?;
-        let c = meta["c_trunk"]
-            .as_u64()
-            .ok_or_else(|| anyhow::anyhow!("lattice.json has no c_trunk"))?
-            as usize;
-        let gather = meta["trunk_gather"].as_bool().unwrap_or(false);
-        let value_prior_tau = meta["value_prior_tau"].as_f64().unwrap_or(0.0) as f32;
-        let prior_temp = meta["prior_temp"].as_f64().unwrap_or(1.0) as f32;
-        let lview = meta["lview"].as_bool().unwrap_or(false);
-        let slots = if lview {
-            crate::lview::NET_SLOTS
-        } else {
-            SLOTS
-        };
+        let ModelMeta {
+            c_trunk: c,
+            gather,
+            value_prior_tau,
+            prior_temp,
+            lview,
+            lview_v2,
+        } = parse_model_meta(dir)?;
+        let slots = if lview { NET_SLOTS } else { SLOTS };
         let p1 = |b: usize| format!("ridx:{b}x{MAX_ACTIVE},rscal:{b}x{N_SCALARS}");
         // `u`: distinct trunk images (gather nets).
         let p2 = |b: usize, t: usize, u: usize| {
@@ -1463,16 +1655,14 @@ impl OrtLatticeEval {
                 // One engine for every shape. The CUDA EP returned wrong
                 // values (NaN, or another row's) for some shapes of the
                 // one-graph export whose inputs were fine on the CPU EP.
-                crate::ort_net::build_trt_profile(&p, fp16, &cache, &min, &opt, &max)
+                build_trt_profile(&p, fp16, &cache, &min, &opt, &max)
             } else {
-                crate::ort_net::build(&p, ep, fp16, &cache)
+                build_ort(&p, ep, fp16, &cache)
             }
         };
         let queue = Arc::new(Queue::default());
         let mut hs = Vec::new();
-        queue
-            .sessions
-            .store(runners.max(1), std::sync::atomic::Ordering::Relaxed);
+        queue.sessions.store(runners.max(1), Relaxed);
         for _ in 0..runners.max(1) {
             let s1 = build("tier1.onnx", p1(1), p1(128), p1(MAX_ROWS))?;
             let s2 = build(
@@ -1487,9 +1677,7 @@ impl OrtLatticeEval {
                 None
             };
             let q = queue.clone();
-            hs.push(std::thread::spawn(move || {
-                runner(s1, s2, graphs, c, gather, &q)
-            }));
+            hs.push(spawn(move || runner(s1, s2, graphs, c, gather, &q)));
         }
         Ok(OrtLatticeEval {
             queue,
@@ -1497,13 +1685,14 @@ impl OrtLatticeEval {
             value_prior_tau,
             prior_temp,
             lview,
+            lview_v2,
             cache: T2Cache::from_env(),
         })
     }
 
     /// Queue `batch` for a runner; its results arrive on the receiver.
-    fn enqueue(&self, batch: Batch) -> std::sync::mpsc::Receiver<Result<Outs>> {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    fn enqueue(&self, batch: Batch) -> Receiver<Result<Outs>> {
+        let (tx, rx) = sync_channel(1);
         {
             let mut g = self.queue.q.lock().unwrap_or_else(|p| p.into_inner());
             self.queue.enq_rows.fetch_add(batch.rows() as u64, Relaxed);
@@ -1524,91 +1713,25 @@ impl LatticeEval for OrtLatticeEval {
     }
 
     fn submit(&self, reqs: &[ExpandReq], states: &[&StepState]) -> Result<Pending> {
-        let mut b = Batch::default();
-        let lv = self.lview;
-        b.slots = if lv { crate::lview::NET_SLOTS } else { SLOTS };
-        // Tier-1 rows: the values asked for, then each turn start an
-        // expansion needs a trunk for (once per turn start).
-        let live: Vec<usize> = (0..states.len())
-            .filter(|&i| !states[i].is_terminal())
-            .collect();
-        for &i in &live {
-            if lv {
-                push_lview(states[i], &mut b.ridx, &mut b.rscal);
-            } else {
-                push_view(&states[i].view(), &mut b.ridx, &mut b.rscal);
-            }
-            b.n1 += 1;
+        PROBE_LVIEW_V2.with(|c| c.set(Some(self.lview_v2)));
+        if reqs.is_empty() && states.is_empty() {
+            return Ok(Pending::ready(Ok((Vec::new(), Vec::new()))));
         }
-        T1_SRC[0].fetch_add(b.n1 as u64, Relaxed);
-        T1_SRC[3].fetch_add(1, Relaxed);
-        let mut root_row: HashMap<*const StepState, usize> = HashMap::new();
-        let mut root_key: HashMap<*const StepState, u128> = HashMap::new();
         let cache = self.cache.clone().filter(|_| T2_CACHE_ON.load(Relaxed));
-        // Per request a cache hit, or None: its row is in the batch (`keys`
-        // parallel to the rows: what to store it under).
-        let mut hits: Vec<Option<ExpandOut>> = Vec::with_capacity(reqs.len());
-        let mut keys: Vec<Option<u128>> = Vec::new();
-        let mut computed = Vec::with_capacity(reqs.len());
-        for r in reqs {
-            let (act, sc) = node_feats(r.node, lv, false);
-            let kids: Vec<i32> = if lv {
-                let st = r.node.stage;
-                let ns = crate::lview::NET_SLOTS as i32;
-                r.slots
-                    .iter()
-                    .map(|&(c, s)| c as i32 * ns + i32::from(crate::lview::net_slot(st, s)))
-                    .collect()
-            } else {
-                r.slots
-                    .iter()
-                    .map(|&(c, s)| c as i32 * SLOTS as i32 + i32::from(s))
-                    .collect()
-            };
-            // Only requests with a trunk: the others want it back.
-            let key = match (&cache, &r.trunk) {
-                (Some(c), Some(_)) => {
-                    let fp = *root_key
-                        .entry(r.root as *const StepState)
-                        .or_insert_with(|| root_fp(r.root, lv));
-                    let k = t2_key(fp, &act, &sc, &kids);
-                    if let Some(h) = c.get(k, self.value_prior_tau) {
-                        hits.push(Some(h));
-                        continue;
-                    }
-                    Some(k)
-                }
-                _ => None,
-            };
-            hits.push(None);
-            keys.push(key);
-            let src = match &r.trunk {
-                Some(t) => {
-                    computed.push(None);
-                    TrunkSrc::Given(t.clone())
-                }
-                None => {
-                    T1_SRC[2].fetch_add(1, Relaxed);
-                    let row = *root_row
-                        .entry(r.root as *const StepState)
-                        .or_insert_with(|| {
-                            T1_SRC[1].fetch_add(1, Relaxed);
-                            if lv {
-                                push_lview(r.root, &mut b.ridx, &mut b.rscal);
-                            } else {
-                                push_view(&r.root.view(), &mut b.ridx, &mut b.rscal);
-                            }
-                            b.n1 += 1;
-                            b.n1 - 1
-                        });
-                    computed.push(Some(row));
-                    TrunkSrc::Row(row)
-                }
-            };
-            b.trunk.push(src);
-            push_act(&act, &sc, &mut b.nidx, &mut b.nscal);
-            b.kids.push(kids);
-        }
+        let PreparedBatch {
+            batch: b,
+            live,
+            hits,
+            keys,
+            computed,
+        } = prepare_batch(
+            reqs,
+            states,
+            self.lview,
+            self.lview_v2,
+            self.value_prior_tau,
+            cache.as_deref(),
+        );
         let rx = (b.rows() > 0).then(|| self.enqueue(b));
         let n_reqs = keys.len();
         let tau = self.value_prior_tau;
@@ -1717,6 +1840,11 @@ fn unpack(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::MinionsState;
+    use crate::lview::LV_SPAWN_SKIP;
+    use crate::steps::Stage;
+    use std::process;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     /// Tier-2 net cost by rows and by kids per row (plain TRT sessions, median of 30): where the tier-2 GPU time goes
     /// (2026-11-04). `LATTICE_DIR` names the nets.
@@ -3193,5 +3321,138 @@ mod tests {
                 fresh.logits, fresh.values, fresh.value
             );
         }
+    }
+
+    #[test]
+    fn per_model_lview_v2_meta_and_coexistence_in_same_process() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root_dir = env::temp_dir().join(format!("minions_ort_v2_test_{}_{stamp}", process::id()));
+        let v1_dir = root_dir.join("gen1356");
+        let v2_dir = root_dir.join("gen1366");
+        let v2_lat_only = root_dir.join("v2_lat_only");
+        fs::create_dir_all(&v1_dir).unwrap();
+        fs::create_dir_all(&v2_dir).unwrap();
+        fs::create_dir_all(&v2_lat_only).unwrap();
+
+        fs::write(
+            v1_dir.join("lattice.json"),
+            r#"{"c_trunk": 96, "trunk_gather": true, "lview": true}"#,
+        )
+        .unwrap();
+        fs::write(v1_dir.join("meta.json"), r#"{"lview": true}"#).unwrap();
+
+        fs::write(
+            v2_dir.join("lattice.json"),
+            r#"{"c_trunk": 96, "trunk_gather": true, "lview": true}"#,
+        )
+        .unwrap();
+        fs::write(
+            v2_dir.join("meta.json"),
+            r#"{"lview": true, "lview_v2": true}"#,
+        )
+        .unwrap();
+
+        fs::write(
+            v2_lat_only.join("lattice.json"),
+            r#"{"c_trunk": 96, "trunk_gather": true, "lview": true, "lview_v2": true}"#,
+        )
+        .unwrap();
+
+        let m1 = parse_model_meta(&v1_dir).unwrap();
+        let m2 = parse_model_meta(&v2_dir).unwrap();
+        let m3 = parse_model_meta(&v2_lat_only).unwrap();
+        let _ = fs::remove_dir_all(&root_dir);
+
+        assert!(m1.lview && !m1.lview_v2);
+        assert!(m2.lview && m2.lview_v2);
+        assert!(m3.lview && m3.lview_v2);
+
+        // Two OrtLatticeEval instances in the same process (champion V1 + candidate V2).
+        let eval_v1 = OrtLatticeEval {
+            queue: Arc::new(Queue::default()),
+            runners: Vec::new(),
+            value_prior_tau: 0.0,
+            prior_temp: 1.0,
+            lview: true,
+            lview_v2: false,
+            cache: Some(Arc::new(T2Cache {
+                shards: (0..CACHE_SHARDS).map(|_| Mutex::default()).collect(),
+                cap: 1024,
+            })),
+        };
+        let eval_v2 = OrtLatticeEval {
+            queue: Arc::new(Queue::default()),
+            runners: Vec::new(),
+            value_prior_tau: 0.0,
+            prior_temp: 1.0,
+            lview: true,
+            lview_v2: true,
+            cache: Some(Arc::new(T2Cache {
+                shards: (0..CACHE_SHARDS).map(|_| Mutex::default()).collect(),
+                cap: 1024,
+            })),
+        };
+        assert!(!eval_v1.lview_v2());
+        assert!(eval_v2.lview_v2());
+        assert!(!eval_lview_v2(&eval_v1));
+        assert!(eval_lview_v2(&eval_v2));
+        // Interleaved probes never cross-contaminate.
+        assert!(!eval_lview_v2(&eval_v1));
+        assert!(eval_lview_v2(&eval_v2));
+
+        // Walk to a Stage::Spawns state with a decided spawn=0 cell and verify per-model batch assembly.
+        let mut real = MinionsState::with_bid(6);
+        real.turn = 1;
+        let root_st = StepState::begin(&real, 19);
+        let mut cur = root_st.clone();
+        while cur.stage != Stage::Spawns {
+            let opts = cur.options();
+            cur = cur.child(opts[0]);
+        }
+        let skipped = cur.spawn_cells[cur.idx];
+        let node_st = cur.child(0);
+        assert_eq!(node_st.stage, Stage::Spawns);
+        let trunk: Trunk = vec![f16::ZERO; 96 * CELLS].into();
+        let slots = vec![(node_st.spawn_cells[node_st.idx], 0u8)];
+        let req = ExpandReq {
+            root: &root_st,
+            node: &node_st,
+            slots: &slots,
+            trunk: Some(trunk),
+        };
+
+        let reqs = [req];
+
+        let pb1 = prepare_batch(
+            &reqs,
+            &[&root_st],
+            eval_v1.lview,
+            eval_v1.lview_v2,
+            0.0,
+            eval_v1.cache.as_deref(),
+        );
+        let pb2 = prepare_batch(
+            &reqs,
+            &[&root_st],
+            eval_v2.lview,
+            eval_v2.lview_v2,
+            0.0,
+            eval_v2.cache.as_deref(),
+        );
+
+        let skip_idx = (LV_SPAWN_SKIP * CELLS + skipped as usize) as i32;
+        assert!(!pb1.batch.nidx.contains(&skip_idx));
+        assert!(pb2.batch.nidx.contains(&skip_idx));
+        for k in [3, 6, 8, 11, 13, 14, 15] {
+            assert_eq!(pb1.batch.nscal[k].to_bits(), 0f32.to_bits());
+            assert_eq!(pb1.batch.rscal[k].to_bits(), 0f32.to_bits());
+        }
+        assert_eq!(pb2.batch.nscal[14], 1.0);
+        assert!(pb2.batch.nscal[15] > 0.0);
+        assert_ne!(pb2.batch.rscal[3], 0.0);
+        assert_ne!(pb1.keys[0], pb2.keys[0]);
     }
 }
