@@ -34,13 +34,13 @@
 //! [`net_slot`] maps a variable's choice to its slot.
 
 use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
-use crate::game::{net_worth, MinionsState, MAX_TURNS};
+use crate::game::{byte_mask, MinionsState, MAX_TURNS};
 use crate::map::{IS_GRAVEYARD, NUM_CELLS};
 use crate::steps::{Stage, StepState, MAX_ACTIVE, N_SCALARS};
 use crate::turn::{
     TurnSpec, MOVE_DEST, NO_MOVE, N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
 };
-use crate::units::{Unit, BUYABLE};
+use crate::units::{BUYABLE, NUM_UNITS, UNIT_STATS};
 
 pub const LV_UNITS: usize = 0;
 pub const LV_GRAVE: usize = 12;
@@ -65,6 +65,65 @@ const GY_BB: Bb = {
     }
     b
 };
+
+/// Unit cost indexed by `MinionsState::cells[c]` (`0` = empty, `1..=6` = side 0, `7..=12` = side 1).
+const CELL_COST: [i32; 1 + 2 * NUM_UNITS] = {
+    let mut t = [0i32; 1 + 2 * NUM_UNITS];
+    let mut u = 0;
+    while u < NUM_UNITS {
+        let cost = UNIT_STATS[u].cost as i32;
+        t[1 + u] = cost;
+        t[1 + NUM_UNITS + u] = cost;
+        u += 1;
+    }
+    t
+};
+
+/// Unit kill rebate indexed by `MinionsState::cells[c]`.
+const CELL_REBATE: [u16; 1 + 2 * NUM_UNITS] = {
+    let mut t = [0u16; 1 + 2 * NUM_UNITS];
+    let mut u = 0;
+    while u < NUM_UNITS {
+        let rebate = UNIT_STATS[u].rebate;
+        t[1 + u] = rebate;
+        t[1 + NUM_UNITS + u] = rebate;
+        u += 1;
+    }
+    t
+};
+
+/// Buyable unit cost indexed by reinforcement slot (`0..BUYABLE.len()`).
+const BUYABLE_COST: [i32; BUYABLE.len()] = {
+    let mut t = [0i32; BUYABLE.len()];
+    let mut s = 0;
+    while s < BUYABLE.len() {
+        t[s] = UNIT_STATS[BUYABLE[s] as usize].cost as i32;
+        s += 1;
+    }
+    t
+};
+
+/// Whether each reinforcement slot is persistent (its V1 reinforcement scalar is
+/// replaced by a tactical scalar in `lview_v2`).
+const BUYABLE_PERSISTENT: [bool; BUYABLE.len()] = {
+    let mut t = [false; BUYABLE.len()];
+    let mut s = 0;
+    while s < BUYABLE.len() {
+        t[s] = UNIT_STATS[BUYABLE[s] as usize].persistent;
+        s += 1;
+    }
+    t
+};
+
+// `post_only_scalars` overwrites sc[3], sc[6], sc[8], sc[11], which are the exact
+// 4 persistent reinforcement slots (side 0/1 x slots 1 and 4).
+const _: () = assert!(
+    !BUYABLE_PERSISTENT[0]
+        && BUYABLE_PERSISTENT[1]
+        && !BUYABLE_PERSISTENT[2]
+        && !BUYABLE_PERSISTENT[3]
+        && BUYABLE_PERSISTENT[4]
+);
 
 pub const FATE_SLOTS: usize = 3;
 pub const MOVE_SLOTS: usize = N_OFFSETS;
@@ -114,37 +173,217 @@ fn decided_of(s: &StepState) -> Decided<'_> {
     }
 }
 
-fn encode_ver(
-    base: &MinionsState,
-    d: &Decided,
+/// Precomputed turn-start (`base`) features shared across sibling nodes of the
+/// same turn (e.g. multiple `ExpandReq`s in `lattice_ort::prepare_batch`).
+pub(crate) struct BasePrecomp {
+    base_act: [u16; MAX_ACTIVE],
+    base_len: u8,
+    board_nw: [i32; 2],
+    my_bb: Bb,
+    opp_bb: Bb,
+    my_necro: Option<u8>,
+    opp_necro: Option<u8>,
+    /// True if either side has >1 necromancer (impossible in real games; triggers
+    /// exact full-scan fallback for synthetic multi-necromancer test boards).
+    multi_necro: bool,
+}
+
+/// Precompute turn-start plane indices and (when `v2`) board-only tactical
+/// aggregates for `base` in one bitboard pass.
+pub(crate) fn precompute_base(base: &MinionsState, v2: bool) -> BasePrecomp {
+    let mut base_act = [0u16; MAX_ACTIVE];
+    let mut len = 0usize;
+    let mut board_nw = [0i32; 2];
+    let mut my_bb: Bb = 0;
+    let mut opp_bb: Bb = 0;
+    let mut my_necro: Option<u8> = None;
+    let mut opp_necro: Option<u8> = None;
+    let mut multi_necro = false;
+
+    let occ = byte_mask(&base.cells, 1, 2 * NUM_UNITS as u8);
+    for c in cells(occ | GY_BB) {
+        let cell = base.cells[c as usize];
+        if cell != 0 {
+            if len < MAX_ACTIVE {
+                base_act[len] = ((LV_UNITS + (cell - 1) as usize) * NUM_CELLS + c as usize) as u16;
+                len += 1;
+            }
+            if v2 {
+                if cell <= NUM_UNITS as u8 {
+                    board_nw[0] += CELL_COST[cell as usize];
+                    my_bb |= bit(c);
+                    if cell == 1 {
+                        if my_necro.is_some() {
+                            multi_necro = true;
+                        }
+                        my_necro = Some(c);
+                    }
+                } else {
+                    board_nw[1] += CELL_COST[cell as usize];
+                    opp_bb |= bit(c);
+                    if cell == 1 + NUM_UNITS as u8 {
+                        if opp_necro.is_some() {
+                            multi_necro = true;
+                        }
+                        opp_necro = Some(c);
+                    }
+                }
+            }
+        }
+        if has(GY_BB, c) && len < MAX_ACTIVE {
+            base_act[len] = (LV_GRAVE * NUM_CELLS + c as usize) as u16;
+            len += 1;
+        }
+    }
+
+    BasePrecomp {
+        base_act,
+        base_len: len as u8,
+        board_nw,
+        my_bb,
+        opp_bb,
+        my_necro,
+        opp_necro,
+        multi_necro,
+    }
+}
+
+/// [`node_features_ver`] reusing a precomputed [`BasePrecomp`] for `s.base`.
+pub(crate) fn node_features_with_base(
+    s: &StepState,
+    pre: &BasePrecomp,
     v2: bool,
     act: &mut Vec<u16>,
     sc: &mut [f32; N_SCALARS],
 ) {
+    if v2 {
+        node_features_with_base_impl::<true>(s, pre, act, sc);
+    } else {
+        node_features_with_base_impl::<false>(s, pre, act, sc);
+    }
+}
+
+fn node_features_with_base_impl<const V2: bool>(
+    s: &StepState,
+    pre: &BasePrecomp,
+    act: &mut Vec<u16>,
+    sc: &mut [f32; N_SCALARS],
+) {
+    let d = decided_of(s);
     act.clear();
-    let mut push = |p: usize, c: u8| act.push((p * NUM_CELLS + c as usize) as u16);
-    for c in 0..NUM_CELLS as u8 {
-        if let Some((side, u)) = base.piece_at(c) {
-            push(LV_UNITS + side as usize * 6 + u as usize, c);
-        }
-        if IS_GRAVEYARD[c as usize] {
-            push(LV_GRAVE, c);
+    if act.capacity() < MAX_ACTIVE {
+        act.reserve(MAX_ACTIVE);
+    }
+    act.extend_from_slice(&pre.base_act[..pre.base_len as usize]);
+    decided_planes_impl::<V2>(&s.base, &d, d.fated, d.movers, d.spawns, act);
+    act.truncate(MAX_ACTIVE);
+    if let (Stage::Spawns, Some(p)) = (s.stage, s.post.as_ref()) {
+        post_only_scalars::<V2>(s, p, sc);
+    } else {
+        scalars_with_board::<V2>(
+            &s.base,
+            &d,
+            Some((
+                pre.board_nw,
+                pre.my_bb,
+                pre.opp_bb,
+                pre.my_necro,
+                pre.opp_necro,
+                pre.multi_necro,
+            )),
+            sc,
+        );
+        if V2 {
+            stage_scalars(s, sc);
         }
     }
-    decided_planes_ver(base, d, d.fated, d.movers, d.spawns, v2, act);
+}
+
+fn encode_impl<const V2: bool>(
+    base: &MinionsState,
+    d: &Decided,
+    act: &mut Vec<u16>,
+    sc: &mut [f32; N_SCALARS],
+) {
+    act.clear();
+    if act.capacity() < MAX_ACTIVE {
+        act.reserve(MAX_ACTIVE);
+    }
+    let mut board_nw = [0i32; 2];
+    let mut my_bb: Bb = 0;
+    let mut opp_bb: Bb = 0;
+    let mut my_necro: Option<u8> = None;
+    let mut opp_necro: Option<u8> = None;
+    let mut multi_necro = false;
+
+    let occ = byte_mask(&base.cells, 1, 2 * NUM_UNITS as u8);
+    for c in cells(occ | GY_BB) {
+        let cell = base.cells[c as usize];
+        if cell != 0 {
+            act.push(((LV_UNITS + (cell - 1) as usize) * NUM_CELLS + c as usize) as u16);
+            if V2 {
+                if cell <= NUM_UNITS as u8 {
+                    board_nw[0] += CELL_COST[cell as usize];
+                    my_bb |= bit(c);
+                    if cell == 1 {
+                        if my_necro.is_some() {
+                            multi_necro = true;
+                        }
+                        my_necro = Some(c);
+                    }
+                } else {
+                    board_nw[1] += CELL_COST[cell as usize];
+                    opp_bb |= bit(c);
+                    if cell == 1 + NUM_UNITS as u8 {
+                        if opp_necro.is_some() {
+                            multi_necro = true;
+                        }
+                        opp_necro = Some(c);
+                    }
+                }
+            }
+        }
+        if has(GY_BB, c) {
+            act.push((LV_GRAVE * NUM_CELLS + c as usize) as u16);
+        }
+    }
+    decided_planes_impl::<V2>(base, d, d.fated, d.movers, d.spawns, act);
     act.truncate(MAX_ACTIVE);
-    scalars_ver(base, d, v2, sc);
+    scalars_with_board::<V2>(
+        base,
+        d,
+        V2.then_some((board_nw, my_bb, opp_bb, my_necro, opp_necro, multi_necro)),
+        sc,
+    );
+}
+
+/// Emit turn-start base planes only (used when `Stage::Spawns` reads scalars
+/// directly from `s.post`, avoiding base tactical-scalar accumulation).
+fn base_planes_only(base: &MinionsState, act: &mut Vec<u16>) {
+    act.clear();
+    if act.capacity() < MAX_ACTIVE {
+        act.reserve(MAX_ACTIVE);
+    }
+    let occ = byte_mask(&base.cells, 1, 2 * NUM_UNITS as u8);
+    for c in cells(occ | GY_BB) {
+        let cell = base.cells[c as usize];
+        if cell != 0 {
+            act.push(((LV_UNITS + (cell - 1) as usize) * NUM_CELLS + c as usize) as u16);
+        }
+        if has(GY_BB, c) {
+            act.push((LV_GRAVE * NUM_CELLS + c as usize) as u16);
+        }
+    }
 }
 
 /// The plane features of the decided cells among `fated`, `movers` and
-/// `spawns` (subsets of `d`'s), in [`encode_ver`]'s order.
-fn decided_planes_ver(
+/// `spawns` (subsets of `d`'s), in [`encode_impl`]'s order.
+fn decided_planes_impl<const V2: bool>(
     base: &MinionsState,
     d: &Decided,
     fated: Bb,
     movers: Bb,
     spawns: Bb,
-    v2: bool,
     act: &mut Vec<u16>,
 ) {
     let mut push = |p: usize, c: u8| act.push((p * NUM_CELLS + c as usize) as u16);
@@ -167,57 +406,77 @@ fn decided_planes_ver(
         } else {
             MOVE_DEST[f as usize][k as usize]
         };
-        if let (Some((_, u)), true) = (base.piece_at(f), (dest as usize) < NUM_CELLS) {
-            push(LV_FINAL + u as usize, dest);
+        let cell = base.cells[f as usize];
+        if cell != 0 && (dest as usize) < NUM_CELLS {
+            let u = ((cell - 1) % NUM_UNITS as u8) as usize;
+            push(LV_FINAL + u, dest);
         }
     }
     for c in cells(spawns) {
         let code = d.spec.spawns[c as usize];
         if code == 0 {
-            if v2 {
+            if V2 {
                 push(LV_SPAWN_SKIP, c);
             }
             continue;
         }
-        let Some(u) = Unit::from_index(code) else {
+        if (code as usize) >= NUM_UNITS {
             continue;
-        };
-        push(LV_FINAL + u as usize, c);
+        }
+        push(LV_FINAL + code as usize, c);
         push(LV_SPAWNED, c);
     }
 }
 
-/// [`encode_ver`]'s scalars: money and reinforcements after the decided fates'
+type BoardSummary = ([i32; 2], Bb, Bb, Option<u8>, Option<u8>, bool);
+
+/// [`encode_impl`]'s scalars: money and reinforcements after the decided fates'
 /// rebates and unsummons and the decided spawns, and the turns left (plus
 /// `lview_v2` projected net-worth diff, Necromancer escape counts, and
 /// graveyard diff when `v2` is true).
+#[cfg(test)]
 fn scalars_ver(base: &MinionsState, d: &Decided, v2: bool, sc: &mut [f32; N_SCALARS]) {
+    if v2 {
+        scalars_with_board::<true>(base, d, None, sc);
+    } else {
+        scalars_with_board::<false>(base, d, None, sc);
+    }
+}
+
+fn scalars_with_board<const V2: bool>(
+    base: &MinionsState,
+    d: &Decided,
+    board: Option<BoardSummary>,
+    sc: &mut [f32; N_SCALARS],
+) {
     let mut money = base.money;
     let mut reinf = base.reinforcements;
     for e in cells(d.fated) {
         let t = d.spec.targets[e as usize];
-        if let Some((side, u)) = base.piece_at(e) {
+        let cell = base.cells[e as usize];
+        if cell != 0 {
+            let side = usize::from(cell > NUM_UNITS as u8);
             if t == TARGET_KILL {
-                money[side as usize] = money[side as usize].saturating_add(u.stats().rebate);
+                money[side] = money[side].saturating_add(CELL_REBATE[cell as usize]);
             } else if t == TARGET_UNSUMMON {
-                if let Some(slot) = u.reinforcement_slot() {
-                    reinf[side as usize][slot] = reinf[side as usize][slot].saturating_add(1);
+                let u_idx = ((cell - 1) % NUM_UNITS as u8) as usize;
+                if u_idx > 0 {
+                    reinf[side][u_idx - 1] = reinf[side][u_idx - 1].saturating_add(1);
                 }
             }
         }
     }
     for c in cells(d.spawns) {
         let code = d.spec.spawns[c as usize];
-        let Some(u) = (code != 0).then(|| Unit::from_index(code)).flatten() else {
+        if code == 0 || (code as usize) >= NUM_UNITS {
             continue;
-        };
+        }
         // A spawn takes a reinforcement, or buys one first.
-        if let Some(slot) = u.reinforcement_slot() {
-            if reinf[0][slot] > 0 {
-                reinf[0][slot] -= 1;
-            } else {
-                money[0] = money[0].saturating_sub(u.stats().cost);
-            }
+        let slot = code as usize - 1;
+        if reinf[0][slot] > 0 {
+            reinf[0][slot] -= 1;
+        } else {
+            money[0] = money[0].saturating_sub(UNIT_STATS[code as usize].cost);
         }
     }
     sc.fill(0.0);
@@ -229,9 +488,103 @@ fn scalars_ver(base: &MinionsState, d: &Decided, v2: bool, sc: &mut [f32; N_SCAL
         }
     }
     sc[12] = MAX_TURNS.saturating_sub(base.turn) as f32 / 30.0;
-    if v2 {
-        v2_board_scalars(base, d, &money, &reinf, sc);
+    if V2 {
+        match board {
+            Some((board_nw, base_my_bb, base_opp_bb, base_my_necro, base_opp_necro, false)) => {
+                v2_board_scalars_from_summary(
+                    base,
+                    d,
+                    &money,
+                    &reinf,
+                    board_nw,
+                    base_my_bb,
+                    base_opp_bb,
+                    base_my_necro,
+                    base_opp_necro,
+                    sc,
+                );
+            }
+            _ => v2_board_scalars(base, d, &money, &reinf, sc),
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn v2_board_scalars_from_summary(
+    base: &MinionsState,
+    d: &Decided,
+    money: &[u16; 2],
+    reinf: &[[u8; BUYABLE.len()]; 2],
+    board_nw: [i32; 2],
+    base_my_bb: Bb,
+    base_opp_bb: Bb,
+    base_my_necro: Option<u8>,
+    base_opp_necro: Option<u8>,
+    sc: &mut [f32; N_SCALARS],
+) {
+    let mut nw = [
+        i32::from(money[0]) + board_nw[0],
+        i32::from(money[1]) + board_nw[1],
+    ];
+    for side in 0..2 {
+        for (slot, &n) in reinf[side].iter().enumerate() {
+            nw[side] += i32::from(n) * BUYABLE_COST[slot];
+        }
+    }
+
+    let moved_my = base_my_bb & d.movers;
+    let mut my_bb = base_my_bb & !moved_my;
+    let mut my_necro = base_my_necro;
+    for c in cells(moved_my) {
+        let k = d.spec.moves[c as usize];
+        let dest = if k == NO_MOVE {
+            c
+        } else {
+            MOVE_DEST[c as usize][k as usize]
+        };
+        if (dest as usize) < NUM_CELLS {
+            my_bb |= bit(dest);
+            if base_my_necro == Some(c) {
+                my_necro = Some(dest);
+            }
+        } else if base_my_necro == Some(c) {
+            my_necro = None;
+        }
+    }
+
+    let mut opp_bb = base_opp_bb;
+    let mut opp_necro = base_opp_necro;
+    for c in cells(base_opp_bb & d.fated) {
+        if matches!(
+            d.spec.targets[c as usize],
+            TARGET_KILL | TARGET_UNSUMMON
+        ) {
+            nw[1] -= CELL_COST[base.cells[c as usize] as usize];
+            opp_bb &= !bit(c);
+            if base_opp_necro == Some(c) {
+                opp_necro = None;
+            }
+        }
+    }
+
+    for c in cells(d.spawns) {
+        let code = d.spec.spawns[c as usize];
+        if code != 0 && (code as usize) < NUM_UNITS {
+            nw[0] += UNIT_STATS[code as usize].cost as i32;
+            my_bb |= bit(c);
+        }
+    }
+
+    let empty = FULL & !(my_bb | opp_bb);
+    let my_esc = my_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
+    let opp_esc = opp_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
+    let my_gy = (my_bb & GY_BB).count_ones() as i32;
+    let opp_gy = (opp_bb & GY_BB).count_ones() as i32;
+
+    sc[3] = (nw[0] - nw[1]) as f32 / 20.0;
+    sc[6] = my_esc as f32 / 6.0;
+    sc[8] = opp_esc as f32 / 6.0;
+    sc[11] = (my_gy - opp_gy) as f32 / 4.0;
 }
 
 fn v2_board_scalars(
@@ -244,19 +597,17 @@ fn v2_board_scalars(
     let mut nw = [i32::from(money[0]), i32::from(money[1])];
     for side in 0..2 {
         for (slot, &n) in reinf[side].iter().enumerate() {
-            nw[side] += i32::from(n) * i32::from(BUYABLE[slot].stats().cost);
+            nw[side] += i32::from(n) * BUYABLE_COST[slot];
         }
     }
     let mut my_bb: Bb = 0;
     let mut opp_bb: Bb = 0;
     let mut my_necro: Option<u8> = None;
     let mut opp_necro: Option<u8> = None;
-    for c in 0..NUM_CELLS as u8 {
-        let Some((side, u)) = base.piece_at(c) else {
-            continue;
-        };
-        if side == 0 {
-            nw[0] += i32::from(u.stats().cost);
+    for c in cells(byte_mask(&base.cells, 1, 2 * NUM_UNITS as u8)) {
+        let cell = base.cells[c as usize];
+        if cell <= NUM_UNITS as u8 {
+            nw[0] += CELL_COST[cell as usize];
             if has(d.movers, c) {
                 let k = d.spec.moves[c as usize];
                 let dest = if k == NO_MOVE {
@@ -266,13 +617,13 @@ fn v2_board_scalars(
                 };
                 if (dest as usize) < NUM_CELLS {
                     my_bb |= bit(dest);
-                    if u == Unit::Necromancer {
+                    if cell == 1 {
                         my_necro = Some(dest);
                     }
                 }
             } else {
                 my_bb |= bit(c);
-                if u == Unit::Necromancer {
+                if cell == 1 {
                     my_necro = Some(c);
                 }
             }
@@ -283,9 +634,9 @@ fn v2_board_scalars(
                     TARGET_KILL | TARGET_UNSUMMON
                 );
             if !removed {
-                nw[1] += i32::from(u.stats().cost);
+                nw[1] += CELL_COST[cell as usize];
                 opp_bb |= bit(c);
-                if u == Unit::Necromancer {
+                if cell == 1 + NUM_UNITS as u8 {
                     opp_necro = Some(c);
                 }
             }
@@ -293,8 +644,8 @@ fn v2_board_scalars(
     }
     for c in cells(d.spawns) {
         let code = d.spec.spawns[c as usize];
-        if let Some(u) = (code != 0).then(|| Unit::from_index(code)).flatten() {
-            nw[0] += i32::from(u.stats().cost);
+        if code != 0 && (code as usize) < NUM_UNITS {
+            nw[0] += UNIT_STATS[code as usize].cost as i32;
             my_bb |= bit(c);
         }
     }
@@ -322,8 +673,30 @@ pub fn node_features_v2(s: &StepState, act: &mut Vec<u16>, sc: &mut [f32; N_SCAL
 
 /// A lattice node's features in V1 (`v2 = false`) or `lview_v2` (`v2 = true`).
 pub fn node_features_ver(s: &StepState, v2: bool, act: &mut Vec<u16>, sc: &mut [f32; N_SCALARS]) {
-    encode_ver(&s.base, &decided_of(s), v2, act, sc);
-    post_scalars(s, v2, sc);
+    if v2 {
+        node_features_impl::<true>(s, act, sc);
+    } else {
+        node_features_impl::<false>(s, act, sc);
+    }
+}
+
+fn node_features_impl<const V2: bool>(
+    s: &StepState,
+    act: &mut Vec<u16>,
+    sc: &mut [f32; N_SCALARS],
+) {
+    let d = decided_of(s);
+    if let (Stage::Spawns, Some(p)) = (s.stage, s.post.as_ref()) {
+        base_planes_only(&s.base, act);
+        decided_planes_impl::<V2>(&s.base, &d, d.fated, d.movers, d.spawns, act);
+        act.truncate(MAX_ACTIVE);
+        post_only_scalars::<V2>(s, p, sc);
+    } else {
+        encode_impl::<V2>(&s.base, &d, act, sc);
+        if V2 {
+            stage_scalars(s, sc);
+        }
+    }
 }
 
 /// [`node_features`]' scalars alone.
@@ -338,8 +711,22 @@ pub fn node_scalars_v2(s: &StepState, sc: &mut [f32; N_SCALARS]) {
 
 /// [`node_features_ver`]' scalars alone.
 pub fn node_scalars_ver(s: &StepState, v2: bool, sc: &mut [f32; N_SCALARS]) {
-    scalars_ver(&s.base, &decided_of(s), v2, sc);
-    post_scalars(s, v2, sc);
+    if v2 {
+        node_scalars_impl::<true>(s, sc);
+    } else {
+        node_scalars_impl::<false>(s, sc);
+    }
+}
+
+fn node_scalars_impl<const V2: bool>(s: &StepState, sc: &mut [f32; N_SCALARS]) {
+    if let (Stage::Spawns, Some(p)) = (s.stage, s.post.as_ref()) {
+        post_only_scalars::<V2>(s, p, sc);
+    } else {
+        scalars_with_board::<V2>(&s.base, &decided_of(s), None, sc);
+        if V2 {
+            stage_scalars(s, sc);
+        }
+    }
 }
 
 /// The plane features `child` has beyond `parent` (`child` = `parent` plus
@@ -367,15 +754,25 @@ pub fn step_added_planes_ver(
     if p.fated & !c.fated != 0 || p.movers & !c.movers != 0 || p.spawns & !c.spawns != 0 {
         return false;
     }
-    decided_planes_ver(
-        &child.base,
-        &c,
-        c.fated & !p.fated,
-        c.movers & !p.movers,
-        c.spawns & !p.spawns,
-        v2,
-        out,
-    );
+    if v2 {
+        decided_planes_impl::<true>(
+            &child.base,
+            &c,
+            c.fated & !p.fated,
+            c.movers & !p.movers,
+            c.spawns & !p.spawns,
+            out,
+        );
+    } else {
+        decided_planes_impl::<false>(
+            &child.base,
+            &c,
+            c.fated & !p.fated,
+            c.movers & !p.movers,
+            c.spawns & !p.spawns,
+            out,
+        );
+    }
     true
 }
 
@@ -407,68 +804,115 @@ pub fn step_delta_parts_ver(
     out: &mut Vec<u16>,
     sc: &mut [f32; N_SCALARS],
 ) -> bool {
+    if v2 {
+        step_delta_parts_impl::<true>(parent, child, out, sc)
+    } else {
+        step_delta_parts_impl::<false>(parent, child, out, sc)
+    }
+}
+
+fn step_delta_parts_impl<const V2: bool>(
+    parent: &StepState,
+    child: &StepState,
+    out: &mut Vec<u16>,
+    sc: &mut [f32; N_SCALARS],
+) -> bool {
     out.clear();
     let (p, c) = (decided_of(parent), decided_of(child));
     if p.fated & !c.fated != 0 || p.movers & !c.movers != 0 || p.spawns & !c.spawns != 0 {
         return false;
     }
-    decided_planes_ver(
+    decided_planes_impl::<V2>(
         &child.base,
         &c,
         c.fated & !p.fated,
         c.movers & !p.movers,
         c.spawns & !p.spawns,
-        v2,
         out,
     );
-    scalars_ver(&child.base, &c, v2, sc);
-    post_scalars(child, v2, sc);
+    if let (Stage::Spawns, Some(post)) = (child.stage, child.post.as_ref()) {
+        post_only_scalars::<V2>(child, post, sc);
+    } else {
+        scalars_with_board::<V2>(&child.base, &c, None, sc);
+        if V2 {
+            stage_scalars(child, sc);
+        }
+    }
     true
 }
 
-fn post_scalars(s: &StepState, v2: bool, sc: &mut [f32; N_SCALARS]) {
-    // In the spawn phase the realized position is known: exact money and
-    // reinforcements (the spawns so far applied).
-    if let (Stage::Spawns, Some(p)) = (s.stage, s.post.as_ref()) {
-        sc[0] = f32::from(p.money[0]) / 10.0;
-        sc[1] = f32::from(p.money[1]) / 10.0;
-        for (side, r) in p.reinforcements.iter().enumerate() {
-            for (slot, &n) in r.iter().enumerate() {
-                if v2 && BUYABLE[slot].stats().persistent {
-                    continue;
-                }
-                sc[2 + side * 5 + slot] = f32::from(n);
+#[inline]
+fn stage_scalars(s: &StepState, sc: &mut [f32; N_SCALARS]) {
+    sc[13] = (s.stage == Stage::Moves) as u8 as f32;
+    sc[14] = (s.stage == Stage::Spawns) as u8 as f32;
+    sc[15] = if s.stage == Stage::Spawns {
+        s.spawn_cells.len().saturating_sub(s.idx) as f32 / 10.0
+    } else {
+        0.0
+    };
+}
+
+/// Complete `sc[0..N_SCALARS]` for a `Stage::Spawns` node with realized `post`
+/// state in a single occupied-cell bitboard pass (skipping redundant projection
+/// from `s.base`).
+fn post_only_scalars<const V2: bool>(
+    s: &StepState,
+    p: &MinionsState,
+    sc: &mut [f32; N_SCALARS],
+) {
+    sc[0] = f32::from(p.money[0]) / 10.0;
+    sc[1] = f32::from(p.money[1]) / 10.0;
+    for (side, r) in p.reinforcements.iter().enumerate() {
+        for (slot, &n) in r.iter().enumerate() {
+            if V2 && BUYABLE_PERSISTENT[slot] {
+                continue;
             }
-        }
-        if v2 {
-            let my_bb = p.side_bb(0);
-            let opp_bb = p.side_bb(1);
-            let empty = FULL & !(my_bb | opp_bb);
-            let necro_esc = |side: u8, bb: Bb| -> u32 {
-                for c in cells(bb) {
-                    if p.piece_at(c) == Some((side, Unit::Necromancer)) {
-                        return (dilate(bit(c)) & empty).count_ones();
-                    }
-                }
-                0
-            };
-            let nw_diff = net_worth(p, 0) as i32 - net_worth(p, 1) as i32;
-            let gy_diff =
-                (my_bb & GY_BB).count_ones() as i32 - (opp_bb & GY_BB).count_ones() as i32;
-            sc[3] = nw_diff as f32 / 20.0;
-            sc[6] = necro_esc(0, my_bb) as f32 / 6.0;
-            sc[8] = necro_esc(1, opp_bb) as f32 / 6.0;
-            sc[11] = gy_diff as f32 / 4.0;
+            sc[2 + side * 5 + slot] = f32::from(n);
         }
     }
-    if v2 {
-        sc[13] = (s.stage == Stage::Moves) as u8 as f32;
-        sc[14] = (s.stage == Stage::Spawns) as u8 as f32;
-        sc[15] = if s.stage == Stage::Spawns {
-            s.spawn_cells.len().saturating_sub(s.idx) as f32 / 10.0
-        } else {
-            0.0
-        };
+    sc[12] = MAX_TURNS.saturating_sub(s.base.turn) as f32 / 30.0;
+    if V2 {
+        let mut nw = [i32::from(p.money[0]), i32::from(p.money[1])];
+        for side in 0..2 {
+            for (slot, &n) in p.reinforcements[side].iter().enumerate() {
+                nw[side] += i32::from(n) * BUYABLE_COST[slot];
+            }
+        }
+        let mut my_bb: Bb = 0;
+        let mut opp_bb: Bb = 0;
+        let mut my_necro: Option<u8> = None;
+        let mut opp_necro: Option<u8> = None;
+        for c in cells(byte_mask(&p.cells, 1, 2 * NUM_UNITS as u8)) {
+            let cell = p.cells[c as usize];
+            if cell <= NUM_UNITS as u8 {
+                nw[0] += CELL_COST[cell as usize];
+                my_bb |= bit(c);
+                if cell == 1 && my_necro.is_none() {
+                    my_necro = Some(c);
+                }
+            } else {
+                nw[1] += CELL_COST[cell as usize];
+                opp_bb |= bit(c);
+                if cell == 1 + NUM_UNITS as u8 && opp_necro.is_none() {
+                    opp_necro = Some(c);
+                }
+            }
+        }
+        let empty = FULL & !(my_bb | opp_bb);
+        let my_esc = my_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
+        let opp_esc = opp_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
+        let gy_diff = (my_bb & GY_BB).count_ones() as i32 - (opp_bb & GY_BB).count_ones() as i32;
+        sc[3] = (nw[0] - nw[1]) as f32 / 20.0;
+        sc[6] = my_esc as f32 / 6.0;
+        sc[8] = opp_esc as f32 / 6.0;
+        sc[11] = gy_diff as f32 / 4.0;
+        sc[13] = 0.0;
+        sc[14] = 1.0;
+        sc[15] = s.spawn_cells.len().saturating_sub(s.idx) as f32 / 10.0;
+    } else {
+        sc[13] = 0.0;
+        sc[14] = 0.0;
+        sc[15] = 0.0;
     }
 }
 
@@ -502,19 +946,17 @@ pub fn decl_features_ver(
     sc: &mut [f32; N_SCALARS],
 ) {
     let all = |v: &[u8]| v.iter().fold(0, |b, &c| b | bit(c));
-    let mut spawns: Bb = 0;
-    for c in 0..NUM_CELLS as u8 {
-        if spec.spawns[c as usize] != 0 {
-            spawns |= bit(c);
-        }
-    }
     let d = Decided {
         spec,
         fated: all(&start.enemies),
         movers: all(&start.friends),
-        spawns,
+        spawns: byte_mask(&spec.spawns, 1, u8::MAX),
     };
-    encode_ver(&start.base, &d, v2, act, sc);
+    if v2 {
+        encode_impl::<true>(&start.base, &d, act, sc);
+    } else {
+        encode_impl::<false>(&start.base, &d, act, sc);
+    }
 }
 
 /// The turn starting at `start` with every variable decided as in `spec`
@@ -523,9 +965,7 @@ pub fn decl_features_ver(
 pub fn decl_state(start: &StepState, spec: &TurnSpec) -> StepState {
     let mut s = start.clone();
     s.spec = *spec;
-    s.spawn_cells = (0..NUM_CELLS as u8)
-        .filter(|&c| spec.spawns[c as usize] != 0)
-        .collect();
+    s.spawn_cells = cells(byte_mask(&spec.spawns, 1, u8::MAX)).collect();
     s.stage = Stage::Terminal;
     s.idx = 0;
     s.post = None;
@@ -535,20 +975,29 @@ pub fn decl_state(start: &StepState, spec: &TurnSpec) -> StepState {
 /// Sparse features as a record's bytes (`MAX_ACTIVE` u16 indices, then the
 /// scalars as f32): the active count.
 pub fn push_features(act: &[u16], sc: &[f32; N_SCALARS], out: &mut Vec<u8>) -> u8 {
-    for i in 0..MAX_ACTIVE {
-        out.extend_from_slice(&act.get(i).copied().unwrap_or(0).to_le_bytes());
+    const REC_BYTES: usize = MAX_ACTIVE * 2 + N_SCALARS * 4;
+    let mut buf = [0u8; REC_BYTES];
+    let n = act.len().min(MAX_ACTIVE);
+    for (i, &x) in act[..n].iter().enumerate() {
+        buf[i * 2..i * 2 + 2].copy_from_slice(&x.to_le_bytes());
     }
-    for x in sc {
-        out.extend_from_slice(&x.to_le_bytes());
+    let sc_off = MAX_ACTIVE * 2;
+    for (i, &x) in sc.iter().enumerate() {
+        buf[sc_off + i * 4..sc_off + i * 4 + 4].copy_from_slice(&x.to_le_bytes());
     }
-    act.len().min(MAX_ACTIVE) as u8
+    out.extend_from_slice(&buf);
+    n as u8
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    use crate::game::net_worth;
     use crate::map::{idx, GRAVEYARD_XY, NECRO_START, NEIGHBORS, NO_CELL};
-    use crate::units::NUM_UNITS;
+    use crate::units::{Unit, NUM_UNITS};
 
     fn put_piece(s: &mut MinionsState, cell: u8, side: u8, u: Unit) {
         s.cells[cell as usize] = 1 + u as u8 + NUM_UNITS as u8 * side;
@@ -908,5 +1357,515 @@ mod tests {
                 s = child;
             }
         }
+    }
+
+    /// Verbatim `7518e7e` reference implementation of `lview` encoding for
+    /// bit-exact parity tests and before-vs-after CPU microbenchmarks.
+    fn ref_encode_ver(
+        base: &MinionsState,
+        d: &Decided,
+        v2: bool,
+        act: &mut Vec<u16>,
+        sc: &mut [f32; N_SCALARS],
+    ) {
+        act.clear();
+        let mut push = |p: usize, c: u8| act.push((p * NUM_CELLS + c as usize) as u16);
+        for c in 0..NUM_CELLS as u8 {
+            if let Some((side, u)) = base.piece_at(c) {
+                push(LV_UNITS + side as usize * 6 + u as usize, c);
+            }
+            if IS_GRAVEYARD[c as usize] {
+                push(LV_GRAVE, c);
+            }
+        }
+        for e in cells(d.fated) {
+            let plane = match d.spec.targets[e as usize] {
+                TARGET_STAY => 0,
+                TARGET_KILL => 1,
+                TARGET_UNSUMMON => 2,
+                _ => continue,
+            };
+            push(LV_FATE + plane, e);
+        }
+        for f in cells(d.movers) {
+            push(LV_DECIDED, f);
+            let k = d.spec.moves[f as usize];
+            let dest = if k == NO_MOVE {
+                f
+            } else {
+                MOVE_DEST[f as usize][k as usize]
+            };
+            if let (Some((_, u)), true) = (base.piece_at(f), (dest as usize) < NUM_CELLS) {
+                push(LV_FINAL + u as usize, dest);
+            }
+        }
+        for c in cells(d.spawns) {
+            let code = d.spec.spawns[c as usize];
+            if code == 0 {
+                if v2 {
+                    push(LV_SPAWN_SKIP, c);
+                }
+                continue;
+            }
+            let Some(u) = Unit::from_index(code) else {
+                continue;
+            };
+            push(LV_FINAL + u as usize, c);
+            push(LV_SPAWNED, c);
+        }
+        act.truncate(MAX_ACTIVE);
+        ref_scalars_ver(base, d, v2, sc);
+    }
+
+    fn ref_scalars_ver(base: &MinionsState, d: &Decided, v2: bool, sc: &mut [f32; N_SCALARS]) {
+        let mut money = base.money;
+        let mut reinf = base.reinforcements;
+        for e in cells(d.fated) {
+            let t = d.spec.targets[e as usize];
+            if let Some((side, u)) = base.piece_at(e) {
+                if t == TARGET_KILL {
+                    money[side as usize] = money[side as usize].saturating_add(u.stats().rebate);
+                } else if t == TARGET_UNSUMMON {
+                    if let Some(slot) = u.reinforcement_slot() {
+                        reinf[side as usize][slot] = reinf[side as usize][slot].saturating_add(1);
+                    }
+                }
+            }
+        }
+        for c in cells(d.spawns) {
+            let code = d.spec.spawns[c as usize];
+            let Some(u) = (code != 0).then(|| Unit::from_index(code)).flatten() else {
+                continue;
+            };
+            if let Some(slot) = u.reinforcement_slot() {
+                if reinf[0][slot] > 0 {
+                    reinf[0][slot] -= 1;
+                } else {
+                    money[0] = money[0].saturating_sub(u.stats().cost);
+                }
+            }
+        }
+        sc.fill(0.0);
+        sc[0] = f32::from(money[0]) / 10.0;
+        sc[1] = f32::from(money[1]) / 10.0;
+        for (side, r) in reinf.iter().enumerate() {
+            for (slot, &n) in r.iter().enumerate() {
+                sc[2 + side * 5 + slot] = f32::from(n);
+            }
+        }
+        sc[12] = MAX_TURNS.saturating_sub(base.turn) as f32 / 30.0;
+        if v2 {
+            let mut nw = [i32::from(money[0]), i32::from(money[1])];
+            for side in 0..2 {
+                for (slot, &n) in reinf[side].iter().enumerate() {
+                    nw[side] += i32::from(n) * i32::from(BUYABLE[slot].stats().cost);
+                }
+            }
+            let mut my_bb: Bb = 0;
+            let mut opp_bb: Bb = 0;
+            let mut my_necro: Option<u8> = None;
+            let mut opp_necro: Option<u8> = None;
+            for c in 0..NUM_CELLS as u8 {
+                let Some((side, u)) = base.piece_at(c) else {
+                    continue;
+                };
+                if side == 0 {
+                    nw[0] += i32::from(u.stats().cost);
+                    if has(d.movers, c) {
+                        let k = d.spec.moves[c as usize];
+                        let dest = if k == NO_MOVE {
+                            c
+                        } else {
+                            MOVE_DEST[c as usize][k as usize]
+                        };
+                        if (dest as usize) < NUM_CELLS {
+                            my_bb |= bit(dest);
+                            if u == Unit::Necromancer {
+                                my_necro = Some(dest);
+                            }
+                        }
+                    } else {
+                        my_bb |= bit(c);
+                        if u == Unit::Necromancer {
+                            my_necro = Some(c);
+                        }
+                    }
+                } else {
+                    let removed = has(d.fated, c)
+                        && matches!(
+                            d.spec.targets[c as usize],
+                            TARGET_KILL | TARGET_UNSUMMON
+                        );
+                    if !removed {
+                        nw[1] += i32::from(u.stats().cost);
+                        opp_bb |= bit(c);
+                        if u == Unit::Necromancer {
+                            opp_necro = Some(c);
+                        }
+                    }
+                }
+            }
+            for c in cells(d.spawns) {
+                let code = d.spec.spawns[c as usize];
+                if let Some(u) = (code != 0).then(|| Unit::from_index(code)).flatten() {
+                    nw[0] += i32::from(u.stats().cost);
+                    my_bb |= bit(c);
+                }
+            }
+            let empty = FULL & !(my_bb | opp_bb);
+            let my_esc = my_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
+            let opp_esc = opp_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
+            let my_gy = (my_bb & GY_BB).count_ones() as i32;
+            let opp_gy = (opp_bb & GY_BB).count_ones() as i32;
+            sc[3] = (nw[0] - nw[1]) as f32 / 20.0;
+            sc[6] = my_esc as f32 / 6.0;
+            sc[8] = opp_esc as f32 / 6.0;
+            sc[11] = (my_gy - opp_gy) as f32 / 4.0;
+        }
+    }
+
+    fn ref_post_scalars(s: &StepState, v2: bool, sc: &mut [f32; N_SCALARS]) {
+        if let (Stage::Spawns, Some(p)) = (s.stage, s.post.as_ref()) {
+            sc[0] = f32::from(p.money[0]) / 10.0;
+            sc[1] = f32::from(p.money[1]) / 10.0;
+            for (side, r) in p.reinforcements.iter().enumerate() {
+                for (slot, &n) in r.iter().enumerate() {
+                    if v2 && BUYABLE[slot].stats().persistent {
+                        continue;
+                    }
+                    sc[2 + side * 5 + slot] = f32::from(n);
+                }
+            }
+            if v2 {
+                let my_bb = p.side_bb(0);
+                let opp_bb = p.side_bb(1);
+                let empty = FULL & !(my_bb | opp_bb);
+                let necro_esc = |side: u8, bb: Bb| -> u32 {
+                    for c in cells(bb) {
+                        if p.piece_at(c) == Some((side, Unit::Necromancer)) {
+                            return (dilate(bit(c)) & empty).count_ones();
+                        }
+                    }
+                    0
+                };
+                let nw_diff = net_worth(p, 0) as i32 - net_worth(p, 1) as i32;
+                let gy_diff =
+                    (my_bb & GY_BB).count_ones() as i32 - (opp_bb & GY_BB).count_ones() as i32;
+                sc[3] = nw_diff as f32 / 20.0;
+                sc[6] = necro_esc(0, my_bb) as f32 / 6.0;
+                sc[8] = necro_esc(1, opp_bb) as f32 / 6.0;
+                sc[11] = gy_diff as f32 / 4.0;
+            }
+        }
+        if v2 {
+            sc[13] = (s.stage == Stage::Moves) as u8 as f32;
+            sc[14] = (s.stage == Stage::Spawns) as u8 as f32;
+            sc[15] = if s.stage == Stage::Spawns {
+                s.spawn_cells.len().saturating_sub(s.idx) as f32 / 10.0
+            } else {
+                0.0
+            };
+        }
+    }
+
+    fn ref_node_features_ver(
+        s: &StepState,
+        v2: bool,
+        act: &mut Vec<u16>,
+        sc: &mut [f32; N_SCALARS],
+    ) {
+        ref_encode_ver(&s.base, &decided_of(s), v2, act, sc);
+        ref_post_scalars(s, v2, sc);
+    }
+
+    fn ref_decl_features_ver(
+        start: &StepState,
+        spec: &TurnSpec,
+        v2: bool,
+        act: &mut Vec<u16>,
+        sc: &mut [f32; N_SCALARS],
+    ) {
+        let all = |v: &[u8]| v.iter().fold(0, |b, &c| b | bit(c));
+        let mut spawns: Bb = 0;
+        for c in 0..NUM_CELLS as u8 {
+            if spec.spawns[c as usize] != 0 {
+                spawns |= bit(c);
+            }
+        }
+        let d = Decided {
+            spec,
+            fated: all(&start.enemies),
+            movers: all(&start.friends),
+            spawns,
+        };
+        ref_encode_ver(&start.base, &d, v2, act, sc);
+    }
+
+    fn ref_push_features(act: &[u16], sc: &[f32; N_SCALARS], out: &mut Vec<u8>) -> u8 {
+        for i in 0..MAX_ACTIVE {
+            out.extend_from_slice(&act.get(i).copied().unwrap_or(0).to_le_bytes());
+        }
+        for x in sc {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        act.len().min(MAX_ACTIVE) as u8
+    }
+
+    fn collect_sample_states() -> (Vec<StepState>, Vec<(StepState, StepState)>, Vec<(StepState, TurnSpec)>) {
+        let mut states = Vec::new();
+        let mut pairs = Vec::new();
+        let mut decls = Vec::new();
+        for (si, &seed) in [3u64, 17, 41, 89, 137].iter().enumerate() {
+            let mut real = MinionsState::with_bid((si as i16) * 2 - 2);
+            real.turn = if si == 0 { 0 } else { 1 };
+            real.money = [6 + si as u16, 4 + si as u16];
+            let mut start = StepState::begin(&real, seed);
+            let mut s = start.clone();
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            for _ in 0..140 {
+                states.push(s.clone());
+                if s.is_terminal() {
+                    break;
+                }
+                let mut opts = s.options();
+                if opts.is_empty() {
+                    break;
+                }
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                opts.sort_unstable();
+                let pick = opts[(rng as usize) % opts.len()];
+                let child = s.child(pick);
+                if child.flipped == s.flipped && !child.is_terminal() && child.base.turn == s.base.turn {
+                    pairs.push((s.clone(), child.clone()));
+                } else {
+                    decls.push((start.clone(), *child.done()));
+                    start = child.clone();
+                }
+                s = child;
+            }
+        }
+        (states, pairs, decls)
+    }
+
+    #[test]
+    fn bit_exact_parity_v1_and_v2_all_paths() {
+        let (mut states, pairs, decls) = collect_sample_states();
+
+        // Synthetic edge case: multi-necromancer board + necro moving onto another mover's origin.
+        let mut edge = MinionsState::with_bid(4);
+        edge.turn = 2;
+        edge.money = [u16::MAX - 1, u16::MAX - 1];
+        edge.reinforcements = [[u8::MAX - 1; BUYABLE.len()]; 2];
+        let n0 = NECRO_START[0];
+        let nb0 = NEIGHBORS[n0 as usize]
+            .iter()
+            .copied()
+            .find(|&c| c != NO_CELL && edge.cells[c as usize] != 0)
+            .unwrap_or(0);
+        put_piece(&mut edge, nb0, 0, Unit::Necromancer);
+        let mut edge_st = StepState::begin(&edge, 999);
+        while edge_st.stage == Stage::Fates {
+            let opts = edge_st.options();
+            edge_st = edge_st.child(opts[0]);
+        }
+        if edge_st.stage == Stage::Moves {
+            let opts = edge_st.options();
+            if !opts.is_empty() {
+                edge_st = edge_st.child(opts[opts.len() / 2]);
+            }
+        }
+        states.push(edge_st);
+
+        let (mut want_a, mut want_s) = (Vec::new(), [0f32; N_SCALARS]);
+        let (mut got_a, mut got_s) = (Vec::new(), [0f32; N_SCALARS]);
+        let (mut pre_a, mut pre_s) = (Vec::new(), [0f32; N_SCALARS]);
+        let mut sc_only = [0f32; N_SCALARS];
+        let (mut buf_want, mut buf_got) = (Vec::new(), Vec::new());
+
+        for v2 in [false, true] {
+            for s in &states {
+                ref_node_features_ver(s, v2, &mut want_a, &mut want_s);
+                node_features_ver(s, v2, &mut got_a, &mut got_s);
+                assert_eq!(got_a, want_a, "node_features act mismatch v2={v2}");
+                assert_eq!(
+                    got_s.map(f32::to_bits),
+                    want_s.map(f32::to_bits),
+                    "node_features sc mismatch v2={v2} stage={:?}",
+                    s.stage
+                );
+
+                let pre = precompute_base(&s.base, v2);
+                node_features_with_base(s, &pre, v2, &mut pre_a, &mut pre_s);
+                assert_eq!(pre_a, want_a, "node_features_with_base act mismatch v2={v2}");
+                assert_eq!(
+                    pre_s.map(f32::to_bits),
+                    want_s.map(f32::to_bits),
+                    "node_features_with_base sc mismatch v2={v2} stage={:?}",
+                    s.stage
+                );
+
+                node_scalars_ver(s, v2, &mut sc_only);
+                assert_eq!(
+                    sc_only.map(f32::to_bits),
+                    want_s.map(f32::to_bits),
+                    "node_scalars_ver mismatch v2={v2} stage={:?}",
+                    s.stage
+                );
+
+                buf_want.clear();
+                buf_got.clear();
+                let nw = ref_push_features(&want_a, &want_s, &mut buf_want);
+                let ng = push_features(&got_a, &got_s, &mut buf_got);
+                assert_eq!(ng, nw);
+                assert_eq!(buf_got, buf_want);
+            }
+
+            for (p, c) in &pairs {
+                ref_node_features_ver(c, v2, &mut want_a, &mut want_s);
+                let mut add = Vec::new();
+                let mut ds = [0f32; N_SCALARS];
+                assert!(step_delta_parts_ver(p, c, v2, &mut add, &mut ds));
+                assert_eq!(
+                    ds.map(f32::to_bits),
+                    want_s.map(f32::to_bits),
+                    "step_delta_parts_ver sc mismatch v2={v2} stage={:?}",
+                    c.stage
+                );
+            }
+
+            for (start, spec) in &decls {
+                ref_decl_features_ver(start, spec, v2, &mut want_a, &mut want_s);
+                decl_features_ver(start, spec, v2, &mut got_a, &mut got_s);
+                assert_eq!(got_a, want_a, "decl_features act mismatch v2={v2}");
+                assert_eq!(
+                    got_s.map(f32::to_bits),
+                    want_s.map(f32::to_bits),
+                    "decl_features sc mismatch v2={v2}"
+                );
+                let ds = decl_state(start, spec);
+                node_features_ver(&ds, v2, &mut pre_a, &mut pre_s);
+                assert_eq!(pre_a, want_a, "decl_state act mismatch v2={v2}");
+                assert_eq!(
+                    pre_s.map(f32::to_bits),
+                    want_s.map(f32::to_bits),
+                    "decl_state sc mismatch v2={v2}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn lview_cpu_microbench() {
+        let (states, _, decls) = collect_sample_states();
+        let spawn_states: Vec<&StepState> = states
+            .iter()
+            .filter(|s| s.stage == Stage::Spawns && s.post.is_some())
+            .collect();
+        assert!(!states.is_empty() && !spawn_states.is_empty() && !decls.is_empty());
+
+        let rounds = 400usize;
+        let mut act = Vec::with_capacity(MAX_ACTIVE);
+        let mut sc = [0f32; N_SCALARS];
+        let mut sink = 0u64;
+
+        for v2 in [false, true] {
+            let t0 = Instant::now();
+            for _ in 0..rounds {
+                for s in &states {
+                    ref_node_features_ver(s, v2, &mut act, &mut sc);
+                    sink = sink.wrapping_add(act.len() as u64 + sc[3].to_bits() as u64);
+                }
+            }
+            let d_ref = t0.elapsed();
+
+            let t1 = Instant::now();
+            for _ in 0..rounds {
+                for s in &states {
+                    node_features_ver(s, v2, &mut act, &mut sc);
+                    sink = sink.wrapping_add(act.len() as u64 + sc[3].to_bits() as u64);
+                }
+            }
+            let d_opt = t1.elapsed();
+
+            let precomps: Vec<BasePrecomp> =
+                states.iter().map(|s| precompute_base(&s.base, v2)).collect();
+            let t2 = Instant::now();
+            for _ in 0..rounds {
+                for (s, pre) in states.iter().zip(&precomps) {
+                    node_features_with_base(s, pre, v2, &mut act, &mut sc);
+                    sink = sink.wrapping_add(act.len() as u64 + sc[3].to_bits() as u64);
+                }
+            }
+            let d_pre = t2.elapsed();
+
+            let n = (rounds * states.len()) as f64;
+            let ns_ref = d_ref.as_nanos() as f64 / n;
+            let ns_opt = d_opt.as_nanos() as f64 / n;
+            let ns_pre = d_pre.as_nanos() as f64 / n;
+            eprintln!(
+                "lview v2={v2} all ({} states): ref {ns_ref:.1} ns -> opt {ns_opt:.1} ns ({:.2}x) | shared-base {ns_pre:.1} ns ({:.2}x)",
+                states.len(),
+                ns_ref / ns_opt,
+                ns_ref / ns_pre,
+            );
+        }
+
+        // Stage::Spawns v2 specifically (39% of live tier-2 nodes).
+        let sp_rounds = 1200usize;
+        let t0 = Instant::now();
+        for _ in 0..sp_rounds {
+            for s in &spawn_states {
+                ref_node_features_ver(s, true, &mut act, &mut sc);
+                sink = sink.wrapping_add(act.len() as u64 + sc[3].to_bits() as u64);
+            }
+        }
+        let d_sp_ref = t0.elapsed();
+        let t1 = Instant::now();
+        for _ in 0..sp_rounds {
+            for s in &spawn_states {
+                node_features_ver(s, true, &mut act, &mut sc);
+                sink = sink.wrapping_add(act.len() as u64 + sc[3].to_bits() as u64);
+            }
+        }
+        let d_sp_opt = t1.elapsed();
+        let n_sp = (sp_rounds * spawn_states.len()) as f64;
+        eprintln!(
+            "lview v2 Stage::Spawns ({} states): ref {:.1} ns -> opt {:.1} ns ({:.2}x)",
+            spawn_states.len(),
+            d_sp_ref.as_nanos() as f64 / n_sp,
+            d_sp_opt.as_nanos() as f64 / n_sp,
+            d_sp_ref.as_secs_f64() / d_sp_opt.as_secs_f64(),
+        );
+
+        // decl_features_v2
+        let d_rounds = 4000usize;
+        let t0 = Instant::now();
+        for _ in 0..d_rounds {
+            for (st, spec) in &decls {
+                ref_decl_features_ver(st, spec, true, &mut act, &mut sc);
+                sink = sink.wrapping_add(act.len() as u64 + sc[3].to_bits() as u64);
+            }
+        }
+        let d_df_ref = t0.elapsed();
+        let t1 = Instant::now();
+        for _ in 0..d_rounds {
+            for (st, spec) in &decls {
+                decl_features_ver(st, spec, true, &mut act, &mut sc);
+                sink = sink.wrapping_add(act.len() as u64 + sc[3].to_bits() as u64);
+            }
+        }
+        let d_df_opt = t1.elapsed();
+        let n_df = (d_rounds * decls.len()) as f64;
+        eprintln!(
+            "lview decl_features_v2 ({} decls): ref {:.1} ns -> opt {:.1} ns ({:.2}x)",
+            decls.len(),
+            d_df_ref.as_nanos() as f64 / n_df,
+            d_df_opt.as_nanos() as f64 / n_df,
+            d_df_ref.as_secs_f64() / d_df_opt.as_secs_f64(),
+        );
+        black_box(sink);
     }
 }

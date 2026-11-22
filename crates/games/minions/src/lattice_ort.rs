@@ -13,24 +13,37 @@
 //! A call costs ~1 ms of host overhead however small, so a runner can wait
 //! for more rows (`LATTICE_MIN_ROWS`, `LATTICE_WAIT_US`).
 
-use std::cell::Cell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs;
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::mem::{align_of, forget, size_of, size_of_val, swap};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::{sync_channel, Receiver};
-use std::sync::{Arc, Mutex};
+use std::ptr::copy_nonoverlapping;
+use std::sync::atomic::{
+    AtomicBool, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed,
+};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{spawn, JoinHandle};
+use std::time::Instant;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, ensure, Result};
+use foldhash::fast::FixedState as FastFixedState;
+use foldhash::quality::FixedState as QualityFixedState;
 use half::f16;
-use ort::session::Session;
+use ort::inputs as ort_inputs;
+use ort::session::{IoBinding, Session};
+use ort::value::{DynValue, Tensor, TensorRef};
+use ort::Error as OrtError;
 use serde_json::{from_str, Value};
 
 use crate::latgen::t2_view;
 use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, Pending, Trunk, ValueOut};
-use crate::lview::{net_slot, node_features_ver, NET_SLOTS};
+use crate::lview::{
+    net_slot, node_features_ver, node_features_with_base, precompute_base, BasePrecomp, NET_SLOTS,
+};
 use crate::map::N as MAPN;
 use crate::ort_net::{build as build_ort, build_trt_profile};
 use crate::steps::{StepState, View, MAX_ACTIVE, N_SCALARS, SPARSE_DIM};
@@ -156,17 +169,20 @@ pub fn call_hist_report(since: &[u64]) -> String {
     out.join("; ")
 }
 
-fn push_view(v: &View, idx: &mut Vec<i32>, scal: &mut Vec<f32>) {
-    let mut act = Vec::with_capacity(MAX_ACTIVE);
+fn push_view_with(v: &View, act: &mut Vec<u16>, idx: &mut Vec<i32>, scal: &mut Vec<f32>) {
     let mut sc = [0f32; N_SCALARS];
-    v.features(&mut act, &mut sc);
-    push_act(&act, &sc, idx, scal);
+    v.features(act, &mut sc);
+    push_act(act, &sc, idx, scal);
 }
 
+#[inline]
 fn push_act(act: &[u16], sc: &[f32; N_SCALARS], idx: &mut Vec<i32>, scal: &mut Vec<f32>) {
-    for i in 0..MAX_ACTIVE {
-        idx.push(act.get(i).map_or(SPARSE_DIM as i32, |&x| i32::from(x)));
+    let mut row = [SPARSE_DIM as i32; MAX_ACTIVE];
+    let n = act.len().min(MAX_ACTIVE);
+    for (dst, &src) in row[..n].iter_mut().zip(&act[..n]) {
+        *dst = i32::from(src);
     }
+    idx.extend_from_slice(&row);
     scal.extend_from_slice(sc);
 }
 
@@ -177,21 +193,29 @@ pub(crate) fn encode_value_rows(
     idx: &mut Vec<i32>,
     scal: &mut Vec<f32>,
 ) {
+    idx.reserve(states.len() * MAX_ACTIVE);
+    scal.reserve(states.len() * N_SCALARS);
+    let mut act = Vec::with_capacity(MAX_ACTIVE);
     for s in states {
         if lview {
-            push_lview(s, false, idx, scal);
+            push_lview_with(s, false, &mut act, idx, scal);
         } else {
-            push_view(&s.view(), idx, scal);
+            push_view_with(&s.view(), &mut act, idx, scal);
         }
     }
 }
 
-/// A lattice node's (or turn start's) features in the lattice view.
-fn push_lview(s: &StepState, lview_v2: bool, idx: &mut Vec<i32>, scal: &mut Vec<f32>) {
-    let mut act = Vec::with_capacity(MAX_ACTIVE);
+/// A lattice node's (or turn start's) features in the lattice view, reusing `act`.
+fn push_lview_with(
+    s: &StepState,
+    lview_v2: bool,
+    act: &mut Vec<u16>,
+    idx: &mut Vec<i32>,
+    scal: &mut Vec<f32>,
+) {
     let mut sc = [0f32; N_SCALARS];
-    node_features_ver(s, lview_v2, &mut act, &mut sc);
-    push_act(&act, &sc, idx, scal);
+    node_features_ver(s, lview_v2, act, &mut sc);
+    push_act(act, &sc, idx, scal);
 }
 
 /// Where a tier-2 row's trunk image comes from.
@@ -207,70 +231,158 @@ struct Batch {
     ridx: Vec<i32>,
     rscal: Vec<f32>,
     n1: usize,
-    /// Tier-2 rows: trunk, node, kids.
+    /// Tier-2 rows: trunk, node, flattened kids.
     trunk: Vec<TrunkSrc>,
     nidx: Vec<i32>,
     nscal: Vec<f32>,
-    kids: Vec<Vec<i32>>,
+    /// Flattened child slots (`cell * slots + slot`) across all tier-2 rows.
+    kids_flat: Vec<i32>,
+    /// Number of children per tier-2 row (`kids_len.len() == n2`).
+    kids_len: Vec<u32>,
     /// Output slots per cell (37 for the steps-view nets, `lview::NET_SLOTS`
     /// for lattice-view ones).
     slots: usize,
 }
 
 impl Batch {
-    fn rows(&self) -> usize {
-        self.n1 + self.kids.len()
+    #[inline]
+    fn n2(&self) -> usize {
+        self.kids_len.len()
     }
 
-    fn append(&mut self, o: Batch) {
+    #[inline]
+    fn rows(&self) -> usize {
+        self.n1 + self.kids_len.len()
+    }
+
+    fn clear(&mut self) {
+        self.ridx.clear();
+        self.rscal.clear();
+        self.n1 = 0;
+        self.trunk.clear();
+        self.nidx.clear();
+        self.nscal.clear();
+        self.kids_flat.clear();
+        self.kids_len.clear();
+        self.slots = 0;
+    }
+
+    fn reserve_totals(&mut self, tot_n1: usize, tot_n2: usize, tot_kids: usize) {
+        let need_ridx = tot_n1 * MAX_ACTIVE;
+        if self.ridx.capacity() < need_ridx {
+            self.ridx.reserve(need_ridx - self.ridx.len());
+        }
+        let need_rscal = tot_n1 * N_SCALARS;
+        if self.rscal.capacity() < need_rscal {
+            self.rscal.reserve(need_rscal - self.rscal.len());
+        }
+        if self.trunk.capacity() < tot_n2 {
+            self.trunk.reserve(tot_n2 - self.trunk.len());
+        }
+        let need_nidx = tot_n2 * MAX_ACTIVE;
+        if self.nidx.capacity() < need_nidx {
+            self.nidx.reserve(need_nidx - self.nidx.len());
+        }
+        let need_nscal = tot_n2 * N_SCALARS;
+        if self.nscal.capacity() < need_nscal {
+            self.nscal.reserve(need_nscal - self.nscal.len());
+        }
+        if self.kids_flat.capacity() < tot_kids {
+            self.kids_flat.reserve(tot_kids - self.kids_flat.len());
+        }
+        if self.kids_len.capacity() < tot_n2 {
+            self.kids_len.reserve(tot_n2 - self.kids_len.len());
+        }
+    }
+
+    /// Append `o` into `self` and clear `o` in place (retaining `o`'s buffer
+    /// capacities so the caller can recycle `o` back to its originating worker).
+    fn append_from(&mut self, o: &mut Batch) {
         let off = self.n1;
-        self.ridx.extend(o.ridx);
-        self.rscal.extend(o.rscal);
+        self.ridx.extend_from_slice(&o.ridx);
+        self.rscal.extend_from_slice(&o.rscal);
         self.n1 += o.n1;
-        self.trunk.extend(o.trunk.into_iter().map(|t| match t {
+        self.trunk.extend(o.trunk.drain(..).map(|t| match t {
             TrunkSrc::Row(i) => TrunkSrc::Row(i + off),
             g => g,
         }));
-        self.nidx.extend(o.nidx);
-        self.nscal.extend(o.nscal);
-        self.kids.extend(o.kids);
+        self.nidx.extend_from_slice(&o.nidx);
+        self.nscal.extend_from_slice(&o.nscal);
+        self.kids_flat.extend_from_slice(&o.kids_flat);
+        self.kids_len.extend_from_slice(&o.kids_len);
         if self.slots == 0 {
             self.slots = o.slots;
         }
+        o.clear();
     }
 }
 
-/// Per tier-1 row (value, trunk image); per tier-2 row (logits, values,
-/// node value).
+thread_local! {
+    /// Per-worker reusable `Batch` pool: avoids cross-thread mimalloc frees
+    /// when batches allocated on workers are merged on runner threads.
+    static BATCH_POOL: RefCell<Vec<Batch>> = const { RefCell::new(Vec::new()) };
+}
+
+fn take_batch() -> Batch {
+    BATCH_POOL.with(|p| p.borrow_mut().pop().unwrap_or_default())
+}
+
+fn recycle_batch(mut b: Batch) {
+    b.clear();
+    if b.ridx.capacity() > 512 * MAX_ACTIVE
+        || b.nidx.capacity() > 512 * MAX_ACTIVE
+        || b.kids_flat.capacity() > 65_536
+    {
+        return;
+    }
+    BATCH_POOL.with(|p| {
+        let mut v = p.borrow_mut();
+        if v.len() < 4 {
+            v.push(b);
+        }
+    });
+}
+
+/// Per tier-1 row (value, trunk image); per tier-2 row (flattened logits/values,
+/// per-row kid counts, node value, energy), plus an optional empty `Batch`
+/// returned to its originating worker thread for buffer reuse.
 #[derive(Default)]
 struct Outs {
     v1: Vec<f32>,
     h: Vec<Trunk>,
-    logit: Vec<Vec<f32>>,
-    value: Vec<Vec<f32>>,
+    logit: Vec<f32>,
+    value: Vec<f32>,
+    kids_len: Vec<u32>,
     v2: Vec<f32>,
     /// Per tier-2 row (NaN when the net has no energy output).
     energy: Vec<f32>,
+    recycle: Option<Batch>,
 }
 
 struct Job {
     batch: Batch,
-    tx: std::sync::mpsc::SyncSender<Result<Outs>>,
+    tx: SyncSender<Result<Outs>>,
+}
+
+#[derive(Default)]
+struct QueueInner {
+    jobs: VecDeque<Job>,
+    queued_rows: usize,
 }
 
 #[derive(Default)]
 struct Queue {
-    q: Mutex<std::collections::VecDeque<Job>>,
-    cv: std::sync::Condvar,
-    closed: std::sync::atomic::AtomicBool,
+    q: Mutex<QueueInner>,
+    cv: Condvar,
+    closed: AtomicBool,
     /// `LATTICE_PIPE`: calls running now (all sessions).
-    busy: std::sync::atomic::AtomicUsize,
+    busy: AtomicUsize,
     /// `LATTICE_PIPE`: EWMA (x16) of the rows enqueued while one call ran -- the steady-state wave.
     wave16: AtomicU64,
     /// Rows ever enqueued.
     enq_rows: AtomicU64,
     /// Runner sessions sharing the queue.
-    sessions: std::sync::atomic::AtomicUsize,
+    sessions: AtomicUsize,
 }
 
 /// `LATTICE_PIPE` (default ON since 2026-11-04 03:25: in-process flip vs the old wait-for-1024 policy, adaptive per-session
@@ -401,6 +513,157 @@ impl Drop for OrtLatticeEval {
     }
 }
 
+#[inline]
+fn ensure_len<T: Copy>(v: &mut Vec<T>, n: usize, fill: T) {
+    if v.len() < n {
+        v.resize(n, fill);
+    }
+}
+
+/// Persistent per-runner buffers reused across every `run_batch` call so large
+/// allocations (`h`, `t1_h`, `kid`, output buffers) stay mapped and faulted
+/// instead of triggering `mimalloc` `madvise`/`mmap_lock` storms.
+struct RunScratch {
+    kid: Vec<i32>,
+    h: Vec<f16>,
+    hidx: Vec<i32>,
+    /// Distinct trunk dedup map: `Given(x)` uses `x.as_ptr() as usize` (even
+    /// because `align_of::<f16>() == 2`), `Row(i)` uses `(i << 1) | 1` (odd).
+    seen: HashMap<usize, i32, FastFixedState>,
+    /// First index in `b.trunk` for each distinct trunk (in `hidx` order).
+    uniq_pos: Vec<u32>,
+    /// Reusable output buffers written by `run_batch` and sliced by `runner`.
+    out_v1: Vec<f32>,
+    out_h: Vec<Trunk>,
+    out_logit: Vec<f32>,
+    out_value: Vec<f32>,
+    out_v2: Vec<f32>,
+    out_energy: Vec<f32>,
+    /// Reusable tier-1 host staging buffer for `Graphs::tier1` (`d2h`).
+    t1_h: Vec<f16>,
+}
+
+impl Default for RunScratch {
+    fn default() -> Self {
+        RunScratch {
+            kid: Vec::new(),
+            h: Vec::new(),
+            hidx: Vec::new(),
+            seen: HashMap::with_hasher(FastFixedState::with_seed(0x6869_6478_7365_6564)),
+            uniq_pos: Vec::new(),
+            out_v1: Vec::new(),
+            out_h: Vec::new(),
+            out_logit: Vec::new(),
+            out_value: Vec::new(),
+            out_v2: Vec::new(),
+            out_energy: Vec::new(),
+            t1_h: Vec::new(),
+        }
+    }
+}
+
+/// Build flattened `scratch.kid`, `scratch.hidx`, and (when `gather`)
+/// `scratch.uniq_pos` for `b`, returning `(nh, t)`.
+fn prepare_t2_indices(b: &Batch, gather: bool, scratch: &mut RunScratch) -> Result<(usize, usize)> {
+    const _: () = assert!(align_of::<f16>() >= 2);
+    let n2 = b.n2();
+    let per_row = (CELLS * if b.slots > 0 { b.slots } else { SLOTS }) as i32;
+    let total_kids = b.kids_flat.len();
+    ensure!(
+        n2 <= MAX_ROWS && total_kids <= MAX_TOTAL_KIDS,
+        "tier-2 batch {n2} rows, {total_kids} kids over the profile"
+    );
+    scratch.kid.clear();
+    let want_kid = total_kids.max(1);
+    if scratch.kid.capacity() < want_kid {
+        scratch.kid.reserve(want_kid - scratch.kid.len());
+    }
+    if total_kids == 0 {
+        scratch.kid.push(0);
+    } else {
+        let mut off = 0usize;
+        let mut base = 0i32;
+        for &len in &b.kids_len {
+            let len = len as usize;
+            let src = &b.kids_flat[off..off + len];
+            scratch.kid.extend(src.iter().map(|&x| base + x));
+            off += len;
+            base += per_row;
+        }
+    }
+    let t = scratch.kid.len();
+    scratch.hidx.clear();
+    if scratch.hidx.capacity() < n2 {
+        scratch.hidx.reserve(n2 - scratch.hidx.len());
+    }
+    let nh = if gather {
+        scratch.seen.clear();
+        scratch.uniq_pos.clear();
+        if scratch.seen.capacity() < n2 {
+            scratch.seen.reserve(n2 - scratch.seen.len());
+        }
+        if scratch.uniq_pos.capacity() < n2 {
+            scratch.uniq_pos.reserve(n2 - scratch.uniq_pos.len());
+        }
+        // One image per distinct trunk: a given trunk by its allocation
+        // (a lattice hands the same one to all its expansions), a
+        // computed one by its tier-1 row.
+        for (pos, tr) in b.trunk.iter().enumerate() {
+            let key = match tr {
+                TrunkSrc::Given(x) => {
+                    let p = x.as_ptr() as usize;
+                    debug_assert_eq!(p & 1, 0);
+                    p
+                }
+                TrunkSrc::Row(i) => (*i << 1) | 1,
+            };
+            let next_id = scratch.uniq_pos.len() as i32;
+            let u = *scratch.seen.entry(key).or_insert_with(|| {
+                scratch.uniq_pos.push(pos as u32);
+                next_id
+            });
+            scratch.hidx.push(u);
+        }
+        scratch.uniq_pos.len()
+    } else {
+        n2
+    };
+    Ok((nh, t))
+}
+
+/// Gather trunk images into the reusable `scratch.h` buffer (used whenever the
+/// call does not take the direct-to-pinned CUDA-graph path).
+fn materialize_t2_h(b: &Batch, c: usize, gather: bool, scratch: &mut RunScratch) {
+    let hw = c * CELLS;
+    let nh = if gather {
+        scratch.uniq_pos.len()
+    } else {
+        b.trunk.len()
+    };
+    let need = nh * hw;
+    scratch.h.clear();
+    if scratch.h.capacity() < need {
+        scratch.h.reserve(need - scratch.h.len());
+    }
+    if gather {
+        for &pos in &scratch.uniq_pos {
+            let img: &[f16] = match &b.trunk[pos as usize] {
+                TrunkSrc::Given(x) => x,
+                TrunkSrc::Row(i) => &scratch.out_h[*i],
+            };
+            scratch.h.extend_from_slice(img);
+        }
+    } else {
+        for tr in &b.trunk {
+            let img: &[f16] = match tr {
+                TrunkSrc::Given(x) => x,
+                TrunkSrc::Row(i) => &scratch.out_h[*i],
+            };
+            scratch.h.extend_from_slice(img);
+        }
+    }
+}
+
 /// `gather`: `tier2.onnx` takes the call's distinct trunk images (`hs`) and
 /// each row's index into them (`hidx`) rather than an image per row (`h`;
 /// nets exported before 2026-10-05).
@@ -410,160 +673,204 @@ fn run_batch(
     mut g: Option<&mut Graphs>,
     c: usize,
     gather: bool,
-    b: Batch,
-) -> Result<Outs> {
-    use ort::value::Tensor;
-    let e = |e: ort::Error| anyhow::anyhow!("{e}");
+    b: &Batch,
+    scratch: &mut RunScratch,
+) -> Result<()> {
+    let e = |e: OrtError| anyhow!("{e}");
     let hw = c * CELLS;
-    let mut out = Outs::default();
-    let t0 = std::time::Instant::now();
+    scratch.out_v1.clear();
+    scratch.out_h.clear();
+    let t0 = Instant::now();
     if b.n1 > 0 {
-        anyhow::ensure!(b.n1 <= MAX_ROWS, "tier-1 batch {} over the profile", b.n1);
+        ensure!(b.n1 <= MAX_ROWS, "tier-1 batch {} over the profile", b.n1);
         let graphed = match g.as_mut() {
-            Some(gr) => gr.tier1(b.n1, &b.ridx, &b.rscal)?,
-            None => None,
+            Some(gr) => gr.tier1(
+                b.n1,
+                &b.ridx,
+                &b.rscal,
+                &mut scratch.out_v1,
+                &mut scratch.t1_h,
+            )?,
+            None => false,
         };
-        if let Some((v1, h)) = graphed {
+        if graphed {
             CG_CALLS[0].fetch_add(1, Relaxed);
-            out.v1 = v1;
-            out.h = h.chunks(hw).map(Trunk::from).collect();
+            scratch
+                .out_h
+                .extend(scratch.t1_h[..b.n1 * hw].chunks(hw).map(Trunk::from));
         } else {
             if g.is_some() {
                 CG_CALLS[2].fetch_add(1, Relaxed);
             }
             let n1 = b.n1 as i64;
+            let ridx = TensorRef::from_array_view(([n1, MAX_ACTIVE as i64], b.ridx.as_slice()))
+                .map_err(e)?;
+            let rscal = TensorRef::from_array_view(([n1, N_SCALARS as i64], b.rscal.as_slice()))
+                .map_err(e)?;
             let outs = s1
-            .run(ort::inputs![
-                "ridx" => Tensor::from_array((vec![n1, MAX_ACTIVE as i64], b.ridx)).map_err(e)?,
-                "rscal" => Tensor::from_array((vec![n1, N_SCALARS as i64], b.rscal)).map_err(e)?,
-            ])
-            .map_err(e)?;
+                .run(ort_inputs!["ridx" => ridx, "rscal" => rscal])
+                .map_err(e)?;
             let (_, v1) = outs["v1"].try_extract_tensor::<f32>().map_err(e)?;
             let (_, h) = outs["h"].try_extract_tensor::<f16>().map_err(e)?;
-            anyhow::ensure!(
+            ensure!(
                 h.len() == b.n1 * hw,
                 "tier1 h has {} values, expected {}",
                 h.len(),
                 b.n1 * hw
             );
-            out.v1 = v1.to_vec();
-            out.h = h.chunks(hw).map(Trunk::from).collect();
+            scratch.out_v1.extend_from_slice(v1);
+            scratch.out_h.extend(h.chunks(hw).map(Trunk::from));
         }
     }
     RUN_PROF[3].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
-    let n2 = b.kids.len();
+    let n2 = b.n2();
     if n2 > 0 {
-        let t_prep = std::time::Instant::now();
-        // Children flattened over the batch: row * 49*37 + cell * 37 + slot.
-        let per_row = (CELLS * if b.slots > 0 { b.slots } else { SLOTS }) as i32;
-        let kid: Vec<i32> = b
-            .kids
-            .iter()
-            .enumerate()
-            .flat_map(|(i, ks)| ks.iter().map(move |&x| i as i32 * per_row + x))
-            .collect();
-        anyhow::ensure!(
-            n2 <= MAX_ROWS && kid.len() <= MAX_TOTAL_KIDS,
-            "tier-2 batch {n2} rows, {} kids over the profile",
-            kid.len()
-        );
-        let t = kid.len().max(1);
-        let kid = if kid.is_empty() { vec![0] } else { kid };
-        let (n, a, sc) = (n2 as i64, MAX_ACTIVE as i64, N_SCALARS as i64);
-        let mut h = Vec::with_capacity(if gather { 64 * hw } else { n2 * hw });
-        let mut hidx: Vec<i32> = Vec::with_capacity(n2);
-        if gather {
-            // One image per distinct trunk: a given trunk by its allocation
-            // (a lattice hands the same one to all its expansions), a
-            // computed one by its tier-1 row.
-            let mut seen: HashMap<(bool, usize), i32> = HashMap::new();
-            for tr in &b.trunk {
-                let (key, img): ((bool, usize), &[f16]) = match tr {
-                    TrunkSrc::Given(x) => ((false, x.as_ptr() as usize), x),
-                    TrunkSrc::Row(i) => ((true, *i), &out.h[*i]),
-                };
-                let u = *seen.entry(key).or_insert_with(|| {
-                    h.extend_from_slice(img);
-                    (h.len() / hw - 1) as i32
-                });
-                hidx.push(u);
+        let t_prep = Instant::now();
+        let (nh, t) = prepare_t2_indices(b, gather, scratch)?;
+        let use_direct = gather
+            && t2_direct_on()
+            && dump_cfg().is_none()
+            && g.as_ref()
+                .is_some_and(|gr| gr.can_tier2_direct(n2, t, nh, hw));
+        if !use_direct {
+            materialize_t2_h(b, c, gather, scratch);
+            if gather && dump_cfg().is_some() {
+                dump_t2(
+                    nh,
+                    c,
+                    &scratch.h,
+                    &scratch.hidx,
+                    &b.nidx,
+                    &b.nscal,
+                    &scratch.kid,
+                );
             }
-        } else {
-            for tr in &b.trunk {
-                match tr {
-                    TrunkSrc::Given(x) => h.extend_from_slice(x),
-                    TrunkSrc::Row(i) => h.extend_from_slice(&out.h[*i]),
-                }
-            }
-        }
-        let nh = (h.len() / hw) as i64;
-        if gather {
-            dump_t2(nh as usize, c, &h, &hidx, &b.nidx, &b.nscal, &kid);
         }
         RUN_PROF[6].fetch_add(t_prep.elapsed().as_nanos() as u64, Relaxed);
-        let t_run = std::time::Instant::now();
-        let graphed = match g.as_mut() {
-            Some(gr) if gather => gr.tier2(n2, &h, &hidx, &b.nidx, &b.nscal, &kid)?,
-            _ => None,
+        let t_run = Instant::now();
+        let graphed = if use_direct {
+            g.as_mut().expect("direct graph").tier2_direct(
+                n2,
+                &b.trunk,
+                &scratch.out_h,
+                &scratch.uniq_pos,
+                &scratch.hidx,
+                &b.nidx,
+                &b.nscal,
+                &scratch.kid,
+                &mut scratch.out_logit,
+                &mut scratch.out_value,
+                &mut scratch.out_v2,
+                &mut scratch.out_energy,
+            )?
+        } else {
+            match g.as_mut() {
+                Some(gr) if gather => gr.tier2(
+                    n2,
+                    &scratch.h,
+                    &scratch.hidx,
+                    &b.nidx,
+                    &b.nscal,
+                    &scratch.kid,
+                    &mut scratch.out_logit,
+                    &mut scratch.out_value,
+                    &mut scratch.out_v2,
+                    &mut scratch.out_energy,
+                )?,
+                _ => false,
+            }
         };
-        let (logit, value, v2, energy) = if let Some(x) = graphed {
+        if graphed {
             CG_CALLS[1].fetch_add(1, Relaxed);
-            x
         } else {
             if g.is_some() {
                 CG_CALLS[3].fetch_add(1, Relaxed);
             }
+            if use_direct {
+                materialize_t2_h(b, c, gather, scratch);
+            }
+            let (n, a, sc) = (n2 as i64, MAX_ACTIVE as i64, N_SCALARS as i64);
+            let nidx = TensorRef::from_array_view(([n, a], b.nidx.as_slice())).map_err(e)?;
+            let nscal = TensorRef::from_array_view(([n, sc], b.nscal.as_slice())).map_err(e)?;
+            let kid =
+                TensorRef::from_array_view(([t as i64], scratch.kid.as_slice())).map_err(e)?;
             let outs = if gather {
-                s2.run(ort::inputs![
-                    "hs" => Tensor::from_array((vec![nh, c as i64, crate::map::N as i64, crate::map::N as i64], h)).map_err(e)?,
-                    "hidx" => Tensor::from_array((vec![n], hidx)).map_err(e)?,
-                    "nidx" => Tensor::from_array((vec![n, a], b.nidx)).map_err(e)?,
-                    "nscal" => Tensor::from_array((vec![n, sc], b.nscal)).map_err(e)?,
-                    "kid" => Tensor::from_array((vec![t as i64], kid)).map_err(e)?,
+                let hs = TensorRef::from_array_view((
+                    [nh as i64, c as i64, MAPN as i64, MAPN as i64],
+                    scratch.h.as_slice(),
+                ))
+                .map_err(e)?;
+                let hidx =
+                    TensorRef::from_array_view(([n], scratch.hidx.as_slice())).map_err(e)?;
+                s2.run(ort_inputs![
+                    "hs" => hs,
+                    "hidx" => hidx,
+                    "nidx" => nidx,
+                    "nscal" => nscal,
+                    "kid" => kid,
                 ])
             } else {
-                s2.run(ort::inputs![
-                    "h" => Tensor::from_array((vec![n, c as i64, crate::map::N as i64, crate::map::N as i64], h)).map_err(e)?,
-                    "nidx" => Tensor::from_array((vec![n, a], b.nidx)).map_err(e)?,
-                    "nscal" => Tensor::from_array((vec![n, sc], b.nscal)).map_err(e)?,
-                    "kid" => Tensor::from_array((vec![t as i64], kid)).map_err(e)?,
+                let h = TensorRef::from_array_view((
+                    [n, c as i64, MAPN as i64, MAPN as i64],
+                    scratch.h.as_slice(),
+                ))
+                .map_err(e)?;
+                s2.run(ort_inputs![
+                    "h" => h,
+                    "nidx" => nidx,
+                    "nscal" => nscal,
+                    "kid" => kid,
                 ])
             }
             .map_err(e)?;
-            let get = |name: &str| -> Result<Vec<f32>> {
+            let copy_out = |name: &str, dst: &mut Vec<f32>| -> Result<usize> {
                 let (_, v) = outs[name].try_extract_tensor::<f32>().map_err(e)?;
-                Ok(v.to_vec())
+                ensure_len(dst, v.len(), 0.0);
+                dst[..v.len()].copy_from_slice(v);
+                Ok(v.len())
             };
-            let (logit, value, v2) = (get("logit")?, get("value")?, get("v2")?);
-            let energy = if outs.contains_key("energy") {
-                get("energy")?
+            copy_out("logit", &mut scratch.out_logit)?;
+            copy_out("value", &mut scratch.out_value)?;
+            let nv2 = copy_out("v2", &mut scratch.out_v2)?;
+            if outs.contains_key("energy") {
+                copy_out("energy", &mut scratch.out_energy)?;
             } else {
-                vec![f32::NAN; v2.len()]
-            };
-            (logit, value, v2, energy)
-        };
+                ensure_len(&mut scratch.out_energy, nv2, f32::NAN);
+                scratch.out_energy[..nv2].fill(f32::NAN);
+            }
+        }
         RUN_PROF[7].fetch_add(t_run.elapsed().as_nanos() as u64, Relaxed);
-        let per = |x: &[f32]| -> Vec<Vec<f32>> {
-            let mut at = 0;
-            b.kids
-                .iter()
-                .map(|ks| {
-                    let r = x[at..at + ks.len()].to_vec();
-                    at += ks.len();
-                    r
-                })
-                .collect()
-        };
-        out.energy = energy;
-        out.logit = per(&logit);
-        out.value = per(&value);
-        out.v2 = v2;
     }
     RUN_PROF[1].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
-    Ok(out)
+    Ok(())
 }
 
 static DUMPED: AtomicU64 = AtomicU64::new(0);
+
+struct DumpCfg {
+    dir: String,
+    every: u64,
+    max: u64,
+}
+
+fn dump_cfg() -> Option<&'static DumpCfg> {
+    static CFG: OnceLock<Option<DumpCfg>> = OnceLock::new();
+    CFG.get_or_init(|| {
+        let dir = env::var("LATTICE_DUMP_T2").ok()?;
+        let parse = |k: &str, d: u64| {
+            env::var(k)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(d)
+        };
+        Some(DumpCfg {
+            dir,
+            every: parse("LATTICE_DUMP_EVERY", 50).max(1),
+            max: parse("LATTICE_DUMP_MAX", 300),
+        })
+    })
+    .as_ref()
+}
 
 /// `LATTICE_DUMP_T2=dir`: every `LATTICE_DUMP_EVERY`th (default 50) tier-2
 /// call's inputs, up to `LATTICE_DUMP_MAX` (default 300) calls, as
@@ -571,18 +878,11 @@ static DUMPED: AtomicU64 = AtomicU64::new(0);
 /// nidx (i32), nscal (f32) and kid (i32), little-endian. For checking a
 /// net's numerics (an INT8 engine against fp16) on real calls.
 fn dump_t2(u: usize, c: usize, hs: &[f16], hidx: &[i32], nidx: &[i32], nscal: &[f32], kid: &[i32]) {
-    let Ok(dir) = std::env::var("LATTICE_DUMP_T2") else {
+    let Some(cfg) = dump_cfg() else {
         return;
     };
-    let env = |k: &str, d: u64| {
-        std::env::var(k)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(d)
-    };
     let i = DUMPED.fetch_add(1, Relaxed);
-    let every = env("LATTICE_DUMP_EVERY", 50).max(1);
-    if i % every != 0 || i / every >= env("LATTICE_DUMP_MAX", 300) {
+    if i % cfg.every != 0 || i / cfg.every >= cfg.max {
         return;
     }
     let mut buf: Vec<u8> = Vec::new();
@@ -594,8 +894,11 @@ fn dump_t2(u: usize, c: usize, hs: &[f16], hidx: &[i32], nidx: &[i32], nscal: &[
     buf.extend(nidx.iter().flat_map(|x| x.to_le_bytes()));
     buf.extend(nscal.iter().flat_map(|x| x.to_le_bytes()));
     buf.extend(kid.iter().flat_map(|x| x.to_le_bytes()));
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(Path::new(&dir).join(format!("call{}.bin", i / every)), buf);
+    let _ = fs::create_dir_all(&cfg.dir);
+    let _ = fs::write(
+        Path::new(&cfg.dir).join(format!("call{}.bin", i / cfg.every)),
+        buf,
+    );
 }
 
 /// The CUDA runtime entry points the graph path needs, from the `libcudart`
@@ -695,12 +998,49 @@ impl Cuda {
         Ok(())
     }
 
+    /// Queue a host -> device copy of `n_trunks` trunk slices (each `hw` `f16`s)
+    /// gathered directly into `pin_in`, avoiding an intermediate contiguous
+    /// `Vec<f16>`. Returns `Ok(true)` when staged in `pin_in`, or `Ok(false)` if
+    /// pinned staging is off or lacks room (caller falls back to `h2d`).
+    fn h2d_gather_f16<'a, I>(&self, dst: usize, n_trunks: usize, hw: usize, imgs: I) -> Result<bool>
+    where
+        I: Iterator<Item = &'a [f16]>,
+    {
+        let total = n_trunks * hw;
+        if total == 0 {
+            return Ok(true);
+        }
+        let n = total * size_of::<f16>();
+        let off = self.in_off.get();
+        if self.pin_cap == 0 || off + n > self.pin_cap {
+            return Ok(false);
+        }
+        let chunk_bytes = hw * size_of::<f16>();
+        // SAFETY: `pin_in` holds `pin_cap` bytes; `[off, off + n)` is unused
+        // until `sync` resets `in_off`, and every `img` has length `hw`.
+        let rc = unsafe {
+            let mut cur = self.pin_in.add(off);
+            let mut written = 0usize;
+            for img in imgs {
+                debug_assert_eq!(img.len(), hw);
+                copy_nonoverlapping(img.as_ptr() as *const u8, cur, chunk_bytes);
+                cur = cur.add(chunk_bytes);
+                written += chunk_bytes;
+            }
+            debug_assert_eq!(written, n);
+            self.in_off.set((off + n + 255) & !255);
+            (self.memcpy_async)(dst as *mut u8, self.pin_in.add(off), n, 1, self.stream)
+        };
+        ensure!(rc == 0, "cudaMemcpyAsync (to device gather) failed: {rc}");
+        Ok(true)
+    }
+
     /// Queue a device -> host copy into `dst` from device address `src`.
     fn d2h<T>(&self, dst: &mut [T], src: usize) -> Result<()> {
         if dst.is_empty() {
             return Ok(());
         }
-        let n = std::mem::size_of_val(dst);
+        let n = size_of_val(dst);
         let off = self.out_off.get();
         let rc = if self.pin_cap > 0 && off + n <= self.pin_cap {
             self.out_off.set((off + n + 255) & !255);
@@ -723,7 +1063,7 @@ impl Cuda {
                 )
             }
         };
-        anyhow::ensure!(rc == 0, "cudaMemcpyAsync (to host) failed: {rc}");
+        ensure!(rc == 0, "cudaMemcpyAsync (to host) failed: {rc}");
         Ok(())
     }
 
@@ -731,11 +1071,11 @@ impl Cuda {
     fn sync(&self) -> Result<()> {
         // SAFETY: our own stream.
         let rc = unsafe { (self.stream_sync)(self.stream) };
-        anyhow::ensure!(rc == 0, "cudaStreamSynchronize failed: {rc}");
+        ensure!(rc == 0, "cudaStreamSynchronize failed: {rc}");
         for (dst, off, n) in self.pend.borrow_mut().drain(..) {
             // SAFETY: the copy into `pin_out` completed (synchronized above); `dst` is the caller's live buffer
             // passed to `d2h` in this same phase.
-            unsafe { std::ptr::copy_nonoverlapping(self.pin_out.add(off), dst as *mut u8, n) };
+            unsafe { copy_nonoverlapping(self.pin_out.add(off), dst as *mut u8, n) };
         }
         self.in_off.set(0);
         self.out_off.set(0);
@@ -743,24 +1083,43 @@ impl Cuda {
     }
 }
 
+/// Fixed device addresses of a captured graph's bound tensors (avoids per-call
+/// string hash lookups).
+#[derive(Default)]
+struct GraphDev {
+    ridx: usize,
+    rscal: usize,
+    v1: usize,
+    h: usize,
+    hs: usize,
+    hidx: usize,
+    nidx: usize,
+    nscal: usize,
+    kid: usize,
+    logit: usize,
+    value: usize,
+    v2: usize,
+    energy: Option<usize>,
+}
+
 /// One captured CUDA graph: a session (TensorRT keeps one graph per
 /// session) replaying a fixed shape, its inputs and outputs bound at fixed
-/// device addresses (`dev`: name -> address).
+/// device addresses (`dev`).
 struct Graph {
     /// Tier 1: rows. Tier 2: rows, kids (flattened), distinct trunks.
     rows: usize,
     kids: usize,
     trunks: usize,
     sess: Session,
-    bind: ort::session::IoBinding,
-    dev: HashMap<&'static str, usize>,
+    bind: IoBinding,
+    dev: GraphDev,
     /// The input tensors (the binding only refers to them).
-    _keep: Vec<ort::value::DynValue>,
+    _keep: Vec<DynValue>,
 }
 
 impl Graph {
     fn run(&mut self) -> Result<()> {
-        let e = |e: ort::Error| anyhow::anyhow!("{e}");
+        let e = |e: OrtError| anyhow!("{e}");
         drop(self.sess.run_binding(&self.bind).map_err(e)?);
         self.bind.synchronize_outputs().map_err(e)
     }
@@ -769,8 +1128,16 @@ impl Graph {
 /// `LATTICE_ONE_STREAM=1` (2026-11-04): the graph sessions run on the runner's copy stream, so a call's input
 /// copies are ordered before its replay without a host sync (one fewer GPU round trip per tier).
 fn one_stream() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("LATTICE_ONE_STREAM").is_ok_and(|v| v == "1"))
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env::var("LATTICE_ONE_STREAM").is_ok_and(|v| v == "1"))
+}
+
+/// `LATTICE_T2_DIRECT=0`: disable direct-to-pinned trunk gathering in
+/// [`Graphs::tier2_direct`], falling back to `materialize_t2_h` + `Graphs::tier2`
+/// (default ON; lets a fixed-seed GPU run diff direct vs materialized outputs).
+fn t2_direct_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env::var("LATTICE_T2_DIRECT").map_or(true, |v| v != "0"))
 }
 
 /// CUDA-graph replays for the lattice nets (`LATTICE_CUDA_GRAPH=1`;
@@ -794,7 +1161,7 @@ struct Graphs {
 /// rows, its tier-1 calls under 64); `LATTICE_CG_KIDS`: tier-2 kids per
 /// bucket row (default 48).
 fn cg_buckets(var: &str) -> Vec<usize> {
-    std::env::var(var)
+    env::var(var)
         .ok()
         .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
         .unwrap_or_else(|| {
@@ -807,14 +1174,14 @@ fn cg_buckets(var: &str) -> Vec<usize> {
 }
 
 fn cg_kids_per_row() -> usize {
-    std::env::var("LATTICE_CG_KIDS")
+    env::var("LATTICE_CG_KIDS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(48)
 }
 
 pub fn cuda_graph_on() -> bool {
-    std::env::var("LATTICE_CUDA_GRAPH").is_ok_and(|v| v == "1")
+    env::var("LATTICE_CUDA_GRAPH").is_ok_and(|v| v == "1")
 }
 
 /// Tier-2 expansions by what the net reads: the turn start's features (its
@@ -840,15 +1207,23 @@ struct CacheShard {
 
 /// Entries at (offset, kids) in `arena`: value, energy, the kids' values,
 /// then their logits unless derived from the values.
-#[derive(Default)]
 struct CacheGen {
-    map: HashMap<u128, (u32, u32)>,
+    map: HashMap<u128, (u32, u32), FastFixedState>,
     arena: Vec<f32>,
+}
+
+impl Default for CacheGen {
+    fn default() -> Self {
+        CacheGen {
+            map: HashMap::with_hasher(FastFixedState::with_seed(0x7432_6361_6368_6532)),
+            arena: Vec::new(),
+        }
+    }
 }
 
 /// Whether the cache is in use: lattice-gen turns it on for the tier-2
 /// phase only (self-play's lattices never expand a node twice).
-pub static T2_CACHE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static T2_CACHE_ON: AtomicBool = AtomicBool::new(false);
 
 /// Cache lookups, hits, inserts, generation turnovers (every [`T2Cache`]).
 pub static T2_CACHE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -857,7 +1232,7 @@ const CACHE_SHARDS: usize = 64;
 
 impl T2Cache {
     fn from_env() -> Option<Arc<Self>> {
-        let mb: usize = std::env::var("LATTICE_T2_CACHE_MB")
+        let mb: usize = env::var("LATTICE_T2_CACHE_MB")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
@@ -871,8 +1246,8 @@ impl T2Cache {
         })
     }
 
-    fn shard(&self, k: u128) -> std::sync::MutexGuard<'_, CacheShard> {
-        self.shards[(k as usize) % CACHE_SHARDS]
+    fn shard(&self, k: u128) -> MutexGuard<'_, CacheShard> {
+        self.shards[(k as usize) & (CACHE_SHARDS - 1)]
             .lock()
             .unwrap_or_else(|p| p.into_inner())
     }
@@ -880,28 +1255,33 @@ impl T2Cache {
     /// `tau`: the evaluator's `value_prior_tau` (logits are values / tau).
     fn get(&self, k: u128, tau: f32) -> Option<ExpandOut> {
         T2_CACHE[0].fetch_add(1, Relaxed);
-        let g = self.shard(k);
-        let (gen, &(at, n)) = [&g.new, &g.old]
-            .into_iter()
-            .find_map(|x| x.map.get(&k).map(|e| (x, e)))?;
-        let (at, n) = (at as usize, n as usize);
-        let a = &gen.arena;
-        let values = a[at + 2..at + 2 + n].to_vec();
-        let logits = if tau > 0.0 {
-            values.iter().map(|v| v / tau).collect()
-        } else {
-            a[at + 2 + n..at + 2 + 2 * n].to_vec()
+        let (value, energy, values, logits_opt) = {
+            let g = self.shard(k);
+            let (gen, &(at, n)) = [&g.new, &g.old]
+                .into_iter()
+                .find_map(|x| x.map.get(&k).map(|e| (x, e)))?;
+            let (at, n) = (at as usize, n as usize);
+            let a = &gen.arena;
+            let values = a[at + 2..at + 2 + n].to_vec();
+            let logits_opt = if tau > 0.0 {
+                None
+            } else {
+                Some(a[at + 2 + n..at + 2 + 2 * n].to_vec())
+            };
+            (a[at], a[at + 1], values, logits_opt)
         };
-        let o = ExpandOut {
+        let logits = match logits_opt {
+            Some(l) => l,
+            None => values.iter().map(|v| v / tau).collect(),
+        };
+        T2_CACHE[1].fetch_add(1, Relaxed);
+        Some(ExpandOut {
             logits,
             values,
-            value: a[at],
-            energy: a[at + 1],
+            value,
+            energy,
             trunk: None,
-        };
-        drop(g);
-        T2_CACHE[1].fetch_add(1, Relaxed);
-        Some(o)
+        })
     }
 
     fn put(&self, k: u128, o: &ExpandOut, tau: f32) {
@@ -916,7 +1296,7 @@ impl T2Cache {
         }
         if g.new.arena.len() + len > self.cap {
             let g = &mut *g;
-            std::mem::swap(&mut g.old, &mut g.new);
+            swap(&mut g.old, &mut g.new);
             g.new.map.clear();
             g.new.arena.clear();
             T2_CACHE[3].fetch_add(1, Relaxed);
@@ -944,12 +1324,11 @@ impl T2Cache {
     }
 }
 
-/// A cache key: the turn start's (`fp`, from [`root_fp`]), the node's
+/// A cache key: the turn start's (`fp`, from [`root_fp_with`]), the node's
 /// features and the children's net slots.
 fn t2_key(fp: u128, act: &[u16], sc: &[f32; N_SCALARS], kids: &[i32]) -> u128 {
-    use std::hash::{BuildHasher, Hash, Hasher};
-    let mut lo = foldhash::quality::FixedState::with_seed(0x7432_6361_6368_65).build_hasher();
-    let mut hi = foldhash::quality::FixedState::with_seed(0x6c61_7474_6963_65).build_hasher();
+    let mut lo = QualityFixedState::with_seed(0x7432_6361_6368_65).build_hasher();
+    let mut hi = QualityFixedState::with_seed(0x6c61_7474_6963_65).build_hasher();
     for h in [&mut lo, &mut hi] {
         fp.hash(h);
         act.hash(h);
@@ -961,29 +1340,40 @@ fn t2_key(fp: u128, act: &[u16], sc: &[f32; N_SCALARS], kids: &[i32]) -> u128 {
     (u128::from(hi.finish()) << 64) | u128::from(lo.finish())
 }
 
-/// A turn start's key part: a hash of the features its trunk reads.
-fn root_fp(s: &StepState, lview: bool, lview_v2: bool) -> u128 {
-    let (act, sc) = node_feats(s, lview, lview_v2, true);
-    t2_key(0, &act, &sc, &[])
+/// A turn start's key part: a hash of the features its trunk reads, reusing `act`.
+fn root_fp_with(
+    s: &StepState,
+    lview: bool,
+    lview_v2: bool,
+    pre: Option<&BasePrecomp>,
+    act: &mut Vec<u16>,
+) -> u128 {
+    let mut sc = [0f32; N_SCALARS];
+    node_feats_into(s, lview, lview_v2, true, pre, act, &mut sc);
+    t2_key(0, act, &sc, &[])
 }
 
-/// A node's features as the net reads them (`root`: as a tier-1 row).
-fn node_feats(
+/// A node's features as the net reads them (`root`: as a tier-1 row), writing
+/// into caller-provided `act` and `sc`.
+fn node_feats_into(
     s: &StepState,
     lview: bool,
     lview_v2: bool,
     root: bool,
-) -> (Vec<u16>, [f32; N_SCALARS]) {
-    let mut act = Vec::with_capacity(MAX_ACTIVE);
-    let mut sc = [0f32; N_SCALARS];
+    pre: Option<&BasePrecomp>,
+    act: &mut Vec<u16>,
+    sc: &mut [f32; N_SCALARS],
+) {
     if lview {
-        node_features_ver(s, lview_v2, &mut act, &mut sc);
+        match pre {
+            Some(p) => node_features_with_base(s, p, lview_v2, act, sc),
+            None => node_features_ver(s, lview_v2, act, sc),
+        }
     } else if root {
-        s.view().features(&mut act, &mut sc);
+        s.view().features(act, sc);
     } else {
-        t2_view(s).features(&mut act, &mut sc);
+        t2_view(s).features(act, sc);
     }
-    (act, sc)
 }
 
 /// The cache's counters since `base` (a [`T2_CACHE`] snapshot), or "" if no
@@ -1016,8 +1406,7 @@ impl Graphs {
     /// buffers, fill them with valid inputs and capture its graph.
     fn build(dir: &Path, fp16: bool, c: usize) -> Result<Self> {
         use ort::memory::{AllocationDevice, Allocator, AllocatorType, MemoryInfo, MemoryType};
-        use ort::value::Tensor;
-        let e = |e: ort::Error| anyhow::anyhow!("{e}");
+        let e = |e: OrtError| anyhow!("{e}");
         let b1 = cg_buckets("LATTICE_CG1");
         let b2 = cg_buckets("LATTICE_CG2");
         let kpr = cg_kids_per_row();
@@ -1084,14 +1473,16 @@ impl Graphs {
             let mut ridx = Tensor::<i32>::new(&alloc, [b, MAX_ACTIVE]).map_err(e)?;
             let mut rscal = Tensor::<f32>::new(&alloc, [b, N_SCALARS]).map_err(e)?;
             let mut v1 = Tensor::<f32>::new(&alloc, [b]).map_err(e)?;
-            let mut h = Tensor::<f16>::new(&alloc, [b, c, crate::map::N, crate::map::N]).map_err(e)?;
-            let mut dev = HashMap::new();
-            dev.insert("ridx", ridx.data_ptr_mut() as usize);
-            dev.insert("rscal", rscal.data_ptr_mut() as usize);
-            dev.insert("v1", v1.data_ptr_mut() as usize);
-            dev.insert("h", h.data_ptr_mut() as usize);
-            cuda.h2d(dev["ridx"], &vec![SPARSE_DIM as i32; b * MAX_ACTIVE])?;
-            cuda.h2d(dev["rscal"], &vec![0f32; b * N_SCALARS])?;
+            let mut h = Tensor::<f16>::new(&alloc, [b, c, MAPN, MAPN]).map_err(e)?;
+            let dev = GraphDev {
+                ridx: ridx.data_ptr_mut() as usize,
+                rscal: rscal.data_ptr_mut() as usize,
+                v1: v1.data_ptr_mut() as usize,
+                h: h.data_ptr_mut() as usize,
+                ..Default::default()
+            };
+            cuda.h2d(dev.ridx, &vec![SPARSE_DIM as i32; b * MAX_ACTIVE])?;
+            cuda.h2d(dev.rscal, &vec![0f32; b * N_SCALARS])?;
             cuda.sync()?;
             let mut bind = sess.create_binding().map_err(e)?;
             bind.bind_input("ridx", &ridx).map_err(e)?;
@@ -1118,7 +1509,7 @@ impl Graphs {
             let sess = mk2()?;
             let t = b * kpr;
             let has_energy = sess.outputs().iter().any(|o| o.name() == "energy");
-            let mut hs = Tensor::<f16>::new(&alloc, [b, c, crate::map::N, crate::map::N]).map_err(e)?;
+            let mut hs = Tensor::<f16>::new(&alloc, [b, c, MAPN, MAPN]).map_err(e)?;
             let mut hidx = Tensor::<i32>::new(&alloc, [b]).map_err(e)?;
             let mut nidx = Tensor::<i32>::new(&alloc, [b, MAX_ACTIVE]).map_err(e)?;
             let mut nscal = Tensor::<f32>::new(&alloc, [b, N_SCALARS]).map_err(e)?;
@@ -1126,20 +1517,22 @@ impl Graphs {
             let mut logit = Tensor::<f32>::new(&alloc, [t]).map_err(e)?;
             let mut value = Tensor::<f32>::new(&alloc, [t]).map_err(e)?;
             let mut v2 = Tensor::<f32>::new(&alloc, [b]).map_err(e)?;
-            let mut dev = HashMap::new();
-            dev.insert("hs", hs.data_ptr_mut() as usize);
-            dev.insert("hidx", hidx.data_ptr_mut() as usize);
-            dev.insert("nidx", nidx.data_ptr_mut() as usize);
-            dev.insert("nscal", nscal.data_ptr_mut() as usize);
-            dev.insert("kid", kid.data_ptr_mut() as usize);
-            dev.insert("logit", logit.data_ptr_mut() as usize);
-            dev.insert("value", value.data_ptr_mut() as usize);
-            dev.insert("v2", v2.data_ptr_mut() as usize);
-            cuda.h2d(dev["hs"], &vec![f16::ZERO; b * hw])?;
-            cuda.h2d(dev["hidx"], &vec![0i32; b])?;
-            cuda.h2d(dev["nidx"], &vec![SPARSE_DIM as i32; b * MAX_ACTIVE])?;
-            cuda.h2d(dev["nscal"], &vec![0f32; b * N_SCALARS])?;
-            cuda.h2d(dev["kid"], &vec![0i32; t])?;
+            let mut dev = GraphDev {
+                hs: hs.data_ptr_mut() as usize,
+                hidx: hidx.data_ptr_mut() as usize,
+                nidx: nidx.data_ptr_mut() as usize,
+                nscal: nscal.data_ptr_mut() as usize,
+                kid: kid.data_ptr_mut() as usize,
+                logit: logit.data_ptr_mut() as usize,
+                value: value.data_ptr_mut() as usize,
+                v2: v2.data_ptr_mut() as usize,
+                ..Default::default()
+            };
+            cuda.h2d(dev.hs, &vec![f16::ZERO; b * hw])?;
+            cuda.h2d(dev.hidx, &vec![0i32; b])?;
+            cuda.h2d(dev.nidx, &vec![SPARSE_DIM as i32; b * MAX_ACTIVE])?;
+            cuda.h2d(dev.nscal, &vec![0f32; b * N_SCALARS])?;
+            cuda.h2d(dev.kid, &vec![0i32; t])?;
             cuda.sync()?;
             let mut bind = sess.create_binding().map_err(e)?;
             bind.bind_input("hs", &hs).map_err(e)?;
@@ -1152,7 +1545,7 @@ impl Graphs {
             bind.bind_output("v2", v2).map_err(e)?;
             if has_energy {
                 let mut en = Tensor::<f32>::new(&alloc, [b]).map_err(e)?;
-                dev.insert("energy", en.data_ptr_mut() as usize);
+                dev.energy = Some(en.data_ptr_mut() as usize);
                 bind.bind_output("energy", en).map_err(e)?;
             }
             let mut g = Graph {
@@ -1186,41 +1579,99 @@ impl Graphs {
         })
     }
 
-    /// Tier 1 on the smallest bucket with room for `n1` rows, if any:
-    /// (values, trunk images).
+    /// Tier 1 on the smallest bucket with room for `n1` rows, if any: writes
+    /// into reusable `out_v1` and `t1_h` buffers (no per-call allocation).
     fn tier1(
         &mut self,
         n1: usize,
         ridx: &[i32],
         rscal: &[f32],
-    ) -> Result<Option<(Vec<f32>, Vec<f16>)>> {
+        out_v1: &mut Vec<f32>,
+        t1_h: &mut Vec<f16>,
+    ) -> Result<bool> {
         let Some(g) = self.g1.iter_mut().find(|g| g.rows >= n1) else {
-            return Ok(None);
+            return Ok(false);
         };
         let hw = self.c * CELLS;
-        let ta = std::time::Instant::now();
-        self.cuda.h2d(g.dev["ridx"], ridx)?;
-        self.cuda.h2d(g.dev["rscal"], rscal)?;
+        let ta = Instant::now();
+        self.cuda.h2d(g.dev.ridx, ridx)?;
+        self.cuda.h2d(g.dev.rscal, rscal)?;
         if !one_stream() {
             self.cuda.sync()?;
         }
-        let tb = std::time::Instant::now();
+        let tb = Instant::now();
         g.run()?;
-        let tc = std::time::Instant::now();
-        let mut v1 = vec![0f32; n1];
-        let mut h = vec![f16::ZERO; n1 * hw];
-        self.cuda.d2h(&mut v1, g.dev["v1"])?;
-        self.cuda.d2h(&mut h, g.dev["h"])?;
+        let tc = Instant::now();
+        out_v1.resize(n1, 0.0);
+        ensure_len(t1_h, n1 * hw, f16::ZERO);
+        self.cuda.d2h(&mut out_v1[..n1], g.dev.v1)?;
+        self.cuda.d2h(&mut t1_h[..n1 * hw], g.dev.h)?;
         self.cuda.sync()?;
         GRAPH_PROF[0].fetch_add((tb - ta).as_nanos() as u64, Relaxed);
         GRAPH_PROF[1].fetch_add((tc - tb).as_nanos() as u64, Relaxed);
         GRAPH_PROF[2].fetch_add(tc.elapsed().as_nanos() as u64, Relaxed);
-        Ok(Some((v1, h)))
+        Ok(true)
     }
 
-    /// Tier 2 on the smallest bucket with room, if any: (logits, values,
-    /// node values, energies or NaN).
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    /// Whether a tier-2 call can gather distinct trunks directly into `pin_in`.
+    fn can_tier2_direct(&self, n2: usize, t: usize, nh: usize, hw: usize) -> bool {
+        let bytes = nh * hw * size_of::<f16>();
+        self.cuda.pin_cap > 0
+            && self.cuda.in_off.get() + bytes <= self.cuda.pin_cap
+            && self
+                .g2
+                .iter()
+                .any(|g| g.rows >= n2 && g.kids >= t && g.trunks >= nh)
+    }
+
+    /// Tier 2 on the smallest bucket with room, gathering distinct trunks
+    /// directly into `pin_in` (zero intermediate `h` copy).
+    #[allow(clippy::too_many_arguments)]
+    fn tier2_direct(
+        &mut self,
+        n2: usize,
+        trunks: &[TrunkSrc],
+        t1_h: &[Trunk],
+        uniq_pos: &[u32],
+        hidx: &[i32],
+        nidx: &[i32],
+        nscal: &[f32],
+        kid: &[i32],
+        out_logit: &mut Vec<f32>,
+        out_value: &mut Vec<f32>,
+        out_v2: &mut Vec<f32>,
+        out_energy: &mut Vec<f32>,
+    ) -> Result<bool> {
+        let hw = self.c * CELLS;
+        let nh = uniq_pos.len();
+        let t = kid.len();
+        let Some(g) = self
+            .g2
+            .iter_mut()
+            .find(|g| g.rows >= n2 && g.kids >= t && g.trunks >= nh)
+        else {
+            return Ok(false);
+        };
+        let cu = &self.cuda;
+        let ta = Instant::now();
+        let imgs = uniq_pos.iter().map(|&pos| -> &[f16] {
+            match &trunks[pos as usize] {
+                TrunkSrc::Given(x) => x,
+                TrunkSrc::Row(i) => &t1_h[*i],
+            }
+        });
+        if !cu.h2d_gather_f16(g.dev.hs, nh, hw, imgs)? {
+            return Ok(false);
+        }
+        Self::finish_tier2(
+            cu, g, ta, n2, t, hidx, nidx, nscal, kid, out_logit, out_value, out_v2, out_energy,
+        )?;
+        Ok(true)
+    }
+
+    /// Tier 2 on the smallest bucket with room, if any, writing outputs into
+    /// reusable scratch buffers.
+    #[allow(clippy::too_many_arguments)]
     fn tier2(
         &mut self,
         n2: usize,
@@ -1229,7 +1680,11 @@ impl Graphs {
         nidx: &[i32],
         nscal: &[f32],
         kid: &[i32],
-    ) -> Result<Option<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)>> {
+        out_logit: &mut Vec<f32>,
+        out_value: &mut Vec<f32>,
+        out_v2: &mut Vec<f32>,
+        out_energy: &mut Vec<f32>,
+    ) -> Result<bool> {
         let hw = self.c * CELLS;
         let nh = hs.len() / hw;
         let t = kid.len();
@@ -1238,40 +1693,64 @@ impl Graphs {
             .iter_mut()
             .find(|g| g.rows >= n2 && g.kids >= t && g.trunks >= nh)
         else {
-            return Ok(None);
+            return Ok(false);
         };
         let cu = &self.cuda;
-        let ta = std::time::Instant::now();
-        cu.h2d(g.dev["hs"], hs)?;
-        cu.h2d(g.dev["hidx"], hidx)?;
-        cu.h2d(g.dev["nidx"], nidx)?;
-        cu.h2d(g.dev["nscal"], nscal)?;
-        cu.h2d(g.dev["kid"], kid)?;
+        let ta = Instant::now();
+        cu.h2d(g.dev.hs, hs)?;
+        Self::finish_tier2(
+            cu, g, ta, n2, t, hidx, nidx, nscal, kid, out_logit, out_value, out_v2, out_energy,
+        )?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_tier2(
+        cu: &Cuda,
+        g: &mut Graph,
+        ta: Instant,
+        n2: usize,
+        t: usize,
+        hidx: &[i32],
+        nidx: &[i32],
+        nscal: &[f32],
+        kid: &[i32],
+        out_logit: &mut Vec<f32>,
+        out_value: &mut Vec<f32>,
+        out_v2: &mut Vec<f32>,
+        out_energy: &mut Vec<f32>,
+    ) -> Result<()> {
+        cu.h2d(g.dev.hidx, hidx)?;
+        cu.h2d(g.dev.nidx, nidx)?;
+        cu.h2d(g.dev.nscal, nscal)?;
+        cu.h2d(g.dev.kid, kid)?;
         if !one_stream() {
             cu.sync()?;
         }
-        let tb = std::time::Instant::now();
+        let tb = Instant::now();
         g.run()?;
-        let tc = std::time::Instant::now();
-        let mut logit = vec![0f32; t];
-        let mut value = vec![0f32; t];
-        let mut v2 = vec![0f32; n2];
-        cu.d2h(&mut logit, g.dev["logit"])?;
-        cu.d2h(&mut value, g.dev["value"])?;
-        cu.d2h(&mut v2, g.dev["v2"])?;
-        let energy = match g.dev.get("energy") {
-            Some(&p) => {
-                let mut en = vec![0f32; n2];
-                cu.d2h(&mut en, p)?;
-                en
+        let tc = Instant::now();
+        ensure_len(out_logit, t, 0.0);
+        ensure_len(out_value, t, 0.0);
+        ensure_len(out_v2, n2, 0.0);
+        cu.d2h(&mut out_logit[..t], g.dev.logit)?;
+        cu.d2h(&mut out_value[..t], g.dev.value)?;
+        cu.d2h(&mut out_v2[..n2], g.dev.v2)?;
+        match g.dev.energy {
+            Some(p) => {
+                ensure_len(out_energy, n2, 0.0);
+                cu.d2h(&mut out_energy[..n2], p)?;
             }
-            None => vec![f32::NAN; n2],
-        };
+            None => {
+                ensure_len(out_energy, n2, f32::NAN);
+                out_energy[..n2].fill(f32::NAN);
+            }
+        }
         cu.sync()?;
         GRAPH_PROF[3].fetch_add((tb - ta).as_nanos() as u64, Relaxed);
         GRAPH_PROF[4].fetch_add((tc - tb).as_nanos() as u64, Relaxed);
         GRAPH_PROF[5].fetch_add(tc.elapsed().as_nanos() as u64, Relaxed);
-        Ok(Some((logit, value, v2, energy)))
+        Ok(())
     }
 }
 
@@ -1316,6 +1795,36 @@ fn batch_wait() -> std::time::Duration {
     }))
 }
 
+/// Merge popped `jobs` into the runner's persistent `all` batch, recording each
+/// job's `(n1, n2, kids)` counts, reply channel, and cleared `Batch` for
+/// recycling back to the originating worker thread.
+fn merge_jobs(
+    jobs: &mut Vec<Job>,
+    sizes: &mut Vec<(usize, usize, usize)>,
+    txs: &mut Vec<SyncSender<Result<Outs>>>,
+    recycled: &mut Vec<Batch>,
+    all: &mut Batch,
+) {
+    sizes.clear();
+    txs.clear();
+    recycled.clear();
+    let (mut tot_n1, mut tot_n2, mut tot_kids) = (0usize, 0usize, 0usize);
+    for j in jobs.iter() {
+        let (m1, m2, mk) = (j.batch.n1, j.batch.n2(), j.batch.kids_flat.len());
+        sizes.push((m1, m2, mk));
+        tot_n1 += m1;
+        tot_n2 += m2;
+        tot_kids += mk;
+    }
+    all.clear();
+    all.reserve_totals(tot_n1, tot_n2, tot_kids);
+    for mut j in jobs.drain(..) {
+        txs.push(j.tx);
+        all.append_from(&mut j.batch);
+        recycled.push(j.batch);
+    }
+}
+
 fn runner(
     mut s1: Session,
     mut s2: Session,
@@ -1324,26 +1833,32 @@ fn runner(
     gather: bool,
     q: &Queue,
 ) {
+    let mut jobs: Vec<Job> = Vec::new();
+    let mut sizes: Vec<(usize, usize, usize)> = Vec::new();
+    let mut txs: Vec<SyncSender<Result<Outs>>> = Vec::new();
+    let mut recycled: Vec<Batch> = Vec::new();
+    let mut all = Batch::default();
+    let mut scratch = RunScratch::default();
     loop {
-        let mut jobs = Vec::new();
+        jobs.clear();
         {
             let mut g = q.q.lock().unwrap_or_else(|p| p.into_inner());
-            while g.is_empty() {
-                if q.closed.load(std::sync::atomic::Ordering::Acquire) {
+            while g.jobs.is_empty() {
+                if q.closed.load(Acquire) {
                     // TensorRT sessions can abort the process at teardown
                     // (see `ort_net::OrtNet`'s drop): leak the graphs'.
-                    std::mem::forget(graphs.take());
+                    forget(graphs.take());
                     return;
                 }
                 g = q.cv.wait(g).unwrap_or_else(|p| p.into_inner());
             }
             let pipe = pipe_on();
-            let deadline = std::time::Instant::now() + if pipe { pipe_cap() } else { batch_wait() };
+            let deadline = Instant::now() + if pipe { pipe_cap() } else { batch_wait() };
             loop {
-                let queued: usize = g.iter().map(|j| j.batch.rows()).sum();
-                let now = std::time::Instant::now();
+                let queued = g.queued_rows;
+                let now = Instant::now();
                 if pipe {
-                    let busy = q.busy.load(std::sync::atomic::Ordering::Acquire);
+                    let busy = q.busy.load(Acquire);
                     let target = match pipe_rows() {
                         // the rows arriving during one call are shared by the sessions
                         0 => {
@@ -1378,62 +1893,64 @@ fn runner(
                         .0;
             }
             let (mut t1, mut t2) = (0, 0);
-            while let Some(j) = g.front() {
+            while let Some(j) = g.jobs.front() {
                 if !jobs.is_empty()
-                    && (t1 + j.batch.n1 > MAX_ROWS || t2 + j.batch.kids.len() > MAX_ROWS)
+                    && (t1 + j.batch.n1 > MAX_ROWS || t2 + j.batch.n2() > MAX_ROWS)
                 {
                     break;
                 }
                 t1 += j.batch.n1;
-                t2 += j.batch.kids.len();
-                jobs.push(g.pop_front().expect("front"));
+                t2 += j.batch.n2();
+                let popped = g.jobs.pop_front().expect("front");
+                g.queued_rows -= popped.batch.rows();
+                jobs.push(popped);
             }
-            q.busy.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            q.busy.fetch_add(1, AcqRel);
         }
         let enq0 = q.enq_rows.load(Relaxed);
-        let t0 = std::time::Instant::now();
-        let sizes: Vec<(usize, usize)> = jobs
-            .iter()
-            .map(|j| (j.batch.n1, j.batch.kids.len()))
-            .collect();
-        let mut txs = Vec::with_capacity(jobs.len());
-        let mut all = Batch::default();
-        for j in jobs {
-            txs.push(j.tx);
-            all.append(j.batch);
-        }
+        let t0 = Instant::now();
+        merge_jobs(&mut jobs, &mut sizes, &mut txs, &mut recycled, &mut all);
         let rows = all.rows();
         hist_add(0, all.n1);
-        hist_add(1, all.kids.len());
-        hist_add(2, all.kids.iter().map(Vec::len).sum());
+        hist_add(1, all.n2());
+        hist_add(2, all.kids_flat.len());
         RUN_PROF[0].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
-        match run_batch(&mut s1, &mut s2, graphs.as_mut(), c, gather, all) {
-            Ok(o) => {
-                let t2 = std::time::Instant::now();
+        let res = run_batch(&mut s1, &mut s2, graphs.as_mut(), c, gather, &all, &mut scratch);
+        // Release `Trunk` Arcs immediately so runner never pins old trunks while idle.
+        all.trunk.clear();
+        match res {
+            Ok(()) => {
+                let t2 = Instant::now();
                 RUN_PROF[4].fetch_add(1, Relaxed);
                 RUN_PROF[5].fetch_add(rows as u64, Relaxed);
-                let mut v1 = o.v1.into_iter();
-                let mut h = o.h.into_iter();
-                let mut lg = o.logit.into_iter();
-                let mut va = o.value.into_iter();
-                let mut v2 = o.v2.into_iter();
-                let mut en = o.energy.into_iter();
-                for (tx, &(m1, m2)) in txs.iter().zip(&sizes) {
+                let mut o1 = 0usize;
+                let mut o2 = 0usize;
+                let mut ok = 0usize;
+                let mut h_iter = scratch.out_h.drain(..);
+                let mut rec_iter = recycled.drain(..);
+                for (tx, &(m1, m2, mk)) in txs.drain(..).zip(sizes.iter()) {
                     let part = Outs {
-                        v1: v1.by_ref().take(m1).collect(),
-                        h: h.by_ref().take(m1).collect(),
-                        logit: lg.by_ref().take(m2).collect(),
-                        value: va.by_ref().take(m2).collect(),
-                        v2: v2.by_ref().take(m2).collect(),
-                        energy: en.by_ref().take(m2).collect(),
+                        v1: scratch.out_v1[o1..o1 + m1].to_vec(),
+                        h: h_iter.by_ref().take(m1).collect(),
+                        logit: scratch.out_logit[ok..ok + mk].to_vec(),
+                        value: scratch.out_value[ok..ok + mk].to_vec(),
+                        kids_len: all.kids_len[o2..o2 + m2].to_vec(),
+                        v2: scratch.out_v2[o2..o2 + m2].to_vec(),
+                        energy: scratch.out_energy[o2..o2 + m2].to_vec(),
+                        recycle: rec_iter.next(),
                     };
+                    o1 += m1;
+                    o2 += m2;
+                    ok += mk;
                     let _ = tx.send(Ok(part));
                 }
                 RUN_PROF[2].fetch_add(t2.elapsed().as_nanos() as u64, Relaxed);
             }
             Err(err) => {
-                for tx in txs {
-                    let _ = tx.send(Err(anyhow::anyhow!("{err}")));
+                scratch.out_h.clear();
+                recycled.clear();
+                for tx in txs.drain(..) {
+                    let _ = tx.send(Err(anyhow!("{err}")));
                 }
             }
         }
@@ -1447,7 +1964,7 @@ fn runner(
         };
         q.wave16.store(nw, Relaxed);
         PIPE_WAVE.store(nw / 16, Relaxed);
-        q.busy.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        q.busy.fetch_sub(1, AcqRel);
         if pipe_on() {
             q.cv.notify_all();
         }
@@ -1504,6 +2021,32 @@ struct PreparedBatch {
     computed: Vec<Option<usize>>,
 }
 
+struct PrepareScratch {
+    act: Vec<u16>,
+    root_act: Vec<u16>,
+    root_row: HashMap<usize, usize, FastFixedState>,
+    root_key: HashMap<usize, u128, FastFixedState>,
+    base_cache: HashMap<usize, BasePrecomp, FastFixedState>,
+}
+
+impl Default for PrepareScratch {
+    fn default() -> Self {
+        PrepareScratch {
+            act: Vec::with_capacity(MAX_ACTIVE),
+            root_act: Vec::with_capacity(MAX_ACTIVE),
+            root_row: HashMap::with_hasher(FastFixedState::with_seed(0x726f_6f74_726f_7731)),
+            root_key: HashMap::with_hasher(FastFixedState::with_seed(0x726f_6f74_6b65_7931)),
+            base_cache: HashMap::with_hasher(FastFixedState::with_seed(0x6261_7365_7072_6531)),
+        }
+    }
+}
+
+thread_local! {
+    /// Per-worker reusable scratch maps/vecs for [`prepare_batch`] (zero
+    /// per-submit `HashMap` or `Vec<u16>` heap allocations).
+    static PREP_SCRATCH: RefCell<PrepareScratch> = RefCell::new(PrepareScratch::default());
+}
+
 fn prepare_batch(
     reqs: &[ExpandReq],
     states: &[&StepState],
@@ -1512,89 +2055,162 @@ fn prepare_batch(
     value_prior_tau: f32,
     cache: Option<&T2Cache>,
 ) -> PreparedBatch {
-    let mut b = Batch::default();
+    let mut b = take_batch();
+    b.clear();
     b.slots = if lv { NET_SLOTS } else { SLOTS };
     // Tier-1 rows: the values asked for, then each turn start an
     // expansion needs a trunk for (once per turn start).
     let live: Vec<usize> = (0..states.len())
         .filter(|&i| !states[i].is_terminal())
         .collect();
-    for &i in &live {
-        if lv {
-            push_lview(states[i], lv2, &mut b.ridx, &mut b.rscal);
-        } else {
-            push_view(&states[i].view(), &mut b.ridx, &mut b.rscal);
-        }
-        b.n1 += 1;
-    }
-    T1_SRC[0].fetch_add(b.n1 as u64, Relaxed);
-    T1_SRC[3].fetch_add(1, Relaxed);
-    let mut root_row: HashMap<*const StepState, usize> = HashMap::new();
-    let mut root_key: HashMap<*const StepState, u128> = HashMap::new();
+    let tot_slots: usize = reqs.iter().map(|r| r.slots.len()).sum();
+    b.reserve_totals(live.len(), reqs.len(), tot_slots);
+    let mut sc = [0f32; N_SCALARS];
     // Per request a cache hit, or None: its row is in the batch (`keys`
     // parallel to the rows: what to store it under).
     let mut hits: Vec<Option<ExpandOut>> = Vec::with_capacity(reqs.len());
-    let mut keys: Vec<Option<u128>> = Vec::new();
+    let mut keys: Vec<Option<u128>> = Vec::with_capacity(reqs.len());
     let mut computed = Vec::with_capacity(reqs.len());
-    for r in reqs {
-        let (act, sc) = node_feats(r.node, lv, lv2, false);
-        let kids: Vec<i32> = if lv {
-            let st = r.node.stage;
-            let ns = NET_SLOTS as i32;
-            r.slots
-                .iter()
-                .map(|&(c, s)| c as i32 * ns + i32::from(net_slot(st, s)))
-                .collect()
-        } else {
-            r.slots
-                .iter()
-                .map(|&(c, s)| c as i32 * SLOTS as i32 + i32::from(s))
-                .collect()
-        };
-        // Only requests with a trunk: the others want it back.
-        let key = match (cache, &r.trunk) {
-            (Some(c), Some(_)) => {
-                let fp = *root_key
-                    .entry(r.root as *const StepState)
-                    .or_insert_with(|| root_fp(r.root, lv, lv2));
-                let k = t2_key(fp, &act, &sc, &kids);
-                if let Some(h) = c.get(k, value_prior_tau) {
-                    hits.push(Some(h));
-                    continue;
+
+    PREP_SCRATCH.with(|cell| {
+        let mut ps = cell.borrow_mut();
+        let ps = &mut *ps;
+        ps.root_row.clear();
+        ps.root_key.clear();
+        ps.base_cache.clear();
+
+        for &i in &live {
+            if lv {
+                push_lview_with(states[i], lv2, &mut ps.act, &mut b.ridx, &mut b.rscal);
+            } else {
+                push_view_with(&states[i].view(), &mut ps.act, &mut b.ridx, &mut b.rscal);
+            }
+            b.n1 += 1;
+        }
+        T1_SRC[0].fetch_add(b.n1 as u64, Relaxed);
+        T1_SRC[3].fetch_add(1, Relaxed);
+
+        // Share turn-start base planes and tactical board summary across
+        // siblings (same `Arc<TurnBase>`) in multi-request batches.
+        let use_base_cache = lv && reqs.len() >= 2;
+        for r in reqs {
+            if use_base_cache {
+                let ptr = Arc::as_ptr(&r.node.base) as usize;
+                let pre = ps
+                    .base_cache
+                    .entry(ptr)
+                    .or_insert_with(|| precompute_base(&r.node.base, lv2));
+                node_features_with_base(r.node, pre, lv2, &mut ps.act, &mut sc);
+            } else {
+                node_feats_into(r.node, lv, lv2, false, None, &mut ps.act, &mut sc);
+            }
+            let kid_start = b.kids_flat.len();
+            if lv {
+                let st = r.node.stage;
+                let ns = NET_SLOTS as i32;
+                b.kids_flat.extend(
+                    r.slots
+                        .iter()
+                        .map(|&(c, s)| c as i32 * ns + i32::from(net_slot(st, s))),
+                );
+            } else {
+                b.kids_flat.extend(
+                    r.slots
+                        .iter()
+                        .map(|&(c, s)| c as i32 * SLOTS as i32 + i32::from(s)),
+                );
+            }
+            // Only requests with a trunk: the others want it back.
+            let key = match (cache, &r.trunk) {
+                (Some(c), Some(_)) => {
+                    let fp = *ps
+                        .root_key
+                        .entry(r.root as *const StepState as usize)
+                        .or_insert_with(|| {
+                            let pre = if use_base_cache {
+                                Some(
+                                    ps.base_cache
+                                        .entry(Arc::as_ptr(&r.root.base) as usize)
+                                        .or_insert_with(|| precompute_base(&r.root.base, lv2))
+                                        as &BasePrecomp,
+                                )
+                            } else {
+                                None
+                            };
+                            root_fp_with(r.root, lv, lv2, pre, &mut ps.root_act)
+                        });
+                    let k = t2_key(fp, &ps.act, &sc, &b.kids_flat[kid_start..]);
+                    if let Some(h) = c.get(k, value_prior_tau) {
+                        b.kids_flat.truncate(kid_start);
+                        hits.push(Some(h));
+                        continue;
+                    }
+                    Some(k)
                 }
-                Some(k)
-            }
-            _ => None,
-        };
-        hits.push(None);
-        keys.push(key);
-        let src = match &r.trunk {
-            Some(t) => {
-                computed.push(None);
-                TrunkSrc::Given(t.clone())
-            }
-            None => {
-                T1_SRC[2].fetch_add(1, Relaxed);
-                let row = *root_row
-                    .entry(r.root as *const StepState)
-                    .or_insert_with(|| {
-                        T1_SRC[1].fetch_add(1, Relaxed);
-                        if lv {
-                            push_lview(r.root, lv2, &mut b.ridx, &mut b.rscal);
-                        } else {
-                            push_view(&r.root.view(), &mut b.ridx, &mut b.rscal);
-                        }
-                        b.n1 += 1;
-                        b.n1 - 1
-                    });
-                computed.push(Some(row));
-                TrunkSrc::Row(row)
-            }
-        };
-        b.trunk.push(src);
-        push_act(&act, &sc, &mut b.nidx, &mut b.nscal);
-        b.kids.push(kids);
-    }
+                _ => None,
+            };
+            hits.push(None);
+            keys.push(key);
+            let src = match &r.trunk {
+                Some(t) => {
+                    computed.push(None);
+                    TrunkSrc::Given(t.clone())
+                }
+                None => {
+                    T1_SRC[2].fetch_add(1, Relaxed);
+                    let row = *ps
+                        .root_row
+                        .entry(r.root as *const StepState as usize)
+                        .or_insert_with(|| {
+                            T1_SRC[1].fetch_add(1, Relaxed);
+                            if lv {
+                                if use_base_cache {
+                                    let pre = ps
+                                        .base_cache
+                                        .entry(Arc::as_ptr(&r.root.base) as usize)
+                                        .or_insert_with(|| precompute_base(&r.root.base, lv2));
+                                    let mut rsc = [0f32; N_SCALARS];
+                                    node_features_with_base(
+                                        r.root,
+                                        pre,
+                                        lv2,
+                                        &mut ps.root_act,
+                                        &mut rsc,
+                                    );
+                                    push_act(&ps.root_act, &rsc, &mut b.ridx, &mut b.rscal);
+                                } else {
+                                    push_lview_with(
+                                        r.root,
+                                        lv2,
+                                        &mut ps.root_act,
+                                        &mut b.ridx,
+                                        &mut b.rscal,
+                                    );
+                                }
+                            } else {
+                                push_view_with(
+                                    &r.root.view(),
+                                    &mut ps.root_act,
+                                    &mut b.ridx,
+                                    &mut b.rscal,
+                                );
+                            }
+                            b.n1 += 1;
+                            b.n1 - 1
+                        });
+                    computed.push(Some(row));
+                    TrunkSrc::Row(row)
+                }
+            };
+            b.trunk.push(src);
+            push_act(&ps.act, &sc, &mut b.nidx, &mut b.nscal);
+            b.kids_len.push((b.kids_flat.len() - kid_start) as u32);
+        }
+        ps.root_row.clear();
+        ps.root_key.clear();
+        ps.base_cache.clear();
+    });
+
     PreparedBatch {
         batch: b,
         live,
@@ -1693,10 +2309,12 @@ impl OrtLatticeEval {
     /// Queue `batch` for a runner; its results arrive on the receiver.
     fn enqueue(&self, batch: Batch) -> Receiver<Result<Outs>> {
         let (tx, rx) = sync_channel(1);
+        let rows = batch.rows();
         {
             let mut g = self.queue.q.lock().unwrap_or_else(|p| p.into_inner());
-            self.queue.enq_rows.fetch_add(batch.rows() as u64, Relaxed);
-            g.push_back(Job { batch, tx });
+            self.queue.enq_rows.fetch_add(rows as u64, Relaxed);
+            g.queued_rows += rows;
+            g.jobs.push_back(Job { batch, tx });
         }
         self.queue.cv.notify_all();
         rx
@@ -1732,15 +2350,20 @@ impl LatticeEval for OrtLatticeEval {
             self.value_prior_tau,
             cache.as_deref(),
         );
-        let rx = (b.rows() > 0).then(|| self.enqueue(b));
+        let rx = if b.rows() > 0 {
+            Some(self.enqueue(b))
+        } else {
+            recycle_batch(b);
+            None
+        };
         let n_reqs = keys.len();
         let tau = self.value_prior_tau;
         let temp = self.prior_temp;
         let terminal: Vec<f32> = states.iter().map(|s| s.terminal_value()).collect();
         // (2026-11-09, continuous batching) The receiver is shared with a readiness probe (try_recv), which keeps
         // what it takes for the wait.
-        type Slot = (Option<std::sync::mpsc::Receiver<Result<Outs>>>, Option<Result<Outs>>);
-        let slot: std::sync::Arc<std::sync::Mutex<Slot>> = std::sync::Arc::new(std::sync::Mutex::new((rx, None)));
+        type Slot = (Option<Receiver<Result<Outs>>>, Option<Result<Outs>>);
+        let slot: Arc<Mutex<Slot>> = Arc::new(Mutex::new((rx, None)));
         let probe_slot = slot.clone();
         let probe = move || {
             let mut g = probe_slot.lock().unwrap_or_else(|p| p.into_inner());
@@ -1756,8 +2379,8 @@ impl LatticeEval for OrtLatticeEval {
                     g.1 = Some(o);
                     true
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => false,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => true,
+                Err(TryRecvError::Empty) => false,
+                Err(TryRecvError::Disconnected) => true,
             }
         };
         Ok(Pending::with_probe(move || {
@@ -1769,7 +2392,7 @@ impl LatticeEval for OrtLatticeEval {
                 (Some(r), _) => r?,
                 (None, Some(rx)) => rx
                     .recv()
-                    .map_err(|_| anyhow::anyhow!("lattice runner gone"))??,
+                    .map_err(|_| anyhow!("lattice runner gone"))??,
                 (None, None) => Outs::default(),
             };
             let (outs, vals) = unpack(o, n_reqs, &computed, &terminal, &live, tau, temp);
@@ -1792,7 +2415,7 @@ impl LatticeEval for OrtLatticeEval {
 
 /// A call's outputs as per-request results.
 fn unpack(
-    o: Outs,
+    mut o: Outs,
     n_reqs: usize,
     computed: &[Option<usize>],
     terminal: &[f32],
@@ -1800,51 +2423,83 @@ fn unpack(
     value_prior_tau: f32,
     prior_temp: f32,
 ) -> (Vec<ExpandOut>, Vec<ValueOut>) {
-    {
-        let reqs_len = n_reqs;
-        let mut lg = o.logit.into_iter();
-        let mut va = o.value.into_iter();
-        let out = (0..reqs_len)
-            .map(|i| {
-                let logits = lg.next().expect("row");
-                let values: Vec<f32> = va.next().expect("row");
-                ExpandOut {
-                    logits: if value_prior_tau > 0.0 {
-                        values.iter().map(|v| v / value_prior_tau).collect()
-                    } else if prior_temp != 1.0 {
-                        logits.iter().map(|l| l / prior_temp).collect()
-                    } else {
-                        logits
-                    },
-                    values,
-                    value: o.v2[i],
-                    energy: o.energy.get(i).copied().unwrap_or(f32::NAN),
-                    trunk: computed[i].map(|r| o.h[r].clone()),
-                }
-            })
-            .collect();
-        let mut vals: Vec<ValueOut> = terminal
-            .iter()
-            .map(|&v| ValueOut { v, trunk: None })
-            .collect();
-        for (j, &i) in live.iter().enumerate() {
-            vals[i] = ValueOut {
-                v: o.v1[j],
-                trunk: Some(o.h[j].clone()),
-            };
-        }
-        (out, vals)
+    if let Some(b) = o.recycle.take() {
+        recycle_batch(b);
     }
+    let mut at = 0usize;
+    let mut out = Vec::with_capacity(n_reqs);
+    for i in 0..n_reqs {
+        let k = o.kids_len[i] as usize;
+        let val_slice = &o.value[at..at + k];
+        let values = val_slice.to_vec();
+        let logits = if value_prior_tau > 0.0 {
+            val_slice.iter().map(|v| v / value_prior_tau).collect()
+        } else if prior_temp != 1.0 {
+            o.logit[at..at + k].iter().map(|l| l / prior_temp).collect()
+        } else {
+            o.logit[at..at + k].to_vec()
+        };
+        at += k;
+        out.push(ExpandOut {
+            logits,
+            values,
+            value: o.v2[i],
+            energy: o.energy.get(i).copied().unwrap_or(f32::NAN),
+            trunk: computed[i].map(|r| o.h[r].clone()),
+        });
+    }
+    let mut vals: Vec<ValueOut> = terminal
+        .iter()
+        .map(|&v| ValueOut { v, trunk: None })
+        .collect();
+    for (j, &i) in live.iter().enumerate() {
+        vals[i] = ValueOut {
+            v: o.v1[j],
+            trunk: Some(o.h[j].clone()),
+        };
+    }
+    (out, vals)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::hint::black_box;
+    use std::iter::repeat_n;
+    use std::mem::take;
+    use std::process;
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::sync::Barrier;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     use crate::game::MinionsState;
     use crate::lview::LV_SPAWN_SKIP;
     use crate::steps::Stage;
-    use std::process;
-    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn run_batch_owned(
+        s1: &mut Session,
+        s2: &mut Session,
+        g: Option<&mut Graphs>,
+        c: usize,
+        gather: bool,
+        b: &Batch,
+        scratch: &mut RunScratch,
+    ) -> Result<Outs> {
+        run_batch(s1, s2, g, c, gather, b, scratch)?;
+        let n1 = b.n1;
+        let n2 = b.n2();
+        let nk = b.kids_flat.len();
+        Ok(Outs {
+            v1: scratch.out_v1[..n1].to_vec(),
+            h: scratch.out_h.drain(..).collect(),
+            logit: scratch.out_logit[..nk].to_vec(),
+            value: scratch.out_value[..nk].to_vec(),
+            kids_len: b.kids_len.clone(),
+            v2: scratch.out_v2[..n2].to_vec(),
+            energy: scratch.out_energy[..n2].to_vec(),
+            recycle: None,
+        })
+    }
 
     /// Tier-2 net cost by rows and by kids per row (plain TRT sessions, median of 30): where the tier-2 GPU time goes
     /// (2026-11-04). `LATTICE_DIR` names the nets.
@@ -1898,9 +2553,11 @@ mod tests {
                 .collect(),
             nidx: vec![SPARSE_DIM as i32; n2 * MAX_ACTIVE],
             nscal: vec![0.0; n2 * N_SCALARS],
-            kids: (0..n2).map(|_| (0..k as i32).collect()).collect(),
+            kids_flat: (0..n2).flat_map(|_| 0..k as i32).collect(),
+            kids_len: vec![k as u32; n2],
             slots: SLOTS,
         };
+        let mut scratch = RunScratch::default();
         // tier 1 alone (turn starts: trunk + value), by rows
         for n1 in [8, 16, 32, 64, 128, 256, 512, 1024, 2048] {
             let mut t = Vec::new();
@@ -1912,11 +2569,12 @@ mod tests {
                     trunk: Vec::new(),
                     nidx: Vec::new(),
                     nscal: Vec::new(),
-                    kids: Vec::new(),
+                    kids_flat: Vec::new(),
+                    kids_len: Vec::new(),
                     slots: SLOTS,
                 };
-                let t0 = std::time::Instant::now();
-                run_batch(&mut s1, &mut s2, None, c, gather, b).unwrap();
+                let t0 = Instant::now();
+                run_batch(&mut s1, &mut s2, None, c, gather, &b, &mut scratch).unwrap();
                 if round >= 2 {
                     t.push(t0.elapsed().as_secs_f64() * 1e3);
                 }
@@ -1938,8 +2596,9 @@ mod tests {
         for &(n2, k) in &shapes {
             let mut t = Vec::new();
             for round in 0..32 {
-                let t0 = std::time::Instant::now();
-                run_batch(&mut s1, &mut s2, None, c, gather, batch(n2, k)).unwrap();
+                let b = batch(n2, k);
+                let t0 = Instant::now();
+                run_batch(&mut s1, &mut s2, None, c, gather, &b, &mut scratch).unwrap();
                 if round >= 2 {
                     t.push(t0.elapsed().as_secs_f64() * 1e3);
                 }
@@ -2016,7 +2675,8 @@ mod tests {
             trunk: (0..n2).map(|_| TrunkSrc::Given(trunk.clone())).collect(),
             nidx: vec![SPARSE_DIM as i32; n2 * MAX_ACTIVE],
             nscal: vec![0.0; n2 * N_SCALARS],
-            kids: (0..n2).map(|_| (0..k as i32).collect()).collect(),
+            kids_flat: (0..n2).flat_map(|_| 0..k as i32).collect(),
+            kids_len: vec![k as u32; n2],
             slots: SLOTS,
         };
         let shapes: Vec<(usize, usize, usize)> = vec![
@@ -2028,11 +2688,13 @@ mod tests {
             (250, 0, 0),
             (40, 300, 27),
         ];
+        let mut scratch = RunScratch::default();
         let mut times: Vec<Vec<f64>> = vec![Vec::new(); shapes.len()];
         for round in 0..32 {
             for (i, &(n1, n2, k)) in shapes.iter().enumerate() {
-                let t0 = std::time::Instant::now();
-                run_batch(&mut s1, &mut s2, None, c, gather, batch(n1, n2, k)).unwrap();
+                let b = batch(n1, n2, k);
+                let t0 = Instant::now();
+                run_batch(&mut s1, &mut s2, None, c, gather, &b, &mut scratch).unwrap();
                 if round >= 2 {
                     times[i].push(t0.elapsed().as_secs_f64() * 1e3);
                 }
@@ -2180,20 +2842,32 @@ mod tests {
                             b.nscal.push((nx() % 1000) as f32 / 1000.0);
                         }
                         let k = 1 + (nx() % 64) as usize;
-                        b.kids.push(
-                            (0..k)
-                                .map(|_| (nx() % (CELLS * slots) as u64) as i32)
-                                .collect(),
-                        );
+                        b.kids_flat
+                            .extend((0..k).map(|_| (nx() % (CELLS * slots) as u64) as i32));
+                        b.kids_len.push(k as u32);
                     }
                     b
                 };
-                let t0 = std::time::Instant::now();
-                let want = run_batch(&mut s1, &mut s2, None, c, true, mk(seed)).unwrap();
-                let t1 = std::time::Instant::now();
-                let got =
-                    run_batch(&mut s1, &mut s2, Some(&mut graphs), c, true, mk(seed)).unwrap();
-                let t2 = std::time::Instant::now();
+                let b_plain = mk(seed);
+                let b_graph = mk(seed);
+                let mut sc_plain = RunScratch::default();
+                let mut sc_graph = RunScratch::default();
+                let t0 = Instant::now();
+                let want =
+                    run_batch_owned(&mut s1, &mut s2, None, c, true, &b_plain, &mut sc_plain)
+                        .unwrap();
+                let t1 = Instant::now();
+                let got = run_batch_owned(
+                    &mut s1,
+                    &mut s2,
+                    Some(&mut graphs),
+                    c,
+                    true,
+                    &b_graph,
+                    &mut sc_graph,
+                )
+                .unwrap();
+                let t2 = Instant::now();
                 if round >= 2 {
                     tp[si].push((t1 - t0).as_secs_f64() * 1e3);
                     tg[si].push((t2 - t1).as_secs_f64() * 1e3);
@@ -2211,7 +2885,6 @@ mod tests {
                         })
                         .fold(0f32, f32::max)
                 };
-                let flat = |v: &[Vec<f32>]| v.concat();
                 let hflat = |v: &[Trunk]| -> Vec<f32> {
                     v.iter()
                         .flat_map(|t| t.iter().map(|x| x.to_f32()))
@@ -2220,8 +2893,8 @@ mod tests {
                 let d = [
                     diff(&got.v1, &want.v1),
                     diff(&hflat(&got.h), &hflat(&want.h)),
-                    diff(&flat(&got.logit), &flat(&want.logit)),
-                    diff(&flat(&got.value), &flat(&want.value)),
+                    diff(&got.logit, &want.logit),
+                    diff(&got.value, &want.value),
                     diff(&got.v2, &want.v2),
                     diff(&got.energy, &want.energy),
                 ];
@@ -3454,5 +4127,748 @@ mod tests {
         assert!(pb2.batch.nscal[15] > 0.0);
         assert_ne!(pb2.batch.rscal[3], 0.0);
         assert_ne!(pb1.keys[0], pb2.keys[0]);
+    }
+
+    /// Verbatim `7518e7e` `Batch` + `prepare_batch` + `merge` + `tier-2 inputs`
+    /// reference for bit-exact parity verification and CPU microbenchmarks.
+    #[derive(Default)]
+    struct RefBatch {
+        ridx: Vec<i32>,
+        rscal: Vec<f32>,
+        n1: usize,
+        trunk: Vec<TrunkSrc>,
+        nidx: Vec<i32>,
+        nscal: Vec<f32>,
+        kids: Vec<Vec<i32>>,
+        slots: usize,
+    }
+
+    impl RefBatch {
+        fn append(&mut self, o: RefBatch) {
+            let off = self.n1;
+            self.ridx.extend(o.ridx);
+            self.rscal.extend(o.rscal);
+            self.n1 += o.n1;
+            self.trunk.extend(o.trunk.into_iter().map(|t| match t {
+                TrunkSrc::Row(i) => TrunkSrc::Row(i + off),
+                g => g,
+            }));
+            self.nidx.extend(o.nidx);
+            self.nscal.extend(o.nscal);
+            self.kids.extend(o.kids);
+            if self.slots == 0 {
+                self.slots = o.slots;
+            }
+        }
+    }
+
+    fn ref_push_act(act: &[u16], sc: &[f32; N_SCALARS], idx: &mut Vec<i32>, scal: &mut Vec<f32>) {
+        for i in 0..MAX_ACTIVE {
+            idx.push(act.get(i).map_or(SPARSE_DIM as i32, |&x| i32::from(x)));
+        }
+        scal.extend_from_slice(sc);
+    }
+
+    fn ref_node_feats(
+        s: &StepState,
+        lv: bool,
+        lv2: bool,
+        root: bool,
+    ) -> (Vec<u16>, [f32; N_SCALARS]) {
+        let mut act = Vec::with_capacity(MAX_ACTIVE);
+        let mut sc = [0f32; N_SCALARS];
+        if lv {
+            node_features_ver(s, lv2, &mut act, &mut sc);
+        } else if root {
+            s.view().features(&mut act, &mut sc);
+        } else {
+            t2_view(s).features(&mut act, &mut sc);
+        }
+        (act, sc)
+    }
+
+    fn ref_prepare_batch(
+        reqs: &[ExpandReq],
+        states: &[&StepState],
+        lv: bool,
+        lv2: bool,
+        value_prior_tau: f32,
+        cache: Option<&T2Cache>,
+    ) -> (RefBatch, Vec<usize>, Vec<Option<ExpandOut>>, Vec<Option<u128>>, Vec<Option<usize>>) {
+        let mut b = RefBatch {
+            slots: if lv { NET_SLOTS } else { SLOTS },
+            ..Default::default()
+        };
+        let live: Vec<usize> = (0..states.len())
+            .filter(|&i| !states[i].is_terminal())
+            .collect();
+        for &i in &live {
+            let (act, sc) = ref_node_feats(states[i], lv, lv2, true);
+            ref_push_act(&act, &sc, &mut b.ridx, &mut b.rscal);
+            b.n1 += 1;
+        }
+        let mut root_row: HashMap<*const StepState, usize> = HashMap::new();
+        let mut root_key: HashMap<*const StepState, u128> = HashMap::new();
+        let mut hits: Vec<Option<ExpandOut>> = Vec::with_capacity(reqs.len());
+        let mut keys: Vec<Option<u128>> = Vec::new();
+        let mut computed = Vec::with_capacity(reqs.len());
+        for r in reqs {
+            let (act, sc) = ref_node_feats(r.node, lv, lv2, false);
+            let kids: Vec<i32> = if lv {
+                let st = r.node.stage;
+                let ns = NET_SLOTS as i32;
+                r.slots
+                    .iter()
+                    .map(|&(c, s)| c as i32 * ns + i32::from(net_slot(st, s)))
+                    .collect()
+            } else {
+                r.slots
+                    .iter()
+                    .map(|&(c, s)| c as i32 * SLOTS as i32 + i32::from(s))
+                    .collect()
+            };
+            let key = match (cache, &r.trunk) {
+                (Some(c), Some(_)) => {
+                    let fp = *root_key
+                        .entry(r.root as *const StepState)
+                        .or_insert_with(|| {
+                            let (ra, rs) = ref_node_feats(r.root, lv, lv2, true);
+                            t2_key(0, &ra, &rs, &[])
+                        });
+                    let k = t2_key(fp, &act, &sc, &kids);
+                    if let Some(h) = c.get(k, value_prior_tau) {
+                        hits.push(Some(h));
+                        continue;
+                    }
+                    Some(k)
+                }
+                _ => None,
+            };
+            hits.push(None);
+            keys.push(key);
+            let src = match &r.trunk {
+                Some(t) => {
+                    computed.push(None);
+                    TrunkSrc::Given(t.clone())
+                }
+                None => {
+                    let row = *root_row
+                        .entry(r.root as *const StepState)
+                        .or_insert_with(|| {
+                            let (ra, rs) = ref_node_feats(r.root, lv, lv2, true);
+                            ref_push_act(&ra, &rs, &mut b.ridx, &mut b.rscal);
+                            b.n1 += 1;
+                            b.n1 - 1
+                        });
+                    computed.push(Some(row));
+                    TrunkSrc::Row(row)
+                }
+            };
+            b.trunk.push(src);
+            ref_push_act(&act, &sc, &mut b.nidx, &mut b.nscal);
+            b.kids.push(kids);
+        }
+        (b, live, hits, keys, computed)
+    }
+
+    fn ref_t2_inputs(
+        b: &RefBatch,
+        t1_h: &[Trunk],
+        c: usize,
+        gather: bool,
+    ) -> (Vec<i32>, Vec<f16>, Vec<i32>) {
+        let hw = c * CELLS;
+        let n2 = b.kids.len();
+        let per_row = (CELLS * if b.slots > 0 { b.slots } else { SLOTS }) as i32;
+        let kid: Vec<i32> = b
+            .kids
+            .iter()
+            .enumerate()
+            .flat_map(|(i, ks)| ks.iter().map(move |&x| i as i32 * per_row + x))
+            .collect();
+        let kid = if kid.is_empty() { vec![0] } else { kid };
+        let mut h = Vec::with_capacity(if gather { 64 * hw } else { n2 * hw });
+        let mut hidx: Vec<i32> = Vec::with_capacity(n2);
+        if gather {
+            let mut seen: HashMap<(bool, usize), i32> = HashMap::new();
+            for tr in &b.trunk {
+                let (key, img): ((bool, usize), &[f16]) = match tr {
+                    TrunkSrc::Given(x) => ((false, x.as_ptr() as usize), x),
+                    TrunkSrc::Row(i) => ((true, *i), &t1_h[*i]),
+                };
+                let u = *seen.entry(key).or_insert_with(|| {
+                    h.extend_from_slice(img);
+                    (h.len() / hw - 1) as i32
+                });
+                hidx.push(u);
+            }
+        } else {
+            for tr in &b.trunk {
+                match tr {
+                    TrunkSrc::Given(x) => h.extend_from_slice(x),
+                    TrunkSrc::Row(i) => h.extend_from_slice(&t1_h[*i]),
+                }
+            }
+        }
+        (kid, h, hidx)
+    }
+
+    fn build_realistic_workload(
+        n_roots: usize,
+        nodes_per_root: usize,
+        c: usize,
+    ) -> (Vec<StepState>, Vec<Vec<(StepState, Vec<(u8, u8)>)>>, Vec<Trunk>) {
+        let mut roots = Vec::with_capacity(n_roots);
+        let mut groups = Vec::with_capacity(n_roots);
+        let mut trunks = Vec::with_capacity(n_roots);
+        let hw = c * CELLS;
+        for ri in 0..n_roots {
+            let mut real = MinionsState::with_bid((ri % 7) as i16 - 2);
+            real.turn = 1 + (ri % 5) as u16;
+            real.money = [5 + (ri % 6) as u16, 4 + (ri % 5) as u16];
+            let root = StepState::begin(&real, 100 + ri as u64);
+            let mut cur = root.clone();
+            let mut rng = (ri as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut nodes = Vec::with_capacity(nodes_per_root);
+            for ni in 0..nodes_per_root {
+                let opts = cur.options();
+                if cur.is_terminal() || opts.is_empty() {
+                    cur = root.clone();
+                }
+                let opts = cur.options();
+                let cell = match cur.stage {
+                    Stage::Fates => cur.enemies[cur.idx],
+                    Stage::Moves => cur.friends[cur.idx],
+                    Stage::Spawns => cur.spawn_cells[cur.idx],
+                    Stage::Terminal => 0,
+                };
+                // Mix normal multi-kid rows and 0-kid decl rows (fv=2).
+                let slots: Vec<(u8, u8)> = if ni % 7 == 6 {
+                    Vec::new()
+                } else {
+                    opts.iter().map(|&o| (cell, o)).collect()
+                };
+                nodes.push((cur.clone(), slots));
+                if !opts.is_empty() {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    let pick = opts[(rng as usize) % opts.len()];
+                    let nxt = cur.child(pick);
+                    if nxt.flipped == cur.flipped && nxt.base.turn == cur.base.turn && !nxt.is_terminal() {
+                        cur = nxt;
+                    } else {
+                        cur = root.clone();
+                    }
+                }
+            }
+            let trunk: Trunk = (0..hw)
+                .map(|k| f16::from_f32(((ri * 31 + k) % 251) as f32 * 0.01 - 1.0))
+                .collect::<Vec<_>>()
+                .into();
+            roots.push(root);
+            groups.push(nodes);
+            trunks.push(trunk);
+        }
+        (roots, groups, trunks)
+    }
+
+    #[test]
+    fn batch_merge_t2_inputs_and_cache_bit_exact_parity() {
+        let c = 96usize;
+        let hw = c * CELLS;
+        let (roots, groups, trunks) = build_realistic_workload(8, 10, c);
+        let state_refs: Vec<&StepState> = roots.iter().collect();
+
+        for (lv, lv2) in [(false, false), (true, false), (true, true)] {
+            for gather in [true, false] {
+                let cache_ref = T2Cache {
+                    shards: (0..CACHE_SHARDS).map(|_| Mutex::default()).collect(),
+                    cap: 4096,
+                };
+                let cache_opt = T2Cache {
+                    shards: (0..CACHE_SHARDS).map(|_| Mutex::default()).collect(),
+                    cap: 4096,
+                };
+
+                // Build 4 sub-batches (simulating 4 workers) and merge them.
+                let mut ref_all = RefBatch::default();
+                let mut opt_jobs: Vec<Job> = Vec::new();
+                let mut all_opt_keys = Vec::new();
+
+                for pass in 0..2 {
+                    for chunk in 0..4 {
+                        let mut reqs = Vec::new();
+                        for ri in (chunk * 2)..(chunk * 2 + 2) {
+                            for (ni, (node, slots)) in groups[ri].iter().enumerate() {
+                                reqs.push(ExpandReq {
+                                    root: &roots[ri],
+                                    node,
+                                    slots,
+                                    trunk: if ni % 3 == 0 {
+                                        None
+                                    } else {
+                                        Some(trunks[ri].clone())
+                                    },
+                                });
+                            }
+                        }
+                        let st_slice = &state_refs[chunk * 2..chunk * 2 + 2];
+                        let (rb, rlive, rhits, rkeys, rcomp) =
+                            ref_prepare_batch(&reqs, st_slice, lv, lv2, 0.25, Some(&cache_ref));
+                        let pb = prepare_batch(&reqs, st_slice, lv, lv2, 0.25, Some(&cache_opt));
+
+                        assert_eq!(pb.live, rlive);
+                        assert_eq!(pb.keys, rkeys, "t2_key mismatch lv={lv} lv2={lv2}");
+                        assert_eq!(pb.computed, rcomp);
+                        assert_eq!(pb.hits.len(), rhits.len());
+                        for (gh, wh) in pb.hits.iter().zip(&rhits) {
+                            match (gh, wh) {
+                                (None, None) => {}
+                                (Some(a), Some(b)) => {
+                                    assert_eq!(a.value.to_bits(), b.value.to_bits());
+                                    assert_eq!(a.energy.to_bits(), b.energy.to_bits());
+                                    assert_eq!(
+                                        a.values.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                                        b.values.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                                    );
+                                    assert_eq!(
+                                        a.logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                                        b.logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                                    );
+                                }
+                                _ => panic!("cache hit/miss mismatch"),
+                            }
+                        }
+
+                        assert_eq!(pb.batch.n1, rb.n1);
+                        assert_eq!(pb.batch.n2(), rb.kids.len());
+                        assert_eq!(pb.batch.ridx, rb.ridx);
+                        assert_eq!(
+                            pb.batch.rscal.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                            rb.rscal.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                        );
+                        assert_eq!(pb.batch.nidx, rb.nidx);
+                        assert_eq!(
+                            pb.batch.nscal.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                            rb.nscal.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                        );
+                        let rb_flat: Vec<i32> = rb.kids.iter().flatten().copied().collect();
+                        let rb_lens: Vec<u32> = rb.kids.iter().map(|v| v.len() as u32).collect();
+                        assert_eq!(pb.batch.kids_flat, rb_flat);
+                        assert_eq!(pb.batch.kids_len, rb_lens);
+
+                        // Populate caches on pass 0 so pass 1 exercises cache hits & truncates.
+                        if pass == 0 {
+                            for (idx, k) in rkeys.iter().enumerate() {
+                                if let Some(k) = k {
+                                    let nk = rb_lens[idx] as usize;
+                                    let eo = ExpandOut {
+                                        logits: (0..nk).map(|j| (j as f32 + 0.5) * 4.0).collect(),
+                                        values: (0..nk).map(|j| j as f32 + 0.5).collect(),
+                                        value: 0.42 + idx as f32 * 0.001,
+                                        energy: -0.17 + idx as f32 * 0.002,
+                                        trunk: None,
+                                    };
+                                    cache_ref.put(*k, &eo, 0.25);
+                                    cache_opt.put(*k, &eo, 0.25);
+                                }
+                            }
+                            all_opt_keys.push((pb.batch.n1, pb.batch.n2(), pb.batch.kids_flat.len()));
+                            ref_all.append(rb);
+                            let (tx, _rx) = sync_channel(1);
+                            opt_jobs.push(Job { batch: pb.batch, tx });
+                        } else {
+                            // On pass 1 every trunk-bearing req must hit cache!
+                            assert!(pb.hits.iter().any(Option::is_some));
+                            recycle_batch(pb.batch);
+                        }
+                    }
+                }
+
+                // Merge jobs and compare merged Batch + prepare_t2_indices + materialize_t2_h + direct gather order!
+                let mut sizes = Vec::new();
+                let mut txs = Vec::new();
+                let mut recycled = Vec::new();
+                let mut opt_all = Batch::default();
+                merge_jobs(&mut opt_jobs, &mut sizes, &mut txs, &mut recycled, &mut opt_all);
+                assert_eq!(sizes, all_opt_keys);
+                assert_eq!(opt_all.n1, ref_all.n1);
+                assert_eq!(opt_all.n2(), ref_all.kids.len());
+                assert_eq!(opt_all.ridx, ref_all.ridx);
+                assert_eq!(opt_all.nidx, ref_all.nidx);
+                assert_eq!(
+                    opt_all.nscal.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    ref_all.nscal.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                );
+
+                // Synthesize tier-1 output trunks for TrunkSrc::Row entries.
+                let t1_h: Vec<Trunk> = (0..opt_all.n1)
+                    .map(|i| {
+                        (0..hw)
+                            .map(|k| f16::from_f32(((i * 19 + k) % 197) as f32 * 0.01))
+                            .collect::<Vec<_>>()
+                            .into()
+                    })
+                    .collect();
+
+                let (ref_kid, ref_h, ref_hidx) = ref_t2_inputs(&ref_all, &t1_h, c, gather);
+                let mut scratch = RunScratch::default();
+                scratch.out_h = t1_h.clone();
+                let (nh, t) = prepare_t2_indices(&opt_all, gather, &mut scratch).unwrap();
+                materialize_t2_h(&opt_all, c, gather, &mut scratch);
+
+                assert_eq!(t, ref_kid.len());
+                assert_eq!(scratch.kid, ref_kid);
+                assert_eq!(scratch.hidx, ref_hidx);
+                assert_eq!(nh * hw, ref_h.len());
+                assert_eq!(
+                    scratch.h.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    ref_h.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                );
+
+                // Also verify direct-to-pinned gather iterator yields exact same f16 bits.
+                if gather {
+                    let mut direct_h = Vec::with_capacity(nh * hw);
+                    for &pos in &scratch.uniq_pos {
+                        let img: &[f16] = match &opt_all.trunk[pos as usize] {
+                            TrunkSrc::Given(x) => x,
+                            TrunkSrc::Row(i) => &scratch.out_h[*i],
+                        };
+                        direct_h.extend_from_slice(img);
+                    }
+                    assert_eq!(
+                        direct_h.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        ref_h.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                    );
+                }
+
+                // Verify unpack with tau=0 (prior_temp=1.0 and 1.5) and tau=0.25, plus Batch recycling.
+                let n2 = opt_all.n2();
+                let nk = opt_all.kids_flat.len();
+                let raw_logit: Vec<f32> = (0..nk).map(|i| (i as f32) * 0.1 - 1.0).collect();
+                let raw_value: Vec<f32> = (0..nk).map(|i| (i as f32) * 0.01 + 0.1).collect();
+                let raw_v2: Vec<f32> = (0..n2).map(|i| 0.5 + i as f32 * 0.001).collect();
+                let raw_en: Vec<f32> = (0..n2).map(|i| -0.2 + i as f32 * 0.003).collect();
+                let raw_v1: Vec<f32> = (0..opt_all.n1).map(|i| 0.3 + i as f32 * 0.01).collect();
+                let comp: Vec<Option<usize>> = (0..n2)
+                    .map(|i| if i % 4 == 0 && opt_all.n1 > 0 { Some(i % opt_all.n1) } else { None })
+                    .collect();
+                let live_idx: Vec<usize> = (0..opt_all.n1.min(4)).collect();
+                let term = vec![0.0f32; live_idx.len()];
+                for (tau, temp) in [(0.0f32, 1.0f32), (0.0, 1.5), (0.25, 1.0)] {
+                    let o = Outs {
+                        v1: raw_v1.clone(),
+                        h: t1_h.clone(),
+                        logit: raw_logit.clone(),
+                        value: raw_value.clone(),
+                        kids_len: opt_all.kids_len.clone(),
+                        v2: raw_v2.clone(),
+                        energy: raw_en.clone(),
+                        recycle: recycled.pop(),
+                    };
+                    let (outs, vals) = unpack(o, n2, &comp, &term, &live_idx, tau, temp);
+                    assert_eq!(outs.len(), n2);
+                    assert_eq!(vals.len(), live_idx.len());
+                    let mut at = 0usize;
+                    for i in 0..n2 {
+                        let k = opt_all.kids_len[i] as usize;
+                        assert_eq!(outs[i].values, raw_value[at..at + k]);
+                        let want_lg: Vec<f32> = if tau > 0.0 {
+                            raw_value[at..at + k].iter().map(|v| v / tau).collect()
+                        } else if temp != 1.0 {
+                            raw_logit[at..at + k].iter().map(|l| l / temp).collect()
+                        } else {
+                            raw_logit[at..at + k].to_vec()
+                        };
+                        assert_eq!(
+                            outs[i].logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                            want_lg.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                        );
+                        assert_eq!(outs[i].value.to_bits(), raw_v2[i].to_bits());
+                        assert_eq!(outs[i].energy.to_bits(), raw_en[i].to_bits());
+                        at += k;
+                    }
+                }
+                for b in recycled {
+                    recycle_batch(b);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn runner_pipeline_cpu_microbench() {
+        let c = 96usize;
+        let hw = c * CELLS;
+        // Simulate live gen 1368: 140 tier-2 rows/call across ~100 distinct trunks (16 worker batches merged).
+        let n_workers = 16usize;
+        let rows_per_worker = 9usize; // 16 * 9 = 144 rows/call
+        let n_roots = 128usize;
+        let (roots, groups, trunks) = build_realistic_workload(n_roots, 4, c);
+
+        // 1) prepare_batch microbench (V1 & V2, 16-req submit sharing 4 roots, matching --inflight 16).
+        for (label, lv2) in [("V1", false), ("V2", true)] {
+            let mut reqs = Vec::with_capacity(16);
+            for ri in 0..4 {
+                for (node, slots) in &groups[ri] {
+                    reqs.push(ExpandReq {
+                        root: &roots[ri],
+                        node,
+                        slots,
+                        trunk: Some(trunks[ri].clone()),
+                    });
+                }
+            }
+            let states: Vec<&StepState> = roots[..4].iter().collect();
+            let iters = 1500usize;
+            let mut sink = 0u64;
+
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let (rb, _, _, _, _) = ref_prepare_batch(&reqs, &states, true, lv2, 0.0, None);
+                sink = sink.wrapping_add(rb.nidx.len() as u64 + rb.kids.len() as u64);
+            }
+            let d_ref = t0.elapsed();
+
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                let pb = prepare_batch(&reqs, &states, true, lv2, 0.0, None);
+                sink = sink.wrapping_add(pb.batch.nidx.len() as u64 + pb.batch.kids_flat.len() as u64);
+                recycle_batch(pb.batch);
+            }
+            let d_opt = t1.elapsed();
+            eprintln!(
+                "prepare_batch {label} (16 reqs / 4 roots): ref {:.2} us -> opt {:.2} us ({:.2}x)",
+                d_ref.as_secs_f64() * 1e6 / iters as f64,
+                d_opt.as_secs_f64() * 1e6 / iters as f64,
+                d_ref.as_secs_f64() / d_opt.as_secs_f64(),
+            );
+            black_box(sink);
+        }
+
+        // Helper to build a single worker's RefBatch / Batch (~9 rows, distinct trunks, ~25 kids/row).
+        let mk_ref_job = |w: usize, round: usize| -> RefBatch {
+            let mut b = RefBatch {
+                slots: NET_SLOTS,
+                ..Default::default()
+            };
+            for r in 0..rows_per_worker {
+                let tr_i = (w * rows_per_worker + r + round * 3) % n_roots;
+                b.trunk.push(TrunkSrc::Given(trunks[tr_i].clone()));
+                b.nidx.extend(0..MAX_ACTIVE as i32);
+                b.nscal.extend(repeat_n(0.5f32, N_SCALARS));
+                b.kids.push((0..24i32).collect());
+            }
+            b
+        };
+        let fill_opt_job = |b: &mut Batch, w: usize, round: usize| {
+            b.clear();
+            b.slots = NET_SLOTS;
+            b.reserve_totals(0, rows_per_worker, rows_per_worker * 24);
+            for r in 0..rows_per_worker {
+                let tr_i = (w * rows_per_worker + r + round * 3) % n_roots;
+                b.trunk.push(TrunkSrc::Given(trunks[tr_i].clone()));
+                b.nidx.extend(0..MAX_ACTIVE as i32);
+                b.nscal.extend(repeat_n(0.5f32, N_SCALARS));
+                b.kids_flat.extend(0..24i32);
+                b.kids_len.push(24);
+            }
+        };
+
+        // 2) Single-threaded ABBA merge + tier-2 inputs (144 rows, 128 distinct trunks = 1.2 MB).
+        let rounds = 400usize;
+        let mut sink = 0u64;
+        let mut ref_merge_ns = 0u128;
+        let mut ref_t2in_ns = 0u128;
+        let mut opt_merge_ns = 0u128;
+        let mut opt_t2in_ns = 0u128;
+        let mut opt_direct_ns = 0u128;
+        let mut all = Batch::default();
+        let mut scratch = RunScratch::default();
+        let mut jobs: Vec<Job> = Vec::with_capacity(n_workers);
+        let mut sizes = Vec::with_capacity(n_workers);
+        let mut txs = Vec::with_capacity(n_workers);
+        let mut recycled = Vec::with_capacity(n_workers);
+        let mut pool: Vec<Batch> = (0..n_workers).map(|_| Batch::default()).collect();
+        let mut fake_pin = vec![f16::ZERO; n_roots * hw];
+
+        // Warmup once so persistent buffers reach steady-state capacity.
+        for w in 0..n_workers {
+            fill_opt_job(&mut pool[w], w, 0);
+            let (tx, _rx) = sync_channel(1);
+            jobs.push(Job {
+                batch: take(&mut pool[w]),
+                tx,
+            });
+        }
+        merge_jobs(&mut jobs, &mut sizes, &mut txs, &mut recycled, &mut all);
+        let _ = prepare_t2_indices(&all, true, &mut scratch).unwrap();
+        materialize_t2_h(&all, c, true, &mut scratch);
+        all.trunk.clear();
+        pool = recycled.drain(..).collect();
+
+        for round in 0..rounds {
+            let ref_first = (round & 1) == 0;
+            for step in 0..2 {
+                if (step == 0) == ref_first {
+                    let rjobs: Vec<RefBatch> =
+                        (0..n_workers).map(|w| mk_ref_job(w, round)).collect();
+                    let tm = Instant::now();
+                    let mut all_r = RefBatch::default();
+                    for j in rjobs {
+                        all_r.append(j);
+                    }
+                    ref_merge_ns += tm.elapsed().as_nanos();
+                    let tp = Instant::now();
+                    let (kid, h, hidx) = ref_t2_inputs(&all_r, &[], c, true);
+                    ref_t2in_ns += tp.elapsed().as_nanos();
+                    sink = sink.wrapping_add(
+                        kid.len() as u64 + h.len() as u64 + hidx.len() as u64,
+                    );
+                } else {
+                    jobs.clear();
+                    for (w, mut b) in pool.drain(..).enumerate() {
+                        fill_opt_job(&mut b, w, round);
+                        let (tx, _rx) = sync_channel(1);
+                        jobs.push(Job { batch: b, tx });
+                    }
+                    let tm = Instant::now();
+                    merge_jobs(&mut jobs, &mut sizes, &mut txs, &mut recycled, &mut all);
+                    opt_merge_ns += tm.elapsed().as_nanos();
+
+                    let tp = Instant::now();
+                    let (nh, t) = prepare_t2_indices(&all, true, &mut scratch).unwrap();
+                    materialize_t2_h(&all, c, true, &mut scratch);
+                    opt_t2in_ns += tp.elapsed().as_nanos();
+                    sink = sink.wrapping_add(t as u64 + scratch.h.len() as u64 + nh as u64);
+
+                    // Direct-to-pinned gather: index prep + single gather straight into pinned staging.
+                    let td = Instant::now();
+                    let (nh2, t2) = prepare_t2_indices(&all, true, &mut scratch).unwrap();
+                    let mut off = 0usize;
+                    for &pos in &scratch.uniq_pos {
+                        let img: &[f16] = match &all.trunk[pos as usize] {
+                            TrunkSrc::Given(x) => x,
+                            TrunkSrc::Row(i) => &scratch.out_h[*i],
+                        };
+                        fake_pin[off..off + hw].copy_from_slice(img);
+                        off += hw;
+                    }
+                    opt_direct_ns += td.elapsed().as_nanos();
+                    sink =
+                        sink.wrapping_add(t2 as u64 + nh2 as u64 + fake_pin[0].to_bits() as u64);
+
+                    all.trunk.clear();
+                    pool.append(&mut recycled);
+                }
+            }
+        }
+        eprintln!(
+            "1-thread ABBA merge (144 rows): ref {:.1} us -> opt {:.1} us ({:.2}x)",
+            ref_merge_ns as f64 / 1e3 / rounds as f64,
+            opt_merge_ns as f64 / 1e3 / rounds as f64,
+            ref_merge_ns as f64 / opt_merge_ns.max(1) as f64,
+        );
+        eprintln!(
+            "1-thread ABBA tier-2 inputs (144 rows, 128 trunks = 1.2 MB): ref {:.1} us -> opt {:.1} us ({:.2}x) | direct-pin {:.1} us ({:.2}x)",
+            ref_t2in_ns as f64 / 1e3 / rounds as f64,
+            opt_t2in_ns as f64 / 1e3 / rounds as f64,
+            ref_t2in_ns as f64 / opt_t2in_ns.max(1) as f64,
+            opt_direct_ns as f64 / 1e3 / rounds as f64,
+            ref_t2in_ns as f64 / opt_direct_ns.max(1) as f64,
+        );
+
+        // 3) Contended 16-worker heap-churn ABBA bench (reproduces gen 1368 mimalloc storm!).
+        let stop = Arc::new(AtomicBool::new(false));
+        let bar = Arc::new(Barrier::new(17));
+        let mut churners = Vec::new();
+        for tid in 0..16usize {
+            let stop_c = stop.clone();
+            let bar_c = bar.clone();
+            churners.push(spawn(move || {
+                bar_c.wait();
+                let mut ring: Vec<Vec<u8>> = Vec::with_capacity(64);
+                let mut i = tid;
+                while !stop_c.load(SeqCst) {
+                    // Mix 64 KiB - 512 KiB allocations matching live lattice growth/eviction.
+                    let sz = (64 + (i % 7) * 64) << 10;
+                    let mut v = vec![(i & 0xff) as u8; sz];
+                    black_box(v.as_mut_ptr());
+                    if ring.len() == 64 {
+                        ring[i & 63] = v;
+                    } else {
+                        ring.push(v);
+                    }
+                    i = i.wrapping_add(1);
+                }
+                black_box(ring.len());
+            }));
+        }
+        bar.wait();
+
+        let cr = 200usize;
+        let mut c_ref_merge = 0u128;
+        let mut c_ref_t2in = 0u128;
+        let mut c_opt_merge = 0u128;
+        let mut c_opt_t2in = 0u128;
+        for round in 0..cr {
+            let ref_first = (round & 1) == 0;
+            for step in 0..2 {
+                if (step == 0) == ref_first {
+                    let rjobs: Vec<RefBatch> =
+                        (0..n_workers).map(|w| mk_ref_job(w, round)).collect();
+                    let tm = Instant::now();
+                    let mut all_r = RefBatch::default();
+                    for j in rjobs {
+                        all_r.append(j);
+                    }
+                    c_ref_merge += tm.elapsed().as_nanos();
+                    let tp = Instant::now();
+                    let (kid, h, hidx) = ref_t2_inputs(&all_r, &[], c, true);
+                    c_ref_t2in += tp.elapsed().as_nanos();
+                    sink = sink.wrapping_add(
+                        kid.len() as u64 + h.len() as u64 + hidx.len() as u64,
+                    );
+                } else {
+                    jobs.clear();
+                    for (w, mut b) in pool.drain(..).enumerate() {
+                        fill_opt_job(&mut b, w, round);
+                        let (tx, _rx) = sync_channel(1);
+                        jobs.push(Job { batch: b, tx });
+                    }
+                    let tm = Instant::now();
+                    merge_jobs(&mut jobs, &mut sizes, &mut txs, &mut recycled, &mut all);
+                    c_opt_merge += tm.elapsed().as_nanos();
+
+                    let tp = Instant::now();
+                    let (nh, t) = prepare_t2_indices(&all, true, &mut scratch).unwrap();
+                    materialize_t2_h(&all, c, true, &mut scratch);
+                    c_opt_t2in += tp.elapsed().as_nanos();
+                    sink = sink.wrapping_add(t as u64 + scratch.h.len() as u64 + nh as u64);
+
+                    all.trunk.clear();
+                    pool.append(&mut recycled);
+                }
+            }
+        }
+        stop.store(true, SeqCst);
+        for h in churners {
+            let _ = h.join();
+        }
+        eprintln!(
+            "16-worker-churn ABBA merge (144 rows): ref {:.1} us -> opt {:.1} us ({:.2}x)",
+            c_ref_merge as f64 / 1e3 / cr as f64,
+            c_opt_merge as f64 / 1e3 / cr as f64,
+            c_ref_merge as f64 / c_opt_merge.max(1) as f64,
+        );
+        eprintln!(
+            "16-worker-churn ABBA tier-2 inputs (144 rows, 128 trunks): ref {:.1} us -> opt {:.1} us ({:.2}x)",
+            c_ref_t2in as f64 / 1e3 / cr as f64,
+            c_opt_t2in as f64 / 1e3 / cr as f64,
+            c_ref_t2in as f64 / c_opt_t2in.max(1) as f64,
+        );
+        black_box(sink);
     }
 }
