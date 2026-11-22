@@ -137,6 +137,24 @@ OLD_DTYPE = np.dtype(
 )
 
 
+def _read_header(path, magic, itemsize):
+    with open(path, "rb") as f:
+        head = f.read(16)
+    assert head[:4] == magic, (path, head[:4])
+    count, rec = np.frombuffer(head[8:16], "<u4")
+    assert rec == itemsize, (path, rec)
+    return int(count)
+
+
+def _read_into(path, dest, itemsize):
+    if len(dest) == 0:
+        return
+    with open(path, "rb") as f:
+        f.seek(16)
+        got = f.readinto(dest.view(np.uint8))
+    assert got == len(dest) * itemsize, (path, got)
+
+
 def read_chunk(path, magic, dtype):
     with open(path, "rb") as f:
         head = f.read(16)
@@ -165,12 +183,67 @@ def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False):
     with mean targets, t2b/: back-filled from tier 1); with `old`, only chunks with `.old` side files
     (--teacher-view) and those too."""
     global LOAD_T2_HARVESTED, LOAD_T2_RANKS, LOAD_T2_KTH
-    recs, kids, olds, harv, ranks, kths = [], [], [], [], [], []
     # A comma list (e.g. "t2,t2b") reads each; dirs without one skip it.
     paths = [p for d in dirs for sb in sub.split(",") for p in sorted(glob.glob(os.path.join(d, sb, "chunk_*.bin")))]
+    if old:
+        paths = [p for p in paths if os.path.exists(p[:-4] + ".old")]
+    if not min_turns and paths:
+        # Fast pre-allocated readinto path: single allocation for recs/kids, no double-copy concatenate.
+        meta = []
+        tot_r = tot_k = 0
+        any_rank = any_kth = False
+        for p in paths:
+            nr = _read_header(p, b"MLT2", T2_DTYPE.itemsize)
+            nk = _read_header(p[:-4] + ".kids", b"MLTK", KID_DTYPE.itemsize)
+            rk = p[:-4] + ".rank"
+            has_rk = os.path.exists(rk)
+            if has_rk:
+                assert _read_header(rk, b"MLTR", RANK_DTYPE.itemsize) == nr, p
+                any_rank = True
+            kt = p[:-4] + ".kth"
+            has_kt = os.path.exists(kt)
+            if has_kt:
+                assert _read_header(kt, b"MLTC", KTH_DTYPE.itemsize) == nk, p
+                any_kth = True
+            if old:
+                assert _read_header(p[:-4] + ".old", b"MLTO", OLD_DTYPE.itemsize) == nr, p
+            meta.append((p, nr, nk, os.path.basename(os.path.dirname(p)) == "t2h", has_rk, has_kt))
+            tot_r += nr
+            tot_k += nk
+        recs = np.empty(tot_r, T2_DTYPE)
+        kids = np.empty(tot_k, KID_DTYPE)
+        harv = np.empty(tot_r, bool)
+        olds = np.empty(tot_r, OLD_DTYPE) if old else None
+        ranks = np.full((tot_r, RANKS), np.nan, np.float16) if any_rank else None
+        kths = np.full((tot_k, KTH_BIRTHS, 3), np.nan, np.float16) if any_kth else None
+        rp = kp = 0
+        for p, nr, nk, is_t2h, has_rk, has_kt in meta:
+            rs = recs[rp : rp + nr]
+            ks = kids[kp : kp + nk]
+            _read_into(p, rs, T2_DTYPE.itemsize)
+            _read_into(p[:-4] + ".kids", ks, KID_DTYPE.itemsize)
+            assert int(rs["kids"].sum()) == nk, p
+            if drop_t2h_kids and is_t2h:
+                ks["q"] = -1
+            harv[rp : rp + nr] = is_t2h
+            if has_rk:
+                rr = read_chunk(p[:-4] + ".rank", b"MLTR", RANK_DTYPE)
+                ranks[rp : rp + nr] = rr["v"].astype(np.float16)
+            if has_kt:
+                kk = read_chunk(p[:-4] + ".kth", b"MLTC", KTH_DTYPE)
+                kths[kp : kp + nk] = kk["t"]
+            if old:
+                _read_into(p[:-4] + ".old", olds[rp : rp + nr], OLD_DTYPE.itemsize)
+            rp += nr
+            kp += nk
+        LOAD_T2_HARVESTED = harv
+        LOAD_T2_KTH = kths
+        LOAD_T2_RANKS = ranks
+        if old:
+            return recs, kids, olds
+        return recs, kids
+    recs, kids, olds, harv, ranks, kths = [], [], [], [], [], []
     for p in paths:
-        if old and not os.path.exists(p[:-4] + ".old"):
-            continue
         r = read_chunk(p, b"MLT2", T2_DTYPE)
         k = read_chunk(p[:-4] + ".kids", b"MLTK", KID_DTYPE)
         assert int(r["kids"].sum()) == len(k), p
@@ -376,14 +449,43 @@ def turn_records(r1):
     return (r1["stage"] == 0) & ~dec.any(1)
 
 
+def _mask_inactive_(act, cnt):
+    """Mask inactive slots (slot >= cnt) in-place to SPARSE_DIM in L3-friendly chunks."""
+    n = act.shape[0]
+    slots = torch.arange(MAX_ACTIVE, device=act.device, dtype=torch.int16)[None, :]
+    chunk = 1 << 18
+    for i in range(0, n, chunk):
+        a = act[i : i + chunk]
+        c = cnt[i : i + chunk, None].to(torch.int16)
+        a.masked_fill_(slots >= c, SPARSE_DIM)
+
+
+def dense_masked(act, scal):
+    """Pre-masked sparse rows (inactive slots == SPARSE_DIM) -> dense [B, 1241] on act's device."""
+    b = act.shape[0]
+    x = torch.zeros(b, SPARSE_DIM + N_SCALARS, device=act.device, dtype=scal.dtype)
+    x.scatter_(1, act.long(), 1.0)
+    x[:, SPARSE_DIM:] = scal
+    return x
+
+
+def sparse_planes_masked(act):
+    """Pre-masked sparse rows (inactive slots == SPARSE_DIM) -> [B, SPARSE_PLANES, N, N]."""
+    b = act.shape[0]
+    x = torch.zeros(b, SPARSE_DIM + 1, device=act.device)
+    x.scatter_(1, act.long(), 1.0)
+    return x[:, :SPARSE_DIM].reshape(b, SPARSE_PLANES, N, N)
+
+
 def dense(act, cnt, scal):
     """Sparse feature rows -> dense [B, 1241] on act's device."""
     b = act.shape[0]
     slots = torch.arange(MAX_ACTIVE, device=act.device)[None, :]
     a = act.long().masked_fill(slots >= cnt[:, None].long(), SPARSE_DIM)
-    x = torch.zeros(b, SPARSE_DIM + 1, device=act.device)
+    x = torch.zeros(b, SPARSE_DIM + N_SCALARS, device=act.device, dtype=scal.dtype)
     x.scatter_(1, a, 1.0)
-    return torch.cat([x[:, :SPARSE_DIM], scal], 1)
+    x[:, SPARSE_DIM:] = scal
+    return x
 
 
 def planes_of(x):
@@ -399,6 +501,14 @@ class Trunk(nn.Module):
     def __init__(self, net):
         super().__init__()
         self.net = net
+
+    def forward_trunk(self, x):
+        inp = self.net.inputs(x) if hasattr(self.net, "inputs") else planes_of(x)
+        h = self.net.blocks(self.net.stem(inp))
+        if self.training and hasattr(self.net, "head") and hasattr(self.net.head, "bn") and isinstance(self.net.head.bn, nn.BatchNorm2d) and self.net.head.bn.training:
+            with torch.no_grad():
+                self.net.head(h)
+        return h
 
     def forward(self, x):
         inp = self.net.inputs(x) if hasattr(self.net, "inputs") else planes_of(x)
@@ -431,13 +541,46 @@ class T2Net(nn.Module):
         nn.init.zeros_(self.kid.weight[:SLOTS])
         nn.init.zeros_(self.kid.bias[:SLOTS])
 
+    def _run_unused_head_bn(self, y, skip_vconv=False, skip_ehead=False):
+        if not self.training:
+            return
+        if not skip_vconv and isinstance(self.vconv[1], nn.BatchNorm2d) and self.vconv[1].training:
+            with torch.no_grad():
+                self.vconv(y)
+        if not skip_ehead and self.lview and isinstance(self.ehead[1], nn.BatchNorm2d) and self.ehead[1].training:
+            with torch.no_grad():
+                self.ehead(y)
+
+    def forward_features(self, h, x):
+        return self.blocks(self.inp(torch.cat([h, planes_of(x)], 1)))
+
+    def forward_root(self, h, x):
+        """Node value and (for --lview) position value without computing kid logits or energy."""
+        y = self.forward_features(h, x)
+        sv = self.vfc(self.vconv(y).flatten(1))
+        self._run_unused_head_bn(y, skip_vconv=True, skip_ehead=False)
+        return sv[:, 0], (sv[:, 1] if self.lview else None)
+
+    def forward_energy(self, h_roots, grp, planes, scal):
+        """Energy scalar [M] for M children sharing G root trunk images h_roots[grp].
+        Exploits exact linearity of the 1x1 input conv (bias=False) to avoid expanding h_roots[grp]
+        and concatenating/broadcasting scalars, and skips unused kid/value heads."""
+        w = self.inp[0].weight
+        c = h_roots.shape[1]
+        yh = F.conv2d(h_roots, w[:, :c])
+        yp = F.conv2d(planes, w[:, c : c + SPARSE_PLANES])
+        ys = F.linear(scal, w[:, c + SPARSE_PLANES :, 0, 0])[:, :, None, None]
+        y = self.blocks(self.inp[2](self.inp[1](yh[grp] + yp + ys)))
+        self._run_unused_head_bn(y, skip_vconv=False, skip_ehead=True)
+        return self.ehead(y).squeeze(1)
+
     def forward(self, h, x):
         """h: trunk image [B, C, 7, 7]; x: the node's dense features. Returns
         per-(cell, slot) logits and value logits, flattened as cell * slots +
         slot, the node's value logit and the other scalar outputs [B, 0 or 2]
         (position value logit, energy)."""
         SLOTS = self.slots
-        y = self.blocks(self.inp(torch.cat([h, planes_of(x)], 1)))
+        y = self.forward_features(h, x)
         # For heads that read the block features after the fact (--cdf2).
         self.last_y = y
         out = self.kid(y)  # [B, 2 * slots, 7, 7]
@@ -615,12 +758,18 @@ def export_onnx(trunk, t2, out, dev, value_prior_tau=0.0, t1_from_t2=False, t1_n
         json.dump(meta, f)
 
 
+def _fp32():
+    return torch.amp.autocast("cuda", enabled=False)
+
+
 def group_log_softmax(logit, group, n_groups):
-    """log-softmax of `logit` within each group id."""
-    m = torch.full((n_groups,), -1e30, device=logit.device).scatter_reduce(0, group, logit, "amax")
-    e = torch.exp(logit - m[group])
-    s = torch.zeros(n_groups, device=logit.device).index_add_(0, group, e)
-    return logit - m[group] - torch.log(s[group])
+    """log-softmax of `logit` within each group id (always in fp32)."""
+    with _fp32():
+        logit = logit.float()
+        m = torch.full((n_groups,), -1e30, device=logit.device, dtype=torch.float32).scatter_reduce(0, group, logit, "amax")
+        e = torch.exp(logit - m[group])
+        s = torch.zeros(n_groups, device=logit.device, dtype=torch.float32).index_add_(0, group, e)
+        return logit - m[group] - torch.log(s[group])
 
 
 class HostCol:
@@ -642,16 +791,18 @@ class T2Set:
     """Records and kids on the device, with CSR offsets (kid columns on the host beyond KIDS_HOST_MIN kids)."""
 
     def __init__(self, recs, kids, dev, all_visit_targets=False, slots=SLOTS):
-        t = lambda a, dt=None: torch.from_numpy(np.ascontiguousarray(a if dt is None else a.astype(dt))).to(dev)
+        t = lambda a, dt=None: torch.from_numpy(np.ascontiguousarray(a, dtype=dt)).to(dev)
         host = len(kids) > KIDS_HOST_MIN
-        tk = (lambda a, dt=None: HostCol(a if dt is None else a.astype(dt), dev)) if host else t
+        tk = (lambda a, dt=None: HostCol(np.ascontiguousarray(a, dtype=dt), dev)) if host else t
         if host:
             print(f"T2Set: {len(kids)} kids > {KIDS_HOST_MIN}: kid columns in pinned host memory")
         self.ract = t(recs["ract"].view(np.int16))
         self.rn = t(recs["rn"])
+        _mask_inactive_(self.ract, self.rn)
         self.rscal = t(recs["rscal"], np.float32)
         self.nact = t(recs["nact"].view(np.int16))
         self.nn = t(recs["nn"])
+        _mask_inactive_(self.nact, self.nn)
         self.nscal = t(recs["nscal"], np.float32)
         self.q = t(recs["q"], np.float32)
         self.nkids = t(recs["kids"], np.int64)
@@ -676,13 +827,27 @@ class T2Set:
             self.kslot_old = tk((kids["slot"].astype(np.int64) - off).astype(np.int32))
 
     def set_old(self, old, dev):
-        t = lambda a, dt=None: torch.from_numpy(np.ascontiguousarray(a if dt is None else a.astype(dt))).to(dev)
+        t = lambda a, dt=None: torch.from_numpy(np.ascontiguousarray(a, dtype=dt)).to(dev)
         self.oract = t(old["ract"].view(np.int16))
         self.orn = t(old["rn"])
+        _mask_inactive_(self.oract, self.orn)
         self.orscal = t(old["rscal"], np.float32)
         self.onact = t(old["nact"].view(np.int16))
         self.onn = t(old["nn"])
+        _mask_inactive_(self.onact, self.onn)
         self.onscal = t(old["nscal"], np.float32)
+
+    def rx(self, idx):
+        return dense_masked(self.ract[idx], self.rscal[idx])
+
+    def nx(self, idx):
+        return dense_masked(self.nact[idx], self.nscal[idx])
+
+    def orx(self, idx):
+        return dense_masked(self.oract[idx], self.orscal[idx])
+
+    def onx(self, idx):
+        return dense_masked(self.onact[idx], self.onscal[idx])
 
     def batch(self, idx):
         cnt = self.nkids[idx]
@@ -702,27 +867,30 @@ def vloss(logit, y):
     MSE_SCALE * (sigmoid(logit) - y)^2. Both are minimized at p = E[y]; the
     scale makes MSE's logit gradient 2 k (p - y) p (1 - p) match BCE's (p - y)
     at p (1 - p) = 0.2, the targets' mean, so only the tails are reweighted."""
-    if VALUE_LOSS == "mse":
-        return MSE_SCALE * F.mse_loss(torch.sigmoid(logit), y)
-    if VALUE_LOSS == "mse_raw":  # holdout readout only: unscaled MSE
-        return F.mse_loss(torch.sigmoid(logit), y)
-    if VALUE_LOSS == "bce_excess":  # holdout readout only: BCE minus the targets' entropy (its floor)
-        yc = y.clamp(1e-6, 1 - 1e-6)
-        return F.binary_cross_entropy_with_logits(logit, y) + (yc * yc.log() + (1 - yc) * (1 - yc).log()).mean()
-    return F.binary_cross_entropy_with_logits(logit, y)
+    with _fp32():
+        logit, y = logit.float(), y.float()
+        if VALUE_LOSS == "mse":
+            return MSE_SCALE * F.mse_loss(torch.sigmoid(logit), y)
+        if VALUE_LOSS == "mse_raw":  # holdout readout only: unscaled MSE
+            return F.mse_loss(torch.sigmoid(logit), y)
+        if VALUE_LOSS == "bce_excess":  # holdout readout only: BCE minus the targets' entropy (its floor)
+            yc = y.clamp(1e-6, 1 - 1e-6)
+            return F.binary_cross_entropy_with_logits(logit, y) + (yc * yc.log() + (1 - yc) * (1 - yc).log()).mean()
+        return F.binary_cross_entropy_with_logits(logit, y)
 
 
 def masked_bce(logit, y, m):
     if not bool(m.any()):
-        return logit.sum() * 0.0
+        return logit.float().sum() * 0.0
     return vloss(logit[m], y[m])
 
 
 def losses(trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=None, aux=None, rank=None):
     with torch.set_grad_enabled(grad_trunk and torch.is_grad_enabled()):
-        rx = dense(ds.ract[idx], ds.rn[idx], ds.rscal[idx])
-        h, _ = trunk(rx)
-    logit, vlog, v, _ = t2(h, dense(ds.nact[idx], ds.nn[idx], ds.nscal[idx]))
+        rx = ds.rx(idx)
+        h = trunk.forward_trunk(rx) if hasattr(trunk, "forward_trunk") else trunk(rx)[0]
+    nx = ds.nx(idx)
+    logit, vlog, v, _ = t2(h, nx)
     rec_of, kid = ds.batch(idx)
     flat = ds.kflat[kid].long()
     lg = logit[rec_of, flat]
@@ -738,15 +906,16 @@ def losses(trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=None, aux=No
         tt, tt2 = teach
         with torch.no_grad():
             th, _ = tt(rx)
-            tlog, tvlog, tv, _ = tt2(th, dense(ds.nact[idx], ds.nn[idx], ds.nscal[idx]))
+            tlog, tvlog, tv, _ = tt2(th, nx)
             tp = torch.exp(group_log_softmax(tlog[rec_of, flat], group, ng))
-            tkv = torch.sigmoid(tvlog[rec_of, flat])
-            tnv = torch.sigmoid(tv)
-        n_cells = (torch.zeros(ng, device=lg.device).index_add_(0, group, torch.ones_like(tp)) > 0).sum().clamp(min=1)
-        h_t = -(tp * torch.log(tp.clamp(min=1e-9))).sum() / n_cells
-        l_prior = -(tp * lp).sum() / n_cells
-        l_val = vloss(vl, tkv)
-        l_node = vloss(v, tnv)
+            tkv = torch.sigmoid(tvlog[rec_of, flat].float())
+            tnv = torch.sigmoid(tv.float())
+        with _fp32():
+            n_cells = (torch.zeros(ng, device=lg.device).index_add_(0, group, torch.ones_like(tp)) > 0).sum().clamp(min=1)
+            h_t = -(tp * torch.log(tp.clamp(min=1e-9))).sum() / n_cells
+            l_prior = -(tp * lp).sum() / n_cells
+            l_val = vloss(vl, tkv)
+            l_node = vloss(v, tnv)
         if counts:
             return l_prior, l_val, l_node, h_t, len(kid), len(idx)
         return l_prior, l_val, l_node, h_t
@@ -756,41 +925,46 @@ def losses(trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=None, aux=No
         # and its tier-1 value for the position value at the root.
         tt, tt2 = teach
         with torch.no_grad():
-            th, _ = tt(dense(ds.oract[idx], ds.orn[idx], ds.orscal[idx]))
-            tlog, tvlog, tv, _ = tt2(th, dense(ds.onact[idx], ds.onn[idx], ds.onscal[idx]))
+            orx = ds.orx(idx)
+            th, _ = tt(orx)
+            tlog, tvlog, tv, _ = tt2(th, ds.onx(idx))
             oflat = ds.kcell[kid].long() * SLOTS + ds.kslot_old[kid].long()
             tl = tlog[rec_of, oflat]
             tp = torch.exp(group_log_softmax(tl, group, ng))
-            tkv = torch.sigmoid(tvlog[rec_of, oflat])
-            tnv = torch.sigmoid(tv)
-            troot = torch.sigmoid(tt2(th, dense(ds.oract[idx], ds.orn[idx], ds.orscal[idx]))[2])
-        n_cells = (torch.zeros(ng, device=lg.device).index_add_(0, group, torch.ones_like(tl)) > 0).sum().clamp(min=1)
-        h_t = -(tp * torch.log(tp.clamp(min=1e-9))).sum() / n_cells
-        l_prior = -(tp * lp).sum() / n_cells
-        l_val = vloss(vl, tkv)
-        l_node = vloss(v, tnv)
-        pv = t2(h, rx)[3][:, 0]
+            tkv = torch.sigmoid(tvlog[rec_of, oflat].float())
+            tnv = torch.sigmoid(tv.float())
+            troot = torch.sigmoid(tt2(th, orx)[2].float())
+        with _fp32():
+            n_cells = (torch.zeros(ng, device=lg.device).index_add_(0, group, torch.ones_like(tl)) > 0).sum().clamp(min=1)
+            h_t = -(tp * torch.log(tp.clamp(min=1e-9))).sum() / n_cells
+            l_prior = -(tp * lp).sum() / n_cells
+            l_val = vloss(vl, tkv)
+            l_node = vloss(v, tnv)
+        pv = t2.forward_root(h, rx)[1] if hasattr(t2, "forward_root") else t2(h, rx)[3][:, 0]
         l_root = vloss(pv, troot)
         ds.last_root = l_root
         if counts:
             return l_prior, l_val, l_node, h_t, len(kid), len(idx)
         return l_prior, l_val, l_node, h_t
-    tot = torch.zeros(ng, device=lg.device).index_add_(0, group, ds.kn[kid])
-    tgt = ds.kn[kid] / tot[group].clamp(min=1e-9)
-    # Cells where fewer than min_support kids have visits carry no
-    # comparison between choices (one-hot: the only one tried); skip them.
-    supp = torch.zeros(ng, device=lg.device).index_add_(0, group, (ds.kn[kid] > 0).float())
-    cell_ok = (tot > 0) & (supp >= getattr(ds, "min_support", 1))
-    tgt = tgt * cell_ok[group]
-    n_cells = cell_ok.sum().clamp(min=1)
-    l_prior = -(tgt * lp).sum() / n_cells
-    # Its floor: the targets' own entropy.
-    h_tgt = -(tgt * torch.log(tgt.clamp(min=1e-9))).sum() / n_cells
-    km, qm = ds.kqok[kid], ds.qok[idx]
-    l_val = masked_bce(vl, ds.kq[kid], km)
-    l_node = masked_bce(v, ds.q[idx], qm)
+    with _fp32():
+        kn = ds.kn[kid]
+        tot = torch.zeros(ng, device=lg.device).index_add_(0, group, kn)
+        tgt = kn / tot[group].clamp(min=1e-9)
+        # Cells where fewer than min_support kids have visits carry no
+        # comparison between choices (one-hot: the only one tried); skip them.
+        supp = torch.zeros(ng, device=lg.device).index_add_(0, group, (kn > 0).float())
+        cell_ok = (tot > 0) & (supp >= getattr(ds, "min_support", 1))
+        tgt = tgt * cell_ok[group]
+        n_cells = cell_ok.sum().clamp(min=1)
+        l_prior = -(tgt * lp).sum() / n_cells
+        # Its floor: the targets' own entropy.
+        h_tgt = -(tgt * torch.log(tgt.clamp(min=1e-9))).sum() / n_cells
+        km, qm = ds.kqok[kid], ds.qok[idx]
+        kq = ds.kq[kid]
+        l_val = masked_bce(vl, kq, km)
+        l_node = masked_bce(v, ds.q[idx], qm)
     if cdf2 is not None and aux is not None:
-        aux["cdf2"], aux["cdf2_cover"] = cdf2_terms(cdf2, t2, rec_of, flat, ds.kq[kid], km,
+        aux["cdf2"], aux["cdf2_cover"] = cdf2_terms(cdf2, t2, rec_of, flat, kq, km,
                                                     kth=ds.kth[kid] if getattr(ds, "kth", None) is not None else None)
     if rank is not None and aux is not None and getattr(ds, "ranks", None) is not None:
         rt = rank_terms(rank, t2, ds, idx)
@@ -803,28 +977,33 @@ def losses(trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=None, aux=No
 
 def vloss_elem(logit, y):
     """Per-element version of `vloss`, for per-record blending with real game outcomes."""
-    if VALUE_LOSS == "mse":
-        return MSE_SCALE * (torch.sigmoid(logit) - y).pow(2)
-    if VALUE_LOSS == "mse_raw":
-        return (torch.sigmoid(logit) - y).pow(2)
-    if VALUE_LOSS == "bce_excess":
-        yc = y.clamp(1e-6, 1 - 1e-6)
-        return F.binary_cross_entropy_with_logits(logit, y, reduction="none") + (
-            yc * yc.log() + (1 - yc) * (1 - yc).log()
-        )
-    return F.binary_cross_entropy_with_logits(logit, y, reduction="none")
+    with _fp32():
+        logit, y = logit.float(), y.float()
+        if VALUE_LOSS == "mse":
+            return MSE_SCALE * (torch.sigmoid(logit) - y).pow(2)
+        if VALUE_LOSS == "mse_raw":
+            return (torch.sigmoid(logit) - y).pow(2)
+        if VALUE_LOSS == "bce_excess":
+            yc = y.clamp(1e-6, 1 - 1e-6)
+            return F.binary_cross_entropy_with_logits(logit, y, reduction="none") + (
+                yc * yc.log() + (1 - yc) * (1 - yc).log()
+            )
+        return F.binary_cross_entropy_with_logits(logit, y, reduction="none")
+
+
+def t1_loss_from_logit(logit, ys, idx, out=None, has_out=None, outcome_weight=0.0):
+    with _fp32():
+        if outcome_weight <= 0.0 or out is None or has_out is None:
+            return vloss(logit, ys[idx])
+        m = has_out[idx]
+        ls = vloss_elem(logit, ys[idx])
+        lo = vloss_elem(logit, out[idx])
+        return torch.where(m, (1.0 - outcome_weight) * ls + outcome_weight * lo, ls).mean()
 
 
 def t1_loss(net, xs, ys, idx, out=None, has_out=None, outcome_weight=0.0):
     logit = net(xs.dense(idx))
-    if outcome_weight <= 0.0 or out is None or has_out is None:
-        return vloss(logit, ys[idx])
-    m = has_out[idx]
-    if not bool(m.any()):
-        return vloss(logit, ys[idx])
-    ls = vloss_elem(logit, ys[idx])
-    lo = vloss_elem(logit, out[idx])
-    return torch.where(m, (1.0 - outcome_weight) * ls + outcome_weight * lo, ls).mean()
+    return t1_loss_from_logit(logit, ys, idx, out, has_out, outcome_weight)
 
 
 class RootValue(nn.Module):
@@ -839,12 +1018,24 @@ class RootValue(nn.Module):
         self.node = node
 
     def forward(self, x):
-        h, _ = self.trunk(x)
-        out = self.t2(h, x)
-        return out[3][:, 0] if self.t2.lview and not self.node else out[2]
+        h = self.trunk.forward_trunk(x) if hasattr(self.trunk, "forward_trunk") else self.trunk(x)[0]
+        v_node, v_pos = self.t2.forward_root(h, x)
+        return v_pos if self.t2.lview and not self.node else v_node
 
 
 CDF_BINS = 64
+_SH4_THRESH = {}
+
+
+def _sh4_thresholds(device):
+    key = str(device)
+    res = _SH4_THRESH.get(key)
+    if res is None:
+        t = (torch.arange(CDF_BINS, device=device, dtype=torch.float32) + 0.5) / CDF_BINS
+        lt = (torch.log(t) - torch.log1p(-t))[None, :]
+        res = (t, lt)
+        _SH4_THRESH[key] = res
+    return res
 
 
 class CdfHead(nn.Module):
@@ -875,23 +1066,26 @@ def sh4_g(o, lt):
     """The standard-normal argument of a sinh-arcsinh distribution on the
     logit scale at logit thresholds lt: o[..., :4] = location, log scale,
     skew, log tail weight; P(value <= t) = Phi(sh4_g(o, logit t))."""
-    mu, s = o[..., 0:1], torch.exp(o[..., 1:2].clamp(-4, 3))
-    eps, d = o[..., 2:3].clamp(-5, 5), torch.exp(o[..., 3:4].clamp(-2, 2))
-    return torch.sinh((d * torch.asinh((lt - mu) / s) - eps).clamp(-8, 8))
+    with _fp32():
+        o = o.float()
+        mu, s = o[..., 0:1], torch.exp(o[..., 1:2].clamp(-4, 3))
+        eps, d = o[..., 2:3].clamp(-5, 5), torch.exp(o[..., 3:4].clamp(-2, 2))
+        return torch.sinh((d * torch.asinh((lt - mu) / s) - eps).clamp(-8, 8))
 
 
 def sh4_bce(o, y):
     """Mean BCE of a sh4 distribution ([N, 4]) on the 64 events y > (k + 0.5) / 64."""
-    t = (torch.arange(CDF_BINS, device=y.device) + 0.5) / CDF_BINS
-    g = sh4_g(o, (torch.log(t) - torch.log1p(-t))[None, :])
-    e = (y[:, None] > t[None, :]).float()
-    return -(e * torch.special.log_ndtr(-g) + (1 - e) * torch.special.log_ndtr(g)).mean()
+    with _fp32():
+        t, lt = _sh4_thresholds(y.device)
+        g = sh4_g(o, lt)
+        return -torch.special.log_ndtr(torch.where(y.float()[:, None] > t[None, :], -g, g)).mean()
 
 
 def sh4_pit(o, y):
     """P(value <= y) under each sh4 distribution (uniform when calibrated)."""
-    yc = y.clamp(1e-4, 1 - 1e-4)
-    return torch.special.ndtr(sh4_g(o, (torch.log(yc) - torch.log1p(-yc))[:, None])[:, 0])
+    with _fp32():
+        yc = y.float().clamp(1e-4, 1 - 1e-4)
+        return torch.special.ndtr(sh4_g(o, (torch.log(yc) - torch.log1p(-yc))[:, None])[:, 0])
 
 
 class Cdf2Head(nn.Module):
@@ -922,10 +1116,10 @@ class Cdf2Head(nn.Module):
     def forward(self, y):
         o = self.out(y.detach())
         b, S = o.shape[0], self.slots
-        flat = lambda t: t.reshape(b, S, CELLS).transpose(1, 2).reshape(b, CELLS * S)
         if self.kind in ("sh4", "kth"):
-            return torch.stack([flat(o[:, i * S : (i + 1) * S]) for i in range(4)], -1)
-        return flat(o[:, :S]), flat(o[:, S:]).clamp(-6, 3)
+            return o.reshape(b, 4, S, CELLS).permute(0, 3, 2, 1).reshape(b, CELLS * S, 4)
+        o2 = o.reshape(b, 2, S, CELLS).permute(0, 1, 3, 2).reshape(b, 2, CELLS * S)
+        return o2[:, 0], o2[:, 1].clamp(-6, 3)
 
 
 class RankHead(nn.Module):
@@ -974,23 +1168,25 @@ def kid_rank_loss(trunk, t2, ds, idx, tau, grad_trunk=True):
     (value_prior_tau) are exactly that softmax. Also returns the absolute
     kid-value BCE and the node-value BCE on these records."""
     with torch.set_grad_enabled(grad_trunk and torch.is_grad_enabled()):
-        h, _ = trunk(dense(ds.ract[idx], ds.rn[idx], ds.rscal[idx]))
-    _, vlog, v, _ = t2(h, dense(ds.nact[idx], ds.nn[idx], ds.nscal[idx]))
+        rx = ds.rx(idx)
+        h = trunk.forward_trunk(rx) if hasattr(trunk, "forward_trunk") else trunk(rx)[0]
+    _, vlog, v, _ = t2(h, ds.nx(idx))
     rec_of, kid = ds.batch(idx)
     vl = vlog[rec_of, ds.kflat[kid].long()]
     km = ds.kqok[kid]
     l_abs = masked_bce(vl, ds.kq[kid], km)
     l_node = masked_bce(v, ds.q[idx], ds.qok[idx])
-    group = (rec_of * CELLS + ds.kcell[kid].long())[km]
-    ng = len(idx) * CELLS
-    cnt = torch.zeros(ng, device=vl.device).index_add_(0, group, torch.ones_like(group, dtype=torch.float32))
-    ok = cnt[group] >= 2
-    if not bool(ok.any()):
-        return vl.sum() * 0.0, l_abs, l_node
-    g = group[ok]
-    pt = torch.exp(group_log_softmax(ds.kq[kid][km][ok] / tau, g, ng))
-    lp = group_log_softmax(torch.sigmoid(vl[km][ok]) / tau, g, ng)
-    l_rank = -(pt * lp).sum() / (cnt >= 2).sum().clamp(min=1)
+    with _fp32():
+        group = (rec_of * CELLS + ds.kcell[kid].long())[km]
+        ng = len(idx) * CELLS
+        cnt = torch.zeros(ng, device=vl.device).index_add_(0, group, torch.ones_like(group, dtype=torch.float32))
+        ok = cnt[group] >= 2
+        if not bool(ok.any()):
+            return vl.float().sum() * 0.0, l_abs, l_node
+        g = group[ok]
+        pt = torch.exp(group_log_softmax(ds.kq[kid][km][ok] / tau, g, ng))
+        lp = group_log_softmax(torch.sigmoid(vl[km][ok].float()) / tau, g, ng)
+        l_rank = -(pt * lp).sum() / (cnt >= 2).sum().clamp(min=1)
     return l_rank, l_abs, l_node
 
 
@@ -1002,69 +1198,94 @@ def cdf2_terms(cdf2, t2, rec_of, flat, kq, km, kth=None):
     logit-normal for birth k (location a + b log k, log-scale c + d log k);
     the share of targets whose location is within one predicted sd."""
     if cdf2.kind == "kth":
-        o = cdf2(t2.last_y)[rec_of, flat]
-        t = kth.float()
-        mt, st = t[..., 0], t[..., 1]
-        ok = ~torch.isnan(mt) & ~torch.isnan(st)
-        if not bool(ok.any()):
-            z0 = o.sum() * 0.0
-            return z0, z0
-        lk = torch.log(torch.arange(1, t.shape[1] + 1, device=o.device, dtype=o.dtype))[None, :]
-        mp = o[:, :1] + o[:, 1:2] * lk
-        sp = torch.exp((o[:, 2:3] + o[:, 3:4] * lk).clamp(-4, 2))
-        mt, st, mp, sp = mt[ok], st[ok].clamp(min=0.02), mp[ok], sp[ok]
-        kl = torch.log(sp / st) + (st * st + (mt - mp) ** 2) / (2 * sp * sp) - 0.5
-        return kl.mean(), ((mt - mp).abs() < sp).float().mean()
+        o = cdf2(t2.last_y)[rec_of, flat].float()
+        with _fp32():
+            t = kth.float()
+            mt, st = t[..., 0], t[..., 1]
+            ok = ~torch.isnan(mt) & ~torch.isnan(st)
+            if not bool(ok.any()):
+                z0 = o.sum() * 0.0
+                return z0, z0
+            lk = torch.log(torch.arange(1, t.shape[1] + 1, device=o.device, dtype=o.dtype))[None, :]
+            mp = o[:, :1] + o[:, 1:2] * lk
+            sp = torch.exp((o[:, 2:3] + o[:, 3:4] * lk).clamp(-4, 2))
+            mt, st, mp, sp = mt[ok], st[ok].clamp(min=0.02), mp[ok], sp[ok]
+            kl = torch.log(sp / st) + (st * st + (mt - mp) ** 2) / (2 * sp * sp) - 0.5
+            return kl.mean(), ((mt - mp).abs() < sp).float().mean()
     if cdf2.kind == "sh4":
-        o = cdf2(t2.last_y)[rec_of, flat][km]
+        o = cdf2(t2.last_y)[rec_of[km], flat[km]]
         if len(o) == 0:
-            z0 = o.sum() * 0.0
+            z0 = o.float().sum() * 0.0
             return z0, z0
-        pit = sh4_pit(o, kq[km])
-        return sh4_bce(o, kq[km]), ((pit > 0.15866) & (pit < 0.84134)).float().mean()
+        kqm = kq[km]
+        pit = sh4_pit(o, kqm)
+        return sh4_bce(o, kqm), ((pit > 0.15866) & (pit < 0.84134)).float().mean()
     mu, ls = cdf2(t2.last_y)
-    mu, ls = mu[rec_of, flat][km], ls[rec_of, flat][km]
+    r_m, f_m = rec_of[km], flat[km]
+    mu, ls = mu[r_m, f_m].float(), ls[r_m, f_m].float()
     if len(mu) == 0:
         z0 = mu.sum() * 0.0
         return z0, z0
-    q = kq[km].clamp(1e-3, 1 - 1e-3)
-    z = torch.log(q) - torch.log1p(-q)
-    r = (z - mu) * torch.exp(-ls)
-    return (0.5 * r * r + ls).mean() + 0.9189385, (r.abs() < 1).float().mean()
+    with _fp32():
+        q = kq[km].float().clamp(1e-3, 1 - 1e-3)
+        z = torch.log(q) - torch.log1p(-q)
+        r = (z - mu) * torch.exp(-ls)
+        return (0.5 * r * r + ls).mean() + 0.9189385, (r.abs() < 1).float().mean()
 
 
-def cdf_loss(trunk, head, xs, ys, idx):
+def cdf_loss_from_h(head, h, y):
+    if head.kind == "sh4":
+        return sh4_bce(head(h), y)
+    with _fp32():
+        t, _ = _sh4_thresholds(y.device)
+        return F.binary_cross_entropy_with_logits(head(h).float(), (y.float()[:, None] > t[None, :]).float())
+
+
+def cdf_loss(trunk, head, xs, ys, idx, x=None):
     # The trunk in eval mode, as the head is read: train-mode (batch
     # statistic) features left it miscalibrated at inference (2026-10-22:
     # mean P(target > t) 0.290 vs 0.324 observed, BCE 0.164 vs 0.153).
     modes = [m.training for m in trunk.modules()]
     trunk.eval()
     with torch.no_grad():
-        h, _ = trunk(xs.dense(idx))
+        xb = xs.dense(idx) if x is None else x
+        h = trunk.forward_trunk(xb) if hasattr(trunk, "forward_trunk") else trunk(xb)[0]
     for m, t in zip(trunk.modules(), modes):
         m.training = t
-    if head.kind == "sh4":
-        return sh4_bce(head(h), ys[idx])
-    t = (torch.arange(CDF_BINS, device=ys.device) + 0.5) / CDF_BINS
-    return F.binary_cross_entropy_with_logits(head(h), (ys[idx][:, None] > t[None, :]).float())
+    return cdf_loss_from_h(head, h, ys[idx])
 
 
 def load_energy(dirs):
-    rs = []
-    for d in dirs:
-        for p in sorted(glob.glob(os.path.join(d, "t1e", "chunk_*.bin"))):
-            with open(p, "rb") as f:
-                rec = int(np.frombuffer(f.read(16)[12:16], "<u4")[0])
-            if rec == E_DTYPE.itemsize:
-                rs.append(read_chunk(p, b"MLTE", E_DTYPE))
-                continue
-            old = read_chunk(p, b"MLTE", E_DTYPE_V1)
-            r = np.zeros(len(old), E_DTYPE)
+    paths = [p for d in dirs for p in sorted(glob.glob(os.path.join(d, "t1e", "chunk_*.bin")))]
+    if not paths:
+        return np.zeros(0, E_DTYPE)
+    meta = []
+    tot = 0
+    for p in paths:
+        with open(p, "rb") as f:
+            head = f.read(16)
+        assert head[:4] == b"MLTE", (p, head[:4])
+        count, rec = np.frombuffer(head[8:16], "<u4")
+        count, rec = int(count), int(rec)
+        assert rec in (E_DTYPE.itemsize, E_DTYPE_V1.itemsize), (p, rec)
+        meta.append((p, count, rec))
+        tot += count
+    out = np.empty(tot, E_DTYPE)
+    pos = 0
+    for p, count, rec in meta:
+        if count == 0:
+            continue
+        sl = out[pos : pos + count]
+        if rec == E_DTYPE.itemsize:
+            _read_into(p, sl, rec)
+        else:
+            tmp = np.empty(count, E_DTYPE_V1)
+            _read_into(p, tmp, rec)
             for k in E_DTYPE_V1.names:
-                r[k] = old[k]
-            r["q"] = r["sv"] = r["prior"] = np.nan
-            rs.append(r)
-    return np.concatenate(rs) if rs else np.zeros(0, E_DTYPE)
+                sl[k] = tmp[k]
+            sl["q"] = sl["sv"] = sl["prior"] = np.nan
+        pos += count
+    return out
 
 
 def root_groups(recs, min_visits):
@@ -1074,48 +1295,105 @@ def root_groups(recs, min_visits):
     if min_visits <= 0 or len(recs) == 0:
         return recs
     kind = recs["kind"]
-    gid = np.cumsum(kind == 0) - 1
-    ok = gid >= 0
-    tot = np.bincount(gid[ok & (kind == 1)], weights=recs["visits"][ok & (kind == 1)].astype(np.float64), minlength=gid.max() + 1)
-    return recs[ok & (tot[np.maximum(gid, 0)] >= min_visits)]
+    starts = np.flatnonzero(kind == 0)
+    if len(starts) == 0:
+        return recs[:0]
+    first = int(starts[0])
+    k_tail = kind[first:]
+    v = recs["visits"][first:].astype(np.float64)
+    v[k_tail != 1] = 0.0
+    tot = np.add.reduceat(v, starts - first)
+    keep_g = tot >= min_visits
+    if first == 0 and bool(keep_g.all()):
+        return recs
+    if not bool(keep_g.any()):
+        return recs[:0]
+    lens = np.empty(len(starts), dtype=np.int64)
+    lens[:-1] = starts[1:] - starts[:-1]
+    lens[-1] = len(recs) - starts[-1]
+    return recs[first:][np.repeat(keep_g, lens)]
 
 
 class ESet:
     """Energy groups: a turn start, then its tier-1 children (complete
-    declarations) with their visits. Sparse rows on the device."""
+    declarations) with their visits. Sparse rows stay in host memory and
+    transfer via double-buffered pinned staging."""
 
     def __init__(self, recs, dev):
         kind = recs["kind"]
         start = np.flatnonzero(kind == 0)
         gid = np.cumsum(kind == 0) - 1
         child = np.flatnonzero((kind == 1) & (gid >= 0))
-        t = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(dev)
+        t = lambda a, dt=None: torch.from_numpy(np.ascontiguousarray(a, dtype=dt)).to(dev)
         # The sparse rows (~3 GB at 11M rows) stay in host memory and only a
         # batch's rows go to the device: on it they filled the 8 GB card with
         # the activations, and a full card preceded two host crashes
         # (2026-10-12, 2026-10-13).
-        host = lambda a: torch.from_numpy(np.ascontiguousarray(a))
+        host = lambda a, dt=None: torch.from_numpy(np.ascontiguousarray(a, dtype=dt))
         self.dev = dev
+        self._is_cuda = torch.device(dev).type == "cuda"
         self.act = host(recs["active"].view(np.int16))
         self.cnt = host(recs["n_active"])
-        self.scal = host(recs["scalars"].astype(np.float32))
-        self.visits = t(recs["visits"].astype(np.float32))
-        self.q = t(recs["q"].astype(np.float32))
-        self.prior = t(recs["prior"].astype(np.float32))
+        _mask_inactive_(self.act, self.cnt)
+        self.scal = host(recs["scalars"], np.float32)
+        self.visits = t(recs["visits"], np.float32)
+        self.q = t(recs["q"], np.float32)
+        self.prior = t(recs["prior"], np.float32)
         # Static values -- or, from LATGEN_ENERGY_SMOOTH data, visits beyond the first pooled over near-duplicates.
-        self.sv = t(recs["sv"].astype(np.float32))
-        self.root = t(start.astype(np.int64))
+        self.sv = t(recs["sv"], np.float32)
+        self.root_cpu = torch.from_numpy(start.astype(np.int64))
+        self.child_cpu = torch.from_numpy(child.astype(np.int64))
+        self.root = self.root_cpu.to(dev)
         # Children in CSR order per group.
-        self.child = t(child.astype(np.int64))
-        self.cgroup = t(gid[child].astype(np.int64))
+        self.child = self.child_cpu.to(dev)
+        self.cgroup = t(gid[child], np.int64)
         n = np.bincount(gid[child], minlength=len(start))
         self.n = len(start)
-        self.nkids = t(n.astype(np.int64))
-        self.off = torch.cumsum(self.nkids, 0) - self.nkids
+        self.nkids_cpu = torch.from_numpy(n.astype(np.int64))
+        self.off_cpu = torch.cumsum(self.nkids_cpu, 0) - self.nkids_cpu
+        self.nkids = self.nkids_cpu.to(dev)
+        self.off = self.off_cpu.to(dev)
+        self._pin_act = [None, None]
+        self._pin_scal = [None, None]
+        self._pin_ev = [None, None]
+        self._pin_slot = 0
+
+    def _gather_to_dev(self, rows_cpu):
+        m = len(rows_cpu)
+        if self._is_cuda:
+            s = self._pin_slot
+            self._pin_slot = 1 - s
+            if self._pin_ev[s] is not None:
+                self._pin_ev[s].synchronize()
+            if self._pin_act[s] is None or self._pin_act[s].shape[0] < m:
+                cap = max(m, 4096)
+                self._pin_act[s] = torch.empty((cap, MAX_ACTIVE), dtype=self.act.dtype, pin_memory=True)
+                self._pin_scal[s] = torch.empty((cap, N_SCALARS), dtype=self.scal.dtype, pin_memory=True)
+            pa = self._pin_act[s][:m]
+            ps = self._pin_scal[s][:m]
+            torch.index_select(self.act, 0, rows_cpu, out=pa)
+            torch.index_select(self.scal, 0, rows_cpu, out=ps)
+            act_d = pa.to(self.dev, non_blocking=True)
+            scal_d = ps.to(self.dev, non_blocking=True)
+            ev = self._pin_ev[s]
+            if ev is None:
+                ev = torch.cuda.Event()
+                self._pin_ev[s] = ev
+            ev.record()
+            return act_d, scal_d
+        return self.act[rows_cpu].to(self.dev), self.scal[rows_cpu].to(self.dev)
+
+    def x_cpu(self, rows_cpu):
+        act_d, scal_d = self._gather_to_dev(rows_cpu)
+        return dense_masked(act_d, scal_d)
+
+    def planes_scal_cpu(self, rows_cpu):
+        act_d, scal_d = self._gather_to_dev(rows_cpu)
+        return sparse_planes_masked(act_d), scal_d
 
     def x(self, rows):
-        r = rows.cpu()
-        return dense(self.act[r].to(self.dev), self.cnt[r].to(self.dev), self.scal[r].to(self.dev))
+        r = rows.cpu() if rows.device.type != "cpu" else rows
+        return self.x_cpu(r)
 
 
 ENERGY_TARGET = {"kind": "visits", "tau": 0.02, "cq_visit": 50.0, "cq_scale": 0.1}
@@ -1127,41 +1405,42 @@ def energy_targets(es, rows, grp, n_groups):
     completed-Q policy): softmax(log prior + (cq_visit + max visits) *
     cq_scale * q), q min-max normalized per group. Groups from records
     without values (version 1) fall back to visit shares."""
-    dev = rows.device
-    n = es.visits[rows]
-    tot = torch.zeros(n_groups, device=dev).index_add_(0, grp, n)
-    vis = n / tot[grp].clamp(min=1e-9)
-    kind = ENERGY_TARGET["kind"]
-    if kind == "visits":
-        return vis
-    if kind == "smooth":
-        # LATGEN_ENERGY_SMOOTH data (2026-11-14): visits beyond the first pooled over near-duplicate turns.
-        m = torch.nan_to_num(es.sv[rows], nan=0.0).clamp(min=0.0)
-        mt = torch.zeros(n_groups, device=dev).index_add_(0, grp, m)
-        return torch.where(mt[grp] > 0, m / mt[grp].clamp(min=1e-9), vis)
-    if kind == "visits1":
-        # Without each child's first visit (its value evaluation when widening found it; user 2026-11-14, as
-        # KataGo's policy target pruning): ~half of a root's visit target was that floor over ~450 sampled turns.
-        # Groups where no child got a second visit fall back to visit shares.
-        m = (n - 1.0).clamp(min=0.0)
-        mt = torch.zeros(n_groups, device=dev).index_add_(0, grp, m)
-        return torch.where(mt[grp] > 0, m / mt[grp].clamp(min=1e-9), vis)
-    q = es.q[rows]
-    bad = torch.zeros(n_groups, device=dev).index_add_(0, grp, torch.isnan(q).float()) > 0
-    q = torch.nan_to_num(q, nan=0.0)
-    if kind == "value":
-        score = q / ENERGY_TARGET["tau"]
-    else:
-        big = torch.full((n_groups,), -1e30, device=dev)
-        qmax = big.scatter_reduce(0, grp, q, "amax")
-        qmin = -big.scatter_reduce(0, grp, -q, "amax")
-        qn = (q - qmin[grp]) / (qmax - qmin).clamp(min=1e-6)[grp]
-        nmax = big.scatter_reduce(0, grp, n, "amax")
-        sigma = (ENERGY_TARGET["cq_visit"] + nmax[grp]) * ENERGY_TARGET["cq_scale"]
-        lp = torch.log(torch.nan_to_num(es.prior[rows], nan=1.0).clamp(min=1e-9))
-        score = lp + sigma * qn
-    t = torch.exp(group_log_softmax(score, grp, n_groups))
-    return torch.where(bad[grp], vis, t)
+    with _fp32():
+        dev = rows.device
+        n = es.visits[rows]
+        tot = torch.zeros(n_groups, device=dev).index_add_(0, grp, n)
+        vis = n / tot[grp].clamp(min=1e-9)
+        kind = ENERGY_TARGET["kind"]
+        if kind == "visits":
+            return vis
+        if kind == "smooth":
+            # LATGEN_ENERGY_SMOOTH data (2026-11-14): visits beyond the first pooled over near-duplicate turns.
+            m = torch.nan_to_num(es.sv[rows], nan=0.0).clamp(min=0.0)
+            mt = torch.zeros(n_groups, device=dev).index_add_(0, grp, m)
+            return torch.where(mt[grp] > 0, m / mt[grp].clamp(min=1e-9), vis)
+        if kind == "visits1":
+            # Without each child's first visit (its value evaluation when widening found it; user 2026-11-14, as
+            # KataGo's policy target pruning): ~half of a root's visit target was that floor over ~450 sampled turns.
+            # Groups where no child got a second visit fall back to visit shares.
+            m = (n - 1.0).clamp(min=0.0)
+            mt = torch.zeros(n_groups, device=dev).index_add_(0, grp, m)
+            return torch.where(mt[grp] > 0, m / mt[grp].clamp(min=1e-9), vis)
+        q = es.q[rows]
+        bad = torch.zeros(n_groups, device=dev).index_add_(0, grp, torch.isnan(q).float()) > 0
+        q = torch.nan_to_num(q, nan=0.0)
+        if kind == "value":
+            score = q / ENERGY_TARGET["tau"]
+        else:
+            big = torch.full((n_groups,), -1e30, device=dev)
+            qmax = big.scatter_reduce(0, grp, q, "amax")
+            qmin = -big.scatter_reduce(0, grp, -q, "amax")
+            qn = (q - qmin[grp]) / (qmax - qmin).clamp(min=1e-6)[grp]
+            nmax = big.scatter_reduce(0, grp, n, "amax")
+            sigma = (ENERGY_TARGET["cq_visit"] + nmax[grp]) * ENERGY_TARGET["cq_scale"]
+            lp = torch.log(torch.nan_to_num(es.prior[rows], nan=1.0).clamp(min=1e-9))
+            score = lp + sigma * qn
+        t = torch.exp(group_log_softmax(score, grp, n_groups))
+        return torch.where(bad[grp], vis, t)
 
 
 def energy_chunks(cnt, max_kids):
@@ -1177,44 +1456,70 @@ def energy_chunks(cnt, max_kids):
     return out
 
 
+def _energy_chunk_rows_cpu(es, gc_cpu, cc_cpu):
+    grp_cpu = torch.repeat_interleave(torch.arange(len(gc_cpu), dtype=torch.int64), cc_cpu)
+    if len(grp_cpu) == 0:
+        return grp_cpu, torch.empty(0, dtype=torch.int64)
+    first = torch.repeat_interleave(torch.cumsum(cc_cpu, 0) - cc_cpu, cc_cpu)
+    rows_cpu = es.child_cpu[torch.repeat_interleave(es.off_cpu[gc_cpu], cc_cpu) + torch.arange(len(grp_cpu), dtype=torch.int64) - first]
+    return grp_cpu, rows_cpu
+
+
+def _accum_sharpness_chunk(e, p, n, sv, cc_list, out):
+    """Accumulate the 7 sharpness read-outs over a chunk's contiguous groups on CPU (zero per-group GPU syncs)."""
+    e_c = e.float().cpu()
+    p_c = p.float().cpu()
+    n_c = n.float().cpu()
+    sv_c = torch.nan_to_num(sv, nan=0.0).float().cpu()
+    lo = 0
+    for k in cc_list:
+        if k <= 0:
+            continue
+        hi = lo + k
+        nk, pk, ek, sk = n_c[lo:hi], p_c[lo:hi], e_c[lo:hi], sv_c[lo:hi]
+        lo = hi
+        order = torch.argsort(nk, descending=True)
+        top_e = int(torch.argmax(ek))
+        top_n = int(order[0])
+        out[0] += float(pk[top_n])
+        out[1] += float(pk[order[:10]].sum())
+        out[2] += float(top_e == top_n or nk[top_e] == nk[top_n])
+        out[3] += float(pk[nk <= 1].sum())
+        out[4] += float(ek.std()) if k > 1 else 0.0
+        fam = sk >= 0.5 * sk.max()
+        out[5] += float(pk[fam].sum())
+        out[6] += float(fam[top_e])
+
+
 @torch.no_grad()
 def energy_sharpness(trunk, t2, es, g, max_kids=None):
     """Target-independent energy read-outs over groups `g` (user 2026-11-14, policy sharpness): the softmax's mass
     on the most-visited child and on the 10 most visited, how often the top energy is the most-visited child, its
     mass on children with one visit, and the energies' sd within a group. Sums over the groups (divide by len(g))."""
-    h, _ = trunk(es.x(es.root[g]))
-    cnt = es.nkids[g]
-    out = torch.zeros(7, device=g.device)
-    ranges = energy_chunks(cnt, max_kids) if max_kids else [(0, len(g))]
+    g_cpu = g.cpu() if g.device.type != "cpu" else g
+    dev = es.visits.device
+    out_np = np.zeros(7, dtype=np.float64)
+    if len(g_cpu) == 0:
+        return torch.zeros(7, device=g.device)
+    rx = es.x_cpu(es.root_cpu[g_cpu])
+    h = trunk.forward_trunk(rx) if hasattr(trunk, "forward_trunk") else trunk(rx)[0]
+    cnt_cpu = es.nkids_cpu[g_cpu]
+    ranges = energy_chunks(cnt_cpu, max_kids) if max_kids else [(0, len(g_cpu))]
     for a, b in ranges:
-        gc, cc = g[a:b], cnt[a:b]
-        grp = torch.repeat_interleave(torch.arange(b - a, device=g.device), cc)
-        first = torch.repeat_interleave(torch.cumsum(cc, 0) - cc, cc)
-        rows = es.child[torch.repeat_interleave(es.off[gc], cc) + torch.arange(len(grp), device=g.device) - first]
-        e = t2(h[a:b][grp], es.x(rows))[3][:, 1]
-        p = torch.exp(group_log_softmax(e, grp, b - a))
-        n = es.visits[rows]
-        for k in range(b - a):
-            s = grp == k
-            if not s.any():
-                continue
-            nk, pk, ek = n[s], p[s], e[s]
-            order = torch.argsort(nk, descending=True)
-            out[0] += pk[order[0]]
-            out[1] += pk[order[:10]].sum()
-            out[2] += float(torch.argmax(ek) == order[0] or nk[torch.argmax(ek)] == nk[order[0]])
-            out[3] += pk[nk <= 1].sum()
-            out[4] += ek.std() if len(ek) > 1 else 0.0
-            # Plan-family read-outs (meaningful on LATGEN_ENERGY_SMOOTH data, where sv is pooled visits): mass on
-            # children at least half as visited as the top family, and whether the top energy is one of them.
-            sk = torch.nan_to_num(es.sv[rows][s], nan=0.0)
-            fam = sk >= 0.5 * sk.max()
-            out[5] += pk[fam].sum()
-            out[6] += float(fam[torch.argmax(ek)])
-    return out
+        gc_cpu, cc_cpu = g_cpu[a:b], cnt_cpu[a:b]
+        grp_cpu, rows_cpu = _energy_chunk_rows_cpu(es, gc_cpu, cc_cpu)
+        if len(rows_cpu) == 0:
+            continue
+        grp_dev = grp_cpu.to(dev, non_blocking=True)
+        rows_dev = rows_cpu.to(dev, non_blocking=True)
+        planes, scal = es.planes_scal_cpu(rows_cpu)
+        e = t2.forward_energy(h[a:b], grp_dev, planes, scal)
+        p = torch.exp(group_log_softmax(e, grp_dev, b - a))
+        _accum_sharpness_chunk(e, p, es.visits[rows_dev], es.sv[rows_dev], cc_cpu.tolist(), out_np)
+    return torch.from_numpy(out_np.astype(np.float32)).to(g.device)
 
 
-def energy_loss(trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale=None):
+def energy_loss(trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale=None, amp_ctx=None, scaler=None):
     """Cross-entropy of the softmax over each group's children's energies
     against their targets (`energy_targets`); and its floor (the targets'
     entropy).
@@ -1224,28 +1529,58 @@ def energy_loss(trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale
     mode only BatchNorm's batch statistics differ. `backward_scale`: each
     chunk's share of backward_scale * ce is back-propagated as soon as it is
     computed, so only one chunk's activations are held, and the returned ce is
-    detached. c16 widening raised children per group from 18 to 85 (64
-    groups: 5.5k children a step, ~6.5 GB; 2026-10-14)."""
+    detached. Trunk gradients are accumulated into `h_grad` and back-propagated
+    through `trunk` ONCE after the chunk loop (exact chain rule, avoiding
+    N_chunks redundant trunk backwards). c16 widening raised children per group
+    from 18 to 85 (64 groups: 5.5k children a step, ~6.5 GB; 2026-10-14)."""
+    g_cpu = g.cpu() if g.device.type != "cpu" else g
+    dev = es.visits.device
+    if len(g_cpu) == 0:
+        z = torch.zeros((), device=dev)
+        return z, z
+    ctx = amp_ctx if amp_ctx is not None else _fp32
+    rx = es.x_cpu(es.root_cpu[g_cpu])
     with torch.set_grad_enabled(grad_trunk and torch.is_grad_enabled()):
-        h, _ = trunk(es.x(es.root[g]))
-    cnt = es.nkids[g]
-    ng = max(len(g), 1)
-    ranges = energy_chunks(cnt, max_kids) if max_kids else [(0, len(g))]
-    ce = hf = 0
-    for i, (a, b) in enumerate(ranges):
-        gc, cc = g[a:b], cnt[a:b]
-        grp = torch.repeat_interleave(torch.arange(b - a, device=g.device), cc)
-        first = torch.repeat_interleave(torch.cumsum(cc, 0) - cc, cc)
-        rows = es.child[torch.repeat_interleave(es.off[gc], cc) + torch.arange(len(grp), device=g.device) - first]
-        e = t2(h[a:b][grp], es.x(rows))[3][:, 1]
-        lp = group_log_softmax(e, grp, b - a)
-        tgt = energy_targets(es, rows, grp, b - a)
-        c_ce = -(tgt * lp).sum() / ng
-        c_hf = -(tgt * torch.log(tgt.clamp(min=1e-9))).sum() / ng
+        with ctx():
+            h = trunk.forward_trunk(rx) if hasattr(trunk, "forward_trunk") else trunk(rx)[0]
+    cnt_cpu = es.nkids_cpu[g_cpu]
+    ng = max(len(g_cpu), 1)
+    ranges = energy_chunks(cnt_cpu, max_kids) if max_kids else [(0, len(g_cpu))]
+    decouple_trunk = backward_scale is not None and grad_trunk and torch.is_grad_enabled() and h.requires_grad
+    h_grad = torch.zeros_like(h) if decouple_trunk else None
+    any_grad = False
+    ce = torch.zeros((), device=dev)
+    hf = torch.zeros((), device=dev)
+    for a, b in ranges:
+        gc_cpu, cc_cpu = g_cpu[a:b], cnt_cpu[a:b]
+        grp_cpu, rows_cpu = _energy_chunk_rows_cpu(es, gc_cpu, cc_cpu)
+        if len(rows_cpu) == 0:
+            continue
+        grp_dev = grp_cpu.to(dev, non_blocking=True)
+        rows_dev = rows_cpu.to(dev, non_blocking=True)
+        planes, scal = es.planes_scal_cpu(rows_cpu)
+        h_in = h[a:b].detach().requires_grad_(True) if decouple_trunk else h[a:b]
+        with ctx():
+            e = t2.forward_energy(h_in, grp_dev, planes, scal)
+        with _fp32():
+            lp = group_log_softmax(e, grp_dev, b - a)
+            tgt = energy_targets(es, rows_dev, grp_dev, b - a)
+            c_ce = -(tgt * lp).sum() / ng
+            c_hf = -(tgt * torch.log(tgt.clamp(min=1e-9))).sum() / ng
         if backward_scale is not None and c_ce.requires_grad:
-            (backward_scale * c_ce).backward(retain_graph=i < len(ranges) - 1)
+            loss_chunk = backward_scale * c_ce
+            if scaler is not None and scaler.is_enabled():
+                scaler.scale(loss_chunk).backward()
+            else:
+                loss_chunk.backward()
+            if decouple_trunk and h_in.grad is not None:
+                h_grad[a:b] = h_in.grad
+                any_grad = True
             c_ce = c_ce.detach()
-        ce, hf = ce + c_ce, hf + c_hf
+        ce = ce + c_ce
+        hf = hf + c_hf
+    if decouple_trunk and any_grad:
+        h.backward(h_grad)
     return ce, hf
 
 
@@ -1329,6 +1664,8 @@ def main():
     ap.add_argument("--cdf-weight", type=float, default=1.0, help="the --cdf head's loss weight (it only trains the head)")
     ap.add_argument("--kth-dump", default="", help="with --cdf2-kind kth: after training, save the held-out kids' head outputs (a, b, c, d) and their .kth targets to this .npz")
     ap.add_argument("--cdf-lr", type=float, default=1e-3, help="the --cdf head's peak learning rate")
+    ap.add_argument("--amp", choices=("auto", "bf16", "fp16", "off"), default="auto",
+                    help="mixed precision on CUDA (auto: bf16 when supported else fp16; off on CPU); losses, holdout, and ONNX export stay fp32")
     ap.add_argument("--vram-frac", type=float, default=0.7, help="cap on this process's share of GPU memory (1 = none); a full 8 GB card preceded two host crashes. 0.75 let the caching allocator hold ~4.4 GB beside 3 matches (7.9 GB total, 2026-10-14). Peak allocated grows with children per energy group: 2.8 GB at 18/group (c4 widening), 3.77 GB at 36/group (c16; 0.45 OOMed), 4.46 GB at 49/group (gen 960, with expandable segments; it OOMed at 0.6 without them). Self-play waits for training and no new match chunk starts during it, so the card holds the learner plus at most one running match")
     args = ap.parse_args()
     if not (0.0 <= args.outcome_weight <= 1.0):
@@ -1339,6 +1676,25 @@ def main():
     torch.manual_seed(args.seed)
     ENERGY_TARGET.update(kind=args.energy_target, tau=args.energy_tau)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
+    amp_mode = args.amp
+    if amp_mode == "auto":
+        if dev == "cuda":
+            amp_mode = "bf16" if torch.cuda.is_bf16_supported() else "fp16"
+        else:
+            amp_mode = "off"
+    elif dev != "cuda" and amp_mode != "off":
+        amp_mode = "off"
+    use_amp = dev == "cuda" and amp_mode != "off"
+    amp_dtype = torch.bfloat16 if amp_mode == "bf16" else torch.float16
+    if use_amp:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        print(f"amp: {amp_mode} (tf32 enabled; losses/holdout/export fp32)")
+
+    def amp_ctx():
+        return torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp)
+
+    scaler = torch.amp.GradScaler("cuda", enabled=(dev == "cuda" and amp_mode == "fp16"))
 
     def mem(stage):
         """LEARNER_MEM set: peak GPU memory since the previous stage."""
@@ -1445,6 +1801,8 @@ def main():
         if args.lview:
             extra_meta["energy_target"] = args.energy_target
             extra_meta["energy_tau"] = args.energy_tau
+        if use_amp:
+            extra_meta["amp"] = amp_mode
         with open(os.path.join(args.out, "meta.json"), "w") as f:
             json.dump(
                 meta | {"t1_arch": args.t1_arch, "arch": args.arch, "t1_from_t2": args.t1_from_t2, "lview": args.lview, "norm": _sl.NORM} | extra_meta,
@@ -1489,7 +1847,15 @@ def main():
     # Records with prior targets (any kid visits). 2026-10-26: the exclusive large-tree chain had 0.35% (harvested
     # kids carried no visits), so ~2 records per batch trained the tier-2 prior and one round broke the net.
     nk_ = recs["kids"].astype(np.int64)
-    has_prior = np.bincount(np.repeat(np.arange(len(recs)), nk_), weights=(kids["n"] > 0).astype(float), minlength=len(recs)) > 0
+    if len(recs):
+        nz = kids["n"] > 0
+        cs = np.empty(len(nz) + 1, dtype=np.int64)
+        cs[0] = 0
+        np.cumsum(nz, out=cs[1:])
+        end = np.cumsum(nk_)
+        has_prior = (cs[end] - cs[end - nk_]) > 0
+    else:
+        has_prior = np.zeros(0, bool)
     prior_share = float(has_prior.mean()) if len(recs) else 0.0
     print(f"tier-2 records with prior targets: {has_prior.sum()} of {len(recs)} ({prior_share:.1%})")
     if prior_share < args.min_prior_share and not args.teacher:
@@ -1535,9 +1901,11 @@ def main():
         assert tm.get("t1_from_t2"), "teacher's tier-1 value must be its tier-2 root value"
         ds.teacher = (Trunk(tn1).eval(), tt2.eval())
     es = ESet(root_groups(load_energy(args.data), args.energy_min_group_visits), dev) if args.lview else None
+    hoe_cpu = tre_cpu = None
     if es is not None:
-        eg = torch.arange(es.n, device=dev)
-        hoe, tre = eg[eg % args.holdout_every == 0], eg[eg % args.holdout_every != 0]
+        eg_cpu = torch.arange(es.n, dtype=torch.int64)
+        hoe_cpu, tre_cpu = eg_cpu[eg_cpu % args.holdout_every == 0], eg_cpu[eg_cpu % args.holdout_every != 0]
+        hoe, tre = hoe_cpu.to(dev), tre_cpu.to(dev)
         print(f"energy: {es.n} groups, {len(es.child)} children ({len(es.child) / max(es.n, 1):.1f}/group)")
     ds.min_support = args.min_cell_support
     dsk = None
@@ -1599,119 +1967,247 @@ def main():
         f"{ds.kqok_frac:.3f} of kids (sink-return records {(recs['sink'] == 1).mean():.3f})"
     )
 
-    def holdout():
-        # Reported in BCE whatever --value-loss trains with, so runs compare
-        # (and the *_bce_excess readouts stay BCE minus the targets' entropy).
-        # 2026-11-13 (user): also the value losses minus their targets' entropy (BCE's floor; ~0.57 of the ~0.58
-        # BCE is entropy, cap wins being worth 0.75) and as plain MSE: value_excess, node_excess, t1_excess,
-        # value_mse, node_mse, t1_mse.
-        g, saved = globals(), VALUE_LOSS
-        g["VALUE_LOSS"] = "bce"
-        try:
-            out = holdout_bce()
-            for mode, tag in (("bce_excess", "excess"), ("mse_raw", "mse")):
-                g["VALUE_LOSS"] = mode
-                out |= dict(zip((f"value_{tag}", f"node_{tag}", f"t1_{tag}"), holdout_values()))
-            return out
-        finally:
-            g["VALUE_LOSS"] = saved
+    def _val_metrics_sum(logit, y):
+        logit, y = logit.float(), y.float()
+        bce = F.binary_cross_entropy_with_logits(logit, y, reduction="sum")
+        yc = y.clamp(1e-6, 1 - 1e-6)
+        ent = -(yc * yc.log() + (1 - yc) * (1 - yc).log()).sum()
+        mse = (torch.sigmoid(logit) - y).pow(2).sum()
+        return bce.item(), (bce - ent).item(), mse.item()
 
-    def holdout_values():
-        # The tier-2 kid and node value losses and tier 1's, weighted by their target counts, in the current mode.
+    def holdout():
+        # Single-pass fp32 holdout: computes BCE, BCE-excess, and raw MSE for T2/T1/node,
+        # plus pvnet, root/outcome T1 subsets, cdf, cdf2, and energy loss + sharpness in ONE pass
+        # over ho / ho1 / hoe (eliminating 3x ho, 7x ho1, and 2x hoe redundant forward passes).
         trunk.eval()
         t2.eval()
+        ex = {}
         try:
-            with torch.no_grad():
-                v = np.zeros(3)
-                w = np.zeros(3)
+            with torch.no_grad(), _fp32():
+                # 1. Single pass over T2 holdout `ho`
+                prior_sum = h_sum = 0.0
+                n_rec = 0
+                val_bce = val_exc = val_mse = 0.0
+                node_bce = node_exc = node_mse = 0.0
+                n_val = n_node = 0
+                c2s = np.zeros(3)
+                teach = getattr(ds, "teacher", None)
+                teach_lv = getattr(ds, "teacher_lview", False)
                 for i in range(0, len(ho), 4096):
-                    _, lv, ln, _, nk, nq = losses(trunk, t2, ds, ho[i : i + 4096], counts=True)
-                    v[:2] += np.array([lv.item() * nk, ln.item() * nq])
-                    w[:2] += np.array([nk, nq])
+                    b = ho[i : i + 4096]
+                    nb = len(b)
+                    rx = ds.rx(b)
+                    h = trunk.forward_trunk(rx)
+                    nx = ds.nx(b)
+                    logit, vlog, v, _ = t2(h, nx)
+                    rec_of, kid = ds.batch(b)
+                    flat = ds.kflat[kid].long()
+                    lg = logit[rec_of, flat]
+                    vl = vlog[rec_of, flat]
+                    group = rec_of * CELLS + ds.kcell[kid].long()
+                    ng = nb * CELLS
+                    lp = group_log_softmax(lg, group, ng)
+                    if teach is not None and teach_lv:
+                        tt, tt2 = teach
+                        th = tt.forward_trunk(rx) if hasattr(tt, "forward_trunk") else tt(rx)[0]
+                        tlog, tvlog, tv, _ = tt2(th, nx)
+                        tp = torch.exp(group_log_softmax(tlog[rec_of, flat], group, ng))
+                        tkv = torch.sigmoid(tvlog[rec_of, flat].float())
+                        tnv = torch.sigmoid(tv.float())
+                        n_cells = (torch.zeros(ng, device=lg.device).index_add_(0, group, torch.ones_like(tp)) > 0).sum().clamp(min=1)
+                        h_t = -(tp * torch.log(tp.clamp(min=1e-9))).sum() / n_cells
+                        l_prior = -(tp * lp).sum() / n_cells
+                        prior_sum += l_prior.item() * nb
+                        h_sum += h_t.item() * nb
+                        n_rec += nb
+                        if len(kid):
+                            vb, ve, vm = _val_metrics_sum(vl, tkv)
+                            val_bce += vb
+                            val_exc += ve
+                            val_mse += vm
+                            n_val += len(kid)
+                        if nb:
+                            nb_, ne_, nm_ = _val_metrics_sum(v, tnv)
+                            node_bce += nb_
+                            node_exc += ne_
+                            node_mse += nm_
+                            n_node += nb
+                    elif teach is not None:
+                        tt, tt2 = teach
+                        orx = ds.orx(b)
+                        th = tt.forward_trunk(orx) if hasattr(tt, "forward_trunk") else tt(orx)[0]
+                        tlog, tvlog, tv, _ = tt2(th, ds.onx(b))
+                        oflat = ds.kcell[kid].long() * SLOTS + ds.kslot_old[kid].long()
+                        tl = tlog[rec_of, oflat]
+                        tp = torch.exp(group_log_softmax(tl, group, ng))
+                        tkv = torch.sigmoid(tvlog[rec_of, oflat].float())
+                        tnv = torch.sigmoid(tv.float())
+                        n_cells = (torch.zeros(ng, device=lg.device).index_add_(0, group, torch.ones_like(tl)) > 0).sum().clamp(min=1)
+                        h_t = -(tp * torch.log(tp.clamp(min=1e-9))).sum() / n_cells
+                        l_prior = -(tp * lp).sum() / n_cells
+                        prior_sum += l_prior.item() * nb
+                        h_sum += h_t.item() * nb
+                        n_rec += nb
+                        if len(kid):
+                            vb, ve, vm = _val_metrics_sum(vl, tkv)
+                            val_bce += vb
+                            val_exc += ve
+                            val_mse += vm
+                            n_val += len(kid)
+                        if nb:
+                            nb_, ne_, nm_ = _val_metrics_sum(v, tnv)
+                            node_bce += nb_
+                            node_exc += ne_
+                            node_mse += nm_
+                            n_node += nb
+                    else:
+                        kn = ds.kn[kid]
+                        tot = torch.zeros(ng, device=lg.device).index_add_(0, group, kn)
+                        tgt = kn / tot[group].clamp(min=1e-9)
+                        supp = torch.zeros(ng, device=lg.device).index_add_(0, group, (kn > 0).float())
+                        cell_ok = (tot > 0) & (supp >= getattr(ds, "min_support", 1))
+                        tgt = tgt * cell_ok[group]
+                        n_cells = cell_ok.sum().clamp(min=1)
+                        l_prior = -(tgt * lp).sum() / n_cells
+                        h_tgt = -(tgt * torch.log(tgt.clamp(min=1e-9))).sum() / n_cells
+                        prior_sum += l_prior.item() * nb
+                        h_sum += h_tgt.item() * nb
+                        n_rec += nb
+                        km, qm = ds.kqok[kid], ds.qok[b]
+                        kq = ds.kq[kid]
+                        nk = int(km.sum().item())
+                        nq = int(qm.sum().item())
+                        if nk > 0:
+                            vb, ve, vm = _val_metrics_sum(vl[km], kq[km])
+                            val_bce += vb
+                            val_exc += ve
+                            val_mse += vm
+                            n_val += nk
+                        if nq > 0:
+                            nb_, ne_, nm_ = _val_metrics_sum(v[qm], ds.q[b][qm])
+                            node_bce += nb_
+                            node_exc += ne_
+                            node_mse += nm_
+                            n_node += nq
+                        if cdf2 is not None:
+                            c2_l, c2_c = cdf2_terms(cdf2, t2, rec_of, flat, kq, km,
+                                                    kth=ds.kth[kid] if getattr(ds, "kth", None) is not None else None)
+                            c2s += np.array([c2_l.item() * nk, c2_c.item() * nk, nk])
+
+                # 2. Single pass over T1 holdout `ho1`
+                t1_bce = t1_exc = t1_mse = 0.0
+                pv_bce = 0.0
+                root_bce = root_ent = 0.0
+                root_cnt = 0
+                omse_sum = 0.0
+                omse_cnt = 0
+                cdf_sum = 0.0
+                use_root_v1 = isinstance(v1net, RootValue)
                 for i in range(0, len(ho1), 8192):
                     b = ho1[i : i + 8192]
-                    v[2] += t1_loss(v1net, xs1, ys1, b).item() * len(b)
-                    w[2] += len(b)
-                return (v / np.maximum(w, 1)).tolist()
+                    nb = len(b)
+                    xb = xs1.dense(b)
+                    yb = ys1[b]
+                    if use_root_v1:
+                        h1 = trunk.forward_trunk(xb)
+                        v_node, v_pos = t2.forward_root(h1, xb)
+                        v1_l = v_pos if (t2.lview and not v1net.node) else v_node
+                        pv_l = v_pos if pvnet is not None else None
+                    else:
+                        h1, v1_l = trunk(xb)
+                        pv_l = None
+                    tb, te, tm_ = _val_metrics_sum(v1_l, yb)
+                    t1_bce += tb
+                    t1_exc += te
+                    t1_mse += tm_
+                    if pv_l is not None:
+                        pv_bce += F.binary_cross_entropy_with_logits(pv_l.float(), yb.float(), reduction="sum").item()
+                    rm = vis1[b] >= args.t1_root_visits
+                    if bool(rm.any()):
+                        yr = yb[rm].float()
+                        yrc = yr.clamp(1e-6, 1 - 1e-6)
+                        root_bce += F.binary_cross_entropy_with_logits(v1_l[rm].float(), yr, reduction="sum").item()
+                        root_ent += (-(yrc * yrc.log() + (1 - yrc) * (1 - yrc).log())).sum().item()
+                        root_cnt += int(rm.sum().item())
+                    om = has_out1[b]
+                    if bool(om.any()):
+                        omse_sum += (torch.sigmoid(v1_l[om].float()) - out1[b][om].float()).pow(2).sum().item()
+                        omse_cnt += int(om.sum().item())
+                    if cdf is not None:
+                        cdf_sum += cdf_loss_from_h(cdf, h1, yb).item() * nb
+
+                n_ho1 = len(ho1)
+                y = ys1[ho1].clamp(1e-6, 1 - 1e-6)
+                h1_ent = -(y * y.log() + (1 - y) * (1 - y).log()).mean().item() if n_ho1 else 0.0
+                if root_cnt > 0:
+                    ex["t1_root_bce_excess"] = (root_bce - root_ent) / root_cnt
+                if omse_cnt > 0:
+                    ex["t1_outcome_mse"] = omse_sum / omse_cnt
+
+                # 3. Single pass over energy holdout `hoe` (loss + sharpness together)
+                if es is not None and len(hoe_cpu):
+                    ce_sum = hf_sum = 0.0
+                    sh_np = np.zeros(7, dtype=np.float64)
+                    for i in range(0, len(hoe_cpu), 128):
+                        gb_cpu = hoe_cpu[i : i + 128]
+                        he = trunk.forward_trunk(es.x_cpu(es.root_cpu[gb_cpu]))
+                        cnt_cpu = es.nkids_cpu[gb_cpu]
+                        ranges = energy_chunks(cnt_cpu, args.energy_chunk_kids) if args.energy_chunk_kids else [(0, len(gb_cpu))]
+                        for a, b_ in ranges:
+                            gc_cpu, cc_cpu = gb_cpu[a:b_], cnt_cpu[a:b_]
+                            grp_cpu, rows_cpu = _energy_chunk_rows_cpu(es, gc_cpu, cc_cpu)
+                            if len(rows_cpu) == 0:
+                                continue
+                            grp_dev = grp_cpu.to(dev, non_blocking=True)
+                            rows_dev = rows_cpu.to(dev, non_blocking=True)
+                            planes, scal = es.planes_scal_cpu(rows_cpu)
+                            e = t2.forward_energy(he[a:b_], grp_dev, planes, scal)
+                            lp = group_log_softmax(e, grp_dev, b_ - a)
+                            tgt = energy_targets(es, rows_dev, grp_dev, b_ - a)
+                            ce_sum += (-(tgt * lp).sum()).item()
+                            hf_sum += (-(tgt * torch.log(tgt.clamp(min=1e-9))).sum()).item()
+                            _accum_sharpness_chunk(e, torch.exp(lp), es.visits[rows_dev], es.sv[rows_dev], cc_cpu.tolist(), sh_np)
+                    n_hoe = len(hoe_cpu)
+                    ex |= {"energy": ce_sum / n_hoe, "energy_excess": (ce_sum - hf_sum) / n_hoe}
+                    ex |= {k: float(sh_np[j] / n_hoe) for j, k in enumerate(("e_p_top", "e_p_top10", "e_top1_agree", "e_p_one_visit", "e_sd", "e_p_topfam", "e_topfam_agree"))}
+
+                if pvnet is not None:
+                    ex["pos_value_bce_excess"] = pv_bce / max(n_ho1, 1) - h1_ent
+                if cdf2 is not None and c2s[2] > 0:
+                    ex["cdf2_loss"], ex["cdf2_cover1"] = float(c2s[0] / c2s[2]), float(c2s[1] / c2s[2])
+                if dsk is not None and len(hok):
+                    g_dict, saved_vl = globals(), VALUE_LOSS
+                    g_dict["VALUE_LOSS"] = "bce"
+                    try:
+                        acc = np.zeros(3)
+                        for i in range(0, len(hok), 2048):
+                            acc += np.array([x.item() for x in kid_rank_loss(trunk, t2, dsk, hok[i : i + 2048], args.kid_rank_tau)]) * len(hok[i : i + 2048])
+                        acc /= len(hok)
+                        ex |= {"kid_rank": float(acc[0]), "kid_abs": float(acc[1]), "kid_node": float(acc[2])}
+                    finally:
+                        g_dict["VALUE_LOSS"] = saved_vl
+                if cdf is not None and n_ho1:
+                    ex["cdf"] = cdf_sum / n_ho1
+                ex |= {
+                    "value_excess": val_exc / max(n_val, 1),
+                    "node_excess": node_exc / max(n_node, 1),
+                    "t1_excess": t1_exc / max(n_ho1, 1),
+                    "value_mse": val_mse / max(n_val, 1),
+                    "node_mse": node_mse / max(n_node, 1),
+                    "t1_mse": t1_mse / max(n_ho1, 1),
+                }
+                p_mean = prior_sum / max(n_rec, 1)
+                h_mean = h_sum / max(n_rec, 1)
+                return {
+                    "prior": p_mean,
+                    "prior_excess": p_mean - h_mean,
+                    "value": val_bce / max(n_val, 1),
+                    "node": node_bce / max(n_node, 1),
+                    "t1_bce_excess": t1_bce / max(n_ho1, 1) - h1_ent,
+                } | ex
         finally:
             trunk.train()
             t2.train()
-
-    def holdout_bce():
-        trunk.eval()
-        t2.eval()
-        out = np.zeros(5)
-        with torch.no_grad():
-            # Value losses weighted by their (masked) target counts.
-            wsum = np.zeros(4)
-            c2s = np.zeros(3)
-            for i in range(0, len(ho), 4096):
-                aux = {}
-                lp, lv, ln, h, nk, nq = losses(trunk, t2, ds, ho[i : i + 4096], counts=True, cdf2=cdf2, aux=aux)
-                if "cdf2" in aux:
-                    c2s += np.array([aux["cdf2"].item() * nk, aux["cdf2_cover"].item() * nk, nk])
-                w = np.array([len(ho[i : i + 4096]), nk, nq, len(ho[i : i + 4096])], dtype=float)
-                out[:4] += np.array([lp.item(), lv.item(), ln.item(), h.item()]) * w
-                wsum += w
-            out[:4] /= np.maximum(wsum, 1)
-            for i in range(0, len(ho1), 8192):
-                out[4] += t1_loss(v1net, xs1, ys1, ho1[i : i + 8192]).item() * len(ho1[i : i + 8192])
-            out[4] /= max(len(ho1), 1)
-            pv = 0.0
-            if pvnet is not None:
-                for i in range(0, len(ho1), 8192):
-                    pv += t1_loss(pvnet, xs1, ys1, ho1[i : i + 8192]).item() * len(ho1[i : i + 8192])
-                pv /= max(len(ho1), 1)
-            # The t1 targets' own entropy: the floor of their BCE.
-            y = ys1[ho1].clamp(1e-6, 1 - 1e-6)
-            h1 = -(y * y.log() + (1 - y) * (1 - y).log()).mean().item() if len(ho1) else 0.0
-            ex = {}
-            if len(ho1r):
-                # The same on the deepest targets alone (searched roots).
-                lr = sum(t1_loss(v1net, xs1, ys1, ho1r[i : i + 8192]).item() * len(ho1r[i : i + 8192]) for i in range(0, len(ho1r), 8192))
-                yr = ys1[ho1r].clamp(1e-6, 1 - 1e-6)
-                hr = -(yr * yr.log() + (1 - yr) * (1 - yr).log()).mean().item()
-                ex["t1_root_bce_excess"] = lr / len(ho1r) - hr
-            ho1o = ho1[has_out1[ho1]]
-            if len(ho1o):
-                omse = sum(
-                    (torch.sigmoid(v1net(xs1.dense(ho1o[i : i + 8192]))) - out1[ho1o[i : i + 8192]]).pow(2).sum().item()
-                    for i in range(0, len(ho1o), 8192)
-                )
-                ex["t1_outcome_mse"] = omse / len(ho1o)
-            if es is not None and len(hoe):
-                ce = hf = 0.0
-                for i in range(0, len(hoe), 128):
-                    c_, h_ = energy_loss(trunk, t2, es, hoe[i : i + 128], max_kids=args.energy_chunk_kids)
-                    ce += c_.item() * len(hoe[i : i + 128])
-                    hf += h_.item() * len(hoe[i : i + 128])
-                ex |= {"energy": ce / len(hoe), "energy_excess": (ce - hf) / len(hoe)}
-                sh = sum(energy_sharpness(trunk, t2, es, hoe[i : i + 128], args.energy_chunk_kids) for i in range(0, len(hoe), 128))
-                ex |= {k: (sh[j] / len(hoe)).item() for j, k in enumerate(("e_p_top", "e_p_top10", "e_top1_agree", "e_p_one_visit", "e_sd", "e_p_topfam", "e_topfam_agree"))}
-        trunk.train()
-        t2.train()
-        o = out
-        if pvnet is not None:
-            ex["pos_value_bce_excess"] = pv - h1
-        if cdf2 is not None and c2s[2] > 0:
-            ex["cdf2_loss"], ex["cdf2_cover1"] = c2s[0] / c2s[2], c2s[1] / c2s[2]
-        if dsk is not None and len(hok):
-            trunk.eval()
-            t2.eval()
-            with torch.no_grad():
-                acc = np.zeros(3)
-                for i in range(0, len(hok), 2048):
-                    acc += np.array([x.item() for x in kid_rank_loss(trunk, t2, dsk, hok[i : i + 2048], args.kid_rank_tau)]) * len(hok[i : i + 2048])
-                acc /= len(hok)
-                ex |= {"kid_rank": acc[0], "kid_abs": acc[1], "kid_node": acc[2]}
-            trunk.train()
-            t2.train()
-        if cdf is not None and len(ho1):
-            with torch.no_grad():
-                trunk.eval()
-                ex["cdf"] = sum(cdf_loss(trunk, cdf, xs1, ys1, ho1[i : i + 8192]).item() * len(ho1[i : i + 8192]) for i in range(0, len(ho1), 8192)) / len(ho1)
-                trunk.train()
-        return {"prior": o[0], "prior_excess": o[0] - o[3], "value": o[1], "node": o[2], "t1_bce_excess": o[4] - h1} | ex
 
     base = holdout()
     print("holdout before:", json.dumps(base))
@@ -1722,8 +2218,8 @@ def main():
         with torch.no_grad():
             for i in range(0, ds.n, 4096):
                 idx = all_idx[i : i + 4096]
-                h, _ = trunk(dense(ds.ract[idx], ds.rn[idx], ds.rscal[idx]))
-                _, vlog, v, _ = t2(h, dense(ds.nact[idx], ds.nn[idx], ds.nscal[idx]))
+                h = trunk.forward_trunk(ds.rx(idx))
+                _, vlog, v, _ = t2(h, ds.nx(idx))
                 rec_of, kid = ds.batch(idx)
                 nv.append(torch.sigmoid(v).cpu().numpy())
                 kv.append(torch.sigmoid(vlog[rec_of, ds.kflat[kid].long()]).cpu().numpy())
@@ -1770,12 +2266,15 @@ def main():
         groups.append({"params": list(cdf2.parameters()), "lr": args.cdf_lr})
     if rank is not None:
         groups.append({"params": list(rank.parameters()), "lr": args.cdf_lr})
-    opt = torch.optim.AdamW(groups, lr=args.lr, weight_decay=args.wd)
+    try:
+        opt = torch.optim.AdamW(groups, lr=args.lr, weight_decay=args.wd, fused=(dev == "cuda"))
+    except RuntimeError:
+        opt = torch.optim.AdamW(groups, lr=args.lr, weight_decay=args.wd)
     steps = 0 if args.average else max(int(args.epochs * len(tr) / args.batch), 1)
     if not args.average and args.steps_from == "other" and args.t2h_share > 0 and len(tr_h) and len(tr_o):
         steps = max(int(args.epochs * len(tr_o) / (args.batch * (1 - args.t2h_share))), 1)
     if args.energy_only:
-        steps = max(int(args.epochs * len(tre) / args.energy_batch), 1)
+        steps = max(int(args.epochs * len(tre_cpu) / args.energy_batch), 1)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=[g["lr"] for g in groups], total_steps=max(steps, 1), pct_start=0.05)
     trunk.train(not args.freeze_trunk)
     t2.train()
@@ -1786,30 +2285,39 @@ def main():
     if args.energy_only:
         trunk.eval()
         t2.eval()
+    bn_frozen_in_trunk = args.freeze_bn or _sl.NORM != "bn" or args.freeze_trunk
+
     def cdf_val():
-        """The --cdf / --cdf2 heads' losses on held-out records (eval mode)."""
+        """The --cdf / --cdf2 heads' losses on held-out records (eval mode, fp32)."""
         out = {}
-        with torch.no_grad():
+        with torch.no_grad(), _fp32():
             if cdf is not None and len(ho1):
                 out["cdf"] = cdf_loss(trunk, cdf, xs1, ys1, ho1[:8192]).item()
             if (cdf2 is not None or rank is not None) and len(ho):
-                mods = list(trunk.modules()) + list(t2.modules())
-                modes = [m.training for m in mods]
+                mods_ = list(trunk.modules()) + list(t2.modules())
+                modes = [m.training for m in mods_]
                 trunk.eval()
                 t2.eval()
-                aux = {}
                 hr = ho
                 if rank is not None and ds.ranks is not None:
                     # Held-out records with rank targets first (they may be a small share).
                     hm = ~torch.isnan(ds.ranks[ho, 0].float())
                     hr = torch.cat([ho[hm], ho[~hm]])
-                losses(trunk, t2, ds, hr[:2048], cdf2=cdf2, aux=aux, rank=rank)
-                for m, t in zip(mods, modes):
+                hr_sub = hr[:2048]
+                h = trunk.forward_trunk(ds.rx(hr_sub))
+                t2.last_y = t2.forward_features(h, ds.nx(hr_sub))
+                if cdf2 is not None:
+                    rec_of, kid = ds.batch(hr_sub)
+                    flat = ds.kflat[kid].long()
+                    c2_l, _ = cdf2_terms(cdf2, t2, rec_of, flat, ds.kq[kid], ds.kqok[kid],
+                                         kth=ds.kth[kid] if ds.kth is not None else None)
+                    out["cdf2"] = c2_l.item()
+                if rank is not None and ds.ranks is not None:
+                    rt = rank_terms(rank, t2, ds, hr_sub)
+                    if rt is not None:
+                        out["rank"] = rt[0].item()
+                for m, t in zip(mods_, modes):
                     m.training = t
-                if "cdf2" in aux:
-                    out["cdf2"] = aux["cdf2"].item()
-                if "rank" in aux:
-                    out["rank"] = aux["rank"].item()
         return out
 
     # Early stopping for the distribution heads: each keeps its best held-out state of this run.
@@ -1823,7 +2331,7 @@ def main():
     mods = {k: m for k, m in (("net1", net1), ("t2", t2), ("cdf", cdf), ("cdf2", cdf2), ("rank", rank)) if m is not None}
     sig = {"steps": steps, "batch": args.batch, "seed": args.seed, "lr": args.lr, "t1_arch": args.t1_arch, "arch": args.arch,
            "norm": _sl.NORM, "gpool": _sl.GPOOL, "lview_v2": lview_v2, "t1_trunk": args.t1_trunk, "outcome_weight": args.outcome_weight,
-           "energy_target": args.energy_target, "energy_tau": args.energy_tau,
+           "energy_target": args.energy_target, "energy_tau": args.energy_tau, "amp": amp_mode,
            "data": [os.path.abspath(d) for d in args.data], "t2_sub": args.t2_sub, "teacher": args.teacher}
     start = 0
     if args.ckpt_every > 0 and os.path.exists(ckpt):
@@ -1833,6 +2341,8 @@ def main():
                 m.load_state_dict(c["mods"][k])
             opt.load_state_dict(c["opt"])
             sched.load_state_dict(c["sched"])
+            if scaler.is_enabled() and c.get("scaler") is not None:
+                scaler.load_state_dict(c["scaler"])
             cdf_best = c["cdf_best"]
             # RNG states are CPU ByteTensors (map_location moved them; 2026-10-29: every resume failed).
             torch.set_rng_state(c["rng"].cpu())
@@ -1846,52 +2356,92 @@ def main():
     def save_ckpt(step):
         tmp = ckpt + ".tmp"
         torch.save({"sig": sig, "step": step, "mods": {k: m.state_dict() for k, m in mods.items()}, "opt": opt.state_dict(),
-                    "sched": sched.state_dict(), "cdf_best": cdf_best, "rng": torch.get_rng_state(),
+                    "sched": sched.state_dict(), "scaler": scaler.state_dict() if scaler.is_enabled() else None,
+                    "cdf_best": cdf_best, "rng": torch.get_rng_state(),
                     "cuda_rng": torch.cuda.get_rng_state() if torch.cuda.is_available() else None}, tmp)
         os.replace(tmp, ckpt)
 
+    use_root_v1 = isinstance(v1net, RootValue)
     t0 = time.time()
     for step in range(start, steps):
         if args.ckpt_every > 0 and step > start and step % args.ckpt_every == 0:
             save_ckpt(step)
         if args.energy_only:
             opt.zero_grad(set_to_none=True)
-            le, _ = energy_loss(trunk, t2, es, tre[torch.randint(len(tre), (args.energy_batch,), device=dev)], False,
-                                max_kids=args.energy_chunk_kids, backward_scale=1.0)
-            opt.step()
+            eg_b = tre_cpu[torch.randint(len(tre_cpu), (args.energy_batch,))]
+            le, _ = energy_loss(trunk, t2, es, eg_b, False,
+                                max_kids=args.energy_chunk_kids, backward_scale=1.0,
+                                amp_ctx=amp_ctx, scaler=scaler)
+            if scaler.is_enabled():
+                scaler.step(opt)
+                scaler.update()
+            else:
+                opt.step()
             sched.step()
             if step % max(steps // 10, 1) == 0 or step == steps - 1:
                 print(f"step {step}/{steps} energy {le.item():.4f} ({time.time() - t0:.0f}s)", flush=True)
             continue
+        opt.zero_grad(set_to_none=True)
         idx = t2_batch()
         aux2 = {}
-        lp, lv, ln, _ = losses(trunk, t2, ds, idx, grad_trunk=not (args.freeze_trunk or args.t2_detach), cdf2=cdf2, aux=aux2, rank=rank)
+        with amp_ctx():
+            lp, lv, ln, _ = losses(trunk, t2, ds, idx, grad_trunk=not (args.freeze_trunk or args.t2_detach), cdf2=cdf2, aux=aux2, rank=rank)
         lc = None
         if tv1 is not None:
             b1 = tr1[torch.randint(len(tr1), (args.t1_batch,), device=dev)]
             x1 = xs1.dense(b1)
-            with torch.no_grad():
-                y1 = torch.sigmoid(tv1(x1))
-            l1 = vloss(v1net(x1), y1)
-            if pvnet is not None:
-                l1 = l1 + vloss(pvnet(x1), y1)
+            with torch.no_grad(), amp_ctx():
+                y1 = torch.sigmoid(tv1(x1).float())
+            if use_root_v1:
+                with amp_ctx():
+                    h1 = trunk.forward_trunk(x1)
+                    v_node, v_pos = t2.forward_root(h1, x1)
+                v1_l = v_pos if (t2.lview and not v1net.node) else v_node
+                l1 = vloss(v1_l, y1)
+                if pvnet is not None:
+                    l1 = l1 + vloss(v_pos, y1)
+            else:
+                with amp_ctx():
+                    v1_l = v1net(x1)
+                l1 = vloss(v1_l, y1)
+                if pvnet is not None:
+                    with amp_ctx():
+                        l1 = l1 + vloss(pvnet(x1), y1)
         elif args.teacher:
             l1 = ds.last_root
         elif args.freeze_trunk:
             l1 = torch.zeros((), device=dev)
         else:
-            b1 = tr1[torch.randint(len(tr1), (args.t1_batch,), device=dev)] if len(tr1) else None
-            l1 = t1_loss(v1net, xs1, ys1, b1, out1, has_out1, args.outcome_weight) if len(tr1) else torch.zeros((), device=dev)
-            if pvnet is not None and len(tr1):
-                l1 = l1 + t1_loss(pvnet, xs1, ys1, b1, out1, has_out1, args.outcome_weight)
-            if cdf is not None and len(tr1):
-                lc = cdf_loss(trunk, cdf, xs1, ys1, b1)
+            if len(tr1):
+                b1 = tr1[torch.randint(len(tr1), (args.t1_batch,), device=dev)]
+                x1 = xs1.dense(b1)
+                if use_root_v1:
+                    with amp_ctx():
+                        h1 = trunk.forward_trunk(x1)
+                        v_node, v_pos = t2.forward_root(h1, x1)
+                    v1_l = v_pos if (t2.lview and not v1net.node) else v_node
+                    l1 = t1_loss_from_logit(v1_l, ys1, b1, out1, has_out1, args.outcome_weight)
+                    if pvnet is not None:
+                        l1 = l1 + t1_loss_from_logit(v_pos, ys1, b1, out1, has_out1, args.outcome_weight)
+                else:
+                    with amp_ctx():
+                        h1, v1_l = trunk(x1)
+                    l1 = t1_loss_from_logit(v1_l, ys1, b1, out1, has_out1, args.outcome_weight)
+                if cdf is not None:
+                    if bn_frozen_in_trunk:
+                        with amp_ctx():
+                            lc = cdf_loss_from_h(cdf, h1.detach(), ys1[b1])
+                    else:
+                        lc = cdf_loss(trunk, cdf, xs1, ys1, b1, x=x1)
+            else:
+                l1 = torch.zeros((), device=dev)
         le = torch.zeros((), device=dev)
-        # Before the energy loss: its chunks back-propagate as they go.
-        opt.zero_grad(set_to_none=True)
-        if es is not None and len(tre):
-            le, _ = energy_loss(trunk, t2, es, tre[torch.randint(len(tre), (args.energy_batch,), device=dev)], not (args.freeze_trunk or args.t2_detach),
-                                max_kids=args.energy_chunk_kids, backward_scale=args.energy_weight)
+        # Energy chunks back-propagate as they go (with single trunk backward at the end).
+        if es is not None and len(tre_cpu):
+            eg_b = tre_cpu[torch.randint(len(tre_cpu), (args.energy_batch,))]
+            le, _ = energy_loss(trunk, t2, es, eg_b, not (args.freeze_trunk or args.t2_detach),
+                                max_kids=args.energy_chunk_kids, backward_scale=args.energy_weight,
+                                amp_ctx=amp_ctx, scaler=scaler)
         loss = args.prior_weight * lp + args.value_weight * (lv + ln) + args.t1_weight * l1 + args.energy_weight * le
         if lc is not None:
             loss = loss + args.cdf_weight * lc
@@ -1901,11 +2451,17 @@ def main():
             loss = loss + args.cdf_weight * aux2["rank"]
         lk = None
         if dsk is not None and len(trk):
-            lk = kid_rank_loss(trunk, t2, dsk, trk[torch.randint(len(trk), (args.kid_rank_batch,), device=dev)], args.kid_rank_tau,
-                               grad_trunk=not (args.freeze_trunk or args.t2_detach))
+            with amp_ctx():
+                lk = kid_rank_loss(trunk, t2, dsk, trk[torch.randint(len(trk), (args.kid_rank_batch,), device=dev)], args.kid_rank_tau,
+                                   grad_trunk=not (args.freeze_trunk or args.t2_detach))
             loss = loss + args.kid_rank_weight * lk[0] + args.kid_abs_weight * lk[1] + args.value_weight * lk[2]
-        loss.backward()
-        opt.step()
+        if scaler.is_enabled():
+            scaler.scale(loss).backward()
+            scaler.step(opt)
+            scaler.update()
+        else:
+            loss.backward()
+            opt.step()
         sched.step()
         if step % max(steps // 10, 1) == 0 or step == steps - 1:
             cdf_s = (f" kid_rank {lk[0].item():.4f} kid_abs {lk[1].item():.4f} kid_node {lk[2].item():.4f}" if lk is not None else "") + (f" cdf {lc.item():.4f}" if lc is not None else "") + (f" cdf2 {aux2['cdf2'].item():.4f} cover {aux2['cdf2_cover'].item():.3f}" if "cdf2" in aux2 else "") + (f" rank {aux2['rank'].item():.4f} cover {aux2['rank_cover'].item():.3f}" if "rank" in aux2 else "")
@@ -1965,8 +2521,8 @@ def main():
                 losses(trunk, t2, dsb, idx)
                 if len(tr1):
                     v1net(xs1.dense(tr1[torch.randint(len(tr1), (args.t1_batch,), device=dev)]))
-                if es is not None and len(tre):
-                    energy_loss(trunk, t2, es, tre[torch.randint(len(tre), (args.energy_recal_batch or args.energy_batch,), device=dev)],
+                if es is not None and len(tre_cpu):
+                    energy_loss(trunk, t2, es, tre_cpu[torch.randint(len(tre_cpu), (args.energy_recal_batch or args.energy_batch,))],
                                 max_kids=args.energy_recal_kids or None)
         for m in bns:
             m.momentum = 0.1

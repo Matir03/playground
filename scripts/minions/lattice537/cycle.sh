@@ -286,8 +286,8 @@ LV=${LV---lview}
 T2_ARCH=${T2_ARCH:-64x4}
 EVAL_EVERY=${EVAL_EVERY:-20}
 KEEP_DATA=${KEEP_DATA:-12}
-# Item 1 (2026-11-21): --even-bid target 0.60 eliminates the 74-78% Blue bias in gate/eval matches.
-export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.60}
+# Item 1 (2026-11-21): --even-bid target 0.615 balances Yellow/Blue ~50/50 in gate/eval matches.
+export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.615}
 # Optional floor on generation numbers included in training windows (0 = no floor).
 DATA_MIN_GEN=${DATA_MIN_GEN:-0}
 mkdir -p $D/data $D/nets $D/explorer
@@ -607,7 +607,7 @@ while [ ! -f $D/STOP ]; do
   # filled the 8 GB card (the learner holds its whole window on the GPU) and
   # the GPU reset 3 times in 5 min. Self-play waits for the learner.
   sleep 2
-  while [ -f $D/training.busy ]; do sleep 5; done
+  while [ -f $D/training.busy ]; do sleep 2; done
   if [ ! -f $POOL ]; then refill $spnet $f ${POOL_MIN:-4096}; fi
   for try in 1 2; do
     rm -rf $D/data/gen$gen
