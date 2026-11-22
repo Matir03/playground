@@ -1333,6 +1333,8 @@ def main():
     args = ap.parse_args()
     if not (0.0 <= args.outcome_weight <= 1.0):
         sys.exit(f"--outcome-weight must be in [0, 1], got {args.outcome_weight}")
+    if args.energy_target == "value" and args.energy_tau <= 0.0:
+        sys.exit(f"--energy-tau must be > 0 with --energy-target value, got {args.energy_tau}")
     globals().update(VALUE_LOSS=args.value_loss, MSE_SCALE=args.mse_scale)
     torch.manual_seed(args.seed)
     ENERGY_TARGET.update(kind=args.energy_target, tau=args.energy_tau)
@@ -1440,6 +1442,9 @@ def main():
             extra_meta["t1_trunk"] = True
         if _sl.GPOOL:
             extra_meta["gpool"] = True
+        if args.lview:
+            extra_meta["energy_target"] = args.energy_target
+            extra_meta["energy_tau"] = args.energy_tau
         with open(os.path.join(args.out, "meta.json"), "w") as f:
             json.dump(
                 meta | {"t1_arch": args.t1_arch, "arch": args.arch, "t1_from_t2": args.t1_from_t2, "lview": args.lview, "norm": _sl.NORM} | extra_meta,
@@ -1818,6 +1823,7 @@ def main():
     mods = {k: m for k, m in (("net1", net1), ("t2", t2), ("cdf", cdf), ("cdf2", cdf2), ("rank", rank)) if m is not None}
     sig = {"steps": steps, "batch": args.batch, "seed": args.seed, "lr": args.lr, "t1_arch": args.t1_arch, "arch": args.arch,
            "norm": _sl.NORM, "gpool": _sl.GPOOL, "lview_v2": lview_v2, "t1_trunk": args.t1_trunk, "outcome_weight": args.outcome_weight,
+           "energy_target": args.energy_target, "energy_tau": args.energy_tau,
            "data": [os.path.abspath(d) for d in args.data], "t2_sub": args.t2_sub, "teacher": args.teacher}
     start = 0
     if args.ckpt_every > 0 and os.path.exists(ckpt):

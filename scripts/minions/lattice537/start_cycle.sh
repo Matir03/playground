@@ -44,6 +44,9 @@ LVIEW_V2=${LVIEW_V2:-1}
 GPOOL=${GPOOL:-1}
 T1_TRUNK=${T1_TRUNK:-1}
 OUTCOME_WEIGHT=${OUTCOME_WEIGHT:-0.2}
+# Clean Boltzmann bp=16 energy targets: softmax(Q / tau) over searched root children (t1e q values).
+ENERGY_TARGET=${ENERGY_TARGET:-value}
+ENERGY_TAU=${ENERGY_TAU:-0.05}
 if [ -z "${LEARN_FLAGS+x}" ]; then
   LEARN_FLAGS="--lview"
   if [ "$LVIEW_V2" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --lview-v2"; fi
@@ -56,7 +59,7 @@ if [ -z "${LEARN_FLAGS+x}" ]; then
   if [ "$OUTCOME_WEIGHT" != 0 ] && [ "$OUTCOME_WEIGHT" != "0.0" ]; then
     LEARN_FLAGS="$LEARN_FLAGS --outcome-weight $OUTCOME_WEIGHT"
   fi
-  LEARN_FLAGS="$LEARN_FLAGS --energy-weight 0.2 --energy-min-group-visits 800 --cdf --cdf2 --value-loss mse --freeze-bn"
+  LEARN_FLAGS="$LEARN_FLAGS --energy-weight 0.2 --energy-target $ENERGY_TARGET --energy-tau $ENERGY_TAU --energy-min-group-visits 800 --cdf --cdf2 --value-loss mse --freeze-bn"
 fi
 export LEARN_FLAGS
 # 2026-10-14 23:45 (user): tier-2 phase descents per node 128 -> 512 (budget 16000 expansions).
