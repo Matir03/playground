@@ -47,6 +47,10 @@ GPOOL=${GPOOL:-1}
 T1_TRUNK=${T1_TRUNK:-0}
 OUTCOME_WEIGHT=${OUTCOME_WEIGHT:-0.2}
 # Clean Boltzmann bp=16 energy targets: softmax(Q / tau) over searched root children (t1e q values).
+# Empirical 2026-11-22 (1,280 calibrated games on gen1376 across orig/eboltz/ebvneg/epair & ftemp 0.65..2.5):
+# fv=2 scored 609-668-3 (0.477 +- 0.014, -1.64 SE) vs fv=0 while costing +5-30% search time & ~50% train FLOPs.
+# Default ENERGY_WEIGHT=0 & FRAC_VISITS=0 (both env-overridable; ehead & --energy-arch conv3x3_pool stay supported).
+ENERGY_WEIGHT=${ENERGY_WEIGHT:-0}
 ENERGY_TARGET=${ENERGY_TARGET:-value}
 ENERGY_TAU=${ENERGY_TAU:-0.05}
 # Mixed precision on CUDA (auto: bf16 when supported else fp16; losses/holdout/ONNX stay fp32).
@@ -63,7 +67,7 @@ if [ -z "${LEARN_FLAGS+x}" ]; then
   if [ "$OUTCOME_WEIGHT" != 0 ] && [ "$OUTCOME_WEIGHT" != "0.0" ]; then
     LEARN_FLAGS="$LEARN_FLAGS --outcome-weight $OUTCOME_WEIGHT"
   fi
-  LEARN_FLAGS="$LEARN_FLAGS --energy-weight 0.2 --energy-target $ENERGY_TARGET --energy-tau $ENERGY_TAU --energy-min-group-visits 800 --cdf --cdf2 --value-loss mse --freeze-bn --amp $AMP"
+  LEARN_FLAGS="$LEARN_FLAGS --energy-weight $ENERGY_WEIGHT --energy-target $ENERGY_TARGET --energy-tau $ENERGY_TAU --energy-min-group-visits 800 --cdf --cdf2 --value-loss mse --freeze-bn --amp $AMP"
 fi
 export LEARN_FLAGS
 # 2026-10-14 23:45 (user): tier-2 phase descents per node 128 -> 512 (budget 16000 expansions).
@@ -145,8 +149,9 @@ T2_EXP_CREDIT=${T2_EXP_CREDIT:-1}
 T2_KEEP_TAKEN_RETURNS=${T2_KEEP_TAKEN_RETURNS:-1}
 PRI_DENOM_CAP=${PRI_DENOM_CAP:-256}
 CANON_SPAWNS=${CANON_SPAWNS:-0}
-# Fractional visits (fv=2 uses energy softmax pi') + fast guided mutants (fmut3_g15_50: +2.40 SE in verdict_sel_deep_p16):
-FRAC_VISITS=${FRAC_VISITS:-2}
+# Fractional visits off by default (2026-11-22: fv=2 scored 0.477 +- 0.014 over 1,280 games vs fv=0);
+# fast guided mutants ON (fmut3_g15_50: +2.40 SE in verdict_sel_deep_p16):
+FRAC_VISITS=${FRAC_VISITS:-0}
 FRAC_TEMP=${FRAC_TEMP:-1}
 MUTANT_P=${MUTANT_P:-0.5}
 MUTANT_FAST=${MUTANT_FAST:-1}
