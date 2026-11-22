@@ -40,10 +40,12 @@ use std::env;
 use std::fs::OpenOptions;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::Write;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use foldhash::quality::FixedState;
@@ -53,8 +55,8 @@ use rand_chacha::ChaCha8Rng;
 use serde_json::json;
 
 use crate::lattice::{
-    necro_kill, noisy_pick, ExpandReq, Key, Kind, KthMode, Lattice, LatticeEval, Need, Rooted,
-    RootedParams, T2Record, Walk, WalkParams, NONE,
+    necro_kill, noisy_pick, ExpandReq, Key, Kind, KthMode, Lattice, LatticeEval, Need, Pending,
+    Rooted, RootedParams, T2Record, Trunk, Walk, WalkParams, NONE,
 };
 use crate::lattice_ort::eval_lview_v2_opt;
 use crate::lattice_ui::{board_hex, post_position, turn_label};
@@ -624,6 +626,9 @@ enum Task {
         r: Rooted,
         /// (2026-11-10) Twin mode (`LATTICE_ROOTED_TWIN`): the queued node's id and this search's descents in flight.
         tw: Option<(u64, usize)>,
+        /// Remaining queued keys for the same turn start (`lat.start`), run sequentially in this slot
+        /// so `lat.trunk` and `T2Cache` entries stay hot without concurrent miss races.
+        group_keys: Vec<Key>,
     },
     /// Anchored turn choice: the rooted search whose turns the played turn
     /// is drawn from; `fallback` (the turn picked from the full search,
@@ -1008,6 +1013,13 @@ fn lat_of(task: &Task, t1: u32) -> &Lattice {
     }
 }
 
+/// Queued rooted searches sharing one turn start (`start`), processed sequentially in a single worker slot
+/// to reuse the turn start's Tier-1 `Trunk` and keep `T2Cache` entries hot.
+struct RootedGroup {
+    start: StepState,
+    keys: Vec<Key>,
+}
+
 struct Worker<'a> {
     cfg: &'a GenConfig,
     c: &'a GenCounters,
@@ -1049,6 +1061,10 @@ struct Worker<'a> {
     /// The tier-2 phase's queue (turn start, node), and when it stops
     /// starting searches.
     rooted_q: Option<&'a Mutex<Vec<(StepState, Key)>>>,
+    /// Grouped rooted queue (by turn start) used by `rooted_phase` for trunk + `T2Cache` locality.
+    rooted_groups: Option<&'a Mutex<Vec<RootedGroup>>>,
+    /// Remaining unstarted rooted keys across all groups (for progress & dropped accounting).
+    rooted_left: Option<&'a AtomicU64>,
     /// Twin searches waiting to start, the next node id, and the twin log (`LATTICE_ROOTED_TWIN`).
     twin: Vec<Task>,
     wid: usize,
@@ -1762,7 +1778,12 @@ impl Worker<'_> {
                 };
                 Ok(Next::Replace(vec![next]))
             }
-            Task::Rooted { lat, r, tw } => {
+            Task::Rooted {
+                lat,
+                r,
+                tw,
+                group_keys,
+            } => {
                 let mut needs = Vec::new();
                 let twin_params = tw.filter(|t| t.1 != self.cfg.rooted.inflight).map(|t| {
                     let mut p = self.cfg.rooted.clone();
@@ -1786,9 +1807,8 @@ impl Worker<'_> {
                     ));
                 }
                 if let (Some((id, inf)), Some(w)) = (*tw, self.twin_w.as_mut()) {
-                    use std::io::Write;
                     let rec = r.record.as_ref();
-                    let j = serde_json::json!({
+                    let j = json!({
                         "id": id,
                         "w": self.wid,
                         "inflight": inf,
@@ -1800,7 +1820,8 @@ impl Worker<'_> {
                     writeln!(w, "{j}")?;
                     if inf != self.cfg.rooted.inflight {
                         // a twin: only its log line, no training records
-                        return Ok(Next::Replace(self.next_rooted()?.into_iter().collect()));
+                        let next = self.next_rooted_after(lat, group_keys)?;
+                        return Ok(Next::Replace(next.into_iter().collect()));
                     }
                 }
                 self.c.rooted_done.fetch_add(1, Relaxed);
@@ -1823,7 +1844,6 @@ impl Worker<'_> {
                     if g.t2_seen % self.cfg.game_log_t2_every.max(1)
                         == 1 % self.cfg.game_log_t2_every.max(1)
                     {
-                        use std::io::Write;
                         writeln!(g.t2, "{}", t2_json(&lat.start, rec, r.record_mean.as_ref()))?;
                     }
                 }
@@ -1851,10 +1871,18 @@ impl Worker<'_> {
                     // next one when it ends (no pile-up of passes).
                     let mut next: Vec<Task> = Vec::new();
                     if self.cfg.rank_visits == 0 || sinks.is_empty() {
-                        next.extend(self.next_rooted()?);
+                        next.extend(self.next_rooted_after(lat, group_keys)?);
                     } else {
+                        if !group_keys.is_empty() {
+                            if let Some(gs) = self.rooted_groups {
+                                gs.lock().unwrap().push(RootedGroup {
+                                    start: lat.start.clone(),
+                                    keys: mem::take(group_keys),
+                                });
+                            }
+                        }
                         let start = lat.start.clone();
-                        let lat = std::mem::replace(lat, Lattice::new(start.clone())?);
+                        let lat = mem::replace(lat, Lattice::new(start.clone())?);
                         let mut turns: Vec<(u32, f32)> = Vec::new();
                         for &(sk, v) in &sinks {
                             if !turns.iter().any(|t| t.0 == sk) {
@@ -1903,42 +1931,67 @@ impl Worker<'_> {
                 if let (Some(rec), Some(w)) = (r.record_mean.take(), self.t2m.as_mut()) {
                     encode_t2(&lat.start, &rec, w, self.cfg.lview, self.lview_v2)?;
                 }
-                Ok(Next::Replace(self.next_rooted()?.into_iter().collect()))
+                let next = self.next_rooted_after(lat, group_keys)?;
+                Ok(Next::Replace(next.into_iter().collect()))
             }
         }
     }
 
-    /// The tier-2 phase's next search: the next queued node reachable in a
-    /// fresh lattice of its turn (None: the queue is empty or time is up).
-    fn next_rooted(&mut self) -> Result<Option<Task>> {
-        let Some(q) = self.rooted_q else {
-            return Ok(None);
-        };
-        if let Some(t) = self.twin.pop() {
-            return Ok(Some(t));
+    /// Build a fresh rooted lattice for `s` with all configured tier-2 search flags and optional cached `trunk`.
+    fn make_rooted_lattice(&self, s: StepState, trunk: Option<Trunk>) -> Result<Lattice> {
+        let mut lat = Lattice::new(s)?;
+        lat.quick = self.cfg.t1.quick;
+        lat.quick_stages = self.cfg.t1.quick_stages;
+        lat.value_prior_tau = self.cfg.t1.t2_value_prior_tau;
+        lat.puct_temp = self.cfg.t1.t2_puct_temp;
+        lat.puct_cool = self.cfg.t1.t2_puct_cool;
+        lat.var_order = self.cfg.t1.t2_var_order;
+        lat.combat_split = self.cfg.t1.combat_split;
+        lat.r_synergy = self.cfg.t1.t2_r_synergy;
+        lat.exp_credit = self.cfg.t1.t2_exp_credit;
+        lat.ply_dedup = self.cfg.t1.ply_dedup;
+        lat.quick_visited_plain = self.cfg.t1.quick_visited_plain;
+        lat.inhibit_repeats = self.cfg.t1.t2_inhibit;
+        lat.spawn_inherit_buy_eval = self.cfg.t1.t2_spawn_buy_eval;
+        lat.keep_taken_returns = self.cfg.t1.t2_keep_taken_returns;
+        lat.canon_spawns = self.cfg.t1.canon_spawns;
+        lat.incremental = true;
+        lat.trunk = trunk;
+        Ok(lat)
+    }
+
+    /// Continue with the next key in the same turn-start group (reusing `lat.trunk`), or pop a new group.
+    fn next_rooted_after(
+        &mut self,
+        lat: &mut Lattice,
+        group_keys: &mut Vec<Key>,
+    ) -> Result<Option<Task>> {
+        if !group_keys.is_empty() {
+            let start = lat.start.clone();
+            let trunk = lat.trunk.take();
+            let keys = mem::take(group_keys);
+            if let Some(t) = self.start_rooted_from_group(start, keys, trunk)? {
+                return Ok(Some(t));
+            }
         }
-        loop {
+        self.next_rooted()
+    }
+
+    /// Pop keys from one turn-start group sequentially, reusing `trunk` across all keys in the group.
+    fn start_rooted_from_group(
+        &mut self,
+        start: StepState,
+        mut group_keys: Vec<Key>,
+        trunk: Option<Trunk>,
+    ) -> Result<Option<Task>> {
+        while let Some(key) = group_keys.pop() {
             if self.deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(None);
             }
-            let Some((s, key)) = q.lock().unwrap().pop() else {
-                return Ok(None);
-            };
-            let mut lat = Lattice::new(s)?;
-            lat.quick = self.cfg.t1.quick;
-            lat.quick_stages = self.cfg.t1.quick_stages;
-            lat.value_prior_tau = self.cfg.t1.t2_value_prior_tau;
-            lat.puct_temp = self.cfg.t1.t2_puct_temp;
-            lat.puct_cool = self.cfg.t1.t2_puct_cool;
-            lat.var_order = self.cfg.t1.t2_var_order;
-            lat.combat_split = self.cfg.t1.combat_split;
-            lat.r_synergy = self.cfg.t1.t2_r_synergy;
-            lat.exp_credit = self.cfg.t1.t2_exp_credit;
-            lat.ply_dedup = self.cfg.t1.ply_dedup;
-            lat.quick_visited_plain = self.cfg.t1.quick_visited_plain;
-            lat.inhibit_repeats = self.cfg.t1.t2_inhibit;
-            lat.spawn_inherit_buy_eval = self.cfg.t1.t2_spawn_buy_eval;
-            lat.incremental = true;
+            if let Some(left) = self.rooted_left {
+                left.fetch_sub(1, Relaxed);
+            }
+            let mut lat = self.make_rooted_lattice(start.clone(), trunk.clone())?;
             if lat.terminal.is_some() {
                 continue;
             }
@@ -1950,26 +2003,13 @@ impl Worker<'_> {
                         self.twin_n += 1;
                         tw = Some((id, self.cfg.rooted.inflight));
                         for &inf in infs {
-                            let mut l2 = Lattice::new(lat.start.clone())?;
-                            l2.quick = lat.quick;
-                            l2.quick_stages = lat.quick_stages;
-                            l2.value_prior_tau = lat.value_prior_tau;
-                            l2.puct_temp = lat.puct_temp;
-                            l2.puct_cool = lat.puct_cool;
-                            l2.var_order = lat.var_order;
-                            l2.combat_split = lat.combat_split;
-                            l2.r_synergy = lat.r_synergy;
-                            l2.exp_credit = lat.exp_credit;
-                            l2.ply_dedup = lat.ply_dedup;
-                            l2.quick_visited_plain = lat.quick_visited_plain;
-                            l2.inhibit_repeats = lat.inhibit_repeats;
-                            l2.spawn_inherit_buy_eval = lat.spawn_inherit_buy_eval;
-                            l2.incremental = true;
+                            let mut l2 = self.make_rooted_lattice(start.clone(), trunk.clone())?;
                             if let Some(at2) = l2.reach(key)? {
                                 self.twin.push(Task::Rooted {
                                     lat: l2,
                                     r: Rooted::new(at2),
                                     tw: Some((id, inf)),
+                                    group_keys: Vec::new(),
                                 });
                             }
                         }
@@ -1978,6 +2018,74 @@ impl Worker<'_> {
                         lat,
                         r: Rooted::new(at),
                         tw,
+                        group_keys,
+                    }));
+                }
+                None => {
+                    self.c.rooted_unreached.fetch_add(1, Relaxed);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The tier-2 phase's next search: the next queued node reachable in a
+    /// fresh lattice of its turn (None: the queue is empty or time is up).
+    fn next_rooted(&mut self) -> Result<Option<Task>> {
+        if let Some(t) = self.twin.pop() {
+            return Ok(Some(t));
+        }
+        if let Some(gs) = self.rooted_groups {
+            loop {
+                if self.deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Ok(None);
+                }
+                let Some(grp) = gs.lock().unwrap().pop() else {
+                    return Ok(None);
+                };
+                if let Some(t) = self.start_rooted_from_group(grp.start, grp.keys, None)? {
+                    return Ok(Some(t));
+                }
+            }
+        }
+        let Some(q) = self.rooted_q else {
+            return Ok(None);
+        };
+        loop {
+            if self.deadline.is_some_and(|d| Instant::now() >= d) {
+                return Ok(None);
+            }
+            let Some((s, key)) = q.lock().unwrap().pop() else {
+                return Ok(None);
+            };
+            let mut lat = self.make_rooted_lattice(s, None)?;
+            if lat.terminal.is_some() {
+                continue;
+            }
+            match lat.reach(key)? {
+                Some(at) => {
+                    let mut tw = None;
+                    if let Some(infs) = rooted_twin() {
+                        let id = self.twin_n * 64 + self.wid as u64;
+                        self.twin_n += 1;
+                        tw = Some((id, self.cfg.rooted.inflight));
+                        for &inf in infs {
+                            let mut l2 = self.make_rooted_lattice(lat.start.clone(), None)?;
+                            if let Some(at2) = l2.reach(key)? {
+                                self.twin.push(Task::Rooted {
+                                    lat: l2,
+                                    r: Rooted::new(at2),
+                                    tw: Some((id, inf)),
+                                    group_keys: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                    return Ok(Some(Task::Rooted {
+                        lat,
+                        r: Rooted::new(at),
+                        tw,
+                        group_keys: Vec::new(),
                     }));
                 }
                 None => {
@@ -2008,7 +2116,16 @@ impl Worker<'_> {
                 self.feed(&mut grp.tasks, f)?;
             }
             if !grp.tasks.is_empty() {
-                grp.inflight = Some(self.submit_round(&mut grp.tasks, &mut grp.deferred, eval)?);
+                let f = self.submit_round(&mut grp.tasks, &mut grp.deferred, eval)?;
+                grp.idle = f.idle;
+                grp.inflight = Some(f);
+            } else {
+                grp.idle = false;
+            }
+            if groups.iter().all(|x| x.tasks.is_empty() || x.idle)
+                && groups.iter().any(|x| x.idle)
+            {
+                thread::sleep(Duration::from_micros(250));
             }
             g = (g + 1) % p;
         }
@@ -3172,21 +3289,7 @@ impl Worker<'_> {
             }
         }
         // From scratch, as the rooted phase searches.
-        let mut fresh = Lattice::new(lat.start.clone())?;
-        fresh.quick = self.cfg.t1.quick;
-        fresh.quick_stages = self.cfg.t1.quick_stages;
-        fresh.value_prior_tau = self.cfg.t1.t2_value_prior_tau;
-        fresh.puct_temp = self.cfg.t1.t2_puct_temp;
-        fresh.puct_cool = self.cfg.t1.t2_puct_cool;
-        fresh.var_order = self.cfg.t1.t2_var_order;
-        fresh.combat_split = self.cfg.t1.combat_split;
-        fresh.r_synergy = self.cfg.t1.t2_r_synergy;
-        fresh.exp_credit = self.cfg.t1.t2_exp_credit;
-        fresh.ply_dedup = self.cfg.t1.ply_dedup;
-        fresh.quick_visited_plain = self.cfg.t1.quick_visited_plain;
-        fresh.inhibit_repeats = self.cfg.t1.t2_inhibit;
-        fresh.spawn_inherit_buy_eval = self.cfg.t1.t2_spawn_buy_eval;
-        fresh.incremental = true;
+        let mut fresh = self.make_rooted_lattice(lat.start.clone(), lat.trunk.clone())?;
         if fresh.terminal.is_some() {
             return Ok(None);
         }
@@ -3644,7 +3747,16 @@ impl Worker<'_> {
                 self.feed(&mut grp.tasks, f)?;
             }
             if !grp.tasks.is_empty() {
-                grp.inflight = Some(self.submit_round(&mut grp.tasks, &mut grp.deferred, eval)?);
+                let f = self.submit_round(&mut grp.tasks, &mut grp.deferred, eval)?;
+                grp.idle = f.idle;
+                grp.inflight = Some(f);
+            } else {
+                grp.idle = false;
+            }
+            if groups.iter().all(|x| x.tasks.is_empty() || x.idle)
+                && groups.iter().any(|x| x.idle)
+            {
+                thread::sleep(Duration::from_micros(250));
             }
             g = (g + 1) % n;
         }
@@ -3880,6 +3992,21 @@ impl Worker<'_> {
             };
             states.push(s);
         }
+        // Idle deferred-only round (`LATTICE_T1_HOLD_IDLE=1`): skip empty `eval.submit` and signal caller to yield.
+        if ex_reqs.is_empty() && states.is_empty() && cpu_outs.is_empty() && !deferred.is_empty() {
+            self.c
+                .cpu_ns
+                .fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+            return Ok(InFlight {
+                pending: Pending::ready(Ok((Vec::new(), Vec::new()))),
+                reqs,
+                ex_idx,
+                val_idx,
+                en_idx,
+                kids: 0,
+                idle: true,
+            });
+        }
         let pending = eval.submit(&ex_reqs, &states)?;
         drop(ex_reqs);
         drop(states);
@@ -3903,11 +4030,15 @@ impl Worker<'_> {
             val_idx,
             en_idx,
             kids,
+            idle: false,
         })
     }
 
     /// Wait for a submitted call and hand its results to the tasks.
     fn feed(&mut self, tasks: &mut [Task], f: InFlight) -> Result<()> {
+        if f.idle {
+            return Ok(());
+        }
         let t1 = Instant::now();
         let (outs, vals) = f.pending.wait()?;
         let t2 = Instant::now();
@@ -4000,6 +4131,8 @@ struct Group {
     inflight: Option<InFlight>,
     /// Tier-1 sink value requests held back for a bigger tier-1 batch ([`t1_batch`]): (task, request, since).
     deferred: Vec<(usize, Req, Instant)>,
+    /// True when the latest `submit_round` sent nothing because all work is deferred on `t1_batch`.
+    idle: bool,
 }
 
 /// Tier-1 batching (2026-11-04): a group holds its tier-1 sink value requests until it has `LATTICE_T1_MIN` of them
@@ -4068,6 +4201,7 @@ struct InFlight {
     /// (outputs after the expansions').
     en_idx: Vec<usize>,
     kids: usize,
+    idle: bool,
 }
 
 /// The bid at which the tier-1 values rate the opening even (as
@@ -4373,6 +4507,8 @@ fn make_worker<'a>(
         collect: None,
         pool: None,
         rooted_q: None,
+        rooted_groups: None,
+        rooted_left: None,
         twin: Vec::new(),
         wid: w,
         twin_n: 0,
@@ -5132,7 +5268,7 @@ fn rooted_phase(
     t1_dir: &Path,
     t2_dir: &Path,
 ) -> Result<()> {
-    let n = {
+    let (n, groups_vec) = {
         let mut v = q.lock().unwrap();
         v.shuffle(&mut ChaCha8Rng::seed_from_u64(cfg.seed ^ 0x7007));
         if cfg.rooted_per_t1 > 0.0 {
@@ -5145,24 +5281,48 @@ fn rooted_phase(
             );
             v.truncate(want);
         }
-        // The same turn start's searches together (in random start order):
-        // they share nodes, which the tier-2 cache then still holds. The
-        // nodes searched are the same either way.
-        let fp = |s: &StepState| {
-            let mut h = FixedState::with_seed(cfg.seed).build_hasher();
-            let mut act = Vec::new();
-            let mut sc = [0f32; N_SCALARS];
-            node_features_ver(s, lview_v2, &mut act, &mut sc);
-            act.hash(&mut h);
-            sc.map(f32::to_bits).hash(&mut h);
-            h.finish()
-        };
-        v.sort_by_cached_key(|(s, _)| fp(s));
-        v.len()
+        // Group searches sharing the same turn start together (in deterministic random start order)
+        // so each worker slot runs a turn start's nodes sequentially: reusing `lat.trunk` across all
+        // searches of that turn start and keeping `T2Cache` entries hot without concurrent miss races.
+        let hasher = FixedState::with_seed(cfg.seed);
+        v.sort_by_cached_key(|(s, _)| {
+            let bk = s.base.key();
+            let mut h = hasher.build_hasher();
+            bk.hash(&mut h);
+            s.flipped.hash(&mut h);
+            s.salt.hash(&mut h);
+            (h.finish(), bk, s.flipped, s.salt)
+        });
+        let total = v.len();
+        let mut groups: Vec<RootedGroup> = Vec::new();
+        for (s, key) in v.drain(..) {
+            let same = groups.last().is_some_and(|g| {
+                g.start.flipped == s.flipped
+                    && g.start.salt == s.salt
+                    && g.start.base.key() == s.base.key()
+            });
+            if same {
+                groups.last_mut().expect("nonempty").keys.push(key);
+            } else {
+                groups.push(RootedGroup {
+                    start: s,
+                    keys: vec![key],
+                });
+            }
+        }
+        // Shallowest keys popped first (highest commitment count at front, lowest at back for `.pop()`)
+        // so upper-subtree expansions warm `T2Cache` for deeper nodes of the same turn start.
+        for g in &mut groups {
+            g.keys.sort_by(|a, b| b.mask.count_ones().cmp(&a.mask.count_ones()));
+        }
+        (total, groups)
     };
+    let n_groups = groups_vec.len();
+    let rooted_groups = Mutex::new(groups_vec);
+    let rooted_left = AtomicU64::new(n as u64);
     let t0 = Instant::now();
     let deadline =
-        (cfg.rooted_secs > 0.0).then(|| t0 + std::time::Duration::from_secs_f64(cfg.rooted_secs));
+        (cfg.rooted_secs > 0.0).then(|| t0 + Duration::from_secs_f64(cfg.rooted_secs));
     let (ex0, va0, t2_0) = (
         c.expansions.load(Relaxed),
         c.values.load(Relaxed),
@@ -5182,7 +5342,7 @@ fn rooted_phase(
     let cache0 = crate::lattice_ort::t2_cache_snapshot();
     crate::lattice_ort::T2_CACHE_ON.store(true, Relaxed);
     eprintln!(
-        "  tier-2 phase: {n} nodes queued, {} searches per worker, n {} (min {} per kid), {}",
+        "  tier-2 phase: {n} nodes queued ({n_groups} turn-start groups), {} searches per worker, n {} (min {} per kid), {}",
         cfg.rooted_tasks,
         cfg.rooted.n,
         cfg.rooted.min_per_kid,
@@ -5192,14 +5352,17 @@ fn rooted_phase(
             "no time limit".to_string()
         }
     );
-    let res: Vec<Result<()>> = std::thread::scope(|sc| {
+    let res: Vec<Result<()>> = thread::scope(|sc| {
         let hs: Vec<_> = (0..cfg.workers)
             .map(|w| {
                 let eval = eval.clone();
+                let rooted_groups = &rooted_groups;
+                let rooted_left = &rooted_left;
                 sc.spawn(move || {
                     // Writer tags after the self-play workers' and openers'.
                     let mut wk = make_worker(cfg, bid, lview_v2, 1000 + w, t1_dir, t2_dir, c);
-                    wk.rooted_q = Some(q);
+                    wk.rooted_groups = Some(rooted_groups);
+                    wk.rooted_left = Some(rooted_left);
                     wk.deadline = deadline;
                     wk.rooted_phase(eval.as_ref())
                 })
@@ -5207,7 +5370,7 @@ fn rooted_phase(
             .collect();
         let mut last = Instant::now();
         loop {
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            thread::sleep(Duration::from_millis(500));
             let done = hs.iter().all(|h| h.is_finished());
             if last.elapsed().as_secs_f64() >= 10.0 || done {
                 last = Instant::now();
@@ -5217,7 +5380,7 @@ fn rooted_phase(
                     c.rooted_done.load(Relaxed),
                     c.rooted_done.load(Relaxed) as f64 / el.max(1e-9),
                     c.t2_records.load(Relaxed) - t2_0,
-                    q.lock().unwrap().len(),
+                    rooted_left.load(Relaxed),
                     c.rooted_unreached.load(Relaxed),
                     c.rooted_abandoned.load(Relaxed),
                     c.rank_passes.load(Relaxed),
@@ -5295,7 +5458,7 @@ fn rooted_phase(
             a[9] / a[5]
         );
     }
-    let dropped = q.lock().unwrap().len();
+    let dropped = rooted_left.load(Relaxed);
     if dropped > 0 {
         eprintln!("  tier-2 phase: time up, {dropped} nodes dropped");
     }
@@ -5368,10 +5531,11 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use anyhow::Result;
+    use half::f16;
 
     use super::{
         generate, make_worker, outcome_z, save_pool, terminal_winner_turn, GenConfig, GenCounters,
-        Task, E_REC_BYTES, T2_KID_BYTES, T2_REC_BYTES,
+        RootedGroup, Task, E_REC_BYTES, T2_KID_BYTES, T2_REC_BYTES,
     };
     use crate::game::{MinionsState, MAX_TURNS};
     use crate::lattice::tests::HashLatticeEval;
@@ -5780,5 +5944,62 @@ mod tests {
             }
         }
         assert!(with_target >= 2);
+    }
+
+    #[test]
+    fn rooted_grouping_trunk_reuse_and_flags() {
+        let td = tempdir().unwrap();
+        let mut cfg = base_cfg(td.path().to_path_buf());
+        cfg.t1.t2_spawn_buy_eval = true;
+        cfg.t1.t2_keep_taken_returns = true;
+        cfg.t1.canon_spawns = true;
+        let t1_dir = cfg.out.join("t1");
+        let t2_dir = cfg.out.join("t2");
+        fs::create_dir_all(&t1_dir).unwrap();
+        fs::create_dir_all(&t2_dir).unwrap();
+        let c = GenCounters::default();
+        let start = StepState::begin(&MinionsState::with_bid(3), 77);
+        let groups = Mutex::new(vec![RootedGroup {
+            start: start.clone(),
+            keys: vec![Key::default(), Key::default()],
+        }]);
+        let left = AtomicU64::new(2);
+        let mut wk = make_worker(&cfg, 3, true, 0, &t1_dir, &t2_dir, &c);
+        wk.rooted_groups = Some(&groups);
+        wk.rooted_left = Some(&left);
+
+        let (mut lat1, mut gk1) = match wk.next_rooted().unwrap().expect("first rooted task") {
+            Task::Rooted {
+                lat, group_keys, ..
+            } => (lat, group_keys),
+            _ => panic!("expected Task::Rooted"),
+        };
+        assert!(lat1.spawn_inherit_buy_eval);
+        assert!(lat1.keep_taken_returns);
+        assert!(lat1.canon_spawns);
+        assert_eq!(gk1.len(), 1);
+        assert_eq!(left.load(Relaxed), 1);
+
+        let fake_trunk: Arc<[f16]> = Arc::from([f16::from_f32(1.0); 4]);
+        lat1.trunk = Some(fake_trunk.clone());
+        let (lat2, gk2) = match wk
+            .next_rooted_after(&mut lat1, &mut gk1)
+            .unwrap()
+            .expect("second rooted task in same group")
+        {
+            Task::Rooted {
+                lat, group_keys, ..
+            } => (lat, group_keys),
+            _ => panic!("expected Task::Rooted"),
+        };
+        assert!(gk2.is_empty());
+        assert_eq!(left.load(Relaxed), 0);
+        assert!(
+            lat2.trunk
+                .as_ref()
+                .is_some_and(|t| Arc::ptr_eq(t, &fake_trunk)),
+            "next_rooted_after must reuse lat.trunk across keys of the same turn start"
+        );
+        assert!(lat2.canon_spawns && lat2.keep_taken_returns);
     }
 }
