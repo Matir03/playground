@@ -1014,10 +1014,66 @@ fn lat_of(task: &Task, t1: u32) -> &Lattice {
 }
 
 /// Queued rooted searches sharing one turn start (`start`), processed sequentially in a single worker slot
-/// to reuse the turn start's Tier-1 `Trunk` and keep `T2Cache` entries hot.
+/// to reuse the turn start's Tier-1 `Trunk` and keep `T2Cache` entries hot. When the shared pool runs low
+/// near the tail of the phase, remaining keys are split back into the pool carrying `trunk` so stealing
+/// workers reuse the computed Tier-1 trunk with zero duplicate trunk evals.
 struct RootedGroup {
     start: StepState,
     keys: Vec<Key>,
+    trunk: Option<Trunk>,
+}
+
+/// Shared rooted-phase work queue with lock-free queue-length and remaining-key counters for
+/// tail work-stealing and progress/dropped reporting.
+struct RootedPool {
+    groups: Mutex<Vec<RootedGroup>>,
+    q_len: AtomicU64,
+    left: AtomicU64,
+}
+
+impl RootedPool {
+    fn new(groups: Vec<RootedGroup>, total_keys: usize) -> Self {
+        let q_len = AtomicU64::new(groups.len() as u64);
+        RootedPool {
+            groups: Mutex::new(groups),
+            q_len,
+            left: AtomicU64::new(total_keys as u64),
+        }
+    }
+
+    #[inline]
+    fn q_len(&self) -> u64 {
+        self.q_len.load(Relaxed)
+    }
+
+    #[inline]
+    fn left(&self) -> u64 {
+        self.left.load(Relaxed)
+    }
+
+    fn pop(&self) -> Option<RootedGroup> {
+        let mut g = self.groups.lock().unwrap();
+        let item = g.pop();
+        self.q_len.store(g.len() as u64, Relaxed);
+        item
+    }
+
+    fn push_one(&self, grp: RootedGroup) {
+        let mut g = self.groups.lock().unwrap();
+        g.push(grp);
+        self.q_len.store(g.len() as u64, Relaxed);
+    }
+
+    fn push_many(&self, iter: impl IntoIterator<Item = RootedGroup>) {
+        let mut g = self.groups.lock().unwrap();
+        g.extend(iter);
+        self.q_len.store(g.len() as u64, Relaxed);
+    }
+
+    #[inline]
+    fn dec_left(&self) {
+        self.left.fetch_sub(1, Relaxed);
+    }
 }
 
 struct Worker<'a> {
@@ -1061,10 +1117,9 @@ struct Worker<'a> {
     /// The tier-2 phase's queue (turn start, node), and when it stops
     /// starting searches.
     rooted_q: Option<&'a Mutex<Vec<(StepState, Key)>>>,
-    /// Grouped rooted queue (by turn start) used by `rooted_phase` for trunk + `T2Cache` locality.
-    rooted_groups: Option<&'a Mutex<Vec<RootedGroup>>>,
-    /// Remaining unstarted rooted keys across all groups (for progress & dropped accounting).
-    rooted_left: Option<&'a AtomicU64>,
+    /// Grouped rooted pool (by turn start) used by `rooted_phase` for trunk + `T2Cache` locality
+    /// and tail work-stealing.
+    rooted_pool: Option<&'a RootedPool>,
     /// Twin searches waiting to start, the next node id, and the twin log (`LATTICE_ROOTED_TWIN`).
     twin: Vec<Task>,
     wid: usize,
@@ -1477,8 +1532,16 @@ impl Worker<'_> {
         })
     }
 
+    /// Self-play `T1Params`: enables `fv2_root_energy` because `record_turn` records `t1.root_value()`
+    /// (`nodes[0].pm`) and `t1e` root child `ne()` weights.
+    fn t1_params(&self) -> T1Params {
+        let mut p = self.cfg.t1.clone();
+        p.fv2_root_energy = true;
+        p
+    }
+
     fn search(&self, s: StepState, lat: Option<Lattice>) -> Task {
-        let mut t1 = Tier1::new(s, self.cfg.t1.clone());
+        let mut t1 = Tier1::new(s, self.t1_params());
         // A lattice with taken turns (`--t2-take`) would hide the turns the
         // played child had found from the new root, which does not inherit
         // its children: start afresh. (The rooted records' paths to the
@@ -1874,10 +1937,11 @@ impl Worker<'_> {
                         next.extend(self.next_rooted_after(lat, group_keys)?);
                     } else {
                         if !group_keys.is_empty() {
-                            if let Some(gs) = self.rooted_groups {
-                                gs.lock().unwrap().push(RootedGroup {
+                            if let Some(pool) = self.rooted_pool {
+                                pool.push_one(RootedGroup {
                                     start: lat.start.clone(),
                                     keys: mem::take(group_keys),
+                                    trunk: lat.trunk.clone(),
                                 });
                             }
                         }
@@ -1988,8 +2052,8 @@ impl Worker<'_> {
             if self.deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(None);
             }
-            if let Some(left) = self.rooted_left {
-                left.fetch_sub(1, Relaxed);
+            if let Some(pool) = self.rooted_pool {
+                pool.dec_left();
             }
             let mut lat = self.make_rooted_lattice(start.clone(), trunk.clone())?;
             if lat.terminal.is_some() {
@@ -2029,21 +2093,75 @@ impl Worker<'_> {
         Ok(None)
     }
 
+    /// Queue-depth threshold below which active rooted slots donate remaining `group_keys`
+    /// back into `rooted_pool` so all workers stay saturated through the tail.
+    #[inline]
+    fn rooted_low_water(&self) -> u64 {
+        let total_slots = (self.cfg.workers.max(1) * self.cfg.rooted_tasks.max(1)) as u64;
+        total_slots.min((self.cfg.workers.max(1) * 2) as u64).max(1)
+    }
+
+    /// Tail work-stealing: when `rooted_pool` runs low, split remaining `group_keys` from active
+    /// `Task::Rooted` tasks back into the shared pool as single-key `RootedGroup`s carrying the
+    /// already-computed `lat.trunk`, preserving shallowest-first LIFO pop order and zero extra
+    /// Tier-1 trunk evaluations.
+    fn donate_rooted_tail(&self, tasks: &mut [Task]) {
+        let Some(pool) = self.rooted_pool else {
+            return;
+        };
+        let q_len = pool.q_len();
+        if q_len >= self.rooted_low_water() {
+            return;
+        }
+        let mut donated: Vec<RootedGroup> = Vec::new();
+        for t in tasks.iter_mut() {
+            if let Task::Rooted {
+                lat,
+                r,
+                group_keys,
+                ..
+            } = t
+            {
+                if group_keys.is_empty() {
+                    continue;
+                }
+                // Wait 1 expansion (~5ms) for `lat.trunk` to be populated before donating so stolen
+                // keys reuse the Tier-1 trunk with zero duplicate CNN evals; if the queue is empty
+                // and `r.expansions > 0`, donate even when `trunk` is None (mock/hash evals).
+                if lat.trunk.is_none() && (r.expansions == 0 || q_len > 0) {
+                    continue;
+                }
+                let start = lat.start.clone();
+                let trunk = lat.trunk.clone();
+                for key in group_keys.drain(..) {
+                    donated.push(RootedGroup {
+                        start: start.clone(),
+                        keys: vec![key],
+                        trunk: trunk.clone(),
+                    });
+                }
+            }
+        }
+        if !donated.is_empty() {
+            pool.push_many(donated);
+        }
+    }
+
     /// The tier-2 phase's next search: the next queued node reachable in a
     /// fresh lattice of its turn (None: the queue is empty or time is up).
     fn next_rooted(&mut self) -> Result<Option<Task>> {
         if let Some(t) = self.twin.pop() {
             return Ok(Some(t));
         }
-        if let Some(gs) = self.rooted_groups {
+        if let Some(pool) = self.rooted_pool {
             loop {
                 if self.deadline.is_some_and(|d| Instant::now() >= d) {
                     return Ok(None);
                 }
-                let Some(grp) = gs.lock().unwrap().pop() else {
+                let Some(grp) = pool.pop() else {
                     return Ok(None);
                 };
-                if let Some(t) = self.start_rooted_from_group(grp.start, grp.keys, None)? {
+                if let Some(t) = self.start_rooted_from_group(grp.start, grp.keys, grp.trunk)? {
                     return Ok(Some(t));
                 }
             }
@@ -2099,21 +2217,42 @@ impl Worker<'_> {
     /// deadline passes (searches already started finish).
     fn rooted_phase(&mut self, eval: &dyn LatticeEval) -> Result<()> {
         let p = self.cfg.pipeline.max(1);
+        let target_tasks = self.cfg.rooted_tasks.max(1);
         let mut groups: Vec<Group> = (0..p).map(|_| Group::default()).collect();
-        for i in 0..self.cfg.rooted_tasks.max(1) {
+        for i in 0..target_tasks {
             match self.next_rooted()? {
                 Some(t) => groups[i % p].tasks.push(t),
                 None => break,
             }
         }
         let mut g = 0;
-        while groups
-            .iter()
-            .any(|x| !x.tasks.is_empty() || x.inflight.is_some())
-        {
+        loop {
+            let any_active = groups
+                .iter()
+                .any(|x| !x.tasks.is_empty() || x.inflight.is_some());
+            let more_pending = !self.deadline.is_some_and(|d| Instant::now() >= d)
+                && self.rooted_pool.is_some_and(|pool| pool.left() > 0);
+            if !any_active && !more_pending {
+                break;
+            }
             let grp = &mut groups[g];
             if let Some(f) = grp.inflight.take() {
                 self.feed(&mut grp.tasks, f)?;
+            }
+            self.donate_rooted_tail(&mut grp.tasks);
+            let grp_cap = (target_tasks + p - 1 - g) / p;
+            if grp.tasks.len() < grp_cap {
+                let can_pop = !self.twin.is_empty()
+                    || self.rooted_pool.is_some_and(|pool| pool.q_len() > 0);
+                if can_pop {
+                    let need = grp_cap - grp.tasks.len();
+                    for _ in 0..need {
+                        match self.next_rooted()? {
+                            Some(t) => grp.tasks.push(t),
+                            None => break,
+                        }
+                    }
+                }
             }
             if !grp.tasks.is_empty() {
                 let f = self.submit_round(&mut grp.tasks, &mut grp.deferred, eval)?;
@@ -2122,8 +2261,12 @@ impl Worker<'_> {
             } else {
                 grp.idle = false;
             }
-            if groups.iter().all(|x| x.tasks.is_empty() || x.idle)
-                && groups.iter().any(|x| x.idle)
+            let all_empty = groups
+                .iter()
+                .all(|x| x.tasks.is_empty() && x.inflight.is_none());
+            if all_empty
+                || (groups.iter().all(|x| x.tasks.is_empty() || x.idle)
+                    && groups.iter().any(|x| x.idle))
             {
                 thread::sleep(Duration::from_micros(250));
             }
@@ -3322,7 +3465,7 @@ impl Worker<'_> {
         if self.cfg.keep_tree && !ended {
             // The played turn's search goes on as the next turn's.
             let s = t1.nodes[pick as usize].state.clone();
-            let mut t = std::mem::replace(t1, Tier1::new(s, self.cfg.t1.clone()));
+            let mut t = mem::replace(t1, Tier1::new(s, self.t1_params()));
             t.reroot(pick);
             let started = t.nodes[0].n.saturating_sub(1);
             self.c
@@ -3636,7 +3779,7 @@ impl Worker<'_> {
             // The played turn's search goes on as the next turn's (its
             // visits count toward the next budget).
             let s = child.state.clone();
-            let mut t = std::mem::replace(t1, Tier1::new(s, self.cfg.t1.clone()));
+            let mut t = mem::replace(t1, Tier1::new(s, self.t1_params()));
             t.reroot(pick);
             let started = t.nodes[0].n.saturating_sub(1).min(self.step_budget());
             self.c.kept_turns.fetch_add(1, Relaxed);
@@ -3939,7 +4082,7 @@ impl Worker<'_> {
                 let (ti, r) = reqs[k];
                 let l = match (r, &tasks[ti]) {
                     (Req::T1Value { t1, n }, Task::Search { t1: s, .. })
-                        if n != NONE && self.cfg.t1.wants_energy() =>
+                        if n != NONE && s.params.wants_energy_at(t1) =>
                     {
                         Some((s.lattice(t1), n))
                     }
@@ -4507,8 +4650,7 @@ fn make_worker<'a>(
         collect: None,
         pool: None,
         rooted_q: None,
-        rooted_groups: None,
-        rooted_left: None,
+        rooted_pool: None,
         twin: Vec::new(),
         wid: w,
         twin_n: 0,
@@ -5307,6 +5449,7 @@ fn rooted_phase(
                 groups.push(RootedGroup {
                     start: s,
                     keys: vec![key],
+                    trunk: None,
                 });
             }
         }
@@ -5318,8 +5461,7 @@ fn rooted_phase(
         (total, groups)
     };
     let n_groups = groups_vec.len();
-    let rooted_groups = Mutex::new(groups_vec);
-    let rooted_left = AtomicU64::new(n as u64);
+    let rooted_pool = RootedPool::new(groups_vec, n);
     let t0 = Instant::now();
     let deadline =
         (cfg.rooted_secs > 0.0).then(|| t0 + Duration::from_secs_f64(cfg.rooted_secs));
@@ -5356,13 +5498,11 @@ fn rooted_phase(
         let hs: Vec<_> = (0..cfg.workers)
             .map(|w| {
                 let eval = eval.clone();
-                let rooted_groups = &rooted_groups;
-                let rooted_left = &rooted_left;
+                let rooted_pool = &rooted_pool;
                 sc.spawn(move || {
                     // Writer tags after the self-play workers' and openers'.
                     let mut wk = make_worker(cfg, bid, lview_v2, 1000 + w, t1_dir, t2_dir, c);
-                    wk.rooted_groups = Some(rooted_groups);
-                    wk.rooted_left = Some(rooted_left);
+                    wk.rooted_pool = Some(rooted_pool);
                     wk.deadline = deadline;
                     wk.rooted_phase(eval.as_ref())
                 })
@@ -5380,7 +5520,7 @@ fn rooted_phase(
                     c.rooted_done.load(Relaxed),
                     c.rooted_done.load(Relaxed) as f64 / el.max(1e-9),
                     c.t2_records.load(Relaxed) - t2_0,
-                    rooted_left.load(Relaxed),
+                    rooted_pool.left(),
                     c.rooted_unreached.load(Relaxed),
                     c.rooted_abandoned.load(Relaxed),
                     c.rank_passes.load(Relaxed),
@@ -5458,7 +5598,7 @@ fn rooted_phase(
             a[9] / a[5]
         );
     }
-    let dropped = rooted_left.load(Relaxed);
+    let dropped = rooted_pool.left();
     if dropped > 0 {
         eprintln!("  tier-2 phase: time up, {dropped} nodes dropped");
     }
@@ -5527,15 +5667,16 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process;
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
     use std::sync::{Arc, Mutex};
 
     use anyhow::Result;
     use half::f16;
 
     use super::{
-        generate, make_worker, outcome_z, save_pool, terminal_winner_turn, GenConfig, GenCounters,
-        RootedGroup, Task, E_REC_BYTES, T2_KID_BYTES, T2_REC_BYTES,
+        generate, make_worker, outcome_z, rooted_phase, save_pool, terminal_winner_turn,
+        GenConfig, GenCounters, RootedGroup, RootedPool, Task, E_REC_BYTES, T2_KID_BYTES,
+        T2_REC_BYTES,
     };
     use crate::game::{MinionsState, MAX_TURNS};
     use crate::lattice::tests::HashLatticeEval;
@@ -5950,23 +6091,37 @@ mod tests {
     fn rooted_grouping_trunk_reuse_and_flags() {
         let td = tempdir().unwrap();
         let mut cfg = base_cfg(td.path().to_path_buf());
+        cfg.workers = 2;
+        cfg.rooted_tasks = 4;
         cfg.t1.t2_spawn_buy_eval = true;
         cfg.t1.t2_keep_taken_returns = true;
         cfg.t1.canon_spawns = true;
+        cfg.t1.frac_visits = 2;
+        cfg.t1.backup_p = 16.0;
         let t1_dir = cfg.out.join("t1");
         let t2_dir = cfg.out.join("t2");
         fs::create_dir_all(&t1_dir).unwrap();
         fs::create_dir_all(&t2_dir).unwrap();
         let c = GenCounters::default();
         let start = StepState::begin(&MinionsState::with_bid(3), 77);
-        let groups = Mutex::new(vec![RootedGroup {
-            start: start.clone(),
-            keys: vec![Key::default(), Key::default()],
-        }]);
-        let left = AtomicU64::new(2);
+        let pool = RootedPool::new(
+            vec![RootedGroup {
+                start: start.clone(),
+                keys: vec![Key::default(), Key::default(), Key::default(), Key::default()],
+                trunk: None,
+            }],
+            4,
+        );
         let mut wk = make_worker(&cfg, 3, true, 0, &t1_dir, &t2_dir, &c);
-        wk.rooted_groups = Some(&groups);
-        wk.rooted_left = Some(&left);
+        wk.rooted_pool = Some(&pool);
+        assert!(
+            wk.t1_params().wants_energy_at(0),
+            "latgen self-play must keep root fv=2 energy for t1/t1e targets"
+        );
+        assert!(
+            !cfg.t1.wants_energy_at(0),
+            "default match T1Params must skip root fv=2 energy under bp > 0"
+        );
 
         let (mut lat1, mut gk1) = match wk.next_rooted().unwrap().expect("first rooted task") {
             Task::Rooted {
@@ -5977,29 +6132,124 @@ mod tests {
         assert!(lat1.spawn_inherit_buy_eval);
         assert!(lat1.keep_taken_returns);
         assert!(lat1.canon_spawns);
-        assert_eq!(gk1.len(), 1);
-        assert_eq!(left.load(Relaxed), 1);
+        assert_eq!(gk1.len(), 3);
+        assert_eq!(pool.left(), 3);
+        assert_eq!(pool.q_len(), 0);
 
+        // Sequential same-slot continuation preserves `lat.trunk`.
         let fake_trunk: Arc<[f16]> = Arc::from([f16::from_f32(1.0); 4]);
         lat1.trunk = Some(fake_trunk.clone());
-        let (lat2, gk2) = match wk
+        let task2 = wk
             .next_rooted_after(&mut lat1, &mut gk1)
             .unwrap()
-            .expect("second rooted task in same group")
+            .expect("second rooted task in same group");
+        assert_eq!(pool.left(), 2);
+        let mut tasks = vec![task2];
+        if let Task::Rooted {
+            lat, group_keys, ..
+        } = &tasks[0]
         {
-            Task::Rooted {
-                lat, group_keys, ..
-            } => (lat, group_keys),
-            _ => panic!("expected Task::Rooted"),
-        };
-        assert!(gk2.is_empty());
-        assert_eq!(left.load(Relaxed), 0);
-        assert!(
-            lat2.trunk
-                .as_ref()
-                .is_some_and(|t| Arc::ptr_eq(t, &fake_trunk)),
-            "next_rooted_after must reuse lat.trunk across keys of the same turn start"
+            assert_eq!(group_keys.len(), 2);
+            assert!(
+                lat.trunk
+                    .as_ref()
+                    .is_some_and(|t| Arc::ptr_eq(t, &fake_trunk)),
+                "next_rooted_after must reuse lat.trunk across keys of the same turn start"
+            );
+            assert!(lat.canon_spawns && lat.keep_taken_returns);
+        } else {
+            panic!("expected Task::Rooted");
+        }
+
+        // Tail donation splits remaining keys into the shared pool preserving `lat.trunk`
+        // so a second worker can steal them with zero duplicate Tier-1 trunk evaluations.
+        wk.donate_rooted_tail(&mut tasks);
+        assert_eq!(pool.q_len(), 2);
+        assert_eq!(pool.left(), 2);
+        let mut wk2 = make_worker(&cfg, 3, true, 1, &t1_dir, &t2_dir, &c);
+        wk2.rooted_pool = Some(&pool);
+        for _ in 0..2 {
+            match wk2.next_rooted().unwrap().expect("stolen rooted task") {
+                Task::Rooted {
+                    lat, group_keys, ..
+                } => {
+                    assert!(group_keys.is_empty());
+                    assert!(
+                        lat.trunk
+                            .as_ref()
+                            .is_some_and(|t| Arc::ptr_eq(t, &fake_trunk)),
+                        "stolen tail group must inherit precomputed lat.trunk"
+                    );
+                }
+                _ => panic!("expected Task::Rooted"),
+            }
+        }
+        assert_eq!(pool.q_len(), 0);
+        assert_eq!(pool.left(), 0);
+    }
+
+    /// Multi-worker `rooted_phase` tail work-stealing: a single turn-start group of 6 keys
+    /// queued for 2 workers × 2 tasks drains cleanly across workers while reusing the computed
+    /// Tier-1 `Trunk` (at most 1 trunk-less expansion batch for the entire group).
+    #[test]
+    fn rooted_pool_tail_steal_multiworker() {
+        struct TrunkReuseEval {
+            trunk: Arc<[f16]>,
+            missing_trunk: AtomicUsize,
+            reused_trunk: AtomicUsize,
+        }
+        impl LatticeEval for TrunkReuseEval {
+            fn both(
+                &self,
+                reqs: &[ExpandReq],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                let (mut outs, vals) = HashLatticeEval.both(reqs, states)?;
+                for (r, o) in reqs.iter().zip(outs.iter_mut()) {
+                    if let Some(t) = r.trunk.as_ref() {
+                        assert!(Arc::ptr_eq(t, &self.trunk));
+                        self.reused_trunk.fetch_add(1, Relaxed);
+                    } else {
+                        self.missing_trunk.fetch_add(1, Relaxed);
+                    }
+                    o.trunk = Some(self.trunk.clone());
+                }
+                Ok((outs, vals))
+            }
+        }
+
+        let td = tempdir().unwrap();
+        let mut cfg = base_cfg(td.path().to_path_buf());
+        cfg.workers = 2;
+        cfg.rooted_tasks = 2;
+        cfg.rooted.n = 4;
+        cfg.rooted.min_per_kid = 1;
+        cfg.rooted.inflight = 1;
+        let t1_dir = cfg.out.join("t1");
+        let t2_dir = cfg.out.join("t2");
+        fs::create_dir_all(&t1_dir).unwrap();
+        fs::create_dir_all(&t2_dir).unwrap();
+
+        let start = StepState::begin(&MinionsState::with_bid(3), 91);
+        let q = Mutex::new(vec![(start, Key::default()); 6]);
+        let eval = Arc::new(TrunkReuseEval {
+            trunk: Arc::from([f16::from_f32(0.5); 8]),
+            missing_trunk: AtomicUsize::new(0),
+            reused_trunk: AtomicUsize::new(0),
+        });
+        let c = GenCounters::default();
+        rooted_phase(&cfg, 3, true, eval.clone(), &c, &q, &t1_dir, &t2_dir).unwrap();
+
+        assert_eq!(c.rooted_done.load(Relaxed), 6);
+        // Only the very first expansion of key #1 lacks `lat.trunk`; all subsequent expansions
+        // on key #1 AND all 5 donated/stolen keys inherit `lat.trunk`.
+        assert_eq!(
+            eval.missing_trunk.load(Relaxed),
+            1,
+            "all stolen keys must reuse the single computed Tier-1 trunk (missing={}, reused={})",
+            eval.missing_trunk.load(Relaxed),
+            eval.reused_trunk.load(Relaxed)
         );
-        assert!(lat2.canon_spawns && lat2.keep_taken_returns);
+        assert!(eval.reused_trunk.load(Relaxed) > 0);
     }
 }

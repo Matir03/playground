@@ -231,6 +231,11 @@ pub struct T1Params {
     /// prior unchanged).
     pub frac_visits: u8,
     pub frac_temp: f32,
+    /// When `frac_visits == 2` with `backup_p > 0` and `widen_weight == 1.0`, whether to still
+    /// request root (`t == 0`) declaration energy. `latgen` enables this because `t1` records read
+    /// `root_value()` (`nodes[0].pm`) and `t1e` records read root `child.ne()`; match play leaves
+    /// it `false` to skip 38–56% of `fv=2` energy GPU calls with bit-identical picks.
+    pub fv2_root_energy: bool,
     /// With `widen_option`: a child's first proper visit replaces the value
     /// it was found with by its own tier-1 value (one net call) and backs
     /// that up (with `sink_from_kid`, the tier-2 estimate is only what
@@ -475,11 +480,22 @@ impl T1Params {
     }
 
     /// Whether sink value requests under tier-1 node `t` ask for declaration
-    /// energy (`energy_1n` requests energy at root `t == 0` only, avoiding
-    /// interior-depth energy overhead).
+    /// energy:
+    /// - `energy_prior`: needed at all depths.
+    /// - `energy_1n != 0.0`: needed at root `t == 0` only.
+    /// - `frac_visits == 2`: needed at interior depths (`t > 0`), and at root `t == 0` only when
+    ///   `fv2_root_energy` (e.g. `latgen` recording `root_value()`/`ne()`), `backup_p == 0.0`
+    ///   (mean-backed child `q()` reads `ne()`), or `widen_weight != 1.0` (`select`/`pw_visits`
+    ///   read `ne()`).
     #[inline]
     pub fn wants_energy_at(&self, t: u32) -> bool {
-        self.energy_prior || self.frac_visits == 2 || (t == 0 && self.energy_1n != 0.0)
+        self.energy_prior
+            || (self.frac_visits == 2
+                && (t > 0
+                    || self.fv2_root_energy
+                    || self.backup_p == 0.0
+                    || self.widen_weight != 1.0))
+            || (t == 0 && self.energy_1n != 0.0)
     }
 }
 
@@ -560,6 +576,7 @@ impl Default for T1Params {
             mutant_guide_temp: 0.0,
             frac_visits: 0,
             frac_temp: 1.0,
+            fv2_root_energy: false,
             option_pw_through: false,
             option_value1: false,
             sink_from_kid: false,
@@ -7209,7 +7226,7 @@ mod tests {
     use std::collections::hash_map::DefaultHasher;
     use std::collections::HashSet;
     use std::hash::{Hash, Hasher};
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     use std::time::Instant;
 
     use super::*;
@@ -9709,6 +9726,135 @@ mod tests {
                 mb(27),
             );
             drop(trees);
+        }
+    }
+
+    /// `fv=2` root energy gating (`wants_energy_at(0)`): skips root (`t == 0`) declaration
+    /// energy in match play (`backup_p > 0`, `widen_weight == 1.0`, `fv2_root_energy == false`)
+    /// while preserving interior `t > 0` energy and bit-identical picks & interior values.
+    #[test]
+    fn tier1_fv2_root_energy_gating_and_parity() {
+        struct CountingEnergyEval {
+            energy_calls: AtomicUsize,
+        }
+        impl LatticeEval for CountingEnergyEval {
+            fn both(
+                &self,
+                reqs: &[ExpandReq],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                let (mut outs, vals) = HashLatticeEval.both(reqs, states)?;
+                for (r, o) in reqs.iter().zip(outs.iter_mut()) {
+                    if r.slots.is_empty() {
+                        self.energy_calls.fetch_add(1, Relaxed);
+                        let k = r.node.base.key() as u64;
+                        o.energy = ((k % 1000) as f32 / 100.0) - 5.0;
+                    }
+                }
+                Ok((outs, vals))
+            }
+        }
+
+        let p_match = T1Params {
+            frac_visits: 2,
+            backup_p: 16.0,
+            pw_c: 4.0,
+            value_prior_tau: 100.0,
+            ..T1Params::default()
+        };
+        assert!(p_match.wants_energy());
+        assert!(!p_match.wants_energy_at(0));
+        assert!(p_match.wants_energy_at(1));
+
+        let p_selfplay = T1Params {
+            fv2_root_energy: true,
+            ..p_match.clone()
+        };
+        assert!(p_selfplay.wants_energy_at(0));
+        assert!(p_selfplay.wants_energy_at(1));
+
+        let p_mean = T1Params {
+            backup_p: 0.0,
+            ..p_match.clone()
+        };
+        assert!(p_mean.wants_energy_at(0));
+
+        let p_ww = T1Params {
+            widen_weight: 0.5,
+            ..p_match.clone()
+        };
+        assert!(p_ww.wants_energy_at(0));
+
+        let s = StepState::begin(&MinionsState::with_bid(0), 19);
+        let ev_match = CountingEnergyEval {
+            energy_calls: AtomicUsize::new(0),
+        };
+        let ev_selfplay = CountingEnergyEval {
+            energy_calls: AtomicUsize::new(0),
+        };
+        let mut t_match = Tier1::new(s.clone(), p_match);
+        let mut t_selfplay = Tier1::new(s, p_selfplay);
+        t_match.run(&ev_match, 64).unwrap();
+        t_selfplay.run(&ev_selfplay, 64).unwrap();
+
+        let root_en_match = t_match.nodes[0]
+            .children
+            .iter()
+            .filter(|&&c| {
+                t_match.lattice(0).nodes[t_match.nodes[c as usize].sink as usize]
+                    .energy
+                    .is_some()
+            })
+            .count();
+        let root_en_selfplay = t_selfplay.nodes[0]
+            .children
+            .iter()
+            .filter(|&&c| {
+                t_selfplay.lattice(0).nodes[t_selfplay.nodes[c as usize].sink as usize]
+                    .energy
+                    .is_some()
+            })
+            .count();
+        assert_eq!(root_en_match, 0, "match play must skip root fv=2 energy");
+        assert!(
+            root_en_selfplay > 0,
+            "fv2_root_energy=true must populate root energy"
+        );
+        let interior_en_match = t_match
+            .nodes
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, nd)| {
+                nd.lattice.as_ref().is_some_and(|l| {
+                    nd.children
+                        .iter()
+                        .any(|&gc| l.nodes[t_match.nodes[gc as usize].sink as usize].energy.is_some())
+                })
+            })
+            .count();
+        assert!(
+            interior_en_match > 0,
+            "match play must keep interior t > 0 fv=2 energy"
+        );
+        assert!(
+            ev_match.energy_calls.load(Relaxed) < ev_selfplay.energy_calls.load(Relaxed),
+            "match play must make strictly fewer energy calls ({} vs {})",
+            ev_match.energy_calls.load(Relaxed),
+            ev_selfplay.energy_calls.load(Relaxed)
+        );
+        assert_eq!(t_match.best_child(), t_selfplay.best_child());
+        assert_eq!(t_match.nodes.len(), t_selfplay.nodes.len());
+        for i in 1..t_match.nodes.len() {
+            assert_eq!(t_match.nodes[i].n, t_selfplay.nodes[i].n);
+            assert_eq!(
+                t_match.nodes[i].q().to_bits(),
+                t_selfplay.nodes[i].q().to_bits()
+            );
+            assert_eq!(
+                t_match.nodes[i].pm.map(f64::to_bits),
+                t_selfplay.nodes[i].pm.map(f64::to_bits)
+            );
         }
     }
 }
