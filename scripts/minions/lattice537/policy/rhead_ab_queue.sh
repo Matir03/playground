@@ -21,12 +21,13 @@ echo "=== Part 1: Train frozen-trunk R-head (t2.ehead only) on t2b inner nodes (
 if [ ! -f "$RNET/tier2.onnx" ]; then
   $PY python/minions_train_rhead.py \
     --base "$BASE" \
-    --train "$P/deept2/train" "$P/deept2_fvmut50/train" \
-    --hold "$P/deept2/hold" \
+    --train "$P/deept2/train/deep" "$P/deept2_fvmut50/train/deep" \
+    --hold "$P/deept2/hold/deep" \
     --out "$RNET" \
     --steps 1500 --batch 1024 --lr 2e-3 --eval-every 250 \
-    2>&1 | tee "$M/train_rhead.log"
+    2>&1 | tee "$M/train_rhead.log" || exit 1
 fi
+[ -f "$RNET/tier2.onnx" ] || { echo "ERROR: missing $RNET/tier2.onnx"; exit 1; }
 
 echo "=== Part 2: Isolated Item 4b A/B: R-synergy t2rs (128g 800v vs gen1356 @ t2rs=0) ($(date +%T))"
 for w in 0.25 0.5 1.0; do
