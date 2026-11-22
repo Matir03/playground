@@ -36,7 +36,9 @@ use rand_chacha::ChaCha8Rng;
 use crate::arena::{give_back, take_set, CellList, InlineStack};
 use crate::assign;
 use crate::bitboard::{self, bit, cells, dilate, has, reachable, Bb, FULL};
-use crate::game::{byte_mask, Minions, MinionsMove, MinionsState, MOVED, PHASE_ATTACK, PHASE_SPAWN};
+use crate::game::{
+    byte_mask, Minions, MinionsMove, MinionsState, MAX_CYCLE, MOVED, PHASE_ATTACK, PHASE_SPAWN,
+};
 use crate::map::{dist, IS_GRAVEYARD, N, NO_CELL, NUM_CELLS};
 use crate::turn::{
     declared_cycles, kill_damage_against, realize, realize_attack_quiet, TurnSpec, MOVE_DEST,
@@ -1516,6 +1518,197 @@ impl StepState {
         let committed_dests = self.claimed | stayers;
         (combat, undecided_bb & combat, committed_dests, undecided_bb)
     }
+}
+
+/// Compute `(combat_mask, committed_combat_dests, staying_enemies, has_necro_kill)`
+/// for a complete `TurnSpec` over `base`:
+/// - `combat_mask`: seed `C₀` (friends able to reach an attack hex on declared removals)
+///   closed under dynamic displacement (`f ∈ combat` with `dest(f) == orig(g)` promotes `g`).
+/// - `committed_combat_dests`: union of `dest(f)` over all `f ∈ combat_mask`.
+/// - `staying_enemies`: bitboard of enemy units with `TARGET_STAY`.
+/// - `has_necro_kill`: true if any declared removal targets an enemy necromancer.
+pub(crate) fn combat_core_masks(base: &MinionsState, spec: &TurnSpec) -> (Bb, Bb, Bb, bool) {
+    let enemies = side_bb(base, 1);
+    let staying_enemies = byte_mask(&spec.targets, TARGET_STAY, TARGET_STAY) & enemies;
+    let removal = byte_mask(&spec.targets, TARGET_KILL, TARGET_UNSUMMON) & enemies;
+    let has_necro_kill = cells(removal)
+        .any(|e| base.piece_at(e).is_some_and(|(_, u)| u.stats().necromancer));
+    let all_friends = side_bb(base, 0);
+    let mut combat: Bb = 0;
+    if removal != 0 {
+        let dil1 = dilate(removal);
+        for c in cells(all_friends) {
+            let (_, u) = base.piece_at(c).expect("friend");
+            let st = u.stats();
+            let atk_from = if st.lumbering || !base.can_move_piece(c) {
+                bit(c)
+            } else {
+                let pass = if st.flying {
+                    FULL
+                } else {
+                    FULL & !staying_enemies
+                };
+                reachable(bit(c), st.speed, pass)
+            };
+            let mut zone = dil1;
+            for _ in 1..st.range {
+                zone = dilate(zone);
+            }
+            if atk_from & zone != 0 {
+                combat |= bit(c);
+            }
+        }
+    }
+    if combat != 0 {
+        loop {
+            let mut added: Bb = 0;
+            for f in cells(combat) {
+                let k = spec.moves[f as usize];
+                let d = if k == NO_MOVE || k == 0 {
+                    f
+                } else if (k as usize) < N_OFFSETS {
+                    MOVE_DEST[f as usize][k as usize]
+                } else {
+                    NO_CELL
+                };
+                if d != NO_CELL && has(all_friends, d) && !has(combat, d) {
+                    added |= bit(d);
+                }
+            }
+            if added == 0 {
+                break;
+            }
+            combat |= added;
+        }
+    }
+    let mut committed_combat_dests: Bb = 0;
+    for f in cells(combat) {
+        let k = spec.moves[f as usize];
+        let d = if k == NO_MOVE || k == 0 {
+            f
+        } else if (k as usize) < N_OFFSETS {
+            MOVE_DEST[f as usize][k as usize]
+        } else {
+            NO_CELL
+        };
+        if d != NO_CELL {
+            committed_combat_dests |= bit(d);
+        }
+    }
+    (combat, committed_combat_dests, staying_enemies, has_necro_kill)
+}
+
+/// Apply the non-combat move assignments in `spec` (all friends outside `combat_mask`)
+/// directly on top of `fc_post` (the post-attack `PHASE_SPAWN` state for `(Fates, CombatMoves)`
+/// with all non-combat friends staying).
+/// Supports arbitrary acyclic paths and valid cycles (`2..=MAX_CYCLE`) in O(#nc_friends),
+/// producing a `MinionsState` bit-exact with `attack_part_fast(base, spec)`.
+/// Returns `None` if `fc_post` is not an in-progress `PHASE_SPAWN` state or any non-combat
+/// move is illegal (collides with `committed_combat_dests | staying_enemies`, duplicate dest,
+/// unreachable, or cycle length > `MAX_CYCLE`).
+pub(crate) fn apply_noncombat_moves_on_fc_post(
+    base: &MinionsState,
+    fc_post: &MinionsState,
+    spec: &TurnSpec,
+    combat_mask: Bb,
+    committed_combat_dests: Bb,
+    staying_enemies: Bb,
+) -> Option<MinionsState> {
+    if base.winner != 0
+        || fc_post.winner != 0
+        || fc_post.side != 0
+        || fc_post.phase != PHASE_SPAWN
+    {
+        return None;
+    }
+    let nc_friends = side_bb(base, 0) & !combat_mask;
+    let blocked = committed_combat_dests | staying_enemies;
+    let ground_pass = FULL & !staying_enemies;
+    let mut seen_dest: Bb = 0;
+    let mut moving_origins: Bb = 0;
+    let mut moving_dests: Bb = 0;
+    let mut dest_of = [NO_CELL; NUM_CELLS];
+    let mut movers = [(0u8, 0u8); NUM_CELLS];
+    let mut nm = 0usize;
+    for f in cells(nc_friends) {
+        let k = spec.moves[f as usize];
+        let d = if k == NO_MOVE || k == 0 {
+            f
+        } else if (k as usize) < N_OFFSETS {
+            let dst = MOVE_DEST[f as usize][k as usize];
+            if dst == NO_CELL {
+                return None;
+            }
+            dst
+        } else {
+            return None;
+        };
+        if has(blocked, d) || has(seen_dest, d) {
+            return None;
+        }
+        seen_dest |= bit(d);
+        if d != f {
+            if !base.can_move_piece(f) {
+                return None;
+            }
+            let (_, u) = base.piece_at(f)?;
+            let st = u.stats();
+            let pass = if st.flying { FULL } else { ground_pass };
+            if !has(reachable(bit(f), st.speed, pass), d) {
+                return None;
+            }
+            moving_origins |= bit(f);
+            moving_dests |= bit(d);
+            dest_of[f as usize] = d;
+            movers[nm] = (f, d);
+            nm += 1;
+        }
+    }
+    let mut n_actions = nm as u32;
+    if moving_origins & moving_dests != 0 {
+        let mut left = moving_origins;
+        let mut visited: Bb = 0;
+        while left != 0 {
+            let start = left.trailing_zeros() as u8;
+            let mut cur = start;
+            let mut path_mask: Bb = 0;
+            let mut path_cells = [0u8; NUM_CELLS];
+            let mut plen = 0usize;
+            while has(moving_origins, cur) && !has(visited, cur) {
+                if has(path_mask, cur) {
+                    let cyc_start = path_cells[..plen].iter().position(|&c| c == cur)?;
+                    let cyc_len = plen - cyc_start;
+                    if !(2..=MAX_CYCLE).contains(&cyc_len) {
+                        return None;
+                    }
+                    n_actions -= (cyc_len - 1) as u32;
+                    break;
+                }
+                path_mask |= bit(cur);
+                path_cells[plen] = cur;
+                plen += 1;
+                cur = dest_of[cur as usize];
+            }
+            visited |= path_mask;
+            left &= !path_mask;
+        }
+    }
+    let mut s = fc_post.clone();
+    for &(f, _) in &movers[..nm] {
+        debug_assert_eq!(fc_post.cells[f as usize], base.cells[f as usize]);
+        s.cells[f as usize] = 0;
+        s.pstate[f as usize] = 0;
+    }
+    for &(f, d) in &movers[..nm] {
+        debug_assert_eq!(s.cells[d as usize], 0);
+        s.cells[d as usize] = fc_post.cells[f as usize];
+        s.pstate[d as usize] = fc_post.pstate[f as usize] | MOVED;
+    }
+    s.ply += n_actions;
+    Some(s)
+}
+
+impl StepState {
 
     /// Check-free Phase 2b (`NonCombatMoves`) move options certified by `CombatSplit.lean`:
     /// requires `open_combat == 0`, `committed_dests & undecided_bb == 0`, and a resolved witness.

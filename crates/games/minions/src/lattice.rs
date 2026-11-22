@@ -22,6 +22,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
+use std::iter::once;
 
 use anyhow::{anyhow, bail, Result};
 use playground_core::Game;
@@ -30,7 +31,10 @@ use rand::Rng;
 use crate::bitboard::{bit, cells, dilate, has, reachable, Bb, FULL};
 use crate::game::{Minions, MinionsMove, MinionsState, PHASE_SPAWN};
 use crate::map::{dist, NO_CELL, NUM_CELLS};
-use crate::steps::{attack_part_fast, SparseOut, Stage, StepState};
+use crate::steps::{
+    apply_noncombat_moves_on_fc_post, attack_part_fast, combat_core_masks, SparseOut, Stage,
+    StepState,
+};
 use crate::tally;
 use crate::turn::{
     kill_damage_against, TurnSpec, MOVE_DEST, MOVE_OFF, NO_MOVE, N_OFFSETS, TARGET_KILL,
@@ -245,6 +249,33 @@ impl Key {
             h = (m as u64) ^ ((m >> 64) as u64);
         }
         h
+    }
+}
+
+/// `(Fates, CombatMoves)` Core metadata for a sink turn under Two-Phase Search.
+#[derive(Clone, Copy, Debug)]
+pub struct CoreInfo {
+    /// First `Stage::Moves` node with `open_combat == 0` (or `Stage::Spawns`
+    /// entry when there are 0 non-combat movers), as a non-sink node ID;
+    /// `NONE` if `!combat_split` or unavailable / already a sink.
+    pub prefix_combat: u32,
+    /// Exact `(Fates, CombatMoves)` commitment `Key`.
+    pub fc_key: Key,
+    /// Deterministic 64-bit hash of `fc_key` (`fc_key.hash64()`).
+    pub core_key: u64,
+    /// Free Tier-2 value at the Core boundary (parent mover perspective `[0, 1]`:
+    /// finite `LNode::own_v` / `LNode::value` / incoming `kid.v`), or `None`.
+    pub core_v2: Option<f32>,
+}
+
+impl Default for CoreInfo {
+    fn default() -> Self {
+        Self {
+            prefix_combat: NONE,
+            fc_key: Key::default(),
+            core_key: 0,
+            core_v2: None,
+        }
     }
 }
 
@@ -1452,6 +1483,12 @@ pub struct Lattice {
     /// Cached `attack_part_fast` post-attack states keyed by fate+move subkey hash
     /// (verified by exact `Key` equality), bounded at `POST_CACHE_CAP`.
     post_cache: HashMap<u64, (Key, Option<MinionsState>), BuildHasherDefault<Prehashed>>,
+    /// Cached Core-only (`Fates + CombatMoves`, non-combat moves set to stay) post-attack
+    /// states keyed by `fc_key` hash (verified by exact `Key` equality), bounded at `POST_CACHE_CAP`.
+    fc_post_cache: HashMap<u64, (Key, Option<MinionsState>), BuildHasherDefault<Prehashed>>,
+    /// Restrict `fast_mutant_sink` to check-free Followup variables (`NonCombatMoves` + `Spawns`)
+    /// with 1-var and 2-var compound edits (default `false`).
+    pub fmut_followup: bool,
     /// > 0: guide `fast_mutant_sink` candidate choice ordering by cached tier-2
     /// `logp` from `feed_expand` via Plackett-Luce (`logp + temp * Gumbel`).
     pub mutant_guide_temp: f32,
@@ -1545,6 +1582,129 @@ fn order_cands_by_prior<R: Rng>(
         scores[j] = ks;
     }
     true
+}
+
+/// One movable non-combat friendly unit inside a Followup mutation context.
+#[derive(Clone, Copy)]
+struct NcVar {
+    var: usize,
+    cell: u8,
+    old_k: u8,
+    old_dest: u8,
+    reach_unblocked: Bb,
+}
+
+/// Precomputed check-free Followup (`NonCombatMoves` + `Spawns`) context for a
+/// sink's `(Fates, CombatMoves)` Core, reused across 1-var / 2-var mutant and
+/// burst generation attempts.
+struct FollowupCtx {
+    spec: TurnSpec,
+    fm_key: Key,
+    fc_key: Key,
+    combat_mask: Bb,
+    committed_combat_dests: Bb,
+    staying_enemies: Bb,
+    all_dests: Bb,
+    nc_vars: Vec<NcVar>,
+    base_post: Option<MinionsState>,
+    sp_cells: Vec<(usize, u8)>,
+    can_spawn_edit: bool,
+    has_spawn_budget: bool,
+}
+
+#[inline]
+fn min_buy_cost() -> u16 {
+    BUYABLE
+        .iter()
+        .map(|u| u.stats().cost)
+        .min()
+        .unwrap_or(u16::MAX)
+}
+
+#[inline]
+fn collect_move_cands(cell: u8, old_k: u8, valid: Bb) -> ([u8; N_OFFSETS], usize) {
+    let mut cands = [0u8; N_OFFSETS];
+    let mut nc = 0usize;
+    for d in cells(valid) {
+        let k = MOVE_OFF[cell as usize][d as usize];
+        if k != 255 && k != old_k {
+            cands[nc] = k;
+            nc += 1;
+        }
+    }
+    (cands, nc)
+}
+
+fn remaining_spawn_budget(
+    post: &MinionsState,
+    spec: &TurnSpec,
+    open: Bb,
+    skip1: u8,
+    skip2: u8,
+) -> (u16, [u8; BUYABLE.len()]) {
+    let mut rem_money = post.money[0];
+    let mut rem_reinf = post.reinforcements[0];
+    for at in cells(open) {
+        if at == skip1 || at == skip2 {
+            continue;
+        }
+        let want = spec.spawns[at as usize];
+        if want == 0 {
+            continue;
+        }
+        if let Some(unit) = Unit::from_index(want) {
+            if let Some(slot) = unit.reinforcement_slot() {
+                let cost = unit.stats().cost;
+                if rem_reinf[slot] > 0 {
+                    rem_reinf[slot] -= 1;
+                } else if rem_money >= cost {
+                    rem_money -= cost;
+                }
+            }
+        }
+    }
+    (rem_money, rem_reinf)
+}
+
+fn affordable_spawn_codes(
+    old_code: u8,
+    rem_money: u16,
+    rem_reinf: &[u8; BUYABLE.len()],
+) -> ([u8; 8], usize) {
+    let mut cands = [0u8; 8];
+    let mut nc = 0usize;
+    if old_code != 0 {
+        cands[nc] = 0;
+        nc += 1;
+    }
+    for &u in BUYABLE.iter() {
+        let code = u as u8;
+        if code == old_code {
+            continue;
+        }
+        let slot = u.reinforcement_slot().expect("buyable");
+        if rem_reinf[slot] > 0 || rem_money >= u.stats().cost {
+            cands[nc] = code;
+            nc += 1;
+        }
+    }
+    (cands, nc)
+}
+
+#[inline]
+fn spend_spawn_code(code: u8, rem_money: &mut u16, rem_reinf: &mut [u8; BUYABLE.len()]) {
+    if code == 0 {
+        return;
+    }
+    if let Some(unit) = Unit::from_index(code) {
+        if let Some(slot) = unit.reinforcement_slot() {
+            if rem_reinf[slot] > 0 {
+                rem_reinf[slot] -= 1;
+            } else {
+                *rem_money = rem_money.saturating_sub(unit.stats().cost);
+            }
+        }
+    }
 }
 
 /// One change to the direct-visit atoms at node `node`'s commitments
@@ -2697,6 +2857,8 @@ impl Lattice {
             scache: HashMap::default(),
             scache_max_pos: 0,
             post_cache: HashMap::default(),
+            fc_post_cache: HashMap::default(),
+            fmut_followup: false,
             mutant_guide_temp: 0.0,
             var_priors: None,
         };
@@ -7429,6 +7591,168 @@ impl Lattice {
         key
     }
 
+    /// Compute the fate+move subkey of a sink from its `source_key` and `spec`.
+    fn fm_key_of(&self, source_key: Key, spec: &TurnSpec) -> Key {
+        let fm_mask: KMask = if self.n_fm >= MAX_VARS {
+            !0
+        } else {
+            KBITS[self.n_fm] - 1
+        };
+        if source_key.mask & fm_mask == fm_mask {
+            source_key.prefix(self.n_fm)
+        } else {
+            self.witness_key(spec)
+        }
+    }
+
+    /// Compute `(fc_key, combat_mask, committed_combat_dests, staying_enemies, has_necro_kill)`
+    /// for a complete declaration `spec`.
+    fn fc_core_of_spec(&self, spec: &TurnSpec) -> (Key, Bb, Bb, Bb, bool) {
+        let (combat_mask, committed_combat_dests, staying_enemies, has_necro_kill) =
+            combat_core_masks(&self.start.base.state, spec);
+        let mut fc_key = Key::default();
+        for v in 0..self.n_f {
+            let c = self.cell_of[v];
+            if c != NO_CELL {
+                fc_key = fc_key.with(v, spec.targets[c as usize]);
+            }
+        }
+        for v in self.n_f..self.n_fm {
+            let c = self.cell_of[v];
+            if c != NO_CELL && has(combat_mask, c) {
+                let m = match spec.moves[c as usize] {
+                    NO_MOVE => 0,
+                    m => m,
+                };
+                fc_key = fc_key.with(v, m);
+            }
+        }
+        (
+            fc_key,
+            combat_mask,
+            committed_combat_dests,
+            staying_enemies,
+            has_necro_kill,
+        )
+    }
+
+    /// Exact `(Fates, CombatMoves)` commitment `Key` of a sink node.
+    pub fn sink_fc_key(&self, sink: u32) -> Key {
+        let spec = self.nodes[sink as usize].state().done();
+        self.fc_core_of_spec(spec).0
+    }
+
+    /// Free Tier-2 value readout at lattice node `node` (0 extra GPU evals):
+    /// returns `own_v` (`sv[:,0]`) when expanded, else sink `value`, else the
+    /// incoming `kid.v` from an expanded parent, or `None` if unavailable.
+    pub fn core_v2_of(&self, node: u32) -> Option<f32> {
+        if node == NONE || (node as usize) >= self.nodes.len() {
+            return None;
+        }
+        let nd = &self.nodes[node as usize];
+        if nd.own_v.is_finite() {
+            return Some(nd.own_v);
+        }
+        if let Some(v) = nd.value {
+            if v.is_finite() {
+                return Some(v);
+            }
+        }
+        for &(p, k) in nd.parents.iter() {
+            let pn = &self.nodes[p as usize];
+            if pn.expanded {
+                let v = pn.kids[k as usize].v;
+                if v.is_finite() {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+
+    /// Query `(Fates, CombatMoves)` Core metadata for a sink reached along `path`
+    /// (which may be empty for mutant/burst sinks — backfilled in O(1) via `find(&fc_key)`).
+    pub fn sink_core_info(&self, path: &[(u32, u16)], sink: u32) -> CoreInfo {
+        let spec = self.nodes[sink as usize].state().done();
+        let (fc_key, ..) = self.fc_core_of_spec(spec);
+        let core_key = fc_key.hash64();
+        if !self.combat_split {
+            return CoreInfo {
+                prefix_combat: NONE,
+                fc_key,
+                core_key,
+                core_v2: None,
+            };
+        }
+        let mut boundary = path
+            .iter()
+            .map(|e| e.0)
+            .chain(once(sink))
+            .find(|&x| self.nodes[x as usize].key == fc_key);
+        if boundary.is_none() {
+            boundary = self.find(&fc_key);
+        }
+        if boundary.is_none() {
+            // 0 non-combat movers + forced empty spawns auto-zeroed directly into sink:
+            // read free value from the Spawns/Terminal/Sink entry node if present on path.
+            boundary = path
+                .iter()
+                .map(|e| e.0)
+                .chain(once(sink))
+                .find(|&x| matches!(self.nodes[x as usize].stage, Stage::Spawns | Stage::Terminal))
+                .or(Some(sink));
+        }
+        let core_v2 = boundary.and_then(|x| self.core_v2_of(x));
+        let prefix_combat = match boundary {
+            Some(x) if self.nodes[x as usize].kind != Kind::Sink => x,
+            _ => NONE,
+        };
+        CoreInfo {
+            prefix_combat,
+            fc_key,
+            core_key,
+            core_v2,
+        }
+    }
+
+    /// Return `[prefix_fates, prefix_moves, prefix_combat]` for a sink reached
+    /// along `path` (backfilling all 3 slots in O(1) via `find` for mutant/burst
+    /// sinks or reused descents whose `path` started past earlier boundaries).
+    pub fn sink_prefixes(&self, path: &[(u32, u16)], sink: u32) -> [u32; 3] {
+        let mut out = [NONE; 3];
+        for x in path.iter().map(|e| e.0).chain(once(sink)) {
+            let st = self.nodes[x as usize].stage;
+            if out[0] == NONE && st != Stage::Fates {
+                out[0] = x;
+            }
+            if out[1] == NONE && matches!(st, Stage::Spawns | Stage::Terminal) {
+                out[1] = x;
+            }
+        }
+        if out[0] == NONE || out[1] == NONE {
+            let source_key = self.nodes[sink as usize].key;
+            let spec = self.nodes[sink as usize].state().done();
+            let fm_key = self.fm_key_of(source_key, spec);
+            if out[0] == NONE {
+                let f_key = fm_key.prefix(self.n_f);
+                if let Some(x) = self.find(&f_key) {
+                    if self.nodes[x as usize].kind != Kind::Sink {
+                        out[0] = x;
+                    }
+                }
+            }
+            if out[1] == NONE {
+                if let Some(x) = self.find(&fm_key) {
+                    if self.nodes[x as usize].kind != Kind::Sink {
+                        out[1] = x;
+                    }
+                }
+            }
+        }
+        out[2] = self.sink_core_info(path, sink).prefix_combat;
+        out
+    }
+
     /// Ensure `fm_key`'s `attack_part_fast` result is in `self.post_cache`,
     /// returning its hash key for immutable lookup.
     fn populate_post_cache(&mut self, fm_key: Key, spec: &TurnSpec) -> u64 {
@@ -7445,6 +7769,69 @@ impl Lattice {
         h
     }
 
+    /// Ensure `fc_key`'s Core-only `attack_part_fast` result (fates + combat moves;
+    /// all non-combat moves set to stay, all spawns cleared) is in `self.fc_post_cache`,
+    /// returning its hash key for immutable lookup.
+    fn populate_fc_post_cache(&mut self, fc_key: Key, spec: &TurnSpec, combat_mask: Bb) -> u64 {
+        const POST_CACHE_CAP: usize = 4096;
+        let h = fc_key.hash64();
+        let hit = self.fc_post_cache.get(&h).is_some_and(|(k, _)| *k == fc_key);
+        if !hit {
+            let mut fc_spec = *spec;
+            fc_spec.spawns = [0; NUM_CELLS];
+            let nc_friends = self.start.base.state.side_bb(0) & !combat_mask;
+            for f in cells(nc_friends) {
+                fc_spec.moves[f as usize] = 0;
+            }
+            let res = attack_part_fast(&self.start.base.state, &fc_spec);
+            if self.fc_post_cache.len() >= POST_CACHE_CAP {
+                self.fc_post_cache.clear();
+            }
+            self.fc_post_cache.insert(h, (fc_key, res));
+        }
+        h
+    }
+
+    /// Realize the post-attack `MinionsState` for `mspec` (sharing `fc_key` and
+    /// `combat_mask`) via `fc_post_cache` + O(1) non-combat move application when
+    /// `!has_necro_kill` and `fc_post` is an in-progress `PHASE_SPAWN` state;
+    /// falls back to `populate_post_cache` otherwise (e.g. Turn 0 or necromancer kill).
+    fn realize_post_via_fc(
+        &mut self,
+        fc_key: Key,
+        fm_cand_key: Key,
+        mspec: &TurnSpec,
+        combat_mask: Bb,
+        committed_combat_dests: Bb,
+        staying_enemies: Bb,
+        has_necro_kill: bool,
+    ) -> Option<MinionsState> {
+        if !has_necro_kill && self.start.base.state.turn > 0 && self.start.base.state.winner == 0 {
+            let h = self.populate_fc_post_cache(fc_key, mspec, combat_mask);
+            if let Some(fc_post) = self
+                .fc_post_cache
+                .get(&h)
+                .and_then(|(k, p)| (*k == fc_key).then_some(p.as_ref()).flatten())
+            {
+                if fc_post.winner == 0 && fc_post.phase == PHASE_SPAWN && fc_post.side == 0 {
+                    return apply_noncombat_moves_on_fc_post(
+                        &self.start.base.state,
+                        fc_post,
+                        mspec,
+                        combat_mask,
+                        committed_combat_dests,
+                        staying_enemies,
+                    );
+                }
+            }
+        }
+        let h = self.populate_post_cache(fm_cand_key, mspec);
+        self.post_cache
+            .get(&h)
+            .and_then(|(pk, p)| (*pk == fm_cand_key).then_some(p.as_ref()).flatten())
+            .cloned()
+    }
+
     /// Realize spawns from `post` and insert as a direct sink, checking
     /// `self.index` BEFORE cloning `post` or applying any `MinionsMove`s.
     fn finish_mutant_from_post(
@@ -7453,13 +7840,23 @@ impl Lattice {
         post: &MinionsState,
         spec: &TurnSpec,
     ) -> Option<u32> {
+        self.finish_mutant_from_post_checked(fm_key, post, spec, None)
+    }
+
+    fn finish_mutant_from_post_checked(
+        &mut self,
+        fm_key: Key,
+        post: &MinionsState,
+        spec: &TurnSpec,
+        seen_pos: Option<&mut HashSet<(u128, bool), FxBuild>>,
+    ) -> Option<u32> {
         let mut out_spec = *spec;
         out_spec.spawns = [0; NUM_CELLS];
         if post.winner != 0 || post.phase != PHASE_SPAWN {
             if self.index.get(&self.nodes, &fm_key).is_some() {
                 return None;
             }
-            return self.insert_direct_sink(fm_key, post.clone(), out_spec);
+            return self.insert_direct_sink_checked(fm_key, post.clone(), out_spec, seen_pos);
         }
         let open = post.spawn_bb(0);
         let mut key = fm_key;
@@ -7509,13 +7906,23 @@ impl Lattice {
             s = Minions::apply(&s, &MinionsMove::Spawn { unit, at });
         }
         s = Minions::apply(&s, &MinionsMove::EndPhase);
-        self.insert_direct_sink(key, s, out_spec)
+        self.insert_direct_sink_checked(key, s, out_spec, seen_pos)
     }
 
     /// Insert a complete turn directly as a fresh `Kind::Sink` node (no
     /// intermediate lattice nodes or tier-2 expansions). None if the key or
     /// post-position is already present/taken.
     fn insert_direct_sink(&mut self, key: Key, next: MinionsState, done: TurnSpec) -> Option<u32> {
+        self.insert_direct_sink_checked(key, next, done, None)
+    }
+
+    fn insert_direct_sink_checked(
+        &mut self,
+        key: Key,
+        next: MinionsState,
+        done: TurnSpec,
+        seen_pos: Option<&mut HashSet<(u128, bool), FxBuild>>,
+    ) -> Option<u32> {
         if self.index.get(&self.nodes, &key).is_some() {
             return None;
         }
@@ -7534,6 +7941,11 @@ impl Lattice {
         if self.take_mode && self.taken_pos.contains(&(dedup_key, flipped)) {
             return None;
         }
+        if let Some(sp) = seen_pos {
+            if !sp.insert((dedup_key, flipped)) {
+                return None;
+            }
+        }
         let st = StepState::begin_canonical(base, flipped, Some(base_key), self.start.salt, done);
         let mut node = LNode::new(key, Box::new(st), Kind::Sink);
         self.sink_value(&mut node);
@@ -7549,7 +7961,13 @@ impl Lattice {
     /// commitment (spawn, move, or fate) directly via `attack_part_fast` +
     /// spawn application and inserts the resulting legal turn as a direct
     /// `Kind::Sink` (zero `reach()` prepares, zero tier-2 evaluations).
+    /// When `self.fmut_followup` is true, restricts mutations strictly to
+    /// check-free `NonCombatMoves` + `Spawns` (1-var and 2-var compound edits)
+    /// using `fc_post_cache`.
     pub fn fast_mutant_sink<R: Rng>(&mut self, source_sink: u32, rng: &mut R) -> Option<u32> {
+        if self.fmut_followup {
+            return self.fast_followup_mutant_sink(source_sink, rng);
+        }
         let source_key = self.nodes[source_sink as usize].key;
         let spec = *self.nodes[source_sink as usize].state().done();
         let mut vars = [0u8; MAX_VARS];
@@ -7563,16 +7981,7 @@ impl Lattice {
         if nvars == 0 {
             return None;
         }
-        let fm_mask: KMask = if self.n_fm >= MAX_VARS {
-            !0
-        } else {
-            KBITS[self.n_fm] - 1
-        };
-        let fm_key = if source_key.mask & fm_mask == fm_mask {
-            source_key.prefix(self.n_fm)
-        } else {
-            self.witness_key(&spec)
-        };
+        let fm_key = self.fm_key_of(source_key, &spec);
         debug_assert_eq!(fm_key, self.witness_key(&spec));
 
         struct MutCtx {
@@ -7584,6 +7993,7 @@ impl Lattice {
             nf: usize,
         }
         let mut mut_ctx: Option<MutCtx> = None;
+        let mut fc_ctx: Option<(Key, Bb, Bb, Bb, bool)> = None;
         let base_turn = self.start.base.state.turn;
         let can_predict_spawns = base_turn > 0
             && self.start.base.state.winner == 0
@@ -7596,12 +8006,27 @@ impl Lattice {
             let v = vars[t] as usize;
             if v >= self.n_fm {
                 // Spawn mutation: keep attack phase + all other spawns fixed.
-                let h = self.populate_post_cache(fm_key, &spec);
-                let Some(post_ref) = self
-                    .post_cache
-                    .get(&h)
-                    .and_then(|(k, p)| (*k == fm_key).then_some(p.as_ref()).flatten())
-                else {
+                let post_owned: Option<MinionsState> = if self.combat_split {
+                    let h = fm_key.hash64();
+                    if let Some(p) = self
+                        .post_cache
+                        .get(&h)
+                        .and_then(|(k, p)| (*k == fm_key).then_some(p.as_ref()).flatten())
+                    {
+                        Some(p.clone())
+                    } else {
+                        let (fc_key, combat_mask, ccd, se, hnk) =
+                            *fc_ctx.get_or_insert_with(|| self.fc_core_of_spec(&spec));
+                        self.realize_post_via_fc(fc_key, fm_key, &spec, combat_mask, ccd, se, hnk)
+                    }
+                } else {
+                    let h = self.populate_post_cache(fm_key, &spec);
+                    self.post_cache
+                        .get(&h)
+                        .and_then(|(k, p)| (*k == fm_key).then_some(p.as_ref()).flatten())
+                        .cloned()
+                };
+                let Some(post_ref) = post_owned.as_ref() else {
                     continue;
                 };
                 if post_ref.winner != 0 || post_ref.phase != PHASE_SPAWN {
@@ -7849,12 +8274,37 @@ impl Lattice {
                         attempts += 1;
                         let mut mspec = spec;
                         mspec.moves[u as usize] = k;
-                        let h = self.populate_post_cache(fm_cand_key, &mspec);
-                        let post = self
-                            .post_cache
-                            .get(&h)
-                            .and_then(|(pk, p)| (*pk == fm_cand_key).then_some(p.as_ref()).flatten())
-                            .cloned();
+                        let post = if self.combat_split {
+                            let (fc_key, combat_mask, ccd, se, hnk) =
+                                *fc_ctx.get_or_insert_with(|| self.fc_core_of_spec(&spec));
+                            if !has(combat_mask, u) && !hnk {
+                                self.realize_post_via_fc(
+                                    fc_key,
+                                    fm_cand_key,
+                                    &mspec,
+                                    combat_mask,
+                                    ccd,
+                                    se,
+                                    hnk,
+                                )
+                            } else {
+                                let h = self.populate_post_cache(fm_cand_key, &mspec);
+                                self.post_cache
+                                    .get(&h)
+                                    .and_then(|(pk, p)| {
+                                        (*pk == fm_cand_key).then_some(p.as_ref()).flatten()
+                                    })
+                                    .cloned()
+                            }
+                        } else {
+                            let h = self.populate_post_cache(fm_cand_key, &mspec);
+                            self.post_cache
+                                .get(&h)
+                                .and_then(|(pk, p)| {
+                                    (*pk == fm_cand_key).then_some(p.as_ref()).flatten()
+                                })
+                                .cloned()
+                        };
                         if let Some(post) = post {
                             if let Some(id) = self.finish_mutant_from_post(fm_cand_key, &post, &mspec) {
                                 return Some(id);
@@ -7969,6 +8419,620 @@ impl Lattice {
             }
         }
         None
+    }
+
+    /// Build the precomputed check-free Followup context for `source_sink`.
+    /// Returns `None` if the sink kills the enemy necromancer (no followups).
+    fn build_followup_ctx(&mut self, source_sink: u32) -> Option<FollowupCtx> {
+        let source_key = self.nodes[source_sink as usize].key;
+        let spec = *self.nodes[source_sink as usize].state().done();
+        let fm_key = self.fm_key_of(source_key, &spec);
+        let (fc_key, combat_mask, committed_combat_dests, staying_enemies, has_necro_kill) =
+            self.fc_core_of_spec(&spec);
+        if has_necro_kill {
+            return None;
+        }
+        let base = &self.start.base.state;
+        let blocked = committed_combat_dests | staying_enemies;
+        let mut all_dests = committed_combat_dests;
+        let mut nc_vars = Vec::new();
+        for v in self.n_f..self.n_fm {
+            let u = self.cell_of[v];
+            if u == NO_CELL || has(combat_mask, u) {
+                continue;
+            }
+            let Some((0, unit)) = base.piece_at(u) else {
+                continue;
+            };
+            let old_k = if spec.moves[u as usize] == NO_MOVE {
+                0
+            } else {
+                spec.moves[u as usize]
+            };
+            let old_dest = if old_k == 0 {
+                u
+            } else {
+                MOVE_DEST[u as usize][old_k as usize]
+            };
+            if old_dest != NO_CELL {
+                all_dests |= bit(old_dest);
+            }
+            if !base.can_move_piece(u) || old_dest == NO_CELL {
+                continue;
+            }
+            let st = unit.stats();
+            let pass = if st.flying {
+                FULL
+            } else {
+                FULL & !staying_enemies
+            };
+            let reach_unblocked = reachable(bit(u), st.speed, pass) & !blocked;
+            if reach_unblocked & !bit(old_dest) != 0 {
+                nc_vars.push(NcVar {
+                    var: v,
+                    cell: u,
+                    old_k,
+                    old_dest,
+                    reach_unblocked,
+                });
+            }
+        }
+        let base_post = self.realize_post_via_fc(
+            fc_key,
+            fm_key,
+            &spec,
+            combat_mask,
+            committed_combat_dests,
+            staying_enemies,
+            false,
+        );
+        let min_cost = min_buy_cost();
+        let mut sp_cells = Vec::new();
+        let mut can_spawn_edit = false;
+        let mut has_spawn_budget = false;
+        if let Some(post) = base_post.as_ref() {
+            if post.winner == 0 && post.phase == PHASE_SPAWN {
+                let open = post.spawn_bb(0);
+                for (si, at) in cells(open).enumerate() {
+                    if self.n_fm + si < MAX_VARS {
+                        sp_cells.push((si, at));
+                    }
+                }
+                let can_afford = post.reinforcements[0].iter().any(|&r| r > 0)
+                    || post.money[0] >= min_cost;
+                let has_spawn = sp_cells.iter().any(|&(_, c)| spec.spawns[c as usize] != 0);
+                has_spawn_budget = can_afford || has_spawn;
+                can_spawn_edit = !sp_cells.is_empty() && has_spawn_budget;
+            }
+        }
+        Some(FollowupCtx {
+            spec,
+            fm_key,
+            fc_key,
+            combat_mask,
+            committed_combat_dests,
+            staying_enemies,
+            all_dests,
+            nc_vars,
+            base_post,
+            sp_cells,
+            can_spawn_edit,
+            has_spawn_budget,
+        })
+    }
+
+    fn try_followup_1var_nc<R: Rng>(
+        &mut self,
+        ctx: &FollowupCtx,
+        rng: &mut R,
+        mut seen_pos: Option<&mut HashSet<(u128, bool), FxBuild>>,
+    ) -> Option<u32> {
+        if ctx.nc_vars.is_empty() {
+            return None;
+        }
+        let nv = ctx.nc_vars[rng.gen_range(0..ctx.nc_vars.len())];
+        let other_dests = ctx.all_dests & !bit(nv.old_dest);
+        let valid = nv.reach_unblocked & !other_dests & !bit(nv.old_dest);
+        let (mut cands, nc) = collect_move_cands(nv.cell, nv.old_k, valid);
+        if nc == 0 {
+            return None;
+        }
+        let guided = order_cands_by_prior(
+            &mut cands[..nc],
+            self.var_priors
+                .as_deref()
+                .and_then(|vp| vp.fm_lp.get(nv.var).map(|r| &r[..])),
+            self.mutant_guide_temp,
+            rng,
+        );
+        for ci in 0..nc.min(6) {
+            if !guided {
+                let cj = ci + rng.gen_range(0..(nc - ci));
+                cands.swap(ci, cj);
+            }
+            let k = cands[ci];
+            let fm_cand_key = ctx.fm_key.set(nv.var, k);
+            let mut mspec = ctx.spec;
+            mspec.moves[nv.cell as usize] = k;
+            if let Some(post) = self.realize_post_via_fc(
+                ctx.fc_key,
+                fm_cand_key,
+                &mspec,
+                ctx.combat_mask,
+                ctx.committed_combat_dests,
+                ctx.staying_enemies,
+                false,
+            ) {
+                if let Some(id) = self.finish_mutant_from_post_checked(
+                    fm_cand_key,
+                    &post,
+                    &mspec,
+                    seen_pos.as_deref_mut(),
+                ) {
+                    return Some(id);
+                }
+            }
+        }
+        None
+    }
+
+    fn try_followup_1var_spawn<R: Rng>(
+        &mut self,
+        ctx: &FollowupCtx,
+        rng: &mut R,
+        mut seen_pos: Option<&mut HashSet<(u128, bool), FxBuild>>,
+    ) -> Option<u32> {
+        if !ctx.can_spawn_edit {
+            return None;
+        }
+        let post = ctx.base_post.as_ref()?;
+        let open = post.spawn_bb(0);
+        let (_, cell) = ctx.sp_cells[rng.gen_range(0..ctx.sp_cells.len())];
+        let old_code = ctx.spec.spawns[cell as usize];
+        let (rem_money, rem_reinf) = remaining_spawn_budget(post, &ctx.spec, open, cell, NO_CELL);
+        let (mut cands, nc) = affordable_spawn_codes(old_code, rem_money, &rem_reinf);
+        if nc == 0 {
+            return None;
+        }
+        let guided = order_cands_by_prior(
+            &mut cands[..nc],
+            self.var_priors
+                .as_deref()
+                .map(|vp| &vp.sp_lp[cell as usize][..]),
+            self.mutant_guide_temp,
+            rng,
+        );
+        for ci in 0..nc {
+            if !guided {
+                let cj = ci + rng.gen_range(0..(nc - ci));
+                cands.swap(ci, cj);
+            }
+            let mut mspec = ctx.spec;
+            mspec.spawns[cell as usize] = cands[ci];
+            if let Some(id) = self.finish_mutant_from_post_checked(
+                ctx.fm_key,
+                post,
+                &mspec,
+                seen_pos.as_deref_mut(),
+            ) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    fn try_followup_2var_nc<R: Rng>(
+        &mut self,
+        ctx: &FollowupCtx,
+        rng: &mut R,
+        mut seen_pos: Option<&mut HashSet<(u128, bool), FxBuild>>,
+    ) -> Option<u32> {
+        let n = ctx.nc_vars.len();
+        if n < 2 {
+            return None;
+        }
+        let i1 = rng.gen_range(0..n);
+        let mut i2 = rng.gen_range(0..(n - 1));
+        if i2 >= i1 {
+            i2 += 1;
+        }
+        let nv1 = ctx.nc_vars[i1];
+        let nv2 = ctx.nc_vars[i2];
+        // Exclude both old destinations so 2-unit shifts and 2-cycles are directly legal.
+        let rest_dests = ctx.all_dests & !bit(nv1.old_dest) & !bit(nv2.old_dest);
+        let valid1 = nv1.reach_unblocked & !rest_dests & !bit(nv1.old_dest);
+        let (mut cands1, nc1) = collect_move_cands(nv1.cell, nv1.old_k, valid1);
+        if nc1 == 0 {
+            return None;
+        }
+        let guided1 = order_cands_by_prior(
+            &mut cands1[..nc1],
+            self.var_priors
+                .as_deref()
+                .and_then(|vp| vp.fm_lp.get(nv1.var).map(|r| &r[..])),
+            self.mutant_guide_temp,
+            rng,
+        );
+        for c1i in 0..nc1.min(4) {
+            if !guided1 {
+                let cj = c1i + rng.gen_range(0..(nc1 - c1i));
+                cands1.swap(c1i, cj);
+            }
+            let k1 = cands1[c1i];
+            let d1 = if k1 == 0 {
+                nv1.cell
+            } else {
+                MOVE_DEST[nv1.cell as usize][k1 as usize]
+            };
+            if d1 == NO_CELL {
+                continue;
+            }
+            let valid2 = nv2.reach_unblocked & !(rest_dests | bit(d1)) & !bit(nv2.old_dest);
+            let (mut cands2, nc2) = collect_move_cands(nv2.cell, nv2.old_k, valid2);
+            if nc2 == 0 {
+                continue;
+            }
+            let guided2 = order_cands_by_prior(
+                &mut cands2[..nc2],
+                self.var_priors
+                    .as_deref()
+                    .and_then(|vp| vp.fm_lp.get(nv2.var).map(|r| &r[..])),
+                self.mutant_guide_temp,
+                rng,
+            );
+            for c2i in 0..nc2.min(4) {
+                if !guided2 {
+                    let cj = c2i + rng.gen_range(0..(nc2 - c2i));
+                    cands2.swap(c2i, cj);
+                }
+                let k2 = cands2[c2i];
+                let fm_cand_key = ctx.fm_key.set(nv1.var, k1).set(nv2.var, k2);
+                let mut mspec = ctx.spec;
+                mspec.moves[nv1.cell as usize] = k1;
+                mspec.moves[nv2.cell as usize] = k2;
+                if let Some(post) = self.realize_post_via_fc(
+                    ctx.fc_key,
+                    fm_cand_key,
+                    &mspec,
+                    ctx.combat_mask,
+                    ctx.committed_combat_dests,
+                    ctx.staying_enemies,
+                    false,
+                ) {
+                    if let Some(id) = self.finish_mutant_from_post_checked(
+                        fm_cand_key,
+                        &post,
+                        &mspec,
+                        seen_pos.as_deref_mut(),
+                    ) {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn try_followup_2var_nc_spawn<R: Rng>(
+        &mut self,
+        ctx: &FollowupCtx,
+        rng: &mut R,
+        mut seen_pos: Option<&mut HashSet<(u128, bool), FxBuild>>,
+    ) -> Option<u32> {
+        if ctx.nc_vars.is_empty() || !ctx.has_spawn_budget {
+            return None;
+        }
+        let nv = ctx.nc_vars[rng.gen_range(0..ctx.nc_vars.len())];
+        let other_dests = ctx.all_dests & !bit(nv.old_dest);
+        let valid = nv.reach_unblocked & !other_dests & !bit(nv.old_dest);
+        let (mut cands, nc) = collect_move_cands(nv.cell, nv.old_k, valid);
+        if nc == 0 {
+            return None;
+        }
+        let guided = order_cands_by_prior(
+            &mut cands[..nc],
+            self.var_priors
+                .as_deref()
+                .and_then(|vp| vp.fm_lp.get(nv.var).map(|r| &r[..])),
+            self.mutant_guide_temp,
+            rng,
+        );
+        for ci in 0..nc.min(4) {
+            if !guided {
+                let cj = ci + rng.gen_range(0..(nc - ci));
+                cands.swap(ci, cj);
+            }
+            let k1 = cands[ci];
+            let fm_cand_key = ctx.fm_key.set(nv.var, k1);
+            let mut mspec = ctx.spec;
+            mspec.moves[nv.cell as usize] = k1;
+            let Some(post1) = self.realize_post_via_fc(
+                ctx.fc_key,
+                fm_cand_key,
+                &mspec,
+                ctx.combat_mask,
+                ctx.committed_combat_dests,
+                ctx.staying_enemies,
+                false,
+            ) else {
+                continue;
+            };
+            if post1.winner != 0 || post1.phase != PHASE_SPAWN {
+                continue;
+            }
+            let open1 = post1.spawn_bb(0);
+            let mut open_cells = [0u8; NUM_CELLS];
+            let mut nopen = 0usize;
+            for (si, at) in cells(open1).enumerate() {
+                if self.n_fm + si < MAX_VARS {
+                    open_cells[nopen] = at;
+                    nopen += 1;
+                }
+            }
+            if nopen == 0 {
+                continue;
+            }
+            for oi in 0..nopen.min(3) {
+                let oj = oi + rng.gen_range(0..(nopen - oi));
+                open_cells.swap(oi, oj);
+                let cell = open_cells[oi];
+                let old_code = mspec.spawns[cell as usize];
+                let (rem_money, rem_reinf) =
+                    remaining_spawn_budget(&post1, &mspec, open1, cell, NO_CELL);
+                let (mut scands, snc) = affordable_spawn_codes(old_code, rem_money, &rem_reinf);
+                if snc == 0 {
+                    continue;
+                }
+                let sguided = order_cands_by_prior(
+                    &mut scands[..snc],
+                    self.var_priors
+                        .as_deref()
+                        .map(|vp| &vp.sp_lp[cell as usize][..]),
+                    self.mutant_guide_temp,
+                    rng,
+                );
+                for sci in 0..snc.min(4) {
+                    if !sguided {
+                        let scj = sci + rng.gen_range(0..(snc - sci));
+                        scands.swap(sci, scj);
+                    }
+                    let mut mspec2 = mspec;
+                    mspec2.spawns[cell as usize] = scands[sci];
+                    if let Some(id) = self.finish_mutant_from_post_checked(
+                        fm_cand_key,
+                        &post1,
+                        &mspec2,
+                        seen_pos.as_deref_mut(),
+                    ) {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn try_followup_2var_spawn<R: Rng>(
+        &mut self,
+        ctx: &FollowupCtx,
+        rng: &mut R,
+        mut seen_pos: Option<&mut HashSet<(u128, bool), FxBuild>>,
+    ) -> Option<u32> {
+        if !ctx.can_spawn_edit || ctx.sp_cells.len() < 2 {
+            return None;
+        }
+        let post = ctx.base_post.as_ref()?;
+        let open = post.spawn_bb(0);
+        let mut occ = [0u8; NUM_CELLS];
+        let mut n_occ = 0usize;
+        let mut emp = [0u8; NUM_CELLS];
+        let mut n_emp = 0usize;
+        for &(_, c) in &ctx.sp_cells {
+            if ctx.spec.spawns[c as usize] != 0 {
+                occ[n_occ] = c;
+                n_occ += 1;
+            } else {
+                emp[n_emp] = c;
+                n_emp += 1;
+            }
+        }
+        let relocate_bias = n_occ > 0 && n_emp > 0 && rng.gen_bool(0.5);
+        let (c1, c2) = if relocate_bias {
+            (
+                occ[rng.gen_range(0..n_occ)],
+                emp[rng.gen_range(0..n_emp)],
+            )
+        } else {
+            let n = ctx.sp_cells.len();
+            let i1 = rng.gen_range(0..n);
+            let mut i2 = rng.gen_range(0..(n - 1));
+            if i2 >= i1 {
+                i2 += 1;
+            }
+            (ctx.sp_cells[i1].1, ctx.sp_cells[i2].1)
+        };
+        let old1 = ctx.spec.spawns[c1 as usize];
+        let old2 = ctx.spec.spawns[c2 as usize];
+        let (rem_money, rem_reinf) = remaining_spawn_budget(post, &ctx.spec, open, c1, c2);
+        if relocate_bias {
+            // Pure spawn relocation first: move `old1` from `c1` to `c2` at identical budget.
+            let mut mspec = ctx.spec;
+            mspec.spawns[c1 as usize] = 0;
+            mspec.spawns[c2 as usize] = old1;
+            if let Some(id) = self.finish_mutant_from_post_checked(
+                ctx.fm_key,
+                post,
+                &mspec,
+                seen_pos.as_deref_mut(),
+            ) {
+                return Some(id);
+            }
+        }
+        let (mut cands1, nc1) = affordable_spawn_codes(old1, rem_money, &rem_reinf);
+        if nc1 == 0 {
+            return None;
+        }
+        let guided1 = order_cands_by_prior(
+            &mut cands1[..nc1],
+            self.var_priors
+                .as_deref()
+                .map(|vp| &vp.sp_lp[c1 as usize][..]),
+            self.mutant_guide_temp,
+            rng,
+        );
+        for c1i in 0..nc1.min(4) {
+            if !guided1 {
+                let cj = c1i + rng.gen_range(0..(nc1 - c1i));
+                cands1.swap(c1i, cj);
+            }
+            let code1 = cands1[c1i];
+            let mut m2 = rem_money;
+            let mut r2 = rem_reinf;
+            spend_spawn_code(code1, &mut m2, &mut r2);
+            let (mut cands2, nc2) = affordable_spawn_codes(old2, m2, &r2);
+            if nc2 == 0 {
+                continue;
+            }
+            let guided2 = order_cands_by_prior(
+                &mut cands2[..nc2],
+                self.var_priors
+                    .as_deref()
+                    .map(|vp| &vp.sp_lp[c2 as usize][..]),
+                self.mutant_guide_temp,
+                rng,
+            );
+            for c2i in 0..nc2.min(4) {
+                if !guided2 {
+                    let cj = c2i + rng.gen_range(0..(nc2 - c2i));
+                    cands2.swap(c2i, cj);
+                }
+                let code2 = cands2[c2i];
+                let mut mspec = ctx.spec;
+                mspec.spawns[c1 as usize] = code1;
+                mspec.spawns[c2 as usize] = code2;
+                if let Some(id) = self.finish_mutant_from_post_checked(
+                    ctx.fm_key,
+                    post,
+                    &mspec,
+                    seen_pos.as_deref_mut(),
+                ) {
+                    return Some(id);
+                }
+            }
+        }
+        None
+    }
+
+    /// Execute one check-free 1-var or 2-var compound followup attempt on `ctx`.
+    fn sample_followup_edit<R: Rng>(
+        &mut self,
+        ctx: &FollowupCtx,
+        rng: &mut R,
+        seen_pos: Option<&mut HashSet<(u128, bool), FxBuild>>,
+    ) -> Option<u32> {
+        let has_1nc = !ctx.nc_vars.is_empty();
+        let has_1sp = ctx.can_spawn_edit;
+        let has_1var = has_1nc || has_1sp;
+        let mut ops2 = [0u8; 3];
+        let mut n2 = 0usize;
+        if ctx.nc_vars.len() >= 2 {
+            ops2[n2] = 0;
+            n2 += 1;
+        }
+        if has_1nc && ctx.has_spawn_budget {
+            ops2[n2] = 1;
+            n2 += 1;
+        }
+        if has_1sp && ctx.sp_cells.len() >= 2 {
+            ops2[n2] = 2;
+            n2 += 1;
+        }
+        if !has_1var && n2 == 0 {
+            return None;
+        }
+        let do_2var = if has_1var && n2 > 0 {
+            rng.gen_bool(0.5)
+        } else {
+            n2 > 0
+        };
+        if do_2var {
+            match ops2[rng.gen_range(0..n2)] {
+                0 => self.try_followup_2var_nc(ctx, rng, seen_pos),
+                1 => self.try_followup_2var_nc_spawn(ctx, rng, seen_pos),
+                _ => self.try_followup_2var_spawn(ctx, rng, seen_pos),
+            }
+        } else if has_1nc && has_1sp {
+            let total = ctx.nc_vars.len() + ctx.sp_cells.len();
+            if rng.gen_range(0..total) < ctx.nc_vars.len() {
+                self.try_followup_1var_nc(ctx, rng, seen_pos)
+            } else {
+                self.try_followup_1var_spawn(ctx, rng, seen_pos)
+            }
+        } else if has_1nc {
+            self.try_followup_1var_nc(ctx, rng, seen_pos)
+        } else {
+            self.try_followup_1var_spawn(ctx, rng, seen_pos)
+        }
+    }
+
+    /// Check-free Followup-only (`NonCombatMoves` + `Spawns`) mutant of
+    /// `source_sink`, mixing 1-var and 2-var compound edits with 0% Core-var waste.
+    fn fast_followup_mutant_sink<R: Rng>(
+        &mut self,
+        source_sink: u32,
+        rng: &mut R,
+    ) -> Option<u32> {
+        let ctx = self.build_followup_ctx(source_sink)?;
+        for _ in 0..12 {
+            if let Some(id) = self.sample_followup_edit(&ctx, rng, None) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// Generate up to `count` unique fresh check-free followup `Kind::Sink` IDs
+    /// sharing `source_sink`'s exact `(Fates, CombatMoves)` Core (`fc_key`),
+    /// using `fc_post_cache` and mixing 1-var + 2-var compound `NonCombatMoves`
+    /// and `Spawns` edits. Deduplicates by post-turn position (respecting
+    /// `self.ply_dedup`) and does not touch `touched`/`dlog`/`Tier1::nodes`.
+    pub fn generate_followup_burst<R: Rng>(
+        &mut self,
+        source_sink: u32,
+        count: usize,
+        rng: &mut R,
+    ) -> Vec<u32> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let Some(ctx) = self.build_followup_ctx(source_sink) else {
+            return Vec::new();
+        };
+        let mut seen_pos: HashSet<(u128, bool), FxBuild> = HashSet::default();
+        {
+            let st = self.nodes[source_sink as usize].state();
+            let dk = if self.ply_dedup {
+                st.base.pos_key()
+            } else {
+                st.base.key()
+            };
+            seen_pos.insert((dk, st.flipped));
+        }
+        let mut out = Vec::with_capacity(count);
+        let max_tries = (count * 6).max(32);
+        let mut misses = 0usize;
+        for _ in 0..max_tries {
+            if out.len() >= count || misses >= 24 {
+                break;
+            }
+            if let Some(id) = self.sample_followup_edit(&ctx, rng, Some(&mut seen_pos)) {
+                out.push(id);
+                misses = 0;
+            } else {
+                misses += 1;
+            }
+        }
+        out
     }
 
     /// A from-scratch search rooted at `r.at` (in a lattice of its own, so
@@ -9120,11 +10184,13 @@ pub(crate) mod tests {
     }
 
     use super::*;
-    use crate::game::MinionsState;
+    use crate::game::{MinionsState, PHASE_ATTACK};
     use crate::selfplay::random_opening;
     use crate::steps::turn_actions;
     use crate::steps::{exact_realize, Exact};
     use crate::tier1::{T1Params, Tier1};
+    use crate::turn::offset_index;
+    use crate::units::NUM_UNITS;
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
     use std::collections::{HashMap, HashSet};
@@ -12073,6 +13139,490 @@ pub(crate) mod tests {
         }
         assert!(tested_nodes >= 3, "only {tested_nodes} record/round-robin cases");
         eprintln!("canon_spawns_records_legacy_reach_and_round_robin PASSED: {tested_nodes} nodes, {legacy_reached} canonical keys reached in legacy lattice");
+    }
+
+    fn descend_one_with_path(l: &mut Lattice) -> Option<(Vec<(u32, u16)>, u32)> {
+        let mut cur = Cursor::at(0, 0.0);
+        for _ in 0..5000 {
+            match l.advance(&mut cur, 1.5).unwrap() {
+                Need::Expand(n) => {
+                    let (slots, st) = l.request(n);
+                    let req = ExpandReq {
+                        root: &l.start,
+                        node: st,
+                        slots: &slots,
+                        trunk: None,
+                    };
+                    let out = HashLatticeEval.expand(&[req]).unwrap().pop().unwrap();
+                    l.feed_expand(n, &out);
+                }
+                Need::Value(n) => {
+                    let out = HashLatticeEval
+                        .value1(l.nodes[n as usize].state())
+                        .unwrap();
+                    l.feed_value(n, &out);
+                }
+                Need::Done { sink, .. } => return Some((cur.path, sink)),
+                Need::Dead => return None,
+                Need::Wait | Need::Prepare(_) | Need::Child(_, _) => {}
+            }
+        }
+        None
+    }
+
+    /// Two-Phase Core metadata: `prefix_combat`, `fc_key`, `core_v2` (0 extra GPU evals),
+    /// `sink_prefixes`, and O(1) backfill on empty-path mutant sinks.
+    #[test]
+    fn twophase_prefix_combat_core_v2_and_mutant_backfill() {
+        let mut rng = ChaCha8Rng::seed_from_u64(202611);
+        let mut checked_descents = 0usize;
+        let mut checked_mutants = 0usize;
+        let mut checked_active_combat = 0usize;
+        for canon_spawns in [false, true] {
+            for g in 0..10u64 {
+                let real = random_opening(16, 1.0884, &mut rng).0;
+                let start = StepState::begin(&real, 700 + g);
+                let mut l = Lattice::new(start).unwrap();
+                if l.terminal.is_some() {
+                    continue;
+                }
+                l.combat_split = true;
+                l.canon_spawns = canon_spawns;
+                l.fmut_followup = true;
+                l.quick = true;
+                l.quick_visited_plain = true;
+                l.take_mode = true;
+                l.keep_taken_returns = true;
+
+                let mut sinks: Vec<(Vec<(u32, u16)>, u32)> = Vec::new();
+                for _ in 0..16 {
+                    let Some((path, sink)) = descend_one_with_path(&mut l) else {
+                        break;
+                    };
+                    let info_path = l.sink_core_info(&path, sink);
+                    let info_empty = l.sink_core_info(&[], sink);
+                    assert_eq!(info_path.fc_key, l.sink_fc_key(sink));
+                    assert_eq!(info_path.core_key, info_path.fc_key.hash64());
+                    assert_eq!(info_path.fc_key, info_empty.fc_key);
+                    assert_eq!(info_path.core_key, info_empty.core_key);
+                    assert_eq!(info_path.prefix_combat, info_empty.prefix_combat);
+                    assert_eq!(info_path.core_v2, info_empty.core_v2);
+                    if info_path.prefix_combat != NONE {
+                        let pc = info_path.prefix_combat;
+                        let pnd = &l.nodes[pc as usize];
+                        assert_ne!(pnd.kind, Kind::Sink);
+                        assert_eq!(pnd.key, info_path.fc_key);
+                        if pnd.stage == Stage::Moves && pnd.has_state() {
+                            assert_eq!(
+                                pnd.state().combat_move_masks().1,
+                                0,
+                                "prefix_combat must have open_combat == 0"
+                            );
+                        }
+                        assert!(
+                            info_path.core_v2.is_some_and(|v| v.is_finite()),
+                            "expanded prefix_combat must expose finite free core_v2"
+                        );
+                        assert_eq!(l.core_v2_of(pc), info_path.core_v2);
+                    }
+                    let pf_path = l.sink_prefixes(&path, sink);
+                    let pf_empty = l.sink_prefixes(&[], sink);
+                    assert_eq!(pf_path[2], info_path.prefix_combat);
+                    assert_eq!(pf_empty[2], info_path.prefix_combat);
+                    if pf_path[0] != NONE && l.nodes[pf_path[0] as usize].kind != Kind::Sink {
+                        assert_eq!(pf_empty[0], pf_path[0]);
+                    }
+                    let spec = *l.nodes[sink as usize].state().done();
+                    if l.fc_core_of_spec(&spec).1 != 0 {
+                        checked_active_combat += 1;
+                    }
+                    sinks.push((path, sink));
+                    checked_descents += 1;
+                    if l.take(sink).unwrap() {
+                        break;
+                    }
+                }
+                for &(_, sink) in &sinks {
+                    let src_info = l.sink_core_info(&[], sink);
+                    for _ in 0..4 {
+                        if let Some(m) = l.fast_mutant_sink(sink, &mut rng) {
+                            let m_info = l.sink_core_info(&[], m);
+                            assert_eq!(
+                                m_info.fc_key, src_info.fc_key,
+                                "fmut_followup mutant must preserve fc_key"
+                            );
+                            assert_eq!(m_info.core_key, src_info.core_key);
+                            assert_eq!(
+                                m_info.prefix_combat, src_info.prefix_combat,
+                                "mutant sink must backfill prefix_combat (not NONE)"
+                            );
+                            assert_eq!(m_info.core_v2, src_info.core_v2);
+                            checked_mutants += 1;
+                        }
+                    }
+                }
+                // Verify !combat_split returns prefix_combat == NONE while fc_key/core_key stay exact.
+                if let Some((_, sink)) = sinks.first() {
+                    let expected_fc = l.sink_fc_key(*sink);
+                    l.combat_split = false;
+                    let off_info = l.sink_core_info(&[], *sink);
+                    assert_eq!(off_info.prefix_combat, NONE);
+                    assert!(off_info.core_v2.is_none());
+                    assert_eq!(off_info.fc_key, expected_fc);
+                    assert_eq!(off_info.core_key, expected_fc.hash64());
+                }
+            }
+        }
+        assert!(checked_descents >= 60, "expected >=60 descents, got {checked_descents}");
+        assert!(checked_mutants >= 40, "expected >=40 mutants, got {checked_mutants}");
+        assert!(
+            checked_active_combat >= 10,
+            "expected >=10 active-combat sinks, got {checked_active_combat}"
+        );
+        eprintln!(
+            "twophase_prefix_combat_core_v2_and_mutant_backfill PASSED: descents={checked_descents} mutants={checked_mutants} active_combat={checked_active_combat}"
+        );
+    }
+
+    /// Verify 100% bit-exact MinionsState parity between O(1) `apply_noncombat_moves_on_fc_post`
+    /// (from `fc_post_cache`) and `attack_part_fast` across active-combat positions, including
+    /// acyclic moves, chain shifts, 2-cycles, and 3-cycles.
+    #[test]
+    fn twophase_fc_post_cache_bit_exact_parity() {
+        let mut rng = ChaCha8Rng::seed_from_u64(314159);
+        let mut checked_random = 0usize;
+        let mut checked_active = 0usize;
+        for g in 0..24u64 {
+            let real = random_opening(18, 1.0884, &mut rng).0;
+            let start = StepState::begin(&real, 900 + g);
+            let mut l = Lattice::new(start).unwrap();
+            if l.terminal.is_some() || l.start.base.state.turn == 0 {
+                continue;
+            }
+            l.combat_split = true;
+            l.quick = true;
+            l.quick_visited_plain = true;
+            l.take_mode = true;
+            l.keep_taken_returns = true;
+            for _ in 0..8 {
+                let Some((_, sink)) = descend_one_with_path(&mut l) else {
+                    break;
+                };
+                let spec = *l.nodes[sink as usize].state().done();
+                let (fc_key, combat_mask, ccd, se, hnk) = l.fc_core_of_spec(&spec);
+                if hnk {
+                    if l.take(sink).unwrap() {
+                        break;
+                    }
+                    continue;
+                }
+                let h = l.populate_fc_post_cache(fc_key, &spec, combat_mask);
+                let fc_post = l
+                    .fc_post_cache
+                    .get(&h)
+                    .and_then(|(k, p)| (*k == fc_key).then_some(p.as_ref()).flatten())
+                    .cloned()
+                    .expect("fc_post must realize for legal non-necro turn");
+                let fast = apply_noncombat_moves_on_fc_post(
+                    &l.start.base.state,
+                    &fc_post,
+                    &spec,
+                    combat_mask,
+                    ccd,
+                    se,
+                )
+                .expect("O(1) fc_post apply must succeed for legal sink");
+                let ref_post = attack_part_fast(&l.start.base.state, &spec)
+                    .expect("attack_part_fast must succeed for legal sink");
+                assert_eq!(
+                    fast, ref_post,
+                    "bit-exact parity mismatch on game {g} sink {sink}"
+                );
+                checked_random += 1;
+                if combat_mask != 0 {
+                    checked_active += 1;
+                }
+                // Also verify mutated non-combat moves (1-var & 2-var) via `fc_post_cache`
+                // match `attack_part_fast` bit-for-bit without touching `post_cache`.
+                let pc_before = l.post_cache.len();
+                let burst = l.generate_followup_burst(sink, 6, &mut rng);
+                assert_eq!(
+                    l.post_cache.len(),
+                    pc_before,
+                    "fc_post_cache followup burst must not miss into post_cache"
+                );
+                for msink in burst {
+                    let mspec = *l.nodes[msink as usize].state().done();
+                    let mfast = apply_noncombat_moves_on_fc_post(
+                        &l.start.base.state,
+                        &fc_post,
+                        &mspec,
+                        combat_mask,
+                        ccd,
+                        se,
+                    )
+                    .expect("O(1) fc_post apply on burst mutant");
+                    let mref = attack_part_fast(&l.start.base.state, &mspec)
+                        .expect("attack_part_fast on burst mutant");
+                    assert_eq!(
+                        mfast, mref,
+                        "bit-exact parity mismatch on burst mutant game {g}"
+                    );
+                    checked_random += 1;
+                    if combat_mask != 0 {
+                        checked_active += 1;
+                    }
+                }
+                if l.take(sink).unwrap() {
+                    break;
+                }
+            }
+        }
+        assert!(checked_random >= 80, "expected >=80 checks, got {checked_random}");
+        assert!(checked_active >= 10, "expected >=10 active-combat checks, got {checked_active}");
+
+        // Explicit synthetic active-combat position testing a 2-cycle swap and a 3-cycle ring
+        // of non-combat units simultaneously alongside an active kill.
+        let mut s = MinionsState::default();
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 4;
+        // Put necromancers safely far apart.
+        let test_cell = |side: u8, u: Unit| 1 + u as u8 + NUM_UNITS as u8 * side;
+        let n0 = 0u8;
+        let n1 = (NUM_CELLS - 1) as u8;
+        s.cells[n0 as usize] = test_cell(0, Unit::Necromancer);
+        s.cells[n1 as usize] = test_cell(1, Unit::Necromancer);
+        // Active combat pair near top-right: friendly Serpent (atk 3) kills adjacent enemy Skeleton (def 2).
+        let enemy = (NUM_CELLS - 2) as u8;
+        let killer = cells(dilate(bit(enemy)))
+            .find(|&c| c != n1 && c != n0 && s.cells[c as usize] == 0)
+            .expect("killer hex");
+        s.cells[enemy as usize] = test_cell(1, Unit::Skeleton);
+        s.cells[killer as usize] = test_cell(0, Unit::Serpent);
+        // Build a 3-cycle triangle of non-combat Zombies adjacent to each other near n0 (far from enemy).
+        let mut tri = None;
+        'find_tri: for a in cells(FULL) {
+            if s.cells[a as usize] != 0 || dist(a, enemy) <= 3 {
+                continue;
+            }
+            for b in cells(dilate(bit(a))) {
+                if b <= a || s.cells[b as usize] != 0 || dist(b, enemy) <= 3 {
+                    continue;
+                }
+                for c in cells(dilate(bit(a)) & dilate(bit(b))) {
+                    if c <= b || s.cells[c as usize] != 0 || dist(c, enemy) <= 3 {
+                        continue;
+                    }
+                    tri = Some([a, b, c]);
+                    break 'find_tri;
+                }
+            }
+        }
+        let [a, b, c] = tri.expect("non-combat triangle");
+        for &u in &[a, b, c] {
+            s.cells[u as usize] = test_cell(0, Unit::Zombie);
+        }
+        let mut base_spec = TurnSpec::empty();
+        base_spec.targets[enemy as usize] = TARGET_KILL;
+        let (combat_mask, ccd, se, hnk) = combat_core_masks(&s, &base_spec);
+        assert!(!hnk);
+        assert!(has(combat_mask, killer));
+        assert!(!has(combat_mask, a) && !has(combat_mask, b) && !has(combat_mask, c));
+        let fc_post = attack_part_fast(&s, &base_spec).expect("fc_post for synthetic combat");
+        // Test 2-cycle (a <-> b) AND 3-cycle (a -> b -> c -> a).
+        let mut cyc2 = base_spec;
+        cyc2.moves[a as usize] = offset_index(a, b).unwrap();
+        cyc2.moves[b as usize] = offset_index(b, a).unwrap();
+        assert_eq!(
+            apply_noncombat_moves_on_fc_post(&s, &fc_post, &cyc2, combat_mask, ccd, se).unwrap(),
+            attack_part_fast(&s, &cyc2).unwrap(),
+            "2-cycle non-combat parity mismatch"
+        );
+        let mut cyc3 = base_spec;
+        cyc3.moves[a as usize] = offset_index(a, b).unwrap();
+        cyc3.moves[b as usize] = offset_index(b, c).unwrap();
+        cyc3.moves[c as usize] = offset_index(c, a).unwrap();
+        assert_eq!(
+            apply_noncombat_moves_on_fc_post(&s, &fc_post, &cyc3, combat_mask, ccd, se).unwrap(),
+            attack_part_fast(&s, &cyc3).unwrap(),
+            "3-cycle non-combat parity mismatch"
+        );
+        eprintln!(
+            "twophase_fc_post_cache_bit_exact_parity PASSED: random={checked_random} active_combat={checked_active} + 2-cycle & 3-cycle exact"
+        );
+    }
+
+    /// Verify `fmut_followup = true` has 0% Core-var waste, works with both legacy spawns
+    /// and `canon_spawns = true` (including 0-buy `S_stop`), produces realizable reachable
+    /// turns, and generates both `d == 1` and `d >= 2` compound followup edits.
+    #[test]
+    fn twophase_fmut_followup_zero_core_waste_and_d2_compound() {
+        let mut rng = ChaCha8Rng::seed_from_u64(77777);
+        let mut total_mutants = 0usize;
+        let mut d1_count = 0usize;
+        let mut d2_nc_count = 0usize;
+        let mut d2_nc_sp_count = 0usize;
+        let mut d2_sp_count = 0usize;
+        let mut reached_count = 0usize;
+        for canon_spawns in [false, true] {
+            for g in 0..12u64 {
+                let real = random_opening(16, 1.0884, &mut rng).0;
+                let start = StepState::begin(&real, 1200 + g);
+                let mut l = Lattice::new(start).unwrap();
+                if l.terminal.is_some() {
+                    continue;
+                }
+                l.combat_split = true;
+                l.canon_spawns = canon_spawns;
+                l.fmut_followup = true;
+                l.quick = true;
+                l.quick_visited_plain = true;
+                // Reach 3 initial sinks via normal descents.
+                let mut sources = Vec::new();
+                for _ in 0..3 {
+                    if let Some((_, s)) = descend_one_with_path(&mut l) {
+                        sources.push(s);
+                    }
+                }
+                for src in sources {
+                    let src_spec = *l.nodes[src as usize].state().done();
+                    let src_fc = l.sink_fc_key(src);
+                    let base = l.start.base.state.clone();
+                    for _ in 0..24 {
+                        let Some(m) = l.fast_mutant_sink(src, &mut rng) else {
+                            continue;
+                        };
+                        let m_spec = *l.nodes[m as usize].state().done();
+                        let m_fc = l.sink_fc_key(m);
+                        assert_eq!(m_fc, src_fc, "0% Core-var waste invariant violated");
+                        assert!(
+                            turn_actions(&base, &m_spec).is_ok(),
+                            "fmut_followup produced unrealizable turn"
+                        );
+                        // Classify Hamming distance across NonCombatMoves and Spawns.
+                        let mv_diff = (0..NUM_CELLS)
+                            .filter(|&c| {
+                                let a = if src_spec.moves[c] == NO_MOVE { 0 } else { src_spec.moves[c] };
+                                let b = if m_spec.moves[c] == NO_MOVE { 0 } else { m_spec.moves[c] };
+                                a != b
+                            })
+                            .count();
+                        let sp_diff = (0..NUM_CELLS)
+                            .filter(|&c| src_spec.spawns[c] != m_spec.spawns[c])
+                            .count();
+                        let d = mv_diff + sp_diff;
+                        assert!(d >= 1, "mutant must differ from source");
+                        if d == 1 {
+                            d1_count += 1;
+                        } else if mv_diff >= 2 && sp_diff == 0 {
+                            d2_nc_count += 1;
+                        } else if mv_diff >= 1 && sp_diff >= 1 {
+                            d2_nc_sp_count += 1;
+                        } else if sp_diff >= 2 {
+                            d2_sp_count += 1;
+                        }
+                        if reached_count < 20 {
+                            let m_key = l.nodes[m as usize].key;
+                            let mut check_lat = Lattice::new(l.start.clone()).unwrap();
+                            check_lat.combat_split = true;
+                            check_lat.canon_spawns = canon_spawns;
+                            assert!(
+                                check_lat.reach(m_key).unwrap().is_some(),
+                                "fmut_followup key must be reachable (canon_spawns={canon_spawns})"
+                            );
+                            reached_count += 1;
+                        }
+                        total_mutants += 1;
+                    }
+                }
+            }
+        }
+        assert!(total_mutants >= 120, "expected >=120 mutants, got {total_mutants}");
+        assert!(d1_count >= 20, "expected >=20 d=1 mutants, got {d1_count}");
+        assert!(d2_nc_count >= 10, "expected >=10 2-NC mutants, got {d2_nc_count}");
+        assert!(d2_nc_sp_count >= 10, "expected >=10 NC+spawn mutants, got {d2_nc_sp_count}");
+        assert!(d2_sp_count >= 5, "expected >=5 2-spawn/relocation mutants, got {d2_sp_count}");
+        assert_eq!(reached_count, 20);
+        eprintln!(
+            "twophase_fmut_followup_zero_core_waste_and_d2_compound PASSED: total={total_mutants} d1={d1_count} d2_nc={d2_nc_count} d2_nc_sp={d2_nc_sp_count} d2_sp={d2_sp_count}"
+        );
+    }
+
+    /// Verify `generate_followup_burst` produces unique legal same-Core direct sinks
+    /// respecting `ply_dedup` and `take_mode` without mutating `touched`/`dlog`/stats.
+    #[test]
+    fn twophase_generate_followup_burst_unique_and_non_mutating() {
+        let mut rng = ChaCha8Rng::seed_from_u64(99991);
+        let mut total_burst = 0usize;
+        for (canon_spawns, ply_dedup) in [(false, false), (true, true)] {
+            for g in 0..8u64 {
+                let real = random_opening(16, 1.0884, &mut rng).0;
+                let start = StepState::begin(&real, 1500 + g);
+                let mut l = Lattice::new(start).unwrap();
+                if l.terminal.is_some() {
+                    continue;
+                }
+                l.combat_split = true;
+                l.canon_spawns = canon_spawns;
+                l.ply_dedup = ply_dedup;
+                l.take_mode = true;
+                l.keep_taken_returns = true;
+                l.quick = true;
+                l.quick_visited_plain = true;
+                let Some((path, sink)) = descend_one_with_path(&mut l) else {
+                    continue;
+                };
+                let src_info = l.sink_core_info(&path, sink);
+                let _ = l.take(sink).unwrap();
+
+                let touched_before = l.touched.len();
+                let dlog_before = l.dlog.len();
+                let descents_before = l.stats.descents;
+                let exp_before = l.stats.expansions;
+
+                let burst = l.generate_followup_burst(sink, 16, &mut rng);
+
+                assert_eq!(l.touched.len(), touched_before, "burst must not touch `touched`");
+                assert_eq!(l.dlog.len(), dlog_before, "burst must not append to `dlog`");
+                assert_eq!(l.stats.descents, descents_before);
+                assert_eq!(l.stats.expansions, exp_before);
+
+                let mut seen_keys = HashSet::new();
+                let mut seen_pos = HashSet::new();
+                let src_st = l.nodes[sink as usize].state();
+                let src_dk = if ply_dedup {
+                    src_st.base.pos_key()
+                } else {
+                    src_st.base.key()
+                };
+                seen_pos.insert((src_dk, src_st.flipped));
+                let base = l.start.base.state.clone();
+                for id in burst {
+                    let nd = &l.nodes[id as usize];
+                    assert_eq!(nd.kind, Kind::Sink);
+                    assert!(!nd.ever && nd.n == 0 && nd.ret_n == 0);
+                    assert!(seen_keys.insert(nd.key), "duplicate burst key");
+                    let st = nd.state();
+                    let dk = if ply_dedup {
+                        st.base.pos_key()
+                    } else {
+                        st.base.key()
+                    };
+                    assert!(seen_pos.insert((dk, st.flipped)), "duplicate burst position");
+                    assert!(turn_actions(&base, st.done()).is_ok());
+                    let b_info = l.sink_core_info(&[], id);
+                    assert_eq!(b_info.fc_key, src_info.fc_key);
+                    assert_eq!(b_info.prefix_combat, src_info.prefix_combat);
+                    assert_eq!(b_info.core_v2, src_info.core_v2);
+                    total_burst += 1;
+                }
+            }
+        }
+        assert!(total_burst >= 80, "expected >=80 burst sinks, got {total_burst}");
+        eprintln!("twophase_generate_followup_burst_unique_and_non_mutating PASSED: total_burst={total_burst}");
     }
 }
 
