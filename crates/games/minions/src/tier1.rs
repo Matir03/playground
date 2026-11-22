@@ -32,6 +32,7 @@ use crate::steps::{Stage, StepState};
 enum T1Req {
     Expand(u32, u32),
     Sink(u32, u32),
+    Energy(u32, u32),
     Node(u32),
 }
 
@@ -278,6 +279,15 @@ pub struct T1Params {
     /// > 0 (with `core_pool`): check-free followup burst size generated per
     /// Core milestone via `Lattice::generate_followup_burst` into `CorePool[C]`.
     pub core_pool_burst: u32,
+    /// != 0.0 (with `core_pool`): decoupled within-Core energy z-score weight
+    /// (`v0 + core_pool_ew * z_C(E)`) for `CorePool[C]` promotion ordering
+    /// (0.0 = fall back to `energy_1n` / `energy_prior`).
+    pub core_pool_ew: f32,
+    /// > 0 (with `core_pool` + `core_pool_burst > 0`): two-stage `M -> Top-K`
+    /// burst screening — Stage 1 scores all `M = core_pool_burst` burst sinks
+    /// via energy-only `ExpandReq(slots=&[])` (0 `Tier1Net` calls); Stage 2
+    /// evaluates `v0` (`Tier1Net`) on only the top `K` by `E`.
+    pub core_pool_burst_screen: u32,
     /// Root-only 2-level `Core -> Followup` hierarchical PUCT selection.
     pub core_bandit: bool,
     /// Level-1 Core exploration constant in `core_bandit` (default `0.35`).
@@ -474,15 +484,20 @@ pub struct T1Params {
 
 impl T1Params {
     /// Sink value requests also ask for the declaration's energy: the energy
-    /// prior, pi' from energies ([`Self::frac_visits`] 2), or root `energy_1n`.
+    /// prior, pi' from energies ([`Self::frac_visits`] 2), root `energy_1n`,
+    /// or `core_pool` energy ordering/screening (`core_pool_ew` / `core_pool_burst_screen`).
     pub fn wants_energy(&self) -> bool {
-        self.energy_prior || self.frac_visits == 2 || self.energy_1n != 0.0
+        self.energy_prior
+            || self.frac_visits == 2
+            || self.energy_1n != 0.0
+            || (self.core_pool && (self.core_pool_ew != 0.0 || self.core_pool_burst_screen > 0))
     }
 
     /// Whether sink value requests under tier-1 node `t` ask for declaration
     /// energy:
     /// - `energy_prior`: needed at all depths.
-    /// - `energy_1n != 0.0`: needed at root `t == 0` only.
+    /// - `energy_1n != 0.0` or `core_pool && (core_pool_ew != 0.0 || core_pool_burst_screen > 0)`:
+    ///   needed at root `t == 0` only.
     /// - `frac_visits == 2`: needed at interior depths (`t > 0`), and at root `t == 0` only when
     ///   `fv2_root_energy` (e.g. `latgen` recording `root_value()`/`ne()`), `backup_p == 0.0`
     ///   (mean-backed child `q()` reads `ne()`), or `widen_weight != 1.0` (`select`/`pw_visits`
@@ -495,7 +510,10 @@ impl T1Params {
                     || self.fv2_root_energy
                     || self.backup_p == 0.0
                     || self.widen_weight != 1.0))
-            || (t == 0 && self.energy_1n != 0.0)
+            || (t == 0
+                && (self.energy_1n != 0.0
+                    || (self.core_pool
+                        && (self.core_pool_ew != 0.0 || self.core_pool_burst_screen > 0))))
     }
 }
 
@@ -591,6 +609,8 @@ impl Default for T1Params {
             core_pool: false,
             core_pool_c: 2.5,
             core_pool_burst: 0,
+            core_pool_ew: 0.0,
+            core_pool_burst_screen: 0,
             core_bandit: false,
             core_c: 0.35,
             core_pdc: 0.0,
@@ -1009,6 +1029,8 @@ pub struct T1Stats {
     pub core_pool_parked: u64,
     pub core_pool_promoted: u64,
     pub core_pool_burst: u64,
+    pub core_pool_burst_screened: u64,
+    pub core_pool_burst_kept: u64,
     /// Net calls made by `run_until`, their rows (tier-2 expansions; tier-1
     /// values of sinks and nodes) and the time inside them.
     pub eval_calls: u64,
@@ -1115,12 +1137,22 @@ struct CorePoolCand {
     from_widen: bool,
 }
 
+/// One Core's Stage-1 energy-only screening batch (`M -> Top-K`).
+struct BurstScreenBatch {
+    core_key: u64,
+    /// `(sink, pos_key, done)` where `done` flips true when `T1Req::Energy`
+    /// completes (even if `eo.energy` is `NaN`, preventing stalls).
+    items: Vec<(u32, (u128, bool), bool)>,
+}
+
 /// Root-only per-Core reserve pool (`T1Params::core_pool`).
 struct CorePoolState {
     by_core: HashMap<u64, Vec<CorePoolCand>, FixedState>,
     sinks: HashSet<u32, FixedState>,
     pos: HashMap<(u128, bool), u32, FixedState>,
     widen_parked: usize,
+    burst_to_screen: Vec<(u64, Vec<(u32, (u128, bool))>)>,
+    burst_screen_inflight: Vec<BurstScreenBatch>,
     burst_to_eval: Vec<(u32, u64, (u128, bool))>,
     burst_inflight: Vec<(u32, u64, (u128, bool))>,
     burst_done: HashMap<u64, u32, FixedState>,
@@ -1133,6 +1165,8 @@ impl CorePoolState {
             sinks: HashSet::with_hasher(FixedState::with_seed(0x636f_7265_7369_6e6b)),
             pos: HashMap::with_hasher(FixedState::with_seed(0x636f_7265_706f_7331)),
             widen_parked: 0,
+            burst_to_screen: Vec::new(),
+            burst_screen_inflight: Vec::new(),
             burst_to_eval: Vec::new(),
             burst_inflight: Vec::new(),
             burst_done: HashMap::with_hasher(FixedState::with_seed(0x636f_7265_6275_7273)),
@@ -3751,11 +3785,30 @@ impl Tier1 {
             .collect()
     }
 
-    /// Clear root `CorePool`, releasing `busy` on any un-submitted burst sinks.
+    /// Clear root `CorePool`, releasing `busy` on any pending or in-flight burst sinks.
     fn clear_core_pool(&mut self) {
         if let Some(pool) = self.core_pool.take() {
             if let Some(l) = self.nodes[0].lattice.as_mut() {
+                for (_, items) in pool.burst_to_screen {
+                    for (sink, _) in items {
+                        if (sink as usize) < l.nodes.len() {
+                            l.nodes[sink as usize].busy = false;
+                        }
+                    }
+                }
+                for batch in pool.burst_screen_inflight {
+                    for (sink, _, _) in batch.items {
+                        if (sink as usize) < l.nodes.len() {
+                            l.nodes[sink as usize].busy = false;
+                        }
+                    }
+                }
                 for (sink, _, _) in pool.burst_to_eval {
+                    if (sink as usize) < l.nodes.len() {
+                        l.nodes[sink as usize].busy = false;
+                    }
+                }
+                for (sink, _, _) in pool.burst_inflight {
                     if (sink as usize) < l.nodes.len() {
                         l.nodes[sink as usize].busy = false;
                     }
@@ -3905,18 +3958,74 @@ impl Tier1 {
         self.stats.core_pool_parked += 1;
     }
 
+    /// Within-Core `(mean, inv_std)` of finite energies over the union of active
+    /// root children in `core_key` and candidates parked in `CorePool[core_key]`
+    /// (deduplicated by `sink` so no sink is double-counted), returning `Some`
+    /// whenever `cnt >= min_cnt` and `std >= 1e-6 && std.is_finite()`.
+    fn core_energy_z_stats(&self, core_key: u64, min_cnt: usize) -> Option<(f64, f64)> {
+        let l = self.nodes[0].lattice.as_ref();
+        let mut seen: HashSet<u32, FixedState> =
+            HashSet::with_hasher(FixedState::with_seed(0x636f_7265_7a73_7431));
+        let mut vals: Vec<f64> = Vec::new();
+        for &c in &self.nodes[0].children {
+            let cn = &self.nodes[c as usize];
+            if cn.core_key != core_key || cn.sink == NONE || !seen.insert(cn.sink) {
+                continue;
+            }
+            if let Some(e) = l
+                .and_then(|lat| lat.nodes.get(cn.sink as usize))
+                .and_then(|nd| nd.energy)
+                .filter(|e| e.is_finite())
+            {
+                vals.push(f64::from(e));
+            }
+        }
+        if let Some(cands) = self
+            .core_pool
+            .as_ref()
+            .and_then(|p| p.by_core.get(&core_key))
+        {
+            for cand in cands {
+                if cand.sink == NONE || !seen.insert(cand.sink) {
+                    continue;
+                }
+                let en = l
+                    .and_then(|lat| lat.nodes.get(cand.sink as usize))
+                    .and_then(|nd| nd.energy)
+                    .or(cand.energy);
+                if let Some(e) = en.filter(|e| e.is_finite()) {
+                    vals.push(f64::from(e));
+                }
+            }
+        }
+        if vals.len() < min_cnt {
+            return None;
+        }
+        let n = vals.len() as f64;
+        let mean = vals.iter().sum::<f64>() / n;
+        let var_sum: f64 = vals.iter().map(|&x| (x - mean) * (x - mean)).sum();
+        let std = (var_sum / n).sqrt();
+        (std >= 1e-6 && std.is_finite()).then_some((mean, 1.0 / std))
+    }
+
     /// Pop the highest-scoring candidate from `CorePool[core_key]` (by `v0`,
-    /// or `v0 + a * z(E)` when energy is present on >= 2 candidates in that Core).
+    /// or `v0 + w * z_C(E)` when `core_pool_ew` / `energy_1n` / `energy_prior`
+    /// is enabled, preferring within-Core z-score over `(active in C ∪ pool[C])`
+    /// whenever `cnt >= 3`, falling back to root z-score when `< 3`).
     fn core_pool_pop_best(&mut self, core_key: u64) -> Option<CorePoolCand> {
-        let e_weight = if self.params.energy_1n != 0.0 {
+        let e_weight = if self.params.core_pool_ew != 0.0 {
+            f64::from(self.params.core_pool_ew)
+        } else if self.params.energy_1n != 0.0 {
             f64::from(self.params.energy_1n)
         } else if self.params.energy_prior {
             0.02
         } else {
             0.0
         };
-        let root_z = if e_weight != 0.0 {
-            self.root_energy_z_stats(false)
+        let z_stats = if e_weight != 0.0 {
+            self.core_energy_z_stats(core_key, 3)
+                .or_else(|| self.root_energy_z_stats(false))
+                .or_else(|| self.core_energy_z_stats(core_key, 2))
         } else {
             None
         };
@@ -3926,40 +4035,6 @@ impl Tier1 {
         if cands.is_empty() {
             return None;
         }
-        let z_stats = if e_weight != 0.0 {
-            root_z.or_else(|| {
-                let mut cnt = 0u32;
-                let mut sum = 0.0f64;
-                for cand in cands.iter() {
-                    let en = l
-                        .and_then(|lat| lat.nodes[cand.sink as usize].energy)
-                        .or(cand.energy);
-                    if let Some(e) = en.filter(|e| e.is_finite()) {
-                        cnt += 1;
-                        sum += f64::from(e);
-                    }
-                }
-                if cnt >= 2 {
-                    let mean = sum / f64::from(cnt);
-                    let mut vs = 0.0f64;
-                    for cand in cands.iter() {
-                        let en = l
-                            .and_then(|lat| lat.nodes[cand.sink as usize].energy)
-                            .or(cand.energy);
-                        if let Some(e) = en.filter(|e| e.is_finite()) {
-                            let d = f64::from(e) - mean;
-                            vs += d * d;
-                        }
-                    }
-                    let std = (vs / f64::from(cnt)).sqrt();
-                    (std >= 1e-6 && std.is_finite()).then_some((mean, 1.0 / std))
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        };
         let mut best_idx = 0usize;
         let mut best_score = f64::NEG_INFINITY;
         let mut best_v0 = f32::NEG_INFINITY;
@@ -3967,7 +4042,8 @@ impl Tier1 {
         for (i, cand) in cands.iter().enumerate() {
             let e_bonus = if let Some((mean, inv_std)) = z_stats {
                 let en = l
-                    .and_then(|lat| lat.nodes[cand.sink as usize].energy)
+                    .and_then(|lat| lat.nodes.get(cand.sink as usize))
+                    .and_then(|nd| nd.energy)
                     .or(cand.energy);
                 en.filter(|e| e.is_finite())
                     .map_or(0.0, |e| e_weight * (f64::from(e) - mean) * inv_std)
@@ -4090,7 +4166,9 @@ impl Tier1 {
                     (
                         p.burst_done.get(&ck).copied().unwrap_or(0),
                         p.by_core.get(&ck).map_or(true, Vec::is_empty),
-                        p.burst_to_eval.iter().any(|&(_, c, _)| c == ck)
+                        p.burst_to_screen.iter().any(|(c, _)| *c == ck)
+                            || p.burst_screen_inflight.iter().any(|b| b.core_key == ck)
+                            || p.burst_to_eval.iter().any(|&(_, c, _)| c == ck)
                             || p.burst_inflight.iter().any(|&(_, c, _)| c == ck),
                     )
                 });
@@ -4104,6 +4182,7 @@ impl Tier1 {
             return;
         }
         to_burst.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let screen_k = self.params.core_pool_burst_screen as usize;
         for (ck, n_c, src_sink) in to_burst {
             let sinks = {
                 let l = self.nodes[0].lattice.as_mut().expect("lattice");
@@ -4113,18 +4192,23 @@ impl Tier1 {
                 let pool = self.core_pool.get_or_insert_with(CorePoolState::new);
                 pool.burst_done.insert(ck, n_c);
             }
+            let mut stage1_items: Vec<(u32, (u128, bool))> = Vec::new();
             for sink in sinks {
-                let (st_clone, val_opt, energy, prefix, core) = {
+                let (st_clone, val_opt, busy, energy, prefix, core) = {
                     let l = self.lattice(0);
                     let nd = &l.nodes[sink as usize];
                     (
                         nd.state().clone(),
                         nd.value,
+                        nd.busy,
                         nd.energy,
                         l.sink_prefixes(&[], sink),
                         l.sink_core_info(&[], sink),
                     )
                 };
+                if busy {
+                    continue;
+                }
                 let pk = self.state_pos_key(&st_clone);
                 if self.root_children_contains(sink, &st_clone, pk)
                     || self.core_pool_contains(sink, &st_clone, pk)
@@ -4153,14 +4237,64 @@ impl Tier1 {
                     let pool = self.core_pool.get_or_insert_with(CorePoolState::new);
                     pool.sinks.insert(sink);
                     pool.pos.insert(pk, sink);
-                    pool.burst_to_eval.push((sink, core.core_key, pk));
+                    if screen_k > 0 {
+                        stage1_items.push((sink, pk));
+                    } else {
+                        pool.burst_to_eval.push((sink, core.core_key, pk));
+                    }
                 }
+            }
+            if !stage1_items.is_empty() {
+                self.stats.core_pool_burst_screened += stage1_items.len() as u64;
+                let pool = self.core_pool.get_or_insert_with(CorePoolState::new);
+                pool.burst_to_screen.push((ck, stage1_items));
             }
         }
     }
 
-    /// Append any pending `CorePool` burst sinks as `T1Req::Sink(0, sink)` onto `reqs`.
+    /// Append any pending `CorePool` burst sinks onto `reqs`:
+    /// - Stage-1 screening sinks as energy-only `T1Req::Energy(0, sink)` (0 `Tier1Net` calls).
+    /// - Stage-2 value sinks as `T1Req::Sink(0, sink)`.
     fn take_core_pool_burst_reqs(&mut self, reqs: &mut Vec<T1Req>) {
+        let to_screen = {
+            let Some(pool) = self.core_pool.as_mut() else {
+                return;
+            };
+            mem::take(&mut pool.burst_to_screen)
+        };
+        let mut any_all_cached = false;
+        if !to_screen.is_empty() {
+            let mut new_batches = Vec::with_capacity(to_screen.len());
+            for (ck, items) in to_screen {
+                let mut batch_items = Vec::with_capacity(items.len());
+                let mut all_done = true;
+                for (sink, pk) in items {
+                    let has_e = self.nodes[0]
+                        .lattice
+                        .as_ref()
+                        .and_then(|l| l.nodes.get(sink as usize))
+                        .is_some_and(|nd| nd.energy.is_some());
+                    if !has_e {
+                        reqs.push(T1Req::Energy(0, sink));
+                        all_done = false;
+                    }
+                    batch_items.push((sink, pk, has_e));
+                }
+                if all_done {
+                    any_all_cached = true;
+                }
+                new_batches.push(BurstScreenBatch {
+                    core_key: ck,
+                    items: batch_items,
+                });
+            }
+            if let Some(pool) = self.core_pool.as_mut() {
+                pool.burst_screen_inflight.extend(new_batches);
+            }
+            if any_all_cached {
+                self.ingest_core_pool_burst_screen();
+            }
+        }
         let Some(pool) = self.core_pool.as_mut() else {
             return;
         };
@@ -4174,8 +4308,130 @@ impl Tier1 {
         }
     }
 
-    /// Move evaluated `CorePool` burst sinks into `CorePool[C]`.
+    /// Record that Stage-1 energy evaluation returned for `sink` (even if `NaN`).
+    fn mark_burst_screen_done(&mut self, sink: u32) {
+        let Some(pool) = self.core_pool.as_mut() else {
+            return;
+        };
+        for batch in &mut pool.burst_screen_inflight {
+            for (s, _, done) in &mut batch.items {
+                if *s == sink {
+                    *done = true;
+                }
+            }
+        }
+    }
+
+    /// Resolve completed Stage-1 energy-screening batches (`M -> Top-K` by `E`),
+    /// promoting top `K` to `burst_to_eval` and releasing `busy` + dedup keys on
+    /// the dropped `M - K` sinks.
+    fn ingest_core_pool_burst_screen(&mut self) {
+        let k = self.params.core_pool_burst_screen as usize;
+        if k == 0 {
+            return;
+        }
+        let pending = {
+            let Some(pool) = self.core_pool.as_mut() else {
+                return;
+            };
+            if pool.burst_screen_inflight.is_empty() {
+                return;
+            }
+            mem::take(&mut pool.burst_screen_inflight)
+        };
+        let mut still_inflight = Vec::new();
+        for batch in pending {
+            if !batch.items.iter().all(|&(_, _, done)| done) {
+                still_inflight.push(batch);
+                continue;
+            }
+            let mut eligible: Vec<(u32, (u128, bool), Option<f32>, u64)> = Vec::new();
+            let mut drop_sinks: Vec<(u32, (u128, bool))> = Vec::new();
+            for (sink, pk, _) in batch.items {
+                let info = self.nodes[0].lattice.as_ref().and_then(|l| {
+                    let nd = l.nodes.get(sink as usize)?;
+                    Some((
+                        nd.state().clone(),
+                        nd.value,
+                        nd.energy.filter(|e| e.is_finite()),
+                        l.sink_prefixes(&[], sink),
+                        l.sink_core_info(&[], sink),
+                    ))
+                });
+                let Some((st, val_opt, en_opt, prefix, core)) = info else {
+                    drop_sinks.push((sink, pk));
+                    continue;
+                };
+                if self.root_children_contains(sink, &st, pk) {
+                    drop_sinks.push((sink, pk));
+                    continue;
+                }
+                if let Some(v0) = val_opt {
+                    if let Some(l) = self.nodes[0].lattice.as_mut() {
+                        if (sink as usize) < l.nodes.len() {
+                            l.nodes[sink as usize].busy = false;
+                        }
+                    }
+                    if let Some(pool) = self.core_pool.as_mut() {
+                        pool.by_core
+                            .entry(core.core_key)
+                            .or_default()
+                            .push(CorePoolCand {
+                                sink,
+                                v0,
+                                energy: en_opt,
+                                prefix,
+                                core_key: core.core_key,
+                                core_v2: core.core_v2,
+                                pos_key: pk,
+                                from_widen: false,
+                            });
+                        self.stats.core_pool_parked += 1;
+                    }
+                    continue;
+                }
+                eligible.push((sink, pk, en_opt, core.core_key));
+            }
+            eligible.sort_unstable_by(|a, b| {
+                let ea = a.2.unwrap_or(f32::NEG_INFINITY);
+                let eb = b.2.unwrap_or(f32::NEG_INFINITY);
+                eb.total_cmp(&ea).then_with(|| a.0.cmp(&b.0))
+            });
+            let keep_n = k.min(eligible.len());
+            for &(sink, pk, _, _) in &eligible[keep_n..] {
+                drop_sinks.push((sink, pk));
+            }
+            if let Some(l) = self.nodes[0].lattice.as_mut() {
+                for &(sink, _) in &drop_sinks {
+                    if (sink as usize) < l.nodes.len() {
+                        l.nodes[sink as usize].busy = false;
+                    }
+                }
+            }
+            if let Some(pool) = self.core_pool.as_mut() {
+                for (sink, pk) in drop_sinks {
+                    pool.sinks.remove(&sink);
+                    if pool.pos.get(&pk).copied() == Some(sink) {
+                        pool.pos.remove(&pk);
+                    }
+                }
+                for &(sink, pk, _, ck) in &eligible[..keep_n] {
+                    pool.burst_to_eval.push((sink, ck, pk));
+                }
+            }
+            self.stats.core_pool_burst_kept += keep_n as u64;
+        }
+        if !still_inflight.is_empty() {
+            if let Some(pool) = self.core_pool.as_mut() {
+                pool.burst_screen_inflight.extend(still_inflight);
+            }
+        }
+    }
+
+    /// Advance completed Stage-1 energy-screened batches to Stage 2, and move
+    /// evaluated Stage-2 `CorePool` burst sinks into `CorePool[C]`.
     fn ingest_core_pool_burst(&mut self) {
+        self.ingest_core_pool_burst_screen();
         let pending = {
             let Some(pool) = self.core_pool.as_mut() else {
                 return;
@@ -5354,9 +5610,48 @@ impl Tier1 {
                 self.maybe_queue_core_pool_burst();
                 let mut burst_reqs = Vec::new();
                 self.take_core_pool_burst_reqs(&mut burst_reqs);
+                let energy_sinks: Vec<u32> = burst_reqs
+                    .iter()
+                    .filter_map(|r| match *r {
+                        T1Req::Energy(0, n) => Some(n),
+                        _ => None,
+                    })
+                    .collect();
+                if !energy_sinks.is_empty() {
+                    let decls: Vec<(u32, StepState)> = {
+                        let l = self.lattice(0);
+                        energy_sinks
+                            .iter()
+                            .map(|&n| {
+                                (n, decl_state(&l.start, l.nodes[n as usize].state().done()))
+                            })
+                            .collect()
+                    };
+                    let outs = {
+                        let l = self.lattice(0);
+                        let ex: Vec<ExpandReq<'_>> = decls
+                            .iter()
+                            .map(|(_, d)| ExpandReq {
+                                root: &l.start,
+                                node: d,
+                                slots: &[],
+                                trunk: l.trunk.clone(),
+                            })
+                            .collect();
+                        eval.expand(&ex)?
+                    };
+                    for ((n, _), eo) in decls.iter().zip(outs.iter()) {
+                        self.lattice_mut(0).feed_energy(*n, eo.energy);
+                        self.mark_burst_screen_done(*n);
+                    }
+                    self.ingest_core_pool_burst();
+                    self.take_core_pool_burst_reqs(&mut burst_reqs);
+                }
                 for req in burst_reqs {
                     if let T1Req::Sink(t, n) = req {
-                        if self.params.wants_energy_at(t) {
+                        if self.params.wants_energy_at(t)
+                            && self.lattice(t).nodes[n as usize].energy.is_none()
+                        {
                             let l = self.lattice(t);
                             let d = decl_state(&l.start, l.nodes[n as usize].state().done());
                             let ereq = ExpandReq {
@@ -5395,7 +5690,9 @@ impl Tier1 {
                         self.feed_expand(t, n, &out);
                     }
                     Need1::SinkValue { t, n } => {
-                        if self.params.wants_energy_at(t) {
+                        if self.params.wants_energy_at(t)
+                            && self.lattice(t).nodes[n as usize].energy.is_none()
+                        {
                             let l = self.lattice(t);
                             let d = decl_state(&l.start, l.nodes[n as usize].state().done());
                             let ereq = ExpandReq {
@@ -5630,12 +5927,21 @@ impl Tier1 {
                     _ => None,
                 })
                 .collect();
-            // With energy priors or root `energy_1n`, each eligible sink value
-            // request also asks for its declaration's energy (a kid-less tier-2 row).
+            // With energy priors, root `energy_1n`, or `core_pool` energy ordering/screening,
+            // each eligible sink value request lacking cached energy (and each Stage-1
+            // energy-only `R::Energy` request) asks for its declaration's energy (a kid-less tier-2 row).
             let decls: Vec<(u32, u32, StepState)> = if self.params.wants_energy() {
                 reqs.iter()
                     .filter_map(|r| match *r {
-                        R::Sink(t, n) if self.params.wants_energy_at(t) => {
+                        R::Energy(t, n) => {
+                            let l = self.lattice(t);
+                            let s = &l.nodes[n as usize].state();
+                            Some((t, n, decl_state(&l.start, s.done())))
+                        }
+                        R::Sink(t, n)
+                            if self.params.wants_energy_at(t)
+                                && self.lattice(t).nodes[n as usize].energy.is_none() =>
+                        {
                             let l = self.lattice(t);
                             let s = &l.nodes[n as usize].state();
                             Some((t, n, decl_state(&l.start, s.done())))
@@ -5662,6 +5968,7 @@ impl Tier1 {
                             });
                         }
                         R::Sink(t, n) => states.push(self.lattice(t).nodes[n as usize].state()),
+                        R::Energy(_, _) => {}
                         R::Node(t) => states.push(&self.nodes[t as usize].state),
                     }
                 }
@@ -6021,7 +6328,15 @@ impl Tier1 {
         let decls: Vec<(u32, u32, StepState)> = if self.params.wants_energy() {
             reqs.iter()
                 .filter_map(|r| match *r {
-                    R::Sink(t, n) if self.params.wants_energy_at(t) => {
+                    R::Energy(t, n) => {
+                        let l = self.lattice(t);
+                        let s = &l.nodes[n as usize].state();
+                        Some((t, n, decl_state(&l.start, s.done())))
+                    }
+                    R::Sink(t, n)
+                        if self.params.wants_energy_at(t)
+                            && self.lattice(t).nodes[n as usize].energy.is_none() =>
+                    {
                         let l = self.lattice(t);
                         let s = &l.nodes[n as usize].state();
                         Some((t, n, decl_state(&l.start, s.done())))
@@ -6047,6 +6362,7 @@ impl Tier1 {
                         });
                     }
                     R::Sink(t, n) => states.push(self.lattice(t).nodes[n as usize].state()),
+                    R::Energy(_, _) => {}
                     R::Node(t) => states.push(&self.nodes[t as usize].state),
                 }
             }
@@ -6105,6 +6421,8 @@ impl Tier1 {
                         .entry(t)
                         .or_default()
                         .push(F::V(n, v.next().expect("a value"))),
+                    R::Energy(0, n) => self.mark_burst_screen_done(n),
+                    R::Energy(_, _) => {}
                     R::Node(t) => nodes_v.push((t, v.next().expect("a value"))),
                 }
             }
@@ -6180,6 +6498,8 @@ impl Tier1 {
                 match r {
                     R::Expand(t, n) => self.feed_expand(t, n, e.next().expect("an output")),
                     R::Sink(t, n) => self.feed_sink_value(t, n, v.next().expect("a value")),
+                    R::Energy(0, n) => self.mark_burst_screen_done(n),
+                    R::Energy(_, _) => {}
                     R::Node(t) => self.feed_node_value(t, v.next().expect("a value")),
                 }
             }
@@ -7227,6 +7547,7 @@ mod tests {
     use std::collections::HashSet;
     use std::hash::{Hash, Hasher};
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::sync::Mutex;
     use std::time::Instant;
 
     use super::*;
@@ -9031,6 +9352,499 @@ mod tests {
             "parked candidates must promote after widen_done=true as N_C grows"
         );
         assert_tier1_tree_invariants(&t_ex, 60, "cpool_widen_done");
+    }
+
+    /// Decoupled `core_pool_ew` + within-Core z-score (`cnt >= 3`) and async two-stage
+    /// `M -> Top-K` `CorePool` burst energy screening (`core_pool_burst_screen`):
+    /// verify default-off bit-exact parity, root-only `wants_energy_at`, within-Core
+    /// vs root z-score behavior, exact Stage-1 energy-only -> Stage-2 top-K `value1`
+    /// screening + dropped-sink cleanup (`busy == false`, removed from `sinks`/`pos`),
+    /// no duplicate Stage-2 energy calls, and graceful `NaN`-energy fallback.
+    #[test]
+    fn tier1_core_pool_ew_and_burst_screen() {
+        // 1. Default-off flags: wants_energy stays off, and search is bit-identical.
+        let p_off = T1Params {
+            combat_split: true,
+            core_pool: true,
+            core_pool_c: 2.5,
+            core_pool_burst: 8,
+            core_pool_ew: 0.0,
+            core_pool_burst_screen: 0,
+            pw_c: 6.0,
+            pw_alpha: 0.5,
+            backup_p: 16.0,
+            value_prior_tau: 100.0,
+            ..T1Params::default()
+        };
+        assert!(!p_off.wants_energy());
+        assert!(!p_off.wants_energy_at(0));
+        assert!(!p_off.wants_energy_at(1));
+
+        let p_ew_no_pool = T1Params {
+            core_pool: false,
+            core_pool_ew: 0.025,
+            core_pool_burst_screen: 3,
+            ..T1Params::default()
+        };
+        assert!(!p_ew_no_pool.wants_energy());
+        assert!(!p_ew_no_pool.wants_energy_at(0));
+
+        let p_ew_only = T1Params {
+            core_pool: true,
+            core_pool_ew: 0.025,
+            energy_1n: 0.0,
+            ..T1Params::default()
+        };
+        assert!(p_ew_only.wants_energy());
+        assert!(p_ew_only.wants_energy_at(0));
+        assert!(!p_ew_only.wants_energy_at(1));
+
+        let p_scr_only = T1Params {
+            core_pool: true,
+            core_pool_ew: 0.0,
+            core_pool_burst_screen: 3,
+            energy_1n: 0.0,
+            ..T1Params::default()
+        };
+        assert!(p_scr_only.wants_energy());
+        assert!(p_scr_only.wants_energy_at(0));
+        assert!(!p_scr_only.wants_energy_at(1));
+
+        let mut rng = ChaCha8Rng::seed_from_u64(77);
+        let pos = random_opening(8, 1.0884, &mut rng).0;
+        let mut t_a = Tier1::new(StepState::begin(&pos, 11), p_off.clone());
+        let mut t_b = Tier1::new(StepState::begin(&pos, 11), p_off);
+        t_a.run_inflight(&HashLatticeEval, 80, 8).unwrap();
+        t_b.run_inflight(&HashLatticeEval, 80, 8).unwrap();
+        assert_eq!(t_a.best_child(), t_b.best_child());
+        assert_eq!(t_a.stats.expand_rows, t_b.stats.expand_rows);
+        assert_eq!(t_a.stats.value_rows, t_b.stats.value_rows);
+        assert_eq!(t_a.stats.core_pool_burst_screened, 0);
+        let dist_a: Vec<(u32, u32)> = t_a.nodes[0]
+            .children
+            .iter()
+            .map(|&c| (t_a.nodes[c as usize].sink, t_a.nodes[c as usize].n))
+            .collect();
+        let dist_b: Vec<(u32, u32)> = t_b.nodes[0]
+            .children
+            .iter()
+            .map(|&c| (t_b.nodes[c as usize].sink, t_b.nodes[c as usize].n))
+            .collect();
+        assert_eq!(dist_a, dist_b);
+
+        // 2. Decoupled core_pool_ew + within-Core z-score (cnt >= 3) vs root z-score fallback.
+        let mut t_z = Tier1::new(
+            StepState::begin(&pos, 19),
+            T1Params {
+                combat_split: true,
+                core_pool: true,
+                core_pool_ew: 0.03,
+                energy_1n: 0.0,
+                pw_c: 4.0,
+                ..T1Params::default()
+            },
+        );
+        t_z.run(&HashLatticeEval, 12).unwrap();
+        assert!(t_z.nodes[0].children.len() >= 3);
+        t_z.nodes[0].children.truncate(3);
+        let (c0, c1, c2) = (
+            t_z.nodes[0].children[0],
+            t_z.nodes[0].children[1],
+            t_z.nodes[0].children[2],
+        );
+        // Core 1 active child has tight energy 1.0; Core 2 decoy children have +/-100.0
+        // so root_std ~ 63 (suppressing z_root delta to ~0.003) while Core 1 std ~ 0.082.
+        t_z.nodes[c0 as usize].core_key = 0xA1;
+        t_z.nodes[c1 as usize].core_key = 0xB2;
+        t_z.nodes[c2 as usize].core_key = 0xB2;
+        let s0 = t_z.nodes[c0 as usize].sink;
+        let s1 = t_z.nodes[c1 as usize].sink;
+        let s2 = t_z.nodes[c2 as usize].sink;
+        t_z.lattice_mut(0).feed_energy(s0, 1.0);
+        t_z.lattice_mut(0).feed_energy(s1, 100.0);
+        t_z.lattice_mut(0).feed_energy(s2, -100.0);
+
+        let dummy_hi = 900_001u32;
+        let dummy_lo = 900_002u32;
+        t_z.core_pool_park(CorePoolCand {
+            sink: dummy_hi,
+            v0: 0.50,
+            energy: Some(1.1),
+            prefix: [NONE; 3],
+            core_key: 0xA1,
+            core_v2: None,
+            pos_key: (1, false),
+            from_widen: false,
+        });
+        t_z.core_pool_park(CorePoolCand {
+            sink: dummy_lo,
+            v0: 0.54,
+            energy: Some(0.9),
+            prefix: [NONE; 3],
+            core_key: 0xA1,
+            core_v2: None,
+            pos_key: (2, false),
+            from_widen: false,
+        });
+        // Union (active in Core 0xA1 + CorePool[0xA1]) has cnt = 3 -> within-Core z-score:
+        // bonus delta = 0.03 * 2.45 = 0.0735 > 0.04, so dummy_hi (v0=0.50, E=1.1) wins!
+        let pop_in_core = t_z.core_pool_pop_best(0xA1).unwrap();
+        assert_eq!(
+            pop_in_core.sink, dummy_hi,
+            "within-Core z-score (cnt=3) must override diluted root_std"
+        );
+        // Re-park dummy_hi and remove active child s0's energy so Core 0xA1 has only cnt = 2 < 3:
+        // must fall back to root_energy_z_stats(false) (std ~ 63), so dummy_lo (v0=0.54) wins!
+        t_z.core_pool_park(pop_in_core);
+        t_z.lattice_mut(0).nodes[s0 as usize].energy = None;
+        let pop_fallback = t_z.core_pool_pop_best(0xA1).unwrap();
+        assert_eq!(
+            pop_fallback.sink, dummy_lo,
+            "with cnt=2 < 3 in Core, must fall back to root_energy_z_stats(false)"
+        );
+
+        // 3. Two-stage M -> Top-K burst screening (cpburst=12, cpbscreen=3):
+        //    verify Stage 1 runs expand(slots=&[]) on all M with 0 value1 calls,
+        //    Stage 2 runs value1 on <= 3 (exact top-3 by E) with 0 duplicate energy calls,
+        //    and dropped M-K sinks clear busy=false and leave pool.sinks/pool.pos.
+        struct RecordingEnergyEval {
+            energy_reqs: Mutex<Vec<u128>>,
+            value_reqs: Mutex<Vec<u128>>,
+        }
+        impl RecordingEnergyEval {
+            fn new() -> Self {
+                RecordingEnergyEval {
+                    energy_reqs: Mutex::new(Vec::new()),
+                    value_reqs: Mutex::new(Vec::new()),
+                }
+            }
+            fn score_for(st: &StepState) -> f32 {
+                let k = st.base.key();
+                let mix = k.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (k >> 32);
+                ((mix % 10_000) as f32 / 1_000.0) - 5.0
+            }
+        }
+        impl LatticeEval for RecordingEnergyEval {
+            fn both(
+                &self,
+                reqs: &[ExpandReq],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                let (mut outs, vals) = HashLatticeEval.both(reqs, states)?;
+                {
+                    let mut eq = self.energy_reqs.lock().unwrap();
+                    for (r, o) in reqs.iter().zip(outs.iter_mut()) {
+                        if r.slots.is_empty() {
+                            eq.push(r.node.base.key());
+                            o.energy = Self::score_for(r.node);
+                        }
+                    }
+                }
+                {
+                    let mut vq = self.value_reqs.lock().unwrap();
+                    for s in states {
+                        vq.push(s.base.key());
+                    }
+                }
+                Ok((outs, vals))
+            }
+        }
+
+        // Find a position where a burst produces > 3 fresh sinks (works on both 7x7 and board10).
+        let mut burst_pos = pos.clone();
+        let mut search_rng = ChaCha8Rng::seed_from_u64(31415);
+        for attempt in 0..16u32 {
+            let cand = if attempt == 0 {
+                pos.clone()
+            } else {
+                random_opening(8 + (attempt % 5) * 2, 1.0884, &mut search_rng).0
+            };
+            let mut probe = Tier1::new(
+                StepState::begin(&cand, 31),
+                T1Params {
+                    combat_split: true,
+                    core_pool: true,
+                    core_pool_c: 0.0,
+                    core_pool_burst: 12,
+                    core_pool_burst_screen: 3,
+                    core_pool_ew: 0.025,
+                    pw_c: 4.0,
+                    backup_p: 16.0,
+                    value_prior_tau: 100.0,
+                    ..T1Params::default()
+                },
+            );
+            let rec = RecordingEnergyEval::new();
+            probe.run_inflight(&rec, 48, 8).unwrap();
+            if probe.stats.core_pool_burst_screened >= 6 {
+                burst_pos = cand;
+                break;
+            }
+        }
+
+        // 3a. Exact single-burst Stage-1 -> Stage-2 audit.
+        let rec = RecordingEnergyEval::new();
+        let mut tb = Tier1::new(
+            StepState::begin(&burst_pos, 31),
+            T1Params {
+                combat_split: true,
+                core_pool: true,
+                core_pool_c: 0.0,
+                core_pool_burst: 0, // warm up root first, then trigger one controlled burst
+                core_pool_burst_screen: 3,
+                core_pool_ew: 0.025,
+                pw_c: 4.0,
+                backup_p: 16.0,
+                value_prior_tau: 100.0,
+                ..T1Params::default()
+            },
+        );
+        tb.run_inflight(&rec, 24, 4).unwrap();
+        tb.params.core_pool_burst = 12;
+        rec.energy_reqs.lock().unwrap().clear();
+        rec.value_reqs.lock().unwrap().clear();
+        tb.maybe_queue_core_pool_burst();
+        let queued_m: Vec<(u32, (u128, bool))> = tb
+            .core_pool
+            .as_ref()
+            .expect("core_pool")
+            .burst_to_screen
+            .iter()
+            .flat_map(|(_, items)| items.iter().copied())
+            .collect();
+        assert!(
+            queued_m.len() > 3,
+            "expected > 3 burst sinks in Stage-1 screening batch (got {})",
+            queued_m.len()
+        );
+        let mut s1_reqs = Vec::new();
+        tb.take_core_pool_burst_reqs(&mut s1_reqs);
+        let s1_energy_sinks: Vec<u32> = s1_reqs
+            .iter()
+            .filter_map(|r| match *r {
+                T1Req::Energy(0, n) => Some(n),
+                _ => None,
+            })
+            .collect();
+        let s1_val_cnt = s1_reqs
+            .iter()
+            .filter(|r| matches!(r, T1Req::Sink(_, _) | T1Req::Node(_)))
+            .count();
+        assert_eq!(
+            s1_energy_sinks.len(),
+            queued_m.len(),
+            "Stage 1 must emit Energy req for every uncached burst sink"
+        );
+        assert_eq!(s1_val_cnt, 0, "Stage 1 must emit ZERO Tier1Net value1 reqs");
+
+        // Execute Stage-1 energy-only batch (0 value1 states).
+        let s1_decls: Vec<(u32, u32, StepState)> = s1_energy_sinks
+            .iter()
+            .map(|&n| {
+                let l = tb.lattice(0);
+                (0u32, n, decl_state(&l.start, l.nodes[n as usize].state().done()))
+            })
+            .collect();
+        let (s1_outs, s1_vals) = {
+            let l = tb.lattice(0);
+            let ex: Vec<ExpandReq<'_>> = s1_decls
+                .iter()
+                .map(|(_, _, d)| ExpandReq {
+                    root: &l.start,
+                    node: d,
+                    slots: &[],
+                    trunk: l.trunk.clone(),
+                })
+                .collect();
+            rec.both(&ex, &[]).unwrap()
+        };
+        assert_eq!(rec.energy_reqs.lock().unwrap().len(), queued_m.len());
+        assert_eq!(rec.value_reqs.lock().unwrap().len(), 0);
+        tb.feed_batch(s1_reqs, s1_decls, s1_outs, s1_vals);
+
+        // Compute expected top-3 per core by finite energy desc, sink asc.
+        let mut expected_scored: Vec<(u32, f32)> = queued_m
+            .iter()
+            .map(|&(sink, _)| {
+                let e = tb.lattice(0).nodes[sink as usize].energy.expect("stage1 energy");
+                (sink, e)
+            })
+            .collect();
+        expected_scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        // Stage 2: verify at most 3 kept per burst batch, and every dropped sink is clean.
+        let mut s2_reqs = Vec::new();
+        tb.take_core_pool_burst_reqs(&mut s2_reqs);
+        let s2_sinks: Vec<u32> = s2_reqs
+            .iter()
+            .filter_map(|r| match *r {
+                T1Req::Sink(0, n) => Some(n),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !s2_sinks.is_empty() && s2_sinks.len() <= 3 * tb.core_pool.as_ref().unwrap().burst_done.len(),
+            "Stage 2 must keep at most K=3 per burst core (got {:?})",
+            s2_sinks
+        );
+        // When only 1 core bursted, kept sinks must match exact top-3 by energy.
+        if tb.core_pool.as_ref().unwrap().burst_done.len() == 1 {
+            let top3: Vec<u32> = expected_scored.iter().take(3).map(|&(s, _)| s).collect();
+            assert_eq!(s2_sinks, top3, "Stage 2 must select exact top-3 by E");
+        }
+        let s2_set: HashSet<u32> = s2_sinks.iter().copied().collect();
+        let pool_ref = tb.core_pool.as_ref().unwrap();
+        let lat_ref = tb.lattice(0);
+        let mut dropped_checked = 0usize;
+        for &(sink, pk) in &queued_m {
+            if !s2_set.contains(&sink) {
+                assert!(
+                    !lat_ref.nodes[sink as usize].busy,
+                    "dropped sink {sink} must have busy == false"
+                );
+                assert!(
+                    !pool_ref.sinks.contains(&sink),
+                    "dropped sink {sink} must be removed from pool.sinks"
+                );
+                assert_ne!(
+                    pool_ref.pos.get(&pk).copied(),
+                    Some(sink),
+                    "dropped sink {sink} must be removed from pool.pos"
+                );
+                dropped_checked += 1;
+            }
+        }
+        assert!(dropped_checked >= 1, "expected dropped M-K sinks");
+
+        // Verify Stage 2 sends ZERO duplicate energy ExpandReqs because nd.energy.is_some().
+        let dup_decls: Vec<u32> = s2_reqs
+            .iter()
+            .filter_map(|r| match *r {
+                T1Req::Sink(t, n)
+                    if tb.params.wants_energy_at(t)
+                        && tb.lattice(t).nodes[n as usize].energy.is_none() =>
+                {
+                    Some(n)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            dup_decls.is_empty(),
+            "Stage 2 must NOT re-request energy on already-screened sinks"
+        );
+
+        // Execute Stage-2 value1 batch and verify clean ingestion into CorePool.
+        rec.energy_reqs.lock().unwrap().clear();
+        rec.value_reqs.lock().unwrap().clear();
+        let (s2_outs, s2_vals) = {
+            let l = tb.lattice(0);
+            let states: Vec<&StepState> = s2_sinks
+                .iter()
+                .map(|&n| l.nodes[n as usize].state())
+                .collect();
+            rec.both(&[], &states).unwrap()
+        };
+        assert_eq!(rec.energy_reqs.lock().unwrap().len(), 0);
+        assert_eq!(rec.value_reqs.lock().unwrap().len(), s2_sinks.len());
+        tb.feed_batch(s2_reqs, Vec::new(), s2_outs, s2_vals);
+        for &sink in &s2_sinks {
+            assert!(!tb.lattice(0).nodes[sink as usize].busy);
+            assert!(tb.lattice(0).nodes[sink as usize].value.is_some());
+        }
+
+        // 3b. End-to-end run (serial), run_inflight, and run_stream (cb_rows=4) with screening.
+        for (tag, inflight, cb_rows) in [
+            ("screen_serial", 0usize, 0usize),
+            ("screen_inflight8", 8, 0),
+            ("screen_stream_cb4", 8, 4),
+        ] {
+            let p_scr = T1Params {
+                combat_split: true,
+                core_pool: true,
+                core_pool_c: 0.5,
+                core_pool_burst: 12,
+                core_pool_burst_screen: 3,
+                core_pool_ew: 0.025,
+                cb_rows,
+                pw_c: 4.0,
+                backup_p: 16.0,
+                value_prior_tau: 100.0,
+                ..T1Params::default()
+            };
+            let ev = RecordingEnergyEval::new();
+            let mut ts = Tier1::new(StepState::begin(&burst_pos, 31), p_scr);
+            if inflight == 0 {
+                ts.run(&ev, 50).unwrap();
+                assert_tier1_tree_invariants(&ts, 50, tag);
+            } else {
+                ts.run_inflight(&ev, 60, inflight).unwrap();
+                assert_tier1_tree_invariants(&ts, 60, tag);
+            }
+            assert!(
+                ts.stats.core_pool_burst_screened > 0,
+                "{tag}: expected Stage-1 burst screening activity"
+            );
+            assert!(
+                ts.stats.core_pool_burst_kept <= ts.stats.core_pool_burst_screened,
+                "{tag}: kept ({}) must not exceed screened ({})",
+                ts.stats.core_pool_burst_kept,
+                ts.stats.core_pool_burst_screened
+            );
+            assert!(
+                ts.core_pool
+                    .as_ref()
+                    .map_or(true, |p| p.burst_screen_inflight.is_empty()),
+                "{tag}: no Stage-1 batch should remain stuck in flight"
+            );
+        }
+
+        // 4. NaN-energy net (HashLatticeEval) must fall back to top-K deterministically
+        //    without stalling, clearing busy on dropped sinks.
+        for (tag, inflight) in [("nan_serial", 0usize), ("nan_inflight8", 8)] {
+            let p_nan = T1Params {
+                combat_split: true,
+                core_pool: true,
+                core_pool_c: 0.5,
+                core_pool_burst: 12,
+                core_pool_burst_screen: 3,
+                core_pool_ew: 0.025,
+                pw_c: 4.0,
+                backup_p: 16.0,
+                value_prior_tau: 100.0,
+                ..T1Params::default()
+            };
+            let mut tn = Tier1::new(StepState::begin(&burst_pos, 31), p_nan);
+            if inflight == 0 {
+                tn.run(&HashLatticeEval, 50).unwrap();
+                assert_tier1_tree_invariants(&tn, 50, tag);
+            } else {
+                tn.run_inflight(&HashLatticeEval, 60, inflight).unwrap();
+                assert_tier1_tree_invariants(&tn, 60, tag);
+            }
+            assert!(tn.stats.core_pool_burst_screened > 0, "{tag}: screened > 0");
+            assert!(tn.stats.core_pool_burst_kept > 0, "{tag}: kept > 0");
+            let pool_nan = tn.core_pool.as_ref().expect("core_pool");
+            assert!(
+                pool_nan.burst_screen_inflight.is_empty(),
+                "{tag}: NaN-energy Stage-1 batch must never stall"
+            );
+            // Any root lattice sink not currently in burst_to_eval/burst_inflight must not stay busy.
+            let active_burst: HashSet<u32> = pool_nan
+                .burst_to_eval
+                .iter()
+                .chain(pool_nan.burst_inflight.iter())
+                .map(|&(s, _, _)| s)
+                .collect();
+            for (idx, nd) in tn.lattice(0).nodes.iter().enumerate() {
+                if !active_burst.contains(&(idx as u32)) {
+                    assert!(
+                        !nd.busy,
+                        "{tag}: sink {idx} leaked busy=true after NaN-energy burst screening"
+                    );
+                }
+            }
+        }
     }
 
     /// Root-only 2-level `Core -> Followup` hierarchical PUCT (`core_bandit`):
