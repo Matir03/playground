@@ -16,7 +16,7 @@ source $D/cycle_pw; export PW_C PW_ALPHA
 # 2026-10-15 12:40 (user): self-play with the newest chain net every generation (SP_CHAMP=0), not the
 # gated champion: the n512 chain's nets are level with 660 (gate 972 0.516) and fresher data is more diverse.
 # Gates still run (GATE_EVERY) and still set the champion, which no longer plays self-play.
-export GEN_SECS=${GEN_SECS:-0} LR=${LR:-3e-4} EPOCHS=${EPOCHS:-0.5} SP_CHAMP=${SP_CHAMP:-0} MIN_WINDOW=${MIN_WINDOW:-2} T2M_ONLY=${T2M_ONLY:-0} RESET_MIN=${RESET_MIN:-0}
+export GEN_SECS=${GEN_SECS:-0} N1=${N1:-1600} LR=${LR:-3e-4} EPOCHS=${EPOCHS:-0.5} SP_CHAMP=${SP_CHAMP:-0} MIN_WINDOW=${MIN_WINDOW:-2} T2M_ONLY=${T2M_ONLY:-0} RESET_MIN=${RESET_MIN:-0}
 # Item 1 (2026-11-21): --even-bid target 0.615 balances Yellow/Blue ~50/50 (0.50=78.5% B, 0.60=62.5% B, 0.63=39.1% B).
 export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.615}
 if [ -n "${DATA_MIN_GEN:-}" ]; then export DATA_MIN_GEN; fi
@@ -140,6 +140,12 @@ T2_EXP_CREDIT=${T2_EXP_CREDIT:-1}
 T2_KEEP_TAKEN_RETURNS=${T2_KEEP_TAKEN_RETURNS:-1}
 PRI_DENOM_CAP=${PRI_DENOM_CAP:-256}
 CANON_SPAWNS=${CANON_SPAWNS:-0}
+# Fractional visits (fv=2 uses energy softmax pi') + fast guided mutants (fmut3_g15_50: +2.40 SE in verdict_sel_deep_p16):
+FRAC_VISITS=${FRAC_VISITS:-2}
+FRAC_TEMP=${FRAC_TEMP:-1}
+MUTANT_P=${MUTANT_P:-0.5}
+MUTANT_FAST=${MUTANT_FAST:-1}
+MUTANT_GUIDE_TEMP=${MUTANT_GUIDE_TEMP:-1.5}
 if [ "$PW_C_DEEP" != 0 ] && [ "$PW_C_DEEP" != "0.0" ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --pw-c-deep $PW_C_DEEP"
   SEARCH_T1X="${SEARCH_T1X}+dc=$PW_C_DEEP"
@@ -175,6 +181,22 @@ fi
 if [ "$CANON_SPAWNS" = 1 ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --canon-spawns"
   SEARCH_T1X="${SEARCH_T1X}+cspawns=1"
+fi
+if [ "$FRAC_VISITS" != 0 ]; then
+  SEARCH_FLAGS="$SEARCH_FLAGS --frac-visits $FRAC_VISITS --frac-temp $FRAC_TEMP"
+  SEARCH_T1X="${SEARCH_T1X}+fv=$FRAC_VISITS+ftemp=$FRAC_TEMP"
+fi
+if [ "$MUTANT_P" != 0 ] && [ "$MUTANT_P" != "0.0" ]; then
+  SEARCH_FLAGS="$SEARCH_FLAGS --mutant-p $MUTANT_P"
+  SEARCH_T1X="${SEARCH_T1X}+mut=$MUTANT_P"
+  if [ "$MUTANT_FAST" = 1 ]; then
+    SEARCH_FLAGS="$SEARCH_FLAGS --mutant-fast"
+    SEARCH_T1X="${SEARCH_T1X}+mf=1"
+  fi
+  if [ "$MUTANT_GUIDE_TEMP" != 0 ] && [ "$MUTANT_GUIDE_TEMP" != "0.0" ]; then
+    SEARCH_FLAGS="$SEARCH_FLAGS --mutant-guide-temp $MUTANT_GUIDE_TEMP"
+    SEARCH_T1X="${SEARCH_T1X}+mgt=$MUTANT_GUIDE_TEMP"
+  fi
 fi
 export SEARCH_FLAGS SEARCH_SPEC SEARCH_T1X
 # 2026-10-21 (user: "add the cache"): --t2-cache-mb 2048 caches tier-2 expansions across the tier-2
