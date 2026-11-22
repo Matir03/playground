@@ -1,0 +1,883 @@
+/** Shared Minions inspection widgets: the error boundary, the board variant
+ *  badge, the economy HUD, the hex / unit inspector, the turn breakdown and
+ *  the keyboard shortcut help modal.
+ *
+ *  Everything here reads a `DecodedBoard` (either size) through the pure
+ *  helpers in `boardModel.ts` / `turnLabels.ts`, so the same card works for
+ *  the live board, a lattice candidate, a recording or a tree node.
+ */
+
+import {
+  Component,
+  Fragment,
+  useEffect,
+  useMemo,
+  type CSSProperties,
+  type ErrorInfo,
+  type ReactNode,
+} from "react";
+import { useRegisteredShortcuts, type RegisteredShortcut } from "../../lib/shortcuts";
+import {
+  type BoardSize,
+  type BoardSummary,
+  type DecodedBoard,
+  ADJ_WINDOW,
+  PHASE_ATTACK,
+  attackersOfCell,
+  canAttackPiece,
+  canMovePiece,
+  damageOf,
+  getBoardSpec,
+  hasAttacked,
+  hasMoved,
+  isExhausted,
+  pieceSide,
+  pieceUnit,
+  remainingHp,
+  spawnCells,
+  summarizeBoard,
+  unitCouldAttack,
+} from "./boardModel";
+import type { PositionDiff } from "./diff";
+import { parseTurnBreakdown, type TurnNonCombatMove } from "./turnLabels";
+import { BUYABLE, SIDE_FILL, SIDE_NAME, UNITS, UNIT_BY_CH } from "./units";
+
+// ── small shared bits ───────────────────────────────────────────────────────
+
+const ROW: CSSProperties = { display: "flex", alignItems: "center", flexWrap: "wrap", gap: "0.35rem" };
+const MUTED: CSSProperties = { opacity: 0.68, fontSize: "0.78em" };
+const SECTION_TITLE: CSSProperties = {
+  fontSize: "0.7rem",
+  fontWeight: 700,
+  letterSpacing: "0.06em",
+  textTransform: "uppercase",
+  opacity: 0.6,
+};
+
+const capitalize = (s: string) => (s ? s[0].toUpperCase() + s.slice(1) : s);
+const signed = (v: number) => (v > 0 ? `+${v}` : `${v}`);
+
+function SideDot({ side, size = 9 }: { side: number; size?: number }) {
+  return (
+    <span
+      aria-hidden
+      style={{
+        display: "inline-block",
+        width: size,
+        height: size,
+        borderRadius: "50%",
+        background: SIDE_FILL[side] ?? "#888",
+        boxShadow: "0 0 0 1px rgba(0,0,0,0.25)",
+        flex: "0 0 auto",
+      }}
+    />
+  );
+}
+
+function Delta({ v, suffix = "" }: { v: number | undefined; suffix?: string }) {
+  if (!v) return null;
+  return (
+    <span style={{ fontSize: "0.78em", fontWeight: 600, color: v > 0 ? "var(--ok)" : "var(--danger)" }}>
+      {signed(v)}
+      {suffix}
+    </span>
+  );
+}
+
+// ── ErrorBoundary ───────────────────────────────────────────────────────────
+
+export interface ErrorBoundaryProps {
+  children?: ReactNode;
+  /** Heading of the fallback banner. */
+  title?: string;
+  /** Called after the boundary clears its error (the Reset button). */
+  onReset?: () => void;
+  /** Shows a Back button in the fallback (say, back to the menu). */
+  onBack?: () => void;
+  backLabel?: string;
+  /** Any change of this value clears a caught error (say, the current route). */
+  resetKey?: unknown;
+}
+
+interface ErrorBoundaryState {
+  error: Error | null;
+}
+
+/** Catches render errors below it and shows a friendly `.error-banner` with
+ *  Reset (re-render the children) and, when `onBack` is given, Back. */
+export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
+  state: ErrorBoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
+    return { error: error instanceof Error ? error : new Error(String(error)) };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo): void {
+    console.error("ErrorBoundary caught:", error, info.componentStack);
+  }
+
+  componentDidUpdate(prev: ErrorBoundaryProps): void {
+    if (this.state.error && !Object.is(prev.resetKey, this.props.resetKey)) this.setState({ error: null });
+  }
+
+  private reset = () => {
+    this.setState({ error: null });
+    this.props.onReset?.();
+  };
+
+  private back = () => {
+    this.setState({ error: null });
+    this.props.onBack?.();
+  };
+
+  render(): ReactNode {
+    const { error } = this.state;
+    if (!error) return this.props.children;
+    return (
+      <div className="error-banner" role="alert" style={{ flexDirection: "column", gap: "0.5rem" }}>
+        <strong>{this.props.title ?? "Something went wrong rendering this view."}</strong>
+        <code style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: "0.8rem" }}>
+          {error.message || String(error)}
+        </code>
+        <div style={ROW}>
+          <button type="button" className="btn btn--sm" onClick={this.reset}>
+            Reset
+          </button>
+          {this.props.onBack && (
+            <button type="button" className="btn btn--sm btn--subtle" onClick={this.back}>
+              ← {this.props.backLabel ?? "Back"}
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
+}
+
+// ── VariantBadge ────────────────────────────────────────────────────────────
+
+export interface VariantBadgeProps {
+  /** Board size (7 or 10); anything else shows `?×?`. */
+  boardN?: number | null;
+  /** `live`, `lattice`, `steps`, `classic`, `recording`, `tree`, ... */
+  mode?: string | null;
+  /** Optional extra tag (say, a generation or a checkpoint name). */
+  extra?: ReactNode;
+  title?: string;
+}
+
+/** A compact pill: `7×7 · live` (`.badge--7`) or `10×10 · tree` (`.badge--10`), plus an optional extra tag. */
+export function VariantBadge({ boardN, mode, extra, title }: VariantBadgeProps) {
+  const known = boardN === 7 || boardN === 10;
+  const size = known ? `${boardN}×${boardN}` : "?×?";
+  return (
+    <span style={{ display: "inline-flex", alignItems: "center", gap: "0.3rem" }} title={title}>
+      <span className={`variant-badge ${known ? `badge--${boardN}` : "badge--muted"}`}>
+        {size}
+        {mode && <span style={{ opacity: 0.75, fontWeight: 500 }}>· {mode}</span>}
+      </span>
+      {extra != null && extra !== false && <span className="badge badge--muted">{extra}</span>}
+    </span>
+  );
+}
+
+// ── EconomyHud ──────────────────────────────────────────────────────────────
+
+/** Mini SVG sparkline of the net-worth balance history (yellow minus blue, oldest first). */
+export function NetWorthSparkline({ values, width = 64, height = 20 }: { values: number[]; width?: number; height?: number }) {
+  if (values.length === 0) return null;
+  const maxAbs = Math.max(1, ...values.map((v) => Math.abs(v)));
+  const pad = 2;
+  const x = (k: number) => pad + (values.length === 1 ? (width - 2 * pad) / 2 : (k * (width - 2 * pad)) / (values.length - 1));
+  const y = (v: number) => height / 2 - (v / maxAbs) * (height / 2 - pad);
+  const last = values[values.length - 1];
+  const color = last > 0 ? SIDE_FILL[0] : last < 0 ? SIDE_FILL[1] : "#9aa4b2";
+  return (
+    <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} style={{ display: "block", flex: "0 0 auto" }}>
+      <title>{`Net-worth balance, last ${values.length} turns (yellow − blue): ${values.map(signed).join(", ")}`}</title>
+      <line x1={0} x2={width} y1={height / 2} y2={height / 2} stroke="currentColor" strokeOpacity={0.25} strokeDasharray="2 2" />
+      <polyline
+        points={values.map((v, k) => `${x(k).toFixed(1)},${y(v).toFixed(1)}`).join(" ")}
+        fill="none"
+        stroke={color}
+        strokeWidth={1.6}
+        strokeLinejoin="round"
+        strokeLinecap="round"
+      />
+      <circle cx={x(values.length - 1)} cy={y(last)} r={2.2} fill={color} />
+    </svg>
+  );
+}
+
+export interface EconomyHudProps {
+  board: DecodedBoard;
+  /** Swings since the previous position, shown as `+Δ`s. */
+  diff?: PositionDiff | null;
+  /** One line per side, without reinforcements or the sparkline. */
+  compact?: boolean;
+  /** A precomputed `summarizeBoard(board)`, to skip recomputing it. */
+  summary?: BoardSummary;
+}
+
+/** Yellow vs Blue strip: gold, income, graveyards, necromancer health and
+ *  threat, reinforcements, net-worth balance and turns left. */
+export function EconomyHud({ board, diff, compact = false, summary: given }: EconomyHudProps) {
+  const summary = useMemo(() => given ?? summarizeBoard(board), [given, board]);
+  const toWin = board.spec.graveyardsToWin;
+  const nwd = summary.netWorthDiff;
+  const leader = nwd > 0 ? 0 : nwd < 0 ? 1 : null;
+  const over = board.winner !== 0;
+
+  const sideBox = (s: 0 | 1) => {
+    const ss = summary.sides[s];
+    const toMove = !over && board.side === s;
+    const held = ss.graveyards;
+    const gyClass = held >= toWin ? "badge--ok" : held === toWin - 1 ? "badge--warn" : "badge--muted";
+    const threats = ss.necroThreats;
+    const threatBadge =
+      ss.necroCell === null ? (
+        <span className="badge badge--danger">no necromancer</span>
+      ) : threats?.lethal ? (
+        <span className="badge badge--danger" title={`${threats.attackers.length} attacker(s), ${threats.totalDamage} damage${threats.hasUnsummon ? " + unsummon" : ""}`}>
+          LETHAL
+        </span>
+      ) : threats && threats.attackers.length > 0 ? (
+        <span className="badge badge--warn" title={`${threats.totalDamage} damage from ${threats.attackers.length} attacker(s)`}>
+          threat ×{threats.attackers.length}
+        </span>
+      ) : null;
+    const reinf = board.reinforcements[s];
+    return (
+      <div
+        className="hud-side"
+        data-side={s === 0 ? "yellow" : "blue"}
+        style={{
+          flexWrap: "wrap",
+          boxShadow: toMove ? `0 0 0 2px ${SIDE_FILL[s]}55` : undefined,
+          rowGap: "0.25rem",
+        }}
+      >
+        <span style={{ display: "inline-flex", alignItems: "center", gap: "0.3rem", fontWeight: 700 }}>
+          <SideDot side={s} />
+          {SIDE_NAME[s]}
+          {toMove && <span title="to move" style={{ fontSize: "0.7em", opacity: 0.7 }}>▶</span>}
+        </span>
+        <span title="Gold">
+          ${ss.money} <Delta v={diff?.moneyDelta[s]} />
+        </span>
+        <span title="Income at the end of this side's turn" style={MUTED}>
+          +{ss.income}/t
+        </span>
+        <span className={`badge ${gyClass}`} title={`Graveyards held / needed to win (${held >= toWin ? "winning" : `${toWin - held} more`})`}>
+          † {held}/{toWin}
+          {diff?.graveyardDelta[s] ? <Delta v={diff.graveyardDelta[s]} /> : null}
+        </span>
+        <span
+          title="Necromancer health"
+          style={{ color: ss.necroCell !== null && ss.necroHp <= 2 ? "var(--danger)" : undefined }}
+        >
+          ♥ {ss.necroHp}/{ss.necroMaxHp} <Delta v={diff?.necroHpDelta[s]} />
+        </span>
+        {threatBadge}
+        {!compact && (
+          <span title="Net worth (gold + units + reinforcements at cost)" style={MUTED}>
+            nw {ss.netWorth} <Delta v={diff?.netWorthDelta[s]} />
+          </span>
+        )}
+        {!compact &&
+          BUYABLE.map((u, slot) =>
+            reinf[slot] > 0 ? (
+              <span
+                key={u}
+                className="badge badge--muted"
+                title={`${reinf[slot]} ${UNITS[u].name}${reinf[slot] > 1 ? "s" : ""} in reinforcements`}
+                style={{ fontFamily: "var(--font-mono)", padding: "0.05rem 0.4rem" }}
+              >
+                {UNITS[u].ch}×{reinf[slot]}
+                {diff?.reinfDelta[s][slot] ? <Delta v={diff.reinfDelta[s][slot]} /> : null}
+              </span>
+            ) : null,
+          )}
+      </div>
+    );
+  };
+
+  return (
+    <div className="hud-strip" style={compact ? { padding: "0.4rem 0.55rem", gap: "0.4rem 0.6rem" } : undefined}>
+      {sideBox(0)}
+      <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", fontSize: "0.82rem" }}>
+        <span title="Net worth, yellow minus blue (what the turn cap is decided on)" style={{ display: "inline-flex", alignItems: "center", gap: "0.3rem" }}>
+          {leader !== null && <SideDot side={leader} size={7} />}
+          <strong>NW {signed(nwd)}</strong>
+        </span>
+        {!compact && <NetWorthSparkline values={board.nwHist.slice(-ADJ_WINDOW)} />}
+        {over ? (
+          <span className={`badge ${board.winner === 3 ? "badge--muted" : "badge--ok"}`}>
+            {board.winner === 3 ? "draw" : `${SIDE_NAME[board.winner - 1]} wins`}
+          </span>
+        ) : (
+          <span title={`Turn ${board.turn}; ${summary.turnsLeft} turn(s) before the cap`} style={MUTED}>
+            T{board.turn} · {summary.turnsLeft} left
+          </span>
+        )}
+      </div>
+      {sideBox(1)}
+    </div>
+  );
+}
+
+// ── UnitInspectorCard ───────────────────────────────────────────────────────
+
+export interface UnitInspectorCardProps {
+  board: DecodedBoard;
+  /** The inspected cell; null shows a hint. */
+  cell: number | null;
+  pinned?: boolean;
+  onUnpin?: () => void;
+  style?: CSSProperties;
+}
+
+function HpPips({ hp, max }: { hp: number; max: number }) {
+  return (
+    <span style={{ display: "inline-flex", gap: 2, marginLeft: 4 }} aria-hidden>
+      {Array.from({ length: max }, (_, k) => (
+        <span
+          key={k}
+          style={{
+            width: 6,
+            height: 6,
+            borderRadius: 2,
+            background: k < hp ? "var(--ok)" : "transparent",
+            border: `1px solid ${k < hp ? "var(--ok)" : "var(--danger)"}`,
+          }}
+        />
+      ))}
+    </span>
+  );
+}
+
+function Stat({ k, children }: { k: string; children: ReactNode }) {
+  return (
+    <div style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
+      <span style={{ ...SECTION_TITLE, fontSize: "0.64rem" }}>{k}</span>
+      <span style={{ fontWeight: 600 }}>{children}</span>
+    </div>
+  );
+}
+
+/** A threat list: who could strike `cell` this turn (enemy units treated as fresh). */
+function ThreatSummary({ board, cell, attackerSide }: { board: DecodedBoard; cell: number; attackerSide: number }) {
+  const atk = useMemo(() => attackersOfCell(board, cell, attackerSide, { ignoreSpent: true }), [board, cell, attackerSide]);
+  const c = board.cells[cell];
+  if (atk.attackers.length === 0) {
+    return (
+      <div style={{ ...ROW, ...MUTED }}>
+        <SideDot side={attackerSide} size={7} /> no {SIDE_NAME[attackerSide].toLowerCase()} unit can reach this hex
+      </div>
+    );
+  }
+  const hp = c ? remainingHp(c, board.pstate[cell]) : 0;
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: "0.25rem" }}>
+      <div style={ROW}>
+        <SideDot side={attackerSide} size={7} />
+        <span>
+          {atk.attackers.length} {SIDE_NAME[attackerSide].toLowerCase()} attacker{atk.attackers.length > 1 ? "s" : ""}
+          {c !== 0 && (
+            <>
+              {" "}
+              · {atk.totalDamage} dmg{atk.hasUnsummon ? " + unsummon" : ""} vs {hp} hp
+            </>
+          )}
+        </span>
+        {atk.lethal && <span className="badge badge--danger">LETHAL</span>}
+      </div>
+      <div style={ROW}>
+        {atk.attackers.map((a) => (
+          <span key={a.cell} className="breakdown-chip" title={`${capitalize(UNITS[a.unit].name)} on ${board.spec.cellName(a.cell)}`}>
+            {UNITS[a.unit].ch}@{board.spec.cellName(a.cell)}
+            {c !== 0 && <span style={{ opacity: 0.75 }}>{a.unsummon ? "unsummon" : `−${a.damage}`}</span>}
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** Rich inspector for any hex: empty, friendly or enemy, on any position. */
+export function UnitInspectorCard({ board, cell, pinned = false, onUnpin, style }: UnitInspectorCardProps) {
+  if (cell === null || cell < 0 || cell >= board.spec.cells) {
+    return (
+      <div className="unit-inspector" style={{ ...style, ...MUTED, fontSize: "0.8rem" }}>
+        Hover a hex to inspect it; click to pin.
+      </div>
+    );
+  }
+  const spec = board.spec;
+  const c = board.cells[cell];
+  const p = board.pstate[cell];
+  const grave = spec.isGraveyard[cell];
+  const def = c ? UNITS[pieceUnit(c)] : null;
+  const side = c ? pieceSide(c) : null;
+
+  const header = (
+    <div style={{ ...ROW, justifyContent: "space-between" }}>
+      <div style={ROW}>
+        <span className="variant-badge" style={{ fontWeight: 700 }}>
+          {spec.cellName(cell)}
+        </span>
+        {grave && (
+          <span className="badge badge--warn" title="Graveyard: +1 income while held; hold enough to win">
+            † graveyard
+          </span>
+        )}
+        {def && side !== null ? (
+          <span style={{ ...ROW, fontWeight: 700 }}>
+            <SideDot side={side} />
+            {SIDE_NAME[side]} {def.name}
+          </span>
+        ) : (
+          <span style={{ fontWeight: 600, opacity: 0.75 }}>Empty hex</span>
+        )}
+      </div>
+      {pinned && (
+        <span style={ROW}>
+          <span className="badge badge--accent" title="Pinned: click the hex again or press Esc to unpin">
+            📌 pinned
+          </span>
+          {onUnpin && (
+            <button type="button" className="btn btn--sm btn--subtle" onClick={onUnpin} title="Unpin (Esc)">
+              ✕
+            </button>
+          )}
+        </span>
+      )}
+    </div>
+  );
+
+  if (!def || side === null) {
+    const spawnBy = [0, 1].filter((s) => spawnCells(board, s).includes(cell));
+    return (
+      <div className="unit-inspector" style={style}>
+        {header}
+        {grave && <div style={MUTED}>Unclaimed graveyard: move or spawn a unit here to take it.</div>}
+        {spawnBy.length > 0 && (
+          <div style={ROW}>
+            {spawnBy.map((s) => (
+              <span key={s} className="badge badge--ok">
+                <SideDot side={s} size={7} /> {SIDE_NAME[s]} can spawn here
+              </span>
+            ))}
+          </div>
+        )}
+        <div style={SECTION_TITLE}>Threats</div>
+        <ThreatSummary board={board} cell={cell} attackerSide={0} />
+        <ThreatSummary board={board} cell={cell} attackerSide={1} />
+      </div>
+    );
+  }
+
+  const hp = remainingHp(c, p);
+  const dmg = damageOf(p);
+  const keywords = (["necromancer", "flying", "lumbering", "persistent", "spawn"] as const).filter((k) => def[k]);
+  const isMover = board.winner === 0 && side === board.side;
+  const attackPhase = board.phase === PHASE_ATTACK;
+
+  const status: ReactNode[] = [];
+  if (board.winner !== 0) {
+    status.push(<span key="over" className="badge badge--muted">game over</span>);
+  } else if (!isMover) {
+    status.push(
+      <span key="idle" className="badge badge--muted" title="Not this side's turn: shown as if fresh for threats">
+        waiting (opponent to move)
+      </span>,
+    );
+  } else {
+    if (isExhausted(p)) status.push(<span key="ex" className="badge badge--muted">exhausted (spawned this turn)</span>);
+    if (!attackPhase) status.push(<span key="sp" className="badge badge--muted">spawn phase</span>);
+    if (attackPhase && !isExhausted(p)) {
+      status.push(
+        canMovePiece(board, cell) ? (
+          <span key="mv" className="badge badge--ok">can move</span>
+        ) : (
+          <span key="mv" className="badge badge--muted">{hasMoved(p) ? "moved" : "can't move"}</span>
+        ),
+      );
+      status.push(
+        canAttackPiece(board, cell) ? (
+          <span key="at" className="badge badge--ok">can attack</span>
+        ) : (
+          <span key="at" className="badge badge--muted">
+            {hasAttacked(p) ? "attacked" : def.lumbering && hasMoved(p) ? "lumbering: moved, no attack" : "can't attack"}
+          </span>
+        ),
+      );
+    }
+  }
+  const couldAttack = unitCouldAttack(board, cell, { ignoreSpent: !isMover });
+  if (couldAttack) {
+    status.push(
+      <span key="ca" className="badge badge--warn" title="An enemy is within speed + range (ignoring blockers)">
+        enemy in reach
+      </span>,
+    );
+  }
+
+  return (
+    <div className="unit-inspector" style={style}>
+      {header}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(72px, 1fr))", gap: "0.4rem 0.75rem" }}>
+        <Stat k="HP">
+          <span style={{ color: dmg > 0 ? "var(--warn)" : undefined }}>
+            {hp}/{def.defense}
+          </span>
+          {def.defense <= 8 && <HpPips hp={hp} max={def.defense} />}
+        </Stat>
+        <Stat k="Attack">
+          {def.attack === "unsummon" ? (
+            <span title="Unsummon: kills non-persistent units outright (back to reinforcements), 1 damage vs persistent">
+              unsummon
+            </span>
+          ) : (
+            def.damage
+          )}
+        </Stat>
+        <Stat k="Speed">{def.speed}</Stat>
+        <Stat k="Range">{def.range}</Stat>
+        <Stat k="Cost / Rebate">
+          {def.necromancer ? "—" : `$${def.cost} / $${def.rebate}`}
+        </Stat>
+      </div>
+      {def.attack === "unsummon" && (
+        <div style={MUTED}>Unsummon kills non-persistent units, 1 dmg vs persistent.</div>
+      )}
+      {keywords.length > 0 && (
+        <div style={ROW}>
+          {keywords.map((k) => (
+            <span key={k} className="badge badge--accent">
+              {k}
+            </span>
+          ))}
+        </div>
+      )}
+      {status.length > 0 && <div style={ROW}>{status}</div>}
+      <div style={SECTION_TITLE}>Threatened by</div>
+      <ThreatSummary board={board} cell={cell} attackerSide={1 - side} />
+    </div>
+  );
+}
+
+// ── TurnBreakdownCard ───────────────────────────────────────────────────────
+
+export interface TurnBreakdownCardProps {
+  /** The turn's labels (complete turn, commitments, record notation, ...). */
+  labels?: string | string[];
+  /** The position the labels start from: makes fates, letters and claims exact. */
+  board?: DecodedBoard | null;
+  /** The resulting swings, when the position after the turn is known. */
+  diff?: PositionDiff | null;
+  title?: ReactNode;
+  compact?: boolean;
+  /** Board size when `board` is not given (cell names, 10×10 labels). */
+  boardN?: BoardSize;
+}
+
+const FATE_ICON = { kill: "✕", unsummon: "↩", spare: "○", damage: "−" } as const;
+const FATE_COLOR = { kill: "var(--danger)", unsummon: "var(--unsummon)", spare: "var(--text-muted)", damage: "var(--warn)" } as const;
+
+/** A structured breakdown of one turn: fates, combat moves, other moves,
+ *  spawns and buys, the gold it costs, and (with `diff`) the swings. */
+export function TurnBreakdownCard({ labels, board, diff, title, compact = false, boardN }: TurnBreakdownCardProps) {
+  const key = typeof labels === "string" ? labels : (labels ?? []).join("\u0001");
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const bd = useMemo(() => parseTurnBreakdown(labels, board ?? undefined, boardN), [key, board, boardN]);
+  const spec = board?.spec ?? getBoardSpec(boardN ?? 7);
+  const mover = board ? board.side : null;
+  const oppName = mover !== null ? SIDE_NAME[1 - mover].toLowerCase() : "opponent";
+  const hasLabels = typeof labels === "string" ? labels.trim() !== "" : (labels ?? []).length > 0;
+
+  const unitChip = (ch: string) => <strong>{ch}</strong>;
+  const cyclesSeen = new Set<string>();
+  const nonCombat: ReactNode[] = [];
+  bd.nonCombatMoves.forEach((m: TurnNonCombatMove, k) => {
+    if (m.kind === "cycle" && m.cycle) {
+      const ck = m.cycle.join(",");
+      if (cyclesSeen.has(ck)) return;
+      cyclesSeen.add(ck);
+      const names = m.cycle.map((c) => spec.cellName(c));
+      const claims = bd.nonCombatMoves.some((x) => x.kind === "cycle" && x.cycle?.join(",") === ck && x.claimsGraveyard);
+      nonCombat.push(
+        <span key={`c${k}`} className="breakdown-chip" title="Cyclic move: every unit steps to the next cell of the ring">
+          ⟳ ({names.join(" ")})
+          {claims && <span className="badge badge--warn" style={{ padding: "0 0.3rem" }}>† claim</span>}
+        </span>,
+      );
+      return;
+    }
+    nonCombat.push(
+      <span key={`m${k}`} className="breakdown-chip" title={m.kind === "hold" ? "Stays put" : `${m.fromName} to ${m.toName}`}>
+        {m.kind === "hold" ? (
+          <>
+            hold {unitChip(m.unit)} {m.fromName}
+          </>
+        ) : (
+          <>
+            {unitChip(m.unit)} {m.fromName}→{m.toName}
+          </>
+        )}
+        {m.claimsGraveyard && (
+          <span className="badge badge--warn" style={{ padding: "0 0.3rem" }} title="Ends on a graveyard the mover did not hold">
+            † claim
+          </span>
+        )}
+      </span>,
+    );
+  });
+
+  const unmatchedBuys = (() => {
+    const left = bd.buys.map((b) => b.unit);
+    for (const s of bd.spawns) {
+      if (!s.bought) continue;
+      const j = left.indexOf(s.unit);
+      if (j >= 0) left.splice(j, 1);
+    }
+    return left;
+  })();
+
+  const section = (name: string, items: ReactNode[], empty?: string) =>
+    items.length === 0 && (compact || !empty) ? null : (
+      <div className="breakdown-section">
+        <div style={SECTION_TITLE}>{name}</div>
+        <div style={ROW}>{items.length ? items : <span style={MUTED}>{empty}</span>}</div>
+      </div>
+    );
+
+  const fates = bd.fates.map((f) => {
+    const u = f.targetUnit !== null ? UNITS[f.targetUnit] : null;
+    const from = f.attackers.map((a) => spec.cellName(a));
+    return (
+      <span
+        key={`f${f.target}`}
+        className="breakdown-chip"
+        title={from.length ? `attacked from ${from.join(", ")}` : undefined}
+        style={{ borderLeft: `3px solid ${FATE_COLOR[f.kind]}` }}
+      >
+        <span style={{ color: FATE_COLOR[f.kind], fontWeight: 700 }}>{FATE_ICON[f.kind]}</span>
+        {u ? unitChip(u.ch) : null} {f.targetName}
+        <span style={{ opacity: 0.8 }}>
+          {f.kind === "damage" ? `${f.totalDamage} dmg` : f.kind}
+          {f.kind === "kill" && f.totalDamage > 0 ? ` (${f.totalDamage} dmg)` : ""}
+        </span>
+        {f.kind === "kill" && f.rebate > 0 && (
+          <span className="badge badge--muted" style={{ padding: "0 0.3rem" }} title={`Rebate paid to ${oppName}`}>
+            +${f.rebate} rebate
+          </span>
+        )}
+        {!compact && from.length > 0 && <span style={{ opacity: 0.6 }}>← {from.join(" ")}</span>}
+      </span>
+    );
+  });
+
+  const combat = bd.combatMoves.map((m, k) => (
+    <span key={`cm${k}`} className="breakdown-chip">
+      {unitChip(m.unit)} {m.fromName}→{m.toName}
+      {m.claimsGraveyard && (
+        <span className="badge badge--warn" style={{ padding: "0 0.3rem" }}>
+          † claim
+        </span>
+      )}
+    </span>
+  ));
+
+  const spawns: ReactNode[] = [
+    ...bd.spawns.map((s, k) => (
+      <span
+        key={`s${k}`}
+        className="breakdown-chip"
+        title={s.bought ? `Bought this turn for $${s.cost}` : "Deployed from reinforcements already held (free)"}
+        style={{ borderLeft: "3px solid var(--ok)" }}
+      >
+        +{unitChip(s.unit)} @{s.cellName}
+        {s.onGraveyard && <span title="On a graveyard">†</span>}
+        <span style={{ opacity: 0.75 }}>{s.bought ? `$${s.cost}` : "reinf"}</span>
+      </span>
+    )),
+    ...unmatchedBuys.map((u, k) => (
+      <span key={`b${k}`} className="breakdown-chip" title="Bought into reinforcements">
+        buy {unitChip(u)} <span style={{ opacity: 0.75 }}>${UNIT_BY_CH[u]?.def.cost ?? "?"}</span>
+      </span>
+    )),
+    ...bd.noSpawns.map((c) => (
+      <span key={`n${c}`} className="breakdown-chip" style={{ opacity: 0.7 }}>
+        ∅ no spawn {spec.cellName(c)}
+      </span>
+    )),
+  ];
+
+  const g = bd.projectedGoldDelta;
+  const gold =
+    g.spent || g.rebates ? (
+      <div style={{ ...ROW, fontSize: "0.82rem" }}>
+        <span>
+          gold <strong style={{ color: g.net < 0 ? "var(--danger)" : undefined }}>{signed(g.net)}</strong>
+        </span>
+        {g.spent > 0 && <span style={MUTED}>spent ${g.spent}</span>}
+        {g.rebates > 0 && <span style={MUTED}>rebates +${g.rebates} to {oppName}</span>}
+        <span style={MUTED}>(before income)</span>
+      </div>
+    ) : null;
+
+  const diffRow = diff ? (
+    <div className="breakdown-section">
+      <div style={SECTION_TITLE}>Result</div>
+      {([0, 1] as const).map((s) => (
+        <div key={s} style={{ ...ROW, fontSize: "0.82rem" }}>
+          <SideDot side={s} size={7} />
+          <span>
+            gold <Delta v={diff.moneyDelta[s]} />
+            {!diff.moneyDelta[s] && <span style={MUTED}>±0</span>}
+          </span>
+          <span>
+            nw <Delta v={diff.netWorthDelta[s]} />
+            {!diff.netWorthDelta[s] && <span style={MUTED}>±0</span>}
+          </span>
+          {diff.graveyardDelta[s] !== 0 && (
+            <span>
+              † <Delta v={diff.graveyardDelta[s]} />
+            </span>
+          )}
+          {diff.necroHpDelta[s] !== 0 && (
+            <span>
+              ♥ <Delta v={diff.necroHpDelta[s]} />
+            </span>
+          )}
+        </div>
+      ))}
+      {!compact && (diff.killed.size || diff.unsummoned.size || diff.spawned.size || diff.movedFrom.size) ? (
+        <div style={{ ...ROW, ...MUTED }}>
+          {diff.movedFrom.size > 0 && <span>{diff.movedFrom.size} moved</span>}
+          {diff.killed.size > 0 && <span>{diff.killed.size} killed</span>}
+          {diff.unsummoned.size > 0 && <span>{diff.unsummoned.size} unsummoned</span>}
+          {diff.spawned.size > 0 && <span>{diff.spawned.size} spawned</span>}
+          {diff.graveyardFlipped.size > 0 && <span>{diff.graveyardFlipped.size} graveyard(s) flipped</span>}
+        </div>
+      ) : null}
+    </div>
+  ) : null;
+
+  return (
+    <div className="breakdown-panel" style={compact ? { padding: "0.55rem 0.7rem", gap: "0.45rem" } : undefined}>
+      {(title || mover !== null) && (
+        <div style={{ ...ROW, justifyContent: "space-between" }}>
+          {title ? <strong style={{ fontSize: "0.9rem" }}>{title}</strong> : <span />}
+          {mover !== null && (
+            <span style={{ ...ROW, ...MUTED }}>
+              <SideDot side={mover} size={7} /> {SIDE_NAME[mover]} · turn {board!.turn}
+            </span>
+          )}
+        </div>
+      )}
+      {!hasLabels ? (
+        <div style={MUTED}>No turn to break down.</div>
+      ) : bd.isPass && bd.fates.length === 0 && bd.nonCombatMoves.length === 0 ? (
+        <div style={ROW}>
+          <span className="badge badge--muted">pass</span>
+          {spawns.length > 0 && spawns}
+        </div>
+      ) : (
+        <>
+          {section("Fates", fates)}
+          {section("Combat moves", combat)}
+          {section("Non-combat moves", nonCombat)}
+          {section("Spawns & buys", spawns, "no spawn")}
+          {gold}
+        </>
+      )}
+      {diffRow}
+    </div>
+  );
+}
+
+// ── Shortcut help ───────────────────────────────────────────────────────────
+
+export interface ShortcutHelpModalProps {
+  open: boolean;
+  onClose: () => void;
+}
+
+/** Every registered shortcut, grouped; closed by Esc or a backdrop click. */
+export function ShortcutHelpModal({ open, onClose }: ShortcutHelpModalProps) {
+  const registered = useRegisteredShortcuts();
+  const groups = useMemo(() => {
+    const m = new Map<string, RegisteredShortcut[]>();
+    const seen = new Set<string>();
+    for (const s of registered) {
+      const k = `${s.group}\0${s.label}\0${s.description}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      const list = m.get(s.group) ?? [];
+      list.push(s);
+      m.set(s.group, list);
+    }
+    return [...m.entries()];
+  }, [registered]);
+
+  useEffect(() => {
+    if (!open) return;
+    // Capture phase, so this Esc wins over any board's Esc binding.
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [open, onClose]);
+
+  if (!open) return null;
+  return (
+    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="modal-card" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
+        <div style={{ ...ROW, justifyContent: "space-between", marginBottom: "0.75rem" }}>
+          <strong style={{ fontSize: "1.05rem" }}>Keyboard shortcuts</strong>
+          <button type="button" className="btn btn--sm btn--subtle" onClick={onClose} aria-label="Close">
+            ✕
+          </button>
+        </div>
+        {groups.length === 0 ? (
+          <div className="empty-state">No shortcuts on this screen.</div>
+        ) : (
+          groups.map(([group, items]) => (
+            <Fragment key={group}>
+              <div style={{ ...SECTION_TITLE, margin: "0.75rem 0 0.35rem" }}>{group}</div>
+              <div style={{ display: "grid", gridTemplateColumns: "auto 1fr", gap: "0.35rem 0.85rem", alignItems: "center" }}>
+                {items.map((s) => (
+                  <Fragment key={`${s.key}-${s.label}-${s.description}`}>
+                    <span>
+                      <span className="kbd">{s.label}</span>
+                    </span>
+                    <span style={{ fontSize: "0.88rem" }}>{s.description}</span>
+                  </Fragment>
+                ))}
+              </div>
+            </Fragment>
+          ))
+        )}
+        <div style={{ ...MUTED, marginTop: "1rem" }}>
+          Press <span className="kbd">?</span> any time to open this list, <span className="kbd">Esc</span> to close it.
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** The subtle `? Shortcuts` top-bar button. */
+export function ShortcutHelpButton({ onClick }: { onClick: () => void }) {
+  return (
+    <button type="button" className="btn btn--sm btn--subtle" onClick={onClick} title="Keyboard shortcuts (?)">
+      <span className="kbd">?</span> Shortcuts
+    </button>
+  );
+}

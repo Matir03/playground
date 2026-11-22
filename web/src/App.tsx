@@ -1,5 +1,7 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import { engineClientFor } from "./lib/client";
+import { ShortcutProvider, useShortcuts } from "./lib/shortcuts";
+import { getUrlParam, onUrlChange, setUrlParams } from "./lib/urlState";
 import { Connect4Board } from "./games/connect4/Board";
 import { Go9Board } from "./games/go9/Board";
 import { AmazonsBoard } from "./games/amazons/Board";
@@ -8,6 +10,7 @@ import { MinionsBoard } from "./games/minions/Board";
 import { Recordings } from "./games/minions/Recordings";
 import { Trees } from "./games/minions/Trees";
 import { Explorer } from "./games/minions/Explorer";
+import { ErrorBoundary, ShortcutHelpButton, ShortcutHelpModal } from "./games/minions/InspectorHud";
 
 // Engines are reached under same-origin proxy paths (see vite.config.ts), so the
 // whole app works behind one origin without CORS.
@@ -34,13 +37,18 @@ const GAMES = [
   },
   {
     id: "minions", label: "Minions (simplified)", engineUrl: "/mi", playable: true,
-    blurb: "One 7×7 hex board from Matir03/minions, with the first four techline units permanently unlocked and no generaling. Kill the enemy necromancer, hold 4 of the 6 graveyards at the end of their turn, or be ahead on net worth at the 20-turn cap. A turn is an attack phase then a spawn phase — the engine seat plays a greedy heuristic, not a net.",
+    blurb:
+      "Matir03/minions on a 7×7 or 10×10 hex board — the size is read off the engine's state at runtime — with zombies, skeletons, serpents, wargs and ghosts always buyable and no generaling. " +
+      "Kill the enemy necromancer, hold 4 of 6 graveyards (8 of 10 on 10×10) at the end of your opponent's turn, or lead on net worth at the 30-turn cap. " +
+      "Each turn is an attack phase then a spawn phase. Seats: human, greedy heuristic, net-guided search, or the lattice step search, " +
+      "with live analysis; recorded matches, saved self-play trees and the training-data explorer are on the menu below.",
     start: "minions-engine serve --addr 127.0.0.1:7105",
   },
   { id: "arimaa", label: "Arimaa", engineUrl: "/ar", playable: false, blurb: "", start: "" },
 ] as const;
 
-type GameId = (typeof GAMES)[number]["id"];
+type Game = (typeof GAMES)[number];
+type GameId = Game["id"];
 
 type EngineHealth =
   | { status: "unknown" }
@@ -56,60 +64,163 @@ const clients: Partial<Record<GameId, ReturnType<typeof engineClientFor>>> = {
   minions: engineClientFor("/mi"),
 };
 
+// ── routing ─────────────────────────────────────────────────────────────────
+
+/** The app's one view, mirrored in the URL: `?view=play&game=minions`,
+ *  `?view=recordings`, `?view=trees`, `?view=explorer`; no `view` is the menu.
+ *  Recordings, trees and the explorer are static data rather than engines, so
+ *  they are sibling views and not `GAMES` entries (which get health-checked
+ *  and given a client). */
+type Route =
+  | { view: "menu" }
+  | { view: "play"; game: GameId }
+  | { view: "recordings" }
+  | { view: "trees" }
+  | { view: "explorer" };
+
+function readRoute(): Route {
+  const view = getUrlParam("view");
+  switch (view) {
+    case "play": {
+      const id = getUrlParam("game");
+      const g = GAMES.find((x) => x.id === id && x.playable);
+      return g ? { view: "play", game: g.id } : { view: "menu" };
+    }
+    case "recordings":
+    case "trees":
+    case "explorer":
+      return { view };
+    default:
+      return { view: "menu" };
+  }
+}
+
+const routeKey = (r: Route) => (r.view === "play" ? `play:${r.game}` : r.view);
+
+/** Push a new view; other views' URL state is dropped, so Back restores it. */
+function navigate(r: Route) {
+  if (r.view === "menu") setUrlParams({}, { clearOthers: true });
+  else setUrlParams({ view: r.view, game: r.view === "play" ? r.game : null }, { clearOthers: true });
+}
+
+function useRoute(): Route {
+  const [route, setRoute] = useState<Route>(readRoute);
+  // Children rewrite their own URL params constantly; only a different route re-renders the shell.
+  useEffect(
+    () =>
+      onUrlChange(() => {
+        const next = readRoute();
+        setRoute((prev) => (routeKey(prev) === routeKey(next) ? prev : next));
+      }),
+    [],
+  );
+  return route;
+}
+
+// ── app ─────────────────────────────────────────────────────────────────────
+
 export function App() {
-  const [selected, setSelected] = useState<GameId | null>(null);
-  // Recorded matches are not an engine, so they are a sibling view rather than
-  // a `GAMES` entry: everything in GAMES gets health-checked against an engine
-  // URL and given a client, and a static recording needs neither.
-  const [recordings, setRecordings] = useState(false);
-  // Saved self-play trees: static too, for the same reason.
-  const [trees, setTrees] = useState(false);
-  // The lattice cycle's training-data explorer: static logs too.
-  const [explorer, setExplorer] = useState(false);
-  const [healths, setHealths] = useState<Record<string, EngineHealth>>(
+  return (
+    <ShortcutProvider>
+      <ErrorBoundary title="The playground hit an unexpected error." onBack={() => navigate({ view: "menu" })} backLabel="Menu">
+        <AppShell />
+      </ErrorBoundary>
+    </ShortcutProvider>
+  );
+}
+
+function AppShell() {
+  const route = useRoute();
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [healths, setHealths] = useState<Record<string, EngineHealth>>(() =>
     Object.fromEntries(GAMES.map((g) => [g.id, { status: "unknown" }])),
   );
 
   useEffect(() => {
+    let mounted = true;
     for (const g of GAMES) {
+      const client = clients[g.id];
+      if (!client) continue;
       (async () => {
+        let h: EngineHealth;
         try {
-          const resp = await engineClientFor(g.engineUrl).health({});
-          setHealths((prev) => ({ ...prev, [g.id]: { status: "ok", version: resp.version } }));
+          const resp = await client.health({});
+          h = { status: "ok", version: resp.version };
         } catch (e) {
-          setHealths((prev) => ({ ...prev, [g.id]: { status: "error", message: (e as Error).message } }));
+          h = { status: "error", message: (e as Error).message };
         }
+        if (mounted) setHealths((prev) => ({ ...prev, [g.id]: h }));
       })();
     }
+    return () => {
+      mounted = false;
+    };
   }, []);
 
-  const game = GAMES.find((g) => g.id === selected) ?? null;
+  const goMenu = useCallback(() => navigate({ view: "menu" }), []);
+  const closeHelp = useCallback(() => setHelpOpen(false), []);
+
+  useShortcuts([
+    {
+      key: "?",
+      description: "Show keyboard shortcuts",
+      group: "General",
+      handler: () => setHelpOpen((v) => !v),
+    },
+  ]);
+
+  const game = route.view === "play" ? GAMES.find((g) => g.id === route.game) ?? null : null;
+  const wide = route.view !== "menu";
 
   return (
-    // Wider while a game is open: a board with an analysis panel beside it
-    // does not fit in 720px, and wrapping the panel underneath puts the board
-    // off screen exactly when the panel is driving it.
-    <main style={{ fontFamily: "system-ui, sans-serif", padding: "2rem", maxWidth: game == null && !recordings && !trees && !explorer ? 720 : 1500 }}>
-      {explorer ? (
-        <Explorer onBack={() => setExplorer(false)} />
-      ) : recordings ? (
-        <Recordings onBack={() => setRecordings(false)} />
-      ) : trees ? (
-        <Trees onBack={() => setTrees(false)} />
-      ) : game == null ? (
-        <Menu
-          healths={healths}
-          onPick={setSelected}
-          onRecordings={() => setRecordings(true)}
-          onTrees={() => setTrees(true)}
-          onExplorer={() => setExplorer(true)}
-        />
-      ) : (
-        <GameView game={game} health={healths[game.id]} onBack={() => setSelected(null)} />
-      )}
+    // Wider while a view is open: a board with an analysis panel beside it
+    // does not fit in the menu's width, and wrapping the panel underneath puts
+    // the board off screen exactly when the panel is driving it.
+    <main className={wide ? "app-shell app-shell--wide" : "app-shell"}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.75rem", marginBottom: "0.75rem" }}>
+        {wide ? (
+          <button type="button" className="btn btn--sm btn--subtle" onClick={goMenu} style={{ paddingLeft: 0 }}>
+            ← playground
+          </button>
+        ) : (
+          <span />
+        )}
+        <ShortcutHelpButton onClick={() => setHelpOpen(true)} />
+      </div>
+      <ErrorBoundary resetKey={routeKey(route)} onBack={goMenu} backLabel="Menu">
+        {route.view === "explorer" ? (
+          <Explorer onBack={goMenu} />
+        ) : route.view === "recordings" ? (
+          <Recordings onBack={goMenu} />
+        ) : route.view === "trees" ? (
+          <Trees onBack={goMenu} />
+        ) : game ? (
+          <GameView game={game} health={healths[game.id]} onBack={goMenu} />
+        ) : (
+          <Menu
+            healths={healths}
+            onPick={(id) => navigate({ view: "play", game: id })}
+            onRecordings={() => navigate({ view: "recordings" })}
+            onTrees={() => navigate({ view: "trees" })}
+            onExplorer={() => navigate({ view: "explorer" })}
+          />
+        )}
+      </ErrorBoundary>
+      <ShortcutHelpModal open={helpOpen} onClose={closeHelp} />
     </main>
   );
 }
+
+// ── menu ────────────────────────────────────────────────────────────────────
+
+const CARD: CSSProperties = {
+  display: "block",
+  width: "100%",
+  textAlign: "left",
+  cursor: "pointer",
+  font: "inherit",
+};
+const BLURB: CSSProperties = { color: "var(--text-muted)", fontSize: "0.9rem", marginTop: 4 };
 
 function Menu({
   healths,
@@ -126,106 +237,83 @@ function Menu({
 }) {
   return (
     <>
-      <h1 style={{ marginBottom: "0.25rem" }}>playground</h1>
-      <p style={{ marginTop: 0, color: "#555" }}>Pick a game to play.</p>
+      <h1 style={{ marginTop: 0, marginBottom: "0.25rem" }}>playground</h1>
+      <p style={{ marginTop: 0, color: "var(--text-muted)" }}>Pick a game to play.</p>
       <div style={{ display: "grid", gap: "0.75rem", marginTop: "1.5rem" }}>
         {GAMES.map((g) => {
-          const h = healths[g.id];
           const disabled = !g.playable;
           return (
             <button
               key={g.id}
+              type="button"
+              className="panel-card"
               onClick={() => g.playable && onPick(g.id)}
               disabled={disabled}
               style={{
-                textAlign: "left",
-                padding: "1rem 1.25rem",
-                borderRadius: 10,
-                border: "1px solid #ddd",
-                background: disabled ? "#f5f5f5" : "#fff",
+                ...CARD,
+                background: disabled ? "var(--surface-subtle)" : undefined,
                 cursor: disabled ? "default" : "pointer",
-                color: disabled ? "#999" : "inherit",
-                font: "inherit",
+                color: disabled ? "#999" : undefined,
               }}
             >
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: "0.75rem" }}>
                 <strong style={{ fontSize: "1.1rem" }}>{g.label}</strong>
-                {g.playable ? <Health h={h} /> : <span style={{ color: "#888" }}>UI pending</span>}
+                {g.playable ? <Health h={healths[g.id]} /> : <span style={{ color: "#888" }}>UI pending</span>}
               </div>
-              {g.blurb && <div style={{ color: "#666", fontSize: "0.9rem", marginTop: 4 }}>{g.blurb}</div>}
+              {g.blurb && <div style={BLURB}>{g.blurb}</div>}
             </button>
           );
         })}
       </div>
-      <button
-        onClick={onRecordings}
-        style={{
-          marginTop: "1.5rem", textAlign: "left", padding: "1rem 1.25rem", borderRadius: 10,
-          border: "1px solid #ddd", background: "#fff", cursor: "pointer", font: "inherit", width: "100%",
-        }}
-      >
-        <strong style={{ fontSize: "1.1rem" }}>Recorded matches</strong>
-        <div style={{ color: "#666", fontSize: "0.9rem", marginTop: 4 }}>
-          Replay games from an <code>eval-match</code> run, turn by turn. Served from static
-          JSON, so no engine has to be running.
-        </div>
-      </button>
-      <button
-        onClick={onTrees}
-        style={{
-          marginTop: "0.75rem", textAlign: "left", padding: "1rem 1.25rem", borderRadius: 10,
-          border: "1px solid #ddd", background: "#fff", cursor: "pointer", font: "inherit", width: "100%",
-        }}
-      >
-        <strong style={{ fontSize: "1.1rem" }}>Minions self-play trees</strong>
-        <div style={{ color: "#666", fontSize: "0.9rem", marginTop: 4 }}>
-          Browse the shared step-search trees saved by <code>steps-selfplay --save-trees</code>:
-          what each game's move was decided on, in the analysis window's tree view.
-        </div>
-      </button>
-      <button
-        onClick={onExplorer}
-        style={{
-          marginTop: "0.75rem", textAlign: "left", padding: "1rem 1.25rem", borderRadius: 10,
-          border: "1px solid #ddd", background: "#fff", cursor: "pointer", font: "inherit", width: "100%",
-        }}
-      >
-        <strong style={{ fontSize: "1.1rem" }}>Minions training-data explorer</strong>
-        <div style={{ color: "#666", fontSize: "0.9rem", marginTop: 4 }}>
-          The lattice cycle's self-play games (search, picked / anchored / played turns, tier-2 targets) and
-          gate games, generation by generation, with side-by-side stats.
-        </div>
-      </button>
+      <div style={{ display: "grid", gap: "0.75rem", marginTop: "1.5rem" }}>
+        <button type="button" className="panel-card" onClick={onRecordings} style={CARD}>
+          <strong style={{ fontSize: "1.1rem" }}>Recorded matches</strong>
+          <div style={BLURB}>
+            Replay games from an <code>eval-match</code> run, turn by turn. Served from static JSON, so no engine has
+            to be running.
+          </div>
+        </button>
+        <button type="button" className="panel-card" onClick={onTrees} style={CARD}>
+          <strong style={{ fontSize: "1.1rem" }}>Minions self-play trees</strong>
+          <div style={BLURB}>
+            Browse the shared step-search trees saved by <code>steps-selfplay --save-trees</code>: what each game's
+            move was decided on, in the analysis window's tree view.
+          </div>
+        </button>
+        <button type="button" className="panel-card" onClick={onExplorer} style={CARD}>
+          <strong style={{ fontSize: "1.1rem" }}>Minions training-data explorer</strong>
+          <div style={BLURB}>
+            The lattice cycle's self-play games (search, picked / anchored / played turns, tier-2 targets) and gate
+            games, generation by generation, with side-by-side stats.
+          </div>
+        </button>
+      </div>
     </>
   );
 }
 
-function GameView({
-  game,
-  health,
-  onBack,
-}: {
-  game: (typeof GAMES)[number];
-  health: EngineHealth;
-  onBack: () => void;
-}) {
+// ── game view ───────────────────────────────────────────────────────────────
+
+function GameView({ game, health, onBack }: { game: Game; health: EngineHealth; onBack: () => void }) {
   const client = clients[game.id];
   return (
     <>
-      <button
-        onClick={onBack}
-        style={{ marginBottom: "1rem", background: "none", border: "none", color: "#1d4ed8", cursor: "pointer", font: "inherit", padding: 0 }}
-      >
-        ← Menu
-      </button>
-      <h1 style={{ marginTop: 0, marginBottom: "0.5rem" }}>{game.label}</h1>
-      <p style={{ marginTop: 0, color: "#555", maxWidth: 720 }}>
-        {game.blurb} <Health h={health} />
-      </p>
+      <div className="view-header">
+        <div className="view-header-left">
+          <button type="button" className="btn btn--sm" onClick={onBack}>
+            ← Menu
+          </button>
+          <h1 style={{ margin: 0, fontSize: "1.5rem" }}>{game.label}</h1>
+          <Health h={health} />
+        </div>
+      </div>
+      <p style={{ marginTop: 0, color: "var(--text-muted)", maxWidth: 820 }}>{game.blurb}</p>
       {health.status === "error" || !client ? (
-        <p style={{ color: "crimson" }}>
-          Engine not reachable at {game.engineUrl}. Start it with <code>{game.start}</code>.
-        </p>
+        <div className="error-banner" role="alert">
+          <span>
+            Engine not reachable at <code>{game.engineUrl}</code>. Start it with <code>{game.start}</code>.
+          </span>
+        </div>
       ) : game.id === "connect4" ? (
         <Connect4Board client={client} />
       ) : game.id === "amazons" ? (
@@ -243,8 +331,8 @@ function GameView({
 
 function Health({ h }: { h: EngineHealth }) {
   switch (h.status) {
-    case "unknown": return <span style={{ color: "#888" }}>checking…</span>;
-    case "ok": return <span style={{ color: "green" }}>ok (v{h.version})</span>;
-    case "error": return <span style={{ color: "crimson" }}>down</span>;
+    case "unknown": return <span className="badge badge--muted">checking…</span>;
+    case "ok": return <span className="badge badge--ok">ok (v{h.version})</span>;
+    case "error": return <span className="badge badge--danger" title={h.message}>down</span>;
   }
 }

@@ -7,7 +7,7 @@
 // a tree with 800 nodes nests deeply, and a flat list keeps the encoding cheap
 // and lets the panel expand lazily without holding the whole subtree in memory.
 
-import { createContext, useContext } from "react";
+import { createContext, memo, useContext, useMemo, useRef, type ReactNode } from "react";
 import type { AnalyzeNode, AnalyzeEdge } from "../../gen/playground/engine/engine_pb";
 
 /** What the `prior` column holds: the energy head's prior by default; a view
@@ -31,7 +31,7 @@ function valueColor(v: number): string {
   const t = Math.max(-1, Math.min(1, v));
   return t >= 0
     ? `rgb(${Math.round(120 - 40 * t)},${Math.round(168 + 40 * t)},${Math.round(120 - 20 * t)})`
-    : `rgb(${Math.round(196 + 40 * t)},${Math.round(112 + 60 * t)},${Math.round(112 + 60 * t)})`;
+    : `rgb(${Math.round(220 - 32 * t)},${Math.round(148 + 32 * t)},${Math.round(148 + 32 * t)})`;
 }
 
 /** Visits PUCT chose. `visits` counts every visit, including the ones a floor
@@ -40,8 +40,9 @@ function valueColor(v: number): string {
 const chosenVisits = (e: AnalyzeEdge) => e.visits - e.forced;
 
 /** One column template for the header and every row, so they cannot drift:
- *  expand, visits, forced, draws, prior, energy, net, search, turn, force, play. */
-const COLUMNS = "1.1rem 3rem 2.8rem 2.8rem 3.9rem 3.6rem 3.6rem 3.6rem 1fr 1.6rem 1.3rem";
+ *  expand, visits, forced, draws, prior, energy, net, search, surprise, turn,
+ *  force, play. */
+const COLUMNS = "1.1rem 3rem 2.8rem 2.8rem 3.9rem 3.6rem 3.6rem 3.6rem 3.1rem minmax(6rem, 1fr) 1.6rem 1.3rem";
 
 export const sameTurn = (a: Uint8Array, b: Uint8Array) =>
   a.length === b.length && a.every((v, j) => v === b[j]);
@@ -84,13 +85,17 @@ export function lineKeys(nodes: AnalyzeNode[], line: Uint8Array[]): string[] {
   return out;
 }
 
-function sortEdges(edges: AnalyzeEdge[], key: SortKey): AnalyzeEdge[] {
-  const e = [...edges];
+/** An edge paired with its index in `node.edges`, so ranking never has to
+ *  search for it again (`indexOf` per row made a node's render O(E²)). */
+type Ranked = [edge: AnalyzeEdge, ei: number];
+
+function sortEdges(edges: AnalyzeEdge[], key: SortKey): Ranked[] {
+  const e: Ranked[] = edges.map((x, i) => [x, i]);
   if (key === "visits")
-    e.sort((a, b) => chosenVisits(b) - chosenVisits(a) || b.forced - a.forced || b.prior - a.prior);
-  else if (key === "prior") e.sort((a, b) => b.prior - a.prior);
+    e.sort(([a], [b]) => chosenVisits(b) - chosenVisits(a) || b.forced - a.forced || b.prior - a.prior);
+  else if (key === "prior") e.sort(([a], [b]) => b.prior - a.prior);
   else
-    e.sort((a, b) => {
+    e.sort(([a], [b]) => {
       // Unvisited edges have no value and sink to the bottom rather than
       // sorting as if they were 0 — an unsearched move is not a drawn one.
       const av = a.value ?? -Infinity;
@@ -103,25 +108,55 @@ function sortEdges(edges: AnalyzeEdge[], key: SortKey): AnalyzeEdge[] {
 /** Edge indices of `node` in the order the tree renders them, so a side panel
  *  can label its axes with the same ranks the reader is looking at. */
 export function displayOrder(node: AnalyzeNode, key: SortKey): number[] {
-  return sortEdges(node.edges, key).map((e) => node.edges.indexOf(e));
+  return sortEdges(node.edges, key).map(([, ei]) => ei);
 }
 
-function EdgeRow({
-  edge,
-  node,
-  energyRef,
-  depth,
-  chosen,
-  expanded,
-  onToggle,
-  onPlay,
-  onCommit,
-  onForce,
-  path,
-  onBoard,
-}: {
+/** The key of edge `ei` of node `nodeIdx` in `AnalysisTree`'s `deadEdges`. */
+export const edgeKey = (nodeIdx: number, ei: number) => `${nodeIdx}:${ei}`;
+
+/** Search surprise: how far the search's mean moved from the value head's
+ *  view of the same position (`Q − priorValue`), or undefined when either is
+ *  missing. Large positive: the search found the turn better than the net
+ *  thought; large negative: it was refuted. */
+export function surpriseOf(e: AnalyzeEdge): number | undefined {
+  return e.value === undefined || e.priorValue === undefined ? undefined : e.value - e.priorValue;
+}
+
+// Colours for the dark surface every tree sits on (`.panel-dark`, the
+// recordings / trees panels): all at >= 4.5:1 against #1b1f26.
+const FG = "#e6ebf2";
+const DIM = "#7d8899";
+const PRIOR = "#a8cbe8";
+const ENERGY = "#c9b0ee";
+const FORCED = "#b9a8f2";
+const OK = "#86efac";
+const WARN = "#fcd34d";
+const GOLD = "#f0b93a";
+
+/** Hover and focus styling for the rows (inline styles cannot express :hover). */
+const ROW_CSS = `
+.an-row { transition: outline-color 120ms ease, filter 120ms ease; outline: 1px solid transparent; outline-offset: -1px; }
+.an-row:hover { outline-color: rgba(147,197,253,0.55); filter: brightness(1.18); }
+.an-row:focus-visible { outline: 2px solid #60a5fa; }
+.an-act { border-radius: 4px; }
+.an-act:hover { background: rgba(255,255,255,0.1); }
+`;
+
+/** What a row does when clicked. The tree hands every row the same stable
+ *  object (its contents updated each render), so a memoized row re-renders
+ *  only when what it shows changes, not whenever the parent re-creates a
+ *  closure. */
+interface RowActions {
+  toggle: (key: string) => void;
+  play: (key: string) => void;
+  commit: (key: string) => void;
+  force: (key: string) => void;
+}
+
+interface EdgeRowProps {
   edge: AnalyzeEdge;
-  node: AnalyzeNode;
+  /** The row's expand key; also how it names itself to `actions`. */
+  rowKey: string;
   /** The node's top energy. Energies are only identified up to a per-state
    *  additive constant (the loss is a softmax over the candidate set, which is
    *  shift-invariant), so the absolute level is arbitrary and not worth
@@ -129,47 +164,73 @@ function EdgeRow({
    *  `log(p / p_best)` — nats of evidence against the leader, 0 for the leader
    *  itself. */
   energyRef: number;
+  /** Visits PUCT chose over the node's edges, computed once per node. */
+  chosenTotal: number;
   depth: number;
   chosen: boolean;
   expanded: boolean;
-  onToggle: () => void;
-  onPlay: () => void;
   /** Absent below the root: only a root candidate is legal in the real game. */
-  onCommit?: () => void;
+  canCommit: boolean;
   /** Force one simulation through this edge. Absent without a session. */
-  onForce?: () => void;
+  canForce: boolean;
   path: string;
   /** This row's line is the one on the board. */
   onBoard: boolean;
-}) {
+  /** Pruned / dead in the search (shown dimmed). */
+  dead: boolean;
+  actions: RowActions;
+}
+
+const EdgeRow = memo(function EdgeRow({
+  edge,
+  rowKey,
+  energyRef,
+  chosenTotal,
+  depth,
+  chosen,
+  expanded,
+  canCommit,
+  canForce,
+  path,
+  onBoard,
+  dead,
+  actions,
+}: EdgeRowProps) {
   const priorColumn = useContext(PriorColumnContext);
   // The bar is the share of the visits PUCT chose, which is the policy
   // target's shape; forced visits would flatten it toward the floor.
-  const chosenTotal = node.edges.reduce((s, e) => s + chosenVisits(e), 0);
   const share = chosenTotal > 0 ? chosenVisits(edge) / chosenTotal : 0;
   const hasChild = edge.child !== undefined;
+  const surprise = surpriseOf(edge);
+  const sharePct = `${(share * 100).toFixed(1)}%`;
   return (
     // The whole row shows its line on the board, not just the label: clicking
     // through the tree anywhere should move the board with it.
     <div
-      onClick={onPlay}
+      className="an-row"
+      role="row"
+      aria-selected={onBoard || undefined}
+      onClick={() => actions.play(rowKey)}
       style={{
         display: "grid",
         gridTemplateColumns: COLUMNS,
         gap: "0.35rem",
         alignItems: "center",
         cursor: "pointer",
-        boxShadow: onBoard ? "inset 0 0 0 1px #e0a72c" : undefined,
-        padding: "0.12rem 0.25rem",
+        boxShadow: onBoard ? `inset 0 0 0 1px ${GOLD}` : undefined,
+        padding: "0.14rem 0.25rem",
         paddingLeft: `${0.25 + depth * 0.85}rem`,
         fontSize: "0.78rem",
         fontVariantNumeric: "tabular-nums",
-        borderLeft: chosen ? "2px solid #e0a72c" : "2px solid transparent",
-        background: "linear-gradient(to right, rgba(90,140,200,0.16) 0%, rgba(90,140,200,0.16) " +
-          `${(share * 100).toFixed(1)}%, transparent ${(share * 100).toFixed(1)}%)`,
+        color: FG,
+        opacity: dead ? 0.45 : 1,
+        textDecoration: dead ? "line-through" : undefined,
+        borderLeft: chosen ? `2px solid ${GOLD}` : "2px solid transparent",
+        background: `linear-gradient(to right, rgba(96,165,250,0.2) 0%, rgba(96,165,250,0.2) ${sharePct}, transparent ${sharePct})`,
       }}
     >
       <span
+        className={hasChild ? "an-act" : undefined}
         onClick={
           hasChild
             ? (e) => {
@@ -177,18 +238,18 @@ function EdgeRow({
                 // at the board are one action. Stopped here so the row's own
                 // handler does not show it a second time.
                 e.stopPropagation();
-                onToggle();
-                onPlay();
+                actions.toggle(rowKey);
+                actions.play(rowKey);
               }
             : undefined
         }
         title={hasChild ? (expanded ? "collapse" : "expand, and show this line on the board") : "not expanded by the search"}
-        style={{ cursor: hasChild ? "pointer" : "default", color: hasChild ? "#bbb" : "#555", userSelect: "none" }}
+        style={{ cursor: hasChild ? "pointer" : "default", color: hasChild ? FG : DIM, userSelect: "none", textAlign: "center" }}
       >
         {hasChild ? (expanded ? "▾" : "▸") : "·"}
       </span>
 
-      <span title="visits PUCT chose — forced visits excluded; the bar is this edge's share of them">
+      <span title={`visits PUCT chose — forced visits excluded; ${sharePct} of this node's chosen visits`}>
         {chosenVisits(edge)}
       </span>
 
@@ -196,7 +257,7 @@ function EdgeRow({
           column: an edge whose visits are all forced was never preferred. */}
       <span
         title={edge.forced > 0 ? `${edge.forced} visits forced by an exploration floor` : "no forced visits"}
-        style={{ color: edge.forced > 0 ? "#8a7fb0" : "#555" }}
+        style={{ color: edge.forced > 0 ? FORCED : DIM }}
       >
         {edge.forced > 0 ? edge.forced : "·"}
       </span>
@@ -213,19 +274,19 @@ function EdgeRow({
               : `${edge.draws} sampler draw${edge.draws === 1 ? "" : "s"} produced this turn`
         }
         style={{
-          color: edge.manual ? "#6a9" : edge.draws > 1 ? "#b08030" : edge.draws === 0 ? "#8a7fb0" : "#555",
+          color: edge.manual ? OK : edge.draws > 1 ? WARN : edge.draws === 0 ? FORCED : DIM,
         }}
       >
         {edge.manual ? "user" : edge.draws === 0 ? "fill" : edge.draws}
       </span>
 
-      <span title={priorColumn.title} style={{ color: "#9ab" }}>
+      <span title={priorColumn.title} style={{ color: PRIOR }}>
         {pct(edge.prior)}
       </span>
 
       <span
         title={`energy f(s,a) relative to this node's best candidate, in nats: log(p/p_best). Raw f = ${edge.energy.toFixed(3)}`}
-        style={{ color: "#87a" }}
+        style={{ color: ENERGY }}
       >
         {Number.isFinite(edge.energy) ? (edge.energy - energyRef).toFixed(2) : "−∞"}
       </span>
@@ -239,7 +300,7 @@ function EdgeRow({
             ? "not evaluated yet"
             : "net: the value head at the position this turn leads to, before any search below it"
         }
-        style={{ color: edge.priorValue === undefined ? "#555" : valueColor(edge.priorValue) }}
+        style={{ color: edge.priorValue === undefined ? DIM : valueColor(edge.priorValue) }}
       >
         {edge.priorValue === undefined ? "—" : edge.priorValue.toFixed(3)}
       </span>
@@ -250,38 +311,57 @@ function EdgeRow({
             ? "never visited"
             : `search: mean value over this edge's ${edge.visits} visit${edge.visits === 1 ? "" : "s"}`
         }
-        style={{ color: edge.value === undefined ? "#555" : valueColor(edge.value) }}
+        style={{ color: edge.value === undefined ? DIM : valueColor(edge.value) }}
       >
         {edge.value === undefined ? "—" : edge.value.toFixed(3)}
+      </span>
+
+      {/* Search surprise: Q − net. Where the search disagrees with the value
+          head is usually the interesting part of a tree. */}
+      <span
+        title={
+          surprise === undefined
+            ? "search surprise (Q − net): needs both a net value and a visit"
+            : `search surprise: Q ${edge.value!.toFixed(3)} − net ${edge.priorValue!.toFixed(3)} = ${surprise >= 0 ? "+" : "−"}${Math.abs(surprise).toFixed(3)}` +
+              (surprise >= 0 ? "\nthe search found this turn better than the net expected" : "\nthe search found this turn worse than the net expected")
+        }
+        style={{
+          color: surprise === undefined || Math.abs(surprise) < 0.005 ? DIM : surprise > 0 ? OK : "#fca5a5",
+          fontWeight: surprise !== undefined && Math.abs(surprise) >= 0.15 ? 700 : 400,
+        }}
+      >
+        {surprise === undefined || Math.abs(surprise) < 0.005 ? "·" : `${surprise > 0 ? "+" : "−"}${Math.abs(surprise).toFixed(2)}`}
       </span>
 
       <span
         title={`${path}\n\nclick the row to show this line on the board`}
         style={{
-          color: onBoard || chosen ? "#e0a72c" : "#ccc",
+          color: onBoard || chosen ? GOLD : FG,
           fontWeight: onBoard ? 600 : 400,
           whiteSpace: "nowrap",
           overflow: "hidden",
           textOverflow: "ellipsis",
+          fontFamily: "var(--font-mono)",
         }}
       >
         {edge.explore && (
           // Injected by forced exploration rather than proposed by the sampler.
-          <span style={{ color: "#6a9", marginRight: "0.25rem" }} title="explore candidate">
+          <span style={{ color: OK, marginRight: "0.25rem" }} title="explore candidate">
             ⚑
           </span>
         )}
         {edge.label || "pass"}
       </span>
 
-      {onForce ? (
+      {canForce ? (
         <span
+          className="an-act"
           onClick={(e) => {
             e.stopPropagation();
-            onForce();
+            actions.force(rowKey);
           }}
           title="force one simulation through this turn, PUCT below it; counted as a forced visit"
-          style={{ cursor: "pointer", color: "#8a7fb0", userSelect: "none", textAlign: "center" }}
+          style={{ cursor: "pointer", color: FORCED, userSelect: "none", textAlign: "center" }}
         >
           +1
         </span>
@@ -294,14 +374,15 @@ function EdgeRow({
           not in the position the game is actually in, so playing it would need
           every turn above it played first — which is what walking the line and
           playing from there already does, one step at a time. */}
-      {onCommit ? (
+      {canCommit ? (
         <span
+          className="an-act"
           onClick={(e) => {
             e.stopPropagation();
-            onCommit();
+            actions.commit(rowKey);
           }}
           title="play this turn on the board and re-analyse from there"
-          style={{ cursor: "pointer", color: "#6a9", userSelect: "none", textAlign: "right" }}
+          style={{ cursor: "pointer", color: OK, userSelect: "none", textAlign: "center" }}
         >
           ▶
         </span>
@@ -310,21 +391,9 @@ function EdgeRow({
       )}
     </div>
   );
-}
+});
 
-export function AnalysisTree({
-  nodes,
-  chosen,
-  sort,
-  expanded,
-  onToggle,
-  onPlay,
-  onCommit,
-  onForce,
-  maxDepth,
-  shown,
-  priorColumn = DEFAULT_PRIOR_COLUMN,
-}: {
+export interface AnalysisTreeProps {
   nodes: AnalyzeNode[];
   chosen?: number;
   sort: SortKey;
@@ -345,95 +414,168 @@ export function AnalysisTree({
   /** The line currently on the board, so its row can be marked. */
   shown?: Uint8Array[];
   priorColumn?: PriorColumn;
-}) {
+  /** Case-insensitive substring filter on turn labels. A row is kept when it
+   *  matches or leads (through opened rows) to one that does. */
+  filter?: string;
+  /** Edges pruned / dead in the search, by `edgeKey(nodeIdx, ei)`. */
+  deadEdges?: Set<string>;
+  /** Hide dead edges (and everything under them) instead of dimming them. */
+  hideDead?: boolean;
+}
+
+function AnalysisTreeImpl({
+  nodes,
+  chosen,
+  sort,
+  expanded,
+  onToggle,
+  onPlay,
+  onCommit,
+  onForce,
+  maxDepth,
+  shown,
+  priorColumn = DEFAULT_PRIOR_COLUMN,
+  filter,
+  deadEdges,
+  hideDead = false,
+}: AnalysisTreeProps) {
+  // Per-row data the clicks need, rebuilt each render; read through a ref by
+  // the stable `actions` object so memoized rows never hold stale lines.
+  const linesRef = useRef(new Map<string, { line: Uint8Array[]; labels: string[]; turn: Uint8Array; label: string }>());
+  const cbRef = useRef({ onToggle, onPlay, onCommit, onForce });
+  cbRef.current = { onToggle, onPlay, onCommit, onForce };
+  const actions = useMemo<RowActions>(
+    () => ({
+      toggle: (k) => cbRef.current.onToggle(k),
+      play: (k) => {
+        const r = linesRef.current.get(k);
+        if (r) cbRef.current.onPlay(r.line, r.labels);
+      },
+      commit: (k) => {
+        const r = linesRef.current.get(k);
+        if (r) cbRef.current.onCommit?.(r.turn, r.label);
+      },
+      force: (k) => {
+        const r = linesRef.current.get(k);
+        if (r) cbRef.current.onForce?.(r.line);
+      },
+    }),
+    [],
+  );
+
   if (nodes.length === 0) return null;
 
-  const rows: React.ReactNode[] = [];
+  const needle = filter?.trim().toLowerCase() ?? "";
+  const lines = new Map<string, { line: Uint8Array[]; labels: string[]; turn: Uint8Array; label: string }>();
+  let hiddenDead = 0;
 
-  const walk = (nodeIdx: number, depth: number, line: Uint8Array[], labels: string[]) => {
-    if (depth > maxDepth) return;
+  const walk = (nodeIdx: number, depth: number, line: Uint8Array[], labels: string[]): ReactNode[] => {
+    if (depth > maxDepth) return [];
     const node = nodes[nodeIdx];
-    if (!node) return;
+    if (!node) return [];
+    const out: ReactNode[] = [];
     // Every candidate the node holds, visited or not: a node whose visits all
     // went to one child looks like a node with one child otherwise.
     const listed = sortEdges(node.edges, sort);
     // Per node, not per tree: each node's candidate set has its own arbitrary
     // offset, so a shift shared across depths would compare incomparable scales.
-    const energyRef = node.edges.reduce(
-      (m, e) => (Number.isFinite(e.energy) && e.energy > m ? e.energy : m),
-      -Infinity,
-    );
-    for (const edge of listed) {
-      const ei = node.edges.indexOf(edge);
+    let energyRef = -Infinity;
+    let chosenTotal = 0;
+    for (const e of node.edges) {
+      if (Number.isFinite(e.energy) && e.energy > energyRef) energyRef = e.energy;
+      chosenTotal += chosenVisits(e);
+    }
+    for (const [edge, ei] of listed) {
+      const dead = !!deadEdges?.has(edgeKey(nodeIdx, ei));
+      if (dead && hideDead) {
+        hiddenDead++;
+        continue;
+      }
       const key = expandKey(edge, nodeIdx, ei);
       const isOpen = expanded.has(key);
+      const label = edge.label || "pass";
       const nextLine = [...line, edge.turn];
-      const nextLabels = [...labels, edge.label || "pass"];
-      rows.push(
+      const nextLabels = [...labels, label];
+      const below = isOpen && edge.child !== undefined ? walk(edge.child, depth + 1, nextLine, nextLabels) : [];
+      if (needle && !label.toLowerCase().includes(needle) && below.length === 0) continue;
+      lines.set(key, { line: nextLine, labels: nextLabels, turn: edge.turn, label });
+      out.push(
         <EdgeRow
           key={key}
+          rowKey={key}
           edge={edge}
-          node={node}
           energyRef={energyRef}
+          chosenTotal={chosenTotal}
           depth={depth}
           chosen={depth === 0 && chosen !== undefined && ei === chosen}
           expanded={isOpen}
-          onToggle={() => onToggle(key)}
-          onPlay={() => onPlay(nextLine, nextLabels)}
-          onCommit={
-            depth === 0 && onCommit ? () => onCommit(edge.turn, edge.label || "pass") : undefined
-          }
-          onForce={onForce ? () => onForce(nextLine) : undefined}
+          canCommit={depth === 0 && !!onCommit}
+          canForce={!!onForce}
           path={nextLabels.join("  →  ")}
           onBoard={!!shown && sameLine(nextLine, shown)}
+          dead={dead}
+          actions={actions}
         />,
       );
-      if (isOpen && edge.child !== undefined) {
-        walk(edge.child, depth + 1, nextLine, nextLabels);
-      }
+      out.push(...below);
     }
+    return out;
   };
 
-  walk(0, 0, [], []);
+  const rows = walk(0, 0, [], []);
+  linesRef.current = lines;
 
   return (
     <PriorColumnContext.Provider value={priorColumn}>
-    <div>
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: COLUMNS,
-          gap: "0.35rem",
-          padding: "0.15rem 0.25rem 0.15rem 0.25rem",
-          fontSize: "0.7rem",
-          color: "#777",
-          textTransform: "uppercase",
-          letterSpacing: "0.04em",
-          borderBottom: "1px solid #333",
-        }}
-      >
-        <span />
-        <span title="visits PUCT chose">visits</span>
-        <span title="visits an exploration floor forced">forced</span>
-        <span title="sampler draws that produced this turn">draws</span>
-        <span title={priorColumn.title}>{priorColumn.header}</span>
-        <span>energy</span>
-        <span title="the value head where the turn leads, before any search below it">net</span>
-        <span title="the search's mean value over the turn's visits">search</span>
-        <span>turn</span>
-        <span title="force one simulation through the turn">force</span>
-        <span title="play a root turn on the board">play</span>
-      </div>
-      <div style={{ maxHeight: "26rem", overflowY: "auto" }}>{rows}</div>
-      {rows.length === 0 && (
-        <div style={{ padding: "0.5rem", color: "#777", fontSize: "0.8rem" }}>
-          No visited candidates — raise the simulation budget.
+      <div role="table" aria-label="search tree" style={{ color: FG }}>
+        <style>{ROW_CSS}</style>
+        <div
+          role="row"
+          style={{
+            display: "grid",
+            gridTemplateColumns: COLUMNS,
+            gap: "0.35rem",
+            padding: "0.2rem 0.25rem",
+            fontSize: "0.68rem",
+            fontWeight: 600,
+            color: "var(--text-dark-muted, #9aa4b2)",
+            textTransform: "uppercase",
+            letterSpacing: "0.04em",
+            borderBottom: "1px solid var(--border-dark, #323946)",
+          }}
+        >
+          <span />
+          <span title="visits PUCT chose">visits</span>
+          <span title="visits an exploration floor forced">forced</span>
+          <span title="sampler draws that produced this turn">draws</span>
+          <span title={priorColumn.title}>{priorColumn.header}</span>
+          <span>energy</span>
+          <span title="the value head where the turn leads, before any search below it">net</span>
+          <span title="the search's mean value over the turn's visits">search</span>
+          <span title="search surprise: Q − net (how far the search moved from the value head)">Δ</span>
+          <span>turn</span>
+          <span title="force one simulation through the turn">force</span>
+          <span title="play a root turn on the board">play</span>
         </div>
-      )}
-    </div>
+        <div style={{ maxHeight: "26rem", overflowY: "auto" }}>{rows}</div>
+        {rows.length === 0 && (
+          <div style={{ padding: "0.5rem", color: "var(--text-dark-muted, #9aa4b2)", fontSize: "0.8rem" }}>
+            {needle ? `No turn matches “${filter}”.` : "No visited candidates — raise the simulation budget."}
+          </div>
+        )}
+        {hiddenDead > 0 && (
+          <div style={{ padding: "0.25rem 0.5rem", color: "var(--text-dark-muted, #9aa4b2)", fontSize: "0.72rem" }}>
+            {hiddenDead} dead edge{hiddenDead === 1 ? "" : "s"} hidden
+          </div>
+        )}
+      </div>
     </PriorColumnContext.Provider>
   );
 }
+
+/** The search tree as rows. Memoized: the live board re-renders on hover and
+ *  on every clock tick, and the tree only changes with its own props. */
+export const AnalysisTree = memo(AnalysisTreeImpl);
 
 /** The KR-PUCT influence matrix for one node.
  *
@@ -449,11 +591,12 @@ export function AnalysisTree({
 export function KernelMatrix({
   node,
   order,
-  max = Infinity,
+  max = 24,
 }: {
   node: AnalyzeNode;
   /** Edge indices in display order, so the axes match the tree above. */
   order: number[];
+  /** Largest number of candidates drawn (default 24): k² cells get slow and unreadable. */
   max?: number;
 }) {
   const k = node.edges.length;
@@ -461,7 +604,7 @@ export function KernelMatrix({
 
   // A 40x40 grid of 8px cells is unreadable and slow; the tail of the
   // candidate list is also the part with the least influence on anything.
-  const idx = order.slice(0, max);
+  const idx = order.slice(0, Math.max(1, Number.isFinite(max) ? max : 24));
   const clipped = order.length - idx.length;
   const cell = idx.length > 16 ? 13 : 17;
 
@@ -479,15 +622,16 @@ export function KernelMatrix({
     <div style={{ marginBottom: "0.5rem" }}>
       <div
         style={{
-          color: "#777",
+          color: "var(--text-dark-muted, #9aa4b2)",
           fontSize: "0.7rem",
+          fontWeight: 600,
           textTransform: "uppercase",
           letterSpacing: "0.04em",
           marginBottom: "0.25rem",
         }}
       >
         kernel influence
-        <span style={{ textTransform: "none", letterSpacing: 0, color: "#666" }}>
+        <span style={{ textTransform: "none", letterSpacing: 0, fontWeight: 400 }}>
           {" "}— row i borrows column j; max off-diagonal {worst.toFixed(2)}
         </span>
       </div>
@@ -507,7 +651,7 @@ export function KernelMatrix({
                     background: diag
                       ? "rgba(224,167,44,0.45)"
                       : `rgba(90,170,220,${(w * 0.95).toFixed(3)})`,
-                    outline: "1px solid #2a2a2a",
+                    outline: "1px solid #2b313c",
                     outlineOffset: -1,
                   }}
                 />
@@ -531,7 +675,7 @@ export function KernelMatrix({
         </div>
       </div>
       {clipped > 0 && (
-        <div style={{ color: "#666", fontSize: "0.7rem", marginTop: "0.2rem" }}>
+        <div style={{ color: "var(--text-dark-muted, #9aa4b2)", fontSize: "0.7rem", marginTop: "0.2rem" }}>
           showing the top {idx.length} of {order.length} candidates
         </div>
       )}

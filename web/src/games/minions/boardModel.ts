@@ -1,0 +1,655 @@
+/** The Minions board model: wire decoding, geometry and a rules mirror, for
+ *  either board size, chosen at runtime from the payload length.
+ *
+ * Everything here is pure (no React, no RPC) and keyed on `BoardSize`, so a
+ * 7×7 and a 10×10 position can be shown side by side. Must match
+ * crates/games/minions/src/{map.rs, game.rs, units.rs}:
+ *
+ *   - cells `i = y*n + x`, `x` = file `a..`, `y` = row `0..` (`map::cell_name`);
+ *   - neighbour offsets `W(-1,0) NW(-1,+1) NE(0,+1) E(+1,0) SE(+1,-1) SW(0,-1)`;
+ *   - state bytes: cells, pstate, money (2×u16 LE), reinforcements (2×5),
+ *     nw_hist (6×i16 LE), side, phase, turn (u16 LE), ply (u32 LE), winner
+ *     (`Minions::encode_state`), 133 bytes for 7×7 and 235 for 10×10;
+ *   - `cells[i]`: 0 empty, else `1 + unit + 6*side`; `pstate[i]`: bit0 moved,
+ *     bit1 attacked, bit2 exhausted, bits3..5 damage taken this turn.
+ */
+
+import type { GameState } from "../../gen/playground/game/game_pb";
+import { BUYABLE, UNITS, type UnitDef } from "./units";
+
+// ── constants ───────────────────────────────────────────────────────────────
+
+export type BoardSize = 7 | 10;
+export const BOARD_SIZES: readonly BoardSize[] = [7, 10];
+
+/** game::MAX_TURNS. */
+export const MAX_TURNS = 30;
+/** game::ADJ_WINDOW: net-worth balances kept in the state. */
+export const ADJ_WINDOW = 6;
+/** game::BASE_INCOME: income per turn before graveyards. */
+export const BASE_INCOME = 3;
+/** units::NUM_UNITS. */
+export const NUM_UNITS = 6;
+/** Largest valid cell byte (`2 * NUM_UNITS`). */
+export const MAX_CELL_BYTE = 2 * NUM_UNITS;
+/** game::PHASE_ATTACK / PHASE_SPAWN. */
+export const PHASE_ATTACK = 0;
+export const PHASE_SPAWN = 1;
+
+/** Wire size of an encoded state for an `n`×`n` board (game::STATE_BYTES). */
+export function stateBytes(n: number): number {
+  return 2 * n * n + 4 + 2 * BUYABLE.length + 2 * ADJ_WINDOW + 1 + 1 + 2 + 4 + 1;
+}
+export const STATE_BYTES_7 = 133;
+export const STATE_BYTES_10 = 235;
+
+/** Byte offsets of each field of an encoded state. */
+export interface StateOffsets {
+  cells: number;
+  pstate: number;
+  money: number;
+  reinf: number;
+  nwHist: number;
+  side: number;
+  phase: number;
+  turn: number;
+  ply: number;
+  winner: number;
+  total: number;
+}
+
+export function stateOffsets(n: BoardSize): StateOffsets {
+  const cells = n * n;
+  const money = 2 * cells;
+  const reinf = money + 4;
+  const nwHist = reinf + 2 * BUYABLE.length;
+  const side = nwHist + 2 * ADJ_WINDOW;
+  return { cells: 0, pstate: cells, money, reinf, nwHist, side, phase: side + 1, turn: side + 2, ply: side + 4, winner: side + 8, total: side + 9 };
+}
+
+// ── hex ─────────────────────────────────────────────────────────────────────
+
+/** Hex string to bytes. Whitespace is ignored; anything else that is not an
+ *  even run of hex digits throws. */
+export function hexToBytes(hex: string): Uint8Array {
+  const s = hex.replace(/\s+/g, "");
+  if (s.length % 2 !== 0) throw new Error(`hexToBytes: odd number of hex digits (${s.length})`);
+  const bad = /[^0-9a-fA-F]/.exec(s);
+  if (bad) throw new Error(`hexToBytes: invalid hex character ${JSON.stringify(bad[0])} at offset ${bad.index}`);
+  const out = new Uint8Array(s.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(s.substr(2 * i, 2), 16);
+  return out;
+}
+
+export function bytesToHex(bytes: Uint8Array): string {
+  let s = "";
+  for (const b of bytes) s += b.toString(16).padStart(2, "0");
+  return s;
+}
+
+/** Board size from an encoded state's length, or null for any other length. */
+export function detectBoardSize(byteLen: number): BoardSize | null {
+  if (byteLen === STATE_BYTES_7) return 7;
+  if (byteLen === STATE_BYTES_10) return 10;
+  return null;
+}
+
+// ── board spec ──────────────────────────────────────────────────────────────
+
+/** map::GRAVEYARD_XY per size. */
+const GRAVEYARD_XY: Record<BoardSize, [number, number][]> = {
+  7: [[1, 4], [5, 2], [4, 1], [2, 5], [0, 3], [6, 3]],
+  10: [[4, 4], [5, 5], [2, 6], [7, 3], [6, 2], [3, 7], [0, 4], [9, 5], [4, 0], [5, 9]],
+};
+/** map::GRAVEYARDS_TO_WIN per size. */
+const GRAVEYARDS_TO_WIN: Record<BoardSize, number> = { 7: 4, 10: 8 };
+/** map::NECRO_START per size, as (x, y). */
+const NECRO_START_XY: Record<BoardSize, [[number, number], [number, number]]> = {
+  7: [[1, 1], [5, 5]],
+  10: [[2, 2], [7, 7]],
+};
+const DIRS: [number, number][] = [[-1, 0], [-1, 1], [0, 1], [1, 0], [1, -1], [0, -1]];
+const FILES = "abcdefghij";
+
+/** Hex radius of the SVG layout (Board.tsx). */
+export const HEX_R = 21;
+/** Flat-to-flat height of one hex. */
+export const HEX_H = Math.sqrt(3) * HEX_R;
+/** SVG padding. */
+export const HEX_PAD = 10;
+/** Flat-top hexagon corners around (0, 0), for `<polygon points>`. */
+export const HEX_POINTS = Array.from({ length: 6 }, (_, k) => {
+  const a = (Math.PI / 180) * 60 * k;
+  return `${(HEX_R * Math.cos(a)).toFixed(2)},${(HEX_R * Math.sin(a)).toFixed(2)}`;
+}).join(" ");
+
+export interface BoardSpec {
+  n: BoardSize;
+  /** n*n. */
+  cells: number;
+  /** Encoded state length. */
+  stateBytes: number;
+  offsets: StateOffsets;
+  graveyardXy: readonly [number, number][];
+  /** Graveyard cell indices, in GRAVEYARD_XY order. */
+  graveyardCells: number[];
+  graveyardsToWin: number;
+  isGraveyard: boolean[];
+  /** In-bounds neighbours of each cell, in DIRS order (rim cells have fewer). */
+  neighbors: number[][];
+  /** Necromancer start cells, [yellow, blue]. */
+  necroStart: [number, number];
+  cellX(i: number): number;
+  cellY(i: number): number;
+  /** (x, y) to index; -1 when off the board. */
+  cellIdx(x: number, y: number): number;
+  /** 0-based engine name (`map::cell_name`): `a0`, ..., `g6` / `j9`. `??` off the board. */
+  cellName(i: number): string;
+  /** Inverse of `cellName`; null when malformed or off this board. */
+  parseCell(s: string): number | null;
+  hexDist(a: number, b: number): number;
+  // SVG projection (flat-top, +x up-right, +y straight up), as in Board.tsx.
+  R: number;
+  hexH: number;
+  pad: number;
+  /** Half-height steps spanned by the rhombus: (n-1)/2 + (n-1). */
+  vSpan: number;
+  svgW: number;
+  svgH: number;
+  hexPoints: string;
+  px(i: number): number;
+  py(i: number): number;
+}
+
+const SPECS = new Map<BoardSize, BoardSpec>();
+
+function buildSpec(n: BoardSize): BoardSpec {
+  const cells = n * n;
+  const cellX = (i: number) => i % n;
+  const cellY = (i: number) => Math.floor(i / n);
+  const inBounds = (x: number, y: number) => x >= 0 && x < n && y >= 0 && y < n;
+  const cellIdx = (x: number, y: number) => (inBounds(x, y) ? y * n + x : -1);
+  const hexDist = (a: number, b: number) => {
+    const dx = cellX(a) - cellX(b);
+    const dy = cellY(a) - cellY(b);
+    return Math.max(Math.abs(dx), Math.abs(dy), Math.abs(dx + dy));
+  };
+  const neighbors = Array.from({ length: cells }, (_, i) => {
+    const out: number[] = [];
+    for (const [dx, dy] of DIRS) {
+      const x = cellX(i) + dx;
+      const y = cellY(i) + dy;
+      if (inBounds(x, y)) out.push(y * n + x);
+    }
+    return out;
+  });
+  const graveyardXy = GRAVEYARD_XY[n];
+  const graveyardCells = graveyardXy.map(([x, y]) => y * n + x);
+  const isGraveyard = new Array<boolean>(cells).fill(false);
+  for (const c of graveyardCells) isGraveyard[c] = true;
+  const [s0, s1] = NECRO_START_XY[n];
+  const vSpan = (n - 1) / 2 + (n - 1);
+  const names = Array.from({ length: cells }, (_, i) => `${FILES[cellX(i)]}${cellY(i)}`);
+  return {
+    n,
+    cells,
+    stateBytes: stateBytes(n),
+    offsets: stateOffsets(n),
+    graveyardXy,
+    graveyardCells,
+    graveyardsToWin: GRAVEYARDS_TO_WIN[n],
+    isGraveyard,
+    neighbors,
+    necroStart: [s0[1] * n + s0[0], s1[1] * n + s1[0]],
+    cellX,
+    cellY,
+    cellIdx,
+    cellName: (i) => (Number.isInteger(i) && i >= 0 && i < cells ? names[i] : "??"),
+    parseCell: (s) => {
+      const m = /^([a-j])(\d)$/.exec(s.trim());
+      if (!m) return null;
+      const x = m[1].charCodeAt(0) - 97;
+      const y = Number(m[2]);
+      return inBounds(x, y) ? y * n + x : null;
+    },
+    hexDist,
+    R: HEX_R,
+    hexH: HEX_H,
+    pad: HEX_PAD,
+    vSpan,
+    svgW: HEX_PAD * 2 + 2 * HEX_R + 1.5 * HEX_R * (n - 1),
+    svgH: HEX_PAD * 2 + HEX_H * (vSpan + 1),
+    hexPoints: HEX_POINTS,
+    px: (i) => HEX_PAD + HEX_R + 1.5 * HEX_R * cellX(i),
+    py: (i) => HEX_PAD + HEX_H / 2 + HEX_H * (vSpan - (cellX(i) / 2 + cellY(i))),
+  };
+}
+
+/** The (memoized) geometry and constants of an `n`×`n` board. */
+export function getBoardSpec(n: BoardSize): BoardSpec {
+  let s = SPECS.get(n);
+  if (!s) {
+    if (n !== 7 && n !== 10) throw new Error(`getBoardSpec: unsupported board size ${String(n)}`);
+    s = buildSpec(n);
+    SPECS.set(n, s);
+  }
+  return s;
+}
+
+// ── decoding ────────────────────────────────────────────────────────────────
+
+export interface DecodedBoard {
+  n: BoardSize;
+  spec: BoardSpec;
+  cells: Uint8Array;
+  pstate: Uint8Array;
+  money: [number, number];
+  /** Per side, indexed by reinforcement slot (= BUYABLE index: Z, K, R, W, G). */
+  reinforcements: [number[], number[]];
+  /** Net worth yellow minus blue at the end of each of the last ADJ_WINDOW turns, oldest first. */
+  nwHist: number[];
+  side: number;
+  phase: number;
+  turn: number;
+  ply: number;
+  /** 0 in progress, 1 yellow won, 2 blue won, 3 draw. */
+  winner: number;
+}
+
+/** Decode an encoded state (bytes or hex). Throws a descriptive Error on any
+ *  payload `Minions::decode_state` would reject. */
+export function decodeBoard(input: Uint8Array | string): DecodedBoard {
+  const p = typeof input === "string" ? hexToBytes(input) : input;
+  const n = detectBoardSize(p.length);
+  if (n === null) {
+    throw new Error(
+      `minions state: expected ${STATE_BYTES_7} (7×7) or ${STATE_BYTES_10} (10×10) bytes, got ${p.length}`,
+    );
+  }
+  const spec = getBoardSpec(n);
+  const o = spec.offsets;
+  const dv = new DataView(p.buffer, p.byteOffset, p.byteLength);
+  const cells = p.slice(0, spec.cells);
+  for (let i = 0; i < cells.length; i++) {
+    if (cells[i] > MAX_CELL_BYTE) {
+      throw new Error(`minions state: bad cell byte ${cells[i]} at ${spec.cellName(i)} (max ${MAX_CELL_BYTE})`);
+    }
+  }
+  const side = p[o.side];
+  const phase = p[o.phase];
+  const winner = p[o.winner];
+  if (side > 1) throw new Error(`minions state: bad side byte ${side}`);
+  if (phase > PHASE_SPAWN) throw new Error(`minions state: bad phase byte ${phase}`);
+  if (winner > 3) throw new Error(`minions state: bad winner byte ${winner}`);
+  const k = BUYABLE.length;
+  const nwHist: number[] = [];
+  for (let j = 0; j < ADJ_WINDOW; j++) nwHist.push(dv.getInt16(o.nwHist + 2 * j, true));
+  return {
+    n,
+    spec,
+    cells,
+    pstate: p.slice(o.pstate, o.pstate + spec.cells),
+    money: [dv.getUint16(o.money, true), dv.getUint16(o.money + 2, true)],
+    reinforcements: [Array.from(p.subarray(o.reinf, o.reinf + k)), Array.from(p.subarray(o.reinf + k, o.reinf + 2 * k))],
+    nwHist,
+    side,
+    phase,
+    turn: dv.getUint16(o.turn, true),
+    ply: dv.getUint32(o.ply, true),
+    winner,
+  };
+}
+
+/** `decodeBoard`, or null for a missing or invalid payload. */
+export function tryDecodeBoard(input: Uint8Array | string | null | undefined): DecodedBoard | null {
+  if (input == null) return null;
+  try {
+    return decodeBoard(input);
+  } catch {
+    return null;
+  }
+}
+
+/** Encode back to the wire format (the inverse of `decodeBoard`). */
+export function encodeBoard(d: DecodedBoard): Uint8Array {
+  const o = d.spec.offsets;
+  const p = new Uint8Array(o.total);
+  const dv = new DataView(p.buffer);
+  p.set(d.cells, 0);
+  p.set(d.pstate, o.pstate);
+  dv.setUint16(o.money, d.money[0], true);
+  dv.setUint16(o.money + 2, d.money[1], true);
+  p.set(d.reinforcements[0], o.reinf);
+  p.set(d.reinforcements[1], o.reinf + BUYABLE.length);
+  for (let j = 0; j < ADJ_WINDOW; j++) dv.setInt16(o.nwHist + 2 * j, d.nwHist[j] ?? 0, true);
+  p[o.side] = d.side;
+  p[o.phase] = d.phase;
+  dv.setUint16(o.turn, d.turn, true);
+  dv.setUint32(o.ply, d.ply, true);
+  p[o.winner] = d.winner;
+  return p;
+}
+
+const GS_CACHE = new WeakMap<GameState, DecodedBoard>();
+
+/** `decodeBoard(st.payload)`, cached per GameState object. Throws like `decodeBoard`. */
+export function decodeGameState(st: GameState): DecodedBoard {
+  let d = GS_CACHE.get(st);
+  if (!d) {
+    d = decodeBoard(st.payload);
+    GS_CACHE.set(st, d);
+  }
+  return d;
+}
+
+// ── pieces ──────────────────────────────────────────────────────────────────
+
+export const MOVED = 1;
+export const ATTACKED = 2;
+export const EXHAUSTED = 4;
+
+/** Owner of a non-zero cell byte. */
+export const pieceSide = (c: number) => Math.floor((c - 1) / NUM_UNITS);
+/** Unit index of a non-zero cell byte. */
+export const pieceUnit = (c: number) => (c - 1) % NUM_UNITS;
+/** Cell byte for `side`'s `unit` (game::encode_cell). */
+export const encodeCell = (side: number, unit: number) => 1 + unit + NUM_UNITS * side;
+export const hasMoved = (p: number) => (p & MOVED) !== 0;
+export const hasAttacked = (p: number) => (p & ATTACKED) !== 0;
+export const isExhausted = (p: number) => (p & EXHAUSTED) !== 0;
+export const damageOf = (p: number) => (p >> 3) & 7;
+/** Defense left on the piece `c` with state `p` (0 for an empty cell). */
+export function remainingHp(c: number, p: number): number {
+  if (c === 0) return 0;
+  return UNITS[pieceUnit(c)].defense - damageOf(p);
+}
+
+/** The unit def on cell `i`, or null when empty. */
+export function unitAt(d: DecodedBoard, i: number): UnitDef | null {
+  const c = d.cells[i];
+  return c ? UNITS[pieceUnit(c)] : null;
+}
+
+/** game::can_move_piece: not moved, attacked or exhausted. */
+export function canMovePiece(d: DecodedBoard, i: number): boolean {
+  return d.cells[i] !== 0 && (d.pstate[i] & (MOVED | ATTACKED | EXHAUSTED)) === 0;
+}
+
+/** game::can_attack_piece: not attacked or exhausted, and not a lumbering unit that moved. */
+export function canAttackPiece(d: DecodedBoard, i: number): boolean {
+  const c = d.cells[i];
+  if (c === 0) return false;
+  const p = d.pstate[i];
+  if (isExhausted(p) || hasAttacked(p)) return false;
+  return !(UNITS[pieceUnit(c)].lumbering && hasMoved(p));
+}
+
+export function graveyardsHeld(d: DecodedBoard, side: number): number {
+  let k = 0;
+  for (const g of d.spec.graveyardCells) if (d.cells[g] !== 0 && pieceSide(d.cells[g]) === side) k++;
+  return k;
+}
+
+/** game::net_worth: gold plus every owned unit at cost, on the board and in reinforcements. */
+export function netWorth(d: DecodedBoard, side: number): number {
+  return d.money[side] + boardValue(d, side) + reinfValue(d, side);
+}
+
+function boardValue(d: DecodedBoard, side: number): number {
+  let t = 0;
+  for (const c of d.cells) if (c !== 0 && pieceSide(c) === side) t += UNITS[pieceUnit(c)].cost;
+  return t;
+}
+
+function reinfValue(d: DecodedBoard, side: number): number {
+  return d.reinforcements[side].reduce((t, k, slot) => t + k * UNITS[BUYABLE[slot]].cost, 0);
+}
+
+// ── tactics ─────────────────────────────────────────────────────────────────
+
+export interface TacticOpts {
+  /** Treat the unit as fresh (not moved / attacked / exhausted): for enemy,
+   *  historical or replayed units whose turn state does not apply. */
+  ignoreSpent?: boolean;
+}
+
+/** Cells reached by the unit on `from` within its speed through empty or
+ *  friendly cells (anything, if flying), excluding `from`
+ *  (bitboard::reachable with game.rs's pass mask). */
+function reach(d: DecodedBoard, from: number): number[] {
+  const c = d.cells[from];
+  if (c === 0) return [];
+  const side = pieceSide(c);
+  const u = UNITS[pieceUnit(c)];
+  const seen = new Uint8Array(d.spec.cells);
+  seen[from] = 1;
+  let frontier = [from];
+  const out: number[] = [];
+  for (let step = 0; step < u.speed && frontier.length; step++) {
+    const next: number[] = [];
+    for (const cur of frontier) {
+      for (const nb of d.spec.neighbors[cur]) {
+        if (seen[nb]) continue;
+        const occ = d.cells[nb];
+        if (occ !== 0 && !u.flying && pieceSide(occ) !== side) continue;
+        seen[nb] = 1;
+        out.push(nb);
+        next.push(nb);
+      }
+    }
+    frontier = next;
+  }
+  return out;
+}
+
+/** Empty cells the unit on `from` may move to (enemies block unless flying).
+ *  Empty when it may not move, unless `ignoreSpent`. Lowest cell first. */
+export function moveTargets(d: DecodedBoard, from: number, opts?: TacticOpts): number[] {
+  if (d.cells[from] === 0) return [];
+  if (!opts?.ignoreSpent && !canMovePiece(d, from)) return [];
+  return reach(d, from).filter((i) => d.cells[i] === 0).sort((a, b) => a - b);
+}
+
+/** Friendly pieces free to move that the piece on `from` reaches within its
+ *  speed: the next steps of a cyclic move (game::cycle_edges). */
+export function ringTargets(d: DecodedBoard, from: number, opts?: TacticOpts): number[] {
+  const c = d.cells[from];
+  if (c === 0) return [];
+  if (!opts?.ignoreSpent && !canMovePiece(d, from)) return [];
+  const side = pieceSide(c);
+  return reach(d, from)
+    .filter((i) => d.cells[i] !== 0 && pieceSide(d.cells[i]) === side && canMovePiece(d, i))
+    .sort((a, b) => a - b);
+}
+
+/** Enemy cells the unit on `from` may attack right now (game::attack_targets). */
+export function attackTargets(d: DecodedBoard, from: number, opts?: TacticOpts): number[] {
+  const c = d.cells[from];
+  if (c === 0) return [];
+  if (!opts?.ignoreSpent && !canAttackPiece(d, from)) return [];
+  const side = pieceSide(c);
+  const range = UNITS[pieceUnit(c)].range;
+  const out: number[] = [];
+  for (let i = 0; i < d.spec.cells; i++) {
+    const t = d.cells[i];
+    if (t !== 0 && pieceSide(t) !== side && d.spec.hexDist(from, i) <= range) out.push(i);
+  }
+  return out;
+}
+
+/** Every cell (empty or enemy-held, never friendly) the unit on `from` could
+ *  strike this turn: from `from` itself, or, if it may still move and is not
+ *  lumbering, from any cell it may move to first (enemies block the walk
+ *  unless flying). Empty if it may not attack, unless `ignoreSpent`. */
+export function threatCells(d: DecodedBoard, from: number, opts?: TacticOpts): number[] {
+  const c = d.cells[from];
+  if (c === 0) return [];
+  const fresh = !!opts?.ignoreSpent;
+  if (!fresh && !canAttackPiece(d, from)) return [];
+  const side = pieceSide(c);
+  const u = UNITS[pieceUnit(c)];
+  if (u.range <= 0) return [];
+  const origins = [from];
+  if (!u.lumbering && (fresh || canMovePiece(d, from))) origins.push(...moveTargets(d, from, opts));
+  const hit = new Uint8Array(d.spec.cells);
+  for (const o of origins) {
+    for (let i = 0; i < d.spec.cells; i++) {
+      if (hit[i] || i === from) continue;
+      const dist = d.spec.hexDist(o, i);
+      if (dist < 1 || dist > u.range) continue;
+      const t = d.cells[i];
+      if (t !== 0 && pieceSide(t) === side) continue;
+      hit[i] = 1;
+    }
+  }
+  const out: number[] = [];
+  for (let i = 0; i < d.spec.cells; i++) if (hit[i]) out.push(i);
+  return out;
+}
+
+/** Empty cells next to one of `side`'s spawners that did not itself spawn
+ *  this turn (game::spawn_bb: no spawn chaining). */
+export function spawnCells(d: DecodedBoard, side: number): number[] {
+  const seen = new Uint8Array(d.spec.cells);
+  for (let i = 0; i < d.spec.cells; i++) {
+    const c = d.cells[i];
+    if (c === 0 || pieceSide(c) !== side || !UNITS[pieceUnit(c)].spawn || isExhausted(d.pstate[i])) continue;
+    for (const nb of d.spec.neighbors[i]) if (d.cells[nb] === 0) seen[nb] = 1;
+  }
+  const out: number[] = [];
+  for (let i = 0; i < d.spec.cells; i++) if (seen[i]) out.push(i);
+  return out;
+}
+
+/** steps::could_attack: whether the unit on `from` could attack some enemy
+ *  this turn, optimistically -- any enemy within speed + range ignoring
+ *  blockers (within range only, if lumbering or unable to move). */
+export function unitCouldAttack(d: DecodedBoard, from: number, opts?: TacticOpts): boolean {
+  const c = d.cells[from];
+  if (c === 0) return false;
+  const fresh = !!opts?.ignoreSpent;
+  if (!fresh && !canAttackPiece(d, from)) return false;
+  const u = UNITS[pieceUnit(c)];
+  if (u.range === 0) return false;
+  const side = pieceSide(c);
+  const r = u.lumbering || !(fresh || canMovePiece(d, from)) ? u.range : u.speed + u.range;
+  for (let i = 0; i < d.spec.cells; i++) {
+    const t = d.cells[i];
+    if (t !== 0 && pieceSide(t) !== side && d.spec.hexDist(from, i) <= r) return true;
+  }
+  return false;
+}
+
+export interface CellAttacker {
+  cell: number;
+  unit: number;
+  /** Damage this attacker would deal the target (1 for an unsummon on a persistent unit). */
+  damage: number;
+  /** True when the attack would unsummon (bounce) a non-persistent target outright. */
+  unsummon: boolean;
+}
+
+export interface CellAttackers {
+  attackers: CellAttacker[];
+  totalDamage: number;
+  hasUnsummon: boolean;
+  /** The target (if any) leaves the board when every attacker strikes it. */
+  lethal: boolean;
+}
+
+/** Every `attackerSide` unit that could strike `targetCell` this turn (see
+ *  `threatCells`), and what they would do to the unit standing there. */
+export function attackersOfCell(
+  d: DecodedBoard,
+  targetCell: number,
+  attackerSide: number,
+  opts?: TacticOpts,
+): CellAttackers {
+  const t = d.cells[targetCell];
+  const target = t ? UNITS[pieceUnit(t)] : null;
+  const attackers: CellAttacker[] = [];
+  if (!(t !== 0 && pieceSide(t) === attackerSide)) {
+    for (let i = 0; i < d.spec.cells; i++) {
+      const c = d.cells[i];
+      if (c === 0 || i === targetCell || pieceSide(c) !== attackerSide) continue;
+      if (!threatCells(d, i, opts).includes(targetCell)) continue;
+      const u = UNITS[pieceUnit(c)];
+      let damage = u.damage;
+      let unsummon = false;
+      if (u.attack === "unsummon") {
+        if (target?.persistent) damage = 1;
+        else [damage, unsummon] = [0, true];
+      }
+      attackers.push({ cell: i, unit: pieceUnit(c), damage, unsummon });
+    }
+  }
+  const totalDamage = attackers.reduce((s, a) => s + a.damage, 0);
+  const hasUnsummon = attackers.some((a) => a.unsummon);
+  const lethal = t !== 0 && attackers.length > 0 && (hasUnsummon || totalDamage >= remainingHp(t, d.pstate[targetCell]));
+  return { attackers, totalDamage, hasUnsummon, lethal };
+}
+
+// ── summary ─────────────────────────────────────────────────────────────────
+
+export interface SideSummary {
+  money: number;
+  /** Income at the end of this side's turn: BASE_INCOME + graveyards held. */
+  income: number;
+  graveyards: number;
+  graveyardCells: number[];
+  /** Units on the board at cost. */
+  boardValue: number;
+  /** Reinforcements at cost. */
+  reinfValue: number;
+  /** money + boardValue + reinfValue (game::net_worth). */
+  netWorth: number;
+  /** Units on the board, necromancer included. */
+  unitCount: number;
+  necroCell: number | null;
+  necroHp: number;
+  necroMaxHp: number;
+  /** The opponent's units that could strike this side's necromancer this turn. */
+  necroThreats: CellAttackers | null;
+}
+
+export interface BoardSummary {
+  /** [yellow, blue]. */
+  sides: [SideSummary, SideSummary];
+  /** netWorth yellow minus blue (what the cap is adjudicated on). */
+  netWorthDiff: number;
+  turnsLeft: number;
+}
+
+function summarizeSide(d: DecodedBoard, side: number): SideSummary {
+  const graveyardCells = d.spec.graveyardCells.filter((g) => d.cells[g] !== 0 && pieceSide(d.cells[g]) === side);
+  let unitCount = 0;
+  let necroCell: number | null = null;
+  for (let i = 0; i < d.spec.cells; i++) {
+    const c = d.cells[i];
+    if (c === 0 || pieceSide(c) !== side) continue;
+    unitCount++;
+    if (UNITS[pieceUnit(c)].necromancer) necroCell = i;
+  }
+  const bv = boardValue(d, side);
+  const rv = reinfValue(d, side);
+  const necroMaxHp = UNITS[0].defense;
+  return {
+    money: d.money[side],
+    income: BASE_INCOME + graveyardCells.length,
+    graveyards: graveyardCells.length,
+    graveyardCells,
+    boardValue: bv,
+    reinfValue: rv,
+    netWorth: d.money[side] + bv + rv,
+    unitCount,
+    necroCell,
+    necroHp: necroCell === null ? 0 : remainingHp(d.cells[necroCell], d.pstate[necroCell]),
+    necroMaxHp,
+    necroThreats: necroCell === null ? null : attackersOfCell(d, necroCell, 1 - side),
+  };
+}
+
+export function summarizeBoard(d: DecodedBoard): BoardSummary {
+  const sides: [SideSummary, SideSummary] = [summarizeSide(d, 0), summarizeSide(d, 1)];
+  return { sides, netWorthDiff: sides[0].netWorth - sides[1].netWorth, turnsLeft: Math.max(0, MAX_TURNS - d.turn) };
+}

@@ -108,6 +108,13 @@ const CHOICES: Record<string, string[]> = {
   widen_by: ["children", "attempts"],
 };
 
+// Colours for the dark analysis surface (`.panel-dark`): body text, secondary
+// text and the "differs from self-play" highlight, all at >= 4.5:1 on it.
+const FG = "var(--text-dark)";
+const DIM = "var(--text-dark-muted)";
+const WARN = "#fcd34d";
+const ROOT: React.CSSProperties = { margin: "0.1rem 0 0.6rem", fontSize: "0.8rem", color: FG };
+
 const errorText = (e: unknown) => (e instanceof ConnectError ? e.message : String(e));
 
 function toDraft(s: Settings): Draft {
@@ -188,10 +195,12 @@ export function SearchConfigPanel({ client }: { client: Client<typeof EngineServ
 
   if (!applied || !initial) {
     return error ? (
-      <div style={{ color: "#c66", fontSize: "0.75rem", marginBottom: "0.4rem" }}>
+      <div className="error-banner" role="alert" style={{ fontSize: "0.78rem", marginBottom: "0.5rem", padding: "0.4rem 0.6rem" }}>
         search config: {error}
       </div>
-    ) : null;
+    ) : (
+      <div style={{ ...ROOT, color: DIM }}>loading search config…</div>
+    );
   }
 
   const parsed = parse(draft, applied);
@@ -204,32 +213,56 @@ export function SearchConfigPanel({ client }: { client: Client<typeof EngineServ
     : GROUPS;
 
   return (
-    <div style={{ margin: "0.1rem 0 0.5rem", fontSize: "0.78rem", color: "#999" }}>
+    <div style={ROOT}>
       <div style={{ display: "flex", gap: "0.6rem", alignItems: "center", flexWrap: "wrap" }}>
-        <button onClick={() => setOpen(!open)} style={{ font: "inherit", padding: "0.1rem 0.5rem" }}>
+        <button
+          type="button"
+          className={`btn btn--sm${open ? " btn--active" : ""}`}
+          aria-expanded={open}
+          onClick={() => setOpen(!open)}
+        >
           {open ? "▾" : "▸"} search config
         </button>
-        <span>
+        <span style={{ color: FG, fontVariantNumeric: "tabular-nums" }}>
           {applied.sims} sims · K {applied.candidates} · T {applied.t_steps} · random{" "}
           {applied.random_fraction} · forced {applied.forced_visits} · temp {applied.temp_moves}
         </span>
-        <span style={{ color: changed.length ? "#d0a050" : "#6a6" }}>
+        <span className={`badge ${changed.length ? "badge--warn" : "badge--ok"}`} style={{ whiteSpace: "normal" }}>
           {changed.length ? `changed from self-play: ${changed.join(", ")}` : "= self-play's"}
         </span>
       </div>
       {open && (
-        <div style={{ marginTop: "0.4rem" }}>
+        <div
+          style={{
+            marginTop: "0.5rem",
+            padding: "0.6rem 0.7rem",
+            background: "var(--surface-dark-2)",
+            border: "1px solid var(--border-dark)",
+            borderRadius: "var(--radius-sm)",
+          }}
+        >
           {groups.map((g) => (
-            <div key={g.title} style={{ marginBottom: "0.4rem" }}>
-              <div style={{ color: "#bbb", marginBottom: "0.1rem" }}>
+            <div key={g.title} style={{ marginBottom: "0.6rem" }}>
+              <div
+                style={{
+                  color: FG,
+                  marginBottom: "0.25rem",
+                  fontSize: "0.7rem",
+                  fontWeight: 700,
+                  letterSpacing: "0.06em",
+                  textTransform: "uppercase",
+                }}
+              >
                 {g.title}
-                {"note" in g && g.note && <span style={{ color: "#777" }}> — {g.note}</span>}
+                {"note" in g && g.note && (
+                  <span style={{ color: DIM, fontWeight: 500, textTransform: "none", letterSpacing: 0 }}> — {g.note}</span>
+                )}
               </div>
               <div
                 style={{
                   display: "grid",
                   gridTemplateColumns: "repeat(auto-fill, minmax(12.5rem, 1fr))",
-                  gap: "0.2rem 0.9rem",
+                  gap: "0.3rem 0.9rem",
                 }}
               >
                 {g.fields
@@ -245,11 +278,12 @@ export function SearchConfigPanel({ client }: { client: Client<typeof EngineServ
                           display: "flex",
                           alignItems: "center",
                           gap: "0.35rem",
-                          color: off ? "#d0a050" : "#999",
+                          color: off ? WARN : FG,
+                          fontFamily: "var(--font-mono)",
                         }}
                       >
                         <span style={{ flex: "1 1 auto", whiteSpace: "nowrap" }}>{k}</span>
-                        {off && <span style={{ color: "#777" }}>({String(initial[k])})</span>}
+                        {off && <span style={{ color: DIM }}>({String(initial[k])})</span>}
                         {typeof v === "boolean" ? (
                           <input
                             type="checkbox"
@@ -260,7 +294,7 @@ export function SearchConfigPanel({ client }: { client: Client<typeof EngineServ
                           <select
                             value={v ?? ""}
                             onChange={(e) => setDraft({ ...draft, [k]: e.target.value })}
-                            style={{ font: "inherit" }}
+                            style={{ font: "inherit", padding: "0.1rem 0.3rem" }}
                           >
                             {CHOICES[k].map((c) => (
                               <option key={c} value={c}>
@@ -274,7 +308,7 @@ export function SearchConfigPanel({ client }: { client: Client<typeof EngineServ
                             inputMode="decimal"
                             value={v ?? ""}
                             onChange={(e) => setDraft({ ...draft, [k]: e.target.value })}
-                            style={{ width: "4.5rem", font: "inherit" }}
+                            style={{ width: "4.8rem", font: "inherit", padding: "0.1rem 0.35rem", fontVariantNumeric: "tabular-nums" }}
                           />
                         )}
                       </label>
@@ -284,37 +318,34 @@ export function SearchConfigPanel({ client }: { client: Client<typeof EngineServ
             </div>
           ))}
           <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap" }}>
-            <button
-              disabled={busy || !edited}
-              onClick={() => void send(false)}
-              style={{ font: "inherit", padding: "0.15rem 0.6rem" }}
-            >
+            <button type="button" className="btn btn--sm btn--primary" disabled={busy || !edited} onClick={() => void send(false)}>
               apply
             </button>
             <button
+              type="button"
+              className="btn btn--sm"
               disabled={busy || !edited}
               onClick={() => {
                 setDraft(toDraft(applied));
                 setError(null);
               }}
-              style={{ font: "inherit", padding: "0.15rem 0.6rem" }}
             >
               discard edits
             </button>
-            <button
-              disabled={busy || changed.length === 0}
-              onClick={() => void send(true)}
-              style={{ font: "inherit", padding: "0.15rem 0.6rem" }}
-            >
+            <button type="button" className="btn btn--sm btn--subtle" disabled={busy || changed.length === 0} onClick={() => void send(true)}>
               reset to self-play
             </button>
-            <span style={{ color: "#777" }}>
+            <span style={{ color: DIM }}>
               applies from the next analysis and the net seat's next turn
             </span>
           </div>
         </div>
       )}
-      {error && <div style={{ color: "#c66", marginTop: "0.2rem" }}>{error}</div>}
+      {error && (
+        <div className="error-banner" role="alert" style={{ marginTop: "0.4rem", fontSize: "0.78rem", padding: "0.4rem 0.6rem" }}>
+          {error}
+        </div>
+      )}
     </div>
   );
 }

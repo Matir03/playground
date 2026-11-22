@@ -15,6 +15,7 @@
  * it "what happened" — nothing else in the record distinguishes them.
  */
 
+import { memo, useEffect, useRef } from "react";
 import type { GameState } from "../../gen/playground/game/game_pb";
 import { type HNode, type History, isBoundary, moveLabel, node } from "./history";
 
@@ -25,8 +26,11 @@ export interface MoveListProps {
   onGoto: (id: number) => void;
   onPromote: (id: number) => void;
   onDrop: (id: number) => void;
-  sideFill: string[];
+  sideFill: readonly string[];
 }
+
+const MAIN_ACCENT = "var(--accent)";
+const VAR_ACCENT = "#7c3aed";
 
 const CHIP: React.CSSProperties = {
   font: "inherit",
@@ -37,7 +41,7 @@ const CHIP: React.CSSProperties = {
   borderRadius: 4,
   background: "none",
   cursor: "pointer",
-  color: "#333",
+  color: "var(--text)",
   lineHeight: 1.5,
   textAlign: "left",
 };
@@ -103,7 +107,7 @@ function Line({
 }) {
   const blocks = blocksFrom(p.hist, startId, p.info, first);
   if (!blocks.length) return null;
-  const accent = depth > 0 ? "#7a4ea8" : "#2c6fb8";
+  const accent = depth > 0 ? VAR_ACCENT : MAIN_ACCENT;
 
   return (
     <>
@@ -122,18 +126,21 @@ function Line({
                 minWidth: "2.6rem",
                 fontFamily: "ui-monospace, monospace",
                 fontSize: "0.72rem",
-                color: "#999",
+                color: "var(--text-muted)",
                 textAlign: "right",
               }}
             >
               <span style={{ color: p.sideFill[b.side], fontWeight: 700 }}>●</span> {b.turn}
             </span>
             <button
+              type="button"
+              data-current={here || undefined}
+              aria-current={here ? "step" : undefined}
               onClick={() => p.onGoto(end.id)}
               style={{
                 ...CHIP,
                 background: here ? accent : "none",
-                color: here ? "#fff" : depth > 0 ? "#7a4ea8" : "#333",
+                color: here ? "#fff" : depth > 0 ? VAR_ACCENT : "var(--text)",
                 fontWeight: here ? 600 : 400,
                 fontStyle: done ? "normal" : "italic",
               }}
@@ -159,24 +166,27 @@ function Line({
             <div
               key={vid}
               style={{
-                marginLeft: 12 + depth * 8,
+                // One shorthand: a `margin` after `marginLeft` used to reset the
+                // indent to 0, so every variation sat flush with the main line.
+                margin: `2px 0 4px ${12 + depth * 8}px`,
                 paddingLeft: 8,
-                borderLeft: "2px solid #d9cdea",
-                margin: "2px 0 4px",
+                borderLeft: "2px solid rgba(124,58,237,0.35)",
               }}
             >
               <Line startId={parent.id} first={vid} depth={depth + 1} p={p} />
               <div style={{ display: "flex", gap: 4, paddingLeft: "2.9rem" }}>
                 <button
+                  type="button"
                   onClick={() => p.onPromote(vid)}
-                  style={{ ...CHIP, color: "#666", fontSize: "0.68rem" }}
+                  style={{ ...CHIP, color: "var(--text-muted)", fontSize: "0.68rem" }}
                   title="make this the main line"
                 >
                   ↑main
                 </button>
                 <button
+                  type="button"
                   onClick={() => p.onDrop(vid)}
-                  style={{ ...CHIP, color: "#a33", fontSize: "0.68rem" }}
+                  style={{ ...CHIP, color: "var(--danger)", fontSize: "0.68rem" }}
                   title="delete this variation"
                 >
                   ✕
@@ -190,34 +200,58 @@ function Line({
   );
 }
 
-export function MoveList(props: MoveListProps) {
+/** Memoized: the board re-renders on every hover and engine tick, and the
+ *  record only changes when `hist` (or a callback) does. */
+export const MoveList = memo(function MoveList(props: MoveListProps) {
   const { hist } = props;
   const empty = (node(hist, hist.root)?.children.length ?? 0) === 0;
+  const boxRef = useRef<HTMLDivElement>(null);
+
+  // Keep the current turn's chip in view as the record is walked. Scrolls the
+  // list itself rather than calling `scrollIntoView`, which would also scroll
+  // the page whenever the list is partly off screen.
+  useEffect(() => {
+    const box = boxRef.current;
+    const el = box?.querySelector<HTMLElement>('[data-current="true"]');
+    if (!box || !el) return;
+    const b = box.getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    if (r.top < b.top) box.scrollTop -= b.top - r.top + 6;
+    else if (r.bottom > b.bottom) box.scrollTop += r.bottom - b.bottom + 6;
+  }, [hist.current, hist.nodes]);
+
+  const atRoot = hist.current === hist.root;
   return (
     <div
+      ref={boxRef}
       style={{
-        border: "1px solid #ddd",
-        borderRadius: 8,
+        border: "1px solid var(--border)",
+        borderRadius: "var(--radius-md)",
         padding: "0.5rem 0.6rem",
         maxHeight: 300,
         overflowY: "auto",
         overflowX: "auto",
-        background: "#fff",
+        background: "var(--surface)",
+        color: "var(--text)",
+        boxShadow: "var(--shadow-sm)",
       }}
     >
       <button
+        type="button"
+        data-current={atRoot || undefined}
+        aria-current={atRoot ? "step" : undefined}
         onClick={() => props.onGoto(hist.root)}
         style={{
           ...CHIP,
-          color: hist.current === hist.root ? "#fff" : "#666",
-          background: hist.current === hist.root ? "#2c6fb8" : "none",
+          color: atRoot ? "#fff" : "var(--text-muted)",
+          background: atRoot ? MAIN_ACCENT : "none",
           marginBottom: 2,
         }}
       >
         start
       </button>
       {empty ? (
-        <div style={{ color: "#999", fontSize: "0.8rem", padding: "2px 4px" }}>
+        <div style={{ color: "var(--text-muted)", fontSize: "0.8rem", padding: "2px 4px" }}>
           no moves yet
         </div>
       ) : (
@@ -225,4 +259,4 @@ export function MoveList(props: MoveListProps) {
       )}
     </div>
   );
-}
+});

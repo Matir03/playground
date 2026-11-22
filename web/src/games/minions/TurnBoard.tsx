@@ -1,113 +1,161 @@
 /** A position with a turn drawn on it: moves as arrows, attacks as dashed red
- * arrows, spawns as green rings. Shared by the training-data explorer and the
- * lattice panel, so a turn reads the same in both.
+ * arrows, spawns as green rings, plus (optionally) what changed since a
+ * previous position, an enemy threat overlay, a per-cell heatmap, and a hover
+ * / click hex inspector. Shared by the training-data explorer, the lattice
+ * panel, recordings and trees, so a turn reads the same everywhere.
  *
- * It reads both label formats the engine prints:
- * - complete turns (`lattice_ui::turn_label`, the logged turns): whitespace-
- *   separated `Zc0→d1`, `d1✕e2`, `+Z`, `Z@b1`;
- * - tier-2 commitments (`StepState::step_label`), one per label: `move zombie
- *   c0d1`, `hold zombie c0`, `kill zombie e2`, `unsummon zombie e2`, `spare
- *   zombie e2`, `Z@b1`, `no spawn b1`. A fate names only its target (who
- *   attacks is decided later), so it is drawn on the target.
+ * Self-contained: the board size (7×7 or 10×10) is read off the payload at
+ * runtime through `boardModel.ts`, and nothing is imported from `Board.tsx`.
+ * Labels are parsed by `turnLabels.ts` (every format the engine prints).
  */
 
-import { decode, px, py, HEX_POINTS, SVG_W, SVG_H, Piece, IS_GRAVEYARD } from "./Board";
-import { N, CELLS } from "./size";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useShortcuts } from "../../lib/shortcuts";
+import {
+  type BoardSize,
+  type BoardSpec,
+  type DecodedBoard,
+  HEX_R,
+  damageOf,
+  decodeBoard,
+  getBoardSpec,
+  hasAttacked,
+  hasMoved,
+  isExhausted,
+  moveTargets,
+  pieceSide,
+  pieceUnit,
+  remainingHp,
+  summarizeBoard,
+  threatCells,
+} from "./boardModel";
+import { diffPositions, type PositionDiff } from "./diff";
+import { EconomyHud, UnitInspectorCard, VariantBadge } from "./InspectorHud";
+import { marksOf, type Marks } from "./turnLabels";
+import { SIDE_FILL, SIDE_NAME, UNITS } from "./units";
 
-/** The engine's cell names (`map::cell_name`: file a-g, row 0-6), which the
- *  labels use -- not `history.ts`'s 1-based ones. */
-export const cellName = (i: number) => `${String.fromCharCode(97 + (i % N))}${Math.floor(i / N)}`;
-const CELL_OF = new Map(Array.from({ length: CELLS }, (_, i) => [cellName(i), i]));
+/** Backwards compatibility: `marksOf` / `Marks` used to live here. */
+export { marksOf, type Marks } from "./turnLabels";
 
-export interface Marks {
-  moves: [number, number][];
-  attacks: [number, number][];
-  spawns: [number, string][];
-  /** Tier-2 commitments that name one cell. */
-  holds: number[];
-  kills: number[];
-  unsummons: number[];
-  spares: number[];
-  noSpawns: number[];
-}
+/** The engine's cell name (`map::cell_name`, 0-based: `a0`..`g6` / `j9`). */
+export const cellName = (i: number, n: BoardSize = 7): string => getBoardSpec(n).cellName(i);
 
-const empty = (): Marks => ({ moves: [], attacks: [], spawns: [], holds: [], kills: [], unsummons: [], spares: [], noSpawns: [] });
-
-/** The actions of turn labels and commitment labels (see the module doc). */
-export function marksOf(labels?: string | string[]): Marks {
-  const m = empty();
-  const cell = (s: string) => CELL_OF.get(s);
-  for (const label of typeof labels === "string" ? [labels] : labels ?? []) {
-    const l = label.trim();
-    let x = /^move .+ ([a-g]\d)([a-g]\d)$/.exec(l);
-    if (x) {
-      const [a, b] = [cell(x[1]), cell(x[2])];
-      if (a != null && b != null) m.moves.push([a, b]);
-      continue;
-    }
-    x = /^(hold|kill|unsummon|spare) .+ ([a-g]\d)$/.exec(l);
-    if (x) {
-      const c = cell(x[2]);
-      if (c != null) ({ hold: m.holds, kill: m.kills, unsummon: m.unsummons, spare: m.spares })[x[1] as "hold"].push(c);
-      continue;
-    }
-    x = /^no spawn ([a-g]\d)$/.exec(l);
-    if (x) {
-      const c = cell(x[1]);
-      if (c != null) m.noSpawns.push(c);
-      continue;
-    }
-    for (const tok of l.split(/\s+/)) {
-      x = /^[A-Z]([a-g]\d)→([a-g]\d)$/.exec(tok);
-      if (x) {
-        const [a, b] = [cell(x[1]), cell(x[2])];
-        if (a != null && b != null) m.moves.push([a, b]);
-        continue;
-      }
-      x = /^([a-g]\d)✕([a-g]\d)$/.exec(tok);
-      if (x) {
-        const [a, b] = [cell(x[1]), cell(x[2])];
-        if (a != null && b != null) m.attacks.push([a, b]);
-        continue;
-      }
-      x = /^([A-Z])@([a-g]\d)$/.exec(tok);
-      if (x) {
-        const c = cell(x[2]);
-        if (c != null) m.spawns.push([c, x[1]]);
-      }
-    }
-  }
-  return m;
-}
+// ── colours ─────────────────────────────────────────────────────────────────
 
 const MOVE = "#f5f5f5";
 const ATTACK = "#ff5a5a";
 const SPAWN = "#7CFC9A";
 const UNSUMMON = "#c58bff";
-/** The highlighted label (a hovered candidate): every mark in one color. */
+const KILL = "#dc143c";
+const TRAIL = "#22d3ee";
+const DAMAGE = "#fb923c";
+const FLIP = "#fde047";
+/** The highlighted label (a hovered candidate): every mark in one colour. */
 const HL = "#ffcc33";
-const HEADS = [MOVE, ATTACK, HL];
+const SIDE_INK = ["#4a3506", "#ffffff"] as const;
+const BG = "#20242b";
+const CELL_FILL = "#2c313a";
+const GRAVE_FILL = "#4a4438";
+const GRAVE_RING = "#c8b06a";
 
-function Arrow({ from, to, color, dash }: { from: number; to: number; color: string; dash?: boolean }) {
-  const [x1, y1, x2, y2] = [px(from), py(from), px(to), py(to)];
+type HeadKind = "move" | "attack" | "hl" | "trail";
+const HEAD_COLOR: Record<HeadKind, string> = { move: MOVE, attack: ATTACK, hl: HL, trail: TRAIL };
+type HeadIds = Record<HeadKind, string>;
+
+// ── Piece ───────────────────────────────────────────────────────────────────
+
+export interface PieceProps {
+  /** Cell byte (`1 + unit + 6*side`), non-zero. */
+  cell: number;
+  /** pstate byte (moved / attacked / exhausted bits, damage). */
+  pstate: number;
+  /** Standing on a graveyard: draws the gold ring. */
+  grave?: boolean;
+  /** Hex radius it is drawn in (defaults to the board's). */
+  r?: number;
+}
+
+/** One unit, drawn around (0, 0): side-coloured disc, unit letter, HP pips,
+ *  damage badge, spent styling and a gold ring when it holds a graveyard. */
+export const Piece = memo(function Piece({ cell, pstate, grave = false, r = HEX_R }: PieceProps) {
+  const side = pieceSide(cell);
+  const def = UNITS[pieceUnit(cell)];
+  if (!def || side > 1) return null;
+  const dmg = damageOf(pstate);
+  const hp = remainingHp(cell, pstate);
+  const spent = isExhausted(pstate) || (hasMoved(pstate) && hasAttacked(pstate));
+  const rad = r - 8;
+  const pipR = def.defense > 4 ? 1.15 : 1.5;
+  const pipGap = def.defense > 4 ? 3 : 4.2;
+  const pipW = (def.defense - 1) * pipGap;
+  return (
+    <g style={{ pointerEvents: "none" }} opacity={spent ? 0.6 : 1}>
+      {grave && <circle r={rad + 3} fill="none" stroke={GRAVE_RING} strokeWidth={1.6} opacity={0.9} />}
+      <circle
+        r={rad}
+        fill={SIDE_FILL[side]}
+        stroke={def.necromancer ? "#fff" : "rgba(0,0,0,0.35)"}
+        strokeWidth={def.necromancer ? 2.5 : 1}
+        strokeDasharray={spent ? "3 2" : undefined}
+      />
+      <text textAnchor="middle" dy="0.35em" y={def.defense > 1 ? -1.5 : 0} fontSize={12} fontWeight={700} fill={SIDE_INK[side]}>
+        {def.ch}
+      </text>
+      {def.defense > 1 &&
+        Array.from({ length: def.defense }, (_, k) => (
+          <circle
+            key={k}
+            cx={-pipW / 2 + k * pipGap}
+            cy={rad - 3.2}
+            r={pipR}
+            fill={k < hp ? SIDE_INK[side] : "none"}
+            stroke={k < hp ? "none" : "#c0392b"}
+            strokeWidth={0.8}
+          />
+        ))}
+      {grave && (
+        <text x={0} y={-rad - 2.5} textAnchor="middle" fontSize={7} fill={GRAVE_RING}>
+          ♛
+        </text>
+      )}
+      {dmg > 0 && (
+        <>
+          <circle cx={r - 10} cy={r - 11} r={6} fill="#c0392b" />
+          <text x={r - 10} y={r - 11} textAnchor="middle" dy="0.35em" fontSize={8} fontWeight={700} fill="#fff">
+            {dmg}
+          </text>
+        </>
+      )}
+    </g>
+  );
+});
+
+// ── layers ──────────────────────────────────────────────────────────────────
+
+function Arrow({ spec, from, to, color, head, dash, width = 3 }: { spec: BoardSpec; from: number; to: number; color: string; head: string; dash?: string; width?: number }) {
+  const [x1, y1, x2, y2] = [spec.px(from), spec.py(from), spec.px(to), spec.py(to)];
   const d = Math.hypot(x2 - x1, y2 - y1) || 1;
   const k = (d - 9) / d;
   return (
     <line
       x1={x1} y1={y1} x2={x1 + (x2 - x1) * k} y2={y1 + (y2 - y1) * k}
-      stroke={color} strokeWidth={3} strokeDasharray={dash ? "5 3" : undefined}
-      markerEnd={`url(#tb-head-${color.slice(1)})`} opacity={0.9}
+      stroke={color} strokeWidth={width} strokeDasharray={dash}
+      markerEnd={`url(#${head})`} opacity={0.9}
     />
   );
 }
 
-function Layer({ m, hl }: { m: Marks; hl?: boolean }) {
+function MarksLayer({ spec, m, hl, heads }: { spec: BoardSpec; m: Marks; hl?: boolean; heads: HeadIds }) {
   const c = (x: string) => (hl ? HL : x);
-  const at = (i: number) => `translate(${px(i)},${py(i)})`;
+  const at = (i: number) => `translate(${spec.px(i)},${spec.py(i)})`;
   return (
-    <g>
-      {m.moves.map(([a, b], k) => <Arrow key={`m${k}`} from={a} to={b} color={c(MOVE)} />)}
-      {m.attacks.map(([a, b], k) => <Arrow key={`a${k}`} from={a} to={b} color={c(ATTACK)} dash />)}
+    <g pointerEvents="none">
+      {m.moves.map(([a, b], k) => (
+        <Arrow key={`m${k}`} spec={spec} from={a} to={b} color={c(MOVE)} head={hl ? heads.hl : heads.move} />
+      ))}
+      {m.attacks.map(([a, b], k) => (
+        <Arrow key={`a${k}`} spec={spec} from={a} to={b} color={c(ATTACK)} head={hl ? heads.hl : heads.attack} dash="5 3" />
+      ))}
       {m.spawns.map(([i, u], k) => (
         <g key={`s${k}`} transform={at(i)}>
           <circle r={13} fill="none" stroke={c(SPAWN)} strokeWidth={2.5} />
@@ -139,43 +187,456 @@ function Layer({ m, hl }: { m: Marks; hl?: boolean }) {
   );
 }
 
-/** Position `pos` (a `GameState.payload` hex) with `label` drawn on it, and
- *  `hl` (say, a hovered candidate) on top in gold. */
-export function TurnBoard({ pos, label, hl, coords = false, title }: { pos: string; label?: string | string[]; hl?: string; coords?: boolean; title?: string }) {
-  const bytes = new Uint8Array(pos.length / 2);
-  for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(pos.slice(2 * i, 2 * i + 2), 16);
-  const d = decode(bytes);
+function DiffLayer({ spec, diff, marks, heads }: { spec: BoardSpec; diff: PositionDiff; marks: Marks | null; heads: HeadIds }) {
+  const at = (i: number) => `translate(${spec.px(i)},${spec.py(i)})`;
+  const labelled = new Set((marks?.moves ?? []).map(([a, b]) => `${a}-${b}`));
   return (
-    <div>
-      {title && <div style={{ fontSize: 12, color: "#555", marginBottom: 2 }}>{title}</div>}
-      <svg width={SVG_W} height={SVG_H} style={{ background: "#20242b", borderRadius: 8, flex: "0 0 auto" }}>
+    <g pointerEvents="none">
+      {[...diff.graveyardFlipped.entries()].map(([g, f]) => (
+        <polygon
+          key={`g${g}`}
+          transform={`${at(g)} scale(0.93)`}
+          points={spec.hexPoints}
+          fill="none"
+          stroke={f.next === null ? FLIP : SIDE_FILL[f.next]}
+          strokeWidth={3}
+        >
+          <title>{`${spec.cellName(g)}: graveyard ${f.prev === null ? "unclaimed" : SIDE_NAME[f.prev]} → ${f.next === null ? "unclaimed" : SIDE_NAME[f.next]}`}</title>
+        </polygon>
+      ))}
+      {[...diff.movedFrom.entries()]
+        .filter(([a, b]) => !labelled.has(`${a}-${b}`))
+        .map(([a, b]) => (
+          <Arrow key={`t${a}`} spec={spec} from={a} to={b} color={TRAIL} head={heads.trail} dash="4 3" width={2.2} />
+        ))}
+      {[...diff.killed.keys()].map((i) => (
+        <g key={`k${i}`} transform={at(i)} stroke={KILL} strokeLinecap="round" opacity={0.95}>
+          <circle r={14} fill="none" strokeWidth={2} />
+          <line x1={-7} y1={-7} x2={7} y2={7} strokeWidth={3} />
+          <line x1={-7} y1={7} x2={7} y2={-7} strokeWidth={3} />
+        </g>
+      ))}
+      {[...diff.unsummoned.keys()].map((i) => (
+        <circle key={`u${i}`} transform={at(i)} r={14} fill="none" stroke={UNSUMMON} strokeWidth={2.2} strokeDasharray="4 2.5" />
+      ))}
+      {[...diff.spawned.keys()].map((i) => (
+        <g key={`s${i}`} transform={at(i)}>
+          <circle r={15} fill="none" stroke={SPAWN} strokeWidth={2} />
+          <text x={-12} y={-9} textAnchor="middle" fontSize={11} fontWeight={700} fill={SPAWN}>+</text>
+        </g>
+      ))}
+      {[...diff.damaged.entries()].map(([i, d]) => (
+        <g key={`d${i}`} transform={at(i)}>
+          <rect x={-HEX_R + 2} y={-HEX_R + 6} width={14} height={10} rx={3} fill={DAMAGE} />
+          <text x={-HEX_R + 9} y={-HEX_R + 11} textAnchor="middle" dy="0.35em" fontSize={7.5} fontWeight={700} fill="#1b1f26">
+            −{d.next - d.prev}
+          </text>
+        </g>
+      ))}
+    </g>
+  );
+}
+
+// ── helpers ─────────────────────────────────────────────────────────────────
+
+export type TurnBoardPos = string | Uint8Array | DecodedBoard;
+
+const isDecoded = (p: TurnBoardPos): p is DecodedBoard => typeof p === "object" && !(p instanceof Uint8Array);
+
+function decodePos(p: TurnBoardPos | null | undefined): { board: DecodedBoard | null; error: string | null } {
+  if (p == null) return { board: null, error: null };
+  if (isDecoded(p)) return { board: p, error: null };
+  try {
+    return { board: decodeBoard(p), error: null };
+  } catch (e) {
+    return { board: null, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+const labelKey = (l?: string | string[]) => (typeof l === "string" ? l : (l ?? []).join("\u0001"));
+
+/** Steps (1..speed) at which the unit on `from` first reaches each of its move targets. */
+function moveLayers(d: DecodedBoard, from: number): Map<number, number> {
+  const out = new Map<number, number>();
+  const c = d.cells[from];
+  if (c === 0) return out;
+  const targets = new Set(moveTargets(d, from, { ignoreSpent: true }));
+  const side = pieceSide(c);
+  const u = UNITS[pieceUnit(c)];
+  const seen = new Uint8Array(d.spec.cells);
+  seen[from] = 1;
+  let frontier = [from];
+  for (let step = 1; step <= u.speed && frontier.length; step++) {
+    const next: number[] = [];
+    for (const cur of frontier) {
+      for (const nb of d.spec.neighbors[cur]) {
+        if (seen[nb]) continue;
+        const occ = d.cells[nb];
+        if (occ !== 0 && !u.flying && pieceSide(occ) !== side) continue;
+        seen[nb] = 1;
+        next.push(nb);
+        if (targets.has(nb)) out.set(nb, step);
+      }
+    }
+    frontier = next;
+  }
+  return out;
+}
+
+function hexTooltip(d: DecodedBoard, i: number): string {
+  const parts = [d.spec.cellName(i)];
+  const c = d.cells[i];
+  if (c) {
+    const u = UNITS[pieceUnit(c)];
+    parts.push(`${SIDE_NAME[pieceSide(c)]} ${u.name} (${remainingHp(c, d.pstate[i])}/${u.defense} hp)`);
+  } else {
+    parts.push("empty");
+  }
+  if (d.spec.isGraveyard[i]) parts.push("graveyard");
+  return parts.join(" · ");
+}
+
+const heatFill = (v: number) => {
+  const t = Math.max(0, Math.min(1, v));
+  return `hsla(${(1 - t) * 210 + t * 20}, 90%, 55%, ${0.12 + 0.5 * t})`;
+};
+
+// ── TurnBoard ───────────────────────────────────────────────────────────────
+
+export interface TurnBoardProps {
+  /** The position: a `GameState.payload` hex, its bytes, or a decoded board. */
+  pos: TurnBoardPos;
+  /** The position before `pos`: draws what changed (and the HUD's `+Δ`s). */
+  prevPos?: TurnBoardPos | null;
+  /** Draw the diff from `prevPos` (default true when `prevPos` is given). */
+  showDiff?: boolean;
+  /** Turn / commitment labels drawn on the board. */
+  label?: string | string[];
+  /** Labels drawn on top in gold (say, a hovered candidate). */
+  hl?: string | string[];
+  /** Optional per-cell heatmap values in 0..1. */
+  aux?: number[];
+  /** Cell names on every hex (default false). */
+  coords?: boolean;
+  title?: string;
+  /** Largest rendered width in px (default 340); the SVG scales to fit. */
+  maxWidth?: number;
+  /** No HUD and no toggles, unless asked for. */
+  compact?: boolean;
+  /** Hover previews moves and threats, click pins a hex (default true). */
+  interactive?: boolean;
+  /** Do not render the inline inspector card. */
+  hideInspector?: boolean;
+  /** Economy HUD below the board (default `!compact`). */
+  showHud?: boolean;
+  /** Coords / Diff / Threats toggles (default `!compact`). */
+  showControls?: boolean;
+  /** Called with the hovered or pinned cell (null when none). */
+  onInspectCell?: (cell: number | null) => void;
+}
+
+/** Position `pos` with `label` drawn on it, `hl` on top in gold, and the
+ *  changes from `prevPos`. Works for 7×7 and 10×10; renders an error card
+ *  for an invalid payload instead of throwing. */
+export const TurnBoard = memo(function TurnBoard(props: TurnBoardProps) {
+  const {
+    pos,
+    prevPos = null,
+    label,
+    hl,
+    aux,
+    coords: coordsProp = false,
+    title,
+    maxWidth = 340,
+    compact = false,
+    interactive = true,
+    hideInspector = false,
+    onInspectCell,
+  } = props;
+  const showHud = props.showHud ?? !compact;
+  const showControls = props.showControls ?? !compact;
+
+  const uid = useId().replace(/:/g, "");
+  const heads: HeadIds = useMemo(
+    () => ({ move: `${uid}-head-move`, attack: `${uid}-head-attack`, hl: `${uid}-head-hl`, trail: `${uid}-head-trail` }),
+    [uid],
+  );
+
+  const { board: d, error } = useMemo(() => decodePos(pos), [pos]);
+  const prev = useMemo(() => decodePos(prevPos).board, [prevPos]);
+  const n = d?.n ?? null;
+
+  const lk = labelKey(label);
+  const hk = labelKey(hl);
+  // Keyed on the joined labels, so a fresh array with the same labels is free.
+  const marks = useMemo(() => (n && lk ? marksOf(label, n) : null), [lk, n]); // eslint-disable-line react-hooks/exhaustive-deps
+  const hlMarks = useMemo(() => (n && hk ? marksOf(hl, n) : null), [hk, n]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const [coordsOn, setCoordsOn] = useState(coordsProp);
+  useEffect(() => setCoordsOn(coordsProp), [coordsProp]);
+  const [diffOn, setDiffOn] = useState(props.showDiff ?? true);
+  useEffect(() => setDiffOn(props.showDiff ?? true), [props.showDiff]);
+  /** Attacking side of the threat overlay, or null when off. */
+  const [threatSide, setThreatSide] = useState<number | null>(null);
+
+  const diff = useMemo(
+    () => (diffOn && prev && d ? diffPositions(prev, d, marks ?? undefined) : null),
+    [diffOn, prev, d, marks],
+  );
+  const summary = useMemo(() => (d ? summarizeBoard(d) : null), [d]);
+
+  const [hovered, setHovered] = useState<number | null>(null);
+  const [pinned, setPinned] = useState<number | null>(null);
+  // A new board size invalidates any cell index we hold.
+  useEffect(() => {
+    setHovered(null);
+    setPinned(null);
+  }, [n]);
+  const active = interactive && d ? pinned ?? hovered : null;
+
+  const onInspectRef = useRef(onInspectCell);
+  onInspectRef.current = onInspectCell;
+  useEffect(() => {
+    onInspectRef.current?.(active);
+  }, [active]);
+
+  useShortcuts([
+    {
+      key: "Escape",
+      description: "Unpin the inspected hex",
+      group: "Board",
+      when: interactive && pinned !== null,
+      handler: () => setPinned(null),
+    },
+  ]);
+
+  const hover = useMemo(() => {
+    if (!d || active === null || d.cells[active] === 0) return null;
+    return {
+      layers: moveLayers(d, active),
+      threats: new Set(threatCells(d, active, { ignoreSpent: true })),
+      side: pieceSide(d.cells[active]),
+    };
+  }, [d, active]);
+
+  const threatOverlay = useMemo(() => {
+    if (!d || threatSide === null) return null;
+    const hit = new Uint8Array(d.spec.cells);
+    for (let i = 0; i < d.spec.cells; i++) {
+      const c = d.cells[i];
+      if (c === 0 || pieceSide(c) !== threatSide) continue;
+      for (const t of threatCells(d, i, { ignoreSpent: true })) hit[t] = 1;
+    }
+    const necro = summary?.sides[1 - threatSide].necroCell ?? null;
+    return { hit, necro: necro !== null && hit[necro] ? necro : null };
+  }, [d, threatSide, summary]);
+
+  const clickCell = useCallback(
+    (i: number) => setPinned((p) => (p === i ? null : i)),
+    [],
+  );
+
+  if (!d) {
+    return (
+      <div style={{ width: maxWidth, maxWidth: "100%" }}>
+        {title && <div style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 2 }}>{title}</div>}
+        <div className="error-banner" role="alert">
+          <span aria-hidden>⚠</span>
+          <span>
+            <strong>Cannot draw this position.</strong>
+            <br />
+            <span style={{ fontSize: "0.8rem" }}>{error ?? "No position given."}</span>
+          </span>
+        </div>
+      </div>
+    );
+  }
+
+  const spec = d.spec;
+  const at = (i: number) => `translate(${spec.px(i)},${spec.py(i)})`;
+  const cells = Array.from({ length: spec.cells }, (_, i) => i);
+  const hasPrev = prev !== null && prev.n === d.n;
+  const pill = (on: boolean) => ({ "aria-pressed": on, className: on ? "btn--active" : undefined });
+
+  return (
+    <div style={{ width: maxWidth, maxWidth: "100%", display: "flex", flexDirection: "column", gap: 6 }}>
+      {(title || showControls) && (
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+            {title && (
+              <span style={{ fontSize: 12, color: "var(--text-muted)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                {title}
+              </span>
+            )}
+            {showControls && <VariantBadge boardN={d.n} />}
+          </div>
+          {showControls && (
+            <div className="pill-toggle" style={{ padding: 2 }}>
+              <button type="button" {...pill(coordsOn)} style={{ padding: "0.1rem 0.5rem", fontSize: "0.72rem" }} onClick={() => setCoordsOn((v) => !v)}>
+                Coords
+              </button>
+              {hasPrev && (
+                <button type="button" {...pill(diffOn)} style={{ padding: "0.1rem 0.5rem", fontSize: "0.72rem" }} onClick={() => setDiffOn((v) => !v)}>
+                  Diff
+                </button>
+              )}
+              <button
+                type="button"
+                {...pill(threatSide !== null)}
+                style={{ padding: "0.1rem 0.5rem", fontSize: "0.72rem" }}
+                title="Cells the enemy (the side not to move) could strike this turn"
+                onClick={() => setThreatSide((t) => (t === null ? 1 - d.side : null))}
+              >
+                Threats
+              </button>
+              {threatSide !== null && (
+                <button
+                  type="button"
+                  style={{ padding: "0.1rem 0.45rem", fontSize: "0.72rem", display: "inline-flex", alignItems: "center", gap: 3 }}
+                  title="Switch which side's threats are shown"
+                  onClick={() => setThreatSide((t) => (t === null ? null : 1 - t))}
+                >
+                  <span style={{ width: 7, height: 7, borderRadius: "50%", background: SIDE_FILL[threatSide] }} />
+                  {SIDE_NAME[threatSide]}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+      <svg
+        viewBox={`0 0 ${spec.svgW.toFixed(1)} ${spec.svgH.toFixed(1)}`}
+        width="100%"
+        style={{ display: "block", background: BG, borderRadius: 8, aspectRatio: `${spec.svgW} / ${spec.svgH}`, height: "auto" }}
+        role="img"
+        aria-label={`${d.n}×${d.n} Minions position, turn ${d.turn}`}
+        onMouseLeave={interactive ? () => setHovered(null) : undefined}
+      >
         <defs>
-          {HEADS.map((c) => (
-            <marker key={c} id={`tb-head-${c.slice(1)}`} viewBox="0 0 10 10" refX="6" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse">
-              <path d="M 0 0 L 10 5 L 0 10 z" fill={c} />
+          {(Object.keys(HEAD_COLOR) as HeadKind[]).map((k) => (
+            <marker key={k} id={heads[k]} viewBox="0 0 10 10" refX="6" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill={HEAD_COLOR[k]} />
             </marker>
           ))}
         </defs>
-        {Array.from({ length: d.cells.length }, (_, i) => (
-          <g key={i} transform={`translate(${px(i)},${py(i)})`}>
-            <polygon points={HEX_POINTS} fill={IS_GRAVEYARD[i] ? "#4a4438" : "#2c313a"} stroke="#454b55" strokeWidth={1} />
-            {IS_GRAVEYARD[i] && <polygon points={HEX_POINTS} transform="scale(0.8)" fill="none" stroke="#c8b06a" strokeWidth={1.5} />}
-            {IS_GRAVEYARD[i] && d.cells[i] === 0 && (
-              <text textAnchor="middle" dy="0.35em" fontSize={15} fill="#9a8f74">†</text>
+
+        {/* Hexes: the only layer that takes the pointer. */}
+        {cells.map((i) => {
+          const grave = spec.isGraveyard[i];
+          return (
+            <g
+              key={i}
+              transform={at(i)}
+              onMouseEnter={interactive ? () => setHovered(i) : undefined}
+              onClick={interactive ? () => clickCell(i) : undefined}
+              style={interactive ? { cursor: "pointer" } : undefined}
+            >
+              <title>{hexTooltip(d, i)}</title>
+              <polygon
+                points={spec.hexPoints}
+                fill={grave ? GRAVE_FILL : CELL_FILL}
+                stroke={i === active ? "#e6ebf2" : "#454b55"}
+                strokeWidth={i === active ? 2 : 1}
+              />
+              {grave && <polygon points={spec.hexPoints} transform="scale(0.8)" fill="none" stroke={GRAVE_RING} strokeWidth={1.5} pointerEvents="none" />}
+              {grave && d.cells[i] === 0 && (
+                <text textAnchor="middle" dy="0.35em" fontSize={15} fill="#9a8f74" pointerEvents="none">†</text>
+              )}
+            </g>
+          );
+        })}
+
+        <g pointerEvents="none">
+          {aux &&
+            cells.map((i) =>
+              aux[i] != null && Number.isFinite(aux[i]) && aux[i] > 0 ? (
+                <polygon key={`x${i}`} transform={`${at(i)} scale(0.92)`} points={spec.hexPoints} fill={heatFill(aux[i])} />
+              ) : null,
             )}
-            {d.cells[i] !== 0 && <Piece cell={d.cells[i]} pstate={d.pstate[i]} grave={IS_GRAVEYARD[i]} />}
-            {coords && (
-              <text textAnchor="middle" y={-11} fontSize={8} fill="#8a909a">{cellName(i)}</text>
+          {threatOverlay &&
+            cells.map((i) =>
+              threatOverlay.hit[i] ? (
+                <polygon
+                  key={`th${i}`}
+                  transform={`${at(i)} scale(0.86)`}
+                  points={spec.hexPoints}
+                  fill={threatSide === 0 ? "rgba(234,179,8,0.16)" : "rgba(59,130,246,0.18)"}
+                  stroke={ATTACK}
+                  strokeOpacity={0.45}
+                  strokeWidth={1}
+                  strokeDasharray="3 2"
+                />
+              ) : null,
             )}
+          {hover &&
+            cells.map((i) =>
+              hover.threats.has(i) ? (
+                <polygon
+                  key={`ht${i}`}
+                  transform={`${at(i)} scale(0.9)`}
+                  points={spec.hexPoints}
+                  fill={d.cells[i] !== 0 ? "rgba(255,90,90,0.32)" : "rgba(255,90,90,0.12)"}
+                  stroke={ATTACK}
+                  strokeOpacity={0.6}
+                  strokeWidth={d.cells[i] !== 0 ? 2 : 0.8}
+                />
+              ) : null,
+            )}
+          {hover &&
+            [...hover.layers.entries()].map(([i, step]) => (
+              <g key={`hm${i}`} transform={at(i)}>
+                <circle r={5} fill={SIDE_FILL[hover.side]} opacity={0.85 - 0.18 * (step - 1)} />
+                {step > 1 && (
+                  <text y={13} textAnchor="middle" fontSize={7} fill="#cbd5e1">{step}</text>
+                )}
+              </g>
+            ))}
+        </g>
+
+        {cells.map((i) =>
+          d.cells[i] !== 0 ? (
+            <g key={`p${i}`} transform={at(i)}>
+              <Piece cell={d.cells[i]} pstate={d.pstate[i]} grave={spec.isGraveyard[i]} />
+            </g>
+          ) : null,
+        )}
+
+        {threatOverlay?.necro != null && (
+          <g transform={at(threatOverlay.necro)} pointerEvents="none">
+            <circle r={16} fill="none" stroke={KILL} strokeWidth={2.5}>
+              <animate attributeName="r" values="15;19;15" dur="1.2s" repeatCount="indefinite" />
+              <animate attributeName="opacity" values="1;0.35;1" dur="1.2s" repeatCount="indefinite" />
+            </circle>
           </g>
-        ))}
-        <Layer m={marksOf(label)} />
-        {hl && <Layer m={marksOf(hl)} hl />}
+        )}
+
+        {diff && <DiffLayer spec={spec} diff={diff} marks={marks} heads={heads} />}
+        {marks && <MarksLayer spec={spec} m={marks} heads={heads} />}
+        {hlMarks && <MarksLayer spec={spec} m={hlMarks} hl heads={heads} />}
+
+        {coordsOn && (
+          <g pointerEvents="none">
+            {cells.map((i) => (
+              <text key={`c${i}`} transform={at(i)} textAnchor="middle" y={-11} fontSize={8} fill="#8a909a">
+                {spec.cellName(i)}
+              </text>
+            ))}
+          </g>
+        )}
       </svg>
-      <div style={{ fontSize: 12, color: "#555", marginTop: 2, width: SVG_W, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-        turn {d.turn} · {d.side === 0 ? "yellow" : "blue"} to move · ${d.money[0]} / ${d.money[1]}
-        {d.winner ? ` · ${["", "yellow wins", "blue wins", "draw"][d.winner]}` : ""}
-      </div>
+
+      {showHud && summary ? (
+        <EconomyHud board={d} diff={diff} summary={summary} compact={maxWidth < 420} />
+      ) : (
+        <div style={{ fontSize: 12, color: "var(--text-muted)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+          {d.n}×{d.n} · turn {d.turn} · {d.side === 0 ? "yellow" : "blue"} to move · ${d.money[0]} / ${d.money[1]}
+          {d.winner ? ` · ${["", "yellow wins", "blue wins", "draw"][d.winner]}` : ""}
+        </div>
+      )}
+
+      {interactive && !hideInspector && active !== null && (
+        <UnitInspectorCard board={d} cell={active} pinned={pinned !== null} onUnpin={() => setPinned(null)} />
+      )}
     </div>
   );
-}
+});

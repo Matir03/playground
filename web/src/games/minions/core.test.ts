@@ -1,0 +1,643 @@
+/** Unit tests for the pure Minions modules (boardModel, diff, turnLabels,
+ *  units, history). Run:
+ *
+ *    ./node_modules/.bin/esbuild src/games/minions/core.test.ts --bundle --platform=node --format=esm \
+ *      --outfile=/tmp/minions_core_test.mjs && node --test /tmp/minions_core_test.mjs
+ *
+ * node:test is loaded dynamically so `tsc --noEmit` needs no @types/node.
+ */
+
+import {
+  ATTACKED,
+  type BoardSize,
+  type DecodedBoard,
+  EXHAUSTED,
+  MOVED,
+  STATE_BYTES_10,
+  STATE_BYTES_7,
+  attackTargets,
+  attackersOfCell,
+  bytesToHex,
+  canAttackPiece,
+  canMovePiece,
+  damageOf,
+  decodeBoard,
+  decodeGameState,
+  detectBoardSize,
+  encodeBoard,
+  encodeCell,
+  getBoardSpec,
+  hexToBytes,
+  moveTargets,
+  pieceSide,
+  pieceUnit,
+  remainingHp,
+  ringTargets,
+  spawnCells,
+  stateBytes,
+  summarizeBoard,
+  threatCells,
+  tryDecodeBoard,
+  unitCouldAttack,
+} from "./boardModel";
+import { diffPositions } from "./diff";
+import { marksOf, parseTurnBreakdown, stripLabelSuffix, varCellOf } from "./turnLabels";
+import { BUYABLE, SIDE_FILL, SIDE_NAME, UNITS, UNIT_BY_CH } from "./units";
+import { cellName, moveLabel, newHistory, push, pushAt } from "./history";
+import { DEFAULT_N, N, CELLS, GRAVEYARD_XY, GRAVEYARDS_TO_WIN } from "./size";
+import type { GameState } from "../../gen/playground/game/game_pb";
+
+interface Assert {
+  equal(actual: unknown, expected: unknown, msg?: string): void;
+  deepEqual(actual: unknown, expected: unknown, msg?: string): void;
+  ok(value: unknown, msg?: string): void;
+  throws(fn: () => unknown, expected?: RegExp, msg?: string): void;
+}
+const nodeTest = "node:test";
+const nodeAssert = "node:assert/strict";
+const { test } = (await import(nodeTest)) as { test: (name: string, fn: () => void) => void };
+const assert = ((await import(nodeAssert)) as { default: Assert }).default;
+
+// ── fixtures ────────────────────────────────────────────────────────────────
+
+const Z = 1, K = 2, R = 3, W = 4, G = 5, NEC = 0;
+
+/** A board with `pieces` ([cell name, side, unit, pstate?]), round-tripped
+ *  through the wire format so every test exercises the real decoder. */
+function mk(
+  n: BoardSize,
+  pieces: [string, number, number, number?][],
+  extra: Partial<Omit<DecodedBoard, "n" | "spec" | "cells" | "pstate">> = {},
+): DecodedBoard {
+  const spec = getBoardSpec(n);
+  const cells = new Uint8Array(spec.cells);
+  const pstate = new Uint8Array(spec.cells);
+  for (const [name, side, unit, ps] of pieces) {
+    const i = spec.parseCell(name);
+    if (i === null) throw new Error(`bad cell ${name}`);
+    cells[i] = encodeCell(side, unit);
+    pstate[i] = ps ?? 0;
+  }
+  const d: DecodedBoard = {
+    n,
+    spec,
+    cells,
+    pstate,
+    money: [0, 0],
+    reinforcements: [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0]],
+    nwHist: [0, 0, 0, 0, 0, 0],
+    side: 0,
+    phase: 0,
+    turn: 3,
+    ply: 0,
+    winner: 0,
+    ...extra,
+  };
+  return decodeBoard(encodeBoard(d));
+}
+
+/** MinionsState::default for size n: necromancers on NECRO_START ringed by zombies. */
+function opening(n: BoardSize): DecodedBoard {
+  const spec = getBoardSpec(n);
+  const pieces: [string, number, number][] = [];
+  for (const side of [0, 1]) {
+    const s = spec.necroStart[side];
+    pieces.push([spec.cellName(s), side, NEC]);
+    for (const z of spec.neighbors[s]) pieces.push([spec.cellName(z), side, Z]);
+  }
+  return mk(n, pieces, { money: [0, 3], nwHist: [-3, -3, -3, -3, -3, -3], turn: 0 });
+}
+
+const c7 = (s: string) => getBoardSpec(7).parseCell(s)!;
+const gs = (payload: Uint8Array) => ({ payload, outcome: 0 }) as unknown as GameState;
+const sorted = (xs: number[]) => [...xs].sort((a, b) => a - b);
+
+// ── units / size ────────────────────────────────────────────────────────────
+
+test("units: shared helpers", () => {
+  assert.deepEqual([...SIDE_FILL], ["#eab308", "#3b82f6"]);
+  assert.deepEqual([...SIDE_NAME], ["Yellow", "Blue"]);
+  assert.equal(UNIT_BY_CH.K.idx, 2);
+  assert.equal(UNIT_BY_CH.K.def.name, "skeleton");
+  assert.equal(UNIT_BY_CH.N.def.necromancer, true);
+  assert.deepEqual(BUYABLE, [1, 2, 3, 4, 5]);
+});
+
+test("size.ts shim delegates to getBoardSpec", () => {
+  assert.equal(DEFAULT_N, 7);
+  assert.equal(N, 7);
+  assert.equal(CELLS, 49);
+  assert.deepEqual(GRAVEYARD_XY, [[1, 4], [5, 2], [4, 1], [2, 5], [0, 3], [6, 3]]);
+  assert.equal(GRAVEYARDS_TO_WIN, 4);
+});
+
+// ── hex / sizes ─────────────────────────────────────────────────────────────
+
+test("hexToBytes / bytesToHex", () => {
+  assert.deepEqual(Array.from(hexToBytes("00ff 10\nAb")), [0, 255, 16, 171]);
+  assert.equal(bytesToHex(new Uint8Array([0, 255, 16, 171])), "00ff10ab");
+  assert.throws(() => hexToBytes("abc"), /odd number/);
+  assert.throws(() => hexToBytes("zz"), /invalid hex character "z"/);
+});
+
+test("state sizes and detectBoardSize", () => {
+  assert.equal(stateBytes(7), STATE_BYTES_7);
+  assert.equal(stateBytes(10), STATE_BYTES_10);
+  assert.equal(STATE_BYTES_7, 133);
+  assert.equal(STATE_BYTES_10, 235);
+  assert.equal(detectBoardSize(133), 7);
+  assert.equal(detectBoardSize(235), 10);
+  assert.equal(detectBoardSize(134), null);
+});
+
+// ── spec ────────────────────────────────────────────────────────────────────
+
+test("getBoardSpec 7x7", () => {
+  const s = getBoardSpec(7);
+  assert.equal(s, getBoardSpec(7), "memoized");
+  assert.equal(s.cells, 49);
+  assert.equal(s.graveyardsToWin, 4);
+  assert.equal(s.graveyardCells.length, 6);
+  assert.equal(s.isGraveyard.filter(Boolean).length, 6);
+  assert.ok(s.isGraveyard[s.cellIdx(1, 4)]);
+  assert.deepEqual(s.necroStart, [8, 40]);
+  assert.equal(s.cellName(0), "a0");
+  assert.equal(s.cellName(48), "g6");
+  assert.equal(s.cellName(49), "??");
+  assert.equal(s.parseCell("g6"), 48);
+  assert.equal(s.parseCell("h7"), null);
+  assert.equal(s.parseCell("a7"), null);
+  assert.equal(s.parseCell("zz"), null);
+  assert.equal(s.cellIdx(7, 0), -1);
+  assert.deepEqual(s.neighbors[0], [7, 1]);
+  assert.equal(s.neighbors[24].length, 6);
+  assert.equal(s.hexDist(0, 48), 12);
+  assert.equal(s.hexDist(s.cellIdx(0, 6), s.cellIdx(6, 0)), 6);
+  // Board.tsx geometry.
+  const hexH = Math.sqrt(3) * 21;
+  const vSpan = 3 + 6;
+  assert.equal(s.svgW, 20 + 42 + 31.5 * 6);
+  assert.equal(s.svgH, 20 + hexH * (vSpan + 1));
+  assert.equal(s.px(0), 10 + 21);
+  assert.equal(s.py(0), 10 + hexH / 2 + hexH * vSpan);
+  assert.equal(s.hexPoints.split(" ").length, 6);
+});
+
+test("getBoardSpec 10x10", () => {
+  const s = getBoardSpec(10);
+  assert.equal(s.cells, 100);
+  assert.equal(s.graveyardsToWin, 8);
+  assert.equal(s.graveyardCells.length, 10);
+  assert.deepEqual(s.necroStart, [22, 77]);
+  assert.equal(s.cellName(77), "h7");
+  assert.equal(s.cellName(99), "j9");
+  assert.equal(s.parseCell("j9"), 99);
+  assert.equal(s.parseCell("h7"), 77);
+  assert.equal(s.stateBytes, 235);
+  assert.ok(s.svgW > getBoardSpec(7).svgW);
+});
+
+// ── decode ──────────────────────────────────────────────────────────────────
+
+test("decodeBoard 7x7 opening", () => {
+  const d = opening(7);
+  assert.equal(d.n, 7);
+  assert.equal(d.cells.length, 49);
+  assert.equal(d.cells[8], encodeCell(0, NEC));
+  assert.equal(d.cells[40], encodeCell(1, NEC));
+  assert.deepEqual(d.money, [0, 3]);
+  assert.deepEqual(d.nwHist, [-3, -3, -3, -3, -3, -3]);
+  const bytes = encodeBoard(d);
+  assert.equal(bytes.length, 133);
+  const again = decodeBoard(bytesToHex(bytes));
+  assert.deepEqual(Array.from(again.cells), Array.from(d.cells));
+  assert.equal(again.turn, 0);
+});
+
+test("decodeBoard 10x10 fields", () => {
+  const d = mk(10, [["h7", 1, NEC, MOVED | (3 << 3)], ["j9", 0, G]], {
+    money: [513, 7],
+    reinforcements: [[1, 2, 3, 4, 5], [0, 0, 0, 0, 9]],
+    nwHist: [-300, 2, 0, 0, 0, 32000],
+    side: 1,
+    phase: 1,
+    turn: 29,
+    ply: 70000,
+    winner: 3,
+  });
+  assert.equal(d.n, 10);
+  assert.equal(d.spec.n, 10);
+  assert.equal(pieceSide(d.cells[77]), 1);
+  assert.equal(pieceUnit(d.cells[99]), G);
+  assert.equal(damageOf(d.pstate[77]), 3);
+  assert.deepEqual(d.money, [513, 7]);
+  assert.deepEqual(d.reinforcements, [[1, 2, 3, 4, 5], [0, 0, 0, 0, 9]]);
+  assert.deepEqual(d.nwHist, [-300, 2, 0, 0, 0, 32000]);
+  assert.equal(d.side, 1);
+  assert.equal(d.phase, 1);
+  assert.equal(d.turn, 29);
+  assert.equal(d.ply, 70000);
+  assert.equal(d.winner, 3);
+  assert.equal(summarizeBoard(d).turnsLeft, 1);
+});
+
+test("decodeBoard error cases", () => {
+  assert.throws(() => decodeBoard(new Uint8Array(100)), /expected 133 \(7×7\) or 235 \(10×10\) bytes, got 100/);
+  const good = encodeBoard(opening(7));
+  const badCell = good.slice();
+  badCell[3] = 13;
+  assert.throws(() => decodeBoard(badCell), /bad cell byte 13 at d0/);
+  const badSide = good.slice();
+  badSide[getBoardSpec(7).offsets.side] = 2;
+  assert.throws(() => decodeBoard(badSide), /bad side byte 2/);
+  assert.throws(() => decodeBoard("xyz"), /hexToBytes/);
+  assert.equal(tryDecodeBoard(badSide), null);
+  assert.equal(tryDecodeBoard(null), null);
+  assert.equal(tryDecodeBoard(undefined), null);
+  assert.equal(tryDecodeBoard(good)?.n, 7);
+});
+
+test("decodeGameState caches per GameState", () => {
+  const st = gs(encodeBoard(opening(10)));
+  const a = decodeGameState(st);
+  assert.equal(a.n, 10);
+  assert.equal(decodeGameState(st), a);
+  assert.ok(decodeGameState(gs(encodeBoard(opening(10)))) !== a);
+});
+
+// ── pieces ──────────────────────────────────────────────────────────────────
+
+test("piece helpers", () => {
+  const c = encodeCell(1, K);
+  assert.equal(c, 9);
+  assert.equal(pieceSide(c), 1);
+  assert.equal(pieceUnit(c), K);
+  assert.equal(remainingHp(c, 1 << 3), 1);
+  assert.equal(remainingHp(0, 0), 0);
+  const d = mk(7, [["a0", 0, Z, MOVED], ["b0", 0, R, MOVED], ["c0", 0, W, EXHAUSTED], ["d0", 0, G, ATTACKED]]);
+  assert.equal(canMovePiece(d, 0), false);
+  assert.equal(canAttackPiece(d, 0), false, "lumbering + moved");
+  assert.equal(canAttackPiece(d, 1), true, "moved serpent may still attack");
+  assert.equal(canAttackPiece(d, 2), false);
+  assert.equal(canMovePiece(d, 3), false, "attacked units cannot move");
+  assert.equal(canMovePiece(d, 10), false, "empty");
+});
+
+// ── tactics ─────────────────────────────────────────────────────────────────
+
+test("moveTargets: speed, enemy blocking, spent units", () => {
+  const open = mk(7, [["d3", 0, R]]);
+  assert.equal(moveTargets(open, c7("d3")).length, 18, "serpent: 6 + 12 cells within 2");
+  const boxed = mk(7, [["a0", 0, W], ["b0", 1, Z], ["a1", 1, Z]]);
+  assert.deepEqual(moveTargets(boxed, 0), [], "enemies block a non-flyer");
+  const friends = mk(7, [["a0", 0, W], ["b0", 0, Z], ["a1", 0, Z]]);
+  assert.ok(moveTargets(friends, 0).includes(c7("c0")), "friends are passable");
+  assert.ok(!moveTargets(friends, 0).includes(c7("b0")), "but not destinations");
+  const moved = mk(7, [["d3", 0, R, MOVED]]);
+  assert.deepEqual(moveTargets(moved, c7("d3")), []);
+  assert.equal(moveTargets(moved, c7("d3"), { ignoreSpent: true }).length, 18);
+});
+
+test("moveTargets / threatCells: flying passes through enemies", () => {
+  const g = UNITS[G];
+  const speed = g.speed;
+  g.speed = 2; // no stock flyer is faster than 1, so widen the ghost to see the rule
+  try {
+    const d = mk(7, [["a0", 0, G], ["b0", 1, Z], ["a1", 1, Z]]);
+    const t = moveTargets(d, 0);
+    assert.ok(t.includes(c7("c0")) && t.includes(c7("a2")), "flies over the wall");
+    const th = threatCells(d, 0);
+    assert.ok(th.includes(c7("d0")), "threatens past the wall");
+    const w = mk(7, [["a0", 0, R], ["b0", 1, Z], ["a1", 1, Z]]);
+    assert.deepEqual(threatCells(w, 0), [c7("b0"), c7("a1")], "walled-in serpent strikes only its neighbours");
+  } finally {
+    g.speed = speed;
+  }
+});
+
+test("ringTargets and attackTargets", () => {
+  const d = mk(7, [["d3", 0, W], ["d4", 0, Z], ["e3", 0, Z, MOVED], ["c3", 1, Z], ["c4", 1, K]]);
+  assert.deepEqual(ringTargets(d, c7("d3")), [c7("d4")], "moved friends are not ring targets");
+  assert.deepEqual(attackTargets(d, c7("d3")), sorted([c7("c3"), c7("c4")]));
+  const spent = mk(7, [["d3", 0, W, ATTACKED], ["c3", 1, Z]]);
+  assert.deepEqual(attackTargets(spent, c7("d3")), []);
+  assert.deepEqual(attackTargets(spent, c7("d3"), { ignoreSpent: true }), [c7("c3")]);
+});
+
+test("threatCells: move-then-attack, lumbering, already moved", () => {
+  const ser = mk(7, [["d3", 0, R]]);
+  assert.equal(threatCells(ser, c7("d3")).length, 36, "speed 2 + range 1 = every cell within 3");
+  const zom = mk(7, [["d3", 0, Z]]);
+  assert.deepEqual(threatCells(zom, c7("d3")), sorted(getBoardSpec(7).neighbors[c7("d3")]), "lumbering: neighbours only");
+  const movedSer = mk(7, [["d3", 0, R, MOVED]]);
+  assert.equal(threatCells(movedSer, c7("d3")).length, 6, "already moved: from its cell only");
+  const att = mk(7, [["d3", 0, R, ATTACKED]]);
+  assert.deepEqual(threatCells(att, c7("d3")), []);
+  assert.equal(threatCells(att, c7("d3"), { ignoreSpent: true }).length, 36);
+  const withFriend = mk(7, [["d3", 0, Z], ["d4", 0, Z], ["c3", 1, Z]]);
+  const t = threatCells(withFriend, c7("d3"));
+  assert.ok(!t.includes(c7("d4")) && t.includes(c7("c3")), "friendly cells are never threatened");
+});
+
+test("spawnCells skips exhausted spawners", () => {
+  const d = mk(7, [["d3", 0, NEC], ["d4", 0, Z, EXHAUSTED], ["a0", 0, Z]]);
+  const s = spawnCells(d, 0);
+  assert.ok(!s.includes(c7("d4")));
+  assert.ok(!s.includes(c7("d5")), "a fresh spawn does not spawn");
+  assert.ok(s.includes(c7("b0")) && s.includes(c7("a1")));
+  assert.equal(s.length, 5 + 2);
+  assert.deepEqual(spawnCells(d, 1), []);
+});
+
+test("unitCouldAttack (steps::could_attack)", () => {
+  assert.equal(unitCouldAttack(mk(7, [["a0", 0, R], ["d0", 1, Z]]), 0), true);
+  assert.equal(unitCouldAttack(mk(7, [["a0", 0, R], ["e0", 1, Z]]), 0), false);
+  assert.equal(unitCouldAttack(mk(7, [["a0", 0, Z], ["c0", 1, Z]]), 0), false, "lumbering");
+  assert.equal(unitCouldAttack(mk(7, [["a0", 0, Z], ["b0", 1, Z]]), 0), true);
+  assert.equal(unitCouldAttack(mk(7, [["a0", 0, R, MOVED], ["c0", 1, Z]]), 0), false);
+  assert.equal(unitCouldAttack(mk(7, [["a0", 0, R, MOVED], ["c0", 1, Z]]), 0, { ignoreSpent: true }), true);
+});
+
+test("attackersOfCell: necromancer unsummon vs persistent", () => {
+  const d = mk(7, [["d3", 0, NEC], ["f3", 0, R], ["d4", 1, Z], ["e3", 1, K]]);
+  const z = attackersOfCell(d, c7("d4"), 0);
+  assert.deepEqual(z.attackers.find((a) => a.cell === c7("d3")), { cell: c7("d3"), unit: NEC, damage: 0, unsummon: true });
+  assert.ok(z.hasUnsummon && z.lethal);
+  const k = attackersOfCell(d, c7("e3"), 0);
+  const nec = k.attackers.find((a) => a.unit === NEC)!;
+  assert.deepEqual([nec.damage, nec.unsummon], [1, false], "persistent: unsummon is 1 damage");
+  assert.equal(k.attackers.length, 2);
+  assert.equal(k.totalDamage, 4);
+  assert.ok(k.lethal && !k.hasUnsummon);
+  const necOnly = mk(7, [["d3", 0, NEC], ["e3", 1, K]]);
+  assert.equal(attackersOfCell(necOnly, c7("e3"), 0).lethal, false, "skeleton survives 1 damage");
+  const hurt = mk(7, [["d3", 1, NEC, 6 << 3], ["d4", 0, Z]]);
+  const h = attackersOfCell(hurt, c7("d3"), 0);
+  assert.ok(h.lethal, "1 zombie damage finishes a necromancer with 6 damage");
+  assert.deepEqual(attackersOfCell(hurt, c7("d4"), 0).attackers, [], "own units are not targets");
+});
+
+test("summarizeBoard matches game.rs net_worth", () => {
+  const s = summarizeBoard(opening(7));
+  const [y, b] = s.sides;
+  assert.deepEqual([y.money, b.money], [0, 3]);
+  assert.deepEqual([y.boardValue, b.boardValue], [12, 12]);
+  assert.deepEqual([y.netWorth, b.netWorth], [12, 15]);
+  assert.equal(s.netWorthDiff, -3, "matches the primed nw_hist");
+  assert.deepEqual([y.income, b.income], [3, 3]);
+  assert.deepEqual([y.unitCount, b.unitCount], [7, 7]);
+  assert.deepEqual([y.necroCell, b.necroCell], [8, 40]);
+  assert.deepEqual([y.necroHp, y.necroMaxHp], [7, 7]);
+  assert.equal(y.necroThreats?.attackers.length, 0);
+  assert.equal(s.turnsLeft, 30);
+  const d = mk(7, [["b4", 0, K, 1 << 3], ["a3", 0, Z], ["g6", 1, NEC, 2 << 3]], {
+    money: [5, 1],
+    reinforcements: [[0, 1, 0, 0, 0], [2, 0, 0, 0, 1]],
+    turn: 40,
+  });
+  const t = summarizeBoard(d);
+  assert.deepEqual(t.sides[0].graveyardCells, [c7("b4"), c7("a3")], "in GRAVEYARD_XY order");
+  assert.equal(t.sides[0].income, 5);
+  assert.equal(t.sides[0].reinfValue, 4);
+  assert.equal(t.sides[0].netWorth, 5 + 6 + 4);
+  assert.equal(t.sides[1].reinfValue, 4 + 3);
+  assert.equal(t.sides[1].necroHp, 5);
+  assert.equal(t.sides[0].necroCell, null);
+  assert.equal(t.turnsLeft, 0);
+});
+
+// ── diff ────────────────────────────────────────────────────────────────────
+
+test("diffPositions from states alone", () => {
+  const prev = mk(7, [["d3", 0, NEC], ["d1", 0, R], ["d4", 1, Z], ["a3", 1, W], ["e3", 1, K]], { money: [4, 0] });
+  const next = mk(
+    7,
+    [["d3", 0, NEC, ATTACKED], ["e1", 0, R, MOVED], ["c3", 0, Z, EXHAUSTED], ["e3", 1, K, 1 << 3]],
+    { money: [2, 1], reinforcements: [[0, 0, 0, 0, 0], [1, 0, 0, 0, 0]] },
+  );
+  const d = diffPositions(prev, next)!;
+  assert.deepEqual([...d.movedFrom], [[c7("d1"), c7("e1")]]);
+  assert.deepEqual([...d.movedTo], [[c7("e1"), c7("d1")]]);
+  assert.deepEqual([...d.spawned], [[c7("c3"), { side: 0, unit: Z }]]);
+  assert.deepEqual([...d.unsummoned], [[c7("d4"), { side: 1, unit: Z }]]);
+  assert.deepEqual([...d.killed], [[c7("a3"), { side: 1, unit: W }]]);
+  assert.deepEqual([...d.damaged], [[c7("e3"), { prev: 0, next: 1 }]]);
+  assert.deepEqual(
+    new Map([...d.graveyardFlipped].sort((a, b) => a[0] - b[0])),
+    new Map([[c7("e1"), { prev: null, next: 0 }], [c7("a3"), { prev: 1, next: null }]]),
+  );
+  assert.deepEqual(d.moneyDelta, [-2, 1]);
+  assert.deepEqual(d.netWorthDelta, [0, -2]);
+  assert.deepEqual(d.graveyardDelta, [1, -1]);
+  assert.deepEqual(d.necroHpDelta, [0, 0]);
+  assert.deepEqual(d.reinfDelta, [[0, 0, 0, 0, 0], [1, 0, 0, 0, 0]]);
+});
+
+test("diffPositions: marks disambiguate, size mismatch is null", () => {
+  const prev = mk(7, [["a0", 0, W], ["c0", 0, W]]);
+  const next = mk(7, [["b0", 0, W, MOVED], ["d0", 0, W, MOVED]]);
+  const guess = diffPositions(prev, next)!;
+  assert.equal(guess.movedFrom.size, 2);
+  const told = diffPositions(prev, next, marksOf("Wa0→d0  Wc0→b0"))!;
+  assert.deepEqual([...told.movedFrom].sort((a, b) => a[0] - b[0]), [[0, 3], [2, 1]]);
+  const cyc = diffPositions(mk(7, [["a0", 0, W], ["b0", 0, Z]]), mk(7, [["b0", 0, W, MOVED], ["a0", 0, Z, MOVED]]), marksOf("(a0 b0)"))!;
+  assert.deepEqual([...cyc.movedFrom].sort((a, b) => a[0] - b[0]), [[0, 1], [1, 0]]);
+  const unsum = diffPositions(mk(7, [["d3", 0, NEC], ["d4", 1, Z]]), mk(7, [["d3", 0, NEC, ATTACKED]]), marksOf("unsummon zombie d4"))!;
+  assert.equal(unsum.unsummoned.size, 1, "the label says unsummon even without the reinforcement");
+  assert.equal(diffPositions(opening(7), opening(10)), null);
+});
+
+test("diffPositions: move chains, spawns on a vacated hex, same-kind cycles", () => {
+  const sorted = (m: Map<number, number>) => [...m].sort((a, b) => a[0] - b[0]);
+  // Zc3→c4  Zc2→c3: c3 holds a zombie before and after, but a different one.
+  const chainPrev = mk(7, [["c3", 0, Z], ["c2", 0, Z], ["d3", 0, NEC]]);
+  const chainNext = mk(7, [["c4", 0, Z, MOVED], ["c3", 0, Z, MOVED], ["d3", 0, NEC]]);
+  const chainMoves = [[c7("c2"), c7("c3")], [c7("c3"), c7("c4")]];
+  for (const marks of [undefined, marksOf("Zc3→c4  Zc2→c3")]) {
+    const d = diffPositions(chainPrev, chainNext, marks)!;
+    assert.deepEqual(sorted(d.movedFrom), chainMoves, marks ? "told" : "guessed");
+    assert.deepEqual([d.spawned.size, d.killed.size, d.unsummoned.size], [0, 0, 0]);
+  }
+  // Zc2→c3  Z@c2: the vacated hex is refilled by a spawn.
+  const spPrev = mk(7, [["c2", 0, Z]], { reinforcements: [[1, 0, 0, 0, 0], [0, 0, 0, 0, 0]] });
+  const spNext = mk(7, [["c3", 0, Z, MOVED], ["c2", 0, Z, EXHAUSTED]]);
+  for (const marks of [undefined, marksOf("Zc2→c3  Z@c2")]) {
+    const d = diffPositions(spPrev, spNext, marks)!;
+    assert.deepEqual(sorted(d.movedFrom), [[c7("c2"), c7("c3")]], marks ? "told" : "guessed");
+    assert.deepEqual([...d.spawned], [[c7("c2"), { side: 0, unit: Z }]]);
+    assert.deepEqual([d.killed.size, d.unsummoned.size], [0, 0]);
+  }
+  // (a0 b0) with two zombies: identical bytes, but both moved.
+  const cyc = diffPositions(mk(7, [["a0", 0, Z], ["b0", 0, Z]]), mk(7, [["a0", 0, Z, MOVED], ["b0", 0, Z, MOVED]]), marksOf("(a0 b0)"))!;
+  assert.deepEqual(sorted(cyc.movedFrom), [[0, 1], [1, 0]]);
+  assert.deepEqual([cyc.spawned.size, cyc.killed.size], [0, 0]);
+  // A unit that moved earlier in the turn and stayed is not re-matched.
+  const mid = diffPositions(mk(7, [["c3", 0, Z, MOVED]]), mk(7, [["c3", 0, Z, MOVED]]))!;
+  assert.deepEqual([mid.movedFrom.size, mid.spawned.size, mid.killed.size], [0, 0, 0]);
+});
+
+// ── labels ──────────────────────────────────────────────────────────────────
+
+test("marksOf: turn labels, record notation, step labels, suffixes", () => {
+  const m = marksOf("Zc0→d1  d1✕e2  +Z  Z@b1");
+  assert.deepEqual(m.moves, [[c7("c0"), c7("d1")]]);
+  assert.deepEqual(m.attacks, [[c7("d1"), c7("e2")]]);
+  assert.deepEqual(m.buys, ["Z"]);
+  assert.deepEqual(m.spawns, [[c7("b1"), "Z"]]);
+  const rec = marksOf(["c0–d1", "d1×e2", "(a0 b0 c0)"]);
+  assert.deepEqual(rec.cycles, [[0, 1, 2]]);
+  assert.deepEqual(rec.moves, [[2, 10], [0, 1], [1, 2], [2, 0]]);
+  assert.deepEqual(rec.attacks, [[10, 18]]);
+  const st = marksOf([
+    "move zombie c0d1  ⟶ end of turn",
+    "kill zombie e2  ✕ impossible",
+    "unsummon warg a3",
+    "spare skeleton b4  ⟶ game over",
+    "hold ghost g6 ◀ played",
+    "no spawn a0",
+    "G@a1",
+  ]);
+  assert.deepEqual(st.moves, [[2, 10]]);
+  assert.deepEqual(st.kills, [18]);
+  assert.deepEqual(st.unsummons, [c7("a3")]);
+  assert.deepEqual(st.spares, [c7("b4")]);
+  assert.deepEqual(st.holds, [48]);
+  assert.deepEqual(st.noSpawns, [0]);
+  assert.deepEqual(st.spawns, [[7, "G"]]);
+  assert.deepEqual(marksOf().moves, []);
+});
+
+test("marksOf on 10x10 cells (h7, j9)", () => {
+  const m10 = marksOf(["Kh7→j9", "kill zombie j9", "move warg h7i8"], 10);
+  assert.deepEqual(m10.moves, [[77, 99], [77, 88]]);
+  assert.deepEqual(m10.kills, [99]);
+  const m7 = marksOf(["Kh7→j9", "kill zombie j9"]);
+  assert.deepEqual([m7.moves, m7.kills], [[], []], "off a 7x7 board");
+});
+
+test("parseTurnBreakdown with a board plays the attacks out", () => {
+  const board = mk(7, [
+    ["d3", 0, NEC], ["a0", 0, R], ["a2", 0, Z], ["e2", 0, Z],
+    ["c1", 1, W], ["d4", 1, Z], ["e3", 1, K],
+  ]);
+  const b = parseTurnBreakdown("Ra0→b1  b1✕c1  d3✕d4  Za2→a3  e2✕e3  +Z  Z@c3  G@c4  ⟶ end of turn", board);
+  const fate = (cell: string) => b.fates.find((f) => f.targetName === cell)!;
+  assert.deepEqual(fate("c1"), { target: c7("c1"), targetName: "c1", targetUnit: W, kind: "kill", attackers: [c7("b1")], totalDamage: 3, rebate: 1 });
+  assert.equal(fate("d4").kind, "unsummon");
+  assert.equal(fate("d4").totalDamage, 0);
+  assert.deepEqual([fate("e3").kind, fate("e3").totalDamage, fate("e3").rebate], ["damage", 1, 0]);
+  assert.deepEqual(b.combatMoves, [{ from: 0, to: c7("b1"), unit: "R", fromName: "a0", toName: "b1", claimsGraveyard: false }]);
+  assert.deepEqual(b.nonCombatMoves, [
+    { from: c7("a2"), to: c7("a3"), unit: "Z", fromName: "a2", toName: "a3", claimsGraveyard: true, kind: "move" },
+  ]);
+  assert.deepEqual(b.spawns, [
+    { cell: c7("c3"), cellName: "c3", unit: "Z", bought: true, cost: 2, onGraveyard: false },
+    { cell: c7("c4"), cellName: "c4", unit: "G", bought: false, cost: 0, onGraveyard: false },
+  ]);
+  assert.deepEqual(b.buys, [{ unit: "Z", cost: 2 }]);
+  assert.deepEqual(b.projectedGoldDelta, { rebates: 1, spent: 2, net: -2 });
+  assert.equal(b.isPass, false);
+});
+
+test("parseTurnBreakdown: commitments, no board, pass", () => {
+  const board = mk(7, [["d3", 0, NEC], ["a0", 0, R], ["a2", 0, Z], ["e2", 0, Z], ["c1", 1, W], ["d4", 1, Z], ["e3", 1, K]]);
+  const b = parseTurnBreakdown(
+    ["kill warg c1", "unsummon zombie d4", "spare skeleton e3", "move serpent a0b1", "move zombie a2a3", "hold zombie e2", "Z@c3", "no spawn c4"],
+    board,
+  );
+  assert.deepEqual(b.fates.map((f) => [f.targetName, f.kind, f.rebate]), [["c1", "kill", 1], ["d4", "unsummon", 0], ["e3", "spare", 0]]);
+  assert.equal(b.fates[0].totalDamage, 1, "a kill needs the target's remaining defense");
+  assert.deepEqual(b.combatMoves.map((m) => m.fromName + m.toName), ["a0b1"]);
+  assert.deepEqual(b.nonCombatMoves.map((m) => [m.fromName + m.toName, m.kind]), [["a2a3", "move"], ["e2e2", "hold"]]);
+  assert.deepEqual([b.spawns[0].bought, b.spawns[0].cost], [false, 0]);
+  assert.deepEqual(b.noSpawns, [c7("c4")]);
+  const nb = parseTurnBreakdown("Ra0→b1  b1✕c1");
+  assert.deepEqual([nb.fates[0].kind, nb.fates[0].targetUnit, nb.combatMoves[0].unit], ["damage", null, "R"]);
+  const cyc = parseTurnBreakdown("(a0 b0 c0)", mk(7, [["a0", 0, W], ["b0", 0, Z], ["c0", 0, R]]));
+  assert.deepEqual(cyc.nonCombatMoves.map((m) => [m.unit, m.kind, m.cycle]), [["W", "cycle", [0, 1, 2]], ["Z", "cycle", [0, 1, 2]], ["R", "cycle", [0, 1, 2]]]);
+  assert.equal(parseTurnBreakdown("pass").isPass, true);
+  assert.equal(parseTurnBreakdown("pass  ⟶ end of turn").isPass, true);
+  assert.equal(parseTurnBreakdown(["spare zombie e2", "no spawn a0"]).isPass, true);
+  assert.equal(parseTurnBreakdown("+Z").isPass, false);
+});
+
+test("parseTurnBreakdown: turn-label cycles move simultaneously", () => {
+  const board = mk(7, [["c2", 0, Z], ["c3", 0, K], ["c1", 1, G]]);
+  const b = parseTurnBreakdown("Zc2→c3  Kc3→c2  c2✕c1  ⟶ end of turn", board);
+  const f = b.fates[0];
+  assert.deepEqual([f.targetName, f.kind, f.totalDamage, f.attackers], ["c1", "kill", 5, [c7("c2")]], "the skeleton attacks, not the zombie");
+  assert.deepEqual(b.combatMoves.map((m) => [m.unit, m.fromName, m.toName]), [["K", "c3", "c2"]]);
+  assert.deepEqual(b.nonCombatMoves.map((m) => [m.unit, m.fromName, m.toName, m.kind, m.cycle]), [["Z", "c2", "c3", "cycle", [c7("c2"), c7("c3")]]]);
+});
+
+test("parseTurnBreakdown: shuffled commitments read movers off the start", () => {
+  const board = mk(7, [["c2", 0, Z], ["c3", 0, K], ["c5", 0, R]]);
+  // Chain listed back to front: Zc2→c3 before Kc3→c4.
+  const chain = parseTurnBreakdown(["move c2c3", "move c3c4"], board);
+  assert.deepEqual(chain.nonCombatMoves.map((m) => [m.unit, m.fromName + m.toName]), [["Z", "c2c3"], ["K", "c3c4"]]);
+  // A two-unit ring in either order.
+  for (const labels of [["move c3c2", "move c2c3"], ["move c2c3", "move c3c2"]]) {
+    const r = parseTurnBreakdown(labels, board);
+    const unitAt = (from: string) => r.nonCombatMoves.find((m) => m.fromName === from)?.unit;
+    assert.deepEqual([unitAt("c2"), unitAt("c3")], ["Z", "K"], labels.join(", "));
+  }
+});
+
+test("parseTurnBreakdown: a moving lumbering unit is never a combat move", () => {
+  const board = mk(7, [["b1", 0, Z], ["b0", 0, W], ["c2", 1, W]]);
+  const b = parseTurnBreakdown(["kill warg c2", "move zombie b1c1", "move warg b0b2"], board);
+  assert.deepEqual(b.combatMoves.map((m) => m.unit), ["W"]);
+  assert.deepEqual(b.nonCombatMoves.map((m) => [m.unit, m.fromName + m.toName]), [["Z", "b1c1"]]);
+});
+
+test("labels: ✕ dead is stripped", () => {
+  assert.equal(stripLabelSuffix("kill zombie e2  ✕ dead"), "kill zombie e2");
+  assert.deepEqual(marksOf("kill zombie e2  ✕ dead").kills, [c7("e2")]);
+  const b = parseTurnBreakdown(["kill zombie e2  ✕ dead", "Zc0→d1 ✕ dead"]);
+  assert.deepEqual(b.fates.map((f) => [f.targetName, f.kind]), [["e2", "kill"]]);
+  assert.deepEqual(b.nonCombatMoves.map((m) => m.fromName + m.toName), ["c0d1"]);
+});
+
+test("varCellOf", () => {
+  assert.deepEqual(varCellOf("move zombie c0d1"), { cell: "c0", idx: 2 });
+  assert.deepEqual(varCellOf("kill zombie e2  ⟶ end of turn"), { cell: "e2", idx: 18 });
+  assert.deepEqual(varCellOf("no spawn j9", 10), { cell: "j9", idx: 99 });
+  assert.equal(varCellOf("no spawn j9"), null);
+  assert.equal(varCellOf("pass"), null);
+});
+
+// ── history ─────────────────────────────────────────────────────────────────
+
+test("history: pushAt, push dedupe, 0-based cellName, moveLabel size inference", () => {
+  const s0 = gs(encodeBoard(opening(7)));
+  const s1 = gs(encodeBoard(opening(7)));
+  const s2 = gs(encodeBoard(opening(7)));
+  let h = newHistory(s0);
+  h = push(h, new Uint8Array([0, 1, 2]), s1);
+  assert.equal(h.current, 1);
+  h = pushAt(h, 0, new Uint8Array([0, 3, 4]), s2);
+  assert.equal(h.current, 2);
+  assert.deepEqual(h.nodes.get(0)!.children, [1, 2]);
+  assert.equal(h.nodes.get(2)!.parent, 0);
+  const again = pushAt(h, 0, new Uint8Array([0, 1, 2]), s1);
+  assert.equal(again.current, 1, "an existing child is followed");
+  assert.equal(again.nextId, 3);
+  assert.equal(pushAt(h, 99, new Uint8Array([4]), s1), h, "unknown parent: unchanged");
+  const t = pushAt(h, 1, new Uint8Array([9]), s2, "turn", "Za1→a2");
+  assert.equal(t.nodes.get(3)!.kind, "turn");
+  assert.equal(moveLabel(new Uint8Array([9]), t.nodes.get(3)), "Za1→a2");
+
+  assert.equal(cellName(0), "a0");
+  assert.equal(cellName(48), "g6");
+  assert.equal(cellName(49), "??");
+  assert.equal(cellName(99, 10), "j9");
+  const n10 = { ...h.nodes.get(1)!, state: gs(encodeBoard(opening(10))) };
+  assert.equal(moveLabel(new Uint8Array([0, 77, 99]), n10), "h7–j9");
+  assert.equal(moveLabel(new Uint8Array([0, 77, 99]), undefined, 10), "h7–j9");
+  assert.equal(moveLabel(new Uint8Array([1, 0, 8])), "a0×b1");
+  assert.equal(moveLabel(new Uint8Array([5, 0, 1, 2])), "(a0 b0 c0)");
+  assert.equal(moveLabel(new Uint8Array([3, 2, 10])), "K@d1");
+  assert.equal(moveLabel(new Uint8Array([2, 5])), "+G");
+  assert.equal(moveLabel(new Uint8Array([4])), "end");
+  assert.equal(moveLabel(null), "start");
+});

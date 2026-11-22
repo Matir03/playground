@@ -21,8 +21,8 @@
  * a node can be named in a URL, a key, or a ref without carrying the subtree.
  */
 
-import { N, CELLS } from "./size";
 import { type GameState, Outcome } from "../../gen/playground/game/game_pb";
+import { type BoardSize, detectBoardSize, getBoardSpec } from "./boardModel";
 import { UNITS } from "./units";
 
 export interface HNode {
@@ -72,12 +72,7 @@ function sameMove(a: Uint8Array | null, b: Uint8Array | null): boolean {
 }
 
 /** Record `move` played from `h.current`, and make the result current.
- *
- * Replaying a move that already exists as a child follows it instead of
- * duplicating it — stepping back and playing the same move again should walk
- * the line you already have, not fork a variation identical to it. Any other
- * move from a node that already has children becomes a new variation.
- */
+ *  See `pushAt`. */
 export function push(
   h: History,
   move: Uint8Array,
@@ -85,7 +80,26 @@ export function push(
   kind: "move" | "turn" = "move",
   label?: string,
 ): History {
-  const parent = h.nodes.get(h.current);
+  return pushAt(h, h.current, move, state, kind, label);
+}
+
+/** Record `move` played from node `parentId` (not necessarily current), and
+ *  make the result current. Unknown `parentId`: `h` unchanged.
+ *
+ * Replaying a move that already exists as a child follows it instead of
+ * duplicating it — stepping back and playing the same move again should walk
+ * the line you already have, not fork a variation identical to it. Any other
+ * move from a node that already has children becomes a new variation.
+ */
+export function pushAt(
+  h: History,
+  parentId: number,
+  move: Uint8Array,
+  state: GameState,
+  kind: "move" | "turn" = "move",
+  label?: string,
+): History {
+  const parent = h.nodes.get(parentId);
   if (!parent) return h;
 
   for (const cid of parent.children) {
@@ -95,7 +109,7 @@ export function push(
       // positions, but the server is the authority and a mismatch here would
       // be a bug worth showing rather than hiding behind the cached copy.
       const nodes = new Map(h.nodes);
-      nodes.set(cid, { ...c, state });
+      nodes.set(cid, { ...c, state, label: label ?? c.label });
       return { ...h, nodes, current: cid };
     }
   }
@@ -268,12 +282,10 @@ export function drop(h: History, id: number): History {
 
 // ── move rendering ──────────────────────────────────────────────────────────
 
-const FILES = "abcdefghij";
-
-/** Cell index to a board coordinate, e.g. 0 -> "a1". Row-major over the 7x7. */
-export function cellName(i: number): string {
-  if (i < 0 || i >= CELLS) return "??";
-  return `${FILES[i % N]}${Math.floor(i / N) + 1}`;
+/** Cell index to the engine's 0-based coordinate (`map::cell_name`), e.g.
+ *  0 -> "a0", 48 -> "g6" on the 7x7, 99 -> "j9" on the 10x10. "??" off the board. */
+export function cellName(i: number, n: BoardSize = 7): string {
+  return getBoardSpec(n).cellName(i);
 }
 
 /** A unit's one-letter symbol (Z, S, P, W, G, N), from the shared table
@@ -286,24 +298,27 @@ function unitCh(u: number): string {
 
 /** A move as it should read in the record. Mirrors `MinionsMove` in game.rs;
  *  an unknown encoding renders as its bytes rather than throwing, so a record
- *  written by a newer engine still displays. */
-export function moveLabel(m: Uint8Array | null, n?: HNode): string {
-  if (n?.kind === "turn") return n.label && n.label.length ? n.label : "⟨turn⟩";
+ *  written by a newer engine still displays. `boardN` defaults to the size of
+ *  `nNode`'s position (from its payload length), else 7. */
+export function moveLabel(m: Uint8Array | null, nNode?: HNode, boardN?: BoardSize): string {
+  if (nNode?.kind === "turn") return nNode.label && nNode.label.length ? nNode.label : "⟨turn⟩";
   if (!m || m.length === 0) return "start";
+  const n: BoardSize = boardN ?? (nNode ? detectBoardSize(nNode.state.payload.length) : null) ?? 7;
+  const cell = (i: number) => cellName(i, n);
   switch (m[0]) {
     case 0:
-      return `${cellName(m[1])}–${cellName(m[2])}`;
+      return `${cell(m[1])}–${cell(m[2])}`;
     case 1:
-      return `${cellName(m[1])}×${cellName(m[2])}`;
+      return `${cell(m[1])}×${cell(m[2])}`;
     case 2:
       return `+${unitCh(m[1])}`;
     case 3:
-      return `${unitCh(m[1])}@${cellName(m[2])}`;
+      return `${unitCh(m[1])}@${cell(m[2])}`;
     case 4:
       return "end";
     case 5:
       // A cyclic move: each unit to the next one's cell, in cycle notation.
-      return `(${Array.from(m.subarray(1)).map(cellName).join(" ")})`;
+      return `(${Array.from(m.subarray(1)).map(cell).join(" ")})`;
     default:
       return `[${Array.from(m).join(" ")}]`;
   }

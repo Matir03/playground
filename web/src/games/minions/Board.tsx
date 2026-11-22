@@ -1,33 +1,35 @@
 /**
- * Simplified Minions on one 7×7 hex board. Each seat is a human or the
- * engine's greedy built-in mover; the Rust engine owns the rules and validates
- * every move, so everything computed here is highlighting only.
+ * Live Minions on a 7×7 or 10×10 hex board, detected at runtime from the
+ * payload length (`boardModel.ts`). Each seat is a human, the engine's greedy
+ * mover or the trained net; the Rust engine owns the rules and validates every
+ * move, so everything computed here is highlighting and inspection only.
  *
- * Wire format (must match crates/games/minions/src/game.rs):
- *   GameState.payload = 133 bytes (N=7)
- *     [0,CELLS)        cells   — 0 empty, else 1 + unit + 6*side
- *     [CELLS,2*CELLS)  pstate  — bit0 moved, bit1 attacked, bit2 exhausted, bits3-5 damage
- *     [98,102) money   — 2 × u16 LE
- *     [102,112) reinforcements — side0[5] then side1[5], zombie..ghost
- *     [112,124) nw_hist — 6 × i16 LE (net-worth diff, oldest first)
- *     124 side · 125 phase · [126,128) turn u16 LE · [128,132) ply u32 LE · 132 winner
- *   (offsets shown for N=7; the constants below derive them from `CELLS`)
- *   Move.payload = [0,from,to] move · [1,from,to] attack · [2,unit] buy
- *                  [3,unit,at] spawn · [4] end phase
- *                  [5,c0,c1,...] cyclic move (c0's unit to c1, ..., last to c0)
+ * Wire formats: `boardModel.ts` (state) and `history.ts` `moveLabel` (moves:
+ * `[0,from,to]` move, `[1,from,to]` attack, `[2,unit]` buy, `[3,unit,at]`
+ * spawn, `[4]` end phase, `[5,c0,c1,...]` cyclic move).
  *
  * A *turn* is a sequence of moves, not one move: attack phase (walk and strike
  * with each piece), then spawn phase (buy units, place them next to a
  * spawner), then "End turn". The engine seat is therefore asked for a move once
  * per ply, not once per turn.
+ *
+ * Every request is tied to the record node it was made from: replies are
+ * recorded under that node with `H.pushAt` (never under whatever happens to be
+ * current when they land), analysis replies are dropped once the board has
+ * moved on (`navGen`), and leaving the board aborts the engine's search.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import * as H from "./history";
-import { UNITS, BUYABLE } from "./units";
-import { MoveList } from "./MoveList";
-import { LatticePanel } from "./LatticePanel";
-import { N, CELLS, GRAVEYARD_XY, GRAVEYARDS_TO_WIN } from "./size";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type MutableRefObject,
+  type ReactNode,
+} from "react";
 import { create } from "@bufbuild/protobuf";
 import type { Client } from "@connectrpc/connect";
 import { ConnectError } from "@connectrpc/connect";
@@ -56,6 +58,33 @@ import {
   ForceVisitSchema,
   AddChildSchema,
 } from "../../gen/playground/engine/engine_pb";
+import { useShortcuts } from "../../lib/shortcuts";
+import * as H from "./history";
+import { BUYABLE, SIDE_FILL, UNITS } from "./units";
+import { MoveList } from "./MoveList";
+import { LatticePanel } from "./LatticePanel";
+import { DEFAULT_N } from "./size";
+import {
+  type DecodedBoard,
+  PHASE_ATTACK,
+  attackTargets,
+  canMovePiece,
+  decodeGameState,
+  getBoardSpec,
+  graveyardsHeld,
+  moveTargets,
+  netWorth,
+  pieceSide,
+  pieceUnit,
+  ringTargets,
+  spawnCells,
+  summarizeBoard,
+  threatCells,
+} from "./boardModel";
+import { diffPositions, type PositionDiff } from "./diff";
+import { marksOf } from "./turnLabels";
+import { Piece } from "./TurnBoard";
+import { EconomyHud, TurnBreakdownCard, UnitInspectorCard, VariantBadge } from "./InspectorHud";
 import {
   AnalysisTree,
   KernelMatrix,
@@ -66,199 +95,59 @@ import {
   type SortKey,
 } from "./Analysis";
 import { SearchConfigPanel } from "./SearchConfig";
-import { DEFAULT_TC, TimeControlBar, type ClockView, type SideTC } from "./TimeControl";
+import {
+  DEFAULT_TC,
+  TC_LIMITS,
+  TimeControlBar,
+  clampSetting,
+  sanitizeTC,
+  type ClockView,
+  type SideTC,
+} from "./TimeControl";
+
+// ── compatibility exports ────────────────────────────────────────────────────
+//
+// Other views still import these from here; new code should use `./units`,
+// `./TurnBoard` and `getBoardSpec(d.n)` instead.
+
+export { SIDE_FILL, Piece };
+/** Width of the default-size board's SVG (LatticePanel sizes a column with it). */
+export const SVG_W = getBoardSpec(DEFAULT_N).svgW;
+
+// ── decoding ─────────────────────────────────────────────────────────────────
+
+/** The decoded position of a state (cached per object), or null when its
+ *  payload is not a valid 7×7 / 10×10 state. */
+function safeDecode(st: GameState | null | undefined): DecodedBoard | null {
+  if (!st) return null;
+  try {
+    return decodeGameState(st);
+  } catch {
+    return null;
+  }
+}
 
 /** Whose turn a position is in, which is what the record's turn boundaries
- *  are made of. Module level, so every render shares one function. */
+ *  are made of. Module level, so every render shares one function; decoding
+ *  is cached per GameState. */
 const turnInfo: H.TurnInfo = (st) => {
-  const dd = decode(st.payload);
-  return { turn: dd.turn, side: dd.side };
+  const d = safeDecode(st);
+  return d ? { turn: d.turn, side: d.side } : { turn: 0, side: 0 };
 };
 
-// ── Rules mirror ──────────────────────────────────────────────────────────────
+const errText = (e: unknown) => (e instanceof ConnectError || e instanceof Error ? e.message : String(e));
 
-const PHASE_ATTACK = 0;
+/** A record line of opaque turn encodings as a map key. */
+const lineKey = (line: Uint8Array[]) => line.map((t) => Array.from(t).join(",")).join("|");
 
-const DIRS: [number, number][] = [[-1, 0], [-1, 1], [0, 1], [1, 0], [1, -1], [0, -1]];
-
-const cellX = (i: number) => i % N;
-const cellY = (i: number) => Math.floor(i / N);
-const cellIdx = (x: number, y: number) => y * N + x;
-const cellName = (i: number) => `${String.fromCharCode(97 + cellX(i))}${cellY(i)}`;
-
-function hexDist(a: number, b: number): number {
-  const dx = cellX(a) - cellX(b);
-  const dy = cellY(a) - cellY(b);
-  return Math.max(Math.abs(dx), Math.abs(dy), Math.abs(dx + dy));
+/** A callback with a stable identity that always runs the latest `fn`. */
+function useStableCallback<A extends unknown[], R>(fn: (...a: A) => R): (...a: A) => R {
+  const ref = useRef(fn);
+  ref.current = fn;
+  return useCallback((...a: A) => ref.current(...a), []);
 }
 
-const NEIGHBORS: number[][] = Array.from({ length: CELLS }, (_, i) => {
-  const out: number[] = [];
-  for (const [dx, dy] of DIRS) {
-    const x = cellX(i) + dx;
-    const y = cellY(i) + dy;
-    if (x >= 0 && x < N && y >= 0 && y < N) out.push(cellIdx(x, y));
-  }
-  return out;
-});
-
-export const IS_GRAVEYARD = (() => {
-  const m = new Array<boolean>(CELLS).fill(false);
-  for (const [x, y] of GRAVEYARD_XY) m[cellIdx(x, y)] = true;
-  return m;
-})();
-
-
-interface Decoded {
-  cells: Uint8Array;
-  pstate: Uint8Array;
-  money: [number, number];
-  reinforcements: [number[], number[]];
-  side: number;
-  phase: number;
-  turn: number;
-  winner: number;
-}
-
-// Offsets are derived from the board size rather than written out, so resizing
-// the board cannot leave the UI silently reading the wrong bytes. Field order
-// must match `Minions::encode_state` in crates/games/minions/src/game.rs:
-// cells, pstate, money, reinforcements, nw_hist, side, phase, turn, ply, winner.
-const ADJ_WINDOW = 6;  // must match game::ADJ_WINDOW
-const O_MONEY = 2 * CELLS;
-const O_REINF = O_MONEY + 4;
-const O_NW_HIST = O_REINF + 10;
-const O_SIDE = O_NW_HIST + 2 * ADJ_WINDOW;
-
-export function decode(p: Uint8Array): Decoded {
-  const dv = new DataView(p.buffer, p.byteOffset, p.byteLength);
-  return {
-    cells: p.subarray(0, CELLS),
-    pstate: p.subarray(CELLS, 2 * CELLS),
-    money: [dv.getUint16(O_MONEY, true), dv.getUint16(O_MONEY + 2, true)],
-    reinforcements: [
-      Array.from(p.subarray(O_REINF, O_REINF + 5)),
-      Array.from(p.subarray(O_REINF + 5, O_REINF + 10)),
-    ],
-    side: p[O_SIDE],
-    phase: p[O_SIDE + 1],
-    turn: dv.getUint16(O_SIDE + 2, true),
-    winner: p[O_SIDE + 8],
-  };
-}
-
-const pieceSide = (c: number) => Math.floor((c - 1) / 6);
-const pieceUnit = (c: number) => (c - 1) % 6;
-const hasMoved = (p: number) => (p & 1) !== 0;
-const hasAttacked = (p: number) => (p & 2) !== 0;
-const isExhausted = (p: number) => (p & 4) !== 0;
-const damageOf = (p: number) => (p >> 3) & 7;
-
-function canMovePiece(d: Decoded, i: number): boolean {
-  return (d.pstate[i] & 0b111) === 0;
-}
-
-function canAttackPiece(d: Decoded, i: number): boolean {
-  const p = d.pstate[i];
-  if (isExhausted(p) || hasAttacked(p)) return false;
-  return !(UNITS[pieceUnit(d.cells[i])].lumbering && hasMoved(p));
-}
-
-/** Empty cells reachable within speed; enemies block the path unless flying. */
-function moveTargets(d: Decoded, from: number): number[] {
-  const c = d.cells[from];
-  if (c === 0) return [];
-  const side = pieceSide(c);
-  const u = UNITS[pieceUnit(c)];
-  const seen = new Array<boolean>(CELLS).fill(false);
-  seen[from] = true;
-  let frontier = [from];
-  const out: number[] = [];
-  for (let step = 0; step < u.speed && frontier.length; step++) {
-    const next: number[] = [];
-    for (const cur of frontier) {
-      for (const n of NEIGHBORS[cur]) {
-        if (seen[n]) continue;
-        const occ = d.cells[n];
-        if (occ !== 0 && !u.flying && pieceSide(occ) !== side) continue;
-        seen[n] = true;
-        if (occ === 0) out.push(n);
-        next.push(n);
-      }
-    }
-    frontier = next;
-  }
-  return out;
-}
-
-/** Friendly pieces free to move that the piece on `from` can reach within
- *  its speed (friends are passable): the next steps of a cyclic move. */
-function ringTargets(d: Decoded, from: number): number[] {
-  const c = d.cells[from];
-  if (c === 0 || !canMovePiece(d, from)) return [];
-  const side = pieceSide(c);
-  const u = UNITS[pieceUnit(c)];
-  const seen = new Array<boolean>(CELLS).fill(false);
-  seen[from] = true;
-  let frontier = [from];
-  const out: number[] = [];
-  for (let step = 0; step < u.speed && frontier.length; step++) {
-    const next: number[] = [];
-    for (const cur of frontier) {
-      for (const n of NEIGHBORS[cur]) {
-        if (seen[n]) continue;
-        const occ = d.cells[n];
-        if (occ !== 0 && !u.flying && pieceSide(occ) !== side) continue;
-        seen[n] = true;
-        if (occ !== 0 && pieceSide(occ) === side && canMovePiece(d, n)) out.push(n);
-        next.push(n);
-      }
-    }
-    frontier = next;
-  }
-  return out;
-}
-
-function attackTargets(d: Decoded, from: number): number[] {
-  const c = d.cells[from];
-  if (c === 0 || !canAttackPiece(d, from)) return [];
-  const side = pieceSide(c);
-  const range = UNITS[pieceUnit(c)].range;
-  const out: number[] = [];
-  for (let i = 0; i < CELLS; i++) {
-    const t = d.cells[i];
-    if (t !== 0 && pieceSide(t) !== side && hexDist(from, i) <= range) out.push(i);
-  }
-  return out;
-}
-
-function spawnCells(d: Decoded, side: number): number[] {
-  const seen = new Array<boolean>(CELLS).fill(false);
-  const out: number[] = [];
-  for (let i = 0; i < CELLS; i++) {
-    const c = d.cells[i];
-    // A unit spawned this turn (exhausted) is no spawner until next turn:
-    // spawn chaining is illegal (game.rs `spawn_bb`).
-    if (c === 0 || pieceSide(c) !== side || !UNITS[pieceUnit(c)].spawn || isExhausted(d.pstate[i])) continue;
-    for (const n of NEIGHBORS[i]) {
-      if (d.cells[n] === 0 && !seen[n]) {
-        seen[n] = true;
-        out.push(n);
-      }
-    }
-  }
-  return out;
-}
-
-function graveyardsHeld(d: Decoded, side: number): number {
-  let n = 0;
-  for (let i = 0; i < CELLS; i++) {
-    if (IS_GRAVEYARD[i] && d.cells[i] !== 0 && pieceSide(d.cells[i]) === side) n++;
-  }
-  return n;
-}
-
-// ── Presentation ──────────────────────────────────────────────────────────────
+// ── presentation ─────────────────────────────────────────────────────────────
 
 type Seat = "human" | "solver" | "net";
 const SEAT_LABELS: Record<Seat, string> = {
@@ -274,72 +163,39 @@ const SEAT_PLAYER: Record<"solver" | "net", EnginePlayer> = {
   net: EnginePlayer.EXTERNAL,
 };
 
-const SIDE_NAME = ["Yellow (first)", "Blue (second)"];
-export const SIDE_FILL = ["#e0a72c", "#3f74d8"];
-const SIDE_INK = ["#4a3506", "#ffffff"];
-
-/**
- * A side's net worth: gold plus every unit it owns at cost, on the board and in
- * reinforcements. Mirrors `net_worth` in crates/games/minions/src/game.rs — the
- * cap is adjudicated on this, so the UI has to explain the result in the same
- * terms the engine decided it in.
- */
-function netWorth(d: Decoded, side: number): number {
-  let total = d.money[side];
-  for (const c of d.cells) {
-    if (c !== 0 && pieceSide(c) === side) total += UNITS[pieceUnit(c)].cost;
-  }
-  // Reinforcement slots follow BUYABLE: zombie, skeleton, serpent, warg, ghost,
-  // i.e. unit indices 1..5.
-  d.reinforcements[side].forEach((n, slot) => {
-    total += n * UNITS[slot + 1].cost;
-  });
-  return total;
-}
+const SIDE_LABEL = ["Yellow (first)", "Blue (second)"] as const;
+const SIDE_INK = ["#4a3506", "#ffffff"] as const;
+/** Side colours as text on the dark analysis surface (>= 4.5:1). */
+const SIDE_TEXT_DARK = ["#facc15", "#60a5fa"] as const;
 
 /** Which of the three endings this was, read back off the final position. */
-function endReason(d: Decoded, o: Outcome): string {
-  if (o === Outcome.DRAW)
-    return `turn ${d.turn} cap reached with net worth level at $${netWorth(d, 0)}`;
+function endReason(d: DecodedBoard, o: Outcome): string {
+  if (o === Outcome.DRAW) return `turn ${d.turn} cap reached with net worth level at $${netWorth(d, 0)}`;
   const loser = o === Outcome.FIRST_WINS ? 1 : 0;
-  const necroAlive = Array.from(d.cells).some(
-    (c) => c !== 0 && pieceSide(c) === loser && pieceUnit(c) === 0,
-  );
   const winner = 1 - loser;
-  if (!necroAlive) return `${SIDE_NAME[loser]}'s necromancer was destroyed`;
-  if (graveyardsHeld(d, winner) >= GRAVEYARDS_TO_WIN) {
-    return `${SIDE_NAME[winner]} held ${graveyardsHeld(d, winner)} of the 6 graveyards at the end of ${SIDE_NAME[loser]}'s turn`;
+  const necroAlive = d.cells.some((c) => c !== 0 && pieceSide(c) === loser && !!UNITS[pieceUnit(c)].necromancer);
+  if (!necroAlive) return `${SIDE_LABEL[loser]}'s necromancer was destroyed`;
+  const held = graveyardsHeld(d, winner);
+  // A graveyard win is decided at the end of the loser's turn, so the winner is
+  // to move; anything else at the turn cap was adjudicated on net worth.
+  if (d.side === winner && held >= d.spec.graveyardsToWin) {
+    return `${SIDE_LABEL[winner]} held ${held} of the ${d.spec.graveyardXy.length} graveyards at the end of ${SIDE_LABEL[loser]}'s turn`;
   }
-  return `turn ${d.turn} cap reached — ${SIDE_NAME[winner]} ahead on net worth, $${netWorth(d, winner)} to $${netWorth(d, loser)}`;
+  return `turn ${d.turn} cap reached — ${SIDE_LABEL[winner]} ahead on net worth, $${netWorth(d, winner)} to $${netWorth(d, loser)}`;
 }
 
 function outcomeLabel(o: Outcome): string {
   switch (o) {
-    case Outcome.FIRST_WINS: return "Yellow takes the board";
-    case Outcome.SECOND_WINS: return "Blue takes the board";
-    case Outcome.DRAW: return "Draw — level on net worth at the cap";
-    default: return "";
+    case Outcome.FIRST_WINS:
+      return "Yellow takes the board";
+    case Outcome.SECOND_WINS:
+      return "Blue takes the board";
+    case Outcome.DRAW:
+      return "Draw — level on net worth at the cap";
+    default:
+      return "";
   }
 }
-
-// Flat-top hex layout. Axial (x, y) → pixels with +x running right and +y
-// running straight up, which keeps the engine's six neighbour offsets adjacent:
-// (±1,0) are the up-right/down-left diagonals, (0,±1) are straight up/down, and
-// (+1,-1)/(-1,+1) are the other diagonal pair.
-const R = 21;
-const HEX_H = Math.sqrt(3) * R; // flat-to-flat height of one hex
-const PAD = 10;
-/** Rows of "half-height steps" spanned by the whole rhombus: (N-1)/2 + (N-1). */
-const V_SPAN = (N - 1) / 2 + (N - 1);
-export const px = (i: number) => PAD + R + 1.5 * R * cellX(i);
-export const py = (i: number) => PAD + HEX_H / 2 + HEX_H * (V_SPAN - (cellX(i) / 2 + cellY(i)));
-export const SVG_W = PAD * 2 + 2 * R + 1.5 * R * (N - 1);
-export const SVG_H = PAD * 2 + HEX_H * (V_SPAN + 1);
-
-export const HEX_POINTS = Array.from({ length: 6 }, (_, k) => {
-  const a = (Math.PI / 180) * 60 * k;
-  return `${(R * Math.cos(a)).toFixed(2)},${(R * Math.sin(a)).toFixed(2)}`;
-}).join(" ");
 
 /** A turn being played out on the board to add to the analysis tree. Its moves
  *  go to a scratch game started from `start`, never to the real one. */
@@ -353,58 +209,140 @@ interface Compose {
   atLabels: string[];
 }
 
+interface Walk {
+  line: Uint8Array[];
+  labels: string[];
+  at: AnalyzeResponse;
+}
+
+/** The per-turn clock of a timed match. Lives in a ref: it ticks outside React. */
+interface ClockState {
+  key: string | null;
+  side: number | null;
+  timed: boolean;
+  used: number;
+  since: number | null;
+  /** The human's turn was already ended for running out of time. */
+  expired: boolean;
+}
+const freshClock = (): ClockState => ({ key: null, side: null, timed: false, used: 0, since: null, expired: false });
+
+// ── MinionsBoard ─────────────────────────────────────────────────────────────
+
 export function MinionsBoard({ client }: { client: Client<typeof EngineService> }) {
-  const [handle, setHandle] = useState<GameHandle | null>(null);
-  const [state, setState] = useState<GameState | null>(null);
+  // ── record & server handle ────────────────────────────────────────────────
+  //
+  // Every move that reaches the server is recorded in `hist`, whoever played
+  // it. The tree owns the positions (the position on the board is always the
+  // current node's); `handle` is just whichever one the server happens to be
+  // sitting on, tracked by `handleAt` so a sync can be skipped when it would
+  // be a no-op. The server has no rewind, so moving to an earlier node means
+  // replaying from a fresh game -- `ensureAt` does that, and only when a
+  // position is actually used rather than merely looked at.
+  const [hist, setHistState] = useState<H.History | null>(null);
+  const histRef = useRef<H.History | null>(null);
+  /** Replace the record. Kept in a ref too, so async code reads (and builds
+   *  on) the latest record rather than the one its closure captured. */
+  const commitHist = useCallback((next: H.History | null) => {
+    histRef.current = next;
+    setHistState(next);
+  }, []);
+  const state = hist ? (H.node(hist, hist.current)?.state ?? null) : null;
+
+  const [handle, setHandleState] = useState<GameHandle | null>(null);
+  const handleRef = useRef<GameHandle | null>(null);
+  const setHandle = useCallback((h: GameHandle | null) => {
+    handleRef.current = h;
+    setHandleState(h);
+  }, []);
+  const handleAt = useRef<number | null>(null);
+
   const [firstSeat, setFirstSeat] = useState<Seat>("human");
   const [secondSeat, setSecondSeat] = useState<Seat>("solver");
+  const seatsRef = useRef<[Seat, Seat]>([firstSeat, secondSeat]);
+  seatsRef.current = [firstSeat, secondSeat];
+  const seatOf = (st: GameState): Seat => (st.toMove === Player.FIRST ? seatsRef.current[0] : seatsRef.current[1]);
+
   const [thinking, setThinking] = useState(false);
   /** Bot eval carried across turns so the delta a move caused stays readable.
-   *
-   * Keyed by *game turn*, not ply: a Minions turn is a sequence of actions, so
-   * the engine seat answers many plies per turn and the stats stream arrives
-   * several times within one of them. Only the last value of a turn is kept,
-   * along with the side that produced it — with two engine seats the sign flips
-   * between them, and comparing across sides would be meaningless. */
+   *  Keyed by *game turn*, not ply (the seat answers many plies per turn), and
+   *  by side: `bestValue` is from the mover's perspective. */
   const [evalTurn, setEvalTurn] = useState<{ turn: number; side: number; value: number } | null>(null);
   const [prevEval, setPrevEval] = useState<{ turn: number; side: number; value: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusyState] = useState(false);
+  const busyRef = useRef(false);
+  const setBusy = useCallback((v: boolean) => {
+    busyRef.current = v;
+    setBusyState(v);
+  }, []);
+  const [syncing, setSyncing] = useState(false);
 
-  // ── Analysis mode ──────────────────────────────────────────────────────────
+  // ── analysis ──────────────────────────────────────────────────────────────
   //
-  // Looking without playing. `analysis` is the search on the game's current
+  // Looking without playing. `session` is the search on the record's current
   // position; `walk` is the variation being viewed, which never touches the
-  // game — the engine applies it to a copy and the board just renders what
-  // comes back.
+  // game — the engine applies it to a copy and the board renders what comes
+  // back.
   const [analysisOn, setAnalysisOn] = useState(false);
   // The lattice player's searches (engine started with --lattice-net): shown
   // whenever that engine answers, unless hidden.
   const [latticeAvail, setLatticeAvail] = useState(false);
   const [latticeHidden, setLatticeHidden] = useState(false);
   useEffect(() => {
-    fetch("/latapi/last")
+    const ac = new AbortController();
+    fetch("/latapi/last", { signal: ac.signal })
       .then((r) => setLatticeAvail(r.ok))
-      .catch(() => setLatticeAvail(false));
+      .catch(() => {
+        if (!ac.signal.aborted) setLatticeAvail(false);
+      });
+    return () => ac.abort();
   }, []);
   const latticeOn = latticeAvail && !latticeHidden;
-  // Which of self-play's two searches to analyse with. Both run under the
-  // engine's search config (the panel in the analysis view), which starts as
-  // self-play's recorded search.
+  // Which of self-play's two searches to analyse with; both run under the
+  // engine's search config (the panel in the analysis view).
   const [fast, setFast] = useState(false);
   // The search is a session the engine keeps, so it can be stepped a few
   // simulations at a time, steered down lines, and given turns by hand; every
   // request hands back the whole tree, which replaces the one shown.
-  const [session, setSession] = useState<{ id: bigint; res: AnalyzeResponse } | null>(null);
+  const [session, setSessionState] = useState<{ id: bigint; res: AnalyzeResponse } | null>(null);
+  const sessionRef = useRef(session);
+  const setSession = useCallback((s: { id: bigint; res: AnalyzeResponse } | null) => {
+    sessionRef.current = s;
+    setSessionState(s);
+  }, []);
   const analysis = session?.res ?? null;
   /** What the engine said about the last session request, when anything. */
   const [note, setNote] = useState<string | null>(null);
   const [compose, setCompose] = useState<Compose | null>(null);
-  const [analysing, setAnalysing] = useState(false);
-  const [walk, setWalk] = useState<{ line: Uint8Array[]; labels: string[]; at: AnalyzeResponse } | null>(null);
+  const composeRef = useRef(compose);
+  composeRef.current = compose;
+  const [analysingCount, setAnalysingCount] = useState(0);
+  const analysing = analysingCount > 0;
+  const [walk, setWalk] = useState<Walk | null>(null);
+  /** Bumped (and the controller aborted) whenever the walked line changes or
+   *  is put away, so a superseded `showLine` reply never lands. */
+  const walkGen = useRef(0);
+  const walkAbort = useRef(new AbortController());
+  const bumpWalk = useCallback(() => {
+    walkGen.current++;
+    walkAbort.current.abort();
+    walkAbort.current = new AbortController();
+  }, []);
+  const clearWalk = useCallback(() => {
+    bumpWalk();
+    setWalk(null);
+  }, [bumpWalk]);
+  /** Positions of walked lines, so a variation's last turn can be broken down
+   *  against the position it was played from. Reset with the session. */
+  const walkCache = useRef(new Map<string, GameState>());
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [sort, setSort] = useState<SortKey>("visits");
+  const [treeFilter, setTreeFilter] = useState("");
   const [overlay, setOverlay] = useState<"none" | "hex0" | "hex1">("none");
+  /** One session request at a time: a second would race the first and the
+   *  older tree could land last and overwrite the newer one. */
+  const sessionBusy = useRef(false);
 
   /** Attack phase: the selected piece. Spawn phase: the unit picked to place. */
   const [selected, setSelected] = useState<number | null>(null);
@@ -414,147 +352,204 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
   const [ring, setRing] = useState<number[]>([]);
   const [spawnUnit, setSpawnUnit] = useState<number | null>(null);
 
-  const engineTurnRef = useRef<string | null>(null);
+  // Board overlays.
+  const [showCoords, setShowCoords] = useState(false);
+  const [showDiff, setShowDiff] = useState(true);
+  const [showThreats, setShowThreats] = useState(false);
+  const [showSpawns, setShowSpawns] = useState(false);
 
-  // ── Record ────────────────────────────────────────────────────────────────
-  //
-  // Every move that reaches the server is recorded here, whoever played it.
-  // The tree owns the positions; `handle` is just whichever one the server
-  // happens to be sitting on, tracked by `handleAt` so a sync can be skipped
-  // when it would be a no-op. The server has no rewind, so moving to an
-  // earlier node means replaying from a fresh game -- `ensureAt` does that,
-  // and only when a position is actually used rather than merely looked at.
-  const [hist, setHist] = useState<H.History | null>(null);
-  const handleAt = useRef<number | null>(null);
   /** Suspends the engine seat without leaving analysis or losing the record.
    *  An in-flight search is aborted too, or "pause" would only take effect
    *  after the move it was meant to stop. */
   const [paused, setPaused] = useState(false);
   const engineAbort = useRef<AbortController | null>(null);
-  /** The game, record position and seats as of the latest render: an engine move is applied only if they are still
-   *  what its search started from (2026-11-10: a move searched on a game that was replaced, re-seated or moved on
-   *  landed in the new game's record but on the old server game, so record and server diverged and the next replay --
-   *  any undo -- hit "move is not legal"). */
-  const liveRef = useRef({ handleId: "", node: -1, seats: "" });
-  liveRef.current = { handleId: handle?.handleId ?? "", node: hist ? hist.current : -1, seats: `${firstSeat}/${secondSeat}` };
-  const [syncing, setSyncing] = useState(false);
+  const engineTurnRef = useRef<string | null>(null);
+  /** Bumped to make the engine seat search again after the server diverged. */
+  const [engineKick, setEngineKick] = useState(0);
 
-  // ── Timed match ───────────────────────────────────────────────────────────
+  // ── request lifetimes ─────────────────────────────────────────────────────
+
+  const unmounted = useRef(false);
+  /** Bumped whenever the position on the board changes (navigation, a move
+   *  landing, a new game): analysis replies started before are discarded. */
+  const navGen = useRef(0);
+  /** Aborted with every `navGen` bump, so superseded analysis requests stop. */
+  const viewAbort = useRef(new AbortController());
+  const gameSeq = useRef(0);
+  const invalidateView = useCallback(() => {
+    navGen.current++;
+    viewAbort.current.abort();
+    viewAbort.current = new AbortController();
+  }, []);
+  /** Count one analysis request in flight; returns its end. */
+  const beginAnalysis = useCallback(() => {
+    setAnalysingCount((n) => n + 1);
+    let done = false;
+    return () => {
+      if (done || unmounted.current) return;
+      done = true;
+      setAnalysingCount((n) => Math.max(0, n - 1));
+    };
+  }, []);
+  const dropAnalysis = useCallback(() => {
+    setSession(null);
+    clearWalk();
+    setExpanded(new Set());
+    walkCache.current = new Map();
+  }, [setSession, clearWalk]);
+
+  // ── timed match ───────────────────────────────────────────────────────────
   //
   // A fixed time per turn for each side. The turn on the clock is the one
   // whose number is on the board at the tip; each side's first turn is
   // untimed (the net plays it at the warm-up visit count). The clock lives in
-  // a ref (it ticks outside React); `setTick` re-renders the faces.
+  // a ref and only `ClockPanel` re-renders as it ticks.
   const [tcOn, setTcOn] = useState(false);
-  const [tc, setTc] = useState<[SideTC, SideTC]>([DEFAULT_TC, DEFAULT_TC]);
-  const [warmup, setWarmup] = useState(800);
-  const [, setTick] = useState(0);
-  const clock = useRef({
-    key: null as string | null,
-    side: null as number | null,
-    timed: false,
-    used: 0,
-    since: null as number | null,
-    /** The human's turn was already ended for running out of time. */
-    expired: false,
-  });
+  const [tc, setTcState] = useState<[SideTC, SideTC]>([DEFAULT_TC, DEFAULT_TC]);
+  const setTc = useCallback((t: [SideTC, SideTC]) => setTcState([sanitizeTC(t[0]), sanitizeTC(t[1])]), []);
+  const [warmup, setWarmupState] = useState(800);
+  const setWarmup = useCallback((v: number) => setWarmupState(clampSetting(v, TC_LIMITS.warmup, 800)), []);
+  const clock = useRef<ClockState>(freshClock());
   const netCfgKey = useRef<string | null>(null);
   const savedCfg = useRef<{ n1: number; secs: number; inflight: number } | null>(null);
   const tcRef = useRef({ on: tcOn, tc, warmup });
   tcRef.current = { on: tcOn, tc, warmup };
   const resetClock = useCallback(() => {
-    clock.current = { key: null, side: null, timed: false, used: 0, since: null, expired: false };
+    clock.current = freshClock();
     netCfgKey.current = null;
+  }, []);
+  const restoreCfg = useCallback(() => {
+    const b = savedCfg.current;
+    if (!b || ![b.n1, b.secs, b.inflight].every((v) => typeof v === "number" && Number.isFinite(v))) return Promise.resolve();
+    return fetch(`/latapi/config?n1=${b.n1}&secs=${b.secs}&inflight=${b.inflight}`).then(
+      () => undefined,
+      () => undefined,
+    );
   }, []);
   /** On: remember the panel's search budget (each net turn then sets its
    *  own); off: put it back. */
   const toggleTc = useCallback(
     async (on: boolean) => {
       if (on) {
-        savedCfg.current = await fetch("/latapi/config").then((r) => (r.ok ? r.json() : null)).catch(() => null);
+        savedCfg.current = await fetch("/latapi/config")
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null);
         resetClock();
-      } else if (savedCfg.current) {
-        const b = savedCfg.current;
-        await fetch(`/latapi/config?n1=${b.n1}&secs=${b.secs}&inflight=${b.inflight}`).catch(() => null);
+      } else {
+        await restoreCfg();
       }
       setTcOn(on);
     },
-    [resetClock],
+    [resetClock, restoreCfg],
   );
+
+  useEffect(() => {
+    unmounted.current = false;
+    viewAbort.current = new AbortController();
+    return () => {
+      // Leaving the board: stop the engine's search (a net seat may otherwise
+      // keep searching for up to half an hour) and every analysis request,
+      // and give the lattice engine its own budget back.
+      unmounted.current = true;
+      engineAbort.current?.abort();
+      viewAbort.current.abort();
+      if (tcRef.current.on) void restoreCfg();
+    };
+  }, [restoreCfg]);
+
+  // ── game lifecycle & navigation ───────────────────────────────────────────
+
+  const leaveRing = useCallback(() => {
+    setRingMode(false);
+    setRing([]);
+  }, []);
 
   const newGame = useCallback(async () => {
     engineAbort.current?.abort();
     engineTurnRef.current = null;
+    invalidateView();
+    const seq = ++gameSeq.current;
     setError(null);
     setBusy(true);
     setEvalTurn(null);
     setPrevEval(null);
     setSelected(null);
     setSpawnUnit(null);
+    setCompose(null);
+    setNote(null);
+    leaveRing();
+    dropAnalysis();
     try {
       const h = await client.newGame(create(NewGameRequestSchema, { gameId: GameId.MINIONS }));
-      setHandle(h);
       const st = await client.getState(h);
-      setState(st);
-      setHist(H.newHistory(st));
+      if (unmounted.current || seq !== gameSeq.current) return;
+      setHandle(h);
       handleAt.current = 0;
+      commitHist(H.newHistory(st));
+      invalidateView();
     } catch (e) {
-      setError(e instanceof ConnectError ? e.message : String(e));
+      if (!unmounted.current) setError(errText(e));
     } finally {
       setBusy(false);
     }
-  }, [client]);
+  }, [client, commitHist, dropAnalysis, invalidateView, leaveRing, setBusy, setHandle]);
 
   useEffect(() => {
     void newGame();
   }, [newGame]);
 
-  const seatToMove = (s: GameState): Seat => (s.toMove === Player.FIRST ? firstSeat : secondSeat);
-
   /** Move the board to a recorded position.
    *
    * Purely local: the state came back from the server when the move was played
    * and is kept verbatim, so browsing never waits on a round trip. The handle
-   * is left where it was and re-synced only if the position gets used. Any
-   * variation being walked in the analyser is dropped, since it was rooted at
-   * the position we just left. */
+   * is left where it was and re-synced only if the position gets used. A turn
+   * being composed is never silently thrown away: navigation is refused with a
+   * note until it is finished or cancelled. */
   const goto = useCallback(
     (id: number) => {
-      if (!hist) return;
+      const h = histRef.current;
+      if (!h) return;
+      const c = composeRef.current;
+      if (c && c.moves.length > 0) {
+        setNote("Finish or cancel the turn being added before leaving this position (cancel is next to it).");
+        return;
+      }
       // Whole turns are the only places to stop; anything else snaps back to
       // the start of the turn it sits in.
-      const to = H.isStop(hist, id, turnInfo) ? id : H.turnStart(hist, id, turnInfo);
-      const n = H.node(hist, to);
-      if (!n) return;
-      setHist({ ...hist, current: to });
-      setState(n.state);
+      const to = H.isStop(h, id, turnInfo) ? id : H.turnStart(h, id, turnInfo);
+      if (!H.node(h, to)) return;
+      setCompose(null);
+      if (to === h.current) {
+        clearWalk();
+        return;
+      }
+      commitHist({ ...h, current: to });
+      invalidateView();
+      dropAnalysis();
       setSelected(null);
       setSpawnUnit(null);
-      setCompose(null);
-      setWalk(null);
-      setSession(null);
-      setExpanded(new Set());
+      setRing([]);
     },
-    [hist],
+    [clearWalk, commitHist, dropAnalysis, invalidateView],
   );
-
-  /** Arrow keys walk the record. Skipped while a text field has focus, so the
-   *  search config's inputs still take arrow keys as arrow keys. */
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
-      const t = e.target as HTMLElement | null;
-      if (t && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA")) return;
-      if (!hist) return;
-      const to =
-        e.key === "ArrowLeft" ? H.prevId(hist, hist.current, turnInfo) : H.nextId(hist, hist.current, turnInfo);
-      if (to === null) return;
-      goto(to);
-      e.preventDefault();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [hist, goto]);
+  const goPrev = useCallback(() => {
+    const h = histRef.current;
+    const to = h ? H.prevId(h, h.current, turnInfo) : null;
+    if (to !== null) goto(to);
+  }, [goto]);
+  const goNext = useCallback(() => {
+    const h = histRef.current;
+    const to = h ? H.nextId(h, h.current, turnInfo) : null;
+    if (to !== null) goto(to);
+  }, [goto]);
+  const goStart = useCallback(() => {
+    const h = histRef.current;
+    if (h) goto(h.root);
+  }, [goto]);
+  const goEnd = useCallback(() => {
+    const h = histRef.current;
+    if (h) goto(H.tipOf(h, h.current));
+  }, [goto]);
 
   const atTip = !!hist && hist.current === H.tipOf(hist, hist.current);
   const canBack = !!hist && H.prevId(hist, hist.current, turnInfo) !== null;
@@ -567,218 +562,309 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
   /** Bring the server to `id`, replaying from a fresh game when it must.
    *
    * Cheap in the common case -- playing on at the tip leaves the handle where
-   * it already is. Stepping back and playing there is the expensive one, and
-   * it is a full replay because the engine holds one position per handle and
-   * cannot rewind. Returns the handle to use, or null if the sync failed;
-   * callers must not fall back to the stale handle, which is pointing at a
-   * different position entirely. */
+   * it already is. Concurrent calls share one replay: the same target joins
+   * the replay in flight, a different one waits for it. Returns the handle to
+   * use, or null if the sync failed; callers must not fall back to the stale
+   * handle, which is pointing at a different position entirely. */
+  const syncRef = useRef<{ game: number; id: number; p: Promise<GameHandle | null> } | null>(null);
   const ensureAt = useCallback(
     async (id: number): Promise<GameHandle | null> => {
-      if (!hist) return null;
-      if (handle && handleAt.current === id) return handle;
-      setSyncing(true);
-      try {
-        const h = await client.newGame(create(NewGameRequestSchema, { gameId: GameId.MINIONS }));
-        for (const step of H.pathMoves(hist, id)) {
-          if (step.kind === "turn") {
-            await client.applyTurn(create(ApplyTurnRequestSchema, { handle: h, turn: step.move }));
-          } else {
-            await client.applyMove(
-              create(ApplyMoveRequestSchema, {
-                handle: h,
-                move: create(MoveSchema, { gameId: GameId.MINIONS, payload: step.move }),
-              }),
-            );
+      // Record node ids restart with every game: a replay is only joined, and
+      // its handle only kept, within the game that asked for it.
+      const gseq = gameSeq.current;
+      for (;;) {
+        const inflight = syncRef.current;
+        if (!inflight) break;
+        if (inflight.game === gseq && inflight.id === id) return inflight.p;
+        await inflight.p.catch(() => null);
+        if (gseq !== gameSeq.current) return null;
+      }
+      if (gseq !== gameSeq.current) return null;
+      const h0 = handleRef.current;
+      if (h0 && handleAt.current === id) return h0;
+      const record = histRef.current;
+      if (!record || !record.nodes.has(id)) return null;
+      const steps = H.pathMoves(record, id);
+      const p = (async () => {
+        setSyncing(true);
+        try {
+          const h = await client.newGame(create(NewGameRequestSchema, { gameId: GameId.MINIONS }));
+          for (const step of steps) {
+            if (step.kind === "turn") {
+              await client.applyTurn(create(ApplyTurnRequestSchema, { handle: h, turn: step.move }));
+            } else {
+              await client.applyMove(
+                create(ApplyMoveRequestSchema, {
+                  handle: h,
+                  move: create(MoveSchema, { gameId: GameId.MINIONS, payload: step.move }),
+                }),
+              );
+            }
           }
+          if (unmounted.current || gseq !== gameSeq.current) return null;
+          setHandle(h);
+          handleAt.current = id;
+          return h;
+        } catch (e) {
+          if (!unmounted.current && gseq === gameSeq.current) setError(`could not sync the engine to this position: ${errText(e)}`);
+          return null;
+        } finally {
+          if (!unmounted.current) setSyncing(false);
         }
-        setHandle(h);
-        handleAt.current = id;
-        return h;
-      } catch (e) {
-        setError(e instanceof ConnectError ? e.message : String(e));
-        return null;
+      })();
+      syncRef.current = { game: gseq, id, p };
+      try {
+        return await p;
       } finally {
-        setSyncing(false);
+        if (syncRef.current?.p === p) syncRef.current = null;
       }
     },
-    [client, handle, hist],
+    [client, setHandle],
   );
+
+  /** Record `move`, played from node `parentId`, with the server's reply.
+   *
+   * The board follows the new node only when nothing navigated since the
+   * request was made (`gen`); otherwise the move is still recorded where it
+   * belongs and the view stays put. A parent that no longer exists (dropped
+   * while the request was in flight) records nothing and forgets where the
+   * handle is, so the next use replays. `via` is the handle the move was
+   * applied on: `handleAt` only follows it if it is still the live handle (a
+   * concurrent replay to another node may have replaced it). */
+  const record = useCallback(
+    (
+      parentId: number,
+      move: Uint8Array,
+      next: GameState,
+      gen: number,
+      via: GameHandle,
+      kind: "move" | "turn" = "move",
+      label?: string,
+    ): { id: number; followed: boolean } | null => {
+      const live = handleRef.current === via;
+      const h = histRef.current;
+      if (!h || !h.nodes.has(parentId)) {
+        if (live) handleAt.current = null;
+        return null;
+      }
+      const after = H.pushAt(h, parentId, move, next, kind, label);
+      const id = after.current;
+      if (live) handleAt.current = id;
+      const followed = gen === navGen.current;
+      commitHist(followed ? after : { ...after, current: h.current });
+      if (followed) {
+        invalidateView();
+        dropAnalysis();
+      }
+      return { id, followed };
+    },
+    [commitHist, dropAnalysis, invalidateView],
+  );
+
+  /** Whether a reply for game `gseq`, applied on `via`, arrived after a new
+   *  game started: it must not be recorded (node ids restart per game), and
+   *  `via`, if still live, is no longer where the record says. */
+  const staleGame = useCallback((gseq: number, via: GameHandle | null): boolean => {
+    if (gseq === gameSeq.current) return false;
+    if (via && handleRef.current === via) handleAt.current = null;
+    return true;
+  }, []);
 
   const sendMove = useCallback(
     async (payload: Uint8Array) => {
-      if (!hist) return;
+      const h0 = histRef.current;
+      if (!h0 || busyRef.current) return;
+      const parentId = h0.current;
+      const gen = navGen.current;
+      const gseq = gameSeq.current;
       setError(null);
       setBusy(true);
       try {
-        const h = await ensureAt(hist.current);
-        if (!h) return;
+        const h = await ensureAt(parentId);
+        if (!h || staleGame(gseq, null)) return;
         const next = await client.applyMove(
           create(ApplyMoveRequestSchema, {
             handle: h,
             move: create(MoveSchema, { gameId: GameId.MINIONS, payload }),
           }),
         );
-        setState(next);
-        setHist((cur) => {
-          if (!cur) return cur;
-          const after = H.push(cur, payload, next);
-          handleAt.current = after.current;
-          return after;
-        });
-        setSelected(null);
-        // One action puts the board partway through a turn, where nothing the
-        // analyser showed applies any more.
-        setSession(null);
-        setWalk(null);
-        setExpanded(new Set());
+        if (unmounted.current || staleGame(gseq, h)) return;
+        if (record(parentId, payload, next, gen, h)?.followed) setSelected(null);
       } catch (e) {
-        setError(e instanceof ConnectError ? e.message : String(e));
+        if (!unmounted.current) setError(errText(e));
       } finally {
         setBusy(false);
       }
     },
-    [client, hist, ensureAt],
+    [client, ensureAt, record, setBusy, staleGame],
   );
 
+  // ── engine seat ───────────────────────────────────────────────────────────
+  //
   // The engine seat answers one *action* at a time, so this fires once per ply
-  // until the turn passes back. Mirrors amazons/Board.tsx.
+  // until the turn passes back. It plays only at the tip of the line being
+  // viewed, never in analysis mode or while paused, and always from the record
+  // node it started on: the handle is synced there first (it may have been
+  // moved by an analysis replay), and the reply is recorded under it.
   useEffect(() => {
-    if (!handle || !state) return;
-    // Analysis mode suspends the engine seat. The whole point is to look at a
-    // position without committing to it, and a seat that keeps answering would
-    // move the game out from under the analysis being read.
-    if (analysisOn) return;
-    // Paused is separate from analysis: it stops the seat while leaving the
-    // board, the record and the analyser exactly as they are.
-    if (paused) return;
-    // Only ever play on at the tip of the line being viewed. Parked on an
-    // earlier node, an engine seat would append moves to a position the user
-    // is reading, which is the one thing browsing must not do.
-    if (hist && hist.current !== H.tipOf(hist, hist.current)) return;
+    if (!hist || !state) return;
+    if (analysisOn || paused) return;
+    if (hist.current !== H.tipOf(hist, hist.current)) return;
     if (state.outcome !== Outcome.IN_PROGRESS) return;
-    const mover = seatToMove(state);
+    const mover = seatOf(state);
     if (mover === "human") return;
 
-    const tag = `${handle.handleId}:${state.ply}`;
+    const parentId = hist.current;
+    const seats = `${firstSeat}/${secondSeat}`;
+    const tag = `${parentId}:${seats}`;
     if (engineTurnRef.current === tag) return;
     engineTurnRef.current = tag;
-    const start = { handleId: handle.handleId, node: hist ? hist.current : -1, seats: `${firstSeat}/${secondSeat}` };
+    const gen = navGen.current;
+    const gseq = gameSeq.current;
     const moved = () => {
-      const l = liveRef.current;
-      return l.handleId !== start.handleId || l.node !== start.node || l.seats !== start.seats;
+      const h = histRef.current;
+      return unmounted.current || !h || h.current !== parentId || `${seatsRef.current[0]}/${seatsRef.current[1]}` !== seats;
     };
-
     const fromPly = state.ply;
-    (async () => {
+    const { turn, side } = turnInfo(state);
+
+    void (async () => {
       setThinking(true);
       setError(null);
+      engineAbort.current?.abort();
       const ac = new AbortController();
       engineAbort.current = ac;
-      await new Promise((r) => setTimeout(r, 60));
-      // Timed match: the net's budget for this turn, set once at its start
-      // (the seat searches at the turn's first action and queues the rest).
-      if (tcRef.current.on && mover === "net") {
-        const d0 = decode(state.payload);
-        const key = String(d0.turn);
-        if (netCfgKey.current !== key) {
-          netCfgKey.current = key;
-          const t = tcRef.current.tc[d0.side];
-          const c = clock.current;
-          let q: string;
-          if (d0.turn < 2) q = `n1=${tcRef.current.warmup}&secs=0`;
-          else if (t.mode === "visits") q = `n1=${t.visits}&secs=0`;
-          else {
-            const used = c.used + (c.since !== null ? Date.now() - c.since : 0);
-            q = `secs=${Math.max(0.2, t.secs - used / 1000).toFixed(2)}`;
-          }
-          await fetch(`/latapi/config?${q}&inflight=${t.inflight}`).catch(() => null);
-        }
-      }
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          let chosen: Move | undefined;
-          try {
-            for await (const prog of client.requestMove(
-              create(RequestMoveRequestSchema, {
-                handle,
-                player: SEAT_PLAYER[mover],
-                budget: create(SearchBudgetSchema, {
-                  maxMillis: mover === "net" ? 20000 : 1000,
-                }),
-              }),
-              // The lattice seat searches a fixed visit count, however long
-              // that takes (minutes at large counts): only a hung engine
-              // should time out.
-              { signal: AbortSignal.any([ac.signal, AbortSignal.timeout(mover === "net" ? 1800000 : 30000)]) },
-            )) {
-              if (prog.kind.case === "stats") {
-                const st = prog.kind.value;
-                const dec = decode(state.payload);
-                const { turn, side } = dec;
-                setEvalTurn((cur) => {
-                  if (cur && (cur.turn !== turn || cur.side !== side)) setPrevEval(cur);
-                  return { turn, side, value: st.bestValue };
-                });
-              }
-              else if (prog.kind.case === "chosen") chosen = prog.kind.value;
+      try {
+        await new Promise((r) => setTimeout(r, 60));
+        if (ac.signal.aborted || moved()) return;
+        const handle = await ensureAt(parentId);
+        if (!handle || ac.signal.aborted || moved() || staleGame(gseq, null)) return;
+        // Timed match: the net's budget for this turn, set once at its start
+        // (the seat searches at the turn's first action and queues the rest).
+        if (tcRef.current.on && mover === "net") {
+          const key = String(turn);
+          if (netCfgKey.current !== key) {
+            netCfgKey.current = key;
+            const t = sanitizeTC(tcRef.current.tc[side]);
+            const c = clock.current;
+            let q: string;
+            if (turn < 2) q = `n1=${clampSetting(tcRef.current.warmup, TC_LIMITS.warmup, 800)}&secs=0`;
+            else if (t.mode === "visits") q = `n1=${t.visits}&secs=0`;
+            else {
+              const used = c.used + (c.since !== null ? Date.now() - c.since : 0);
+              q = `secs=${Math.max(0.2, t.secs - used / 1000).toFixed(2)}`;
             }
-          } catch (streamErr) {
-            if (!chosen) throw streamErr;
+            await fetch(`/latapi/config?${q}&inflight=${t.inflight}`, { signal: ac.signal }).catch(() => null);
           }
-          if (ac.signal.aborted) break;
-          if (moved()) {
-            // the game moved on under the search: drop its move, and let the seat search again if it is to move
-            if (engineTurnRef.current === tag) engineTurnRef.current = null;
-            break;
+        }
+        for (let attempt = 0; attempt < 3; attempt++) {
+          let chosen: Move | undefined;
+          let applying = false;
+          try {
+            try {
+              for await (const prog of client.requestMove(
+                create(RequestMoveRequestSchema, {
+                  handle,
+                  player: SEAT_PLAYER[mover],
+                  budget: create(SearchBudgetSchema, { maxMillis: mover === "net" ? 20000 : 1000 }),
+                }),
+                // The lattice seat searches a fixed visit count, however long
+                // that takes (minutes at large counts): only a hung engine
+                // should time out.
+                { signal: AbortSignal.any([ac.signal, AbortSignal.timeout(mover === "net" ? 1800000 : 30000)]) },
+              )) {
+                if (prog.kind.case === "stats") {
+                  const value = prog.kind.value.bestValue;
+                  setEvalTurn((cur) => {
+                    if (cur && (cur.turn !== turn || cur.side !== side)) setPrevEval(cur);
+                    return { turn, side, value };
+                  });
+                } else if (prog.kind.case === "chosen") chosen = prog.kind.value;
+              }
+            } catch (streamErr) {
+              if (!chosen) throw streamErr;
+            }
+            if (ac.signal.aborted) return;
+            if (moved()) {
+              // The game moved on under the search: drop its move, and let the
+              // seat search again if it is to move.
+              if (engineTurnRef.current === tag) engineTurnRef.current = null;
+              return;
+            }
+            if (!chosen) throw new Error("engine returned no move");
+            applying = true;
+            const next = await client.applyMove(create(ApplyMoveRequestSchema, { handle, move: chosen }), {
+              signal: AbortSignal.any([ac.signal, AbortSignal.timeout(30000)]),
+            });
+            if (unmounted.current || staleGame(gseq, handle)) return;
+            record(parentId, chosen.payload, next, gen, handle);
+            return;
+          } catch (e) {
+            if (ac.signal.aborted || moved() || staleGame(gseq, handle)) {
+              // An abandoned ApplyMove may still have landed: the handle's
+              // position is unknown, so the next use replays.
+              if (applying && handleRef.current === handle) handleAt.current = null;
+              return;
+            }
+            const cur = await client.getState(handle, { signal: AbortSignal.timeout(8000) }).catch(() => null);
+            if (cur && cur.ply > fromPly) {
+              if (chosen && cur.ply === fromPly + 1) {
+                // The move landed and only the reply was lost: record it, so
+                // the record and the server agree.
+                if (!staleGame(gseq, handle)) record(parentId, chosen.payload, cur, gen, handle);
+              } else {
+                // The server moved on in a way the record cannot account for:
+                // forget where the handle is (the next use replays the record)
+                // and let the seat search again.
+                if (handleRef.current === handle) handleAt.current = null;
+                if (engineTurnRef.current === tag) engineTurnRef.current = null;
+                setEngineKick((k) => k + 1);
+              }
+              return;
+            }
+            if (attempt === 2) setError(errText(e));
           }
-          if (!chosen) throw new Error("engine returned no move");
-          const next = await client.applyMove(
-            create(ApplyMoveRequestSchema, { handle, move: chosen }),
-            { signal: AbortSignal.timeout(30000) },
-          );
-          setState(next);
-          setHist((cur) => {
-            if (!cur) return cur;
-            const after = H.push(cur, chosen!.payload, next);
-            handleAt.current = after.current;
-            return after;
-          });
-          break;
-        } catch (e) {
-          if (ac.signal.aborted || moved()) break;
-          const cur = await client.getState(handle, { signal: AbortSignal.timeout(8000) }).catch(() => null);
-          if (cur && cur.ply > fromPly) {
-            setState(cur);
-            break;
-          }
-          if (attempt === 2) setError(e instanceof ConnectError ? e.message : String(e));
+        }
+      } finally {
+        if (engineAbort.current === ac) {
+          engineAbort.current = null;
+          if (!unmounted.current) setThinking(false);
         }
       }
-      if (engineAbort.current === ac) engineAbort.current = null;
-      setThinking(false);
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
     // `analysisOn` belongs here: leaving analysis must let the seat resume on
-    // the position the game is actually in, and without the dependency the
-    // effect would not re-run until something else changed.
-  }, [handle, state, firstSeat, secondSeat, client, analysisOn, paused, hist]);
+    // the position the game is actually in.
+  }, [hist, state, firstSeat, secondSeat, client, analysisOn, paused, engineKick, ensureAt, record, staleGame]);
 
+  // ── clock bookkeeping ─────────────────────────────────────────────────────
+
+  const tipLive = !!state && state.outcome === Outcome.IN_PROGRESS && atTip;
+  const stateTurn = state ? turnInfo(state) : null;
   // A new turn number puts that turn on the clock.
-  const tipLive = !!state && state.outcome === Outcome.IN_PROGRESS && !!hist && hist.current === H.tipOf(hist, hist.current);
   useEffect(() => {
     if (!tcOn || !state || !tipLive) return;
-    const d0 = decode(state.payload);
-    const key = String(d0.turn);
+    const { turn, side } = turnInfo(state);
+    const key = String(turn);
     const c = clock.current;
-    if (c.key === key) return;
-    const seat = d0.side === 0 ? firstSeat : secondSeat;
+    const seat = side === 0 ? firstSeat : secondSeat;
+    const timed = turn >= 2 && !(seat === "net" && tc[side].mode === "visits");
+    if (c.key === key) {
+      // Same turn, but the time control or the seats changed under it.
+      c.timed = timed;
+      return;
+    }
     c.key = key;
-    c.side = d0.side;
+    c.side = side;
     c.used = 0;
     c.since = null;
     c.expired = false;
-    c.timed = d0.turn >= 2 && !(seat === "net" && tc[d0.side].mode === "visits");
+    c.timed = timed;
   }, [tcOn, state, tipLive, tc, firstSeat, secondSeat]);
+  // A new budget applies from the net's next turn start: let it be set again.
+  useEffect(() => {
+    netCfgKey.current = null;
+  }, [tc, warmup]);
   // The clock runs only while the game is being played at its tip.
   const clockRunning = tcOn && !paused && !analysisOn && tipLive;
   useEffect(() => {
@@ -789,65 +875,65 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
       c.since = null;
     }
   }, [clockRunning, state]);
-  /** A human out of time: end the turn as it stands (end phase until the
-   *  side to move changes). */
-  const endTurnNow = useCallback(async () => {
-    if (!hist || !state) return;
-    const side0 = decode(state.payload).side;
-    const h = await ensureAt(hist.current);
-    if (!h) return;
-    let cur = state;
+
+  /** A human out of time: end the turn as it stands (end phase until the side
+   *  to move changes). Reads the latest record, waits out a move in flight,
+   *  and reports a failure instead of dropping it. */
+  const endTurnAt = useStableCallback(async (expiredKey: string | null): Promise<void> => {
+    if (unmounted.current) return;
+    if (busyRef.current) {
+      // Retry for the same expired turn only: never the next one.
+      setTimeout(() => void endTurnAt(expiredKey), 250);
+      return;
+    }
+    const h0 = histRef.current;
+    const st = h0 ? H.node(h0, h0.current)?.state : undefined;
+    if (!h0 || !st || st.outcome !== Outcome.IN_PROGRESS) return;
+    if (h0.current !== H.tipOf(h0, h0.current) || seatOf(st) !== "human") return;
+    if (!tcRef.current.on || expiredKey === null || String(turnInfo(st).turn) !== expiredKey) return;
+    if (clock.current.key !== expiredKey) return;
+    const side0 = turnInfo(st).side;
+    let parentId = h0.current;
+    let gen = navGen.current;
+    const gseq = gameSeq.current;
+    setBusy(true);
     setSelected(null);
     setSpawnUnit(null);
-    for (let i = 0; i < 3 && cur.outcome === Outcome.IN_PROGRESS && decode(cur.payload).side === side0; i++) {
-      const payload = new Uint8Array([4]);
-      const next = await client.applyMove(
-        create(ApplyMoveRequestSchema, { handle: h, move: create(MoveSchema, { gameId: GameId.MINIONS, payload }) }),
-      );
-      cur = next;
-      setState(next);
-      setHist((hh) => {
-        if (!hh) return hh;
-        const after = H.push(hh, payload, next);
-        handleAt.current = after.current;
-        return after;
-      });
-    }
-  }, [client, hist, state, ensureAt]);
-  const endTurnRef = useRef(endTurnNow);
-  endTurnRef.current = endTurnNow;
-  useEffect(() => {
-    if (!tcOn) return;
-    const id = setInterval(() => {
-      const c = clock.current;
-      if (c.side !== null && c.timed && !c.expired && c.since !== null) {
-        const seat = c.side === 0 ? firstSeat : secondSeat;
-        const left = tcRef.current.tc[c.side].secs * 1000 - c.used - (Date.now() - c.since);
-        if (left <= 0 && seat === "human") {
-          c.expired = true;
-          void endTurnRef.current();
-        }
+    leaveRing();
+    try {
+      const h = await ensureAt(parentId);
+      if (!h || staleGame(gseq, null)) return;
+      let cur = st;
+      for (let i = 0; i < 3 && cur.outcome === Outcome.IN_PROGRESS && turnInfo(cur).side === side0; i++) {
+        const payload = new Uint8Array([4]);
+        const next = await client.applyMove(
+          create(ApplyMoveRequestSchema, { handle: h, move: create(MoveSchema, { gameId: GameId.MINIONS, payload }) }),
+        );
+        if (unmounted.current || staleGame(gseq, h)) return;
+        const r = record(parentId, payload, next, gen, h);
+        if (!r) return;
+        parentId = r.id;
+        if (r.followed) gen = navGen.current;
+        cur = next;
       }
-      setTick((x) => x + 1);
-    }, 200);
-    return () => clearInterval(id);
-  }, [tcOn, firstSeat, secondSeat]);
-  const clockView = ((): ClockView => {
-    const c = clock.current;
-    const left: [number, number] = [tc[0].secs * 1000, tc[1].secs * 1000];
-    if (c.side !== null && c.timed) left[c.side] -= c.used + (c.since !== null ? Date.now() - c.since : 0);
-    const turn = state ? decode(state.payload).turn : 0;
-    const visits = (s: number) => (s === 0 ? firstSeat : secondSeat) === "net" && tc[s].mode === "visits";
-    const timed = (s: number) => (c.side === s ? c.timed : turn + 1 >= 2 && !visits(s));
-    return { left, running: clockRunning ? c.side : null, timed: [timed(0), timed(1)] };
-  })();
+    } catch (e) {
+      if (!unmounted.current && gseq === gameSeq.current) setError(`could not end the turn on time: ${errText(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  });
+  /** The clock ran out: end the turn that was on it when it did. */
+  const endTurnNow = useStableCallback(() => void endTurnAt(clock.current.key));
 
-  // The board shows the variation when one is being walked, and the game
-  // otherwise. Rendering the walked position rather than overlaying arrows on
-  // the real one is the whole point of analysis mode: you see the position the
+  // ── the position on the board ─────────────────────────────────────────────
+  //
+  // The board shows the turn being composed, else the variation being walked,
+  // else the game. Rendering the walked position rather than overlaying arrows
+  // on the real one is the point of analysis mode: you see the position the
   // numbers describe.
   const shownState = compose?.state ?? walk?.at.state ?? state;
-  const d = useMemo(() => (shownState ? decode(shownState.payload) : null), [shownState]);
+  const d = useMemo(() => safeDecode(shownState), [shownState]);
+  const summary = useMemo(() => (d ? summarizeBoard(d) : null), [d]);
 
   /** Aux for whatever position is on the board; none for a turn being composed,
    *  which no net has seen. */
@@ -857,165 +943,190 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
   const nodeInfo = shownNode === undefined ? undefined : analysis?.nodes[shownNode];
   /** The value head here, before any search. */
   const netValue = nodeInfo?.priorValue ?? walk?.at.value;
-  /** The search's value here: at the root, what the search reports (candidates
-   *  weighted by the visits PUCT chose); down a line, the node's mean. */
-  const searchValue = walk
-    ? nodeInfo && nodeInfo.totalVisits > 0
-      ? nodeInfo.value
-      : undefined
-    : analysis?.value;
+  /** The search's value here: at the root, what the search reports; down a
+   *  line, the node's mean. */
+  const searchValue = walk ? (nodeInfo && nodeInfo.totalVisits > 0 ? nodeInfo.value : undefined) : analysis?.value;
   /** Turns can be added only where the tree has an evaluated node. */
   const canAddHere = !!nodeInfo && nodeInfo.priorValue !== undefined && !nodeInfo.terminal;
+
+  // ── analysis requests ─────────────────────────────────────────────────────
 
   /** Put a variation on the board: the position after `line`, and what the
    *  nets say about it. Never searches -- the tree comes from the session. */
   const showLine = useCallback(
     async (line: Uint8Array[], labels: string[]) => {
-      if (!hist || !H.isBoundary(hist, hist.current, turnInfo)) return;
+      const h0 = histRef.current;
+      if (!h0 || !H.isBoundary(h0, h0.current, turnInfo)) return;
       if (line.length === 0) {
-        setWalk(null);
+        clearWalk();
         return;
       }
-      setAnalysing(true);
+      bumpWalk();
+      const wgen = walkGen.current;
+      const wsignal = walkAbort.current.signal;
+      const gen = navGen.current;
+      const signal = viewAbort.current.signal;
+      const at = h0.current;
+      const current = () => !unmounted.current && gen === navGen.current && wgen === walkGen.current;
+      const end = beginAnalysis();
       setError(null);
       try {
-        // `line` walks forward from the handle, which is where the session is
-        // rooted.
-        const h = await ensureAt(hist.current);
-        if (!h) return;
-        const res = await client.analyze(
-          create(AnalyzeRequestSchema, { handle: h, line, evalOnly: true, fast }),
-          { signal: AbortSignal.timeout(120000) },
-        );
+        // `line` walks forward from the handle, which is where the session is rooted.
+        const h = await ensureAt(at);
+        if (!h || !current()) return;
+        const res = await client.analyze(create(AnalyzeRequestSchema, { handle: h, line, evalOnly: true, fast }), {
+          signal: AbortSignal.any([signal, wsignal, AbortSignal.timeout(120000)]),
+        });
+        if (!current()) return;
+        if (res.state) walkCache.current.set(lineKey(line), res.state);
         setWalk({ line, labels, at: res });
       } catch (err) {
-        setError(err instanceof ConnectError ? err.message : String(err));
+        if (current()) setError(errText(err));
       } finally {
-        setAnalysing(false);
+        end();
       }
     },
-    [client, hist, ensureAt, fast],
+    [beginAnalysis, bumpWalk, clearWalk, client, ensureAt, fast],
   );
 
   /** Start a session on the position the record is at. `simulations` 0 runs
    *  the configured budget; 1 only expands the root, for running by hand. */
   const startSession = useCallback(
     async (simulations: number) => {
-      if (!hist || !H.isBoundary(hist, hist.current, turnInfo)) return;
-      setAnalysing(true);
+      const h0 = histRef.current;
+      if (!h0 || !H.isBoundary(h0, h0.current, turnInfo)) return;
+      const gen = navGen.current;
+      const signal = viewAbort.current.signal;
+      const at = h0.current;
+      const end = beginAnalysis();
       setError(null);
       setNote(null);
       setCompose(null);
       try {
-        // Rooted wherever the board is, including an earlier node or a
-        // variation, so the server has to be brought there first.
-        const h = await ensureAt(hist.current);
-        if (!h) return;
+        const h = await ensureAt(at);
+        if (!h || gen !== navGen.current) return;
         const res = await client.session(
           // No budget, candidate count or kernel of its own: the engine's
           // search config decides all of them.
           create(SessionRequestSchema, { handle: h, fast, op: { case: "simulations", value: simulations } }),
-          { signal: AbortSignal.timeout(300000) },
+          { signal: AbortSignal.any([signal, AbortSignal.timeout(300000)]) },
         );
+        if (unmounted.current || gen !== navGen.current) return;
+        walkCache.current = new Map();
         setSession(res.analysis ? { id: res.session, res: res.analysis } : null);
-        setWalk(null);
+        clearWalk();
         setExpanded(new Set());
       } catch (err) {
-        setError(err instanceof ConnectError ? err.message : String(err));
+        if (!unmounted.current && gen === navGen.current) setError(errText(err));
       } finally {
-        setAnalysing(false);
+        end();
       }
     },
-    [client, hist, ensureAt, fast],
+    [beginAnalysis, clearWalk, client, ensureAt, fast, setSession],
   );
 
-  /** One request to the running session. */
+  /** One request to the running session; refused while another is in flight. */
   const sessionOp = useCallback(
     async (op: SessionRequest["op"]): Promise<SessionResponse | null> => {
-      if (!session) return null;
-      setAnalysing(true);
+      const s = sessionRef.current;
+      if (!s) return null;
+      if (sessionBusy.current) {
+        setNote("The search is still answering the previous request.");
+        return null;
+      }
+      sessionBusy.current = true;
+      const gen = navGen.current;
+      const signal = viewAbort.current.signal;
+      const end = beginAnalysis();
       setError(null);
       try {
-        const res = await client.session(
-          create(SessionRequestSchema, { session: session.id, op }),
-          { signal: AbortSignal.timeout(300000) },
-        );
+        const res = await client.session(create(SessionRequestSchema, { session: s.id, op }), {
+          signal: AbortSignal.any([signal, AbortSignal.timeout(300000)]),
+        });
+        if (unmounted.current || gen !== navGen.current || sessionRef.current?.id !== s.id) return null;
         if (res.analysis) setSession({ id: res.session, res: res.analysis });
         setNote(res.note || null);
         return res;
       } catch (err) {
-        setError(err instanceof ConnectError ? err.message : String(err));
+        if (!unmounted.current && gen === navGen.current) setError(errText(err));
         return null;
       } finally {
-        setAnalysing(false);
+        sessionBusy.current = false;
+        end();
       }
     },
-    [client, session],
+    [beginAnalysis, client, setSession],
   );
 
   const step = (n: number) => void sessionOp({ case: "simulations", value: n });
-  const forceVisit = (line: Uint8Array[]) =>
-    void sessionOp({ case: "force", value: create(ForceVisitSchema, { line }) });
+  const forceVisit = useCallback(
+    (line: Uint8Array[]) => void sessionOp({ case: "force", value: create(ForceVisitSchema, { line }) }),
+    [sessionOp],
+  );
 
   /** Start playing a turn on the board, to add under the node on the board. */
   const startCompose = useCallback(async () => {
     const start = walk?.at.state ?? analysis?.state;
-    if (!session || !start) return;
+    if (!sessionRef.current || !start || busyRef.current) return;
+    const gen = navGen.current;
+    const wgen = walkGen.current;
+    const sid = sessionRef.current.id;
     setError(null);
     setNote(null);
     setBusy(true);
     try {
       // A scratch game from the position on the board: the engine checks each
       // action as it is played, and the real game never sees them.
-      const h = await client.newGame(
-        create(NewGameRequestSchema, { gameId: GameId.MINIONS, initialState: start }),
-      );
+      const h = await client.newGame(create(NewGameRequestSchema, { gameId: GameId.MINIONS, initialState: start }));
       const st = await client.getState(h);
+      // The board (or the session) moved on while the scratch game started.
+      if (unmounted.current || gen !== navGen.current || wgen !== walkGen.current || sessionRef.current?.id !== sid) return;
       setCompose({ handle: h, start: st, state: st, moves: [], at: walk?.line ?? [], atLabels: walk?.labels ?? [] });
       setSelected(null);
       setSpawnUnit(null);
     } catch (err) {
-      setError(err instanceof ConnectError ? err.message : String(err));
+      if (!unmounted.current) setError(errText(err));
     } finally {
       setBusy(false);
     }
-  }, [client, session, analysis, walk]);
+  }, [client, analysis, walk, setBusy]);
 
   const composeMove = useCallback(
     async (payload: Uint8Array) => {
-      if (!compose) return;
+      const c = composeRef.current;
+      if (!c || busyRef.current) return;
       setError(null);
       setBusy(true);
       try {
         const next = await client.applyMove(
           create(ApplyMoveRequestSchema, {
-            handle: compose.handle,
+            handle: c.handle,
             move: create(MoveSchema, { gameId: GameId.MINIONS, payload }),
           }),
         );
-        setCompose((c) => c && { ...c, state: next, moves: [...c.moves, payload] });
+        if (unmounted.current) return;
+        setCompose((cur) => (cur && cur.handle === c.handle ? { ...cur, state: next, moves: [...cur.moves, payload] } : cur));
         setSelected(null);
       } catch (err) {
-        setError(err instanceof ConnectError ? err.message : String(err));
+        if (!unmounted.current) setError(errText(err));
       } finally {
         setBusy(false);
       }
     },
-    [client, compose],
+    [client, setBusy],
   );
 
   /** Take back the composed turn's last action: the engine cannot rewind a
    *  game, so this is a fresh scratch game replayed without it. */
   const composeUndo = useCallback(async () => {
-    if (!compose || compose.moves.length === 0) return;
+    const c = composeRef.current;
+    if (!c || c.moves.length === 0 || busyRef.current) return;
     setError(null);
     setBusy(true);
     try {
-      const moves = compose.moves.slice(0, -1);
-      const h = await client.newGame(
-        create(NewGameRequestSchema, { gameId: GameId.MINIONS, initialState: compose.start }),
-      );
-      let st = compose.start;
+      const moves = c.moves.slice(0, -1);
+      const h = await client.newGame(create(NewGameRequestSchema, { gameId: GameId.MINIONS, initialState: c.start }));
+      let st = c.start;
       for (const payload of moves) {
         st = await client.applyMove(
           create(ApplyMoveRequestSchema, {
@@ -1024,14 +1135,15 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
           }),
         );
       }
-      setCompose({ ...compose, handle: h, state: st, moves });
+      if (unmounted.current) return;
+      setCompose((cur) => (cur && cur.handle === c.handle ? { ...cur, handle: h, state: st, moves } : cur));
       setSelected(null);
     } catch (err) {
-      setError(err instanceof ConnectError ? err.message : String(err));
+      if (!unmounted.current) setError(errText(err));
     } finally {
       setBusy(false);
     }
-  }, [client, compose]);
+  }, [client, setBusy]);
 
   // A composed turn goes into the tree the moment it ends -- the side to move
   // changes, or the game does -- and the board then shows where it leads, with
@@ -1039,16 +1151,12 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
   useEffect(() => {
     if (!compose || compose.moves.length === 0) return;
     const ended =
-      decode(compose.state.payload).side !== decode(compose.start.payload).side ||
-      compose.state.outcome !== Outcome.IN_PROGRESS;
+      turnInfo(compose.state).side !== turnInfo(compose.start).side || compose.state.outcome !== Outcome.IN_PROGRESS;
     if (!ended) return;
     const c = compose;
     setCompose(null);
     void (async () => {
-      const res = await sessionOp({
-        case: "add",
-        value: create(AddChildSchema, { at: c.at, moves: c.moves }),
-      });
+      const res = await sessionOp({ case: "add", value: create(AddChildSchema, { at: c.at, moves: c.moves }) });
       const added = res?.added;
       const nodes = res?.analysis?.nodes;
       if (!added || !nodes) return;
@@ -1059,74 +1167,77 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     })();
   }, [compose, sessionOp, showLine]);
 
-  /** Play a root candidate for real, then re-root the analysis on the result.
-   *
-   * Distinct from walking a line: that reads a position the game is not in,
-   * this advances the game. The re-analysis is a full search, not `eval_only`,
-   * because the new position is now the one being studied. */
+  /** Play a root candidate for real, then let the new position become the
+   *  root. Recorded as a `turn` node: committing from the analyser off an
+   *  earlier position is exactly how a variation gets made, and the replay
+   *  has to know this one needs ApplyTurn rather than ApplyMove. */
   const commitTurn = useCallback(
     async (turn: Uint8Array, label?: string) => {
-      if (!hist || !H.isBoundary(hist, hist.current, turnInfo)) return;
-      setAnalysing(true);
+      const h0 = histRef.current;
+      if (!h0 || !H.isBoundary(h0, h0.current, turnInfo)) return;
+      const parentId = h0.current;
+      const gen = navGen.current;
+      const gseq = gameSeq.current;
+      const end = beginAnalysis();
       setError(null);
       try {
-        const h = await ensureAt(hist.current);
-        if (!h) return;
-        const next = await client.applyTurn(
-          create(ApplyTurnRequestSchema, { handle: h, turn }),
-          { signal: AbortSignal.timeout(30000) },
-        );
-        setState(next);
-        // Recorded as a `turn` node: committing from the analyser off an
-        // earlier position is exactly how a variation gets made, and the
-        // replay has to know this one needs ApplyTurn rather than ApplyMove.
-        setHist((cur) => {
-          if (!cur) return cur;
-          const after = H.push(cur, turn, next, "turn", label);
-          handleAt.current = after.current;
-          return after;
+        const h = await ensureAt(parentId);
+        if (!h || staleGame(gseq, null)) return;
+        const next = await client.applyTurn(create(ApplyTurnRequestSchema, { handle: h, turn }), {
+          signal: AbortSignal.timeout(30000),
         });
-        setWalk(null);
-        setExpanded(new Set());
-        setSession(null);
-        // The engine seat stays suspended while analysis is on, so this does
-        // not hand the game to it — the new position simply becomes the root.
-        setSelected(null);
-        setSpawnUnit(null);
+        if (unmounted.current || staleGame(gseq, h)) return;
+        if (record(parentId, turn, next, gen, h, "turn", label)?.followed) {
+          setSelected(null);
+          setSpawnUnit(null);
+        }
       } catch (err) {
-        setError(err instanceof ConnectError ? err.message : String(err));
+        if (!unmounted.current) setError(errText(err));
       } finally {
-        setAnalysing(false);
+        end();
       }
     },
-    [client, hist, ensureAt],
+    [beginAnalysis, client, ensureAt, record, staleGame],
   );
+
+  // ── playing on the board ──────────────────────────────────────────────────
+
   const inProgress = state?.outcome === Outcome.IN_PROGRESS;
-  const humanTurn = !!state && inProgress && seatToMove(state) === "human" && !busy && !thinking;
+  const humanTurn = !!state && inProgress && seatOf(state) === "human" && !busy && !thinking;
   /** Whether the position on the board is still being played. */
   const boardLive = compose ? compose.state.outcome === Outcome.IN_PROGRESS : inProgress;
   /** Board clicks play: into the composed turn while composing, and into the
    *  game on a human's turn -- but not while a variation is on the board, which
    *  is not the position the game is in. */
-  const canAct = compose ? boardLive && !busy : humanTurn && !walk;
+  const canAct = (compose ? boardLive && !busy : humanTurn && !walk) && !!d;
   const act = (payload: Uint8Array) => void (compose ? composeMove(payload) : sendMove(payload));
 
   /** Take back the last action of the turn being played -- never past the
-   *  turn's start, so only before "end turn" hands it over. The action leaves
-   *  the record; the server is re-synced by replay on the next move. */
+   *  turn's start, so only before "end turn" hands it over. */
   const curNode = hist ? H.node(hist, hist.current) : undefined;
   const canUndo =
-    !!hist && !!curNode && curNode.parent !== null && curNode.kind === "move" && atTip && !busy && !compose &&
-    !H.isBoundary(hist, hist.current, turnInfo) && state != null && seatToMove(state) === "human";
+    !!hist &&
+    !!curNode &&
+    curNode.parent !== null &&
+    curNode.kind === "move" &&
+    atTip &&
+    !busy &&
+    !compose &&
+    !H.isBoundary(hist, hist.current, turnInfo) &&
+    state != null &&
+    seatOf(state) === "human";
   const undo = useCallback(() => {
-    if (!hist || !canUndo || !curNode || curNode.parent === null) return;
-    const p = H.node(hist, curNode.parent);
-    if (!p) return;
-    setHist(H.drop(hist, curNode.id));
-    setState(p.state);
+    const h = histRef.current;
+    if (!h || !canUndo || !curNode || curNode.parent === null) return;
+    const after = H.drop(h, curNode.id);
+    if (handleAt.current !== null && !after.nodes.has(handleAt.current)) handleAt.current = null;
+    commitHist(after);
+    invalidateView();
     setSelected(null);
     setSpawnUnit(null);
-  }, [hist, canUndo, curNode]);
+    setRing([]);
+  }, [canUndo, curNode, commitHist, invalidateView]);
+
   /** Take back whole turns: to the start of the human's turn being played,
    *  or (at a turn's start) of their previous turn, dropping the engine's
    *  reply. A search in flight is abandoned; the server re-syncs by replay on
@@ -1137,20 +1248,19 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     while (id !== null) {
       const n = H.node(hist, id);
       if (!n) return null;
-      if (H.isBoundary(hist, id, turnInfo) && seatToMove(n.state) === "human") return id;
+      if (H.isBoundary(hist, id, turnInfo) && seatOf(n.state) === "human") return id;
       id = n.parent;
     }
     return null;
   })();
   const takeBack = useCallback(() => {
-    if (!hist || takeBackTarget === null) return;
-    const target = H.node(hist, takeBackTarget);
-    if (!target) return;
+    const h = histRef.current;
+    if (!h || takeBackTarget === null || !H.node(h, takeBackTarget)) return;
     // The child of the target on the path to the current node.
-    let id = hist.current;
+    let id = h.current;
     let child: number | null = null;
     while (id !== takeBackTarget) {
-      const n = H.node(hist, id);
+      const n = H.node(h, id);
       if (!n || n.parent === null) return;
       child = id;
       id = n.parent;
@@ -1158,34 +1268,59 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     if (child === null) return;
     engineAbort.current?.abort();
     engineTurnRef.current = null;
-    setHist(H.drop(hist, child));
-    setState(target.state);
+    netCfgKey.current = null;
+    const after = H.drop(h, child);
+    if (handleAt.current !== null && !after.nodes.has(handleAt.current)) handleAt.current = null;
+    commitHist(after);
+    invalidateView();
+    dropAnalysis();
     setSelected(null);
     setSpawnUnit(null);
-  }, [hist, takeBackTarget]);
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === "z") {
-        const t = e.target as HTMLElement | null;
-        if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA")) return;
-        undo();
-        e.preventDefault();
+    setRing([]);
+  }, [takeBackTarget, commitHist, invalidateView, dropAnalysis]);
+
+  const onPromote = useCallback(
+    (id: number) => {
+      const h = histRef.current;
+      if (h) commitHist(H.promote(h, id));
+    },
+    [commitHist],
+  );
+  const onDrop = useCallback(
+    (id: number) => {
+      const h = histRef.current;
+      if (!h) return;
+      const dropped = H.drop(h, id);
+      // Dropping a variation can leave `current` on its branch point, which
+      // may sit partway through a turn.
+      const after = {
+        ...dropped,
+        current: H.isStop(dropped, dropped.current, turnInfo) ? dropped.current : H.turnStart(dropped, dropped.current, turnInfo),
+      };
+      // The handle may have been sitting inside the subtree just removed;
+      // forget it so the next use resyncs.
+      if (handleAt.current !== null && !after.nodes.has(handleAt.current)) handleAt.current = null;
+      if (after.current !== h.current) {
+        invalidateView();
+        dropAnalysis();
       }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [undo]);
+      commitHist(after);
+    },
+    [commitHist, dropAnalysis, invalidateView],
+  );
 
   // Highlights for the current selection.
   const moveSet = useMemo(
-    () => new Set(d && selected != null && d.phase === PHASE_ATTACK && canMovePiece(d, selected) ? moveTargets(d, selected) : []),
+    () =>
+      new Set(d && selected != null && d.phase === PHASE_ATTACK && canMovePiece(d, selected) ? moveTargets(d, selected) : []),
     [d, selected],
   );
   const attackSet = useMemo(
     () => new Set(d && selected != null && d.phase === PHASE_ATTACK ? attackTargets(d, selected) : []),
     [d, selected],
   );
-  const spawnHeld = d && spawnUnit != null ? d.reinforcements[d.side][spawnUnit - 1] : 0;
+  const slotOf = (u: number) => BUYABLE.indexOf(u);
+  const spawnHeld = d && spawnUnit != null ? (d.reinforcements[d.side][slotOf(spawnUnit)] ?? 0) : 0;
   const spawnSet = useMemo(
     () => new Set(d && d.phase !== PHASE_ATTACK && spawnUnit != null && spawnHeld > 0 ? spawnCells(d, d.side) : []),
     [d, spawnUnit, spawnHeld],
@@ -1201,846 +1336,1276 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     if (spawnUnit != null && spawnHeld === 0) setSpawnUnit(null);
   }, [spawnUnit, spawnHeld]);
 
-  const onCell = (i: number) => {
-    if (!canAct || !d) return;
-    if (d.phase === PHASE_ATTACK && ringMode) {
-      if (!ringNext.has(i)) return;
-      if (ring.length >= 2 && i === ring[0]) {
-        act(new Uint8Array([5, ...ring]));
-        leaveRing();
-        return;
-      }
-      setRing([...ring, i]);
-      return;
-    }
-    if (d.phase === PHASE_ATTACK) {
-      if (moveSet.has(i) && selected != null) {
-        act(new Uint8Array([0, selected, i]));
-        return;
-      }
-      if (attackSet.has(i) && selected != null) {
-        act(new Uint8Array([1, selected, i]));
-        return;
-      }
-      const c = d.cells[i];
-      setSelected(c !== 0 && pieceSide(c) === d.side ? i : null);
-    } else if (spawnUnit != null && spawnSet.has(i)) {
-      act(new Uint8Array([3, spawnUnit, i]));
-    }
-  };
-
-  const endPhase = () => act(new Uint8Array([4]));
-
   /** The cells that extend (or close) the ring being built. */
   const ringNext = useMemo(() => {
     if (!d || !ringMode || d.phase !== PHASE_ATTACK) return new Set<number>();
     if (ring.length === 0) {
-      return new Set(Array.from({ length: CELLS }, (_, i) => i).filter((i) => d.cells[i] !== 0 && pieceSide(d.cells[i]) === d.side && canMovePiece(d, i)));
+      const out = new Set<number>();
+      for (let i = 0; i < d.spec.cells; i++) if (d.cells[i] !== 0 && pieceSide(d.cells[i]) === d.side && canMovePiece(d, i)) out.add(i);
+      return out;
     }
-    const nx = ringTargets(d, ring[ring.length - 1]).filter((i) => !ring.includes(i) || (i === ring[0] && ring.length >= 2));
-    return new Set(nx);
+    return new Set(ringTargets(d, ring[ring.length - 1]).filter((i) => !ring.includes(i) || (i === ring[0] && ring.length >= 2)));
   }, [d, ringMode, ring]);
-  const leaveRing = () => {
-    setRingMode(false);
-    setRing([]);
-  };
   useEffect(() => {
     // A position change (a move played, undone, or browsed) ends the ring.
     setRing([]);
-  }, [state]);
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const t = e.target as HTMLElement | null;
-      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")) return;
-      if (e.key === "Escape") leaveRing();
-      else if ((e.key === "c" || e.key === "C") && !e.ctrlKey && !e.metaKey) {
-        setRing([]);
-        setRingMode((v) => !v);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+  }, [shownState]);
+  const toggleRing = useCallback(() => {
+    setRing([]);
+    setRingMode((v) => !v);
   }, []);
+
+  /** A board click. True when it played or selected something; false leaves
+   *  the click to the inspector (which pins the hex). */
+  const onCell = useStableCallback((i: number): boolean => {
+    if (!canAct || !d) return false;
+    if (d.phase === PHASE_ATTACK && ringMode) {
+      if (!ringNext.has(i)) return false;
+      if (ring.length >= 2 && i === ring[0]) {
+        act(new Uint8Array([5, ...ring]));
+        leaveRing();
+        return true;
+      }
+      setRing([...ring, i]);
+      return true;
+    }
+    if (d.phase === PHASE_ATTACK) {
+      if (selected != null && moveSet.has(i)) {
+        act(new Uint8Array([0, selected, i]));
+        return true;
+      }
+      if (selected != null && attackSet.has(i)) {
+        act(new Uint8Array([1, selected, i]));
+        return true;
+      }
+      const c = d.cells[i];
+      if (c !== 0 && pieceSide(c) === d.side) {
+        setSelected(selected === i ? null : i);
+        return true;
+      }
+      setSelected(null);
+      return false;
+    }
+    if (spawnUnit != null && spawnSet.has(i)) {
+      act(new Uint8Array([3, spawnUnit, i]));
+      return true;
+    }
+    return false;
+  });
+
+  const endPhase = () => act(new Uint8Array([4]));
   const buy = (u: number) => act(new Uint8Array([2, u]));
+  /** Stop the engine seat's search in flight and forget it was started, so
+   *  the seat searches afresh once it may play again. */
+  const stopEngine = useCallback(() => {
+    engineAbort.current?.abort();
+    engineTurnRef.current = null;
+  }, []);
+  const togglePause = useCallback(() => {
+    setPaused((v) => {
+      if (!v) stopEngine();
+      return !v;
+    });
+  }, [stopEngine]);
+  /** Analysis suspends the engine seat; a search already running would land
+   *  its move under the analysis and throw it away, so it is stopped too. */
+  const enterAnalysis = useCallback(() => {
+    stopEngine();
+    setAnalysisOn(true);
+  }, [stopEngine]);
+
+  // ── diff & turn breakdown ─────────────────────────────────────────────────
+  //
+  // What the board is compared against: the turn being composed against its
+  // start; a walked variation against the analysis root (the breakdown is of
+  // its last turn, against the position that turn was played from); the
+  // record against the start of the turn that led here.
+  const diffCtx = useMemo(() => {
+    if (!showDiff || !d) return null;
+    const notEnd = (m: Uint8Array | null) => !(m && m[0] === 4);
+    if (compose) {
+      const prev = safeDecode(compose.start);
+      const labels = compose.moves.filter(notEnd).map((m) => H.moveLabel(m, undefined, d.n));
+      return { prev, board: prev, labels, exact: true, title: "Turn being added" };
+    }
+    if (walk && analysis) {
+      const k = walk.line.length;
+      const parent = k === 1 ? analysis.state : walkCache.current.get(lineKey(walk.line.slice(0, -1)));
+      return {
+        prev: safeDecode(analysis.state),
+        board: safeDecode(parent),
+        labels: walk.labels.slice(-1),
+        exact: k === 1,
+        title: k === 1 ? "Candidate turn" : `Variation, turn ${k} (diff from the analysis root)`,
+      };
+    }
+    if (!hist) return null;
+    const from = H.prevId(hist, hist.current, turnInfo);
+    const fromNode = from === null ? undefined : H.node(hist, from);
+    if (!fromNode) return null;
+    const path = H.path(hist, hist.current);
+    const steps = path.slice(path.findIndex((n) => n.id === fromNode.id) + 1);
+    const labels = steps.filter((n) => n.kind === "turn" || notEnd(n.move)).map((n) => H.moveLabel(n.move, n, d.n));
+    const prev = safeDecode(fromNode.state);
+    const done = H.isBoundary(hist, hist.current, turnInfo);
+    return { prev, board: prev, labels, exact: true, title: done ? "Last turn" : "This turn so far" };
+    // walkCache is a ref read alongside `walk`, which changes with it.
+  }, [showDiff, d, compose, walk, analysis, hist]);
+  const diff: PositionDiff | null = useMemo(() => {
+    if (!diffCtx?.prev || !d) return null;
+    return diffPositions(diffCtx.prev, d, diffCtx.exact && diffCtx.labels.length ? marksOf(diffCtx.labels, d.n) : undefined);
+  }, [diffCtx, d]);
+
+  /** The aux head's hex-control channel as an overlay. The head's channels are
+   *  [mover, opponent], not [yellow, blue], so which channel a colour wants
+   *  depends on whose turn it is in the position being shown. */
+  const control = useMemo(() => {
+    if (overlay === "none" || !aux || !d) return null;
+    const side = overlay === "hex0" ? 0 : 1;
+    return { values: side === d.side ? aux.hexControlMover : aux.hexControlOpponent, rgb: side === 0 ? "234,179,8" : "59,130,246" };
+  }, [overlay, aux, d]);
+
+  // ── keyboard ──────────────────────────────────────────────────────────────
+
+  const engineSeated = firstSeat !== "human" || secondSeat !== "human";
+  useShortcuts([
+    { key: "ArrowLeft", description: "Back one turn", group: "Live Play", when: !!hist, handler: goPrev },
+    { key: "ArrowRight", description: "Forward one turn", group: "Live Play", when: !!hist, handler: goNext },
+    { key: "Home", description: "Start of the game", group: "Live Play", when: !!hist, handler: goStart },
+    { key: "End", description: "End of this line", group: "Live Play", when: !!hist, handler: goEnd },
+    {
+      key: "c",
+      description: "Cyclic move (attack phase)",
+      group: "Live Play",
+      when: canAct && d?.phase === PHASE_ATTACK,
+      handler: toggleRing,
+    },
+    {
+      key: "z",
+      ctrlOrMeta: true,
+      description: compose ? "Undo the last action of the turn being added" : "Undo the last action of this turn",
+      group: "Live Play",
+      when: compose ? compose.moves.length > 0 && !busy : canUndo,
+      handler: () => (compose ? void composeUndo() : undo()),
+    },
+    { key: "d", description: "Toggle the turn diff overlay", group: "Live Play", handler: () => setShowDiff((v) => !v) },
+    { key: "g", description: "Toggle coordinates", group: "Live Play", handler: () => setShowCoords((v) => !v) },
+    { key: "t", description: "Toggle enemy threats", group: "Live Play", handler: () => setShowThreats((v) => !v) },
+    { key: "s", description: "Toggle spawn zones", group: "Live Play", handler: () => setShowSpawns((v) => !v) },
+    {
+      key: "Escape",
+      description: ringMode ? "Cancel the cyclic move" : "Clear the selection",
+      group: "Live Play",
+      when: ringMode || selected !== null || spawnUnit !== null || (!!compose && compose.moves.length === 0),
+      handler: () => {
+        if (ringMode) leaveRing();
+        else if (selected !== null || spawnUnit !== null) {
+          setSelected(null);
+          setSpawnUnit(null);
+        } else setCompose(null);
+      },
+    },
+    {
+      key: "Space",
+      description: paused ? "Resume the engine seats" : "Pause the engine seats",
+      group: "Live Play",
+      when: engineSeated,
+      handler: togglePause,
+    },
+  ]);
+
+  // ── stable props for memoized children ────────────────────────────────────
+
+  const onToggleTree = useCallback(
+    (k: string) =>
+      setExpanded((prev) => {
+        const next = new Set(prev);
+        if (next.has(k)) next.delete(k);
+        else next.add(k);
+        return next;
+      }),
+    [],
+  );
+  const onPlayTree = useCallback((line: Uint8Array[], labels: string[]) => void showLine(line, labels), [showLine]);
+  const onCommitTree = useCallback((turn: Uint8Array, label?: string) => void commitTurn(turn, label), [commitTurn]);
+  const setTcOnStable = useCallback((v: boolean) => void toggleTc(v), [toggleTc]);
+  const seatsTuple = useMemo<[Seat, Seat]>(() => [firstSeat, secondSeat], [firstSeat, secondSeat]);
+  const changeSeat = (which: 0 | 1, v: Seat) => {
+    stopEngine();
+    (which === 0 ? setFirstSeat : setSecondSeat)(v);
+  };
+  const restart = () => {
+    if (tcOn) resetClock();
+    void newGame();
+  };
 
   const me = d?.side ?? 0;
-  const endLabel =
-    d == null ? "End" : d.phase !== PHASE_ATTACK || d.turn === 0 ? "End turn" : "End attack phase";
+  const endLabel = d == null ? "End" : d.phase !== PHASE_ATTACK || d.turn === 0 ? "End turn" : "End attack phase";
+  const mode = latticeOn ? "lattice" : compose ? "compose" : walk ? "variation" : analysisOn ? "analysis" : atTip ? "live" : "history";
+  const boardW = d?.n === 10 ? 600 : 480;
+  const pill = (on: boolean) => ({ "aria-pressed": on, className: on ? "btn--active" : undefined });
+  const kbdHint = (k: string) => (
+    <span className="kbd" style={{ marginLeft: 4, fontSize: "0.62rem", padding: "0 0.25rem" }}>
+      {k}
+    </span>
+  );
 
   return (
     <section>
-      <div style={{ display: "flex", gap: "1.5rem", marginBottom: "0.75rem", flexWrap: "wrap", alignItems: "flex-end" }}>
-        <SeatPicker label={SIDE_NAME[0]} seat={firstSeat} onChange={(v) => { engineAbort.current?.abort(); engineTurnRef.current = null; setFirstSeat(v); }} />
-        <SeatPicker label={SIDE_NAME[1]} seat={secondSeat} onChange={(v) => { engineAbort.current?.abort(); engineTurnRef.current = null; setSecondSeat(v); }} />
-        <button onClick={() => {
-            if (tcOn) resetClock();
-            void newGame();
-          }} disabled={busy}>New game</button>
-        {boardLive && <button onClick={endPhase} disabled={!canAct}>{endLabel}</button>}
-        {hist && (
-          <button onClick={takeBack} disabled={takeBackTarget === null} title="take back to the start of your turn (or your previous turn, with the engine's reply)">
-            ⟲ take back turn
-          </button>
-        )}
-        {boardLive && (
-          <button onClick={undo} disabled={!canUndo} title="take back the last action of this turn (Ctrl+Z)">
-            ↶ undo
-          </button>
-        )}
-        {boardLive && (
-          <button
-            onClick={() => (ringMode ? leaveRing() : (setRing([]), setRingMode(true)))}
-            disabled={!canAct || d?.phase !== PHASE_ATTACK}
-            style={ringMode ? { background: "#e6dcff", borderColor: "#8a6fd8" } : undefined}
-            title="cyclic move: click your units in ring order, then the first again (C; Esc cancels)"
-          >
-            ⟲ cycle
-          </button>
-        )}
-        {hist && (
-          <span style={{ display: "flex", gap: 2, alignItems: "center" }} title="move through the record">
-            <button onClick={() => goto(hist.root)} disabled={!canBack} title="start">⏮</button>
-            <button onClick={() => goto(H.prevId(hist, hist.current, turnInfo)!)} disabled={!canBack} title="back one turn (←)">◀</button>
-            <button onClick={() => goto(H.nextId(hist, hist.current, turnInfo)!)} disabled={!canFwd} title="forward one turn (→)">▶</button>
-            <button onClick={() => goto(H.tipOf(hist, hist.current))} disabled={!canFwd} title="end of this line">⏭</button>
+      {/* ── header ───────────────────────────────────────────────────────── */}
+      <div className="view-header">
+        <div className="view-header-left">
+          <strong style={{ fontSize: "1.05rem" }}>Live play</strong>
+          <VariantBadge boardN={d?.n ?? null} mode={mode} />
+          <span style={{ fontSize: "0.88rem", color: "var(--text-muted)" }}>
+            {state == null
+              ? "Loading…"
+              : d == null
+                ? "Unreadable position"
+                : inProgress
+                  ? `${SIDE_LABEL[d.side]} — ${d.phase === PHASE_ATTACK ? "attack" : "spawn"} phase, turn ${d.turn}`
+                  : outcomeLabel(state.outcome)}
           </span>
-        )}
-        {/* Pause is not analysis: the seats stay as they are, the record stays
-            as it is, and an in-flight search is cut off rather than allowed to
-            land the move it was already committed to. */}
-        <button
-          onClick={() => {
-            setPaused((v) => {
-              if (!v) engineAbort.current?.abort();
-              return !v;
-            });
-          }}
-          title={paused ? "let the engine seats play again" : "stop the engine seats where they are"}
-        >
-          {paused ? "▶ resume engine" : "⏸ pause engine"}
-        </button>
-        {/* Analysis is a *view*, so leaving it drops the variation and puts the
-            real game back on the board — the alternative is a board showing a
-            position the game is not in with no obvious way back. */}
-        <button
-          onClick={() => {
-            setAnalysisOn((on) => {
-              if (on) {
-                setCompose(null);
-                setNote(null);
-                setWalk(null);
-                setSession(null);
-                setExpanded(new Set());
-              }
-              return !on;
-            });
-          }}
-          style={{ marginLeft: "auto" }}
-          title="run the net on this position without playing it"
-        >
-          {analysisOn ? "exit analysis" : "analysis"}
-        </button>
-        {latticeAvail && (
-          <button
-            onClick={() => setLatticeHidden((v) => !v)}
-            title="the lattice player's tier-1 and tier-2 searches (engine: serve --lattice-net)"
-          >
-            {latticeOn ? "hide lattice search" : "lattice search"}
-          </button>
-        )}
-      </div>
-
-      <TimeControlBar
-        on={tcOn}
-        setOn={(v) => void toggleTc(v)}
-        tc={tc}
-        setTc={setTc}
-        warmup={warmup}
-        setWarmup={setWarmup}
-        netSide={[firstSeat === "net", secondSeat === "net"]}
-        names={SIDE_NAME}
-        view={clockView}
-      />
-      {state != null && d != null && !inProgress && (
-        <div
-          style={{
-            display: "flex", alignItems: "center", justifyContent: "space-between", gap: "1rem",
-            margin: "0 0 0.75rem", padding: "0.75rem 1rem", borderRadius: 10,
-            background: state.outcome === Outcome.DRAW ? "#4a4f57" : SIDE_FILL[state.outcome === Outcome.FIRST_WINS ? 0 : 1],
-            color: state.outcome === Outcome.FIRST_WINS ? SIDE_INK[0] : "#fff",
-          }}
-        >
-          <div>
-            <div style={{ fontSize: "1.15rem", fontWeight: 700 }}>
-              Game over — {outcomeLabel(state.outcome)}
-            </div>
-            <div style={{ fontSize: "0.85rem", opacity: 0.85 }}>{endReason(d, state.outcome)}</div>
-          </div>
-          <button onClick={() => {
-            if (tcOn) resetClock();
-            void newGame();
-          }} disabled={busy} style={{ font: "inherit", padding: "0.4rem 0.9rem" }}>
-            New game
-          </button>
-        </div>
-      )}
-
-      <div style={{ marginBottom: "0.5rem", minHeight: "1.5em" }}>
-        <strong>
-          {state == null || d == null ? "Loading…"
-            : inProgress
-              ? `${SIDE_NAME[d.side]} — ${d.phase === PHASE_ATTACK ? "attack" : "spawn"} phase, turn ${d.turn}${thinking ? " (engine thinking…)" : ""}`
-              : outcomeLabel(state.outcome)}
-        </strong>
-        {evalTurn != null && (
-          <span style={{ color: "#888", marginLeft: "0.75rem" }}>
-            bot eval {evalTurn.value.toFixed(2)}
-            {/* The previous turn's number is only comparable when the same side
-                produced it — `bestValue` is from the mover's perspective. */}
-            {prevEval != null && prevEval.side === evalTurn.side && (
-              <>
-                {" "}
+          {thinking && <span className="badge badge--accent">engine thinking…</span>}
+          {syncing && <span className="badge badge--muted">syncing…</span>}
+          {paused && <span className="badge badge--warn">engine paused</span>}
+          {evalTurn != null && (
+            <span style={{ color: "var(--text-muted)", fontSize: "0.85rem", fontVariantNumeric: "tabular-nums" }}>
+              bot eval <strong style={{ color: "var(--text)" }}>{evalTurn.value.toFixed(2)}</strong>
+              {/* The previous turn's number is only comparable when the same
+                  side produced it — `bestValue` is from the mover's perspective. */}
+              {prevEval != null && prevEval.side === evalTurn.side && (
                 <span title={`turn ${prevEval.turn}`}>
-                  (prev {prevEval.value.toFixed(2)}
+                  {" "}
+                  (prev {prevEval.value.toFixed(2)}{" "}
                   {(() => {
                     const dv = evalTurn.value - prevEval.value;
-                    const col = dv > 0.005 ? "#6ea86e" : dv < -0.005 ? "#c07070" : "#888";
+                    const col = dv > 0.005 ? "var(--ok)" : dv < -0.005 ? "var(--danger)" : "var(--text-muted)";
                     return (
-                      <span style={{ color: col }}>
-                        {" "}{dv >= 0 ? "+" : "\u2212"}{Math.abs(dv).toFixed(2)}
+                      <span style={{ color: col, fontWeight: 600 }}>
+                        {dv >= 0 ? "+" : "\u2212"}
+                        {Math.abs(dv).toFixed(2)}
                       </span>
                     );
                   })()}
                   )
                 </span>
-              </>
-            )}
-          </span>
-        )}
+              )}
+            </span>
+          )}
+        </div>
+        <div className="view-header-right">
+          <SeatPicker label={SIDE_LABEL[0]} seat={firstSeat} onChange={(v) => changeSeat(0, v)} />
+          <SeatPicker label={SIDE_LABEL[1]} seat={secondSeat} onChange={(v) => changeSeat(1, v)} />
+          <button type="button" className="btn btn--sm btn--primary" onClick={restart} disabled={busy}>
+            New game
+          </button>
+          {/* Pause is not analysis: the seats and the record stay as they are,
+              and an in-flight search is cut off rather than allowed to land the
+              move it was already committed to. */}
+          <button
+            type="button"
+            className={`btn btn--sm${paused ? " btn--active" : ""}`}
+            onClick={togglePause}
+            title={paused ? "let the engine seats play again (Space)" : "stop the engine seats where they are (Space)"}
+          >
+            {paused ? "▶ resume engine" : "⏸ pause engine"}
+          </button>
+          {/* Analysis is a *view*, so leaving it drops the variation and puts
+              the real game back on the board. */}
+          <button
+            type="button"
+            className={`btn btn--sm${analysisOn ? " btn--active" : ""}`}
+            onClick={() => {
+              if (analysisOn) {
+                if (compose && compose.moves.length > 0) {
+                  setNote("Finish or cancel the turn being added before leaving analysis.");
+                  return;
+                }
+                setCompose(null);
+                setNote(null);
+                invalidateView();
+                dropAnalysis();
+                setAnalysisOn(false);
+              } else enterAnalysis();
+            }}
+            title="run the net on this position without playing it"
+          >
+            {analysisOn ? "exit analysis" : "analysis"}
+          </button>
+          {latticeAvail && (
+            <button
+              type="button"
+              className={`btn btn--sm${latticeOn ? " btn--active" : ""}`}
+              onClick={() => setLatticeHidden((v) => !v)}
+              title="the lattice player's tier-1 and tier-2 searches (engine: serve --lattice-net)"
+            >
+              {latticeOn ? "hide lattice search" : "lattice search"}
+            </button>
+          )}
+        </div>
       </div>
 
-      {d && (
-        <div style={{ display: "flex", gap: "1.5rem", flexWrap: "wrap", alignItems: "flex-start" }}>
-          {/* Board and game state are one group: the analysis panel sits
-              beside them as a third column rather than wrapping underneath,
-              so reading the tree never means scrolling away from the board
-              whose aux overlay it is driving. */}
-          <div
-            style={{
-              display: "flex",
-              gap: "1.5rem",
-              flexWrap: "wrap",
-              alignItems: "flex-start",
-              flex: "0 1 auto",
-              // Bounded, or the side panel's long lines (a whole turn in the
-              // record) set the group's max-content width to the whole page
-              // and push the analysis panel underneath anyway.
-              maxWidth: 720,
-            }}
-          >
-            <svg width={SVG_W} height={SVG_H} style={{ background: "#20242b", borderRadius: 8, flex: "0 0 auto" }}>
-              {Array.from({ length: CELLS }, (_, i) => {
-                const c = d.cells[i];
-                const isMove = !ringMode && moveSet.has(i);
-                const isAttack = !ringMode && attackSet.has(i);
-                const ringAt = ringMode ? ring.indexOf(i) : -1;
-                const isRingNext = ringMode && ringNext.has(i);
-                const isSpawn = spawnSet.has(i);
-                const isSel = selected === i;
-                const grave = IS_GRAVEYARD[i];
-                let fill = grave ? "#4a4438" : "#333942";
-                if (isSpawn) fill = "#2f5c3a";
-                return (
-                  <g key={i} transform={`translate(${px(i)},${py(i)})`}>
-                    <polygon
-                      points={HEX_POINTS}
-                      fill={fill}
-                      stroke={isSel ? "#f4f4f4" : isAttack ? "#d4553f" : "#161a20"}
-                      strokeWidth={isSel || isAttack ? 2.5 : 1}
-                    />
-                    {grave && (
-                      // An inner ring, not just the glyph, so a graveyard stays
-                      // legible under a piece or a highlight dot.
-                      <polygon points={HEX_POINTS} transform="scale(0.8)" fill="none" stroke="#c8b06a" strokeWidth={1.5} style={{ pointerEvents: "none" }} />
-                    )}
-                    {overlay !== "none" && aux && (() => {
-                      // Per-cell control probability from the aux head, as a
-                      // filled overlay. Drawn *under* the piece and the graveyard
-                      // ring so it tints the cell without hiding what is on it.
-                      //
-                      // The head's channels are [mover, opponent], not
-                      // [yellow, blue] — so which channel a colour wants depends
-                      // on whose turn it is in the position being shown. Painting
-                      // channel 0 yellow throughout swaps the sides on every
-                      // blue-to-move position, which is what it did.
-                      const side = overlay === "hex0" ? 0 : 1;
-                      const chan = side === d.side ? aux.hexControlMover : aux.hexControlOpponent;
-                      const v = chan[i];
-                      if (v === undefined) return null;
-                      const rgb = side === 0 ? "224,167,44" : "63,116,216";
-                      return (
-                        <polygon
-                          points={HEX_POINTS}
-                          fill={`rgba(${rgb},${(v * 0.72).toFixed(3)})`}
-                          style={{ pointerEvents: "none" }}
-                        />
-                      );
-                    })()}
-                    {grave && c === 0 && !isMove && !isSpawn && (
-                      <text textAnchor="middle" dy="0.35em" fontSize={15} fill="#9a8f74" style={{ pointerEvents: "none" }}>†</text>
-                    )}
-                    {c !== 0 && <Piece cell={c} pstate={d.pstate[i]} grave={grave} />}
-                    {isMove && <circle r={5} fill="rgba(120,220,140,0.85)" style={{ pointerEvents: "none" }} />}
-                    {ringAt >= 0 && (
-                      <>
-                        <polygon points={HEX_POINTS} fill="none" stroke="#b49cff" strokeWidth={3} style={{ pointerEvents: "none" }} />
-                        <text x={13} y={-11} fontSize={11} fontWeight={700} fill="#d9ccff" style={{ pointerEvents: "none" }}>{ringAt + 1}</text>
-                      </>
-                    )}
-                    {isRingNext && <circle cx={13} cy={11} r={5} fill={ring.length >= 2 && i === ring[0] ? "#ffd166" : "#b49cff"} style={{ pointerEvents: "none" }} />}
-                    {isSpawn && <circle r={5} fill="rgba(150,230,170,0.9)" style={{ pointerEvents: "none" }} />}
-                    {canAct && (
-                      <polygon points={HEX_POINTS} fill="transparent" style={{ cursor: "pointer" }} onClick={() => onCell(i)} />
-                    )}
-                  </g>
-                );
-              })}
-              {!inProgress && state != null && (
-                <g style={{ pointerEvents: "none" }}>
-                  <rect x={0} y={0} width={SVG_W} height={SVG_H} fill="rgba(16,18,22,0.74)" rx={8} />
-                  <text x={SVG_W / 2} y={SVG_H / 2 - 6} textAnchor="middle" fontSize={20} fontWeight={700} fill="#fff">
-                    Game over
-                  </text>
-                  <text x={SVG_W / 2} y={SVG_H / 2 + 20} textAnchor="middle" fontSize={15} fill="#e6e9ee">
-                    {outcomeLabel(state.outcome)}
-                  </text>
-                </g>
-              )}
-            </svg>
+      <ClockPanel
+        on={tcOn}
+        setOn={setTcOnStable}
+        tc={tc}
+        setTc={setTc}
+        warmup={warmup}
+        setWarmup={setWarmup}
+        seats={seatsTuple}
+        clock={clock}
+        running={clockRunning}
+        turn={stateTurn?.turn ?? 0}
+        onExpire={endTurnNow}
+      />
 
-            <div style={{ flex: "1 1 220px", minWidth: 220, fontSize: "0.85rem" }}>
-              {[0, 1].map((side) => (
-                <div key={side} style={{ marginBottom: "0.75rem", padding: "0.5rem 0.65rem", border: "1px solid #ddd", borderRadius: 8, background: side === me ? "#fbfbf5" : "#fff" }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <strong style={{ color: SIDE_FILL[side] }}>{SIDE_NAME[side]}</strong>
-                    <span style={{ color: "#666" }}>${d.money[side]}</span>
-                  </div>
-                  <div style={{ color: "#666", marginTop: 2 }}>
-                    graveyards {graveyardsHeld(d, side)}/{GRAVEYARD_XY.length} (win at {GRAVEYARDS_TO_WIN}) · income{" "}
-                    ${graveyardsHeld(d, side) + 3}/turn
-                  </div>
-                  <div style={{ color: "#666", marginTop: 2 }}>
-                    reinforcements:{" "}
-                    {d.reinforcements[side].some((n) => n > 0)
-                      ? BUYABLE.filter((u) => d.reinforcements[side][u - 1] > 0)
-                          .map((u) => `${UNITS[u].name}×${d.reinforcements[side][u - 1]}`)
-                          .join(", ")
-                      : "—"}
-                  </div>
-                </div>
-              ))}
-
-              {boardLive && d.phase !== PHASE_ATTACK && (
-                <div style={{ border: "1px solid #ddd", borderRadius: 8, padding: "0.5rem 0.65rem" }}>
-                  <strong>Spawn phase</strong>
-                  <div style={{ color: "#666", margin: "2px 0 6px" }}>
-                    Buy into reinforcements, then pick a unit and click a highlighted cell
-                    next to one of your spawners.
-                  </div>
-                  {BUYABLE.map((u) => {
-                    const def = UNITS[u];
-                    const held = d.reinforcements[me][u - 1];
-                    const affordable = d.money[me] >= def.cost;
-                    return (
-                      <div key={u} style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 4 }}>
-                        <button onClick={() => buy(u)} disabled={!canAct || !affordable} style={{ width: 52 }}>
-                          ${def.cost}
-                        </button>
-                        <button
-                          onClick={() => setSpawnUnit(spawnUnit === u ? null : u)}
-                          disabled={!canAct || held === 0}
-                          style={{
-                            flex: 1,
-                            textAlign: "left",
-                            fontWeight: spawnUnit === u ? 600 : 400,
-                            background: spawnUnit === u ? "#e8f5ec" : undefined,
-                          }}
-                        >
-                          {def.name} ×{held}
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {boardLive && d.phase === PHASE_ATTACK && (
-                <div style={{ border: "1px solid #ddd", borderRadius: 8, padding: "0.5rem 0.65rem", color: "#666" }}>
-                  <strong style={{ color: "#222" }}>{ringMode ? "Cyclic move" : "Attack phase"}</strong>
-                  {ringMode ? (
-                    <div style={{ marginTop: 2 }}>
-                      Click your units in ring order (purple dots): each moves to the next
-                      one's cell, the last to the first's, all at once.{" "}
-                      {ring.length >= 2 ? "Click the first unit (gold dot) to play it. " : ""}
-                      Esc cancels.
-                      {ring.length > 0 && (
-                        <div style={{ marginTop: 2, fontFamily: "monospace", color: "#5b3fc4" }}>
-                          {ring.map(H.cellName).join(" → ")} → {H.cellName(ring[0])}
-                        </div>
-                      )}
-                    </div>
-                  ) : (
-                    <div style={{ marginTop: 2 }}>
-                      Click one of your pieces, then a green dot to walk or a red-edged
-                      hex to strike. Each piece moves once and attacks once; lumbering
-                      pieces cannot do both. To have units trade cells, use ⟲ cycle.
-                    </div>
-                  )}
-                  {selected != null && d.cells[selected] !== 0 && (
-                    <UnitCard cell={d.cells[selected]} pstate={d.pstate[selected]} at={selected} />
-                  )}
-                </div>
-              )}
-
-              {hist && (
-                <div style={{ marginTop: "0.75rem" }}>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "baseline",
-                      justifyContent: "space-between",
-                      marginBottom: 4,
-                    }}
-                  >
-                    <strong style={{ fontSize: "0.85rem" }}>Record</strong>
-                    <span style={{ fontSize: "0.75rem", color: "#888" }}>
-                      {syncing ? "syncing…" : atTip ? "at the end" : "viewing history"}
-                    </span>
-                  </div>
-                  <MoveList
-                    hist={hist}
-                    info={turnInfo}
-                    onGoto={goto}
-                    onPromote={(id) => setHist((cur) => (cur ? H.promote(cur, id) : cur))}
-                    onDrop={(id) => {
-                      const dropped = H.drop(hist, id);
-                      // Dropping a variation can leave `current` on its branch
-                      // point, which may sit partway through a turn.
-                      const after = {
-                        ...dropped,
-                        current: H.isStop(dropped, dropped.current, turnInfo)
-                          ? dropped.current
-                          : H.turnStart(dropped, dropped.current, turnInfo),
-                      };
-                      const n = H.node(after, after.current);
-                      // The handle may have been sitting inside the subtree we
-                      // just removed; forget it so the next use resyncs rather
-                      // than trusting a position the record no longer has.
-                      if (handleAt.current !== null && !after.nodes.has(handleAt.current)) {
-                        handleAt.current = null;
-                      }
-                      setHist(after);
-                      if (n) setState(n.state);
-                    }}
-                    sideFill={SIDE_FILL}
-                  />
-                  {!atTip && (
-                    <div style={{ fontSize: "0.75rem", color: "#7a4ea8", marginTop: 4 }}>
-                      Playing or committing a turn from here starts a variation. Engine
-                      seats stay put until you return to the end of a line.
-                    </div>
-                  )}
-                  <div style={{ marginTop: 6 }}>
-                    <button
-                      onClick={() => {
-                        setAnalysisOn(true);
-                        void startSession(0);
-                      }}
-                      disabled={analysing || syncing || !canAnalyse}
-                      style={{ font: "inherit", padding: "0.25rem 0.7rem" }}
-                      title={
-                        canAnalyse
-                          ? "search this position, wherever it sits in the record"
-                          : "finish the turn first: analysis starts from whole turns"
-                      }
-                    >
-                      {analysing ? "analysing…" : "analyse this position"}
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
+      {state != null && d != null && !inProgress && (
+        <div
+          role="status"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "1rem",
+            margin: "0 0 0.9rem",
+            padding: "0.75rem 1rem",
+            borderRadius: "var(--radius-md)",
+            boxShadow: "var(--shadow-sm)",
+            background: state.outcome === Outcome.DRAW ? "#4a4f57" : SIDE_FILL[state.outcome === Outcome.FIRST_WINS ? 0 : 1],
+            color: state.outcome === Outcome.FIRST_WINS ? SIDE_INK[0] : "#fff",
+          }}
+        >
+          <div>
+            <div style={{ fontSize: "1.15rem", fontWeight: 700 }}>Game over — {outcomeLabel(state.outcome)}</div>
+            <div style={{ fontSize: "0.88rem", opacity: 0.9 }}>{endReason(d, state.outcome)}</div>
           </div>
-
-          {analysisOn && !latticeOn && (
-            <div style={{ flex: "1 1 520px", minWidth: 460, fontSize: "0.85rem" }}>
-              <div
-                style={{
-                  display: "flex",
-                  gap: "0.6rem",
-                  alignItems: "center",
-                  flexWrap: "wrap",
-                  marginBottom: "0.4rem",
-                }}
-              >
-                <button
-                  onClick={() => void startSession(0)}
-                  disabled={analysing || !handle || !canAnalyse || !!compose}
-                  style={{ font: "inherit", padding: "0.25rem 0.7rem" }}
-                  title="search this position with the configured budget"
-                >
-                  {analysing ? "analysing…" : analysis ? "re-analyse" : "analyse"}
-                </button>
-                <button
-                  onClick={() => void startSession(1)}
-                  disabled={analysing || !handle || !canAnalyse || !!compose}
-                  title="start a search that has only expanded the root, to run by hand"
-                >
-                  from 1 sim
-                </button>
-                {session && (
-                  <span style={{ display: "flex", gap: 2 }} title="run more simulations of this search">
-                    {[1, 10, 100].map((n) => (
-                      <button key={n} onClick={() => step(n)} disabled={analysing || !!compose}>
-                        +{n}
-                      </button>
-                    ))}
-                  </span>
-                )}
-                {session && (
-                  <button
-                    onClick={() => void startCompose()}
-                    disabled={analysing || busy || !!compose || !canAddHere}
-                    title={
-                      canAddHere
-                        ? "play a turn on the board and add it to this position's candidates"
-                        : "this position has no evaluated node in the tree: force a visit through its turn first (+1 on its row)"
-                    }
-                  >
-                    add a turn here
-                  </button>
-                )}
-                {!canAnalyse && (
-                  <span style={{ color: "#b08030" }}>
-                    partway through a turn — finish it, or step back (◀), to analyse
-                  </span>
-                )}
-                <label
-                  style={{ color: "#999" }}
-                  title="Self-play searches a turn with its full search at full_search_prob and with its fast one otherwise. Both run under the search config below."
-                >
-                  search{" "}
-                  <select
-                    value={fast ? "fast" : "full"}
-                    onChange={(e) => setFast(e.target.value === "fast")}
-                    style={{ font: "inherit" }}
-                  >
-                    <option value="full">full</option>
-                    <option value="fast">fast</option>
-                  </select>
-                </label>
-                <label style={{ color: "#999" }}>
-                  sort{" "}
-                  <select value={sort} onChange={(e) => setSort(e.target.value as SortKey)} style={{ font: "inherit" }}>
-                    <option value="visits">visits</option>
-                    <option value="prior">prior</option>
-                    <option value="value">value</option>
-                  </select>
-                </label>
-                <label style={{ color: "#999" }}>
-                  overlay{" "}
-                  <select
-                    value={overlay}
-                    onChange={(e) => setOverlay(e.target.value as "none" | "hex0" | "hex1")}
-                    style={{ font: "inherit" }}
-                  >
-                    <option value="none">none</option>
-                    <option value="hex0">yellow control</option>
-                    <option value="hex1">blue control</option>
-                  </select>
-                </label>
-              </div>
-              <SearchConfigPanel client={client} />
-
-              {compose && (
-                <div
-                  style={{
-                    border: "1px solid #6a9",
-                    borderRadius: 6,
-                    padding: "0.35rem 0.55rem",
-                    marginBottom: "0.45rem",
-                    color: "#bbb",
-                    display: "flex",
-                    gap: "0.5rem",
-                    alignItems: "center",
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <span style={{ flex: "1 1 16rem" }}>
-                    Adding a turn under{" "}
-                    <strong style={{ color: "#e0a72c" }}>
-                      {compose.atLabels.length > 0 ? compose.atLabels[compose.atLabels.length - 1] : "the root"}
-                    </strong>
-                    : play it on the board. It goes into the tree when the turn ends.{" "}
-                    <span style={{ color: "#777" }}>
-                      {compose.moves.length} action{compose.moves.length === 1 ? "" : "s"} so far
-                    </span>
-                  </span>
-                  <button onClick={() => void composeUndo()} disabled={busy || compose.moves.length === 0}>
-                    undo
-                  </button>
-                  <button onClick={() => setCompose(null)} disabled={busy}>
-                    cancel
-                  </button>
-                </div>
-              )}
-              {note && <div style={{ color: "#b08030", marginBottom: "0.45rem" }}>{note}</div>}
-
-              {/* The position on the board, and what the nets say about it. The
-                  value is always from *that* position's side to move, so it
-                  flips sign down a variation — labelling the side avoids
-                  reading a sign flip as a swing. */}
-              {(analysis || walk) && (
-                <div style={{ marginBottom: "0.45rem", color: "#bbb" }}>
-                  {!compose && d && (netValue !== undefined || searchValue !== undefined) && (
-                    <span>
-                      <span title="the value head at this position, before any search">
-                        net{" "}
-                        <strong style={{ color: SIDE_FILL[d.side] }}>{netValue?.toFixed(3) ?? "—"}</strong>
-                      </span>
-                      <span style={{ color: "#555" }}> · </span>
-                      <span
-                        title={
-                          walk
-                            ? "the search's mean value over this node's visits"
-                            : "the search's value of the root: its candidates' values weighted by the visits PUCT chose"
-                        }
-                      >
-                        search{" "}
-                        <strong style={{ color: SIDE_FILL[d.side] }}>{searchValue?.toFixed(3) ?? "—"}</strong>
-                      </span>{" "}
-                      <span style={{ color: "#777" }}>for {SIDE_NAME[d.side]}</span>
-                    </span>
-                  )}
-                  {aux && (
-                    <span
-                      style={{ marginLeft: "0.9rem", color: "#888" }}
-                      title="predicted terminal score in points, from the side to move: net-worth differential plus 10 per turn the game ends before the cap. Unlike value, this keeps discriminating once a win is already certain."
-                    >
-                      score{" "}
-                      <strong style={{ color: aux.score >= 0 ? "#6a9" : "#c77" }}>
-                        {aux.score >= 0 ? "+" : ""}{aux.score.toFixed(0)}
-                      </strong>
-                    </span>
-                  )}
-                  {aux && (
-                    <span style={{ marginLeft: "0.9rem", color: "#888" }} title="trajectory-balance log-partition estimate">
-                      log Z {aux.logZ.toFixed(2)}
-                    </span>
-                  )}
-                  {analysis && analysis.nodes.length > 0 && (
-                    <span style={{ marginLeft: "0.9rem", color: "#888" }}>
-                      {analysis.nodes.length} nodes · root {analysis.nodes[0].totalVisits} visits
-                    </span>
-                  )}
-                </div>
-              )}
-
-              {/* Necromancer survival over the aux head's horizon: one bar per
-                  side-turn ahead, so a line that gets a necromancer killed
-                  shows as the curve collapsing rather than as a number. */}
-              {aux && aux.necroHazardMover.length > 0 && d && (
-                <div style={{ marginBottom: "0.5rem" }}>
-                  <div style={{ color: "#777", fontSize: "0.7rem", textTransform: "uppercase", letterSpacing: "0.04em" }}>
-                    necromancer risk <span style={{ textTransform: "none" }}>(taller = more likely dead by then)</span>
-                  </div>
-                  {/* Hazard, not survival: the target stores `dead`, so a tall
-                      bar is a necromancer in trouble. And the channels are
-                      [mover, opponent], so each row picks its channel by
-                      whether that side is the one to move here. */}
-                  {[0, 1].map((side) => {
-                    const curve =
-                      side === d.side ? aux.necroHazardMover : aux.necroHazardOpponent;
-                    return (
-                      <div key={side} style={{ display: "flex", alignItems: "flex-end", gap: 2, height: 26, marginTop: 2 }}>
-                        <span style={{ color: SIDE_FILL[side], fontSize: "0.7rem", width: "2.6rem" }}>
-                          {SIDE_NAME[side]}
-                        </span>
-                        {curve.map((p, i) => (
-                          <div
-                            key={i}
-                            title={`dead within +${i + 1} side-turns: ${(p * 100).toFixed(0)}%`}
-                            style={{
-                              width: 10,
-                              height: `${Math.max(2, p * 24)}px`,
-                              background: SIDE_FILL[side],
-                              opacity: 0.35 + 0.65 * p,
-                            }}
-                          />
-                        ))}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {/* Breadcrumb of the variation being viewed. Clicking a step
-                  truncates to it, so backing out of a line is one click rather
-                  than a re-analyse. */}
-              {walk && (
-                <div style={{ marginBottom: "0.4rem", fontSize: "0.78rem" }}>
-                  <span
-                    onClick={() => setWalk(null)}
-                    style={{ cursor: "pointer", color: "#8ab", marginRight: "0.3rem" }}
-                  >
-                    root
-                  </span>
-                  {walk.labels.map((l, i) => (
-                    <span key={i}>
-                      <span style={{ color: "#555" }}>→</span>{" "}
-                      <span
-                        onClick={() =>
-                          void showLine(walk.line.slice(0, i + 1), walk.labels.slice(0, i + 1))
-                        }
-                        style={{
-                          cursor: "pointer",
-                          color: i === walk.labels.length - 1 ? "#e0a72c" : "#8ab",
-                          marginRight: "0.3rem",
-                        }}
-                        title={l}
-                      >
-                        {l.length > 22 ? `${l.slice(0, 22)}…` : l}
-                      </span>
-                    </span>
-                  ))}
-                </div>
-              )}
-
-              {analysis && analysis.nodes.length > 0 && (
-                analysis.nodes[0].kernel.length > 0 ? (
-                  <KernelMatrix
-                    node={analysis.nodes[0]}
-                    order={displayOrder(analysis.nodes[0], sort)}
-                  />
-                ) : (
-                  <div style={{ color: "#666", fontSize: "0.72rem", marginBottom: "0.45rem" }}>
-                    kernel off (kernel_sigma = 0) — candidates are scored
-                    independently, as in self-play. Raise kernel_sigma in the search
-                    config to pool statistics across similar turns and see the
-                    influence matrix.
-                  </div>
-                )
-              )}
-
-              {analysis && analysis.nodes.length > 0 ? (
-                <AnalysisTree
-                  nodes={analysis.nodes}
-                  chosen={analysis.chosen}
-                  sort={sort}
-                  expanded={expanded}
-                  onToggle={(k) =>
-                    setExpanded((prev) => {
-                      const next = new Set(prev);
-                      if (next.has(k)) next.delete(k);
-                      else next.add(k);
-                      return next;
-                    })
-                  }
-                  onPlay={(line, labels) => void showLine(line, labels)}
-                  onForce={session && !compose ? forceVisit : undefined}
-                  shown={walk?.line}
-                  onCommit={(turn, label) => void commitTurn(turn, label)}
-                  maxDepth={64}
-                />
-              ) : (
-                <div style={{ color: "#777" }}>
-                  {analysing ? "running the search…" : "press analyse to search this position"}
-                </div>
-              )}
-            </div>
-          )}
+          <button type="button" className="btn btn--sm" onClick={restart} disabled={busy}>
+            New game
+          </button>
         </div>
       )}
 
-      {error && <p style={{ color: "crimson", marginTop: "0.75rem" }}>Error: {error}</p>}
+      {shownState != null && d == null && (
+        <div className="error-banner" role="alert" style={{ marginBottom: "0.75rem" }}>
+          <span aria-hidden>⚠</span>
+          <span>
+            <strong>Cannot draw this position.</strong> The engine sent a {shownState.payload.length}-byte state; expected
+            133 (7×7) or 235 (10×10). Is the engine built for a different board size?
+          </span>
+        </div>
+      )}
+
+      {d && (
+        <div className="minions-grid">
+          {/* ── board column ─────────────────────────────────────────────── */}
+          <div className="sticky-col" style={{ width: boardW, maxWidth: "100%", display: "flex", flexDirection: "column", gap: "0.6rem" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+              {hist && (
+                <span className="pill-toggle" title="move through the record">
+                  <button type="button" onClick={goStart} disabled={!canBack} title="start (Home)" aria-label="start">
+                    ⏮
+                  </button>
+                  <button type="button" onClick={goPrev} disabled={!canBack} title="back one turn (←)" aria-label="back one turn">
+                    ◀
+                  </button>
+                  <button type="button" onClick={goNext} disabled={!canFwd} title="forward one turn (→)" aria-label="forward one turn">
+                    ▶
+                  </button>
+                  <button type="button" onClick={goEnd} disabled={!canFwd} title="end of this line (End)" aria-label="end of this line">
+                    ⏭
+                  </button>
+                </span>
+              )}
+              <span className="pill-toggle" role="group" aria-label="board overlays">
+                <button type="button" {...pill(showCoords)} onClick={() => setShowCoords((v) => !v)} title="cell names (g)">
+                  Coords{kbdHint("g")}
+                </button>
+                <button type="button" {...pill(showDiff)} onClick={() => setShowDiff((v) => !v)} title="what changed this turn, and its breakdown (d)">
+                  Diff{kbdHint("d")}
+                </button>
+                <button
+                  type="button"
+                  {...pill(showThreats)}
+                  onClick={() => setShowThreats((v) => !v)}
+                  title="cells the side not to move could strike next turn (t)"
+                >
+                  Threats{kbdHint("t")}
+                </button>
+                <button
+                  type="button"
+                  {...pill(showSpawns)}
+                  onClick={() => setShowSpawns((v) => !v)}
+                  title="cells the side to move can spawn on (s)"
+                >
+                  Spawns{kbdHint("s")}
+                </button>
+              </span>
+            </div>
+
+            <BoardView
+              d={d}
+              diff={diff}
+              moveSet={moveSet}
+              attackSet={attackSet}
+              spawnSet={spawnSet}
+              ringNext={ringNext}
+              ring={ring}
+              ringMode={ringMode}
+              selected={selected}
+              canAct={canAct}
+              onCell={onCell}
+              coords={showCoords}
+              threats={showThreats}
+              spawns={showSpawns}
+              control={control}
+              gameOver={!boardLive && state != null && !walk && !compose ? outcomeLabel(state.outcome) : null}
+            />
+
+            {boardLive && (
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <button type="button" className="btn btn--sm btn--primary" onClick={endPhase} disabled={!canAct}>
+                  {endLabel}
+                </button>
+                {!compose && (
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    onClick={undo}
+                    disabled={!canUndo}
+                    title="take back the last action of this turn (Ctrl+Z)"
+                  >
+                    ↶ undo
+                  </button>
+                )}
+                {!compose && hist && (
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    onClick={takeBack}
+                    disabled={takeBackTarget === null}
+                    title="take back to the start of your turn (or your previous turn, with the engine's reply)"
+                  >
+                    ⟲ take back turn
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={`btn btn--sm${ringMode ? " btn--active" : ""}`}
+                  onClick={() => (ringMode ? leaveRing() : toggleRing())}
+                  disabled={!canAct || d.phase !== PHASE_ATTACK}
+                  title="cyclic move: click your units in ring order, then the first again (c; Esc cancels)"
+                >
+                  ⟳ cycle
+                </button>
+              </div>
+            )}
+
+            {summary && <EconomyHud board={d} diff={diff} summary={summary} />}
+          </div>
+
+          {/* ── side column ──────────────────────────────────────────────── */}
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.85rem", minWidth: 0, fontSize: "0.88rem" }}>
+            {boardLive && d.phase !== PHASE_ATTACK && (
+              <div className="panel-card" style={{ padding: "0.7rem 0.9rem" }}>
+                <strong>Spawn phase</strong>
+                <div style={{ color: "var(--text-muted)", margin: "2px 0 8px" }}>
+                  Buy into reinforcements, then pick a unit and click a highlighted cell next to one of your spawners.
+                </div>
+                {BUYABLE.map((u) => {
+                  const def = UNITS[u];
+                  const held = d.reinforcements[me][slotOf(u)] ?? 0;
+                  const affordable = d.money[me] >= def.cost;
+                  return (
+                    <div key={u} style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 4 }}>
+                      <button
+                        type="button"
+                        className="btn btn--sm"
+                        onClick={() => buy(u)}
+                        disabled={!canAct || !affordable}
+                        style={{ width: 58 }}
+                        title={`buy a ${def.name} for $${def.cost}`}
+                      >
+                        ${def.cost}
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn btn--sm${spawnUnit === u ? " btn--active" : ""}`}
+                        onClick={() => setSpawnUnit(spawnUnit === u ? null : u)}
+                        disabled={!canAct || held === 0}
+                        style={{ flex: 1, justifyContent: "flex-start" }}
+                        aria-pressed={spawnUnit === u}
+                      >
+                        {def.name} ×{held}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {boardLive && d.phase === PHASE_ATTACK && (
+              <div className="panel-card" style={{ padding: "0.7rem 0.9rem", color: "var(--text-muted)" }}>
+                <strong style={{ color: "var(--text)" }}>{ringMode ? "Cyclic move" : "Attack phase"}</strong>
+                {ringMode ? (
+                  <div style={{ marginTop: 2 }}>
+                    Click your units in ring order (purple dots): each moves to the next one's cell, the last to the
+                    first's, all at once. {ring.length >= 2 ? "Click the first unit (gold dot) to play it. " : ""}Esc cancels.
+                    {ring.length > 0 && (
+                      <div style={{ marginTop: 4, fontFamily: "var(--font-mono)", color: "#6d28d9" }}>
+                        {ring.map((c) => d.spec.cellName(c)).join(" → ")} → {d.spec.cellName(ring[0])}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div style={{ marginTop: 2 }}>
+                    {canAct
+                      ? "Click one of your pieces, then a green dot to walk or a red-edged hex to strike. Each piece moves once and attacks once; lumbering pieces cannot do both. To have units trade cells, use ⟳ cycle."
+                      : "Hover any hex to inspect it — enemy units and empty hexes included."}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {diffCtx && (
+              <TurnBreakdownCard
+                labels={diffCtx.labels}
+                board={diffCtx.board}
+                diff={diffCtx.board === diffCtx.prev ? diff : null}
+                title={diffCtx.title}
+                boardN={d?.n}
+                compact
+              />
+            )}
+
+            {hist && (
+              <div>
+                <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", marginBottom: 4 }}>
+                  <strong style={{ fontSize: "0.88rem" }}>Record</strong>
+                  <span style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
+                    {syncing ? "syncing…" : atTip ? "at the end" : "viewing history"}
+                  </span>
+                </div>
+                <MoveList hist={hist} info={turnInfo} onGoto={goto} onPromote={onPromote} onDrop={onDrop} sideFill={SIDE_FILL} />
+                {!atTip && (
+                  <div style={{ fontSize: "0.78rem", color: "#6d28d9", marginTop: 4 }}>
+                    Playing or committing a turn from here starts a variation. Engine seats stay put until you return to
+                    the end of a line.
+                  </div>
+                )}
+                <div style={{ marginTop: 6 }}>
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    onClick={() => {
+                      enterAnalysis();
+                      void startSession(0);
+                    }}
+                    disabled={analysing || syncing || !canAnalyse}
+                    title={canAnalyse ? "search this position, wherever it sits in the record" : "finish the turn first: analysis starts from whole turns"}
+                  >
+                    {analysing ? "analysing…" : "analyse this position"}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {analysisOn && !latticeOn && (
+              <AnalysisPanel>
+                <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap", marginBottom: "0.5rem" }}>
+                  <button
+                    type="button"
+                    className="btn btn--sm btn--primary"
+                    onClick={() => void startSession(0)}
+                    disabled={analysing || !handle || !canAnalyse || !!compose}
+                    title="search this position with the configured budget"
+                  >
+                    {analysing ? "analysing…" : analysis ? "re-analyse" : "analyse"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    onClick={() => void startSession(1)}
+                    disabled={analysing || !handle || !canAnalyse || !!compose}
+                    title="start a search that has only expanded the root, to run by hand"
+                  >
+                    from 1 sim
+                  </button>
+                  {session && (
+                    <span className="pill-toggle" title="run more simulations of this search">
+                      {[1, 10, 100].map((n) => (
+                        <button type="button" key={n} onClick={() => step(n)} disabled={analysing || !!compose}>
+                          +{n}
+                        </button>
+                      ))}
+                    </span>
+                  )}
+                  {session && (
+                    <button
+                      type="button"
+                      className="btn btn--sm"
+                      onClick={() => void startCompose()}
+                      disabled={analysing || busy || !!compose || !canAddHere}
+                      title={
+                        canAddHere
+                          ? "play a turn on the board and add it to this position's candidates"
+                          : "this position has no evaluated node in the tree: force a visit through its turn first (+1 on its row)"
+                      }
+                    >
+                      add a turn here
+                    </button>
+                  )}
+                  {!canAnalyse && (
+                    <span className="badge badge--warn" style={{ whiteSpace: "normal" }}>
+                      partway through a turn — finish it, or step back (◀), to analyse
+                    </span>
+                  )}
+                </div>
+                <div style={{ display: "flex", gap: "0.75rem", alignItems: "center", flexWrap: "wrap", marginBottom: "0.5rem", color: "var(--text-dark-muted)" }}>
+                  <label title="Self-play searches a turn with its full search at full_search_prob and with its fast one otherwise. Both run under the search config below.">
+                    search{" "}
+                    <select value={fast ? "fast" : "full"} onChange={(e) => setFast(e.target.value === "fast")}>
+                      <option value="full">full</option>
+                      <option value="fast">fast</option>
+                    </select>
+                  </label>
+                  <label>
+                    sort{" "}
+                    <select value={sort} onChange={(e) => setSort(e.target.value as SortKey)}>
+                      <option value="visits">visits</option>
+                      <option value="prior">prior</option>
+                      <option value="value">value</option>
+                    </select>
+                  </label>
+                  <label>
+                    overlay{" "}
+                    <select value={overlay} onChange={(e) => setOverlay(e.target.value as "none" | "hex0" | "hex1")}>
+                      <option value="none">none</option>
+                      <option value="hex0">yellow control</option>
+                      <option value="hex1">blue control</option>
+                    </select>
+                  </label>
+                  <label>
+                    filter{" "}
+                    <input
+                      type="search"
+                      value={treeFilter}
+                      onChange={(e) => setTreeFilter(e.target.value)}
+                      placeholder="turn label…"
+                      style={{ width: "9rem" }}
+                    />
+                  </label>
+                </div>
+                <SearchConfigPanel client={client} />
+
+                {compose && (
+                  <div
+                    style={{
+                      border: "1px solid rgba(34,197,94,0.45)",
+                      background: "rgba(34,197,94,0.08)",
+                      borderRadius: "var(--radius-sm)",
+                      padding: "0.45rem 0.6rem",
+                      marginBottom: "0.55rem",
+                      display: "flex",
+                      gap: "0.5rem",
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <span style={{ flex: "1 1 16rem" }}>
+                      Adding a turn under{" "}
+                      <strong style={{ color: SIDE_TEXT_DARK[0] }}>
+                        {compose.atLabels.length > 0 ? compose.atLabels[compose.atLabels.length - 1] : "the root"}
+                      </strong>
+                      : play it on the board. It goes into the tree when the turn ends.{" "}
+                      <span style={{ color: "var(--text-dark-muted)" }}>
+                        {compose.moves.length} action{compose.moves.length === 1 ? "" : "s"} so far
+                      </span>
+                    </span>
+                    <button type="button" className="btn btn--sm" onClick={() => void composeUndo()} disabled={busy || compose.moves.length === 0} title="Ctrl+Z">
+                      undo
+                    </button>
+                    <button type="button" className="btn btn--sm btn--danger" onClick={() => setCompose(null)} disabled={busy}>
+                      cancel
+                    </button>
+                  </div>
+                )}
+                {note && (
+                  <div className="badge badge--warn" style={{ whiteSpace: "normal", marginBottom: "0.55rem", display: "flex" }}>
+                    {note}
+                  </div>
+                )}
+
+                {/* The position on the board, and what the nets say about it.
+                    The value is always from *that* position's side to move, so
+                    it flips sign down a variation — labelling the side avoids
+                    reading a sign flip as a swing. */}
+                {(analysis || walk) && (
+                  <div style={{ marginBottom: "0.55rem", display: "flex", gap: "0.9rem", flexWrap: "wrap", fontVariantNumeric: "tabular-nums" }}>
+                    {!compose && (netValue !== undefined || searchValue !== undefined) && (
+                      <span>
+                        <span title="the value head at this position, before any search">
+                          net <strong style={{ color: SIDE_TEXT_DARK[d.side] }}>{netValue?.toFixed(3) ?? "—"}</strong>
+                        </span>
+                        <span style={{ color: "var(--text-dark-muted)" }}> · </span>
+                        <span
+                          title={
+                            walk
+                              ? "the search's mean value over this node's visits"
+                              : "the search's value of the root: its candidates' values weighted by the visits PUCT chose"
+                          }
+                        >
+                          search <strong style={{ color: SIDE_TEXT_DARK[d.side] }}>{searchValue?.toFixed(3) ?? "—"}</strong>
+                        </span>{" "}
+                        <span style={{ color: "var(--text-dark-muted)" }}>for {SIDE_LABEL[d.side]}</span>
+                      </span>
+                    )}
+                    {aux && (
+                      <span
+                        style={{ color: "var(--text-dark-muted)" }}
+                        title="predicted terminal score in points, from the side to move: net-worth differential plus 10 per turn the game ends before the cap. Unlike value, this keeps discriminating once a win is already certain."
+                      >
+                        score{" "}
+                        <strong style={{ color: aux.score >= 0 ? "#86efac" : "#fca5a5" }}>
+                          {aux.score >= 0 ? "+" : ""}
+                          {aux.score.toFixed(0)}
+                        </strong>
+                      </span>
+                    )}
+                    {aux && (
+                      <span style={{ color: "var(--text-dark-muted)" }} title="trajectory-balance log-partition estimate">
+                        log Z <strong style={{ color: "var(--text-dark)" }}>{aux.logZ.toFixed(2)}</strong>
+                      </span>
+                    )}
+                    {analysis && analysis.nodes.length > 0 && (
+                      <span style={{ color: "var(--text-dark-muted)" }}>
+                        {analysis.nodes.length} nodes · root {analysis.nodes[0].totalVisits} visits
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {/* Necromancer risk over the aux head's horizon: one bar per
+                    side-turn ahead. Hazard, not survival (a tall bar is a
+                    necromancer in trouble); the channels are [mover, opponent]. */}
+                {aux && aux.necroHazardMover.length > 0 && (
+                  <div style={{ marginBottom: "0.6rem" }}>
+                    <div style={{ color: "var(--text-dark-muted)", fontSize: "0.7rem", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.04em" }}>
+                      necromancer risk <span style={{ textTransform: "none", fontWeight: 400 }}>(taller = more likely dead by then)</span>
+                    </div>
+                    {[0, 1].map((side) => {
+                      const curve = side === d.side ? aux.necroHazardMover : aux.necroHazardOpponent;
+                      return (
+                        <div key={side} style={{ display: "flex", alignItems: "flex-end", gap: 2, height: 26, marginTop: 2 }}>
+                          <span style={{ color: SIDE_TEXT_DARK[side], fontSize: "0.72rem", width: "3rem" }}>{side === 0 ? "Yellow" : "Blue"}</span>
+                          {curve.map((p, i) => (
+                            <div
+                              key={i}
+                              title={`dead within +${i + 1} side-turns: ${(p * 100).toFixed(0)}%`}
+                              style={{ width: 10, height: `${Math.max(2, p * 24)}px`, background: SIDE_FILL[side], opacity: 0.35 + 0.65 * p }}
+                            />
+                          ))}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Breadcrumb of the variation being viewed. Clicking a step
+                    truncates to it, so backing out of a line is one click. */}
+                {walk && (
+                  <div style={{ marginBottom: "0.5rem", fontSize: "0.8rem", fontFamily: "var(--font-mono)" }}>
+                    <button
+                      type="button"
+                      onClick={clearWalk}
+                      style={{ background: "none", border: "none", padding: 0, cursor: "pointer", color: "#93c5fd", marginRight: "0.3rem" }}
+                    >
+                      root
+                    </button>
+                    {walk.labels.map((l, i) => (
+                      <span key={i}>
+                        <span style={{ color: "var(--text-dark-muted)" }}>→</span>{" "}
+                        <button
+                          type="button"
+                          onClick={() => void showLine(walk.line.slice(0, i + 1), walk.labels.slice(0, i + 1))}
+                          style={{
+                            background: "none",
+                            border: "none",
+                            padding: 0,
+                            cursor: "pointer",
+                            font: "inherit",
+                            color: i === walk.labels.length - 1 ? SIDE_TEXT_DARK[0] : "#93c5fd",
+                            marginRight: "0.3rem",
+                          }}
+                          title={l}
+                        >
+                          {l.length > 22 ? `${l.slice(0, 22)}…` : l}
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {analysis &&
+                  analysis.nodes.length > 0 &&
+                  (analysis.nodes[0].kernel.length > 0 ? (
+                    <KernelMatrix node={analysis.nodes[0]} order={displayOrder(analysis.nodes[0], sort)} max={24} />
+                  ) : (
+                    <div style={{ color: "var(--text-dark-muted)", fontSize: "0.74rem", marginBottom: "0.5rem" }}>
+                      kernel off (kernel_sigma = 0) — candidates are scored independently, as in self-play. Raise
+                      kernel_sigma in the search config to pool statistics across similar turns and see the influence
+                      matrix.
+                    </div>
+                  ))}
+
+                {analysis && analysis.nodes.length > 0 ? (
+                  <AnalysisTree
+                    nodes={analysis.nodes}
+                    chosen={analysis.chosen}
+                    sort={sort}
+                    expanded={expanded}
+                    onToggle={onToggleTree}
+                    onPlay={onPlayTree}
+                    onForce={session && !compose && !analysing ? forceVisit : undefined}
+                    shown={walk?.line}
+                    onCommit={onCommitTree}
+                    maxDepth={64}
+                    filter={treeFilter}
+                  />
+                ) : (
+                  <div style={{ color: "var(--text-dark-muted)" }}>
+                    {analysing ? "running the search…" : "press analyse to search this position"}
+                  </div>
+                )}
+              </AnalysisPanel>
+            )}
+          </div>
+        </div>
+      )}
+
+      {error && (
+        <div className="error-banner" role="alert" style={{ marginTop: "0.75rem" }}>
+          <span aria-hidden>⚠</span>
+          <span style={{ flex: 1 }}>{error}</span>
+          <button type="button" className="btn btn--sm btn--subtle" onClick={() => setError(null)} aria-label="dismiss">
+            ✕
+          </button>
+        </div>
+      )}
       {/* Keyed: analysis and play are separate panels (switching remounts, so
           play follows the net's moves again). */}
-      {latticeOn && (analysisOn ? <LatticePanel key="analysis" state={canAnalyse && !compose ? shownState : null} auto /> : <LatticePanel key="play" state={state} />)}
+      {latticeOn &&
+        (analysisOn ? (
+          <LatticePanel key="analysis" state={canAnalyse && !compose ? shownState : null} auto />
+        ) : (
+          <LatticePanel key="play" state={state} />
+        ))}
     </section>
   );
 }
 
-/** A unit: a disc a size smaller than the cell, so a graveyard's ring stays
- *  visible around it; a gold "$" badge top right when it stands on a
- *  graveyard, damage bottom right. */
-export function Piece({ cell, pstate, grave = false }: { cell: number; pstate: number; grave?: boolean }) {
-  const side = pieceSide(cell);
-  const def = UNITS[pieceUnit(cell)];
-  const dmg = damageOf(pstate);
-  const spent = isExhausted(pstate) || (hasMoved(pstate) && hasAttacked(pstate));
+/** The dark, high-contrast surface the live analysis sits on. */
+function AnalysisPanel({ children }: { children: ReactNode }) {
   return (
-    <g style={{ pointerEvents: "none", opacity: spent ? 0.55 : 1 }}>
-      <circle
-        r={R - 8}
-        fill={SIDE_FILL[side]}
-        stroke={def.necromancer ? "#fff" : "rgba(0,0,0,0.35)"}
-        strokeWidth={def.necromancer ? 2.5 : 1}
-      />
-      <text textAnchor="middle" dy="0.35em" fontSize={12} fontWeight={700} fill={SIDE_INK[side]}>
-        {def.ch}
-      </text>
-      {grave && (
-        <>
-          <circle cx={R - 10} cy={-(R - 11)} r={5.5} fill="#c8b06a" stroke="#4a4438" strokeWidth={1} />
-          <text x={R - 10} y={-(R - 11)} textAnchor="middle" dy="0.35em" fontSize={8} fontWeight={700} fill="#2a2418">
-            $
-          </text>
-        </>
-      )}
-      {dmg > 0 && (
-        <>
-          <circle cx={R - 10} cy={R - 11} r={6} fill="#c0392b" />
-          <text x={R - 10} y={R - 11} textAnchor="middle" dy="0.35em" fontSize={8} fontWeight={700} fill="#fff">
-            {dmg}
-          </text>
-        </>
-      )}
-    </g>
-  );
-}
-
-function UnitCard({ cell, pstate, at }: { cell: number; pstate: number; at: number }) {
-  const def = UNITS[pieceUnit(cell)];
-  const keywords = [
-    def.necromancer && "necromancer",
-    def.lumbering && "lumbering",
-    def.flying && "flying",
-    def.persistent && "persistent",
-    def.spawn && "spawn",
-  ].filter(Boolean);
-  return (
-    <div style={{ marginTop: 6, paddingTop: 6, borderTop: "1px solid #eee", color: "#333" }}>
-      <strong>{def.name}</strong> at {cellName(at)}
-      <div style={{ color: "#666" }}>
-        atk {def.attack} · def {def.defense}
-        {damageOf(pstate) > 0 && ` (−${damageOf(pstate)})`} · spd {def.speed} · rng {def.range}
-      </div>
-      {keywords.length > 0 && <div style={{ color: "#888" }}>{keywords.join(", ")}</div>}
-      <div style={{ color: "#888" }}>
-        {hasMoved(pstate) ? "moved" : "can move"} · {hasAttacked(pstate) ? "attacked" : "can attack"}
-        {isExhausted(pstate) && " · just spawned"}
-      </div>
+    <div className="panel-dark" style={{ fontSize: "0.85rem", minWidth: 0 }}>
+      {children}
     </div>
   );
 }
 
+// ── ClockPanel ───────────────────────────────────────────────────────────────
+
+/** The timed-match bar. Owns the 200 ms tick, so the clock faces re-render
+ *  five times a second without re-rendering the board, the record or the
+ *  analysis tree. Also ends a human's turn when their time runs out. */
+const ClockPanel = memo(function ClockPanel(p: {
+  on: boolean;
+  setOn: (v: boolean) => void;
+  tc: [SideTC, SideTC];
+  setTc: (t: [SideTC, SideTC]) => void;
+  warmup: number;
+  setWarmup: (v: number) => void;
+  seats: [Seat, Seat];
+  clock: MutableRefObject<ClockState>;
+  running: boolean;
+  /** Turn number of the position at the tip. */
+  turn: number;
+  onExpire: () => void;
+}) {
+  const [, setTick] = useState(0);
+  const live = useRef(p);
+  live.current = p;
+  useEffect(() => {
+    if (!p.on) return;
+    const id = setInterval(() => {
+      const { clock, tc, seats, onExpire } = live.current;
+      const c = clock.current;
+      if (c.side !== null && c.timed && !c.expired && c.since !== null) {
+        const left = tc[c.side].secs * 1000 - c.used - (Date.now() - c.since);
+        if (left <= 0 && seats[c.side] === "human") {
+          c.expired = true;
+          onExpire();
+        }
+      }
+      setTick((x) => (x + 1) % 1_000_000);
+    }, 200);
+    return () => clearInterval(id);
+  }, [p.on]);
+
+  const c = p.clock.current;
+  const left: [number, number] = [p.tc[0].secs * 1000, p.tc[1].secs * 1000];
+  if (c.side !== null && c.timed) left[c.side] -= c.used + (c.since !== null ? Date.now() - c.since : 0);
+  const visits = (s: number) => p.seats[s] === "net" && p.tc[s].mode === "visits";
+  const timed = (s: number) => (c.side === s ? c.timed : p.turn + 1 >= 2 && !visits(s));
+  const view: ClockView = { left, running: p.running ? c.side : null, timed: [timed(0), timed(1)] };
+  return (
+    <TimeControlBar
+      on={p.on}
+      setOn={p.setOn}
+      tc={p.tc}
+      setTc={p.setTc}
+      warmup={p.warmup}
+      setWarmup={p.setWarmup}
+      netSide={[p.seats[0] === "net", p.seats[1] === "net"]}
+      names={SIDE_LABEL}
+      view={view}
+    />
+  );
+});
+
+// ── BoardView ────────────────────────────────────────────────────────────────
+
+const TRAIL = "#22d3ee";
+const KILL = "#ef4444";
+const UNSUMMON = "#c58bff";
+const SPAWN = "#7CFC9A";
+const DAMAGE = "#fb923c";
+const GRAVE_RING = "#c8b06a";
+
+interface BoardViewProps {
+  d: DecodedBoard;
+  /** What changed since the comparison position (drawn when given). */
+  diff: PositionDiff | null;
+  moveSet: Set<number>;
+  attackSet: Set<number>;
+  spawnSet: Set<number>;
+  ringNext: Set<number>;
+  ring: number[];
+  ringMode: boolean;
+  selected: number | null;
+  canAct: boolean;
+  /** A click that may play; false hands it to the inspector. Stable identity. */
+  onCell: (i: number) => boolean;
+  coords: boolean;
+  threats: boolean;
+  spawns: boolean;
+  /** Aux hex-control channel to tint, 0..1 per cell. */
+  control: { values: number[]; rgb: string } | null;
+  /** Drawn over the board when the game is over. */
+  gameOver: string | null;
+}
+
+/** The board SVG plus the hex inspector. Hover / pin state lives here, so
+ *  inspecting re-renders only this, not the record or the analysis tree.
+ *
+ *  Any hex can be inspected at any time (enemy units, empty hexes, during the
+ *  engine's turn, in history or in a variation): hover inspects; a click that
+ *  does not play (or right-click / Alt+click) pins; Esc unpins. */
+const BoardView = memo(function BoardView(p: BoardViewProps) {
+  const { d, onCell } = p;
+  const spec = d.spec;
+  const [hovered, setHovered] = useState<number | null>(null);
+  const [pinned, setPinned] = useState<number | null>(null);
+  // A new board size invalidates any cell index held.
+  useEffect(() => {
+    setHovered(null);
+    setPinned(null);
+  }, [d.n]);
+  useShortcuts([
+    {
+      key: "Escape",
+      description: "Unpin the inspected hex",
+      group: "Live Play",
+      when: pinned !== null,
+      handler: () => setPinned(null),
+    },
+  ]);
+  const inspected = pinned ?? hovered ?? p.selected;
+  const at = useCallback((i: number) => `translate(${spec.px(i)},${spec.py(i)})`, [spec]);
+  const cells = useMemo(() => Array.from({ length: spec.cells }, (_, i) => i), [spec]);
+
+  const togglePin = useCallback((i: number) => setPinned((x) => (x === i ? null : i)), []);
+  const click = useCallback(
+    (i: number, e: ReactMouseEvent) => {
+      if (e.altKey) togglePin(i);
+      else if (!onCell(i)) togglePin(i);
+    },
+    [onCell, togglePin],
+  );
+
+  // Base layer: hexes, graveyards, overlays drawn under pieces, pieces, and
+  // the selection's highlights. Independent of hover.
+  const base = useMemo(() => {
+    const threatHit = new Uint8Array(spec.cells);
+    let necroThreatened: number | null = null;
+    if (p.threats && d.winner === 0) {
+      const enemy = 1 - d.side;
+      for (let i = 0; i < spec.cells; i++) {
+        const c = d.cells[i];
+        if (c === 0 || pieceSide(c) !== enemy) continue;
+        for (const t of threatCells(d, i, { ignoreSpent: true })) threatHit[t] = 1;
+      }
+      for (let i = 0; i < spec.cells; i++) {
+        const c = d.cells[i];
+        if (c !== 0 && pieceSide(c) === d.side && UNITS[pieceUnit(c)].necromancer && threatHit[i]) necroThreatened = i;
+      }
+    }
+    const spawnZone = new Set(p.spawns && d.winner === 0 ? spawnCells(d, d.side) : []);
+    return (
+      <>
+        {cells.map((i) => {
+          const c = d.cells[i];
+          const grave = spec.isGraveyard[i];
+          const isSpawn = p.spawnSet.has(i);
+          const isSel = p.selected === i;
+          const isAttack = !p.ringMode && p.attackSet.has(i);
+          const isMove = !p.ringMode && p.moveSet.has(i);
+          const ringAt = p.ringMode ? p.ring.indexOf(i) : -1;
+          const isRingNext = p.ringMode && p.ringNext.has(i);
+          const cv = p.control?.values[i];
+          return (
+            <g key={i} transform={at(i)} pointerEvents="none">
+              <polygon
+                points={spec.hexPoints}
+                fill={isSpawn ? "#2f5c3a" : grave ? "#4a4438" : "#333942"}
+                stroke={isSel ? "#f4f4f4" : isAttack ? "#ef6b55" : "#161a20"}
+                strokeWidth={isSel || isAttack ? 2.5 : 1}
+              />
+              {grave && <polygon points={spec.hexPoints} transform="scale(0.8)" fill="none" stroke={GRAVE_RING} strokeWidth={1.5} />}
+              {cv !== undefined && p.control && (
+                <polygon points={spec.hexPoints} fill={`rgba(${p.control.rgb},${(cv * 0.72).toFixed(3)})`} />
+              )}
+              {threatHit[i] === 1 && (
+                <polygon
+                  points={spec.hexPoints}
+                  transform="scale(0.86)"
+                  fill={d.side === 1 ? "rgba(234,179,8,0.16)" : "rgba(59,130,246,0.2)"}
+                  stroke="#ff5a5a"
+                  strokeOpacity={0.55}
+                  strokeDasharray="3 2"
+                />
+              )}
+              {spawnZone.has(i) && (
+                <polygon points={spec.hexPoints} transform="scale(0.72)" fill="none" stroke={SIDE_FILL[d.side]} strokeWidth={2} strokeDasharray="4 3" />
+              )}
+              {grave && c === 0 && !isMove && !isSpawn && (
+                <text textAnchor="middle" dy="0.35em" fontSize={15} fill="#9a8f74">
+                  †
+                </text>
+              )}
+              {c !== 0 && <Piece cell={c} pstate={d.pstate[i]} grave={grave} />}
+              {isMove && <circle r={5} fill="rgba(120,220,140,0.9)" />}
+              {ringAt >= 0 && (
+                <>
+                  <polygon points={spec.hexPoints} fill="none" stroke="#b49cff" strokeWidth={3} />
+                  <text x={13} y={-11} fontSize={11} fontWeight={700} fill="#d9ccff">
+                    {ringAt + 1}
+                  </text>
+                </>
+              )}
+              {isRingNext && <circle cx={13} cy={11} r={5} fill={p.ring.length >= 2 && i === p.ring[0] ? "#ffd166" : "#b49cff"} />}
+              {isSpawn && <circle r={5} fill="rgba(150,230,170,0.95)" />}
+            </g>
+          );
+        })}
+        {necroThreatened !== null && (
+          <g transform={at(necroThreatened)} pointerEvents="none">
+            <circle r={16} fill="none" stroke={KILL} strokeWidth={2.5}>
+              <animate attributeName="r" values="15;19;15" dur="1.2s" repeatCount="indefinite" />
+              <animate attributeName="opacity" values="1;0.35;1" dur="1.2s" repeatCount="indefinite" />
+            </circle>
+          </g>
+        )}
+      </>
+    );
+  }, [d, spec, cells, at, p.spawnSet, p.selected, p.attackSet, p.moveSet, p.ring, p.ringMode, p.ringNext, p.control, p.threats, p.spawns]);
+
+  // What changed since the comparison position.
+  const diffLayer = useMemo(() => {
+    const df = p.diff;
+    if (!df) return null;
+    const arrow = (a: number, b: number) => {
+      const [x1, y1, x2, y2] = [spec.px(a), spec.py(a), spec.px(b), spec.py(b)];
+      const len = Math.hypot(x2 - x1, y2 - y1) || 1;
+      const k = (len - 9) / len;
+      return { x1, y1, x2: x1 + (x2 - x1) * k, y2: y1 + (y2 - y1) * k };
+    };
+    return (
+      <g pointerEvents="none">
+        {[...df.graveyardFlipped.entries()].map(([g, f]) => (
+          <polygon
+            key={`g${g}`}
+            transform={`${at(g)} scale(0.93)`}
+            points={spec.hexPoints}
+            fill="none"
+            stroke={f.next === null ? "#fde047" : SIDE_FILL[f.next]}
+            strokeWidth={3}
+          />
+        ))}
+        {[...df.movedFrom.entries()].map(([a, b]) => (
+          <line key={`t${a}`} {...arrow(a, b)} stroke={TRAIL} strokeWidth={2.2} strokeDasharray="4 3" markerEnd="url(#live-trail-head)" opacity={0.95} />
+        ))}
+        {[...df.killed.keys()].map((i) => (
+          <g key={`k${i}`} transform={at(i)} stroke={KILL} strokeLinecap="round" opacity={0.95}>
+            <circle r={14} fill="none" strokeWidth={2} />
+            <line x1={-7} y1={-7} x2={7} y2={7} strokeWidth={3} />
+            <line x1={-7} y1={7} x2={7} y2={-7} strokeWidth={3} />
+          </g>
+        ))}
+        {[...df.unsummoned.keys()].map((i) => (
+          <circle key={`u${i}`} transform={at(i)} r={14} fill="none" stroke={UNSUMMON} strokeWidth={2.2} strokeDasharray="4 2.5" />
+        ))}
+        {[...df.spawned.keys()].map((i) => (
+          <g key={`s${i}`} transform={at(i)}>
+            <circle r={15} fill="none" stroke={SPAWN} strokeWidth={2} />
+            <text x={-12} y={-9} textAnchor="middle" fontSize={11} fontWeight={700} fill={SPAWN}>
+              +
+            </text>
+          </g>
+        ))}
+        {[...df.damaged.entries()].map(([i, dm]) => (
+          <g key={`d${i}`} transform={at(i)}>
+            <rect x={-spec.R + 2} y={-spec.R + 6} width={14} height={10} rx={3} fill={DAMAGE} />
+            <text x={-spec.R + 9} y={-spec.R + 11} textAnchor="middle" dy="0.35em" fontSize={7.5} fontWeight={700} fill="#1b1f26">
+              −{dm.next - dm.prev}
+            </text>
+          </g>
+        ))}
+      </g>
+    );
+  }, [p.diff, spec, at]);
+
+  // Hovering (or pinning) a unit with nothing selected previews where it can
+  // walk and what it can strike; units not on the move are shown as fresh
+  // (what they threaten on their own next turn).
+  const preview = useMemo(() => {
+    if (inspected === null || p.selected !== null || p.ringMode) return null;
+    const c = d.cells[inspected];
+    if (c === 0) return null;
+    const fresh = d.winner !== 0 || pieceSide(c) !== d.side;
+    const threat = threatCells(d, inspected, { ignoreSpent: fresh });
+    const moves = moveTargets(d, inspected, { ignoreSpent: fresh });
+    const side = pieceSide(c);
+    return (
+      <g pointerEvents="none">
+        {threat.map((i) => (
+          <polygon
+            key={`pt${i}`}
+            transform={`${at(i)} scale(0.9)`}
+            points={spec.hexPoints}
+            fill={d.cells[i] !== 0 ? "rgba(255,90,90,0.32)" : "rgba(255,90,90,0.12)"}
+            stroke="#ff5a5a"
+            strokeOpacity={0.6}
+            strokeWidth={d.cells[i] !== 0 ? 2 : 0.8}
+          />
+        ))}
+        {moves.map((i) => (
+          <circle key={`pm${i}`} transform={at(i)} r={4} fill={SIDE_FILL[side]} opacity={0.75} />
+        ))}
+      </g>
+    );
+  }, [d, inspected, p.selected, p.ringMode, at, spec]);
+
+  // The only layer that takes the pointer: one transparent hex per cell, on top.
+  const hit = useMemo(
+    () => (
+      <g>
+        {cells.map((i) => {
+          const c = d.cells[i];
+          const what = c ? `${pieceSide(c) === 0 ? "Yellow" : "Blue"} ${UNITS[pieceUnit(c)].name}` : "empty";
+          return (
+            <polygon
+              key={i}
+              transform={at(i)}
+              points={spec.hexPoints}
+              fill="transparent"
+              style={{ cursor: "pointer" }}
+              onMouseEnter={() => setHovered(i)}
+              onClick={(e) => click(i, e)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                togglePin(i);
+              }}
+            >
+              <title>{`${spec.cellName(i)} · ${what}${spec.isGraveyard[i] ? " · graveyard" : ""}`}</title>
+            </polygon>
+          );
+        })}
+      </g>
+    ),
+    [cells, d, spec, at, click, togglePin],
+  );
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}>
+      <svg
+        viewBox={`0 0 ${spec.svgW.toFixed(1)} ${spec.svgH.toFixed(1)}`}
+        width="100%"
+        role="img"
+        aria-label={`${d.n}×${d.n} Minions position, turn ${d.turn}, ${d.side === 0 ? "yellow" : "blue"} to move`}
+        style={{ display: "block", background: "#20242b", borderRadius: "var(--radius-md)", aspectRatio: `${spec.svgW} / ${spec.svgH}`, height: "auto" }}
+        onMouseLeave={() => setHovered(null)}
+      >
+        <defs>
+          <marker id="live-trail-head" viewBox="0 0 10 10" refX="6" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse">
+            <path d="M 0 0 L 10 5 L 0 10 z" fill={TRAIL} />
+          </marker>
+        </defs>
+        {base}
+        {preview}
+        {diffLayer}
+        {inspected !== null && (
+          <polygon transform={at(inspected)} points={spec.hexPoints} fill="none" stroke={pinned !== null ? "#93c5fd" : "#e6ebf2"} strokeWidth={2} pointerEvents="none" />
+        )}
+        {p.coords && (
+          <g pointerEvents="none">
+            {cells.map((i) => (
+              <text key={`c${i}`} transform={at(i)} textAnchor="middle" y={-11} fontSize={8} fill="#aab2bf">
+                {spec.cellName(i)}
+              </text>
+            ))}
+          </g>
+        )}
+        {p.gameOver && (
+          <g pointerEvents="none">
+            <rect x={0} y={0} width={spec.svgW} height={spec.svgH} fill="rgba(16,18,22,0.6)" rx={8} />
+            <text x={spec.svgW / 2} y={spec.svgH / 2 - 6} textAnchor="middle" fontSize={20} fontWeight={700} fill="#fff">
+              Game over
+            </text>
+            <text x={spec.svgW / 2} y={spec.svgH / 2 + 20} textAnchor="middle" fontSize={15} fill="#e6e9ee">
+              {p.gameOver}
+            </text>
+          </g>
+        )}
+        {hit}
+      </svg>
+      <div style={{ fontSize: "0.74rem", color: "var(--text-muted)" }}>
+        Hover any hex to inspect · {p.canAct ? "click to play, " : "click, "}right-click or Alt+click to pin · Esc unpins
+      </div>
+      <UnitInspectorCard board={d} cell={inspected} pinned={pinned !== null} onUnpin={() => setPinned(null)} />
+    </div>
+  );
+});
+
 function SeatPicker({ label, seat, onChange }: { label: string; seat: Seat; onChange: (s: Seat) => void }) {
   return (
-    <label style={{ display: "flex", flexDirection: "column", fontSize: "0.85rem", color: "#555" }}>
+    <label style={{ display: "flex", flexDirection: "column", fontSize: "0.75rem", color: "var(--text-muted)", gap: 2 }}>
       {label}
-      <select value={seat} onChange={(e) => onChange(e.target.value as Seat)}>
+      <select value={seat} onChange={(e) => onChange(e.target.value as Seat)} style={{ fontSize: "0.85rem", padding: "0.2rem 0.3rem", borderRadius: "var(--radius-sm)", border: "1px solid var(--border)", background: "var(--surface)" }}>
         {(Object.keys(SEAT_LABELS) as Seat[]).map((s) => (
-          <option key={s} value={s}>{SEAT_LABELS[s]}</option>
+          <option key={s} value={s}>
+            {SEAT_LABELS[s]}
+          </option>
         ))}
       </select>
     </label>
