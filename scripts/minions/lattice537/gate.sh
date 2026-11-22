@@ -11,6 +11,8 @@
 D=data/models/minions/lattice537
 # The lineage's scripts (tracked; data stays in $D, which links back to them).
 S=scripts/minions/lattice537
+# Item 1 (2026-11-21): target 0.60 yellow value in --even-bid matches to eliminate the 74-78% Blue bias.
+export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.60}
 g=$1
 c=$(cat $D/champion 2>/dev/null || echo 200)
 [ -f $D/nets/gen$g/COPY ] && exit 0

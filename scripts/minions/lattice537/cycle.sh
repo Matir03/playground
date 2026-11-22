@@ -286,15 +286,34 @@ LV=${LV---lview}
 T2_ARCH=${T2_ARCH:-64x4}
 EVAL_EVERY=${EVAL_EVERY:-20}
 KEEP_DATA=${KEEP_DATA:-12}
+# Item 1 (2026-11-21): --even-bid target 0.60 eliminates the 74-78% Blue bias in gate/eval matches.
+export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.60}
+# Optional floor on generation numbers included in training windows (0 = no floor).
+DATA_MIN_GEN=${DATA_MIN_GEN:-0}
 mkdir -p $D/data $D/nets $D/explorer
 rm -f $D/gate.lock $D/evals.lock $D/training.busy
 if [ ! -f $D/nets/gen0/meta.json ]; then
   echo "=== gen 0: steps gen 537 + lt1 tier 2 ($(date +%T))"
   $PY python/minions_lattice_learner.py --export-only --t1 $S537/net.pt --t1-arch $T1_ARCH --init $D/seed/lt1_t2.pt --arch $T2_ARCH --out $D/nets/gen0 > $D/nets/gen0.train.log 2>&1 || { tail $D/nets/gen0.train.log; exit 1; }
 fi
+is_lview_v2_net() {  # returns 0 iff net dir $1 has "lview_v2": true in meta.json or lattice.json
+  local d=$1 f
+  for f in "$d/meta.json" "$d/lattice.json"; do
+    [ -f "$f" ] && grep -q '"lview_v2"[[:space:]]*:[[:space:]]*true' "$f" && return 0
+  done
+  return 1
+}
 if [ -z "$START" ]; then
   START=1
   for g in $(ls $D/data | sed -n 's/^gen\([0-9]*\)$/\1/p' | sort -n); do [ -f $D/data/gen$g/DONE ] && START=$((g + 1)); done
+  # Resuming from a freshly prepared seed net (e.g. nets/gen1366 in $D/chain while last DONE data is gen1365):
+  # advance START to chain + 1 so new data does not collide with the seed net generation.
+  if [ "${CHAIN:-1}" = 1 ] && [ -f "$D/chain" ]; then
+    b_init=$(cat "$D/chain" 2>/dev/null || true)
+    if [[ "$b_init" =~ ^[0-9]+$ ]] && [ -f "$D/nets/gen$b_init/meta.json" ] && [ $((b_init + 1)) -gt $START ]; then
+      START=$((b_init + 1))
+    fi
+  fi
 fi
 gen=$START
 POOL=$D/openings.bin
@@ -364,13 +383,46 @@ refill() {  # refill <net> <mean> <cap>
 START_MEAN=${START_MEAN:-10}
 train_gen() {
   local g=$1 data="" w try
-  for w in $(seq $((g - WINDOW + 1)) $g); do [ -f $D/data/gen$w/DONE ] && { [ "${T2M_ONLY:-0}" = 0 ] || [ -d $D/data/gen$w/t2m ]; } && data="$data $D/data/gen$w"; done
+  local prev=$D/nets/gen$(base)
+  # Clean V1/V2 window isolation: never mix V1 and lview_v2 data in the same training window.
+  local want_v2=0
+  if is_lview_v2_net "$prev" || [[ " $LEARN_FLAGS " == *" --lview-v2 "* ]]; then
+    want_v2=1
+  fi
+  for w in $(seq $((g - WINDOW + 1)) $g); do
+    [ "$w" -lt "${DATA_MIN_GEN:-0}" ] && continue
+    [ -f $D/data/gen$w/DONE ] || continue
+    if [ "$want_v2" = 1 ]; then
+      [ -f $D/data/gen$w/LVIEW_V2 ] || continue
+    else
+      [ ! -f $D/data/gen$w/LVIEW_V2 ] || continue
+    fi
+    { [ "${T2M_ONLY:-0}" = 0 ] || [ -d $D/data/gen$w/t2m ]; } && data="$data $D/data/gen$w"
+  done
   # Large-tree data (BIG_SECS): the last BIG_WINDOW generations' harvested records, a fixed BIG_SHARE of each tier-2
   # batch; the steps over the cycle records stay as without them (--steps-from other).
   local big="" bflags=""
-  for w in $(seq $((g - ${BIG_WINDOW:-4} + 1)) $g); do [ -f $D/data/big$w/DONE ] && big="$big $D/data/big$w"; done
+  for w in $(seq $((g - ${BIG_WINDOW:-4} + 1)) $g); do
+    [ "$w" -lt "${DATA_MIN_GEN:-0}" ] && continue
+    [ -f $D/data/big$w/DONE ] || continue
+    if [ "$want_v2" = 1 ]; then
+      [ -f $D/data/big$w/LVIEW_V2 ] || continue
+    else
+      [ ! -f $D/data/big$w/LVIEW_V2 ] || continue
+    fi
+    big="$big $D/data/big$w"
+  done
   [ -n "$big" ] && bflags="--t2-sub t2,t2h --t2h-share ${BIG_SHARE:-0.25} --steps-from other"
   data="$data$big"
+  # MIN_WINDOW: below that many generations of compatible data, no training -- gen g
+  # is a copy of the chain's net (marked COPY; gates and evals skip it).
+  # One generation from scratch cost 660 -> 0.23 (2026-10-10, gen 754).
+  local have=$(echo $data | wc -w)
+  if [ $have -lt ${MIN_WINDOW:-1} ]; then
+    echo "=== gen $g: $have of ${MIN_WINDOW} generations of $([ "$want_v2" = 1 ] && echo v2 || echo v1) data: no training, a copy of gen $(base) ($(date +%T))"
+    rm -rf $D/nets/gen$g; cp -r $prev $D/nets/gen$g; touch $D/nets/gen$g/COPY
+    return 0
+  fi
   local ep=$EPOCHS
   if [ "${EXCLUSIVE:-0}" = 1 ]; then
     # Exclusive large-tree data: every gen dir holds harvested tier-2 records (t2h); TRAIN_STEPS fixed steps per gen
@@ -380,16 +432,6 @@ train_gen() {
 import sys; sys.path.insert(0,'python'); import minions_lattice_learner as L
 r,_=L.load_t2(sys.argv[1:], sub='t2,t2h'); print(len(r))" $data)
     ep=$(python3 -c "print(${TRAIN_STEPS:-268}*512/(max($n,1)*0.95))")
-  fi
-  local prev=$D/nets/gen$(base)
-  # MIN_WINDOW: below that many generations of data, no training -- gen g
-  # is a copy of the chain's net (marked COPY; gates and evals skip it).
-  # One generation from scratch cost 660 -> 0.23 (2026-10-10, gen 754).
-  local have=$(echo $data | wc -w)
-  if [ $have -lt ${MIN_WINDOW:-1} ]; then
-    echo "=== gen $g: $have of ${MIN_WINDOW} generations of data: no training, a copy of gen $(base) ($(date +%T))"
-    rm -rf $D/nets/gen$g; cp -r $prev $D/nets/gen$g; touch $D/nets/gen$g/COPY
-    return 0
   fi
   echo "=== gen $g: train on$data ($(date +%T))"
   for try in 1 2; do
@@ -434,9 +476,23 @@ self_gate() {
 # main gate) and "h2h" mean vs max at gens = 2 mod GATE_EVERY.
 shadow_gen() {
   local g=$1 data="" w try
-  for w in $(seq $((g - WINDOW + 1)) $g); do [ -f $D/data/gen$w/DONE ] && [ -d $D/data/gen$w/t2m ] && data="$data $D/data/gen$w"; done
-  local cm=$(cat $D/chain_m) have=$(echo $data | wc -w)
+  local cm=$(cat $D/chain_m)
   local prev=$D/nets/gen$cm
+  local want_v2=0
+  if is_lview_v2_net "$prev" || [[ " $LEARN_FLAGS " == *" --lview-v2 "* ]]; then
+    want_v2=1
+  fi
+  for w in $(seq $((g - WINDOW + 1)) $g); do
+    [ "$w" -lt "${DATA_MIN_GEN:-0}" ] && continue
+    [ -f $D/data/gen$w/DONE ] && [ -d $D/data/gen$w/t2m ] || continue
+    if [ "$want_v2" = 1 ]; then
+      [ -f $D/data/gen$w/LVIEW_V2 ] || continue
+    else
+      [ ! -f $D/data/gen$w/LVIEW_V2 ] || continue
+    fi
+    data="$data $D/data/gen$w"
+  done
+  local have=$(echo $data | wc -w)
   if [ $have -lt ${MIN_WINDOW:-1} ]; then
     echo "=== gen ${g}m: $have of ${MIN_WINDOW} generations of mean-target data: no training, a copy of gen $cm ($(date +%T))"
     rm -rf $D/nets/gen${g}m; cp -r $prev $D/nets/gen${g}m; touch $D/nets/gen${g}m/COPY
@@ -563,7 +619,7 @@ while [ ! -f $D/STOP ]; do
       $BIN lattice-gen --out $D/data/gen$gen --onnx $(onnx_of $spnet) --secs $BIG_SECS --start-turn-mean $f --seed $((1000 + gen)) \
         --pool $POOL --n1 ${BIG_N1:-4000} --n2 ${N2:-20} --stepwise --step-search --step-n1 ${BIG_N1:-4000} --rooted-frac 0 \
         --value-prior-tau $VPRIOR $LV --workers 8 --games 2 --inflight 16 --pw-c ${PW_C:-16} --pw-alpha ${PW_ALPHA:-0.5} --game-log --cuda-graph \
-        --backup-p inf --harvest-min ${BIG_HMIN:-400} --random-handicap --keep-tree --harvest-t1 --energy-min-visits 800 \
+        --backup-p ${BACKUP_P:-inf} --harvest-min ${BIG_HMIN:-400} --random-handicap --keep-tree --harvest-t1 --energy-min-visits 800 \
         ${BIG_FLAGS---harvest-kid-turns 1 --harvest-implicit --step-uniform-frac 0.25} $SEARCH_FLAGS > $D/data/gen$gen.log 2>&1
       st=$?
       ls $D/data/gen$gen/t2h/chunk_*.bin > /dev/null 2>&1 && [ $st = 0 ] && break
@@ -577,6 +633,7 @@ while [ ! -f $D/STOP ]; do
     if [ $try = 2 ]; then [ -n "$lagged" ] && wait $lagpid; exit 1; fi
     sleep 60
   done
+  if is_lview_v2_net $(onnx_of $spnet); then touch $D/data/gen$gen/LVIEW_V2; fi
   touch $D/data/gen$gen/DONE
   grep -E '^  [0-9]+s:' $D/data/gen$gen.log | tail -1
   # Large trees (2026-10-25, user: switch as long as they are no worse; big chain vs control pooled 0.539 +- 0.025):
@@ -587,8 +644,8 @@ while [ ! -f $D/STOP ]; do
     $BIN lattice-gen --out $D/data/big$gen --onnx $(onnx_of $spnet) --secs $BIG_SECS --start-turn-mean $f --seed $((5000 + gen)) \
       --pool $D/data/big$gen.pool.bin --n1 ${BIG_N1:-4000} --n2 ${N2:-20} --stepwise --step-search --step-n1 ${BIG_N1:-4000} --rooted-frac 0 \
       --value-prior-tau $VPRIOR $LV --workers 8 --games 2 --inflight 16 --pw-c ${PW_C:-16} --pw-alpha ${PW_ALPHA:-0.5} --game-log --cuda-graph \
-      --backup-p inf --harvest-min ${BIG_HMIN:-400} --random-handicap ${BIG_FLAGS---harvest-kid-turns 1 --harvest-implicit --step-uniform-frac 0.25} \
-      > $D/data/big$gen.log 2>&1 && ls $D/data/big$gen/t2h/chunk_*.bin > /dev/null 2>&1 && touch $D/data/big$gen/DONE
+      --backup-p ${BACKUP_P:-inf} --harvest-min ${BIG_HMIN:-400} --random-handicap ${BIG_FLAGS---harvest-kid-turns 1 --harvest-implicit --step-uniform-frac 0.25} \
+      > $D/data/big$gen.log 2>&1 && ls $D/data/big$gen/t2h/chunk_*.bin > /dev/null 2>&1 && { if is_lview_v2_net $(onnx_of $spnet); then touch $D/data/big$gen/LVIEW_V2; fi; touch $D/data/big$gen/DONE; }
     rm -f $D/data/big$gen.pool.bin
     echo "  big trees: $(grep -E '^ *[0-9]+s: games' $D/data/big$gen.log | tail -1 | cut -c1-160) $([ -f $D/data/big$gen/DONE ] || echo FAILED)"
   fi

@@ -285,6 +285,20 @@ def has_gpool(path):
     return bool(path) and os.path.exists(path) and any(".gp." in k for k in torch.load(path, map_location="cpu"))
 
 
+def lview_v2_of(path):
+    """Whether a checkpoint uses lview_v2 encoding (its dir's meta.json or lattice.json)."""
+    if not path:
+        return False
+    d = os.path.dirname(path)
+    for fn in ("meta.json", "lattice.json"):
+        p = os.path.join(d, fn)
+        if os.path.exists(p):
+            with open(p) as f:
+                if json.load(f).get("lview_v2"):
+                    return True
+    return False
+
+
 def parse_arch(arch):
     """"CHxBLOCKS" (ResBlocks) or "CHxBLOCKS:tfHEADS" (TfBlocks with that many heads) -> (ch, blocks, heads; 0 = ResNet)."""
     body, _, kind = arch.partition(":")
@@ -494,7 +508,7 @@ class Tier2Export(nn.Module):
         return out
 
 
-def export_onnx(trunk, t2, out, dev, value_prior_tau=0.0, t1_from_t2=False, t1_node=False, t1_trunk=False):
+def export_onnx(trunk, t2, out, dev, value_prior_tau=0.0, t1_from_t2=False, t1_node=False, t1_trunk=False, lview_v2=False):
     """`tier1.onnx` (turn start -> value, fp16 trunk image), `tier2.onnx`
     (trunk image + node + children -> children's logits and values, node
     value) and `lattice.json` (the trunk's width)."""
@@ -544,6 +558,8 @@ def export_onnx(trunk, t2, out, dev, value_prior_tau=0.0, t1_from_t2=False, t1_n
         meta = {"c_trunk": c, "trunk_gather": True}
         if t2.lview:
             meta["lview"] = True
+        if lview_v2:
+            meta["lview_v2"] = True
         if value_prior_tau > 0:
             # The search's priors: children's values over this temperature.
             meta["value_prior_tau"] = value_prior_tau
@@ -736,8 +752,30 @@ def losses(trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=None, aux=No
     return l_prior, l_val, l_node, h_tgt
 
 
-def t1_loss(net, xs, ys, idx):
-    return vloss(net(xs.dense(idx)), ys[idx])
+def vloss_elem(logit, y):
+    """Per-element version of `vloss`, for per-record blending with real game outcomes."""
+    if VALUE_LOSS == "mse":
+        return MSE_SCALE * (torch.sigmoid(logit) - y).pow(2)
+    if VALUE_LOSS == "mse_raw":
+        return (torch.sigmoid(logit) - y).pow(2)
+    if VALUE_LOSS == "bce_excess":
+        yc = y.clamp(1e-6, 1 - 1e-6)
+        return F.binary_cross_entropy_with_logits(logit, y, reduction="none") + (
+            yc * yc.log() + (1 - yc) * (1 - yc).log()
+        )
+    return F.binary_cross_entropy_with_logits(logit, y, reduction="none")
+
+
+def t1_loss(net, xs, ys, idx, out=None, has_out=None, outcome_weight=0.0):
+    logit = net(xs.dense(idx))
+    if outcome_weight <= 0.0 or out is None or has_out is None:
+        return vloss(logit, ys[idx])
+    m = has_out[idx]
+    if not bool(m.any()):
+        return vloss(logit, ys[idx])
+    ls = vloss_elem(logit, ys[idx])
+    lo = vloss_elem(logit, out[idx])
+    return torch.where(m, (1.0 - outcome_weight) * ls + outcome_weight * lo, ls).mean()
 
 
 class RootValue(nn.Module):
@@ -1186,6 +1224,8 @@ def main():
     ap.add_argument("--t1-from-t2", action="store_true", help="no separate tier-1 value: tier 1 is the tier-2 head's node value at the lattice root (turn records train it there)")
     ap.add_argument("--value-prior-tau", type=float, default=0.0, help="export with value-based search priors at this temperature (lattice.json); the prior head is then unused")
     ap.add_argument("--lview", action="store_true", help="lattice-view records (lview.rs): per-kind output slots, a position-value output (tier 1 reads it) and an energy output trained on t1e/ groups")
+    ap.add_argument("--lview-v2", action="store_true", help="lattice-view v2 encoding (plane 24 spawn-skip, stage/net-worth/necro-escape/gy scalars); auto-preserved whenever input checkpoint meta.json/lattice.json has lview_v2: true")
+    ap.add_argument("--outcome-weight", type=float, default=0.0, help="blend weight in [0, 1] on real game outcome loss for t1 records with reserved bit 0 set (offset-8 f32 holds z in [0, 1]); legacy records with reserved bit 0 == 0 use search target only")
     ap.add_argument("--t1-trunk", action="store_true", help="tier 1 is the trunk's own value head, trained on the tier-1 targets alone (not the tier-2 node value, whose rooted records carry best-completion targets); overrides --t1-node / --lview's position value for export")
     ap.add_argument("--t1-node", action="store_true", help="--lview: export tier 1 as the node value at the root (as --t1-from-t2) instead of the position-value output")
     ap.add_argument("--teacher", help="an old-view lattice net dir (net.pt, t2.pt, meta.json): tier-2 targets are its outputs on the same nodes (records need --teacher-view .old files); the position value learns its tier-1 value")
@@ -1242,6 +1282,8 @@ def main():
     ap.add_argument("--cdf-lr", type=float, default=1e-3, help="the --cdf head's peak learning rate")
     ap.add_argument("--vram-frac", type=float, default=0.7, help="cap on this process's share of GPU memory (1 = none); a full 8 GB card preceded two host crashes. 0.75 let the caching allocator hold ~4.4 GB beside 3 matches (7.9 GB total, 2026-10-14). Peak allocated grows with children per energy group: 2.8 GB at 18/group (c4 widening), 3.77 GB at 36/group (c16; 0.45 OOMed), 4.46 GB at 49/group (gen 960, with expandable segments; it OOMed at 0.6 without them). Self-play waits for training and no new match chunk starts during it, so the card holds the learner plus at most one running match")
     args = ap.parse_args()
+    if not (0.0 <= args.outcome_weight <= 1.0):
+        sys.exit(f"--outcome-weight must be in [0, 1], got {args.outcome_weight}")
     globals().update(VALUE_LOSS=args.value_loss, MSE_SCALE=args.mse_scale)
     torch.manual_seed(args.seed)
     ENERGY_TARGET.update(kind=args.energy_target, tau=args.energy_tau)
@@ -1262,10 +1304,18 @@ def main():
     import minions_steps_learner as _sl
     _sl.GPOOL = args.gpool or has_gpool(args.t1) or has_gpool(args.init)
     _sl.NORM = args.norm or norm_of(args.t1 or args.init)
+    lview_v2 = bool(
+        args.lview_v2
+        or lview_v2_of(args.t1)
+        or lview_v2_of(args.init)
+        or (args.average and any(lview_v2_of(os.path.join(d, "net.pt")) for d in args.average))
+    )
     if _sl.NORM != "bn":
         print(f"normalization: {_sl.NORM} (no batch statistics{'' if _sl.NORM != 'onenorm' else ' but the trunk ends'})")
     if _sl.GPOOL:
         print("global pooling bias in every residual block")
+    if lview_v2:
+        print("lview_v2 enabled (meta.json and lattice.json will carry lview_v2: true)")
     net1 = build_t1(args.t1_arch).to(dev)
     if args.t1:
         sd = torch.load(args.t1, map_location=dev)
@@ -1322,11 +1372,22 @@ def main():
             torch.save(cdf2.state_dict(), os.path.join(args.out, cdf2_file))
         if rank is not None:
             torch.save(rank.state_dict(), os.path.join(args.out, "rank.pt"))
-        export_onnx(trunk, t2, args.out, dev, args.value_prior_tau, args.t1_from_t2, args.t1_node, args.t1_trunk)
+        export_onnx(trunk, t2, args.out, dev, args.value_prior_tau, args.t1_from_t2, args.t1_node, args.t1_trunk, lview_v2=lview_v2)
         # The tier-1 net alone, as a steps value net (steps-match etc.).
         steps_export_onnx(net1, args.out, dev)
+        extra_meta = {}
+        if lview_v2:
+            extra_meta["lview_v2"] = True
+        if args.t1_trunk:
+            extra_meta["t1_trunk"] = True
+        if _sl.GPOOL:
+            extra_meta["gpool"] = True
         with open(os.path.join(args.out, "meta.json"), "w") as f:
-            json.dump(meta | {"t1_arch": args.t1_arch, "arch": args.arch, "t1_from_t2": args.t1_from_t2, "lview": args.lview, "norm": _sl.NORM}, f, indent=1)
+            json.dump(
+                meta | {"t1_arch": args.t1_arch, "arch": args.arch, "t1_from_t2": args.t1_from_t2, "lview": args.lview, "norm": _sl.NORM} | extra_meta,
+                f,
+                indent=1,
+            )
 
     if args.export_only:
         save({"t1": args.t1, "init": args.init, "export_only": True})
@@ -1444,6 +1505,15 @@ def main():
     r1 = r1[keep]
     xs1 = SparseSet(r1, dev)
     ys1 = torch.from_numpy(r1["target"].astype(np.float32)).to(dev)
+    # latgen.rs lview t1 records: offset-14 u16 (REC_DTYPE "outcome") bit 0 marks that
+    # offset-8 f32 (REC_DTYPE "prior") stores the real game outcome z in [0, 1] from the mover's POV.
+    has_out1 = torch.from_numpy((r1["outcome"] & 1) != 0).to(dev)
+    out1 = torch.from_numpy(r1["prior"].astype(np.float32)).to(dev)
+    if bool(has_out1.any()):
+        assert bool(torch.isfinite(out1[has_out1]).all()), "non-finite t1 game outcome"
+    if bool(has_out1.any()) or args.outcome_weight > 0.0:
+        n_out = int(has_out1.sum().item())
+        print(f"t1 outcomes: {n_out} of {len(r1)} records ({n_out / max(len(r1), 1):.1%}) carry real game outcomes (outcome_weight={args.outcome_weight})")
     if cdf is not None and cdf.kind == "sh4" and getattr(cdf, "fresh", False) and len(ys1):
         # A new sh4 head starts at the targets' logit mean and spread.
         z = torch.logit(ys1.clamp(1e-4, 1 - 1e-4))
@@ -1540,6 +1610,13 @@ def main():
                 yr = ys1[ho1r].clamp(1e-6, 1 - 1e-6)
                 hr = -(yr * yr.log() + (1 - yr) * (1 - yr).log()).mean().item()
                 ex["t1_root_bce_excess"] = lr / len(ho1r) - hr
+            ho1o = ho1[has_out1[ho1]]
+            if len(ho1o):
+                omse = sum(
+                    (torch.sigmoid(v1net(xs1.dense(ho1o[i : i + 8192]))) - out1[ho1o[i : i + 8192]]).pow(2).sum().item()
+                    for i in range(0, len(ho1o), 8192)
+                )
+                ex["t1_outcome_mse"] = omse / len(ho1o)
             if es is not None and len(hoe):
                 ce = hf = 0.0
                 for i in range(0, len(hoe), 128):
@@ -1683,7 +1760,8 @@ def main():
     ckpt = os.path.join(args.out, "ckpt.pt")
     mods = {k: m for k, m in (("net1", net1), ("t2", t2), ("cdf", cdf), ("cdf2", cdf2), ("rank", rank)) if m is not None}
     sig = {"steps": steps, "batch": args.batch, "seed": args.seed, "lr": args.lr, "t1_arch": args.t1_arch, "arch": args.arch,
-           "norm": _sl.NORM, "data": [os.path.abspath(d) for d in args.data], "t2_sub": args.t2_sub, "teacher": args.teacher}
+           "norm": _sl.NORM, "gpool": _sl.GPOOL, "lview_v2": lview_v2, "t1_trunk": args.t1_trunk, "outcome_weight": args.outcome_weight,
+           "data": [os.path.abspath(d) for d in args.data], "t2_sub": args.t2_sub, "teacher": args.teacher}
     start = 0
     if args.ckpt_every > 0 and os.path.exists(ckpt):
         c = torch.load(ckpt, map_location=dev, weights_only=False)
@@ -1740,9 +1818,9 @@ def main():
             l1 = torch.zeros((), device=dev)
         else:
             b1 = tr1[torch.randint(len(tr1), (args.t1_batch,), device=dev)] if len(tr1) else None
-            l1 = t1_loss(v1net, xs1, ys1, b1) if len(tr1) else torch.zeros((), device=dev)
+            l1 = t1_loss(v1net, xs1, ys1, b1, out1, has_out1, args.outcome_weight) if len(tr1) else torch.zeros((), device=dev)
             if pvnet is not None and len(tr1):
-                l1 = l1 + t1_loss(pvnet, xs1, ys1, b1)
+                l1 = l1 + t1_loss(pvnet, xs1, ys1, b1, out1, has_out1, args.outcome_weight)
             if cdf is not None and len(tr1):
                 lc = cdf_loss(trunk, cdf, xs1, ys1, b1)
         le = torch.zeros((), device=dev)
