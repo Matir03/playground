@@ -352,15 +352,21 @@ pub(crate) fn set_probe_lview_v2(v: bool) {
     PROBE_LVIEW_V2.with(|c| c.set(Some(v)));
 }
 
-/// Whether `eval` uses `lview_v2` features (from `OrtLatticeEval`'s per-model
-/// `meta.json` / `lattice.json`, or overridden by `LATTICE_LVIEW_V2=1`/`0`).
-pub fn eval_lview_v2(eval: &dyn LatticeEval) -> bool {
+/// Probe whether `eval` uses `lview_v2` features (from `LATTICE_LVIEW_V2=1`/`0`
+/// env override, or `OrtLatticeEval`'s per-model `meta.json` / `lattice.json`).
+/// Returns `None` if an evaluator wrapper swallowed the zero-row probe.
+pub fn eval_lview_v2_opt(eval: &dyn LatticeEval) -> Option<bool> {
     if let Ok(v) = env::var("LATTICE_LVIEW_V2") {
-        return v == "1" || v.eq_ignore_ascii_case("true");
+        return Some(v == "1" || v.eq_ignore_ascii_case("true"));
     }
     PROBE_LVIEW_V2.with(|c| c.set(None));
     let _ = eval.submit(&[], &[]);
-    PROBE_LVIEW_V2.with(|c| c.take()).unwrap_or(false)
+    PROBE_LVIEW_V2.with(|c| c.take())
+}
+
+/// Whether `eval` uses `lview_v2` features (defaults to `false` if unanswered).
+pub fn eval_lview_v2(eval: &dyn LatticeEval) -> bool {
+    eval_lview_v2_opt(eval).unwrap_or(false)
 }
 
 pub struct OrtLatticeEval {

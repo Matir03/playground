@@ -56,7 +56,7 @@ use crate::lattice::{
     necro_kill, noisy_pick, ExpandReq, Key, Kind, KthMode, Lattice, LatticeEval, Need, Rooted,
     RootedParams, T2Record, Walk, WalkParams, NONE,
 };
-use crate::lattice_ort::eval_lview_v2;
+use crate::lattice_ort::eval_lview_v2_opt;
 use crate::lattice_ui::{board_hex, post_position, turn_label};
 use crate::lview::{decl_features_ver, net_slot, node_features_ver, push_features};
 use crate::steps::{Stage, StepState, View, MAX_ACTIVE, N_SCALARS};
@@ -549,6 +549,9 @@ pub struct GenCounters {
     pub games: AtomicU64,
     pub turns: AtomicU64,
     pub t1_records: AtomicU64,
+    /// `lview` root tier-1 records stamped with a finished game outcome vs flushed unfinished (`outcome == 0`).
+    pub t1_outcomes_labeled: AtomicU64,
+    pub t1_outcomes_unlabeled: AtomicU64,
     /// [`GenConfig::t1_final`]: records written with game results, and the finished games they came from.
     pub final_records: AtomicU64,
     pub final_games: AtomicU64,
@@ -1408,6 +1411,12 @@ impl Worker<'_> {
         let Some(recs) = self.lv_t1_pending.remove(&salt) else {
             return Ok(());
         };
+        let n = recs.len() as u64;
+        if winner != 0 {
+            self.c.t1_outcomes_labeled.fetch_add(n, Relaxed);
+        } else {
+            self.c.t1_outcomes_unlabeled.fetch_add(n, Relaxed);
+        }
         for (mut rec, mover) in recs {
             let turn = u16::from_le_bytes([rec[12], rec[13]]);
             let code = outcome_code(mover, winner, turn, end_turn);
@@ -4446,7 +4455,20 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         Some(h) => h,
         None => lattice_bid(eval.as_ref())?,
     };
-    let lview_v2 = cfg.lview && eval_lview_v2(eval.as_ref());
+    let lview_v2 = if cfg.lview {
+        match eval_lview_v2_opt(eval.as_ref()) {
+            Some(v) => v,
+            None => {
+                eprintln!(
+                    "WARNING: lattice-gen --lview: evaluator did not answer lview_v2 probe \
+                     (wrapper swallowed empty submit?); defaulting to V1 — set LATTICE_LVIEW_V2=1 if using a V2 net"
+                );
+                false
+            }
+        }
+    } else {
+        false
+    };
     eprintln!(
         "lattice-gen: bid {bid}, {} workers x {} games, n1 {}, n2 {}{}",
         cfg.workers,
@@ -5070,6 +5092,15 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         crate::lattice::DEFER_STATS[1].load(Relaxed),
         crate::lattice::DEFER_STATS[2].load(Relaxed)
     );
+    if cfg.lview && !cfg.t1_final {
+        let lab = c.t1_outcomes_labeled.load(Relaxed);
+        let unl = c.t1_outcomes_unlabeled.load(Relaxed);
+        let tot = lab + unl;
+        eprintln!(
+            "  t1 outcomes: {lab} of {tot} labeled ({:.1}%, {unl} unfinished/flushed)",
+            100.0 * lab as f64 / tot.max(1) as f64,
+        );
+    }
     if cfg.rooted_frac > 0.0 {
         rooted_phase(cfg, bid, lview_v2, eval, &c, rooted_q, &t1_dir, &t2_dir)?;
     }
@@ -5345,7 +5376,7 @@ mod tests {
     use crate::game::{MinionsState, MAX_TURNS};
     use crate::lattice::tests::HashLatticeEval;
     use crate::lattice::{ExpandOut, ExpandReq, Key, LatticeEval, RootedParams, ValueOut, WalkParams};
-    use crate::lattice_ort::{eval_lview_v2, set_probe_lview_v2};
+    use crate::lattice_ort::{eval_lview_v2, eval_lview_v2_opt, set_probe_lview_v2};
     use crate::lview::LV_SPAWN_SKIP;
     use crate::map::NUM_CELLS;
     use crate::steps::{StepState, MAX_ACTIVE, N_SCALARS};
@@ -5527,6 +5558,9 @@ mod tests {
 
     #[test]
     fn lview_t1_outcomes_shutdown_flush_and_v1_v2_records() {
+        assert_eq!(eval_lview_v2_opt(&HashLatticeEval), None);
+        assert_eq!(eval_lview_v2_opt(&V2HashEval(false)), Some(false));
+        assert_eq!(eval_lview_v2_opt(&V2HashEval(true)), Some(true));
         assert!(!eval_lview_v2(&V2HashEval(false)));
         assert!(eval_lview_v2(&V2HashEval(true)));
 
@@ -5711,10 +5745,11 @@ mod tests {
             assert!(lat.spawn_inherit_buy_eval);
         }
 
-        // End-to-end `generate` + `rooted_phase` with `--rooted-min 4 --rooted-n 0`.
+        // End-to-end `generate` + `rooted_phase` with `--rooted-min 4 --rooted-n 0` (`tau=0` so MLTK `n` is raw returns).
         let td_e2e = tempdir().unwrap();
         let mut cfg_e2e = cfg;
         cfg_e2e.out = td_e2e.path().to_path_buf();
+        cfg_e2e.rooted.tau = 0.0;
         generate(&cfg_e2e, Arc::new(V2HashEval(true))).unwrap();
 
         let t2_recs = read_records(&cfg_e2e.out.join("t2"), "bin", b"MLT2", T2_REC_BYTES);
@@ -5739,7 +5774,7 @@ mod tests {
             if kq >= 0.0 {
                 with_target += 1;
                 assert!(
-                    kn >= 4.0 || (0.0..=1.0).contains(&kn),
+                    kn >= 4.0,
                     "live kid target must come from >=4 equal-budget returns (got kn={kn}, kq={kq})"
                 );
             }
