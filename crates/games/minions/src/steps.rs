@@ -1425,12 +1425,14 @@ impl StepState {
             let t0 = std::time::Instant::now();
             let r = exact_realize(&self.base, &spec, 0, fated, exact_budget());
             exact_site(0, t0);
-            if let Exact::Found(w, _) = r {
-                out.push(v);
-                ws.push(w);
-                lg.add(v, cand_log::EXACT_OK);
-            } else {
-                lg.add(v, cand_log::EXACT_NO);
+            match r {
+                Exact::Found(w, _) => {
+                    out.push(v);
+                    ws.push(w);
+                    lg.add(v, cand_log::EXACT_OK);
+                }
+                Exact::Impossible => lg.add(v, cand_log::EXACT_NO),
+                Exact::Unknown => {}
             }
         }
         (out, ws)
@@ -1993,12 +1995,14 @@ impl StepState {
             let t0 = std::time::Instant::now();
             let r = exact_realize(&self.base, &spec, decided_bb, fated, exact_budget());
             exact_site(1, t0);
-            if let Exact::Found(w, _) = r {
-                out.push(k);
-                ws.push(w);
-                lg.add(k, cand_log::EXACT_OK);
-            } else {
-                lg.add(k, cand_log::EXACT_NO);
+            match r {
+                Exact::Found(w, _) => {
+                    out.push(k);
+                    ws.push(w);
+                    lg.add(k, cand_log::EXACT_OK);
+                }
+                Exact::Impossible => lg.add(k, cand_log::EXACT_NO),
+                Exact::Unknown => {}
             }
         }
         (out, ws)

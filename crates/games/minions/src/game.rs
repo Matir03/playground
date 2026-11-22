@@ -358,15 +358,7 @@ impl MinionsState {
         debug_assert_eq!(at, STATE_BYTES);
     }
 
-    /// A 128-bit hash of the encoded state: two independent multiply-mix lanes
-    /// over its words, each finished with murmur3's `fmix64`. Distinct turns
-    /// routinely converge on one position, and the search merges them by this
-    /// key, so it must be collision-free in practice; 128 bits keeps
-    /// accidental merges far below the noise floor. No allocation, and 17
-    /// word steps where a byte-wise FNV took 133 dependent 128-bit multiplies.
-    pub fn key(&self) -> u128 {
-        let mut buf = [0u8; STATE_WORDS * 8];
-        self.encode_into(&mut buf);
+    fn hash_encoded(buf: &[u8; STATE_WORDS * 8]) -> u128 {
         let fmix = |mut k: u64| {
             k ^= k >> 33;
             k = k.wrapping_mul(0xff51afd7ed558ccd);
@@ -384,6 +376,36 @@ impl MinionsState {
         }
         let (a, b) = (fmix(a ^ b.rotate_left(17)), fmix(b ^ STATE_BYTES as u64));
         ((a as u128) << 64) | b as u128
+    }
+
+    /// A 128-bit hash of the encoded state: two independent multiply-mix lanes
+    /// over its words, each finished with murmur3's `fmix64`.
+    pub fn key(&self) -> u128 {
+        let mut buf = [0u8; STATE_WORDS * 8];
+        self.encode_into(&mut buf);
+        Self::hash_encoded(&buf)
+    }
+
+    /// Position-only 128-bit hash ignoring `ply` (atomic action count within a turn),
+    /// so identical post-turn states reached via different action counts deduplicate cleanly.
+    pub fn pos_key(&self) -> u128 {
+        let mut buf = [0u8; STATE_WORDS * 8];
+        self.encode_into(&mut buf);
+        buf[STATE_BYTES - 5..STATE_BYTES - 1].fill(0);
+        Self::hash_encoded(&buf)
+    }
+
+    /// Position equality ignoring `ply`.
+    pub fn same_position(&self, other: &Self) -> bool {
+        self.cells == other.cells
+            && self.pstate == other.pstate
+            && self.money == other.money
+            && self.reinforcements == other.reinforcements
+            && self.nw_hist == other.nw_hist
+            && self.side == other.side
+            && self.phase == other.phase
+            && self.turn == other.turn
+            && self.winner == other.winner
     }
 
     pub fn canonical(&self) -> Self {

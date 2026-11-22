@@ -1331,6 +1331,11 @@ pub struct Lattice {
     /// `delta = clamp(R(child) - (R(parent) + k.logp), -4, 4)` in `select` / `select_quick`
     /// (0.0 = off). Unexpanded kids receive `delta = 0`.
     pub r_synergy: f32,
+    /// Expansion pseudo-visit credit mode in Tier-2 stats (`0` = legacy `kid_n` uniform sum,
+    /// `1` = 1.0 count at mean-over-vars of prior-weighted `k.v`, `2` = 1.0 count at mean-over-vars of per-var max `k.v`).
+    pub exp_credit: u8,
+    /// Ignore `MinionsState.ply` when deduplicating taken positions (`pos_key()` instead of `key()`).
+    pub ply_dedup: bool,
     /// Tier-2 PUCT's Q (2026-10-27, user's tier-2 story): 0 the mean of the
     /// returns through the kid; 1 the kid's own net value only (no history);
     /// 2 an EWMA (`q_alpha`) of the values of the turns first found through
@@ -2441,6 +2446,8 @@ impl Lattice {
             var_order: 0,
             combat_split: false,
             r_synergy: 0.0,
+            exp_credit: 0,
+            ply_dedup: false,
             q_mode: 0,
             q_alpha: 0.25,
             q_ewma: HashMap::new(),
@@ -3658,17 +3665,61 @@ impl Lattice {
                 }
             }
         }
+        let exp_credit = self.exp_credit;
         let node = &mut self.nodes[n as usize];
         let mut kw = 0.0;
         for (k, &v) in node.kids.iter_mut().zip(&out.values) {
             k.v = v;
             kw += f64::from(v);
         }
-        node.kid_n = node.kids.len() as u32;
-        node.kid_w = kw;
-        // (2026-11-16) kw is the same sum in the same order when it covered every kid and is not zero (`sum` starts
-        // from -0.0, which only an all-zero sum can tell apart)
-        node.kid_w0 = if out.values.len() >= node.kids.len() && kw != 0.0 { kw } else { node.kids.iter().map(|k| f64::from(k.v)).sum() };
+        if exp_credit == 0 {
+            node.kid_n = node.kids.len() as u32;
+            node.kid_w = kw;
+            // (2026-11-16) kw is the same sum in the same order when it covered every kid and is not zero (`sum` starts
+            // from -0.0, which only an all-zero sum can tell apart)
+            node.kid_w0 = if out.values.len() >= node.kids.len() && kw != 0.0 {
+                kw
+            } else {
+                node.kids.iter().map(|k| f64::from(k.v)).sum()
+            };
+        } else if node.kids.is_empty() {
+            node.kid_n = 0;
+            node.kid_w = 0.0;
+            node.kid_w0 = 0.0;
+        } else {
+            let mut sum_v = 0.0f64;
+            let mut n_vars = 0u32;
+            let mut i = 0;
+            while i < node.kids.len() {
+                let var = node.kids[i].var;
+                let j = i + node.kids[i..].iter().take_while(|k| k.var == var).count();
+                let vv = if exp_credit == 1 {
+                    let mut num = 0.0f64;
+                    let mut den = 0.0f64;
+                    for k in &node.kids[i..j] {
+                        let p = f64::from(k.logp).exp();
+                        num += p * f64::from(k.v);
+                        den += p;
+                    }
+                    if den > 0.0 {
+                        num / den
+                    } else {
+                        f64::from(node.kids[i].v)
+                    }
+                } else {
+                    node.kids[i..j]
+                        .iter()
+                        .fold(f64::NEG_INFINITY, |a, k| a.max(f64::from(k.v)))
+                };
+                sum_v += vv;
+                n_vars += 1;
+                i = j;
+            }
+            let v_exp = sum_v / f64::from(n_vars.max(1));
+            node.kid_n = 1;
+            node.kid_w = v_exp;
+            node.kid_w0 = v_exp;
+        }
         node.own_v = out.value;
         node.expanded = true;
         node.exp_at = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3865,9 +3916,15 @@ impl Lattice {
     /// k-th best turn). Its returns leave the statistics with it. True when
     /// the whole lattice is exhausted.
     pub fn take(&mut self, n: u32) -> Result<bool> {
+        let ply_dedup = self.ply_dedup;
         if self.nodes[n as usize].kind == Kind::Sink {
             let st = &self.nodes[n as usize].state();
-            self.taken_pos.insert((st.base.key(), st.flipped));
+            let k = if ply_dedup {
+                st.base.pos_key()
+            } else {
+                st.base.key()
+            };
+            self.taken_pos.insert((k, st.flipped));
             self.taken_any = true;
             self.stats.taken += 1;
             // If this sink was just visited on the descent that returned it and
@@ -3962,7 +4019,7 @@ impl Lattice {
         }
         kid.dead = true;
         let (var, choice, v) = (kid.var, kid.choice, f64::from(kid.v));
-        if pn.expanded {
+        if pn.expanded && self.exp_credit == 0 {
             pn.kid_n -= 1;
             pn.kid_w -= v;
         }
@@ -4405,8 +4462,14 @@ impl Lattice {
                         if missing == 0 {
                             // The mass: every kid, as `kid_n` / `kid_w` were set.
                             let kw: f64 = xn.kid_w0;
-                            debug_assert!(kw.to_bits() == xn.kids.iter().map(|k| f64::from(k.v)).sum::<f64>().to_bits());
-                            let kn = xn.kids.len() as f64;
+                            let kn = if self.exp_credit == 0 {
+                                debug_assert!(kw.to_bits() == xn.kids.iter().map(|k| f64::from(k.v)).sum::<f64>().to_bits());
+                                xn.kids.len() as f64
+                            } else if xn.kids.is_empty() {
+                                0.0
+                            } else {
+                                1.0
+                            };
                             st.n += kn;
                             st.w += kw;
                             credit(&mut st.kids, xk, kn, kw);
@@ -4453,7 +4516,7 @@ impl Lattice {
                     }
                     Tag::Drop => {
                         let k = &xn.kids[d.kid as usize];
-                        if missing == 0 {
+                        if missing == 0 && self.exp_credit == 0 {
                             let w = f64::from(k.v);
                             st.n -= 1.0;
                             st.w -= w;
@@ -4771,6 +4834,8 @@ impl Lattice {
         };
         let eff_t = if self.puct_cool > 0.0 {
             base_t + f64::from(self.puct_cool) * (1.0 + extra_n.max(0.0)).ln()
+        } else if self.puct_cool < 0.0 && base_t > 1.0 {
+            1.0 + (base_t - 1.0) / (1.0 + f64::from(-self.puct_cool) * extra_n.max(0.0))
         } else {
             base_t
         };
@@ -4862,7 +4927,7 @@ impl Lattice {
         let pn = &self.nodes[p as usize];
         let sq = st.n.max(1.0).sqrt();
         debug_assert_eq!(st.kids.len(), pn.kids.len());
-        let extra_n = (st.n - f64::from(pn.kid_n)).max(0.0);
+        let extra_n = st.sn.max(f64::from(pn.n));
         let best = self.select_over_kids(p, pn, &st.kids, sq, extra_n, c_puct);
         if best.is_none() && pn.kids.iter().any(|k| !k.dead) {
             let live: Vec<_> = pn
@@ -5193,10 +5258,12 @@ impl Lattice {
             match self.nodes[x as usize].kind {
                 Kind::Sink => {
                     let nd = &self.nodes[x as usize];
-                    let taken = self.take_mode
-                        && self
-                            .taken_pos
-                            .contains(&(nd.state().base.key(), nd.flipped));
+                    let pk = if self.ply_dedup {
+                        nd.state().base.pos_key()
+                    } else {
+                        nd.state().base.key()
+                    };
+                    let taken = self.take_mode && self.taken_pos.contains(&(pk, nd.flipped));
                     if nd.lp_n == 0 && nd.n == 0 && nd.vl == 0 && !taken {
                         cur.at = x;
                         break 'walk true;
@@ -5360,9 +5427,14 @@ impl Lattice {
                 Kind::Sink => {
                     if self.take_mode
                         && (node.lp_n > 0
-                            || self
-                                .taken_pos
-                                .contains(&(node.state().base.key(), node.flipped)))
+                            || self.taken_pos.contains(&(
+                                if self.ply_dedup {
+                                    node.state().base.pos_key()
+                                } else {
+                                    node.state().base.key()
+                                },
+                                node.flipped,
+                            )))
                     {
                         // already returned, or a transposition of a taken turn: take it, the descent goes on
                         TAKE_ON_ARRIVAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -7039,7 +7111,8 @@ impl Lattice {
             return None;
         }
         let base_key = base.key();
-        if self.take_mode && self.taken_pos.contains(&(base_key, flipped)) {
+        let dedup_key = if self.ply_dedup { base.pos_key() } else { base_key };
+        if self.take_mode && self.taken_pos.contains(&(dedup_key, flipped)) {
             return None;
         }
         let st = StepState::begin_canonical(base, flipped, Some(base_key), self.start.salt, done);
@@ -10589,6 +10662,61 @@ pub(crate) mod tests {
         let lp_a = lat.nodes[node_id as usize].kids[a].logp;
         lat.nodes[ch as usize].energy = Some(lp_a);
         assert_eq!(lat.select(node_id, 1.5).unwrap(), a);
+    }
+
+    #[test]
+    fn exp_credit_incremental_parity_and_ply_dedup() {
+        let mut rng = ChaCha8Rng::seed_from_u64(2026);
+        let state = random_opening(16, 1.0884, &mut rng).0;
+        // 1. Verify pos_key() and same_position() ignore ply while key() still distinguishes it.
+        let mut s2 = state.clone();
+        s2.ply = s2.ply.wrapping_add(7);
+        assert_ne!(state.key(), s2.key());
+        assert_eq!(state.pos_key(), s2.pos_key());
+        assert!(state.same_position(&s2));
+        // 2. Verify exp_credit = 1 and 2 have exact incremental-vs-full stats parity under take=true.
+        for ec in [1u8, 2u8] {
+            let params = T1Params {
+                pw_c: 8.0,
+                quick: true,
+                quick_visited_plain: true,
+                t2_take: true,
+                t2_exp_credit: ec,
+                ply_dedup: true,
+                kill_reuse_dead: true,
+                ..Default::default()
+            };
+            let mut t = Tier1::new(StepState::begin(&state, 77 + u64::from(ec)), params);
+            t.run_inflight(&HashLatticeEval, 120, 8).unwrap();
+            let lat = t.nodes[0].lattice.as_mut().expect("root lattice");
+            let mut checked = 0usize;
+            for p in 0..lat.nodes.len() as u32 {
+                if !lat.nodes[p as usize].expanded || lat.nodes[p as usize].kind != Kind::Inner {
+                    continue;
+                }
+                let full = lat.stats(p);
+                let cached = lat.stats_cached(p);
+                if cached {
+                    let st = &lat.scache[&p].st;
+                    assert!(
+                        (st.n - full.n).abs() < 1e-6 && (st.w - full.w).abs() < 1e-5,
+                        "exp_credit={ec} node {p} n/w mismatch: cached ({}, {}) vs full ({}, {})",
+                        st.n, st.w, full.n, full.w
+                    );
+                    for (i, (ck, fk)) in st.kids.iter().zip(&full.kids).enumerate() {
+                        if lat.nodes[p as usize].kids[i].dead {
+                            continue;
+                        }
+                        assert!(
+                            (ck.0 - fk.0).abs() < 1e-6 && (ck.1 - fk.1).abs() < 1e-5,
+                            "exp_credit={ec} node {p} live kid {i} mismatch: cached {ck:?} vs full {fk:?}"
+                        );
+                    }
+                    checked += 1;
+                }
+            }
+            assert!(checked > 0, "expected cached expanded nodes for exp_credit={ec}");
+        }
     }
 }
 

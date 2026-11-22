@@ -1810,6 +1810,8 @@ impl Worker<'_> {
             lat.var_order = self.cfg.t1.t2_var_order;
             lat.combat_split = self.cfg.t1.combat_split;
             lat.r_synergy = self.cfg.t1.t2_r_synergy;
+            lat.exp_credit = self.cfg.t1.t2_exp_credit;
+            lat.ply_dedup = self.cfg.t1.ply_dedup;
             lat.quick_visited_plain = self.cfg.t1.quick_visited_plain;
             lat.inhibit_repeats = self.cfg.t1.t2_inhibit;
             lat.incremental = true;
@@ -1833,6 +1835,8 @@ impl Worker<'_> {
                             l2.var_order = lat.var_order;
                             l2.combat_split = lat.combat_split;
                             l2.r_synergy = lat.r_synergy;
+                            l2.exp_credit = lat.exp_credit;
+                            l2.ply_dedup = lat.ply_dedup;
                             l2.quick_visited_plain = lat.quick_visited_plain;
                             l2.inhibit_repeats = lat.inhibit_repeats;
                             l2.incremental = true;
@@ -3030,6 +3034,8 @@ impl Worker<'_> {
         fresh.var_order = self.cfg.t1.t2_var_order;
         fresh.combat_split = self.cfg.t1.combat_split;
         fresh.r_synergy = self.cfg.t1.t2_r_synergy;
+        fresh.exp_credit = self.cfg.t1.t2_exp_credit;
+        fresh.ply_dedup = self.cfg.t1.ply_dedup;
         fresh.quick_visited_plain = self.cfg.t1.quick_visited_plain;
         fresh.inhibit_repeats = self.cfg.t1.t2_inhibit;
         fresh.incremental = true;

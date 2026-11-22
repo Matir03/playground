@@ -80,6 +80,12 @@ pub struct T1Params {
     pub combat_split: bool,
     /// [`Lattice::r_synergy`] weight on child-node `R` (log root-mass) synergy residual in tier-2 PUCT (0.0 = off).
     pub t2_r_synergy: f32,
+    /// [`Lattice::exp_credit`] Tier-2 expansion pseudo-visit credit (0=legacy kid_n uniform sum, 1=1-count prior-weighted k.v, 2=1-count per-var max k.v).
+    pub t2_exp_credit: u8,
+    /// Ignore `MinionsState.ply` in Tier-1/Lattice post-turn position dedup (`pos_key` / `same_position`).
+    pub ply_dedup: bool,
+    /// Clear `prefix` references to exhausted `vis.wstart` when `reuse_start` hits `Need::Dead` (stops Stage::Spawns follow give-up thrash).
+    pub kill_reuse_dead: bool,
     /// [`Lattice::q_mode`] / [`Lattice::q_alpha`] for the tier-2 lattices.
     pub t2_q_mode: u8,
     pub t2_q_alpha: f32,
@@ -454,6 +460,9 @@ impl Default for T1Params {
             t2_var_order: 0,
             combat_split: false,
             t2_r_synergy: 0.0,
+            t2_exp_credit: 0,
+            ply_dedup: false,
+            kill_reuse_dead: false,
             t2_q_mode: 0,
             t2_q_alpha: 0.25,
             t2_feedback: false,
@@ -1836,7 +1845,12 @@ impl Tier1 {
             let c = self.nodes[t as usize].children[idx];
             let cn = &self.nodes[c as usize];
             sinks.insert(cn.sink);
-            pos.insert((cn.state.base.key(), cn.state.flipped), c);
+            let k = if self.params.ply_dedup {
+                cn.state.base.pos_key()
+            } else {
+                cn.state.base.key()
+            };
+            pos.insert((k, cn.state.flipped), c);
         }
         let cache = self.nodes[t as usize].cache.as_mut().expect("cache");
         cache.sinks = sinks;
@@ -3401,7 +3415,14 @@ impl Tier1 {
             .as_ref()
             .is_some_and(|c| c.dedup_ready);
         let pk = if need_pos {
-            Some(pos_key.unwrap_or_else(|| (node.state.base.key(), node.state.flipped)))
+            Some(pos_key.unwrap_or_else(|| {
+                let k = if self.params.ply_dedup {
+                    node.state.base.pos_key()
+                } else {
+                    node.state.base.key()
+                };
+                (k, node.state.flipped)
+            }))
         } else {
             None
         };
@@ -3569,6 +3590,8 @@ impl Tier1 {
             l.var_order = self.params.t2_var_order;
             l.combat_split = self.params.combat_split;
             l.r_synergy = self.params.t2_r_synergy;
+            l.exp_credit = self.params.t2_exp_credit;
+            l.ply_dedup = self.params.ply_dedup;
             l.q_mode = self.params.t2_q_mode;
             l.q_alpha = self.params.t2_q_alpha;
             l.quick_stages = self.params.quick_stages;
@@ -3869,9 +3892,21 @@ impl Tier1 {
                     }
                     Need::Dead if vis.wstart != NONE => {
                         // The reused partial turn has no completion left.
+                        let dead_wstart = vis.wstart;
                         vis.widen = None;
                         self.nodes[wt as usize].widening -= 1;
                         self.stats.reuse_exhausted += 1;
+                        if self.params.kill_reuse_dead {
+                            let children: Vec<u32> = self.nodes[wt as usize].children.clone();
+                            for c in children {
+                                let pr = &mut self.nodes[c as usize].prefix;
+                                for slot in pr.iter_mut() {
+                                    if *slot == dead_wstart {
+                                        *slot = NONE;
+                                    }
+                                }
+                            }
+                        }
                         vis.aborted_at = wt;
                         continue;
                     }
@@ -3900,13 +3935,18 @@ impl Tier1 {
                         // never got a child). Nor a known position: turns that
                         // differ only in which of two identical units went
                         // where (a cyclic move of zombies, say) are one child.
+                        let ply_dedup = self.params.ply_dedup;
                         let (fresh, pos_key) = if self.nodes[wt as usize].children.len() < 8 {
                             let to = self.lattice(wt).nodes[sink as usize].state();
                             let dup = self.nodes[wt as usize].children.iter().any(|&c| {
                                 let cn = &self.nodes[c as usize];
                                 cn.sink == sink
                                     || (cn.state.flipped == to.flipped
-                                        && cn.state.base.state == to.base.state)
+                                        && if ply_dedup {
+                                            cn.state.base.state.same_position(&to.base.state)
+                                        } else {
+                                            cn.state.base.state == to.base.state
+                                        })
                             });
                             (!dup, None)
                         } else {
@@ -3921,7 +3961,14 @@ impl Tier1 {
                                 (false, None)
                             } else {
                                 let to = self.lattice(wt).nodes[sink as usize].state();
-                                let pk = (to.base.key(), to.flipped);
+                                let pk = (
+                                    if ply_dedup {
+                                        to.base.pos_key()
+                                    } else {
+                                        to.base.key()
+                                    },
+                                    to.flipped,
+                                );
                                 let pos_hit = self.nodes[wt as usize]
                                     .cache
                                     .as_ref()
@@ -3932,8 +3979,17 @@ impl Tier1 {
                                 let dup = match pos_hit {
                                     None => false,
                                     Some(c) => {
-                                        if self.nodes[c as usize].state.base.state == to.base.state
-                                        {
+                                        let same = if ply_dedup {
+                                            self.nodes[c as usize]
+                                                .state
+                                                .base
+                                                .state
+                                                .same_position(&to.base.state)
+                                        } else {
+                                            self.nodes[c as usize].state.base.state
+                                                == to.base.state
+                                        };
+                                        if same {
                                             true
                                         } else {
                                             self.nodes[wt as usize].children.iter().any(|&x| {
@@ -4121,6 +4177,8 @@ impl Tier1 {
             l.var_order = self.params.t2_var_order;
             l.combat_split = self.params.combat_split;
             l.r_synergy = self.params.t2_r_synergy;
+            l.exp_credit = self.params.t2_exp_credit;
+            l.ply_dedup = self.params.ply_dedup;
                 l.q_mode = self.params.t2_q_mode;
                 l.q_alpha = self.params.t2_q_alpha;
                 l.quick_stages = self.params.quick_stages;
