@@ -632,7 +632,7 @@ class T2Net(nn.Module):
                 sv = self.vfc(self.vconv(y.float()).flatten(1))
         else:
             sv = self.vfc(self.vconv(y).flatten(1))
-        self._run_unused_head_bn(y, skip_vconv=True, skip_ehead=False)
+        self._run_unused_head_bn(y, skip_vconv=True, skip_ehead=(self.energy_arch != "orig"))
         return sv[:, 0], (sv[:, 1] if self.lview else None)
 
     def forward_energy(self, h_roots, grp, planes, scal):
@@ -1930,11 +1930,11 @@ def main():
     trunk = Trunk(net1).to(dev)
     c_trunk = net1.stem[0].out_channels
     ch, blocks, heads = parse_arch(args.arch)
-    energy_arch = args.energy_arch or energy_arch_of(args.init or (os.path.join(args.average[0], "t2.pt") if args.average else ""))
+    energy_arch = args.energy_arch or energy_arch_of(args.init or (os.path.join(args.average[-1], "t2.pt") if args.average else ""))
     if args.lview and energy_arch != "orig":
         print(f"energy_arch: {energy_arch}")
     t2 = T2Net(c_trunk, ch, blocks, args.lview, heads, energy_arch=energy_arch).to(dev)
-    fresh_ehead = args.lview and not bool(args.init)
+    fresh_ehead = args.lview and not bool(args.init) and not bool(args.average)
     if args.init:
         fresh_ehead = load_lenient(t2, translate_t2(torch.load(args.init, map_location=dev), args.lview), "tier 2", allow_fresh_ehead=args.lview)
     if lview_v2:
@@ -2444,7 +2444,24 @@ def main():
                     sds = [pos_from_res(x) for x in sds]
                 if f == "t2.pt":
                     sds = [translate_t2(x, args.lview) for x in sds]
-                avg = {k: (torch.stack([x[k].float() for x in sds]).mean(0).to(v.dtype) if v.dtype.is_floating_point else v) for k, v in sds[0].items()}
+                    cur = m.state_dict()
+                    cur_e = {k: v.shape for k, v in cur.items() if k.startswith("ehead.")}
+                    sds_e = [x for x in sds if {k: v.shape for k, v in x.items() if k.startswith("ehead.")} == cur_e] if cur_e else []
+                    avg = {}
+                    for k, v in cur.items():
+                        src = sds_e if k.startswith("ehead.") else sds
+                        if not src:
+                            avg[k] = v
+                        elif v.dtype.is_floating_point:
+                            avg[k] = torch.stack([x[k].float() for x in src]).mean(0).to(v.dtype)
+                        else:
+                            avg[k] = src[0][k]
+                    if cur_e and len(sds_e) < len(sds):
+                        print(f"average: ehead averaged over {len(sds_e)}/{len(sds)} matching {energy_arch} checkpoints")
+                    if cur_e and not sds_e:
+                        fresh_ehead = True
+                else:
+                    avg = {k: (torch.stack([x[k].float() for x in sds]).mean(0).to(v.dtype) if v.dtype.is_floating_point else v) for k, v in sds[0].items()}
                 m.load_state_dict(avg)
         print(f"averaged {len(args.average)} nets: {' '.join(args.average)}")
         args.epochs = 0
@@ -2746,8 +2763,18 @@ def main():
                 for k, v in sd.items():
                     if v.dtype.is_floating_point:
                         v.mul_(1 - a).add_(w0[pre + k], alpha=a)
-    if train_ehead_bn and (args.energy_only or args.freeze_bn or args.bn_recal == 0) and es is not None and len(tre_cpu) and not args.average and args.energy_bn_recal > 0:
-        # Cumulative BatchNorm re-estimate for t2.ehead ONLY (trunk & t2 body stay strictly in eval mode).
+    need_ehead_recal = bool(ehead_bns) and (
+        train_ehead_bn
+        or (
+            not args.freeze_bn
+            and not (args.average and args.bn_recal == 0)
+            and (energy_arch != "orig" or ENERGY_TARGET["kind"] in ("boltz_ver_neg", "pairwise_ver"))
+        )
+    )
+    if need_ehead_recal and es is not None and len(tre_cpu) and args.energy_bn_recal > 0:
+        # Cumulative BatchNorm re-estimate for t2.ehead ONLY (trunk & t2 body stay strictly in eval mode),
+        # using `energy_loss` so BN stats match the exact training batch distribution (subset for
+        # `pairwise_ver`/`boltz_ver_neg`, full groups otherwise) with zero T2/root-batch pollution.
         mods_ = list(trunk.modules()) + list(t2.modules())
         modes_ = [m.training for m in mods_]
         trunk.eval()
@@ -2757,21 +2784,15 @@ def main():
             m.momentum = None
             m.train()
         recal_kids = args.energy_chunk_kids or 2048
-        avg_k = max(float(es.nkids_cpu[tre_cpu].float().mean().item()), 1.0)
-        g_per_step = max(1, min(len(tre_cpu), int(round(recal_kids / avg_k))))
+        if ENERGY_TARGET["kind"] in ("boltz_ver_neg", "pairwise_ver"):
+            g_per_step = max(1, min(len(tre_cpu), args.energy_recal_batch or args.energy_batch))
+        else:
+            avg_k = max(float(es.nkids_cpu[tre_cpu].float().mean().item()), 1.0)
+            g_per_step = max(1, min(len(tre_cpu), int(round(recal_kids / avg_k))))
         with torch.no_grad(), _fp32():
             for _ in range(args.energy_bn_recal):
                 gb_cpu = tre_cpu[torch.randint(len(tre_cpu), (g_per_step,))]
-                he = trunk.forward_trunk(es.x_cpu(es.root_cpu[gb_cpu]))
-                cnt_cpu = es.nkids_cpu[gb_cpu]
-                for a, b_ in energy_chunks(cnt_cpu, recal_kids):
-                    gc_cpu, cc_cpu = gb_cpu[a:b_], cnt_cpu[a:b_]
-                    grp_cpu, rows_cpu = _energy_chunk_rows_cpu(es, gc_cpu, cc_cpu)
-                    if len(rows_cpu) == 0:
-                        continue
-                    grp_dev = grp_cpu.to(dev, non_blocking=True)
-                    planes, scal = es.planes_scal_cpu(rows_cpu)
-                    t2.forward_energy(he[a:b_], grp_dev, planes, scal)
+                energy_loss(trunk, t2, es, gb_cpu, grad_trunk=False, max_kids=recal_kids)
         for m in ehead_bns:
             m.momentum = 0.1
         for m, t_ in zip(mods_, modes_):
