@@ -5189,7 +5189,11 @@ impl Tier1 {
             }
             if nd.lattice.is_none() {
                 crate::lattice::T1_LATTICES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let mut l = Lattice::new(nd.state.clone())?;
+                let mut l = if t == 0 {
+                    Lattice::new(nd.state.clone())?
+                } else {
+                    Lattice::new_unpooled(nd.state.clone())?
+                };
                 l.random_order = self.params.random_order;
                 l.quick = self.params.quick;
                 l.value_prior_tau = self.params.t2_value_prior_tau;
@@ -7268,14 +7272,18 @@ impl Tier1 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::hash_map::DefaultHasher;
     use std::collections::HashSet;
+    use std::hash::{Hash, Hasher};
+    use std::sync::atomic::Ordering::Relaxed;
     use std::time::Instant;
 
     use super::*;
     use crate::game::MinionsState;
     use crate::lattice::tests::HashLatticeEval;
-    use crate::lattice::ExpandOut;
+    use crate::lattice::{ExpandOut, PROF, SCANS, SCAN_VISITED, SCAN_WHY};
     use crate::selfplay::random_opening;
+    use crate::tally;
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
 
@@ -9465,6 +9473,128 @@ mod tests {
                 t.stats.widen_mutant,
                 t.stats.widenings,
             );
+        }
+    }
+
+    /// Production-config (gen1368: N1=1600, t2kr=1, t2ec=1, csplit=1, pd=1, kws=1,
+    /// pdc=256, bp=16, fv=2, fmut3, quickp, rp=0.25, rl=2, take=1) CPU benchmark,
+    /// memory accounting (`Lattice::mem`), and deterministic bit-exact parity hash.
+    #[test]
+    #[ignore]
+    fn tier1_prod_perf_and_parity() {
+        let mut rng = ChaCha8Rng::seed_from_u64(1368);
+        let openings: Vec<MinionsState> = [10u32, 14, 18]
+            .into_iter()
+            .map(|turns| random_opening(turns, 1.0884, &mut rng).0)
+            .collect();
+        let visits: u32 = env::var("PROD_N1")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1600);
+        for canon_spawns in [false, true] {
+            let params = T1Params {
+                pw_c: 16.0,
+                pw_alpha: 0.5,
+                backup_p: 16.0,
+                value_prior_tau: 100.0,
+                quick: true,
+                quick_visited_plain: true,
+                reuse_p: 0.25,
+                reuse_level: 2,
+                t2_take: true,
+                ply_dedup: true,
+                kill_reuse_dead: true,
+                combat_split: true,
+                t2_exp_credit: 1,
+                t2_keep_taken_returns: true,
+                pri_denom_cap: 256.0,
+                canon_spawns,
+                frac_visits: 2,
+                frac_temp: 1.0,
+                mutant_p: 0.5,
+                mutant_fast: true,
+                mutant_guide_temp: 1.5,
+                ..T1Params::default()
+            };
+            tally::flush();
+            let p0: [u64; 5] = [
+                PROF[0].load(Relaxed),
+                PROF[1].load(Relaxed),
+                PROF[2].load(Relaxed),
+                PROF[3].load(Relaxed),
+                PROF[4].load(Relaxed),
+            ];
+            let s0 = SCANS.load(Relaxed);
+            let v0 = SCAN_VISITED.load(Relaxed);
+            let w0: [u64; 4] = [
+                SCAN_WHY[0].load(Relaxed),
+                SCAN_WHY[1].load(Relaxed),
+                SCAN_WHY[2].load(Relaxed),
+                SCAN_WHY[3].load(Relaxed),
+            ];
+            let mut dig = DefaultHasher::new();
+            let mut mem_tot = [0.0f64; 28];
+            let mut trees = Vec::with_capacity(openings.len());
+            let t0 = Instant::now();
+            for (oi, pos) in openings.iter().enumerate() {
+                let mut t = Tier1::new(StepState::begin(pos, 7 + oi as u64), params.clone());
+                t.run_inflight(&HashLatticeEval, visits, 16).unwrap();
+                t.nodes.len().hash(&mut dig);
+                for nd in &t.nodes {
+                    nd.state.base.key().hash(&mut dig);
+                    nd.state.flipped.hash(&mut dig);
+                    nd.n.hash(&mut dig);
+                    nd.w.to_bits().hash(&mut dig);
+                    nd.pm.map(f64::to_bits).hash(&mut dig);
+                    nd.sink.hash(&mut dig);
+                    nd.children.len().hash(&mut dig);
+                    if let Some(l) = &nd.lattice {
+                        l.mem(&mut mem_tot);
+                    }
+                }
+                // Keep all trees alive together so LAT_POOL interactions across multiple
+                // active games mirror live multi-game self-play.
+                trees.push(t);
+            }
+            let el = t0.elapsed().as_secs_f64();
+            tally::flush();
+            let pr = |i: usize| (PROF[i].load(Relaxed) - p0[i]) as f64 / 1e9;
+            let scans = SCANS.load(Relaxed) - s0;
+            let visited = SCAN_VISITED.load(Relaxed) - v0;
+            let touched = PROF[4].load(Relaxed) - p0[4];
+            let why: [u64; 4] = [
+                SCAN_WHY[0].load(Relaxed) - w0[0],
+                SCAN_WHY[1].load(Relaxed) - w0[1],
+                SCAN_WHY[2].load(Relaxed) - w0[2],
+                SCAN_WHY[3].load(Relaxed) - w0[3],
+            ];
+            let mb = |i: usize| mem_tot[i] / (1024.0 * 1024.0);
+            let total_mb = (0..15).map(mb).sum::<f64>();
+            eprintln!(
+                "prod_perf (canon={canon_spawns}, N1={visits}, {} pos): wall={el:.3}s prep={:.3}s stats={:.3}s child={:.3}s | scans={scans} why={why:?} touched/scan={:.0} vis/scan={:.0} | digest={:016x}",
+                openings.len(),
+                pr(0),
+                pr(1),
+                pr(2),
+                touched as f64 / scans.max(1) as f64,
+                visited as f64 / scans.max(1) as f64,
+                dig.finish(),
+            );
+            eprintln!(
+                "  mem: total={total_mb:.2} MiB (lattices={:.0} nodes={:.0}) | nodes={:.2} slack={:.2} kids={:.2} arena={:.2} cidx+tk={:.2} state(dead={:.2} sink={:.2} closed={:.2} open={:.2})",
+                mem_tot[23],
+                mem_tot[21],
+                mb(0),
+                mb(8),
+                mb(3),
+                mb(12),
+                mb(13),
+                mb(24),
+                mb(25),
+                mb(26),
+                mb(27),
+            );
+            drop(trees);
         }
     }
 }

@@ -34,7 +34,7 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
 use crate::arena::{give_back, take_set, CellList, InlineStack};
-use crate::assign;
+use crate::assign::{self, Target};
 use crate::bitboard::{self, bit, cells, dilate, has, reachable, Bb, FULL};
 use crate::game::{
     byte_mask, Minions, MinionsMove, MinionsState, MAX_CYCLE, MOVED, PHASE_ATTACK, PHASE_SPAWN,
@@ -2388,6 +2388,24 @@ impl StepState {
 
     // ── Spawns ───────────────────────────────────────────────────────────────
 
+    /// Zero-allocation check whether any unit can be spawned in the current `Stage::Spawns` state.
+    #[inline]
+    pub(crate) fn can_afford_any_spawn(&self) -> bool {
+        let post = self.post.as_ref().expect("spawn phase state");
+        BUYABLE.iter().any(|&u| {
+            let slot = u.reinforcement_slot().expect("buyable");
+            post.reinforcements[0][slot] > 0 || post.money[0] >= u.stats().cost
+        })
+    }
+
+    /// Collapse all remaining undecided spawn cells as empty (0) and settle into the next turn in place.
+    #[inline]
+    pub(crate) fn skip_remaining_spawns(&mut self) {
+        debug_assert_eq!(self.stage, Stage::Spawns);
+        self.idx = self.spawn_cells.len();
+        self.settle();
+    }
+
     fn spawn_options(&self) -> Vec<u8> {
         let post = self.post.as_ref().expect("spawn phase state");
         // (2026-11-16) room for every option up front (it regrew from one)
@@ -2404,6 +2422,7 @@ impl StepState {
 
     /// (Item 3b, canonical spawns) The units a spawn could place now: the nonzero [`Self::spawn_options`] (the same
     /// at every open cell: they depend on money and reinforcements only).
+    #[allow(dead_code)]
     pub(crate) fn canon_spawn_units(&self) -> Vec<u8> {
         let mut o = self.spawn_options();
         o.retain(|&u| u != 0);
@@ -2773,17 +2792,16 @@ impl StepState {
                 if self.stage == Stage::Moves {
                     // Lift decided movers first, then place them, so moves onto
                     // another mover's origin project correctly.
-                    let movers: Vec<(u8, u8, u8)> = self.friends[..self.idx]
-                        .iter()
-                        .map(|&f| {
-                            let d = MOVE_DEST[f as usize][self.spec.moves[f as usize] as usize];
-                            (f, d, b.cells[f as usize])
-                        })
-                        .collect();
-                    for &(f, _, _) in &movers {
+                    let mut movers = [(0u8, 0u8, 0u8); NUM_CELLS];
+                    let n_mov = self.idx;
+                    for (mi, &f) in self.friends[..n_mov].iter().enumerate() {
+                        let d = MOVE_DEST[f as usize][self.spec.moves[f as usize] as usize];
+                        movers[mi] = (f, d, b.cells[f as usize]);
+                    }
+                    for &(f, _, _) in &movers[..n_mov] {
                         b.cells[f as usize] = 0;
                     }
-                    for &(_, d, code) in &movers {
+                    for &(_, d, code) in &movers[..n_mov] {
                         b.cells[d as usize] = code;
                         v.dec_friend |= bit(d);
                     }
@@ -6487,6 +6505,17 @@ fn realize_sequential(
     Some(s)
 }
 
+/// Attack ring around `e` at `range`, using precomputed `REACH_BALL` when in bounds.
+#[inline]
+fn attack_ring(e: u8, range: u8) -> Bb {
+    let r = range as usize;
+    if r < REACH_BALL[0].len() {
+        REACH_BALL[e as usize][r] & !bit(e)
+    } else {
+        reachable(bit(e), range, FULL) & !bit(e)
+    }
+}
+
 /// Friendly units that can still attack, with the hexes each could end on:
 /// a decided unit its destination (none if lumbering and moved); an undecided
 /// one its origin (unless claimed) plus reachable hexes not in `block`.
@@ -6499,9 +6528,11 @@ fn attackers(
     open: Bb,
 ) -> Vec<(u8, Unit, Bb)> {
     // (2026-11-15) by side bitboards and a byte compare (two loops over every cell before)
-    let staying_enemies: Bb = side_bb(base, 1) & crate::game::byte_mask(&spec.targets, TARGET_STAY, TARGET_STAY) & !open;
+    let staying_enemies: Bb = side_bb(base, 1) & byte_mask(&spec.targets, TARGET_STAY, TARGET_STAY) & !open;
     let mut claimed: Bb = 0;
+    let mut decided_bb: Bb = 0;
     for &f in decided {
+        decided_bb |= bit(f);
         let k = spec.moves[f as usize];
         claimed |= bit(if k == NO_MOVE {
             f
@@ -6510,13 +6541,13 @@ fn attackers(
         });
     }
     let mut out = Vec::with_capacity(decided.len() + 4);
-    for c in bitboard::cells(side_bb(base, 0)) {
+    for c in cells(side_bb(base, 0)) {
         let (_, u) = base.piece_at(c).expect("own unit");
         if !base.can_attack_piece(c, u) {
             continue;
         }
         let st = u.stats();
-        let ends: Bb = if decided.contains(&c) {
+        let ends: Bb = if has(decided_bb, c) {
             let k = spec.moves[c as usize];
             let d = if k == NO_MOVE {
                 c
@@ -6538,7 +6569,7 @@ fn attackers(
                 } else {
                     FULL & !staying_enemies
                 };
-                let moves = bitboard::reachable(bit(c), st.speed, pass)
+                let moves = reachable(bit(c), st.speed, pass)
                     & !bit(c)
                     & !claimed
                     & !staying_enemies
@@ -6560,13 +6591,14 @@ fn kill_targets(
     base: &MinionsState,
     spec: &TurnSpec,
     atk: &[(u8, Unit, Bb)],
-) -> Option<Vec<assign::Target>> {
-    let mut targets = Vec::new();
-    for e in 0..NUM_CELLS as u8 {
+) -> Option<Vec<Target>> {
+    let fated_enemies = side_bb(base, 1) & !byte_mask(&spec.targets, TARGET_STAY, TARGET_STAY);
+    if fated_enemies == 0 {
+        return Some(Vec::new());
+    }
+    let mut targets = Vec::with_capacity(fated_enemies.count_ones() as usize);
+    for e in cells(fated_enemies) {
         let t = spec.targets[e as usize];
-        if t == TARGET_STAY {
-            continue;
-        }
         let Some((sd, tu)) = base.piece_at(e) else {
             continue;
         };
@@ -6575,7 +6607,7 @@ fn kill_targets(
         }
         let mut reach = Vec::new();
         for (i, &(_, u, ends)) in atk.iter().enumerate() {
-            let ring = bitboard::reachable(bit(e), u.stats().range, FULL) & !bit(e);
+            let ring = attack_ring(e, u.stats().range);
             if ends & ring == 0 {
                 continue;
             }
@@ -6596,7 +6628,7 @@ fn kill_targets(
         } else {
             tu.stats().defense.saturating_sub(base.damage_on(e)) as u32
         };
-        targets.push(assign::Target {
+        targets.push(Target {
             cell: e,
             need,
             reach,
