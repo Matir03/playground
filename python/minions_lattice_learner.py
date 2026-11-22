@@ -57,6 +57,7 @@ from minions_steps_learner import (
     N_SCALARS,
     SPARSE_DIM,
     SPARSE_PLANES,
+    RMSNorm,
     ResBlock,
     TfBlock,
     init_trunk,
@@ -300,26 +301,198 @@ def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False):
 POS_PLANES = 13
 POS_SCALARS = 13
 P_NEXT = 16
+HEX_PLANES_COUNT = 3
+
+
+def make_hex_planes(n=None):
+    """3 canonical static [1, 3, N, N] hex geometry planes (180°-flip canonical & x<->y symmetric):
+    (0) hex neighbor degree / 6, (1) forward progress (x+y)/(2N-2), (2) flank distance |x-y|/(N-1)."""
+    n = N if n is None else n
+    dirs = ((-1, 0), (-1, 1), (0, 1), (1, 0), (1, -1), (0, -1))
+    out = torch.zeros(1, HEX_PLANES_COUNT, n, n, dtype=torch.float32)
+    denom2 = float(max(2 * (n - 1), 1))
+    denom1 = float(max(n - 1, 1))
+    for y in range(n):
+        for x in range(n):
+            deg = sum(1 for dx, dy in dirs if 0 <= x + dx < n and 0 <= y + dy < n)
+            out[0, 0, y, x] = deg / 6.0
+            out[0, 1, y, x] = (x + y) / denom2
+            out[0, 2, y, x] = abs(x - y) / denom1
+    return out
+
+
+def build_hex_dist_matrix(n=None):
+    """Static [CELLS, CELLS] int64 hex distance matrix matching crates/games/minions/src/map.rs::dist."""
+    n = N if n is None else n
+    cells = n * n
+    out = torch.empty((cells, cells), dtype=torch.int64)
+    for u in range(cells):
+        xu, yu = u % n, u // n
+        for v in range(cells):
+            dx = xu - (v % n)
+            dy = yu - (v // n)
+            out[u, v] = max(abs(dx), abs(dy), abs(dx + dy))
+    return out
+
+
+def build_move_offsets():
+    """Exact 37 hex relative move offsets (dx, dy) matching crates/games/minions/src/turn.rs::OFFSETS."""
+    out = [(0, 0)]
+    for dy in range(-3, 4):
+        for dx in range(-3, 4):
+            if max(abs(dx), abs(dy), abs(dx + dy)) <= 3 and not (dx == 0 and dy == 0):
+                out.append((dx, dy))
+    assert len(out) == 37, len(out)
+    return out
+
+
+def build_move_dest(n=None):
+    """Exact MOVE_DEST[CELLS, 37] flat index table & valid mask matching crates/games/minions/src/turn.rs::MOVE_DEST."""
+    n = N if n is None else n
+    cells = n * n
+    offsets = build_move_offsets()
+    flat_idx = torch.zeros(cells * 37, dtype=torch.int64)
+    valid = torch.zeros(cells, 37, dtype=torch.float32)
+    for c in range(cells):
+        x, y = c % n, c // n
+        for k, (dx, dy) in enumerate(offsets):
+            nx, ny = x + dx, y + dy
+            if 0 <= nx < n and 0 <= ny < n:
+                flat_idx[c * 37 + k] = c * cells + (ny * n + nx)
+                valid[c, k] = 1.0
+            else:
+                flat_idx[c * 37 + k] = c * cells
+    return flat_idx, valid
+
+
+class HexBiasTfBlock(nn.Module):
+    """Zero-init transformer block for PosNet (--pos-tf) with static learned relative hex-distance bias
+    (no RoPE matmuls -> clean TRT/ONNX export). Takes and returns [B, C, N, N]."""
+
+    def __init__(self, ch, heads=4, ffn_mult=8 / 3):
+        super().__init__()
+        assert ch % heads == 0, (ch, heads)
+        self.heads, self.hd = heads, ch // heads
+        self.n1, self.n2 = RMSNorm(ch), RMSNorm(ch)
+        self.qkv = nn.Linear(ch, 3 * ch, bias=False)
+        self.o = nn.Linear(ch, ch, bias=False)
+        hid = int(round(ch * ffn_mult / 8)) * 8
+        self.up = nn.Linear(ch, 2 * hid, bias=False)
+        self.down = nn.Linear(hid, ch, bias=False)
+        self.rel_bias = nn.Parameter(torch.zeros(heads, 2 * N - 1))
+        self.register_buffer("dist_idx", build_hex_dist_matrix(N), persistent=False)
+        nn.init.zeros_(self.o.weight)
+        nn.init.zeros_(self.down.weight)
+
+    def forward(self, x):
+        c, nt = self.heads * self.hd, N * N
+        t = x.reshape(-1, c, nt).transpose(1, 2)  # [B, CELLS, C]
+        qkv = self.qkv(self.n1(t)).reshape(-1, nt, 3, self.heads, self.hd).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv[0], qkv[1], qkv[2]
+        bias = self.rel_bias[:, self.dist_idx].unsqueeze(0).to(dtype=q.dtype)  # [1, H, CELLS, CELLS]
+        if torch.onnx.is_in_onnx_export():
+            y = torch.softmax(q @ k.transpose(-1, -2) * (self.hd ** -0.5) + bias, -1) @ v
+        else:
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
+        t = t + self.o(y.transpose(1, 2).reshape(-1, nt, c))
+        g, u = self.up(self.n2(t)).chunk(2, -1)
+        t = t + self.down(F.silu(g) * u)
+        return t.transpose(1, 2).reshape(-1, c, N, N)
+
+
+class Conv3x3PoolHead(nn.Module):
+    """Conv3x3(ch->16)+norm2d+SiLU -> [Conv1x1(16->4)+norm2d+SiLU flat, GAP(16), GMP(16)]
+    -> LayerNorm -> Linear(4*CELLS+32 -> 64) -> SiLU -> Linear(64 -> out_dim).
+    Works for both 7x7 (CELLS=49) and board10 (CELLS=100)."""
+
+    def __init__(self, ch, out_dim=1, zero_init=False):
+        super().__init__()
+        self.c3 = nn.Sequential(nn.Conv2d(ch, 16, 3, padding=1, bias=False), norm2d(16), nn.SiLU())
+        self.sp = nn.Sequential(nn.Conv2d(16, 4, 1, bias=False), norm2d(4), nn.SiLU(), nn.Flatten())
+        self.mlp = nn.Sequential(
+            nn.LayerNorm(4 * CELLS + 32),
+            nn.Linear(4 * CELLS + 32, 64),
+            nn.SiLU(),
+            nn.Linear(64, out_dim),
+        )
+        if zero_init:
+            nn.init.zeros_(self.mlp[-1].weight)
+            nn.init.zeros_(self.mlp[-1].bias)
+
+    def forward(self, y):
+        z = self.c3(y)
+        feat = torch.cat([self.sp(z), z.mean(dim=(2, 3)), z.amax(dim=(2, 3))], dim=1)
+        return self.mlp(feat)
+
+
+class RichValueHead(nn.Module):
+    """Conv3x3Pool-style ValueHead for PosNet (--t1-rich-head): returns [B] value logits."""
+
+    def __init__(self, ch):
+        super().__init__()
+        self.head = Conv3x3PoolHead(ch, out_dim=1, zero_init=False)
+
+    def forward(self, h):
+        return self.head(h).squeeze(1)
+
+
+class MoveGather(nn.Module):
+    """Zero-init Q(src).K(dst) (16d) bilinear gather over static MOVE_DEST[CELLS, 37]
+    for move prior and move value logits (--kid-move-gather). Exact 0.0 at step 0."""
+
+    def __init__(self, ch, dim=16):
+        super().__init__()
+        self.dim = dim
+        self.q = nn.Conv2d(ch, 2 * dim, 1, bias=False)
+        self.k = nn.Conv2d(ch, 2 * dim, 1, bias=False)
+        nn.init.zeros_(self.q.weight)
+        flat_idx, valid = build_move_dest(N)
+        self.register_buffer("flat_idx", flat_idx, persistent=False)
+        self.register_buffer("scale_mask", (valid * (dim ** -0.5)).unsqueeze(0).unsqueeze(0), persistent=False)
+
+    def forward(self, y):
+        d = self.dim
+        q = self.q(y).reshape(-1, 2, d, CELLS).transpose(2, 3)  # [B, 2, CELLS, D]
+        k = self.k(y).reshape(-1, 2, d, CELLS)  # [B, 2, D, CELLS]
+        sim = torch.matmul(q, k).reshape(-1, 2, CELLS * CELLS)  # [B, 2, CELLS*CELLS]
+        dots = sim.index_select(2, self.flat_idx).reshape(-1, 2, CELLS, 37)
+        dots = dots * self.scale_mask.to(dtype=dots.dtype)
+        return dots[:, 0], dots[:, 1]
 
 
 class PosNet(ResNet):
     """The steps ResNet on full-turn positions: reads the steps feature
     layout but only its position channels."""
 
-    def __init__(self, ch, blocks):
+    def __init__(self, ch, blocks, hex_planes=False, rich_head=False, pos_tf=0):
         super().__init__(ch, blocks)
+        self.hex_planes = bool(hex_planes)
+        self.rich_head = bool(rich_head)
+        self.pos_tf = int(pos_tf)
+        in_ch = POS_PLANES + POS_SCALARS + 1 + (HEX_PLANES_COUNT if self.hex_planes else 0)
         self.stem = nn.Sequential(
-            nn.Conv2d(POS_PLANES + POS_SCALARS + 1, ch, 3, padding=1, bias=False), norm2d(ch), nn.ReLU()
+            nn.Conv2d(in_ch, ch, 3, padding=1, bias=False), norm2d(ch), nn.ReLU()
         )
+        if self.hex_planes:
+            self.register_buffer("hex_geom", make_hex_planes(N), persistent=False)
+        self.tf_blocks = nn.Sequential(*[HexBiasTfBlock(ch, heads=4) for _ in range(self.pos_tf)]) if self.pos_tf > 0 else None
+        if self.rich_head:
+            self.head = RichValueHead(ch)
 
     def inputs(self, x):
         b = x.shape[0]
         planes = x[:, :SPARSE_DIM].reshape(b, SPARSE_PLANES, N, N)[:, :POS_PLANES]
         sc = x[:, SPARSE_DIM : SPARSE_DIM + POS_SCALARS].reshape(b, POS_SCALARS, 1, 1).expand(b, POS_SCALARS, N, N)
-        return torch.cat([planes, sc, torch.ones(b, 1, N, N, device=x.device, dtype=x.dtype)], 1)
+        parts = [planes, sc, torch.ones(b, 1, N, N, device=x.device, dtype=x.dtype)]
+        if self.hex_planes:
+            parts.append(self.hex_geom.to(dtype=x.dtype).expand(b, -1, -1, -1))
+        return torch.cat(parts, 1)
 
     def forward(self, x):
-        return self.head(self.blocks(self.stem(self.inputs(x))))
+        h = self.blocks(self.stem(self.inputs(x)))
+        if self.tf_blocks is not None:
+            h = self.tf_blocks(h)
+        return self.head(h)
 
 
 def pos_from_res(sd):
@@ -328,7 +501,7 @@ def pos_from_res(sd):
     (fates, scalar 13), so turn starts read as before but for the `next`
     marker, which is dropped."""
     w = sd["stem.0.weight"]
-    if w.shape[1] == POS_PLANES + POS_SCALARS + 1:
+    if w.shape[1] in (POS_PLANES + POS_SCALARS + 1, POS_PLANES + POS_SCALARS + 1 + HEX_PLANES_COUNT):
         return sd
     assert w.shape[1] == SPARSE_PLANES + N_SCALARS, w.shape
     sd = dict(sd)
@@ -338,46 +511,88 @@ def pos_from_res(sd):
     return sd
 
 
-def load_lenient(m, sd, what, allow_fresh_ehead=False):
-    """Load a checkpoint that may predate --gpool (missing .gp. weights start at zero),
-    or when `allow_fresh_ehead=True`, a checkpoint whose `ehead.*` architecture differs
-    from `m`'s (mismatched `ehead.*` keys are dropped so `m.ehead` starts fresh).
-    Returns True if `ehead` started fresh."""
+def load_lenient(m, sd, what, allow_fresh_ehead=False, allow_fresh_head=False):
+    """Load a checkpoint that may predate zero-init riders (--gpool, --gpool-se, --hex-planes,
+    --vhead-res, --kid-move-gather, --pos-tf), or when `allow_fresh_ehead`/`allow_fresh_head`
+    is True, a checkpoint whose `ehead.*`/`head.*` architecture differs from `m`'s.
+    Returns True if `ehead` started fresh; records `m._fresh_parts` for fresh BN tracking."""
+    sd = dict(sd)
     cur = m.state_dict()
     fresh_ehead = False
+    fresh_parts = set()
+    if isinstance(m, PosNet) and m.hex_planes and "stem.0.weight" in sd:
+        w = sd["stem.0.weight"]
+        base_in = POS_PLANES + POS_SCALARS + 1
+        if w.shape[1] == base_in and cur["stem.0.weight"].shape[1] == base_in + HEX_PLANES_COUNT:
+            pad = torch.zeros((w.shape[0], HEX_PLANES_COUNT, w.shape[2], w.shape[3]), dtype=w.dtype, device=w.device)
+            sd["stem.0.weight"] = torch.cat([w, pad], 1)
+            print(f"{what}: zero-initialized {HEX_PLANES_COUNT} hex_planes stem channels")
     if allow_fresh_ehead:
         cur_e = {k: v.shape for k, v in cur.items() if k.startswith("ehead.")}
         sd_e = {k: v.shape for k, v in sd.items() if k.startswith("ehead.")}
         if cur_e and cur_e != sd_e:
             sd = {k: v for k, v in sd.items() if not k.startswith("ehead.")}
             fresh_ehead = True
+            fresh_parts.add("ehead")
             arch = getattr(m, "energy_arch", "orig")
             print(f"{what}: fresh {arch} ehead (dropped {len(sd_e)} mismatched ehead tensors from checkpoint)")
+    if allow_fresh_head:
+        cur_h = {k: v.shape for k, v in cur.items() if k.startswith("head.")}
+        sd_h = {k: v.shape for k, v in sd.items() if k.startswith("head.")}
+        if cur_h and cur_h != sd_h:
+            sd = {k: v for k, v in sd.items() if not k.startswith("head.")}
+            fresh_parts.add("head")
+            print(f"{what}: fresh value head (dropped {len(sd_h)} mismatched head tensors from checkpoint)")
     missing = [k for k in cur if k not in sd]
-    ok_missing = lambda k: ".gp." in k or (fresh_ehead and k.startswith("ehead."))
+    ok_missing = lambda k: (
+        ".gp." in k
+        or ".se." in k
+        or k.startswith("vhead_res.")
+        or k.startswith("move_gather.")
+        or k.startswith("tf_blocks.")
+        or (fresh_ehead and k.startswith("ehead."))
+        or ("head" in fresh_parts and k.startswith("head."))
+    )
     assert all(ok_missing(k) for k in missing), (what, [k for k in missing if not ok_missing(k)][:5])
     m.load_state_dict(sd, strict=not missing)
-    gp_missing = [k for k in missing if ".gp." in k]
-    if gp_missing:
-        print(f"{what}: {len(gp_missing)} global-pooling tensors start at zero")
+    for label, pred in (
+        ("global-pooling", lambda k: ".gp." in k),
+        ("gpool-se", lambda k: ".se." in k),
+        ("vhead_res", lambda k: k.startswith("vhead_res.")),
+        ("move_gather", lambda k: k.startswith("move_gather.")),
+        ("tf_blocks", lambda k: k.startswith("tf_blocks.")),
+    ):
+        cnt = sum(1 for k in missing if pred(k))
+        if cnt:
+            print(f"{what}: {cnt} {label} tensors start at zero")
+            if label == "vhead_res":
+                fresh_parts.add("vhead_res")
+    m._fresh_parts = fresh_parts
     return fresh_ehead
+
+
+def _meta_of(path):
+    if not path:
+        return {}
+    m = os.path.join(os.path.dirname(path), "meta.json")
+    if os.path.exists(m):
+        with open(m) as f:
+            return json.load(f)
+    return {}
 
 
 def norm_of(path):
     """The --norm a checkpoint was trained with (its dir's meta.json; "bn" before 2026-10-28)."""
-    m = os.path.join(os.path.dirname(path), "meta.json") if path else ""
-    return json.load(open(m)).get("norm", "bn") if m and os.path.exists(m) else "bn"
+    return _meta_of(path).get("norm", "bn")
 
 
 def energy_arch_of(path):
     """The --energy-arch a checkpoint was trained with (its dir's meta.json, else inspect t2.pt keys; default 'orig')."""
     if not path:
         return "orig"
-    m = os.path.join(os.path.dirname(path), "meta.json")
-    if os.path.exists(m):
-        ea = json.load(open(m)).get("energy_arch")
-        if ea:
-            return ea
+    ea = _meta_of(path).get("energy_arch")
+    if ea:
+        return ea
     if os.path.exists(path):
         sd = torch.load(path, map_location="cpu")
         if any(k.startswith("ehead.c3.") for k in sd):
@@ -386,7 +601,62 @@ def energy_arch_of(path):
 
 
 def has_gpool(path):
-    return bool(path) and os.path.exists(path) and any(".gp." in k for k in torch.load(path, map_location="cpu"))
+    return bool(path) and (bool(_meta_of(path).get("gpool")) or (os.path.exists(path) and any(".gp." in k for k in torch.load(path, map_location="cpu"))))
+
+
+def has_gpool_se(path):
+    return bool(path) and (bool(_meta_of(path).get("gpool_se")) or (os.path.exists(path) and any(".se." in k for k in torch.load(path, map_location="cpu"))))
+
+
+def has_hex_planes(path):
+    if not path:
+        return False
+    if _meta_of(path).get("hex_planes"):
+        return True
+    if os.path.exists(path):
+        sd = torch.load(path, map_location="cpu")
+        w = sd.get("stem.0.weight")
+        if w is not None and w.shape[1] == POS_PLANES + POS_SCALARS + 1 + HEX_PLANES_COUNT:
+            return True
+    return False
+
+
+def has_t1_rich_head(path):
+    if not path:
+        return False
+    if _meta_of(path).get("t1_rich_head"):
+        return True
+    if os.path.exists(path):
+        sd = torch.load(path, map_location="cpu")
+        if any(k.startswith("head.head.c3.") for k in sd):
+            return True
+    return False
+
+
+def pos_tf_of(path):
+    if not path:
+        return 0
+    v = _meta_of(path).get("pos_tf")
+    if v:
+        return int(v)
+    if os.path.exists(path):
+        sd = torch.load(path, map_location="cpu")
+        idxs = {int(k.split(".")[1]) for k in sd if k.startswith("tf_blocks.") and k.split(".")[1].isdigit()}
+        if idxs:
+            return max(idxs) + 1
+    return 0
+
+
+def has_vhead_res(path):
+    return bool(path) and (bool(_meta_of(path).get("vhead_res")) or (os.path.exists(path) and any(k.startswith("vhead_res.") for k in torch.load(path, map_location="cpu"))))
+
+
+def has_kid_move_gather(path):
+    return bool(path) and (bool(_meta_of(path).get("kid_move_gather")) or (os.path.exists(path) and any(k.startswith("move_gather.") for k in torch.load(path, map_location="cpu"))))
+
+
+def has_kid_adv(path):
+    return bool(path) and bool(_meta_of(path).get("kid_adv"))
 
 
 def lview_v2_of(path):
@@ -461,14 +731,17 @@ def parse_arch(arch):
     return ch, blocks, heads
 
 
-def build_t1(arch):
+def build_t1(arch, hex_planes=False, rich_head=False, pos_tf=0):
     if arch.startswith("pos:"):
         ch, blocks, heads = parse_arch(arch[4:])
-        net = PosNet(ch, blocks)
+        net = PosNet(ch, blocks, hex_planes=hex_planes, rich_head=rich_head, pos_tf=pos_tf)
         if heads:
             net.blocks = init_trunk(nn.Sequential(*[TfBlock(ch, heads) for _ in range(blocks)]), ch)
         return net
-    return build(arch)
+    net = build(arch)
+    if rich_head and hasattr(net, "head") and hasattr(net, "stem"):
+        net.head = RichValueHead(net.stem[0].out_channels)
+    return net
 
 
 def turn_records(r1):
@@ -537,17 +810,23 @@ class Trunk(nn.Module):
         super().__init__()
         self.net = net
 
-    def forward_trunk(self, x):
+    def _trunk_h(self, x):
         inp = self.net.inputs(x) if hasattr(self.net, "inputs") else planes_of(x)
         h = self.net.blocks(self.net.stem(inp))
-        if self.training and hasattr(self.net, "head") and hasattr(self.net.head, "bn") and isinstance(self.net.head.bn, nn.BatchNorm2d) and self.net.head.bn.training:
+        tf_blocks = getattr(self.net, "tf_blocks", None)
+        if tf_blocks is not None:
+            h = tf_blocks(h)
+        return h
+
+    def forward_trunk(self, x):
+        h = self._trunk_h(x)
+        if self.training and hasattr(self.net, "head") and _has_training_bn(self.net.head):
             with torch.no_grad():
                 self.net.head(h)
         return h
 
     def forward(self, x):
-        inp = self.net.inputs(x) if hasattr(self.net, "inputs") else planes_of(x)
-        h = self.net.blocks(self.net.stem(inp))
+        h = self._trunk_h(x)
         if _in_autocast(h):
             with torch.amp.autocast(h.device.type, enabled=False):
                 return h, self.net.head(h.float())
@@ -558,33 +837,22 @@ def _has_training_bn(mod):
     return any(isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d)) and m.training for m in mod.modules())
 
 
-class Conv3x3PoolEHead(nn.Module):
+class Conv3x3PoolEHead(Conv3x3PoolHead):
     """--energy-arch conv3x3_pool: local 3x3 spatial conv (16ch) + 4ch spatial flatten + GAP/GMP(16)
     -> LayerNorm -> MLP(4*CELLS+32 -> 64 -> 1). Works for both 7x7 (CELLS=49) and board10 (CELLS=100),
     emitting the exact same [B, 1] energy scalar (0 Rust/ONNX API change)."""
 
     def __init__(self, ch):
-        super().__init__()
-        self.c3 = nn.Sequential(nn.Conv2d(ch, 16, 3, padding=1, bias=False), norm2d(16), nn.SiLU())
-        self.sp = nn.Sequential(nn.Conv2d(16, 4, 1, bias=False), norm2d(4), nn.SiLU(), nn.Flatten())
-        self.mlp = nn.Sequential(
-            nn.LayerNorm(4 * CELLS + 32),
-            nn.Linear(4 * CELLS + 32, 64),
-            nn.SiLU(),
-            nn.Linear(64, 1),
-        )
-
-    def forward(self, y):
-        z = self.c3(y)
-        feat = torch.cat([self.sp(z), z.mean(dim=(2, 3)), z.amax(dim=(2, 3))], dim=1)
-        return self.mlp(feat)
+        super().__init__(ch, out_dim=1, zero_init=False)
 
 
 class T2Net(nn.Module):
-    def __init__(self, c_trunk, ch, blocks, lview=False, heads=0, energy_arch="orig"):
+    def __init__(self, c_trunk, ch, blocks, lview=False, heads=0, energy_arch="orig",
+                 vhead_res=False, kid_move_gather=False, kid_adv=False):
         super().__init__()
         self.lview = lview
         self.energy_arch = energy_arch
+        self.kid_adv = bool(kid_adv)
         self.slots = SLOTS = LV_SLOTS if lview else globals()["SLOTS"]
         # Scalar outputs: the node value; with --lview also the input
         # position's value (tier 1) and the energy of a complete turn.
@@ -594,8 +862,10 @@ class T2Net(nn.Module):
         )
         self.blocks = init_trunk(nn.Sequential(*[TfBlock(ch, heads) if heads else ResBlock(ch) for _ in range(blocks)]), ch)
         self.kid = nn.Conv2d(ch, 2 * SLOTS, 1)
+        self.move_gather = MoveGather(ch, dim=16) if kid_move_gather else None
         self.vconv = nn.Sequential(nn.Conv2d(ch, 4, 1, bias=False), norm2d(4), nn.ReLU())
         self.vfc = nn.Sequential(nn.Linear(4 * CELLS, 64), nn.ReLU(), nn.Linear(64, self.n_scalar))
+        self.vhead_res = Conv3x3PoolHead(ch, out_dim=self.n_scalar, zero_init=True) if vhead_res else None
         # --lview: the energy's own head (vfc's third output is unused), so
         # it can be trained alone (--energy-only) without moving the values.
         if lview:
@@ -610,6 +880,12 @@ class T2Net(nn.Module):
         # Start from uniform priors.
         nn.init.zeros_(self.kid.weight[:SLOTS])
         nn.init.zeros_(self.kid.bias[:SLOTS])
+
+    def _scalar_values(self, y):
+        sv = self.vfc(self.vconv(y).flatten(1))
+        if self.vhead_res is not None:
+            sv = sv + self.vhead_res(y)
+        return sv
 
     def _run_unused_head_bn(self, y, skip_vconv=False, skip_ehead=False):
         if not self.training:
@@ -629,9 +905,9 @@ class T2Net(nn.Module):
         y = self.forward_features(h, x)
         if _in_autocast(y):
             with torch.amp.autocast(y.device.type, enabled=False):
-                sv = self.vfc(self.vconv(y.float()).flatten(1))
+                sv = self._scalar_values(y.float())
         else:
-            sv = self.vfc(self.vconv(y).flatten(1))
+            sv = self._scalar_values(y)
         self._run_unused_head_bn(y, skip_vconv=True, skip_ehead=(self.energy_arch != "orig"))
         return sv[:, 0], (sv[:, 1] if self.lview else None)
 
@@ -652,7 +928,7 @@ class T2Net(nn.Module):
         return self.ehead(y).squeeze(1)
 
     def forward(self, h, x):
-        """h: trunk image [B, C, 7, 7]; x: the node's dense features. Returns
+        """h: trunk image [B, C, N, N]; x: the node's dense features. Returns
         per-(cell, slot) logits and value logits, flattened as cell * slots +
         slot, the node's value logit and the other scalar outputs [B, 0 or 2]
         (position value logit, energy)."""
@@ -660,20 +936,33 @@ class T2Net(nn.Module):
         y = self.forward_features(h, x)
         # For heads that read the block features after the fact (--cdf2).
         self.last_y = y
-        out = self.kid(y)  # [B, 2 * slots, 7, 7]
+        out = self.kid(y)  # [B, 2 * slots, N, N]
         b = out.shape[0]
-        logit = out[:, :SLOTS].reshape(b, SLOTS, CELLS).transpose(1, 2).reshape(b, CELLS * SLOTS)
-        vlog = out[:, SLOTS:].reshape(b, SLOTS, CELLS).transpose(1, 2).reshape(b, CELLS * SLOTS)
+        logit = out[:, :SLOTS].reshape(b, SLOTS, CELLS).transpose(1, 2)
+        vlog = out[:, SLOTS:].reshape(b, SLOTS, CELLS).transpose(1, 2)
+        if self.move_gather is not None:
+            dp, dv = self.move_gather(y)
+            if self.lview:
+                logit = torch.cat([logit[:, :, :LV_MOVE_OFF], logit[:, :, LV_MOVE_OFF : LV_MOVE_OFF + 37] + dp, logit[:, :, LV_MOVE_OFF + 37 :]], 2)
+                vlog = torch.cat([vlog[:, :, :LV_MOVE_OFF], vlog[:, :, LV_MOVE_OFF : LV_MOVE_OFF + 37] + dv, vlog[:, :, LV_MOVE_OFF + 37 :]], 2)
+            else:
+                logit = logit + dp
+                vlog = vlog + dv
+        logit = logit.reshape(b, CELLS * SLOTS)
+        vlog = vlog.reshape(b, CELLS * SLOTS)
         if _in_autocast(y):
             with torch.amp.autocast(y.device.type, enabled=False):
                 yf = y.float()
-                sv = self.vfc(self.vconv(yf).flatten(1))
+                sv = self._scalar_values(yf)
                 if self.lview:
                     sv = torch.cat([sv[:, :2], self.ehead(yf)], 1)
         else:
-            sv = self.vfc(self.vconv(y).flatten(1))
+            sv = self._scalar_values(y)
             if self.lview:
                 sv = torch.cat([sv[:, :2], self.ehead(y)], 1)
+        if self.kid_adv:
+            # Detach sv[:, 0] so ~30x child-value gradients do not flood the node/tier-1 value head.
+            vlog = vlog.float() + sv[:, 0].detach().float()[:, None]
         return logit, vlog, sv[:, 0], sv[:, 1:]
 
 
@@ -755,14 +1044,14 @@ class Tier1Export(nn.Module):
 
     def forward(self, ridx, rscal):
         x = dense_x(ridx, rscal)
-        h, v1 = self.trunk(x)
         if self.t2 is not None:
-            # One value function: the tier-2 head's node value at the lattice
-            # root (the turn start, nothing committed) -- the tier-1 call's
-            # features are the root node's.
-            out = self.t2(h, x)
-            # --lview: its position value output instead.
-            v1 = out[3][:, 0] if self.t2.lview and self.pos_value else out[2]
+            # One value function: the tier-2 head's value at the lattice root
+            # (the turn start, nothing committed) via forward_root (drops dead kid/ehead ONNX nodes).
+            h = self.trunk.forward_trunk(x)
+            v_node, v_pos = self.t2.forward_root(h, x)
+            v1 = v_pos if (self.t2.lview and self.pos_value) else v_node
+        else:
+            h, v1 = self.trunk(x)
         return torch.sigmoid(v1), h.half()
 
 
@@ -1778,6 +2067,77 @@ def energy_loss(trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale
     return ce, hf
 
 
+def load_t1_teacher(teacher_dir, dev):
+    """Load a frozen teacher directory (net.pt + optional t2.pt + meta.json) for --distill-t1,
+    auto-detecting its arch/norm/gpool/gpool_se/hex_planes/t1_rich_head/pos_tf/vhead_res/
+    kid_move_gather/kid_adv/lview/lview_v2/t1_trunk/t1_node without mutating student globals."""
+    import minions_steps_learner as _sl
+
+    tm_path = os.path.join(teacher_dir, "meta.json")
+    tm = json.load(open(tm_path)) if os.path.exists(tm_path) else {}
+    tn1_path = os.path.join(teacher_dir, "net.pt")
+    tt2_path = os.path.join(teacher_dir, "t2.pt")
+    t_t1_arch = tm.get("t1_arch", "pos:96x8")
+    t_arch = tm.get("arch", "96x6")
+    t_lview = bool(tm.get("lview", True))
+    t_t1_from_t2 = bool(tm.get("t1_from_t2", False))
+    t_t1_trunk = bool(tm.get("t1_trunk", False))
+    t_t1_node = bool(
+        tm.get("t1_node", False)
+        or ("pos_value_bce_excess" in (tm.get("holdout") or {}))
+        or ("pos_value_bce_excess" in (tm.get("holdout_before") or {}))
+    )
+    saved = (_sl.NORM, _sl.GPOOL, _sl.GPOOL_SE)
+    try:
+        _sl.NORM = tm.get("norm", "bn")
+        _sl.GPOOL = bool(tm.get("gpool") or has_gpool(tn1_path) or has_gpool(tt2_path))
+        _sl.GPOOL_SE = bool(tm.get("gpool_se") or has_gpool_se(tn1_path) or has_gpool_se(tt2_path))
+        tn1 = build_t1(
+            t_t1_arch,
+            hex_planes=bool(tm.get("hex_planes") or has_hex_planes(tn1_path)),
+            rich_head=bool(tm.get("t1_rich_head") or has_t1_rich_head(tn1_path)),
+            pos_tf=int(tm.get("pos_tf") or pos_tf_of(tn1_path)),
+        ).to(dev)
+        sd1 = torch.load(tn1_path, map_location=dev)
+        if isinstance(tn1, PosNet):
+            sd1 = pos_from_res(sd1)
+        load_lenient(tn1, sd1, "distill-t1 net1")
+        tn1.eval()
+        for p in tn1.parameters():
+            p.requires_grad_(False)
+        if t_t1_trunk or not (t_t1_from_t2 or t_lview):
+            model = tn1
+        else:
+            tch, tbl, thd = parse_arch(t_arch)
+            tt2 = T2Net(
+                tn1.stem[0].out_channels,
+                tch,
+                tbl,
+                t_lview,
+                thd,
+                energy_arch=energy_arch_of(tt2_path),
+                vhead_res=bool(tm.get("vhead_res") or has_vhead_res(tt2_path)),
+                kid_move_gather=bool(tm.get("kid_move_gather") or has_kid_move_gather(tt2_path)),
+                kid_adv=bool(tm.get("kid_adv") or has_kid_adv(tt2_path)),
+            ).to(dev)
+            load_lenient(tt2, translate_t2(torch.load(tt2_path, map_location=dev), t_lview), "distill-t1 t2")
+            tt2.eval()
+            for p in tt2.parameters():
+                p.requires_grad_(False)
+            model = RootValue(Trunk(tn1).eval(), tt2, t_t1_node).eval()
+    finally:
+        _sl.NORM, _sl.GPOOL, _sl.GPOOL_SE = saved
+    info = {
+        "t1_arch": t_t1_arch,
+        "arch": t_arch,
+        "t1_trunk": t_t1_trunk,
+        "t1_node": t_t1_node,
+        "lview": t_lview,
+        "lview_v2": bool(tm.get("lview_v2") or lview_v2_of(tn1_path)),
+    }
+    return model, info
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", nargs="+", help="lattice-gen output dirs (their t1/ and t2/)")
@@ -1796,6 +2156,15 @@ def main():
     ap.add_argument("--norm", choices=["bn", "fixup", "fixscale", "onenorm"], default=None,
                     help="normalization (KataGo's kinds; see minions_steps_learner.NORM); default: the --t1/--init checkpoint's, else bn")
     ap.add_argument("--gpool", action="store_true", help="global pooling bias in every residual block (trunk and tier 2; zero-initialized, so older checkpoints load as they were); on automatically for checkpoints that have it")
+    ap.add_argument("--gpool-se", action="store_true", help="zero-init multiplicative SE gate y * (1 + tanh(se(pool))) beside additive gp in ResBlock (PosNet & T2Net); auto-detected on resume")
+    ap.add_argument("--hex-planes", action="store_true", help="bake 3 static canonical hex-geometry planes (deg/6, (x+y)/(2N-2), |x-y|/(N-1)) into PosNet.inputs (3 new stem channels zero-init on warm-start)")
+    ap.add_argument("--vhead-res", action="store_true", help="zero-init residual Conv3x3Pool branch added to T2Net vconv+vfc scalar values (exact 0.0 step-0 diff)")
+    ap.add_argument("--kid-move-gather", action="store_true", help="zero-init 16d Q(src).K(dst) bilinear gather over static MOVE_DEST[CELLS, 37] added to move prior & value logits")
+    ap.add_argument("--kid-adv", action="store_true", help="anchor T2Net kid value logits as vlog = sv[:, 0].detach() + delta_kid (detached so child-value grads do not flood v1)")
+    ap.add_argument("--t1-rich-head", action="store_true", help="use Conv3x3Pool-style RichValueHead on PosNet (with --t1-trunk) instead of 1x1 ReLU ValueHead")
+    ap.add_argument("--pos-tf", type=int, default=0, help="append K zero-init HexBiasTfBlock(ch, heads=4) blocks to PosNet ONLY (static learned relative hex-distance bias)")
+    ap.add_argument("--distill-t1", default="", help="frozen teacher net dir (net.pt, t2.pt, meta.json): blend teacher v1 targets into t1 loss via --distill-weight")
+    ap.add_argument("--distill-weight", type=float, default=0.5, help="blend weight in [0, 1] on --distill-t1 teacher v1 targets (default 0.5)")
     ap.add_argument("--bn-recal-sub", default="", help="the BatchNorm re-estimate's tier-2 batches from these record dirs (e.g. t2b: lattice nodes self-play search expanded) instead of the training records")
     ap.add_argument("--bn-recal", type=int, default=200, help="re-estimate BatchNorm statistics exactly over this many batches after training (0 = keep the moving estimate)")
     ap.add_argument("--prior-weight", type=float, default=1.0)
@@ -1868,6 +2237,10 @@ def main():
     args = ap.parse_args()
     if not (0.0 <= args.outcome_weight <= 1.0):
         sys.exit(f"--outcome-weight must be in [0, 1], got {args.outcome_weight}")
+    if not (0.0 <= args.distill_weight <= 1.0):
+        sys.exit(f"--distill-weight must be in [0, 1], got {args.distill_weight}")
+    if args.pos_tf < 0:
+        sys.exit(f"--pos-tf must be >= 0, got {args.pos_tf}")
     if args.energy_target in ("value", "boltz_ver_neg") and args.energy_tau <= 0.0:
         sys.exit(f"--energy-tau must be > 0 with --energy-target {args.energy_target}, got {args.energy_tau}")
     globals().update(VALUE_LOSS=args.value_loss, MSE_SCALE=args.mse_scale)
@@ -1907,8 +2280,17 @@ def main():
         torch.cuda.set_per_process_memory_fraction(args.vram_frac)
     os.makedirs(args.out, exist_ok=True)
     import minions_steps_learner as _sl
-    _sl.GPOOL = args.gpool or has_gpool(args.t1) or has_gpool(args.init)
-    _sl.NORM = args.norm or norm_of(args.t1 or args.init)
+    avg_last_n1 = os.path.join(args.average[-1], "net.pt") if args.average else ""
+    avg_last_t2 = os.path.join(args.average[-1], "t2.pt") if args.average else ""
+    _sl.GPOOL = args.gpool or has_gpool(args.t1) or has_gpool(args.init) or has_gpool(avg_last_n1) or has_gpool(avg_last_t2)
+    _sl.GPOOL_SE = args.gpool_se or has_gpool_se(args.t1) or has_gpool_se(args.init) or has_gpool_se(avg_last_n1) or has_gpool_se(avg_last_t2)
+    _sl.NORM = args.norm or norm_of(args.t1 or args.init or avg_last_n1)
+    hex_planes = args.hex_planes or has_hex_planes(args.t1) or has_hex_planes(avg_last_n1)
+    t1_rich_head = args.t1_rich_head or has_t1_rich_head(args.t1) or has_t1_rich_head(avg_last_n1)
+    pos_tf = args.pos_tf or pos_tf_of(args.t1) or pos_tf_of(avg_last_n1)
+    vhead_res = args.vhead_res or has_vhead_res(args.init) or has_vhead_res(avg_last_t2)
+    kid_move_gather = args.kid_move_gather or has_kid_move_gather(args.init) or has_kid_move_gather(avg_last_t2)
+    kid_adv = args.kid_adv or has_kid_adv(args.init) or has_kid_adv(avg_last_t2)
     lview_v2 = bool(
         args.lview_v2
         or lview_v2_of(args.t1)
@@ -1919,24 +2301,43 @@ def main():
         print(f"normalization: {_sl.NORM} (no batch statistics{'' if _sl.NORM != 'onenorm' else ' but the trunk ends'})")
     if _sl.GPOOL:
         print("global pooling bias in every residual block")
+    if _sl.GPOOL_SE:
+        print("gpool-se multiplicative SE gate enabled in every residual block")
+    if hex_planes:
+        print("hex_planes enabled (3 static canonical geometry planes in PosNet.inputs)")
+    if t1_rich_head:
+        print("t1_rich_head enabled (Conv3x3Pool-style RichValueHead on PosNet)")
+    if pos_tf > 0:
+        print(f"pos_tf enabled ({pos_tf} zero-init HexBiasTfBlock(s) on PosNet)")
+    if vhead_res:
+        print("vhead_res enabled (zero-init residual Conv3x3Pool value branch on T2Net)")
+    if kid_move_gather:
+        print("kid_move_gather enabled (zero-init 16d Q(src).K(dst) MOVE_DEST gather on T2Net)")
+    if kid_adv:
+        print("kid_adv enabled (vlog anchored as sv[:,0].detach() + delta_kid)")
     if lview_v2:
         print("lview_v2 enabled (meta.json and lattice.json will carry lview_v2: true)")
-    net1 = build_t1(args.t1_arch).to(dev)
+    net1 = build_t1(args.t1_arch, hex_planes=hex_planes, rich_head=t1_rich_head, pos_tf=pos_tf).to(dev)
     if args.t1:
         sd = torch.load(args.t1, map_location=dev)
         if isinstance(net1, PosNet):
             sd = pos_from_res(sd)
-        load_lenient(net1, sd, "tier 1")
+        load_lenient(net1, sd, "tier 1", allow_fresh_head=t1_rich_head)
     trunk = Trunk(net1).to(dev)
     c_trunk = net1.stem[0].out_channels
     ch, blocks, heads = parse_arch(args.arch)
-    energy_arch = args.energy_arch or energy_arch_of(args.init or (os.path.join(args.average[-1], "t2.pt") if args.average else ""))
+    energy_arch = args.energy_arch or energy_arch_of(args.init or avg_last_t2)
     if args.lview and energy_arch != "orig":
         print(f"energy_arch: {energy_arch}")
-    t2 = T2Net(c_trunk, ch, blocks, args.lview, heads, energy_arch=energy_arch).to(dev)
+    t2 = T2Net(
+        c_trunk, ch, blocks, args.lview, heads,
+        energy_arch=energy_arch, vhead_res=vhead_res, kid_move_gather=kid_move_gather, kid_adv=kid_adv,
+    ).to(dev)
     fresh_ehead = args.lview and not bool(args.init) and not bool(args.average)
     if args.init:
         fresh_ehead = load_lenient(t2, translate_t2(torch.load(args.init, map_location=dev), args.lview), "tier 2", allow_fresh_ehead=args.lview)
+        if kid_adv and not has_kid_adv(args.init):
+            print("tier 2: --kid-adv warm-start from non-kid-adv checkpoint (step-0 kid.v baseline shifts until fine-tuned)")
     if lview_v2:
         if args.t1 and not lview_v2_of(args.t1) and hasattr(net1, "stem"):
             z1 = zero_v2_dead_channels(net1=net1)
@@ -1998,8 +2399,27 @@ def main():
             extra_meta["lview_v2"] = True
         if args.t1_trunk:
             extra_meta["t1_trunk"] = True
+        if args.t1_node:
+            extra_meta["t1_node"] = True
         if _sl.GPOOL:
             extra_meta["gpool"] = True
+        if _sl.GPOOL_SE:
+            extra_meta["gpool_se"] = True
+        if hex_planes:
+            extra_meta["hex_planes"] = True
+        if t1_rich_head:
+            extra_meta["t1_rich_head"] = True
+        if pos_tf > 0:
+            extra_meta["pos_tf"] = pos_tf
+        if vhead_res:
+            extra_meta["vhead_res"] = True
+        if kid_move_gather:
+            extra_meta["kid_move_gather"] = True
+        if kid_adv:
+            extra_meta["kid_adv"] = True
+        if args.distill_t1:
+            extra_meta["distill_t1"] = args.distill_t1
+            extra_meta["distill_weight"] = args.distill_weight
         if args.lview:
             extra_meta["energy_target"] = args.energy_target
             extra_meta["energy_tau"] = args.energy_tau
@@ -2103,6 +2523,13 @@ def main():
         load_lenient(tt2, torch.load(os.path.join(args.teacher, "t2.pt"), map_location=dev), "teacher tier 2")
         assert tm.get("t1_from_t2"), "teacher's tier-1 value must be its tier-2 root value"
         ds.teacher = (Trunk(tn1).eval(), tt2.eval())
+    distill_tv1 = None
+    if args.distill_t1:
+        distill_tv1, dt_info = load_t1_teacher(args.distill_t1, dev)
+        print(
+            f"distill_t1 teacher from {args.distill_t1}: t1_arch={dt_info['t1_arch']} arch={dt_info['arch']} "
+            f"t1_trunk={dt_info['t1_trunk']} t1_node={dt_info['t1_node']} lview_v2={dt_info['lview_v2']} weight={args.distill_weight}"
+        )
     es = ESet(root_groups(load_energy(args.data), args.energy_min_group_visits), dev) if args.lview else None
     hoe_cpu = tre_cpu = None
     if es is not None:
@@ -2440,28 +2867,48 @@ def main():
         with torch.no_grad():
             for m, f in ((net1, "net.pt"), (t2, "t2.pt")):
                 sds = [torch.load(os.path.join(d, f), map_location=dev) for d in args.average]
+                cur = m.state_dict()
                 if f == "net.pt" and isinstance(net1, PosNet):
                     sds = [pos_from_res(x) for x in sds]
                 if f == "t2.pt":
                     sds = [translate_t2(x, args.lview) for x in sds]
-                    cur = m.state_dict()
-                    cur_e = {k: v.shape for k, v in cur.items() if k.startswith("ehead.")}
-                    sds_e = [x for x in sds if {k: v.shape for k, v in x.items() if k.startswith("ehead.")} == cur_e] if cur_e else []
-                    avg = {}
-                    for k, v in cur.items():
-                        src = sds_e if k.startswith("ehead.") else sds
-                        if not src:
-                            avg[k] = v
-                        elif v.dtype.is_floating_point:
-                            avg[k] = torch.stack([x[k].float() for x in src]).mean(0).to(v.dtype)
-                        else:
-                            avg[k] = src[0][k]
-                    if cur_e and len(sds_e) < len(sds):
-                        print(f"average: ehead averaged over {len(sds_e)}/{len(sds)} matching {energy_arch} checkpoints")
-                    if cur_e and not sds_e:
-                        fresh_ehead = True
-                else:
-                    avg = {k: (torch.stack([x[k].float() for x in sds]).mean(0).to(v.dtype) if v.dtype.is_floating_point else v) for k, v in sds[0].items()}
+                cur_e = {k: v.shape for k, v in cur.items() if k.startswith("ehead.")} if f == "t2.pt" else {}
+                sds_e = [x for x in sds if {k: v.shape for k, v in x.items() if k.startswith("ehead.")} == cur_e] if cur_e else []
+                avg = {}
+                partial_riders = {}
+                for k, v in cur.items():
+                    if f == "net.pt" and k == "stem.0.weight" and isinstance(m, PosNet) and m.hex_planes:
+                        base_in = POS_PLANES + POS_SCALARS + 1
+                        base_avg = torch.stack([x[k][:, :base_in].float() for x in sds]).mean(0).to(v.dtype)
+                        hex_src = [x[k][:, base_in:].float() for x in sds if x[k].shape[1] == v.shape[1]]
+                        hex_avg = torch.stack(hex_src).mean(0).to(v.dtype) if hex_src else v[:, base_in:]
+                        avg[k] = torch.cat([base_avg, hex_avg], 1)
+                        if len(hex_src) < len(sds):
+                            partial_riders["hex_planes"] = len(hex_src)
+                        continue
+                    if f == "t2.pt" and k.startswith("ehead."):
+                        src = sds_e
+                    else:
+                        src = [x for x in sds if k in x and x[k].shape == v.shape]
+                    if not src:
+                        avg[k] = v
+                    elif v.dtype.is_floating_point:
+                        avg[k] = torch.stack([x[k].float() for x in src]).mean(0).to(v.dtype)
+                    else:
+                        avg[k] = src[0][k]
+                    if len(src) < len(sds) and not (f == "t2.pt" and k.startswith("ehead.")):
+                        tag = k.split(".")[0] if "." in k else k
+                        if ".se." in k:
+                            tag = "gpool_se"
+                        elif ".gp." in k:
+                            tag = "gpool"
+                        partial_riders[tag] = min(partial_riders.get(tag, len(sds)), len(src))
+                if cur_e and len(sds_e) < len(sds):
+                    print(f"average: ehead averaged over {len(sds_e)}/{len(sds)} matching {energy_arch} checkpoints")
+                if cur_e and not sds_e:
+                    fresh_ehead = True
+                for tag, cnt in partial_riders.items():
+                    print(f"average ({f}): {tag} averaged over {cnt}/{len(sds)} matching checkpoints")
                 m.load_state_dict(avg)
         print(f"averaged {len(args.average)} nets: {' '.join(args.average)}")
         args.epochs = 0
@@ -2503,6 +2950,12 @@ def main():
     bn_all = [m for m in list(net1.modules()) + list(t2.modules()) if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d))]
     ehead_bns = [m for m in t2.ehead.modules() if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d))] if args.lview else []
     train_ehead_bn = bool(ehead_bns) and (args.energy_only or fresh_ehead)
+    fresh_vhead_res = bool(t2.vhead_res is not None) and ("vhead_res" in getattr(t2, "_fresh_parts", ()) or (not args.init and not args.average))
+    vhead_res_bns = [m for m in t2.vhead_res.modules() if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d))] if t2.vhead_res is not None else []
+    train_vhead_res_bn = bool(vhead_res_bns) and fresh_vhead_res and not args.energy_only
+    fresh_t1_head = t1_rich_head and ("head" in getattr(net1, "_fresh_parts", ()) or (not args.t1 and not args.average))
+    t1_head_bns = [m for m in net1.head.modules() if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d))] if hasattr(net1, "head") else []
+    train_t1_head_bn = bool(t1_head_bns) and fresh_t1_head and args.t1_trunk and not args.energy_only and not args.freeze_trunk
     if args.freeze_bn:
         for m in bn_all:
             m.eval()
@@ -2511,6 +2964,12 @@ def main():
         t2.eval()
     if train_ehead_bn:
         for m in ehead_bns:
+            m.train()
+    if train_vhead_res_bn:
+        for m in vhead_res_bns:
+            m.train()
+    if train_t1_head_bn:
+        for m in t1_head_bns:
             m.train()
     bn_frozen_in_trunk = args.freeze_bn or _sl.NORM != "bn" or args.freeze_trunk
 
@@ -2557,7 +3016,10 @@ def main():
     ckpt = os.path.join(args.out, "ckpt.pt")
     mods = {k: m for k, m in (("net1", net1), ("t2", t2), ("cdf", cdf), ("cdf2", cdf2), ("rank", rank)) if m is not None}
     sig = {"steps": steps, "batch": args.batch, "seed": args.seed, "lr": args.lr, "t1_arch": args.t1_arch, "arch": args.arch,
-           "norm": _sl.NORM, "gpool": _sl.GPOOL, "lview_v2": lview_v2, "t1_trunk": args.t1_trunk, "outcome_weight": args.outcome_weight,
+           "norm": _sl.NORM, "gpool": _sl.GPOOL, "gpool_se": _sl.GPOOL_SE, "hex_planes": hex_planes, "t1_rich_head": t1_rich_head,
+           "pos_tf": pos_tf, "vhead_res": vhead_res, "kid_move_gather": kid_move_gather, "kid_adv": kid_adv,
+           "lview_v2": lview_v2, "t1_trunk": args.t1_trunk, "t1_node": args.t1_node, "outcome_weight": args.outcome_weight,
+           "distill_t1": os.path.abspath(args.distill_t1) if args.distill_t1 else None, "distill_weight": args.distill_weight,
            "energy_arch": energy_arch, "energy_target": args.energy_target, "energy_tau": args.energy_tau, "amp": amp_mode,
            "data": [os.path.abspath(d) for d in args.data], "t2_sub": args.t2_sub, "teacher": args.teacher}
     start = 0
@@ -2642,18 +3104,30 @@ def main():
             if len(tr1):
                 b1 = tr1[torch.randint(len(tr1), (args.t1_batch,), device=dev)]
                 x1 = xs1.dense(b1)
+                ty1 = None
+                if distill_tv1 is not None and args.distill_weight > 0.0:
+                    with torch.no_grad(), amp_ctx():
+                        ty1 = torch.sigmoid(distill_tv1(x1).float())
+                dw = args.distill_weight
                 if use_root_v1:
                     with amp_ctx():
                         h1 = trunk.forward_trunk(x1)
                         v_node, v_pos = t2.forward_root(h1, x1)
                     v1_l = v_pos if (t2.lview and not v1net.node) else v_node
                     l1 = t1_loss_from_logit(v1_l, ys1, b1, out1, has_out1, args.outcome_weight)
+                    if ty1 is not None:
+                        l1 = (1.0 - dw) * l1 + dw * vloss(v1_l, ty1)
                     if pvnet is not None:
-                        l1 = l1 + t1_loss_from_logit(v_pos, ys1, b1, out1, has_out1, args.outcome_weight)
+                        lpv = t1_loss_from_logit(v_pos, ys1, b1, out1, has_out1, args.outcome_weight)
+                        if ty1 is not None:
+                            lpv = (1.0 - dw) * lpv + dw * vloss(v_pos, ty1)
+                        l1 = l1 + lpv
                 else:
                     with amp_ctx():
                         h1, v1_l = trunk(x1)
                     l1 = t1_loss_from_logit(v1_l, ys1, b1, out1, has_out1, args.outcome_weight)
+                    if ty1 is not None:
+                        l1 = (1.0 - dw) * l1 + dw * vloss(v1_l, ty1)
                 if cdf is not None:
                     if bn_frozen_in_trunk:
                         with amp_ctx():
@@ -2798,6 +3272,45 @@ def main():
         for m, t_ in zip(mods_, modes_):
             m.training = t_
         print(f"ehead BatchNorm statistics re-estimated over {args.energy_bn_recal} batches ({g_per_step} groups/batch)")
+    n_rider_recal = args.energy_bn_recal if args.energy_bn_recal > 0 else min(args.bn_recal, 100)
+    if train_vhead_res_bn and (args.freeze_bn or args.bn_recal == 0) and not args.average and len(tr) and n_rider_recal > 0:
+        mods_ = list(trunk.modules()) + list(t2.modules())
+        modes_ = [m.training for m in mods_]
+        trunk.eval()
+        t2.eval()
+        for m in vhead_res_bns:
+            m.reset_running_stats()
+            m.momentum = None
+            m.train()
+        with torch.no_grad(), _fp32():
+            for _ in range(n_rider_recal):
+                idx = t2_batch()
+                t2._scalar_values(t2.forward_features(trunk.forward_trunk(ds.rx(idx)), ds.nx(idx)))
+                if len(tr1):
+                    x1 = xs1.dense(tr1[torch.randint(len(tr1), (args.t1_batch,), device=dev)])
+                    t2._scalar_values(t2.forward_features(trunk.forward_trunk(x1), x1))
+        for m in vhead_res_bns:
+            m.momentum = 0.1
+        for m, t_ in zip(mods_, modes_):
+            m.training = t_
+        print(f"vhead_res BatchNorm statistics re-estimated over {n_rider_recal} batches")
+    if train_t1_head_bn and (args.freeze_bn or args.bn_recal == 0) and not args.average and len(tr1) and n_rider_recal > 0:
+        mods_ = list(trunk.modules())
+        modes_ = [m.training for m in mods_]
+        trunk.eval()
+        for m in t1_head_bns:
+            m.reset_running_stats()
+            m.momentum = None
+            m.train()
+        with torch.no_grad(), _fp32():
+            for _ in range(n_rider_recal):
+                x1 = xs1.dense(tr1[torch.randint(len(tr1), (args.t1_batch,), device=dev)])
+                trunk(x1)
+        for m in t1_head_bns:
+            m.momentum = 0.1
+        for m, t_ in zip(mods_, modes_):
+            m.training = t_
+        print(f"t1_rich_head BatchNorm statistics re-estimated over {n_rider_recal} batches")
     final = holdout()
     print("holdout after:", json.dumps(final))
     mem("holdout after")

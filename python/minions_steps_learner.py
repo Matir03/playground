@@ -128,8 +128,9 @@ class SparseSet:
         return x
 
 
-# Global pooling bias in every ResBlock built while this is set (the lattice learner's --gpool).
+# Global pooling bias / multiplicative SE gate in every ResBlock built while set (--gpool / --gpool-se).
 GPOOL = False
+GPOOL_SE = False
 
 
 # Normalization of every net built while this is set (the lattice learner's --norm; 2026-10-28, after KataGo's norm
@@ -191,7 +192,7 @@ def init_trunk(blocks, ch):
 
 
 class ResBlock(nn.Module):
-    def __init__(self, ch, gpool=None):
+    def __init__(self, ch, gpool=None, gpool_se=None):
         super().__init__()
         self.pre = NORM != "bn"
         self.c1 = nn.Conv2d(ch, ch, 3, padding=1, bias=False)
@@ -208,16 +209,27 @@ class ResBlock(nn.Module):
             self.gp = nn.Linear(2 * ch, ch)
             nn.init.zeros_(self.gp.weight)
             nn.init.zeros_(self.gp.bias)
+        # Multiplicative SE gate (--gpool-se): y * (1 + tanh(se(pool))). Zero-initialized: exact identity at step 0.
+        self.se = None
+        if GPOOL_SE if gpool_se is None else gpool_se:
+            self.se = nn.Linear(2 * ch, ch)
+            nn.init.zeros_(self.se.weight)
+            nn.init.zeros_(self.se.bias)
+
+    def _apply_pool(self, y):
+        if self.gp is not None or self.se is not None:
+            pool = torch.cat([y.mean((2, 3)), y.amax((2, 3))], 1)
+            if self.gp is not None:
+                y = y + self.gp(pool)[:, :, None, None]
+            if self.se is not None:
+                y = y * (1.0 + torch.tanh(self.se(pool))[:, :, None, None])
+        return y
 
     def forward(self, x):
         if self.pre:
-            y = F.relu(self.n2(self.c1(F.relu(self.n1(x)))))
-            if self.gp is not None:
-                y = y + self.gp(torch.cat([y.mean((2, 3)), y.amax((2, 3))], 1))[:, :, None, None]
+            y = self._apply_pool(F.relu(self.n2(self.c1(F.relu(self.n1(x))))))
             return x + self.c2(y)
-        y = F.relu(self.b1(self.c1(x)))
-        if self.gp is not None:
-            y = y + self.gp(torch.cat([y.mean((2, 3)), y.amax((2, 3))], 1))[:, :, None, None]
+        y = self._apply_pool(F.relu(self.b1(self.c1(x))))
         y = self.b2(self.c2(y))
         return F.relu(x + y)
 
