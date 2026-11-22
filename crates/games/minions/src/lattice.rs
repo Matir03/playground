@@ -2029,12 +2029,13 @@ fn canon_next_kid<F: Fn(&Kid) -> bool>(nd: &LNode, tk: Key, ok: F) -> Option<usi
 
 /// (Item 3b) A canonical spawn-stage node's kid priors and values from the net's outputs `logits` / `values` over
 /// [`Lattice::request`]'s slots, into `logp` / `v` (parallel to `kids`), with `value` the node's own value.
-/// The net scores each open cell's choices on their own (a softmax over no spawn and the units, as the order-free
-/// lattice uses them), so the canonical decision's distribution is their product read in cell order: buying unit u
-/// at cell h is "no spawn at every open cell below h, then u at h", the stop is "no spawn anywhere" (the priors
-/// sum to 1 exactly). A buy's value is its slot's; the stop's adds each open cell's no-spawn value change over the
-/// node's own value (the one cell's no-spawn value when one is open), clamped to [0, 1].
-/// Outputs with one entry per kid (inherited ones; one open cell) are log-softmaxed jointly instead.
+/// Uses an order-free marginal-odds softmax so cell numbering never biases back-rank cells over front-line cells:
+/// each buy `(c, u)` gets effective logit `logit(c, u) - logit(c, 0)` (odds `P(c, u) / P(c, 0)`), and STOP gets
+/// effective logit `0.0` (odds `1.0`), followed by one joint log-softmax. Hence `k.logp > stop.logp` iff the net
+/// prefers buying `(c, u)` over leaving cell `c` empty (`logit(c, u) > logit(c, 0)`), and STOP's value is the
+/// bounded mean `mean_c V(c, 0)` across open cells.
+/// Outputs with one entry per kid (inherited ones; one open cell) are log-softmaxed jointly instead (identical at
+/// one open cell and preserved exactly under `inherit_out`).
 fn canon_fold(kids: &[Kid], logits: &[f32], values: &[f32], value: f32, logp: &mut [f32], v: &mut [f32]) {
     let nk = kids.len();
     let open = canon_open_cells(kids);
@@ -2045,35 +2046,27 @@ fn canon_fold(kids: &[Kid], logits: &[f32], values: &[f32], value: f32, logp: &m
             // buy kid indices in `kids`, matching `logits[0..nb]` / `values[0..nb]`
             let buys: Vec<usize> = (0..nk).filter(|&i| i != si).collect();
             debug_assert_eq!(buys.len(), nb);
-            // per open cell: the log-sum-exp of its no-spawn and unit logits
-            let mut lse = vec![0f32; open.len()];
-            let mut lp0 = vec![0f32; open.len()];
+            let mut eff = vec![0f32; nk];
+            let mut v0_sum = 0.0f64;
             let mut bi = 0;
             for (ci, &c) in open.iter().enumerate() {
-                let bj = bi + buys[bi..nb].iter().take_while(|&&ki| kids[ki].cell == c).count();
                 let l0 = logits[nb + ci];
-                let m = logits[bi..bj].iter().fold(l0, |a, &b| a.max(b));
-                let s = (l0 - m).exp() + logits[bi..bj].iter().map(|&l| (l - m).exp()).sum::<f32>();
-                lse[ci] = m + s.ln();
-                lp0[ci] = l0 - lse[ci];
-                bi = bj;
-            }
-            debug_assert_eq!(bi, nb);
-            let mut acc = 0f32;
-            let mut stop_v = f64::from(value);
-            let mut bi = 0;
-            for (ci, &c) in open.iter().enumerate() {
+                v0_sum += f64::from(values[nb + ci]);
                 while bi < nb && kids[buys[bi]].cell == c {
                     let ki = buys[bi];
-                    logp[ki] = acc + logits[bi] - lse[ci];
+                    eff[ki] = logits[bi] - l0;
                     v[ki] = values[bi];
                     bi += 1;
                 }
-                acc += lp0[ci];
-                stop_v += f64::from(values[nb + ci]) - f64::from(value);
             }
-            logp[si] = acc;
-            v[si] = stop_v.clamp(0.0, 1.0) as f32;
+            debug_assert_eq!(bi, nb);
+            eff[si] = 0.0;
+            v[si] = (v0_sum / open.len() as f64) as f32;
+            let m = eff.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+            let lse = m + eff.iter().map(|&e| (e - m).exp()).sum::<f32>().ln();
+            for i in 0..nk {
+                logp[i] = eff[i] - lse;
+            }
             return;
         }
     }
@@ -5539,11 +5532,56 @@ impl Lattice {
     pub fn quick_plan(&self, n: u32) -> Vec<(u8, u8, f32)> {
         let node = &self.nodes[n as usize];
         if self.canon_at(node) {
-            // (Item 3b) one canonical decision: its likeliest kid (the next node is a new base)
-            return self.canon_ranked(n).first().map(|&i| {
-                let k = &node.kids[i];
-                vec![(k.var, k.choice, k.logp)]
-            }).unwrap_or_default();
+            // (Item 3b) Legacy-exact canonical quick plan: commit ascending live buys where the net prefers buying over
+            // leaving the cell empty (`k.logp > stop_lp`, i.e. `logit(c, u) > logit(c, 0)`), then a trailing STOP if
+            // open cells remain above the last buy (so `quick_commit_plan_r` reaches the sink without extra expansions;
+            // any unaffordable later buy stops the chain early at its parent). If no cell prefers buying, commit STOP
+            // (or the likeliest live kid when STOP is already dead).
+            let stop = node.kids.iter().find(|k| canon_is_stop(k));
+            let stop_lp = stop.map_or(f32::NEG_INFINITY, |k| k.logp);
+            let mut plan: Vec<(u8, u8, f32)> = Vec::new();
+            let mut open_vars: Vec<u8> = Vec::new();
+            let mut best_for_var: Option<(u8, u8, f32)> = None;
+            for k in node.kids.iter() {
+                if canon_is_stop(k) {
+                    continue;
+                }
+                if open_vars.last() != Some(&k.var) {
+                    if let Some(b) = best_for_var.take() {
+                        if b.2 > stop_lp {
+                            plan.push(b);
+                        }
+                    }
+                    open_vars.push(k.var);
+                }
+                if !k.dead && best_for_var.is_none_or(|b| k.logp > b.2) {
+                    best_for_var = Some((k.var, k.choice, k.logp));
+                }
+            }
+            if let Some(b) = best_for_var {
+                if b.2 > stop_lp {
+                    plan.push(b);
+                }
+            }
+            if let Some(&(last_v, _, _)) = plan.last() {
+                if let Some(&next_v) = open_vars.iter().find(|&&v| v > last_v) {
+                    plan.push((next_v, 0, stop_lp));
+                }
+                return plan;
+            }
+            if let Some(s) = stop {
+                if !s.dead {
+                    return vec![(s.var, s.choice, s.logp)];
+                }
+            }
+            return self
+                .canon_ranked(n)
+                .first()
+                .map(|&i| {
+                    let k = &node.kids[i];
+                    vec![(k.var, k.choice, k.logp)]
+                })
+                .unwrap_or_default();
         }
         // Per variable: (best prior, var, its choice, its logp, second-best prior).
         // (2026-11-15) plus the second best's logp: a kid below it changes neither (exp is monotone), so its exp is
@@ -5656,9 +5694,18 @@ impl Lattice {
     /// prior) switched to that second choice. None when the plan has fewer than `j` contested variables.
     pub fn quick_plan_variant(&self, n: u32, j: usize) -> Option<Vec<(u8, u8, f32)>> {
         if self.canon_at(&self.nodes[n as usize]) {
-            // (Item 3b) variant j: the (j+1)-th likeliest kid of the one decision
-            let &i = self.canon_ranked(n).get(j)?;
-            let k = &self.nodes[n as usize].kids[i];
+            let base = self.quick_plan(n);
+            if j == 0 {
+                return Some(base);
+            }
+            let first = base.first().map(|&(v, c, _)| (v, c));
+            let node = &self.nodes[n as usize];
+            let &i = self
+                .canon_ranked(n)
+                .iter()
+                .filter(|&&i| Some((node.kids[i].var, node.kids[i].choice)) != first)
+                .nth(j - 1)?;
+            let k = &node.kids[i];
             return Some(vec![(k.var, k.choice, k.logp)]);
         }
         let mut plan = self.quick_plan(n);
@@ -12502,9 +12549,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// Item 3b: the canonical fold of per-cell net outputs is the product distribution read in cell order.
+    /// Item 3b: `canon_fold` computes the order-free marginal-odds softmax (`logit(c, u) - logit(c, 0)` vs STOP `0.0`)
+    /// and bounded `stop_v = mean_c V(c, 0)`, with zero back-rank/front-line cell-index inversion.
     #[test]
-    fn canon_fold_is_the_per_cell_product() {
+    fn canon_fold_is_order_free_marginal_odds() {
         let kid = |var: u8, choice: u8, cell: u8| Kid { var, choice, cell, dead: false, logp: 0.0, v: 0.0, node: NONE };
         // stop sits at `(v0, 0)` (index 0, sorted by `(var, choice)`), followed by three open cells (vars 10..12), two units each
         let kids = [kid(10, 0, 3), kid(10, 1, 3), kid(10, 4, 3), kid(11, 1, 7), kid(11, 4, 7), kid(12, 1, 9), kid(12, 4, 9)];
@@ -12514,35 +12562,162 @@ pub(crate) mod tests {
         let values = [0.6f32, 0.4, 0.7, 0.55, 0.3, 0.65, 0.5, 0.45, 0.52];
         let (mut lp, mut v) = ([0f32; 7], [0f32; 7]);
         canon_fold(&kids, &logits, &values, 0.5, &mut lp, &mut v);
-        let cell = |a: f32, b: f32, z: f32| {
-            let s = a.exp() + b.exp() + z.exp();
-            (a.exp() / s, b.exp() / s, z.exp() / s)
-        };
-        let (c3, c7, c9) = (cell(0.3, -1.0, 0.5), cell(1.2, 0.1, -0.2), cell(-0.4, 0.8, 0.9));
-        let want = [c3.2 * c7.2 * c9.2, c3.0, c3.1, c3.2 * c7.0, c3.2 * c7.1, c3.2 * c7.2 * c9.0, c3.2 * c7.2 * c9.1];
+        // effective logits: STOP=0, c3: (0.3-0.5, -1.0-0.5), c7: (1.2-(-0.2), 0.1-(-0.2)), c9: (-0.4-0.9, 0.8-0.9)
+        let eff = [0.0f32, 0.3 - 0.5, -1.0 - 0.5, 1.2 + 0.2, 0.1 + 0.2, -0.4 - 0.9, 0.8 - 0.9];
+        let z: f32 = eff.iter().map(|e| e.exp()).sum();
         let total: f32 = lp.iter().map(|l| l.exp()).sum();
         assert!((total - 1.0).abs() < 1e-5, "canonical priors sum to {total}");
-        for (i, (&l, &w)) in lp.iter().zip(&want).enumerate() {
-            assert!((l.exp() - w).abs() < 1e-5, "kid {i}: {} vs {w}", l.exp());
+        for (i, (&l, &e)) in lp.iter().zip(&eff).enumerate() {
+            assert!((l.exp() - e.exp() / z).abs() < 1e-5, "kid {i}: {} vs {}", l.exp(), e.exp() / z);
         }
         assert_eq!(&v[1..], &values[..6]);
-        let stop = 0.5 + (0.5 - 0.5) + (0.45 - 0.5) + (0.52 - 0.5);
-        assert!((v[0] - stop).abs() < 1e-6);
-        // per-kid outputs (inherited): one joint log-softmax
+        let stop_v = (0.5f32 + 0.45 + 0.52) / 3.0;
+        assert!((v[0] - stop_v).abs() < 1e-6, "stop_v {} vs mean {stop_v}", v[0]);
+
+        // Zero front-line / back-rank inversion: 4 back-rank cells prefer empty (l0=1.2, buy=0.0), front-line cell 5
+        // strongly prefers buying (l0=-0.5, buy=1.5). Front-line buy MUST strictly beat STOP and every back-rank cell,
+        // and `stop_v = mean_c V(c, 0)` must stay strictly bounded (no additive clamping to 1.0!).
+        let kids5 = [
+            kid(10, 0, 1),
+            kid(10, 1, 1),
+            kid(11, 1, 2),
+            kid(12, 1, 3),
+            kid(13, 1, 4),
+            kid(14, 1, 35),
+        ];
+        let logits5 = [0.0f32, 0.0, 0.0, 0.0, 1.5, 1.2, 1.2, 1.2, 1.2, -0.5];
+        let values5 = [0.5f32, 0.5, 0.5, 0.5, 0.8, 0.72, 0.72, 0.72, 0.72, 0.62];
+        let (mut lp5, mut v5) = ([0f32; 6], [0f32; 6]);
+        canon_fold(&kids5, &logits5, &values5, 0.5, &mut lp5, &mut v5);
+        assert!(lp5[5] > lp5[0], "front-line buy must beat STOP");
+        for i in 1..=4 {
+            assert!(lp5[i] < lp5[0], "empty-preferred back-rank cell {i} must rank below STOP");
+            assert!(lp5[5] > lp5[i], "front-line buy must beat back-rank cell {i}");
+        }
+        let want_sv = (0.72 * 4.0 + 0.62) / 5.0;
+        assert!((v5[0] - want_sv).abs() < 1e-6, "stop_v {} vs mean {want_sv} (must not clamp to 1.0)", v5[0]);
+
+        // per-kid outputs (inherited): one joint log-softmax preserves exact marginal-odds ratios
         let (mut lp2, mut v2) = ([0f32; 7], [0f32; 7]);
         let per_kid = [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7];
         canon_fold(&kids, &per_kid, &per_kid, 0.5, &mut lp2, &mut v2);
-        let z: f32 = per_kid.iter().map(|x| x.exp()).sum();
+        let z2: f32 = per_kid.iter().map(|x| x.exp()).sum();
         for i in 0..7 {
-            assert!((lp2[i].exp() - per_kid[i].exp() / z).abs() < 1e-6);
+            assert!((lp2[i].exp() - per_kid[i].exp() / z2).abs() < 1e-6);
             assert_eq!(v2[i], per_kid[i]);
         }
         // one open cell: the two layouts coincide (stop at index 0, buys at 1..=2)
         let kids1 = [kid(10, 0, 3), kid(10, 1, 3), kid(10, 4, 3)];
         let (mut lp3, mut v3) = ([0f32; 3], [0f32; 3]);
         canon_fold(&kids1, &[0.5, 0.3, -1.0], &[0.5, 0.6, 0.4], 0.9, &mut lp3, &mut v3);
-        assert!((lp3[0].exp() - c3.2).abs() < 1e-6 && (lp3[1].exp() - c3.0).abs() < 1e-6);
+        let s3 = 0.5f32.exp() + 0.3f32.exp() + (-1.0f32).exp();
+        assert!((lp3[0].exp() - 0.5f32.exp() / s3).abs() < 1e-6 && (lp3[1].exp() - 0.3f32.exp() / s3).abs() < 1e-6);
         assert_eq!(v3, [0.5, 0.6, 0.4]);
+    }
+
+    /// Item 3b (#194): canonical `quick_plan` matches legacy's per-cell argmax turn (multi-buy ascending + trailing
+    /// STOP, or STOP when all cells prefer empty) without back-rank cell-index inversion or extra expansions.
+    #[test]
+    fn canon_spawns_quick_plan_legacy_parity_and_no_inversion() {
+        let mut rng = ChaCha8Rng::seed_from_u64(1940);
+        let mut checked = 0usize;
+        for tries in 0..60u64 {
+            let mut state = random_opening(16, 1.0884, &mut rng).0;
+            let side = state.side as usize;
+            state.money[side] = 10;
+            let start = StepState::begin(&state, 1940 + tries);
+            let mut l = Lattice::new(start).unwrap();
+            if l.terminal.is_some() {
+                continue;
+            }
+            l.canon_spawns = true;
+            l.quick = true;
+            l.no_evict();
+            let Some(r) = to_spawn_stage(&mut l, &mut rng) else {
+                continue;
+            };
+            assert!(l.prepare(r).unwrap());
+            let open = canon_open_vars(&l.nodes[r as usize].kids[..]);
+            if open.len() < 4 {
+                continue;
+            }
+            // Pick two front-line cells (`hi1` = open[len-3], `hi2` = open[len-2]), leaving back-rank cells
+            // `open[..len-3]` and last cell `open[len-1]` preferring empty (`l0 = 1.5`, buys `<= 0.2`).
+            let m = open.len();
+            let (v_hi1, c_hi1) = open[m - 3];
+            let (v_hi2, c_hi2) = open[m - 2];
+            let (v_after, _) = open[m - 1];
+            let unit_z = Unit::Zombie as u8;
+            let (slots, _) = l.request(r);
+            let nb = l.nodes[r as usize].kids.len() - 1;
+            assert_eq!(slots.len(), nb + m);
+            // Case A: two front-line buys `(c_hi1, Z)` and `(c_hi2, Z)`, back-rank & last cell prefer empty.
+            let mut logits = vec![0.2f32; slots.len()];
+            let mut values = vec![0.5f32; slots.len()];
+            for ci in 0..m {
+                let c = open[ci].1;
+                logits[nb + ci] = if c == c_hi1 || c == c_hi2 { -1.0 } else { 1.5 };
+                values[nb + ci] = 0.55;
+            }
+            for (bi, &(c, u)) in slots[..nb].iter().enumerate() {
+                if (c == c_hi1 || c == c_hi2) && u == unit_z {
+                    logits[bi] = 2.0;
+                    values[bi] = 0.75;
+                }
+            }
+            let out_a = ExpandOut { logits, values, value: 0.5, energy: f32::NAN, trunk: None };
+            l.feed_expand(r, &out_a);
+            let plan = l.quick_plan(r);
+            assert_eq!(
+                plan.iter().map(|&(v, u, _)| (v, u)).collect::<Vec<_>>(),
+                vec![(v_hi1, unit_z), (v_hi2, unit_z), (v_after, 0)],
+                "canonical quick_plan must match legacy per-cell argmax (2 front-line buys + trailing STOP)"
+            );
+            // Committing the plan must reach the exact 2-buy sink with ZERO additional expansions!
+            let exp_before = l.stats.expansions;
+            let mut cur = Cursor::at(r, 0.0);
+            let commits = l.quick_commit(r, &mut cur).unwrap();
+            assert_eq!(commits, 3, "expected 2 buys + trailing STOP committed in one chain");
+            assert_eq!(l.stats.expansions, exp_before, "quick_commit must not trigger extra expansions");
+            assert_eq!(l.nodes[cur.at as usize].kind, Kind::Sink);
+            let done_sp = l.nodes[cur.at as usize].state().done().spawns;
+            for &(_, c) in &open {
+                let want = if c == c_hi1 || c == c_hi2 { unit_z } else { 0 };
+                assert_eq!(done_sp[c as usize], want, "wrong spawn at cell {c}");
+            }
+            // Variant 1 must differ from quick_plan's first step.
+            if let Some(v1) = l.quick_plan_variant(r, 1) {
+                assert_ne!((v1[0].0, v1[0].1), (plan[0].0, plan[0].1));
+            }
+
+            // Case B: all cells prefer empty -> quick_plan must return STOP directly (zero spurious back-rank buys!).
+            let mut l2 = Lattice::new(StepState::begin(&state, 1940 + tries)).unwrap();
+            l2.canon_spawns = true;
+            l2.quick = true;
+            l2.no_evict();
+            let r2 = l2.reach(l.nodes[r as usize].key).unwrap().expect("reach r");
+            assert!(l2.prepare(r2).unwrap());
+            let (slots2, _) = l2.request(r2);
+            let nb2 = l2.nodes[r2 as usize].kids.len() - 1;
+            let mut logits2 = vec![-0.5f32; slots2.len()];
+            for ci in 0..m {
+                logits2[nb2 + ci] = 1.0;
+            }
+            l2.feed_expand(
+                r2,
+                &ExpandOut { logits: logits2, values: vec![0.5; slots2.len()], value: 0.5, energy: f32::NAN, trunk: None },
+            );
+            let plan_stop = l2.quick_plan(r2);
+            assert_eq!(plan_stop.len(), 1);
+            assert_eq!(plan_stop[0].1, 0, "all-empty logits must choose STOP");
+
+            checked += 1;
+            if checked >= 6 {
+                break;
+            }
+        }
+        assert!(checked >= 4, "only {checked} quick_plan parity positions");
+        eprintln!("canon_spawns_quick_plan_legacy_parity_and_no_inversion PASSED: {checked} positions");
     }
 
     /// Item 3b: the legal turns of a spawn stage by the step tree (cells in a fixed order, each empty or an affordable
