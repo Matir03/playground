@@ -275,7 +275,9 @@ pub struct T1Params {
     pub core_pool_burst: u32,
     /// Root-only 2-level `Core -> Followup` hierarchical PUCT selection.
     pub core_bandit: bool,
-    /// Per-Core prior-denominator cap in Level-2 PUCT of `core_bandit` (0 = uncapped).
+    /// Per-Core prior-denominator cap in Level-2 PUCT of `core_bandit`:
+    /// `0.0` = uncapped within-Core normalization (default), `> 0.0` = fixed cap,
+    /// `< 0.0` = visit-scaled cap `|core_pdc| * sqrt(N_{C*})`.
     pub core_pdc: f64,
     /// Root-only decaying `1/n_i` additive z-scored energy bonus in `select()`
     /// (`energy_1n * z(E_i) / n_i.max(1)`; 0.0 = off).
@@ -571,7 +573,7 @@ impl Default for T1Params {
             core_pool_c: 2.5,
             core_pool_burst: 0,
             core_bandit: false,
-            core_pdc: 64.0,
+            core_pdc: 0.0,
             energy_1n: 0.0,
             reuse_p1: 0.0,
             reuse_static: false,
@@ -1487,7 +1489,7 @@ impl Tier1 {
         self.root_dead = false;
         self.floor_skip.clear();
         self.floor_last = (NONE, 0);
-        self.core_pool = None;
+        self.clear_core_pool();
         self.refresh_root_pm();
     }
 
@@ -1572,7 +1574,7 @@ impl Tier1 {
         self.stash.clear();
         self.root_inflight = 0;
         self.recent.clear();
-        self.core_pool = None;
+        self.clear_core_pool();
         self.refresh_root_pm();
     }
 
@@ -1594,7 +1596,7 @@ impl Tier1 {
         self.root_dead = false;
         self.floor_skip.clear();
         self.floor_last = (NONE, 0);
-        self.core_pool = None;
+        self.clear_core_pool();
         self.refresh_root_pm();
     }
 
@@ -2583,7 +2585,8 @@ impl Tier1 {
         let c_puct = f64::from(self.params.c_puct);
 
         struct CoreGroup {
-            members: Vec<usize>,
+            /// `(child_idx, child_done, child_vl, q_done)` for each member.
+            members: Vec<(usize, f64, f64, f64)>,
             n_done: f64,
             vl: f64,
             n_tot: f64,
@@ -2608,10 +2611,11 @@ impl Tier1 {
             let child_done = (child_n - child_vl).max(0.0);
             let q_done = if let Some(pm) = cn.pm {
                 1.0 - pm
-            } else {
+            } else if child_done > 0.0 {
                 let w_done = cn.w - child_vl;
-                let denom = child_done.max(1e-9);
-                (1.0 - w_done / denom).clamp(0.0, 1.0)
+                (1.0 - w_done / child_done).clamp(0.0, 1.0)
+            } else {
+                (1.0 - cn.log.first().map_or(0.5, |e| f64::from(e.1))).clamp(0.0, 1.0)
             };
             let v2 = cn.core_v2.filter(|v| v.is_finite()).or_else(|| {
                 if cn.prefix[2] != NONE {
@@ -2639,7 +2643,7 @@ impl Tier1 {
                 idx
             };
             let g = &mut cores[gi];
-            g.members.push(i);
+            g.members.push((i, child_done, child_vl, q_done));
             g.n_done += child_done;
             g.vl += child_vl;
             g.n_tot += child_n;
@@ -2731,7 +2735,7 @@ impl Tier1 {
         // Level 2: Select child i in C* via PUCT driven by N_{C*} with per-Core core_pdc.
         let g = &cores[best_core];
         if g.members.len() == 1 {
-            return Some(nd.children[g.members[0]]);
+            return Some(nd.children[g.members[0].0]);
         }
         let has_miss = cache.pri_mode == PriMode::EnergyPrior && cache.pri_en_miss_cnt > 0;
         let e_miss = if has_miss {
@@ -2742,7 +2746,7 @@ impl Tier1 {
         };
         let mut pri_sum_c = 0.0;
         let mut pri_max_c = 0.0f64;
-        for &idx in &g.members {
+        for &(idx, _, _, _) in &g.members {
             let pe = if has_miss && cache.pri_exp[idx] < 0.0 {
                 e_miss
             } else {
@@ -2755,24 +2759,35 @@ impl Tier1 {
         }
         let pri_max_c = pri_max_c.max(1e-300);
         let eff_count = pri_sum_c / pri_max_c;
+        let sq_c = g.n_tot.max(1.0).sqrt();
         let capped_count = if self.params.core_pdc > 0.0 {
             eff_count.min(self.params.core_pdc)
+        } else if self.params.core_pdc < 0.0 {
+            eff_count.min(((-self.params.core_pdc) * sq_c).max(1.0))
         } else {
             eff_count
         };
         let denom_c = (pri_max_c * capped_count).max(1e-300);
-        let scale_c = c_puct * g.n_tot.max(1.0).sqrt() / denom_c;
+        let scale_c = c_puct * sq_c / denom_c;
 
         let mut best = None;
         let mut best_u = f64::NEG_INFINITY;
-        for &idx in &g.members {
+        for &(idx, child_done, child_vl, q_done) in &g.members {
             let ch = nd.children[idx];
             let pod_i = if has_miss && cache.pri_exp[idx] < 0.0 {
                 e_miss / cache.sel_denom[idx]
             } else {
                 cache.pri_over_denom[idx]
             };
-            let q_i = cache.sel_q_p[idx] + self.root_energy_bonus(ch, z_stats);
+            let base_q = if child_vl > 0.0
+                && self.params.vl_q == 0.0
+                && self.nodes[ch as usize].pm.is_some()
+            {
+                (q_done * child_done) / (child_done + vl_w * child_vl).max(1e-30)
+            } else {
+                cache.sel_q_p[idx]
+            };
+            let q_i = base_q + self.root_energy_bonus(ch, z_stats);
             let u = q_i + scale_c * pod_i;
             if u > best_u {
                 best_u = u;
@@ -3785,6 +3800,19 @@ impl Tier1 {
             .collect()
     }
 
+    /// Clear root `CorePool`, releasing `busy` on any un-submitted burst sinks.
+    fn clear_core_pool(&mut self) {
+        if let Some(pool) = self.core_pool.take() {
+            if let Some(l) = self.nodes[0].lattice.as_mut() {
+                for (sink, _, _) in pool.burst_to_eval {
+                    if (sink as usize) < l.nodes.len() {
+                        l.nodes[sink as usize].busy = false;
+                    }
+                }
+            }
+        }
+    }
+
     /// Total candidates currently parked in root `CorePool` across all Cores.
     pub fn core_pool_len(&self) -> usize {
         self.core_pool
@@ -3936,6 +3964,11 @@ impl Tier1 {
         } else {
             0.0
         };
+        let root_z = if e_weight != 0.0 {
+            self.root_energy_z_stats(false)
+        } else {
+            None
+        };
         let l = self.nodes[0].lattice.as_ref();
         let pool = self.core_pool.as_mut()?;
         let cands = pool.by_core.get_mut(&core_key)?;
@@ -3943,34 +3976,36 @@ impl Tier1 {
             return None;
         }
         let z_stats = if e_weight != 0.0 {
-            let mut cnt = 0u32;
-            let mut sum = 0.0f64;
-            for cand in cands.iter() {
-                let en = l
-                    .and_then(|lat| lat.nodes[cand.sink as usize].energy)
-                    .or(cand.energy);
-                if let Some(e) = en.filter(|e| e.is_finite()) {
-                    cnt += 1;
-                    sum += f64::from(e);
-                }
-            }
-            if cnt >= 2 {
-                let mean = sum / f64::from(cnt);
-                let mut vs = 0.0f64;
+            root_z.or_else(|| {
+                let mut cnt = 0u32;
+                let mut sum = 0.0f64;
                 for cand in cands.iter() {
                     let en = l
                         .and_then(|lat| lat.nodes[cand.sink as usize].energy)
                         .or(cand.energy);
                     if let Some(e) = en.filter(|e| e.is_finite()) {
-                        let d = f64::from(e) - mean;
-                        vs += d * d;
+                        cnt += 1;
+                        sum += f64::from(e);
                     }
                 }
-                let std = (vs / f64::from(cnt)).sqrt();
-                (std >= 1e-6 && std.is_finite()).then_some((mean, 1.0 / std))
-            } else {
-                None
-            }
+                if cnt >= 2 {
+                    let mean = sum / f64::from(cnt);
+                    let mut vs = 0.0f64;
+                    for cand in cands.iter() {
+                        let en = l
+                            .and_then(|lat| lat.nodes[cand.sink as usize].energy)
+                            .or(cand.energy);
+                        if let Some(e) = en.filter(|e| e.is_finite()) {
+                            let d = f64::from(e) - mean;
+                            vs += d * d;
+                        }
+                    }
+                    let std = (vs / f64::from(cnt)).sqrt();
+                    (std >= 1e-6 && std.is_finite()).then_some((mean, 1.0 / std))
+                } else {
+                    None
+                }
+            })
         } else {
             None
         };
@@ -4099,13 +4134,17 @@ impl Tier1 {
             if src_sink == NONE || n_c < 4 {
                 continue;
             }
-            let (prev_n, pool_empty) = self.core_pool.as_ref().map_or((0, true), |p| {
-                (
-                    p.burst_done.get(&ck).copied().unwrap_or(0),
-                    p.by_core.get(&ck).map_or(true, Vec::is_empty),
-                )
-            });
-            let due = prev_n == 0 || (pool_empty && n_c >= prev_n.saturating_mul(4));
+            let (prev_n, pool_empty, has_inflight_burst) =
+                self.core_pool.as_ref().map_or((0, true, false), |p| {
+                    (
+                        p.burst_done.get(&ck).copied().unwrap_or(0),
+                        p.by_core.get(&ck).map_or(true, Vec::is_empty),
+                        p.burst_to_eval.iter().any(|&(_, c, _)| c == ck)
+                            || p.burst_inflight.iter().any(|&(_, c, _)| c == ck),
+                    )
+                });
+            let due = !has_inflight_burst
+                && (prev_n == 0 || (pool_empty && n_c >= prev_n.saturating_mul(4)));
             if due {
                 to_burst.push((ck, n_c, src_sink));
             }
@@ -4154,6 +4193,12 @@ impl Tier1 {
                         from_widen: false,
                     });
                 } else {
+                    self.nodes[0]
+                        .lattice
+                        .as_mut()
+                        .expect("lattice")
+                        .nodes[sink as usize]
+                        .busy = true;
                     let pool = self.core_pool.get_or_insert_with(CorePoolState::new);
                     pool.sinks.insert(sink);
                     pool.pos.insert(pk, sink);
@@ -5181,7 +5226,7 @@ impl Tier1 {
                 l.trunk = self.nodes[t as usize].trunk.take();
                 self.nodes[t as usize].lattice = Some(l);
             }
-            if t == 0 && vis.aborted_at != 0 && self.params.core_pool {
+            if t == 0 && self.params.core_pool {
                 if let Some(cand) = self.try_promote_core_pool() {
                     let take_sink = !cand.from_widen
                         && self.lattice(0).nodes[cand.sink as usize].kind != Kind::Dead;
@@ -5356,6 +5401,18 @@ impl Tier1 {
                 self.take_core_pool_burst_reqs(&mut burst_reqs);
                 for req in burst_reqs {
                     if let T1Req::Sink(t, n) = req {
+                        if self.params.wants_energy_at(t) {
+                            let l = self.lattice(t);
+                            let d = decl_state(&l.start, l.nodes[n as usize].state().done());
+                            let ereq = ExpandReq {
+                                root: &l.start,
+                                node: &d,
+                                slots: &[],
+                                trunk: l.trunk.clone(),
+                            };
+                            let eo = eval.expand(&[ereq])?.pop().expect("one output");
+                            self.lattice_mut(t).feed_energy(n, eo.energy);
+                        }
                         let o = eval.value1(self.lattice(t).nodes[n as usize].state())?;
                         self.feed_sink_value(t, n, &o);
                     }
@@ -5383,6 +5440,19 @@ impl Tier1 {
                         self.feed_expand(t, n, &out);
                     }
                     Need1::SinkValue { t, n } => {
+                        if self.params.wants_energy_at(t) {
+                            let l = self.lattice(t);
+                            let d = decl_state(&l.start, l.nodes[n as usize].state().done());
+                            let ereq = ExpandReq {
+                                root: &l.start,
+                                node: &d,
+                                slots: &[],
+                                trunk: l.trunk.clone(),
+                            };
+                            let eo = eval.expand(&[ereq])?.pop().expect("one output");
+                            self.lattice_mut(t).feed_energy(n, eo.energy);
+                            self.invalidate_en_if_child(t, n);
+                        }
                         let o = eval.value1(&self.lattice(t).nodes[n as usize].state())?;
                         self.feed_sink_value(t, n, &o);
                     }
@@ -6347,40 +6417,67 @@ impl Tier1 {
         self.ensure_cache(t);
         let mut frng = FastRng(self.rng.gen());
         let best_idx = if self.params.core_thompson {
+            struct CoreMut {
+                ver_q: f64,
+                ver_n: u32,
+                ver_idx: usize,
+                all_q: f64,
+                all_idx: usize,
+            }
             let nd = &self.nodes[t as usize];
             let reuse_static = self.params.reuse_static;
             let mut core_idx: HashMap<u64, usize, FixedState> =
                 HashMap::with_hasher(FixedState::with_seed(0x6374_686d_7574_3131));
-            // (max_q, sum_n, best_child_idx)
-            let mut cores: Vec<(f64, u32, usize)> = Vec::new();
+            let mut cores: Vec<CoreMut> = Vec::new();
             for (i, &c) in nd.children.iter().enumerate() {
                 let cn = &self.nodes[c as usize];
                 if cn.terminal.is_some() || cn.sink == NONE {
                     continue;
                 }
-                let (n, q) = if reuse_static {
+                let done_n = cn.n.saturating_sub(cn.inflight);
+                let (verified, n, q) = if reuse_static {
                     let v0 = cn.log.first().map_or(cn.q(), |e| f64::from(e.1));
-                    (1u32, 1.0 - v0)
+                    (false, 1u32, 1.0 - v0)
                 } else {
-                    (cn.n.max(1), 1.0 - cn.q())
+                    (done_n >= 2, done_n.max(1), 1.0 - cn.q())
                 };
-                if let Some(&gi) = core_idx.get(&cn.core_key) {
-                    let g = &mut cores[gi];
-                    g.1 = g.1.saturating_add(n);
-                    if q > g.0 {
-                        g.0 = q;
-                        g.2 = i;
-                    }
+                let gi = if let Some(&idx) = core_idx.get(&cn.core_key) {
+                    idx
                 } else {
-                    core_idx.insert(cn.core_key, cores.len());
-                    cores.push((q, n, i));
+                    let idx = cores.len();
+                    core_idx.insert(cn.core_key, idx);
+                    cores.push(CoreMut {
+                        ver_q: f64::NEG_INFINITY,
+                        ver_n: 0,
+                        ver_idx: usize::MAX,
+                        all_q: f64::NEG_INFINITY,
+                        all_idx: usize::MAX,
+                    });
+                    idx
+                };
+                let g = &mut cores[gi];
+                if verified {
+                    g.ver_n = g.ver_n.saturating_add(n);
+                    if q > g.ver_q {
+                        g.ver_q = q;
+                        g.ver_idx = i;
+                    }
+                }
+                if q > g.all_q {
+                    g.all_q = q;
+                    g.all_idx = i;
                 }
             }
             let mut best = (f64::NEG_INFINITY, usize::MAX);
-            for (max_q, sum_n, idx) in cores {
-                let sd = self.ts_sd(if reuse_static { 1 } else { sum_n.max(1) });
+            for g in cores {
+                let (mean_q, sd_n, idx) = if g.ver_idx != usize::MAX {
+                    (g.ver_q, g.ver_n.max(1), g.ver_idx)
+                } else {
+                    (g.all_q, 1u32, g.all_idx)
+                };
+                let sd = self.ts_sd(sd_n);
                 let z: f64 = StandardNormal.sample(&mut frng);
-                let draw = max_q + sd * z;
+                let draw = mean_q + sd * z;
                 if draw > best.0 {
                     best = (draw, idx);
                 }
@@ -6479,40 +6576,67 @@ impl Tier1 {
         let nd = &self.nodes[t as usize];
         let l = nd.lattice.as_ref()?;
         if core_thompson {
+            struct CoreReuse {
+                ver_q: f64,
+                ver_n: u32,
+                ver_x: u32,
+                all_q: f64,
+                all_x: u32,
+            }
             let mut core_idx: HashMap<u64, usize, FixedState> =
                 HashMap::with_hasher(FixedState::with_seed(0x6374_6872_6575_7365));
-            // (prefix_node, max_q, sum_n)
-            let mut cores: Vec<(u32, f64, u32)> = Vec::new();
+            let mut cores: Vec<CoreReuse> = Vec::new();
             for &c in &nd.children {
                 let cn = &self.nodes[c as usize];
                 let x = cn.prefix[lvl];
                 if x == NONE || cn.terminal.is_some() || l.nodes[x as usize].kind != Kind::Inner {
                     continue;
                 }
-                let (n, q) = if reuse_static {
+                let done_n = cn.n.saturating_sub(cn.inflight);
+                let (verified, n, q) = if reuse_static {
                     let v0 = cn.log.first().map_or(cn.q(), |e| f64::from(e.1));
-                    (1u32, 1.0 - v0)
+                    (false, 1u32, 1.0 - v0)
                 } else {
-                    (cn.n.max(1), 1.0 - cn.q())
+                    (done_n >= 2, done_n.max(1), 1.0 - cn.q())
                 };
                 let gk = if lvl == 2 { cn.core_key } else { u64::from(x) };
-                if let Some(&gi) = core_idx.get(&gk) {
-                    let g = &mut cores[gi];
-                    g.2 = g.2.saturating_add(n);
-                    if q > g.1 {
-                        g.1 = q;
-                        g.0 = x;
-                    }
+                let gi = if let Some(&idx) = core_idx.get(&gk) {
+                    idx
                 } else {
-                    core_idx.insert(gk, cores.len());
-                    cores.push((x, q, n));
+                    let idx = cores.len();
+                    core_idx.insert(gk, idx);
+                    cores.push(CoreReuse {
+                        ver_q: f64::NEG_INFINITY,
+                        ver_n: 0,
+                        ver_x: NONE,
+                        all_q: f64::NEG_INFINITY,
+                        all_x: NONE,
+                    });
+                    idx
+                };
+                let g = &mut cores[gi];
+                if verified {
+                    g.ver_n = g.ver_n.saturating_add(n);
+                    if q > g.ver_q {
+                        g.ver_q = q;
+                        g.ver_x = x;
+                    }
+                }
+                if q > g.all_q {
+                    g.all_q = q;
+                    g.all_x = x;
                 }
             }
             let mut best = (f64::NEG_INFINITY, None);
-            for (x, max_q, sum_n) in cores {
-                let sd = self.ts_sd(if reuse_static { 1 } else { sum_n.max(1) });
+            for g in cores {
+                let (mean_q, sd_n, x) = if g.ver_x != NONE {
+                    (g.ver_q, g.ver_n.max(1), g.ver_x)
+                } else {
+                    (g.all_q, 1u32, g.all_x)
+                };
+                let sd = self.ts_sd(sd_n);
                 let z: f64 = StandardNormal.sample(&mut frng);
-                let draw = max_q + sd * z;
+                let draw = mean_q + sd * z;
                 if draw > best.0 {
                     best = (draw, Some(x));
                 }
@@ -8751,6 +8875,33 @@ mod tests {
             draws_a >= 140 && draws_b >= 140,
             "core_thompson must draw 2 equal cores ~50/50 (got A={draws_a}, B={draws_b})"
         );
+
+        // Verified-kid preference (Opus P2-b): with reuse_static=false, Core B's verified
+        // n>=2 kid (q_root=0.30) is used instead of its unverified n=1 noise spike (q_root=0.99),
+        // so Core A (verified n=10, q_root=0.70) dominates draws.
+        t.params.reuse_static = false;
+        let ch_a = t.nodes[0].children[0];
+        t.nodes[ch_a as usize].n = 10;
+        t.nodes[ch_a as usize].w = 3.0; // q_root = 0.70
+        let ch_b0 = t.nodes[0].children[1];
+        t.nodes[ch_b0 as usize].n = 10;
+        t.nodes[ch_b0 as usize].w = 7.0; // q_root = 0.30
+        for c in t.nodes[0].children[2..].to_vec() {
+            t.nodes[c as usize].n = 1;
+            t.nodes[c as usize].w = 0.01; // unverified n=1 spike: q_root = 0.99
+        }
+        let (mut va, mut vb) = (0u32, 0u32);
+        for _ in 0..200 {
+            match t.reuse_start(0) {
+                Some(x) if x == node_a => va += 1,
+                Some(x) if x == node_b => vb += 1,
+                other => panic!("unexpected reuse_start result: {other:?}"),
+            }
+        }
+        assert!(
+            va >= 190,
+            "verified n>=2 core Q must ignore unverified n=1 noise spike (got A={va}, B={vb})"
+        );
     }
 
     /// Carbon's flat per-Core progressive promotion (`CorePool[C]`):
@@ -8894,6 +9045,33 @@ mod tests {
             first_e.sink, 10,
             "with energy_1n=0.05, high-E candidate must outrank slightly higher v0"
         );
+
+        // 4. Early widen_done exhaustion (Opus P2-a): parked CorePool candidates must still
+        //    promote cleanly as N_C grows after the root stops widening.
+        let p_ex = T1Params {
+            combat_split: true,
+            core_pool: true,
+            core_pool_c: 0.0,
+            ply_dedup: true,
+            pw_c: 8.0,
+            pw_alpha: 0.5,
+            backup_p: 16.0,
+            value_prior_tau: 100.0,
+            ..T1Params::default()
+        };
+        let mut t_ex = Tier1::new(StepState::begin(&pos, 23), p_ex);
+        t_ex.run_inflight(&HashLatticeEval, 40, 4).unwrap();
+        assert!(t_ex.core_pool_len() > 0, "expected parked candidates before exhaustion");
+        // Simulate exhausted root lattice + enable progressive promotion slope.
+        t_ex.nodes[0].widen_done = true;
+        t_ex.params.core_pool_c = 2.5;
+        let promo_before = t_ex.stats.core_pool_promoted;
+        t_ex.run_inflight(&HashLatticeEval, 20, 4).unwrap();
+        assert!(
+            t_ex.stats.core_pool_promoted > promo_before,
+            "parked candidates must promote after widen_done=true as N_C grows"
+        );
+        assert_tier1_tree_invariants(&t_ex, 60, "cpool_widen_done");
     }
 
     /// Opus's root-only 2-level `Core -> Followup` hierarchical PUCT (`core_bandit`):
@@ -8904,12 +9082,12 @@ mod tests {
         let mut rng = ChaCha8Rng::seed_from_u64(123);
         let pos = random_opening(8, 1.0884, &mut rng).0;
 
-        // 1. Active multi-core search (serial & inflight=8).
-        for inflight in [0usize, 8] {
+        // 1. Active multi-core search (serial & inflight=8; uncapped default & scaled core_pdc).
+        for (inflight, cpdc) in [(0usize, 0.0), (8, 0.0), (8, -7.5)] {
             let p = T1Params {
                 combat_split: true,
                 core_bandit: true,
-                core_pdc: 64.0,
+                core_pdc: cpdc,
                 pw_c: 6.0,
                 pw_alpha: 0.5,
                 backup_p: 16.0,
@@ -8922,14 +9100,18 @@ mod tests {
             } else {
                 t.run_inflight(&HashLatticeEval, 90, inflight).unwrap();
             }
-            assert_tier1_tree_invariants(&t, 90, &format!("cbandit inflight={inflight}"));
+            assert_tier1_tree_invariants(
+                &t,
+                90,
+                &format!("cbandit inflight={inflight} cpdc={cpdc}"),
+            );
         }
 
         // 2. 1-core quiet root (opening turn 0 has 0 combat moves -> single Core).
         let quiet_p = T1Params {
             combat_split: true,
             core_bandit: true,
-            core_pdc: 64.0,
+            core_pdc: 0.0,
             pw_c: 6.0,
             pw_alpha: 0.5,
             backup_p: 16.0,
@@ -8951,7 +9133,7 @@ mod tests {
         let p_vl = T1Params {
             combat_split: true,
             core_bandit: true,
-            core_pdc: 64.0,
+            core_pdc: 0.0,
             pw_c: 4.0,
             pw_alpha: 0.5,
             backup_p: 16.0,
@@ -9011,6 +9193,36 @@ mod tests {
         }
         for &c in &tv.nodes[0].children {
             assert_eq!(tv.nodes[c as usize].inflight, 0);
+        }
+
+        // 4. Non-tied pm=Some(0.38) vs Some(0.40) at n=20 with vl_q=0.0 (Carbon P1-a):
+        //    Level-2 VL must damp pm-backed Q so inflight visits spread instead of piling on child 0.
+        tv.nodes[0].children.truncate(2);
+        let (k0, k1) = (tv.nodes[0].children[0], tv.nodes[0].children[1]);
+        for (idx, (c, pm)) in [(k0, 0.38), (k1, 0.40)].into_iter().enumerate() {
+            let cn = &mut tv.nodes[c as usize];
+            cn.child_idx = idx as u32;
+            cn.n = 20;
+            cn.w = 20.0 * pm;
+            cn.pm = Some(pm);
+            cn.inflight = 0;
+            cn.core_key = 0x3333;
+            cn.core_v2 = Some(0.60);
+        }
+        tv.nodes[0].cache = None;
+        let mut nt_picked = Vec::new();
+        for _ in 0..8 {
+            let c = tv.select(0).unwrap();
+            tv.virtual_loss(c, 1.0);
+            nt_picked.push(c);
+        }
+        assert_eq!(nt_picked[0], k0, "stronger child (1-pm=0.62) picked first");
+        assert!(
+            nt_picked.contains(&k1),
+            "Level-2 VL must spread to 1-pm=0.60 challenger even with vl_q=0.0 (picks={nt_picked:?})"
+        );
+        for c in nt_picked {
+            tv.virtual_loss(c, -1.0);
         }
     }
 
@@ -9088,12 +9300,12 @@ mod tests {
             "energy_1n bonus must decay as 1/n_i (b1={b1}, b10={b10})"
         );
 
-        // 2. Full inflight search (flat & core_bandit): root sinks get energy, depth-1 sinks do not.
-        for cbandit in [false, true] {
+        // 2. Full serial & inflight search (flat & core_bandit): root sinks get energy, depth-1 sinks do not.
+        for (inflight, cbandit) in [(0usize, false), (8, false), (8, true)] {
             let pf = T1Params {
                 combat_split: true,
                 core_bandit: cbandit,
-                core_pdc: 64.0,
+                core_pdc: 0.0,
                 energy_1n: 0.025,
                 pri_denom_cap: 256.0,
                 value_prior_tau: 100.0,
@@ -9103,8 +9315,13 @@ mod tests {
                 ..T1Params::default()
             };
             let mut tf = Tier1::new(StepState::begin(&MinionsState::with_bid(0), 7), pf);
-            tf.run_inflight(&MockEnergyEval, 80, 8).unwrap();
-            assert_tier1_tree_invariants(&tf, 80, &format!("e1n cbandit={cbandit}"));
+            if inflight == 0 {
+                tf.run(&MockEnergyEval, 50).unwrap();
+                assert_tier1_tree_invariants(&tf, 50, "e1n serial");
+            } else {
+                tf.run_inflight(&MockEnergyEval, 80, inflight).unwrap();
+                assert_tier1_tree_invariants(&tf, 80, &format!("e1n cbandit={cbandit}"));
+            }
             let root_has_en = tf.nodes[0].children.iter().any(|&c| {
                 let s = tf.nodes[c as usize].sink;
                 tf.lattice(0).nodes[s as usize].energy.is_some()

@@ -1262,8 +1262,8 @@ enum Cmd {
         /// Root-only 2-level `Core -> Followup` hierarchical PUCT selection (`T1Params::core_bandit`).
         #[arg(long)]
         core_bandit: bool,
-        /// Per-Core prior-denominator cap in Level-2 PUCT of `--core-bandit` (`T1Params::core_pdc`; 0 = uncapped).
-        #[arg(long, default_value_t = 64.0)]
+        /// Per-Core prior-denominator cap in Level-2 PUCT of `--core-bandit` (`T1Params::core_pdc`; 0 = uncapped, <0 = |c|*sqrt(N_C)).
+        #[arg(long, default_value_t = 0.0)]
         core_pdc: f64,
         /// Root-only decaying `1/n_i` additive z-scored energy bonus in `select()` (`T1Params::energy_1n`; 0.0 = off).
         #[arg(long, default_value_t = 0.0)]
