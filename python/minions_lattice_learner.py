@@ -495,6 +495,10 @@ def planes_of(x):
     return torch.cat([p, s], 1)
 
 
+def _in_autocast(t):
+    return torch.is_autocast_enabled() if t.device.type == "cuda" else torch.is_autocast_cpu_enabled()
+
+
 class Trunk(nn.Module):
     """The steps ResNet split: trunk image and value logit."""
 
@@ -513,6 +517,9 @@ class Trunk(nn.Module):
     def forward(self, x):
         inp = self.net.inputs(x) if hasattr(self.net, "inputs") else planes_of(x)
         h = self.net.blocks(self.net.stem(inp))
+        if _in_autocast(h):
+            with torch.amp.autocast(h.device.type, enabled=False):
+                return h, self.net.head(h.float())
         return h, self.net.head(h)
 
 
@@ -557,7 +564,11 @@ class T2Net(nn.Module):
     def forward_root(self, h, x):
         """Node value and (for --lview) position value without computing kid logits or energy."""
         y = self.forward_features(h, x)
-        sv = self.vfc(self.vconv(y).flatten(1))
+        if _in_autocast(y):
+            with torch.amp.autocast(y.device.type, enabled=False):
+                sv = self.vfc(self.vconv(y.float()).flatten(1))
+        else:
+            sv = self.vfc(self.vconv(y).flatten(1))
         self._run_unused_head_bn(y, skip_vconv=True, skip_ehead=False)
         return sv[:, 0], (sv[:, 1] if self.lview else None)
 
@@ -572,6 +583,9 @@ class T2Net(nn.Module):
         ys = F.linear(scal, w[:, c + SPARSE_PLANES :, 0, 0])[:, :, None, None]
         y = self.blocks(self.inp[2](self.inp[1](yh[grp] + yp + ys)))
         self._run_unused_head_bn(y, skip_vconv=False, skip_ehead=True)
+        if _in_autocast(y):
+            with torch.amp.autocast(y.device.type, enabled=False):
+                return self.ehead(y.float()).squeeze(1)
         return self.ehead(y).squeeze(1)
 
     def forward(self, h, x):
@@ -587,9 +601,16 @@ class T2Net(nn.Module):
         b = out.shape[0]
         logit = out[:, :SLOTS].reshape(b, SLOTS, CELLS).transpose(1, 2).reshape(b, CELLS * SLOTS)
         vlog = out[:, SLOTS:].reshape(b, SLOTS, CELLS).transpose(1, 2).reshape(b, CELLS * SLOTS)
-        sv = self.vfc(self.vconv(y).flatten(1))
-        if self.lview:
-            sv = torch.cat([sv[:, :2], self.ehead(y)], 1)
+        if _in_autocast(y):
+            with torch.amp.autocast(y.device.type, enabled=False):
+                yf = y.float()
+                sv = self.vfc(self.vconv(yf).flatten(1))
+                if self.lview:
+                    sv = torch.cat([sv[:, :2], self.ehead(yf)], 1)
+        else:
+            sv = self.vfc(self.vconv(y).flatten(1))
+            if self.lview:
+                sv = torch.cat([sv[:, :2], self.ehead(y)], 1)
         return logit, vlog, sv[:, 0], sv[:, 1:]
 
 
@@ -1979,6 +2000,8 @@ def main():
         # Single-pass fp32 holdout: computes BCE, BCE-excess, and raw MSE for T2/T1/node,
         # plus pvnet, root/outcome T1 subsets, cdf, cdf2, and energy loss + sharpness in ONE pass
         # over ho / ho1 / hoe (eliminating 3x ho, 7x ho1, and 2x hoe redundant forward passes).
+        mods_ = list(trunk.modules()) + list(t2.modules())
+        modes = [m.training for m in mods_]
         trunk.eval()
         t2.eval()
         ex = {}
@@ -2206,8 +2229,8 @@ def main():
                     "t1_bce_excess": t1_bce / max(n_ho1, 1) - h1_ent,
                 } | ex
         finally:
-            trunk.train()
-            t2.train()
+            for m, t_ in zip(mods_, modes):
+                m.training = t_
 
     base = holdout()
     print("holdout before:", json.dumps(base))

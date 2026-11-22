@@ -91,7 +91,7 @@ export T2_RECORDS="${T2_RECORDS:---target-t1 9000 --rooted-frac 1.0 --rooted-per
 # The binary (0d586b5) now keeps incremental stats in tier-1 lattices too (default; exact), and
 # lattice-gen replays CUDA graphs (--cuda-graph): tier 1 3.7x and tier 2 ~1.4x faster than plain
 # descent with full scans (production-like run, gen 660).
-REFILL_SESSIONS=${REFILL_SESSIONS:-2}
+REFILL_SESSIONS=${REFILL_SESSIONS:-1}
 export OPEN_FLAGS="${OPEN_FLAGS:---start-turn-max 30 --even-open-tau 0.02 --even-open-tol 0.1 --random-handicap --cuda-graph --lattice-sessions $REFILL_SESSIONS}"
 export T1_ARCH=pos:96x8 T2_ARCH=96x6
 # Large trees: exclusive only (2026-10-25, user: large trees are the only data source, not an addition). The additive
