@@ -9,10 +9,12 @@ mod soak;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+use std::env;
 use std::net::SocketAddr;
 
 use clap::{Parser, Subcommand};
 use minions_engine::game::Minions;
+use minions_engine::tier1::T1Params;
 use playground_model_client::RemoteModelClient;
 
 #[derive(Parser)]
@@ -3176,7 +3178,7 @@ async fn main() -> anyhow::Result<()> {
                 games,
                 n1,
                 inflight1: inflight,
-                t1: minions_engine::tier1::T1Params { c_puct: c1, pw_c, pw_alpha, backup_p, backup_p_deep, widen_option, widen_weight, frac_visits, frac_temp, mutant_p, mutant_fast, mutant_cap, mutant_guide_temp, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries, c2, energy_prior, energy_temp, value_prior_tau, quick, quick_stages: stage_mask(&quick_stages)?, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, early_widen_stop, if_ratio: std::env::var("LATTICE_IFR").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0), if_min: std::env::var("LATTICE_IFM").ok().and_then(|v| v.parse().ok()).unwrap_or(16), ..Default::default() },
+                t1: T1Params { c_puct: c1, pw_c, pw_alpha, backup_p, backup_p_deep, widen_option, widen_weight, frac_visits, frac_temp, mutant_p, mutant_fast, mutant_cap, mutant_guide_temp, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries, c2, energy_prior, energy_temp, value_prior_tau, quick, quick_stages: stage_mask(&quick_stages)?, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, early_widen_stop, if_ratio: env::var("LATTICE_IFR").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0), if_min: env::var("LATTICE_IFM").ok().and_then(|v| v.parse().ok()).unwrap_or(16), ..Default::default() },
                 walk: minions_engine::lattice::WalkParams {
                     n2,
                     c2,

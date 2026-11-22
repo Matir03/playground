@@ -2217,17 +2217,6 @@ impl StepState {
         o
     }
 
-    /// (Item 3b) Spawns bought so far this turn: the decided spawn cells holding a unit (0 outside the spawn stage).
-    pub(crate) fn spawns_bought(&self) -> usize {
-        if self.stage != Stage::Spawns {
-            return 0;
-        }
-        self.spawn_cells[..self.idx]
-            .iter()
-            .filter(|&&c| self.spec.spawns[c as usize] != 0)
-            .count()
-    }
-
     /// (Item 3b) The canonical spawn step from this spawn-stage state, certified by `w`: `Some(cell)` decides every
     /// undecided spawn cell below `cell` empty (ascending), then buys `unit` at `cell`; None (stop) decides every
     /// undecided spawn cell empty, completing the turn. Settled, in a box (for lattice nodes).
