@@ -23,14 +23,14 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use playground_core::Game;
 use rand::Rng;
 
 use crate::bitboard::{bit, cells, dilate, has, reachable, Bb, FULL};
 use crate::game::{Minions, MinionsMove, MinionsState, PHASE_SPAWN};
 use crate::map::{dist, NO_CELL, NUM_CELLS};
-use crate::steps::{attack_part_fast, Stage, StepState};
+use crate::steps::{attack_part_fast, SparseOut, Stage, StepState};
 use crate::tally;
 use crate::turn::{
     kill_damage_against, TurnSpec, MOVE_DEST, MOVE_OFF, NO_MOVE, N_OFFSETS, TARGET_KILL,
@@ -1339,6 +1339,19 @@ pub struct Lattice {
     /// When `LATTICE_SPAWN_INHERIT=1`, bypass `inherit_out` on actual purchases (`choice != 0`)
     /// so post-purchase spawn nodes get a fresh GPU eval while `choice == 0` skips still inherit.
     pub spawn_inherit_buy_eval: bool,
+    /// (Item 2d, `t1x t2kr=1`) With `take_mode`: a taken sink still dies (hard exclusion, dead-branch propagation)
+    /// but keeps its returns in the statistics (no undo of its log entries, its kill entry takes out only its
+    /// virtual losses, and full scans keep crediting it), so quick-mode freshness (`sn`, `qn`) sees the tier-1
+    /// values already returned instead of every base staying fresh forever.
+    pub keep_taken_returns: bool,
+    /// The sinks taken with `keep_taken_returns` on (dead, still credited by the statistics).
+    taken_sinks: HashSet<u32, FxBuild>,
+    /// (Item 3b, `t1x cspawns=1`) Canonical purchase-action spawn stage: a spawn-stage node offers one decision,
+    /// buy `(cell, unit)` at a cell above every cell decided so far (the cells skipped on the way stay empty), or
+    /// stop (every remaining cell empty: a complete turn). Each set of purchases has exactly one path, of depth at
+    /// most purchases + 1, and no node is made for an empty spawn. Keys hold the purchases alone plus, at a stop,
+    /// one stop variable per purchase count (see [`canon_stop_var`]).
+    pub canon_spawns: bool,
     /// Tier-2 PUCT's Q (2026-10-27, user's tier-2 story): 0 the mean of the
     /// returns through the kid; 1 the kid's own net value only (no history);
     /// 2 an EWMA (`q_alpha`) of the values of the turns first found through
@@ -1768,6 +1781,130 @@ fn var_index(var_of: &[u8; NUM_CELLS], n_fm: usize, s: &StepState, cell: u8) -> 
         Stage::Spawns => n_fm + s.spawn_cells.iter().filter(|&&c| c < cell).count(),
         _ => var_of[cell as usize] as usize,
     }
+}
+
+/// (Item 3b, canonical spawns) The stop variable of a spawn stage with `n_spawn` open cells after `bought`
+/// purchases: past the cells' variables, one per purchase count, so no stop's key includes another stop's (a turn
+/// buying more spawns holds a different count) -- the stop kid's statistics are its own turn's alone.
+fn canon_stop_var(n_fm: usize, n_spawn: usize, bought: usize) -> usize {
+    n_fm + n_spawn + bought
+}
+
+/// (Item 3b) Whether `kid` of a canonical spawn-stage node is its stop (buys never choose 0).
+fn canon_is_stop(kid: &Kid) -> bool {
+    kid.choice == 0
+}
+
+/// (Item 3b) The open cells of a canonical spawn-stage node: its buys' cells, ascending (kids are sorted by variable,
+/// and every open cell offers the same units).
+fn canon_open_cells(kids: &[Kid]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for k in kids.iter().filter(|k| !canon_is_stop(k)) {
+        if out.last() != Some(&k.cell) {
+            out.push(k.cell);
+        }
+    }
+    out
+}
+
+/// (Item 3b) A canonical spawn-stage node's kid priors and values from the net's outputs `logits` / `values` over
+/// [`Lattice::request`]'s slots, into `logp` / `v` (parallel to `kids`; the stop is the last kid), with `value` the
+/// node's own value. The net scores each open cell's choices on their own (a softmax over no spawn and the units, as
+/// the order-free lattice uses them), so the canonical decision's distribution is their product read in cell order:
+/// buying unit u at cell h is "no spawn at every open cell below h, then u at h", the stop is "no spawn anywhere"
+/// (the priors sum to 1 exactly). A buy's value is its slot's; the stop's adds each open cell's no-spawn value change
+/// over the node's own value (the one cell's no-spawn value when one is open), clamped to [0, 1].
+/// Outputs with one entry per kid (inherited ones; one open cell) are log-softmaxed jointly instead.
+fn canon_fold(kids: &[Kid], logits: &[f32], values: &[f32], value: f32, logp: &mut [f32], v: &mut [f32]) {
+    let nk = kids.len();
+    let open = canon_open_cells(kids);
+    let nb = nk - usize::from(kids.last().is_some_and(canon_is_stop));
+    if open.len() >= 2 && logits.len() == nb + open.len() && values.len() == logits.len() && nb + 1 == nk {
+        // per open cell: the log-sum-exp of its no-spawn and unit logits
+        let mut lse = vec![0f32; open.len()];
+        let mut lp0 = vec![0f32; open.len()];
+        let mut i = 0;
+        for (ci, &c) in open.iter().enumerate() {
+            let j = i + kids[i..nb].iter().take_while(|k| k.cell == c).count();
+            let l0 = logits[nb + ci];
+            let m = logits[i..j].iter().fold(l0, |a, &b| a.max(b));
+            let s = (l0 - m).exp() + logits[i..j].iter().map(|&l| (l - m).exp()).sum::<f32>();
+            lse[ci] = m + s.ln();
+            lp0[ci] = l0 - lse[ci];
+            i = j;
+        }
+        debug_assert_eq!(i, nb);
+        let mut acc = 0f32;
+        let mut stop_v = f64::from(value);
+        let mut i = 0;
+        for (ci, &c) in open.iter().enumerate() {
+            while i < nb && kids[i].cell == c {
+                logp[i] = acc + logits[i] - lse[ci];
+                v[i] = values[i];
+                i += 1;
+            }
+            acc += lp0[ci];
+            stop_v += f64::from(values[nb + ci]) - f64::from(value);
+        }
+        logp[nb] = acc;
+        v[nb] = stop_v.clamp(0.0, 1.0) as f32;
+        return;
+    }
+    debug_assert_eq!(logits.len(), nk, "canonical spawn outputs: {} for {nk} kids", logits.len());
+    let n = nk.min(logits.len()).min(values.len());
+    let m = logits[..n].iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+    let lse = m + logits[..n].iter().map(|&l| (l - m).exp()).sum::<f32>().ln();
+    for i in 0..nk {
+        if i < n {
+            logp[i] = logits[i] - lse;
+            v[i] = values[i];
+        } else {
+            logp[i] = f32::NEG_INFINITY;
+            v[i] = value;
+        }
+    }
+}
+
+/// (Item 3b) [`Lattice::child_state`] under canonical spawns: the kid's commitment (at a spawn-stage parent a buy
+/// with the cells it skips decided empty, or the stop), then a stop when the child is in the spawn stage with nothing
+/// left to buy (no forced empty-spawn nodes). Every turn completed in the spawn stage holds its stop variable (also
+/// when its last buy took the last open cell), as [`Lattice::canon_stop_key`] builds it.
+fn canon_child_state(
+    pst: &StepState,
+    pkey: Key,
+    kid: &Kid,
+    wit: TurnSpec,
+    start_flipped: bool,
+    n_fm: usize,
+) -> Result<(Key, Box<StepState>)> {
+    let stop_key = |key: Key, n_spawn: usize, bought: usize| -> Result<Key> {
+        let v = canon_stop_var(n_fm, n_spawn, bought);
+        if v >= MAX_VARS {
+            bail!("spawn variable {v}");
+        }
+        Ok(key.with(v, 0))
+    };
+    let mut key = pkey.with(kid.var as usize, kid.choice);
+    let mut st = if pst.stage == Stage::Spawns {
+        if canon_is_stop(kid) {
+            pst.canon_spawn_child_box(None, 0, wit)
+        } else {
+            let st = pst.canon_spawn_child_box(Some(kid.cell), kid.choice, wit);
+            if !(st.stage == Stage::Spawns && st.flipped == start_flipped) {
+                // the buy took the last open cell: the turn is complete
+                key = stop_key(key, pst.spawn_cells.len(), pst.spawns_bought() + 1)?;
+            }
+            st
+        }
+    } else {
+        pst.lattice_child_at_box(Some(kid.cell), kid.choice, wit)
+    };
+    if st.stage == Stage::Spawns && st.flipped == start_flipped && st.canon_spawn_units().is_empty() {
+        key = stop_key(key, st.spawn_cells.len(), st.spawns_bought())?;
+        let w = *st.witness();
+        st = st.canon_spawn_child_box(None, 0, w);
+    }
+    Ok((key, st))
 }
 
 /// `v` for `s`'s mover, as a value for `root`'s.
@@ -2452,6 +2589,9 @@ impl Lattice {
             exp_credit: 0,
             ply_dedup: false,
             spawn_inherit_buy_eval: false,
+            keep_taken_returns: false,
+            taken_sinks: HashSet::default(),
+            canon_spawns: false,
             q_mode: 0,
             q_alpha: 0.25,
             q_ewma: HashMap::new(),
@@ -2715,6 +2855,9 @@ impl Lattice {
     fn child_state(&self, p: u32, k: usize) -> Result<(Key, Box<StepState>)> {
         let pn = &self.nodes[p as usize];
         let kid = pn.kids[k];
+        if self.canon_spawns {
+            return canon_child_state(pn.state(), pn.key, &kid, pn.kid_witness(k), self.start.flipped, self.n_fm);
+        }
         let mut key = pn.key.with(kid.var as usize, kid.choice);
         // (2026-11-15) the cell swapped into the child's own lists (no intermediate copy of the parent's state)
         let mut st = pn.state().lattice_child_at_box(Some(kid.cell), kid.choice, pn.kid_witness(k));
@@ -2722,7 +2865,7 @@ impl Lattice {
         while st.stage == Stage::Spawns && st.flipped == self.start.flipped {
             // (2026-11-16) the sparse query: a spawn option's witness is the state's own unless resolved here (no
             // copies of it)
-            let mut same = crate::steps::SparseOut::default();
+            let mut same = SparseOut::default();
             let (o, w) = st.lattice_options_sparse(&mut same);
             if o != [0] {
                 break;
@@ -3056,6 +3199,7 @@ impl Lattice {
             wit0: self.wit0,
             only,
             combat_split: self.combat_split,
+            canon_spawns: self.canon_spawns,
             refuted,
             hits,
         }))
@@ -3418,6 +3562,7 @@ impl Lattice {
             start_flipped: self.start.flipped,
             var_of: self.var_of,
             n_fm: self.n_fm,
+            canon_spawns: self.canon_spawns,
         }))
     }
 
@@ -3526,11 +3671,15 @@ impl Lattice {
         }
         let mut logits = Vec::with_capacity(nd.kids.len());
         let mut values = Vec::with_capacity(nd.kids.len());
+        // (Item 3b) a canonical stop inherits the parent's stop (their lowest open cells differ): re-normalized over
+        // the child's kids, the parent's joint priors are the child's (every kid shares the parent's factor for the
+        // cells the buy passed)
+        let canon = self.canon_at(nd);
         for kid in nd.kids.iter() {
             match pn
                 .kids
                 .iter()
-                .find(|x| x.cell == kid.cell && x.choice == kid.choice)
+                .find(|x| if canon && canon_is_stop(kid) { canon_is_stop(x) } else { x.cell == kid.cell && x.choice == kid.choice })
             {
                 Some(x) => {
                     logits.push(x.logp);
@@ -3604,12 +3753,29 @@ impl Lattice {
     }
 
     /// The request to expand prepared node `n`.
+    /// (Item 3b) At a canonical spawn-stage node the slots are the buys' `(cell, unit)`, then `(cell, 0)` (no spawn)
+    /// for each open cell, ascending ([`canon_open_cells`]): the per-cell choices the existing net scores, which
+    /// [`Lattice::feed_expand`] folds into the stop's prior and value (with one open cell this is one slot per kid).
     pub fn request(&self, n: u32) -> (Vec<(u8, u8)>, &StepState) {
         let node = &self.nodes[n as usize];
+        if self.canon_at(node) {
+            let open = canon_open_cells(&node.kids[..]);
+            if !open.is_empty() {
+                let mut slots: Vec<(u8, u8)> = Vec::with_capacity(node.kids.len() + open.len());
+                slots.extend(node.kids.iter().filter(|k| !canon_is_stop(k)).map(|k| (k.cell, k.choice)));
+                slots.extend(open.iter().map(|&c| (c, 0)));
+                return (slots, &node.state());
+            }
+        }
         (
             node.kids.iter().map(|k| (k.cell, k.choice)).collect(),
             &node.state(),
         )
+    }
+
+    /// (Item 3b) Whether node `nd` decides the spawn stage canonically: its kids are one decision (joint priors).
+    fn canon_at(&self, nd: &LNode) -> bool {
+        self.canon_spawns && nd.stage == Stage::Spawns
     }
 
     pub fn feed_expand(&mut self, n: u32, out: &ExpandOut) {
@@ -3625,7 +3791,8 @@ impl Lattice {
             node.energy = Some(out.energy);
         }
         debug_assert!(node.prepared);
-        debug_assert_eq!(out.logits.len(), node.kids.len());
+        let canon = self.canon_spawns && node.stage == Stage::Spawns;
+        debug_assert!(canon || out.logits.len() == node.kids.len());
         let vp: Vec<f32>;
         let logits: &[f32] = if self.value_prior_tau > 0.0 {
             vp = out
@@ -3638,9 +3805,20 @@ impl Lattice {
             &out.logits
         };
         let node = &mut self.nodes[n as usize];
+        // (Item 3b) a canonical spawn-stage node's kids are one decision: joint priors and the stop's value folded
+        // from the per-cell outputs
+        let canon_v: Option<Vec<f32>> = canon.then(|| {
+            let nk = node.kids.len();
+            let (mut lp, mut cv) = (vec![0f32; nk], vec![0f32; nk]);
+            canon_fold(&node.kids[..], logits, &out.values, out.value, &mut lp, &mut cv);
+            for (k, &l) in node.kids.iter_mut().zip(&lp) {
+                k.logp = l;
+            }
+            cv
+        });
         // Log-softmax within each variable's offered choices.
         let mut i = 0;
-        while i < node.kids.len() {
+        while !canon && i < node.kids.len() {
             let var = node.kids[i].var;
             let j = i + node.kids[i..].iter().take_while(|k| k.var == var).count();
             let m = logits[i..j]
@@ -3676,7 +3854,8 @@ impl Lattice {
         let exp_credit = self.exp_credit;
         let node = &mut self.nodes[n as usize];
         let mut kw = 0.0;
-        for (k, &v) in node.kids.iter_mut().zip(&out.values) {
+        let values: &[f32] = canon_v.as_deref().unwrap_or(&out.values[..]);
+        for (k, &v) in node.kids.iter_mut().zip(values) {
             k.v = v;
             kw += f64::from(v);
         }
@@ -3685,7 +3864,7 @@ impl Lattice {
             node.kid_w = kw;
             // (2026-11-16) kw is the same sum in the same order when it covered every kid and is not zero (`sum` starts
             // from -0.0, which only an all-zero sum can tell apart)
-            node.kid_w0 = if out.values.len() >= node.kids.len() && kw != 0.0 {
+            node.kid_w0 = if values.len() >= node.kids.len() && kw != 0.0 {
                 kw
             } else {
                 node.kids.iter().map(|k| f64::from(k.v)).sum()
@@ -3700,7 +3879,11 @@ impl Lattice {
             let mut i = 0;
             while i < node.kids.len() {
                 let var = node.kids[i].var;
-                let j = i + node.kids[i..].iter().take_while(|k| k.var == var).count();
+                let j = if canon {
+                    node.kids.len()
+                } else {
+                    i + node.kids[i..].iter().take_while(|k| k.var == var).count()
+                };
                 let vv = if exp_credit == 1 {
                     let mut num = 0.0f64;
                     let mut den = 0.0f64;
@@ -3885,19 +4068,29 @@ impl Lattice {
         if !nd.ever && !nd.expanded {
             return;
         }
-        let snap = [
-            f64::from(nd.n),
-            nd.w,
-            f64::from(nd.ret_n),
-            nd.ret_w,
-            f64::from(nd.vl),
-            if nd.expanded {
-                f64::from(nd.kid_n)
-            } else {
-                0.0
-            },
-            if nd.expanded { nd.kid_w } else { 0.0 },
-        ];
+        // `keep_taken_returns`: a taken sink's visits and returns stay (full scans keep crediting it); only the
+        // virtual losses held there leave (scans count none at a dead node).
+        let kept = self.keep_taken_returns
+            && nd.kind == Kind::Sink
+            && nd.ret_n > 0
+            && self.taken_sinks.contains(&x);
+        let snap = if kept {
+            [f64::from(nd.vl), 0.0, 0.0, 0.0, f64::from(nd.vl), 0.0, 0.0]
+        } else {
+            [
+                f64::from(nd.n),
+                nd.w,
+                f64::from(nd.ret_n),
+                nd.ret_w,
+                f64::from(nd.vl),
+                if nd.expanded {
+                    f64::from(nd.kid_n)
+                } else {
+                    0.0
+                },
+                if nd.expanded { nd.kid_w } else { 0.0 },
+            ]
+        };
         let live: Vec<u16> = if nd.expanded {
             (0..nd.kids.len() as u16)
                 .filter(|&i| !nd.kids[i as usize].dead)
@@ -3939,7 +4132,7 @@ impl Lattice {
             // no stats cache has read its log entries yet, pop it cleanly from
             // `touched` and `dlog` so dead taken sinks never bloat full scans or
             // churn `depoch` via `Tag::Kill`.
-            let can_undo = {
+            let can_undo = !self.keep_taken_returns && {
                 let nd = &self.nodes[n as usize];
                 nd.ever
                     && nd.n == 1
@@ -3967,6 +4160,10 @@ impl Lattice {
                 // Keep `n`/`w`/`ret_n`/`ret_w` intact for visit-accounting invariants;
                 // clearing `ever` tells `log_kill` this node has no live log entries.
                 self.nodes[n as usize].ever = false;
+            }
+            if self.keep_taken_returns && self.nodes[n as usize].ret_n > 0 {
+                // before the kill: its log entry keeps the returns (see `log_kill`)
+                self.taken_sinks.insert(n);
             }
             self.taking = true;
             KSITE.with(|c| c.set(4));
@@ -4659,17 +4856,24 @@ impl Lattice {
                 continue;
             }
             let xn = &self.nodes[x as usize];
-            if xn.kind == Kind::Dead {
+            // `keep_taken_returns`: a taken sink is dead but keeps its visits and returns (not its virtual losses,
+            // whose kill entry took them out; ones moved onto or off it since are not logged either)
+            let kept = xn.kind == Kind::Dead
+                && self.keep_taken_returns
+                && xn.ret_n > 0
+                && self.taken_sinks.contains(&x);
+            if xn.kind == Kind::Dead && !kept {
                 continue;
             }
+            let (xn_n, xn_vl) = if kept { (xn.n.saturating_sub(xn.vl), 0) } else { (xn.n, xn.vl) };
             let xk = &xn.key;
             let missing = pk.mask & !xk.mask;
             let extra = xk.mask & !pk.mask & allowed;
             if missing == 0 {
-                credit(&mut st, xk, extra, f64::from(xn.n), xn.w);
-                if self.quick && (xn.ret_n > 0 || xn.vl > 0) {
+                credit(&mut st, xk, extra, f64::from(xn_n), xn.w);
+                if self.quick && (xn.ret_n > 0 || xn_vl > 0) {
                     let (cn, cw) = (
-                        f64::from(xn.ret_n) + f64::from(xn.vl) * self.vls(),
+                        f64::from(xn.ret_n) + f64::from(xn_vl) * self.vls(),
                         xn.ret_w,
                     );
                     st.qn += cn;
@@ -4847,7 +5051,9 @@ impl Lattice {
         } else {
             base_t
         };
-        let (lo, hi) = if self.var_order != 0 {
+        // (Item 3b) a canonical spawn-stage node's kids are one decision: no variable to pick, one normalization
+        let joint = self.canon_at(pn);
+        let (lo, hi) = if self.var_order != 0 && !joint {
             self.pick_var_range(p, pn, extra_n)?
         } else {
             (0, pn.kids.len())
@@ -4888,7 +5094,7 @@ impl Lattice {
             let mut i = lo;
             while i < hi {
                 let var = pn.kids[i].var;
-                let j = i + pn.kids[i..hi].iter().take_while(|k| k.var == var).count();
+                let j = if joint { hi } else { i + pn.kids[i..hi].iter().take_while(|k| k.var == var).count() };
                 let mut m = f64::NEG_INFINITY;
                 for k in &pn.kids[i..j] {
                     m = m.max(eff_logit(k));
@@ -5035,6 +5241,13 @@ impl Lattice {
     /// best). (var, choice, log prior) each.
     pub fn quick_plan(&self, n: u32) -> Vec<(u8, u8, f32)> {
         let node = &self.nodes[n as usize];
+        if self.canon_at(node) {
+            // (Item 3b) one canonical decision: its likeliest kid (the next node is a new base)
+            return self.canon_ranked(n).first().map(|&i| {
+                let k = &node.kids[i];
+                vec![(k.var, k.choice, k.logp)]
+            }).unwrap_or_default();
+        }
         // Per variable: (best prior, var, its choice, its logp, second-best prior).
         // (2026-11-15) plus the second best's logp: a kid below it changes neither (exp is monotone), so its exp is
         // skipped
@@ -5110,6 +5323,14 @@ impl Lattice {
         plan
     }
 
+    /// (Item 3b) A canonical spawn-stage node's live kids by prior, likeliest first (ties: kid order).
+    fn canon_ranked(&self, n: u32) -> Vec<usize> {
+        let node = &self.nodes[n as usize];
+        let mut ix: Vec<usize> = (0..node.kids.len()).filter(|&i| !node.kids[i].dead).collect();
+        ix.sort_by(|&a, &b| node.kids[b].logp.total_cmp(&node.kids[a].logp).then(a.cmp(&b)));
+        ix
+    }
+
     /// Whether node `n`'s stage descends quickly ([`Lattice::quick_stages`]).
     fn quick_at(&self, n: u32) -> bool {
         let bit = match self.nodes[n as usize].stage {
@@ -5137,6 +5358,12 @@ impl Lattice {
     /// a base with no completed returns -- the plan with its `j`-th most contested variable (highest second-best
     /// prior) switched to that second choice. None when the plan has fewer than `j` contested variables.
     pub fn quick_plan_variant(&self, n: u32, j: usize) -> Option<Vec<(u8, u8, f32)>> {
+        if self.canon_at(&self.nodes[n as usize]) {
+            // (Item 3b) variant j: the (j+1)-th likeliest kid of the one decision
+            let &i = self.canon_ranked(n).get(j)?;
+            let k = &self.nodes[n as usize].kids[i];
+            return Some(vec![(k.var, k.choice, k.logp)]);
+        }
         let mut plan = self.quick_plan(n);
         if j == 0 {
             return Some(plan);
@@ -6501,7 +6728,8 @@ impl Lattice {
             if vars.is_empty() {
                 break;
             }
-            let var = vars[rng.gen_range(0..vars.len())];
+            // (Item 3b) a canonical spawn stage reaches a purchase set in one order only: lowest cell first
+            let var = if self.canon_at(nd) { vars[0] } else { vars[rng.gen_range(0..vars.len())] };
             let c = tk.get(var as usize);
             let Some(k) = nd
                 .kids
@@ -6629,7 +6857,8 @@ impl Lattice {
             if vars.is_empty() {
                 break;
             }
-            let var = vars[rng.gen_range(0..vars.len())];
+            // (Item 3b) a canonical spawn stage reaches a purchase set in one order only: lowest cell first
+            let var = if self.canon_at(nd) { vars[0] } else { vars[rng.gen_range(0..vars.len())] };
             let c = tk.get(var as usize);
             let Some(k) = nd
                 .kids
@@ -6959,6 +7188,7 @@ impl Lattice {
         }
         let mut s = post.clone();
         let open = s.spawn_bb(0);
+        let mut bought = 0usize;
         for (si, at) in cells(open).enumerate() {
             let v = self.n_fm + si;
             let mut code = 0u8;
@@ -6977,10 +7207,13 @@ impl Lattice {
                     }
                 }
             }
-            if v < MAX_VARS {
+            // (Item 3b) canonical keys hold the purchases alone (and the stop, after the loop)
+            if v < MAX_VARS && (code != 0 || !self.canon_spawns) {
                 key = key.with(v, code);
             }
+            bought += usize::from(code != 0);
         }
+        let key = self.canon_stop_key(key, open, bought);
         s = Minions::apply(&s, &MinionsMove::EndPhase);
         (s, out_spec, key)
     }
@@ -6993,6 +7226,7 @@ impl Lattice {
         let mut key = fm_key;
         let mut money = base.money[0];
         let mut reinf = base.reinforcements[0];
+        let mut bought = 0usize;
         for (si, at) in cells(open).enumerate() {
             let v = self.n_fm + si;
             let mut code = 0u8;
@@ -7011,11 +7245,45 @@ impl Lattice {
                     }
                 }
             }
-            if v < MAX_VARS {
+            // (Item 3b) canonical keys hold the purchases alone (and the stop, after the loop)
+            if v < MAX_VARS && (code != 0 || !self.canon_spawns) {
                 key = key.with(v, code);
             }
+            bought += usize::from(code != 0);
         }
-        key
+        self.canon_stop_key(key, open, bought)
+    }
+
+    /// (Item 3b) With canonical spawns, `key` (fates, moves, purchases) plus the stop variable of `bought` purchases
+    /// among the `open` spawn cells: a complete turn's key (none when no cell is open: the turn had no spawn stage).
+    fn canon_stop_key(&self, key: Key, open: Bb, bought: usize) -> Key {
+        if !self.canon_spawns || open == 0 {
+            return key;
+        }
+        let v = canon_stop_var(self.n_fm, open.count_ones() as usize, bought);
+        if v < MAX_VARS {
+            key.with(v, 0)
+        } else {
+            key
+        }
+    }
+
+    /// (Item 3b) With canonical spawns, the key of a spawn mutant: `fm_key`, the purchases of `done` (spawns at the
+    /// `open` cells) with `cell`'s set to `code`, and the stop of their count.
+    fn canon_spawn_mut_key(&self, fm_key: Key, open: Bb, done: &TurnSpec, cell: u8, code: u8) -> Key {
+        let mut key = fm_key;
+        let mut bought = 0usize;
+        for (si, at) in cells(open).enumerate() {
+            let c = if at == cell { code } else { done.spawns[at as usize] };
+            if c != 0 {
+                let v = self.n_fm + si;
+                if v < MAX_VARS {
+                    key = key.with(v, c);
+                }
+                bought += 1;
+            }
+        }
+        self.canon_stop_key(key, open, bought)
     }
 
     /// Ensure `fm_key`'s `attack_part_fast` result is in `self.post_cache`,
@@ -7056,6 +7324,7 @@ impl Lattice {
         let mut reinf = post.reinforcements[0];
         let mut spawns = [(0u8, Unit::Zombie); NUM_CELLS];
         let mut ns = 0usize;
+        let mut bought = 0usize;
         for (si, at) in cells(open).enumerate() {
             let v = self.n_fm + si;
             let mut code = 0u8;
@@ -7080,10 +7349,13 @@ impl Lattice {
                     }
                 }
             }
-            if v < MAX_VARS {
+            // (Item 3b) canonical keys hold the purchases alone (and the stop, after the loop)
+            if v < MAX_VARS && (code != 0 || !self.canon_spawns) {
                 key = key.with(v, code);
             }
+            bought += usize::from(code != 0);
         }
+        let key = self.canon_stop_key(key, open, bought);
         if self.index.get(&self.nodes, &key).is_some() {
             return None;
         }
@@ -7235,7 +7507,15 @@ impl Lattice {
                 }
                 let mut cands = [0u8; 8];
                 let mut nc = 0usize;
-                if old_code != 0 && self.index.get(&self.nodes, &source_key.set(v, 0)).is_none() {
+                // (Item 3b) canonical keys: the purchases with `cell`'s replaced, and their count's stop
+                let mk = |l: &Self, code: u8| {
+                    if l.canon_spawns {
+                        l.canon_spawn_mut_key(fm_key, open, &done_base, cell, code)
+                    } else {
+                        source_key.set(v, code)
+                    }
+                };
+                if old_code != 0 && self.index.get(&self.nodes, &mk(self, 0)).is_none() {
                     cands[nc] = 0;
                     nc += 1;
                 }
@@ -7248,7 +7528,7 @@ impl Lattice {
                     if (rem_reinf[slot] > 0 || rem_money >= u.stats().cost)
                         && self
                             .index
-                            .get(&self.nodes, &source_key.set(v, code))
+                            .get(&self.nodes, &mk(self, code))
                             .is_none()
                     {
                         cands[nc] = code;
@@ -7282,7 +7562,7 @@ impl Lattice {
                         cands.swap(ci, cj);
                     }
                     let new_code = cands[ci];
-                    let cand_key = source_key.set(v, new_code);
+                    let cand_key = mk(self, new_code);
                     let mut next = s_other.clone();
                     if new_code != 0 {
                         let unit = Unit::from_index(new_code).expect("buyable");
@@ -8235,6 +8515,7 @@ pub struct ChildJob {
     start_flipped: bool,
     var_of: [u8; NUM_CELLS],
     n_fm: usize,
+    canon_spawns: bool,
 }
 
 /// A kid's node as [`Lattice::make_child`] makes it: key, state, kind, and a sink's value and terminal flag.
@@ -8253,24 +8534,29 @@ pub struct ChildNode {
 pub fn child_compute(j: &ChildJob) -> ChildOut {
     crate::tally::tick();
     let kid = j.kid;
-    let mut key = j.pkey.with(kid.var as usize, kid.choice);
-    let mut st = j.pst.lattice_child_at_box(Some(kid.cell), kid.choice, j.wit);
-    while st.stage == Stage::Spawns && st.flipped == j.start_flipped {
-        // (2026-11-16) the sparse query, as in Lattice::child_state
-        let mut same = crate::steps::SparseOut::default();
-        let (o, w) = st.lattice_options_sparse(&mut same);
-        if o != [0] {
-            break;
+    let (key, st) = if j.canon_spawns {
+        canon_child_state(&j.pst, j.pkey, &kid, j.wit, j.start_flipped, j.n_fm)?
+    } else {
+        let mut key = j.pkey.with(kid.var as usize, kid.choice);
+        let mut st = j.pst.lattice_child_at_box(Some(kid.cell), kid.choice, j.wit);
+        while st.stage == Stage::Spawns && st.flipped == j.start_flipped {
+            // (2026-11-16) the sparse query, as in Lattice::child_state
+            let mut same = SparseOut::default();
+            let (o, w) = st.lattice_options_sparse(&mut same);
+            if o != [0] {
+                break;
+            }
+            let w0 = if same.same & 1 != 0 { *st.witness() } else { w[0] };
+            let c = st.undecided()[0];
+            let v = var_index(&j.var_of, j.n_fm, &st, c);
+            if v >= MAX_VARS {
+                bail!("spawn variable {v}");
+            }
+            key = key.with(v, 0);
+            st = st.lattice_child_at_box(Some(c), 0, w0);
         }
-        let w0 = if same.same & 1 != 0 { *st.witness() } else { w[0] };
-        let c = st.undecided()[0];
-        let v = var_index(&j.var_of, j.n_fm, &st, c);
-        if v >= MAX_VARS {
-            bail!("spawn variable {v}");
-        }
-        key = key.with(v, 0);
-        st = st.lattice_child_at_box(Some(c), 0, w0);
-    }
+        (key, st)
+    };
     let sink = st.is_terminal() || st.flipped != j.start_flipped;
     let (mut value, mut terminal) = (None, false);
     if sink {
@@ -8318,6 +8604,7 @@ pub struct PrepCtx {
     wit0: TurnSpec,
     only: Option<u8>,
     combat_split: bool,
+    canon_spawns: bool,
     refuted: Vec<(u8, u8)>,
     hits: Vec<Key>,
 }
@@ -8417,7 +8704,7 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
             // (2026-11-15) one entry per undecided variable: sized once (with the logs)
             let mut parts: Vec<(usize, u8, Vec<u8>, Vec<TurnSpec>, u64, u64, u32)> = Vec::with_capacity(st.undecided().len());
             // (2026-11-16) one sparse report for every variable; its edit lists are appended to `edits`
-            let mut sp = crate::steps::SparseOut::default();
+            let mut sp = SparseOut::default();
             logs.reserve_exact(st.undecided().len());
             // (2026-11-15) one working copy of the state for every variable's query (a clone per variable before)
             let mut work = st.scratch();
@@ -8505,9 +8792,59 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
             }
             crate::steps::cand_log::on(false);
         }
+        Stage::Spawns if ctx.canon_spawns => {
+            // (Item 3b) One canonical decision: buy an affordable unit at an undecided cell (every one lies above the
+            // cells decided so far: a buy decides the cells it skips empty), or stop. Every option's witness is the
+            // node's own (unless resolved here), as in the order-free branch.
+            let mut same2 = SparseOut::default();
+            let (o, w) = st.lattice_options_sparse(&mut same2);
+            let same = same2.same;
+            if o.is_empty() {
+                // no witness (an unresolved one): a dead end, as in the order-free branch
+                wits.push(w);
+                return PrepOut { kids, wits, wloc, edits, new_nogoods, logs, err: None };
+            }
+            let units: Vec<u8> = o.iter().copied().filter(|&u| u != 0).collect();
+            let mut open: Vec<u8> = st.undecided().to_vec();
+            open.sort_unstable();
+            debug_assert_eq!(st.stage, Stage::Spawns);
+            let sbb: Bb = st.spawn_cells.iter().fold(0, |b, &x| b | bit(x));
+            let stop = canon_stop_var(n_fm, st.spawn_cells.len(), st.spawns_bought());
+            let err = |v: usize| Some(anyhow!("spawn variable {v}"));
+            if stop >= MAX_VARS || open.is_empty() {
+                return PrepOut {
+                    kids,
+                    wits,
+                    wloc,
+                    edits,
+                    new_nogoods,
+                    logs,
+                    err: if open.is_empty() {
+                        Some(anyhow!("a spawn-stage node with no open cell"))
+                    } else {
+                        err(stop)
+                    },
+                };
+            }
+            kids.reserve_exact(open.len() * units.len() + 1);
+            wloc.reserve_exact(open.len() * units.len() + 1);
+            let loc = |i: usize| if same == 0 { (0, if w.is_empty() { 0 } else { (i as u32).min(w.len() as u32 - 1) }) } else { (0, SAME_WIT) };
+            for &c in &open {
+                let v = n_fm + (sbb & (bit(c) - 1)).count_ones() as usize;
+                debug_assert_eq!(v, var_index(var_of, n_fm, st, c));
+                for &u in &units {
+                    kids.push(kid(v, u, c));
+                    wloc.push(loc(o.iter().position(|&x| x == u).unwrap_or(0)));
+                }
+            }
+            // the stop: its net slot is the lowest open cell's empty spawn (see `Lattice::request`)
+            kids.push(kid(stop, 0, open[0]));
+            wloc.push(loc(0));
+            wits.push(w);
+        }
         Stage::Spawns => {
             // The same options at every cell: they depend on money only.
-            let mut same2 = crate::steps::SparseOut::default();
+            let mut same2 = SparseOut::default();
             let (o, w) = st.lattice_options_sparse(&mut same2);
             let same = same2.same;
             // (2026-11-15) one allocation for every cell's copy (the 300-byte witnesses were regrown per cell)
@@ -8613,9 +8950,11 @@ pub(crate) mod tests {
     use crate::game::MinionsState;
     use crate::selfplay::random_opening;
     use crate::steps::turn_actions;
+    use crate::steps::{exact_realize, Exact};
     use crate::tier1::{T1Params, Tier1};
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
+    use std::collections::{HashMap, HashSet};
     use std::time::Instant;
 
     /// Deterministic pseudo-random logits and values from the node's view.
@@ -10781,6 +11120,479 @@ pub(crate) mod tests {
         }
         // 2. Verify pri_denom_cap changes selection bonus when pri_sum > cap without breaking search.
         assert!(t.nodes[0].children.len() > 20, "expected >20 children at root to exceed cap=16");
+    }
+
+    /// Item 2d / 3b: every live expanded node's incremental (cached) statistics against a full scan (and the indexed
+    /// scan), live kids only: visit counts bit-exact, value sums to float-order rounding. (nodes checked, largest
+    /// value-sum difference, value sums that were not bit-exact).
+    fn stats_parity(lat: &mut Lattice, what: &str) -> (usize, f64, usize) {
+        let (mut checked, mut worst, mut inexact) = (0usize, 0f64, 0usize);
+        for p in 0..lat.nodes.len() as u32 {
+            if !lat.nodes[p as usize].expanded || lat.nodes[p as usize].kind != Kind::Inner {
+                continue;
+            }
+            assert!(lat.stats_cached(p), "{what}: incremental stats expected");
+            let full = SLOT.with(|slot| lat.stats_with(p, &mut slot.borrow_mut(), false));
+            let indexed = SLOT.with(|slot| lat.stats_with(p, &mut slot.borrow_mut(), true));
+            let st = &lat.scache[&p].st;
+            let mut sum = |a: f64, b: f64, tag: &str| {
+                let d = (a - b).abs();
+                assert!(d <= 1e-9 * (1.0 + b.abs()), "{what}: node {p} {tag}: cached {a} vs full {b}");
+                worst = worst.max(d);
+                inexact += usize::from(a.to_bits() != b.to_bits());
+            };
+            for (a, b) in [(st, &full), (&indexed, &full)] {
+                assert_eq!((a.n, a.sn, a.qn), (b.n, b.sn, b.qn), "{what}: node {p} counts");
+                sum(a.w, b.w, "w");
+                sum(a.sw, b.sw, "sw");
+                sum(a.qw, b.qw, "qw");
+                for (i, k) in lat.nodes[p as usize].kids.iter().enumerate() {
+                    if k.dead {
+                        continue;
+                    }
+                    assert_eq!(a.kids[i].0, b.kids[i].0, "{what}: node {p} kid {i} n");
+                    assert_eq!(a.skids[i].0, b.skids[i].0, "{what}: node {p} kid {i} sn");
+                    sum(a.kids[i].1, b.kids[i].1, "kid w");
+                    sum(a.skids[i].1, b.skids[i].1, "kid sw");
+                    if lat.quick {
+                        assert_eq!(a.qkids[i].0, b.qkids[i].0, "{what}: node {p} kid {i} qn");
+                        sum(a.qkids[i].1, b.qkids[i].1, "kid qw");
+                    }
+                }
+            }
+            checked += 1;
+        }
+        (checked, worst, inexact)
+    }
+
+    #[test]
+    fn keep_taken_returns_parity_and_freshness() {
+        // 1. One descent, its sink taken. With keep_taken_returns the sink still dies (hard exclusion) but the root
+        //    keeps its return (sn = qn = 1: the base is no longer fresh); without, the return leaves with it.
+        let mut rng = ChaCha8Rng::seed_from_u64(31337);
+        for g in 0..6u64 {
+            let state = random_opening(16, 1.0884, &mut rng).0;
+            for keep in [false, true] {
+                let mut l = Lattice::new(StepState::begin(&state, 5 + g)).unwrap();
+                if l.terminal.is_some() {
+                    continue;
+                }
+                l.quick = true;
+                l.quick_visited_plain = true;
+                l.take_mode = true;
+                l.incremental = true;
+                l.keep_taken_returns = keep;
+                let (sink, v, fresh) = l.descend(&HashLatticeEval, Cursor::at(0, 0.0), 1.5).unwrap();
+                assert!(fresh);
+                assert_eq!(l.stats_sq(0), (1.0, 1.0));
+                l.take(sink).unwrap();
+                assert_eq!(l.nodes[sink as usize].kind, Kind::Dead, "a taken sink dies");
+                let (sn, qn) = l.stats_sq(0);
+                let full = SLOT.with(|slot| l.stats_with(0, &mut slot.borrow_mut(), false));
+                assert_eq!((full.sn, full.qn), (sn, qn), "incremental vs full after take (keep {keep})");
+                if keep {
+                    assert_eq!((sn, qn), (1.0, 1.0), "the taken turn's return stays (keep)");
+                    assert_eq!(full.sw.to_bits(), f64::from(v).to_bits());
+                    // `advance`'s freshness test at the root: completed returns below it
+                    assert!(!(l.stats_sq(0).1 <= 1e-9), "the root must not look fresh after a take");
+                } else {
+                    assert_eq!((sn, qn), (0.0, 0.0), "legacy: the return leaves with the taken sink");
+                }
+            }
+        }
+        // 2. Tier 1 with take (many sinks taken, in flight): exact incremental-vs-full parity, also with the
+        //    expansion-credit modes, and every taken sink's return still counted at the root.
+        let state = random_opening(16, 1.0884, &mut ChaCha8Rng::seed_from_u64(2026)).0;
+        for ec in [0u8, 1, 2] {
+            let params = T1Params {
+                pw_c: 8.0,
+                quick: true,
+                quick_visited_plain: true,
+                t2_take: true,
+                t2_keep_taken_returns: true,
+                t2_exp_credit: ec,
+                ..Default::default()
+            };
+            let mut t = Tier1::new(StepState::begin(&state, 77 + u64::from(ec)), params);
+            t.run_inflight(&HashLatticeEval, 160, 8).unwrap();
+            let lat = t.nodes[0].lattice.as_mut().expect("root lattice");
+            assert!(lat.keep_taken_returns && lat.stats.taken > 0, "expected taken sinks (ec {ec})");
+            let taken: Vec<u32> = lat.taken_sinks.iter().copied().collect();
+            assert!(!taken.is_empty());
+            let kept: f64 = taken
+                .iter()
+                .map(|&s| {
+                    assert_eq!(lat.nodes[s as usize].kind, Kind::Dead);
+                    f64::from(lat.nodes[s as usize].ret_n)
+                })
+                .sum();
+            assert!(kept > 0.0);
+            let (checked, worst, inexact) = stats_parity(lat, &format!("t2kr ec={ec}"));
+            assert!(checked > 0);
+            if lat.nodes[0].kind == Kind::Inner {
+                let live: f64 = lat
+                    .nodes
+                    .iter()
+                    .filter(|x| x.kind == Kind::Sink)
+                    .map(|x| f64::from(x.ret_n))
+                    .sum();
+                assert_eq!(lat.stats_sq(0).0, live + kept, "root sn = live returns + taken returns (ec {ec})");
+            }
+            eprintln!(
+                "keep_taken_returns ec={ec}: taken {} (kept returns {kept}), nodes checked {checked}, value sums not bit-exact {inexact} (max diff {worst:e})",
+                taken.len()
+            );
+        }
+        // baseline: the same runs without keep_taken_returns (the averaged expansion credits are not bit-exact
+        // between the incremental and full sums there either: different summation orders)
+        for ec in [0u8, 1, 2] {
+            let params = T1Params {
+                pw_c: 8.0,
+                quick: true,
+                quick_visited_plain: true,
+                t2_take: true,
+                t2_exp_credit: ec,
+                ..Default::default()
+            };
+            let mut t = Tier1::new(StepState::begin(&state, 77 + u64::from(ec)), params);
+            t.run_inflight(&HashLatticeEval, 160, 8).unwrap();
+            let lat = t.nodes[0].lattice.as_mut().expect("root lattice");
+            let (checked, worst, inexact) = stats_parity(lat, &format!("baseline ec={ec}"));
+            eprintln!("baseline (keep off) ec={ec}: nodes checked {checked}, value sums not bit-exact {inexact} (max diff {worst:e})");
+        }
+    }
+
+    /// Item 3b: the canonical fold of per-cell net outputs is the product distribution read in cell order.
+    #[test]
+    fn canon_fold_is_the_per_cell_product() {
+        let kid = |var: u8, choice: u8, cell: u8| Kid { var, choice, cell, dead: false, logp: 0.0, v: 0.0, node: NONE };
+        // three open cells (vars 10..12), two units each, then the stop (var 15)
+        let kids = [kid(10, 1, 3), kid(10, 4, 3), kid(11, 1, 7), kid(11, 4, 7), kid(12, 1, 9), kid(12, 4, 9), kid(15, 0, 3)];
+        assert_eq!(canon_open_cells(&kids), vec![3, 7, 9]);
+        // buys' logits, then each open cell's no-spawn logit
+        let logits = [0.3f32, -1.0, 1.2, 0.1, -0.4, 0.8, 0.5, -0.2, 0.9];
+        let values = [0.6f32, 0.4, 0.7, 0.55, 0.3, 0.65, 0.5, 0.45, 0.52];
+        let (mut lp, mut v) = ([0f32; 7], [0f32; 7]);
+        canon_fold(&kids, &logits, &values, 0.5, &mut lp, &mut v);
+        let cell = |a: f32, b: f32, z: f32| {
+            let s = a.exp() + b.exp() + z.exp();
+            (a.exp() / s, b.exp() / s, z.exp() / s)
+        };
+        let (c3, c7, c9) = (cell(0.3, -1.0, 0.5), cell(1.2, 0.1, -0.2), cell(-0.4, 0.8, 0.9));
+        let want = [c3.0, c3.1, c3.2 * c7.0, c3.2 * c7.1, c3.2 * c7.2 * c9.0, c3.2 * c7.2 * c9.1, c3.2 * c7.2 * c9.2];
+        let total: f32 = lp.iter().map(|l| l.exp()).sum();
+        assert!((total - 1.0).abs() < 1e-5, "canonical priors sum to {total}");
+        for (i, (&l, &w)) in lp.iter().zip(&want).enumerate() {
+            assert!((l.exp() - w).abs() < 1e-5, "kid {i}: {} vs {w}", l.exp());
+        }
+        assert_eq!(&v[..6], &values[..6]);
+        let stop = 0.5 + (0.5 - 0.5) + (0.45 - 0.5) + (0.52 - 0.5);
+        assert!((v[6] - stop).abs() < 1e-6);
+        // per-kid outputs (inherited): one joint log-softmax
+        let (mut lp2, mut v2) = ([0f32; 7], [0f32; 7]);
+        let per_kid = [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7];
+        canon_fold(&kids, &per_kid, &per_kid, 0.5, &mut lp2, &mut v2);
+        let z: f32 = per_kid.iter().map(|x| x.exp()).sum();
+        for i in 0..7 {
+            assert!((lp2[i].exp() - per_kid[i].exp() / z).abs() < 1e-6);
+            assert_eq!(v2[i], per_kid[i]);
+        }
+        // one open cell: the two layouts coincide
+        let kids1 = [kid(10, 1, 3), kid(10, 4, 3), kid(15, 0, 3)];
+        let (mut lp3, mut v3) = ([0f32; 3], [0f32; 3]);
+        canon_fold(&kids1, &[0.3, -1.0, 0.5], &[0.6, 0.4, 0.5], 0.9, &mut lp3, &mut v3);
+        assert!((lp3[0].exp() - c3.0).abs() < 1e-6 && (lp3[2].exp() - c3.2).abs() < 1e-6);
+        assert_eq!(v3, [0.6, 0.4, 0.5]);
+    }
+
+    /// Item 3b: the legal turns of a spawn stage by the step tree (cells in a fixed order, each empty or an affordable
+    /// unit): the next turns' positions (and side).
+    fn legacy_spawn_turns(s: &StepState, out: &mut HashSet<(u128, bool)>) {
+        for o in s.children() {
+            let c = s.child(o);
+            if c.stage == Stage::Spawns && c.flipped == s.flipped {
+                legacy_spawn_turns(&c, out);
+            } else {
+                out.insert((c.base.key(), c.flipped));
+            }
+        }
+    }
+
+    /// Item 3b: from the root, the first live kid at each step down to the first spawn-stage node (None: the turn
+    /// ended without one, or it was a dead end).
+    fn to_spawn_stage(l: &mut Lattice, rng: &mut ChaCha8Rng) -> Option<u32> {
+        let mut at = 0u32;
+        loop {
+            let nd = &l.nodes[at as usize];
+            if nd.kind != Kind::Inner {
+                return None;
+            }
+            if nd.stage == Stage::Spawns {
+                return Some(at);
+            }
+            if !nd.prepared && !l.prepare(at).unwrap() {
+                return None;
+            }
+            let nk = l.nodes[at as usize].kids.len();
+            let off = rng.gen_range(0..nk.max(1));
+            let mut next = None;
+            for j in 0..nk {
+                let k = (off + j) % nk;
+                if l.nodes[at as usize].kids[k].dead {
+                    continue;
+                }
+                if let Some(c) = l.step_to(at, k).unwrap() {
+                    next = Some(c);
+                    break;
+                }
+            }
+            at = next?;
+        }
+    }
+
+    /// Canonical spawn-subtree census: (inner nodes, sinks, deepest path, kid steps taken).
+    #[derive(Default)]
+    struct CanonCensus {
+        inner: usize,
+        sinks: usize,
+        max_depth: usize,
+        empty_commits: usize,
+    }
+
+    /// Item 3b: every canonical path below spawn-stage node `x` (made `depth` steps below the stage's first node):
+    /// each node is reached once, keys never commit an empty spawn, buys only go up in cell order, every turn (by
+    /// position) is reached once at depth <= its purchases + 1, its key the canonical sink key.
+    fn canon_dfs(
+        l: &mut Lattice,
+        x: u32,
+        depth: usize,
+        seen: &mut HashSet<u32>,
+        turns: &mut HashMap<(u128, bool), usize>,
+        c: &mut CanonCensus,
+    ) {
+        assert!(seen.insert(x), "node {x} reached by two canonical paths");
+        c.inner += 1;
+        let (n_fm, ns, decided_max, key) = {
+            let nd = &l.nodes[x as usize];
+            let st = nd.state();
+            let dm = st.spawn_cells[..st.idx].iter().copied().max();
+            (l.n_fm, st.spawn_cells.len(), dm, nd.key)
+        };
+        for v in n_fm..MAX_VARS {
+            if key.mask & kbit(v as u8) != 0 {
+                assert!(v < n_fm + ns, "an inner node holds a stop variable");
+                if key.get(v) == 0 {
+                    c.empty_commits += 1;
+                }
+            }
+        }
+        assert_eq!(c.empty_commits, 0, "a canonical inner node committed an empty spawn");
+        if !l.nodes[x as usize].prepared {
+            assert!(l.prepare(x).unwrap(), "a canonical spawn node with no kid");
+        }
+        let nk = l.nodes[x as usize].kids.len();
+        {
+            let kids = &l.nodes[x as usize].kids;
+            assert!(canon_is_stop(&kids[nk - 1]), "the stop is the last kid");
+            for k in kids.iter().take(nk - 1) {
+                assert!(k.choice != 0, "a canonical buy of nothing");
+                assert!(decided_max.map_or(true, |m| k.cell > m), "a buy below a decided cell");
+            }
+        }
+        for k in 0..nk {
+            let ch = l.child(x, k).unwrap();
+            match l.nodes[ch as usize].kind {
+                Kind::Sink => {
+                    let nd = &l.nodes[ch as usize];
+                    let st = nd.state();
+                    let bought = st.done().spawns.iter().filter(|&&u| u != 0).count();
+                    assert!(depth + 1 <= bought + 1 && depth + 1 >= bought.max(1), "depth {} for {bought} purchases", depth + 1);
+                    let stop = canon_stop_var(n_fm, ns, bought);
+                    assert!(nd.key.mask & kbit(stop as u8) != 0 && nd.key.get(stop) == 0, "a canonical sink without its stop");
+                    let prev = turns.insert((st.base.key(), st.flipped), depth + 1);
+                    assert!(prev.is_none(), "a turn reached by two canonical paths");
+                    c.sinks += 1;
+                    c.max_depth = c.max_depth.max(depth + 1);
+                }
+                Kind::Inner => {
+                    assert_eq!(l.nodes[ch as usize].stage, Stage::Spawns);
+                    canon_dfs(l, ch, depth + 1, seen, turns, c);
+                }
+                Kind::Dead => panic!("a canonical spawn kid died"),
+            }
+        }
+    }
+
+    #[test]
+    fn canon_spawns_turn_set_parity() {
+        let mut rng = ChaCha8Rng::seed_from_u64(8888);
+        let (mut positions, mut turns_total, mut inner_total, mut deepest) = (0usize, 0usize, 0usize, 0usize);
+        let mut legacy_nodes = 0usize;
+        let mut tries = 0;
+        let (mut no_stage, mut cells_hist) = (0usize, HashMap::new());
+        while positions < 24 && tries < 400 {
+            tries += 1;
+            let mut state = random_opening(16, 1.0884, &mut rng).0;
+            let side = state.side as usize;
+            // small budgets keep the step-tree enumeration fast on both 7x7 and 10x10
+            let (max_cells, lo_m, hi_m) = if NUM_CELLS > 64 { (16, 4u16, 6u16) } else { (11, 5u16, 8u16) };
+            state.money[side] = rng.gen_range(lo_m..=hi_m);
+            let start = StepState::begin(&state, 1000 + tries);
+            let mut l = Lattice::new(start).unwrap();
+            if l.terminal.is_some() {
+                continue;
+            }
+            l.canon_spawns = true;
+            l.no_evict();
+            let Some(s) = to_spawn_stage(&mut l, &mut rng) else {
+                no_stage += 1;
+                continue;
+            };
+            let st0 = l.nodes[s as usize].state().clone();
+            assert_eq!(st0.idx, 0);
+            *cells_hist.entry(st0.spawn_cells.len()).or_insert(0usize) += 1;
+            if !(2..=max_cells).contains(&st0.spawn_cells.len()) {
+                continue;
+            }
+            // the legal turns, by the step tree
+            let mut legacy = HashSet::new();
+            legacy_spawn_turns(&st0, &mut legacy);
+            // the order-free lattice's spawn nodes at this stage, for scale: one per assignment of a subset of cells
+            legacy_nodes += legacy.len();
+            let mut seen = HashSet::new();
+            let mut turns = HashMap::new();
+            let mut c = CanonCensus::default();
+            canon_dfs(&mut l, s, 0, &mut seen, &mut turns, &mut c);
+            let canon: HashSet<(u128, bool)> = turns.keys().copied().collect();
+            assert_eq!(canon.len(), c.sinks, "duplicate canonical turns");
+            let missing = legacy.difference(&canon).count();
+            let extra = canon.difference(&legacy).count();
+            assert!(missing == 0 && extra == 0, "turn sets differ: {missing} legal turns unreachable, {extra} extra");
+            // the rebuild of every evicted canonical node matches (LATTICE_EVICT): evict and rebuild each in turn
+            l.evict_off = false;
+            for &x in &seen {
+                if x != s && l.evict_state(x) {
+                    l.ensure_state(x);
+                }
+            }
+            positions += 1;
+            turns_total += c.sinks;
+            inner_total += c.inner;
+            deepest = deepest.max(c.max_depth);
+        }
+        assert!(positions >= 12, "only {positions} multi-spawn positions in {tries} tries (no spawn stage {no_stage}, spawn cells {cells_hist:?})");
+        assert!(deepest >= 3, "expected multi-purchase turns (deepest canonical path {deepest})");
+        eprintln!(
+            "canon_spawns_turn_set_parity PASSED: {positions} positions, {turns_total} turns (legacy step-tree turns {legacy_nodes}), {inner_total} canonical inner nodes, deepest path {deepest}, 0 empty-spawn nodes, 0 duplicate paths"
+        );
+    }
+
+    #[test]
+    fn canon_spawns_tier1_smoke() {
+        let mut rng = ChaCha8Rng::seed_from_u64(4243);
+        set_spawn_inherit_tl(Some(true));
+        let (mut games, mut canon_nodes, mut expanded, mut sinks) = (0usize, 0usize, 0usize, 0usize);
+        for g in 0..6u64 {
+            let mut state = random_opening(16, 1.0884, &mut rng).0;
+            let side = state.side as usize;
+            state.money[side] = rng.gen_range(8..=14);
+            let params = T1Params {
+                pw_c: 8.0,
+                quick: true,
+                quick_visited_plain: true,
+                t2_take: true,
+                reuse_p: 0.25,
+                reuse_level: 2,
+                mutant_p: 0.25,
+                mutant_fast: g % 2 == 1,
+                t2_spawn_buy_eval: g % 2 == 0,
+                t2_keep_taken_returns: true,
+                t2_exp_credit: (g % 3) as u8,
+                combat_split: true,
+                canon_spawns: true,
+                ..Default::default()
+            };
+            let mut t = Tier1::new(StepState::begin(&state, 300 + g), params);
+            t.run_inflight(&HashLatticeEval, 160, 8).unwrap();
+            if t.nodes[0].lattice.is_none() {
+                continue;
+            }
+            games += 1;
+            let lat = t.nodes[0].lattice.as_mut().expect("root lattice");
+            lat.restore_states();
+            assert!(lat.canon_spawns && lat.keep_taken_returns);
+            let (n_fm, base, start_flipped) = (lat.n_fm, lat.start.base.clone(), lat.start.flipped);
+            for nd in &lat.nodes {
+                // complete turns (taken sinks are Dead but still complete)
+                if nd.has_state() && (nd.stage == Stage::Terminal || nd.flipped != start_flipped) {
+                    let full = exact_realize(&base, nd.state().done(), base.side_bb(0), base.side_bb(1), 5_000_000);
+                    assert!(!matches!(full, Exact::Impossible), "a canonical turn does not realize (game {g})");
+                    sinks += 1;
+                }
+                if nd.stage != Stage::Spawns || nd.kind != Kind::Inner || !nd.has_state() {
+                    continue;
+                }
+                canon_nodes += 1;
+                let ns = nd.state().spawn_cells.len();
+                for v in n_fm..n_fm + ns {
+                    if nd.key.mask & kbit(v as u8) != 0 {
+                        assert!(nd.key.get(v) != 0, "an empty-spawn commitment in a canonical node (game {g})");
+                    }
+                }
+                if nd.prepared && !nd.kids.is_empty() {
+                    let last = nd.kids.len() - 1;
+                    assert!(canon_is_stop(&nd.kids[last]));
+                    assert!(nd.kids.iter().take(last).all(|k| k.choice != 0));
+                }
+                if nd.expanded {
+                    expanded += 1;
+                    let total: f32 = nd.kids.iter().map(|k| k.logp.exp()).sum();
+                    assert!((total - 1.0).abs() < 1e-3, "canonical priors sum to {total} (game {g})");
+                    assert!(nd.kids.iter().all(|k| k.v.is_finite() && (0.0..=1.0).contains(&k.v)));
+                }
+            }
+            let (checked, worst, _) = stats_parity(lat, &format!("cspawns game {g}"));
+            assert!(checked > 0 && worst <= 1e-9);
+            // the turns tier 1 holds realize as actions
+            let root_sinks: Vec<u32> = t.nodes[0].children.iter().map(|&ch| t.nodes[ch as usize].sink).collect();
+            let lat = t.nodes[0].lattice.as_mut().expect("root lattice");
+            for s in root_sinks {
+                lat.ensure_state(s);
+                let done = *lat.nodes[s as usize].state().done();
+                assert!(turn_actions(&lat.start.real_base(), &done).is_ok(), "a root turn does not play (game {g})");
+            }
+        }
+        // follow-mode descents with take on a canonical lattice (the spawn stage picks by PUCT; dead kids swept)
+        for g in 0..4u64 {
+            let mut state = random_opening(16, 1.0884, &mut rng).0;
+            let side = state.side as usize;
+            state.money[side] = 10;
+            let mut l = Lattice::new(StepState::begin(&state, 900 + g)).unwrap();
+            if l.terminal.is_some() {
+                continue;
+            }
+            l.canon_spawns = true;
+            l.take_mode = true;
+            l.keep_taken_returns = true;
+            l.quick = true;
+            l.quick_visited_plain = true;
+            for i in 0..24 {
+                let mut cur = Cursor::at(0, 0.0);
+                cur.follow = i % 2 == 1;
+                match l.descend(&HashLatticeEval, cur, 1.5) {
+                    Ok((sink, _, _)) => {
+                        if l.take(sink).unwrap() {
+                            break;
+                        }
+                    }
+                    Err(e) => panic!("canonical follow descent failed: {e}"),
+                }
+            }
+        }
+        set_spawn_inherit_tl(None);
+        assert!(games >= 4 && canon_nodes > 20 && expanded > 5 && sinks > 50,
+            "coverage: games {games} canonical spawn nodes {canon_nodes} expanded {expanded} sinks {sinks}");
+        eprintln!("canon_spawns_tier1_smoke PASSED: games {games}, canonical spawn nodes {canon_nodes} ({expanded} expanded), sinks realized {sinks}");
     }
 }
 
