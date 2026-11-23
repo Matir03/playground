@@ -16,7 +16,7 @@ source $D/cycle_pw; export PW_C PW_ALPHA
 # 2026-10-15 12:40 (user): self-play with the newest chain net every generation (SP_CHAMP=0), not the
 # gated champion: the n512 chain's nets are level with 660 (gate 972 0.516) and fresher data is more diverse.
 # Gates still run (GATE_EVERY) and still set the champion, which no longer plays self-play.
-export GEN_SECS=${GEN_SECS:-0} N1=${N1:-1600} LR=${LR:-3e-4} EPOCHS=${EPOCHS:-0.5} SP_CHAMP=${SP_CHAMP:-0} MIN_WINDOW=${MIN_WINDOW:-2} T2M_ONLY=${T2M_ONLY:-0} RESET_MIN=${RESET_MIN:-0}
+export GEN_SECS=${GEN_SECS:-0} N1=${N1:-4000} LR=${LR:-3e-4} EPOCHS=${EPOCHS:-0.5} SP_CHAMP=${SP_CHAMP:-0} MIN_WINDOW=${MIN_WINDOW:-2} T2M_ONLY=${T2M_ONLY:-0} RESET_MIN=${RESET_MIN:-0}
 # Item 1 (2026-11-21): --even-bid target 0.615 balances Yellow/Blue ~50/50 (0.50=78.5% B, 0.60=62.5% B, 0.63=39.1% B).
 export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.615}
 if [ -n "${DATA_MIN_GEN:-}" ]; then export DATA_MIN_GEN; fi
@@ -46,13 +46,14 @@ GPOOL=${GPOOL:-1}
 # exact --t1-node (v2_seed_node, 0.00e+00 diff) scored 0.484. Keep T1_TRUNK=0 until trunk is jointly trained.
 T1_TRUNK=${T1_TRUNK:-0}
 OUTCOME_WEIGHT=${OUTCOME_WEIGHT:-0.2}
-# Clean Boltzmann bp=16 energy targets: softmax(Q / tau) over searched root children (t1e q values).
-# Empirical 2026-11-22 (1,280 calibrated games on gen1376 across orig/eboltz/ebvneg/epair & ftemp 0.65..2.5):
-# fv=2 scored 609-668-3 (0.477 +- 0.014, -1.64 SE) vs fv=0 while costing +5-30% search time & ~50% train FLOPs.
-# Default ENERGY_WEIGHT=0 & FRAC_VISITS=0 (both env-overridable; ehead & --energy-arch conv3x3_pool stay supported).
-ENERGY_WEIGHT=${ENERGY_WEIGHT:-0}
-ENERGY_TARGET=${ENERGY_TARGET:-value}
+# Energy head training (2026-11-22, user): train conv3x3_pool + pairwise_ver on fully visited roots only
+# (latgen --energy-min-visits 0 writes roots only; --energy-min-group-visits keeps full roots, never interior nodes).
+# Used in >=4k self-play via CorePool within-Core energy promotion (cpool=1, cpcs=2.5, cpew=0.025; fv=0 stays off).
+ENERGY_WEIGHT=${ENERGY_WEIGHT:-0.2}
+ENERGY_ARCH=${ENERGY_ARCH:-conv3x3_pool}
+ENERGY_TARGET=${ENERGY_TARGET:-pairwise_ver}
 ENERGY_TAU=${ENERGY_TAU:-0.05}
+ENERGY_MIN_GROUP_VISITS=${ENERGY_MIN_GROUP_VISITS:-1500}
 # Mixed precision on CUDA (auto: bf16 when supported else fp16; losses/holdout/ONNX stay fp32).
 AMP=${AMP:-auto}
 if [ -z "${LEARN_FLAGS+x}" ]; then
@@ -67,7 +68,7 @@ if [ -z "${LEARN_FLAGS+x}" ]; then
   if [ "$OUTCOME_WEIGHT" != 0 ] && [ "$OUTCOME_WEIGHT" != "0.0" ]; then
     LEARN_FLAGS="$LEARN_FLAGS --outcome-weight $OUTCOME_WEIGHT"
   fi
-  LEARN_FLAGS="$LEARN_FLAGS --energy-weight $ENERGY_WEIGHT --energy-target $ENERGY_TARGET --energy-tau $ENERGY_TAU --energy-min-group-visits 800 --cdf --cdf2 --value-loss mse --freeze-bn --amp $AMP"
+  LEARN_FLAGS="$LEARN_FLAGS --energy-weight $ENERGY_WEIGHT --energy-arch $ENERGY_ARCH --energy-target $ENERGY_TARGET --energy-tau $ENERGY_TAU --energy-min-group-visits $ENERGY_MIN_GROUP_VISITS --cdf --cdf2 --value-loss mse --freeze-bn --amp $AMP"
 fi
 export LEARN_FLAGS
 # 2026-10-14 23:45 (user): tier-2 phase descents per node 128 -> 512 (budget 16000 expansions).
@@ -79,12 +80,14 @@ export LEARN_FLAGS
 # 2026-10-16 09:30 (user): 3 -> 2 tier-2 nodes per tier-1 record (18k; tier 2 was 69% of a ~67 min gen).
 # Section 5 Item 5c: equal-budget rooted t2 targets (--rooted-min 16 --rooted-n 0 --rooted-budget 16000;
 # 16 descents per live kid, ~1.0-1.1x old n=512 cost without prior-echo bias).
+TARGET_T1=${TARGET_T1:-9000}
+ROOTED_PER_T1=${ROOTED_PER_T1:-2}
 ROOTED_MIN=${ROOTED_MIN:-16}
 ROOTED_N=${ROOTED_N:-0}
 ROOTED_BUDGET=${ROOTED_BUDGET:-16000}
 ROOTED_TASKS=${ROOTED_TASKS:-16}
 ROOTED_INFLIGHT=${ROOTED_INFLIGHT:-8}
-export T2_RECORDS="${T2_RECORDS:---target-t1 9000 --rooted-frac 1.0 --rooted-per-t1 2 --rooted-secs 0 --rooted-min $ROOTED_MIN --rooted-n $ROOTED_N --rooted-budget $ROOTED_BUDGET --rooted-tasks $ROOTED_TASKS --rooted-inflight $ROOTED_INFLIGHT}"
+export T2_RECORDS="${T2_RECORDS:---target-t1 $TARGET_T1 --rooted-frac 1.0 --rooted-per-t1 $ROOTED_PER_T1 --rooted-secs 0 --rooted-min $ROOTED_MIN --rooted-n $ROOTED_N --rooted-budget $ROOTED_BUDGET --rooted-tasks $ROOTED_TASKS --rooted-inflight $ROOTED_INFLIGHT}"
 # 2026-10-18 (user): t2m targets weight each distinct complete turn a rooted search reached by
 # softmax(energy) (--rooted-energy-temp 1) instead of every descent equally: the equal mean over the
 # 512 descents overweighted bad turns. Restarted from gen 660 with its energy head retrained alone on
@@ -137,10 +140,15 @@ fi
 #   PRI_DENOM_CAP=256        (--pri-denom-cap 256 / t1x pdc=256; prevent asymptotic root exploration cancellation)
 #   CANON_SPAWNS=1           (--canon-spawns / t1x cspawns=1; canonical strictly-increasing purchase-action Stage::Spawns)
 export BACKUP_P=${BACKUP_P:-16}
-# Empirical 800v checks (2026-11-21): dc=4 hurt at 800v (0.398 bp=inf, 0.445 bp=16; reserve dc=4 for >=4k deep),
-# t2si=1 hurt V1 net OOD (0.422), cspawns=1 hurt V1 net before canon_fold fix (0.387).
-# Enabled verified winners: pd=1 (0.527), t2ec=1 (0.523, +13% speed), pdc=256 (0.531), t2kr=1 (0.520), csplit=1 (0.518), kws=1 (0.500).
-PW_C_DEEP=${PW_C_DEEP:-0}
+# 2026-11-22 (user): N1=4000 deep self-play with CorePool + within-Core Energy (dc=4, cpool=1, cpcs=2.5, cpew=0.025),
+# verified +22 Elo (0.531, 68-60) vs 4400v base_dc4 and +2.24 SE (p=0.0077) over N=193 16k verdicts.
+# Gates default to EVAL_N1=800 (where dc=4/cpool are below threshold), so GATE_T1X omits dc/cpool unless GATE_DEEP=1.
+PW_C_DEEP=${PW_C_DEEP:-4}
+CORE_POOL=${CORE_POOL:-1}
+CORE_POOL_C=${CORE_POOL_C:-2.5}
+CORE_POOL_EW=${CORE_POOL_EW:-0.025}
+CORE_POOL_BURST=${CORE_POOL_BURST:-0}
+GATE_DEEP=${GATE_DEEP:-0}
 PLY_DEDUP=${PLY_DEDUP:-1}
 KILL_REUSE_DEAD=${KILL_REUSE_DEAD:-1}
 COMBAT_SPLIT=${COMBAT_SPLIT:-1}
@@ -156,59 +164,83 @@ FRAC_TEMP=${FRAC_TEMP:-1}
 MUTANT_P=${MUTANT_P:-0.5}
 MUTANT_FAST=${MUTANT_FAST:-1}
 MUTANT_GUIDE_TEMP=${MUTANT_GUIDE_TEMP:-1.5}
+GATE_T1X="$SEARCH_T1X"
 if [ "$PW_C_DEEP" != 0 ] && [ "$PW_C_DEEP" != "0.0" ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --pw-c-deep $PW_C_DEEP"
   SEARCH_T1X="${SEARCH_T1X}+dc=$PW_C_DEEP"
+  if [ "$GATE_DEEP" = 1 ]; then GATE_T1X="${GATE_T1X}+dc=$PW_C_DEEP"; fi
+fi
+if [ "$CORE_POOL" = 1 ]; then
+  SEARCH_FLAGS="$SEARCH_FLAGS --core-pool --core-pool-c $CORE_POOL_C --core-pool-ew $CORE_POOL_EW"
+  SEARCH_T1X="${SEARCH_T1X}+cpool=1+cpcs=$CORE_POOL_C+cpew=$CORE_POOL_EW"
+  if [ "$GATE_DEEP" = 1 ]; then GATE_T1X="${GATE_T1X}+cpool=1+cpcs=$CORE_POOL_C+cpew=$CORE_POOL_EW"; fi
+  if [ "$CORE_POOL_BURST" != 0 ]; then
+    SEARCH_FLAGS="$SEARCH_FLAGS --core-pool-burst $CORE_POOL_BURST"
+    SEARCH_T1X="${SEARCH_T1X}+cpburst=$CORE_POOL_BURST"
+    if [ "$GATE_DEEP" = 1 ]; then GATE_T1X="${GATE_T1X}+cpburst=$CORE_POOL_BURST"; fi
+  fi
 fi
 if [ "$PLY_DEDUP" = 1 ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --ply-dedup"
   SEARCH_T1X="${SEARCH_T1X}+pd=1"
+  GATE_T1X="${GATE_T1X}+pd=1"
 fi
 if [ "$KILL_REUSE_DEAD" = 1 ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --kill-reuse-dead"
   SEARCH_T1X="${SEARCH_T1X}+kws=1"
+  GATE_T1X="${GATE_T1X}+kws=1"
 fi
 if [ "$COMBAT_SPLIT" = 1 ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --combat-split"
   SEARCH_T1X="${SEARCH_T1X}+csplit=1"
+  GATE_T1X="${GATE_T1X}+csplit=1"
 fi
 if [ "$T2_SPAWN_BUY_EVAL" = 1 ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --t2-spawn-buy-eval"
   SEARCH_T1X="${SEARCH_T1X}+t2si=1"
+  GATE_T1X="${GATE_T1X}+t2si=1"
 fi
 if [ "$T2_EXP_CREDIT" != 0 ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --t2-exp-credit $T2_EXP_CREDIT"
   SEARCH_T1X="${SEARCH_T1X}+t2ec=$T2_EXP_CREDIT"
+  GATE_T1X="${GATE_T1X}+t2ec=$T2_EXP_CREDIT"
 fi
 if [ "$T2_KEEP_TAKEN_RETURNS" = 1 ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --t2-keep-taken-returns"
   SEARCH_T1X="${SEARCH_T1X}+t2kr=1"
+  GATE_T1X="${GATE_T1X}+t2kr=1"
 fi
 if [ "$PRI_DENOM_CAP" != 0 ] && [ "$PRI_DENOM_CAP" != "0.0" ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --pri-denom-cap $PRI_DENOM_CAP"
   SEARCH_T1X="${SEARCH_T1X}+pdc=$PRI_DENOM_CAP"
+  GATE_T1X="${GATE_T1X}+pdc=$PRI_DENOM_CAP"
 fi
 if [ "$CANON_SPAWNS" = 1 ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --canon-spawns"
   SEARCH_T1X="${SEARCH_T1X}+cspawns=1"
+  GATE_T1X="${GATE_T1X}+cspawns=1"
 fi
 if [ "$FRAC_VISITS" != 0 ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --frac-visits $FRAC_VISITS --frac-temp $FRAC_TEMP"
   SEARCH_T1X="${SEARCH_T1X}+fv=$FRAC_VISITS+ftemp=$FRAC_TEMP"
+  GATE_T1X="${GATE_T1X}+fv=$FRAC_VISITS+ftemp=$FRAC_TEMP"
 fi
 if [ "$MUTANT_P" != 0 ] && [ "$MUTANT_P" != "0.0" ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --mutant-p $MUTANT_P"
   SEARCH_T1X="${SEARCH_T1X}+mut=$MUTANT_P"
+  GATE_T1X="${GATE_T1X}+mut=$MUTANT_P"
   if [ "$MUTANT_FAST" = 1 ]; then
     SEARCH_FLAGS="$SEARCH_FLAGS --mutant-fast"
     SEARCH_T1X="${SEARCH_T1X}+mf=1"
+    GATE_T1X="${GATE_T1X}+mf=1"
   fi
   if [ "$MUTANT_GUIDE_TEMP" != 0 ] && [ "$MUTANT_GUIDE_TEMP" != "0.0" ]; then
     SEARCH_FLAGS="$SEARCH_FLAGS --mutant-guide-temp $MUTANT_GUIDE_TEMP"
     SEARCH_T1X="${SEARCH_T1X}+mgt=$MUTANT_GUIDE_TEMP"
+    GATE_T1X="${GATE_T1X}+mgt=$MUTANT_GUIDE_TEMP"
   fi
 fi
-export SEARCH_FLAGS SEARCH_SPEC SEARCH_T1X
+export SEARCH_FLAGS SEARCH_SPEC SEARCH_T1X GATE_T1X
 # 2026-10-21 (user: "add the cache"): --t2-cache-mb 2048 caches tier-2 expansions across the tier-2
 # phase's fresh lattices (exact: a hit returns the net's own outputs). ABBA on gen1226: tier 2 37.8 -> 50.0
 # nodes/s, 39% hits, peak RSS unchanged.
@@ -239,16 +271,25 @@ export SEARCH_FLAGS SEARCH_SPEC SEARCH_T1X
 # - MIMALLOC_PURGE_DELAY=5000 (default 10ms drove madvise/mmap_lock storms during heap growth).
 # - GAMES=16 at N1=1600 (256 concurrent games vs 384 -> drops VmHWM ~19 GiB -> ~12.5 GiB on 0-swap host
 #   while keeping 256 x 16 = 4,096 in-flight leaves feeding the GPU). All knobs env-overridable.
+# 2026-11-22 (N1=4000 deep self-play RAM safety & subtree reuse):
+# - GAMES=4 at N1=4000 (64 concurrent games x 16 in-flight = 1,024 leaves -> ~11-15 GiB peak RSS vs 22.7 GiB at GAMES=8,
+#   and faster GPU throughput ~9.5k values/s on 0-swap 29 GiB host).
+# - T1_MIN_VISITS=200 (only deep >=200-visit interior nodes + full 4000v roots enter t1/).
+# - KEEP_TREE=1 (--keep-tree reuses played turn's Tier-1 subtree + child lattice without double-recording).
 WORKERS=${WORKERS:-16}
-GAMES=${GAMES:-16}
+GAMES=${GAMES:-4}
 INFLIGHT=${INFLIGHT:-16}
 LATTICE_SESSIONS=${LATTICE_SESSIONS:-3}
 T2_CACHE_MB=${T2_CACHE_MB:-2048}
+T1_MIN_VISITS=${T1_MIN_VISITS:-200}
+KEEP_TREE=${KEEP_TREE:-1}
+KEEP_TREE_FLAG=$([ "$KEEP_TREE" = 1 ] && echo "--keep-tree")
 export MIMALLOC_PURGE_DELAY=${MIMALLOC_PURGE_DELAY:-5000}
 export BIN=${BIN:-$D/bin/minions-engine.cycle} STEPS_INC=1 LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 LATTICE_SINK_TRUNKS=0 LATTICE_EVICT=1 LATTICE_T1_ALL=1 LATTICE_T1_MIN=100000 LATTICE_T1_WAIT_US=150000 LATTICE_T1_EPOCH_US=50000 LATTICE_T1_HOLD_IDLE=1
-export GEN_FLAGS="${GEN_FLAGS:---workers $WORKERS --games $GAMES --inflight $INFLIGHT --ramp-secs 60 --random-handicap --lattice-sessions $LATTICE_SESSIONS --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t2-cache-mb $T2_CACHE_MB --backup-p $BACKUP_P --t2-backfill 48}"
-export PW_SPEC="pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=${BACKUP_P}${SEARCH_T1X}:"
-echo "=== cycle start: widening c $PW_C alpha $PW_ALPHA bp $BACKUP_P even_bid $EVEN_BID_TARGET ($(date '+%m-%d %T'))" >> $D/cycle.log
+export GEN_FLAGS="${GEN_FLAGS:---workers $WORKERS --games $GAMES --inflight $INFLIGHT --ramp-secs 60 --random-handicap --lattice-sessions $LATTICE_SESSIONS --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t1-min-visits $T1_MIN_VISITS $KEEP_TREE_FLAG --t2-cache-mb $T2_CACHE_MB --backup-p $BACKUP_P --t2-backfill 48}"
+export PW_SPEC="pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=${BACKUP_P}${GATE_T1X}:"
+echo "=== cycle start: N1 $N1 t1_min $T1_MIN_VISITS keep_tree $KEEP_TREE widening c $PW_C alpha $PW_ALPHA dc $PW_C_DEEP cpool $CORE_POOL cpew $CORE_POOL_EW bp $BACKUP_P even_bid $EVEN_BID_TARGET ($(date '+%m-%d %T'))" >> $D/cycle.log
+echo "===   SEARCH_FLAGS=$SEARCH_FLAGS" >> $D/cycle.log
 echo "===   PW_SPEC=$PW_SPEC" >> $D/cycle.log
 echo "===   LEARN_FLAGS=$LEARN_FLAGS" >> $D/cycle.log
 echo "===   T2_RECORDS=$T2_RECORDS" >> $D/cycle.log

@@ -2358,7 +2358,27 @@ impl Worker<'_> {
     /// A searched turn's tier-1 records: the root's value, energy groups,
     /// and interior turns searched deeply enough.
     fn record_turn(&mut self, t1: &mut Tier1) -> Result<()> {
+        self.record_turn_skip(t1, None)
+    }
+
+    /// Like [`Self::record_turn`], skipping interior records in `skip_subtree`
+    /// when `--keep-tree` carries that subtree into the next turn (so kept nodes
+    /// are recorded once at their final visit count rather than twice).
+    fn record_turn_skip(&mut self, t1: &mut Tier1, skip_subtree: Option<u32>) -> Result<()> {
         dump_t1_log(t1);
+        let mut skip = vec![false; t1.nodes.len()];
+        if let Some(root_skip) = skip_subtree {
+            let mut stack = vec![root_skip];
+            while let Some(u) = stack.pop() {
+                let ui = u as usize;
+                if ui < skip.len() && !skip[ui] {
+                    skip[ui] = true;
+                    for &c in &t1.nodes[ui].children {
+                        stack.push(c);
+                    }
+                }
+            }
+        }
         let root = &t1.nodes[0];
         self.c.turns.fetch_add(1, Relaxed);
         let mut rec = Vec::new();
@@ -2390,6 +2410,7 @@ impl Worker<'_> {
                 self.cfg.energy_min_visits
             };
             if !self.cfg.lview
+                || (i > 0 && skip[i])
                 || min == 0
                 || nd.n < min
                 || nd.children.len() < 2
@@ -2404,12 +2425,13 @@ impl Worker<'_> {
         if self.cfg.t2_backfill > 0 {
             self.backfill_t2(t1)?;
         }
-        // Interior turns searched deeply enough are value targets too: each
-        // turn's tree is fresh, so they repeat nothing. (With `harvest_t1`
-        // they are recorded when they leave the search.)
+        // Interior turns searched deeply enough are value targets too: pruned
+        // subtrees are recorded once here, while `skip` omits the kept subtree
+        // under `--keep-tree`. (With `harvest_t1` they are recorded on prune.)
         if self.cfg.t1_min_visits > 0 && !self.cfg.harvest_t1 {
             for (i, node) in t1.nodes.iter().enumerate().skip(1) {
-                if node.n < self.cfg.t1_min_visits
+                if skip[i]
+                    || node.n < self.cfg.t1_min_visits
                     || node.terminal.is_some()
                     || node.state.is_terminal()
                 {
@@ -3671,7 +3693,6 @@ impl Worker<'_> {
             }
             return Ok(Next::Replace(self.fresh()?));
         }
-        self.record_turn(t1)?;
         let root = &t1.nodes[0];
         let visits: Vec<f64> = root
             .children
@@ -3685,6 +3706,12 @@ impl Worker<'_> {
             self.cfg.dir1_frac,
             &mut self.rng,
         )];
+        let keep_pick = self.cfg.keep_tree
+            && !self.cfg.anchor
+            && !first_turn_only()
+            && t1.nodes[pick as usize].terminal.is_none()
+            && !t1.nodes[pick as usize].state.is_terminal();
+        self.record_turn_skip(t1, keep_pick.then_some(pick))?;
         self.log_turn(t1, pick);
         let mut out = Vec::with_capacity(2);
         if self.cfg.anchor {
@@ -6251,5 +6278,56 @@ mod tests {
             eval.reused_trunk.load(Relaxed)
         );
         assert!(eval.reused_trunk.load(Relaxed) > 0);
+    }
+
+    #[test]
+    fn keep_tree_record_turn_skips_kept_subtree_without_double_recording() {
+        let td = tempdir().unwrap();
+        let mut cfg = base_cfg(td.path().to_path_buf());
+        cfg.t1_min_visits = 1;
+        cfg.keep_tree = true;
+        cfg.energy_min_visits = 0;
+        let t1_dir = cfg.out.join("t1");
+        let t2_dir = cfg.out.join("t2");
+        fs::create_dir_all(&t1_dir).unwrap();
+        fs::create_dir_all(&t2_dir).unwrap();
+        fs::create_dir_all(cfg.out.join("t1e")).unwrap();
+
+        let st = StepState::begin(&MinionsState::with_bid(3), 777);
+        let mut t1 = Tier1::new(st, cfg.t1.clone());
+        t1.run(&HashLatticeEval, 24).unwrap();
+        assert!(t1.nodes[0].children.len() >= 2);
+        let pick = t1.nodes[0].children[0];
+
+        // Count nodes in `pick`'s subtree that would otherwise qualify for interior t1 recording.
+        let mut sub_qual = 0usize;
+        let mut stack = vec![pick];
+        while let Some(u) = stack.pop() {
+            let nd = &t1.nodes[u as usize];
+            if nd.n >= cfg.t1_min_visits && nd.terminal.is_none() && !nd.state.is_terminal() {
+                sub_qual += 1;
+            }
+            for &c in &nd.children {
+                stack.push(c);
+            }
+        }
+        assert!(sub_qual >= 1);
+
+        let c_all = GenCounters::default();
+        let mut wk_all = make_worker(&cfg, 7, false, 0, &t1_dir, &t2_dir, &c_all);
+        wk_all.record_turn_skip(&mut t1, None).unwrap();
+
+        let c_skip = GenCounters::default();
+        let mut wk_skip = make_worker(&cfg, 8, false, 0, &t1_dir, &t2_dir, &c_skip);
+        wk_skip.record_turn_skip(&mut t1, Some(pick)).unwrap();
+
+        assert_eq!(
+            c_all.t1_records.load(Relaxed) - c_skip.t1_records.load(Relaxed),
+            sub_qual as u64,
+            "skip_subtree must omit exactly the kept subtree's qualifying interior records"
+        );
+        // Root record + root energy group must still be written once.
+        assert_eq!(c_skip.turns.load(Relaxed), 1);
+        assert!(c_skip.t1_records.load(Relaxed) >= 1);
     }
 }
