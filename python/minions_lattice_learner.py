@@ -807,9 +807,10 @@ def _in_autocast(t):
 class Trunk(nn.Module):
     """The steps ResNet split: trunk image and value logit."""
 
-    def __init__(self, net):
+    def __init__(self, net, update_unused_head_bn=True):
         super().__init__()
         self.net = net
+        self.update_unused_head_bn = bool(update_unused_head_bn)
 
     def _trunk_h(self, x):
         inp = self.net.inputs(x) if hasattr(self.net, "inputs") else planes_of(x)
@@ -821,7 +822,7 @@ class Trunk(nn.Module):
 
     def forward_trunk(self, x):
         h = self._trunk_h(x)
-        if self.training and hasattr(self.net, "head") and _has_training_bn(self.net.head):
+        if self.training and self.update_unused_head_bn and hasattr(self.net, "head") and _has_training_bn(self.net.head):
             with torch.no_grad():
                 self.net.head(h)
         return h
@@ -2337,7 +2338,7 @@ def main():
         if isinstance(net1, PosNet):
             sd = pos_from_res(sd)
         load_lenient(net1, sd, "tier 1", allow_fresh_head=t1_rich_head)
-    trunk = Trunk(net1).to(dev)
+    trunk = Trunk(net1, update_unused_head_bn=not args.t1_trunk).to(dev)
     c_trunk = net1.stem[0].out_channels
     ch, blocks, heads = parse_arch(args.arch)
     energy_arch = args.energy_arch or energy_arch_of(args.init or avg_last_t2)
@@ -3226,7 +3227,7 @@ def main():
                 losses(trunk, t2, dsb, idx)
                 if len(tr1):
                     v1net(xs1.dense(tr1[torch.randint(len(tr1), (args.t1_batch,), device=dev)]))
-                if es is not None and len(tre_cpu):
+                if args.energy_weight > 0 and es is not None and len(tre_cpu):
                     energy_loss(trunk, t2, es, tre_cpu[torch.randint(len(tre_cpu), (args.energy_recal_batch or args.energy_batch,))],
                                 max_kids=args.energy_recal_kids or None)
         for m in bns:
@@ -3241,12 +3242,16 @@ def main():
                 for k, v in sd.items():
                     if v.dtype.is_floating_point:
                         v.mul_(1 - a).add_(w0[pre + k], alpha=a)
-    need_ehead_recal = bool(ehead_bns) and (
-        train_ehead_bn
-        or (
-            not args.freeze_bn
-            and not (args.average and args.bn_recal == 0)
-            and (energy_arch != "orig" or ENERGY_TARGET["kind"] in ("boltz_ver_neg", "pairwise_ver"))
+    need_ehead_recal = (
+        bool(ehead_bns)
+        and (args.energy_only or args.energy_weight > 0)
+        and (
+            train_ehead_bn
+            or (
+                not args.freeze_bn
+                and not (args.average and args.bn_recal == 0)
+                and (energy_arch != "orig" or ENERGY_TARGET["kind"] in ("boltz_ver_neg", "pairwise_ver"))
+            )
         )
     )
     if need_ehead_recal and es is not None and len(tre_cpu) and args.energy_bn_recal > 0:
@@ -3298,7 +3303,17 @@ def main():
         for m, t_ in zip(mods_, modes_):
             m.training = t_
         print(f"vhead_res BatchNorm statistics re-estimated over {n_rider_recal} batches")
-    if train_t1_head_bn and (args.freeze_bn or args.bn_recal == 0) and not args.average and len(tr1) and n_rider_recal > 0:
+    need_t1_head_recal = (
+        args.t1_trunk
+        and bool(t1_head_bns)
+        and not args.energy_only
+        and len(tr1) > 0
+        and (train_t1_head_bn or (not args.freeze_bn and args.bn_recal > 0))
+    )
+    n_t1_head_recal = args.bn_recal if (not args.freeze_bn and args.bn_recal > 0) else n_rider_recal
+    if need_t1_head_recal and n_t1_head_recal > 0:
+        # Cumulative BatchNorm re-estimate for net1.head ONLY with trunk in eval mode on pure t1 batches
+        # (zero t2/t2b/t1e domain shift and exact inference trunk statistics).
         mods_ = list(trunk.modules())
         modes_ = [m.training for m in mods_]
         trunk.eval()
@@ -3307,14 +3322,14 @@ def main():
             m.momentum = None
             m.train()
         with torch.no_grad(), _fp32():
-            for _ in range(n_rider_recal):
+            for _ in range(n_t1_head_recal):
                 x1 = xs1.dense(tr1[torch.randint(len(tr1), (args.t1_batch,), device=dev)])
                 trunk(x1)
         for m in t1_head_bns:
             m.momentum = 0.1
         for m, t_ in zip(mods_, modes_):
             m.training = t_
-        print(f"t1_rich_head BatchNorm statistics re-estimated over {n_rider_recal} batches")
+        print(f"t1_head BatchNorm statistics re-estimated over {n_t1_head_recal} pure-t1 batches")
     final = holdout()
     print("holdout after:", json.dumps(final))
     mem("holdout after")
