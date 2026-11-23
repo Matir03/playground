@@ -914,17 +914,23 @@ class T2Net(nn.Module):
         self._run_unused_head_bn(y, skip_vconv=True, skip_ehead=(self.energy_arch != "orig"))
         return sv[:, 0], (sv[:, 1] if self.lview else None)
 
-    def forward_energy(self, h_roots, grp, planes, scal):
+    def forward_energy(self, h_roots, grp, planes, scal, detach=False):
         """Energy scalar [M] for M children sharing G root trunk images h_roots[grp].
         Exploits exact linearity of the 1x1 input conv (bias=False) to avoid expanding h_roots[grp]
-        and concatenating/broadcasting scalars, and skips unused kid/value heads."""
-        w = self.inp[0].weight
-        c = h_roots.shape[1]
-        yh = F.conv2d(h_roots, w[:, :c])
-        yp = F.conv2d(planes, w[:, c : c + SPARSE_PLANES])
-        ys = F.linear(scal, w[:, c + SPARSE_PLANES :, 0, 0])[:, :, None, None]
-        y = self.blocks(self.inp[2](self.inp[1](yh[grp] + yp + ys)))
-        self._run_unused_head_bn(y, skip_vconv=False, skip_ehead=True)
+        and concatenating/broadcasting scalars, and skips unused kid/value heads.
+        With `detach=True` (--energy-detach), runs the T2Net body under no_grad and detaches `y`
+        before `ehead` so energy gradients never flow into trunk or T2Net body."""
+        with torch.set_grad_enabled(not detach and torch.is_grad_enabled()):
+            w = self.inp[0].weight
+            c = h_roots.shape[1]
+            yh = F.conv2d(h_roots, w[:, :c])
+            yp = F.conv2d(planes, w[:, c : c + SPARSE_PLANES])
+            ys = F.linear(scal, w[:, c + SPARSE_PLANES :, 0, 0])[:, :, None, None]
+            y = self.blocks(self.inp[2](self.inp[1](yh[grp] + yp + ys)))
+        if detach:
+            y = y.detach()
+        else:
+            self._run_unused_head_bn(y, skip_vconv=False, skip_ehead=True)
         if _in_autocast(y):
             with torch.amp.autocast(y.device.type, enabled=False):
                 return self.ehead(y.float()).squeeze(1)
@@ -1947,7 +1953,7 @@ def energy_sharpness(trunk, t2, es, g, max_kids=None):
     return torch.from_numpy(out_np.astype(np.float32)).to(g.device)
 
 
-def energy_loss(trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale=None, amp_ctx=None, scaler=None):
+def energy_loss(trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale=None, amp_ctx=None, scaler=None, detach_body=False):
     """Energy head loss over groups `g` (`energy_targets`, or compact verified+negatives
     subset path for `boltz_ver_neg` / `pairwise_ver`, cutting T2Net rows 3.5x-5x);
     and its floor (the targets' entropy, 0 for `pairwise_ver`).
@@ -1980,94 +1986,106 @@ def energy_loss(trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale
     else:
         cnt_cpu = es.nkids_cpu[g_cpu]
     rx = es.x_cpu(es.root_cpu[g_cpu])
-    with torch.set_grad_enabled(grad_trunk and torch.is_grad_enabled()):
-        with ctx():
-            h = trunk.forward_trunk(rx) if hasattr(trunk, "forward_trunk") else trunk(rx)[0]
-    ng = max(len(g_cpu), 1)
-    ranges = energy_chunks(cnt_cpu, max_kids) if max_kids else [(0, len(g_cpu))]
-    decouple_trunk = backward_scale is not None and grad_trunk and torch.is_grad_enabled() and h.requires_grad
-    h_grad = torch.zeros_like(h) if decouple_trunk else None
-    any_grad = False
-    ce = torch.zeros((), device=dev)
-    hf = torch.zeros((), device=dev)
-    for a, b in ranges:
-        gc_cpu, cc_cpu = g_cpu[a:b], cnt_cpu[a:b]
-        if use_subset:
-            grp_cpu = torch.repeat_interleave(torch.arange(b - a, dtype=torch.int64), cc_cpu)
-            if len(grp_cpu) == 0:
-                continue
-            rows_cpu = torch.from_numpy(np.concatenate(rows_parts[a:b]).astype(np.int64, copy=False))
-        else:
-            grp_cpu, rows_cpu = _energy_chunk_rows_cpu(es, gc_cpu, cc_cpu)
-            if len(rows_cpu) == 0:
-                continue
-        grp_dev = grp_cpu.to(dev, non_blocking=True)
-        rows_dev = rows_cpu.to(dev, non_blocking=True)
-        planes, scal = es.planes_scal_cpu(rows_cpu)
-        h_in = h[a:b].detach().requires_grad_(True) if decouple_trunk else h[a:b]
-        with ctx():
-            e = t2.forward_energy(h_in, grp_dev, planes, scal)
-        with _fp32():
-            if kind == "boltz_ver_neg":
-                is_neg_np = np.empty(len(rows_cpu), dtype=np.float32)
-                lo = 0
-                for cnt_k, nv_k in zip(counts[a:b], nvers[a:b]):
-                    is_neg_np[lo : lo + nv_k] = 0.0
-                    is_neg_np[lo + nv_k : lo + cnt_k] = 1.0
-                    lo += cnt_k
-                is_neg_dev = torch.from_numpy(is_neg_np).to(dev, non_blocking=True)
-                q_sub = es.q[rows_dev].float() - 0.01 * is_neg_dev
-                lp = group_log_softmax(e, grp_dev, b - a)
-                tgt = torch.exp(group_log_softmax(q_sub / ENERGY_TARGET["tau"], grp_dev, b - a))
-                c_ce = -(tgt * lp).sum() / ng
-                c_hf = -(tgt * torch.log(tgt.clamp(min=1e-9))).sum() / ng
-            elif kind == "pairwise_ver":
-                q_all = es.q[rows_dev].float()
-                e_all = e.float()
-                c_ce = e_all.new_tensor(0.0)
-                lo = 0
-                for cnt_k, nv_k in zip(counts[a:b], nvers[a:b]):
-                    hi = lo + cnt_k
-                    eg = e_all[lo:hi]
-                    qg = q_all[lo:hi]
-                    lo = hi
-                    qv, ev = qg[:nv_k], eg[:nv_k]
-                    dq = qv[:, None] - qv[None, :]
-                    de = ev[:, None] - ev[None, :]
-                    w = torch.where(dq > 0.015, dq, 0.0)
-                    loss_vv = (w * F.softplus(-de)).sum() / w.sum().clamp(min=1e-6)
-                    if nv_k < cnt_k:
-                        dq2 = qv[:, None] - qg[nv_k:][None, :]
-                        de2 = ev[:, None] - eg[nv_k:][None, :]
-                        w2 = torch.where(dq2 > 0.04, dq2, 0.0)
-                        w2_sum = w2.sum()
-                        loss_vu = (w2 * F.softplus(-de2)).sum() / w2_sum.clamp(min=1e-6)
-                        lg_k = torch.where(w2_sum > 0, 0.7 * loss_vv + 0.3 * loss_vu, loss_vv)
-                    else:
-                        lg_k = loss_vv
-                    c_ce = c_ce + lg_k
-                c_ce = c_ce / ng
-                c_hf = e_all.new_tensor(0.0)
+    use_grad_trunk = grad_trunk and not detach_body
+    body_mods, body_modes = [], []
+    if detach_body:
+        ehead_set = set(t2.ehead.modules()) if hasattr(t2, "ehead") else set()
+        body_mods = [m for m in list(trunk.modules()) + list(t2.modules()) if m not in ehead_set]
+        body_modes = [m.training for m in body_mods]
+        for m in body_mods:
+            m.training = False
+    try:
+        with torch.set_grad_enabled(use_grad_trunk and torch.is_grad_enabled()):
+            with ctx():
+                h = trunk.forward_trunk(rx) if hasattr(trunk, "forward_trunk") else trunk(rx)[0]
+        ng = max(len(g_cpu), 1)
+        ranges = energy_chunks(cnt_cpu, max_kids) if max_kids else [(0, len(g_cpu))]
+        decouple_trunk = backward_scale is not None and use_grad_trunk and torch.is_grad_enabled() and h.requires_grad
+        h_grad = torch.zeros_like(h) if decouple_trunk else None
+        any_grad = False
+        ce = torch.zeros((), device=dev)
+        hf = torch.zeros((), device=dev)
+        for a, b in ranges:
+            gc_cpu, cc_cpu = g_cpu[a:b], cnt_cpu[a:b]
+            if use_subset:
+                grp_cpu = torch.repeat_interleave(torch.arange(b - a, dtype=torch.int64), cc_cpu)
+                if len(grp_cpu) == 0:
+                    continue
+                rows_cpu = torch.from_numpy(np.concatenate(rows_parts[a:b]).astype(np.int64, copy=False))
             else:
-                lp = group_log_softmax(e, grp_dev, b - a)
-                tgt = energy_targets(es, rows_dev, grp_dev, b - a)
-                c_ce = -(tgt * lp).sum() / ng
-                c_hf = -(tgt * torch.log(tgt.clamp(min=1e-9))).sum() / ng
-        if backward_scale is not None and c_ce.requires_grad:
-            loss_chunk = backward_scale * c_ce
-            if scaler is not None and scaler.is_enabled():
-                scaler.scale(loss_chunk).backward()
-            else:
-                loss_chunk.backward()
-            if decouple_trunk and h_in.grad is not None:
-                h_grad[a:b] = h_in.grad
-                any_grad = True
-            c_ce = c_ce.detach()
-        ce = ce + c_ce
-        hf = hf + c_hf
-    if decouple_trunk and any_grad:
-        h.backward(h_grad)
-    return ce, hf
+                grp_cpu, rows_cpu = _energy_chunk_rows_cpu(es, gc_cpu, cc_cpu)
+                if len(rows_cpu) == 0:
+                    continue
+            grp_dev = grp_cpu.to(dev, non_blocking=True)
+            rows_dev = rows_cpu.to(dev, non_blocking=True)
+            planes, scal = es.planes_scal_cpu(rows_cpu)
+            h_in = h[a:b].detach().requires_grad_(True) if decouple_trunk else h[a:b]
+            with ctx():
+                e = t2.forward_energy(h_in, grp_dev, planes, scal, detach=detach_body)
+            with _fp32():
+                if kind == "boltz_ver_neg":
+                    is_neg_np = np.empty(len(rows_cpu), dtype=np.float32)
+                    lo = 0
+                    for cnt_k, nv_k in zip(counts[a:b], nvers[a:b]):
+                        is_neg_np[lo : lo + nv_k] = 0.0
+                        is_neg_np[lo + nv_k : lo + cnt_k] = 1.0
+                        lo += cnt_k
+                    is_neg_dev = torch.from_numpy(is_neg_np).to(dev, non_blocking=True)
+                    q_sub = es.q[rows_dev].float() - 0.01 * is_neg_dev
+                    lp = group_log_softmax(e, grp_dev, b - a)
+                    tgt = torch.exp(group_log_softmax(q_sub / ENERGY_TARGET["tau"], grp_dev, b - a))
+                    c_ce = -(tgt * lp).sum() / ng
+                    c_hf = -(tgt * torch.log(tgt.clamp(min=1e-9))).sum() / ng
+                elif kind == "pairwise_ver":
+                    q_all = es.q[rows_dev].float()
+                    e_all = e.float()
+                    c_ce = e_all.new_tensor(0.0)
+                    lo = 0
+                    for cnt_k, nv_k in zip(counts[a:b], nvers[a:b]):
+                        hi = lo + cnt_k
+                        eg = e_all[lo:hi]
+                        qg = q_all[lo:hi]
+                        lo = hi
+                        qv, ev = qg[:nv_k], eg[:nv_k]
+                        dq = qv[:, None] - qv[None, :]
+                        de = ev[:, None] - ev[None, :]
+                        w = torch.where(dq > 0.015, dq, 0.0)
+                        loss_vv = (w * F.softplus(-de)).sum() / w.sum().clamp(min=1e-6)
+                        if nv_k < cnt_k:
+                            dq2 = qv[:, None] - qg[nv_k:][None, :]
+                            de2 = ev[:, None] - eg[nv_k:][None, :]
+                            w2 = torch.where(dq2 > 0.04, dq2, 0.0)
+                            w2_sum = w2.sum()
+                            loss_vu = (w2 * F.softplus(-de2)).sum() / w2_sum.clamp(min=1e-6)
+                            lg_k = torch.where(w2_sum > 0, 0.7 * loss_vv + 0.3 * loss_vu, loss_vv)
+                        else:
+                            lg_k = loss_vv
+                        c_ce = c_ce + lg_k
+                    c_ce = c_ce / ng
+                    c_hf = e_all.new_tensor(0.0)
+                else:
+                    lp = group_log_softmax(e, grp_dev, b - a)
+                    tgt = energy_targets(es, rows_dev, grp_dev, b - a)
+                    c_ce = -(tgt * lp).sum() / ng
+                    c_hf = -(tgt * torch.log(tgt.clamp(min=1e-9))).sum() / ng
+            if backward_scale is not None and c_ce.requires_grad:
+                loss_chunk = backward_scale * c_ce
+                if scaler is not None and scaler.is_enabled():
+                    scaler.scale(loss_chunk).backward()
+                else:
+                    loss_chunk.backward()
+                if decouple_trunk and h_in.grad is not None:
+                    h_grad[a:b] = h_in.grad
+                    any_grad = True
+                c_ce = c_ce.detach()
+            ce = ce + c_ce
+            hf = hf + c_hf
+        if decouple_trunk and any_grad:
+            h.backward(h_grad)
+        return ce, hf
+    finally:
+        for m, t_ in zip(body_mods, body_modes):
+            m.training = t_
 
 
 def load_teacher_models(teacher_dir, dev, need_t2=False, tag="teacher"):
@@ -2199,6 +2217,8 @@ def main():
     ap.add_argument("--energy-chunk-kids", type=int, default=2048, help="tier 2 runs the energy batch in chunks of whole groups with at most this many children, back-propagating each (same loss; bounds VRAM; 0 = one pass)")
     ap.add_argument("--energy-min-group-visits", type=int, default=0, help="train and report energy only on groups whose children's visits total at least this (e.g. 800: searched roots only)")
     ap.add_argument("--energy-only", action="store_true", help="train the energy head (T2Net.ehead) alone, on the energy loss, with trunk/body frozen (ehead's own BatchNorm trains and re-calibrates before save; the other outputs stay exactly as they were); steps = --epochs passes over the energy groups")
+    ap.add_argument("--energy-detach", action="store_true", help="detach trunk and T2Net block features before T2Net.ehead during energy_loss (zero energy gradient into PosNet/T2Net body and zero body backward compute)")
+    ap.add_argument("--energy-max-gens", type=int, default=0, help="load t1e/ energy data only from the newest K --data dirs (0 = all dirs; t1/t2 still use all --data dirs)")
     ap.add_argument("--energy-bn-recal", type=int, default=100, help="cumulative BatchNorm re-estimate batches for t2.ehead alone when --energy-only or fresh ehead under --freeze-bn (0 = off)")
     ap.add_argument("--energy-recal-kids", type=int, default=0, help="the same for the BatchNorm re-estimate (no gradients; 0 = one pass)")
     ap.add_argument("--energy-recal-batch", type=int, default=0,
@@ -2254,6 +2274,8 @@ def main():
         sys.exit(f"--distill-weight must be in [0, 1], got {args.distill_weight}")
     if args.pos_tf < 0:
         sys.exit(f"--pos-tf must be >= 0, got {args.pos_tf}")
+    if args.energy_max_gens < 0:
+        sys.exit(f"--energy-max-gens must be >= 0, got {args.energy_max_gens}")
     if args.kid_move_gather and not args.lview:
         sys.exit("--kid-move-gather requires --lview")
     if args.energy_target in ("value", "boltz_ver_neg") and args.energy_tau <= 0.0:
@@ -2439,6 +2461,9 @@ def main():
             extra_meta["energy_target"] = args.energy_target
             extra_meta["energy_tau"] = args.energy_tau
             extra_meta["energy_arch"] = energy_arch
+            extra_meta["energy_detach"] = args.energy_detach
+            if args.energy_max_gens > 0:
+                extra_meta["energy_max_gens"] = args.energy_max_gens
         if use_amp:
             extra_meta["amp"] = amp_mode
         with open(os.path.join(args.out, "meta.json"), "w") as f:
@@ -2535,13 +2560,19 @@ def main():
             f"distill_t1 teacher from {args.distill_t1}: t1_arch={dt_info['t1_arch']} arch={dt_info['arch']} "
             f"t1_trunk={dt_info['t1_trunk']} t1_node={dt_info['t1_node']} lview_v2={dt_info['lview_v2']} weight={args.distill_weight}"
         )
-    es = ESet(root_groups(load_energy(args.data), args.energy_min_group_visits), dev) if args.lview else None
+    if args.lview:
+        e_dirs = args.data[-args.energy_max_gens :] if args.energy_max_gens > 0 else args.data
+        es = ESet(root_groups(load_energy(e_dirs), args.energy_min_group_visits), dev)
+    else:
+        e_dirs = []
+        es = None
     hoe_cpu = tre_cpu = None
     if es is not None:
         eg_cpu = torch.arange(es.n, dtype=torch.int64)
         hoe_cpu, tre_cpu = eg_cpu[eg_cpu % args.holdout_every == 0], eg_cpu[eg_cpu % args.holdout_every != 0]
         hoe, tre = hoe_cpu.to(dev), tre_cpu.to(dev)
-        print(f"energy: {es.n} groups, {len(es.child)} children ({len(es.child) / max(es.n, 1):.1f}/group)")
+        dir_note = f" from newest {len(e_dirs)}/{len(args.data)} dirs" if args.energy_max_gens > 0 else ""
+        print(f"energy: {es.n} groups, {len(es.child)} children ({len(es.child) / max(es.n, 1):.1f}/group){dir_note}")
     ds.min_support = args.min_cell_support
     dsk = None
     if args.kid_rank_sub:
@@ -3025,7 +3056,8 @@ def main():
            "pos_tf": pos_tf, "vhead_res": vhead_res, "kid_move_gather": kid_move_gather, "kid_adv": kid_adv,
            "lview_v2": lview_v2, "t1_trunk": args.t1_trunk, "t1_node": args.t1_node, "outcome_weight": args.outcome_weight,
            "distill_t1": os.path.abspath(args.distill_t1) if args.distill_t1 else None, "distill_weight": args.distill_weight,
-           "energy_arch": energy_arch, "energy_target": args.energy_target, "energy_tau": args.energy_tau, "amp": amp_mode,
+           "energy_arch": energy_arch, "energy_target": args.energy_target, "energy_tau": args.energy_tau,
+           "energy_detach": args.energy_detach, "energy_max_gens": args.energy_max_gens, "amp": amp_mode,
            "data": [os.path.abspath(d) for d in args.data], "t2_sub": args.t2_sub, "teacher": args.teacher}
     start = 0
     if args.ckpt_every > 0 and os.path.exists(ckpt):
@@ -3147,7 +3179,7 @@ def main():
             eg_b = tre_cpu[torch.randint(len(tre_cpu), (args.energy_batch,))]
             le, _ = energy_loss(trunk, t2, es, eg_b, not (args.freeze_trunk or args.t2_detach),
                                 max_kids=args.energy_chunk_kids, backward_scale=args.energy_weight,
-                                amp_ctx=amp_ctx, scaler=scaler)
+                                amp_ctx=amp_ctx, scaler=scaler, detach_body=args.energy_detach)
         loss = args.prior_weight * lp + args.value_weight * (lv + ln) + args.t1_weight * l1 + args.energy_weight * le
         if lc is not None:
             loss = loss + args.cdf_weight * lc
@@ -3227,7 +3259,7 @@ def main():
                 losses(trunk, t2, dsb, idx)
                 if len(tr1):
                     v1net(xs1.dense(tr1[torch.randint(len(tr1), (args.t1_batch,), device=dev)]))
-                if args.energy_weight > 0 and es is not None and len(tre_cpu):
+                if args.energy_weight > 0 and not args.energy_detach and es is not None and len(tre_cpu):
                     energy_loss(trunk, t2, es, tre_cpu[torch.randint(len(tre_cpu), (args.energy_recal_batch or args.energy_batch,))],
                                 max_kids=args.energy_recal_kids or None)
         for m in bns:
@@ -3250,7 +3282,7 @@ def main():
             or (
                 not args.freeze_bn
                 and not (args.average and args.bn_recal == 0)
-                and (energy_arch != "orig" or ENERGY_TARGET["kind"] in ("boltz_ver_neg", "pairwise_ver"))
+                and (energy_arch != "orig" or args.energy_detach or ENERGY_TARGET["kind"] in ("boltz_ver_neg", "pairwise_ver"))
             )
         )
     )
