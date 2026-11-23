@@ -23,8 +23,8 @@ use std::path::Path;
 use std::ptr::copy_nonoverlapping;
 use std::sync::atomic::{
     AtomicBool, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed,
+    Ordering::Release,
 };
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{spawn, JoinHandle};
 use std::time::Instant;
@@ -317,28 +317,43 @@ impl Batch {
     }
 }
 
-thread_local! {
-    /// Per-worker reusable `Batch` pool: avoids cross-thread mimalloc frees
-    /// when batches allocated on workers are merged on runner threads.
-    static BATCH_POOL: RefCell<Vec<Batch>> = const { RefCell::new(Vec::new()) };
+#[derive(Default)]
+struct BatchBundle {
+    batch: Batch,
+    out: Outs,
 }
 
-fn take_batch() -> Batch {
+thread_local! {
+    /// Per-worker reusable `(Batch, Outs)` pool: avoids cross-thread mimalloc
+    /// frees when batches and output buffers allocated on workers are merged
+    /// and filled on runner threads.
+    static BATCH_POOL: RefCell<Vec<BatchBundle>> = const { RefCell::new(Vec::new()) };
+}
+
+fn take_bundle() -> BatchBundle {
     BATCH_POOL.with(|p| p.borrow_mut().pop().unwrap_or_default())
 }
 
-fn recycle_batch(mut b: Batch) {
+fn recycle_bundle(mut b: Batch, mut o: Outs) {
     b.clear();
+    o.clear();
     if b.ridx.capacity() > 512 * MAX_ACTIVE
         || b.nidx.capacity() > 512 * MAX_ACTIVE
         || b.kids_flat.capacity() > 65_536
+        || o.logit.capacity() > 65_536
+        || o.value.capacity() > 65_536
+        || o.v1.capacity() > 512
+        || o.h.capacity() > 512
+        || o.kids_len.capacity() > 512
+        || o.v2.capacity() > 512
+        || o.energy.capacity() > 512
     {
         return;
     }
     BATCH_POOL.with(|p| {
         let mut v = p.borrow_mut();
         if v.len() < 4 {
-            v.push(b);
+            v.push(BatchBundle { batch: b, out: o });
         }
     });
 }
@@ -359,15 +374,134 @@ struct Outs {
     recycle: Option<Batch>,
 }
 
-struct Job {
-    batch: Batch,
-    tx: SyncSender<Result<Outs>>,
+impl Outs {
+    fn clear(&mut self) {
+        self.v1.clear();
+        self.h.clear();
+        self.logit.clear();
+        self.value.clear();
+        self.kids_len.clear();
+        self.v2.clear();
+        self.energy.clear();
+        self.recycle = None;
+    }
 }
 
 #[derive(Default)]
+struct ReplyInner {
+    val: Option<Result<Outs>>,
+    waiting: bool,
+    closed: bool,
+}
+
+/// One-shot reply slot with a lock-free `is_ready()` probe (`AtomicBool`) and
+/// zero-wakeup delivery when the worker is not yet blocked in `recv()`.
+struct ReplySlot {
+    ready: AtomicBool,
+    mu: Mutex<ReplyInner>,
+    cv: Condvar,
+}
+
+impl ReplySlot {
+    fn new() -> (ReplySender, Arc<Self>) {
+        let slot = Arc::new(ReplySlot {
+            ready: AtomicBool::new(false),
+            mu: Mutex::new(ReplyInner::default()),
+            cv: Condvar::new(),
+        });
+        (ReplySender(Some(slot.clone())), slot)
+    }
+
+    #[inline]
+    fn is_ready(&self) -> bool {
+        self.ready.load(Acquire)
+    }
+
+    fn send(&self, val: Result<Outs>) {
+        let notify = {
+            let mut g = self.mu.lock().unwrap_or_else(|p| p.into_inner());
+            g.val = Some(val);
+            self.ready.store(true, Release);
+            g.waiting
+        };
+        if notify {
+            self.cv.notify_one();
+        }
+    }
+
+    fn close(&self) {
+        let notify = {
+            let mut g = self.mu.lock().unwrap_or_else(|p| p.into_inner());
+            g.closed = true;
+            self.ready.store(true, Release);
+            g.waiting
+        };
+        if notify {
+            self.cv.notify_one();
+        }
+    }
+
+    fn recv(&self) -> Result<Outs> {
+        let mut g = self.mu.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if let Some(res) = g.val.take() {
+                return res;
+            }
+            if g.closed {
+                return Err(anyhow!("lattice runner gone"));
+            }
+            g.waiting = true;
+            g = self.cv.wait(g).unwrap_or_else(|p| p.into_inner());
+            g.waiting = false;
+        }
+    }
+}
+
+struct ReplySender(Option<Arc<ReplySlot>>);
+
+impl ReplySender {
+    fn send(mut self, val: Result<Outs>) {
+        if let Some(slot) = self.0.take() {
+            slot.send(val);
+        }
+    }
+}
+
+impl Drop for ReplySender {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0.take() {
+            slot.close();
+        }
+    }
+}
+
+struct Job {
+    batch: Batch,
+    out: Outs,
+    tx: ReplySender,
+}
+
 struct QueueInner {
     jobs: VecDeque<Job>,
     queued_rows: usize,
+    /// Runners parked waiting for `jobs` to become non-empty.
+    idle_waiters: usize,
+    /// Runners currently inside the gather wait loop.
+    gather_waiters: usize,
+    /// Smallest row threshold any gathering runner is waiting to reach (`usize::MAX` if none).
+    gather_target: usize,
+}
+
+impl Default for QueueInner {
+    fn default() -> Self {
+        QueueInner {
+            jobs: VecDeque::new(),
+            queued_rows: 0,
+            idle_waiters: 0,
+            gather_waiters: 0,
+            gather_target: usize::MAX,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -399,13 +533,65 @@ fn pipe_on() -> bool {
 }
 
 fn pipe_rows() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    static V: OnceLock<usize> = OnceLock::new();
     *V.get_or_init(|| {
-        std::env::var("LATTICE_PIPE_ROWS")
+        env::var("LATTICE_PIPE_ROWS")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(0)
     })
+}
+
+/// `LATTICE_PIPE_MIN` (default `0`, off): floor on the `LATTICE_PIPE` target
+/// when `busy >= 1` (never delays `busy == 0` GPU-idle fires).
+fn pipe_min_rows() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| {
+        env::var("LATTICE_PIPE_MIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// `LATTICE_PIPE_BUSY_MIN` (default `0`, off): floor on the `LATTICE_PIPE`
+/// target when `busy >= 2` (two or more runners already executing on GPU).
+fn pipe_busy_min_rows() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| {
+        env::var("LATTICE_PIPE_BUSY_MIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+fn pipe_target_with(
+    q: &Queue,
+    busy: usize,
+    fixed: usize,
+    min_rows: usize,
+    busy_min: usize,
+) -> usize {
+    let mut target = match fixed {
+        // the rows arriving during one call are shared by the sessions
+        0 => {
+            let per = (q.wave16.load(Relaxed) / 16) as usize / q.sessions.load(Relaxed).max(1);
+            ((per as f64 * pipe_scale()) as usize).max(16)
+        }
+        r => r,
+    };
+    if busy >= 1 && min_rows > 0 {
+        target = target.max(min_rows);
+    }
+    if busy >= 2 && busy_min > 0 {
+        target = target.max(busy_min);
+    }
+    target
+}
+
+fn pipe_target(q: &Queue, busy: usize) -> usize {
+    pipe_target_with(q, busy, pipe_rows(), pipe_min_rows(), pipe_busy_min_rows())
 }
 
 fn pipe_cap() -> std::time::Duration {
@@ -503,9 +689,10 @@ pub struct OrtLatticeEval {
 
 impl Drop for OrtLatticeEval {
     fn drop(&mut self) {
-        self.queue
-            .closed
-            .store(true, std::sync::atomic::Ordering::Release);
+        {
+            let _g = self.queue.q.lock().unwrap_or_else(|p| p.into_inner());
+            self.queue.closed.store(true, Release);
+        }
         self.queue.cv.notify_all();
         for h in self.runners.drain(..) {
             let _ = h.join();
@@ -1118,15 +1305,18 @@ struct Graph {
 }
 
 impl Graph {
-    fn run(&mut self) -> Result<()> {
+    fn run(&mut self, sync_outputs: bool) -> Result<()> {
         let e = |e: OrtError| anyhow!("{e}");
         drop(self.sess.run_binding(&self.bind).map_err(e)?);
-        self.bind.synchronize_outputs().map_err(e)
+        if sync_outputs {
+            self.bind.synchronize_outputs().map_err(e)?;
+        }
+        Ok(())
     }
 }
 
 /// `LATTICE_ONE_STREAM=1` (2026-11-04): the graph sessions run on the runner's copy stream, so a call's input
-/// copies are ordered before its replay without a host sync (one fewer GPU round trip per tier).
+/// copies, graph replay, and output copies are ordered on one stream with a single host sync at the end.
 fn one_stream() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| env::var("LATTICE_ONE_STREAM").is_ok_and(|v| v == "1"))
@@ -1500,7 +1690,7 @@ impl Graphs {
             };
             // The first runs are regular; capture happens on a later one.
             for _ in 0..3 {
-                g.run()?;
+                g.run(true)?;
             }
             g1.push(g);
         }
@@ -1564,7 +1754,7 @@ impl Graphs {
                 ],
             };
             for _ in 0..3 {
-                g.run()?;
+                g.run(true)?;
             }
             g2.push(g);
         }
@@ -1596,11 +1786,12 @@ impl Graphs {
         let ta = Instant::now();
         self.cuda.h2d(g.dev.ridx, ridx)?;
         self.cuda.h2d(g.dev.rscal, rscal)?;
-        if !one_stream() {
+        let one = one_stream();
+        if !one {
             self.cuda.sync()?;
         }
         let tb = Instant::now();
-        g.run()?;
+        g.run(!one)?;
         let tc = Instant::now();
         out_v1.resize(n1, 0.0);
         ensure_len(t1_h, n1 * hw, f16::ZERO);
@@ -1724,11 +1915,12 @@ impl Graphs {
         cu.h2d(g.dev.nidx, nidx)?;
         cu.h2d(g.dev.nscal, nscal)?;
         cu.h2d(g.dev.kid, kid)?;
-        if !one_stream() {
+        let one = one_stream();
+        if !one {
             cu.sync()?;
         }
         let tb = Instant::now();
-        g.run()?;
+        g.run(!one)?;
         let tc = Instant::now();
         ensure_len(out_logit, t, 0.0);
         ensure_len(out_value, t, 0.0);
@@ -1796,13 +1988,13 @@ fn batch_wait() -> std::time::Duration {
 }
 
 /// Merge popped `jobs` into the runner's persistent `all` batch, recording each
-/// job's `(n1, n2, kids)` counts, reply channel, and cleared `Batch` for
-/// recycling back to the originating worker thread.
+/// job's `(n1, n2, kids)` counts, reply sender, and cleared `(Batch, Outs)`
+/// buffers for zero-alloc output splitting and worker-thread recycling.
 fn merge_jobs(
     jobs: &mut Vec<Job>,
     sizes: &mut Vec<(usize, usize, usize)>,
-    txs: &mut Vec<SyncSender<Result<Outs>>>,
-    recycled: &mut Vec<Batch>,
+    txs: &mut Vec<ReplySender>,
+    recycled: &mut Vec<(Batch, Outs)>,
     all: &mut Batch,
 ) {
     sizes.clear();
@@ -1821,7 +2013,162 @@ fn merge_jobs(
     for mut j in jobs.drain(..) {
         txs.push(j.tx);
         all.append_from(&mut j.batch);
-        recycled.push(j.batch);
+        j.out.clear();
+        recycled.push((j.batch, j.out));
+    }
+}
+
+/// Slice merged runner outputs directly into each job's recycled `Outs`
+/// buffers and deliver them via `ReplySender` without per-job `Vec` allocs.
+fn split_outputs(
+    all: &Batch,
+    scratch: &mut RunScratch,
+    sizes: &[(usize, usize, usize)],
+    txs: &mut Vec<ReplySender>,
+    recycled: &mut Vec<(Batch, Outs)>,
+) {
+    let mut o1 = 0usize;
+    let mut o2 = 0usize;
+    let mut ok = 0usize;
+    let mut h_iter = scratch.out_h.drain(..);
+    for ((tx, (b, mut part)), &(m1, m2, mk)) in
+        txs.drain(..).zip(recycled.drain(..)).zip(sizes.iter())
+    {
+        part.clear();
+        part.v1.extend_from_slice(&scratch.out_v1[o1..o1 + m1]);
+        part.h.extend(h_iter.by_ref().take(m1));
+        part.logit
+            .extend_from_slice(&scratch.out_logit[ok..ok + mk]);
+        part.value
+            .extend_from_slice(&scratch.out_value[ok..ok + mk]);
+        part.kids_len
+            .extend_from_slice(&all.kids_len[o2..o2 + m2]);
+        part.v2.extend_from_slice(&scratch.out_v2[o2..o2 + m2]);
+        part.energy
+            .extend_from_slice(&scratch.out_energy[o2..o2 + m2]);
+        part.recycle = Some(b);
+        o1 += m1;
+        o2 += m2;
+        ok += mk;
+        tx.send(Ok(part));
+    }
+}
+
+/// Wait for and pop a non-empty batch of jobs from `q`, incrementing `q.busy`.
+/// Returns `false` when the queue is closed and drained.
+fn pop_batch_from_queue(q: &Queue, jobs: &mut Vec<Job>) -> bool {
+    jobs.clear();
+    let mut g = q.q.lock().unwrap_or_else(|p| p.into_inner());
+    loop {
+        while g.jobs.is_empty() {
+            if q.closed.load(Acquire) {
+                return false;
+            }
+            g.idle_waiters += 1;
+            g = q.cv.wait(g).unwrap_or_else(|p| p.into_inner());
+            g.idle_waiters -= 1;
+        }
+        let pipe = pipe_on();
+        let deadline = Instant::now() + if pipe { pipe_cap() } else { batch_wait() };
+        loop {
+            if g.jobs.is_empty() {
+                break;
+            }
+            let queued = g.queued_rows;
+            let now = Instant::now();
+            let wait_target = if pipe {
+                let busy = q.busy.load(Acquire);
+                let target = pipe_target(q, busy);
+                let why = if busy == 0 {
+                    // the GPU is idle: fire whatever is here
+                    Some(0)
+                } else if queued >= MAX_ROWS {
+                    Some(3)
+                } else if queued >= target {
+                    Some(1)
+                } else if now >= deadline {
+                    Some(2)
+                } else {
+                    None
+                };
+                if let Some(i) = why {
+                    PIPE_FIRES[i].fetch_add(1, Relaxed);
+                    break;
+                }
+                target
+            } else {
+                let target = min_rows();
+                if queued >= target || now >= deadline {
+                    break;
+                }
+                target
+            };
+            g.gather_waiters += 1;
+            g.gather_target = g.gather_target.min(wait_target);
+            g = q
+                .cv
+                .wait_timeout(g, deadline - now)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+            g.gather_waiters -= 1;
+            if g.gather_waiters == 0 {
+                g.gather_target = usize::MAX;
+            }
+        }
+        let (mut t1, mut t2) = (0, 0);
+        while let Some(j) = g.jobs.front() {
+            if !jobs.is_empty()
+                && (t1 + j.batch.n1 > MAX_ROWS || t2 + j.batch.n2() > MAX_ROWS)
+            {
+                break;
+            }
+            t1 += j.batch.n1;
+            t2 += j.batch.n2();
+            let popped = g.jobs.pop_front().expect("front");
+            g.queued_rows -= popped.batch.rows();
+            jobs.push(popped);
+        }
+        if jobs.is_empty() {
+            continue;
+        }
+        q.busy.fetch_add(1, AcqRel);
+        let wake_more = !g.jobs.is_empty() && (g.idle_waiters > 0 || g.gather_waiters > 0);
+        drop(g);
+        if wake_more {
+            q.cv.notify_one();
+        }
+        return true;
+    }
+}
+
+/// Update the adaptive wave estimate, release `q.busy`, and wake a gathering
+/// runner only if the lower busy count or wave allows it to fire now.
+fn finish_batch_on_queue(q: &Queue, enq0: u64) {
+    let wave = q.enq_rows.load(Relaxed).saturating_sub(enq0);
+    let w = q.wave16.load(Relaxed);
+    let nw = if w == 0 {
+        16 * wave
+    } else {
+        (15 * w + 16 * wave) / 16
+    };
+    q.wave16.store(nw, Relaxed);
+    PIPE_WAVE.store(nw / 16, Relaxed);
+    let prev_busy = q.busy.fetch_sub(1, AcqRel);
+    if pipe_on() {
+        let wake = {
+            let mut g = q.q.lock().unwrap_or_else(|p| p.into_inner());
+            if g.gather_waiters > 0 {
+                let busy = q.busy.load(Acquire);
+                let target = pipe_target(q, busy);
+                g.gather_target = g.gather_target.min(target);
+                busy == 0 || g.queued_rows >= target
+            } else {
+                prev_busy == 1 && !g.jobs.is_empty() && g.idle_waiters > 0
+            }
+        };
+        if wake {
+            q.cv.notify_all();
+        }
     }
 }
 
@@ -1835,77 +2182,16 @@ fn runner(
 ) {
     let mut jobs: Vec<Job> = Vec::new();
     let mut sizes: Vec<(usize, usize, usize)> = Vec::new();
-    let mut txs: Vec<SyncSender<Result<Outs>>> = Vec::new();
-    let mut recycled: Vec<Batch> = Vec::new();
+    let mut txs: Vec<ReplySender> = Vec::new();
+    let mut recycled: Vec<(Batch, Outs)> = Vec::new();
     let mut all = Batch::default();
     let mut scratch = RunScratch::default();
     loop {
-        jobs.clear();
-        {
-            let mut g = q.q.lock().unwrap_or_else(|p| p.into_inner());
-            while g.jobs.is_empty() {
-                if q.closed.load(Acquire) {
-                    // TensorRT sessions can abort the process at teardown
-                    // (see `ort_net::OrtNet`'s drop): leak the graphs'.
-                    forget(graphs.take());
-                    return;
-                }
-                g = q.cv.wait(g).unwrap_or_else(|p| p.into_inner());
-            }
-            let pipe = pipe_on();
-            let deadline = Instant::now() + if pipe { pipe_cap() } else { batch_wait() };
-            loop {
-                let queued = g.queued_rows;
-                let now = Instant::now();
-                if pipe {
-                    let busy = q.busy.load(Acquire);
-                    let target = match pipe_rows() {
-                        // the rows arriving during one call are shared by the sessions
-                        0 => {
-                            let per = (q.wave16.load(Relaxed) / 16) as usize
-                                / q.sessions.load(Relaxed).max(1);
-                            ((per as f64 * pipe_scale()) as usize).max(16)
-                        }
-                        r => r,
-                    };
-                    let why = if busy == 0 {
-                        // the GPU is idle: fire whatever is here
-                        Some(0)
-                    } else if queued >= MAX_ROWS {
-                        Some(3)
-                    } else if queued >= target {
-                        Some(1)
-                    } else if now >= deadline {
-                        Some(2)
-                    } else {
-                        None
-                    };
-                    if let Some(i) = why {
-                        PIPE_FIRES[i].fetch_add(1, Relaxed);
-                        break;
-                    }
-                } else if queued >= min_rows() || now >= deadline {
-                    break;
-                }
-                g =
-                    q.cv.wait_timeout(g, deadline - now)
-                        .unwrap_or_else(|p| p.into_inner())
-                        .0;
-            }
-            let (mut t1, mut t2) = (0, 0);
-            while let Some(j) = g.jobs.front() {
-                if !jobs.is_empty()
-                    && (t1 + j.batch.n1 > MAX_ROWS || t2 + j.batch.n2() > MAX_ROWS)
-                {
-                    break;
-                }
-                t1 += j.batch.n1;
-                t2 += j.batch.n2();
-                let popped = g.jobs.pop_front().expect("front");
-                g.queued_rows -= popped.batch.rows();
-                jobs.push(popped);
-            }
-            q.busy.fetch_add(1, AcqRel);
+        if !pop_batch_from_queue(q, &mut jobs) {
+            // TensorRT sessions can abort the process at teardown
+            // (see `ort_net::OrtNet`'s drop): leak the graphs'.
+            forget(graphs.take());
+            return;
         }
         let enq0 = q.enq_rows.load(Relaxed);
         let t0 = Instant::now();
@@ -1923,51 +2209,19 @@ fn runner(
                 let t2 = Instant::now();
                 RUN_PROF[4].fetch_add(1, Relaxed);
                 RUN_PROF[5].fetch_add(rows as u64, Relaxed);
-                let mut o1 = 0usize;
-                let mut o2 = 0usize;
-                let mut ok = 0usize;
-                let mut h_iter = scratch.out_h.drain(..);
-                let mut rec_iter = recycled.drain(..);
-                for (tx, &(m1, m2, mk)) in txs.drain(..).zip(sizes.iter()) {
-                    let part = Outs {
-                        v1: scratch.out_v1[o1..o1 + m1].to_vec(),
-                        h: h_iter.by_ref().take(m1).collect(),
-                        logit: scratch.out_logit[ok..ok + mk].to_vec(),
-                        value: scratch.out_value[ok..ok + mk].to_vec(),
-                        kids_len: all.kids_len[o2..o2 + m2].to_vec(),
-                        v2: scratch.out_v2[o2..o2 + m2].to_vec(),
-                        energy: scratch.out_energy[o2..o2 + m2].to_vec(),
-                        recycle: rec_iter.next(),
-                    };
-                    o1 += m1;
-                    o2 += m2;
-                    ok += mk;
-                    let _ = tx.send(Ok(part));
-                }
+                split_outputs(&all, &mut scratch, &sizes, &mut txs, &mut recycled);
                 RUN_PROF[2].fetch_add(t2.elapsed().as_nanos() as u64, Relaxed);
             }
             Err(err) => {
                 scratch.out_h.clear();
                 recycled.clear();
                 for tx in txs.drain(..) {
-                    let _ = tx.send(Err(anyhow!("{err}")));
+                    tx.send(Err(anyhow!("{err}")));
                 }
             }
         }
         // the call is done: a session waiting on a busy GPU may fire now; the rows that arrived during it are the wave
-        let wave = q.enq_rows.load(Relaxed).saturating_sub(enq0);
-        let w = q.wave16.load(Relaxed);
-        let nw = if w == 0 {
-            16 * wave
-        } else {
-            (15 * w + 16 * wave) / 16
-        };
-        q.wave16.store(nw, Relaxed);
-        PIPE_WAVE.store(nw / 16, Relaxed);
-        q.busy.fetch_sub(1, AcqRel);
-        if pipe_on() {
-            q.cv.notify_all();
-        }
+        finish_batch_on_queue(q, enq0);
     }
 }
 
@@ -2015,6 +2269,7 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
 
 struct PreparedBatch {
     batch: Batch,
+    out: Outs,
     live: Vec<usize>,
     hits: Vec<Option<ExpandOut>>,
     keys: Vec<Option<u128>>,
@@ -2055,7 +2310,10 @@ fn prepare_batch(
     value_prior_tau: f32,
     cache: Option<&T2Cache>,
 ) -> PreparedBatch {
-    let mut b = take_batch();
+    let BatchBundle {
+        batch: mut b,
+        out,
+    } = take_bundle();
     b.clear();
     b.slots = if lv { NET_SLOTS } else { SLOTS };
     // Tier-1 rows: the values asked for, then each turn start an
@@ -2213,11 +2471,37 @@ fn prepare_batch(
 
     PreparedBatch {
         batch: b,
+        out,
         live,
         hits,
         keys,
         computed,
     }
+}
+
+/// Queue `(batch, out)` on `q`, waking a runner only when one is idle (and no
+/// runner is already gathering) or a gathering runner's fire threshold is met.
+fn enqueue_on(q: &Queue, batch: Batch, out: Outs) -> Arc<ReplySlot> {
+    let (tx, slot) = ReplySlot::new();
+    let rows = batch.rows();
+    let wake = {
+        let mut g = q.q.lock().unwrap_or_else(|p| p.into_inner());
+        q.enq_rows.fetch_add(rows as u64, Relaxed);
+        g.queued_rows += rows;
+        g.jobs.push_back(Job { batch, out, tx });
+        if g.gather_waiters > 0 {
+            let busy = q.busy.load(Acquire);
+            (pipe_on() && busy == 0)
+                || g.queued_rows >= g.gather_target
+                || g.queued_rows >= MAX_ROWS
+        } else {
+            g.idle_waiters > 0
+        }
+    };
+    if wake {
+        q.cv.notify_one();
+    }
+    slot
 }
 
 impl OrtLatticeEval {
@@ -2306,18 +2590,9 @@ impl OrtLatticeEval {
         })
     }
 
-    /// Queue `batch` for a runner; its results arrive on the receiver.
-    fn enqueue(&self, batch: Batch) -> Receiver<Result<Outs>> {
-        let (tx, rx) = sync_channel(1);
-        let rows = batch.rows();
-        {
-            let mut g = self.queue.q.lock().unwrap_or_else(|p| p.into_inner());
-            self.queue.enq_rows.fetch_add(rows as u64, Relaxed);
-            g.queued_rows += rows;
-            g.jobs.push_back(Job { batch, tx });
-        }
-        self.queue.cv.notify_all();
-        rx
+    /// Queue `(batch, out)` for a runner; its results arrive on the reply slot.
+    fn enqueue(&self, batch: Batch, out: Outs) -> Arc<ReplySlot> {
+        enqueue_on(&self.queue, batch, out)
     }
 }
 
@@ -2338,6 +2613,7 @@ impl LatticeEval for OrtLatticeEval {
         let cache = self.cache.clone().filter(|_| T2_CACHE_ON.load(Relaxed));
         let PreparedBatch {
             batch: b,
+            out,
             live,
             hits,
             keys,
@@ -2350,66 +2626,41 @@ impl LatticeEval for OrtLatticeEval {
             self.value_prior_tau,
             cache.as_deref(),
         );
-        let rx = if b.rows() > 0 {
-            Some(self.enqueue(b))
+        let slot = if b.rows() > 0 {
+            Some(self.enqueue(b, out))
         } else {
-            recycle_batch(b);
+            recycle_bundle(b, out);
             None
         };
         let n_reqs = keys.len();
         let tau = self.value_prior_tau;
         let temp = self.prior_temp;
         let terminal: Vec<f32> = states.iter().map(|s| s.terminal_value()).collect();
-        // (2026-11-09, continuous batching) The receiver is shared with a readiness probe (try_recv), which keeps
-        // what it takes for the wait.
-        type Slot = (Option<Receiver<Result<Outs>>>, Option<Result<Outs>>);
-        let slot: Arc<Mutex<Slot>> = Arc::new(Mutex::new((rx, None)));
         let probe_slot = slot.clone();
-        let probe = move || {
-            let mut g = probe_slot.lock().unwrap_or_else(|p| p.into_inner());
-            if g.1.is_some() {
-                return true;
-            }
-            let got = match &g.0 {
-                None => return true,
-                Some(rx) => rx.try_recv(),
-            };
-            match got {
-                Ok(o) => {
-                    g.1 = Some(o);
-                    true
-                }
-                Err(TryRecvError::Empty) => false,
-                Err(TryRecvError::Disconnected) => true,
-            }
-        };
-        Ok(Pending::with_probe(move || {
-            let (rx, got) = {
-                let mut g = slot.lock().unwrap_or_else(|p| p.into_inner());
-                (g.0.take(), g.1.take())
-            };
-            let o = match (got, rx) {
-                (Some(r), _) => r?,
-                (None, Some(rx)) => rx
-                    .recv()
-                    .map_err(|_| anyhow!("lattice runner gone"))??,
-                (None, None) => Outs::default(),
-            };
-            let (outs, vals) = unpack(o, n_reqs, &computed, &terminal, &live, tau, temp);
-            if let Some(c) = &cache {
-                for (k, o) in keys.iter().zip(&outs) {
-                    if let Some(k) = k {
-                        c.put(*k, o, tau);
+        let probe = move || probe_slot.as_ref().is_none_or(|s| s.is_ready());
+        Ok(Pending::with_probe(
+            move || {
+                let o = match slot {
+                    Some(s) => s.recv()?,
+                    None => Outs::default(),
+                };
+                let (outs, vals) = unpack(o, n_reqs, &computed, &terminal, &live, tau, temp);
+                if let Some(c) = &cache {
+                    for (k, o) in keys.iter().zip(&outs) {
+                        if let Some(k) = k {
+                            c.put(*k, o, tau);
+                        }
                     }
                 }
-            }
-            let mut outs = outs.into_iter();
-            let all = hits
-                .into_iter()
-                .map(|h| h.unwrap_or_else(|| outs.next().expect("row")))
-                .collect();
-            Ok((all, vals))
-        }, probe))
+                let mut outs = outs.into_iter();
+                let all = hits
+                    .into_iter()
+                    .map(|h| h.unwrap_or_else(|| outs.next().expect("row")))
+                    .collect();
+                Ok((all, vals))
+            },
+            probe,
+        ))
     }
 }
 
@@ -2423,9 +2674,6 @@ fn unpack(
     value_prior_tau: f32,
     prior_temp: f32,
 ) -> (Vec<ExpandOut>, Vec<ValueOut>) {
-    if let Some(b) = o.recycle.take() {
-        recycle_batch(b);
-    }
     let mut at = 0usize;
     let mut out = Vec::with_capacity(n_reqs);
     for i in 0..n_reqs {
@@ -2458,6 +2706,12 @@ fn unpack(
             trunk: Some(o.h[j].clone()),
         };
     }
+    let rb = o.recycle.take();
+    if let Some(b) = rb {
+        recycle_bundle(b, o);
+    } else {
+        o.clear();
+    }
     (out, vals)
 }
 
@@ -2469,8 +2723,10 @@ mod tests {
     use std::mem::take;
     use std::process;
     use std::sync::atomic::Ordering::SeqCst;
+    use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
     use std::sync::Barrier;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::thread::sleep;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use crate::game::MinionsState;
     use crate::lview::LV_SPAWN_SKIP;
@@ -4476,12 +4732,16 @@ mod tests {
                             }
                             all_opt_keys.push((pb.batch.n1, pb.batch.n2(), pb.batch.kids_flat.len()));
                             ref_all.append(rb);
-                            let (tx, _rx) = sync_channel(1);
-                            opt_jobs.push(Job { batch: pb.batch, tx });
+                            let (tx, _rx) = ReplySlot::new();
+                            opt_jobs.push(Job {
+                                batch: pb.batch,
+                                out: pb.out,
+                                tx,
+                            });
                         } else {
                             // On pass 1 every trunk-bearing req must hit cache!
                             assert!(pb.hits.iter().any(Option::is_some));
-                            recycle_batch(pb.batch);
+                            recycle_bundle(pb.batch, pb.out);
                         }
                     }
                 }
@@ -4565,7 +4825,7 @@ mod tests {
                         kids_len: opt_all.kids_len.clone(),
                         v2: raw_v2.clone(),
                         energy: raw_en.clone(),
-                        recycle: recycled.pop(),
+                        recycle: recycled.pop().map(|(b, _)| b),
                     };
                     let (outs, vals) = unpack(o, n2, &comp, &term, &live_idx, tau, temp);
                     assert_eq!(outs.len(), n2);
@@ -4590,11 +4850,293 @@ mod tests {
                         at += k;
                     }
                 }
-                for b in recycled {
-                    recycle_batch(b);
+                for (b, o) in recycled {
+                    recycle_bundle(b, o);
                 }
             }
         }
+    }
+
+    #[test]
+    fn reply_slot_fast_blocking_and_drop_semantics() {
+        // 1) Fast path: send before recv, verify lock-free is_ready().
+        let (tx, slot) = ReplySlot::new();
+        assert!(!slot.is_ready());
+        let mut o = Outs::default();
+        o.v1.push(0.75);
+        o.v2.push(-0.25);
+        tx.send(Ok(o));
+        assert!(slot.is_ready());
+        let got = slot.recv().expect("fast path ok");
+        assert_eq!(got.v1, [0.75]);
+        assert_eq!(got.v2, [-0.25]);
+
+        // 2) Blocking path: worker blocks in recv(), runner sends from another thread.
+        let (tx, slot) = ReplySlot::new();
+        let slot_w = slot.clone();
+        let h = spawn(move || {
+            let mut o = Outs::default();
+            o.v2.extend_from_slice(&[1.25, -2.5]);
+            sleep(Duration::from_millis(5));
+            tx.send(Ok(o));
+        });
+        let got = slot_w.recv().expect("blocking path ok");
+        assert!(slot.is_ready());
+        assert_eq!(got.v2, [1.25, -2.5]);
+        h.join().unwrap();
+
+        // 3) Error delivery.
+        let (tx, slot) = ReplySlot::new();
+        tx.send(Err(anyhow!("synthetic failure")));
+        assert!(slot.is_ready());
+        let err = slot.recv().err().expect("expected error");
+        assert!(err.to_string().contains("synthetic failure"));
+
+        // 4) Drop of ReplySender without send wakes blocked recv() with runner-gone error.
+        let (tx, slot) = ReplySlot::new();
+        let h = spawn(move || {
+            sleep(Duration::from_millis(5));
+            drop(tx);
+        });
+        let err = slot.recv().err().expect("expected closed error");
+        assert!(slot.is_ready());
+        assert!(err.to_string().contains("lattice runner gone"));
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn batch_bundle_recycling_clears_trunks_and_reuses_capacity() {
+        // Drain TLS pool on this thread so the test starts deterministic.
+        BATCH_POOL.with(|p| p.borrow_mut().clear());
+
+        let tr: Trunk = vec![f16::from_f32(0.5); 64].into();
+        assert_eq!(Arc::strong_count(&tr), 1);
+
+        let BatchBundle { mut batch, out } = take_bundle();
+        batch.n1 = 1;
+        batch.ridx.extend_from_slice(&[1, 2, 3]);
+        batch.nidx.extend_from_slice(&[4, 5, 6]);
+        batch.kids_flat.extend_from_slice(&[10, 11, 12]);
+        batch.kids_len.push(3);
+        batch.trunk.push(TrunkSrc::Given(tr.clone()));
+        assert_eq!(Arc::strong_count(&tr), 2);
+
+        let (tx, slot) = ReplySlot::new();
+        let mut jobs = vec![Job { batch, out, tx }];
+        let mut sizes = Vec::new();
+        let mut txs = Vec::new();
+        let mut recycled = Vec::new();
+        let mut all = Batch::default();
+        merge_jobs(&mut jobs, &mut sizes, &mut txs, &mut recycled, &mut all);
+        all.trunk.clear();
+        assert_eq!(Arc::strong_count(&tr), 1);
+
+        let mut scratch = RunScratch::default();
+        scratch.out_v1 = vec![0.42];
+        scratch.out_h = vec![tr.clone()];
+        scratch.out_logit = vec![0.1, 0.2, 0.3];
+        scratch.out_value = vec![0.4, 0.5, 0.6];
+        scratch.out_v2 = vec![-0.1];
+        scratch.out_energy = vec![0.9];
+        assert_eq!(Arc::strong_count(&tr), 2);
+
+        split_outputs(&all, &mut scratch, &sizes, &mut txs, &mut recycled);
+        assert!(scratch.out_h.is_empty());
+        assert_eq!(Arc::strong_count(&tr), 2); // held only in ReplySlot's Outs
+
+        let o = slot.recv().expect("split ok");
+        let (outs, vals) = unpack(o, 1, &[None], &[0.0], &[], 0.0, 1.0);
+        assert_eq!(outs.len(), 1);
+        assert_eq!(vals.len(), 1);
+        assert_eq!(outs[0].logits, [0.1, 0.2, 0.3]);
+        assert_eq!(outs[0].values, [0.4, 0.5, 0.6]);
+        assert_eq!(outs[0].value, -0.1);
+        assert_eq!(outs[0].energy, 0.9);
+        // `unpack` recycled `(batch, out)` and cleared `out.h` -> zero Trunk Arc leaks!
+        assert_eq!(Arc::strong_count(&tr), 1);
+
+        // Next take_bundle() reuses the pooled capacities without re-allocating.
+        let reused = take_bundle();
+        assert!(reused.batch.ridx.capacity() >= 3);
+        assert!(reused.out.logit.capacity() >= 3);
+        assert!(reused.out.value.capacity() >= 3);
+        assert!(reused.out.h.is_empty());
+        assert!(reused.out.recycle.is_none());
+
+        // Oversized Outs are NOT retained in TLS, and trunks inside are still cleared.
+        let mut big_out = Outs::default();
+        big_out.logit.reserve(70_000);
+        big_out.h.push(tr.clone());
+        assert_eq!(Arc::strong_count(&tr), 2);
+        recycle_bundle(reused.batch, big_out);
+        assert_eq!(Arc::strong_count(&tr), 1);
+        BATCH_POOL.with(|p| assert!(p.borrow().is_empty()));
+    }
+
+    #[test]
+    fn pipe_target_and_concurrent_queue_stress() {
+        let q = Queue::default();
+        q.sessions.store(3, Relaxed);
+        // Simulate steady-state wave of 111 rows -> per = 111 / 3 = 37.
+        q.wave16.store(111 * 16, Relaxed);
+
+        // Default (min_rows=0, busy_min=0): exact legacy adaptive formula (37).
+        assert_eq!(pipe_target_with(&q, 0, 0, 0, 0), 37);
+        assert_eq!(pipe_target_with(&q, 1, 0, 0, 0), 37);
+        assert_eq!(pipe_target_with(&q, 2, 0, 0, 0), 37);
+
+        // With min_rows=64 and busy_min=128: busy=0 unaffected, busy=1 -> 64, busy>=2 -> 128.
+        assert_eq!(pipe_target_with(&q, 0, 0, 64, 128), 37);
+        assert_eq!(pipe_target_with(&q, 1, 0, 64, 128), 64);
+        assert_eq!(pipe_target_with(&q, 2, 0, 64, 128), 128);
+        assert_eq!(pipe_target_with(&q, 3, 0, 64, 128), 128);
+
+        // Fixed target still respects busy_min floor when busy >= 2.
+        assert_eq!(pipe_target_with(&q, 1, 96, 64, 128), 96);
+        assert_eq!(pipe_target_with(&q, 2, 96, 64, 128), 128);
+
+        // Verify finish_batch_on_queue lowers stale gather_target when wave/target drops.
+        {
+            let q2 = Queue::default();
+            q2.sessions.store(3, Relaxed);
+            q2.busy.store(2, Relaxed);
+            q2.wave16.store(300 * 16, Relaxed);
+            {
+                let mut g = q2.q.lock().unwrap();
+                g.gather_waiters = 1;
+                g.gather_target = 1000;
+            }
+            // enq0 == enq_rows -> wave=0 -> nw = 15/16 * 300*16 = 281*16 -> per = 93 < 1000.
+            finish_batch_on_queue(&q2, 0);
+            let g = q2.q.lock().unwrap();
+            assert!(g.gather_target < 1000, "gather_target should tighten on finish");
+        }
+
+        // Multi-threaded stress test exercising enqueue_on, pop_batch_from_queue,
+        // merge_jobs, split_outputs, finish_batch_on_queue, ReplySlot::is_ready/recv,
+        // and clean teardown with 3 runners + 8 workers.
+        let q = Arc::new(Queue::default());
+        q.sessions.store(3, Relaxed);
+        let empty_batches = Arc::new(AtomicUsize::new(0));
+        let total_batches = Arc::new(AtomicUsize::new(0));
+
+        let mut runners = Vec::new();
+        for _ in 0..3 {
+            let qc = q.clone();
+            let eb = empty_batches.clone();
+            let tb = total_batches.clone();
+            runners.push(spawn(move || {
+                let mut jobs = Vec::new();
+                let mut sizes = Vec::new();
+                let mut txs = Vec::new();
+                let mut recycled = Vec::new();
+                let mut all = Batch::default();
+                let mut scratch = RunScratch::default();
+                while pop_batch_from_queue(&qc, &mut jobs) {
+                    let enq0 = qc.enq_rows.load(Relaxed);
+                    if jobs.is_empty() {
+                        eb.fetch_add(1, Relaxed);
+                    }
+                    tb.fetch_add(1, Relaxed);
+                    merge_jobs(&mut jobs, &mut sizes, &mut txs, &mut recycled, &mut all);
+                    let n1 = all.n1;
+                    let n2 = all.n2();
+                    let nk = all.kids_flat.len();
+                    scratch.out_v1.resize(n1, 0.0);
+                    scratch.out_h.clear();
+                    for i in 0..n1 {
+                        scratch.out_v1[i] = all.rscal[i * N_SCALARS];
+                        let tr: Trunk = vec![f16::from_f32(all.rscal[i * N_SCALARS]); 4].into();
+                        scratch.out_h.push(tr);
+                    }
+                    scratch.out_logit.resize(nk, 0.0);
+                    scratch.out_value.resize(nk, 0.0);
+                    for i in 0..nk {
+                        scratch.out_logit[i] = all.kids_flat[i] as f32 * 0.5;
+                        scratch.out_value[i] = all.kids_flat[i] as f32 * 0.25;
+                    }
+                    scratch.out_v2.resize(n2, 0.0);
+                    scratch.out_energy.resize(n2, 0.0);
+                    for i in 0..n2 {
+                        scratch.out_v2[i] = all.nscal[i * N_SCALARS];
+                        scratch.out_energy[i] = -all.nscal[i * N_SCALARS];
+                    }
+                    all.trunk.clear();
+                    split_outputs(&all, &mut scratch, &sizes, &mut txs, &mut recycled);
+                    finish_batch_on_queue(&qc, enq0);
+                }
+            }));
+        }
+
+        let n_workers = 8usize;
+        let iters_per_worker = 250usize;
+        let mut workers = Vec::new();
+        for wid in 0..n_workers {
+            let qc = q.clone();
+            workers.push(spawn(move || {
+                // Keep 2 in-flight slots per worker (matching pipeline=2).
+                let mut inflight: Vec<(Arc<ReplySlot>, f32, usize)> = Vec::new();
+                for it in 0..iters_per_worker {
+                    let tag = (wid * 10_000 + it) as f32;
+                    let n_rows = 1 + (it % 4);
+                    let BatchBundle { mut batch, out } = take_bundle();
+                    batch.clear();
+                    batch.n1 = 1;
+                    batch.ridx.extend(repeat_n(0i32, MAX_ACTIVE));
+                    let mut rsc = [0f32; N_SCALARS];
+                    rsc[0] = tag;
+                    batch.rscal.extend_from_slice(&rsc);
+                    for r in 0..n_rows {
+                        batch.nidx.extend(repeat_n(0i32, MAX_ACTIVE));
+                        let mut nsc = [0f32; N_SCALARS];
+                        nsc[0] = tag + r as f32;
+                        batch.nscal.extend_from_slice(&nsc);
+                        batch.kids_flat.extend_from_slice(&[(r as i32) + 1, (r as i32) + 2]);
+                        batch.kids_len.push(2);
+                    }
+                    let slot = enqueue_on(&qc, batch, out);
+                    inflight.push((slot, tag, n_rows));
+                    if inflight.len() == 2 {
+                        // Poll readiness lock-free before draining oldest slot.
+                        let _ = inflight[0].0.is_ready();
+                        let (sl, tg, nr) = inflight.remove(0);
+                        let o = sl.recv().expect("worker recv");
+                        let comp = vec![None; nr];
+                        let (outs, vals) = unpack(o, nr, &comp, &[0.0], &[0], 0.0, 1.0);
+                        assert_eq!(vals[0].v.to_bits(), tg.to_bits());
+                        assert_eq!(outs.len(), nr);
+                        for (r, eo) in outs.iter().enumerate() {
+                            let want = tg + r as f32;
+                            assert_eq!(eo.value.to_bits(), want.to_bits());
+                            assert_eq!(eo.energy.to_bits(), (-want).to_bits());
+                            assert_eq!(eo.logits, [(r as f32 + 1.0) * 0.5, (r as f32 + 2.0) * 0.5]);
+                            assert_eq!(eo.values, [(r as f32 + 1.0) * 0.25, (r as f32 + 2.0) * 0.25]);
+                        }
+                    }
+                }
+                for (sl, tg, nr) in inflight {
+                    let o = sl.recv().expect("worker drain recv");
+                    let comp = vec![None; nr];
+                    let (outs, vals) = unpack(o, nr, &comp, &[0.0], &[0], 0.0, 1.0);
+                    assert_eq!(vals[0].v.to_bits(), tg.to_bits());
+                    assert_eq!(outs.len(), nr);
+                }
+            }));
+        }
+
+        for w in workers {
+            w.join().unwrap();
+        }
+        {
+            let _g = q.q.lock().unwrap_or_else(|p| p.into_inner());
+            q.closed.store(true, Release);
+        }
+        q.cv.notify_all();
+        for r in runners {
+            r.join().unwrap();
+        }
+        assert_eq!(empty_batches.load(Relaxed), 0);
+        assert!(total_batches.load(Relaxed) > 0);
     }
 
     #[test]
@@ -4636,7 +5178,7 @@ mod tests {
             for _ in 0..iters {
                 let pb = prepare_batch(&reqs, &states, true, lv2, 0.0, None);
                 sink = sink.wrapping_add(pb.batch.nidx.len() as u64 + pb.batch.kids_flat.len() as u64);
-                recycle_batch(pb.batch);
+                recycle_bundle(pb.batch, pb.out);
             }
             let d_opt = t1.elapsed();
             eprintln!(
@@ -4677,7 +5219,7 @@ mod tests {
             }
         };
 
-        // 2) Single-threaded ABBA merge + tier-2 inputs (144 rows, 128 distinct trunks = 1.2 MB).
+        // 2) Single-threaded ABBA merge + tier-2 inputs + split/ReplySlot (144 rows, 128 distinct trunks).
         let rounds = 400usize;
         let mut sink = 0u64;
         let mut ref_merge_ns = 0u128;
@@ -4685,29 +5227,53 @@ mod tests {
         let mut opt_merge_ns = 0u128;
         let mut opt_t2in_ns = 0u128;
         let mut opt_direct_ns = 0u128;
+        let mut ref_split_ns = 0u128;
+        let mut opt_split_ns = 0u128;
         let mut all = Batch::default();
         let mut scratch = RunScratch::default();
         let mut jobs: Vec<Job> = Vec::with_capacity(n_workers);
         let mut sizes = Vec::with_capacity(n_workers);
         let mut txs = Vec::with_capacity(n_workers);
-        let mut recycled = Vec::with_capacity(n_workers);
-        let mut pool: Vec<Batch> = (0..n_workers).map(|_| Batch::default()).collect();
+        let mut recycled: Vec<(Batch, Outs)> = Vec::with_capacity(n_workers);
+        let mut pool: Vec<(Batch, Outs)> = (0..n_workers)
+            .map(|_| (Batch::default(), Outs::default()))
+            .collect();
         let mut fake_pin = vec![f16::ZERO; n_roots * hw];
 
         // Warmup once so persistent buffers reach steady-state capacity.
+        let mut warm_slots = Vec::with_capacity(n_workers);
         for w in 0..n_workers {
-            fill_opt_job(&mut pool[w], w, 0);
-            let (tx, _rx) = sync_channel(1);
+            fill_opt_job(&mut pool[w].0, w, 0);
+            let (tx, sl) = ReplySlot::new();
+            warm_slots.push(sl);
             jobs.push(Job {
-                batch: take(&mut pool[w]),
+                batch: take(&mut pool[w].0),
+                out: take(&mut pool[w].1),
                 tx,
             });
         }
         merge_jobs(&mut jobs, &mut sizes, &mut txs, &mut recycled, &mut all);
         let _ = prepare_t2_indices(&all, true, &mut scratch).unwrap();
         materialize_t2_h(&all, c, true, &mut scratch);
+        let nk_tot = all.kids_flat.len();
+        let n2_tot = all.n2();
+        scratch.out_v1.clear();
+        scratch.out_h.clear();
+        scratch.out_logit.resize(nk_tot, 0.25);
+        scratch.out_value.resize(nk_tot, 0.5);
+        scratch.out_v2.resize(n2_tot, 0.1);
+        scratch.out_energy.resize(n2_tot, -0.1);
+        split_outputs(&all, &mut scratch, &sizes, &mut txs, &mut recycled);
+        pool.clear();
+        for sl in warm_slots {
+            let mut o = sl.recv().unwrap();
+            let b = o.recycle.take().unwrap();
+            o.clear();
+            pool.push((b, o));
+        }
         all.trunk.clear();
-        pool = recycled.drain(..).collect();
+
+        type LegacySlot = (Option<Receiver<Result<Outs>>>, Option<Result<Outs>>);
 
         for round in 0..rounds {
             let ref_first = (round & 1) == 0;
@@ -4727,12 +5293,57 @@ mod tests {
                     sink = sink.wrapping_add(
                         kid.len() as u64 + h.len() as u64 + hidx.len() as u64,
                     );
+
+                    // Legacy split + sync_channel + Arc<Mutex<Slot>> probe + recv (channel setup excluded to match opt).
+                    let mut legacy_txs = Vec::with_capacity(n_workers);
+                    let mut legacy_slots: Vec<Arc<Mutex<LegacySlot>>> =
+                        Vec::with_capacity(n_workers);
+                    for _ in 0..n_workers {
+                        let (tx, rx) = sync_channel::<Result<Outs>>(1);
+                        legacy_txs.push(tx);
+                        legacy_slots.push(Arc::new(Mutex::new((Some(rx), None))));
+                    }
+                    let ts = Instant::now();
+                    let mut o2 = 0usize;
+                    let mut ok = 0usize;
+                    for (tx, &(_, m2, mk)) in legacy_txs.drain(..).zip(sizes.iter()) {
+                        let part = Outs {
+                            v1: Vec::new(),
+                            h: Vec::new(),
+                            logit: scratch.out_logit[ok..ok + mk].to_vec(),
+                            value: scratch.out_value[ok..ok + mk].to_vec(),
+                            kids_len: all.kids_len[o2..o2 + m2].to_vec(),
+                            v2: scratch.out_v2[o2..o2 + m2].to_vec(),
+                            energy: scratch.out_energy[o2..o2 + m2].to_vec(),
+                            recycle: None,
+                        };
+                        o2 += m2;
+                        ok += mk;
+                        let _ = tx.send(Ok(part));
+                    }
+                    for sl in &legacy_slots {
+                        let mut g = sl.lock().unwrap();
+                        if g.1.is_none() {
+                            if let Some(rx) = &g.0 {
+                                match rx.try_recv() {
+                                    Ok(o) => g.1 = Some(o),
+                                    Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => {}
+                                }
+                            }
+                        }
+                        if let Some(Ok(o)) = g.1.take() {
+                            sink = sink.wrapping_add(o.logit.len() as u64);
+                        }
+                    }
+                    ref_split_ns += ts.elapsed().as_nanos();
                 } else {
                     jobs.clear();
-                    for (w, mut b) in pool.drain(..).enumerate() {
+                    let mut opt_slots = Vec::with_capacity(n_workers);
+                    for (w, (mut b, o)) in pool.drain(..).enumerate() {
                         fill_opt_job(&mut b, w, round);
-                        let (tx, _rx) = sync_channel(1);
-                        jobs.push(Job { batch: b, tx });
+                        let (tx, sl) = ReplySlot::new();
+                        opt_slots.push(sl);
+                        jobs.push(Job { batch: b, out: o, tx });
                     }
                     let tm = Instant::now();
                     merge_jobs(&mut jobs, &mut sizes, &mut txs, &mut recycled, &mut all);
@@ -4760,8 +5371,20 @@ mod tests {
                     sink =
                         sink.wrapping_add(t2 as u64 + nh2 as u64 + fake_pin[0].to_bits() as u64);
 
+                    // Zero-alloc split_outputs + ReplySlot lock-free probe + recv + recycle.
+                    let ts = Instant::now();
+                    split_outputs(&all, &mut scratch, &sizes, &mut txs, &mut recycled);
+                    for sl in opt_slots {
+                        debug_assert!(sl.is_ready());
+                        let mut o = sl.recv().unwrap();
+                        sink = sink.wrapping_add(o.logit.len() as u64);
+                        let b = o.recycle.take().unwrap();
+                        o.clear();
+                        pool.push((b, o));
+                    }
+                    opt_split_ns += ts.elapsed().as_nanos();
+
                     all.trunk.clear();
-                    pool.append(&mut recycled);
                 }
             }
         }
@@ -4779,8 +5402,14 @@ mod tests {
             opt_direct_ns as f64 / 1e3 / rounds as f64,
             ref_t2in_ns as f64 / opt_direct_ns.max(1) as f64,
         );
+        eprintln!(
+            "1-thread ABBA split+ReplySlot+probe (16 jobs / 144 rows): ref {:.1} us -> opt {:.1} us ({:.2}x)",
+            ref_split_ns as f64 / 1e3 / rounds as f64,
+            opt_split_ns as f64 / 1e3 / rounds as f64,
+            ref_split_ns as f64 / opt_split_ns.max(1) as f64,
+        );
 
-        // 3) Contended 16-worker heap-churn ABBA bench (reproduces gen 1368 mimalloc storm!).
+        // 3) Contended 16-worker heap-churn ABBA bench (reproduces gen 1368/1427 mimalloc storm!).
         let stop = Arc::new(AtomicBool::new(false));
         let bar = Arc::new(Barrier::new(17));
         let mut churners = Vec::new();
@@ -4811,8 +5440,10 @@ mod tests {
         let cr = 200usize;
         let mut c_ref_merge = 0u128;
         let mut c_ref_t2in = 0u128;
+        let mut c_ref_split = 0u128;
         let mut c_opt_merge = 0u128;
         let mut c_opt_t2in = 0u128;
+        let mut c_opt_split = 0u128;
         for round in 0..cr {
             let ref_first = (round & 1) == 0;
             for step in 0..2 {
@@ -4831,12 +5462,56 @@ mod tests {
                     sink = sink.wrapping_add(
                         kid.len() as u64 + h.len() as u64 + hidx.len() as u64,
                     );
+
+                    let mut legacy_txs = Vec::with_capacity(n_workers);
+                    let mut legacy_slots: Vec<Arc<Mutex<LegacySlot>>> =
+                        Vec::with_capacity(n_workers);
+                    for _ in 0..n_workers {
+                        let (tx, rx) = sync_channel::<Result<Outs>>(1);
+                        legacy_txs.push(tx);
+                        legacy_slots.push(Arc::new(Mutex::new((Some(rx), None))));
+                    }
+                    let ts = Instant::now();
+                    let mut o2 = 0usize;
+                    let mut ok = 0usize;
+                    for (tx, &(_, m2, mk)) in legacy_txs.drain(..).zip(sizes.iter()) {
+                        let part = Outs {
+                            v1: Vec::new(),
+                            h: Vec::new(),
+                            logit: scratch.out_logit[ok..ok + mk].to_vec(),
+                            value: scratch.out_value[ok..ok + mk].to_vec(),
+                            kids_len: all.kids_len[o2..o2 + m2].to_vec(),
+                            v2: scratch.out_v2[o2..o2 + m2].to_vec(),
+                            energy: scratch.out_energy[o2..o2 + m2].to_vec(),
+                            recycle: None,
+                        };
+                        o2 += m2;
+                        ok += mk;
+                        let _ = tx.send(Ok(part));
+                    }
+                    for sl in &legacy_slots {
+                        let mut g = sl.lock().unwrap();
+                        if g.1.is_none() {
+                            if let Some(rx) = &g.0 {
+                                match rx.try_recv() {
+                                    Ok(o) => g.1 = Some(o),
+                                    Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => {}
+                                }
+                            }
+                        }
+                        if let Some(Ok(o)) = g.1.take() {
+                            sink = sink.wrapping_add(o.logit.len() as u64);
+                        }
+                    }
+                    c_ref_split += ts.elapsed().as_nanos();
                 } else {
                     jobs.clear();
-                    for (w, mut b) in pool.drain(..).enumerate() {
+                    let mut opt_slots = Vec::with_capacity(n_workers);
+                    for (w, (mut b, o)) in pool.drain(..).enumerate() {
                         fill_opt_job(&mut b, w, round);
-                        let (tx, _rx) = sync_channel(1);
-                        jobs.push(Job { batch: b, tx });
+                        let (tx, sl) = ReplySlot::new();
+                        opt_slots.push(sl);
+                        jobs.push(Job { batch: b, out: o, tx });
                     }
                     let tm = Instant::now();
                     merge_jobs(&mut jobs, &mut sizes, &mut txs, &mut recycled, &mut all);
@@ -4848,8 +5523,19 @@ mod tests {
                     c_opt_t2in += tp.elapsed().as_nanos();
                     sink = sink.wrapping_add(t as u64 + scratch.h.len() as u64 + nh as u64);
 
+                    let ts = Instant::now();
+                    split_outputs(&all, &mut scratch, &sizes, &mut txs, &mut recycled);
+                    for sl in opt_slots {
+                        debug_assert!(sl.is_ready());
+                        let mut o = sl.recv().unwrap();
+                        sink = sink.wrapping_add(o.logit.len() as u64);
+                        let b = o.recycle.take().unwrap();
+                        o.clear();
+                        pool.push((b, o));
+                    }
+                    c_opt_split += ts.elapsed().as_nanos();
+
                     all.trunk.clear();
-                    pool.append(&mut recycled);
                 }
             }
         }
@@ -4868,6 +5554,12 @@ mod tests {
             c_ref_t2in as f64 / 1e3 / cr as f64,
             c_opt_t2in as f64 / 1e3 / cr as f64,
             c_ref_t2in as f64 / c_opt_t2in.max(1) as f64,
+        );
+        eprintln!(
+            "16-worker-churn ABBA split+ReplySlot+probe (16 jobs / 144 rows): ref {:.1} us -> opt {:.1} us ({:.2}x)",
+            c_ref_split as f64 / 1e3 / cr as f64,
+            c_opt_split as f64 / 1e3 / cr as f64,
+            c_ref_split as f64 / c_opt_split.max(1) as f64,
         );
         black_box(sink);
     }
