@@ -4379,7 +4379,10 @@ fn req_is_t1(tasks: &[Task], ti: usize, r: &Req, all: bool, trunks: bool) -> boo
     match r {
         Req::T1Value { n, .. } => all || *n != NONE,
         Req::LatValue { .. } => all,
-        Req::Expand { t1, .. } => trunks && lat_of(&tasks[ti], *t1).trunk.is_none(),
+        // Only defer `Task::Search` (`t1 != NONE`) trunk-less expands, where Tier1 sets
+        // `busy = true`; `Task::Opening` (`t1 == NONE`) uses `ensure_expanded` without
+        // `busy` and would otherwise re-emit duplicate expands every round until overflow.
+        Req::Expand { t1, .. } => trunks && *t1 != NONE && lat_of(&tasks[ti], *t1).trunk.is_none(),
     }
 }
 
@@ -5765,7 +5768,7 @@ mod tests {
     use crate::lattice::tests::HashLatticeEval;
     use crate::lattice::{
         ExpandOut, ExpandReq, Key, LatticeEval, Pending, RootedParams, ValueOut, WalkParams,
-        INHERIT_STATS,
+        INHERIT_STATS, NONE,
     };
     use crate::selfplay::random_opening;
     use rand::SeedableRng;
@@ -6511,6 +6514,9 @@ mod tests {
         let ex = Req::Expand { t1: 0, n: 0 };
         assert!(!req_is_t1(&tasks, 0, &ex, true, false));
         assert!(req_is_t1(&tasks, 0, &ex, true, true));
+        // Non-Search tasks (`t1 == NONE`, e.g. Task::Opening refill) must never be deferred.
+        let open_ex = Req::Expand { t1: NONE, n: 0 };
+        assert!(!req_is_t1(&tasks, 0, &open_ex, true, true));
         if let Task::Search { t1, .. } = &mut tasks[0] {
             t1.lattice_mut(0).trunk = Some(Arc::from([f16::from_f32(0.0); 4]));
         }
