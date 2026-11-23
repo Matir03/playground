@@ -291,7 +291,7 @@ export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.615}
 # Optional floor on generation numbers included in training windows (0 = no floor).
 DATA_MIN_GEN=${DATA_MIN_GEN:-0}
 mkdir -p $D/data $D/nets $D/explorer
-rm -f $D/gate.lock $D/evals.lock $D/training.busy
+rm -f $D/gate.lock $D/evals.lock $D/training.busy $D/gate.busy
 if [ ! -f $D/nets/gen0/meta.json ]; then
   echo "=== gen 0: steps gen 537 + lt1 tier 2 ($(date +%T))"
   $PY python/minions_lattice_learner.py --export-only --t1 $S537/net.pt --t1-arch $T1_ARCH --init $D/seed/lt1_t2.pt --arch $T2_ARCH --out $D/nets/gen0 > $D/nets/gen0.train.log 2>&1 || { tail $D/nets/gen0.train.log; exit 1; }
@@ -572,8 +572,11 @@ while [ ! -f $D/STOP ]; do
     (
       touch $D/training.busy
       train_gen $lagged || { rm -f $D/training.busy; exit 1; }
+      if [ "${GATE_SYNC:-0}" = 1 ] && [ $(( lagged % ${GATE_EVERY:-12} )) = 0 ] && [ ! -f $D/evals.lock ]; then
+        touch $D/gate.busy
+      fi
       rm -f $D/training.busy
-      if [ "${SHADOW:-0}" = 1 ]; then shadow_gen $lagged || exit 1; fi
+      if [ "${SHADOW:-0}" = 1 ]; then shadow_gen $lagged || { rm -f $D/gate.busy; exit 1; }; fi
       # Evals run detached (featured games, then the gate): self-play and
       # training go on with the current champion, and a promotion applies
       # from the generation after the gate ends. One eval job at a time
@@ -584,8 +587,22 @@ while [ ! -f $D/STOP ]; do
       # games (gate.sh); the separate featured matches and the ladder are
       # retired. A gate due while another still runs is skipped, not queued
       # (three stale gates had queued up behind slow ones).
+      # 2026-11-23: GATE_SYNC=1 runs the gate synchronously while holding
+      # $D/gate.busy so self-play waits. With LATTICE_SESSIONS=3 + CUDA graphs
+      # (~4.5 GB VRAM), a concurrent two-net steps-match (~3.5 GB) fills the
+      # 8 GB card and slows both ~30x; uncontended 64g takes ~5 min every 12 gens.
       if [ $(( lagged % ${GATE_EVERY:-12} )) = 0 ]; then
-        if [ ! -f $D/evals.lock ]; then
+        if [ "${GATE_SYNC:-0}" = 1 ]; then
+          if [ ! -f $D/evals.lock ]; then
+            echo $lagged > $D/evals.lock
+            echo "  evals: gen $lagged gate synchronous ($(date +%T))"
+            gate_gen $lagged >> $D/cycle.log 2>&1
+            rm -f $D/evals.lock
+          else
+            echo "  evals: gen $lagged gate skipped (gen $(cat $D/evals.lock) still evaluating)"
+          fi
+          rm -f $D/gate.busy
+        elif [ ! -f $D/evals.lock ]; then
           echo $lagged > $D/evals.lock
           ( gate_gen $lagged; rm -f $D/evals.lock ) >> $D/cycle.log 2>&1 &
           echo "  evals: gen $lagged gate in the background ($(date +%T))"
@@ -603,11 +620,10 @@ while [ ! -f $D/STOP ]; do
     ) > $D/nets/gen$lagged.cycle.out 2>&1 &
     lagpid=$!
   fi
-  # Training never shares the GPU with self-play (2026-10-13): together they
-  # filled the 8 GB card (the learner holds its whole window on the GPU) and
-  # the GPU reset 3 times in 5 min. Self-play waits for the learner.
+  # Training (and synchronous gates when GATE_SYNC=1) never share the GPU with
+  # self-play: together they fill the 8 GB card (thrashing ~30x or resetting).
   sleep 2
-  while [ -f $D/training.busy ]; do sleep 2; done
+  while [ -f $D/training.busy ] || [ -f $D/gate.busy ]; do sleep 2; done
   if [ ! -f $POOL ]; then refill $spnet $f ${POOL_MIN:-4096}; fi
   for try in 1 2; do
     rm -rf $D/data/gen$gen
