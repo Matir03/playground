@@ -741,6 +741,11 @@ pub struct T1Node {
     /// Per-parent incremental caches for child dedup, priors, energies,
     /// selection/mutation SoA, fractional discovery weights, and power-mean.
     cache: Option<Box<ChildCache>>,
+    /// `Tier1::visits_done` when this node was last backed up or given a lattice
+    /// (for cold interior lattice compaction).
+    last_visit: u32,
+    /// True after [`Lattice::compact_cold`] has freed this interior node's rebuildable caches.
+    compacted: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1232,6 +1237,8 @@ pub struct Tier1 {
     lazy_parents: Vec<u32>,
     /// Root-only per-Core reserve pool (`T1Params::core_pool`).
     core_pool: Option<CorePoolState>,
+    /// `visits_done` at the last cold interior lattice compaction sweep.
+    last_compact_at: u32,
 }
 
 /// Fast lock-free check for whether `LATTICE_DUMP_WIDEN` is enabled.
@@ -1449,6 +1456,8 @@ impl Tier1 {
                 lazy_p: 0.0,
                 lazy_pow: 0.0,
                 cache: None,
+                last_visit: 0,
+                compacted: false,
             }],
             params,
             stats: T1Stats::default(),
@@ -1473,6 +1482,7 @@ impl Tier1 {
             sd_lut,
             lazy_parents: Vec::new(),
             core_pool: None,
+            last_compact_at: 0,
         }
     }
 
@@ -1614,7 +1624,12 @@ impl Tier1 {
         r.option = false;
         r.pending = 0;
         r.widening = 0;
+        r.compacted = false;
+        if let Some(l) = r.lattice.as_mut() {
+            l.post_cache_cap = 4096;
+        }
         self.nodes = nodes;
+        self.last_compact_at = self.visits_done;
         self.root_pending = false;
         self.root_at = 0;
         self.root_dead = false;
@@ -2883,6 +2898,8 @@ impl Tier1 {
             nd.w += wt * v;
             nd.short += 1.0 - wt;
             nd.log.push((g, v as f32));
+            nd.last_visit = g;
+            nd.compacted = false;
             self.sync_child(t);
             v = 1.0 - v;
         }
@@ -2918,6 +2935,26 @@ impl Tier1 {
         };
         buf.extend_from_slice(path);
         self.recent.push_back((buf, 1.0 - v));
+        if g >= self.last_compact_at.saturating_add(64) {
+            self.sweep_cold_interior_lattices(g);
+        }
+    }
+
+    /// Compact cold interior lattices (`t != 0`) that have had no visits for at least
+    /// `64 + 4 * nd.n` (capped at `256`) root visits and have zero in-flight visits or widenings.
+    fn sweep_cold_interior_lattices(&mut self, now: u32) {
+        self.last_compact_at = now;
+        for nd in self.nodes.iter_mut().skip(1) {
+            if !nd.compacted && nd.widening == 0 && nd.inflight == 0 {
+                let cooldown = 64u32.saturating_add(nd.n.saturating_mul(4)).min(256);
+                if now.saturating_sub(nd.last_visit) >= cooldown {
+                    if let Some(l) = nd.lattice.as_mut() {
+                        l.compact_cold();
+                        nd.compacted = true;
+                    }
+                }
+            }
+        }
     }
 
     /// Recompute node `t`'s power-mean value from its children's
@@ -4618,6 +4655,7 @@ impl Tier1 {
         let sn = &l.nodes[sink as usize];
         let sn_val = sn.value;
         let sn_energy = sn.energy;
+        let sn_trunk = l.sink_trunk(sink);
         let sn_logp = l.sink_logp(sink);
         let lat_descents = l.stats.descents;
         let prefix = l.sink_prefixes(&[], sink);
@@ -4642,7 +4680,7 @@ impl Tier1 {
             // Its creation is part of the visit backed up next.
             log: vec![(self.visits_done + 1, v)],
             widening: 0,
-            trunk: sn.trunk.clone(),
+            trunk: sn_trunk,
             option: false,
             pending: 0,
             inflight: 0,
@@ -4661,6 +4699,8 @@ impl Tier1 {
             lazy_p: 0.0,
             lazy_pow: 0.0,
             cache: None,
+            last_visit: self.visits_done,
+            compacted: false,
         };
         let (sel_q_p, mut_q_p, mut_sd, denom) = self.child_sel_vals(&node);
         let need_pos = self.nodes[t as usize]
@@ -5399,7 +5439,9 @@ impl Tier1 {
                 let mut l = if t == 0 {
                     Lattice::new(nd.state.clone())?
                 } else {
-                    Lattice::new_unpooled(nd.state.clone())?
+                    let mut il = Lattice::new_unpooled(nd.state.clone())?;
+                    il.post_cache_cap = 128;
+                    il
                 };
                 l.random_order = self.params.random_order;
                 l.quick = self.params.quick;
@@ -5436,6 +5478,8 @@ impl Tier1 {
                 }
                 l.trunk = self.nodes[t as usize].trunk.take();
                 self.nodes[t as usize].lattice = Some(l);
+                self.nodes[t as usize].last_visit = self.visits_done;
+                self.nodes[t as usize].compacted = false;
             }
             if t == 0 && self.params.core_pool {
                 if let Some(cand) = self.try_promote_core_pool() {
@@ -7553,7 +7597,7 @@ mod tests {
     use super::*;
     use crate::game::MinionsState;
     use crate::lattice::tests::HashLatticeEval;
-    use crate::lattice::{ExpandOut, PROF, SCANS, SCAN_VISITED, SCAN_WHY};
+    use crate::lattice::{necro_kill, ExpandOut, LNode, PROF, SCANS, SCAN_VISITED, SCAN_WHY, ST_EVICT};
     use crate::selfplay::random_opening;
     use crate::tally;
     use rand::SeedableRng;
@@ -9135,6 +9179,8 @@ mod tests {
                 lazy_p: 0.0,
                 lazy_pow: 0.0,
                 cache: None,
+                last_visit: 0,
+                compacted: false,
             };
             nd.n = 1;
             let id = t.nodes.len() as u32;
@@ -10543,6 +10589,159 @@ mod tests {
         }
     }
 
+    /// Production `gen1427` `N1=4000` (`dc=4, cpool=1, cpcs=2.5, cpew=0.025, bp=16, fv=2,
+    /// fmut3, quickp, rp=0.25, rl=2, take=1`) CPU benchmark, full `Lattice::mem()` + `mem_extra()`
+    /// accounting (root vs interior split), and deterministic bit-exact parity hash.
+    #[test]
+    #[ignore]
+    fn tier1_prod_4000_dc4_perf_and_parity() {
+        let mut rng = ChaCha8Rng::seed_from_u64(1427);
+        let openings: Vec<MinionsState> = [10u32, 14, 18]
+            .into_iter()
+            .map(|turns| random_opening(turns, 1.0884, &mut rng).0)
+            .collect();
+        let visits: u32 = env::var("PROD_N1")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4000);
+        let params = T1Params {
+            pw_c: 16.0,
+            pw_alpha: 0.5,
+            pw_c_deep: 4.0,
+            core_pool: true,
+            core_pool_c: 2.5,
+            core_pool_ew: 0.025,
+            backup_p: 16.0,
+            value_prior_tau: 100.0,
+            quick: true,
+            quick_visited_plain: true,
+            reuse_p: 0.25,
+            reuse_level: 2,
+            t2_take: true,
+            ply_dedup: true,
+            kill_reuse_dead: true,
+            combat_split: true,
+            t2_exp_credit: 1,
+            t2_keep_taken_returns: true,
+            pri_denom_cap: 256.0,
+            frac_visits: 2,
+            frac_temp: 1.0,
+            mutant_p: 0.5,
+            mutant_fast: true,
+            mutant_guide_temp: 1.5,
+            ..T1Params::default()
+        };
+        tally::flush();
+        let p0: [u64; 5] = [
+            PROF[0].load(Relaxed),
+            PROF[1].load(Relaxed),
+            PROF[2].load(Relaxed),
+            PROF[3].load(Relaxed),
+            PROF[4].load(Relaxed),
+        ];
+        let ev0: [u64; 4] = [
+            ST_EVICT[0].load(Relaxed),
+            ST_EVICT[1].load(Relaxed),
+            ST_EVICT[2].load(Relaxed),
+            ST_EVICT[3].load(Relaxed),
+        ];
+        let mut dig = DefaultHasher::new();
+        let mut mem_tot = [0.0f64; 28];
+        let mut mem_root = [0.0f64; 28];
+        let mut ex_tot = [0usize; 4];
+        let mut ex_root = [0usize; 4];
+        let mut trees = Vec::with_capacity(openings.len());
+        let t0 = Instant::now();
+        for (oi, pos) in openings.iter().enumerate() {
+            let mut t = Tier1::new(StepState::begin(pos, 7 + oi as u64), params.clone());
+            t.run_inflight(&HashLatticeEval, visits, 16).unwrap();
+            t.nodes.len().hash(&mut dig);
+            for (ni, nd) in t.nodes.iter().enumerate() {
+                nd.state.base.key().hash(&mut dig);
+                nd.state.flipped.hash(&mut dig);
+                nd.n.hash(&mut dig);
+                nd.w.to_bits().hash(&mut dig);
+                nd.pm.map(f64::to_bits).hash(&mut dig);
+                nd.sink.hash(&mut dig);
+                nd.children.len().hash(&mut dig);
+                if let Some(l) = &nd.lattice {
+                    l.mem(&mut mem_tot);
+                    let e = l.mem_extra();
+                    for i in 0..4 {
+                        ex_tot[i] += e[i];
+                    }
+                    if ni == 0 {
+                        l.mem(&mut mem_root);
+                        for i in 0..4 {
+                            ex_root[i] += e[i];
+                        }
+                    }
+                }
+            }
+            trees.push(t);
+        }
+        let el = t0.elapsed().as_secs_f64();
+        tally::flush();
+        let pr = |i: usize| (PROF[i].load(Relaxed) - p0[i]) as f64 / 1e9;
+        let mb = |v: f64| v / (1024.0 * 1024.0);
+        // True heap total excludes `kids` (3), `wit_ex` (4), `parents` (5) which live inside `arena` (12).
+        let heap_of = |m: &[f64; 28]| {
+            mb(m[0] + m[1] + m[2] + m[6] + m[7] + m[8] + m[9] + m[10] + m[11] + m[12] + m[13] + m[14])
+        };
+        let total_heap = heap_of(&mem_tot);
+        let root_heap = heap_of(&mem_root);
+        let inter_heap = total_heap - root_heap;
+        eprintln!(
+            "prod_4000_dc4 (N1={visits}, {} pos): wall={el:.3}s prep={:.3}s stats={:.3}s child={:.3}s | digest={:016x}",
+            openings.len(),
+            pr(0),
+            pr(1),
+            pr(2),
+            dig.finish(),
+        );
+        eprintln!(
+            "  heap: total={total_heap:.2} MiB (root={root_heap:.2} inter={inter_heap:.2}) | lattices={:.0} nodes={:.0} | nodes+st={:.2} st_heap={:.2} slack={:.2} arena={:.2} (kids={:.2}) cidx+tk={:.2} maps={:.2}",
+            mem_tot[23],
+            mem_tot[21],
+            mb(mem_tot[0]),
+            mb(mem_tot[1] + mem_tot[2]),
+            mb(mem_tot[8]),
+            mb(mem_tot[12]),
+            mb(mem_tot[3]),
+            mb(mem_tot[13]),
+            mb(mem_tot[14]),
+        );
+        eprintln!(
+            "  state: dead={:.2} sink={:.2} closed={:.2} open={:.2} (root_open={:.2} inter_open={:.2}) | extra: scache={:.2} dlog={:.2} post_c={:.2} misc={:.2} (inter: scache={:.2} dlog={:.2} post_c={:.2})",
+            mb(mem_tot[24]),
+            mb(mem_tot[25]),
+            mb(mem_tot[26]),
+            mb(mem_tot[27]),
+            mb(mem_root[27]),
+            mb(mem_tot[27] - mem_root[27]),
+            mb(ex_tot[0] as f64),
+            mb(ex_tot[1] as f64),
+            mb(ex_tot[2] as f64),
+            mb(ex_tot[3] as f64),
+            mb((ex_tot[0] - ex_root[0]) as f64),
+            mb((ex_tot[1] - ex_root[1]) as f64),
+            mb((ex_tot[2] - ex_root[2]) as f64),
+        );
+        eprintln!(
+            "  detail: LNode={}B arena_used={:.2} (kids={:.2} wit_ex={:.2} parents={:.2} slack={:.2}) | evict: dropped={} rebuilt={} rebuild_ms={:.1}",
+            mem::size_of::<LNode>(),
+            mb(mem_tot[22]),
+            mb(mem_tot[3]),
+            mb(mem_tot[4]),
+            mb(mem_tot[5]),
+            mb(mem_tot[12] - mem_tot[22]),
+            ST_EVICT[0].load(Relaxed) - ev0[0],
+            ST_EVICT[1].load(Relaxed) - ev0[1],
+            (ST_EVICT[3].load(Relaxed) - ev0[3]) as f64 / 1e6,
+        );
+        drop(trees);
+    }
+
     /// `fv=2` root energy gating (`wants_energy_at(0)`): skips root (`t == 0`) declaration
     /// energy in match play (`backup_p > 0`, `widen_weight == 1.0`, `fv2_root_energy == false`)
     /// while preserving interior `t > 0` energy and bit-identical picks & interior values.
@@ -10669,6 +10868,110 @@ mod tests {
                 t_match.nodes[i].pm.map(f64::to_bits),
                 t_selfplay.nodes[i].pm.map(f64::to_bits)
             );
+        }
+    }
+
+    /// Cold interior lattice compaction (`compact_cold`) and `reroot` restore of
+    /// `post_cache_cap` must be 100% bit-exact vs a tree that never compacts, even
+    /// when compacted interior lattices are revisited or promoted to root.
+    #[test]
+    fn compact_cold_and_reroot_bit_exact_parity() {
+        let mut rng = ChaCha8Rng::seed_from_u64(4001);
+        let pos = random_opening(10, 1.0884, &mut rng).0;
+        let params = T1Params {
+            pw_c: 8.0,
+            pw_alpha: 0.5,
+            pw_c_deep: 4.0,
+            core_pool: true,
+            core_pool_c: 2.5,
+            core_pool_ew: 0.025,
+            backup_p: 16.0,
+            value_prior_tau: 100.0,
+            quick: true,
+            quick_visited_plain: true,
+            t2_take: true,
+            ply_dedup: true,
+            combat_split: true,
+            t2_exp_credit: 1,
+            t2_keep_taken_returns: true,
+            frac_visits: 2,
+            mutant_p: 0.5,
+            mutant_fast: true,
+            mutant_guide_temp: 1.5,
+            ..T1Params::default()
+        };
+        let mut a = Tier1::new(StepState::begin(&pos, 19), params.clone());
+        a.run_inflight(&HashLatticeEval, 160, 8).unwrap();
+        a.run_inflight(&HashLatticeEval, 160, 8).unwrap();
+
+        let mut b = Tier1::new(StepState::begin(&pos, 19), params);
+        b.run_inflight(&HashLatticeEval, 160, 8).unwrap();
+        // Force-compact every interior lattice midway through the search, then continue
+        // for 160 more visits so compacted lattices are revisited and rebuilt.
+        let mut compacted_any = 0usize;
+        for nd in b.nodes.iter_mut().skip(1) {
+            if let Some(l) = nd.lattice.as_mut() {
+                assert_eq!(l.post_cache_cap, 128);
+                l.compact_cold();
+                nd.compacted = true;
+                compacted_any += 1;
+            }
+        }
+        assert!(compacted_any > 0, "expected interior lattices to compact");
+        b.run_inflight(&HashLatticeEval, 160, 8).unwrap();
+
+        assert_eq!(a.nodes.len(), b.nodes.len());
+        for (na, nb) in a.nodes.iter().zip(&b.nodes) {
+            assert_eq!(na.n, nb.n);
+            assert_eq!(na.w.to_bits(), nb.w.to_bits());
+            assert_eq!(na.pm.map(f64::to_bits), nb.pm.map(f64::to_bits));
+            assert_eq!(na.sink, nb.sink);
+            assert_eq!(na.children.len(), nb.children.len());
+        }
+
+        // Promoting a compacted interior child to root via `reroot` must restore root
+        // `post_cache_cap = 4096` and continue searching identically.
+        let pick = b.nodes[0]
+            .children
+            .iter()
+            .copied()
+            .find(|&c| b.nodes[c as usize].lattice.is_some())
+            .expect("child with lattice");
+        b.nodes[pick as usize]
+            .lattice
+            .as_mut()
+            .unwrap()
+            .compact_cold();
+        b.nodes[pick as usize].compacted = true;
+        a.reroot(pick);
+        b.reroot(pick);
+        assert_eq!(b.lattice(0).post_cache_cap, 4096);
+        assert!(!b.nodes[0].compacted);
+        a.run_inflight(&HashLatticeEval, 64, 4).unwrap();
+        b.run_inflight(&HashLatticeEval, 64, 4).unwrap();
+        assert_eq!(a.nodes.len(), b.nodes.len());
+        assert_eq!(a.nodes[0].w.to_bits(), b.nodes[0].w.to_bits());
+    }
+
+    /// Exact collision-free `no_necro_kill` negative memo must match repeated `necro_kill`
+    /// calls across varied openings (both kills and non-kills).
+    #[test]
+    fn no_necro_kill_negative_memo_exact_parity() {
+        let mut rng = ChaCha8Rng::seed_from_u64(9001);
+        for turns in [6u32, 10, 14, 18] {
+            for s in 0..4u64 {
+                let pos = random_opening(turns, 1.0884, &mut rng).0;
+                let st = StepState::begin(&pos, 31 + s);
+                let r1 = necro_kill(&st);
+                let r2 = necro_kill(&st);
+                assert_eq!(r1.is_ok(), r2.is_ok());
+                match (r1, r2) {
+                    (Ok(a), Ok(b)) | (Err(a), Err(b)) => {
+                        assert_eq!(a.digest(), b.digest());
+                    }
+                    _ => unreachable!(),
+                }
+            }
         }
     }
 }

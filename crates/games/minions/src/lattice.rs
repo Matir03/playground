@@ -20,12 +20,15 @@
 //! search. Training targets average the sinks' returns alone: tier-1 values
 //! of complete turns ([`Stats::sn`], [`Stats::skids`]).
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
 use std::iter::once;
 use std::mem;
 use std::ops::Range;
+use std::result::Result as StdResult;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
 use playground_core::Game;
@@ -663,34 +666,6 @@ pub struct LNode {
     st: Option<Box<StepState>>,
     /// The state's hash when it was evicted (0: never evicted), checked on rebuild.
     st_hash: u64,
-    /// `prepare` changed the witness the node was made with.
-    wit_set: bool,
-    /// Never evicted: its creating parent's record of its witness changed after it was made (`follow_kid`).
-    pinned: bool,
-    /// (2026-11-09) Time its `prepare` took (ns, saturating), tallied by fate when the lattice drops ([`PREP_BY`]).
-    prep_ns: u32,
-    /// (2026-11-09, async prepare) Its prepare is out on a worker ([`Need::Prepare`]): kids not filled yet.
-    pub prep_wait: bool,
-    /// (2026-11-16) [`low_sig`] of the key, set when the node joins the lattice (read per log entry).
-    sig: u8,
-    /// Cached from the state (fixed for a node's life): read without rebuilding it.
-    pub stage: Stage,
-    pub flipped: bool,
-    pub kind: Kind,
-    pub prepared: bool,
-    /// `STEPS_DEFER`: the commitments are known to complete (a legal turn was reached through this node, or the
-    /// exact prefix check passed), so dead-end resolution stops here.
-    pub valid: bool,
-    pub expanded: bool,
-    /// Branch-depth diagnostics: SEQ stamps at creation and at expansion.
-    pub born: u64,
-    pub exp_at: u64,
-    /// A net request for this node (expansion or sink value) is in flight.
-    pub busy: bool,
-    /// Listed in the lattice's touched nodes.
-    ever: bool,
-    /// Index in `Lattice::touched` when `ever` is true (`NONE` otherwise).
-    tpos: u32,
     /// Sorted by `(var, choice)`.
     pub kids: ArenaVec<Kid>,
     /// (2026-11-15) The variables of `kids` (the stats' expansion credit visits only those its node also has).
@@ -702,38 +677,61 @@ pub struct LNode {
     /// The exceptions' differences from that base: (spec byte, value) pairs
     /// ([`spec_diff`]).
     wit_diff: ArenaVec<u8>,
-    /// The live kids' direct visits from this node's expansion.
-    kid_n: u32,
+    parents: ArenaVec<(u32, u16)>,
     kid_w: f64,
     /// (2026-11-15) The kids' value sum at the expansion (kid_w loses dead kids; kids and their values never change
     /// after it): the mass every cache scan of the node's [`Tag::Expand`] adds, summed once instead of per scan.
     kid_w0: f64,
-    /// Direct visits: the expansion's own value, and a sink's returns.
-    pub n: u32,
     pub w: f64,
-    /// Descents holding their virtual loss here (also counted in `n`): the
-    /// quick mode's statistics count them as zero-value returns.
-    vl: u32,
-    /// Sink: its value for the lattice's mover once known, whether that is
-    /// a terminal score, and the summed log prior of the descents that
-    /// reached it (and how many).
-    pub value: Option<f32>,
-    pub terminal: bool,
-    pub lp_sum: f64,
-    pub lp_n: u32,
-    /// A sink's returns (descents that ended here) and their value sum: the
-    /// tier-1 values the training targets average.
-    pub ret_n: u32,
     pub ret_w: f64,
-    /// An expanded node's own value from its expansion (for the lattice's
-    /// mover; NaN before): the training target of its parent's kid value.
-    pub own_v: f32,
+    /// Sink: its value for the lattice's mover once known.
+    pub value: Option<f32>,
     /// A sink's energy (its complete declaration's tier-1 prior logit),
     /// once known.
     pub energy: Option<f32>,
-    parents: ArenaVec<(u32, u16)>,
-    /// A sink's trunk image (from its tier-1 value), for its own lattice.
-    pub trunk: Option<Trunk>,
+    /// (2026-11-09) Time its `prepare` took (ns, saturating), tallied by fate when the lattice drops ([`PREP_BY`]).
+    prep_ns: u32,
+    /// Branch-depth diagnostics: per-lattice sequence stamps at creation and at expansion.
+    pub born: u32,
+    pub exp_at: u32,
+    /// Index in `Lattice::touched` when `ever` is true (`NONE` otherwise).
+    tpos: u32,
+    /// The live kids' direct visits from this node's expansion.
+    kid_n: u32,
+    /// Direct visits: the expansion's own value, and a sink's returns.
+    pub n: u32,
+    /// Descents holding their virtual loss here (also counted in `n`): the
+    /// quick mode's statistics count them as zero-value returns.
+    vl: u32,
+    /// Number of descents that reached this sink (parallel to `SinkMeta::lp_sum`).
+    pub lp_n: u32,
+    /// A sink's returns (descents that ended here): the tier-1 values the training targets average.
+    pub ret_n: u32,
+    /// An expanded node's own value from its expansion (for the lattice's
+    /// mover; NaN before): the training target of its parent's kid value.
+    pub own_v: f32,
+    /// (2026-11-16) [`low_sig`] of the key, set when the node joins the lattice (read per log entry).
+    sig: u8,
+    /// Cached from the state (fixed for a node's life): read without rebuilding it.
+    pub stage: Stage,
+    pub kind: Kind,
+    pub flipped: bool,
+    /// `prepare` changed the witness the node was made with.
+    wit_set: bool,
+    /// Never evicted: its creating parent's record of its witness changed after it was made (`follow_kid`).
+    pinned: bool,
+    /// (2026-11-09, async prepare) Its prepare is out on a worker ([`Need::Prepare`]): kids not filled yet.
+    pub prep_wait: bool,
+    pub prepared: bool,
+    /// `STEPS_DEFER`: the commitments are known to complete (a legal turn was reached through this node, or the
+    /// exact prefix check passed), so dead-end resolution stops here.
+    pub valid: bool,
+    pub expanded: bool,
+    /// A net request for this node (expansion or sink value) is in flight.
+    pub busy: bool,
+    /// Listed in the lattice's touched nodes.
+    ever: bool,
+    pub terminal: bool,
 }
 
 /// `own` with the choice `v` for the variable on `cell` swapped in: the
@@ -1007,7 +1005,7 @@ impl LNode {
             prepared: false,
             valid: false,
             expanded: false,
-            born: SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            born: 0,
             exp_at: 0,
             busy: false,
             ever: false,
@@ -1024,14 +1022,12 @@ impl LNode {
             vl: 0,
             value: None,
             terminal: false,
-            lp_sum: 0.0,
             lp_n: 0,
             ret_n: 0,
             ret_w: 0.0,
             own_v: f32::NAN,
             energy: None,
             parents: ArenaVec::new(),
-            trunk: None,
         }
     }
 
@@ -1136,8 +1132,8 @@ pub struct Cursor {
     /// Shadow quick chains along this (plain) descent, the last one open
     /// until the descent has made as many picks.
     shadow: Vec<ShadowPlan>,
-    /// SEQ stamp at the descent's start (branch-depth diagnostics).
-    born: u64,
+    /// Per-lattice sequence stamp at the descent's start (0 until first `advance`).
+    born: u32,
     /// Expansions this descent requested.
     nexp: u32,
     /// Quick mode: the descent just finished a commit chain (the node it is at is where certainty ran out).
@@ -1163,7 +1159,7 @@ impl Cursor {
             vl_seq: u64::MAX,
             fresh: None,
             shadow: Vec::new(),
-            born: SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            born: 0,
             nexp: 0,
             chained: false,
             plan_rest: Vec::new(),
@@ -1508,6 +1504,14 @@ pub struct Lattice {
     /// Cached per-variable tier-2 `logp` (quantized `logp * 1000`, `i16::MIN` unseen),
     /// allocated lazily only when `mutant_guide_temp > 0`.
     var_priors: Option<Box<VarPriors>>,
+    /// Per-lattice monotonic sequence counter (replaces global `SEQ` atomic for `born`/`exp_at`).
+    seq: u32,
+    /// Sink-only `lp_sum` stored out-of-line so inner `LNode`s stay compact.
+    sink_lp_sum: HashMap<u32, f64, FxBuild>,
+    /// Sink-only `trunk` images (stays empty = 0 bytes under `LATTICE_SINK_TRUNKS=0`).
+    sink_trunks: HashMap<u32, Trunk, FxBuild>,
+    /// Maximum entries in `post_cache` / `fc_post_cache` (default 4096; reduced on interior lattices).
+    pub post_cache_cap: usize,
     /// Every node's lists (kids, witness exceptions, parents): freed with the lattice. Declared last, so it is
     /// dropped after the nodes that point into it.
     arena: Arena,
@@ -2540,6 +2544,58 @@ fn can_possibly_kill_necro(base: &MinionsState, e: u8) -> bool {
     false
 }
 
+/// Exact collision-free board key for confirmed non-necromancer-kill positions.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct NecroKey {
+    cells: [u8; NUM_CELLS],
+    pstate: [u8; NUM_CELLS],
+    side: u8,
+    phase: u8,
+    turn: u16,
+    winner: u8,
+}
+
+impl NecroKey {
+    #[inline]
+    fn of(s: &MinionsState) -> Self {
+        NecroKey {
+            cells: s.cells,
+            pstate: s.pstate,
+            side: s.side,
+            phase: s.phase,
+            turn: s.turn,
+            winner: s.winner,
+        }
+    }
+}
+
+thread_local! {
+    /// Per-thread exact negative memo of positions where `can_possibly_kill_necro` passed
+    /// yet `necro_kill_inner` proved no necromancer kill exists (zero `StepState` clones).
+    static NO_NECRO_KILL: RefCell<HashSet<NecroKey, FxBuild>> =
+        RefCell::new(HashSet::with_hasher(FxBuild::default()));
+}
+
+const NO_NECRO_KILL_CAP: usize = 4096;
+
+#[inline]
+fn no_necro_kill_has(s: &MinionsState) -> bool {
+    let k = NecroKey::of(s);
+    NO_NECRO_KILL.with(|m| m.borrow().contains(&k))
+}
+
+#[inline]
+fn no_necro_kill_insert(s: &MinionsState) {
+    let k = NecroKey::of(s);
+    NO_NECRO_KILL.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() >= NO_NECRO_KILL_CAP {
+            m.clear();
+        }
+        m.insert(k);
+    });
+}
+
 /// Like [`necro_kill`], returning only `Some(end)` when the mover can kill the
 /// enemy necromancer (avoids building the discarded `Err(StepState)`).
 fn necro_kill_only(start: &StepState) -> Option<StepState> {
@@ -2557,10 +2613,13 @@ fn necro_kill_only(start: &StepState) -> Option<StepState> {
     if !can_possibly_kill_necro(&start.base, e) {
         return None;
     }
+    if no_necro_kill_has(&start.base.state) {
+        return None;
+    }
     necro_kill(start).ok()
 }
 
-fn necro_kill_inner(start: &StepState) -> std::result::Result<StepState, StepState> {
+fn necro_kill_inner(start: &StepState) -> StdResult<StepState, StepState> {
     let s = start;
     if s.stage != Stage::Fates
         || s.idx != 0
@@ -2573,7 +2632,8 @@ fn necro_kill_inner(start: &StepState) -> std::result::Result<StepState, StepSta
         return Err(s.clone());
     }
     let e = s.enemies[0];
-    if !can_possibly_kill_necro(&s.base, e) && s.witness().targets[e as usize] == TARGET_STAY {
+    let stay_wit = s.witness().targets[e as usize] == TARGET_STAY;
+    if (!can_possibly_kill_necro(&s.base, e) || no_necro_kill_has(&s.base.state)) && stay_wit {
         return Err(s.lattice_child(TARGET_STAY, *s.witness()));
     }
     let (opts, wits) = s.lattice_options();
@@ -2588,6 +2648,7 @@ fn necro_kill_inner(start: &StepState) -> std::result::Result<StepState, StepSta
             return Ok(c);
         }
     }
+    no_necro_kill_insert(&s.base.state);
     // "Spare" is always offered: the empty declaration's witness keeps it.
     Err(s.lattice_child(TARGET_STAY, spare.unwrap_or_default()))
 }
@@ -2820,22 +2881,23 @@ impl Lattice {
         for n in &self.nodes {
             // (2026-11-09) states live boxed (evicted ones not at all): counted with the nodes
             let Some(st) = &n.st else {
-                out[3] += (n.kids.capacity() * std::mem::size_of::<Kid>()) as f64;
-                out[4] += (n.wit_ex.capacity() * std::mem::size_of::<(u16, u16, u32)>()
+                out[3] += (n.kids.capacity() * mem::size_of::<Kid>()) as f64;
+                out[4] += (n.wit_ex.capacity() * mem::size_of::<(u16, u16, u32)>()
                     + n.wit_diff.capacity()) as f64;
-                out[5] += (n.parents.capacity() * std::mem::size_of::<(u32, u16)>()) as f64;
-                out[7] += trunk_bytes(&n.trunk);
+                out[5] += (n.parents.capacity() * mem::size_of::<(u32, u16)>()) as f64;
                 continue;
             };
-            out[0] += std::mem::size_of::<StepState>() as f64;
+            out[0] += mem::size_of::<StepState>() as f64;
             let (v, o) = st.heap_bytes();
             out[1] += v as f64;
             out[2] += o as f64;
-            out[3] += (n.kids.capacity() * std::mem::size_of::<Kid>()) as f64;
-            out[4] += (n.wit_ex.capacity() * std::mem::size_of::<(u16, u16, u32)>()
+            out[3] += (n.kids.capacity() * mem::size_of::<Kid>()) as f64;
+            out[4] += (n.wit_ex.capacity() * mem::size_of::<(u16, u16, u32)>()
                 + n.wit_diff.capacity()) as f64;
-            out[5] += (n.parents.capacity() * std::mem::size_of::<(u32, u16)>()) as f64;
-            out[7] += trunk_bytes(&n.trunk);
+            out[5] += (n.parents.capacity() * mem::size_of::<(u32, u16)>()) as f64;
+        }
+        for tr in self.sink_trunks.values() {
+            out[7] += (tr.len() * 2) as f64 / Arc::strong_count(tr) as f64;
         }
         out[6] += self.index.bytes() as f64;
         out[9] += (self.pool.capacity() * 8 + self.pool_seen.capacity() * 9) as f64;
@@ -2880,9 +2942,40 @@ impl Lattice {
         out[13] += (self.tkeys.capacity() * mem::size_of::<Key>()) as f64
             + self.cidx.bytes() as f64
             + (self.exp_pos.capacity() * 4 + self.exp_pending.capacity() * 4) as f64;
-        out[14] += (self.q_ewma.capacity() * 16 + self.sink_fb.capacity() * 12) as f64;
+        let extra = self.mem_extra();
+        out[14] += (self.q_ewma.capacity() * 16 + self.sink_fb.capacity() * 12) as f64
+            + (extra[0] + extra[1] + extra[2] + extra[3]) as f64;
 
         out[7] += trunk_bytes(&self.trunk);
+    }
+
+    /// Detailed heap bytes for auxiliary caches not split out in [`MEM_NAMES`]:
+    /// `[scache, dlog_all, post_caches, var_priors_and_misc]`.
+    pub fn mem_extra(&self) -> [usize; 4] {
+        let scache = self.scache.capacity() * (mem::size_of::<u32>() + mem::size_of::<StatsCache>() + 8)
+            + self
+                .scache
+                .values()
+                .map(|c| {
+                    (c.st.kids.capacity() + c.st.skids.capacity() + c.st.qkids.capacity())
+                        * mem::size_of::<(f64, f64)>()
+                })
+                .sum::<usize>();
+        let dlog_all = self.dlog.capacity() * mem::size_of::<Delta>()
+            + self.dskip.capacity() * mem::size_of::<(u64, u64, u32)>()
+            + self.dlane.capacity() * mem::size_of::<([u8; 16], u16)>()
+            + self.dsnap.capacity() * mem::size_of::<[f64; 7]>()
+            + self.kdeath.capacity() * (mem::size_of::<(u32, u16)>() + 16);
+        let post_caches = (self.post_cache.capacity() + self.fc_post_cache.capacity())
+            * (mem::size_of::<u64>() + mem::size_of::<(Key, Option<MinionsState>)>() + 8);
+        let misc = self.var_priors.as_ref().map_or(0, |vp| {
+            mem::size_of::<VarPriors>() + vp.fm_lp.capacity() * mem::size_of::<[i16; 38]>()
+        }) + self.wit_keep.capacity() * (mem::size_of::<u32>() + mem::size_of::<TurnSpec>() + 8)
+            + self.taken_sinks.capacity() * (mem::size_of::<u32>() + 8)
+            + self.taken_nodes.capacity() * (mem::size_of::<u32>() + 8)
+            + self.sink_lp_sum.capacity() * (mem::size_of::<u32>() + mem::size_of::<f64>() + 8)
+            + self.sink_trunks.capacity() * (mem::size_of::<u32>() + mem::size_of::<Trunk>() + 8);
+        [scache, dlog_all, post_caches, misc]
     }
 
     /// The lattice of the turn starting at `start` (a fresh
@@ -2987,6 +3080,10 @@ impl Lattice {
             fmut_followup: false,
             mutant_guide_temp: 0.0,
             var_priors: None,
+            seq: 0,
+            sink_lp_sum: HashMap::default(),
+            sink_trunks: HashMap::default(),
+            post_cache_cap: 4096,
         };
         if start.is_terminal() {
             l.terminal = Some(start.terminal_value());
@@ -3069,8 +3166,15 @@ impl Lattice {
     }
 
     /// Nodes are big (~800 bytes): grow by a quarter, not double.
+    #[inline]
+    fn next_seq(&mut self) -> u32 {
+        self.seq = self.seq.wrapping_add(1);
+        self.seq
+    }
+
     fn push_node(&mut self, mut node: LNode) {
         node.sig = low_sig(&node.key, self.sig_vars, self.sig_loc);
+        node.born = self.next_seq();
         if self.nodes.len() == self.nodes.capacity() {
             self.nodes.reserve_exact(self.nodes.len() / 4 + 8);
         }
@@ -3372,16 +3476,16 @@ impl Lattice {
         debug_assert_eq!(self.evicted, 0);
     }
 
-    /// (2026-11-09) Offer the nodes made since the last sweep to eviction ([`evict_level`]). Level 1: dead nodes and
-    /// prepared inner nodes never visited (quick-chain intermediates); level 2 (stress test): every node not in use,
-    /// all of them each sweep.
+    /// (2026-11-09) Offer the nodes made since the last sweep to eviction ([`evict_level`]). Level 1: dead nodes,
+    /// prepared inner nodes never visited (quick-chain intermediates), and closed expanded inner nodes;
+    /// level 2 (stress test): every node not in use, all of them each sweep.
     fn evict_sweep(&mut self) {
         let lvl = evict_level();
         if lvl == 0 || self.evict_off {
             return;
         }
         let len = self.nodes.len() as u32;
-        if lvl != 2 && len < self.evict_from + 64 {
+        if lvl != 2 && len < self.evict_from + 16 {
             return;
         }
         let lo = if lvl == 2 { 1 } else { self.evict_from.max(1) };
@@ -3396,7 +3500,10 @@ impl Lattice {
                     Kind::Inner => {
                         nd.prepared
                             && !nd.busy
-                            && (lvl >= 2 || (nd.n == 0 && !nd.ever && !nd.expanded))
+                            && (lvl >= 2
+                                || (nd.n == 0 && !nd.ever && !nd.expanded)
+                                || (nd.expanded
+                                    && nd.kids.iter().all(|k| k.dead || k.node != NONE)))
                     }
                     Kind::Sink => false,
                 };
@@ -3405,6 +3512,83 @@ impl Lattice {
             }
         }
         self.evict_from = len;
+    }
+
+    /// Evict `p`'s `StepState` immediately when `p` is a closed expanded inner node (all kids dead
+    /// or materialized), so neither a later child link nor a kid kill leaves a closed node holding
+    /// its `StepState` indefinitely.
+    #[inline]
+    fn maybe_evict_closed(&mut self, p: u32) {
+        if p == 0 || self.evict_off || evict_level() == 0 {
+            return;
+        }
+        let nd = &self.nodes[p as usize];
+        if nd.st.is_none()
+            || nd.kind != Kind::Inner
+            || !nd.prepared
+            || !nd.expanded
+            || nd.busy
+            || nd.pinned
+            || nd.stage == Stage::Terminal
+            || nd.flipped != self.start.flipped
+        {
+            return;
+        }
+        if nd.kids.iter().all(|k| k.dead || k.node != NONE) {
+            self.evict_state(p);
+        }
+    }
+
+    /// Free all rebuildable caches on a cold interior lattice (`t != 0`) with zero in-flight descents:
+    /// pure caches (`scache`, `dlog`/`dskip`/`dlane`/`dsnap`/`kdeath`, `cidx`, `post_cache`,
+    /// `fc_post_cache`, `sat`), slack vector capacities, and (when `LATTICE_EVICT >= 1`) all non-root,
+    /// non-sink, non-busy `LNode::st` states (rebuilt bit-exact via [`Self::ensure_state`]).
+    pub fn compact_cold(&mut self) {
+        if self.scache.capacity() > 0 {
+            self.scache = HashMap::default();
+        }
+        if !self.dlog.is_empty() || self.dlog.capacity() > 0 {
+            self.dseq0 += self.dlog.len() as u64;
+            self.dlog = Vec::new();
+            self.dskip = Vec::new();
+            self.dlane = Vec::new();
+            self.dsnap = Vec::new();
+            self.kdeath = HashMap::default();
+            self.scache_max_pos = 0;
+            self.depoch = self.depoch.wrapping_add(1);
+        }
+        if self.cidx.bytes() > 0 {
+            self.cidx = CommitIndex::default();
+            self.cidx_n = 0;
+        }
+        if self.post_cache.capacity() > 0 {
+            self.post_cache = HashMap::default();
+        }
+        if self.fc_post_cache.capacity() > 0 {
+            self.fc_post_cache = HashMap::default();
+        }
+        self.sat = None;
+        self.nodes.shrink_to_fit();
+        self.touched.shrink_to_fit();
+        self.tkeys.shrink_to_fit();
+        self.tsig.shrink_to_fit();
+        if evict_level() >= 1 && !self.evict_off {
+            let len = self.nodes.len() as u32;
+            for n in 1..len {
+                let nd = &self.nodes[n as usize];
+                let turn = nd.stage == Stage::Terminal || nd.flipped != self.start.flipped;
+                if nd.st.is_some()
+                    && !turn
+                    && !nd.busy
+                    && !nd.pinned
+                    && !nd.prep_wait
+                    && matches!(nd.kind, Kind::Dead | Kind::Inner)
+                {
+                    self.evict_state(n);
+                }
+            }
+            self.evict_from = len;
+        }
     }
 
     fn attach_child(&mut self, p: u32, k: usize, id: u32) -> Result<u32> {
@@ -3418,6 +3602,8 @@ impl Lattice {
             self.drop_kid(p, k, &mut stack);
             KSITE.with(|c| c.set(1));
             self.kill_all(stack)?;
+        } else {
+            self.maybe_evict_closed(p);
         }
         Ok(id)
     }
@@ -3556,6 +3742,7 @@ impl Lattice {
             hits = self.pool_including(&xk);
         }
         let pool_wit = hits.first().map(|w| self.key_witness(w));
+        self.ensure_state(n);
         let node = &mut self.nodes[n as usize];
         let t_res = crate::clock::Tick::now();
         let was_pending = !node.state().resolve_pending_is_noop();
@@ -4344,9 +4531,11 @@ impl Lattice {
         }
         node.own_v = out.value;
         node.expanded = true;
-        node.exp_at = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let exp_seq = self.seq.wrapping_add(1);
+        self.seq = exp_seq;
+        self.nodes[n as usize].exp_at = exp_seq;
         self.stats.expansions += 1;
-        self.stats.kids += node.kids.len() as u64;
+        self.stats.kids += self.nodes[n as usize].kids.len() as u64;
         {
             // lattice age at this expansion: turns already returned (taken) from it
             let t = self.stats.taken;
@@ -4416,7 +4605,9 @@ impl Lattice {
             }
         }
         if keep_sink_trunks() {
-            self.nodes[n as usize].trunk.clone_from(&out.trunk);
+            if let Some(tr) = &out.trunk {
+                self.sink_trunks.insert(n, tr.clone());
+            }
         }
         let s = &self.nodes[n as usize].state();
         let v = for_root(&self.start, s, v);
@@ -4672,7 +4863,8 @@ impl Lattice {
             pn.kid_n -= 1;
             pn.kid_w -= v;
         }
-        if pn.kids.iter().all(|k| k.dead) {
+        let all_dead = pn.kids.iter().all(|k| k.dead);
+        if all_dead {
             stack.push(p);
         }
         let _ = (var, choice, v);
@@ -4683,6 +4875,9 @@ impl Lattice {
             self.log(p, Tag::Drop, k as u16, 0);
             let seq = self.dseq0 + self.dlog.len() as u64;
             self.kdeath.insert((p, k as u16), seq);
+        }
+        if !all_dead {
+            self.maybe_evict_closed(p);
         }
     }
 
@@ -6297,6 +6492,9 @@ impl Lattice {
 
     /// Run descent `cur` until it needs the net or reaches a sink.
     pub fn advance(&mut self, cur: &mut Cursor, c_puct: f32) -> Result<Need> {
+        if cur.born == 0 {
+            cur.born = self.next_seq();
+        }
         self.evict_sweep();
         for _ in 0..1_000_000 {
             let n = cur.at;
@@ -6462,8 +6660,8 @@ impl Lattice {
                     let node = &mut self.nodes[n as usize];
                     node.ret_n += 1;
                     node.ret_w += f64::from(vb);
-                    node.lp_sum += cur.lp;
                     node.lp_n += 1;
+                    *self.sink_lp_sum.entry(n).or_insert(0.0) += cur.lp;
                     if fresh && self.q_mode == 2 {
                         let a = self.q_alpha;
                         for &(p, k) in &cur.path {
@@ -6942,7 +7140,13 @@ impl Lattice {
     /// that reached it of the summed log priors along their paths.
     pub fn sink_logp(&self, n: u32) -> f64 {
         let s = &self.nodes[n as usize];
-        s.lp_sum / f64::from(s.lp_n.max(1))
+        let lp_sum = self.sink_lp_sum.get(&n).copied().unwrap_or(0.0);
+        lp_sum / f64::from(s.lp_n.max(1))
+    }
+
+    /// The sink's cached tier-1 trunk image, if [`keep_sink_trunks`] stored one.
+    pub fn sink_trunk(&self, n: u32) -> Option<Trunk> {
+        self.sink_trunks.get(&n).cloned()
     }
 }
 
@@ -8170,12 +8374,12 @@ impl Lattice {
     /// Ensure `fm_key`'s `attack_part_fast` result is in `self.post_cache`,
     /// returning its hash key for immutable lookup.
     fn populate_post_cache(&mut self, fm_key: Key, spec: &TurnSpec) -> u64 {
-        const POST_CACHE_CAP: usize = 4096;
+        let cap = self.post_cache_cap.max(1);
         let h = fm_key.hash64();
         let hit = self.post_cache.get(&h).is_some_and(|(k, _)| *k == fm_key);
         if !hit {
             let res = attack_part_fast(&self.start.base.state, spec);
-            if self.post_cache.len() >= POST_CACHE_CAP {
+            if self.post_cache.len() >= cap {
                 self.post_cache.clear();
             }
             self.post_cache.insert(h, (fm_key, res));
@@ -8187,7 +8391,7 @@ impl Lattice {
     /// all non-combat moves set to stay, all spawns cleared) is in `self.fc_post_cache`,
     /// returning its hash key for immutable lookup.
     fn populate_fc_post_cache(&mut self, fc_key: Key, spec: &TurnSpec, combat_mask: Bb) -> u64 {
-        const POST_CACHE_CAP: usize = 4096;
+        let cap = self.post_cache_cap.max(1);
         let h = fc_key.hash64();
         let hit = self.fc_post_cache.get(&h).is_some_and(|(k, _)| *k == fc_key);
         if !hit {
@@ -8198,7 +8402,7 @@ impl Lattice {
                 fc_spec.moves[f as usize] = 0;
             }
             let res = attack_part_fast(&self.start.base.state, &fc_spec);
-            if self.fc_post_cache.len() >= POST_CACHE_CAP {
+            if self.fc_post_cache.len() >= cap {
                 self.fc_post_cache.clear();
             }
             self.fc_post_cache.insert(h, (fc_key, res));
@@ -9720,7 +9924,7 @@ impl Lattice {
             }
             let nd = &self.nodes[sk as usize];
             let mut t = [f32::NAN, f32::NAN, logit(f64::from(v)) as f32];
-            if let Some(d) = nd.trunk.as_ref().and_then(|tr| head.dist(tr)) {
+            if let Some(d) = self.sink_trunk(sk).as_ref().and_then(|tr| head.dist(tr)) {
                 // The head is for the turn start's mover.
                 let flip = for_root(&self.start, &nd.state(), 1.0) < 0.5;
                 let q = |u: f64| {

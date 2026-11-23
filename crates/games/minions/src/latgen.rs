@@ -60,9 +60,10 @@ use crate::lattice::{
 };
 use crate::lattice_ort::eval_lview_v2_opt;
 use crate::lattice_ui::{board_hex, post_position, turn_label};
-use crate::lview::{decl_features_ver, net_slot, node_features_ver, push_features};
+use crate::lview::{decl_features_ver, decl_state, net_slot, node_features_ver, push_features};
 use crate::steps::{Stage, StepState, View, MAX_ACTIVE, N_SCALARS};
 use crate::stepsp::{encode_record, outcome_code, OUTCOME_AT, REC_BYTES, VERSION};
+use crate::t2route;
 use crate::tier1::{Need1, T1Params, Tier1, Visit};
 
 pub const T2_VERSION: u32 = 1;
@@ -2502,6 +2503,8 @@ impl Worker<'_> {
         cand.sort_by(|a, b| b.0.total_cmp(&a.0));
         let mut k = 0;
         for &(n, j) in cand.iter().take(self.cfg.t2_backfill as usize) {
+            t1.lattice_mut(0).ensure_state(j);
+            let l = t1.lattice(0);
             let nd = &l.nodes[j as usize];
             let below: Vec<&(Key, f32, f32)> =
                 turns.iter().filter(|t| t.0.includes(&nd.key)).collect();
@@ -2584,8 +2587,9 @@ impl Worker<'_> {
     }
 
     /// [`GenConfig::kid_floor`]: the base `at`'s t2k/ record (see there).
-    fn kid_record(&mut self, t1: &Tier1, at: u32) -> Result<()> {
+    fn kid_record(&mut self, t1: &mut Tier1, at: u32) -> Result<()> {
         let m = self.cfg.kid_floor as usize;
+        t1.lattice_mut(0).ensure_state(at);
         let lat = t1.lattice(0);
         let ln = &lat.nodes[at as usize];
         // The root's turns (all below `at`): key and tier-1 node.
@@ -2872,6 +2876,9 @@ impl Worker<'_> {
                 }
                 _ => Default::default(),
             };
+        if let Some(lat) = t1.nodes[x as usize].lattice.as_mut() {
+            lat.restore_states();
+        }
         let nd = &t1.nodes[x as usize];
         let Some(lat) = nd.lattice.as_ref() else {
             return Ok(());
@@ -3107,6 +3114,7 @@ impl Worker<'_> {
                 _ => lat.reach_prepared(pk)?,
             };
             let Some(n) = n else { continue };
+            lat.ensure_state(n);
             let nd = &lat.nodes[n as usize];
             let mut hit = 0u64;
             let kids: Vec<(u8, u8, f32, f32, f32)> = nd
@@ -3989,13 +3997,69 @@ impl Worker<'_> {
         eval: &dyn LatticeEval,
     ) -> Result<InFlight> {
         let t0 = Instant::now();
+        let router = t2route::global();
         let mut reqs: Vec<(usize, Req)> = Vec::with_capacity(tasks.len());
         let mut i = 0;
         while i < tasks.len() {
             match self.advance(&mut tasks[i])? {
-                Next::Wait(r) => {
-                    reqs.extend(r.into_iter().map(|r| (i, r)));
-                    i += 1;
+                Next::Wait(mut r) => {
+                    // Resolve CPU-satisfied expansions (`LATTICE_SPAWN_INHERIT=1` / NNUE router)
+                    // immediately in an inner loop before calling `eval.submit`: collapses
+                    // multi-step spawn chains to 0 GPU rounds and eliminates empty submits.
+                    loop {
+                        let mut cpu_fed = false;
+                        let mut kept = Vec::with_capacity(r.len());
+                        for req in r {
+                            if let Req::Expand { t1, n } = req {
+                                let out = {
+                                    let l = lat_of(&tasks[i], t1);
+                                    l.inherit_out(n).or_else(|| {
+                                        router.and_then(|rt| {
+                                            rt.routes(l.nodes[n as usize].state()).then(|| {
+                                                let (sl, st) = l.request(n);
+                                                rt.expand(st, &sl)
+                                            })
+                                        })
+                                    })
+                                };
+                                if let Some(out) = out {
+                                    match &mut tasks[i] {
+                                        Task::Search { t1: s, .. } => s.feed_expand(t1, n, &out),
+                                        Task::Opening { lat, .. }
+                                        | Task::Walk { lat, .. }
+                                        | Task::Rooted { lat, .. }
+                                        | Task::Anchor { lat, .. } => lat.feed_expand(n, &out),
+                                    }
+                                    cpu_fed = true;
+                                    continue;
+                                }
+                            }
+                            kept.push(req);
+                        }
+                        if !cpu_fed {
+                            reqs.extend(kept.into_iter().map(|req| (i, req)));
+                            i += 1;
+                            break;
+                        }
+                        match self.advance(&mut tasks[i])? {
+                            Next::Wait(more) => {
+                                kept.extend(more);
+                                r = kept;
+                            }
+                            Next::Replace(v) => {
+                                let last = tasks.len() - 1;
+                                deferred.retain(|d| d.0 != i);
+                                for d in deferred.iter_mut() {
+                                    if d.0 == last {
+                                        d.0 = i;
+                                    }
+                                }
+                                tasks.swap_remove(i);
+                                tasks.extend(v);
+                                break;
+                            }
+                        }
+                    }
                 }
                 Next::Replace(v) => {
                     // Queued requests are all for tasks before `i`; the
@@ -4012,19 +4076,17 @@ impl Worker<'_> {
                 }
             }
         }
-        // tier-1 batching: hold sink values back until enough are waiting (or the oldest has waited long enough);
+        // tier-1 batching: hold sink values (and optionally trunk-less first expansions via
+        // `LATTICE_T1_TRUNKS=1`) back until enough are waiting or the epoch/wait releases;
         // never for deep policy games (GenConfig::deep_workers): a 32k search with 16 in flight would wait an epoch
         // per visit (~100 s per turn at LATTICE_T1_EPOCH_US=50000)
         if let Some((k, wait)) = t1_batch().filter(|_| !self.cfg.deep_game) {
             // `LATTICE_T1_ALL=1`: every value request (openings' and rooted searches' sinks, node values), not only
             // tier-1 search sinks
             let all = t1_all();
-            let is_t1 = |r: &Req| match r {
-                Req::T1Value { n, .. } => all || *n != NONE,
-                Req::LatValue { .. } => all,
-                Req::Expand { .. } => false,
-            };
-            let fresh = reqs.iter().filter(|(_, r)| is_t1(r)).count();
+            let trunks = t1_trunks();
+            let is_t1 = |ti: usize, r: &Req| req_is_t1(tasks, ti, r, all, trunks);
+            let fresh = reqs.iter().filter(|&&(ti, ref r)| is_t1(ti, r)).count();
             let oldest = deferred.first().map(|d| d.2.elapsed());
             let others = reqs.len() - fresh;
             // `LATTICE_T1_EPOCH_US` > 0: every group releases at the same clock boundaries (one period), so the
@@ -4048,7 +4110,7 @@ impl Worker<'_> {
                 let now = Instant::now();
                 let mut keep = Vec::with_capacity(reqs.len());
                 for (ti, r) in reqs.drain(..) {
-                    if is_t1(&r) {
+                    if is_t1(ti, &r) {
                         deferred.push((ti, r, now));
                     } else {
                         keep.push((ti, r));
@@ -4061,24 +4123,10 @@ impl Worker<'_> {
         let mut slots: Vec<Vec<(u8, u8)>> = Vec::new();
         let mut ex_idx = Vec::new();
         let mut val_idx = Vec::new();
-        // expansions the NNUE router takes (LATTICE_NNUE): computed here, fed after the GPU call is submitted
-        let mut cpu_outs: Vec<(usize, u32, u32, crate::lattice::ExpandOut)> = Vec::new();
-        let router = crate::t2route::global();
         for (k, &(ti, r)) in reqs.iter().enumerate() {
             match r {
                 Req::Expand { t1, n } => {
                     let l = lat_of(&tasks[ti], t1);
-                    if let Some(out) = l.inherit_out(n) {
-                        cpu_outs.push((ti, t1, n, out));
-                        continue;
-                    }
-                    if let Some(rt) = router {
-                        if rt.routes(&l.nodes[n as usize].state()) {
-                            let (sl, st) = l.request(n);
-                            cpu_outs.push((ti, t1, n, rt.expand(st, &sl)));
-                            continue;
-                        }
-                    }
                     slots.push(l.request(n).0);
                     ex_idx.push(k);
                 }
@@ -4093,7 +4141,7 @@ impl Worker<'_> {
             let l = lat_of(&tasks[ti], t1);
             ex_reqs.push(ExpandReq {
                 root: &l.start,
-                node: &l.nodes[n as usize].state(),
+                node: l.nodes[n as usize].state(),
                 slots: &slots[j],
                 trunk: l.trunk.clone(),
             });
@@ -4121,10 +4169,7 @@ impl Worker<'_> {
                     _ => None,
                 };
                 if let Some((l, n)) = l {
-                    decls.push(crate::lview::decl_state(
-                        &l.start,
-                        l.nodes[n as usize].state().done(),
-                    ));
+                    decls.push(decl_state(&l.start, l.nodes[n as usize].state().done()));
                     en_idx.push(k);
                 }
             }
@@ -4151,19 +4196,20 @@ impl Worker<'_> {
                     if n == NONE {
                         &s.nodes[t1 as usize].state
                     } else {
-                        &s.lattice(t1).nodes[n as usize].state()
+                        s.lattice(t1).nodes[n as usize].state()
                     }
                 }
                 (
                     Req::LatValue { n },
                     Task::Walk { lat, .. } | Task::Rooted { lat, .. } | Task::Anchor { lat, .. },
-                ) => &lat.nodes[n as usize].state(),
+                ) => lat.nodes[n as usize].state(),
                 _ => unreachable!("request and task disagree"),
             };
             states.push(s);
         }
-        // Idle deferred-only round (`LATTICE_T1_HOLD_IDLE=1`): skip empty `eval.submit` and signal caller to yield.
-        if ex_reqs.is_empty() && states.is_empty() && cpu_outs.is_empty() && !deferred.is_empty() {
+        // Skip empty `eval.submit(&[], &[])` (either all work is held in `deferred`, or all
+        // tasks completed on CPU/drain). Signal `idle` when work is waiting in `deferred`.
+        if ex_reqs.is_empty() && states.is_empty() {
             self.c
                 .cpu_ns
                 .fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
@@ -4174,21 +4220,12 @@ impl Worker<'_> {
                 val_idx,
                 en_idx,
                 kids: 0,
-                idle: true,
+                idle: !deferred.is_empty(),
             });
         }
         let pending = eval.submit(&ex_reqs, &states)?;
         drop(ex_reqs);
         drop(states);
-        for (ti, t1, n, out) in &cpu_outs {
-            match &mut tasks[*ti] {
-                Task::Search { t1: s, .. } => s.feed_expand(*t1, *n, out),
-                Task::Opening { lat, .. }
-                | Task::Walk { lat, .. }
-                | Task::Rooted { lat, .. }
-                | Task::Anchor { lat, .. } => lat.feed_expand(*n, out),
-            }
-        }
         let kids = slots.iter().map(|s| s.len()).sum();
         self.c
             .cpu_ns
@@ -4206,7 +4243,7 @@ impl Worker<'_> {
 
     /// Wait for a submitted call and hand its results to the tasks.
     fn feed(&mut self, tasks: &mut [Task], f: InFlight) -> Result<()> {
-        if f.idle {
+        if f.idle || (f.ex_idx.is_empty() && f.val_idx.is_empty()) {
             return Ok(());
         }
         let t1 = Instant::now();
@@ -4331,8 +4368,27 @@ fn t1_batch() -> Option<(usize, std::time::Duration)> {
 /// `LATTICE_T1_HOLD_IDLE=1`: keep holding even when the group has nothing else to send (its round is then an empty
 /// call, a one-call delay); the wait cap still releases.
 fn t1_all() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("LATTICE_T1_ALL").is_ok_and(|v| v == "1"))
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env::var("LATTICE_T1_ALL").is_ok_and(|v| v == "1"))
+}
+
+/// Classify whether request `r` for `tasks[ti]` needs a tier-1 GPU pass and should be held by
+/// `t1_batch` (`trunks = LATTICE_T1_TRUNKS=1` includes trunk-less `Req::Expand`s).
+#[inline]
+fn req_is_t1(tasks: &[Task], ti: usize, r: &Req, all: bool, trunks: bool) -> bool {
+    match r {
+        Req::T1Value { n, .. } => all || *n != NONE,
+        Req::LatValue { .. } => all,
+        Req::Expand { t1, .. } => trunks && lat_of(&tasks[ti], *t1).trunk.is_none(),
+    }
+}
+
+/// `LATTICE_T1_TRUNKS=1`: hold trunk-less `Req::Expand`s (`l.trunk.is_none()`) in `t1_batch`
+/// alongside tier-1 value requests so they coalesce into epoch tier-1 replays instead of
+/// triggering tiny 1..15-row tier-1 replays between epochs.
+fn t1_trunks() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env::var("LATTICE_T1_TRUNKS").is_ok_and(|v| v == "1"))
 }
 
 fn t1_hold_idle() -> bool {
@@ -5701,13 +5757,19 @@ mod tests {
     use half::f16;
 
     use super::{
-        generate, make_worker, outcome_z, rooted_phase, save_pool, terminal_winner_turn,
-        GenConfig, GenCounters, RootedGroup, RootedPool, Task, E_REC_BYTES, T2_KID_BYTES,
+        generate, make_worker, outcome_z, req_is_t1, rooted_phase, save_pool, terminal_winner_turn,
+        GenConfig, GenCounters, Req, RootedGroup, RootedPool, Task, E_REC_BYTES, T2_KID_BYTES,
         T2_REC_BYTES,
     };
     use crate::game::{MinionsState, MAX_TURNS};
     use crate::lattice::tests::HashLatticeEval;
-    use crate::lattice::{ExpandOut, ExpandReq, Key, LatticeEval, RootedParams, ValueOut, WalkParams};
+    use crate::lattice::{
+        ExpandOut, ExpandReq, Key, LatticeEval, Pending, RootedParams, ValueOut, WalkParams,
+        INHERIT_STATS,
+    };
+    use crate::selfplay::random_opening;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
     use crate::lattice_ort::{eval_lview_v2, eval_lview_v2_opt, set_probe_lview_v2};
     use crate::lview::LV_SPAWN_SKIP;
     use crate::map::NUM_CELLS;
@@ -6329,5 +6391,129 @@ mod tests {
         // Root record + root energy group must still be written once.
         assert_eq!(c_skip.turns.load(Relaxed), 1);
         assert!(c_skip.t1_records.load(Relaxed) >= 1);
+    }
+
+    /// `submit_round` resolves CPU-inherited spawn expansions in an inner loop without
+    /// ever issuing an empty `eval.submit(&[], &[])`, strictly reducing GPU round-trips
+    /// when `spawn_inherit` is enabled.
+    #[test]
+    fn submit_round_drains_cpu_spawn_inherit_and_skips_empty_submits() {
+        struct CountingEval {
+            submits: AtomicUsize,
+            empty_submits: AtomicUsize,
+        }
+        impl LatticeEval for CountingEval {
+            fn both(
+                &self,
+                reqs: &[ExpandReq],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                HashLatticeEval.both(reqs, states)
+            }
+            fn submit(&self, reqs: &[ExpandReq], states: &[&StepState]) -> Result<Pending> {
+                self.submits.fetch_add(1, Relaxed);
+                if reqs.is_empty() && states.is_empty() {
+                    self.empty_submits.fetch_add(1, Relaxed);
+                }
+                Ok(Pending::ready(self.both(reqs, states)))
+            }
+        }
+
+        let mut rng = ChaCha8Rng::seed_from_u64(5150);
+        let pos = random_opening(10, 1.0884, &mut rng).0;
+        for inflight in [1usize, 8] {
+            let td = tempdir().unwrap();
+            let mut cfg = base_cfg(td.path().to_path_buf());
+            cfg.n1 = 64;
+            cfg.inflight1 = inflight;
+            cfg.t1.quick = true;
+            cfg.t1.quick_visited_plain = true;
+            cfg.t1.spawn_inherit = Some(true);
+            let t1_dir = cfg.out.join("t1");
+            let t2_dir = cfg.out.join("t2");
+            fs::create_dir_all(&t1_dir).unwrap();
+            fs::create_dir_all(&t2_dir).unwrap();
+            fs::create_dir_all(cfg.out.join("t1e")).unwrap();
+            let c = GenCounters::default();
+            let mut wk = make_worker(&cfg, 1, false, 0, &t1_dir, &t2_dir, &c);
+            wk.draining = true;
+            let eval = CountingEval {
+                submits: AtomicUsize::new(0),
+                empty_submits: AtomicUsize::new(0),
+            };
+            let si0 = INHERIT_STATS.load(Relaxed);
+            let st = StepState::begin(&pos, 77);
+            let mut tasks = vec![wk.search(st, None)];
+            let mut deferred = Vec::new();
+            while !tasks.is_empty() && c.turns.load(Relaxed) == 0 {
+                let f = wk.submit_round(&mut tasks, &mut deferred, &eval).unwrap();
+                wk.feed(&mut tasks, f).unwrap();
+            }
+            let si_hits = INHERIT_STATS.load(Relaxed) - si0;
+            let subs = eval.submits.load(Relaxed);
+            let empties = eval.empty_submits.load(Relaxed);
+            let rounds = c.rounds.load(Relaxed);
+            assert!(
+                si_hits > 0,
+                "expected spawn-inherited CPU expansions at inflight={inflight}"
+            );
+            assert_eq!(
+                empties, 0,
+                "must never issue empty eval.submit (inflight={inflight}, si_hits={si_hits})"
+            );
+            assert_eq!(subs as u64, rounds);
+        }
+    }
+
+    /// `backfill_t2` must handle lattices whose inner `StepState`s were evicted (rebuilding
+    /// only the selected top-K nodes via `ensure_state`).
+    #[test]
+    fn backfill_t2_handles_evicted_inner_states() {
+        let td = tempdir().unwrap();
+        let mut cfg = base_cfg(td.path().to_path_buf());
+        cfg.t2_backfill = 8;
+        let t1_dir = cfg.out.join("t1");
+        let t2_dir = cfg.out.join("t2");
+        fs::create_dir_all(&t1_dir).unwrap();
+        fs::create_dir_all(&t2_dir).unwrap();
+        fs::create_dir_all(cfg.out.join("t1e")).unwrap();
+        fs::create_dir_all(cfg.out.join("t2b")).unwrap();
+        let c = GenCounters::default();
+        let mut wk = make_worker(&cfg, 2, false, 0, &t1_dir, &t2_dir, &c);
+
+        let st = StepState::begin(&MinionsState::with_bid(3), 404);
+        let mut t1 = Tier1::new(st, cfg.t1.clone());
+        t1.run(&HashLatticeEval, 32).unwrap();
+        t1.lattice_mut(0).compact_cold();
+        wk.backfill_t2(&mut t1).unwrap();
+        assert!(c.t2_backfilled.load(Relaxed) > 0);
+    }
+
+    #[test]
+    fn req_is_t1_respects_trunk_less_expand_flag() {
+        let td = tempdir().unwrap();
+        let cfg = base_cfg(td.path().to_path_buf());
+        let t1_dir = cfg.out.join("t1");
+        let t2_dir = cfg.out.join("t2");
+        fs::create_dir_all(&t1_dir).unwrap();
+        fs::create_dir_all(&t2_dir).unwrap();
+        fs::create_dir_all(cfg.out.join("t1e")).unwrap();
+        let c = GenCounters::default();
+        let wk = make_worker(&cfg, 3, false, 0, &t1_dir, &t2_dir, &c);
+
+        let st = StepState::begin(&MinionsState::with_bid(3), 505);
+        let mut tasks = vec![wk.search(st, None)];
+        // Materialize root lattice with no trunk.
+        if let Task::Search { t1, .. } = &mut tasks[0] {
+            t1.run(&HashLatticeEval, 2).unwrap();
+            t1.lattice_mut(0).trunk = None;
+        }
+        let ex = Req::Expand { t1: 0, n: 0 };
+        assert!(!req_is_t1(&tasks, 0, &ex, true, false));
+        assert!(req_is_t1(&tasks, 0, &ex, true, true));
+        if let Task::Search { t1, .. } = &mut tasks[0] {
+            t1.lattice_mut(0).trunk = Some(Arc::from([f16::from_f32(0.0); 4]));
+        }
+        assert!(!req_is_t1(&tasks, 0, &ex, true, true));
     }
 }

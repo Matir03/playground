@@ -25,7 +25,7 @@
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::HashSet;
-use std::mem::take;
+use std::mem::{size_of, take};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -507,17 +507,21 @@ impl StepState {
         }
     }
 
-    /// Heap bytes this state owns: its vectors, and the cached options and
+    /// Heap bytes this state owns: its vectors (including `ictx`), and the cached options and
     /// their witnesses (the second number, separately).
     pub fn heap_bytes(&self) -> (usize, usize) {
-        let v = self
-                .post
-                .as_ref()
-                .map_or(0, |_| std::mem::size_of::<MinionsState>());
+        let post = self
+            .post
+            .as_ref()
+            .map_or(0, |a| size_of::<MinionsState>() / Arc::strong_count(a).max(1));
+        let ictx = self
+            .ictx
+            .as_ref()
+            .map_or(0, |a| size_of::<MinionsState>() / Arc::strong_count(a).max(1));
         let o = self.opts.as_ref().map_or(0, |x| {
-            x.0.capacity() + x.1.capacity() * std::mem::size_of::<TurnSpec>()
+            x.0.capacity() + x.1.capacity() * size_of::<TurnSpec>()
         });
-        (v, o)
+        (post + ictx, o)
     }
 
     /// Forget the cached options and their witnesses (a node whose children
