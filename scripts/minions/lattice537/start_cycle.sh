@@ -46,14 +46,17 @@ GPOOL=${GPOOL:-1}
 # exact --t1-node (v2_seed_node, 0.00e+00 diff) scored 0.484. Keep T1_TRUNK=0 until trunk is jointly trained.
 T1_TRUNK=${T1_TRUNK:-0}
 OUTCOME_WEIGHT=${OUTCOME_WEIGHT:-0.2}
-# Energy head training (2026-11-22, user): train conv3x3_pool + pairwise_ver on fully visited roots only
-# (latgen --energy-min-visits 0 writes roots only; --energy-min-group-visits keeps full roots, never interior nodes).
-# Used in >=4k self-play via CorePool within-Core energy promotion (cpool=1, cpcs=2.5, cpew=0.025; fv=0 stays off).
+# Energy head training (2026-11-22/23, user + rjudge-opus/carbon + 3-arm GPU ablation):
+# - conv3x3_pool + pairwise_ver on fully visited 4000v roots only (--energy-min-visits 0, --energy-min-group-visits 3000).
+# - --energy-detach: stop-gradient before ehead (1.63x faster training, zero T2Net/PosNet gradient interference).
+# - --energy-max-gens 4: caps ESet to newest 4 gens (~19k 4k-visit groups), preventing 7.5 GiB ESet RAM growth.
 ENERGY_WEIGHT=${ENERGY_WEIGHT:-0.2}
 ENERGY_ARCH=${ENERGY_ARCH:-conv3x3_pool}
 ENERGY_TARGET=${ENERGY_TARGET:-pairwise_ver}
 ENERGY_TAU=${ENERGY_TAU:-0.05}
-ENERGY_MIN_GROUP_VISITS=${ENERGY_MIN_GROUP_VISITS:-1500}
+ENERGY_MIN_GROUP_VISITS=${ENERGY_MIN_GROUP_VISITS:-3000}
+ENERGY_DETACH=${ENERGY_DETACH:-1}
+ENERGY_MAX_GENS=${ENERGY_MAX_GENS:-4}
 # Mixed precision on CUDA (auto: bf16 when supported else fp16; losses/holdout/ONNX stay fp32).
 AMP=${AMP:-auto}
 if [ -z "${LEARN_FLAGS+x}" ]; then
@@ -68,23 +71,20 @@ if [ -z "${LEARN_FLAGS+x}" ]; then
   if [ "$OUTCOME_WEIGHT" != 0 ] && [ "$OUTCOME_WEIGHT" != "0.0" ]; then
     LEARN_FLAGS="$LEARN_FLAGS --outcome-weight $OUTCOME_WEIGHT"
   fi
-  LEARN_FLAGS="$LEARN_FLAGS --energy-weight $ENERGY_WEIGHT --energy-arch $ENERGY_ARCH --energy-target $ENERGY_TARGET --energy-tau $ENERGY_TAU --energy-min-group-visits $ENERGY_MIN_GROUP_VISITS --cdf --cdf2 --value-loss mse --freeze-bn --amp $AMP"
+  LEARN_FLAGS="$LEARN_FLAGS --energy-weight $ENERGY_WEIGHT --energy-arch $ENERGY_ARCH --energy-target $ENERGY_TARGET --energy-tau $ENERGY_TAU --energy-min-group-visits $ENERGY_MIN_GROUP_VISITS"
+  if [ "$ENERGY_DETACH" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --energy-detach"; fi
+  if [ "$ENERGY_MAX_GENS" != 0 ]; then LEARN_FLAGS="$LEARN_FLAGS --energy-max-gens $ENERGY_MAX_GENS"; fi
+  LEARN_FLAGS="$LEARN_FLAGS --cdf --cdf2 --value-loss mse --freeze-bn --amp $AMP"
 fi
 export LEARN_FLAGS
-# 2026-10-14 23:45 (user): tier-2 phase descents per node 128 -> 512 (budget 16000 expansions).
-# 2026-10-15 00:30 (user): --rooted-secs 900 -> 2400: at n 512 the phase searches ~6.7 nodes/s, and gen 969
-# dropped 7204 of 13777 nodes at 900 s. 2400 s covers ~16k nodes (long generations are fine).
-# 2026-10-16 02:00 (user): no time caps. Self-play stops at 9000 tier-1 records (quick gens 995-997 wrote
-# 7.9-9.9k in 800 s), and the tier-2 phase searches 3 nodes per tier-1 record (27k), drawn at random from
-# every path node (--rooted-frac 1.0; the old frac 0.5 queued ~3.0 per record, and 2400 s dropped ~3.5k of them).
-# 2026-10-16 09:30 (user): 3 -> 2 tier-2 nodes per tier-1 record (18k; tier 2 was 69% of a ~67 min gen).
-# Section 5 Item 5c: equal-budget rooted t2 targets (--rooted-min 16 --rooted-n 0 --rooted-budget 16000;
-# 16 descents per live kid, ~1.0-1.1x old n=512 cost without prior-echo bias).
+# 2026-11-23 (rebalance 92% T1 / 8% T2 + verified 200-step GPU ablation on gen1428):
+# ROOTED_PER_T1=3 + ROOTED_MIN=24 (at EPOCHS=0.5) adds ~3 min/gen, gives 50% cleaner T2 targets,
+# and lifts training steps 133 -> 200 (beat ep=0.5 on every metric: prior_exc, val_mse, node_mse, t1_mse, out_mse, e_t10).
 TARGET_T1=${TARGET_T1:-9000}
-ROOTED_PER_T1=${ROOTED_PER_T1:-2}
-ROOTED_MIN=${ROOTED_MIN:-16}
+ROOTED_PER_T1=${ROOTED_PER_T1:-3}
+ROOTED_MIN=${ROOTED_MIN:-24}
 ROOTED_N=${ROOTED_N:-0}
-ROOTED_BUDGET=${ROOTED_BUDGET:-16000}
+ROOTED_BUDGET=${ROOTED_BUDGET:-24000}
 ROOTED_TASKS=${ROOTED_TASKS:-16}
 ROOTED_INFLIGHT=${ROOTED_INFLIGHT:-8}
 export T2_RECORDS="${T2_RECORDS:---target-t1 $TARGET_T1 --rooted-frac 1.0 --rooted-per-t1 $ROOTED_PER_T1 --rooted-secs 0 --rooted-min $ROOTED_MIN --rooted-n $ROOTED_N --rooted-budget $ROOTED_BUDGET --rooted-tasks $ROOTED_TASKS --rooted-inflight $ROOTED_INFLIGHT}"
@@ -271,24 +271,31 @@ export SEARCH_FLAGS SEARCH_SPEC SEARCH_T1X GATE_T1X
 # - MIMALLOC_PURGE_DELAY=5000 (default 10ms drove madvise/mmap_lock storms during heap growth).
 # - GAMES=16 at N1=1600 (256 concurrent games vs 384 -> drops VmHWM ~19 GiB -> ~12.5 GiB on 0-swap host
 #   while keeping 256 x 16 = 4,096 in-flight leaves feeding the GPU). All knobs env-overridable.
-# 2026-11-22 (N1=4000 deep self-play RAM safety & subtree reuse):
-# - GAMES=4 at N1=4000 (64 concurrent games x 16 in-flight = 1,024 leaves -> ~11-15 GiB peak RSS vs 22.7 GiB at GAMES=8,
-#   and faster GPU throughput ~9.5k values/s on 0-swap 29 GiB host).
-# - T1_MIN_VISITS=200 (only deep >=200-visit interior nodes + full 4000v roots enter t1/).
-# - KEEP_TREE=1 (--keep-tree reuses played turn's Tier-1 subtree + child lattice without double-recording).
+# 2026-11-23 (N1=4000 optimized binary eaa57cd + verified Arm B GPU sweep):
+# - GAMES=4, LATTICE_SESSIONS=3, MIMALLOC_PURGE_DELAY=500, LATTICE_PIPE_MIN=64, LATTICE_T1_TRUNKS=1, LATTICE_ONE_STREAM=1:
+#   12.72 GiB peak RSS (-3.3 GiB vs gen1427), +8.6% exp/s, +18.7% deep T1 rec/s, 74 rows/call (was 53).
+# - TEMP1=0.5: cuts >5% move blunders 3.4x (38.6% -> 11.2%), doubles --keep-tree reuse (137 -> 267v/turn),
+#   cleans real game outcomes & rooted T2 paths while keeping med(eff_moves)=28.
+# - T2_BACKFILL=0: saves 138 MB/gen + ~30B unused Key::includes()/gen (t2b/ is unread by learner).
 WORKERS=${WORKERS:-16}
 GAMES=${GAMES:-4}
 INFLIGHT=${INFLIGHT:-16}
 LATTICE_SESSIONS=${LATTICE_SESSIONS:-3}
 T2_CACHE_MB=${T2_CACHE_MB:-2048}
 T1_MIN_VISITS=${T1_MIN_VISITS:-200}
+TEMP1=${TEMP1:-0.5}
+T2_BACKFILL=${T2_BACKFILL:-0}
 KEEP_TREE=${KEEP_TREE:-1}
 KEEP_TREE_FLAG=$([ "$KEEP_TREE" = 1 ] && echo "--keep-tree")
-export MIMALLOC_PURGE_DELAY=${MIMALLOC_PURGE_DELAY:-5000}
+export GATE_THREADS=${GATE_THREADS:-16}
+export MIMALLOC_PURGE_DELAY=${MIMALLOC_PURGE_DELAY:-500}
+export LATTICE_PIPE_MIN=${LATTICE_PIPE_MIN:-64}
+export LATTICE_T1_TRUNKS=${LATTICE_T1_TRUNKS:-1}
+export LATTICE_ONE_STREAM=${LATTICE_ONE_STREAM:-1}
 export BIN=${BIN:-$D/bin/minions-engine.cycle} STEPS_INC=1 LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 LATTICE_SINK_TRUNKS=0 LATTICE_EVICT=1 LATTICE_T1_ALL=1 LATTICE_T1_MIN=100000 LATTICE_T1_WAIT_US=150000 LATTICE_T1_EPOCH_US=50000 LATTICE_T1_HOLD_IDLE=1
-export GEN_FLAGS="${GEN_FLAGS:---workers $WORKERS --games $GAMES --inflight $INFLIGHT --ramp-secs 60 --random-handicap --lattice-sessions $LATTICE_SESSIONS --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t1-min-visits $T1_MIN_VISITS $KEEP_TREE_FLAG --t2-cache-mb $T2_CACHE_MB --backup-p $BACKUP_P --t2-backfill 48}"
+export GEN_FLAGS="${GEN_FLAGS:---workers $WORKERS --games $GAMES --inflight $INFLIGHT --ramp-secs 60 --random-handicap --lattice-sessions $LATTICE_SESSIONS --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t1-min-visits $T1_MIN_VISITS --temp1 $TEMP1 $KEEP_TREE_FLAG --t2-cache-mb $T2_CACHE_MB --backup-p $BACKUP_P --t2-backfill $T2_BACKFILL}"
 export PW_SPEC="pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=${BACKUP_P}${GATE_T1X}:"
-echo "=== cycle start: N1 $N1 t1_min $T1_MIN_VISITS keep_tree $KEEP_TREE widening c $PW_C alpha $PW_ALPHA dc $PW_C_DEEP cpool $CORE_POOL cpew $CORE_POOL_EW bp $BACKUP_P even_bid $EVEN_BID_TARGET ($(date '+%m-%d %T'))" >> $D/cycle.log
+echo "=== cycle start: N1 $N1 temp1 $TEMP1 t1_min $T1_MIN_VISITS keep_tree $KEEP_TREE widening c $PW_C alpha $PW_ALPHA dc $PW_C_DEEP cpool $CORE_POOL cpew $CORE_POOL_EW bp $BACKUP_P even_bid $EVEN_BID_TARGET ($(date '+%m-%d %T'))" >> $D/cycle.log
 echo "===   SEARCH_FLAGS=$SEARCH_FLAGS" >> $D/cycle.log
 echo "===   PW_SPEC=$PW_SPEC" >> $D/cycle.log
 echo "===   LEARN_FLAGS=$LEARN_FLAGS" >> $D/cycle.log
