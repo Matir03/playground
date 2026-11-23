@@ -142,13 +142,15 @@ fi
 export BACKUP_P=${BACKUP_P:-16}
 # 2026-11-22 (user): N1=4000 deep self-play with CorePool + within-Core Energy (dc=4, cpool=1, cpcs=2.5, cpew=0.025),
 # verified +22 Elo (0.531, 68-60) vs 4400v base_dc4 and +2.24 SE (p=0.0077) over N=193 16k verdicts.
-# Gates default to EVAL_N1=800 (where dc=4/cpool are below threshold), so GATE_T1X omits dc/cpool unless GATE_DEEP=1.
+# 2026-11-23 (user): championship gates run at EVAL_N1=4000 with GATE_DEEP=1 (dc=4, cpool=1, cpcs=2.5, cpew=0.025)
+# to match N1=4000 self-play identically (uncontended via GATE_SYNC=1, ~30-35 min once every 12 gens).
+export EVAL_N1=${EVAL_N1:-4000}
 PW_C_DEEP=${PW_C_DEEP:-4}
 CORE_POOL=${CORE_POOL:-1}
 CORE_POOL_C=${CORE_POOL_C:-2.5}
 CORE_POOL_EW=${CORE_POOL_EW:-0.025}
 CORE_POOL_BURST=${CORE_POOL_BURST:-0}
-GATE_DEEP=${GATE_DEEP:-0}
+GATE_DEEP=${GATE_DEEP:-1}
 PLY_DEDUP=${PLY_DEDUP:-1}
 KILL_REUSE_DEAD=${KILL_REUSE_DEAD:-1}
 COMBAT_SPLIT=${COMBAT_SPLIT:-1}
