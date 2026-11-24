@@ -25,20 +25,23 @@
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::HashSet;
+use std::env;
 use std::mem::{size_of, take};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
 use crate::arena::{give_back, take_set, CellList, InlineStack};
-use crate::assign::{self, Target};
+use crate::assign::{self, hall_violated, Attacker, Target};
 use crate::bitboard::{self, bit, cells, dilate, has, reachable, Bb, FULL};
+use crate::clock::Tick;
 use crate::game::{
     byte_mask, Minions, MinionsMove, MinionsState, MAX_CYCLE, MOVED, PHASE_ATTACK, PHASE_SPAWN,
 };
+use crate::legal;
 use crate::map::{dist, IS_GRAVEYARD, N, NO_CELL, NUM_CELLS};
 use crate::turn::{
     declared_cycles, kill_damage_against, realize, realize_attack_quiet, TurnSpec, MOVE_DEST,
@@ -1365,6 +1368,16 @@ impl StepState {
                 lg.add(v, cand_log::PENDING);
                 continue;
             }
+            // With the unfated enemies treated as removable the relaxation is
+            // a necessary condition; check it before `known_realizable` so
+            // relaxed-infeasible candidates skip `attack_part_fast` completely.
+            let open = self.enemies[self.idx + 1..]
+                .iter()
+                .fold(0, |b, &x| b | bit(x));
+            if !relaxed_feasible(&self.base, &spec, &[], open) {
+                lg.add(v, cand_log::RELAXED);
+                continue; // necessary even with the unfated enemies removable
+            }
             let mut cand = *wit;
             cand.targets[e as usize] = v;
             if defer_level() == 0 && known_realizable(&self.base, &cand) {
@@ -1375,8 +1388,8 @@ impl StepState {
             }
             // (2026-11-12) the polynomial three-verdict decision (`STEPS_LEGAL=1`) in place of the searches below;
             // undecided falls through to them
-            if crate::legal::eager() {
-                match crate::legal::check(&self.base, &spec, &self.enemies[..=self.idx], &[]) {
+            if legal::eager() {
+                match legal::check(&self.base, &spec, &self.enemies[..=self.idx], &[]) {
                     Some(Ok((w, path))) => {
                         exact_cache_put(&self.base, &w, &path);
                         out.push(v);
@@ -1390,18 +1403,6 @@ impl StepState {
                     }
                     None => {}
                 }
-            }
-            // With the unfated enemies treated as removable the relaxation is
-            // a necessary condition; treating them as staying (as the
-            // constructor does) is not -- killing one can open a path -- so
-            // that only gates the cheap constructor, and the exact search
-            // decides.
-            let open = self.enemies[self.idx + 1..]
-                .iter()
-                .fold(0, |b, &x| b | bit(x));
-            if !relaxed_feasible(&self.base, &spec, &[], open) {
-                lg.add(v, cand_log::RELAXED);
-                continue; // necessary even with the unfated enemies removable
             }
             if defer_level() > 0 && !t.stats().necromancer {
                 out.push(v);
@@ -1935,6 +1936,12 @@ impl StepState {
         // (2026-11-16) with fast_t: c's unmasked reach at the plan's end; c's targets at the turn start (relocations)
         let (mut raw_t, mut base_t): (Option<Bb>, Option<Bb>) = (None, None);
         let own_ok = !is_pending(wit);
+        // Lazily computed per-unit caches shared across candidates that miss `move_try_into`:
+        // - `move_rctx`: base attacker reach bitboards (BFS once per unit instead of per offset).
+        // - `wit_other_dests`: bitboard of every other friendly unit's destination in `wit`
+        //   (if `d` collides with it and no enemy necromancer is fated to die, `cand` cannot realize).
+        let mut move_rctx: Option<Option<MoveRelaxedCtx>> = None;
+        let mut wit_other_dests: Option<Bb> = None;
         // (2026-11-15) the candidate offsets as a mask from the reachable hexes (and the witness's own choice, which
         // passes without reach), walked in offset order: the same candidates as testing all 37 offsets
         const _: () = assert!(N_OFFSETS <= 64);
@@ -2130,17 +2137,63 @@ impl StepState {
                 }
                 continue;
             }
-            // The current witness, with this unit's move swapped in.
-            let mut cand = *wit;
-            cand.moves[c as usize] = k;
-            if defer_level() == 0 && known_realizable(&self.base, &cand) {
-                out.push(k);
-                ws.push(cand);
-                lg.add(k, cand_log::FAST);
-                continue;
+            // A necessary condition here: every enemy is fated by now, so
+            // the relaxation's "undecided enemies stay" is vacuous.
+            // Check it before `known_realizable` using the lazily precomputed
+            // per-unit attacker reach cache so relaxed-infeasible candidates
+            // never pay for `attack_part_fast` or repeated BFS.
+            let rctx_opt = move_rctx
+                .get_or_insert_with(|| MoveRelaxedCtx::new(&self.base, &self.spec, &self.friends[..self.idx], c));
+            if let Some(rctx) = rctx_opt.as_ref() {
+                if !rctx.feasible(&self.base, &spec, c, d) {
+                    lg.add(k, cand_log::RELAXED);
+                    continue;
+                }
             }
-            if crate::legal::eager() {
-                match crate::legal::check(&self.base, &spec, &self.enemies, &self.friends[..=self.idx]) {
+            // The current witness, with this unit's move swapped in.
+            if defer_level() == 0 {
+                let clash = has(
+                    *wit_other_dests.get_or_insert_with(|| {
+                        let base = &self.base;
+                        let necro_fated = cells(side_bb(base, 1)).any(|e| {
+                            self.spec.targets[e as usize] != TARGET_STAY
+                                && base.piece_at(e).is_some_and(|(_, u)| u.stats().necromancer)
+                        });
+                        if necro_fated {
+                            return 0;
+                        }
+                        let mut m: Bb = 0;
+                        for f in cells(side_bb(base, 0)) {
+                            if f == c {
+                                continue;
+                            }
+                            let mk = wit.moves[f as usize];
+                            let fd = if mk == NO_MOVE || mk == 0 {
+                                f
+                            } else {
+                                MOVE_DEST[f as usize][mk as usize]
+                            };
+                            if fd != NO_CELL {
+                                m |= bit(fd);
+                            }
+                        }
+                        m
+                    }),
+                    d,
+                );
+                if !clash {
+                    let mut cand = *wit;
+                    cand.moves[c as usize] = k;
+                    if known_realizable(&self.base, &cand) {
+                        out.push(k);
+                        ws.push(cand);
+                        lg.add(k, cand_log::FAST);
+                        continue;
+                    }
+                }
+            }
+            if legal::eager() {
+                match legal::check(&self.base, &spec, &self.enemies, &self.friends[..=self.idx]) {
                     Some(Ok((w, path))) => {
                         exact_cache_put(&self.base, &w, &path);
                         out.push(k);
@@ -2154,13 +2207,6 @@ impl StepState {
                     }
                     None => {}
                 }
-            }
-            // A necessary condition here: every enemy is fated by now, so
-            // the relaxation's "undecided enemies stay" is vacuous.
-            // (`witness_drop_rate` checks it.)
-            if !relaxed_feasible(&self.base, &spec, &dec, 0) {
-                lg.add(k, cand_log::RELAXED);
-                continue;
             }
             // Not necessary (it routes evacuating units on vertex-disjoint
             // paths, but friends pass through friends), so it only gates the
@@ -4572,12 +4618,24 @@ pub fn exact_realize(
     e
 }
 
+/// Opt-in cap on the atomic-DFS budget after `plan_realize` returns `Unknown`
+/// (`STEPS_HANDOFF_BUDGET`, default `0` = full `exact_budget()` for exact default parity).
+fn handoff_budget() -> u32 {
+    static V: OnceLock<u32> = OnceLock::new();
+    *V.get_or_init(|| {
+        env::var("STEPS_HANDOFF_BUDGET")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
 fn exact_realize_inner(
     base: &MinionsState,
     spec: &TurnSpec,
     decided: Bb,
     fated: Bb,
-    budget: u32,
+    mut budget: u32,
 ) -> Exact {
     // A complete declaration without the necromancer declared: the DP realizer is exact (STEPS_DP_REALIZE).
     if dp_on() && decided == side_bb(base, 0) && fated == side_bb(base, 1) {
@@ -5204,6 +5262,12 @@ fn exact_realize_inner(
             EXACT_STATS[3].fetch_add(ns, Relaxed);
             EXACT_STATS[2].fetch_add(1, Relaxed);
             return Exact::Unknown;
+        }
+        let hb = handoff_budget();
+        if hb > 0 && hb < budget {
+            budget = hb;
+            c.budget = budget;
+            c.max_hits = u64::from(budget) * exact_hit_mult();
         }
     }
     let t0 = std::time::Instant::now();
@@ -6641,38 +6705,304 @@ fn kill_targets(
     Some(targets)
 }
 
+/// Thread-local reusable buffers for `relaxed_feasible` so the hot option-check path
+/// does zero per-candidate heap allocations.
+struct RelaxedScratch {
+    atk: Vec<(u8, Unit, Bb)>,
+    targets: Vec<Target>,
+    assign_atk: Vec<Attacker>,
+    reach_pool: Vec<Vec<(usize, u32)>>,
+}
+
+impl RelaxedScratch {
+    fn new() -> Self {
+        RelaxedScratch {
+            atk: Vec::new(),
+            targets: Vec::new(),
+            assign_atk: Vec::new(),
+            reach_pool: Vec::new(),
+        }
+    }
+
+    fn recycle_targets(&mut self) {
+        for mut t in self.targets.drain(..) {
+            t.reach.clear();
+            self.reach_pool.push(t.reach);
+        }
+    }
+
+    fn check(&mut self, base: &MinionsState, spec: &TurnSpec, fated_enemies: Bb) -> bool {
+        self.recycle_targets();
+        self.assign_atk.clear();
+        for e in cells(fated_enemies) {
+            let t = spec.targets[e as usize];
+            let Some((sd, tu)) = base.piece_at(e) else {
+                continue;
+            };
+            if sd == 0 {
+                continue;
+            }
+            let need = if t == TARGET_UNSUMMON {
+                1
+            } else {
+                tu.stats().defense.saturating_sub(base.damage_on(e)) as u32
+            };
+            let mut reach = self.reach_pool.pop().unwrap_or_default();
+            reach.clear();
+            let mut sum_dmg = 0u32;
+            for (i, &(_, u, ends)) in self.atk.iter().enumerate() {
+                let ring = attack_ring(e, u.stats().range);
+                if ends & ring == 0 {
+                    continue;
+                }
+                let dmg = if t == TARGET_UNSUMMON {
+                    u32::from(matches!(u.stats().attack, Attack::Unsummon))
+                } else {
+                    kill_damage_against(u, tu) as u32
+                };
+                if dmg > 0 {
+                    reach.push((i, dmg));
+                    sum_dmg += dmg;
+                }
+            }
+            if reach.is_empty() || sum_dmg < need {
+                reach.clear();
+                self.reach_pool.push(reach);
+                return false;
+            }
+            self.targets.push(Target {
+                cell: e,
+                need,
+                reach,
+            });
+        }
+        if self.targets.is_empty() {
+            return true;
+        }
+        for &(c, _, _) in &self.atk {
+            self.assign_atk.push(Attacker {
+                cell: c,
+                attacks: 1,
+            });
+        }
+        if hall_violated(&self.targets, &self.assign_atk) {
+            return false;
+        }
+        let mut budget = POSITION_BUDGET;
+        positions_exists(&self.targets, &self.atk, &mut budget) != Some(false)
+    }
+}
+
+thread_local! {
+    static RELAXED_SCRATCH: RefCell<RelaxedScratch> = RefCell::new(RelaxedScratch::new());
+}
+
+/// Per-unit cached attacker reach bitboards for `Stage::Moves`: computes `reachable()` BFS
+/// ONCE per unit `c` instead of once per candidate offset `k`.
+struct MoveRelaxedCtx {
+    fated_enemies: Bb,
+    base_atk: [(u8, Unit, Bb, bool); NUM_CELLS],
+    n_atk: usize,
+    c_unit: Option<(Unit, bool)>,
+}
+
+impl MoveRelaxedCtx {
+    fn new(base: &MinionsState, spec: &TurnSpec, decided_before: &[u8], c: u8) -> Option<Self> {
+        let fated_enemies = side_bb(base, 1) & !byte_mask(&spec.targets, TARGET_STAY, TARGET_STAY);
+        if fated_enemies == 0 {
+            return None;
+        }
+        let staying_enemies: Bb =
+            side_bb(base, 1) & byte_mask(&spec.targets, TARGET_STAY, TARGET_STAY);
+        let mut claimed: Bb = 0;
+        let mut decided_bb: Bb = 0;
+        for &f in decided_before {
+            decided_bb |= bit(f);
+            let k = spec.moves[f as usize];
+            claimed |= bit(if k == NO_MOVE {
+                f
+            } else {
+                MOVE_DEST[f as usize][k as usize]
+            });
+        }
+        let mut base_atk = [(0u8, Unit::Zombie, 0u128, false); NUM_CELLS];
+        let mut n_atk = 0usize;
+        let mut c_unit = None;
+        for f in cells(side_bb(base, 0)) {
+            let (_, u) = base.piece_at(f).expect("own unit");
+            if !base.can_attack_piece(f, u) {
+                continue;
+            }
+            let st = u.stats();
+            if f == c {
+                c_unit = Some((u, st.lumbering));
+                continue;
+            }
+            let (ends, is_undecided) = if has(decided_bb, f) {
+                let k = spec.moves[f as usize];
+                let fd = if k == NO_MOVE {
+                    f
+                } else {
+                    MOVE_DEST[f as usize][k as usize]
+                };
+                let e = if st.lumbering && fd != f { 0 } else { bit(fd) };
+                (e, false)
+            } else {
+                let stay = if has(claimed, f) { 0 } else { bit(f) };
+                let e = if st.lumbering || !base.can_move_piece(f) {
+                    stay
+                } else {
+                    let pass = if st.flying {
+                        FULL
+                    } else {
+                        FULL & !staying_enemies
+                    };
+                    let moves = reachable(bit(f), st.speed, pass)
+                        & !bit(f)
+                        & !claimed
+                        & !staying_enemies;
+                    stay | moves
+                };
+                (e, true)
+            };
+            if ends != 0 {
+                base_atk[n_atk] = (f, u, ends, is_undecided);
+                n_atk += 1;
+            }
+        }
+        Some(MoveRelaxedCtx {
+            fated_enemies,
+            base_atk,
+            n_atk,
+            c_unit,
+        })
+    }
+
+    fn feasible(&self, base: &MinionsState, spec: &TurnSpec, c: u8, d: u8) -> bool {
+        let t0 = Tick::now();
+        let d_bit = bit(d);
+        let r = RELAXED_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            sc.atk.clear();
+            let mut c_inserted = false;
+            for &(f, u, base_ends, is_undecided) in &self.base_atk[..self.n_atk] {
+                if !c_inserted && f > c {
+                    if let Some((cu, lumbering)) = self.c_unit {
+                        if !(lumbering && d != c) {
+                            sc.atk.push((c, cu, d_bit));
+                        }
+                    }
+                    c_inserted = true;
+                }
+                let ends = if is_undecided {
+                    base_ends & !d_bit
+                } else {
+                    base_ends
+                };
+                if ends != 0 {
+                    sc.atk.push((f, u, ends));
+                }
+            }
+            if !c_inserted {
+                if let Some((cu, lumbering)) = self.c_unit {
+                    if !(lumbering && d != c) {
+                        sc.atk.push((c, cu, d_bit));
+                    }
+                }
+            }
+            sc.check(base, spec, self.fated_enemies)
+        });
+        prof::add(5, t0);
+        r
+    }
+}
+
 /// A cheap necessary condition for the declared kills: reach on real end
 /// hexes, the deficiency bound, and a positional search (budget-limited).
 /// A necessary condition for `spec`'s declared kills and decided moves when
 /// the enemies in `open` are still unfated (they may be killed to open paths
 /// and hexes, so they are treated as removable).
 fn relaxed_feasible(base: &MinionsState, spec: &TurnSpec, decided: &[u8], open: Bb) -> bool {
-    let t0 = crate::clock::Tick::now();
+    let t0 = Tick::now();
     let r = relaxed_feasible_inner(base, spec, decided, open);
     prof::add(5, t0);
     r
 }
 
 fn relaxed_feasible_inner(base: &MinionsState, spec: &TurnSpec, decided: &[u8], open: Bb) -> bool {
-    let atk = attackers(base, spec, decided, 0, open);
-    let Some(targets) = kill_targets(base, spec, &atk) else {
-        return false;
-    };
-    if targets.is_empty() {
+    let fated_enemies = side_bb(base, 1) & !byte_mask(&spec.targets, TARGET_STAY, TARGET_STAY);
+    if fated_enemies == 0 {
         return true;
     }
-    let attackers: Vec<assign::Attacker> = atk
-        .iter()
-        .map(|&(c, _, _)| assign::Attacker {
-            cell: c,
-            attacks: 1,
-        })
-        .collect();
-    if assign::hall_violation(&targets, &attackers).is_some() {
-        return false;
+    RELAXED_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        fill_attackers(base, spec, decided, 0, open, &mut sc.atk);
+        sc.check(base, spec, fated_enemies)
+    })
+}
+
+fn fill_attackers(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    decided: &[u8],
+    block: Bb,
+    open: Bb,
+    out: &mut Vec<(u8, Unit, Bb)>,
+) {
+    out.clear();
+    let staying_enemies: Bb =
+        side_bb(base, 1) & byte_mask(&spec.targets, TARGET_STAY, TARGET_STAY) & !open;
+    let mut claimed: Bb = 0;
+    let mut decided_bb: Bb = 0;
+    for &f in decided {
+        decided_bb |= bit(f);
+        let k = spec.moves[f as usize];
+        claimed |= bit(if k == NO_MOVE {
+            f
+        } else {
+            MOVE_DEST[f as usize][k as usize]
+        });
     }
-    let mut budget = POSITION_BUDGET;
-    positions(base, &targets, &atk, &mut budget, &mut |_| true) != Some(false)
+    for c in cells(side_bb(base, 0)) {
+        let (_, u) = base.piece_at(c).expect("own unit");
+        if !base.can_attack_piece(c, u) {
+            continue;
+        }
+        let st = u.stats();
+        let ends: Bb = if has(decided_bb, c) {
+            let k = spec.moves[c as usize];
+            let d = if k == NO_MOVE {
+                c
+            } else {
+                MOVE_DEST[c as usize][k as usize]
+            };
+            if st.lumbering && d != c {
+                0
+            } else {
+                bit(d)
+            }
+        } else {
+            let stay = if has(claimed, c) { 0 } else { bit(c) };
+            if st.lumbering || !base.can_move_piece(c) {
+                stay
+            } else {
+                let pass = if st.flying {
+                    FULL
+                } else {
+                    FULL & !staying_enemies
+                };
+                let moves = reachable(bit(c), st.speed, pass)
+                    & !bit(c)
+                    & !claimed
+                    & !staying_enemies
+                    & !block;
+                stay | moves
+            }
+        };
+        if ends != 0 {
+            out.push((c, u, ends));
+        }
+    }
 }
 
 /// Build a complete fates+moves declaration that realizes `spec`'s declared
@@ -6792,36 +7122,99 @@ const POSITION_BUDGET: u32 = 4000;
 const WITNESS_ATTEMPTS: u32 = 24;
 
 /// Enumerate assignments of attackers to distinct hexes covering every target
+/// Zero-allocation existence check matching [`positions`] with `&mut |_| true`.
+fn positions_exists(targets: &[Target], atk: &[(u8, Unit, Bb)], budget: &mut u32) -> Option<bool> {
+    let n = targets.len();
+    let mut order = [0usize; NUM_CELLS];
+    for (i, slot) in order.iter_mut().enumerate().take(n) {
+        *slot = i;
+    }
+    order[..n].sort_by_key(|&i| targets[i].reach.len());
+    positions_exists_dfs(targets, &order[..n], 0, 0, atk, 0, 0, budget)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn positions_exists_dfs(
+    targets: &[Target],
+    order: &[usize],
+    ti: usize,
+    owed: u32,
+    atk: &[(u8, Unit, Bb)],
+    used: u64,
+    hexes: Bb,
+    budget: &mut u32,
+) -> Option<bool> {
+    if ti == order.len() {
+        return Some(true);
+    }
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    let t = &targets[order[ti]];
+    let owed = if owed == 0 { t.need } else { owed };
+    let mut unknown = false;
+    for &(ai, dmg) in &t.reach {
+        if used & (1 << ai) != 0 {
+            continue;
+        }
+        let free = atk[ai].2 & attack_ring(t.cell, atk[ai].1.stats().range) & !hexes;
+        for h in cells(free) {
+            let (nti, nowed) = if dmg >= owed {
+                (ti + 1, 0)
+            } else {
+                (ti, owed - dmg)
+            };
+            match positions_exists_dfs(
+                targets,
+                order,
+                nti,
+                nowed,
+                atk,
+                used | (1 << ai),
+                hexes | bit(h),
+                budget,
+            ) {
+                Some(true) => return Some(true),
+                None => unknown = true,
+                Some(false) => {}
+            }
+            if *budget == 0 {
+                return None;
+            }
+        }
+    }
+    if unknown {
+        None
+    } else {
+        Some(false)
+    }
+}
+
+/// Enumerate disjoint-attacker, distinct-hex placements covering `targets`
 /// (most constrained target first), calling `found` on each; stops when it
 /// returns true. `Some(true)` if stopped by `found`, `Some(false)` if
 /// exhausted, `None` if the budget ran out.
 fn positions(
     _base: &MinionsState,
-    targets: &[assign::Target],
+    targets: &[Target],
     atk: &[(u8, Unit, Bb)],
     budget: &mut u32,
     found: &mut dyn FnMut(&[(usize, u8)]) -> bool,
 ) -> Option<bool> {
-    let mut order: Vec<usize> = (0..targets.len()).collect();
-    order.sort_by_key(|&i| targets[i].reach.len());
-    let rings: Vec<Vec<Bb>> = targets
-        .iter()
-        .map(|t| {
-            atk.iter()
-                .map(|&(_, u, _)| {
-                    bitboard::reachable(bit(t.cell), u.stats().range, FULL) & !bit(t.cell)
-                })
-                .collect()
-        })
-        .collect();
+    let n = targets.len();
+    let mut order = [0usize; NUM_CELLS];
+    for (i, slot) in order.iter_mut().enumerate().take(n) {
+        *slot = i;
+    }
+    order[..n].sort_by_key(|&i| targets[i].reach.len());
     let mut chosen = Vec::new();
     positions_dfs(
         targets,
-        &order,
+        &order[..n],
         0,
         0,
         atk,
-        &rings,
         0,
         0,
         &mut chosen,
@@ -6832,12 +7225,11 @@ fn positions(
 
 #[allow(clippy::too_many_arguments)]
 fn positions_dfs(
-    targets: &[assign::Target],
+    targets: &[Target],
     order: &[usize],
     ti: usize,
     owed: u32,
     atk: &[(u8, Unit, Bb)],
-    rings: &[Vec<Bb>],
     used: u64,
     hexes: Bb,
     chosen: &mut Vec<(usize, u8)>,
@@ -6862,8 +7254,8 @@ fn positions_dfs(
         if used & (1 << ai) != 0 {
             continue;
         }
-        let free = atk[ai].2 & rings[order[ti]][ai] & !hexes;
-        for h in bitboard::cells(free) {
+        let free = atk[ai].2 & attack_ring(t.cell, atk[ai].1.stats().range) & !hexes;
+        for h in cells(free) {
             let (nti, nowed) = if dmg >= owed {
                 (ti + 1, 0)
             } else {
@@ -6876,7 +7268,6 @@ fn positions_dfs(
                 nti,
                 nowed,
                 atk,
-                rings,
                 used | (1 << ai),
                 hexes | bit(h),
                 chosen,
@@ -6991,6 +7382,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::selfplay::random_opening;
     use rand::Rng;
 
     /// Walk random step paths through whole games. Every completed path must
@@ -7750,5 +8142,79 @@ mod tests {
             }
             real = s.real_base();
         }
+    }
+
+    /// `MoveRelaxedCtx::feasible` and `positions_exists` must match standalone
+    /// `relaxed_feasible` and `positions` on every candidate move offset.
+    #[test]
+    fn move_relaxed_ctx_and_positions_exists_exact_parity() {
+        let mut rng = ChaCha8Rng::seed_from_u64(2026);
+        let mut checked = 0usize;
+        for turns in [10u32, 14, 18, 22] {
+            for pos_i in 0..4u64 {
+                let pos = random_opening(turns, 1.0884, &mut rng).0;
+                if Minions::outcome(&pos).is_terminal() {
+                    continue;
+                }
+                let mut s = StepState::begin(&pos, 100 + pos_i);
+                while s.stage == Stage::Fates && !s.is_terminal() {
+                    let ch = s.children();
+                    if ch.is_empty() {
+                        break;
+                    }
+                    // Prefer kills when offered so `fated_enemies != 0` is exercised heavily.
+                    let pick = ch
+                        .iter()
+                        .copied()
+                        .find(|&v| v != TARGET_STAY)
+                        .unwrap_or(ch[0]);
+                    s.apply(pick);
+                }
+                if s.stage != Stage::Moves || s.is_terminal() {
+                    continue;
+                }
+                while s.stage == Stage::Moves && !s.is_terminal() {
+                    let c = s.friends[s.idx];
+                    let dec_before = &s.friends[..s.idx];
+                    let dec_with = &s.friends[..=s.idx];
+                    let rctx = MoveRelaxedCtx::new(&s.base, &s.spec, dec_before, c);
+                    for k in 0..N_OFFSETS as u8 {
+                        let d = MOVE_DEST[c as usize][k as usize];
+                        if d == NO_CELL {
+                            continue;
+                        }
+                        let mut spec = s.spec;
+                        spec.moves[c as usize] = k;
+                        let fast = rctx
+                            .as_ref()
+                            .map_or(true, |ctx| ctx.feasible(&s.base, &spec, c, d));
+                        let ref_ok = relaxed_feasible(&s.base, &spec, dec_with, 0);
+                        assert_eq!(
+                            fast, ref_ok,
+                            "MoveRelaxedCtx mismatch at turns={turns} pos={pos_i} c={c} k={k}"
+                        );
+                        // Also cross-check `positions_exists` against `positions`.
+                        let atk = attackers(&s.base, &spec, dec_with, 0, 0);
+                        if let Some(targets) = kill_targets(&s.base, &spec, &atk) {
+                            if !targets.is_empty() {
+                                let mut b1 = POSITION_BUDGET;
+                                let mut b2 = POSITION_BUDGET;
+                                let p1 = positions_exists(&targets, &atk, &mut b1);
+                                let p2 = positions(&s.base, &targets, &atk, &mut b2, &mut |_| true);
+                                assert_eq!(p1, p2);
+                                assert_eq!(b1, b2);
+                            }
+                        }
+                        checked += 1;
+                    }
+                    let ch = s.children();
+                    if ch.is_empty() {
+                        break;
+                    }
+                    s.apply(ch[rng.gen_range(0..ch.len())]);
+                }
+            }
+        }
+        assert!(checked > 200, "expected >200 move offsets checked, got {checked}");
     }
 }

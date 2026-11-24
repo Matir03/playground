@@ -10,7 +10,7 @@
 
 use crate::map::NUM_CELLS;
 use std::cell::{Cell, RefCell};
-use std::mem::MaybeUninit;
+use std::mem::{align_of, size_of, MaybeUninit};
 
 /// A list of at most [`NUM_CELLS`] cells, inline.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -113,17 +113,20 @@ impl<'a> IntoIterator for &'a CellList {
     }
 }
 
-/// A bump arena: chunks that double from 512 bytes to 1 MiB, freed all at once on drop. Allocation needs
-/// `&mut self`, so a lattice passes its arena beside the node it changes (disjoint fields).
+/// A bump arena: chunks that grow by 1.5x from 512 bytes to 256 KiB (with 1-slot spare tail reuse),
+/// freed all at once on drop. Allocation needs `&mut self`, so a lattice passes its arena beside
+/// the node it changes (disjoint fields).
 pub struct Arena {
     chunks: Vec<Box<[MaybeUninit<u64>]>>,
     ptr: usize,
     end: usize,
+    spare_ptr: usize,
+    spare_end: usize,
     used: usize,
 }
 
 const FIRST_CHUNK: usize = 512;
-const MAX_CHUNK: usize = 1 << 20;
+const MAX_CHUNK: usize = 256 << 10;
 
 impl Arena {
     pub const fn new() -> Self {
@@ -131,6 +134,8 @@ impl Arena {
             chunks: Vec::new(),
             ptr: 0,
             end: 0,
+            spare_ptr: 0,
+            spare_end: 0,
             used: 0,
         }
     }
@@ -146,30 +151,49 @@ impl Arena {
     }
 
     #[cold]
-    fn grow(&mut self, need: usize) {
-        let last = self.chunks.last().map_or(FIRST_CHUNK / 2, |c| c.len() * 8);
-        let bytes = (last * 2).min(MAX_CHUNK).max(need + 8);
-        let words = bytes.div_ceil(8);
+    fn alloc_slow(&mut self, bytes: usize, align: usize) -> *mut u8 {
+        if self.spare_ptr != 0 {
+            let sat = (self.spare_ptr + align - 1) & !(align - 1);
+            if sat + bytes <= self.spare_end {
+                self.spare_ptr = sat + bytes;
+                self.used += bytes;
+                return sat as *mut u8;
+            }
+        }
+        let cur_rem = self.end.saturating_sub(self.ptr);
+        let spare_rem = self.spare_end.saturating_sub(self.spare_ptr);
+        if cur_rem > spare_rem {
+            self.spare_ptr = self.ptr;
+            self.spare_end = self.end;
+        }
+        let target = self.chunks.last().map_or(FIRST_CHUNK, |c| {
+            let last = c.len() * 8;
+            last.saturating_add(last >> 1)
+        });
+        let chunk_bytes = target.min(MAX_CHUNK).max(bytes + 8);
+        let words = chunk_bytes.div_ceil(8);
         let mut c: Box<[MaybeUninit<u64>]> = Box::new_uninit_slice(words);
-        self.ptr = c.as_mut_ptr() as usize;
-        self.end = self.ptr + words * 8;
+        let base = c.as_mut_ptr() as usize;
+        self.ptr = base + bytes;
+        self.end = base + words * 8;
+        self.used += bytes;
         self.chunks.push(c);
+        base as *mut u8
     }
 
     /// Room for `n` values of `T` (uninitialized; the caller writes before reading).
     #[inline]
     pub fn alloc<T: Copy>(&mut self, n: usize) -> *mut T {
-        let align = std::mem::align_of::<T>();
+        let align = align_of::<T>();
         debug_assert!(align <= 8);
-        let bytes = n * std::mem::size_of::<T>();
-        let mut at = (self.ptr + align - 1) & !(align - 1);
-        if at + bytes > self.end || self.ptr == 0 {
-            self.grow(bytes);
-            at = self.ptr;
+        let bytes = n * size_of::<T>();
+        let at = (self.ptr + align - 1) & !(align - 1);
+        if self.ptr != 0 && at + bytes <= self.end {
+            self.ptr = at + bytes;
+            self.used += bytes;
+            return at as *mut T;
         }
-        self.ptr = at + bytes;
-        self.used += bytes;
-        at as *mut T
+        self.alloc_slow(bytes, align) as *mut T
     }
 }
 
@@ -429,6 +453,44 @@ mod tests {
         a.reset();
         let z: ArenaVec<u64> = ArenaVec::from_slice(&mut a, &[5; 100]);
         assert_eq!(z.iter().sum::<u64>(), 500);
+    }
+
+    #[test]
+    fn arena_spare_tail_reuse_and_bounded_slack() {
+        let mut a = Arena::new();
+        // Fill ~350 bytes of the initial 512 B chunk, then request 300 bytes (overflows chunk 0,
+        // leaving ~162 B in `spare`). Subsequent small allocations must fit inside `spare`
+        // without growing a 3rd chunk, and preserve exact contents across all slices.
+        let s0 = ArenaVec::from_slice(&mut a, &[11u8; 350]);
+        let s1 = ArenaVec::from_slice(&mut a, &[22u64; 38]); // 304 B -> allocates chunk 1 (768 B)
+        let reserved_after_s1 = a.reserved();
+        let s2 = ArenaVec::from_slice(&mut a, &[33u16; 40]); // 80 B -> fits in spare tail or chunk 1
+        let s3 = ArenaVec::from_slice(&mut a, &[44u8; 64]);
+        assert_eq!(a.reserved(), reserved_after_s1);
+        assert!(s0.iter().all(|&x| x == 11));
+        assert!(s1.iter().all(|&x| x == 22));
+        assert!(s2.iter().all(|&x| x == 33));
+        assert!(s3.iter().all(|&x| x == 44));
+
+        // Grow to ~32 KiB (typical interior lattice) and verify 1.5x growth keeps slack tight.
+        let mut keep = Vec::new();
+        for i in 0..200u32 {
+            keep.push(ArenaVec::from_slice(&mut a, &[i; 40]));
+        }
+        assert!(a.used() >= 32_000);
+        let slack = a.reserved() - a.used();
+        assert!(
+            slack * 3 < a.reserved(),
+            "expected <33% slack with 1.5x growth (used={}, reserved={}, slack={})",
+            a.used(),
+            a.reserved(),
+            slack
+        );
+        for (i, v) in keep.iter().enumerate() {
+            assert_eq!(v.len(), 40);
+            assert_eq!(v[0], i as u32);
+            assert_eq!(v[39], i as u32);
+        }
     }
 }
 

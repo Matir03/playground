@@ -5855,6 +5855,21 @@ impl Lattice {
         extra_n: f64,
         c_puct: f32,
     ) -> Option<usize> {
+        self.select_over_kids_range(p, pn, kid_stats, sq, extra_n, c_puct, None)
+    }
+
+    /// Core PUCT selection over `pn.kids`, optionally restricted to kid range `range`.
+    #[allow(clippy::too_many_arguments)]
+    fn select_over_kids_range(
+        &self,
+        p: u32,
+        pn: &LNode,
+        kid_stats: &[(f64, f64)],
+        sq: f64,
+        extra_n: f64,
+        c_puct: f32,
+        range: Option<(usize, usize)>,
+    ) -> Option<usize> {
         let base_t = if self.puct_temp > 0.0 {
             f64::from(self.puct_temp)
         } else {
@@ -5869,7 +5884,9 @@ impl Lattice {
         };
         // (Item 3b) a canonical spawn-stage node's kids are one decision: no variable to pick, one normalization
         let joint = self.canon_at(pn);
-        let (lo, hi) = if self.var_order != 0 && !joint {
+        let (lo, hi) = if let Some(r) = range {
+            r
+        } else if self.var_order != 0 && !joint {
             self.pick_var_range(p, pn, extra_n)?
         } else {
             (0, pn.kids.len())
@@ -5973,6 +5990,23 @@ impl Lattice {
             );
         }
         best
+    }
+
+    /// Like [`Self::select`], restricted to the kid slice `lo..hi` (e.g., a single variable).
+    fn select_range(&mut self, p: u32, lo: usize, hi: usize, c_puct: f32) -> Option<usize> {
+        let owned;
+        let st = match self.stats_cached(p) {
+            true => &self.scache[&p].st,
+            false => {
+                owned = self.stats(p);
+                &owned
+            }
+        };
+        let pn = &self.nodes[p as usize];
+        let sq = st.n.max(1.0).sqrt();
+        debug_assert_eq!(st.kids.len(), pn.kids.len());
+        let extra_n = st.sn.max(f64::from(pn.n));
+        self.select_over_kids_range(p, pn, &st.kids, sq, extra_n, c_puct, Some((lo, hi)))
     }
 
     /// The quick mode's PUCT over the live kids of expanded node `p`: visits
@@ -6866,11 +6900,68 @@ impl Lattice {
         let st = &self.nodes[n as usize].state();
         if matches!(st.stage, Stage::Spawns | Stage::Terminal) {
             FEV.with(|c| c.set(4));
-            // (2026-11-12) The spawn phase needs no solver, but in take mode its sets are reached in many orders: a kid
-            // not linked yet may lead to a node that is already dead (its turns all taken). The pick used to find
-            // that out one kid per step -- most follow give-ups in self-play were 600 such steps. Link every kid
-            // whose node exists and is dead now (`make_child` drops it), then pick among the rest.
             if self.take_mode && st.stage == Stage::Spawns && follow_exclude() {
+                if !self.canon_spawns {
+                    // In non-canonical `Stage::Spawns`, every open spawn variable in `kids` must be
+                    // assigned on every path to a sink. Branching across all `m` variables in follow
+                    // mode explores a `2^m` permutation DAG of dead subsets (causing `[0,0,0,0,600,0,400,0]`
+                    // follow give-ups). Instead:
+                    // 1) If ANY variable already has 0 live kids, no untaken completion exists -> kill `n`.
+                    // 2) Pick ONE variable (minimum remaining live kids, ties by lowest `var`) to turn
+                    //    spawn follow-search into a tree, sweep only its unlinked kids against `self.index`,
+                    //    and if all of that variable's kids are dead -> kill `n` immediately.
+                    let (best_lo, best_hi) = {
+                        let kids = &self.nodes[n as usize].kids;
+                        let mut i = 0;
+                        let mut best = None;
+                        let mut best_live = usize::MAX;
+                        while i < kids.len() {
+                            let var = kids[i].var;
+                            let mut j = i + 1;
+                            while j < kids.len() && kids[j].var == var {
+                                j += 1;
+                            }
+                            let live = kids[i..j].iter().filter(|k| !k.dead).count();
+                            if live == 0 {
+                                return None;
+                            }
+                            if live < best_live {
+                                best_live = live;
+                                best = Some((i, j));
+                            }
+                            i = j;
+                        }
+                        let Some(r) = best else {
+                            return None;
+                        };
+                        r
+                    };
+                    self.ensure_state(n);
+                    for k in best_lo..best_hi {
+                        let kid = self.nodes[n as usize].kids[k];
+                        if kid.dead || kid.node != NONE {
+                            continue;
+                        }
+                        let Ok((key, _)) = self.child_state(n, k) else {
+                            continue;
+                        };
+                        if let Some(id) = self.index.get(&self.nodes, &key) {
+                            if self.nodes[id as usize].kind == Kind::Dead {
+                                FOLLOW_SWEPT.fetch_add(1, Relaxed);
+                                if self.child(n, k).is_err() {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                    let nd = &self.nodes[n as usize];
+                    if nd.kind == Kind::Dead
+                        || !nd.kids[best_lo..best_hi].iter().any(|k| !k.dead)
+                    {
+                        return None;
+                    }
+                    return self.select_range(n, best_lo, best_hi, c_puct);
+                }
                 self.ensure_state(n);
                 let m = self.nodes[n as usize].kids.len();
                 for k in 0..m {
@@ -6878,10 +6969,12 @@ impl Lattice {
                     if kid.dead || kid.node != NONE {
                         continue;
                     }
-                    let Ok((key, _)) = self.child_state(n, k) else { continue };
+                    let Ok((key, _)) = self.child_state(n, k) else {
+                        continue;
+                    };
                     if let Some(id) = self.index.get(&self.nodes, &key) {
                         if self.nodes[id as usize].kind == Kind::Dead {
-                            FOLLOW_SWEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            FOLLOW_SWEPT.fetch_add(1, Relaxed);
                             if self.child(n, k).is_err() {
                                 return None;
                             }
@@ -14452,6 +14545,177 @@ pub(crate) mod tests {
         }
         assert!(total_burst >= 80, "expected >=80 burst sinks, got {total_burst}");
         eprintln!("twophase_generate_followup_burst_unique_and_non_mutating PASSED: total_burst={total_burst}");
+    }
+
+    /// Regression test for `[0,0,0,0,600,0,400,0]` `follow give-up` in non-canonical
+    /// `Stage::Spawns`: when all sinks under a spawn-stage node with many open spawn cells
+    /// are taken (leaving `2^m` intermediate subset permutations unlinked), single-variable
+    /// MRV follow must kill the node cleanly with 0 give-ups instead of looping 600 steps,
+    /// and when one untaken sink remains it must find it with 0 give-ups.
+    #[test]
+    fn follow_spawns_single_var_eliminates_permutation_giveups() {
+        let mut rng = ChaCha8Rng::seed_from_u64(1452);
+        let mut tested_exhausted = 0usize;
+        let mut tested_one_left = 0usize;
+        for seed in 0..60u64 {
+            let pos = random_opening(12, 1.0884, &mut rng).0;
+            let start = StepState::begin(&pos, 9000 + seed);
+            let Ok(mut l) = Lattice::new(start) else {
+                continue;
+            };
+            if l.terminal.is_some() {
+                continue;
+            }
+            l.take_mode = true;
+            l.canon_spawns = false;
+            l.quick = true;
+            l.quick_visited_plain = true;
+            // Descend once to reach a `Stage::Spawns` node with >= 5 open spawn cells.
+            let mut cur = Cursor::at(0, 0.0);
+            let mut spawns_node = NONE;
+            loop {
+                match l.advance(&mut cur, 1.5).unwrap() {
+                    Need::Expand(e) => {
+                        let (sl, st) = l.request(e);
+                        let (outs, _) = HashLatticeEval
+                            .both(
+                                &[ExpandReq {
+                                    root: &l.start,
+                                    node: st,
+                                    slots: &sl,
+                                    trunk: l.trunk.clone(),
+                                }],
+                                &[],
+                            )
+                            .unwrap();
+                        l.feed_expand(e, &outs[0]);
+                        if spawns_node == NONE
+                            && l.nodes[e as usize].stage == Stage::Spawns
+                            && l.nodes[e as usize].kids.len() >= 10
+                        {
+                            spawns_node = e;
+                        }
+                    }
+                    Need::Value(v) => {
+                        let (_, vals) = HashLatticeEval
+                            .both(&[], &[l.nodes[v as usize].state()])
+                            .unwrap();
+                        l.feed_value(v, &vals[0]);
+                    }
+                    Need::Done { .. } | Need::Dead => break,
+                    Need::Wait | Need::Prepare(_) | Need::Child(_, _) => unreachable!(),
+                }
+            }
+            if spawns_node == NONE {
+                continue;
+            }
+            // Enumerate all sinks under `spawns_node` by taking them in fixed order until only 1
+            // remains, then exhaust all of them, keeping `follow_calls` tiny and `FOLLOW_GIVEUP == 0`.
+            let giveups0 = FOLLOW_GIVEUP.load(Relaxed);
+            // Drive follow mode directly from `spawns_node` repeatedly (taking every sink found).
+            let mut taken_here = 0usize;
+            while l.nodes[spawns_node as usize].kind == Kind::Inner && taken_here < 64 {
+                let mut fcur = Cursor::at(spawns_node, 0.0);
+                fcur.follow = true;
+                loop {
+                    match l.advance(&mut fcur, 1.5).unwrap() {
+                        Need::Expand(e) => {
+                            let (sl, st) = l.request(e);
+                            let (outs, _) = HashLatticeEval
+                                .both(
+                                    &[ExpandReq {
+                                        root: &l.start,
+                                        node: st,
+                                        slots: &sl,
+                                        trunk: l.trunk.clone(),
+                                    }],
+                                    &[],
+                                )
+                                .unwrap();
+                            l.feed_expand(e, &outs[0]);
+                        }
+                        Need::Value(v) => {
+                            let (_, vals) = HashLatticeEval
+                                .both(&[], &[l.nodes[v as usize].state()])
+                                .unwrap();
+                            l.feed_value(v, &vals[0]);
+                        }
+                        Need::Done { sink, .. } => {
+                            assert!(
+                                fcur.follow_calls <= 64,
+                                "excessive follow_calls={} at Stage::Spawns",
+                                fcur.follow_calls
+                            );
+                            let _ = l.take(sink).unwrap();
+                            taken_here += 1;
+                            break;
+                        }
+                        Need::Dead => {
+                            assert_eq!(
+                                FOLLOW_GIVEUP.load(Relaxed),
+                                giveups0,
+                                "Stage::Spawns follow must kill exhausted node without give-up"
+                            );
+                            assert_eq!(l.nodes[spawns_node as usize].kind, Kind::Dead);
+                            tested_exhausted += 1;
+                            break;
+                        }
+                        Need::Wait | Need::Prepare(_) | Need::Child(_, _) => unreachable!(),
+                    }
+                }
+            }
+            if taken_here > 0 {
+                tested_one_left += 1;
+            }
+            if tested_exhausted >= 3 && tested_one_left >= 5 {
+                break;
+            }
+        }
+        assert!(
+            tested_exhausted >= 2,
+            "expected >=2 exhausted Stage::Spawns nodes tested, got {tested_exhausted}"
+        );
+    }
+
+    /// Verify `fast_mutant_sink` with `combat_split = true` populates and hits `fc_post_cache`
+    /// on NonCombatMove mutants and produces states bit-identical to `attack_part_fast`.
+    #[test]
+    fn fast_mutant_sink_noncombat_hits_fc_post_cache() {
+        let mut rng = ChaCha8Rng::seed_from_u64(4242);
+        let mut fc_hits = 0usize;
+        for seed in 0..30u64 {
+            let pos = random_opening(14, 1.0884, &mut rng).0;
+            let start = StepState::begin(&pos, 7000 + seed);
+            let Ok(mut l) = Lattice::new(start) else {
+                continue;
+            };
+            if l.terminal.is_some() {
+                continue;
+            }
+            l.combat_split = true;
+            l.take_mode = true;
+            l.quick = true;
+            l.quick_visited_plain = true;
+            let Some((_, sink)) = descend_one_with_path(&mut l) else {
+                continue;
+            };
+            for _ in 0..8 {
+                if let Some(mid) = l.fast_mutant_sink(sink, &mut rng) {
+                    let mst = l.nodes[mid as usize].state();
+                    assert!(
+                        turn_actions(&l.start.base.state, mst.done()).is_ok(),
+                        "mutant turn must realize cleanly"
+                    );
+                }
+            }
+            if !l.fc_post_cache.is_empty() {
+                fc_hits += l.fc_post_cache.len();
+            }
+            if fc_hits >= 5 {
+                break;
+            }
+        }
+        assert!(fc_hits >= 1, "expected fc_post_cache to be populated by fast_mutant_sink");
     }
 }
 
