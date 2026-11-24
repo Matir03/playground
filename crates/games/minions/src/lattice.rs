@@ -22,13 +22,14 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::env;
 use std::hash::BuildHasherDefault;
 use std::iter::once;
 use std::mem;
 use std::ops::Range;
 use std::result::Result as StdResult;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, bail, Result};
 use playground_core::Game;
@@ -1105,6 +1106,14 @@ fn follow_exclude() -> bool {
     *V.get_or_init(|| std::env::var("LATTICE_FOLLOW_EXCLUDE").map_or(true, |v| v != "0"))
 }
 
+/// Opt-in (`LATTICE_FOLLOW_SPAWN_MRV=1`, default off): in non-canonical `Stage::Spawns` follow
+/// mode with `take_mode`, restrict each step to a single MRV spawn variable to prevent `2^m`
+/// permutation DAG give-ups.
+fn follow_spawn_mrv() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env::var("LATTICE_FOLLOW_SPAWN_MRV").is_ok_and(|v| v == "1"))
+}
+
 /// One descent in progress: where it is, the `(node, kid)` path from where
 /// it started, and the summed log prior from the lattice's root.
 #[derive(Clone, Debug)]
@@ -1434,6 +1443,8 @@ pub struct Lattice {
     /// returned (an in-flight race) or whose position a taken sink already has (a transposition) takes it on the spot
     /// and continues to another turn; nothing already in tier 1 is ever returned again.
     pub take_mode: bool,
+    /// Opt-in single-variable MRV in non-canonical `Stage::Spawns` follow mode (`LATTICE_FOLLOW_SPAWN_MRV=1`).
+    pub follow_spawn_mrv: bool,
     /// Positions (and side) of the taken sinks.
     taken_pos: HashSet<(u128, bool), FxBuild>,
     /// [`Lattice::take`] was used: a root all of whose turns are taken is
@@ -3057,6 +3068,7 @@ impl Lattice {
             quick_visited_plain: false,
             inhibit_repeats: false,
             take_mode: false,
+            follow_spawn_mrv: follow_spawn_mrv(),
             taken_pos: HashSet::default(),
             taken_any: false,
             taken_nodes: HashSet::new(),
@@ -6897,11 +6909,11 @@ impl Lattice {
     /// of its decisions (which the kid then inherits); None: SAT refuted
     /// the node. In the spawn phase (moves all decided), any kid by PUCT.
     fn follow_kid(&mut self, n: u32, c_puct: f32) -> Option<usize> {
-        let st = &self.nodes[n as usize].state();
-        if matches!(st.stage, Stage::Spawns | Stage::Terminal) {
+        let stage = self.nodes[n as usize].stage;
+        if matches!(stage, Stage::Spawns | Stage::Terminal) {
             FEV.with(|c| c.set(4));
-            if self.take_mode && st.stage == Stage::Spawns && follow_exclude() {
-                if !self.canon_spawns {
+            if self.take_mode && stage == Stage::Spawns && follow_exclude() {
+                if self.follow_spawn_mrv && !self.canon_spawns {
                     // In non-canonical `Stage::Spawns`, every open spawn variable in `kids` must be
                     // assigned on every path to a sink. Branching across all `m` variables in follow
                     // mode explores a `2^m` permutation DAG of dead subsets (causing `[0,0,0,0,600,0,400,0]`
@@ -6987,6 +6999,8 @@ impl Lattice {
             }
             return self.select(n, c_puct);
         }
+        self.ensure_state(n);
+        let st = &self.nodes[n as usize].state();
         let own = *st.witness();
         if !self.follow_sat_only && !crate::steps::witness_is_pending(&own) {
             if let Some(k) = self.agreeing_kid(n, &own) {
@@ -14567,6 +14581,7 @@ pub(crate) mod tests {
                 continue;
             }
             l.take_mode = true;
+            l.follow_spawn_mrv = true;
             l.canon_spawns = false;
             l.quick = true;
             l.quick_visited_plain = true;

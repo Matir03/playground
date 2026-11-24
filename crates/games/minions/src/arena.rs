@@ -185,7 +185,7 @@ impl Arena {
     #[inline]
     pub fn alloc<T: Copy>(&mut self, n: usize) -> *mut T {
         let align = align_of::<T>();
-        debug_assert!(align <= 8);
+        assert!(align <= 8);
         let bytes = n * size_of::<T>();
         let at = (self.ptr + align - 1) & !(align - 1);
         if self.ptr != 0 && at + bytes <= self.end {
@@ -426,6 +426,8 @@ impl Arena {
             self.ptr = c.as_mut_ptr() as usize;
             self.end = self.ptr + c.len() * 8;
         }
+        self.spare_ptr = 0;
+        self.spare_end = 0;
         self.used = 0;
     }
 }
@@ -491,6 +493,33 @@ mod tests {
             assert_eq!(v[0], i as u32);
             assert_eq!(v[39], i as u32);
         }
+    }
+
+    #[test]
+    fn arena_reset_clears_spare_tail() {
+        let mut a = Arena::new();
+        // Grow from chunk 0 (512 B) to chunk 1 (768 B), populating `spare` with ~162 B of chunk 0.
+        let _s0 = ArenaVec::from_slice(&mut a, &[11u8; 350]);
+        let _s1 = ArenaVec::from_slice(&mut a, &[22u64; 38]);
+        assert!(a.spare_end.saturating_sub(a.spare_ptr) >= 128);
+
+        // `reset()` frees chunk 0 and keeps only chunk 1 (768 B); `spare` must be cleared.
+        a.reset();
+        assert_eq!(a.spare_ptr, 0);
+        assert_eq!(a.spare_end, 0);
+        let reserved_after_reset = a.reserved();
+        assert_eq!(reserved_after_reset, 768);
+
+        // Fill chunk 1 to leave < 128 B, then request 128 B (which would have fit in old `spare`
+        // from freed chunk 0 if `reset()` had not cleared it). Must allocate a new chunk cleanly.
+        let fill = ArenaVec::from_slice(&mut a, &[0x5Au8; 700]);
+        let after = ArenaVec::from_slice(&mut a, &[0xA5u8; 128]);
+        assert!(
+            a.reserved() > reserved_after_reset,
+            "overflow after reset must allocate a new chunk, not reuse cleared spare"
+        );
+        assert!(fill.iter().all(|&b| b == 0x5A));
+        assert!(after.iter().all(|&b| b == 0xA5));
     }
 }
 
