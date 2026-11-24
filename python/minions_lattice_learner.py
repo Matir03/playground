@@ -1670,6 +1670,17 @@ def load_energy(dirs):
     return out
 
 
+def select_energy_dirs(dirs, max_gens):
+    """Select directories for `load_energy`. When `max_gens > 0`, filters `dirs` to directories
+    containing a non-empty `t1e/` (`t1e/chunk_*.bin`) BEFORE slicing `[-max_gens:]` so non-`t1e`
+    directories (e.g. `big*`) never displace real `t1e` generations. Returns `(selected, eligible)`."""
+    if max_gens <= 0:
+        dlist = list(dirs)
+        return dlist, dlist
+    elig = [d for d in dirs if glob.glob(os.path.join(d, "t1e", "chunk_*.bin"))]
+    return elig[-max_gens:], elig
+
+
 def root_groups(recs, min_visits):
     """Only the energy groups whose children's visits total at least
     `min_visits` (searched roots; interior turns under ~256 visits have one
@@ -2561,17 +2572,17 @@ def main():
             f"t1_trunk={dt_info['t1_trunk']} t1_node={dt_info['t1_node']} lview_v2={dt_info['lview_v2']} weight={args.distill_weight}"
         )
     if args.lview:
-        e_dirs = args.data[-args.energy_max_gens :] if args.energy_max_gens > 0 else args.data
+        e_dirs, e_elig = select_energy_dirs(args.data, args.energy_max_gens)
         es = ESet(root_groups(load_energy(e_dirs), args.energy_min_group_visits), dev)
     else:
-        e_dirs = []
+        e_dirs, e_elig = [], []
         es = None
     hoe_cpu = tre_cpu = None
     if es is not None:
         eg_cpu = torch.arange(es.n, dtype=torch.int64)
         hoe_cpu, tre_cpu = eg_cpu[eg_cpu % args.holdout_every == 0], eg_cpu[eg_cpu % args.holdout_every != 0]
         hoe, tre = hoe_cpu.to(dev), tre_cpu.to(dev)
-        dir_note = f" from newest {len(e_dirs)}/{len(args.data)} dirs" if args.energy_max_gens > 0 else ""
+        dir_note = f" from newest {len(e_dirs)}/{len(e_elig)} t1e dirs" if args.energy_max_gens > 0 else ""
         print(f"energy: {es.n} groups, {len(es.child)} children ({len(es.child) / max(es.n, 1):.1f}/group){dir_note}")
     ds.min_support = args.min_cell_support
     dsk = None
