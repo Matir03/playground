@@ -2,22 +2,25 @@
 # Parallel outcome_weight (+ KataGo PCR) A/B mini-chain runner for lattice537.
 #
 # Branches isolated mini-chains from a fixed base checkpoint (default gen1452)
-# under data/models/minions/lattice537/policy/ab_outcome/ without ever touching
-# live nets/, data/, chain, champion, openings.bin, or cycle.log.
+# under data/models/minions/lattice537/policy/ab_outcome/ without mutating
+# live net weights, data/, chain, champion, openings.bin, or cycle.log.
+# (k=1 reads BASE_NET with --onnx, so TensorRT may refresh *.trt_cache there,
+# identical to normal gate matches; openings.bin is snapshotted to per-arm copies.)
 #
 # Usage:
 #   bash scripts/minions/lattice537/ab_outcome_lines.sh [--dry-run] [--eval-only]
 #
 # Key env overrides:
-#   BASE_GEN=1452          Base checkpoint generation (read-only)
+#   BASE_GEN=1452          Base checkpoint generation (read-only weights)
 #   AB_ROOT=...            Output root (default: data/models/minions/lattice537/policy/ab_outcome)
-#   ARMS="A_ctrl B_out05 C_out05_pcr"   Arms to run (optional: D_out10_pcr)
+#   ARMS="A_ctrl A_ctrl_zd B_out05 C_out05_pcr"   Arms to run (optional: D_out10_pcr)
 #   AB_GENS=4              Generations per arm
 #   AB_SECS=1200           Matched GPU self-play wall-clock seconds per gen (ignored if AB_T1 > 0)
 #   AB_T1=0                If > 0, stop self-play at AB_T1 deep t1 records instead of AB_SECS
 #   WINDOW=8               Rolling training window size (pre-branch gens + arm gens)
 #   USE_PRE_WINDOW=1       1: fill up to WINDOW-k slots from read-only live gens <= BASE_GEN; 0: arm gens only
-#   HOLD_DATA=...          Strictly disjoint held-out data dir with t1/ (auto-selected if unset)
+#   HOLD_DATA=...          Strictly disjoint held-out data dir with t1/ (auto-selected & pinned in $AB_ROOT/HOLD_DATA)
+#   POOL_MIN_BEFORE_GEN=1024  Refill per-arm openings.bin to POOL_REFILL_TO (4096) when below this count
 #   MATCH_N1=4000          Match visits per turn
 #   MATCH_PAIRS=32         Pairs per H2H match (64 games)
 #   MATCH_THREADS=16       Threads per H2H match
@@ -33,7 +36,7 @@ for arg in "$@"; do
     --dry-run) DRY_RUN=1 ;;
     --eval-only) EVAL_ONLY=1 ;;
     -h|--help)
-      sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -55,13 +58,17 @@ POOL=${POOL:-$D/openings.bin}
 BASE_GEN=${BASE_GEN:-1452}
 BASE_NET="$D/nets/gen${BASE_GEN}"
 AB_ROOT=${AB_ROOT:-$D/policy/ab_outcome}
-ARMS=${ARMS:-"A_ctrl B_out05 C_out05_pcr"}
+ARMS=${ARMS:-"A_ctrl A_ctrl_zd B_out05 C_out05_pcr"}
 AB_GENS=${AB_GENS:-4}
 AB_SECS=${AB_SECS:-1200}
 AB_T1=${AB_T1:-0}
 WINDOW=${WINDOW:-8}
 USE_PRE_WINDOW=${USE_PRE_WINDOW:-1}
 GEN_SEED_BASE=${GEN_SEED_BASE:-50000}
+POOL_MIN_BEFORE_GEN=${POOL_MIN_BEFORE_GEN:-1024}
+POOL_REFILL_TO=${POOL_REFILL_TO:-4096}
+REFILL_SESSIONS=${REFILL_SESSIONS:-1}
+OPEN_FLAGS="${OPEN_FLAGS:---start-turn-max 30 --even-open-tau 0.02 --even-open-tol 0.1 --random-handicap --cuda-graph --lattice-sessions $REFILL_SESSIONS}"
 
 # Self-play & learner recipe matching current live N1=4000 start_cycle.sh
 N1=${N1:-4000}
@@ -142,15 +149,16 @@ export LATTICE_T1_WAIT_US=150000
 export LATTICE_T1_EPOCH_US=50000
 export LATTICE_T1_HOLD_IDLE=1
 
-# Arm config resolver: prints "<outcome_weight> <pcr_prob> <pcr_n1>"
+# Arm config resolver: prints "<outcome_weight> <outcome_discount> <pcr_prob> <pcr_n1>"
 arm_spec() {
   case "$1" in
-    A_ctrl)       echo "0.2 1.0 0" ;;
-    B_out05)      echo "0.5 1.0 0" ;;
-    C_out05_pcr)  echo "0.5 0.25 600" ;;
-    D_out10_pcr)  echo "1.0 0.25 600" ;;
+    A_ctrl)       echo "0.2 0 1.0 0" ;;
+    A_ctrl_zd)    echo "0.2 1 1.0 0" ;;
+    B_out05)      echo "0.5 1 1.0 0" ;;
+    C_out05_pcr)  echo "0.5 1 0.25 600" ;;
+    D_out10_pcr)  echo "1.0 1 0.25 600" ;;
     *)
-      echo "Unknown arm '$1' (supported: A_ctrl B_out05 C_out05_pcr D_out10_pcr)" >&2
+      echo "Unknown arm '$1' (supported: A_ctrl A_ctrl_zd B_out05 C_out05_pcr D_out10_pcr)" >&2
       return 1
       ;;
   esac
@@ -159,16 +167,20 @@ arm_spec() {
 # Validate arms up front (even in --dry-run)
 NEED_PCR=0
 for arm in $ARMS; do
-  read -r _ow _pp _pn < <(arm_spec "$arm")
+  read -r _ow _od _pp _pn < <(arm_spec "$arm")
   if [ "$_pp" != "1.0" ] && [ "$_pp" != "1" ] && [ "$_pn" != "0" ]; then
     NEED_PCR=1
   fi
 done
 
-# Auto-select strictly disjoint held-out t1 dir (outside pre-branch rolling window & A/B arms)
+# Auto-select (or load pinned) strictly disjoint held-out t1 dir
 resolve_hold_data() {
   if [ -n "${HOLD_DATA:-}" ]; then
     echo "$HOLD_DATA"
+    return 0
+  fi
+  if [ -f "$AB_ROOT/HOLD_DATA" ]; then
+    head -n 1 "$AB_ROOT/HOLD_DATA"
     return 0
   fi
   local next_dir="$D/data/gen$((BASE_GEN + 1))"
@@ -226,7 +238,7 @@ else
 fi
 
 T2_RECORDS="--rooted-frac 1.0 --rooted-per-t1 $ROOTED_PER_T1 --rooted-secs 0 --rooted-min $ROOTED_MIN --rooted-n $ROOTED_N --rooted-budget $ROOTED_BUDGET --rooted-tasks $ROOTED_TASKS --rooted-inflight $ROOTED_INFLIGHT"
-GEN_COMMON="--lview --value-prior-tau $VPRIOR --n1 $N1 --n2 $N2 --start-turn-mean $START_MEAN --pool $POOL"
+GEN_COMMON="--lview --value-prior-tau $VPRIOR --n1 $N1 --n2 $N2 --start-turn-mean $START_MEAN"
 GEN_COMMON="$GEN_COMMON --workers $WORKERS --games $GAMES --inflight $INFLIGHT --ramp-secs 60 --random-handicap --lattice-sessions $LATTICE_SESSIONS"
 GEN_COMMON="$GEN_COMMON --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t1-min-visits $T1_MIN_VISITS"
 GEN_COMMON="$GEN_COMMON --temp1 $TEMP1 $TEMP1_MIN_FLAG $KEEP_TREE_FLAG --t2-cache-mb $T2_CACHE_MB --backup-p $BACKUP_P --t2-backfill $T2_BACKFILL"
@@ -246,11 +258,13 @@ LEARN_COMMON="$LEARN_COMMON --cdf --cdf2 --value-loss mse --freeze-bn --amp $AMP
 
 log() { echo "[ab_outcome $(date '+%m-%d %T')] $*"; }
 
-run_or_echo() {
-  if [ "$DRY_RUN" = 1 ]; then
-    echo "[DRY-RUN] $*"
+pool_size() {
+  if [ -f "$1" ]; then
+    local sz
+    sz=$(stat -c %s "$1")
+    echo $(( sz > 8 ? (sz - 8) / 133 : 0 ))
   else
-    "$@"
+    echo 0
   fi
 }
 
@@ -266,6 +280,10 @@ if [ "$DRY_RUN" = 0 ]; then
       exit 1
     fi
   done
+  if [ ! -d "$HOLD_DATA/t1" ] || ! compgen -G "$HOLD_DATA/t1/chunk_*.bin" >/dev/null 2>&1; then
+    echo "ERROR: HOLD_DATA ($HOLD_DATA) has no t1/chunk_*.bin" >&2
+    exit 1
+  fi
   if [ "$EVAL_ONLY" = 0 ] && [ "$NEED_PCR" = 1 ]; then
     if ! "$BIN" lattice-gen --help 2>&1 | grep -q -- "--pcr-prob"; then
       echo "ERROR: $BIN does not support --pcr-prob yet; rebuild/deploy binary with PCR before running PCR arms." >&2
@@ -273,6 +291,17 @@ if [ "$DRY_RUN" = 0 ]; then
     fi
   fi
   mkdir -p "$AB_ROOT/arms" "$AB_ROOT/eval" "$AB_ROOT/matches"
+  # Pin HOLD_DATA on first real run so subsequent resumes / --eval-only score the identical holdout.
+  if [ ! -f "$AB_ROOT/HOLD_DATA" ]; then
+    printf '%s\n' "$HOLD_DATA" > "$AB_ROOT/HOLD_DATA"
+  fi
+  # Snapshot live openings.bin once so live $POOL is NEVER mutated and all arms start from identical openings.
+  BASE_POOL="$AB_ROOT/base_openings.bin"
+  if [ "$EVAL_ONLY" = 0 ] && [ ! -f "$BASE_POOL" ]; then
+    cp "$POOL" "$BASE_POOL"
+  fi
+else
+  BASE_POOL="$AB_ROOT/base_openings.bin"
 fi
 
 log "BASE_GEN=$BASE_GEN ($BASE_NET) | AB_ROOT=$AB_ROOT | ARMS=($ARMS) | AB_GENS=$AB_GENS"
@@ -284,16 +313,28 @@ log "MATCH: n1=$MATCH_N1 pairs=$MATCH_PAIRS threads=$MATCH_THREADS even_bid=$EVE
 # ---------------------------------------------------------------------------
 if [ "$EVAL_ONLY" = 0 ]; then
   for arm in $ARMS; do
-    read -r ow pcr_prob pcr_n1 < <(arm_spec "$arm")
+    read -r ow odisc pcr_prob pcr_n1 < <(arm_spec "$arm")
     ARM_DIR="$AB_ROOT/arms/$arm"
-    log "=== ARM $arm (outcome_weight=$ow, pcr_prob=$pcr_prob, pcr_n1=$pcr_n1) ==="
-    if [ "$DRY_RUN" = 0 ]; then
+    arm_pool="$ARM_DIR/openings.bin"
+    log "=== ARM $arm (outcome_weight=$ow, outcome_discount=$odisc, pcr_prob=$pcr_prob, pcr_n1=$pcr_n1) ==="
+    if [ "$DRY_RUN" = 1 ]; then
+      echo "[DRY-RUN] init isolated arm pool: [ -f $arm_pool ] || cp $BASE_POOL $arm_pool (snapshot from $POOL)"
+    else
       mkdir -p "$ARM_DIR/data" "$ARM_DIR/nets"
+      # Per-arm copy of base_openings.bin: live openings.bin is untouched, arms share identical starting
+      # opening positions (note: load_pool still salts per-run RNG), and resume preserves remaining queue.
+      if [ ! -f "$arm_pool" ]; then
+        cp "$BASE_POOL" "$arm_pool"
+      fi
     fi
 
     PCR_FLAGS=""
     if [ "$pcr_prob" != "1.0" ] && [ "$pcr_prob" != "1" ] && [ "$pcr_n1" != "0" ]; then
       PCR_FLAGS="--pcr-prob $pcr_prob --pcr-n1 $pcr_n1"
+    fi
+    ODISC_FLAG=""
+    if [ "$odisc" = 1 ]; then
+      ODISC_FLAG="--outcome-discount"
     fi
 
     for ((k = 1; k <= AB_GENS; k++)); do
@@ -306,13 +347,32 @@ if [ "$EVAL_ONLY" = 0 ]; then
       net_dir="$ARM_DIR/nets/g$k"
       seed=$((GEN_SEED_BASE + k))
 
-      # Step 1a: Self-play generation
+      # Step 1a: Self-play generation (with isolated per-arm openings pool & auto-refill)
       if [ -f "$data_dir/DONE" ]; then
         log "  [$arm g$k] self-play already DONE ($data_dir)"
       else
-        log "  [$arm g$k] self-play with $prev_net (seed=$seed)"
+        if [ "$DRY_RUN" = 0 ]; then
+          cur_pool=$(pool_size "$arm_pool")
+          if [ "$cur_pool" -lt "$POOL_MIN_BEFORE_GEN" ]; then
+            log "  [$arm g$k] arm pool low ($cur_pool < $POOL_MIN_BEFORE_GEN); refilling $arm_pool -> $POOL_REFILL_TO with $prev_net"
+            refill_tmp="$ARM_DIR/data/refill_g$k.tmp"
+            rm -rf "$refill_tmp"
+            # shellcheck disable=SC2086
+            if ! "$BIN" lattice-gen --out "$refill_tmp" --onnx "$prev_net" --start-turn-mean "$START_MEAN" \
+              --seed $((GEN_SEED_BASE + 900 + k)) --pool "$arm_pool" --refill-to "$POOL_REFILL_TO" $OPEN_FLAGS \
+              > "$ARM_DIR/data/refill_g$k.log" 2>&1; then
+              echo "ERROR: arm pool refill failed for $arm g$k" >&2
+              tail -10 "$ARM_DIR/data/refill_g$k.log" >&2
+              rm -rf "$refill_tmp"
+              exit 1
+            fi
+            rm -rf "$refill_tmp"
+            log "  [$arm g$k] arm pool refilled to $(pool_size "$arm_pool")"
+          fi
+        fi
+        log "  [$arm g$k] self-play with $prev_net (seed=$seed, pool=$arm_pool)"
         # shellcheck disable=SC2086
-        gen_cmd=("$BIN" lattice-gen --out "$data_dir.tmp" --onnx "$prev_net" --seed "$seed"
+        gen_cmd=("$BIN" lattice-gen --out "$data_dir.tmp" --onnx "$prev_net" --seed "$seed" --pool "$arm_pool"
           $BUDGET_FLAGS $T2_RECORDS $GEN_COMMON $SEARCH_FLAGS $PCR_FLAGS)
         if [ "$DRY_RUN" = 1 ]; then
           echo "[DRY-RUN] ${gen_cmd[*]} > $ARM_DIR/data/g$k.log 2>&1"
@@ -358,14 +418,14 @@ if [ "$EVAL_ONLY" = 0 ]; then
       if [ -f "$net_dir/DONE" ]; then
         log "  [$arm g$k] training already DONE ($net_dir)"
       else
-        log "  [$arm g$k] train on ${#train_dirs[@]} dirs (outcome_weight=$ow)"
+        log "  [$arm g$k] train on ${#train_dirs[@]} dirs (outcome_weight=$ow, outcome_discount=$odisc)"
         # shellcheck disable=SC2086
         train_cmd=("$PY" python/minions_lattice_learner.py
           --data "${train_dirs[@]}"
           --t1 "$prev_net/net.pt" --t1-arch "$T1_ARCH"
           --init "$prev_net/t2.pt" --arch "$T2_ARCH"
           --out "$net_dir.tmp" --seed "$seed"
-          --outcome-weight "$ow" $LEARN_COMMON)
+          --outcome-weight "$ow" $ODISC_FLAG $LEARN_COMMON)
         if [ "$DRY_RUN" = 1 ]; then
           echo "[DRY-RUN] ${train_cmd[*]} > $ARM_DIR/nets/g$k.train.log 2>&1"
         else
@@ -381,7 +441,7 @@ if [ "$EVAL_ONLY" = 0 ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Phase 2: Fixed Disjoint Held-Out t1 Evaluation (target + real outcome)
+# Phase 2: Fixed Disjoint Held-Out t1 Evaluation (search Q, raw z, discounted z_d)
 # ---------------------------------------------------------------------------
 eval_list=("base_gen${BASE_GEN}=$BASE_NET")
 for arm in $ARMS; do
@@ -392,12 +452,8 @@ log "=== Phase 2: Fixed Disjoint Held-Out t1 Evaluation on $HOLD_DATA ==="
 if [ "$DRY_RUN" = 1 ]; then
   echo "[DRY-RUN] $PY <inline holdout_t1 evaluator> --hold $HOLD_DATA --out $AB_ROOT/eval/holdout_t1.json ${eval_list[*]}"
 else
-  if [ ! -d "$HOLD_DATA/t1" ] || ! compgen -G "$HOLD_DATA/t1/chunk_*.bin" >/dev/null 2>&1; then
-    echo "ERROR: HOLD_DATA ($HOLD_DATA) has no t1/chunk_*.bin" >&2
-    exit 1
-  fi
   "$PY" - "$HOLD_DATA" "$AB_ROOT/eval/holdout_t1.json" "${eval_list[@]}" <<'PYEOF'
-import json, os, sys
+import json, math, os, sys
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -413,15 +469,21 @@ r1 = r1[L.turn_records(r1)]
 xs1 = sl.SparseSet(r1, dev)
 ys1 = torch.from_numpy(r1["target"].astype(np.float32)).to(dev)
 vis1 = torch.from_numpy(r1["visits"].astype(np.float32)).to(dev)
-out1_np, has_out1_np = sl.outcome_value(r1)
-out1 = torch.from_numpy(out1_np).to(dev)
-has_out1 = torch.from_numpy(has_out1_np).to(dev)
+out_raw_np, has_out_np = sl.outcome_value(r1)
+out_zd_np, _ = L.outcome_value_discounted(r1)
+out_raw = torch.from_numpy(out_raw_np).to(dev)
+out_zd = torch.from_numpy(out_zd_np).to(dev)
+has_out1 = torch.from_numpy(has_out_np).to(dev)
 is_root = vis1 >= 600
 idx_all = torch.arange(len(r1), device=dev)
 
+def fin(x):
+    return x if math.isfinite(x) else None
+
 print(f"Holdout t1: {hold_dir} ({len(r1)} turn starts, {int(is_root.sum())} roots>=600v, {int(has_out1.sum())} outcomes)")
+print("NOTE: Treat 4000v H2H Elo as primary verdict; out_mse_zd (discounted steps.rs scale) is primary offline diagnostic.")
 results = {}
-print(f"{'model':22s} {'t1_mse':>9s} {'root_mse':>9s} {'int_mse':>9s} {'rt_bias':>8s} {'out_mse':>9s} {'out_rt_b':>9s} {'rt_bce_ex':>10s}")
+print(f"{'model':22s} {'t1_mse':>9s} {'root_mse':>9s} {'rt_bias':>8s} {'out_zd':>9s} {'zd_rt_b':>9s} {'out_raw':>9s} {'raw_rt_b':>9s}")
 for spec in specs:
     label, net_dir = spec.split("=", 1)
     if not os.path.exists(os.path.join(net_dir, "net.pt")):
@@ -444,18 +506,22 @@ for spec in specs:
         return float((F.binary_cross_entropy_with_logits(l, y) - ent).item())
     t1_bce_ex = bce_ex(lg, ys1)
     rt_bce_ex = bce_ex(lg[is_root], ys1[is_root]) if bool(is_root.any()) else float("nan")
-    out_mse = float(((p[has_out1] - out1[has_out1]) ** 2).mean().item()) if bool(has_out1.any()) else float("nan")
     ro = is_root & has_out1
-    out_rt_b = float((p[ro] - out1[ro]).mean().item()) if bool(ro.any()) else float("nan")
     io = (~is_root) & has_out1
-    out_in_b = float((p[io] - out1[io]).mean().item()) if bool(io.any()) else float("nan")
+    out_mse_raw = float(((p[has_out1] - out_raw[has_out1]) ** 2).mean().item()) if bool(has_out1.any()) else float("nan")
+    out_rt_b_raw = float((p[ro] - out_raw[ro]).mean().item()) if bool(ro.any()) else float("nan")
+    out_in_b_raw = float((p[io] - out_raw[io]).mean().item()) if bool(io.any()) else float("nan")
+    out_mse_zd = float(((p[has_out1] - out_zd[has_out1]) ** 2).mean().item()) if bool(has_out1.any()) else float("nan")
+    out_rt_b_zd = float((p[ro] - out_zd[ro]).mean().item()) if bool(ro.any()) else float("nan")
+    out_in_b_zd = float((p[io] - out_zd[io]).mean().item()) if bool(io.any()) else float("nan")
     results[label] = {
         "net_dir": net_dir, "n": int(len(r1)), "n_root": int(is_root.sum()), "n_out": int(has_out1.sum()),
-        "t1_mse": t1_mse, "t1_root_mse": rt_mse, "t1_int_mse": in_mse, "t1_root_bias": rt_bias,
-        "t1_bce_excess": t1_bce_ex, "t1_root_bce_excess": rt_bce_ex,
-        "out_mse": out_mse, "out_root_bias": out_rt_b, "out_int_bias": out_in_b,
+        "t1_mse": fin(t1_mse), "t1_root_mse": fin(rt_mse), "t1_int_mse": fin(in_mse), "t1_root_bias": fin(rt_bias),
+        "t1_bce_excess": fin(t1_bce_ex), "t1_root_bce_excess": fin(rt_bce_ex),
+        "out_mse_zd": fin(out_mse_zd), "out_root_bias_zd": fin(out_rt_b_zd), "out_int_bias_zd": fin(out_in_b_zd),
+        "out_mse_raw": fin(out_mse_raw), "out_root_bias_raw": fin(out_rt_b_raw), "out_int_bias_raw": fin(out_in_b_raw),
     }
-    print(f"{label:22s} {t1_mse:9.6f} {rt_mse:9.6f} {in_mse:9.6f} {rt_bias:+8.5f} {out_mse:9.6f} {out_rt_b:+9.5f} {rt_bce_ex:10.6f}")
+    print(f"{label:22s} {t1_mse:9.6f} {rt_mse:9.6f} {rt_bias:+8.5f} {out_mse_zd:9.6f} {out_rt_b_zd:+9.5f} {out_mse_raw:9.6f} {out_rt_b_raw:+9.5f}")
 
 with open(out_json, "w") as f:
     json.dump({"hold_dir": hold_dir, "results": results}, f, indent=2)
@@ -496,7 +562,7 @@ log "=== Phase 3: 4000v Calibrated Head-to-Head Matches ==="
 has_arm() { [[ " $ARMS " == *" $1 "* ]]; }
 match_idx=0
 
-# 1) Every non-control arm vs A_ctrl
+# 1) Every non-control arm vs A_ctrl (measures total gain over live raw-z baseline)
 if has_arm A_ctrl; then
   for arm in $ARMS; do
     [ "$arm" = "A_ctrl" ] && continue
@@ -505,13 +571,19 @@ if has_arm A_ctrl; then
   done
 fi
 
-# 2) Direct PCR isolation at matched outcome_weight=0.5 (C_out05_pcr vs B_out05)
+# 2) Direct outcome_weight isolation on discounted z_d (B_out05 vs A_ctrl_zd)
+if has_arm B_out05 && has_arm A_ctrl_zd; then
+  match_idx=$((match_idx + 1))
+  run_match "B_out05_vs_A_ctrl_zd" "$AB_ROOT/arms/B_out05/nets/g${AB_GENS}" "$AB_ROOT/arms/A_ctrl_zd/nets/g${AB_GENS}" $((MATCH_SEED_BASE + match_idx * 100))
+fi
+
+# 3) Direct PCR isolation at matched outcome_weight=0.5 on z_d (C_out05_pcr vs B_out05)
 if has_arm C_out05_pcr && has_arm B_out05; then
   match_idx=$((match_idx + 1))
   run_match "C_out05_pcr_vs_B_out05" "$AB_ROOT/arms/C_out05_pcr/nets/g${AB_GENS}" "$AB_ROOT/arms/B_out05/nets/g${AB_GENS}" $((MATCH_SEED_BASE + match_idx * 100))
 fi
 
-# 3) Each arm vs BASE_GEN (measures absolute gain from base checkpoint)
+# 4) Each arm vs BASE_GEN (measures absolute gain from base checkpoint)
 if [ "$MATCH_VS_BASE" = 1 ]; then
   for arm in $ARMS; do
     match_idx=$((match_idx + 1))

@@ -1670,14 +1670,33 @@ def load_energy(dirs):
     return out
 
 
+MAX_TURNS = 30
+DEPTH_LAMBDA = 0.5
+
+
+def outcome_value_discounted(recs, max_turns=MAX_TURNS, depth_lambda=DEPTH_LAMBDA):
+    """Exact Rust `steps.rs:493-498` (`StepState::terminal_value`) depth-discounted outcome target.
+    Returns `(z_d, known)` for `REC_DTYPE` records where `outcome` encodes `stepsp::outcome_code`:
+    bits 0-1 = result for record's mover (1 loss, 2 draw, 3 win, 0 unknown),
+    bits 2-15 = turns from `rec["turn"]` to `end_turn`."""
+    code = recs["outcome"] & 3
+    delta = (recs["outcome"] >> 2).astype(np.int32)
+    end_t = np.minimum(recs["turn"].astype(np.int32) + delta, int(max_turns)).astype(np.float32)
+    margin = np.float32(0.5) * (np.float32(1.0) - np.float32(depth_lambda) * end_t / np.float32(max_turns))
+    sign = np.where(code == 3, np.float32(1.0), np.where(code == 1, np.float32(-1.0), np.float32(0.0)))
+    z_d = np.where(code != 0, np.float32(0.5) + margin * sign, np.float32(0.0)).astype(np.float32)
+    return z_d, code != 0
+
+
 def select_energy_dirs(dirs, max_gens):
     """Select directories for `load_energy`. When `max_gens > 0`, filters `dirs` to directories
-    containing a non-empty `t1e/` (`t1e/chunk_*.bin`) BEFORE slicing `[-max_gens:]` so non-`t1e`
-    directories (e.g. `big*`) never displace real `t1e` generations. Returns `(selected, eligible)`."""
+    containing a non-empty `t1e/` (`t1e/chunk_*.bin` > 16-byte header) BEFORE slicing `[-max_gens:]`
+    so non-`t1e` directories (e.g. `big*` or header-only stubs) never displace real `t1e` generations.
+    Returns `(selected, eligible)`."""
     if max_gens <= 0:
         dlist = list(dirs)
         return dlist, dlist
-    elig = [d for d in dirs if glob.glob(os.path.join(d, "t1e", "chunk_*.bin"))]
+    elig = [d for d in dirs if any(os.path.getsize(p) > 16 for p in glob.glob(os.path.join(d, "t1e", "chunk_*.bin")))]
     return elig[-max_gens:], elig
 
 
@@ -2215,6 +2234,7 @@ def main():
     ap.add_argument("--lview", action="store_true", help="lattice-view records (lview.rs): per-kind output slots, a position-value output (tier 1 reads it) and an energy output trained on t1e/ groups")
     ap.add_argument("--lview-v2", action="store_true", help="lattice-view v2 encoding (plane 24 spawn-skip, stage/net-worth/necro-escape/gy scalars); auto-preserved whenever input checkpoint meta.json/lattice.json has lview_v2: true")
     ap.add_argument("--outcome-weight", type=float, default=0.0, help="blend weight in [0, 1] on real game outcome loss for t1 records stamped with stepsp::outcome_code at offset 14 (bits 0-1: 1=loss 0.0, 2=draw 0.5, 3=win 1.0; 0=unknown/legacy uses search target only)")
+    ap.add_argument("--outcome-discount", action="store_true", help="discount --outcome-weight targets to exact steps.rs terminal_value scale (DEPTH_LAMBDA=0.5, MAX_TURNS=30) using rec['turn'] + (outcome >> 2); default False keeps raw {0, 0.5, 1} parity")
     ap.add_argument("--t1-trunk", action="store_true", help="tier 1 is the trunk's own value head, trained on the tier-1 targets alone (not the tier-2 node value, whose rooted records carry best-completion targets); overrides --t1-node / --lview's position value for export")
     ap.add_argument("--t1-node", action="store_true", help="--lview: export tier 1 as the node value at the root (as --t1-from-t2) instead of the position-value output")
     ap.add_argument("--teacher", help="an old-view lattice net dir (net.pt, t2.pt, meta.json): tier-2 targets are its outputs on the same nodes (records need --teacher-view .old files); the position value learns its tier-1 value")
@@ -2475,6 +2495,8 @@ def main():
             extra_meta["energy_detach"] = args.energy_detach
             if args.energy_max_gens > 0:
                 extra_meta["energy_max_gens"] = args.energy_max_gens
+        if args.outcome_discount:
+            extra_meta["outcome_discount"] = True
         if use_amp:
             extra_meta["amp"] = amp_mode
         with open(os.path.join(args.out, "meta.json"), "w") as f:
@@ -2614,13 +2636,15 @@ def main():
     xs1 = SparseSet(r1, dev)
     ys1 = torch.from_numpy(r1["target"].astype(np.float32)).to(dev)
     # Unified stepsp::outcome_code at offset 14 (REC_DTYPE "outcome"): bits 0-1 encode
-    # 0 = unknown/legacy/unfinished, 1 = loss (0.0), 2 = draw (0.5), 3 = win (1.0).
-    out1_np, has_out1_np = _sl.outcome_value(r1)
+    # 0 = unknown/legacy/unfinished, 1 = loss (0.0), 2 = draw (0.5), 3 = win (1.0),
+    # bits 2-15 encode turns from record turn to game end (--outcome-discount -> steps.rs terminal_value).
+    out1_np, has_out1_np = outcome_value_discounted(r1) if args.outcome_discount else _sl.outcome_value(r1)
     has_out1 = torch.from_numpy(has_out1_np).to(dev)
     out1 = torch.from_numpy(out1_np).to(dev)
     if bool(has_out1.any()) or args.outcome_weight > 0.0:
         n_out = int(has_out1.sum().item())
-        print(f"t1 outcomes: {n_out} of {len(r1)} records ({n_out / max(len(r1), 1):.1%}) carry real game outcomes (outcome_weight={args.outcome_weight})")
+        disc_note = ", discounted z_d" if args.outcome_discount else ""
+        print(f"t1 outcomes: {n_out} of {len(r1)} records ({n_out / max(len(r1), 1):.1%}) carry real game outcomes (outcome_weight={args.outcome_weight}{disc_note})")
     if cdf is not None and cdf.kind == "sh4" and getattr(cdf, "fresh", False) and len(ys1):
         # A new sh4 head starts at the targets' logit mean and spread.
         z = torch.logit(ys1.clamp(1e-4, 1 - 1e-4))
@@ -3066,6 +3090,7 @@ def main():
            "norm": _sl.NORM, "gpool": _sl.GPOOL, "gpool_se": _sl.GPOOL_SE, "hex_planes": hex_planes, "t1_rich_head": t1_rich_head,
            "pos_tf": pos_tf, "vhead_res": vhead_res, "kid_move_gather": kid_move_gather, "kid_adv": kid_adv,
            "lview_v2": lview_v2, "t1_trunk": args.t1_trunk, "t1_node": args.t1_node, "outcome_weight": args.outcome_weight,
+           "outcome_discount": args.outcome_discount,
            "distill_t1": os.path.abspath(args.distill_t1) if args.distill_t1 else None, "distill_weight": args.distill_weight,
            "energy_arch": energy_arch, "energy_target": args.energy_target, "energy_tau": args.energy_tau,
            "energy_detach": args.energy_detach, "energy_max_gens": args.energy_max_gens, "amp": amp_mode,
