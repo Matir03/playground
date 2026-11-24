@@ -13,14 +13,18 @@
 # Key env overrides:
 #   BASE_GEN=1452          Base checkpoint generation (read-only weights)
 #   AB_ROOT=...            Output root (default: data/models/minions/lattice537/policy/ab_outcome)
-#   ARMS="A_ctrl A_ctrl_zd B_out05 C_out05_pcr"   Arms to run (optional: D_out10_pcr)
+#   ARMS="A_ctrl A_ctrl_zd B_out05 C_out05_pcr"   Arms to run (also: D_out10_pcr,
+#                          V_argmax_zd10, V_argmax_zd05, V_argmax_zd10_pcr, V_argmax_zd05_pcr)
 #   AB_GENS=4              Generations per arm
 #   AB_SECS=1200           Matched GPU self-play wall-clock seconds per gen (ignored if AB_T1 > 0)
 #   AB_T1=0                If > 0, stop self-play at AB_T1 deep t1 records instead of AB_SECS
 #   WINDOW=8               Rolling training window size (pre-branch gens + arm gens)
 #   USE_PRE_WINDOW=1       1: fill up to WINDOW-k slots from read-only live gens <= BASE_GEN; 0: arm gens only
 #   HOLD_DATA=...          Strictly disjoint held-out data dir with t1/ (auto-selected & pinned in $AB_ROOT/HOLD_DATA)
-#   POOL_MIN_BEFORE_GEN=1024  Refill per-arm openings.bin to POOL_REFILL_TO (4096) when below this count
+#   POOL_MIN_BEFORE_GEN=1024  Refill per-arm openings.bin to POOL_REFILL_TO (4096) when below this count (non-V_* arms)
+#   VAR_POOL_COUNT=4096    Opening pool size built by `var-pool` for gen k+1 on V_* arms
+#   VAR_FLAGS=""           Optional extra lattice-gen flags for V_* arms (e.g. --var-per-turn, --var-early-mult)
+#   VAR_POOL_FLAGS=""      Optional extra var-pool flags for V_* arms (e.g. --start-frac, --even-tau)
 #   MATCH_N1=4000          Match visits per turn
 #   MATCH_PAIRS=32         Pairs per H2H match (64 games)
 #   MATCH_THREADS=16       Threads per H2H match
@@ -36,7 +40,7 @@ for arg in "$@"; do
     --dry-run) DRY_RUN=1 ;;
     --eval-only) EVAL_ONLY=1 ;;
     -h|--help)
-      sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -69,6 +73,10 @@ POOL_MIN_BEFORE_GEN=${POOL_MIN_BEFORE_GEN:-1024}
 POOL_REFILL_TO=${POOL_REFILL_TO:-4096}
 REFILL_SESSIONS=${REFILL_SESSIONS:-1}
 OPEN_FLAGS="${OPEN_FLAGS:---start-turn-max 30 --even-open-tau 0.02 --even-open-tol 0.1 --random-handicap --cuda-graph --lattice-sessions $REFILL_SESSIONS}"
+VAR_POOL_COUNT=${VAR_POOL_COUNT:-4096}
+VAR_POOL_SEED_BASE=${VAR_POOL_SEED_BASE:-51000}
+VAR_FLAGS=${VAR_FLAGS:-""}
+VAR_POOL_FLAGS=${VAR_POOL_FLAGS:-""}
 
 # Self-play & learner recipe matching current live N1=4000 start_cycle.sh
 N1=${N1:-4000}
@@ -80,7 +88,8 @@ LATTICE_SESSIONS=${LATTICE_SESSIONS:-3}
 T2_CACHE_MB=${T2_CACHE_MB:-2048}
 T1_MIN_VISITS=${T1_MIN_VISITS:-200}
 TEMP1=${TEMP1:-0.5}
-TEMP1_MIN_FRAC=${TEMP1_MIN_FRAC:-0}
+TEMP1_MIN_FRAC=${TEMP1_MIN_FRAC:-0.08}
+DIR1_FRAC=${DIR1_FRAC:-0.25}
 T2_BACKFILL=${T2_BACKFILL:-0}
 KEEP_TREE=${KEEP_TREE:-1}
 START_MEAN=${START_MEAN:-10}
@@ -149,16 +158,20 @@ export LATTICE_T1_WAIT_US=150000
 export LATTICE_T1_EPOCH_US=50000
 export LATTICE_T1_HOLD_IDLE=1
 
-# Arm config resolver: prints "<outcome_weight> <outcome_discount> <pcr_prob> <pcr_n1>"
+# Arm config resolver: prints "<outcome_weight> <outcome_discount> <pcr_prob> <pcr_n1> <is_var>"
 arm_spec() {
   case "$1" in
-    A_ctrl)       echo "0.2 0 1.0 0" ;;
-    A_ctrl_zd)    echo "0.2 1 1.0 0" ;;
-    B_out05)      echo "0.5 1 1.0 0" ;;
-    C_out05_pcr)  echo "0.5 1 0.25 600" ;;
-    D_out10_pcr)  echo "1.0 1 0.25 600" ;;
+    A_ctrl)             echo "0.2 0 1.0 0 0" ;;
+    A_ctrl_zd)          echo "0.2 1 1.0 0 0" ;;
+    B_out05)            echo "0.5 1 1.0 0 0" ;;
+    C_out05_pcr)        echo "0.5 1 0.25 600 0" ;;
+    D_out10_pcr)        echo "1.0 1 0.25 600 0" ;;
+    V_argmax_zd10)      echo "1.0 1 1.0 0 1" ;;
+    V_argmax_zd05)      echo "0.5 1 1.0 0 1" ;;
+    V_argmax_zd10_pcr)  echo "1.0 1 0.25 600 1" ;;
+    V_argmax_zd05_pcr)  echo "0.5 1 0.25 600 1" ;;
     *)
-      echo "Unknown arm '$1' (supported: A_ctrl A_ctrl_zd B_out05 C_out05_pcr D_out10_pcr)" >&2
+      echo "Unknown arm '$1' (supported: A_ctrl A_ctrl_zd B_out05 C_out05_pcr D_out10_pcr V_argmax_zd10 V_argmax_zd05 V_argmax_zd10_pcr V_argmax_zd05_pcr)" >&2
       return 1
       ;;
   esac
@@ -166,10 +179,14 @@ arm_spec() {
 
 # Validate arms up front (even in --dry-run)
 NEED_PCR=0
+NEED_VAR=0
 for arm in $ARMS; do
-  read -r _ow _od _pp _pn < <(arm_spec "$arm")
+  read -r _ow _od _pp _pn _iv < <(arm_spec "$arm")
   if [ "$_pp" != "1.0" ] && [ "$_pp" != "1" ] && [ "$_pn" != "0" ]; then
     NEED_PCR=1
+  fi
+  if [ "$_iv" = 1 ]; then
+    NEED_VAR=1
   fi
 done
 
@@ -241,7 +258,7 @@ T2_RECORDS="--rooted-frac 1.0 --rooted-per-t1 $ROOTED_PER_T1 --rooted-secs 0 --r
 GEN_COMMON="--lview --value-prior-tau $VPRIOR --n1 $N1 --n2 $N2 --start-turn-mean $START_MEAN"
 GEN_COMMON="$GEN_COMMON --workers $WORKERS --games $GAMES --inflight $INFLIGHT --ramp-secs 60 --random-handicap --lattice-sessions $LATTICE_SESSIONS"
 GEN_COMMON="$GEN_COMMON --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t1-min-visits $T1_MIN_VISITS"
-GEN_COMMON="$GEN_COMMON --temp1 $TEMP1 $TEMP1_MIN_FLAG $KEEP_TREE_FLAG --t2-cache-mb $T2_CACHE_MB --backup-p $BACKUP_P --t2-backfill $T2_BACKFILL"
+GEN_COMMON="$GEN_COMMON $KEEP_TREE_FLAG --t2-cache-mb $T2_CACHE_MB --backup-p $BACKUP_P --t2-backfill $T2_BACKFILL"
 
 T1X="bp=${BACKUP_P}+rp=0.25+rl=2+take=1+dc=${PW_C_DEEP}"
 if [ "$CORE_POOL" = 1 ]; then
@@ -290,6 +307,19 @@ if [ "$DRY_RUN" = 0 ]; then
       exit 1
     fi
   fi
+  if [ "$EVAL_ONLY" = 0 ] && [ "$NEED_VAR" = 1 ]; then
+    gen_help=$("$BIN" lattice-gen --help 2>&1 || true)
+    for flag in --drain-games --var-out; do
+      if ! grep -q -- "$flag" <<< "$gen_help"; then
+        echo "ERROR: $BIN lattice-gen does not support $flag yet; rebuild/deploy binary before running V_* arms." >&2
+        exit 1
+      fi
+    done
+    if ! "$BIN" var-pool --help >/dev/null 2>&1; then
+      echo "ERROR: $BIN does not support 'var-pool' subcommand yet; rebuild/deploy binary before running V_* arms." >&2
+      exit 1
+    fi
+  fi
   mkdir -p "$AB_ROOT/arms" "$AB_ROOT/eval" "$AB_ROOT/matches"
   # Pin HOLD_DATA on first real run so subsequent resumes / --eval-only score the identical holdout.
   if [ ! -f "$AB_ROOT/HOLD_DATA" ]; then
@@ -313,18 +343,24 @@ log "MATCH: n1=$MATCH_N1 pairs=$MATCH_PAIRS threads=$MATCH_THREADS even_bid=$EVE
 # ---------------------------------------------------------------------------
 if [ "$EVAL_ONLY" = 0 ]; then
   for arm in $ARMS; do
-    read -r ow odisc pcr_prob pcr_n1 < <(arm_spec "$arm")
+    read -r ow odisc pcr_prob pcr_n1 is_var < <(arm_spec "$arm")
     ARM_DIR="$AB_ROOT/arms/$arm"
     arm_pool="$ARM_DIR/openings.bin"
-    log "=== ARM $arm (outcome_weight=$ow, outcome_discount=$odisc, pcr_prob=$pcr_prob, pcr_n1=$pcr_n1) ==="
+    log "=== ARM $arm (outcome_weight=$ow, outcome_discount=$odisc, pcr_prob=$pcr_prob, pcr_n1=$pcr_n1, var_pool=$is_var) ==="
     if [ "$DRY_RUN" = 1 ]; then
-      echo "[DRY-RUN] init isolated arm pool: [ -f $arm_pool ] || cp $BASE_POOL $arm_pool (snapshot from $POOL)"
+      if [ "$is_var" = 1 ]; then
+        echo "[DRY-RUN] V_* arm $arm: g1 starts from $BASE_POOL; g(k+1) uses immutable $ARM_DIR/pool_next_g{k}.bin built via var-pool"
+      else
+        echo "[DRY-RUN] init isolated arm pool: [ -f $arm_pool ] || cp $BASE_POOL $arm_pool (snapshot from $POOL)"
+      fi
     else
       mkdir -p "$ARM_DIR/data" "$ARM_DIR/nets"
-      # Per-arm copy of base_openings.bin: live openings.bin is untouched, arms share identical starting
-      # opening positions (note: load_pool still salts per-run RNG), and resume preserves remaining queue.
-      if [ ! -f "$arm_pool" ]; then
-        cp "$BASE_POOL" "$arm_pool"
+      if [ "$is_var" = 0 ]; then
+        # Per-arm copy of base_openings.bin: live openings.bin is untouched, arms share identical starting
+        # opening positions (note: load_pool still salts per-run RNG), and resume preserves remaining queue.
+        if [ ! -f "$arm_pool" ]; then
+          cp "$BASE_POOL" "$arm_pool"
+        fi
       fi
     fi
 
@@ -335,6 +371,11 @@ if [ "$EVAL_ONLY" = 0 ]; then
     ODISC_FLAG=""
     if [ "$odisc" = 1 ]; then
       ODISC_FLAG="--outcome-discount"
+    fi
+    if [ "$is_var" = 1 ]; then
+      PLAY_FLAGS="--temp1 0 --dir1-frac 0 --drain-games"
+    else
+      PLAY_FLAGS="--temp1 $TEMP1 $TEMP1_MIN_FLAG --dir1-frac $DIR1_FRAC"
     fi
 
     for ((k = 1; k <= AB_GENS; k++)); do
@@ -347,19 +388,39 @@ if [ "$EVAL_ONLY" = 0 ]; then
       net_dir="$ARM_DIR/nets/g$k"
       seed=$((GEN_SEED_BASE + k))
 
-      # Step 1a: Self-play generation (with isolated per-arm openings pool & auto-refill)
+      # Step 1a: Self-play generation
+      if [ "$is_var" = 1 ]; then
+        gen_pool="$ARM_DIR/pool_g${k}.bin"
+        next_pool="$ARM_DIR/pool_next_g${k}.bin"
+        if [ "$k" -eq 1 ]; then
+          src_pool="$BASE_POOL"
+        else
+          src_pool="$ARM_DIR/pool_next_g$((k - 1)).bin"
+        fi
+      else
+        gen_pool="$arm_pool"
+      fi
+
       if [ -f "$data_dir/DONE" ]; then
         log "  [$arm g$k] self-play already DONE ($data_dir)"
       else
-        if [ "$DRY_RUN" = 0 ]; then
-          cur_pool=$(pool_size "$arm_pool")
+        if [ "$is_var" = 1 ]; then
+          # Fresh working copy from immutable src_pool (base_openings.bin for g1, pool_next_g{k-1}.bin for k>1)
+          if [ "$DRY_RUN" = 1 ]; then
+            echo "[DRY-RUN] cp $src_pool $gen_pool"
+          else
+            [ -f "$src_pool" ] || { echo "ERROR: missing source pool $src_pool for $arm g$k" >&2; exit 1; }
+            cp "$src_pool" "$gen_pool"
+          fi
+        elif [ "$DRY_RUN" = 0 ]; then
+          cur_pool=$(pool_size "$gen_pool")
           if [ "$cur_pool" -lt "$POOL_MIN_BEFORE_GEN" ]; then
-            log "  [$arm g$k] arm pool low ($cur_pool < $POOL_MIN_BEFORE_GEN); refilling $arm_pool -> $POOL_REFILL_TO with $prev_net"
+            log "  [$arm g$k] arm pool low ($cur_pool < $POOL_MIN_BEFORE_GEN); refilling $gen_pool -> $POOL_REFILL_TO with $prev_net"
             refill_tmp="$ARM_DIR/data/refill_g$k.tmp"
             rm -rf "$refill_tmp"
             # shellcheck disable=SC2086
             if ! "$BIN" lattice-gen --out "$refill_tmp" --onnx "$prev_net" --start-turn-mean "$START_MEAN" \
-              --seed $((GEN_SEED_BASE + 900 + k)) --pool "$arm_pool" --refill-to "$POOL_REFILL_TO" $OPEN_FLAGS \
+              --seed $((GEN_SEED_BASE + 900 + k)) --pool "$gen_pool" --refill-to "$POOL_REFILL_TO" $OPEN_FLAGS \
               > "$ARM_DIR/data/refill_g$k.log" 2>&1; then
               echo "ERROR: arm pool refill failed for $arm g$k" >&2
               tail -10 "$ARM_DIR/data/refill_g$k.log" >&2
@@ -367,22 +428,55 @@ if [ "$EVAL_ONLY" = 0 ]; then
               exit 1
             fi
             rm -rf "$refill_tmp"
-            log "  [$arm g$k] arm pool refilled to $(pool_size "$arm_pool")"
+            log "  [$arm g$k] arm pool refilled to $(pool_size "$gen_pool")"
           fi
         fi
-        log "  [$arm g$k] self-play with $prev_net (seed=$seed, pool=$arm_pool)"
+
+        VAR_OUT_FLAGS=""
+        if [ "$is_var" = 1 ]; then
+          VAR_OUT_FLAGS="--var-out $data_dir.tmp/vars.mvar $VAR_FLAGS"
+        fi
+        log "  [$arm g$k] self-play with $prev_net (seed=$seed, pool=$gen_pool)"
         # shellcheck disable=SC2086
-        gen_cmd=("$BIN" lattice-gen --out "$data_dir.tmp" --onnx "$prev_net" --seed "$seed" --pool "$arm_pool"
-          $BUDGET_FLAGS $T2_RECORDS $GEN_COMMON $SEARCH_FLAGS $PCR_FLAGS)
+        gen_cmd=("$BIN" lattice-gen --out "$data_dir.tmp" --onnx "$prev_net" --seed "$seed" --pool "$gen_pool"
+          $BUDGET_FLAGS $T2_RECORDS $GEN_COMMON $PLAY_FLAGS $SEARCH_FLAGS $PCR_FLAGS $VAR_OUT_FLAGS)
         if [ "$DRY_RUN" = 1 ]; then
           echo "[DRY-RUN] ${gen_cmd[*]} > $ARM_DIR/data/g$k.log 2>&1"
         else
           rm -rf "$data_dir.tmp" "$data_dir"
+          mkdir -p "$data_dir.tmp"
           "${gen_cmd[@]}" > "$ARM_DIR/data/g$k.log" 2>&1
           compgen -G "$data_dir.tmp/t2/chunk_*.bin" >/dev/null 2>&1 || { echo "ERROR: no t2 chunks in $data_dir.tmp"; tail -10 "$ARM_DIR/data/g$k.log"; exit 1; }
+          if [ "$is_var" = 1 ] && [ ! -s "$data_dir.tmp/vars.mvar" ]; then
+            echo "ERROR: missing or empty vars.mvar in $data_dir.tmp" >&2
+            tail -10 "$ARM_DIR/data/g$k.log" >&2
+            exit 1
+          fi
           touch "$data_dir.tmp/LVIEW_V2" "$data_dir.tmp/DONE"
           mv "$data_dir.tmp" "$data_dir"
           grep -E '^  [0-9]+s:' "$ARM_DIR/data/g$k.log" | tail -1 || true
+        fi
+      fi
+
+      # Step 1a-post (V_* arms): build immutable next-gen opening pool from vars.mvar (100% idempotent on resume)
+      if [ "$is_var" = 1 ]; then
+        if [ -f "$next_pool" ]; then
+          log "  [$arm g$k] variation pool already built ($next_pool, $(pool_size "$next_pool") openings)"
+        else
+          vp_seed=$((VAR_POOL_SEED_BASE + k))
+          # shellcheck disable=SC2086
+          vp_cmd=("$BIN" var-pool --in "$data_dir/vars.mvar" --out "$next_pool.tmp"
+            --count "$VAR_POOL_COUNT" --seed "$vp_seed" --random-handicap $VAR_POOL_FLAGS)
+          if [ "$DRY_RUN" = 1 ]; then
+            echo "[DRY-RUN] ${vp_cmd[*]} > $ARM_DIR/data/var_pool_g$k.log 2>&1 && mv $next_pool.tmp $next_pool"
+          else
+            [ -s "$data_dir/vars.mvar" ] || { echo "ERROR: missing $data_dir/vars.mvar for var-pool" >&2; exit 1; }
+            rm -f "$next_pool.tmp"
+            "${vp_cmd[@]}" > "$ARM_DIR/data/var_pool_g$k.log" 2>&1
+            [ -s "$next_pool.tmp" ] || { echo "ERROR: var-pool produced empty output for $arm g$k" >&2; tail -10 "$ARM_DIR/data/var_pool_g$k.log" >&2; exit 1; }
+            mv "$next_pool.tmp" "$next_pool"
+            log "  [$arm g$k] built next variation pool $next_pool ($(pool_size "$next_pool") openings)"
+          fi
         fi
       fi
 
@@ -483,7 +577,7 @@ def fin(x):
 print(f"Holdout t1: {hold_dir} ({len(r1)} turn starts, {int(is_root.sum())} roots>=600v, {int(has_out1.sum())} outcomes)")
 print("NOTE: Treat 4000v H2H Elo as primary verdict; out_mse_zd (discounted steps.rs scale) is primary offline diagnostic.")
 results = {}
-print(f"{'model':22s} {'t1_mse':>9s} {'root_mse':>9s} {'rt_bias':>8s} {'out_zd':>9s} {'zd_rt_b':>9s} {'out_raw':>9s} {'raw_rt_b':>9s}")
+print(f"{'model':22s} {'t1_mse':>9s} {'root_mse':>9s} {'int_mse':>9s} {'rt_bias':>8s} {'out_zd':>9s} {'zd_rt_b':>9s} {'out_raw':>9s}")
 for spec in specs:
     label, net_dir = spec.split("=", 1)
     if not os.path.exists(os.path.join(net_dir, "net.pt")):
@@ -521,7 +615,7 @@ for spec in specs:
         "out_mse_zd": fin(out_mse_zd), "out_root_bias_zd": fin(out_rt_b_zd), "out_int_bias_zd": fin(out_in_b_zd),
         "out_mse_raw": fin(out_mse_raw), "out_root_bias_raw": fin(out_rt_b_raw), "out_int_bias_raw": fin(out_in_b_raw),
     }
-    print(f"{label:22s} {t1_mse:9.6f} {rt_mse:9.6f} {rt_bias:+8.5f} {out_mse_zd:9.6f} {out_rt_b_zd:+9.5f} {out_mse_raw:9.6f} {out_rt_b_raw:+9.5f}")
+    print(f"{label:22s} {t1_mse:9.6f} {rt_mse:9.6f} {in_mse:9.6f} {rt_bias:+8.5f} {out_mse_zd:9.6f} {out_rt_b_zd:+9.5f} {out_mse_raw:9.6f}")
 
 with open(out_json, "w") as f:
     json.dump({"hold_dir": hold_dir, "results": results}, f, indent=2)
@@ -582,6 +676,22 @@ if has_arm C_out05_pcr && has_arm B_out05; then
   match_idx=$((match_idx + 1))
   run_match "C_out05_pcr_vs_B_out05" "$AB_ROOT/arms/C_out05_pcr/nets/g${AB_GENS}" "$AB_ROOT/arms/B_out05/nets/g${AB_GENS}" $((MATCH_SEED_BASE + match_idx * 100))
 fi
+
+# 3b) Direct argmax+var-pool isolations (only scheduled when both arms are in ARMS)
+for pair in \
+  "V_argmax_zd10:V_argmax_zd05" \
+  "V_argmax_zd10_pcr:V_argmax_zd10" \
+  "V_argmax_zd05_pcr:V_argmax_zd05" \
+  "V_argmax_zd05:B_out05" \
+  "V_argmax_zd05_pcr:C_out05_pcr" \
+  "V_argmax_zd10:A_ctrl_zd"
+do
+  a=${pair%%:*} b=${pair##*:}
+  if has_arm "$a" && has_arm "$b"; then
+    match_idx=$((match_idx + 1))
+    run_match "${a}_vs_${b}" "$AB_ROOT/arms/$a/nets/g${AB_GENS}" "$AB_ROOT/arms/$b/nets/g${AB_GENS}" $((MATCH_SEED_BASE + match_idx * 100))
+  fi
+done
 
 # 4) Each arm vs BASE_GEN (measures absolute gain from base checkpoint)
 if [ "$MATCH_VS_BASE" = 1 ]; then
