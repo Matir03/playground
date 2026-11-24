@@ -287,7 +287,7 @@ T2_ARCH=${T2_ARCH:-64x4}
 EVAL_EVERY=${EVAL_EVERY:-20}
 KEEP_DATA=${KEEP_DATA:-12}
 # 2026-11-24: calibrated on champ 1452 @ 4000v (0.50 = 53.1% Blue, 30Y-34B).
-export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.50}
+export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.53}
 # Optional floor on generation numbers included in training windows (0 = no floor).
 DATA_MIN_GEN=${DATA_MIN_GEN:-0}
 mkdir -p $D/data $D/nets $D/explorer

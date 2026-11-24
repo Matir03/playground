@@ -29,7 +29,7 @@
 #   MATCH_PAIRS=32         Pairs per H2H match (64 games)
 #   MATCH_THREADS=16       Threads per H2H match
 #   MATCH_VS_BASE=1        1: also play each arm vs gen${BASE_GEN}; 0: inter-arm matches only
-#   EVEN_BID_TARGET=0.56   Even-bid calibration target for 4000v matches
+#   EVEN_BID_TARGET=0.53   Even-bid calibration target for 4000v matches
 #   FORCE_LIVE=0           1: allow running even if live cycle.sh is detected (NOT recommended on 8 GB VRAM)
 set -euo pipefail
 
@@ -131,7 +131,7 @@ MATCH_THREADS=${MATCH_THREADS:-16}
 MATCH_TIMEOUT=${MATCH_TIMEOUT:-14400}
 MATCH_VS_BASE=${MATCH_VS_BASE:-1}
 MATCH_SEED_BASE=${MATCH_SEED_BASE:-77000}
-export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.50}
+export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.53}
 
 # Load widening params & ORT env
 if [ -f "$D/cycle_pw" ]; then
