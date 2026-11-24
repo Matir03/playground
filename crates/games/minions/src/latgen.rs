@@ -108,6 +108,16 @@ pub struct GenConfig {
     pub walk: WalkParams,
     /// The next turn: tempered root visits plus Dirichlet noise.
     pub temp1: f64,
+    /// Root `temp1` tail truncation: zero out selection weight for any root child
+    /// with visits `< temp1_min_frac * max_visits` (`0.0` = off; always keeps kids
+    /// at `max_visits` so the distribution is never empty).
+    pub temp1_min_frac: f32,
+    /// KataGo playout-cap randomization: probability of a full (`n1`) recorded turn
+    /// (`1.0` = off; when `< 1.0 && pcr_n1 > 0 && pcr_n1 < n1`, remaining turns
+    /// search to `pcr_n1`, play a move, and skip recording `t1`/`t1e`/`t2`).
+    pub pcr_prob: f32,
+    /// Fast-turn visit cap under playout-cap randomization (`0` = off / use `n1`).
+    pub pcr_n1: u32,
     pub dir1_alpha: f64,
     pub dir1_frac: f64,
     /// Games start `MAX_TURNS - G` turns in, G geometric on 1, 2, ... with
@@ -551,6 +561,8 @@ pub struct GenCounters {
     pub t2_backfilled: AtomicU64,
     pub games: AtomicU64,
     pub turns: AtomicU64,
+    /// Fast (unrecorded) turns played under playout-cap randomization (`pcr_prob < 1.0`).
+    pub pcr_fast_turns: AtomicU64,
     pub t1_records: AtomicU64,
     /// `lview` root tier-1 records stamped with a finished game outcome vs flushed unfinished (`outcome == 0`).
     pub t1_outcomes_labeled: AtomicU64,
@@ -616,6 +628,9 @@ enum Task {
         trail: Vec<(u32, bool)>,
         /// The tier-2 phase's rank pass ([`GenConfig::rank_visits`]).
         rank: Option<Box<RankJob>>,
+        /// Playout-cap randomization: `true` = full (`n1`) recorded turn,
+        /// `false` = fast (`pcr_n1`) unrecorded turn.
+        full_turn: bool,
     },
     Walk {
         lat: Lattice,
@@ -1541,7 +1556,48 @@ impl Worker<'_> {
         p
     }
 
+    /// Whether KataGo playout-cap randomization is enabled for this worker.
+    #[inline]
+    fn pcr_active(&self) -> bool {
+        !self.cfg.deep_game
+            && !self.cfg.stepwise
+            && !self.cfg.anchor
+            && self.cfg.pcr_prob < 1.0
+            && self.cfg.pcr_n1 > 0
+            && self.cfg.pcr_n1 < self.cfg.n1
+    }
+
+    /// Deterministic per-(seed, game salt, turn, side) draw for PCR full vs fast turn.
+    fn pcr_draw_full(&self, s: &StepState) -> bool {
+        if !self.pcr_active() {
+            return true;
+        }
+        let mut x = self
+            .cfg
+            .seed
+            .wrapping_add(0x9E37_79B9_7F4A_7C15)
+            ^ s.salt.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ ((u64::from(s.base.state.turn) << 1) | u64::from(s.flipped))
+                .wrapping_mul(0x94D0_49BB_1331_11EB);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^= x >> 31;
+        let u = ((x >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+        u < f64::from(self.cfg.pcr_prob.clamp(0.0, 1.0))
+    }
+
+    /// Visit budget for a normal (non-stepwise, non-rank) turn.
+    #[inline]
+    fn turn_budget(&self, full_turn: bool) -> u32 {
+        if full_turn || !self.pcr_active() {
+            self.cfg.n1
+        } else {
+            self.cfg.pcr_n1
+        }
+    }
+
     fn search(&self, s: StepState, lat: Option<Lattice>) -> Task {
+        let full_turn = self.pcr_draw_full(&s);
         let mut t1 = Tier1::new(s, self.t1_params());
         // A lattice with taken turns (`--t2-take`) would hide the turns the
         // played child had found from the new root, which does not inherit
@@ -1557,6 +1613,7 @@ impl Worker<'_> {
             cur: 0,
             trail: Vec::new(),
             rank: None,
+            full_turn,
         }
     }
 
@@ -1652,6 +1709,7 @@ impl Worker<'_> {
                 cur,
                 trail,
                 rank,
+                full_turn,
             } => {
                 // Visits that already handed in a request wait on it (the
                 // node is busy) when advanced again, so passes repeat until
@@ -1663,18 +1721,18 @@ impl Worker<'_> {
                             return self.rank_done(t1, job);
                         }
                     } else if t1.nodes[0].terminal.is_some() {
-                        return self.finish_turn(t1);
+                        return self.finish_turn(t1, *full_turn);
                     }
                     let budget = if rank.is_some() {
                         self.cfg.rank_visits
                     } else if *step > 0 && self.cfg.step_n1 > 0 {
                         self.cfg.step_n1
                     } else {
-                        self.cfg.n1
+                        self.turn_budget(*full_turn)
                     };
                     if *started >= budget && vis.is_empty() {
                         if !self.cfg.stepwise {
-                            return self.finish_turn(t1);
+                            return self.finish_turn(t1, *full_turn);
                         }
                         if !self.cfg.step_search {
                             if *recorded == NONE {
@@ -1783,9 +1841,10 @@ impl Worker<'_> {
                     fallback.clone()
                 } else {
                     let w: Vec<f64> = reached.iter().map(|x| f64::from(x.1)).collect();
-                    let i = noisy_pick(
+                    let i = pick_root_child(
                         &w,
                         self.cfg.temp1,
+                        self.cfg.temp1_min_frac,
                         self.cfg.dir1_alpha,
                         self.cfg.dir1_frac,
                         &mut self.rng,
@@ -1967,6 +2026,7 @@ impl Worker<'_> {
                             cur: 0,
                             trail: Vec::new(),
                             rank: Some(Box::new(RankJob { at: r.at, sinks })),
+                            full_turn: true,
                         });
                     }
                     return Ok(Next::Replace(next));
@@ -3514,6 +3574,7 @@ impl Worker<'_> {
                 cur: 0,
                 trail: Vec::new(),
                 rank: None,
+                full_turn: true,
             }]));
         }
         if self.cfg.harvest_min > 0 {
@@ -3551,10 +3612,10 @@ impl Worker<'_> {
         Ok(Next::Replace(vec![next]))
     }
 
-    /// Record the searched turn, pick the next one, and hand the root's
-    /// lattice to a walk.
-    fn finish_turn(&mut self, t1: &mut Tier1) -> Result<Next> {
-        self.finish_turn_inner(t1)
+    /// Record the searched turn (when `full_turn`), pick the next one, and hand
+    /// the root's lattice to a walk / rooted queue.
+    fn finish_turn(&mut self, t1: &mut Tier1, full_turn: bool) -> Result<Next> {
+        self.finish_turn_inner(t1, full_turn)
     }
 
     /// A rank pass is over: the t2y/ and t2r/ records of its rooted node
@@ -3687,7 +3748,7 @@ impl Worker<'_> {
         Ok(Next::Replace(self.next_rooted()?.into_iter().collect()))
     }
 
-    fn finish_turn_inner(&mut self, t1: &mut Tier1) -> Result<Next> {
+    fn finish_turn_inner(&mut self, t1: &mut Tier1, full_turn: bool) -> Result<Next> {
         let salt = t1.nodes[0].state.salt;
         if t1.nodes[0].terminal.is_some() {
             // The mover kills the necromancer: the game ends here.
@@ -3707,9 +3768,10 @@ impl Worker<'_> {
             .iter()
             .map(|&c| f64::from(t1.nodes[c as usize].n))
             .collect();
-        let pick = root.children[noisy_pick(
+        let pick = root.children[pick_root_child(
             &visits,
             self.cfg.temp1,
+            self.cfg.temp1_min_frac,
             self.cfg.dir1_alpha,
             self.cfg.dir1_frac,
             &mut self.rng,
@@ -3719,56 +3781,60 @@ impl Worker<'_> {
             && !first_turn_only()
             && t1.nodes[pick as usize].terminal.is_none()
             && !t1.nodes[pick as usize].state.is_terminal();
-        self.record_turn_skip(t1, keep_pick.then_some(pick))?;
-        self.log_turn(t1, pick);
         let mut out = Vec::with_capacity(2);
-        if self.cfg.anchor {
-            if let Some(task) = self.anchor_task(t1, pick)? {
-                return Ok(Next::Replace(vec![task]));
-            }
-            // No path to the picked turn: play it.
-        } else if self.cfg.distill_tau > 0.0 {
-            // Distilling: the expansions are the tier-2 records.
-        } else if self.cfg.rooted_frac > 0.0 {
-            if let (Some(mut lat), Some(q)) = (t1.nodes[0].lattice.take(), self.rooted_q) {
-                let target = t1.nodes[pick as usize].sink;
-                let mut nodes = lat.path_to(target, &mut self.rng)?;
-                let f = self.cfg.rooted_frac;
-                nodes.retain(|_| self.rng.gen::<f64>() < f);
-                self.c.rooted_queued.fetch_add(nodes.len() as u64, Relaxed);
-                let mut q = q.lock().unwrap();
-                for n in nodes {
-                    q.push((lat.start.clone(), lat.nodes[n as usize].key));
+        if full_turn {
+            self.record_turn_skip(t1, keep_pick.then_some(pick))?;
+            self.log_turn(t1, pick);
+            if self.cfg.anchor {
+                if let Some(task) = self.anchor_task(t1, pick)? {
+                    return Ok(Next::Replace(vec![task]));
                 }
-            }
-        } else if self.cfg.sd_frac > 0.0 {
-            if let Some(mut lat) = t1.nodes[0].lattice.take() {
-                let target = t1.nodes[pick as usize].sink;
-                let mut nodes = lat.path_to(target, &mut self.rng)?;
-                let f = self.cfg.sd_frac;
-                nodes.retain(|_| self.rng.gen::<f64>() < f);
-                if !nodes.is_empty() {
-                    out.push(Task::Walk {
-                        lat,
-                        walk: Walk::self_distill(&self.cfg.walk, nodes),
-                    });
+                // No path to the picked turn: play it.
+            } else if self.cfg.distill_tau > 0.0 {
+                // Distilling: the expansions are the tier-2 records.
+            } else if self.cfg.rooted_frac > 0.0 {
+                if let (Some(mut lat), Some(q)) = (t1.nodes[0].lattice.take(), self.rooted_q) {
+                    let target = t1.nodes[pick as usize].sink;
+                    let mut nodes = lat.path_to(target, &mut self.rng)?;
+                    let f = self.cfg.rooted_frac;
+                    nodes.retain(|_| self.rng.gen::<f64>() < f);
+                    self.c.rooted_queued.fetch_add(nodes.len() as u64, Relaxed);
+                    let mut q = q.lock().unwrap();
+                    for n in nodes {
+                        q.push((lat.start.clone(), lat.nodes[n as usize].key));
+                    }
                 }
-            }
-        } else if self.cfg.t2_from_t1 {
-            if let Some(mut lat) = t1.nodes[0].lattice.take() {
-                let turns = t1.turns(0);
-                let target = t1.nodes[pick as usize].sink;
-                let recs = lat.tier1_records(&turns, target, &mut self.rng)?;
-                for r in &recs {
-                    encode_t2(&lat.start, r, &mut self.t2w, self.cfg.lview, self.lview_v2)?;
+            } else if self.cfg.sd_frac > 0.0 {
+                if let Some(mut lat) = t1.nodes[0].lattice.take() {
+                    let target = t1.nodes[pick as usize].sink;
+                    let mut nodes = lat.path_to(target, &mut self.rng)?;
+                    let f = self.cfg.sd_frac;
+                    nodes.retain(|_| self.rng.gen::<f64>() < f);
+                    if !nodes.is_empty() {
+                        out.push(Task::Walk {
+                            lat,
+                            walk: Walk::self_distill(&self.cfg.walk, nodes),
+                        });
+                    }
                 }
-                self.c.t2_records.fetch_add(recs.len() as u64, Relaxed);
+            } else if self.cfg.t2_from_t1 {
+                if let Some(mut lat) = t1.nodes[0].lattice.take() {
+                    let turns = t1.turns(0);
+                    let target = t1.nodes[pick as usize].sink;
+                    let recs = lat.tier1_records(&turns, target, &mut self.rng)?;
+                    for r in &recs {
+                        encode_t2(&lat.start, r, &mut self.t2w, self.cfg.lview, self.lview_v2)?;
+                    }
+                    self.c.t2_records.fetch_add(recs.len() as u64, Relaxed);
+                }
+            } else if let Some(lat) = t1.nodes[0].lattice.take() {
+                out.push(Task::Walk {
+                    lat,
+                    walk: Walk::new(&self.cfg.walk),
+                });
             }
-        } else if let Some(lat) = t1.nodes[0].lattice.take() {
-            out.push(Task::Walk {
-                lat,
-                walk: Walk::new(&self.cfg.walk),
-            });
+        } else {
+            self.c.pcr_fast_turns.fetch_add(1, Relaxed);
         }
         if self.glog.is_some() {
             let label = turn_label(&t1.nodes[0].state, &t1.nodes[pick as usize].state);
@@ -3816,7 +3882,13 @@ impl Worker<'_> {
             let s = child.state.clone();
             let mut t = mem::replace(t1, Tier1::new(s, self.t1_params()));
             t.reroot(pick);
-            let started = t.nodes[0].n.saturating_sub(1).min(self.step_budget());
+            let next_full = self.pcr_draw_full(&t.nodes[0].state);
+            let next_cap = if self.cfg.step_n1 > 0 {
+                self.step_budget()
+            } else {
+                self.turn_budget(next_full)
+            };
+            let started = t.nodes[0].n.saturating_sub(1).min(next_cap);
             self.c.kept_turns.fetch_add(1, Relaxed);
             self.c.kept_visits.fetch_add(u64::from(started), Relaxed);
             out.push(Task::Search {
@@ -3828,6 +3900,7 @@ impl Worker<'_> {
                 cur: 0,
                 trail: Vec::new(),
                 rank: None,
+                full_turn: next_full,
             });
         } else {
             let s = child.state.clone();
@@ -4157,7 +4230,9 @@ impl Worker<'_> {
                 let (ti, r) = reqs[k];
                 let l = match (r, &tasks[ti]) {
                     (Req::T1Value { t1, n }, Task::Search { t1: s, .. })
-                        if n != NONE && s.params.wants_energy_at(t1) =>
+                        if n != NONE
+                            && s.wants_energy_node(t1)
+                            && s.lattice(t1).nodes[n as usize].energy.is_none() =>
                     {
                         Some((s.lattice(t1), n))
                     }
@@ -4370,6 +4445,31 @@ fn t1_batch() -> Option<(usize, std::time::Duration)> {
 fn t1_all() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| env::var("LATTICE_T1_ALL").is_ok_and(|v| v == "1"))
+}
+
+/// Sample a root child index with temperature `temp` and optional Dirichlet noise,
+/// zeroing out any child with visits `< min_frac * max_visits` when `min_frac > 0.0`
+/// (always keeping children at `max_visits` so the distribution is never empty).
+fn pick_root_child(
+    visits: &[f64],
+    temp: f64,
+    min_frac: f32,
+    alpha: f64,
+    frac: f64,
+    rng: &mut impl Rng,
+) -> usize {
+    if min_frac <= 0.0 || visits.len() <= 1 {
+        return noisy_pick(visits, temp, alpha, frac, rng);
+    }
+    let max_v = visits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let thresh = f64::from(min_frac * (max_v as f32));
+    let kept: Vec<usize> = visits
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &v)| (v >= thresh || v >= max_v).then_some(i))
+        .collect();
+    let kept_visits: Vec<f64> = kept.iter().map(|&i| visits[i]).collect();
+    kept[noisy_pick(&kept_visits, temp, alpha, frac, rng)]
 }
 
 /// Classify whether request `r` for `tasks[ti]` needs a tier-1 GPU pass and should be held by
@@ -4946,6 +5046,8 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         d.t2_backfill = cfg.deep_t2_backfill;
         d.deep_workers = 0;
         d.deep_game = true;
+        d.pcr_prob = 1.0;
+        d.pcr_n1 = 0;
         d
     });
     let dc = Arc::new(GenCounters::default());
@@ -5056,6 +5158,13 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                     100.0 * crate::tier1::T2_COUNTS[1].load(Relaxed) as f64
                         / crate::tier1::T2_COUNTS[0].load(Relaxed).max(1) as f64,
                 );
+                let pcr_fast = c.pcr_fast_turns.load(Relaxed);
+                if pcr_fast > 0 {
+                    eprintln!(
+                        "  pcr: fast_turns={pcr_fast} full_turns={}",
+                        c.turns.load(Relaxed)
+                    );
+                }
                 let pr: Vec<f64> = crate::lattice::PROF
                     .iter()
                     .map(|x| x.load(Relaxed) as f64)
@@ -5749,6 +5858,7 @@ fn first_turn_only() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::env;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -5760,15 +5870,15 @@ mod tests {
     use half::f16;
 
     use super::{
-        generate, make_worker, outcome_z, req_is_t1, rooted_phase, save_pool, terminal_winner_turn,
-        GenConfig, GenCounters, Req, RootedGroup, RootedPool, Task, E_REC_BYTES, T2_KID_BYTES,
-        T2_REC_BYTES,
+        generate, make_worker, outcome_z, pick_root_child, req_is_t1, rooted_phase, save_pool,
+        terminal_winner_turn, GenConfig, GenCounters, Next, Req, RootedGroup, RootedPool, Task,
+        E_REC_BYTES, T2_KID_BYTES, T2_REC_BYTES,
     };
     use crate::game::{MinionsState, MAX_TURNS};
     use crate::lattice::tests::HashLatticeEval;
     use crate::lattice::{
-        ExpandOut, ExpandReq, Key, LatticeEval, Pending, RootedParams, ValueOut, WalkParams,
-        INHERIT_STATS, NONE,
+        noisy_pick, ExpandOut, ExpandReq, Key, LatticeEval, Pending, RootedParams, ValueOut,
+        WalkParams, INHERIT_STATS, NONE,
     };
     use crate::selfplay::random_opening;
     use rand::SeedableRng;
@@ -5830,6 +5940,9 @@ mod tests {
                 ..WalkParams::default()
             },
             temp1: 1.0,
+            temp1_min_frac: 0.0,
+            pcr_prob: 1.0,
+            pcr_n1: 0,
             dir1_alpha: 0.3,
             dir1_frac: 0.0,
             from_end_mean: 0.0,
@@ -6521,5 +6634,246 @@ mod tests {
             t1.lattice_mut(0).trunk = Some(Arc::from([f16::from_f32(0.0); 4]));
         }
         assert!(!req_is_t1(&tasks, 0, &ex, true, true));
+    }
+
+    /// Root `temp1` tail truncation (`pick_root_child` / `--temp1-min-frac`):
+    /// - `min_frac == 0.0` is bit-identical to `noisy_pick` (incl. Dirichlet noise).
+    /// - `min_frac > 0.0` strictly zeroes selection probability of tail kids `< min_frac * max_v`
+    ///   even when `dir1_frac > 0.0`.
+    /// - `min_frac >= 1.0` keeps all tied-max kids cleanly without emptying/panicking.
+    #[test]
+    fn temp1_min_frac_tail_truncation() {
+        let visits = [1000.0, 200.0, 50.0, 49.0, 10.0, 1.0];
+
+        // 1. Default-off (0.0) bit-identical to noisy_pick.
+        let mut r1 = ChaCha8Rng::seed_from_u64(9001);
+        let mut r2 = ChaCha8Rng::seed_from_u64(9001);
+        for _ in 0..200 {
+            let a = pick_root_child(&visits, 0.5, 0.0, 0.3, 0.25, &mut r1);
+            let b = noisy_pick(&visits, 0.5, 0.3, 0.25, &mut r2);
+            assert_eq!(a, b);
+        }
+
+        // 2. min_frac = 0.05 (threshold = 50.0) with temp1 = 1.0 + dir1_frac = 0.25:
+        //    indices 3, 4, 5 (< 50.0) must NEVER be sampled; 0, 1, 2 (>= 50.0) all sampled.
+        let mut counts = [0usize; 6];
+        let mut rng = ChaCha8Rng::seed_from_u64(4242);
+        for _ in 0..2000 {
+            let i = pick_root_child(&visits, 1.0, 0.05, 0.3, 0.25, &mut rng);
+            counts[i] += 1;
+        }
+        assert_eq!(counts[3], 0, "tail kid 49 < 50 must never be picked");
+        assert_eq!(counts[4], 0, "tail kid 10 < 50 must never be picked");
+        assert_eq!(counts[5], 0, "tail kid 1 < 50 must never be picked");
+        assert!(counts[0] > 0 && counts[1] > 0 && counts[2] > 0);
+
+        // 3. Extreme min_frac >= 1.0 on tied max kids: always keeps tied-max set, never panics.
+        let tied = [100.0, 100.0, 99.0, 1.0];
+        let mut tcounts = [0usize; 4];
+        for mf in [1.0f32, 2.0f32] {
+            for _ in 0..200 {
+                let i = pick_root_child(&tied, 1.0, mf, 0.3, 0.25, &mut rng);
+                tcounts[i] += 1;
+            }
+        }
+        assert_eq!(tcounts[2], 0);
+        assert_eq!(tcounts[3], 0);
+        assert!(tcounts[0] > 0 && tcounts[1] > 0);
+    }
+
+    /// KataGo Playout-Cap Randomization (PCR):
+    /// - Deterministic `pcr_draw_full` per `(seed, salt, turn, flipped)` and `pcr_prob = 1.0/0.0`.
+    /// - Full turns record `t1` + `t1e` + `rooted_q`, fast turns advance the game without
+    ///   recording `t1`/`t1e`/`rooted_q` or incrementing `t1_records`.
+    /// - Real game outcomes are patched onto recorded full turns even when the game ends
+    ///   on a fast turn!
+    /// - `--keep-tree` across Full -> Fast -> Full transitions never double-records nodes
+    ///   and never corrupts `t1_min_visits` or full-turn visit counts.
+    #[test]
+    fn pcr_full_vs_fast_outcomes_and_keep_tree() {
+        let td = tempdir().unwrap();
+        let mut cfg = base_cfg(td.path().to_path_buf());
+        cfg.n1 = 20;
+        cfg.pcr_n1 = 6;
+        cfg.pcr_prob = 0.5;
+        cfg.keep_tree = true;
+        cfg.t1_min_visits = 8;
+        cfg.rooted_frac = 1.0;
+        cfg.lview = true;
+        cfg.chunk_records = 64;
+        cfg.t1.pw_c = 4.0;
+        let t1_dir = cfg.out.join("t1");
+        let t2_dir = cfg.out.join("t2");
+        fs::create_dir_all(&t1_dir).unwrap();
+        fs::create_dir_all(&t2_dir).unwrap();
+        fs::create_dir_all(cfg.out.join("t1e")).unwrap();
+
+        let rooted_q: Mutex<Vec<(StepState, Key)>> = Mutex::new(Vec::new());
+        let c = GenCounters::default();
+        let mut wk = make_worker(&cfg, 9, false, 0, &t1_dir, &t2_dir, &c);
+        wk.rooted_q = Some(&rooted_q);
+        wk.draining = true;
+
+        // 1. Determinism check on pcr_draw_full.
+        let base_pos = MinionsState::with_bid(6);
+        let st_a = StepState::begin(&base_pos, 777);
+        assert_eq!(wk.pcr_draw_full(&st_a), wk.pcr_draw_full(&st_a));
+        let mut full_cnt = 0usize;
+        for s in 0..100u64 {
+            let st_i = StepState::begin(&base_pos, s);
+            if wk.pcr_draw_full(&st_i) {
+                full_cnt += 1;
+            }
+        }
+        assert!(
+            (25..=75).contains(&full_cnt),
+            "pcr_prob=0.5 should split full/fast roughly evenly (got {full_cnt}/100)"
+        );
+
+        // 2. Game ending on a FAST turn after a FULL turn:
+        //    Turn MAX_TURNS - 2 is FULL (recorded into lv_t1_pending[salt]),
+        //    Turn MAX_TURNS - 1 is FAST (skipped from t1/t1e/rooted_q, but ends game and
+        //    MUST stamp the real outcome onto Turn MAX_TURNS - 2!).
+        let mut end_pos = MinionsState::with_bid(6);
+        end_pos.turn = MAX_TURNS - 2;
+        end_pos.prime_nw_hist();
+        let st_full = StepState::begin(&end_pos, 3001);
+        let mut t1_full = Tier1::new(st_full, cfg.t1.clone());
+        t1_full.run(&HashLatticeEval, cfg.n1).unwrap();
+        let rq_before = rooted_q.lock().unwrap().len();
+        let next = wk.finish_turn(&mut t1_full, true).unwrap();
+        let rq_after_full = rooted_q.lock().unwrap().len();
+        assert_eq!(c.turns.load(Relaxed), 1);
+        assert_eq!(c.pcr_fast_turns.load(Relaxed), 0);
+        assert!(
+            rq_after_full > rq_before,
+            "full turn must queue rooted_q path nodes"
+        );
+        assert!(
+            wk.lv_t1_pending.contains_key(&3001),
+            "full turn root must wait in lv_t1_pending for real game outcome"
+        );
+        let Next::Replace(mut next_tasks) = next else {
+            panic!("expected Next::Replace from finish_turn");
+        };
+        assert_eq!(next_tasks.len(), 1);
+        let Task::Search {
+            t1: mut t1_fast,
+            started,
+            ..
+        } = next_tasks.pop().unwrap()
+        else {
+            panic!("expected kept Task::Search");
+        };
+        let extra = cfg.pcr_n1.saturating_sub(started);
+        if extra > 0 {
+            t1_fast.run(&HashLatticeEval, extra).unwrap();
+        }
+        let t1_recs_before_fast = c.t1_records.load(Relaxed);
+        let e_recs_before_fast = c.energy_groups.load(Relaxed);
+        let _ = wk.finish_turn(&mut t1_fast, false).unwrap();
+        assert_eq!(c.pcr_fast_turns.load(Relaxed), 1);
+        assert_eq!(
+            c.turns.load(Relaxed),
+            1,
+            "fast turn must not increment full turns"
+        );
+        assert_eq!(
+            c.t1_records.load(Relaxed),
+            t1_recs_before_fast,
+            "fast turn must not record t1 records"
+        );
+        assert_eq!(
+            c.energy_groups.load(Relaxed),
+            e_recs_before_fast,
+            "fast turn must not record t1e energy groups"
+        );
+        assert_eq!(
+            rooted_q.lock().unwrap().len(),
+            rq_after_full,
+            "fast turn must not queue rooted_q path nodes"
+        );
+        assert!(
+            !wk.lv_t1_pending.contains_key(&3001),
+            "ending on a fast turn must still flush & patch lv_t1_pending for the game"
+        );
+        assert_eq!(
+            c.t1_outcomes_labeled.load(Relaxed),
+            1,
+            "full turn from game ending on fast turn must receive a real outcome label"
+        );
+
+        // 3. Full -> Fast -> Full under --keep-tree:
+        //    Verify zero double-recording, all full roots have visits >= n1, and all
+        //    recorded interior nodes have visits >= t1_min_visits.
+        let mut mid_pos = MinionsState::with_bid(6);
+        mid_pos.turn = 4;
+        mid_pos.prime_nw_hist();
+        let st_mid = StepState::begin(&mid_pos, 4002);
+        let mut cur_t1 = Tier1::new(st_mid, cfg.t1.clone());
+        let mut cur_started = 0u32;
+        for (step_idx, &is_full) in [true, false, true].iter().enumerate() {
+            let budget = if is_full { cfg.n1 } else { cfg.pcr_n1 };
+            let need = budget.saturating_sub(cur_started);
+            if need > 0 {
+                cur_t1.run(&HashLatticeEval, need).unwrap();
+            }
+            let Next::Replace(mut nt) = wk.finish_turn(&mut cur_t1, is_full).unwrap() else {
+                panic!("expected Next::Replace at step {step_idx}");
+            };
+            if step_idx < 2 {
+                let Task::Search {
+                    t1: nxt_t1,
+                    started: nxt_started,
+                    ..
+                } = nt.pop().unwrap()
+                else {
+                    panic!("expected kept Task::Search at step {step_idx}");
+                };
+                cur_t1 = nxt_t1;
+                cur_started = nxt_started;
+            }
+        }
+        wk.flush_unfinished_lv_t1().unwrap();
+        wk.t1w.flush().unwrap();
+
+        let recs = read_records(&t1_dir, "bin", b"MSTP", REC_BYTES);
+        assert_eq!(
+            recs.len() as u64,
+            c.t1_records.load(Relaxed),
+            "disk t1 record count must match c.t1_records (full turns + qualifying interior only)"
+        );
+        // First game's full turn (turn MAX_TURNS - 2) must carry a non-zero outcome code & matching z.
+        let mut seen_turns: HashSet<(u16, Vec<u8>)> = HashSet::new();
+        let mut found_labeled_root = false;
+        for r in &recs {
+            let prior = f32::from_le_bytes(r[8..12].try_into().unwrap());
+            let turn = u16::from_le_bytes(r[12..14].try_into().unwrap());
+            let visits = u32::from_le_bytes(r[16..20].try_into().unwrap());
+            let code = u16::from_le_bytes(r[OUTCOME_AT..OUTCOME_AT + 2].try_into().unwrap());
+            assert!(
+                visits >= cfg.t1_min_visits,
+                "every recorded node must respect t1_min_visits ({visits} < {})",
+                cfg.t1_min_visits
+            );
+            if code != 0 {
+                assert!(
+                    visits >= cfg.n1,
+                    "labeled full-turn root must have visits >= n1 ({visits} < {})",
+                    cfg.n1
+                );
+                assert!((prior - outcome_z(code)).abs() < 1e-6);
+                found_labeled_root = true;
+            }
+            // No board+turn state should ever be double-recorded across Full -> Fast -> Full!
+            assert!(
+                seen_turns.insert((turn, r[20..].to_vec())),
+                "duplicate t1 record detected at turn {turn} under PCR + --keep-tree"
+            );
+        }
+        assert!(
+            found_labeled_root,
+            "expected outcome-patched full-turn record from game ending on fast turn"
+        );
     }
 }
