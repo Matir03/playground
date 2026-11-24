@@ -17,9 +17,8 @@ source $D/cycle_pw; export PW_C PW_ALPHA
 # gated champion: the n512 chain's nets are level with 660 (gate 972 0.516) and fresher data is more diverse.
 # Gates still run (GATE_EVERY) and still set the champion, which no longer plays self-play.
 export GEN_SECS=${GEN_SECS:-0} N1=${N1:-4000} LR=${LR:-3e-4} EPOCHS=${EPOCHS:-0.5} SP_CHAMP=${SP_CHAMP:-0} MIN_WINDOW=${MIN_WINDOW:-2} T2M_ONLY=${T2M_ONLY:-0} RESET_MIN=${RESET_MIN:-0}
-# 2026-11-23 (user): recalibrated from 0.615 -> 0.56 for 4000v gates on gen1436-1452
-# (0.615 gave 23.4% Blue on gate1452 4000v and 23.8% Blue on gate1440 800v as value calibration improved).
-export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.56}
+# 2026-11-24: calibrated on champ 1452 @ 4000v: 0.615=23.4% Blue, 0.56=35.9% Blue, 0.50=53.1% Blue (30Y-34B).
+export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.50}
 if [ -n "${DATA_MIN_GEN:-}" ]; then export DATA_MIN_GEN; fi
 # 2026-10-18 (user): energy trains on searched roots only (--energy-min-group-visits 800; self-play
 # writes root groups only, --energy-min-visits 0): interior turns under ~256 visits have one visit per
@@ -151,10 +150,15 @@ export BACKUP_P=${BACKUP_P:-16}
 # to match N1=4000 self-play identically (uncontended via GATE_SYNC=1, ~30-35 min once every 12 gens).
 export EVAL_N1=${EVAL_N1:-4000}
 PW_C_DEEP=${PW_C_DEEP:-4}
+# 2026-11-24: calibrated 128g 4000v H2H on champ 1452 (two 64g seeds: 0.578 + 0.594 = 0.586 +- 0.044, 75-53, +60 Elo)
+# verified cpew=0.035 + e1n=0.025 + e1nc=1 + cpdmin=600 beats cpew=0.025 at equal visits (harvesting 3.7x sharper e_1452).
 CORE_POOL=${CORE_POOL:-1}
 CORE_POOL_C=${CORE_POOL_C:-2.5}
-CORE_POOL_EW=${CORE_POOL_EW:-0.025}
+CORE_POOL_EW=${CORE_POOL_EW:-0.035}
 CORE_POOL_BURST=${CORE_POOL_BURST:-0}
+CORE_POOL_DEEP_MIN=${CORE_POOL_DEEP_MIN:-600}
+ENERGY_1N=${ENERGY_1N:-0.025}
+ENERGY_1N_CORE=${ENERGY_1N_CORE:-1}
 GATE_DEEP=${GATE_DEEP:-1}
 PLY_DEDUP=${PLY_DEDUP:-1}
 KILL_REUSE_DEAD=${KILL_REUSE_DEAD:-1}
@@ -185,6 +189,21 @@ if [ "$CORE_POOL" = 1 ]; then
     SEARCH_FLAGS="$SEARCH_FLAGS --core-pool-burst $CORE_POOL_BURST"
     SEARCH_T1X="${SEARCH_T1X}+cpburst=$CORE_POOL_BURST"
     if [ "$GATE_DEEP" = 1 ]; then GATE_T1X="${GATE_T1X}+cpburst=$CORE_POOL_BURST"; fi
+  fi
+  if [ "$CORE_POOL_DEEP_MIN" != 0 ]; then
+    SEARCH_FLAGS="$SEARCH_FLAGS --core-pool-deep-min $CORE_POOL_DEEP_MIN"
+    SEARCH_T1X="${SEARCH_T1X}+cpdmin=$CORE_POOL_DEEP_MIN"
+    if [ "$GATE_DEEP" = 1 ]; then GATE_T1X="${GATE_T1X}+cpdmin=$CORE_POOL_DEEP_MIN"; fi
+  fi
+fi
+if [ "$ENERGY_1N" != 0 ] && [ "$ENERGY_1N" != "0.0" ]; then
+  SEARCH_FLAGS="$SEARCH_FLAGS --energy-1n $ENERGY_1N"
+  SEARCH_T1X="${SEARCH_T1X}+e1n=$ENERGY_1N"
+  if [ "$GATE_DEEP" = 1 ]; then GATE_T1X="${GATE_T1X}+e1n=$ENERGY_1N"; fi
+  if [ "$ENERGY_1N_CORE" = 1 ]; then
+    SEARCH_FLAGS="$SEARCH_FLAGS --energy-1n-core"
+    SEARCH_T1X="${SEARCH_T1X}+e1nc=1"
+    if [ "$GATE_DEEP" = 1 ]; then GATE_T1X="${GATE_T1X}+e1nc=1"; fi
   fi
 fi
 if [ "$PLY_DEDUP" = 1 ]; then

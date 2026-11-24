@@ -11,8 +11,8 @@
 D=data/models/minions/lattice537
 # The lineage's scripts (tracked; data stays in $D, which links back to them).
 S=scripts/minions/lattice537
-# 2026-11-23 (user): recalibrated 0.615 -> 0.56 for 4000v gates (0.615 gave 23.4% Blue on gate1452).
-export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.56}
+# 2026-11-24: calibrated on champ 1452 @ 4000v (0.50 = 53.1% Blue, 30Y-34B).
+export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.50}
 g=$1
 c=$(cat $D/champion 2>/dev/null || echo 200)
 [ -f $D/nets/gen$g/COPY ] && exit 0

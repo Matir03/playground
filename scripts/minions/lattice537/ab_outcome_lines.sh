@@ -99,7 +99,10 @@ BACKUP_P=${BACKUP_P:-16}
 PW_C_DEEP=${PW_C_DEEP:-4}
 CORE_POOL=${CORE_POOL:-1}
 CORE_POOL_C=${CORE_POOL_C:-2.5}
-CORE_POOL_EW=${CORE_POOL_EW:-0.025}
+CORE_POOL_EW=${CORE_POOL_EW:-0.035}
+CORE_POOL_DEEP_MIN=${CORE_POOL_DEEP_MIN:-600}
+ENERGY_1N=${ENERGY_1N:-0.025}
+ENERGY_1N_CORE=${ENERGY_1N_CORE:-1}
 
 ROOTED_PER_T1=${ROOTED_PER_T1:-3}
 ROOTED_MIN=${ROOTED_MIN:-24}
@@ -128,7 +131,7 @@ MATCH_THREADS=${MATCH_THREADS:-16}
 MATCH_TIMEOUT=${MATCH_TIMEOUT:-14400}
 MATCH_VS_BASE=${MATCH_VS_BASE:-1}
 MATCH_SEED_BASE=${MATCH_SEED_BASE:-77000}
-export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.56}
+export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.50}
 
 # Load widening params & ORT env
 if [ -f "$D/cycle_pw" ]; then
@@ -238,6 +241,11 @@ SEARCH_FLAGS="--quick --quick-visited-plain --reuse-p 0.25 --reuse-level 2 --t2-
 SEARCH_FLAGS="$SEARCH_FLAGS --pw-c-deep $PW_C_DEEP"
 if [ "$CORE_POOL" = 1 ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --core-pool --core-pool-c $CORE_POOL_C --core-pool-ew $CORE_POOL_EW"
+  if [ "$CORE_POOL_DEEP_MIN" != 0 ]; then SEARCH_FLAGS="$SEARCH_FLAGS --core-pool-deep-min $CORE_POOL_DEEP_MIN"; fi
+fi
+if [ "$ENERGY_1N" != 0 ] && [ "$ENERGY_1N" != "0.0" ]; then
+  SEARCH_FLAGS="$SEARCH_FLAGS --energy-1n $ENERGY_1N"
+  if [ "$ENERGY_1N_CORE" = 1 ]; then SEARCH_FLAGS="$SEARCH_FLAGS --energy-1n-core"; fi
 fi
 SEARCH_FLAGS="$SEARCH_FLAGS --ply-dedup --kill-reuse-dead --combat-split --t2-exp-credit 1 --t2-keep-taken-returns --pri-denom-cap 256"
 SEARCH_FLAGS="$SEARCH_FLAGS --mutant-p 0.5 --mutant-fast --mutant-guide-temp 1.5"
@@ -263,6 +271,11 @@ GEN_COMMON="$GEN_COMMON $KEEP_TREE_FLAG --t2-cache-mb $T2_CACHE_MB --backup-p $B
 T1X="bp=${BACKUP_P}+rp=0.25+rl=2+take=1+dc=${PW_C_DEEP}"
 if [ "$CORE_POOL" = 1 ]; then
   T1X="${T1X}+cpool=1+cpcs=${CORE_POOL_C}+cpew=${CORE_POOL_EW}"
+  if [ "$CORE_POOL_DEEP_MIN" != 0 ]; then T1X="${T1X}+cpdmin=${CORE_POOL_DEEP_MIN}"; fi
+fi
+if [ "$ENERGY_1N" != 0 ] && [ "$ENERGY_1N" != "0.0" ]; then
+  T1X="${T1X}+e1n=${ENERGY_1N}"
+  if [ "$ENERGY_1N_CORE" = 1 ]; then T1X="${T1X}+e1nc=1"; fi
 fi
 T1X="${T1X}+pd=1+kws=1+csplit=1+t2ec=1+t2kr=1+pdc=256+mut=0.5+mf=1+mgt=1.5"
 VP="pw=${PW_C}/${PW_ALPHA}:quickp:t1x=${T1X}:vprior=${VPRIOR}:"
