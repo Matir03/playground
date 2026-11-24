@@ -286,8 +286,8 @@ LV=${LV---lview}
 T2_ARCH=${T2_ARCH:-64x4}
 EVAL_EVERY=${EVAL_EVERY:-20}
 KEEP_DATA=${KEEP_DATA:-12}
-# Item 1 (2026-11-21): --even-bid target 0.615 balances Yellow/Blue ~50/50 in gate/eval matches.
-export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.615}
+# 2026-11-23 (user): recalibrated 0.615 -> 0.56 for 4000v gates on gen1436-1452.
+export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.56}
 # Optional floor on generation numbers included in training windows (0 = no floor).
 DATA_MIN_GEN=${DATA_MIN_GEN:-0}
 mkdir -p $D/data $D/nets $D/explorer
