@@ -47,6 +47,9 @@ GPOOL=${GPOOL:-1}
 # exact --t1-node (v2_seed_node, 0.00e+00 diff) scored 0.484. Keep T1_TRUNK=0 until trunk is jointly trained.
 T1_TRUNK=${T1_TRUNK:-0}
 OUTCOME_WEIGHT=${OUTCOME_WEIGHT:-0.2}
+# 2026-11-23 (rjudge-opus #371 + rjudge-carbon #377): match search's DEPTH_LAMBDA=0.5 terminal discount
+# (raw {0,1} pulled winning Q_root to 0.850 > 0.795 terminal wins; z_d cuts target MSE 2.27x: 0.133 -> 0.059).
+OUTCOME_DISCOUNT=${OUTCOME_DISCOUNT:-1}
 # Energy head training (2026-11-22/23, user + rjudge-opus/carbon + 3-arm GPU ablation):
 # - conv3x3_pool + pairwise_ver on fully visited 4000v roots only (--energy-min-visits 0, --energy-min-group-visits 3000).
 # - --energy-detach: stop-gradient before ehead (1.63x faster training, zero T2Net/PosNet gradient interference).
@@ -71,6 +74,7 @@ if [ -z "${LEARN_FLAGS+x}" ]; then
   fi
   if [ "$OUTCOME_WEIGHT" != 0 ] && [ "$OUTCOME_WEIGHT" != "0.0" ]; then
     LEARN_FLAGS="$LEARN_FLAGS --outcome-weight $OUTCOME_WEIGHT"
+    if [ "$OUTCOME_DISCOUNT" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --outcome-discount"; fi
   fi
   LEARN_FLAGS="$LEARN_FLAGS --energy-weight $ENERGY_WEIGHT --energy-arch $ENERGY_ARCH --energy-target $ENERGY_TARGET --energy-tau $ENERGY_TAU --energy-min-group-visits $ENERGY_MIN_GROUP_VISITS"
   if [ "$ENERGY_DETACH" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --energy-detach"; fi
@@ -287,6 +291,9 @@ LATTICE_SESSIONS=${LATTICE_SESSIONS:-3}
 T2_CACHE_MB=${T2_CACHE_MB:-2048}
 T1_MIN_VISITS=${T1_MIN_VISITS:-200}
 TEMP1=${TEMP1:-0.5}
+TEMP1_MIN_FRAC=${TEMP1_MIN_FRAC:-0.08}
+TEMP1_MIN_FRAC_FLAG=$([ "$TEMP1_MIN_FRAC" != 0 ] && [ "$TEMP1_MIN_FRAC" != "0.0" ] && echo "--temp1-min-frac $TEMP1_MIN_FRAC")
+DIR1_FRAC=${DIR1_FRAC:-0.25}
 T2_BACKFILL=${T2_BACKFILL:-0}
 KEEP_TREE=${KEEP_TREE:-1}
 KEEP_TREE_FLAG=$([ "$KEEP_TREE" = 1 ] && echo "--keep-tree")
@@ -297,7 +304,7 @@ export LATTICE_PIPE_MIN=${LATTICE_PIPE_MIN:-64}
 export LATTICE_T1_TRUNKS=${LATTICE_T1_TRUNKS:-1}
 export LATTICE_ONE_STREAM=${LATTICE_ONE_STREAM:-1}
 export BIN=${BIN:-$D/bin/minions-engine.cycle} STEPS_INC=1 LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 LATTICE_SINK_TRUNKS=0 LATTICE_EVICT=1 LATTICE_T1_ALL=1 LATTICE_T1_MIN=100000 LATTICE_T1_WAIT_US=150000 LATTICE_T1_EPOCH_US=50000 LATTICE_T1_HOLD_IDLE=1
-export GEN_FLAGS="${GEN_FLAGS:---workers $WORKERS --games $GAMES --inflight $INFLIGHT --ramp-secs 60 --random-handicap --lattice-sessions $LATTICE_SESSIONS --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t1-min-visits $T1_MIN_VISITS --temp1 $TEMP1 $KEEP_TREE_FLAG --t2-cache-mb $T2_CACHE_MB --backup-p $BACKUP_P --t2-backfill $T2_BACKFILL}"
+export GEN_FLAGS="${GEN_FLAGS:---workers $WORKERS --games $GAMES --inflight $INFLIGHT --ramp-secs 60 --random-handicap --lattice-sessions $LATTICE_SESSIONS --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t1-min-visits $T1_MIN_VISITS --temp1 $TEMP1 $TEMP1_MIN_FRAC_FLAG --dir1-frac $DIR1_FRAC $KEEP_TREE_FLAG --t2-cache-mb $T2_CACHE_MB --backup-p $BACKUP_P --t2-backfill $T2_BACKFILL}"
 export PW_SPEC="pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=${BACKUP_P}${GATE_T1X}:"
 echo "=== cycle start: N1 $N1 temp1 $TEMP1 t1_min $T1_MIN_VISITS keep_tree $KEEP_TREE widening c $PW_C alpha $PW_ALPHA dc $PW_C_DEEP cpool $CORE_POOL cpew $CORE_POOL_EW bp $BACKUP_P even_bid $EVEN_BID_TARGET ($(date '+%m-%d %T'))" >> $D/cycle.log
 echo "===   SEARCH_FLAGS=$SEARCH_FLAGS" >> $D/cycle.log
