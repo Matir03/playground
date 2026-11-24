@@ -17,8 +17,9 @@ source $D/cycle_pw; export PW_C PW_ALPHA
 # gated champion: the n512 chain's nets are level with 660 (gate 972 0.516) and fresher data is more diverse.
 # Gates still run (GATE_EVERY) and still set the champion, which no longer plays self-play.
 export GEN_SECS=${GEN_SECS:-0} N1=${N1:-4000} LR=${LR:-3e-4} EPOCHS=${EPOCHS:-0.5} SP_CHAMP=${SP_CHAMP:-0} MIN_WINDOW=${MIN_WINDOW:-2} T2M_ONLY=${T2M_ONLY:-0} RESET_MIN=${RESET_MIN:-0}
-# Item 1 (2026-11-21): --even-bid target 0.615 balances Yellow/Blue ~50/50 (0.50=78.5% B, 0.60=62.5% B, 0.63=39.1% B).
-export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.615}
+# 2026-11-23 (user): recalibrated from 0.615 -> 0.56 for 4000v gates on gen1436-1452
+# (0.615 gave 23.4% Blue on gate1452 4000v and 23.8% Blue on gate1440 800v as value calibration improved).
+export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.56}
 if [ -n "${DATA_MIN_GEN:-}" ]; then export DATA_MIN_GEN; fi
 # 2026-10-18 (user): energy trains on searched roots only (--energy-min-group-visits 800; self-play
 # writes root groups only, --energy-min-visits 0): interior turns under ~256 visits have one visit per
