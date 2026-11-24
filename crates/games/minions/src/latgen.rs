@@ -1217,7 +1217,7 @@ fn t2_json(start: &StepState, r: &T2Record, mean: Option<&T2Record>) -> serde_js
 
 impl Worker<'_> {
     /// Explorer log: the searched turn at `t1`'s root and the turn picked.
-    fn log_turn(&mut self, t1: &Tier1, pick: u32) {
+    fn log_turn(&mut self, t1: &Tier1, pick: u32, fast: bool) {
         let Some(g) = self.glog.as_mut() else {
             return;
         };
@@ -1244,7 +1244,7 @@ impl Worker<'_> {
             })
             .collect();
         let real = root.state.real_base();
-        let e = serde_json::json!({
+        let mut e = json!({
             "pos": board_hex(&real),
             "turn": real.turn,
             "side": real.side,
@@ -1255,6 +1255,9 @@ impl Worker<'_> {
             "picked": label(pick),
             "picked_n": t1.nodes[pick as usize].n,
         });
+        if fast {
+            e["fast"] = true.into();
+        }
         g.live.entry(root.state.salt).or_default().push(e);
     }
 
@@ -2422,11 +2425,15 @@ impl Worker<'_> {
         self.record_turn_skip(t1, None)
     }
 
-    /// Like [`Self::record_turn`], skipping interior records in `skip_subtree`
-    /// when `--keep-tree` carries that subtree into the next turn (so kept nodes
-    /// are recorded once at their final visit count rather than twice).
-    fn record_turn_skip(&mut self, t1: &mut Tier1, skip_subtree: Option<u32>) -> Result<()> {
-        dump_t1_log(t1);
+    /// Record qualifying interior (`i > 0`) `t1e` and `t1_min_visits` targets
+    /// outside `skip_subtree`, so pruned subtrees are recorded once (including
+    /// when a `--keep-tree` fast PCR turn prunes nodes inherited from a full turn).
+    fn record_interior_skip(&mut self, t1: &Tier1, skip_subtree: Option<u32>) -> Result<()> {
+        let want_e = self.cfg.lview && self.cfg.energy_min_visits > 0;
+        let want_v = self.cfg.t1_min_visits > 0 && !self.cfg.harvest_t1;
+        if (!want_e && !want_v) || t1.nodes.len() <= 1 {
+            return Ok(());
+        }
         let mut skip = vec![false; t1.nodes.len()];
         if let Some(root_skip) = skip_subtree {
             let mut stack = vec![root_skip];
@@ -2440,56 +2447,22 @@ impl Worker<'_> {
                 }
             }
         }
-        let root = &t1.nodes[0];
-        self.c.turns.fetch_add(1, Relaxed);
-        let mut rec = Vec::new();
-        let rv = match (self.cfg.target_shrink, self.cfg.t1_turn_min) {
-            (Some((a, b, m)), _) => t1.shrink_value(0, a, b, m),
-            (None, 0) => t1.root_value(),
-            (None, m) => t1.max_value_min(0, m).unwrap_or_else(|| t1.root_value()),
-        };
-        if self.cfg.t1_final {
-            self.pending.entry(root.state.salt).or_default().push((root.state.clone(), root.n));
-        } else if self.cfg.lview {
-            encode_turn_lv(&root.state, rv as f32, 0.0, 0, root.n, self.lview_v2, &mut rec);
-            self.lv_t1_pending
-                .entry(root.state.salt)
-                .or_default()
-                .push((rec.clone(), u8::from(root.state.flipped)));
-        } else {
-            encode_record(&root.state.view(), rv as f32, 0.0, root.n, &mut rec);
-            self.t1w.buf.extend_from_slice(&rec);
-            self.t1w.added()?;
-        }
-        // Energy targets: a turn start's children (complete turns) and their
-        // visits -- the root's, and interior turns' searched at least
-        // `energy_min_visits` deep (0: the root only).
-        for (i, nd) in t1.nodes.iter().enumerate() {
-            let min = if i == 0 {
-                1
-            } else {
-                self.cfg.energy_min_visits
-            };
-            if !self.cfg.lview
-                || (i > 0 && skip[i])
-                || min == 0
-                || nd.n < min
-                || nd.children.len() < 2
-                || nd.terminal.is_some()
-                || nd.state.is_terminal()
-            {
-                continue;
+        if want_e {
+            let min = self.cfg.energy_min_visits;
+            for (i, nd) in t1.nodes.iter().enumerate().skip(1) {
+                if skip[i]
+                    || nd.n < min
+                    || nd.children.len() < 2
+                    || nd.terminal.is_some()
+                    || nd.state.is_terminal()
+                {
+                    continue;
+                }
+                self.energy_group(t1, i as u32)?;
             }
-            self.energy_group(t1, i as u32)?;
         }
-        self.c.t1_records.fetch_add(1, Relaxed);
-        if self.cfg.t2_backfill > 0 {
-            self.backfill_t2(t1)?;
-        }
-        // Interior turns searched deeply enough are value targets too: pruned
-        // subtrees are recorded once here, while `skip` omits the kept subtree
-        // under `--keep-tree`. (With `harvest_t1` they are recorded on prune.)
-        if self.cfg.t1_min_visits > 0 && !self.cfg.harvest_t1 {
+        if want_v {
+            let mut rec = Vec::new();
             for (i, node) in t1.nodes.iter().enumerate().skip(1) {
                 if skip[i]
                     || node.n < self.cfg.t1_min_visits
@@ -2520,6 +2493,50 @@ impl Worker<'_> {
                 self.c.t1_records.fetch_add(1, Relaxed);
             }
         }
+        Ok(())
+    }
+
+    /// Like [`Self::record_turn`], skipping interior records in `skip_subtree`
+    /// when `--keep-tree` carries that subtree into the next turn (so kept nodes
+    /// are recorded once at their final visit count rather than twice).
+    fn record_turn_skip(&mut self, t1: &mut Tier1, skip_subtree: Option<u32>) -> Result<()> {
+        dump_t1_log(t1);
+        let root = &t1.nodes[0];
+        self.c.turns.fetch_add(1, Relaxed);
+        let mut rec = Vec::new();
+        let rv = match (self.cfg.target_shrink, self.cfg.t1_turn_min) {
+            (Some((a, b, m)), _) => t1.shrink_value(0, a, b, m),
+            (None, 0) => t1.root_value(),
+            (None, m) => t1.max_value_min(0, m).unwrap_or_else(|| t1.root_value()),
+        };
+        if self.cfg.t1_final {
+            self.pending.entry(root.state.salt).or_default().push((root.state.clone(), root.n));
+        } else if self.cfg.lview {
+            encode_turn_lv(&root.state, rv as f32, 0.0, 0, root.n, self.lview_v2, &mut rec);
+            self.lv_t1_pending
+                .entry(root.state.salt)
+                .or_default()
+                .push((rec.clone(), u8::from(root.state.flipped)));
+        } else {
+            encode_record(&root.state.view(), rv as f32, 0.0, root.n, &mut rec);
+            self.t1w.buf.extend_from_slice(&rec);
+            self.t1w.added()?;
+        }
+        // Root energy target (i == 0).
+        if self.cfg.lview
+            && root.n >= 1
+            && root.children.len() >= 2
+            && root.terminal.is_none()
+            && !root.state.is_terminal()
+        {
+            self.energy_group(t1, 0)?;
+        }
+        self.c.t1_records.fetch_add(1, Relaxed);
+        if self.cfg.t2_backfill > 0 {
+            self.backfill_t2(t1)?;
+        }
+        // Interior energy & value targets (`i > 0`, omitting kept `skip_subtree`).
+        self.record_interior_skip(t1, skip_subtree)?;
         Ok(())
     }
 
@@ -3782,9 +3799,9 @@ impl Worker<'_> {
             && t1.nodes[pick as usize].terminal.is_none()
             && !t1.nodes[pick as usize].state.is_terminal();
         let mut out = Vec::with_capacity(2);
+        self.log_turn(t1, pick, !full_turn);
         if full_turn {
             self.record_turn_skip(t1, keep_pick.then_some(pick))?;
-            self.log_turn(t1, pick);
             if self.cfg.anchor {
                 if let Some(task) = self.anchor_task(t1, pick)? {
                     return Ok(Next::Replace(vec![task]));
@@ -3835,6 +3852,12 @@ impl Worker<'_> {
             }
         } else {
             self.c.pcr_fast_turns.fetch_add(1, Relaxed);
+            // Under `--keep-tree`, rescue pruned interior nodes (`i > 0` outside
+            // `keep_pick`) inherited from prior full turns with 0 duplicates and
+            // 0 fast-turn root records.
+            if self.cfg.keep_tree {
+                self.record_interior_skip(t1, keep_pick.then_some(pick))?;
+            }
         }
         if self.glog.is_some() {
             let label = turn_label(&t1.nodes[0].state, &t1.nodes[pick as usize].state);
@@ -3888,7 +3911,16 @@ impl Worker<'_> {
             } else {
                 self.turn_budget(next_full)
             };
-            let started = t.nodes[0].n.saturating_sub(1).min(next_cap);
+            // Guard: an interior node may have abandoned widening with 0 children
+            // (`widen_done = true`) while still holding `n >= pcr_n1 + 1` backup visits;
+            // reset `widen_done` and `started = 0` so at least 1 root widening runs
+            // before `finish_turn` indexes `root.children`.
+            let started = if t.nodes[0].children.is_empty() {
+                t.nodes[0].widen_done = false;
+                0
+            } else {
+                t.nodes[0].n.saturating_sub(1).min(next_cap)
+            };
             self.c.kept_turns.fetch_add(1, Relaxed);
             self.c.kept_visits.fetch_add(u64::from(started), Relaxed);
             out.push(Task::Search {
@@ -6769,8 +6801,19 @@ mod tests {
         if extra > 0 {
             t1_fast.run(&HashLatticeEval, extra).unwrap();
         }
+        // Without keep_tree interior rescue, a fast turn records 0 t1/t1e/rooted_q;
+        // with keep_tree=true, pruned interior nodes (i > 0) with n >= t1_min_visits
+        // from the prior full turn are rescued once while fast root (i == 0) is never recorded.
         let t1_recs_before_fast = c.t1_records.load(Relaxed);
         let e_recs_before_fast = c.energy_groups.load(Relaxed);
+        let expected_fast_int: u64 = t1_fast
+            .nodes
+            .iter()
+            .skip(1)
+            .filter(|nd| {
+                nd.n >= cfg.t1_min_visits && nd.terminal.is_none() && !nd.state.is_terminal()
+            })
+            .count() as u64;
         let _ = wk.finish_turn(&mut t1_fast, false).unwrap();
         assert_eq!(c.pcr_fast_turns.load(Relaxed), 1);
         assert_eq!(
@@ -6780,13 +6823,13 @@ mod tests {
         );
         assert_eq!(
             c.t1_records.load(Relaxed),
-            t1_recs_before_fast,
-            "fast turn must not record t1 records"
+            t1_recs_before_fast + expected_fast_int,
+            "fast turn must record ONLY rescued pruned interior nodes (never fast root)"
         );
         assert_eq!(
             c.energy_groups.load(Relaxed),
             e_recs_before_fast,
-            "fast turn must not record t1e energy groups"
+            "fast turn with energy_min_visits=0 must not record t1e energy groups"
         );
         assert_eq!(
             rooted_q.lock().unwrap().len(),
@@ -6803,24 +6846,37 @@ mod tests {
             "full turn from game ending on fast turn must receive a real outcome label"
         );
 
-        // 3. Full -> Fast -> Full under --keep-tree:
-        //    Verify zero double-recording, all full roots have visits >= n1, and all
-        //    recorded interior nodes have visits >= t1_min_visits.
+        // 3. Full -> Fast -> Full under --keep-tree + empty-children reroot guard:
+        //    - Rescues pruned interior nodes (n >= t1_min_visits) on the Fast turn with 0 duplicates.
+        //    - If a kept child abandoned widening (children.is_empty(), widen_done = true) while
+        //      holding n >= pcr_n1 + 1 backup visits, reroot resets widen_done = false & started = 0.
         let mut mid_pos = MinionsState::with_bid(6);
         mid_pos.turn = 4;
         mid_pos.prime_nw_hist();
         let st_mid = StepState::begin(&mid_pos, 4002);
         let mut cur_t1 = Tier1::new(st_mid, cfg.t1.clone());
         let mut cur_started = 0u32;
+        let mut fast_rescued = 0u64;
         for (step_idx, &is_full) in [true, false, true].iter().enumerate() {
             let budget = if is_full { cfg.n1 } else { cfg.pcr_n1 };
             let need = budget.saturating_sub(cur_started);
             if need > 0 {
                 cur_t1.run(&HashLatticeEval, need).unwrap();
             }
+            if step_idx == 1 {
+                // Ensure a non-picked interior child has n >= t1_min_visits to verify rescue.
+                if let Some(&c_int) = cur_t1.nodes[0].children.last() {
+                    cur_t1.nodes[c_int as usize].n =
+                        cur_t1.nodes[c_int as usize].n.max(cfg.t1_min_visits);
+                }
+            }
+            let r_before = c.t1_records.load(Relaxed);
             let Next::Replace(mut nt) = wk.finish_turn(&mut cur_t1, is_full).unwrap() else {
                 panic!("expected Next::Replace at step {step_idx}");
             };
+            if step_idx == 1 {
+                fast_rescued = c.t1_records.load(Relaxed) - r_before;
+            }
             if step_idx < 2 {
                 let Task::Search {
                     t1: nxt_t1,
@@ -6834,6 +6890,43 @@ mod tests {
                 cur_started = nxt_started;
             }
         }
+        assert!(
+            fast_rescued >= 1 || cur_t1.nodes[0].children.len() <= 1,
+            "expected --keep-tree fast turn to rescue pruned interior node(s) with n >= t1_min_visits"
+        );
+
+        // 3b. Empty-children reroot guard (Carbon #388 P2):
+        let mut guard_pos = MinionsState::with_bid(6);
+        guard_pos.turn = 8;
+        guard_pos.prime_nw_hist();
+        let mut guard_t1 = Tier1::new(StepState::begin(&guard_pos, 4003), cfg.t1.clone());
+        guard_t1.run(&HashLatticeEval, cfg.n1).unwrap();
+        // Force every depth-1 child to have 0 grandchildren, widen_done = true, and n >= pcr_n1 + 2.
+        for &ch in &guard_t1.nodes[0].children.clone() {
+            let cn = &mut guard_t1.nodes[ch as usize];
+            cn.children.clear();
+            cn.widen_done = true;
+            cn.n = cfg.pcr_n1 + 4;
+        }
+        let Next::Replace(mut gnt) = wk.finish_turn(&mut guard_t1, false).unwrap() else {
+            panic!("expected Next::Replace for empty-children reroot guard");
+        };
+        let Task::Search {
+            t1: g_next,
+            started: g_started,
+            ..
+        } = gnt.pop().unwrap()
+        else {
+            panic!("expected kept Task::Search for empty-children reroot guard");
+        };
+        assert_eq!(
+            g_started, 0,
+            "rerooted empty-children node must reset started=0"
+        );
+        assert!(
+            !g_next.nodes[0].widen_done,
+            "rerooted empty-children node must clear widen_done"
+        );
         wk.flush_unfinished_lv_t1().unwrap();
         wk.t1w.flush().unwrap();
 
