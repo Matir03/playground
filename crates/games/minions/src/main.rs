@@ -11,9 +11,11 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::env;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use minions_engine::game::Minions;
+use minions_engine::latgen::{build_var_pool, VarPoolConfig, HANDICAP_MEAN};
 use minions_engine::tier1::T1Params;
 use playground_model_client::RemoteModelClient;
 
@@ -1398,6 +1400,38 @@ enum Cmd {
         /// at the stop are finished. Not with --stepwise, --anchor or --keep-tree.
         #[arg(long)]
         t1_final: bool,
+        /// Drain all in-flight games to terminal once --secs / --target-t1 / --target-t2 hits
+        /// (no new games started), so 100% of recorded full turns get exact `outcome_code`.
+        /// Works cleanly with --keep-tree and --pcr-prob.
+        #[arg(long)]
+        drain_games: bool,
+        /// Optional MVAR output path for per-step variation harvesting (default off).
+        #[arg(long)]
+        var_out: Option<PathBuf>,
+        /// Base expected random variations harvested per turn (beyond the chosen move).
+        #[arg(long, default_value_t = 1.0)]
+        var_per_turn: f32,
+        /// Early-turn variation multiplier (`post_turn <= 10`, tapering linearly to 1.0 over 10..=15).
+        #[arg(long, default_value_t = 2.5)]
+        var_early_mult: f32,
+        /// Probability a harvested random variation is drawn from Tier-1 root visits (vs Tier-2 lattice sinks).
+        #[arg(long, default_value_t = 0.5)]
+        var_t1_prob: f32,
+        /// Temperature for Tier-1 variation sampling (`noisy_pick` on root visits).
+        #[arg(long, default_value_t = 1.0)]
+        var_t1_temp: f64,
+        /// Softmax temperature for Tier-2 variation sampling (`softmax(sink_logp / var_t2_temp)`).
+        #[arg(long, default_value_t = 1.0)]
+        var_t2_temp: f64,
+        /// Dirichlet alpha mixed into T1 and T2 variation sampling.
+        #[arg(long, default_value_t = 0.3)]
+        var_dir_alpha: f64,
+        /// Dirichlet noise fraction mixed into T1 and T2 variation sampling.
+        #[arg(long, default_value_t = 0.25)]
+        var_dir_frac: f64,
+        /// Omit the chosen move (`source=0`) from harvested variations.
+        #[arg(long)]
+        var_no_chosen: bool,
         /// Half the games start at turn 1 (one turn shorter), so turns left does not reveal the seat (user 2026-11-14).
         #[arg(long)]
         random_start_parity: bool,
@@ -1658,6 +1692,45 @@ enum Cmd {
         /// Refill the pool to this many openings and stop (no searches).
         #[arg(long, default_value_t = 0)]
         refill_to: usize,
+    },
+    /// Build a depth-stratified, evenness-weighted MOPN opening pool from one or more MVAR files.
+    VarPool {
+        /// Input MVAR variation files (repeatable).
+        #[arg(long = "in", required = true)]
+        inputs: Vec<PathBuf>,
+        /// Output MOPN opening pool path.
+        #[arg(long)]
+        out: PathBuf,
+        /// Total number of openings to write.
+        #[arg(long, default_value_t = 4096)]
+        count: usize,
+        /// PRNG seed for deterministic sampling and shuffling.
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Fraction of fresh turn-0 starting positions.
+        #[arg(long, default_value_t = 0.08)]
+        start_frac: f64,
+        /// Peak depth turn of the target depth distribution.
+        #[arg(long, default_value_t = 10)]
+        peak_turn: u16,
+        /// Exponential growth base for depths `1..=peak_turn`.
+        #[arg(long, default_value_t = 1.5)]
+        exp_base: f64,
+        /// Evenness sampling temperature (`exp(-|v - 0.5| / even_tau)`); `<= 0` = uniform.
+        #[arg(long, default_value_t = 0.15)]
+        even_tau: f64,
+        /// Hard evenness cutoff `|v - 0.5| <= even_tol` (`0.0` = disabled).
+        #[arg(long, default_value_t = 0.0)]
+        even_tol: f64,
+        /// Mean handicap (dollars to blue) for fresh turn-0 starting positions.
+        #[arg(long, default_value_t = HANDICAP_MEAN)]
+        handicap_mean: f64,
+        /// Handicap standard deviation when `--random-handicap` is set.
+        #[arg(long, default_value_t = 3.0)]
+        handicap_std: f64,
+        /// Draw turn-0 handicaps from `N(handicap_mean, handicap_std)` rounded & clamped to bid range.
+        #[arg(long)]
+        random_handicap: bool,
     },
     StepsSelfplay {
         /// Record output directory.
@@ -3209,7 +3282,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::LatticeGen {
             out, onnx, ep, batcher, workers, games, n1, inflight, n2, c1, c2, pw_c, pw_alpha, backup_p, backup_p_deep, widen_option, widen_weight, frac_visits, frac_temp, mutant_p, mutant_fast, mutant_cap, mutant_guide_temp, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries,
-            temp1, temp1_min_frac, pcr_prob, pcr_n1, anchor, game_log, game_log_t2_every, from_start, random_handicap, handicap_std, handicap, ramp_secs, stepwise, step_search, step_n1, step_temp, step_dir_alpha, step_dir_frac, step_uniform_frac, dir1_alpha, dir1_frac, temp2, dir2_alpha, dir2_frac, from_end_mean, from_end_median, start_turn_mean, start_turn_max, open_turns_median, open_turns_spread, open_turns_zero_frac, turns_left_median, open_money_jitter, t1_final, random_start_parity, free_root_widen, early_widen_stop, deep_workers, deep_games, deep_n1, deep_backup_p, deep_t2_backfill, even_open_tau, even_open_tol, secs,
+            temp1, temp1_min_frac, pcr_prob, pcr_n1, anchor, game_log, game_log_t2_every, from_start, random_handicap, handicap_std, handicap, ramp_secs, stepwise, step_search, step_n1, step_temp, step_dir_alpha, step_dir_frac, step_uniform_frac, dir1_alpha, dir1_frac, temp2, dir2_alpha, dir2_frac, from_end_mean, from_end_median, start_turn_mean, start_turn_max, open_turns_median, open_turns_spread, open_turns_zero_frac, turns_left_median, open_money_jitter, t1_final, drain_games, var_out, var_per_turn, var_early_mult, var_t1_prob, var_t1_temp, var_t2_temp, var_dir_alpha, var_dir_frac, var_no_chosen, random_start_parity, free_root_widen, early_widen_stop, deep_workers, deep_games, deep_n1, deep_backup_p, deep_t2_backfill, even_open_tau, even_open_tol, secs,
             target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, harvest_prior, harvest_t2like, harvest_t2desc, harvest_exhausted, harvest_kid_turns, harvest_implicit, keep_tree, harvest_t1, target_shrink, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_keep, rank_visits, rank_orders, rank_lcb_c, kth_cdf, kth_own, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, quick, quick_stages, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_burst_screen, core_pool_deep_min, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, pipeline, openings, open_workers, pool, refill_to,
         } => {
             minions_engine::steps::LAZY_WITNESS.store(!no_lazy_witness, std::sync::atomic::Ordering::Relaxed);
@@ -3270,6 +3343,16 @@ async fn main() -> anyhow::Result<()> {
                 turns_left_median,
                 open_money_jitter,
                 t1_final,
+                drain_games,
+                var_out,
+                var_per_turn,
+                var_early_mult,
+                var_t1_prob,
+                var_t1_temp,
+                var_t2_temp,
+                var_dir_alpha,
+                var_dir_frac,
+                var_no_chosen,
                 random_start_parity,
                 free_root_widen,
                 deep_workers,
@@ -3377,6 +3460,36 @@ async fn main() -> anyhow::Result<()> {
                 // SAFETY: plain process exit; no Rust state is needed after.
                 unsafe { _exit(0) }
             }
+        }
+        Cmd::VarPool {
+            inputs,
+            out,
+            count,
+            seed,
+            start_frac,
+            peak_turn,
+            exp_base,
+            even_tau,
+            even_tol,
+            handicap_mean,
+            handicap_std,
+            random_handicap,
+        } => {
+            let cfg = VarPoolConfig {
+                inputs,
+                out,
+                count,
+                seed,
+                start_frac,
+                peak_turn,
+                exp_base,
+                even_tau,
+                even_tol,
+                handicap_mean,
+                handicap_std,
+                random_handicap,
+            };
+            build_var_pool(&cfg)?;
         }
         Cmd::StepsSelfplay {
             out,

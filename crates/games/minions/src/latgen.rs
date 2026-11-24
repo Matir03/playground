@@ -35,9 +35,9 @@
 //!   record's kids in order: `u8 cell, u8 slot, u16 pad, f32 visits, f32
 //!   mean value`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::Write;
 use std::mem;
@@ -47,13 +47,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use foldhash::quality::FixedState;
+use playground_core::Game;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+use rand_distr::{Distribution, Normal};
 use serde_json::json;
 
+use crate::game::{Minions, MinionsState, BID_MAX, BID_MIN, MAX_TURNS};
 use crate::lattice::{
     necro_kill, noisy_pick, ExpandReq, Key, Kind, KthMode, Lattice, LatticeEval, Need, Pending,
     Rooted, RootedParams, T2Record, Trunk, Walk, WalkParams, NONE,
@@ -152,6 +155,30 @@ pub struct GenConfig {
     /// depth reinforcement included); at the stop every game in play is finished instead of dropped (dropping
     /// would over-represent short games). Not with `stepwise`, `anchor` or `keep_tree`.
     pub t1_final: bool,
+    /// Drain all in-flight games to terminal once `secs` / `target_t1` / `target_t2` triggers,
+    /// without starting new games, so 100% of recorded full turns get exact `outcome_code`
+    /// without short-game truncation bias. Works cleanly with `--keep-tree` and `--pcr-prob`.
+    pub drain_games: bool,
+    /// Optional `MVAR` output path for per-step variation harvesting (`None` = off).
+    pub var_out: Option<PathBuf>,
+    /// Base expected number of random variations harvested per turn (beyond the chosen move).
+    pub var_per_turn: f32,
+    /// Multiplier on expected random variations for early turns (`post_turn <= 10`, tapering
+    /// linearly down to `1.0` over `10..=15`) so early opening tranches self-stabilize.
+    pub var_early_mult: f32,
+    /// Probability that a harvested random variation is drawn from Tier-1 root visits (`source=1`)
+    /// vs Tier-2 root lattice sinks (`source=2`).
+    pub var_t1_prob: f32,
+    /// Softmax/power temperature for Tier-1 variation sampling (`noisy_pick` on root visits).
+    pub var_t1_temp: f64,
+    /// Softmax temperature for Tier-2 variation sampling (`softmax(sink_logp / var_t2_temp)`).
+    pub var_t2_temp: f64,
+    /// Dirichlet alpha mixed into T1 and T2 variation sampling.
+    pub var_dir_alpha: f64,
+    /// Dirichlet noise fraction mixed into T1 and T2 variation sampling.
+    pub var_dir_frac: f64,
+    /// Omit the chosen move (`source=0`) from harvested variations when `true`.
+    pub var_no_chosen: bool,
     /// Half the games start with the turn counter at 1 (user 2026-11-14): with the cap fixed at `MAX_TURNS`, the
     /// parity of the turns left otherwise tells the net which seat it is (first or second mover).
     pub random_start_parity: bool,
@@ -516,22 +543,485 @@ pub fn load_pool(path: &Path) -> Result<Vec<StepState>> {
     Ok(out)
 }
 
+/// Append `.tmp` to `path` (even if `path` already ends in `.tmp`) for atomic write-and-rename.
+fn atomic_tmp_path(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(".tmp");
+    PathBuf::from(s)
+}
+
 /// Write `pool` (oldest first), atomically.
 pub fn save_pool(path: &Path, pool: &[StepState]) -> Result<()> {
-    use playground_core::Game;
     let recs: Vec<Vec<u8>> = pool
         .iter()
-        .map(|s| crate::game::Minions::encode_state(&s.real_base()))
+        .map(|s| Minions::encode_state(&s.real_base()))
         .collect();
     let mut b = POOL_MAGIC.to_vec();
     b.extend_from_slice(&(recs.first().map_or(0, |r| r.len()) as u32).to_le_bytes());
     for r in &recs {
         b.extend_from_slice(r);
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, &b)?;
-    std::fs::rename(&tmp, path)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = atomic_tmp_path(path);
+    fs::write(&tmp, &b)?;
+    fs::rename(&tmp, path)?;
     Ok(())
+}
+
+pub const MVAR_MAGIC: &[u8; 4] = b"MVAR";
+pub const VAR_SRC_CHOSEN: u8 = 0;
+pub const VAR_SRC_T1: u8 = 1;
+pub const VAR_SRC_T2: u8 = 2;
+
+/// One harvested post-turn variation written to `MVAR` files.
+/// `state` is `Minions::encode_state(&post_real)`, `turn` is `post_real.turn`,
+/// `value` is the estimated win probability from `post_real`'s mover perspective,
+/// and `source` is `0 = chosen, 1 = t1_var, 2 = t2_var`.
+#[derive(Clone, Debug)]
+pub struct VarRec {
+    pub state: Vec<u8>,
+    pub turn: u16,
+    pub value: f32,
+    pub source: u8,
+}
+
+/// Write `MVAR` variation records atomically:
+/// `[b"MVAR": 4B][state_len: u32 LE]`, then `[state: state_len][turn: u16 LE][value: f32 LE][source: u8][pad: u8]`.
+pub fn save_mvar(path: &Path, recs: &[VarRec]) -> Result<()> {
+    let state_len = recs.first().map_or(0, |r| r.state.len());
+    let mut b = Vec::with_capacity(8 + recs.len() * (state_len + 8));
+    b.extend_from_slice(MVAR_MAGIC);
+    b.extend_from_slice(&(state_len as u32).to_le_bytes());
+    for r in recs {
+        ensure!(
+            r.state.len() == state_len,
+            "MVAR state length mismatch: {} vs {}",
+            r.state.len(),
+            state_len
+        );
+        b.extend_from_slice(&r.state);
+        b.extend_from_slice(&r.turn.to_le_bytes());
+        b.extend_from_slice(&r.value.to_le_bytes());
+        b.push(r.source);
+        b.push(0u8);
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = atomic_tmp_path(path);
+    fs::write(&tmp, &b)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Read an `MVAR` variation file produced by `lattice-gen --var-out`.
+pub fn load_mvar(path: &Path) -> Result<Vec<VarRec>> {
+    let b = fs::read(path)?;
+    ensure!(
+        b.len() >= 8 && &b[..4] == MVAR_MAGIC,
+        "{}: not an MVAR file",
+        path.display()
+    );
+    let state_len = u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
+    if b.len() == 8 {
+        return Ok(Vec::new());
+    }
+    let rec_len = state_len + 8;
+    ensure!(
+        state_len > 0 && (b.len() - 8) % rec_len == 0,
+        "{}: truncated MVAR file",
+        path.display()
+    );
+    let mut out = Vec::with_capacity((b.len() - 8) / rec_len);
+    for chunk in b[8..].chunks_exact(rec_len) {
+        let state = chunk[..state_len].to_vec();
+        let turn = u16::from_le_bytes(chunk[state_len..state_len + 2].try_into().unwrap());
+        let value = f32::from_le_bytes(chunk[state_len + 2..state_len + 6].try_into().unwrap());
+        let source = chunk[state_len + 6];
+        out.push(VarRec {
+            state,
+            turn,
+            value,
+            source,
+        });
+    }
+    Ok(out)
+}
+
+/// Smooth early-turn variation multiplier: full `early_mult` for `post_turn <= 10`,
+/// linear taper down to `1.0` over `10..=15` (preventing a supply cliff at `d = 10 -> 11`),
+/// and `1.0` for `post_turn >= 15`.
+#[inline]
+pub fn var_early_mult_at(post_turn: u16, early_mult: f32) -> f32 {
+    if post_turn <= 10 {
+        early_mult
+    } else if post_turn < 15 {
+        let frac = f32::from(15 - post_turn) / 5.0;
+        1.0 + (early_mult - 1.0) * frac
+    } else {
+        1.0
+    }
+}
+
+/// Configuration for building the next generation's `MOPN` opening pool from `MVAR` variations.
+#[derive(Clone, Debug)]
+pub struct VarPoolConfig {
+    pub inputs: Vec<PathBuf>,
+    pub out: PathBuf,
+    pub count: usize,
+    pub seed: u64,
+    pub start_frac: f64,
+    pub peak_turn: u16,
+    pub exp_base: f64,
+    pub even_tau: f64,
+    pub even_tol: f64,
+    pub handicap_mean: f64,
+    pub handicap_std: f64,
+    pub random_handicap: bool,
+}
+
+/// Summary statistics returned and printed by [`build_var_pool`].
+#[derive(Clone, Debug)]
+pub struct VarPoolSummary {
+    pub total: usize,
+    pub start_count: usize,
+    pub raw_inputs: usize,
+    pub dedup_supply: Vec<usize>,
+    pub quotas: Vec<usize>,
+    pub taken: Vec<usize>,
+    pub source_counts: [usize; 3],
+    pub mean_abs_evenness: f64,
+    pub low_supply_depths: Vec<usize>,
+}
+
+/// Target opening counts per depth `0..MAX_TURNS`:
+/// `start_frac` at `t = 0`, `exp_base^t` for `1 <= t <= peak_turn`,
+/// and linear decay `exp_base^peak_turn * (MAX_TURNS - t) / (MAX_TURNS - peak_turn)`
+/// for `peak_turn < t < MAX_TURNS`, rounded with largest-remainder to sum to `count`.
+pub fn var_pool_quotas(count: usize, start_frac: f64, peak_turn: u16, exp_base: f64) -> Vec<usize> {
+    let max_t = usize::from(MAX_TURNS);
+    let mut quotas = vec![0usize; max_t];
+    if count == 0 || max_t == 0 {
+        return quotas;
+    }
+    let start_q = ((count as f64) * start_frac.clamp(0.0, 1.0))
+        .round()
+        .clamp(0.0, count as f64) as usize;
+    quotas[0] = start_q;
+    let rem = count - start_q;
+    if rem == 0 || max_t <= 1 {
+        return quotas;
+    }
+    let peak = usize::from(peak_turn).clamp(1, max_t - 1);
+    let peak_w = exp_base.powi(peak as i32);
+    let mut weights = vec![0.0f64; max_t];
+    let mut w_sum = 0.0f64;
+    for t in 1..max_t {
+        let w = if t <= peak {
+            exp_base.powi(t as i32)
+        } else {
+            peak_w * ((max_t - t) as f64) / ((max_t - peak) as f64)
+        };
+        weights[t] = w.max(0.0);
+        w_sum += weights[t];
+    }
+    if w_sum <= 0.0 {
+        quotas[0] = count;
+        return quotas;
+    }
+    let mut fracs: Vec<(usize, f64)> = Vec::with_capacity(max_t - 1);
+    let mut used = 0usize;
+    for t in 1..max_t {
+        let exact = (rem as f64) * weights[t] / w_sum;
+        let fl = exact.floor() as usize;
+        quotas[t] = fl;
+        used += fl;
+        fracs.push((t, exact - fl as f64));
+    }
+    fracs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for &(t, _) in fracs.iter().take(rem - used) {
+        quotas[t] += 1;
+    }
+    quotas
+}
+
+/// Build an `MOPN` opening pool from one or more `MVAR` variation files using depth stratification,
+/// per-tranche state deduplication, evenness weighting without replacement, smooth neighbor
+/// shortfall redistribution, and fresh turn-0 starting positions.
+pub fn build_var_pool(cfg: &VarPoolConfig) -> Result<VarPoolSummary> {
+    ensure!(!cfg.inputs.is_empty(), "var-pool: need at least one --in file");
+    ensure!(
+        cfg.start_frac.is_finite() && (0.0..=1.0).contains(&cfg.start_frac),
+        "var-pool: --start-frac must be in [0, 1]"
+    );
+    ensure!(
+        cfg.exp_base.is_finite() && cfg.exp_base > 0.0,
+        "var-pool: --exp-base must be > 0"
+    );
+    ensure!(
+        cfg.handicap_mean.is_finite() && cfg.handicap_std.is_finite() && cfg.handicap_std >= 0.0,
+        "var-pool: invalid handicap parameters"
+    );
+
+    let max_t = usize::from(MAX_TURNS);
+    let mut raw_inputs = 0usize;
+    let mut expected_state_len: Option<usize> = None;
+    // Per depth tranche: dedup exact encoded state -> (value_sum, count, min_source).
+    let mut per_depth_map: Vec<HashMap<Vec<u8>, (f64, u32, u8)>> =
+        (0..max_t).map(|_| HashMap::new()).collect();
+
+    for path in &cfg.inputs {
+        let recs = load_mvar(path)?;
+        raw_inputs += recs.len();
+        for r in recs {
+            if let Some(len) = expected_state_len {
+                ensure!(
+                    r.state.len() == len,
+                    "{}: MVAR state_len {} differs from earlier input {}",
+                    path.display(),
+                    r.state.len(),
+                    len
+                );
+            } else {
+                expected_state_len = Some(r.state.len());
+            }
+            let t = usize::from(r.turn);
+            if t == 0 || t >= max_t || !r.value.is_finite() {
+                continue;
+            }
+            let entry = per_depth_map[t]
+                .entry(r.state)
+                .or_insert((0.0, 0, r.source));
+            entry.0 += f64::from(r.value);
+            entry.1 += 1;
+            entry.2 = entry.2.min(r.source);
+        }
+    }
+
+    // Materialize deterministic sorted buckets per depth, applying optional `even_tol` filter.
+    let mut buckets: Vec<Vec<(Vec<u8>, f64, u8)>> = (0..max_t).map(|_| Vec::new()).collect();
+    for t in 1..max_t {
+        let mut items: Vec<(Vec<u8>, f64, u8)> = per_depth_map[t]
+            .drain()
+            .filter_map(|(st, (vsum, cnt, src))| {
+                let v = (vsum / f64::from(cnt)).clamp(0.0, 1.0);
+                if cfg.even_tol > 0.0 && (v - 0.5).abs() > cfg.even_tol {
+                    None
+                } else {
+                    Some((st, v, src))
+                }
+            })
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        buckets[t] = items;
+    }
+
+    let dedup_supply: Vec<usize> = buckets.iter().map(Vec::len).collect();
+    let quotas = var_pool_quotas(cfg.count, cfg.start_frac, cfg.peak_turn, cfg.exp_base);
+
+    let mut low_supply_depths = Vec::new();
+    for t in 1..max_t {
+        if quotas[t] > 0 && (dedup_supply[t] as f64) < 1.5 * (quotas[t] as f64) {
+            low_supply_depths.push(t);
+        }
+    }
+
+    // Allocate initial takes and smoothly redistribute any tranche shortfalls to nearest neighbors.
+    // For early tranches (`t <= peak`), strictly prefer earlier depths (`t - dist`) before spilling
+    // rightward (`t + dist`) so early shortfalls do not drift rightward across generations.
+    let peak = usize::from(cfg.peak_turn).clamp(1, max_t.saturating_sub(1));
+    let mut taken = vec![0usize; max_t];
+    taken[0] = quotas[0];
+    let mut shortfalls = Vec::new();
+    for t in 1..max_t {
+        taken[t] = quotas[t].min(dedup_supply[t]);
+        if taken[t] < quotas[t] {
+            shortfalls.push((t, quotas[t] - taken[t]));
+        }
+    }
+    let mut global_leftover = 0usize;
+    for (t, mut need) in shortfalls {
+        for dist in 1..max_t {
+            if need == 0 {
+                break;
+            }
+            let lo = (t >= 1 + dist).then(|| t - dist);
+            let hi = (t + dist < max_t).then(|| t + dist);
+            if t <= peak {
+                // Early tranche: backfill leftward (`t - dist`) first, then rightward (`t + dist`).
+                for nb in [lo, hi].into_iter().flatten() {
+                    if need == 0 {
+                        break;
+                    }
+                    let spare = dedup_supply[nb] - taken[nb];
+                    if spare > 0 {
+                        let give = need.min(spare);
+                        taken[nb] += give;
+                        need -= give;
+                    }
+                }
+                continue;
+            }
+            let mut cands = Vec::with_capacity(2);
+            if let Some(nb) = lo {
+                if dedup_supply[nb] > taken[nb] {
+                    cands.push(nb);
+                }
+            }
+            if let Some(nb) = hi {
+                if dedup_supply[nb] > taken[nb] {
+                    cands.push(nb);
+                }
+            }
+            if cands.is_empty() {
+                continue;
+            }
+            if cands.len() == 1 {
+                let nb = cands[0];
+                let give = need.min(dedup_supply[nb] - taken[nb]);
+                taken[nb] += give;
+                need -= give;
+            } else {
+                // Split smoothly across both equidistant neighbors by target quota weight,
+                // then fill any remainder from whichever side still has spare supply.
+                let (a, b) = (cands[0], cands[1]);
+                let wa = quotas[a].max(1) as f64;
+                let wb = quotas[b].max(1) as f64;
+                let want_a = ((need as f64) * wa / (wa + wb)).round() as usize;
+                let give_a = want_a.min(dedup_supply[a] - taken[a]);
+                taken[a] += give_a;
+                need -= give_a;
+                let give_b = need.min(dedup_supply[b] - taken[b]);
+                taken[b] += give_b;
+                need -= give_b;
+                if need > 0 {
+                    let extra_a = need.min(dedup_supply[a] - taken[a]);
+                    taken[a] += extra_a;
+                    need -= extra_a;
+                }
+            }
+        }
+        global_leftover += need;
+    }
+    // If total unique variations across all depths fell short of `count - quotas[0]`,
+    // pad with fresh turn-0 starting positions so the pool always hits exact `cfg.count`.
+    taken[0] += global_leftover;
+
+    let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed);
+    let mut pool: Vec<StepState> = Vec::with_capacity(cfg.count);
+    let mut source_counts = [0usize; 3];
+    let mut abs_even_sum = 0.0f64;
+    let mut var_selected = 0usize;
+
+    // 1. Fresh turn-0 starting positions.
+    let normal = (cfg.random_handicap && cfg.handicap_std > 0.0)
+        .then(|| Normal::new(cfg.handicap_mean, cfg.handicap_std).expect("valid normal params"));
+    for _ in 0..taken[0] {
+        let h = match normal {
+            Some(dist) => (dist.sample(&mut rng).round() as i16).clamp(BID_MIN, BID_MAX),
+            None => (cfg.handicap_mean.round() as i16).clamp(BID_MIN, BID_MAX),
+        };
+        let ms = MinionsState::with_bid(h);
+        let salt: u64 = rng.gen();
+        pool.push(StepState::begin(&ms, salt));
+    }
+
+    // 2. Weighted sampling without replacement (Efraimidis-Spirakis in log space) per depth tranche.
+    for t in 1..max_t {
+        let k = taken[t];
+        if k == 0 {
+            continue;
+        }
+        let items = &buckets[t];
+        let mut keyed: Vec<(f64, usize)> = Vec::with_capacity(items.len());
+        for (i, &(_, v, _)) in items.iter().enumerate() {
+            let wt = if cfg.even_tau > 0.0 {
+                (-(v - 0.5).abs() / cfg.even_tau).exp().max(1e-30)
+            } else {
+                1.0
+            };
+            let u = (1.0 - rng.gen::<f64>()).clamp(1e-15, 1.0);
+            keyed.push((u.ln() / wt, i));
+        }
+        keyed.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for &(_, idx) in keyed.iter().take(k) {
+            let (ref st_bytes, v, src) = items[idx];
+            let real = Minions::decode_state(st_bytes)?;
+            let salt: u64 = rng.gen();
+            pool.push(StepState::begin(&real, salt));
+            if usize::from(src) < source_counts.len() {
+                source_counts[usize::from(src)] += 1;
+            }
+            abs_even_sum += (v - 0.5).abs();
+            var_selected += 1;
+        }
+    }
+
+    pool.shuffle(&mut rng);
+    save_pool(&cfg.out, &pool)?;
+
+    let mean_abs_evenness = if var_selected > 0 {
+        abs_even_sum / (var_selected as f64)
+    } else {
+        0.0
+    };
+    let summary = VarPoolSummary {
+        total: pool.len(),
+        start_count: taken[0],
+        raw_inputs,
+        dedup_supply,
+        quotas,
+        taken,
+        source_counts,
+        mean_abs_evenness,
+        low_supply_depths,
+    };
+
+    let dedup_total: usize = summary.dedup_supply.iter().sum();
+    eprintln!(
+        "var-pool: wrote {} openings ({} start t=0 [{:.1}%], {} vars from {} raw / {} unique) -> {}",
+        summary.total,
+        summary.start_count,
+        100.0 * summary.start_count as f64 / summary.total.max(1) as f64,
+        var_selected,
+        summary.raw_inputs,
+        dedup_total,
+        cfg.out.display(),
+    );
+    eprintln!(
+        "  sources: chosen={} t1={} t2={} | mean |v-0.5|={:.4}",
+        summary.source_counts[0],
+        summary.source_counts[1],
+        summary.source_counts[2],
+        summary.mean_abs_evenness,
+    );
+    let mut hist = String::new();
+    for t in 0..max_t {
+        if summary.quotas[t] > 0 || summary.taken[t] > 0 || summary.dedup_supply[t] > 0 {
+            if !hist.is_empty() {
+                hist.push(' ');
+            }
+            if t == 0 {
+                hist.push_str(&format!("t0:{}/{}", summary.taken[0], summary.quotas[0]));
+            } else {
+                hist.push_str(&format!(
+                    "t{t}:{}/{}(sup={})",
+                    summary.taken[t], summary.quotas[t], summary.dedup_supply[t]
+                ));
+            }
+        }
+    }
+    eprintln!("  depths: {hist}");
+    if !summary.low_supply_depths.is_empty() {
+        eprintln!(
+            "  WARNING: post-dedup supply < 1.5x quota at depths {:?}",
+            summary.low_supply_depths
+        );
+    }
+
+    Ok(summary)
 }
 
 #[derive(Default)]
@@ -567,6 +1057,10 @@ pub struct GenCounters {
     /// `lview` root tier-1 records stamped with a finished game outcome vs flushed unfinished (`outcome == 0`).
     pub t1_outcomes_labeled: AtomicU64,
     pub t1_outcomes_unlabeled: AtomicU64,
+    /// Harvested variations written to `--var-out` by source (`0=chosen, 1=t1, 2=t2`).
+    pub var_chosen: AtomicU64,
+    pub var_t1: AtomicU64,
+    pub var_t2: AtomicU64,
     /// [`GenConfig::t1_final`]: records written with game results, and the finished games they came from.
     pub final_records: AtomicU64,
     pub final_games: AtomicU64,
@@ -1149,8 +1643,16 @@ struct Worker<'a> {
     lv_t1_pending: HashMap<u64, Vec<(Vec<u8>, u8)>>,
     /// [`GenConfig::t1_final`]: each game's searched turn starts (and visits), by the game's salt.
     pending: HashMap<u64, Vec<(StepState, u32)>>,
-    /// [`GenConfig::t1_final`]: stopping -- no new games, the ones in play finish.
+    /// [`GenConfig::t1_final`] / [`GenConfig::drain_games`]: stopping -- no new games, the ones in play finish.
     draining: bool,
+    /// Hard abort flag set when another worker hits an `Err`, bypassing drain so workers exit at once.
+    abort: Option<&'a AtomicBool>,
+    /// Dedicated RNG for variation harvesting so `--var-out` never perturbs game play RNG.
+    var_rng: ChaCha8Rng,
+    /// Per-worker harvested variations flushed to `var_buf` on exit.
+    var_local: Vec<VarRec>,
+    /// Shared variation collector across workers when `--var-out` is enabled.
+    var_buf: Option<&'a Mutex<Vec<VarRec>>>,
     /// LATGEN_ROOT_DUMP: root children by position, per searched turn (`energy_group`).
     rootdump: Option<std::io::BufWriter<std::fs::File>>,
 }
@@ -1623,6 +2125,9 @@ impl Worker<'_> {
     fn advance(&mut self, task: &mut Task) -> Result<Next> {
         match task {
             Task::Opening { lat, at, left, v } => loop {
+                if self.draining && self.collect.is_none() {
+                    return Ok(Next::Replace(Vec::new()));
+                }
                 if lat.terminal.is_some() {
                     return Ok(Next::Replace(self.fresh()?));
                 }
@@ -3765,6 +4270,248 @@ impl Worker<'_> {
         Ok(Next::Replace(self.next_rooted()?.into_iter().collect()))
     }
 
+    /// Harvest post-turn variations (`source=0` chosen, `1` T1 noisy root pick, `2` T2 noisy sink
+    /// pick from `t1.nodes[0].lattice`) with zero extra GPU calls and zero RNG work when off.
+    /// Must run BEFORE `t1.nodes[0].lattice.take()`.
+    fn harvest_variations(&mut self, t1: &Tier1, pick: u32) {
+        if self.var_buf.is_none() {
+            return;
+        }
+        let root = &t1.nodes[0];
+        let lat_opt = root.lattice.as_ref();
+        let mut seen: HashSet<Vec<u8>> = HashSet::new();
+
+        // Helper: value of a T1 child from the child's mover perspective (clamped to [0, 1]).
+        let t1_child_val = |child_idx: u32| -> f32 {
+            let ch = &t1.nodes[child_idx as usize];
+            let v = if ch.n > 0 && ch.ne() > 0.0 {
+                ch.q() as f32
+            } else {
+                lat_opt
+                    .and_then(|l| l.nodes.get(ch.sink as usize))
+                    .and_then(|nd| nd.value)
+                    .map(|sv| 1.0 - sv)
+                    .unwrap_or(0.5)
+            };
+            if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.5 }
+        };
+
+        // 0. Chosen move (`source = 0`), unless `--var-no-chosen` or terminal.
+        let pick_node = &t1.nodes[pick as usize];
+        let pick_sink = pick_node.sink;
+        if !self.cfg.var_no_chosen
+            && pick_node.terminal.is_none()
+            && !pick_node.state.is_terminal()
+        {
+            let post_real = pick_node.state.real_base();
+            if post_real.winner == 0 && post_real.turn < MAX_TURNS {
+                let bytes = Minions::encode_state(&post_real);
+                if seen.insert(bytes.clone()) {
+                    self.var_local.push(VarRec {
+                        state: bytes,
+                        turn: post_real.turn,
+                        value: t1_child_val(pick),
+                        source: VAR_SRC_CHOSEN,
+                    });
+                    self.c.var_chosen.fetch_add(1, Relaxed);
+                }
+            }
+        }
+
+        // Determine how many random variations to harvest this turn (`floor + Bernoulli`).
+        let post_turn = root.state.base.turn.saturating_add(1);
+        if post_turn >= MAX_TURNS {
+            return;
+        }
+        let mult = var_early_mult_at(post_turn, self.cfg.var_early_mult);
+        let expected = (self.cfg.var_per_turn * mult).max(0.0);
+        let base = expected.floor() as usize;
+        let extra = usize::from(self.var_rng.gen::<f32>() < (expected - base as f32));
+        let n_vars = base + extra;
+        if n_vars == 0 {
+            return;
+        }
+
+        // 1. Eligible T1 root children (non-terminal; exclude `pick` when chosen was saved).
+        let mut t1_cands: Vec<(u32, f64)> = root
+            .children
+            .iter()
+            .copied()
+            .filter(|&c| {
+                if !self.cfg.var_no_chosen && c == pick {
+                    return false;
+                }
+                let ch = &t1.nodes[c as usize];
+                ch.terminal.is_none()
+                    && !ch.state.is_terminal()
+                    && ch.state.base.winner == 0
+                    && ch.state.base.turn < MAX_TURNS
+            })
+            .map(|c| (c, f64::from(t1.nodes[c as usize].n)))
+            .collect();
+
+        // 2. Eligible T2 realized sinks from `t1.nodes[0].lattice` (both live `Kind::Sink`
+        //    and taken sinks under `--t2-take`, all of which have `flipped != start.flipped`,
+        //    never-evicted `StepState`, and evaluated `value`). Prefer real T2-descent sinks
+        //    (`lp_n > 0`) so `fast_mutant` sinks (`lp_n == 0` -> `sink_logp == 0.0`) never skew
+        //    softmax weights; fall back to `lp_n == 0` sinks only if no descent sinks exist.
+        let mut t2_cands: Vec<(u32, f64, f32)> = Vec::new();
+        if let Some(lat) = lat_opt {
+            let start_flipped = lat.start.flipped;
+            let mut descent_sinks: Vec<(u32, f64, f32)> = Vec::new();
+            let mut other_sinks: Vec<(u32, f64, f32)> = Vec::new();
+            for (idx, nd) in lat.nodes.iter().enumerate() {
+                if nd.flipped == start_flipped || nd.stage == Stage::Terminal || nd.terminal {
+                    continue;
+                }
+                if !self.cfg.var_no_chosen && (idx as u32) == pick_sink {
+                    continue;
+                }
+                let Some(sv) = nd.value else {
+                    continue;
+                };
+                if !sv.is_finite() {
+                    continue;
+                }
+                let st = nd.state();
+                if st.is_terminal() || st.base.winner != 0 || st.base.turn >= MAX_TURNS {
+                    continue;
+                }
+                let val = (1.0 - sv).clamp(0.0, 1.0);
+                if nd.lp_n > 0 {
+                    let v = lat.sink_logp(idx as u32);
+                    if v.is_finite() {
+                        descent_sinks.push((idx as u32, v, val));
+                    } else {
+                        other_sinks.push((idx as u32, 0.0, val));
+                    }
+                } else {
+                    other_sinks.push((idx as u32, 0.0, val));
+                }
+            }
+            t2_cands = if !descent_sinks.is_empty() {
+                descent_sinks
+            } else {
+                other_sinks
+            };
+        }
+
+        let t1_prob = self.cfg.var_t1_prob.clamp(0.0, 1.0);
+        for _ in 0..n_vars {
+            if t1_cands.is_empty() && t2_cands.is_empty() {
+                break;
+            }
+            let prefer_t1 = if t2_cands.is_empty() {
+                true
+            } else if t1_cands.is_empty() {
+                false
+            } else {
+                self.var_rng.gen::<f32>() < t1_prob
+            };
+
+            let mut emitted = false;
+            if prefer_t1 {
+                while !t1_cands.is_empty() {
+                    let ws: Vec<f64> = t1_cands.iter().map(|x| x.1).collect();
+                    let j = noisy_pick(
+                        &ws,
+                        self.cfg.var_t1_temp,
+                        self.cfg.var_dir_alpha,
+                        self.cfg.var_dir_frac,
+                        &mut self.var_rng,
+                    );
+                    let (child_idx, _) = t1_cands.swap_remove(j);
+                    let post_real = t1.nodes[child_idx as usize].state.real_base();
+                    if post_real.winner == 0 && post_real.turn < MAX_TURNS {
+                        let bytes = Minions::encode_state(&post_real);
+                        if seen.insert(bytes.clone()) {
+                            self.var_local.push(VarRec {
+                                state: bytes,
+                                turn: post_real.turn,
+                                value: t1_child_val(child_idx),
+                                source: VAR_SRC_T1,
+                            });
+                            self.c.var_t1.fetch_add(1, Relaxed);
+                            emitted = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !emitted && !t2_cands.is_empty() {
+                if let Some(lat) = lat_opt {
+                    while !t2_cands.is_empty() {
+                        let max_lp = t2_cands
+                            .iter()
+                            .map(|x| x.1)
+                            .fold(f64::NEG_INFINITY, f64::max);
+                        let ws: Vec<f64> = if self.cfg.var_t2_temp <= 0.0 {
+                            t2_cands
+                                .iter()
+                                .map(|x| f64::from(u8::from(x.1 == max_lp)))
+                                .collect()
+                        } else {
+                            t2_cands
+                                .iter()
+                                .map(|x| ((x.1 - max_lp) / self.cfg.var_t2_temp).exp())
+                                .collect()
+                        };
+                        let j = noisy_pick(
+                            &ws,
+                            1.0,
+                            self.cfg.var_dir_alpha,
+                            self.cfg.var_dir_frac,
+                            &mut self.var_rng,
+                        );
+                        let (sink_idx, _, val) = t2_cands.swap_remove(j);
+                        let post_real = lat.nodes[sink_idx as usize].state().real_base();
+                        if post_real.winner == 0 && post_real.turn < MAX_TURNS {
+                            let bytes = Minions::encode_state(&post_real);
+                            if seen.insert(bytes.clone()) {
+                                self.var_local.push(VarRec {
+                                    state: bytes,
+                                    turn: post_real.turn,
+                                    value: val,
+                                    source: VAR_SRC_T2,
+                                });
+                                self.c.var_t2.fetch_add(1, Relaxed);
+                                emitted = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !emitted && !prefer_t1 && !t1_cands.is_empty() {
+                while !t1_cands.is_empty() {
+                    let ws: Vec<f64> = t1_cands.iter().map(|x| x.1).collect();
+                    let j = noisy_pick(
+                        &ws,
+                        self.cfg.var_t1_temp,
+                        self.cfg.var_dir_alpha,
+                        self.cfg.var_dir_frac,
+                        &mut self.var_rng,
+                    );
+                    let (child_idx, _) = t1_cands.swap_remove(j);
+                    let post_real = t1.nodes[child_idx as usize].state.real_base();
+                    if post_real.winner == 0 && post_real.turn < MAX_TURNS {
+                        let bytes = Minions::encode_state(&post_real);
+                        if seen.insert(bytes.clone()) {
+                            self.var_local.push(VarRec {
+                                state: bytes,
+                                turn: post_real.turn,
+                                value: t1_child_val(child_idx),
+                                source: VAR_SRC_T1,
+                            });
+                            self.c.var_t1.fetch_add(1, Relaxed);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn finish_turn_inner(&mut self, t1: &mut Tier1, full_turn: bool) -> Result<Next> {
         let salt = t1.nodes[0].state.salt;
         if t1.nodes[0].terminal.is_some() {
@@ -3798,6 +4545,7 @@ impl Worker<'_> {
             && !first_turn_only()
             && t1.nodes[pick as usize].terminal.is_none()
             && !t1.nodes[pick as usize].state.is_terminal();
+        self.harvest_variations(t1, pick);
         let mut out = Vec::with_capacity(2);
         self.log_turn(t1, pick, !full_turn);
         if full_turn {
@@ -3983,8 +4731,11 @@ impl Worker<'_> {
         let mut scanned = Instant::now();
         let mut mine = [0f64; 28];
         loop {
+            if self.abort.is_some_and(|a| a.load(Relaxed)) {
+                break;
+            }
             if stop.load(Relaxed) {
-                if !self.cfg.t1_final {
+                if !self.cfg.t1_final && !self.cfg.drain_games {
                     break;
                 }
                 self.draining = true;
@@ -4046,6 +4797,11 @@ impl Worker<'_> {
         for grp in &mut groups {
             if let Some(f) = grp.inflight.take() {
                 f.pending.wait()?;
+            }
+        }
+        if let Some(buf) = self.var_buf {
+            if !self.var_local.is_empty() {
+                buf.lock().unwrap().append(&mut self.var_local);
             }
         }
         let cut: usize = self.pending.values().map(Vec::len).sum();
@@ -4888,6 +5644,14 @@ fn make_worker<'a>(
         lv_t1_pending: Default::default(),
         pending: Default::default(),
         draining: false,
+        abort: None,
+        var_rng: ChaCha8Rng::seed_from_u64(
+            cfg.seed
+                .wrapping_add(0x5641_5250_4F4F_4C00)
+                ^ (w as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+        ),
+        var_local: Vec::new(),
+        var_buf: None,
         rootdump: std::env::var_os("LATGEN_ROOT_DUMP").map(|_| {
             let d = t1_dir.with_file_name("rootdump");
             std::fs::create_dir_all(&d).expect("rootdump dir");
@@ -4943,9 +5707,13 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
     if cfg.lview {
         std::fs::create_dir_all(cfg.out.join("t1e"))?;
     }
-    anyhow::ensure!(
+    ensure!(
         !(cfg.t1_final && (cfg.stepwise || cfg.anchor)),
         "--t1-final finishes games only on the plain turn path (not --stepwise or --anchor)"
+    );
+    ensure!(
+        !(cfg.drain_games && (cfg.stepwise || cfg.anchor)),
+        "--drain-games finishes games only on the plain turn path (not --stepwise or --anchor)"
     );
     let bid = match cfg.handicap {
         Some(h) => h,
@@ -5080,6 +5848,8 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         d.deep_game = true;
         d.pcr_prob = 1.0;
         d.pcr_n1 = 0;
+        d.drain_games = false;
+        d.var_out = None;
         d
     });
     let dc = Arc::new(GenCounters::default());
@@ -5097,6 +5867,11 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         }
     }
     let dcfg = dcfg.as_ref();
+    let abort = AtomicBool::new(false);
+    let abort_ref = &abort;
+    let var_buf: Option<Mutex<Vec<VarRec>>> = cfg.var_out.as_ref().map(|_| Mutex::new(Vec::new()));
+    let var_buf_ref = var_buf.as_ref();
+    let mut drain_started: Option<(Instant, u64)> = None;
     let res: Vec<Result<()>> = std::thread::scope(|sc| {
         let mut deep_hs = Vec::new();
         if let Some(d) = dcfg {
@@ -5107,8 +5882,10 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                     let mut wk = make_worker(d, bid, lview_v2, 2000 + w, &t1_dir, &t2_dir, &dc);
                     wk.pool = Some(pool);
                     wk.rooted_q = Some(rooted_q);
+                    wk.abort = Some(abort_ref);
                     let r = wk.run(eval.as_ref(), &stop);
                     if r.is_err() {
+                        abort_ref.store(true, Relaxed);
                         stop.store(true, Relaxed);
                     }
                     // (2026-11-16) this worker's tallies before it reports finished (the final stats line)
@@ -5125,8 +5902,11 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                     let mut wk = make_worker(cfg, bid, lview_v2, w, &t1_dir, &t2_dir, &c);
                     wk.pool = Some(pool);
                     wk.rooted_q = Some(rooted_q);
+                    wk.abort = Some(abort_ref);
+                    wk.var_buf = var_buf_ref;
                     let r = wk.run(eval.as_ref(), &stop);
                     if r.is_err() {
+                        abort_ref.store(true, Relaxed);
                         stop.store(true, Relaxed);
                     }
                     // (2026-11-16) this worker's tallies before it reports finished (the final stats line)
@@ -5144,7 +5924,9 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                 || (cfg.target_t2 > 0 && t2r >= cfg.target_t2)
                 || (cfg.target_t1 > 0 && c.t1_records.load(Relaxed) >= cfg.target_t1)
             {
-                stop.store(true, Relaxed);
+                if !stop.swap(true, Relaxed) && cfg.drain_games {
+                    drain_started = Some((Instant::now(), c.t1_records.load(Relaxed)));
+                }
             }
             let done = hs.iter().all(|h| h.is_finished()) && deep_hs.iter().all(|h| h.is_finished());
             if last.0.elapsed().as_secs_f64() >= 10.0 || stop.load(Relaxed) && done {
@@ -5341,7 +6123,30 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
     for r in res {
         r?;
     }
-    let left = std::mem::take(&mut *pool.lock().unwrap());
+    if let (Some(path), Some(buf)) = (&cfg.var_out, var_buf) {
+        let recs = buf.into_inner().unwrap();
+        save_mvar(path, &recs)?;
+        eprintln!(
+            "  variations (--var-out): {} saved (chosen {}, t1 {}, t2 {}) -> {}",
+            recs.len(),
+            c.var_chosen.load(Relaxed),
+            c.var_t1.load(Relaxed),
+            c.var_t2.load(Relaxed),
+            path.display(),
+        );
+    }
+    if let Some((t_drain, t1_at_stop)) = drain_started {
+        let t1_final_n = c.t1_records.load(Relaxed);
+        eprintln!(
+            "  drain (--drain-games): {:.1}s, +{} t1 records during drain ({} -> {}), {} unfinished",
+            t_drain.elapsed().as_secs_f64(),
+            t1_final_n.saturating_sub(t1_at_stop),
+            t1_at_stop,
+            t1_final_n,
+            c.t1_outcomes_unlabeled.load(Relaxed),
+        );
+    }
+    let left = mem::take(&mut *pool.lock().unwrap());
     save(&left)?;
     eprintln!(
         "  self-play totals: {} expansions, {} values, {} turns, {} games",
@@ -5895,18 +6700,21 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
     use std::sync::{Arc, Mutex};
 
     use anyhow::Result;
     use half::f16;
+    use playground_core::Game;
 
     use super::{
-        generate, make_worker, outcome_z, pick_root_child, req_is_t1, rooted_phase, save_pool,
-        terminal_winner_turn, GenConfig, GenCounters, Next, Req, RootedGroup, RootedPool, Task,
-        E_REC_BYTES, T2_KID_BYTES, T2_REC_BYTES,
+        build_var_pool, generate, load_mvar, load_pool, make_worker, outcome_z, pick_root_child,
+        req_is_t1, rooted_phase, save_mvar, save_pool, terminal_winner_turn, var_early_mult_at,
+        var_pool_quotas, GenConfig, GenCounters, Next, Req, RootedGroup, RootedPool, Task,
+        VarPoolConfig, VarRec, E_REC_BYTES, HANDICAP_MEAN, MVAR_MAGIC, T2_KID_BYTES, T2_REC_BYTES,
+        VAR_SRC_CHOSEN, VAR_SRC_T1, VAR_SRC_T2,
     };
-    use crate::game::{MinionsState, MAX_TURNS};
+    use crate::game::{Minions, MinionsState, MAX_TURNS};
     use crate::lattice::tests::HashLatticeEval;
     use crate::lattice::{
         noisy_pick, ExpandOut, ExpandReq, Key, LatticeEval, Pending, RootedParams, ValueOut,
@@ -5987,6 +6795,16 @@ mod tests {
             turns_left_median: 0.0,
             open_money_jitter: 0,
             t1_final: false,
+            drain_games: false,
+            var_out: None,
+            var_per_turn: 1.0,
+            var_early_mult: 2.5,
+            var_t1_prob: 0.5,
+            var_t1_temp: 1.0,
+            var_t2_temp: 1.0,
+            var_dir_alpha: 0.3,
+            var_dir_frac: 0.25,
+            var_no_chosen: false,
             random_start_parity: false,
             free_root_widen: false,
             deep_workers: 0,
@@ -6968,5 +7786,489 @@ mod tests {
             found_labeled_root,
             "expected outcome-patched full-turn record from game ending on fast turn"
         );
+    }
+
+    #[test]
+    fn drain_games_keep_tree_pcr_100pct_outcomes() {
+        let dir = tempdir().unwrap();
+        let pool_path = dir.path().join("openings.bin");
+        let mut pool_states = Vec::new();
+        for i in 0..8u64 {
+            let mut ms = MinionsState::with_bid(3 + (i as i16 % 3));
+            ms.turn = MAX_TURNS - 4 + (i as u16 % 2);
+            ms.prime_nw_hist();
+            pool_states.push(StepState::begin(&ms, 8000 + i));
+        }
+        save_pool(&pool_path, &pool_states).unwrap();
+
+        let mut cfg = base_cfg(dir.path().join("out"));
+        cfg.from_start = false;
+        cfg.pool = Some(pool_path);
+        cfg.games = 4;
+        cfg.workers = 1;
+        cfg.n1 = 10;
+        cfg.inflight1 = 2;
+        cfg.t1_min_visits = 4;
+        cfg.keep_tree = true;
+        cfg.pcr_prob = 0.6;
+        cfg.pcr_n1 = 4;
+        cfg.drain_games = true;
+        cfg.temp1 = 0.0;
+        cfg.dir1_frac = 0.0;
+        cfg.target_t1 = 2;
+        cfg.secs = 0.0;
+        cfg.t2_from_t1 = true;
+
+        let t1_dir = cfg.out.join("t1");
+        let t2_dir = cfg.out.join("t2");
+        fs::create_dir_all(&t1_dir).unwrap();
+        fs::create_dir_all(&t2_dir).unwrap();
+        fs::create_dir_all(cfg.out.join("t1e")).unwrap();
+
+        let c = Arc::new(GenCounters::default());
+        let loaded = load_pool(cfg.pool.as_ref().unwrap()).unwrap();
+        let pool = Mutex::new(loaded.into_iter().rev().collect::<Vec<_>>());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let games_at_stop = Arc::new(AtomicU64::new(0));
+
+        // Wrap HashLatticeEval to flip `stop` right after `thresh` t1 records.
+        struct StopAfterT1 {
+            c: Arc<GenCounters>,
+            stop: Arc<AtomicBool>,
+            games_at_stop: Arc<AtomicU64>,
+            thresh: u64,
+        }
+        impl LatticeEval for StopAfterT1 {
+            fn both(
+                &self,
+                reqs: &[ExpandReq],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                if self.c.t1_records.load(Relaxed) >= self.thresh
+                    && !self.stop.swap(true, Relaxed)
+                {
+                    self.games_at_stop
+                        .store(self.c.games.load(Relaxed), Relaxed);
+                }
+                HashLatticeEval.both(reqs, states)
+            }
+        }
+
+        let eval = StopAfterT1 {
+            c: c.clone(),
+            stop: stop_flag,
+            games_at_stop: games_at_stop.clone(),
+            thresh: 2,
+        };
+        let mut wk = make_worker(&cfg, 3, false, 0, &t1_dir, &t2_dir, &c);
+        wk.pool = Some(&pool);
+        wk.run(&eval, &stop).unwrap();
+
+        // 100% outcome coverage: every full-turn root labeled, 0 cut-off games!
+        assert!(stop.load(Relaxed), "stop must have triggered during run");
+        let full_turns = c.turns.load(Relaxed);
+        assert!(full_turns > 0, "expected full turns under --drain-games");
+        assert_eq!(
+            c.t1_outcomes_labeled.load(Relaxed),
+            full_turns,
+            "100% of full-turn roots must receive exact outcome labels under --drain-games"
+        );
+        assert_eq!(
+            c.t1_outcomes_unlabeled.load(Relaxed),
+            0,
+            "expected 0 unfinished/unlabeled root records under --drain-games"
+        );
+        assert!(
+            wk.lv_t1_pending.is_empty(),
+            "lv_t1_pending must be empty after drain"
+        );
+        assert_eq!(
+            c.games.load(Relaxed),
+            games_at_stop.load(Relaxed),
+            "no new games may start once draining triggers"
+        );
+
+        let recs = read_records(&t1_dir, "bin", b"MSTP", REC_BYTES);
+        assert_eq!(recs.len() as u64, c.t1_records.load(Relaxed));
+        let mut seen: HashSet<(u16, Vec<u8>)> = HashSet::new();
+        let mut labeled_roots = 0u64;
+        for r in &recs {
+            let prior = f32::from_le_bytes(r[8..12].try_into().unwrap());
+            let turn = u16::from_le_bytes(r[12..14].try_into().unwrap());
+            let visits = u32::from_le_bytes(r[16..20].try_into().unwrap());
+            let code = u16::from_le_bytes(r[OUTCOME_AT..OUTCOME_AT + 2].try_into().unwrap());
+            if code != 0 {
+                assert!(
+                    visits >= cfg.n1,
+                    "labeled full-turn root must have visits >= n1 ({visits} < {})",
+                    cfg.n1
+                );
+                assert!((prior - outcome_z(code)).abs() < 1e-6);
+                labeled_roots += 1;
+            }
+            assert!(
+                seen.insert((turn, r[20..].to_vec())),
+                "duplicate t1 record at turn {turn} under --drain-games + --keep-tree + PCR"
+            );
+        }
+        assert_eq!(
+            labeled_roots, full_turns,
+            "disk labeled root records must equal 100% of full turns (interior nodes remain code=0)"
+        );
+
+        // Also verify Task::Opening drops immediately when draining is active.
+        let mut wk2 = make_worker(&cfg, 3, false, 1, &t1_dir, &t2_dir, &c);
+        wk2.draining = true;
+        let mut open_task = wk2
+            .start(StepState::begin(&MinionsState::with_bid(3), 9999), 2)
+            .unwrap();
+        let Next::Replace(repl) = wk2.advance(&mut open_task).unwrap() else {
+            panic!("expected Task::Opening to drop immediately while draining");
+        };
+        assert!(
+            repl.is_empty(),
+            "draining Task::Opening must not start a new search"
+        );
+    }
+
+    #[test]
+    fn var_harvest_mvar_roundtrip_and_default_off_parity() {
+        let dir = tempdir().unwrap();
+        let pool_path = dir.path().join("openings.bin");
+        let mut pool_states = Vec::new();
+        for i in 0..4u64 {
+            let mut ms = MinionsState::with_bid(3 + (i as i16 % 2));
+            ms.turn = MAX_TURNS - 3;
+            ms.prime_nw_hist();
+            pool_states.push(StepState::begin(&ms, 9000 + i));
+        }
+        save_pool(&pool_path, &pool_states).unwrap();
+
+        let make_cfg = |out: PathBuf, var_out: Option<PathBuf>, no_chosen: bool| {
+            let mut cfg = base_cfg(out);
+            cfg.from_start = false;
+            cfg.pool = Some(pool_path.clone());
+            cfg.games = 2;
+            cfg.workers = 1;
+            cfg.n1 = 12;
+            cfg.inflight1 = 2;
+            cfg.keep_tree = true;
+            cfg.drain_games = true;
+            cfg.temp1 = 0.0;
+            cfg.dir1_frac = 0.0;
+            cfg.t2_from_t1 = true;
+            cfg.var_out = var_out;
+            cfg.var_per_turn = 3.0;
+            cfg.var_early_mult = 2.5;
+            cfg.var_t1_prob = 0.5;
+            cfg.var_no_chosen = no_chosen;
+            cfg
+        };
+
+        let loaded_once = load_pool(&pool_path).unwrap();
+        let run_one = |cfg: &GenConfig| -> (Vec<Vec<u8>>, Vec<VarRec>, u64, u64, u64) {
+            let t1_dir = cfg.out.join("t1");
+            let t2_dir = cfg.out.join("t2");
+            fs::create_dir_all(&t1_dir).unwrap();
+            fs::create_dir_all(&t2_dir).unwrap();
+            fs::create_dir_all(cfg.out.join("t1e")).unwrap();
+            let c = Arc::new(GenCounters::default());
+            let pool = Mutex::new(loaded_once.iter().rev().cloned().collect::<Vec<_>>());
+            let var_buf = cfg.var_out.as_ref().map(|_| Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            struct StopOnceStarted {
+                c: Arc<GenCounters>,
+                stop: Arc<AtomicBool>,
+            }
+            impl LatticeEval for StopOnceStarted {
+                fn both(
+                    &self,
+                    reqs: &[ExpandReq],
+                    states: &[&StepState],
+                ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                    if self.c.games.load(Relaxed) > 0 {
+                        self.stop.store(true, Relaxed);
+                    }
+                    HashLatticeEval.both(reqs, states)
+                }
+            }
+            let eval = StopOnceStarted {
+                c: c.clone(),
+                stop: stop.clone(),
+            };
+            let mut wk = make_worker(cfg, 3, false, 0, &t1_dir, &t2_dir, &c);
+            wk.pool = Some(&pool);
+            wk.var_buf = var_buf.as_ref();
+            wk.run(&eval, &stop).unwrap();
+            let t1_recs = read_records(&t1_dir, "bin", b"MSTP", REC_BYTES);
+            let vars = if let (Some(p), Some(b)) = (&cfg.var_out, var_buf) {
+                let v = b.into_inner().unwrap();
+                save_mvar(p, &v).unwrap();
+                load_mvar(p).unwrap()
+            } else {
+                Vec::new()
+            };
+            (
+                t1_recs,
+                vars,
+                c.var_chosen.load(Relaxed),
+                c.var_t1.load(Relaxed),
+                c.var_t2.load(Relaxed),
+            )
+        };
+
+        // 1. Default-off run vs --var-out run: identical t1 records bit-for-bit!
+        let cfg_off = make_cfg(dir.path().join("off"), None, false);
+        let mvar_path = dir.path().join("vars.mvar");
+        let cfg_on = make_cfg(dir.path().join("on"), Some(mvar_path.clone()), false);
+        let (t1_off, _, _, _, _) = run_one(&cfg_off);
+        let (t1_on, vars, n_ch, n_t1, n_t2) = run_one(&cfg_on);
+        assert!(!t1_off.is_empty());
+        assert_eq!(
+            t1_off, t1_on,
+            "enabling --var-out must not perturb self-play RNG or t1 records"
+        );
+
+        // Verify raw MVAR header + exact record byte size.
+        let raw = fs::read(&mvar_path).unwrap();
+        assert_eq!(&raw[..4], MVAR_MAGIC);
+        let state_len = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+        assert!(state_len > 0);
+        assert_eq!(raw.len(), 8 + vars.len() * (state_len + 8));
+
+        // Verify all three sources (`0=chosen`, `1=t1`, `2=t2`) are represented and valid non-terminal.
+        assert!(n_ch > 0, "expected chosen variations (source=0)");
+        assert!(n_t1 > 0, "expected T1 variations (source=1)");
+        assert!(n_t2 > 0, "expected T2 variations (source=2)");
+        assert_eq!(vars.len() as u64, n_ch + n_t1 + n_t2);
+        for v in &vars {
+            let real = Minions::decode_state(&v.state).unwrap();
+            assert_eq!(real.turn, v.turn);
+            assert_eq!(real.winner, 0, "harvested variation must be non-terminal");
+            assert!(real.turn < MAX_TURNS);
+            assert!(!StepState::begin(&real, 1).is_terminal());
+            assert!(v.value.is_finite() && (0.0..=1.0).contains(&v.value));
+            assert!(v.source <= VAR_SRC_T2);
+        }
+
+        // Round-trip MVAR -> var-pool -> MOPN -> load_pool.
+        let next_pool_tmp = dir.path().join("next_pool.bin.tmp");
+        let vp_cfg = VarPoolConfig {
+            inputs: vec![mvar_path.clone()],
+            out: next_pool_tmp.clone(),
+            count: 16,
+            seed: 77,
+            start_frac: 0.25,
+            peak_turn: 10,
+            exp_base: 1.5,
+            even_tau: 0.15,
+            even_tol: 0.0,
+            handicap_mean: HANDICAP_MEAN,
+            handicap_std: 3.0,
+            random_handicap: true,
+        };
+        let summary = build_var_pool(&vp_cfg).unwrap();
+        assert_eq!(summary.total, 16);
+        let loaded_next = load_pool(&next_pool_tmp).unwrap();
+        assert_eq!(loaded_next.len(), 16);
+        for st in &loaded_next {
+            assert!(!st.is_terminal());
+            assert_eq!(st.real_base().winner, 0);
+        }
+
+        // Verify --var-no-chosen omits source=0.
+        let mvar_nc = dir.path().join("vars_nc.mvar");
+        let cfg_nc = make_cfg(dir.path().join("nc"), Some(mvar_nc), true);
+        let (_, vars_nc, nc_ch, nc_t1, nc_t2) = run_one(&cfg_nc);
+        assert_eq!(nc_ch, 0, "--var-no-chosen must omit source=0");
+        assert!(nc_t1 + nc_t2 > 0);
+        assert!(vars_nc.iter().all(|v| v.source != VAR_SRC_CHOSEN));
+    }
+
+    #[test]
+    fn var_pool_depth_stratification_dedup_evenness_and_shortfall() {
+        let dir = tempdir().unwrap();
+        let mvar_path = dir.path().join("synth.mvar");
+
+        // Build distinct valid states across depths 1..MAX_TURNS (except depth 5 starved to 2 states).
+        let mut recs = Vec::new();
+        for t in 1..MAX_TURNS {
+            let n_states = if t == 5 { 2usize } else { 40usize };
+            for i in 0..n_states {
+                let mut ms = MinionsState::with_bid(3);
+                ms.turn = t;
+                ms.money[0] = (10 + i as u16) as u16;
+                ms.money[1] = (10 + (t as u16) * 2) as u16;
+                ms.prime_nw_hist();
+                let bytes = Minions::encode_state(&ms);
+                // Half dead-even (v=0.50), half lopsided (v=0.95).
+                let v = if i % 2 == 0 { 0.50 } else { 0.95 };
+                let src = match i % 3 {
+                    0 => VAR_SRC_CHOSEN,
+                    1 => VAR_SRC_T1,
+                    _ => VAR_SRC_T2,
+                };
+                recs.push(VarRec {
+                    state: bytes.clone(),
+                    turn: t,
+                    value: v,
+                    source: src,
+                });
+                // Inject duplicates to verify exact deduplication.
+                if i < 5 {
+                    recs.push(VarRec {
+                        state: bytes,
+                        turn: t,
+                        value: v,
+                        source: VAR_SRC_T2,
+                    });
+                }
+            }
+        }
+        save_mvar(&mvar_path, &recs).unwrap();
+
+        let out_a = dir.path().join("pool_a.bin");
+        let out_b = dir.path().join("pool_b.bin");
+        let base_vp = VarPoolConfig {
+            inputs: vec![mvar_path.clone()],
+            out: out_a.clone(),
+            count: 300,
+            seed: 12345,
+            start_frac: 0.10,
+            peak_turn: 10,
+            exp_base: 1.5,
+            even_tau: 0.08,
+            even_tol: 0.0,
+            handicap_mean: 3.5,
+            handicap_std: 3.0,
+            random_handicap: true,
+        };
+        let sum_a = build_var_pool(&base_vp).unwrap();
+        let sum_b = build_var_pool(&VarPoolConfig {
+            out: out_b.clone(),
+            ..base_vp.clone()
+        })
+        .unwrap();
+        assert_eq!(sum_a.total, 300);
+        assert_eq!(sum_a.total, sum_b.total);
+        assert_eq!(sum_a.taken, sum_b.taken);
+        assert_eq!(sum_a.start_count, 30);
+        assert_eq!(fs::read(&out_a).unwrap(), fs::read(&out_b).unwrap());
+
+        // Depth 5 (<= peak 10) was starved to 2 unique states; verify shortfall backfills leftward
+        // into depth 4 first (not rightward into depth 6) and total still sums to exact 300.
+        assert_eq!(sum_a.dedup_supply[5], 2);
+        assert_eq!(sum_a.taken[5], 2);
+        assert_eq!(sum_a.taken.iter().sum::<usize>(), 300);
+        assert!(
+            sum_a.taken[4] > sum_a.quotas[4] && sum_a.taken[6] == sum_a.quotas[6],
+            "shortfall at early depth 5 (<= peak) must backfill leftward to depth 4 first"
+        );
+        // Evenness weighting (even_tau=0.08) must heavily prefer v=0.50 over v=0.95.
+        assert!(
+            sum_a.mean_abs_evenness < 0.08,
+            "expected strong evenness preference, got mean |v-0.5| = {:.4}",
+            sum_a.mean_abs_evenness
+        );
+
+        let pool = load_pool(&out_a).unwrap();
+        assert_eq!(pool.len(), 300);
+        let mut uniq_nonzero: HashSet<Vec<u8>> = HashSet::new();
+        let mut t0_cnt = 0usize;
+        for st in &pool {
+            let real = st.real_base();
+            if real.turn == 0 {
+                t0_cnt += 1;
+            } else {
+                assert!(
+                    uniq_nonzero.insert(Minions::encode_state(&real)),
+                    "non-zero openings in output pool must be deduplicated"
+                );
+            }
+        }
+        assert_eq!(t0_cnt, 30);
+
+        // Verify hard even_tol=0.10 excludes all v=0.95 records strictly.
+        let out_tol = dir.path().join("pool_tol.bin");
+        let sum_tol = build_var_pool(&VarPoolConfig {
+            out: out_tol,
+            even_tol: 0.10,
+            ..base_vp
+        })
+        .unwrap();
+        assert!(
+            sum_tol.mean_abs_evenness < 1e-6,
+            "even_tol=0.10 must strictly retain only v=0.50 records"
+        );
+    }
+
+    #[test]
+    fn var_pool_ten_gen_steady_state_self_stabilization() {
+        // Simulate 10 consecutive generations at realistic scale (500 games/gen, count=4096,
+        // start_frac=0.08, peak_turn=10, exp_base=1.5, var_per_turn=1.0, var_early_mult=2.5)
+        // under argmax duplicate collapse for chosen early turns, verifying early & peak
+        // tranches 1..=15 never starve across 10 generations (including the d=10->11 crossover).
+        let max_t = usize::from(MAX_TURNS);
+        let games_per_gen = 500.0f64;
+        let count = 4096usize;
+        let quotas = var_pool_quotas(count, 0.08, 10, 1.5);
+        assert_eq!(quotas.iter().sum::<usize>(), count);
+        assert_eq!(quotas[0], 328); // round(0.08 * 4096)
+
+        // Start gen 1 with the target opening distribution.
+        let mut start_dist: Vec<f64> = quotas.iter().map(|&q| q as f64 / count as f64).collect();
+        // Per-turn survival probability (~2% early necro kills, increasing slightly late).
+        let surv = |t: usize| -> f64 { if t < 10 { 0.98 } else { 0.94 } };
+
+        for gen in 1..=10 {
+            // Expected active games playing turn `t` (producing post-turn states at depth `t + 1`).
+            let mut active = vec![0.0f64; max_t];
+            active[0] = games_per_gen * start_dist[0];
+            for t in 1..max_t {
+                active[t] = active[t - 1] * surv(t - 1) + games_per_gen * start_dist[t];
+            }
+
+            // Conservative post-dedup unique supply at depth `d = t + 1`:
+            // - Fresh t=0 chosen paths collapse heavily under argmax (~10% unique for d <= 5),
+            // - Random T1/T2 variations (rate = var_per_turn * var_early_mult_at(d, 2.5)) stay ~85% unique.
+            let mut supply = vec![0usize; max_t];
+            for d in 1..max_t {
+                let g_prev = active[d - 1];
+                let chosen_uniq_rate = if d <= 5 { 0.15 } else { 0.70 };
+                let var_rate = f64::from(1.0 * var_early_mult_at(d as u16, 2.5)) * 0.85;
+                supply[d] = (g_prev * (chosen_uniq_rate + var_rate)).floor() as usize;
+            }
+
+            // Verify critical early + peak + crossover tranches (1..=15) cover their quotas at
+            // scaled-down 500-game generation demand (demand per gen scaled to 500 games = quotas * 500/4096,
+            // AND even against a full 1024-slot pool!) and never decay over 10 gens.
+            let pool_scale = 1024usize;
+            let q_1024 = var_pool_quotas(pool_scale, 0.08, 10, 1.5);
+            for d in 1..=15 {
+                assert!(
+                    supply[d] >= q_1024[d],
+                    "gen {gen} depth {d}: supply {} < 1024-pool quota {} (active={:.1})",
+                    supply[d],
+                    q_1024[d],
+                    active[d - 1]
+                );
+            }
+            // Update next gen's opening distribution from `min(supply, q_1024)` + start_frac.
+            let mut sum_next = q_1024[0] as f64;
+            let mut next_counts = vec![0.0f64; max_t];
+            next_counts[0] = q_1024[0] as f64;
+            for d in 1..max_t {
+                let take = q_1024[d].min(supply[d]) as f64;
+                next_counts[d] = take;
+                sum_next += take;
+            }
+            for d in 0..max_t {
+                start_dist[d] = next_counts[d] / sum_next;
+            }
+        }
+        // After 10 generations, t=0..=15 share must remain stable (not collapsed).
+        assert!((start_dist[0] - 0.08).abs() < 0.01);
+        assert!(start_dist[10] > 0.05 && start_dist[11] > 0.05);
     }
 }
