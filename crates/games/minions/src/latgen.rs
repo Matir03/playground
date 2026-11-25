@@ -1647,6 +1647,10 @@ struct Worker<'a> {
     draining: bool,
     /// Hard abort flag set when another worker hits an `Err`, bypassing drain so workers exit at once.
     abort: Option<&'a AtomicBool>,
+    /// Test-only override for `(k, wait, epoch_us, hold_idle)` so unit tests can exercise `t1_batch`
+    /// without mutating process-global `OnceLock` env vars.
+    #[cfg(test)]
+    t1_batch_override: Option<(usize, Duration, u64, bool)>,
     /// Dedicated RNG for variation harvesting so `--var-out` never perturbs game play RNG.
     var_rng: ChaCha8Rng,
     /// Per-worker harvested variations flushed to `var_buf` on exit.
@@ -4849,6 +4853,16 @@ impl Worker<'_> {
         self.t2w.flush()
     }
 
+    /// Resolve active tier-1 batching parameters `(k, wait, epoch_us, hold_idle)`.
+    #[inline]
+    fn t1_batch_cfg(&self) -> Option<(usize, Duration, u64, bool)> {
+        #[cfg(test)]
+        if let Some(ov) = self.t1_batch_override {
+            return Some(ov);
+        }
+        t1_batch().map(|(k, wait)| (k, wait, t1_epoch(), t1_hold_idle()))
+    }
+
     /// Advance `tasks` until each waits on the net, and submit their
     /// requests as one call.
     fn submit_round(
@@ -4941,7 +4955,8 @@ impl Worker<'_> {
         // `LATTICE_T1_TRUNKS=1`) back until enough are waiting or the epoch/wait releases;
         // never for deep policy games (GenConfig::deep_workers): a 32k search with 16 in flight would wait an epoch
         // per visit (~100 s per turn at LATTICE_T1_EPOCH_US=50000)
-        if let Some((k, wait)) = t1_batch().filter(|_| !self.cfg.deep_game) {
+        if let Some((k, wait, ep, hold_idle)) = self.t1_batch_cfg().filter(|_| !self.cfg.deep_game)
+        {
             // `LATTICE_T1_ALL=1`: every value request (openings' and rooted searches' sinks, node values), not only
             // tier-1 search sinks
             let all = t1_all();
@@ -4952,15 +4967,22 @@ impl Worker<'_> {
             let others = reqs.len() - fresh;
             // `LATTICE_T1_EPOCH_US` > 0: every group releases at the same clock boundaries (one period), so the
             // tier-1 rows of all groups meet in the same calls and the calls between carry none.
-            let ep = t1_epoch();
             let epoch_turned = ep > 0
                 && deferred
                     .first()
                     .is_some_and(|d| epoch_of(d.2, ep) != epoch_of(Instant::now(), ep));
-            let send = (ep == 0 && fresh + deferred.len() >= k)
-                || epoch_turned
-                || oldest.is_some_and(|a| a >= wait)
-                || (others == 0 && fresh + deferred.len() > 0 && !t1_hold_idle());
+            let send = t1_batch_should_send(
+                ep,
+                k,
+                fresh,
+                deferred.len(),
+                others,
+                epoch_turned,
+                oldest,
+                wait,
+                hold_idle,
+                self.draining,
+            );
             if send {
                 if !deferred.is_empty() {
                     T1_BATCH[1].fetch_add(1, Relaxed);
@@ -5274,6 +5296,29 @@ fn req_is_t1(tasks: &[Task], ti: usize, r: &Req, all: bool, trunks: bool) -> boo
     }
 }
 
+/// Whether `submit_round` should flush deferred + fresh tier-1 requests now rather than holding.
+/// When `draining` is true and `others == 0`, bypasses `hold_idle` (`LATTICE_T1_HOLD_IDLE=1`) so
+/// tail-drain straggler rounds flush immediately instead of sleeping `LATTICE_T1_EPOCH_US` per wave.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn t1_batch_should_send(
+    ep: u64,
+    k: usize,
+    fresh: usize,
+    deferred_len: usize,
+    others: usize,
+    epoch_turned: bool,
+    oldest_elapsed: Option<Duration>,
+    wait: Duration,
+    hold_idle: bool,
+    draining: bool,
+) -> bool {
+    (ep == 0 && fresh + deferred_len >= k)
+        || epoch_turned
+        || oldest_elapsed.is_some_and(|a| a >= wait)
+        || (others == 0 && fresh + deferred_len > 0 && (!hold_idle || draining))
+}
+
 /// `LATTICE_T1_TRUNKS=1`: hold trunk-less `Req::Expand`s (`l.trunk.is_none()`) in `t1_batch`
 /// alongside tier-1 value requests so they coalesce into epoch tier-1 replays instead of
 /// triggering tiny 1..15-row tier-1 replays between epochs.
@@ -5283,14 +5328,14 @@ fn t1_trunks() -> bool {
 }
 
 fn t1_hold_idle() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("LATTICE_T1_HOLD_IDLE").is_ok_and(|v| v == "1"))
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env::var("LATTICE_T1_HOLD_IDLE").is_ok_and(|v| v == "1"))
 }
 
 fn t1_epoch() -> u64 {
-    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static V: OnceLock<u64> = OnceLock::new();
     *V.get_or_init(|| {
-        std::env::var("LATTICE_T1_EPOCH_US")
+        env::var("LATTICE_T1_EPOCH_US")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(0)
@@ -5299,14 +5344,13 @@ fn t1_epoch() -> u64 {
 
 /// The release period `t` falls in (microseconds since the process's first call).
 fn epoch_of(t: Instant, period_us: u64) -> u64 {
-    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    static T0: OnceLock<Instant> = OnceLock::new();
     let t0 = *T0.get_or_init(Instant::now);
     t.saturating_duration_since(t0).as_micros() as u64 / period_us
 }
 
 /// Tier-1 batching: rounds that held their sink values back, and that sent them.
-pub static T1_BATCH: [std::sync::atomic::AtomicU64; 2] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub static T1_BATCH: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// A submitted round: the call, and which task asked for each result.
 struct InFlight {
@@ -5645,6 +5689,8 @@ fn make_worker<'a>(
         pending: Default::default(),
         draining: false,
         abort: None,
+        #[cfg(test)]
+        t1_batch_override: None,
         var_rng: ChaCha8Rng::seed_from_u64(
             cfg.seed
                 .wrapping_add(0x5641_5250_4F4F_4C00)
@@ -6702,6 +6748,7 @@ mod tests {
     use std::process;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use anyhow::Result;
     use half::f16;
@@ -6709,10 +6756,10 @@ mod tests {
 
     use super::{
         build_var_pool, generate, load_mvar, load_pool, make_worker, outcome_z, pick_root_child,
-        req_is_t1, rooted_phase, save_mvar, save_pool, terminal_winner_turn, var_early_mult_at,
-        var_pool_quotas, GenConfig, GenCounters, Next, Req, RootedGroup, RootedPool, Task,
-        VarPoolConfig, VarRec, E_REC_BYTES, HANDICAP_MEAN, MVAR_MAGIC, T2_KID_BYTES, T2_REC_BYTES,
-        VAR_SRC_CHOSEN, VAR_SRC_T1, VAR_SRC_T2,
+        req_is_t1, rooted_phase, save_mvar, save_pool, t1_batch_should_send, terminal_winner_turn,
+        var_early_mult_at, var_pool_quotas, GenConfig, GenCounters, Next, Req, RootedGroup,
+        RootedPool, Task, VarPoolConfig, VarRec, E_REC_BYTES, HANDICAP_MEAN, MVAR_MAGIC,
+        T2_KID_BYTES, T2_REC_BYTES, VAR_SRC_CHOSEN, VAR_SRC_T1, VAR_SRC_T2,
     };
     use crate::game::{Minions, MinionsState, MAX_TURNS};
     use crate::lattice::tests::HashLatticeEval;
@@ -8270,5 +8317,137 @@ mod tests {
         // After 10 generations, t=0..=15 share must remain stable (not collapsed).
         assert!((start_dist[0] - 0.08).abs() < 0.01);
         assert!(start_dist[10] > 0.05 && start_dist[11] > 0.05);
+    }
+
+    #[test]
+    fn t1_batch_draining_bypasses_hold_idle() {
+        let wait = Duration::from_secs(60);
+        // 1. Pure decision table for `t1_batch_should_send`:
+        //    - With `hold_idle = true` and `others == 0`, non-draining holds, draining flushes immediately.
+        assert!(!t1_batch_should_send(
+            50_000,
+            64,
+            0,
+            1,
+            0,
+            false,
+            Some(Duration::from_millis(1)),
+            wait,
+            true,
+            false,
+        ));
+        assert!(t1_batch_should_send(
+            50_000,
+            64,
+            0,
+            1,
+            0,
+            false,
+            Some(Duration::from_millis(1)),
+            wait,
+            true,
+            true,
+        ));
+        assert!(t1_batch_should_send(
+            50_000, 64, 1, 0, 0, false, None, wait, true, true,
+        ));
+        //    - When `others > 0`, draining still allows coalescing on that round.
+        assert!(!t1_batch_should_send(
+            50_000,
+            64,
+            1,
+            1,
+            1,
+            false,
+            Some(Duration::from_millis(1)),
+            wait,
+            true,
+            true,
+        ));
+        //    - Empty (`fresh == 0 && deferred == 0`) never triggers a send.
+        assert!(!t1_batch_should_send(
+            50_000, 64, 0, 0, 0, false, None, wait, true, true,
+        ));
+
+        // 2. End-to-end `Worker::submit_round` proof with `hold_idle = true` and huge 60s wait/epoch:
+        //    non-draining holds sink T1 values idle (`deferred > 0`, `idle = true`, 0 value evals);
+        //    setting `wk.draining = true` immediately flushes them on the very next round (`others == 0`).
+        struct ValCountingEval {
+            value_rows: AtomicUsize,
+        }
+        impl LatticeEval for ValCountingEval {
+            fn both(
+                &self,
+                reqs: &[ExpandReq],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                self.value_rows.fetch_add(states.len(), Relaxed);
+                HashLatticeEval.both(reqs, states)
+            }
+        }
+
+        let td = tempdir().unwrap();
+        let mut cfg = base_cfg(td.path().to_path_buf());
+        cfg.n1 = 8;
+        cfg.inflight1 = 1;
+        cfg.drain_games = true;
+        let t1_dir = td.path().join("t1");
+        let t2_dir = td.path().join("t2");
+        fs::create_dir_all(&t1_dir).unwrap();
+        fs::create_dir_all(&t2_dir).unwrap();
+        fs::create_dir_all(td.path().join("t1e")).unwrap();
+
+        let c = GenCounters::default();
+        let mut wk = make_worker(&cfg, 3, false, 0, &t1_dir, &t2_dir, &c);
+        wk.t1_batch_override = Some((64, Duration::from_secs(60), 60_000_000, true));
+
+        let pos = StepState::begin(&MinionsState::with_bid(3), 777);
+        let mut tasks = vec![wk.search(pos, None)];
+        let mut deferred = Vec::new();
+        let eval = ValCountingEval {
+            value_rows: AtomicUsize::new(0),
+        };
+
+        // Advance rounds while `draining == false` until `submit_round` defers a T1 sink value
+        // with `others == 0` (signaled by `f.idle == true` and `!deferred.is_empty()`).
+        let mut saw_held_idle = false;
+        for _ in 0..256 {
+            let f = wk.submit_round(&mut tasks, &mut deferred, &eval).unwrap();
+            if f.idle && !deferred.is_empty() {
+                saw_held_idle = true;
+                assert!(
+                    f.reqs.is_empty(),
+                    "held-idle round must send 0 requests when draining=false"
+                );
+                wk.feed(&mut tasks, f).unwrap();
+                break;
+            }
+            wk.feed(&mut tasks, f).unwrap();
+        }
+        assert!(
+            saw_held_idle,
+            "expected submit_round to hold a T1 sink value idle when hold_idle=true and draining=false"
+        );
+        let held_count = deferred.len();
+        let val_rows_before = eval.value_rows.load(Relaxed);
+
+        // Flip `draining = true`: the very next `submit_round` (0ms elapsed, << 60s wait/epoch)
+        // must immediately flush all deferred T1 requests instead of staying idle.
+        wk.draining = true;
+        let f = wk.submit_round(&mut tasks, &mut deferred, &eval).unwrap();
+        assert!(
+            !f.idle,
+            "draining=true with others==0 must flush immediately (idle=false)"
+        );
+        assert!(
+            deferred.is_empty(),
+            "deferred T1 requests must drain immediately when draining=true"
+        );
+        wk.feed(&mut tasks, f).unwrap();
+        let val_rows_after = eval.value_rows.load(Relaxed);
+        assert!(
+            val_rows_after >= val_rows_before + held_count,
+            "expected at least {held_count} flushed T1 value rows (before={val_rows_before}, after={val_rows_after})"
+        );
     }
 }
