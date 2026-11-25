@@ -121,6 +121,10 @@ pub struct GenConfig {
     pub pcr_prob: f32,
     /// Fast-turn visit cap under playout-cap randomization (`0` = off / use `n1`).
     pub pcr_n1: u32,
+    /// When `true` with `--lview` and PCR, also push fast-turn roots into `lv_t1_pending`
+    /// with `visits = 0` sentinel (stamped with exact `outcome_code` + `z` at game end)
+    /// without incrementing `t1_records`/`turns` or emitting `t1e/`/`t2/`/`rooted_q`.
+    pub pcr_fast_value: bool,
     pub dir1_alpha: f64,
     pub dir1_frac: f64,
     /// Games start `MAX_TURNS - G` turns in, G geometric on 1, 2, ... with
@@ -1053,6 +1057,8 @@ pub struct GenCounters {
     pub turns: AtomicU64,
     /// Fast (unrecorded) turns played under playout-cap randomization (`pcr_prob < 1.0`).
     pub pcr_fast_turns: AtomicU64,
+    /// Fast-turn outcome-only root records written with `visits = 0` (`--pcr-fast-value`).
+    pub pcr_fast_value_records: AtomicU64,
     pub t1_records: AtomicU64,
     /// `lview` root tier-1 records stamped with a finished game outcome vs flushed unfinished (`outcome == 0`).
     pub t1_outcomes_labeled: AtomicU64,
@@ -4604,9 +4610,26 @@ impl Worker<'_> {
             }
         } else {
             self.c.pcr_fast_turns.fetch_add(1, Relaxed);
+            // Opt-in `--pcr-fast-value`: record the fast turn's root with `visits = 0`
+            // sentinel so game-end `finish_lv_t1` stamps it with exact `outcome_code` + `z`,
+            // without counting toward `turns`/`t1_records` or emitting `t1e/`/`t2/`/`rooted_q`.
+            if self.cfg.pcr_fast_value && self.cfg.lview && !self.cfg.t1_final {
+                let root = &t1.nodes[0];
+                let rv = match (self.cfg.target_shrink, self.cfg.t1_turn_min) {
+                    (Some((a, b, m)), _) => t1.shrink_value(0, a, b, m),
+                    (None, 0) => t1.root_value(),
+                    (None, m) => t1.max_value_min(0, m).unwrap_or_else(|| t1.root_value()),
+                };
+                let mut rec = Vec::new();
+                encode_turn_lv(&root.state, rv as f32, 0.0, 0, 0, self.lview_v2, &mut rec);
+                self.lv_t1_pending
+                    .entry(root.state.salt)
+                    .or_default()
+                    .push((rec, u8::from(root.state.flipped)));
+                self.c.pcr_fast_value_records.fetch_add(1, Relaxed);
+            }
             // Under `--keep-tree`, rescue pruned interior nodes (`i > 0` outside
-            // `keep_pick`) inherited from prior full turns with 0 duplicates and
-            // 0 fast-turn root records.
+            // `keep_pick`) inherited from prior full turns with 0 duplicates.
             if self.cfg.keep_tree {
                 self.record_interior_skip(t1, keep_pick.then_some(pick))?;
             }
@@ -5894,6 +5917,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         d.deep_game = true;
         d.pcr_prob = 1.0;
         d.pcr_n1 = 0;
+        d.pcr_fast_value = false;
         d.drain_games = false;
         d.var_out = None;
         d
@@ -6020,10 +6044,18 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                 );
                 let pcr_fast = c.pcr_fast_turns.load(Relaxed);
                 if pcr_fast > 0 {
-                    eprintln!(
-                        "  pcr: fast_turns={pcr_fast} full_turns={}",
-                        c.turns.load(Relaxed)
-                    );
+                    let pcr_fv = c.pcr_fast_value_records.load(Relaxed);
+                    if pcr_fv > 0 {
+                        eprintln!(
+                            "  pcr: fast_turns={pcr_fast} full_turns={} fast_val_records={pcr_fv}",
+                            c.turns.load(Relaxed)
+                        );
+                    } else {
+                        eprintln!(
+                            "  pcr: fast_turns={pcr_fast} full_turns={}",
+                            c.turns.load(Relaxed)
+                        );
+                    }
                 }
                 let pr: Vec<f64> = crate::lattice::PROF
                     .iter()
@@ -6830,6 +6862,7 @@ mod tests {
             temp1_min_frac: 0.0,
             pcr_prob: 1.0,
             pcr_n1: 0,
+            pcr_fast_value: false,
             dir1_alpha: 0.3,
             dir1_frac: 0.0,
             from_end_mean: 0.0,
@@ -8449,5 +8482,152 @@ mod tests {
             val_rows_after >= val_rows_before + held_count,
             "expected at least {held_count} flushed T1 value rows (before={val_rows_before}, after={val_rows_after})"
         );
+    }
+
+    #[test]
+    fn pcr_fast_value_sentinel_outcomes_and_keep_tree() {
+        let dir = tempdir().unwrap();
+        let pool_path = dir.path().join("openings.bin");
+        let mut pool_states = Vec::new();
+        for i in 0..6u64 {
+            let mut ms = MinionsState::with_bid(3 + (i as i16 % 3));
+            ms.turn = MAX_TURNS - 4 + (i as u16 % 2);
+            ms.prime_nw_hist();
+            pool_states.push(StepState::begin(&ms, 9500 + i));
+        }
+        save_pool(&pool_path, &pool_states).unwrap();
+        let loaded_once = load_pool(&pool_path).unwrap();
+
+        let run_case = |tag: &str, pcr_fast_value: bool| {
+            let out = dir.path().join(tag);
+            let mut cfg = base_cfg(out.clone());
+            cfg.from_start = false;
+            cfg.pool = Some(pool_path.clone());
+            cfg.games = 4;
+            cfg.workers = 1;
+            cfg.n1 = 10;
+            cfg.inflight1 = 2;
+            cfg.t1_min_visits = 4;
+            cfg.keep_tree = true;
+            cfg.pcr_prob = 0.4;
+            cfg.pcr_n1 = 4;
+            cfg.pcr_fast_value = pcr_fast_value;
+            cfg.drain_games = true;
+            cfg.temp1 = 0.0;
+            cfg.dir1_frac = 0.0;
+            cfg.t2_from_t1 = true;
+
+            let t1_dir = out.join("t1");
+            let t2_dir = out.join("t2");
+            fs::create_dir_all(&t1_dir).unwrap();
+            fs::create_dir_all(&t2_dir).unwrap();
+            fs::create_dir_all(out.join("t1e")).unwrap();
+
+            let c = Arc::new(GenCounters::default());
+            let pool = Mutex::new(loaded_once.iter().rev().cloned().collect::<Vec<_>>());
+            let stop = Arc::new(AtomicBool::new(false));
+            struct StopOnceStarted {
+                c: Arc<GenCounters>,
+                stop: Arc<AtomicBool>,
+            }
+            impl LatticeEval for StopOnceStarted {
+                fn both(
+                    &self,
+                    reqs: &[ExpandReq],
+                    states: &[&StepState],
+                ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                    if self.c.games.load(Relaxed) > 0 {
+                        self.stop.store(true, Relaxed);
+                    }
+                    HashLatticeEval.both(reqs, states)
+                }
+            }
+            let eval = StopOnceStarted {
+                c: c.clone(),
+                stop: stop.clone(),
+            };
+            let mut wk = make_worker(&cfg, 3, false, 0, &t1_dir, &t2_dir, &c);
+            wk.pool = Some(&pool);
+            wk.run(&eval, &stop).unwrap();
+            assert!(wk.lv_t1_pending.is_empty());
+            let recs = read_records(&t1_dir, "bin", b"MSTP", REC_BYTES);
+            (c, recs, cfg)
+        };
+
+        let (c_off, recs_off, cfg_off) = run_case("off", false);
+        let (c_on, recs_on, cfg_on) = run_case("on", true);
+
+        // Both runs play the exact same games with identical full/fast turn splits and stop counters.
+        let full_turns = c_off.turns.load(Relaxed);
+        let fast_turns = c_off.pcr_fast_turns.load(Relaxed);
+        assert!(full_turns > 0 && fast_turns > 0);
+        assert_eq!(c_on.turns.load(Relaxed), full_turns);
+        assert_eq!(c_on.pcr_fast_turns.load(Relaxed), fast_turns);
+        assert_eq!(
+            c_on.t1_records.load(Relaxed),
+            c_off.t1_records.load(Relaxed),
+            "fast turns must not increment t1_records stop counter"
+        );
+        assert_eq!(
+            c_on.energy_groups.load(Relaxed),
+            c_off.energy_groups.load(Relaxed),
+            "fast turns must not emit t1e energy groups"
+        );
+        assert_eq!(
+            c_on.t2_records.load(Relaxed),
+            c_off.t2_records.load(Relaxed),
+            "fast turns must not emit t2 records"
+        );
+
+        // Off mode: 0 visits==0 records, exact existing behavior.
+        assert_eq!(c_off.pcr_fast_value_records.load(Relaxed), 0);
+        assert_eq!(c_off.t1_outcomes_labeled.load(Relaxed), full_turns);
+        assert_eq!(c_off.t1_outcomes_unlabeled.load(Relaxed), 0);
+        assert_eq!(recs_off.len() as u64, c_off.t1_records.load(Relaxed));
+        for r in &recs_off {
+            let visits = u32::from(u16::from_le_bytes(r[2..4].try_into().unwrap()));
+            assert!(visits >= cfg_off.t1_min_visits);
+        }
+
+        // On mode: fast turns write visits==0 sentinel records stamped with exact game-end outcome.
+        assert_eq!(c_on.pcr_fast_value_records.load(Relaxed), fast_turns);
+        assert_eq!(
+            c_on.t1_outcomes_labeled.load(Relaxed),
+            full_turns + fast_turns
+        );
+        assert_eq!(c_on.t1_outcomes_unlabeled.load(Relaxed), 0);
+        assert_eq!(
+            recs_on.len() as u64,
+            c_on.t1_records.load(Relaxed) + fast_turns
+        );
+
+        let mut seen: HashSet<(u16, Vec<u8>)> = HashSet::new();
+        let mut fast_zero_cnt = 0u64;
+        let mut full_root_cnt = 0u64;
+        for r in &recs_on {
+            let visits = u32::from(u16::from_le_bytes(r[2..4].try_into().unwrap()));
+            let target = f32::from_le_bytes(r[4..8].try_into().unwrap());
+            let prior = f32::from_le_bytes(r[8..12].try_into().unwrap());
+            let turn = u16::from_le_bytes(r[12..14].try_into().unwrap());
+            let code = u16::from_le_bytes(r[OUTCOME_AT..OUTCOME_AT + 2].try_into().unwrap());
+            assert!(target.is_finite() && (0.0..=1.0).contains(&target));
+            if visits == 0 {
+                assert_ne!(code, 0, "visits==0 fast-turn record must carry exact outcome_code");
+                assert!((prior - outcome_z(code)).abs() < 1e-6);
+                fast_zero_cnt += 1;
+            } else if code != 0 {
+                assert!(visits >= cfg_on.n1, "full-turn labeled root must have visits >= n1");
+                assert!((prior - outcome_z(code)).abs() < 1e-6);
+                full_root_cnt += 1;
+            } else {
+                assert!(visits >= cfg_on.t1_min_visits);
+            }
+            assert!(
+                seen.insert((turn, r[16..].to_vec())),
+                "duplicate t1 record at turn {turn} under --pcr-fast-value + --keep-tree"
+            );
+        }
+        assert_eq!(fast_zero_cnt, fast_turns);
+        assert_eq!(full_root_cnt, full_turns);
     }
 }
