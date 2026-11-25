@@ -178,8 +178,11 @@ def extract_core_keys_for_group(
     return c_ids, f_ids
 
 
-def compute_core_energy_z(e_vals: np.ndarray, core_ids: np.ndarray, clamp: float = 3.0) -> np.ndarray:
-    """Within-Core z-score `z_C(E_c)` matching `tier1.rs` (`cnt >= 3`, fallback `cnt >= 2`, else root z)."""
+def compute_core_energy_z(e_vals: np.ndarray, core_ids: np.ndarray) -> np.ndarray:
+    """Within-Core z-score `z_C(E_c)` matching `tier1.rs:2697-2748`:
+      - Core count `c >= 3`: `(e - mu_c) / sd_c` if `sd_c >= 1e-6`, else `0.0` (no cross-Core leakage).
+      - Core count `c < 3`:  root fallback `(e - root_mu) / root_sd` if `root_sd >= 1e-6`, else `0.0`.
+    """
     e = e_vals.astype(np.float64)
     n = len(e)
     z = np.zeros(n, dtype=np.float32)
@@ -196,16 +199,15 @@ def compute_core_energy_z(e_vals: np.ndarray, core_ids: np.ndarray, clamp: float
         if c == 0:
             continue
         mask = core_ids == g
-        if c >= 2:
+        if c >= 3:
             mu = sums[g] / c
             var = max(sq_sums[g] / c - mu * mu, 0.0)
             sd = math.sqrt(var)
-            if sd > 1e-6:
-                z[mask] = np.clip((e[mask] - mu) / sd, -clamp, clamp).astype(np.float32)
-            elif root_sd > 1e-6:
-                z[mask] = np.clip((e[mask] - root_mu) / root_sd, -clamp, clamp).astype(np.float32)
-        elif root_sd > 1e-6:
-            z[mask] = np.clip((e[mask] - root_mu) / root_sd, -clamp, clamp).astype(np.float32)
+            if sd >= 1e-6 and math.isfinite(sd):
+                z[mask] = ((e[mask] - mu) / sd).astype(np.float32)
+            # else: 0.0 (avoid leaking cross-Core fallback when >= 3 identical energies)
+        elif root_sd >= 1e-6 and math.isfinite(root_sd):
+            z[mask] = ((e[mask] - root_mu) / root_sd).astype(np.float32)
     return z
 
 
@@ -232,18 +234,20 @@ class ValueTransform:
         return math.sqrt(2.0 * math.pi)
 
     def default_scales(self) -> Dict[str, float]:
-        """Transform-scaled sensible defaults (all overridable via CLI flags)."""
-        j = self.mid_jacobian
+        """Transform-scaled defaults anchored to @factor-calib (#445) live dc=4 logit calibration."""
+        s = self.mid_jacobian / 4.0
         return {
-            "init_s": 0.035 * j,
-            "s_min": 0.005 * j,
-            "s_max": 0.50 * j,
-            "sigma_obs": 0.060 * j,
-            "sigma_core": 0.030 * j,
-            "sigma_root": 0.045 * j,
-            "mu_b": 0.120 * j,
-            "sb": 0.160 * j,
-            "energy_lam": 0.008 * j,
+            "init_s": 0.060 * s,
+            "s_min": 0.015 * s,
+            "s_max": 1.500 * s,
+            "sigma_obs": 0.179 * s,
+            "sigma_core": 0.070 * s,
+            "sigma_fates": 0.060 * s,
+            "sigma_root": 0.150 * s,
+            "mu_b": 0.450 * s,
+            "sb": 0.550 * s,
+            "sb_min": 0.450 * s,
+            "energy_lam": 0.032 * s,
         }
 
     def fwd_torch(self, v: torch.Tensor) -> torch.Tensor:
@@ -279,8 +283,8 @@ class DriftNoiseConfig:
     beta1: float = 0.0
     beta2: float = 0.0
     gamma_b: float = 0.5
-    sigma_obs: float = 0.24
-    tau_gamma: float = 0.5
+    sigma_obs: float = 0.179
+    tau_gamma: float = 0.534
     drift_table: Optional[List[Tuple[float, float]]] = None  # sorted [(n_knot, beta_val), ...]
 
     @staticmethod
@@ -320,7 +324,8 @@ class DriftNoiseConfig:
     def tau2_torch(self, n: torch.Tensor) -> torch.Tensor:
         nf = n.float()
         m = (nf - 1.0).clamp(min=1.0)
-        return (self.sigma_obs ** 2) * torch.pow(m, -self.tau_gamma)
+        finite_tau2 = (self.sigma_obs ** 2) * torch.pow(m, -self.tau_gamma)
+        return torch.where(nf <= 1.0, torch.full_like(finite_tau2, float("inf")), finite_tau2)
 
 
 # ---------------------------------------------------------------------------
@@ -398,6 +403,21 @@ class WoodburyResult:
     logdet_H: torch.Tensor        # scalar ln det(C) + sum_g ln(1 + sigma_core^2 S_g)
 
 
+def _prior_prec_diag(
+    d_aug: int,
+    has_root: bool,
+    prior_scale: float,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Diagonal prior precision for W_aug: `1.0` on the Root ETF column (unscaled)
+    and `prior_scale` strictly on the `d` neural columns (#461 P2)."""
+    diag = torch.full((d_aug,), float(prior_scale), device=device, dtype=dtype)
+    if has_root and d_aug > 0:
+        diag[0] = 1.0
+    return diag
+
+
 def woodbury_gauss_root(
     e: torch.Tensor,
     W: torch.Tensor,
@@ -409,7 +429,8 @@ def woodbury_gauss_root(
 ) -> WoodburyResult:
     """Exact Gaussian Woodbury marginal NLL, posterior (theta_hat, eta_core), and exact LOO.
 
-    Model: e ~ N(0, Sigma) with Sigma = diag(d) + sigma_core^2 Z Z^T + W_aug (prior_scale^-1 I) W_aug^T.
+    Model: e ~ N(0, Sigma) with
+      Sigma = diag(d) + sigma_core^2 Z Z^T + sigma_root^2 1 1^T + (1/prior_scale) W W^T.
     Cost: O(M d^2 + d^3), ZERO M x M matrix allocation, ZERO extra Cholesky solves for LOO!
     """
     m = e.shape[0]
@@ -418,6 +439,7 @@ def woodbury_gauss_root(
     d_safe = d.clamp(min=1e-8)
     d_inv = 1.0 / d_safe
     sc2 = (sigma_core * sigma_core).to(device=dev, dtype=dtype) if (sigma_core is not None and float(sigma_core.detach()) > 0.0) else None
+    has_root = sigma_root is not None and float(sigma_root.detach()) > 0.0
     W_aug = _augment_W_with_root(W, sigma_root)
     d_aug = W_aug.shape[1]
 
@@ -426,14 +448,15 @@ def woodbury_gauss_root(
     if d_aug > 0:
         U, _, _ = _apply_block_core_inv(W_aug, d_inv, core_id, sc2)  # [M, d_aug]
         eye = torch.eye(d_aug, device=dev, dtype=dtype)
-        # C = prior_scale * I + W_aug^T A^{-1} W_aug
-        C = prior_scale * eye + W_aug.transpose(0, 1) @ U
+        p_diag = _prior_prec_diag(d_aug, has_root, prior_scale, dev, dtype)
+        # C = diag(p_diag) + W_aug^T A^{-1} W_aug
+        C = torch.diag(p_diag) + W_aug.transpose(0, 1) @ U
         # Small jitter only if needed for numerical safety
         L_chol = torch.linalg.cholesky(C + 1e-7 * eye)
         h = U.transpose(0, 1) @ e  # [d_aug] = W_aug^T A^{-1} e
-        # Solve C theta_hat = h  (note prior precision = prior_scale * I)
+        # Solve C theta_hat = h
         theta_hat = torch.cholesky_solve(h[:, None], L_chol).squeeze(1)
-        logdet_C = 2.0 * torch.log(torch.diagonal(L_chol)).sum() - d_aug * math.log(prior_scale)
+        logdet_C = 2.0 * torch.log(torch.diagonal(L_chol)).sum() - torch.log(p_diag).sum()
         quad = (e * A_inv_e).sum() - (h * theta_hat).sum()
         # Q e = A^{-1} e - U theta_hat
         Qe = A_inv_e - U @ theta_hat
@@ -492,54 +515,92 @@ def woodbury_student_t_root(
     e: torch.Tensor,
     W: torch.Tensor,
     d0: torch.Tensor,
-    nu: float = 4.0,
+    nu: float = 3.5,
     core_id: Optional[torch.Tensor] = None,
     sigma_core: Optional[torch.Tensor] = None,
     sigma_root: Optional[torch.Tensor] = None,
     prior_scale: float = 1.0,
-    em_steps: int = 4,
+    em_steps: int = 8,
+    tol: float = 1e-5,
+    median_init: bool = False,
+    singleton_core_marg: bool = False,
 ) -> WoodburyResult:
-    """Per-child scale-mixture Student-t latent-factor inference & Laplace marginal NLL.
+    """Per-child scale-mixture Student-t latent-factor inference & Laplace-surrogate marginal NLL.
 
     e_c | theta_s, eta_s ~ t_nu(w_c^T theta_s + eta_{s,g_c}, d0_c)
     where d0_c = s_c^2 + tau_c^2.
 
-    EM/IRLS inner loop finds exact posterior weights u_c = (nu + 1) / (nu + r_c^2 / d0_c)
-    so a single-child blunder gets u_c -> 0 automatically via Bayes' rule while a
-    collective multi-sibling shift keeps u_c ~ 1 and moves theta_hat cleanly!
-    As nu -> inf, Laplace marginal NLL converges exactly to `woodbury_gauss_root`.
+    EM/IRLS inner loop iterates u_c = (nu + 1) / (nu + r_c^2 / denom_c) with early-exit
+    convergence check (`tol`), so single-child blunders get u_c -> 0 automatically via
+    Bayes' rule while collective multi-sibling shifts keep u_c ~ 1 and move theta_hat cleanly.
+    `logdet_H` uses the positive-definite IRLS/EM variational-Fisher curvature surrogate
+    (never turns negative past |r| > sqrt(nu * d0)). As nu -> inf, converges exactly to
+    `woodbury_gauss_root`.
+
+    When `singleton_core_marg=True` and >= 2 Cores are observed, children in singleton
+    Cores (m_g == 1) use marginal denominator `d0_c + sigma_core^2` in `u_c` so a crashing
+    1-visit Core isn't falsely dismissed as an intra-Core child blunder (#453).
     """
     m = e.shape[0]
     dtype = e.dtype
     dev = e.device
     d0_safe = d0.clamp(min=1e-8)
-    u = torch.ones(m, device=dev, dtype=dtype)
 
-    # Inner EM / IRLS steps under no_grad to locate the exact Bayes mode cleanly
+    # Inner EM / IRLS steps under no_grad to locate the converged Bayes mode cleanly
     with torch.no_grad():
         e_d = e.detach()
         W_d = W.detach()
         d0_d = d0_safe.detach()
         sc_d = sigma_core.detach() if sigma_core is not None else None
         sr_d = sigma_root.detach() if sigma_root is not None else None
+
+        denom_d = d0_d
+        if singleton_core_marg and core_id is not None and sc_d is not None and float(sc_d) > 0.0:
+            n_cores = int(core_id.max().item()) + 1
+            cnts = torch.bincount(core_id, minlength=n_cores)
+            if int((cnts > 0).sum().item()) >= 2:
+                is_single = cnts[core_id] == 1
+                if is_single.any():
+                    denom_d = torch.where(is_single, d0_d + sc_d * sc_d, d0_d)
+
+        if median_init and m >= 2 and W_d.shape[1] == 0 and sr_d is not None and float(sr_d) > 0.0:
+            r0 = e_d - torch.median(e_d)
+            u = (nu + 1.0) / (nu + (r0 * r0) / denom_d)
+        else:
+            u = torch.ones(m, device=dev, dtype=dtype)
+
+        prev_theta: Optional[torch.Tensor] = None
+        prev_eta: Optional[torch.Tensor] = None
         for _ in range(max(em_steps, 1)):
             d_eff = d0_d / u.clamp(min=1e-4)
             res_it = woodbury_gauss_root(e_d, W_d, d_eff, core_id, sc_d, sr_d, prior_scale)
             r = e_d - res_it.f_hat
-            u = (nu + 1.0) / (nu + (r * r) / d0_d)
+            u = (nu + 1.0) / (nu + (r * r) / denom_d)
+            if prev_theta is not None:
+                th_diff = float((res_it.theta_hat - prev_theta).abs().max().item()) if res_it.theta_hat.numel() > 0 else 0.0
+                et_diff = (
+                    float((res_it.eta_core - prev_eta).abs().max().item())
+                    if (res_it.eta_core is not None and prev_eta is not None and res_it.eta_core.numel() > 0)
+                    else 0.0
+                )
+                if max(th_diff, et_diff) < tol:
+                    break
+            prev_theta = res_it.theta_hat
+            prev_eta = res_it.eta_core
 
     # Final differentiable Woodbury solve at converged IRLS weights u
     d_eff = d0_safe / u.clamp(min=1e-4)
     res = woodbury_gauss_root(e, W, d_eff, core_id, sigma_core, sigma_root, prior_scale)
     r = e - res.f_hat
 
-    # Exact Student-t log-likelihood per child + Gaussian prior + Laplace log-det integral
+    # Student-t log-likelihood per child + Gaussian prior + PD variational-Fisher Laplace log-det
     c_t = math.lgamma(0.5 * (nu + 1.0)) - math.lgamma(0.5 * nu) - 0.5 * math.log(math.pi * nu)
     log_p_e = (c_t - 0.5 * torch.log(d0_safe) - 0.5 * (nu + 1.0) * torch.log1p((r * r) / (nu * d0_safe))).sum()
-    prior_pen = 0.5 * prior_scale * (res.theta_hat * res.theta_hat).sum()
+    has_root = sigma_root is not None and float(sigma_root.detach()) > 0.0
+    p_diag = _prior_prec_diag(res.theta_hat.shape[0], has_root, prior_scale, dev, dtype)
+    prior_pen = 0.5 * (p_diag * res.theta_hat * res.theta_hat).sum()
     if res.eta_core is not None and sigma_core is not None and float(sigma_core.detach()) > 0.0:
         prior_pen = prior_pen + 0.5 * (res.eta_core * res.eta_core).sum() / (sigma_core * sigma_core)
-    # Laplace marginal NLL = -ln p(e, theta_hat, eta_hat) + 0.5 * ln det(H)
     nll_sum = -log_p_e + prior_pen + 0.5 * res.logdet_H
     nll_mean = nll_sum / max(m, 1)
 
@@ -571,9 +632,10 @@ def woodbury_mixture_root(
     sigma_core: Optional[torch.Tensor] = None,
     sigma_root: Optional[torch.Tensor] = None,
     prior_scale: float = 1.0,
-    em_steps: int = 4,
+    em_steps: int = 8,
+    tol: float = 1e-5,
 ) -> WoodburyResult:
-    """Left-skewed 2-component Normal + Blunder mixture via exact EM inner loop.
+    """Left-skewed 2-component Normal + Blunder mixture via converged EM inner loop.
 
     delta_c ~ (1 - p_c) N(0, s_c^2) + p_c N(-mu_b, S_b^2)
     e_c | theta_s, eta_s ~ (1 - p_c) N(f_c, d0_c) + p_c N(f_c - mu_b, d1_c)
@@ -582,7 +644,8 @@ def woodbury_mixture_root(
     Exact E-step computes posterior blunder prob gamma_c = P(blunder | r_c).
     Exact M-step solves Woodbury with mixture precision lam_c = (1-gamma_c)/d0_c + gamma_c/d1_c
     and blunder-mean-adjusted target e_eff_c = e_c + ((gamma_c / d1_c) / lam_c) * mu_b.
-    As p_c -> 0, reduces identically to `woodbury_gauss_root`.
+    `logdet_H` uses the positive-definite EM-weighted curvature surrogate. As p_c -> 0, reduces
+    identically to `woodbury_gauss_root`.
     """
     m = e.shape[0]
     dtype = e.dtype
@@ -600,7 +663,7 @@ def woodbury_mixture_root(
     half_log2pi = 0.5 * math.log(2.0 * math.pi)
     gamma = p.detach().clone()
 
-    # Exact EM inner loop (no artificial hard thresholds!)
+    # Exact EM inner loop with early-exit convergence check (no artificial hard thresholds!)
     with torch.no_grad():
         e_d = e.detach()
         W_d = W.detach()
@@ -612,6 +675,8 @@ def woodbury_mixture_root(
         sc_d = sigma_core.detach() if sigma_core is not None else None
         sr_d = sigma_root.detach() if sigma_root is not None else None
 
+        prev_theta: Optional[torch.Tensor] = None
+        prev_eta: Optional[torch.Tensor] = None
         for _ in range(max(em_steps, 1)):
             lam0 = (1.0 - gamma) / d0_d
             lam1 = gamma / d1_d
@@ -623,6 +688,17 @@ def woodbury_mixture_root(
             l0 = l1mp_d - half_log2pi - 0.5 * torch.log(d0_d) - 0.5 * (r * r) / d0_d
             l1 = lp_d - half_log2pi - 0.5 * torch.log(d1_d) - 0.5 * ((r + mub_d) ** 2) / d1_d
             gamma = torch.sigmoid(l1 - l0)
+            if prev_theta is not None:
+                th_diff = float((res_it.theta_hat - prev_theta).abs().max().item()) if res_it.theta_hat.numel() > 0 else 0.0
+                et_diff = (
+                    float((res_it.eta_core - prev_eta).abs().max().item())
+                    if (res_it.eta_core is not None and prev_eta is not None and res_it.eta_core.numel() > 0)
+                    else 0.0
+                )
+                if max(th_diff, et_diff) < tol:
+                    break
+            prev_theta = res_it.theta_hat
+            prev_eta = res_it.eta_core
 
     # Final differentiable Woodbury M-step at converged posterior responsibilities gamma
     lam0 = (1.0 - gamma) / d0
@@ -639,7 +715,9 @@ def woodbury_mixture_root(
     log_p_e = torch.logaddexp(l0, l1).sum()
     gamma_final = torch.sigmoid((l1 - l0).detach())
 
-    prior_pen = 0.5 * prior_scale * (res.theta_hat * res.theta_hat).sum()
+    has_root = sigma_root is not None and float(sigma_root.detach()) > 0.0
+    p_diag = _prior_prec_diag(res.theta_hat.shape[0], has_root, prior_scale, dev, dtype)
+    prior_pen = 0.5 * (p_diag * res.theta_hat * res.theta_hat).sum()
     if res.eta_core is not None and sigma_core is not None and float(sigma_core.detach()) > 0.0:
         prior_pen = prior_pen + 0.5 * (res.eta_core * res.eta_core).sum() / (sigma_core * sigma_core)
 
@@ -712,24 +790,25 @@ class FactorHead(nn.Module):
         arch: str = "conv3x3_pool",
         hidden: int = 64,
         norm: str = "bn",
-        tail: str = "mixture",
+        tail: str = "student_t",
         global_p: bool = False,
         feat_mode: str = "t2_y",
         pooled_input: bool = False,
-        init_s: float = 0.14,
-        s_min: float = 0.02,
-        s_max: float = 2.0,
-        init_p: float = 0.05,
-        init_mu_b: float = 0.50,
-        init_sb: float = 0.70,
+        init_s: float = 0.060,
+        s_min: float = 0.015,
+        s_max: float = 1.5,
+        init_p: float = 0.04,
+        init_mu_b: float = 0.45,
+        init_sb: float = 0.55,
+        sb_min: float = 0.45,
         learn_blunder_params: bool = True,
         core_etf: bool = False,
         root_etf: bool = False,
-        init_sigma_core: float = 0.12,
-        init_sigma_root: float = 0.18,
+        init_sigma_core: float = 0.070,
+        init_sigma_root: float = 0.150,
         learn_etf_scales: bool = True,
         anchor_energy: bool = False,
-        energy_lam: float = 0.14,
+        energy_lam: float = 0.032,
         learn_energy_lam: bool = False,
         n_board: int = 7,
     ):
@@ -743,6 +822,7 @@ class FactorHead(nn.Module):
         self.pooled_input = bool(pooled_input)
         self.ln_s_min = math.log(max(s_min, 1e-4))
         self.ln_s_max = math.log(max(s_max, s_min * 2.0))
+        self.sb_min = float(max(sb_min, 1e-3))
         self.core_etf = bool(core_etf)
         self.root_etf = bool(root_etf)
         self.anchor_energy = bool(anchor_energy)
@@ -810,7 +890,7 @@ class FactorHead(nn.Module):
             requires_grad=(tail == "mixture" and learn_blunder_params),
         )
         self.raw_sb = nn.Parameter(
-            torch.tensor(_inv_softplus(max(init_sb, 1e-3))),
+            torch.tensor(_inv_softplus(max(init_sb - self.sb_min, 1e-3))),
             requires_grad=(tail == "mixture" and learn_blunder_params),
         )
         self.raw_sigma_core = nn.Parameter(
@@ -832,7 +912,7 @@ class FactorHead(nn.Module):
 
     @property
     def sb(self) -> torch.Tensor:
-        return F.softplus(self.raw_sb) + 1e-3
+        return self.sb_min + F.softplus(self.raw_sb)
 
     @property
     def sigma_core(self) -> Optional[torch.Tensor]:
@@ -1018,6 +1098,7 @@ class RawRootsBundle:
     f_id: np.ndarray            # [M] i32
     root_off: np.ndarray        # [G + 1] i64
     core_mode: str
+    root_source: List[str]      # [G] e.g. "gen1469/chunk_11_00000.bin#240"
 
 
 def _read_mlte_chunk(path: str) -> np.ndarray:
@@ -1058,7 +1139,7 @@ def load_raw_roots(
 ) -> RawRootsBundle:
     """Stream `MLTE` chunks from `dirs` and extract filtered root groups with Core (`FC`/`F`/`FM`) IDs."""
     rng = np.random.default_rng(seed)
-    r_act_l, r_cnt_l, r_scal_l, r_q_l = [], [], [], []
+    r_act_l, r_cnt_l, r_scal_l, r_q_l, r_src_l = [], [], [], [], []
     c_act_l, c_cnt_l, c_scal_l = [], [], []
     vis_l, q_l, v0_l, pri_l, cid_l, fid_l = [], [], [], [], [], []
     offs = [0]
@@ -1068,6 +1149,7 @@ def load_raw_roots(
         chunks = sorted(glob.glob(os.path.join(d, "t1e", "chunk_*.bin")))
         if not chunks and os.path.isfile(d):
             chunks = [d]
+        gen_tag = os.path.basename(os.path.normpath(d))
         gen_roots = 0
         for p in chunks:
             if max_roots is not None and total_roots >= max_roots:
@@ -1083,8 +1165,9 @@ def load_raw_roots(
             ends = np.empty_like(starts)
             ends[:-1] = starts[1:]
             ends[-1] = len(recs)
+            chunk_tag = os.path.basename(p)
 
-            for s_idx, e_idx in zip(starts.tolist(), ends.tolist()):
+            for grp_in_chunk, (s_idx, e_idx) in enumerate(zip(starts.tolist(), ends.tolist())):
                 if max_roots is not None and total_roots >= max_roots:
                     break
                 if max_roots_per_gen is not None and gen_roots >= max_roots_per_gen:
@@ -1127,6 +1210,7 @@ def load_raw_roots(
                 r_cnt_l.append(root_rec["n_active"])
                 r_scal_l.append(root_rec["scalars"].copy())
                 r_q_l.append(float(root_rec["q"]))
+                r_src_l.append(f"{gen_tag}/{chunk_tag}#{grp_in_chunk}")
 
                 c_act_l.append(kids["active"].copy())
                 c_cnt_l.append(kids["n_active"].copy())
@@ -1161,6 +1245,7 @@ def load_raw_roots(
         f_id=np.concatenate(fid_l, axis=0).astype(np.int32),
         root_off=np.asarray(offs, dtype=np.int64),
         core_mode=core_mode,
+        root_source=r_src_l,
     )
 
 
@@ -1182,6 +1267,7 @@ class FactorDataset:
         feat_mode: str,
         pooled: bool,
         core_mode: str = "fc",
+        root_source: Optional[List[str]] = None,
         raw_root_act: Optional[np.ndarray] = None,
         raw_root_cnt: Optional[np.ndarray] = None,
         raw_root_scal: Optional[np.ndarray] = None,
@@ -1202,6 +1288,7 @@ class FactorDataset:
         self.feat_mode = feat_mode
         self.pooled = bool(pooled)
         self.core_mode = core_mode
+        self.root_source = root_source if root_source is not None else [f"root#{i}" for i in range(len(self.root_off) - 1)]
         self.raw_root_act = raw_root_act
         self.raw_root_cnt = raw_root_cnt
         self.raw_root_scal = raw_root_scal
@@ -1229,6 +1316,7 @@ class FactorDataset:
             "feat_mode": self.feat_mode,
             "pooled": self.pooled,
             "core_mode": self.core_mode,
+            "root_source": self.root_source,
         }
         if include_raw and self.raw_root_act is not None:
             payload.update(
@@ -1260,6 +1348,7 @@ class FactorDataset:
             feat_mode=d["feat_mode"],
             pooled=bool(d["pooled"]),
             core_mode=d.get("core_mode", "fc"),
+            root_source=d.get("root_source"),
             raw_root_act=d.get("raw_root_act"),
             raw_root_cnt=d.get("raw_root_cnt"),
             raw_root_scal=d.get("raw_root_scal"),
@@ -1280,8 +1369,16 @@ def extract_features_dataset(
     batch_kids: int = 2048,
     lview_v2: bool = True,
     keep_raw: bool = False,
+    save_min_visits: float = 1.0,
+    save_max_kids: Optional[int] = None,
+    seed: int = 0,
 ) -> FactorDataset:
-    """Run frozen `PosNet` trunk + `T2Net` body to extract per-child features and `e_base`."""
+    """Run frozen `PosNet` trunk + `T2Net` body to extract per-child features and `e_base`.
+
+    Always computes `e_base` and within-Core `z_C(E)` on ALL children in `raw` BEFORE
+    any optional `save_min_visits` / `save_max_kids` cache compaction (#461 P1), guaranteeing
+    exact train/val `z_C(E)` parity!
+    """
     g_tot = len(raw.root_q)
     m_tot = len(raw.v0)
 
@@ -1307,19 +1404,49 @@ def extract_features_dataset(
     c_t2 = int(t2.inp[0].out_channels)
     n_board = int(h_roots_cpu.shape[2])
 
+    # Precompute root index per child
+    counts = np.diff(raw.root_off)
+    child_gid = np.repeat(np.arange(g_tot, dtype=np.int64), counts)
+
+    # Determine which children are kept in the output cache (AFTER z_C(E) is computed on all kids!)
+    do_compact = (save_min_visits > 1.0) or (save_max_kids is not None)
+    if do_compact:
+        rng = np.random.default_rng(seed)
+        keep_mask = np.zeros(m_tot, dtype=bool)
+        new_offs = [0]
+        for g in range(g_tot):
+            lo, hi = int(raw.root_off[g]), int(raw.root_off[g + 1])
+            vis_g = raw.visits[lo:hi]
+            idx_g = np.flatnonzero(vis_g >= save_min_visits)
+            if save_max_kids is not None and len(idx_g) > save_max_kids:
+                order = idx_g[np.argsort(-vis_g[idx_g])]
+                top_k = save_max_kids // 2
+                rem = order[top_k:]
+                pick_rem = rng.choice(rem, size=save_max_kids - top_k, replace=False)
+                idx_g = np.sort(np.concatenate([order[:top_k], pick_rem]))
+            keep_mask[lo + idx_g] = True
+            new_offs.append(new_offs[-1] + len(idx_g))
+        keep_idx = np.flatnonzero(keep_mask)
+        m_save = len(keep_idx)
+        out_off = np.asarray(new_offs, dtype=np.int64)
+        # Map global index -> compact output index (-1 if dropped)
+        compact_pos = np.full(m_tot, -1, dtype=np.int64)
+        compact_pos[keep_idx] = np.arange(m_save, dtype=np.int64)
+    else:
+        keep_idx = None
+        m_save = m_tot
+        out_off = raw.root_off
+        compact_pos = None
+
     if feat_mode == "t2_y":
-        out_shape = (m_tot, 2 * c_t2) if pool_only else (m_tot, c_t2, n_board, n_board)
+        out_shape = (m_save, 2 * c_t2) if pool_only else (m_save, c_t2, n_board, n_board)
     elif feat_mode == "pos_pair":
-        out_shape = (m_tot, 4 * c_trunk) if pool_only else (m_tot, 2 * c_trunk, n_board, n_board)
+        out_shape = (m_save, 4 * c_trunk) if pool_only else (m_save, 2 * c_trunk, n_board, n_board)
     else:
         raise ValueError(f"Unknown feat_mode: {feat_mode}")
 
     feats_out = torch.empty(out_shape, dtype=torch.float16)
-    e_base_out = np.empty(m_tot, dtype=np.float32)
-
-    # Precompute root index per child
-    counts = np.diff(raw.root_off)
-    child_gid = np.repeat(np.arange(g_tot, dtype=np.int64), counts)
+    e_base_all = np.empty(m_tot, dtype=np.float32)
 
     w_inp = t2.inp[0].weight
     c_in_h = c_trunk
@@ -1334,25 +1461,41 @@ def extract_features_dataset(
         planes = L.sparse_planes_masked(c_act[a:b].to(dev))
         scal = c_scal[a:b].to(dev)
 
-        # Exact T2Net forward_energy body -> y [B, c_t2, N, N] and e_base [B]
+        # Exact T2Net forward_energy body -> y [B, c_t2, N, N] and e_base [B] on ALL children
         yh = F.conv2d(h_sub, w_inp[:, :c_in_h])
         yp = F.conv2d(planes, w_inp[:, c_in_h : c_in_h + SL.SPARSE_PLANES])
         ys = F.linear(scal, w_inp[:, c_in_h + SL.SPARSE_PLANES :, 0, 0])[:, :, None, None]
         y = t2.blocks(t2.inp[2](t2.inp[1](yh[grp_dev] + yp + ys)))
         e_b = t2.ehead(y.float()).squeeze(1)
-        e_base_out[a:b] = e_b.cpu().numpy()
+        e_base_all[a:b] = e_b.cpu().numpy()
+
+        # Only compute/store spatial/pos_pair features for kept children (fast & low RAM!)
+        if compact_pos is not None:
+            loc_dst = compact_pos[a:b]
+            loc_keep = np.flatnonzero(loc_dst >= 0)
+            if len(loc_keep) == 0:
+                continue
+            dst_idx = loc_dst[loc_keep]
+            keep_t = torch.from_numpy(loc_keep.astype(np.int64)).to(dev)
+            y_k = y[keep_t]
+            planes_k = planes[keep_t]
+            scal_k = scal[keep_t]
+            grp_k = grp_dev[keep_t]
+        else:
+            dst_idx = None
+            y_k, planes_k, scal_k, grp_k = y, planes, scal, grp_dev
 
         if feat_mode == "t2_y":
             if pool_only:
-                f_b = torch.cat([y.mean(dim=(2, 3)), y.amax(dim=(2, 3))], dim=1)
+                f_b = torch.cat([y_k.mean(dim=(2, 3)), y_k.amax(dim=(2, 3))], dim=1)
             else:
-                f_b = y
+                f_b = y_k
         else:
             # pos_pair: (trunk(s), rot180(trunk(s_c)))
-            cx = reconstruct_child_pos_dense(planes, scal, lview_v2=lview_v2)
+            cx = reconstruct_child_pos_dense(planes_k, scal_k, lview_v2=lview_v2)
             hc = trunk.forward_trunk(cx) if hasattr(trunk, "forward_trunk") else trunk(cx)[0]
             hc_rot = torch.flip(hc, dims=(-2, -1))
-            hs_exp = h_sub[grp_dev]
+            hs_exp = h_sub[grp_k]
             if pool_only:
                 diff = hc_rot - hs_exp
                 f_b = torch.cat(
@@ -1367,34 +1510,57 @@ def extract_features_dataset(
             else:
                 f_b = torch.cat([hs_exp, hc_rot], dim=1)
 
-        feats_out[a:b] = f_b.half().cpu()
+        if dst_idx is not None:
+            feats_out[dst_idx] = f_b.half().cpu()
+        else:
+            feats_out[a:b] = f_b.half().cpu()
 
-    # Compute per-root within-Core z_C(E)
-    z_e_out = np.empty(m_tot, dtype=np.float32)
+    # Compute per-root within-Core z_C(E) over ALL valid n>=1 children BEFORE compaction!
+    z_e_all = np.empty(m_tot, dtype=np.float32)
     for g in range(g_tot):
         lo, hi = int(raw.root_off[g]), int(raw.root_off[g + 1])
-        z_e_out[lo:hi] = compute_core_energy_z(e_base_out[lo:hi], raw.core_id[lo:hi])
+        z_e_all[lo:hi] = compute_core_energy_z(e_base_all[lo:hi], raw.core_id[lo:hi])
+
+    if keep_idx is not None:
+        e_base_out = e_base_all[keep_idx]
+        z_e_out = z_e_all[keep_idx]
+        v0_out = raw.v0[keep_idx]
+        q_out = raw.q[keep_idx]
+        vis_out = raw.visits[keep_idx]
+        cid_out = raw.core_id[keep_idx]
+        fid_out = raw.f_id[keep_idx]
+        c_act_out = raw.child_act[keep_idx] if keep_raw else None
+        c_cnt_out = raw.child_cnt[keep_idx] if keep_raw else None
+        c_scal_out = raw.child_scal[keep_idx] if keep_raw else None
+    else:
+        e_base_out, z_e_out = e_base_all, z_e_all
+        v0_out, q_out, vis_out = raw.v0, raw.q, raw.visits
+        cid_out, fid_out = raw.core_id, raw.f_id
+        c_act_out = raw.child_act if keep_raw else None
+        c_cnt_out = raw.child_cnt if keep_raw else None
+        c_scal_out = raw.child_scal if keep_raw else None
 
     return FactorDataset(
         feats=feats_out,
         e_base=e_base_out,
         z_e=z_e_out,
-        v0=raw.v0,
-        q=raw.q,
-        visits=raw.visits,
-        core_id=raw.core_id,
-        f_id=raw.f_id,
-        root_off=raw.root_off,
+        v0=v0_out,
+        q=q_out,
+        visits=vis_out,
+        core_id=cid_out,
+        f_id=fid_out,
+        root_off=out_off,
         root_q=raw.root_q,
         feat_mode=feat_mode,
         pooled=pool_only,
         core_mode=raw.core_mode,
+        root_source=raw.root_source,
         raw_root_act=raw.root_act if keep_raw else None,
         raw_root_cnt=raw.root_cnt if keep_raw else None,
         raw_root_scal=raw.root_scal if keep_raw else None,
-        raw_child_act=raw.child_act if keep_raw else None,
-        raw_child_cnt=raw.child_cnt if keep_raw else None,
-        raw_child_scal=raw.child_scal if keep_raw else None,
+        raw_child_act=c_act_out,
+        raw_child_cnt=c_cnt_out,
+        raw_child_scal=c_scal_out,
     )
 
 
@@ -1673,7 +1839,10 @@ def _robust_shrunk_root_mean(
     if tail == "gauss":
         res = woodbury_gauss_root(r_obs, W0, d0_obs, core_id=None, sigma_core=None, sigma_root=sr)
     elif tail == "student_t":
-        res = woodbury_student_t_root(r_obs, W0, d0_obs, nu=nu, core_id=None, sigma_core=None, sigma_root=sr, em_steps=em_steps)
+        res = woodbury_student_t_root(
+            r_obs, W0, d0_obs, nu=nu, core_id=None, sigma_core=None, sigma_root=sr,
+            em_steps=em_steps, median_init=True,
+        )
     else:
         s2 = (d0_obs * 0.5).clamp(min=1e-6)
         tau2 = (d0_obs * 0.5).clamp(min=1e-6)
@@ -1701,25 +1870,41 @@ def _robust_shrunk_hier_core(
     sb: float,
     p_blunder: float,
     em_steps: int,
+    core_min_obs: int = 3,
+    asym_guard: bool = True,
 ) -> torch.Tensor:
-    """0-NN hierarchical Root + Fates(F) + Core(FC) robust Bayesian shrinkage."""
+    """0-NN hierarchical Root + Fates(F) + Core(FC) robust Bayesian shrinkage
+    with optional asymmetric Case D1/D2 guard (#451, #453)."""
     dev, dtype = r_obs.device, r_obs.dtype
-    # Represent Root + F as columns of W (small: 1 + n_f_obs <= ~12), and FC as exact block-diagonal core_etf!
-    uniq_f, inv_f = torch.unique(f_obs, return_inverse=True)
+    uniq_f, inv_f, cnt_f = torch.unique(f_obs, return_inverse=True, return_counts=True)
+    uniq_c, inv_c, cnt_c = torch.unique(core_obs, return_inverse=True, return_counts=True)
+    n_obs_cores = len(uniq_c)
+    sr = torch.tensor(sigma_root, device=dev, dtype=dtype)
+    sc = torch.tensor(sigma_core, device=dev, dtype=dtype)
+    m_all = len(core_all)
+
+    # Case D2 guard (#451/#452): when all evidence sits in < 2 Cores, Root vs Core is
+    # unidentifiable -> eta_core = eta_f = 0, observed Core gets theta_root, unobserved gets min(theta_root, 0).
+    if asym_guard and n_obs_cores < 2:
+        root_sh = _robust_shrunk_root_mean(
+            r_obs, d0_obs, sigma_root, tail, nu, mu_b, sb, p_blunder, em_steps
+        )
+        pred = torch.full((m_all,), min(root_sh, 0.0), device=dev, dtype=dtype)
+        if n_obs_cores == 1:
+            pred[core_all == int(uniq_c[0].item())] = root_sh
+        return pred
+
+    # Represent Root + F as columns of W (small: 1 + n_f_obs <= ~12), and FC as block-diagonal core_etf
     n_f = len(uniq_f)
     W_obs = torch.zeros((len(r_obs), n_f), device=dev, dtype=dtype)
     W_obs.scatter_(1, inv_f[:, None], sigma_f)
-
-    # Compact observed core IDs + map to global core IDs
-    uniq_c, inv_c = torch.unique(core_obs, return_inverse=True)
-    sr = torch.tensor(sigma_root, device=dev, dtype=dtype)
-    sc = torch.tensor(sigma_core, device=dev, dtype=dtype)
 
     if tail == "gauss":
         res = woodbury_gauss_root(r_obs, W_obs, d0_obs, core_id=inv_c, sigma_core=sc, sigma_root=sr)
     elif tail == "student_t":
         res = woodbury_student_t_root(
-            r_obs, W_obs, d0_obs, nu=nu, core_id=inv_c, sigma_core=sc, sigma_root=sr, em_steps=em_steps
+            r_obs, W_obs, d0_obs, nu=nu, core_id=inv_c, sigma_core=sc, sigma_root=sr,
+            em_steps=em_steps, singleton_core_marg=asym_guard,
         )
     else:
         s2 = (d0_obs * 0.5).clamp(min=1e-6)
@@ -1732,17 +1917,20 @@ def _robust_shrunk_hier_core(
             core_id=inv_c, sigma_core=sc, sigma_root=sr, em_steps=em_steps,
         )
 
-    # Map predictions onto all children
-    m_all = len(core_all)
+    # Map predictions onto eval children with Case D1 asymmetric core_min guard (#453)
     pred = torch.full((m_all,), float(res.theta_hat[0].item()) * sigma_root, device=dev, dtype=dtype)
-    # Add Fates shift for matching f_ids
     f_vals = res.theta_hat[1:] * sigma_f
     for i, fv in enumerate(uniq_f.tolist()):
-        pred[f_all == fv] += f_vals[i]
-    # Add Core (FC) shift for matching core_ids
+        val_f = float(f_vals[i].item())
+        if asym_guard and int(cnt_f[i].item()) < core_min_obs:
+            val_f = min(val_f, 0.0)
+        pred[f_all == fv] += val_f
     if res.eta_core is not None:
         for i, cv in enumerate(uniq_c.tolist()):
-            pred[core_all == cv] += res.eta_core[i]
+            val_c = float(res.eta_core[i].item())
+            if asym_guard and int(cnt_c[i].item()) < core_min_obs:
+                val_c = min(val_c, 0.0)
+            pred[core_all == cv] += val_c
     return pred
 
 
@@ -1817,17 +2005,20 @@ def evaluate_factor_model(
     transform: ValueTransform,
     dn_cfg: DriftNoiseConfig,
     dev: torch.device,
-    nu: float = 4.0,
-    em_steps: int = 4,
+    nu: float = 3.5,
+    em_steps: int = 8,
     prior_scale: float = 1.0,
     eval_min_visits: float = 16.0,
     random_ks: Sequence[int] = (3, 8, 16, 32),
     puct_ks: Sequence[int] = (5, 10, 20, 40),
     puct_order: str = "energy",
     energy_v_lam: float = 0.035,
+    core_min_obs: int = 3,
+    asym_guard: bool = True,
     seed: int = 1234,
     dump_cases_path: Optional[str] = None,
     dump_cases_n: int = 24,
+    dump_sources: Optional[Sequence[str]] = None,
     verbose: bool = True,
 ) -> Dict[str, dict]:
     """Comprehensive strict out-of-sample evaluation across Random-k and PUCT-order protocols."""
@@ -1840,11 +2031,11 @@ def evaluate_factor_model(
     scales = transform.default_scales()
     base_s0 = scales["init_s"]
     base_sr = scales["sigma_root"]
-    base_sf = scales["sigma_core"]
+    base_sf = scales["sigma_fates"]
     base_sc = scales["sigma_core"]
     base_mub = float(model.mu_b.detach().cpu()) if model.tail == "mixture" else scales["mu_b"]
     base_sb = float(model.sb.detach().cpu()) if model.tail == "mixture" else scales["sb"]
-    base_p = 0.05
+    base_p = 0.04
 
     sc_t = model.sigma_core.detach().cpu() if model.core_etf and model.sigma_core is not None else None
     sr_t = model.sigma_root.detach().cpu() if model.root_etf and model.sigma_root is not None else None
@@ -1883,6 +2074,9 @@ def evaluate_factor_model(
         s_g = s_all[lo:hi]
         lp_g = lp_all[lo:hi]
 
+        # Drift of eval kids (added back so predictions match target Q(n_eval) currency, #444 P2 #1)
+        bt_eval = bt_g[eval_local]
+
         # Drift-corrected residuals over raw g(v0) for zero-NN baselines
         r_obs = torch.from_numpy((gq_g[obs_local] - bt_g[obs_local]) - gv0_g[obs_local])
         d0_obs = torch.from_numpy(base_s0 ** 2 + t2_g[obs_local])
@@ -1898,14 +2092,15 @@ def evaluate_factor_model(
         root_shift = _robust_shrunk_root_mean(
             r_obs, d0_obs, base_sr, model.tail, nu, base_mub, base_sb, base_p, em_steps
         )
-        pred_root = transform.inv_np(gv0_g[eval_local] + root_shift)
+        pred_root = transform.inv_np(gv0_g[eval_local] + root_shift + bt_eval)
 
-        # (c) shrunk robust hierarchical Root + F + Core(FC)
+        # (c) shrunk robust hierarchical Root + F + Core(FC) with D1/D2 asymmetric guard
         core_shift_eval = _robust_shrunk_hier_core(
             r_obs, d0_obs, cid_obs, fid_obs, cid_eval, fid_eval,
             base_sr, base_sf, base_sc, model.tail, nu, base_mub, base_sb, base_p, em_steps,
+            core_min_obs=core_min_obs, asym_guard=asym_guard,
         ).numpy()
-        pred_core = transform.inv_np(gv0_g[eval_local] + core_shift_eval)
+        pred_core = transform.inv_np(gv0_g[eval_local] + core_shift_eval + bt_eval)
 
         # (d) raw v0 + 0.035 * z_C(E)
         pred_energy = np.clip(v0_g[eval_local] + energy_v_lam * ze_g[eval_local], 0.0, 1.0)
@@ -1921,44 +2116,69 @@ def evaluate_factor_model(
         lp_obs_t = torch.from_numpy(lp_g[obs_local])
         t2_obs_t = torch.from_numpy(t2_g[obs_local])
 
-        uniq_c, inv_c = torch.unique(cid_obs, return_inverse=True)
-        # Map eval core IDs into uniq_c indices (-1 if unseen core)
+        uniq_c, inv_c, cnt_c = torch.unique(cid_obs, return_inverse=True, return_counts=True)
+        n_obs_cores = len(uniq_c)
         c_lookup = {int(cv): i for i, cv in enumerate(uniq_c.tolist())}
         cid_eval_mapped = torch.tensor(
             [c_lookup.get(int(cv), -1) for cv in cid_g[eval_local].tolist()], dtype=torch.long
         )
+        # Case D2 guard (#451): disable Core ETF when all evidence sits in < 2 Cores
+        use_core_here = model.core_etf and (not asym_guard or n_obs_cores >= 2)
 
         if model.tail == "gauss":
             res = woodbury_gauss_root(
                 e_obs, w_obs_t, s_obs_t ** 2 + t2_obs_t,
-                core_id=(inv_c if model.core_etf else None),
-                sigma_core=sc_t, sigma_root=sr_t, prior_scale=prior_scale,
+                core_id=(inv_c if use_core_here else None),
+                sigma_core=(sc_t if use_core_here else None),
+                sigma_root=sr_t, prior_scale=prior_scale,
             )
         elif model.tail == "student_t":
             res = woodbury_student_t_root(
                 e_obs, w_obs_t, s_obs_t ** 2 + t2_obs_t, nu=nu,
-                core_id=(inv_c if model.core_etf else None),
-                sigma_core=sc_t, sigma_root=sr_t, prior_scale=prior_scale, em_steps=em_steps,
+                core_id=(inv_c if use_core_here else None),
+                sigma_core=(sc_t if use_core_here else None),
+                sigma_root=sr_t, prior_scale=prior_scale, em_steps=em_steps,
+                singleton_core_marg=(asym_guard and use_core_here),
             )
         else:
             res = woodbury_mixture_root(
                 e_obs, w_obs_t, s_obs_t ** 2, t2_obs_t, lp_obs_t, mub_t, sb_t,
-                core_id=(inv_c if model.core_etf else None),
-                sigma_core=sc_t, sigma_root=sr_t, prior_scale=prior_scale, em_steps=em_steps,
+                core_id=(inv_c if use_core_here else None),
+                sigma_core=(sc_t if use_core_here else None),
+                sigma_root=sr_t, prior_scale=prior_scale, em_steps=em_steps,
             )
 
-        shift_eval = predict_unvisited_from_posterior(
-            torch.from_numpy(w_g[eval_local]),
-            cid_eval_mapped if model.core_etf else None,
-            res.theta_hat,
-            res.eta_core,
-            sigma_root=sr_t,
-        ).numpy()
+        # Apply asymmetric D1/D2 guard to FactorHead's hierarchical (root, core) components
+        eta_use = res.eta_core
+        if asym_guard and use_core_here and eta_use is not None:
+            eta_use = eta_use.clone()
+            for i in range(len(uniq_c)):
+                if int(cnt_c[i].item()) < core_min_obs:
+                    eta_use[i] = torch.clamp(eta_use[i], max=0.0)
+
+        w_eval_t = torch.from_numpy(w_g[eval_local])
+        if asym_guard and model.root_etf and sr_t is not None and n_obs_cores < 2:
+            # Observed Core gets theta_root, unobserved Cores get min(theta_root, 0) + continuous w_eval @ theta_w
+            root_term = float(res.theta_hat[0].item()) * float(sr_t.item())
+            w_part = (w_eval_t @ res.theta_hat[1:]) if w_eval_t.shape[1] > 0 else w_eval_t.new_zeros(len(eval_local))
+            root_vec = torch.where(
+                cid_eval_mapped >= 0,
+                w_part.new_full((len(eval_local),), root_term),
+                w_part.new_full((len(eval_local),), min(root_term, 0.0)),
+            )
+            shift_eval = (root_vec + w_part).numpy()
+        else:
+            shift_eval = predict_unvisited_from_posterior(
+                w_eval_t,
+                cid_eval_mapped if use_core_here else None,
+                res.theta_hat,
+                eta_use,
+                sigma_root=sr_t,
+            ).numpy()
 
         mu0_eval = gv0_g[eval_local] + b_g[eval_local] + e_lam_model * ze_g[eval_local]
-        pred_factor = transform.inv_np(mu0_eval + shift_eval)
+        pred_factor = transform.inv_np(mu0_eval + shift_eval + bt_eval)
         if model.anchor_energy:
-            # Already anchored on z_C(E); also evaluate pure factor without anchor if comparing
             pred_factor_energy = pred_factor.copy()
         else:
             pred_factor_energy = np.clip(pred_factor + energy_v_lam * ze_g[eval_local], 0.0, 1.0)
@@ -1975,8 +2195,8 @@ def evaluate_factor_model(
         diag = {
             "theta_hat": res.theta_hat.detach().cpu().numpy().tolist(),
             "eta_core": (
-                {int(uniq_c[i].item()): float(res.eta_core[i].item()) for i in range(len(uniq_c))}
-                if res.eta_core is not None
+                {int(uniq_c[i].item()): float(eta_use[i].item()) for i in range(len(uniq_c))}
+                if eta_use is not None
                 else {}
             ),
             "gamma_blunder": res.gamma_blunder.detach().cpu().numpy().tolist(),
@@ -2089,6 +2309,14 @@ def evaluate_factor_model(
         q_win = max(1, n_sel // 3)
         q_blun = max(1, n_sel // 3)
         q_fail = max(1, n_sel - q_win - q_blun)
+        # First pin any explicitly requested real positions (e.g. @factor-cases A1..D3)
+        if dump_sources:
+            src_pats = [s.strip() for s in dump_sources if s.strip()]
+            for _, g, info in by_gain:
+                src_g = val_ds.root_source[g] if g < len(val_ds.root_source) else f"root#{g}"
+                if any(pat in src_g for pat in src_pats) and g not in picked_g:
+                    picked_g.append(g)
+                    picked_entries.append(("pinned", g, info))
         _take(by_gain, "win", q_win)
         _take(by_blunder, "blunder", q_blun)
         _take(list(reversed(by_gain)), "hard_or_fail", q_fail)
@@ -2160,6 +2388,7 @@ def evaluate_factor_model(
             root_entry = {
                 "case_tag": tag,
                 "root_idx": int(g),
+                "source": val_ds.root_source[g] if g < len(val_ds.root_source) else f"root#{g}",
                 "root_q": float(val_ds.root_q[g]),
                 "n_kids_total": int(n_kids),
                 "n_ver_eval": int((vis >= eval_min_visits).sum()),
@@ -2254,9 +2483,10 @@ def _naive_mvn_nll(
     core_id: Optional[torch.Tensor] = None,
     sigma_core: Optional[torch.Tensor] = None,
     sigma_root: Optional[torch.Tensor] = None,
+    prior_scale: float = 1.0,
 ) -> torch.Tensor:
     m = len(e)
-    Sigma = torch.diag(d) + W @ W.transpose(0, 1)
+    Sigma = torch.diag(d) + (1.0 / float(prior_scale)) * (W @ W.transpose(0, 1))
     if sigma_root is not None and float(sigma_root.detach()) > 0.0:
         Sigma = Sigma + (sigma_root ** 2) * torch.ones((m, m), dtype=e.dtype, device=e.device)
     if core_id is not None and sigma_core is not None and float(sigma_core.detach()) > 0.0:
@@ -2290,11 +2520,12 @@ def run_unit_tests(model_dir: Optional[str] = None, smoke_data: Optional[str] = 
     # ------------------------------------------------------------------
     # Test 1: Woodbury NLL + Autograd Gradients vs Naive MultivariateNormal
     # ------------------------------------------------------------------
-    for cfg_name, use_core, use_root, m, d_dim in [
-        ("gauss_only", False, False, 17, 4),
-        ("gauss_core_etf", True, False, 23, 5),
-        ("gauss_root_and_core_etf", True, True, 31, 6),
-        ("gauss_d0_core_root", True, True, 15, 0),
+    for cfg_name, use_core, use_root, m, d_dim, ps in [
+        ("gauss_only", False, False, 17, 4, 1.0),
+        ("gauss_core_etf", True, False, 23, 5, 1.0),
+        ("gauss_root_and_core_etf", True, True, 31, 6, 1.0),
+        ("gauss_root_core_ps35", True, True, 25, 4, 3.5),
+        ("gauss_d0_core_root", True, True, 15, 0, 2.0),
     ]:
         e = torch.randn(m, dtype=torch.float64, requires_grad=True)
         W = (0.3 * torch.randn(m, d_dim, dtype=torch.float64)).detach().requires_grad_(True)
@@ -2303,7 +2534,7 @@ def run_unit_tests(model_dir: Optional[str] = None, smoke_data: Optional[str] = 
         sc = torch.tensor(0.25, dtype=torch.float64, requires_grad=True) if use_core else None
         sr = torch.tensor(0.35, dtype=torch.float64, requires_grad=True) if use_root else None
 
-        res = woodbury_gauss_root(e, W, d_vec, core_id=core_id, sigma_core=sc, sigma_root=sr)
+        res = woodbury_gauss_root(e, W, d_vec, core_id=core_id, sigma_core=sc, sigma_root=sr, prior_scale=ps)
         nll_wb = res.nll_sum
 
         e2 = e.detach().clone().requires_grad_(True)
@@ -2311,7 +2542,7 @@ def run_unit_tests(model_dir: Optional[str] = None, smoke_data: Optional[str] = 
         d2 = d_vec.detach().clone().requires_grad_(True)
         sc2 = sc.detach().clone().requires_grad_(True) if sc is not None else None
         sr2 = sr.detach().clone().requires_grad_(True) if sr is not None else None
-        nll_mvn = _naive_mvn_nll(e2, W2, d2, core_id=core_id, sigma_core=sc2, sigma_root=sr2)
+        nll_mvn = _naive_mvn_nll(e2, W2, d2, core_id=core_id, sigma_core=sc2, sigma_root=sr2, prior_scale=ps)
 
         diff = abs(float(nll_wb.detach()) - float(nll_mvn.detach()))
         assert diff < 1e-5, f"Test 1 ({cfg_name}) NLL mismatch: {diff}"
@@ -2434,6 +2665,83 @@ def run_unit_tests(model_dir: Optional[str] = None, smoke_data: Optional[str] = 
         f"|NLL_mix(p=0)-NLL_g|={abs(float(res_m_zero.nll_sum)-float(res_g_n.nll_sum)):.2e}"
     )
 
+    # Test 3D: Asymmetric Case D1/D2 Guards (#451, #453)
+    # Case D1: good main Core C0 (m=6, mild -0.12 curse) + crashed 1-visit Core C1 (m=1, e=-1.71)
+    r_d1 = torch.tensor([-0.12, -0.10, -0.14, -0.11, -0.13, -0.12, -1.71], dtype=torch.float64)
+    d0_d1 = torch.full((7,), 0.06 ** 2 + 0.179 ** 2 / (15.0 ** 0.534), dtype=torch.float64)
+    c_obs_d1 = torch.tensor([0, 0, 0, 0, 0, 0, 1], dtype=torch.long)
+    f_obs_d1 = torch.tensor([0, 0, 0, 0, 0, 0, 1], dtype=torch.long)
+    c_ev_d1 = torch.tensor([0, 1], dtype=torch.long)
+    f_ev_d1 = torch.tensor([0, 1], dtype=torch.long)
+    sh_d1 = _robust_shrunk_hier_core(
+        r_d1, d0_d1, c_obs_d1, f_obs_d1, c_ev_d1, f_ev_d1,
+        0.150, 0.060, 0.070, "student_t", 3.5, 0.45, 0.55, 0.04, 8,
+        core_min_obs=3, asym_guard=True,
+    )
+    assert float(sh_d1[1]) < float(sh_d1[0]), f"Case D1 guard failed: crashed C1 ({sh_d1[1]:.4f}) vaulted over C0 ({sh_d1[0]:.4f})"
+
+    # Case D2: all obs in 1 Core C0 -> drop shifts unobserved C1 down equally; rise clamps C1 to 0.0
+    r_d2_drop = torch.full((6,), -0.40, dtype=torch.float64)
+    r_d2_rise = torch.full((6,), +0.40, dtype=torch.float64)
+    c_obs_d2 = torch.zeros(6, dtype=torch.long)
+    f_obs_d2 = torch.zeros(6, dtype=torch.long)
+    sh_d2_drop = _robust_shrunk_hier_core(
+        r_d2_drop, d0_d1[:6], c_obs_d2, f_obs_d2, c_ev_d1, f_ev_d1,
+        0.150, 0.060, 0.070, "student_t", 3.5, 0.45, 0.55, 0.04, 8,
+        core_min_obs=3, asym_guard=True,
+    )
+    sh_d2_rise = _robust_shrunk_hier_core(
+        r_d2_rise, d0_d1[:6], c_obs_d2, f_obs_d2, c_ev_d1, f_ev_d1,
+        0.150, 0.060, 0.070, "student_t", 3.5, 0.45, 0.55, 0.04, 8,
+        core_min_obs=3, asym_guard=True,
+    )
+    assert abs(float(sh_d2_drop[0]) - float(sh_d2_drop[1])) < 1e-6 and float(sh_d2_drop[1]) < -0.25
+    assert float(sh_d2_rise[0]) > 0.25 and abs(float(sh_d2_rise[1])) < 1e-6
+    print(
+        f"  [PASS] Test 3D (Asymmetric D1/D2 guards): D1 C0={float(sh_d1[0]):+.3f} > C1_crash={float(sh_d1[1]):+.3f}; "
+        f"D2 drop=({float(sh_d2_drop[0]):+.3f},{float(sh_d2_drop[1]):+.3f}), rise=({float(sh_d2_rise[0]):+.3f},{float(sh_d2_rise[1]):+.3f})"
+    )
+
+    # Test 3E: tau2(1)==inf, sb >= sb_min floor, and eval drift consistency (beta(n) != 0)
+    dn_chk = DriftNoiseConfig(beta0=0.20, beta1=0.04, sigma_obs=0.179, tau_gamma=0.534)
+    t2_chk = dn_chk.tau2_torch(torch.tensor([1.0, 2.0, 16.0]))
+    assert torch.isinf(t2_chk[0]) and torch.isfinite(t2_chk[1]) and abs(float(t2_chk[1]) - 0.179 ** 2) < 1e-6
+    fh_sb = FactorHead(in_ch=8, dim=2, arch="pooled_mlp", pooled_input=True, tail="mixture", sb_min=0.45, init_sb=0.55)
+    with torch.no_grad():
+        fh_sb.raw_sb.fill_(-100.0)
+    assert float(fh_sb.sb.detach()) >= 0.45 - 1e-6, f"sb floor violated: {float(fh_sb.sb.detach())}"
+
+    # Synthetic zero-residual dataset with pure visit drift Q = inv(g(v0) + beta(n))
+    tf_chk = ValueTransform("logit", clip_eps=0.01)
+    n_syn = 24
+    v0_syn = np.linspace(0.3, 0.7, n_syn, dtype=np.float32)
+    vis_syn = np.linspace(16.0, 256.0, n_syn, dtype=np.float32)
+    bt_syn = dn_chk.beta_torch(torch.from_numpy(vis_syn)).numpy()
+    q_syn = tf_chk.inv_np(tf_chk.fwd_np(v0_syn) + bt_syn)
+    ds_syn = FactorDataset(
+        feats=torch.zeros((n_syn, 8), dtype=torch.float32),
+        e_base=np.zeros(n_syn, dtype=np.float32),
+        z_e=np.zeros(n_syn, dtype=np.float32),
+        v0=v0_syn, q=q_syn, visits=vis_syn,
+        core_id=np.arange(n_syn, dtype=np.int32) % 3,
+        f_id=np.arange(n_syn, dtype=np.int32) % 2,
+        root_off=np.array([0, n_syn], dtype=np.int64),
+        root_q=np.array([0.5], dtype=np.float32),
+        feat_mode="t2_y", pooled=True,
+    )
+    fh_zero = FactorHead(in_ch=8, dim=2, arch="pooled_mlp", pooled_input=True, tail="student_t", core_etf=True, root_etf=True)
+    with torch.no_grad():
+        for p in fh_zero.mlp.parameters():
+            p.zero_()
+    ev_drift = evaluate_factor_model(
+        fh_zero, ds_syn, tf_chk, dn_chk, torch.device("cpu"),
+        eval_min_visits=16.0, random_ks=(8,), puct_ks=(), verbose=False,
+    )
+    for m_chk in ("root_mean", "core_mean", "factor_head"):
+        mse_chk = ev_drift["random_k"]["8"][m_chk]["mse"]
+        assert mse_chk < 1e-10, f"Eval drift consistency failed for {m_chk}: MSE={mse_chk}"
+    print(f"  [PASS] Test 3E (tau2(1)=inf, sb_min=0.45 floor, eval drift consistency MSE < 1e-10)")
+
     # ------------------------------------------------------------------
     # Test 4: 1-Epoch CPU Smoke Run on 20 Real gen1468/t1e Roots
     # ------------------------------------------------------------------
@@ -2536,8 +2844,8 @@ def run_unit_tests(model_dir: Optional[str] = None, smoke_data: Optional[str] = 
         dumped = json.load(open(tmp_json))
         assert len(dumped["cases"]) > 0, "dump-cases exported 0 cases"
         c0 = dumped["cases"][0]
-        assert "root_active" in c0 and "trajectories" in c0 and len(c0["children"]) > 0
-        print(f"  [PASS] Test 4C (eval + dump-cases): {len(dumped['cases'])} cases exported cleanly ({time.time() - t0:.1f}s total)")
+        assert "root_active" in c0 and "trajectories" in c0 and "source" in c0 and len(c0["children"]) > 0
+        print(f"  [PASS] Test 4C (eval + dump-cases): {len(dumped['cases'])} cases exported cleanly (src={c0['source']}, {time.time() - t0:.1f}s total)")
     finally:
         if os.path.exists(tmp_json):
             os.remove(tmp_json)
@@ -2552,9 +2860,9 @@ def run_unit_tests(model_dir: Optional[str] = None, smoke_data: Optional[str] = 
 def _add_common_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--transform", choices=["v", "logit", "probit"], default="logit")
     p.add_argument("--clip-eps", type=float, default=0.01)
-    p.add_argument("--tail", choices=["gauss", "student_t", "mixture"], default="mixture")
-    p.add_argument("--nu", type=float, default=4.0, help="Student-t degrees of freedom")
-    p.add_argument("--em-steps", type=int, default=4, help="EM/IRLS inner steps for student_t / mixture")
+    p.add_argument("--tail", choices=["gauss", "student_t", "mixture"], default="student_t")
+    p.add_argument("--nu", type=float, default=3.5, help="Student-t degrees of freedom (calibrated #445 default 3.5)")
+    p.add_argument("--em-steps", type=int, default=8, help="Max EM/IRLS inner steps with 1e-5 early-exit convergence")
     p.add_argument("--dim", type=int, default=4, help="Latent factor dimension d")
     p.add_argument("--arch", choices=["conv3x3_pool", "pooled_mlp"], default="conv3x3_pool")
     p.add_argument("--hidden", type=int, default=64)
@@ -2565,21 +2873,24 @@ def _add_common_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--energy-lam", type=float, default=None, help="Energy anchor weight in transformed space")
     p.add_argument("--fix-energy-lam", action="store_true", help="Keep --energy-lam fixed instead of learning it")
     p.add_argument("--mixture-global-p", action="store_true", help="Use global blunder prob p instead of per-child head")
-    p.add_argument("--init-p", type=float, default=0.05)
+    p.add_argument("--init-p", type=float, default=0.04)
     p.add_argument("--init-s", type=float, default=None)
     p.add_argument("--s-min", type=float, default=None)
     p.add_argument("--s-max", type=float, default=None)
     p.add_argument("--mix-mu-b", type=float, default=None)
     p.add_argument("--mix-sb", type=float, default=None)
+    p.add_argument("--mix-sb-min", type=float, default=None, help="Minimum floor on mixture S_b (default 0.45 in logit)")
     p.add_argument("--fix-blunder-params", action="store_true")
     p.add_argument("--sigma-core", type=float, default=None)
     p.add_argument("--sigma-root", type=float, default=None)
     p.add_argument("--fix-etf-scales", action="store_true")
     p.add_argument("--drift-beta", type=str, default="0.0", help="Visit drift beta0[,beta1,beta2,gamma_b]")
     p.add_argument("--drift-table", type=str, default=None, help="Optional JSON [[n, beta], ...] visit drift table")
-    p.add_argument("--sigma-obs", type=float, default=None)
-    p.add_argument("--tau-gamma", type=float, default=0.5)
+    p.add_argument("--sigma-obs", type=float, default=None, help="Obs noise sigma_obs (calibrated #445 default 0.179 logit)")
+    p.add_argument("--tau-gamma", "--gamma", dest="tau_gamma", type=float, default=0.534, help="Noise decay exponent (calibrated #445 default 0.534)")
     p.add_argument("--prior-scale", type=float, default=1.0, help="Prior precision multiplier alpha on theta_s")
+    p.add_argument("--core-min-obs", type=int, default=3, help="Asymmetric Case D1 core_min threshold on positive eta_core")
+    p.add_argument("--no-asym-guard", action="store_true", help="Disable Case D1/D2 asymmetric guards during eval")
 
 
 def _build_transform_and_dn(args: argparse.Namespace) -> Tuple[ValueTransform, DriftNoiseConfig, Dict[str, float]]:
@@ -2656,6 +2967,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     p_tr.add_argument("--save-ckpt", type=str, default=None)
     p_tr.add_argument("--dump-cases", type=str, default=None)
     p_tr.add_argument("--dump-cases-n", type=int, default=24)
+    p_tr.add_argument("--dump-sources", type=str, default=None, help="Comma-separated chunk#grp substrings to pin in --dump-cases")
     p_tr.add_argument("--device", type=str, default="auto")
     p_tr.add_argument("--seed", type=int, default=0)
 
@@ -2671,8 +2983,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     p_ev.add_argument("--energy-v-lam", type=float, default=0.035)
     p_ev.add_argument("--prior-scale", type=float, default=None)
     p_ev.add_argument("--em-steps", type=int, default=None)
+    p_ev.add_argument("--core-min-obs", type=int, default=3)
+    p_ev.add_argument("--no-asym-guard", action="store_true")
     p_ev.add_argument("--dump-cases", type=str, default=None)
     p_ev.add_argument("--dump-cases-n", type=int, default=24)
+    p_ev.add_argument("--dump-sources", type=str, default=None, help="Comma-separated chunk#grp substrings to pin in --dump-cases")
     p_ev.add_argument("--device", type=str, default="auto")
     p_ev.add_argument("--seed", type=int, default=777)
 
@@ -2702,8 +3017,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             max_roots_per_gen=args.max_roots_per_gen,
             min_total_visits=args.min_total_visits,
             min_ver_kids=args.min_ver_kids,
-            min_kid_visits=args.min_kid_visits,
-            max_kids_per_root=args.max_kids_per_root,
+            min_kid_visits=1.0,
+            max_kids_per_root=None,
             core_mode=args.core_mode,
             seed=args.seed,
         )
@@ -2714,6 +3029,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             batch_kids=args.batch_kids,
             lview_v2=lview_v2,
             keep_raw=args.keep_raw,
+            save_min_visits=args.min_kid_visits,
+            save_max_kids=args.max_kids_per_root,
+            seed=args.seed,
         )
         ds.save(args.out, include_raw=args.keep_raw)
         gb = ds.feats.numel() * ds.feats.element_size() / (1024 ** 3)
@@ -2739,13 +3057,15 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 args.train_data,
                 max_roots=args.max_train_roots,
                 min_ver_kids=4,
-                min_kid_visits=args.min_train_visits,
-                max_kids_per_root=args.max_train_kids,
+                min_kid_visits=1.0,
+                max_kids_per_root=None,
                 core_mode=args.core_mode,
                 seed=args.seed,
             )
             train_ds = extract_features_dataset(
-                raw_tr, trunk, t2, dev, feat_mode=args.feat_mode, pool_only=args.pool_only, lview_v2=lview_v2
+                raw_tr, trunk, t2, dev, feat_mode=args.feat_mode, pool_only=args.pool_only,
+                lview_v2=lview_v2, save_min_visits=args.min_train_visits,
+                save_max_kids=args.max_train_kids, seed=args.seed,
             )
 
         if args.val_cache:
@@ -2786,6 +3106,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             init_p=args.init_p,
             init_mu_b=defs["mu_b"] if args.mix_mu_b is None else args.mix_mu_b,
             init_sb=defs["sb"] if args.mix_sb is None else args.mix_sb,
+            sb_min=defs["sb_min"] if args.mix_sb_min is None else args.mix_sb_min,
             learn_blunder_params=not args.fix_blunder_params,
             core_etf=args.core_etf,
             root_etf=args.root_etf,
@@ -2843,9 +3164,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 eval_min_visits=args.eval_min_visits,
                 puct_order=args.puct_order,
                 energy_v_lam=args.energy_v_lam,
+                core_min_obs=args.core_min_obs,
+                asym_guard=not args.no_asym_guard,
                 seed=args.seed + 777,
                 dump_cases_path=args.dump_cases,
                 dump_cases_n=args.dump_cases_n,
+                dump_sources=args.dump_sources.split(",") if args.dump_sources else None,
                 verbose=True,
             )
         return
@@ -2893,6 +3217,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             init_p=float(tr_args.init_p),
             init_mu_b=defs["mu_b"] if tr_args.mix_mu_b is None else tr_args.mix_mu_b,
             init_sb=defs["sb"] if tr_args.mix_sb is None else tr_args.mix_sb,
+            sb_min=defs["sb_min"] if getattr(tr_args, "mix_sb_min", None) is None else tr_args.mix_sb_min,
             core_etf=bool(tr_args.core_etf),
             root_etf=bool(tr_args.root_etf),
             anchor_energy=bool(tr_args.anchor_energy),
@@ -2908,9 +3233,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             eval_min_visits=args.eval_min_visits,
             puct_order=args.puct_order,
             energy_v_lam=args.energy_v_lam,
+            core_min_obs=args.core_min_obs,
+            asym_guard=not args.no_asym_guard,
             seed=args.seed,
             dump_cases_path=args.dump_cases,
             dump_cases_n=args.dump_cases_n,
+            dump_sources=args.dump_sources.split(",") if args.dump_sources else None,
             verbose=True,
         )
 
