@@ -634,6 +634,7 @@ def woodbury_mixture_root(
     prior_scale: float = 1.0,
     em_steps: int = 8,
     tol: float = 1e-5,
+    left_only: bool = False,
 ) -> WoodburyResult:
     """Left-skewed 2-component Normal + Blunder mixture via converged EM inner loop.
 
@@ -644,6 +645,9 @@ def woodbury_mixture_root(
     Exact E-step computes posterior blunder prob gamma_c = P(blunder | r_c).
     Exact M-step solves Woodbury with mixture precision lam_c = (1-gamma_c)/d0_c + gamma_c/d1_c
     and blunder-mean-adjusted target e_eff_c = e_c + ((gamma_c / d1_c) / lam_c) * mu_b.
+    When `left_only=True` (#482/#484/#485): gate blunder responsibility strictly to negative
+    residuals (`gamma_c = 0` when `r_c >= 0`) and use pure variance inflation (`e_eff_c = e_c`,
+    zero `+mu_b` mean addback) so positive tactical gems are never flagged or flipped.
     `logdet_H` uses the positive-definite EM-weighted curvature surrogate. As p_c -> 0, reduces
     identically to `woodbury_gauss_root`.
     """
@@ -661,7 +665,7 @@ def woodbury_mixture_root(
     p = torch.sigmoid(logit_p_v)
 
     half_log2pi = 0.5 * math.log(2.0 * math.pi)
-    gamma = p.detach().clone()
+    gamma = torch.zeros(m, device=dev, dtype=dtype) if left_only else p.detach().clone()
 
     # Exact EM inner loop with early-exit convergence check (no artificial hard thresholds!)
     with torch.no_grad():
@@ -682,12 +686,13 @@ def woodbury_mixture_root(
             lam1 = gamma / d1_d
             lam_eff = (lam0 + lam1).clamp(min=1e-8)
             d_eff = 1.0 / lam_eff
-            e_eff = e_d + (lam1 / lam_eff) * mub_d
+            e_eff = e_d if left_only else (e_d + (lam1 / lam_eff) * mub_d)
             res_it = woodbury_gauss_root(e_eff, W_d, d_eff, core_id, sc_d, sr_d, prior_scale)
             r = e_d - res_it.f_hat
             l0 = l1mp_d - half_log2pi - 0.5 * torch.log(d0_d) - 0.5 * (r * r) / d0_d
             l1 = lp_d - half_log2pi - 0.5 * torch.log(d1_d) - 0.5 * ((r + mub_d) ** 2) / d1_d
-            gamma = torch.sigmoid(l1 - l0)
+            gamma_raw = torch.sigmoid(l1 - l0)
+            gamma = torch.where(r < 0.0, gamma_raw, torch.zeros_like(gamma_raw)) if left_only else gamma_raw
             if prev_theta is not None:
                 th_diff = float((res_it.theta_hat - prev_theta).abs().max().item()) if res_it.theta_hat.numel() > 0 else 0.0
                 et_diff = (
@@ -705,7 +710,7 @@ def woodbury_mixture_root(
     lam1 = gamma / d1
     lam_eff = (lam0 + lam1).clamp(min=1e-8)
     d_eff = 1.0 / lam_eff
-    e_eff = e + (lam1 / lam_eff) * mu_b
+    e_eff = e if left_only else (e + (lam1 / lam_eff) * mu_b)
     res = woodbury_gauss_root(e_eff, W, d_eff, core_id, sigma_core, sigma_root, prior_scale)
 
     # Exact marginal log-mixture likelihood + Gaussian prior + Laplace log-det integral
@@ -713,7 +718,8 @@ def woodbury_mixture_root(
     l0 = log_1mp - half_log2pi - 0.5 * torch.log(d0) - 0.5 * (r * r) / d0
     l1 = log_p - half_log2pi - 0.5 * torch.log(d1) - 0.5 * ((r + mu_b) ** 2) / d1
     log_p_e = torch.logaddexp(l0, l1).sum()
-    gamma_final = torch.sigmoid((l1 - l0).detach())
+    gamma_raw_f = torch.sigmoid((l1 - l0).detach())
+    gamma_final = torch.where(r.detach() < 0.0, gamma_raw_f, torch.zeros_like(gamma_raw_f)) if left_only else gamma_raw_f
 
     has_root = sigma_root is not None and float(sigma_root.detach()) > 0.0
     p_diag = _prior_prec_diag(res.theta_hat.shape[0], has_root, prior_scale, dev, dtype)
@@ -810,6 +816,7 @@ class FactorHead(nn.Module):
         anchor_energy: bool = False,
         energy_lam: float = 0.032,
         learn_energy_lam: bool = False,
+        scalar_b: bool = False,
         n_board: int = 7,
     ):
         super().__init__()
@@ -826,9 +833,12 @@ class FactorHead(nn.Module):
         self.core_etf = bool(core_etf)
         self.root_etf = bool(root_etf)
         self.anchor_energy = bool(anchor_energy)
+        self.scalar_b = bool(scalar_b)
 
         self.per_child_p = (tail == "mixture") and (not self.global_p)
-        out_dim = 2 + self.dim + (1 if self.per_child_p else 0)
+        self._s_idx = 0 if self.scalar_b else 1
+        self._w_idx = 1 if self.scalar_b else 2
+        out_dim = (1 if self.scalar_b else 2) + self.dim + (1 if self.per_child_p else 0)
         cells = n_board * n_board
 
         if arch == "conv3x3_pool":
@@ -877,11 +887,17 @@ class FactorHead(nn.Module):
         nn.init.zeros_(last.weight)
         nn.init.zeros_(last.bias)
         if self.dim > 0:
-            nn.init.normal_(last.weight[2 : 2 + self.dim], mean=0.0, std=0.02 / math.sqrt(self.dim))
-        last.bias.data[1] = math.log(max(init_s, 1e-4))
+            nn.init.normal_(last.weight[self._w_idx : self._w_idx + self.dim], mean=0.0, std=0.02 / math.sqrt(self.dim))
+        last.bias.data[self._s_idx] = math.log(max(init_s, 1e-4))
         init_lp = math.log(max(init_p, 1e-4) / max(1.0 - init_p, 1e-4))
         if self.per_child_p:
-            last.bias.data[2 + self.dim] = init_lp
+            last.bias.data[self._w_idx + self.dim] = init_lp
+
+        # Only register `global_b` when `scalar_b=True` to preserve 100% state_dict backward compatibility!
+        if self.scalar_b:
+            self.global_b = nn.Parameter(torch.zeros(()))
+        else:
+            self.global_b = None
 
         # Global mixture / ETF / energy anchor scalars
         self.global_logit_p = nn.Parameter(torch.tensor(init_lp), requires_grad=(tail == "mixture" and self.global_p))
@@ -944,12 +960,15 @@ class FactorHead(nn.Module):
             feat = torch.cat([x.mean(dim=(2, 3)), x.amax(dim=(2, 3))], dim=1)
 
         out = self.mlp(feat)
-        b_c = out[:, 0]
-        ln_s_c = out[:, 1].clamp(self.ln_s_min, self.ln_s_max)
+        if self.scalar_b and self.global_b is not None:
+            b_c = self.global_b.expand(out.shape[0])
+        else:
+            b_c = out[:, 0]
+        ln_s_c = out[:, self._s_idx].clamp(self.ln_s_min, self.ln_s_max)
         s_c = torch.exp(ln_s_c)
-        w_c = out[:, 2 : 2 + self.dim] if self.dim > 0 else out.new_zeros((out.shape[0], 0))
+        w_c = out[:, self._w_idx : self._w_idx + self.dim] if self.dim > 0 else out.new_zeros((out.shape[0], 0))
         if self.per_child_p:
-            logit_p_c = out[:, 2 + self.dim].clamp(-6.0, -0.4)
+            logit_p_c = out[:, self._w_idx + self.dim].clamp(-6.0, -0.4)
         else:
             logit_p_c = self.global_logit_p.clamp(-6.0, -0.4).expand(out.shape[0])
         return b_c, w_c, s_c, logit_p_c
@@ -1580,6 +1599,7 @@ def _solve_root_objective(
     nu: float,
     em_steps: int,
     prior_scale: float,
+    mix_left_only: bool = False,
 ) -> WoodburyResult:
     s2 = s_c * s_c
     d0 = s2 + tau2
@@ -1594,7 +1614,8 @@ def _solve_root_objective(
     if tail == "mixture":
         return woodbury_mixture_root(
             e, w_c, s2, tau2, logit_p_c, model.mu_b, model.sb,
-            core_id=cid, sigma_core=sc, sigma_root=sr, prior_scale=prior_scale, em_steps=em_steps,
+            core_id=cid, sigma_core=sc, sigma_root=sr, prior_scale=prior_scale,
+            em_steps=em_steps, left_only=mix_left_only,
         )
     raise ValueError(f"Unknown tail: {tail}")
 
@@ -1609,11 +1630,13 @@ def train_factor_model(
     batch_roots: int = 16,
     lr: float = 2e-3,
     wd: float = 1e-4,
-    w_reg: float = 1e-3,
+    w_reg: float = 0.0,
+    b_reg: float = 0.0,
     loo_weight: float = 0.0,
-    nu: float = 4.0,
-    em_steps: int = 4,
+    nu: float = 3.5,
+    em_steps: int = 8,
     prior_scale: float = 1.0,
+    mix_left_only: bool = False,
     min_train_visits: float = 4.0,
     max_train_kids: int = 128,
     min_kids_per_root: int = 4,
@@ -1711,6 +1734,7 @@ def train_factor_model(
                     nu=nu,
                     em_steps=em_steps,
                     prior_scale=prior_scale,
+                    mix_left_only=mix_left_only,
                 )
                 loss_nll = loss_nll + res.nll_mean
                 if loo_weight > 0.0:
@@ -1728,6 +1752,9 @@ def train_factor_model(
             loss_nll = loss_nll / n_g
             loss_loo = loss_loo / n_g
             reg_term = w_reg * (w_c * w_c).mean() if (w_reg > 0.0 and model.dim > 0) else x_b.new_zeros(())
+            if b_reg > 0.0 and not model.scalar_b:
+                b_centered = b_c - b_c.mean()
+                reg_term = reg_term + b_reg * (b_centered * b_centered).mean()
             loss = loss_nll + loo_weight * loss_loo + reg_term
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
@@ -1748,6 +1775,7 @@ def train_factor_model(
             val_nll = compute_dataset_nll(
                 model, val_ds, transform, dn_cfg, dev,
                 nu=nu, em_steps=em_steps, prior_scale=prior_scale,
+                mix_left_only=mix_left_only,
                 min_visits=min_train_visits, max_kids=max_train_kids,
             )
             history["val_nll"].append(val_nll)
@@ -1755,11 +1783,13 @@ def train_factor_model(
         if verbose:
             extras = []
             if model.root_etf and model.sigma_root is not None:
-                extras.append(f"s_root={float(model.sigma_root):.3f}")
+                extras.append(f"s_root={float(model.sigma_root.detach()):.3f}")
             if model.core_etf and model.sigma_core is not None:
-                extras.append(f"s_core={float(model.sigma_core):.3f}")
+                extras.append(f"s_core={float(model.sigma_core.detach()):.3f}")
             if model.tail == "mixture":
-                extras.append(f"mu_b={float(model.mu_b):.3f} sb={float(model.sb):.3f}")
+                extras.append(f"mu_b={float(model.mu_b.detach()):.3f} sb={float(model.sb.detach()):.3f}")
+            if model.scalar_b and model.global_b is not None:
+                extras.append(f"b0={float(model.global_b.detach()):+.3f}")
             val_str = f" val_nll={val_nll:.4f}" if math.isfinite(val_nll) else ""
             print(
                 f"[ep {ep:02d}/{epochs}] train_nll={mean_nll:.4f} loo={mean_loo:.4f}{val_str} "
@@ -1778,9 +1808,10 @@ def compute_dataset_nll(
     transform: ValueTransform,
     dn_cfg: DriftNoiseConfig,
     dev: torch.device,
-    nu: float = 4.0,
-    em_steps: int = 4,
+    nu: float = 3.5,
+    em_steps: int = 8,
     prior_scale: float = 1.0,
+    mix_left_only: bool = False,
     min_visits: float = 4.0,
     max_kids: int = 256,
 ) -> float:
@@ -1812,6 +1843,7 @@ def compute_dataset_nll(
         res = _solve_root_objective(
             model, e, w_c, s_c, lp_c, t2, cid,
             tail=model.tail, nu=nu, em_steps=em_steps, prior_scale=prior_scale,
+            mix_left_only=mix_left_only,
         )
         tot_nll += float(res.nll_mean)
         n_g += 1
@@ -1832,6 +1864,7 @@ def _robust_shrunk_root_mean(
     sb: float,
     p_blunder: float,
     em_steps: int,
+    mix_left_only: bool = False,
 ) -> float:
     """0-NN shrunk robust per-root mean shift."""
     W0 = r_obs.new_zeros((len(r_obs), 0))
@@ -1850,6 +1883,7 @@ def _robust_shrunk_root_mean(
         res = woodbury_mixture_root(
             r_obs, W0, s2, tau2, lp, r_obs.new_tensor(mu_b), r_obs.new_tensor(sb),
             core_id=None, sigma_core=None, sigma_root=sr, em_steps=em_steps,
+            left_only=mix_left_only,
         )
     return float(res.theta_hat[0].item()) * sigma_root
 
@@ -1872,6 +1906,7 @@ def _robust_shrunk_hier_core(
     em_steps: int,
     core_min_obs: int = 3,
     asym_guard: bool = True,
+    mix_left_only: bool = False,
 ) -> torch.Tensor:
     """0-NN hierarchical Root + Fates(F) + Core(FC) robust Bayesian shrinkage
     with optional asymmetric Case D1/D2 guard (#451, #453)."""
@@ -1887,7 +1922,8 @@ def _robust_shrunk_hier_core(
     # unidentifiable -> eta_core = eta_f = 0, observed Core gets theta_root, unobserved gets min(theta_root, 0).
     if asym_guard and n_obs_cores < 2:
         root_sh = _robust_shrunk_root_mean(
-            r_obs, d0_obs, sigma_root, tail, nu, mu_b, sb, p_blunder, em_steps
+            r_obs, d0_obs, sigma_root, tail, nu, mu_b, sb, p_blunder, em_steps,
+            mix_left_only=mix_left_only,
         )
         pred = torch.full((m_all,), min(root_sh, 0.0), device=dev, dtype=dtype)
         if n_obs_cores == 1:
@@ -1915,6 +1951,7 @@ def _robust_shrunk_hier_core(
             torch.tensor(mu_b, device=dev, dtype=dtype),
             torch.tensor(sb, device=dev, dtype=dtype),
             core_id=inv_c, sigma_core=sc, sigma_root=sr, em_steps=em_steps,
+            left_only=mix_left_only,
         )
 
     # Map predictions onto eval children with Case D1 asymmetric core_min guard (#453)
@@ -2013,8 +2050,12 @@ def evaluate_factor_model(
     puct_ks: Sequence[int] = (5, 10, 20, 40),
     puct_order: str = "energy",
     energy_v_lam: float = 0.035,
+    puct_energy_w: float = 0.035,
     core_min_obs: int = 3,
     asym_guard: bool = True,
+    mix_left_only: bool = False,
+    eval_zero_b: bool = False,
+    n_boot: int = 2000,
     seed: int = 1234,
     dump_cases_path: Optional[str] = None,
     dump_cases_n: int = 24,
@@ -2023,6 +2064,8 @@ def evaluate_factor_model(
 ) -> Dict[str, dict]:
     """Comprehensive strict out-of-sample evaluation across Random-k and PUCT-order protocols."""
     b_all, w_all, s_all, lp_all = predict_all_heads(model, val_ds, dev)
+    if eval_zero_b:
+        b_all = np.zeros_like(b_all)
     g_v0_all = transform.fwd_np(val_ds.v0)
     g_q_all = transform.fwd_np(val_ds.q)
     beta_all = dn_cfg.beta_torch(torch.from_numpy(val_ds.visits)).numpy()
@@ -2090,7 +2133,8 @@ def evaluate_factor_model(
 
         # (b) shrunk robust root mean
         root_shift = _robust_shrunk_root_mean(
-            r_obs, d0_obs, base_sr, model.tail, nu, base_mub, base_sb, base_p, em_steps
+            r_obs, d0_obs, base_sr, model.tail, nu, base_mub, base_sb, base_p, em_steps,
+            mix_left_only=mix_left_only,
         )
         pred_root = transform.inv_np(gv0_g[eval_local] + root_shift + bt_eval)
 
@@ -2098,14 +2142,14 @@ def evaluate_factor_model(
         core_shift_eval = _robust_shrunk_hier_core(
             r_obs, d0_obs, cid_obs, fid_obs, cid_eval, fid_eval,
             base_sr, base_sf, base_sc, model.tail, nu, base_mub, base_sb, base_p, em_steps,
-            core_min_obs=core_min_obs, asym_guard=asym_guard,
+            core_min_obs=core_min_obs, asym_guard=asym_guard, mix_left_only=mix_left_only,
         ).numpy()
         pred_core = transform.inv_np(gv0_g[eval_local] + core_shift_eval + bt_eval)
 
-        # (d) raw v0 + 0.035 * z_C(E)
+        # (d) raw v0 + energy_v_lam * z_C(E)
         pred_energy = np.clip(v0_g[eval_local] + energy_v_lam * ze_g[eval_local], 0.0, 1.0)
 
-        # (c+d) Core-mean + 0.035 * z_C(E)
+        # (c+d) Core-mean + energy_v_lam * z_C(E)
         pred_core_energy = np.clip(pred_core + energy_v_lam * ze_g[eval_local], 0.0, 1.0)
 
         # (e) Our FactorHead (strictly conditioned on obs_local only!)
@@ -2146,6 +2190,7 @@ def evaluate_factor_model(
                 core_id=(inv_c if use_core_here else None),
                 sigma_core=(sc_t if use_core_here else None),
                 sigma_root=sr_t, prior_scale=prior_scale, em_steps=em_steps,
+                left_only=mix_left_only,
             )
 
         # Apply asymmetric D1/D2 guard to FactorHead's hierarchical (root, core) components
@@ -2232,10 +2277,10 @@ def evaluate_factor_model(
                 agg[m].append(_ranking_metrics(preds[m], true_q))
             n_roots_used += 1
 
-        results["random_k"][str(k)] = _summarize_agg(agg, n_roots_used)
+        results["random_k"][str(k)] = _summarize_agg(agg, n_roots_used, n_boot=n_boot, seed=seed + k)
 
     # ------------------------------------------------------------------
-    # Protocol 2: Realistic PUCT-order arrival (reveal top-k by v0 or v0+0.035 z_C(E))
+    # Protocol 2: Realistic PUCT-order arrival (reveal top-k by v0 or v0+puct_energy_w*z_C(E))
     # ------------------------------------------------------------------
     dump_candidates: List[Tuple[float, int, dict]] = []
     for k in puct_ks:
@@ -2253,7 +2298,7 @@ def evaluate_factor_model(
             if puct_order == "v0":
                 score_init = v0_g[cand]
             else:
-                score_init = v0_g[cand] + energy_v_lam * ze_g[cand]
+                score_init = v0_g[cand] + puct_energy_w * ze_g[cand]
             ord_c = cand[np.argsort(-score_init)]
             obs_loc = ord_c[:k]
             rem_loc = ord_c[k:]
@@ -2279,10 +2324,10 @@ def evaluate_factor_model(
                 max_gam = max(diag["gamma_blunder"]) if diag["gamma_blunder"] else 0.0
                 dump_candidates.append((reg_gain, g, {"k": k, "obs": obs_loc, "eval": eval_loc, "preds": preds, "diag": diag, "metrics": rm_by_m, "max_gam": max_gam}))
 
-        results["puct_order"][str(k)] = _summarize_agg(agg, n_roots_used)
+        results["puct_order"][str(k)] = _summarize_agg(agg, n_roots_used, n_boot=n_boot, seed=seed + 1000 + k)
 
     if verbose:
-        _print_eval_tables(results, methods, eval_min_visits, puct_order)
+        _print_eval_tables(results, methods, eval_min_visits, puct_order, energy_v_lam)
 
     # ------------------------------------------------------------------
     # Export detailed case JSON for @factor-cases
@@ -2340,7 +2385,7 @@ def evaluate_factor_model(
             v0_g = val_ds.v0[lo:hi]
             ze_g = val_ds.z_e[lo:hi]
             cand = np.flatnonzero(vis >= 2.0)
-            score_init = v0_g[cand] if puct_order == "v0" else (v0_g[cand] + energy_v_lam * ze_g[cand])
+            score_init = v0_g[cand] if puct_order == "v0" else (v0_g[cand] + puct_energy_w * ze_g[cand])
             ord_c = cand[np.argsort(-score_init)]
             trajectories = {}
             for kk in puct_ks:
@@ -2418,7 +2463,11 @@ def evaluate_factor_model(
                 "core_etf": model.core_etf,
                 "root_etf": model.root_etf,
                 "anchor_energy": model.anchor_energy,
+                "scalar_b": model.scalar_b,
+                "mix_left_only": mix_left_only,
+                "eval_zero_b": eval_zero_b,
                 "energy_v_lam": energy_v_lam,
+                "puct_energy_w": puct_energy_w,
                 "puct_order": puct_order,
                 "eval_min_visits": eval_min_visits,
                 "sigma_obs": dn_cfg.sigma_obs,
@@ -2439,7 +2488,36 @@ def evaluate_factor_model(
     return results
 
 
-def _summarize_agg(agg: Dict[str, List[Dict[str, float]]], n_roots: int) -> dict:
+def _paired_bootstrap_ci(
+    vals_a: np.ndarray,
+    vals_b: np.ndarray,
+    n_boot: int = 2000,
+    seed: int = 0,
+) -> Dict[str, float]:
+    """Paired bootstrap 95% CI on mean(vals_a - vals_b), filtering non-finite pairs."""
+    a = np.asarray(vals_a, dtype=np.float64)
+    b = np.asarray(vals_b, dtype=np.float64)
+    ok = np.isfinite(a) & np.isfinite(b)
+    diff = a[ok] - b[ok]
+    n = len(diff)
+    if n == 0:
+        return {"mean": float("nan"), "lo95": float("nan"), "hi95": float("nan"), "n": 0}
+    mean_d = float(diff.mean())
+    if n == 1 or n_boot <= 0:
+        return {"mean": mean_d, "lo95": mean_d, "hi95": mean_d, "n": n}
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, n, size=(n_boot, n))
+    boot = diff[idx].mean(axis=1)
+    lo, hi = np.percentile(boot, [2.5, 97.5])
+    return {"mean": mean_d, "lo95": float(lo), "hi95": float(hi), "n": n}
+
+
+def _summarize_agg(
+    agg: Dict[str, List[Dict[str, float]]],
+    n_roots: int,
+    n_boot: int = 2000,
+    seed: int = 0,
+) -> dict:
     out: Dict[str, dict] = {"n_roots": n_roots}
     for m, rows in agg.items():
         if not rows:
@@ -2451,13 +2529,36 @@ def _summarize_agg(agg: Dict[str, List[Dict[str, float]]], n_roots: int) -> dict
             vals = vals[np.isfinite(vals)]
             res[k] = float(vals.mean()) if len(vals) > 0 else float("nan")
         out[m] = res
+
+    # Paired-bootstrap 95% CIs for (factor_head - core_mean) & (factor_plus_energy - core_plus_energy)
+    paired_ci: Dict[str, dict] = {}
+    for pair_name, ma, mb in [
+        ("factor_vs_core", "factor_head", "core_mean"),
+        ("factorE_vs_coreE", "factor_plus_energy", "core_plus_energy"),
+    ]:
+        rows_a = agg.get(ma, [])
+        rows_b = agg.get(mb, [])
+        if len(rows_a) == len(rows_b) and len(rows_a) > 0:
+            pdict = {}
+            for mi, mk in enumerate(("mse", "reg1", "reg3", "auc")):
+                va = np.array([r[mk] for r in rows_a], dtype=np.float64)
+                vb = np.array([r[mk] for r in rows_b], dtype=np.float64)
+                pdict[mk] = _paired_bootstrap_ci(va, vb, n_boot=n_boot, seed=seed + mi * 97 + (0 if ma == "factor_head" else 503))
+            paired_ci[pair_name] = pdict
+    out["paired_ci"] = paired_ci
     return out
 
 
-def _print_eval_tables(results: dict, methods: Sequence[str], eval_min_visits: float, puct_order: str) -> None:
+def _print_eval_tables(
+    results: dict,
+    methods: Sequence[str],
+    eval_min_visits: float,
+    puct_order: str,
+    energy_v_lam: float = 0.035,
+) -> None:
     for proto, label in [
-        ("random_k", f"RANDOM-k OBSERVED SIBLINGS (eval on held-out n >= {eval_min_visits:.0f})"),
-        ("puct_order", f"PUCT-ORDER ARRIVAL ({puct_order}) (eval on remaining n >= {eval_min_visits:.0f})"),
+        ("random_k", f"RANDOM-k OBSERVED SIBLINGS (eval on held-out n >= {eval_min_visits:.0f}, energy_w={energy_v_lam:.3f})"),
+        ("puct_order", f"PUCT-ORDER ARRIVAL ({puct_order}) (eval on remaining n >= {eval_min_visits:.0f}, energy_w={energy_v_lam:.3f})"),
     ]:
         print(f"\n=== {label} ===")
         for k_str, stats in results[proto].items():
@@ -2470,6 +2571,25 @@ def _print_eval_tables(results: dict, methods: Sequence[str], eval_min_visits: f
                     f"    {m:<20} {s['mse']*1e3:10.4f} {s['cmse']*1e3:11.4f} "
                     f"{s['reg1']*100:9.3f} {s['reg3']*100:9.3f} {s['ndcg5']:8.4f} {s['auc']:7.4f}"
                 )
+            pci = stats.get("paired_ci", {})
+            if pci and nr >= 2:
+                for pname, plabel in [
+                    ("factor_vs_core", "d(factor - core)    "),
+                    ("factorE_vs_coreE", "d(factor+E - core+E)"),
+                ]:
+                    pd = pci.get(pname)
+                    if not pd:
+                        continue
+                    def _fmt(key, scale, prec):
+                        c = pd[key]
+                        return f"{c['mean']*scale:+.{prec}f} [{c['lo95']*scale:+.{prec}f},{c['hi95']*scale:+.{prec}f}]"
+                    print(
+                        f"    95%CI {plabel}: "
+                        f"MSE(1e-3) {_fmt('mse', 1e3, 3)} | "
+                        f"R1% {_fmt('reg1', 100.0, 3)} | "
+                        f"R3% {_fmt('reg3', 100.0, 3)} | "
+                        f"AUC {_fmt('auc', 1.0, 4)}"
+                    )
 
 
 # ---------------------------------------------------------------------------
@@ -2742,6 +2862,39 @@ def run_unit_tests(model_dir: Optional[str] = None, smoke_data: Optional[str] = 
         assert mse_chk < 1e-10, f"Eval drift consistency failed for {m_chk}: MSE={mse_chk}"
     print(f"  [PASS] Test 3E (tau2(1)=inf, sb_min=0.45 floor, eval drift consistency MSE < 1e-10)")
 
+    # Test 3F: --mix-left-only positive-gem immunity + negative-blunder dissociation (#483/#484/#485)
+    e_pos_gem = torch.zeros(m, dtype=torch.float64)
+    e_pos_gem[0] = +1.5  # +7+ sigma positive winning tactical gem (like D3 loc[55])
+    res_m_std_pos = woodbury_mixture_root(e_pos_gem, W_syn, s2_syn, tau2_syn, lp_syn, mub_syn, sb_syn, em_steps=8, left_only=False)
+    res_m_lo_pos = woodbury_mixture_root(e_pos_gem, W_syn, s2_syn, tau2_syn, lp_syn, mub_syn, sb_syn, em_steps=8, left_only=True)
+    res_m_lo_neg = woodbury_mixture_root(e_blunder, W_syn, s2_syn, tau2_syn, lp_syn, mub_syn, sb_syn, em_steps=8, left_only=True)
+    assert float(res_m_std_pos.gamma_blunder[0]) > 0.5, "Sanity: standard 2-comp mix flags wide positive gem"
+    assert float(res_m_lo_pos.gamma_blunder[0]) == 0.0, f"mix-left-only flagged positive gem: {float(res_m_lo_pos.gamma_blunder[0])}"
+    assert float(res_m_lo_pos.theta_hat[0]) > 0.0, f"mix-left-only flipped sign on positive gem: {float(res_m_lo_pos.theta_hat[0])}"
+    assert float(res_m_lo_neg.gamma_blunder[0]) > 0.99, f"mix-left-only failed to flag -2.0 blunder: {float(res_m_lo_neg.gamma_blunder[0])}"
+    assert abs(float(res_m_lo_neg.theta_hat[0])) < 0.05, f"mix-left-only failed to dissociate -2.0 blunder: {float(res_m_lo_neg.theta_hat[0])}"
+    print(
+        f"  [PASS] Test 3F (mix-left-only): pos +1.5 gem gamma={float(res_m_lo_pos.gamma_blunder[0]):.1f} (vs std {float(res_m_std_pos.gamma_blunder[0]):.3f}), "
+        f"neg -2.0 blunder gamma={float(res_m_lo_neg.gamma_blunder[0]):.5f}, theta0={float(res_m_lo_neg.theta_hat[0]):+.4f}"
+    )
+
+    # Test 3G: --scalar-b, --b-reg, --w-reg, paired-bootstrap CI, & backward-compat checkpoint schema
+    fh_sb_only = FactorHead(
+        in_ch=8, dim=4, arch="pooled_mlp", pooled_input=True, tail="student_t",
+        s_min=0.045, init_s=0.060, scalar_b=True, core_etf=True, root_etf=True,
+    )
+    x_rand = torch.randn(16, 8)
+    b_out, w_out, s_out, _ = fh_sb_only(x_rand)
+    assert float(b_out.std().detach()) == 0.0, "scalar_b must emit identical b_0 for all kids"
+    assert float(s_out.min().detach()) >= 0.045 - 1e-6, f"s_min=0.045 violated: {float(s_out.min().detach())}"
+    # Verify scalar_b=False preserves exact legacy state_dict keys (no global_b)
+    fh_legacy = FactorHead(in_ch=8, dim=4, arch="pooled_mlp", pooled_input=True, tail="student_t", scalar_b=False)
+    assert "global_b" not in fh_legacy.state_dict()
+    assert "global_b" in fh_sb_only.state_dict()
+    ci_chk = _paired_bootstrap_ci(np.array([1.0, 2.0, 3.0, 4.0]), np.array([2.0, 3.0, 4.0, 5.0]), n_boot=500, seed=0)
+    assert abs(ci_chk["mean"] - (-1.0)) < 1e-9 and abs(ci_chk["lo95"] - (-1.0)) < 1e-9 and abs(ci_chk["hi95"] - (-1.0)) < 1e-9
+    print("  [PASS] Test 3G (scalar_b, s_min=0.045, legacy state_dict compat, paired-bootstrap CI)")
+
     # ------------------------------------------------------------------
     # Test 4: 1-Epoch CPU Smoke Run on 20 Real gen1468/t1e Roots
     # ------------------------------------------------------------------
@@ -2880,7 +3033,9 @@ def _add_common_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--mix-mu-b", type=float, default=None)
     p.add_argument("--mix-sb", type=float, default=None)
     p.add_argument("--mix-sb-min", type=float, default=None, help="Minimum floor on mixture S_b (default 0.45 in logit)")
+    p.add_argument("--mix-left-only", action="store_true", help="One-sided mixture gate: gamma=0 for r>=0, pure variance inflation (zero +mu_b addback)")
     p.add_argument("--fix-blunder-params", action="store_true")
+    p.add_argument("--scalar-b", action="store_true", help="Replace per-child static bias b_c with a single learnable global scalar b_0")
     p.add_argument("--sigma-core", type=float, default=None)
     p.add_argument("--sigma-root", type=float, default=None)
     p.add_argument("--fix-etf-scales", action="store_true")
@@ -2957,13 +3112,16 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     p_tr.add_argument("--batch-roots", type=int, default=16)
     p_tr.add_argument("--lr", type=float, default=2e-3)
     p_tr.add_argument("--wd", type=float, default=1e-4)
-    p_tr.add_argument("--w-reg", type=float, default=1e-3)
+    p_tr.add_argument("--w-reg", type=float, default=0.0, help="Explicit L2 penalty on w_c (w_reg * mean(w_c^2))")
+    p_tr.add_argument("--b-reg", type=float, default=0.0, help="L2 penalty on centered per-child bias (b_c - mean(b_c))^2")
     p_tr.add_argument("--loo-weight", type=float, default=0.0)
     p_tr.add_argument("--min-train-visits", type=float, default=4.0)
     p_tr.add_argument("--max-train-kids", type=int, default=128)
     p_tr.add_argument("--eval-min-visits", type=float, default=16.0)
     p_tr.add_argument("--puct-order", choices=["v0", "energy"], default="energy")
-    p_tr.add_argument("--energy-v-lam", type=float, default=0.035)
+    p_tr.add_argument("--energy-v-lam", "--energy-w", dest="energy_v_lam", type=float, default=0.035, help="Post-hoc z_C(E) weight for +energy eval baselines")
+    p_tr.add_argument("--puct-energy-w", type=float, default=0.035, help="z_C(E) weight used strictly for PUCT arrival ordering")
+    p_tr.add_argument("--eval-zero-b", action="store_true", help="Zero static b_c during evaluation")
     p_tr.add_argument("--save-ckpt", type=str, default=None)
     p_tr.add_argument("--dump-cases", type=str, default=None)
     p_tr.add_argument("--dump-cases-n", type=int, default=24)
@@ -2980,11 +3138,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     p_ev.add_argument("--max-val-roots", type=int, default=None)
     p_ev.add_argument("--eval-min-visits", type=float, default=16.0)
     p_ev.add_argument("--puct-order", choices=["v0", "energy"], default="energy")
-    p_ev.add_argument("--energy-v-lam", type=float, default=0.035)
+    p_ev.add_argument("--energy-v-lam", "--energy-w", dest="energy_v_lam", type=float, default=0.035, help="Post-hoc z_C(E) weight for +energy eval baselines")
+    p_ev.add_argument("--puct-energy-w", type=float, default=0.035, help="z_C(E) weight used strictly for PUCT arrival ordering")
     p_ev.add_argument("--prior-scale", type=float, default=None)
     p_ev.add_argument("--em-steps", type=int, default=None)
     p_ev.add_argument("--core-min-obs", type=int, default=3)
     p_ev.add_argument("--no-asym-guard", action="store_true")
+    p_ev.add_argument("--mix-left-only", action="store_true", help="Override mixture inference to one-sided zero-addback gate")
+    p_ev.add_argument("--eval-zero-b", action="store_true", help="Zero static b_c during evaluation (w_c-only ablation)")
     p_ev.add_argument("--dump-cases", type=str, default=None)
     p_ev.add_argument("--dump-cases-n", type=int, default=24)
     p_ev.add_argument("--dump-sources", type=str, default=None, help="Comma-separated chunk#grp substrings to pin in --dump-cases")
@@ -3116,13 +3277,15 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             anchor_energy=args.anchor_energy,
             energy_lam=defs["energy_lam"] if args.energy_lam is None else args.energy_lam,
             learn_energy_lam=(args.anchor_energy and not args.fix_energy_lam),
+            scalar_b=args.scalar_b,
             n_board=SL.N,
         )
 
         print(
             f"Training FactorHead ({model.arch}, d={model.dim}, tail={model.tail}, tf={tf.kind}, "
             f"core_etf={model.core_etf}, root_etf={model.root_etf}, anchor_e={model.anchor_energy}, "
-            f"params={sum(p.numel() for p in model.parameters()):,}) on {dev}",
+            f"scalar_b={model.scalar_b}, mix_left={args.mix_left_only}, s_min={math.exp(model.ln_s_min):.3f}, "
+            f"w_reg={args.w_reg}, b_reg={args.b_reg}, params={sum(p.numel() for p in model.parameters()):,}) on {dev}",
             flush=True,
         )
         train_factor_model(
@@ -3132,10 +3295,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             lr=args.lr,
             wd=args.wd,
             w_reg=args.w_reg,
+            b_reg=args.b_reg,
             loo_weight=args.loo_weight,
             nu=args.nu,
             em_steps=args.em_steps,
             prior_scale=args.prior_scale,
+            mix_left_only=args.mix_left_only,
             min_train_visits=args.min_train_visits,
             max_train_kids=args.max_train_kids,
             val_ds=val_ds,
@@ -3164,8 +3329,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 eval_min_visits=args.eval_min_visits,
                 puct_order=args.puct_order,
                 energy_v_lam=args.energy_v_lam,
+                puct_energy_w=args.puct_energy_w,
                 core_min_obs=args.core_min_obs,
                 asym_guard=not args.no_asym_guard,
+                mix_left_only=args.mix_left_only,
+                eval_zero_b=args.eval_zero_b,
                 seed=args.seed + 777,
                 dump_cases_path=args.dump_cases,
                 dump_cases_n=args.dump_cases_n,
@@ -3211,20 +3379,32 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             global_p=bool(tr_args.mixture_global_p),
             feat_mode=val_ds.feat_mode,
             pooled_input=val_ds.pooled,
-            init_s=defs["init_s"] if tr_args.init_s is None else tr_args.init_s,
-            s_min=defs["s_min"] if tr_args.s_min is None else tr_args.s_min,
-            s_max=defs["s_max"] if tr_args.s_max is None else tr_args.s_max,
-            init_p=float(tr_args.init_p),
-            init_mu_b=defs["mu_b"] if tr_args.mix_mu_b is None else tr_args.mix_mu_b,
-            init_sb=defs["sb"] if tr_args.mix_sb is None else tr_args.mix_sb,
+            init_s=defs["init_s"] if getattr(tr_args, "init_s", None) is None else tr_args.init_s,
+            s_min=defs["s_min"] if getattr(tr_args, "s_min", None) is None else tr_args.s_min,
+            s_max=defs["s_max"] if getattr(tr_args, "s_max", None) is None else tr_args.s_max,
+            init_p=float(getattr(tr_args, "init_p", 0.04)),
+            init_mu_b=defs["mu_b"] if getattr(tr_args, "mix_mu_b", None) is None else tr_args.mix_mu_b,
+            init_sb=defs["sb"] if getattr(tr_args, "mix_sb", None) is None else tr_args.mix_sb,
             sb_min=defs["sb_min"] if getattr(tr_args, "mix_sb_min", None) is None else tr_args.mix_sb_min,
-            core_etf=bool(tr_args.core_etf),
-            root_etf=bool(tr_args.root_etf),
-            anchor_energy=bool(tr_args.anchor_energy),
+            core_etf=bool(getattr(tr_args, "core_etf", False)),
+            root_etf=bool(getattr(tr_args, "root_etf", False)),
+            anchor_energy=bool(getattr(tr_args, "anchor_energy", False)),
+            scalar_b=bool(getattr(tr_args, "scalar_b", False)),
             n_board=int(ck_meta.get("n_board", SL.N)),
         ).to(dev)
         model.load_state_dict(ck["state_dict"])
         model.eval()
+        use_mix_left = bool(args.mix_left_only or getattr(tr_args, "mix_left_only", False))
+        val_nll = compute_dataset_nll(
+            model, val_ds, tf, dn, dev,
+            nu=float(tr_args.nu),
+            em_steps=int(tr_args.em_steps if args.em_steps is None else args.em_steps),
+            prior_scale=float(tr_args.prior_scale if args.prior_scale is None else args.prior_scale),
+            mix_left_only=use_mix_left,
+            min_visits=float(getattr(tr_args, "min_train_visits", 4.0)),
+            max_kids=int(getattr(tr_args, "max_train_kids", 128)),
+        )
+        print(f"Eval ckpt={args.ckpt} | val_nll={val_nll:.4f} | scalar_b={model.scalar_b} | mix_left_only={use_mix_left} | energy_w={args.energy_v_lam:.3f}", flush=True)
         evaluate_factor_model(
             model, val_ds, tf, dn, dev,
             nu=float(tr_args.nu),
@@ -3233,8 +3413,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             eval_min_visits=args.eval_min_visits,
             puct_order=args.puct_order,
             energy_v_lam=args.energy_v_lam,
+            puct_energy_w=args.puct_energy_w,
             core_min_obs=args.core_min_obs,
             asym_guard=not args.no_asym_guard,
+            mix_left_only=use_mix_left,
+            eval_zero_b=args.eval_zero_b,
             seed=args.seed,
             dump_cases_path=args.dump_cases,
             dump_cases_n=args.dump_cases_n,
