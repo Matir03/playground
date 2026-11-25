@@ -316,7 +316,9 @@ pub struct T1Params {
     /// Student-t degrees of freedom for `sib_reprice` IRLS blunder dissociation (`3.5` default).
     pub sib_reprice_nu: f32,
     /// Hierarchy mode for `sib_reprice`: `1` = Root-only, `2` = Root + Core `FC` (default),
-    /// `3` = Root + Fates `F` (`fates_key`) + Core `FC`.
+    /// `3` = Root + Fates `F` (`fates_key`) + Core `FC`,
+    /// `4` = Differential-only `F` + `FC` (ZERO `theta_root` block shift, `done_n <= 1` only,
+    /// evidence-tapered by `min(1, m/3)`, `±0.25` logit clamp).
     pub sib_reprice_mode: u8,
     /// Minimum visited evidence children (`done_n >= 2`) in a Core/Fates group before applying
     /// positive `eta` shift (`3` default; negative `eta` is retained for Case D1).
@@ -1220,6 +1222,7 @@ const SIB_S_ID_SQ: f64 = 0.060 * 0.060;
 const SIB_TAU2_NUM: f64 = 0.0321;
 const SIB_TAU2_GAMMA: f64 = 0.534;
 const SIB_SHIFT_CLAMP: f64 = 0.8;
+const SIB_DIFF_SHIFT_CLAMP: f64 = 0.25;
 
 #[inline]
 fn sib_logit(v: f64) -> f64 {
@@ -2912,8 +2915,15 @@ impl Tier1 {
         };
 
         let nu = f64::from(self.params.sib_reprice_nu).max(0.5);
-        let pr = 1.0 / (SIB_SIGMA_ROOT * SIB_SIGMA_ROOT);
         let mode = self.params.sib_reprice_mode;
+        // Mode 4 is strictly differential-only (`#493`/`#495`): use a flat (`pr = 0.0`) root
+        // intercept so `theta_root` absorbs 100% of any uniform shift without leaking `theta_root`
+        // shrinkage residual into `eta_f`/`eta_c` (exact zero-mean optimality `sum p*eta == 0`).
+        let pr = if mode == 4 {
+            0.0
+        } else {
+            1.0 / (SIB_SIGMA_ROOT * SIB_SIGMA_ROOT)
+        };
         let core_min = self.params.sib_reprice_core_min;
 
         let mut by_core: HashMap<u64, f64, FixedState> =
@@ -2943,7 +2953,7 @@ impl Tier1 {
                     num += lam_i * e_i;
                     den += lam_i;
                 }
-                theta_root = num / den;
+                theta_root = if den > 0.0 { num / den } else { 0.0 };
             }
         } else if mode == 2 {
             let pc = 1.0 / (SIB_SIGMA_CORE * SIB_SIGMA_CORE);
@@ -2971,7 +2981,7 @@ impl Tier1 {
                     num += (pc * inv) * r_g;
                     den += pc * s_g * inv;
                 }
-                theta_root = num / den;
+                theta_root = if den > 0.0 { num / den } else { 0.0 };
                 by_core.clear();
                 for (&ck, &(s_g, r_g)) in &stats {
                     by_core.insert(ck, (r_g - s_g * theta_root) / (pc + s_g));
@@ -3054,7 +3064,7 @@ impl Tier1 {
                     num += (pf * inv_f) * r_f;
                     den += pf * s_f * inv_f;
                 }
-                theta_root = num / den;
+                theta_root = if den > 0.0 { num / den } else { 0.0 };
                 by_fates.clear();
                 for (&fk, &(s_f, r_f)) in &f_stats {
                     by_fates.insert(fk, (r_f - s_f * theta_root) / (pf + s_f));
@@ -3069,13 +3079,21 @@ impl Tier1 {
                 }
             }
             for (&fk, eta) in by_fates.iter_mut() {
-                if fates_cnt.get(&fk).copied().unwrap_or(0) < core_min {
+                let m = fates_cnt.get(&fk).copied().unwrap_or(0);
+                if m < core_min {
                     *eta = eta.min(0.0);
+                }
+                if mode == 4 {
+                    *eta *= (f64::from(m) / 3.0).min(1.0);
                 }
             }
             for (&ck, eta) in by_core.iter_mut() {
-                if core_cnt.get(&ck).copied().unwrap_or(0) < core_min {
+                let m = core_cnt.get(&ck).copied().unwrap_or(0);
+                if m < core_min {
                     *eta = eta.min(0.0);
+                }
+                if mode == 4 {
+                    *eta *= (f64::from(m) / 3.0).min(1.0);
                 }
             }
         }
@@ -3116,6 +3134,11 @@ impl Tier1 {
                 q_base
             };
         }
+        let clamp_lim = if self.params.sib_reprice_mode == 4 {
+            SIB_DIFF_SHIFT_CLAMP
+        } else {
+            SIB_SHIFT_CLAMP
+        };
         let raw = match self.params.sib_reprice_mode {
             1 => sib.theta_root,
             2 => {
@@ -3130,6 +3153,20 @@ impl Tier1 {
                     }
                 } else {
                     sib.theta_root + sib.by_core.get(&cn.core_key).copied().unwrap_or(0.0)
+                }
+            }
+            4 => {
+                // Differential-only (`#491`/`#492`/`#493`/`#494`/`#495`): ZERO `theta_root`
+                // block shift, strictly `done_n <= 1` (zero self-feedback), tapered by `min(1, m/3)`.
+                if sib.observed_cores < 2 {
+                    0.0
+                } else {
+                    let eta_f = if cn.fates_key != 0 {
+                        sib.by_fates.get(&cn.fates_key).copied().unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                    eta_f + sib.by_core.get(&cn.core_key).copied().unwrap_or(0.0)
                 }
             }
             _ => {
@@ -3154,8 +3191,7 @@ impl Tier1 {
                 }
             }
         };
-        let shift = (f64::from(self.params.sib_reprice_scale) * raw)
-            .clamp(-SIB_SHIFT_CLAMP, SIB_SHIFT_CLAMP);
+        let shift = (f64::from(self.params.sib_reprice_scale) * raw).clamp(-clamp_lim, clamp_lim);
         if shift != 0.0 {
             sib_sigmoid(sib_logit(q_base) + shift)
         } else {
@@ -12336,6 +12372,227 @@ mod tests {
                 assert!(t_on.nodes[0].q().is_finite());
             }
         }
+    }
+
+    #[test]
+    fn tier1_sib_reprice_mode4_diff_only_and_evidence_taper() {
+        let mut rng = ChaCha8Rng::seed_from_u64(49301);
+        let pos = random_opening(8, 1.0884, &mut rng).0;
+        let st = StepState::begin(&pos, 91);
+
+        let make_synth = |params: T1Params, specs: &[(f32, f64, u32, u64, u64)]| -> Tier1 {
+            let mut t = Tier1::new(st.clone(), params);
+            t.nodes[0].n = 200;
+            for (idx, &(v0_p, q_p, n, core_key, fates_key)) in specs.iter().enumerate() {
+                let id = t.nodes.len() as u32;
+                let v0_c = 1.0 - v0_p;
+                let q_c = 1.0 - q_p;
+                t.nodes.push(T1Node {
+                    state: st.clone(),
+                    parent: 0,
+                    sink: NONE,
+                    lattice: None,
+                    terminal: None,
+                    n,
+                    w: q_c * f64::from(n),
+                    short: 0.0,
+                    frac: 1.0,
+                    children: Vec::new(),
+                    widen_done: false,
+                    found: (idx + 1) as u32,
+                    found_visit: (idx + 1) as u32,
+                    turns_found: 0,
+                    log: vec![(1, v0_c)],
+                    widening: 0,
+                    trunk: None,
+                    option: false,
+                    pending: 0,
+                    inflight: 0,
+                    chose: 0,
+                    value_pending: false,
+                    fresh_v: None,
+                    prefix: [NONE, NONE, NONE],
+                    core_key,
+                    fates_key,
+                    core_v2: None,
+                    trace: Vec::new(),
+                    pm: (n >= 2).then_some(q_c),
+                    cdf: None,
+                    bs: None,
+                    child_idx: idx as u32,
+                    pm_contrib: (0.0, 0.0),
+                    lazy_p: 0.0,
+                    lazy_pow: 0.0,
+                    cache: None,
+                    last_visit: n,
+                    compacted: false,
+                });
+                t.nodes[0].children.push(id);
+            }
+            t.root_sib_dirty = true;
+            t
+        };
+
+        let p_m4 = T1Params {
+            sib_reprice: true,
+            sib_reprice_mode: 4,
+            sib_reprice_scale: 0.35,
+            sib_reprice_core_min: 1,
+            sib_reprice_min_evidence: 1,
+            backup_p: 16.0,
+            ..T1Params::default()
+        };
+
+        // (a) Sign/perspective & differential-only check: Core 101 outperforms v0 (+0.15),
+        //     Core 202 underperforms (-0.15), unobserved Core 303 gets strictly 0.0 shift.
+        let mut t_diff = make_synth(
+            p_m4.clone(),
+            &[
+                (0.50, 0.65, 32, 101, 11),
+                (0.50, 0.65, 32, 101, 11),
+                (0.50, 0.65, 32, 101, 11),
+                (0.50, 0.35, 32, 202, 22),
+                (0.50, 0.35, 32, 202, 22),
+                (0.50, 0.35, 32, 202, 22),
+                // n=1 candidates: Core 101 (id=7), Core 202 (id=8), unobserved Core 303 (id=9)
+                (0.50, 0.50, 1, 101, 11),
+                (0.50, 0.50, 1, 202, 22),
+                (0.50, 0.50, 1, 303, 33),
+            ],
+        );
+        t_diff.ensure_root_sib(false);
+        let q_a = t_diff.root_sib_adj_q(7, 0.50);
+        let q_b = t_diff.root_sib_adj_q(8, 0.50);
+        let q_u = t_diff.root_sib_adj_q(9, 0.50);
+        assert!(q_a > 0.50, "Core A outperform must shift n=1 kid UP, got {q_a:.5}");
+        assert!(q_b < 0.50, "Core B underperform must shift n=1 kid DOWN, got {q_b:.5}");
+        assert!(
+            (q_u - 0.50).abs() < 1e-12,
+            "unobserved Core C must get strictly 0.0 shift in mode 4, got {q_u:.6}"
+        );
+
+        // (a2) Invariance to uniform theta_root: when all observed Cores shift identically (+0.15
+        //      or -0.15), centered eta_f + eta_c == 0 -> strictly 0.0 shift on all kids!
+        for q_unif in [0.65f64, 0.35f64] {
+            let mut t_unif = make_synth(
+                p_m4.clone(),
+                &[
+                    (0.50, q_unif, 32, 101, 11),
+                    (0.50, q_unif, 32, 101, 11),
+                    (0.50, q_unif, 32, 101, 11),
+                    (0.50, q_unif, 32, 202, 22),
+                    (0.50, q_unif, 32, 202, 22),
+                    (0.50, q_unif, 32, 202, 22),
+                    (0.50, 0.50, 1, 101, 11), // id=7
+                    (0.50, 0.50, 1, 303, 33), // id=8
+                ],
+            );
+            t_unif.ensure_root_sib(false);
+            let q7 = t_unif.root_sib_adj_q(7, 0.50);
+            let q8 = t_unif.root_sib_adj_q(8, 0.50);
+            assert!(
+                (q7 - 0.50).abs() < 1e-12 && (q8 - 0.50).abs() < 1e-12,
+                "uniform shift (q={q_unif}) must yield strictly 0.0 mode-4 shift (got {q7:.6}, {q8:.6})"
+            );
+        }
+
+        // (b) `#494` zero self-feedback: a single lucky done_n >= 2 kid in a Core must NOT raise
+        //     its own selection score through eta (strictly equal to q_base), AND evidence taper
+        //     `min(1, m/3)` keeps m=1 Core shift strictly smaller than m=3 Core shift while
+        //     clamping extreme scale to `[-0.25, +0.25]` logits.
+        let mut t_lucky = make_synth(
+            p_m4.clone(),
+            &[
+                (0.50, 0.72, 16, 101, 11), // id=1: single lucky evidence kid (m=1)
+                (0.50, 0.45, 16, 202, 22),
+                (0.50, 0.45, 16, 202, 22),
+                (0.50, 0.45, 16, 202, 22),
+                (0.50, 0.50, 1, 101, 11),  // id=5: n=1 cousin in m=1 Core 101
+            ],
+        );
+        t_lucky.ensure_root_sib(false);
+        assert_eq!(
+            t_lucky.root_sib_adj_q(1, 0.72).to_bits(),
+            0.72f64.to_bits(),
+            "single lucky done_n>=2 kid must NOT raise its own selection score"
+        );
+        let q_m1_cousin = t_lucky.root_sib_adj_q(5, 0.50);
+        assert!(q_m1_cousin > 0.50 && q_m1_cousin < q_a);
+        // Check `±0.25` clamp under large scale:
+        let mut t_clamp = make_synth(
+            T1Params {
+                sib_reprice_scale: 10.0,
+                ..p_m4.clone()
+            },
+            &[
+                (0.50, 0.70, 32, 101, 11),
+                (0.50, 0.70, 32, 101, 11),
+                (0.50, 0.70, 32, 101, 11),
+                (0.50, 0.30, 32, 202, 22),
+                (0.50, 0.30, 32, 202, 22),
+                (0.50, 0.30, 32, 202, 22),
+                (0.50, 0.50, 1, 101, 11), // id=7
+                (0.50, 0.50, 1, 202, 22), // id=8
+            ],
+        );
+        t_clamp.ensure_root_sib(false);
+        assert!((sib_logit(t_clamp.root_sib_adj_q(7, 0.50)) - 0.25).abs() < 1e-12);
+        assert!((sib_logit(t_clamp.root_sib_adj_q(8, 0.50)) + 0.25).abs() < 1e-12);
+
+        // (c) `observed_cores < 2` gives strictly 0.0 shift (both drop and rise).
+        for q_single in [0.35f64, 0.65f64] {
+            let mut t_1c = make_synth(
+                p_m4.clone(),
+                &[
+                    (0.50, q_single, 32, 101, 11),
+                    (0.50, q_single, 32, 101, 11),
+                    (0.50, q_single, 32, 101, 11),
+                    (0.50, 0.50, 1, 101, 11), // id=4
+                    (0.50, 0.50, 1, 202, 22), // id=5
+                ],
+            );
+            t_1c.ensure_root_sib(false);
+            assert_eq!(t_1c.root_sib_adj_q(4, 0.50).to_bits(), 0.50f64.to_bits());
+            assert_eq!(t_1c.root_sib_adj_q(5, 0.50).to_bits(), 0.50f64.to_bits());
+        }
+
+        // (d) Placebo bit-exact parity (`srep=1, srepm=4, sreps=0.0` == `srep=0`) + live search smoke.
+        let p_base = T1Params {
+            backup_p: 16.0,
+            core_pool: true,
+            core_pool_ew: 0.025,
+            ..T1Params::default()
+        };
+        let mut t_off = Tier1::new(st.clone(), p_base.clone());
+        t_off.run_inflight(&HashLatticeEval, 80, 4).unwrap();
+        let mut t_zero = Tier1::new(
+            st.clone(),
+            T1Params {
+                sib_reprice: true,
+                sib_reprice_mode: 4,
+                sib_reprice_scale: 0.0,
+                ..p_base.clone()
+            },
+        );
+        t_zero.run_inflight(&HashLatticeEval, 80, 4).unwrap();
+        assert_eq!(t_off.nodes.len(), t_zero.nodes.len());
+        assert_eq!(t_off.nodes[0].w.to_bits(), t_zero.nodes[0].w.to_bits());
+        assert_eq!(
+            t_off.nodes[0].pm.map(f64::to_bits),
+            t_zero.nodes[0].pm.map(f64::to_bits)
+        );
+        let mut t_live = Tier1::new(
+            st.clone(),
+            T1Params {
+                sib_reprice: true,
+                sib_reprice_mode: 4,
+                sib_reprice_scale: 0.35,
+                sib_reprice_core_min: 1,
+                ..p_base
+            },
+        );
+        t_live.run_inflight(&HashLatticeEval, 80, 4).unwrap();
+        assert!(t_live.nodes[0].pm.is_some_and(f64::is_finite));
     }
 }
 

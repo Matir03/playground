@@ -1294,7 +1294,7 @@ enum Cmd {
         /// Student-t degrees of freedom for `--sib-reprice` (`T1Params::sib_reprice_nu`).
         #[arg(long, default_value_t = 3.5)]
         sib_reprice_nu: f32,
-        /// Hierarchy mode for `--sib-reprice`: 1=Root, 2=Root+Core(FC), 3=Root+Fates(F)+Core(FC) (`T1Params::sib_reprice_mode`).
+        /// Hierarchy mode for `--sib-reprice`: 1=Root, 2=Root+Core(FC), 3=Root+Fates(F)+Core(FC), 4=Diff-only F+FC (no theta_root, m/3 taper) (`T1Params::sib_reprice_mode`).
         #[arg(long, default_value_t = 2)]
         sib_reprice_mode: u8,
         /// Min visited evidence kids (`done_n >= 2`) per Core/Fates before applying positive `eta` (`T1Params::sib_reprice_core_min`).
