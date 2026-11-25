@@ -316,7 +316,7 @@ pub struct T1Params {
     /// Student-t degrees of freedom for `sib_reprice` IRLS blunder dissociation (`3.5` default).
     pub sib_reprice_nu: f32,
     /// Hierarchy mode for `sib_reprice`: `1` = Root-only, `2` = Root + Core `FC` (default),
-    /// `3` = Root + Fates `F` (`prefix[0]`) + Core `FC`.
+    /// `3` = Root + Fates `F` (`fates_key`) + Core `FC`.
     pub sib_reprice_mode: u8,
     /// Minimum visited evidence children (`done_n >= 2`) in a Core/Fates group before applying
     /// positive `eta` shift (`3` default; negative `eta` is retained for Case D1).
@@ -757,6 +757,9 @@ pub struct T1Node {
     pub prefix: [u32; 3],
     /// Deterministic 64-bit hash of the `(Fates, CombatMoves)` commitment `Key`.
     pub core_key: u64,
+    /// Deterministic 64-bit Fates-only hash (`0` when `n_f == 0`), immutable across
+    /// `kill_reuse_dead`, `mutant_fast`, and `LATTICE_EVICT=2`.
+    pub fates_key: u64,
     /// Free Tier-2 value estimate at `prefix_combat` (parent mover perspective).
     pub core_v2: Option<f32>,
     /// [`T1Params::keep_trace`]: the descent that found it, as (commitments
@@ -1185,6 +1188,7 @@ struct CorePoolCand {
     energy: Option<f32>,
     prefix: [u32; 3],
     core_key: u64,
+    fates_key: u64,
     core_v2: Option<f32>,
     pos_key: (u128, bool),
     from_widen: bool,
@@ -1246,18 +1250,18 @@ struct RootSibReprice {
     /// When `observed_cores == 1`, the sole Core with `done_n >= 2` evidence (for `#451`/`#452`
     /// asymmetric guard: observed Core gets `theta_root`, unobserved Cores get `theta_root.min(0.0)`).
     single_obs_core: Option<u64>,
-    focused: bool,
+    focus: u32,
 }
 
 impl RootSibReprice {
-    fn empty(focused: bool) -> Self {
+    fn empty(focus: u32) -> Self {
         RootSibReprice {
             theta_root: 0.0,
             by_core: HashMap::with_hasher(FixedState::with_seed(0x7372_6570_636f_7265)),
             by_fates: HashMap::with_hasher(FixedState::with_seed(0x7372_6570_6661_7465)),
             observed_cores: 0,
             single_obs_core: None,
-            focused,
+            focus,
         }
     }
 }
@@ -1564,6 +1568,7 @@ impl Tier1 {
                 fresh_v: None,
                 prefix: [NONE; 3],
                 core_key: 0,
+                fates_key: 0,
                 core_v2: None,
                 trace: Vec::new(),
                 pm: None,
@@ -1743,6 +1748,7 @@ impl Tier1 {
         r.child_idx = NONE;
         r.prefix = [NONE; 3];
         r.core_key = 0;
+        r.fates_key = 0;
         r.core_v2 = None;
         r.option = false;
         r.pending = 0;
@@ -2845,14 +2851,15 @@ impl Tier1 {
     }
 
     /// Ensure `self.root_sib` holds up-to-date 3-step Student-t IRLS root/Core/Fates residual
-    /// posteriors (`#445` / `#446` / `#448` / `#450`) for selection-only repricing at root `t == 0`.
+    /// posteriors (`#445` / `#446` / `#448` / `#450` / `#474`) for selection-only repricing at root `t == 0`.
     fn ensure_root_sib(&mut self, focused: bool) {
+        let cur_focus = if focused { self.focus } else { NONE };
         if !self.root_sib_dirty
-            && self.root_sib.as_ref().is_some_and(|s| s.focused == focused)
+            && self.root_sib.as_ref().is_some_and(|s| s.focus == cur_focus)
         {
             return;
         }
-        let mut ev: Vec<(f64, f64, u64, u32)> = Vec::new();
+        let mut ev: Vec<(f64, f64, u64, u64)> = Vec::new();
         let root_children = &self.nodes[0].children;
         for &ch in root_children {
             if focused && !self.under_focus(ch) {
@@ -2864,11 +2871,13 @@ impl Tier1 {
                 continue;
             }
             let q_done = cn.pm.unwrap_or_else(|| {
-                if cn.short == 0.0 {
-                    cn.w / f64::from(done_n)
+                let w_done = (cn.w - f64::from(cn.inflight)).max(0.0);
+                let denom = if cn.short == 0.0 {
+                    f64::from(done_n)
                 } else {
-                    cn.q()
-                }
+                    (cn.ne() - f64::from(cn.inflight)).max(1e-9)
+                };
+                (w_done / denom).clamp(0.0, 1.0)
             });
             let v_search = 1.0 - q_done;
             let v_init = 1.0 - f64::from(cn.log[0].1);
@@ -2879,11 +2888,11 @@ impl Tier1 {
                 continue;
             }
             let d0_i = SIB_S_ID_SQ + SIB_TAU2_NUM / f64::from(done_n - 1).powf(SIB_TAU2_GAMMA);
-            ev.push((e_i, d0_i, cn.core_key, cn.prefix[0]));
+            ev.push((e_i, d0_i, cn.core_key, cn.fates_key));
         }
         let min_ev = (self.params.sib_reprice_min_evidence as usize).max(1);
         if ev.len() < min_ev {
-            self.root_sib = Some(RootSibReprice::empty(focused));
+            self.root_sib = Some(RootSibReprice::empty(cur_focus));
             self.root_sib_dirty = false;
             return;
         }
@@ -2976,18 +2985,18 @@ impl Tier1 {
                 }
             }
         } else {
-            // Mode 3: 3-level closed-form Schur complement `Root -> Fates (prefix[0]) -> Core (FC)`.
-            // Cores with `prefix[0] == 0` (`n_f == 0`) or `NONE` (un-indexed fast mutant) have NO
-            // Fates parent (`#453` #2): they attach directly to Root (`eta_f = 0`) and never merge.
+            // Mode 3: 3-level closed-form Schur complement `Root -> Fates (fates_key) -> Core (FC)`.
+            // Cores with `fates_key == 0` (`n_f == 0`) have NO Fates parent (`#453` #2 / `#474`):
+            // they attach directly to Root (`eta_f = 0`) and never merge.
             let sf_sq = SIB_SIGMA_FATES * SIB_SIGMA_FATES;
             let sc_sq = SIB_SIGMA_CORE * SIB_SIGMA_CORE;
             let pf = 1.0 / sf_sq;
             let pc = 1.0 / sc_sq;
             let mut core_to_fates: HashMap<u64, u64, FixedState> =
                 HashMap::with_hasher(FixedState::with_seed(0x7372_6570_6332_6630));
-            for &(_, _, ck, p0) in &ev {
-                if p0 != 0 && p0 != NONE {
-                    core_to_fates.entry(ck).or_insert(u64::from(p0));
+            for &(_, _, ck, fk) in &ev {
+                if fk != 0 {
+                    core_to_fates.entry(ck).or_insert(fk);
                 }
             }
             let mut fates_cnt: HashMap<u64, u32, FixedState> =
@@ -3077,7 +3086,7 @@ impl Tier1 {
             by_fates,
             observed_cores,
             single_obs_core,
-            focused,
+            focus: cur_focus,
         });
         self.root_sib_dirty = false;
     }
@@ -3134,8 +3143,8 @@ impl Tier1 {
                         sib.theta_root.min(0.0)
                     }
                 } else {
-                    let eta_f = if cn.prefix[0] != 0 && cn.prefix[0] != NONE {
-                        sib.by_fates.get(&u64::from(cn.prefix[0])).copied().unwrap_or(0.0)
+                    let eta_f = if cn.fates_key != 0 {
+                        sib.by_fates.get(&cn.fates_key).copied().unwrap_or(0.0)
                     } else {
                         0.0
                     };
@@ -4888,6 +4897,7 @@ impl Tier1 {
                         energy,
                         prefix,
                         core_key: core.core_key,
+                        fates_key: core.fates_key,
                         core_v2: core.core_v2,
                         pos_key: pk,
                         from_widen: false,
@@ -5047,6 +5057,7 @@ impl Tier1 {
                                 energy: en_opt,
                                 prefix,
                                 core_key: core.core_key,
+                                fates_key: core.fates_key,
                                 core_v2: core.core_v2,
                                 pos_key: pk,
                                 from_widen: false,
@@ -5142,6 +5153,7 @@ impl Tier1 {
                         energy,
                         prefix,
                         core_key: core.core_key,
+                        fates_key: core.fates_key,
                         core_v2: core.core_v2,
                         pos_key: pk,
                         from_widen: false,
@@ -5167,6 +5179,7 @@ impl Tier1 {
         pos_key: Option<(u128, bool)>,
         prefix: [u32; 3],
         core_key: u64,
+        fates_key: u64,
         core_v2: Option<f32>,
         trace: Vec<(u16, f32)>,
         take_sink: bool,
@@ -5176,6 +5189,7 @@ impl Tier1 {
         let cn = &mut self.nodes[c as usize];
         cn.prefix = prefix;
         cn.core_key = core_key;
+        cn.fates_key = fates_key;
         cn.core_v2 = core_v2;
         if self.params.keep_trace {
             cn.trace = trace;
@@ -5317,6 +5331,7 @@ impl Tier1 {
             fresh_v: None,
             prefix,
             core_key: core.core_key,
+            fates_key: core.fates_key,
             core_v2: core.core_v2,
             trace: Vec::new(),
             pm: None,
@@ -5970,6 +5985,7 @@ impl Tier1 {
                                             energy: sink_energy,
                                             prefix,
                                             core_key: core.core_key,
+                                            fates_key: core.fates_key,
                                             core_v2: core.core_v2,
                                             pos_key: pk,
                                             from_widen: true,
@@ -5990,6 +6006,7 @@ impl Tier1 {
                                 pos_key,
                                 prefix,
                                 core.core_key,
+                                core.fates_key,
                                 core.core_v2,
                                 trace,
                                 true,
@@ -6120,6 +6137,7 @@ impl Tier1 {
                         Some(cand.pos_key),
                         cand.prefix,
                         cand.core_key,
+                        cand.fates_key,
                         cand.core_v2,
                         Vec::new(),
                         take_sink,
@@ -9796,6 +9814,7 @@ mod tests {
                 fresh_v: None,
                 prefix: [NONE, NONE, if idx == 0 { node_a } else { node_b }],
                 core_key: if idx == 0 { 0xAAAA } else { 0xBBBB },
+                fates_key: 0,
                 core_v2: None,
                 trace: Vec::new(),
                 pm: None,
@@ -9965,6 +9984,7 @@ mod tests {
             energy: Some(3.0),
             prefix: [NONE; 3],
             core_key: 1,
+            fates_key: 0,
             core_v2: None,
             pos_key: (10, false),
             from_widen: false,
@@ -9975,6 +9995,7 @@ mod tests {
             energy: Some(-3.0),
             prefix: [NONE; 3],
             core_key: 1,
+            fates_key: 0,
             core_v2: None,
             pos_key: (11, false),
             from_widen: false,
@@ -9989,6 +10010,7 @@ mod tests {
             energy: Some(-3.0),
             prefix: [NONE; 3],
             core_key: 1,
+            fates_key: 0,
             core_v2: None,
             pos_key: (11, false),
             from_widen: false,
@@ -10145,6 +10167,7 @@ mod tests {
             energy: Some(1.1),
             prefix: [NONE; 3],
             core_key: 0xA1,
+            fates_key: 0,
             core_v2: None,
             pos_key: (1, false),
             from_widen: false,
@@ -10155,6 +10178,7 @@ mod tests {
             energy: Some(0.9),
             prefix: [NONE; 3],
             core_key: 0xA1,
+            fates_key: 0,
             core_v2: None,
             pos_key: (2, false),
             from_widen: false,
@@ -10636,6 +10660,7 @@ mod tests {
                     energy: Some(1.0),
                     prefix: [NONE; 3],
                     core_key: 0xDEAD,
+                    fates_key: 0,
                     core_v2: None,
                     pos_key: (900_010, false),
                     from_widen: false,
@@ -10654,6 +10679,7 @@ mod tests {
                     energy: Some(0.5),
                     prefix: [NONE; 3],
                     core_key: 0xBEEF,
+                    fates_key: 0,
                     core_v2: None,
                     pos_key: (900_011, false),
                     from_widen: false,
@@ -11853,10 +11879,10 @@ mod tests {
         let pos = random_opening(8, 1.0884, &mut rng).0;
         let st = StepState::begin(&pos, 77);
 
-        let make_synth = |params: T1Params, specs: &[(f32, f64, u32, u64, u32)]| -> Tier1 {
+        let make_synth = |params: T1Params, specs: &[(f32, f64, u32, u64, u64)]| -> Tier1 {
             let mut t = Tier1::new(st.clone(), params);
             t.nodes[0].n = 200;
-            for (idx, &(v0_p, q_p, n, core_key, prefix0)) in specs.iter().enumerate() {
+            for (idx, &(v0_p, q_p, n, core_key, fates_key)) in specs.iter().enumerate() {
                 let id = t.nodes.len() as u32;
                 let v0_c = 1.0 - v0_p;
                 let q_c = 1.0 - q_p;
@@ -11884,8 +11910,9 @@ mod tests {
                     chose: 0,
                     value_pending: false,
                     fresh_v: None,
-                    prefix: [prefix0, NONE, NONE],
+                    prefix: [NONE, NONE, NONE],
                     core_key,
+                    fates_key,
                     core_v2: None,
                     trace: Vec::new(),
                     pm: (n >= 2).then_some(q_c),
@@ -12132,7 +12159,9 @@ mod tests {
             "noisy positive m=1 Core (< core_min) must be capped at 0.0, got {eta_noisy_pos:.4}"
         );
 
-        // 6. Mode 3 (`Root + Fates F + Core FC`) with `prefix[0] == 0 / NONE` guard (`#453` #2):
+        // 6. Mode 3 (`Root + Fates F + Core FC`) keyed on immutable `fates_key` (`#453` #2 / `#474`):
+        //    `fates_key == 0` attaches directly to Root without merging; wiping `prefix[0] = NONE`
+        //    (as `kill_reuse_dead` does) leaves Fates pooling 100% intact.
         let p_m3 = T1Params {
             sib_reprice: true,
             sib_reprice_mode: 3,
@@ -12142,13 +12171,13 @@ mod tests {
             ..T1Params::default()
         };
         let mut t_m3 = make_synth(
-            p_m3,
+            p_m3.clone(),
             &[
                 (0.50, 0.65, 32, 101, 7),
                 (0.50, 0.65, 32, 102, 7),
                 (0.50, 0.35, 32, 201, 0),
-                (0.50, 0.35, 32, 202, NONE),
-                // n=1 sibling in new Core 103 sharing Fates 7 (id=5) vs prefix[0]==0 Core 203 (id=6)
+                (0.50, 0.35, 32, 202, 0),
+                // n=1 sibling in new Core 103 sharing Fates 7 (id=5) vs no-Fates Core 203 (id=6)
                 (0.50, 0.50, 1, 103, 7),
                 (0.50, 0.50, 1, 203, 0),
             ],
@@ -12158,8 +12187,109 @@ mod tests {
         let q_f0 = t_m3.root_sib_adj_q(6, 0.50);
         assert!(
             q_f7 > q_f0,
-            "mode 3 must propagate positive Fates(7) shift ({q_f7:.4}) without merging prefix[0]==0 ({q_f0:.4})"
+            "mode 3 must propagate positive Fates(7) shift ({q_f7:.4}) without merging fates_key==0 ({q_f0:.4})"
         );
+        // Simulate `kill_reuse_dead` wiping `prefix[0] = NONE` on all children: `fates_key` survives!
+        for nd in &mut t_m3.nodes[1..] {
+            nd.prefix[0] = NONE;
+        }
+        t_m3.root_sib_dirty = true;
+        t_m3.ensure_root_sib(false);
+        assert!(
+            (t_m3.root_sib_adj_q(5, 0.50) - q_f7).abs() < 1e-12,
+            "kill_reuse_dead wiping prefix[0] must not erase Mode 3 Fates pooling"
+        );
+
+        // 6b. Virtual-loss invariance when `cn.pm == None && cn.inflight > 0` (`#474` P1 #1):
+        //     Adding in-flight virtual losses (`n += vl, inflight += vl, w += vl`) must NOT corrupt
+        //     `q_done` into `> 1.0` / fake `-5.29` blunder (for both `short == 0.0` and `short != 0.0`).
+        for short_val in [0.0f64, 0.5f64] {
+            let mut t_vl0 = make_synth(
+                p_m2.clone(),
+                &[
+                    (0.50, 0.65, 8, 101, 10),
+                    (0.50, 0.65, 8, 101, 10),
+                    (0.50, 0.65, 8, 202, 20),
+                    (0.50, 0.65, 8, 202, 20),
+                ],
+            );
+            for nd in &mut t_vl0.nodes[1..] {
+                nd.pm = None;
+                nd.short = short_val;
+                let ne = f64::from(nd.n) - short_val;
+                nd.w = 0.35 * ne; // q_p = 0.65 => q_c = 0.35
+            }
+            t_vl0.ensure_root_sib(false);
+            let th_clean = t_vl0.root_sib.as_ref().unwrap().theta_root;
+            assert!(th_clean > 0.35, "expected positive shift, got {th_clean:.4}");
+
+            // Apply 6 in-flight virtual losses to every evidence child (`virtual_loss` semantics).
+            for &ch in &t_vl0.nodes[0].children.clone() {
+                for _ in 0..6 {
+                    t_vl0.virtual_loss(ch, 1.0);
+                }
+            }
+            t_vl0.root_sib_dirty = true;
+            t_vl0.ensure_root_sib(false);
+            let th_vl = t_vl0.root_sib.as_ref().unwrap().theta_root;
+            assert!(
+                (th_vl - th_clean).abs() < 1e-12,
+                "pm==None + inflight=6 (short={short_val}) must match inflight=0 ({th_vl:.6} vs {th_clean:.6})"
+            );
+        }
+
+        // 6c. `t1.focus` switch `c_1 -> c_2` (`!= NONE`) without intervening `backup_w` (`#474` P2 #3):
+        //     `RootSibReprice` must key on `focus: u32` (not `focused: bool`) so switching focus
+        //     immediately recomputes posteriors instead of returning `c_1`'s stale cache.
+        let c1_sink = t_sel.nodes[t_sel.nodes[0].children[0] as usize].sink;
+        let c2_sink = t_sel.nodes[t_sel.nodes[0].children[3] as usize].sink;
+        assert_ne!(c1_sink, c2_sink);
+        t_sel.focus = c1_sink;
+        t_sel.root_sib_dirty = false;
+        t_sel.ensure_root_sib(true);
+        let th_f1 = t_sel.root_sib.as_ref().unwrap().theta_root;
+        // Switch focus to `c2_sink` WITHOUT touching `root_sib_dirty` (simulating `Need::Dead` switch).
+        t_sel.focus = c2_sink;
+        assert!(!t_sel.root_sib_dirty);
+        t_sel.ensure_root_sib(true);
+        let th_f2 = t_sel.root_sib.as_ref().unwrap().theta_root;
+        assert!(
+            th_f1 > 0.10 && th_f2 < -0.10,
+            "switching focus c1->c2 without backup_w must recompute posterior (f1={th_f1:.4}, f2={th_f2:.4})"
+        );
+
+        // 6d. Live `mutant_fast + kill_reuse_dead + core_pool + mode=3` invariant: every active root
+        //     child's immutable `fates_key` matches `sink_core_info(&[], sink).fates_key`.
+        let mut t_mf = Tier1::new(
+            st.clone(),
+            T1Params {
+                sib_reprice: true,
+                sib_reprice_mode: 3,
+                sib_reprice_core_min: 1,
+                sib_reprice_min_evidence: 4,
+                combat_split: true,
+                core_pool: true,
+                core_pool_ew: 0.025,
+                mutant_p: 0.5,
+                mutant_fast: true,
+                reuse_p: 0.3,
+                kill_reuse_dead: true,
+                backup_p: 16.0,
+                ..T1Params::default()
+            },
+        );
+        t_mf.run_inflight(&HashLatticeEval, 96, 8).unwrap();
+        let lat0 = t_mf.lattice(0);
+        for &ch in &t_mf.nodes[0].children {
+            let cn = &t_mf.nodes[ch as usize];
+            if cn.sink != NONE {
+                let info = lat0.sink_core_info(&[], cn.sink);
+                assert_eq!(
+                    cn.fates_key, info.fates_key,
+                    "root child fates_key must match immutable sink_core_info().fates_key"
+                );
+            }
+        }
 
         // 7. Placebo bit-exact parity (`sib_reprice=true, scale=0.0` == `sib_reprice=false`)
         //    and live end-to-end search smoke across modes 1, 2, 3 with `core_pool` + `bp=16` + `reroot`.

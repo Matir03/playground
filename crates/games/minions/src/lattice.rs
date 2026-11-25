@@ -270,6 +270,10 @@ pub struct CoreInfo {
     pub fc_key: Key,
     /// Deterministic 64-bit hash of `fc_key` (`fc_key.hash64()`).
     pub core_key: u64,
+    /// Deterministic 64-bit Fates-only hash (`0` when `n_f == 0`; otherwise
+    /// `fc_key.prefix(n_f).hash64().max(1)`), immutable across `kill_reuse_dead`,
+    /// `mutant_fast`, and `LATTICE_EVICT=2`.
+    pub fates_key: u64,
     /// Free Tier-2 value at the Core boundary (parent mover perspective `[0, 1]`:
     /// finite `LNode::own_v` / `LNode::value` / incoming `kid.v`), or `None`.
     pub core_v2: Option<f32>,
@@ -281,6 +285,7 @@ impl Default for CoreInfo {
             prefix_combat: NONE,
             fc_key: Key::default(),
             core_key: 0,
+            fates_key: 0,
             core_v2: None,
         }
     }
@@ -8401,11 +8406,17 @@ impl Lattice {
         let spec = self.nodes[sink as usize].state().done();
         let (fc_key, ..) = self.fc_core_of_spec(spec);
         let core_key = fc_key.hash64();
+        let fates_key = if self.n_f == 0 {
+            0
+        } else {
+            fc_key.prefix(self.n_f).hash64().max(1)
+        };
         if !self.combat_split {
             return CoreInfo {
                 prefix_combat: NONE,
                 fc_key,
                 core_key,
+                fates_key,
                 core_v2: None,
             };
         }
@@ -8436,6 +8447,7 @@ impl Lattice {
             prefix_combat,
             fc_key,
             core_key,
+            fates_key,
             core_v2,
         }
     }
