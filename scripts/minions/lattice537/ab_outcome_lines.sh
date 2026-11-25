@@ -14,7 +14,8 @@
 #   BASE_GEN=1452          Base checkpoint generation (read-only weights)
 #   AB_ROOT=...            Output root (default: data/models/minions/lattice537/policy/ab_outcome)
 #   ARMS="A_ctrl A_ctrl_zd B_out05 C_out05_pcr"   Arms to run (also: D_out10_pcr,
-#                          V_argmax_zd10, V_argmax_zd05, V_argmax_zd10_pcr, V_argmax_zd05_pcr)
+#                          V_argmax_zd10, V_argmax_zd05, V_argmax_zd10_pcr, V_argmax_zd05_pcr,
+#                          V_argmax_zd10_pcr_fv, V_argmax_zd05_pcr_fv)
 #   AB_GENS=4              Generations per arm
 #   AB_SECS=1200           Matched GPU self-play wall-clock seconds per gen (ignored if AB_T1 > 0)
 #   AB_T1=0                If > 0, stop self-play at AB_T1 deep t1 records instead of AB_SECS
@@ -161,20 +162,22 @@ export LATTICE_T1_WAIT_US=150000
 export LATTICE_T1_EPOCH_US=50000
 export LATTICE_T1_HOLD_IDLE=1
 
-# Arm config resolver: prints "<outcome_weight> <outcome_discount> <pcr_prob> <pcr_n1> <is_var>"
+# Arm config resolver: prints "<outcome_weight> <outcome_discount> <pcr_prob> <pcr_n1> <is_var> <pcr_fast_value>"
 arm_spec() {
   case "$1" in
-    A_ctrl)             echo "0.2 0 1.0 0 0" ;;
-    A_ctrl_zd)          echo "0.2 1 1.0 0 0" ;;
-    B_out05)            echo "0.5 1 1.0 0 0" ;;
-    C_out05_pcr)        echo "0.5 1 0.25 600 0" ;;
-    D_out10_pcr)        echo "1.0 1 0.25 600 0" ;;
-    V_argmax_zd10)      echo "1.0 1 1.0 0 1" ;;
-    V_argmax_zd05)      echo "0.5 1 1.0 0 1" ;;
-    V_argmax_zd10_pcr)  echo "1.0 1 0.25 600 1" ;;
-    V_argmax_zd05_pcr)  echo "0.5 1 0.25 600 1" ;;
+    A_ctrl)                echo "0.2 0 1.0 0 0 0" ;;
+    A_ctrl_zd)             echo "0.2 1 1.0 0 0 0" ;;
+    B_out05)               echo "0.5 1 1.0 0 0 0" ;;
+    C_out05_pcr)           echo "0.5 1 0.25 600 0 0" ;;
+    D_out10_pcr)           echo "1.0 1 0.25 600 0 0" ;;
+    V_argmax_zd10)         echo "1.0 1 1.0 0 1 0" ;;
+    V_argmax_zd05)         echo "0.5 1 1.0 0 1 0" ;;
+    V_argmax_zd10_pcr)     echo "1.0 1 0.25 600 1 0" ;;
+    V_argmax_zd05_pcr)     echo "0.5 1 0.25 600 1 0" ;;
+    V_argmax_zd10_pcr_fv)  echo "1.0 1 0.25 600 1 1" ;;
+    V_argmax_zd05_pcr_fv)  echo "0.5 1 0.25 600 1 1" ;;
     *)
-      echo "Unknown arm '$1' (supported: A_ctrl A_ctrl_zd B_out05 C_out05_pcr D_out10_pcr V_argmax_zd10 V_argmax_zd05 V_argmax_zd10_pcr V_argmax_zd05_pcr)" >&2
+      echo "Unknown arm '$1' (supported: A_ctrl A_ctrl_zd B_out05 C_out05_pcr D_out10_pcr V_argmax_zd10 V_argmax_zd05 V_argmax_zd10_pcr V_argmax_zd05_pcr V_argmax_zd10_pcr_fv V_argmax_zd05_pcr_fv)" >&2
       return 1
       ;;
   esac
@@ -183,13 +186,17 @@ arm_spec() {
 # Validate arms up front (even in --dry-run)
 NEED_PCR=0
 NEED_VAR=0
+NEED_PCR_FV=0
 for arm in $ARMS; do
-  read -r _ow _od _pp _pn _iv < <(arm_spec "$arm")
+  read -r _ow _od _pp _pn _iv _fv < <(arm_spec "$arm")
   if [ "$_pp" != "1.0" ] && [ "$_pp" != "1" ] && [ "$_pn" != "0" ]; then
     NEED_PCR=1
   fi
   if [ "$_iv" = 1 ]; then
     NEED_VAR=1
+  fi
+  if [ "$_fv" = 1 ]; then
+    NEED_PCR_FV=1
   fi
 done
 
@@ -338,6 +345,15 @@ if [ "$DRY_RUN" = 0 ]; then
         exit 1
       fi
     done
+    if [ "$NEED_PCR_FV" = 1 ] && ! grep -q -- "--pcr-fast-value" <<< "$gen_help"; then
+      echo "ERROR: $BIN lattice-gen does not support --pcr-fast-value yet; rebuild/deploy binary before running *_fv arms." >&2
+      exit 1
+    fi
+  elif [ "$EVAL_ONLY" = 0 ] && [ "$NEED_PCR_FV" = 1 ]; then
+    if ! "$BIN" lattice-gen --help 2>&1 | grep -q -- "--pcr-fast-value"; then
+      echo "ERROR: $BIN lattice-gen does not support --pcr-fast-value yet; rebuild/deploy binary before running *_fv arms." >&2
+      exit 1
+    fi
   fi
   mkdir -p "$AB_ROOT/arms" "$AB_ROOT/eval" "$AB_ROOT/matches"
   # Pin HOLD_DATA on first real run so subsequent resumes / --eval-only score the identical holdout.
@@ -362,10 +378,10 @@ log "MATCH: n1=$MATCH_N1 pairs=$MATCH_PAIRS threads=$MATCH_THREADS even_bid=$EVE
 # ---------------------------------------------------------------------------
 if [ "$EVAL_ONLY" = 0 ]; then
   for arm in $ARMS; do
-    read -r ow odisc pcr_prob pcr_n1 is_var < <(arm_spec "$arm")
+    read -r ow odisc pcr_prob pcr_n1 is_var pcr_fv < <(arm_spec "$arm")
     ARM_DIR="$AB_ROOT/arms/$arm"
     arm_pool="$ARM_DIR/openings.bin"
-    log "=== ARM $arm (outcome_weight=$ow, outcome_discount=$odisc, pcr_prob=$pcr_prob, pcr_n1=$pcr_n1, var_pool=$is_var) ==="
+    log "=== ARM $arm (outcome_weight=$ow, outcome_discount=$odisc, pcr_prob=$pcr_prob, pcr_n1=$pcr_n1, var_pool=$is_var, pcr_fv=$pcr_fv) ==="
     if [ "$DRY_RUN" = 1 ]; then
       if [ "$is_var" = 1 ]; then
         echo "[DRY-RUN] V_* arm $arm: g1 starts from $BASE_POOL; g(k+1) uses immutable $ARM_DIR/pool_next_g{k}.bin built via var-pool"
@@ -386,6 +402,9 @@ if [ "$EVAL_ONLY" = 0 ]; then
     PCR_FLAGS=""
     if [ "$pcr_prob" != "1.0" ] && [ "$pcr_prob" != "1" ] && [ "$pcr_n1" != "0" ]; then
       PCR_FLAGS="--pcr-prob $pcr_prob --pcr-n1 $pcr_n1"
+    fi
+    if [ "$pcr_fv" = 1 ]; then
+      PCR_FLAGS="$PCR_FLAGS --pcr-fast-value"
     fi
     ODISC_FLAG=""
     if [ "$odisc" = 1 ]; then

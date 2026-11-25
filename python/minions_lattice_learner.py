@@ -1373,19 +1373,31 @@ def vloss_elem(logit, y):
         return F.binary_cross_entropy_with_logits(logit, y, reduction="none")
 
 
-def t1_loss_from_logit(logit, ys, idx, out=None, has_out=None, outcome_weight=0.0):
+def t1_loss_from_logit(logit, ys, idx, out=None, has_out=None, outcome_weight=0.0, fast_out=None):
     with _fp32():
         if outcome_weight <= 0.0 or out is None or has_out is None:
             return vloss(logit, ys[idx])
         m = has_out[idx]
-        ls = vloss_elem(logit, ys[idx])
         lo = vloss_elem(logit, out[idx])
-        return torch.where(m, (1.0 - outcome_weight) * ls + outcome_weight * lo, ls).mean()
+        if fast_out is None:
+            ls = vloss_elem(logit, ys[idx])
+            return torch.where(m, (1.0 - outcome_weight) * ls + outcome_weight * lo, ls).mean()
+        fo = fast_out[idx]
+        if not bool(fo.any()):
+            ls = vloss_elem(logit, ys[idx])
+            return torch.where(m, (1.0 - outcome_weight) * ls + outcome_weight * lo, ls).mean()
+        # Fast-PCR sentinel rows (visits == 0 & has_out): train ONLY on real outcome `lo` (never `ys[idx]`,
+        # masking `ys_b` so even non-finite/garbage `ys` on `fo` rows produces zero gradient leakage).
+        # Weight is `outcome_weight * lo` (exact 1.0 at ow=1.0; matches full turns' outcome weight at 0 < ow < 1).
+        ys_b = torch.where(fo, out[idx], ys[idx])
+        ls = vloss_elem(logit, ys_b)
+        reg = torch.where(m, (1.0 - outcome_weight) * ls + outcome_weight * lo, ls)
+        return torch.where(fo, outcome_weight * lo, reg).mean()
 
 
-def t1_loss(net, xs, ys, idx, out=None, has_out=None, outcome_weight=0.0):
+def t1_loss(net, xs, ys, idx, out=None, has_out=None, outcome_weight=0.0, fast_out=None):
     logit = net(xs.dense(idx))
-    return t1_loss_from_logit(logit, ys, idx, out, has_out, outcome_weight)
+    return t1_loss_from_logit(logit, ys, idx, out, has_out, outcome_weight, fast_out=fast_out)
 
 
 class RootValue(nn.Module):
@@ -2641,26 +2653,42 @@ def main():
     out1_np, has_out1_np = outcome_value_discounted(r1) if args.outcome_discount else _sl.outcome_value(r1)
     has_out1 = torch.from_numpy(has_out1_np).to(dev)
     out1 = torch.from_numpy(out1_np).to(dev)
+    vis1 = torch.from_numpy(r1["visits"].astype(np.float32)).to(dev)
+    is_fast_out = (vis1 == 0) & has_out1
+    has_fast_vis = bool((vis1 == 0).any().item())
+    n_fast_out = int(is_fast_out.sum().item()) if has_fast_vis else 0
     if bool(has_out1.any()) or args.outcome_weight > 0.0:
         n_out = int(has_out1.sum().item())
         disc_note = ", discounted z_d" if args.outcome_discount else ""
-        print(f"t1 outcomes: {n_out} of {len(r1)} records ({n_out / max(len(r1), 1):.1%}) carry real game outcomes (outcome_weight={args.outcome_weight}{disc_note})")
+        fv_note = f", incl. {n_fast_out} fast-PCR vis=0" if n_fast_out else ""
+        print(f"t1 outcomes: {n_out} of {len(r1)} records ({n_out / max(len(r1), 1):.1%}) carry real game outcomes (outcome_weight={args.outcome_weight}{disc_note}{fv_note})")
     if cdf is not None and cdf.kind == "sh4" and getattr(cdf, "fresh", False) and len(ys1):
-        # A new sh4 head starts at the targets' logit mean and spread.
-        z = torch.logit(ys1.clamp(1e-4, 1 - 1e-4))
-        with torch.no_grad():
-            cdf.fc2.bias.copy_(torch.tensor([z.mean().item(), z.std().log().item(), 0.0, 0.0], device=dev))
+        # A new sh4 head starts at the searched targets' logit mean and spread (excluding vis1 == 0 fast-PCR rows).
+        ys1_cdf = ys1[vis1 > 0] if has_fast_vis else ys1
+        if len(ys1_cdf):
+            z = torch.logit(ys1_cdf.clamp(1e-4, 1 - 1e-4))
+            with torch.no_grad():
+                cdf.fc2.bias.copy_(torch.tensor([z.mean().item(), z.std().log().item(), 0.0, 0.0], device=dev))
     i1 = torch.arange(len(r1), device=dev)
     ho1, tr1 = i1[i1 % args.holdout_every == 0], i1[i1 % args.holdout_every != 0]
-    vis1 = torch.from_numpy(r1["visits"].astype(np.float32)).to(dev)
-    if args.t1_min_visits:
+    if has_fast_vis:
+        min_v = max(args.t1_min_visits, 1)
+        tr1_keep = (vis1[tr1] >= min_v) | (is_fast_out[tr1] if args.outcome_weight > 0.0 else False)
+        tr1 = tr1[tr1_keep]
+        if args.t1_min_visits:
+            n_fv_tr = int(is_fast_out[tr1].sum().item())
+            extra = f" (+ {n_fv_tr} fast-PCR outcome rows)" if n_fv_tr else ""
+            print(f"t1: training on {len(tr1)} targets with at least {args.t1_min_visits} visits{extra}")
+    elif args.t1_min_visits:
         tr1 = tr1[vis1[tr1] >= args.t1_min_visits]
         print(f"t1: training on {len(tr1)} targets with at least {args.t1_min_visits} visits")
-    ho1r = ho1[vis1[ho1] >= args.t1_root_visits]
+    ho1_search = ho1[vis1[ho1] > 0] if has_fast_vis else ho1
+    ho1r = ho1[(vis1[ho1] >= args.t1_root_visits) & (vis1[ho1] > 0)] if has_fast_vis else ho1[vis1[ho1] >= args.t1_root_visits]
+    r1_stat = r1[r1["visits"] > 0] if has_fast_vis else r1
     print(
         f"t2: {ds.n} records ({len(kids)} kids, {len(kids) / max(ds.n, 1):.1f}/record), {len(tr)} train; "
-        f"t1: {len(r1)} records ({nf1} chunks, visits median {int(np.median(r1['visits'])) if len(r1) else 0}), "
-        f"target mean {r1['target'].mean():.3f} std {r1['target'].std():.3f}; load {time.time() - t0:.0f}s"
+        f"t1: {len(r1)} records ({nf1} chunks, visits median {int(np.median(r1_stat['visits'])) if len(r1_stat) else 0}), "
+        f"target mean {r1_stat['target'].mean() if len(r1_stat) else 0.0:.3f} std {r1_stat['target'].std() if len(r1_stat) else 0.0:.3f}; load {time.time() - t0:.0f}s"
     )
     print("t2 stages:", np.bincount(ds.stage, minlength=4).tolist())
     print(
@@ -2804,6 +2832,8 @@ def main():
                 root_cnt = 0
                 omse_sum = 0.0
                 omse_cnt = 0
+                omse_full_sum = 0.0
+                omse_full_cnt = 0
                 cdf_sum = 0.0
                 use_root_v1 = isinstance(v1net, RootValue)
                 for i in range(0, len(ho1), 8192):
@@ -2819,13 +2849,28 @@ def main():
                     else:
                         h1, v1_l = trunk(xb)
                         pv_l = None
-                    tb, te, tm_ = _val_metrics_sum(v1_l, yb)
-                    t1_bce += tb
-                    t1_exc += te
-                    t1_mse += tm_
-                    if pv_l is not None:
-                        pv_bce += F.binary_cross_entropy_with_logits(pv_l.float(), yb.float(), reduction="sum").item()
-                    rm = vis1[b] >= args.t1_root_visits
+                    if has_fast_vis:
+                        sm = vis1[b] > 0
+                        if bool(sm.any()):
+                            tb, te, tm_ = _val_metrics_sum(v1_l[sm], yb[sm])
+                            t1_bce += tb
+                            t1_exc += te
+                            t1_mse += tm_
+                            if pv_l is not None:
+                                pv_bce += F.binary_cross_entropy_with_logits(pv_l[sm].float(), yb[sm].float(), reduction="sum").item()
+                            if cdf is not None:
+                                cdf_sum += cdf_loss_from_h(cdf, h1[sm], yb[sm]).item() * int(sm.sum().item())
+                        rm = (vis1[b] >= args.t1_root_visits) & sm
+                    else:
+                        tb, te, tm_ = _val_metrics_sum(v1_l, yb)
+                        t1_bce += tb
+                        t1_exc += te
+                        t1_mse += tm_
+                        if pv_l is not None:
+                            pv_bce += F.binary_cross_entropy_with_logits(pv_l.float(), yb.float(), reduction="sum").item()
+                        if cdf is not None:
+                            cdf_sum += cdf_loss_from_h(cdf, h1, yb).item() * nb
+                        rm = vis1[b] >= args.t1_root_visits
                     if bool(rm.any()):
                         yr = yb[rm].float()
                         yrc = yr.clamp(1e-6, 1 - 1e-6)
@@ -2836,16 +2881,23 @@ def main():
                     if bool(om.any()):
                         omse_sum += (torch.sigmoid(v1_l[om].float()) - out1[b][om].float()).pow(2).sum().item()
                         omse_cnt += int(om.sum().item())
-                    if cdf is not None:
-                        cdf_sum += cdf_loss_from_h(cdf, h1, yb).item() * nb
+                        if has_fast_vis:
+                            omf = om & sm
+                            if bool(omf.any()):
+                                omse_full_sum += (torch.sigmoid(v1_l[omf].float()) - out1[b][omf].float()).pow(2).sum().item()
+                                omse_full_cnt += int(omf.sum().item())
 
-                n_ho1 = len(ho1)
-                y = ys1[ho1].clamp(1e-6, 1 - 1e-6)
+                n_ho1 = len(ho1_search)
+                y = ys1[ho1_search].clamp(1e-6, 1 - 1e-6)
                 h1_ent = -(y * y.log() + (1 - y) * (1 - y).log()).mean().item() if n_ho1 else 0.0
                 if root_cnt > 0:
                     ex["t1_root_bce_excess"] = (root_bce - root_ent) / root_cnt
                 if omse_cnt > 0:
                     ex["t1_outcome_mse"] = omse_sum / omse_cnt
+                if has_fast_vis:
+                    ex["fast_out_n"] = n_fast_out
+                    if omse_full_cnt > 0:
+                        ex["t1_outcome_mse_full"] = omse_full_sum / omse_full_cnt
 
                 # 3. Single pass over energy holdout `hoe` (loss + sharpness together)
                 if es is not None and len(hoe_cpu):
@@ -3048,8 +3100,8 @@ def main():
         """The --cdf / --cdf2 heads' losses on held-out records (eval mode, fp32)."""
         out = {}
         with torch.no_grad(), _fp32():
-            if cdf is not None and len(ho1):
-                out["cdf"] = cdf_loss(trunk, cdf, xs1, ys1, ho1[:8192]).item()
+            if cdf is not None and len(ho1_search):
+                out["cdf"] = cdf_loss(trunk, cdf, xs1, ys1, ho1_search[:8192]).item()
             if (cdf2 is not None or rank is not None) and len(ho):
                 mods_ = list(trunk.modules()) + list(t2.modules())
                 modes = [m.training for m in mods_]
@@ -3182,31 +3234,40 @@ def main():
                     with torch.no_grad(), amp_ctx():
                         ty1 = torch.sigmoid(distill_tv1(x1).float())
                 dw = args.distill_weight
+                fo_arg = is_fast_out if has_fast_vis else None
                 if use_root_v1:
                     with amp_ctx():
                         h1 = trunk.forward_trunk(x1)
                         v_node, v_pos = t2.forward_root(h1, x1)
                     v1_l = v_pos if (t2.lview and not v1net.node) else v_node
-                    l1 = t1_loss_from_logit(v1_l, ys1, b1, out1, has_out1, args.outcome_weight)
+                    l1 = t1_loss_from_logit(v1_l, ys1, b1, out1, has_out1, args.outcome_weight, fast_out=fo_arg)
                     if ty1 is not None:
                         l1 = (1.0 - dw) * l1 + dw * vloss(v1_l, ty1)
                     if pvnet is not None:
-                        lpv = t1_loss_from_logit(v_pos, ys1, b1, out1, has_out1, args.outcome_weight)
+                        lpv = t1_loss_from_logit(v_pos, ys1, b1, out1, has_out1, args.outcome_weight, fast_out=fo_arg)
                         if ty1 is not None:
                             lpv = (1.0 - dw) * lpv + dw * vloss(v_pos, ty1)
                         l1 = l1 + lpv
                 else:
                     with amp_ctx():
                         h1, v1_l = trunk(x1)
-                    l1 = t1_loss_from_logit(v1_l, ys1, b1, out1, has_out1, args.outcome_weight)
+                    l1 = t1_loss_from_logit(v1_l, ys1, b1, out1, has_out1, args.outcome_weight, fast_out=fo_arg)
                     if ty1 is not None:
                         l1 = (1.0 - dw) * l1 + dw * vloss(v1_l, ty1)
                 if cdf is not None:
-                    if bn_frozen_in_trunk:
-                        with amp_ctx():
-                            lc = cdf_loss_from_h(cdf, h1.detach(), ys1[b1])
-                    else:
-                        lc = cdf_loss(trunk, cdf, xs1, ys1, b1, x=x1)
+                    cdf_m = (vis1[b1] > 0) if has_fast_vis else None
+                    if cdf_m is None or bool(cdf_m.any()):
+                        if bn_frozen_in_trunk:
+                            with amp_ctx():
+                                if cdf_m is None:
+                                    lc = cdf_loss_from_h(cdf, h1.detach(), ys1[b1])
+                                else:
+                                    lc = cdf_loss_from_h(cdf, h1[cdf_m].detach(), ys1[b1[cdf_m]])
+                        else:
+                            if cdf_m is None:
+                                lc = cdf_loss(trunk, cdf, xs1, ys1, b1, x=x1)
+                            else:
+                                lc = cdf_loss(trunk, cdf, xs1, ys1, b1[cdf_m], x=x1[cdf_m])
             else:
                 l1 = torch.zeros((), device=dev)
         le = torch.zeros((), device=dev)
