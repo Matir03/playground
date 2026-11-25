@@ -328,10 +328,16 @@ if [ "$DRY_RUN" = 0 ]; then
         exit 1
       fi
     done
-    if ! "$BIN" var-pool --help >/dev/null 2>&1; then
+    if ! vp_help=$("$BIN" var-pool --help 2>&1); then
       echo "ERROR: $BIN does not support 'var-pool' subcommand yet; rebuild/deploy binary before running V_* arms." >&2
       exit 1
     fi
+    for flag in --in --out --count --seed --random-handicap; do
+      if ! grep -q -- "$flag" <<< "$vp_help"; then
+        echo "ERROR: $BIN var-pool does not support $flag; rebuild/deploy binary before running V_* arms." >&2
+        exit 1
+      fi
+    done
   fi
   mkdir -p "$AB_ROOT/arms" "$AB_ROOT/eval" "$AB_ROOT/matches"
   # Pin HOLD_DATA on first real run so subsequent resumes / --eval-only score the identical holdout.
@@ -637,15 +643,19 @@ PYEOF
 fi
 
 # ---------------------------------------------------------------------------
-# Phase 3: Calibrated 4000v Head-to-Head Matches (sequential, resumable)
+# Phase 3: Calibrated 4000v Full Round-Robin H2H Matches (sequential, resumable)
 # ---------------------------------------------------------------------------
 run_match() {
-  local mid=$1 net_a=$2 net_b=$3 seed=$4
+  local mid=$1 net_a=$2 net_b=$3 seed=$4 rev_mid=${5:-}
   local logf="$AB_ROOT/matches/${mid}.log"
   local donef="$AB_ROOT/matches/${mid}.done"
   local glog="$AB_ROOT/matches/${mid}.jsonl"
   if [ -f "$donef" ]; then
     log "  [match $mid] already DONE: $(cat "$donef")"
+    return 0
+  fi
+  if [ -n "$rev_mid" ] && [ -f "$AB_ROOT/matches/${rev_mid}.done" ]; then
+    log "  [match $mid] already DONE (reversed as $rev_mid): $(cat "$AB_ROOT/matches/${rev_mid}.done")"
     return 0
   fi
   local cmd=(timeout "$MATCH_TIMEOUT" python3 "$S/chunked_match.py" "$BIN" steps-match
@@ -665,60 +675,161 @@ run_match() {
   fi
 }
 
-log "=== Phase 3: 4000v Calibrated Head-to-Head Matches ==="
-has_arm() { [[ " $ARMS " == *" $1 "* ]]; }
-match_idx=0
-
-# 1) Every non-control arm vs A_ctrl (measures total gain over live raw-z baseline)
-if has_arm A_ctrl; then
-  for arm in $ARMS; do
-    [ "$arm" = "A_ctrl" ] && continue
-    match_idx=$((match_idx + 1))
-    run_match "${arm}_vs_A_ctrl" "$AB_ROOT/arms/$arm/nets/g${AB_GENS}" "$AB_ROOT/arms/A_ctrl/nets/g${AB_GENS}" $((MATCH_SEED_BASE + match_idx * 100))
+log "=== Phase 3: 4000v Calibrated Full Round-Robin Head-to-Head Matches ==="
+# Deduplicate ARMS while preserving order for deterministic all-pairs scheduling
+arm_arr=()
+for arm in $ARMS; do
+  seen=0
+  for prev in "${arm_arr[@]}"; do
+    [ "$prev" = "$arm" ] && { seen=1; break; }
   done
-fi
-
-# 2) Direct outcome_weight isolation on discounted z_d (B_out05 vs A_ctrl_zd)
-if has_arm B_out05 && has_arm A_ctrl_zd; then
-  match_idx=$((match_idx + 1))
-  run_match "B_out05_vs_A_ctrl_zd" "$AB_ROOT/arms/B_out05/nets/g${AB_GENS}" "$AB_ROOT/arms/A_ctrl_zd/nets/g${AB_GENS}" $((MATCH_SEED_BASE + match_idx * 100))
-fi
-
-# 3) Direct PCR isolation at matched outcome_weight=0.5 on z_d (C_out05_pcr vs B_out05)
-if has_arm C_out05_pcr && has_arm B_out05; then
-  match_idx=$((match_idx + 1))
-  run_match "C_out05_pcr_vs_B_out05" "$AB_ROOT/arms/C_out05_pcr/nets/g${AB_GENS}" "$AB_ROOT/arms/B_out05/nets/g${AB_GENS}" $((MATCH_SEED_BASE + match_idx * 100))
-fi
-
-# 3b) Direct argmax+var-pool isolations (only scheduled when both arms are in ARMS)
-for pair in \
-  "V_argmax_zd10:V_argmax_zd05" \
-  "V_argmax_zd10_pcr:V_argmax_zd10" \
-  "V_argmax_zd05_pcr:V_argmax_zd05" \
-  "V_argmax_zd05:B_out05" \
-  "V_argmax_zd05_pcr:C_out05_pcr" \
-  "V_argmax_zd10:A_ctrl_zd"
-do
-  a=${pair%%:*} b=${pair##*:}
-  if has_arm "$a" && has_arm "$b"; then
-    match_idx=$((match_idx + 1))
-    run_match "${a}_vs_${b}" "$AB_ROOT/arms/$a/nets/g${AB_GENS}" "$AB_ROOT/arms/$b/nets/g${AB_GENS}" $((MATCH_SEED_BASE + match_idx * 100))
-  fi
+  [ "$seen" = 0 ] && arm_arr+=("$arm")
 done
 
-# 4) Each arm vs BASE_GEN (measures absolute gain from base checkpoint)
-if [ "$MATCH_VS_BASE" = 1 ]; then
-  for arm in $ARMS; do
+match_idx=0
+n_arms=${#arm_arr[@]}
+
+# 1) All unique unordered pairs (arm_j vs arm_i, 0 <= i < j < n_arms) — later/challenger arm as A vs earlier/control arm as B
+for ((i = 0; i < n_arms; i++)); do
+  for ((j = i + 1; j < n_arms; j++)); do
+    arm_b="${arm_arr[$i]}"
+    arm_a="${arm_arr[$j]}"
     match_idx=$((match_idx + 1))
-    run_match "${arm}_vs_gen${BASE_GEN}" "$AB_ROOT/arms/$arm/nets/g${AB_GENS}" "$BASE_NET" $((MATCH_SEED_BASE + match_idx * 100))
+    run_match "${arm_a}_vs_${arm_b}" \
+      "$AB_ROOT/arms/$arm_a/nets/g${AB_GENS}" \
+      "$AB_ROOT/arms/$arm_b/nets/g${AB_GENS}" \
+      $((MATCH_SEED_BASE + match_idx * 100)) \
+      "${arm_b}_vs_${arm_a}"
+  done
+done
+
+# 2) Each arm vs BASE_GEN (measures absolute gain from base checkpoint)
+if [ "$MATCH_VS_BASE" = 1 ]; then
+  for arm in "${arm_arr[@]}"; do
+    match_idx=$((match_idx + 1))
+    run_match "${arm}_vs_gen${BASE_GEN}" \
+      "$AB_ROOT/arms/$arm/nets/g${AB_GENS}" \
+      "$BASE_NET" \
+      $((MATCH_SEED_BASE + match_idx * 100)) \
+      "gen${BASE_GEN}_vs_${arm}"
   done
 fi
 
 if [ "$DRY_RUN" = 0 ]; then
-  log "=== Summary of Completed H2H Matches ==="
-  for df in "$AB_ROOT"/matches/*.done; do
-    [ -f "$df" ] || continue
-    printf "  %-28s %s\n" "$(basename "$df" .done):" "$(cat "$df")"
-  done
+  log "=== Round-Robin Summary (W-L-D, Winrate +- SE, Elo, Yellow/Blue Balance) ==="
+  python3 - "$AB_ROOT/matches" "gen${BASE_GEN}" "${arm_arr[@]}" <<'RRSUM'
+import glob, json, math, os, re, sys
+
+match_dir, base_label, *arms = sys.argv[1:]
+arm_set = set(arms)
+pat = re.compile(r"A wins\s+(\d+),\s+B wins\s+(\d+),\s+draws\s+(\d+)")
+
+def fmt_stats(w, l, d):
+    n = w + l + d
+    if n == 0:
+        return "0-0-0", "  n/a         ", "   n/a"
+    p = (w + 0.5 * d) / n
+    if n > 1:
+        var = (w * (1.0 - p) ** 2 + d * (0.5 - p) ** 2 + l * (0.0 - p) ** 2) / (n * (n - 1))
+        se = math.sqrt(max(var, 0.0))
+    else:
+        se = float("nan")
+    if p <= 0.0:
+        elo_s = "  -inf"
+    elif p >= 1.0:
+        elo_s = "  +inf"
+    else:
+        elo = -400.0 * math.log10(1.0 / p - 1.0)
+        elo_s = f"{elo:+6.1f}"
+    return f"{w:2d}-{l:2d}-{d:2d}", f"{p:5.3f} +- {se:5.3f}", elo_s
+
+def parse_colors(jsonl_path):
+    if not os.path.exists(jsonl_path):
+        return None
+    yw = bw = dr = 0
+    with open(jsonl_path) as f:
+        for ln in f:
+            ln = ln.strip()
+            if not ln:
+                continue
+            g = json.loads(ln)
+            w = g.get("winner", 0)
+            if w == 1:
+                yw += 1
+            elif w == 2:
+                bw += 1
+            else:
+                dr += 1
+    return yw, bw, dr
+
+done_files = sorted(glob.glob(os.path.join(match_dir, "*.done")))
+if not done_files:
+    print("  (no completed matches found)")
+    sys.exit(0)
+
+print(f"{'Match (A vs B)':40s} {'W-L-D':>8s} {'Score +- SE':>15s} {'Elo':>7s} {'Y-B-D (Blue%)':>18s}")
+print("-" * 94)
+
+tot_y = tot_b = tot_d = tot_g = 0
+# Inter-arm standings (excluding base_label) and vs-base records
+rr = {a: [0, 0, 0] for a in arms}
+vs_base = {}
+
+for df in done_files:
+    mid = os.path.basename(df)[:-5]
+    line = open(df).read().strip()
+    m = pat.search(line)
+    if not m:
+        print(f"  {mid:38s} {line}")
+        continue
+    aw, bw, dr = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    wld_s, sc_s, elo_s = fmt_stats(aw, bw, dr)
+    col = parse_colors(os.path.join(match_dir, mid + ".jsonl"))
+    if col is not None:
+        yw, blw, cdr = col
+        cn = yw + blw + cdr
+        b_pct = 100.0 * (blw + 0.5 * cdr) / max(cn, 1)
+        col_s = f"{yw:2d}-{blw:2d}-{cdr:2d} ({b_pct:4.1f}%)"
+        tot_y += yw
+        tot_b += blw
+        tot_d += cdr
+        tot_g += cn
+    else:
+        col_s = "n/a"
+    print(f"{mid:40s} {wld_s:>8s} {sc_s:>15s} {elo_s:>7s} {col_s:>18s}")
+
+    if "_vs_" in mid:
+        a_name, b_name = mid.split("_vs_", 1)
+        if a_name in arm_set and b_name in arm_set:
+            rr[a_name][0] += aw; rr[a_name][1] += bw; rr[a_name][2] += dr
+            rr[b_name][0] += bw; rr[b_name][1] += aw; rr[b_name][2] += dr
+        elif a_name in arm_set and b_name == base_label:
+            vs_base[a_name] = (aw, bw, dr)
+        elif b_name in arm_set and a_name == base_label:
+            vs_base[b_name] = (bw, aw, dr)
+
+if tot_g > 0:
+    y_pct = 100.0 * (tot_y + 0.5 * tot_d) / tot_g
+    b_pct = 100.0 * (tot_b + 0.5 * tot_d) / tot_g
+    print("-" * 94)
+    print(f"{'Overall Color Balance':40s} {tot_g:5d}g   Yellow {tot_y} ({y_pct:4.1f}%) | Blue {tot_b} ({b_pct:4.1f}%) | Draws {tot_d}")
+
+if any(sum(v) > 0 for v in rr.values()):
+    print()
+    print(f"{'Arm (Inter-Arm Round-Robin)':26s} {'Games':>6s} {'W-L-D':>9s} {'Score +- SE':>15s} {'Elo':>7s}   {'vs ' + base_label:>18s}")
+    print("-" * 88)
+    ranked = sorted(arms, key=lambda a: (rr[a][0] + 0.5 * rr[a][2]) / max(sum(rr[a]), 1), reverse=True)
+    for a in ranked:
+        w, l, d = rr[a]
+        n = w + l + d
+        wld_s, sc_s, elo_s = fmt_stats(w, l, d)
+        if a in vs_base:
+            bw_, bl_, bd_ = vs_base[a]
+            _, bsc_s, belo_s = fmt_stats(bw_, bl_, bd_)
+            vb_s = f"{bsc_s.split()[0]} ({belo_s.strip()} Elo)"
+        else:
+            vb_s = "-"
+        print(f"{a:26s} {n:6d} {wld_s:>9s} {sc_s:>15s} {elo_s:>7s}   {vb_s:>18s}")
+RRSUM
 fi
 log "Done."
