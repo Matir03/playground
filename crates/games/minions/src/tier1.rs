@@ -15,6 +15,7 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::env;
+use std::f64::consts::FRAC_1_SQRT_2;
 use std::mem;
 use std::result::Result as StdResult;
 use std::sync::OnceLock;
@@ -329,6 +330,18 @@ pub struct T1Params {
     /// Optional visit-count drift slope `beta(n) = clamp(slope * ln(n / 16), -0.05, 0.06)` logits
     /// subtracted from evidence residuals and visited `select()` scores (`0.0` default on `dc=4`).
     pub sib_reprice_beta: f32,
+    /// Interior (`t > 0`) Mode-4 differential sibling repricing: `0` = off (default),
+    /// `1` = `FC`-Core-only flat-intercept (`pr = 0`) differential, `2` = `F + FC` 3-level
+    /// flat-intercept differential (`N >= 16`, `children >= 6`, `ev >= 6`, `obs_cores >= 2`,
+    /// `m/3` taper, applied strictly to `done_n <= 1` non-terminal children).
+    pub sib_reprice_interior: u8,
+    /// Correlated Core+Idio Thompson draws (`sd * (Z_core + Z_i) / sqrt(2)`) plus Mode-4
+    /// differential logit shift on `done_n <= 1` kids in `mutant_start_inner` (`false` default).
+    pub sib_reprice_mut: bool,
+    /// Root drift-corrected `theta_dc` escape-widening budget gain (`0.0` = off default):
+    /// multiplies root `c_puct` and `pw_c` by `(1 - k * theta_dc).clamp(0.6, 1.6)` using
+    /// `#451`/`#524` `dc=4` piecewise drift correction over `done_n >= 4` kids (`ev_dc >= 8`).
+    pub sib_escape_k: f32,
     /// > 0: with this probability (drawn first) a widening is a single-
     /// commitment mutant (user 2026-11-19): a child (Thompson draw, as
     /// `reuse_p`) loses one random commitment and the descent starts at
@@ -660,6 +673,9 @@ impl Default for T1Params {
             sib_reprice_core_min: 3,
             sib_reprice_min_evidence: 8,
             sib_reprice_beta: 0.0,
+            sib_reprice_interior: 0,
+            sib_reprice_mut: false,
+            sib_escape_k: 0.0,
             reuse_p1: 0.0,
             reuse_static: false,
             pw_final: 0,
@@ -887,6 +903,12 @@ struct ChildCache {
     pm_sw: f64,
     pm_sx: f64,
     pm_ops: u32,
+
+    /// Compact cached interior Mode-4 differential shifts (`T1Params::sib_reprice_interior`).
+    sib_dirty: bool,
+    sib_obs_cores: u32,
+    sib_core: Vec<(u64, f64)>,
+    sib_fates: Vec<(u64, f64)>,
 }
 
 impl ChildCache {
@@ -932,6 +954,10 @@ impl ChildCache {
             pm_sw: 0.0,
             pm_sx: 0.0,
             pm_ops: 0,
+            sib_dirty: true,
+            sib_obs_cores: 0,
+            sib_core: Vec::new(),
+            sib_fates: Vec::new(),
         }
     }
 }
@@ -1244,9 +1270,44 @@ fn sib_drift(done_n: u32, slope: f32) -> f64 {
     }
 }
 
-/// Cached root Student-t IRLS sibling-repricing posteriors (`T1Params::sib_reprice`).
+/// Piecewise log-interpolated `dc=4` drift table (`#451` / `#524` / `#525`) for `done_n >= 4`:
+/// `(4 -> +0.016, 6 -> +0.051, 12 -> +0.069, 24 -> +0.074, 48 -> +0.101, 96 -> +0.126)`,
+/// clamped at endpoints.
+#[inline]
+fn sib_beta_dc(done_n: u32) -> f64 {
+    const KNOTS: [(f64, f64); 6] = [
+        (4.0, 0.016),
+        (6.0, 0.051),
+        (12.0, 0.069),
+        (24.0, 0.074),
+        (48.0, 0.101),
+        (96.0, 0.126),
+    ];
+    let x = f64::from(done_n);
+    if x <= KNOTS[0].0 {
+        return KNOTS[0].1;
+    }
+    let last = KNOTS.len() - 1;
+    if x >= KNOTS[last].0 {
+        return KNOTS[last].1;
+    }
+    let lx = x.ln();
+    for w in KNOTS.windows(2) {
+        if x <= w[1].0 {
+            let l0 = w[0].0.ln();
+            let l1 = w[1].0.ln();
+            let t = (lx - l0) / (l1 - l0);
+            return w[0].1 + t * (w[1].1 - w[0].1);
+        }
+    }
+    KNOTS[last].1
+}
+
+/// Cached root Student-t IRLS sibling-repricing posteriors (`T1Params::sib_reprice` / `sib_escape_k`).
 struct RootSibReprice {
     theta_root: f64,
+    /// Drift-corrected root residual mean over `done_n >= 4` kids (`ev_dc >= 8`, `#522`/`#524`/`#525`).
+    theta_dc: f64,
     by_core: HashMap<u64, f64, FixedState>,
     by_fates: HashMap<u64, f64, FixedState>,
     observed_cores: usize,
@@ -1260,6 +1321,7 @@ impl RootSibReprice {
     fn empty(focus: u32) -> Self {
         RootSibReprice {
             theta_root: 0.0,
+            theta_dc: 0.0,
             by_core: HashMap::with_hasher(FixedState::with_seed(0x7372_6570_636f_7265)),
             by_fates: HashMap::with_hasher(FixedState::with_seed(0x7372_6570_6661_7465)),
             observed_cores: 0,
@@ -1267,6 +1329,24 @@ impl RootSibReprice {
             focus,
         }
     }
+}
+
+/// Reusable zero-allocation scratch buffers for interior (`t > 0`) Mode-4 sibling IRLS (`#522`).
+#[derive(Default)]
+struct SibScratch {
+    ev: Vec<(f64, f64, usize, usize)>,
+    sorted: Vec<f64>,
+    core_keys: Vec<u64>,
+    core_cnt: Vec<u32>,
+    core_fates: Vec<usize>,
+    core_eta: Vec<f64>,
+    core_s: Vec<f64>,
+    core_r: Vec<f64>,
+    fates_keys: Vec<u64>,
+    fates_cnt: Vec<u32>,
+    fates_eta: Vec<f64>,
+    fates_s: Vec<f64>,
+    fates_r: Vec<f64>,
 }
 
 /// Root-only per-Core reserve pool (`T1Params::core_pool`).
@@ -1361,9 +1441,13 @@ pub struct Tier1 {
     deep_core_pools: HashMap<u32, CorePoolState, FixedState>,
     /// `visits_done` at the last cold interior lattice compaction sweep.
     last_compact_at: u32,
-    /// Lazy cached root sibling-repricing posteriors (`T1Params::sib_reprice`).
+    /// Lazy cached root sibling-repricing posteriors (`T1Params::sib_reprice` / `sib_escape_k`).
     root_sib: Option<RootSibReprice>,
     root_sib_dirty: bool,
+    /// Reusable scratch buffers for zero-alloc interior Mode-4 IRLS (`T1Params::sib_reprice_interior`).
+    sib_scratch: SibScratch,
+    /// Reusable per-Core correlated Thompson draw table (`T1Params::sib_reprice_mut`).
+    sib_mut_z: HashMap<u64, f64, FixedState>,
 }
 
 /// Fast lock-free check for whether `LATTICE_DUMP_WIDEN` is enabled.
@@ -1612,6 +1696,8 @@ impl Tier1 {
             last_compact_at: 0,
             root_sib: None,
             root_sib_dirty: true,
+            sib_scratch: SibScratch::default(),
+            sib_mut_z: HashMap::with_hasher(FixedState::with_seed(0x7372_6570_6d75_747a)),
         }
     }
 
@@ -2854,7 +2940,8 @@ impl Tier1 {
     }
 
     /// Ensure `self.root_sib` holds up-to-date 3-step Student-t IRLS root/Core/Fates residual
-    /// posteriors (`#445` / `#446` / `#448` / `#450` / `#474`) for selection-only repricing at root `t == 0`.
+    /// posteriors (`#445` / `#446` / `#448` / `#450` / `#474` / `#522` / `#524`) for selection-only
+    /// repricing and/or drift-corrected escape-widening budget at root `t == 0`.
     fn ensure_root_sib(&mut self, focused: bool) {
         let cur_focus = if focused { self.focus } else { NONE };
         if !self.root_sib_dirty
@@ -2862,7 +2949,10 @@ impl Tier1 {
         {
             return;
         }
+        let want_reprice = self.params.sib_reprice_active();
+        let want_escape = self.params.sib_escape_k != 0.0;
         let mut ev: Vec<(f64, f64, u64, u64)> = Vec::new();
+        let mut ev_dc: Vec<(f64, f64)> = Vec::new();
         let root_children = &self.nodes[0].children;
         for &ch in root_children {
             if focused && !self.under_focus(ch) {
@@ -2884,18 +2974,58 @@ impl Tier1 {
             });
             let v_search = 1.0 - q_done;
             let v_init = 1.0 - f64::from(cn.log[0].1);
-            let e_i = sib_logit(v_search)
-                - sib_logit(v_init)
-                - sib_drift(done_n, self.params.sib_reprice_beta);
-            if !e_i.is_finite() {
+            let raw_e = sib_logit(v_search) - sib_logit(v_init);
+            if !raw_e.is_finite() {
                 continue;
             }
             let d0_i = SIB_S_ID_SQ + SIB_TAU2_NUM / f64::from(done_n - 1).powf(SIB_TAU2_GAMMA);
-            ev.push((e_i, d0_i, cn.core_key, cn.fates_key));
+            if want_reprice {
+                let e_i = raw_e - sib_drift(done_n, self.params.sib_reprice_beta);
+                if e_i.is_finite() {
+                    ev.push((e_i, d0_i, cn.core_key, cn.fates_key));
+                }
+            }
+            if want_escape && done_n >= 4 {
+                let e_dc = raw_e - sib_beta_dc(done_n);
+                if e_dc.is_finite() {
+                    ev_dc.push((e_dc, d0_i));
+                }
+            }
         }
+
+        let nu = f64::from(self.params.sib_reprice_nu).max(0.5);
+        let pr_root = 1.0 / (SIB_SIGMA_ROOT * SIB_SIGMA_ROOT);
+        let theta_dc = if want_escape && ev_dc.len() >= 8 {
+            let mut sorted: Vec<f64> = ev_dc.iter().map(|x| x.0).collect();
+            sorted.sort_by(f64::total_cmp);
+            let m = sorted.len();
+            let mut th = if m % 2 == 1 {
+                sorted[m / 2]
+            } else {
+                0.5 * (sorted[m / 2 - 1] + sorted[m / 2])
+            };
+            for _ in 0..3 {
+                let mut num = 0.0;
+                let mut den = pr_root;
+                for &(e_i, d0_i) in &ev_dc {
+                    let r_i = e_i - th;
+                    let u_i = (nu + 1.0) / (nu + (r_i * r_i) / d0_i);
+                    let lam_i = u_i / d0_i;
+                    num += lam_i * e_i;
+                    den += lam_i;
+                }
+                th = if den > 0.0 { num / den } else { 0.0 };
+            }
+            th
+        } else {
+            0.0
+        };
+
         let min_ev = (self.params.sib_reprice_min_evidence as usize).max(1);
-        if ev.len() < min_ev {
-            self.root_sib = Some(RootSibReprice::empty(cur_focus));
+        if !want_reprice || ev.len() < min_ev {
+            let mut empty = RootSibReprice::empty(cur_focus);
+            empty.theta_dc = theta_dc;
+            self.root_sib = Some(empty);
             self.root_sib_dirty = false;
             return;
         }
@@ -2914,16 +3044,11 @@ impl Tier1 {
             0.0
         };
 
-        let nu = f64::from(self.params.sib_reprice_nu).max(0.5);
         let mode = self.params.sib_reprice_mode;
         // Mode 4 is strictly differential-only (`#493`/`#495`): use a flat (`pr = 0.0`) root
         // intercept so `theta_root` absorbs 100% of any uniform shift without leaking `theta_root`
         // shrinkage residual into `eta_f`/`eta_c` (exact zero-mean optimality `sum p*eta == 0`).
-        let pr = if mode == 4 {
-            0.0
-        } else {
-            1.0 / (SIB_SIGMA_ROOT * SIB_SIGMA_ROOT)
-        };
+        let pr = if mode == 4 { 0.0 } else { pr_root };
         let core_min = self.params.sib_reprice_core_min;
 
         let mut by_core: HashMap<u64, f64, FixedState> =
@@ -3100,6 +3225,7 @@ impl Tier1 {
 
         self.root_sib = Some(RootSibReprice {
             theta_root,
+            theta_dc,
             by_core,
             by_fates,
             observed_cores,
@@ -3107,6 +3233,306 @@ impl Tier1 {
             focus: cur_focus,
         });
         self.root_sib_dirty = false;
+    }
+
+    /// Cached drift-corrected root residual mean `theta_dc` (`#522` / `#524` / `#525`, `done_n >= 4`, `ev_dc >= 8`).
+    #[inline]
+    pub fn root_sib_theta_dc(&self) -> f64 {
+        self.root_sib.as_ref().map_or(0.0, |s| s.theta_dc)
+    }
+
+    /// Root escape-widening multiplier `(1.0 - sib_escape_k * theta_dc).clamp(0.6, 1.6)` (`1.0` when off).
+    #[inline]
+    pub fn root_escape_mult(&self) -> f64 {
+        if self.params.sib_escape_k == 0.0 {
+            1.0
+        } else {
+            let th = self.root_sib.as_ref().map_or(0.0, |s| s.theta_dc);
+            (1.0 - f64::from(self.params.sib_escape_k) * th).clamp(0.6, 1.6)
+        }
+    }
+
+    /// Zero-allocation interior (`t > 0`) Mode-4 differential IRLS solve (`#522` / `#523`),
+    /// cached on `nodes[t].cache` and invalidated only by `backup_w` along `path`.
+    /// - `sib_reprice_interior == 1`: `FC`-Core-only flat-intercept (`pr = 0.0`) differential.
+    /// - `sib_reprice_interior == 2`: `F + FC` 3-level flat-intercept (`pr = 0.0`) differential.
+    fn ensure_interior_sib(&mut self, t: u32) {
+        if self.nodes[t as usize]
+            .cache
+            .as_ref()
+            .is_some_and(|c| !c.sib_dirty)
+        {
+            return;
+        }
+        let imode = self.params.sib_reprice_interior;
+        let use_fates = imode >= 2;
+        let nu = f64::from(self.params.sib_reprice_nu).max(0.5);
+        let core_min = self.params.sib_reprice_core_min;
+
+        let sc = &mut self.sib_scratch;
+        sc.ev.clear();
+        sc.sorted.clear();
+        sc.core_keys.clear();
+        sc.core_cnt.clear();
+        sc.core_fates.clear();
+        sc.core_eta.clear();
+        sc.core_s.clear();
+        sc.core_r.clear();
+        sc.fates_keys.clear();
+        sc.fates_cnt.clear();
+        sc.fates_eta.clear();
+        sc.fates_s.clear();
+        sc.fates_r.clear();
+
+        let children = &self.nodes[t as usize].children;
+        for &ch in children {
+            let cn = &self.nodes[ch as usize];
+            let done_n = cn.n.saturating_sub(cn.inflight);
+            if done_n < 2 || cn.terminal.is_some() || cn.log.is_empty() {
+                continue;
+            }
+            let q_done = cn.pm.unwrap_or_else(|| {
+                let w_done = (cn.w - f64::from(cn.inflight)).max(0.0);
+                let denom = if cn.short == 0.0 {
+                    f64::from(done_n)
+                } else {
+                    (cn.ne() - f64::from(cn.inflight)).max(1e-9)
+                };
+                (w_done / denom).clamp(0.0, 1.0)
+            });
+            let v_search = 1.0 - q_done;
+            let v_init = 1.0 - f64::from(cn.log[0].1);
+            let e_i = sib_logit(v_search) - sib_logit(v_init);
+            if !e_i.is_finite() {
+                continue;
+            }
+            let d0_i = SIB_S_ID_SQ + SIB_TAU2_NUM / f64::from(done_n - 1).powf(SIB_TAU2_GAMMA);
+            let ci = match sc.core_keys.iter().position(|&k| k == cn.core_key) {
+                Some(idx) => {
+                    sc.core_cnt[idx] += 1;
+                    idx
+                }
+                None => {
+                    let idx = sc.core_keys.len();
+                    sc.core_keys.push(cn.core_key);
+                    sc.core_cnt.push(1);
+                    let fi = if use_fates && cn.fates_key != 0 {
+                        match sc.fates_keys.iter().position(|&k| k == cn.fates_key) {
+                            Some(fidx) => fidx,
+                            None => {
+                                let fidx = sc.fates_keys.len();
+                                sc.fates_keys.push(cn.fates_key);
+                                sc.fates_cnt.push(0);
+                                fidx
+                            }
+                        }
+                    } else {
+                        usize::MAX
+                    };
+                    sc.core_fates.push(fi);
+                    idx
+                }
+            };
+            let fi = sc.core_fates[ci];
+            if fi != usize::MAX {
+                sc.fates_cnt[fi] += 1;
+            }
+            sc.ev.push((e_i, d0_i, ci, fi));
+            sc.sorted.push(e_i);
+        }
+
+        let n_cores = sc.core_keys.len();
+        if sc.ev.len() < 6 || n_cores < 2 {
+            let cache = self.nodes[t as usize].cache.as_mut().expect("cache");
+            cache.sib_obs_cores = n_cores as u32;
+            cache.sib_core.clear();
+            cache.sib_fates.clear();
+            cache.sib_dirty = false;
+            return;
+        }
+
+        sc.sorted.sort_by(f64::total_cmp);
+        let m_ev = sc.sorted.len();
+        let mut theta_t = if m_ev % 2 == 1 {
+            sc.sorted[m_ev / 2]
+        } else {
+            0.5 * (sc.sorted[m_ev / 2 - 1] + sc.sorted[m_ev / 2])
+        };
+
+        let sc_sq = SIB_SIGMA_CORE * SIB_SIGMA_CORE;
+        let pc = 1.0 / sc_sq;
+        let sf_sq = SIB_SIGMA_FATES * SIB_SIGMA_FATES;
+        let pf = 1.0 / sf_sq;
+        let n_fates = sc.fates_keys.len();
+
+        sc.core_eta.resize(n_cores, 0.0);
+        sc.core_s.resize(n_cores, 0.0);
+        sc.core_r.resize(n_cores, 0.0);
+        sc.fates_eta.resize(n_fates, 0.0);
+        sc.fates_s.resize(n_fates, 0.0);
+        sc.fates_r.resize(n_fates, 0.0);
+
+        if !use_fates || n_fates == 0 {
+            for _ in 0..3 {
+                sc.core_s.fill(0.0);
+                sc.core_r.fill(0.0);
+                for &(e_i, d0_i, ci, _) in &sc.ev {
+                    let r_i = e_i - theta_t - sc.core_eta[ci];
+                    let denom = if sc.core_cnt[ci] == 1 { d0_i + sc_sq } else { d0_i };
+                    let u_i = (nu + 1.0) / (nu + (r_i * r_i) / denom);
+                    let lam_i = u_i / d0_i;
+                    sc.core_s[ci] += lam_i;
+                    sc.core_r[ci] += lam_i * e_i;
+                }
+                let mut num = 0.0;
+                let mut den = 0.0;
+                for ci in 0..n_cores {
+                    let inv = 1.0 / (pc + sc.core_s[ci]);
+                    num += (pc * inv) * sc.core_r[ci];
+                    den += pc * sc.core_s[ci] * inv;
+                }
+                theta_t = if den > 0.0 { num / den } else { 0.0 };
+                for ci in 0..n_cores {
+                    sc.core_eta[ci] = (sc.core_r[ci] - sc.core_s[ci] * theta_t) / (pc + sc.core_s[ci]);
+                }
+            }
+        } else {
+            for _ in 0..3 {
+                sc.core_s.fill(0.0);
+                sc.core_r.fill(0.0);
+                for &(e_i, d0_i, ci, fi) in &sc.ev {
+                    let eta_f = if fi != usize::MAX { sc.fates_eta[fi] } else { 0.0 };
+                    let r_i = e_i - theta_t - eta_f - sc.core_eta[ci];
+                    let denom = if sc.core_cnt[ci] == 1 {
+                        let f_extra = if fi != usize::MAX && sc.fates_cnt[fi] == 1 {
+                            sf_sq
+                        } else {
+                            0.0
+                        };
+                        d0_i + sc_sq + f_extra
+                    } else {
+                        d0_i
+                    };
+                    let u_i = (nu + 1.0) / (nu + (r_i * r_i) / denom);
+                    let lam_i = u_i / d0_i;
+                    sc.core_s[ci] += lam_i;
+                    sc.core_r[ci] += lam_i * e_i;
+                }
+                sc.fates_s.fill(0.0);
+                sc.fates_r.fill(0.0);
+                let mut num = 0.0;
+                let mut den = 0.0;
+                for ci in 0..n_cores {
+                    let inv_c = 1.0 / (pc + sc.core_s[ci]);
+                    let fi = sc.core_fates[ci];
+                    if fi != usize::MAX {
+                        sc.fates_s[fi] += pc * sc.core_s[ci] * inv_c;
+                        sc.fates_r[fi] += (pc * inv_c) * sc.core_r[ci];
+                    } else {
+                        num += (pc * inv_c) * sc.core_r[ci];
+                        den += pc * sc.core_s[ci] * inv_c;
+                    }
+                }
+                for fi in 0..n_fates {
+                    let inv_f = 1.0 / (pf + sc.fates_s[fi]);
+                    num += (pf * inv_f) * sc.fates_r[fi];
+                    den += pf * sc.fates_s[fi] * inv_f;
+                }
+                theta_t = if den > 0.0 { num / den } else { 0.0 };
+                for fi in 0..n_fates {
+                    sc.fates_eta[fi] = (sc.fates_r[fi] - sc.fates_s[fi] * theta_t) / (pf + sc.fates_s[fi]);
+                }
+                for ci in 0..n_cores {
+                    let fi = sc.core_fates[ci];
+                    let eta_f = if fi != usize::MAX { sc.fates_eta[fi] } else { 0.0 };
+                    sc.core_eta[ci] =
+                        (sc.core_r[ci] - sc.core_s[ci] * (theta_t + eta_f)) / (pc + sc.core_s[ci]);
+                }
+            }
+        }
+
+        let cache = self.nodes[t as usize].cache.as_mut().expect("cache");
+        cache.sib_obs_cores = n_cores as u32;
+        cache.sib_core.clear();
+        for ci in 0..n_cores {
+            let m = sc.core_cnt[ci];
+            let mut eta = sc.core_eta[ci];
+            if m < core_min {
+                eta = eta.min(0.0);
+            }
+            eta *= (f64::from(m) / 3.0).min(1.0);
+            if eta != 0.0 {
+                cache.sib_core.push((sc.core_keys[ci], eta));
+            }
+        }
+        cache.sib_fates.clear();
+        if use_fates {
+            for fi in 0..n_fates {
+                let m = sc.fates_cnt[fi];
+                let mut eta = sc.fates_eta[fi];
+                if m < core_min {
+                    eta = eta.min(0.0);
+                }
+                eta *= (f64::from(m) / 3.0).min(1.0);
+                if eta != 0.0 {
+                    cache.sib_fates.push((sc.fates_keys[fi], eta));
+                }
+            }
+        }
+        cache.sib_dirty = false;
+    }
+
+    /// Selection-only Mode-4 differential logit shift for child `ch` of interior node `t > 0`
+    /// (`0.0` for `done_n >= 2`, terminal, unobserved Core/Fates, or `obs_cores < 2`).
+    #[inline]
+    fn interior_sib_shift(&self, t: u32, ch: u32) -> f64 {
+        let cn = &self.nodes[ch as usize];
+        if cn.terminal.is_some() || cn.n.saturating_sub(cn.inflight) >= 2 {
+            return 0.0;
+        }
+        let Some(cache) = self.nodes[t as usize].cache.as_ref() else {
+            return 0.0;
+        };
+        if cache.sib_obs_cores < 2 {
+            return 0.0;
+        }
+        let mut raw = 0.0;
+        if let Some(&(_, eta_c)) = cache.sib_core.iter().find(|&&(k, _)| k == cn.core_key) {
+            raw += eta_c;
+        }
+        if cn.fates_key != 0 {
+            if let Some(&(_, eta_f)) = cache.sib_fates.iter().find(|&&(k, _)| k == cn.fates_key) {
+                raw += eta_f;
+            }
+        }
+        (f64::from(self.params.sib_reprice_scale) * raw)
+            .clamp(-SIB_DIFF_SHIFT_CLAMP, SIB_DIFF_SHIFT_CLAMP)
+    }
+
+    /// Mode-4 differential logit shift for root child `ch` (`done_n <= 1`, non-terminal, `mode == 4`).
+    #[inline]
+    fn root_sib_mode4_shift(&self, ch: u32) -> f64 {
+        if !self.params.sib_reprice_active() || self.params.sib_reprice_mode != 4 {
+            return 0.0;
+        }
+        let Some(sib) = self.root_sib.as_ref() else {
+            return 0.0;
+        };
+        if sib.observed_cores < 2 {
+            return 0.0;
+        }
+        let cn = &self.nodes[ch as usize];
+        if cn.terminal.is_some() || cn.n.saturating_sub(cn.inflight) >= 2 {
+            return 0.0;
+        }
+        let eta_f = if cn.fates_key != 0 {
+            sib.by_fates.get(&cn.fates_key).copied().unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let raw = eta_f + sib.by_core.get(&cn.core_key).copied().unwrap_or(0.0);
+        (f64::from(self.params.sib_reprice_scale) * raw)
+            .clamp(-SIB_DIFF_SHIFT_CLAMP, SIB_DIFF_SHIFT_CLAMP)
     }
 
     /// Selection-only repriced value for root child `ch` (`#446` / `#447` / `#448` / `#451` / `#452`):
@@ -3221,8 +3647,9 @@ impl Tier1 {
         let cache = nd.cache.as_ref().expect("cache");
         let len = nd.children.len();
         let bp = self.params.backup_p;
-        let c_puct = f64::from(self.params.c_puct);
-        let c_core = f64::from(self.params.core_c);
+        let escape_mult = self.root_escape_mult();
+        let c_puct = f64::from(self.params.c_puct) * escape_mult;
+        let c_core = f64::from(self.params.core_c) * escape_mult;
 
         let has_miss = cache.pri_mode == PriMode::EnergyPrior && cache.pri_en_miss_cnt > 0;
         let (e_miss, total_sum) = if has_miss {
@@ -3377,9 +3804,21 @@ impl Tier1 {
         self.ensure_pri_cache(t);
         let focused = t == 0 && self.focus != NONE;
         let sib_on = t == 0 && self.params.sib_reprice_active();
-        if sib_on {
+        if sib_on || (t == 0 && self.params.sib_escape_k != 0.0) {
             self.ensure_root_sib(focused);
         }
+        let inter_sib_on = if t > 0
+            && self.params.sib_reprice_interior > 0
+            && self.params.sib_reprice_scale != 0.0
+            && self.nodes[t as usize].n >= 16
+            && self.nodes[t as usize].children.len() >= 6
+        {
+            self.ensure_interior_sib(t);
+            let cache = self.nodes[t as usize].cache.as_ref().expect("cache");
+            cache.sib_obs_cores >= 2 && (!cache.sib_core.is_empty() || !cache.sib_fates.is_empty())
+        } else {
+            false
+        };
         let z_stats = if t == 0 && self.params.energy_1n != 0.0 {
             self.root_energy_z(focused)
         } else {
@@ -3397,7 +3836,11 @@ impl Tier1 {
             f64::from(self.nodes[t as usize].n)
         };
         let sq = n.max(1.0).sqrt();
-        let c = f64::from(self.params.c_puct);
+        let c = if t == 0 && self.params.sib_escape_k != 0.0 {
+            f64::from(self.params.c_puct) * self.root_escape_mult()
+        } else {
+            f64::from(self.params.c_puct)
+        };
         let nd = &self.nodes[t as usize];
         let cache = nd.cache.as_ref().expect("cache");
         let len = nd.children.len();
@@ -3409,7 +3852,7 @@ impl Tier1 {
                 d
             }
         };
-        if !focused && !has_miss && !sib_on && matches!(z_stats, RootEnergyZ::None) {
+        if !focused && !has_miss && !sib_on && !inter_sib_on && matches!(z_stats, RootEnergyZ::None) {
             let scale = c * sq / cap_denom(cache.pri_sum);
             let sel_q = &cache.sel_q_p[..len];
             let pod = &cache.pri_over_denom[..len];
@@ -3455,6 +3898,13 @@ impl Tier1 {
             };
             let q_adj = if sib_on {
                 self.root_sib_adj_q(ch, q_base)
+            } else if inter_sib_on {
+                let sh = self.interior_sib_shift(t, ch);
+                if sh != 0.0 {
+                    sib_sigmoid(sib_logit(q_base) + sh)
+                } else {
+                    q_base
+                }
             } else {
                 q_base
             };
@@ -3478,6 +3928,7 @@ impl Tier1 {
         self.visits_done += 1;
         self.root_sib_dirty = true;
         let g = self.visits_done;
+        let mark_inter_sib = self.params.sib_reprice_interior > 0;
         for &t in path.iter().rev() {
             let nd = &mut self.nodes[t as usize];
             nd.n += 1;
@@ -3486,6 +3937,11 @@ impl Tier1 {
             nd.log.push((g, v as f32));
             nd.last_visit = g;
             nd.compacted = false;
+            if mark_inter_sib && t > 0 {
+                if let Some(cache) = nd.cache.as_mut() {
+                    cache.sib_dirty = true;
+                }
+            }
             self.sync_child(t);
             v = 1.0 - v;
         }
@@ -4198,7 +4654,7 @@ impl Tier1 {
         }
     }
 
-    /// Node `t`'s widening constants ([`T1Params::pw_c_deep`]).
+    /// Node `t`'s widening constants ([`T1Params::pw_c_deep`], [`T1Params::sib_escape_k`]).
     fn pw_at(&self, t: u32) -> (f32, f32) {
         let p = &self.params;
         if t != 0 && p.pw_c_deep > 0.0 {
@@ -4208,6 +4664,8 @@ impl Tier1 {
                 p.pw_alpha
             };
             (p.pw_c_deep, a)
+        } else if t == 0 && p.sib_escape_k != 0.0 {
+            (p.pw_c * self.root_escape_mult() as f32, p.pw_alpha)
         } else {
             (p.pw_c, p.pw_alpha)
         }
@@ -4219,7 +4677,12 @@ impl Tier1 {
         if t == 0 && self.focus != NONE {
             let (kids, n) = self.focus_counts();
             let n = n + self.root_inflight.saturating_sub(1);
-            let k = pw_limit(p.pw_c, p.pw_alpha, n);
+            let pc = if p.sib_escape_k != 0.0 {
+                p.pw_c * self.root_escape_mult() as f32
+            } else {
+                p.pw_c
+            };
+            let k = pw_limit(pc, p.pw_alpha, n);
             return !self.focus_dead && ((kids + nd.widening) as f64) < k;
         }
         let (pc, pa) = self.pw_at(t);
@@ -4276,7 +4739,12 @@ impl Tier1 {
         if t == 0 && self.focus != NONE {
             let (kids, n) = self.focus_counts();
             let n = n + self.root_inflight.saturating_sub(1);
-            let k = pw_limit(p.pw_c, p.pw_alpha, n);
+            let pc = if p.sib_escape_k != 0.0 {
+                p.pw_c * self.root_escape_mult() as f32
+            } else {
+                p.pw_c
+            };
+            let k = pw_limit(pc, p.pw_alpha, n);
             return nd.widening > 0 && !self.focus_dead && (kids as f64) < k;
         }
         let (pc, pa) = self.pw_at(t);
@@ -6188,6 +6656,9 @@ impl Tier1 {
             } else {
                 None
             };
+            if t == 0 && self.params.sib_escape_k != 0.0 {
+                self.ensure_root_sib(self.focus != NONE);
+            }
             let widen = match ts_pick {
                 Some(TsPick::Widen) => true,
                 Some(_) => false,
@@ -7480,6 +7951,78 @@ impl Tier1 {
                 let draw = mean_q + sd * z;
                 if draw > best.0 {
                     best = (draw, idx);
+                }
+            }
+            best.1
+        } else if self.params.sib_reprice_mut {
+            // Correlated Core+Idio Thompson draws (`#522` Feature 1 #3): shift `done_n <= 1`
+            // kids by Mode-4 differential (when active at `t == 0` or `t > 0`) and draw one
+            // shared `Z_core` per distinct `core_key` so dead Cores with many `n=1` kids cannot
+            // win by `+1.87 sigma` independent-max inflation.
+            let use_root_m4 = t == 0
+                && self.params.sib_reprice_active()
+                && self.params.sib_reprice_mode == 4;
+            if use_root_m4 {
+                self.ensure_root_sib(self.focus != NONE);
+            }
+            let use_inter_m4 = t > 0
+                && self.params.sib_reprice_interior > 0
+                && self.params.sib_reprice_scale != 0.0
+                && self.nodes[t as usize].n >= 16
+                && self.nodes[t as usize].children.len() >= 6;
+            if use_inter_m4 {
+                self.ensure_interior_sib(t);
+            }
+            self.sib_mut_z.clear();
+            let len = self.nodes[t as usize].cache.as_ref().expect("cache").mut_q_p.len();
+            let mut best = (f64::NEG_INFINITY, usize::MAX);
+            for i in 0..len {
+                let (q_raw, sd) = {
+                    let cache = self.nodes[t as usize].cache.as_ref().expect("cache");
+                    (cache.mut_q_p[i], cache.mut_sd[i])
+                };
+                if !q_raw.is_finite() {
+                    continue;
+                }
+                let ch = self.nodes[t as usize].children[i];
+                let core_key = self.nodes[ch as usize].core_key;
+                let shift = if use_root_m4 {
+                    self.root_sib_mode4_shift(ch)
+                } else if use_inter_m4 {
+                    self.interior_sib_shift(t, ch)
+                } else {
+                    0.0
+                };
+                let q_i = if shift != 0.0 {
+                    sib_sigmoid(sib_logit(q_raw) + shift)
+                } else {
+                    q_raw
+                };
+                let z_core = *self
+                    .sib_mut_z
+                    .entry(core_key)
+                    .or_insert_with(|| StandardNormal.sample(&mut frng));
+                let sd_half = sd * FRAC_1_SQRT_2;
+                let base = q_i + sd_half * z_core;
+                if base + 7.5 * sd_half <= best.0 {
+                    continue;
+                }
+                let z_i = if base + 3.0 * sd_half <= best.0 {
+                    if frng.next_u64() >= NORMAL_P_GT_3 {
+                        continue;
+                    }
+                    sample_normal_gt(&mut frng, 3.0)
+                } else if base + 2.0 * sd_half <= best.0 {
+                    if frng.next_u64() >= NORMAL_P_GT_2 {
+                        continue;
+                    }
+                    sample_normal_gt(&mut frng, 2.0)
+                } else {
+                    StandardNormal.sample(&mut frng)
+                };
+                let draw = base + sd_half * z_i;
+                if draw > best.0 {
+                    best = (draw, i);
                 }
             }
             best.1
@@ -11538,6 +12081,19 @@ mod tests {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(4000);
+        let sib_reprice_interior: u8 = env::var("PROD_SREPI")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let sib_reprice_mut: bool = env::var("PROD_SREPMUT").is_ok_and(|v| v == "1");
+        let sib_escape_k: f32 = env::var("PROD_SREPEK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0);
+        let sib_reprice_scale: f32 = env::var("PROD_SREPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.5);
         let params = T1Params {
             pw_c: 16.0,
             pw_alpha: 0.5,
@@ -11563,6 +12119,11 @@ mod tests {
             mutant_p: 0.5,
             mutant_fast: true,
             mutant_guide_temp: 1.5,
+            sib_reprice_interior,
+            sib_reprice_mut,
+            sib_escape_k,
+            sib_reprice_scale,
+            sib_reprice_core_min: 1,
             ..T1Params::default()
         };
         tally::flush();
@@ -12593,6 +13154,449 @@ mod tests {
         );
         t_live.run_inflight(&HashLatticeEval, 80, 4).unwrap();
         assert!(t_live.nodes[0].pm.is_some_and(f64::is_finite));
+    }
+
+    #[test]
+    fn tier1_sib_reprice_interior_d1_perspective_and_cache() {
+        let mut rng = ChaCha8Rng::seed_from_u64(52201);
+        let pos = random_opening(8, 1.0884, &mut rng).0;
+        let st = StepState::begin(&pos, 103);
+
+        // Build a real 2-ply tree with a widened d=1 opponent-to-move node `t_opp` (>= 10 kids).
+        let base_p = T1Params {
+            sib_reprice_interior: 1,
+            sib_reprice_scale: 0.5,
+            sib_reprice_core_min: 1,
+            backup_p: 16.0,
+            c_puct: 0.0,
+            pw_c: 1.0,
+            pw_alpha: 0.35,
+            pw_c_deep: 3.0,
+            pw_alpha_deep: 0.75,
+            ..T1Params::default()
+        };
+        let mut t = Tier1::new(st.clone(), base_p.clone());
+        t.run(&HashLatticeEval, 160).unwrap();
+        let t_opp = t.nodes[0]
+            .children
+            .iter()
+            .copied()
+            .max_by_key(|&c| t.nodes[c as usize].children.len())
+            .expect("d=1 child");
+        assert!(
+            t.nodes[t_opp as usize].children.len() >= 10,
+            "expected >= 10 kids on d=1 opponent node, got {}",
+            t.nodes[t_opp as usize].children.len()
+        );
+        assert_ne!(
+            t.nodes[t_opp as usize].state.flipped,
+            t.nodes[0].state.flipped,
+            "d=1 node must be opponent-to-move"
+        );
+        t.nodes[t_opp as usize].children.truncate(10);
+        t.nodes[t_opp as usize].n = 120;
+
+        // 1. Explicit d=1 opponent-to-move perspective (`#523` #1):
+        //    Each child `ch` of `t_opp` has root-player to move, so `cn.pm` / `cn.log[0].1` are
+        //    in ROOT-player perspective (`1 - opp_v`).
+        //    Core 101 (Fates 11): opponent finds a refutation -> root value drops 0.50 -> 0.30
+        //    (opponent value rises 0.50 -> 0.70!).
+        //    Core 202 (Fates 22): opponent line fails -> root value rises 0.50 -> 0.65
+        //    (opponent value drops 0.50 -> 0.35!).
+        let specs_d1: [(f32, f64, u32, u64, u64); 10] = [
+            // (v0_opp, q_opp, n, core_key, fates_key)
+            (0.50, 0.70, 16, 101, 11),
+            (0.50, 0.70, 16, 101, 11),
+            (0.50, 0.70, 16, 101, 11),
+            (0.50, 0.35, 16, 202, 22),
+            (0.50, 0.35, 16, 202, 22),
+            (0.50, 0.35, 16, 202, 22),
+            // n=1 candidates for opponent:
+            (0.74, 0.74, 1, 101, 11), // idx 6: Core 101 (lifted for opponent -> beats idx 7!)
+            (0.75, 0.75, 1, 202, 22), // idx 7: Core 202 (demoted for opponent)
+            (0.50, 0.50, 1, 303, 33), // idx 8: unobserved Core + unobserved Fates -> 0.0 shift
+            (0.50, 0.50, 1, 404, 11), // idx 9: unobserved Core sharing winning Fates 11
+        ];
+        for (i, &c) in t.nodes[t_opp as usize].children.clone().iter().enumerate() {
+            let (v0_opp, q_opp, n, ck, fk) = specs_d1[i];
+            let v0_root = 1.0 - v0_opp;
+            let q_root = 1.0 - q_opp;
+            let cn = &mut t.nodes[c as usize];
+            cn.child_idx = i as u32;
+            cn.n = n;
+            cn.inflight = 0;
+            cn.terminal = None;
+            cn.w = q_root * f64::from(n);
+            cn.short = 0.0;
+            cn.pm = (n >= 2).then_some(q_root);
+            cn.log = vec![(1, v0_root)];
+            cn.core_key = ck;
+            cn.fates_key = fk;
+        }
+        t.nodes[t_opp as usize].cache = None;
+        t.ensure_pri_cache(t_opp);
+        let pm_before: Vec<Option<f64>> = t.nodes.iter().map(|nd| nd.pm).collect();
+        let q_before: Vec<f64> = t.nodes.iter().map(T1Node::q).collect();
+        let sel_qp_before: Vec<f64> = t.nodes[t_opp as usize].cache.as_ref().unwrap().sel_q_p.clone();
+
+        // Under `srepi = 1` (FC-Core-only): Core 101 n=1 (idx 6) is lifted above Core 202 n=1 (idx 7).
+        let picked = t.select(t_opp);
+        assert_eq!(
+            picked,
+            Some(t.nodes[t_opp as usize].children[6]),
+            "d=1 opponent select() must lift Core 101 refutation Core-mate above higher-v0 Core 202"
+        );
+        // Zero self-feedback on done_n >= 2 kids, zero shift on unobserved Core 303 & Core 404 (srepi=1).
+        let kids_opp = t.nodes[t_opp as usize].children.clone();
+        assert_eq!(t.interior_sib_shift(t_opp, kids_opp[0]), 0.0);
+        assert!(t.interior_sib_shift(t_opp, kids_opp[6]) > 0.0);
+        assert!(t.interior_sib_shift(t_opp, kids_opp[7]) < 0.0);
+        assert_eq!(t.interior_sib_shift(t_opp, kids_opp[8]), 0.0);
+        assert_eq!(
+            t.interior_sib_shift(t_opp, kids_opp[9]),
+            0.0,
+            "srepi=1 (FC-only) must NOT shift unobserved Core 404 sharing Fates 11"
+        );
+        // `bp=16` isolation: pm/q/sel_q_p untouched, and `sib_dirty` is now false (cached).
+        assert_eq!(pm_before, t.nodes.iter().map(|nd| nd.pm).collect::<Vec<_>>());
+        assert_eq!(q_before, t.nodes.iter().map(T1Node::q).collect::<Vec<_>>());
+        assert_eq!(sel_qp_before, t.nodes[t_opp as usize].cache.as_ref().unwrap().sel_q_p);
+        assert!(!t.nodes[t_opp as usize].cache.as_ref().unwrap().sib_dirty);
+
+        // `backup_w` along path containing `t_opp` marks `cache.sib_dirty = true`.
+        t.backup_w(&[0, t_opp, kids_opp[0]], 0.30, 1.0);
+        assert!(t.nodes[t_opp as usize].cache.as_ref().unwrap().sib_dirty);
+
+        // 2. Under `srepi = 2` (F + FC): unobserved Core 404 sharing winning Fates 11 gets positive shift,
+        //    while unobserved Core 303 (Fates 33) stays strictly 0.0!
+        t.params.sib_reprice_interior = 2;
+        t.nodes[t_opp as usize].cache.as_mut().unwrap().sib_dirty = true;
+        t.ensure_interior_sib(t_opp);
+        assert!(
+            t.interior_sib_shift(t_opp, kids_opp[9]) > 0.0,
+            "srepi=2 (F+FC) must propagate positive Fates(11) shift to Core 404"
+        );
+        assert_eq!(t.interior_sib_shift(t_opp, kids_opp[8]), 0.0);
+        assert_eq!(t.interior_sib_shift(t_opp, kids_opp[0]), 0.0);
+
+        // 3. Exact invariance to uniform `theta_t` shift across all observed Cores (both srepi=1 and 2).
+        for imode in [1u8, 2u8] {
+            t.params.sib_reprice_interior = imode;
+            for (i, &c) in kids_opp.iter().take(6).enumerate() {
+                let cn = &mut t.nodes[c as usize];
+                cn.n = 16;
+                cn.w = 0.35 * 16.0; // uniform +0.15 for opponent
+                cn.pm = Some(0.35);
+                cn.log = vec![(1, 0.50)];
+                cn.core_key = if i < 3 { 101 } else { 202 };
+                cn.fates_key = if i < 3 { 11 } else { 22 };
+            }
+            t.nodes[t_opp as usize].cache.as_mut().unwrap().sib_dirty = true;
+            t.ensure_interior_sib(t_opp);
+            for &idx in &[6usize, 7, 8, 9] {
+                assert!(
+                    t.interior_sib_shift(t_opp, kids_opp[idx]).abs() < 1e-12,
+                    "srepi={imode} uniform shift must give strictly 0.0 (idx={idx})"
+                );
+            }
+        }
+
+        // 4. `srepi = 0` bit-exact parity vs default + live `srepi = 1, 2` smoke.
+        let p_off = T1Params {
+            backup_p: 16.0,
+            core_pool: true,
+            core_pool_ew: 0.025,
+            ..T1Params::default()
+        };
+        let mut t_a = Tier1::new(st.clone(), p_off.clone());
+        t_a.run_inflight(&HashLatticeEval, 80, 4).unwrap();
+        let mut t_b = Tier1::new(
+            st.clone(),
+            T1Params {
+                sib_reprice_interior: 0,
+                ..p_off.clone()
+            },
+        );
+        t_b.run_inflight(&HashLatticeEval, 80, 4).unwrap();
+        assert_eq!(t_a.nodes[0].w.to_bits(), t_b.nodes[0].w.to_bits());
+        assert_eq!(
+            t_a.nodes[0].pm.map(f64::to_bits),
+            t_b.nodes[0].pm.map(f64::to_bits)
+        );
+        for imode in [1u8, 2u8] {
+            let mut t_on = Tier1::new(
+                st.clone(),
+                T1Params {
+                    sib_reprice_interior: imode,
+                    sib_reprice_scale: 0.5,
+                    sib_reprice_core_min: 1,
+                    ..p_off.clone()
+                },
+            );
+            t_on.run_inflight(&HashLatticeEval, 96, 4).unwrap();
+            assert!(t_on.nodes[0].pm.is_some_and(f64::is_finite));
+        }
+    }
+
+    #[test]
+    fn tier1_sib_reprice_mut_correlated_thompson_and_shift() {
+        let mut rng = ChaCha8Rng::seed_from_u64(52202);
+        let pos = random_opening(8, 1.0884, &mut rng).0;
+        let st = StepState::begin(&pos, 107);
+
+        let build_root = |srepmut: bool, srep_m4: bool| -> (Tier1, HashSet<u32>) {
+            let mut t = Tier1::new(
+                st.clone(),
+                T1Params {
+                    sib_reprice: srep_m4,
+                    sib_reprice_mode: 4,
+                    sib_reprice_scale: 0.5,
+                    sib_reprice_core_min: 1,
+                    sib_reprice_min_evidence: 1,
+                    sib_reprice_mut: srepmut,
+                    mutant_p: 1.0,
+                    mutant_fast: false,
+                    backup_p: 16.0,
+                    pw_c: 4.0,
+                    pw_alpha: 0.75,
+                    ..T1Params::default()
+                },
+            );
+            t.run(&HashLatticeEval, 160).unwrap();
+            assert!(
+                t.nodes[0].children.len() >= 24,
+                "expected >= 24 root kids, got {}",
+                t.nodes[0].children.len()
+            );
+            t.nodes[0].children.truncate(24);
+            let mut dead_sinks = HashSet::new();
+            // Kids 0..3: Good Core 101 (n=16, rose 0.52 -> 0.62).
+            // Kids 3..6: Dead Core 202 evidence (n=16, crashed 0.55 -> 0.30).
+            // Kids 6..24: 18 unvisited n=1 kids in Dead Core 202 (raw v0=0.55, large sd!).
+            for (i, &c) in t.nodes[0].children.clone().iter().enumerate() {
+                let cn = &mut t.nodes[c as usize];
+                cn.child_idx = i as u32;
+                cn.inflight = 0;
+                cn.terminal = None;
+                cn.short = 0.0;
+                if i < 3 {
+                    cn.n = 16;
+                    cn.w = (1.0 - 0.62) * 16.0;
+                    cn.pm = Some(1.0 - 0.62);
+                    cn.log = vec![(1, 1.0 - 0.52)];
+                    cn.core_key = 101;
+                    cn.fates_key = 11;
+                } else if i < 6 {
+                    cn.n = 16;
+                    cn.w = (1.0 - 0.30) * 16.0;
+                    cn.pm = Some(1.0 - 0.30);
+                    cn.log = vec![(1, 1.0 - 0.55)];
+                    cn.core_key = 202;
+                    cn.fates_key = 22;
+                    dead_sinks.insert(cn.sink);
+                } else {
+                    cn.n = 1;
+                    cn.w = 1.0 - 0.55;
+                    cn.pm = None;
+                    cn.log = vec![(1, 1.0 - 0.55)];
+                    cn.core_key = 202;
+                    cn.fates_key = 22;
+                    dead_sinks.insert(cn.sink);
+                }
+            }
+            t.nodes[0].cache = None;
+            t.root_sib_dirty = true;
+            t.ensure_cache(0);
+            (t, dead_sinks)
+        };
+
+        let sample_dead_rate = |srepmut: bool, srep_m4: bool| -> f64 {
+            let (mut t, dead_sinks) = build_root(srepmut, srep_m4);
+            let mut_q_before = t.nodes[0].cache.as_ref().unwrap().mut_q_p.clone();
+            let mut dead_hits = 0u32;
+            let trials = 600u32;
+            for _ in 0..trials {
+                let _ = t.mutant_start_inner(0, false).unwrap();
+                let picked_idx = t.nodes[0].cache.as_ref().unwrap().last_mut_idx as usize;
+                let picked_ch = t.nodes[0].children[picked_idx];
+                if dead_sinks.contains(&t.nodes[picked_ch as usize].sink) {
+                    dead_hits += 1;
+                }
+            }
+            assert_eq!(
+                mut_q_before,
+                t.nodes[0].cache.as_ref().unwrap().mut_q_p,
+                "mutant_start_inner must never mutate cached mut_q_p"
+            );
+            f64::from(dead_hits) / f64::from(trials)
+        };
+
+        let r_iid = sample_dead_rate(false, false);
+        let r_corr_only = sample_dead_rate(true, false);
+        let r_corr_m4 = sample_dead_rate(true, true);
+        assert!(
+            r_corr_only < r_iid - 0.15,
+            "correlated Core+Idio draw must sharply cut dead-Core selection ({r_corr_only:.3} vs i.i.d. {r_iid:.3})"
+        );
+        assert!(
+            r_corr_m4 < r_corr_only,
+            "adding Mode-4 differential shift must further cut dead-Core selection ({r_corr_m4:.3} vs {r_corr_only:.3})"
+        );
+    }
+
+    #[test]
+    fn tier1_sib_escape_k_theta_dc_and_neutral_root() {
+        let mut rng = ChaCha8Rng::seed_from_u64(52203);
+        let pos = random_opening(8, 1.0884, &mut rng).0;
+        let st = StepState::begin(&pos, 113);
+
+        let make_root = |params: T1Params, specs: &[(f32, f64, u32)]| -> Tier1 {
+            let mut t = Tier1::new(st.clone(), params);
+            t.nodes[0].n = 200;
+            for (idx, &(v0_p, q_p, n)) in specs.iter().enumerate() {
+                let id = t.nodes.len() as u32;
+                let v0_c = 1.0 - v0_p;
+                let q_c = 1.0 - q_p;
+                t.nodes.push(T1Node {
+                    state: st.clone(),
+                    parent: 0,
+                    sink: NONE,
+                    lattice: None,
+                    terminal: None,
+                    n,
+                    w: q_c * f64::from(n),
+                    short: 0.0,
+                    frac: 1.0,
+                    children: Vec::new(),
+                    widen_done: false,
+                    found: (idx + 1) as u32,
+                    found_visit: (idx + 1) as u32,
+                    turns_found: 0,
+                    log: vec![(1, v0_c)],
+                    widening: 0,
+                    trunk: None,
+                    option: false,
+                    pending: 0,
+                    inflight: 0,
+                    chose: 0,
+                    value_pending: false,
+                    fresh_v: None,
+                    prefix: [NONE, NONE, NONE],
+                    core_key: (idx as u64) + 1,
+                    fates_key: 0,
+                    core_v2: None,
+                    trace: Vec::new(),
+                    pm: (n >= 2).then_some(q_c),
+                    cdf: None,
+                    bs: None,
+                    child_idx: idx as u32,
+                    pm_contrib: (0.0, 0.0),
+                    lazy_p: 0.0,
+                    lazy_pow: 0.0,
+                    cache: None,
+                    last_visit: n,
+                    compacted: false,
+                });
+                t.nodes[0].children.push(id);
+            }
+            t.root_sib_dirty = true;
+            t
+        };
+
+        // 1. Neutral synthetic root (`#524`/`#525`): every done_n >= 4 kid has raw residual ==
+        //    sib_beta_dc(done_n), plus extra done_n = 2 kids with huge -0.25 drops (excluded!).
+        //    Must give theta_dc == 0 and escape_mult == 1.0 to < 1e-9.
+        let mut neutral_specs: Vec<(f32, f64, u32)> = [4u32, 6, 8, 12, 18, 24, 36, 48, 72, 96]
+            .into_iter()
+            .map(|n| {
+                let v0 = 0.50f32;
+                let q = sib_sigmoid(sib_logit(f64::from(v0)) + sib_beta_dc(n));
+                (v0, q, n)
+            })
+            .collect();
+        for _ in 0..4 {
+            neutral_specs.push((0.50, 0.25, 2)); // done_n = 2 must be excluded from theta_dc!
+        }
+        let p_ek = T1Params {
+            sib_escape_k: 1.0,
+            pw_c: 2.0,
+            pw_alpha: 0.5,
+            backup_p: 16.0,
+            ..T1Params::default()
+        };
+        let mut t_neut = make_root(p_ek.clone(), &neutral_specs);
+        t_neut.ensure_root_sib(false);
+        assert!(
+            t_neut.root_sib_theta_dc().abs() < 1e-9,
+            "neutral root must yield theta_dc ~ 0, got {}",
+            t_neut.root_sib_theta_dc()
+        );
+        assert!(
+            (t_neut.root_escape_mult() - 1.0).abs() < 1e-9,
+            "neutral root must yield escape_mult ~ 1, got {}",
+            t_neut.root_escape_mult()
+        );
+
+        // 2. Disappointing root (`theta_dc < 0`): escape_mult > 1.0 (clamped <= 1.6),
+        //    increases `pw_at(0).0` so `wants_widen(0)` widens more!
+        let bad_specs: Vec<(f32, f64, u32)> = (0..10).map(|_| (0.60, 0.35, 16)).collect();
+        let mut t_bad = make_root(p_ek.clone(), &bad_specs);
+        t_bad.ensure_root_sib(false);
+        let th_bad = t_bad.root_sib_theta_dc();
+        let mult_bad = t_bad.root_escape_mult();
+        assert!(th_bad < -0.50 && mult_bad > 1.3 && mult_bad <= 1.6);
+        assert!((t_bad.pw_at(0).0 - 2.0 * mult_bad as f32).abs() < 1e-5);
+        // Set root n so baseline pw_limit(2.0, 0.5, 25) = 10 == children.len(), while escape widens!
+        t_bad.nodes[0].n = 25;
+        assert!(t_bad.wants_widen(0), "disappointing root must widen more under sib_escape_k");
+        t_bad.params.sib_escape_k = 0.0;
+        assert!(!t_bad.wants_widen(0), "with sib_escape_k=0, n=25 & 10 kids must stop widening");
+
+        // 3. Outperforming root (`theta_dc > 0`): escape_mult < 1.0 (clamped >= 0.6), deepens more.
+        let good_specs: Vec<(f32, f64, u32)> = (0..10).map(|_| (0.40, 0.72, 16)).collect();
+        let mut t_good = make_root(
+            T1Params {
+                sib_escape_k: 2.0,
+                ..p_ek.clone()
+            },
+            &good_specs,
+        );
+        t_good.ensure_root_sib(false);
+        let th_good = t_good.root_sib_theta_dc();
+        let mult_good = t_good.root_escape_mult();
+        assert!(th_good > 0.50 && mult_good >= 0.6 && mult_good < 0.8);
+        assert!((t_good.pw_at(0).0 - 2.0 * mult_good as f32).abs() < 1e-5);
+
+        // 4. `srepek = 0.0` bit-exact parity + live `srepek = 1.0` smoke.
+        let p_base = T1Params {
+            backup_p: 16.0,
+            core_pool: true,
+            core_pool_ew: 0.025,
+            ..T1Params::default()
+        };
+        let mut t0 = Tier1::new(st.clone(), p_base.clone());
+        t0.run_inflight(&HashLatticeEval, 80, 4).unwrap();
+        let mut t0b = Tier1::new(
+            st.clone(),
+            T1Params {
+                sib_escape_k: 0.0,
+                ..p_base.clone()
+            },
+        );
+        t0b.run_inflight(&HashLatticeEval, 80, 4).unwrap();
+        assert_eq!(t0.nodes[0].w.to_bits(), t0b.nodes[0].w.to_bits());
+        assert_eq!(t0.nodes[0].pm.map(f64::to_bits), t0b.nodes[0].pm.map(f64::to_bits));
+
+        let mut t_on = Tier1::new(
+            st.clone(),
+            T1Params {
+                sib_escape_k: 1.0,
+                ..p_base
+            },
+        );
+        t_on.run_inflight(&HashLatticeEval, 80, 4).unwrap();
+        assert!(t_on.nodes[0].pm.is_some_and(f64::is_finite));
+        assert!(t_on.root_sib_theta_dc().is_finite());
     }
 }
 
