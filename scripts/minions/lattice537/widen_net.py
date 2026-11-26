@@ -3,21 +3,28 @@
 (identity-init zero-gamma ResBlocks) for lattice537 models (`PosNet` + `T2Net` +
 optional `CdfHead`, `Cdf2Head`, `RankHead`).
 
-Preserves exact forward outputs (`max |f_widened(x) - f_orig(x)| < 1e-4` with
-`--noise 0`) across all heads (`value`, `t1_node`, `t1_pos`, `energy`, `t2 prior`,
-`t2 value`, `t2 node`, `cdf`, `cdf2`, `rank`) in `eval()` mode, and exports all
-weights + ONNX artifacts (`tier1.onnx`, `tier2.onnx`, `value.onnx`,
-`value_sparse.onnx`, `lattice.json`, `meta.json`).
+Uses exact zero-sum consumer input splitting (`--in-noise 0.25`, `--out-noise 0.0`):
+for every twin pair `(i, i')`, consumer weights are split as `w * (0.5 + delta)` and
+`w * (0.5 - delta)` (`std(delta) = 0.5 * in_noise`, clamped to `[-0.45, +0.45]`,
+generalized via exact zero-sum rescaling for multiplicity `m >= 2`) while producer
+twin outputs remain exact copies (`out_noise = 0.0`). This guarantees:
+  1. Exact step-0 forward equivalence (`max |f_widened(x) - f_orig(x)| <= 2e-5`)
+     across all heads (`value`, `t1_node`, `t1_pos`, `energy`, `t2 prior`, `t2 value`,
+     `t2 node`, `cdf`, `cdf2`, `rank`) in `eval()` mode — zero initial Elo loss.
+  2. Immediate step-0 consumer symmetry breaking (`twin_sep ~= 0.25 >= 0.20`), so
+     duplicated producer channels receive distinct gradients from step 1 of AdamW
+     and specialize immediately instead of remaining collapsed.
 
 Example:
   CUDA_VISIBLE_DEVICES="" python/.venv/bin/python scripts/minions/lattice537/widen_net.py \\
     --in data/models/minions/lattice537/nets/gen1468 \\
     --out data/models/minions/lattice537/policy/widen128/seed \\
-    --t1-ch 128 --t2-ch 128 --noise 1e-3
+    --t1-ch 128 --t2-ch 128 --in-noise 0.25 --out-noise 0.0
 """
 
 import argparse
 import json
+import math
 import os
 import sys
 import tempfile
@@ -66,16 +73,41 @@ def _dup_groups(g: torch.Tensor, c_old: int):
 
 
 def _add_zero_sum_in_noise(w: torch.Tensor, g: torch.Tensor, c_old: int, noise: float, gen: torch.Generator, col_slice=None):
-    """Add exact zero-sum multiplicative symmetry-breaking noise across duplicated
-    input channels (`dim=1`). Preserves exact forward sum when duplicated inputs agree."""
+    """Add exact zero-sum multiplicative symmetry-breaking split across duplicated
+    input channels (`dim=1`). For a twin pair (`m = 2`) where `sub = w_old * 0.5`,
+    this produces `w_i = w_old * (0.5 + delta)` and `w_i' = w_old * (0.5 - delta)`
+    with `std(delta) = 0.5 * noise`, clamped to `[-0.45, +0.45]` (`|eps| <= 0.90`).
+    For general multiplicity `m >= 2`, centers i.i.d. normals, rescales by
+    `sqrt(m / (m - 1))` so `std(eps_r) = noise`, and scales any group exceeding `0.90`
+    uniformly so `sum_r eps_r == 0` holds identically and forward sums are exact."""
     if noise <= 0.0:
         return
     view = w if col_slice is None else w[:, col_slice]
     for idxs in _dup_groups(g, c_old):
+        m = len(idxs)
         sub = view[:, idxs]
-        delta = torch.randn(sub.shape, generator=gen, dtype=torch.float32) * noise
-        delta = delta - delta.mean(dim=1, keepdim=True)
-        view[:, idxs] = sub * (1.0 + delta.to(dtype=sub.dtype))
+        eps = torch.randn(sub.shape, generator=gen, dtype=torch.float32)
+        eps = eps - eps.mean(dim=1, keepdim=True)
+        eps = eps * (noise * math.sqrt(m / (m - 1)))
+        # Uniform radial clamp per output element preserves exact zero-sum for any m >= 2
+        # (and for m = 2 reduces identically to clamping delta = 0.5 * eps to [-0.45, +0.45]).
+        max_abs = eps.abs().amax(dim=1, keepdim=True)
+        eps = eps * (0.9 / max_abs.clamp_min(1e-12)).clamp_max(1.0)
+        view[:, idxs] = sub * (1.0 + eps.to(dtype=sub.dtype))
+
+
+def compute_twin_sep(w: torch.Tensor, g: torch.Tensor, c_old: int, axis: int = 1, col_slice=None) -> float:
+    """Mean relative separation `||w_i - w_i'||_2 / ||w_i + w_i'||_2` across duplicated
+    twin channels (`m >= 2`, taking the first pair `(idxs[0], idxs[1])` per group)."""
+    view = w if col_slice is None else (w[:, col_slice] if axis == 1 else w[col_slice])
+    seps = []
+    for idxs in _dup_groups(g, c_old):
+        a = view.select(axis, int(idxs[0])).float()
+        b = view.select(axis, int(idxs[1])).float()
+        denom = (a + b).norm().item()
+        if denom > 1e-12:
+            seps.append(float((a - b).norm().item() / denom))
+    return sum(seps) / len(seps) if seps else 0.0
 
 
 def _add_zero_sum_out_noise(w: torch.Tensor, g: torch.Tensor, c_old: int, noise: float, gen: torch.Generator):
@@ -383,7 +415,8 @@ def widen_models(
     t2_ch: int,
     t1_blocks: int,
     t2_blocks: int,
-    noise: float = 0.0,
+    in_noise: float = 0.25,
+    out_noise: float = 0.0,
     seed: int = 0,
     dev: str = "cpu",
 ):
@@ -422,12 +455,8 @@ def widen_models(
     g1, mult1 = make_channel_map(c1_old, t1_ch, gen)
     g2, mult2 = make_channel_map(c2_old, t2_ch, gen)
 
-    # Zero-sum noise on consumer inputs has exact 0 forward diff at step 0;
-    # zero-sum noise on duplicated output channels (stem/inp/c1) breaks forward activation
-    # symmetry directly while preserving the mean over duplicated copies (scaled gently so
-    # 14-block nonlinear propagation stays well within <2e-3 at --noise 1e-3).
-    in_noise = float(noise)
-    out_noise = float(noise) * 0.1
+    in_noise = float(in_noise)
+    out_noise = float(out_noise)
 
     # --- 1. PosNet / ResNet (net1) ---
     widen_conv_out(net1_old.stem[0], net1_new.stem[0], g1, out_noise, gen)
@@ -435,9 +464,11 @@ def widen_models(
 
     old_b1, old_tf1 = _blocks_list(net1_old.blocks)
     new_b1, new_tf1 = _blocks_list(net1_new.blocks)
+    g1_mids = []
     for idx, blk_new in enumerate(new_b1):
         if idx < b1_old:
             g_mid, mult_mid = make_channel_map(c1_old, t1_ch, gen)
+            g1_mids.append(g_mid)
             widen_resblock(old_b1[idx], blk_new, g1, mult1, g_mid, mult_mid, out_noise, in_noise, gen)
         else:
             init_identity_resblock(blk_new, gen)
@@ -466,9 +497,11 @@ def widen_models(
 
     old_b2, old_tf2 = _blocks_list(t2_old.blocks)
     new_b2, new_tf2 = _blocks_list(t2_new.blocks)
+    g2_mids = []
     for idx, blk_new in enumerate(new_b2):
         if idx < b2_old:
             g_mid, mult_mid = make_channel_map(c2_old, t2_ch, gen)
+            g2_mids.append(g_mid)
             widen_resblock(old_b2[idx], blk_new, g2, mult2, g_mid, mult_mid, out_noise, in_noise, gen)
         else:
             init_identity_resblock(blk_new, gen)
@@ -523,7 +556,10 @@ def widen_models(
         rank_new.fc2.load_state_dict(rank_old.fc2.state_dict())
         rank_new.eval()
 
-    return net1_new, t2_new, cdf_new, cdf2_new, rank_new, {"g1": g1, "g2": g2, "t1_arch": t1_arch_new, "arch": t2_arch_new}
+    return net1_new, t2_new, cdf_new, cdf2_new, rank_new, {
+        "g1": g1, "g2": g2, "g1_mids": g1_mids, "g2_mids": g2_mids,
+        "t1_arch": t1_arch_new, "arch": t2_arch_new,
+    }
 
 
 @torch.no_grad()
@@ -610,7 +646,8 @@ def save_widened(
     rank_new,
     cfg: dict,
     widen_info: dict,
-    noise: float,
+    in_noise: float,
+    out_noise: float,
     seed: int,
     export_onnx_files: bool = True,
     dev: str = "cpu",
@@ -657,56 +694,176 @@ def save_widened(
     if cfg["t1_trunk"]:
         new_meta["t1_trunk"] = True
     new_meta["widened_from"] = os.path.abspath(in_dir)
-    new_meta["widen_noise"] = noise
+    new_meta["widen_in_noise"] = in_noise
+    new_meta["widen_out_noise"] = out_noise
+    new_meta["widen_noise"] = in_noise
     new_meta["widen_seed"] = seed
     with open(os.path.join(out_dir, "meta.json"), "w") as f:
         json.dump(new_meta, f, indent=1)
 
 
+def report_twin_sep(net1_new, t2_new, cfg: dict, info: dict):
+    """Return consumer twin_sep diagnostics across t2.inp.0 and PosNet/T2Net ResBlocks."""
+    c1_old = cfg["c1_old"]
+    t1_ch = net1_new.stem[0].out_channels
+    g1 = info["g1"]
+    seps = {}
+    if t1_ch > c1_old:
+        seps["t2.inp.0"] = compute_twin_sep(t2_new.inp[0].weight, g1, c1_old, axis=1, col_slice=slice(0, t1_ch))
+        b1_list, _ = _blocks_list(net1_new.blocks)
+        c1_seps = [compute_twin_sep(b.c1.weight, g1, c1_old, axis=1) for b in b1_list[: cfg["b1_old"]]]
+        c2_seps = [
+            compute_twin_sep(b.c2.weight, info["g1_mids"][i], c1_old, axis=1)
+            for i, b in enumerate(b1_list[: cfg["b1_old"]])
+        ]
+        seps["pos.b*.c1"] = sum(c1_seps) / len(c1_seps)
+        seps["pos.b*.c2"] = sum(c2_seps) / len(c2_seps)
+    c2_old = cfg["c2_old"]
+    t2_ch = t2_new.inp[0].out_channels
+    if t2_ch > c2_old:
+        g2 = info["g2"]
+        b2_list, _ = _blocks_list(t2_new.blocks)
+        t2_c1 = [compute_twin_sep(b.c1.weight, g2, c2_old, axis=1) for b in b2_list[: cfg["b2_old"]]]
+        seps["t2.b*.c1"] = sum(t2_c1) / len(t2_c1)
+        seps["t2.kid"] = compute_twin_sep(t2_new.kid.weight, g2, c2_old, axis=1)
+    return seps
+
+
+def compute_twin_act_corr(h: torch.Tensor, g: torch.Tensor, c_old: int) -> float:
+    """Mean Pearson correlation between twin producer activations `(h[:, i], h[:, i'])` across `(B, H, W)`."""
+    corrs = []
+    for idxs in _dup_groups(g, c_old):
+        a = h[:, int(idxs[0])].float().reshape(-1)
+        b = h[:, int(idxs[1])].float().reshape(-1)
+        ac = a - a.mean()
+        bc = b - b.mean()
+        denom = (ac.norm() * bc.norm()).item()
+        if denom > 1e-12:
+            corrs.append(float((ac * bc).sum().item() / denom))
+    return sum(corrs) / len(corrs) if corrs else 1.0
+
+
+def _effective_rank(h: torch.Tensor) -> float:
+    """Effective rank `exp(H(s_i / sum s))` of channel activation matrix `[N, C]`."""
+    x = h.float().permute(0, 2, 3, 1).reshape(-1, h.shape[1])
+    x = x - x.mean(dim=0, keepdim=True)
+    s = torch.linalg.svdvals(x)
+    p = (s * s)
+    p = p / p.sum().clamp_min(1e-12)
+    p = p.clamp_min(1e-12)
+    return float(torch.exp(-(p * p.log()).sum()).item())
+
+
+def run_adamw_divergence_check(net1_old, t2_old, cdf_old, cdf2_old, rank_old, cfg: dict, t1_ch: int, t2_ch: int, steps: int = 30, dev: str = "cpu"):
+    """Compare 30-step synthetic AdamW divergence under `in_noise=1e-3` vs `in_noise=0.25, out_noise=0.0`."""
+    c1_old, b1_old = cfg["c1_old"], cfg["b1_old"]
+    b2_old = cfg["b2_old"]
+    gen_x = torch.Generator().manual_seed(999)
+    B = 8
+    x_root = torch.zeros(B, sl.SPARSE_DIM + sl.N_SCALARS, device=dev)
+    for b in range(B):
+        x_root[b, torch.randperm(sl.SPARSE_DIM, generator=gen_x)[:48]] = 1.0
+    x_root[:, sl.SPARSE_DIM :] = torch.randn(B, sl.N_SCALARS, generator=gen_x) * 0.5
+    # Synthetic targets slightly shifted from step-0 predictions to drive real gradients
+    with torch.no_grad():
+        tr0 = L.Trunk(net1_old).eval()
+        h0 = tr0.forward_trunk(x_root)
+        vn0, _ = t2_old.forward_root(h0, x_root)
+        y_tgt = torch.sigmoid(vn0 + torch.randn(B, generator=gen_x) * 0.8)
+
+    stats = {}
+    for tag, in_n, out_n in [("legacy_1e-3", 1e-3, 1e-4), ("exact_in025", 0.25, 0.0)]:
+        n1, n2, _, _, _, info = widen_models(
+            net1_old, t2_old, cdf_old, cdf2_old, rank_old, cfg,
+            t1_ch=t1_ch, t2_ch=t2_ch, t1_blocks=b1_old, t2_blocks=b2_old,
+            in_noise=in_n, out_noise=out_n, seed=42, dev=dev,
+        )
+        # Keep BN frozen just like live --freeze-bn training
+        n1.eval(); n2.eval()
+        trunk = L.Trunk(n1, update_unused_head_bn=False)
+        opt = torch.optim.AdamW(list(n1.parameters()) + list(n2.parameters()), lr=3e-4, weight_decay=1e-4)
+        g1 = info["g1"]
+
+        with torch.no_grad():
+            h_init = trunk.forward_trunk(x_root)
+            erank_0 = _effective_rank(h_init)
+            act_sep_0 = compute_twin_sep(h_init, g1, c1_old, axis=1)
+            act_corr_0 = compute_twin_act_corr(h_init, g1, c1_old)
+
+        for _ in range(steps):
+            opt.zero_grad(set_to_none=True)
+            h = trunk.forward_trunk(x_root)
+            v_node, _ = n2.forward_root(h, x_root)
+            loss = (torch.sigmoid(v_node) - y_tgt).pow(2).mean()
+            loss.backward()
+            opt.step()
+
+        with torch.no_grad():
+            h_end = trunk.forward_trunk(x_root)
+            erank_end = _effective_rank(h_end)
+            act_sep_end = compute_twin_sep(h_end, g1, c1_old, axis=1)
+            act_corr_end = compute_twin_act_corr(h_end, g1, c1_old)
+            stem_sep_end = compute_twin_sep(n1.stem[0].weight, g1, c1_old, axis=0)
+            inp_sep_end = compute_twin_sep(n2.inp[0].weight, g1, c1_old, axis=1, col_slice=slice(0, t1_ch))
+        stats[tag] = {
+            "act_sep_0": act_sep_0, "act_sep_end": act_sep_end,
+            "act_corr_0": act_corr_0, "act_corr_end": act_corr_end,
+            "stem_sep_end": stem_sep_end, "inp_sep_end": inp_sep_end,
+            "erank_0": erank_0, "erank_end": erank_end,
+        }
+    return stats
+
+
 def run_self_test(in_dir: str, t1_ch: int, t2_ch: int, dev: str = "cpu"):
-    """Self-test widening + depth extension + symmetry-breaking noise + ONNX export."""
+    """Self-test exact zero-sum consumer widening, depth extension, AdamW divergence, and ONNX export."""
     print(f"=== widen_net.py self-test on {in_dir} (dev={dev}) ===")
     net1_old, t2_old, cdf_old, cdf2_old, rank_old, cfg = load_source_models(in_dir, dev)
     c1_old, b1_old = cfg["c1_old"], cfg["b1_old"]
     c2_old, b2_old = cfg["c2_old"], cfg["b2_old"]
     print(f"Source: t1={cfg['t1_kind']}:{c1_old}x{b1_old}, t2={c2_old}x{b2_old}, gpool={cfg['gpool']}, lview_v2={cfg['lview_v2']}, ehead={cfg['energy_arch']}, cdf={cfg['cdf_file']}, cdf2={cfg['cdf2_file']}")
 
-    # Test 1: Exact function preservation (noise=0, widened width + appended identity blocks)
-    for label, b1_new, b2_new in [
-        ("width-only noise=0", b1_old, b2_old),
-        ("width+depth(+2/+2) noise=0", b1_old + 2, b2_old + 2),
+    # Test 1: Exact step-0 equivalence with default in_noise=0.25, out_noise=0.0 (t1-only, both, and +2/+2 depth)
+    for label, c1_n, c2_n, b1_n, b2_n, in_n in [
+        ("in=0, out=0 (width)", t1_ch, t2_ch, b1_old, b2_old, 0.0),
+        ("in=0.25, out=0 (t1-only 128/96)", t1_ch, c2_old, b1_old, b2_old, 0.25),
+        ("in=0.25, out=0 (both 128/128)", t1_ch, t2_ch, b1_old, b2_old, 0.25),
+        ("in=0.25, out=0 (+2/+2 depth)", t1_ch, t2_ch, b1_old + 2, b2_old + 2, 0.25),
     ]:
         n1, n2, c1, c2, rk, info = widen_models(
             net1_old, t2_old, cdf_old, cdf2_old, rank_old, cfg,
-            t1_ch=t1_ch, t2_ch=t2_ch, t1_blocks=b1_new, t2_blocks=b2_new, noise=0.0, seed=0, dev=dev,
+            t1_ch=c1_n, t2_ch=c2_n, t1_blocks=b1_n, t2_blocks=b2_n,
+            in_noise=in_n, out_noise=0.0, seed=42, dev=dev,
         )
         diffs = verify_equivalence(net1_old, t2_old, cdf_old, cdf2_old, rank_old, n1, n2, c1, c2, rk, cfg, dev=dev)
+        seps = report_twin_sep(n1, n2, cfg, info)
         worst = max(diffs.values())
         print(f"  [{label}] worst={worst:.3e} | " + " ".join(f"{k}={v:.2e}" for k, v in diffs.items()))
-        assert worst < 1e-4, f"{label} exceeded 1e-4: {diffs}"
+        if seps:
+            print(f"    consumer twin_sep: " + " ".join(f"{k}={v:.3f}" for k, v in seps.items()))
+        assert worst <= 5e-5, f"{label} exceeded 5e-5: {diffs}"
+        if in_n >= 0.25 and c1_n > c1_old:
+            assert seps["t2.inp.0"] >= 0.20, f"t2.inp.0 twin_sep too low: {seps}"
+            assert seps["pos.b*.c1"] >= 0.20 and seps["pos.b*.c2"] >= 0.20, f"PosNet twin_sep too low: {seps}"
+        if in_n == 0.25 and c1_n == t1_ch and c2_n == t2_ch and b1_n == b1_old and b2_n == b2_old:
+            n1_save, n2_save, c1_save, c2_save, rk_save, info_save = n1, n2, c1, c2, rk, info
 
-    # Test 2: Symmetry-breaking noise=1e-3 (verify symmetry broken + max diff < 2e-3 + ONNX export)
-    n1, n2, c1, c2, rk, info = widen_models(
-        net1_old, t2_old, cdf_old, cdf2_old, rank_old, cfg,
-        t1_ch=t1_ch, t2_ch=t2_ch, t1_blocks=b1_old, t2_blocks=b2_old, noise=1e-3, seed=42, dev=dev,
-    )
-    diffs_n = verify_equivalence(net1_old, t2_old, cdf_old, cdf2_old, rank_old, n1, n2, c1, c2, rk, cfg, dev=dev)
-    worst_n = max(diffs_n.values())
-    print(f"  [width noise=1e-3] worst={worst_n:.3e} | " + " ".join(f"{k}={v:.2e}" for k, v in diffs_n.items()))
-    assert worst_n < 2e-3, f"noise=1e-3 exceeded 2e-3: {diffs_n}"
-
-    # Confirm symmetry is genuinely broken on duplicated stem & c1 output channels and consumer inputs
-    dup_g1 = _dup_groups(info["g1"], c1_old)
-    if dup_g1:
-        pair = dup_g1[0]
-        stem_gap = float((n1.stem[0].weight[pair[0]] - n1.stem[0].weight[pair[1]]).abs().max().item())
-        inp_gap = float((n2.inp[0].weight[:, pair[0]] - n2.inp[0].weight[:, pair[1]]).abs().max().item())
-        print(f"  [symmetry-break] stem dup gap={stem_gap:.3e}, t2.inp dup gap={inp_gap:.3e}")
-        assert stem_gap > 0.0 and inp_gap > 0.0, "Duplicated channels failed to break symmetry!"
+    # Test 2: 30-step synthetic AdamW gradient divergence (in_noise=0.25 vs legacy 1e-3)
+    div = run_adamw_divergence_check(net1_old, t2_old, cdf_old, cdf2_old, rank_old, cfg, t1_ch=t1_ch, t2_ch=c2_old, steps=30, dev=dev)
+    for tag, st in div.items():
+        print(
+            f"  [AdamW 30-step {tag}] act_sep: {st['act_sep_0']:.4f} -> {st['act_sep_end']:.4f} | "
+            f"act_corr: {st['act_corr_0']:.5f} -> {st['act_corr_end']:.5f} | "
+            f"stem_sep={st['stem_sep_end']:.4f} | t2.inp_sep={st['inp_sep_end']:.4f} | "
+            f"erank: {st['erank_0']:.2f} -> {st['erank_end']:.2f}"
+        )
+    assert div["exact_in025"]["act_sep_end"] > 5.0 * max(div["legacy_1e-3"]["act_sep_end"], 1e-6), div
+    assert div["exact_in025"]["stem_sep_end"] > 5.0 * max(div["legacy_1e-3"]["stem_sep_end"], 1e-6), div
+    assert div["exact_in025"]["act_corr_end"] < 0.99 and div["exact_in025"]["act_corr_end"] < div["legacy_1e-3"]["act_corr_end"], div
+    assert div["exact_in025"]["erank_end"] > div["exact_in025"]["erank_0"], div
 
     # Test 3: Full save + ONNX export + reload via load_teacher_models
     with tempfile.TemporaryDirectory(prefix="test_widen_onnx_") as td:
-        save_widened(td, in_dir, n1, n2, c1, c2, rk, cfg, info, noise=1e-3, seed=42, export_onnx_files=True, dev=dev)
+        save_widened(td, in_dir, n1_save, n2_save, c1_save, c2_save, rk_save, cfg, info_save, in_noise=0.25, out_noise=0.0, seed=42, export_onnx_files=True, dev=dev)
         expected_files = ["net.pt", "t2.pt", "tier1.onnx", "tier2.onnx", "value.onnx", "value_sparse.onnx", "lattice.json", "meta.json"]
         if cfg["cdf_file"]:
             expected_files.append(cfg["cdf_file"])
@@ -717,9 +874,10 @@ def run_self_test(in_dir: str, t1_ch: int, t2_ch: int, dev: str = "cpu"):
             assert os.path.exists(fp) and os.path.getsize(fp) > 0, f"Missing/empty artifact: {fn}"
         lat_out = json.load(open(os.path.join(td, "lattice.json")))
         assert lat_out["c_trunk"] == t1_ch and lat_out.get("lview_v2") == cfg["lview_v2"], lat_out
-        # Verify reloaded widened net via learner's load_teacher_models matches identically
-        _, _, tv1_reloaded, rinfo = L.load_teacher_models(td, dev, need_t2=True, tag="widen-check")
-        assert rinfo["t1_arch"] == info["t1_arch"] and rinfo["arch"] == info["arch"], rinfo
+        meta_out = json.load(open(os.path.join(td, "meta.json")))
+        assert meta_out["widen_in_noise"] == 0.25 and meta_out["widen_out_noise"] == 0.0, meta_out
+        _, _, _, rinfo = L.load_teacher_models(td, dev, need_t2=True, tag="widen-check")
+        assert rinfo["t1_arch"] == info_save["t1_arch"] and rinfo["arch"] == info_save["arch"], rinfo
         print(f"  [ONNX + reload] PASS: all {len(expected_files)} artifacts written, lattice.json={lat_out}")
 
     print("ALL widen_net.py SELF-TESTS PASSED!")
@@ -733,11 +891,13 @@ def main():
     ap.add_argument("--t2-ch", type=int, default=0, help="Target tier-2 T2Net channels (0 = keep source)")
     ap.add_argument("--t1-blocks", type=int, default=0, help="Target tier-1 ResBlocks (0 = keep source; >source appends zero-gamma identity blocks)")
     ap.add_argument("--t2-blocks", type=int, default=0, help="Target tier-2 ResBlocks (0 = keep source; >source appends zero-gamma identity blocks)")
-    ap.add_argument("--noise", type=float, default=0.0, help="Zero-sum symmetry-breaking noise scale on duplicated channels (e.g. 1e-3)")
+    ap.add_argument("--in-noise", type=float, default=None, help="Zero-sum consumer input split std on duplicated channels (default: 0.25; exact forward preservation when --out-noise 0)")
+    ap.add_argument("--out-noise", type=float, default=None, help="Zero-sum producer output perturbation std on duplicated channels (default: 0.0 for exact step-0 equivalence)")
+    ap.add_argument("--noise", type=float, default=None, help="Deprecated alias: sets --in-noise X and --out-noise 0.1*X when those flags are omitted")
     ap.add_argument("--seed", type=int, default=0, help="RNG seed for channel duplication mapping and noise")
     ap.add_argument("--no-onnx", action="store_true", help="Skip ONNX export (save .pt + meta.json only)")
     ap.add_argument("--no-verify", action="store_true", help="Skip forward equivalence verification")
-    ap.add_argument("--self-test", action="store_true", help="Run full CPU self-test suite (noise=0, depth+2, noise=1e-3, ONNX export) in temp dir")
+    ap.add_argument("--self-test", action="store_true", help="Run full CPU self-test suite (exact step-0, twin_sep>=0.20, 30-step AdamW divergence, ONNX export)")
     args = ap.parse_args()
 
     dev = "cpu"
@@ -748,6 +908,14 @@ def main():
     if not args.out_dir:
         ap.error("--out is required unless --self-test is set")
 
+    if args.noise is not None:
+        print(f"NOTE: --noise is deprecated; prefer --in-noise (default 0.25) and --out-noise (default 0.0).", file=sys.stderr)
+        in_noise = args.in_noise if args.in_noise is not None else args.noise
+        out_noise = args.out_noise if args.out_noise is not None else args.noise * 0.1
+    else:
+        in_noise = 0.25 if args.in_noise is None else args.in_noise
+        out_noise = 0.0 if args.out_noise is None else args.out_noise
+
     net1_old, t2_old, cdf_old, cdf2_old, rank_old, cfg = load_source_models(args.in_dir, dev=dev)
     t1_ch = args.t1_ch or cfg["c1_old"]
     t2_ch = args.t2_ch or cfg["c2_old"]
@@ -757,13 +925,17 @@ def main():
     print(
         f"Widening {args.in_dir}: "
         f"t1 {cfg['t1_kind']}:{cfg['c1_old']}x{cfg['b1_old']} -> {cfg['t1_kind']}:{t1_ch}x{t1_blocks}, "
-        f"t2 {cfg['c2_old']}x{cfg['b2_old']} -> {t2_ch}x{t2_blocks}, noise={args.noise}, seed={args.seed}"
+        f"t2 {cfg['c2_old']}x{cfg['b2_old']} -> {t2_ch}x{t2_blocks}, in_noise={in_noise}, out_noise={out_noise}, seed={args.seed}"
     )
     net1_new, t2_new, cdf_new, cdf2_new, rank_new, info = widen_models(
         net1_old, t2_old, cdf_old, cdf2_old, rank_old, cfg,
         t1_ch=t1_ch, t2_ch=t2_ch, t1_blocks=t1_blocks, t2_blocks=t2_blocks,
-        noise=args.noise, seed=args.seed, dev=dev,
+        in_noise=in_noise, out_noise=out_noise, seed=args.seed, dev=dev,
     )
+
+    seps = report_twin_sep(net1_new, t2_new, cfg, info)
+    if seps:
+        print("Step-0 consumer twin_sep: " + " ".join(f"{k}={v:.4f}" for k, v in seps.items()))
 
     if not args.no_verify:
         diffs = verify_equivalence(
@@ -775,13 +947,13 @@ def main():
         print(f"Equivalence check (eval mode, worst={worst:.3e}):")
         for k, v in diffs.items():
             print(f"  {k:14s}: {v:.3e}")
-        if args.noise == 0.0 and worst >= 1e-4:
-            raise RuntimeError(f"Function-preservation check FAILED with noise=0: worst={worst:.3e} >= 1e-4")
+        if out_noise == 0.0 and worst >= 1e-4:
+            raise RuntimeError(f"Function-preservation check FAILED with out_noise=0: worst={worst:.3e} >= 1e-4")
 
     save_widened(
         args.out_dir, args.in_dir,
         net1_new, t2_new, cdf_new, cdf2_new, rank_new,
-        cfg, info, noise=args.noise, seed=args.seed,
+        cfg, info, in_noise=in_noise, out_noise=out_noise, seed=args.seed,
         export_onnx_files=not args.no_onnx, dev=dev,
     )
     print(f"Saved widened checkpoint to {args.out_dir} (t1={info['t1_arch']}, t2={info['arch']}, onnx={not args.no_onnx})")
