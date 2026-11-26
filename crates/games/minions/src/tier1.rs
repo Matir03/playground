@@ -339,9 +339,15 @@ pub struct T1Params {
     /// differential logit shift on `done_n <= 1` kids in `mutant_start_inner` (`false` default).
     pub sib_reprice_mut: bool,
     /// Root drift-corrected `theta_dc` escape-widening budget gain (`0.0` = off default):
-    /// multiplies root `c_puct` and `pw_c` by `(1 - k * theta_dc).clamp(0.6, 1.6)` using
+    /// multiplies root `c_puct` and `pw_c` by `(1 - k * theta_dc).clamp(sib_escape_min, 1.6)` using
     /// `#451`/`#524` `dc=4` piecewise drift correction over `done_n >= 4` kids (`ev_dc >= 8`).
     pub sib_escape_k: f32,
+    /// Lower clamp for `root_escape_mult()` (`0.6` default; `1.0` = one-sided escape `[1.0, 1.6]`).
+    pub sib_escape_min: f32,
+    /// Root-only constant multiplier attribution control (`1.0` default = off): when
+    /// `sib_escape_k == 0.0 && sib_escape_const != 1.0`, scales root `c_puct`, `core_c`, and
+    /// `pw_c` directly without running `ensure_root_sib` (interior `t > 0` untouched).
+    pub sib_escape_const: f32,
     /// > 0: with this probability (drawn first) a widening is a single-
     /// commitment mutant (user 2026-11-19): a child (Thompson draw, as
     /// `reuse_p`) loses one random commitment and the descent starts at
@@ -676,6 +682,8 @@ impl Default for T1Params {
             sib_reprice_interior: 0,
             sib_reprice_mut: false,
             sib_escape_k: 0.0,
+            sib_escape_min: 0.6,
+            sib_escape_const: 1.0,
             reuse_p1: 0.0,
             reuse_static: false,
             pw_final: 0,
@@ -1115,6 +1123,11 @@ pub struct T1Stats {
     /// Phase 1A `sib_reprice`: count of `select()` evaluations where the `#450` single-Core guard
     /// suppressed root shift on an unobserved-Core child (`observed_cores < 2`).
     pub sib_reprice_unobs_guarded: u64,
+    /// Per-visit root escape-widening telemetry (`#536`, accumulated once per root visit when
+    /// `sib_escape_k != 0.0 || sib_escape_const != 1.0`).
+    pub escape_mult_sum: f64,
+    pub theta_dc_sum: f64,
+    pub escape_mult_n: u64,
     /// Net calls made by `run_until`, their rows (tier-2 expansions; tier-1
     /// values of sinks and nodes) and the time inside them.
     pub eval_calls: u64,
@@ -3235,20 +3248,33 @@ impl Tier1 {
         self.root_sib_dirty = false;
     }
 
+    /// Whether root-only escape-widening scaling is active (adaptive `sib_escape_k` or constant
+    /// attribution control `sib_escape_const`).
+    #[inline]
+    fn has_root_escape(&self) -> bool {
+        self.params.sib_escape_k != 0.0 || self.params.sib_escape_const != 1.0
+    }
+
     /// Cached drift-corrected root residual mean `theta_dc` (`#522` / `#524` / `#525`, `done_n >= 4`, `ev_dc >= 8`).
     #[inline]
     pub fn root_sib_theta_dc(&self) -> f64 {
         self.root_sib.as_ref().map_or(0.0, |s| s.theta_dc)
     }
 
-    /// Root escape-widening multiplier `(1.0 - sib_escape_k * theta_dc).clamp(0.6, 1.6)` (`1.0` when off).
+    /// Root escape-widening multiplier:
+    /// - When `sib_escape_k != 0.0`: `(1.0 - sib_escape_k * theta_dc).clamp(sib_escape_min.min(1.6), 1.6)`.
+    /// - Else when `sib_escape_const != 1.0`: `sib_escape_const` directly (zero IRLS overhead).
+    /// - Else: `1.0`.
     #[inline]
     pub fn root_escape_mult(&self) -> f64 {
-        if self.params.sib_escape_k == 0.0 {
-            1.0
-        } else {
+        if self.params.sib_escape_k != 0.0 {
             let th = self.root_sib.as_ref().map_or(0.0, |s| s.theta_dc);
-            (1.0 - f64::from(self.params.sib_escape_k) * th).clamp(0.6, 1.6)
+            let lo = f64::from(self.params.sib_escape_min).min(1.6);
+            (1.0 - f64::from(self.params.sib_escape_k) * th).clamp(lo, 1.6)
+        } else if self.params.sib_escape_const != 1.0 {
+            f64::from(self.params.sib_escape_const)
+        } else {
+            1.0
         }
     }
 
@@ -3836,7 +3862,7 @@ impl Tier1 {
             f64::from(self.nodes[t as usize].n)
         };
         let sq = n.max(1.0).sqrt();
-        let c = if t == 0 && self.params.sib_escape_k != 0.0 {
+        let c = if t == 0 && self.has_root_escape() {
             f64::from(self.params.c_puct) * self.root_escape_mult()
         } else {
             f64::from(self.params.c_puct)
@@ -4664,7 +4690,7 @@ impl Tier1 {
                 p.pw_alpha
             };
             (p.pw_c_deep, a)
-        } else if t == 0 && p.sib_escape_k != 0.0 {
+        } else if t == 0 && self.has_root_escape() {
             (p.pw_c * self.root_escape_mult() as f32, p.pw_alpha)
         } else {
             (p.pw_c, p.pw_alpha)
@@ -4677,7 +4703,7 @@ impl Tier1 {
         if t == 0 && self.focus != NONE {
             let (kids, n) = self.focus_counts();
             let n = n + self.root_inflight.saturating_sub(1);
-            let pc = if p.sib_escape_k != 0.0 {
+            let pc = if self.has_root_escape() {
                 p.pw_c * self.root_escape_mult() as f32
             } else {
                 p.pw_c
@@ -4739,7 +4765,7 @@ impl Tier1 {
         if t == 0 && self.focus != NONE {
             let (kids, n) = self.focus_counts();
             let n = n + self.root_inflight.saturating_sub(1);
-            let pc = if p.sib_escape_k != 0.0 {
+            let pc = if self.has_root_escape() {
                 p.pw_c * self.root_escape_mult() as f32
             } else {
                 p.pw_c
@@ -6070,6 +6096,14 @@ impl Tier1 {
         if !vis.counted {
             vis.counted = true;
             self.root_inflight += 1;
+            if self.has_root_escape() {
+                if self.params.sib_escape_k != 0.0 {
+                    self.ensure_root_sib(self.focus != NONE);
+                }
+                self.stats.escape_mult_sum += self.root_escape_mult();
+                self.stats.theta_dc_sum += self.root_sib_theta_dc();
+                self.stats.escape_mult_n += 1;
+            }
         }
         loop {
             if let Some((wt, cur, _)) = vis.widen.as_mut() {
@@ -13552,7 +13586,9 @@ mod tests {
         t_bad.params.sib_escape_k = 0.0;
         assert!(!t_bad.wants_widen(0), "with sib_escape_k=0, n=25 & 10 kids must stop widening");
 
-        // 3. Outperforming root (`theta_dc > 0`): escape_mult < 1.0 (clamped >= 0.6), deepens more.
+        // 3. Outperforming root (`theta_dc > 0`): symmetric `[0.6, 1.6]` deepens more,
+        //    while one-sided `sib_escape_min = 1.0` clamps strictly at `1.0` (while still
+        //    escaping > 1.0 on disappointing roots!).
         let good_specs: Vec<(f32, f64, u32)> = (0..10).map(|_| (0.40, 0.72, 16)).collect();
         let mut t_good = make_root(
             T1Params {
@@ -13566,8 +13602,49 @@ mod tests {
         let mult_good = t_good.root_escape_mult();
         assert!(th_good > 0.50 && mult_good >= 0.6 && mult_good < 0.8);
         assert!((t_good.pw_at(0).0 - 2.0 * mult_good as f32).abs() < 1e-5);
+        t_good.params.sib_escape_min = 1.0;
+        assert!(
+            (t_good.root_escape_mult() - 1.0).abs() < 1e-12,
+            "one-sided sib_escape_min=1.0 must clamp outperforming root at 1.0"
+        );
+        t_bad.params.sib_escape_k = 1.0;
+        t_bad.params.sib_escape_min = 1.0;
+        assert!(
+            t_bad.root_escape_mult() > 1.3 && t_bad.root_escape_mult() <= 1.6,
+            "one-sided sib_escape_min=1.0 must still escape > 1.0 on disappointing root"
+        );
 
-        // 4. `srepek = 0.0` bit-exact parity + live `srepek = 1.0` smoke.
+        // 4. Root-only constant attribution control (`sib_escape_k = 0.0, sib_escape_const = 1.12`):
+        //    scales root `pw_at(0)` without touching interior `pw_at(1)`, never calls `ensure_root_sib`
+        //    (`root_sib.is_none()`), and accumulates exact per-visit telemetry `escape_mult_mean == 1.12`.
+        let p_const = T1Params {
+            sib_escape_k: 0.0,
+            sib_escape_const: 1.12,
+            pw_c: 2.0,
+            pw_c_deep: 4.0,
+            pw_alpha: 0.5,
+            backup_p: 16.0,
+            core_pool: true,
+            core_pool_ew: 0.025,
+            ..T1Params::default()
+        };
+        let mut t_const = Tier1::new(st.clone(), p_const);
+        assert!((t_const.pw_at(0).0 - 2.0 * 1.12).abs() < 1e-5);
+        assert!((t_const.pw_at(1).0 - 4.0).abs() < 1e-5, "interior pw_at(1) must be untouched");
+        t_const.run_inflight(&HashLatticeEval, 80, 4).unwrap();
+        assert!(
+            t_const.root_sib.is_none(),
+            "sib_escape_const with k=0 must NOT run ensure_root_sib"
+        );
+        assert_eq!(t_const.stats.escape_mult_n, 80);
+        let const_mean = t_const.stats.escape_mult_sum / t_const.stats.escape_mult_n as f64;
+        assert!(
+            (const_mean - f64::from(1.12f32)).abs() < 1e-12,
+            "expected escape_mult_mean == f64::from(1.12f32), got {const_mean}"
+        );
+        assert_eq!(t_const.stats.theta_dc_sum, 0.0);
+
+        // 5. Default (`k = 0.0, min = 0.6, const = 1.0`) bit-exact parity + live `srepek = 1.0` smoke.
         let p_base = T1Params {
             backup_p: 16.0,
             core_pool: true,
@@ -13576,10 +13653,13 @@ mod tests {
         };
         let mut t0 = Tier1::new(st.clone(), p_base.clone());
         t0.run_inflight(&HashLatticeEval, 80, 4).unwrap();
+        assert_eq!(t0.stats.escape_mult_n, 0);
         let mut t0b = Tier1::new(
             st.clone(),
             T1Params {
                 sib_escape_k: 0.0,
+                sib_escape_min: 0.6,
+                sib_escape_const: 1.0,
                 ..p_base.clone()
             },
         );
@@ -13597,6 +13677,8 @@ mod tests {
         t_on.run_inflight(&HashLatticeEval, 80, 4).unwrap();
         assert!(t_on.nodes[0].pm.is_some_and(f64::is_finite));
         assert!(t_on.root_sib_theta_dc().is_finite());
+        assert_eq!(t_on.stats.escape_mult_n, 80);
+        assert!(t_on.stats.escape_mult_sum.is_finite() && t_on.stats.theta_dc_sum.is_finite());
     }
 }
 

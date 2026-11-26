@@ -366,6 +366,18 @@ fn pick_one(
             "terminal": nd.terminal.map(|v| 1.0 - v),
             "root_q": t.root_value(),
             "children": t.nodes[0].children.len(),
+            "theta_dc": t.root_sib_theta_dc(),
+            "escape_mult_end": t.root_escape_mult(),
+            "escape_mult_mean": if t.stats.escape_mult_n > 0 {
+                t.stats.escape_mult_sum / t.stats.escape_mult_n as f64
+            } else {
+                1.0
+            },
+            "theta_dc_mean": if t.stats.escape_mult_n > 0 {
+                t.stats.theta_dc_sum / t.stats.escape_mult_n as f64
+            } else {
+                0.0
+            },
         }));
     }
     let (found, settled) = found_and_settled(&t);
