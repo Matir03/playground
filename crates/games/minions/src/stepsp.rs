@@ -20,13 +20,17 @@
 use std::env;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
 use std::time::Instant;
 
+use anyhow::{anyhow, Result};
 use rand::SeedableRng;
 
 use crate::bfs::{Evaluator, Params, SearchStats, Tree};
+use crate::game::{Minions, MinionsState};
+use crate::lattice_ui::board_hex;
 use crate::steps::{Stage, StepState, View, MAX_ACTIVE, N_SCALARS};
 
 pub const REC_BYTES: usize = 16 + 2 * crate::steps::MAX_ACTIVE + 4 * crate::steps::N_SCALARS; // 272 at 7x7
@@ -1996,7 +2000,6 @@ pub fn play_match(
 ) -> anyhow::Result<(f64, [u32; 3])> {
     use playground_core::{Game, Outcome};
     use rand::Rng;
-    use std::sync::Mutex;
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
     // MATCH_MONEY_JITTER=J (user 2026-11-13: randomize the cash too): each pair's even bid is moved by a uniform
     // integer in [-J, J] dollars (the same for both seat orders, so the pair stays balanced).
@@ -2046,138 +2049,197 @@ pub fn play_match(
     let starts2: Vec<(Option<crate::game::MinionsState>, u64)> =
         if unpaired { (pairs..2 * pairs).map(&mut mk_start).collect() } else { Vec::new() };
     let bids_log: Mutex<Vec<i16>> = Mutex::new(Vec::new());
-    let next = std::sync::atomic::AtomicUsize::new(0);
+    // Per-pair cached bid so paired games (`!unpaired`) compute `even_bid` / `player_bid` once, not twice.
+    let pair_bids: Vec<Mutex<Option<i16>>> = (0..pairs).map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
     // STEPS_SHOW=1: print every position (use with --threads 1).
-    let show = std::env::var("STEPS_SHOW").is_ok();
-    // Per pair: A's points from each seat order, and whether seat 1 won each.
-    let results: Mutex<Vec<(usize, [Outcome; 2], [bool; 2])>> = Mutex::new(Vec::new());
+    let show = env::var("STEPS_SHOW").is_ok();
+    // STEPS_PAIR_SERIAL=1 (2026-11-08): play each pair's two games serially for single-game timings.
+    let serial = env::var("STEPS_PAIR_SERIAL").is_ok_and(|v| v == "1");
+    // Per pair: `[a_first=true outcome, a_first=false outcome]`.
+    let pair_outcomes: Mutex<Vec<[Option<Outcome>; 2]>> = Mutex::new(vec![[None, None]; pairs]);
     let err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
-    std::thread::scope(|sc| {
-        for _ in 0..threads.max(1) {
-            sc.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= pairs || err.lock().unwrap().is_some() {
-                    return;
-                }
-                let game = |a_first: bool| -> anyhow::Result<(Outcome, bool)> {
-                    let (start, salt) = if unpaired && !a_first { &starts2[i] } else { &starts[i] };
-                    let mut real = match start {
-                        Some(s) if opening_turns > 0 && even_bid_on => {
-                            // The greedy solver has no net of its own: its "bid" read A's stale steps-format value head
-                            // (money-blind), which pinned it near a bound and left one seat dollars ahead (gen 68 vs
-                            // greedy: the first mover won 30 of 32, 2026-11-13). A solver seat takes the other's bid.
-                            let x = match (a.solver, b.solver) {
-                                (false, true) => player_even_bid(a, s, *salt)?,
-                                (true, false) => player_even_bid(b, s, *salt)?,
-                                _ => (player_even_bid(a, s, *salt)? + player_even_bid(b, s, *salt)?) / 2,
-                            };
-                            let x = (x + jitters[i]).clamp(-EVEN_BID_MAX, EVEN_BID_MAX);
-                            if a_first {
-                                bids_log.lock().unwrap().push(x);
-                            }
-                            with_money_bid(s, x)
-                        }
-                        Some(s) => s.clone(),
-                        None => {
-                            let (ba, bb) = (player_bid(a, *salt)?, player_bid(b, *salt)?);
-                            // The two bids' average (rounded toward zero) is the handicap.
-                            crate::game::MinionsState::with_bid((ba + bb) / 2)
-                        }
+    let run_game = |i: usize, a_first: bool| -> Result<Outcome> {
+        let (start, salt) = if unpaired && !a_first {
+            &starts2[i]
+        } else {
+            &starts[i]
+        };
+        let mut real = match start {
+            Some(s) if opening_turns > 0 && even_bid_on => {
+                // The greedy solver has no net of its own: its "bid" read A's stale steps-format value head
+                // (money-blind), which pinned it near a bound and left one seat dollars ahead (gen 68 vs
+                // greedy: the first mover won 30 of 32, 2026-11-13). A solver seat takes the other's bid.
+                let compute_bid = || -> Result<i16> {
+                    let x = match (a.solver, b.solver) {
+                        (false, true) => player_even_bid(a, s, *salt)?,
+                        (true, false) => player_even_bid(b, s, *salt)?,
+                        _ => (player_even_bid(a, s, *salt)? + player_even_bid(b, s, *salt)?) / 2,
                     };
-                    let mut turns = 0;
-                    let mut log: Vec<serde_json::Value> = Vec::new();
-                    while !crate::game::Minions::outcome(&real).is_terminal() && turns < 200 {
-                        let a_moves = (real.side == 0) == a_first;
-                        let p = if a_moves { a } else { b };
-                        if match_logging() {
-                            let shadow = if MATCH_SHADOW.load(Ordering::Relaxed) {
-                                let o = if a_moves { b } else { a };
-                                o.turn_logged(&real, salt ^ turns as u64)?.1
-                            } else {
-                                None
-                            };
-                            let (next, search) = p.turn_logged(&real, salt ^ turns as u64)?;
-                            log.push(serde_json::json!({
-                                "pos": crate::lattice_ui::board_hex(&real),
-                                "turn": real.turn,
-                                "side": real.side,
-                                "mover": if a_moves { "a" } else { "b" },
-                                "search": search,
-                                "shadow": shadow,
-                            }));
-                            real = next;
-                        } else {
-                            real = p.turn(&real, salt ^ turns as u64)?;
-                        }
-                        turns += 1;
-                        if show {
-                            eprintln!(
-                                "--- pair {i} game {} turn {turns}: {} moved\n{}",
-                                if a_first { 1 } else { 2 },
-                                if a_moves { "A" } else { "B" },
-                                real.render()
-                            );
-                        }
-                    }
-                    let res = crate::game::Minions::outcome(&real);
-                    if let Some(m) = MATCH_LOG.get() {
-                        use std::io::Write;
-                        let mut g = m.lock().unwrap();
-                        let line = serde_json::json!({
-                            "pair": i,
-                            "a_first": a_first,
-                            "a": g.1,
-                            "b": g.2,
-                            "winner": real.winner,
-                            "final": crate::lattice_ui::board_hex(&real),
-                            "final_turn": real.turn,
-                            "turns": log,
-                        });
-                        writeln!(g.0, "{line}")?;
-                        g.0.flush()?;
-                    }
-                    Ok((res, a_first))
+                    Ok((x + jitters[i]).clamp(-EVEN_BID_MAX, EVEN_BID_MAX))
                 };
-                // A pair's two games at once (2026-10-24): played in turn, a match's wall time was
-                // twice its longest game, each turn's search being latency-bound.
-                // STEPS_PAIR_SERIAL=1 (2026-11-08): in turn after all, for single-game timings (two games at once share
-                // the CPU and the process-wide lattice timers).
-                let serial = std::env::var("STEPS_PAIR_SERIAL").is_ok_and(|v| v == "1");
-                let (g1, g2) = if serial {
-                    (game(true), game(false))
+                let x = if !unpaired {
+                    let mut slot = pair_bids[i].lock().unwrap();
+                    match *slot {
+                        Some(v) => v,
+                        None => {
+                            let v = compute_bid()?;
+                            *slot = Some(v);
+                            v
+                        }
+                    }
                 } else {
-                    std::thread::scope(|s2| {
-                        let h = s2.spawn(|| game(false));
-                        let g1 = game(true);
-                        (
-                            g1,
-                            h.join()
-                                .unwrap_or_else(|_| Err(anyhow::anyhow!("game thread panicked"))),
-                        )
-                    })
+                    compute_bid()?
                 };
-                match g1.and_then(|g1| Ok((g1, g2?))) {
-                    Ok(((r1, _), (r2, _))) => results.lock().unwrap().push((
-                        i,
-                        [r1, r2],
-                        [r1 == Outcome::FirstWins, r2 == Outcome::FirstWins],
-                    )),
-                    Err(e) => *err.lock().unwrap() = Some(e),
+                if a_first {
+                    bids_log.lock().unwrap().push(x);
                 }
-            });
+                with_money_bid(s, x)
+            }
+            Some(s) => s.clone(),
+            None => {
+                let compute_bid = || -> Result<i16> {
+                    let (ba, bb) = (player_bid(a, *salt)?, player_bid(b, *salt)?);
+                    // The two bids' average (rounded toward zero) is the handicap.
+                    Ok((ba + bb) / 2)
+                };
+                let x = if !unpaired {
+                    let mut slot = pair_bids[i].lock().unwrap();
+                    match *slot {
+                        Some(v) => v,
+                        None => {
+                            let v = compute_bid()?;
+                            *slot = Some(v);
+                            v
+                        }
+                    }
+                } else {
+                    compute_bid()?
+                };
+                MinionsState::with_bid(x)
+            }
+        };
+        let mut turns = 0;
+        let mut log: Vec<serde_json::Value> = Vec::new();
+        while !Minions::outcome(&real).is_terminal() && turns < 200 {
+            let a_moves = (real.side == 0) == a_first;
+            let p = if a_moves { a } else { b };
+            if match_logging() {
+                let t_salt = salt ^ turns as u64;
+                let (next_state, search, shadow) = if MATCH_SHADOW.load(Ordering::Relaxed) {
+                    let o = if a_moves { b } else { a };
+                    if serial {
+                        let sh = o.turn_logged(&real, t_salt)?.1;
+                        let (nx, sr) = p.turn_logged(&real, t_salt)?;
+                        (nx, sr, sh)
+                    } else {
+                        thread::scope(|ss| -> Result<_> {
+                            let h = ss.spawn(|| o.turn_logged(&real, t_salt));
+                            let (nx, sr) = p.turn_logged(&real, t_salt)?;
+                            let sh = h
+                                .join()
+                                .unwrap_or_else(|_| Err(anyhow!("shadow turn thread panicked")))?
+                                .1;
+                            Ok((nx, sr, sh))
+                        })?
+                    }
+                } else {
+                    let (nx, sr) = p.turn_logged(&real, t_salt)?;
+                    (nx, sr, None)
+                };
+                log.push(serde_json::json!({
+                    "pos": board_hex(&real),
+                    "turn": real.turn,
+                    "side": real.side,
+                    "mover": if a_moves { "a" } else { "b" },
+                    "search": search,
+                    "shadow": shadow,
+                }));
+                real = next_state;
+            } else {
+                real = p.turn(&real, salt ^ turns as u64)?;
+            }
+            turns += 1;
+            if show {
+                eprintln!(
+                    "--- pair {i} game {} turn {turns}: {} moved\n{}",
+                    if a_first { 1 } else { 2 },
+                    if a_moves { "A" } else { "B" },
+                    real.render()
+                );
+            }
         }
-    });
+        let res = Minions::outcome(&real);
+        if let Some(m) = MATCH_LOG.get() {
+            let mut g = m.lock().unwrap();
+            let line = serde_json::json!({
+                "pair": i,
+                "a_first": a_first,
+                "a": g.1,
+                "b": g.2,
+                "winner": real.winner,
+                "final": board_hex(&real),
+                "final_turn": real.turn,
+                "turns": log,
+            });
+            writeln!(g.0, "{line}")?;
+            g.0.flush()?;
+        }
+        Ok(res)
+    };
+    if serial {
+        thread::scope(|sc| {
+            for _ in 0..threads.max(1) {
+                sc.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= pairs || err.lock().unwrap().is_some() {
+                        return;
+                    }
+                    match run_game(i, true).and_then(|r1| Ok((r1, run_game(i, false)?))) {
+                        Ok((r1, r2)) => {
+                            pair_outcomes.lock().unwrap()[i] = [Some(r1), Some(r2)];
+                        }
+                        Err(e) => *err.lock().unwrap() = Some(e),
+                    }
+                });
+            }
+        });
+    } else {
+        // Flat `2 * pairs` work queue across `2 * threads` workers (same peak concurrency as
+        // `threads` pairs × 2 nested games, without fast games stalling on slow pair twins).
+        let total_games = 2 * pairs;
+        let n_workers = (2 * threads.max(1)).min(total_games.max(1));
+        thread::scope(|sc| {
+            for _ in 0..n_workers {
+                sc.spawn(|| loop {
+                    let g = next.fetch_add(1, Ordering::Relaxed);
+                    if g >= total_games || err.lock().unwrap().is_some() {
+                        return;
+                    }
+                    let i = g / 2;
+                    let a_first = (g % 2) == 0;
+                    match run_game(i, a_first) {
+                        Ok(r) => {
+                            pair_outcomes.lock().unwrap()[i][usize::from(!a_first)] = Some(r);
+                        }
+                        Err(e) => *err.lock().unwrap() = Some(e),
+                    }
+                });
+            }
+        });
+    }
     if let Some(e) = err.into_inner().unwrap() {
         return Err(e);
     }
     let mut wdl = [0u32; 3];
     let mut score = 0f64;
     let (mut first_wins, mut split_pairs) = (0u32, 0u32);
-    for (_, res, first) in results.into_inner().unwrap() {
+    for slot in pair_outcomes.into_inner().unwrap() {
+        let res = [slot[0].expect("game 1 outcome"), slot[1].expect("game 2 outcome")];
         let mut pair_a = 0;
         for (k, r) in res.iter().enumerate() {
             let a_first = k == 0;
-            first_wins += u32::from(first[k]);
+            first_wins += u32::from(*r == Outcome::FirstWins);
             match r {
                 Outcome::FirstWins | Outcome::SecondWins => {
                     if (*r == Outcome::FirstWins) == a_first {

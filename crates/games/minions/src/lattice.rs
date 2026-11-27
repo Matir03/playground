@@ -36,6 +36,7 @@ use playground_core::Game;
 use rand::Rng;
 
 use crate::bitboard::{bit, cells, dilate, has, reachable, Bb, FULL};
+use crate::clock::Tick;
 use crate::game::{Minions, MinionsMove, MinionsState, PHASE_SPAWN};
 use crate::map::{dist, NO_CELL, NUM_CELLS};
 use crate::steps::{
@@ -1337,6 +1338,9 @@ pub struct Lattice {
     /// (tests).
     pub follow_sat_only: bool,
     pub stats: LatticeStats,
+    /// Monotonic generation bumped whenever any node in this lattice receives a finite `energy`
+    /// (`feed_energy` or `feed_expand`), allowing `Tier1` to cache root energy z-scores bit-exactly.
+    pub(crate) energy_gen: u64,
     /// Ablation of the order-free lattice: each node offers the choices of
     /// ONE undecided variable of its phase, the first in a random order
     /// fixed per lattice (by the start's salt), so the lattice is a tree
@@ -2046,7 +2050,9 @@ const _: () = assert!(SLOTS.is_power_of_two());
 thread_local! {
     /// Touched positions a full stats scan visits (reused buffer).
     /// Kid index by `var * 64 + choice` during a stats scan.
-    static SLOT: std::cell::RefCell<Vec<u16>> = std::cell::RefCell::new(vec![u16::MAX; MAX_VARS * 64]);
+    static SLOT: RefCell<Vec<u16>> = RefCell::new(vec![u16::MAX; MAX_VARS * 64]);
+    /// Reusable scratch `(logits, values)` for zero-alloc [`Lattice::inherit_expand`].
+    static INHERIT_SCRATCH: RefCell<(Vec<f32>, Vec<f32>)> = const { RefCell::new((Vec::new(), Vec::new())) };
 }
 
 /// (2026-11-15) A full stats scan's touched positions: all, or the ascending union of two ascending lists (equal
@@ -3041,6 +3047,7 @@ impl Lattice {
             no_nogood: None,
             follow_sat_only: false,
             stats: LatticeStats::default(),
+            energy_gen: 0,
             random_order: false,
             async_prep: false,
             async_child: true,
@@ -3381,8 +3388,10 @@ impl Lattice {
             && st.resolve_pending_is_noop()
             && !st.can_afford_any_spawn()
         {
+            let sbb: Bb = st.spawn_cells.iter().fold(0, |b, &x| b | bit(x));
             for &c in st.undecided() {
-                let v = self.var(&st, c);
+                let v = self.n_fm + (sbb & (bit(c) - 1)).count_ones() as usize;
+                debug_assert_eq!(v, self.var(&st, c));
                 if v >= MAX_VARS {
                     bail!("spawn variable {v}");
                 }
@@ -4281,6 +4290,64 @@ impl Lattice {
     /// kids' priors and values from that parent's kids (the order-free parent already scored every remaining
     /// spawn cell; only the newest spawn and the money it spent are unseen) -- no tier-2 row for chained spawns.
     /// True when node `n` is now expanded that way.
+    /// Match every kid of `nd` against `pn` in `O(K)` two-pointer merge order (both kid slices are
+    /// sorted ascending by `(var, choice)`, with optional canonical stop kid at index 0), writing
+    /// inherited `(logp, v)` into `logits`/`values`. Returns `Some(parent_kid_v)` on complete match.
+    fn inherit_fill_from_parent(
+        pn: &LNode,
+        parent_k: u16,
+        nd: &LNode,
+        canon: bool,
+        logits: &mut Vec<f32>,
+        values: &mut Vec<f32>,
+    ) -> Option<f32> {
+        logits.clear();
+        values.clear();
+        let pkids = &pn.kids[..];
+        let nkids = &nd.kids[..];
+        let mut pi = 0usize;
+        let mut stop_idx: Option<usize> = None;
+        for kid in nkids {
+            let matched = if canon && canon_is_stop(kid) {
+                let si = match stop_idx {
+                    Some(i) => i,
+                    None => {
+                        let i = pkids.iter().position(canon_is_stop)?;
+                        stop_idx = Some(i);
+                        i
+                    }
+                };
+                &pkids[si]
+            } else {
+                if canon && pi < pkids.len() && canon_is_stop(&pkids[pi]) {
+                    pi += 1;
+                }
+                let target = (kid.var, kid.choice);
+                while pi < pkids.len() && (pkids[pi].var, pkids[pi].choice) < target {
+                    pi += 1;
+                }
+                if pi < pkids.len()
+                    && !(canon && canon_is_stop(&pkids[pi]))
+                    && pkids[pi].cell == kid.cell
+                    && pkids[pi].choice == kid.choice
+                {
+                    let x = &pkids[pi];
+                    pi += 1;
+                    x
+                } else {
+                    pkids.iter().find(|x| {
+                        !(canon && canon_is_stop(x))
+                            && x.cell == kid.cell
+                            && x.choice == kid.choice
+                    })?
+                }
+            };
+            logits.push(matched.logp);
+            values.push(matched.v);
+        }
+        Some(pn.kids[parent_k as usize].v)
+    }
+
     pub fn inherit_out(&self, n: u32) -> Option<ExpandOut> {
         if !spawn_inherit_on() {
             return None;
@@ -4302,32 +4369,55 @@ impl Lattice {
         }
         let mut logits = Vec::with_capacity(nd.kids.len());
         let mut values = Vec::with_capacity(nd.kids.len());
-        // (Item 3b) a canonical stop inherits the parent's stop (their lowest open cells differ): re-normalized over
-        // the child's kids, the parent's joint priors are the child's (every kid shares the parent's factor for the
-        // cells the buy passed)
         let canon = self.canon_at(nd);
-        for kid in nd.kids.iter() {
-            match pn
-                .kids
-                .iter()
-                .find(|x| if canon && canon_is_stop(kid) { canon_is_stop(x) } else { x.cell == kid.cell && x.choice == kid.choice })
-            {
-                Some(x) => {
-                    logits.push(x.logp);
-                    values.push(x.v);
-                }
-                None => return None,
-            }
-        }
+        let value = Self::inherit_fill_from_parent(pn, k, nd, canon, &mut logits, &mut values)?;
         let out = ExpandOut {
             logits,
             values,
-            value: pn.kids[k as usize].v,
+            value,
             energy: f32::NAN,
             trunk: None,
         };
-        INHERIT_STATS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        INHERIT_STATS.fetch_add(1, Relaxed);
         Some(out)
+    }
+
+    /// Zero-allocation, `O(K)` in-place version of `if let Some(o) = self.inherit_out(n) { self.feed_expand(n, &o); }`.
+    /// Returns `true` when `n` was expanded on CPU via parent prior/value inheritance.
+    pub fn inherit_expand(&mut self, n: u32) -> bool {
+        if !spawn_inherit_on() {
+            return false;
+        }
+        let (p, k, canon) = {
+            let nd = &self.nodes[n as usize];
+            if !inherit_stage(nd.stage) || nd.kids.is_empty() {
+                return false;
+            }
+            let Some(&(p, k)) = nd.parents.first() else {
+                return false;
+            };
+            let pn = &self.nodes[p as usize];
+            if pn.stage != nd.stage
+                || !pn.expanded
+                || pn.flipped != nd.flipped
+                || (self.spawn_inherit_buy_eval && pn.kids[k as usize].choice != 0)
+            {
+                return false;
+            }
+            (p, k, self.canon_at(nd))
+        };
+        INHERIT_SCRATCH.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            let (logits, values) = &mut *buf;
+            let nd = &self.nodes[n as usize];
+            let pn = &self.nodes[p as usize];
+            let Some(value) = Self::inherit_fill_from_parent(pn, k, nd, canon, logits, values) else {
+                return false;
+            };
+            INHERIT_STATS.fetch_add(1, Relaxed);
+            self.feed_expand_slices(n, logits, values, value, f32::NAN, None);
+            true
+        })
     }
 
     pub fn ensure_expanded(&mut self, n: u32) -> Result<Option<Need>> {
@@ -4391,21 +4481,33 @@ impl Lattice {
     /// (Item 3b) At a canonical spawn-stage node the slots are the buys' `(cell, unit)`, then `(cell, 0)` (no spawn)
     /// for each open cell, ascending ([`canon_open_cells`]): the per-cell choices the existing net scores, which
     /// [`Lattice::feed_expand`] folds into the stop's prior and value (with one open cell this is one slot per kid).
-    pub fn request(&self, n: u32) -> (Vec<(u8, u8)>, &StepState) {
+    /// Append the `(cell, slot)` pairs of prepared node `n` into `out` (zero inner-Vec allocation),
+    /// returning the appended range inside `out`.
+    pub fn push_request_slots(&self, n: u32, out: &mut Vec<(u8, u8)>) -> Range<usize> {
+        let start = out.len();
         let node = &self.nodes[n as usize];
         if self.canon_at(node) {
             let open = canon_open_cells(&node.kids[..]);
             if open.len() >= 2 {
-                let mut slots: Vec<(u8, u8)> = Vec::with_capacity(node.kids.len() + open.len());
-                slots.extend(node.kids.iter().filter(|k| !canon_is_stop(k)).map(|k| (k.cell, k.choice)));
-                slots.extend(open.iter().map(|&c| (c, 0)));
-                return (slots, &node.state());
+                out.reserve(node.kids.len() + open.len());
+                out.extend(
+                    node.kids
+                        .iter()
+                        .filter(|k| !canon_is_stop(k))
+                        .map(|k| (k.cell, k.choice)),
+                );
+                out.extend(open.iter().map(|&c| (c, 0)));
+                return start..out.len();
             }
         }
-        (
-            node.kids.iter().map(|k| (k.cell, k.choice)).collect(),
-            &node.state(),
-        )
+        out.extend(node.kids.iter().map(|k| (k.cell, k.choice)));
+        start..out.len()
+    }
+
+    pub fn request(&self, n: u32) -> (Vec<(u8, u8)>, &StepState) {
+        let mut slots = Vec::with_capacity(self.nodes[n as usize].kids.len());
+        self.push_request_slots(n, &mut slots);
+        (slots, &self.nodes[n as usize].state())
     }
 
     /// (Item 3b) Whether node `nd` decides the spawn stage canonically: its kids are one decision (joint priors).
@@ -4414,30 +4516,52 @@ impl Lattice {
     }
 
     pub fn feed_expand(&mut self, n: u32, out: &ExpandOut) {
+        self.feed_expand_slices(
+            n,
+            &out.logits,
+            &out.values,
+            out.value,
+            out.energy,
+            out.trunk.as_ref(),
+        );
+    }
+
+    fn feed_expand_slices(
+        &mut self,
+        n: u32,
+        raw_logits: &[f32],
+        raw_values: &[f32],
+        own_value: f32,
+        energy: f32,
+        trunk: Option<&Trunk>,
+    ) {
         if self.trunk.is_none() {
-            self.trunk.clone_from(&out.trunk);
+            if let Some(tr) = trunk {
+                self.trunk = Some(tr.clone());
+            }
         }
         let node = &mut self.nodes[n as usize];
         node.busy = false;
         if node.expanded || node.kind != Kind::Inner {
             return;
         }
-        if out.energy.is_finite() {
-            node.energy = Some(out.energy);
+        if energy.is_finite() {
+            node.energy = Some(energy);
+            self.energy_gen = self.energy_gen.wrapping_add(1);
         }
+        let node = &mut self.nodes[n as usize];
         debug_assert!(node.prepared);
         let canon = self.canon_spawns && node.stage == Stage::Spawns;
-        debug_assert!(canon || out.logits.len() == node.kids.len());
+        debug_assert!(canon || raw_logits.len() == node.kids.len());
         let vp: Vec<f32>;
         let logits: &[f32] = if self.value_prior_tau > 0.0 {
-            vp = out
-                .values
+            vp = raw_values
                 .iter()
                 .map(|&v| v / self.value_prior_tau)
                 .collect();
             &vp
         } else {
-            &out.logits
+            raw_logits
         };
         let node = &mut self.nodes[n as usize];
         // (Item 3b) a canonical spawn-stage node's kids are one decision: joint priors and the stop's value folded
@@ -4445,7 +4569,7 @@ impl Lattice {
         let canon_v: Option<Vec<f32>> = canon.then(|| {
             let nk = node.kids.len();
             let (mut lp, mut cv) = (vec![0f32; nk], vec![0f32; nk]);
-            canon_fold(&node.kids[..], logits, &out.values, out.value, &mut lp, &mut cv);
+            canon_fold(&node.kids[..], logits, raw_values, own_value, &mut lp, &mut cv);
             for (k, &l) in node.kids.iter_mut().zip(&lp) {
                 k.logp = l;
             }
@@ -4489,7 +4613,7 @@ impl Lattice {
         let exp_credit = self.exp_credit;
         let node = &mut self.nodes[n as usize];
         let mut kw = 0.0;
-        let values: &[f32] = canon_v.as_deref().unwrap_or(&out.values[..]);
+        let values: &[f32] = canon_v.as_deref().unwrap_or(raw_values);
         for (k, &v) in node.kids.iter_mut().zip(values) {
             k.v = v;
             kw += f64::from(v);
@@ -4546,7 +4670,7 @@ impl Lattice {
             node.kid_w = v_exp;
             node.kid_w0 = v_exp;
         }
-        node.own_v = out.value;
+        node.own_v = own_value;
         node.expanded = true;
         let exp_seq = self.seq.wrapping_add(1);
         self.seq = exp_seq;
@@ -4567,10 +4691,10 @@ impl Lattice {
             } else {
                 4
             };
-            crate::tally::add(crate::tally::EAGE + b, 1);
+            tally::add(tally::EAGE + b, 1);
         }
         self.log(n, Tag::Expand, 0, 0);
-        self.visit(n, out.value);
+        self.visit(n, own_value);
         let tpos = self.nodes[n as usize].tpos;
         debug_assert_ne!(tpos, NONE);
         self.touched[tpos as usize] |= TEXP_BIT;
@@ -5020,12 +5144,136 @@ impl Lattice {
             let st = self.stats(p);
             return (st.sn, st.qn);
         }
-        let t0 = crate::clock::Tick::now();
+        let t0 = Tick::now();
         self.stats_refresh(p);
         let c = &self.scache[&p];
         let r = (c.st.sn, c.st.qn);
         prof(1, t0);
         r
+    }
+
+    /// Zero-allocation exact freshness probe equivalent to:
+    /// `let (sn, qn) = self.stats_sq(p); if fresh_ret { sn <= 0.0 } else { qn - own <= 1e-9 }`.
+    /// When `p` is not yet in `scache` and has `k_ones >= 1`, probes ONLY the single shortest
+    /// `cidx[v][c]` list (since only `miss == 0` nodes contribute to `sn`/`qn`) with immediate
+    /// early-exit on the first live/kept return or non-self virtual loss, avoiding allocating
+    /// 3 `Vec`s and polluting `scache` on fresh nodes that immediately `quick_commit`.
+    fn is_fresh_sq(&mut self, p: u32, own: f64, fresh_ret: bool) -> bool {
+        if !self.incremental || check_stats() {
+            let (sn, qn) = self.stats_sq(p);
+            return if fresh_ret { sn <= 0.0 } else { qn - own <= 1e-9 };
+        }
+        let t0 = Tick::now();
+        if self.scache.contains_key(&p) {
+            self.stats_refresh(p);
+            let c = &self.scache[&p];
+            let r = if fresh_ret {
+                c.st.sn <= 0.0
+            } else {
+                c.st.qn - own <= 1e-9
+            };
+            prof(1, t0);
+            return r;
+        }
+        let pk = self.nodes[p as usize].key;
+        let k_ones = pk.mask.count_ones();
+        let vls = self.vls();
+        if k_ones == 0 || vls < 0.0 {
+            self.stats_refresh(p);
+            let c = &self.scache[&p];
+            let r = if fresh_ret {
+                c.st.sn <= 0.0
+            } else {
+                c.st.qn - own <= 1e-9
+            };
+            prof(1, t0);
+            return r;
+        }
+        while self.cidx_n < self.touched.len() {
+            if (self.touched[self.cidx_n] & TDEAD_BIT) == 0 {
+                let k = self.tkeys[self.cidx_n];
+                self.cidx.index_key(&k, self.cidx_n as u32);
+            }
+            self.cidx_n += 1;
+        }
+        const EMPTY: &[u32] = &[];
+        let mut best: &[u32] = EMPTY;
+        let mut best_len = usize::MAX;
+        for v in kbits(pk.mask) {
+            let l = self.cidx.get(v, pk.get(v) as usize);
+            if l.len() < best_len {
+                best = l;
+                best_len = l.len();
+                if best_len == 0 {
+                    break;
+                }
+            }
+        }
+        let mut pf = [0u64; WORDS];
+        let mut nw = 0;
+        {
+            let mut m = pk.mask;
+            while m != 0 {
+                pf[nw] = FIELD[(m & 1023) as usize];
+                m >>= PER_WORD;
+                nw += 1;
+            }
+        }
+        let (pf, pp) = (&pf[..nw], &pk.packed[..nw]);
+        let psig = low_sig(&pk, self.sig_vars, self.sig_loc);
+        let pknown: u8 = {
+            let u = psig & (psig >> 1) & 0x55;
+            !(u | u << 1)
+        };
+        let nt = self.touched.len();
+        let (tsig, touched, tkeys) = (&self.tsig[..nt], &self.touched[..nt], &self.tkeys[..nt]);
+        let mut qn = 0.0f64;
+        let mut fresh = true;
+        for &t_u32 in best {
+            let t = t_u32 as usize;
+            let raw = touched[t];
+            if raw & TDEAD_BIT != 0 {
+                continue;
+            }
+            let sx = tsig[t];
+            let u = sx & (sx >> 1) & 0x55;
+            if (sx ^ psig) & pknown & !(u | u << 1) != 0 {
+                continue;
+            }
+            let (x, tk) = (raw & TNODE_MASK, &tkeys[t]);
+            if (pk.mask & !tk.mask) != 0 {
+                continue;
+            }
+            let xp = &tk.packed[..nw];
+            if pf.iter().zip(pp).zip(xp).any(|((&f, &a), &b)| (a ^ b) & f != 0) {
+                continue;
+            }
+            let xn = &self.nodes[x as usize];
+            let kept = (raw & TKEPT_BIT) != 0;
+            if xn.kind == Kind::Dead && !kept {
+                continue;
+            }
+            if fresh_ret {
+                if xn.ret_n > 0 {
+                    fresh = false;
+                    break;
+                }
+            } else {
+                let xn_vl = if kept { 0 } else { xn.vl };
+                if xn.ret_n > 0 || xn_vl > 0 {
+                    qn += f64::from(xn.ret_n) + f64::from(xn_vl) * vls;
+                    if qn - own > 1e-9 {
+                        fresh = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !fresh_ret && fresh {
+            fresh = qn - own <= 1e-9;
+        }
+        prof(1, t0);
+        fresh
     }
 
     /// (2026-11-15) Brings `p`'s stats cache up to date for a reader that skips dead kids itself (the PUCT
@@ -6771,11 +7019,7 @@ impl Lattice {
                         None => {
                             // Not counting this descent's own virtual loss.
                             let own = f64::from(u8::from(cur.vl == n)) * self.vls();
-                            if self.fresh_ret {
-                                self.stats_sq(n).0 <= 0.0
-                            } else {
-                                self.stats_sq(n).1 - own <= 1e-9
-                            }
+                            self.is_fresh_sq(n, own, self.fresh_ret)
                         }
                     };
                     if !fresh && self.fresh_div > 0 && cur.fresh.is_none() && self.vls() > 0.0 {
@@ -7128,6 +7372,7 @@ impl Lattice {
     pub fn feed_energy(&mut self, n: u32, e: f32) {
         if e.is_finite() {
             self.nodes[n as usize].energy = Some(e);
+            self.energy_gen = self.energy_gen.wrapping_add(1);
         }
     }
 
@@ -14743,6 +14988,125 @@ pub(crate) mod tests {
             }
         }
         assert!(fc_hits >= 1, "expected fc_post_cache to be populated by fast_mutant_sink");
+    }
+
+    /// Verify bit-exact parity of:
+    /// 1) Zero-alloc `O(K)` `Lattice::inherit_expand` vs `inherit_out` + `feed_expand` (`canon=false/true`).
+    /// 2) `Lattice::push_request_slots` vs `Lattice::request` (`canon=false/true`).
+    /// 3) Zero-alloc `Lattice::is_fresh_sq` vs `stats_sq` (`fresh_ret=false/true`, without polluting `scache`).
+    #[test]
+    fn inherit_expand_and_is_fresh_sq_bit_exact_parity() {
+        set_spawn_inherit_tl(Some(true));
+        let mut rng = ChaCha8Rng::seed_from_u64(5911);
+        let mut checked_inherit = 0usize;
+        let mut checked_fresh = 0usize;
+        for canon in [false, true] {
+            for seed in 0..16u64 {
+                let pos = random_opening(12, 1.0884, &mut rng).0;
+                let st = StepState::begin(&pos, 500 + seed);
+                let Ok(mut la) = Lattice::new(st.clone()) else {
+                    continue;
+                };
+                if la.terminal.is_some() {
+                    continue;
+                }
+                let mut lb = Lattice::new(st).unwrap();
+                for l in [&mut la, &mut lb] {
+                    l.quick = true;
+                    l.quick_visited_plain = true;
+                    l.take_mode = true;
+                    l.keep_taken_returns = true;
+                    l.exp_credit = 1;
+                    l.canon_spawns = canon;
+                }
+                let mut slots_buf = Vec::new();
+                for _ in 0..8 {
+                    let mut ca = Cursor::at(0, 0.0);
+                    let mut cb = Cursor::at(0, 0.0);
+                    loop {
+                        let na = la.advance(&mut ca, 1.5).unwrap();
+                        let nb = lb.advance(&mut cb, 1.5).unwrap();
+                        match (na, nb) {
+                            (Need::Expand(a), Need::Expand(b)) => {
+                                assert_eq!(a, b);
+                                slots_buf.clear();
+                                let rng_a = la.push_request_slots(a, &mut slots_buf);
+                                let (req_b, _) = lb.request(b);
+                                assert_eq!(&slots_buf[rng_a], &req_b[..]);
+                                if let Some(out) = lb.inherit_out(b) {
+                                    lb.feed_expand(b, &out);
+                                    assert!(la.inherit_expand(a));
+                                    checked_inherit += 1;
+                                    let na_nd = &la.nodes[a as usize];
+                                    let nb_nd = &lb.nodes[b as usize];
+                                    assert_eq!(na_nd.kid_n, nb_nd.kid_n);
+                                    assert_eq!(na_nd.kid_w.to_bits(), nb_nd.kid_w.to_bits());
+                                    assert_eq!(na_nd.own_v.to_bits(), nb_nd.own_v.to_bits());
+                                    for (ka, kb) in na_nd.kids.iter().zip(nb_nd.kids.iter()) {
+                                        assert_eq!(ka.logp.to_bits(), kb.logp.to_bits());
+                                        assert_eq!(ka.v.to_bits(), kb.v.to_bits());
+                                    }
+                                } else {
+                                    assert!(!la.inherit_expand(a));
+                                    let (sl, st_b) = lb.request(b);
+                                    let (outs, _) = HashLatticeEval
+                                        .both(
+                                            &[ExpandReq {
+                                                root: &lb.start,
+                                                node: st_b,
+                                                slots: &sl,
+                                                trunk: lb.trunk.clone(),
+                                            }],
+                                            &[],
+                                        )
+                                        .unwrap();
+                                    la.feed_expand(a, &outs[0]);
+                                    lb.feed_expand(b, &outs[0]);
+                                }
+                            }
+                            (Need::Value(a), Need::Value(b)) => {
+                                assert_eq!(a, b);
+                                let (_, vals) = HashLatticeEval
+                                    .both(&[], &[lb.nodes[b as usize].state()])
+                                    .unwrap();
+                                la.feed_value(a, &vals[0]);
+                                lb.feed_value(b, &vals[0]);
+                            }
+                            (Need::Done { sink: sa, value: va, .. }, Need::Done { sink: sb, value: vb, .. }) => {
+                                assert_eq!(sa, sb);
+                                assert_eq!(va.to_bits(), vb.to_bits());
+                                let _ = la.take(sa).unwrap();
+                                let _ = lb.take(sb).unwrap();
+                                break;
+                            }
+                            (Need::Dead, Need::Dead) => break,
+                            _ => panic!("lattice advance divergence"),
+                        }
+                    }
+                }
+                // Check `is_fresh_sq` vs exact `stats_sq` across uncached nodes without growing `scache`.
+                let n_nodes = la.nodes.len() as u32;
+                for n in 1..n_nodes {
+                    if la.nodes[n as usize].kind != Kind::Inner || la.scache.contains_key(&n) {
+                        continue;
+                    }
+                    let sc_before = la.scache.len();
+                    let own = f64::from(u8::from(la.nodes[n as usize].vl > 0)) * la.vls();
+                    let got_q = la.is_fresh_sq(n, own, false);
+                    let got_s = la.is_fresh_sq(n, own, true);
+                    if env::var_os("LATTICE_CHECK_STATS").is_none() {
+                        assert_eq!(la.scache.len(), sc_before, "is_fresh_sq must not insert into scache");
+                    }
+                    let (sn, qn) = lb.stats_sq(n);
+                    assert_eq!(got_q, qn - own <= 1e-9);
+                    assert_eq!(got_s, sn <= 0.0);
+                    checked_fresh += 1;
+                }
+            }
+        }
+        set_spawn_inherit_tl(None);
+        assert!(checked_inherit >= 10, "expected >=10 spawn inherits checked, got {checked_inherit}");
+        assert!(checked_fresh >= 50, "expected >=50 uncached fresh checks, got {checked_fresh}");
     }
 }
 
