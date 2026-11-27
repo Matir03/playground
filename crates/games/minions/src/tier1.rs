@@ -28,8 +28,8 @@ use rand::{Error as RngError, Rng, RngCore};
 use rand_distr::{Distribution, StandardNormal};
 
 use crate::lattice::{
-    set_nnue_walk_tl, set_spawn_inherit_tl, Cursor, ExpandReq, Kind, Lattice, LatticeEval, Need,
-    ValueOut, NONE,
+    keep_sink_trunks, set_nnue_walk_tl, set_spawn_inherit_tl, Cursor, ExpandReq, Kind, Lattice,
+    LatticeEval, Need, ValueOut, NONE,
 };
 use crate::lview::decl_state;
 use crate::steps::{set_dp_tl, set_no_handoff_tl, Stage, StepState};
@@ -7397,8 +7397,10 @@ impl Tier1 {
             };
             let async_eval = self.params.async_eval;
             let (res, n_rows0, n_rows1, t_eval) = {
+                let keep_st = keep_sink_trunks();
                 let mut ex = Vec::with_capacity(slot_ranges.len() + decls.len());
                 let mut states = Vec::new();
+                let mut state_trunks = Vec::new();
                 for r in &reqs {
                     match *r {
                         R::Expand(t, n) => {
@@ -7411,9 +7413,15 @@ impl Tier1 {
                                 trunk: l.trunk.clone(),
                             });
                         }
-                        R::Sink(t, n) => states.push(self.lattice(t).nodes[n as usize].state()),
+                        R::Sink(t, n) => {
+                            states.push(self.lattice(t).nodes[n as usize].state());
+                            state_trunks.push(keep_st);
+                        }
                         R::Energy(_, _) => {}
-                        R::Node(t) => states.push(&self.nodes[t as usize].state),
+                        R::Node(t) => {
+                            states.push(&self.nodes[t as usize].state);
+                            state_trunks.push(true);
+                        }
                     }
                 }
                 for (t, _, d) in &decls {
@@ -7425,12 +7433,12 @@ impl Tier1 {
                         trunk: l.trunk.clone(),
                     });
                 }
-                let te = std::time::Instant::now();
+                let te = Instant::now();
                 // async: the requests are read now (the borrows end here); the results come back next pass
                 let r = if async_eval {
-                    Err(eval.submit(&ex, &states)?)
+                    Err(eval.submit_with_trunks(&ex, &states, &state_trunks)?)
                 } else {
-                    Ok(eval.both(&ex, &states)?)
+                    Ok(eval.submit_with_trunks(&ex, &states, &state_trunks)?.wait()?)
                 };
                 (r, ex.len(), states.len(), te.elapsed())
             };
@@ -7791,8 +7799,10 @@ impl Tier1 {
             Vec::new()
         };
         let (p, n_rows0, n_rows1) = {
+            let keep_st = keep_sink_trunks();
             let mut ex = Vec::with_capacity(slots.len());
             let mut states = Vec::new();
+            let mut state_trunks = Vec::new();
             for r in &reqs {
                 match *r {
                     R::Expand(t, n) => {
@@ -7804,9 +7814,15 @@ impl Tier1 {
                             trunk: l.trunk.clone(),
                         });
                     }
-                    R::Sink(t, n) => states.push(self.lattice(t).nodes[n as usize].state()),
+                    R::Sink(t, n) => {
+                        states.push(self.lattice(t).nodes[n as usize].state());
+                        state_trunks.push(keep_st);
+                    }
                     R::Energy(_, _) => {}
-                    R::Node(t) => states.push(&self.nodes[t as usize].state),
+                    R::Node(t) => {
+                        states.push(&self.nodes[t as usize].state);
+                        state_trunks.push(true);
+                    }
                 }
             }
             for (t, _, d) in &decls {
@@ -7818,7 +7834,11 @@ impl Tier1 {
                     trunk: l.trunk.clone(),
                 });
             }
-            (eval.submit(&ex, &states)?, ex.len(), states.len())
+            (
+                eval.submit_with_trunks(&ex, &states, &state_trunks)?,
+                ex.len(),
+                states.len(),
+            )
         };
         self.stats.eval_calls += 1;
         self.batch_seq += 1;

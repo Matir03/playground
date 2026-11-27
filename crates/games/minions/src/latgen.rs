@@ -60,8 +60,8 @@ use serde_json::json;
 
 use crate::game::{Minions, MinionsState, BID_MAX, BID_MIN, MAX_TURNS};
 use crate::lattice::{
-    necro_kill, noisy_pick, ExpandReq, Key, Kind, KthMode, Lattice, LatticeEval, Need, Pending,
-    Rooted, RootedParams, T2Record, Trunk, Walk, WalkParams, NONE,
+    keep_sink_trunks, necro_kill, noisy_pick, ExpandReq, Key, Kind, KthMode, Lattice, LatticeEval,
+    Need, Pending, Rooted, RootedParams, T2Record, Trunk, Walk, WalkParams, NONE,
 };
 use crate::lattice_ort::eval_lview_v2_opt;
 use crate::lattice_ui::{board_hex, post_position, turn_label};
@@ -5176,24 +5176,27 @@ impl Worker<'_> {
                 trunk: l.trunk.clone(),
             });
         }
+        let keep_st = keep_sink_trunks();
         let mut states: Vec<&StepState> = Vec::with_capacity(val_idx.len());
+        let mut state_trunks: Vec<bool> = Vec::with_capacity(val_idx.len());
         for &k in &val_idx {
             let (ti, r) = reqs[k];
-            let s = match (r, &tasks[ti]) {
+            let (s, need_tr) = match (r, &tasks[ti]) {
                 (Req::T1Value { t1, n }, Task::Search { t1: s, .. }) => {
                     if n == NONE {
-                        &s.nodes[t1 as usize].state
+                        (&s.nodes[t1 as usize].state, true)
                     } else {
-                        s.lattice(t1).nodes[n as usize].state()
+                        (s.lattice(t1).nodes[n as usize].state(), keep_st)
                     }
                 }
                 (
                     Req::LatValue { n },
                     Task::Walk { lat, .. } | Task::Rooted { lat, .. } | Task::Anchor { lat, .. },
-                ) => lat.nodes[n as usize].state(),
+                ) => (lat.nodes[n as usize].state(), keep_st),
                 _ => unreachable!("request and task disagree"),
             };
             states.push(s);
+            state_trunks.push(need_tr);
         }
         // Skip empty `eval.submit(&[], &[])` (either all work is held in `deferred`, or all
         // tasks completed on CPU/drain). Signal `idle` when work is waiting in `deferred`.
@@ -5211,7 +5214,7 @@ impl Worker<'_> {
                 idle: !deferred.is_empty(),
             });
         }
-        let pending = eval.submit(&ex_reqs, &states)?;
+        let pending = eval.submit_with_trunks(&ex_reqs, &states, &state_trunks)?;
         drop(ex_reqs);
         drop(states);
         let kids = self.slots_buf.len();

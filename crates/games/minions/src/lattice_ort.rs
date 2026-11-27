@@ -227,10 +227,14 @@ enum TrunkSrc {
 
 #[derive(Default)]
 struct Batch {
-    /// Tier-1 rows: turn starts.
+    /// Tier-1 rows: `[0..n1_trunks())` need `(v1, h)` (trunk-needed states +
+    /// uncached expansion roots), `[n1_trunks()..n1)` are value-only (`v1` only).
     ridx: Vec<i32>,
     rscal: Vec<f32>,
     n1: usize,
+    /// Trailing value-only tier-1 row count (defaults to `0` so legacy
+    /// `Batch { n1, ..Default::default() }` callers keep trunks for all rows).
+    n1_val_only: usize,
     /// Tier-2 rows: trunk, node, flattened kids.
     trunk: Vec<TrunkSrc>,
     nidx: Vec<i32>,
@@ -246,6 +250,11 @@ struct Batch {
 
 impl Batch {
     #[inline]
+    fn n1_trunks(&self) -> usize {
+        self.n1.saturating_sub(self.n1_val_only)
+    }
+
+    #[inline]
     fn n2(&self) -> usize {
         self.kids_len.len()
     }
@@ -259,6 +268,7 @@ impl Batch {
         self.ridx.clear();
         self.rscal.clear();
         self.n1 = 0;
+        self.n1_val_only = 0;
         self.trunk.clear();
         self.nidx.clear();
         self.nscal.clear();
@@ -293,27 +303,6 @@ impl Batch {
         if self.kids_len.capacity() < tot_n2 {
             self.kids_len.reserve(tot_n2 - self.kids_len.len());
         }
-    }
-
-    /// Append `o` into `self` and clear `o` in place (retaining `o`'s buffer
-    /// capacities so the caller can recycle `o` back to its originating worker).
-    fn append_from(&mut self, o: &mut Batch) {
-        let off = self.n1;
-        self.ridx.extend_from_slice(&o.ridx);
-        self.rscal.extend_from_slice(&o.rscal);
-        self.n1 += o.n1;
-        self.trunk.extend(o.trunk.drain(..).map(|t| match t {
-            TrunkSrc::Row(i) => TrunkSrc::Row(i + off),
-            g => g,
-        }));
-        self.nidx.extend_from_slice(&o.nidx);
-        self.nscal.extend_from_slice(&o.nscal);
-        self.kids_flat.extend_from_slice(&o.kids_flat);
-        self.kids_len.extend_from_slice(&o.kids_len);
-        if self.slots == 0 {
-            self.slots = o.slots;
-        }
-        o.clear();
     }
 }
 
@@ -886,6 +875,13 @@ fn pick_tier1_chunk(rem: usize, buckets: &[usize]) -> Option<(usize, usize)> {
     Some((idx, rem.min(buckets[idx])))
 }
 
+/// Number of trunk images to copy D2H for a tier-1 chunk covering `[off..off + take)`
+/// when only the leading `[0..n1_trunks)` rows need trunks.
+#[inline]
+fn tier1_chunk_h_take(n1_trunks: usize, off: usize, take: usize) -> usize {
+    n1_trunks.saturating_sub(off).min(take)
+}
+
 /// Plan CUDA-graph replay chunks `(bucket_idx, row_off, row_len)` for `n1`
 /// tier-1 rows given sorted ascending bucket capacities `buckets`.
 #[cfg(test)]
@@ -1093,9 +1089,11 @@ fn run_batch(
     let t0 = Instant::now();
     if b.n1 > 0 {
         ensure!(b.n1 <= MAX_ROWS, "tier-1 batch {} over the profile", b.n1);
+        let n1_tr = b.n1_trunks();
         let replays = match g.as_mut() {
             Some(gr) => gr.tier1(
                 b.n1,
+                n1_tr,
                 &b.ridx,
                 &b.rscal,
                 &mut scratch.out_v1,
@@ -1105,9 +1103,11 @@ fn run_batch(
         };
         if replays > 0 {
             CG_CALLS[0].fetch_add(replays as u64, Relaxed);
-            scratch
-                .out_h
-                .extend(scratch.t1_h[..b.n1 * hw].chunks(hw).map(Trunk::from));
+            if n1_tr > 0 {
+                scratch
+                    .out_h
+                    .extend(scratch.t1_h[..n1_tr * hw].chunks(hw).map(Trunk::from));
+            }
         } else {
             if g.is_some() {
                 CG_CALLS[2].fetch_add(1, Relaxed);
@@ -1130,7 +1130,11 @@ fn run_batch(
                 b.n1 * hw
             );
             scratch.out_v1.extend_from_slice(v1);
-            scratch.out_h.extend(h.chunks(hw).map(Trunk::from));
+            if n1_tr > 0 {
+                scratch
+                    .out_h
+                    .extend(h[..n1_tr * hw].chunks(hw).map(Trunk::from));
+            }
         }
     }
     RUN_PROF[3].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
@@ -2018,11 +2022,14 @@ impl Graphs {
 
     /// Tier 1 over CUDA graphs: replays the smallest fitting bucket, or chunks
     /// across buckets when `n1` exceeds the largest bucket (zero plain `s1`
-    /// fallbacks, bit-exact because tier 1 is strictly row-independent).
-    /// Returns the number of graph replays executed (`0` if `g1` is empty).
+    /// fallbacks, bit-exact because tier 1 is strictly row-independent). Only
+    /// copies `h` D2H for the leading `[0..n1_trunks)` rows (skipping D2H of
+    /// `h` completely for value-only rows). Returns the number of graph replays
+    /// executed (`0` if `g1` is empty).
     fn tier1(
         &mut self,
         n1: usize,
+        n1_trunks: usize,
         ridx: &[i32],
         rscal: &[f32],
         out_v1: &mut Vec<f32>,
@@ -2032,8 +2039,11 @@ impl Graphs {
             return Ok(0);
         }
         let hw = self.c * CELLS;
+        let n1_tr = n1_trunks.min(n1);
         out_v1.resize(n1, 0.0);
-        ensure_len(t1_h, n1 * hw, f16::ZERO);
+        if n1_tr > 0 {
+            ensure_len(t1_h, n1_tr * hw, f16::ZERO);
+        }
         let one = one_stream();
         let mut off = 0usize;
         let mut replays = 0usize;
@@ -2051,8 +2061,11 @@ impl Graphs {
             g.run(!one)?;
             let tc = Instant::now();
             self.cuda.d2h(&mut out_v1[off..off + take], g.dev.v1)?;
-            self.cuda
-                .d2h(&mut t1_h[off * hw..(off + take) * hw], g.dev.h)?;
+            let h_take = tier1_chunk_h_take(n1_tr, off, take);
+            if h_take > 0 {
+                self.cuda
+                    .d2h(&mut t1_h[off * hw..(off + h_take) * hw], g.dev.h)?;
+            }
             self.cuda.sync()?;
             GRAPH_PROF[0].fetch_add((tb - ta).as_nanos() as u64, Relaxed);
             GRAPH_PROF[1].fetch_add((tc - tb).as_nanos() as u64, Relaxed);
@@ -2349,12 +2362,13 @@ fn batch_wait() -> std::time::Duration {
     }))
 }
 
-/// Merge popped `jobs` into the runner's persistent `all` batch, recording each
-/// job's `(n1, n2, kids)` counts, reply sender, and cleared `(Batch, Outs)`
-/// buffers for zero-alloc output splitting and worker-thread recycling.
+/// Merge popped `jobs` into the runner's persistent `all` batch, partitioning
+/// tier-1 rows into `[0..all.n1_trunks())` (trunk-needed) followed by
+/// `[all.n1_trunks()..all.n1)` (value-only). Records each job's
+/// `(m1_tr, m1_vo, m2, mk)` counts, reply sender, and cleared `(Batch, Outs)`.
 fn merge_jobs(
     jobs: &mut Vec<Job>,
-    sizes: &mut Vec<(usize, usize, usize)>,
+    sizes: &mut Vec<(usize, usize, usize, usize)>,
     txs: &mut Vec<ReplySender>,
     recycled: &mut Vec<(Batch, Outs)>,
     all: &mut Batch,
@@ -2362,19 +2376,59 @@ fn merge_jobs(
     sizes.clear();
     txs.clear();
     recycled.clear();
-    let (mut tot_n1, mut tot_n2, mut tot_kids) = (0usize, 0usize, 0usize);
+    let (mut tot_n1_tr, mut tot_n1_vo, mut tot_n2, mut tot_kids) = (0usize, 0usize, 0usize, 0usize);
     for j in jobs.iter() {
-        let (m1, m2, mk) = (j.batch.n1, j.batch.n2(), j.batch.kids_flat.len());
-        sizes.push((m1, m2, mk));
-        tot_n1 += m1;
+        let m1_tr = j.batch.n1_trunks();
+        let m1_vo = j.batch.n1 - m1_tr;
+        let (m2, mk) = (j.batch.n2(), j.batch.kids_flat.len());
+        sizes.push((m1_tr, m1_vo, m2, mk));
+        tot_n1_tr += m1_tr;
+        tot_n1_vo += m1_vo;
         tot_n2 += m2;
         tot_kids += mk;
     }
     all.clear();
-    all.reserve_totals(tot_n1, tot_n2, tot_kids);
+    all.reserve_totals(tot_n1_tr + tot_n1_vo, tot_n2, tot_kids);
+    all.n1 = tot_n1_tr + tot_n1_vo;
+    all.n1_val_only = tot_n1_vo;
+    let mut tr_off = 0usize;
+    for j in jobs.iter_mut() {
+        let m1_tr = j.batch.n1_trunks();
+        if m1_tr > 0 {
+            all.ridx
+                .extend_from_slice(&j.batch.ridx[..m1_tr * MAX_ACTIVE]);
+            all.rscal
+                .extend_from_slice(&j.batch.rscal[..m1_tr * N_SCALARS]);
+        }
+        all.trunk.extend(j.batch.trunk.drain(..).map(|t| match t {
+            TrunkSrc::Row(i) => {
+                debug_assert!(
+                    i < m1_tr,
+                    "TrunkSrc::Row({i}) must lie within trunk-needed prefix ({m1_tr})"
+                );
+                TrunkSrc::Row(i + tr_off)
+            }
+            g => g,
+        }));
+        all.nidx.extend_from_slice(&j.batch.nidx);
+        all.nscal.extend_from_slice(&j.batch.nscal);
+        all.kids_flat.extend_from_slice(&j.batch.kids_flat);
+        all.kids_len.extend_from_slice(&j.batch.kids_len);
+        if all.slots == 0 {
+            all.slots = j.batch.slots;
+        }
+        tr_off += m1_tr;
+    }
     for mut j in jobs.drain(..) {
+        let m1_tr = j.batch.n1_trunks();
+        if m1_tr < j.batch.n1 {
+            all.ridx
+                .extend_from_slice(&j.batch.ridx[m1_tr * MAX_ACTIVE..]);
+            all.rscal
+                .extend_from_slice(&j.batch.rscal[m1_tr * N_SCALARS..]);
+        }
         txs.push(j.tx);
-        all.append_from(&mut j.batch);
+        j.batch.clear();
         j.out.clear();
         recycled.push((j.batch, j.out));
     }
@@ -2385,20 +2439,24 @@ fn merge_jobs(
 fn split_outputs(
     all: &Batch,
     scratch: &mut RunScratch,
-    sizes: &[(usize, usize, usize)],
+    sizes: &[(usize, usize, usize, usize)],
     txs: &mut Vec<ReplySender>,
     recycled: &mut Vec<(Batch, Outs)>,
 ) {
-    let mut o1 = 0usize;
+    let mut o1_tr = 0usize;
+    let mut o1_vo = all.n1_trunks();
     let mut o2 = 0usize;
     let mut ok = 0usize;
     let mut h_iter = scratch.out_h.drain(..);
-    for ((tx, (b, mut part)), &(m1, m2, mk)) in
+    for ((tx, (b, mut part)), &(m1_tr, m1_vo, m2, mk)) in
         txs.drain(..).zip(recycled.drain(..)).zip(sizes.iter())
     {
         part.clear();
-        part.v1.extend_from_slice(&scratch.out_v1[o1..o1 + m1]);
-        part.h.extend(h_iter.by_ref().take(m1));
+        part.v1
+            .extend_from_slice(&scratch.out_v1[o1_tr..o1_tr + m1_tr]);
+        part.v1
+            .extend_from_slice(&scratch.out_v1[o1_vo..o1_vo + m1_vo]);
+        part.h.extend(h_iter.by_ref().take(m1_tr));
         part.logit
             .extend_from_slice(&scratch.out_logit[ok..ok + mk]);
         part.value
@@ -2409,7 +2467,8 @@ fn split_outputs(
         part.energy
             .extend_from_slice(&scratch.out_energy[o2..o2 + m2]);
         part.recycle = Some(b);
-        o1 += m1;
+        o1_tr += m1_tr;
+        o1_vo += m1_vo;
         o2 += m2;
         ok += mk;
         tx.send(Ok(part));
@@ -2554,7 +2613,7 @@ fn runner(
     q: &Queue,
 ) {
     let mut jobs: Vec<Job> = Vec::new();
-    let mut sizes: Vec<(usize, usize, usize)> = Vec::new();
+    let mut sizes: Vec<(usize, usize, usize, usize)> = Vec::new();
     let mut txs: Vec<ReplySender> = Vec::new();
     let mut recycled: Vec<(Batch, Outs)> = Vec::new();
     let mut all = Batch::default();
@@ -2644,7 +2703,8 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
 struct PreparedBatch {
     batch: Batch,
     out: Outs,
-    live: Vec<usize>,
+    live_trunk: Vec<usize>,
+    live_val_only: Vec<usize>,
     hits: Vec<Option<ExpandOut>>,
     keys: Vec<Option<u128>>,
     computed: Vec<Option<usize>>,
@@ -2679,6 +2739,7 @@ thread_local! {
 fn prepare_batch(
     reqs: &[ExpandReq],
     states: &[&StepState],
+    state_trunks: &[bool],
     lv: bool,
     lv2: bool,
     value_prior_tau: f32,
@@ -2690,13 +2751,21 @@ fn prepare_batch(
     } = take_bundle();
     b.clear();
     b.slots = if lv { NET_SLOTS } else { SLOTS };
-    // Tier-1 rows: the values asked for, then each turn start an
-    // expansion needs a trunk for (once per turn start).
-    let live: Vec<usize> = (0..states.len())
-        .filter(|&i| !states[i].is_terminal())
-        .collect();
+    // Partition tier-1 rows: trunk-needed states + uncached expansion roots
+    // in `[0..n1_trunks())`, then value-only states in `[n1_trunks()..n1)`.
+    let mut live_trunk = Vec::new();
+    let mut live_val_only = Vec::new();
+    for (i, s) in states.iter().enumerate() {
+        if !s.is_terminal() {
+            if state_trunks.get(i).copied().unwrap_or(true) {
+                live_trunk.push(i);
+            } else {
+                live_val_only.push(i);
+            }
+        }
+    }
     let tot_slots: usize = reqs.iter().map(|r| r.slots.len()).sum();
-    b.reserve_totals(live.len(), reqs.len(), tot_slots);
+    b.reserve_totals(live_trunk.len() + live_val_only.len(), reqs.len(), tot_slots);
     let mut sc = [0f32; N_SCALARS];
     // Per request a cache hit, or None: its row is in the batch (`keys`
     // parallel to the rows: what to store it under).
@@ -2711,7 +2780,7 @@ fn prepare_batch(
         ps.root_key.clear();
         ps.base_cache.clear();
 
-        for &i in &live {
+        for &i in &live_trunk {
             if lv {
                 push_lview_with(states[i], lv2, &mut ps.act, &mut b.ridx, &mut b.rscal);
             } else {
@@ -2719,7 +2788,7 @@ fn prepare_batch(
             }
             b.n1 += 1;
         }
-        T1_SRC[0].fetch_add(b.n1 as u64, Relaxed);
+        T1_SRC[0].fetch_add((live_trunk.len() + live_val_only.len()) as u64, Relaxed);
         T1_SRC[3].fetch_add(1, Relaxed);
 
         // Share turn-start base planes and tactical board summary across
@@ -2838,6 +2907,15 @@ fn prepare_batch(
             push_act(&ps.act, &sc, &mut b.nidx, &mut b.nscal);
             b.kids_len.push((b.kids_flat.len() - kid_start) as u32);
         }
+        for &i in &live_val_only {
+            if lv {
+                push_lview_with(states[i], lv2, &mut ps.act, &mut b.ridx, &mut b.rscal);
+            } else {
+                push_view_with(&states[i].view(), &mut ps.act, &mut b.ridx, &mut b.rscal);
+            }
+            b.n1 += 1;
+        }
+        b.n1_val_only = live_val_only.len();
         ps.root_row.clear();
         ps.root_key.clear();
         ps.base_cache.clear();
@@ -2846,7 +2924,8 @@ fn prepare_batch(
     PreparedBatch {
         batch: b,
         out,
-        live,
+        live_trunk,
+        live_val_only,
         hits,
         keys,
         computed,
@@ -2967,6 +3046,15 @@ impl LatticeEval for OrtLatticeEval {
     }
 
     fn submit(&self, reqs: &[ExpandReq], states: &[&StepState]) -> Result<Pending> {
+        self.submit_with_trunks(reqs, states, &[])
+    }
+
+    fn submit_with_trunks(
+        &self,
+        reqs: &[ExpandReq],
+        states: &[&StepState],
+        state_trunks: &[bool],
+    ) -> Result<Pending> {
         PROBE_LVIEW_V2.with(|c| c.set(Some(self.lview_v2)));
         if reqs.is_empty() && states.is_empty() {
             return Ok(Pending::ready(Ok((Vec::new(), Vec::new()))));
@@ -2975,18 +3063,21 @@ impl LatticeEval for OrtLatticeEval {
         let PreparedBatch {
             batch: b,
             out,
-            live,
+            live_trunk,
+            live_val_only,
             hits,
             keys,
             computed,
         } = prepare_batch(
             reqs,
             states,
+            state_trunks,
             self.lview,
             self.lview_v2,
             self.value_prior_tau,
             cache.as_deref(),
         );
+        let n1_tr = b.n1_trunks();
         let slot = if b.rows() > 0 {
             Some(self.enqueue(b, out))
         } else {
@@ -3005,7 +3096,17 @@ impl LatticeEval for OrtLatticeEval {
                     Some(s) => s.recv()?,
                     None => Outs::default(),
                 };
-                let (outs, vals) = unpack(o, n_reqs, &computed, &terminal, &live, tau, temp);
+                let (outs, vals) = unpack(
+                    o,
+                    n_reqs,
+                    n1_tr,
+                    &computed,
+                    &terminal,
+                    &live_trunk,
+                    &live_val_only,
+                    tau,
+                    temp,
+                );
                 if let Some(c) = &cache {
                     for (k, o) in keys.iter().zip(&outs) {
                         if let Some(k) = k {
@@ -3026,15 +3127,19 @@ impl LatticeEval for OrtLatticeEval {
 }
 
 /// A call's outputs as per-request results.
+#[allow(clippy::too_many_arguments)]
 fn unpack(
     mut o: Outs,
     n_reqs: usize,
+    n1_tr: usize,
     computed: &[Option<usize>],
     terminal: &[f32],
-    live: &[usize],
+    live_trunk: &[usize],
+    live_val_only: &[usize],
     value_prior_tau: f32,
     prior_temp: f32,
 ) -> (Vec<ExpandOut>, Vec<ValueOut>) {
+    debug_assert_eq!(o.h.len(), n1_tr);
     let mut at = 0usize;
     let mut out = Vec::with_capacity(n_reqs);
     for i in 0..n_reqs {
@@ -3061,10 +3166,16 @@ fn unpack(
         .iter()
         .map(|&v| ValueOut { v, trunk: None })
         .collect();
-    for (j, &i) in live.iter().enumerate() {
+    for (j, &i) in live_trunk.iter().enumerate() {
         vals[i] = ValueOut {
             v: o.v1[j],
             trunk: Some(o.h[j].clone()),
+        };
+    }
+    for (j, &i) in live_val_only.iter().enumerate() {
+        vals[i] = ValueOut {
+            v: o.v1[n1_tr + j],
+            trunk: None,
         };
     }
     let rb = o.recycle.take();
@@ -3165,6 +3276,7 @@ mod tests {
             ridx: Vec::new(),
             rscal: Vec::new(),
             n1: 0,
+            n1_val_only: 0,
             trunk: (0..n2)
                 .map(|i| TrunkSrc::Given(trunks[(i / 8) % trunks.len()].clone()))
                 .collect(),
@@ -3183,6 +3295,7 @@ mod tests {
                     ridx: vec![SPARSE_DIM as i32; n1 * MAX_ACTIVE],
                     rscal: vec![0.0; n1 * N_SCALARS],
                     n1,
+                    n1_val_only: 0,
                     trunk: Vec::new(),
                     nidx: Vec::new(),
                     nscal: Vec::new(),
@@ -3290,6 +3403,7 @@ mod tests {
             ridx: vec![SPARSE_DIM as i32; n1 * MAX_ACTIVE],
             rscal: vec![0.0; n1 * N_SCALARS],
             n1,
+            n1_val_only: 0,
             trunk: (0..n2).map(|_| TrunkSrc::Given(trunk.clone())).collect(),
             nidx: vec![SPARSE_DIM as i32; n2 * MAX_ACTIVE],
             nscal: vec![0.0; n2 * N_SCALARS],
@@ -3397,18 +3511,21 @@ mod tests {
                     .into()
             })
             .collect();
-        // (tier-1 rows, tier-2 rows), some past every bucket.
+        // (tier-1 rows, tier-1 value-only rows, tier-2 rows), incl. 96-row CG2
+        // bucket, chunked tier-1/tier-2 past max buckets, and mixed/pure val-only T1.
         let shapes = [
-            (5, 0),
-            (0, 7),
-            (12, 30),
-            (40, 100),
-            (100, 0),
-            (0, 200),
-            (130, 250),
-            (300, 20),
-            (0, 600),
-            (3, 3),
+            (5, 0, 0),
+            (0, 0, 7),
+            (12, 0, 30),
+            (0, 0, 80),
+            (40, 0, 100),
+            (60, 45, 50),
+            (100, 100, 0),
+            (0, 0, 200),
+            (130, 0, 250),
+            (300, 280, 20),
+            (0, 0, 600),
+            (3, 0, 3),
         ];
         let mut worst = 0f32;
         let (mut tp, mut tg) = (
@@ -3416,7 +3533,8 @@ mod tests {
             vec![Vec::new(); shapes.len()],
         );
         for round in 0..12 {
-            for (si, &(n1, n2)) in shapes.iter().enumerate() {
+            for (si, &(n1, n1_vo, n2)) in shapes.iter().enumerate() {
+                let n1_tr = n1 - n1_vo;
                 // One batch's contents, built twice (Batch is not Clone).
                 let seed = next();
                 let mk = |seed: u64| {
@@ -3430,6 +3548,7 @@ mod tests {
                     let mut b = Batch {
                         slots,
                         n1,
+                        n1_val_only: n1_vo,
                         ..Default::default()
                     };
                     for _ in 0..n1 {
@@ -3445,8 +3564,8 @@ mod tests {
                         }
                     }
                     for _ in 0..n2 {
-                        b.trunk.push(if n1 > 0 && nx() % 3 == 0 {
-                            TrunkSrc::Row((nx() % n1 as u64) as usize)
+                        b.trunk.push(if n1_tr > 0 && nx() % 3 == 0 {
+                            TrunkSrc::Row((nx() % n1_tr as u64) as usize)
                         } else {
                             TrunkSrc::Given(trunks[(nx() % 8) as usize].clone())
                         });
@@ -3485,6 +3604,8 @@ mod tests {
                 )
                 .unwrap();
                 let t2 = Instant::now();
+                assert_eq!(want.h.len(), n1_tr);
+                assert_eq!(got.h.len(), n1_tr);
                 if round >= 2 {
                     tp[si].push((t1 - t0).as_secs_f64() * 1e3);
                     tg[si].push((t2 - t1).as_secs_f64() * 1e3);
@@ -3518,7 +3639,7 @@ mod tests {
                 let m = d.iter().copied().fold(0f32, f32::max);
                 if m > 2e-2 {
                     eprintln!(
-                        "round {round} shape ({n1}, {n2}): diffs v1/h/logit/value/v2/energy {d:?}"
+                        "round {round} shape ({n1}, vo={n1_vo}, {n2}): diffs v1/h/logit/value/v2/energy {d:?}"
                     );
                 }
                 worst = worst.max(m);
@@ -3528,9 +3649,9 @@ mod tests {
             v.sort_by(|a, b| a.total_cmp(b));
             v[v.len() / 2]
         };
-        for (i, &(n1, n2)) in shapes.iter().enumerate() {
+        for (i, &(n1, n1_vo, n2)) in shapes.iter().enumerate() {
             eprintln!(
-                "tier-1 rows {n1:4}, tier-2 rows {n2:4}: plain {:6.2} ms, graph {:6.2} ms",
+                "tier-1 rows {n1:4} (vo {n1_vo:3}), tier-2 rows {n2:4}: plain {:6.2} ms, graph {:6.2} ms",
                 med(&mut tp[i]),
                 med(&mut tg[i])
             );
@@ -4719,6 +4840,7 @@ mod tests {
         let pb1 = prepare_batch(
             &reqs,
             &[&root_st],
+            &[],
             eval_v1.lview,
             eval_v1.lview_v2,
             0.0,
@@ -4727,6 +4849,7 @@ mod tests {
         let pb2 = prepare_batch(
             &reqs,
             &[&root_st],
+            &[],
             eval_v2.lview,
             eval_v2.lview_v2,
             0.0,
@@ -5033,9 +5156,10 @@ mod tests {
                         let st_slice = &state_refs[chunk * 2..chunk * 2 + 2];
                         let (rb, rlive, rhits, rkeys, rcomp) =
                             ref_prepare_batch(&reqs, st_slice, lv, lv2, 0.25, Some(&cache_ref));
-                        let pb = prepare_batch(&reqs, st_slice, lv, lv2, 0.25, Some(&cache_opt));
+                        let pb = prepare_batch(&reqs, st_slice, &[], lv, lv2, 0.25, Some(&cache_opt));
 
-                        assert_eq!(pb.live, rlive);
+                        assert_eq!(pb.live_trunk, rlive);
+                        assert!(pb.live_val_only.is_empty());
                         assert_eq!(pb.keys, rkeys, "t2_key mismatch lv={lv} lv2={lv2}");
                         assert_eq!(pb.computed, rcomp);
                         assert_eq!(pb.hits.len(), rhits.len());
@@ -5091,7 +5215,12 @@ mod tests {
                                     cache_opt.put(*k, &eo, 0.25);
                                 }
                             }
-                            all_opt_keys.push((pb.batch.n1, pb.batch.n2(), pb.batch.kids_flat.len()));
+                            all_opt_keys.push((
+                                pb.batch.n1_trunks(),
+                                pb.batch.n1_val_only,
+                                pb.batch.n2(),
+                                pb.batch.kids_flat.len(),
+                            ));
                             ref_all.append(rb);
                             let (tx, _rx) = ReplySlot::new();
                             opt_jobs.push(Job {
@@ -5188,7 +5317,8 @@ mod tests {
                         energy: raw_en.clone(),
                         recycle: recycled.pop().map(|(b, _)| b),
                     };
-                    let (outs, vals) = unpack(o, n2, &comp, &term, &live_idx, tau, temp);
+                    let (outs, vals) =
+                        unpack(o, n2, opt_all.n1_trunks(), &comp, &term, &live_idx, &[], tau, temp);
                     assert_eq!(outs.len(), n2);
                     assert_eq!(vals.len(), live_idx.len());
                     let mut at = 0usize;
@@ -5275,8 +5405,10 @@ mod tests {
 
         let BatchBundle { mut batch, out } = take_bundle();
         batch.n1 = 1;
-        batch.ridx.extend_from_slice(&[1, 2, 3]);
-        batch.nidx.extend_from_slice(&[4, 5, 6]);
+        batch.ridx.extend(repeat_n(1i32, MAX_ACTIVE));
+        batch.rscal.extend(repeat_n(0.0f32, N_SCALARS));
+        batch.nidx.extend(repeat_n(4i32, MAX_ACTIVE));
+        batch.nscal.extend(repeat_n(0.0f32, N_SCALARS));
         batch.kids_flat.extend_from_slice(&[10, 11, 12]);
         batch.kids_len.push(3);
         batch.trunk.push(TrunkSrc::Given(tr.clone()));
@@ -5306,7 +5438,7 @@ mod tests {
         assert_eq!(Arc::strong_count(&tr), 2); // held only in ReplySlot's Outs
 
         let o = slot.recv().expect("split ok");
-        let (outs, vals) = unpack(o, 1, &[None], &[0.0], &[], 0.0, 1.0);
+        let (outs, vals) = unpack(o, 1, 1, &[None], &[0.0], &[], &[], 0.0, 1.0);
         assert_eq!(outs.len(), 1);
         assert_eq!(vals.len(), 1);
         assert_eq!(outs[0].logits, [0.1, 0.2, 0.3]);
@@ -5463,7 +5595,7 @@ mod tests {
                         let (sl, tg, nr) = inflight.remove(0);
                         let o = sl.recv().expect("worker recv");
                         let comp = vec![None; nr];
-                        let (outs, vals) = unpack(o, nr, &comp, &[0.0], &[0], 0.0, 1.0);
+                        let (outs, vals) = unpack(o, nr, 1, &comp, &[0.0], &[0], &[], 0.0, 1.0);
                         assert_eq!(vals[0].v.to_bits(), tg.to_bits());
                         assert_eq!(outs.len(), nr);
                         for (r, eo) in outs.iter().enumerate() {
@@ -5478,7 +5610,7 @@ mod tests {
                 for (sl, tg, nr) in inflight {
                     let o = sl.recv().expect("worker drain recv");
                     let comp = vec![None; nr];
-                    let (outs, vals) = unpack(o, nr, &comp, &[0.0], &[0], 0.0, 1.0);
+                    let (outs, vals) = unpack(o, nr, 1, &comp, &[0.0], &[0], &[], 0.0, 1.0);
                     assert_eq!(vals[0].v.to_bits(), tg.to_bits());
                     assert_eq!(outs.len(), nr);
                 }
@@ -5794,6 +5926,195 @@ mod tests {
     }
 
     #[test]
+    fn value_only_tier1_partition_merge_split_and_unpack_parity() {
+        // 1) Chunked D2H trunk slice helper (`tier1_chunk_h_take`) across pure
+        // value-only, partial prefix, and multi-chunk straddling cases.
+        assert_eq!(tier1_chunk_h_take(0, 0, 256), 0);
+        assert_eq!(tier1_chunk_h_take(0, 256, 64), 0);
+        assert_eq!(tier1_chunk_h_take(20, 0, 256), 20);
+        assert_eq!(tier1_chunk_h_take(20, 256, 44), 0);
+        assert_eq!(tier1_chunk_h_take(280, 0, 256), 256);
+        assert_eq!(tier1_chunk_h_take(280, 256, 144), 24);
+        assert_eq!(tier1_chunk_h_take(280, 400, 64), 0);
+
+        // 2) Multi-job prepare_batch -> merge_jobs -> synthetic tier1/tier2 ->
+        // split_outputs -> unpack with mixed trunk-needed states, value-only
+        // states, and trunk-less ExpandReqs.
+        let c = 4usize;
+        let hw = c * CELLS;
+        let (roots, groups, trunks) = build_realistic_workload(6, 3, c);
+
+        struct JobMeta {
+            slot: Arc<ReplySlot>,
+            n_reqs: usize,
+            n1_tr: usize,
+            computed: Vec<Option<usize>>,
+            terminal: Vec<f32>,
+            live_trunk: Vec<usize>,
+            live_val_only: Vec<usize>,
+            want_trunks: Vec<bool>,
+            want_v1: Vec<f32>,
+        }
+
+        // Deterministic row-independent synthetic tier-1 value from (ridx, rscal).
+        let synth_v1 = |ridx: &[i32], rscal: &[f32]| -> f32 {
+            let mut acc = 0.0f32;
+            for (k, &x) in ridx.iter().enumerate() {
+                if x != SPARSE_DIM as i32 {
+                    acc += (x as f32) * 1e-4 + (k as f32) * 1e-5;
+                }
+            }
+            for (k, &s) in rscal.iter().enumerate() {
+                acc += s * (0.01 * (k + 1) as f32);
+            }
+            acc
+        };
+
+        // Build 3 jobs:
+        // - Job 0: mixed states [true, false, false] + 1 trunk-less ExpandReq + 1 given-trunk ExpandReq
+        // - Job 1: pure value-only states [false, false] + 0 ExpandReqs (zero trunks!)
+        // - Job 2: mixed states [false, true] + 2 trunk-less ExpandReqs sharing 1 root
+        let mut jobs = Vec::new();
+        let mut metas = Vec::new();
+        let configs: [(Vec<usize>, Vec<bool>, Vec<(usize, usize, bool)>); 3] = [
+            (vec![0, 1, 2], vec![true, false, false], vec![(0, 0, false), (1, 0, true)]),
+            (vec![3, 4], vec![false, false], vec![]),
+            (vec![5, 2], vec![false, true], vec![(4, 0, false), (4, 1, false)]),
+        ];
+
+        for (st_ids, st_tr, req_spec) in configs {
+            let states: Vec<&StepState> = st_ids.iter().map(|&i| &roots[i]).collect();
+            let reqs: Vec<ExpandReq> = req_spec
+                .iter()
+                .map(|&(ri, ni, has_tr)| ExpandReq {
+                    root: &roots[ri],
+                    node: &groups[ri][ni].0,
+                    slots: &groups[ri][ni].1,
+                    trunk: if has_tr { Some(trunks[ri].clone()) } else { None },
+                })
+                .collect();
+
+            // Reference values from full-trunk prepare_batch on the same states.
+            let pb_ref = prepare_batch(&reqs, &states, &[], true, true, 0.0, None);
+            let want_v1: Vec<f32> = (0..states.len())
+                .map(|i| {
+                    synth_v1(
+                        &pb_ref.batch.ridx[i * MAX_ACTIVE..(i + 1) * MAX_ACTIVE],
+                        &pb_ref.batch.rscal[i * N_SCALARS..(i + 1) * N_SCALARS],
+                    )
+                })
+                .collect();
+            recycle_bundle(pb_ref.batch, pb_ref.out);
+
+            let pb = prepare_batch(&reqs, &states, &st_tr, true, true, 0.0, None);
+            let n1_tr = pb.batch.n1_trunks();
+            assert_eq!(pb.batch.n1_val_only, pb.live_val_only.len());
+            let (tx, slot) = ReplySlot::new();
+            let terminal: Vec<f32> = states.iter().map(|s| s.terminal_value()).collect();
+            metas.push(JobMeta {
+                slot,
+                n_reqs: pb.keys.len(),
+                n1_tr,
+                computed: pb.computed,
+                terminal,
+                live_trunk: pb.live_trunk,
+                live_val_only: pb.live_val_only,
+                want_trunks: st_tr,
+                want_v1,
+            });
+            jobs.push(Job {
+                batch: pb.batch,
+                out: pb.out,
+                tx,
+            });
+        }
+
+        let mut sizes = Vec::new();
+        let mut txs = Vec::new();
+        let mut recycled = Vec::new();
+        let mut all = Batch::default();
+        merge_jobs(&mut jobs, &mut sizes, &mut txs, &mut recycled, &mut all);
+
+        // Verify partition: 4 trunk-needed rows (Job0: 1 state + 1 root; Job1: 0; Job2: 1 state + 1 root)
+        // followed by 5 value-only rows (Job0: 2; Job1: 2; Job2: 1).
+        assert_eq!(all.n1_trunks(), 4);
+        assert_eq!(all.n1_val_only, 5);
+        assert_eq!(all.n1, 9);
+        for tr in &all.trunk {
+            if let TrunkSrc::Row(r) = *tr {
+                assert!(r < all.n1_trunks());
+            }
+        }
+
+        // Synthesize tier-1 (allocating trunks ONLY for `[0..all.n1_trunks())`!) + tier-2.
+        let mut scratch = RunScratch::default();
+        scratch.out_v1.clear();
+        scratch.out_h.clear();
+        for i in 0..all.n1 {
+            let v = synth_v1(
+                &all.ridx[i * MAX_ACTIVE..(i + 1) * MAX_ACTIVE],
+                &all.rscal[i * N_SCALARS..(i + 1) * N_SCALARS],
+            );
+            scratch.out_v1.push(v);
+            if i < all.n1_trunks() {
+                let tr: Trunk = vec![f16::from_f32(v); hw].into();
+                scratch.out_h.push(tr);
+            }
+        }
+        assert_eq!(scratch.out_h.len(), all.n1_trunks());
+        let n2 = all.n2();
+        let nk = all.kids_flat.len();
+        scratch.out_logit = vec![0.1; nk];
+        scratch.out_value = vec![0.2; nk];
+        scratch.out_v2 = vec![0.3; n2];
+        scratch.out_energy = vec![-0.4; n2];
+
+        // Verify prepare_t2_indices works cleanly with rebased TrunkSrc::Row indices.
+        let (nh, _) = prepare_t2_indices(&all, true, &mut scratch).unwrap();
+        assert!(nh > 0);
+        all.trunk.clear();
+
+        split_outputs(&all, &mut scratch, &sizes, &mut txs, &mut recycled);
+        assert!(scratch.out_h.is_empty());
+
+        for m in metas {
+            let o = m.slot.recv().expect("job reply ok");
+            assert_eq!(o.h.len(), m.n1_tr);
+            let (outs, vals) = unpack(
+                o,
+                m.n_reqs,
+                m.n1_tr,
+                &m.computed,
+                &m.terminal,
+                &m.live_trunk,
+                &m.live_val_only,
+                0.0,
+                1.0,
+            );
+            assert_eq!(vals.len(), m.want_v1.len());
+            for (i, (got, &want_v)) in vals.iter().zip(&m.want_v1).enumerate() {
+                assert_eq!(got.v.to_bits(), want_v.to_bits());
+                if m.want_trunks[i] {
+                    let tr = got.trunk.as_ref().expect("trunk-needed state must get trunk");
+                    assert_eq!(tr.len(), hw);
+                    assert_eq!(tr[0].to_bits(), f16::from_f32(want_v).to_bits());
+                } else {
+                    assert!(
+                        got.trunk.is_none(),
+                        "value-only state must receive None trunk (zero 9.4 KB alloc)"
+                    );
+                }
+            }
+            for (eo, comp) in outs.iter().zip(&m.computed) {
+                assert_eq!(eo.trunk.is_some(), comp.is_some());
+                if let Some(tr) = &eo.trunk {
+                    assert_eq!(tr.len(), hw);
+                }
+            }
+        }
+    }
+
+    #[test]
     #[ignore]
     fn runner_pipeline_cpu_microbench() {
         let c = 96usize;
@@ -5830,7 +6151,7 @@ mod tests {
 
             let t1 = Instant::now();
             for _ in 0..iters {
-                let pb = prepare_batch(&reqs, &states, true, lv2, 0.0, None);
+                let pb = prepare_batch(&reqs, &states, &[], true, lv2, 0.0, None);
                 sink = sink.wrapping_add(pb.batch.nidx.len() as u64 + pb.batch.kids_flat.len() as u64);
                 recycle_bundle(pb.batch, pb.out);
             }
@@ -5960,7 +6281,7 @@ mod tests {
                     let ts = Instant::now();
                     let mut o2 = 0usize;
                     let mut ok = 0usize;
-                    for (tx, &(_, m2, mk)) in legacy_txs.drain(..).zip(sizes.iter()) {
+                    for (tx, &(_, _, m2, mk)) in legacy_txs.drain(..).zip(sizes.iter()) {
                         let part = Outs {
                             v1: Vec::new(),
                             h: Vec::new(),
@@ -6128,7 +6449,7 @@ mod tests {
                     let ts = Instant::now();
                     let mut o2 = 0usize;
                     let mut ok = 0usize;
-                    for (tx, &(_, m2, mk)) in legacy_txs.drain(..).zip(sizes.iter()) {
+                    for (tx, &(_, _, m2, mk)) in legacy_txs.drain(..).zip(sizes.iter()) {
                         let part = Outs {
                             v1: Vec::new(),
                             h: Vec::new(),

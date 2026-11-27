@@ -626,6 +626,20 @@ pub trait LatticeEval: Send + Sync {
         Ok(Pending::ready(self.both(reqs, states)))
     }
 
+    /// Like [`Self::submit`], except `state_trunks` indicates per state whether
+    /// `ValueOut.trunk` is needed (`false` lets GPU evaluators skip D2H copy
+    /// and allocation of the 9.4 KB trunk image for value-only sink queries).
+    /// An empty `state_trunks` slice requests trunks for all states.
+    fn submit_with_trunks(
+        &self,
+        reqs: &[ExpandReq],
+        states: &[&StepState],
+        state_trunks: &[bool],
+    ) -> Result<Pending> {
+        let _ = state_trunks;
+        self.submit(reqs, states)
+    }
+
     fn expand(&self, reqs: &[ExpandReq]) -> Result<Vec<ExpandOut>> {
         Ok(self.both(reqs, &[])?.0)
     }
