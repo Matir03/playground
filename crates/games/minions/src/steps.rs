@@ -830,8 +830,13 @@ impl StepState {
     /// The incremental context of the child deciding the current variable as `v` with witness `w`: this node's
     /// context when `w` is its own witness, else the append that certified the option, rerun (kept only when it
     /// gives `w` again; otherwise the child falls back to the cache).
-    fn child_ictx(&self, h: Option<u8>, v: u8, w: &TurnSpec) -> Option<std::sync::Arc<MinionsState>> {
-        if !crate::legal::inc_on() || is_pending(w) || is_pending(&self.witness) {
+    fn child_ictx(&self, h: Option<u8>, v: u8, w: &TurnSpec) -> Option<Arc<MinionsState>> {
+        if !legal::inc_on()
+            || matches!(self.stage, Stage::Spawns | Stage::Terminal)
+            || (self.stage == Stage::Moves && self.idx + 1 >= self.friends.len())
+            || is_pending(w)
+            || is_pending(&self.witness)
+        {
             return None;
         }
         // a node without one (a turn's root, an option certified another way) asks the cache once for its own

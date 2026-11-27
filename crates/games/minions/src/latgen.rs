@@ -35,12 +35,14 @@
 //!   record's kids in order: `u8 cell, u8 slot, u16 pad, f32 visits, f32
 //!   mean value`.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::Write;
 use std::mem;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1665,6 +1667,12 @@ struct Worker<'a> {
     var_buf: Option<&'a Mutex<Vec<VarRec>>>,
     /// LATGEN_ROOT_DUMP: root children by position, per searched turn (`energy_group`).
     rootdump: Option<std::io::BufWriter<std::fs::File>>,
+    /// Reusable flat `(cell, slot)` scratch buffer for `submit_round` (eliminates per-expansion Vecs).
+    slots_buf: Vec<(u8, u8)>,
+    /// Per-expansion ranges into `slots_buf` for the active `submit_round`.
+    slot_ranges: Vec<Range<usize>>,
+    /// Reusable declaration `StepState` scratch buffer for energy requests in `submit_round`.
+    decls_buf: Vec<StepState>,
 }
 
 /// A worker's explorer logs ([`GenConfig::game_log`]): the games in play,
@@ -2233,6 +2241,9 @@ impl Worker<'_> {
                 // node is busy) when advanced again, so passes repeat until
                 // none finishes and every request is collected once.
                 let mut reqs = Vec::new();
+                // Visits that already handed out a GPU request in this `advance` call are skipped
+                // on inner passes driven by in-place CPU `inherit_expand` or `Need1::Done`.
+                let mut asked: u64 = 0;
                 loop {
                     if let Some(job) = rank.as_ref() {
                         if *started >= self.cfg.rank_visits && vis.is_empty() {
@@ -2274,10 +2285,33 @@ impl Worker<'_> {
                     let mut progressed = false;
                     let mut i = 0;
                     while i < vis.len() {
+                        if i < 64 && (asked & (1u64 << i)) != 0 {
+                            i += 1;
+                            continue;
+                        }
                         match t1.advance(&mut vis[i])? {
-                            Need1::Expand { t, n } => reqs.push(Req::Expand { t1: t, n }),
-                            Need1::SinkValue { t, n } => reqs.push(Req::T1Value { t1: t, n }),
-                            Need1::NodeValue { t } => reqs.push(Req::T1Value { t1: t, n: NONE }),
+                            Need1::Expand { t, n } => {
+                                if t1.inherit_expand(t, n) {
+                                    progressed = true;
+                                } else {
+                                    reqs.push(Req::Expand { t1: t, n });
+                                    if i < 64 {
+                                        asked |= 1u64 << i;
+                                    }
+                                }
+                            }
+                            Need1::SinkValue { t, n } => {
+                                reqs.push(Req::T1Value { t1: t, n });
+                                if i < 64 {
+                                    asked |= 1u64 << i;
+                                }
+                            }
+                            Need1::NodeValue { t } => {
+                                reqs.push(Req::T1Value { t1: t, n: NONE });
+                                if i < 64 {
+                                    asked |= 1u64 << i;
+                                }
+                            }
                             Need1::Wait => {}
                             Need1::Done => {
                                 // A root widening is the new turn's value, not a visit (user 2026-11-14).
@@ -2285,7 +2319,19 @@ impl Worker<'_> {
                                     *started -= 1;
                                     self.c.free_widens.fetch_add(1, Relaxed);
                                 }
+                                let last = vis.len() - 1;
                                 vis.swap_remove(i);
+                                if i < 64 {
+                                    let last_bit = if last < 64 && (asked & (1u64 << last)) != 0 {
+                                        1u64 << i
+                                    } else {
+                                        0
+                                    };
+                                    asked = (asked & !(1u64 << i)) | last_bit;
+                                    if last < 64 {
+                                        asked &= !(1u64 << last);
+                                    }
+                                }
                                 progressed = true;
                                 continue;
                             }
@@ -2676,8 +2722,7 @@ impl Worker<'_> {
     /// back into `rooted_pool` so all workers stay saturated through the tail.
     #[inline]
     fn rooted_low_water(&self) -> u64 {
-        let total_slots = (self.cfg.workers.max(1) * self.cfg.rooted_tasks.max(1)) as u64;
-        total_slots.min((self.cfg.workers.max(1) * 2) as u64).max(1)
+        (self.cfg.workers.max(1) * self.cfg.rooted_tasks.max(1)) as u64
     }
 
     /// Tail work-stealing: when `rooted_pool` runs low, split remaining `group_keys` from active
@@ -4775,7 +4820,9 @@ impl Worker<'_> {
                 && (ramp == 0.0
                     || t0.elapsed().as_secs_f64() >= ramp * started as f64 / self.cfg.games as f64)
             {
-                groups[started % n].tasks.push(self.new_game()?);
+                let gi = started % n;
+                groups[gi].tasks.push(self.new_game()?);
+                groups[gi].idle = false;
                 started += 1;
             }
             if std::env::var_os("LATGEN_MEM").is_some() && scanned.elapsed().as_secs_f64() > 10.0 {
@@ -4807,11 +4854,33 @@ impl Worker<'_> {
             if let Some(f) = grp.inflight.take() {
                 self.feed(&mut grp.tasks, f)?;
             }
-            if !grp.tasks.is_empty() {
+            let skip_idle = grp.idle
+                && !self.draining
+                && !self.cfg.deep_game
+                && self.t1_batch_cfg().is_some_and(|(k, wait, ep, hold_idle)| {
+                    let epoch_turned = ep > 0
+                        && grp
+                            .deferred
+                            .first()
+                            .is_some_and(|d| epoch_of(d.2, ep) != epoch_of(Instant::now(), ep));
+                    !t1_batch_should_send(
+                        ep,
+                        k,
+                        0,
+                        grp.deferred.len(),
+                        0,
+                        epoch_turned,
+                        grp.deferred.first().map(|d| d.2.elapsed()),
+                        wait,
+                        hold_idle,
+                        false,
+                    )
+                });
+            if !grp.tasks.is_empty() && !skip_idle {
                 let f = self.submit_round(&mut grp.tasks, &mut grp.deferred, eval)?;
                 grp.idle = f.idle;
                 grp.inflight = Some(f);
-            } else {
+            } else if grp.tasks.is_empty() {
                 grp.idle = false;
             }
             if groups.iter().all(|x| x.tasks.is_empty() || x.idle)
@@ -4909,18 +4978,25 @@ impl Worker<'_> {
                         let mut kept = Vec::with_capacity(r.len());
                         for req in r {
                             if let Req::Expand { t1, n } = req {
-                                let out = {
-                                    let l = lat_of(&tasks[i], t1);
-                                    l.inherit_out(n).or_else(|| {
-                                        router.and_then(|rt| {
-                                            rt.routes(l.nodes[n as usize].state()).then(|| {
-                                                let (sl, st) = l.request(n);
-                                                rt.expand(st, &sl)
-                                            })
-                                        })
-                                    })
+                                let inherited = match &mut tasks[i] {
+                                    Task::Search { t1: s, .. } => s.inherit_expand(t1, n),
+                                    Task::Opening { lat, .. }
+                                    | Task::Walk { lat, .. }
+                                    | Task::Rooted { lat, .. }
+                                    | Task::Anchor { lat, .. } => lat.inherit_expand(n),
                                 };
-                                if let Some(out) = out {
+                                if inherited {
+                                    cpu_fed = true;
+                                    continue;
+                                }
+                                let routed = router.and_then(|rt| {
+                                    let l = lat_of(&tasks[i], t1);
+                                    rt.routes(l.nodes[n as usize].state()).then(|| {
+                                        let (sl, st) = l.request(n);
+                                        rt.expand(st, &sl)
+                                    })
+                                });
+                                if let Some(out) = routed {
                                     match &mut tasks[i] {
                                         Task::Search { t1: s, .. } => s.feed_expand(t1, n, &out),
                                         Task::Opening { lat, .. }
@@ -5025,38 +5101,27 @@ impl Worker<'_> {
                 reqs = keep;
             }
         }
-        // Expansions and values, one call.
-        let mut slots: Vec<Vec<(u8, u8)>> = Vec::new();
-        let mut ex_idx = Vec::new();
-        let mut val_idx = Vec::new();
+        // Expansions and values, one call (reusing flat `slots_buf` / `slot_ranges` / `decls_buf`).
+        self.slots_buf.clear();
+        self.slot_ranges.clear();
+        let mut ex_idx = Vec::with_capacity(reqs.len());
+        let mut val_idx = Vec::with_capacity(reqs.len());
         for (k, &(ti, r)) in reqs.iter().enumerate() {
             match r {
                 Req::Expand { t1, n } => {
                     let l = lat_of(&tasks[ti], t1);
-                    slots.push(l.request(n).0);
+                    let rng = l.push_request_slots(n, &mut self.slots_buf);
+                    self.slot_ranges.push(rng);
                     ex_idx.push(k);
                 }
                 _ => val_idx.push(k),
             }
         }
-        let mut ex_reqs = Vec::with_capacity(ex_idx.len());
-        for (j, &k) in ex_idx.iter().enumerate() {
-            let (ti, Req::Expand { t1, n }) = reqs[k] else {
-                unreachable!()
-            };
-            let l = lat_of(&tasks[ti], t1);
-            ex_reqs.push(ExpandReq {
-                root: &l.start,
-                node: l.nodes[n as usize].state(),
-                slots: &slots[j],
-                trunk: l.trunk.clone(),
-            });
-        }
         // Energy priors: each tier-1 sink value request also asks for its
         // declaration's energy (a kid-less tier-2 row); so does each rooted
         // search's sink value request for energy-weighted targets.
         let mut en_idx = Vec::new();
-        let mut decls = Vec::new();
+        self.decls_buf.clear();
         let rooted_energy = self.cfg.rooted.mean_too && self.cfg.rooted.energy_temp > 0.0;
         if self.cfg.t1.wants_energy() || rooted_energy {
             for &k in &val_idx {
@@ -5077,12 +5142,27 @@ impl Worker<'_> {
                     _ => None,
                 };
                 if let Some((l, n)) = l {
-                    decls.push(decl_state(&l.start, l.nodes[n as usize].state().done()));
+                    self.decls_buf
+                        .push(decl_state(&l.start, l.nodes[n as usize].state().done()));
                     en_idx.push(k);
                 }
             }
         }
-        for (&k, d) in en_idx.iter().zip(&decls) {
+        let mut ex_reqs = Vec::with_capacity(ex_idx.len() + en_idx.len());
+        for (j, &k) in ex_idx.iter().enumerate() {
+            let (ti, Req::Expand { t1, n }) = reqs[k] else {
+                unreachable!()
+            };
+            let l = lat_of(&tasks[ti], t1);
+            let sr = self.slot_ranges[j].clone();
+            ex_reqs.push(ExpandReq {
+                root: &l.start,
+                node: l.nodes[n as usize].state(),
+                slots: &self.slots_buf[sr],
+                trunk: l.trunk.clone(),
+            });
+        }
+        for (&k, d) in en_idx.iter().zip(&self.decls_buf) {
             let (ti, r) = reqs[k];
             let t1 = match r {
                 Req::T1Value { t1, .. } => t1,
@@ -5134,7 +5214,7 @@ impl Worker<'_> {
         let pending = eval.submit(&ex_reqs, &states)?;
         drop(ex_reqs);
         drop(states);
-        let kids = slots.iter().map(|s| s.len()).sum();
+        let kids = self.slots_buf.len();
         self.c
             .cpu_ns
             .fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
@@ -5726,6 +5806,9 @@ fn make_worker<'a>(
             std::fs::create_dir_all(&d).expect("rootdump dir");
             std::io::BufWriter::new(std::fs::File::create(d.join(format!("w{w}.txt"))).expect("rootdump file"))
         }),
+        slots_buf: Vec::new(),
+        slot_ranges: Vec::new(),
+        decls_buf: Vec::new(),
     }
 }
 
@@ -6568,6 +6651,14 @@ fn rooted_phase(
         for g in &mut groups {
             g.keys.sort_by(|a, b| b.mask.count_ones().cmp(&a.mask.count_ones()));
         }
+        // LPT scheduling: put heaviest groups (most keys, shallowest root key) at the back so
+        // `RootedPool::pop` launches them first and leaves only fast deep singletons for the tail.
+        groups.sort_by_key(|g| {
+            (
+                g.keys.len(),
+                Reverse(g.keys.last().map_or(u32::MAX, |k| k.mask.count_ones())),
+            )
+        });
         (total, groups)
     };
     let n_groups = groups_vec.len();

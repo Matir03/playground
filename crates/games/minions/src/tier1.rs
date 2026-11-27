@@ -17,17 +17,22 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::env;
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::mem;
+use std::ops::Range;
 use std::result::Result as StdResult;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use anyhow::{bail, Result};
 use foldhash::fast::FixedState;
 use rand::{Error as RngError, Rng, RngCore};
 use rand_distr::{Distribution, StandardNormal};
 
-use crate::lattice::{Cursor, ExpandReq, Kind, Lattice, LatticeEval, Need, ValueOut, NONE};
+use crate::lattice::{
+    set_nnue_walk_tl, set_spawn_inherit_tl, Cursor, ExpandReq, Kind, Lattice, LatticeEval, Need,
+    ValueOut, NONE,
+};
 use crate::lview::decl_state;
-use crate::steps::{Stage, StepState};
+use crate::steps::{set_dp_tl, set_no_handoff_tl, Stage, StepState};
 
 /// A tier-1 search's evaluator request ([`Tier1::run_until_cb`]).
 enum T1Req {
@@ -1244,6 +1249,7 @@ struct BurstScreenBatch {
 }
 
 /// Root `energy_1n` normalization statistics (`T1Params::energy_1n` / `energy_1n_core`).
+#[cfg(test)]
 enum RootEnergyZ {
     None,
     Global((f64, f64)),
@@ -1251,6 +1257,47 @@ enum RootEnergyZ {
         by_core: HashMap<u64, (f64, f64), FixedState>,
         fallback: Option<(f64, f64)>,
     },
+}
+
+/// Cached root `energy_1n` scaled z-scores (`f64::from(energy_1n) * z_i`) indexed by root child
+/// slot `i`, rebuilt only when `(energy_gen, children.len(), focus, root_at, lat_ptr)` changes.
+struct RootEnergyCache {
+    scaled: Vec<f64>,
+    entries: Vec<(u64, u32, f64)>,
+    active: bool,
+    valid: bool,
+    energy_gen: u64,
+    kids_len: usize,
+    focus: u32,
+    root_at: u32,
+    lat_ptr: usize,
+    e1n_core: bool,
+    e1n_bits: u32,
+}
+
+impl Default for RootEnergyCache {
+    fn default() -> Self {
+        RootEnergyCache {
+            scaled: Vec::new(),
+            entries: Vec::new(),
+            active: false,
+            valid: false,
+            energy_gen: 0,
+            kids_len: 0,
+            focus: NONE,
+            root_at: NONE,
+            lat_ptr: 0,
+            e1n_core: false,
+            e1n_bits: 0,
+        }
+    }
+}
+
+impl RootEnergyCache {
+    #[inline]
+    fn invalidate(&mut self) {
+        self.valid = false;
+    }
 }
 
 /// Calibrated Phase 1A constants (`#445` / `#446` / `#454`, `logit` space on live `dc=4`).
@@ -1457,6 +1504,8 @@ pub struct Tier1 {
     /// Lazy cached root sibling-repricing posteriors (`T1Params::sib_reprice` / `sib_escape_k`).
     root_sib: Option<RootSibReprice>,
     root_sib_dirty: bool,
+    /// Lazy cached root `energy_1n` scaled z-scores (invalidated on `energy_gen` / children / focus).
+    root_e1n: RootEnergyCache,
     /// Reusable scratch buffers for zero-alloc interior Mode-4 IRLS (`T1Params::sib_reprice_interior`).
     sib_scratch: SibScratch,
     /// Reusable per-Core correlated Thompson draw table (`T1Params::sib_reprice_mut`).
@@ -1709,6 +1758,7 @@ impl Tier1 {
             last_compact_at: 0,
             root_sib: None,
             root_sib_dirty: true,
+            root_e1n: RootEnergyCache::default(),
             sib_scratch: SibScratch::default(),
             sib_mut_z: HashMap::with_hasher(FixedState::with_seed(0x7372_6570_6d75_747a)),
         }
@@ -2160,12 +2210,22 @@ impl Tier1 {
     }
 
     pub fn feed_expand(&mut self, t: u32, n: u32, out: &crate::lattice::ExpandOut) {
-        crate::steps::set_no_handoff_tl(self.params.no_handoff);
-        crate::steps::set_dp_tl(self.params.dp);
-        crate::lattice::set_spawn_inherit_tl(self.params.spawn_inherit);
-        crate::lattice::set_nnue_walk_tl(self.params.nnue_walk);
+        set_no_handoff_tl(self.params.no_handoff);
+        set_dp_tl(self.params.dp);
+        set_spawn_inherit_tl(self.params.spawn_inherit);
+        set_nnue_walk_tl(self.params.nnue_walk);
         set_t1_nnue_tl(self.params.t1_nnue);
         self.lattice_mut(t).feed_expand(n, out);
+    }
+
+    /// Zero-allocation, `O(K)` in-place spawn-prior inheritance expansion on tier-1 node `t`'s lattice.
+    pub fn inherit_expand(&mut self, t: u32, n: u32) -> bool {
+        set_no_handoff_tl(self.params.no_handoff);
+        set_dp_tl(self.params.dp);
+        set_spawn_inherit_tl(self.params.spawn_inherit);
+        set_nnue_walk_tl(self.params.nnue_walk);
+        set_t1_nnue_tl(self.params.t1_nnue);
+        self.lattice_mut(t).inherit_expand(n)
     }
 
     pub fn feed_sink_value(&mut self, t: u32, n: u32, out: &ValueOut) {
@@ -2426,6 +2486,9 @@ impl Tier1 {
 
     /// Ensure `t`'s PUCT prior softmax cache (`pri_exp`, `pri_over_denom`, `pri_sum`) is up to date.
     fn ensure_pri_cache(&mut self, t: u32) {
+        if t == 0 && self.nodes[0].cache.is_none() {
+            self.root_e1n.invalidate();
+        }
         self.ensure_cache(t);
         let len = self.nodes[t as usize].children.len();
         let descents = self.nodes[t as usize]
@@ -2855,12 +2918,159 @@ impl Tier1 {
 
     /// Within-root `(mean, inv_std)` of finite child energies (`T1Params::energy_1n`),
     /// or `None` if fewer than 2 finite energies exist or `std < 1e-6`.
+    #[cfg(test)]
     fn root_energy_z_stats(&self, focused: bool) -> Option<(f64, f64)> {
         self.node_energy_z_stats(0, focused)
     }
 
+    /// Ensure `self.root_e1n` holds up-to-date `f64::from(energy_1n) * z_i` for every root child
+    /// slot `i`, rebuilt only when `(energy_gen, children.len(), focus, root_at, lat_ptr)` changes.
+    /// Zero `HashMap` allocations and bit-identical IEEE-754 order to `root_energy_z`.
+    fn ensure_root_e1n(&mut self, focused: bool) {
+        if self.params.energy_1n == 0.0 {
+            self.root_e1n.active = false;
+            return;
+        }
+        let cur_focus = if focused { self.focus } else { NONE };
+        let kids_len = self.nodes[0].children.len();
+        let (lat_ptr, energy_gen) = match self.nodes[0].lattice.as_ref() {
+            Some(l) => (l as *const Lattice as usize, l.energy_gen),
+            None => (0, 0),
+        };
+        let e1n_core = self.params.energy_1n_core;
+        let e1n_bits = self.params.energy_1n.to_bits();
+        if self.root_e1n.valid
+            && self.root_e1n.energy_gen == energy_gen
+            && self.root_e1n.kids_len == kids_len
+            && self.root_e1n.focus == cur_focus
+            && self.root_e1n.root_at == self.root_at
+            && self.root_e1n.lat_ptr == lat_ptr
+            && self.root_e1n.e1n_core == e1n_core
+            && self.root_e1n.e1n_bits == e1n_bits
+        {
+            return;
+        }
+        let mut cache = mem::take(&mut self.root_e1n);
+        cache.valid = true;
+        cache.energy_gen = energy_gen;
+        cache.kids_len = kids_len;
+        cache.focus = cur_focus;
+        cache.root_at = self.root_at;
+        cache.lat_ptr = lat_ptr;
+        cache.e1n_core = e1n_core;
+        cache.e1n_bits = e1n_bits;
+        cache.scaled.clear();
+        cache.scaled.resize(kids_len, 0.0);
+        cache.entries.clear();
+        cache.active = false;
+        let Some(l) = self.nodes[0].lattice.as_ref() else {
+            self.root_e1n = cache;
+            return;
+        };
+        let mut sum = 0.0f64;
+        for i in 0..kids_len {
+            let c = self.nodes[0].children[i];
+            if focused && !self.under_focus(c) {
+                continue;
+            }
+            let cn = &self.nodes[c as usize];
+            if cn.sink == NONE {
+                continue;
+            }
+            if let Some(e) = l
+                .nodes
+                .get(cn.sink as usize)
+                .and_then(|x| x.energy)
+                .filter(|e| e.is_finite())
+            {
+                let ef = f64::from(e);
+                sum += ef;
+                cache.entries.push((cn.core_key, i as u32, ef));
+            }
+        }
+        let cnt = cache.entries.len() as u32;
+        let fallback = if cnt >= 2 {
+            let mean = sum / f64::from(cnt);
+            let mut var_sum = 0.0f64;
+            for &(_, _, ef) in &cache.entries {
+                let d = ef - mean;
+                var_sum += d * d;
+            }
+            let std = (var_sum / f64::from(cnt)).sqrt();
+            if std >= 1e-6 && std.is_finite() {
+                Some((mean, 1.0 / std))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let e1n = f64::from(self.params.energy_1n);
+        if !self.params.energy_1n_core {
+            if let Some((mean, inv_std)) = fallback {
+                cache.active = true;
+                for &(_, idx, ef) in &cache.entries {
+                    cache.scaled[idx as usize] = e1n * ((ef - mean) * inv_std);
+                }
+            }
+            self.root_e1n = cache;
+            return;
+        }
+        // Stable sort by `core_key` preserves exact `nd.children` order within each Core so
+        // `mean` and `var_sum` match `HashMap<u64, Vec<f64>>` bit-for-bit.
+        cache.entries.sort_by_key(|&(ck, _, _)| ck);
+        let mut i = 0;
+        let m = cache.entries.len();
+        while i < m {
+            let ck = cache.entries[i].0;
+            let mut j = i + 1;
+            while j < m && cache.entries[j].0 == ck {
+                j += 1;
+            }
+            let len = j - i;
+            if len >= 3 {
+                let n = len as f64;
+                let mean = cache.entries[i..j].iter().map(|x| x.2).sum::<f64>() / n;
+                let var_sum: f64 = cache.entries[i..j]
+                    .iter()
+                    .map(|x| (x.2 - mean) * (x.2 - mean))
+                    .sum();
+                let std = (var_sum / n).sqrt();
+                if std >= 1e-6 && std.is_finite() {
+                    let inv_std = 1.0 / std;
+                    cache.active = true;
+                    for &(_, idx, ef) in &cache.entries[i..j] {
+                        cache.scaled[idx as usize] = e1n * ((ef - mean) * inv_std);
+                    }
+                }
+            } else if let Some((mean, inv_std)) = fallback {
+                cache.active = true;
+                for &(_, idx, ef) in &cache.entries[i..j] {
+                    cache.scaled[idx as usize] = e1n * ((ef - mean) * inv_std);
+                }
+            }
+            i = j;
+        }
+        self.root_e1n = cache;
+    }
+
+    /// Cached root-only decaying `1/n_i` additive energy bonus for root child slot `idx` (`ch`).
+    #[inline]
+    fn root_e1n_bonus(&self, idx: usize, ch: u32) -> f64 {
+        if !self.root_e1n.active {
+            return 0.0;
+        }
+        let s = self.root_e1n.scaled[idx];
+        if s == 0.0 {
+            0.0
+        } else {
+            s / f64::from(self.nodes[ch as usize].n.max(1))
+        }
+    }
+
     /// Compute root `energy_1n` normalization statistics (global or within-Core when
     /// `T1Params::energy_1n_core` is enabled).
+    #[cfg(test)]
     fn root_energy_z(&self, focused: bool) -> RootEnergyZ {
         if self.params.energy_1n == 0.0 {
             return RootEnergyZ::None;
@@ -2920,6 +3130,7 @@ impl Tier1 {
     }
 
     /// Root-only decaying `1/n_i` additive energy bonus for child `ch` (`T1Params::energy_1n`).
+    #[cfg(test)]
     #[inline]
     fn root_energy_bonus(&self, ch: u32, z_stats: &RootEnergyZ) -> f64 {
         let Some((mean, inv_std)) = (match z_stats {
@@ -3659,7 +3870,7 @@ impl Tier1 {
     /// to `C*`'s members (global `sqrt(N)`, global `pri_sum`, global `pri_denom_cap` unless
     /// overridden by `core_pdc`). Both levels respect `vl_q` (`0.0` = denominator-only VL on
     /// `pm`-backed nodes, matching flat `bp=16`).
-    fn select_core_bandit(&mut self, focused: bool, z_stats: &RootEnergyZ) -> Option<u32> {
+    fn select_core_bandit(&mut self, focused: bool) -> Option<u32> {
         let ww = self.params.widen_weight != 1.0;
         let n_global = if focused {
             f64::from(self.focus_counts().1)
@@ -3813,7 +4024,7 @@ impl Tier1 {
             } else {
                 q_base
             };
-            let q_i = q_adj + self.root_energy_bonus(ch, z_stats);
+            let q_i = q_adj + self.root_e1n_bonus(idx, ch);
             let u = q_i + scale * pod_i;
             if u > best_u {
                 best_u = u;
@@ -3845,13 +4056,14 @@ impl Tier1 {
         } else {
             false
         };
-        let z_stats = if t == 0 && self.params.energy_1n != 0.0 {
-            self.root_energy_z(focused)
+        let e1n_on = if t == 0 && self.params.energy_1n != 0.0 {
+            self.ensure_root_e1n(focused);
+            self.root_e1n.active
         } else {
-            RootEnergyZ::None
+            false
         };
         if t == 0 && self.params.core_bandit {
-            return self.select_core_bandit(focused, &z_stats);
+            return self.select_core_bandit(focused);
         }
         let ww = self.params.widen_weight != 1.0;
         let n = if focused {
@@ -3878,7 +4090,7 @@ impl Tier1 {
                 d
             }
         };
-        if !focused && !has_miss && !sib_on && !inter_sib_on && matches!(z_stats, RootEnergyZ::None) {
+        if !focused && !has_miss && !sib_on && !inter_sib_on && !e1n_on {
             let scale = c * sq / cap_denom(cache.pri_sum);
             let sel_q = &cache.sel_q_p[..len];
             let pod = &cache.pri_over_denom[..len];
@@ -3908,8 +4120,8 @@ impl Tier1 {
             if focused && !self.under_focus(ch) {
                 continue;
             }
-            let bonus = if t == 0 {
-                self.root_energy_bonus(ch, &z_stats)
+            let bonus = if e1n_on {
+                self.root_e1n_bonus(i, ch)
             } else {
                 0.0
             };
@@ -4896,6 +5108,7 @@ impl Tier1 {
     fn clear_core_pool(&mut self) {
         self.root_sib = None;
         self.root_sib_dirty = true;
+        self.root_e1n.invalidate();
         if let Some(pool) = self.core_pool.take() {
             if let Some(l) = self.nodes[0].lattice.as_mut() {
                 for (_, items) in pool.burst_to_screen {
@@ -6903,21 +7116,18 @@ impl Tier1 {
             loop {
                 match self.advance(&mut vis)? {
                     Need1::Expand { t, n } => {
-                        let out = match self.lattice(t).inherit_out(n) {
-                            Some(o) => o,
-                            None => {
-                                let l = self.lattice(t);
-                                let (slots, node) = l.request(n);
-                                let req = ExpandReq {
-                                    root: &l.start,
-                                    node,
-                                    slots: &slots,
-                                    trunk: l.trunk.clone(),
-                                };
-                                eval.expand(&[req])?.pop().expect("one output")
-                            }
-                        };
-                        self.feed_expand(t, n, &out);
+                        if !self.inherit_expand(t, n) {
+                            let l = self.lattice(t);
+                            let (slots, node) = l.request(n);
+                            let req = ExpandReq {
+                                root: &l.start,
+                                node,
+                                slots: &slots,
+                                trunk: l.trunk.clone(),
+                            };
+                            let out = eval.expand(&[req])?.pop().expect("one output");
+                            self.feed_expand(t, n, &out);
+                        }
                     }
                     Need1::SinkValue { t, n } => {
                         if self.wants_energy_node(t)
@@ -6993,6 +7203,9 @@ impl Tier1 {
         }
         use crate::tier1::T1Req as R;
         let mut vis: Vec<Visit> = Vec::new();
+        // Reusable flat scratch buffers for `run_until_cb` (zero inner-Vec allocs per pass).
+        let mut slots_buf: Vec<(u8, u8)> = Vec::new();
+        let mut slot_ranges: Vec<Range<usize>> = Vec::new();
         // `t1x async=1` (2026-11-08): the batch submitted last pass, still on the GPU (requests, energy decls).
         let mut pend: Option<(crate::lattice::Pending, Vec<R>, Vec<(u32, u32, StepState)>)> = None;
         let mut started = 0;
@@ -7093,9 +7306,8 @@ impl Tier1 {
                     self.stats.adv_calls += 1;
                     match self.advance(&mut vis[i])? {
                         Need1::Expand { t, n } => {
-                            // spawn-prior inheritance: fed at once, no evaluator call
-                            if let Some(o) = self.lattice(t).inherit_out(n) {
-                                self.feed_expand(t, n, &o);
+                            // spawn-prior inheritance: fed in-place with zero allocs, no evaluator call
+                            if self.inherit_expand(t, n) {
                                 progressed = true;
                             } else {
                                 if t == 0 {
@@ -7149,14 +7361,15 @@ impl Tier1 {
             }
             self.stats.batch_vis += vis.len() as u64;
             self.stats.batch_reqs += reqs.len() as u64;
-            let tp = std::time::Instant::now();
-            let slots: Vec<Vec<(u8, u8)>> = reqs
-                .iter()
-                .filter_map(|r| match *r {
-                    R::Expand(t, n) => Some(self.lattice(t).request(n).0),
-                    _ => None,
-                })
-                .collect();
+            let tp = Instant::now();
+            slots_buf.clear();
+            slot_ranges.clear();
+            for r in &reqs {
+                if let R::Expand(t, n) = *r {
+                    let rng = self.lattice(t).push_request_slots(n, &mut slots_buf);
+                    slot_ranges.push(rng);
+                }
+            }
             // With energy priors, root `energy_1n`, or `core_pool` energy ordering/screening,
             // each eligible sink value request lacking cached energy (and each Stage-1
             // energy-only `R::Energy` request) asks for its declaration's energy (a kid-less tier-2 row).
@@ -7184,16 +7397,17 @@ impl Tier1 {
             };
             let async_eval = self.params.async_eval;
             let (res, n_rows0, n_rows1, t_eval) = {
-                let mut ex = Vec::with_capacity(slots.len());
+                let mut ex = Vec::with_capacity(slot_ranges.len() + decls.len());
                 let mut states = Vec::new();
                 for r in &reqs {
                     match *r {
                         R::Expand(t, n) => {
                             let l = self.lattice(t);
+                            let sr = slot_ranges[ex.len()].clone();
                             ex.push(ExpandReq {
                                 root: &l.start,
                                 node: l.nodes[n as usize].state(),
-                                slots: &slots[ex.len()],
+                                slots: &slots_buf[sr],
                                 trunk: l.trunk.clone(),
                             });
                         }
@@ -7452,8 +7666,7 @@ impl Tier1 {
                 let mut asked = false;
                 match self.advance(&mut vis[i])? {
                     Need1::Expand { t, n } => {
-                        if let Some(o) = self.lattice(t).inherit_out(n) {
-                            self.feed_expand(t, n, &o);
+                        if self.inherit_expand(t, n) {
                             moved = true;
                         } else {
                             if t == 0 {
@@ -13679,6 +13892,87 @@ mod tests {
         assert!(t_on.root_sib_theta_dc().is_finite());
         assert_eq!(t_on.stats.escape_mult_n, 80);
         assert!(t_on.stats.escape_mult_sum.is_finite() && t_on.stats.theta_dc_sum.is_finite());
+    }
+
+    /// Verify `RootEnergyCache` (`ensure_root_e1n` + `root_e1n_bonus`) matches uncached
+    /// `root_energy_z` + `root_energy_bonus` bit-for-bit across global and within-Core modes,
+    /// constant-energy Cores (`cnt >= 3` -> `0.0`), small Cores (`cnt < 3` -> fallback),
+    /// `feed_energy` invalidation via `Lattice::energy_gen`, focus switches, and `reroot`.
+    #[test]
+    fn root_e1n_cache_bit_exact_parity() {
+        let mut rng = ChaCha8Rng::seed_from_u64(5910);
+        let pos = random_opening(12, 1.0884, &mut rng).0;
+        let st = StepState::begin(&pos, 777);
+        for e1nc in [false, true] {
+            let mut t = Tier1::new(
+                st.clone(),
+                T1Params {
+                    pw_c: 4.0,
+                    pw_alpha: 0.5,
+                    quick: true,
+                    quick_visited_plain: true,
+                    t2_take: true,
+                    t2_exp_credit: 1,
+                    energy_1n: 0.025,
+                    energy_1n_core: e1nc,
+                    ..T1Params::default()
+                },
+            );
+            t.run_inflight(&HashLatticeEval, 48, 4).unwrap();
+            let check = |t: &mut Tier1, focused: bool| {
+                t.ensure_root_e1n(focused);
+                let ref_z = t.root_energy_z(focused);
+                let kids = t.nodes[0].children.clone();
+                for (i, &ch) in kids.iter().enumerate() {
+                    if focused && !t.under_focus(ch) {
+                        assert_eq!(t.root_e1n_bonus(i, ch), 0.0);
+                        continue;
+                    }
+                    let got = t.root_e1n_bonus(i, ch);
+                    let want = t.root_energy_bonus(ch, &ref_z);
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "e1nc={e1nc} focused={focused} child={i}: got={got} want={want}"
+                    );
+                }
+            };
+            // Assign mixed energies including a constant-energy Core (>=3) and a small Core (<3).
+            let kids = t.nodes[0].children.clone();
+            assert!(kids.len() >= 6);
+            for (i, &ch) in kids.iter().enumerate() {
+                t.nodes[ch as usize].core_key = if i < 3 {
+                    111
+                } else if i < 5 {
+                    222
+                } else {
+                    333 + (i as u64 % 2)
+                };
+                let sink = t.nodes[ch as usize].sink;
+                let e = if i < 3 { 1.5 } else { 0.25 * (i as f32) - 0.7 };
+                t.lattice_mut(0).feed_energy(sink, e);
+            }
+            check(&mut t, false);
+            // Constant-energy Core (>=3) must yield 0.0 when `e1nc=true`.
+            if e1nc {
+                for i in 0..3 {
+                    assert_eq!(t.root_e1n_bonus(i, kids[i]), 0.0);
+                }
+            }
+            // Mutate one energy via `feed_energy` (`energy_gen` bump must invalidate cache).
+            let s0 = t.nodes[kids[0] as usize].sink;
+            t.lattice_mut(0).feed_energy(s0, 4.25);
+            check(&mut t, false);
+            // Focus switch must invalidate and match bit-for-bit.
+            t.focus = t.nodes[kids[0] as usize].sink;
+            check(&mut t, true);
+            t.focus = NONE;
+            check(&mut t, false);
+            // Reroot must invalidate and keep exact parity on the new root.
+            t.reroot(kids[0]);
+            t.run_inflight(&HashLatticeEval, 24, 4).unwrap();
+            check(&mut t, false);
+        }
     }
 }
 
