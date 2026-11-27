@@ -17,15 +17,15 @@ g=$1
 c=$(cat $D/champion 2>/dev/null || echo 200)
 [ -f $D/nets/gen$g/COPY ] && exit 0
 T=${GATE_TIMEOUT:-21600}
-FP=${FEATURED_PAIRS:-4}
+FP=${FEATURED_PAIRS:-2}
 GP=${GATE_PAIRS:-32}
 t0=$(date +%s)
 match() {  # match <pairs> <seed> <secs> <extra args...>: the "A score" line
   local n=$1 s=$2 secs=$3
   shift 3
   [ $secs -gt 0 ] || return 0
-  timeout $secs python3 $S/chunked_match.py $BIN steps-match --a $VP$D/nets/gen$g --b $VP$D/nets/gen$c \
-    --pairs $n --n1 ${EVAL_N1:-800} --threads ${GATE_THREADS:-24} --seed $s --opening-turns 2 --even-bid "$@" 2>&1 \
+  LATTICE_SESSIONS=${GATE_SESSIONS:-2} timeout $secs python3 $S/chunked_match.py $BIN steps-match --a $VP$D/nets/gen$g --b $VP$D/nets/gen$c \
+    --pairs $n --n1 ${EVAL_N1:-800} --threads ${GATE_THREADS:-32} --seed $s --opening-turns 2 --even-bid "$@" 2>&1 \
     | grep '^A score'
 }
 fl=$(match $FP $((g * 1000 + 3)) $T --game-log $D/explorer/featured$g.jsonl --shadow)

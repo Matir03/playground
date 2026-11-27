@@ -62,6 +62,13 @@ ENERGY_DETACH=${ENERGY_DETACH:-1}
 ENERGY_MAX_GENS=${ENERGY_MAX_GENS:-4}
 # Mixed precision on CUDA (auto: bf16 when supported else fp16; losses/holdout/ONNX stay fp32).
 AMP=${AMP:-auto}
+# Opt-in distribution heads (detached, unused by Rust/ONNX/cycle.sh; default 0 saves ~10-15s/gen).
+CDF=${CDF:-0}
+CDF2=${CDF2:-0}
+# Deterministic CRC32 per-record holdout (eliminates #564 sliding-window holdout rotation contamination).
+HASH_HOLDOUT=${HASH_HOLDOUT:-1}
+# Cap held-out energy groups evaluated in holdout() (uniform across gens; 0 = all).
+HOLDOUT_ENERGY_MAX=${HOLDOUT_ENERGY_MAX:-512}
 if [ -z "${LEARN_FLAGS+x}" ]; then
   LEARN_FLAGS="--lview"
   if [ "$LVIEW_V2" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --lview-v2"; fi
@@ -78,7 +85,11 @@ if [ -z "${LEARN_FLAGS+x}" ]; then
   LEARN_FLAGS="$LEARN_FLAGS --energy-weight $ENERGY_WEIGHT --energy-arch $ENERGY_ARCH --energy-target $ENERGY_TARGET --energy-tau $ENERGY_TAU --energy-min-group-visits $ENERGY_MIN_GROUP_VISITS"
   if [ "$ENERGY_DETACH" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --energy-detach"; fi
   if [ "$ENERGY_MAX_GENS" != 0 ]; then LEARN_FLAGS="$LEARN_FLAGS --energy-max-gens $ENERGY_MAX_GENS"; fi
-  LEARN_FLAGS="$LEARN_FLAGS --cdf --cdf2 --value-loss mse --freeze-bn --amp $AMP"
+  if [ "$CDF" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --cdf"; fi
+  if [ "$CDF2" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --cdf2"; fi
+  if [ "$HASH_HOLDOUT" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --hash-holdout"; fi
+  if [ "$HOLDOUT_ENERGY_MAX" != 0 ]; then LEARN_FLAGS="$LEARN_FLAGS --holdout-energy-max $HOLDOUT_ENERGY_MAX"; fi
+  LEARN_FLAGS="$LEARN_FLAGS --value-loss mse --freeze-bn --amp $AMP"
 fi
 export LEARN_FLAGS
 # 2026-11-23 (rebalance 92% T1 / 8% T2 + verified 200-step GPU ablation on gen1428):
@@ -102,7 +113,8 @@ export T2_RECORDS="${T2_RECORDS:---target-t1 $TARGET_T1 --rooted-frac 1.0 --root
 # The binary (0d586b5) now keeps incremental stats in tier-1 lattices too (default; exact), and
 # lattice-gen replays CUDA graphs (--cuda-graph): tier 1 3.7x and tier 2 ~1.4x faster than plain
 # descent with full scans (production-like run, gen 660).
-REFILL_SESSIONS=${REFILL_SESSIONS:-1}
+REFILL_SESSIONS=${REFILL_SESSIONS:-2}
+export POOL_GENS=${POOL_GENS:-20}
 export OPEN_FLAGS="${OPEN_FLAGS:---start-turn-max 30 --even-open-tau 0.02 --even-open-tol 0.1 --random-handicap --cuda-graph --lattice-sessions $REFILL_SESSIONS}"
 export T1_ARCH=pos:96x8 T2_ARCH=96x6
 # Large trees: exclusive only (2026-10-25, user: large trees are the only data source, not an addition). The additive
@@ -316,14 +328,19 @@ DIR1_FRAC=${DIR1_FRAC:-0.25}
 T2_BACKFILL=${T2_BACKFILL:-0}
 KEEP_TREE=${KEEP_TREE:-1}
 KEEP_TREE_FLAG=$([ "$KEEP_TREE" = 1 ] && echo "--keep-tree")
-export GATE_THREADS=${GATE_THREADS:-16}
+RAMP_SECS=${RAMP_SECS:-20}
+export GATE_THREADS=${GATE_THREADS:-32}
+export GATE_SESSIONS=${GATE_SESSIONS:-2}
+export FEATURED_PAIRS=${FEATURED_PAIRS:-2}
+export CHUNK_PAIRS=${CHUNK_PAIRS:-32}
 export GATE_SYNC=${GATE_SYNC:-1}
+export STEPS_HANDOFF_BUDGET=${STEPS_HANDOFF_BUDGET:-64}
 export MIMALLOC_PURGE_DELAY=${MIMALLOC_PURGE_DELAY:-500}
 export LATTICE_PIPE_MIN=${LATTICE_PIPE_MIN:-64}
 export LATTICE_T1_TRUNKS=${LATTICE_T1_TRUNKS:-1}
 export LATTICE_ONE_STREAM=${LATTICE_ONE_STREAM:-1}
 export BIN=${BIN:-$D/bin/minions-engine.cycle} STEPS_INC=1 LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 LATTICE_SINK_TRUNKS=0 LATTICE_EVICT=1 LATTICE_T1_ALL=1 LATTICE_T1_MIN=100000 LATTICE_T1_WAIT_US=150000 LATTICE_T1_EPOCH_US=50000 LATTICE_T1_HOLD_IDLE=1
-export GEN_FLAGS="${GEN_FLAGS:---workers $WORKERS --games $GAMES --inflight $INFLIGHT --ramp-secs 60 --random-handicap --lattice-sessions $LATTICE_SESSIONS --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t1-min-visits $T1_MIN_VISITS --temp1 $TEMP1 $TEMP1_MIN_FRAC_FLAG --dir1-frac $DIR1_FRAC $KEEP_TREE_FLAG --t2-cache-mb $T2_CACHE_MB --backup-p $BACKUP_P --t2-backfill $T2_BACKFILL}"
+export GEN_FLAGS="${GEN_FLAGS:---workers $WORKERS --games $GAMES --inflight $INFLIGHT --ramp-secs $RAMP_SECS --random-handicap --lattice-sessions $LATTICE_SESSIONS --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t1-min-visits $T1_MIN_VISITS --temp1 $TEMP1 $TEMP1_MIN_FRAC_FLAG --dir1-frac $DIR1_FRAC $KEEP_TREE_FLAG --t2-cache-mb $T2_CACHE_MB --backup-p $BACKUP_P --t2-backfill $T2_BACKFILL}"
 export PW_SPEC="pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=${BACKUP_P}${GATE_T1X}:"
 echo "=== cycle start: N1 $N1 temp1 $TEMP1 t1_min $T1_MIN_VISITS keep_tree $KEEP_TREE widening c $PW_C alpha $PW_ALPHA dc $PW_C_DEEP cpool $CORE_POOL cpew $CORE_POOL_EW bp $BACKUP_P even_bid $EVEN_BID_TARGET ($(date '+%m-%d %T'))" >> $D/cycle.log
 echo "===   SEARCH_FLAGS=$SEARCH_FLAGS" >> $D/cycle.log

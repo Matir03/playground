@@ -33,6 +33,7 @@ plus net.pt / t2.pt and the tier-1 net alone as a steps value net
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import glob
 import json
@@ -659,6 +660,21 @@ def norm_of(path):
     return _meta_of(path).get("norm", "bn")
 
 
+_SD_SHAPES_CACHE = {}
+
+
+def _sd_shapes(path):
+    """Cached {key: tuple(shape)} dict for a checkpoint path, avoiding 7 redundant torch.load calls."""
+    if not path or not os.path.exists(path):
+        return {}
+    res = _SD_SHAPES_CACHE.get(path)
+    if res is None:
+        sd = torch.load(path, map_location="cpu")
+        res = {k: tuple(v.shape) for k, v in sd.items() if hasattr(v, "shape")}
+        _SD_SHAPES_CACHE[path] = res
+    return res
+
+
 def energy_arch_of(path):
     """The --energy-arch a checkpoint was trained with (its dir's meta.json, else inspect t2.pt keys; default 'orig')."""
     if not path:
@@ -666,19 +682,17 @@ def energy_arch_of(path):
     ea = _meta_of(path).get("energy_arch")
     if ea:
         return ea
-    if os.path.exists(path):
-        sd = torch.load(path, map_location="cpu")
-        if any(k.startswith("ehead.c3.") for k in sd):
-            return "conv3x3_pool"
+    if any(k.startswith("ehead.c3.") for k in _sd_shapes(path)):
+        return "conv3x3_pool"
     return "orig"
 
 
 def has_gpool(path):
-    return bool(path) and (bool(_meta_of(path).get("gpool")) or (os.path.exists(path) and any(".gp." in k for k in torch.load(path, map_location="cpu"))))
+    return bool(path) and (bool(_meta_of(path).get("gpool")) or any(".gp." in k for k in _sd_shapes(path)))
 
 
 def has_gpool_se(path):
-    return bool(path) and (bool(_meta_of(path).get("gpool_se")) or (os.path.exists(path) and any(".se." in k for k in torch.load(path, map_location="cpu"))))
+    return bool(path) and (bool(_meta_of(path).get("gpool_se")) or any(".se." in k for k in _sd_shapes(path)))
 
 
 def has_hex_planes(path):
@@ -686,12 +700,8 @@ def has_hex_planes(path):
         return False
     if _meta_of(path).get("hex_planes"):
         return True
-    if os.path.exists(path):
-        sd = torch.load(path, map_location="cpu")
-        w = sd.get("stem.0.weight")
-        if w is not None and w.shape[1] == POS_PLANES + POS_SCALARS + 1 + HEX_PLANES_COUNT:
-            return True
-    return False
+    sh = _sd_shapes(path).get("stem.0.weight")
+    return sh is not None and len(sh) >= 2 and sh[1] == POS_PLANES + POS_SCALARS + 1 + HEX_PLANES_COUNT
 
 
 def has_t1_rich_head(path):
@@ -699,11 +709,7 @@ def has_t1_rich_head(path):
         return False
     if _meta_of(path).get("t1_rich_head"):
         return True
-    if os.path.exists(path):
-        sd = torch.load(path, map_location="cpu")
-        if any(k.startswith("head.head.c3.") for k in sd):
-            return True
-    return False
+    return any(k.startswith("head.head.c3.") for k in _sd_shapes(path))
 
 
 def pos_tf_of(path):
@@ -712,20 +718,16 @@ def pos_tf_of(path):
     v = _meta_of(path).get("pos_tf")
     if v:
         return int(v)
-    if os.path.exists(path):
-        sd = torch.load(path, map_location="cpu")
-        idxs = {int(k.split(".")[1]) for k in sd if k.startswith("tf_blocks.") and k.split(".")[1].isdigit()}
-        if idxs:
-            return max(idxs) + 1
-    return 0
+    idxs = {int(k.split(".")[1]) for k in _sd_shapes(path) if k.startswith("tf_blocks.") and k.split(".")[1].isdigit()}
+    return max(idxs) + 1 if idxs else 0
 
 
 def has_vhead_res(path):
-    return bool(path) and (bool(_meta_of(path).get("vhead_res")) or (os.path.exists(path) and any(k.startswith("vhead_res.") for k in torch.load(path, map_location="cpu"))))
+    return bool(path) and (bool(_meta_of(path).get("vhead_res")) or any(k.startswith("vhead_res.") for k in _sd_shapes(path)))
 
 
 def has_kid_move_gather(path):
-    return bool(path) and (bool(_meta_of(path).get("kid_move_gather")) or (os.path.exists(path) and any(k.startswith("move_gather.") for k in torch.load(path, map_location="cpu"))))
+    return bool(path) and (bool(_meta_of(path).get("kid_move_gather")) or any(k.startswith("move_gather.") for k in _sd_shapes(path)))
 
 
 def has_kid_adv(path):
@@ -1861,37 +1863,55 @@ def root_groups(recs, min_visits, return_mask=False):
     return (out, keep_g) if return_mask else out
 
 
+E_HDR_DTYPE = np.dtype(
+    [
+        ("kind", "u1"),
+        ("n_active", "u1"),
+        ("pad", "<u2"),
+        ("visits", "<f4"),
+        ("q", "<f4"),
+        ("sv", "<f4"),
+        ("prior", "<f4"),
+    ]
+)
+assert E_HDR_DTYPE.itemsize == 20 and E_DTYPE.fields["active"][1] == 20
+
+
 class ESet:
     """Energy groups: a turn start, then its tier-1 children (complete
-    declarations) with their visits. Sparse rows stay in host memory and
-    transfer via double-buffered pinned staging."""
+    declarations) with their visits. Sparse rows stay in host memory (or
+    zero-copy memmapped chunk files via `from_dirs`) and transfer via
+    double-buffered pinned staging."""
 
     def __init__(self, recs, dev):
-        kind = recs["kind"]
-        start = np.flatnonzero(kind == 0)
-        gid = np.cumsum(kind == 0) - 1
-        child = np.flatnonzero((kind == 1) & (gid >= 0))
-        t = lambda a, dt=None: torch.from_numpy(np.ascontiguousarray(a, dtype=dt)).to(dev)
-        # The sparse rows (~3 GB at 11M rows) stay in host memory and only a
-        # batch's rows go to the device: on it they filled the 8 GB card with
-        # the activations, and a full card preceded two host crashes
-        # (2026-10-12, 2026-10-13).
+        self._init_meta(recs, dev)
         host = lambda a, dt=None: torch.from_numpy(np.ascontiguousarray(a, dtype=dt))
-        self.dev = dev
-        self._is_cuda = torch.device(dev).type == "cuda"
+        self._mms = None
+        self._chunk_offs = None
+        self._chunk_offs_hi = None
+        self._row_map = None
         self.act = host(recs["active"].view(np.int16))
         self.cnt = host(recs["n_active"])
         _mask_inactive_(self.act, self.cnt)
         self.scal = host(recs["scalars"], np.float32)
-        v_np = np.ascontiguousarray(recs["visits"], dtype=np.float32)
-        q_np = np.ascontiguousarray(recs["q"], dtype=np.float32)
+
+    def _init_meta(self, hdr, dev):
+        kind = hdr["kind"]
+        start = np.flatnonzero(kind == 0)
+        gid = np.cumsum(kind == 0) - 1
+        child = np.flatnonzero((kind == 1) & (gid >= 0))
+        t = lambda a, dt=None: torch.from_numpy(np.ascontiguousarray(a, dtype=dt)).to(dev)
+        self.dev = dev
+        self._is_cuda = torch.device(dev).type == "cuda"
+        v_np = np.ascontiguousarray(hdr["visits"], dtype=np.float32)
+        q_np = np.ascontiguousarray(hdr["q"], dtype=np.float32)
         self.visits_cpu_np = v_np
         self.q_cpu_np = q_np
         self.visits = torch.from_numpy(v_np).to(dev)
         self.q = torch.from_numpy(q_np).to(dev)
-        self.prior = t(recs["prior"], np.float32)
+        self.prior = t(hdr["prior"], np.float32)
         # Static values -- or, from LATGEN_ENERGY_SMOOTH data, visits beyond the first pooled over near-duplicates.
-        self.sv = t(recs["sv"], np.float32)
+        self.sv = t(hdr["sv"], np.float32)
         self.root_cpu = torch.from_numpy(start.astype(np.int64))
         self.child_cpu = torch.from_numpy(child.astype(np.int64))
         self.root = self.root_cpu.to(dev)
@@ -1905,12 +1925,185 @@ class ESet:
         self.nkids = self.nkids_cpu.to(dev)
         self.off = self.off_cpu.to(dev)
         self._pin_act = [None, None]
+        self._pin_cnt = [None, None]
         self._pin_scal = [None, None]
         self._pin_ev = [None, None]
         self._pin_slot = 0
 
+    @classmethod
+    def from_dirs(cls, dirs, dev, min_visits=0):
+        """Zero-copy memmap + 8-thread 20B-header ESet loader for v2 `t1e/chunk_*.bin`.
+        Avoids allocating ~10 GB of anonymous RAM (active/scalars stay page-cached on disk
+        and gather on demand per batch). Falls back to `load_energy` if any v1 chunk exists.
+        Returns `(es, group_dirs, keep_g)`."""
+        global LOAD_ENERGY_GROUP_DIRS
+        path_dirs = [(d, p) for d in dirs for p in sorted(glob.glob(os.path.join(d, "t1e", "chunk_*.bin")))]
+        if not path_dirs:
+            LOAD_ENERGY_GROUP_DIRS = []
+            return cls(np.zeros(0, E_DTYPE), dev), [], np.zeros(0, dtype=bool)
+        meta = []
+        tot_rows = 0
+        all_v2 = True
+        for d, p in path_dirs:
+            with open(p, "rb") as f:
+                head = f.read(16)
+            assert head[:4] == b"MLTE", (p, head[:4])
+            count, rec = np.frombuffer(head[8:16], "<u4")
+            count, rec = int(count), int(rec)
+            assert rec in (E_DTYPE.itemsize, E_DTYPE_V1.itemsize), (p, rec)
+            if count == 0:
+                continue
+            if rec != E_DTYPE.itemsize:
+                all_v2 = False
+            meta.append((d, p, count))
+            tot_rows += count
+        if tot_rows == 0:
+            LOAD_ENERGY_GROUP_DIRS = []
+            return cls(np.zeros(0, E_DTYPE), dev), [], np.zeros(0, dtype=bool)
+        if not all_v2:
+            e_raw = load_energy(dirs)
+            e_gd = list(LOAD_ENERGY_GROUP_DIRS)
+            e_filt, keep_g = root_groups(e_raw, min_visits, return_mask=True)
+            del e_raw
+            return cls(e_filt, dev), e_gd, keep_g
+        mms = []
+        offs = np.empty(len(meta) + 1, dtype=np.int64)
+        offs[0] = 0
+        for i, (_, p, cnt) in enumerate(meta):
+            mms.append(np.memmap(p, dtype=E_DTYPE, mode="r", offset=16, shape=(cnt,)))
+            offs[i + 1] = offs[i] + cnt
+        hdr = np.empty(tot_rows, dtype=E_HDR_DTYPE)
+        hdr_u8 = hdr.view(np.uint8).reshape(tot_rows, 20)
+        chunk_ng = [0] * len(mms)
+        rec_sz = E_DTYPE.itemsize
+
+        def _scan(idx):
+            mm_i = mms[idx]
+            a, b = int(offs[idx]), int(offs[idx + 1])
+            raw = np.ndarray((len(mm_i), rec_sz), dtype=np.uint8, buffer=mm_i)
+            hdr_u8[a:b] = raw[:, :20]
+            chunk_ng[idx] = int((hdr["kind"][a:b] == 0).sum())
+
+        n_workers = min(8, len(mms))
+        if n_workers > 1:
+            with ThreadPoolExecutor(max_workers=n_workers) as ex:
+                list(ex.map(_scan, range(len(mms))))
+        else:
+            _scan(0)
+        dir_groups = []
+        for (d, _, _), ng_c in zip(meta, chunk_ng):
+            if dir_groups and dir_groups[-1][0] == d:
+                dir_groups[-1][1] += ng_c
+            else:
+                dir_groups.append([d, ng_c])
+        group_dirs = [(d, cnt) for d, cnt in dir_groups]
+        LOAD_ENERGY_GROUP_DIRS = group_dirs
+        kind = hdr["kind"]
+        starts = np.flatnonzero(kind == 0)
+        if len(starts) == 0:
+            return cls(np.zeros(0, E_DTYPE), dev), group_dirs, np.zeros(0, dtype=bool)
+        first = int(starts[0])
+        if min_visits > 0:
+            k_tail = kind[first:]
+            v_f = hdr["visits"][first:].astype(np.float64)
+            v_f[k_tail != 1] = 0.0
+            tot = np.add.reduceat(v_f, starts - first)
+            keep_g = tot >= min_visits
+            if not bool(keep_g.any()):
+                return cls(np.zeros(0, E_DTYPE), dev), group_dirs, keep_g
+        else:
+            keep_g = np.ones(len(starts), dtype=bool)
+        if first == 0 and bool(keep_g.all()):
+            row_map = None
+            hdr_use = hdr
+        else:
+            lens = np.empty(len(starts), dtype=np.int64)
+            lens[:-1] = starts[1:] - starts[:-1]
+            lens[-1] = tot_rows - starts[-1]
+            row_keep = np.repeat(keep_g, lens)
+            row_map = (first + np.flatnonzero(row_keep)).astype(np.int64)
+            hdr_use = hdr[row_map]
+        obj = cls.__new__(cls)
+        obj._init_meta(hdr_use, dev)
+        obj._mms = mms
+        obj._chunk_offs = offs
+        obj._chunk_offs_hi = offs[1:]
+        obj._row_map = row_map
+        obj.act = None
+        obj.cnt = None
+        obj.scal = None
+        return obj, group_dirs, keep_g
+
+    def _fill_memmap(self, rows_np, act_np, cnt_np, scal_np):
+        if len(rows_np) == 0:
+            return
+        phys = self._row_map[rows_np] if self._row_map is not None else rows_np
+        cids = np.searchsorted(self._chunk_offs_hi, phys, side="right")
+        c0 = int(cids[0])
+        if bool((cids == c0).all()):
+            sub = self._mms[c0][phys - self._chunk_offs[c0]]
+            act_np[:] = sub["active"].view(np.int16)
+            cnt_np[:] = sub["n_active"]
+            scal_np[:] = sub["scalars"]
+            return
+        order = np.argsort(cids)
+        c_sorted = cids[order]
+        p_sorted = phys[order]
+        splits = np.flatnonzero(np.diff(c_sorted)) + 1
+        starts_s = np.empty(len(splits) + 1, dtype=np.int64)
+        ends_s = np.empty(len(splits) + 1, dtype=np.int64)
+        starts_s[0] = 0
+        starts_s[1:] = splits
+        ends_s[:-1] = splits
+        ends_s[-1] = len(rows_np)
+        for s_, e_ in zip(starts_s, ends_s):
+            cid = int(c_sorted[s_])
+            loc = p_sorted[s_:e_] - self._chunk_offs[cid]
+            pos_idx = order[s_:e_]
+            sub = self._mms[cid][loc]
+            act_np[pos_idx] = sub["active"].view(np.int16)
+            cnt_np[pos_idx] = sub["n_active"]
+            scal_np[pos_idx] = sub["scalars"]
+
     def _gather_to_dev(self, rows_cpu):
         m = len(rows_cpu)
+        if m == 0:
+            return (
+                torch.empty((0, MAX_ACTIVE), dtype=torch.int16, device=self.dev),
+                torch.empty((0, N_SCALARS), dtype=torch.float32, device=self.dev),
+            )
+        if self._mms is not None:
+            rows_np = rows_cpu.numpy()
+            if self._is_cuda:
+                s = self._pin_slot
+                self._pin_slot = 1 - s
+                if self._pin_ev[s] is not None:
+                    self._pin_ev[s].synchronize()
+                if self._pin_act[s] is None or self._pin_act[s].shape[0] < m:
+                    cap = max(m, 4096)
+                    self._pin_act[s] = torch.empty((cap, MAX_ACTIVE), dtype=torch.int16, pin_memory=True)
+                    self._pin_cnt[s] = torch.empty(cap, dtype=torch.uint8, pin_memory=True)
+                    self._pin_scal[s] = torch.empty((cap, N_SCALARS), dtype=torch.float32, pin_memory=True)
+                pa = self._pin_act[s][:m]
+                pc = self._pin_cnt[s][:m]
+                ps = self._pin_scal[s][:m]
+                self._fill_memmap(rows_np, pa.numpy(), pc.numpy(), ps.numpy())
+                act_d = pa.to(self.dev, non_blocking=True)
+                cnt_d = pc.to(self.dev, non_blocking=True)
+                scal_d = ps.to(self.dev, non_blocking=True)
+                _mask_inactive_(act_d, cnt_d)
+                ev = self._pin_ev[s]
+                if ev is None:
+                    ev = torch.cuda.Event()
+                    self._pin_ev[s] = ev
+                ev.record()
+                return act_d, scal_d
+            act_t = torch.empty((m, MAX_ACTIVE), dtype=torch.int16)
+            cnt_t = torch.empty(m, dtype=torch.uint8)
+            scal_t = torch.empty((m, N_SCALARS), dtype=torch.float32)
+            self._fill_memmap(rows_np, act_t.numpy(), cnt_t.numpy(), scal_t.numpy())
+            _mask_inactive_(act_t, cnt_t)
+            return act_t.to(self.dev), scal_t.to(self.dev)
         if self._is_cuda:
             s = self._pin_slot
             self._pin_slot = 1 - s
@@ -2456,6 +2649,8 @@ def main():
     ap.add_argument("--sh4-clamp", type=float, default=8.0, help="clamp argument of sinh in sh4_g to [-C, +C] (default 8.0 = legacy exact)")
     ap.add_argument("--holdout-every", type=int, default=20)
     ap.add_argument("--hash-holdout", action="store_true", help="assign holdout membership deterministically via crc32('{dir_basename}:{local_idx}') % holdout_every == 0 across t2, t1, and t1e (sliding-window invariant; default False = legacy idx % holdout_every == 0)")
+    ap.add_argument("--holdout-energy-max", type=int, default=0, help="cap held-out energy groups evaluated in holdout() via uniform strided subsample across gens (0 = all held-out energy groups)")
+    ap.add_argument("--skip-holdout-before", action="store_true", help="skip the initial holdout() evaluation before training (saves ~10-25s/gen; holdout_before is recorded as null in meta.json)")
     ap.add_argument("--export-only", action="store_true", help="export --t1/--init (or random weights) to --out")
     ap.add_argument("--t2h-share", type=float, default=0.0, help="each tier-2 batch takes this fraction from harvested (t2h/) records and the rest from the others (0: uniform over all records)")
     ap.add_argument("--t2h-prior-q", type=float, default=0.0, help="harvested prior targets = softmax(kid q / TAU) over kids with value targets (0 = their visits)")
@@ -2514,6 +2709,8 @@ def main():
         sys.exit(f"--grad-clip must be >= 0, got {args.grad_clip}")
     if args.sh4_clamp <= 0.0:
         sys.exit(f"--sh4-clamp must be > 0, got {args.sh4_clamp}")
+    if args.holdout_energy_max < 0:
+        sys.exit(f"--holdout-energy-max must be >= 0, got {args.holdout_energy_max}")
     if args.kid_move_gather and not args.lview:
         sys.exit("--kid-move-gather requires --lview")
     if args.energy_target in ("value", "boltz_ver_neg") and args.energy_tau <= 0.0:
@@ -2717,6 +2914,10 @@ def main():
                 extra_meta["energy_l2"] = args.energy_l2
         if args.hash_holdout:
             extra_meta["hash_holdout"] = True
+        if args.holdout_energy_max > 0:
+            extra_meta["holdout_energy_max"] = args.holdout_energy_max
+        if args.skip_holdout_before:
+            extra_meta["skip_holdout_before"] = True
         if args.t1_visit_n0 > 0.0:
             extra_meta["t1_visit_n0"] = args.t1_visit_n0
         if args.node_visit_n0 > 0.0:
@@ -2830,12 +3031,7 @@ def main():
         )
     if args.lview:
         e_dirs, e_elig = select_energy_dirs(args.data, args.energy_max_gens)
-        e_recs_raw = load_energy(e_dirs)
-        e_group_dirs = list(LOAD_ENERGY_GROUP_DIRS)
-        e_recs, e_keep_g = root_groups(e_recs_raw, args.energy_min_group_visits, return_mask=True)
-        del e_recs_raw
-        es = ESet(e_recs, dev)
-        del e_recs
+        es, e_group_dirs, e_keep_g = ESet.from_dirs(e_dirs, dev, min_visits=args.energy_min_group_visits)
     else:
         e_dirs, e_elig, e_group_dirs, e_keep_g = [], [], [], None
         es = None
@@ -2984,20 +3180,23 @@ def main():
                     b = ho[i : i + 4096]
                     nb = len(b)
                     rx = ds.rx(b)
-                    h = trunk.forward_trunk(rx)
                     nx = ds.nx(b)
-                    logit, vlog, v, _ = t2(h, nx)
+                    with amp_ctx():
+                        h = trunk.forward_trunk(rx)
+                        logit, vlog, v, _ = t2(h, nx)
                     rec_of, kid = ds.batch(b)
                     flat = ds.kflat[kid].long()
-                    lg = logit[rec_of, flat]
-                    vl = vlog[rec_of, flat]
+                    lg = logit[rec_of, flat].float()
+                    vl = vlog[rec_of, flat].float()
+                    v = v.float()
                     group = rec_of * CELLS + ds.kcell[kid].long()
                     ng = nb * CELLS
                     lp = group_log_softmax(lg, group, ng)
                     if teach is not None and teach_lv:
                         tt, tt2 = teach
-                        th = tt.forward_trunk(rx) if hasattr(tt, "forward_trunk") else tt(rx)[0]
-                        tlog, tvlog, tv, _ = tt2(th, nx)
+                        with amp_ctx():
+                            th = tt.forward_trunk(rx) if hasattr(tt, "forward_trunk") else tt(rx)[0]
+                            tlog, tvlog, tv, _ = tt2(th, nx)
                         tp = torch.exp(group_log_softmax(tlog[rec_of, flat], group, ng))
                         tkv = torch.sigmoid(tvlog[rec_of, flat].float())
                         tnv = torch.sigmoid(tv.float())
@@ -3022,8 +3221,9 @@ def main():
                     elif teach is not None:
                         tt, tt2 = teach
                         orx = ds.orx(b)
-                        th = tt.forward_trunk(orx) if hasattr(tt, "forward_trunk") else tt(orx)[0]
-                        tlog, tvlog, tv, _ = tt2(th, ds.onx(b))
+                        with amp_ctx():
+                            th = tt.forward_trunk(orx) if hasattr(tt, "forward_trunk") else tt(orx)[0]
+                            tlog, tvlog, tv, _ = tt2(th, ds.onx(b))
                         oflat = ds.kcell[kid].long() * SLOTS + ds.kslot_old[kid].long()
                         tl = tlog[rec_of, oflat]
                         tp = torch.exp(group_log_softmax(tl, group, ng))
@@ -3077,8 +3277,9 @@ def main():
                             node_mse += nm_
                             n_node += nq
                         if cdf2 is not None:
-                            c2_l, c2_c = cdf2_terms(cdf2, t2, rec_of, flat, kq, km,
-                                                    kth=ds.kth[kid] if getattr(ds, "kth", None) is not None else None)
+                            with amp_ctx():
+                                c2_l, c2_c = cdf2_terms(cdf2, t2, rec_of, flat, kq, km,
+                                                        kth=ds.kth[kid] if getattr(ds, "kth", None) is not None else None)
                             c2s += np.array([c2_l.item() * nk, c2_c.item() * nk, nk])
 
                 # 2. Single pass over T1 holdout `ho1`
@@ -3097,14 +3298,18 @@ def main():
                     nb = len(b)
                     xb = xs1.dense(b)
                     yb = ys1[b]
-                    if use_root_v1:
-                        h1 = trunk.forward_trunk(xb)
-                        v_node, v_pos = t2.forward_root(h1, xb)
-                        v1_l = v_pos if (t2.lview and not v1net.node) else v_node
-                        pv_l = v_pos if pvnet is not None else None
-                    else:
-                        h1, v1_l = trunk(xb)
-                        pv_l = None
+                    with amp_ctx():
+                        if use_root_v1:
+                            h1 = trunk.forward_trunk(xb)
+                            v_node, v_pos = t2.forward_root(h1, xb)
+                            v1_l = v_pos if (t2.lview and not v1net.node) else v_node
+                            pv_l = v_pos if pvnet is not None else None
+                        else:
+                            h1, v1_l = trunk(xb)
+                            pv_l = None
+                    v1_l = v1_l.float()
+                    if pv_l is not None:
+                        pv_l = pv_l.float()
                     if has_fast_vis:
                         sm = vis1[b] > 0
                         if bool(sm.any()):
@@ -3115,7 +3320,8 @@ def main():
                             if pv_l is not None:
                                 pv_bce += F.binary_cross_entropy_with_logits(pv_l[sm].float(), yb[sm].float(), reduction="sum").item()
                             if cdf is not None:
-                                cdf_sum += cdf_loss_from_h(cdf, h1[sm], yb[sm]).item() * int(sm.sum().item())
+                                with amp_ctx():
+                                    cdf_sum += cdf_loss_from_h(cdf, h1[sm], yb[sm]).item() * int(sm.sum().item())
                         rm = (vis1[b] >= args.t1_root_visits) & sm
                     else:
                         tb, te, tm_ = _val_metrics_sum(v1_l, yb)
@@ -3125,7 +3331,8 @@ def main():
                         if pv_l is not None:
                             pv_bce += F.binary_cross_entropy_with_logits(pv_l.float(), yb.float(), reduction="sum").item()
                         if cdf is not None:
-                            cdf_sum += cdf_loss_from_h(cdf, h1, yb).item() * nb
+                            with amp_ctx():
+                                cdf_sum += cdf_loss_from_h(cdf, h1, yb).item() * nb
                         rm = vis1[b] >= args.t1_root_visits
                     if bool(rm.any()):
                         yr = yb[rm].float()
@@ -3157,13 +3364,19 @@ def main():
 
                 # 3. Single pass over energy holdout `hoe` (loss + sharpness together)
                 if es is not None and len(hoe_cpu):
+                    hoe_eval = hoe_cpu
+                    if args.holdout_energy_max > 0 and len(hoe_cpu) > args.holdout_energy_max:
+                        sel = torch.linspace(0, len(hoe_cpu) - 1, steps=args.holdout_energy_max).round().long()
+                        hoe_eval = hoe_cpu[sel]
+                    ho_chunk_kids = max(args.energy_chunk_kids, 8192) if args.energy_chunk_kids else 0
                     ce_sum = hf_sum = 0.0
                     sh_np = np.zeros(7, dtype=np.float64)
-                    for i in range(0, len(hoe_cpu), 128):
-                        gb_cpu = hoe_cpu[i : i + 128]
-                        he = trunk.forward_trunk(es.x_cpu(es.root_cpu[gb_cpu]))
+                    for i in range(0, len(hoe_eval), 128):
+                        gb_cpu = hoe_eval[i : i + 128]
+                        with amp_ctx():
+                            he = trunk.forward_trunk(es.x_cpu(es.root_cpu[gb_cpu]))
                         cnt_cpu = es.nkids_cpu[gb_cpu]
-                        ranges = energy_chunks(cnt_cpu, args.energy_chunk_kids) if args.energy_chunk_kids else [(0, len(gb_cpu))]
+                        ranges = energy_chunks(cnt_cpu, ho_chunk_kids) if ho_chunk_kids else [(0, len(gb_cpu))]
                         for a, b_ in ranges:
                             gc_cpu, cc_cpu = gb_cpu[a:b_], cnt_cpu[a:b_]
                             grp_cpu, rows_cpu = _energy_chunk_rows_cpu(es, gc_cpu, cc_cpu)
@@ -3172,13 +3385,15 @@ def main():
                             grp_dev = grp_cpu.to(dev, non_blocking=True)
                             rows_dev = rows_cpu.to(dev, non_blocking=True)
                             planes, scal = es.planes_scal_cpu(rows_cpu)
-                            e = t2.forward_energy(he[a:b_], grp_dev, planes, scal)
+                            with amp_ctx():
+                                e = t2.forward_energy(he[a:b_], grp_dev, planes, scal)
+                            e = e.float()
                             lp = group_log_softmax(e, grp_dev, b_ - a)
                             tgt = energy_targets(es, rows_dev, grp_dev, b_ - a)
                             ce_sum += (-(tgt * lp).sum()).item()
                             hf_sum += (-(tgt * torch.log(tgt.clamp(min=1e-9))).sum()).item()
                             _accum_sharpness_chunk(e, torch.exp(lp), es.visits[rows_dev], es.sv[rows_dev], cc_cpu.tolist(), sh_np)
-                    n_hoe = len(hoe_cpu)
+                    n_hoe = len(hoe_eval)
                     ex |= {"energy": ce_sum / n_hoe, "energy_excess": (ce_sum - hf_sum) / n_hoe}
                     ex |= {k: float(sh_np[j] / n_hoe) for j, k in enumerate(("e_p_top", "e_p_top10", "e_top1_agree", "e_p_one_visit", "e_sd", "e_p_topfam", "e_topfam_agree"))}
 
@@ -3220,8 +3435,11 @@ def main():
             for m, t_ in zip(mods_, modes):
                 m.training = t_
 
-    base = holdout()
-    print("holdout before:", json.dumps(base))
+    if args.skip_holdout_before:
+        base = None
+    else:
+        base = holdout()
+        print("holdout before:", json.dumps(base))
     if args.dump_preds:
         trunk.eval()
         t2.eval()

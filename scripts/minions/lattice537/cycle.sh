@@ -563,14 +563,11 @@ while [ ! -f $D/STOP ]; do
     echo "missing $D/nets/gen$((gen - 1))"; exit 1
   fi
   f=$START_MEAN
-  spnet=$(base)
-  # SP_CHAMP=1: the champion plays self-play; training still continues the
-  # chain (AlphaGo Zero's split: best player generates, trainer keeps going).
-  [ "${SP_CHAMP:-0}" = 1 ] && spnet=$(champ)
-  echo "=== gen $gen: generate with gen$spnet (champion $(champ)), start-turn mean $f ($(date +%T))"
   if [ -n "$lagged" ]; then
+    # Touch training.busy synchronously before spawning the subshell so the wait loop
+    # below cannot race ahead of it (eliminates the old `sleep 2` workaround).
+    touch $D/training.busy
     (
-      touch $D/training.busy
       train_gen $lagged || { rm -f $D/training.busy; exit 1; }
       if [ "${GATE_SYNC:-0}" = 1 ] && [ $(( lagged % ${GATE_EVERY:-12} )) = 0 ] && [ ! -f $D/evals.lock ]; then
         touch $D/gate.busy
@@ -622,8 +619,14 @@ while [ ! -f $D/STOP ]; do
   fi
   # Training (and synchronous gates when GATE_SYNC=1) never share the GPU with
   # self-play: together they fill the 8 GB card (thrashing ~30x or resetting).
-  sleep 2
-  while [ -f $D/training.busy ] || [ -f $D/gate.busy ]; do sleep 2; done
+  while [ -f $D/training.busy ] || [ -f $D/gate.busy ]; do sleep 1; done
+  # Resolve spnet AFTER training/gate finishes so self-play uses the freshly trained
+  # gen-(g-1) net (and newly promoted champion if SP_CHAMP=1) instead of a 1-gen stale net.
+  spnet=$(base)
+  # SP_CHAMP=1: the champion plays self-play; training still continues the
+  # chain (AlphaGo Zero's split: best player generates, trainer keeps going).
+  [ "${SP_CHAMP:-0}" = 1 ] && spnet=$(champ)
+  echo "=== gen $gen: generate with gen$spnet (champion $(champ)), start-turn mean $f ($(date +%T))"
   if [ ! -f $POOL ]; then refill $spnet $f ${POOL_MIN:-4096}; fi
   for try in 1 2; do
     rm -rf $D/data/gen$gen

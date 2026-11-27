@@ -115,7 +115,7 @@ def take_slot():
                 return lk
             except OSError:
                 lk.close()
-        time.sleep(5)
+        time.sleep(2)
 
 
 def run_chunk(i, n):
@@ -124,7 +124,7 @@ def run_chunk(i, n):
     out = os.path.join(tmpdir, f"c{i}.jsonl")
     for attempt in range(1000):
         while start_blocked():
-            time.sleep(10)
+            time.sleep(5)
         with take_slot():
             if start_blocked():
                 continue
@@ -135,7 +135,7 @@ def run_chunk(i, n):
                 current = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
                 killed = False
                 while current.poll() is None:
-                    time.sleep(5)
+                    time.sleep(1)
                     if current.poll() is None and blocked():
                         os.killpg(current.pid, signal.SIGTERM)
                         current.wait()
