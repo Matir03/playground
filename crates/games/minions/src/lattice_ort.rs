@@ -19,7 +19,7 @@ use std::env;
 use std::fs;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::mem::{align_of, forget, size_of, size_of_val, swap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::copy_nonoverlapping;
 use std::sync::atomic::{
     AtomicBool, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed,
@@ -27,7 +27,7 @@ use std::sync::atomic::{
 };
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{spawn, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, ensure, Result};
 use foldhash::fast::FixedState as FastFixedState;
@@ -594,6 +594,20 @@ fn pipe_target(q: &Queue, busy: usize) -> usize {
     pipe_target_with(q, busy, pipe_rows(), pipe_min_rows(), pipe_busy_min_rows())
 }
 
+/// `LATTICE_PIPE_SINGLE_US` (default `0`, off): when `sessions <= 1` and
+/// `LATTICE_PIPE=1`, allow up to this many microseconds of micro-gather even
+/// while `busy == 0` so single-session runners (e.g. `steps-match`, `refill`)
+/// can batch instead of firing 100% 1-row `gpu-idle` calls.
+fn pipe_single_us() -> u64 {
+    static V: OnceLock<u64> = OnceLock::new();
+    *V.get_or_init(|| {
+        env::var("LATTICE_PIPE_SINGLE_US")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
 fn pipe_cap() -> std::time::Duration {
     static V: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     let (a, b) = *V.get_or_init(|| {
@@ -749,17 +763,214 @@ impl Default for RunScratch {
     }
 }
 
-/// Build flattened `scratch.kid`, `scratch.hidx`, and (when `gather`)
-/// `scratch.uniq_pos` for `b`, returning `(nh, t)`.
-fn prepare_t2_indices(b: &Batch, gather: bool, scratch: &mut RunScratch) -> Result<(usize, usize)> {
-    const _: () = assert!(align_of::<f16>() >= 2);
+/// Config for lazily building plain (non-CUDA-graph) fallback `Session`s only
+/// when a call cannot be served by [`Graphs`].
+#[derive(Clone)]
+struct PlainSessionCfg {
+    dir: PathBuf,
+    ep: String,
+    fp16: bool,
+    c: usize,
+    gather: bool,
+    /// Serializes lazy TRT engine builds across runners sharing one cache dir.
+    build_mu: Arc<Mutex<()>>,
+}
+
+fn build_plain_session(
+    cfg: &PlainSessionCfg,
+    name: &str,
+    min: String,
+    opt: String,
+    max: String,
+) -> Result<Session> {
+    let p = cfg.dir.join(name);
+    ensure!(p.is_file(), "missing ONNX model: {}", p.display());
+    let cache = p.with_extension("trt_cache").to_string_lossy().into_owned();
+    if cfg.ep == "trt" {
+        // One engine for every shape. The CUDA EP returned wrong
+        // values (NaN, or another row's) for some shapes of the
+        // one-graph export whose inputs were fine on the CPU EP.
+        build_trt_profile(&p, cfg.fp16, &cache, &min, &opt, &max)
+    } else {
+        build_ort(&p, &cfg.ep, cfg.fp16, &cache)
+    }
+}
+
+fn build_plain_s1(cfg: &PlainSessionCfg) -> Result<Session> {
+    let p1 = |b: usize| format!("ridx:{b}x{MAX_ACTIVE},rscal:{b}x{N_SCALARS}");
+    build_plain_session(cfg, "tier1.onnx", p1(1), p1(128), p1(MAX_ROWS))
+}
+
+fn build_plain_s2(cfg: &PlainSessionCfg) -> Result<Session> {
+    let c = cfg.c;
+    let gather = cfg.gather;
+    let p2 = |b: usize, t: usize, u: usize| {
+        let h = if gather {
+            format!("hs:{u}x{c}x{MAPN}x{MAPN},hidx:{b}")
+        } else {
+            format!("h:{b}x{c}x{MAPN}x{MAPN}")
+        };
+        format!("{h},nidx:{b}x{MAX_ACTIVE},nscal:{b}x{N_SCALARS},kid:{t}")
+    };
+    build_plain_session(
+        cfg,
+        "tier2.onnx",
+        p2(1, 1, 1),
+        p2(1024, 32 * 1024, 64),
+        p2(MAX_ROWS, MAX_TOTAL_KIDS, MAX_ROWS),
+    )
+}
+
+/// Plain (non-CUDA-graph) fallback sessions: eagerly initialized when CUDA
+/// graphs are off, or lazily built on first fallback when CUDA graphs are on.
+struct PlainSessions {
+    s1: Option<Session>,
+    s2: Option<Session>,
+    cfg: Option<PlainSessionCfg>,
+}
+
+impl PlainSessions {
+    fn eager(s1: Session, s2: Session) -> Self {
+        PlainSessions {
+            s1: Some(s1),
+            s2: Some(s2),
+            cfg: None,
+        }
+    }
+
+    fn lazy(cfg: PlainSessionCfg) -> Self {
+        PlainSessions {
+            s1: None,
+            s2: None,
+            cfg: Some(cfg),
+        }
+    }
+
+    fn s1(&mut self) -> Result<&mut Session> {
+        if self.s1.is_none() {
+            let cfg = self
+                .cfg
+                .as_ref()
+                .ok_or_else(|| anyhow!("missing plain tier-1 session config"))?;
+            let _g = cfg.build_mu.lock().unwrap_or_else(|p| p.into_inner());
+            self.s1 = Some(build_plain_s1(cfg)?);
+        }
+        Ok(self.s1.as_mut().expect("s1 initialized"))
+    }
+
+    fn s2(&mut self) -> Result<&mut Session> {
+        if self.s2.is_none() {
+            let cfg = self
+                .cfg
+                .as_ref()
+                .ok_or_else(|| anyhow!("missing plain tier-2 session config"))?;
+            let _g = cfg.build_mu.lock().unwrap_or_else(|p| p.into_inner());
+            self.s2 = Some(build_plain_s2(cfg)?);
+        }
+        Ok(self.s2.as_mut().expect("s2 initialized"))
+    }
+}
+
+/// Pick `(bucket_idx, take_rows)` for `rem` remaining tier-1 rows from sorted
+/// ascending `buckets` (returns `None` when `rem == 0` or no positive bucket).
+#[inline]
+fn pick_tier1_chunk(rem: usize, buckets: &[usize]) -> Option<(usize, usize)> {
+    if rem == 0 {
+        return None;
+    }
+    let max_idx = buckets.iter().rposition(|&b| b > 0)?;
+    let idx = buckets
+        .iter()
+        .position(|&b| b >= rem)
+        .unwrap_or(max_idx);
+    Some((idx, rem.min(buckets[idx])))
+}
+
+/// Plan CUDA-graph replay chunks `(bucket_idx, row_off, row_len)` for `n1`
+/// tier-1 rows given sorted ascending bucket capacities `buckets`.
+#[cfg(test)]
+fn plan_tier1_chunks(n1: usize, buckets: &[usize]) -> Vec<(usize, usize, usize)> {
+    let mut plan = Vec::new();
+    let mut off = 0usize;
+    while let Some((idx, take)) = pick_tier1_chunk(n1 - off, buckets) {
+        plan.push((idx, off, take));
+        off += take;
+    }
+    plan
+}
+
+/// Partition `[0..b.n2())` into contiguous row/kid chunks `(r0, r1, k0, k1)`
+/// each fitting within `(max_rows, max_kids, max_trunks)` distinct trunks.
+/// Returns `None` if any single row exceeds those limits.
+fn plan_t2_chunks(
+    b: &Batch,
+    max_rows: usize,
+    max_kids: usize,
+    max_trunks: usize,
+) -> Option<Vec<(usize, usize, usize, usize)>> {
     let n2 = b.n2();
+    if max_rows == 0 || max_kids == 0 || max_trunks == 0 {
+        return None;
+    }
+    let mut chunks = Vec::new();
+    let mut seen: HashMap<usize, (), FastFixedState> =
+        HashMap::with_hasher(FastFixedState::with_seed(0x7432_6368_756e_6b31));
+    let mut r = 0usize;
+    let mut k = 0usize;
+    while r < n2 {
+        let r0 = r;
+        let k0 = k;
+        let mut rows = 0usize;
+        let mut kids = 0usize;
+        seen.clear();
+        while r < n2 {
+            let rk = b.kids_len[r] as usize;
+            let key = match &b.trunk[r] {
+                TrunkSrc::Given(x) => {
+                    let p = x.as_ptr() as usize;
+                    debug_assert_eq!(p & 1, 0);
+                    p
+                }
+                TrunkSrc::Row(i) => (*i << 1) | 1,
+            };
+            let add_trunk = usize::from(!seen.contains_key(&key));
+            if rows > 0
+                && (rows + 1 > max_rows
+                    || (kids + rk).max(1) > max_kids
+                    || seen.len() + add_trunk > max_trunks)
+            {
+                break;
+            }
+            if rows == 0 && (1 > max_rows || rk.max(1) > max_kids || 1 > max_trunks) {
+                return None;
+            }
+            seen.insert(key, ());
+            rows += 1;
+            kids += rk;
+            k += rk;
+            r += 1;
+        }
+        chunks.push((r0, r, k0, k));
+    }
+    Some(chunks)
+}
+
+/// Build local flattened `scratch.kid`, `scratch.hidx`, and (when `gather`)
+/// `scratch.uniq_pos` (global indices into `b.trunk`) for rows `[r0..r1)`
+/// starting at kid offset `k0` in `b.kids_flat`, returning `(nh, t, k1)`.
+fn prepare_t2_range_indices(
+    b: &Batch,
+    r0: usize,
+    r1: usize,
+    k0: usize,
+    gather: bool,
+    scratch: &mut RunScratch,
+) -> (usize, usize, usize) {
+    const _: () = assert!(align_of::<f16>() >= 2);
+    let n2 = r1 - r0;
     let per_row = (CELLS * if b.slots > 0 { b.slots } else { SLOTS }) as i32;
-    let total_kids = b.kids_flat.len();
-    ensure!(
-        n2 <= MAX_ROWS && total_kids <= MAX_TOTAL_KIDS,
-        "tier-2 batch {n2} rows, {total_kids} kids over the profile"
-    );
+    let total_kids: usize = b.kids_len[r0..r1].iter().map(|&l| l as usize).sum();
+    let k1 = k0 + total_kids;
     scratch.kid.clear();
     let want_kid = total_kids.max(1);
     if scratch.kid.capacity() < want_kid {
@@ -768,9 +979,9 @@ fn prepare_t2_indices(b: &Batch, gather: bool, scratch: &mut RunScratch) -> Resu
     if total_kids == 0 {
         scratch.kid.push(0);
     } else {
-        let mut off = 0usize;
+        let mut off = k0;
         let mut base = 0i32;
-        for &len in &b.kids_len {
+        for &len in &b.kids_len[r0..r1] {
             let len = len as usize;
             let src = &b.kids_flat[off..off + len];
             scratch.kid.extend(src.iter().map(|&x| base + x));
@@ -795,8 +1006,8 @@ fn prepare_t2_indices(b: &Batch, gather: bool, scratch: &mut RunScratch) -> Resu
         // One image per distinct trunk: a given trunk by its allocation
         // (a lattice hands the same one to all its expansions), a
         // computed one by its tier-1 row.
-        for (pos, tr) in b.trunk.iter().enumerate() {
-            let key = match tr {
+        for pos in r0..r1 {
+            let key = match &b.trunk[pos] {
                 TrunkSrc::Given(x) => {
                     let p = x.as_ptr() as usize;
                     debug_assert_eq!(p & 1, 0);
@@ -815,6 +1026,19 @@ fn prepare_t2_indices(b: &Batch, gather: bool, scratch: &mut RunScratch) -> Resu
     } else {
         n2
     };
+    (nh, t, k1)
+}
+
+/// Build flattened `scratch.kid`, `scratch.hidx`, and (when `gather`)
+/// `scratch.uniq_pos` for `b`, returning `(nh, t)`.
+fn prepare_t2_indices(b: &Batch, gather: bool, scratch: &mut RunScratch) -> Result<(usize, usize)> {
+    let n2 = b.n2();
+    let total_kids = b.kids_flat.len();
+    ensure!(
+        n2 <= MAX_ROWS && total_kids <= MAX_TOTAL_KIDS,
+        "tier-2 batch {n2} rows, {total_kids} kids over the profile"
+    );
+    let (nh, t, _) = prepare_t2_range_indices(b, 0, n2, 0, gather, scratch);
     Ok((nh, t))
 }
 
@@ -855,8 +1079,7 @@ fn materialize_t2_h(b: &Batch, c: usize, gather: bool, scratch: &mut RunScratch)
 /// each row's index into them (`hidx`) rather than an image per row (`h`;
 /// nets exported before 2026-10-05).
 fn run_batch(
-    s1: &mut Session,
-    s2: &mut Session,
+    plain: &mut PlainSessions,
     mut g: Option<&mut Graphs>,
     c: usize,
     gather: bool,
@@ -870,7 +1093,7 @@ fn run_batch(
     let t0 = Instant::now();
     if b.n1 > 0 {
         ensure!(b.n1 <= MAX_ROWS, "tier-1 batch {} over the profile", b.n1);
-        let graphed = match g.as_mut() {
+        let replays = match g.as_mut() {
             Some(gr) => gr.tier1(
                 b.n1,
                 &b.ridx,
@@ -878,10 +1101,10 @@ fn run_batch(
                 &mut scratch.out_v1,
                 &mut scratch.t1_h,
             )?,
-            None => false,
+            None => 0,
         };
-        if graphed {
-            CG_CALLS[0].fetch_add(1, Relaxed);
+        if replays > 0 {
+            CG_CALLS[0].fetch_add(replays as u64, Relaxed);
             scratch
                 .out_h
                 .extend(scratch.t1_h[..b.n1 * hw].chunks(hw).map(Trunk::from));
@@ -889,6 +1112,7 @@ fn run_batch(
             if g.is_some() {
                 CG_CALLS[2].fetch_add(1, Relaxed);
             }
+            let s1 = plain.s1()?;
             let n1 = b.n1 as i64;
             let ridx = TensorRef::from_array_view(([n1, MAX_ACTIVE as i64], b.ridx.as_slice()))
                 .map_err(e)?;
@@ -914,14 +1138,24 @@ fn run_batch(
     if n2 > 0 {
         let t_prep = Instant::now();
         let (nh, t) = prepare_t2_indices(b, gather, scratch)?;
-        let use_direct = gather
+        let real_kids = b.kids_flat.len();
+        let dumping = dump_cfg().is_some();
+        let single_fits = gather
+            && g.as_ref()
+                .is_some_and(|gr| gr.fits_single_tier2(n2, t, nh));
+        let try_chunked = gather
+            && !dumping
+            && !single_fits
+            && g.as_ref()
+                .is_some_and(|gr| gr.max_tier2_limits().is_some());
+        let use_direct = single_fits
+            && !dumping
             && t2_direct_on()
-            && dump_cfg().is_none()
             && g.as_ref()
                 .is_some_and(|gr| gr.can_tier2_direct(n2, t, nh, hw));
-        if !use_direct {
+        if !use_direct && !try_chunked {
             materialize_t2_h(b, c, gather, scratch);
-            if gather && dump_cfg().is_some() {
+            if gather && dumping {
                 dump_t2(
                     nh,
                     c,
@@ -935,9 +1169,10 @@ fn run_batch(
         }
         RUN_PROF[6].fetch_add(t_prep.elapsed().as_nanos() as u64, Relaxed);
         let t_run = Instant::now();
-        let graphed = if use_direct {
-            g.as_mut().expect("direct graph").tier2_direct(
+        let replays = if use_direct {
+            usize::from(g.as_mut().expect("direct graph").tier2_direct(
                 n2,
+                real_kids,
                 &b.trunk,
                 &scratch.out_h,
                 &scratch.uniq_pos,
@@ -949,11 +1184,14 @@ fn run_batch(
                 &mut scratch.out_value,
                 &mut scratch.out_v2,
                 &mut scratch.out_energy,
-            )?
+            )?)
+        } else if try_chunked {
+            g.as_mut().expect("chunked graph").tier2_chunked(b, scratch)?
         } else {
             match g.as_mut() {
-                Some(gr) if gather => gr.tier2(
+                Some(gr) if gather => usize::from(gr.tier2(
                     n2,
+                    real_kids,
                     &scratch.h,
                     &scratch.hidx,
                     &b.nidx,
@@ -963,19 +1201,20 @@ fn run_batch(
                     &mut scratch.out_value,
                     &mut scratch.out_v2,
                     &mut scratch.out_energy,
-                )?,
-                _ => false,
+                )?),
+                _ => 0,
             }
         };
-        if graphed {
-            CG_CALLS[1].fetch_add(1, Relaxed);
+        if replays > 0 {
+            CG_CALLS[1].fetch_add(replays as u64, Relaxed);
         } else {
             if g.is_some() {
                 CG_CALLS[3].fetch_add(1, Relaxed);
             }
-            if use_direct {
+            if use_direct || try_chunked {
                 materialize_t2_h(b, c, gather, scratch);
             }
+            let s2 = plain.s2()?;
             let (n, a, sc) = (n2 as i64, MAX_ACTIVE as i64, N_SCALARS as i64);
             let nidx = TensorRef::from_array_view(([n, a], b.nidx.as_slice())).map_err(e)?;
             let nscal = TensorRef::from_array_view(([n, sc], b.nscal.as_slice())).map_err(e)?;
@@ -1341,22 +1580,28 @@ fn t2_direct_on() -> bool {
 struct Graphs {
     cuda: Cuda,
     g1: Vec<Graph>,
+    g1_rows: Vec<usize>,
     g2: Vec<Graph>,
     c: usize,
     _alloc: ort::memory::Allocator,
 }
 
 /// `LATTICE_CG1` / `LATTICE_CG2`: the buckets' row counts (comma-separated;
-/// tier 1 16..256, tier 2 16..1024: self-play's tier-2 calls run to ~1000
-/// rows, its tier-1 calls under 64); `LATTICE_CG_KIDS`: tier-2 kids per
-/// bucket row (default 48).
+/// tier 1 16..256, tier 2 16..512 with a 96-row bucket to avoid 65..96 -> 128
+/// padding waste; larger calls chunk over the largest bucket);
+/// `LATTICE_CG_KIDS`: tier-2 kids per bucket row (default 48).
 fn cg_buckets(var: &str) -> Vec<usize> {
     env::var(var)
         .ok()
-        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .map(|v| {
+            v.split(',')
+                .filter_map(|x| x.trim().parse::<usize>().ok())
+                .filter(|&x| x > 0)
+                .collect()
+        })
         .unwrap_or_else(|| {
             if var == "LATTICE_CG2" {
-                vec![16, 32, 64, 128, 256, 512, 1024]
+                vec![16, 32, 64, 96, 128, 256, 512]
             } else {
                 vec![16, 32, 64, 128, 256]
             }
@@ -1760,17 +2005,21 @@ impl Graphs {
         }
         g1.sort_by_key(|g| g.rows);
         g2.sort_by_key(|g| g.rows);
+        let g1_rows = g1.iter().map(|g| g.rows).collect();
         Ok(Graphs {
             cuda,
             g1,
+            g1_rows,
             g2,
             c,
             _alloc: alloc,
         })
     }
 
-    /// Tier 1 on the smallest bucket with room for `n1` rows, if any: writes
-    /// into reusable `out_v1` and `t1_h` buffers (no per-call allocation).
+    /// Tier 1 over CUDA graphs: replays the smallest fitting bucket, or chunks
+    /// across buckets when `n1` exceeds the largest bucket (zero plain `s1`
+    /// fallbacks, bit-exact because tier 1 is strictly row-independent).
+    /// Returns the number of graph replays executed (`0` if `g1` is empty).
     fn tier1(
         &mut self,
         n1: usize,
@@ -1778,30 +2027,55 @@ impl Graphs {
         rscal: &[f32],
         out_v1: &mut Vec<f32>,
         t1_h: &mut Vec<f16>,
-    ) -> Result<bool> {
-        let Some(g) = self.g1.iter_mut().find(|g| g.rows >= n1) else {
-            return Ok(false);
-        };
-        let hw = self.c * CELLS;
-        let ta = Instant::now();
-        self.cuda.h2d(g.dev.ridx, ridx)?;
-        self.cuda.h2d(g.dev.rscal, rscal)?;
-        let one = one_stream();
-        if !one {
-            self.cuda.sync()?;
+    ) -> Result<usize> {
+        if pick_tier1_chunk(n1, &self.g1_rows).is_none() {
+            return Ok(0);
         }
-        let tb = Instant::now();
-        g.run(!one)?;
-        let tc = Instant::now();
+        let hw = self.c * CELLS;
         out_v1.resize(n1, 0.0);
         ensure_len(t1_h, n1 * hw, f16::ZERO);
-        self.cuda.d2h(&mut out_v1[..n1], g.dev.v1)?;
-        self.cuda.d2h(&mut t1_h[..n1 * hw], g.dev.h)?;
-        self.cuda.sync()?;
-        GRAPH_PROF[0].fetch_add((tb - ta).as_nanos() as u64, Relaxed);
-        GRAPH_PROF[1].fetch_add((tc - tb).as_nanos() as u64, Relaxed);
-        GRAPH_PROF[2].fetch_add(tc.elapsed().as_nanos() as u64, Relaxed);
-        Ok(true)
+        let one = one_stream();
+        let mut off = 0usize;
+        let mut replays = 0usize;
+        while let Some((idx, take)) = pick_tier1_chunk(n1 - off, &self.g1_rows) {
+            let g = &mut self.g1[idx];
+            let ta = Instant::now();
+            self.cuda
+                .h2d(g.dev.ridx, &ridx[off * MAX_ACTIVE..(off + take) * MAX_ACTIVE])?;
+            self.cuda
+                .h2d(g.dev.rscal, &rscal[off * N_SCALARS..(off + take) * N_SCALARS])?;
+            if !one {
+                self.cuda.sync()?;
+            }
+            let tb = Instant::now();
+            g.run(!one)?;
+            let tc = Instant::now();
+            self.cuda.d2h(&mut out_v1[off..off + take], g.dev.v1)?;
+            self.cuda
+                .d2h(&mut t1_h[off * hw..(off + take) * hw], g.dev.h)?;
+            self.cuda.sync()?;
+            GRAPH_PROF[0].fetch_add((tb - ta).as_nanos() as u64, Relaxed);
+            GRAPH_PROF[1].fetch_add((tc - tb).as_nanos() as u64, Relaxed);
+            GRAPH_PROF[2].fetch_add(tc.elapsed().as_nanos() as u64, Relaxed);
+            off += take;
+            replays += 1;
+        }
+        Ok(replays)
+    }
+
+    /// Whether a single tier-2 graph bucket fits `(n2, t, nh)`.
+    fn fits_single_tier2(&self, n2: usize, t: usize, nh: usize) -> bool {
+        self.g2
+            .iter()
+            .any(|g| g.rows >= n2 && g.kids >= t && g.trunks >= nh)
+    }
+
+    /// Largest tier-2 graph bucket's `(rows, kids, trunks)` limits, if any.
+    fn max_tier2_limits(&self) -> Option<(usize, usize, usize)> {
+        self.g2
+            .last()
+            .filter(|g| g.rows > 0 && g.kids > 0 && g.trunks > 0)
+            .map(|g| (g.rows, g.kids, g.trunks))
     }
 
     /// Whether a tier-2 call can gather distinct trunks directly into `pin_in`.
@@ -1809,10 +2083,7 @@ impl Graphs {
         let bytes = nh * hw * size_of::<f16>();
         self.cuda.pin_cap > 0
             && self.cuda.in_off.get() + bytes <= self.cuda.pin_cap
-            && self
-                .g2
-                .iter()
-                .any(|g| g.rows >= n2 && g.kids >= t && g.trunks >= nh)
+            && self.fits_single_tier2(n2, t, nh)
     }
 
     /// Tier 2 on the smallest bucket with room, gathering distinct trunks
@@ -1821,6 +2092,7 @@ impl Graphs {
     fn tier2_direct(
         &mut self,
         n2: usize,
+        real_kids: usize,
         trunks: &[TrunkSrc],
         t1_h: &[Trunk],
         uniq_pos: &[u32],
@@ -1854,8 +2126,22 @@ impl Graphs {
         if !cu.h2d_gather_f16(g.dev.hs, nh, hw, imgs)? {
             return Ok(false);
         }
+        ensure_len(out_logit, real_kids, 0.0);
+        ensure_len(out_value, real_kids, 0.0);
+        ensure_len(out_v2, n2, 0.0);
+        ensure_len(out_energy, n2, 0.0);
         Self::finish_tier2(
-            cu, g, ta, n2, t, hidx, nidx, nscal, kid, out_logit, out_value, out_v2, out_energy,
+            cu,
+            g,
+            ta,
+            hidx,
+            nidx,
+            nscal,
+            kid,
+            &mut out_logit[..real_kids],
+            &mut out_value[..real_kids],
+            &mut out_v2[..n2],
+            &mut out_energy[..n2],
         )?;
         Ok(true)
     }
@@ -1866,6 +2152,7 @@ impl Graphs {
     fn tier2(
         &mut self,
         n2: usize,
+        real_kids: usize,
         hs: &[f16],
         hidx: &[i32],
         nidx: &[i32],
@@ -1889,10 +2176,92 @@ impl Graphs {
         let cu = &self.cuda;
         let ta = Instant::now();
         cu.h2d(g.dev.hs, hs)?;
+        ensure_len(out_logit, real_kids, 0.0);
+        ensure_len(out_value, real_kids, 0.0);
+        ensure_len(out_v2, n2, 0.0);
+        ensure_len(out_energy, n2, 0.0);
         Self::finish_tier2(
-            cu, g, ta, n2, t, hidx, nidx, nscal, kid, out_logit, out_value, out_v2, out_energy,
+            cu,
+            g,
+            ta,
+            hidx,
+            nidx,
+            nscal,
+            kid,
+            &mut out_logit[..real_kids],
+            &mut out_value[..real_kids],
+            &mut out_v2[..n2],
+            &mut out_energy[..n2],
         )?;
         Ok(true)
+    }
+
+    /// Chunk an oversized tier-2 batch across CUDA-graph buckets so calls
+    /// exceeding the largest bucket still stay on non-blocking CUDA graphs
+    /// without triggering lazy plain `s2` compilation. Returns the number of
+    /// graph replays executed (`0` without mutating `scratch` if any single row
+    /// exceeds the largest bucket).
+    fn tier2_chunked(&mut self, b: &Batch, scratch: &mut RunScratch) -> Result<usize> {
+        let Some((max_rows, max_kids, max_trunks)) = self.max_tier2_limits() else {
+            return Ok(0);
+        };
+        let Some(chunks) = plan_t2_chunks(b, max_rows, max_kids, max_trunks) else {
+            return Ok(0);
+        };
+        if chunks.is_empty() {
+            return Ok(0);
+        }
+        let n2 = b.n2();
+        let real_kids = b.kids_flat.len();
+        let hw = self.c * CELLS;
+        let direct = t2_direct_on();
+        ensure_len(&mut scratch.out_logit, real_kids, 0.0);
+        ensure_len(&mut scratch.out_value, real_kids, 0.0);
+        ensure_len(&mut scratch.out_v2, n2, 0.0);
+        ensure_len(&mut scratch.out_energy, n2, 0.0);
+
+        let mut replays = 0usize;
+        for (r0, r1, k0, k1) in chunks {
+            let cn = r1 - r0;
+            let (c_nh, c_t, _) = prepare_t2_range_indices(b, r0, r1, k0, true, scratch);
+            let g = self
+                .g2
+                .iter_mut()
+                .find(|g| g.rows >= cn && g.kids >= c_t && g.trunks >= c_nh)
+                .expect("chunk fits max g2 bucket");
+            let cu = &self.cuda;
+            let ta = Instant::now();
+            let staged = if direct {
+                let imgs = scratch.uniq_pos.iter().map(|&pos| -> &[f16] {
+                    match &b.trunk[pos as usize] {
+                        TrunkSrc::Given(x) => x,
+                        TrunkSrc::Row(i) => &scratch.out_h[*i],
+                    }
+                });
+                cu.h2d_gather_f16(g.dev.hs, c_nh, hw, imgs)?
+            } else {
+                false
+            };
+            if !staged {
+                materialize_t2_h(b, self.c, true, scratch);
+                cu.h2d(g.dev.hs, &scratch.h)?;
+            }
+            Self::finish_tier2(
+                cu,
+                g,
+                ta,
+                &scratch.hidx,
+                &b.nidx[r0 * MAX_ACTIVE..r1 * MAX_ACTIVE],
+                &b.nscal[r0 * N_SCALARS..r1 * N_SCALARS],
+                &scratch.kid,
+                &mut scratch.out_logit[k0..k1],
+                &mut scratch.out_value[k0..k1],
+                &mut scratch.out_v2[r0..r1],
+                &mut scratch.out_energy[r0..r1],
+            )?;
+            replays += 1;
+        }
+        Ok(replays)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1900,16 +2269,14 @@ impl Graphs {
         cu: &Cuda,
         g: &mut Graph,
         ta: Instant,
-        n2: usize,
-        t: usize,
         hidx: &[i32],
         nidx: &[i32],
         nscal: &[f32],
         kid: &[i32],
-        out_logit: &mut Vec<f32>,
-        out_value: &mut Vec<f32>,
-        out_v2: &mut Vec<f32>,
-        out_energy: &mut Vec<f32>,
+        out_logit: &mut [f32],
+        out_value: &mut [f32],
+        out_v2: &mut [f32],
+        out_energy: &mut [f32],
     ) -> Result<()> {
         cu.h2d(g.dev.hidx, hidx)?;
         cu.h2d(g.dev.nidx, nidx)?;
@@ -1922,20 +2289,15 @@ impl Graphs {
         let tb = Instant::now();
         g.run(!one)?;
         let tc = Instant::now();
-        ensure_len(out_logit, t, 0.0);
-        ensure_len(out_value, t, 0.0);
-        ensure_len(out_v2, n2, 0.0);
-        cu.d2h(&mut out_logit[..t], g.dev.logit)?;
-        cu.d2h(&mut out_value[..t], g.dev.value)?;
-        cu.d2h(&mut out_v2[..n2], g.dev.v2)?;
+        cu.d2h(out_logit, g.dev.logit)?;
+        cu.d2h(out_value, g.dev.value)?;
+        cu.d2h(out_v2, g.dev.v2)?;
         match g.dev.energy {
             Some(p) => {
-                ensure_len(out_energy, n2, 0.0);
-                cu.d2h(&mut out_energy[..n2], p)?;
+                cu.d2h(out_energy, p)?;
             }
             None => {
-                ensure_len(out_energy, n2, f32::NAN);
-                out_energy[..n2].fill(f32::NAN);
+                out_energy.fill(f32::NAN);
             }
         }
         cu.sync()?;
@@ -2057,6 +2419,10 @@ fn split_outputs(
 /// Wait for and pop a non-empty batch of jobs from `q`, incrementing `q.busy`.
 /// Returns `false` when the queue is closed and drained.
 fn pop_batch_from_queue(q: &Queue, jobs: &mut Vec<Job>) -> bool {
+    pop_batch_from_queue_with(q, jobs, pipe_single_us())
+}
+
+fn pop_batch_from_queue_with(q: &Queue, jobs: &mut Vec<Job>, single_us: u64) -> bool {
     jobs.clear();
     let mut g = q.q.lock().unwrap_or_else(|p| p.into_inner());
     loop {
@@ -2069,7 +2435,15 @@ fn pop_batch_from_queue(q: &Queue, jobs: &mut Vec<Job>) -> bool {
             g.idle_waiters -= 1;
         }
         let pipe = pipe_on();
-        let deadline = Instant::now() + if pipe { pipe_cap() } else { batch_wait() };
+        let single_gather = pipe && single_us > 0 && q.sessions.load(Relaxed) <= 1;
+        let wait_cap = if single_gather {
+            pipe_cap().min(Duration::from_micros(single_us))
+        } else if pipe {
+            pipe_cap()
+        } else {
+            batch_wait()
+        };
+        let deadline = Instant::now() + wait_cap;
         loop {
             if g.jobs.is_empty() {
                 break;
@@ -2078,8 +2452,8 @@ fn pop_batch_from_queue(q: &Queue, jobs: &mut Vec<Job>) -> bool {
             let now = Instant::now();
             let wait_target = if pipe {
                 let busy = q.busy.load(Acquire);
-                let target = pipe_target(q, busy);
-                let why = if busy == 0 {
+                let target = pipe_target(q, if single_gather { busy.max(1) } else { busy });
+                let why = if busy == 0 && !single_gather {
                     // the GPU is idle: fire whatever is here
                     Some(0)
                 } else if queued >= MAX_ROWS {
@@ -2173,8 +2547,7 @@ fn finish_batch_on_queue(q: &Queue, enq0: u64) {
 }
 
 fn runner(
-    mut s1: Session,
-    mut s2: Session,
+    mut plain: PlainSessions,
     mut graphs: Option<Graphs>,
     c: usize,
     gather: bool,
@@ -2201,9 +2574,12 @@ fn runner(
         hist_add(1, all.n2());
         hist_add(2, all.kids_flat.len());
         RUN_PROF[0].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
-        let res = run_batch(&mut s1, &mut s2, graphs.as_mut(), c, gather, &all, &mut scratch);
+        let res = run_batch(&mut plain, graphs.as_mut(), c, gather, &all, &mut scratch);
         // Release `Trunk` Arcs immediately so runner never pins old trunks while idle.
         all.trunk.clear();
+        // GPU work is done: release `q.busy` and wake any waiting runner BEFORE
+        // `split_outputs` (`all`/`scratch` are runner-local).
+        finish_batch_on_queue(q, enq0);
         match res {
             Ok(()) => {
                 let t2 = Instant::now();
@@ -2220,8 +2596,6 @@ fn runner(
                 }
             }
         }
-        // the call is done: a session waiting on a busy GPU may fire now; the rows that arrived during it are the wave
-        finish_batch_on_queue(q, enq0);
     }
 }
 
@@ -2482,8 +2856,13 @@ fn prepare_batch(
 /// Queue `(batch, out)` on `q`, waking a runner only when one is idle (and no
 /// runner is already gathering) or a gathering runner's fire threshold is met.
 fn enqueue_on(q: &Queue, batch: Batch, out: Outs) -> Arc<ReplySlot> {
+    enqueue_on_with(q, batch, out, pipe_single_us())
+}
+
+fn enqueue_on_with(q: &Queue, batch: Batch, out: Outs, single_us: u64) -> Arc<ReplySlot> {
     let (tx, slot) = ReplySlot::new();
     let rows = batch.rows();
+    let single_gather = single_us > 0 && q.sessions.load(Relaxed) <= 1;
     let wake = {
         let mut g = q.q.lock().unwrap_or_else(|p| p.into_inner());
         q.enq_rows.fetch_add(rows as u64, Relaxed);
@@ -2491,7 +2870,7 @@ fn enqueue_on(q: &Queue, batch: Batch, out: Outs) -> Arc<ReplySlot> {
         g.jobs.push_back(Job { batch, out, tx });
         if g.gather_waiters > 0 {
             let busy = q.busy.load(Acquire);
-            (pipe_on() && busy == 0)
+            (pipe_on() && busy == 0 && !single_gather)
                 || g.queued_rows >= g.gather_target
                 || g.queued_rows >= MAX_ROWS
         } else {
@@ -2536,48 +2915,30 @@ impl OrtLatticeEval {
             lview,
             lview_v2,
         } = parse_model_meta(dir)?;
-        let slots = if lview { NET_SLOTS } else { SLOTS };
-        let p1 = |b: usize| format!("ridx:{b}x{MAX_ACTIVE},rscal:{b}x{N_SCALARS}");
-        // `u`: distinct trunk images (gather nets).
-        let p2 = |b: usize, t: usize, u: usize| {
-            let h = if gather {
-                format!("hs:{u}x{c}x{MAPN}x{MAPN},hidx:{b}")
-            } else {
-                format!("h:{b}x{c}x{MAPN}x{MAPN}")
-            };
-            let _ = slots;
-            format!("{h},nidx:{b}x{MAX_ACTIVE},nscal:{b}x{N_SCALARS},kid:{t}")
+        let plain_cfg = PlainSessionCfg {
+            dir: dir.to_path_buf(),
+            ep: ep.to_string(),
+            fp16,
+            c,
+            gather,
+            build_mu: Arc::new(Mutex::new(())),
         };
-        let build = |name: &str, min: String, opt: String, max: String| -> Result<Session> {
-            let p = dir.join(name);
-            let cache = p.with_extension("trt_cache").to_string_lossy().into_owned();
-            if ep == "trt" {
-                // One engine for every shape. The CUDA EP returned wrong
-                // values (NaN, or another row's) for some shapes of the
-                // one-graph export whose inputs were fine on the CPU EP.
-                build_trt_profile(&p, fp16, &cache, &min, &opt, &max)
-            } else {
-                build_ort(&p, ep, fp16, &cache)
-            }
-        };
+        let use_graphs = ep == "trt" && gather && cuda_graph_on();
         let queue = Arc::new(Queue::default());
         let mut hs = Vec::new();
         queue.sessions.store(runners.max(1), Relaxed);
         for _ in 0..runners.max(1) {
-            let s1 = build("tier1.onnx", p1(1), p1(128), p1(MAX_ROWS))?;
-            let s2 = build(
-                "tier2.onnx",
-                p2(1, 1, 1),
-                p2(1024, 32 * 1024, 64),
-                p2(MAX_ROWS, MAX_TOTAL_KIDS, MAX_ROWS),
-            )?;
-            let graphs = if ep == "trt" && gather && cuda_graph_on() {
-                Some(Graphs::build(dir, fp16, c)?)
+            let (plain, graphs) = if use_graphs {
+                // CUDA graphs serve all tier-1 calls (chunked) and tier-2 calls;
+                // build plain TRT fallback sessions lazily only if ever needed.
+                (PlainSessions::lazy(plain_cfg.clone()), Some(Graphs::build(dir, fp16, c)?))
             } else {
-                None
+                let s1 = build_plain_s1(&plain_cfg)?;
+                let s2 = build_plain_s2(&plain_cfg)?;
+                (PlainSessions::eager(s1, s2), None)
             };
             let q = queue.clone();
-            hs.push(spawn(move || runner(s1, s2, graphs, c, gather, &q)));
+            hs.push(spawn(move || runner(plain, graphs, c, gather, &q)));
         }
         Ok(OrtLatticeEval {
             queue,
@@ -2726,22 +3087,21 @@ mod tests {
     use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
     use std::sync::Barrier;
     use std::thread::sleep;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use crate::game::MinionsState;
     use crate::lview::LV_SPAWN_SKIP;
     use crate::steps::Stage;
 
     fn run_batch_owned(
-        s1: &mut Session,
-        s2: &mut Session,
+        plain: &mut PlainSessions,
         g: Option<&mut Graphs>,
         c: usize,
         gather: bool,
         b: &Batch,
         scratch: &mut RunScratch,
     ) -> Result<Outs> {
-        run_batch(s1, s2, g, c, gather, b, scratch)?;
+        run_batch(plain, g, c, gather, b, scratch)?;
         let n1 = b.n1;
         let n2 = b.n2();
         let nk = b.kids_flat.len();
@@ -2789,13 +3149,14 @@ mod tests {
             let cache = p.with_extension("trt_cache").to_string_lossy().into_owned();
             crate::ort_net::build_trt_profile(&p, true, &cache, &min, &opt, &max).unwrap()
         };
-        let mut s1 = build("tier1.onnx", p1(1), p1(128), p1(MAX_ROWS));
-        let mut s2 = build(
+        let s1 = build("tier1.onnx", p1(1), p1(128), p1(MAX_ROWS));
+        let s2 = build(
             "tier2.onnx",
             p2(1, 1, 1),
             p2(1024, 32 * 1024, 64),
             p2(MAX_ROWS, MAX_TOTAL_KIDS, MAX_ROWS),
         );
+        let mut plain = PlainSessions::eager(s1, s2);
         // trunks shared by 8 rows each, as self-play's in-flight widenings share their tier-1 node's trunk
         let trunks: Vec<Trunk> = (0..128)
             .map(|i| vec![half::f16::from_f32(0.01 * i as f32); c * CELLS].into())
@@ -2830,7 +3191,7 @@ mod tests {
                     slots: SLOTS,
                 };
                 let t0 = Instant::now();
-                run_batch(&mut s1, &mut s2, None, c, gather, &b, &mut scratch).unwrap();
+                run_batch(&mut plain, None, c, gather, &b, &mut scratch).unwrap();
                 if round >= 2 {
                     t.push(t0.elapsed().as_secs_f64() * 1e3);
                 }
@@ -2854,7 +3215,7 @@ mod tests {
             for round in 0..32 {
                 let b = batch(n2, k);
                 let t0 = Instant::now();
-                run_batch(&mut s1, &mut s2, None, c, gather, &b, &mut scratch).unwrap();
+                run_batch(&mut plain, None, c, gather, &b, &mut scratch).unwrap();
                 if round >= 2 {
                     t.push(t0.elapsed().as_secs_f64() * 1e3);
                 }
@@ -2916,13 +3277,14 @@ mod tests {
             let cache = p.with_extension("trt_cache").to_string_lossy().into_owned();
             crate::ort_net::build_trt_profile(&p, true, &cache, &min, &opt, &max).unwrap()
         };
-        let mut s1 = build("tier1.onnx", p1(1), p1(128), p1(MAX_ROWS));
-        let mut s2 = build(
+        let s1 = build("tier1.onnx", p1(1), p1(128), p1(MAX_ROWS));
+        let s2 = build(
             "tier2.onnx",
             p2(1, 1, 1),
             p2(1024, 32 * 1024, 64),
             p2(MAX_ROWS, MAX_TOTAL_KIDS, MAX_ROWS),
         );
+        let mut plain = PlainSessions::eager(s1, s2);
         let trunk: Trunk = vec![half::f16::from_f32(0.1); c * CELLS].into();
         let batch = |n1: usize, n2: usize, k: usize| Batch {
             ridx: vec![SPARSE_DIM as i32; n1 * MAX_ACTIVE],
@@ -2950,7 +3312,7 @@ mod tests {
             for (i, &(n1, n2, k)) in shapes.iter().enumerate() {
                 let b = batch(n1, n2, k);
                 let t0 = Instant::now();
-                run_batch(&mut s1, &mut s2, None, c, gather, &b, &mut scratch).unwrap();
+                run_batch(&mut plain, None, c, gather, &b, &mut scratch).unwrap();
                 if round >= 2 {
                     times[i].push(t0.elapsed().as_secs_f64() * 1e3);
                 }
@@ -3000,13 +3362,14 @@ mod tests {
             let cache = p.with_extension("trt_cache").to_string_lossy().into_owned();
             crate::ort_net::build_trt_profile(&p, true, &cache, &min, &opt, &max).unwrap()
         };
-        let mut s1 = build("tier1.onnx", p1(1), p1(128), p1(MAX_ROWS));
-        let mut s2 = build(
+        let s1 = build("tier1.onnx", p1(1), p1(128), p1(MAX_ROWS));
+        let s2 = build(
             "tier2.onnx",
             p2(1, 1, 1),
             p2(1024, 32 * 1024, 64),
             p2(MAX_ROWS, MAX_TOTAL_KIDS, MAX_ROWS),
         );
+        let mut plain = PlainSessions::eager(s1, s2);
         let t0 = std::time::Instant::now();
         let mut graphs = Graphs::build(dir, true, c).unwrap();
         eprintln!(
@@ -3110,12 +3473,10 @@ mod tests {
                 let mut sc_graph = RunScratch::default();
                 let t0 = Instant::now();
                 let want =
-                    run_batch_owned(&mut s1, &mut s2, None, c, true, &b_plain, &mut sc_plain)
-                        .unwrap();
+                    run_batch_owned(&mut plain, None, c, true, &b_plain, &mut sc_plain).unwrap();
                 let t1 = Instant::now();
                 let got = run_batch_owned(
-                    &mut s1,
-                    &mut s2,
+                    &mut plain,
                     Some(&mut graphs),
                     c,
                     true,
@@ -5137,6 +5498,299 @@ mod tests {
         }
         assert_eq!(empty_batches.load(Relaxed), 0);
         assert!(total_batches.load(Relaxed) > 0);
+    }
+
+    #[test]
+    fn tier1_and_tier2_chunking_bit_exact_parity() {
+        // 1) Default LATTICE_CG2 has 96-row bucket and caps at 512 (no unused 1024).
+        if env::var_os("LATTICE_CG2").is_none() {
+            assert_eq!(cg_buckets("LATTICE_CG2"), vec![16, 32, 64, 96, 128, 256, 512]);
+        }
+
+        // 2) Tier-1 chunk planner: exact coverage and smallest tail bucket.
+        let b1 = [16, 32, 64, 128, 256];
+        assert!(plan_tier1_chunks(0, &b1).is_empty());
+        assert!(plan_tier1_chunks(10, &[]).is_empty());
+        assert_eq!(plan_tier1_chunks(1, &b1), vec![(0, 0, 1)]);
+        assert_eq!(plan_tier1_chunks(256, &b1), vec![(4, 0, 256)]);
+        // 300 rows -> 256 (bucket 4) + 44 in 64 (bucket 2), NOT two 256-row replays.
+        assert_eq!(plan_tier1_chunks(300, &b1), vec![(4, 0, 256), (2, 256, 44)]);
+        assert_eq!(
+            plan_tier1_chunks(520, &b1),
+            vec![(4, 0, 256), (4, 256, 256), (0, 512, 8)]
+        );
+        for n1 in [1, 15, 16, 17, 63, 64, 65, 255, 256, 257, 511, 512, 513, 1000, MAX_ROWS] {
+            let plan = plan_tier1_chunks(n1, &b1);
+            let mut next = 0usize;
+            for (idx, off, len) in plan {
+                assert_eq!(off, next);
+                assert!(len > 0 && len <= b1[idx]);
+                next += len;
+            }
+            assert_eq!(next, n1);
+        }
+
+        // 3) Tier-2 chunk planner + local range indexing vs single-shot reference.
+        let c = 4usize;
+        let hw = c * CELLS;
+        let given_trunks: Vec<Trunk> = (0..12)
+            .map(|i| {
+                (0..hw)
+                    .map(|k| f16::from_f32(((i * 17 + k) % 101) as f32 * 0.01))
+                    .collect::<Vec<_>>()
+                    .into()
+            })
+            .collect();
+        let row_trunks: Vec<Trunk> = (0..6)
+            .map(|i| {
+                (0..hw)
+                    .map(|k| f16::from_f32(((i * 23 + k + 7) % 101) as f32 * 0.01 - 0.5))
+                    .collect::<Vec<_>>()
+                    .into()
+            })
+            .collect();
+
+        let n2 = 75usize;
+        let mut b = Batch {
+            n1: row_trunks.len(),
+            slots: NET_SLOTS,
+            ..Default::default()
+        };
+        for r in 0..n2 {
+            let tr = if r % 5 == 0 {
+                TrunkSrc::Row(r % row_trunks.len())
+            } else {
+                TrunkSrc::Given(given_trunks[r % given_trunks.len()].clone())
+            };
+            b.trunk.push(tr);
+            b.nidx.extend((0..MAX_ACTIVE).map(|j| ((r * 7 + j) % SPARSE_DIM) as i32));
+            b.nscal.extend((0..N_SCALARS).map(|j| (r as f32) * 0.01 + (j as f32) * 0.001));
+            // Mix 0-kid decl rows and multi-kid rows up to 19 kids.
+            let nk = if r % 6 == 0 { 0 } else { 1 + (r * 5) % 19 };
+            for k in 0..nk {
+                b.kids_flat.push(((r * 13 + k) % (CELLS * NET_SLOTS)) as i32);
+            }
+            b.kids_len.push(nk as u32);
+        }
+
+        // Deterministic row-independent synthetic Tier-2 model.
+        let per_row = (CELLS * NET_SLOTS) as i32;
+        let eval_t2 = |rows: usize,
+                       real_kids: usize,
+                       hs: &[f16],
+                       hidx: &[i32],
+                       nidx: &[i32],
+                       nscal: &[f32],
+                       kid: &[i32]|
+         -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+            let mut v2 = Vec::with_capacity(rows);
+            let mut en = Vec::with_capacity(rows);
+            for r in 0..rows {
+                let hu = hidx[r] as usize;
+                let h0 = hs[hu * hw].to_f32() + hs[hu * hw + hw - 1].to_f32();
+                let n0 = nidx[r * MAX_ACTIVE] as f32 * 0.001;
+                let s0 = nscal[r * N_SCALARS];
+                v2.push(h0 + n0 + s0);
+                en.push(h0 * 0.5 - s0);
+            }
+            let mut logit = Vec::with_capacity(real_kids);
+            let mut value = Vec::with_capacity(real_kids);
+            for &ki in &kid[..real_kids] {
+                let lr = (ki / per_row) as usize;
+                let slot = (ki % per_row) as f32 * 0.0001;
+                logit.push(v2[lr] + slot);
+                value.push(en[lr] - slot);
+            }
+            (logit, value, v2, en)
+        };
+
+        // Single-shot reference.
+        let mut sc_ref = RunScratch::default();
+        sc_ref.out_h = row_trunks.clone();
+        let (_, _) = prepare_t2_indices(&b, true, &mut sc_ref).unwrap();
+        materialize_t2_h(&b, c, true, &mut sc_ref);
+        let (want_lg, want_val, want_v2, want_en) = eval_t2(
+            n2,
+            b.kids_flat.len(),
+            &sc_ref.h,
+            &sc_ref.hidx,
+            &b.nidx,
+            &b.nscal,
+            &sc_ref.kid,
+        );
+
+        // Chunked across tight row, kid, and trunk limits -> must be 100% bit-exact.
+        for &(max_rows, max_kids, max_trunks) in &[(16, 512, 16), (64, 40, 64), (32, 200, 5)] {
+            let chunks = plan_t2_chunks(&b, max_rows, max_kids, max_trunks).expect("chunkable");
+            assert!(chunks.len() > 1, "expected multi-chunk split");
+            let mut sc = RunScratch::default();
+            sc.out_h = row_trunks.clone();
+            let mut got_lg = vec![0.0f32; b.kids_flat.len()];
+            let mut got_val = vec![0.0f32; b.kids_flat.len()];
+            let mut got_v2 = vec![0.0f32; n2];
+            let mut got_en = vec![0.0f32; n2];
+            for (r0, r1, k0, k1) in chunks {
+                let (c_nh, c_t, c_k1) = prepare_t2_range_indices(&b, r0, r1, k0, true, &mut sc);
+                assert_eq!(c_k1, k1);
+                assert!(r1 - r0 <= max_rows);
+                assert!(c_t <= max_kids);
+                assert!(c_nh <= max_trunks);
+                materialize_t2_h(&b, c, true, &mut sc);
+                let (cl, cv, cv2, cen) = eval_t2(
+                    r1 - r0,
+                    k1 - k0,
+                    &sc.h,
+                    &sc.hidx,
+                    &b.nidx[r0 * MAX_ACTIVE..r1 * MAX_ACTIVE],
+                    &b.nscal[r0 * N_SCALARS..r1 * N_SCALARS],
+                    &sc.kid,
+                );
+                got_lg[k0..k1].copy_from_slice(&cl);
+                got_val[k0..k1].copy_from_slice(&cv);
+                got_v2[r0..r1].copy_from_slice(&cv2);
+                got_en[r0..r1].copy_from_slice(&cen);
+            }
+            assert_eq!(
+                got_lg.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                want_lg.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                got_val.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                want_val.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                got_v2.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                want_v2.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                got_en.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                want_en.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+            );
+        }
+
+        // Single row exceeding max_kids returns None (signals graceful plain fallback).
+        assert!(plan_t2_chunks(&b, 16, 4, 16).is_none());
+    }
+
+    #[test]
+    fn single_session_micro_gather_and_early_busy_release() {
+        let q = Arc::new(Queue::default());
+        q.sessions.store(1, Relaxed);
+        let batches = Arc::new(AtomicUsize::new(0));
+        let max_batch_jobs = Arc::new(AtomicUsize::new(0));
+
+        let qc = q.clone();
+        let bc = batches.clone();
+        let mb = max_batch_jobs.clone();
+        let single_us = 2_000u64;
+        let runner_h = spawn(move || {
+            let mut jobs = Vec::new();
+            let mut sizes = Vec::new();
+            let mut txs = Vec::new();
+            let mut recycled = Vec::new();
+            let mut all = Batch::default();
+            let mut scratch = RunScratch::default();
+            while pop_batch_from_queue_with(&qc, &mut jobs, single_us) {
+                let enq0 = qc.enq_rows.load(Relaxed);
+                bc.fetch_add(1, Relaxed);
+                mb.fetch_max(jobs.len(), Relaxed);
+                merge_jobs(&mut jobs, &mut sizes, &mut txs, &mut recycled, &mut all);
+                let n2 = all.n2();
+                let nk = all.kids_flat.len();
+                scratch.out_v1.clear();
+                scratch.out_h.clear();
+                scratch.out_logit.resize(nk, 0.5);
+                scratch.out_value.resize(nk, 0.25);
+                scratch.out_v2.resize(n2, 0.0);
+                scratch.out_energy.resize(n2, 0.0);
+                for i in 0..n2 {
+                    scratch.out_v2[i] = all.nscal[i * N_SCALARS];
+                    scratch.out_energy[i] = -all.nscal[i * N_SCALARS];
+                }
+                all.trunk.clear();
+                // Release q.busy BEFORE split_outputs (matching production runner).
+                finish_batch_on_queue(&qc, enq0);
+                split_outputs(&all, &mut scratch, &sizes, &mut txs, &mut recycled);
+            }
+        });
+
+        // 4 concurrent workers each submitting 4 rows (16 total == min adaptive target 16)
+        // synchronized at a barrier so single-session micro-gather batches them together.
+        let bar = Arc::new(Barrier::new(4));
+        let mut ws = Vec::new();
+        for wid in 0..4usize {
+            let qc = q.clone();
+            let bc = bar.clone();
+            ws.push(spawn(move || {
+                for it in 0..10usize {
+                    bc.wait();
+                    let BatchBundle { mut batch, out } = take_bundle();
+                    batch.clear();
+                    for r in 0..4 {
+                        batch.nidx.extend(repeat_n(0i32, MAX_ACTIVE));
+                        let mut nsc = [0f32; N_SCALARS];
+                        nsc[0] = (wid * 100 + it * 10 + r) as f32;
+                        batch.nscal.extend_from_slice(&nsc);
+                        batch.kids_flat.push(1);
+                        batch.kids_len.push(1);
+                    }
+                    let sl = enqueue_on_with(&qc, batch, out, single_us);
+                    let o = sl.recv().expect("recv ok");
+                    assert_eq!(o.v2.len(), 4);
+                    for r in 0..4 {
+                        assert_eq!(o.v2[r].to_bits(), ((wid * 100 + it * 10 + r) as f32).to_bits());
+                    }
+                }
+            }));
+        }
+        for w in ws {
+            w.join().unwrap();
+        }
+
+        // Also verify a lone 1-row submit completes cleanly via single_us timeout (no hang).
+        let BatchBundle { mut batch, out } = take_bundle();
+        batch.clear();
+        batch.nidx.extend(repeat_n(0i32, MAX_ACTIVE));
+        let mut nsc = [0f32; N_SCALARS];
+        nsc[0] = 999.0;
+        batch.nscal.extend_from_slice(&nsc);
+        batch.kids_flat.push(1);
+        batch.kids_len.push(1);
+        let sl = enqueue_on_with(&q, batch, out, single_us);
+        let o = sl.recv().expect("lone submit ok");
+        assert_eq!(o.v2, [999.0]);
+
+        {
+            let _g = q.q.lock().unwrap();
+            q.closed.store(true, Release);
+        }
+        q.cv.notify_all();
+        runner_h.join().unwrap();
+        assert!(
+            max_batch_jobs.load(Relaxed) >= 2,
+            "single-session micro-gather should batch concurrent submits"
+        );
+        assert!(batches.load(Relaxed) < 41);
+    }
+
+    #[test]
+    fn lazy_plain_sessions_state_and_error_handling() {
+        let cfg = PlainSessionCfg {
+            dir: PathBuf::from("/nonexistent_lattice_ort_test_dir"),
+            ep: "cpu".to_string(),
+            fp16: false,
+            c: 96,
+            gather: true,
+            build_mu: Arc::new(Mutex::new(())),
+        };
+        let mut plain = PlainSessions::lazy(cfg);
+        assert!(plain.s1.is_none());
+        assert!(plain.s2.is_none());
+        // Lazily invoking s1/s2 on a missing path returns Err cleanly without panicking.
+        assert!(plain.s1().is_err());
+        assert!(plain.s2().is_err());
+        assert!(plain.s1.is_none());
+        assert!(plain.s2.is_none());
     }
 
     #[test]
