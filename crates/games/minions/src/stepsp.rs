@@ -25,12 +25,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
 
-use anyhow::{anyhow, Result};
-use rand::SeedableRng;
+use anyhow::{anyhow, Error, Result};
+use playground_core::{Game, Outcome};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+use serde_json::{json, Value};
 
 use crate::bfs::{Evaluator, Params, SearchStats, Tree};
 use crate::game::{Minions, MinionsState};
 use crate::lattice_ui::board_hex;
+use crate::selfplay::random_opening;
 use crate::steps::{Stage, StepState, View, MAX_ACTIVE, N_SCALARS};
 
 pub const REC_BYTES: usize = 16 + 2 * crate::steps::MAX_ACTIVE + 4 * crate::steps::N_SCALARS; // 272 at 7x7
@@ -1997,13 +2001,11 @@ pub fn play_match(
     opening_decay: f32,
     seed: u64,
     threads: usize,
-) -> anyhow::Result<(f64, [u32; 3])> {
-    use playground_core::{Game, Outcome};
-    use rand::Rng;
-    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+) -> Result<(f64, [u32; 3])> {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
     // MATCH_MONEY_JITTER=J (user 2026-11-13: randomize the cash too): each pair's even bid is moved by a uniform
     // integer in [-J, J] dollars (the same for both seat orders, so the pair stays balanced).
-    let jitter: i16 = std::env::var("MATCH_MONEY_JITTER").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let jitter: i16 = env::var("MATCH_MONEY_JITTER").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let jitters: Vec<i16> = (0..pairs).map(|_| if jitter > 0 { rng.gen_range(-jitter..=jitter) } else { 0 }).collect();
     // Starts drawn up front so results do not depend on the thread count.
     // `opening_turns` > 0: that many random turns from the standard start
@@ -2015,8 +2017,8 @@ pub fn play_match(
     // MATCH_NET_UNPAIRED=1 (user 2026-11-13): between two nets, every game gets its own opening (a pair's second
     // seat order plays a fresh one) instead of both seat orders on the same position; a match with the greedy solver
     // keeps the pairs.
-    let unpaired = std::env::var("MATCH_NET_UNPAIRED").is_ok_and(|v| v == "1") && !a.solver && !b.solver;
-    let mut mk_start = |i: usize| -> (Option<crate::game::MinionsState>, u64) {
+    let unpaired = env::var("MATCH_NET_UNPAIRED").is_ok_and(|v| v == "1") && !a.solver && !b.solver;
+    let mut mk_start = |i: usize| -> (Option<MinionsState>, u64) {
         {
             if let Some(fixed) = MATCH_STARTS.get() {
                 return (Some(fixed[i % fixed.len()].clone()), rng.gen());
@@ -2038,15 +2040,13 @@ pub fn play_match(
                     None => short_opening(opening_turns, handicap, &mut rng),
                 })
             } else {
-                (opening_max != 0).then(|| {
-                    crate::selfplay::random_opening(opening_max, opening_decay, &mut rng).0
-                })
+                (opening_max != 0).then(|| random_opening(opening_max, opening_decay, &mut rng).0)
             };
             (start, rng.gen())
         }
     };
-    let starts: Vec<(Option<crate::game::MinionsState>, u64)> = (0..pairs).map(&mut mk_start).collect();
-    let starts2: Vec<(Option<crate::game::MinionsState>, u64)> =
+    let starts: Vec<(Option<MinionsState>, u64)> = (0..pairs).map(&mut mk_start).collect();
+    let starts2: Vec<(Option<MinionsState>, u64)> =
         if unpaired { (pairs..2 * pairs).map(&mut mk_start).collect() } else { Vec::new() };
     let bids_log: Mutex<Vec<i16>> = Mutex::new(Vec::new());
     // Per-pair cached bid so paired games (`!unpaired`) compute `even_bid` / `player_bid` once, not twice.
@@ -2058,7 +2058,7 @@ pub fn play_match(
     let serial = env::var("STEPS_PAIR_SERIAL").is_ok_and(|v| v == "1");
     // Per pair: `[a_first=true outcome, a_first=false outcome]`.
     let pair_outcomes: Mutex<Vec<[Option<Outcome>; 2]>> = Mutex::new(vec![[None, None]; pairs]);
-    let err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    let err: Mutex<Option<Error>> = Mutex::new(None);
     let run_game = |i: usize, a_first: bool| -> Result<Outcome> {
         let (start, salt) = if unpaired && !a_first {
             &starts2[i]
@@ -2120,7 +2120,7 @@ pub fn play_match(
             }
         };
         let mut turns = 0;
-        let mut log: Vec<serde_json::Value> = Vec::new();
+        let mut log: Vec<Value> = Vec::new();
         while !Minions::outcome(&real).is_terminal() && turns < 200 {
             let a_moves = (real.side == 0) == a_first;
             let p = if a_moves { a } else { b };
@@ -2147,7 +2147,7 @@ pub fn play_match(
                     let (nx, sr) = p.turn_logged(&real, t_salt)?;
                     (nx, sr, None)
                 };
-                log.push(serde_json::json!({
+                log.push(json!({
                     "pos": board_hex(&real),
                     "turn": real.turn,
                     "side": real.side,
@@ -2172,7 +2172,7 @@ pub fn play_match(
         let res = Minions::outcome(&real);
         if let Some(m) = MATCH_LOG.get() {
             let mut g = m.lock().unwrap();
-            let line = serde_json::json!({
+            let line = json!({
                 "pair": i,
                 "a_first": a_first,
                 "a": g.1,
