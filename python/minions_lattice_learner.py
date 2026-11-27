@@ -39,6 +39,7 @@ import json
 import os
 import sys
 import time
+import zlib
 
 import numpy as np
 
@@ -176,23 +177,81 @@ LOAD_T2_RANKS = None
 KTH_BIRTHS = 8
 KTH_DTYPE = np.dtype([("t", "<f2", (KTH_BIRTHS, 3))])
 LOAD_T2_KTH = None
+# Per-dir record origins from the last load_t2 call: list of (dir_path, count_or_idx_array) for --hash-holdout.
+LOAD_T2_ORIGIN = []
+# Per-dir group counts from the last load_energy call: list of (dir_path, group_count) for --hash-holdout.
+LOAD_ENERGY_GROUP_DIRS = []
+
+
+def hash_holdout_mask(dir_items, holdout_every):
+    """Per-record deterministic holdout mask via CRC32 of '{basename(dir)}:{local_idx}'.
+    dir_items: sequence of (dir_path, count_or_idx_array) in exact concatenation order.
+    Invariant to adding or dropping other directories from the sliding window."""
+    parts = []
+    for d, item in dir_items:
+        base = os.path.basename(os.path.normpath(d))
+        if isinstance(item, (int, np.integer)):
+            cnt = int(item)
+            if cnt <= 0:
+                continue
+            if holdout_every <= 0:
+                parts.append(np.zeros(cnt, dtype=bool))
+            else:
+                parts.append(
+                    np.fromiter(
+                        ((zlib.crc32(f"{base}:{i}".encode()) % holdout_every) == 0 for i in range(cnt)),
+                        dtype=bool,
+                        count=cnt,
+                    )
+                )
+        else:
+            n = len(item)
+            if n == 0:
+                continue
+            if holdout_every <= 0:
+                parts.append(np.zeros(n, dtype=bool))
+            else:
+                parts.append(
+                    np.fromiter(
+                        ((zlib.crc32(f"{base}:{int(i)}".encode()) % holdout_every) == 0 for i in item),
+                        dtype=bool,
+                        count=n,
+                    )
+                )
+    return np.concatenate(parts) if parts else np.zeros(0, dtype=bool)
+
+
+def _t1_dir_counts(dirs):
+    """Read 16-byte MSTP headers for each dir's t1/chunk_*.bin to recover exact per-dir raw record counts."""
+    out = []
+    for d in dirs:
+        tot = 0
+        for f in sorted(glob.glob(os.path.join(d, "t1", "chunk_*.bin"))):
+            with open(f, "rb") as fh:
+                head = fh.read(16)
+            assert head[:4] == b"MSTP", f
+            _, count, _ = np.frombuffer(head[4:], "<u4")
+            tot += int(count)
+        out.append((d, tot))
+    return out
 
 
 def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False):
     """Records and kids from each dir's `sub` (t2/, t2m/: rooted records
     with mean targets, t2b/: back-filled from tier 1); with `old`, only chunks with `.old` side files
     (--teacher-view) and those too."""
-    global LOAD_T2_HARVESTED, LOAD_T2_RANKS, LOAD_T2_KTH
+    global LOAD_T2_HARVESTED, LOAD_T2_RANKS, LOAD_T2_KTH, LOAD_T2_ORIGIN
     # A comma list (e.g. "t2,t2b") reads each; dirs without one skip it.
-    paths = [p for d in dirs for sb in sub.split(",") for p in sorted(glob.glob(os.path.join(d, sb, "chunk_*.bin")))]
+    path_dirs = [(d, p) for d in dirs for sb in sub.split(",") for p in sorted(glob.glob(os.path.join(d, sb, "chunk_*.bin")))]
     if old:
-        paths = [p for p in paths if os.path.exists(p[:-4] + ".old")]
-    if not min_turns and paths:
+        path_dirs = [(d, p) for d, p in path_dirs if os.path.exists(p[:-4] + ".old")]
+    if not min_turns and path_dirs:
         # Fast pre-allocated readinto path: single allocation for recs/kids, no double-copy concatenate.
         meta = []
         tot_r = tot_k = 0
         any_rank = any_kth = False
-        for p in paths:
+        dir_counts = []
+        for d, p in path_dirs:
             nr = _read_header(p, b"MLT2", T2_DTYPE.itemsize)
             nk = _read_header(p[:-4] + ".kids", b"MLTK", KID_DTYPE.itemsize)
             rk = p[:-4] + ".rank"
@@ -208,6 +267,10 @@ def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False):
             if old:
                 assert _read_header(p[:-4] + ".old", b"MLTO", OLD_DTYPE.itemsize) == nr, p
             meta.append((p, nr, nk, os.path.basename(os.path.dirname(p)) == "t2h", has_rk, has_kt))
+            if dir_counts and dir_counts[-1][0] == d:
+                dir_counts[-1][1] += nr
+            else:
+                dir_counts.append([d, nr])
             tot_r += nr
             tot_k += nk
         recs = np.empty(tot_r, T2_DTYPE)
@@ -239,14 +302,20 @@ def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False):
         LOAD_T2_HARVESTED = harv
         LOAD_T2_KTH = kths
         LOAD_T2_RANKS = ranks
+        LOAD_T2_ORIGIN = [(d, cnt) for d, cnt in dir_counts]
         if old:
             return recs, kids, olds
         return recs, kids
-    recs, kids, olds, harv, ranks, kths = [], [], [], [], [], []
-    for p in paths:
+    recs, kids, olds, harv, ranks, kths, origins = [], [], [], [], [], [], []
+    dir_local_off = {}
+    for d, p in path_dirs:
         r = read_chunk(p, b"MLT2", T2_DTYPE)
         k = read_chunk(p[:-4] + ".kids", b"MLTK", KID_DTYPE)
         assert int(r["kids"].sum()) == len(k), p
+        orig_nr = len(r)
+        off_d = dir_local_off.get(d, 0)
+        dir_local_off[d] = off_d + orig_nr
+        local_idx = np.arange(off_d, off_d + orig_nr, dtype=np.int64)
         if min_turns and os.path.basename(os.path.dirname(p)) == "t2h":
             # Harvested records: the number of turns behind the value sits in
             # each kid's pad high byte (lattice-gen kid_tag2); keep those with
@@ -255,6 +324,7 @@ def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False):
             off = np.cumsum(nk) - nk
             keep = (k["pad"][off].astype(np.int64) >> 8) >= min_turns
             r, k = r[keep], k[np.repeat(keep, nk)]
+            local_idx = local_idx[keep]
         if drop_t2h_kids and os.path.basename(os.path.dirname(p)) == "t2h":
             # Harvested kid targets off: those records train node values only.
             k = k.copy()
@@ -275,12 +345,14 @@ def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False):
             kths.append(None)
         recs.append(r)
         kids.append(k)
+        origins.append((d, local_idx))
         harv.append(np.full(len(r), os.path.basename(os.path.dirname(p)) == "t2h"))
         if old:
             o = read_chunk(p[:-4] + ".old", b"MLTO", OLD_DTYPE)
             assert len(o) == len(r), p
             olds.append(o)
     LOAD_T2_HARVESTED = np.concatenate(harv) if harv else np.zeros(0, bool)
+    LOAD_T2_ORIGIN = origins
     LOAD_T2_KTH = None
     if any(x is not None for x in kths):
         LOAD_T2_KTH = np.concatenate([x if x is not None else np.full((len(kk_), KTH_BIRTHS, 3), np.nan, np.float16) for x, kk_ in zip(kths, kids)])
@@ -1187,6 +1259,7 @@ class T2Set:
         _mask_inactive_(self.nact, self.nn)
         self.nscal = t(recs["nscal"], np.float32)
         self.q = t(recs["q"], np.float32)
+        self.rec_n = t(recs["n"], np.float32)
         self.nkids = t(recs["kids"], np.int64)
         self.off = torch.cumsum(self.nkids, 0) - self.nkids
         # Per-kid indices as int32 (widened per batch): large-tree data has 40M+ kids (2026-10-26: int64 OOMed).
@@ -1261,13 +1334,21 @@ def vloss(logit, y):
         return F.binary_cross_entropy_with_logits(logit, y)
 
 
-def masked_bce(logit, y, m):
+def masked_bce(logit, y, m, vis=None, visit_n0=0.0):
     if not bool(m.any()):
         return logit.float().sum() * 0.0
-    return vloss(logit[m], y[m])
+    if visit_n0 <= 0.0 or vis is None:
+        return vloss(logit[m], y[m])
+    with _fp32():
+        per = vloss_elem(logit[m], y[m])
+        n = vis[m].float().clamp(min=0.0)
+        w = n / (n + visit_n0)
+        w_mean = w.mean()
+        w = torch.where(w_mean > 1e-6, w / w_mean.clamp(min=1e-6), torch.ones_like(w))
+        return (per * w).mean()
 
 
-def losses(trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=None, aux=None, rank=None):
+def losses(trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=None, aux=None, rank=None, node_visit_n0=0.0):
     with torch.set_grad_enabled(grad_trunk and torch.is_grad_enabled()):
         rx = ds.rx(idx)
         h = trunk.forward_trunk(rx) if hasattr(trunk, "forward_trunk") else trunk(rx)[0]
@@ -1344,7 +1425,7 @@ def losses(trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=None, aux=No
         km, qm = ds.kqok[kid], ds.qok[idx]
         kq = ds.kq[kid]
         l_val = masked_bce(vl, kq, km)
-        l_node = masked_bce(v, ds.q[idx], qm)
+        l_node = masked_bce(v, ds.q[idx], qm, vis=ds.rec_n[idx], visit_n0=node_visit_n0)
     if cdf2 is not None and aux is not None:
         aux["cdf2"], aux["cdf2_cover"] = cdf2_terms(cdf2, t2, rec_of, flat, kq, km,
                                                     kth=ds.kth[kid] if getattr(ds, "kth", None) is not None else None)
@@ -1373,31 +1454,55 @@ def vloss_elem(logit, y):
         return F.binary_cross_entropy_with_logits(logit, y, reduction="none")
 
 
-def t1_loss_from_logit(logit, ys, idx, out=None, has_out=None, outcome_weight=0.0, fast_out=None):
+def t1_loss_from_logit(logit, ys, idx, out=None, has_out=None, outcome_weight=0.0, fast_out=None, vis=None, visit_n0=0.0):
     with _fp32():
+        use_vw = visit_n0 > 0.0 and vis is not None
+        if not use_vw:
+            if outcome_weight <= 0.0 or out is None or has_out is None:
+                return vloss(logit, ys[idx])
+            m = has_out[idx]
+            lo = vloss_elem(logit, out[idx])
+            if fast_out is None:
+                ls = vloss_elem(logit, ys[idx])
+                return torch.where(m, (1.0 - outcome_weight) * ls + outcome_weight * lo, ls).mean()
+            fo = fast_out[idx]
+            if not bool(fo.any()):
+                ls = vloss_elem(logit, ys[idx])
+                return torch.where(m, (1.0 - outcome_weight) * ls + outcome_weight * lo, ls).mean()
+            # Fast-PCR sentinel rows (visits == 0 & has_out): train ONLY on real outcome `lo` (never `ys[idx]`,
+            # masking `ys_b` so even non-finite/garbage `ys` on `fo` rows produces zero gradient leakage).
+            # Weight is `outcome_weight * lo` (exact 1.0 at ow=1.0; matches full turns' outcome weight at 0 < ow < 1).
+            ys_b = torch.where(fo, out[idx], ys[idx])
+            ls = vloss_elem(logit, ys_b)
+            reg = torch.where(m, (1.0 - outcome_weight) * ls + outcome_weight * lo, ls)
+            return torch.where(fo, outcome_weight * lo, reg).mean()
+        # Visit-precision weighted path: w = n / (n + n0), mean-normalized -> 1.0x batch loss scale (strictly proper).
+        n = vis[idx].float().clamp(min=0.0)
         if outcome_weight <= 0.0 or out is None or has_out is None:
-            return vloss(logit, ys[idx])
-        m = has_out[idx]
-        lo = vloss_elem(logit, out[idx])
-        if fast_out is None:
-            ls = vloss_elem(logit, ys[idx])
-            return torch.where(m, (1.0 - outcome_weight) * ls + outcome_weight * lo, ls).mean()
-        fo = fast_out[idx]
-        if not bool(fo.any()):
-            ls = vloss_elem(logit, ys[idx])
-            return torch.where(m, (1.0 - outcome_weight) * ls + outcome_weight * lo, ls).mean()
-        # Fast-PCR sentinel rows (visits == 0 & has_out): train ONLY on real outcome `lo` (never `ys[idx]`,
-        # masking `ys_b` so even non-finite/garbage `ys` on `fo` rows produces zero gradient leakage).
-        # Weight is `outcome_weight * lo` (exact 1.0 at ow=1.0; matches full turns' outcome weight at 0 < ow < 1).
-        ys_b = torch.where(fo, out[idx], ys[idx])
-        ls = vloss_elem(logit, ys_b)
-        reg = torch.where(m, (1.0 - outcome_weight) * ls + outcome_weight * lo, ls)
-        return torch.where(fo, outcome_weight * lo, reg).mean()
+            per = vloss_elem(logit, ys[idx])
+            w = n / (n + visit_n0)
+        else:
+            m = has_out[idx]
+            lo = vloss_elem(logit, out[idx])
+            fo = fast_out[idx] if fast_out is not None else None
+            if fo is not None and bool(fo.any()):
+                ys_b = torch.where(fo, out[idx], ys[idx])
+                ls = vloss_elem(logit, ys_b)
+                reg = torch.where(m, (1.0 - outcome_weight) * ls + outcome_weight * lo, ls)
+                per = torch.where(fo, outcome_weight * lo, reg)
+                w = torch.where(fo, torch.ones_like(n), n / (n + visit_n0))
+            else:
+                ls = vloss_elem(logit, ys[idx])
+                per = torch.where(m, (1.0 - outcome_weight) * ls + outcome_weight * lo, ls)
+                w = n / (n + visit_n0)
+        w_mean = w.mean()
+        w = torch.where(w_mean > 1e-6, w / w_mean.clamp(min=1e-6), torch.ones_like(w))
+        return (per * w).mean()
 
 
-def t1_loss(net, xs, ys, idx, out=None, has_out=None, outcome_weight=0.0, fast_out=None):
+def t1_loss(net, xs, ys, idx, out=None, has_out=None, outcome_weight=0.0, fast_out=None, vis=None, visit_n0=0.0):
     logit = net(xs.dense(idx))
-    return t1_loss_from_logit(logit, ys, idx, out, has_out, outcome_weight, fast_out=fast_out)
+    return t1_loss_from_logit(logit, ys, idx, out, has_out, outcome_weight, fast_out=fast_out, vis=vis, visit_n0=visit_n0)
 
 
 class RootValue(nn.Module):
@@ -1456,6 +1561,9 @@ class CdfHead(nn.Module):
         return self.fc2(F.relu(self.fc1(y)))
 
 
+SH4_CLAMP = 8.0
+
+
 def sh4_g(o, lt):
     """The standard-normal argument of a sinh-arcsinh distribution on the
     logit scale at logit thresholds lt: o[..., :4] = location, log scale,
@@ -1464,7 +1572,7 @@ def sh4_g(o, lt):
         o = o.float()
         mu, s = o[..., 0:1], torch.exp(o[..., 1:2].clamp(-4, 3))
         eps, d = o[..., 2:3].clamp(-5, 5), torch.exp(o[..., 3:4].clamp(-2, 2))
-        return torch.sinh((d * torch.asinh((lt - mu) / s) - eps).clamp(-8, 8))
+        return torch.sinh((d * torch.asinh((lt - mu) / s) - eps).clamp(-SH4_CLAMP, SH4_CLAMP))
 
 
 def sh4_bce(o, y):
@@ -1650,23 +1758,26 @@ def cdf_loss(trunk, head, xs, ys, idx, x=None):
 
 
 def load_energy(dirs):
-    paths = [p for d in dirs for p in sorted(glob.glob(os.path.join(d, "t1e", "chunk_*.bin")))]
-    if not paths:
+    global LOAD_ENERGY_GROUP_DIRS
+    path_dirs = [(d, p) for d in dirs for p in sorted(glob.glob(os.path.join(d, "t1e", "chunk_*.bin")))]
+    if not path_dirs:
+        LOAD_ENERGY_GROUP_DIRS = []
         return np.zeros(0, E_DTYPE)
     meta = []
     tot = 0
-    for p in paths:
+    for d, p in path_dirs:
         with open(p, "rb") as f:
             head = f.read(16)
         assert head[:4] == b"MLTE", (p, head[:4])
         count, rec = np.frombuffer(head[8:16], "<u4")
         count, rec = int(count), int(rec)
         assert rec in (E_DTYPE.itemsize, E_DTYPE_V1.itemsize), (p, rec)
-        meta.append((p, count, rec))
+        meta.append((d, p, count, rec))
         tot += count
     out = np.empty(tot, E_DTYPE)
     pos = 0
-    for p, count, rec in meta:
+    dir_groups = []
+    for d, p, count, rec in meta:
         if count == 0:
             continue
         sl = out[pos : pos + count]
@@ -1678,7 +1789,13 @@ def load_energy(dirs):
             for k in E_DTYPE_V1.names:
                 sl[k] = tmp[k]
             sl["q"] = sl["sv"] = sl["prior"] = np.nan
+        ng_chunk = int((sl["kind"] == 0).sum())
+        if dir_groups and dir_groups[-1][0] == d:
+            dir_groups[-1][1] += ng_chunk
+        else:
+            dir_groups.append([d, ng_chunk])
         pos += count
+    LOAD_ENERGY_GROUP_DIRS = [(d, cnt) for d, cnt in dir_groups]
     return out
 
 
@@ -1712,15 +1829,20 @@ def select_energy_dirs(dirs, max_gens):
     return elig[-max_gens:], elig
 
 
-def root_groups(recs, min_visits):
+def root_groups(recs, min_visits, return_mask=False):
     """Only the energy groups whose children's visits total at least
     `min_visits` (searched roots; interior turns under ~256 visits have one
     visit per child under progressive widening: uniform targets)."""
     if min_visits <= 0 or len(recs) == 0:
+        if return_mask:
+            ng = int((recs["kind"] == 0).sum()) if len(recs) else 0
+            return recs, np.ones(ng, dtype=bool)
         return recs
     kind = recs["kind"]
     starts = np.flatnonzero(kind == 0)
     if len(starts) == 0:
+        if return_mask:
+            return recs[:0], np.zeros(0, dtype=bool)
         return recs[:0]
     first = int(starts[0])
     k_tail = kind[first:]
@@ -1729,13 +1851,14 @@ def root_groups(recs, min_visits):
     tot = np.add.reduceat(v, starts - first)
     keep_g = tot >= min_visits
     if first == 0 and bool(keep_g.all()):
-        return recs
+        return (recs, keep_g) if return_mask else recs
     if not bool(keep_g.any()):
-        return recs[:0]
+        return (recs[:0], keep_g) if return_mask else recs[:0]
     lens = np.empty(len(starts), dtype=np.int64)
     lens[:-1] = starts[1:] - starts[:-1]
     lens[-1] = len(recs) - starts[-1]
-    return recs[first:][np.repeat(keep_g, lens)]
+    out = recs[first:][np.repeat(keep_g, lens)]
+    return (out, keep_g) if return_mask else out
 
 
 class ESet:
@@ -1824,7 +1947,16 @@ class ESet:
         return self.x_cpu(r)
 
 
-ENERGY_TARGET = {"kind": "visits", "tau": 0.02, "cq_visit": 50.0, "cq_scale": 0.1, "rng": np.random.default_rng(0)}
+ENERGY_TARGET = {
+    "kind": "visits",
+    "tau": 0.02,
+    "cq_visit": 50.0,
+    "cq_scale": 0.1,
+    "rng": np.random.default_rng(0),
+    "strat_top": 0,
+    "pair_rel": False,
+    "l2": 0.0,
+}
 
 
 def energy_targets(es, rows, grp, n_groups):
@@ -1885,6 +2017,7 @@ def _energy_subset_batch(es, g_cpu, kind, rng):
     q_np = es.q_cpu_np
     kept_g, counts, nvers, rows_parts = [], [], [], []
     is_pair = kind == "pairwise_ver"
+    strat_top = int(ENERGY_TARGET.get("strat_top", 0))
     for gi in g_list:
         nk = int(nk_np[gi])
         if nk < 2:
@@ -1898,7 +2031,18 @@ def _energy_subset_batch(es, g_cpu, kind, rng):
         if len(vi) < 2:
             continue
         if is_pair and len(vi) > 96:
-            vi = rng.choice(vi, size=96, replace=False)
+            if strat_top > 0:
+                k_top = min(strat_top, 96)
+                # Top-K verified kids by descending visits (deterministic ascending row-index tie-break)
+                # plus uniform random coverage from the remaining verified kids.
+                vi_sorted = vi[np.lexsort((vi, -v_np[vi]))]
+                if k_top < 96:
+                    vi_rem = rng.choice(vi_sorted[k_top:], size=96 - k_top, replace=False)
+                    vi = np.concatenate([vi_sorted[:k_top], vi_rem])
+                else:
+                    vi = vi_sorted[:96]
+            else:
+                vi = rng.choice(vi, size=96, replace=False)
         q_vi = q_np[vi]
         if is_pair and float(q_vi.max() - q_vi.min()) <= 0.015:
             continue
@@ -2065,6 +2209,7 @@ def energy_loss(trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale
             with ctx():
                 e = t2.forward_energy(h_in, grp_dev, planes, scal, detach=detach_body)
             with _fp32():
+                energy_l2 = float(ENERGY_TARGET.get("l2", 0.0))
                 if kind == "boltz_ver_neg":
                     is_neg_np = np.empty(len(rows_cpu), dtype=np.float32)
                     lo = 0
@@ -2077,31 +2222,51 @@ def energy_loss(trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale
                     lp = group_log_softmax(e, grp_dev, b - a)
                     tgt = torch.exp(group_log_softmax(q_sub / ENERGY_TARGET["tau"], grp_dev, b - a))
                     c_ce = -(tgt * lp).sum() / ng
+                    if energy_l2 > 0.0:
+                        e_all = e.float()
+                        l2_sum = e_all.new_tensor(0.0)
+                        lo = 0
+                        for cnt_k, nv_k in zip(counts[a:b], nvers[a:b]):
+                            l2_sum = l2_sum + e_all[lo : lo + nv_k].pow(2).mean()
+                            lo += cnt_k
+                        c_ce = c_ce + (energy_l2 * l2_sum) / ng
                     c_hf = -(tgt * torch.log(tgt.clamp(min=1e-9))).sum() / ng
                 elif kind == "pairwise_ver":
+                    pair_rel = bool(ENERGY_TARGET.get("pair_rel", False))
                     q_all = es.q[rows_dev].float()
                     e_all = e.float()
+                    tau2_all = (0.032 / (es.visits[rows_dev].float() - 1.0).clamp(min=1.0).pow(0.53)) if pair_rel else None
                     c_ce = e_all.new_tensor(0.0)
                     lo = 0
                     for cnt_k, nv_k in zip(counts[a:b], nvers[a:b]):
                         hi = lo + cnt_k
                         eg = e_all[lo:hi]
                         qg = q_all[lo:hi]
+                        tg = tau2_all[lo:hi] if pair_rel else None
                         lo = hi
                         qv, ev = qg[:nv_k], eg[:nv_k]
                         dq = qv[:, None] - qv[None, :]
                         de = ev[:, None] - ev[None, :]
-                        w = torch.where(dq > 0.015, dq, 0.0)
+                        if pair_rel:
+                            tv = tg[:nv_k]
+                            w = torch.where(dq > 0.015, dq / torch.sqrt(tv[:, None] + tv[None, :] + 0.0016), 0.0)
+                        else:
+                            w = torch.where(dq > 0.015, dq, 0.0)
                         loss_vv = (w * F.softplus(-de)).sum() / w.sum().clamp(min=1e-6)
                         if nv_k < cnt_k:
                             dq2 = qv[:, None] - qg[nv_k:][None, :]
                             de2 = ev[:, None] - eg[nv_k:][None, :]
-                            w2 = torch.where(dq2 > 0.04, dq2, 0.0)
+                            if pair_rel:
+                                w2 = torch.where(dq2 > 0.04, dq2 / torch.sqrt(tv[:, None] + tg[nv_k:][None, :] + 0.0016), 0.0)
+                            else:
+                                w2 = torch.where(dq2 > 0.04, dq2, 0.0)
                             w2_sum = w2.sum()
                             loss_vu = (w2 * F.softplus(-de2)).sum() / w2_sum.clamp(min=1e-6)
                             lg_k = torch.where(w2_sum > 0, 0.7 * loss_vv + 0.3 * loss_vu, loss_vv)
                         else:
                             lg_k = loss_vv
+                        if energy_l2 > 0.0:
+                            lg_k = lg_k + energy_l2 * ev.pow(2).mean()
                         c_ce = c_ce + lg_k
                     c_ce = c_ce / ng
                     c_hf = e_all.new_tensor(0.0)
@@ -2109,6 +2274,8 @@ def energy_loss(trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale
                     lp = group_log_softmax(e, grp_dev, b - a)
                     tgt = energy_targets(es, rows_dev, grp_dev, b - a)
                     c_ce = -(tgt * lp).sum() / ng
+                    if energy_l2 > 0.0:
+                        c_ce = c_ce + energy_l2 * e.float().pow(2).mean() * ((b - a) / ng)
                     c_hf = -(tgt * torch.log(tgt.clamp(min=1e-9))).sum() / ng
             if backward_scale is not None and c_ce.requires_grad:
                 loss_chunk = backward_scale * c_ce
@@ -2262,11 +2429,16 @@ def main():
     ap.add_argument("--energy-only", action="store_true", help="train the energy head (T2Net.ehead) alone, on the energy loss, with trunk/body frozen (ehead's own BatchNorm trains and re-calibrates before save; the other outputs stay exactly as they were); steps = --epochs passes over the energy groups")
     ap.add_argument("--energy-detach", action="store_true", help="detach trunk and T2Net block features before T2Net.ehead during energy_loss (zero energy gradient into PosNet/T2Net body and zero body backward compute)")
     ap.add_argument("--energy-max-gens", type=int, default=0, help="load t1e/ energy data only from the newest K --data dirs (0 = all dirs; t1/t2 still use all --data dirs)")
+    ap.add_argument("--energy-strat-top", type=int, default=0, help="pairwise_ver: when > 0 and >96 verified kids, keep top min(K,96) by descending visits (deterministic index tie-break) + uniform random remainder up to 96 (0 = legacy uniform)")
+    ap.add_argument("--energy-pair-rel", action="store_true", help="pairwise_ver: weight each valid pair (a, b) by dq / sqrt(tau2(n_a) + tau2(n_b) + 0.04^2) where tau2(n) = 0.032 / max(n-1, 1)^0.53")
+    ap.add_argument("--energy-l2", type=float, default=0.0, help="L2 regularization weight W * e_ver.pow(2).mean() inside energy_loss (0 = off)")
     ap.add_argument("--energy-bn-recal", type=int, default=100, help="cumulative BatchNorm re-estimate batches for t2.ehead alone when --energy-only or fresh ehead under --freeze-bn (0 = off)")
     ap.add_argument("--energy-recal-kids", type=int, default=0, help="the same for the BatchNorm re-estimate (no gradients; 0 = one pass)")
     ap.add_argument("--energy-recal-batch", type=int, default=0,
                     help="energy groups per BatchNorm re-estimate pass (0 = --energy-batch); large-tree groups (~700 children) need fewer")
     ap.add_argument("--t1-min-visits", type=int, default=0, help="train tier 1 only on value targets searched at least this deep (the holdout keeps them all)")
+    ap.add_argument("--t1-visit-n0", type=float, default=0.0, help="when > 0, weight per-sample t1 loss by mean-normalized w = n / (n + n0) using t1 record visits (0 = off)")
+    ap.add_argument("--node-visit-n0", type=float, default=0.0, help="when > 0, weight per-sample t2_node loss by mean-normalized w = n / (n + n0) using t2 root visits (0 = off)")
     ap.add_argument("--t1-root-visits", type=int, default=600, help="holdout also reports tier 1 on targets at least this deep (searched roots)")
     ap.add_argument("--min-cell-support", type=int, default=1, help="prior targets only for cells where at least this many kids have visits")
     ap.add_argument("--value-weight", type=float, default=1.0, help="tier-2 child and node values")
@@ -2278,7 +2450,12 @@ def main():
     ap.add_argument("--anchor", type=float, default=0.0, help="blend the trained weights toward the starting ones: w = a * w0 + (1 - a) * w")
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--wd", type=float, default=1e-4)
+    ap.add_argument("--swa-start", type=float, default=0.0, help="when in (0, 1), uniformly average trainable model weights over steps int(F*steps)..steps and swap in before BN recal / holdout / export (0 = off; zero theta_init weight)")
+    ap.add_argument("--ema-decay", type=float, default=0.0, help="when in (0, 1), bias-corrected EMA ema/(1-D^k) starting at step 1 (zero theta_init weight), swapped in before BN recal / holdout / export (0 = off; mutually exclusive with --swa-start)")
+    ap.add_argument("--grad-clip", type=float, default=0.0, help="when > 0, clip global gradient norm per optimizer param group to this value before opt.step (0 = off)")
+    ap.add_argument("--sh4-clamp", type=float, default=8.0, help="clamp argument of sinh in sh4_g to [-C, +C] (default 8.0 = legacy exact)")
     ap.add_argument("--holdout-every", type=int, default=20)
+    ap.add_argument("--hash-holdout", action="store_true", help="assign holdout membership deterministically via crc32('{dir_basename}:{local_idx}') % holdout_every == 0 across t2, t1, and t1e (sliding-window invariant; default False = legacy idx % holdout_every == 0)")
     ap.add_argument("--export-only", action="store_true", help="export --t1/--init (or random weights) to --out")
     ap.add_argument("--t2h-share", type=float, default=0.0, help="each tier-2 batch takes this fraction from harvested (t2h/) records and the rest from the others (0: uniform over all records)")
     ap.add_argument("--t2h-prior-q", type=float, default=0.0, help="harvested prior targets = softmax(kid q / TAU) over kids with value targets (0 = their visits)")
@@ -2319,13 +2496,38 @@ def main():
         sys.exit(f"--pos-tf must be >= 0, got {args.pos_tf}")
     if args.energy_max_gens < 0:
         sys.exit(f"--energy-max-gens must be >= 0, got {args.energy_max_gens}")
+    if args.energy_strat_top < 0:
+        sys.exit(f"--energy-strat-top must be >= 0, got {args.energy_strat_top}")
+    if args.energy_l2 < 0.0:
+        sys.exit(f"--energy-l2 must be >= 0, got {args.energy_l2}")
+    if args.t1_visit_n0 < 0.0:
+        sys.exit(f"--t1-visit-n0 must be >= 0, got {args.t1_visit_n0}")
+    if args.node_visit_n0 < 0.0:
+        sys.exit(f"--node-visit-n0 must be >= 0, got {args.node_visit_n0}")
+    if not (0.0 <= args.swa_start < 1.0):
+        sys.exit(f"--swa-start must be in [0, 1), got {args.swa_start}")
+    if not (0.0 <= args.ema_decay < 1.0):
+        sys.exit(f"--ema-decay must be in [0, 1), got {args.ema_decay}")
+    if args.swa_start > 0.0 and args.ema_decay > 0.0:
+        sys.exit("cannot combine --swa-start and --ema-decay")
+    if args.grad_clip < 0.0:
+        sys.exit(f"--grad-clip must be >= 0, got {args.grad_clip}")
+    if args.sh4_clamp <= 0.0:
+        sys.exit(f"--sh4-clamp must be > 0, got {args.sh4_clamp}")
     if args.kid_move_gather and not args.lview:
         sys.exit("--kid-move-gather requires --lview")
     if args.energy_target in ("value", "boltz_ver_neg") and args.energy_tau <= 0.0:
         sys.exit(f"--energy-tau must be > 0 with --energy-target {args.energy_target}, got {args.energy_tau}")
-    globals().update(VALUE_LOSS=args.value_loss, MSE_SCALE=args.mse_scale)
+    globals().update(VALUE_LOSS=args.value_loss, MSE_SCALE=args.mse_scale, SH4_CLAMP=args.sh4_clamp)
     torch.manual_seed(args.seed)
-    ENERGY_TARGET.update(kind=args.energy_target, tau=args.energy_tau, rng=np.random.default_rng(args.seed + 1337))
+    ENERGY_TARGET.update(
+        kind=args.energy_target,
+        tau=args.energy_tau,
+        rng=np.random.default_rng(args.seed + 1337),
+        strat_top=args.energy_strat_top,
+        pair_rel=args.energy_pair_rel,
+        l2=args.energy_l2,
+    )
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     amp_mode = args.amp
     if amp_mode == "auto":
@@ -2507,6 +2709,26 @@ def main():
             extra_meta["energy_detach"] = args.energy_detach
             if args.energy_max_gens > 0:
                 extra_meta["energy_max_gens"] = args.energy_max_gens
+            if args.energy_strat_top > 0:
+                extra_meta["energy_strat_top"] = args.energy_strat_top
+            if args.energy_pair_rel:
+                extra_meta["energy_pair_rel"] = True
+            if args.energy_l2 > 0.0:
+                extra_meta["energy_l2"] = args.energy_l2
+        if args.hash_holdout:
+            extra_meta["hash_holdout"] = True
+        if args.t1_visit_n0 > 0.0:
+            extra_meta["t1_visit_n0"] = args.t1_visit_n0
+        if args.node_visit_n0 > 0.0:
+            extra_meta["node_visit_n0"] = args.node_visit_n0
+        if args.swa_start > 0.0:
+            extra_meta["swa_start"] = args.swa_start
+        if args.ema_decay > 0.0:
+            extra_meta["ema_decay"] = args.ema_decay
+        if args.grad_clip > 0.0:
+            extra_meta["grad_clip"] = args.grad_clip
+        if args.sh4_clamp != 8.0:
+            extra_meta["sh4_clamp"] = args.sh4_clamp
         if args.outcome_discount:
             extra_meta["outcome_discount"] = True
         if use_amp:
@@ -2529,6 +2751,7 @@ def main():
         recs, kids, old = load_t2(args.data, old=True)
     else:
         recs, kids = load_t2(args.data, sub=args.t2_sub, min_turns=args.t2h_min_turns, drop_t2h_kids=args.t2h_drop_kids)
+    t2_origin = list(LOAD_T2_ORIGIN)
     harvested = torch.from_numpy(LOAD_T2_HARVESTED.copy()) if len(LOAD_T2_HARVESTED) == len(recs) else torch.zeros(len(recs), dtype=torch.bool)
     if args.t2h_prior_q > 0 or args.t2h_prior_temp != 1.0:
         # Harvested (t2h/) prior targets rewritten (2026-10-26: their tier-1-visits-below targets are peaked -- 2.0
@@ -2607,14 +2830,25 @@ def main():
         )
     if args.lview:
         e_dirs, e_elig = select_energy_dirs(args.data, args.energy_max_gens)
-        es = ESet(root_groups(load_energy(e_dirs), args.energy_min_group_visits), dev)
+        e_recs_raw = load_energy(e_dirs)
+        e_group_dirs = list(LOAD_ENERGY_GROUP_DIRS)
+        e_recs, e_keep_g = root_groups(e_recs_raw, args.energy_min_group_visits, return_mask=True)
+        del e_recs_raw
+        es = ESet(e_recs, dev)
+        del e_recs
     else:
-        e_dirs, e_elig = [], []
+        e_dirs, e_elig, e_group_dirs, e_keep_g = [], [], [], None
         es = None
     hoe_cpu = tre_cpu = None
     if es is not None:
         eg_cpu = torch.arange(es.n, dtype=torch.int64)
-        hoe_cpu, tre_cpu = eg_cpu[eg_cpu % args.holdout_every == 0], eg_cpu[eg_cpu % args.holdout_every != 0]
+        if args.hash_holdout:
+            hoe_mask_np = hash_holdout_mask(e_group_dirs, args.holdout_every)[e_keep_g]
+            assert len(hoe_mask_np) == es.n, (len(hoe_mask_np), es.n)
+            hoe_mask_cpu = torch.from_numpy(hoe_mask_np)
+            hoe_cpu, tre_cpu = eg_cpu[hoe_mask_cpu], eg_cpu[~hoe_mask_cpu]
+        else:
+            hoe_cpu, tre_cpu = eg_cpu[eg_cpu % args.holdout_every == 0], eg_cpu[eg_cpu % args.holdout_every != 0]
         hoe, tre = hoe_cpu.to(dev), tre_cpu.to(dev)
         dir_note = f" from newest {len(e_dirs)}/{len(e_elig)} t1e dirs" if args.energy_max_gens > 0 else ""
         print(f"energy: {es.n} groups, {len(es.child)} children ({len(es.child) / max(es.n, 1):.1f}/group){dir_note}")
@@ -2622,12 +2856,22 @@ def main():
     dsk = None
     if args.kid_rank_sub:
         krecs, kkids = load_t2(args.data, sub=args.kid_rank_sub)
+        dsk_origin = list(LOAD_T2_ORIGIN)
         dsk = T2Set(krecs, kkids, dev, args.all_visit_targets, t2.slots)
         ik = torch.arange(dsk.n, device=dev)
-        hok, trk = ik[ik % args.holdout_every == 0], ik[ik % args.holdout_every != 0]
+        if args.hash_holdout:
+            hok_mask = torch.from_numpy(hash_holdout_mask(dsk_origin, args.holdout_every)).to(dev)
+            assert len(hok_mask) == dsk.n, (len(hok_mask), dsk.n)
+            hok, trk = ik[hok_mask], ik[~hok_mask]
+        else:
+            hok, trk = ik[ik % args.holdout_every == 0], ik[ik % args.holdout_every != 0]
         print(f"kid rank ({args.kid_rank_sub}): {dsk.n} records, {len(kkids)} kids, {dsk.kqok_frac:.3f} with targets")
     all_idx = torch.arange(ds.n, device=dev)
-    ho_mask = (all_idx % args.holdout_every) == 0
+    if args.hash_holdout:
+        ho_mask = torch.from_numpy(hash_holdout_mask(t2_origin, args.holdout_every)).to(dev)
+        assert len(ho_mask) == ds.n, (len(ho_mask), ds.n)
+    else:
+        ho_mask = (all_idx % args.holdout_every) == 0
     ho, tr = all_idx[ho_mask], all_idx[~ho_mask]
     hv = harvested.to(dev)
     tr_h, tr_o = tr[hv[tr]], tr[~hv[tr]]
@@ -2643,6 +2887,11 @@ def main():
         return tr[torch.randint(len(tr), (args.batch,), device=dev)]
     r1, _, nf1 = load_chunks([os.path.join(d, "t1") for d in args.data])
     keep = turn_records(r1)
+    t1_ho_mask_np = None
+    if args.hash_holdout:
+        t1_dc = _t1_dir_counts(args.data)
+        assert sum(c for _, c in t1_dc) == len(r1), (sum(c for _, c in t1_dc), len(r1))
+        t1_ho_mask_np = hash_holdout_mask(t1_dc, args.holdout_every)[keep]
     print(f"t1: {len(r1)} records, {keep.sum()} turn starts kept")
     r1 = r1[keep]
     xs1 = SparseSet(r1, dev)
@@ -2670,7 +2919,14 @@ def main():
             with torch.no_grad():
                 cdf.fc2.bias.copy_(torch.tensor([z.mean().item(), z.std().log().item(), 0.0, 0.0], device=dev))
     i1 = torch.arange(len(r1), device=dev)
-    ho1, tr1 = i1[i1 % args.holdout_every == 0], i1[i1 % args.holdout_every != 0]
+    if args.hash_holdout:
+        ho1_mask = torch.from_numpy(t1_ho_mask_np).to(dev)
+        assert len(ho1_mask) == len(r1), (len(ho1_mask), len(r1))
+        ho1, tr1 = i1[ho1_mask], i1[~ho1_mask]
+        e_note = f", t1e {len(hoe_cpu)}/{es.n} ({len(hoe_cpu) / max(es.n, 1):.2%})" if es is not None else ""
+        print(f"hash-holdout: t2 {len(ho)}/{ds.n} ({len(ho) / max(ds.n, 1):.2%}), t1 {len(ho1)}/{len(r1)} ({len(ho1) / max(len(r1), 1):.2%}){e_note}")
+    else:
+        ho1, tr1 = i1[i1 % args.holdout_every == 0], i1[i1 % args.holdout_every != 0]
     if has_fast_vis:
         min_v = max(args.t1_min_visits, 1)
         tr1_keep = (vis1[tr1] >= min_v) | (is_fast_out[tr1] if args.outcome_weight > 0.0 else False)
@@ -3138,15 +3394,36 @@ def main():
     # Checkpoints (2026-10-28: a 3 h distillation was killed to reprioritize the GPU and had to restart from scratch).
     ckpt = os.path.join(args.out, "ckpt.pt")
     mods = {k: m for k, m in (("net1", net1), ("t2", t2), ("cdf", cdf), ("cdf2", cdf2), ("rank", rank)) if m is not None}
+    use_wavg = (args.swa_start > 0.0) or (args.ema_decay > 0.0)
+    swa_start_step = int(args.swa_start * steps) if args.swa_start > 0.0 else 0
+    wavg_params = []
+    wavg_state = None
+    wavg_count = 0
+    if use_wavg:
+        wavg_mods = [("net1", net1), ("t2", t2)]
+        if not cdf_best:
+            for ck, cm in (("cdf", cdf), ("cdf2", cdf2), ("rank", rank)):
+                if cm is not None:
+                    wavg_mods.append((ck, cm))
+        wavg_params = [
+            (f"{mk}.{pk}", p)
+            for mk, m in wavg_mods
+            for pk, p in m.named_parameters()
+            if p.requires_grad and p.dtype.is_floating_point
+        ]
+        wavg_state = {k: torch.zeros_like(p, dtype=torch.float32) for k, p in wavg_params}
     sig = {"steps": steps, "batch": args.batch, "seed": args.seed, "lr": args.lr, "t1_arch": args.t1_arch, "arch": args.arch,
            "norm": _sl.NORM, "gpool": _sl.GPOOL, "gpool_se": _sl.GPOOL_SE, "hex_planes": hex_planes, "t1_rich_head": t1_rich_head,
            "pos_tf": pos_tf, "vhead_res": vhead_res, "kid_move_gather": kid_move_gather, "kid_adv": kid_adv,
-           "lview_v2": lview_v2, "t1_trunk": args.t1_trunk, "t1_node": args.t1_node, "outcome_weight": args.outcome_weight,
-           "outcome_discount": args.outcome_discount,
+           "lview_v2": lview_v2, "t1_trunk": args.t1_trunk, "t1_node": args.t1_node, "t1_weight": args.t1_weight,
+           "outcome_weight": args.outcome_weight, "outcome_discount": args.outcome_discount,
            "distill_t1": os.path.abspath(args.distill_t1) if args.distill_t1 else None, "distill_weight": args.distill_weight,
            "energy_arch": energy_arch, "energy_target": args.energy_target, "energy_tau": args.energy_tau,
-           "energy_detach": args.energy_detach, "energy_max_gens": args.energy_max_gens, "amp": amp_mode,
-           "data": [os.path.abspath(d) for d in args.data], "t2_sub": args.t2_sub, "teacher": args.teacher}
+           "energy_detach": args.energy_detach, "energy_max_gens": args.energy_max_gens,
+           "energy_strat_top": args.energy_strat_top, "energy_pair_rel": args.energy_pair_rel, "energy_l2": args.energy_l2,
+           "hash_holdout": args.hash_holdout, "t1_visit_n0": args.t1_visit_n0, "node_visit_n0": args.node_visit_n0,
+           "swa_start": args.swa_start, "ema_decay": args.ema_decay, "grad_clip": args.grad_clip, "sh4_clamp": args.sh4_clamp,
+           "amp": amp_mode, "data": [os.path.abspath(d) for d in args.data], "t2_sub": args.t2_sub, "teacher": args.teacher}
     start = 0
     if args.ckpt_every > 0 and os.path.exists(ckpt):
         c = torch.load(ckpt, map_location=dev, weights_only=False)
@@ -3158,6 +3435,9 @@ def main():
             if scaler.is_enabled() and c.get("scaler") is not None:
                 scaler.load_state_dict(c["scaler"])
             cdf_best = c["cdf_best"]
+            if use_wavg and c.get("wavg_state") is not None:
+                wavg_state = {k: v.to(dev) for k, v in c["wavg_state"].items()}
+                wavg_count = int(c.get("wavg_count", 0))
             # RNG states are CPU ByteTensors (map_location moved them; 2026-10-29: every resume failed).
             torch.set_rng_state(c["rng"].cpu())
             if c["cuda_rng"] is not None and torch.cuda.is_available():
@@ -3171,9 +3451,31 @@ def main():
         tmp = ckpt + ".tmp"
         torch.save({"sig": sig, "step": step, "mods": {k: m.state_dict() for k, m in mods.items()}, "opt": opt.state_dict(),
                     "sched": sched.state_dict(), "scaler": scaler.state_dict() if scaler.is_enabled() else None,
-                    "cdf_best": cdf_best, "rng": torch.get_rng_state(),
+                    "cdf_best": cdf_best, "wavg_state": wavg_state if use_wavg else None, "wavg_count": wavg_count,
+                    "rng": torch.get_rng_state(),
                     "cuda_rng": torch.cuda.get_rng_state() if torch.cuda.is_available() else None}, tmp)
         os.replace(tmp, ckpt)
+
+    def _clip_grads():
+        if args.grad_clip > 0.0:
+            for g_ in groups:
+                torch.nn.utils.clip_grad_norm_(g_["params"], args.grad_clip)
+
+    def _wavg_update(step):
+        nonlocal wavg_count
+        if not use_wavg:
+            return
+        with torch.no_grad():
+            if args.swa_start > 0.0:
+                if step >= swa_start_step:
+                    wavg_count += 1
+                    for k_, p_ in wavg_params:
+                        wavg_state[k_].add_(p_.detach().float())
+            else:
+                d_ = args.ema_decay
+                wavg_count += 1
+                for k_, p_ in wavg_params:
+                    wavg_state[k_].mul_(d_).add_(p_.detach().float(), alpha=1.0 - d_)
 
     use_root_v1 = isinstance(v1net, RootValue)
     t0 = time.time()
@@ -3187,10 +3489,15 @@ def main():
                                 max_kids=args.energy_chunk_kids, backward_scale=1.0,
                                 amp_ctx=amp_ctx, scaler=scaler)
             if scaler.is_enabled():
+                if args.grad_clip > 0.0:
+                    scaler.unscale_(opt)
+                    _clip_grads()
                 scaler.step(opt)
                 scaler.update()
             else:
+                _clip_grads()
                 opt.step()
+            _wavg_update(step)
             sched.step()
             if step % max(steps // 10, 1) == 0 or step == steps - 1:
                 print(f"step {step}/{steps} energy {le.item():.4f} ({time.time() - t0:.0f}s)", flush=True)
@@ -3199,7 +3506,7 @@ def main():
         idx = t2_batch()
         aux2 = {}
         with amp_ctx():
-            lp, lv, ln, _ = losses(trunk, t2, ds, idx, grad_trunk=not (args.freeze_trunk or args.t2_detach), cdf2=cdf2, aux=aux2, rank=rank)
+            lp, lv, ln, _ = losses(trunk, t2, ds, idx, grad_trunk=not (args.freeze_trunk or args.t2_detach), cdf2=cdf2, aux=aux2, rank=rank, node_visit_n0=args.node_visit_n0)
         lc = None
         if tv1 is not None:
             b1 = tr1[torch.randint(len(tr1), (args.t1_batch,), device=dev)]
@@ -3240,18 +3547,18 @@ def main():
                         h1 = trunk.forward_trunk(x1)
                         v_node, v_pos = t2.forward_root(h1, x1)
                     v1_l = v_pos if (t2.lview and not v1net.node) else v_node
-                    l1 = t1_loss_from_logit(v1_l, ys1, b1, out1, has_out1, args.outcome_weight, fast_out=fo_arg)
+                    l1 = t1_loss_from_logit(v1_l, ys1, b1, out1, has_out1, args.outcome_weight, fast_out=fo_arg, vis=vis1, visit_n0=args.t1_visit_n0)
                     if ty1 is not None:
                         l1 = (1.0 - dw) * l1 + dw * vloss(v1_l, ty1)
                     if pvnet is not None:
-                        lpv = t1_loss_from_logit(v_pos, ys1, b1, out1, has_out1, args.outcome_weight, fast_out=fo_arg)
+                        lpv = t1_loss_from_logit(v_pos, ys1, b1, out1, has_out1, args.outcome_weight, fast_out=fo_arg, vis=vis1, visit_n0=args.t1_visit_n0)
                         if ty1 is not None:
                             lpv = (1.0 - dw) * lpv + dw * vloss(v_pos, ty1)
                         l1 = l1 + lpv
                 else:
                     with amp_ctx():
                         h1, v1_l = trunk(x1)
-                    l1 = t1_loss_from_logit(v1_l, ys1, b1, out1, has_out1, args.outcome_weight, fast_out=fo_arg)
+                    l1 = t1_loss_from_logit(v1_l, ys1, b1, out1, has_out1, args.outcome_weight, fast_out=fo_arg, vis=vis1, visit_n0=args.t1_visit_n0)
                     if ty1 is not None:
                         l1 = (1.0 - dw) * l1 + dw * vloss(v1_l, ty1)
                 if cdf is not None:
@@ -3292,11 +3599,16 @@ def main():
             loss = loss + args.kid_rank_weight * lk[0] + args.kid_abs_weight * lk[1] + args.value_weight * lk[2]
         if scaler.is_enabled():
             scaler.scale(loss).backward()
+            if args.grad_clip > 0.0:
+                scaler.unscale_(opt)
+                _clip_grads()
             scaler.step(opt)
             scaler.update()
         else:
             loss.backward()
+            _clip_grads()
             opt.step()
+        _wavg_update(step)
         sched.step()
         if step % max(steps // 10, 1) == 0 or step == steps - 1:
             cdf_s = (f" kid_rank {lk[0].item():.4f} kid_abs {lk[1].item():.4f} kid_node {lk[2].item():.4f}" if lk is not None else "") + (f" cdf {lc.item():.4f}" if lc is not None else "") + (f" cdf2 {aux2['cdf2'].item():.4f} cover {aux2['cdf2_cover'].item():.3f}" if "cdf2" in aux2 else "") + (f" rank {aux2['rank'].item():.4f} cover {aux2['rank_cover'].item():.3f}" if "rank" in aux2 else "")
@@ -3307,6 +3619,18 @@ def main():
                     cdf_best[k] = (v, step + 1, copy.deepcopy(cdf_heads[k].state_dict()))
     if os.path.exists(ckpt):
         os.remove(ckpt)
+    if use_wavg and wavg_count > 0:
+        with torch.no_grad():
+            if args.swa_start > 0.0:
+                scale = 1.0 / wavg_count
+                for k_, p_ in wavg_params:
+                    p_.copy_((wavg_state[k_] * scale).to(p_.dtype))
+                print(f"swa: swapped uniform average of last {wavg_count}/{steps} steps (start step {swa_start_step})")
+            else:
+                denom = 1.0 - (args.ema_decay ** wavg_count)
+                for k_, p_ in wavg_params:
+                    p_.copy_((wavg_state[k_] / denom).to(p_.dtype))
+                print(f"ema: swapped bias-corrected EMA (decay={args.ema_decay}, steps={wavg_count}, denom={denom:.6f})")
     for k, (v, st, sd) in cdf_best.items():
         cdf_heads[k].load_state_dict(sd)
         print(f"{k} head: best held-out {v:.4f} at step {st} of {steps}")
