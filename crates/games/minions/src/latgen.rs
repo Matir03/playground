@@ -7284,6 +7284,8 @@ mod tests {
         let mut cfg_e2e = cfg;
         cfg_e2e.out = td_e2e.path().to_path_buf();
         cfg_e2e.rooted.tau = 0.0;
+        cfg_e2e.rooted.budget = 24_000;
+        cfg_e2e.rooted_per_t1 = 2.0;
         generate(&cfg_e2e, Arc::new(V2HashEval(true))).unwrap();
 
         let t2_recs = read_records(&cfg_e2e.out.join("t2"), "bin", b"MLT2", T2_REC_BYTES);

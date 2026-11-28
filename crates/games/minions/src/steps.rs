@@ -1186,6 +1186,24 @@ impl StepState {
     /// Construct [`Self::child_raw`] directly in a freshly allocated `Box<StepState>`.
     #[inline]
     fn child_raw_box(&self, witness: &TurnSpec) -> Box<StepState> {
+        // Compile-time exhaustiveness guard: adding a field to `StepState` breaks compilation
+        // here rather than silently leaving a field uninitialized below.
+        let StepState {
+            base: _,
+            flipped: _,
+            spec: _,
+            enemies: _,
+            friends: _,
+            spawn_cells: _,
+            stage: _,
+            idx: _,
+            claimed: _,
+            post: _,
+            salt: _,
+            opts: _,
+            witness: _,
+            ictx: _,
+        } = self;
         let mut boxed = Box::<StepState>::new_uninit();
         let p = boxed.as_mut_ptr();
         // SAFETY: Every field of `StepState` is initialized below with infallible operations
