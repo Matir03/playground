@@ -1687,8 +1687,8 @@ fn hs_cache_on() -> bool {
     *V.get_or_init(|| env::var("LATTICE_HS_CACHE").map_or(true, |v| v != "0"))
 }
 
-/// `LATTICE_HS_SLOTS`: resident trunk slot capacity of each runner's GPU `hs`
-/// cache (default `DEFAULT_HS_SLOTS` = 2048; always clamped to `>= max(g2.rows)`).
+/// `LATTICE_HS_SLOTS`: resident trunk slot capacity of the shared GPU `hs`
+/// cache (default `DEFAULT_HS_SLOTS` = 4096; always clamped to `>= n_runners * max(g2.rows) + 1`).
 fn hs_cache_slots() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
     *V.get_or_init(|| {
@@ -1805,7 +1805,7 @@ impl HsCache {
     fn pick_victim(&mut self) -> usize {
         let mut steps = 0usize;
         loop {
-            debug_assert!(
+            assert!(
                 steps < 2 * self.cap,
                 "HsCache capacity ({}) exhausted by concurrent pinned replays",
                 self.cap
@@ -2278,10 +2278,12 @@ impl Graphs {
         };
         let mk2 = || {
             let p = dir.join("tier2.onnx");
-            let cache = dir
-                .join("tier2_cg.trt_cache")
-                .to_string_lossy()
-                .into_owned();
+            let cache_name = if hs_slots > 0 {
+                format!("tier2_cg_u{hs_slots}.trt_cache")
+            } else {
+                "tier2_cg.trt_cache".to_string()
+            };
+            let cache = dir.join(cache_name).to_string_lossy().into_owned();
             let (u_min, u_opt, u_max) = if hs_slots > 0 {
                 (hs_slots, hs_slots, hs_slots)
             } else {
