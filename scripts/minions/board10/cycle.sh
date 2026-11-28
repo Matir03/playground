@@ -14,7 +14,7 @@ D=data/models/minions/board10
 S=scripts/minions/board10
 S7=scripts/minions/lattice537
 PY=python/.venv/bin/python
-BIN=${BIN:-$D/bin/minions-engine}
+BIN=${BIN:-$D/bin/minions-engine.cycle}
 LR=${LR:-3e-4}
 EPOCHS=${EPOCHS:-0.5}
 WINDOW=${WINDOW:-8}
@@ -33,6 +33,10 @@ VPRIOR=${VPRIOR:-100}
 export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.50}
 mkdir -p "$D/data" "$D/nets" "$D/explorer"
 rm -f "$D/gate.lock" "$D/evals.lock" "$D/training.busy" "$D/gate.busy"
+if [ ! -x "$BIN" ]; then
+  echo "missing executable binary: $BIN (stage target-b10/prod/minions-engine to $D/bin/minions-engine.cycle)"
+  exit 1
+fi
 if [ ! -f "$D/nets/gen0/meta.json" ]; then
   echo "=== gen 0: random init ($T1_ARCH, tier 2 $T2_ARCH) ($(date +%T))"
   $PY python/minions_lattice_learner.py --export-only --t1-arch "$T1_ARCH" --arch "$T2_ARCH" $LEARN_FLAGS --out "$D/nets/gen0" > "$D/nets/gen0.train.log" 2>&1 \
@@ -53,18 +57,23 @@ base() {
     champ
   fi
 }
+if [ "${CHAIN:-1}" = 1 ] && [ ! -f "$D/chain" ]; then
+  b_seed=$(champ)
+  if [[ "$b_seed" =~ ^[0-9]+$ ]] && [ -f "$D/nets/gen$b_seed/meta.json" ]; then
+    echo "$b_seed" > "$D/chain"
+    [ -f "$D/champion" ] || echo "$b_seed" > "$D/champion"
+  fi
+fi
 if [ -z "$START" ]; then
   START=1
   for g in $(ls "$D/data" | sed -n 's/^gen\([0-9]*\)$/\1/p' | sort -n); do
     [ -f "$D/data/gen$g/DONE" ] && START=$((g + 1))
   done
-  # Resuming from a freshly prepared seed net (e.g. nets/gen110 in $D/chain while last DONE data is gen109):
-  # advance START to chain + 1 so new data does not collide with the seed net generation.
-  if [ "${CHAIN:-1}" = 1 ] && [ -f "$D/chain" ]; then
-    b_init=$(cat "$D/chain" 2>/dev/null || true)
-    if [[ "$b_init" =~ ^[0-9]+$ ]] && [ -f "$D/nets/gen$b_init/meta.json" ] && [ $((b_init + 1)) -gt "$START" ]; then
-      START=$((b_init + 1))
-    fi
+  # Resuming from a freshly prepared seed net (e.g. nets/gen110 via chain or champion while last DONE data is gen109):
+  # advance START to base + 1 so new data/COPY never collides with or overwrites the seed net generation.
+  b_init=$(base)
+  if [[ "$b_init" =~ ^[0-9]+$ ]] && [ -f "$D/nets/gen$b_init/meta.json" ] && [ $((b_init + 1)) -gt "$START" ]; then
+    START=$((b_init + 1))
   fi
 fi
 gen=$START
@@ -155,9 +164,13 @@ train_gen() {  # train_gen <g>: train gen g from $(base) on the last WINDOW comp
   local have=$(echo "$data" | wc -w)
   if [ "$have" -lt "${MIN_WINDOW:-2}" ]; then
     echo "=== gen $g: $have of ${MIN_WINDOW} generations of $([ "$want_v2" = 1 ] && echo v2 || echo v1) data: no training, a copy of gen $(base) ($(date +%T))"
-    rm -rf "$D/nets/gen$g"
-    cp -r "$prev" "$D/nets/gen$g"
-    touch "$D/nets/gen$g/COPY"
+    if [ "$prev" != "$D/nets/gen$g" ]; then
+      rm -rf "$D/nets/gen$g"
+      cp -r "$prev" "$D/nets/gen$g"
+      touch "$D/nets/gen$g/COPY"
+    else
+      echo "  note: prev == $D/nets/gen$g; keeping existing seed net intact"
+    fi
     return 0
   fi
   echo "=== gen $g: train on$data ($(date +%T))"
@@ -241,7 +254,7 @@ while [ ! -f "$D/STOP" ]; do
     fi
   fi
   for old in $(ls "$D/data" | sed -n 's/^gen\([0-9]*\)$/\1/p' | sort -n); do
-    [ "$old" -le $((gen - KEEP_DATA)) ] && rm -rf "$D/data/gen$old" "$D/data/gen$old.log"
+    [ "$old" -le $((gen - KEEP_DATA)) ] && rm -rf "$D/data/gen$old"
   done
   gen=$((gen + 1))
 done
