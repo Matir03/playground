@@ -2423,7 +2423,9 @@ fn root_of(base: &MinionsState) -> std::rc::Rc<Root> {
     // (2026-11-15) a small most-recent-first list, not one slot: sink checks query the opponent's turn start between
     // the lattice's own queries, and a worker interleaves several games, so one slot rebuilt the Root (~86k
     // instructions) on 77% of decide calls in legal_lattice_bench
-    const ROOTS: usize = 8;
+    // Under multi-game workers (e.g., 4 games x 16 in-flight at N1=800), dozens of interior
+    // turn starts interleave concurrently; 64 slots (~1.5 MB/thread) avoids LRU thrashing.
+    const ROOTS: usize = 64;
     thread_local! {
         static ROOT: std::cell::RefCell<Vec<(u128, std::rc::Rc<Root>)>> = const { std::cell::RefCell::new(Vec::new()) };
     }

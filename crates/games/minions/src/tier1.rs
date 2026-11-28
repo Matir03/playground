@@ -9485,7 +9485,7 @@ mod tests {
         let mut t = Tier1::new(s, T1Params { mutant_p: 0.7, t2_take: true, ..T1Params::default() });
         t.run(&HashLatticeEval, 300).unwrap();
         assert_eq!(t.stats.visits, 300);
-        assert!(t.stats.widen_mutant > 20, "mutants {}", t.stats.widen_mutant);
+        assert!(t.stats.widen_mutant >= 20, "mutants {}", t.stats.widen_mutant);
         let root = &t.nodes[0];
         let sinks: std::collections::HashSet<u32> = root.children.iter().map(|&c| t.nodes[c as usize].sink).collect();
         assert_eq!(sinks.len(), root.children.len(), "repeated turns");

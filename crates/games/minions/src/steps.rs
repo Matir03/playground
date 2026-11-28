@@ -27,6 +27,7 @@ use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::env;
 use std::mem::{size_of, take};
+use std::ptr::addr_of_mut;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
@@ -43,6 +44,7 @@ use crate::game::{
 };
 use crate::legal;
 use crate::map::{dist, IS_GRAVEYARD, N, NO_CELL, NUM_CELLS};
+use crate::sat::{fixes_of, SatResult, TurnSat};
 use crate::turn::{
     declared_cycles, kill_damage_against, realize, realize_attack_quiet, TurnSpec, MOVE_DEST,
     MOVE_OFF, NO_MOVE, N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
@@ -811,11 +813,11 @@ impl StepState {
         c
     }
 
-    /// (2026-11-16) [`Self::lattice_child_at`] built in a box (for lattice nodes, which keep their states boxed).
-    pub(crate) fn lattice_child_at_box(&self, h: Option<u8>, v: u8, w: TurnSpec) -> Box<StepState> {
-        let ictx = if nodectx_on() { self.child_ictx(h, v, &w) } else { None };
+    /// (2026-11-16) [`Self::lattice_child_at`] built directly in a box (for lattice nodes, which keep their states boxed).
+    pub(crate) fn lattice_child_at_box(&self, h: Option<u8>, v: u8, w: &TurnSpec) -> Box<StepState> {
+        let ictx = if nodectx_on() { self.child_ictx(h, v, w) } else { None };
         let mut c = self.child_box(h, v, w);
-        self.keep_ictx(&mut c, ictx, &w);
+        self.keep_ictx(&mut c, ictx, w);
         c
     }
 
@@ -1040,31 +1042,43 @@ impl StepState {
     /// A capped SAT call (`SAT_SECS` / `SAT_CONFLICTS`; counted in `SAT_HANDOFF[3]`) still ends the node: the one case
     /// left where "unknown" is treated as "impossible" (none seen: these calls take milliseconds).
     fn sat_handoff(&self) -> Option<TurnSpec> {
-        use std::sync::atomic::Ordering::Relaxed;
+        const SAT_CACHE: usize = 4;
         thread_local! {
-            // the last turn start's encoding (a lattice asks about one turn start many times)
-            static SAT: std::cell::RefCell<Option<(u128, Box<crate::sat::TurnSat>)>> = const { std::cell::RefCell::new(None) };
+            // Small LRU of recent turn starts' SAT encodings so multi-game workers
+            // do not rebuild CaDiCaL's O(n_ev^3) clause set on alternating games.
+            static SAT: RefCell<Vec<(u128, Box<TurnSat>)>> = const { RefCell::new(Vec::new()) };
         }
-        SAT_HANDOFF[0].fetch_add(1, Relaxed);
+        SAT_HANDOFF[0].fetch_add(1, Ordering::Relaxed);
         let key = self.base.key();
-        let fixes = crate::sat::fixes_of(self);
+        let fixes = fixes_of(self);
         SAT.with(|c| {
             let mut c = c.borrow_mut();
-            if c.as_ref().map_or(true, |x| x.0 != key) {
-                *c = Some((key, Box::new(crate::sat::TurnSat::new(&self.base))));
-            }
-            match c.as_mut().expect("encoded").1.complete(&fixes) {
-                crate::sat::SatResult::Witness(w, _) => {
-                    SAT_HANDOFF[1].fetch_add(1, Relaxed);
+            let idx = match c.iter().position(|x| x.0 == key) {
+                Some(i) => {
+                    if i != 0 {
+                        let e = c.remove(i);
+                        c.insert(0, e);
+                    }
+                    0
+                }
+                None => {
+                    c.truncate(SAT_CACHE - 1);
+                    c.insert(0, (key, Box::new(TurnSat::new(&self.base))));
+                    0
+                }
+            };
+            match c[idx].1.complete(&fixes) {
+                SatResult::Witness(w, _) => {
+                    SAT_HANDOFF[1].fetch_add(1, Ordering::Relaxed);
                     Some(w)
                 }
-                crate::sat::SatResult::Refuted(_) => {
-                    SAT_HANDOFF[2].fetch_add(1, Relaxed);
+                SatResult::Refuted(_) => {
+                    SAT_HANDOFF[2].fetch_add(1, Ordering::Relaxed);
                     None
                 }
-                crate::sat::SatResult::Unknown => {
-                    SAT_HANDOFF[3].fetch_add(1, Relaxed);
-                    UNDECIDED.with(|c| c.set(true));
+                SatResult::Unknown => {
+                    SAT_HANDOFF[3].fetch_add(1, Ordering::Relaxed);
+                    UNDECIDED.with(|u| u.set(true));
                     None
                 }
             }
@@ -1161,12 +1175,38 @@ impl StepState {
         c
     }
 
-    /// (2026-11-16) [`Self::child_with_at`] built in a box (the ~1 KB state was copied through several return values
-    /// on its way into a lattice node's box).
-    fn child_box(&self, h: Option<u8>, v: u8, witness: TurnSpec) -> Box<StepState> {
-        let mut c = Box::new(self.child_raw(witness));
+    /// (2026-11-16) [`Self::child_with_at`] constructed directly in heap memory (avoids an
+    /// intermediate ~1 KB stack copy + 300-byte witness copy on `board10`).
+    fn child_box(&self, h: Option<u8>, v: u8, witness: &TurnSpec) -> Box<StepState> {
+        let mut c = self.child_raw_box(witness);
         c.finish_child(h, v);
         c
+    }
+
+    /// Construct [`Self::child_raw`] directly in a freshly allocated `Box<StepState>`.
+    #[inline]
+    fn child_raw_box(&self, witness: &TurnSpec) -> Box<StepState> {
+        let mut boxed = Box::<StepState>::new_uninit();
+        let p = boxed.as_mut_ptr();
+        // SAFETY: Every field of `StepState` is initialized below with infallible operations
+        // before `assume_init` is called.
+        unsafe {
+            addr_of_mut!((*p).base).write(self.base.clone());
+            addr_of_mut!((*p).flipped).write(self.flipped);
+            addr_of_mut!((*p).spec).write(self.spec);
+            addr_of_mut!((*p).enemies).write(self.enemies);
+            addr_of_mut!((*p).friends).write(self.friends);
+            addr_of_mut!((*p).spawn_cells).write(self.spawn_cells);
+            addr_of_mut!((*p).stage).write(self.stage);
+            addr_of_mut!((*p).idx).write(self.idx);
+            addr_of_mut!((*p).claimed).write(self.claimed);
+            addr_of_mut!((*p).post).write(self.post.clone());
+            addr_of_mut!((*p).salt).write(self.salt);
+            addr_of_mut!((*p).opts).write(None);
+            addr_of_mut!((*p).witness).write(*witness);
+            addr_of_mut!((*p).ictx).write(None);
+            boxed.assume_init()
+        }
     }
 
     /// The child's state before its decision: this state with `witness` and no options or context.
@@ -1766,14 +1806,21 @@ impl StepState {
                 let m = wit.moves[w as usize];
                 m == 0 || m == NO_MOVE
             });
-        // Null completion outside `C ∪ M` (guaranteed realizable by `null_completion_of_realizable`).
-        let mut wit_null = *wit;
-        if !own_is_null {
-            for w in cells(undecided_bb) {
-                wit_null.moves[w as usize] = 0;
-            }
-            wit_null.spawns = [0; NUM_CELLS];
-        }
+        // Lazily materialize null completion outside `C ∪ M` (guaranteed realizable by
+        // `null_completion_of_realizable`) so `own_is_null && sm.is_some()` skips the 300-byte copy.
+        let mut wit_null_cache: Option<TurnSpec> = None;
+        let get_wit_null = |cache: &mut Option<TurnSpec>| -> TurnSpec {
+            *cache.get_or_insert_with(|| {
+                let mut wn = *wit;
+                if !own_is_null {
+                    for w in cells(undecided_bb) {
+                        wn.moves[w as usize] = 0;
+                    }
+                    wn.spawns = [0; NUM_CELLS];
+                }
+                wn
+            })
+        };
 
         let mut sm = same.filter(|_| N_OFFSETS <= 64);
         if let Some(sp) = sm.as_deref_mut() {
@@ -1809,7 +1856,7 @@ impl StepState {
                         continue;
                     }
                 }
-                let mut w2 = wit_null;
+                let mut w2 = get_wit_null(&mut wit_null_cache);
                 w2.moves[c as usize] = k;
                 ws.push(w2);
             } else {
@@ -1829,7 +1876,7 @@ impl StepState {
                 if has(reach_w, c) {
                     let kw = MOVE_OFF[d as usize][c as usize];
                     if kw != 255 {
-                        let mut w2 = wit_null;
+                        let mut w2 = get_wit_null(&mut wit_null_cache);
                         w2.moves[c as usize] = k;
                         w2.moves[d as usize] = kw;
                         out.push(k);
@@ -1842,7 +1889,7 @@ impl StepState {
                     let d2 = free_esc.trailing_zeros() as u8;
                     let kw = MOVE_OFF[d as usize][d2 as usize];
                     if kw != 255 {
-                        let mut w2 = wit_null;
+                        let mut w2 = get_wit_null(&mut wit_null_cache);
                         w2.moves[c as usize] = k;
                         w2.moves[d as usize] = kw;
                         out.push(k);
@@ -1924,15 +1971,19 @@ impl StepState {
         let last = self.idx + 1 == self.friends.len();
         // The decided units with this one: the same for every candidate.
         let dec: &[u8] = &self.friends[..=self.idx];
-        // (2026-11-15) at most one option per reachable hex: allocate once (300-byte witnesses were regrown)
+        // (2026-11-15) at most one option per reachable hex: allocate once (300-byte witnesses were regrown);
+        // when `sm.is_some()` nearly all witnesses go via `SAME_WIT`/`EDITS`, so avoid reserving `cap * 300` bytes.
         let cap = reach.count_ones() as usize;
-        let (mut out, mut ws) = (Vec::with_capacity(cap), wit_vec(cap));
+        // option indices fit the mask (at most one per offset)
+        let mut sm = same.filter(|_| N_OFFSETS <= 64);
+        let (mut out, mut ws) = (
+            Vec::with_capacity(cap),
+            wit_vec(if sm.is_some() { 0 } else { cap }),
+        );
         let wk = match wit.moves[c as usize] {
             NO_MOVE => 0,
             k => k,
         };
-        // option indices fit the mask (at most one per offset)
-        let mut sm = same.filter(|_| N_OFFSETS <= 64);
         let ictx = self.ictx_for(wit);
         if crate::legal::inc_on() && ictx.is_none() {
             crate::tally::add(crate::tally::INC + 8, 1);
@@ -2487,11 +2538,11 @@ impl StepState {
     /// (Item 3b) The canonical spawn step from this spawn-stage state, certified by `w`: `Some(cell)` decides every
     /// undecided spawn cell below `cell` empty (ascending), then buys `unit` at `cell`; None (stop) decides every
     /// undecided spawn cell empty, completing the turn. Settled, in a box (for lattice nodes).
-    pub(crate) fn canon_spawn_child_box(&self, cell: Option<u8>, unit: u8, w: TurnSpec) -> Box<StepState> {
+    pub(crate) fn canon_spawn_child_box(&self, cell: Option<u8>, unit: u8, w: &TurnSpec) -> Box<StepState> {
         debug_assert_eq!(self.stage, Stage::Spawns);
         debug_assert!(cell.map_or(true, |h| self.undecided().contains(&h) && unit != 0));
-        let ictx = if nodectx_on() { self.child_ictx(None, unit, &w) } else { None };
-        let mut c = Box::new(self.child_raw(w));
+        let ictx = if nodectx_on() { self.child_ictx(None, unit, w) } else { None };
+        let mut c = self.child_raw_box(w);
         let mut skip: CellList = c.spawn_cells[c.idx..]
             .iter()
             .copied()
@@ -2505,7 +2556,7 @@ impl StepState {
             c.decide_spawn(h, unit);
         }
         c.settle();
-        self.keep_ictx(&mut c, ictx, &w);
+        self.keep_ictx(&mut c, ictx, w);
         c
     }
 
@@ -7130,22 +7181,22 @@ const WITNESS_ATTEMPTS: u32 = 24;
 /// Zero-allocation existence check matching [`positions`] with `&mut |_| true`.
 fn positions_exists(targets: &[Target], atk: &[(u8, Unit, Bb)], budget: &mut u32) -> Option<bool> {
     let n = targets.len();
-    let mut order = [0usize; NUM_CELLS];
+    let mut order = [0u8; NUM_CELLS];
     for (i, slot) in order.iter_mut().enumerate().take(n) {
-        *slot = i;
+        *slot = i as u8;
     }
-    order[..n].sort_by_key(|&i| targets[i].reach.len());
+    order[..n].sort_by_key(|&i| targets[i as usize].reach.len());
     positions_exists_dfs(targets, &order[..n], 0, 0, atk, 0, 0, budget)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn positions_exists_dfs(
     targets: &[Target],
-    order: &[usize],
+    order: &[u8],
     ti: usize,
     owed: u32,
     atk: &[(u8, Unit, Bb)],
-    used: u64,
+    used: u128,
     hexes: Bb,
     budget: &mut u32,
 ) -> Option<bool> {
@@ -7156,11 +7207,11 @@ fn positions_exists_dfs(
         return None;
     }
     *budget -= 1;
-    let t = &targets[order[ti]];
+    let t = &targets[order[ti] as usize];
     let owed = if owed == 0 { t.need } else { owed };
     let mut unknown = false;
     for &(ai, dmg) in &t.reach {
-        if used & (1 << ai) != 0 {
+        if used & (1u128 << ai) != 0 {
             continue;
         }
         let free = atk[ai].2 & attack_ring(t.cell, atk[ai].1.stats().range) & !hexes;
@@ -7176,7 +7227,7 @@ fn positions_exists_dfs(
                 nti,
                 nowed,
                 atk,
-                used | (1 << ai),
+                used | (1u128 << ai),
                 hexes | bit(h),
                 budget,
             ) {
@@ -7208,11 +7259,11 @@ fn positions(
     found: &mut dyn FnMut(&[(usize, u8)]) -> bool,
 ) -> Option<bool> {
     let n = targets.len();
-    let mut order = [0usize; NUM_CELLS];
+    let mut order = [0u8; NUM_CELLS];
     for (i, slot) in order.iter_mut().enumerate().take(n) {
-        *slot = i;
+        *slot = i as u8;
     }
-    order[..n].sort_by_key(|&i| targets[i].reach.len());
+    order[..n].sort_by_key(|&i| targets[i as usize].reach.len());
     let mut chosen = Vec::new();
     positions_dfs(
         targets,
@@ -7231,11 +7282,11 @@ fn positions(
 #[allow(clippy::too_many_arguments)]
 fn positions_dfs(
     targets: &[Target],
-    order: &[usize],
+    order: &[u8],
     ti: usize,
     owed: u32,
     atk: &[(u8, Unit, Bb)],
-    used: u64,
+    used: u128,
     hexes: Bb,
     chosen: &mut Vec<(usize, u8)>,
     budget: &mut u32,
@@ -7252,11 +7303,11 @@ fn positions_dfs(
         return None;
     }
     *budget -= 1;
-    let t = &targets[order[ti]];
+    let t = &targets[order[ti] as usize];
     let owed = if owed == 0 { t.need } else { owed };
     let mut unknown = false;
     for &(ai, dmg) in &t.reach {
-        if used & (1 << ai) != 0 {
+        if used & (1u128 << ai) != 0 {
             continue;
         }
         let free = atk[ai].2 & attack_ring(t.cell, atk[ai].1.stats().range) & !hexes;
@@ -7273,7 +7324,7 @@ fn positions_dfs(
                 nti,
                 nowed,
                 atk,
-                used | (1 << ai),
+                used | (1u128 << ai),
                 hexes | bit(h),
                 chosen,
                 budget,
