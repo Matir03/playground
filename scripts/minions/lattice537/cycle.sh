@@ -363,6 +363,9 @@ VP="${PW_SPEC-pw=4/0.5:}$VP"
 gate_gen() {  # 2026-10-19 (user): 64 games, 8 of them featured: gate.sh
   BIN=$BIN VP=$VP bash $S/gate.sh $1
 }
+check_gen() {  # 2026-11-28 (user): smaller periodic eval match every CHECK_EVERY (4) gens: eval_match.sh
+  BIN=$BIN VP=$VP bash $S/eval_match.sh $1
+}
 # Featured games (user, 2026-10-11): every trained gen plays FEATURED_PAIRS
 # (8) pairs against the champion at EVAL_N1 visits with both nets searching
 # every turn (steps-match --shadow; only the mover's search is played), for
@@ -569,7 +572,14 @@ while [ ! -f $D/STOP ]; do
     touch $D/training.busy
     (
       train_gen $lagged || { rm -f $D/training.busy; exit 1; }
-      if [ "${GATE_SYNC:-0}" = 1 ] && [ $(( lagged % ${GATE_EVERY:-12} )) = 0 ] && [ ! -f $D/evals.lock ]; then
+      do_gate=0
+      do_check=0
+      if [ $(( lagged % ${GATE_EVERY:-12} )) = 0 ]; then
+        do_gate=1
+      elif [ "${CHECK_EVERY:-0}" -gt 0 ] && [ $(( lagged % ${CHECK_EVERY:-0} )) = 0 ]; then
+        do_check=1
+      fi
+      if [ "${GATE_SYNC:-0}" = 1 ] && [ $((do_gate + do_check)) -gt 0 ] && [ ! -f $D/evals.lock ]; then
         touch $D/gate.busy
       fi
       rm -f $D/training.busy
@@ -588,23 +598,26 @@ while [ ! -f $D/STOP ]; do
       # $D/gate.busy so self-play waits. With LATTICE_SESSIONS=3 + CUDA graphs
       # (~4.5 GB VRAM), a concurrent two-net steps-match (~3.5 GB) fills the
       # 8 GB card and slows both ~30x; uncontended 64g takes ~5 min every 12 gens.
-      if [ $(( lagged % ${GATE_EVERY:-12} )) = 0 ]; then
+      # 2026-11-28 (user): also run smaller eval-only matches every CHECK_EVERY (4)
+      # gens (CHECK_PAIRS=16 -> 32 games in 1 wave) on non-gate multiples of 4.
+      if [ "$do_gate" = 1 ] || [ "$do_check" = 1 ]; then
+        if [ "$do_gate" = 1 ]; then eval_kind=gate; eval_fn=gate_gen; else eval_kind=eval; eval_fn=check_gen; fi
         if [ "${GATE_SYNC:-0}" = 1 ]; then
           if [ ! -f $D/evals.lock ]; then
             echo $lagged > $D/evals.lock
-            echo "  evals: gen $lagged gate synchronous ($(date +%T))"
-            gate_gen $lagged >> $D/cycle.log 2>&1
+            echo "  evals: gen $lagged $eval_kind synchronous ($(date +%T))"
+            $eval_fn $lagged >> $D/cycle.log 2>&1
             rm -f $D/evals.lock
           else
-            echo "  evals: gen $lagged gate skipped (gen $(cat $D/evals.lock) still evaluating)"
+            echo "  evals: gen $lagged $eval_kind skipped (gen $(cat $D/evals.lock) still evaluating)"
           fi
           rm -f $D/gate.busy
         elif [ ! -f $D/evals.lock ]; then
           echo $lagged > $D/evals.lock
-          ( gate_gen $lagged; rm -f $D/evals.lock ) >> $D/cycle.log 2>&1 &
-          echo "  evals: gen $lagged gate in the background ($(date +%T))"
+          ( $eval_fn $lagged; rm -f $D/evals.lock ) >> $D/cycle.log 2>&1 &
+          echo "  evals: gen $lagged $eval_kind in the background ($(date +%T))"
         else
-          echo "  evals: gen $lagged gate skipped (gen $(cat $D/evals.lock) still evaluating)"
+          echo "  evals: gen $lagged $eval_kind skipped (gen $(cat $D/evals.lock) still evaluating)"
         fi
       fi
       if [ "${SELF_EVERY:-0}" -gt 0 ] && [ $((lagged % ${SELF_EVERY:-0})) = 0 ]; then self_gate $lagged; fi
