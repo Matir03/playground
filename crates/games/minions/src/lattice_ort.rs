@@ -20,7 +20,8 @@ use std::fs;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::mem::{align_of, forget, size_of, size_of_val, swap};
 use std::path::{Path, PathBuf};
-use std::ptr::copy_nonoverlapping;
+use std::ptr::{copy_nonoverlapping, null_mut};
+use std::slice::from_raw_parts;
 use std::sync::atomic::{
     AtomicBool, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed,
     Ordering::Release,
@@ -33,7 +34,9 @@ use anyhow::{anyhow, ensure, Result};
 use foldhash::fast::FixedState as FastFixedState;
 use foldhash::quality::FixedState as QualityFixedState;
 use half::f16;
+use libloading::Library;
 use ort::inputs as ort_inputs;
+use ort::memory::{AllocationDevice, Allocator, AllocatorType, MemoryInfo, MemoryType};
 use ort::session::{IoBinding, Session};
 use ort::value::{DynValue, Tensor, TensorRef};
 use ort::Error as OrtError;
@@ -44,8 +47,8 @@ use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, Pending, Trunk, ValueOut
 use crate::lview::{
     net_slot, node_features_ver, node_features_with_base, precompute_base, BasePrecomp, NET_SLOTS,
 };
-use crate::map::N as MAPN;
-use crate::ort_net::{build as build_ort, build_trt_profile};
+use crate::map::{N as MAPN, NUM_CELLS as CELLS};
+use crate::ort_net::{build as build_ort, build_trt_profile, build_trt_profile_stream};
 use crate::steps::{StepState, View, MAX_ACTIVE, N_SCALARS, SPARSE_DIM};
 
 pub const SLOTS: usize = 37;
@@ -54,7 +57,16 @@ pub const MAX_ROWS: usize = 4096;
 pub const MAX_KIDS: usize = 512;
 /// Children over a whole tier-2 call (flattened).
 pub const MAX_TOTAL_KIDS: usize = 1 << 19;
-const CELLS: usize = crate::map::NUM_CELLS;
+/// Default tier-2 kids per CUDA-graph bucket row (`board10` averages ~40 kids/row
+/// vs ~20 on 7x7, so 64 avoids overflowing 64/96/128-row buckets into 2x larger ones).
+#[cfg(feature = "board10")]
+const DEFAULT_CG_KIDS: usize = 64;
+#[cfg(not(feature = "board10"))]
+const DEFAULT_CG_KIDS: usize = 48;
+/// Default number of resident trunk slots in the shared GPU `hs` cache across
+/// all runners of an evaluator (4096 x 25.6 KB = 104 MiB total on board10,
+/// 4096 x 9.4 KB = 38.5 MiB total on 7x7).
+const DEFAULT_HS_SLOTS: usize = 4096;
 
 /// Runner profile (ns, of all runners): merging rows, inside the two
 /// `Session::run`s, splitting the outputs; the tier-1 part of the runs;
@@ -116,8 +128,9 @@ pub fn runner_report(secs: f64) -> String {
             let c: Vec<f64> = CG_CALLS.iter().map(|x| x.load(Relaxed) as f64).collect();
             if c[0] + c[1] > 0.0 {
                 format!(
-                    "{}; graph ms/replay: tier 1 in {:.3} run {:.3} out {:.3}, tier 2 in {:.3} run {:.3} out {:.3}",
+                    "{}{}; graph ms/replay: tier 1 in {:.3} run {:.3} out {:.3}, tier 2 in {:.3} run {:.3} out {:.3}",
                     cg_report(),
+                    hs_cache_report(),
                     g[0] / 1e6 / c[0].max(1.0),
                     g[1] / 1e6 / c[0].max(1.0),
                     g[2] / 1e6 / c[0].max(1.0),
@@ -126,7 +139,7 @@ pub fn runner_report(secs: f64) -> String {
                     g[5] / 1e6 / c[1].max(1.0)
                 )
             } else {
-                cg_report()
+                format!("{}{}", cg_report(), hs_cache_report())
             }
         },
         call_hist_report(&[])
@@ -177,12 +190,10 @@ fn push_view_with(v: &View, act: &mut Vec<u16>, idx: &mut Vec<i32>, scal: &mut V
 
 #[inline]
 fn push_act(act: &[u16], sc: &[f32; N_SCALARS], idx: &mut Vec<i32>, scal: &mut Vec<f32>) {
-    let mut row = [SPARSE_DIM as i32; MAX_ACTIVE];
     let n = act.len().min(MAX_ACTIVE);
-    for (dst, &src) in row[..n].iter_mut().zip(&act[..n]) {
-        *dst = i32::from(src);
-    }
-    idx.extend_from_slice(&row);
+    idx.reserve(MAX_ACTIVE);
+    idx.extend(act[..n].iter().map(|&x| i32::from(x)));
+    idx.resize(idx.len() + (MAX_ACTIVE - n), SPARSE_DIM as i32);
     scal.extend_from_slice(sc);
 }
 
@@ -909,6 +920,7 @@ fn plan_t2_chunks(
         return None;
     }
     let mut chunks = Vec::new();
+    let check_trunks = max_trunks < max_rows;
     let mut seen: HashMap<usize, (), FastFixedState> =
         HashMap::with_hasher(FastFixedState::with_seed(0x7432_6368_756e_6b31));
     let mut r = 0usize;
@@ -918,29 +930,40 @@ fn plan_t2_chunks(
         let k0 = k;
         let mut rows = 0usize;
         let mut kids = 0usize;
-        seen.clear();
+        if check_trunks {
+            seen.clear();
+        }
         while r < n2 {
             let rk = b.kids_len[r] as usize;
-            let key = match &b.trunk[r] {
-                TrunkSrc::Given(x) => {
-                    let p = x.as_ptr() as usize;
-                    debug_assert_eq!(p & 1, 0);
-                    p
+            if check_trunks {
+                let key = match &b.trunk[r] {
+                    TrunkSrc::Given(x) => {
+                        let p = x.as_ptr() as usize;
+                        debug_assert_eq!(p & 1, 0);
+                        p
+                    }
+                    TrunkSrc::Row(i) => (*i << 1) | 1,
+                };
+                let add_trunk = usize::from(!seen.contains_key(&key));
+                if rows > 0
+                    && (rows + 1 > max_rows
+                        || (kids + rk).max(1) > max_kids
+                        || seen.len() + add_trunk > max_trunks)
+                {
+                    break;
                 }
-                TrunkSrc::Row(i) => (*i << 1) | 1,
-            };
-            let add_trunk = usize::from(!seen.contains_key(&key));
-            if rows > 0
-                && (rows + 1 > max_rows
-                    || (kids + rk).max(1) > max_kids
-                    || seen.len() + add_trunk > max_trunks)
-            {
-                break;
+                if rows == 0 && (1 > max_rows || rk.max(1) > max_kids || 1 > max_trunks) {
+                    return None;
+                }
+                seen.insert(key, ());
+            } else {
+                if rows > 0 && (rows + 1 > max_rows || (kids + rk).max(1) > max_kids) {
+                    break;
+                }
+                if rows == 0 && (1 > max_rows || rk.max(1) > max_kids) {
+                    return None;
+                }
             }
-            if rows == 0 && (1 > max_rows || rk.max(1) > max_kids || 1 > max_trunks) {
-                return None;
-            }
-            seen.insert(key, ());
             rows += 1;
             kids += rk;
             k += rk;
@@ -949,6 +972,42 @@ fn plan_t2_chunks(
         chunks.push((r0, r, k0, k));
     }
     Some(chunks)
+}
+
+/// Build local flattened `scratch.kid` for rows `[r0..r1)` starting at kid
+/// offset `k0` in `b.kids_flat`, returning `(t, k1)`.
+fn prepare_t2_kid(
+    b: &Batch,
+    r0: usize,
+    r1: usize,
+    k0: usize,
+    scratch: &mut RunScratch,
+) -> (usize, usize) {
+    let per_row = (CELLS * if b.slots > 0 { b.slots } else { SLOTS }) as i32;
+    let total_kids: usize = b.kids_len[r0..r1].iter().map(|&l| l as usize).sum();
+    let k1 = k0 + total_kids;
+    if total_kids == 0 {
+        scratch.kid.clear();
+        scratch.kid.push(0);
+        return (1, k1);
+    }
+    ensure_len(&mut scratch.kid, total_kids, 0);
+    scratch.kid.truncate(total_kids);
+    let mut src_off = k0;
+    let mut dst_off = 0usize;
+    let mut base = 0i32;
+    for &len in &b.kids_len[r0..r1] {
+        let len = len as usize;
+        let src = &b.kids_flat[src_off..src_off + len];
+        let dst = &mut scratch.kid[dst_off..dst_off + len];
+        for (d, &s) in dst.iter_mut().zip(src) {
+            *d = base + s;
+        }
+        src_off += len;
+        dst_off += len;
+        base += per_row;
+    }
+    (total_kids, k1)
 }
 
 /// Build local flattened `scratch.kid`, `scratch.hidx`, and (when `gather`)
@@ -964,28 +1023,7 @@ fn prepare_t2_range_indices(
 ) -> (usize, usize, usize) {
     const _: () = assert!(align_of::<f16>() >= 2);
     let n2 = r1 - r0;
-    let per_row = (CELLS * if b.slots > 0 { b.slots } else { SLOTS }) as i32;
-    let total_kids: usize = b.kids_len[r0..r1].iter().map(|&l| l as usize).sum();
-    let k1 = k0 + total_kids;
-    scratch.kid.clear();
-    let want_kid = total_kids.max(1);
-    if scratch.kid.capacity() < want_kid {
-        scratch.kid.reserve(want_kid - scratch.kid.len());
-    }
-    if total_kids == 0 {
-        scratch.kid.push(0);
-    } else {
-        let mut off = k0;
-        let mut base = 0i32;
-        for &len in &b.kids_len[r0..r1] {
-            let len = len as usize;
-            let src = &b.kids_flat[off..off + len];
-            scratch.kid.extend(src.iter().map(|&x| base + x));
-            off += len;
-            base += per_row;
-        }
-    }
-    let t = scratch.kid.len();
+    let (t, k1) = prepare_t2_kid(b, r0, r1, k0, scratch);
     scratch.hidx.clear();
     if scratch.hidx.capacity() < n2 {
         scratch.hidx.reserve(n2 - scratch.hidx.len());
@@ -1097,17 +1135,13 @@ fn run_batch(
                 &b.ridx,
                 &b.rscal,
                 &mut scratch.out_v1,
+                &mut scratch.out_h,
                 &mut scratch.t1_h,
             )?,
             None => 0,
         };
         if replays > 0 {
             CG_CALLS[0].fetch_add(replays as u64, Relaxed);
-            if n1_tr > 0 {
-                scratch
-                    .out_h
-                    .extend(scratch.t1_h[..n1_tr * hw].chunks(hw).map(Trunk::from));
-            }
         } else {
             if g.is_some() {
                 CG_CALLS[2].fetch_add(1, Relaxed);
@@ -1141,39 +1175,64 @@ fn run_batch(
     let n2 = b.n2();
     if n2 > 0 {
         let t_prep = Instant::now();
-        let (nh, t) = prepare_t2_indices(b, gather, scratch)?;
         let real_kids = b.kids_flat.len();
+        ensure!(
+            n2 <= MAX_ROWS && real_kids <= MAX_TOTAL_KIDS,
+            "tier-2 batch {n2} rows, {real_kids} kids over the profile"
+        );
         let dumping = dump_cfg().is_some();
-        let single_fits = gather
-            && g.as_ref()
-                .is_some_and(|gr| gr.fits_single_tier2(n2, t, nh));
-        let try_chunked = gather
+        let use_hs_cache = gather
             && !dumping
-            && !single_fits
-            && g.as_ref()
-                .is_some_and(|gr| gr.max_tier2_limits().is_some());
-        let use_direct = single_fits
-            && !dumping
-            && t2_direct_on()
-            && g.as_ref()
-                .is_some_and(|gr| gr.can_tier2_direct(n2, t, nh, hw));
-        if !use_direct && !try_chunked {
-            materialize_t2_h(b, c, gather, scratch);
-            if gather && dumping {
-                dump_t2(
-                    nh,
-                    c,
-                    &scratch.h,
-                    &scratch.hidx,
-                    &b.nidx,
-                    &b.nscal,
-                    &scratch.kid,
-                );
+            && g.as_ref().is_some_and(|gr| gr.has_hs_cache());
+        let (nh, t, single_fits, try_chunked, use_direct) = if use_hs_cache {
+            let (t, _) = prepare_t2_kid(b, 0, n2, 0, scratch);
+            let single = g.as_ref().is_some_and(|gr| gr.fits_single_tier2_cached(n2, t));
+            let chunked = !single && g.as_ref().is_some_and(|gr| gr.max_tier2_limits().is_some());
+            (0usize, t, single, chunked, false)
+        } else {
+            let (nh, t) = prepare_t2_indices(b, gather, scratch)?;
+            let single = gather
+                && g.as_ref()
+                    .is_some_and(|gr| gr.fits_single_tier2(n2, t, nh));
+            let chunked = gather
+                && !dumping
+                && !single
+                && g.as_ref()
+                    .is_some_and(|gr| gr.max_tier2_limits().is_some());
+            let direct = single
+                && !dumping
+                && t2_direct_on()
+                && g.as_ref()
+                    .is_some_and(|gr| gr.can_tier2_direct(n2, t, nh, hw));
+            if !direct && !chunked {
+                materialize_t2_h(b, c, gather, scratch);
+                if gather && dumping {
+                    dump_t2(
+                        nh,
+                        c,
+                        &scratch.h,
+                        &scratch.hidx,
+                        &b.nidx,
+                        &b.nscal,
+                        &scratch.kid,
+                    );
+                }
             }
-        }
+            (nh, t, single, chunked, direct)
+        };
         RUN_PROF[6].fetch_add(t_prep.elapsed().as_nanos() as u64, Relaxed);
         let t_run = Instant::now();
-        let replays = if use_direct {
+        let replays = if use_hs_cache && single_fits {
+            usize::from(
+                g.as_mut()
+                    .expect("cached graph")
+                    .tier2_cached(b, 0, n2, 0, real_kids, scratch)?,
+            )
+        } else if use_hs_cache && try_chunked {
+            g.as_mut()
+                .expect("chunked cached graph")
+                .tier2_chunked_cached(b, scratch)?
+        } else if use_direct {
             usize::from(g.as_mut().expect("direct graph").tier2_direct(
                 n2,
                 real_kids,
@@ -1215,9 +1274,16 @@ fn run_batch(
             if g.is_some() {
                 CG_CALLS[3].fetch_add(1, Relaxed);
             }
-            if use_direct || try_chunked {
+            let (nh, t) = if use_hs_cache {
+                let (nh_p, t_p) = prepare_t2_indices(b, gather, scratch)?;
                 materialize_t2_h(b, c, gather, scratch);
-            }
+                (nh_p, t_p)
+            } else {
+                if use_direct || try_chunked {
+                    materialize_t2_h(b, c, gather, scratch);
+                }
+                (nh, t)
+            };
             let s2 = plain.s2()?;
             let (n, a, sc) = (n2 as i64, MAX_ACTIVE as i64, N_SCALARS as i64);
             let nidx = TensorRef::from_array_view(([n, a], b.nidx.as_slice())).map_err(e)?;
@@ -1334,7 +1400,7 @@ fn dump_t2(u: usize, c: usize, hs: &[f16], hidx: &[i32], nidx: &[i32], nscal: &[
 /// The CUDA runtime entry points the graph path needs, from the `libcudart`
 /// ORT already loaded.
 struct Cuda {
-    _lib: libloading::Library,
+    _lib: Library,
     memcpy_async: unsafe extern "C" fn(*mut u8, *const u8, usize, i32, *mut u8) -> i32,
     stream_sync: unsafe extern "C" fn(*mut u8) -> i32,
     /// This runner's non-blocking stream: copies must not serialize against
@@ -1346,10 +1412,10 @@ struct Cuda {
     pin_in: *mut u8,
     pin_out: *mut u8,
     pin_cap: usize,
-    in_off: std::cell::Cell<usize>,
-    out_off: std::cell::Cell<usize>,
+    in_off: Cell<usize>,
+    out_off: Cell<usize>,
     /// Outputs staged in `pin_out` awaiting `sync`: (destination, offset, bytes).
-    pend: std::cell::RefCell<Vec<(usize, usize, usize)>>,
+    pend: RefCell<Vec<(usize, usize, usize)>>,
 }
 
 // SAFETY: the stream handle is usable from any thread; one runner owns it.
@@ -1361,8 +1427,8 @@ impl Cuda {
         // SAFETY: loading the CUDA runtime and resolving documented symbols
         // with their documented signatures.
         unsafe {
-            let lib = libloading::Library::new("libcudart.so.12")
-                .or_else(|_| libloading::Library::new("libcudart.so.13"))?;
+            let lib = Library::new("libcudart.so.12")
+                .or_else(|_| Library::new("libcudart.so.13"))?;
             let memcpy_async =
                 *lib.get::<unsafe extern "C" fn(*mut u8, *const u8, usize, i32, *mut u8) -> i32>(
                     b"cudaMemcpyAsync\0",
@@ -1370,13 +1436,12 @@ impl Cuda {
             let stream_sync =
                 *lib.get::<unsafe extern "C" fn(*mut u8) -> i32>(b"cudaStreamSynchronize\0")?;
             let create = *lib.get::<StreamCreate>(b"cudaStreamCreateWithFlags\0")?;
-            let mut stream: *mut u8 = std::ptr::null_mut();
+            let mut stream: *mut u8 = null_mut();
             // cudaStreamNonBlocking = 1
             let rc = create(&mut stream, 1);
-            anyhow::ensure!(rc == 0, "cudaStreamCreateWithFlags failed: {rc}");
-            let pinned = std::env::var("LATTICE_PINNED").map_or(true, |v| v != "0");
-            let (mut pin_in, mut pin_out, mut pin_cap) =
-                (std::ptr::null_mut(), std::ptr::null_mut(), 0usize);
+            ensure!(rc == 0, "cudaStreamCreateWithFlags failed: {rc}");
+            let pinned = env::var("LATTICE_PINNED").map_or(true, |v| v != "0");
+            let (mut pin_in, mut pin_out, mut pin_cap) = (null_mut(), null_mut(), 0usize);
             if pinned {
                 let host_alloc = *lib
                     .get::<unsafe extern "C" fn(*mut *mut u8, usize, u32) -> i32>(
@@ -1384,7 +1449,9 @@ impl Cuda {
                     )?;
                 let cap = 32usize << 20;
                 // cudaHostAllocDefault = 0
-                if host_alloc(&mut pin_in, cap, 0) == 0 && host_alloc(&mut pin_out, cap, 0) == 0 {
+                if host_alloc(&mut pin_in, cap, 0) == 0
+                    && host_alloc(&mut pin_out, cap, 0) == 0
+                {
                     pin_cap = cap;
                 }
             }
@@ -1396,9 +1463,9 @@ impl Cuda {
                 pin_in,
                 pin_out,
                 pin_cap,
-                in_off: std::cell::Cell::new(0),
-                out_off: std::cell::Cell::new(0),
-                pend: std::cell::RefCell::new(Vec::new()),
+                in_off: Cell::new(0),
+                out_off: Cell::new(0),
+                pend: RefCell::new(Vec::new()),
             })
         }
     }
@@ -1408,12 +1475,12 @@ impl Cuda {
         if src.is_empty() {
             return Ok(());
         }
-        let n = std::mem::size_of_val(src);
+        let n = size_of_val(src);
         let off = self.in_off.get();
         let rc = if self.pin_cap > 0 && off + n <= self.pin_cap {
             // SAFETY: `pin_in` holds `pin_cap` bytes; [off, off + n) is unused until `sync` resets the offsets.
             unsafe {
-                std::ptr::copy_nonoverlapping(src.as_ptr() as *const u8, self.pin_in.add(off), n);
+                copy_nonoverlapping(src.as_ptr() as *const u8, self.pin_in.add(off), n);
                 self.in_off.set((off + n + 255) & !255);
                 (self.memcpy_async)(dst as *mut u8, self.pin_in.add(off), n, 1, self.stream)
             }
@@ -1424,7 +1491,7 @@ impl Cuda {
                 (self.memcpy_async)(dst as *mut u8, src.as_ptr() as *const u8, n, 1, self.stream)
             }
         };
-        anyhow::ensure!(rc == 0, "cudaMemcpyAsync (to device) failed: {rc}");
+        ensure!(rc == 0, "cudaMemcpyAsync (to device) failed: {rc}");
         Ok(())
     }
 
@@ -1463,6 +1530,45 @@ impl Cuda {
         };
         ensure!(rc == 0, "cudaMemcpyAsync (to device gather) failed: {rc}");
         Ok(true)
+    }
+
+    /// Queue a device -> host copy of `n_elems` `f16`s directly into `pin_out`
+    /// without queuing an intermediate copy in `pend`. Returns `Ok(Some(off))`
+    /// so the caller can construct [`Trunk`]s straight from `pin_out` right
+    /// after [`Self::sync`], or `Ok(None)` if pinned staging is off/full.
+    fn d2h_pin_f16(&self, src: usize, n_elems: usize) -> Result<Option<usize>> {
+        if n_elems == 0 {
+            return Ok(Some(0));
+        }
+        let n = n_elems * size_of::<f16>();
+        let off = self.out_off.get();
+        if self.pin_cap == 0 || off + n > self.pin_cap {
+            return Ok(None);
+        }
+        self.out_off.set((off + n + 255) & !255);
+        // SAFETY: `pin_out` holds `pin_cap` bytes, aligned to 256 bytes (>= align_of::<f16>()),
+        // and `[off, off + n)` is untouched until the next `d2h` after `sync`.
+        let rc = unsafe {
+            (self.memcpy_async)(self.pin_out.add(off), src as *const u8, n, 2, self.stream)
+        };
+        ensure!(rc == 0, "cudaMemcpyAsync (to pinned host) failed: {rc}");
+        Ok(Some(off))
+    }
+
+    /// Materialize `n_trunks` [`Trunk`]s of length `hw` straight out of `pin_out`
+    /// at byte offset `off`, immediately after [`Self::sync`] and before any
+    /// subsequent `d2h`.
+    fn read_trunks_from_pin(&self, off: usize, n_trunks: usize, hw: usize, out_h: &mut Vec<Trunk>) {
+        let total = n_trunks * hw;
+        if total == 0 {
+            return;
+        }
+        debug_assert!(off + total * size_of::<f16>() <= self.pin_cap);
+        debug_assert_eq!(off % align_of::<f16>(), 0);
+        // SAFETY: `sync()` completed the D2H DMA into `pin_out[off..off + total*2]`,
+        // `off` is 256-byte aligned, and no new `d2h` has been queued yet.
+        let slice = unsafe { from_raw_parts(self.pin_out.add(off) as *const f16, total) };
+        out_h.extend(slice.chunks(hw).map(Trunk::from));
     }
 
     /// Queue a device -> host copy into `dst` from device address `src`.
@@ -1573,6 +1679,269 @@ fn t2_direct_on() -> bool {
     *V.get_or_init(|| env::var("LATTICE_T2_DIRECT").map_or(true, |v| v != "0"))
 }
 
+/// `LATTICE_HS_CACHE=0`: disable the shared per-runner GPU `hs` trunk cache
+/// (default ON: binds one `[U, C, N, N]` device tensor across all tier-2 graph
+/// buckets and uploads only cache misses).
+fn hs_cache_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env::var("LATTICE_HS_CACHE").map_or(true, |v| v != "0"))
+}
+
+/// `LATTICE_HS_SLOTS`: resident trunk slot capacity of each runner's GPU `hs`
+/// cache (default `DEFAULT_HS_SLOTS` = 2048; always clamped to `>= max(g2.rows)`).
+fn hs_cache_slots() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| {
+        env::var("LATTICE_HS_SLOTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_HS_SLOTS)
+    })
+}
+
+/// GPU `hs` trunk cache counters across all runners: `[row_lookups, row_hits, unique_uploads]`.
+pub static HS_CACHE_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Formatted GPU `hs` cache hit summary for `runner_report` (empty if unused).
+pub fn hs_cache_report() -> String {
+    let lookups = HS_CACHE_STATS[0].load(Relaxed);
+    if lookups == 0 {
+        return String::new();
+    }
+    let hits = HS_CACHE_STATS[1].load(Relaxed);
+    let uploads = HS_CACHE_STATS[2].load(Relaxed);
+    format!(
+        "; hs cache {:.1}% hits ({uploads} uploads/{lookups} rows)",
+        100.0 * hits as f64 / lookups as f64
+    )
+}
+
+/// Shared GPU-resident trunk image slot cache backing one shared `hs` device
+/// tensor (`[cap, C, N, N]`) bound by every tier-2 CUDA-graph bucket across
+/// all runners of an [`OrtLatticeEval`].
+///
+/// Concurrency & memory-safety invariants:
+/// - Holding an `Option<Trunk>` (`Arc<[f16]>`) per resident slot guarantees the
+///   underlying `f16` slice stays immutable and its pointer cannot be reused
+///   (ABA-proof) while resident.
+/// - Every active replay increments `in_use[slot]` before launching and only
+///   decrements it after `cudaStreamSynchronize`, so no runner can evict a slot
+///   another runner's async CUDA graph is still reading.
+/// - Newly uploaded miss slots are published into `map` only *after* the
+///   uploading runner's `cudaStreamSynchronize` completes, so every hit in `map`
+///   is globally visible on all CUDA streams without cross-stream events.
+struct HsCache {
+    cap: usize,
+    slots: Vec<Option<Trunk>>,
+    map: HashMap<usize, u32, FastFixedState>,
+    in_use: Vec<u16>,
+    ref_bit: Vec<bool>,
+    hand: usize,
+}
+
+/// Per-runner scratch state for one [`HsCache::acquire`] / [`HsCache::release`]
+/// cycle (owned exclusively by one runner thread; zero allocations in steady state).
+struct HsBatch {
+    pinned: Vec<u32>,
+    publish: Vec<(u32, usize)>,
+    uploads: Vec<(u32, u32)>,
+    miss_map: HashMap<usize, u32, FastFixedState>,
+}
+
+impl Default for HsBatch {
+    fn default() -> Self {
+        HsBatch {
+            pinned: Vec::with_capacity(256),
+            publish: Vec::with_capacity(64),
+            uploads: Vec::with_capacity(64),
+            miss_map: HashMap::with_hasher(FastFixedState::with_seed(0x6873_6d69_7373_3131)),
+        }
+    }
+}
+
+/// Shared CUDA `hs` device tensor (`[cap, c, MAPN, MAPN]`) bound as input by
+/// every runner's tier-2 CUDA-graph buckets.
+struct SharedHsBuf {
+    dev_ptr: usize,
+    cap: usize,
+    tensor: Tensor<f16>,
+    _alloc: Allocator,
+}
+
+// SAFETY: `tensor` is a fixed CUDA device buffer whose slots are synchronized
+// by `HsCache`'s `in_use` refcounts and post-`sync()` publication before any
+// other runner stream reads them.
+unsafe impl Send for SharedHsBuf {}
+unsafe impl Sync for SharedHsBuf {}
+
+impl HsCache {
+    fn new(cap: usize) -> Self {
+        HsCache {
+            cap,
+            slots: vec![None; cap],
+            map: HashMap::with_capacity_and_hasher(
+                cap,
+                FastFixedState::with_seed(0x6873_6361_6368_6531),
+            ),
+            in_use: vec![0u16; cap],
+            ref_bit: vec![false; cap],
+            hand: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        for s in &mut self.slots {
+            *s = None;
+        }
+        self.in_use.fill(0);
+        self.ref_bit.fill(false);
+        self.hand = 0;
+    }
+
+    /// Pick an unpinned (`in_use == 0`) victim slot via CLOCK. Guaranteed to
+    /// terminate in at most `2 * cap` steps when `cap > sum(active distinct slots)`.
+    fn pick_victim(&mut self) -> usize {
+        let mut steps = 0usize;
+        loop {
+            debug_assert!(
+                steps < 2 * self.cap,
+                "HsCache capacity ({}) exhausted by concurrent pinned replays",
+                self.cap
+            );
+            steps += 1;
+            let s = self.hand;
+            self.hand = if s + 1 == self.cap { 0 } else { s + 1 };
+            if self.in_use[s] > 0 {
+                continue;
+            }
+            if self.slots[s].is_none() {
+                return s;
+            }
+            if self.ref_bit[s] {
+                self.ref_bit[s] = false;
+            } else {
+                return s;
+            }
+        }
+    }
+
+    /// Resolve GPU `hs` slot indices for `trunks[r0..r1]` into `hidx`, pin all
+    /// used slots (`in_use += 1`), and record any cache-miss `(slot, pos)` pairs
+    /// in `hb.uploads` (sorted by slot so contiguous misses coalesce into one
+    /// H2D DMA). Misses are held in `hb.publish` and inserted into `self.map`
+    /// only in [`Self::release`] after `cudaStreamSynchronize`.
+    fn acquire(
+        &mut self,
+        trunks: &[TrunkSrc],
+        t1_h: &[Trunk],
+        r0: usize,
+        r1: usize,
+        hidx: &mut Vec<i32>,
+        hb: &mut HsBatch,
+    ) -> (usize, usize) {
+        let n = r1 - r0;
+        debug_assert!(self.cap > 0);
+        hidx.clear();
+        if hidx.capacity() < n {
+            hidx.reserve(n - hidx.len());
+        }
+        hb.pinned.clear();
+        hb.publish.clear();
+        hb.uploads.clear();
+        hb.miss_map.clear();
+
+        // Pass 1: resolve and pin every hit so Pass 2 can never evict a trunk
+        // needed by a later row in this same replay (or any concurrent replay).
+        let mut hits = 0usize;
+        for pos in r0..r1 {
+            let tr: &Trunk = match &trunks[pos] {
+                TrunkSrc::Given(x) => x,
+                TrunkSrc::Row(i) => &t1_h[*i],
+            };
+            let key = tr.as_ptr() as usize;
+            if let Some(&slot) = self.map.get(&key) {
+                let s = slot as usize;
+                self.in_use[s] += 1;
+                self.ref_bit[s] = true;
+                hb.pinned.push(slot);
+                hidx.push(slot as i32);
+                hits += 1;
+            } else {
+                hidx.push(-1);
+            }
+        }
+
+        // Pass 2: allocate unpinned victim slots for misses (deduping repeated
+        // misses within this replay via `hb.miss_map`).
+        if hits < n {
+            for (local_r, pos) in (r0..r1).enumerate() {
+                if hidx[local_r] >= 0 {
+                    continue;
+                }
+                let tr: &Trunk = match &trunks[pos] {
+                    TrunkSrc::Given(x) => x,
+                    TrunkSrc::Row(i) => &t1_h[*i],
+                };
+                let key = tr.as_ptr() as usize;
+                if let Some(&slot) = hb.miss_map.get(&key) {
+                    hidx[local_r] = slot as i32;
+                    continue;
+                }
+                let victim = self.pick_victim();
+                if let Some(old) = self.slots[victim].replace(tr.clone()) {
+                    let old_key = old.as_ptr() as usize;
+                    if self.map.get(&old_key) == Some(&(victim as u32)) {
+                        self.map.remove(&old_key);
+                    }
+                }
+                self.in_use[victim] = 1;
+                self.ref_bit[victim] = true;
+                let slot = victim as u32;
+                hb.pinned.push(slot);
+                hb.miss_map.insert(key, slot);
+                hb.publish.push((slot, key));
+                hb.uploads.push((slot, pos as u32));
+                hidx[local_r] = slot as i32;
+            }
+            if hb.uploads.len() > 1 {
+                hb.uploads.sort_unstable_by_key(|&(slot, _)| slot);
+            }
+        }
+        (hits, hb.uploads.len())
+    }
+
+    /// Release all slots pinned by [`Self::acquire`]; if `publish_ok` (replay
+    /// and `cudaStreamSynchronize` succeeded), publish uploaded miss slots into
+    /// `self.map` for all runners to reuse.
+    fn release(&mut self, hb: &mut HsBatch, publish_ok: bool) {
+        if publish_ok {
+            for &(slot, key) in &hb.publish {
+                self.map.entry(key).or_insert(slot);
+                if self.map.get(&key) != Some(&slot) {
+                    // Another runner published this same trunk first; free our duplicate slot.
+                    self.slots[slot as usize] = None;
+                    self.ref_bit[slot as usize] = false;
+                }
+            }
+        } else {
+            for &(slot, _) in &hb.publish {
+                self.slots[slot as usize] = None;
+                self.ref_bit[slot as usize] = false;
+            }
+        }
+        for &slot in &hb.pinned {
+            let s = slot as usize;
+            debug_assert!(self.in_use[s] > 0);
+            self.in_use[s] -= 1;
+        }
+        hb.pinned.clear();
+        hb.publish.clear();
+        hb.uploads.clear();
+    }
+}
+
 /// CUDA-graph replays for the lattice nets (`LATTICE_CUDA_GRAPH=1`;
 /// TensorRT, trunk-gather nets): one graph per row-count bucket and tier.
 /// A call goes to the smallest bucket it fits, its real rows copied over
@@ -1586,14 +1955,19 @@ struct Graphs {
     g1: Vec<Graph>,
     g1_rows: Vec<usize>,
     g2: Vec<Graph>,
+    hs_cache: Option<Arc<Mutex<HsCache>>>,
+    hs_batch: HsBatch,
     c: usize,
-    _alloc: ort::memory::Allocator,
+    /// Shared `hs` device tensor bound by all `g2` buckets across runners when
+    /// `hs_cache` is enabled (kept alive after `g2` and before `_alloc` in drop order).
+    _shared_hs: Option<Arc<SharedHsBuf>>,
+    _alloc: Allocator,
 }
 
 /// `LATTICE_CG1` / `LATTICE_CG2`: the buckets' row counts (comma-separated;
 /// tier 1 16..256, tier 2 16..512 with a 96-row bucket to avoid 65..96 -> 128
 /// padding waste; larger calls chunk over the largest bucket);
-/// `LATTICE_CG_KIDS`: tier-2 kids per bucket row (default 48).
+/// `LATTICE_CG_KIDS`: tier-2 kids per bucket row (default 48 on 7x7, 64 on board10).
 fn cg_buckets(var: &str) -> Vec<usize> {
     env::var(var)
         .ok()
@@ -1616,7 +1990,7 @@ fn cg_kids_per_row() -> usize {
     env::var("LATTICE_CG_KIDS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(48)
+        .unwrap_or(DEFAULT_CG_KIDS)
 }
 
 pub fn cuda_graph_on() -> bool {
@@ -1840,20 +2214,47 @@ pub fn t2_cache_snapshot() -> [u64; 4] {
 }
 
 impl Graphs {
+    /// Build a standalone runner's CUDA graphs (1-runner convenience wrapper).
+    #[cfg(test)]
+    fn build(dir: &Path, fp16: bool, c: usize) -> Result<Self> {
+        let (gr, _) = Self::build_shared(dir, fp16, c, 1, None)?;
+        Ok(gr)
+    }
+
     /// Build every bucket's session on one engine per tier (profile 1 row
     /// up to the largest bucket, cached beside the plain engine), bind its
-    /// buffers, fill them with valid inputs and capture its graph.
-    fn build(dir: &Path, fp16: bool, c: usize) -> Result<Self> {
-        use ort::memory::{AllocationDevice, Allocator, AllocatorType, MemoryInfo, MemoryType};
+    /// buffers, fill them with valid inputs and capture its graph. When
+    /// `hs_cache_on()`, the first runner allocates a shared `hs` device tensor
+    /// and [`HsCache`] returned in `Option<(Arc<SharedHsBuf>, Arc<Mutex<HsCache>>)>`
+    /// for all sibling runners to bind and share.
+    #[allow(clippy::type_complexity)]
+    fn build_shared(
+        dir: &Path,
+        fp16: bool,
+        c: usize,
+        n_runners: usize,
+        existing_hs: Option<(Arc<SharedHsBuf>, Arc<Mutex<HsCache>>)>,
+    ) -> Result<(Self, Option<(Arc<SharedHsBuf>, Arc<Mutex<HsCache>>)>)> {
         let e = |e: OrtError| anyhow!("{e}");
         let b1 = cg_buckets("LATTICE_CG1");
         let b2 = cg_buckets("LATTICE_CG2");
         let kpr = cg_kids_per_row();
         let m1 = *b1.iter().max().unwrap_or(&16);
         let m2 = *b2.iter().max().unwrap_or(&16);
+        let use_hs_cache = hs_cache_on() && !b2.is_empty();
+        // Ensure capacity strictly exceeds `n_runners * m2` so concurrent replays
+        // across all runners can never exhaust unpinned victim slots.
+        let min_slots = n_runners.max(1) * m2 + 1;
+        let hs_slots = if let Some((ref sh, _)) = existing_hs {
+            sh.cap
+        } else if use_hs_cache {
+            hs_cache_slots().max(min_slots)
+        } else {
+            0
+        };
         let p1 = |b: usize| format!("ridx:{b}x{MAX_ACTIVE},rscal:{b}x{N_SCALARS}");
-        let p2 = |b: usize, t: usize| {
-            format!("hs:{b}x{c}x{MAPN}x{MAPN},hidx:{b},nidx:{b}x{MAX_ACTIVE},nscal:{b}x{N_SCALARS},kid:{t}")
+        let p2 = |b: usize, t: usize, u: usize| {
+            format!("hs:{u}x{c}x{MAPN}x{MAPN},hidx:{b},nidx:{b}x{MAX_ACTIVE},nscal:{b}x{N_SCALARS},kid:{t}")
         };
         let cuda = Cuda::load()?;
         let one = one_stream();
@@ -1864,7 +2265,7 @@ impl Graphs {
                 .join("tier1_cg.trt_cache")
                 .to_string_lossy()
                 .into_owned();
-            crate::ort_net::build_trt_profile_stream(
+            build_trt_profile_stream(
                 &p,
                 fp16,
                 &cache,
@@ -1881,13 +2282,18 @@ impl Graphs {
                 .join("tier2_cg.trt_cache")
                 .to_string_lossy()
                 .into_owned();
-            crate::ort_net::build_trt_profile_stream(
+            let (u_min, u_opt, u_max) = if hs_slots > 0 {
+                (hs_slots, hs_slots, hs_slots)
+            } else {
+                (1, m2.min(128), m2)
+            };
+            build_trt_profile_stream(
                 &p,
                 fp16,
                 &cache,
-                &p2(1, 1),
-                &p2(m2.min(128), m2.min(128) * kpr),
-                &p2(m2, m2 * kpr),
+                &p2(1, 1, u_min),
+                &p2(m2.min(128), m2.min(128) * kpr, u_opt),
+                &p2(m2, m2 * kpr, u_max),
                 true,
                 st,
             )
@@ -1902,6 +2308,40 @@ impl Graphs {
         .map_err(e)?;
         let alloc = Allocator::new(&first, mem).map_err(e)?;
         let hw = c * CELLS;
+        let shared_pair = if let Some(pair) = existing_hs {
+            Some(pair)
+        } else if hs_slots > 0 {
+            let sh_mem = MemoryInfo::new(
+                AllocationDevice::CUDA,
+                0,
+                AllocatorType::Device,
+                MemoryType::Default,
+            )
+            .map_err(e)?;
+            let sh_alloc = Allocator::new(&first, sh_mem).map_err(e)?;
+            let mut hs = Tensor::<f16>::new(&sh_alloc, [hs_slots, c, MAPN, MAPN]).map_err(e)?;
+            let hs_ptr = hs.data_ptr_mut() as usize;
+            // Zero-init in chunks so we never allocate a full `hs_slots * hw` host Vec.
+            let chunk_slots = hs_slots.min(128);
+            let zeros = vec![f16::ZERO; chunk_slots * hw];
+            let mut off = 0usize;
+            while off < hs_slots {
+                let take = (hs_slots - off).min(chunk_slots);
+                cuda.h2d(hs_ptr + off * hw * size_of::<f16>(), &zeros[..take * hw])?;
+                cuda.sync()?;
+                off += take;
+            }
+            let buf = Arc::new(SharedHsBuf {
+                dev_ptr: hs_ptr,
+                cap: hs_slots,
+                tensor: hs,
+                _alloc: sh_alloc,
+            });
+            let cache = Arc::new(Mutex::new(HsCache::new(hs_slots)));
+            Some((buf, cache))
+        } else {
+            None
+        };
         let mut first = Some(first);
         let mut g1 = Vec::new();
         for &b in &b1 {
@@ -1948,7 +2388,6 @@ impl Graphs {
             let sess = mk2()?;
             let t = b * kpr;
             let has_energy = sess.outputs().iter().any(|o| o.name() == "energy");
-            let mut hs = Tensor::<f16>::new(&alloc, [b, c, MAPN, MAPN]).map_err(e)?;
             let mut hidx = Tensor::<i32>::new(&alloc, [b]).map_err(e)?;
             let mut nidx = Tensor::<i32>::new(&alloc, [b, MAX_ACTIVE]).map_err(e)?;
             let mut nscal = Tensor::<f32>::new(&alloc, [b, N_SCALARS]).map_err(e)?;
@@ -1956,8 +2395,21 @@ impl Graphs {
             let mut logit = Tensor::<f32>::new(&alloc, [t]).map_err(e)?;
             let mut value = Tensor::<f32>::new(&alloc, [t]).map_err(e)?;
             let mut v2 = Tensor::<f32>::new(&alloc, [b]).map_err(e)?;
+            let mut bind = sess.create_binding().map_err(e)?;
+            let mut keep = Vec::with_capacity(5);
+            let (hs_dev, trunks_cap) = if let Some((ref sh_buf, _)) = shared_pair {
+                bind.bind_input("hs", &sh_buf.tensor).map_err(e)?;
+                (sh_buf.dev_ptr, sh_buf.cap)
+            } else {
+                let mut hs = Tensor::<f16>::new(&alloc, [b, c, MAPN, MAPN]).map_err(e)?;
+                let hs_ptr = hs.data_ptr_mut() as usize;
+                cuda.h2d(hs_ptr, &vec![f16::ZERO; b * hw])?;
+                bind.bind_input("hs", &hs).map_err(e)?;
+                keep.push(hs.into_dyn());
+                (hs_ptr, b)
+            };
             let mut dev = GraphDev {
-                hs: hs.data_ptr_mut() as usize,
+                hs: hs_dev,
                 hidx: hidx.data_ptr_mut() as usize,
                 nidx: nidx.data_ptr_mut() as usize,
                 nscal: nscal.data_ptr_mut() as usize,
@@ -1967,14 +2419,11 @@ impl Graphs {
                 v2: v2.data_ptr_mut() as usize,
                 ..Default::default()
             };
-            cuda.h2d(dev.hs, &vec![f16::ZERO; b * hw])?;
             cuda.h2d(dev.hidx, &vec![0i32; b])?;
             cuda.h2d(dev.nidx, &vec![SPARSE_DIM as i32; b * MAX_ACTIVE])?;
             cuda.h2d(dev.nscal, &vec![0f32; b * N_SCALARS])?;
             cuda.h2d(dev.kid, &vec![0i32; t])?;
             cuda.sync()?;
-            let mut bind = sess.create_binding().map_err(e)?;
-            bind.bind_input("hs", &hs).map_err(e)?;
             bind.bind_input("hidx", &hidx).map_err(e)?;
             bind.bind_input("nidx", &nidx).map_err(e)?;
             bind.bind_input("nscal", &nscal).map_err(e)?;
@@ -1987,20 +2436,18 @@ impl Graphs {
                 dev.energy = Some(en.data_ptr_mut() as usize);
                 bind.bind_output("energy", en).map_err(e)?;
             }
+            keep.push(hidx.into_dyn());
+            keep.push(nidx.into_dyn());
+            keep.push(nscal.into_dyn());
+            keep.push(kid.into_dyn());
             let mut g = Graph {
                 rows: b,
                 kids: t,
-                trunks: b,
+                trunks: trunks_cap,
                 sess,
                 bind,
                 dev,
-                _keep: vec![
-                    hs.into_dyn(),
-                    hidx.into_dyn(),
-                    nidx.into_dyn(),
-                    nscal.into_dyn(),
-                    kid.into_dyn(),
-                ],
+                _keep: keep,
             };
             for _ in 0..3 {
                 g.run(true)?;
@@ -2010,22 +2457,49 @@ impl Graphs {
         g1.sort_by_key(|g| g.rows);
         g2.sort_by_key(|g| g.rows);
         let g1_rows = g1.iter().map(|g| g.rows).collect();
-        Ok(Graphs {
-            cuda,
-            g1,
-            g1_rows,
-            g2,
-            c,
-            _alloc: alloc,
-        })
+        let (shared_hs, hs_cache) = match &shared_pair {
+            Some((buf, cache)) => (Some(buf.clone()), Some(cache.clone())),
+            None => (None, None),
+        };
+        Ok((
+            Graphs {
+                cuda,
+                g1,
+                g1_rows,
+                g2,
+                hs_cache,
+                hs_batch: HsBatch::default(),
+                c,
+                _shared_hs: shared_hs,
+                _alloc: alloc,
+            },
+            shared_pair,
+        ))
+    }
+
+    /// Release any host `Trunk` Arcs held by the shared GPU `hs` cache when
+    /// the last runner tears down (safe against concurrent sibling teardown).
+    fn clear_hs_cache(&mut self) {
+        if let Some(hc) = self.hs_cache.take() {
+            if let Ok(mu) = Arc::try_unwrap(hc) {
+                mu.into_inner().unwrap_or_else(|p| p.into_inner()).clear();
+            }
+        }
+    }
+
+    #[inline]
+    fn has_hs_cache(&self) -> bool {
+        self.hs_cache.is_some()
     }
 
     /// Tier 1 over CUDA graphs: replays the smallest fitting bucket, or chunks
     /// across buckets when `n1` exceeds the largest bucket (zero plain `s1`
     /// fallbacks, bit-exact because tier 1 is strictly row-independent). Only
     /// copies `h` D2H for the leading `[0..n1_trunks)` rows (skipping D2H of
-    /// `h` completely for value-only rows). Returns the number of graph replays
-    /// executed (`0` if `g1` is empty).
+    /// `h` completely for value-only rows) and constructs [`Trunk`]s straight
+    /// from `pin_out` when pinned staging is active. Returns the number of graph
+    /// replays executed (`0` if `g1` is empty).
+    #[allow(clippy::too_many_arguments)]
     fn tier1(
         &mut self,
         n1: usize,
@@ -2033,6 +2507,7 @@ impl Graphs {
         ridx: &[i32],
         rscal: &[f32],
         out_v1: &mut Vec<f32>,
+        out_h: &mut Vec<Trunk>,
         t1_h: &mut Vec<f16>,
     ) -> Result<usize> {
         if pick_tier1_chunk(n1, &self.g1_rows).is_none() {
@@ -2041,8 +2516,8 @@ impl Graphs {
         let hw = self.c * CELLS;
         let n1_tr = n1_trunks.min(n1);
         out_v1.resize(n1, 0.0);
-        if n1_tr > 0 {
-            ensure_len(t1_h, n1_tr * hw, f16::ZERO);
+        if n1_tr > 0 && out_h.capacity() < n1_tr {
+            out_h.reserve(n1_tr - out_h.len());
         }
         let one = one_stream();
         let mut off = 0usize;
@@ -2062,16 +2537,159 @@ impl Graphs {
             let tc = Instant::now();
             self.cuda.d2h(&mut out_v1[off..off + take], g.dev.v1)?;
             let h_take = tier1_chunk_h_take(n1_tr, off, take);
-            if h_take > 0 {
-                self.cuda
-                    .d2h(&mut t1_h[off * hw..(off + h_take) * hw], g.dev.h)?;
-            }
+            let h_pin_off = if h_take > 0 {
+                let p = self.cuda.d2h_pin_f16(g.dev.h, h_take * hw)?;
+                if p.is_none() {
+                    ensure_len(t1_h, h_take * hw, f16::ZERO);
+                    self.cuda.d2h(&mut t1_h[..h_take * hw], g.dev.h)?;
+                }
+                p
+            } else {
+                None
+            };
             self.cuda.sync()?;
+            if h_take > 0 {
+                if let Some(pin_off) = h_pin_off {
+                    self.cuda.read_trunks_from_pin(pin_off, h_take, hw, out_h);
+                } else {
+                    out_h.extend(t1_h[..h_take * hw].chunks(hw).map(Trunk::from));
+                }
+            }
             GRAPH_PROF[0].fetch_add((tb - ta).as_nanos() as u64, Relaxed);
             GRAPH_PROF[1].fetch_add((tc - tb).as_nanos() as u64, Relaxed);
             GRAPH_PROF[2].fetch_add(tc.elapsed().as_nanos() as u64, Relaxed);
             off += take;
             replays += 1;
+        }
+        Ok(replays)
+    }
+
+    /// Whether a single tier-2 graph bucket fits `(n2, t)` when using the shared
+    /// `hs` cache (where `g.trunks == hs_cache.cap >= g.rows >= n2 >= nh`).
+    fn fits_single_tier2_cached(&self, n2: usize, t: usize) -> bool {
+        self.g2.iter().any(|g| g.rows >= n2 && g.kids >= t)
+    }
+
+    /// Upload only the cache-miss trunk slices recorded in `ups` into `dev_hs`,
+    /// coalescing contiguous GPU slots into single `h2d_gather_f16` transfers
+    /// (zero DMA when all trunks hit). Runs completely outside the `HsCache` lock.
+    fn upload_hs_misses(
+        cu: &Cuda,
+        ups: &[(u32, u32)],
+        dev_hs: usize,
+        hw: usize,
+        b: &Batch,
+        t1_h: &[Trunk],
+    ) -> Result<()> {
+        let trunk_bytes = hw * size_of::<f16>();
+        let mut i = 0usize;
+        while i < ups.len() {
+            let s0 = ups[i].0 as usize;
+            let mut j = i + 1;
+            while j < ups.len() && ups[j].0 as usize == s0 + (j - i) {
+                j += 1;
+            }
+            let run_len = j - i;
+            let dst = dev_hs + s0 * trunk_bytes;
+            let imgs = ups[i..j].iter().map(|&(_, pos)| -> &[f16] {
+                match &b.trunk[pos as usize] {
+                    TrunkSrc::Given(x) => x,
+                    TrunkSrc::Row(r) => &t1_h[*r],
+                }
+            });
+            if !cu.h2d_gather_f16(dst, run_len, hw, imgs)? {
+                for &(slot, pos) in &ups[i..j] {
+                    let img: &[f16] = match &b.trunk[pos as usize] {
+                        TrunkSrc::Given(x) => x,
+                        TrunkSrc::Row(r) => &t1_h[*r],
+                    };
+                    cu.h2d(dev_hs + (slot as usize) * trunk_bytes, img)?;
+                }
+            }
+            i = j;
+        }
+        Ok(())
+    }
+
+    /// Tier 2 on the smallest fitting bucket using the shared GPU `hs` cache,
+    /// uploading only cache-miss trunks. Caller must have populated `scratch.kid`
+    /// for `[r0..r1)`.
+    fn tier2_cached(
+        &mut self,
+        b: &Batch,
+        r0: usize,
+        r1: usize,
+        k0: usize,
+        k1: usize,
+        scratch: &mut RunScratch,
+    ) -> Result<bool> {
+        let cn = r1 - r0;
+        let t = scratch.kid.len();
+        let Some(g) = self.g2.iter_mut().find(|g| g.rows >= cn && g.kids >= t) else {
+            return Ok(false);
+        };
+        let hc_arc = self.hs_cache.as_ref().expect("hs_cache enabled");
+        let hb = &mut self.hs_batch;
+        let cu = &self.cuda;
+        let hw = self.c * CELLS;
+        let ta = Instant::now();
+        let (hits, n_up) = {
+            let mut hc = hc_arc.lock().unwrap_or_else(|p| p.into_inner());
+            hc.acquire(&b.trunk, &scratch.out_h, r0, r1, &mut scratch.hidx, hb)
+        };
+        HS_CACHE_STATS[0].fetch_add(cn as u64, Relaxed);
+        HS_CACHE_STATS[1].fetch_add(hits as u64, Relaxed);
+        HS_CACHE_STATS[2].fetch_add(n_up as u64, Relaxed);
+        let n2 = b.n2();
+        let real_kids = b.kids_flat.len();
+        ensure_len(&mut scratch.out_logit, real_kids, 0.0);
+        ensure_len(&mut scratch.out_value, real_kids, 0.0);
+        ensure_len(&mut scratch.out_v2, n2, 0.0);
+        ensure_len(&mut scratch.out_energy, n2, 0.0);
+        let res = (|| -> Result<()> {
+            if n_up > 0 {
+                Self::upload_hs_misses(cu, &hb.uploads, g.dev.hs, hw, b, &scratch.out_h)?;
+            }
+            Self::finish_tier2(
+                cu,
+                g,
+                ta,
+                &scratch.hidx,
+                &b.nidx[r0 * MAX_ACTIVE..r1 * MAX_ACTIVE],
+                &b.nscal[r0 * N_SCALARS..r1 * N_SCALARS],
+                &scratch.kid,
+                &mut scratch.out_logit[k0..k1],
+                &mut scratch.out_value[k0..k1],
+                &mut scratch.out_v2[r0..r1],
+                &mut scratch.out_energy[r0..r1],
+            )
+        })();
+        hc_arc
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .release(hb, res.is_ok());
+        res?;
+        Ok(true)
+    }
+
+    /// Chunk an oversized tier-2 batch across CUDA-graph buckets using the shared
+    /// GPU `hs` cache (zero plain `s2` fallbacks).
+    fn tier2_chunked_cached(&mut self, b: &Batch, scratch: &mut RunScratch) -> Result<usize> {
+        let Some((max_rows, max_kids, max_trunks)) = self.max_tier2_limits() else {
+            return Ok(0);
+        };
+        let Some(chunks) = plan_t2_chunks(b, max_rows, max_kids, max_trunks) else {
+            return Ok(0);
+        };
+        if chunks.is_empty() {
+            return Ok(0);
+        }
+        let mut replays = 0usize;
+        for (r0, r1, k0, k1) in chunks {
+            let _ = prepare_t2_kid(b, r0, r1, k0, scratch);
+            let ok = self.tier2_cached(b, r0, r1, k0, k1, scratch)?;
+            debug_assert!(ok, "chunk must fit max g2 bucket");
+            replays += usize::from(ok);
         }
         Ok(replays)
     }
@@ -2621,8 +3239,12 @@ fn runner(
     loop {
         if !pop_batch_from_queue(q, &mut jobs) {
             // TensorRT sessions can abort the process at teardown
-            // (see `ort_net::OrtNet`'s drop): leak the graphs'.
-            forget(graphs.take());
+            // (see `ort_net::OrtNet`'s drop): drop cached host trunk Arcs first,
+            // then leak the graphs' TRT sessions.
+            if let Some(mut gr) = graphs.take() {
+                gr.clear_hs_cache();
+                forget(gr);
+            }
             return;
         }
         let enq0 = q.enq_rows.load(Relaxed);
@@ -3003,14 +3625,21 @@ impl OrtLatticeEval {
             build_mu: Arc::new(Mutex::new(())),
         };
         let use_graphs = ep == "trt" && gather && cuda_graph_on();
+        let n_runners = runners.max(1);
         let queue = Arc::new(Queue::default());
         let mut hs = Vec::new();
-        queue.sessions.store(runners.max(1), Relaxed);
-        for _ in 0..runners.max(1) {
+        queue.sessions.store(n_runners, Relaxed);
+        let mut shared_hs: Option<(Arc<SharedHsBuf>, Arc<Mutex<HsCache>>)> = None;
+        for _ in 0..n_runners {
             let (plain, graphs) = if use_graphs {
                 // CUDA graphs serve all tier-1 calls (chunked) and tier-2 calls;
                 // build plain TRT fallback sessions lazily only if ever needed.
-                (PlainSessions::lazy(plain_cfg.clone()), Some(Graphs::build(dir, fp16, c)?))
+                let (gr, sh) =
+                    Graphs::build_shared(dir, fp16, c, n_runners, shared_hs.clone())?;
+                if shared_hs.is_none() {
+                    shared_hs = sh;
+                }
+                (PlainSessions::lazy(plain_cfg.clone()), Some(gr))
             } else {
                 let s1 = build_plain_s1(&plain_cfg)?;
                 let s2 = build_plain_s2(&plain_cfg)?;
@@ -5633,10 +6262,174 @@ mod tests {
     }
 
     #[test]
+    fn hs_cache_slot_assignment_eviction_and_coalescing() {
+        let hw = 8usize;
+        let mk_trunk = |tag: usize| -> Trunk {
+            (0..hw)
+                .map(|k| f16::from_f32((tag * 100 + k) as f32 * 0.01))
+                .collect::<Vec<_>>()
+                .into()
+        };
+        let trunks: Vec<Trunk> = (0..10).map(mk_trunk).collect();
+        let row_trunks: Vec<Trunk> = (10..13).map(mk_trunk).collect();
+        let cap = 6usize;
+        let mut hc = HsCache::new(cap);
+        let mut gpu_hs = vec![f16::ZERO; cap * hw];
+        let mut hidx = Vec::new();
+        let mut hb = HsBatch::default();
+
+        let apply_uploads = |hb: &HsBatch, srcs: &[TrunkSrc], gpu_hs: &mut [f16]| {
+            // Verify uploads are strictly sorted by GPU slot.
+            for w in hb.uploads.windows(2) {
+                assert!(w[0].0 < w[1].0);
+            }
+            for &(slot, pos) in &hb.uploads {
+                let img: &[f16] = match &srcs[pos as usize] {
+                    TrunkSrc::Given(x) => x,
+                    TrunkSrc::Row(i) => &row_trunks[*i],
+                };
+                let s = slot as usize;
+                gpu_hs[s * hw..(s + 1) * hw].copy_from_slice(img);
+            }
+        };
+        let verify_gpu = |srcs: &[TrunkSrc], hidx: &[i32], gpu_hs: &[f16]| {
+            assert_eq!(srcs.len(), hidx.len());
+            for (src, &slot) in srcs.iter().zip(hidx) {
+                let s = slot as usize;
+                assert!(s < cap);
+                let want: &[f16] = match src {
+                    TrunkSrc::Given(x) => x,
+                    TrunkSrc::Row(i) => &row_trunks[*i],
+                };
+                assert_eq!(
+                    gpu_hs[s * hw..(s + 1) * hw]
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .collect::<Vec<_>>(),
+                    want.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                );
+            }
+        };
+
+        // 1) Cold batch with duplicate Given and Row trunks -> 3 unique uploads, deduped slots.
+        let b1 = vec![
+            TrunkSrc::Given(trunks[0].clone()),
+            TrunkSrc::Row(0),
+            TrunkSrc::Given(trunks[0].clone()),
+            TrunkSrc::Given(trunks[1].clone()),
+            TrunkSrc::Row(0),
+        ];
+        let (hits, ups) = hc.acquire(&b1, &row_trunks, 0, b1.len(), &mut hidx, &mut hb);
+        assert_eq!((hits, ups), (0, 3));
+        assert_eq!(hidx[0], hidx[2]);
+        assert_eq!(hidx[1], hidx[4]);
+        // Not yet published before release -> sibling runner cannot see un-synced slots!
+        assert!(hc.map.is_empty());
+        apply_uploads(&hb, &b1, &mut gpu_hs);
+        verify_gpu(&b1, &hidx, &gpu_hs);
+        hc.release(&mut hb, true);
+        assert_eq!(hc.map.len(), 3);
+        assert!(hc.in_use.iter().all(|&c| c == 0));
+        // ABA guard: resident trunks stay alive via Arc clone in cache.
+        assert!(Arc::strong_count(&trunks[0]) >= 2);
+
+        // 2) Next batch using the same trunks (including Row(0) now passed as Given!) -> 100% hits, 0 uploads!
+        let b2 = vec![
+            TrunkSrc::Given(row_trunks[0].clone()),
+            TrunkSrc::Given(trunks[1].clone()),
+            TrunkSrc::Given(trunks[0].clone()),
+        ];
+        let (hits, ups) = hc.acquire(&b2, &row_trunks, 0, b2.len(), &mut hidx, &mut hb);
+        assert_eq!((hits, ups), (3, 0));
+        assert!(hb.uploads.is_empty());
+        verify_gpu(&b2, &hidx, &gpu_hs);
+        hc.release(&mut hb, true);
+
+        // 3) Concurrent overlapping replays from 2 runners:
+        //    - Runner A pins trunks[0] (hit) + trunks[2] (new miss)
+        //    - Runner B concurrently requests trunks[2] (also miss since A hasn't synced yet!)
+        //      + trunks[3], trunks[4], trunks[5] (fills cap=6)
+        //    - Neither runner may evict any slot pinned by the other!
+        let ba = vec![
+            TrunkSrc::Given(trunks[0].clone()),
+            TrunkSrc::Given(trunks[2].clone()),
+        ];
+        let bb = vec![
+            TrunkSrc::Given(trunks[2].clone()),
+            TrunkSrc::Given(trunks[3].clone()),
+            TrunkSrc::Given(trunks[4].clone()),
+            TrunkSrc::Given(trunks[5].clone()),
+        ];
+        let mut hidx_a = Vec::new();
+        let mut hidx_b = Vec::new();
+        let mut hb_a = HsBatch::default();
+        let mut hb_b = HsBatch::default();
+        let (ha, ua) = hc.acquire(&ba, &row_trunks, 0, ba.len(), &mut hidx_a, &mut hb_a);
+        let (hb_hits, ub) = hc.acquire(&bb, &row_trunks, 0, bb.len(), &mut hidx_b, &mut hb_b);
+        assert_eq!((ha, ua), (1, 1));
+        assert_eq!((hb_hits, ub), (0, 4));
+        // Runner A's slots and Runner B's slots are completely disjoint!
+        assert_ne!(hidx_a[1], hidx_b[0]);
+        apply_uploads(&hb_a, &ba, &mut gpu_hs);
+        apply_uploads(&hb_b, &bb, &mut gpu_hs);
+        verify_gpu(&ba, &hidx_a, &gpu_hs);
+        verify_gpu(&bb, &hidx_b, &gpu_hs);
+        // A publishes trunks[2] first; B sees duplicate and drops its extra slot cleanly.
+        hc.release(&mut hb_a, true);
+        hc.release(&mut hb_b, true);
+        assert!(hc.in_use.iter().all(|&c| c == 0));
+        assert_eq!(
+            hc.map.get(&(trunks[2].as_ptr() as usize)),
+            Some(&(hidx_a[1] as u32))
+        );
+        assert!(hc.slots[hidx_b[0] as usize].is_none());
+
+        // 4) Failed replay rolls back without publishing or leaking in_use.
+        let bf = vec![TrunkSrc::Given(trunks[6].clone())];
+        let (_, uf) = hc.acquire(&bf, &row_trunks, 0, bf.len(), &mut hidx, &mut hb);
+        assert_eq!(uf, 1);
+        hc.release(&mut hb, false);
+        assert!(!hc.map.contains_key(&(trunks[6].as_ptr() as usize)));
+        assert!(hc.in_use.iter().all(|&c| c == 0));
+
+        // 5) Sustained churn across 10 trunks with cap=6 -> every row always matches GPU contents.
+        for step in 0..32usize {
+            let batch: Vec<TrunkSrc> = (0..4)
+                .map(|j| {
+                    let id = (step + j * 3) % 10;
+                    if id < 8 {
+                        TrunkSrc::Given(trunks[id].clone())
+                    } else {
+                        TrunkSrc::Row(id - 8)
+                    }
+                })
+                .collect();
+            let _ = hc.acquire(&batch, &row_trunks, 0, batch.len(), &mut hidx, &mut hb);
+            apply_uploads(&hb, &batch, &mut gpu_hs);
+            verify_gpu(&batch, &hidx, &gpu_hs);
+            hc.release(&mut hb, true);
+        }
+
+        // 6) clear() drops all held Trunk Arcs cleanly.
+        drop((b1, b2, ba, bb, bf));
+        hc.clear();
+        for t in &trunks {
+            assert_eq!(Arc::strong_count(t), 1);
+        }
+        for t in &row_trunks {
+            assert_eq!(Arc::strong_count(t), 1);
+        }
+    }
+
+    #[test]
     fn tier1_and_tier2_chunking_bit_exact_parity() {
-        // 1) Default LATTICE_CG2 has 96-row bucket and caps at 512 (no unused 1024).
+        // 1) Default LATTICE_CG2 has 96-row bucket and caps at 512 (no unused 1024),
+        // and default LATTICE_CG_KIDS scales for board10 (64 vs 48 on 7x7).
         if env::var_os("LATTICE_CG2").is_none() {
             assert_eq!(cg_buckets("LATTICE_CG2"), vec![16, 32, 64, 96, 128, 256, 512]);
+        }
+        if env::var_os("LATTICE_CG_KIDS").is_none() {
+            assert_eq!(cg_kids_per_row(), DEFAULT_CG_KIDS);
         }
 
         // 2) Tier-1 chunk planner: exact coverage and smallest tail bucket.
