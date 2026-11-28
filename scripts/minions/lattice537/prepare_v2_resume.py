@@ -437,6 +437,7 @@ def export_seed_checkpoint(net1, t2, out_dir, dev, meta_info, src_dir=None, t1_t
         "lview": True,
         "lview_v2": True,
         "t1_trunk": t1_trunk,
+        "t1_node": not t1_trunk,
         "gpool": True,
         "t1_from_t2": False,
         "copied_aux": copied_aux,
@@ -534,6 +535,7 @@ def run_self_test():
         lat = json.load(open(os.path.join(out_dir, "lattice.json")))
         assert meta.get("lview_v2") is True, meta
         assert meta.get("t1_trunk") is True, meta
+        assert meta.get("t1_node") is False, meta
         assert meta.get("gpool") is True, meta
         assert lat.get("lview_v2") is True, lat
         assert L.lview_v2_of(os.path.join(out_dir, "net.pt")) is True
@@ -685,6 +687,7 @@ def main():
             lat_chk = json.load(open(os.path.join(tmp, "lattice.json")))
             assert meta_chk["lview_v2"] is True and lat_chk["lview_v2"] is True
             assert meta_chk["t1_trunk"] is t1_trunk
+            assert meta_chk["t1_node"] is (not t1_trunk)
             assert os.path.getsize(os.path.join(tmp, "tier1.onnx")) > 0
             assert os.path.getsize(os.path.join(tmp, "tier2.onnx")) > 0
             print("dry-run export check PASSED (temporary dir cleaned up)")

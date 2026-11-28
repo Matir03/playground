@@ -1,154 +1,248 @@
 #!/bin/bash
-# board10 (2026-11-10, user): Minions on the full game's 10x10 board (cargo feature board10: ten graveyards, eight to
-# win, necromancers c2/h7), trained FROM SCRATCH with everything else as lattice537's current recipe (start_cycle.sh
-# there): lattice two-tier search, qprp2 (quickp + rp2), take, MAX tier-1 backup, pw 16/0.5, vprior 100, the energy /
-# cdf / cdf2 heads, MSE values, trunk pos:96x8 + tier 2 96x6, tier-2 phase 2 nodes per tier-1 record (n 512).
-# Hyperparameters (LR, epochs, window, records per gen) are first guesses for a from-scratch start, to be refit.
-# Loop: generate with the newest net -> train it on the last WINDOW gens -> next. Self-play and training never share
-# the GPU (sequential). Every EVAL_EVERY gens, in line through chunked_match.py: vs gen g-EVAL_EVERY and vs the greedy
-# bot (an absolute yardstick from scratch). Openings: the saved pool ($D/openings.bin, net-sampled turns from the start,
-# start turn geometric mean START_MEAN), refilled with the current net when it runs low.
+# board10 (2026-11-10, upgraded 2026-11-28 to V2 + Section 5 + 4-gen evals + 12-gen championship gates):
+# Minions on the full game's 10x10 board (cargo feature board10: ten graveyards, eight to win, necromancers c2/h7).
+# Loop: generate with newest chain net (or champion if SP_CHAMP=1) -> train on last WINDOW compatible gens
+# (clean V1/V2 isolation via LVIEW_V2 marker, DATA_MIN_GEN, MIN_WINDOW) -> periodic eval every CHECK_EVERY (4) gens
+# (eval_match.sh: 32g vs champion, eval-only) and championship gate every GATE_EVERY (12) gens (gate.sh: 64g incl.
+# 4 featured --shadow games, promotes at GATE_MIN=0.55). Self-play, training, and synchronous evals/gates (GATE_SYNC=1)
+# never share the GPU.
 # Stop: touch $D/STOP (checked between generations). Launch via start_cycle.sh.
 cd /home/matir/playground
 source scripts/ort-env.sh > /dev/null
 export MINIONS_N=10
 D=data/models/minions/board10
+S=scripts/minions/board10
 S7=scripts/minions/lattice537
 PY=python/.venv/bin/python
-BIN=$D/bin/minions-engine
-LR=${LR:-1e-3}
-EPOCHS=${EPOCHS:-1}
-WINDOW=${WINDOW:-4}
-T1_ARCH=${T1_ARCH:-pos:96x8}
-T2_ARCH=${T2_ARCH:-96x6}
-EVAL_EVERY=${EVAL_EVERY:-6}
+BIN=${BIN:-$D/bin/minions-engine}
+LR=${LR:-3e-4}
+EPOCHS=${EPOCHS:-0.5}
+WINDOW=${WINDOW:-8}
+MIN_WINDOW=${MIN_WINDOW:-2}
+DATA_MIN_GEN=${DATA_MIN_GEN:-0}
+T1_ARCH=${T1_ARCH:-pos:128x10}
+T2_ARCH=${T2_ARCH:-32x4}
+GATE_EVERY=${GATE_EVERY:-12}
+CHECK_EVERY=${CHECK_EVERY:-4}
+GATE_SYNC=${GATE_SYNC:-1}
+CHAIN=${CHAIN:-1}
+SP_CHAMP=${SP_CHAMP:-0}
 KEEP_DATA=${KEEP_DATA:-12}
-START_MEAN=${START_MEAN:-10}
+START_MEAN=${START_MEAN:-0}
 VPRIOR=${VPRIOR:-100}
-mkdir -p $D/data $D/nets $D/explorer
-if [ ! -f $D/nets/gen0/meta.json ]; then
+export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.50}
+mkdir -p "$D/data" "$D/nets" "$D/explorer"
+rm -f "$D/gate.lock" "$D/evals.lock" "$D/training.busy" "$D/gate.busy"
+if [ ! -f "$D/nets/gen0/meta.json" ]; then
   echo "=== gen 0: random init ($T1_ARCH, tier 2 $T2_ARCH) ($(date +%T))"
-  $PY python/minions_lattice_learner.py --export-only --t1-arch $T1_ARCH --arch $T2_ARCH $LEARN_FLAGS --out $D/nets/gen0 > $D/nets/gen0.train.log 2>&1 \
-    || { tail $D/nets/gen0.train.log; exit 1; }
+  $PY python/minions_lattice_learner.py --export-only --t1-arch "$T1_ARCH" --arch "$T2_ARCH" $LEARN_FLAGS --out "$D/nets/gen0" > "$D/nets/gen0.train.log" 2>&1 \
+    || { tail "$D/nets/gen0.train.log"; exit 1; }
 fi
+is_lview_v2_net() {  # returns 0 iff net dir $1 has "lview_v2": true in meta.json or lattice.json
+  local d=$1 f
+  for f in "$d/meta.json" "$d/lattice.json"; do
+    [ -f "$f" ] && grep -q '"lview_v2"[[:space:]]*:[[:space:]]*true' "$f" && return 0
+  done
+  return 1
+}
+champ() { cat "$D/champion" 2>/dev/null || echo 110; }
+base() {
+  if [ "${CHAIN:-1}" = 1 ] && [ -f "$D/chain" ]; then
+    cat "$D/chain"
+  else
+    champ
+  fi
+}
 if [ -z "$START" ]; then
   START=1
-  for g in $(ls $D/data | sed -n 's/^gen\([0-9]*\)$/\1/p' | sort -n); do [ -f $D/data/gen$g/DONE ] && START=$((g + 1)); done
+  for g in $(ls "$D/data" | sed -n 's/^gen\([0-9]*\)$/\1/p' | sort -n); do
+    [ -f "$D/data/gen$g/DONE" ] && START=$((g + 1))
+  done
+  # Resuming from a freshly prepared seed net (e.g. nets/gen110 in $D/chain while last DONE data is gen109):
+  # advance START to chain + 1 so new data does not collide with the seed net generation.
+  if [ "${CHAIN:-1}" = 1 ] && [ -f "$D/chain" ]; then
+    b_init=$(cat "$D/chain" 2>/dev/null || true)
+    if [[ "$b_init" =~ ^[0-9]+$ ]] && [ -f "$D/nets/gen$b_init/meta.json" ] && [ $((b_init + 1)) -gt "$START" ]; then
+      START=$((b_init + 1))
+    fi
+  fi
 fi
 gen=$START
 POOL=$D/openings.bin
-# Curriculum (user 2026-11-13: "if it's fitting so well, slowly move the distribution earlier and increase the turns
-# left"): $D/curriculum holds "<opening depth median> <turns-left median> <gen of the last step>". After each trained
-# gen, if tier 1's value fit (holdout t1_excess = BCE minus the targets' entropy) is below CURR_MAX_EXCESS and at
-# least CURR_EVERY gens passed since the last step, the depth median drops by one (to OPEN_MIN) and the turns-left
-# median rises by one (to LEFT_MAX). The opening pool is rebuilt whenever it was made under other medians.
+pool_size() {  # Exact opening count using the u32 record size in MOPN header bytes 4..8 (235B on 10x10, 133B on 7x7).
+  [ -f "$POOL" ] || { echo 0; return; }
+  python3 -c '
+import os, struct, sys
+p = sys.argv[1]
+sz = os.path.getsize(p)
+if sz < 8:
+    print(0)
+    sys.exit(0)
+with open(p, "rb") as f:
+    h = f.read(8)
+rec = struct.unpack("<I", h[4:8])[0]
+print((sz - 8) // rec if h[:4] == b"MOPN" and rec > 0 else 0)
+' "$POOL"
+}
+# Curriculum ($D/curriculum holds "<opening depth median> <turns-left median> <gen of last step>"):
+# board10 reached its final distribution at gen 64 (median 6, FULL_GAMES=1, 10% depth-0, money jitter +-4).
 CURR=$D/curriculum
-[ -f $CURR ] || echo "${OPEN_MEDIAN:-16} ${LEFT_MEDIAN:-6} 0" > $CURR
-# 2026-11-13 09:40 (user): "back to 30-turn games instead of 22" -- FULL_GAMES=1 (start_cycle.sh): no turns-left relabel,
-# the opening's end keeps its real turn counter, so a game runs from depth D to the real cap (30 - D turns left); the
-# curriculum then moves only the depth median (the second field is unused).
+[ -f "$CURR" ] || echo "${OPEN_MEDIAN:-6} ${LEFT_MEDIAN:-6} 0" > "$CURR"
 curr_flags() {
-  local o l s; read o l s < $CURR
-  # OPEN_ZERO (user 2026-11-13 11:25: "keep median 10 as long as there's non-trivial mass at 0"): that share starts at
-  # the start position (depth 0).
-  # OPEN_MONEY J (user 2026-11-14): each game's start position gets d extra dollars for one side, d uniform on -J..=J.
-  if [ "${FULL_GAMES:-0}" = 1 ]; then echo "--open-turns-median $o --open-turns-spread ${OPEN_SPREAD:-3} --open-turns-zero-frac ${OPEN_ZERO:-0} --open-money-jitter ${OPEN_MONEY:-0}"; return; fi
+  local o l s; read -r o l s < "$CURR"
+  if [ "${FULL_GAMES:-1}" = 1 ]; then
+    echo "--open-turns-median $o --open-turns-spread ${OPEN_SPREAD:-3} --open-turns-zero-frac ${OPEN_ZERO:-0.1} --open-money-jitter ${OPEN_MONEY:-4}"
+    return
+  fi
   echo "--open-turns-median $o --open-turns-spread ${OPEN_SPREAD:-3} --turns-left-median $l"
+}
+curr_desc() {
+  local o l s; read -r o l s < "$CURR"
+  if [ "${FULL_GAMES:-1}" = 1 ]; then
+    echo "opening depth median $o, real 30-turn games"
+  else
+    echo "opening depth median $o, turns left median $l"
+  fi
 }
 curr_step() {  # curr_step <g>: after gen g trained
   local g=$1 o l s ex
-  read o l s < $CURR
-  ex=$(grep '^holdout after' $D/nets/gen$g.train.log | sed 's/^holdout after: //' | python3 -c "import sys,json; h=json.load(sys.stdin); print(h.get('t1_excess', h.get('t1_bce_excess', 1)))" 2>/dev/null)
-  [ -z "$ex" ] && return
+  [ -f "$D/nets/gen$g.train.log" ] || return 0
+  read -r o l s < "$CURR"
+  ex=$(grep '^holdout after' "$D/nets/gen$g.train.log" | sed 's/^holdout after: //' | python3 -c "import sys,json; h=json.load(sys.stdin); print(h.get('t1_excess', h.get('t1_bce_excess', 1)))" 2>/dev/null)
+  [ -z "$ex" ] && return 0
   if [ $((g - s)) -ge ${CURR_EVERY:-2} ] && python3 -c "import sys; sys.exit(0 if $ex < ${CURR_MAX_EXCESS:-0.01} else 1)" \
-     && { [ $o -gt ${OPEN_MIN:-4} ] || { [ "${FULL_GAMES:-0}" != 1 ] && [ $l -lt ${LEFT_MAX:-18} ]; }; }; then
-    [ $o -gt ${OPEN_MIN:-4} ] && o=$((o - 1))
-    [ "${FULL_GAMES:-0}" != 1 ] && [ $l -lt ${LEFT_MAX:-18} ] && l=$((l + 1))
-    echo "$o $l $g" > $CURR
+     && { [ "$o" -gt ${OPEN_MIN:-6} ] || { [ "${FULL_GAMES:-1}" != 1 ] && [ "$l" -lt ${LEFT_MAX:-18} ]; }; }; then
+    [ "$o" -gt ${OPEN_MIN:-6} ] && o=$((o - 1))
+    [ "${FULL_GAMES:-1}" != 1 ] && [ "$l" -lt ${LEFT_MAX:-18} ] && l=$((l + 1))
+    echo "$o $l $g" > "$CURR"
     echo "  curriculum: t1_excess $ex -> $(curr_desc) (from gen $((g + 1)))"
   else
     echo "  curriculum: t1_excess $ex, holding $(curr_desc) (last step at gen $s)"
   fi
-  # The end of the curriculum: the first gen trained under its final medians (gates the self-play evals).
-  if [ ! -f $CURR.done ] && [ $o -le ${OPEN_MIN:-4} ] && { [ "${FULL_GAMES:-0}" = 1 ] || [ $l -ge ${LEFT_MAX:-18} ]; }; then
-    echo $((g + 1)) > $CURR.done
-    echo "  curriculum: final medians from gen $((g + 1)); evals vs gen g-$EVAL_EVERY from gen $((g + 1 + ${EVAL_AFTER:-3}))"
+  if [ ! -f "$CURR.done" ] && [ "$o" -le ${OPEN_MIN:-6} ] && { [ "${FULL_GAMES:-1}" = 1 ] || [ "$l" -ge ${LEFT_MAX:-18} ]; }; then
+    echo $((g + 1)) > "$CURR.done"
+    echo "  curriculum: final medians from gen $((g + 1))"
   fi
 }
-curr_desc() {
-  local o l s; read o l s < $CURR
-  if [ "${FULL_GAMES:-0}" = 1 ]; then echo "opening depth median $o, real 30-turn games"; else echo "opening depth median $o, turns left median $l"; fi
-}
-# Evals (user 2026-11-13: "start self evaluation after a few gens of the full curriculum"): from EVAL_AFTER gens after
-# the curriculum's final medians, every EVAL_EVERY gens, gen g vs gen g-EVAL_EVERY (EVAL_GREEDY=1 adds the greedy bot).
-eval_due() {
-  local g=$1 d
-  [ -f $CURR.done ] || return 1
-  d=$(cat $CURR.done)
-  [ $g -ge $((d + ${EVAL_AFTER:-3})) ] && [ $(((g - d - ${EVAL_AFTER:-3}) % EVAL_EVERY)) = 0 ]
-}
+VP=$([ "$VPRIOR" != 0 ] && echo "vprior=$VPRIOR:")
+VP="${PW_SPEC-pw=16/0.5:}$VP"
+gate_gen() { BIN=$BIN VP=$VP bash "$S/gate.sh" "$1"; }
+check_gen() { BIN=$BIN VP=$VP bash "$S/eval_match.sh" "$1"; }
 refill() {  # refill <net> <cap>
   local t=$(date +%s)
-  $BIN lattice-gen --out $D/data/refill --onnx $D/nets/gen$1 --start-turn-mean $START_MEAN --seed $RANDOM \
-    --pool $POOL --refill-to $2 $OPEN_FLAGS $(curr_flags) > $D/data/refill.log 2>&1 || { echo "  pool refill failed"; tail -3 $D/data/refill.log; }
-  rm -rf $D/data/refill
-  echo "  pool refilled (cap $2) in $(($(date +%s) - t))s with gen$1"
+  $BIN lattice-gen --out "$D/data/refill" --onnx "$D/nets/gen$1" --start-turn-mean "$START_MEAN" --seed "$RANDOM" \
+    --pool "$POOL" --refill-to "$2" $OPEN_FLAGS $(curr_flags) > "$D/data/refill.log" 2>&1 \
+    || { echo "  pool refill failed"; tail -3 "$D/data/refill.log"; }
+  rm -rf "$D/data/refill"
+  echo "  pool refilled to $(pool_size) (cap $2) in $(($(date +%s) - t))s with gen$1"
 }
-train_gen() {  # train_gen <g>: gen g from gen g-1 on the last WINDOW gens of data
-  local g=$1 data="" w try prev=$D/nets/gen$(($1 - 1))
-  for w in $(seq $((g - WINDOW + 1)) $g); do [ -f $D/data/gen$w/DONE ] && data="$data $D/data/gen$w"; done
+train_gen() {  # train_gen <g>: train gen g from $(base) on the last WINDOW compatible gens
+  local g=$1 data="" w try prev=$D/nets/gen$(base)
+  local want_v2=0
+  if is_lview_v2_net "$prev" || [[ " $LEARN_FLAGS " == *" --lview-v2 "* ]]; then
+    want_v2=1
+  fi
+  for w in $(seq $((g - WINDOW + 1)) "$g"); do
+    [ "$w" -lt "${DATA_MIN_GEN:-0}" ] && continue
+    [ -f "$D/data/gen$w/DONE" ] || continue
+    if [ "$want_v2" = 1 ]; then
+      [ -f "$D/data/gen$w/LVIEW_V2" ] || continue
+    else
+      [ ! -f "$D/data/gen$w/LVIEW_V2" ] || continue
+    fi
+    data="$data $D/data/gen$w"
+  done
+  local have=$(echo "$data" | wc -w)
+  if [ "$have" -lt "${MIN_WINDOW:-2}" ]; then
+    echo "=== gen $g: $have of ${MIN_WINDOW} generations of $([ "$want_v2" = 1 ] && echo v2 || echo v1) data: no training, a copy of gen $(base) ($(date +%T))"
+    rm -rf "$D/nets/gen$g"
+    cp -r "$prev" "$D/nets/gen$g"
+    touch "$D/nets/gen$g/COPY"
+    return 0
+  fi
   echo "=== gen $g: train on$data ($(date +%T))"
+  touch "$D/training.busy"
+  local ok=0
   for try in 1 2; do
-    $PY python/minions_lattice_learner.py --data $data --t1 $prev/net.pt --t1-arch $T1_ARCH --init $prev/t2.pt --arch $T2_ARCH \
-      --out $D/nets/gen$g.tmp --epochs $EPOCHS --lr $LR --seed $g --t1-batch ${T1_BATCH:-256} $LEARN_FLAGS > $D/nets/gen$g.train.log 2>&1 && break
-    echo "train failed (try $try)"; tail -5 $D/nets/gen$g.train.log
-    [ $try = 2 ] && return 1
+    if $PY python/minions_lattice_learner.py --data $data --t1 "$prev/net.pt" --t1-arch "$T1_ARCH" --init "$prev/t2.pt" --arch "$T2_ARCH" \
+      --out "$D/nets/gen$g.tmp" --epochs "$EPOCHS" --lr "$LR" --seed "$g" --t1-batch "${T1_BATCH:-512}" $LEARN_FLAGS > "$D/nets/gen$g.train.log" 2>&1; then
+      ok=1
+      break
+    fi
+    echo "train failed (try $try)"; tail -5 "$D/nets/gen$g.train.log"
+    [ "$try" = 2 ] && break
     sleep 30
   done
-  rm -rf $D/nets/gen$g; mv $D/nets/gen$g.tmp $D/nets/gen$g
-  grep -E '^(t2:|holdout)' $D/nets/gen$g.train.log | sed 's/^/  /'
+  rm -f "$D/training.busy"
+  [ "$ok" = 1 ] || return 1
+  rm -rf "$D/nets/gen$g"; mv "$D/nets/gen$g.tmp" "$D/nets/gen$g"
+  [ "${CHAIN:-1}" = 1 ] && echo "$g" > "$D/chain"
+  grep -E '^(t2:|holdout)' "$D/nets/gen$g.train.log" | sed 's/^/  /'
 }
-eval_gen() {  # gen g vs gen g-EVAL_EVERY and vs greedy, 32 games each, one at a time
-  local g=$1 b=$(($1 - EVAL_EVERY)) VP="$PW_SPEC"vprior=$VPRIOR:
-  # greedy_late (2026-11-11): vs greedy from turn 20 (random turns), where the endgame-heavy curriculum trains first.
-  # LATE_EVAL=1 adds greedy_late: off by default -- the first run (gen 0, 2026-11-11) hung in the unbounded SAT fallback on
-  # random-20-turn 10x10 positions (2 games stuck in CaDiCaL for 25+ min, 14.6 GB).
-  local opps="gen$b"; [ "${EVAL_GREEDY:-0}" = 1 ] && opps="greedy gen$b"; [ "${LATE_EVAL:-0}" = 1 ] && opps="$opps greedy_late"
-  for opp in $opps; do
-    local spec=greedy ot=2
-    [ $opp = greedy_late ] && ot=${LATE_TURNS:-20}
-    [ ${opp#greedy} = $opp ] && spec=$VP$D/nets/$opp
-    [ ${opp#greedy} = $opp ] && [ ! -f $D/nets/$opp/meta.json ] && continue
-    MATCH_LOCKS=gpu_match.lock timeout ${EVAL_TIMEOUT:-7200} python3 $S7/chunked_match.py $BIN steps-match --a $VP$D/nets/gen$g --b $spec \
-      --pairs ${EVAL_PAIRS:-16} --n1 ${EVAL_N1:-800} --threads 16 --seed $((g * 1000 + 7)) --opening-turns $ot --even-bid \
-      --game-log $D/explorer/eval${g}_$opp.jsonl > $D/explorer/eval${g}_$opp.log 2>&1
-    echo "  eval: gen $g vs $opp $(grep '^A score' $D/explorer/eval${g}_$opp.log || tail -1 $D/explorer/eval${g}_$opp.log) ($(date +%T))"
-  done
-}
-while [ ! -f $D/STOP ]; do
-  sp=$((gen - 1))
-  echo "=== gen $gen: generate with gen$sp ($(date +%T))"
-  if [ ! -f $POOL ] || [ $((gen % ${REFILL_EVERY:-10})) = 1 ] || [ "$(cat $POOL.curr 2>/dev/null)" != "$(curr_flags)" ]; then
-    rm -f $POOL; refill $sp ${POOL_MIN:-4096}; curr_flags > $POOL.curr
+while [ ! -f "$D/STOP" ]; do
+  sp=$(base)
+  [ "${SP_CHAMP:-0}" = 1 ] && sp=$(champ)
+  if [ ! -f "$D/nets/gen$sp/meta.json" ]; then
+    echo "missing $D/nets/gen$sp/meta.json"; exit 1
+  fi
+  echo "=== gen $gen: generate with gen$sp (champion $(champ)) ($(date +%T))"
+  if [ ! -f "$POOL" ] || [ "$(cat "$POOL.curr" 2>/dev/null)" != "$(curr_flags)" ]; then
+    rm -f "$POOL"; refill "$sp" "${POOL_MIN:-6144}"; curr_flags > "$POOL.curr"
   fi
   for try in 1 2; do
-    rm -rf $D/data/gen$gen
-    $BIN lattice-gen --out $D/data/gen$gen --onnx $D/nets/gen$sp --secs ${GEN_SECS:-0} --start-turn-mean $START_MEAN \
-      --seed $((1000 + gen)) --pool $POOL --n1 ${N1:-800} --n2 ${N2:-20} $T2_RECORDS --lview --value-prior-tau $VPRIOR $GEN_FLAGS $(curr_flags) $SEARCH_FLAGS > $D/data/gen$gen.log 2>&1
+    rm -rf "$D/data/gen$gen"
+    $BIN lattice-gen --out "$D/data/gen$gen" --onnx "$D/nets/gen$sp" --secs "${GEN_SECS:-0}" --start-turn-mean "$START_MEAN" \
+      --seed $((1000 + gen)) --pool "$POOL" --n1 "${N1:-800}" --n2 "${N2:-20}" $T2_RECORDS --lview --value-prior-tau "$VPRIOR" $GEN_FLAGS $(curr_flags) $SEARCH_FLAGS > "$D/data/gen$gen.log" 2>&1
     st=$?
-    ls $D/data/gen$gen/t2/chunk_*.bin > /dev/null 2>&1 && [ $st = 0 ] && break
-    echo "generation failed (status $st, try $try)"; tail -5 $D/data/gen$gen.log
-    [ $try = 2 ] && exit 1
+    ls "$D/data/gen$gen/t2/chunk_"*.bin > /dev/null 2>&1 && [ "$st" = 0 ] && break
+    echo "generation failed (status $st, try $try)"; tail -5 "$D/data/gen$gen.log"
+    [ "$try" = 2 ] && exit 1
     sleep 60
   done
-  touch $D/data/gen$gen/DONE
-  grep -E '^  [0-9]+s:' $D/data/gen$gen.log | tail -1
-  train_gen $gen || exit 1
-  curr_step $gen
-  # evals in line (one GPU job at a time; ~10 min per 6 gens)
-  eval_due $gen && eval_gen $gen
-  old=$((gen - KEEP_DATA))
-  [ $old -ge 1 ] && rm -rf $D/data/gen$old
+  if is_lview_v2_net "$D/nets/gen$sp"; then touch "$D/data/gen$gen/LVIEW_V2"; fi
+  touch "$D/data/gen$gen/DONE"
+  grep -E '^  [0-9]+s:' "$D/data/gen$gen.log" | tail -1
+  grep -E '^  tier-2 phase [0-9]+s:' "$D/data/gen$gen.log" | tail -1
+  echo "  data: $(du -sh "$D/data/gen$gen" | cut -f1)"
+  games=$(grep -E '^  [0-9]+s: games' "$D/data/gen$gen.log" | tail -1 | sed 's/.*games \([0-9]*\).*/\1/')
+  cap=$((${POOL_GENS:-20} * ${games:-0})); [ "$cap" -lt "${POOL_MIN:-6144}" ] && cap=${POOL_MIN:-6144}
+  left=$(pool_size)
+  echo "  pool: $left left of cap $cap"
+  if [ "$left" -lt $((cap / 2)) ]; then refill "$sp" "$cap"; curr_flags > "$POOL.curr"; fi
+  train_gen "$gen" || exit 1
+  [ ! -f "$D/nets/gen$gen/COPY" ] && curr_step "$gen"
+  if [ ! -f "$D/nets/gen$gen/COPY" ]; then
+    do_gate=0
+    do_check=0
+    if [ "${GATE_EVERY:-12}" -gt 0 ] && [ $((gen % GATE_EVERY)) = 0 ]; then
+      do_gate=1
+    elif [ "${CHECK_EVERY:-4}" -gt 0 ] && [ $((gen % CHECK_EVERY)) = 0 ]; then
+      do_check=1
+    fi
+    if [ "$do_gate" = 1 ] || [ "$do_check" = 1 ]; then
+      if [ "$do_gate" = 1 ]; then eval_kind=gate; eval_fn=gate_gen; else eval_kind=eval; eval_fn=check_gen; fi
+      if [ "${GATE_SYNC:-1}" = 1 ]; then
+        if [ ! -f "$D/evals.lock" ]; then
+          touch "$D/gate.busy"
+          echo "$gen" > "$D/evals.lock"
+          echo "  evals: gen $gen $eval_kind synchronous ($(date +%T))"
+          $eval_fn "$gen"
+          rm -f "$D/evals.lock" "$D/gate.busy"
+        else
+          echo "  evals: gen $gen $eval_kind skipped (gen $(cat "$D/evals.lock") still evaluating)"
+        fi
+      elif [ ! -f "$D/evals.lock" ]; then
+        echo "$gen" > "$D/evals.lock"
+        ( $eval_fn "$gen"; rm -f "$D/evals.lock" ) >> "$D/cycle.log" 2>&1 &
+        echo "  evals: gen $gen $eval_kind in the background ($(date +%T))"
+      else
+        echo "  evals: gen $gen $eval_kind skipped (gen $(cat "$D/evals.lock") still evaluating)"
+      fi
+    fi
+  fi
+  for old in $(ls "$D/data" | sed -n 's/^gen\([0-9]*\)$/\1/p' | sort -n); do
+    [ "$old" -le $((gen - KEEP_DATA)) ] && rm -rf "$D/data/gen$old" "$D/data/gen$old.log"
+  done
   gen=$((gen + 1))
 done
 echo "=== stopped ($(date '+%m-%d %T'))"
