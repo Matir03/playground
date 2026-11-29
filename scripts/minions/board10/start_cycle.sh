@@ -43,6 +43,10 @@ ENERGY_CHUNK_KIDS=${ENERGY_CHUNK_KIDS:-1024}
 ENERGY_STRAT_TOP=${ENERGY_STRAT_TOP:-32}
 ENERGY_PAIR_REL=${ENERGY_PAIR_REL:-1}
 ENERGY_BATCH=${ENERGY_BATCH:-128}
+ENERGY_WITHIN_FATE_WEIGHT=${ENERGY_WITHIN_FATE_WEIGHT:-0.3}
+ENERGY_WITHIN_FATE_DQ=${ENERGY_WITHIN_FATE_DQ:-0.006}
+NO_STEPS_EXPORT_ONNX=${NO_STEPS_EXPORT_ONNX:-1}
+SKIP_HOLDOUT_BEFORE=${SKIP_HOLDOUT_BEFORE:-1}
 AMP=${AMP:-auto}
 CDF=${CDF:-0}
 CDF2=${CDF2:-0}
@@ -64,12 +68,17 @@ if [ -z "${LEARN_FLAGS+x}" ]; then
   LEARN_FLAGS="$LEARN_FLAGS --energy-weight $ENERGY_WEIGHT --energy-arch $ENERGY_ARCH --energy-target $ENERGY_TARGET --energy-tau $ENERGY_TAU --energy-min-group-visits $ENERGY_MIN_GROUP_VISITS --energy-chunk-kids $ENERGY_CHUNK_KIDS --energy-batch $ENERGY_BATCH"
   if [ "$ENERGY_STRAT_TOP" != 0 ]; then LEARN_FLAGS="$LEARN_FLAGS --energy-strat-top $ENERGY_STRAT_TOP"; fi
   if [ "$ENERGY_PAIR_REL" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --energy-pair-rel"; fi
+  if [ "$ENERGY_WITHIN_FATE_WEIGHT" != 0 ] && [ "$ENERGY_WITHIN_FATE_WEIGHT" != "0.0" ]; then
+    LEARN_FLAGS="$LEARN_FLAGS --energy-within-fate-weight $ENERGY_WITHIN_FATE_WEIGHT --energy-within-fate-dq $ENERGY_WITHIN_FATE_DQ"
+  fi
   if [ "$ENERGY_DETACH" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --energy-detach"; fi
   if [ "$ENERGY_MAX_GENS" != 0 ]; then LEARN_FLAGS="$LEARN_FLAGS --energy-max-gens $ENERGY_MAX_GENS"; fi
   if [ "$CDF" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --cdf"; fi
   if [ "$CDF2" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --cdf2"; fi
   if [ "$HASH_HOLDOUT" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --hash-holdout"; fi
   if [ "$HOLDOUT_ENERGY_MAX" != 0 ]; then LEARN_FLAGS="$LEARN_FLAGS --holdout-energy-max $HOLDOUT_ENERGY_MAX"; fi
+  if [ "$NO_STEPS_EXPORT_ONNX" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --no-steps-export-onnx"; fi
+  if [ "$SKIP_HOLDOUT_BEFORE" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --skip-holdout-before"; fi
   LEARN_FLAGS="$LEARN_FLAGS --batch $T2_BATCH --value-loss mse --freeze-bn --amp $AMP"
 fi
 export LEARN_FLAGS
@@ -80,11 +89,26 @@ export LEARN_FLAGS
 TARGET_T1=${TARGET_T1:-6000}
 ROOTED_PER_T1=${ROOTED_PER_T1:-2}
 ROOTED_MIN=${ROOTED_MIN:-16}
+ROOTED_SKIP_FORCED=${ROOTED_SKIP_FORCED:-1}
+ROOTED_MIN_FATES=${ROOTED_MIN_FATES:-20}
+ROOTED_MIN_MOVES=${ROOTED_MIN_MOVES:-12}
+ROOTED_MIN_SPAWNS=${ROOTED_MIN_SPAWNS:-8}
+ROOTED_CAP_MOVES=${ROOTED_CAP_MOVES:-384}
+ROOTED_CAP_SPAWNS=${ROOTED_CAP_SPAWNS:-192}
+ROOTED_SPAWN_DEBIAS=${ROOTED_SPAWN_DEBIAS:-1}
 ROOTED_N=${ROOTED_N:-0}
 ROOTED_BUDGET=${ROOTED_BUDGET:-24000}
 ROOTED_TASKS=${ROOTED_TASKS:-${RTASKS:-8}}
 ROOTED_INFLIGHT=${ROOTED_INFLIGHT:-${RINFLIGHT:-16}}
-export T2_RECORDS="${T2_RECORDS:---target-t1 $TARGET_T1 --rooted-frac 1.0 --rooted-per-t1 $ROOTED_PER_T1 --rooted-secs 0 --rooted-min $ROOTED_MIN --rooted-n $ROOTED_N --rooted-budget $ROOTED_BUDGET --rooted-tasks $ROOTED_TASKS --rooted-inflight $ROOTED_INFLIGHT}"
+ROOTED_EXTRA=""
+if [ "$ROOTED_SKIP_FORCED" = 1 ]; then ROOTED_EXTRA="$ROOTED_EXTRA --rooted-skip-forced"; fi
+if [ "$ROOTED_MIN_FATES" != 0 ]; then ROOTED_EXTRA="$ROOTED_EXTRA --rooted-min-fates $ROOTED_MIN_FATES"; fi
+if [ "$ROOTED_MIN_MOVES" != 0 ]; then ROOTED_EXTRA="$ROOTED_EXTRA --rooted-min-moves $ROOTED_MIN_MOVES"; fi
+if [ "$ROOTED_MIN_SPAWNS" != 0 ]; then ROOTED_EXTRA="$ROOTED_EXTRA --rooted-min-spawns $ROOTED_MIN_SPAWNS"; fi
+if [ "$ROOTED_CAP_MOVES" != 0 ]; then ROOTED_EXTRA="$ROOTED_EXTRA --rooted-cap-moves $ROOTED_CAP_MOVES"; fi
+if [ "$ROOTED_CAP_SPAWNS" != 0 ]; then ROOTED_EXTRA="$ROOTED_EXTRA --rooted-cap-spawns $ROOTED_CAP_SPAWNS"; fi
+if [ "$ROOTED_SPAWN_DEBIAS" = 1 ]; then ROOTED_EXTRA="$ROOTED_EXTRA --rooted-spawn-debias"; fi
+export T2_RECORDS="${T2_RECORDS:---target-t1 $TARGET_T1 --rooted-frac 1.0 --rooted-per-t1 $ROOTED_PER_T1 --rooted-secs 0 --rooted-min $ROOTED_MIN --rooted-n $ROOTED_N --rooted-budget $ROOTED_BUDGET --rooted-tasks $ROOTED_TASKS --rooted-inflight $ROOTED_INFLIGHT$ROOTED_EXTRA}"
 
 # Calibrated board10 opening distribution (user 2026-11-13/14: real 30-turn games, depth median 6, 10% depth-0, money jitter +-4).
 export START_MEAN=0
@@ -107,15 +131,24 @@ fi
 export BACKUP_P=${BACKUP_P:-16}
 export EVAL_N1=${EVAL_N1:-$N1}
 PW_C_DEEP=${PW_C_DEEP:-4}
-# CorePool + within-Core Energy (enabled 2026-11-28 after fresh conv3x3_pool energy head converged:
-# e_p_top10 ~0.060, e_sd ~1.65, e_topfam_agree ~98.4%). Matches 7x7's +60 Elo verified recipe.
+# CorePool + within-Core Energy + Phase 1/2 validated 10x10 search upgrades (~+90 Elo at ~0% net wall-time):
+# - Core-level Thompson (cth=1, tsa=0.0008, tsb=0.0001): +31.3 Elo, -1.6% time
+# - Two-stage 16->4 Energy-screened bursts (cpburst=16, cpbscreen=4, cpbmin=2): +21.1 Elo, -6.8% solo time
+# - Clean VarPriors (vpnoinh=1): +21.7 Elo, -1.6% time; interior mutd=0: +17.7 Elo eq-time; e1nstrict=1: +6.8 Elo
 CORE_POOL=${CORE_POOL:-1}
 CORE_POOL_C=${CORE_POOL_C:-2.5}
 CORE_POOL_EW=${CORE_POOL_EW:-0.035}
-CORE_POOL_BURST=${CORE_POOL_BURST:-0}
+CORE_POOL_BURST=${CORE_POOL_BURST:-16}
+CORE_POOL_BURST_SCREEN=${CORE_POOL_BURST_SCREEN:-4}
+CORE_POOL_BURST_MIN_REVISITS=${CORE_POOL_BURST_MIN_REVISITS:-2}
 CORE_POOL_DEEP_MIN=${CORE_POOL_DEEP_MIN:-600}
+CORE_THOMPSON=${CORE_THOMPSON:-1}
+TS_A=${TS_A:-0.0008}
+TS_B=${TS_B:-0.0001}
+VAR_PRIORS_SKIP_INHERIT=${VAR_PRIORS_SKIP_INHERIT:-1}
 ENERGY_1N=${ENERGY_1N:-0.025}
 ENERGY_1N_CORE=${ENERGY_1N_CORE:-1}
+ENERGY_1N_CORE_STRICT=${ENERGY_1N_CORE_STRICT:-1}
 GATE_DEEP=${GATE_DEEP:-1}
 PLY_DEDUP=${PLY_DEDUP:-1}
 KILL_REUSE_DEAD=${KILL_REUSE_DEAD:-1}
@@ -131,11 +164,17 @@ FRAC_TEMP=${FRAC_TEMP:-1}
 MUTANT_P=${MUTANT_P:-0.5}
 MUTANT_FAST=${MUTANT_FAST:-1}
 MUTANT_GUIDE_TEMP=${MUTANT_GUIDE_TEMP:-1.5}
+MUTANT_P_DEEP=${MUTANT_P_DEEP:-0}
 GATE_T1X="$SEARCH_T1X"
 if [ "$PW_C_DEEP" != 0 ] && [ "$PW_C_DEEP" != "0.0" ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --pw-c-deep $PW_C_DEEP"
   SEARCH_T1X="${SEARCH_T1X}+dc=$PW_C_DEEP"
   if [ "$GATE_DEEP" = 1 ]; then GATE_T1X="${GATE_T1X}+dc=$PW_C_DEEP"; fi
+fi
+if [ "$CORE_THOMPSON" = 1 ]; then
+  SEARCH_FLAGS="$SEARCH_FLAGS --core-thompson --ts-a $TS_A --ts-b $TS_B"
+  SEARCH_T1X="${SEARCH_T1X}+cth=1+tsa=$TS_A+tsb=$TS_B"
+  GATE_T1X="${GATE_T1X}+cth=1+tsa=$TS_A+tsb=$TS_B"
 fi
 if [ "$CORE_POOL" = 1 ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --core-pool --core-pool-c $CORE_POOL_C --core-pool-ew $CORE_POOL_EW"
@@ -145,6 +184,16 @@ if [ "$CORE_POOL" = 1 ]; then
     SEARCH_FLAGS="$SEARCH_FLAGS --core-pool-burst $CORE_POOL_BURST"
     SEARCH_T1X="${SEARCH_T1X}+cpburst=$CORE_POOL_BURST"
     if [ "$GATE_DEEP" = 1 ]; then GATE_T1X="${GATE_T1X}+cpburst=$CORE_POOL_BURST"; fi
+    if [ "$CORE_POOL_BURST_SCREEN" != 0 ]; then
+      SEARCH_FLAGS="$SEARCH_FLAGS --core-pool-burst-screen $CORE_POOL_BURST_SCREEN"
+      SEARCH_T1X="${SEARCH_T1X}+cpbscreen=$CORE_POOL_BURST_SCREEN"
+      if [ "$GATE_DEEP" = 1 ]; then GATE_T1X="${GATE_T1X}+cpbscreen=$CORE_POOL_BURST_SCREEN"; fi
+    fi
+    if [ "$CORE_POOL_BURST_MIN_REVISITS" != 0 ]; then
+      SEARCH_FLAGS="$SEARCH_FLAGS --core-pool-burst-min-revisits $CORE_POOL_BURST_MIN_REVISITS"
+      SEARCH_T1X="${SEARCH_T1X}+cpbmin=$CORE_POOL_BURST_MIN_REVISITS"
+      if [ "$GATE_DEEP" = 1 ]; then GATE_T1X="${GATE_T1X}+cpbmin=$CORE_POOL_BURST_MIN_REVISITS"; fi
+    fi
   fi
   if [ "$CORE_POOL_DEEP_MIN" != 0 ]; then
     SEARCH_FLAGS="$SEARCH_FLAGS --core-pool-deep-min $CORE_POOL_DEEP_MIN"
@@ -160,6 +209,11 @@ if [ "$ENERGY_1N" != 0 ] && [ "$ENERGY_1N" != "0.0" ]; then
     SEARCH_FLAGS="$SEARCH_FLAGS --energy-1n-core"
     SEARCH_T1X="${SEARCH_T1X}+e1nc=1"
     if [ "$GATE_DEEP" = 1 ]; then GATE_T1X="${GATE_T1X}+e1nc=1"; fi
+    if [ "$ENERGY_1N_CORE_STRICT" = 1 ]; then
+      SEARCH_FLAGS="$SEARCH_FLAGS --energy-1n-core-strict"
+      SEARCH_T1X="${SEARCH_T1X}+e1nstrict=1"
+      if [ "$GATE_DEEP" = 1 ]; then GATE_T1X="${GATE_T1X}+e1nstrict=1"; fi
+    fi
   fi
 fi
 if [ "$PLY_DEDUP" = 1 ]; then
@@ -221,6 +275,16 @@ if [ "$MUTANT_P" != 0 ] && [ "$MUTANT_P" != "0.0" ]; then
     SEARCH_T1X="${SEARCH_T1X}+mgt=$MUTANT_GUIDE_TEMP"
     GATE_T1X="${GATE_T1X}+mgt=$MUTANT_GUIDE_TEMP"
   fi
+  if [ "$VAR_PRIORS_SKIP_INHERIT" = 1 ]; then
+    SEARCH_FLAGS="$SEARCH_FLAGS --var-priors-skip-inherit"
+    SEARCH_T1X="${SEARCH_T1X}+vpnoinh=1"
+    GATE_T1X="${GATE_T1X}+vpnoinh=1"
+  fi
+  if [ "$MUTANT_P_DEEP" != -1 ] && [ "$MUTANT_P_DEEP" != "-1.0" ]; then
+    SEARCH_FLAGS="$SEARCH_FLAGS --mutant-p-deep $MUTANT_P_DEEP"
+    SEARCH_T1X="${SEARCH_T1X}+mutd=$MUTANT_P_DEEP"
+    GATE_T1X="${GATE_T1X}+mutd=$MUTANT_P_DEEP"
+  fi
 fi
 export SEARCH_FLAGS SEARCH_SPEC SEARCH_T1X GATE_T1X
 
@@ -237,6 +301,8 @@ DIR1_FRAC=${DIR1_FRAC:-0.25}
 T2_BACKFILL=${T2_BACKFILL:-0}
 KEEP_TREE=${KEEP_TREE:-1}
 KEEP_TREE_FLAG=$([ "$KEEP_TREE" = 1 ] && echo "--keep-tree")
+DRAIN_GAMES=${DRAIN_GAMES:-1}
+DRAIN_GAMES_FLAG=$([ "$DRAIN_GAMES" = 1 ] && echo "--drain-games")
 RAMP_SECS=${RAMP_SECS:-20}
 export GATE_EVERY=${GATE_EVERY:-0}
 export GATE_PAIRS=${GATE_PAIRS:-32}
@@ -255,7 +321,7 @@ export LATTICE_PIPE_MIN=${LATTICE_PIPE_MIN:-64}
 export LATTICE_T1_TRUNKS=${LATTICE_T1_TRUNKS:-1}
 export LATTICE_ONE_STREAM=${LATTICE_ONE_STREAM:-1}
 export BIN=${BIN:-$D/bin/minions-engine.cycle} STEPS_INC=1 LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 LATTICE_SINK_TRUNKS=0 LATTICE_EVICT=1 LATTICE_T1_ALL=1 LATTICE_T1_MIN=100000 LATTICE_T1_WAIT_US=150000 LATTICE_T1_EPOCH_US=50000 LATTICE_T1_HOLD_IDLE=1
-export GEN_FLAGS="${GEN_FLAGS:---workers $WORKERS --games $GAMES --inflight $INFLIGHT --ramp-secs $RAMP_SECS --random-handicap --lattice-sessions $LATTICE_SESSIONS --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t1-min-visits $T1_MIN_VISITS --temp1 $TEMP1 $TEMP1_MIN_FRAC_FLAG --dir1-frac $DIR1_FRAC $KEEP_TREE_FLAG --t2-cache-mb $T2_CACHE_MB --backup-p $BACKUP_P --t2-backfill $T2_BACKFILL}"
+export GEN_FLAGS="${GEN_FLAGS:---workers $WORKERS --games $GAMES --inflight $INFLIGHT --ramp-secs $RAMP_SECS --random-handicap --lattice-sessions $LATTICE_SESSIONS --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t1-min-visits $T1_MIN_VISITS --temp1 $TEMP1 $TEMP1_MIN_FRAC_FLAG --dir1-frac $DIR1_FRAC $KEEP_TREE_FLAG $DRAIN_GAMES_FLAG --t2-cache-mb $T2_CACHE_MB --backup-p $BACKUP_P --t2-backfill $T2_BACKFILL}"
 export PW_SPEC="pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=${BACKUP_P}${GATE_T1X}:"
 echo "=== cycle start: N1 $N1 eval_n1 $EVAL_N1 temp1 $TEMP1 t1_min $T1_MIN_VISITS keep_tree $KEEP_TREE widening c $PW_C alpha $PW_ALPHA dc $PW_C_DEEP cpool $CORE_POOL cpew $CORE_POOL_EW bp $BACKUP_P even_bid $EVEN_BID_TARGET ($(date '+%m-%d %T'))" >> "$D/cycle.log"
 echo "===   SEARCH_FLAGS=$SEARCH_FLAGS" >> "$D/cycle.log"
