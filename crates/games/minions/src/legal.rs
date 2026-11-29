@@ -28,6 +28,11 @@
 //! The relaxations behind each reject (`Reason`) are stated and proved sound in
 //! `proofs/MinionsRealize/MinionsRealize/Legal.lean`.
 
+#[cfg(test)]
+use std::cell::Cell;
+use std::env;
+use std::sync::OnceLock;
+
 use crate::bitboard::{bit, cells, has, Bb};
 use crate::game::{Minions, MinionsMove, MinionsState};
 use crate::map::{NEIGHBORS, NO_CELL, NUM_CELLS};
@@ -1321,7 +1326,7 @@ fn construct_in(root: &Root, q: &Query, targets: &[(usize, Mode)], layer: &[u8],
             }
         }
         let Some((mut x, mut c, mut bb)) = end else {
-            if std::env::var("LEGAL_TRACE").is_ok() {
+            if legal_trace_on() {
                 let plan: Vec<String> = (0..nf)
                     .filter(|&g| d.fin[g].is_some_and(|c| c != root.friends[g].cell) || d.attack[g].is_some())
                     .map(|g| format!("{}{:?}->{}{}", root.friends[g].cell, root.friends[g].unit, d.fin[g].unwrap(), d.attack[g].map_or(String::new(), |e| format!(" x{}", root.enemies[e].cell))))
@@ -1472,7 +1477,7 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
             return Err("necromancer not reached");
         }
         if (0..ne).any(|e| d.removed[e].is_some() && !gone[e]) {
-            if std::env::var("LEGAL_TRACE").is_ok() {
+            if legal_trace_on() {
                 let plan: Vec<String> = (0..nf)
                     .filter(|&f| d.fin[f] != Some(root.friends[f].cell) || d.attack[f].is_some())
                     .map(|f| format!("{}{:?}->{}{}", root.friends[f].cell, root.friends[f].unit, d.fin[f].unwrap(), d.attack[f].map_or(String::new(), |e| format!(" x{}", root.enemies[e].cell))))
@@ -2399,15 +2404,34 @@ fn query_fill(q: &mut Query, root: &Root, spec: &TurnSpec, fated: &[u8], moved: 
     }
 }
 
+fn legal_trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env::var("LEGAL_TRACE").is_ok())
+}
+
+#[cfg(test)]
+thread_local! {
+    static LEGAL_ON_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_legal_test_override(v: Option<bool>) -> Option<bool> {
+    LEGAL_ON_OVERRIDE.with(|c| c.replace(v))
+}
+
 /// `STEPS_LEGAL`: 0 off; 1 the lattice consults [`check`] where it resolves a pending witness and where a complete
 /// declaration's path is missing from the exact cache (in place of the exact search); 2 also on every option the
 /// witness swap does not certify (eager: slower under lazy witnesses, which leave those options pending).
 fn level() -> u8 {
-    static L: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *L.get_or_init(|| std::env::var("STEPS_LEGAL").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+    static L: OnceLock<u8> = OnceLock::new();
+    *L.get_or_init(|| env::var("STEPS_LEGAL").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
 pub fn on() -> bool {
+    #[cfg(test)]
+    if let Some(v) = LEGAL_ON_OVERRIDE.with(Cell::get) {
+        return v;
+    }
     level() >= 1
 }
 

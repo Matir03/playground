@@ -22,7 +22,12 @@
 //! the end; any cap reached makes the answer [`Plan::Unknown`] and the caller
 //! falls back to the atomic search.
 
+use std::env;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
 use super::*;
+use crate::turn::offset_index;
 
 pub(super) enum Plan {
     Found(TurnSpec),
@@ -51,23 +56,55 @@ const SETS_CAP: u32 = 512;
 
 /// Why plan searches ended incomplete: too many extra kill candidates,
 /// placement nodes, verifications, an exact verification out of budget.
-pub(crate) static INCOMPLETE: [std::sync::atomic::AtomicU64; 4] = [
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
+pub(crate) static INCOMPLETE: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
 ];
 
-/// A cap, overridable from the environment for tuning.
-fn plan_env(name: &str, default: u32) -> u32 {
-    std::env::var(name)
+#[derive(Clone, Copy)]
+struct PlanCaps {
+    node_cap: u32,
+    verify_cap: u32,
+    sets_cap: u32,
+    verify_deep: u32,
+    verify_budget: u32,
+    verify_shallow: u32,
+}
+
+fn parse_env_u32(primary: &str, alias: &str, default: u32) -> u32 {
+    env::var(primary)
         .ok()
         .and_then(|v| v.parse().ok())
+        .or_else(|| env::var(alias).ok().and_then(|v| v.parse().ok()))
         .unwrap_or(default)
 }
 
+/// Caps overridable from the environment for tuning, cached once process-wide
+/// to avoid hot-loop `ENV_LOCK` contention.
+fn plan_caps() -> PlanCaps {
+    static CAPS: OnceLock<PlanCaps> = OnceLock::new();
+    *CAPS.get_or_init(|| PlanCaps {
+        node_cap: parse_env_u32("STEPS_PLAN_NODE_CAP", "PLAN_NODE_CAP", NODE_CAP),
+        verify_cap: parse_env_u32("STEPS_PLAN_VERIFY_CAP", "PLAN_VERIFY_CAP", VERIFY_CAP),
+        sets_cap: parse_env_u32("STEPS_PLAN_SETS_CAP", "PLAN_SETS_CAP", SETS_CAP),
+        verify_deep: parse_env_u32("STEPS_PLAN_VERIFY_DEEP", "PLAN_VERIFY_DEEP", VERIFY_DEEP),
+        verify_budget: parse_env_u32(
+            "STEPS_PLAN_VERIFY_BUDGET",
+            "PLAN_VERIFY_BUDGET",
+            VERIFY_BUDGET,
+        ),
+        verify_shallow: parse_env_u32(
+            "STEPS_PLAN_VERIFY_SHALLOW",
+            "PLAN_VERIFY_SHALLOW",
+            VERIFY_SHALLOW,
+        ),
+    })
+}
+
 fn why(i: usize) {
-    INCOMPLETE[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    INCOMPLETE[i].fetch_add(1, Ordering::Relaxed);
 }
 
 struct Budget {
@@ -102,42 +139,48 @@ pub(super) fn plan_realize_scaled(
     fated: Bb,
     scale: u32,
 ) -> Plan {
-    let friends: Vec<u8> = (0..NUM_CELLS as u8)
-        .filter(|&c| base.piece_at(c).is_some_and(|(sd, _)| sd == 0))
-        .collect();
-    let enemies: Vec<u8> = (0..NUM_CELLS as u8)
-        .filter(|&c| base.piece_at(c).is_some_and(|(sd, _)| sd != 0))
-        .collect();
-    let decided_list: Vec<u8> = friends
-        .iter()
-        .copied()
-        .filter(|&f| has(decided, f))
-        .collect();
+    let mut friends = CellList::new();
+    let mut enemies = CellList::new();
+    for c in 0..NUM_CELLS as u8 {
+        if let Some((sd, _)) = base.piece_at(c) {
+            if sd == 0 {
+                friends.push(c);
+            } else {
+                enemies.push(c);
+            }
+        }
+    }
+    let mut decided_list = CellList::new();
     // Hexes any friend could pass through or end on: only enemies there can
     // matter as extra kills.
     let mut reach_area: Bb = 0;
-    for &f in &friends {
+    for &f in friends.iter() {
+        if has(decided, f) {
+            decided_list.push(f);
+        }
         let (_, u) = base.piece_at(f).expect("friend");
         if base.can_move_piece(f) {
-            reach_area |= bitboard::reachable(bit(f), u.stats().speed, FULL);
+            reach_area |= reachable(bit(f), u.stats().speed, FULL);
         }
     }
-    let unfated: Vec<u8> = enemies
-        .iter()
-        .copied()
-        .filter(|&e| !has(fated, e) && has(reach_area, e))
-        .collect();
+    let mut unfated = CellList::new();
+    for &e in enemies.iter() {
+        if !has(fated, e) && has(reach_area, e) {
+            unfated.push(e);
+        }
+    }
+    let caps = plan_caps();
     let mut b = Budget {
-        nodes: NODE_CAP * scale,
-        verifies: plan_env("PLAN_VERIFY_CAP", VERIFY_CAP) * scale,
-        sets: plan_env("PLAN_SETS_CAP", SETS_CAP) * scale,
+        nodes: caps.node_cap.saturating_mul(scale),
+        verifies: caps.verify_cap.saturating_mul(scale),
+        sets: caps.sets_cap.saturating_mul(scale),
         incomplete: false,
         verified: 0,
     };
 
     // Branch A: every declared fate happens, plus extra kills.
     let mut base_spec = *spec;
-    for &e in &enemies {
+    for &e in enemies.iter() {
         if !has(fated, e) {
             base_spec.targets[e as usize] = TARGET_STAY;
         }
@@ -155,20 +198,21 @@ pub(super) fn plan_realize_scaled(
         {
             // Other enemies may die first to open the way, fated or not.
             let mut win = *spec;
-            for &e in &enemies {
+            for &e in enemies.iter() {
                 if !has(fated, e) {
                     win.targets[e as usize] = TARGET_STAY;
                 }
             }
             win.targets[n as usize] = TARGET_KILL;
-            let others: Vec<u8> = enemies
-                .iter()
-                .copied()
-                .filter(|&e| e != n && has(reach_area, e))
-                .collect();
+            let mut others = CellList::new();
+            for &e in enemies.iter() {
+                if e != n && has(reach_area, e) {
+                    others.push(e);
+                }
+            }
             // Only the necromancer and the chosen extras are targets here.
             let mut only = win;
-            for &e in &enemies {
+            for &e in enemies.iter() {
                 if e != n {
                     only.targets[e as usize] = TARGET_STAY;
                 }
@@ -176,7 +220,7 @@ pub(super) fn plan_realize_scaled(
             if let Some(mut w) = kill_sets(base, &only, &decided_list, &others, &friends, &mut b) {
                 // Keep the declared fates in the witness: the game ends
                 // before they matter.
-                for &e in &enemies {
+                for &e in enemies.iter() {
                     if has(fated, e) {
                         w.targets[e as usize] = spec.targets[e as usize];
                     }
@@ -211,35 +255,36 @@ fn kill_sets(
     let unsummoner = atk_all
         .iter()
         .any(|&(_, u, _)| matches!(u.stats().attack, Attack::Unsummon));
-    let extras: Vec<u8> = extras
-        .iter()
-        .copied()
-        .filter(|&e| {
-            atk_all.iter().any(|&(_, u, ends)| {
-                ends & bitboard::reachable(bit(e), u.stats().range, FULL) & !bit(e) != 0
-            })
-        })
-        .collect();
-    let n = extras.len();
+    let mut filt_extras = CellList::new();
+    for &e in extras {
+        if atk_all.iter().any(|&(_, u, ends)| {
+            ends & reachable(bit(e), u.stats().range, FULL) & !bit(e) != 0
+        }) {
+            filt_extras.push(e);
+        }
+    }
+    let n = filt_extras.len();
     let max = n;
     let mut sets = b.sets;
+    let mut idx_buf = [0usize; NUM_CELLS];
+    let mut can_unsummon = [false; NUM_CELLS];
     for size in 0..=max {
-        let mut idx: Vec<usize> = (0..size).collect();
+        let idx = &mut idx_buf[..size];
+        for (j, slot) in idx.iter_mut().enumerate() {
+            *slot = j;
+        }
         loop {
             // Every fate combination for the chosen extras.
-            let fates: Vec<Vec<u8>> = idx
-                .iter()
-                .map(|&i| {
-                    let e = extras[i];
-                    let (_, u) = base.piece_at(e).expect("enemy");
-                    if u.stats().persistent || !unsummoner {
-                        vec![TARGET_KILL]
-                    } else {
-                        vec![TARGET_KILL, TARGET_UNSUMMON]
-                    }
-                })
-                .collect();
-            let combos: usize = fates.iter().map(Vec::len).product();
+            let mut combos: usize = 1;
+            for (j, &i) in idx.iter().enumerate() {
+                let e = filt_extras[i];
+                let (_, u) = base.piece_at(e).expect("enemy");
+                let uns = !u.stats().persistent && unsummoner;
+                can_unsummon[j] = uns;
+                if uns {
+                    combos = combos.saturating_mul(2);
+                }
+            }
             for mut k in 0..combos {
                 if sets == 0 {
                     b.incomplete = true;
@@ -249,9 +294,18 @@ fn kill_sets(
                 sets -= 1;
                 let mut sp = *spec;
                 for (j, &i) in idx.iter().enumerate() {
-                    let f = &fates[j];
-                    sp.targets[extras[i] as usize] = f[k % f.len()];
-                    k /= f.len();
+                    let target = if can_unsummon[j] {
+                        let bit_v = k & 1;
+                        k >>= 1;
+                        if bit_v == 0 {
+                            TARGET_KILL
+                        } else {
+                            TARGET_UNSUMMON
+                        }
+                    } else {
+                        TARGET_KILL
+                    };
+                    sp.targets[filt_extras[i] as usize] = target;
                 }
                 if let Some(w) = placements(base, &sp, decided, friends, b) {
                     return Some(w);
@@ -261,7 +315,7 @@ fn kill_sets(
                     return None;
                 }
             }
-            if !next_combination(&mut idx, n) {
+            if !next_combination(idx, n) {
                 break;
             }
         }
@@ -387,22 +441,25 @@ fn placements(
 fn lethal_capacity(
     base: &MinionsState,
     spec: &TurnSpec,
-    targets: &[assign::Target],
+    targets: &[Target],
     atk: &[(u8, Unit, Bb)],
 ) -> bool {
     let _ = (base, spec);
     for t in targets {
         let mut ring_ends: Bb = 0;
-        let mut dmg: Vec<u32> = Vec::new();
+        let mut dmg = [0u32; NUM_CELLS];
+        let mut nd = 0usize;
         for &(ai, d) in &t.reach {
             let (_, u, ends) = atk[ai];
-            let ring = bitboard::reachable(bit(t.cell), u.stats().range, FULL) & !bit(t.cell);
+            let ring = reachable(bit(t.cell), u.stats().range, FULL) & !bit(t.cell);
             ring_ends |= ends & ring;
-            dmg.push(d);
+            dmg[nd] = d;
+            nd += 1;
         }
-        dmg.sort_unstable_by(|a, b| b.cmp(a));
+        let dmg_slice = &mut dmg[..nd];
+        dmg_slice.sort_unstable_by(|a, b| b.cmp(a));
         let slots = ring_ends.count_ones() as usize;
-        let best: u32 = dmg.iter().take(slots).sum();
+        let best: u32 = dmg_slice.iter().take(slots).sum();
         if best < t.need {
             return false;
         }
@@ -518,11 +575,11 @@ fn complete(
         if decided.contains(&a) {
             continue;
         }
-        w.moves[a as usize] = crate::turn::offset_index(a, h)?;
+        w.moves[a as usize] = offset_index(a, h)?;
         placed |= bit(a);
     }
     // Stayers first (their hexes are then taken), then the displaced.
-    let mut displaced = Vec::new();
+    let mut displaced = CellList::new();
     let mut stayers: Bb = 0;
     for &f in friends {
         if has(placed, f) {
@@ -539,7 +596,8 @@ fn complete(
     relocate(
         base,
         &mut w,
-        displaced,
+        &mut displaced,
+        0,
         used,
         stayers,
         blockers,
@@ -555,44 +613,65 @@ fn complete(
 fn relocate(
     base: &MinionsState,
     w: &mut TurnSpec,
-    displaced: Vec<u8>,
+    displaced: &mut CellList,
+    pos: usize,
     used: Bb,
     stayers: Bb,
     blockers: Bb,
     target_hexes: Bb,
     b: &mut Budget,
 ) -> Option<TurnSpec> {
-    let Some((&f, rest)) = displaced.split_first() else {
+    if pos == displaced.len() {
         if b.verifies == 0 {
             b.incomplete = true;
             return None;
         }
         b.verifies -= 1;
         return verify(base, w, b).then_some(*w);
-    };
+    }
+    let f = displaced[pos];
     let (_, u) = base.piece_at(f).expect("friend");
     if !base.can_move_piece(f) {
         return None;
     }
     let st = u.stats();
     let pass = if st.flying { FULL } else { FULL & !blockers };
-    let reach = bitboard::reachable(bit(f), st.speed, pass) & !bit(f) & !blockers;
+    let reach = reachable(bit(f), st.speed, pass) & !bit(f) & !blockers;
     let empty = reach & !used;
-    let mut cands: Vec<u8> = bitboard::cells(empty & !target_hexes).collect();
-    cands.extend(bitboard::cells(empty & target_hexes));
-    cands.extend(bitboard::cells(reach & stayers));
-    for h in cands {
-        let k = crate::turn::offset_index(f, h)?;
+    let mut cands = CellList::new();
+    for h in cells(empty & !target_hexes) {
+        cands.push(h);
+    }
+    for h in cells(empty & target_hexes) {
+        cands.push(h);
+    }
+    for h in cells(reach & stayers) {
+        cands.push(h);
+    }
+    let saved_len = displaced.len();
+    for &h in cands.iter() {
+        let k = offset_index(f, h)?;
         w.moves[f as usize] = k;
-        let (next, st2) = if has(stayers, h) {
-            let mut next = rest.to_vec();
-            next.push(h);
-            (next, stayers & !bit(h))
+        let is_stayer = has(stayers, h);
+        let st2 = if is_stayer {
+            displaced.push(h);
+            stayers & !bit(h)
         } else {
-            (rest.to_vec(), stayers)
+            stayers
         };
-        let r = relocate(base, w, next, used | bit(h), st2, blockers, target_hexes, b);
-        if has(stayers, h) {
+        let r = relocate(
+            base,
+            w,
+            displaced,
+            pos + 1,
+            used | bit(h),
+            st2,
+            blockers,
+            target_hexes,
+            b,
+        );
+        if is_stayer {
+            displaced.truncate(saved_len);
             w.moves[h as usize] = 0;
         }
         if let Some(done) = r {
@@ -618,10 +697,11 @@ fn verify(base: &MinionsState, w: &TurnSpec, b: &mut Budget) -> bool {
         b.incomplete = true;
         return false;
     }
-    let budget = if b.verified < plan_env("PLAN_VERIFY_DEEP", VERIFY_DEEP) {
-        plan_env("PLAN_VERIFY_BUDGET", VERIFY_BUDGET)
+    let caps = plan_caps();
+    let budget = if b.verified < caps.verify_deep {
+        caps.verify_budget
     } else {
-        plan_env("PLAN_VERIFY_SHALLOW", VERIFY_SHALLOW)
+        caps.verify_shallow
     };
     b.verified += 1;
     match exact_realize(base, w, side_bb(base, 0), side_bb(base, 1), budget) {

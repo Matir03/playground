@@ -1492,6 +1492,27 @@ const CORE_V0_STD_FLOOR: f64 = 1e-4;
 
 /// Per-Core promotion cap `M_C(N_C) = 2 + ceil(core_pool_c * sqrt(N_C))`.
 #[inline]
+fn slow_turn_secs_cfg() -> (bool, Option<f64>) {
+    static CFG: OnceLock<(bool, Option<f64>)> = OnceLock::new();
+    *CFG.get_or_init(|| {
+        let raw = env::var_os("STEPS_SLOW_TURN_SECS");
+        let is_set = raw.is_some();
+        let secs = raw
+            .and_then(|v| v.into_string().ok())
+            .and_then(|v| v.parse::<f64>().ok());
+        (is_set, secs)
+    })
+}
+
+#[derive(Clone, Copy)]
+struct CoreThompsonEntry {
+    ver_q: f64,
+    ver_n: u32,
+    ver_id: usize,
+    all_q: f64,
+    all_id: usize,
+}
+
 fn core_pool_cap(core_pool_c: f32, core_visits: u32) -> usize {
     2 + (f64::from(core_pool_c.max(0.0)) * f64::from(core_visits).sqrt()).ceil() as usize
 }
@@ -1562,6 +1583,11 @@ pub struct Tier1 {
     sib_scratch: SibScratch,
     /// Reusable per-Core correlated Thompson draw table (`T1Params::sib_reprice_mut`).
     sib_mut_z: HashMap<u64, f64, FixedState>,
+    /// Reusable scratch buffers for zero-alloc Core-Thompson sampling (`T1Params::core_thompson`).
+    core_ts_idx: HashMap<u64, usize, FixedState>,
+    core_ts_buf: Vec<CoreThompsonEntry>,
+    /// Reusable per-Core stats map for `try_promote_core_pool_at`.
+    core_promote_stats: HashMap<u64, (usize, u32, u32), FixedState>,
 }
 
 /// Fast lock-free check for whether `LATTICE_DUMP_WIDEN` is enabled.
@@ -1813,6 +1839,9 @@ impl Tier1 {
             root_e1n: RootEnergyCache::default(),
             sib_scratch: SibScratch::default(),
             sib_mut_z: HashMap::with_hasher(FixedState::with_seed(0x7372_6570_6d75_747a)),
+            core_ts_idx: HashMap::with_hasher(FixedState::with_seed(0x6374_686d_7574_3131)),
+            core_ts_buf: Vec::new(),
+            core_promote_stats: HashMap::with_hasher(FixedState::with_seed(0x6370_726f_6d6f_7465)),
         }
     }
 
@@ -5665,20 +5694,23 @@ impl Tier1 {
         if !self.core_pool_active_at(t) {
             return None;
         }
-        let pool = self.core_pool_ref(t)?;
-        if pool.by_core.is_empty() {
+        if self.core_pool_ref(t).is_none_or(|p| p.by_core.is_empty()) {
             return None;
         }
-        let mut stats: HashMap<u64, (usize, u32, u32), FixedState> =
-            HashMap::with_hasher(FixedState::with_seed(0x6370_726f_6d6f_7465));
+        self.core_promote_stats.clear();
         for &c in &self.nodes[t as usize].children {
             let cn = &self.nodes[c as usize];
             let done_n = cn.n.saturating_sub(cn.inflight);
-            let e = stats.entry(cn.core_key).or_insert((0, 0, 0));
+            let e = self
+                .core_promote_stats
+                .entry(cn.core_key)
+                .or_insert((0, 0, 0));
             e.0 += 1;
             e.1 += done_n;
             e.2 += done_n.saturating_sub(1);
         }
+        let pool = self.core_pool_ref(t)?;
+        let stats = &self.core_promote_stats;
         let use_r = self.params.core_pool_revisit_cap;
         let mut best_core: Option<(u32, u32, u64)> = None;
         for (&ck, cands) in &pool.by_core {
@@ -6517,7 +6549,7 @@ impl Tier1 {
                     cur.follow = true;
                     vis.work = 0;
                     self.stats.widen_followed += 1;
-                    if std::env::var_os("STEPS_SLOW_TURN_SECS").is_some() {
+                    if slow_turn_secs_cfg().0 {
                         eprintln!(
                             "widening over budget at tier-1 node {}: following witnesses",
                             *wt
@@ -6540,7 +6572,7 @@ impl Tier1 {
                     nd.widening -= 1;
                     nd.widen_done = true;
                     self.stats.widen_abandoned += 1;
-                    if std::env::var_os("STEPS_SLOW_TURN_SECS").is_some() {
+                    if slow_turn_secs_cfg().0 {
                         eprintln!("widening still over budget at tier-1 node {wt}: abandoned");
                     }
                 }
@@ -7435,9 +7467,7 @@ impl Tier1 {
         // Visits backed up before this call: `t1x tail` counts this call's own.
         let done0 = self.visits_done;
         // STEPS_SLOW_TURN_SECS: progress reports while a search runs long.
-        let slow = std::env::var("STEPS_SLOW_TURN_SECS")
-            .ok()
-            .and_then(|v| v.parse::<f64>().ok());
+        let slow = slow_turn_secs_cfg().1;
         let t0 = std::time::Instant::now();
         let mut next = slow.unwrap_or(f64::MAX);
         let open = |started: u32| {
@@ -8396,18 +8426,10 @@ impl Tier1 {
         self.ensure_cache(t);
         let mut frng = FastRng(self.rng.gen());
         let best_idx = if self.params.core_thompson {
-            struct CoreMut {
-                ver_q: f64,
-                ver_n: u32,
-                ver_idx: usize,
-                all_q: f64,
-                all_idx: usize,
-            }
-            let nd = &self.nodes[t as usize];
             let reuse_static = self.params.reuse_static;
-            let mut core_idx: HashMap<u64, usize, FixedState> =
-                HashMap::with_hasher(FixedState::with_seed(0x6374_686d_7574_3131));
-            let mut cores: Vec<CoreMut> = Vec::new();
+            self.core_ts_idx.clear();
+            self.core_ts_buf.clear();
+            let nd = &self.nodes[t as usize];
             for (i, &c) in nd.children.iter().enumerate() {
                 let cn = &self.nodes[c as usize];
                 if cn.terminal.is_some() || cn.sink == NONE {
@@ -8420,39 +8442,40 @@ impl Tier1 {
                 } else {
                     (done_n >= 2, done_n.max(1), 1.0 - cn.q())
                 };
-                let gi = if let Some(&idx) = core_idx.get(&cn.core_key) {
+                let gi = if let Some(&idx) = self.core_ts_idx.get(&cn.core_key) {
                     idx
                 } else {
-                    let idx = cores.len();
-                    core_idx.insert(cn.core_key, idx);
-                    cores.push(CoreMut {
+                    let idx = self.core_ts_buf.len();
+                    self.core_ts_idx.insert(cn.core_key, idx);
+                    self.core_ts_buf.push(CoreThompsonEntry {
                         ver_q: f64::NEG_INFINITY,
                         ver_n: 0,
-                        ver_idx: usize::MAX,
+                        ver_id: usize::MAX,
                         all_q: f64::NEG_INFINITY,
-                        all_idx: usize::MAX,
+                        all_id: usize::MAX,
                     });
                     idx
                 };
-                let g = &mut cores[gi];
+                let g = &mut self.core_ts_buf[gi];
                 if verified {
                     g.ver_n = g.ver_n.saturating_add(n);
                     if q > g.ver_q {
                         g.ver_q = q;
-                        g.ver_idx = i;
+                        g.ver_id = i;
                     }
                 }
                 if q > g.all_q {
                     g.all_q = q;
-                    g.all_idx = i;
+                    g.all_id = i;
                 }
             }
             let mut best = (f64::NEG_INFINITY, usize::MAX);
-            for g in cores {
-                let (mean_q, sd_n, idx) = if g.ver_idx != usize::MAX {
-                    (g.ver_q, g.ver_n.max(1), g.ver_idx)
+            for gi in 0..self.core_ts_buf.len() {
+                let g = self.core_ts_buf[gi];
+                let (mean_q, sd_n, idx) = if g.ver_id != usize::MAX {
+                    (g.ver_q, g.ver_n.max(1), g.ver_id)
                 } else {
-                    (g.all_q, 1u32, g.all_idx)
+                    (g.all_q, 1u32, g.all_id)
                 };
                 let sd = self.ts_sd(sd_n);
                 let z: f64 = StandardNormal.sample(&mut frng);
@@ -8624,19 +8647,12 @@ impl Tier1 {
         let reuse_static = p.reuse_static;
         let core_thompson = p.core_thompson;
         let mut frng = FastRng(self.rng.gen());
-        let nd = &self.nodes[t as usize];
-        let l = nd.lattice.as_ref()?;
         if core_thompson {
-            struct CoreReuse {
-                ver_q: f64,
-                ver_n: u32,
-                ver_x: u32,
-                all_q: f64,
-                all_x: u32,
-            }
-            let mut core_idx: HashMap<u64, usize, FixedState> =
-                HashMap::with_hasher(FixedState::with_seed(0x6374_6872_6575_7365));
-            let mut cores: Vec<CoreReuse> = Vec::new();
+            self.core_ts_idx.clear();
+            self.core_ts_buf.clear();
+            let none_id = NONE as usize;
+            let nd = &self.nodes[t as usize];
+            let l = nd.lattice.as_ref()?;
             for &c in &nd.children {
                 let cn = &self.nodes[c as usize];
                 let x = cn.prefix[lvl];
@@ -8651,39 +8667,40 @@ impl Tier1 {
                     (done_n >= 2, done_n.max(1), 1.0 - cn.q())
                 };
                 let gk = if lvl == 2 { cn.core_key } else { u64::from(x) };
-                let gi = if let Some(&idx) = core_idx.get(&gk) {
+                let gi = if let Some(&idx) = self.core_ts_idx.get(&gk) {
                     idx
                 } else {
-                    let idx = cores.len();
-                    core_idx.insert(gk, idx);
-                    cores.push(CoreReuse {
+                    let idx = self.core_ts_buf.len();
+                    self.core_ts_idx.insert(gk, idx);
+                    self.core_ts_buf.push(CoreThompsonEntry {
                         ver_q: f64::NEG_INFINITY,
                         ver_n: 0,
-                        ver_x: NONE,
+                        ver_id: none_id,
                         all_q: f64::NEG_INFINITY,
-                        all_x: NONE,
+                        all_id: none_id,
                     });
                     idx
                 };
-                let g = &mut cores[gi];
+                let g = &mut self.core_ts_buf[gi];
                 if verified {
                     g.ver_n = g.ver_n.saturating_add(n);
                     if q > g.ver_q {
                         g.ver_q = q;
-                        g.ver_x = x;
+                        g.ver_id = x as usize;
                     }
                 }
                 if q > g.all_q {
                     g.all_q = q;
-                    g.all_x = x;
+                    g.all_id = x as usize;
                 }
             }
             let mut best = (f64::NEG_INFINITY, None);
-            for g in cores {
-                let (mean_q, sd_n, x) = if g.ver_x != NONE {
-                    (g.ver_q, g.ver_n.max(1), g.ver_x)
+            for gi in 0..self.core_ts_buf.len() {
+                let g = self.core_ts_buf[gi];
+                let (mean_q, sd_n, x) = if g.ver_id != none_id {
+                    (g.ver_q, g.ver_n.max(1), g.ver_id as u32)
                 } else {
-                    (g.all_q, 1u32, g.all_x)
+                    (g.all_q, 1u32, g.all_id as u32)
                 };
                 let sd = self.ts_sd(sd_n);
                 let z: f64 = StandardNormal.sample(&mut frng);
@@ -8694,6 +8711,8 @@ impl Tier1 {
             }
             return best.1;
         }
+        let nd = &self.nodes[t as usize];
+        let l = nd.lattice.as_ref()?;
         let mut best = (f64::NEG_INFINITY, None);
         for &c in &nd.children {
             let cn = &self.nodes[c as usize];

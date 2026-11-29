@@ -22,13 +22,17 @@
 //!
 //! Everything runs in the mover's canonical frame (the mover is side 0).
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::env;
+use std::hash::{Hash, Hasher};
 use std::mem::{size_of, take};
 use std::ptr::addr_of_mut;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use rand::seq::SliceRandom;
@@ -42,7 +46,8 @@ use crate::clock::Tick;
 use crate::game::{
     byte_mask, Minions, MinionsMove, MinionsState, MAX_CYCLE, MOVED, PHASE_ATTACK, PHASE_SPAWN,
 };
-use crate::legal;
+use crate::lattice::{flip_applies, flip_arm};
+use crate::legal::{self, disprove_spec, eager as legal_eager};
 use crate::map::{dist, IS_GRAVEYARD, N, NO_CELL, NUM_CELLS};
 use crate::sat::{fixes_of, SatResult, TurnSat};
 use crate::turn::{
@@ -1042,9 +1047,13 @@ impl StepState {
     /// A capped SAT call (`SAT_SECS` / `SAT_CONFLICTS`; counted in `SAT_HANDOFF[3]`) still ends the node: the one case
     /// left where "unknown" is treated as "impossible" (none seen: these calls take milliseconds).
     fn sat_handoff(&self) -> Option<TurnSpec> {
-        const SAT_CACHE: usize = 4;
+        const SAT_CACHE: usize = 64;
+        // Bound per-thread CaDiCaL clause memory (~48 B/clause -> ~70 MB/thread max):
+        // keeps all 64 slots matching `legal::ROOTS` on typical boards without OOM on huge ones.
+        const SAT_CACHE_MAX_CLAUSES: u64 = 1_500_000;
+        const SAT_CACHE_MIN_ENTRIES: usize = 4;
         thread_local! {
-            // Small LRU of recent turn starts' SAT encodings so multi-game workers
+            // LRU of recent turn starts' SAT encodings so multi-game workers
             // do not rebuild CaDiCaL's O(n_ev^3) clause set on alternating games.
             static SAT: RefCell<Vec<(u128, Box<TurnSat>)>> = const { RefCell::new(Vec::new()) };
         }
@@ -1064,6 +1073,12 @@ impl StepState {
                 None => {
                     c.truncate(SAT_CACHE - 1);
                     c.insert(0, (key, Box::new(TurnSat::new(&self.base))));
+                    let mut total_clauses: u64 = c.iter().map(|x| x.1.n_clauses).sum();
+                    while c.len() > SAT_CACHE_MIN_ENTRIES && total_clauses > SAT_CACHE_MAX_CLAUSES {
+                        if let Some((_, evicted)) = c.pop() {
+                            total_clauses = total_clauses.saturating_sub(evicted.n_clauses);
+                        }
+                    }
                     0
                 }
             };
@@ -1430,6 +1445,18 @@ impl StepState {
                 ws.push(pending(spec));
                 lg.add(v, cand_log::PENDING);
                 continue;
+            }
+            if fate_disprove_on() && !t.stats().necromancer {
+                if disprove_spec(&self.base, &spec, &self.enemies[..=self.idx], &[]).is_some() {
+                    lg.add(v, cand_log::RELAXED);
+                    continue;
+                }
+                if (lazy_witness() || defer_level() > 0) && !legal_eager() {
+                    out.push(v);
+                    ws.push(pending(spec));
+                    lg.add(v, cand_log::PENDING);
+                    continue;
+                }
             }
             // With the unfated enemies treated as removable the relaxation is
             // a necessary condition; check it before `known_realizable` so
@@ -3653,8 +3680,34 @@ pub fn defer_level() -> u8 {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static LAZY_WITNESS_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static FATE_DISPROVE_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static EXACT_MEMO_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
 fn lazy_witness() -> bool {
-    LAZY_WITNESS.load(std::sync::atomic::Ordering::Relaxed)
+    #[cfg(test)]
+    if let Some(v) = LAZY_WITNESS_OVERRIDE.with(Cell::get) {
+        return v;
+    }
+    LAZY_WITNESS.load(Ordering::Relaxed)
+}
+
+/// Opt-in (`STEPS_FATE_DISPROVE=1`, legacy default off): use [`disprove_spec`]
+/// in `fate_options` (mirroring `move_options_sparse`) to disprove infeasible
+/// fates up front and skip redundant `relaxed_feasible` / `known_realizable` misses.
+pub(crate) fn fate_disprove_on() -> bool {
+    #[cfg(test)]
+    if let Some(v) = FATE_DISPROVE_OVERRIDE.with(Cell::get) {
+        return v;
+    }
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| {
+        env::var("STEPS_FATE_DISPROVE").is_ok_and(|v| v == "1")
+            && env::var("STEPS_DISPROVE").ok().is_none_or(|v| v != "0")
+    })
 }
 
 /// With lazy witnesses, an option the fast realizer cannot certify goes
@@ -4620,22 +4673,23 @@ pub fn decode_query(r: &[u8]) -> Query {
 /// impossible / out-of-budget answers were never cached): every outcome, keyed by the position, the decided units'
 /// moves, the fated enemies' targets and the budget. `STEPS_EXACT_MEMO=1`, or arm 1 of `LATTICE_FLIP_WHAT=xmemo`.
 fn exact_memo_on() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *V.get_or_init(|| std::env::var("STEPS_EXACT_MEMO").is_ok_and(|v| v == "1"));
-    if crate::lattice::flip_applies("xmemo") {
-        return crate::lattice::flip_arm() == 1;
+    #[cfg(test)]
+    if let Some(v) = EXACT_MEMO_OVERRIDE.with(Cell::get) {
+        return v;
+    }
+    static V: OnceLock<bool> = OnceLock::new();
+    let on = *V.get_or_init(|| env::var("STEPS_EXACT_MEMO").is_ok_and(|v| v == "1"));
+    if flip_applies("xmemo") {
+        return flip_arm() == 1;
     }
     on
 }
 
-const XMEMO_SHARDS: usize = 64;
-type XMemoShard = std::sync::Mutex<Option<std::collections::HashMap<u64, Exact, KeyBuild>>>;
-static XMEMO: [XMemoShard; XMEMO_SHARDS] = [const { std::sync::Mutex::new(None) }; XMEMO_SHARDS];
+/// Per-thread cap for the lock-free exact-query memo (~65k entries/thread, matching
+/// the ~1M total entries of the old 64-shard global mutex table across 16 workers).
+const XMEMO_MAX: usize = 65_536;
 /// Exact memo: hits, misses.
-pub static XMEMO_STATS: [std::sync::atomic::AtomicU64; 2] = [
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-];
+pub static XMEMO_STATS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 fn exact_query_key(
     base: &MinionsState,
@@ -4644,16 +4698,15 @@ fn exact_query_key(
     fated: Bb,
     budget: u32,
 ) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = DefaultHasher::new();
     base.key().hash(&mut h);
     decided.hash(&mut h);
     fated.hash(&mut h);
     budget.hash(&mut h);
-    for o in bitboard::cells(decided) {
+    for o in cells(decided) {
         spec.moves[o as usize].hash(&mut h);
     }
-    for e in bitboard::cells(fated) {
+    for e in cells(fated) {
         spec.targets[e as usize].hash(&mut h);
     }
     h.finish()
@@ -4669,26 +4722,24 @@ pub fn exact_realize(
     if !exact_memo_on() {
         return exact_realize_inner(base, spec, decided, fated, budget);
     }
-    use std::sync::atomic::Ordering::Relaxed;
+    thread_local! {
+        static XMEMO: RefCell<HashMap<u64, Exact, KeyBuild>> =
+            RefCell::new(HashMap::with_hasher(KeyBuild::default()));
+    }
     let k = exact_query_key(base, spec, decided, fated, budget);
-    let shard = &XMEMO[(k >> 58) as usize % XMEMO_SHARDS];
-    if let Some(e) = shard
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|m| m.get(&k).cloned())
-    {
-        XMEMO_STATS[0].fetch_add(1, Relaxed);
+    if let Some(e) = XMEMO.with(|m| m.borrow().get(&k).cloned()) {
+        XMEMO_STATS[0].fetch_add(1, Ordering::Relaxed);
         return e;
     }
-    XMEMO_STATS[1].fetch_add(1, Relaxed);
+    XMEMO_STATS[1].fetch_add(1, Ordering::Relaxed);
     let e = exact_realize_inner(base, spec, decided, fated, budget);
-    let mut g = shard.lock().unwrap();
-    let m = g.get_or_insert_with(Default::default);
-    if m.len() >= 1_000_000 / XMEMO_SHARDS {
-        m.clear();
-    }
-    m.insert(k, e.clone());
+    XMEMO.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() >= XMEMO_MAX {
+            m.clear();
+        }
+        m.insert(k, e.clone());
+    });
     e
 }
 
@@ -7456,6 +7507,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::legal::set_legal_test_override;
     use crate::selfplay::random_opening;
     use rand::Rng;
 
@@ -8290,5 +8342,231 @@ mod tests {
             }
         }
         assert!(checked > 200, "expected >200 move offsets checked, got {checked}");
+    }
+
+    /// Property/equivalence test: on complex multi-unit positions (7x7 and 10x10),
+    /// `fate_options` + `resolve_pending` must yield the exact same resolved legal
+    /// fate set across all combinations of `STEPS_FATE_DISPROVE={0,1}` and
+    /// `STEPS_LEGAL={0,1}` (under both lazy and eager witnesses), with every
+    /// accepted child carrying a realizable witness matching its declared fate.
+    #[test]
+    fn fate_disprove_and_legal_exact_equivalence() {
+        struct OverrideGuard {
+            prev_lazy: Option<bool>,
+            prev_fate_dis: Option<bool>,
+            prev_legal: Option<bool>,
+        }
+        impl OverrideGuard {
+            fn set(lazy: bool, fate_dis: bool, legal_on: bool) -> Self {
+                Self {
+                    prev_lazy: LAZY_WITNESS_OVERRIDE.with(|c| c.replace(Some(lazy))),
+                    prev_fate_dis: FATE_DISPROVE_OVERRIDE.with(|c| c.replace(Some(fate_dis))),
+                    prev_legal: set_legal_test_override(Some(legal_on)),
+                }
+            }
+        }
+        impl Drop for OverrideGuard {
+            fn drop(&mut self) {
+                LAZY_WITNESS_OVERRIDE.with(|c| c.set(self.prev_lazy));
+                FATE_DISPROVE_OVERRIDE.with(|c| c.set(self.prev_fate_dis));
+                set_legal_test_override(self.prev_legal);
+            }
+        }
+
+        fn resolved_fates(
+            s: &StepState,
+            lazy: bool,
+            fate_dis: bool,
+            legal_on: bool,
+        ) -> (Vec<u8>, usize) {
+            let _g = OverrideGuard::set(lazy, fate_dis, legal_on);
+            let probe = s.bare_clone();
+            let (opts, ws) = probe.compute_options();
+            let mut legal_vals = Vec::new();
+            let mut pending_resolved = 0usize;
+            for (v, w) in opts.into_iter().zip(ws.into_iter()) {
+                let was_pending = is_pending(&w);
+                let mut child = s.child_with(v, w);
+                if child.resolve_pending() {
+                    if was_pending {
+                        pending_resolved += 1;
+                    }
+                    // When still inside the same turn, the resolved witness must realize
+                    // and agree with every fated enemy decision so far.
+                    if child.flipped == s.flipped
+                        && child.base.turn == s.base.turn
+                        && !child.is_terminal()
+                    {
+                        assert!(
+                            !is_pending(&child.witness),
+                            "resolved witness still pending for fate {v}"
+                        );
+                        assert!(
+                            attack_part(&child.base, &child.witness).is_some(),
+                            "resolved witness failed attack_part for fate {v}"
+                        );
+                        let e = s.enemies[s.idx];
+                        assert_eq!(
+                            child.witness.targets[e as usize], v,
+                            "resolved witness target mismatch"
+                        );
+                    }
+                    legal_vals.push(v);
+                }
+            }
+            legal_vals.sort_unstable();
+            legal_vals.dedup();
+            (legal_vals, pending_resolved)
+        }
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0xFA7E_D15B);
+        let mut nodes_checked = 0usize;
+        let mut multi_option_nodes = 0usize;
+        let mut pending_checked = 0usize;
+        let mut non_stay_legal = 0usize;
+
+        for turns in [12u32, 18, 24, 30, 36] {
+            for pos_i in 0..10u64 {
+                let pos = random_opening(turns, 1.0884, &mut rng).0;
+                if Minions::outcome(&pos).is_terminal() {
+                    continue;
+                }
+                // Walk two distinct fate trajectories per opening: one preferring
+                // kills/unsummons (deep combat prefixes) and one randomized.
+                for mode in 0..2u64 {
+                    let mut s = StepState::begin(&pos, 1000 + turns as u64 * 32 + pos_i * 2 + mode);
+                    let mut depth = 0usize;
+                    while s.stage == Stage::Fates && !s.is_terminal() && depth < 10 {
+                        let (base_lazy, _) = resolved_fates(&s, true, false, false);
+                        let (dis_lazy, p1) = resolved_fates(&s, true, true, false);
+                        let (leg_lazy, _) = resolved_fates(&s, true, false, true);
+                        let (both_lazy, p2) = resolved_fates(&s, true, true, true);
+                        let (base_eager, _) = resolved_fates(&s, false, false, false);
+                        let (both_eager, _) = resolved_fates(&s, false, true, true);
+
+                        assert_eq!(
+                            base_lazy, dis_lazy,
+                            "STEPS_FATE_DISPROVE=1 mismatch at turns={turns} pos={pos_i} mode={mode} depth={depth}"
+                        );
+                        assert_eq!(
+                            base_lazy, leg_lazy,
+                            "STEPS_LEGAL=1 mismatch at turns={turns} pos={pos_i} mode={mode} depth={depth}"
+                        );
+                        assert_eq!(
+                            base_lazy, both_lazy,
+                            "STEPS_FATE_DISPROVE=1 + STEPS_LEGAL=1 mismatch at turns={turns} pos={pos_i} mode={mode} depth={depth}"
+                        );
+                        assert_eq!(
+                            base_lazy, base_eager,
+                            "lazy vs eager mismatch at turns={turns} pos={pos_i} mode={mode} depth={depth}"
+                        );
+                        assert_eq!(
+                            base_lazy, both_eager,
+                            "eager STEPS_FATE_DISPROVE=1 + STEPS_LEGAL=1 mismatch at turns={turns} pos={pos_i} mode={mode} depth={depth}"
+                        );
+
+                        nodes_checked += 1;
+                        pending_checked += p1 + p2;
+                        if base_lazy.len() > 1 {
+                            multi_option_nodes += 1;
+                        }
+                        if base_lazy.iter().any(|&v| v != TARGET_STAY) {
+                            non_stay_legal += 1;
+                        }
+
+                        if base_lazy.is_empty() {
+                            break;
+                        }
+                        let pick = if mode == 0 {
+                            base_lazy
+                                .iter()
+                                .copied()
+                                .find(|&v| v != TARGET_STAY)
+                                .unwrap_or(base_lazy[0])
+                        } else {
+                            base_lazy[rng.gen_range(0..base_lazy.len())]
+                        };
+                        // Advance using baseline eager options so `s` always has a valid witness.
+                        let _g = OverrideGuard::set(false, false, false);
+                        s.apply(pick);
+                        depth += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            nodes_checked >= 80,
+            "expected >=80 Stage::Fates nodes checked, got {nodes_checked}"
+        );
+        assert!(
+            multi_option_nodes >= 15,
+            "expected >=15 multi-option combat fate nodes, got {multi_option_nodes}"
+        );
+        assert!(
+            non_stay_legal >= 15,
+            "expected >=15 nodes with legal Kill/Unsummon fates, got {non_stay_legal}"
+        );
+        assert!(
+            pending_checked > 0,
+            "expected pending fate witnesses to be resolved under STEPS_FATE_DISPROVE=1"
+        );
+    }
+
+    /// Thread-local `XMEMO` must handle re-entrant `exact_realize -> plan_realize -> verify -> exact_realize`
+    /// calls without `RefCell` borrow panics, record memo hits on repeated queries, and match uncached verdicts.
+    #[test]
+    fn exact_memo_thread_local_reentrant_and_exact_parity() {
+        struct MemoGuard(Option<bool>);
+        impl Drop for MemoGuard {
+            fn drop(&mut self) {
+                EXACT_MEMO_OVERRIDE.with(|c| c.set(self.0));
+            }
+        }
+        let _guard = MemoGuard(EXACT_MEMO_OVERRIDE.with(|c| c.replace(Some(true))));
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0xE4AC_7EE0);
+        let hits_before = XMEMO_STATS[0].load(Ordering::Relaxed);
+        let mut compared = 0usize;
+        for turns in [14u32, 20] {
+            for pos_i in 0..6u64 {
+                let pos = random_opening(turns, 1.0884, &mut rng).0;
+                if Minions::outcome(&pos).is_terminal() {
+                    continue;
+                }
+                let s = StepState::begin(&pos, 500 + pos_i);
+                if s.stage != Stage::Fates || s.enemies.is_empty() {
+                    continue;
+                }
+                let e = s.enemies[0];
+                for v in [TARGET_STAY, TARGET_KILL] {
+                    let mut spec = s.spec;
+                    spec.targets[e as usize] = v;
+                    let fated = bit(e);
+                    let budget = 250;
+
+                    EXACT_MEMO_OVERRIDE.with(|c| c.set(Some(false)));
+                    let uncached = exact_realize(&s.base, &spec, 0, fated, budget);
+
+                    EXACT_MEMO_OVERRIDE.with(|c| c.set(Some(true)));
+                    let first = exact_realize(&s.base, &spec, 0, fated, budget);
+                    let second = exact_realize(&s.base, &spec, 0, fated, budget);
+
+                    let tag = |r: &Exact| match r {
+                        Exact::Found(..) => 0u8,
+                        Exact::Impossible => 1u8,
+                        Exact::Unknown => 2u8,
+                    };
+                    assert_eq!(tag(&uncached), tag(&first));
+                    assert_eq!(tag(&uncached), tag(&second));
+                    compared += 1;
+                }
+            }
+        }
+        let hits_after = XMEMO_STATS[0].load(Ordering::Relaxed);
+        assert!(compared >= 10, "expected >=10 exact queries, got {compared}");
+        assert!(
+            hits_after > hits_before,
+            "expected XMEMO hits to increment ({hits_before} -> {hits_after})"
+        );
     }
 }
