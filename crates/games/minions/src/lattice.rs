@@ -1582,6 +1582,9 @@ pub struct Lattice {
     /// > 0: guide `fast_mutant_sink` candidate choice ordering by cached tier-2
     /// `logp` from `feed_expand` via Plackett-Luce (`logp + temp * Gumbel`).
     pub mutant_guide_temp: f32,
+    /// When true (with `mutant_guide_temp > 0`), skip `VarPriors` updates on
+    /// `LATTICE_SPAWN_INHERIT=1` inherited expansions (default `false` = legacy).
+    pub var_priors_skip_inherit: bool,
     /// Cached per-variable tier-2 `logp` (quantized `logp * 1000`, `i16::MIN` unseen),
     /// allocated lazily only when `mutant_guide_temp > 0`.
     var_priors: Option<Box<VarPriors>>,
@@ -3212,6 +3215,7 @@ impl Lattice {
             fc_post_cache: HashMap::default(),
             fmut_followup: false,
             mutant_guide_temp: 0.0,
+            var_priors_skip_inherit: false,
             var_priors: None,
             seq: 0,
             sink_lp_sum: HashMap::default(),
@@ -4740,7 +4744,7 @@ impl Lattice {
                 kw += f64::from(v);
             }
         }
-        if self.mutant_guide_temp > 0.0 && !inherited {
+        if self.mutant_guide_temp > 0.0 && (!inherited || !self.var_priors_skip_inherit) {
             let n_fm = self.n_fm;
             let vp = self
                 .var_priors
@@ -16051,10 +16055,12 @@ pub(crate) mod tests {
             };
             let sp_key = l.nodes[sn as usize].key;
 
-            // Part A: `inherit_expand` must leave `VarPriors::sp_lp` completely untouched.
+            // Part A: `var_priors_skip_inherit = true` leaves `VarPriors::sp_lp` untouched on
+            // `inherit_expand`, while legacy default (`false`) still updates it.
             if !checked_inherit {
                 let mut li = Lattice::new(st.clone()).unwrap();
                 li.mutant_guide_temp = 1.0;
+                li.var_priors_skip_inherit = true;
                 if let Some(p) = li.reach(sp_key).unwrap() {
                     if li.prepare(p).unwrap() && li.nodes[p as usize].stage == Stage::Spawns {
                         let (slots, _) = li.request(p);
@@ -16064,8 +16070,8 @@ pub(crate) mod tests {
                         li.feed_expand(
                             p,
                             &ExpandOut {
-                                logits,
-                                values,
+                                logits: logits.clone(),
+                                values: values.clone(),
                                 value: 0.5,
                                 energy: f32::NAN,
                                 trunk: None,
@@ -16090,7 +16096,34 @@ pub(crate) mod tests {
                                     let after = li.var_priors.as_ref().expect("vp").sp_lp;
                                     assert_eq!(
                                         before, after,
-                                        "inherit_expand must NOT overwrite VarPriors::sp_lp"
+                                        "var_priors_skip_inherit=true must NOT overwrite VarPriors::sp_lp"
+                                    );
+                                    // Verify legacy default (var_priors_skip_inherit=false) still updates sp_lp.
+                                    let mut l_leg = Lattice::new(st.clone()).unwrap();
+                                    l_leg.mutant_guide_temp = 1.0;
+                                    assert!(!l_leg.var_priors_skip_inherit);
+                                    let pl = l_leg.reach(sp_key).unwrap().unwrap();
+                                    assert!(l_leg.prepare(pl).unwrap());
+                                    l_leg.feed_expand(
+                                        pl,
+                                        &ExpandOut {
+                                            logits,
+                                            values,
+                                            value: 0.5,
+                                            energy: f32::NAN,
+                                            trunk: None,
+                                        },
+                                    );
+                                    l_leg.var_priors = None;
+                                    let chl = l_leg.child(pl, k0).unwrap();
+                                    assert!(l_leg.prepare(chl).unwrap());
+                                    set_spawn_inherit_tl(Some(true));
+                                    let did_leg = l_leg.inherit_expand(chl);
+                                    set_spawn_inherit_tl(None);
+                                    assert!(did_leg);
+                                    assert!(
+                                        l_leg.var_priors.is_some(),
+                                        "legacy var_priors_skip_inherit=false must preserve inherited VarPriors update"
                                     );
                                     checked_inherit = true;
                                 }

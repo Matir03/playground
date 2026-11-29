@@ -324,11 +324,15 @@ pub struct T1Params {
     /// Root-only decaying `1/n_i` additive z-scored energy bonus in `select()`
     /// (`energy_1n * z(E_i) / n_i.max(1)`; 0.0 = off).
     pub energy_1n: f32,
-    /// When true (with `energy_1n != 0.0`), compute `energy_1n` using strictly within-Core
-    /// `z_C(E_i)` over active root children sharing `core_key` whenever `cnt >= 3`,
-    /// returning `0.0` when `< 3` (never falling back to global cross-Core `z_root(E)`).
-    /// Default `false` = global root `z(E)`.
+    /// When true (with `energy_1n != 0.0`), compute `energy_1n` using within-Core
+    /// `z_C(E_i)` over active root children sharing `core_key` whenever `cnt >= 3`
+    /// (falling back to global root `z(E)` when `< 3`, unless `energy_1n_core_strict`
+    /// is also enabled). Default `false` = global root `z(E)`.
     pub energy_1n_core: bool,
+    /// When true (with `energy_1n != 0.0 && energy_1n_core`), return exact `0.0` bonus
+    /// for Cores with `< 3` active children instead of falling back to global cross-Core
+    /// `z_root(E)` (default `false` = legacy fallback for exact champion parity).
+    pub energy_1n_core_strict: bool,
     /// Phase 1A selection-only hierarchical sibling repricing (`logit` space, root `t == 0`
     /// only, `bp=16` backup untouched): Student-t IRLS estimates root/Core residual shifts from
     /// visited siblings (`done_n >= 2`) and reprices `done_n <= 1` children inside `select()`.
@@ -388,6 +392,10 @@ pub struct T1Params {
     /// > 0: guide fast-mutant candidate choice sampling by cached tier-2 `logp`
     /// from `feed_expand` via Plackett-Luce (`logp + temp * Gumbel`; 0 = uniform).
     pub mutant_guide_temp: f32,
+    /// When true (with `mutant_guide_temp > 0`), skip `VarPriors` updates on
+    /// `LATTICE_SPAWN_INHERIT=1` inherited expansions (`Lattice::var_priors_skip_inherit`;
+    /// default `false` = legacy behavior for exact champion parity).
+    pub var_priors_skip_inherit: bool,
     /// >= 0.0: override `mutant_p` on interior nodes `t > 0` (`< 0.0` = inherit `mutant_p`).
     pub mutant_p_deep: f32,
     /// > 0: suppress root (`t == 0`) mutants until at least this many root turns
@@ -679,6 +687,7 @@ impl Default for T1Params {
             mutant_fast: false,
             mutant_cap: 0,
             mutant_guide_temp: 0.0,
+            var_priors_skip_inherit: false,
             mutant_p_deep: -1.0,
             mutant_warmup: 0,
             frac_visits: 0,
@@ -710,6 +719,7 @@ impl Default for T1Params {
             core_pdc: 0.0,
             energy_1n: 0.0,
             energy_1n_core: false,
+            energy_1n_core_strict: false,
             sib_reprice: false,
             sib_reprice_scale: 1.0,
             sib_reprice_nu: 3.5,
@@ -1288,6 +1298,7 @@ enum RootEnergyZ {
     Global((f64, f64)),
     ByCore {
         by_core: HashMap<u64, (f64, f64), FixedState>,
+        fallback: Option<(f64, f64)>,
     },
 }
 
@@ -1304,6 +1315,7 @@ struct RootEnergyCache {
     root_at: u32,
     lat_ptr: usize,
     e1n_core: bool,
+    e1n_core_strict: bool,
     e1n_bits: u32,
 }
 
@@ -1320,6 +1332,7 @@ impl Default for RootEnergyCache {
             root_at: NONE,
             lat_ptr: 0,
             e1n_core: false,
+            e1n_core_strict: false,
             e1n_bits: 0,
         }
     }
@@ -2977,6 +2990,7 @@ impl Tier1 {
             None => (0, 0),
         };
         let e1n_core = self.params.energy_1n_core;
+        let e1n_core_strict = self.params.energy_1n_core_strict;
         let e1n_bits = self.params.energy_1n.to_bits();
         if self.root_e1n.valid
             && self.root_e1n.energy_gen == energy_gen
@@ -2985,6 +2999,7 @@ impl Tier1 {
             && self.root_e1n.root_at == self.root_at
             && self.root_e1n.lat_ptr == lat_ptr
             && self.root_e1n.e1n_core == e1n_core
+            && self.root_e1n.e1n_core_strict == e1n_core_strict
             && self.root_e1n.e1n_bits == e1n_bits
         {
             return;
@@ -2997,6 +3012,7 @@ impl Tier1 {
         cache.root_at = self.root_at;
         cache.lat_ptr = lat_ptr;
         cache.e1n_core = e1n_core;
+        cache.e1n_core_strict = e1n_core_strict;
         cache.e1n_bits = e1n_bits;
         cache.scaled.clear();
         cache.scaled.resize(kids_len, 0.0);
@@ -3082,8 +3098,15 @@ impl Tier1 {
                         cache.scaled[idx as usize] = e1n * ((ef - mean) * inv_std);
                     }
                 }
+            } else if !e1n_core_strict {
+                if let Some((mean, inv_std)) = fallback {
+                    cache.active = true;
+                    for &(_, idx, ef) in &cache.entries[i..j] {
+                        cache.scaled[idx as usize] = e1n * ((ef - mean) * inv_std);
+                    }
+                }
             }
-            // When `energy_1n_core` is enabled and a Core has `< 3` active children,
+            // When `energy_1n_core_strict` is enabled and a Core has `< 3` active children,
             // leave bonus at `0.0`: never leak global cross-Core `z_root(E)`.
             i = j;
         }
@@ -3157,10 +3180,15 @@ impl Tier1 {
                 by_core.insert(ck, (0.0, 0.0));
             }
         }
-        if by_core.is_empty() {
+        let fallback = if self.params.energy_1n_core_strict {
+            None
+        } else {
+            self.root_energy_z_stats(focused)
+        };
+        if by_core.is_empty() && fallback.is_none() {
             RootEnergyZ::None
         } else {
-            RootEnergyZ::ByCore { by_core }
+            RootEnergyZ::ByCore { by_core, fallback }
         }
     }
 
@@ -3171,9 +3199,9 @@ impl Tier1 {
         let Some((mean, inv_std)) = (match z_stats {
             RootEnergyZ::None => None,
             RootEnergyZ::Global(z) => Some(*z),
-            RootEnergyZ::ByCore { by_core } => {
+            RootEnergyZ::ByCore { by_core, fallback } => {
                 let ck = self.nodes[ch as usize].core_key;
-                by_core.get(&ck).copied()
+                by_core.get(&ck).copied().or(*fallback)
             }
         }) else {
             return 0.0;
@@ -6444,6 +6472,7 @@ impl Tier1 {
             l.inhibit_repeats = self.params.t2_inhibit;
             l.take_mode = self.params.t2_take;
             l.mutant_guide_temp = self.params.mutant_guide_temp;
+            l.var_priors_skip_inherit = self.params.var_priors_skip_inherit;
             l.shadow_quick = self.params.shadow_quick;
             l.vl_scale = self.params.vl_scale;
             l.fresh_ret = self.params.fresh_ret;
@@ -7045,7 +7074,8 @@ impl Tier1 {
                 l.quick_visited_plain = self.params.quick_visited_plain;
                 l.inhibit_repeats = self.params.t2_inhibit;
                 l.take_mode = self.params.t2_take;
-            l.mutant_guide_temp = self.params.mutant_guide_temp;
+                l.mutant_guide_temp = self.params.mutant_guide_temp;
+                l.var_priors_skip_inherit = self.params.var_priors_skip_inherit;
                 l.shadow_quick = self.params.shadow_quick;
                 l.vl_scale = self.params.vl_scale;
                 l.fresh_ret = self.params.fresh_ret;
@@ -14134,7 +14164,7 @@ mod tests {
         let mut rng = ChaCha8Rng::seed_from_u64(5910);
         let pos = random_opening(12, 1.0884, &mut rng).0;
         let st = StepState::begin(&pos, 777);
-        for e1nc in [false, true] {
+        for (e1nc, e1n_strict) in [(false, false), (true, false), (true, true)] {
             let mut t = Tier1::new(
                 st.clone(),
                 T1Params {
@@ -14146,6 +14176,7 @@ mod tests {
                     t2_exp_credit: 1,
                     energy_1n: 0.025,
                     energy_1n_core: e1nc,
+                    energy_1n_core_strict: e1n_strict,
                     ..T1Params::default()
                 },
             );
@@ -14164,7 +14195,7 @@ mod tests {
                     assert_eq!(
                         got.to_bits(),
                         want.to_bits(),
-                        "e1nc={e1nc} focused={focused} child={i}: got={got} want={want}"
+                        "e1nc={e1nc} strict={e1n_strict} focused={focused} child={i}: got={got} want={want}"
                     );
                 }
             };
@@ -14184,9 +14215,11 @@ mod tests {
                 t.lattice_mut(0).feed_energy(sink, e);
             }
             check(&mut t, false);
-            // Constant-energy Core (>=3) and small Cores (<3) must yield 0.0 when `e1nc=true`.
+            // Constant-energy Core (>=3) must yield 0.0 when `e1nc=true`; small Cores (<3)
+            // yield 0.0 under `e1n_strict=true`.
             if e1nc {
-                for i in 0..5 {
+                let end = if e1n_strict { 5 } else { 3 };
+                for i in 0..end {
                     assert_eq!(t.root_e1n_bonus(i, kids[i]), 0.0);
                 }
             }
@@ -14259,8 +14292,9 @@ mod tests {
         te.nodes[0].n = 9;
         te.nodes[0].cache = None;
 
-        // Under e1nc=true: 1-child (0xA1) and 2-child (0xB2, 0xD4) Cores MUST get exact 0.0!
+        // Under e1nc=true + e1nstrict=true: 1-child (0xA1) and 2-child (0xB2, 0xD4) Cores MUST get exact 0.0!
         te.params.energy_1n_core = true;
+        te.params.energy_1n_core_strict = true;
         te.ensure_root_e1n(false);
         assert_eq!(te.root_e1n_bonus(0, kids[0]), 0.0, "1-child Core must get 0.0");
         assert_eq!(te.root_e1n_bonus(1, kids[1]), 0.0, "2-child Core kid 0 must get 0.0");
@@ -14280,6 +14314,14 @@ mod tests {
             te.select(0),
             Some(kids[3]),
             "within-Core bonus must elevate 0xC3 top-E kid without cross-Core leak to 0xA1"
+        );
+
+        // Contrast: legacy default e1nc=true + e1nstrict=false reproduces fallback z_root(E) on 1-child Core 0xA1.
+        te.params.energy_1n_core_strict = false;
+        te.ensure_root_e1n(false);
+        assert!(
+            te.root_e1n_bonus(0, kids[0]) > 0.0,
+            "legacy e1nc=true + e1nstrict=false must preserve fallback z_root(E) to E=+50 kid"
         );
 
         // Contrast: global e1nc=false DOES apply cross-Core z_root(E) to 1-child Core 0xA1.
