@@ -1085,8 +1085,9 @@ impl T1Node {
         f64::from(self.n) - self.short
     }
 
-    /// Virtual-loss-free mean/power-mean value for this node's mover across completed visits
-    /// (`n - inflight`), or `None` when no visits have completed yet.
+    /// Mean/power-mean value for this node's mover across completed visits (`n - inflight`),
+    /// stripping direct virtual loss on mean backups (returns `pm` directly when power-mean
+    /// backup is active), or `None` when no visits have completed yet.
     pub fn done_q(&self) -> Option<f64> {
         let done_n = self.n.saturating_sub(self.inflight);
         if done_n == 0 {
@@ -5243,7 +5244,7 @@ impl Tier1 {
     }
 
     /// Clear root `CorePool`, releasing `busy` on any pending or in-flight burst sinks.
-    fn clear_core_pool(&mut self) {
+    pub(crate) fn clear_core_pool(&mut self) {
         self.root_sib = None;
         self.root_sib_dirty = true;
         self.root_e1n.invalidate();
@@ -6179,13 +6180,16 @@ impl Tier1 {
         }
     }
 
-    /// Queue any due root `CorePool` bursts and return pending `(energy_sinks, value_sinks)`
-    /// for root (`t1 = 0`), for callers like `latgen` that drive `Tier1` asynchronously.
+    /// Queue any due root `CorePool` bursts (while `budget_left > 0`) and return pending
+    /// `(energy_sinks, value_sinks)` for root (`t1 = 0`), for callers like `latgen` that
+    /// drive `Tier1` asynchronously.
     pub(crate) fn poll_core_pool_burst(&mut self) -> (Vec<u32>, Vec<u32>) {
         if !self.params.core_pool || self.params.core_pool_burst == 0 {
             return (Vec::new(), Vec::new());
         }
-        self.maybe_queue_core_pool_burst();
+        if self.budget_left > 0 {
+            self.maybe_queue_core_pool_burst();
+        }
         let mut reqs = Vec::new();
         self.take_core_pool_burst_reqs(&mut reqs);
         let mut energy_sinks = Vec::new();

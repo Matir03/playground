@@ -2792,6 +2792,9 @@ impl Worker<'_> {
                                 *decided == DecidedState::Stopped,
                             );
                         }
+                        if self.cfg.latgen_core_pool_burst {
+                            t1.clear_core_pool();
+                        }
                         if !self.cfg.step_search {
                             if *recorded == NONE {
                                 self.record_turn(t1)?;
@@ -2870,6 +2873,7 @@ impl Worker<'_> {
                     if !progressed {
                         if self.cfg.latgen_core_pool_burst
                             && rank.is_none()
+                            && !self.cfg.stepwise
                             && t1.params.core_pool
                             && t1.params.core_pool_burst > 0
                         {
@@ -5142,6 +5146,11 @@ impl Worker<'_> {
         full_turn: bool,
         decided_stopped: bool,
     ) -> Result<Next> {
+        if self.cfg.latgen_core_pool_burst {
+            // Release `busy` on any pending or deferred Stage-1/Stage-2 burst sinks before
+            // `t1.nodes[0].lattice.take()` hands the root lattice to `Task::Walk` / `rooted_q`.
+            t1.clear_core_pool();
+        }
         let salt = t1.nodes[0].state.salt;
         if t1.nodes[0].terminal.is_some() {
             // The mover kills the necromancer: the game ends here.
@@ -10794,5 +10803,91 @@ mod tests {
         assert!(dir_burst > 0, "direct Stage-2 latgen burst must fire");
         assert_eq!(dir_screened, 0);
         assert_eq!(dir_kept, 0);
+
+        // Regression check: pending/in-flight burst sinks (`busy = true, value = None`) MUST have
+        // `busy` cleared before `finish_turn_inner` steals `t1.nodes[0].lattice` for `Task::Walk`,
+        // and `budget_left == 0` must not queue new bursts.
+        let td_w = tempdir().unwrap();
+        let mut cfg_w = base_cfg(td_w.path().to_path_buf());
+        cfg_w.latgen_core_pool_burst = true;
+        cfg_w.rooted_frac = 0.0; // default walk mode: steals root lattice into `Task::Walk`
+        cfg_w.walk.n2 = 2;
+        cfg_w.t1 = T1Params {
+            pw_c: 4.0,
+            pw_alpha: 0.5,
+            core_pool: true,
+            core_pool_c: 2.5,
+            core_pool_burst: 6,
+            core_pool_burst_min_revisits: 1,
+            core_pool_burst_screen: 2,
+            core_pool_ew: 0.025,
+            value_prior_tau: 100.0,
+            quick: true,
+            quick_visited_plain: true,
+            ..T1Params::default()
+        };
+        fs::create_dir_all(cfg_w.out.join("t1")).unwrap();
+        fs::create_dir_all(cfg_w.out.join("t2")).unwrap();
+        fs::create_dir_all(cfg_w.out.join("t1e")).unwrap();
+        let c_w = GenCounters::default();
+        let mut wk_w = make_worker(
+            &cfg_w,
+            3,
+            false,
+            0,
+            &cfg_w.out.join("t1"),
+            &cfg_w.out.join("t2"),
+            &c_w,
+        );
+        let mut t_w = Tier1::new(StepState::begin(&pos, 61), wk_w.t1_params());
+        // Run enough visits so at least one root Core has revisits >= 1, then clear pool.
+        t_w.run(&HashLatticeEval, 20).unwrap();
+        t_w.clear_core_pool();
+        // With `budget_left == 0`, `poll_core_pool_burst` must NOT queue a brand-new burst.
+        t_w.budget_left = 0;
+        let (e0, v0) = t_w.poll_core_pool_burst();
+        assert!(e0.is_empty() && v0.is_empty(), "budget_left=0 must not queue new bursts");
+        // With `budget_left > 0`, `poll_core_pool_burst` leaves uncompleted Stage-1 burst sinks
+        // marked `busy = true, value = None` in the root lattice.
+        t_w.budget_left = 10;
+        let (e1, v1) = t_w.poll_core_pool_burst();
+        assert!(!e1.is_empty() || !v1.is_empty(), "expected pending burst sinks");
+        assert!(
+            t_w.lattice(0).nodes.iter().any(|nd| nd.busy),
+            "expected busy burst sink before finish_turn_ex"
+        );
+        // `finish_turn_ex` must clear all `busy` flags before handing `lattice` to `Task::Walk`.
+        let Next::Replace(rep) = wk_w.finish_turn_ex(&mut t_w, true, false).unwrap() else {
+            panic!("expected Next::Replace");
+        };
+        let mut walk_tasks: Vec<Task> = rep
+            .into_iter()
+            .filter(|t| matches!(t, Task::Walk { .. }))
+            .collect();
+        assert_eq!(walk_tasks.len(), 1, "expected Task::Walk from stolen root lattice");
+        if let Task::Walk { lat, .. } = &walk_tasks[0] {
+            assert!(
+                lat.nodes.iter().all(|nd| !nd.busy),
+                "stolen Task::Walk lattice must have 0 dangling busy burst sinks"
+            );
+        }
+        // Drive `Task::Walk` to completion to confirm zero infinite hang (no empty-req stall).
+        let mut def_w = Vec::new();
+        for _ in 0..1000 {
+            if walk_tasks.is_empty() {
+                break;
+            }
+            let inf = wk_w
+                .submit_round(&mut walk_tasks, &mut def_w, &HashLatticeEval)
+                .unwrap();
+            if !walk_tasks.is_empty() {
+                assert!(
+                    !inf.ex_idx.is_empty() || !inf.val_idx.is_empty(),
+                    "Task::Walk stalled with 0 requests in flight"
+                );
+            }
+            wk_w.feed(&mut walk_tasks, inf).unwrap();
+        }
+        assert!(walk_tasks.is_empty(), "Task::Walk must finish cleanly without hanging");
     }
 }
