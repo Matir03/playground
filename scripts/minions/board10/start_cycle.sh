@@ -102,14 +102,14 @@ fi
 export BACKUP_P=${BACKUP_P:-16}
 export EVAL_N1=${EVAL_N1:-$N1}
 PW_C_DEEP=${PW_C_DEEP:-4}
-# Keep energy-in-search (CORE_POOL_EW, ENERGY_1N) off at launch until fresh conv3x3_pool energy trains on ~4-8 gens
-# of N1>=800 data (gen109 energy was flat at N1=200); flip on once e_p_top10 / e_top1_agree climbs.
-CORE_POOL=${CORE_POOL:-0}
+# CorePool + within-Core Energy (enabled 2026-11-28 after fresh conv3x3_pool energy head converged:
+# e_p_top10 ~0.060, e_sd ~1.65, e_topfam_agree ~98.4%). Matches 7x7's +60 Elo verified recipe.
+CORE_POOL=${CORE_POOL:-1}
 CORE_POOL_C=${CORE_POOL_C:-2.5}
-CORE_POOL_EW=${CORE_POOL_EW:-0}
+CORE_POOL_EW=${CORE_POOL_EW:-0.035}
 CORE_POOL_BURST=${CORE_POOL_BURST:-0}
 CORE_POOL_DEEP_MIN=${CORE_POOL_DEEP_MIN:-600}
-ENERGY_1N=${ENERGY_1N:-0}
+ENERGY_1N=${ENERGY_1N:-0.025}
 ENERGY_1N_CORE=${ENERGY_1N_CORE:-1}
 GATE_DEEP=${GATE_DEEP:-1}
 PLY_DEDUP=${PLY_DEDUP:-1}
