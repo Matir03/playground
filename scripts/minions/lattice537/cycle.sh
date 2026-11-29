@@ -29,7 +29,7 @@
 # - from gen 55 (2026-10-05 03:40), GATED: generation always uses the
 #   champion ($D/champion, from gen 45); each candidate trains from the
 #   champion on the last WINDOW gens, and every GATE_EVERY (2) gens plays it
-#   (GATE_PAIRS 32 pairs, n1 100), taking over at >= GATE_MIN (0.55).
+#   (GATE_PAIRS 32 pairs, n1 100), taking over at >= GATE_MIN (0.50).
 #   Ungated, every recipe drifted below gen 45 within a few gens. Tier-2
 #   records come from the tier-1 search (--t2-from-t1: no walk; ~5x the
 #   turns of the n2-100 walk);

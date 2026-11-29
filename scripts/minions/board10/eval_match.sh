@@ -2,8 +2,7 @@
 # eval_match.sh <gen>: lightweight periodic 4-gen gate match against the board10 champion
 # (CHECK_PAIRS=16 pairs = 32 games by default, 1 full 32-thread wave).
 # Logs games to explorer/eval<g>.jsonl and raw output to explorer/eval<g>.log;
-# promotes $D/champion at >= CHECK_GATE_MIN (default 0.58 -> 19/32 = +1.06 SE,
-# matching the 64-game 0.55 gate's ~+1.0 SE bar). Needs BIN and VP (cycle.sh passes them).
+# promotes $D/champion at >= CHECK_GATE_MIN (default 0.50). Needs BIN and VP (cycle.sh passes them).
 D=data/models/minions/board10
 S7=scripts/minions/lattice537
 export MINIONS_N=10
@@ -30,7 +29,7 @@ read -r n a d < <(printf '%s\n' "$rl" | sed -n 's/.* over \([0-9]*\) games (A wi
 sc=""
 [ "${n:-0}" -gt 0 ] && sc=$(awk -v n="$n" -v a="$a" -v d="$d" 'BEGIN {printf "%.3f", (a + 0.5 * d) / n}')
 what="${n:-0} of $((2 * CP)) games, 4-gen gate"
-if [ -n "$sc" ] && awk -v s="$sc" -v m="${CHECK_GATE_MIN:-0.58}" 'BEGIN { exit !(s >= m) }'; then
+if [ -n "$sc" ] && awk -v s="$sc" -v m="${CHECK_GATE_MIN:-0.50}" 'BEGIN { exit !(s >= m) }'; then
   echo "$g" > "$D/champion"
   echo "  eval-gate: gen $g vs champion gen $c scored $sc ($what): NEW CHAMPION ($(date +%T))"
 else

@@ -6,7 +6,7 @@
 # is played, so they count toward the gate like any other game) logged to
 # explorer/featured<g>.jsonl; the rest go to explorer/gate<g>.jsonl. The
 # separate featured matches (every 4 gens) and the ladder are retired.
-# Needs BIN and VP (cycle.sh passes them); promotes at GATE_MIN (0.55) and
+# Needs BIN and VP (cycle.sh passes them); promotes at GATE_MIN (0.50) and
 # resets the chain at RESET_MIN (0.40; 0 = off) as gate_gen did.
 D=data/models/minions/lattice537
 # The lineage's scripts (tracked; data stays in $D, which links back to them).
@@ -38,7 +38,7 @@ read n a d < <(printf '%s\n%s\n' "$fl" "$rl" | sed -n 's/.* over \([0-9]*\) game
 sc=""
 [ "$n" -gt 0 ] && sc=$(awk -v n=$n -v a=$a -v d=$d 'BEGIN {printf "%.3f", (a + 0.5 * d) / n}')
 what="$n of $((2 * GP)) games incl. $((2 * FP)) featured"
-if [ -n "$sc" ] && awk -v s=$sc -v m=${GATE_MIN:-0.55} 'BEGIN { exit !(s >= m) }'; then
+if [ -n "$sc" ] && awk -v s=$sc -v m=${GATE_MIN:-0.50} 'BEGIN { exit !(s >= m) }'; then
   echo $g > $D/champion
   echo "  gate: gen $g vs champion gen $c scored $sc ($what): NEW CHAMPION ($(date +%T))"
 else

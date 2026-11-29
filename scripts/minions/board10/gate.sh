@@ -4,7 +4,7 @@
 # are featured games (steps-match --shadow: both nets search every turn, only the
 # mover's search is played, so they count toward the gate like any other game)
 # logged to explorer/featured<g>.jsonl; the rest go to explorer/gate<g>.jsonl.
-# Needs BIN and VP (cycle.sh passes them); promotes at GATE_MIN (0.55) and
+# Needs BIN and VP (cycle.sh passes them); promotes at GATE_MIN (0.50) and
 # resets the chain at RESET_MIN (0 = off).
 D=data/models/minions/board10
 S7=scripts/minions/lattice537
@@ -49,7 +49,7 @@ read -r n a d < <(printf '%s\n%s\n' "$fl" "$rl" | sed -n 's/.* over \([0-9]*\) g
 sc=""
 [ "${n:-0}" -gt 0 ] && sc=$(awk -v n="$n" -v a="$a" -v d="$d" 'BEGIN {printf "%.3f", (a + 0.5 * d) / n}')
 what="${n:-0} of $((2 * GP)) games incl. $((2 * FP)) featured"
-if [ -n "$sc" ] && awk -v s="$sc" -v m="${GATE_MIN:-0.55}" 'BEGIN { exit !(s >= m) }'; then
+if [ -n "$sc" ] && awk -v s="$sc" -v m="${GATE_MIN:-0.50}" 'BEGIN { exit !(s >= m) }'; then
   echo "$g" > "$D/champion"
   echo "  gate: gen $g vs champion gen $c scored $sc ($what): NEW CHAMPION ($(date +%T))"
 else

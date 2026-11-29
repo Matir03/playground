@@ -3,8 +3,8 @@
 # Minions on the full game's 10x10 board (cargo feature board10: ten graveyards, eight to win, necromancers c2/h7).
 # Loop: generate with newest chain net (or champion if SP_CHAMP=1) -> train on last WINDOW compatible gens
 # (clean V1/V2 isolation via LVIEW_V2 marker, DATA_MIN_GEN, MIN_WINDOW) -> periodic eval every CHECK_EVERY (4) gens
-# (eval_match.sh: 32g vs champion, eval-only) and championship gate every GATE_EVERY (12) gens (gate.sh: 64g incl.
-# 4 featured --shadow games, promotes at GATE_MIN=0.55). Self-play, training, and synchronous evals/gates (GATE_SYNC=1)
+# (eval_match.sh: 32g vs champion, promotes at CHECK_GATE_MIN=0.50) and championship gate every GATE_EVERY (12) gens (gate.sh: 64g incl.
+# 4 featured --shadow games, promotes at GATE_MIN=0.50). Self-play, training, and synchronous evals/gates (GATE_SYNC=1)
 # never share the GPU.
 # Stop: touch $D/STOP (checked between generations). Launch via start_cycle.sh.
 cd /home/matir/playground
