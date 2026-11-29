@@ -3,8 +3,8 @@
 # Minions on the full game's 10x10 board (cargo feature board10: ten graveyards, eight to win, necromancers c2/h7).
 # Loop: generate with newest chain net (or champion if SP_CHAMP=1) -> train on last WINDOW compatible gens
 # (clean V1/V2 isolation via LVIEW_V2 marker, DATA_MIN_GEN, MIN_WINDOW) -> periodic eval every CHECK_EVERY (4) gens
-# (eval_match.sh: 32g vs champion, promotes at CHECK_GATE_MIN=0.50) and championship gate every GATE_EVERY (12) gens (gate.sh: 64g incl.
-# 4 featured --shadow games, promotes at GATE_MIN=0.50). Self-play, training, and synchronous evals/gates (GATE_SYNC=1)
+# (eval_match.sh: 32g vs champion, promotes at CHECK_GATE_MIN=0.50; separate 12-gen gate disabled by default: GATE_EVERY=0).
+# Self-play, training, and synchronous evals/gates (GATE_SYNC=1)
 # never share the GPU.
 # Stop: touch $D/STOP (checked between generations). Launch via start_cycle.sh.
 cd /home/matir/playground
@@ -22,7 +22,7 @@ MIN_WINDOW=${MIN_WINDOW:-2}
 DATA_MIN_GEN=${DATA_MIN_GEN:-0}
 T1_ARCH=${T1_ARCH:-pos:128x10}
 T2_ARCH=${T2_ARCH:-32x4}
-GATE_EVERY=${GATE_EVERY:-12}
+GATE_EVERY=${GATE_EVERY:-0}
 CHECK_EVERY=${CHECK_EVERY:-4}
 GATE_SYNC=${GATE_SYNC:-1}
 CHAIN=${CHAIN:-1}
@@ -227,7 +227,7 @@ while [ ! -f "$D/STOP" ]; do
   if [ ! -f "$D/nets/gen$gen/COPY" ]; then
     do_gate=0
     do_check=0
-    if [ "${GATE_EVERY:-12}" -gt 0 ] && [ $((gen % GATE_EVERY)) = 0 ]; then
+    if [ "${GATE_EVERY:-0}" -gt 0 ] && [ $((gen % GATE_EVERY)) = 0 ]; then
       do_gate=1
     elif [ "${CHECK_EVERY:-4}" -gt 0 ] && [ $((gen % CHECK_EVERY)) = 0 ]; then
       do_check=1

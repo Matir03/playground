@@ -7,7 +7,7 @@
 #   pairwise_ver energy training.
 # - Adaptive rooted T2 (--rooted-min 16 --rooted-n 0 --rooted-budget 24000) instead of fixed 512 descents (was 860s = 74% of gen).
 # - Fast AMP + memmap ESet + --energy-detach + --freeze-bn + --hash-holdout + CDF=0/CDF2=0 (~5x faster training: ~45s vs 261s).
-# - Periodic 4-gen eval matches (CHECK_EVERY=4, 32g vs champion) + 12-gen championship gates (GATE_EVERY=12, 64g incl. 4 featured).
+# - 4-gen promoting gate matches (CHECK_EVERY=4, 32g vs champion, promotes at >= 0.50; separate 12-gen gate disabled: GATE_EVERY=0).
 cd /home/matir/playground
 D=data/models/minions/board10
 if ps -eo args | grep -q "^bash $D/cycle.sh"; then
@@ -233,7 +233,7 @@ T2_BACKFILL=${T2_BACKFILL:-0}
 KEEP_TREE=${KEEP_TREE:-1}
 KEEP_TREE_FLAG=$([ "$KEEP_TREE" = 1 ] && echo "--keep-tree")
 RAMP_SECS=${RAMP_SECS:-20}
-export GATE_EVERY=${GATE_EVERY:-12}
+export GATE_EVERY=${GATE_EVERY:-0}
 export GATE_PAIRS=${GATE_PAIRS:-32}
 export GATE_MIN=${GATE_MIN:-0.50}
 export CHECK_EVERY=${CHECK_EVERY:-4}

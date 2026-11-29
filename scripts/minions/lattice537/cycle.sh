@@ -574,9 +574,9 @@ while [ ! -f $D/STOP ]; do
       train_gen $lagged || { rm -f $D/training.busy; exit 1; }
       do_gate=0
       do_check=0
-      if [ $(( lagged % ${GATE_EVERY:-12} )) = 0 ]; then
+      if [ "${GATE_EVERY:-0}" -gt 0 ] && [ $(( lagged % ${GATE_EVERY:-0} )) = 0 ]; then
         do_gate=1
-      elif [ "${CHECK_EVERY:-0}" -gt 0 ] && [ $(( lagged % ${CHECK_EVERY:-0} )) = 0 ]; then
+      elif [ "${CHECK_EVERY:-4}" -gt 0 ] && [ $(( lagged % ${CHECK_EVERY:-4} )) = 0 ]; then
         do_check=1
       fi
       if [ "${GATE_SYNC:-0}" = 1 ] && [ $((do_gate + do_check)) -gt 0 ] && [ ! -f $D/evals.lock ]; then
@@ -621,7 +621,7 @@ while [ ! -f $D/STOP ]; do
         fi
       fi
       if [ "${SELF_EVERY:-0}" -gt 0 ] && [ $((lagged % ${SELF_EVERY:-0})) = 0 ]; then self_gate $lagged; fi
-      if [ "${SHADOW:-0}" = 1 ] && [ $((lagged % ${GATE_EVERY:-8})) = 2 ]; then shadow_h2h $lagged; fi
+      if [ "${SHADOW:-0}" = 1 ] && [ "${GATE_EVERY:-0}" -gt 0 ] && [ $((lagged % ${GATE_EVERY:-0})) = 2 ]; then shadow_h2h $lagged; fi
       # The ladder runs detached so it never holds up the next generation
       # (2026-10-13: waiting on it idled self-play 13 min); the money probe
       # is retired (money is priced: ~0.09/$ from gen 868 on).
