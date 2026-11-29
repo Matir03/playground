@@ -506,6 +506,10 @@ pub struct T1Params {
     /// Early widening stop at the root (`t1x ews=1`, user 2026-11-15): no new root turn once it could not overtake the
     /// most visited one (the pick) even with every visit not yet started -- 1 + `budget_left` < its visits.
     pub early_widen_stop: bool,
+    /// Protect the top-K root children by visit count (`nd.n`) from cold interior lattice
+    /// compaction (`sweep_cold_interior_lattices`) so `reroot(pick)` inherits warm caches
+    /// (`0` = legacy off).
+    pub keep_tree_protect_top: usize,
     /// Thompson sampling from the --cdf head ([`crate::cdf`]; with `ts`): a
     /// child is drawn around its value for the parent's mover with the
     /// shape and spread of its CDF, shrunk by sqrt(k0 / (k0 + n - 1)); the
@@ -755,6 +759,7 @@ impl Default for T1Params {
             pw_c_deep: 0.0,
             free_root_widen: false,
             early_widen_stop: false,
+            keep_tree_protect_top: 0,
             pw_alpha_deep: 0.0,
             ts_cdf: None,
             bs_sd: 0.0,
@@ -1078,6 +1083,25 @@ impl T1Node {
     /// [`T1Params::widen_weight`] (= `n` when that is 1).
     pub fn ne(&self) -> f64 {
         f64::from(self.n) - self.short
+    }
+
+    /// Virtual-loss-free mean/power-mean value for this node's mover across completed visits
+    /// (`n - inflight`), or `None` when no visits have completed yet.
+    pub fn done_q(&self) -> Option<f64> {
+        let done_n = self.n.saturating_sub(self.inflight);
+        if done_n == 0 {
+            return None;
+        }
+        let q_done = self.pm.unwrap_or_else(|| {
+            let w_done = (self.w - f64::from(self.inflight)).max(0.0);
+            let denom = if self.short == 0.0 {
+                f64::from(done_n)
+            } else {
+                (self.ne() - f64::from(self.inflight)).max(1e-9)
+            };
+            (w_done / denom).clamp(0.0, 1.0)
+        });
+        q_done.is_finite().then_some(q_done)
     }
 }
 
@@ -4314,9 +4338,31 @@ impl Tier1 {
 
     /// Compact cold interior lattices (`t != 0`) that have had no visits for at least
     /// `64 + 4 * nd.n` (capped at `256`) root visits and have zero in-flight visits or widenings.
+    /// When `params.keep_tree_protect_top > 0`, exempt the top-K root children by visit count
+    /// (`nd.n`) so `reroot(pick)` inherits warm caches.
     fn sweep_cold_interior_lattices(&mut self, now: u32) {
         self.last_compact_at = now;
-        for nd in self.nodes.iter_mut().skip(1) {
+        let protect_k = self.params.keep_tree_protect_top;
+        let mut protected: Vec<u32> = Vec::new();
+        if protect_k > 0 && !self.nodes[0].children.is_empty() {
+            let mut kids: Vec<(u32, u32)> = self.nodes[0]
+                .children
+                .iter()
+                .map(|&c| (self.nodes[c as usize].n, c))
+                .collect();
+            if kids.len() > protect_k {
+                kids.select_nth_unstable_by(protect_k, |a, b| {
+                    b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+                });
+                kids.truncate(protect_k);
+            }
+            protected.extend(kids.into_iter().map(|(_, c)| c));
+            protected.sort_unstable();
+        }
+        for (idx, nd) in self.nodes.iter_mut().enumerate().skip(1) {
+            if !protected.is_empty() && protected.binary_search(&(idx as u32)).is_ok() {
+                continue;
+            }
             if !nd.compacted && nd.widening == 0 && nd.inflight == 0 {
                 let cooldown = 64u32.saturating_add(nd.n.saturating_mul(4)).min(256);
                 if now.saturating_sub(nd.last_visit) >= cooldown {
@@ -6130,6 +6176,44 @@ impl Tier1 {
             if let Some(pool) = self.core_pool.as_mut() {
                 pool.burst_inflight.extend(still_inflight);
             }
+        }
+    }
+
+    /// Queue any due root `CorePool` bursts and return pending `(energy_sinks, value_sinks)`
+    /// for root (`t1 = 0`), for callers like `latgen` that drive `Tier1` asynchronously.
+    pub(crate) fn poll_core_pool_burst(&mut self) -> (Vec<u32>, Vec<u32>) {
+        if !self.params.core_pool || self.params.core_pool_burst == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        self.maybe_queue_core_pool_burst();
+        let mut reqs = Vec::new();
+        self.take_core_pool_burst_reqs(&mut reqs);
+        let mut energy_sinks = Vec::new();
+        let mut value_sinks = Vec::new();
+        for r in reqs {
+            match r {
+                T1Req::Energy(0, sink) => energy_sinks.push(sink),
+                T1Req::Sink(0, sink) => value_sinks.push(sink),
+                _ => {}
+            }
+        }
+        (energy_sinks, value_sinks)
+    }
+
+    /// Feed a Stage-1 energy screening result for a root `CorePool` burst sink.
+    pub(crate) fn feed_burst_energy(&mut self, t: u32, sink: u32, energy: f32) {
+        self.lattice_mut(t).feed_energy(sink, energy);
+        self.invalidate_en_if_child(t, sink);
+        if t == 0 {
+            self.mark_burst_screen_done(sink);
+        }
+    }
+
+    /// Complete any finished Stage-1 or Stage-2 root `CorePool` burst batches after a round's
+    /// evaluator outputs have been fed.
+    pub(crate) fn finish_core_pool_burst_batch(&mut self) {
+        if self.core_pool.is_some() {
+            self.ingest_core_pool_burst();
         }
     }
 
@@ -14637,6 +14721,110 @@ mod tests {
         // Default mutd=-1.0 inherits mutant_p on interior nodes.
         t_mut.params.mutant_p_deep = -1.0;
         assert_eq!(t_mut.mutant_p_at(1), 0.8, "mutd=-1.0 must inherit mutant_p");
+    }
+
+    /// `--keep-tree-protect-top K` exempts the top-K root children by visit count `nd.n`
+    /// from `sweep_cold_interior_lattices` while still compacting colder root children,
+    /// and preserves bit-exact parity across `reroot`.
+    #[test]
+    fn keep_tree_protect_top_exempts_top_k_root_kids_only() {
+        let mut rng = ChaCha8Rng::seed_from_u64(4207);
+        let pos = random_opening(10, 1.0884, &mut rng).0;
+        let base_params = T1Params {
+            pw_c: 8.0,
+            pw_alpha: 0.5,
+            pw_c_deep: 4.0,
+            backup_p: 16.0,
+            value_prior_tau: 100.0,
+            quick: true,
+            quick_visited_plain: true,
+            ..T1Params::default()
+        };
+
+        // Run identical trees: `legacy` (`protect_top=0`) vs `protected` (`protect_top=2`).
+        let mut legacy = Tier1::new(StepState::begin(&pos, 23), base_params.clone());
+        legacy.run_inflight(&HashLatticeEval, 140, 8).unwrap();
+        let mut protected = Tier1::new(
+            StepState::begin(&pos, 23),
+            T1Params {
+                keep_tree_protect_top: 2,
+                ..base_params
+            },
+        );
+        protected.run_inflight(&HashLatticeEval, 140, 8).unwrap();
+
+        // Ensure at least 4 root children have non-compacted interior lattices, with
+        // unambiguous visit counts so the top-2 set is strictly defined.
+        let mut kids_with_lat: Vec<u32> = protected.nodes[0]
+            .children
+            .iter()
+            .copied()
+            .filter(|&c| {
+                protected.nodes[c as usize].lattice.is_some()
+                    && !protected.nodes[c as usize].compacted
+            })
+            .collect();
+        assert!(
+            kids_with_lat.len() >= 4,
+            "expected >= 4 uncompacted root children with lattices, got {}",
+            kids_with_lat.len()
+        );
+        kids_with_lat.sort_unstable();
+        // Assign distinct visit counts on the first 4 lattice-bearing root children,
+        // and reset `last_visit = 0` on all interior nodes so every unexempt node is cold.
+        for t in [&mut legacy, &mut protected] {
+            for nd in t.nodes.iter_mut().skip(1) {
+                nd.last_visit = 0;
+                nd.compacted = false;
+            }
+            let kids = t.nodes[0].children.clone();
+            for c in kids {
+                t.nodes[c as usize].n = 2;
+            }
+            t.nodes[kids_with_lat[0] as usize].n = 80;
+            t.nodes[kids_with_lat[1] as usize].n = 60;
+            t.nodes[kids_with_lat[2] as usize].n = 20;
+            t.nodes[kids_with_lat[3] as usize].n = 10;
+        }
+        let top2 = [kids_with_lat[0], kids_with_lat[1]];
+        let cold2 = [kids_with_lat[2], kids_with_lat[3]];
+
+        // Sweep well past the max 256-visit cooldown.
+        legacy.sweep_cold_interior_lattices(1000);
+        protected.sweep_cold_interior_lattices(1000);
+
+        // Legacy (`keep_tree_protect_top = 0`): all 4 cold root children are compacted.
+        for &c in top2.iter().chain(cold2.iter()) {
+            assert!(
+                legacy.nodes[c as usize].compacted,
+                "legacy protect_top=0 must compact cold root child {c}"
+            );
+        }
+        // Protected (`keep_tree_protect_top = 2`): top-2 remain warm/uncompacted;
+        // ranks 3+ are still compacted.
+        for &c in &top2 {
+            assert!(
+                !protected.nodes[c as usize].compacted,
+                "top-2 root child {c} must be exempt from compact_cold"
+            );
+        }
+        for &c in &cold2 {
+            assert!(
+                protected.nodes[c as usize].compacted,
+                "non-top-2 cold root child {c} must still be compacted"
+            );
+        }
+
+        // Rerooting onto a protected top child keeps warm caches and matches legacy search.
+        let pick = top2[0];
+        legacy.reroot(pick);
+        protected.reroot(pick);
+        assert!(!protected.nodes[0].compacted);
+        assert_eq!(protected.lattice(0).post_cache_cap, 4096);
+        legacy.run_inflight(&HashLatticeEval, 32, 4).unwrap();
+        protected.run_inflight(&HashLatticeEval, 32, 4).unwrap();
+        assert_eq!(legacy.nodes.len(), protected.nodes.len());
+        assert_eq!(legacy.nodes[0].n, protected.nodes[0].n);
     }
 }
 

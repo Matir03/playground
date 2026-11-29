@@ -128,6 +128,19 @@ pub struct GenConfig {
     /// with `visits = 0` sentinel (stamped with exact `outcome_code` + `z` at game end)
     /// without incrementing `t1_records`/`turns` or emitting `t1e/`/`t2/`/`rooted_q`.
     pub pcr_fast_value: bool,
+    /// Adaptive fast-budget probe visits on decided full turns (`0` = legacy off; recommended `200..250`).
+    pub decided_n1: u32,
+    /// Decided-turn margin: triggers when `(root_q - 0.5).abs() >= decided_margin` (default `0.23`).
+    pub decided_margin: f32,
+    /// Decided-turn child Q spread cap: triggers when `q_best - q_p75 <= decided_spread` (default `0.02`).
+    pub decided_spread: f32,
+    /// When `true`, skip queueing `rooted_q` T2 roots on decided-stopped turns (default `false`).
+    pub decided_skip_rooted: bool,
+    /// Protect the top-K root children by visit count from cold interior lattice compaction
+    /// (`0` = legacy off; recommended `4`).
+    pub keep_tree_protect_top: usize,
+    /// Wire `CorePool` followup bursts (`--core-pool-burst`) into self-play (`false` = legacy off).
+    pub latgen_core_pool_burst: bool,
     pub dir1_alpha: f64,
     pub dir1_frac: f64,
     /// Games start `MAX_TURNS - G` turns in, G geometric on 1, 2, ... with
@@ -1389,6 +1402,8 @@ pub struct GenCounters {
     pub pcr_fast_turns: AtomicU64,
     /// Fast-turn outcome-only root records written with `visits = 0` (`--pcr-fast-value`).
     pub pcr_fast_value_records: AtomicU64,
+    /// Full turns stopped early by adaptive decided-turn check (`--decided-n1 > 0`).
+    pub decided_stops: AtomicU64,
     pub t1_records: AtomicU64,
     /// `lview` root tier-1 records stamped with a finished game outcome vs flushed unfinished (`outcome == 0`).
     pub t1_outcomes_labeled: AtomicU64,
@@ -1443,6 +1458,13 @@ pub struct GenCounters {
     pub rooted_ediag: std::sync::Mutex<[f64; 11]>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecidedState {
+    Pending,
+    CheckedContinue,
+    Stopped,
+}
+
 enum Task {
     Opening {
         lat: Lattice,
@@ -1468,6 +1490,8 @@ enum Task {
         /// Playout-cap randomization: `true` = full (`n1`) recorded turn,
         /// `false` = fast (`pcr_n1`) unrecorded turn.
         full_turn: bool,
+        /// Adaptive decided-turn early-stop state for this turn.
+        decided: DecidedState,
     },
     Walk {
         lat: Lattice,
@@ -1510,6 +1534,8 @@ enum Req {
     Expand { t1: u32, n: u32 },
     /// A tier-1 search's sink value (`n`) or node value (`n` = `NONE`).
     T1Value { t1: u32, n: u32 },
+    /// Energy-only evaluation for a root `CorePool` burst screening sink.
+    T1Energy { t1: u32, n: u32 },
     /// A sink of the task's own lattice.
     LatValue { n: u32 },
 }
@@ -2542,6 +2568,9 @@ impl Worker<'_> {
     fn t1_params(&self) -> T1Params {
         let mut p = self.cfg.t1.clone();
         p.fv2_root_energy = true;
+        if self.cfg.keep_tree_protect_top > 0 {
+            p.keep_tree_protect_top = self.cfg.keep_tree_protect_top;
+        }
         p
     }
 
@@ -2603,6 +2632,7 @@ impl Worker<'_> {
             trail: Vec::new(),
             rank: None,
             full_turn,
+            decided: DecidedState::Pending,
         }
     }
 
@@ -2702,6 +2732,7 @@ impl Worker<'_> {
                 trail,
                 rank,
                 full_turn,
+                decided,
             } => {
                 // Visits that already handed in a request wait on it (the
                 // node is busy) when advanced again, so passes repeat until
@@ -2716,18 +2747,50 @@ impl Worker<'_> {
                             return self.rank_done(t1, job);
                         }
                     } else if t1.nodes[0].terminal.is_some() {
-                        return self.finish_turn(t1, *full_turn);
+                        return self.finish_turn_ex(t1, *full_turn, false);
                     }
-                    let budget = if rank.is_some() {
+                    let base_budget = if rank.is_some() {
                         self.cfg.rank_visits
                     } else if *step > 0 && self.cfg.step_n1 > 0 {
                         self.cfg.step_n1
                     } else {
                         self.turn_budget(*full_turn)
                     };
+                    let decided_eligible = rank.is_none()
+                        && *full_turn
+                        && !self.cfg.stepwise
+                        && !self.cfg.anchor
+                        && !self.cfg.deep_game
+                        && self.cfg.decided_n1 > 0
+                        && self.cfg.decided_n1 < base_budget;
+                    if decided_eligible
+                        && *decided == DecidedState::Pending
+                        && t1.nodes[0].n >= self.cfg.decided_n1.saturating_add(1)
+                        && !t1.nodes[0].children.is_empty()
+                    {
+                        *decided = if is_decided_turn(
+                            t1,
+                            self.cfg.decided_margin,
+                            self.cfg.decided_spread,
+                        ) {
+                            t1.budget_left = 0;
+                            DecidedState::Stopped
+                        } else {
+                            DecidedState::CheckedContinue
+                        };
+                    }
+                    let budget = if *decided == DecidedState::Stopped {
+                        *started
+                    } else {
+                        base_budget
+                    };
                     if *started >= budget && vis.is_empty() {
                         if !self.cfg.stepwise {
-                            return self.finish_turn(t1, *full_turn);
+                            return self.finish_turn_ex(
+                                t1,
+                                *full_turn,
+                                *decided == DecidedState::Stopped,
+                            );
                         }
                         if !self.cfg.step_search {
                             if *recorded == NONE {
@@ -2805,6 +2868,19 @@ impl Worker<'_> {
                         i += 1;
                     }
                     if !progressed {
+                        if self.cfg.latgen_core_pool_burst
+                            && rank.is_none()
+                            && t1.params.core_pool
+                            && t1.params.core_pool_burst > 0
+                        {
+                            let (e_sinks, v_sinks) = t1.poll_core_pool_burst();
+                            for n in e_sinks {
+                                reqs.push(Req::T1Energy { t1: 0, n });
+                            }
+                            for n in v_sinks {
+                                reqs.push(Req::T1Value { t1: 0, n });
+                            }
+                        }
                         return Ok(Next::Wait(reqs));
                     }
                 }
@@ -3057,6 +3133,7 @@ impl Worker<'_> {
                             trail: Vec::new(),
                             rank: Some(Box::new(RankJob { at: r.at, sinks })),
                             full_turn: true,
+                            decided: DecidedState::Pending,
                         });
                     }
                     return Ok(Next::Replace(next));
@@ -3526,6 +3603,15 @@ impl Worker<'_> {
     /// when `--keep-tree` carries that subtree into the next turn (so kept nodes
     /// are recorded once at their final visit count rather than twice).
     fn record_turn_skip(&mut self, t1: &mut Tier1, skip_subtree: Option<u32>) -> Result<()> {
+        self.record_turn_skip_ex(t1, skip_subtree, false)
+    }
+
+    fn record_turn_skip_ex(
+        &mut self,
+        t1: &mut Tier1,
+        skip_subtree: Option<u32>,
+        decided_stopped: bool,
+    ) -> Result<()> {
         dump_t1_log(t1);
         let root = &t1.nodes[0];
         self.c.turns.fetch_add(1, Relaxed);
@@ -3548,8 +3634,14 @@ impl Worker<'_> {
             self.t1w.buf.extend_from_slice(&rec);
             self.t1w.added()?;
         }
-        // Root energy target (i == 0).
+        // Root energy target (i == 0). On decided-stopped turns, skip root `t1e` if
+        // `energy_min_visits > 0` and `root.n < energy_min_visits`; when `energy_min_visits == 0`,
+        // training's `--energy-min-group-visits` filters low-visit groups naturally.
+        let emit_root_e = !decided_stopped
+            || self.cfg.energy_min_visits == 0
+            || root.n >= self.cfg.energy_min_visits;
         if self.cfg.lview
+            && emit_root_e
             && root.n >= 1
             && root.children.len() >= 2
             && root.terminal.is_none()
@@ -4618,6 +4710,7 @@ impl Worker<'_> {
                 trail: Vec::new(),
                 rank: None,
                 full_turn: true,
+                decided: DecidedState::Pending,
             }]));
         }
         if self.cfg.harvest_min > 0 {
@@ -4657,8 +4750,18 @@ impl Worker<'_> {
 
     /// Record the searched turn (when `full_turn`), pick the next one, and hand
     /// the root's lattice to a walk / rooted queue.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn finish_turn(&mut self, t1: &mut Tier1, full_turn: bool) -> Result<Next> {
-        self.finish_turn_inner(t1, full_turn)
+        self.finish_turn_ex(t1, full_turn, false)
+    }
+
+    fn finish_turn_ex(
+        &mut self,
+        t1: &mut Tier1,
+        full_turn: bool,
+        decided_stopped: bool,
+    ) -> Result<Next> {
+        self.finish_turn_inner(t1, full_turn, decided_stopped)
     }
 
     /// A rank pass is over: the t2y/ and t2r/ records of its rooted node
@@ -5033,7 +5136,12 @@ impl Worker<'_> {
         }
     }
 
-    fn finish_turn_inner(&mut self, t1: &mut Tier1, full_turn: bool) -> Result<Next> {
+    fn finish_turn_inner(
+        &mut self,
+        t1: &mut Tier1,
+        full_turn: bool,
+        decided_stopped: bool,
+    ) -> Result<Next> {
         let salt = t1.nodes[0].state.salt;
         if t1.nodes[0].terminal.is_some() {
             // The mover kills the necromancer: the game ends here.
@@ -5049,19 +5157,36 @@ impl Worker<'_> {
             return Ok(Next::Replace(self.fresh()?));
         }
         let root = &t1.nodes[0];
-        let visits: Vec<f64> = root
-            .children
-            .iter()
-            .map(|&c| f64::from(t1.nodes[c as usize].n))
-            .collect();
-        let pick = root.children[pick_root_child(
-            &visits,
-            self.cfg.temp1,
-            self.cfg.temp1_min_frac,
-            self.cfg.dir1_alpha,
-            self.cfg.dir1_frac,
-            &mut self.rng,
-        )];
+        let pick = if decided_stopped {
+            self.c.decided_stops.fetch_add(1, Relaxed);
+            // Greedy argmax over root children (highest visits, breaking ties by root-mover Q),
+            // ignoring `temp1`/`dir1` to avoid garbage-time blunders.
+            root.children
+                .iter()
+                .copied()
+                .max_by(|&a, &b| {
+                    let na = &t1.nodes[a as usize];
+                    let nb = &t1.nodes[b as usize];
+                    na.n.cmp(&nb.n)
+                        .then_with(|| (1.0 - na.q()).total_cmp(&(1.0 - nb.q())))
+                        .then_with(|| b.cmp(&a))
+                })
+                .expect("root has children")
+        } else {
+            let visits: Vec<f64> = root
+                .children
+                .iter()
+                .map(|&c| f64::from(t1.nodes[c as usize].n))
+                .collect();
+            root.children[pick_root_child(
+                &visits,
+                self.cfg.temp1,
+                self.cfg.temp1_min_frac,
+                self.cfg.dir1_alpha,
+                self.cfg.dir1_frac,
+                &mut self.rng,
+            )]
+        };
         let keep_pick = self.cfg.keep_tree
             && !self.cfg.anchor
             && !first_turn_only()
@@ -5071,7 +5196,7 @@ impl Worker<'_> {
         let mut out = Vec::with_capacity(2);
         self.log_turn(t1, pick, !full_turn);
         if full_turn {
-            self.record_turn_skip(t1, keep_pick.then_some(pick))?;
+            self.record_turn_skip_ex(t1, keep_pick.then_some(pick), decided_stopped)?;
             if self.cfg.anchor {
                 if let Some(task) = self.anchor_task(t1, pick)? {
                     return Ok(Next::Replace(vec![task]));
@@ -5080,16 +5205,21 @@ impl Worker<'_> {
             } else if self.cfg.distill_tau > 0.0 {
                 // Distilling: the expansions are the tier-2 records.
             } else if self.cfg.rooted_frac > 0.0 {
-                if let (Some(mut lat), Some(q)) = (t1.nodes[0].lattice.take(), self.rooted_q) {
-                    let target = t1.nodes[pick as usize].sink;
-                    let mut nodes =
-                        lat.path_to_filtered(target, self.cfg.rooted.skip_forced, &mut self.rng)?;
-                    let f = self.cfg.rooted_frac;
-                    nodes.retain(|_| self.rng.gen::<f64>() < f);
-                    self.c.rooted_queued.fetch_add(nodes.len() as u64, Relaxed);
-                    let mut q = q.lock().unwrap();
-                    for n in nodes {
-                        q.push((lat.start.clone(), lat.nodes[n as usize].key));
+                if !(decided_stopped && self.cfg.decided_skip_rooted) {
+                    if let (Some(mut lat), Some(q)) = (t1.nodes[0].lattice.take(), self.rooted_q) {
+                        let target = t1.nodes[pick as usize].sink;
+                        let mut nodes = lat.path_to_filtered(
+                            target,
+                            self.cfg.rooted.skip_forced,
+                            &mut self.rng,
+                        )?;
+                        let f = self.cfg.rooted_frac;
+                        nodes.retain(|_| self.rng.gen::<f64>() < f);
+                        self.c.rooted_queued.fetch_add(nodes.len() as u64, Relaxed);
+                        let mut q = q.lock().unwrap();
+                        for n in nodes {
+                            q.push((lat.start.clone(), lat.nodes[n as usize].key));
+                        }
                     }
                 }
             } else if self.cfg.sd_frac > 0.0 {
@@ -5223,6 +5353,7 @@ impl Worker<'_> {
                 trail: Vec::new(),
                 rank: None,
                 full_turn: next_full,
+                decided: DecidedState::Pending,
             });
         } else {
             let s = child.state.clone();
@@ -5605,14 +5736,24 @@ impl Worker<'_> {
                     self.slot_ranges.push(rng);
                     ex_idx.push(k);
                 }
-                _ => val_idx.push(k),
+                Req::T1Energy { .. } => {}
+                Req::T1Value { .. } | Req::LatValue { .. } => val_idx.push(k),
             }
         }
         // Energy priors: each tier-1 sink value request also asks for its
         // declaration's energy (a kid-less tier-2 row); so does each rooted
-        // search's sink value request for energy-weighted targets.
+        // search's sink value request for energy-weighted targets, plus any
+        // Stage-1 `CorePool` burst screening `Req::T1Energy` requests.
         let mut en_idx = Vec::new();
         self.decls_buf.clear();
+        for (k, &(ti, r)) in reqs.iter().enumerate() {
+            if let (Req::T1Energy { t1, n }, Task::Search { t1: s, .. }) = (r, &tasks[ti]) {
+                let l = s.lattice(t1);
+                self.decls_buf
+                    .push(decl_state(&l.start, l.nodes[n as usize].state().done()));
+                en_idx.push(k);
+            }
+        }
         let rooted_energy = self.cfg.rooted.mean_too && self.cfg.rooted.energy_temp > 0.0;
         if self.cfg.t1.wants_energy() || rooted_energy {
             for &k in &val_idx {
@@ -5656,7 +5797,7 @@ impl Worker<'_> {
         for (&k, d) in en_idx.iter().zip(&self.decls_buf) {
             let (ti, r) = reqs[k];
             let t1 = match r {
-                Req::T1Value { t1, .. } => t1,
+                Req::T1Value { t1, .. } | Req::T1Energy { t1, .. } => t1,
                 _ => NONE,
             };
             let l = lat_of(&tasks[ti], t1);
@@ -5725,7 +5866,7 @@ impl Worker<'_> {
 
     /// Wait for a submitted call and hand its results to the tasks.
     fn feed(&mut self, tasks: &mut [Task], f: InFlight) -> Result<()> {
-        if f.idle || (f.ex_idx.is_empty() && f.val_idx.is_empty()) {
+        if f.idle || (f.ex_idx.is_empty() && f.val_idx.is_empty() && f.en_idx.is_empty()) {
             return Ok(());
         }
         let t1 = Instant::now();
@@ -5779,6 +5920,9 @@ impl Worker<'_> {
                 (Req::T1Value { t1, n }, Task::Search { t1: s, .. }) => {
                     s.lattice_mut(t1).feed_energy(n, e)
                 }
+                (Req::T1Energy { t1, n }, Task::Search { t1: s, .. }) => {
+                    s.feed_burst_energy(t1, n, e);
+                }
                 (Req::LatValue { n }, Task::Rooted { lat, .. } | Task::Anchor { lat, .. }) => {
                     lat.feed_energy(n, e)
                 }
@@ -5800,6 +5944,13 @@ impl Worker<'_> {
                     Task::Walk { lat, .. } | Task::Rooted { lat, .. } | Task::Anchor { lat, .. },
                 ) => lat.feed_value(n, &vals[j]),
                 _ => unreachable!(),
+            }
+        }
+        if self.cfg.latgen_core_pool_burst {
+            for task in tasks.iter_mut() {
+                if let Task::Search { t1: s, .. } = task {
+                    s.finish_core_pool_burst_batch();
+                }
             }
         }
         let c = self.c;
@@ -5879,12 +6030,47 @@ fn pick_root_child(
     kept[noisy_pick(&kept_visits, temp, alpha, frac, rng)]
 }
 
+/// Return `true` when root `t1.nodes[0]` is decisively won/lost (`|root_q - 0.5| >= margin`)
+/// AND the visited root children have flat top-quarter Q spread (`q_best - q_p75 <= spread`).
+fn is_decided_turn(t1: &Tier1, margin: f32, spread: f32) -> bool {
+    let root_q = t1.root_value();
+    if !root_q.is_finite() || (root_q - 0.5).abs() < f64::from(margin) {
+        return false;
+    }
+    let root = &t1.nodes[0];
+    if root.children.is_empty() {
+        return false;
+    }
+    let mut qs: Vec<f64> = Vec::with_capacity(root.children.len());
+    for &c in &root.children {
+        let Some(q_done) = t1.nodes[c as usize].done_q() else {
+            continue;
+        };
+        let q_root = 1.0 - q_done;
+        if q_root.is_finite() {
+            qs.push(q_root);
+        }
+    }
+    if qs.is_empty() {
+        return false;
+    }
+    if qs.len() == 1 {
+        return 0.0 <= f64::from(spread);
+    }
+    qs.sort_by(|a, b| a.total_cmp(b));
+    let q_best = qs[qs.len() - 1];
+    let p75_idx = ((qs.len() - 1) * 3) / 4;
+    let q_p75 = qs[p75_idx];
+    (q_best - q_p75) <= f64::from(spread)
+}
+
 /// Classify whether request `r` for `tasks[ti]` needs a tier-1 GPU pass and should be held by
 /// `t1_batch` (`trunks = LATTICE_T1_TRUNKS=1` includes trunk-less `Req::Expand`s).
 #[inline]
 fn req_is_t1(tasks: &[Task], ti: usize, r: &Req, all: bool, trunks: bool) -> bool {
     match r {
         Req::T1Value { n, .. } => all || *n != NONE,
+        Req::T1Energy { .. } => false,
         Req::LatValue { .. } => all,
         // Only defer `Task::Search` (`t1 != NONE`) trunk-less expands, where Tier1 sets
         // `busy = true`; `Task::Opening` (`t1 == NONE`) uses `ensure_expanded` without
@@ -6561,6 +6747,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         d.pcr_prob = 1.0;
         d.pcr_n1 = 0;
         d.pcr_fast_value = false;
+        d.decided_n1 = 0;
         d.drain_games = false;
         d.carryover_in = None;
         d.carryover_out = None;
@@ -6930,6 +7117,21 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
     );
     if cfg.free_root_widen {
         eprintln!("  root widenings not counted as visits (--free-root-widen): {}", c.free_widens.load(Relaxed));
+    }
+    if cfg.decided_n1 > 0 {
+        eprintln!(
+            "  decided-turn early stops (--decided-n1 {} margin {:.3} spread {:.3}{}): {} / {} turns",
+            cfg.decided_n1,
+            cfg.decided_margin,
+            cfg.decided_spread,
+            if cfg.decided_skip_rooted {
+                " skip-rooted"
+            } else {
+                ""
+            },
+            c.decided_stops.load(Relaxed),
+            c.turns.load(Relaxed),
+        );
     }
     if std::env::var("STEPS_INC_VERIFY").is_ok_and(|v| v == "1") {
         eprintln!(
@@ -7507,12 +7709,13 @@ mod tests {
     use serde_json::{from_slice, json, Value};
 
     use super::{
-        atomic_tmp_path, build_var_pool, generate, load_carryover, load_mvar, load_pool,
-        make_worker, outcome_z, pick_root_child, req_is_t1, rooted_phase, save_carryover,
-        save_mvar, save_pool, t1_batch_should_send, terminal_winner_turn, var_early_mult_at,
-        var_pool_quotas, CarriedGame, CarryoverMeta, GenConfig, GenCounters, Next, Req,
-        RootedGroup, RootedPool, Task, VarPoolConfig, VarRec, E_REC_BYTES, HANDICAP_MEAN,
-        MVAR_MAGIC, T2_KID_BYTES, T2_REC_BYTES, VAR_SRC_CHOSEN, VAR_SRC_T1, VAR_SRC_T2,
+        atomic_tmp_path, build_var_pool, generate, is_decided_turn, load_carryover, load_mvar,
+        load_pool, make_worker, outcome_z, pick_root_child, req_is_t1, rooted_phase,
+        save_carryover, save_mvar, save_pool, t1_batch_should_send, terminal_winner_turn,
+        var_early_mult_at, var_pool_quotas, CarriedGame, CarryoverMeta, DecidedState, GenConfig,
+        GenCounters, Next, Req, RootedGroup, RootedPool, Task, VarPoolConfig, VarRec, E_REC_BYTES,
+        HANDICAP_MEAN, MVAR_MAGIC, T2_KID_BYTES, T2_REC_BYTES, VAR_SRC_CHOSEN, VAR_SRC_T1,
+        VAR_SRC_T2,
     };
     use crate::game::{Minions, MinionsState, MAX_TURNS};
     use crate::lattice::tests::HashLatticeEval;
@@ -7584,6 +7787,12 @@ mod tests {
             pcr_prob: 1.0,
             pcr_n1: 0,
             pcr_fast_value: false,
+            decided_n1: 0,
+            decided_margin: 0.23,
+            decided_spread: 0.02,
+            decided_skip_rooted: false,
+            keep_tree_protect_top: 0,
+            latgen_core_pool_burst: false,
             dir1_alpha: 0.3,
             dir1_frac: 0.0,
             from_end_mean: 0.0,
@@ -10237,5 +10446,353 @@ mod tests {
             labeled_cnt,
             c_g1.turns.load(Relaxed) + c_g2.turns.load(Relaxed)
         );
+    }
+
+    /// Perspective-consistent constant evaluator: returns `self.0` for side 0 (`!flipped`)
+    /// and `1.0 - self.0` for side 1 (`flipped`), so values agree across plies.
+    struct SideValueEval(f32);
+
+    impl LatticeEval for SideValueEval {
+        fn both(
+            &self,
+            reqs: &[ExpandReq],
+            states: &[&StepState],
+        ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+            let (outs, mut vals) = HashLatticeEval.both(reqs, states)?;
+            for (st, val) in states.iter().zip(&mut vals) {
+                val.v = if st.flipped { 1.0 - self.0 } else { self.0 };
+            }
+            Ok((outs, vals))
+        }
+    }
+
+    /// Adaptive decided-turn early stop (`--decided-n1`, `--decided-margin`, `--decided-spread`,
+    /// `--decided-skip-rooted`):
+    /// - `is_decided_turn` checks margin + flat Q spread (handling `n_kids <= 1` and `m == 2`).
+    /// - Decided turns stop early at `decided_n1`, pick greedily (ignoring `temp1`/`dir1`),
+    ///   increment `decided_stops`, still emit `t1` records, respect `energy_min_visits` and
+    ///   `decided_skip_rooted`, and handle `keep_tree` inherited `started >= decided_n1`.
+    /// - Competitive turns (`|root_q - 0.5| < margin`) do NOT stop early and still queue `rooted_q`.
+    #[test]
+    fn decided_turn_stops_early_greedy_pick_skip_rooted_and_competitive_no_stop() {
+        let mut rng = ChaCha8Rng::seed_from_u64(7110);
+        let pos = random_opening(8, 1.0884, &mut rng).0;
+
+        // 1. Direct unit checks on `is_decided_turn` edge cases.
+        let mut t_edge = Tier1::new(StepState::begin(&pos, 11), T1Params::default());
+        t_edge.run(&HashLatticeEval, 12).unwrap();
+        assert!(t_edge.nodes[0].children.len() >= 4);
+        // Helper to set root Q and first `qs.len()` children's root-mover Q values.
+        let set_qs = |t: &mut Tier1, root_q: f64, root_qs: &[f64]| {
+            t.nodes[0].pm = Some(root_q);
+            t.nodes[0].children.truncate(root_qs.len());
+            let kids = t.nodes[0].children.clone();
+            for (&c, &rq) in kids.iter().zip(root_qs.iter()) {
+                let cn = &mut t.nodes[c as usize];
+                cn.n = 2;
+                cn.pm = Some(1.0 - rq);
+            }
+        };
+        // Competitive root_q: false.
+        let mut t1 = Tier1::new(StepState::begin(&pos, 11), T1Params::default());
+        t1.run(&HashLatticeEval, 12).unwrap();
+        set_qs(&mut t1, 0.50, &[0.50, 0.50, 0.50, 0.50]);
+        assert!(!is_decided_turn(&t1, 0.23, 0.02));
+        // Decided winning, flat spread: true.
+        set_qs(&mut t1, 0.80, &[0.79, 0.80, 0.805, 0.81]);
+        assert!(is_decided_turn(&t1, 0.23, 0.02));
+        // Decided losing, flat spread: true.
+        set_qs(&mut t1, 0.20, &[0.19, 0.20, 0.205, 0.21]);
+        assert!(is_decided_turn(&t1, 0.23, 0.02));
+        // Decided winning, wide spread (one winning move, rest losing): false.
+        set_qs(&mut t1, 0.80, &[0.20, 0.30, 0.40, 0.90]);
+        assert!(!is_decided_turn(&t1, 0.23, 0.02));
+        // Exactly 2 children with wide spread: must NOT falsely treat p75 == best.
+        set_qs(&mut t1, 0.80, &[0.10, 0.90]);
+        assert!(!is_decided_turn(&t1, 0.23, 0.02));
+        // Exactly 1 visited child on decided root: spread == 0.0 <= 0.02 -> true.
+        set_qs(&mut t1, 0.80, &[0.80]);
+        assert!(is_decided_turn(&t1, 0.23, 0.02));
+
+        // 2. End-to-end decided turn: stops at `decided_n1`, increments `decided_stops`,
+        // emits `t1`, filters `t1e` below `energy_min_visits`, skips `rooted_q`, and
+        // handles `keep_tree` inherited `started >= decided_n1` cleanly.
+        let td_dec = tempdir().unwrap();
+        let mut cfg_dec = base_cfg(td_dec.path().to_path_buf());
+        cfg_dec.n1 = 20;
+        cfg_dec.inflight1 = 1;
+        cfg_dec.decided_n1 = 5;
+        cfg_dec.decided_margin = 0.23;
+        cfg_dec.decided_spread = 0.02;
+        cfg_dec.decided_skip_rooted = true;
+        cfg_dec.rooted_frac = 1.0;
+        cfg_dec.energy_min_visits = 15;
+        cfg_dec.temp1 = 5.0;
+        cfg_dec.dir1_frac = 0.5;
+        cfg_dec.keep_tree = true;
+        fs::create_dir_all(cfg_dec.out.join("t1")).unwrap();
+        fs::create_dir_all(cfg_dec.out.join("t2")).unwrap();
+        fs::create_dir_all(cfg_dec.out.join("t1e")).unwrap();
+        let c_dec = GenCounters::default();
+        let rq_dec: Mutex<Vec<(StepState, Key)>> = Mutex::new(Vec::new());
+        let mut wk_dec = make_worker(
+            &cfg_dec,
+            3,
+            false,
+            0,
+            &cfg_dec.out.join("t1"),
+            &cfg_dec.out.join("t2"),
+            &c_dec,
+        );
+        wk_dec.rooted_q = Some(&rq_dec);
+        let eval_dec = SideValueEval(0.85); // side 0 wins (0.85), side 1 loses (0.15) -> |root_q - 0.5| = 0.35 >= 0.23
+        let mut tasks = vec![wk_dec.search(StepState::begin(&pos, 31), None)];
+        let mut deferred = Vec::new();
+        for _ in 0..400 {
+            if c_dec.turns.load(Relaxed) >= 1 {
+                break;
+            }
+            let inf = wk_dec.submit_round(&mut tasks, &mut deferred, &eval_dec).unwrap();
+            wk_dec.feed(&mut tasks, inf).unwrap();
+        }
+        assert_eq!(c_dec.turns.load(Relaxed), 1);
+        assert_eq!(c_dec.decided_stops.load(Relaxed), 1);
+        assert_eq!(c_dec.t1_records.load(Relaxed), 1, "decided turn must still emit t1 record");
+        assert_eq!(
+            c_dec.energy_groups.load(Relaxed),
+            0,
+            "decided turn below energy_min_visits must skip root t1e"
+        );
+        assert!(
+            rq_dec.lock().unwrap().is_empty(),
+            "--decided-skip-rooted must skip queueing rooted_q"
+        );
+        // Check that the pending `t1` record stopped at `decided_n1 + 1` (6), well below `n1 = 20`.
+        let pending_recs = wk_dec.lv_t1_pending.values().next().unwrap();
+        let rec_visits = u16::from_le_bytes(pending_recs[0].0[2..4].try_into().unwrap());
+        assert_eq!(
+            u32::from(rec_visits),
+            cfg_dec.decided_n1 + 1,
+            "decided turn must stop at decided_n1 + 1 visits"
+        );
+
+        // Inherited `started >= decided_n1` edge case under `--keep-tree`:
+        // pre-populate a decided tree with `started = 10 >= decided_n1 = 5` and verify
+        // a single `advance` immediately triggers decided stop with 0 extra visits.
+        let mut t_kept = Tier1::new(StepState::begin(&pos, 32), wk_dec.t1_params());
+        t_kept.run(&eval_dec, 10).unwrap();
+        let n_before = t_kept.nodes[0].n;
+        let mut kept_task = Task::Search {
+            t1: t_kept,
+            started: 10,
+            vis: Vec::new(),
+            step: 0,
+            recorded: NONE,
+            cur: 0,
+            trail: Vec::new(),
+            rank: None,
+            full_turn: true,
+            decided: DecidedState::Pending,
+        };
+        let next = wk_dec.advance(&mut kept_task).unwrap();
+        assert!(
+            matches!(next, Next::Replace(_)),
+            "kept tree with started >= decided_n1 on decided position must finish immediately"
+        );
+        assert_eq!(c_dec.decided_stops.load(Relaxed), 2);
+        let kept_pending = wk_dec.lv_t1_pending.get(&32).unwrap();
+        let kept_visits = u16::from_le_bytes(kept_pending[0].0[2..4].try_into().unwrap());
+        assert_eq!(u32::from(kept_visits), n_before);
+
+        // 3. Greedy pick check: with huge `temp1` and `dir1_frac`, decided stop ALWAYS picks
+        // the argmax root child (never blunders to low-visit kids).
+        for seed in 0..8u64 {
+            let td_g = tempdir().unwrap();
+            let mut cfg_g = base_cfg(td_g.path().to_path_buf());
+            cfg_g.temp1 = 50.0;
+            cfg_g.dir1_frac = 0.9;
+            cfg_g.rooted_frac = 1.0;
+            cfg_g.decided_skip_rooted = seed % 2 == 0;
+            cfg_g.keep_tree = true;
+            fs::create_dir_all(cfg_g.out.join("t1")).unwrap();
+            fs::create_dir_all(cfg_g.out.join("t2")).unwrap();
+            fs::create_dir_all(cfg_g.out.join("t1e")).unwrap();
+            let c_g = GenCounters::default();
+            let rq_g: Mutex<Vec<(StepState, Key)>> = Mutex::new(Vec::new());
+            cfg_g.seed = 500 + seed;
+            let mut wk_g = make_worker(
+                &cfg_g,
+                3,
+                false,
+                0,
+                &cfg_g.out.join("t1"),
+                &cfg_g.out.join("t2"),
+                &c_g,
+            );
+            wk_g.rooted_q = Some(&rq_g);
+            let mut tg = Tier1::new(StepState::begin(&pos, 70 + seed), wk_g.t1_params());
+            tg.run(&eval_dec, 12).unwrap();
+            assert!(tg.nodes[0].children.len() >= 3);
+            let best_child = tg.nodes[0].children[1];
+            let kids = tg.nodes[0].children.clone();
+            for c in kids {
+                tg.nodes[c as usize].n = if c == best_child { 50 } else { 1 };
+            }
+            let expected_post = tg.nodes[best_child as usize].state.clone();
+            let Next::Replace(rep) = wk_g.finish_turn_ex(&mut tg, true, true).unwrap() else {
+                panic!("expected Next::Replace");
+            };
+            assert_eq!(c_g.decided_stops.load(Relaxed), 1);
+            if cfg_g.decided_skip_rooted {
+                assert!(rq_g.lock().unwrap().is_empty());
+            } else {
+                assert!(!rq_g.lock().unwrap().is_empty());
+            }
+            if let Some(Task::Search { t1: next_t1, .. }) = rep.first() {
+                assert_eq!(
+                    next_t1.nodes[0].state.base.state, expected_post.base.state,
+                    "decided stop must always pick greedy argmax child"
+                );
+            }
+        }
+
+        // 4. Competitive position (`v = 0.50` -> `|root_q - 0.5| = 0.0 < 0.23`): must NOT stop
+        // early, runs full `n1`, increments `decided_stops` by 0, and queues `rooted_q`.
+        let td_cmp = tempdir().unwrap();
+        let mut cfg_cmp = base_cfg(td_cmp.path().to_path_buf());
+        cfg_cmp.n1 = 14;
+        cfg_cmp.inflight1 = 1;
+        cfg_cmp.decided_n1 = 5;
+        cfg_cmp.decided_margin = 0.23;
+        cfg_cmp.decided_spread = 0.02;
+        cfg_cmp.decided_skip_rooted = true;
+        cfg_cmp.rooted_frac = 1.0;
+        fs::create_dir_all(cfg_cmp.out.join("t1")).unwrap();
+        fs::create_dir_all(cfg_cmp.out.join("t2")).unwrap();
+        fs::create_dir_all(cfg_cmp.out.join("t1e")).unwrap();
+        let c_cmp = GenCounters::default();
+        let rq_cmp: Mutex<Vec<(StepState, Key)>> = Mutex::new(Vec::new());
+        let mut wk_cmp = make_worker(
+            &cfg_cmp,
+            3,
+            false,
+            0,
+            &cfg_cmp.out.join("t1"),
+            &cfg_cmp.out.join("t2"),
+            &c_cmp,
+        );
+        wk_cmp.rooted_q = Some(&rq_cmp);
+        let eval_cmp = SideValueEval(0.50);
+        let mut tasks_cmp = vec![wk_cmp.search(StepState::begin(&pos, 41), None)];
+        let mut def_cmp = Vec::new();
+        for _ in 0..400 {
+            if c_cmp.turns.load(Relaxed) >= 1 {
+                break;
+            }
+            let inf = wk_cmp
+                .submit_round(&mut tasks_cmp, &mut def_cmp, &eval_cmp)
+                .unwrap();
+            wk_cmp.feed(&mut tasks_cmp, inf).unwrap();
+        }
+        assert_eq!(c_cmp.turns.load(Relaxed), 1);
+        assert_eq!(
+            c_cmp.decided_stops.load(Relaxed),
+            0,
+            "competitive position must not trigger decided stop"
+        );
+        assert!(
+            !rq_cmp.lock().unwrap().is_empty(),
+            "competitive position must still queue rooted_q"
+        );
+        let cmp_recs = wk_cmp.lv_t1_pending.values().next().unwrap();
+        let cmp_visits = u16::from_le_bytes(cmp_recs[0].0[2..4].try_into().unwrap());
+        assert_eq!(
+            u32::from(cmp_visits),
+            cfg_cmp.n1 + 1,
+            "competitive position must complete full n1 visits"
+        );
+    }
+
+    /// `--latgen-core-pool-burst` wires `CorePool` Stage-1 energy screening + Stage-2 value bursts
+    /// into `latgen` self-play cleanly, while staying 100% legacy-off when `false`.
+    #[test]
+    fn latgen_core_pool_burst_opt_in_and_stage1_stage2_wiring() {
+        let mut rng = ChaCha8Rng::seed_from_u64(7120);
+        let pos = random_opening(8, 1.0884, &mut rng).0;
+
+        let run_case = |enable_latgen_burst: bool, screen: u32| -> (u64, u64, u64) {
+            let td = tempdir().unwrap();
+            let mut cfg = base_cfg(td.path().to_path_buf());
+            cfg.n1 = 28;
+            cfg.inflight1 = 4;
+            cfg.latgen_core_pool_burst = enable_latgen_burst;
+            cfg.t1 = T1Params {
+                pw_c: 4.0,
+                pw_alpha: 0.5,
+                core_pool: true,
+                core_pool_c: 2.5,
+                core_pool_burst: 6,
+                core_pool_burst_min_revisits: 1,
+                core_pool_burst_screen: screen,
+                core_pool_ew: 0.025,
+                value_prior_tau: 100.0,
+                quick: true,
+                quick_visited_plain: true,
+                ..T1Params::default()
+            };
+            fs::create_dir_all(cfg.out.join("t1")).unwrap();
+            fs::create_dir_all(cfg.out.join("t2")).unwrap();
+            fs::create_dir_all(cfg.out.join("t1e")).unwrap();
+            let c = GenCounters::default();
+            let mut wk = make_worker(
+                &cfg,
+                3,
+                false,
+                0,
+                &cfg.out.join("t1"),
+                &cfg.out.join("t2"),
+                &c,
+            );
+            let mut tasks = vec![wk.search(StepState::begin(&pos, 51), None)];
+            let mut deferred = Vec::new();
+            let mut burst_snapshot = (0u64, 0u64, 0u64);
+            for _ in 0..800 {
+                if let Some(Task::Search { t1, .. }) = tasks.first() {
+                    burst_snapshot = (
+                        burst_snapshot.0.max(t1.stats.core_pool_burst),
+                        burst_snapshot.1.max(t1.stats.core_pool_burst_screened),
+                        burst_snapshot.2.max(t1.stats.core_pool_burst_kept),
+                    );
+                }
+                if c.turns.load(Relaxed) >= 1 {
+                    break;
+                }
+                let inf = wk
+                    .submit_round(&mut tasks, &mut deferred, &HashLatticeEval)
+                    .unwrap();
+                wk.feed(&mut tasks, inf).unwrap();
+            }
+            assert_eq!(c.turns.load(Relaxed), 1, "turn must complete cleanly");
+            burst_snapshot
+        };
+
+        // Legacy default (`latgen_core_pool_burst = false`): 0 bursts fired in latgen.
+        let (off_burst, off_screened, off_kept) = run_case(false, 2);
+        assert_eq!(off_burst, 0);
+        assert_eq!(off_screened, 0);
+        assert_eq!(off_kept, 0);
+
+        // Opt-in with Stage-1 screening (`screen = 2`): bursts fire, screen via `Req::T1Energy`,
+        // and promote top-K to Stage-2 `Req::T1Value`.
+        let (on_burst, on_screened, on_kept) = run_case(true, 2);
+        assert!(on_burst > 0, "opt-in latgen burst must fire");
+        assert!(on_screened > 0, "Stage-1 energy screening must run");
+        assert!(on_kept > 0, "Stage-1 screening must keep top-K for Stage-2");
+
+        // Opt-in direct Stage-2 (`screen = 0`): bursts fire with 0 Stage-1 screening.
+        let (dir_burst, dir_screened, dir_kept) = run_case(true, 0);
+        assert!(dir_burst > 0, "direct Stage-2 latgen burst must fire");
+        assert_eq!(dir_screened, 0);
+        assert_eq!(dir_kept, 0);
     }
 }
