@@ -40,6 +40,9 @@ ENERGY_MIN_GROUP_VISITS=${ENERGY_MIN_GROUP_VISITS:-${EMIN:-$((N1 * 3 / 4))}}
 ENERGY_DETACH=${ENERGY_DETACH:-1}
 ENERGY_MAX_GENS=${ENERGY_MAX_GENS:-4}
 ENERGY_CHUNK_KIDS=${ENERGY_CHUNK_KIDS:-1024}
+ENERGY_STRAT_TOP=${ENERGY_STRAT_TOP:-32}
+ENERGY_PAIR_REL=${ENERGY_PAIR_REL:-1}
+ENERGY_BATCH=${ENERGY_BATCH:-128}
 AMP=${AMP:-auto}
 CDF=${CDF:-0}
 CDF2=${CDF2:-0}
@@ -58,7 +61,9 @@ if [ -z "${LEARN_FLAGS+x}" ]; then
     LEARN_FLAGS="$LEARN_FLAGS --outcome-weight $OUTCOME_WEIGHT"
     if [ "$OUTCOME_DISCOUNT" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --outcome-discount"; fi
   fi
-  LEARN_FLAGS="$LEARN_FLAGS --energy-weight $ENERGY_WEIGHT --energy-arch $ENERGY_ARCH --energy-target $ENERGY_TARGET --energy-tau $ENERGY_TAU --energy-min-group-visits $ENERGY_MIN_GROUP_VISITS --energy-chunk-kids $ENERGY_CHUNK_KIDS"
+  LEARN_FLAGS="$LEARN_FLAGS --energy-weight $ENERGY_WEIGHT --energy-arch $ENERGY_ARCH --energy-target $ENERGY_TARGET --energy-tau $ENERGY_TAU --energy-min-group-visits $ENERGY_MIN_GROUP_VISITS --energy-chunk-kids $ENERGY_CHUNK_KIDS --energy-batch $ENERGY_BATCH"
+  if [ "$ENERGY_STRAT_TOP" != 0 ]; then LEARN_FLAGS="$LEARN_FLAGS --energy-strat-top $ENERGY_STRAT_TOP"; fi
+  if [ "$ENERGY_PAIR_REL" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --energy-pair-rel"; fi
   if [ "$ENERGY_DETACH" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --energy-detach"; fi
   if [ "$ENERGY_MAX_GENS" != 0 ]; then LEARN_FLAGS="$LEARN_FLAGS --energy-max-gens $ENERGY_MAX_GENS"; fi
   if [ "$CDF" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --cdf"; fi
