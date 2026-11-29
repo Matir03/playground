@@ -301,7 +301,14 @@ DIR1_FRAC=${DIR1_FRAC:-0.25}
 T2_BACKFILL=${T2_BACKFILL:-0}
 KEEP_TREE=${KEEP_TREE:-1}
 KEEP_TREE_FLAG=$([ "$KEEP_TREE" = 1 ] && echo "--keep-tree")
-DRAIN_GAMES=${DRAIN_GAMES:-1}
+CARRYOVER=${CARRYOVER:-0}
+CARRYOVER_FILE=${CARRYOVER_FILE:-$D/carryover.bin}
+export CARRYOVER CARRYOVER_FILE
+if [ "$CARRYOVER" = 1 ]; then
+  DRAIN_GAMES=${DRAIN_GAMES:-0}
+else
+  DRAIN_GAMES=${DRAIN_GAMES:-1}
+fi
 DRAIN_GAMES_FLAG=$([ "$DRAIN_GAMES" = 1 ] && echo "--drain-games")
 RAMP_SECS=${RAMP_SECS:-20}
 export GATE_EVERY=${GATE_EVERY:-0}
@@ -323,7 +330,7 @@ export LATTICE_ONE_STREAM=${LATTICE_ONE_STREAM:-1}
 export BIN=${BIN:-$D/bin/minions-engine.cycle} STEPS_INC=1 LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 LATTICE_SINK_TRUNKS=0 LATTICE_EVICT=1 LATTICE_T1_ALL=1 LATTICE_T1_MIN=100000 LATTICE_T1_WAIT_US=150000 LATTICE_T1_EPOCH_US=50000 LATTICE_T1_HOLD_IDLE=1
 export GEN_FLAGS="${GEN_FLAGS:---workers $WORKERS --games $GAMES --inflight $INFLIGHT --ramp-secs $RAMP_SECS --random-handicap --lattice-sessions $LATTICE_SESSIONS --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t1-min-visits $T1_MIN_VISITS --temp1 $TEMP1 $TEMP1_MIN_FRAC_FLAG --dir1-frac $DIR1_FRAC $KEEP_TREE_FLAG $DRAIN_GAMES_FLAG --t2-cache-mb $T2_CACHE_MB --backup-p $BACKUP_P --t2-backfill $T2_BACKFILL}"
 export PW_SPEC="pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=${BACKUP_P}${GATE_T1X}:"
-echo "=== cycle start: N1 $N1 eval_n1 $EVAL_N1 temp1 $TEMP1 t1_min $T1_MIN_VISITS keep_tree $KEEP_TREE widening c $PW_C alpha $PW_ALPHA dc $PW_C_DEEP cpool $CORE_POOL cpew $CORE_POOL_EW bp $BACKUP_P even_bid $EVEN_BID_TARGET ($(date '+%m-%d %T'))" >> "$D/cycle.log"
+echo "=== cycle start: N1 $N1 eval_n1 $EVAL_N1 temp1 $TEMP1 t1_min $T1_MIN_VISITS keep_tree $KEEP_TREE carryover $CARRYOVER drain $DRAIN_GAMES widening c $PW_C alpha $PW_ALPHA dc $PW_C_DEEP cpool $CORE_POOL cpew $CORE_POOL_EW bp $BACKUP_P even_bid $EVEN_BID_TARGET ($(date '+%m-%d %T'))" >> "$D/cycle.log"
 echo "===   SEARCH_FLAGS=$SEARCH_FLAGS" >> "$D/cycle.log"
 echo "===   PW_SPEC=$PW_SPEC" >> "$D/cycle.log"
 echo "===   LEARN_FLAGS=$LEARN_FLAGS" >> "$D/cycle.log"

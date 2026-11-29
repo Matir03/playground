@@ -217,10 +217,14 @@ while [ ! -f "$D/STOP" ]; do
   if [ ! -f "$POOL" ] || [ "$(cat "$POOL.curr" 2>/dev/null)" != "$(curr_flags)" ]; then
     rm -f "$POOL"; refill "$sp" "${POOL_MIN:-6144}"; curr_flags > "$POOL.curr"
   fi
+  CARRYOVER_ARGS=()
+  if [ "${CARRYOVER:-0}" = 1 ]; then
+    CARRYOVER_ARGS=(--carryover "${CARRYOVER_FILE:-$D/carryover.bin}")
+  fi
   for try in 1 2; do
     rm -rf "$D/data/gen$gen"
     $BIN lattice-gen --out "$D/data/gen$gen" --onnx "$D/nets/gen$sp" --secs "${GEN_SECS:-0}" --start-turn-mean "$START_MEAN" \
-      --seed $((1000 + gen)) --pool "$POOL" --n1 "${N1:-800}" --n2 "${N2:-20}" $T2_RECORDS --lview --value-prior-tau "$VPRIOR" $GEN_FLAGS $(curr_flags) $SEARCH_FLAGS > "$D/data/gen$gen.log" 2>&1
+      --seed $((1000 + gen)) --pool "$POOL" "${CARRYOVER_ARGS[@]}" --n1 "${N1:-800}" --n2 "${N2:-20}" $T2_RECORDS --lview --value-prior-tau "$VPRIOR" $GEN_FLAGS $(curr_flags) $SEARCH_FLAGS > "$D/data/gen$gen.log" 2>&1
     st=$?
     ls "$D/data/gen$gen/t2/chunk_"*.bin > /dev/null 2>&1 && [ "$st" = 0 ] && break
     echo "generation failed (status $st, try $try)"; tail -5 "$D/data/gen$gen.log"
@@ -230,6 +234,7 @@ while [ ! -f "$D/STOP" ]; do
   if is_lview_v2_net "$D/nets/gen$sp"; then touch "$D/data/gen$gen/LVIEW_V2"; fi
   touch "$D/data/gen$gen/DONE"
   grep -E '^  [0-9]+s:' "$D/data/gen$gen.log" | tail -1
+  grep -E '^  carryover(:| saved:)' "$D/data/gen$gen.log" || true
   grep -E '^  tier-2 phase [0-9]+s:' "$D/data/gen$gen.log" | tail -1
   echo "  data: $(du -sh "$D/data/gen$gen" | cut -f1)"
   games=$(grep -E '^  [0-9]+s: games' "$D/data/gen$gen.log" | tail -1 | sed 's/.*games \([0-9]*\).*/\1/')
