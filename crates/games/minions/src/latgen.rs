@@ -727,11 +727,35 @@ pub fn save_carryover(path: &Path, meta: CarryoverMeta, games: &[CarriedGame]) -
     Ok(())
 }
 
+/// Result of loading an `MCAR` carryover file.
+#[derive(Clone, Debug)]
+pub struct CarryoverLoad {
+    pub games: Vec<CarriedGame>,
+    /// Header mode of the loaded file (`None` when the file did not exist).
+    pub file_meta: Option<CarryoverMeta>,
+    /// Pending records dropped because the file's `(lview, lview_v2, t1_final)` differed
+    /// from the current run (game board positions are still resumed cleanly).
+    pub dropped_pending_records: u64,
+}
+
 /// Load paused in-flight games from an `MCAR` v1 carryover file (returns empty if missing).
-pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<Vec<CarriedGame>> {
+///
+/// Structural mismatches (bad magic/version, wrong board cell count or record/state sizes,
+/// truncation, trailing bytes, duplicate salts, terminal states) return `Err`.
+/// Feature/mode changes (`lview`, `lview_v2`, `t1_final`) preserve the paused board positions
+/// while dropping incompatible pre-encoded pending record buffers (counted in
+/// [`CarryoverLoad::dropped_pending_records`]) so a net V1->V2 upgrade or mode switch never
+/// aborts a training cycle.
+pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<CarryoverLoad> {
     let b = match fs::read(path) {
         Ok(b) => b,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Ok(CarryoverLoad {
+                games: Vec::new(),
+                file_meta: None,
+                dropped_pending_records: 0,
+            })
+        }
         Err(e) => return Err(e.into()),
     };
     ensure!(
@@ -752,13 +776,10 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<Vec<Carrie
         path.display()
     );
     let meta = CarryoverMeta::from_flags(b[10])?;
-    ensure!(
-        meta == expected,
-        "{}: carryover mode mismatch (file: {:?}, current run: {:?})",
-        path.display(),
-        meta,
-        expected
-    );
+    let drop_lv = meta.lview != expected.lview
+        || meta.lview_v2 != expected.lview_v2
+        || meta.t1_final != expected.t1_final;
+    let drop_final = meta.t1_final != expected.t1_final;
     let rec_bytes = u32::from_le_bytes(b[12..16].try_into().unwrap()) as usize;
     ensure!(
         rec_bytes == REC_BYTES,
@@ -795,6 +816,7 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<Vec<Carrie
 
     let mut seen_salts: HashSet<u64> = HashSet::with_capacity(game_count);
     let mut games = Vec::with_capacity(game_count);
+    let mut dropped_pending_records = 0u64;
     for gi in 0..game_count {
         let salt = u64::from_le_bytes(take(&mut pos, 8)?.try_into().unwrap());
         ensure!(
@@ -819,7 +841,7 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<Vec<Carrie
             "{}: carryover game {gi} lv_count {lv_count} exceeds remaining bytes",
             path.display()
         );
-        let mut lv_pending = Vec::with_capacity(lv_count);
+        let mut lv_pending = Vec::with_capacity(if drop_lv { 0 } else { lv_count });
         for ri in 0..lv_count {
             let mover = take(&mut pos, 1)?[0];
             ensure!(
@@ -827,8 +849,13 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<Vec<Carrie
                 "{}: invalid mover {mover} at game {gi} record {ri}",
                 path.display()
             );
-            let rec = take(&mut pos, rec_bytes)?.to_vec();
-            lv_pending.push((rec, mover));
+            let rec = take(&mut pos, rec_bytes)?;
+            if !drop_lv {
+                lv_pending.push((rec.to_vec(), mover));
+            }
+        }
+        if drop_lv {
+            dropped_pending_records += lv_count as u64;
         }
         let final_count = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
         ensure!(
@@ -836,12 +863,17 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<Vec<Carrie
             "{}: carryover game {gi} final_count {final_count} exceeds remaining bytes",
             path.display()
         );
-        let mut final_pending = Vec::with_capacity(final_count);
+        let mut final_pending = Vec::with_capacity(if drop_final { 0 } else { final_count });
         for _ in 0..final_count {
             let visits = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap());
-            let st = take(&mut pos, state_bytes)?.to_vec();
-            let _ = Minions::decode_state(&st)?;
-            final_pending.push((st, visits));
+            let st = take(&mut pos, state_bytes)?;
+            let _ = Minions::decode_state(st)?;
+            if !drop_final {
+                final_pending.push((st.to_vec(), visits));
+            }
+        }
+        if drop_final {
+            dropped_pending_records += final_count as u64;
         }
         let glog_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
         let glog_turns = if glog_len == 0 {
@@ -865,7 +897,11 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<Vec<Carrie
         path.display(),
         b.len() - pos
     );
-    Ok(games)
+    Ok(CarryoverLoad {
+        games,
+        file_meta: Some(meta),
+        dropped_pending_records,
+    })
 }
 
 pub const MVAR_MAGIC: &[u8; 4] = b"MVAR";
@@ -1362,6 +1398,8 @@ pub struct GenCounters {
     pub carryover_in_records: AtomicU64,
     pub carryover_out_games: AtomicU64,
     pub carryover_out_records: AtomicU64,
+    /// Pending carryover records dropped on an intentional mode/feature switch (e.g. V1 -> V2).
+    pub carryover_dropped_records: AtomicU64,
     /// Harvested variations written to `--var-out` by source (`0=chosen, 1=t1, 2=t2`).
     pub var_chosen: AtomicU64,
     pub var_t1: AtomicU64,
@@ -2213,6 +2251,11 @@ impl Worker<'_> {
         for grp in groups.iter_mut() {
             for task in grp.tasks.drain(..) {
                 if let Task::Search { t1, rank: None, .. } = task {
+                    // Intentionally discard the partial `Tier1` tree (even under `--keep-tree`)
+                    // without calling `record_interior_skip`: unlike a PCR fast turn (which plays
+                    // a move and leaves `S_{t+1}` behind), pause does NOT advance the game — the
+                    // next gen resumes at `S_{t+1}` with a full fresh `n1` search on the new net,
+                    // so rescuing aborted `S_{t+2}` children here would emit cross-gen duplicates.
                     let st = &t1.nodes[0].state;
                     let salt = st.salt;
                     let real = st.real_base();
@@ -5240,14 +5283,20 @@ impl Worker<'_> {
                     break;
                 }
                 self.draining = true;
-                if groups.iter().all(|x| x.tasks.is_empty() && x.inflight.is_none()) {
-                    if self.carryover_out.is_none() {
-                        if let Some(cg) = self.carryover_in.and_then(|q| q.lock().unwrap().pop()) {
-                            groups[0].tasks.push(self.resume_carried(cg)?);
-                            groups[0].idle = false;
-                            continue;
-                        }
+                if self.carryover_out.is_none() {
+                    let mut active: usize = groups.iter().map(|x| x.tasks.len()).sum();
+                    while active < self.cfg.games {
+                        let Some(cg) = self.carryover_in.and_then(|q| q.lock().unwrap().pop())
+                        else {
+                            break;
+                        };
+                        let gi = active % n;
+                        groups[gi].tasks.push(self.resume_carried(cg)?);
+                        groups[gi].idle = false;
+                        active += 1;
                     }
+                }
+                if groups.iter().all(|x| x.tasks.is_empty() && x.inflight.is_none()) {
                     break;
                 }
             }
@@ -6442,10 +6491,29 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         lview_v2,
         t1_final: cfg.t1_final,
     };
-    let loaded_co = match &cfg.carryover_in {
+    let co_load = match &cfg.carryover_in {
         Some(p) => load_carryover(p, co_meta)?,
-        None => Vec::new(),
+        None => CarryoverLoad {
+            games: Vec::new(),
+            file_meta: None,
+            dropped_pending_records: 0,
+        },
     };
+    if co_load.dropped_pending_records > 0 {
+        c.carryover_dropped_records
+            .fetch_add(co_load.dropped_pending_records, Relaxed);
+    }
+    if let (Some(p), Some(fm)) = (&cfg.carryover_in, co_load.file_meta) {
+        if fm != co_meta {
+            eprintln!(
+                "  WARNING: carryover mode changed ({fm:?} -> {co_meta:?}) in {}; resumed {} game positions, dropped {} incompatible pending records",
+                p.display(),
+                co_load.games.len(),
+                co_load.dropped_pending_records,
+            );
+        }
+    }
+    let loaded_co = co_load.games;
     if !loaded_co.is_empty() {
         let mut used_salts: HashSet<u64> = loaded_co.iter().map(|g| g.salt).collect();
         let mut p = pool.lock().unwrap();
@@ -6787,8 +6855,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         let mut paused = m.into_inner().unwrap();
         let mut combined = Vec::with_capacity(unpopped_co.len() + paused.len());
         let mut extra_recs = 0u64;
-        for mut g in unpopped_co.iter().cloned() {
-            g.gens_carried = g.gens_carried.saturating_add(1);
+        for g in unpopped_co.iter().cloned() {
             extra_recs += g.pending_records() as u64;
             combined.push(g);
         }
@@ -6809,13 +6876,25 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         );
     }
     if cfg.carryover_enabled() {
-        eprintln!(
-            "  carryover: in {} games ({} pending records), out {} games ({} pending records)",
-            c.carryover_in_games.load(Relaxed),
-            c.carryover_in_records.load(Relaxed),
-            c.carryover_out_games.load(Relaxed),
-            c.carryover_out_records.load(Relaxed),
-        );
+        let dropped = c.carryover_dropped_records.load(Relaxed);
+        if dropped > 0 {
+            eprintln!(
+                "  carryover: in {} games ({} pending records, {} dropped on mode change), out {} games ({} pending records)",
+                c.carryover_in_games.load(Relaxed),
+                c.carryover_in_records.load(Relaxed),
+                dropped,
+                c.carryover_out_games.load(Relaxed),
+                c.carryover_out_records.load(Relaxed),
+            );
+        } else {
+            eprintln!(
+                "  carryover: in {} games ({} pending records), out {} games ({} pending records)",
+                c.carryover_in_games.load(Relaxed),
+                c.carryover_in_records.load(Relaxed),
+                c.carryover_out_games.load(Relaxed),
+                c.carryover_out_records.load(Relaxed),
+            );
+        }
     }
     if let (Some(path), Some(buf)) = (&cfg.var_out, var_buf) {
         let recs = buf.into_inner().unwrap();
@@ -9286,15 +9365,21 @@ mod tests {
             t1_final: false,
         };
 
-        // Missing file -> cold-start empty Vec.
+        // Missing file -> cold-start empty CarryoverLoad.
         let missing = dir.path().join("does_not_exist.bin");
-        assert!(load_carryover(&missing, meta).unwrap().is_empty());
+        let miss = load_carryover(&missing, meta).unwrap();
+        assert!(miss.games.is_empty());
+        assert_eq!(miss.file_meta, None);
+        assert_eq!(miss.dropped_pending_records, 0);
 
         // Empty 0-game carryover file round-trips cleanly.
         let empty_path = dir.path().join("empty.bin");
         save_carryover(&empty_path, meta, &[]).unwrap();
         assert!(!atomic_tmp_path(&empty_path).exists());
-        assert!(load_carryover(&empty_path, meta).unwrap().is_empty());
+        let empty_ld = load_carryover(&empty_path, meta).unwrap();
+        assert!(empty_ld.games.is_empty());
+        assert_eq!(empty_ld.file_meta, Some(meta));
+        assert_eq!(empty_ld.dropped_pending_records, 0);
 
         // Multi-game roundtrip preserving state, lv_pending, final_pending, glog_turns, gens_carried.
         let mut s1 = MinionsState::with_bid(3);
@@ -9333,7 +9418,10 @@ mod tests {
         save_carryover(&co_path, meta, &games).unwrap();
         assert!(!atomic_tmp_path(&co_path).exists());
 
-        let loaded = load_carryover(&co_path, meta).unwrap();
+        let ld = load_carryover(&co_path, meta).unwrap();
+        assert_eq!(ld.file_meta, Some(meta));
+        assert_eq!(ld.dropped_pending_records, 0);
+        let loaded = ld.games;
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0].salt, games[0].salt);
         assert_eq!(loaded[0].gens_carried, 1);
@@ -9347,19 +9435,31 @@ mod tests {
         assert!(loaded[1].lv_pending.is_empty());
         assert!(loaded[1].glog_turns.is_empty());
 
-        // Mode/version/board/corruption rejections:
+        // Resilient mode/feature changes (e.g. V1 <-> V2 net swap or --t1-final toggle):
+        // must NOT fail the cycle; resumes game states + glog_turns while dropping incompatible pending records.
         let v1_meta = CarryoverMeta {
             lview: true,
             lview_v2: false,
             t1_final: false,
         };
-        assert!(load_carryover(&co_path, v1_meta).is_err());
+        let v1_ld = load_carryover(&co_path, v1_meta).unwrap();
+        assert_eq!(v1_ld.file_meta, Some(meta));
+        assert_eq!(v1_ld.games.len(), 2);
+        assert_eq!(v1_ld.games[0].state, games[0].state);
+        assert_eq!(v1_ld.games[0].glog_turns, games[0].glog_turns);
+        assert!(v1_ld.games[0].lv_pending.is_empty(), "V2 lv_pending must be dropped when loading into V1");
+        assert_eq!(v1_ld.dropped_pending_records, 2);
+
         let tf_meta = CarryoverMeta {
             lview: true,
             lview_v2: true,
             t1_final: true,
         };
-        assert!(load_carryover(&co_path, tf_meta).is_err());
+        let tf_ld = load_carryover(&co_path, tf_meta).unwrap();
+        assert_eq!(tf_ld.games.len(), 2);
+        assert!(tf_ld.games[0].lv_pending.is_empty());
+        assert!(tf_ld.games[0].final_pending.is_empty());
+        assert_eq!(tf_ld.dropped_pending_records, 3);
 
         let raw = fs::read(&co_path).unwrap();
         // Bad magic
@@ -9525,7 +9625,7 @@ mod tests {
             let loaded_pool = load_pool(&pool_path).unwrap();
             let pool = Mutex::new(loaded_pool.into_iter().rev().collect::<Vec<_>>());
             let loaded_co = match &co_in {
-                Some(p) => load_carryover(p, meta).unwrap(),
+                Some(p) => load_carryover(p, meta).unwrap().games,
                 None => Vec::new(),
             };
             let co_in_q = co_in
@@ -9554,8 +9654,7 @@ mod tests {
                 .unwrap_or_default();
             if let (Some(p), Some(m)) = (&co_out, co_out_q) {
                 let mut combined = Vec::new();
-                for mut g in unpopped {
-                    g.gens_carried = g.gens_carried.saturating_add(1);
+                for g in unpopped {
                     c.carryover_out_games.fetch_add(1, Relaxed);
                     c.carryover_out_records
                         .fetch_add(g.pending_records() as u64, Relaxed);
@@ -9577,7 +9676,7 @@ mod tests {
 
         // Gen 1: pause after 6 turns (games have ~6-7 turns left -> active games pause mid-game).
         let (c1, r1, g1) = run_gen(1, None, Some(co1.clone()), false, 6);
-        let saved1 = load_carryover(&co1, meta).unwrap();
+        let saved1 = load_carryover(&co1, meta).unwrap().games;
         assert!(!saved1.is_empty(), "Gen 1 must pause active games into carryover");
         assert!(
             saved1.iter().any(|g| !g.lv_pending.is_empty()),
@@ -9589,7 +9688,7 @@ mod tests {
 
         // Gen 2: resume Gen 1's paused games on shifted net, pause again after 8 more turns.
         let (c2, r2, g2) = run_gen(2, Some(co1.clone()), Some(co2.clone()), false, 8);
-        let saved2 = load_carryover(&co2, meta).unwrap();
+        let saved2 = load_carryover(&co2, meta).unwrap().games;
         assert_eq!(c2.carryover_in_games.load(Relaxed), saved1.len() as u64);
         assert_eq!(c2.t1_outcomes_unlabeled.load(Relaxed), 0);
         assert!(!saved2.is_empty(), "Gen 2 must pause active games into co2");
@@ -9771,7 +9870,7 @@ mod tests {
             let loaded_pool = load_pool(&pool_path).unwrap();
             let pool = Mutex::new(loaded_pool.into_iter().rev().collect::<Vec<_>>());
             let loaded_co = match &co_in {
-                Some(p) => load_carryover(p, meta).unwrap(),
+                Some(p) => load_carryover(p, meta).unwrap().games,
                 None => Vec::new(),
             };
             let co_in_q = co_in
@@ -9801,8 +9900,7 @@ mod tests {
                 .unwrap_or_default();
             if let (Some(p), Some(m)) = (&co_out, co_out_q) {
                 let mut combined = Vec::new();
-                for mut g in unpopped {
-                    g.gens_carried = g.gens_carried.saturating_add(1);
+                for g in unpopped {
                     c.carryover_out_games.fetch_add(1, Relaxed);
                     c.carryover_out_records
                         .fetch_add(g.pending_records() as u64, Relaxed);
@@ -9818,16 +9916,26 @@ mod tests {
 
         // Gen 1: 4 concurrent games pause after 4 turns (0 games finished, 4 games carried out).
         let c1 = run_tf("tf1", 4, None, Some(co1.clone()), 4);
-        let saved1 = load_carryover(&co1, meta).unwrap();
+        let saved1 = load_carryover(&co1, meta).unwrap().games;
         assert_eq!(saved1.len(), 4);
         assert_eq!(c1.final_records.load(Relaxed), 0);
 
         // Gen 2: shrink concurrency from 4 -> 1 game, pause after 2 turns -> 3 unpopped games
-        // must be preserved verbatim into co2 alongside the 1 paused active game!
+        // must be preserved verbatim (with unchanged gens_carried == 1) alongside the 1 played
+        // and paused game (gens_carried == 2).
         let c2 = run_tf("tf2", 1, Some(co1.clone()), Some(co2.clone()), 2);
-        let saved2 = load_carryover(&co2, meta).unwrap();
+        let saved2 = load_carryover(&co2, meta).unwrap().games;
         assert_eq!(saved2.len(), 4, "unpopped carried games must be preserved into co2");
-        assert!(saved2.iter().all(|g| g.gens_carried == 2));
+        assert_eq!(
+            saved2.iter().filter(|g| g.gens_carried == 1).count(),
+            3,
+            "unpopped games must not inflate gens_carried"
+        );
+        assert_eq!(
+            saved2.iter().filter(|g| g.gens_carried == 2).count(),
+            1,
+            "the active played game must increment gens_carried to 2"
+        );
 
         // Gen 3: 1 game slot with `--t1-final` and `co_out = None` drains ALL 4 carried games!
         let c3 = run_tf("tf3", 1, Some(co2.clone()), None, 1);
@@ -9887,7 +9995,7 @@ mod tests {
             lview_v2: false,
             t1_final: false,
         };
-        let carried = load_carryover(&co_path, meta).unwrap();
+        let carried = load_carryover(&co_path, meta).unwrap().games;
         assert!(!carried.is_empty(), "Gen 1 must carry paused games across gen boundary");
         let t2_g1 = read_records(&g1_out.join("t2"), "bin", b"MLT2", T2_REC_BYTES);
         assert!(!t2_g1.is_empty(), "Gen 1 rooted_phase must emit t2 records");
@@ -9980,5 +10088,154 @@ mod tests {
         let rb = run_parity("def_empty_co", true);
         assert!(!ra.is_empty());
         assert_eq!(ra, rb);
+    }
+
+    #[test]
+    fn carryover_keep_tree_zero_cross_gen_duplicates_on_resumed_subtree() {
+        let dir = tempdir().unwrap();
+        let mut ms = MinionsState::with_bid(3);
+        ms.turn = MAX_TURNS - 5;
+        ms.prime_nw_hist();
+        let start = StepState::begin(&ms, 88_001);
+
+        let make_cfg = |out: PathBuf, drain: bool, co_in: Option<PathBuf>, co_out: Option<PathBuf>| {
+            let mut c = base_cfg(out);
+            c.from_start = false;
+            c.games = 1;
+            c.workers = 1;
+            c.n1 = 24;
+            c.inflight1 = 2;
+            c.t1.pw_c = 1.5;
+            c.t1.pw_alpha = 0.5;
+            c.t1.pw_c_deep = 1.5;
+            c.t1_min_visits = 2;
+            c.energy_min_visits = 2;
+            c.keep_tree = true;
+            c.drain_games = drain;
+            c.carryover_in = co_in;
+            c.carryover_out = co_out;
+            c.temp1 = 0.0;
+            c.dir1_frac = 0.0;
+            c.t2_from_t1 = true;
+            c.seed = 4004;
+            c
+        };
+
+        struct StopAfterTurns {
+            c: Arc<GenCounters>,
+            stop: Arc<AtomicBool>,
+            thresh: u64,
+        }
+        impl LatticeEval for StopAfterTurns {
+            fn both(
+                &self,
+                reqs: &[ExpandReq],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                if self.c.turns.load(Relaxed) >= self.thresh {
+                    self.stop.store(true, Relaxed);
+                }
+                HashLatticeEval.both(reqs, states)
+            }
+        }
+
+        // Pause after Turn 1 finishes (while `reroot(pick)` holds the kept subtree of `S_{t+1}`),
+        // then resume `S_{t+1}` fresh in Gen 2 and drain to completion.
+        let co_path = dir.path().join("co_kt.bin");
+        let meta = CarryoverMeta {
+            lview: true,
+            lview_v2: false,
+            t1_final: false,
+        };
+        let g1_out = dir.path().join("kt_g1");
+        let g1_cfg = make_cfg(g1_out.clone(), false, None, Some(co_path.clone()));
+        fs::create_dir_all(g1_out.join("t1")).unwrap();
+        fs::create_dir_all(g1_out.join("t2")).unwrap();
+        fs::create_dir_all(g1_out.join("t1e")).unwrap();
+        let c_g1 = Arc::new(GenCounters::default());
+        let stop_1 = Arc::new(AtomicBool::new(false));
+        let pool_1 = Mutex::new(vec![start.clone()]);
+        let co_out_1 = Mutex::new(Vec::<CarriedGame>::new());
+        let eval_1 = StopAfterTurns {
+            c: c_g1.clone(),
+            stop: stop_1.clone(),
+            thresh: 1,
+        };
+        let mut wk_1 = make_worker(
+            &g1_cfg,
+            3,
+            false,
+            0,
+            &g1_out.join("t1"),
+            &g1_out.join("t2"),
+            &c_g1,
+        );
+        wk_1.pool = Some(&pool_1);
+        wk_1.carryover_out = Some(&co_out_1);
+        wk_1.run(&eval_1, &stop_1).unwrap();
+        let paused = co_out_1.into_inner().unwrap();
+        assert_eq!(paused.len(), 1);
+        save_carryover(&co_path, meta, &paused).unwrap();
+
+        let g2_out = dir.path().join("kt_g2");
+        let g2_cfg = make_cfg(g2_out.clone(), true, Some(co_path.clone()), None);
+        fs::create_dir_all(g2_out.join("t1")).unwrap();
+        fs::create_dir_all(g2_out.join("t2")).unwrap();
+        fs::create_dir_all(g2_out.join("t1e")).unwrap();
+        let c_g2 = Arc::new(GenCounters::default());
+        let stop_2 = Arc::new(AtomicBool::new(false));
+        let co_in_2 = Mutex::new(
+            load_carryover(&co_path, meta)
+                .unwrap()
+                .games
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>(),
+        );
+        let eval_2 = StopAfterTurns {
+            c: c_g2.clone(),
+            stop: stop_2.clone(),
+            thresh: 1,
+        };
+        let mut wk_2 = make_worker(
+            &g2_cfg,
+            3,
+            false,
+            0,
+            &g2_out.join("t1"),
+            &g2_out.join("t2"),
+            &c_g2,
+        );
+        wk_2.carryover_in = Some(&co_in_2);
+        wk_2.run(&eval_2, &stop_2).unwrap();
+
+        // Across Gen 1 + Gen 2 combined, EVERY emitted `(turn, features)` record (both interior
+        // `code=0` AND labeled roots `code!=0`) must be unique — zero cross-gen duplication of
+        // `S_{t+2}` children from the aborted partial search!
+        let g1_recs = read_records(&g1_out.join("t1"), "bin", b"MSTP", REC_BYTES);
+        let g2_recs = read_records(&g2_out.join("t1"), "bin", b"MSTP", REC_BYTES);
+        let mut seen_all: HashSet<(u16, Vec<u8>)> = HashSet::new();
+        let mut interior_cnt = 0usize;
+        let mut labeled_cnt = 0u64;
+        for r in g1_recs.iter().chain(g2_recs.iter()) {
+            let turn = u16::from_le_bytes(r[12..14].try_into().unwrap());
+            let code = u16::from_le_bytes(r[OUTCOME_AT..OUTCOME_AT + 2].try_into().unwrap());
+            assert!(
+                seen_all.insert((turn, r[16..].to_vec())),
+                "duplicate t1 record across pause/resume boundary at turn {turn} (code={code})"
+            );
+            if code == 0 {
+                interior_cnt += 1;
+            } else {
+                labeled_cnt += 1;
+            }
+        }
+        assert!(interior_cnt > 0, "expected interior records across Gen 1 + Gen 2");
+        assert_eq!(c_g1.t1_outcomes_unlabeled.load(Relaxed), 0);
+        assert_eq!(c_g2.t1_outcomes_unlabeled.load(Relaxed), 0);
+        assert_eq!(
+            labeled_cnt,
+            c_g1.turns.load(Relaxed) + c_g2.turns.load(Relaxed)
+        );
     }
 }

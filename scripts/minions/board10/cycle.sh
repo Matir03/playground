@@ -217,9 +217,15 @@ while [ ! -f "$D/STOP" ]; do
   if [ ! -f "$POOL" ] || [ "$(cat "$POOL.curr" 2>/dev/null)" != "$(curr_flags)" ]; then
     rm -f "$POOL"; refill "$sp" "${POOL_MIN:-6144}"; curr_flags > "$POOL.curr"
   fi
+  CO_FILE="${CARRYOVER_FILE:-$D/carryover.bin}"
+  CO_NEXT="$D/data/gen$gen/carryover.next"
   CARRYOVER_ARGS=()
   if [ "${CARRYOVER:-0}" = 1 ]; then
-    CARRYOVER_ARGS=(--carryover "${CARRYOVER_FILE:-$D/carryover.bin}")
+    # Crash recovery: if a prior run exited after `touch DONE` and before `mv`, finalize carryover now.
+    if [ "$gen" -gt 1 ] && [ -f "$D/data/gen$((gen - 1))/DONE" ] && [ -f "$D/data/gen$((gen - 1))/carryover.next" ]; then
+      mv -f "$D/data/gen$((gen - 1))/carryover.next" "$CO_FILE"
+    fi
+    CARRYOVER_ARGS=(--carryover-in "$CO_FILE" --carryover-out "$CO_NEXT")
   fi
   for try in 1 2; do
     rm -rf "$D/data/gen$gen"
@@ -233,6 +239,9 @@ while [ ! -f "$D/STOP" ]; do
   done
   if is_lview_v2_net "$D/nets/gen$sp"; then touch "$D/data/gen$gen/LVIEW_V2"; fi
   touch "$D/data/gen$gen/DONE"
+  if [ "${CARRYOVER:-0}" = 1 ] && [ -f "$CO_NEXT" ]; then
+    mv -f "$CO_NEXT" "$CO_FILE"
+  fi
   grep -E '^  [0-9]+s:' "$D/data/gen$gen.log" | tail -1
   grep -E '^  carryover(:| saved:)' "$D/data/gen$gen.log" || true
   grep -E '^  tier-2 phase [0-9]+s:' "$D/data/gen$gen.log" | tail -1
