@@ -37,6 +37,7 @@ from concurrent.futures import ThreadPoolExecutor
 import copy
 import glob
 import json
+import math
 import os
 import sys
 import time
@@ -1553,31 +1554,61 @@ def vloss_elem(logit, y):
         return F.binary_cross_entropy_with_logits(logit, y, reduction="none")
 
 
-def t1_loss_from_logit(logit, ys, idx, out=None, has_out=None, outcome_weight=0.0, fast_out=None, vis=None, visit_n0=0.0):
+def t1_loss_from_logit(
+    logit,
+    ys,
+    idx,
+    out=None,
+    has_out=None,
+    outcome_weight=0.0,
+    fast_out=None,
+    vis=None,
+    visit_n0=0.0,
+    turn=None,
+    outcome_weight_min=None,
+    outcome_weight_max=None,
+):
     with _fp32():
+        use_ramp = (outcome_weight_min is not None) or (outcome_weight_max is not None)
+        if use_ramp:
+            if outcome_weight_min is None or outcome_weight_max is None:
+                raise ValueError("outcome_weight_min and outcome_weight_max must both be set or both be None")
+            if not (0.0 <= outcome_weight_min <= 1.0) or not (0.0 <= outcome_weight_max <= 1.0):
+                raise ValueError(f"outcome_weight_min/max must be in [0, 1], got ({outcome_weight_min}, {outcome_weight_max})")
+            if turn is None:
+                raise ValueError("turn tensor is required when outcome_weight_min/outcome_weight_max are set")
+            has_ow = (outcome_weight_min > 0.0) or (outcome_weight_max > 0.0)
+            if has_ow:
+                t_frac = (turn[idx].float() / 29.0).clamp(0.0, 1.0)
+                ow = outcome_weight_min + (outcome_weight_max - outcome_weight_min) * t_frac
+            else:
+                ow = 0.0
+        else:
+            has_ow = outcome_weight > 0.0
+            ow = outcome_weight
         use_vw = visit_n0 > 0.0 and vis is not None
         if not use_vw:
-            if outcome_weight <= 0.0 or out is None or has_out is None:
+            if not has_ow or out is None or has_out is None:
                 return vloss(logit, ys[idx])
             m = has_out[idx]
             lo = vloss_elem(logit, out[idx])
             if fast_out is None:
                 ls = vloss_elem(logit, ys[idx])
-                return torch.where(m, (1.0 - outcome_weight) * ls + outcome_weight * lo, ls).mean()
+                return torch.where(m, (1.0 - ow) * ls + ow * lo, ls).mean()
             fo = fast_out[idx]
             if not bool(fo.any()):
                 ls = vloss_elem(logit, ys[idx])
-                return torch.where(m, (1.0 - outcome_weight) * ls + outcome_weight * lo, ls).mean()
+                return torch.where(m, (1.0 - ow) * ls + ow * lo, ls).mean()
             # Fast-PCR sentinel rows (visits == 0 & has_out): train ONLY on real outcome `lo` (never `ys[idx]`,
             # masking `ys_b` so even non-finite/garbage `ys` on `fo` rows produces zero gradient leakage).
-            # Weight is `outcome_weight * lo` (exact 1.0 at ow=1.0; matches full turns' outcome weight at 0 < ow < 1).
+            # Weight is `ow * lo` (exact 1.0 at ow=1.0; matches full turns' outcome weight at 0 < ow < 1).
             ys_b = torch.where(fo, out[idx], ys[idx])
             ls = vloss_elem(logit, ys_b)
-            reg = torch.where(m, (1.0 - outcome_weight) * ls + outcome_weight * lo, ls)
-            return torch.where(fo, outcome_weight * lo, reg).mean()
+            reg = torch.where(m, (1.0 - ow) * ls + ow * lo, ls)
+            return torch.where(fo, ow * lo, reg).mean()
         # Visit-precision weighted path: w = n / (n + n0), mean-normalized -> 1.0x batch loss scale (strictly proper).
         n = vis[idx].float().clamp(min=0.0)
-        if outcome_weight <= 0.0 or out is None or has_out is None:
+        if not has_ow or out is None or has_out is None:
             per = vloss_elem(logit, ys[idx])
             w = n / (n + visit_n0)
         else:
@@ -1587,21 +1618,48 @@ def t1_loss_from_logit(logit, ys, idx, out=None, has_out=None, outcome_weight=0.
             if fo is not None and bool(fo.any()):
                 ys_b = torch.where(fo, out[idx], ys[idx])
                 ls = vloss_elem(logit, ys_b)
-                reg = torch.where(m, (1.0 - outcome_weight) * ls + outcome_weight * lo, ls)
-                per = torch.where(fo, outcome_weight * lo, reg)
+                reg = torch.where(m, (1.0 - ow) * ls + ow * lo, ls)
+                per = torch.where(fo, ow * lo, reg)
                 w = torch.where(fo, torch.ones_like(n), n / (n + visit_n0))
             else:
                 ls = vloss_elem(logit, ys[idx])
-                per = torch.where(m, (1.0 - outcome_weight) * ls + outcome_weight * lo, ls)
+                per = torch.where(m, (1.0 - ow) * ls + ow * lo, ls)
                 w = n / (n + visit_n0)
         w_mean = w.mean()
         w = torch.where(w_mean > 1e-6, w / w_mean.clamp(min=1e-6), torch.ones_like(w))
         return (per * w).mean()
 
 
-def t1_loss(net, xs, ys, idx, out=None, has_out=None, outcome_weight=0.0, fast_out=None, vis=None, visit_n0=0.0):
+def t1_loss(
+    net,
+    xs,
+    ys,
+    idx,
+    out=None,
+    has_out=None,
+    outcome_weight=0.0,
+    fast_out=None,
+    vis=None,
+    visit_n0=0.0,
+    turn=None,
+    outcome_weight_min=None,
+    outcome_weight_max=None,
+):
     logit = net(xs.dense(idx))
-    return t1_loss_from_logit(logit, ys, idx, out, has_out, outcome_weight, fast_out=fast_out, vis=vis, visit_n0=visit_n0)
+    return t1_loss_from_logit(
+        logit,
+        ys,
+        idx,
+        out,
+        has_out,
+        outcome_weight,
+        fast_out=fast_out,
+        vis=vis,
+        visit_n0=visit_n0,
+        turn=turn,
+        outcome_weight_min=outcome_weight_min,
+        outcome_weight_max=outcome_weight_max,
+    )
 
 
 class RootValue(nn.Module):
@@ -2008,7 +2066,9 @@ class ESet:
         self.q = torch.from_numpy(q_np).to(dev)
         self.prior = t(hdr["prior"], np.float32)
         # Static values -- or, from LATGEN_ENERGY_SMOOTH data, visits beyond the first pooled over near-duplicates.
-        self.sv = t(hdr["sv"], np.float32)
+        sv_np = np.ascontiguousarray(hdr["sv"], dtype=np.float32)
+        self.sv_cpu_np = sv_np
+        self.sv = torch.from_numpy(sv_np).to(dev)
         self.root_cpu = torch.from_numpy(start.astype(np.int64))
         self.child_cpu = torch.from_numpy(child.astype(np.int64))
         self.root = self.root_cpu.to(dev)
@@ -2248,7 +2308,18 @@ ENERGY_TARGET = {
     "l2": 0.0,
     "within_fate_weight": 0.0,
     "within_fate_dq": 0.006,
+    "v0_distill_weight": 0.0,
+    "v0_tau": 0.05,
 }
+
+
+def _energy_v0_kl(e_u, sv_u, tau):
+    """Shift-invariant, scale-calibrated listwise KL(softmax(sv_u / tau) || softmax(e_u))
+    over `n == 1` finite-`sv` children in one energy group. Caller guarantees len(e_u) >= 2 and tau > 0."""
+    log_tgt = F.log_softmax(sv_u / tau, dim=0)
+    tgt = torch.exp(log_tgt)
+    log_p = F.log_softmax(e_u, dim=0)
+    return (tgt * (log_tgt - log_p)).sum()
 
 
 def energy_targets(es, rows, grp, n_groups):
@@ -2297,17 +2368,20 @@ def energy_targets(es, rows, grp, n_groups):
         return torch.where(bad[grp], vis, t)
 
 
-def _energy_subset_batch(es, g_cpu, kind, rng):
+def _energy_subset_batch(es, g_cpu, kind, rng, include_v0_extra=False):
     """Pre-select verified (`visits >= 2`) + up to 48 bad unverified (`visits < 2`,
     `q < max_ver_q - 0.02`, or lowest-q fallback for `pairwise_ver`) children per group
-    BEFORE `T2Net.forward_energy` (3.5x-5x fewer rows/step; exact `minions_energy_lab.py` rules)."""
+    BEFORE `T2Net.forward_energy` (3.5x-5x fewer rows/step; exact `minions_energy_lab.py` rules).
+    When `include_v0_extra=True`, appends all remaining `visits == 1` finite-`sv` kids per group
+    after `[vi, bad_u]` and returns a 5-tuple `(kept_g, counts, nvers, nbads, rows_parts)`."""
     g_list = g_cpu.tolist()
     child_np = es.child_cpu.numpy()
     off_np = es.off_cpu.numpy()
     nk_np = es.nkids_cpu.numpy()
     v_np = es.visits_cpu_np
     q_np = es.q_cpu_np
-    kept_g, counts, nvers, rows_parts = [], [], [], []
+    sv_np = es.sv_cpu_np if include_v0_extra else None
+    kept_g, counts, nvers, nbads, rows_parts = [], [], [], [], []
     is_pair = kind == "pairwise_ver"
     strat_top = int(ENERGY_TARGET.get("strat_top", 0))
     for gi in g_list:
@@ -2345,13 +2419,31 @@ def _energy_subset_batch(es, g_cpu, kind, rng):
         elif is_pair and len(bad_u) == 0 and len(ui) > 0:
             k_take = min(48, len(ui))
             bad_u = ui[np.argpartition(q_np[ui], k_take - 1)[:k_take]] if len(ui) > k_take else ui
-        rows_g = np.concatenate([vi, bad_u]) if len(bad_u) > 0 else vi
+        if include_v0_extra:
+            n1_fin = rg[(vg == 1.0) & np.isfinite(sv_np[rg])]
+            if len(bad_u) > 0 and len(n1_fin) > 0:
+                extra_u = n1_fin[~np.isin(n1_fin, bad_u)]
+            else:
+                extra_u = n1_fin
+            parts = [vi]
+            if len(bad_u) > 0:
+                parts.append(bad_u)
+            if len(extra_u) > 0:
+                parts.append(extra_u)
+            rows_g = np.concatenate(parts) if len(parts) > 1 else vi
+            nbads.append(len(bad_u))
+        else:
+            rows_g = np.concatenate([vi, bad_u]) if len(bad_u) > 0 else vi
         kept_g.append(gi)
         counts.append(len(rows_g))
         nvers.append(len(vi))
         rows_parts.append(rows_g)
     if not kept_g:
+        if include_v0_extra:
+            return torch.empty(0, dtype=torch.int64), [], [], [], []
         return torch.empty(0, dtype=torch.int64), [], [], []
+    if include_v0_extra:
+        return torch.tensor(kept_g, dtype=torch.int64), counts, nvers, nbads, rows_parts
     return torch.tensor(kept_g, dtype=torch.int64), counts, nvers, rows_parts
 
 
@@ -2451,12 +2543,22 @@ def energy_loss(trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale
         return z, z
     ctx = amp_ctx if amp_ctx is not None else _fp32
     kind = ENERGY_TARGET["kind"]
+    v0_w = float(ENERGY_TARGET.get("v0_distill_weight", 0.0))
+    v0_tau = float(ENERGY_TARGET.get("v0_tau", 0.05))
+    if not math.isfinite(v0_w) or v0_w < 0.0:
+        raise ValueError(f"ENERGY_TARGET['v0_distill_weight'] must be finite and >= 0, got {v0_w}")
+    if v0_w > 0.0 and (not math.isfinite(v0_tau) or v0_tau <= 0.0):
+        raise ValueError(f"ENERGY_TARGET['v0_tau'] must be finite and > 0, got {v0_tau}")
     use_subset = kind in ("boltz_ver_neg", "pairwise_ver")
     if use_subset:
         rng = ENERGY_TARGET.get("rng")
         if rng is None:
             rng = np.random.default_rng()
-        g_cpu, counts, nvers, rows_parts = _energy_subset_batch(es, g_cpu, kind, rng)
+        if v0_w > 0.0:
+            g_cpu, counts, nvers, nbads, rows_parts = _energy_subset_batch(es, g_cpu, kind, rng, include_v0_extra=True)
+        else:
+            g_cpu, counts, nvers, rows_parts = _energy_subset_batch(es, g_cpu, kind, rng)
+            nbads = [c - nv for c, nv in zip(counts, nvers)]
         if len(g_cpu) == 0:
             z = torch.zeros((), device=dev)
             return z, z
@@ -2503,42 +2605,84 @@ def energy_loss(trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale
             with _fp32():
                 energy_l2 = float(ENERGY_TARGET.get("l2", 0.0))
                 if kind == "boltz_ver_neg":
-                    is_neg_np = np.empty(len(rows_cpu), dtype=np.float32)
-                    lo = 0
-                    for cnt_k, nv_k in zip(counts[a:b], nvers[a:b]):
-                        is_neg_np[lo : lo + nv_k] = 0.0
-                        is_neg_np[lo + nv_k : lo + cnt_k] = 1.0
-                        lo += cnt_k
-                    is_neg_dev = torch.from_numpy(is_neg_np).to(dev, non_blocking=True)
-                    q_sub = es.q[rows_dev].float() - 0.01 * is_neg_dev
-                    lp = group_log_softmax(e, grp_dev, b - a)
-                    tgt = torch.exp(group_log_softmax(q_sub / ENERGY_TARGET["tau"], grp_dev, b - a))
-                    c_ce = -(tgt * lp).sum() / ng
-                    if energy_l2 > 0.0:
+                    if v0_w > 0.0:
                         e_all = e.float()
-                        l2_sum = e_all.new_tensor(0.0)
+                        vis_all = es.visits[rows_dev].float()
+                        sv_all = es.sv[rows_dev].float()
+                        is_bvn_np = np.zeros(len(rows_cpu), dtype=np.bool_)
+                        is_neg_parts = []
+                        lo = 0
+                        for cnt_k, nv_k, nb_k in zip(counts[a:b], nvers[a:b], nbads[a:b]):
+                            u_end = nv_k + nb_k
+                            is_bvn_np[lo : lo + u_end] = True
+                            is_neg_parts.append(np.zeros(nv_k, dtype=np.float32))
+                            if nb_k > 0:
+                                is_neg_parts.append(np.ones(nb_k, dtype=np.float32))
+                            lo += cnt_k
+                        bvn_mask = torch.from_numpy(is_bvn_np).to(dev, non_blocking=True)
+                        is_neg_dev = torch.from_numpy(np.concatenate(is_neg_parts)).to(dev, non_blocking=True)
+                        q_sub = es.q[rows_dev[bvn_mask]].float() - 0.01 * is_neg_dev
+                        lp = group_log_softmax(e[bvn_mask], grp_dev[bvn_mask], b - a)
+                        tgt = torch.exp(group_log_softmax(q_sub / ENERGY_TARGET["tau"], grp_dev[bvn_mask], b - a))
+                        c_ce = -(tgt * lp).sum() / ng
+                        if energy_l2 > 0.0:
+                            l2_sum = e_all.new_tensor(0.0)
+                            lo = 0
+                            for cnt_k, nv_k in zip(counts[a:b], nvers[a:b]):
+                                l2_sum = l2_sum + e_all[lo : lo + nv_k].pow(2).mean()
+                                lo += cnt_k
+                            c_ce = c_ce + (energy_l2 * l2_sum) / ng
+                        v0_sum = e_all.new_tensor(0.0)
+                        lo = 0
+                        for cnt_k in counts[a:b]:
+                            hi = lo + cnt_k
+                            v0_m = (vis_all[lo:hi] == 1.0) & torch.isfinite(sv_all[lo:hi])
+                            if int(v0_m.sum().item()) >= 2:
+                                v0_sum = v0_sum + _energy_v0_kl(e_all[lo:hi][v0_m], sv_all[lo:hi][v0_m], v0_tau)
+                            lo = hi
+                        c_ce = c_ce + (v0_w * v0_sum) / ng
+                        c_hf = -(tgt * torch.log(tgt.clamp(min=1e-9))).sum() / ng
+                    else:
+                        is_neg_np = np.empty(len(rows_cpu), dtype=np.float32)
                         lo = 0
                         for cnt_k, nv_k in zip(counts[a:b], nvers[a:b]):
-                            l2_sum = l2_sum + e_all[lo : lo + nv_k].pow(2).mean()
+                            is_neg_np[lo : lo + nv_k] = 0.0
+                            is_neg_np[lo + nv_k : lo + cnt_k] = 1.0
                             lo += cnt_k
-                        c_ce = c_ce + (energy_l2 * l2_sum) / ng
-                    c_hf = -(tgt * torch.log(tgt.clamp(min=1e-9))).sum() / ng
+                        is_neg_dev = torch.from_numpy(is_neg_np).to(dev, non_blocking=True)
+                        q_sub = es.q[rows_dev].float() - 0.01 * is_neg_dev
+                        lp = group_log_softmax(e, grp_dev, b - a)
+                        tgt = torch.exp(group_log_softmax(q_sub / ENERGY_TARGET["tau"], grp_dev, b - a))
+                        c_ce = -(tgt * lp).sum() / ng
+                        if energy_l2 > 0.0:
+                            e_all = e.float()
+                            l2_sum = e_all.new_tensor(0.0)
+                            lo = 0
+                            for cnt_k, nv_k in zip(counts[a:b], nvers[a:b]):
+                                l2_sum = l2_sum + e_all[lo : lo + nv_k].pow(2).mean()
+                                lo += cnt_k
+                            c_ce = c_ce + (energy_l2 * l2_sum) / ng
+                        c_hf = -(tgt * torch.log(tgt.clamp(min=1e-9))).sum() / ng
                 elif kind == "pairwise_ver":
                     pair_rel = bool(ENERGY_TARGET.get("pair_rel", False))
                     wf_weight = float(ENERGY_TARGET.get("within_fate_weight", 0.0))
                     wf_dq = float(ENERGY_TARGET.get("within_fate_dq", 0.006))
                     q_all = es.q[rows_dev].float()
                     e_all = e.float()
-                    tau2_all = (0.032 / (es.visits[rows_dev].float() - 1.0).clamp(min=1.0).pow(0.53)) if pair_rel else None
+                    vis_all = es.visits[rows_dev].float() if (pair_rel or v0_w > 0.0) else None
+                    sv_all = es.sv[rows_dev].float() if v0_w > 0.0 else None
+                    tau2_all = (0.032 / (vis_all - 1.0).clamp(min=1.0).pow(0.53)) if pair_rel else None
                     fates_all = _lview_fates_key(planes) if wf_weight > 0.0 else None
                     c_ce = e_all.new_tensor(0.0)
                     lo = 0
-                    for cnt_k, nv_k in zip(counts[a:b], nvers[a:b]):
+                    for cnt_k, nv_k, nb_k in zip(counts[a:b], nvers[a:b], nbads[a:b]):
                         hi = lo + cnt_k
                         eg = e_all[lo:hi]
                         qg = q_all[lo:hi]
                         tg = tau2_all[lo:hi] if pair_rel else None
                         fg = fates_all[lo : lo + nv_k] if fates_all is not None else None
+                        vg = vis_all[lo:hi] if v0_w > 0.0 else None
+                        svg = sv_all[lo:hi] if v0_w > 0.0 else None
                         lo = hi
                         qv, ev = qg[:nv_k], eg[:nv_k]
                         dq = qv[:, None] - qv[None, :]
@@ -2569,11 +2713,12 @@ def energy_loss(trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale
                             )
                         else:
                             loss_vv = loss_all
-                        if nv_k < cnt_k:
-                            dq2 = qv[:, None] - qg[nv_k:][None, :]
-                            de2 = ev[:, None] - eg[nv_k:][None, :]
+                        if nb_k > 0:
+                            u_end = nv_k + nb_k
+                            dq2 = qv[:, None] - qg[nv_k:u_end][None, :]
+                            de2 = ev[:, None] - eg[nv_k:u_end][None, :]
                             if pair_rel:
-                                w2 = torch.where(dq2 > 0.04, dq2 / torch.sqrt(tv[:, None] + tg[nv_k:][None, :] + 0.0016), 0.0)
+                                w2 = torch.where(dq2 > 0.04, dq2 / torch.sqrt(tv[:, None] + tg[nv_k:u_end][None, :] + 0.0016), 0.0)
                             else:
                                 w2 = torch.where(dq2 > 0.04, dq2, 0.0)
                             w2_sum = w2.sum()
@@ -2583,6 +2728,10 @@ def energy_loss(trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale
                             lg_k = loss_vv
                         if energy_l2 > 0.0:
                             lg_k = lg_k + energy_l2 * ev.pow(2).mean()
+                        if v0_w > 0.0:
+                            v0_m = (vg == 1.0) & torch.isfinite(svg)
+                            if int(v0_m.sum().item()) >= 2:
+                                lg_k = lg_k + v0_w * _energy_v0_kl(eg[v0_m], svg[v0_m], v0_tau)
                         c_ce = c_ce + lg_k
                     c_ce = c_ce / ng
                     c_hf = e_all.new_tensor(0.0)
@@ -2592,6 +2741,19 @@ def energy_loss(trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale
                     c_ce = -(tgt * lp).sum() / ng
                     if energy_l2 > 0.0:
                         c_ce = c_ce + energy_l2 * e.float().pow(2).mean() * ((b - a) / ng)
+                    if v0_w > 0.0:
+                        e_all = e.float()
+                        vis_all = es.visits[rows_dev].float()
+                        sv_all = es.sv[rows_dev].float()
+                        v0_sum = e_all.new_tensor(0.0)
+                        lo = 0
+                        for cnt_k in cc_cpu.tolist():
+                            hi = lo + cnt_k
+                            v0_m = (vis_all[lo:hi] == 1.0) & torch.isfinite(sv_all[lo:hi])
+                            if int(v0_m.sum().item()) >= 2:
+                                v0_sum = v0_sum + _energy_v0_kl(e_all[lo:hi][v0_m], sv_all[lo:hi][v0_m], v0_tau)
+                            lo = hi
+                        c_ce = c_ce + (v0_w * v0_sum) / ng
                     c_hf = -(tgt * torch.log(tgt.clamp(min=1e-9))).sum() / ng
             if backward_scale is not None and c_ce.requires_grad:
                 loss_chunk = backward_scale * c_ce
@@ -2729,6 +2891,8 @@ def main():
     ap.add_argument("--lview", action="store_true", help="lattice-view records (lview.rs): per-kind output slots, a position-value output (tier 1 reads it) and an energy output trained on t1e/ groups")
     ap.add_argument("--lview-v2", action="store_true", help="lattice-view v2 encoding (plane 24 spawn-skip, stage/net-worth/necro-escape/gy scalars); auto-preserved whenever input checkpoint meta.json/lattice.json has lview_v2: true")
     ap.add_argument("--outcome-weight", type=float, default=0.0, help="blend weight in [0, 1] on real game outcome loss for t1 records stamped with stepsp::outcome_code at offset 14 (bits 0-1: 1=loss 0.0, 2=draw 0.5, 3=win 1.0; 0=unknown/legacy uses search target only)")
+    ap.add_argument("--outcome-weight-min", type=float, default=None, help="opt-in depth-ramped outcome weight at turn 0 (requires --outcome-weight-max; linear in clamp(turn / 29, 0, 1); default None = legacy scalar --outcome-weight)")
+    ap.add_argument("--outcome-weight-max", type=float, default=None, help="opt-in depth-ramped outcome weight at turn >= 29 (requires --outcome-weight-min; linear in clamp(turn / 29, 0, 1); default None = legacy scalar --outcome-weight)")
     ap.add_argument("--outcome-discount", action="store_true", help="discount --outcome-weight targets to exact steps.rs terminal_value scale (DEPTH_LAMBDA=0.5, MAX_TURNS=30) using rec['turn'] + (outcome >> 2); default False keeps raw {0, 0.5, 1} parity")
     ap.add_argument("--t1-trunk", action="store_true", help="tier 1 is the trunk's own value head, trained on the tier-1 targets alone (not the tier-2 node value, whose rooted records carry best-completion targets); overrides --t1-node / --lview's position value for export")
     ap.add_argument("--t1-node", action="store_true", help="--lview: export tier 1 as the node value at the root (as --t1-from-t2) instead of the position-value output")
@@ -2749,6 +2913,8 @@ def main():
     ap.add_argument("--energy-pair-rel", action="store_true", help="pairwise_ver: weight each valid pair (a, b) by dq / sqrt(tau2(n_a) + tau2(n_b) + 0.04^2) where tau2(n) = 0.032 / max(n-1, 1)^0.53")
     ap.add_argument("--energy-within-fate-weight", type=float, default=0.0, help="pairwise_ver: blend weight w in [0, 1] on within-Fate pairs (exact lview planes 13..16) with dq > --energy-within-fate-dq: (1-w)*loss_all + w*loss_within_fate (0 = legacy)")
     ap.add_argument("--energy-within-fate-dq", type=float, default=0.006, help="pairwise_ver: minimum dq threshold for within-Fate pairs when --energy-within-fate-weight > 0 (default 0.006)")
+    ap.add_argument("--energy-v0-distill-weight", type=float, default=0.0, help="additive listwise KL(softmax(sv / --energy-v0-tau) || softmax(e)) distillation weight on all n==1 kids with finite sv per t1e group (0 = off / legacy)")
+    ap.add_argument("--energy-v0-tau", type=float, default=0.05, help="temperature for --energy-v0-distill-weight target softmax(sv / tau) (default 0.05)")
     ap.add_argument("--energy-l2", type=float, default=0.0, help="L2 regularization weight W * e_ver.pow(2).mean() inside energy_loss (0 = off)")
     ap.add_argument("--energy-bn-recal", type=int, default=100, help="cumulative BatchNorm re-estimate batches for t2.ehead alone when --energy-only or fresh ehead under --freeze-bn (0 = off)")
     ap.add_argument("--energy-recal-kids", type=int, default=0, help="the same for the BatchNorm re-estimate (no gradients; 0 = one pass)")
@@ -2817,6 +2983,14 @@ def main():
     args = ap.parse_args()
     if not (0.0 <= args.outcome_weight <= 1.0):
         sys.exit(f"--outcome-weight must be in [0, 1], got {args.outcome_weight}")
+    if (args.outcome_weight_min is None) != (args.outcome_weight_max is None):
+        sys.exit("--outcome-weight-min and --outcome-weight-max must both be set or both omitted")
+    use_ow_ramp = args.outcome_weight_min is not None
+    if use_ow_ramp:
+        if not (0.0 <= args.outcome_weight_min <= 1.0):
+            sys.exit(f"--outcome-weight-min must be in [0, 1], got {args.outcome_weight_min}")
+        if not (0.0 <= args.outcome_weight_max <= 1.0):
+            sys.exit(f"--outcome-weight-max must be in [0, 1], got {args.outcome_weight_max}")
     if not (0.0 <= args.distill_weight <= 1.0):
         sys.exit(f"--distill-weight must be in [0, 1], got {args.distill_weight}")
     if args.pos_tf < 0:
@@ -2831,6 +3005,10 @@ def main():
         sys.exit(f"--energy-within-fate-weight must be in [0, 1], got {args.energy_within_fate_weight}")
     if args.energy_within_fate_dq < 0.0:
         sys.exit(f"--energy-within-fate-dq must be >= 0, got {args.energy_within_fate_dq}")
+    if args.energy_v0_distill_weight < 0.0 or not math.isfinite(args.energy_v0_distill_weight):
+        sys.exit(f"--energy-v0-distill-weight must be finite and >= 0, got {args.energy_v0_distill_weight}")
+    if args.energy_v0_tau <= 0.0 or not math.isfinite(args.energy_v0_tau):
+        sys.exit(f"--energy-v0-tau must be finite and > 0, got {args.energy_v0_tau}")
     try:
         t2_stage_weights = parse_stage_weights(args.t2_stage_weights)
     except ValueError as e:
@@ -2866,6 +3044,8 @@ def main():
         l2=args.energy_l2,
         within_fate_weight=args.energy_within_fate_weight,
         within_fate_dq=args.energy_within_fate_dq,
+        v0_distill_weight=args.energy_v0_distill_weight,
+        v0_tau=args.energy_v0_tau,
     )
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     amp_mode = args.amp
@@ -3056,6 +3236,9 @@ def main():
             if args.energy_within_fate_weight > 0.0:
                 extra_meta["energy_within_fate_weight"] = args.energy_within_fate_weight
                 extra_meta["energy_within_fate_dq"] = args.energy_within_fate_dq
+            if args.energy_v0_distill_weight > 0.0:
+                extra_meta["energy_v0_distill_weight"] = args.energy_v0_distill_weight
+                extra_meta["energy_v0_tau"] = args.energy_v0_tau
             if args.energy_l2 > 0.0:
                 extra_meta["energy_l2"] = args.energy_l2
         if args.t2_per_record_norm:
@@ -3082,6 +3265,9 @@ def main():
             extra_meta["sh4_clamp"] = args.sh4_clamp
         if args.outcome_discount:
             extra_meta["outcome_discount"] = True
+        if use_ow_ramp:
+            extra_meta["outcome_weight_min"] = args.outcome_weight_min
+            extra_meta["outcome_weight_max"] = args.outcome_weight_max
         if use_amp:
             extra_meta["amp"] = amp_mode
         with open(os.path.join(args.out, "meta.json"), "w") as f:
@@ -3255,14 +3441,25 @@ def main():
     has_out1 = torch.from_numpy(has_out1_np).to(dev)
     out1 = torch.from_numpy(out1_np).to(dev)
     vis1 = torch.from_numpy(r1["visits"].astype(np.float32)).to(dev)
+    turn1 = torch.from_numpy(r1["turn"].astype(np.float32)).to(dev)
+    ow_active = (
+        (args.outcome_weight_min > 0.0 or args.outcome_weight_max > 0.0)
+        if use_ow_ramp
+        else (args.outcome_weight > 0.0)
+    )
     is_fast_out = (vis1 == 0) & has_out1
     has_fast_vis = bool((vis1 == 0).any().item())
     n_fast_out = int(is_fast_out.sum().item()) if has_fast_vis else 0
-    if bool(has_out1.any()) or args.outcome_weight > 0.0:
+    if bool(has_out1.any()) or ow_active:
         n_out = int(has_out1.sum().item())
         disc_note = ", discounted z_d" if args.outcome_discount else ""
         fv_note = f", incl. {n_fast_out} fast-PCR vis=0" if n_fast_out else ""
-        print(f"t1 outcomes: {n_out} of {len(r1)} records ({n_out / max(len(r1), 1):.1%}) carry real game outcomes (outcome_weight={args.outcome_weight}{disc_note}{fv_note})")
+        ow_desc = (
+            f"outcome_weight={args.outcome_weight_min}..{args.outcome_weight_max} (turn-ramped)"
+            if use_ow_ramp
+            else f"outcome_weight={args.outcome_weight}"
+        )
+        print(f"t1 outcomes: {n_out} of {len(r1)} records ({n_out / max(len(r1), 1):.1%}) carry real game outcomes ({ow_desc}{disc_note}{fv_note})")
     if cdf is not None and cdf.kind == "sh4" and getattr(cdf, "fresh", False) and len(ys1):
         # A new sh4 head starts at the searched targets' logit mean and spread (excluding vis1 == 0 fast-PCR rows).
         ys1_cdf = ys1[vis1 > 0] if has_fast_vis else ys1
@@ -3281,7 +3478,7 @@ def main():
         ho1, tr1 = i1[i1 % args.holdout_every == 0], i1[i1 % args.holdout_every != 0]
     if has_fast_vis:
         min_v = max(args.t1_min_visits, 1)
-        tr1_keep = (vis1[tr1] >= min_v) | (is_fast_out[tr1] if args.outcome_weight > 0.0 else False)
+        tr1_keep = (vis1[tr1] >= min_v) | (is_fast_out[tr1] if ow_active else False)
         tr1 = tr1[tr1_keep]
         if args.t1_min_visits:
             n_fv_tr = int(is_fast_out[tr1].sum().item())
@@ -3554,6 +3751,10 @@ def main():
                     wf_ho_dq = args.energy_within_fate_dq
                     wf_loss_sum = wf_acc_sum = 0.0
                     wf_grp_cnt = 0
+                    v0_ho_w = args.energy_v0_distill_weight
+                    v0_ho_tau = args.energy_v0_tau
+                    v0_loss_sum = 0.0
+                    v0_grp_cnt = 0
                     for i in range(0, len(hoe_eval), 128):
                         gb_cpu = hoe_eval[i : i + 128]
                         with amp_ctx():
@@ -3604,12 +3805,26 @@ def main():
                                         wf_loss_sum += float(((w_wf * F.softplus(-de)).sum() / w_wf_s).item())
                                         wf_acc_sum += float(((w_wf * ((de > 0).float() + 0.5 * (de == 0).float())).sum() / w_wf_s).item())
                                         wf_grp_cnt += 1
+                            if v0_ho_w > 0.0:
+                                v0_lo = 0
+                                for k_c in cc_cpu.tolist():
+                                    v0_hi = v0_lo + k_c
+                                    vg = es.visits[rows_dev[v0_lo:v0_hi]].float()
+                                    svg = es.sv[rows_dev[v0_lo:v0_hi]].float()
+                                    eg = e[v0_lo:v0_hi]
+                                    v0_lo = v0_hi
+                                    v0_m = (vg == 1.0) & torch.isfinite(svg)
+                                    if int(v0_m.sum().item()) >= 2:
+                                        v0_loss_sum += float(_energy_v0_kl(eg[v0_m], svg[v0_m], v0_ho_tau).item())
+                                        v0_grp_cnt += 1
                     n_hoe = len(hoe_eval)
                     ex |= {"energy": ce_sum / n_hoe, "energy_excess": (ce_sum - hf_sum) / n_hoe}
                     ex |= {k: float(sh_np[j] / n_hoe) for j, k in enumerate(("e_p_top", "e_p_top10", "e_top1_agree", "e_p_one_visit", "e_sd", "e_p_topfam", "e_topfam_agree"))}
                     if wf_ho_w > 0.0 and wf_grp_cnt > 0:
                         ex["e_wf_loss"] = wf_loss_sum / wf_grp_cnt
                         ex["e_wf_acc"] = wf_acc_sum / wf_grp_cnt
+                    if v0_ho_w > 0.0 and v0_grp_cnt > 0:
+                        ex["e_v0_loss"] = v0_loss_sum / v0_grp_cnt
                 if log_stage_ho and teach is None:
                     for si, sn in enumerate(("f", "m", "s")):
                         if st_p_cnt[si] > 0:
@@ -3854,12 +4069,14 @@ def main():
            "norm": _sl.NORM, "gpool": _sl.GPOOL, "gpool_se": _sl.GPOOL_SE, "hex_planes": hex_planes, "t1_rich_head": t1_rich_head,
            "pos_tf": pos_tf, "vhead_res": vhead_res, "kid_move_gather": kid_move_gather, "kid_adv": kid_adv,
            "lview_v2": lview_v2, "t1_trunk": args.t1_trunk, "t1_node": args.t1_node, "t1_weight": args.t1_weight,
-           "outcome_weight": args.outcome_weight, "outcome_discount": args.outcome_discount,
+           "outcome_weight": args.outcome_weight, "outcome_weight_min": args.outcome_weight_min,
+           "outcome_weight_max": args.outcome_weight_max, "outcome_discount": args.outcome_discount,
            "distill_t1": os.path.abspath(args.distill_t1) if args.distill_t1 else None, "distill_weight": args.distill_weight,
            "energy_arch": energy_arch, "energy_target": args.energy_target, "energy_tau": args.energy_tau,
            "energy_detach": args.energy_detach, "energy_max_gens": args.energy_max_gens,
            "energy_strat_top": args.energy_strat_top, "energy_pair_rel": args.energy_pair_rel, "energy_l2": args.energy_l2,
            "energy_within_fate_weight": args.energy_within_fate_weight, "energy_within_fate_dq": args.energy_within_fate_dq,
+           "energy_v0_distill_weight": args.energy_v0_distill_weight, "energy_v0_tau": args.energy_v0_tau,
            "t2_per_record_norm": args.t2_per_record_norm, "t2_stage_weights": t2_stage_weights,
            "hash_holdout": args.hash_holdout, "t1_visit_n0": args.t1_visit_n0, "node_visit_n0": args.node_visit_n0,
            "swa_start": args.swa_start, "ema_decay": args.ema_decay, "grad_clip": args.grad_clip, "sh4_clamp": args.sh4_clamp,
@@ -3954,9 +4171,15 @@ def main():
             with torch.no_grad(), amp_ctx():
                 y1 = torch.sigmoid(tv1(x1).float())
             if use_root_v1:
-                with amp_ctx():
-                    h1 = trunk.forward_trunk(x1)
-                    v_node, v_pos = t2.forward_root(h1, x1)
+                if args.freeze_trunk:
+                    with torch.no_grad(), amp_ctx():
+                        h1 = trunk.forward_trunk(x1)
+                    with amp_ctx():
+                        v_node, v_pos = t2.forward_root(h1, x1)
+                else:
+                    with amp_ctx():
+                        h1 = trunk.forward_trunk(x1)
+                        v_node, v_pos = t2.forward_root(h1, x1)
                 v1_l = v_pos if (t2.lview and not v1net.node) else v_node
                 l1 = vloss(v1_l, y1)
                 if pvnet is not None:
@@ -3970,7 +4193,7 @@ def main():
                         l1 = l1 + vloss(pvnet(x1), y1)
         elif args.teacher:
             l1 = ds.last_root
-        elif args.freeze_trunk:
+        elif args.freeze_trunk and not use_root_v1:
             l1 = torch.zeros((), device=dev)
         else:
             if len(tr1):
@@ -3983,22 +4206,40 @@ def main():
                 dw = args.distill_weight
                 fo_arg = is_fast_out if has_fast_vis else None
                 if use_root_v1:
-                    with amp_ctx():
-                        h1 = trunk.forward_trunk(x1)
-                        v_node, v_pos = t2.forward_root(h1, x1)
+                    if args.freeze_trunk:
+                        with torch.no_grad(), amp_ctx():
+                            h1 = trunk.forward_trunk(x1)
+                        with amp_ctx():
+                            v_node, v_pos = t2.forward_root(h1, x1)
+                    else:
+                        with amp_ctx():
+                            h1 = trunk.forward_trunk(x1)
+                            v_node, v_pos = t2.forward_root(h1, x1)
                     v1_l = v_pos if (t2.lview and not v1net.node) else v_node
-                    l1 = t1_loss_from_logit(v1_l, ys1, b1, out1, has_out1, args.outcome_weight, fast_out=fo_arg, vis=vis1, visit_n0=args.t1_visit_n0)
+                    l1 = t1_loss_from_logit(
+                        v1_l, ys1, b1, out1, has_out1, args.outcome_weight,
+                        fast_out=fo_arg, vis=vis1, visit_n0=args.t1_visit_n0,
+                        turn=turn1, outcome_weight_min=args.outcome_weight_min, outcome_weight_max=args.outcome_weight_max,
+                    )
                     if ty1 is not None:
                         l1 = (1.0 - dw) * l1 + dw * vloss(v1_l, ty1)
                     if pvnet is not None:
-                        lpv = t1_loss_from_logit(v_pos, ys1, b1, out1, has_out1, args.outcome_weight, fast_out=fo_arg, vis=vis1, visit_n0=args.t1_visit_n0)
+                        lpv = t1_loss_from_logit(
+                            v_pos, ys1, b1, out1, has_out1, args.outcome_weight,
+                            fast_out=fo_arg, vis=vis1, visit_n0=args.t1_visit_n0,
+                            turn=turn1, outcome_weight_min=args.outcome_weight_min, outcome_weight_max=args.outcome_weight_max,
+                        )
                         if ty1 is not None:
                             lpv = (1.0 - dw) * lpv + dw * vloss(v_pos, ty1)
                         l1 = l1 + lpv
                 else:
                     with amp_ctx():
                         h1, v1_l = trunk(x1)
-                    l1 = t1_loss_from_logit(v1_l, ys1, b1, out1, has_out1, args.outcome_weight, fast_out=fo_arg, vis=vis1, visit_n0=args.t1_visit_n0)
+                    l1 = t1_loss_from_logit(
+                        v1_l, ys1, b1, out1, has_out1, args.outcome_weight,
+                        fast_out=fo_arg, vis=vis1, visit_n0=args.t1_visit_n0,
+                        turn=turn1, outcome_weight_min=args.outcome_weight_min, outcome_weight_max=args.outcome_weight_max,
+                    )
                     if ty1 is not None:
                         l1 = (1.0 - dw) * l1 + dw * vloss(v1_l, ty1)
                 if cdf is not None:
@@ -4103,11 +4344,14 @@ def main():
         # lr 1e-8 alone cost gen 45 0.30 vs itself). Re-estimate exactly:
         # a cumulative average over many batches of both streams.
         mem("training steps")
-        bns = [m for m in list(net1.modules()) + list(t2.modules()) if isinstance(m, nn.BatchNorm2d) or isinstance(m, nn.BatchNorm1d)]
+        if args.freeze_trunk:
+            bns = [m for m in t2.modules() if isinstance(m, (nn.BatchNorm2d, nn.BatchNorm1d))]
+        else:
+            bns = [m for m in list(net1.modules()) + list(t2.modules()) if isinstance(m, (nn.BatchNorm2d, nn.BatchNorm1d))]
         for m in bns:
             m.reset_running_stats()
             m.momentum = None
-        trunk.train()
+        trunk.train(not args.freeze_trunk)
         t2.train()
         dsb = ds
         if args.bn_recal_sub:
@@ -4118,14 +4362,15 @@ def main():
             for _ in range(args.bn_recal):
                 idx = t2_batch() if dsb is ds else torch.randint(dsb.n, (args.batch,), device=dev)
                 losses(trunk, t2, dsb, idx)
-                if len(tr1):
+                if len(tr1) and (not args.freeze_trunk or use_root_v1):
                     v1net(xs1.dense(tr1[torch.randint(len(tr1), (args.t1_batch,), device=dev)]))
                 if args.energy_weight > 0 and not args.energy_detach and es is not None and len(tre_cpu):
                     energy_loss(trunk, t2, es, tre_cpu[torch.randint(len(tre_cpu), (args.energy_recal_batch or args.energy_batch,))],
                                 max_kids=args.energy_recal_kids or None)
         for m in bns:
             m.momentum = 0.1
-        print(f"BatchNorm statistics re-estimated over {args.bn_recal} batches")
+        scope_note = " (t2 only; trunk frozen)" if args.freeze_trunk else ""
+        print(f"BatchNorm statistics re-estimated over {args.bn_recal} batches{scope_note}")
         mem("BatchNorm re-estimate")
     if args.anchor > 0:
         a = args.anchor
@@ -4200,6 +4445,7 @@ def main():
         args.t1_trunk
         and bool(t1_head_bns)
         and not args.energy_only
+        and not args.freeze_trunk
         and len(tr1) > 0
         and (train_t1_head_bn or (not args.freeze_bn and args.bn_recal > 0))
     )
