@@ -72,7 +72,7 @@ export LEARN_FLAGS
 # Adaptive rooted tier-2 phase: per-kid descent floor (--rooted-min) eliminates waste on narrow nodes
 # and starvation on wide 10x10 nodes (~39.4 kids/node -> min 16 = ~630 descents/node).
 # Strictly RTASKS=8 RINFLIGHT=16 on 10x10 (5b99471 bench: 8x16 min16 = 47.8/s & 12.6 GiB RSS vs 16x8 = 15.3/s & 19.1 GiB).
-TARGET_T1=${TARGET_T1:-9000}
+TARGET_T1=${TARGET_T1:-6000}
 ROOTED_PER_T1=${ROOTED_PER_T1:-2}
 ROOTED_MIN=${ROOTED_MIN:-16}
 ROOTED_N=${ROOTED_N:-0}
