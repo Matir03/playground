@@ -10171,7 +10171,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let pool_path = dir.path().join("openings.bin");
         let mut pool_states = Vec::new();
-        for i in 0..12u64 {
+        for i in 0..256u64 {
             let mut ms = MinionsState::with_bid(3 + (i as i16 % 2));
             ms.turn = MAX_TURNS - 6 + (i as u16 % 2);
             ms.prime_nw_hist();
