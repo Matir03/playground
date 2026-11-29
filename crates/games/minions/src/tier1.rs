@@ -289,6 +289,21 @@ pub struct T1Params {
     /// (`v0 + core_pool_ew * z_C(E)`) for `CorePool[C]` promotion ordering
     /// (0.0 = fall back to `energy_1n` / `energy_prior`).
     pub core_pool_ew: f32,
+    /// != 0.0 (with `core_pool`): self-calibrating within-Core energy bonus
+    /// (`v0 + core_pool_ew_rel * std_C(v0) * z_C(E)` with a `1e-4` floor on
+    /// `std_C(v0)` when `std_C(v0) == 0.0`, overriding fixed `core_pool_ew`).
+    pub core_pool_ew_rel: f32,
+    /// When true (with `core_pool`), gate `CorePool[C]` active width on revisits
+    /// `R_C = sum(done_n.saturating_sub(1))` via `M_C = 2 + ceil(core_pool_c * sqrt(R_C))`
+    /// (floor >= 2 active reps per Core) instead of raw visits `N_C`.
+    pub core_pool_revisit_cap: bool,
+    /// > 0 (with `core_pool`): cap parked candidates per Core in `CorePool[C]`
+    /// and drop excess widening sinks before `PosNet` evaluation (`0` = uncapped).
+    pub core_pool_max_park: u32,
+    /// > 0 (with `core_pool` + `core_pool_burst > 0`): require Core revisits
+    /// `R_C >= core_pool_burst_min_revisits` before firing `maybe_queue_core_pool_burst`
+    /// (`0` = legacy `N_C >= 4`).
+    pub core_pool_burst_min_revisits: u32,
     /// > 0 (with `core_pool` + `core_pool_burst > 0`): two-stage `M -> Top-K`
     /// burst screening — Stage 1 scores all `M = core_pool_burst` burst sinks
     /// via energy-only `ExpandReq(slots=&[])` (0 `Tier1Net` calls); Stage 2
@@ -309,9 +324,10 @@ pub struct T1Params {
     /// Root-only decaying `1/n_i` additive z-scored energy bonus in `select()`
     /// (`energy_1n * z(E_i) / n_i.max(1)`; 0.0 = off).
     pub energy_1n: f32,
-    /// When true (with `energy_1n != 0.0`), compute `energy_1n` using within-Core
-    /// `z_C(E_i)` over active root children sharing `core_key` (whenever `cnt >= 3`,
-    /// falling back to global root `z(E)` when `< 3`). Default `false` = global root `z(E)`.
+    /// When true (with `energy_1n != 0.0`), compute `energy_1n` using strictly within-Core
+    /// `z_C(E_i)` over active root children sharing `core_key` whenever `cnt >= 3`,
+    /// returning `0.0` when `< 3` (never falling back to global cross-Core `z_root(E)`).
+    /// Default `false` = global root `z(E)`.
     pub energy_1n_core: bool,
     /// Phase 1A selection-only hierarchical sibling repricing (`logit` space, root `t == 0`
     /// only, `bp=16` backup untouched): Student-t IRLS estimates root/Core residual shifts from
@@ -372,6 +388,11 @@ pub struct T1Params {
     /// > 0: guide fast-mutant candidate choice sampling by cached tier-2 `logp`
     /// from `feed_expand` via Plackett-Luce (`logp + temp * Gumbel`; 0 = uniform).
     pub mutant_guide_temp: f32,
+    /// >= 0.0: override `mutant_p` on interior nodes `t > 0` (`< 0.0` = inherit `mutant_p`).
+    pub mutant_p_deep: f32,
+    /// > 0: suppress root (`t == 0`) mutants until at least this many root turns
+    /// (`children.len() + core_pool_widen_parked`) have been discovered (`0` = off).
+    pub mutant_warmup: u32,
     /// Also (2026-10-27, user: tune where widening effort goes by phase):
     /// with this probability a widening starts from a child's level-1
     /// prefix (fates complete) to look for other moves; drawn before
@@ -539,12 +560,16 @@ pub struct T1Params {
 impl T1Params {
     /// Sink value requests also ask for the declaration's energy: the energy
     /// prior, pi' from energies ([`Self::frac_visits`] 2), root `energy_1n`,
-    /// or `core_pool` energy ordering/screening (`core_pool_ew` / `core_pool_burst_screen`).
+    /// or `core_pool` energy ordering/screening (`core_pool_ew` / `core_pool_ew_rel`
+    /// / `core_pool_burst_screen`).
     pub fn wants_energy(&self) -> bool {
         self.energy_prior
             || self.frac_visits == 2
             || self.energy_1n != 0.0
-            || (self.core_pool && (self.core_pool_ew != 0.0 || self.core_pool_burst_screen > 0))
+            || (self.core_pool
+                && (self.core_pool_ew != 0.0
+                    || self.core_pool_ew_rel != 0.0
+                    || self.core_pool_burst_screen > 0))
     }
 
     /// Whether Phase 1A selection-only sibling repricing is active (`sib_reprice && scale != 0`).
@@ -556,7 +581,7 @@ impl T1Params {
     /// Whether sink value requests under tier-1 node `t` ask for declaration
     /// energy:
     /// - `energy_prior`: needed at all depths.
-    /// - `energy_1n != 0.0` or `core_pool && (core_pool_ew != 0.0 || core_pool_burst_screen > 0)`:
+    /// - `energy_1n != 0.0` or `core_pool && (core_pool_ew != 0.0 || core_pool_ew_rel != 0.0 || core_pool_burst_screen > 0)`:
     ///   needed at root `t == 0` only.
     /// - `frac_visits == 2`: needed at interior depths (`t > 0`), and at root `t == 0` only when
     ///   `fv2_root_energy` (e.g. `latgen` recording `root_value()`/`ne()`), `backup_p == 0.0`
@@ -573,7 +598,9 @@ impl T1Params {
             || (t == 0
                 && (self.energy_1n != 0.0
                     || (self.core_pool
-                        && (self.core_pool_ew != 0.0 || self.core_pool_burst_screen > 0))))
+                        && (self.core_pool_ew != 0.0
+                            || self.core_pool_ew_rel != 0.0
+                            || self.core_pool_burst_screen > 0))))
     }
 }
 
@@ -652,6 +679,8 @@ impl Default for T1Params {
             mutant_fast: false,
             mutant_cap: 0,
             mutant_guide_temp: 0.0,
+            mutant_p_deep: -1.0,
+            mutant_warmup: 0,
             frac_visits: 0,
             frac_temp: 1.0,
             fv2_root_energy: false,
@@ -670,6 +699,10 @@ impl Default for T1Params {
             core_pool_c: 2.5,
             core_pool_burst: 0,
             core_pool_ew: 0.0,
+            core_pool_ew_rel: 0.0,
+            core_pool_revisit_cap: false,
+            core_pool_max_park: 0,
+            core_pool_burst_min_revisits: 0,
             core_pool_burst_screen: 0,
             core_pool_deep_min: 0,
             core_bandit: false,
@@ -1255,7 +1288,6 @@ enum RootEnergyZ {
     Global((f64, f64)),
     ByCore {
         by_core: HashMap<u64, (f64, f64), FixedState>,
-        fallback: Option<(f64, f64)>,
     },
 }
 
@@ -1415,6 +1447,8 @@ struct CorePoolState {
     sinks: HashSet<u32, FixedState>,
     pos: HashMap<(u128, bool), u32, FixedState>,
     widen_parked: usize,
+    /// Widenings dropped by `T1Params::core_pool_max_park` (counted in `known` so `wants_widen` stays bounded).
+    widen_capped: usize,
     burst_to_screen: Vec<(u64, Vec<(u32, (u128, bool))>)>,
     burst_screen_inflight: Vec<BurstScreenBatch>,
     burst_to_eval: Vec<(u32, u64, (u128, bool))>,
@@ -1429,6 +1463,7 @@ impl CorePoolState {
             sinks: HashSet::with_hasher(FixedState::with_seed(0x636f_7265_7369_6e6b)),
             pos: HashMap::with_hasher(FixedState::with_seed(0x636f_7265_706f_7331)),
             widen_parked: 0,
+            widen_capped: 0,
             burst_to_screen: Vec::new(),
             burst_screen_inflight: Vec::new(),
             burst_to_eval: Vec::new(),
@@ -1437,6 +1472,10 @@ impl CorePoolState {
         }
     }
 }
+
+/// Safe floor on within-Core `std_C(v0)` for `T1Params::core_pool_ew_rel` when all
+/// candidates in a Core share identical `v0` (`std_C(v0) == 0.0`).
+const CORE_V0_STD_FLOOR: f64 = 1e-4;
 
 /// Per-Core promotion cap `M_C(N_C) = 2 + ceil(core_pool_c * sqrt(N_C))`.
 #[inline]
@@ -3043,12 +3082,9 @@ impl Tier1 {
                         cache.scaled[idx as usize] = e1n * ((ef - mean) * inv_std);
                     }
                 }
-            } else if let Some((mean, inv_std)) = fallback {
-                cache.active = true;
-                for &(_, idx, ef) in &cache.entries[i..j] {
-                    cache.scaled[idx as usize] = e1n * ((ef - mean) * inv_std);
-                }
             }
+            // When `energy_1n_core` is enabled and a Core has `< 3` active children,
+            // leave bonus at `0.0`: never leak global cross-Core `z_root(E)`.
             i = j;
         }
         self.root_e1n = cache;
@@ -3121,11 +3157,10 @@ impl Tier1 {
                 by_core.insert(ck, (0.0, 0.0));
             }
         }
-        let fallback = self.root_energy_z_stats(focused);
-        if by_core.is_empty() && fallback.is_none() {
+        if by_core.is_empty() {
             RootEnergyZ::None
         } else {
-            RootEnergyZ::ByCore { by_core, fallback }
+            RootEnergyZ::ByCore { by_core }
         }
     }
 
@@ -3136,9 +3171,9 @@ impl Tier1 {
         let Some((mean, inv_std)) = (match z_stats {
             RootEnergyZ::None => None,
             RootEnergyZ::Global(z) => Some(*z),
-            RootEnergyZ::ByCore { by_core, fallback } => {
+            RootEnergyZ::ByCore { by_core } => {
                 let ck = self.nodes[ch as usize].core_key;
-                by_core.get(&ck).copied().or(*fallback)
+                by_core.get(&ck).copied()
             }
         }) else {
             return 0.0;
@@ -5141,13 +5176,13 @@ impl Tier1 {
 
     /// Whether sink value requests under tier-1 node `t` ask for declaration energy:
     /// honors [`T1Params::wants_energy_at`] plus visit-gated interior `CorePool` energy
-    /// when `core_pool && core_pool_ew != 0.0 && core_pool_deep_min > 0`.
+    /// when `core_pool && (core_pool_ew != 0.0 || core_pool_ew_rel != 0.0) && core_pool_deep_min > 0`.
     #[inline]
     pub fn wants_energy_node(&self, t: u32) -> bool {
         self.params.wants_energy_at(t)
             || (t > 0
                 && self.params.core_pool
-                && self.params.core_pool_ew != 0.0
+                && (self.params.core_pool_ew != 0.0 || self.params.core_pool_ew_rel != 0.0)
                 && self.params.core_pool_deep_min > 0
                 && self.nodes[t as usize]
                     .n
@@ -5213,35 +5248,56 @@ impl Tier1 {
             .map_or(0, |p| p.by_core.values().map(Vec::len).sum())
     }
 
-    /// Candidates currently parked in root `CorePool[core_key]`.
-    pub fn core_pool_core_len(&self, core_key: u64) -> usize {
-        self.core_pool
-            .as_ref()
+    /// Candidates currently parked in `CorePool(t)[core_key]`.
+    pub fn core_pool_core_len_at(&self, t: u32, core_key: u64) -> usize {
+        self.core_pool_ref(t)
             .and_then(|p| p.by_core.get(&core_key))
             .map_or(0, Vec::len)
     }
 
-    /// Number of widening-discovered turns currently parked in `CorePool` at node `t`.
+    /// Candidates currently parked in root `CorePool[core_key]`.
+    pub fn core_pool_core_len(&self, core_key: u64) -> usize {
+        self.core_pool_core_len_at(0, core_key)
+    }
+
+    /// Number of widening-discovered turns currently parked or park-capped in `CorePool` at node `t`.
     #[inline]
     fn core_pool_widen_parked_at(&self, t: u32) -> usize {
         if !self.core_pool_active_at(t) {
             return 0;
         }
-        self.core_pool_ref(t).map_or(0, |p| p.widen_parked)
+        self.core_pool_ref(t)
+            .map_or(0, |p| p.widen_parked + p.widen_capped)
     }
 
-    /// Active child count and completed visit sum `N_C` for `core_key` under node `t`.
-    fn node_core_counts(&self, t: u32, core_key: u64) -> (usize, u32) {
+    /// Active child count, completed visit sum `N_C`, and revisit sum
+    /// `R_C = sum(done_n.saturating_sub(1))` for `core_key` under node `t`.
+    fn node_core_stats(&self, t: u32, core_key: u64) -> (usize, u32, u32) {
         let mut cnt = 0usize;
         let mut n_c = 0u32;
+        let mut r_c = 0u32;
         for &c in &self.nodes[t as usize].children {
             let cn = &self.nodes[c as usize];
             if cn.core_key == core_key {
+                let done_n = cn.n.saturating_sub(cn.inflight);
                 cnt += 1;
-                n_c += cn.n.saturating_sub(cn.inflight);
+                n_c += done_n;
+                r_c += done_n.saturating_sub(1);
             }
         }
-        (cnt, n_c)
+        (cnt, n_c, r_c)
+    }
+
+    /// Active-width cap `M_C` for a Core with completed visits `n_c` and revisits `r_c`.
+    /// Floor is always `>= 2` active reps per Core (`2 + ceil(cpcs * sqrt(metric))`).
+    #[inline]
+    fn core_pool_cap_for(&self, n_c: u32, r_c: u32) -> usize {
+        let metric = if self.params.core_pool_revisit_cap {
+            r_c
+        } else {
+            n_c
+        };
+        core_pool_cap(self.params.core_pool_c, metric)
     }
 
     /// Post-turn dedup key respecting `T1Params::ply_dedup`.
@@ -5345,6 +5401,13 @@ impl Tier1 {
 
     /// Park a candidate turn in `CorePool` at tier-1 node `t` outside `nodes[t].children`.
     fn core_pool_park_at(&mut self, t: u32, cand: CorePoolCand) {
+        let max_park = self.params.core_pool_max_park as usize;
+        if max_park > 0 && self.core_pool_core_len_at(t, cand.core_key) >= max_park {
+            if cand.from_widen {
+                self.core_pool_or_insert(t).widen_capped += 1;
+            }
+            return;
+        }
         let pool = self.core_pool_or_insert(t);
         pool.sinks.insert(cand.sink);
         pool.pos.insert(cand.pos_key, cand.sink);
@@ -5412,26 +5475,97 @@ impl Tier1 {
         (std >= 1e-6 && std.is_finite()).then_some((mean, 1.0 / std))
     }
 
+    /// Within-Core standard deviation `std_C(v0)` at tier-1 node `t` over the union
+    /// of active children in `core_key` and candidates parked in `CorePool(t)[core_key]`
+    /// (deduplicated by `sink` when `sink != NONE`). Returns `None` if fewer than 2
+    /// finite `v0` values exist; applies [`CORE_V0_STD_FLOOR`] when `std_C(v0) == 0.0`
+    /// so `core_pool_ew_rel` safely breaks exact `v0` ties using `z_C(E)`.
+    fn core_v0_std_at(&self, t: u32, core_key: u64) -> Option<f64> {
+        let l = self.nodes[t as usize].lattice.as_ref();
+        let mut seen: HashSet<u32, FixedState> =
+            HashSet::with_hasher(FixedState::with_seed(0x636f_7265_7630_7331));
+        let mut vals: Vec<f64> = Vec::new();
+        for &c in &self.nodes[t as usize].children {
+            let cn = &self.nodes[c as usize];
+            if cn.core_key != core_key {
+                continue;
+            }
+            if cn.sink != NONE && !seen.insert(cn.sink) {
+                continue;
+            }
+            let v0 = cn
+                .log
+                .first()
+                .map(|e| 1.0 - f64::from(e.1))
+                .or_else(|| {
+                    l.and_then(|lat| lat.nodes.get(cn.sink as usize))
+                        .and_then(|nd| nd.value)
+                        .map(f64::from)
+                });
+            if let Some(v) = v0.filter(|v| v.is_finite()) {
+                vals.push(v);
+            }
+        }
+        if let Some(cands) = self
+            .core_pool_ref(t)
+            .and_then(|p| p.by_core.get(&core_key))
+        {
+            for cand in cands {
+                if cand.sink != NONE && !seen.insert(cand.sink) {
+                    continue;
+                }
+                let v = f64::from(cand.v0);
+                if v.is_finite() {
+                    vals.push(v);
+                }
+            }
+        }
+        if vals.len() < 2 {
+            return None;
+        }
+        let n = vals.len() as f64;
+        let mean = vals.iter().sum::<f64>() / n;
+        let var_sum: f64 = vals.iter().map(|&x| (x - mean) * (x - mean)).sum();
+        let std = (var_sum / n).sqrt();
+        Some(if std.is_finite() {
+            std.max(CORE_V0_STD_FLOOR)
+        } else {
+            CORE_V0_STD_FLOOR
+        })
+    }
+
     /// Pop the highest-scoring candidate from `CorePool(t)[core_key]` (by `v0`,
+    /// `v0 + core_pool_ew_rel * std_C(v0) * z_C(E)` when `core_pool_ew_rel != 0.0`,
     /// or `v0 + w * z_C(E)` when `core_pool_ew` / `energy_1n` / `energy_prior`
-    /// is enabled, preferring within-Core z-score over `(active in C ∪ pool[C])`
-    /// whenever `cnt >= 3`, falling back to node-wide z-score when `< 3`).
+    /// is enabled).
     fn core_pool_pop_best_at(&mut self, t: u32, core_key: u64) -> Option<CorePoolCand> {
-        let e_weight = if self.params.core_pool_ew != 0.0 {
-            f64::from(self.params.core_pool_ew)
-        } else if t == 0 && self.params.energy_1n != 0.0 {
-            f64::from(self.params.energy_1n)
-        } else if self.params.energy_prior {
-            0.02
+        let (e_weight, z_stats) = if self.params.core_pool_ew_rel != 0.0 {
+            let std_v0 = self.core_v0_std_at(t, core_key).unwrap_or(0.0);
+            let w = f64::from(self.params.core_pool_ew_rel) * std_v0;
+            let zs = if w != 0.0 {
+                self.core_energy_z_stats_at(t, core_key, 2)
+            } else {
+                None
+            };
+            (w, zs)
         } else {
-            0.0
-        };
-        let z_stats = if e_weight != 0.0 {
-            self.core_energy_z_stats_at(t, core_key, 3)
-                .or_else(|| self.node_energy_z_stats(t, false))
-                .or_else(|| self.core_energy_z_stats_at(t, core_key, 2))
-        } else {
-            None
+            let w = if self.params.core_pool_ew != 0.0 {
+                f64::from(self.params.core_pool_ew)
+            } else if t == 0 && self.params.energy_1n != 0.0 {
+                f64::from(self.params.energy_1n)
+            } else if self.params.energy_prior {
+                0.02
+            } else {
+                0.0
+            };
+            let zs = if w != 0.0 {
+                self.core_energy_z_stats_at(t, core_key, 3)
+                    .or_else(|| self.node_energy_z_stats(t, false))
+                    .or_else(|| self.core_energy_z_stats_at(t, core_key, 2))
+            } else {
+                None
+            };
+            (w, zs)
         };
         let pool = if t == 0 {
             self.core_pool.as_mut()?
@@ -5496,8 +5630,9 @@ impl Tier1 {
     }
 
     /// If any Core `C` at tier-1 node `t` has a ready candidate in `CorePool(t)[C]`
-    /// and fewer active children than `M_C(N_C) = 2 + ceil(core_pool_c * sqrt(N_C))`,
-    /// pop the best candidate from the highest-visit eligible Core for promotion.
+    /// and fewer active children than `M_C` (`2 + ceil(core_pool_c * sqrt(N_C))` or
+    /// `2 + ceil(core_pool_c * sqrt(R_C))` when `core_pool_revisit_cap` is set),
+    /// pop the best candidate from the highest-priority eligible Core for promotion.
     fn try_promote_core_pool_at(&mut self, t: u32) -> Option<CorePoolCand> {
         if !self.core_pool_active_at(t) {
             return None;
@@ -5506,33 +5641,38 @@ impl Tier1 {
         if pool.by_core.is_empty() {
             return None;
         }
-        let mut stats: HashMap<u64, (usize, u32), FixedState> =
+        let mut stats: HashMap<u64, (usize, u32, u32), FixedState> =
             HashMap::with_hasher(FixedState::with_seed(0x6370_726f_6d6f_7465));
         for &c in &self.nodes[t as usize].children {
             let cn = &self.nodes[c as usize];
             let done_n = cn.n.saturating_sub(cn.inflight);
-            let e = stats.entry(cn.core_key).or_insert((0, 0));
+            let e = stats.entry(cn.core_key).or_insert((0, 0, 0));
             e.0 += 1;
             e.1 += done_n;
+            e.2 += done_n.saturating_sub(1);
         }
-        let mut best_core: Option<(u32, u64)> = None;
+        let use_r = self.params.core_pool_revisit_cap;
+        let mut best_core: Option<(u32, u32, u64)> = None;
         for (&ck, cands) in &pool.by_core {
             if cands.is_empty() {
                 continue;
             }
-            let (cnt_c, n_c) = stats.get(&ck).copied().unwrap_or((0, 0));
-            let cap_c = core_pool_cap(self.params.core_pool_c, n_c);
+            let (cnt_c, n_c, r_c) = stats.get(&ck).copied().unwrap_or((0, 0, 0));
+            let cap_c = self.core_pool_cap_for(n_c, r_c);
             if cnt_c < cap_c {
+                let pri = if use_r { r_c } else { n_c };
                 let take = match best_core {
                     None => true,
-                    Some((bn, bck)) => n_c > bn || (n_c == bn && ck < bck),
+                    Some((bp, bn, bck)) => {
+                        pri > bp || (pri == bp && (n_c > bn || (n_c == bn && ck < bck)))
+                    }
                 };
                 if take {
-                    best_core = Some((n_c, ck));
+                    best_core = Some((pri, n_c, ck));
                 }
             }
         }
-        let (_, ck) = best_core?;
+        let (_, _, ck) = best_core?;
         let cand = self.core_pool_pop_best_at(t, ck)?;
         self.stats.core_pool_promoted += 1;
         if t > 0 {
@@ -5542,7 +5682,8 @@ impl Tier1 {
     }
 
     /// Queue a check-free followup burst into `CorePool[C]` when `core_pool_burst > 0`
-    /// and a root Core reaches a visit milestone.
+    /// and a root Core reaches a visit (or revisit, under `core_pool_burst_min_revisits > 0`)
+    /// milestone.
     fn maybe_queue_core_pool_burst(&mut self) {
         let count = self.params.core_pool_burst as usize;
         if !self.params.core_pool
@@ -5554,8 +5695,8 @@ impl Tier1 {
         {
             return;
         }
-        // Track (n_c, best_q, best_sink) per Core.
-        let mut cores: HashMap<u64, (u32, f64, u32), FixedState> =
+        // Track (n_c, r_c, best_q, best_sink) per Core.
+        let mut cores: HashMap<u64, (u32, u32, f64, u32), FixedState> =
             HashMap::with_hasher(FixedState::with_seed(0x6362_7572_7374_3131));
         for &c in &self.nodes[0].children {
             let cn = &self.nodes[c as usize];
@@ -5566,33 +5707,42 @@ impl Tier1 {
             let q_root = 1.0 - cn.q();
             let e = cores
                 .entry(cn.core_key)
-                .or_insert((0, f64::NEG_INFINITY, NONE));
+                .or_insert((0, 0, f64::NEG_INFINITY, NONE));
             e.0 += done_n;
-            if q_root > e.1 {
-                e.1 = q_root;
-                e.2 = cn.sink;
+            e.1 += done_n.saturating_sub(1);
+            if q_root > e.2 {
+                e.2 = q_root;
+                e.3 = cn.sink;
             }
         }
+        let min_r = self.params.core_pool_burst_min_revisits;
+        let max_park = self.params.core_pool_max_park as usize;
         let mut to_burst: Vec<(u64, u32, u32)> = Vec::new();
-        for (&ck, &(n_c, _, src_sink)) in &cores {
-            if src_sink == NONE || n_c < 4 {
+        for (&ck, &(n_c, r_c, _, src_sink)) in &cores {
+            let metric = if min_r > 0 { r_c } else { n_c };
+            let thresh = if min_r > 0 { min_r } else { 4 };
+            if src_sink == NONE || metric < thresh {
                 continue;
             }
-            let (prev_n, pool_empty, has_inflight_burst) =
-                self.core_pool.as_ref().map_or((0, true, false), |p| {
+            let (prev_m, parked_len, has_inflight_burst) =
+                self.core_pool.as_ref().map_or((0, 0, false), |p| {
                     (
                         p.burst_done.get(&ck).copied().unwrap_or(0),
-                        p.by_core.get(&ck).map_or(true, Vec::is_empty),
+                        p.by_core.get(&ck).map_or(0, Vec::len),
                         p.burst_to_screen.iter().any(|(c, _)| *c == ck)
                             || p.burst_screen_inflight.iter().any(|b| b.core_key == ck)
                             || p.burst_to_eval.iter().any(|&(_, c, _)| c == ck)
                             || p.burst_inflight.iter().any(|&(_, c, _)| c == ck),
                     )
                 });
+            if max_park > 0 && parked_len >= max_park {
+                continue;
+            }
+            let pool_empty = parked_len == 0;
             let due = !has_inflight_burst
-                && (prev_n == 0 || (pool_empty && n_c >= prev_n.saturating_mul(4)));
+                && (prev_m == 0 || (pool_empty && metric >= prev_m.saturating_mul(4)));
             if due {
-                to_burst.push((ck, n_c, src_sink));
+                to_burst.push((ck, metric, src_sink));
             }
         }
         if to_burst.is_empty() {
@@ -5791,10 +5941,10 @@ impl Tier1 {
                         }
                     }
                     if let Some(pool) = self.core_pool.as_mut() {
-                        pool.by_core
-                            .entry(core.core_key)
-                            .or_default()
-                            .push(CorePoolCand {
+                        let max_park = self.params.core_pool_max_park as usize;
+                        let cands = pool.by_core.entry(core.core_key).or_default();
+                        if max_park == 0 || cands.len() < max_park {
+                            cands.push(CorePoolCand {
                                 sink,
                                 v0,
                                 energy: en_opt,
@@ -5805,7 +5955,13 @@ impl Tier1 {
                                 pos_key: pk,
                                 from_widen: false,
                             });
-                        self.stats.core_pool_parked += 1;
+                            self.stats.core_pool_parked += 1;
+                        } else {
+                            pool.sinks.remove(&sink);
+                            if pool.pos.get(&pk).copied() == Some(sink) {
+                                pool.pos.remove(&pk);
+                            }
+                        }
                     }
                     continue;
                 }
@@ -5887,10 +6043,10 @@ impl Tier1 {
                 continue;
             }
             if let Some(pool) = self.core_pool.as_mut() {
-                pool.by_core
-                    .entry(core.core_key)
-                    .or_default()
-                    .push(CorePoolCand {
+                let max_park = self.params.core_pool_max_park as usize;
+                let cands = pool.by_core.entry(core.core_key).or_default();
+                if max_park == 0 || cands.len() < max_park {
+                    cands.push(CorePoolCand {
                         sink,
                         v0,
                         energy,
@@ -5901,7 +6057,13 @@ impl Tier1 {
                         pos_key: pk,
                         from_widen: false,
                     });
-                self.stats.core_pool_parked += 1;
+                    self.stats.core_pool_parked += 1;
+                } else {
+                    pool.sinks.remove(&sink);
+                    if pool.pos.get(&pk).copied() == Some(sink) {
+                        pool.pos.remove(&pk);
+                    }
+                }
             }
         }
         if !still_inflight.is_empty() {
@@ -6458,6 +6620,31 @@ impl Tier1 {
                         return Ok(Need1::Expand { t: wt, n });
                     }
                     Need::Value(n) => {
+                        if self.params.core_pool_max_park > 0 && self.core_pool_active_at(wt) {
+                            let core_key = self.lattice(wt).sink_core_info(&cur.path, n).core_key;
+                            let (cnt_c, n_c, r_c) = self.node_core_stats(wt, core_key);
+                            let cap_c = self.core_pool_cap_for(n_c, r_c);
+                            let parked_c = self.core_pool_core_len_at(wt, core_key);
+                            if cnt_c >= cap_c && parked_c >= self.params.core_pool_max_park as usize
+                            {
+                                let (wt, mut cur, _) = vis.widen.take().expect("widening");
+                                let exhausted = {
+                                    let l =
+                                        self.nodes[wt as usize].lattice.as_mut().expect("lattice");
+                                    l.nodes[n as usize].busy = false;
+                                    l.abandon(&mut cur);
+                                    self.params.t2_take && l.take(n)?
+                                };
+                                if exhausted {
+                                    self.nodes[wt as usize].widen_done = true;
+                                }
+                                self.nodes[wt as usize].widening -= 1;
+                                self.core_pool_or_insert(wt).widen_capped += 1;
+                                vis.trace.clear();
+                                vis.aborted_at = wt;
+                                continue;
+                            }
+                        }
                         // Tier-1 NNUE hybrid (2026-11-04): the new turn's value from the CPU leaf net, no trunk; the
                         // trunk is computed in the first tier-2 call of the turn's lattice, if one is ever built.
                         if t1_nnue_on() {
@@ -6721,8 +6908,8 @@ impl Tier1 {
                             vis.widen = None;
                             self.nodes[wt as usize].widening -= 1;
                             if self.core_pool_active_at(wt) {
-                                let (cnt_c, n_c) = self.node_core_counts(wt, core.core_key);
-                                let cap_c = core_pool_cap(self.params.core_pool_c, n_c);
+                                let (cnt_c, n_c, r_c) = self.node_core_stats(wt, core.core_key);
+                                let cap_c = self.core_pool_cap_for(n_c, r_c);
                                 if cnt_c >= cap_c {
                                     let pk = pos_key.unwrap_or_else(|| {
                                         let to = self.lattice(wt).nodes[sink as usize].state();
@@ -6939,7 +7126,7 @@ impl Tier1 {
                 // rp first (its share of widenings is unchanged, user
                 // 2026-10-25); the frontier replaces only root starts.
                 let mut chosen = None;
-                if self.params.mutant_p > 0.0 && free {
+                if self.mutant_p_at(t) > 0.0 && free {
                     if let Some(x) = self.mutant_start(t)? {
                         chosen = Some(x);
                         self.stats.widen_mutant += 1;
@@ -6978,7 +7165,13 @@ impl Tier1 {
                 && !self.lattice_full(t)
             {
                 let free = !(t == 0 && (self.root_at != 0 || self.focus != NONE));
+                let mut_blocked = (t > 0 && self.params.mutant_p_deep == 0.0)
+                    || (t == 0
+                        && self.params.mutant_warmup > 0
+                        && self.nodes[0].children.len() + self.core_pool_widen_parked_at(0)
+                            < self.params.mutant_warmup as usize);
                 if free
+                    && !mut_blocked
                     && self.params.mutant_fast
                     && self.params.mutant_cap > 0
                     && self.nodes[t as usize].widening < self.params.mutant_cap
@@ -8141,12 +8334,30 @@ impl Tier1 {
     /// [`T1Params::mutant_p`]: the lattice node one commitment short of a
     /// child's turn (child by Thompson draw, the dropped variable at random;
     /// a few tries), or None.
+    /// Effective mutant probability at tier-1 node `t`, respecting `mutant_p_deep`
+    /// (`t > 0`) and `mutant_warmup` (`t == 0`).
+    #[inline]
+    fn mutant_p_at(&self, t: u32) -> f32 {
+        if t == 0 && self.params.mutant_warmup > 0 {
+            let known = self.nodes[0].children.len() + self.core_pool_widen_parked_at(0);
+            if known < self.params.mutant_warmup as usize {
+                return 0.0;
+            }
+        }
+        if t > 0 && self.params.mutant_p_deep >= 0.0 {
+            self.params.mutant_p_deep
+        } else {
+            self.params.mutant_p
+        }
+    }
+
     fn mutant_start(&mut self, t: u32) -> Result<Option<u32>> {
         self.mutant_start_inner(t, true)
     }
 
     fn mutant_start_inner(&mut self, t: u32, check_p: bool) -> Result<Option<u32>> {
-        if check_p && self.rng.gen::<f32>() >= self.params.mutant_p {
+        let mp = self.mutant_p_at(t);
+        if check_p && self.rng.gen::<f32>() >= mp {
             return Ok(None);
         }
         if self.nodes[t as usize].children.is_empty() || self.nodes[t as usize].lattice.is_none() {
@@ -13916,7 +14127,7 @@ mod tests {
 
     /// Verify `RootEnergyCache` (`ensure_root_e1n` + `root_e1n_bonus`) matches uncached
     /// `root_energy_z` + `root_energy_bonus` bit-for-bit across global and within-Core modes,
-    /// constant-energy Cores (`cnt >= 3` -> `0.0`), small Cores (`cnt < 3` -> fallback),
+    /// constant-energy Cores (`cnt >= 3` -> `0.0`), small Cores (`cnt < 3` -> `0.0`, no cross-Core leak),
     /// `feed_energy` invalidation via `Lattice::energy_gen`, focus switches, and `reroot`.
     #[test]
     fn root_e1n_cache_bit_exact_parity() {
@@ -13973,9 +14184,9 @@ mod tests {
                 t.lattice_mut(0).feed_energy(sink, e);
             }
             check(&mut t, false);
-            // Constant-energy Core (>=3) must yield 0.0 when `e1nc=true`.
+            // Constant-energy Core (>=3) and small Cores (<3) must yield 0.0 when `e1nc=true`.
             if e1nc {
-                for i in 0..3 {
+                for i in 0..5 {
                     assert_eq!(t.root_e1n_bonus(i, kids[i]), 0.0);
                 }
             }
@@ -13993,6 +14204,378 @@ mod tests {
             t.run_inflight(&HashLatticeEval, 24, 4).unwrap();
             check(&mut t, false);
         }
+    }
+
+    /// Bug fix #1: under `energy_1n_core` (`e1nc=1`), Cores with `< 3` active children
+    /// (both 1-child and 2-child Cores) must receive exact `0.0` energy bonus — NEVER
+    /// falling back to global cross-Core `z_root(E)` — while Cores with `>= 3` active
+    /// children still get within-Core `z_C(E)`.
+    #[test]
+    fn tier1_e1n_core_no_cross_core_fallback() {
+        let mut rng = ChaCha8Rng::seed_from_u64(6601);
+        let pos = random_opening(10, 1.0884, &mut rng).0;
+        let mut te = Tier1::new(
+            StepState::begin(&pos, 7),
+            T1Params {
+                pw_c: 8.0,
+                pw_alpha: 0.5,
+                backup_p: 16.0,
+                value_prior_tau: 100.0,
+                energy_1n: 0.03,
+                energy_1n_core: true,
+                ..T1Params::default()
+            },
+        );
+        te.run(&HashLatticeEval, 60).unwrap();
+        assert!(te.nodes[0].children.len() >= 8);
+        let kids: Vec<u32> = te.nodes[0].children[..8].to_vec();
+        te.nodes[0].children.truncate(8);
+        // Core 0xA1: 1 active child (len < 3) with extreme energy +50.0.
+        // Core 0xB2: 2 active children (len < 3) with energies +10.0, -10.0.
+        // Core 0xC3: 3 active children (len == 3) with tight energies {1.1, 1.0, 0.9}.
+        // Core 0xD4: 2 decoy children (len < 3) with energies +100.0, -100.0.
+        let specs = [
+            (kids[0], 0xA1u64, 0.49f64, 50.0f32),
+            (kids[1], 0xB2u64, 0.50f64, 10.0f32),
+            (kids[2], 0xB2u64, 0.48f64, -10.0f32),
+            (kids[3], 0xC3u64, 0.48f64, 1.1f32),
+            (kids[4], 0xC3u64, 0.50f64, 1.0f32),
+            (kids[5], 0xC3u64, 0.45f64, 0.9f32),
+            (kids[6], 0xD4u64, 0.80f64, 100.0f32),
+            (kids[7], 0xD4u64, 0.80f64, -100.0f32),
+        ];
+        for (idx, &(c, ck, q_child, en)) in specs.iter().enumerate() {
+            let cn = &mut te.nodes[c as usize];
+            cn.child_idx = idx as u32;
+            cn.n = 1;
+            cn.w = q_child;
+            cn.pm = None;
+            cn.inflight = 0;
+            cn.core_key = ck;
+            let s = cn.sink;
+            te.lattice_mut(0).nodes[s as usize].value = Some(0.5);
+            te.lattice_mut(0).feed_energy(s, en);
+        }
+        te.nodes[0].n = 9;
+        te.nodes[0].cache = None;
+
+        // Under e1nc=true: 1-child (0xA1) and 2-child (0xB2, 0xD4) Cores MUST get exact 0.0!
+        te.params.energy_1n_core = true;
+        te.ensure_root_e1n(false);
+        assert_eq!(te.root_e1n_bonus(0, kids[0]), 0.0, "1-child Core must get 0.0");
+        assert_eq!(te.root_e1n_bonus(1, kids[1]), 0.0, "2-child Core kid 0 must get 0.0");
+        assert_eq!(te.root_e1n_bonus(2, kids[2]), 0.0, "2-child Core kid 1 must get 0.0");
+        assert_eq!(te.root_e1n_bonus(6, kids[6]), 0.0, "2-child decoy Core kid 0 must get 0.0");
+        assert_eq!(te.root_e1n_bonus(7, kids[7]), 0.0, "2-child decoy Core kid 1 must get 0.0");
+        // 3-child Core (0xC3) MUST still get non-zero within-Core z_C(E).
+        assert!(
+            te.root_e1n_bonus(3, kids[3]) > 0.03,
+            "3-child Core top-E kid must get positive within-Core bonus"
+        );
+        assert!(
+            te.root_e1n_bonus(5, kids[5]) < -0.03,
+            "3-child Core low-E kid must get negative within-Core bonus"
+        );
+        assert_eq!(
+            te.select(0),
+            Some(kids[3]),
+            "within-Core bonus must elevate 0xC3 top-E kid without cross-Core leak to 0xA1"
+        );
+
+        // Contrast: global e1nc=false DOES apply cross-Core z_root(E) to 1-child Core 0xA1.
+        te.params.energy_1n_core = false;
+        te.ensure_root_e1n(false);
+        assert!(
+            te.root_e1n_bonus(0, kids[0]) > 0.0,
+            "global e1nc=false must give positive z_root(E) to E=+50 kid"
+        );
+    }
+
+    /// Fix #2: self-calibrating within-Core energy bonus (`core_pool_ew_rel`):
+    /// - requests energy via `wants_energy` / `wants_energy_at` / `wants_energy_node`
+    /// - is strictly invariant to within-Core `v0` scale shifts (unlike fixed `core_pool_ew`)
+    /// - is immune to extreme cross-Core decoy energies
+    /// - guards `std_C(v0) == 0.0` cleanly with `CORE_V0_STD_FLOOR` (no NaN, breaks ties by E).
+    #[test]
+    fn tier1_core_pool_ew_rel_scale_invariance_and_zero_std_guard() {
+        let mut rng = ChaCha8Rng::seed_from_u64(6602);
+        let pos = random_opening(8, 1.0884, &mut rng).0;
+        let st = StepState::begin(&pos, 11);
+
+        let p_rel = T1Params {
+            core_pool: true,
+            core_pool_ew_rel: 0.5,
+            core_pool_deep_min: 5,
+            ..T1Params::default()
+        };
+        assert!(p_rel.wants_energy());
+        assert!(p_rel.wants_energy_at(0));
+        assert!(!p_rel.wants_energy_at(1));
+
+        // Build a base tree with extreme cross-Core decoys in root children (Core 0xD0).
+        let mut t_base = Tier1::new(
+            st.clone(),
+            T1Params {
+                pw_c: 4.0,
+                pw_alpha: 0.5,
+                core_pool: true,
+                core_pool_ew_rel: 1.5,
+                ..T1Params::default()
+            },
+        );
+        t_base.run(&HashLatticeEval, 20).unwrap();
+        assert!(t_base.nodes[0].children.len() >= 2);
+        let decoy_kids = t_base.nodes[0].children.clone();
+        for (i, ch) in decoy_kids.into_iter().enumerate() {
+            t_base.nodes[ch as usize].core_key = 0xD0;
+            let s = t_base.nodes[ch as usize].sink;
+            let decoy_e = if i % 2 == 0 { 100.0 } else { -100.0 };
+            t_base.lattice_mut(0).feed_energy(s, decoy_e);
+        }
+
+        // Scale invariance test: v0 = [0.5 + d, 0.5, 0.5 - d] with E = [-1.0, 0.0, +1.0].
+        // std_C(v0) = sqrt(2/3) * d, z_C(E) = [-sqrt(3/2), 0, +sqrt(3/2)], so
+        // std_C(v0) * z_C(E) = [-d, 0, +d] EXACTLY!
+        // Thus cpew_rel = 1.5 flips order to sink 3 (score 0.5 + 0.5d > 0.5 - 0.5d)
+        // while cpew_rel = 0.5 keeps sink 1 (score 0.5 + 0.5d > 0.5 - 0.5d) for ALL d!
+        for d in [0.05f32, 0.005f32] {
+            for (ew_rel, want_sink) in [(1.5f32, 3003u32), (0.5f32, 3001u32)] {
+                t_base.params.core_pool_ew_rel = ew_rel;
+                t_base.core_pool = None;
+                let items = [
+                    (3001u32, 0.50 + d, -1.0f32),
+                    (3002u32, 0.50, 0.0f32),
+                    (3003u32, 0.50 - d, 1.0f32),
+                ];
+                for (sink, v0, en) in items {
+                    t_base.core_pool_park(CorePoolCand {
+                        sink,
+                        v0,
+                        energy: Some(en),
+                        prefix: [NONE; 3],
+                        core_key: 0xE1,
+                        fates_key: 0xE1,
+                        core_v2: None,
+                        pos_key: (u128::from(sink), false),
+                        from_widen: false,
+                    });
+                }
+                let popped = t_base.core_pool_pop_best(0xE1).expect("pop");
+                assert_eq!(
+                    popped.sink, want_sink,
+                    "d={d} cpew_rel={ew_rel}: expected sink {want_sink}, got {}",
+                    popped.sink
+                );
+            }
+        }
+
+        // Zero-std guard: identical v0 = 0.50 across all candidates in Core 0xE2 must not NaN
+        // and must break ties cleanly by highest within-Core energy.
+        t_base.params.core_pool_ew_rel = 0.5;
+        t_base.core_pool = None;
+        for (sink, en) in [(4001u32, 0.1f32), (4002, 0.9), (4003, 0.5)] {
+            t_base.core_pool_park(CorePoolCand {
+                sink,
+                v0: 0.50,
+                energy: Some(en),
+                prefix: [NONE; 3],
+                core_key: 0xE2,
+                fates_key: 0xE2,
+                core_v2: None,
+                pos_key: (u128::from(sink), false),
+                from_widen: false,
+            });
+        }
+        let tie_pop = t_base.core_pool_pop_best(0xE2).expect("tie pop");
+        assert_eq!(tie_pop.sink, 4002, "zero std_C(v0) guard must break ties by highest E");
+    }
+
+    /// Fix #4: revisit-gated CorePool (`cprcap`), per-Core park cap (`cpmaxpark`),
+    /// revisit-gated burst (`cpbmin`), interior mutant override (`mutd`), and root
+    /// mutant warmup (`mutw`), plus default backward-compatibility checks.
+    #[test]
+    fn tier1_core_pool_revisit_cap_max_park_burst_and_mutant_controls() {
+        let mut rng = ChaCha8Rng::seed_from_u64(6604);
+        let pos = random_opening(10, 1.0884, &mut rng).0;
+        let st = StepState::begin(&pos, 19);
+
+        // 1. Revisit-gated CorePool cap (`cprcap=1`): floor >= 2 active reps when R_C == 0,
+        //    promotes best parked candidate once R_C >= 1.
+        let mut t = Tier1::new(
+            st.clone(),
+            T1Params {
+                pw_c: 6.0,
+                pw_alpha: 0.5,
+                core_pool: true,
+                core_pool_c: 2.5,
+                core_pool_revisit_cap: true,
+                ..T1Params::default()
+            },
+        );
+        t.run(&HashLatticeEval, 24).unwrap();
+        assert!(t.nodes[0].children.len() >= 2);
+        // Set first 2 children to Core 0x55 with done_n = 1 -> N_C = 2, R_C = 0.
+        let c0 = t.nodes[0].children[0];
+        let c1 = t.nodes[0].children[1];
+        t.nodes[0].children.truncate(2);
+        for &c in &[c0, c1] {
+            t.nodes[c as usize].core_key = 0x55;
+            t.nodes[c as usize].n = 1;
+            t.nodes[c as usize].inflight = 0;
+        }
+        let (cnt_c, n_c, r_c) = t.node_core_stats(0, 0x55);
+        assert_eq!((cnt_c, n_c, r_c), (2, 2, 0));
+        assert_eq!(t.core_pool_cap_for(n_c, r_c), 2, "cprcap=1 at R_C=0 must have floor=2");
+        t.params.core_pool_revisit_cap = false;
+        assert_eq!(
+            t.core_pool_cap_for(n_c, r_c),
+            core_pool_cap(2.5, 2),
+            "default cprcap=0 must use N_C"
+        );
+        t.params.core_pool_revisit_cap = true;
+
+        // Park 2 candidates in Core 0x55; at R_C == 0 (cnt=2 == cap=2), nothing promotes yet.
+        t.core_pool = None;
+        for (sink, v0) in [(5001u32, 0.40f32), (5002, 0.75)] {
+            t.core_pool_park(CorePoolCand {
+                sink,
+                v0,
+                energy: None,
+                prefix: [NONE; 3],
+                core_key: 0x55,
+                fates_key: 0x55,
+                core_v2: None,
+                pos_key: (u128::from(sink), false),
+                from_widen: true,
+            });
+        }
+        assert!(
+            t.try_promote_core_pool_at(0).is_none(),
+            "must not promote above floor=2 while R_C == 0"
+        );
+        // One revisit on c0 -> R_C = 1 -> cap rises to 2 + ceil(2.5*1) = 5 -> best v0 promotes!
+        t.nodes[c0 as usize].n = 2;
+        let promoted = t.try_promote_core_pool_at(0).expect("promote at R_C=1");
+        assert_eq!(promoted.sink, 5002, "must promote best-v0 parked candidate");
+
+        // 2. Per-Core park cap (`cpmaxpark`) bounds CorePool[C].len() and preserves invariants.
+        let mut t_cap = Tier1::new(
+            st.clone(),
+            T1Params {
+                pw_c: 8.0,
+                pw_alpha: 0.5,
+                combat_split: true,
+                core_pool: true,
+                core_pool_c: 1.0,
+                core_pool_revisit_cap: true,
+                core_pool_max_park: 2,
+                mutant_p: 0.5,
+                mutant_fast: true,
+                fmut_followup: true,
+                ..T1Params::default()
+            },
+        );
+        t_cap.run_inflight(&HashLatticeEval, 80, 4).unwrap();
+        assert_tier1_tree_invariants(&t_cap, 80, "cprcap + cpmaxpark=2");
+        if let Some(pool) = t_cap.core_pool.as_ref() {
+            for (&ck, cands) in &pool.by_core {
+                assert!(
+                    cands.len() <= 2,
+                    "Core {ck:#x} parked {} > cpmaxpark=2",
+                    cands.len()
+                );
+            }
+        }
+
+        // 3. Burst min revisits (`cpbmin`): 4 unvisited (n=1) kids => N_C=4, R_C=0.
+        let mut t_burst = Tier1::new(
+            st.clone(),
+            T1Params {
+                pw_c: 6.0,
+                pw_alpha: 0.5,
+                combat_split: true,
+                core_pool: true,
+                core_pool_burst: 6,
+                core_pool_burst_min_revisits: 2,
+                ..T1Params::default()
+            },
+        );
+        t_burst.run(&HashLatticeEval, 30).unwrap();
+        assert!(t_burst.nodes[0].children.len() >= 4);
+        t_burst.nodes[0].children.truncate(4);
+        let kids4: Vec<u32> = t_burst.nodes[0].children.clone();
+        for &c in &kids4 {
+            t_burst.nodes[c as usize].core_key = 0x77;
+            t_burst.nodes[c as usize].n = 1;
+            t_burst.nodes[c as usize].inflight = 0;
+        }
+        t_burst.core_pool = None;
+        t_burst.stats.core_pool_burst = 0;
+        // R_C == 0 < cpbmin=2 -> must NOT fire burst!
+        t_burst.maybe_queue_core_pool_burst();
+        assert_eq!(t_burst.stats.core_pool_burst, 0, "R_C=0 < cpbmin=2 must not burst");
+        // R_C == 1 < cpbmin=2 -> still must NOT fire burst!
+        t_burst.nodes[kids4[0] as usize].n = 2;
+        t_burst.maybe_queue_core_pool_burst();
+        assert_eq!(t_burst.stats.core_pool_burst, 0, "R_C=1 < cpbmin=2 must not burst");
+        // R_C == 2 >= cpbmin=2 -> bursts (or records burst_done even if 0 unique edits)!
+        t_burst.nodes[kids4[1] as usize].n = 2;
+        t_burst.maybe_queue_core_pool_burst();
+        assert_eq!(
+            t_burst
+                .core_pool
+                .as_ref()
+                .and_then(|p| p.burst_done.get(&0x77))
+                .copied(),
+            Some(2),
+            "R_C=2 >= cpbmin=2 must fire burst and record milestone 2"
+        );
+        // Legacy cpbmin == 0 with N_C=4, R_C=0 MUST fire burst as before.
+        t_burst.params.core_pool_burst_min_revisits = 0;
+        for &c in &kids4 {
+            t_burst.nodes[c as usize].n = 1;
+        }
+        t_burst.core_pool = None;
+        t_burst.maybe_queue_core_pool_burst();
+        assert_eq!(
+            t_burst
+                .core_pool
+                .as_ref()
+                .and_then(|p| p.burst_done.get(&0x77))
+                .copied(),
+            Some(4),
+            "legacy cpbmin=0 must fire burst at N_C=4 even when R_C=0"
+        );
+
+        // 4. Interior mutant override (`mutd`) and root warmup (`mutw`).
+        let mut t_mut = Tier1::new(
+            st,
+            T1Params {
+                pw_c: 4.0,
+                pw_alpha: 0.5,
+                mutant_p: 0.8,
+                mutant_fast: true,
+                mutant_p_deep: 0.0,
+                mutant_warmup: 6,
+                ..T1Params::default()
+            },
+        );
+        // Before warmup reaches 6 turns: root mutant_p_at(0) == 0.0, deep == 0.0.
+        assert_eq!(t_mut.mutant_p_at(0), 0.0);
+        assert_eq!(t_mut.mutant_p_at(1), 0.0);
+        // Run 5 visits (< warmup 6): strictly 0 mutants!
+        t_mut.run(&HashLatticeEval, 5).unwrap();
+        assert!(t_mut.nodes[0].children.len() < 6);
+        assert_eq!(t_mut.stats.widen_mutant, 0, "0 mutants allowed during mutw=6 warmup");
+        // Run further so root passes warmup 6: root mutants activate!
+        t_mut.run(&HashLatticeEval, 40).unwrap();
+        assert!(t_mut.nodes[0].children.len() >= 6);
+        assert_eq!(t_mut.mutant_p_at(0), 0.8);
+        assert_eq!(t_mut.mutant_p_at(1), 0.0, "mutd=0 must keep interior mutants off");
+        assert!(t_mut.stats.widen_mutant > 0, "root mutants must fire after warmup");
+        // Default mutd=-1.0 inherits mutant_p on interior nodes.
+        t_mut.params.mutant_p_deep = -1.0;
+        assert_eq!(t_mut.mutant_p_at(1), 0.8, "mutd=-1.0 must inherit mutant_p");
     }
 }
 

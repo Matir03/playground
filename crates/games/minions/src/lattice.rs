@@ -4545,7 +4545,7 @@ impl Lattice {
                 return false;
             };
             INHERIT_STATS.fetch_add(1, Relaxed);
-            self.feed_expand_slices(n, logits, values, value, f32::NAN, None);
+            self.feed_expand_slices(n, logits, values, value, f32::NAN, None, true);
             true
         })
     }
@@ -4653,9 +4653,11 @@ impl Lattice {
             out.value,
             out.energy,
             out.trunk.as_ref(),
+            false,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn feed_expand_slices(
         &mut self,
         n: u32,
@@ -4664,6 +4666,7 @@ impl Lattice {
         own_value: f32,
         energy: f32,
         trunk: Option<&Trunk>,
+        inherited: bool,
     ) {
         if self.trunk.is_none() {
             if let Some(tr) = trunk {
@@ -4737,20 +4740,97 @@ impl Lattice {
                 kw += f64::from(v);
             }
         }
-        if self.mutant_guide_temp > 0.0 {
+        if self.mutant_guide_temp > 0.0 && !inherited {
             let n_fm = self.n_fm;
             let vp = self
                 .var_priors
                 .get_or_insert_with(|| Box::new(VarPriors::new(n_fm)));
-            for k in self.nodes[n as usize].kids.iter() {
-                let v = k.var as usize;
-                let ch = k.choice as usize;
-                if v < n_fm {
-                    if ch < 38 {
-                        VarPriors::update_slot(&mut vp.fm_lp[v][ch], k.logp);
+            let kids = &self.nodes[n as usize].kids[..];
+            if canon {
+                // Under `canon_spawns`, `k.logp` is the joint purchase-action log-prob across
+                // all open cells and `stop` has no per-cell `(c, 0)` log-prob. Compute per-cell
+                // `log_softmax(logits)` over each open cell's `(c, 0)` + buy choices so
+                // `vp.sp_lp[cell][0..6]` matches legacy per-cell semantics (never freezing `[0]`).
+                let nk = kids.len();
+                let mut open_buf = [0u8; NUM_CELLS];
+                let mut n_open = 0usize;
+                let mut stop_idx: Option<usize> = None;
+                for (i, k) in kids.iter().enumerate() {
+                    if canon_is_stop(k) {
+                        if stop_idx.is_none() {
+                            stop_idx = Some(i);
+                        }
+                    } else if n_open == 0 || open_buf[n_open - 1] != k.cell {
+                        open_buf[n_open] = k.cell;
+                        n_open += 1;
                     }
-                } else if (k.cell as usize) < NUM_CELLS && ch < 6 && !(canon && canon_is_stop(k)) {
-                    VarPriors::update_slot(&mut vp.sp_lp[k.cell as usize][ch], k.logp);
+                }
+                let nb = nk - usize::from(stop_idx.is_some());
+                if n_open >= 2 && logits.len() == nb + n_open {
+                    let mut bi = 0usize;
+                    let mut ki = 0usize;
+                    for (ci, &c) in open_buf[..n_open].iter().enumerate() {
+                        let l0 = logits[nb + ci];
+                        let bi_start = bi;
+                        let ki_start = ki;
+                        let mut m = l0;
+                        while bi < nb {
+                            if stop_idx == Some(ki) {
+                                ki += 1;
+                            }
+                            if kids[ki].cell != c {
+                                break;
+                            }
+                            m = m.max(logits[bi]);
+                            bi += 1;
+                            ki += 1;
+                        }
+                        let mut exp_sum = (l0 - m).exp();
+                        for &lb in &logits[bi_start..bi] {
+                            exp_sum += (lb - m).exp();
+                        }
+                        let lse = m + exp_sum.ln();
+                        if (c as usize) < NUM_CELLS {
+                            VarPriors::update_slot(&mut vp.sp_lp[c as usize][0], l0 - lse);
+                            let mut b = bi_start;
+                            let mut k_idx = ki_start;
+                            while b < bi {
+                                if stop_idx == Some(k_idx) {
+                                    k_idx += 1;
+                                }
+                                let ch = kids[k_idx].choice as usize;
+                                if ch < 6 {
+                                    VarPriors::update_slot(
+                                        &mut vp.sp_lp[c as usize][ch],
+                                        logits[b] - lse,
+                                    );
+                                }
+                                b += 1;
+                                k_idx += 1;
+                            }
+                        }
+                    }
+                } else if n_open == 1 && logits.len() == nk {
+                    // Single open cell: `kids` holds `(c, 0)` (stop) + `(c, u)` (buys), and
+                    // `k.logp` is already the exact per-cell `log_softmax(logits)`.
+                    for k in kids.iter() {
+                        let ch = k.choice as usize;
+                        if (k.cell as usize) < NUM_CELLS && ch < 6 {
+                            VarPriors::update_slot(&mut vp.sp_lp[k.cell as usize][ch], k.logp);
+                        }
+                    }
+                }
+            } else {
+                for k in kids.iter() {
+                    let v = k.var as usize;
+                    let ch = k.choice as usize;
+                    if v < n_fm {
+                        if ch < 38 {
+                            VarPriors::update_slot(&mut vp.fm_lp[v][ch], k.logp);
+                        }
+                    } else if (k.cell as usize) < NUM_CELLS && ch < 6 {
+                        VarPriors::update_slot(&mut vp.sp_lp[k.cell as usize][ch], k.logp);
+                    }
                 }
             }
         }
@@ -7983,6 +8063,36 @@ impl Default for WalkParams {
     }
 }
 
+/// Exact U-statistic expectation `E[max(V_1, ..., V_m)]` over all `C(n, m)`
+/// uniform subsamples of size `m` drawn without replacement from `sorted_asc`
+/// (`v_(1) <= ... <= v_(n)`):
+///
+///   mu_hat(v; m) = sum_{i=m}^{n} (C(i - 1, m - 1) / C(n, m)) * v_(i)
+///
+/// Weights follow the exact overflow-free backward recurrence
+/// `w_n = m / n`, `w_{i-1} = w_i * (i - m) / (i - 1)`, summing to `1`.
+/// Reduces to exact mean for `m == 1` and exact sample max for `m >= n`.
+fn ustat_max_expectation(sorted_asc: &[f32], m: usize) -> f32 {
+    let n = sorted_asc.len();
+    debug_assert!(n > 0);
+    let m = m.max(1);
+    if m >= n {
+        return sorted_asc[n - 1];
+    }
+    let mut w = (m as f64) / (n as f64);
+    let mut acc = w * f64::from(sorted_asc[n - 1]);
+    let mut w_sum = w;
+    for i in (m..n).rev() {
+        w *= ((i + 1 - m) as f64) / (i as f64);
+        acc += w * f64::from(sorted_asc[i - 1]);
+        w_sum += w;
+        if w < 1e-18 {
+            break;
+        }
+    }
+    (acc / w_sum) as f32
+}
+
 /// A from-scratch tier-2 search rooted at one node, for its tier-2 record
 /// (the generation's separate tier-2 phase, see [`Lattice::advance_rooted`]).
 #[derive(Clone, Debug)]
@@ -8010,6 +8120,20 @@ pub struct RootedParams {
     /// containing them, kid counts their weighted shares (times the
     /// descents), the node's value the weighted mean of all. 0: off.
     pub energy_temp: f64,
+    /// Skip all-forced nodes (0 non-forced variables) in `path_to_filtered`
+    /// and skip 1-choice forced kids in `advance_rooted` (default `false`).
+    pub skip_forced: bool,
+    /// Stage-adaptive `min_per_kid` overrides (`0` = fall back to `min_per_kid`).
+    pub min_fates: u32,
+    pub min_moves: u32,
+    pub min_spawns: u32,
+    /// Stage-adaptive max total descents per rooted node (`0` = uncapped).
+    pub cap_moves: u32,
+    pub cap_spawns: u32,
+    /// Debias `Stage::Spawns` `skip` (`choice == 0`) max returns in `rooted_record_inner`
+    /// using the exact order-statistic U-statistic matched to the cell's best `buy` sample
+    /// size (`false` = legacy raw max).
+    pub spawn_debias: bool,
 }
 
 impl Default for RootedParams {
@@ -8023,6 +8147,13 @@ impl Default for RootedParams {
             budget: 4000,
             mean_too: false,
             energy_temp: 0.0,
+            skip_forced: false,
+            min_fates: 0,
+            min_moves: 0,
+            min_spawns: 0,
+            cap_moves: 0,
+            cap_spawns: 0,
+            spawn_debias: false,
         }
     }
 }
@@ -8355,10 +8486,48 @@ impl Lattice {
         Ok(Some(c))
     }
 
+    /// Whether prepared node `n` has at least one non-forced decision (`>= 2` alive kids
+    /// for some variable, or `>= 2` alive kids total under `canon_spawns`).
+    pub fn has_non_forced_var(&self, n: u32) -> bool {
+        let nd = &self.nodes[n as usize];
+        let alive = |k: &Kid| !k.dead || self.taken_nodes.contains(&k.node);
+        if self.canon_at(nd) {
+            return nd.kids.iter().filter(|k| alive(k)).take(2).count() >= 2;
+        }
+        let mut prev = u8::MAX;
+        let mut cnt = 0u32;
+        for k in &nd.kids {
+            if !alive(k) {
+                continue;
+            }
+            if k.var == prev {
+                cnt += 1;
+                if cnt >= 2 {
+                    return true;
+                }
+            } else {
+                prev = k.var;
+                cnt = 1;
+            }
+        }
+        false
+    }
+
     /// The nodes along a path from the root to `target` (each step commits
     /// one of the target's variables, picked uniformly at random), the root
     /// included and the target not. Nodes are prepared, not expanded.
-    pub fn path_to(&mut self, target: u32, rng: &mut impl rand::Rng) -> Result<Vec<u32>> {
+    pub fn path_to(&mut self, target: u32, rng: &mut impl Rng) -> Result<Vec<u32>> {
+        self.path_to_filtered(target, false, rng)
+    }
+
+    /// Like [`Self::path_to`], optionally omitting all-forced nodes (0 non-forced variables)
+    /// when `skip_forced` is true while still walking through them toward `target`.
+    pub fn path_to_filtered(
+        &mut self,
+        target: u32,
+        skip_forced: bool,
+        rng: &mut impl Rng,
+    ) -> Result<Vec<u32>> {
         let tk = self.nodes[target as usize].key;
         let mut out = Vec::new();
         let mut at = 0u32;
@@ -8371,7 +8540,9 @@ impl Lattice {
             if !self.nodes[at as usize].prepared && !self.prepare(at)? {
                 break;
             }
-            out.push(at);
+            if !skip_forced || self.has_non_forced_var(at) {
+                out.push(at);
+            }
             let nd = &self.nodes[at as usize];
             let k = if self.canon_at(nd) {
                 let Some(k) = canon_next_kid(nd, tk, |k| alive(self, k)) else {
@@ -10373,13 +10544,73 @@ impl Lattice {
                 return Ok(true);
             }
             let nd = &self.nodes[at as usize];
+            let stage = nd.stage;
+            let canon = self.canon_at(nd);
             // Round-robin over live kids so budget caps distribute descents evenly instead of starving high-index kids.
-            let live: Vec<usize> = (0..nd.kids.len()).filter(|&k| !nd.kids[k].dead).collect();
-            r.todo = (0..p.min_per_kid as usize)
-                .flat_map(|_| live.iter().copied())
-                .collect();
-            r.todo.reverse();
-            r.left = p.n.saturating_sub(r.todo.len() as u32);
+            let live: Vec<usize> = if p.skip_forced {
+                if canon {
+                    let all: Vec<usize> = (0..nd.kids.len()).filter(|&k| !nd.kids[k].dead).collect();
+                    if all.len() <= 1 {
+                        Vec::new()
+                    } else {
+                        all
+                    }
+                } else {
+                    let mut var_cnt = [0u16; MAX_VARS];
+                    for k in &nd.kids {
+                        if !k.dead {
+                            let v = k.var as usize;
+                            if v < MAX_VARS {
+                                var_cnt[v] = var_cnt[v].saturating_add(1);
+                            }
+                        }
+                    }
+                    (0..nd.kids.len())
+                        .filter(|&k| {
+                            let kid = &nd.kids[k];
+                            !kid.dead
+                                && (kid.var as usize) < MAX_VARS
+                                && var_cnt[kid.var as usize] >= 2
+                        })
+                        .collect()
+                }
+            } else {
+                (0..nd.kids.len()).filter(|&k| !nd.kids[k].dead).collect()
+            };
+            if p.skip_forced && live.is_empty() {
+                r.todo.clear();
+                r.left = 0;
+            } else {
+                let stage_min = match stage {
+                    Stage::Fates => p.min_fates,
+                    Stage::Moves => p.min_moves,
+                    Stage::Spawns => p.min_spawns,
+                    Stage::Terminal => 0,
+                };
+                let min_k = if stage_min > 0 {
+                    stage_min
+                } else {
+                    p.min_per_kid
+                };
+                let stage_cap = match stage {
+                    Stage::Moves => p.cap_moves,
+                    Stage::Spawns => p.cap_spawns,
+                    _ => 0,
+                };
+                let iter = (0..min_k as usize).flat_map(|_| live.iter().copied());
+                r.todo = if stage_cap > 0 {
+                    iter.take(stage_cap as usize).collect()
+                } else {
+                    iter.collect()
+                };
+                r.todo.reverse();
+                let target_n = if stage_cap > 0 {
+                    p.n.min(stage_cap)
+                } else {
+                    p.n
+                };
+                r.left = target_n.saturating_sub(r.todo.len() as u32);
+            }
         }
         loop {
             let over = r.expansions >= p.budget;
@@ -10725,6 +10956,12 @@ impl Lattice {
         let nk = slots.len();
         let (mut best, mut cnt) = (vec![f32::NEG_INFINITY; nk], vec![0f32; nk]);
         let mut sum = vec![0f32; nk];
+        let do_spawn_debias = p.spawn_debias && !mean && nd.stage == Stage::Spawns;
+        let mut skip_vals: Vec<Vec<f32>> = if do_spawn_debias {
+            vec![Vec::new(); nk]
+        } else {
+            Vec::new()
+        };
         for &(s, v) in sinks {
             let key = self.nodes[s as usize].key;
             for (k, &(var, choice, _, _)) in slots.iter().enumerate() {
@@ -10732,6 +10969,9 @@ impl Lattice {
                     best[k] = best[k].max(v);
                     sum[k] += v;
                     cnt[k] += 1.0;
+                    if do_spawn_debias && choice == 0 {
+                        skip_vals[k].push(v);
+                    }
                 }
             }
         }
@@ -10740,6 +10980,35 @@ impl Lattice {
             .collect();
         if live.is_empty() {
             return None;
+        }
+        if do_spawn_debias {
+            // Match each cell's `skip` (`choice == 0`) return estimator to the cell's
+            // largest `buy` sample size `m_c = max_{buy on cell c} N_buy` via the exact
+            // order-statistic U-statistic `E[max(V_1..V_{m_c})]` over all `C(N_skip, m_c)`
+            // subsamples. Under identical `skip`/`buy` distributions this eliminates the
+            // ~25x sample-max bias exactly while preserving raw `max` on all `buy` choices.
+            let mut max_buy_cnt: HashMap<u8, usize> = HashMap::new();
+            for &k in &live {
+                let (_, choice, cell, _) = slots[k];
+                if choice != 0 {
+                    let c = cnt[k] as usize;
+                    let e = max_buy_cnt.entry(cell).or_insert(0);
+                    if c > *e {
+                        *e = c;
+                    }
+                }
+            }
+            for &k in &live {
+                let (_, choice, cell, _) = slots[k];
+                if choice == 0 {
+                    if let Some(&m) = max_buy_cnt.get(&cell) {
+                        if m > 0 && skip_vals[k].len() > m {
+                            skip_vals[k].sort_unstable_by(f32::total_cmp);
+                            best[k] = ustat_max_expectation(&skip_vals[k], m);
+                        }
+                    }
+                }
+            }
         }
         let mut q_w = None;
         if mean && p.energy_temp > 0.0 {
@@ -15738,6 +16007,540 @@ pub(crate) mod tests {
             }
         }
         assert!(checked >= 15, "expected >=15 expanded nodes checked, got {checked}");
+    }
+
+    /// Bug fix #3:
+    /// (a) `inherit_expand` (`LATTICE_SPAWN_INHERIT=1`) must NOT overwrite `VarPriors::sp_lp`;
+    /// (b) under `canon_spawns = true`, `feed_expand` must update `VarPriors::sp_lp[cell][0..6]`
+    ///     from per-cell `log_softmax(logits)` so `sp_lp[cell][0]` is never frozen at `i16::MIN`.
+    #[test]
+    fn var_priors_skips_inherited_and_updates_canon_spawns() {
+        let mut rng = ChaCha8Rng::seed_from_u64(6603);
+        let mut checked_inherit = false;
+        let mut checked_canon_multi = false;
+        let mut checked_canon_single = false;
+
+        for g in 0..40u64 {
+            if checked_inherit && checked_canon_multi && checked_canon_single {
+                break;
+            }
+            let pos = random_opening(10, 1.0884, &mut rng).0;
+            let st = StepState::begin(&pos, g);
+
+            // Find a spawn-stage node with >= 2 open cells using legacy lattice first.
+            let mut l = Lattice::new(st.clone()).unwrap();
+            if l.terminal.is_some() {
+                continue;
+            }
+            l.mutant_guide_temp = 1.0;
+            let mut cur = Cursor::at(0, 0.0);
+            cur.follow = true;
+            let (sink, _, _) = l.descend(&HashLatticeEval, cur, 1.5).unwrap();
+            let path = l.path_to(sink, &mut rng).unwrap();
+            let spawn_node = path.iter().copied().find(|&n| {
+                let nd = &l.nodes[n as usize];
+                nd.stage == Stage::Spawns && {
+                    let mut cells: Vec<u8> = nd.kids.iter().map(|k| k.cell).collect();
+                    cells.sort_unstable();
+                    cells.dedup();
+                    cells.len() >= 2
+                }
+            });
+            let Some(sn) = spawn_node else {
+                continue;
+            };
+            let sp_key = l.nodes[sn as usize].key;
+
+            // Part A: `inherit_expand` must leave `VarPriors::sp_lp` completely untouched.
+            if !checked_inherit {
+                let mut li = Lattice::new(st.clone()).unwrap();
+                li.mutant_guide_temp = 1.0;
+                if let Some(p) = li.reach(sp_key).unwrap() {
+                    if li.prepare(p).unwrap() && li.nodes[p as usize].stage == Stage::Spawns {
+                        let (slots, _) = li.request(p);
+                        let logits: Vec<f32> =
+                            (0..slots.len()).map(|i| 0.3 * (i as f32) - 1.0).collect();
+                        let values = vec![0.5f32; slots.len()];
+                        li.feed_expand(
+                            p,
+                            &ExpandOut {
+                                logits,
+                                values,
+                                value: 0.5,
+                                energy: f32::NAN,
+                                trunk: None,
+                            },
+                        );
+                        let before = li.var_priors.as_ref().expect("vp after real expand").sp_lp;
+                        // Pick a choice==0 kid so `inherit_expand` applies.
+                        if let Some(k0) = li.nodes[p as usize]
+                            .kids
+                            .iter()
+                            .position(|k| !k.dead && k.choice == 0)
+                        {
+                            let ch = li.child(p, k0).unwrap();
+                            if li.nodes[ch as usize].kind == Kind::Inner
+                                && li.prepare(ch).unwrap()
+                                && li.nodes[ch as usize].stage == Stage::Spawns
+                            {
+                                set_spawn_inherit_tl(Some(true));
+                                let did = li.inherit_expand(ch);
+                                set_spawn_inherit_tl(None);
+                                if did {
+                                    let after = li.var_priors.as_ref().expect("vp").sp_lp;
+                                    assert_eq!(
+                                        before, after,
+                                        "inherit_expand must NOT overwrite VarPriors::sp_lp"
+                                    );
+                                    checked_inherit = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Part B: `canon_spawns = true` updates `vp.sp_lp[cell][0..6]` from per-cell log_softmax.
+            if !checked_canon_multi || !checked_canon_single {
+                let mut lc = Lattice::new(st).unwrap();
+                lc.canon_spawns = true;
+                lc.mutant_guide_temp = 1.0;
+                if let Some(p) = lc.reach(sp_key).unwrap() {
+                    if lc.prepare(p).unwrap() && lc.nodes[p as usize].stage == Stage::Spawns {
+                        let open = canon_open_cells(&lc.nodes[p as usize].kids[..]);
+                        if !checked_canon_multi && open.len() >= 2 {
+                            let (slots, _) = lc.request(p);
+                            let logits: Vec<f32> = (0..slots.len())
+                                .map(|i| ((i * 7 + 3) % 11) as f32 * 0.4 - 2.0)
+                                .collect();
+                            let values = vec![0.5f32; slots.len()];
+                            lc.feed_expand(
+                                p,
+                                &ExpandOut {
+                                    logits: logits.clone(),
+                                    values,
+                                    value: 0.5,
+                                    energy: f32::NAN,
+                                    trunk: None,
+                                },
+                            );
+                            let vp = lc.var_priors.as_ref().expect("vp populated");
+                            // Verify every open cell's choice==0 AND buy choices match exact per-cell log_softmax.
+                            for &c in &open {
+                                let cell_slots: Vec<(u8, f32)> = slots
+                                    .iter()
+                                    .zip(&logits)
+                                    .filter(|&(&(sc, _), _)| sc == c)
+                                    .map(|(&(_, ch), &lg)| (ch, lg))
+                                    .collect();
+                                assert!(
+                                    cell_slots.iter().any(|&(ch, _)| ch == 0),
+                                    "open cell {c} must have a choice==0 slot"
+                                );
+                                let m = cell_slots
+                                    .iter()
+                                    .fold(f32::NEG_INFINITY, |a, &(_, b)| a.max(b));
+                                let lse = m
+                                    + cell_slots
+                                        .iter()
+                                        .map(|&(_, l)| (l - m).exp())
+                                        .sum::<f32>()
+                                        .ln();
+                                assert_ne!(
+                                    vp.sp_lp[c as usize][0],
+                                    i16::MIN,
+                                    "canon_spawns must update sp_lp[{c}][0] (not leave i16::MIN)"
+                                );
+                                for (ch, lg) in cell_slots {
+                                    if (ch as usize) < 6 {
+                                        let want =
+                                            ((lg - lse) * 1000.0).clamp(-32000.0, 0.0) as i16;
+                                        assert_eq!(
+                                            vp.sp_lp[c as usize][ch as usize], want,
+                                            "canon_spawns sp_lp[{c}][{ch}] mismatch"
+                                        );
+                                    }
+                                }
+                            }
+                            checked_canon_multi = true;
+                        }
+                        // Also check single-open-cell canonical spawn node by picking a buy on open[n-2].
+                        if !checked_canon_single && open.len() >= 2 {
+                            let target_cell = open[open.len() - 2];
+                            if let Some(kb) = lc.nodes[p as usize]
+                                .kids
+                                .iter()
+                                .position(|k| !canon_is_stop(k) && k.cell == target_cell)
+                            {
+                                let ch = lc.child(p, kb).unwrap();
+                                if lc.nodes[ch as usize].kind == Kind::Inner
+                                    && lc.prepare(ch).unwrap()
+                                    && lc.nodes[ch as usize].stage == Stage::Spawns
+                                {
+                                    let open1 = canon_open_cells(&lc.nodes[ch as usize].kids[..]);
+                                    if open1.len() == 1 {
+                                        let c1 = open1[0];
+                                        lc.var_priors = None;
+                                        let (slots1, _) = lc.request(ch);
+                                        let logits1: Vec<f32> = (0..slots1.len())
+                                            .map(|i| 0.5 * (i as f32) - 0.8)
+                                            .collect();
+                                        let values1 = vec![0.5f32; slots1.len()];
+                                        lc.feed_expand(
+                                            ch,
+                                            &ExpandOut {
+                                                logits: logits1,
+                                                values: values1,
+                                                value: 0.5,
+                                                energy: f32::NAN,
+                                                trunk: None,
+                                            },
+                                        );
+                                        let vp1 = lc.var_priors.as_ref().expect("vp1");
+                                        assert_ne!(
+                                            vp1.sp_lp[c1 as usize][0],
+                                            i16::MIN,
+                                            "1-open-cell canon_spawns must update sp_lp[{c1}][0]"
+                                        );
+                                        checked_canon_single = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked_inherit, "did not exercise inherit_expand skip");
+        assert!(checked_canon_multi, "did not exercise multi-cell canon_spawns sp_lp");
+        assert!(checked_canon_single, "did not exercise single-cell canon_spawns sp_lp");
+    }
+
+    /// Fix #5a/5b/5c:
+    /// - `path_to_filtered(..., true, ...)` skips all-forced nodes while keeping non-forced ones;
+    /// - `advance_rooted` with `skip_forced = true` skips 1-choice forced kids and all-forced nodes;
+    /// - stage-adaptive `min_fates`/`min_moves`/`min_spawns` and `cap_moves`/`cap_spawns` bound descents.
+    #[test]
+    fn path_to_skip_forced_and_rooted_stage_caps() {
+        let mut rng = ChaCha8Rng::seed_from_u64(6605);
+        let mut checked_all_forced_path = false;
+        let mut checked_forced_kid_skip = false;
+        let mut checked_stage_cap = false;
+
+        let run_rooted = |lat: &mut Lattice, at: u32, p: &RootedParams| -> Rooted {
+            let mut r = Rooted::new(at);
+            let mut needs = Vec::new();
+            while !lat.advance_rooted(&mut r, p, &mut needs).unwrap() {
+                for need in needs.drain(..) {
+                    match need {
+                        Need::Expand(n) => {
+                            let (slots, node) = lat.request(n);
+                            let req = ExpandReq {
+                                root: &lat.start,
+                                node,
+                                slots: &slots,
+                                trunk: lat.trunk.clone(),
+                            };
+                            let out = HashLatticeEval.expand(&[req]).unwrap();
+                            lat.feed_expand(n, &out[0]);
+                        }
+                        Need::Value(n) => {
+                            let out = HashLatticeEval
+                                .value(&[lat.nodes[n as usize].state()])
+                                .unwrap();
+                            lat.feed_value(n, &ValueOut { v: out[0], trunk: None });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            r
+        };
+
+        for g in 0..40u64 {
+            if checked_all_forced_path && checked_forced_kid_skip && checked_stage_cap {
+                break;
+            }
+            let pos = random_opening(12, 1.0884, &mut rng).0;
+            let st = StepState::begin(&pos, g);
+            let mut l = Lattice::new(st.clone()).unwrap();
+            if l.terminal.is_some() {
+                continue;
+            }
+            let mut cur = Cursor::at(0, 0.0);
+            cur.follow = true;
+            let (sink, _, _) = l.descend(&HashLatticeEval, cur, 1.5).unwrap();
+
+            let mut rng_a = ChaCha8Rng::seed_from_u64(9000 + g);
+            let mut rng_b = ChaCha8Rng::seed_from_u64(9000 + g);
+            let all_nodes = l.path_to_filtered(sink, false, &mut rng_a).unwrap();
+            let nf_nodes = l.path_to_filtered(sink, true, &mut rng_b).unwrap();
+            let expected_nf: Vec<u32> = all_nodes
+                .iter()
+                .copied()
+                .filter(|&n| l.has_non_forced_var(n))
+                .collect();
+            assert_eq!(nf_nodes, expected_nf, "path_to_filtered must skip exact all-forced nodes");
+
+            if !checked_all_forced_path && nf_nodes.len() < all_nodes.len() {
+                let forced_n = all_nodes
+                    .iter()
+                    .copied()
+                    .find(|&n| !l.has_non_forced_var(n))
+                    .unwrap();
+                let fk = l.nodes[forced_n as usize].key;
+                let mut lf = Lattice::new(st.clone()).unwrap();
+                if let Some(at) = lf.reach(fk).unwrap() {
+                    let pf = RootedParams {
+                        n: 0,
+                        min_per_kid: 2,
+                        skip_forced: true,
+                        ..RootedParams::default()
+                    };
+                    let rf = run_rooted(&mut lf, at, &pf);
+                    assert_eq!(rf.sinks.len(), 0, "all-forced node must run 0 descents with skip_forced");
+                    assert!(rf.record.is_none());
+                    checked_all_forced_path = true;
+                }
+            }
+
+            if !checked_forced_kid_skip {
+                // Find a node with BOTH >= 1 forced var (1 choice) and >= 1 non-forced var (>= 2 choices).
+                for &n in &all_nodes {
+                    let nd = &l.nodes[n as usize];
+                    let mut counts: HashMap<u8, usize> = HashMap::new();
+                    for k in &nd.kids {
+                        if !k.dead {
+                            *counts.entry(k.var).or_insert(0) += 1;
+                        }
+                    }
+                    let n_forced_kids: usize = counts.values().filter(|&&c| c == 1).sum();
+                    let n_nf_kids: usize = counts.values().filter(|&&c| c >= 2).sum();
+                    if n_forced_kids > 0 && n_nf_kids > 0 && nd.kids.len() <= 24 {
+                        let key = nd.key;
+                        let mut l0 = Lattice::new(st.clone()).unwrap();
+                        let mut l1 = Lattice::new(st.clone()).unwrap();
+                        if let (Some(a0), Some(a1)) = (l0.reach(key).unwrap(), l1.reach(key).unwrap())
+                        {
+                            let p0 = RootedParams {
+                                n: 0,
+                                min_per_kid: 2,
+                                skip_forced: false,
+                                ..RootedParams::default()
+                            };
+                            let p1 = RootedParams {
+                                skip_forced: true,
+                                ..p0.clone()
+                            };
+                            let r0 = run_rooted(&mut l0, a0, &p0);
+                            let r1 = run_rooted(&mut l1, a1, &p1);
+                            assert_eq!(r0.sinks.len(), (n_forced_kids + n_nf_kids) * 2);
+                            assert_eq!(r1.sinks.len(), n_nf_kids * 2);
+                            // Forced kids still appear in T2Record because every complete turn contains them.
+                            let rec1 = r1.record.expect("record with skip_forced");
+                            assert_eq!(rec1.kids.len(), n_forced_kids + n_nf_kids);
+                            checked_forced_kid_skip = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if !checked_stage_cap {
+                // Find a Moves or Spawns node with >= 10 live kids and verify stage min & cap.
+                for &n in &all_nodes {
+                    let nd = &l.nodes[n as usize];
+                    if matches!(nd.stage, Stage::Moves | Stage::Spawns) && nd.kids.len() >= 10 {
+                        let key = nd.key;
+                        let is_moves = nd.stage == Stage::Moves;
+                        let mut lc = Lattice::new(st.clone()).unwrap();
+                        if let Some(at) = lc.reach(key).unwrap() {
+                            let pc = RootedParams {
+                                n: 0,
+                                min_per_kid: 1,
+                                min_moves: if is_moves { 4 } else { 0 },
+                                min_spawns: if !is_moves { 4 } else { 0 },
+                                cap_moves: if is_moves { 12 } else { 0 },
+                                cap_spawns: if !is_moves { 12 } else { 0 },
+                                ..RootedParams::default()
+                            };
+                            let rc = run_rooted(&mut lc, at, &pc);
+                            assert!(
+                                rc.sinks.len() <= 12 && rc.sinks.len() >= 1,
+                                "stage cap=12 must bound descents (got {})",
+                                rc.sinks.len()
+                            );
+                            checked_stage_cap = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked_all_forced_path, "did not exercise all-forced path skipping");
+        assert!(checked_forced_kid_skip, "did not exercise 1-choice forced kid skipping");
+        assert!(checked_stage_cap, "did not exercise stage-adaptive min + cap");
+    }
+
+    /// Fix #5d: debiased Spawns return estimator (`--rooted-spawn-debias`):
+    /// - exact U-statistic formula matches brute-force subset enumeration over all C(N, m) subsamples;
+    /// - eliminates the ~25x skip-vs-buy sample-max bias under identical return distributions;
+    /// - end-to-end `rooted_record_inner` debiasing on a real `Stage::Spawns` node.
+    #[test]
+    fn rooted_spawn_debias_ustat_and_record() {
+        // 1. Exact brute-force verification against all C(N, m) subsamples for N = 7.
+        let vals = [0.10f32, 0.25, 0.30, 0.55, 0.72, 0.80, 0.95];
+        for m in [1usize, 2, 3, 5, 7] {
+            let mut sum = 0.0f64;
+            let mut cnt = 0usize;
+            for mask in 0usize..(1 << vals.len()) {
+                if mask.count_ones() as usize == m {
+                    let top = vals
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| (mask >> i) & 1 != 0)
+                        .map(|(_, &v)| v)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    sum += f64::from(top);
+                    cnt += 1;
+                }
+            }
+            let brute = (sum / cnt as f64) as f32;
+            let got = ustat_max_expectation(&vals, m);
+            assert!(
+                (got - brute).abs() < 1e-6,
+                "ustat_max_expectation(m={m}): got={got} want={brute}"
+            );
+        }
+
+        // 2. Monte Carlo null test: N_skip = 500 vs N_buy = 20 from identical Uniform(0, 1).
+        let mut rng = ChaCha8Rng::seed_from_u64(66050);
+        let trials = 200usize;
+        let mut raw_diff_sum = 0.0f64;
+        let mut deb_diff_sum = 0.0f64;
+        for _ in 0..trials {
+            let mut skip: Vec<f32> = (0..500).map(|_| rng.gen::<f32>()).collect();
+            let buy: Vec<f32> = (0..20).map(|_| rng.gen::<f32>()).collect();
+            skip.sort_unstable_by(f32::total_cmp);
+            let buy_max = buy.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let skip_raw = *skip.last().unwrap();
+            let skip_deb = ustat_max_expectation(&skip, buy.len());
+            raw_diff_sum += f64::from(skip_raw - buy_max);
+            deb_diff_sum += f64::from(skip_deb - buy_max);
+        }
+        let raw_bias = raw_diff_sum / trials as f64;
+        let deb_bias = deb_diff_sum / trials as f64;
+        assert!(
+            raw_bias > 0.03,
+            "expected large positive raw max bias, got {raw_bias}"
+        );
+        assert!(
+            deb_bias.abs() < 0.008,
+            "debiased estimator must eliminate sample-max bias (got {deb_bias})"
+        );
+
+        // 3. End-to-end `rooted_record_inner` on a real Stage::Spawns node with 25x skip/buy count ratio.
+        let mut checked_e2e = false;
+        for g in 0..30u64 {
+            let pos = random_opening(10, 1.0884, &mut rng).0;
+            let st = StepState::begin(&pos, g);
+            let mut l = Lattice::new(st).unwrap();
+            if l.terminal.is_some() {
+                continue;
+            }
+            let mut cur = Cursor::at(0, 0.0);
+            cur.follow = true;
+            let (sink, _, _) = l.descend(&HashLatticeEval, cur, 1.5).unwrap();
+            let path = l.path_to(sink, &mut rng).unwrap();
+            let Some(&sp_n) = path.iter().find(|&&n| {
+                let nd = &l.nodes[n as usize];
+                nd.stage == Stage::Spawns && nd.kids.len() >= 4
+            }) else {
+                continue;
+            };
+            // Pick a cell that has both choice==0 (skip) and at least one choice>0 (buy).
+            let sp_kids: Vec<Kid> = l.nodes[sp_n as usize].kids.iter().copied().collect();
+            let target_cell = sp_kids.iter().find_map(|k| {
+                (k.choice == 0 && sp_kids.iter().any(|b| b.cell == k.cell && b.choice > 0))
+                    .then_some(k.cell)
+            });
+            let Some(cell) = target_cell else {
+                continue;
+            };
+            let skip_idx = sp_kids
+                .iter()
+                .position(|k| k.cell == cell && k.choice == 0)
+                .unwrap();
+            let buy_idx = sp_kids
+                .iter()
+                .position(|k| k.cell == cell && k.choice > 0)
+                .unwrap();
+            let buy_choice = sp_kids[buy_idx].choice;
+
+            // Real child nodes for skip and buy carry exact keys matching `skip_idx` and `buy_idx`.
+            let s_skip = l.child(sp_n, skip_idx).unwrap();
+            let s_buy = l.child(sp_n, buy_idx).unwrap();
+
+            // Feed 500 skip returns (spread linearly 0.40..0.60) and 20 buy returns (same 0.40..0.60, max 0.590).
+            let mut sinks: Vec<(u32, f32)> = Vec::with_capacity(520);
+            let mut skip_vals: Vec<f32> = Vec::with_capacity(500);
+            for i in 0..500usize {
+                let v = 0.40 + 0.20 * (i as f32 / 499.0);
+                sinks.push((s_skip, v));
+                skip_vals.push(v);
+            }
+            for i in 0..20usize {
+                let v = 0.40 + 0.19 * (i as f32 / 19.0);
+                sinks.push((s_buy, v));
+            }
+            let r = Rooted::new(sp_n);
+            let p_raw = RootedParams {
+                spawn_debias: false,
+                ..RootedParams::default()
+            };
+            let p_deb = RootedParams {
+                spawn_debias: true,
+                ..RootedParams::default()
+            };
+            let rec_raw = l.rooted_record_inner(&r, &sinks, &p_raw, false).unwrap();
+            let rec_deb = l.rooted_record_inner(&r, &sinks, &p_deb, false).unwrap();
+
+            let raw_skip_v = rec_raw
+                .kids
+                .iter()
+                .find(|k| k.0 == cell && k.1 == 0)
+                .unwrap()
+                .3;
+            let deb_skip_v = rec_deb
+                .kids
+                .iter()
+                .find(|k| k.0 == cell && k.1 == 0)
+                .unwrap()
+                .3;
+            let deb_buy_v = rec_deb
+                .kids
+                .iter()
+                .find(|k| k.0 == cell && k.1 == buy_choice)
+                .unwrap()
+                .3;
+            let want_deb = ustat_max_expectation(&skip_vals, 20);
+            assert!((raw_skip_v - 0.60).abs() < 1e-6);
+            assert!(
+                (deb_skip_v - want_deb).abs() < 1e-6,
+                "debiased skip {deb_skip_v} must equal exact ustat {want_deb}"
+            );
+            assert!(
+                deb_skip_v < raw_skip_v - 0.005,
+                "debiased skip {deb_skip_v} must strictly reduce sample-max bias vs raw {raw_skip_v}"
+            );
+            assert!(
+                (deb_buy_v - 0.59).abs() < 1e-6,
+                "buy return must remain exact raw max {deb_buy_v}"
+            );
+            checked_e2e = true;
+            break;
+        }
+        assert!(checked_e2e, "did not exercise end-to-end rooted_record_inner spawn_debias");
     }
 }
 

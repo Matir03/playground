@@ -4078,7 +4078,7 @@ impl Worker<'_> {
         let Some(mut lat) = t1.nodes[0].lattice.take() else {
             return Ok(None);
         };
-        let nodes = lat.path_to(target, &mut self.rng)?;
+        let nodes = lat.path_to_filtered(target, self.cfg.rooted.skip_forced, &mut self.rng)?;
         if nodes.is_empty() {
             return Ok(None);
         }
@@ -4615,7 +4615,8 @@ impl Worker<'_> {
             } else if self.cfg.rooted_frac > 0.0 {
                 if let (Some(mut lat), Some(q)) = (t1.nodes[0].lattice.take(), self.rooted_q) {
                     let target = t1.nodes[pick as usize].sink;
-                    let mut nodes = lat.path_to(target, &mut self.rng)?;
+                    let mut nodes =
+                        lat.path_to_filtered(target, self.cfg.rooted.skip_forced, &mut self.rng)?;
                     let f = self.cfg.rooted_frac;
                     nodes.retain(|_| self.rng.gen::<f64>() < f);
                     self.c.rooted_queued.fetch_add(nodes.len() as u64, Relaxed);

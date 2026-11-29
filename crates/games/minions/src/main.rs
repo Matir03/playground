@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use minions_engine::game::Minions;
 use minions_engine::latgen::{build_var_pool, VarPoolConfig, HANDICAP_MEAN};
+use minions_engine::lattice::RootedParams;
 use minions_engine::tier1::T1Params;
 use playground_model_client::RemoteModelClient;
 
@@ -1155,6 +1156,12 @@ enum Cmd {
         /// > 0: guide fast-mutant choices by cached tier-2 `logp` (`T1Params::mutant_guide_temp`).
         #[arg(long, default_value_t = 0.0)]
         mutant_guide_temp: f32,
+        /// >= 0.0: override `--mutant-p` on interior nodes `t > 0` (`< 0.0` = inherit; `T1Params::mutant_p_deep`).
+        #[arg(long, default_value_t = -1.0, allow_hyphen_values = true)]
+        mutant_p_deep: f32,
+        /// > 0: suppress root mutants until at least this many root turns are discovered (`T1Params::mutant_warmup`).
+        #[arg(long, default_value_t = 0)]
+        mutant_warmup: u32,
         /// Shrinkage max backup (`T1Params::shrink_n0`, `shrink_kappa`; 0 = off).
         #[arg(long, default_value_t = 0.0)]
         shrink_n0: f64,
@@ -1264,6 +1271,18 @@ enum Cmd {
         /// != 0.0 (with `--core-pool`): decoupled within-Core energy z-score weight for `CorePool[C]` promotion ordering (`T1Params::core_pool_ew`).
         #[arg(long, default_value_t = 0.0)]
         core_pool_ew: f32,
+        /// != 0.0 (with `--core-pool`): self-calibrating within-Core energy bonus `cpew_rel * std_C(v0) * z_C(E)` (`T1Params::core_pool_ew_rel`).
+        #[arg(long, default_value_t = 0.0)]
+        core_pool_ew_rel: f32,
+        /// Gate `CorePool[C]` active width on revisits `R_C` via `M_C = 2 + ceil(c * sqrt(R_C))` (`T1Params::core_pool_revisit_cap`).
+        #[arg(long)]
+        core_pool_revisit_cap: bool,
+        /// > 0 (with `--core-pool`): cap parked candidates per Core in `CorePool[C]` (`T1Params::core_pool_max_park`; 0 = uncapped).
+        #[arg(long, default_value_t = 0)]
+        core_pool_max_park: u32,
+        /// > 0 (with `--core-pool` + `--core-pool-burst`): require Core revisits `R_C >= this` before firing bursts (`T1Params::core_pool_burst_min_revisits`; 0 = legacy `N_C >= 4`).
+        #[arg(long, default_value_t = 0)]
+        core_pool_burst_min_revisits: u32,
         /// > 0 (with `--core-pool` + `--core-pool-burst`): two-stage `M -> Top-K` energy-only burst screening (`T1Params::core_pool_burst_screen`).
         #[arg(long, default_value_t = 0)]
         core_pool_burst_screen: u32,
@@ -1626,6 +1645,24 @@ enum Cmd {
         rooted_n: u32,
         #[arg(long, default_value_t = 1)]
         rooted_min: u32,
+        /// Skip all-forced nodes in `path_to_filtered` and skip 1-choice forced kids in `advance_rooted` (`RootedParams::skip_forced`).
+        #[arg(long)]
+        rooted_skip_forced: bool,
+        /// Stage-adaptive `--rooted-min` overrides (`0` = fall back to `--rooted-min`).
+        #[arg(long, default_value_t = 0)]
+        rooted_min_fates: u32,
+        #[arg(long, default_value_t = 0)]
+        rooted_min_moves: u32,
+        #[arg(long, default_value_t = 0)]
+        rooted_min_spawns: u32,
+        /// Stage-adaptive max total descents per rooted node (`0` = uncapped).
+        #[arg(long, default_value_t = 0)]
+        rooted_cap_moves: u32,
+        #[arg(long, default_value_t = 0)]
+        rooted_cap_spawns: u32,
+        /// Debias `Stage::Spawns` `skip` (`choice == 0`) max returns via matched-sample-size U-statistic (`RootedParams::spawn_debias`).
+        #[arg(long)]
+        rooted_spawn_debias: bool,
         /// Tier-2 phase: prior targets = per-cell softmax of the kids' best
         /// complete turns at this temperature (0: their shares of the turns
         /// found).
@@ -2110,6 +2147,8 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
             "mf" => params.mutant_fast = *v != 0.0,
             "mc" => params.mutant_cap = *v as u32,
             "mgt" => params.mutant_guide_temp = *v,
+            "mutd" => params.mutant_p_deep = *v,
+            "mutw" => params.mutant_warmup = *v as u32,
             "ftemp" => params.frac_temp = *v,
             "ov1" => params.option_value1 = *v != 0.0,
             "skid" => params.sink_from_kid = *v != 0.0,
@@ -2186,6 +2225,10 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
             "cpcs" => params.core_pool_c = *v,
             "cpburst" => params.core_pool_burst = *v as u32,
             "cpew" => params.core_pool_ew = *v,
+            "cpew_rel" => params.core_pool_ew_rel = *v,
+            "cprcap" => params.core_pool_revisit_cap = *v != 0.0,
+            "cpmaxpark" => params.core_pool_max_park = *v as u32,
+            "cpbmin" => params.core_pool_burst_min_revisits = *v as u32,
             "cpbscreen" => params.core_pool_burst_screen = *v as u32,
             "cpdmin" => params.core_pool_deep_min = *v as u32,
             "cbandit" => params.core_bandit = *v != 0.0,
@@ -3332,9 +3375,9 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Cmd::LatticeGen {
-            out, onnx, ep, batcher, workers, games, n1, inflight, n2, c1, c2, pw_c, pw_alpha, backup_p, backup_p_deep, widen_option, widen_weight, frac_visits, frac_temp, mutant_p, mutant_fast, mutant_cap, mutant_guide_temp, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries,
+            out, onnx, ep, batcher, workers, games, n1, inflight, n2, c1, c2, pw_c, pw_alpha, backup_p, backup_p_deep, widen_option, widen_weight, frac_visits, frac_temp, mutant_p, mutant_fast, mutant_cap, mutant_guide_temp, mutant_p_deep, mutant_warmup, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries,
             temp1, temp1_min_frac, pcr_prob, pcr_n1, pcr_fast_value, anchor, game_log, game_log_t2_every, from_start, random_handicap, handicap_std, handicap, ramp_secs, stepwise, step_search, step_n1, step_temp, step_dir_alpha, step_dir_frac, step_uniform_frac, dir1_alpha, dir1_frac, temp2, dir2_alpha, dir2_frac, from_end_mean, from_end_median, start_turn_mean, start_turn_max, open_turns_median, open_turns_spread, open_turns_zero_frac, turns_left_median, open_money_jitter, t1_final, drain_games, var_out, var_per_turn, var_early_mult, var_t1_prob, var_t1_temp, var_t2_temp, var_dir_alpha, var_dir_frac, var_no_chosen, random_start_parity, free_root_widen, early_widen_stop, deep_workers, deep_games, deep_n1, deep_backup_p, deep_t2_backfill, even_open_tau, even_open_tol, secs,
-            target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, harvest_prior, harvest_t2like, harvest_t2desc, harvest_exhausted, harvest_kid_turns, harvest_implicit, keep_tree, harvest_t1, target_shrink, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_keep, rank_visits, rank_orders, rank_lcb_c, kth_cdf, kth_own, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, quick, quick_stages, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_burst_screen, core_pool_deep_min, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, pipeline, openings, open_workers, pool, refill_to,
+            target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, harvest_prior, harvest_t2like, harvest_t2desc, harvest_exhausted, harvest_kid_turns, harvest_implicit, keep_tree, harvest_t1, target_shrink, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_skip_forced, rooted_min_fates, rooted_min_moves, rooted_min_spawns, rooted_cap_moves, rooted_cap_spawns, rooted_spawn_debias, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_keep, rank_visits, rank_orders, rank_lcb_c, kth_cdf, kth_own, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, quick, quick_stages, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_ew_rel, core_pool_revisit_cap, core_pool_max_park, core_pool_burst_min_revisits, core_pool_burst_screen, core_pool_deep_min, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, pipeline, openings, open_workers, pool, refill_to,
         } => {
             minions_engine::steps::LAZY_WITNESS.store(!no_lazy_witness, std::sync::atomic::Ordering::Relaxed);
             if cuda_graph {
@@ -3363,7 +3406,7 @@ async fn main() -> anyhow::Result<()> {
                 games,
                 n1,
                 inflight1: inflight,
-                t1: T1Params { c_puct: c1, pw_c, pw_alpha, backup_p, backup_p_deep, widen_option, widen_weight, frac_visits, frac_temp, mutant_p, mutant_fast, mutant_cap, mutant_guide_temp, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries, c2, energy_prior, energy_temp, value_prior_tau, quick, quick_stages: stage_mask(&quick_stages)?, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_burst_screen, core_pool_deep_min, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, early_widen_stop, if_ratio: env::var("LATTICE_IFR").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0), if_min: env::var("LATTICE_IFM").ok().and_then(|v| v.parse().ok()).unwrap_or(16), ..Default::default() },
+                t1: T1Params { c_puct: c1, pw_c, pw_alpha, backup_p, backup_p_deep, widen_option, widen_weight, frac_visits, frac_temp, mutant_p, mutant_fast, mutant_cap, mutant_guide_temp, mutant_p_deep, mutant_warmup, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries, c2, energy_prior, energy_temp, value_prior_tau, quick, quick_stages: stage_mask(&quick_stages)?, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_ew_rel, core_pool_revisit_cap, core_pool_max_park, core_pool_burst_min_revisits, core_pool_burst_screen, core_pool_deep_min, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, early_widen_stop, if_ratio: env::var("LATTICE_IFR").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0), if_min: env::var("LATTICE_IFM").ok().and_then(|v| v.parse().ok()).unwrap_or(16), ..Default::default() },
                 walk: minions_engine::lattice::WalkParams {
                     n2,
                     c2,
@@ -3470,7 +3513,7 @@ async fn main() -> anyhow::Result<()> {
                 step_dir_alpha,
                 step_dir_frac,
                 step_uniform_frac,
-                rooted: minions_engine::lattice::RootedParams {
+                rooted: RootedParams {
                     n: rooted_n,
                     min_per_kid: rooted_min,
                     c2,
@@ -3479,6 +3522,13 @@ async fn main() -> anyhow::Result<()> {
                     budget: rooted_budget,
                     mean_too: rooted_mean_too,
                     energy_temp: rooted_energy_temp,
+                    skip_forced: rooted_skip_forced,
+                    min_fates: rooted_min_fates,
+                    min_moves: rooted_min_moves,
+                    min_spawns: rooted_min_spawns,
+                    cap_moves: rooted_cap_moves,
+                    cap_spawns: rooted_cap_spawns,
+                    spawn_debias: rooted_spawn_debias,
                 },
                 rooted_secs,
                 rooted_per_t1,
