@@ -12,11 +12,16 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
 
+use anyhow::{anyhow, bail, Result};
 use clap::{Parser, Subcommand};
+use minions_engine::bfs::{Evaluator, MaterialEval, Params as BfsParams};
 use minions_engine::game::Minions;
 use minions_engine::latgen::{build_var_pool, VarPoolConfig, HANDICAP_MEAN};
 use minions_engine::lattice::RootedParams;
+use minions_engine::stepsp::{money_probe, Player};
 use minions_engine::tier1::T1Params;
 use playground_model_client::RemoteModelClient;
 
@@ -2906,9 +2911,10 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::MoneyProbe { net, positions, opening_turns, handicap, seed, ep, turns_left } => {
             let (vspec, lat) = lattice_play(&net, 1, 1)?;
-            let lat = lat.ok_or_else(|| anyhow::anyhow!("{net}: not a lattice net dir"))?;
-            let value = load_step_eval_runners(&vspec, &ep, 1)?;
-            minions_engine::stepsp::money_probe(value.as_ref(), lat.eval.as_ref(), positions, opening_turns, handicap, seed, turns_left)?;
+            let lat = lat.ok_or_else(|| anyhow!("{net}: not a lattice net dir"))?;
+            let use_steps = env::var("MONEY_PROBE_STEPS").is_ok_and(|x| x == "1");
+            let value = resolve_step_eval(&vspec, &ep, 1, !use_steps)?;
+            money_probe(value.as_ref(), lat.eval.as_ref(), positions, opening_turns, handicap, seed, turns_left)?;
         }
         Cmd::SearchTree { net, pool, index, swings, n1, inflight, top, top2, seed } => {
             let (_, lp) = lattice_play(&net, n1, inflight)?;
@@ -3270,11 +3276,12 @@ async fn main() -> anyhow::Result<()> {
             // builds were most of a short match's time and memory.
             anyhow::ensure!(t2_widen == "current" || t2_widen == "static", "--t2-widen: current or static");
             let tt = minions_engine::two_tier::TwoTierParams { c_uct: t2_c, retries: t2_retries, widen_current: t2_widen == "current" };
-            let player = |spec: &str, expansions: u64, power: f32, two: bool, n1: u32, inflight: usize| -> anyhow::Result<minions_engine::stepsp::Player> {
-                let params = minions_engine::bfs::Params { heads, power, ..Default::default() };
+            let player = |spec: &str, expansions: u64, power: f32, two: bool, n1: u32, inflight: usize| -> Result<Player> {
+                let params = BfsParams { heads, power, ..Default::default() };
                 let two_tier = two.then(|| tt.clone());
                 let (spec, lattice) = lattice_play(spec, n1, inflight)?;
-                Ok(minions_engine::stepsp::Player { eval: load_step_eval_runners(&spec, &ep, 1)?, expansions, params, two_tier, lattice, solver: false })
+                let eval = resolve_step_eval(&spec, &ep, 1, lattice.is_some())?;
+                Ok(Player { eval, expansions, params, two_tier, lattice, solver: false })
             };
             let pa = player(&a, expansions, power, two_tier_a, n1, lattice_inflight)?;
             // `--b x,y,...`: a match against each in turn (seed + its index),
@@ -3320,11 +3327,12 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::StepsVsMcts { a, old, pairs, ep, seed, expansions, heads, sims, candidates, t_steps, resample_every, threads, equal_time, n1, lattice_inflight } => {
             let (a_eval, lattice) = lattice_play(&a, n1, lattice_inflight)?;
-            let t = std::time::Instant::now();
-            let steps = minions_engine::stepsp::Player {
-                eval: load_step_eval(&a_eval, &ep)?,
+            let t = Instant::now();
+            let eval = resolve_step_eval(&a_eval, &ep, 2, lattice.is_some())?;
+            let steps = Player {
+                eval,
                 expansions,
-                params: minions_engine::bfs::Params { heads, ..Default::default() },
+                params: BfsParams { heads, ..Default::default() },
                 two_tier: None,
                 lattice,
                 solver: false,
@@ -3707,12 +3715,26 @@ fn load_step_eval(spec: &str, ep: &str) -> anyhow::Result<std::sync::Arc<dyn min
     load_step_eval_runners(spec, ep, 2)
 }
 
+/// Step evaluator for a player: lattice players never invoke `Player.eval`
+/// (turns and bids use `Player.lattice`), so skip loading `value_sparse.onnx`
+/// and pass [`MaterialEval`] instead.
+fn resolve_step_eval(
+    spec: &str,
+    ep: &str,
+    runners: usize,
+    is_lattice: bool,
+) -> Result<Arc<dyn Evaluator>> {
+    if is_lattice {
+        return Ok(Arc::new(MaterialEval));
+    }
+    load_step_eval_runners(spec, ep, runners)
+}
+
 /// [`load_step_eval`] with `runners` GPU threads for an ONNX net (each holds
 /// one session, i.e. one TensorRT engine load, per batch shape).
-fn load_step_eval_runners(spec: &str, ep: &str, runners: usize) -> anyhow::Result<std::sync::Arc<dyn minions_engine::bfs::Evaluator>> {
-    use std::sync::Arc;
+fn load_step_eval_runners(spec: &str, ep: &str, runners: usize) -> Result<Arc<dyn Evaluator>> {
     if spec == "material" {
-        return Ok(Arc::new(minions_engine::bfs::MaterialEval));
+        return Ok(Arc::new(MaterialEval));
     }
     if let Some(dir) = spec.strip_prefix("old:") {
         let dir = std::path::Path::new(dir);
@@ -4087,11 +4109,30 @@ fn bench(
 }
 
 /// Letters f, m, s -> a `Lattice::quick_stages` mask (fates 1, moves 2, spawns 4).
-fn stage_mask(s: &str) -> anyhow::Result<u8> {
+fn stage_mask(s: &str) -> Result<u8> {
     s.chars().try_fold(0u8, |m, c| match c {
         'f' => Ok(m | 1),
         'm' => Ok(m | 2),
         's' => Ok(m | 4),
-        _ => anyhow::bail!("quick stages: {s:?} (letters f, m, s)"),
+        _ => bail!("quick stages: {s:?} (letters f, m, s)"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_step_eval_skips_value_sparse_for_lattice_players() {
+        let ev = resolve_step_eval("/nonexistent/dir/value_sparse.onnx", "trt", 1, true).unwrap();
+        let vals = ev.eval(&[]).unwrap();
+        assert!(vals.is_empty());
+    }
+
+    #[test]
+    fn resolve_step_eval_loads_material_for_non_lattice() {
+        let ev = resolve_step_eval("material", "cpu", 1, false).unwrap();
+        let vals = ev.eval(&[]).unwrap();
+        assert!(vals.is_empty());
+    }
 }

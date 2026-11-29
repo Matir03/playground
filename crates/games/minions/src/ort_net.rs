@@ -12,7 +12,9 @@
 //! runtime via `ORT_DYLIB_PATH`, and TensorRT caches built engines under
 //! `<live>/trt_cache` — the first run pays the build, later ones do not.
 
-use std::path::Path;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use ort::ep::cuda::ConvAlgorithmSearch;
@@ -529,6 +531,45 @@ pub(crate) fn build_trt_profile_graph(
     build_trt_profile_stream(path, fp16, cache_dir, min, opt, max, cuda_graph, None)
 }
 
+/// Shared TensorRT timing-cache directory (kernel tactic timings only, zero
+/// weights — safe to share across generations while keeping engine caches
+/// strictly per-net).
+///
+/// Controlled by `LATTICE_TRT_TIMING_CACHE`:
+/// - `"0"` disables the timing cache (`None`).
+/// - Non-empty path uses that directory directly.
+/// - Unset or empty defaults to `<model_dir>/../trt_timing_cache` when
+///   `model_path`'s directory has a parent.
+fn trt_timing_cache_dir_with_env(model_path: &Path, env_val: Option<&str>) -> Option<PathBuf> {
+    if let Some(raw) = env_val {
+        let trimmed = raw.trim();
+        if trimmed == "0" {
+            return None;
+        }
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let model_dir = model_path.parent()?;
+    if model_dir.as_os_str().is_empty() || model_dir == Path::new(".") {
+        return None;
+    }
+    model_dir.parent().map(|p| p.join("trt_timing_cache"))
+}
+
+fn apply_trt_timing_cache(trt: TensorRT, model_path: &Path) -> TensorRT {
+    let env_val = env::var("LATTICE_TRT_TIMING_CACHE").ok();
+    let Some(timing_dir) = trt_timing_cache_dir_with_env(model_path, env_val.as_deref()) else {
+        return trt;
+    };
+    if fs::create_dir_all(&timing_dir).is_ok() {
+        trt.with_timing_cache(true)
+            .with_timing_cache_path(timing_dir.to_string_lossy())
+    } else {
+        trt
+    }
+}
+
 /// [`build_trt_profile_graph`] running on `stream` (a CUDA stream handle) when given: TensorRT's work and the
 /// caller's copies on that stream are then ordered without host synchronization between them.
 #[allow(clippy::too_many_arguments)]
@@ -542,11 +583,11 @@ pub(crate) fn build_trt_profile_stream(
     cuda_graph: bool,
     stream: Option<usize>,
 ) -> anyhow::Result<Session> {
-    std::fs::create_dir_all(cache_dir).ok();
+    fs::create_dir_all(cache_dir).ok();
     // LATTICE_T2_INT8=1 (an experiment): tier2.onnx in INT8 with the ranges
     // in `cache_dir`/calibration.flatbuffers (onnxruntime.quantization's
     // write_calibration_table).
-    let int8 = std::env::var("LATTICE_T2_INT8").is_ok_and(|v| v == "1")
+    let int8 = env::var("LATTICE_T2_INT8").is_ok_and(|v| v == "1")
         && path.file_name().is_some_and(|f| f == "tier2.onnx");
     let mut trt = TensorRT::default();
     if int8 {
@@ -554,15 +595,17 @@ pub(crate) fn build_trt_profile_stream(
             .with_int8(true)
             .with_int8_calibration_table_name("calibration.flatbuffers");
     }
-    let trt = trt
-        .with_device_id(0)
-        .with_fp16(fp16)
-        .with_cuda_graph(cuda_graph)
-        .with_engine_cache(true)
-        .with_engine_cache_path(cache_dir.to_string())
-        .with_profile_min_shapes(min)
-        .with_profile_opt_shapes(opt)
-        .with_profile_max_shapes(max);
+    let trt = apply_trt_timing_cache(
+        trt.with_device_id(0)
+            .with_fp16(fp16)
+            .with_cuda_graph(cuda_graph)
+            .with_engine_cache(true)
+            .with_engine_cache_path(cache_dir.to_string())
+            .with_profile_min_shapes(min)
+            .with_profile_opt_shapes(opt)
+            .with_profile_max_shapes(max),
+        path,
+    );
     // SAFETY: the stream belongs to the runner that owns this session and outlives it.
     let trt = match stream {
         Some(st) => unsafe { trt.with_compute_stream(st as *mut ()) },
@@ -609,8 +652,8 @@ pub(crate) fn build(path: &Path, ep: &str, fp16: bool, cache_dir: &str) -> anyho
     };
     let providers = match ep {
         "trt" => {
-            std::fs::create_dir_all(cache_dir).ok();
-            vec![
+            fs::create_dir_all(cache_dir).ok();
+            let trt = apply_trt_timing_cache(
                 TensorRT::default()
                     .with_device_id(0)
                     .with_fp16(fp16)
@@ -644,12 +687,16 @@ pub(crate) fn build(path: &Path, ep: &str, fp16: bool, cache_dir: &str) -> anyho
                     .with_engine_cache_path(cache_dir.to_string())
                     // Experiment knobs (unset = TensorRT/ORT defaults).
                     .with_builder_optimization_level(
-                        std::env::var("MINIONS_TRT_OPT_LEVEL")
+                        env::var("MINIONS_TRT_OPT_LEVEL")
                             .ok()
                             .and_then(|v| v.parse().ok())
                             .unwrap_or(3),
-                    )
-                    .build(),
+                    ),
+                path,
+            )
+            .build();
+            vec![
+                trt,
                 cuda().build(), // per-node fallback where TRT cannot build
             ]
         }
@@ -2716,5 +2763,53 @@ mod native_f16_tests {
         ] {
             assert!(r < 2e-2, "{name} disagrees by {r}");
         }
+    }
+
+    #[test]
+    fn trt_timing_cache_dir_resolution() {
+        let p = Path::new("data/models/minions/board10/nets/gen152/tier1.onnx");
+        assert_eq!(
+            trt_timing_cache_dir_with_env(p, None),
+            Some(PathBuf::from("data/models/minions/board10/nets/trt_timing_cache"))
+        );
+        assert_eq!(
+            trt_timing_cache_dir_with_env(p, Some("")),
+            Some(PathBuf::from("data/models/minions/board10/nets/trt_timing_cache"))
+        );
+        assert_eq!(
+            trt_timing_cache_dir_with_env(p, Some("  ")),
+            Some(PathBuf::from("data/models/minions/board10/nets/trt_timing_cache"))
+        );
+        assert_eq!(trt_timing_cache_dir_with_env(p, Some("0")), None);
+        assert_eq!(trt_timing_cache_dir_with_env(p, Some(" 0 ")), None);
+        assert_eq!(
+            trt_timing_cache_dir_with_env(p, Some("/var/cache/trt_tc")),
+            Some(PathBuf::from("/var/cache/trt_tc"))
+        );
+        assert_eq!(
+            trt_timing_cache_dir_with_env(Path::new("/abs/nets/gen9/tier2.onnx"), None),
+            Some(PathBuf::from("/abs/nets/trt_timing_cache"))
+        );
+        assert_eq!(
+            trt_timing_cache_dir_with_env(Path::new("gen9/tier1.onnx"), None),
+            Some(PathBuf::from("trt_timing_cache"))
+        );
+        assert_eq!(
+            trt_timing_cache_dir_with_env(Path::new("tier1.onnx"), None),
+            None
+        );
+        assert_eq!(
+            trt_timing_cache_dir_with_env(Path::new("./tier1.onnx"), None),
+            None
+        );
+        assert_eq!(
+            trt_timing_cache_dir_with_env(Path::new("/tier1.onnx"), None),
+            None
+        );
+        // Explicit env var works even when model_path has no parent dir.
+        assert_eq!(
+            trt_timing_cache_dir_with_env(Path::new("tier1.onnx"), Some("/tmp/shared_tc")),
+            Some(PathBuf::from("/tmp/shared_tc"))
+        );
     }
 }

@@ -2779,6 +2779,11 @@ def main():
     ap.add_argument("--holdout-energy-max", type=int, default=0, help="cap held-out energy groups evaluated in holdout() via uniform strided subsample across gens (0 = all held-out energy groups)")
     ap.add_argument("--skip-holdout-before", action="store_true", help="skip the initial holdout() evaluation before training (saves ~10-25s/gen; holdout_before is recorded as null in meta.json)")
     ap.add_argument("--export-only", action="store_true", help="export --t1/--init (or random weights) to --out")
+    ap.add_argument(
+        "--no-steps-export-onnx",
+        action="store_true",
+        help="skip exporting legacy steps-format value.onnx and value_sparse.onnx (saves ~11s/gen and ~27 MB/gen; lattice search/matches use tier1.onnx + tier2.onnx)",
+    )
     ap.add_argument("--t2h-share", type=float, default=0.0, help="each tier-2 batch takes this fraction from harvested (t2h/) records and the rest from the others (0: uniform over all records)")
     ap.add_argument("--t2h-prior-q", type=float, default=0.0, help="harvested prior targets = softmax(kid q / TAU) over kids with value targets (0 = their visits)")
     ap.add_argument("--t2h-prior-temp", type=float, default=1.0, help="harvested prior targets = visits^(1/T)")
@@ -3008,8 +3013,9 @@ def main():
         if rank is not None:
             torch.save(rank.state_dict(), os.path.join(args.out, "rank.pt"))
         export_onnx(trunk, t2, args.out, dev, args.value_prior_tau, args.t1_from_t2, args.t1_node, args.t1_trunk, lview_v2=lview_v2)
-        # The tier-1 net alone, as a steps value net (steps-match etc.).
-        steps_export_onnx(net1, args.out, dev)
+        # The tier-1 net alone, as a steps value net (legacy steps-match / MONEY_PROBE_STEPS=1).
+        if not args.no_steps_export_onnx:
+            steps_export_onnx(net1, args.out, dev)
         extra_meta = {}
         if lview_v2:
             extra_meta["lview_v2"] = True

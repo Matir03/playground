@@ -2099,9 +2099,12 @@ pub fn play_match(
             Some(s) => s.clone(),
             None => {
                 let compute_bid = || -> Result<i16> {
-                    let (ba, bb) = (player_bid(a, *salt)?, player_bid(b, *salt)?);
-                    // The two bids' average (rounded toward zero) is the handicap.
-                    Ok((ba + bb) / 2)
+                    let x = match (a.solver, b.solver) {
+                        (false, true) => player_bid(a, *salt)?,
+                        (true, false) => player_bid(b, *salt)?,
+                        _ => (player_bid(a, *salt)? + player_bid(b, *salt)?) / 2,
+                    };
+                    Ok(x)
                 };
                 let x = if !unpaired {
                     let mut slot = pair_bids[i].lock().unwrap();
@@ -2307,7 +2310,7 @@ pub fn play_vs_mcts(
     let mut games = Vec::with_capacity(2 * pairs);
     for _ in 0..pairs {
         let salt: u64 = rng.gen();
-        let sb = f64::from(bid(steps.eval.as_ref(), salt)?);
+        let sb = f64::from(player_bid(steps, salt)?);
         let b = match mcts_bid {
             Some(m) => ((sb + m) / 2.0).trunc() as i16,
             None => sb as i16,
@@ -2461,7 +2464,9 @@ pub fn play_vs_mcts(
 
 #[cfg(test)]
 mod tests {
-    use super::outcome_code;
+    use super::*;
+    use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, ValueOut};
+    use crate::tier1::T1Params;
 
     #[test]
     fn outcome_codes() {
@@ -2472,6 +2477,64 @@ mod tests {
         assert_eq!(outcome_code(0, 3, 5, 9), 2 | (4 << 2));
         // Unfinished game: unknown, whatever the turns.
         assert_eq!(outcome_code(0, 0, 5, 9), 0);
+    }
+
+    struct PanicEval;
+
+    impl Evaluator for PanicEval {
+        fn eval(&self, _views: &[View]) -> Result<Vec<f32>> {
+            panic!("Player.eval must not be invoked when Player.lattice is Some");
+        }
+    }
+
+    struct ConstLatticeEval;
+
+    impl LatticeEval for ConstLatticeEval {
+        fn both(
+            &self,
+            reqs: &[ExpandReq],
+            states: &[&StepState],
+        ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+            let exps = reqs
+                .iter()
+                .map(|r| ExpandOut {
+                    logits: vec![0.0; r.slots.len()],
+                    values: vec![0.5; r.slots.len()],
+                    value: 0.5,
+                    energy: f32::NAN,
+                    trunk: None,
+                })
+                .collect();
+            let vals = states
+                .iter()
+                .map(|_| ValueOut { v: 0.5, trunk: None })
+                .collect();
+            Ok((exps, vals))
+        }
+    }
+
+    #[test]
+    fn lattice_player_never_calls_steps_eval() {
+        let lp = LatticePlay {
+            eval: Arc::new(ConstLatticeEval),
+            n1: 2,
+            inflight: 1,
+            params: T1Params::default(),
+            secs: 0.0,
+            cheap: None,
+        };
+        let p = Player {
+            eval: Arc::new(PanicEval),
+            expansions: 0,
+            params: Params::default(),
+            two_tier: None,
+            lattice: Some(lp),
+            solver: false,
+        };
+        let state = Minions::initial_state();
+        let _ = player_bid(&p, 1).unwrap();
+        let _ = player_even_bid(&p, &state, 1).unwrap();
+        let _ = p.turn(&state, 1).unwrap();
     }
 }
 

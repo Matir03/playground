@@ -413,7 +413,7 @@ def warmfit_t1_head(
     }
 
 
-def export_seed_checkpoint(net1, t2, out_dir, dev, meta_info, src_dir=None, t1_trunk=True):
+def export_seed_checkpoint(net1, t2, out_dir, dev, meta_info, src_dir=None, t1_trunk=True, export_steps_onnx=True):
     """Save weights, export ONNX (--t1-trunk or --t1-node, lview_v2=True), and copy auxiliary heads."""
     os.makedirs(out_dir, exist_ok=True)
     net1.eval()
@@ -422,7 +422,8 @@ def export_seed_checkpoint(net1, t2, out_dir, dev, meta_info, src_dir=None, t1_t
     torch.save(net1.state_dict(), os.path.join(out_dir, "net.pt"))
     torch.save(t2.state_dict(), os.path.join(out_dir, "t2.pt"))
     L.export_onnx(trunk, t2, out_dir, dev, t1_node=not t1_trunk, t1_trunk=t1_trunk, lview_v2=True)
-    SL.export_onnx(net1, out_dir, dev)
+    if export_steps_onnx:
+        SL.export_onnx(net1, out_dir, dev)
 
     # Copy auxiliary distribution heads (cdf/cdf2/rank) from source checkpoint if present.
     copied_aux = []
@@ -528,9 +529,13 @@ def run_self_test():
             {"t1_arch": t1_arch, "arch": t2_arch, "norm": "bn", "v2_zero_max_abs_diff": max_diff, "warmfit": wf},
             src_dir=src_dir,
         )
-        for fn in ("net.pt", "t2.pt", "tier1.onnx", "tier2.onnx", "value.onnx", "value_sparse.onnx", "lattice.json", "meta.json"):
+        for fn in ("net.pt", "t2.pt", "tier1.onnx", "tier2.onnx", "lattice.json", "meta.json"):
             p = os.path.join(out_dir, fn)
             assert os.path.exists(p) and os.path.getsize(p) > 0, f"missing or empty artifact {p}"
+        for fn in ("value.onnx", "value_sparse.onnx"):
+            p = os.path.join(out_dir, fn)
+            if os.path.exists(p):
+                assert os.path.getsize(p) > 0, f"empty optional artifact {p}"
         meta = json.load(open(os.path.join(out_dir, "meta.json")))
         lat = json.load(open(os.path.join(out_dir, "lattice.json")))
         assert meta.get("lview_v2") is True, meta
@@ -565,6 +570,7 @@ def main():
     ap.add_argument("--skip-warmfit", action="store_true", help="skip net1.head warm-fit (only zero dead cols, enable gpool, export)")
     ap.add_argument("--max-records", type=int, default=0, help="cap t1 records loaded for warm-fit (0 = all)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--no-steps-export-onnx", action="store_true", help="skip exporting legacy steps-format value.onnx and value_sparse.onnx")
     ap.add_argument("--dry-run", action="store_true", help="run on CPU into a temp dir (unless --out given) and verify all invariants")
     ap.add_argument("--self-test", action="store_true", help="run fast synthetic CPU unit test and exit")
     args = ap.parse_args()
@@ -682,7 +688,10 @@ def main():
 
     if args.dry_run and not args.out:
         with tempfile.TemporaryDirectory(prefix="v2_resume_dryrun_") as tmp:
-            export_seed_checkpoint(net1, t2, tmp, dev, meta_out, src_dir=args.src, t1_trunk=t1_trunk)
+            export_seed_checkpoint(
+                net1, t2, tmp, dev, meta_out,
+                src_dir=args.src, t1_trunk=t1_trunk, export_steps_onnx=not args.no_steps_export_onnx,
+            )
             meta_chk = json.load(open(os.path.join(tmp, "meta.json")))
             lat_chk = json.load(open(os.path.join(tmp, "lattice.json")))
             assert meta_chk["lview_v2"] is True and lat_chk["lview_v2"] is True
@@ -692,7 +701,10 @@ def main():
             assert os.path.getsize(os.path.join(tmp, "tier2.onnx")) > 0
             print("dry-run export check PASSED (temporary dir cleaned up)")
     else:
-        export_seed_checkpoint(net1, t2, args.out, dev, meta_out, src_dir=args.src, t1_trunk=t1_trunk)
+        export_seed_checkpoint(
+            net1, t2, args.out, dev, meta_out,
+            src_dir=args.src, t1_trunk=t1_trunk, export_steps_onnx=not args.no_steps_export_onnx,
+        )
 
 
 if __name__ == "__main__":

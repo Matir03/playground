@@ -28,6 +28,7 @@ GATE_SYNC=${GATE_SYNC:-1}
 CHAIN=${CHAIN:-1}
 SP_CHAMP=${SP_CHAMP:-0}
 KEEP_DATA=${KEEP_DATA:-12}
+KEEP_TRT_CACHES=${KEEP_TRT_CACHES:-4}
 START_MEAN=${START_MEAN:-0}
 VPRIOR=${VPRIOR:-100}
 export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.50}
@@ -192,6 +193,20 @@ train_gen() {  # train_gen <g>: train gen g from $(base) on the last WINDOW comp
   [ "${CHAIN:-1}" = 1 ] && echo "$g" > "$D/chain"
   grep -E '^(t2:|holdout)' "$D/nets/gen$g.train.log" | sed 's/^/  /'
 }
+prune_trt_caches() {  # prune_trt_caches <cur_gen>: remove rebuildable *.trt_cache from old nets/gen* dirs
+  local cur=$1 keep=${KEEP_TRT_CACHES:-4}
+  local c_champ c_chain c_eval old
+  c_champ=$(champ)
+  c_chain=$(cat "$D/chain" 2>/dev/null || true)
+  c_eval=$(cat "$D/evals.lock" 2>/dev/null || true)
+  for old in $(ls "$D/nets" 2>/dev/null | sed -n 's/^gen\([0-9]*\)$/\1/p' | sort -n); do
+    [ "$old" -le $((cur - keep)) ] || continue
+    [ "$old" = "$c_champ" ] && continue
+    [ -n "$c_chain" ] && [ "$old" = "$c_chain" ] && continue
+    [ -n "$c_eval" ] && [ "$old" = "$c_eval" ] && continue
+    rm -rf "$D/nets/gen$old/"*.trt_cache
+  done
+}
 while [ ! -f "$D/STOP" ]; do
   sp=$(base)
   [ "${SP_CHAMP:-0}" = 1 ] && sp=$(champ)
@@ -256,6 +271,7 @@ while [ ! -f "$D/STOP" ]; do
   for old in $(ls "$D/data" | sed -n 's/^gen\([0-9]*\)$/\1/p' | sort -n); do
     [ "$old" -le $((gen - KEEP_DATA)) ] && rm -rf "$D/data/gen$old"
   done
+  prune_trt_caches "$gen"
   gen=$((gen + 1))
 done
 echo "=== stopped ($(date '+%m-%d %T'))"

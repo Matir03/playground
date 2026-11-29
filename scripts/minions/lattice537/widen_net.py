@@ -650,6 +650,7 @@ def save_widened(
     out_noise: float,
     seed: int,
     export_onnx_files: bool = True,
+    export_steps_onnx: bool = True,
     dev: str = "cpu",
 ):
     os.makedirs(out_dir, exist_ok=True)
@@ -675,7 +676,8 @@ def save_widened(
             t1_trunk=cfg["t1_trunk"],
             lview_v2=cfg["lview_v2"],
         )
-        sl.export_onnx(net1_new, out_dir, dev)
+        if export_steps_onnx:
+            sl.export_onnx(net1_new, out_dir, dev)
 
     new_meta = dict(cfg["meta"])
     new_meta["t1_arch"] = widen_info["t1_arch"]
@@ -864,7 +866,7 @@ def run_self_test(in_dir: str, t1_ch: int, t2_ch: int, dev: str = "cpu"):
     # Test 3: Full save + ONNX export + reload via load_teacher_models
     with tempfile.TemporaryDirectory(prefix="test_widen_onnx_") as td:
         save_widened(td, in_dir, n1_save, n2_save, c1_save, c2_save, rk_save, cfg, info_save, in_noise=0.25, out_noise=0.0, seed=42, export_onnx_files=True, dev=dev)
-        expected_files = ["net.pt", "t2.pt", "tier1.onnx", "tier2.onnx", "value.onnx", "value_sparse.onnx", "lattice.json", "meta.json"]
+        expected_files = ["net.pt", "t2.pt", "tier1.onnx", "tier2.onnx", "lattice.json", "meta.json"]
         if cfg["cdf_file"]:
             expected_files.append(cfg["cdf_file"])
         if cfg["cdf2_file"]:
@@ -872,6 +874,10 @@ def run_self_test(in_dir: str, t1_ch: int, t2_ch: int, dev: str = "cpu"):
         for fn in expected_files:
             fp = os.path.join(td, fn)
             assert os.path.exists(fp) and os.path.getsize(fp) > 0, f"Missing/empty artifact: {fn}"
+        for fn in ("value.onnx", "value_sparse.onnx"):
+            fp = os.path.join(td, fn)
+            if os.path.exists(fp):
+                assert os.path.getsize(fp) > 0, f"Empty optional artifact: {fn}"
         lat_out = json.load(open(os.path.join(td, "lattice.json")))
         assert lat_out["c_trunk"] == t1_ch and lat_out.get("lview_v2") == cfg["lview_v2"], lat_out
         meta_out = json.load(open(os.path.join(td, "meta.json")))
@@ -896,6 +902,7 @@ def main():
     ap.add_argument("--noise", type=float, default=None, help="Deprecated alias: sets --in-noise X and --out-noise 0.1*X when those flags are omitted")
     ap.add_argument("--seed", type=int, default=0, help="RNG seed for channel duplication mapping and noise")
     ap.add_argument("--no-onnx", action="store_true", help="Skip ONNX export (save .pt + meta.json only)")
+    ap.add_argument("--no-steps-export-onnx", action="store_true", help="Skip exporting legacy steps-format value.onnx and value_sparse.onnx")
     ap.add_argument("--no-verify", action="store_true", help="Skip forward equivalence verification")
     ap.add_argument("--self-test", action="store_true", help="Run full CPU self-test suite (exact step-0, twin_sep>=0.20, 30-step AdamW divergence, ONNX export)")
     args = ap.parse_args()
@@ -954,7 +961,9 @@ def main():
         args.out_dir, args.in_dir,
         net1_new, t2_new, cdf_new, cdf2_new, rank_new,
         cfg, info, in_noise=in_noise, out_noise=out_noise, seed=args.seed,
-        export_onnx_files=not args.no_onnx, dev=dev,
+        export_onnx_files=not args.no_onnx,
+        export_steps_onnx=not args.no_steps_export_onnx,
+        dev=dev,
     )
     print(f"Saved widened checkpoint to {args.out_dir} (t1={info['t1_arch']}, t2={info['arch']}, onnx={not args.no_onnx})")
 
