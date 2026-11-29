@@ -1515,8 +1515,6 @@ impl CorePoolState {
 /// candidates in a Core share identical `v0` (`std_C(v0) == 0.0`).
 const CORE_V0_STD_FLOOR: f64 = 1e-4;
 
-/// Per-Core promotion cap `M_C(N_C) = 2 + ceil(core_pool_c * sqrt(N_C))`.
-#[inline]
 fn slow_turn_secs_cfg() -> (bool, Option<f64>) {
     static CFG: OnceLock<(bool, Option<f64>)> = OnceLock::new();
     *CFG.get_or_init(|| {
@@ -1538,6 +1536,8 @@ struct CoreThompsonEntry {
     all_id: usize,
 }
 
+/// Per-Core promotion cap `M_C(N_C) = 2 + ceil(core_pool_c * sqrt(N_C))`.
+#[inline]
 fn core_pool_cap(core_pool_c: f32, core_visits: u32) -> usize {
     2 + (f64::from(core_pool_c.max(0.0)) * f64::from(core_visits).sqrt()).ceil() as usize
 }
