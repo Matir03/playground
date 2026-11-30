@@ -2871,6 +2871,7 @@ def main():
     ap.add_argument("--t1-batch", type=int, default=256, help="tier-1 records per step")
     ap.add_argument("--t1-weight", type=float, default=1.0)
     ap.add_argument("--freeze-bn", action="store_true", help="keep BatchNorm statistics fixed (layers in eval mode) while training the weights")
+    ap.add_argument("--bn-momentum", type=float, default=None, help="BatchNorm EMA momentum during training when --freeze-bn is off (default None = unchanged PyTorch default 0.1)")
     ap.add_argument("--norm", choices=["bn", "fixup", "fixscale", "onenorm"], default=None,
                     help="normalization (KataGo's kinds; see minions_steps_learner.NORM); default: the --t1/--init checkpoint's, else bn")
     ap.add_argument("--gpool", action="store_true", help="global pooling bias in every residual block (trunk and tier 2; zero-initialized, so older checkpoints load as they were); on automatically for checkpoints that have it")
@@ -2944,6 +2945,7 @@ def main():
     ap.add_argument("--hash-holdout", action="store_true", help="assign holdout membership deterministically via crc32('{dir_basename}:{local_idx}') % holdout_every == 0 across t2, t1, and t1e (sliding-window invariant; default False = legacy idx % holdout_every == 0)")
     ap.add_argument("--holdout-energy-max", type=int, default=0, help="cap held-out energy groups evaluated in holdout() via uniform strided subsample across gens (0 = all held-out energy groups)")
     ap.add_argument("--skip-holdout-before", action="store_true", help="skip the initial holdout() evaluation before training (saves ~10-25s/gen; holdout_before is recorded as null in meta.json)")
+    ap.add_argument("--fixed-holdout-dir", default=None, help="frozen never-trained data dir (with t1/, t2/, optional t1e/) evaluated after training without training on it; prints 'fixed_holdout after: <json>'")
     ap.add_argument("--export-only", action="store_true", help="export --t1/--init (or random weights) to --out")
     ap.add_argument(
         "--no-steps-export-onnx",
@@ -3029,6 +3031,10 @@ def main():
         sys.exit(f"--sh4-clamp must be > 0, got {args.sh4_clamp}")
     if args.holdout_energy_max < 0:
         sys.exit(f"--holdout-energy-max must be >= 0, got {args.holdout_energy_max}")
+    if args.bn_momentum is not None and (not math.isfinite(args.bn_momentum) or not (0.0 < args.bn_momentum <= 1.0)):
+        sys.exit(f"--bn-momentum must be finite and in (0, 1], got {args.bn_momentum}")
+    if args.fixed_holdout_dir is not None and not os.path.isdir(args.fixed_holdout_dir):
+        sys.exit(f"--fixed-holdout-dir does not exist or is not a directory: {args.fixed_holdout_dir}")
     if args.kid_move_gather and not args.lview:
         sys.exit("--kid-move-gather requires --lview")
     if args.energy_target in ("value", "boltz_ver_neg") and args.energy_tau <= 0.0:
@@ -3251,6 +3257,10 @@ def main():
             extra_meta["holdout_energy_max"] = args.holdout_energy_max
         if args.skip_holdout_before:
             extra_meta["skip_holdout_before"] = True
+        if args.bn_momentum is not None:
+            extra_meta["bn_momentum"] = args.bn_momentum
+        if args.fixed_holdout_dir is not None:
+            extra_meta["fixed_holdout_dir"] = args.fixed_holdout_dir
         if args.t1_visit_n0 > 0.0:
             extra_meta["t1_visit_n0"] = args.t1_visit_n0
         if args.node_visit_n0 > 0.0:
@@ -3392,6 +3402,7 @@ def main():
     if args.lview and args.energy_within_fate_weight > 0.0:
         print(f"energy within_fate: weight={args.energy_within_fate_weight} dq={args.energy_within_fate_dq} (target={args.energy_target}, pair_rel={args.energy_pair_rel})")
     dsk = None
+    hok = None
     if args.kid_rank_sub:
         krecs, kkids = load_t2(args.data, sub=args.kid_rank_sub)
         dsk_origin = list(LOAD_T2_ORIGIN)
@@ -3509,7 +3520,12 @@ def main():
         mse = (torch.sigmoid(logit) - y).pow(2).sum()
         return bce.item(), (bce - ent).item(), mse.item()
 
-    def holdout():
+    def holdout(
+        ds=ds, ho=ho,
+        xs1=xs1, ys1=ys1, vis1=vis1, out1=out1, has_out1=has_out1,
+        has_fast_vis=has_fast_vis, n_fast_out=n_fast_out, ho1=ho1, ho1_search=ho1_search,
+        es=es, hoe_cpu=hoe_cpu, dsk=dsk, hok=hok,
+    ):
         # Single-pass fp32 holdout: computes BCE, BCE-excess, and raw MSE for T2/T1/node,
         # plus pvnet, root/outcome T1 subsets, cdf, cdf2, and energy loss + sharpness in ONE pass
         # over ho / ho1 / hoe (eliminating 3x ho, 7x ho1, and 2x hoe redundant forward passes).
@@ -3991,6 +4007,11 @@ def main():
     if args.freeze_bn:
         for m in bn_all:
             m.eval()
+    elif args.bn_momentum is not None:
+        for m in bn_all:
+            m.momentum = args.bn_momentum
+        print(f"bn_momentum: {args.bn_momentum} applied to {len(bn_all)} BatchNorm layers")
+    bn_mom_restore = args.bn_momentum if (args.bn_momentum is not None and not args.freeze_bn) else 0.1
     if args.energy_only:
         trunk.eval()
         t2.eval()
@@ -4079,6 +4100,7 @@ def main():
            "energy_v0_distill_weight": args.energy_v0_distill_weight, "energy_v0_tau": args.energy_v0_tau,
            "t2_per_record_norm": args.t2_per_record_norm, "t2_stage_weights": t2_stage_weights,
            "hash_holdout": args.hash_holdout, "t1_visit_n0": args.t1_visit_n0, "node_visit_n0": args.node_visit_n0,
+           "bn_momentum": args.bn_momentum,
            "swa_start": args.swa_start, "ema_decay": args.ema_decay, "grad_clip": args.grad_clip, "sh4_clamp": args.sh4_clamp,
            "amp": amp_mode, "data": [os.path.abspath(d) for d in args.data], "t2_sub": args.t2_sub, "teacher": args.teacher}
     start = 0
@@ -4368,7 +4390,7 @@ def main():
                     energy_loss(trunk, t2, es, tre_cpu[torch.randint(len(tre_cpu), (args.energy_recal_batch or args.energy_batch,))],
                                 max_kids=args.energy_recal_kids or None)
         for m in bns:
-            m.momentum = 0.1
+            m.momentum = bn_mom_restore
         scope_note = " (t2 only; trunk frozen)" if args.freeze_trunk else ""
         print(f"BatchNorm statistics re-estimated over {args.bn_recal} batches{scope_note}")
         mem("BatchNorm re-estimate")
@@ -4415,7 +4437,7 @@ def main():
                 gb_cpu = tre_cpu[torch.randint(len(tre_cpu), (g_per_step,))]
                 energy_loss(trunk, t2, es, gb_cpu, grad_trunk=False, max_kids=recal_kids)
         for m in ehead_bns:
-            m.momentum = 0.1
+            m.momentum = bn_mom_restore
         for m, t_ in zip(mods_, modes_):
             m.training = t_
         print(f"ehead BatchNorm statistics re-estimated over {args.energy_bn_recal} batches ({g_per_step} groups/batch)")
@@ -4437,7 +4459,7 @@ def main():
                     x1 = xs1.dense(tr1[torch.randint(len(tr1), (args.t1_batch,), device=dev)])
                     t2._scalar_values(t2.forward_features(trunk.forward_trunk(x1), x1))
         for m in vhead_res_bns:
-            m.momentum = 0.1
+            m.momentum = bn_mom_restore
         for m, t_ in zip(mods_, modes_):
             m.training = t_
         print(f"vhead_res BatchNorm statistics re-estimated over {n_rider_recal} batches")
@@ -4465,27 +4487,83 @@ def main():
                 x1 = xs1.dense(tr1[torch.randint(len(tr1), (args.t1_batch,), device=dev)])
                 trunk(x1)
         for m in t1_head_bns:
-            m.momentum = 0.1
+            m.momentum = bn_mom_restore
         for m, t_ in zip(mods_, modes_):
             m.training = t_
         print(f"t1_head BatchNorm statistics re-estimated over {n_t1_head_recal} pure-t1 batches")
     final = holdout()
     print("holdout after:", json.dumps(final))
     mem("holdout after")
-    save(
-        {
-            "t1": args.t1,
-            "init": args.init,
-            "data": args.data,
-            "records": ds.n,
-            "t1_records": len(r1),
-            "holdout_before": base,
-            "holdout": final,
-            "average": args.average,
-            "steps": steps,
-            "train_seconds": time.time() - t0,
-        }
-    )
+    fixed_final = None
+    if args.fixed_holdout_dir is not None:
+        fdir = args.fixed_holdout_dir
+        f_t2_paths = [p for sb in args.t2_sub.split(",") for p in sorted(glob.glob(os.path.join(fdir, sb, "chunk_*.bin")))]
+        if f_t2_paths:
+            f_recs, f_kids = load_t2([fdir], sub=args.t2_sub, min_turns=args.t2h_min_turns, drop_t2h_kids=args.t2h_drop_kids)
+            ds_f = T2Set(f_recs, f_kids, dev, args.all_visit_targets, t2.slots)
+            ds_f.teacher = None
+            ds_f.min_support = args.min_cell_support
+            ds_f.per_record_norm = args.t2_per_record_norm
+            ds_f.stage_weights = t2_stage_weights
+            ds_f.ranks = None
+            ds_f.kth = None
+            ho_f = torch.arange(ds_f.n, device=dev)
+        else:
+            ds_f = None
+            ho_f = torch.empty(0, dtype=torch.long, device=dev)
+        f_t1_paths = sorted(glob.glob(os.path.join(fdir, "t1", "chunk_*.bin")))
+        if f_t1_paths:
+            r1_f, _, _ = load_chunks([os.path.join(fdir, "t1")])
+            r1_f = r1_f[turn_records(r1_f)]
+            xs1_f = SparseSet(r1_f, dev)
+            ys1_f = torch.from_numpy(r1_f["target"].astype(np.float32)).to(dev)
+            out1_f_np, has_out1_f_np = outcome_value_discounted(r1_f) if args.outcome_discount else _sl.outcome_value(r1_f)
+            has_out1_f = torch.from_numpy(has_out1_f_np).to(dev)
+            out1_f = torch.from_numpy(out1_f_np).to(dev)
+            vis1_f = torch.from_numpy(r1_f["visits"].astype(np.float32)).to(dev)
+            has_fast_vis_f = bool((vis1_f == 0).any().item())
+            n_fast_out_f = int(((vis1_f == 0) & has_out1_f).sum().item()) if has_fast_vis_f else 0
+            ho1_f = torch.arange(len(r1_f), device=dev)
+            ho1_search_f = ho1_f[vis1_f[ho1_f] > 0] if has_fast_vis_f else ho1_f
+        else:
+            xs1_f = None
+            ys1_f = torch.empty(0, device=dev)
+            vis1_f = torch.empty(0, device=dev)
+            out1_f = torch.empty(0, device=dev)
+            has_out1_f = torch.empty(0, dtype=torch.bool, device=dev)
+            has_fast_vis_f = False
+            n_fast_out_f = 0
+            ho1_f = torch.empty(0, dtype=torch.long, device=dev)
+            ho1_search_f = ho1_f
+        f_t1e_paths = sorted(glob.glob(os.path.join(fdir, "t1e", "chunk_*.bin")))
+        if args.lview and f_t1e_paths:
+            es_f, _, _ = ESet.from_dirs([fdir], dev, min_visits=args.energy_min_group_visits)
+            hoe_f_cpu = torch.arange(es_f.n, dtype=torch.int64) if es_f is not None else torch.empty(0, dtype=torch.int64)
+        else:
+            es_f = None
+            hoe_f_cpu = None
+        fixed_final = holdout(
+            ds=ds_f, ho=ho_f,
+            xs1=xs1_f, ys1=ys1_f, vis1=vis1_f, out1=out1_f, has_out1=has_out1_f,
+            has_fast_vis=has_fast_vis_f, n_fast_out=n_fast_out_f, ho1=ho1_f, ho1_search=ho1_search_f,
+            es=es_f, hoe_cpu=hoe_f_cpu, dsk=None, hok=None,
+        )
+        print("fixed_holdout after:", json.dumps(fixed_final))
+    save_meta = {
+        "t1": args.t1,
+        "init": args.init,
+        "data": args.data,
+        "records": ds.n,
+        "t1_records": len(r1),
+        "holdout_before": base,
+        "holdout": final,
+        "average": args.average,
+        "steps": steps,
+        "train_seconds": time.time() - t0,
+    }
+    if fixed_final is not None:
+        save_meta["fixed_holdout"] = fixed_final
+    save(save_meta)
     print("final", json.dumps({"holdout": final, "records": ds.n, "t1_records": len(r1), "steps": steps}))
     mem("save + export")
 
