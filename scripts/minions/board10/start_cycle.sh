@@ -15,22 +15,26 @@ if ps -eo args | grep -q "^bash $D/cycle.sh"; then
   exit 0
 fi
 source scripts/ort-env.sh > /dev/null
-export MINIONS_N=10 PW_C=${PW_C:-16} PW_ALPHA=${PW_ALPHA:-0.5}
+export MINIONS_N=10 PW_C=${PW_C:-12} PW_ALPHA=${PW_ALPHA:-0.5} C1=${C1:-0.75}
 export GEN_SECS=${GEN_SECS:-0} N1=${N1:-800} LR=${LR:-3e-4} EPOCHS=${EPOCHS:-0.5} WINDOW=${WINDOW:-8} MIN_WINDOW=${MIN_WINDOW:-2} SP_CHAMP=${SP_CHAMP:-0} RESET_MIN=${RESET_MIN:-0}
 export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.50}
 if [ -n "${DATA_MIN_GEN:-}" ]; then export DATA_MIN_GEN; fi
-export T1_ARCH=${T1_ARCH:-pos:128x10} T2_ARCH=${T2_ARCH:-32x4}
+export T1_ARCH=${T1_ARCH:-pos:128x10} T2_ARCH=${T2_ARCH:-48x6}
 export T1_BATCH=${T1_BATCH:-512} T2_BATCH=${T2_BATCH:-512}
 
-# V2 + Section 5 training upgrades (all env-overridable):
-# - lview_v2 + gpool + --t1-node (0.00e+00 lossless step-0 preservation from gen109)
-# - --outcome-weight 0.2 --outcome-discount (exact steps.rs DEPTH_LAMBDA=0.5, MAX_TURNS=30)
-# - conv3x3_pool + pairwise_ver on fully searched roots (emin = 0.75 * N1) + --energy-detach + --energy-max-gens 4
+# V2 + Section 5 + Phase 3 training upgrades (all env-overridable):
+# - lview_v2 + gpool + gpool-se + kid-move-gather + --t1-node on 48x6 (full 10x10 r=12 RF)
+# - depth-ramped --outcome-weight-min 0.15 --outcome-weight-max 0.45 --outcome-discount
+# - conv3x3_pool + pairwise_ver + within-fate (0.3/0.006) on fully searched roots (emin = 0.75 * N1)
 # - --amp auto, --freeze-bn, --hash-holdout, --holdout-energy-max 512, CDF=0/CDF2=0
 LVIEW_V2=${LVIEW_V2:-1}
 GPOOL=${GPOOL:-1}
+GPOOL_SE=${GPOOL_SE:-1}
+KID_MOVE_GATHER=${KID_MOVE_GATHER:-1}
 T1_TRUNK=${T1_TRUNK:-0}
 OUTCOME_WEIGHT=${OUTCOME_WEIGHT:-0.2}
+OUTCOME_WEIGHT_MIN=${OUTCOME_WEIGHT_MIN:-0.15}
+OUTCOME_WEIGHT_MAX=${OUTCOME_WEIGHT_MAX:-0.45}
 OUTCOME_DISCOUNT=${OUTCOME_DISCOUNT:-1}
 ENERGY_WEIGHT=${ENERGY_WEIGHT:-0.2}
 ENERGY_ARCH=${ENERGY_ARCH:-conv3x3_pool}
@@ -56,6 +60,8 @@ if [ -z "${LEARN_FLAGS+x}" ]; then
   LEARN_FLAGS="--lview"
   if [ "$LVIEW_V2" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --lview-v2"; fi
   if [ "$GPOOL" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --gpool"; fi
+  if [ "$GPOOL_SE" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --gpool-se"; fi
+  if [ "$KID_MOVE_GATHER" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --kid-move-gather"; fi
   if [ "$T1_TRUNK" = 1 ]; then
     LEARN_FLAGS="$LEARN_FLAGS --t1-trunk"
   else
@@ -63,6 +69,9 @@ if [ -z "${LEARN_FLAGS+x}" ]; then
   fi
   if [ "$OUTCOME_WEIGHT" != 0 ] && [ "$OUTCOME_WEIGHT" != "0.0" ]; then
     LEARN_FLAGS="$LEARN_FLAGS --outcome-weight $OUTCOME_WEIGHT"
+    if [ -n "${OUTCOME_WEIGHT_MIN:-}" ] && [ -n "${OUTCOME_WEIGHT_MAX:-}" ] && [ "$OUTCOME_WEIGHT_MIN" != "none" ]; then
+      LEARN_FLAGS="$LEARN_FLAGS --outcome-weight-min $OUTCOME_WEIGHT_MIN --outcome-weight-max $OUTCOME_WEIGHT_MAX"
+    fi
     if [ "$OUTCOME_DISCOUNT" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --outcome-discount"; fi
   fi
   LEARN_FLAGS="$LEARN_FLAGS --energy-weight $ENERGY_WEIGHT --energy-arch $ENERGY_ARCH --energy-target $ENERGY_TARGET --energy-tau $ENERGY_TAU --energy-min-group-visits $ENERGY_MIN_GROUP_VISITS --energy-chunk-kids $ENERGY_CHUNK_KIDS --energy-batch $ENERGY_BATCH"
@@ -141,7 +150,14 @@ CORE_POOL_EW=${CORE_POOL_EW:-0.035}
 CORE_POOL_BURST=${CORE_POOL_BURST:-16}
 CORE_POOL_BURST_SCREEN=${CORE_POOL_BURST_SCREEN:-4}
 CORE_POOL_BURST_MIN_REVISITS=${CORE_POOL_BURST_MIN_REVISITS:-2}
-CORE_POOL_DEEP_MIN=${CORE_POOL_DEEP_MIN:-600}
+CORE_POOL_DEEP_MIN=${CORE_POOL_DEEP_MIN:-48}
+EARLY_WIDEN_STOP=${EARLY_WIDEN_STOP:-1}
+KEEP_TREE_PROTECT_TOP=${KEEP_TREE_PROTECT_TOP:-4}
+LATGEN_CORE_POOL_BURST=${LATGEN_CORE_POOL_BURST:-1}
+DECIDED_N1=${DECIDED_N1:-200}
+DECIDED_MARGIN=${DECIDED_MARGIN:-0.23}
+DECIDED_SPREAD=${DECIDED_SPREAD:-0.02}
+DECIDED_SKIP_ROOTED=${DECIDED_SKIP_ROOTED:-1}
 CORE_THOMPSON=${CORE_THOMPSON:-1}
 TS_A=${TS_A:-0.0008}
 TS_B=${TS_B:-0.0001}
@@ -286,6 +302,26 @@ if [ "$MUTANT_P" != 0 ] && [ "$MUTANT_P" != "0.0" ]; then
     GATE_T1X="${GATE_T1X}+mutd=$MUTANT_P_DEEP"
   fi
 fi
+if [ "$C1" != "1.5" ] && [ -n "$C1" ]; then
+  SEARCH_FLAGS="$SEARCH_FLAGS --c1 $C1"
+  SEARCH_T1X="${SEARCH_T1X}+c=$C1"
+  GATE_T1X="${GATE_T1X}+c=$C1"
+fi
+if [ "$EARLY_WIDEN_STOP" = 1 ]; then
+  SEARCH_FLAGS="$SEARCH_FLAGS --early-widen-stop"
+  SEARCH_T1X="${SEARCH_T1X}+ews=1"
+  GATE_T1X="${GATE_T1X}+ews=1"
+fi
+if [ "$KEEP_TREE_PROTECT_TOP" != 0 ]; then
+  SEARCH_FLAGS="$SEARCH_FLAGS --keep-tree-protect-top $KEEP_TREE_PROTECT_TOP"
+fi
+if [ "$LATGEN_CORE_POOL_BURST" = 1 ]; then
+  SEARCH_FLAGS="$SEARCH_FLAGS --latgen-core-pool-burst"
+fi
+if [ "$DECIDED_N1" != 0 ]; then
+  SEARCH_FLAGS="$SEARCH_FLAGS --decided-n1 $DECIDED_N1 --decided-margin $DECIDED_MARGIN --decided-spread $DECIDED_SPREAD"
+  if [ "$DECIDED_SKIP_ROOTED" = 1 ]; then SEARCH_FLAGS="$SEARCH_FLAGS --decided-skip-rooted"; fi
+fi
 export SEARCH_FLAGS SEARCH_SPEC SEARCH_T1X GATE_T1X
 
 WORKERS=${WORKERS:-16}
@@ -294,14 +330,14 @@ INFLIGHT=${INFLIGHT:-16}
 LATTICE_SESSIONS=${LATTICE_SESSIONS:-3}
 T2_CACHE_MB=${T2_CACHE_MB:-2048}
 T1_MIN_VISITS=${T1_MIN_VISITS:-200}
-TEMP1=${TEMP1:-0.5}
+TEMP1=${TEMP1:-0.25}
 TEMP1_MIN_FRAC=${TEMP1_MIN_FRAC:-0.08}
 TEMP1_MIN_FRAC_FLAG=$([ "$TEMP1_MIN_FRAC" != 0 ] && [ "$TEMP1_MIN_FRAC" != "0.0" ] && echo "--temp1-min-frac $TEMP1_MIN_FRAC")
-DIR1_FRAC=${DIR1_FRAC:-0.25}
+DIR1_FRAC=${DIR1_FRAC:-0}
 T2_BACKFILL=${T2_BACKFILL:-0}
 KEEP_TREE=${KEEP_TREE:-1}
 KEEP_TREE_FLAG=$([ "$KEEP_TREE" = 1 ] && echo "--keep-tree")
-CARRYOVER=${CARRYOVER:-0}
+CARRYOVER=${CARRYOVER:-1}
 CARRYOVER_FILE=${CARRYOVER_FILE:-$D/carryover.bin}
 export CARRYOVER CARRYOVER_FILE
 if [ "$CARRYOVER" = 1 ]; then
@@ -310,7 +346,7 @@ else
   DRAIN_GAMES=${DRAIN_GAMES:-1}
 fi
 DRAIN_GAMES_FLAG=$([ "$DRAIN_GAMES" = 1 ] && echo "--drain-games")
-RAMP_SECS=${RAMP_SECS:-20}
+RAMP_SECS=${RAMP_SECS:-10}
 export GATE_EVERY=${GATE_EVERY:-0}
 export GATE_PAIRS=${GATE_PAIRS:-32}
 export GATE_MIN=${GATE_MIN:-0.50}
@@ -323,6 +359,9 @@ export FEATURED_PAIRS=${FEATURED_PAIRS:-2}
 export CHUNK_PAIRS=${CHUNK_PAIRS:-32}
 export GATE_SYNC=${GATE_SYNC:-1}
 export STEPS_HANDOFF_BUDGET=${STEPS_HANDOFF_BUDGET:-64}
+export STEPS_FATE_DISPROVE=${STEPS_FATE_DISPROVE:-1}
+export STEPS_LEGAL=${STEPS_LEGAL:-1}
+export STEPS_EXACT_MEMO=${STEPS_EXACT_MEMO:-1}
 export MIMALLOC_PURGE_DELAY=${MIMALLOC_PURGE_DELAY:-500}
 export LATTICE_PIPE_MIN=${LATTICE_PIPE_MIN:-64}
 export LATTICE_T1_TRUNKS=${LATTICE_T1_TRUNKS:-1}
