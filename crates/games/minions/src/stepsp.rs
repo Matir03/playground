@@ -17,6 +17,7 @@
 //! | 16 | u16 × 96 | active sparse indices (`plane * 49 + cell`) |
 //! | 208 | f32 × 16 | scalars |
 
+use std::cmp::Ordering as CmpOrdering;
 use std::env;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -25,7 +26,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
 
-use anyhow::{anyhow, Error, Result};
+use anyhow::{anyhow, bail, Error, Result};
 use playground_core::{Game, Outcome};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -36,6 +37,7 @@ use crate::game::{Minions, MinionsState};
 use crate::lattice_ui::board_hex;
 use crate::selfplay::random_opening;
 use crate::steps::{Stage, StepState, View, MAX_ACTIVE, N_SCALARS};
+use crate::tier1::T1Params;
 
 pub const REC_BYTES: usize = 16 + 2 * crate::steps::MAX_ACTIVE + 4 * crate::steps::N_SCALARS; // 272 at 7x7
 static DEAD_SHOWN: AtomicU64 = AtomicU64::new(0);
@@ -1660,6 +1662,179 @@ pub struct LatticePlay {
     pub cheap: Option<crate::cheap::CheapCfg>,
 }
 
+/// Parse the body of a `t1x=<key>=<value>[,|+...]` player spec into `(key, value)` pairs.
+pub fn parse_t1x_pairs(spec: &str) -> Result<Vec<(String, f32)>> {
+    let mut kv = Vec::new();
+    // `+` also separates them (a match's `--b` list splits on commas).
+    for e in spec.split([',', '+']) {
+        let (k, v) = e
+            .split_once('=')
+            .ok_or_else(|| anyhow!("t1x: {e}: want key=value"))?;
+        kv.push((k.to_string(), v.parse::<f32>()?));
+    }
+    Ok(kv)
+}
+
+/// Apply parsed `t1x=` `(key, value)` overrides to [`T1Params`].
+pub fn apply_t1x(params: &mut T1Params, t1x: &[(String, f32)]) -> Result<()> {
+    for (k, v) in t1x {
+        match k.as_str() {
+            "wopt" => params.widen_option = *v != 0.0,
+            "ww" => params.widen_weight = f64::from(*v),
+            "fv" => params.frac_visits = *v as u8,
+            "mut" => params.mutant_p = *v,
+            "mf" => params.mutant_fast = *v != 0.0,
+            "mc" => params.mutant_cap = *v as u32,
+            "mgt" => params.mutant_guide_temp = *v,
+            "vpnoinh" => params.var_priors_skip_inherit = *v != 0.0,
+            "mutd" => params.mutant_p_deep = *v,
+            "mutw" => params.mutant_warmup = *v as u32,
+            "ftemp" => params.frac_temp = *v,
+            "ov1" => params.option_value1 = *v != 0.0,
+            "skid" => params.sink_from_kid = *v != 0.0,
+            "az" => params.abort_z = *v,
+            "as0" => params.abort_s0 = *v,
+            "as1" => params.abort_s1 = *v,
+            "ab" => params.abort_bias = *v,
+            "wthru" => params.option_pw_through = *v != 0.0,
+            "rp" => params.reuse_p = *v,
+            "inh" => params.t2_inhibit = *v != 0.0,
+            "take" => params.t2_take = *v != 0.0,
+            "nh" => params.no_handoff = Some(*v != 0.0),
+            "dp" => params.dp = Some(*v != 0.0),
+            "si" => params.spawn_inherit = Some(*v != 0.0),
+            "nw" => params.nnue_walk = Some(*v != 0.0),
+            "t1n" => params.t1_nnue = Some(*v != 0.0),
+            "wc" => params.widen_cap = *v as u32,
+            "vlq" => params.vl_q = *v,
+            "ifr" => params.if_ratio = *v,
+            "ifm" => params.if_min = *v as u32,
+            "wxr" => params.wx_ratio = *v,
+            "wxm" => params.wx_min = *v as u32,
+            "tail" => params.tail_frac = *v,
+            "vls" => params.vl_scale = f64::from(*v),
+            "lwc" => params.lattice_wcap = *v as u32,
+            "rpar" => params.root_par = *v as u32,
+            "plat" => params.par_lattice = *v as u32,
+            "frr" => params.fresh_ret = *v != 0.0,
+            "fdiv" => params.fresh_div = *v as u32,
+            "async" => params.async_eval = *v != 0.0,
+            "cb" => params.cb_rows = *v as usize,
+            "ap" => params.async_prep = *v as usize,
+            "ach" => params.async_child = *v != 0.0,
+            "wake" => params.wake = *v != 0.0,
+            "c2" => params.c2 = *v,
+            "t2vp" => params.t2_value_prior_tau = *v,
+            "t2pt" => params.t2_puct_temp = *v,
+            "t2pc" => params.t2_puct_cool = *v,
+            "t2vo" => params.t2_var_order = *v as u8,
+            "csplit" => params.combat_split = *v != 0.0,
+            "t2rs" => params.t2_r_synergy = *v,
+            "t2ec" => params.t2_exp_credit = *v as u8,
+            "pd" => params.ply_dedup = *v != 0.0,
+            "kws" => params.kill_reuse_dead = *v != 0.0,
+            "t2si" => params.t2_spawn_buy_eval = *v != 0.0,
+            "t2kr" => params.t2_keep_taken_returns = *v != 0.0,
+            "cspawns" => params.canon_spawns = *v != 0.0,
+            "pdc" => params.pri_denom_cap = f64::from(*v),
+            "pkd" => params.pick_margin = *v,
+            "rp1" => params.reuse_p1 = *v,
+            "rps" => params.reuse_static = *v > 0.0,
+            "pwf" => params.pw_final = *v as u32,
+            "t2q" => params.t2_q_mode = *v as u8,
+            "t2qa" => params.t2_q_alpha = *v,
+            "t2fb" => params.t2_feedback = *v > 0.0,
+            "bp" => params.backup_p = f64::from(*v),
+            "dbp" => params.backup_p_deep = f64::from(*v),
+            "bpn" => params.backup_p_min_n = *v as u32,
+            "bpns" => params.backup_p_min_n_swap = *v != 0.0,
+            "lpt" => params.lp_temp = f64::from(*v),
+            "shr" => params.shrink_n0 = f64::from(*v),
+            "shrk" => params.shrink_kappa = f64::from(*v),
+            "dshr" => params.shrink_n0_deep = f64::from(*v),
+            "shrm" => params.shrink_est_min = *v as u32,
+            "dc" => params.pw_c_deep = *v,
+            "da" => params.pw_alpha_deep = *v,
+            "frw" => params.free_root_widen = *v != 0.0,
+            "wms" => params.widen_ms_work = *v,
+            "ews" => params.early_widen_stop = *v != 0.0,
+            "rl" => params.reuse_level = *v as u8,
+            "cth" => params.core_thompson = *v != 0.0,
+            "fmf" => params.fmut_followup = *v != 0.0,
+            "cpool" => params.core_pool = *v != 0.0,
+            "cpcs" => params.core_pool_c = *v,
+            "cpburst" => params.core_pool_burst = *v as u32,
+            "cpew" => params.core_pool_ew = *v,
+            "cpew_rel" => params.core_pool_ew_rel = *v,
+            "cprcap" => params.core_pool_revisit_cap = *v != 0.0,
+            "cpmaxpark" => params.core_pool_max_park = *v as u32,
+            "cpbmin" => params.core_pool_burst_min_revisits = *v as u32,
+            "cpbscreen" => params.core_pool_burst_screen = *v as u32,
+            "cpdmin" => params.core_pool_deep_min = *v as u32,
+            "cbandit" => params.core_bandit = *v != 0.0,
+            "ccore" => params.core_c = *v,
+            "cpdc" => params.core_pdc = f64::from(*v),
+            "e1n" => params.energy_1n = *v,
+            "e1nc" => params.energy_1n_core = *v != 0.0,
+            "e1nstrict" => params.energy_1n_core_strict = *v != 0.0,
+            "srep" => params.sib_reprice = *v != 0.0,
+            "sreps" => params.sib_reprice_scale = *v,
+            "srepnu" => params.sib_reprice_nu = *v,
+            "srepm" => params.sib_reprice_mode = *v as u8,
+            "srepcm" => params.sib_reprice_core_min = *v as u32,
+            "srepme" => params.sib_reprice_min_evidence = *v as u32,
+            "srepb" => params.sib_reprice_beta = *v,
+            "srepi" => params.sib_reprice_interior = *v as u8,
+            "srepmut" => params.sib_reprice_mut = *v != 0.0,
+            "srepek" => params.sib_escape_k = *v,
+            "srepemin" => params.sib_escape_min = *v,
+            "srepec" => params.sib_escape_const = *v,
+            "fp" => params.frontier_p = *v,
+            "fsd" => params.frontier_sd = *v,
+            "fb" => params.frontier_bias = *v,
+            "fbs" => params.frontier_bias_shallow = *v,
+            "fcorr" => params.frontier_corr = *v != 0.0,
+            "fm" => params.frontier_est_min = *v as u32,
+            "fg" => params.frontier_group = *v != 0.0,
+            "bs" => {
+                params.ts = true;
+                params.bs_sd = *v;
+            }
+            "bsm" => params.bs_m = *v,
+            // leaf sd without bs selection (for bsval)
+            "bsd" => params.bs_sd = *v,
+            "bsval" => params.bs_value = *v != 0.0,
+            "bsr" => params.bs_r = *v as u32,
+            "bswk" => params.bs_wk = *v,
+            "bsg" => params.bs_g = *v,
+            "tsa" => params.ts_a = *v,
+            "tsb" => params.ts_b = *v,
+            "bsn" => {
+                params.ts = true;
+                params.bs_sd = 0.15;
+                params.bs_visit_sd = *v != 0.0;
+            }
+            "bspk" => params.bs_pick_min = *v as u32,
+            "pkm" => params.pick_min_visits = *v as u32,
+            "lcb" => params.pick_lcb_c = *v,
+            "lcbn" => params.pick_lcb_min_n = v.max(0.0) as u32,
+            "tsf" => params.ts_floor_c = *v,
+            "tsso" => params.ts_select_only = *v != 0.0,
+            "c" => params.c_puct = *v,
+            "bsmc" => params.ts_min_children = *v as u32,
+            "bsmw" => params.ts_max_widening = *v as u32,
+            _ => bail!("t1x: unknown key {k}"),
+        }
+    }
+    Ok(())
+}
+
+/// Parse a `t1x=` spec body (e.g. `"bp=16+lcb=0.12+lcbn=15"`) and apply it to [`T1Params`].
+pub fn apply_t1x_spec(params: &mut T1Params, spec: &str) -> Result<()> {
+    let kv = parse_t1x_pairs(spec)?;
+    apply_t1x(params, &kv)
+}
+
 /// Match game logs for the data explorer (`steps-match --game-log`): the
 /// file, and the current match's two players' names.
 static MATCH_LOG: std::sync::OnceLock<
@@ -1885,11 +2060,36 @@ pub fn lattice_turn_logged(
                 e.1 += nd.q() * f64::from(nd.n);
             }
         }
-        if let Some((key, _)) = agg
-            .iter()
-            .max_by(|a, b| (a.1 .0, a.1 .1).partial_cmp(&(b.1 .0, b.1 .1)).unwrap_or(std::cmp::Ordering::Equal))
-        {
-            let key = *key;
+        let best_key = if lp.params.pick_lcb_c > 0.0 {
+            let c_lcb = f64::from(lp.params.pick_lcb_c);
+            let min_n = u64::from(lp.params.pick_lcb_min_n.max(1));
+            let score = |e: &(u64, f64, MinionsState)| -> f64 {
+                let n = e.0 as f64;
+                (1.0 - e.1 / n) - c_lcb / n.sqrt()
+            };
+            let cmp_lcb = |a: &(&u128, &(u64, f64, MinionsState)),
+                           b: &(&u128, &(u64, f64, MinionsState))|
+             -> CmpOrdering {
+                score(a.1)
+                    .total_cmp(&score(b.1))
+                    .then_with(|| a.1 .0.cmp(&b.1 .0))
+                    .then_with(|| b.0.cmp(a.0))
+            };
+            agg.iter()
+                .filter(|(_, e)| e.0 >= min_n)
+                .max_by(cmp_lcb)
+                .or_else(|| agg.iter().filter(|(_, e)| e.0 >= 1).max_by(cmp_lcb))
+                .map(|(k, _)| *k)
+        } else {
+            agg.iter()
+                .max_by(|a, b| {
+                    (a.1 .0, a.1 .1)
+                        .partial_cmp(&(b.1 .0, b.1 .1))
+                        .unwrap_or(CmpOrdering::Equal)
+                })
+                .map(|(k, _)| *k)
+        };
+        if let Some(key) = best_key {
             match t.nodes[0].children.iter().copied().find(|&c| t.nodes[c as usize].state.real_base().key() == key) {
                 Some(c) => b = c,
                 None => merged_pick = agg.remove(&key).map(|x| x.2),
@@ -2535,6 +2735,60 @@ mod tests {
         let _ = player_bid(&p, 1).unwrap();
         let _ = player_even_bid(&p, &state, 1).unwrap();
         let _ = p.turn(&state, 1).unwrap();
+    }
+
+    #[test]
+    fn t1x_spec_parses_lcb_and_lcbn() {
+        let mut p = T1Params::default();
+        assert_eq!(p.pick_lcb_c, 0.0);
+        assert_eq!(p.pick_lcb_min_n, 15);
+
+        // Single key leaves pick_lcb_min_n at its default of 15.
+        apply_t1x_spec(&mut p, "lcb=0.12").unwrap();
+        assert!((p.pick_lcb_c - 0.12).abs() < 1e-6);
+        assert_eq!(p.pick_lcb_min_n, 15);
+
+        // Comma-separated override of both keys.
+        let mut p2 = T1Params::default();
+        apply_t1x_spec(&mut p2, "bp=16,lcb=0.15,lcbn=20").unwrap();
+        assert_eq!(p2.backup_p, 16.0);
+        assert!((p2.pick_lcb_c - 0.15).abs() < 1e-6);
+        assert_eq!(p2.pick_lcb_min_n, 20);
+
+        // Plus-separated override (used in steps-match --b comma lists).
+        let mut p3 = T1Params::default();
+        apply_t1x_spec(&mut p3, "bp=16+lcb=0.12+lcbn=12+c=0.75").unwrap();
+        assert_eq!(p3.backup_p, 16.0);
+        assert!((p3.pick_lcb_c - 0.12).abs() < 1e-6);
+        assert_eq!(p3.pick_lcb_min_n, 12);
+        assert!((p3.c_puct - 0.75).abs() < 1e-6);
+
+        // Explicit lcb=0 disables LCB; negative lcbn clamps cleanly to 0.
+        apply_t1x_spec(&mut p3, "lcb=0,lcbn=-5").unwrap();
+        assert_eq!(p3.pick_lcb_c, 0.0);
+        assert_eq!(p3.pick_lcb_min_n, 0);
+
+        // Error cases: malformed entry and unknown key.
+        let mut p_err = T1Params::default();
+        assert!(apply_t1x_spec(&mut p_err, "lcb").is_err());
+        assert!(apply_t1x_spec(&mut p_err, "lcb_unknown=1").is_err());
+    }
+
+    #[test]
+    fn lattice_turn_logged_accepts_lcb_params() {
+        let mut params = T1Params::default();
+        apply_t1x_spec(&mut params, "bp=16+lcb=0.12+lcbn=15").unwrap();
+        let lp = LatticePlay {
+            eval: Arc::new(ConstLatticeEval),
+            n1: 8,
+            inflight: 2,
+            params,
+            secs: 0.0,
+            cheap: None,
+        };
+        let state = Minions::initial_state();
+        let (next, _) = lattice_turn_logged(&state, &lp, 42).unwrap();
+        assert_eq!(next.turn, state.turn + 1);
     }
 }
 

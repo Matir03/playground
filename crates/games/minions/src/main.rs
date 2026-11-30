@@ -21,7 +21,7 @@ use minions_engine::bfs::{Evaluator, MaterialEval, Params as BfsParams};
 use minions_engine::game::Minions;
 use minions_engine::latgen::{build_var_pool, VarPoolConfig, HANDICAP_MEAN};
 use minions_engine::lattice::RootedParams;
-use minions_engine::stepsp::{money_probe, Player};
+use minions_engine::stepsp::{apply_t1x, money_probe, parse_t1x_pairs, Player};
 use minions_engine::tier1::T1Params;
 use playground_model_client::RemoteModelClient;
 
@@ -1383,6 +1383,24 @@ enum Cmd {
         /// Skip queueing `rooted_q` T2 roots on decided-stopped turns.
         #[arg(long)]
         decided_skip_rooted: bool,
+        /// Minimum `state.turn` to allow `--decided-n1` early stop and `--decided-skip-rooted` (`0` = legacy all turns).
+        #[arg(long, default_value_t = 0)]
+        decided_min_turn: u32,
+        /// Exclude decided-stopped turns from `--target-t1` stop quota (`t1_records - decided_stops >= target_t1`).
+        #[arg(long)]
+        decided_skip_quota: bool,
+        /// Per-turn T1 visit target for early full turns (`state.turn < --t1-early-turns`; `0` = disabled, use `--n1`).
+        #[arg(long, default_value_t = 0)]
+        t1_early_n1: u32,
+        /// Exclusive upper turn bound for `--t1-early-n1` (default `8`, i.e., turns `0..7`).
+        #[arg(long, default_value_t = 8)]
+        t1_early_turns: u32,
+        /// LCB root pick penalty constant on `1 - child.q()` (`0.0` = disabled; `T1Params::pick_lcb_c`).
+        #[arg(long, default_value_t = 0.0)]
+        pick_lcb_c: f32,
+        /// Minimum root-child visits for `--pick-lcb-c` (falls back to all `n >= 1`; `T1Params::pick_lcb_min_n`).
+        #[arg(long, default_value_t = 15)]
+        pick_lcb_min_n: u32,
         /// Wire `CorePool` followup bursts (`--core-pool-burst`) into self-play (default off for legacy A/B parity).
         #[arg(long)]
         latgen_core_pool_burst: bool,
@@ -2064,15 +2082,7 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
     // (early-stopped widenings, `T1Params::abort_z`), rp/rl (widenings from
     // a child's partial turn, `T1Params::reuse_p`).
     let (spec, t1x) = match spec.strip_prefix("t1x=").and_then(|r| r.split_once(':')) {
-        Some((x, r)) => {
-            let mut kv = Vec::new();
-            // `+` also separates them (a match's `--b` list splits on commas).
-            for e in x.split([',', '+']) {
-                let (k, v) = e.split_once('=').ok_or_else(|| anyhow::anyhow!("t1x: {e}: want key=value"))?;
-                kv.push((k.to_string(), v.parse::<f32>()?));
-            }
-            (r, kv)
-        }
+        Some((x, r)) => (r, parse_t1x_pairs(x)?),
         None => (spec, Vec::new()),
     };
     let (spec, vtau) = match spec.strip_prefix("vprior=").and_then(|r| r.split_once(':')) {
@@ -2184,153 +2194,7 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
         params.ts_k0 = k0;
         params.ts_cdf = Some(std::sync::Arc::new(minions_engine::cdf::CdfHead::load(&dir.join("cdf.bin"))?));
     }
-    for (k, v) in &t1x {
-        match k.as_str() {
-            "wopt" => params.widen_option = *v != 0.0,
-            "ww" => params.widen_weight = f64::from(*v),
-            "fv" => params.frac_visits = *v as u8,
-            "mut" => params.mutant_p = *v,
-            "mf" => params.mutant_fast = *v != 0.0,
-            "mc" => params.mutant_cap = *v as u32,
-            "mgt" => params.mutant_guide_temp = *v,
-            "vpnoinh" => params.var_priors_skip_inherit = *v != 0.0,
-            "mutd" => params.mutant_p_deep = *v,
-            "mutw" => params.mutant_warmup = *v as u32,
-            "ftemp" => params.frac_temp = *v,
-            "ov1" => params.option_value1 = *v != 0.0,
-            "skid" => params.sink_from_kid = *v != 0.0,
-            "az" => params.abort_z = *v,
-            "as0" => params.abort_s0 = *v,
-            "as1" => params.abort_s1 = *v,
-            "ab" => params.abort_bias = *v,
-            "wthru" => params.option_pw_through = *v != 0.0,
-            "rp" => params.reuse_p = *v,
-            "inh" => params.t2_inhibit = *v != 0.0,
-            "take" => params.t2_take = *v != 0.0,
-            "nh" => params.no_handoff = Some(*v != 0.0),
-            "dp" => params.dp = Some(*v != 0.0),
-            "si" => params.spawn_inherit = Some(*v != 0.0),
-            "nw" => params.nnue_walk = Some(*v != 0.0),
-            "t1n" => params.t1_nnue = Some(*v != 0.0),
-            "wc" => params.widen_cap = *v as u32,
-            "vlq" => params.vl_q = *v as f32,
-            "ifr" => params.if_ratio = *v as f32,
-            "ifm" => params.if_min = *v as u32,
-            "wxr" => params.wx_ratio = *v as f32,
-            "wxm" => params.wx_min = *v as u32,
-            "tail" => params.tail_frac = *v as f32,
-            "vls" => params.vl_scale = f64::from(*v),
-            "lwc" => params.lattice_wcap = *v as u32,
-            "rpar" => params.root_par = *v as u32,
-            "plat" => params.par_lattice = *v as u32,
-            "frr" => params.fresh_ret = *v != 0.0,
-            "fdiv" => params.fresh_div = *v as u32,
-            "async" => params.async_eval = *v != 0.0,
-            "cb" => params.cb_rows = *v as usize,
-            "ap" => params.async_prep = *v as usize,
-            "ach" => params.async_child = *v != 0.0,
-            "wake" => params.wake = *v != 0.0,
-            "c2" => params.c2 = *v,
-            "t2vp" => params.t2_value_prior_tau = *v,
-            "t2pt" => params.t2_puct_temp = *v,
-            "t2pc" => params.t2_puct_cool = *v,
-            "t2vo" => params.t2_var_order = *v as u8,
-            "csplit" => params.combat_split = *v != 0.0,
-            "t2rs" => params.t2_r_synergy = *v,
-            "t2ec" => params.t2_exp_credit = *v as u8,
-            "pd" => params.ply_dedup = *v != 0.0,
-            "kws" => params.kill_reuse_dead = *v != 0.0,
-            "t2si" => params.t2_spawn_buy_eval = *v != 0.0,
-            "t2kr" => params.t2_keep_taken_returns = *v != 0.0,
-            "cspawns" => params.canon_spawns = *v != 0.0,
-            "pdc" => params.pri_denom_cap = f64::from(*v),
-            "pkd" => params.pick_margin = *v,
-            "rp1" => params.reuse_p1 = *v,
-            "rps" => params.reuse_static = *v > 0.0,
-            "pwf" => params.pw_final = *v as u32,
-            "t2q" => params.t2_q_mode = *v as u8,
-            "t2qa" => params.t2_q_alpha = *v,
-            "t2fb" => params.t2_feedback = *v > 0.0,
-            "bp" => params.backup_p = f64::from(*v),
-            "dbp" => params.backup_p_deep = f64::from(*v),
-            "bpn" => params.backup_p_min_n = *v as u32,
-            "bpns" => params.backup_p_min_n_swap = *v != 0.0,
-            "lpt" => params.lp_temp = f64::from(*v),
-            "shr" => params.shrink_n0 = f64::from(*v),
-            "shrk" => params.shrink_kappa = f64::from(*v),
-            "dshr" => params.shrink_n0_deep = f64::from(*v),
-            "shrm" => params.shrink_est_min = *v as u32,
-            "dc" => params.pw_c_deep = *v,
-            "da" => params.pw_alpha_deep = *v,
-            "frw" => params.free_root_widen = *v != 0.0,
-            "wms" => params.widen_ms_work = *v,
-            "ews" => params.early_widen_stop = *v != 0.0,
-            "rl" => params.reuse_level = *v as u8,
-            "cth" => params.core_thompson = *v != 0.0,
-            "fmf" => params.fmut_followup = *v != 0.0,
-            "cpool" => params.core_pool = *v != 0.0,
-            "cpcs" => params.core_pool_c = *v,
-            "cpburst" => params.core_pool_burst = *v as u32,
-            "cpew" => params.core_pool_ew = *v,
-            "cpew_rel" => params.core_pool_ew_rel = *v,
-            "cprcap" => params.core_pool_revisit_cap = *v != 0.0,
-            "cpmaxpark" => params.core_pool_max_park = *v as u32,
-            "cpbmin" => params.core_pool_burst_min_revisits = *v as u32,
-            "cpbscreen" => params.core_pool_burst_screen = *v as u32,
-            "cpdmin" => params.core_pool_deep_min = *v as u32,
-            "cbandit" => params.core_bandit = *v != 0.0,
-            "ccore" => params.core_c = *v,
-            "cpdc" => params.core_pdc = f64::from(*v),
-            "e1n" => params.energy_1n = *v,
-            "e1nc" => params.energy_1n_core = *v != 0.0,
-            "e1nstrict" => params.energy_1n_core_strict = *v != 0.0,
-            "srep" => params.sib_reprice = *v != 0.0,
-            "sreps" => params.sib_reprice_scale = *v,
-            "srepnu" => params.sib_reprice_nu = *v,
-            "srepm" => params.sib_reprice_mode = *v as u8,
-            "srepcm" => params.sib_reprice_core_min = *v as u32,
-            "srepme" => params.sib_reprice_min_evidence = *v as u32,
-            "srepb" => params.sib_reprice_beta = *v,
-            "srepi" => params.sib_reprice_interior = *v as u8,
-            "srepmut" => params.sib_reprice_mut = *v != 0.0,
-            "srepek" => params.sib_escape_k = *v,
-            "srepemin" => params.sib_escape_min = *v,
-            "srepec" => params.sib_escape_const = *v,
-            "fp" => params.frontier_p = *v,
-            "fsd" => params.frontier_sd = *v,
-            "fb" => params.frontier_bias = *v,
-            "fbs" => params.frontier_bias_shallow = *v,
-            "fcorr" => params.frontier_corr = *v != 0.0,
-            "fm" => params.frontier_est_min = *v as u32,
-            "fg" => params.frontier_group = *v != 0.0,
-            "bs" => {
-                params.ts = true;
-                params.bs_sd = *v;
-            }
-            "bsm" => params.bs_m = *v,
-            // leaf sd without bs selection (for bsval)
-            "bsd" => params.bs_sd = *v,
-            "bsval" => params.bs_value = *v != 0.0,
-            "bsr" => params.bs_r = *v as u32,
-            "bswk" => params.bs_wk = *v,
-            "bsg" => params.bs_g = *v,
-            "tsa" => params.ts_a = *v,
-            "tsb" => params.ts_b = *v,
-            "bsn" => {
-                params.ts = true;
-                params.bs_sd = 0.15;
-                params.bs_visit_sd = *v != 0.0;
-            }
-            "bspk" => params.bs_pick_min = *v as u32,
-            "pkm" => params.pick_min_visits = *v as u32,
-            "tsf" => params.ts_floor_c = *v,
-            "tsso" => params.ts_select_only = *v != 0.0,
-            "c" => params.c_puct = *v,
-            "bsmc" => params.ts_min_children = *v as u32,
-            "bsmw" => params.ts_max_widening = *v as u32,
-            _ => anyhow::bail!("t1x: unknown key {k}"),
-        }
-    }
+    apply_t1x(&mut params, &t1x)?;
     let cheap = cheap.map(|mut c| {
         c.pw_c = params.pw_c;
         c.pw_alpha = params.pw_alpha;
@@ -3427,7 +3291,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::LatticeGen {
             out, onnx, ep, batcher, workers, games, n1, inflight, n2, c1, c2, pw_c, pw_alpha, backup_p, backup_p_deep, widen_option, widen_weight, frac_visits, frac_temp, mutant_p, mutant_fast, mutant_cap, mutant_guide_temp, var_priors_skip_inherit, mutant_p_deep, mutant_warmup, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries,
-            temp1, temp1_min_frac, pcr_prob, pcr_n1, pcr_fast_value, decided_n1, decided_margin, decided_spread, decided_skip_rooted, latgen_core_pool_burst, anchor, game_log, game_log_t2_every, from_start, random_handicap, handicap_std, handicap, ramp_secs, stepwise, step_search, step_n1, step_temp, step_dir_alpha, step_dir_frac, step_uniform_frac, dir1_alpha, dir1_frac, temp2, dir2_alpha, dir2_frac, from_end_mean, from_end_median, start_turn_mean, start_turn_max, open_turns_median, open_turns_spread, open_turns_zero_frac, turns_left_median, open_money_jitter, t1_final, drain_games, carryover, carryover_in, carryover_out, var_out, var_per_turn, var_early_mult, var_t1_prob, var_t1_temp, var_t2_temp, var_dir_alpha, var_dir_frac, var_no_chosen, random_start_parity, free_root_widen, early_widen_stop, deep_workers, deep_games, deep_n1, deep_backup_p, deep_t2_backfill, even_open_tau, even_open_tol, secs,
+            temp1, temp1_min_frac, pcr_prob, pcr_n1, pcr_fast_value, decided_n1, decided_margin, decided_spread, decided_skip_rooted, decided_min_turn, decided_skip_quota, t1_early_n1, t1_early_turns, pick_lcb_c, pick_lcb_min_n, latgen_core_pool_burst, anchor, game_log, game_log_t2_every, from_start, random_handicap, handicap_std, handicap, ramp_secs, stepwise, step_search, step_n1, step_temp, step_dir_alpha, step_dir_frac, step_uniform_frac, dir1_alpha, dir1_frac, temp2, dir2_alpha, dir2_frac, from_end_mean, from_end_median, start_turn_mean, start_turn_max, open_turns_median, open_turns_spread, open_turns_zero_frac, turns_left_median, open_money_jitter, t1_final, drain_games, carryover, carryover_in, carryover_out, var_out, var_per_turn, var_early_mult, var_t1_prob, var_t1_temp, var_t2_temp, var_dir_alpha, var_dir_frac, var_no_chosen, random_start_parity, free_root_widen, early_widen_stop, deep_workers, deep_games, deep_n1, deep_backup_p, deep_t2_backfill, even_open_tau, even_open_tol, secs,
             target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, harvest_prior, harvest_t2like, harvest_t2desc, harvest_exhausted, harvest_kid_turns, harvest_implicit, keep_tree, keep_tree_protect_top, harvest_t1, target_shrink, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_skip_forced, rooted_min_fates, rooted_min_moves, rooted_min_spawns, rooted_cap_moves, rooted_cap_spawns, rooted_spawn_debias, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_keep, rank_visits, rank_orders, rank_lcb_c, kth_cdf, kth_own, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, quick, quick_stages, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, ts_a, ts_b, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_ew_rel, core_pool_revisit_cap, core_pool_max_park, core_pool_burst_min_revisits, core_pool_burst_screen, core_pool_deep_min, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, energy_1n_core_strict, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, pipeline, openings, open_workers, pool, refill_to,
         } => {
             minions_engine::steps::LAZY_WITNESS.store(!no_lazy_witness, std::sync::atomic::Ordering::Relaxed);
@@ -3457,7 +3321,7 @@ async fn main() -> anyhow::Result<()> {
                 games,
                 n1,
                 inflight1: inflight,
-                t1: T1Params { c_puct: c1, pw_c, pw_alpha, backup_p, backup_p_deep, widen_option, widen_weight, frac_visits, frac_temp, mutant_p, mutant_fast, mutant_cap, mutant_guide_temp, var_priors_skip_inherit, mutant_p_deep, mutant_warmup, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries, c2, energy_prior, energy_temp, value_prior_tau, quick, quick_stages: stage_mask(&quick_stages)?, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, ts_a, ts_b, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_ew_rel, core_pool_revisit_cap, core_pool_max_park, core_pool_burst_min_revisits, core_pool_burst_screen, core_pool_deep_min, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, energy_1n_core_strict, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, early_widen_stop, keep_tree_protect_top, if_ratio: env::var("LATTICE_IFR").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0), if_min: env::var("LATTICE_IFM").ok().and_then(|v| v.parse().ok()).unwrap_or(16), ..Default::default() },
+                t1: T1Params { c_puct: c1, pw_c, pw_alpha, backup_p, backup_p_deep, widen_option, widen_weight, frac_visits, frac_temp, mutant_p, mutant_fast, mutant_cap, mutant_guide_temp, var_priors_skip_inherit, mutant_p_deep, mutant_warmup, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries, c2, energy_prior, energy_temp, value_prior_tau, quick, quick_stages: stage_mask(&quick_stages)?, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, ts_a, ts_b, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_ew_rel, core_pool_revisit_cap, core_pool_max_park, core_pool_burst_min_revisits, core_pool_burst_screen, core_pool_deep_min, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, energy_1n_core_strict, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, early_widen_stop, keep_tree_protect_top, pick_lcb_c, pick_lcb_min_n, if_ratio: env::var("LATTICE_IFR").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0), if_min: env::var("LATTICE_IFM").ok().and_then(|v| v.parse().ok()).unwrap_or(16), ..Default::default() },
                 walk: minions_engine::lattice::WalkParams {
                     n2,
                     c2,
@@ -3481,6 +3345,10 @@ async fn main() -> anyhow::Result<()> {
                 decided_margin,
                 decided_spread,
                 decided_skip_rooted,
+                decided_min_turn,
+                decided_skip_quota,
+                t1_early_n1,
+                t1_early_turns,
                 keep_tree_protect_top,
                 latgen_core_pool_burst,
                 dir1_alpha,
@@ -4177,5 +4045,75 @@ mod tests {
         let ev = resolve_step_eval("material", "cpu", 1, false).unwrap();
         let vals = ev.eval(&[]).unwrap();
         assert!(vals.is_empty());
+    }
+
+    #[test]
+    fn lattice_gen_cli_parses_phase4_flags_and_defaults() {
+        let cli_def = Cli::try_parse_from([
+            "minions-engine",
+            "lattice-gen",
+            "--out",
+            "/tmp/out",
+            "--onnx",
+            "/tmp/net",
+        ])
+        .unwrap();
+        let Cmd::LatticeGen {
+            pick_lcb_c,
+            pick_lcb_min_n,
+            decided_min_turn,
+            decided_skip_quota,
+            t1_early_n1,
+            t1_early_turns,
+            ..
+        } = cli_def.cmd
+        else {
+            panic!("expected LatticeGen");
+        };
+        assert_eq!(pick_lcb_c, 0.0);
+        assert_eq!(pick_lcb_min_n, 15);
+        assert_eq!(decided_min_turn, 0);
+        assert!(!decided_skip_quota);
+        assert_eq!(t1_early_n1, 0);
+        assert_eq!(t1_early_turns, 8);
+
+        let cli_on = Cli::try_parse_from([
+            "minions-engine",
+            "lattice-gen",
+            "--out",
+            "/tmp/out",
+            "--onnx",
+            "/tmp/net",
+            "--pick-lcb-c",
+            "0.12",
+            "--pick-lcb-min-n",
+            "20",
+            "--decided-min-turn",
+            "14",
+            "--decided-skip-quota",
+            "--t1-early-n1",
+            "1400",
+            "--t1-early-turns",
+            "6",
+        ])
+        .unwrap();
+        let Cmd::LatticeGen {
+            pick_lcb_c,
+            pick_lcb_min_n,
+            decided_min_turn,
+            decided_skip_quota,
+            t1_early_n1,
+            t1_early_turns,
+            ..
+        } = cli_on.cmd
+        else {
+            panic!("expected LatticeGen");
+        };
+        assert!((pick_lcb_c - 0.12).abs() < 1e-6);
+        assert_eq!(pick_lcb_min_n, 20);
+        assert_eq!(decided_min_turn, 14);
+        assert!(decided_skip_quota);
+        assert_eq!(t1_early_n1, 1400);
+        assert_eq!(t1_early_turns, 6);
     }
 }

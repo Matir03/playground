@@ -552,6 +552,16 @@ pub struct T1Params {
     /// always the filtered max).
     pub pick_margin: f32,
     pub pick_min_visits: u32,
+    /// > 0: LCB root selection on `1.0 - child.q()` (e.g. `bp=16` backed-up Q):
+    /// among visited root children with `child.n >= pick_lcb_min_n` (falling back
+    /// to all `child.n >= 1` when none meets the threshold), pick
+    /// `argmax [(1.0 - child.q()) - pick_lcb_c / sqrt(child.n)]`, tie-breaking
+    /// deterministically by higher `child.n`, then earlier child index.
+    /// `0.0` = disabled (exact legacy behavior).
+    pub pick_lcb_c: f32,
+    /// Minimum visit threshold for [`Self::pick_lcb_c`] (default `15`; values `< 1`
+    /// are clamped to `1` to prevent division by zero).
+    pub pick_lcb_min_n: u32,
     /// With max backup (`backup_p` inf): an inner node's value is the median
     /// of its propagated distribution (the `bs_sd` leaves, product rule,
     /// best-of-`bs_m` pseudo-node) instead of its best child's; selection
@@ -769,6 +779,8 @@ impl Default for T1Params {
             bs_visit_sd: false,
             pick_margin: 0.0,
             pick_min_visits: 0,
+            pick_lcb_c: 0.0,
+            pick_lcb_min_n: 15,
             bs_value: false,
             bs_pick_min: 4,
             bs_g: 1.0,
@@ -9367,6 +9379,40 @@ impl Tier1 {
     /// picking by visits, 2026-10-26).
     pub fn best_child(&self) -> Option<u32> {
         let root = &self.nodes[0];
+        if self.params.pick_lcb_c > 0.0 {
+            let c_lcb = f64::from(self.params.pick_lcb_c);
+            let min_n = self.params.pick_lcb_min_n.max(1);
+            let score = |cid: u32| -> f64 {
+                let nd = &self.nodes[cid as usize];
+                (1.0 - nd.q()) - c_lcb / f64::from(nd.n).sqrt()
+            };
+            let cmp_lcb = |&(ia, a): &(usize, u32), &(ib, b): &(usize, u32)| -> Ordering {
+                let (na, nb) = (&self.nodes[a as usize], &self.nodes[b as usize]);
+                score(a)
+                    .total_cmp(&score(b))
+                    .then_with(|| na.n.cmp(&nb.n))
+                    .then_with(|| ib.cmp(&ia))
+            };
+            let picked = root
+                .children
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|&(_, cid)| self.nodes[cid as usize].n >= min_n)
+                .max_by(cmp_lcb)
+                .or_else(|| {
+                    root.children
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .filter(|&(_, cid)| self.nodes[cid as usize].n >= 1)
+                        .max_by(cmp_lcb)
+                })
+                .map(|(_, cid)| cid);
+            if picked.is_some() {
+                return picked;
+            }
+        }
         if self.params.pick_min_visits > 0 {
             let m = self.params.pick_min_visits as usize;
             let b = root
@@ -9571,6 +9617,142 @@ mod tests {
             }
         }
         assert!((0.0..=1.0).contains(&vb));
+    }
+
+    /// LCB root selection (`pick_lcb_c > 0`, `pick_lcb_min_n`) on `bp=16` backed-up `1 - child.q()`:
+    /// - Beats `argmax n` on the exact `n=68, q=0.398` vs `n=67, q=0.501` regression case.
+    /// - Respects `pick_lcb_min_n` filtering and falls back to all `n >= 1` when no child qualifies.
+    /// - Tie-breaks deterministically by higher `n`, then earlier child index; clamps `min_n = 0`.
+    /// - Preserves exact legacy `argmax n` parity when `pick_lcb_c == 0.0`.
+    #[test]
+    fn tier1_pick_lcb_selection_fallback_tiebreak_and_parity() {
+        let s = StepState::begin(&MinionsState::with_bid(0), 17);
+        let p_base = T1Params {
+            backup_p: 16.0,
+            pw_c: 4.0,
+            ..T1Params::default()
+        };
+        assert_eq!(p_base.pick_lcb_c, 0.0);
+        assert_eq!(p_base.pick_lcb_min_n, 15);
+
+        let mut t = Tier1::new(s.clone(), p_base.clone());
+        t.run_inflight(&HashLatticeEval, 60, 4).unwrap();
+        let kids = t.nodes[0].children.clone();
+        assert!(kids.len() >= 3, "need at least 3 root children");
+        let c0 = kids[0];
+        let c1 = kids[1];
+        let c2 = kids[2];
+        for &c in &kids[3..] {
+            t.nodes[c as usize].n = 1;
+            t.nodes[c as usize].pm = Some(0.95); // mover Q = 0.05
+        }
+
+        // Case A: exact `n=68, mover_q=0.398` vs `n=67, mover_q=0.501` (with c2 below min_n).
+        // Remember `node.q()` is opponent's Q, so mover Q = 1.0 - node.q().
+        t.nodes[c0 as usize].n = 68;
+        t.nodes[c0 as usize].pm = Some(1.0 - 0.398);
+        t.nodes[c1 as usize].n = 67;
+        t.nodes[c1 as usize].pm = Some(1.0 - 0.501);
+        t.nodes[c2 as usize].n = 10;
+        t.nodes[c2 as usize].pm = Some(1.0 - 0.650);
+
+        // `pick_lcb_c == 0.0`: exact legacy `argmax n` picks c0 (n=68).
+        t.params.pick_lcb_c = 0.0;
+        t.params.pick_lcb_min_n = 15;
+        assert_eq!(t.best_child(), Some(c0));
+
+        // `pick_lcb_c == 0.12, min_n == 15`: c2 (n=10) filtered out; c1 beats c0 despite 1 fewer visit.
+        t.params.pick_lcb_c = 0.12;
+        t.params.pick_lcb_min_n = 15;
+        assert_eq!(t.best_child(), Some(c1));
+
+        // If c2 reaches n=18 with mover_q=0.540: LCB(c2)=0.5117 > LCB(c1)=0.4863 when min_n=15,
+        // but raising min_n=20 filters c2 out and picks c1.
+        t.nodes[c2 as usize].n = 18;
+        t.nodes[c2 as usize].pm = Some(1.0 - 0.540);
+        assert_eq!(t.best_child(), Some(c2));
+        t.params.pick_lcb_min_n = 20;
+        assert_eq!(t.best_child(), Some(c1));
+
+        // Case B: fallback when NO child meets `pick_lcb_min_n` -> falls back to all `n >= 1`, skipping `n == 0`.
+        for &c in &kids {
+            t.nodes[c as usize].n = 0;
+            t.nodes[c as usize].pm = Some(0.01); // would look like mover_q=0.99 if n==0 were allowed
+        }
+        t.nodes[c1 as usize].n = 4;
+        t.nodes[c1 as usize].pm = Some(1.0 - 0.55); // 0.55 - 0.12/2 = 0.49
+        t.nodes[c2 as usize].n = 9;
+        t.nodes[c2 as usize].pm = Some(1.0 - 0.56); // 0.56 - 0.12/3 = 0.52
+        t.params.pick_lcb_min_n = 15;
+        assert_eq!(t.best_child(), Some(c2));
+
+        // `pick_lcb_min_n == 0` clamps to 1 and still skips `n == 0`.
+        t.params.pick_lcb_min_n = 0;
+        assert_eq!(t.best_child(), Some(c2));
+
+        // Case C: deterministic tie-breaks: exact score tie -> higher n; exact score + n tie -> earlier index.
+        // Use exact binary fractions (0.25 / 4 = 0.0625, 0.25 / 8 = 0.03125) so LCB scores are bit-identical.
+        t.params.pick_lcb_c = 0.25;
+        t.params.pick_lcb_min_n = 15;
+        for &c in &kids {
+            t.nodes[c as usize].n = 1;
+            t.nodes[c as usize].pm = Some(0.95);
+        }
+        let target_lcb = 0.50_f64;
+        t.nodes[c0 as usize].n = 16;
+        t.nodes[c0 as usize].pm = Some(1.0 - (target_lcb + 0.0625));
+        t.nodes[c1 as usize].n = 64;
+        t.nodes[c1 as usize].pm = Some(1.0 - (target_lcb + 0.03125));
+        assert_eq!(t.best_child(), Some(c1), "exact LCB tie must break by higher n");
+
+        // Equal score and equal n -> earlier child index (c0 before c1).
+        t.nodes[c0 as usize].n = 64;
+        t.nodes[c0 as usize].pm = t.nodes[c1 as usize].pm;
+        assert_eq!(t.best_child(), Some(c0), "exact LCB+n tie must break by earlier index");
+
+        // Case D: real bp=16 search verifies `best_child()` matches LCB formula and `lcb=0` parity.
+        let mut t_lcb = Tier1::new(
+            s.clone(),
+            T1Params {
+                backup_p: 16.0,
+                pw_c: 4.0,
+                pick_lcb_c: 0.12,
+                pick_lcb_min_n: 15,
+                ..T1Params::default()
+            },
+        );
+        t_lcb.run_inflight(&HashLatticeEval, 200, 8).unwrap();
+        let picked = t_lcb.best_child().unwrap();
+        let has_ge = t_lcb.nodes[0]
+            .children
+            .iter()
+            .any(|&c| t_lcb.nodes[c as usize].n >= 15);
+        let eff_min = if has_ge { 15 } else { 1 };
+        let lcb_of = |c: u32| {
+            let nd = &t_lcb.nodes[c as usize];
+            (1.0 - nd.q()) - 0.12 / f64::from(nd.n).sqrt()
+        };
+        assert!(t_lcb.nodes[picked as usize].n >= eff_min);
+        let best_score = lcb_of(picked);
+        for &c in &t_lcb.nodes[0].children {
+            if t_lcb.nodes[c as usize].n >= eff_min {
+                assert!(lcb_of(c) <= best_score + 1e-12);
+            }
+        }
+
+        // Exact parity between default T1Params and explicit pick_lcb_c=0.0.
+        let mut t_a = Tier1::new(s.clone(), p_base.clone());
+        let mut t_b = Tier1::new(
+            s,
+            T1Params {
+                pick_lcb_c: 0.0,
+                pick_lcb_min_n: 15,
+                ..p_base
+            },
+        );
+        t_a.run_inflight(&HashLatticeEval, 200, 8).unwrap();
+        t_b.run_inflight(&HashLatticeEval, 200, 8).unwrap();
+        assert_eq!(t_a.best_child(), t_b.best_child());
     }
 
     /// Propagated-median node values with PUCT: values stay in [0, 1], an
