@@ -16,8 +16,9 @@ if ps -eo args | grep -q "^bash $D/cycle.sh"; then
 fi
 source scripts/ort-env.sh > /dev/null
 export MINIONS_N=10 PW_C=${PW_C:-12} PW_ALPHA=${PW_ALPHA:-0.5} C1=${C1:-0.75}
-export GEN_SECS=${GEN_SECS:-0} N1=${N1:-800} LR=${LR:-3e-4} EPOCHS=${EPOCHS:-0.5} WINDOW=${WINDOW:-8} MIN_WINDOW=${MIN_WINDOW:-2} SP_CHAMP=${SP_CHAMP:-0} RESET_MIN=${RESET_MIN:-0}
-export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.50}
+export GEN_SECS=${GEN_SECS:-0} N1=${N1:-800} LR=${LR:-3e-4} EPOCHS=${EPOCHS:-0.5} WINDOW=${WINDOW:-12} MIN_WINDOW=${MIN_WINDOW:-2} KEEP_DATA=${KEEP_DATA:-16} SP_CHAMP=${SP_CHAMP:-0} RESET_MIN=${RESET_MIN:-0}
+export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.56}
+export FIXED_HOLDOUT_DIR=${FIXED_HOLDOUT_DIR:-$D/fixed_holdout}
 if [ -n "${DATA_MIN_GEN:-}" ]; then export DATA_MIN_GEN; fi
 export T1_ARCH=${T1_ARCH:-pos:128x10} T2_ARCH=${T2_ARCH:-48x6}
 export T1_BATCH=${T1_BATCH:-512} T2_BATCH=${T2_BATCH:-512}
@@ -88,6 +89,9 @@ if [ -z "${LEARN_FLAGS+x}" ]; then
   if [ "$HOLDOUT_ENERGY_MAX" != 0 ]; then LEARN_FLAGS="$LEARN_FLAGS --holdout-energy-max $HOLDOUT_ENERGY_MAX"; fi
   if [ "$NO_STEPS_EXPORT_ONNX" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --no-steps-export-onnx"; fi
   if [ "$SKIP_HOLDOUT_BEFORE" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --skip-holdout-before"; fi
+  if [ -n "${FIXED_HOLDOUT_DIR:-}" ] && [ -d "$FIXED_HOLDOUT_DIR" ]; then
+    LEARN_FLAGS="$LEARN_FLAGS --fixed-holdout-dir $FIXED_HOLDOUT_DIR"
+  fi
   LEARN_FLAGS="$LEARN_FLAGS --batch $T2_BATCH --value-loss mse --freeze-bn --amp $AMP"
 fi
 export LEARN_FLAGS
@@ -119,9 +123,9 @@ if [ "$ROOTED_CAP_SPAWNS" != 0 ]; then ROOTED_EXTRA="$ROOTED_EXTRA --rooted-cap-
 if [ "$ROOTED_SPAWN_DEBIAS" = 1 ]; then ROOTED_EXTRA="$ROOTED_EXTRA --rooted-spawn-debias"; fi
 export T2_RECORDS="${T2_RECORDS:---target-t1 $TARGET_T1 --rooted-frac 1.0 --rooted-per-t1 $ROOTED_PER_T1 --rooted-secs 0 --rooted-min $ROOTED_MIN --rooted-n $ROOTED_N --rooted-budget $ROOTED_BUDGET --rooted-tasks $ROOTED_TASKS --rooted-inflight $ROOTED_INFLIGHT$ROOTED_EXTRA}"
 
-# Calibrated board10 opening distribution (user 2026-11-13/14: real 30-turn games, depth median 6, 10% depth-0, money jitter +-4).
+# Calibrated board10 opening distribution (Phase 4: median 4, 20% depth-0, money jitter +-4 to fix early-turn 0..5 starvation).
 export START_MEAN=0
-export FULL_GAMES=${FULL_GAMES:-1} OPEN_MIN=${OPEN_MIN:-6} OPEN_ZERO=${OPEN_ZERO:-0.1} OPEN_MONEY=${OPEN_MONEY:-4}
+export FULL_GAMES=${FULL_GAMES:-1} OPEN_MIN=${OPEN_MIN:-4} OPEN_ZERO=${OPEN_ZERO:-0.20} OPEN_MONEY=${OPEN_MONEY:-4}
 REFILL_SESSIONS=${REFILL_SESSIONS:-2}
 export POOL_GENS=${POOL_GENS:-20} POOL_MIN=${POOL_MIN:-6144}
 export OPEN_FLAGS="${OPEN_FLAGS:---even-open-tau 0.02 --even-open-tol 0.1 --random-handicap --cuda-graph --lattice-sessions $REFILL_SESSIONS}"
@@ -157,7 +161,13 @@ LATGEN_CORE_POOL_BURST=${LATGEN_CORE_POOL_BURST:-1}
 DECIDED_N1=${DECIDED_N1:-200}
 DECIDED_MARGIN=${DECIDED_MARGIN:-0.247}
 DECIDED_SPREAD=${DECIDED_SPREAD:-0.012}
+DECIDED_MIN_TURN=${DECIDED_MIN_TURN:-14}
 DECIDED_SKIP_ROOTED=${DECIDED_SKIP_ROOTED:-1}
+DECIDED_SKIP_QUOTA=${DECIDED_SKIP_QUOTA:-0}
+T1_EARLY_N1=${T1_EARLY_N1:-1200}
+T1_EARLY_TURNS=${T1_EARLY_TURNS:-8}
+PICK_LCB_C=${PICK_LCB_C:-0}
+PICK_LCB_MIN_N=${PICK_LCB_MIN_N:-15}
 CORE_THOMPSON=${CORE_THOMPSON:-1}
 TS_A=${TS_A:-0.0008}
 TS_B=${TS_B:-0.0001}
@@ -320,7 +330,17 @@ if [ "$LATGEN_CORE_POOL_BURST" = 1 ]; then
 fi
 if [ "$DECIDED_N1" != 0 ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --decided-n1 $DECIDED_N1 --decided-margin $DECIDED_MARGIN --decided-spread $DECIDED_SPREAD"
+  if [ "$DECIDED_MIN_TURN" != 0 ]; then SEARCH_FLAGS="$SEARCH_FLAGS --decided-min-turn $DECIDED_MIN_TURN"; fi
   if [ "$DECIDED_SKIP_ROOTED" = 1 ]; then SEARCH_FLAGS="$SEARCH_FLAGS --decided-skip-rooted"; fi
+  if [ "$DECIDED_SKIP_QUOTA" = 1 ]; then SEARCH_FLAGS="$SEARCH_FLAGS --decided-skip-quota"; fi
+fi
+if [ "$T1_EARLY_N1" != 0 ]; then
+  SEARCH_FLAGS="$SEARCH_FLAGS --t1-early-n1 $T1_EARLY_N1 --t1-early-turns $T1_EARLY_TURNS"
+fi
+if [ "$PICK_LCB_C" != 0 ] && [ "$PICK_LCB_C" != "0.0" ]; then
+  SEARCH_FLAGS="$SEARCH_FLAGS --pick-lcb-c $PICK_LCB_C --pick-lcb-min-n $PICK_LCB_MIN_N"
+  SEARCH_T1X="${SEARCH_T1X}+lcb=$PICK_LCB_C+lcbn=$PICK_LCB_MIN_N"
+  GATE_T1X="${GATE_T1X}+lcb=$PICK_LCB_C+lcbn=$PICK_LCB_MIN_N"
 fi
 export SEARCH_FLAGS SEARCH_SPEC SEARCH_T1X GATE_T1X
 

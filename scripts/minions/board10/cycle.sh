@@ -31,7 +31,7 @@ KEEP_DATA=${KEEP_DATA:-12}
 KEEP_TRT_CACHES=${KEEP_TRT_CACHES:-4}
 START_MEAN=${START_MEAN:-0}
 VPRIOR=${VPRIOR:-100}
-export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.50}
+export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.56}
 mkdir -p "$D/data" "$D/nets" "$D/explorer"
 rm -f "$D/gate.lock" "$D/evals.lock" "$D/training.busy" "$D/gate.busy"
 if [ ! -x "$BIN" ]; then
@@ -191,7 +191,7 @@ train_gen() {  # train_gen <g>: train gen g from $(base) on the last WINDOW comp
   [ "$ok" = 1 ] || return 1
   rm -rf "$D/nets/gen$g"; mv "$D/nets/gen$g.tmp" "$D/nets/gen$g"
   [ "${CHAIN:-1}" = 1 ] && echo "$g" > "$D/chain"
-  grep -E '^(t2:|holdout)' "$D/nets/gen$g.train.log" | sed 's/^/  /'
+  grep -E '^(t2:|holdout|fixed_holdout)' "$D/nets/gen$g.train.log" | sed 's/^/  /'
 }
 prune_trt_caches() {  # prune_trt_caches <cur_gen>: remove rebuildable *.trt_cache from old nets/gen* dirs
   local cur=$1 keep=${KEEP_TRT_CACHES:-4}
