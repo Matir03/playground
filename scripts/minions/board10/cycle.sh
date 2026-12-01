@@ -214,8 +214,12 @@ while [ ! -f "$D/STOP" ]; do
     echo "missing $D/nets/gen$sp/meta.json"; exit 1
   fi
   echo "=== gen $gen: generate with gen$sp (champion $(champ)) ($(date +%T))"
-  if [ ! -f "$POOL" ] || [ "$(cat "$POOL.curr" 2>/dev/null)" != "$(curr_flags)" ]; then
-    rm -f "$POOL"; refill "$sp" "${POOL_MIN:-6144}"; curr_flags > "$POOL.curr"
+  POOL_ARGS=()
+  if [ "${FROM_START:-0}" != 1 ]; then
+    if [ ! -f "$POOL" ] || [ "$(cat "$POOL.curr" 2>/dev/null)" != "$(curr_flags)" ]; then
+      rm -f "$POOL"; refill "$sp" "${POOL_MIN:-6144}"; curr_flags > "$POOL.curr"
+    fi
+    POOL_ARGS=(--pool "$POOL")
   fi
   CO_FILE="${CARRYOVER_FILE:-$D/carryover.bin}"
   CO_NEXT="$D/data/gen$gen/carryover.next"
@@ -230,7 +234,7 @@ while [ ! -f "$D/STOP" ]; do
   for try in 1 2; do
     rm -rf "$D/data/gen$gen"
     $BIN lattice-gen --out "$D/data/gen$gen" --onnx "$D/nets/gen$sp" --secs "${GEN_SECS:-0}" --start-turn-mean "$START_MEAN" \
-      --seed $((1000 + gen)) --pool "$POOL" "${CARRYOVER_ARGS[@]}" --n1 "${N1:-800}" --n2 "${N2:-20}" $T2_RECORDS --lview --value-prior-tau "$VPRIOR" $GEN_FLAGS $(curr_flags) $SEARCH_FLAGS > "$D/data/gen$gen.log" 2>&1
+      --seed $((1000 + gen)) "${POOL_ARGS[@]}" "${CARRYOVER_ARGS[@]}" --n1 "${N1:-800}" --n2 "${N2:-20}" $T2_RECORDS --lview --value-prior-tau "$VPRIOR" $GEN_FLAGS $(curr_flags) $SEARCH_FLAGS > "$D/data/gen$gen.log" 2>&1
     st=$?
     ls "$D/data/gen$gen/t2/chunk_"*.bin > /dev/null 2>&1 && [ "$st" = 0 ] && break
     echo "generation failed (status $st, try $try)"; tail -5 "$D/data/gen$gen.log"
@@ -246,11 +250,13 @@ while [ ! -f "$D/STOP" ]; do
   grep -E '^  carryover(:| saved:)' "$D/data/gen$gen.log" || true
   grep -E '^  tier-2 phase [0-9]+s:' "$D/data/gen$gen.log" | tail -1
   echo "  data: $(du -sh "$D/data/gen$gen" | cut -f1)"
-  games=$(grep -E '^  [0-9]+s: games' "$D/data/gen$gen.log" | tail -1 | sed 's/.*games \([0-9]*\).*/\1/')
-  cap=$((${POOL_GENS:-20} * ${games:-0})); [ "$cap" -lt "${POOL_MIN:-6144}" ] && cap=${POOL_MIN:-6144}
-  left=$(pool_size)
-  echo "  pool: $left left of cap $cap"
-  if [ "$left" -lt $((cap / 2)) ]; then refill "$sp" "$cap"; curr_flags > "$POOL.curr"; fi
+  if [ "${FROM_START:-0}" != 1 ]; then
+    games=$(grep -E '^  [0-9]+s: games' "$D/data/gen$gen.log" | tail -1 | sed 's/.*games \([0-9]*\).*/\1/')
+    cap=$((${POOL_GENS:-20} * ${games:-0})); [ "$cap" -lt "${POOL_MIN:-6144}" ] && cap=${POOL_MIN:-6144}
+    left=$(pool_size)
+    echo "  pool: $left left of cap $cap"
+    if [ "$left" -lt $((cap / 2)) ]; then refill "$sp" "$cap"; curr_flags > "$POOL.curr"; fi
+  fi
   train_gen "$gen" || exit 1
   [ ! -f "$D/nets/gen$gen/COPY" ] && curr_step "$gen"
   if [ ! -f "$D/nets/gen$gen/COPY" ]; then
