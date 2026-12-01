@@ -123,11 +123,12 @@ if [ "$ROOTED_CAP_SPAWNS" != 0 ]; then ROOTED_EXTRA="$ROOTED_EXTRA --rooted-cap-
 if [ "$ROOTED_SPAWN_DEBIAS" = 1 ]; then ROOTED_EXTRA="$ROOTED_EXTRA --rooted-spawn-debias"; fi
 export T2_RECORDS="${T2_RECORDS:---target-t1 $TARGET_T1 --rooted-frac 1.0 --rooted-per-t1 $ROOTED_PER_T1 --rooted-secs 0 --rooted-min $ROOTED_MIN --rooted-n $ROOTED_N --rooted-budget $ROOTED_BUDGET --rooted-tasks $ROOTED_TASKS --rooted-inflight $ROOTED_INFLIGHT$ROOTED_EXTRA}"
 
-# Calibrated board10 opening distribution (Phase 4: --from-start full games with --random-handicap N(3.5,1.0), OPEN_MONEY=0,
-# avoiding Task::Opening's 0-visit --even-open-tau tempo blunder that gave the first searched mover a 98% win rate).
+# Calibrated board10 opening distribution (Phase 4: --from-start full games with --handicap 3 + OPEN_MONEY=1 -> symmetric
+# 33%/33%/33% on h in {2,3,4} around the exact h=3 even point, avoiding Task::Opening's 98% tempo bias and N(3.5,1.0)'s 65% Blue skew).
 export START_MEAN=0
 export FROM_START=${FROM_START:-1}
-export FULL_GAMES=${FULL_GAMES:-1} OPEN_MIN=${OPEN_MIN:-4} OPEN_ZERO=${OPEN_ZERO:-0.20} OPEN_MONEY=${OPEN_MONEY:-0}
+export HANDICAP=${HANDICAP:-3}
+export FULL_GAMES=${FULL_GAMES:-1} OPEN_MIN=${OPEN_MIN:-4} OPEN_ZERO=${OPEN_ZERO:-0.20} OPEN_MONEY=${OPEN_MONEY:-1}
 REFILL_SESSIONS=${REFILL_SESSIONS:-2}
 export POOL_GENS=${POOL_GENS:-20} POOL_MIN=${POOL_MIN:-6144}
 export OPEN_FLAGS="${OPEN_FLAGS:---even-open-tau 0.02 --even-open-tol 0.1 --random-handicap --cuda-graph --lattice-sessions $REFILL_SESSIONS}"
@@ -390,9 +391,10 @@ export LATTICE_T1_TRUNKS=${LATTICE_T1_TRUNKS:-1}
 export LATTICE_ONE_STREAM=${LATTICE_ONE_STREAM:-1}
 export BIN=${BIN:-$D/bin/minions-engine.cycle} STEPS_INC=1 LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 LATTICE_SINK_TRUNKS=0 LATTICE_EVICT=1 LATTICE_T1_ALL=1 LATTICE_T1_MIN=100000 LATTICE_T1_WAIT_US=150000 LATTICE_T1_EPOCH_US=50000 LATTICE_T1_HOLD_IDLE=1
 FROM_START_FLAG=$([ "$FROM_START" = 1 ] && echo "--from-start")
-export GEN_FLAGS="${GEN_FLAGS:---workers $WORKERS --games $GAMES --inflight $INFLIGHT --ramp-secs $RAMP_SECS $FROM_START_FLAG --random-handicap --lattice-sessions $LATTICE_SESSIONS --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t1-min-visits $T1_MIN_VISITS --temp1 $TEMP1 $TEMP1_MIN_FRAC_FLAG --dir1-frac $DIR1_FRAC $KEEP_TREE_FLAG $DRAIN_GAMES_FLAG --t2-cache-mb $T2_CACHE_MB --backup-p $BACKUP_P --t2-backfill $T2_BACKFILL}"
+HANDICAP_FLAG=$([ -n "${HANDICAP:-}" ] && [ "$HANDICAP" != "random" ] && echo "--handicap $HANDICAP" || echo "--random-handicap")
+export GEN_FLAGS="${GEN_FLAGS:---workers $WORKERS --games $GAMES --inflight $INFLIGHT --ramp-secs $RAMP_SECS $FROM_START_FLAG $HANDICAP_FLAG --lattice-sessions $LATTICE_SESSIONS --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t1-min-visits $T1_MIN_VISITS --temp1 $TEMP1 $TEMP1_MIN_FRAC_FLAG --dir1-frac $DIR1_FRAC $KEEP_TREE_FLAG $DRAIN_GAMES_FLAG --t2-cache-mb $T2_CACHE_MB --backup-p $BACKUP_P --t2-backfill $T2_BACKFILL}"
 export PW_SPEC="pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=${BACKUP_P}${GATE_T1X}:"
-echo "=== cycle start: N1 $N1 eval_n1 $EVAL_N1 temp1 $TEMP1 t1_min $T1_MIN_VISITS keep_tree $KEEP_TREE carryover $CARRYOVER drain $DRAIN_GAMES from_start $FROM_START open_money $OPEN_MONEY widening c $PW_C alpha $PW_ALPHA dc $PW_C_DEEP cpool $CORE_POOL cpew $CORE_POOL_EW bp $BACKUP_P even_bid $EVEN_BID_TARGET ($(date '+%m-%d %T'))" >> "$D/cycle.log"
+echo "=== cycle start: N1 $N1 eval_n1 $EVAL_N1 temp1 $TEMP1 t1_min $T1_MIN_VISITS keep_tree $KEEP_TREE carryover $CARRYOVER drain $DRAIN_GAMES from_start $FROM_START handicap ${HANDICAP:-random} open_money $OPEN_MONEY widening c $PW_C alpha $PW_ALPHA dc $PW_C_DEEP cpool $CORE_POOL cpew $CORE_POOL_EW bp $BACKUP_P even_bid $EVEN_BID_TARGET ($(date '+%m-%d %T'))" >> "$D/cycle.log"
 echo "===   SEARCH_FLAGS=$SEARCH_FLAGS" >> "$D/cycle.log"
 echo "===   PW_SPEC=$PW_SPEC" >> "$D/cycle.log"
 echo "===   LEARN_FLAGS=$LEARN_FLAGS" >> "$D/cycle.log"
