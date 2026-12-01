@@ -101,7 +101,7 @@ CURR=$D/curriculum
 curr_flags() {
   local o l s; read -r o l s < "$CURR"
   if [ "${FULL_GAMES:-1}" = 1 ]; then
-    echo "--open-turns-median $o --open-turns-spread ${OPEN_SPREAD:-3} --open-turns-zero-frac ${OPEN_ZERO:-0.1} --open-money-jitter ${OPEN_MONEY:-4}"
+    echo "--open-turns-median $o --open-turns-spread ${OPEN_SPREAD:-3} --open-turns-zero-frac ${OPEN_ZERO:-0.1} --open-money-jitter ${OPEN_MONEY:-1}"
     return
   fi
   echo "--open-turns-median $o --open-turns-spread ${OPEN_SPREAD:-3} --turns-left-median $l"
