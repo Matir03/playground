@@ -6,7 +6,7 @@
 D=data/models/minions/board10
 S7=scripts/minions/lattice537
 export MINIONS_N=10
-export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.56}
+export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.53}
 g=$1
 c=$(cat "$D/champion" 2>/dev/null || echo 110)
 [ -f "$D/nets/gen$g/COPY" ] && exit 0
