@@ -31,7 +31,7 @@ KEEP_DATA=${KEEP_DATA:-12}
 KEEP_TRT_CACHES=${KEEP_TRT_CACHES:-4}
 START_MEAN=${START_MEAN:-0}
 VPRIOR=${VPRIOR:-100}
-export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.53}
+export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.47}
 mkdir -p "$D/data" "$D/nets" "$D/explorer"
 rm -f "$D/gate.lock" "$D/evals.lock" "$D/training.busy" "$D/gate.busy"
 if [ ! -x "$BIN" ]; then

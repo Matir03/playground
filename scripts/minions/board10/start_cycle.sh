@@ -17,7 +17,7 @@ fi
 source scripts/ort-env.sh > /dev/null
 export MINIONS_N=10 PW_C=${PW_C:-12} PW_ALPHA=${PW_ALPHA:-0.5} C1=${C1:-0.75}
 export GEN_SECS=${GEN_SECS:-0} N1=${N1:-800} LR=${LR:-3e-4} EPOCHS=${EPOCHS:-0.5} WINDOW=${WINDOW:-12} MIN_WINDOW=${MIN_WINDOW:-2} KEEP_DATA=${KEEP_DATA:-16} SP_CHAMP=${SP_CHAMP:-0} RESET_MIN=${RESET_MIN:-0}
-export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.53}
+export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.47}
 export FIXED_HOLDOUT_DIR=${FIXED_HOLDOUT_DIR:-$D/fixed_holdout}
 if [ -n "${DATA_MIN_GEN:-}" ]; then export DATA_MIN_GEN; fi
 export T1_ARCH=${T1_ARCH:-pos:128x10} T2_ARCH=${T2_ARCH:-48x6}
