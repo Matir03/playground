@@ -30,6 +30,7 @@ import {
   type CSSProperties,
   type MouseEvent as ReactMouseEvent,
   type MutableRefObject,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
 import { create } from "@bufbuild/protobuf";
@@ -64,19 +65,22 @@ import {
 import { useShortcuts } from "../../lib/shortcuts";
 import { getUrlParam } from "../../lib/urlState";
 import * as H from "./history";
-import { BUYABLE, SIDE_FILL, UNITS } from "./units";
+import { BUYABLE, SIDE_FILL, SIDE_NAME, UNITS } from "./units";
 import { MoveList } from "./MoveList";
 import { LatticePanel } from "./LatticePanel";
 import { DEFAULT_N } from "./size";
 import {
+  type BoardSpec,
   type DecodedBoard,
   type StagedSpawnOp,
   PHASE_ATTACK,
   applyStagedSpawns,
   attackTargets,
+  canAttackPiece,
   canMovePiece,
   decodeBoard,
   decodeGameState,
+  encodeCell,
   getBoardSpec,
   graveyardsHeld,
   hasAttacked,
@@ -263,16 +267,17 @@ interface ClockState {
 }
 const freshClock = (): ClockState => ({ key: null, side: null, timed: false, used: 0, since: null, expired: false });
 
-/** Lightweight external store for hex hover & pin state so `BoardView` (Col 1)
- *  and `LiveUnitInspector` (Col 2) stay synchronized without re-rendering
- *  `MinionsBoard`, `MoveList`, `ClockPanel`, or `LatticePanel`. */
+/** Lightweight external store for hex hover, pin & shop hover state so
+ *  `BoardView` (Col 1) and `LiveUnitInspector` (Col 2) stay synchronized
+ *  without re-rendering `MinionsBoard`, `MoveList`, `ClockPanel`, or `LatticePanel`. */
 interface InspectSnap {
   hovered: number | null;
   pinned: number | null;
+  shopUnit: number | null;
 }
 
 class InspectStore {
-  private snap: InspectSnap = { hovered: null, pinned: null };
+  private snap: InspectSnap = { hovered: null, pinned: null, shopUnit: null };
   private listeners = new Set<() => void>();
 
   subscribe = (cb: () => void) => {
@@ -285,7 +290,13 @@ class InspectStore {
   getSnapshot = () => this.snap;
 
   private emit(next: InspectSnap) {
-    if (next.hovered === this.snap.hovered && next.pinned === this.snap.pinned) return;
+    if (
+      next.hovered === this.snap.hovered &&
+      next.pinned === this.snap.pinned &&
+      next.shopUnit === this.snap.shopUnit
+    ) {
+      return;
+    }
     this.snap = next;
     for (const cb of this.listeners) cb();
   }
@@ -300,14 +311,213 @@ class InspectStore {
     this.emit({ ...this.snap, pinned });
   };
 
+  setShopUnit = (shopUnit: number | null) => {
+    if (shopUnit === this.snap.shopUnit) return;
+    this.emit({ ...this.snap, shopUnit });
+  };
+
   togglePin = (cell: number) => {
     this.emit({ ...this.snap, pinned: this.snap.pinned === cell ? null : cell });
   };
 
   reset = () => {
-    this.emit({ hovered: null, pinned: null });
+    this.emit({ hovered: null, pinned: null, shopUnit: null });
   };
 }
+
+// ── tactical path / move-and-attack / drag helpers ───────────────────────────
+
+/** BFS shortest legal hex-by-hex path (`[from, ..., to]`) for the unit on `from`.
+ *  Matches `boardModel.ts` / `game.rs` passability rules. */
+function shortestMovePath(
+  d: DecodedBoard,
+  from: number,
+  to: number,
+  opts?: { ignoreSpent?: boolean; allowOccupiedDest?: boolean },
+): number[] | null {
+  const c = d.cells[from];
+  if (c === 0) return null;
+  if (!opts?.ignoreSpent && !canMovePiece(d, from)) return null;
+  if (from === to) return [from];
+  if (!opts?.allowOccupiedDest && d.cells[to] !== 0) return null;
+  const side = pieceSide(c);
+  const u = UNITS[pieceUnit(c)];
+  if (u.speed <= 0) return null;
+  const nCells = d.spec.cells;
+  const parent = new Int16Array(nCells).fill(-1);
+  const seen = new Uint8Array(nCells);
+  seen[from] = 1;
+  let frontier = [from];
+  for (let step = 0; step < u.speed && frontier.length > 0; step++) {
+    const next: number[] = [];
+    for (const cur of frontier) {
+      for (const nb of d.spec.neighbors[cur]) {
+        if (seen[nb]) continue;
+        const occ = d.cells[nb];
+        if (occ !== 0 && !u.flying && pieceSide(occ) !== side) continue;
+        seen[nb] = 1;
+        parent[nb] = cur;
+        if (nb === to) {
+          const path: number[] = [to];
+          let p = cur;
+          while (p !== -1) {
+            path.push(p);
+            p = parent[p];
+          }
+          path.reverse();
+          return path;
+        }
+        next.push(nb);
+      }
+    }
+    frontier = next;
+  }
+  return null;
+}
+
+/** Map each enemy cell reachable ONLY via move-then-attack (not immediately
+ *  attackable from `from`) to its minimal-step empty move destination `m`. */
+function computeFutureAttackMap(
+  d: DecodedBoard,
+  from: number,
+  opts?: { ignoreSpent?: boolean },
+): Map<number, number> {
+  const out = new Map<number, number>();
+  const c = d.cells[from];
+  if (c === 0) return out;
+  const fresh = !!opts?.ignoreSpent;
+  const u = UNITS[pieceUnit(c)];
+  if (u.lumbering || u.range <= 0 || u.speed <= 0) return out;
+  if (!fresh && (!canMovePiece(d, from) || !canAttackPiece(d, from))) return out;
+  const side = pieceSide(c);
+  const immediate = new Set(attackTargets(d, from, opts));
+  const nCells = d.spec.cells;
+  const seen = new Uint8Array(nCells);
+  seen[from] = 1;
+  let frontier = [from];
+  const orderedOrigins: number[] = [];
+  for (let step = 0; step < u.speed && frontier.length > 0; step++) {
+    const next: number[] = [];
+    const layerEmpty: number[] = [];
+    for (const cur of frontier) {
+      for (const nb of d.spec.neighbors[cur]) {
+        if (seen[nb]) continue;
+        const occ = d.cells[nb];
+        if (occ !== 0 && !u.flying && pieceSide(occ) !== side) continue;
+        seen[nb] = 1;
+        next.push(nb);
+        if (occ === 0) layerEmpty.push(nb);
+      }
+    }
+    layerEmpty.sort((a, b) => a - b);
+    for (const m of layerEmpty) orderedOrigins.push(m);
+    frontier = next;
+  }
+  if (orderedOrigins.length === 0) return out;
+  for (let t = 0; t < nCells; t++) {
+    const occ = d.cells[t];
+    if (occ === 0 || pieceSide(occ) === side || immediate.has(t)) continue;
+    for (const m of orderedOrigins) {
+      if (d.spec.hexDist(m, t) <= u.range) {
+        out.set(t, m);
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+/** Friendly movable allies mutually reachable with `from` (`Cycle([5, from, to])`). */
+function computeSwapTargets(d: DecodedBoard, from: number): Set<number> {
+  const out = new Set<number>();
+  if (d.cells[from] === 0 || !canMovePiece(d, from)) return out;
+  for (const b of ringTargets(d, from)) {
+    if (b !== from && ringTargets(d, b).includes(from)) out.add(b);
+  }
+  return out;
+}
+
+/** Nearest legal hex to SVG point `(svgX, svgY)` within `maxDist` (inward snap). */
+function nearestLegalHex(
+  svgX: number,
+  svgY: number,
+  legalCells: Iterable<number>,
+  spec: BoardSpec,
+  flipped: boolean,
+  maxDist = spec.R * 1.5,
+): number | null {
+  let best: number | null = null;
+  let bestDist = maxDist;
+  for (const cell of legalCells) {
+    const hx = flipped ? spec.svgW - spec.px(cell) : spec.px(cell);
+    const hy = flipped ? spec.svgH - spec.py(cell) : spec.py(cell);
+    const dist = Math.hypot(hx - svgX, hy - svgY);
+    if (dist <= bestDist) {
+      bestDist = dist;
+      best = cell;
+    }
+  }
+  return best;
+}
+
+type RedoItem =
+  | { kind: "engine"; payload: Uint8Array }
+  | { kind: "staged"; op: StagedSpawnOp };
+
+type ActiveDrag =
+  | {
+      kind: "piece";
+      from: number;
+      cellByte: number;
+      pstate: number;
+      clientX: number;
+      clientY: number;
+      svgX: number;
+      svgY: number;
+      inBoard: boolean;
+      snapCell: number | null;
+      moveSet: Set<number>;
+      attackSet: Set<number>;
+      futureAttackMap: Map<number, number>;
+      swapSet: Set<number>;
+    }
+  | {
+      kind: "shop";
+      unit: number;
+      side: number;
+      needsBuy: boolean;
+      clientX: number;
+      clientY: number;
+      svgX: number;
+      svgY: number;
+      inBoard: boolean;
+      snapCell: number | null;
+      spawnSet: Set<number>;
+    };
+
+/** Lightweight external store for active drag state so 60fps pointer moves only
+ *  re-render the SVG drag overlay & floating badge, never the full workspace. */
+class DragStore {
+  private snap: ActiveDrag | null = null;
+  private listeners = new Set<() => void>();
+
+  subscribe = (cb: () => void) => {
+    this.listeners.add(cb);
+    return () => {
+      this.listeners.delete(cb);
+    };
+  };
+
+  getSnapshot = () => this.snap;
+
+  set = (next: ActiveDrag | null) => {
+    if (next === null && this.snap === null) return;
+    this.snap = next;
+    for (const cb of this.listeners) cb();
+  };
+}
+
+const DRAG_THRESHOLD_PX = 6;
 
 // Crisp inline SVG transport icons (avoids Linux Chromium Unicode tofu for ⏮/⏭/⏸).
 const ICON_STYLE: CSSProperties = { display: "block", width: 12, height: 12, flex: "0 0 auto" };
@@ -486,13 +696,25 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
   const stagedSpawnsRef = useRef<StagedSpawnOp[]>([]);
   stagedSpawnsRef.current = stagedSpawns;
   const [undoKinds, setUndoKinds] = useState<Array<"engine" | "staged">>([]);
+  const [redoStack, setRedoStack] = useState<RedoItem[]>([]);
 
-  // Board overlays.
+  // Board overlays & perspective.
   const [showCoords, setShowCoords] = useState(false);
   const [showDiff, setShowDiff] = useState(true);
   const [showThreats, setShowThreats] = useState(false);
   const [showSpawns, setShowSpawns] = useState(false);
   const [showStats, setShowStats] = useState(false);
+  const [flipped, setFlipped] = useState(false);
+  const toggleFlip = useCallback(() => setFlipped((v) => !v), []);
+  useEffect(() => {
+    setFlipped(firstSeat !== "human" && secondSeat === "human");
+  }, [firstSeat, secondSeat]);
+
+  const boardSvgRef = useRef<SVGSVGElement | null>(null);
+  const dragStore = useMemo(() => new DragStore(), []);
+  const suppressClickRef = useRef(false);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => dragCleanupRef.current?.(), []);
 
   /** Suspends the engine seat without leaving analysis or losing the record.
    *  An in-flight search is aborted too, or "pause" would only take effect
@@ -611,6 +833,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     setPrevEval(null);
     setSelected(null);
     setSpawnUnit(null);
+    setRedoStack([]);
     setCompose(null);
     setNote(null);
     leaveRing();
@@ -676,6 +899,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
       dropAnalysis();
       setSelected(null);
       setSpawnUnit(null);
+      setRedoStack([]);
       setRing([]);
     },
     [clearWalk, commitHist, dropAnalysis, invalidateView],
@@ -736,7 +960,12 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
       const p = (async () => {
         setSyncing(true);
         try {
-          const h = await client.newGame(create(NewGameRequestSchema, { gameId: GameId.MINIONS }));
+          const rootState = H.node(record, record.root)?.state;
+          const h = await client.newGame(
+            rootState
+              ? create(NewGameRequestSchema, { gameId: GameId.MINIONS, initialState: rootState })
+              : create(NewGameRequestSchema, { gameId: GameId.MINIONS }),
+          );
           for (const step of steps) {
             if (step.kind === "turn") {
               await client.applyTurn(create(ApplyTurnRequestSchema, { handle: h, turn: step.move }));
@@ -818,33 +1047,82 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     return true;
   }, []);
 
-  const sendMove = useCallback(
-    async (payload: Uint8Array) => {
+  const sendMoveSeq = useCallback(
+    async (payloads: Uint8Array[], opts?: { keepRedo?: boolean; recordUndo?: boolean }) => {
+      if (payloads.length === 0) return;
+      if (!opts?.keepRedo) setRedoStack([]);
+      if (composeRef.current) {
+        const c0 = composeRef.current;
+        if (!c0 || busyRef.current) return;
+        setError(null);
+        setBusy(true);
+        try {
+          let cur = c0.state;
+          const added: Uint8Array[] = [];
+          for (const payload of payloads) {
+            cur = await client.applyMove(
+              create(ApplyMoveRequestSchema, {
+                handle: c0.handle,
+                move: create(MoveSchema, { gameId: GameId.MINIONS, payload }),
+              }),
+            );
+            if (unmounted.current) return;
+            added.push(payload);
+          }
+          setCompose((prev) => (prev && prev.handle === c0.handle ? { ...prev, state: cur, moves: [...prev.moves, ...added] } : prev));
+          setSelected(null);
+        } catch (err) {
+          if (!unmounted.current) setError(errText(err));
+        } finally {
+          setBusy(false);
+        }
+        return;
+      }
       const h0 = histRef.current;
       if (!h0 || busyRef.current) return;
-      const parentId = h0.current;
-      const gen = navGen.current;
+      let parentId = h0.current;
+      let gen = navGen.current;
       const gseq = gameSeq.current;
       setError(null);
       setBusy(true);
+      let appliedCount = 0;
       try {
         const h = await ensureAt(parentId);
         if (!h || staleGame(gseq, null)) return;
-        const next = await client.applyMove(
-          create(ApplyMoveRequestSchema, {
-            handle: h,
-            move: create(MoveSchema, { gameId: GameId.MINIONS, payload }),
-          }),
-        );
-        if (unmounted.current || staleGame(gseq, h)) return;
-        if (record(parentId, payload, next, gen, h)?.followed) setSelected(null);
+        for (const payload of payloads) {
+          const next = await client.applyMove(
+            create(ApplyMoveRequestSchema, {
+              handle: h,
+              move: create(MoveSchema, { gameId: GameId.MINIONS, payload }),
+            }),
+          );
+          if (unmounted.current || staleGame(gseq, h)) return;
+          const r = record(parentId, payload, next, gen, h);
+          if (!r) return;
+          appliedCount++;
+          parentId = r.id;
+          if (r.followed) {
+            gen = navGen.current;
+            setSelected(null);
+          }
+        }
       } catch (e) {
         if (!unmounted.current) setError(errText(e));
       } finally {
+        if (appliedCount > 0 && opts?.recordUndo !== false) {
+          setUndoKinds((prev) => [...prev, ...Array<"engine">(appliedCount).fill("engine")]);
+        }
         setBusy(false);
       }
     },
     [client, ensureAt, record, setBusy, staleGame],
+  );
+
+  const sendMove = useCallback(
+    async (payload: Uint8Array) => {
+      await sendMoveSeq([payload]);
+    },
+    [sendMoveSeq],
   );
 
   // ── engine seat ───────────────────────────────────────────────────────────
@@ -1062,6 +1340,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
       })();
       setStagedSpawns([]);
       setUndoKinds([]);
+      setRedoStack([]);
       const seq: Uint8Array[] = [];
       if (cur.outcome === Outcome.IN_PROGRESS && turnInfo(cur).side === side0) {
         const dec = safeDecode(cur);
@@ -1126,8 +1405,10 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
   useEffect(() => {
     setStagedSpawns([]);
     setUndoKinds([]);
+    setRedoStack([]);
     setSpawnUnit(null);
     setSelected(null);
+    dragCleanupRef.current?.();
   }, [stageKey]);
 
   const stagedPreview = useMemo(
@@ -1303,36 +1584,14 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     }
   }, [client, analysis, walk, setBusy]);
 
-  const composeMove = useCallback(
-    async (payload: Uint8Array) => {
-      const c = composeRef.current;
-      if (!c || busyRef.current) return;
-      setError(null);
-      setBusy(true);
-      try {
-        const next = await client.applyMove(
-          create(ApplyMoveRequestSchema, {
-            handle: c.handle,
-            move: create(MoveSchema, { gameId: GameId.MINIONS, payload }),
-          }),
-        );
-        if (unmounted.current) return;
-        setCompose((cur) => (cur && cur.handle === c.handle ? { ...cur, state: next, moves: [...cur.moves, payload] } : cur));
-        setSelected(null);
-      } catch (err) {
-        if (!unmounted.current) setError(errText(err));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [client, setBusy],
-  );
+  const composeMove = sendMove;
 
   /** Take back the composed turn's last action: the engine cannot rewind a
    *  game, so this is a fresh scratch game replayed without it. */
   const composeUndo = useCallback(async () => {
     const c = composeRef.current;
     if (!c || c.moves.length === 0 || busyRef.current) return;
+    const undone = c.moves[c.moves.length - 1];
     setError(null);
     setBusy(true);
     try {
@@ -1348,6 +1607,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
         );
       }
       if (unmounted.current) return;
+      if (undone) setRedoStack((prev) => [...prev, { kind: "engine", payload: undone }]);
       setCompose((cur) => (cur && cur.handle === c.handle ? { ...cur, handle: h, state: st, moves } : cur));
       setSelected(null);
     } catch (err) {
@@ -1442,6 +1702,9 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     if (!canUndo) return;
     const lastKind = undoKinds[undoKinds.length - 1];
     if (hasStagedUndo && (lastKind === "staged" || !engineCanUndo)) {
+      const ops = stagedSpawnsRef.current;
+      const lastOp = ops[ops.length - 1];
+      if (lastOp) setRedoStack((prev) => [...prev, { kind: "staged", op: lastOp }]);
       setStagedSpawns((prev) => prev.slice(0, -1));
       setUndoKinds((prev) => prev.slice(0, -1));
       setSelected(null);
@@ -1449,6 +1712,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     }
     const h = histRef.current;
     if (!h || !engineCanUndo || !curNode || curNode.parent === null) return;
+    if (curNode.move) setRedoStack((prev) => [...prev, { kind: "engine", payload: curNode.move! }]);
     const after = H.drop(h, curNode.id);
     if (handleAt.current !== null && !after.nodes.has(handleAt.current)) handleAt.current = null;
     commitHist(after);
@@ -1458,6 +1722,85 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     setSpawnUnit(null);
     setRing([]);
   }, [canUndo, undoKinds, hasStagedUndo, engineCanUndo, curNode, commitHist, invalidateView]);
+
+  const canRedo =
+    !busy &&
+    redoStack.length > 0 &&
+    (compose
+      ? boardLive
+      : !!hist && atTip && !walk && !!state && state.outcome === Outcome.IN_PROGRESS && seatOf(state) === "human");
+  const redo = useCallback(() => {
+    if (!canRedo) return;
+    const item = redoStack[redoStack.length - 1];
+    if (!item) return;
+    setRedoStack((prev) => prev.slice(0, -1));
+    if (item.kind === "staged") {
+      if (!implicitPhase) return;
+      setStagedSpawns((prev) => [...prev, item.op]);
+      setUndoKinds((prev) => [...prev, "staged"]);
+      setSelected(null);
+      return;
+    }
+    void sendMoveSeq([item.payload], { keepRedo: true });
+  }, [canRedo, redoStack, implicitPhase, sendMoveSeq]);
+
+  /** Reset only the current turn back to its start (never touches previous turns). */
+  const turnStartId = hist ? H.turnStart(hist, hist.current, turnInfo) : null;
+  const hasTurnEngineMoves =
+    !compose &&
+    !!hist &&
+    turnStartId !== null &&
+    turnStartId !== hist.current &&
+    atTip &&
+    !walk &&
+    !!state &&
+    state.outcome === Outcome.IN_PROGRESS &&
+    seatOf(state) === "human";
+  const hasTurnStagedOps = implicitPhase && stagedPreview.applied.length > 0;
+  const canResetTurn = !busy && (compose ? compose.moves.length > 0 || hasTurnStagedOps : hasTurnEngineMoves || hasTurnStagedOps);
+  const resetTurn = useCallback(() => {
+    if (!canResetTurn) return;
+    setStagedSpawns([]);
+    setUndoKinds([]);
+    setRedoStack([]);
+    setSelected(null);
+    setSpawnUnit(null);
+    leaveRing();
+    if (composeRef.current) {
+      const c0 = composeRef.current;
+      if (c0.moves.length === 0) return;
+      setError(null);
+      setBusy(true);
+      void (async () => {
+        try {
+          const h = await client.newGame(create(NewGameRequestSchema, { gameId: GameId.MINIONS, initialState: c0.start }));
+          if (unmounted.current) return;
+          setCompose((cur) => (cur && cur.handle === c0.handle ? { ...cur, handle: h, state: c0.start, moves: [] } : cur));
+        } catch (err) {
+          if (!unmounted.current) setError(errText(err));
+        } finally {
+          setBusy(false);
+        }
+      })();
+      return;
+    }
+    const h = histRef.current;
+    if (!h || turnStartId === null || turnStartId === h.current) return;
+    let id = h.current;
+    let child: number | null = null;
+    while (id !== turnStartId) {
+      const n = H.node(h, id);
+      if (!n || n.parent === null) return;
+      child = id;
+      id = n.parent;
+    }
+    if (child === null) return;
+    const after = H.drop(h, child);
+    if (handleAt.current !== null && !after.nodes.has(handleAt.current)) handleAt.current = null;
+    commitHist(after);
+    invalidateView();
+    dropAnalysis();
+  }, [canResetTurn, client, commitHist, dropAnalysis, invalidateView, leaveRing, setBusy, turnStartId]);
 
   /** Take back whole turns: to the start of the human's turn being played,
    *  or (at a turn's start) of their previous turn, dropping the engine's
@@ -1497,6 +1840,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     dropAnalysis();
     setStagedSpawns([]);
     setUndoKinds([]);
+    setRedoStack([]);
     setSelected(null);
     setSpawnUnit(null);
     setRing([]);
@@ -1544,6 +1888,21 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     () => new Set(baseD && selected != null && baseD.phase === PHASE_ATTACK ? attackTargets(baseD, selected) : []),
     [baseD, selected],
   );
+  const futureAttackMap = useMemo(
+    () =>
+      baseD && selected != null && baseD.phase === PHASE_ATTACK
+        ? computeFutureAttackMap(baseD, selected)
+        : new Map<number, number>(),
+    [baseD, selected],
+  );
+  const stagedBuyCounts = useMemo(() => {
+    const counts = new Map<number, number>();
+    if (!implicitPhase) return counts;
+    for (const op of stagedPreview.applied) {
+      if (op.kind === "buy") counts.set(op.unit, (counts.get(op.unit) ?? 0) + 1);
+    }
+    return counts;
+  }, [implicitPhase, stagedPreview.applied]);
   const slotOf = (u: number) => BUYABLE.indexOf(u);
   const spawnHeld = d && spawnUnit != null ? (d.reinforcements[d.side][slotOf(spawnUnit)] ?? 0) : 0;
   const canPlaceSpawn = !!d && !!baseD && (implicitPhase || baseD.phase !== PHASE_ATTACK) && d.turn >= 1;
@@ -1583,11 +1942,11 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
   /** A board click. True when it played or selected something; false leaves
    *  the click to the inspector (which pins the hex). */
   const onCell = useStableCallback((i: number): boolean => {
+    if (suppressClickRef.current) return true;
     if (!canAct || !d || !baseD) return false;
     if (baseD.phase === PHASE_ATTACK && ringMode) {
       if (!ringNext.has(i)) return false;
       if (ring.length >= 2 && i === ring[0]) {
-        setUndoKinds((prev) => [...prev, "engine"]);
         act(new Uint8Array([5, ...ring]));
         leaveRing();
         return true;
@@ -1598,6 +1957,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     // Staged or live spawn placement takes priority when a reinforcement unit is picked.
     if (spawnUnit != null && spawnSet.has(i)) {
       if (implicitPhase) {
+        setRedoStack([]);
         setStagedSpawns((prev) => [...prev, { kind: "spawn", unit: spawnUnit, cell: i }]);
         setUndoKinds((prev) => [...prev, "staged"]);
         setSelected(null);
@@ -1608,17 +1968,22 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     }
     if (baseD.phase === PHASE_ATTACK) {
       if (selected != null && moveSet.has(i)) {
-        setUndoKinds((prev) => [...prev, "engine"]);
         act(new Uint8Array([0, selected, i]));
         return true;
       }
       if (selected != null && attackSet.has(i)) {
-        setUndoKinds((prev) => [...prev, "engine"]);
         act(new Uint8Array([1, selected, i]));
+        return true;
+      }
+      // One-gesture move-and-attack onto an amber future-attack enemy.
+      if (selected != null && futureAttackMap.has(i)) {
+        const origin = futureAttackMap.get(i)!;
+        void sendMoveSeq([new Uint8Array([0, selected, origin]), new Uint8Array([1, origin, i])]);
         return true;
       }
       // Clicking a staged spawn hex (when not moving/attacking onto it) returns it to reinforcements.
       if (implicitPhase && stagedPreview.stagedCells.has(i)) {
+        setRedoStack([]);
         setStagedSpawns((prev) => {
           const idx = prev.findIndex((op) => op.kind === "spawn" && op.cell === i);
           return idx < 0 ? prev : [...prev.slice(0, idx), ...prev.slice(idx + 1)];
@@ -1652,6 +2017,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
           : [new Uint8Array([4])];
       setStagedSpawns([]);
       setUndoKinds([]);
+      setRedoStack([]);
       setSpawnUnit(null);
       setSelected(null);
       setError(null);
@@ -1681,9 +2047,10 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     if (baseD.turn === 0 || baseD.phase !== PHASE_ATTACK) {
       setStagedSpawns([]);
       setUndoKinds([]);
+      setRedoStack([]);
       setSpawnUnit(null);
       setSelected(null);
-      void sendMove(new Uint8Array([4]));
+      void sendMoveSeq([new Uint8Array([4])], { recordUndo: false });
       return;
     }
     const h0 = histRef.current;
@@ -1694,6 +2061,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     const seq: Uint8Array[] = [new Uint8Array([4]), ...stagedPreview.applied.map(opToBytes), new Uint8Array([4])];
     setStagedSpawns([]);
     setUndoKinds([]);
+    setRedoStack([]);
     setSpawnUnit(null);
     setSelected(null);
     leaveRing();
@@ -1726,9 +2094,11 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
   });
 
   const buy = (u: number) => {
+    if (suppressClickRef.current) return;
     if (!canAct || !d || !baseD || d.turn === 0) return;
     if (implicitPhase) {
       if (d.money[d.side] < UNITS[u].cost) return;
+      setRedoStack([]);
       setStagedSpawns((prev) => [...prev, { kind: "buy", unit: u }]);
       setUndoKinds((prev) => [...prev, "staged"]);
       setSelected(null);
@@ -1739,6 +2109,276 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     act(new Uint8Array([2, u]));
   };
 
+  /** Right-click a Buy & spawn button to unstage the latest staged `buy` of
+   *  that unit (and any dependent staged spawn if reinforcements would go < 0). */
+  const unbuy = useCallback(
+    (u: number) => {
+      if (!canAct || !implicitPhase || !baseD || baseD.turn === 0) return;
+      const ops = stagedSpawnsRef.current;
+      let buyIdx = -1;
+      for (let k = ops.length - 1; k >= 0; k--) {
+        if (ops[k].kind === "buy" && ops[k].unit === u) {
+          buyIdx = k;
+          break;
+        }
+      }
+      if (buyIdx < 0) return;
+      const nextOps = [...ops.slice(0, buyIdx), ...ops.slice(buyIdx + 1)];
+      const slot = BUYABLE.indexOf(u);
+      const baseHeld = slot >= 0 ? (baseD.reinforcements[baseD.side][slot] ?? 0) : 0;
+      let buys = 0;
+      let spawns = 0;
+      for (const op of nextOps) {
+        if (op.unit !== u) continue;
+        if (op.kind === "buy") buys++;
+        else spawns++;
+      }
+      if (baseHeld + buys < spawns) {
+        for (let k = nextOps.length - 1; k >= 0; k--) {
+          if (nextOps[k].kind === "spawn" && nextOps[k].unit === u) {
+            nextOps.splice(k, 1);
+            break;
+          }
+        }
+      }
+      const validated = applyStagedSpawns(baseD, nextOps).applied;
+      const removedCount = ops.length - validated.length;
+      setStagedSpawns(validated);
+      setRedoStack([]);
+      if (removedCount > 0) {
+        setUndoKinds((prev) => {
+          const next = [...prev];
+          let left = removedCount;
+          for (let k = next.length - 1; k >= 0 && left > 0; k--) {
+            if (next[k] === "staged") {
+              next.splice(k, 1);
+              left--;
+            }
+          }
+          return next;
+        });
+      }
+    },
+    [canAct, implicitPhase, baseD],
+  );
+
+  // ── pointer drag-and-drop (pieces, move+attack, 2-ally swaps, buy/spawn) ──
+
+  const clientToBoardSvg = useCallback((clientX: number, clientY: number, spec: BoardSpec) => {
+    const el = boardSvgRef.current;
+    if (!el) return { svgX: 0, svgY: 0, inBoard: false };
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return { svgX: 0, svgY: 0, inBoard: false };
+    const svgX = ((clientX - rect.left) / rect.width) * spec.svgW;
+    const svgY = ((clientY - rect.top) / rect.height) * spec.svgH;
+    const margin = spec.R * 1.5;
+    const inBoard = svgX >= -margin && svgX <= spec.svgW + margin && svgY >= -margin && svgY <= spec.svgH + margin;
+    return { svgX, svgY, inBoard };
+  }, []);
+
+  const beginPieceDrag = useStableCallback((from: number, e: ReactPointerEvent) => {
+    if (e.button !== 0 || e.altKey || !canAct || !baseD || baseD.phase !== PHASE_ATTACK || ringMode) return;
+    const cellByte = baseD.cells[from];
+    if (cellByte === 0 || pieceSide(cellByte) !== baseD.side) return;
+    if (!canMovePiece(baseD, from) && !canAttackPiece(baseD, from)) return;
+    const dMoveSet = new Set(canMovePiece(baseD, from) ? moveTargets(baseD, from) : []);
+    const dAttackSet = new Set(attackTargets(baseD, from));
+    const dFutureMap = computeFutureAttackMap(baseD, from);
+    const dSwapSet = computeSwapTargets(baseD, from);
+    const allLegal: number[] = [...dMoveSet, ...dAttackSet, ...dFutureMap.keys(), ...dSwapSet];
+    if (allLegal.length === 0) return;
+
+    dragCleanupRef.current?.();
+    const spec = baseD.spec;
+    const pstate = baseD.pstate[from];
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const pointerId = e.pointerId;
+    const curFlipped = flipped;
+    let activated = false;
+
+    const makeSnap = (cxClient: number, cyClient: number): ActiveDrag => {
+      const { svgX, svgY, inBoard } = clientToBoardSvg(cxClient, cyClient, spec);
+      const snapCell = inBoard ? nearestLegalHex(svgX, svgY, allLegal, spec, curFlipped) : null;
+      return {
+        kind: "piece",
+        from,
+        cellByte,
+        pstate,
+        clientX: cxClient,
+        clientY: cyClient,
+        svgX,
+        svgY,
+        inBoard,
+        snapCell,
+        moveSet: dMoveSet,
+        attackSet: dAttackSet,
+        futureAttackMap: dFutureMap,
+        swapSet: dSwapSet,
+      };
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      dragCleanupRef.current = null;
+      dragStore.set(null);
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      if (!activated) {
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) <= DRAG_THRESHOLD_PX) return;
+        activated = true;
+        suppressClickRef.current = true;
+        setSpawnUnit(null);
+      }
+      dragStore.set(makeSnap(ev.clientX, ev.clientY));
+    };
+
+    const onUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      const wasActive = activated;
+      const finalDrag = wasActive ? makeSnap(ev.clientX, ev.clientY) : null;
+      cleanup();
+      if (!wasActive || !finalDrag || finalDrag.kind !== "piece") return;
+      window.setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 60);
+      const target = finalDrag.snapCell;
+      if (target === null) return;
+      if (finalDrag.moveSet.has(target)) {
+        void sendMoveSeq([new Uint8Array([0, from, target])]);
+      } else if (finalDrag.attackSet.has(target)) {
+        void sendMoveSeq([new Uint8Array([1, from, target])]);
+      } else if (finalDrag.futureAttackMap.has(target)) {
+        const origin = finalDrag.futureAttackMap.get(target)!;
+        void sendMoveSeq([new Uint8Array([0, from, origin]), new Uint8Array([1, origin, target])]);
+      } else if (finalDrag.swapSet.has(target)) {
+        void sendMoveSeq([new Uint8Array([5, from, target])]);
+      }
+    };
+
+    const onCancel = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      const wasActive = activated;
+      cleanup();
+      if (wasActive) {
+        window.setTimeout(() => {
+          suppressClickRef.current = false;
+        }, 60);
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    dragCleanupRef.current = cleanup;
+  });
+
+  const beginShopDrag = useStableCallback((unit: number, needsBuy: boolean, e: ReactPointerEvent) => {
+    if (e.button !== 0 || !canAct || !canPlaceSpawn || !d || !baseD) return;
+    if (needsBuy && d.money[d.side] < UNITS[unit].cost) return;
+    if (!needsBuy && (d.reinforcements[d.side][slotOf(unit)] ?? 0) <= 0) return;
+    const legalSpawn = new Set(spawnCells(d, d.side));
+    if (legalSpawn.size === 0) return;
+
+    dragCleanupRef.current?.();
+    const spec = d.spec;
+    const side = d.side;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const pointerId = e.pointerId;
+    const curFlipped = flipped;
+    const isImplicit = implicitPhase;
+    let activated = false;
+
+    const makeSnap = (cxClient: number, cyClient: number): ActiveDrag => {
+      const { svgX, svgY, inBoard } = clientToBoardSvg(cxClient, cyClient, spec);
+      const snapCell = inBoard ? nearestLegalHex(svgX, svgY, legalSpawn, spec, curFlipped) : null;
+      return {
+        kind: "shop",
+        unit,
+        side,
+        needsBuy,
+        clientX: cxClient,
+        clientY: cyClient,
+        svgX,
+        svgY,
+        inBoard,
+        snapCell,
+        spawnSet: legalSpawn,
+      };
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      dragCleanupRef.current = null;
+      dragStore.set(null);
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      if (!activated) {
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) <= DRAG_THRESHOLD_PX) return;
+        activated = true;
+        suppressClickRef.current = true;
+        leaveRing();
+        setSelected(null);
+      }
+      dragStore.set(makeSnap(ev.clientX, ev.clientY));
+    };
+
+    const onUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      const wasActive = activated;
+      const finalDrag = wasActive ? makeSnap(ev.clientX, ev.clientY) : null;
+      cleanup();
+      if (!wasActive || !finalDrag || finalDrag.kind !== "shop") return;
+      window.setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 60);
+      const target = finalDrag.snapCell;
+      if (target === null) return;
+      if (isImplicit) {
+        setRedoStack([]);
+        if (needsBuy) {
+          setStagedSpawns((prev) => [...prev, { kind: "buy", unit }, { kind: "spawn", unit, cell: target }]);
+          setUndoKinds((prev) => [...prev, "staged", "staged"]);
+        } else {
+          setStagedSpawns((prev) => [...prev, { kind: "spawn", unit, cell: target }]);
+          setUndoKinds((prev) => [...prev, "staged"]);
+        }
+        setSelected(null);
+      } else {
+        if (needsBuy) {
+          void sendMoveSeq([new Uint8Array([2, unit]), new Uint8Array([3, unit, target])]);
+        } else {
+          void sendMoveSeq([new Uint8Array([3, unit, target])]);
+        }
+      }
+    };
+
+    const onCancel = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      const wasActive = activated;
+      cleanup();
+      if (wasActive) {
+        window.setTimeout(() => {
+          suppressClickRef.current = false;
+        }, 60);
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    dragCleanupRef.current = cleanup;
+  });
+
   /** Right-click a specific acted friendly unit (or staged spawn) to undo its
    *  most recent action this turn without undoing other units' moves. Returns
    *  true when an undo was handled (suppressing inspector pin). */
@@ -1746,6 +2386,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     if (!canAct || !d || !baseD) return false;
     // 1. Staged spawn on this hex: unstage cleanly back into reinforcements.
     if (implicitPhase && stagedPreview.stagedCells.has(i)) {
+      setRedoStack([]);
       setStagedSpawns((prev) => {
         const idx = prev.findIndex((op) => op.kind === "spawn" && op.cell === i);
         return idx < 0 ? prev : [...prev.slice(0, idx), ...prev.slice(idx + 1)];
@@ -1764,6 +2405,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
       if (!c0 || busyRef.current) return false;
       const res = removeUnitActionFromTurn(c0.moves, i);
       if (!res) return false;
+      setRedoStack([]);
       setSelected(null);
       setRing([]);
       setError(null);
@@ -1810,6 +2452,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     if (!res) return false;
     const firstTurnChildId = turnNodes[0].id;
     const gseq = gameSeq.current;
+    setRedoStack([]);
     setSelected(null);
     setRing([]);
     setError(null);
@@ -1951,6 +2594,23 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
       group: "Live Play",
       when: compose ? compose.moves.length > 0 && !busy : canUndo,
       handler: () => (compose ? void composeUndo() : undo()),
+    },
+    {
+      key: "z",
+      ctrlOrMeta: true,
+      shift: true,
+      description: "Redo the last undone action of this turn",
+      group: "Live Play",
+      when: canRedo,
+      handler: redo,
+    },
+    {
+      key: "y",
+      ctrlOrMeta: true,
+      description: "Redo the last undone action of this turn",
+      group: "Live Play",
+      when: canRedo,
+      handler: redo,
     },
     { key: "d", description: "Toggle the turn diff overlay", group: "Live Play", handler: () => setShowDiff((v) => !v) },
     { key: "g", description: "Toggle coordinates", group: "Live Play", handler: () => setShowCoords((v) => !v) },
@@ -2230,14 +2890,24 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
                 >
                   Stats{kbdHint("i")}
                 </button>
+                <button
+                  type="button"
+                  {...pill(flipped)}
+                  onClick={() => setFlipped((v) => !v)}
+                  title="flip board 180° keeping pieces upright (f)"
+                >
+                  Flip{kbdHint("f")}
+                </button>
               </span>
             </div>
 
             <BoardView
               d={d}
+              baseD={baseD ?? d}
               diff={diff}
               moveSet={moveSet}
               attackSet={attackSet}
+              futureAttackMap={futureAttackMap}
               spawnSet={spawnSet}
               stagedCells={stagedPreview.stagedCells}
               ringNext={ringNext}
@@ -2246,13 +2916,18 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
               selected={selected}
               onCell={onCell}
               onRightClickCell={undoUnitAt}
+              onPointerDownCell={beginPieceDrag}
               coords={showCoords}
               threats={showThreats}
               spawns={showSpawns}
               showStats={showStats}
+              flipped={flipped}
+              ambientSide={boardLive && d.winner === 0 ? d.side : null}
               control={control}
               gameOver={!boardLive && state != null && !walk && !compose ? outcomeLabel(state.outcome) : null}
               inspectStore={inspectStore}
+              dragStore={dragStore}
+              svgRef={boardSvgRef}
             />
 
             {summary && <EconomyHud board={d} diff={diff} summary={summary} />}
@@ -2260,7 +2935,11 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
 
           {/* ── Col 2: Unified Turn, Unit Inspector & Game Record ────────── */}
           <div className="minions-col-turn">
-            <div className="panel-card turn-card">
+            <div
+              className={`panel-card turn-card${
+                boardLive && d.winner === 0 ? (d.side === 0 ? " turn-card--yellow" : " turn-card--blue") : ""
+              }`}
+            >
               <div className="turn-card-header">
                 <div style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem" }}>
                   <span className="seat-dot" style={{ background: SIDE_FILL[d.side] }} aria-hidden />
@@ -2289,6 +2968,24 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
                       ↶ undo
                     </button>
                   )}
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    onClick={redo}
+                    disabled={!canRedo}
+                    title="redo the last undone action of this turn (Ctrl+Y / Ctrl+Shift+Z)"
+                  >
+                    ↷ redo
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    onClick={resetTurn}
+                    disabled={!canResetTurn}
+                    title="reset all moves and staged spawns in this turn back to turn start"
+                  >
+                    ↺ reset
+                  </button>
                   {!compose && hist && (
                     <button
                       type="button"
@@ -2297,7 +2994,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
                       disabled={takeBackTarget === null}
                       title="take back to the start of your turn (or your previous turn, with the engine's reply)"
                     >
-                      ⟲ take back turn
+                      ⟲ back turn
                     </button>
                   )}
                   <button
@@ -2331,43 +3028,101 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
                       <span>disabled on turn 0</span>
                     ) : stagedPreview.applied.length > 0 ? (
                       <span style={{ color: "var(--ok)" }}>
-                        {stagedPreview.applied.length} staged (commits on End turn)
+                        {stagedPreview.applied.length} staged (right-click to unbuy)
                       </span>
-                    ) : null}
+                    ) : (
+                      <span>drag onto green hex</span>
+                    )}
                   </div>
                   {BUYABLE.map((u) => {
                     const def = UNITS[u];
                     const held = d.reinforcements[me][slotOf(u)] ?? 0;
                     const affordable = d.turn >= 1 && d.money[me] >= def.cost;
+                    const stagedBuys = stagedBuyCounts.get(u) ?? 0;
+                    const canRightClickUnbuy = canAct && implicitPhase && stagedBuys > 0;
+                    const buyClickable = canAct && affordable;
+                    const spawnClickable = canAct && d.turn >= 1 && held > 0;
                     return (
-                      <div key={u} style={{ display: "flex", gap: 5, alignItems: "center" }}>
+                      <div
+                        key={u}
+                        className="shop-row"
+                        style={{ display: "flex", gap: 5, alignItems: "center" }}
+                        onMouseEnter={() => inspectStore.setShopUnit(u)}
+                        onMouseLeave={() => inspectStore.setShopUnit(null)}
+                        onContextMenu={(e) => {
+                          if (!canRightClickUnbuy) return;
+                          e.preventDefault();
+                          unbuy(u);
+                        }}
+                      >
                         <button
                           type="button"
-                          className="btn btn--sm"
-                          onClick={() => buy(u)}
-                          disabled={!canAct || !affordable}
+                          data-buy-unit={u}
+                          className={`btn btn--sm${!buyClickable && canRightClickUnbuy ? " btn--soft-disabled" : ""}`}
+                          onClick={() => {
+                            if (buyClickable) buy(u);
+                          }}
+                          onPointerDown={(e) => {
+                            if (buyClickable) beginShopDrag(u, true, e);
+                          }}
+                          onContextMenu={(e) => {
+                            if (!canRightClickUnbuy) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            unbuy(u);
+                          }}
+                          disabled={!buyClickable && !canRightClickUnbuy}
+                          aria-disabled={!buyClickable ? true : undefined}
                           style={{ width: 52, padding: "0.18rem 0.4rem" }}
-                          title={d.turn === 0 ? "No buying on turn 0" : `buy a ${def.name} for $${def.cost} (stages into spawn phase)`}
+                          title={
+                            d.turn === 0
+                              ? "No buying on turn 0"
+                              : `Buy ${def.name} for $${def.cost} (or drag onto a spawn hex)${canRightClickUnbuy ? ` · right-click to unbuy (${stagedBuys} staged)` : ""}`
+                          }
                         >
                           ${def.cost}
                         </button>
                         <button
                           type="button"
-                          className={`btn btn--sm${spawnUnit === u ? " btn--active" : ""}`}
+                          data-spawn-unit={u}
+                          className={`btn btn--sm${spawnUnit === u ? " btn--active" : ""}${!spawnClickable && canRightClickUnbuy ? " btn--soft-disabled" : ""}`}
                           onClick={() => {
+                            if (suppressClickRef.current || !spawnClickable) return;
                             setSelected(null);
                             leaveRing();
                             setSpawnUnit(spawnUnit === u ? null : u);
                           }}
-                          disabled={!canAct || d.turn === 0 || held === 0}
+                          onPointerDown={(e) => {
+                            if (spawnClickable) beginShopDrag(u, false, e);
+                          }}
+                          onContextMenu={(e) => {
+                            if (!canRightClickUnbuy) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            unbuy(u);
+                          }}
+                          disabled={!spawnClickable && !canRightClickUnbuy}
+                          aria-disabled={!spawnClickable ? true : undefined}
                           style={{ flex: 1, justifyContent: "space-between", padding: "0.18rem 0.5rem" }}
                           aria-pressed={spawnUnit === u}
+                          title={
+                            spawnClickable
+                              ? `Click to select ${def.name} or drag onto a green spawn hex${canRightClickUnbuy ? ` · right-click to unbuy (${stagedBuys} staged)` : ""}`
+                              : canRightClickUnbuy
+                                ? `Right-click to unbuy staged ${def.name} (${stagedBuys} staged)`
+                                : `${def.name} · ${def.damage}/${def.defense} spd ${def.speed}`
+                          }
                         >
                           <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                             <UnitIcon unit={u} color={SIDE_FILL[me]} size={15} />
                             <span>
                               {def.name} ×{held}
                             </span>
+                            {stagedBuys > 0 && (
+                              <span className="shop-staged-pill" title={`${stagedBuys} bought this turn (right-click to unbuy)`}>
+                                +{stagedBuys}
+                              </span>
+                            )}
                           </span>
                           <span style={{ fontSize: "0.7rem", color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
                             {def.damage}/{def.defense} s{def.speed}
@@ -2424,7 +3179,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
                   onPromote={onPromote}
                   onDrop={onDrop}
                   sideFill={SIDE_FILL}
-                  maxHeight="clamp(120px, calc(100vh - 540px), 250px)"
+                  maxHeight="clamp(86px, calc(100vh - 590px), 235px)"
                   embedded
                 />
                 {!atTip && (
@@ -2725,10 +3480,18 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
               )}
             </div>
           )}
+          <FlipShortcut key={latticeOn ? "flip-lat" : "flip-base"} onFlip={toggleFlip} />
         </div>
       )}
+      <ShopDragGhost dragStore={dragStore} />
     </section>
   );
+}
+
+/** Registers `f` after `LatticePanel` so flipping the live board always takes priority. */
+function FlipShortcut({ onFlip }: { onFlip: () => void }) {
+  useShortcuts([{ key: "f", description: "Flip board perspective", group: "Live Play", handler: onFlip }]);
+  return null;
 }
 
 /** The dark, high-contrast surface the live analysis sits on. */
@@ -2808,13 +3571,20 @@ const UNSUMMON = "#c58bff";
 const SPAWN = "#7CFC9A";
 const DAMAGE = "#fb923c";
 const GRAVE_RING = "#c8b06a";
+const ATTACK_NOW = "#ef6b55";
+const ATTACK_FUTURE = "#f59e0b";
+const SWAP_COLOR = "#c084fc";
 
 interface BoardViewProps {
   d: DecodedBoard;
+  /** Pre-staged attack-phase board (for BFS path previews without staged spawns). */
+  baseD: DecodedBoard;
   /** What changed since the comparison position (drawn when given). */
   diff: PositionDiff | null;
   moveSet: Set<number>;
   attackSet: Set<number>;
+  /** Move-then-attack enemy cells mapped to minimal-step move origin cell. */
+  futureAttackMap: Map<number, number>;
   spawnSet: Set<number>;
   stagedCells: Set<number>;
   ringNext: Set<number>;
@@ -2825,16 +3595,26 @@ interface BoardViewProps {
   onCell: (i: number) => boolean;
   /** Right-click on a hex: true when it undid a unit's action; false falls back to pinning. */
   onRightClickCell: (i: number) => boolean;
+  /** Pointer-down on a hex to start a drag gesture (>6px threshold). */
+  onPointerDownCell: (i: number, e: ReactPointerEvent) => void;
   coords: boolean;
   threats: boolean;
   spawns: boolean;
   showStats: boolean;
+  /** Rotate board 180° while keeping pieces, icons, text, and stats upright. */
+  flipped: boolean;
+  /** Active side to move (0 yellow, 1 blue) for subtle ambient board tint. */
+  ambientSide: number | null;
   /** Aux hex-control channel to tint, 0..1 per cell. */
   control: { values: number[]; rgb: string } | null;
   /** Drawn over the board when the game is over. */
   gameOver: string | null;
-  /** External hover/pin store shared with `LiveUnitInspector`. */
+  /** External hover/pin/shop store shared with `LiveUnitInspector`. */
   inspectStore: InspectStore;
+  /** External active drag store for 60fps SVG ghost & path preview. */
+  dragStore: DragStore;
+  /** Ref to the board `<svg>` for pointer-to-SVG coordinate projection. */
+  svgRef: MutableRefObject<SVGSVGElement | null>;
 }
 
 /** The board SVG. Hover / pin state lives in `inspectStore`, so inspecting
@@ -2845,7 +3625,7 @@ interface BoardViewProps {
  *  engine's turn, in history or in a variation): hover inspects; a click that
  *  does not play (or right-click / Alt+click) pins; Esc unpins. */
 const BoardView = memo(function BoardView(p: BoardViewProps) {
-  const { d, onCell, onRightClickCell, inspectStore } = p;
+  const { d, baseD, onCell, onRightClickCell, onPointerDownCell, inspectStore, dragStore, svgRef, flipped } = p;
   const spec = d.spec;
   const { hovered, pinned } = useSyncExternalStore(inspectStore.subscribe, inspectStore.getSnapshot);
   useShortcuts([
@@ -2858,7 +3638,9 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
     },
   ]);
   const inspected = pinned ?? hovered ?? p.selected;
-  const at = useCallback((i: number) => `translate(${spec.px(i)},${spec.py(i)})`, [spec]);
+  const cx = useCallback((i: number) => (flipped ? spec.svgW - spec.px(i) : spec.px(i)), [flipped, spec]);
+  const cy = useCallback((i: number) => (flipped ? spec.svgH - spec.py(i) : spec.py(i)), [flipped, spec]);
+  const at = useCallback((i: number) => `translate(${cx(i)},${cy(i)})`, [cx, cy]);
   const cells = useMemo(() => Array.from({ length: spec.cells }, (_, i) => i), [spec]);
 
   const togglePin = useCallback((i: number) => inspectStore.togglePin(i), [inspectStore]);
@@ -2896,6 +3678,7 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
           const isSpawn = p.spawnSet.has(i);
           const isSel = p.selected === i;
           const isAttack = !p.ringMode && p.attackSet.has(i);
+          const isFutureAttack = !p.ringMode && !isAttack && p.futureAttackMap.has(i);
           const isMove = !p.ringMode && p.moveSet.has(i);
           const ringAt = p.ringMode ? p.ring.indexOf(i) : -1;
           const isRingNext = p.ringMode && p.ringNext.has(i);
@@ -2905,9 +3688,22 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
               <polygon
                 points={spec.hexPoints}
                 fill={isSpawn ? "#2f5c3a" : grave ? "#4a4438" : "#333942"}
-                stroke={isSel ? "#f4f4f4" : isAttack ? "#ef6b55" : "#161a20"}
-                strokeWidth={isSel || isAttack ? 2.5 : 1}
+                stroke={isSel ? "#f4f4f4" : isAttack ? ATTACK_NOW : isFutureAttack ? ATTACK_FUTURE : "#161a20"}
+                strokeWidth={isSel || isAttack || isFutureAttack ? 2.5 : 1}
               />
+              {isAttack && (
+                <polygon points={spec.hexPoints} transform="scale(0.92)" fill="rgba(239,107,85,0.18)" stroke="none" />
+              )}
+              {isFutureAttack && (
+                <polygon
+                  points={spec.hexPoints}
+                  transform="scale(0.9)"
+                  fill="rgba(245,158,11,0.16)"
+                  stroke={ATTACK_FUTURE}
+                  strokeWidth={1.3}
+                  strokeDasharray="3.5 2.5"
+                />
+              )}
               {grave && <polygon points={spec.hexPoints} transform="scale(0.8)" fill="none" stroke={GRAVE_RING} strokeWidth={1.5} />}
               {cv !== undefined && p.control && (
                 <polygon points={spec.hexPoints} fill={`rgba(${p.control.rgb},${(cv * 0.72).toFixed(3)})`} />
@@ -2958,14 +3754,32 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
         )}
       </>
     );
-  }, [d, spec, cells, at, p.spawnSet, p.stagedCells, p.selected, p.attackSet, p.moveSet, p.ring, p.ringMode, p.ringNext, p.control, p.threats, p.spawns, p.showStats]);
+  }, [
+    d,
+    spec,
+    cells,
+    at,
+    p.spawnSet,
+    p.stagedCells,
+    p.selected,
+    p.attackSet,
+    p.futureAttackMap,
+    p.moveSet,
+    p.ring,
+    p.ringMode,
+    p.ringNext,
+    p.control,
+    p.threats,
+    p.spawns,
+    p.showStats,
+  ]);
 
   // What changed since the comparison position.
   const diffLayer = useMemo(() => {
     const df = p.diff;
     if (!df) return null;
     const arrow = (a: number, b: number) => {
-      const [x1, y1, x2, y2] = [spec.px(a), spec.py(a), spec.px(b), spec.py(b)];
+      const [x1, y1, x2, y2] = [cx(a), cy(a), cx(b), cy(b)];
       const len = Math.hypot(x2 - x1, y2 - y1) || 1;
       const k = (len - 9) / len;
       return { x1, y1, x2: x1 + (x2 - x1) * k, y2: y1 + (y2 - y1) * k };
@@ -3013,38 +3827,113 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
         ))}
       </g>
     );
-  }, [p.diff, spec, at]);
+  }, [p.diff, spec, at, cx, cy]);
 
-  // Hovering (or pinning) a unit with nothing selected previews where it can
-  // walk and what it can strike; units not on the move are shown as fresh
-  // (what they threaten on their own next turn).
+  // Two-tone hover threat preview (crimson = immediate attack, amber = move-then-attack),
+  // plus BFS path preview when hovering a move or amber enemy with a unit selected.
   const preview = useMemo(() => {
-    if (inspected === null || p.selected !== null || p.ringMode) return null;
+    if (p.ringMode) return null;
+    if (p.selected !== null) {
+      if (hovered === null || hovered === p.selected) return null;
+      if (p.futureAttackMap.has(hovered)) {
+        const origin = p.futureAttackMap.get(hovered)!;
+        const path = shortestMovePath(baseD, p.selected, origin);
+        return (
+          <g pointerEvents="none">
+            {path && path.length >= 2 && (
+              <polyline
+                points={path.map((c) => `${cx(c).toFixed(1)},${cy(c).toFixed(1)}`).join(" ")}
+                fill="none"
+                stroke={ATTACK_FUTURE}
+                strokeWidth={2.6}
+                strokeDasharray="4.5 3"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                opacity={0.92}
+              />
+            )}
+            <circle cx={cx(origin)} cy={cy(origin)} r={5.5} fill={ATTACK_FUTURE} opacity={0.9} />
+            <line
+              x1={cx(origin)}
+              y1={cy(origin)}
+              x2={cx(hovered)}
+              y2={cy(hovered)}
+              stroke={ATTACK_NOW}
+              strokeWidth={2.6}
+              strokeDasharray="4 2.5"
+              opacity={0.95}
+            />
+          </g>
+        );
+      }
+      if (p.moveSet.has(hovered)) {
+        const path = shortestMovePath(baseD, p.selected, hovered);
+        if (path && path.length >= 2) {
+          return (
+            <g pointerEvents="none">
+              <polyline
+                points={path.map((c) => `${cx(c).toFixed(1)},${cy(c).toFixed(1)}`).join(" ")}
+                fill="none"
+                stroke="#4ade80"
+                strokeWidth={2.4}
+                strokeDasharray="4.5 3"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                opacity={0.85}
+              />
+            </g>
+          );
+        }
+      }
+      return null;
+    }
+    if (inspected === null) return null;
     const c = d.cells[inspected];
     if (c === 0) return null;
     const fresh = d.winner !== 0 || pieceSide(c) !== d.side;
+    const u = UNITS[pieceUnit(c)];
     const threat = threatCells(d, inspected, { ignoreSpent: fresh });
     const moves = moveTargets(d, inspected, { ignoreSpent: fresh });
     const side = pieceSide(c);
+    const canImm = (fresh || canAttackPiece(d, inspected)) && u.range > 0;
+    const immSet = new Set<number>();
+    if (canImm) {
+      for (const i of threat) {
+        if (spec.hexDist(inspected, i) <= u.range) immSet.add(i);
+      }
+    }
     return (
       <g pointerEvents="none">
-        {threat.map((i) => (
-          <polygon
-            key={`pt${i}`}
-            transform={`${at(i)} scale(0.9)`}
-            points={spec.hexPoints}
-            fill={d.cells[i] !== 0 ? "rgba(255,90,90,0.32)" : "rgba(255,90,90,0.12)"}
-            stroke="#ff5a5a"
-            strokeOpacity={0.6}
-            strokeWidth={d.cells[i] !== 0 ? 2 : 0.8}
-          />
-        ))}
+        {threat.map((i) => {
+          const isImm = immSet.has(i);
+          const occupied = d.cells[i] !== 0;
+          const stroke = isImm ? ATTACK_NOW : ATTACK_FUTURE;
+          const fill = isImm
+            ? occupied
+              ? "rgba(239,107,85,0.34)"
+              : "rgba(239,107,85,0.13)"
+            : occupied
+              ? "rgba(245,158,11,0.30)"
+              : "rgba(245,158,11,0.11)";
+          return (
+            <polygon
+              key={`pt${i}`}
+              transform={`${at(i)} scale(0.9)`}
+              points={spec.hexPoints}
+              fill={fill}
+              stroke={stroke}
+              strokeOpacity={isImm ? 0.78 : 0.65}
+              strokeWidth={occupied ? 2 : 0.9}
+              strokeDasharray={isImm ? undefined : "3 2"}
+            />
+          );
+        })}
         {moves.map((i) => (
           <circle key={`pm${i}`} transform={at(i)} r={4} fill={SIDE_FILL[side]} opacity={0.75} />
         ))}
       </g>
     );
-  }, [d, inspected, p.selected, p.ringMode, at, spec]);
+  }, [d, baseD, inspected, hovered, p.selected, p.ringMode, p.futureAttackMap, p.moveSet, at, cx, cy, spec]);
 
   // The only layer that takes the pointer: one transparent hex per cell, on top.
   const hit = useMemo(
@@ -3066,35 +3955,46 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
                     : hasMoved(pstate)
                       ? " · moved (right-click to undo)"
                       : "";
+          const futureOrigin = p.selected !== null && !p.ringMode ? p.futureAttackMap.get(i) : undefined;
+          const futureHint = futureOrigin !== undefined ? ` · click to move via ${spec.cellName(futureOrigin)} & attack` : "";
           return (
             <polygon
               key={i}
+              data-cell={i}
+              data-coord={spec.cellName(i)}
               transform={at(i)}
               points={spec.hexPoints}
               fill="transparent"
               style={{ cursor: "pointer" }}
               onMouseEnter={() => inspectStore.setHovered(i)}
+              onPointerDown={(e) => onPointerDownCell(i, e)}
               onClick={(e) => click(i, e)}
               onContextMenu={(e) => {
                 e.preventDefault();
                 if (!onRightClickCell(i)) togglePin(i);
               }}
             >
-              <title>{`${spec.cellName(i)} · ${what}${actState}${spec.isGraveyard[i] ? " · graveyard" : ""}`}</title>
+              <title>{`${spec.cellName(i)} · ${what}${actState}${futureHint}${spec.isGraveyard[i] ? " · graveyard" : ""}`}</title>
             </polygon>
           );
         })}
       </g>
     ),
-    [cells, d, p.stagedCells, spec, at, click, togglePin, onRightClickCell, inspectStore],
+    [cells, d, p.stagedCells, p.selected, p.ringMode, p.futureAttackMap, spec, at, click, togglePin, onRightClickCell, onPointerDownCell, inspectStore],
   );
+
+  const tintClass =
+    p.ambientSide === 0 ? " minions-board-svg--yellow" : p.ambientSide === 1 ? " minions-board-svg--blue" : "";
 
   return (
     <svg
-      className="minions-board-svg"
+      ref={svgRef}
+      className={`minions-board-svg${tintClass}`}
+      data-flipped={flipped ? "true" : "false"}
+      data-side={d.side}
       viewBox={`0 0 ${spec.svgW.toFixed(1)} ${spec.svgH.toFixed(1)}`}
       role="img"
-      aria-label={`${d.n}×${d.n} Minions position, turn ${d.turn}, ${d.side === 0 ? "yellow" : "blue"} to move`}
+      aria-label={`${d.n}×${d.n} Minions position, turn ${d.turn}, ${d.side === 0 ? "yellow" : "blue"} to move${flipped ? ", flipped" : ""}`}
       style={
         {
           "--board-ar": `${spec.svgW / spec.svgH}`,
@@ -3107,10 +4007,14 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
         <marker id="live-trail-head" viewBox="0 0 10 10" refX="6" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse">
           <path d="M 0 0 L 10 5 L 0 10 z" fill={TRAIL} />
         </marker>
+        <filter id="drag-ghost-shadow" x="-40%" y="-40%" width="180%" height="180%">
+          <feDropShadow dx="0" dy="2" stdDeviation="2.5" floodColor="#000" floodOpacity="0.55" />
+        </filter>
       </defs>
       {base}
       {preview}
       {diffLayer}
+      <BoardDragLayer baseD={baseD} spec={spec} flipped={flipped} dragStore={dragStore} />
       {inspected !== null && (
         <polygon transform={at(inspected)} points={spec.hexPoints} fill="none" stroke={pinned !== null ? "#93c5fd" : "#e6ebf2"} strokeWidth={2} pointerEvents="none" />
       )}
@@ -3139,8 +4043,284 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
   );
 });
 
+/** 60fps SVG drag overlay subscribed only to `DragStore` (legal target rings,
+ *  dashed BFS path preview, swap indicator, and floating piece ghost). */
+const BoardDragLayer = memo(function BoardDragLayer({
+  baseD,
+  spec,
+  flipped,
+  dragStore,
+}: {
+  baseD: DecodedBoard;
+  spec: BoardSpec;
+  flipped: boolean;
+  dragStore: DragStore;
+}) {
+  const drag = useSyncExternalStore(dragStore.subscribe, dragStore.getSnapshot);
+  if (!drag) return null;
+  const cx = (i: number) => (flipped ? spec.svgW - spec.px(i) : spec.px(i));
+  const cy = (i: number) => (flipped ? spec.svgH - spec.py(i) : spec.py(i));
+  const at = (i: number) => `translate(${cx(i)},${cy(i)})`;
+
+  if (drag.kind === "shop") {
+    const ghostCell = encodeCell(drag.side, drag.unit);
+    const gx = drag.snapCell !== null ? cx(drag.snapCell) : drag.svgX;
+    const gy = drag.snapCell !== null ? cy(drag.snapCell) : drag.svgY;
+    return (
+      <g pointerEvents="none" className="board-drag-layer">
+        {[...drag.spawnSet].map((cell) => {
+          const isSnap = drag.snapCell === cell;
+          return (
+            <g key={`ds${cell}`} transform={at(cell)}>
+              <polygon
+                points={spec.hexPoints}
+                fill={isSnap ? "rgba(74,222,128,0.34)" : "rgba(74,222,128,0.16)"}
+                stroke={isSnap ? "#4ade80" : SPAWN}
+                strokeWidth={isSnap ? 2.8 : 1.6}
+              />
+              {!isSnap && <circle r={4.5} fill="rgba(150,230,170,0.95)" />}
+            </g>
+          );
+        })}
+        {drag.inBoard && (
+          <g transform={`translate(${gx.toFixed(1)},${gy.toFixed(1)}) scale(1.06)`} opacity={0.9} filter="url(#drag-ghost-shadow)">
+            <Piece cell={ghostCell} pstate={0} grave={false} showStats={false} />
+          </g>
+        )}
+      </g>
+    );
+  }
+
+  // Piece drag: highlights + BFS path + ghost.
+  const snap = drag.snapCell;
+  const snapIsMove = snap !== null && drag.moveSet.has(snap);
+  const snapIsAttack = snap !== null && drag.attackSet.has(snap);
+  const snapIsFuture = snap !== null && drag.futureAttackMap.has(snap);
+  const snapIsSwap = snap !== null && drag.swapSet.has(snap);
+  const futureOrigin = snapIsFuture && snap !== null ? drag.futureAttackMap.get(snap)! : null;
+  const movePath =
+    snapIsMove && snap !== null
+      ? shortestMovePath(baseD, drag.from, snap)
+      : snapIsFuture && futureOrigin !== null
+        ? shortestMovePath(baseD, drag.from, futureOrigin)
+        : snapIsSwap && snap !== null
+          ? shortestMovePath(baseD, drag.from, snap, { allowOccupiedDest: true })
+          : null;
+
+  return (
+    <g pointerEvents="none" className="board-drag-layer">
+      {/* Dim lifted origin hex */}
+      <polygon transform={at(drag.from)} points={spec.hexPoints} fill="rgba(17,21,27,0.52)" stroke="#f4f4f4" strokeWidth={2} />
+      {/* Legal move hexes */}
+      {[...drag.moveSet].map((cell) => {
+        const isSnap = snap === cell;
+        return (
+          <g key={`dm${cell}`} transform={at(cell)}>
+            {isSnap && <polygon points={spec.hexPoints} fill="rgba(74,222,128,0.22)" stroke="#4ade80" strokeWidth={2.5} />}
+            <circle r={isSnap ? 6 : 4.5} fill="rgba(120,220,140,0.92)" />
+          </g>
+        );
+      })}
+      {/* Immediate attack enemies (crimson) */}
+      {[...drag.attackSet].map((cell) => {
+        const isSnap = snap === cell;
+        return (
+          <polygon
+            key={`da${cell}`}
+            transform={at(cell)}
+            points={spec.hexPoints}
+            fill={isSnap ? "rgba(239,107,85,0.34)" : "rgba(239,107,85,0.16)"}
+            stroke={ATTACK_NOW}
+            strokeWidth={isSnap ? 3 : 2.2}
+          />
+        );
+      })}
+      {/* Move-then-attack enemies (amber) */}
+      {[...drag.futureAttackMap.keys()].map((cell) => {
+        const isSnap = snap === cell;
+        return (
+          <polygon
+            key={`df${cell}`}
+            transform={at(cell)}
+            points={spec.hexPoints}
+            fill={isSnap ? "rgba(245,158,11,0.32)" : "rgba(245,158,11,0.14)"}
+            stroke={ATTACK_FUTURE}
+            strokeWidth={isSnap ? 3 : 2}
+            strokeDasharray={isSnap ? undefined : "4 2.5"}
+          />
+        );
+      })}
+      {/* Swappable friendly allies (violet) */}
+      {[...drag.swapSet].map((cell) => {
+        const isSnap = snap === cell;
+        return (
+          <g key={`dw${cell}`} transform={at(cell)}>
+            <polygon
+              points={spec.hexPoints}
+              fill={isSnap ? "rgba(192,132,252,0.28)" : "rgba(192,132,252,0.10)"}
+              stroke={SWAP_COLOR}
+              strokeWidth={isSnap ? 3 : 1.8}
+              strokeDasharray={isSnap ? undefined : "3 2.5"}
+            />
+            <text x={12} y={-10} textAnchor="middle" fontSize={10} fontWeight={700} fill={SWAP_COLOR}>
+              ⇄
+            </text>
+          </g>
+        );
+      })}
+      {/* Live dashed hex-by-hex BFS path preview */}
+      {movePath && movePath.length >= 2 && (
+        <polyline
+          points={movePath.map((c) => `${cx(c).toFixed(1)},${cy(c).toFixed(1)}`).join(" ")}
+          fill="none"
+          stroke={snapIsSwap ? SWAP_COLOR : snapIsFuture ? ATTACK_FUTURE : TRAIL}
+          strokeWidth={3}
+          strokeDasharray="5 3.5"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          opacity={0.95}
+        />
+      )}
+      {/* Waypoint + final strike line for move-then-attack */}
+      {snapIsFuture && futureOrigin !== null && snap !== null && (
+        <>
+          <circle cx={cx(futureOrigin)} cy={cy(futureOrigin)} r={6} fill={ATTACK_FUTURE} opacity={0.92} />
+          <line
+            x1={cx(futureOrigin)}
+            y1={cy(futureOrigin)}
+            x2={cx(snap)}
+            y2={cy(snap)}
+            stroke={ATTACK_NOW}
+            strokeWidth={3}
+            strokeDasharray="4 2.5"
+            strokeLinecap="round"
+          />
+        </>
+      )}
+      {/* Direct strike line for immediate attack */}
+      {snapIsAttack && snap !== null && (
+        <line
+          x1={cx(drag.from)}
+          y1={cy(drag.from)}
+          x2={cx(snap)}
+          y2={cy(snap)}
+          stroke={ATTACK_NOW}
+          strokeWidth={3}
+          strokeDasharray="4 2.5"
+          strokeLinecap="round"
+        />
+      )}
+      {/* Floating piece ghost following cursor */}
+      <g transform={`translate(${drag.svgX.toFixed(1)},${drag.svgY.toFixed(1)}) scale(1.08)`} opacity={0.92} filter="url(#drag-ghost-shadow)">
+        <Piece cell={drag.cellByte} pstate={drag.pstate} grave={false} showStats={false} />
+      </g>
+    </g>
+  );
+});
+
+/** Fixed floating cursor pill while dragging a Buy & spawn button toward the board. */
+const ShopDragGhost = memo(function ShopDragGhost({ dragStore }: { dragStore: DragStore }) {
+  const drag = useSyncExternalStore(dragStore.subscribe, dragStore.getSnapshot);
+  if (!drag || drag.kind !== "shop" || drag.inBoard) return null;
+  const def = UNITS[drag.unit];
+  return (
+    <div
+      className="shop-drag-ghost"
+      style={{ transform: `translate(${Math.round(drag.clientX + 12)}px, ${Math.round(drag.clientY - 14)}px)` }}
+    >
+      <UnitIcon unit={drag.unit} color={SIDE_FILL[drag.side]} size={16} />
+      <span>{def.name}</span>
+      {drag.needsBuy && <span className="shop-drag-ghost-cost">${def.cost}</span>}
+    </div>
+  );
+});
+
+const KEYWORD_RULES: Record<string, string> = {
+  necromancer: "Your leader. If destroyed, you lose immediately. Can spawn adjacent units.",
+  lumbering: "Cannot attack on the same turn it moves.",
+  flying: "May move over enemy units (still must land on an empty hex).",
+  persistent: "Takes 1 damage instead of being bounced by Necromancer unsummon.",
+  spawn: "Friendly units can be spawned on empty hexes adjacent to this unit.",
+};
+
+/** Compact preview card shown in Col 2 while hovering a Buy & spawn shop row. */
+function ShopUnitPreviewCard({
+  unit,
+  side,
+  money,
+  held,
+  turn,
+}: {
+  unit: number;
+  side: number;
+  money: number;
+  held: number;
+  turn: number;
+}) {
+  const def = UNITS[unit];
+  const keywords = [
+    def.lumbering && "lumbering",
+    def.flying && "flying",
+    def.persistent && "persistent",
+    def.spawn && "spawn",
+  ].filter((k): k is string => Boolean(k));
+  const affordable = turn >= 1 && money >= def.cost;
+  return (
+    <div className="unit-inspector shop-unit-preview" style={{ padding: "0.55rem 0.75rem", maxHeight: 245, overflowY: "auto" }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.4rem", flexWrap: "wrap" }}>
+        <span style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem", fontWeight: 700 }}>
+          <UnitIcon unit={unit} color={SIDE_FILL[side]} size={18} />
+          <span>
+            {SIDE_NAME[side]} {def.name}
+          </span>
+        </span>
+        <span className={`badge ${affordable ? "badge--ok" : "badge--muted"}`}>
+          ${def.cost}
+          {def.rebate > 0 ? ` (+$${def.rebate} rebate)` : ""}
+        </span>
+      </div>
+      <div style={{ display: "flex", gap: "0.85rem", flexWrap: "wrap", fontSize: "0.82rem" }}>
+        <div>
+          <div style={{ fontSize: "0.62rem", textTransform: "uppercase", opacity: 0.6, fontWeight: 700 }}>Atk</div>
+          <strong>{def.attack}</strong>
+        </div>
+        <div>
+          <div style={{ fontSize: "0.62rem", textTransform: "uppercase", opacity: 0.6, fontWeight: 700 }}>Def</div>
+          <strong>{def.defense}</strong>
+        </div>
+        <div>
+          <div style={{ fontSize: "0.62rem", textTransform: "uppercase", opacity: 0.6, fontWeight: 700 }}>Spd</div>
+          <strong>{def.speed}</strong>
+        </div>
+        <div>
+          <div style={{ fontSize: "0.62rem", textTransform: "uppercase", opacity: 0.6, fontWeight: 700 }}>Rng</div>
+          <strong>{def.range}</strong>
+        </div>
+        <div>
+          <div style={{ fontSize: "0.62rem", textTransform: "uppercase", opacity: 0.6, fontWeight: 700 }}>Held</div>
+          <strong>×{held}</strong>
+        </div>
+      </div>
+      {keywords.length > 0 && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+          <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+            {keywords.map((kw) => (
+              <span key={kw} className="badge badge--accent" title={KEYWORD_RULES[kw]}>
+                {kw}
+              </span>
+            ))}
+          </div>
+          <div style={{ fontSize: "0.73rem", color: "var(--text-muted)", lineHeight: 1.35 }}>
+            {keywords.map((kw) => `${kw}: ${KEYWORD_RULES[kw]}`).join(" ")}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** Hex / unit inspector card in Col 2, subscribed directly to `InspectStore`
- *  so hovering hexes never re-renders `MinionsBoard` or `LatticePanel`. */
+ *  so hovering hexes or shop rows never re-renders `MinionsBoard` or `LatticePanel`. */
 const LiveUnitInspector = memo(function LiveUnitInspector({
   d,
   selected,
@@ -3152,7 +4332,19 @@ const LiveUnitInspector = memo(function LiveUnitInspector({
   canAct: boolean;
   inspectStore: InspectStore;
 }) {
-  const { hovered, pinned } = useSyncExternalStore(inspectStore.subscribe, inspectStore.getSnapshot);
+  const { hovered, pinned, shopUnit } = useSyncExternalStore(inspectStore.subscribe, inspectStore.getSnapshot);
+  if (shopUnit !== null) {
+    const slot = BUYABLE.indexOf(shopUnit);
+    return (
+      <ShopUnitPreviewCard
+        unit={shopUnit}
+        side={d.side}
+        money={d.money[d.side]}
+        held={slot >= 0 ? (d.reinforcements[d.side][slot] ?? 0) : 0}
+        turn={d.turn}
+      />
+    );
+  }
   const inspected = pinned ?? hovered ?? selected;
   return (
     <UnitInspectorCard
@@ -3160,8 +4352,8 @@ const LiveUnitInspector = memo(function LiveUnitInspector({
       cell={inspected}
       pinned={pinned !== null}
       onUnpin={() => inspectStore.setPinned(null)}
-      hint={`Hover any hex to inspect · ${canAct ? "right-click acted unit to undo · " : ""}Alt+click to pin · Esc unpins`}
-      style={{ padding: "0.55rem 0.75rem", maxHeight: 245, overflowY: "auto" }}
+      hint={`Hover any hex or shop row to inspect · ${canAct ? "drag units or right-click to undo · " : ""}Alt+click to pin`}
+      style={{ padding: "0.55rem 0.75rem", maxHeight: 220, overflowY: "auto" }}
     />
   );
 });
@@ -3171,7 +4363,14 @@ function SeatPicker({ side, label, seat, onChange }: { side: 0 | 1; label: strin
     <label className="seat-picker" title={label}>
       <span className="seat-dot" style={{ background: SIDE_FILL[side] }} aria-hidden />
       <span>{side === 0 ? "Yellow" : "Blue"}</span>
-      <select value={seat} onChange={(e) => onChange(e.target.value as Seat)} aria-label={label}>
+      <select
+        value={seat}
+        onChange={(e) => {
+          onChange(e.target.value as Seat);
+          e.currentTarget.blur();
+        }}
+        aria-label={label}
+      >
         {(Object.keys(SEAT_LABELS) as Seat[]).map((s) => (
           <option key={s} value={s}>
             {SEAT_LABELS[s]}
