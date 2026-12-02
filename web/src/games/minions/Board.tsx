@@ -65,7 +65,7 @@ import {
 import { useShortcuts } from "../../lib/shortcuts";
 import { getUrlParam } from "../../lib/urlState";
 import * as H from "./history";
-import { BUYABLE, SIDE_FILL, SIDE_NAME, UNITS } from "./units";
+import { BUYABLE, SIDE_FILL, UNITS } from "./units";
 import { MoveList } from "./MoveList";
 import { LatticePanel } from "./LatticePanel";
 import { DEFAULT_N } from "./size";
@@ -78,21 +78,25 @@ import {
   attackTargets,
   canAttackPiece,
   canMovePiece,
+  canSwapUnits,
   decodeBoard,
   decodeGameState,
   encodeCell,
+  futureAttackTargets,
   getBoardSpec,
   graveyardsHeld,
   hasAttacked,
   hasMoved,
   hexToBytes,
   isExhausted,
+  minimalMovementAttackOrigin,
   moveTargets,
   netWorth,
   pieceSide,
   pieceUnit,
   removeUnitActionFromTurn,
   ringTargets,
+  shortestMovePath,
   spawnCells,
   summarizeBoard,
   threatCells,
@@ -100,7 +104,7 @@ import {
 import { diffPositions, type PositionDiff } from "./diff";
 import { marksOf } from "./turnLabels";
 import { Piece, UnitIcon } from "./TurnBoard";
-import { EconomyHud, TurnBreakdownCard, UnitInspectorCard, VariantBadge } from "./InspectorHud";
+import { EconomyHud, EvalBar, TurnBreakdownCard, UnitInspectorCard, VariantBadge } from "./InspectorHud";
 import {
   AnalysisTree,
   KernelMatrix,
@@ -112,6 +116,7 @@ import {
 } from "./Analysis";
 import { SearchConfigPanel } from "./SearchConfig";
 import {
+  DEFAULT_GRACE_SECS,
   DEFAULT_TC,
   TC_LIMITS,
   TimeControlBar,
@@ -262,10 +267,12 @@ interface ClockState {
   timed: boolean;
   used: number;
   since: number | null;
+  /** Standalone clock pause toggled in `ClockPanel`. */
+  paused: boolean;
   /** The human's turn was already ended for running out of time. */
   expired: boolean;
 }
-const freshClock = (): ClockState => ({ key: null, side: null, timed: false, used: 0, since: null, expired: false });
+const freshClock = (): ClockState => ({ key: null, side: null, timed: false, used: 0, since: null, paused: false, expired: false });
 
 /** Lightweight external store for hex hover, pin & shop hover state so
  *  `BoardView` (Col 1) and `LiveUnitInspector` (Col 2) stay synchronized
@@ -327,112 +334,13 @@ class InspectStore {
 
 // ── tactical path / move-and-attack / drag helpers ───────────────────────────
 
-/** BFS shortest legal hex-by-hex path (`[from, ..., to]`) for the unit on `from`.
- *  Matches `boardModel.ts` / `game.rs` passability rules. */
-function shortestMovePath(
-  d: DecodedBoard,
-  from: number,
-  to: number,
-  opts?: { ignoreSpent?: boolean; allowOccupiedDest?: boolean },
-): number[] | null {
-  const c = d.cells[from];
-  if (c === 0) return null;
-  if (!opts?.ignoreSpent && !canMovePiece(d, from)) return null;
-  if (from === to) return [from];
-  if (!opts?.allowOccupiedDest && d.cells[to] !== 0) return null;
-  const side = pieceSide(c);
-  const u = UNITS[pieceUnit(c)];
-  if (u.speed <= 0) return null;
-  const nCells = d.spec.cells;
-  const parent = new Int16Array(nCells).fill(-1);
-  const seen = new Uint8Array(nCells);
-  seen[from] = 1;
-  let frontier = [from];
-  for (let step = 0; step < u.speed && frontier.length > 0; step++) {
-    const next: number[] = [];
-    for (const cur of frontier) {
-      for (const nb of d.spec.neighbors[cur]) {
-        if (seen[nb]) continue;
-        const occ = d.cells[nb];
-        if (occ !== 0 && !u.flying && pieceSide(occ) !== side) continue;
-        seen[nb] = 1;
-        parent[nb] = cur;
-        if (nb === to) {
-          const path: number[] = [to];
-          let p = cur;
-          while (p !== -1) {
-            path.push(p);
-            p = parent[p];
-          }
-          path.reverse();
-          return path;
-        }
-        next.push(nb);
-      }
-    }
-    frontier = next;
-  }
-  return null;
-}
-
 /** Map each enemy cell reachable ONLY via move-then-attack (not immediately
  *  attackable from `from`) to its minimal-step empty move destination `m`. */
-function computeFutureAttackMap(
-  d: DecodedBoard,
-  from: number,
-  opts?: { ignoreSpent?: boolean },
-): Map<number, number> {
+function computeFutureAttackMap(d: DecodedBoard, from: number): Map<number, number> {
   const out = new Map<number, number>();
-  const c = d.cells[from];
-  if (c === 0) return out;
-  const fresh = !!opts?.ignoreSpent;
-  const u = UNITS[pieceUnit(c)];
-  if (u.lumbering || u.range <= 0 || u.speed <= 0) return out;
-  if (!fresh && (!canMovePiece(d, from) || !canAttackPiece(d, from))) return out;
-  const side = pieceSide(c);
-  const immediate = new Set(attackTargets(d, from, opts));
-  const nCells = d.spec.cells;
-  const seen = new Uint8Array(nCells);
-  seen[from] = 1;
-  let frontier = [from];
-  const orderedOrigins: number[] = [];
-  for (let step = 0; step < u.speed && frontier.length > 0; step++) {
-    const next: number[] = [];
-    const layerEmpty: number[] = [];
-    for (const cur of frontier) {
-      for (const nb of d.spec.neighbors[cur]) {
-        if (seen[nb]) continue;
-        const occ = d.cells[nb];
-        if (occ !== 0 && !u.flying && pieceSide(occ) !== side) continue;
-        seen[nb] = 1;
-        next.push(nb);
-        if (occ === 0) layerEmpty.push(nb);
-      }
-    }
-    layerEmpty.sort((a, b) => a - b);
-    for (const m of layerEmpty) orderedOrigins.push(m);
-    frontier = next;
-  }
-  if (orderedOrigins.length === 0) return out;
-  for (let t = 0; t < nCells; t++) {
-    const occ = d.cells[t];
-    if (occ === 0 || pieceSide(occ) === side || immediate.has(t)) continue;
-    for (const m of orderedOrigins) {
-      if (d.spec.hexDist(m, t) <= u.range) {
-        out.set(t, m);
-        break;
-      }
-    }
-  }
-  return out;
-}
-
-/** Friendly movable allies mutually reachable with `from` (`Cycle([5, from, to])`). */
-function computeSwapTargets(d: DecodedBoard, from: number): Set<number> {
-  const out = new Set<number>();
-  if (d.cells[from] === 0 || !canMovePiece(d, from)) return out;
-  for (const b of ringTargets(d, from)) {
-    if (b !== from && ringTargets(d, b).includes(from)) out.add(b);
+  for (const target of futureAttackTargets(d, from)) {
+    const origin = minimalMovementAttackOrigin(d, from, target);
+    if (origin !== null) out.set(target, origin);
   }
   return out;
 }
@@ -767,6 +675,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
   const setTc = useCallback((t: [SideTC, SideTC]) => setTcState([sanitizeTC(t[0]), sanitizeTC(t[1])]), []);
   const [warmup, setWarmupState] = useState(800);
   const setWarmup = useCallback((v: number) => setWarmupState(clampSetting(v, TC_LIMITS.warmup, 800)), []);
+  const [clockResetSeq, setClockResetSeq] = useState(0);
   const clock = useRef<ClockState>(freshClock());
   const netCfgKey = useRef<string | null>(null);
   const savedCfg = useRef<{ n1: number; secs: number; inflight: number } | null>(null);
@@ -775,6 +684,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
   const resetClock = useCallback(() => {
     clock.current = freshClock();
     netCfgKey.current = null;
+    setClockResetSeq((n) => n + 1);
   }, []);
   const restoreCfg = useCallback(() => {
     const b = savedCfg.current;
@@ -827,6 +737,8 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     engineTurnRef.current = null;
     invalidateView();
     const seq = ++gameSeq.current;
+    clock.current.paused = false;
+    setClockResetSeq((n) => n + 1);
     setError(null);
     setBusy(true);
     setEvalTurn(null);
@@ -1291,12 +1203,13 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
   useEffect(() => {
     netCfgKey.current = null;
   }, [tc, warmup]);
-  // The clock runs only while the game is being played at its tip.
+  // The clock runs only while the game is being played at its tip (and not paused in ClockPanel).
   const clockRunning = tcOn && !paused && !analysisOn && tipLive;
   useEffect(() => {
     const c = clock.current;
-    if (clockRunning && c.since === null) c.since = Date.now();
-    if (!clockRunning && c.since !== null) {
+    const active = clockRunning && !c.paused;
+    if (active && c.since === null) c.since = Date.now();
+    if (!active && c.since !== null) {
       c.used += Date.now() - c.since;
       c.since = null;
     }
@@ -1427,6 +1340,10 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
 
   const d = stagedPreview.board;
   const summary = useMemo(() => (d ? summarizeBoard(d) : null), [d]);
+  const necroLethal = useMemo<[boolean, boolean]>(
+    () => [!!summary?.sides[0].necroThreats?.lethal, !!summary?.sides[1].necroThreats?.lethal],
+    [summary],
+  );
 
   /** Aux for whatever position is on the board; none for a turn being composed,
    *  which no net has seen. */
@@ -2184,7 +2101,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     const dMoveSet = new Set(canMovePiece(baseD, from) ? moveTargets(baseD, from) : []);
     const dAttackSet = new Set(attackTargets(baseD, from));
     const dFutureMap = computeFutureAttackMap(baseD, from);
-    const dSwapSet = computeSwapTargets(baseD, from);
+    const dSwapSet = new Set(ringTargets(baseD, from).filter((b) => canSwapUnits(baseD, from, b)));
     const allLegal: number[] = [...dMoveSet, ...dAttackSet, ...dFutureMap.keys(), ...dSwapSet];
     if (allLegal.length === 0) return;
 
@@ -2695,28 +2612,11 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
           {syncing && <span className="badge badge--muted">syncing…</span>}
           {paused && <span className="badge badge--warn">engine paused</span>}
           {evalTurn != null && (
-            <span style={{ color: "var(--text-muted)", fontSize: "0.8rem", fontVariantNumeric: "tabular-nums" }}>
-              bot eval <strong style={{ color: "var(--text)" }}>{evalTurn.value.toFixed(2)}</strong>
-              {/* The previous turn's number is only comparable when the same
-                  side produced it — `bestValue` is from the mover's perspective. */}
-              {prevEval != null && prevEval.side === evalTurn.side && (
-                <span title={`turn ${prevEval.turn}`}>
-                  {" "}
-                  (prev {prevEval.value.toFixed(2)}{" "}
-                  {(() => {
-                    const dv = evalTurn.value - prevEval.value;
-                    const col = dv > 0.005 ? "var(--ok)" : dv < -0.005 ? "var(--danger)" : "var(--text-muted)";
-                    return (
-                      <span style={{ color: col, fontWeight: 600 }}>
-                        {dv >= 0 ? "+" : "\u2212"}
-                        {Math.abs(dv).toFixed(2)}
-                      </span>
-                    );
-                  })()}
-                  )
-                </span>
-              )}
-            </span>
+            <EvalBar
+              value={evalTurn.value}
+              prevValue={prevEval && prevEval.side === evalTurn.side ? prevEval.value : undefined}
+              side={evalTurn.side as 0 | 1}
+            />
           )}
         </div>
         <div className="minions-toolbar-group">
@@ -2787,6 +2687,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
             clock={clock}
             running={clockRunning}
             turn={stateTurn?.turn ?? 0}
+            resetSeq={clockResetSeq}
             onExpire={endTurnNow}
           />
         </div>
@@ -2922,6 +2823,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
               spawns={showSpawns}
               showStats={showStats}
               flipped={flipped}
+              necroLethal={necroLethal}
               ambientSide={boardLive && d.winner === 0 ? d.side : null}
               control={control}
               gameOver={!boardLive && state != null && !walk && !compose ? outcomeLabel(state.outcome) : null}
@@ -3520,31 +3422,74 @@ const ClockPanel = memo(function ClockPanel(p: {
   running: boolean;
   /** Turn number of the position at the tip. */
   turn: number;
+  /** Incremented on new game / clock reset to clear standalone clock pause. */
+  resetSeq: number;
   onExpire: () => void;
 }) {
   const [, setTick] = useState(0);
+  const [clockPaused, setClockPaused] = useState(false);
   const live = useRef(p);
   live.current = p;
+
+  useEffect(() => {
+    setClockPaused(false);
+    const c = live.current.clock.current;
+    if (c.paused) {
+      c.paused = false;
+      if (live.current.running && c.since === null) c.since = Date.now();
+    }
+  }, [p.on, p.resetSeq]);
+
+  const onToggleClockPause = useCallback(() => {
+    const c = live.current.clock.current;
+    const next = !c.paused;
+    c.paused = next;
+    if (next) {
+      if (c.since !== null) {
+        c.used += Date.now() - c.since;
+        c.since = null;
+      }
+    } else if (live.current.running && c.since === null) {
+      c.since = Date.now();
+    }
+    setClockPaused(next);
+  }, []);
+
+  const onAddTime = useCallback((side: 0 | 1, secs: number) => {
+    const { clock, tc, setTc } = live.current;
+    const c = clock.current;
+    if (c.side === side && c.timed) {
+      c.used -= secs * 1000;
+      c.expired = false;
+      setTick((x) => (x + 1) % 1_000_000);
+    } else {
+      const next: [SideTC, SideTC] = [tc[0], tc[1]];
+      next[side] = { ...tc[side], secs: tc[side].secs + secs };
+      setTc(next);
+    }
+  }, []);
+
   useEffect(() => {
     if (!p.on) return;
+    const graceMs = DEFAULT_GRACE_SECS * 1000;
     const id = setInterval(() => {
       const { clock, tc, seats, onExpire } = live.current;
       const c = clock.current;
-      if (c.side !== null && c.timed && !c.expired && c.since !== null) {
+      if (!c.paused && c.side !== null && c.timed && !c.expired && c.since !== null) {
         const left = tc[c.side].secs * 1000 - c.used - (Date.now() - c.since);
-        if (left <= 0 && seats[c.side] === "human") {
+        if (left <= -graceMs && seats[c.side] === "human") {
           c.expired = true;
           onExpire();
         }
       }
-      setTick((x) => (x + 1) % 1_000_000);
+      if (!c.paused) setTick((x) => (x + 1) % 1_000_000);
     }, 200);
     return () => clearInterval(id);
   }, [p.on]);
 
   const c = p.clock.current;
   const left: [number, number] = [p.tc[0].secs * 1000, p.tc[1].secs * 1000];
-  if (c.side !== null && c.timed) left[c.side] -= c.used + (c.since !== null ? Date.now() - c.since : 0);
+  if (c.side !== null && c.timed) left[c.side] -= c.used + (!c.paused && c.since !== null ? Date.now() - c.since : 0);
   const visits = (s: number) => p.seats[s] === "net" && p.tc[s].mode === "visits";
   const timed = (s: number) => (c.side === s ? c.timed : p.turn + 1 >= 2 && !visits(s));
   const view: ClockView = { left, running: p.running ? c.side : null, timed: [timed(0), timed(1)] };
@@ -3559,6 +3504,10 @@ const ClockPanel = memo(function ClockPanel(p: {
       netSide={[p.seats[0] === "net", p.seats[1] === "net"]}
       names={SIDE_LABEL}
       view={view}
+      clockPaused={clockPaused}
+      onToggleClockPause={onToggleClockPause}
+      onAddTime={onAddTime}
+      graceSecs={DEFAULT_GRACE_SECS}
     />
   );
 });
@@ -3603,6 +3552,8 @@ interface BoardViewProps {
   showStats: boolean;
   /** Rotate board 180° while keeping pieces, icons, text, and stats upright. */
   flipped: boolean;
+  /** Whether each side's necromancer is currently under lethal threat (`[yellow, blue]`). */
+  necroLethal?: [boolean, boolean];
   /** Active side to move (0 yellow, 1 blue) for subtle ambient board tint. */
   ambientSide: number | null;
   /** Aux hex-control channel to tint, 0..1 per cell. */
@@ -3726,7 +3677,15 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
                   †
                 </text>
               )}
-              {c !== 0 && <Piece cell={c} pstate={d.pstate[i]} grave={grave} showStats={p.showStats} />}
+              {c !== 0 && (
+                <Piece
+                  cell={c}
+                  pstate={d.pstate[i]}
+                  grave={grave}
+                  showStats={p.showStats}
+                  lethal={d.winner === 0 && pieceUnit(c) === 0 && (p.necroLethal?.[pieceSide(c)] ?? false)}
+                />
+              )}
               {p.stagedCells.has(i) && (
                 <circle r={spec.R - 6} fill="none" stroke={SPAWN} strokeWidth={2} strokeDasharray="3 2.5" opacity={0.95} />
               )}
@@ -3772,6 +3731,7 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
     p.threats,
     p.spawns,
     p.showStats,
+    p.necroLethal,
   ]);
 
   // What changed since the comparison position.
@@ -4104,7 +4064,11 @@ const BoardDragLayer = memo(function BoardDragLayer({
       : snapIsFuture && futureOrigin !== null
         ? shortestMovePath(baseD, drag.from, futureOrigin)
         : snapIsSwap && snap !== null
-          ? shortestMovePath(baseD, drag.from, snap, { allowOccupiedDest: true })
+          ? (() => {
+              const cells = baseD.cells.slice();
+              cells[snap] = 0;
+              return shortestMovePath({ ...baseD, cells }, drag.from, snap);
+            })()
           : null;
 
   return (
@@ -4235,90 +4199,6 @@ const ShopDragGhost = memo(function ShopDragGhost({ dragStore }: { dragStore: Dr
   );
 });
 
-const KEYWORD_RULES: Record<string, string> = {
-  necromancer: "Your leader. If destroyed, you lose immediately. Can spawn adjacent units.",
-  lumbering: "Cannot attack on the same turn it moves.",
-  flying: "May move over enemy units (still must land on an empty hex).",
-  persistent: "Takes 1 damage instead of being bounced by Necromancer unsummon.",
-  spawn: "Friendly units can be spawned on empty hexes adjacent to this unit.",
-};
-
-/** Compact preview card shown in Col 2 while hovering a Buy & spawn shop row. */
-function ShopUnitPreviewCard({
-  unit,
-  side,
-  money,
-  held,
-  turn,
-}: {
-  unit: number;
-  side: number;
-  money: number;
-  held: number;
-  turn: number;
-}) {
-  const def = UNITS[unit];
-  const keywords = [
-    def.lumbering && "lumbering",
-    def.flying && "flying",
-    def.persistent && "persistent",
-    def.spawn && "spawn",
-  ].filter((k): k is string => Boolean(k));
-  const affordable = turn >= 1 && money >= def.cost;
-  return (
-    <div className="unit-inspector shop-unit-preview" style={{ padding: "0.55rem 0.75rem", maxHeight: 245, overflowY: "auto" }}>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.4rem", flexWrap: "wrap" }}>
-        <span style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem", fontWeight: 700 }}>
-          <UnitIcon unit={unit} color={SIDE_FILL[side]} size={18} />
-          <span>
-            {SIDE_NAME[side]} {def.name}
-          </span>
-        </span>
-        <span className={`badge ${affordable ? "badge--ok" : "badge--muted"}`}>
-          ${def.cost}
-          {def.rebate > 0 ? ` (+$${def.rebate} rebate)` : ""}
-        </span>
-      </div>
-      <div style={{ display: "flex", gap: "0.85rem", flexWrap: "wrap", fontSize: "0.82rem" }}>
-        <div>
-          <div style={{ fontSize: "0.62rem", textTransform: "uppercase", opacity: 0.6, fontWeight: 700 }}>Atk</div>
-          <strong>{def.attack}</strong>
-        </div>
-        <div>
-          <div style={{ fontSize: "0.62rem", textTransform: "uppercase", opacity: 0.6, fontWeight: 700 }}>Def</div>
-          <strong>{def.defense}</strong>
-        </div>
-        <div>
-          <div style={{ fontSize: "0.62rem", textTransform: "uppercase", opacity: 0.6, fontWeight: 700 }}>Spd</div>
-          <strong>{def.speed}</strong>
-        </div>
-        <div>
-          <div style={{ fontSize: "0.62rem", textTransform: "uppercase", opacity: 0.6, fontWeight: 700 }}>Rng</div>
-          <strong>{def.range}</strong>
-        </div>
-        <div>
-          <div style={{ fontSize: "0.62rem", textTransform: "uppercase", opacity: 0.6, fontWeight: 700 }}>Held</div>
-          <strong>×{held}</strong>
-        </div>
-      </div>
-      {keywords.length > 0 && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-          <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-            {keywords.map((kw) => (
-              <span key={kw} className="badge badge--accent" title={KEYWORD_RULES[kw]}>
-                {kw}
-              </span>
-            ))}
-          </div>
-          <div style={{ fontSize: "0.73rem", color: "var(--text-muted)", lineHeight: 1.35 }}>
-            {keywords.map((kw) => `${kw}: ${KEYWORD_RULES[kw]}`).join(" ")}
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
 /** Hex / unit inspector card in Col 2, subscribed directly to `InspectStore`
  *  so hovering hexes or shop rows never re-renders `MinionsBoard` or `LatticePanel`. */
 const LiveUnitInspector = memo(function LiveUnitInspector({
@@ -4333,27 +4213,16 @@ const LiveUnitInspector = memo(function LiveUnitInspector({
   inspectStore: InspectStore;
 }) {
   const { hovered, pinned, shopUnit } = useSyncExternalStore(inspectStore.subscribe, inspectStore.getSnapshot);
-  if (shopUnit !== null) {
-    const slot = BUYABLE.indexOf(shopUnit);
-    return (
-      <ShopUnitPreviewCard
-        unit={shopUnit}
-        side={d.side}
-        money={d.money[d.side]}
-        held={slot >= 0 ? (d.reinforcements[d.side][slot] ?? 0) : 0}
-        turn={d.turn}
-      />
-    );
-  }
   const inspected = pinned ?? hovered ?? selected;
   return (
     <UnitInspectorCard
       board={d}
-      cell={inspected}
-      pinned={pinned !== null}
+      cell={shopUnit != null ? null : inspected}
+      templateUnit={shopUnit != null ? { unit: shopUnit, side: d.side } : null}
+      pinned={shopUnit == null && pinned !== null}
       onUnpin={() => inspectStore.setPinned(null)}
       hint={`Hover any hex or shop row to inspect · ${canAct ? "drag units or right-click to undo · " : ""}Alt+click to pin`}
-      style={{ padding: "0.55rem 0.75rem", maxHeight: 220, overflowY: "auto" }}
+      style={{ padding: "0.55rem 0.75rem", maxHeight: 245, overflowY: "auto" }}
     />
   );
 });
