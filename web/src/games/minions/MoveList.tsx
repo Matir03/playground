@@ -27,6 +27,9 @@ export interface MoveListProps {
   onPromote: (id: number) => void;
   onDrop: (id: number) => void;
   sideFill: readonly string[];
+  maxHeight?: number | string;
+  /** Render without outer card chrome (when wrapped by a parent card). */
+  embedded?: boolean;
 }
 
 const MAIN_ACCENT = "var(--accent)";
@@ -221,19 +224,20 @@ export const MoveList = memo(function MoveList(props: MoveListProps) {
   }, [hist.current, hist.nodes]);
 
   const atRoot = hist.current === hist.root;
+  const embedded = props.embedded ?? false;
   return (
     <div
       ref={boxRef}
       style={{
-        border: "1px solid var(--border)",
-        borderRadius: "var(--radius-md)",
-        padding: "0.5rem 0.6rem",
-        maxHeight: 300,
+        border: embedded ? "1px solid var(--border)" : "1px solid var(--border)",
+        borderRadius: embedded ? "var(--radius-sm)" : "var(--radius-md)",
+        padding: embedded ? "0.35rem 0.45rem" : "0.5rem 0.6rem",
+        maxHeight: props.maxHeight ?? 300,
         overflowY: "auto",
         overflowX: "auto",
-        background: "var(--surface)",
+        background: embedded ? "var(--surface-subtle)" : "var(--surface)",
         color: "var(--text)",
-        boxShadow: "var(--shadow-sm)",
+        boxShadow: embedded ? undefined : "var(--shadow-sm)",
       }}
     >
       <button

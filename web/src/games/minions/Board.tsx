@@ -26,6 +26,8 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
+  type CSSProperties,
   type MouseEvent as ReactMouseEvent,
   type MutableRefObject,
   type ReactNode,
@@ -132,7 +134,7 @@ function safeDecode(st: GameState | null | undefined): DecodedBoard | null {
   }
 }
 
-function gameStateFromHex(hex: string): GameState | null {
+export function gameStateFromHex(hex: string): GameState | null {
   try {
     const payload = hexToBytes(hex);
     const decoded = decodeBoard(payload);
@@ -255,6 +257,88 @@ interface ClockState {
   expired: boolean;
 }
 const freshClock = (): ClockState => ({ key: null, side: null, timed: false, used: 0, since: null, expired: false });
+
+/** Lightweight external store for hex hover & pin state so `BoardView` (Col 1)
+ *  and `LiveUnitInspector` (Col 2) stay synchronized without re-rendering
+ *  `MinionsBoard`, `MoveList`, `ClockPanel`, or `LatticePanel`. */
+interface InspectSnap {
+  hovered: number | null;
+  pinned: number | null;
+}
+
+class InspectStore {
+  private snap: InspectSnap = { hovered: null, pinned: null };
+  private listeners = new Set<() => void>();
+
+  subscribe = (cb: () => void) => {
+    this.listeners.add(cb);
+    return () => {
+      this.listeners.delete(cb);
+    };
+  };
+
+  getSnapshot = () => this.snap;
+
+  private emit(next: InspectSnap) {
+    if (next.hovered === this.snap.hovered && next.pinned === this.snap.pinned) return;
+    this.snap = next;
+    for (const cb of this.listeners) cb();
+  }
+
+  setHovered = (hovered: number | null) => {
+    if (hovered === this.snap.hovered) return;
+    this.emit({ ...this.snap, hovered });
+  };
+
+  setPinned = (pinned: number | null) => {
+    if (pinned === this.snap.pinned) return;
+    this.emit({ ...this.snap, pinned });
+  };
+
+  togglePin = (cell: number) => {
+    this.emit({ ...this.snap, pinned: this.snap.pinned === cell ? null : cell });
+  };
+
+  reset = () => {
+    this.emit({ hovered: null, pinned: null });
+  };
+}
+
+// Crisp inline SVG transport icons (avoids Linux Chromium Unicode tofu for ⏮/⏭/⏸).
+const ICON_STYLE: CSSProperties = { display: "block", width: 12, height: 12, flex: "0 0 auto" };
+const IconSkipStart = () => (
+  <svg viewBox="0 0 12 12" fill="currentColor" aria-hidden style={ICON_STYLE}>
+    <rect x="1.5" y="2" width="1.6" height="8" rx="0.4" />
+    <polygon points="10.5,2 4.2,6 10.5,10" />
+  </svg>
+);
+const IconStepBack = () => (
+  <svg viewBox="0 0 12 12" fill="currentColor" aria-hidden style={ICON_STYLE}>
+    <polygon points="9,2 3,6 9,10" />
+  </svg>
+);
+const IconStepFwd = () => (
+  <svg viewBox="0 0 12 12" fill="currentColor" aria-hidden style={ICON_STYLE}>
+    <polygon points="3,2 9,6 3,10" />
+  </svg>
+);
+const IconSkipEnd = () => (
+  <svg viewBox="0 0 12 12" fill="currentColor" aria-hidden style={ICON_STYLE}>
+    <polygon points="1.5,2 7.8,6 1.5,10" />
+    <rect x="8.9" y="2" width="1.6" height="8" rx="0.4" />
+  </svg>
+);
+const IconPause = () => (
+  <svg viewBox="0 0 12 12" fill="currentColor" aria-hidden style={ICON_STYLE}>
+    <rect x="2.2" y="2" width="2.6" height="8" rx="0.6" />
+    <rect x="7.2" y="2" width="2.6" height="8" rx="0.6" />
+  </svg>
+);
+const IconPlay = () => (
+  <svg viewBox="0 0 12 12" fill="currentColor" aria-hidden style={ICON_STYLE}>
+    <polygon points="3,1.8 10.2,6 3,10.2" />
+  </svg>
+);
 
 // ── MinionsBoard ─────────────────────────────────────────────────────────────
 
@@ -1604,22 +1688,27 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
   const me = d?.side ?? 0;
   const endLabel = d == null ? "End" : d.phase !== PHASE_ATTACK || d.turn === 0 ? "End turn" : "End attack phase";
   const mode = latticeOn ? "lattice" : compose ? "compose" : walk ? "variation" : analysisOn ? "analysis" : atTip ? "live" : "history";
-  const boardW = d?.n === 10 ? 600 : 480;
+  const hasRightCol = latticeOn || analysisOn;
+  const inspectStore = useMemo(() => new InspectStore(), []);
+  useEffect(() => {
+    inspectStore.reset();
+  }, [d?.n, inspectStore]);
+
   const pill = (on: boolean) => ({ "aria-pressed": on, className: on ? "btn--active" : undefined });
   const kbdHint = (k: string) => (
-    <span className="kbd" style={{ marginLeft: 4, fontSize: "0.62rem", padding: "0 0.25rem" }}>
+    <span className="kbd" style={{ marginLeft: 3, fontSize: "0.6rem", padding: "0 0.22rem" }}>
       {k}
     </span>
   );
 
   return (
     <section>
-      {/* ── header ───────────────────────────────────────────────────────── */}
-      <div className="view-header">
-        <div className="view-header-left">
-          <strong style={{ fontSize: "1.05rem" }}>Live play</strong>
+      {/* ── compact live-play control bar ───────────────────────────────── */}
+      <div className="minions-toolbar">
+        <div className="minions-toolbar-group">
+          <strong style={{ fontSize: "0.92rem" }}>Live play</strong>
           <VariantBadge boardN={d?.n ?? null} mode={mode} />
-          <span style={{ fontSize: "0.88rem", color: "var(--text-muted)" }}>
+          <span style={{ fontSize: "0.82rem", color: "var(--text-muted)" }}>
             {state == null
               ? "Loading…"
               : d == null
@@ -1632,7 +1721,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
           {syncing && <span className="badge badge--muted">syncing…</span>}
           {paused && <span className="badge badge--warn">engine paused</span>}
           {evalTurn != null && (
-            <span style={{ color: "var(--text-muted)", fontSize: "0.85rem", fontVariantNumeric: "tabular-nums" }}>
+            <span style={{ color: "var(--text-muted)", fontSize: "0.8rem", fontVariantNumeric: "tabular-nums" }}>
               bot eval <strong style={{ color: "var(--text)" }}>{evalTurn.value.toFixed(2)}</strong>
               {/* The previous turn's number is only comparable when the same
                   side produced it — `bestValue` is from the mover's perspective. */}
@@ -1656,9 +1745,9 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
             </span>
           )}
         </div>
-        <div className="view-header-right">
-          <SeatPicker label={SIDE_LABEL[0]} seat={firstSeat} onChange={(v) => changeSeat(0, v)} />
-          <SeatPicker label={SIDE_LABEL[1]} seat={secondSeat} onChange={(v) => changeSeat(1, v)} />
+        <div className="minions-toolbar-group">
+          <SeatPicker side={0} label={SIDE_LABEL[0]} seat={firstSeat} onChange={(v) => changeSeat(0, v)} />
+          <SeatPicker side={1} label={SIDE_LABEL[1]} seat={secondSeat} onChange={(v) => changeSeat(1, v)} />
           <button type="button" className="btn btn--sm btn--primary" onClick={restart} disabled={busy}>
             New game
           </button>
@@ -1681,7 +1770,15 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
             onClick={togglePause}
             title={paused ? "let the engine seats play again (Space)" : "stop the engine seats where they are (Space)"}
           >
-            {paused ? "▶ resume engine" : "⏸ pause engine"}
+            {paused ? (
+              <>
+                <IconPlay /> resume engine
+              </>
+            ) : (
+              <>
+                <IconPause /> pause engine
+              </>
+            )}
           </button>
           {/* Analysis is a *view*, so leaving it drops the variation and puts
               the real game back on the board. */}
@@ -1715,22 +1812,21 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
               {latticeOn ? "hide lattice search" : "lattice search"}
             </button>
           )}
+          <ClockPanel
+            on={tcOn}
+            setOn={setTcOnStable}
+            tc={tc}
+            setTc={setTc}
+            warmup={warmup}
+            setWarmup={setWarmup}
+            seats={seatsTuple}
+            clock={clock}
+            running={clockRunning}
+            turn={stateTurn?.turn ?? 0}
+            onExpire={endTurnNow}
+          />
         </div>
       </div>
-
-      <ClockPanel
-        on={tcOn}
-        setOn={setTcOnStable}
-        tc={tc}
-        setTc={setTc}
-        warmup={warmup}
-        setWarmup={setWarmup}
-        seats={seatsTuple}
-        clock={clock}
-        running={clockRunning}
-        turn={stateTurn?.turn ?? 0}
-        onExpire={endTurnNow}
-      />
 
       {state != null && d != null && !inProgress && (
         <div
@@ -1740,8 +1836,8 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
             alignItems: "center",
             justifyContent: "space-between",
             gap: "1rem",
-            margin: "0 0 0.9rem",
-            padding: "0.75rem 1rem",
+            margin: "0 0 0.65rem",
+            padding: "0.55rem 0.9rem",
             borderRadius: "var(--radius-md)",
             boxShadow: "var(--shadow-sm)",
             background: state.outcome === Outcome.DRAW ? "#4a4f57" : SIDE_FILL[state.outcome === Outcome.FIRST_WINS ? 0 : 1],
@@ -1749,8 +1845,8 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
           }}
         >
           <div>
-            <div style={{ fontSize: "1.15rem", fontWeight: 700 }}>Game over — {outcomeLabel(state.outcome)}</div>
-            <div style={{ fontSize: "0.88rem", opacity: 0.9 }}>{endReason(d, state.outcome)}</div>
+            <div style={{ fontSize: "1.02rem", fontWeight: 700 }}>Game over — {outcomeLabel(state.outcome)}</div>
+            <div style={{ fontSize: "0.84rem", opacity: 0.9 }}>{endReason(d, state.outcome)}</div>
           </div>
           <button type="button" className="btn btn--sm" onClick={restart} disabled={busy}>
             New game
@@ -1759,7 +1855,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
       )}
 
       {shownState != null && d == null && (
-        <div className="error-banner" role="alert" style={{ marginBottom: "0.75rem" }}>
+        <div className="error-banner" role="alert" style={{ marginBottom: "0.65rem" }}>
           <span aria-hidden>⚠</span>
           <span>
             <strong>Cannot draw this position.</strong> The engine sent a {shownState.payload.length}-byte state; expected
@@ -1768,24 +1864,34 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
         </div>
       )}
 
+      {error && (
+        <div className="error-banner" role="alert" style={{ marginBottom: "0.65rem" }}>
+          <span aria-hidden>⚠</span>
+          <span style={{ flex: 1 }}>{error}</span>
+          <button type="button" className="btn btn--sm btn--subtle" onClick={() => setError(null)} aria-label="dismiss">
+            ✕
+          </button>
+        </div>
+      )}
+
       {d && (
-        <div className="minions-grid">
-          {/* ── board column ─────────────────────────────────────────────── */}
-          <div className="sticky-col" style={{ width: boardW, maxWidth: "100%", display: "flex", flexDirection: "column", gap: "0.6rem" }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+        <div className={hasRightCol ? "minions-workspace minions-workspace--3col" : "minions-workspace minions-workspace--2col"}>
+          {/* ── Col 1: Board + Economy ───────────────────────────────────── */}
+          <div className="minions-col-board">
+            <div className="minions-board-controls">
               {hist && (
                 <span className="pill-toggle" title="move through the record">
                   <button type="button" onClick={goStart} disabled={!canBack} title="start (Home)" aria-label="start">
-                    ⏮
+                    <IconSkipStart />
                   </button>
                   <button type="button" onClick={goPrev} disabled={!canBack} title="back one turn (←)" aria-label="back one turn">
-                    ◀
+                    <IconStepBack />
                   </button>
                   <button type="button" onClick={goNext} disabled={!canFwd} title="forward one turn (→)" aria-label="forward one turn">
-                    ▶
+                    <IconStepFwd />
                   </button>
                   <button type="button" onClick={goEnd} disabled={!canFwd} title="end of this line (End)" aria-label="end of this line">
-                    ⏭
+                    <IconSkipEnd />
                   </button>
                 </span>
               )}
@@ -1825,150 +1931,159 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
               ring={ring}
               ringMode={ringMode}
               selected={selected}
-              canAct={canAct}
               onCell={onCell}
               coords={showCoords}
               threats={showThreats}
               spawns={showSpawns}
               control={control}
               gameOver={!boardLive && state != null && !walk && !compose ? outcomeLabel(state.outcome) : null}
+              inspectStore={inspectStore}
             />
-
-            {boardLive && (
-              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                <button type="button" className="btn btn--sm btn--primary" onClick={endPhase} disabled={!canAct}>
-                  {endLabel}
-                </button>
-                {!compose && (
-                  <button
-                    type="button"
-                    className="btn btn--sm"
-                    onClick={undo}
-                    disabled={!canUndo}
-                    title="take back the last action of this turn (Ctrl+Z)"
-                  >
-                    ↶ undo
-                  </button>
-                )}
-                {!compose && hist && (
-                  <button
-                    type="button"
-                    className="btn btn--sm"
-                    onClick={takeBack}
-                    disabled={takeBackTarget === null}
-                    title="take back to the start of your turn (or your previous turn, with the engine's reply)"
-                  >
-                    ⟲ take back turn
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className={`btn btn--sm${ringMode ? " btn--active" : ""}`}
-                  onClick={() => (ringMode ? leaveRing() : toggleRing())}
-                  disabled={!canAct || d.phase !== PHASE_ATTACK}
-                  title="cyclic move: click your units in ring order, then the first again (c; Esc cancels)"
-                >
-                  ⟳ cycle
-                </button>
-              </div>
-            )}
 
             {summary && <EconomyHud board={d} diff={diff} summary={summary} />}
           </div>
 
-          {/* ── side column ──────────────────────────────────────────────── */}
-          <div style={{ display: "flex", flexDirection: "column", gap: "0.85rem", minWidth: 0, fontSize: "0.88rem" }}>
-            {boardLive && d.phase !== PHASE_ATTACK && (
-              <div className="panel-card" style={{ padding: "0.7rem 0.9rem" }}>
-                <strong>Spawn phase</strong>
-                <div style={{ color: "var(--text-muted)", margin: "2px 0 8px" }}>
-                  Buy into reinforcements, then pick a unit and click a highlighted cell next to one of your spawners.
+          {/* ── Col 2: Unified Turn, Unit Inspector & Game Record ────────── */}
+          <div className="minions-col-turn">
+            <div className="panel-card turn-card">
+              <div className="turn-card-header">
+                <div style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem" }}>
+                  <span className="seat-dot" style={{ background: SIDE_FILL[d.side] }} aria-hidden />
+                  <strong style={{ fontSize: "0.9rem" }}>
+                    {!boardLive ? "Game over" : d.phase !== PHASE_ATTACK ? "Spawn phase" : ringMode ? "Cyclic move" : "Attack phase"}
+                  </strong>
                 </div>
-                {BUYABLE.map((u) => {
-                  const def = UNITS[u];
-                  const held = d.reinforcements[me][slotOf(u)] ?? 0;
-                  const affordable = d.money[me] >= def.cost;
-                  return (
-                    <div key={u} style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 4 }}>
-                      <button
-                        type="button"
-                        className="btn btn--sm"
-                        onClick={() => buy(u)}
-                        disabled={!canAct || !affordable}
-                        style={{ width: 58 }}
-                        title={`buy a ${def.name} for $${def.cost}`}
-                      >
-                        ${def.cost}
-                      </button>
-                      <button
-                        type="button"
-                        className={`btn btn--sm${spawnUnit === u ? " btn--active" : ""}`}
-                        onClick={() => setSpawnUnit(spawnUnit === u ? null : u)}
-                        disabled={!canAct || held === 0}
-                        style={{ flex: 1, justifyContent: "flex-start" }}
-                        aria-pressed={spawnUnit === u}
-                      >
-                        {def.name} ×{held}
-                      </button>
-                    </div>
-                  );
-                })}
+                <span className="badge badge--muted">
+                  Turn {d.turn} · {d.side === 0 ? "Yellow" : "Blue"}
+                </span>
               </div>
-            )}
 
-            {boardLive && d.phase === PHASE_ATTACK && (
-              <div className="panel-card" style={{ padding: "0.7rem 0.9rem", color: "var(--text-muted)" }}>
-                <strong style={{ color: "var(--text)" }}>{ringMode ? "Cyclic move" : "Attack phase"}</strong>
-                {ringMode ? (
-                  <div style={{ marginTop: 2 }}>
-                    Click your units in ring order (purple dots): each moves to the next one's cell, the last to the
-                    first's, all at once. {ring.length >= 2 ? "Click the first unit (gold dot) to play it. " : ""}Esc cancels.
-                    {ring.length > 0 && (
-                      <div style={{ marginTop: 4, fontFamily: "var(--font-mono)", color: "#6d28d9" }}>
-                        {ring.map((c) => d.spec.cellName(c)).join(" → ")} → {d.spec.cellName(ring[0])}
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div style={{ marginTop: 2 }}>
-                    {canAct
-                      ? "Click one of your pieces, then a green dot to walk or a red-edged hex to strike. Each piece moves once and attacks once; lumbering pieces cannot do both. To have units trade cells, use ⟳ cycle."
-                      : "Hover any hex to inspect it — enemy units and empty hexes included."}
-                  </div>
-                )}
-              </div>
-            )}
+              {boardLive && (
+                <div className="turn-card-actions">
+                  <button type="button" className="btn btn--sm btn--primary" onClick={endPhase} disabled={!canAct}>
+                    {endLabel}
+                  </button>
+                  {!compose && (
+                    <button
+                      type="button"
+                      className="btn btn--sm"
+                      onClick={undo}
+                      disabled={!canUndo}
+                      title="take back the last action of this turn (Ctrl+Z)"
+                    >
+                      ↶ undo
+                    </button>
+                  )}
+                  {!compose && hist && (
+                    <button
+                      type="button"
+                      className="btn btn--sm"
+                      onClick={takeBack}
+                      disabled={takeBackTarget === null}
+                      title="take back to the start of your turn (or your previous turn, with the engine's reply)"
+                    >
+                      ⟲ take back turn
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={`btn btn--sm${ringMode ? " btn--active" : ""}`}
+                    onClick={() => (ringMode ? leaveRing() : toggleRing())}
+                    disabled={!canAct || d.phase !== PHASE_ATTACK}
+                    title="cyclic move: click your units in ring order, then the first again (c; Esc cancels)"
+                  >
+                    ⟳ cycle
+                  </button>
+                </div>
+              )}
 
-            {diffCtx && (
-              <TurnBreakdownCard
-                labels={diffCtx.labels}
-                board={diffCtx.board}
-                diff={diffCtx.board === diffCtx.prev ? diff : null}
-                title={diffCtx.title}
-                boardN={d?.n}
-                compact
-              />
-            )}
+              {boardLive && d.phase !== PHASE_ATTACK && (
+                <div>
+                  <div style={{ color: "var(--text-muted)", fontSize: "0.78rem", marginBottom: 6 }}>
+                    Buy into reinforcements, then pick a unit and click a highlighted spawn hex.
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                    {BUYABLE.map((u) => {
+                      const def = UNITS[u];
+                      const held = d.reinforcements[me][slotOf(u)] ?? 0;
+                      const affordable = d.money[me] >= def.cost;
+                      return (
+                        <div key={u} style={{ display: "flex", gap: 5, alignItems: "center" }}>
+                          <button
+                            type="button"
+                            className="btn btn--sm"
+                            onClick={() => buy(u)}
+                            disabled={!canAct || !affordable}
+                            style={{ width: 52, padding: "0.18rem 0.4rem" }}
+                            title={`buy a ${def.name} for $${def.cost}`}
+                          >
+                            ${def.cost}
+                          </button>
+                          <button
+                            type="button"
+                            className={`btn btn--sm${spawnUnit === u ? " btn--active" : ""}`}
+                            onClick={() => setSpawnUnit(spawnUnit === u ? null : u)}
+                            disabled={!canAct || held === 0}
+                            style={{ flex: 1, justifyContent: "flex-start", padding: "0.18rem 0.5rem" }}
+                            aria-pressed={spawnUnit === u}
+                          >
+                            {def.name} ×{held}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {boardLive && d.phase === PHASE_ATTACK && (
+                <div style={{ color: "var(--text-muted)", fontSize: "0.79rem", lineHeight: 1.38 }}>
+                  {ringMode ? (
+                    <>
+                      Click your units in ring order (purple dots): each moves to the next cell simultaneously.{" "}
+                      {ring.length >= 2 ? "Click the first unit (gold dot) to play. " : ""}Esc cancels.
+                      {ring.length > 0 && (
+                        <div style={{ marginTop: 4, fontFamily: "var(--font-mono)", color: "#6d28d9" }}>
+                          {ring.map((c) => d.spec.cellName(c)).join(" → ")} → {d.spec.cellName(ring[0])}
+                        </div>
+                      )}
+                    </>
+                  ) : canAct ? (
+                    "Click a piece, then a green dot to walk or red outline to attack. Lumbering units cannot both move and attack."
+                  ) : (
+                    "Waiting on opponent or viewing history. Hover any hex to inspect."
+                  )}
+                </div>
+              )}
+
+              {diffCtx && (
+                <TurnBreakdownCard
+                  labels={diffCtx.labels}
+                  board={diffCtx.board}
+                  diff={diffCtx.board === diffCtx.prev ? diff : null}
+                  title={diffCtx.title}
+                  boardN={d?.n}
+                  compact
+                  embedded
+                />
+              )}
+            </div>
+
+            <LiveUnitInspector d={d} selected={selected} canAct={canAct} inspectStore={inspectStore} />
 
             {hist && (
-              <div>
-                <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", marginBottom: 4 }}>
-                  <strong style={{ fontSize: "0.88rem" }}>Record</strong>
-                  <span style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
-                    {syncing ? "syncing…" : atTip ? "at the end" : "viewing history"}
-                  </span>
-                </div>
-                <MoveList hist={hist} info={turnInfo} onGoto={goto} onPromote={onPromote} onDrop={onDrop} sideFill={SIDE_FILL} />
-                {!atTip && (
-                  <div style={{ fontSize: "0.78rem", color: "#6d28d9", marginTop: 4 }}>
-                    Playing or committing a turn from here starts a variation. Engine seats stay put until you return to
-                    the end of a line.
+              <div className="panel-card record-card">
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                  <div style={{ display: "inline-flex", alignItems: "baseline", gap: 6 }}>
+                    <strong style={{ fontSize: "0.86rem" }}>Record</strong>
+                    <span style={{ fontSize: "0.73rem", color: "var(--text-muted)" }}>
+                      {syncing ? "syncing…" : atTip ? "at the end" : "viewing history"}
+                    </span>
                   </div>
-                )}
-                <div style={{ marginTop: 6 }}>
                   <button
                     type="button"
                     className="btn btn--sm"
+                    style={{ padding: "0.16rem 0.48rem", fontSize: "0.75rem" }}
                     onClick={() => {
                       enterAnalysis();
                       void startSession(0);
@@ -1979,304 +2094,316 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
                     {analysing ? "analysing…" : "analyse this position"}
                   </button>
                 </div>
+                <MoveList
+                  hist={hist}
+                  info={turnInfo}
+                  onGoto={goto}
+                  onPromote={onPromote}
+                  onDrop={onDrop}
+                  sideFill={SIDE_FILL}
+                  maxHeight="clamp(120px, calc(100vh - 540px), 250px)"
+                  embedded
+                />
+                {!atTip && (
+                  <div style={{ fontSize: "0.74rem", color: "#6d28d9", lineHeight: 1.35 }}>
+                    Playing or committing from here starts a variation. Engine seats stay put until you return to the end of a line.
+                  </div>
+                )}
               </div>
             )}
+          </div>
 
-            {analysisOn && !latticeOn && (
-              <AnalysisPanel>
-                <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap", marginBottom: "0.5rem" }}>
-                  <button
-                    type="button"
-                    className="btn btn--sm btn--primary"
-                    onClick={() => void startSession(0)}
-                    disabled={analysing || !handle || !canAnalyse || !!compose}
-                    title="search this position with the configured budget"
-                  >
-                    {analysing ? "analysing…" : analysis ? "re-analyse" : "analyse"}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn--sm"
-                    onClick={() => void startSession(1)}
-                    disabled={analysing || !handle || !canAnalyse || !!compose}
-                    title="start a search that has only expanded the root, to run by hand"
-                  >
-                    from 1 sim
-                  </button>
-                  {session && (
-                    <span className="pill-toggle" title="run more simulations of this search">
-                      {[1, 10, 100].map((n) => (
-                        <button type="button" key={n} onClick={() => step(n)} disabled={analysing || !!compose}>
-                          +{n}
-                        </button>
-                      ))}
-                    </span>
-                  )}
-                  {session && (
-                    <button
-                      type="button"
-                      className="btn btn--sm"
-                      onClick={() => void startCompose()}
-                      disabled={analysing || busy || !!compose || !canAddHere}
-                      title={
-                        canAddHere
-                          ? "play a turn on the board and add it to this position's candidates"
-                          : "this position has no evaluated node in the tree: force a visit through its turn first (+1 on its row)"
-                      }
-                    >
-                      add a turn here
-                    </button>
-                  )}
-                  {!canAnalyse && (
-                    <span className="badge badge--warn" style={{ whiteSpace: "normal" }}>
-                      partway through a turn — finish it, or step back (◀), to analyse
-                    </span>
-                  )}
-                </div>
-                <div style={{ display: "flex", gap: "0.75rem", alignItems: "center", flexWrap: "wrap", marginBottom: "0.5rem", color: "var(--text-dark-muted)" }}>
-                  <label title="Self-play searches a turn with its full search at full_search_prob and with its fast one otherwise. Both run under the search config below.">
-                    search{" "}
-                    <select value={fast ? "fast" : "full"} onChange={(e) => setFast(e.target.value === "fast")}>
-                      <option value="full">full</option>
-                      <option value="fast">fast</option>
-                    </select>
-                  </label>
-                  <label>
-                    sort{" "}
-                    <select value={sort} onChange={(e) => setSort(e.target.value as SortKey)}>
-                      <option value="visits">visits</option>
-                      <option value="prior">prior</option>
-                      <option value="value">value</option>
-                    </select>
-                  </label>
-                  <label>
-                    overlay{" "}
-                    <select value={overlay} onChange={(e) => setOverlay(e.target.value as "none" | "hex0" | "hex1")}>
-                      <option value="none">none</option>
-                      <option value="hex0">yellow control</option>
-                      <option value="hex1">blue control</option>
-                    </select>
-                  </label>
-                  <label>
-                    filter{" "}
-                    <input
-                      type="search"
-                      value={treeFilter}
-                      onChange={(e) => setTreeFilter(e.target.value)}
-                      placeholder="turn label…"
-                      style={{ width: "9rem" }}
-                    />
-                  </label>
-                </div>
-                <SearchConfigPanel client={client} />
-
-                {compose && (
-                  <div
-                    style={{
-                      border: "1px solid rgba(34,197,94,0.45)",
-                      background: "rgba(34,197,94,0.08)",
-                      borderRadius: "var(--radius-sm)",
-                      padding: "0.45rem 0.6rem",
-                      marginBottom: "0.55rem",
-                      display: "flex",
-                      gap: "0.5rem",
-                      alignItems: "center",
-                      flexWrap: "wrap",
-                    }}
-                  >
-                    <span style={{ flex: "1 1 16rem" }}>
-                      Adding a turn under{" "}
-                      <strong style={{ color: SIDE_TEXT_DARK[0] }}>
-                        {compose.atLabels.length > 0 ? compose.atLabels[compose.atLabels.length - 1] : "the root"}
-                      </strong>
-                      : play it on the board. It goes into the tree when the turn ends.{" "}
-                      <span style={{ color: "var(--text-dark-muted)" }}>
-                        {compose.moves.length} action{compose.moves.length === 1 ? "" : "s"} so far
-                      </span>
-                    </span>
-                    <button type="button" className="btn btn--sm" onClick={() => void composeUndo()} disabled={busy || compose.moves.length === 0} title="Ctrl+Z">
-                      undo
-                    </button>
-                    <button type="button" className="btn btn--sm btn--danger" onClick={() => setCompose(null)} disabled={busy}>
-                      cancel
-                    </button>
-                  </div>
-                )}
-                {note && (
-                  <div className="badge badge--warn" style={{ whiteSpace: "normal", marginBottom: "0.55rem", display: "flex" }}>
-                    {note}
-                  </div>
-                )}
-
-                {/* The position on the board, and what the nets say about it.
-                    The value is always from *that* position's side to move, so
-                    it flips sign down a variation — labelling the side avoids
-                    reading a sign flip as a swing. */}
-                {(analysis || walk) && (
-                  <div style={{ marginBottom: "0.55rem", display: "flex", gap: "0.9rem", flexWrap: "wrap", fontVariantNumeric: "tabular-nums" }}>
-                    {!compose && (netValue !== undefined || searchValue !== undefined) && (
-                      <span>
-                        <span title="the value head at this position, before any search">
-                          net <strong style={{ color: SIDE_TEXT_DARK[d.side] }}>{netValue?.toFixed(3) ?? "—"}</strong>
-                        </span>
-                        <span style={{ color: "var(--text-dark-muted)" }}> · </span>
-                        <span
-                          title={
-                            walk
-                              ? "the search's mean value over this node's visits"
-                              : "the search's value of the root: its candidates' values weighted by the visits PUCT chose"
-                          }
-                        >
-                          search <strong style={{ color: SIDE_TEXT_DARK[d.side] }}>{searchValue?.toFixed(3) ?? "—"}</strong>
-                        </span>{" "}
-                        <span style={{ color: "var(--text-dark-muted)" }}>for {SIDE_LABEL[d.side]}</span>
-                      </span>
-                    )}
-                    {aux && (
-                      <span
-                        style={{ color: "var(--text-dark-muted)" }}
-                        title="predicted terminal score in points, from the side to move: net-worth differential plus 10 per turn the game ends before the cap. Unlike value, this keeps discriminating once a win is already certain."
+          {/* ── Col 3: Unified Lattice Search & Analysis ─────────────────── */}
+          {hasRightCol && (
+            <div className="minions-col-right">
+              {latticeOn ? (
+                /* Keyed: analysis and play are separate panels (switching remounts, so
+                   play follows the net's moves again). */
+                analysisOn ? (
+                  <LatticePanel key="analysis" state={canAnalyse && !compose ? shownState : null} auto />
+                ) : (
+                  <LatticePanel
+                    key="play"
+                    state={state}
+                    initialSearchId={deepLinkSearchId}
+                    initialStateHex={deepLinkStateHex}
+                  />
+                )
+              ) : (
+                analysisOn && (
+                  <AnalysisPanel>
+                    <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap", marginBottom: "0.5rem" }}>
+                      <button
+                        type="button"
+                        className="btn btn--sm btn--primary"
+                        onClick={() => void startSession(0)}
+                        disabled={analysing || !handle || !canAnalyse || !!compose}
+                        title="search this position with the configured budget"
                       >
-                        score{" "}
-                        <strong style={{ color: aux.score >= 0 ? "#86efac" : "#fca5a5" }}>
-                          {aux.score >= 0 ? "+" : ""}
-                          {aux.score.toFixed(0)}
-                        </strong>
-                      </span>
-                    )}
-                    {aux && (
-                      <span style={{ color: "var(--text-dark-muted)" }} title="trajectory-balance log-partition estimate">
-                        log Z <strong style={{ color: "var(--text-dark)" }}>{aux.logZ.toFixed(2)}</strong>
-                      </span>
-                    )}
-                    {analysis && analysis.nodes.length > 0 && (
-                      <span style={{ color: "var(--text-dark-muted)" }}>
-                        {analysis.nodes.length} nodes · root {analysis.nodes[0].totalVisits} visits
-                      </span>
-                    )}
-                  </div>
-                )}
-
-                {/* Necromancer risk over the aux head's horizon: one bar per
-                    side-turn ahead. Hazard, not survival (a tall bar is a
-                    necromancer in trouble); the channels are [mover, opponent]. */}
-                {aux && aux.necroHazardMover.length > 0 && (
-                  <div style={{ marginBottom: "0.6rem" }}>
-                    <div style={{ color: "var(--text-dark-muted)", fontSize: "0.7rem", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.04em" }}>
-                      necromancer risk <span style={{ textTransform: "none", fontWeight: 400 }}>(taller = more likely dead by then)</span>
-                    </div>
-                    {[0, 1].map((side) => {
-                      const curve = side === d.side ? aux.necroHazardMover : aux.necroHazardOpponent;
-                      return (
-                        <div key={side} style={{ display: "flex", alignItems: "flex-end", gap: 2, height: 26, marginTop: 2 }}>
-                          <span style={{ color: SIDE_TEXT_DARK[side], fontSize: "0.72rem", width: "3rem" }}>{side === 0 ? "Yellow" : "Blue"}</span>
-                          {curve.map((p, i) => (
-                            <div
-                              key={i}
-                              title={`dead within +${i + 1} side-turns: ${(p * 100).toFixed(0)}%`}
-                              style={{ width: 10, height: `${Math.max(2, p * 24)}px`, background: SIDE_FILL[side], opacity: 0.35 + 0.65 * p }}
-                            />
+                        {analysing ? "analysing…" : analysis ? "re-analyse" : "analyse"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn--sm"
+                        onClick={() => void startSession(1)}
+                        disabled={analysing || !handle || !canAnalyse || !!compose}
+                        title="start a search that has only expanded the root, to run by hand"
+                      >
+                        from 1 sim
+                      </button>
+                      {session && (
+                        <span className="pill-toggle" title="run more simulations of this search">
+                          {[1, 10, 100].map((n) => (
+                            <button type="button" key={n} onClick={() => step(n)} disabled={analysing || !!compose}>
+                              +{n}
+                            </button>
                           ))}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {/* Breadcrumb of the variation being viewed. Clicking a step
-                    truncates to it, so backing out of a line is one click. */}
-                {walk && (
-                  <div style={{ marginBottom: "0.5rem", fontSize: "0.8rem", fontFamily: "var(--font-mono)" }}>
-                    <button
-                      type="button"
-                      onClick={clearWalk}
-                      style={{ background: "none", border: "none", padding: 0, cursor: "pointer", color: "#93c5fd", marginRight: "0.3rem" }}
-                    >
-                      root
-                    </button>
-                    {walk.labels.map((l, i) => (
-                      <span key={i}>
-                        <span style={{ color: "var(--text-dark-muted)" }}>→</span>{" "}
+                        </span>
+                      )}
+                      {session && (
                         <button
                           type="button"
-                          onClick={() => void showLine(walk.line.slice(0, i + 1), walk.labels.slice(0, i + 1))}
-                          style={{
-                            background: "none",
-                            border: "none",
-                            padding: 0,
-                            cursor: "pointer",
-                            font: "inherit",
-                            color: i === walk.labels.length - 1 ? SIDE_TEXT_DARK[0] : "#93c5fd",
-                            marginRight: "0.3rem",
-                          }}
-                          title={l}
+                          className="btn btn--sm"
+                          onClick={() => void startCompose()}
+                          disabled={analysing || busy || !!compose || !canAddHere}
+                          title={
+                            canAddHere
+                              ? "play a turn on the board and add it to this position's candidates"
+                              : "this position has no evaluated node in the tree: force a visit through its turn first (+1 on its row)"
+                          }
                         >
-                          {l.length > 22 ? `${l.slice(0, 22)}…` : l}
+                          add a turn here
                         </button>
-                      </span>
-                    ))}
-                  </div>
-                )}
-
-                {analysis &&
-                  analysis.nodes.length > 0 &&
-                  (analysis.nodes[0].kernel.length > 0 ? (
-                    <KernelMatrix node={analysis.nodes[0]} order={displayOrder(analysis.nodes[0], sort)} max={24} />
-                  ) : (
-                    <div style={{ color: "var(--text-dark-muted)", fontSize: "0.74rem", marginBottom: "0.5rem" }}>
-                      kernel off (kernel_sigma = 0) — candidates are scored independently, as in self-play. Raise
-                      kernel_sigma in the search config to pool statistics across similar turns and see the influence
-                      matrix.
+                      )}
+                      {!canAnalyse && (
+                        <span className="badge badge--warn" style={{ whiteSpace: "normal" }}>
+                          partway through a turn — finish it, or step back (◀), to analyse
+                        </span>
+                      )}
                     </div>
-                  ))}
+                    <div style={{ display: "flex", gap: "0.75rem", alignItems: "center", flexWrap: "wrap", marginBottom: "0.5rem", color: "var(--text-dark-muted)" }}>
+                      <label title="Self-play searches a turn with its full search at full_search_prob and with its fast one otherwise. Both run under the search config below.">
+                        search{" "}
+                        <select value={fast ? "fast" : "full"} onChange={(e) => setFast(e.target.value === "fast")}>
+                          <option value="full">full</option>
+                          <option value="fast">fast</option>
+                        </select>
+                      </label>
+                      <label>
+                        sort{" "}
+                        <select value={sort} onChange={(e) => setSort(e.target.value as SortKey)}>
+                          <option value="visits">visits</option>
+                          <option value="prior">prior</option>
+                          <option value="value">value</option>
+                        </select>
+                      </label>
+                      <label>
+                        overlay{" "}
+                        <select value={overlay} onChange={(e) => setOverlay(e.target.value as "none" | "hex0" | "hex1")}>
+                          <option value="none">none</option>
+                          <option value="hex0">yellow control</option>
+                          <option value="hex1">blue control</option>
+                        </select>
+                      </label>
+                      <label>
+                        filter{" "}
+                        <input
+                          type="search"
+                          value={treeFilter}
+                          onChange={(e) => setTreeFilter(e.target.value)}
+                          placeholder="turn label…"
+                          style={{ width: "9rem" }}
+                        />
+                      </label>
+                    </div>
+                    <SearchConfigPanel client={client} />
 
-                {analysis && analysis.nodes.length > 0 ? (
-                  <AnalysisTree
-                    nodes={analysis.nodes}
-                    chosen={analysis.chosen}
-                    sort={sort}
-                    expanded={expanded}
-                    onToggle={onToggleTree}
-                    onPlay={onPlayTree}
-                    onForce={session && !compose && !analysing ? forceVisit : undefined}
-                    shown={walk?.line}
-                    onCommit={onCommitTree}
-                    maxDepth={64}
-                    filter={treeFilter}
-                  />
-                ) : (
-                  <div style={{ color: "var(--text-dark-muted)" }}>
-                    {analysing ? "running the search…" : "press analyse to search this position"}
-                  </div>
-                )}
-              </AnalysisPanel>
-            )}
-          </div>
+                    {compose && (
+                      <div
+                        style={{
+                          border: "1px solid rgba(34,197,94,0.45)",
+                          background: "rgba(34,197,94,0.08)",
+                          borderRadius: "var(--radius-sm)",
+                          padding: "0.45rem 0.6rem",
+                          marginBottom: "0.55rem",
+                          display: "flex",
+                          gap: "0.5rem",
+                          alignItems: "center",
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <span style={{ flex: "1 1 16rem" }}>
+                          Adding a turn under{" "}
+                          <strong style={{ color: SIDE_TEXT_DARK[0] }}>
+                            {compose.atLabels.length > 0 ? compose.atLabels[compose.atLabels.length - 1] : "the root"}
+                          </strong>
+                          : play it on the board. It goes into the tree when the turn ends.{" "}
+                          <span style={{ color: "var(--text-dark-muted)" }}>
+                            {compose.moves.length} action{compose.moves.length === 1 ? "" : "s"} so far
+                          </span>
+                        </span>
+                        <button type="button" className="btn btn--sm" onClick={() => void composeUndo()} disabled={busy || compose.moves.length === 0} title="Ctrl+Z">
+                          undo
+                        </button>
+                        <button type="button" className="btn btn--sm btn--danger" onClick={() => setCompose(null)} disabled={busy}>
+                          cancel
+                        </button>
+                      </div>
+                    )}
+                    {note && (
+                      <div className="badge badge--warn" style={{ whiteSpace: "normal", marginBottom: "0.55rem", display: "flex" }}>
+                        {note}
+                      </div>
+                    )}
+
+                    {/* The position on the board, and what the nets say about it.
+                        The value is always from *that* position's side to move, so
+                        it flips sign down a variation — labelling the side avoids
+                        reading a sign flip as a swing. */}
+                    {(analysis || walk) && (
+                      <div style={{ marginBottom: "0.55rem", display: "flex", gap: "0.9rem", flexWrap: "wrap", fontVariantNumeric: "tabular-nums" }}>
+                        {!compose && (netValue !== undefined || searchValue !== undefined) && (
+                          <span>
+                            <span title="the value head at this position, before any search">
+                              net <strong style={{ color: SIDE_TEXT_DARK[d.side] }}>{netValue?.toFixed(3) ?? "—"}</strong>
+                            </span>
+                            <span style={{ color: "var(--text-dark-muted)" }}> · </span>
+                            <span
+                              title={
+                                walk
+                                  ? "the search's mean value over this node's visits"
+                                  : "the search's value of the root: its candidates' values weighted by the visits PUCT chose"
+                              }
+                            >
+                              search <strong style={{ color: SIDE_TEXT_DARK[d.side] }}>{searchValue?.toFixed(3) ?? "—"}</strong>
+                            </span>{" "}
+                            <span style={{ color: "var(--text-dark-muted)" }}>for {SIDE_LABEL[d.side]}</span>
+                          </span>
+                        )}
+                        {aux && (
+                          <span
+                            style={{ color: "var(--text-dark-muted)" }}
+                            title="predicted terminal score in points, from the side to move: net-worth differential plus 10 per turn the game ends before the cap. Unlike value, this keeps discriminating once a win is already certain."
+                          >
+                            score{" "}
+                            <strong style={{ color: aux.score >= 0 ? "#86efac" : "#fca5a5" }}>
+                              {aux.score >= 0 ? "+" : ""}
+                              {aux.score.toFixed(0)}
+                            </strong>
+                          </span>
+                        )}
+                        {aux && (
+                          <span style={{ color: "var(--text-dark-muted)" }} title="trajectory-balance log-partition estimate">
+                            log Z <strong style={{ color: "var(--text-dark)" }}>{aux.logZ.toFixed(2)}</strong>
+                          </span>
+                        )}
+                        {analysis && analysis.nodes.length > 0 && (
+                          <span style={{ color: "var(--text-dark-muted)" }}>
+                            {analysis.nodes.length} nodes · root {analysis.nodes[0].totalVisits} visits
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Necromancer risk over the aux head's horizon: one bar per
+                        side-turn ahead. Hazard, not survival (a tall bar is a
+                        necromancer in trouble); the channels are [mover, opponent]. */}
+                    {aux && aux.necroHazardMover.length > 0 && (
+                      <div style={{ marginBottom: "0.6rem" }}>
+                        <div style={{ color: "var(--text-dark-muted)", fontSize: "0.7rem", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.04em" }}>
+                          necromancer risk <span style={{ textTransform: "none", fontWeight: 400 }}>(taller = more likely dead by then)</span>
+                        </div>
+                        {[0, 1].map((side) => {
+                          const curve = side === d.side ? aux.necroHazardMover : aux.necroHazardOpponent;
+                          return (
+                            <div key={side} style={{ display: "flex", alignItems: "flex-end", gap: 2, height: 26, marginTop: 2 }}>
+                              <span style={{ color: SIDE_TEXT_DARK[side], fontSize: "0.72rem", width: "3rem" }}>{side === 0 ? "Yellow" : "Blue"}</span>
+                              {curve.map((p, i) => (
+                                <div
+                                  key={i}
+                                  title={`dead within +${i + 1} side-turns: ${(p * 100).toFixed(0)}%`}
+                                  style={{ width: 10, height: `${Math.max(2, p * 24)}px`, background: SIDE_FILL[side], opacity: 0.35 + 0.65 * p }}
+                                />
+                              ))}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Breadcrumb of the variation being viewed. Clicking a step
+                        truncates to it, so backing out of a line is one click. */}
+                    {walk && (
+                      <div style={{ marginBottom: "0.5rem", fontSize: "0.8rem", fontFamily: "var(--font-mono)" }}>
+                        <button
+                          type="button"
+                          onClick={clearWalk}
+                          style={{ background: "none", border: "none", padding: 0, cursor: "pointer", color: "#93c5fd", marginRight: "0.3rem" }}
+                        >
+                          root
+                        </button>
+                        {walk.labels.map((l, i) => (
+                          <span key={i}>
+                            <span style={{ color: "var(--text-dark-muted)" }}>→</span>{" "}
+                            <button
+                              type="button"
+                              onClick={() => void showLine(walk.line.slice(0, i + 1), walk.labels.slice(0, i + 1))}
+                              style={{
+                                background: "none",
+                                border: "none",
+                                padding: 0,
+                                cursor: "pointer",
+                                font: "inherit",
+                                color: i === walk.labels.length - 1 ? SIDE_TEXT_DARK[0] : "#93c5fd",
+                                marginRight: "0.3rem",
+                              }}
+                              title={l}
+                            >
+                              {l.length > 22 ? `${l.slice(0, 22)}…` : l}
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {analysis &&
+                      analysis.nodes.length > 0 &&
+                      (analysis.nodes[0].kernel.length > 0 ? (
+                        <KernelMatrix node={analysis.nodes[0]} order={displayOrder(analysis.nodes[0], sort)} max={24} />
+                      ) : (
+                        <div style={{ color: "var(--text-dark-muted)", fontSize: "0.74rem", marginBottom: "0.5rem" }}>
+                          kernel off (kernel_sigma = 0) — candidates are scored independently, as in self-play. Raise
+                          kernel_sigma in the search config to pool statistics across similar turns and see the influence
+                          matrix.
+                        </div>
+                      ))}
+
+                    {analysis && analysis.nodes.length > 0 ? (
+                      <AnalysisTree
+                        nodes={analysis.nodes}
+                        chosen={analysis.chosen}
+                        sort={sort}
+                        expanded={expanded}
+                        onToggle={onToggleTree}
+                        onPlay={onPlayTree}
+                        onForce={session && !compose && !analysing ? forceVisit : undefined}
+                        shown={walk?.line}
+                        onCommit={onCommitTree}
+                        maxDepth={64}
+                        filter={treeFilter}
+                      />
+                    ) : (
+                      <div style={{ color: "var(--text-dark-muted)" }}>
+                        {analysing ? "running the search…" : "press analyse to search this position"}
+                      </div>
+                    )}
+                  </AnalysisPanel>
+                )
+              )}
+            </div>
+          )}
         </div>
       )}
-
-      {error && (
-        <div className="error-banner" role="alert" style={{ marginTop: "0.75rem" }}>
-          <span aria-hidden>⚠</span>
-          <span style={{ flex: 1 }}>{error}</span>
-          <button type="button" className="btn btn--sm btn--subtle" onClick={() => setError(null)} aria-label="dismiss">
-            ✕
-          </button>
-        </div>
-      )}
-      {/* Keyed: analysis and play are separate panels (switching remounts, so
-          play follows the net's moves again). */}
-      {latticeOn &&
-        (analysisOn ? (
-          <LatticePanel key="analysis" state={canAnalyse && !compose ? shownState : null} auto />
-        ) : (
-          <LatticePanel
-            key="play"
-            state={state}
-            initialSearchId={deepLinkSearchId}
-            initialStateHex={deepLinkStateHex}
-          />
-        ))}
     </section>
   );
 }
@@ -2370,7 +2497,6 @@ interface BoardViewProps {
   ring: number[];
   ringMode: boolean;
   selected: number | null;
-  canAct: boolean;
   /** A click that may play; false hands it to the inspector. Stable identity. */
   onCell: (i: number) => boolean;
   coords: boolean;
@@ -2380,38 +2506,35 @@ interface BoardViewProps {
   control: { values: number[]; rgb: string } | null;
   /** Drawn over the board when the game is over. */
   gameOver: string | null;
+  /** External hover/pin store shared with `LiveUnitInspector`. */
+  inspectStore: InspectStore;
 }
 
-/** The board SVG plus the hex inspector. Hover / pin state lives here, so
- *  inspecting re-renders only this, not the record or the analysis tree.
+/** The board SVG. Hover / pin state lives in `inspectStore`, so inspecting
+ *  re-renders only `BoardView` and `LiveUnitInspector`, never `MinionsBoard`,
+ *  the record or the analysis tree.
  *
  *  Any hex can be inspected at any time (enemy units, empty hexes, during the
  *  engine's turn, in history or in a variation): hover inspects; a click that
  *  does not play (or right-click / Alt+click) pins; Esc unpins. */
 const BoardView = memo(function BoardView(p: BoardViewProps) {
-  const { d, onCell } = p;
+  const { d, onCell, inspectStore } = p;
   const spec = d.spec;
-  const [hovered, setHovered] = useState<number | null>(null);
-  const [pinned, setPinned] = useState<number | null>(null);
-  // A new board size invalidates any cell index held.
-  useEffect(() => {
-    setHovered(null);
-    setPinned(null);
-  }, [d.n]);
+  const { hovered, pinned } = useSyncExternalStore(inspectStore.subscribe, inspectStore.getSnapshot);
   useShortcuts([
     {
       key: "Escape",
       description: "Unpin the inspected hex",
       group: "Live Play",
       when: pinned !== null,
-      handler: () => setPinned(null),
+      handler: () => inspectStore.setPinned(null),
     },
   ]);
   const inspected = pinned ?? hovered ?? p.selected;
   const at = useCallback((i: number) => `translate(${spec.px(i)},${spec.py(i)})`, [spec]);
   const cells = useMemo(() => Array.from({ length: spec.cells }, (_, i) => i), [spec]);
 
-  const togglePin = useCallback((i: number) => setPinned((x) => (x === i ? null : i)), []);
+  const togglePin = useCallback((i: number) => inspectStore.togglePin(i), [inspectStore]);
   const click = useCallback(
     (i: number, e: ReactMouseEvent) => {
       if (e.altKey) togglePin(i);
@@ -2607,7 +2730,7 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
               points={spec.hexPoints}
               fill="transparent"
               style={{ cursor: "pointer" }}
-              onMouseEnter={() => setHovered(i)}
+              onMouseEnter={() => inspectStore.setHovered(i)}
               onClick={(e) => click(i, e)}
               onContextMenu={(e) => {
                 e.preventDefault();
@@ -2620,65 +2743,92 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
         })}
       </g>
     ),
-    [cells, d, spec, at, click, togglePin],
+    [cells, d, spec, at, click, togglePin, inspectStore],
   );
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}>
-      <svg
-        viewBox={`0 0 ${spec.svgW.toFixed(1)} ${spec.svgH.toFixed(1)}`}
-        width="100%"
-        role="img"
-        aria-label={`${d.n}×${d.n} Minions position, turn ${d.turn}, ${d.side === 0 ? "yellow" : "blue"} to move`}
-        style={{ display: "block", background: "#20242b", borderRadius: "var(--radius-md)", aspectRatio: `${spec.svgW} / ${spec.svgH}`, height: "auto" }}
-        onMouseLeave={() => setHovered(null)}
-      >
-        <defs>
-          <marker id="live-trail-head" viewBox="0 0 10 10" refX="6" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse">
-            <path d="M 0 0 L 10 5 L 0 10 z" fill={TRAIL} />
-          </marker>
-        </defs>
-        {base}
-        {preview}
-        {diffLayer}
-        {inspected !== null && (
-          <polygon transform={at(inspected)} points={spec.hexPoints} fill="none" stroke={pinned !== null ? "#93c5fd" : "#e6ebf2"} strokeWidth={2} pointerEvents="none" />
-        )}
-        {p.coords && (
-          <g pointerEvents="none">
-            {cells.map((i) => (
-              <text key={`c${i}`} transform={at(i)} textAnchor="middle" y={-11} fontSize={8} fill="#aab2bf">
-                {spec.cellName(i)}
-              </text>
-            ))}
-          </g>
-        )}
-        {p.gameOver && (
-          <g pointerEvents="none">
-            <rect x={0} y={0} width={spec.svgW} height={spec.svgH} fill="rgba(16,18,22,0.6)" rx={8} />
-            <text x={spec.svgW / 2} y={spec.svgH / 2 - 6} textAnchor="middle" fontSize={20} fontWeight={700} fill="#fff">
-              Game over
+    <svg
+      className="minions-board-svg"
+      viewBox={`0 0 ${spec.svgW.toFixed(1)} ${spec.svgH.toFixed(1)}`}
+      role="img"
+      aria-label={`${d.n}×${d.n} Minions position, turn ${d.turn}, ${d.side === 0 ? "yellow" : "blue"} to move`}
+      style={
+        {
+          "--board-ar": `${spec.svgW / spec.svgH}`,
+          aspectRatio: `${spec.svgW} / ${spec.svgH}`,
+        } as CSSProperties
+      }
+      onMouseLeave={() => inspectStore.setHovered(null)}
+    >
+      <defs>
+        <marker id="live-trail-head" viewBox="0 0 10 10" refX="6" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse">
+          <path d="M 0 0 L 10 5 L 0 10 z" fill={TRAIL} />
+        </marker>
+      </defs>
+      {base}
+      {preview}
+      {diffLayer}
+      {inspected !== null && (
+        <polygon transform={at(inspected)} points={spec.hexPoints} fill="none" stroke={pinned !== null ? "#93c5fd" : "#e6ebf2"} strokeWidth={2} pointerEvents="none" />
+      )}
+      {p.coords && (
+        <g pointerEvents="none">
+          {cells.map((i) => (
+            <text key={`c${i}`} transform={at(i)} textAnchor="middle" y={-11} fontSize={8} fill="#aab2bf">
+              {spec.cellName(i)}
             </text>
-            <text x={spec.svgW / 2} y={spec.svgH / 2 + 20} textAnchor="middle" fontSize={15} fill="#e6e9ee">
-              {p.gameOver}
-            </text>
-          </g>
-        )}
-        {hit}
-      </svg>
-      <div style={{ fontSize: "0.74rem", color: "var(--text-muted)" }}>
-        Hover any hex to inspect · {p.canAct ? "click to play, " : "click, "}right-click or Alt+click to pin · Esc unpins
-      </div>
-      <UnitInspectorCard board={d} cell={inspected} pinned={pinned !== null} onUnpin={() => setPinned(null)} />
-    </div>
+          ))}
+        </g>
+      )}
+      {p.gameOver && (
+        <g pointerEvents="none">
+          <rect x={0} y={0} width={spec.svgW} height={spec.svgH} fill="rgba(16,18,22,0.6)" rx={8} />
+          <text x={spec.svgW / 2} y={spec.svgH / 2 - 6} textAnchor="middle" fontSize={20} fontWeight={700} fill="#fff">
+            Game over
+          </text>
+          <text x={spec.svgW / 2} y={spec.svgH / 2 + 20} textAnchor="middle" fontSize={15} fill="#e6e9ee">
+            {p.gameOver}
+          </text>
+        </g>
+      )}
+      {hit}
+    </svg>
   );
 });
 
-function SeatPicker({ label, seat, onChange }: { label: string; seat: Seat; onChange: (s: Seat) => void }) {
+/** Hex / unit inspector card in Col 2, subscribed directly to `InspectStore`
+ *  so hovering hexes never re-renders `MinionsBoard` or `LatticePanel`. */
+const LiveUnitInspector = memo(function LiveUnitInspector({
+  d,
+  selected,
+  canAct,
+  inspectStore,
+}: {
+  d: DecodedBoard;
+  selected: number | null;
+  canAct: boolean;
+  inspectStore: InspectStore;
+}) {
+  const { hovered, pinned } = useSyncExternalStore(inspectStore.subscribe, inspectStore.getSnapshot);
+  const inspected = pinned ?? hovered ?? selected;
   return (
-    <label style={{ display: "flex", flexDirection: "column", fontSize: "0.75rem", color: "var(--text-muted)", gap: 2 }}>
-      {label}
-      <select value={seat} onChange={(e) => onChange(e.target.value as Seat)} style={{ fontSize: "0.85rem", padding: "0.2rem 0.3rem", borderRadius: "var(--radius-sm)", border: "1px solid var(--border)", background: "var(--surface)" }}>
+    <UnitInspectorCard
+      board={d}
+      cell={inspected}
+      pinned={pinned !== null}
+      onUnpin={() => inspectStore.setPinned(null)}
+      hint={`Hover any hex to inspect · ${canAct ? "click to play, " : "click, "}right-click or Alt+click to pin · Esc unpins`}
+      style={{ padding: "0.55rem 0.75rem", maxHeight: 245, overflowY: "auto" }}
+    />
+  );
+});
+
+function SeatPicker({ side, label, seat, onChange }: { side: 0 | 1; label: string; seat: Seat; onChange: (s: Seat) => void }) {
+  return (
+    <label className="seat-picker" title={label}>
+      <span className="seat-dot" style={{ background: SIDE_FILL[side] }} aria-hidden />
+      <span>{side === 0 ? "Yellow" : "Blue"}</span>
+      <select value={seat} onChange={(e) => onChange(e.target.value as Seat)} aria-label={label}>
         {(Object.keys(SEAT_LABELS) as Seat[]).map((s) => (
           <option key={s} value={s}>
             {SEAT_LABELS[s]}

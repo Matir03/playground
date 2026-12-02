@@ -334,6 +334,8 @@ export interface UnitInspectorCardProps {
   cell: number | null;
   pinned?: boolean;
   onUnpin?: () => void;
+  /** Custom idle hint shown when no hex is inspected. */
+  hint?: string;
   style?: CSSProperties;
 }
 
@@ -405,11 +407,11 @@ function ThreatSummary({ board, cell, attackerSide }: { board: DecodedBoard; cel
 }
 
 /** Rich inspector for any hex: empty, friendly or enemy, on any position. */
-export function UnitInspectorCard({ board, cell, pinned = false, onUnpin, style }: UnitInspectorCardProps) {
+export function UnitInspectorCard({ board, cell, pinned = false, onUnpin, hint, style }: UnitInspectorCardProps) {
   if (cell === null || cell < 0 || cell >= board.spec.cells) {
     return (
-      <div className="unit-inspector" style={{ ...style, ...MUTED, fontSize: "0.8rem" }}>
-        Hover a hex to inspect it; click to pin.
+      <div className="unit-inspector" style={{ ...style, ...MUTED, fontSize: "0.78rem", padding: "0.55rem 0.75rem" }}>
+        {hint ?? "Hover a hex to inspect it; click to pin."}
       </div>
     );
   }
@@ -578,6 +580,8 @@ export interface TurnBreakdownCardProps {
   diff?: PositionDiff | null;
   title?: ReactNode;
   compact?: boolean;
+  /** Render flat without an outer card border/shadow (for embedding inside a parent card). */
+  embedded?: boolean;
   /** Board size when `board` is not given (cell names, 10×10 labels). */
   boardN?: BoardSize;
 }
@@ -587,7 +591,7 @@ const FATE_COLOR = { kill: "var(--danger)", unsummon: "var(--unsummon)", spare: 
 
 /** A structured breakdown of one turn: fates, combat moves, other moves,
  *  spawns and buys, the gold it costs, and (with `diff`) the swings. */
-export function TurnBreakdownCard({ labels, board, diff, title, compact = false, boardN }: TurnBreakdownCardProps) {
+export function TurnBreakdownCard({ labels, board, diff, title, compact = false, embedded = false, boardN }: TurnBreakdownCardProps) {
   const key = typeof labels === "string" ? labels : (labels ?? []).join("\u0001");
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const bd = useMemo(() => parseTurnBreakdown(labels, board ?? undefined, boardN), [key, board, boardN]);
@@ -766,7 +770,16 @@ export function TurnBreakdownCard({ labels, board, diff, title, compact = false,
   ) : null;
 
   return (
-    <div className="breakdown-panel" style={compact ? { padding: "0.55rem 0.7rem", gap: "0.45rem" } : undefined}>
+    <div
+      className={embedded ? "turn-card-divider" : "breakdown-panel"}
+      style={
+        embedded
+          ? { display: "flex", flexDirection: "column", gap: "0.4rem" }
+          : compact
+            ? { padding: "0.55rem 0.7rem", gap: "0.45rem" }
+            : undefined
+      }
+    >
       {(title || mover !== null) && (
         <div style={{ ...ROW, justifyContent: "space-between" }}>
           {title ? <strong style={{ fontSize: "0.9rem" }}>{title}</strong> : <span />}

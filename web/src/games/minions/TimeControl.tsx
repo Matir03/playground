@@ -173,33 +173,52 @@ export function TimeControlBar(props: {
           display: "inline-flex",
           flexDirection: "column",
           alignItems: "center",
-          minWidth: 96,
-          padding: "3px 10px",
-          borderRadius: "var(--radius-md)",
+          minWidth: 88,
+          padding: "2px 8px",
+          borderRadius: "var(--radius-sm)",
           border: `2px solid ${low ? "var(--danger)" : run ? "var(--accent)" : "var(--border)"}`,
           background: low ? "rgba(220,38,38,0.1)" : run ? "var(--accent-soft)" : "var(--surface)",
           color: "var(--text)",
+          lineHeight: 1.15,
         }}
         title={view.timed[s] || visits ? undefined : "first turn: untimed"}
       >
-        <span style={{ fontSize: 11, color: "var(--text-muted)" }}>{props.names[s]}</span>
-        <span style={{ fontSize: 20, fontWeight: 700, fontVariantNumeric: "tabular-nums", color: low ? "var(--danger)" : undefined }}>
+        <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>{props.names[s]}</span>
+        <span style={{ fontSize: 17, fontWeight: 700, fontVariantNumeric: "tabular-nums", color: low ? "var(--danger)" : undefined }}>
           {visits ? `${tc[s].visits} v` : fmtClock(view.left[s])}
         </span>
-        {!view.timed[s] && !visits && <span style={{ fontSize: 10, color: "var(--text-muted)" }}>first turn untimed</span>}
+        {!view.timed[s] && !visits && <span style={{ fontSize: 9.5, color: "var(--text-muted)" }}>first turn untimed</span>}
       </span>
     );
   };
   return (
-    <div style={{ display: "flex", gap: "1rem", alignItems: "center", flexWrap: "wrap", margin: "0 0 0.75rem", fontSize: 13 }}>
-      <label title="a fixed time per turn for each side; the first turn of each side is untimed" style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
+    <div
+      style={
+        on
+          ? {
+              flexBasis: "100%",
+              display: "flex",
+              gap: "0.55rem 0.85rem",
+              alignItems: "center",
+              flexWrap: "wrap",
+              paddingTop: "0.4rem",
+              borderTop: "1px solid var(--border)",
+              fontSize: 12.5,
+            }
+          : { display: "inline-flex", alignItems: "center", fontSize: 12.5 }
+      }
+    >
+      <label
+        title="a fixed time per turn for each side; the first turn of each side is untimed"
+        style={{ display: "inline-flex", gap: 5, alignItems: "center", cursor: "pointer", userSelect: "none", whiteSpace: "nowrap" }}
+      >
         <input type="checkbox" checked={on} onChange={(e) => props.setOn(e.target.checked)} /> timed match
       </label>
       {on && (
         <>
           {face(0)}
           {face(1)}
-          <span style={{ display: "inline-flex", flexDirection: "column", gap: 4 }}>
+          <span style={{ display: "inline-flex", flexDirection: "column", gap: 3 }}>
             <SideSettings name={props.names[0]} isNet={netSide[0]} tc={tc[0]} onChange={(t) => props.setTc([t, tc[1]])} />
             <SideSettings name={props.names[1]} isNet={netSide[1]} tc={tc[1]} onChange={(t) => props.setTc([tc[0], t])} />
           </span>

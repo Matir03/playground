@@ -893,11 +893,11 @@ const T1CurvesChart = memo(function T1CurvesChart({
   const minX = Math.min(1, xs[0] ?? 1);
 
   const W = 460;
-  const H = 152;
+  const H = 124;
   const PAD_L = 36;
   const PAD_R = 10;
-  const PAD_T = 12;
-  const PAD_B = 20;
+  const PAD_T = 10;
+  const PAD_B = 18;
   const plotW = W - PAD_L - PAD_R;
   const plotH = H - PAD_T - PAD_B;
 
@@ -1317,6 +1317,7 @@ const T1Section = memo(function T1Section({
   const [sortDir, setSortDir] = useState<"desc" | "asc">("desc");
   const [filter, setFilter] = useState("");
   const [allRows, setAllRows] = useState(false);
+  const [showAllCols, setShowAllCols] = useState(false);
 
   const toggleSort = (k: T1SortKey) => {
     if (sortKey === k) {
@@ -1404,7 +1405,10 @@ const T1Section = memo(function T1Section({
     : 1;
 
   return (
-    <div className="panel-dark" style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: "0.45rem", padding: "0.8rem 0.9rem" }}>
+    <div
+      className={`panel-dark lat-t1-card${showAllCols ? " lat-t1-all-cols" : ""}`}
+      style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: "0.4rem", padding: "0.65rem 0.72rem" }}
+    >
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.4rem", flexWrap: "wrap" }}>
         <div style={{ display: "flex", alignItems: "center", gap: "0.4rem", flexWrap: "wrap" }}>
           <strong style={{ fontSize: "0.92rem" }}>Tier 1 — Complete Turns</strong>
@@ -1554,6 +1558,15 @@ const T1Section = memo(function T1Section({
             {filteredAndSorted.length}/{t1.children.length}
           </span>
         )}
+        <button
+          type="button"
+          className={showAllCols ? "btn btn--sm btn--active lat-t1-cols-toggle" : "btn btn--sm lat-t1-cols-toggle"}
+          style={{ padding: "0.16rem 0.44rem", fontSize: "0.7rem" }}
+          onClick={() => setShowAllCols((v) => !v)}
+          title="Toggle Mean, Found, and Last columns"
+        >
+          {showAllCols ? "Compact cols" : "+3 cols"}
+        </button>
         {comparedTs.length > 0 && (
           <button
             type="button"
@@ -1568,14 +1581,21 @@ const T1Section = memo(function T1Section({
       </div>
 
       {/* Tier-1 Turns Table */}
-      <div style={{ maxHeight: 470, overflow: "auto", border: "1px solid var(--border-dark)", borderRadius: "var(--radius-sm)" }}>
+      <div
+        style={{
+          maxHeight: "clamp(190px, calc(100vh - 495px), 440px)",
+          overflow: "auto",
+          border: "1px solid var(--border-dark)",
+          borderRadius: "var(--radius-sm)",
+        }}
+      >
         <table className="data-table data-table--compact data-table--sticky">
           <thead>
             <tr>
-              <th style={{ width: 26, padding: "0.28rem 0.35rem" }} title="Pin up to 2 turns for side-by-side comparison">
+              <th style={{ width: 22, padding: "0.24rem 0.28rem" }} title="Pin up to 2 turns for side-by-side comparison">
                 ⇄
               </th>
-              <th>Turn (click row to preview post-board)</th>
+              <th>Turn</th>
               <th style={NUM_TH} title="Visit share (blue) over prior (gold)">
                 <button type="button" style={thBtnStyle} onClick={() => toggleSort("visits")}>
                   Visits{sortArrow("visits")}
@@ -1594,7 +1614,7 @@ const T1Section = memo(function T1Section({
                   Q{sortArrow("q")}
                 </button>
               </th>
-              <th style={NUM_TH} title="Plain mean of backed-up returns through this turn">
+              <th className="lat-col-extra" style={NUM_TH} title="Plain mean of backed-up returns through this turn">
                 <button type="button" style={thBtnStyle} onClick={() => toggleSort("mean")}>
                   Mean{sortArrow("mean")}
                 </button>
@@ -1609,17 +1629,17 @@ const T1Section = memo(function T1Section({
                   Q−sv{sortArrow("surprise")}
                 </button>
               </th>
-              <th style={NUM_TH} title={FOUND_TITLE}>
+              <th className="lat-col-extra" style={NUM_TH} title={FOUND_TITLE}>
                 <button type="button" style={thBtnStyle} onClick={() => toggleSort("found")}>
                   Found{sortArrow("found")}
                 </button>
               </th>
-              <th style={NUM_TH} title={LATEST_TITLE}>
+              <th className="lat-col-extra" style={NUM_TH} title={LATEST_TITLE}>
                 <button type="button" style={thBtnStyle} onClick={() => toggleSort("last_at")}>
                   Last{sortArrow("last_at")}
                 </button>
               </th>
-              <th style={{ width: 48 }} />
+              <th style={{ width: 42 }} />
             </tr>
           </thead>
           <tbody>
@@ -1654,7 +1674,7 @@ const T1Section = memo(function T1Section({
                     }}
                   >
                     <td
-                      style={{ padding: "0.25rem 0.35rem", textAlign: "center" }}
+                      style={{ padding: "0.22rem 0.28rem", textAlign: "center" }}
                       onClick={(e: ReactMouseEvent) => {
                         e.stopPropagation();
                         onToggleCompare(c.t);
@@ -1669,7 +1689,7 @@ const T1Section = memo(function T1Section({
                         style={{ cursor: "pointer", accentColor: "#60a5fa", margin: 0 }}
                       />
                     </td>
-                    <td style={{ whiteSpace: "normal", minWidth: 135, maxWidth: 240 }} title={c.label}>
+                    <td style={{ whiteSpace: "normal", minWidth: 100, maxWidth: 210 }} title={c.label}>
                       <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
                         {isPinned && (
                           <span title="Pinned on board" style={{ fontSize: "0.7rem" }}>
@@ -1690,7 +1710,7 @@ const T1Section = memo(function T1Section({
                             refuted −{rfGap.toFixed(2)}
                           </span>
                         )}
-                        <span className="mono" style={{ fontSize: "0.74rem", wordBreak: "break-word" }}>
+                        <span className="mono" style={{ fontSize: "0.73rem", wordBreak: "break-word" }}>
                           {c.label}
                         </span>
                         {c.terminal && (
@@ -1701,18 +1721,18 @@ const T1Section = memo(function T1Section({
                       </div>
                     </td>
                     <td style={NUM_TD}>
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                        <Bar dark share={t1Sc.v(c.n)} ghost={t1Sc.p(c.prior)} width={52} />
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                        <Bar dark share={t1Sc.v(c.n)} ghost={t1Sc.p(c.prior)} width={26} />
                         <span>{c.n}</span>
                       </span>
                     </td>
-                    <td style={{ ...NUM_TD, fontSize: "0.74rem", color: "var(--text-dark-muted)" }}>
+                    <td style={{ ...NUM_TD, fontSize: "0.73rem", color: "var(--text-dark-muted)" }}>
                       {pct(c.prior)}
                     </td>
                     <td style={NUM_TD}>
                       <Val dark v={c.q} />
                     </td>
-                    <td style={NUM_TD}>
+                    <td className="lat-col-extra" style={NUM_TD}>
                       <Val dark v={c.mean ?? null} />
                     </td>
                     <td style={NUM_TD}>
@@ -1721,13 +1741,13 @@ const T1Section = memo(function T1Section({
                     <td style={NUM_TD}>
                       <SignedDelta v={surprise} />
                     </td>
-                    <td style={NUM_TD}>
+                    <td className="lat-col-extra" style={NUM_TD}>
                       <Found c={c} />
                     </td>
-                    <td style={NUM_TD}>
+                    <td className="lat-col-extra" style={NUM_TD}>
                       <Latest c={c} />
                     </td>
-                    <td style={{ padding: "0.22rem 0.35rem", textAlign: "right" }}>
+                    <td style={{ padding: "0.2rem 0.28rem", textAlign: "right" }}>
                       {c.expanded ? (
                         <button
                           type="button"
@@ -2091,6 +2111,7 @@ const T2VarTable = memo(function T2VarTable({
         </div>
       </div>
 
+      <div style={{ overflowX: "auto" }}>
       <table className="data-table data-table--compact">
         <thead>
           <tr>
@@ -2144,15 +2165,15 @@ const T2VarTable = memo(function T2VarTable({
                       : "Child node was never expanded"
                 }
               >
-                <td style={{ whiteSpace: "normal", minWidth: 120 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                <td style={{ whiteSpace: "normal", minWidth: 92 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
                     <span className="mono" style={{ width: 10, display: "inline-block", color: canDrill ? "#93c5fd" : "transparent" }}>
                       ▸
                     </span>
                     <span
                       className="mono"
                       style={{
-                        fontSize: "0.74rem",
+                        fontSize: "0.73rem",
                         textDecoration: refuted ? "line-through" : undefined,
                         color: refuted ? "#fca5a5" : "var(--text-dark)",
                       }}
@@ -2180,15 +2201,15 @@ const T2VarTable = memo(function T2VarTable({
                   </div>
                 </td>
                 <td style={NUM_TD}>
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                     <Bar
                       dark
                       share={group.sc.v(k.n)}
                       ghost={group.sc.p(k.prior)}
                       color={taken ? "#818cf8" : "#60a5fa"}
-                      width={46}
+                      width={30}
                     />
-                    <span style={{ fontSize: "0.73rem", minWidth: 38 }}>{pct(k.prior)}</span>
+                    <span style={{ fontSize: "0.72rem", minWidth: 34 }}>{pct(k.prior)}</span>
                   </span>
                 </td>
                 <td style={NUM_TD}>{fmtVisits(k.n)}</td>
@@ -2209,6 +2230,7 @@ const T2VarTable = memo(function T2VarTable({
           })}
         </tbody>
       </table>
+      </div>
     </div>
   );
 });
@@ -2390,7 +2412,10 @@ const T2Section = memo(function T2Section({
     setFilters((f) => ({ ...f, [key]: !f[key] }));
 
   return (
-    <div className="panel-dark" style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: "0.45rem", padding: "0.8rem 0.9rem" }}>
+    <div
+      className="panel-dark"
+      style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: "0.4rem", padding: "0.65rem 0.72rem" }}
+    >
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.4rem", flexWrap: "wrap" }}>
         <strong style={{ fontSize: "0.92rem" }}>Tier 2 — Turn Lattice</strong>
         {t1Lattice && (
@@ -2654,7 +2679,7 @@ const T2Section = memo(function T2Section({
 
           {/* Scrollable Variable Group Tables */}
           {lat?.expanded && (
-            <div style={{ maxHeight: 470, overflowY: "auto", paddingRight: 2 }}>
+            <div style={{ maxHeight: "clamp(210px, calc(100vh - 375px), 520px)", overflowY: "auto", paddingRight: 2 }}>
               {sortedOpenGroups.length > 0 && visibleOpenGroups.length === 0 ? (
                 <div className="empty-state" style={{ padding: "1.2rem 0.8rem" }}>
                   All {sortedOpenGroups.length} variable group(s) are hidden by active filters.
@@ -2681,21 +2706,61 @@ const T2Section = memo(function T2Section({
 // ── Responsive Grid Scoped CSS ───────────────────────────────────────────────
 
 const LATTICE_GRID_CSS = `
+.lattice-panel {
+  margin-top: 0;
+  padding: 0.65rem 0.78rem;
+  container-type: inline-size;
+  container-name: lattice;
+  min-width: 0;
+}
+@media (min-width: 1320px) {
+  .minions-col-right > .lattice-panel {
+    max-height: calc(100vh - 114px);
+    overflow-y: auto;
+  }
+}
+@media (min-width: 1320px) and (max-width: 1399px) {
+  .minions-col-right > .lattice-panel {
+    max-height: calc(100vh - 140px);
+  }
+}
 .lat-inspector-grid {
   display: grid;
-  grid-template-columns: minmax(350px, 1.25fr) minmax(300px, var(--lat-board-w, 356px)) minmax(350px, 1.25fr);
-  gap: 0.95rem;
+  grid-template-columns: minmax(0, 1.42fr) minmax(205px, clamp(205px, 22cqi, 300px)) minmax(0, 0.96fr);
+  gap: 0.6rem;
   align-items: start;
 }
-@media (max-width: 1280px) {
+.lat-inspector-grid .data-table--compact th,
+.lat-inspector-grid .data-table--compact td {
+  padding: 0.22rem 0.28rem;
+  font-size: 0.75rem;
+}
+.lat-inspector-grid .data-table--compact th {
+  font-size: 0.7rem;
+}
+.lat-t1-card {
+  container-type: inline-size;
+  container-name: lat-t1;
+}
+@container lat-t1 (max-width: 590px) {
+  .lat-t1-card:not(.lat-t1-all-cols) .lat-col-extra {
+    display: none;
+  }
+}
+@container lat-t1 (min-width: 591px) {
+  .lat-t1-cols-toggle {
+    display: none;
+  }
+}
+@container lattice (max-width: 919px) {
   .lat-inspector-grid {
-    grid-template-columns: minmax(320px, 1fr) minmax(290px, var(--lat-board-w, 356px));
+    grid-template-columns: minmax(0, 1.25fr) minmax(215px, clamp(215px, 35cqi, 300px));
   }
   .lat-inspector-grid > .lat-col-t2 {
     grid-column: 1 / -1;
   }
 }
-@media (max-width: 860px) {
+@container lattice (max-width: 599px) {
   .lat-inspector-grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -3400,6 +3465,7 @@ function LatticePanelInner({
     (idx: number) => {
       cancelSkipForced();
       setHoverPreview(null);
+      setPinnedChildT(null);
       setLatPathState((prev) =>
         prev.key === activeT1KeyRef.current ? { key: prev.key, steps: prev.steps.slice(0, idx + 1) } : prev,
       );
@@ -3407,11 +3473,15 @@ function LatticePanelInner({
     [cancelSkipForced],
   );
 
+  const suppressT2HoverUntilRef = useRef(0);
+
   const handleDrillLatKid = useCallback(
     (kid: LatKid) => {
       if (kid.child == null || isRefutedKid(kid)) return;
       cancelSkipForced();
+      suppressT2HoverUntilRef.current = performance.now() + 450;
       setHoverPreview(null);
+      setPinnedChildT(null);
       setLatPathState((prev) =>
         prev.key === activeT1KeyRef.current
           ? { key: prev.key, steps: [...prev.steps, { node: kid.child!, label: kid.label }] }
@@ -3423,6 +3493,7 @@ function LatticePanelInner({
 
   const handleHoverLatKid = useCallback((label: string | null) => {
     if (label) {
+      if (performance.now() < suppressT2HoverUntilRef.current) return;
       setHoverPreview({ kind: "t2Kid", label });
     } else {
       setHoverPreview((cur) => (cur?.kind === "t2Kid" ? null : cur));
@@ -3430,6 +3501,9 @@ function LatticePanelInner({
   }, []);
 
   const handleSkipForced = useCallback(() => {
+    suppressT2HoverUntilRef.current = performance.now() + 450;
+    setHoverPreview(null);
+    setPinnedChildT(null);
     void skipForced();
   }, [skipForced]);
 
@@ -3649,10 +3723,10 @@ function LatticePanelInner({
     serverBoardN ??
     liveBoardN;
 
-  const boardColWidth = effectiveBoardN === 10 ? 392 : 352;
+  const boardColWidth = effectiveBoardN === 10 ? 310 : 290;
 
   return (
-    <section className="panel-card" style={{ marginTop: "1rem" }}>
+    <section className="panel-card lattice-panel">
       <style>{LATTICE_GRID_CSS}</style>
 
       {/* Top Toolbar */}
@@ -3661,9 +3735,9 @@ function LatticePanelInner({
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          gap: "0.65rem 1rem",
+          gap: "0.4rem 0.65rem",
           flexWrap: "wrap",
-          marginBottom: "0.65rem",
+          marginBottom: "0.5rem",
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: "0.55rem", flexWrap: "wrap" }}>

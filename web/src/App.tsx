@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useMemo, useState, type CSSProperties } from "react";
 import { engineClientFor } from "./lib/client";
 import { ShortcutProvider, useShortcuts } from "./lib/shortcuts";
 import { getUrlParam, onUrlChange, setUrlParams } from "./lib/urlState";
@@ -6,7 +6,8 @@ import { Connect4Board } from "./games/connect4/Board";
 import { Go9Board } from "./games/go9/Board";
 import { AmazonsBoard } from "./games/amazons/Board";
 import { HexBoard } from "./games/hex/Board";
-import { MinionsBoard } from "./games/minions/Board";
+import { MinionsBoard, gameStateFromHex } from "./games/minions/Board";
+import { LatticePanel } from "./games/minions/LatticePanel";
 import { Recordings } from "./games/minions/Recordings";
 import { Trees } from "./games/minions/Trees";
 import { Explorer } from "./games/minions/Explorer";
@@ -76,9 +77,18 @@ type Route =
   | { view: "play"; game: GameId }
   | { view: "recordings" }
   | { view: "trees" }
-  | { view: "explorer" };
+  | { view: "explorer" }
+  | { view: "embed-lattice"; searchId: number | null; stateHex: string | null };
 
 function readRoute(): Route {
+  if (getUrlParam("embed") === "lattice") {
+    const rawSearch = getUrlParam("search");
+    const parsed = rawSearch ? Number(rawSearch) : NaN;
+    const searchId = Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+    const rawState = getUrlParam("state")?.trim() ?? "";
+    const stateHex = /^[0-9a-fA-F]{266}$|^[0-9a-fA-F]{470}$/.test(rawState) ? rawState : null;
+    return { view: "embed-lattice", searchId, stateHex };
+  }
   const view = getUrlParam("view");
   switch (view) {
     case "play": {
@@ -95,11 +105,21 @@ function readRoute(): Route {
   }
 }
 
-const routeKey = (r: Route) => (r.view === "play" ? `play:${r.game}` : r.view);
+const routeKey = (r: Route) =>
+  r.view === "play"
+    ? `play:${r.game}`
+    : r.view === "embed-lattice"
+      ? `embed-lattice:${r.searchId ?? ""}:${r.stateHex ?? ""}`
+      : r.view;
 
 /** Push a new view; other views' URL state is dropped, so Back restores it. */
 function navigate(r: Route) {
   if (r.view === "menu") setUrlParams({}, { clearOthers: true });
+  else if (r.view === "embed-lattice")
+    setUrlParams(
+      { embed: "lattice", search: r.searchId ? String(r.searchId) : null, state: r.stateHex },
+      { clearOthers: true },
+    );
   else setUrlParams({ view: r.view, game: r.view === "play" ? r.game : null }, { clearOthers: true });
 }
 
@@ -136,9 +156,18 @@ function AppShell() {
     Object.fromEntries(GAMES.map((g) => [g.id, { status: "unknown" }])),
   );
 
+  const activeGameId = route.view === "play" ? route.game : null;
+
   useEffect(() => {
+    const targets =
+      route.view === "menu"
+        ? GAMES
+        : activeGameId
+          ? GAMES.filter((g) => g.id === activeGameId)
+          : [];
+    if (targets.length === 0) return;
     let mounted = true;
-    for (const g of GAMES) {
+    for (const g of targets) {
       const client = clients[g.id];
       if (!client) continue;
       (async () => {
@@ -155,7 +184,7 @@ function AppShell() {
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [route.view, activeGameId]);
 
   const goMenu = useCallback(() => navigate({ view: "menu" }), []);
   const closeHelp = useCallback(() => setHelpOpen(false), []);
@@ -171,22 +200,36 @@ function AppShell() {
 
   const game = route.view === "play" ? GAMES.find((g) => g.id === route.game) ?? null : null;
   const wide = route.view !== "menu";
+  const openHelp = useCallback(() => setHelpOpen(true), []);
+  const embedStateHex = route.view === "embed-lattice" ? route.stateHex : null;
+  const embedState = useMemo(() => (embedStateHex ? gameStateFromHex(embedStateHex) : null), [embedStateHex]);
+
+  if (route.view === "embed-lattice") {
+    return (
+      <main className="app-shell--embed">
+        <ErrorBoundary resetKey={routeKey(route)}>
+          <LatticePanel
+            key={routeKey(route)}
+            state={embedState}
+            initialSearchId={route.searchId}
+            initialStateHex={route.stateHex}
+          />
+        </ErrorBoundary>
+        <ShortcutHelpModal open={helpOpen} onClose={closeHelp} />
+      </main>
+    );
+  }
 
   return (
     // Wider while a view is open: a board with an analysis panel beside it
     // does not fit in the menu's width, and wrapping the panel underneath puts
     // the board off screen exactly when the panel is driving it.
     <main className={wide ? "app-shell app-shell--wide" : "app-shell"}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.75rem", marginBottom: "0.75rem" }}>
-        {wide ? (
-          <button type="button" className="btn btn--sm btn--subtle" onClick={goMenu} style={{ paddingLeft: 0 }}>
-            ← playground
-          </button>
-        ) : (
-          <span />
-        )}
-        <ShortcutHelpButton onClick={() => setHelpOpen(true)} />
-      </div>
+      {wide && !game && (
+        <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", marginBottom: "0.35rem" }}>
+          <ShortcutHelpButton onClick={openHelp} />
+        </div>
+      )}
       <ErrorBoundary resetKey={routeKey(route)} onBack={goMenu} backLabel="Menu">
         {route.view === "explorer" ? (
           <Explorer onBack={goMenu} />
@@ -195,7 +238,7 @@ function AppShell() {
         ) : route.view === "trees" ? (
           <Trees onBack={goMenu} />
         ) : game ? (
-          <GameView game={game} health={healths[game.id]} onBack={goMenu} />
+          <GameView game={game} health={healths[game.id]} onBack={goMenu} onHelp={openHelp} />
         ) : (
           <Menu
             healths={healths}
@@ -203,6 +246,7 @@ function AppShell() {
             onRecordings={() => navigate({ view: "recordings" })}
             onTrees={() => navigate({ view: "trees" })}
             onExplorer={() => navigate({ view: "explorer" })}
+            onHelp={openHelp}
           />
         )}
       </ErrorBoundary>
@@ -228,16 +272,21 @@ function Menu({
   onRecordings,
   onTrees,
   onExplorer,
+  onHelp,
 }: {
   healths: Record<string, EngineHealth>;
   onPick: (id: GameId) => void;
   onRecordings: () => void;
   onTrees: () => void;
   onExplorer: () => void;
+  onHelp: () => void;
 }) {
   return (
     <>
-      <h1 style={{ marginTop: 0, marginBottom: "0.25rem" }}>playground</h1>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.75rem" }}>
+        <h1 style={{ marginTop: 0, marginBottom: "0.25rem" }}>playground</h1>
+        <ShortcutHelpButton onClick={onHelp} />
+      </div>
       <p style={{ marginTop: 0, color: "var(--text-muted)" }}>Pick a game to play.</p>
       <div style={{ display: "grid", gap: "0.75rem", marginTop: "1.5rem" }}>
         {GAMES.map((g) => {
@@ -311,20 +360,32 @@ function Menu({
 
 // ── game view ───────────────────────────────────────────────────────────────
 
-function GameView({ game, health, onBack }: { game: Game; health: EngineHealth; onBack: () => void }) {
+function GameView({
+  game,
+  health,
+  onBack,
+  onHelp,
+}: {
+  game: Game;
+  health: EngineHealth;
+  onBack: () => void;
+  onHelp: () => void;
+}) {
   const client = clients[game.id];
   return (
     <>
-      <div className="view-header">
+      <div className="view-header view-header--compact">
         <div className="view-header-left">
           <button type="button" className="btn btn--sm" onClick={onBack}>
             ← Menu
           </button>
-          <h1 style={{ margin: 0, fontSize: "1.5rem" }}>{game.label}</h1>
+          <h1 style={{ margin: 0, fontSize: "1.18rem", lineHeight: 1.2 }}>{game.label}</h1>
           <Health h={health} />
         </div>
+        <div className="view-header-right">
+          <ShortcutHelpButton onClick={onHelp} />
+        </div>
       </div>
-      <p style={{ marginTop: 0, color: "var(--text-muted)", maxWidth: 820 }}>{game.blurb}</p>
       {health.status === "error" || !client ? (
         <div className="error-banner" role="alert">
           <span>
