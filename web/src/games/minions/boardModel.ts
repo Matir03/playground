@@ -477,6 +477,133 @@ export function attackTargets(d: DecodedBoard, from: number, opts?: TacticOpts):
   return out;
 }
 
+/** BFS shortest legal hex-by-hex path `[from, ..., to]` respecting unit speed,
+ *  friendly passability, flying enemy passability, and an empty destination.
+ *  Returns `null` when `from` cannot legally move to `to`. */
+export function shortestMovePath(d: DecodedBoard, from: number, to: number, opts?: TacticOpts): number[] | null {
+  const nCells = d.spec.cells;
+  if (from < 0 || from >= nCells || to < 0 || to >= nCells || from === to) return null;
+  const c = d.cells[from];
+  if (c === 0 || d.cells[to] !== 0) return null;
+  if (!opts?.ignoreSpent && !canMovePiece(d, from)) return null;
+  const side = pieceSide(c);
+  const u = UNITS[pieceUnit(c)];
+  if (u.speed <= 0) return null;
+  const seen = new Uint8Array(nCells);
+  const parent = new Int32Array(nCells).fill(-1);
+  seen[from] = 1;
+  let frontier = [from];
+  for (let step = 1; step <= u.speed && frontier.length > 0; step++) {
+    const next: number[] = [];
+    for (const cur of frontier) {
+      for (const nb of d.spec.neighbors[cur]) {
+        if (seen[nb]) continue;
+        const occ = d.cells[nb];
+        if (occ !== 0 && !u.flying && pieceSide(occ) !== side) continue;
+        seen[nb] = 1;
+        parent[nb] = cur;
+        if (nb === to) {
+          const path: number[] = [];
+          for (let k = to; k !== -1; k = parent[k]) path.push(k);
+          path.reverse();
+          return path;
+        }
+        next.push(nb);
+      }
+    }
+    frontier = next;
+  }
+  return null;
+}
+
+/** For a non-lumbering movable unit at `from`, finds the minimum-step reachable
+ *  empty destination cell `m` (`moveTargets(d, from)`) from which `target` is
+ *  within attack range (`1 <= hexDist(m, target) <= def.range`). Ties at the
+ *  same step count break by lowest cell index. Returns `null` if unreachable. */
+export function minimalMovementAttackOrigin(
+  d: DecodedBoard,
+  from: number,
+  target: number,
+  opts?: TacticOpts,
+): number | null {
+  const nCells = d.spec.cells;
+  if (from < 0 || from >= nCells || target < 0 || target >= nCells || from === target) return null;
+  const c = d.cells[from];
+  if (c === 0) return null;
+  const u = UNITS[pieceUnit(c)];
+  if (u.lumbering || u.range <= 0 || u.speed <= 0) return null;
+  if (!opts?.ignoreSpent && (!canMovePiece(d, from) || !canAttackPiece(d, from))) return null;
+  const side = pieceSide(c);
+  const tgt = d.cells[target];
+  if (tgt !== 0 && pieceSide(tgt) === side) return null;
+  const seen = new Uint8Array(nCells);
+  seen[from] = 1;
+  let frontier = [from];
+  for (let step = 1; step <= u.speed && frontier.length > 0; step++) {
+    const next: number[] = [];
+    let best = -1;
+    for (const cur of frontier) {
+      for (const nb of d.spec.neighbors[cur]) {
+        if (seen[nb]) continue;
+        const occ = d.cells[nb];
+        if (occ !== 0 && !u.flying && pieceSide(occ) !== side) continue;
+        seen[nb] = 1;
+        next.push(nb);
+        if (occ === 0) {
+          const dist = d.spec.hexDist(nb, target);
+          if (dist >= 1 && dist <= u.range && (best === -1 || nb < best)) {
+            best = nb;
+          }
+        }
+      }
+    }
+    if (best !== -1) return best;
+    frontier = next;
+  }
+  return null;
+}
+
+/** Enemy cells NOT in immediate `attackTargets(d, from)` that ARE attackable
+ *  after moving (i.e. `minimalMovementAttackOrigin(d, from, t) !== null`).
+ *  Lowest cell index first. */
+export function futureAttackTargets(d: DecodedBoard, from: number, opts?: TacticOpts): number[] {
+  const nCells = d.spec.cells;
+  if (from < 0 || from >= nCells) return [];
+  const c = d.cells[from];
+  if (c === 0) return [];
+  const u = UNITS[pieceUnit(c)];
+  if (u.lumbering || u.range <= 0 || u.speed <= 0) return [];
+  if (!opts?.ignoreSpent && (!canMovePiece(d, from) || !canAttackPiece(d, from))) return [];
+  const side = pieceSide(c);
+  const immediate = new Set(attackTargets(d, from, opts));
+  const destinations = moveTargets(d, from, opts);
+  if (destinations.length === 0) return [];
+  const out: number[] = [];
+  for (let i = 0; i < nCells; i++) {
+    const t = d.cells[i];
+    if (t === 0 || pieceSide(t) === side || immediate.has(i)) continue;
+    for (const m of destinations) {
+      const dist = d.spec.hexDist(m, i);
+      if (dist >= 1 && dist <= u.range) {
+        out.push(i);
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+/** True when `a !== b`, both hold friendly movable units (`canMovePiece`), and
+ *  `b` is in `ringTargets(d, a)` AND `a` is in `ringTargets(d, b)` — i.e. a
+ *  valid 2-unit `Cycle([5, a, b])` swap. */
+export function canSwapUnits(d: DecodedBoard, a: number, b: number): boolean {
+  const nCells = d.spec.cells;
+  if (a === b || a < 0 || b < 0 || a >= nCells || b >= nCells) return false;
+  if (!canMovePiece(d, a) || !canMovePiece(d, b)) return false;
+  if (pieceSide(d.cells[a]) !== pieceSide(d.cells[b])) return false;
+  return ringTargets(d, a).includes(b) && ringTargets(d, b).includes(a);
+}
+
 /** Every cell (empty or enemy-held, never friendly) the unit on `from` could
  *  strike this turn: from `from` itself, or, if it may still move and is not
  *  lumbering, from any cell it may move to first (enemies block the walk

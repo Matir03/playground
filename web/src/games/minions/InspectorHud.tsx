@@ -12,6 +12,7 @@ import {
   Fragment,
   useEffect,
   useMemo,
+  useState,
   type CSSProperties,
   type ErrorInfo,
   type ReactNode,
@@ -39,6 +40,7 @@ import {
   unitCouldAttack,
 } from "./boardModel";
 import type { PositionDiff } from "./diff";
+import { UnitIcon } from "./TurnBoard";
 import { parseTurnBreakdown, type TurnNonCombatMove } from "./turnLabels";
 import { BUYABLE, SIDE_FILL, SIDE_NAME, UNITS, UNIT_BY_CH } from "./units";
 
@@ -320,12 +322,257 @@ export function EconomyHud({ board, diff, compact = false, summary: given }: Eco
   );
 }
 
+// ── EvalBar ─────────────────────────────────────────────────────────────────
+
+export interface EvalBarProps {
+  /** Win probability in `[0, 1]` from `side`'s (the mover's) perspective. */
+  value: number;
+  /** Optional previous turn's win probability in `[0, 1]` from the same side's perspective. */
+  prevValue?: number;
+  /** Side that `value` (and `prevValue`) is measured for (`0` = Yellow, `1` = Blue). */
+  side: 0 | 1;
+}
+
+const clamp01 = (v: number) => (Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0.5);
+
+/** Compact dark-mode Yellow / Blue win-probability bar converting mover-POV
+ *  `value` in `[0, 1]` to Yellow% / Blue% plus an optional delta indicator. */
+export function EvalBar({ value, prevValue, side }: EvalBarProps) {
+  const v = clamp01(value);
+  const yellowProb = side === 0 ? v : 1 - v;
+  const blueProb = 1 - yellowProb;
+  const yellowPct = Math.round(yellowProb * 100);
+  const bluePct = 100 - yellowPct;
+  const hasPrev = prevValue !== undefined && Number.isFinite(prevValue);
+  const prevClamped = hasPrev ? clamp01(prevValue) : null;
+  const delta = prevClamped !== null ? v - prevClamped : null;
+  const deltaPct = delta !== null ? delta * 100 : null;
+  const deltaColor =
+    delta !== null
+      ? delta > 0.005
+        ? "var(--ok)"
+        : delta < -0.005
+          ? "var(--danger)"
+          : "var(--text-muted)"
+      : undefined;
+  const title =
+    `Win probability — Yellow ${(yellowProb * 100).toFixed(1)}% · Blue ${(blueProb * 100).toFixed(1)}%` +
+    ` (${SIDE_NAME[side]} POV: ${(v * 100).toFixed(1)}%` +
+    (prevClamped !== null ? `, prev ${(prevClamped * 100).toFixed(1)}%` : "") +
+    ")";
+
+  return (
+    <span
+      role="meter"
+      aria-label="Win probability"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={yellowPct}
+      title={title}
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        gap: "0.38rem",
+        fontSize: "0.76rem",
+        fontVariantNumeric: "tabular-nums",
+        padding: "0.14rem 0.45rem",
+        borderRadius: "var(--radius-sm)",
+        background: "var(--surface-dark)",
+        border: "1px solid var(--border)",
+        lineHeight: 1.2,
+      }}
+    >
+      <span
+        style={{
+          color: "#facc15",
+          fontWeight: yellowPct >= bluePct ? 700 : 500,
+          minWidth: "2.25em",
+          textAlign: "right",
+        }}
+      >
+        {yellowPct}%
+      </span>
+      <span
+        aria-hidden
+        style={{
+          position: "relative",
+          display: "inline-flex",
+          width: 108,
+          height: 9,
+          borderRadius: 999,
+          overflow: "hidden",
+          background: "var(--surface-dark-2)",
+          boxShadow: "inset 0 0 0 1px rgba(255,255,255,0.08)",
+          flex: "0 0 auto",
+        }}
+      >
+        <span
+          style={{
+            width: `${(yellowProb * 100).toFixed(1)}%`,
+            background: "linear-gradient(90deg, #ca8a04, #eab308)",
+            transition: "width 220ms ease",
+          }}
+        />
+        <span
+          style={{
+            flex: 1,
+            background: "linear-gradient(90deg, #2563eb, #3b82f6)",
+          }}
+        />
+        <span
+          style={{
+            position: "absolute",
+            left: "50%",
+            top: 0,
+            bottom: 0,
+            width: 1,
+            background: "rgba(17,21,27,0.8)",
+            transform: "translateX(-0.5px)",
+          }}
+        />
+      </span>
+      <span
+        style={{
+          color: "#60a5fa",
+          fontWeight: bluePct > yellowPct ? 700 : 500,
+          minWidth: "2.25em",
+        }}
+      >
+        {bluePct}%
+      </span>
+      {deltaPct !== null && (
+        <span
+          style={{
+            color: deltaColor,
+            fontWeight: 600,
+            fontSize: "0.72rem",
+          }}
+          title={`${SIDE_NAME[side]} POV change vs previous eval`}
+        >
+          {Math.abs(deltaPct) < 0.5
+            ? "±0%"
+            : `${deltaPct > 0 ? "+" : "\u2212"}${Math.round(Math.abs(deltaPct))}%`}
+        </span>
+      )}
+    </span>
+  );
+}
+
 // ── UnitInspectorCard ───────────────────────────────────────────────────────
+
+type KeywordKey = "necromancer" | "flying" | "lumbering" | "persistent" | "spawn";
+
+const KEYWORD_KEYS: readonly KeywordKey[] = ["necromancer", "flying", "lumbering", "persistent", "spawn"];
+
+const KEYWORD_GLOSSARY: Record<KeywordKey, { title: string; rule: string }> = {
+  necromancer: {
+    title: "Necromancer",
+    rule: "Leader unit — losing your Necromancer loses the game immediately. Attacks with Unsummon (bounces non-persistent targets to reinforcements; deals 1 damage to persistent units).",
+  },
+  flying: {
+    title: "Flying",
+    rule: "Moves freely through enemy units (must still land on an empty hex, or swap in a friendly cycle).",
+  },
+  lumbering: {
+    title: "Lumbering",
+    rule: "Cannot both move and attack in the same turn — moving forfeits this unit's attack for that turn.",
+  },
+  persistent: {
+    title: "Persistent",
+    rule: "Immune to Unsummon — takes 1 damage from a Necromancer's Unsummon instead of bouncing back to reinforcements.",
+  },
+  spawn: {
+    title: "Spawn",
+    rule: "Friendly reinforcements may spawn on adjacent empty hexes during the spawn phase (newly spawned units are exhausted and cannot spawn-chain).",
+  },
+};
+
+function KeywordBadges({ keywords }: { keywords: readonly KeywordKey[] }) {
+  const [open, setOpen] = useState<KeywordKey | null>(null);
+  const active = open && keywords.includes(open) ? open : null;
+  if (keywords.length === 0) return null;
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: "0.3rem" }}>
+      <div style={ROW}>
+        {keywords.map((k) => {
+          const isOpen = active === k;
+          const info = KEYWORD_GLOSSARY[k];
+          return (
+            <button
+              key={k}
+              type="button"
+              className="badge badge--accent"
+              aria-expanded={isOpen}
+              aria-pressed={isOpen}
+              title={`${info.title}: ${info.rule} (click to ${isOpen ? "hide" : "show"} details)`}
+              onClick={() => setOpen((cur) => (cur === k ? null : k))}
+              style={{
+                cursor: "pointer",
+                border: isOpen ? "1px solid var(--accent)" : "1px solid transparent",
+                boxShadow: isOpen ? "0 0 0 1px var(--accent)" : undefined,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "0.22rem",
+              }}
+            >
+              <span>{k}</span>
+              <span aria-hidden style={{ fontSize: "0.7em", opacity: 0.75 }}>
+                {isOpen ? "▴" : "▾"}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      {active && (
+        <div
+          role="note"
+          style={{
+            padding: "0.38rem 0.55rem",
+            borderRadius: "var(--radius-sm)",
+            background: "var(--surface-subtle)",
+            border: "1px solid var(--border)",
+            borderLeft: "3px solid var(--accent)",
+            fontSize: "0.76rem",
+            lineHeight: 1.38,
+            display: "flex",
+            alignItems: "flex-start",
+            justifyContent: "space-between",
+            gap: "0.5rem",
+          }}
+        >
+          <span>
+            <strong style={{ color: "var(--text)" }}>{KEYWORD_GLOSSARY[active].title}:</strong>{" "}
+            <span style={{ color: "var(--text-muted)" }}>{KEYWORD_GLOSSARY[active].rule}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setOpen(null)}
+            aria-label="Close keyword description"
+            style={{
+              background: "none",
+              border: "none",
+              padding: "0 0.15rem",
+              cursor: "pointer",
+              color: "var(--text-muted)",
+              fontSize: "0.75rem",
+              lineHeight: 1,
+              flex: "0 0 auto",
+            }}
+          >
+            ✕
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
 
 export interface UnitInspectorCardProps {
   board: DecodedBoard;
-  /** The inspected cell; null shows a hint. */
+  /** The inspected cell; null shows `templateUnit` preview (if given) or a hint. */
   cell: number | null;
+  /** Optional buyable/roster unit preview shown when `cell === null`. */
+  templateUnit?: { unit: number; side: number } | null;
   pinned?: boolean;
   onUnpin?: () => void;
   /** Custom idle hint shown when no hex is inspected. */
@@ -402,9 +649,59 @@ function ThreatSummary({ board, cell, attackerSide }: { board: DecodedBoard; cel
   );
 }
 
-/** Rich inspector for any hex: empty, friendly or enemy, on any position. */
-export function UnitInspectorCard({ board, cell, pinned = false, onUnpin, hint, style }: UnitInspectorCardProps) {
+/** Rich inspector for any hex: empty, friendly or enemy, on any position, plus
+ *  an optional unit-template preview (e.g. hovering a Buy & spawn button). */
+export function UnitInspectorCard({
+  board,
+  cell,
+  templateUnit = null,
+  pinned = false,
+  onUnpin,
+  hint,
+  style,
+}: UnitInspectorCardProps) {
   if (cell === null || cell < 0 || cell >= board.spec.cells) {
+    if (cell === null && templateUnit) {
+      const def = UNITS[templateUnit.unit];
+      if (def) {
+        const side = templateUnit.side === 1 ? 1 : 0;
+        const keywords = KEYWORD_KEYS.filter((k) => def[k]);
+        return (
+          <div className="unit-inspector" style={style}>
+            <div style={{ ...ROW, justifyContent: "space-between" }}>
+              <div style={ROW}>
+                <UnitIcon unit={templateUnit.unit} color={SIDE_FILL[side]} size={18} />
+                <span style={{ fontWeight: 700 }}>
+                  {SIDE_NAME[side]} {def.name}
+                </span>
+                <span className="badge badge--muted" style={{ fontFamily: "var(--font-mono)" }}>
+                  {def.ch}
+                </span>
+              </div>
+              <span className="badge badge--accent">
+                {def.necromancer ? "leader" : `buy $${def.cost}`}
+              </span>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(72px, 1fr))", gap: "0.4rem 0.75rem" }}>
+              <Stat k="Defense">{def.defense}</Stat>
+              <Stat k="Attack">
+                {def.attack === "unsummon" ? (
+                  <span title="Unsummon: kills non-persistent units outright (back to reinforcements), 1 damage vs persistent">
+                    unsummon
+                  </span>
+                ) : (
+                  def.damage
+                )}
+              </Stat>
+              <Stat k="Speed">{def.speed}</Stat>
+              <Stat k="Range">{def.range}</Stat>
+              <Stat k="Cost / Rebate">{def.necromancer ? "—" : `$${def.cost} / $${def.rebate}`}</Stat>
+            </div>
+            <KeywordBadges keywords={keywords} />
+          </div>
+        );
+      }
+    }
     return (
       <div className="unit-inspector" style={{ ...style, ...MUTED, fontSize: "0.78rem", padding: "0.55rem 0.75rem" }}>
         {hint ?? "Hover a hex to inspect it; click to pin."}
@@ -477,7 +774,7 @@ export function UnitInspectorCard({ board, cell, pinned = false, onUnpin, hint, 
 
   const hp = remainingHp(c, p);
   const dmg = damageOf(p);
-  const keywords = (["necromancer", "flying", "lumbering", "persistent", "spawn"] as const).filter((k) => def[k]);
+  const keywords = KEYWORD_KEYS.filter((k) => def[k]);
   const isMover = board.winner === 0 && side === board.side;
   const attackPhase = board.phase === PHASE_ATTACK;
 
@@ -546,15 +843,7 @@ export function UnitInspectorCard({ board, cell, pinned = false, onUnpin, hint, 
           {def.necromancer ? "—" : `$${def.cost} / $${def.rebate}`}
         </Stat>
       </div>
-      {keywords.length > 0 && (
-        <div style={ROW}>
-          {keywords.map((k) => (
-            <span key={k} className="badge badge--accent">
-              {k}
-            </span>
-          ))}
-        </div>
-      )}
+      <KeywordBadges keywords={keywords} />
       {status.length > 0 && <div style={ROW}>{status}</div>}
       <div style={SECTION_TITLE}>Threatened by</div>
       <ThreatSummary board={board} cell={cell} attackerSide={1 - side} />

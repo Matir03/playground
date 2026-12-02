@@ -156,15 +156,25 @@ export interface PieceProps {
   grave?: boolean;
   /** Overlay compact speed + attack/defense stats directly on the hex. */
   showStats?: boolean;
+  /** Necromancer is under lethal threat: draws an always-visible pulsing red `!` check warning badge. */
+  lethal?: boolean;
   /** Hex radius it is drawn in (defaults to the board's). */
   r?: number;
 }
 
 /** One unit, drawn around (0, 0): side-coloured disc, chess-style unit icon,
  *  4 distinct action states (fresh, moved, attacked, exhausted/spawned),
- *  optional on-unit stats overlay, damage badge & pips when damaged, and a
- *  gold ring when holding a graveyard. */
-export const Piece = memo(function Piece({ cell, pstate, grave = false, showStats = false, r = HEX_R }: PieceProps) {
+ *  optional on-unit stats overlay, damage badge & pips when damaged, a gold
+ *  ring when holding a graveyard, and a pulsing `!` warning badge when a
+ *  necromancer faces lethal threat. */
+export const Piece = memo(function Piece({
+  cell,
+  pstate,
+  grave = false,
+  showStats = false,
+  lethal = false,
+  r = HEX_R,
+}: PieceProps) {
   const side = pieceSide(cell);
   const unit = pieceUnit(cell);
   const def = UNITS[unit];
@@ -195,93 +205,117 @@ export const Piece = memo(function Piece({ cell, pstate, grave = false, showStat
   const glyphY = showStats ? -2.8 : dmg > 0 && def.defense > 1 ? -1.8 : 0;
   const atkStr = def.attack === "unsummon" ? "*" : String(def.damage);
   const defVal = dmg > 0 ? hp : def.defense;
+  const showLethal = !!def.necromancer && lethal;
   return (
-    <g style={{ pointerEvents: "none" }} opacity={opacity}>
-      {grave && <circle r={rad + 3} fill="none" stroke={GRAVE_RING} strokeWidth={1.6} opacity={0.9} />}
-      <circle
-        r={rad}
-        fill={SIDE_FILL[side]}
-        stroke={ringStroke}
-        strokeWidth={ringWidth}
-        strokeDasharray={ringDash}
-      />
-      {def.necromancer && (exhausted || attacked || movedOnly) && (
-        <circle r={rad - 2.4} fill="none" stroke="#fff" strokeWidth={1.3} opacity={0.85} />
-      )}
-      <UnitGlyph unit={unit} color={SIDE_INK[side]} scale={glyphScale} y={glyphY} />
-      {!showStats &&
-        dmg > 0 &&
-        def.defense > 1 &&
-        Array.from({ length: def.defense }, (_, k) => (
-          <circle
-            key={k}
-            cx={-pipW / 2 + k * pipGap}
-            cy={rad - 3.2}
-            r={pipR}
-            fill={k < hp ? SIDE_INK[side] : "none"}
-            stroke={k < hp ? "none" : "#c0392b"}
-            strokeWidth={0.8}
-          />
-        ))}
-      {grave && (
-        <text x={0} y={-rad - 2.5} textAnchor="middle" fontSize={7} fill={GRAVE_RING}>
-          ♛
-        </text>
-      )}
-      {/* State corner pip: cyan = moved, red = attacked, emerald '+' = newly spawned (exhausted) */}
-      {movedOnly && (
-        <circle cx={rad - 1.5} cy={-rad + 1.5} r={3.2} fill="#38bdf8" stroke="#151921" strokeWidth={1} />
-      )}
-      {attacked && (
-        <circle cx={rad - 1.5} cy={-rad + 1.5} r={3.2} fill="#f87171" stroke="#151921" strokeWidth={1} />
-      )}
-      {exhausted && (
-        <g transform={`translate(${rad - 1.5},${-rad + 1.5})`}>
-          <circle r={4.2} fill="#10b981" stroke="#151921" strokeWidth={1} />
-          <text textAnchor="middle" dy="0.35em" fontSize={7.5} fontWeight={800} fill="#0b1218">
-            +
+    <g style={{ pointerEvents: "none" }}>
+      <g opacity={opacity}>
+        {grave && <circle r={rad + 3} fill="none" stroke={GRAVE_RING} strokeWidth={1.6} opacity={0.9} />}
+        <circle
+          r={rad}
+          fill={SIDE_FILL[side]}
+          stroke={ringStroke}
+          strokeWidth={ringWidth}
+          strokeDasharray={ringDash}
+        />
+        {def.necromancer && (exhausted || attacked || movedOnly) && (
+          <circle r={rad - 2.4} fill="none" stroke="#fff" strokeWidth={1.3} opacity={0.85} />
+        )}
+        <UnitGlyph unit={unit} color={SIDE_INK[side]} scale={glyphScale} y={glyphY} />
+        {!showStats &&
+          dmg > 0 &&
+          def.defense > 1 &&
+          Array.from({ length: def.defense }, (_, k) => (
+            <circle
+              key={k}
+              cx={-pipW / 2 + k * pipGap}
+              cy={rad - 3.2}
+              r={pipR}
+              fill={k < hp ? SIDE_INK[side] : "none"}
+              stroke={k < hp ? "none" : "#c0392b"}
+              strokeWidth={0.8}
+            />
+          ))}
+        {grave && (
+          <text x={0} y={-rad - 2.5} textAnchor="middle" fontSize={7} fill={GRAVE_RING}>
+            ♛
           </text>
-        </g>
-      )}
-      {dmg > 0 && (
-        <>
-          <circle cx={r - 10} cy={r - 11} r={6} fill="#c0392b" />
-          <text x={r - 10} y={r - 11} textAnchor="middle" dy="0.35em" fontSize={8} fontWeight={700} fill="#fff">
-            {dmg}
-          </text>
-        </>
-      )}
-      {/* Optional on-unit stats overlay: speed top-left + atk/def pill bottom */}
-      {showStats && (
+        )}
+        {/* State corner pip: cyan = moved, red = attacked, emerald '+' = newly spawned (exhausted) */}
+        {movedOnly && (
+          <circle cx={rad - 1.5} cy={-rad + 1.5} r={3.2} fill="#38bdf8" stroke="#151921" strokeWidth={1} />
+        )}
+        {attacked && (
+          <circle cx={rad - 1.5} cy={-rad + 1.5} r={3.2} fill="#f87171" stroke="#151921" strokeWidth={1} />
+        )}
+        {exhausted && (
+          <g transform={`translate(${rad - 1.5},${-rad + 1.5})`}>
+            <circle r={4.2} fill="#10b981" stroke="#151921" strokeWidth={1} />
+            <text textAnchor="middle" dy="0.35em" fontSize={7.5} fontWeight={800} fill="#0b1218">
+              +
+            </text>
+          </g>
+        )}
+        {dmg > 0 && (
+          <>
+            <circle cx={r - 10} cy={r - 11} r={6} fill="#c0392b" />
+            <text x={r - 10} y={r - 11} textAnchor="middle" dy="0.35em" fontSize={8} fontWeight={700} fill="#fff">
+              {dmg}
+            </text>
+          </>
+        )}
+        {/* Optional on-unit stats overlay: speed top-left + atk/def pill bottom */}
+        {showStats && (
+          <g>
+            <text
+              x={-rad + 1}
+              y={showLethal ? -1.5 : -rad + 3.5}
+              textAnchor="start"
+              fontSize={6.5}
+              fontWeight={800}
+              fill="#7dd3fc"
+              stroke="#11151b"
+              strokeWidth={2}
+              paintOrder="stroke"
+            >
+              s{def.speed}
+            </text>
+            <rect
+              x={-11.5}
+              y={rad - 9.5}
+              width={23}
+              height={9.5}
+              rx={3}
+              fill="rgba(14,18,24,0.9)"
+              stroke="rgba(255,255,255,0.18)"
+              strokeWidth={0.7}
+            />
+            <text x={0} y={rad - 4.7} textAnchor="middle" dy="0.34em" fontSize={6.8} fontWeight={800}>
+              <tspan fill="#fda4af">{atkStr}</tspan>
+              <tspan fill="#64748b">/</tspan>
+              <tspan fill={dmg > 0 ? "#fbbf24" : "#86efac"}>{defVal}</tspan>
+            </text>
+          </g>
+        )}
+      </g>
+      {/* Always-visible pulsing red '!' check warning badge on a Necromancer in lethal danger */}
+      {showLethal && (
         <g>
-          <text
-            x={-rad + 1}
-            y={-rad + 3.5}
-            textAnchor="start"
-            fontSize={6.5}
-            fontWeight={800}
-            fill="#7dd3fc"
-            stroke="#11151b"
-            strokeWidth={2}
-            paintOrder="stroke"
-          >
-            s{def.speed}
-          </text>
-          <rect
-            x={-11.5}
-            y={rad - 9.5}
-            width={23}
-            height={9.5}
-            rx={3}
-            fill="rgba(14,18,24,0.9)"
-            stroke="rgba(255,255,255,0.18)"
-            strokeWidth={0.7}
-          />
-          <text x={0} y={rad - 4.7} textAnchor="middle" dy="0.34em" fontSize={6.8} fontWeight={800}>
-            <tspan fill="#fda4af">{atkStr}</tspan>
-            <tspan fill="#64748b">/</tspan>
-            <tspan fill={dmg > 0 ? "#fbbf24" : "#86efac"}>{defVal}</tspan>
-          </text>
+          <circle r={rad + 1.8} fill="none" stroke="#ef4444" strokeWidth={2}>
+            <animate attributeName="r" values={`${rad + 1.2};${rad + 4.4};${rad + 1.2}`} dur="1.15s" repeatCount="indefinite" />
+            <animate attributeName="opacity" values="0.95;0.2;0.95" dur="1.15s" repeatCount="indefinite" />
+          </circle>
+          <g transform={`translate(${-rad + 1.5},${-rad + 1.5})`}>
+            <circle r={5.4} fill="#ef4444" opacity={0.65}>
+              <animate attributeName="r" values="5.2;8.6;5.2" dur="1.15s" repeatCount="indefinite" />
+              <animate attributeName="opacity" values="0.7;0;0.7" dur="1.15s" repeatCount="indefinite" />
+            </circle>
+            <circle r={5.4} fill="#dc2626" stroke="#11151b" strokeWidth={1.2}>
+              <animate attributeName="fill" values="#dc2626;#ef4444;#dc2626" dur="1.15s" repeatCount="indefinite" />
+            </circle>
+            <text textAnchor="middle" dy="0.36em" fontSize={8.5} fontWeight={900} fill="#ffffff">
+              !
+            </text>
+          </g>
         </g>
       )}
     </g>
@@ -751,13 +785,18 @@ export const TurnBoard = memo(function TurnBoard(props: TurnBoardProps) {
             ))}
         </g>
 
-        {cells.map((i) =>
-          d.cells[i] !== 0 ? (
+        {cells.map((i) => {
+          if (d.cells[i] === 0) return null;
+          const isLethal =
+            d.winner === 0 &&
+            ((summary?.sides[0].necroCell === i && !!summary.sides[0].necroThreats?.lethal) ||
+              (summary?.sides[1].necroCell === i && !!summary.sides[1].necroThreats?.lethal));
+          return (
             <g key={`p${i}`} transform={at(i)}>
-              <Piece cell={d.cells[i]} pstate={d.pstate[i]} grave={spec.isGraveyard[i]} />
+              <Piece cell={d.cells[i]} pstate={d.pstate[i]} grave={spec.isGraveyard[i]} lethal={isLethal} />
             </g>
-          ) : null,
-        )}
+          );
+        })}
 
         {threatOverlay?.necro != null && (
           <g transform={at(threatOverlay.necro)} pointerEvents="none">

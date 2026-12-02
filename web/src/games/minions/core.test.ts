@@ -21,20 +21,24 @@ import {
   bytesToHex,
   canAttackPiece,
   canMovePiece,
+  canSwapUnits,
   damageOf,
   decodeBoard,
   decodeGameState,
   detectBoardSize,
   encodeBoard,
   encodeCell,
+  futureAttackTargets,
   getBoardSpec,
   hexToBytes,
+  minimalMovementAttackOrigin,
   moveTargets,
   pieceSide,
   pieceUnit,
   removeUnitActionFromTurn,
   remainingHp,
   ringTargets,
+  shortestMovePath,
   spawnCells,
   stateBytes,
   summarizeBoard,
@@ -713,4 +717,165 @@ test("removeUnitActionFromTurn: removes latest attack before move, handles move-
 
   // Unacted cell returns null.
   assert.equal(removeUnitActionFromTurn(seq, 99), null);
+});
+
+// ── UX movement / attack / swap helpers ─────────────────────────────────────
+
+test("shortestMovePath: speed, detour around enemies, friend passability, flying, spent, bounds", () => {
+  // Open board: Warg (speed 3) at a0 -> d0 takes 3 hex-adjacent steps.
+  const open = mk(7, [["a0", 0, W]]);
+  const p = shortestMovePath(open, c7("a0"), c7("d0"));
+  assert.deepEqual(p, [c7("a0"), c7("b0"), c7("c0"), c7("d0")]);
+  assert.equal(shortestMovePath(open, c7("a0"), c7("e0")), null, "beyond speed 3");
+  assert.equal(shortestMovePath(open, c7("a0"), c7("a0")), null, "same cell");
+  assert.equal(shortestMovePath(open, c7("b0"), c7("c0")), null, "empty origin");
+  assert.equal(shortestMovePath(open, -1, c7("b0")), null, "out of bounds");
+  assert.equal(shortestMovePath(open, c7("a0"), 99), null, "out of bounds dest");
+
+  // Enemy at b0 forces a 3-step detour a0 -> a1 -> b1 -> c0 for a Warg, and blocks a Serpent (speed 2) from c0.
+  const detourW = mk(7, [["a0", 0, W], ["b0", 1, Z]]);
+  const dp = shortestMovePath(detourW, c7("a0"), c7("c0"));
+  assert.deepEqual(dp, [c7("a0"), c7("a1"), c7("b1"), c7("c0")]);
+  assert.equal(shortestMovePath(detourW, c7("a0"), c7("d0")), null, "detour to d0 needs 4 steps > speed 3");
+  assert.equal(shortestMovePath(detourW, c7("a0"), c7("b0")), null, "destination occupied by enemy");
+  const detourR = mk(7, [["a0", 0, R], ["b0", 1, Z]]);
+  assert.equal(shortestMovePath(detourR, c7("a0"), c7("c0")), null, "serpent speed 2 cannot make 3-step detour");
+
+  // Friends are passable intermediate hexes, but not valid destinations.
+  const friends = mk(7, [["a0", 0, W], ["b0", 0, Z], ["c0", 0, Z]]);
+  assert.deepEqual(shortestMovePath(friends, c7("a0"), c7("d0")), [c7("a0"), c7("b0"), c7("c0"), c7("d0")]);
+  assert.equal(shortestMovePath(friends, c7("a0"), c7("b0")), null, "destination occupied by friend");
+
+  // Spent units return null unless ignoreSpent is set.
+  const spent = mk(7, [["a0", 0, W, MOVED]]);
+  assert.equal(shortestMovePath(spent, c7("a0"), c7("b0")), null);
+  assert.deepEqual(shortestMovePath(spent, c7("a0"), c7("b0"), { ignoreSpent: true }), [c7("a0"), c7("b0")]);
+
+  // Flying passes over enemy walls to an empty destination.
+  const g = UNITS[G];
+  const origSpeed = g.speed;
+  g.speed = 2;
+  try {
+    const wall = mk(7, [["a0", 0, G], ["b0", 1, Z], ["a1", 1, Z]]);
+    const fp = shortestMovePath(wall, c7("a0"), c7("c0"));
+    assert.deepEqual(fp, [c7("a0"), c7("b0"), c7("c0")]);
+    assert.equal(shortestMovePath(wall, c7("a0"), c7("b0")), null, "flyer still needs empty destination");
+  } finally {
+    g.speed = origSpeed;
+  }
+
+  // 10x10 sanity check.
+  const b10 = mk(10, [["h7", 0, R]]);
+  const s10 = getBoardSpec(10);
+  const p10 = shortestMovePath(b10, s10.parseCell("h7")!, s10.parseCell("j7")!);
+  assert.deepEqual(p10, [s10.parseCell("h7")!, s10.parseCell("i7")!, s10.parseCell("j7")!]);
+});
+
+test("minimalMovementAttackOrigin: minimum steps, blockers, lumbering, spent, immediate targets", () => {
+  // Warg (speed 3, range 1) at a0, enemy at d0 (dist 3): minimum-step origin is c0 (2 steps).
+  const d1 = mk(7, [["a0", 0, W], ["d0", 1, Z]]);
+  assert.equal(minimalMovementAttackOrigin(d1, c7("a0"), c7("d0")), c7("c0"));
+
+  // Enemy at e0 (dist 4): Warg must move all 3 steps to d0.
+  const d2 = mk(7, [["a0", 0, W], ["e0", 1, Z]]);
+  assert.equal(minimalMovementAttackOrigin(d2, c7("a0"), c7("e0")), c7("d0"));
+
+  // Enemy at f0 (dist 5): unreachable (speed 3 + range 1 = 4).
+  const d3 = mk(7, [["a0", 0, W], ["f0", 1, Z]]);
+  assert.equal(minimalMovementAttackOrigin(d3, c7("a0"), c7("f0")), null);
+
+  // Enemy already adjacent at b0: still finds a 1-step move destination (a1) within range 1 of b0.
+  const adj = mk(7, [["a0", 0, W], ["b0", 1, Z]]);
+  assert.equal(minimalMovementAttackOrigin(adj, c7("a0"), c7("b0")), c7("a1"));
+
+  // Detour: enemy at b0 blocks straight line to d0; Warg detours a0->a1->b1->c0 (3 steps) to reach c0 adjacent to d0.
+  const det = mk(7, [["a0", 0, W], ["b0", 1, Z], ["d0", 1, K]]);
+  assert.equal(minimalMovementAttackOrigin(det, c7("a0"), c7("d0")), c7("c0"));
+
+  // Lumbering units (Zombie) cannot move and then attack.
+  const lum = mk(7, [["a0", 0, Z], ["c0", 1, Z]]);
+  assert.equal(minimalMovementAttackOrigin(lum, c7("a0"), c7("c0")), null);
+
+  // Friendly target returns null.
+  const friendly = mk(7, [["a0", 0, W], ["c0", 0, Z]]);
+  assert.equal(minimalMovementAttackOrigin(friendly, c7("a0"), c7("c0")), null);
+
+  // Spent units return null unless ignoreSpent.
+  const spent = mk(7, [["a0", 0, R, MOVED], ["c0", 1, Z]]);
+  assert.equal(minimalMovementAttackOrigin(spent, c7("a0"), c7("c0")), null);
+  assert.equal(minimalMovementAttackOrigin(spent, c7("a0"), c7("c0"), { ignoreSpent: true }), c7("b0"));
+
+  // Boxed in completely -> null.
+  const boxed = mk(7, [["a0", 0, W], ["b0", 1, Z], ["a1", 1, Z], ["c0", 1, K]]);
+  assert.equal(minimalMovementAttackOrigin(boxed, c7("a0"), c7("c0")), null);
+});
+
+test("futureAttackTargets: excludes immediate targets, respects lumbering, blockers and spent", () => {
+  // Serpent (speed 2, range 1) at a0:
+  // - a1: immediate enemy (excluded from futureAttackTargets, included in attackTargets)
+  // - c0: dist 2 -> reachable via b0 in 1 step (included)
+  // - c1: dist 3 -> reachable via a0->b0->b1 in 2 steps (included)
+  // - d0: dist 3 behind enemy at c0 -> blocked (excluded)
+  // - e0: dist 4 -> too far (excluded)
+  // - a2: friendly (excluded)
+  const d = mk(7, [
+    ["a0", 0, R],
+    ["a2", 0, Z],
+    ["a1", 1, Z],
+    ["c0", 1, K],
+    ["c1", 1, G],
+    ["d0", 1, W],
+    ["e0", 1, W],
+  ]);
+  assert.deepEqual(attackTargets(d, c7("a0")), [c7("a1")]);
+  assert.deepEqual(futureAttackTargets(d, c7("a0")), sorted([c7("c0"), c7("c1")]));
+  // Every future target has a valid minimalMovementAttackOrigin.
+  for (const t of futureAttackTargets(d, c7("a0"))) {
+    assert.ok(minimalMovementAttackOrigin(d, c7("a0"), t) !== null);
+  }
+  assert.equal(minimalMovementAttackOrigin(d, c7("a0"), c7("d0")), null, "c0 blocks reaching d0");
+
+  // Lumbering Zombie has no future attack targets.
+  const lum = mk(7, [["a0", 0, Z], ["b0", 1, Z], ["c0", 1, K]]);
+  assert.deepEqual(futureAttackTargets(lum, c7("a0")), []);
+
+  // Spent Serpent has no future attack targets unless ignoreSpent.
+  const spent = mk(7, [["a0", 0, R, MOVED], ["c0", 1, K]]);
+  assert.deepEqual(futureAttackTargets(spent, c7("a0")), []);
+  assert.deepEqual(futureAttackTargets(spent, c7("a0"), { ignoreSpent: true }), [c7("c0")]);
+});
+
+test("canSwapUnits: symmetric reachability, speed mismatch, blockers, spent, sides", () => {
+  // Adjacent movable friendlies (Zombie + Necromancer) can swap.
+  const adj = mk(7, [["a0", 0, Z], ["b0", 0, NEC]]);
+  assert.equal(canSwapUnits(adj, c7("a0"), c7("b0")), true);
+  assert.equal(canSwapUnits(adj, c7("b0"), c7("a0")), true);
+  assert.equal(canSwapUnits(adj, c7("a0"), c7("a0")), false, "cannot swap with self");
+
+  // Speed asymmetry: Warg (3) at a0 and Zombie (1) at c0 (dist 2): Warg reaches c0, Zombie cannot reach a0.
+  const asym = mk(7, [["a0", 0, W], ["c0", 0, Z]]);
+  assert.equal(canSwapUnits(asym, c7("a0"), c7("c0")), false);
+
+  // Both speed >= 2: Warg (3) at a0 and Serpent (2) at c0 (dist 2): valid 2-unit cycle.
+  const sym = mk(7, [["a0", 0, W], ["c0", 0, R]]);
+  assert.equal(canSwapUnits(sym, c7("a0"), c7("c0")), true);
+
+  // Blocked between them: enemy at b0 blocks Serpent (speed 2) from detouring to a0 (3 steps), so false.
+  const blocked = mk(7, [["a0", 0, W], ["c0", 0, R], ["b0", 1, Z]]);
+  assert.equal(canSwapUnits(blocked, c7("a0"), c7("c0")), false);
+
+  // Two Wargs (speed 3) CAN detour around a single enemy at b0 (a0->a1->b1->c0 is 3 steps each way)!
+  const wargDetour = mk(7, [["a0", 0, W], ["c0", 0, W], ["b0", 1, Z]]);
+  assert.equal(canSwapUnits(wargDetour, c7("a0"), c7("c0")), true);
+
+  // Spent units (moved / attacked / exhausted) cannot swap.
+  assert.equal(canSwapUnits(mk(7, [["a0", 0, Z, MOVED], ["b0", 0, NEC]]), c7("a0"), c7("b0")), false);
+  assert.equal(canSwapUnits(mk(7, [["a0", 0, Z], ["b0", 0, NEC, ATTACKED]]), c7("a0"), c7("b0")), false);
+  assert.equal(canSwapUnits(mk(7, [["a0", 0, Z, EXHAUSTED], ["b0", 0, NEC]]), c7("a0"), c7("b0")), false);
+
+  // Enemies or empty cells or out-of-bounds cannot swap.
+  assert.equal(canSwapUnits(mk(7, [["a0", 0, Z], ["b0", 1, Z]]), c7("a0"), c7("b0")), false);
+  assert.equal(canSwapUnits(mk(7, [["a0", 0, Z]]), c7("a0"), c7("b0")), false);
+  assert.equal(canSwapUnits(adj, -1, c7("b0")), false);
+  assert.equal(canSwapUnits(adj, c7("a0"), 99), false);
 });
