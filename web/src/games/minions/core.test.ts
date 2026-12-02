@@ -32,6 +32,7 @@ import {
   moveTargets,
   pieceSide,
   pieceUnit,
+  removeUnitActionFromTurn,
   remainingHp,
   ringTargets,
   spawnCells,
@@ -683,4 +684,33 @@ test("applyStagedSpawns: buy+spawn preview, turn-0 guard, no spawn-chaining, and
   assert.deepEqual(rec.droppedCells, [c0]);
   assert.equal(rec.applied.length, 1, "buy stays staged; only invalidated spawn is dropped");
   assert.equal(rec.board.reinforcements[0][0], 1, "unit safely returned to reinforcements");
+});
+
+test("removeUnitActionFromTurn: removes latest attack before move, handles move-only and cycles", () => {
+  const m1 = new Uint8Array([0, 10, 11]); // unit A moves 10 -> 11
+  const m2 = new Uint8Array([0, 20, 21]); // unit B moves 20 -> 21
+  const a1 = new Uint8Array([1, 11, 12]); // unit A attacks 12 from 11
+  const cyc = new Uint8Array([5, 30, 31, 32]); // 3-cycle
+  const seq = [m1, m2, a1, cyc];
+
+  // Right-clicking unit A at 11 removes its attack first, keeping m1, m2, cyc.
+  const r1 = removeUnitActionFromTurn(seq, 11);
+  if (!r1) throw new Error("expected r1");
+  assert.equal(r1.removedIndex, 2);
+  assert.deepEqual(r1.keep, [m1, m2, cyc]);
+
+  // Right-clicking unit A at 11 again removes its move m1, keeping m2 and cyc.
+  const r2 = removeUnitActionFromTurn(r1.keep, 11);
+  if (!r2) throw new Error("expected r2");
+  assert.equal(r2.removedIndex, 0);
+  assert.deepEqual(r2.keep, [m2, cyc]);
+
+  // Right-clicking any unit in the cycle removes the cycle.
+  const r3 = removeUnitActionFromTurn(seq, 31);
+  if (!r3) throw new Error("expected r3");
+  assert.equal(r3.removedIndex, 3);
+  assert.deepEqual(r3.keep, [m1, m2, a1]);
+
+  // Unacted cell returns null.
+  assert.equal(removeUnitActionFromTurn(seq, 99), null);
 });

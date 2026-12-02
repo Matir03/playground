@@ -726,3 +726,35 @@ export function applyStagedSpawns(base: DecodedBoard, ops: readonly StagedSpawnO
   }
   return { board, applied, stagedCells, droppedCells };
 }
+
+/** Find and remove the most recent attack-phase action performed by the unit
+ *  currently sitting at `targetCell` within the current turn's move payloads.
+ *  Returns the remaining move payloads (in order) and the removed index, or
+ *  `null` if no action in `turnMoves` corresponds to `targetCell`. */
+export function removeUnitActionFromTurn(
+  turnMoves: readonly Uint8Array[],
+  targetCell: number,
+): { keep: Uint8Array[]; removedIndex: number } | null {
+  for (let i = turnMoves.length - 1; i >= 0; i--) {
+    const m = turnMoves[i];
+    if (m.length === 0) continue;
+    const tag = m[0];
+    // Attack(from, target): unit at `from` attacked without moving.
+    if (tag === 1 && m.length >= 3 && m[1] === targetCell) {
+      return { keep: [...turnMoves.slice(0, i), ...turnMoves.slice(i + 1)], removedIndex: i };
+    }
+    // Move(from, to): unit moved into `to`.
+    if (tag === 0 && m.length >= 3 && m[2] === targetCell) {
+      return { keep: [...turnMoves.slice(0, i), ...turnMoves.slice(i + 1)], removedIndex: i };
+    }
+    // Cycle(c0, c1, ..., ck-1): every listed cell rotated simultaneously.
+    if (tag === 5 && m.length >= 3) {
+      for (let k = 1; k < m.length; k++) {
+        if (m[k] === targetCell) {
+          return { keep: [...turnMoves.slice(0, i), ...turnMoves.slice(i + 1)], removedIndex: i };
+        }
+      }
+    }
+  }
+  return null;
+}

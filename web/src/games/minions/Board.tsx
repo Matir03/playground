@@ -79,11 +79,15 @@ import {
   decodeGameState,
   getBoardSpec,
   graveyardsHeld,
+  hasAttacked,
+  hasMoved,
   hexToBytes,
+  isExhausted,
   moveTargets,
   netWorth,
   pieceSide,
   pieceUnit,
+  removeUnitActionFromTurn,
   ringTargets,
   spawnCells,
   summarizeBoard,
@@ -91,7 +95,7 @@ import {
 } from "./boardModel";
 import { diffPositions, type PositionDiff } from "./diff";
 import { marksOf } from "./turnLabels";
-import { Piece } from "./TurnBoard";
+import { Piece, UnitIcon } from "./TurnBoard";
 import { EconomyHud, TurnBreakdownCard, UnitInspectorCard, VariantBadge } from "./InspectorHud";
 import {
   AnalysisTree,
@@ -488,6 +492,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
   const [showDiff, setShowDiff] = useState(true);
   const [showThreats, setShowThreats] = useState(false);
   const [showSpawns, setShowSpawns] = useState(false);
+  const [showStats, setShowStats] = useState(false);
 
   /** Suspends the engine seat without leaving analysis or losing the record.
    *  An in-flight search is aborted too, or "pause" would only take effect
@@ -1733,6 +1738,117 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     }
     act(new Uint8Array([2, u]));
   };
+
+  /** Right-click a specific acted friendly unit (or staged spawn) to undo its
+   *  most recent action this turn without undoing other units' moves. Returns
+   *  true when an undo was handled (suppressing inspector pin). */
+  const undoUnitAt = useStableCallback((i: number): boolean => {
+    if (!canAct || !d || !baseD) return false;
+    // 1. Staged spawn on this hex: unstage cleanly back into reinforcements.
+    if (implicitPhase && stagedPreview.stagedCells.has(i)) {
+      setStagedSpawns((prev) => {
+        const idx = prev.findIndex((op) => op.kind === "spawn" && op.cell === i);
+        return idx < 0 ? prev : [...prev.slice(0, idx), ...prev.slice(idx + 1)];
+      });
+      setSelected(null);
+      return true;
+    }
+    // 2. Acted friendly unit on baseD: replay this turn without its latest action.
+    const c = baseD.cells[i];
+    if (c === 0 || pieceSide(c) !== baseD.side) return false;
+    const p = baseD.pstate[i];
+    if (!hasMoved(p) && !hasAttacked(p)) return false;
+
+    if (compose) {
+      const c0 = composeRef.current;
+      if (!c0 || busyRef.current) return false;
+      const res = removeUnitActionFromTurn(c0.moves, i);
+      if (!res) return false;
+      setSelected(null);
+      setRing([]);
+      setError(null);
+      setBusy(true);
+      void (async () => {
+        try {
+          const h = await client.newGame(create(NewGameRequestSchema, { gameId: GameId.MINIONS, initialState: c0.start }));
+          let st = c0.start;
+          const applied: Uint8Array[] = [];
+          for (const payload of res.keep) {
+            try {
+              st = await client.applyMove(
+                create(ApplyMoveRequestSchema, {
+                  handle: h,
+                  move: create(MoveSchema, { gameId: GameId.MINIONS, payload }),
+                }),
+              );
+              applied.push(payload);
+            } catch {
+              // Skip downstream moves that depended on the undone action.
+            }
+          }
+          if (unmounted.current) return;
+          setCompose((cur) => (cur && cur.handle === c0.handle ? { ...cur, handle: h, state: st, moves: applied } : cur));
+        } catch (err) {
+          if (!unmounted.current) setError(errText(err));
+        } finally {
+          setBusy(false);
+        }
+      })();
+      return true;
+    }
+
+    const h0 = histRef.current;
+    if (!h0 || !atTip || busyRef.current) return false;
+    const startId = H.turnStart(h0, h0.current, turnInfo);
+    if (startId === h0.current) return false;
+    const path = H.path(h0, h0.current);
+    const startIdx = path.findIndex((n) => n.id === startId);
+    if (startIdx < 0 || startIdx >= path.length - 1) return false;
+    const turnNodes = path.slice(startIdx + 1);
+    const turnMoves = turnNodes.map((n) => n.move).filter((m): m is Uint8Array => m !== null);
+    const res = removeUnitActionFromTurn(turnMoves, i);
+    if (!res) return false;
+    const firstTurnChildId = turnNodes[0].id;
+    const gseq = gameSeq.current;
+    setSelected(null);
+    setRing([]);
+    setError(null);
+    setBusy(true);
+    void (async () => {
+      try {
+        const h = await ensureAt(startId);
+        if (!h || staleGame(gseq, null)) return;
+        const baseHist = H.drop(h0, firstTurnChildId);
+        let curHist = baseHist;
+        let parentId = startId;
+        for (const payload of res.keep) {
+          try {
+            const next = await client.applyMove(
+              create(ApplyMoveRequestSchema, {
+                handle: h,
+                move: create(MoveSchema, { gameId: GameId.MINIONS, payload }),
+              }),
+            );
+            if (unmounted.current || staleGame(gseq, h)) return;
+            curHist = H.pushAt(curHist, parentId, payload, next);
+            parentId = curHist.current;
+          } catch {
+            // Skip any later move that depended on the undone unit's action.
+          }
+        }
+        if (unmounted.current || staleGame(gseq, h)) return;
+        handleAt.current = curHist.current;
+        commitHist(curHist);
+        invalidateView();
+        dropAnalysis();
+      } catch (err) {
+        if (!unmounted.current) setError(errText(err));
+      } finally {
+        setBusy(false);
+      }
+    })();
+    return true;
+  });
   /** Stop the engine seat's search in flight and forget it was started, so
    *  the seat searches afresh once it may play again. */
   const stopEngine = useCallback(() => {
@@ -1840,6 +1956,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     { key: "g", description: "Toggle coordinates", group: "Live Play", handler: () => setShowCoords((v) => !v) },
     { key: "t", description: "Toggle enemy threats", group: "Live Play", handler: () => setShowThreats((v) => !v) },
     { key: "s", description: "Toggle spawn zones", group: "Live Play", handler: () => setShowSpawns((v) => !v) },
+    { key: "i", description: "Toggle on-unit stats overlay", group: "Live Play", handler: () => setShowStats((v) => !v) },
     {
       key: "Escape",
       description: ringMode ? "Cancel the cyclic move" : "Clear the selection",
@@ -2105,6 +2222,14 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
                 >
                   Spawns{kbdHint("s")}
                 </button>
+                <button
+                  type="button"
+                  {...pill(showStats)}
+                  onClick={() => setShowStats((v) => !v)}
+                  title="overlay speed and attack/defense stats on units (i)"
+                >
+                  Stats{kbdHint("i")}
+                </button>
               </span>
             </div>
 
@@ -2120,9 +2245,11 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
               ringMode={ringMode}
               selected={selected}
               onCell={onCell}
+              onRightClickCell={undoUnitAt}
               coords={showCoords}
               threats={showThreats}
               spawns={showSpawns}
+              showStats={showStats}
               control={control}
               gameOver={!boardLive && state != null && !walk && !compose ? outcomeLabel(state.outcome) : null}
               inspectStore={inspectStore}
@@ -2233,10 +2360,18 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
                             setSpawnUnit(spawnUnit === u ? null : u);
                           }}
                           disabled={!canAct || d.turn === 0 || held === 0}
-                          style={{ flex: 1, justifyContent: "flex-start", padding: "0.18rem 0.5rem" }}
+                          style={{ flex: 1, justifyContent: "space-between", padding: "0.18rem 0.5rem" }}
                           aria-pressed={spawnUnit === u}
                         >
-                          {def.name} ×{held}
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                            <UnitIcon unit={u} color={SIDE_FILL[me]} size={15} />
+                            <span>
+                              {def.name} ×{held}
+                            </span>
+                          </span>
+                          <span style={{ fontSize: "0.7rem", color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
+                            {def.damage}/{def.defense} s{def.speed}
+                          </span>
                         </button>
                       </div>
                     );
@@ -2688,9 +2823,12 @@ interface BoardViewProps {
   selected: number | null;
   /** A click that may play; false hands it to the inspector. Stable identity. */
   onCell: (i: number) => boolean;
+  /** Right-click on a hex: true when it undid a unit's action; false falls back to pinning. */
+  onRightClickCell: (i: number) => boolean;
   coords: boolean;
   threats: boolean;
   spawns: boolean;
+  showStats: boolean;
   /** Aux hex-control channel to tint, 0..1 per cell. */
   control: { values: number[]; rgb: string } | null;
   /** Drawn over the board when the game is over. */
@@ -2707,7 +2845,7 @@ interface BoardViewProps {
  *  engine's turn, in history or in a variation): hover inspects; a click that
  *  does not play (or right-click / Alt+click) pins; Esc unpins. */
 const BoardView = memo(function BoardView(p: BoardViewProps) {
-  const { d, onCell, inspectStore } = p;
+  const { d, onCell, onRightClickCell, inspectStore } = p;
   const spec = d.spec;
   const { hovered, pinned } = useSyncExternalStore(inspectStore.subscribe, inspectStore.getSnapshot);
   useShortcuts([
@@ -2792,7 +2930,7 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
                   †
                 </text>
               )}
-              {c !== 0 && <Piece cell={c} pstate={d.pstate[i]} grave={grave} />}
+              {c !== 0 && <Piece cell={c} pstate={d.pstate[i]} grave={grave} showStats={p.showStats} />}
               {p.stagedCells.has(i) && (
                 <circle r={spec.R - 6} fill="none" stroke={SPAWN} strokeWidth={2} strokeDasharray="3 2.5" opacity={0.95} />
               )}
@@ -2820,7 +2958,7 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
         )}
       </>
     );
-  }, [d, spec, cells, at, p.spawnSet, p.stagedCells, p.selected, p.attackSet, p.moveSet, p.ring, p.ringMode, p.ringNext, p.control, p.threats, p.spawns]);
+  }, [d, spec, cells, at, p.spawnSet, p.stagedCells, p.selected, p.attackSet, p.moveSet, p.ring, p.ringMode, p.ringNext, p.control, p.threats, p.spawns, p.showStats]);
 
   // What changed since the comparison position.
   const diffLayer = useMemo(() => {
@@ -2914,7 +3052,20 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
       <g>
         {cells.map((i) => {
           const c = d.cells[i];
+          const pstate = d.pstate[i];
           const what = c ? `${pieceSide(c) === 0 ? "Yellow" : "Blue"} ${UNITS[pieceUnit(c)].name}` : "empty";
+          const actState =
+            c === 0
+              ? ""
+              : p.stagedCells.has(i)
+                ? " · staged spawn (right-click to return)"
+                : isExhausted(pstate)
+                  ? " · exhausted (spawned)"
+                  : hasAttacked(pstate)
+                    ? " · attacked (right-click to undo)"
+                    : hasMoved(pstate)
+                      ? " · moved (right-click to undo)"
+                      : "";
           return (
             <polygon
               key={i}
@@ -2926,16 +3077,16 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
               onClick={(e) => click(i, e)}
               onContextMenu={(e) => {
                 e.preventDefault();
-                togglePin(i);
+                if (!onRightClickCell(i)) togglePin(i);
               }}
             >
-              <title>{`${spec.cellName(i)} · ${what}${spec.isGraveyard[i] ? " · graveyard" : ""}`}</title>
+              <title>{`${spec.cellName(i)} · ${what}${actState}${spec.isGraveyard[i] ? " · graveyard" : ""}`}</title>
             </polygon>
           );
         })}
       </g>
     ),
-    [cells, d, spec, at, click, togglePin, inspectStore],
+    [cells, d, p.stagedCells, spec, at, click, togglePin, onRightClickCell, inspectStore],
   );
 
   return (
@@ -3009,7 +3160,7 @@ const LiveUnitInspector = memo(function LiveUnitInspector({
       cell={inspected}
       pinned={pinned !== null}
       onUnpin={() => inspectStore.setPinned(null)}
-      hint={`Hover any hex to inspect · ${canAct ? "click to play, " : "click, "}right-click or Alt+click to pin · Esc unpins`}
+      hint={`Hover any hex to inspect · ${canAct ? "right-click acted unit to undo · " : ""}Alt+click to pin · Esc unpins`}
       style={{ padding: "0.55rem 0.75rem", maxHeight: 245, overflowY: "auto" }}
     />
   );

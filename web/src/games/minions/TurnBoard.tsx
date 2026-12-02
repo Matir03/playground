@@ -62,6 +62,89 @@ type HeadKind = "move" | "attack" | "hl" | "trail";
 const HEAD_COLOR: Record<HeadKind, string> = { move: MOVE, attack: ATTACK, hl: HL, trail: TRAIL };
 type HeadIds = Record<HeadKind, string>;
 
+// ── Unit Icons (chess-style silhouettes) ────────────────────────────────────
+
+/** Crisp chess-piece-style vector silhouette for each of the 6 Minions units,
+ *  drawn on a centered -10..10 coordinate box (usable inside hexes & buttons). */
+export function UnitIcon({ unit, color, size = 16 }: { unit: number; color: string; size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="-10 -10 20 20"
+      aria-hidden
+      style={{ display: "inline-block", verticalAlign: "middle", flex: "0 0 auto" }}
+    >
+      <UnitGlyph unit={unit} color={color} scale={1} />
+    </svg>
+  );
+}
+
+function UnitGlyph({ unit, color, scale = 1, y = 0 }: { unit: number; color: string; scale?: number; y?: number }) {
+  const tf = y !== 0 || scale !== 1 ? `translate(0,${y}) scale(${scale})` : undefined;
+  switch (unit) {
+    case 0: // Necromancer — crowned hooded lich (King silhouette)
+      return (
+        <g transform={tf} fill={color}>
+          {/* 3-point crown */}
+          <path d="M-5.2 -3.6 L-6.2 -7.6 L-2.4 -5.4 L0 -8.8 L2.4 -5.4 L6.2 -7.6 L5.2 -3.6 Z" />
+          {/* Hooded head & robe base */}
+          <path d="M-4.6 -2.6 C-5.4 0.4 -6.6 3.8 -7.2 7.4 L7.2 7.4 C6.6 3.8 5.4 0.4 4.6 -2.6 Z" />
+          {/* Eye slits cutout feel */}
+          <circle cx={-1.9} cy={0.2} r={1.05} fill="#181d25" opacity={0.85} />
+          <circle cx={1.9} cy={0.2} r={1.05} fill="#181d25" opacity={0.85} />
+          <rect x={-7.8} y={6.6} width={15.6} height={1.8} rx={0.9} />
+        </g>
+      );
+    case 1: // Zombie — sturdy shambling pawn silhouette
+      return (
+        <g transform={tf} fill={color}>
+          <circle cx={0} cy={-4.6} r={3.2} />
+          <path d="M-3.4 -1.2 C-4.8 0.2 -5.2 2.4 -4.6 5.2 L-6.6 7.8 L6.6 7.8 L4.6 5.2 C5.2 2.4 4.8 0.2 3.4 -1.2 Z" />
+          <rect x={-7.2} y={6.6} width={14.4} height={1.8} rx={0.9} />
+        </g>
+      );
+    case 2: // Skeleton — winged striker (spread wings + bone spear crest)
+      return (
+        <g transform={tf} fill={color}>
+          {/* Left & right bat/bone wings */}
+          <path d="M-1.5 -1.5 C-4.5 -5.8 -8.6 -6.6 -9.2 -2.6 C-7.4 -2.2 -6.2 -0.6 -6.8 1.6 C-4.8 0.6 -3.2 1.2 -2 2.8 Z" />
+          <path d="M1.5 -1.5 C4.5 -5.8 8.6 -6.6 9.2 -2.6 C7.4 -2.2 6.2 -0.6 6.8 1.6 C4.8 0.6 3.2 1.2 2 2.8 Z" />
+          {/* Center skull & torso */}
+          <circle cx={0} cy={-4.2} r={2.8} />
+          <path d="M-2.2 -1.2 L2.2 -1.2 L3.4 7.6 L-3.4 7.6 Z" />
+          <circle cx={-1} cy={-4.4} r={0.75} fill="#181d25" opacity={0.85} />
+          <circle cx={1} cy={-4.4} r={0.75} fill="#181d25" opacity={0.85} />
+        </g>
+      );
+    case 3: // Serpent — coiled striking cobra
+      return (
+        <g transform={tf} fill={color}>
+          <path d="M2.2 -7.8 C5.8 -7.8 7.2 -4.8 5.2 -2.4 C3.4 -0.4 -1.6 -0.8 -2.8 1.2 C-3.8 2.8 -1.4 4.2 2.2 4.2 C5.2 4.2 6.8 5.4 6.6 7.4 L-6.8 7.4 C-7.2 4.2 -4.8 2.4 -1.4 2.2 C-5.4 1.6 -6.8 -1.4 -4.6 -4.0 C-2.6 -6.2 0.2 -5.0 1.6 -5.8 C0.4 -6.8 0.8 -7.8 2.2 -7.8 Z" />
+          <circle cx={3.6} cy={-5.4} r={0.85} fill="#181d25" opacity={0.85} />
+        </g>
+      );
+    case 4: // Warg — fierce wolf/hound head (Knight silhouette)
+      return (
+        <g transform={tf} fill={color}>
+          <path d="M-5.8 7.6 L-4.8 -1.8 L-6.4 -7.8 L-2.2 -4.8 L1.2 -7.6 L2.4 -3.8 L7.6 -1.2 L6.8 1.8 L2.6 2.0 L4.6 7.6 Z" />
+          <circle cx={1.4} cy={-1.8} r={0.95} fill="#181d25" opacity={0.85} />
+          <rect x={-6.8} y={6.6} width={13.2} height={1.7} rx={0.85} />
+        </g>
+      );
+    case 5: // Ghost — floating spectral wraith with scalloped hem
+      return (
+        <g transform={tf} fill={color}>
+          <path d="M0 -8.2 C4.6 -8.2 6.8 -4.8 6.8 -0.4 L6.8 7.4 L4.2 5.2 L1.8 7.6 L0 5.4 L-1.8 7.6 L-4.2 5.2 L-6.8 7.4 L-6.8 -0.4 C-6.8 -4.8 -4.6 -8.2 0 -8.2 Z" />
+          <circle cx={-2.2} cy={-2.0} r={1.25} fill="#181d25" opacity={0.88} />
+          <circle cx={2.2} cy={-2.0} r={1.25} fill="#181d25" opacity={0.88} />
+        </g>
+      );
+    default:
+      return null;
+  }
+}
+
 // ── Piece ───────────────────────────────────────────────────────────────────
 
 export interface PieceProps {
@@ -71,37 +154,63 @@ export interface PieceProps {
   pstate: number;
   /** Standing on a graveyard: draws the gold ring. */
   grave?: boolean;
+  /** Overlay compact speed + attack/defense stats directly on the hex. */
+  showStats?: boolean;
   /** Hex radius it is drawn in (defaults to the board's). */
   r?: number;
 }
 
-/** One unit, drawn around (0, 0): side-coloured disc, unit letter, HP pips,
- *  damage badge, spent styling and a gold ring when it holds a graveyard. */
-export const Piece = memo(function Piece({ cell, pstate, grave = false, r = HEX_R }: PieceProps) {
+/** One unit, drawn around (0, 0): side-coloured disc, chess-style unit icon,
+ *  4 distinct action states (fresh, moved, attacked, exhausted/spawned),
+ *  optional on-unit stats overlay, damage badge & pips when damaged, and a
+ *  gold ring when holding a graveyard. */
+export const Piece = memo(function Piece({ cell, pstate, grave = false, showStats = false, r = HEX_R }: PieceProps) {
   const side = pieceSide(cell);
-  const def = UNITS[pieceUnit(cell)];
+  const unit = pieceUnit(cell);
+  const def = UNITS[unit];
   if (!def || side > 1) return null;
   const dmg = damageOf(pstate);
   const hp = remainingHp(cell, pstate);
-  const spent = isExhausted(pstate) || (hasMoved(pstate) && hasAttacked(pstate));
+  const exhausted = isExhausted(pstate);
+  const attacked = !exhausted && hasAttacked(pstate);
+  const movedOnly = !exhausted && !attacked && hasMoved(pstate);
+  const lumberDone = movedOnly && def.lumbering;
+  const opacity = exhausted ? 0.52 : attacked ? 0.58 : lumberDone ? 0.74 : movedOnly ? 0.94 : 1;
   const rad = r - 8;
   const pipR = def.defense > 4 ? 1.15 : 1.5;
   const pipGap = def.defense > 4 ? 3 : 4.2;
   const pipW = (def.defense - 1) * pipGap;
+  const ringStroke = exhausted
+    ? "#34d399"
+    : attacked
+      ? "#f87171"
+      : movedOnly
+        ? "#38bdf8"
+        : def.necromancer
+          ? "#fff"
+          : "rgba(0,0,0,0.35)";
+  const ringWidth = exhausted || attacked || movedOnly ? 2.1 : def.necromancer ? 2.5 : 1;
+  const ringDash = exhausted ? "2 2.2" : attacked ? "3.5 2" : movedOnly ? "4.5 2.2" : undefined;
+  const glyphScale = showStats ? 0.72 : dmg > 0 && def.defense > 1 ? 0.86 : 0.98;
+  const glyphY = showStats ? -2.8 : dmg > 0 && def.defense > 1 ? -1.8 : 0;
+  const atkStr = def.attack === "unsummon" ? "*" : String(def.damage);
+  const defVal = dmg > 0 ? hp : def.defense;
   return (
-    <g style={{ pointerEvents: "none" }} opacity={spent ? 0.6 : 1}>
+    <g style={{ pointerEvents: "none" }} opacity={opacity}>
       {grave && <circle r={rad + 3} fill="none" stroke={GRAVE_RING} strokeWidth={1.6} opacity={0.9} />}
       <circle
         r={rad}
         fill={SIDE_FILL[side]}
-        stroke={def.necromancer ? "#fff" : "rgba(0,0,0,0.35)"}
-        strokeWidth={def.necromancer ? 2.5 : 1}
-        strokeDasharray={spent ? "3 2" : undefined}
+        stroke={ringStroke}
+        strokeWidth={ringWidth}
+        strokeDasharray={ringDash}
       />
-      <text textAnchor="middle" dy="0.35em" y={dmg > 0 && def.defense > 1 ? -1.5 : 0} fontSize={12} fontWeight={700} fill={SIDE_INK[side]}>
-        {def.ch}
-      </text>
-      {dmg > 0 &&
+      {def.necromancer && (exhausted || attacked || movedOnly) && (
+        <circle r={rad - 2.4} fill="none" stroke="#fff" strokeWidth={1.3} opacity={0.85} />
+      )}
+      <UnitGlyph unit={unit} color={SIDE_INK[side]} scale={glyphScale} y={glyphY} />
+      {!showStats &&
+        dmg > 0 &&
         def.defense > 1 &&
         Array.from({ length: def.defense }, (_, k) => (
           <circle
@@ -119,6 +228,21 @@ export const Piece = memo(function Piece({ cell, pstate, grave = false, r = HEX_
           ♛
         </text>
       )}
+      {/* State corner pip: cyan = moved, red = attacked, emerald '+' = newly spawned (exhausted) */}
+      {movedOnly && (
+        <circle cx={rad - 1.5} cy={-rad + 1.5} r={3.2} fill="#38bdf8" stroke="#151921" strokeWidth={1} />
+      )}
+      {attacked && (
+        <circle cx={rad - 1.5} cy={-rad + 1.5} r={3.2} fill="#f87171" stroke="#151921" strokeWidth={1} />
+      )}
+      {exhausted && (
+        <g transform={`translate(${rad - 1.5},${-rad + 1.5})`}>
+          <circle r={4.2} fill="#10b981" stroke="#151921" strokeWidth={1} />
+          <text textAnchor="middle" dy="0.35em" fontSize={7.5} fontWeight={800} fill="#0b1218">
+            +
+          </text>
+        </g>
+      )}
       {dmg > 0 && (
         <>
           <circle cx={r - 10} cy={r - 11} r={6} fill="#c0392b" />
@@ -126,6 +250,39 @@ export const Piece = memo(function Piece({ cell, pstate, grave = false, r = HEX_
             {dmg}
           </text>
         </>
+      )}
+      {/* Optional on-unit stats overlay: speed top-left + atk/def pill bottom */}
+      {showStats && (
+        <g>
+          <text
+            x={-rad + 1}
+            y={-rad + 3.5}
+            textAnchor="start"
+            fontSize={6.5}
+            fontWeight={800}
+            fill="#7dd3fc"
+            stroke="#11151b"
+            strokeWidth={2}
+            paintOrder="stroke"
+          >
+            s{def.speed}
+          </text>
+          <rect
+            x={-11.5}
+            y={rad - 9.5}
+            width={23}
+            height={9.5}
+            rx={3}
+            fill="rgba(14,18,24,0.9)"
+            stroke="rgba(255,255,255,0.18)"
+            strokeWidth={0.7}
+          />
+          <text x={0} y={rad - 4.7} textAnchor="middle" dy="0.34em" fontSize={6.8} fontWeight={800}>
+            <tspan fill="#fda4af">{atkStr}</tspan>
+            <tspan fill="#64748b">/</tspan>
+            <tspan fill={dmg > 0 ? "#fbbf24" : "#86efac"}>{defVal}</tspan>
+          </text>
+        </g>
       )}
     </g>
   );
