@@ -1,4 +1,4 @@
 [submodule "minions"]
-	path = minions
-	url = git@github.com:goldenratio1618/minions.git
+	path = minions-python
+	url = git@github.com:Matir03/minions-python.git
 	branch = playground-ui

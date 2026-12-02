@@ -8,6 +8,7 @@ BOARD=7
 NET_SPEC=""
 ENGINE_BIN=""
 N1=400
+N1_SET=0
 INFLIGHT=16
 UI_PORT=8000
 ENGINE_PORT=7105
@@ -16,6 +17,8 @@ WEB_PORT=5173
 START_WEB=0
 START_ENGINE=1
 CPU_ONLY=0
+
+BOARD10_PHASE4_SPEC_PREFIX="pw=12/0.5:quickp:t1x=bp=16+rp=0.25+rl=2+take=1+dc=4+cth=1+tsa=0.0008+tsb=0.0001+cpool=1+cpcs=2.5+cpew=0.035+cpburst=16+cpbscreen=4+cpbmin=2+cpdmin=48+e1n=0.025+e1nc=1+e1nstrict=1+pd=1+kws=1+csplit=1+t2ec=1+t2kr=1+pdc=256+mut=0.5+mf=1+mgt=1.5+vpnoinh=1+mutd=0+c=0.75+ews=1:vprior=100"
 
 usage() {
   cat <<'EOF'
@@ -28,7 +31,7 @@ Options:
   --board 7|10           Board variant (default: 7)
   --net <dir|spec>       Lattice net dir or player spec (auto-detected if omitted)
   --bin <path>           Path to minions-engine binary (auto-detected if omitted)
-  --n1 <visits>          Default Tier-1 visits per turn (default: 400)
+  --n1 <visits>          Default Tier-1 visits per turn (default: 400 on 7x7, 800 on 10x10)
   --inflight <n>         Tier-1 visits in flight (default: 16)
   --port <port>          Minions UI HTTP port (default: 8000)
   --engine-port <port>   minions-engine gRPC-Web port (default: 7105)
@@ -46,7 +49,7 @@ while [[ $# -gt 0 ]]; do
     --board) BOARD="$2"; shift 2 ;;
     --net) NET_SPEC="$2"; shift 2 ;;
     --bin) ENGINE_BIN="$2"; shift 2 ;;
-    --n1) N1="$2"; shift 2 ;;
+    --n1) N1="$2"; N1_SET=1; shift 2 ;;
     --inflight) INFLIGHT="$2"; shift 2 ;;
     --port) UI_PORT="$2"; shift 2 ;;
     --engine-port) ENGINE_PORT="$2"; shift 2 ;;
@@ -65,6 +68,24 @@ if [[ "$BOARD" != "7" && "$BOARD" != "10" ]]; then
   exit 2
 fi
 
+if [[ "$BOARD" == "10" && "$N1_SET" == "0" ]]; then
+  N1=800
+fi
+
+export LATTICE_CUDA_GRAPH=1 \
+  LATTICE_SPAWN_INHERIT=1 \
+  STEPS_DP_REALIZE=1 \
+  LATTICE_EVICT=1 \
+  STEPS_INC=1 \
+  LATTICE_ONE_STREAM=1 \
+  LATTICE_HS_CACHE=1 \
+  LATTICE_SINK_TRUNKS=0 \
+  STEPS_HANDOFF_BUDGET=64 \
+  STEPS_FATE_DISPROVE=1 \
+  STEPS_LEGAL=1 \
+  STEPS_EXACT_MEMO=1 \
+  MIMALLOC_PURGE_DELAY=500
+
 if [[ "$CPU_ONLY" == "1" ]]; then
   export CUDA_VISIBLE_DEVICES=""
 fi
@@ -81,6 +102,7 @@ detect_binary() {
   fi
   if [[ "$BOARD" == "10" ]]; then
     for cand in \
+      "$ROOT/data/models/minions/board10/bin/minions-engine.cycle" \
       "$ROOT/target-board10/release/minions-engine" \
       "$ROOT/target-board10/debug/minions-engine" \
       "$ROOT/data/models/minions/board10/bin/minions-engine"; do
@@ -108,10 +130,20 @@ detect_net() {
     return
   fi
   if [[ "$BOARD" == "10" ]]; then
+    if [[ -f "$ROOT/data/models/minions/board10/champion" ]]; then
+      local champ champ_dir
+      champ="$(tr -d '[:space:]' < "$ROOT/data/models/minions/board10/champion")"
+      champ="${champ#gen}"
+      champ_dir="$ROOT/data/models/minions/board10/nets/gen${champ}"
+      if [[ -f "$champ_dir/tier1.onnx" ]]; then
+        echo "${BOARD10_PHASE4_SPEC_PREFIX}:${champ_dir}"
+        return
+      fi
+    fi
     local latest
     latest="$(find "$ROOT/data/models/minions/board10/nets" -maxdepth 1 -type d -name 'gen*' 2>/dev/null | sort -V | tail -n 1 || true)"
     if [[ -n "$latest" && -f "$latest/tier1.onnx" ]]; then
-      echo "$latest"
+      echo "${BOARD10_PHASE4_SPEC_PREFIX}:${latest}"
       return
     fi
   else
@@ -221,7 +253,7 @@ export MINIONS_DATA_DIR="${MINIONS_DATA_DIR:-${ROOT}/data/minions-ui}"
 mkdir -p "$MINIONS_DATA_DIR"
 export MINIONS_PLAYGROUND_ENGINE_URL="http://127.0.0.1:${LATTICE_PORT}"
 export MINIONS_PLAYGROUND_WEB_URL="http://127.0.0.1:${WEB_PORT}"
-export PYTHONPATH="${ROOT}/minions${PYTHONPATH:+:${PYTHONPATH}}"
+export PYTHONPATH="${ROOT}/minions-python${PYTHONPATH:+:${PYTHONPATH}}"
 
 echo ""
 echo "================================================================"
