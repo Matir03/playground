@@ -70,9 +70,10 @@ import { LatticePanel } from "./LatticePanel";
 import { DEFAULT_N } from "./size";
 import {
   type DecodedBoard,
+  type StagedSpawnOp,
   PHASE_ATTACK,
+  applyStagedSpawns,
   attackTargets,
-  bytesToHex,
   canMovePiece,
   decodeBoard,
   decodeGameState,
@@ -409,16 +410,6 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     const raw = getUrlParam("state")?.trim() ?? "";
     return /^[0-9a-fA-F]{266}$|^[0-9a-fA-F]{470}$/.test(raw) ? raw : null;
   }, []);
-  const minionsUiHref = useMemo(() => {
-    const base = (import.meta.env?.VITE_MINIONS_UI_URL ?? "http://127.0.0.1:8000").replace(/\/$/, "");
-    let linkState = state;
-    if (hist && state) {
-      const startId = H.turnStart(hist, hist.current, turnInfo);
-      linkState = H.node(hist, startId)?.state ?? state;
-    }
-    const hex = linkState ? bytesToHex(linkState.payload) : deepLinkStateHex;
-    return hex ? `${base}/playground?state=${encodeURIComponent(hex)}` : `${base}/playground`;
-  }, [hist, state, deepLinkStateHex]);
   // The lattice player's searches (engine started with --lattice-net): shown
   // whenever that engine answers, unless hidden.
   const [latticeAvail, setLatticeAvail] = useState(false);
@@ -478,13 +469,19 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
    *  older tree could land last and overwrite the newer one. */
   const sessionBusy = useRef(false);
 
-  /** Attack phase: the selected piece. Spawn phase: the unit picked to place. */
+  /** Attack phase: the selected piece. Spawn staging: the unit picked to place. */
   const [selected, setSelected] = useState<number | null>(null);
   // Cyclic-move mode: the units picked so far, in ring order (each moves to
   // the next one's cell, the last to the first's).
   const [ringMode, setRingMode] = useState(false);
   const [ring, setRing] = useState<number[]>([]);
   const [spawnUnit, setSpawnUnit] = useState<number | null>(null);
+  /** Commit-space spawn-phase actions staged while the engine stays in attack phase.
+   *  Applied automatically after attack moves when `End turn` commits the turn. */
+  const [stagedSpawns, setStagedSpawns] = useState<StagedSpawnOp[]>([]);
+  const stagedSpawnsRef = useRef<StagedSpawnOp[]>([]);
+  stagedSpawnsRef.current = stagedSpawns;
+  const [undoKinds, setUndoKinds] = useState<Array<"engine" | "staged">>([]);
 
   // Board overlays.
   const [showCoords, setShowCoords] = useState(false);
@@ -1050,8 +1047,27 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
       const h = await ensureAt(parentId);
       if (!h || staleGame(gseq, null)) return;
       let cur = st;
-      for (let i = 0; i < 3 && cur.outcome === Outcome.IN_PROGRESS && turnInfo(cur).side === side0; i++) {
-        const payload = new Uint8Array([4]);
+      // Commit any valid staged spawn ops before closing out the turn.
+      const stagedPayloads = ((): Uint8Array[] => {
+        const dec = safeDecode(st);
+        if (!dec || dec.phase !== PHASE_ATTACK || dec.turn === 0) return [];
+        return applyStagedSpawns(dec, stagedSpawnsRef.current).applied.map((op) =>
+          op.kind === "buy" ? new Uint8Array([2, op.unit]) : new Uint8Array([3, op.unit, op.cell]),
+        );
+      })();
+      setStagedSpawns([]);
+      setUndoKinds([]);
+      const seq: Uint8Array[] = [];
+      if (cur.outcome === Outcome.IN_PROGRESS && turnInfo(cur).side === side0) {
+        const dec = safeDecode(cur);
+        if (dec && dec.phase === PHASE_ATTACK && dec.turn >= 1) {
+          seq.push(new Uint8Array([4]), ...stagedPayloads, new Uint8Array([4]));
+        } else {
+          seq.push(new Uint8Array([4]));
+        }
+      }
+      for (const payload of seq) {
+        if (cur.outcome !== Outcome.IN_PROGRESS || turnInfo(cur).side !== side0) break;
         const next = await client.applyMove(
           create(ApplyMoveRequestSchema, { handle: h, move: create(MoveSchema, { gameId: GameId.MINIONS, payload }) }),
         );
@@ -1078,7 +1094,52 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
   // on the real one is the point of analysis mode: you see the position the
   // numbers describe.
   const shownState = compose?.state ?? walk?.at.state ?? state;
-  const d = useMemo(() => safeDecode(shownState), [shownState]);
+  const baseD = useMemo(() => safeDecode(shownState), [shownState]);
+
+  const inProgress = state?.outcome === Outcome.IN_PROGRESS;
+  const humanTurn = !!state && inProgress && seatOf(state) === "human" && !busy && !thinking;
+  /** Whether the position on the board is still being played. */
+  const boardLive = compose ? compose.state.outcome === Outcome.IN_PROGRESS : inProgress;
+  /** Implicit-phase commit-space staging is active while the human (or compose)
+   *  is in attack phase on turn >= 1: buys and spawns stage on top of the live
+   *  attack-phase board and commit atomically on `End turn`. */
+  const implicitPhase =
+    !!baseD &&
+    boardLive &&
+    baseD.winner === 0 &&
+    baseD.phase === PHASE_ATTACK &&
+    baseD.turn >= 1 &&
+    (compose ? true : !walk && !!state && seatOf(state) === "human");
+
+  const stageKey = compose
+    ? `c:${compose.start.ply}`
+    : walk
+      ? `w:${walk.line.length}`
+      : baseD
+        ? `${gameSeq.current}:${baseD.turn}:${baseD.side}:${hist?.root ?? 0}`
+        : "";
+  useEffect(() => {
+    setStagedSpawns([]);
+    setUndoKinds([]);
+    setSpawnUnit(null);
+    setSelected(null);
+  }, [stageKey]);
+
+  const stagedPreview = useMemo(
+    () =>
+      baseD && implicitPhase
+        ? applyStagedSpawns(baseD, stagedSpawns)
+        : { board: baseD, applied: [] as StagedSpawnOp[], stagedCells: new Set<number>(), droppedCells: [] as number[] },
+    [baseD, implicitPhase, stagedSpawns],
+  );
+  // Prune any staged spawn that was invalidated by a subsequent attack-phase move.
+  useEffect(() => {
+    if (implicitPhase && stagedPreview.droppedCells.length > 0) {
+      setStagedSpawns(stagedPreview.applied);
+    }
+  }, [implicitPhase, stagedPreview.droppedCells.length, stagedPreview.applied]);
+
+  const d = stagedPreview.board;
   const summary = useMemo(() => (d ? summarizeBoard(d) : null), [d]);
 
   /** Aux for whatever position is on the board; none for a turn being composed,
@@ -1348,20 +1409,18 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
 
   // ── playing on the board ──────────────────────────────────────────────────
 
-  const inProgress = state?.outcome === Outcome.IN_PROGRESS;
-  const humanTurn = !!state && inProgress && seatOf(state) === "human" && !busy && !thinking;
-  /** Whether the position on the board is still being played. */
-  const boardLive = compose ? compose.state.outcome === Outcome.IN_PROGRESS : inProgress;
   /** Board clicks play: into the composed turn while composing, and into the
    *  game on a human's turn -- but not while a variation is on the board, which
    *  is not the position the game is in. */
-  const canAct = (compose ? boardLive && !busy : humanTurn && !walk) && !!d;
+  const canAct = (compose ? boardLive && !busy : humanTurn && !walk) && !!d && !!baseD;
   const act = (payload: Uint8Array) => void (compose ? composeMove(payload) : sendMove(payload));
+  const opToBytes = (op: StagedSpawnOp): Uint8Array =>
+    op.kind === "buy" ? new Uint8Array([2, op.unit]) : new Uint8Array([3, op.unit, op.cell]);
 
   /** Take back the last action of the turn being played -- never past the
    *  turn's start, so only before "end turn" hands it over. */
   const curNode = hist ? H.node(hist, hist.current) : undefined;
-  const canUndo =
+  const engineCanUndo =
     !!hist &&
     !!curNode &&
     curNode.parent !== null &&
@@ -1372,17 +1431,28 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     !H.isBoundary(hist, hist.current, turnInfo) &&
     state != null &&
     seatOf(state) === "human";
+  const hasStagedUndo = implicitPhase && !busy && !compose && stagedPreview.applied.length > 0;
+  const canUndo = engineCanUndo || hasStagedUndo;
   const undo = useCallback(() => {
+    if (!canUndo) return;
+    const lastKind = undoKinds[undoKinds.length - 1];
+    if (hasStagedUndo && (lastKind === "staged" || !engineCanUndo)) {
+      setStagedSpawns((prev) => prev.slice(0, -1));
+      setUndoKinds((prev) => prev.slice(0, -1));
+      setSelected(null);
+      return;
+    }
     const h = histRef.current;
-    if (!h || !canUndo || !curNode || curNode.parent === null) return;
+    if (!h || !engineCanUndo || !curNode || curNode.parent === null) return;
     const after = H.drop(h, curNode.id);
     if (handleAt.current !== null && !after.nodes.has(handleAt.current)) handleAt.current = null;
     commitHist(after);
     invalidateView();
+    setUndoKinds((prev) => (prev.length > 0 ? prev.slice(0, -1) : prev));
     setSelected(null);
     setSpawnUnit(null);
     setRing([]);
-  }, [canUndo, curNode, commitHist, invalidateView]);
+  }, [canUndo, undoKinds, hasStagedUndo, engineCanUndo, curNode, commitHist, invalidateView]);
 
   /** Take back whole turns: to the start of the human's turn being played,
    *  or (at a turn's start) of their previous turn, dropping the engine's
@@ -1420,6 +1490,8 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     commitHist(after);
     invalidateView();
     dropAnalysis();
+    setStagedSpawns([]);
+    setUndoKinds([]);
     setSelected(null);
     setSpawnUnit(null);
     setRing([]);
@@ -1456,58 +1528,61 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
   );
 
   // Highlights for the current selection.
+  // Movement/attacks/cycles run on `baseD` (attack-phase state) so staged
+  // spawns never block attack-phase moves; spawn hexes run on `d` (preview).
   const moveSet = useMemo(
     () =>
-      new Set(d && selected != null && d.phase === PHASE_ATTACK && canMovePiece(d, selected) ? moveTargets(d, selected) : []),
-    [d, selected],
+      new Set(baseD && selected != null && baseD.phase === PHASE_ATTACK && canMovePiece(baseD, selected) ? moveTargets(baseD, selected) : []),
+    [baseD, selected],
   );
   const attackSet = useMemo(
-    () => new Set(d && selected != null && d.phase === PHASE_ATTACK ? attackTargets(d, selected) : []),
-    [d, selected],
+    () => new Set(baseD && selected != null && baseD.phase === PHASE_ATTACK ? attackTargets(baseD, selected) : []),
+    [baseD, selected],
   );
   const slotOf = (u: number) => BUYABLE.indexOf(u);
   const spawnHeld = d && spawnUnit != null ? (d.reinforcements[d.side][slotOf(spawnUnit)] ?? 0) : 0;
+  const canPlaceSpawn = !!d && !!baseD && (implicitPhase || baseD.phase !== PHASE_ATTACK) && d.turn >= 1;
   const spawnSet = useMemo(
-    () => new Set(d && d.phase !== PHASE_ATTACK && spawnUnit != null && spawnHeld > 0 ? spawnCells(d, d.side) : []),
-    [d, spawnUnit, spawnHeld],
+    () => new Set(d && canPlaceSpawn && spawnUnit != null && spawnHeld > 0 ? spawnCells(d, d.side) : []),
+    [d, canPlaceSpawn, spawnUnit, spawnHeld],
   );
 
-  // The spawn-phase unit picker resets whenever the phase or side changes, or
-  // when the last copy of the picked unit has been placed.
-  useEffect(() => {
-    setSpawnUnit(null);
-    setSelected(null);
-  }, [d?.phase, d?.side]);
+  // Clear picked unit when the last copy of it has been placed.
   useEffect(() => {
     if (spawnUnit != null && spawnHeld === 0) setSpawnUnit(null);
   }, [spawnUnit, spawnHeld]);
 
   /** The cells that extend (or close) the ring being built. */
   const ringNext = useMemo(() => {
-    if (!d || !ringMode || d.phase !== PHASE_ATTACK) return new Set<number>();
+    if (!baseD || !ringMode || baseD.phase !== PHASE_ATTACK) return new Set<number>();
     if (ring.length === 0) {
       const out = new Set<number>();
-      for (let i = 0; i < d.spec.cells; i++) if (d.cells[i] !== 0 && pieceSide(d.cells[i]) === d.side && canMovePiece(d, i)) out.add(i);
+      for (let i = 0; i < baseD.spec.cells; i++) {
+        if (baseD.cells[i] !== 0 && pieceSide(baseD.cells[i]) === baseD.side && canMovePiece(baseD, i)) out.add(i);
+      }
       return out;
     }
-    return new Set(ringTargets(d, ring[ring.length - 1]).filter((i) => !ring.includes(i) || (i === ring[0] && ring.length >= 2)));
-  }, [d, ringMode, ring]);
+    return new Set(ringTargets(baseD, ring[ring.length - 1]).filter((i) => !ring.includes(i) || (i === ring[0] && ring.length >= 2)));
+  }, [baseD, ringMode, ring]);
   useEffect(() => {
     // A position change (a move played, undone, or browsed) ends the ring.
     setRing([]);
   }, [shownState]);
   const toggleRing = useCallback(() => {
     setRing([]);
+    setSpawnUnit(null);
+    setSelected(null);
     setRingMode((v) => !v);
   }, []);
 
   /** A board click. True when it played or selected something; false leaves
    *  the click to the inspector (which pins the hex). */
   const onCell = useStableCallback((i: number): boolean => {
-    if (!canAct || !d) return false;
-    if (d.phase === PHASE_ATTACK && ringMode) {
+    if (!canAct || !d || !baseD) return false;
+    if (baseD.phase === PHASE_ATTACK && ringMode) {
       if (!ringNext.has(i)) return false;
       if (ring.length >= 2 && i === ring[0]) {
+        setUndoKinds((prev) => [...prev, "engine"]);
         act(new Uint8Array([5, ...ring]));
         leaveRing();
         return true;
@@ -1515,32 +1590,149 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
       setRing([...ring, i]);
       return true;
     }
-    if (d.phase === PHASE_ATTACK) {
+    // Staged or live spawn placement takes priority when a reinforcement unit is picked.
+    if (spawnUnit != null && spawnSet.has(i)) {
+      if (implicitPhase) {
+        setStagedSpawns((prev) => [...prev, { kind: "spawn", unit: spawnUnit, cell: i }]);
+        setUndoKinds((prev) => [...prev, "staged"]);
+        setSelected(null);
+      } else {
+        act(new Uint8Array([3, spawnUnit, i]));
+      }
+      return true;
+    }
+    if (baseD.phase === PHASE_ATTACK) {
       if (selected != null && moveSet.has(i)) {
+        setUndoKinds((prev) => [...prev, "engine"]);
         act(new Uint8Array([0, selected, i]));
         return true;
       }
       if (selected != null && attackSet.has(i)) {
+        setUndoKinds((prev) => [...prev, "engine"]);
         act(new Uint8Array([1, selected, i]));
         return true;
       }
-      const c = d.cells[i];
-      if (c !== 0 && pieceSide(c) === d.side) {
+      // Clicking a staged spawn hex (when not moving/attacking onto it) returns it to reinforcements.
+      if (implicitPhase && stagedPreview.stagedCells.has(i)) {
+        setStagedSpawns((prev) => {
+          const idx = prev.findIndex((op) => op.kind === "spawn" && op.cell === i);
+          return idx < 0 ? prev : [...prev.slice(0, idx), ...prev.slice(idx + 1)];
+        });
+        setSelected(null);
+        return true;
+      }
+      const c = baseD.cells[i];
+      if (c !== 0 && pieceSide(c) === baseD.side) {
+        setSpawnUnit(null);
         setSelected(selected === i ? null : i);
         return true;
       }
       setSelected(null);
+      setSpawnUnit(null);
       return false;
-    }
-    if (spawnUnit != null && spawnSet.has(i)) {
-      act(new Uint8Array([3, spawnUnit, i]));
-      return true;
     }
     return false;
   });
 
-  const endPhase = () => act(new Uint8Array([4]));
-  const buy = (u: number) => act(new Uint8Array([2, u]));
+  /** End the whole turn: transitions attack -> spawn, commits all valid staged
+   *  buy/spawn ops in order, and ends the spawn phase atomically. */
+  const endPhase = useStableCallback(async () => {
+    if (!canAct || !baseD) return;
+    if (compose) {
+      const c0 = composeRef.current;
+      if (!c0 || busyRef.current) return;
+      const seq: Uint8Array[] =
+        baseD.phase === PHASE_ATTACK && baseD.turn >= 1
+          ? [new Uint8Array([4]), ...stagedPreview.applied.map(opToBytes), new Uint8Array([4])]
+          : [new Uint8Array([4])];
+      setStagedSpawns([]);
+      setUndoKinds([]);
+      setSpawnUnit(null);
+      setSelected(null);
+      setError(null);
+      setBusy(true);
+      try {
+        let cur = c0.state;
+        const added: Uint8Array[] = [];
+        for (const payload of seq) {
+          cur = await client.applyMove(
+            create(ApplyMoveRequestSchema, {
+              handle: c0.handle,
+              move: create(MoveSchema, { gameId: GameId.MINIONS, payload }),
+            }),
+          );
+          added.push(payload);
+          if (cur.outcome !== Outcome.IN_PROGRESS || turnInfo(cur).side !== baseD.side) break;
+        }
+        if (unmounted.current) return;
+        setCompose((prev) => (prev && prev.handle === c0.handle ? { ...prev, state: cur, moves: [...prev.moves, ...added] } : prev));
+      } catch (err) {
+        if (!unmounted.current) setError(errText(err));
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+    if (baseD.turn === 0 || baseD.phase !== PHASE_ATTACK) {
+      setStagedSpawns([]);
+      setUndoKinds([]);
+      setSpawnUnit(null);
+      setSelected(null);
+      void sendMove(new Uint8Array([4]));
+      return;
+    }
+    const h0 = histRef.current;
+    if (!h0 || busyRef.current) return;
+    let parentId = h0.current;
+    let gen = navGen.current;
+    const gseq = gameSeq.current;
+    const seq: Uint8Array[] = [new Uint8Array([4]), ...stagedPreview.applied.map(opToBytes), new Uint8Array([4])];
+    setStagedSpawns([]);
+    setUndoKinds([]);
+    setSpawnUnit(null);
+    setSelected(null);
+    leaveRing();
+    setError(null);
+    setBusy(true);
+    try {
+      const h = await ensureAt(parentId);
+      if (!h || staleGame(gseq, null)) return;
+      let cur = h0.nodes.get(parentId)?.state;
+      for (const payload of seq) {
+        const next = await client.applyMove(
+          create(ApplyMoveRequestSchema, {
+            handle: h,
+            move: create(MoveSchema, { gameId: GameId.MINIONS, payload }),
+          }),
+        );
+        if (unmounted.current || staleGame(gseq, h)) return;
+        const r = record(parentId, payload, next, gen, h);
+        if (!r) return;
+        parentId = r.id;
+        if (r.followed) gen = navGen.current;
+        cur = next;
+        if (cur.outcome !== Outcome.IN_PROGRESS || turnInfo(cur).side !== baseD.side) break;
+      }
+    } catch (e) {
+      if (!unmounted.current) setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  });
+
+  const buy = (u: number) => {
+    if (!canAct || !d || !baseD || d.turn === 0) return;
+    if (implicitPhase) {
+      if (d.money[d.side] < UNITS[u].cost) return;
+      setStagedSpawns((prev) => [...prev, { kind: "buy", unit: u }]);
+      setUndoKinds((prev) => [...prev, "staged"]);
+      setSelected(null);
+      leaveRing();
+      setSpawnUnit(u);
+      return;
+    }
+    act(new Uint8Array([2, u]));
+  };
   /** Stop the engine seat's search in flight and forget it was started, so
    *  the seat searches afresh once it may play again. */
   const stopEngine = useCallback(() => {
@@ -1569,9 +1761,12 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
   const diffCtx = useMemo(() => {
     if (!showDiff || !d) return null;
     const notEnd = (m: Uint8Array | null) => !(m && m[0] === 4);
+    const stagedLabels = implicitPhase
+      ? stagedPreview.applied.map((op) => H.moveLabel(opToBytes(op), undefined, d.n))
+      : [];
     if (compose) {
       const prev = safeDecode(compose.start);
-      const labels = compose.moves.filter(notEnd).map((m) => H.moveLabel(m, undefined, d.n));
+      const labels = [...compose.moves.filter(notEnd).map((m) => H.moveLabel(m, undefined, d.n)), ...stagedLabels];
       return { prev, board: prev, labels, exact: true, title: "Turn being added" };
     }
     if (walk && analysis) {
@@ -1586,17 +1781,24 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
       };
     }
     if (!hist) return null;
+    // When staged spawns exist at a turn boundary, diff against the current turn start (baseD).
+    if (stagedLabels.length > 0 && H.isBoundary(hist, hist.current, turnInfo)) {
+      return { prev: baseD, board: baseD, labels: stagedLabels, exact: true, title: "This turn so far" };
+    }
     const from = H.prevId(hist, hist.current, turnInfo);
     const fromNode = from === null ? undefined : H.node(hist, from);
     if (!fromNode) return null;
     const path = H.path(hist, hist.current);
     const steps = path.slice(path.findIndex((n) => n.id === fromNode.id) + 1);
-    const labels = steps.filter((n) => n.kind === "turn" || notEnd(n.move)).map((n) => H.moveLabel(n.move, n, d.n));
+    const labels = [
+      ...steps.filter((n) => n.kind === "turn" || notEnd(n.move)).map((n) => H.moveLabel(n.move, n, d.n)),
+      ...stagedLabels,
+    ];
     const prev = safeDecode(fromNode.state);
-    const done = H.isBoundary(hist, hist.current, turnInfo);
+    const done = H.isBoundary(hist, hist.current, turnInfo) && stagedLabels.length === 0;
     return { prev, board: prev, labels, exact: true, title: done ? "Last turn" : "This turn so far" };
     // walkCache is a ref read alongside `walk`, which changes with it.
-  }, [showDiff, d, compose, walk, analysis, hist]);
+  }, [showDiff, d, baseD, compose, walk, analysis, hist, implicitPhase, stagedPreview.applied]);
   const diff: PositionDiff | null = useMemo(() => {
     if (!diffCtx?.prev || !d) return null;
     return diffPositions(diffCtx.prev, d, diffCtx.exact && diffCtx.labels.length ? marksOf(diffCtx.labels, d.n) : undefined);
@@ -1686,7 +1888,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
   };
 
   const me = d?.side ?? 0;
-  const endLabel = d == null ? "End" : d.phase !== PHASE_ATTACK || d.turn === 0 ? "End turn" : "End attack phase";
+  const endLabel = d == null ? "End" : "End turn";
   const mode = latticeOn ? "lattice" : compose ? "compose" : walk ? "variation" : analysisOn ? "analysis" : atTip ? "live" : "history";
   const hasRightCol = latticeOn || analysisOn;
   const inspectStore = useMemo(() => new InspectStore(), []);
@@ -1706,17 +1908,12 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
       {/* ── compact live-play control bar ───────────────────────────────── */}
       <div className="minions-toolbar">
         <div className="minions-toolbar-group">
-          <strong style={{ fontSize: "0.92rem" }}>Live play</strong>
           <VariantBadge boardN={d?.n ?? null} mode={mode} />
-          <span style={{ fontSize: "0.82rem", color: "var(--text-muted)" }}>
-            {state == null
-              ? "Loading…"
-              : d == null
-                ? "Unreadable position"
-                : inProgress
-                  ? `${SIDE_LABEL[d.side]} — ${d.phase === PHASE_ATTACK ? "attack" : "spawn"} phase, turn ${d.turn}`
-                  : outcomeLabel(state.outcome)}
-          </span>
+          {(state == null || d == null || !inProgress) && (
+            <span style={{ fontSize: "0.82rem", color: "var(--text-muted)" }}>
+              {state == null ? "Loading…" : d == null ? "Unreadable position" : outcomeLabel(state.outcome)}
+            </span>
+          )}
           {thinking && <span className="badge badge--accent">engine thinking…</span>}
           {syncing && <span className="badge badge--muted">syncing…</span>}
           {paused && <span className="badge badge--warn">engine paused</span>}
@@ -1751,16 +1948,6 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
           <button type="button" className="btn btn--sm btn--primary" onClick={restart} disabled={busy}>
             New game
           </button>
-          <a
-            className="btn btn--sm"
-            href={minionsUiHref}
-            target="_blank"
-            rel="noopener noreferrer"
-            style={{ textDecoration: "none" }}
-            title="Open this position in the Minions of Darkness web UI"
-          >
-            Minions UI ↗
-          </a>
           {/* Pause is not analysis: the seats and the record stay as they are,
               and an in-flight search is cut off rather than allowed to land the
               move it was already committed to. */}
@@ -1927,6 +2114,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
               moveSet={moveSet}
               attackSet={attackSet}
               spawnSet={spawnSet}
+              stagedCells={stagedPreview.stagedCells}
               ringNext={ringNext}
               ring={ring}
               ringMode={ringMode}
@@ -1950,17 +2138,17 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
                 <div style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem" }}>
                   <span className="seat-dot" style={{ background: SIDE_FILL[d.side] }} aria-hidden />
                   <strong style={{ fontSize: "0.9rem" }}>
-                    {!boardLive ? "Game over" : d.phase !== PHASE_ATTACK ? "Spawn phase" : ringMode ? "Cyclic move" : "Attack phase"}
+                    {!boardLive ? "Game over" : ringMode ? "Cyclic move" : `${d.side === 0 ? "Yellow" : "Blue"} turn`}
                   </strong>
                 </div>
                 <span className="badge badge--muted">
-                  Turn {d.turn} · {d.side === 0 ? "Yellow" : "Blue"}
+                  Turn {d.turn} · ${d.money[me]}
                 </span>
               </div>
 
               {boardLive && (
                 <div className="turn-card-actions">
-                  <button type="button" className="btn btn--sm btn--primary" onClick={endPhase} disabled={!canAct}>
+                  <button type="button" className="btn btn--sm btn--primary" onClick={() => void endPhase()} disabled={!canAct}>
                     {endLabel}
                   </button>
                   {!compose && (
@@ -1989,7 +2177,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
                     type="button"
                     className={`btn btn--sm${ringMode ? " btn--active" : ""}`}
                     onClick={() => (ringMode ? leaveRing() : toggleRing())}
-                    disabled={!canAct || d.phase !== PHASE_ATTACK}
+                    disabled={!canAct || (baseD?.phase ?? PHASE_ATTACK) !== PHASE_ATTACK}
                     title="cyclic move: click your units in ring order, then the first again (c; Esc cancels)"
                   >
                     ⟳ cycle
@@ -1997,62 +2185,62 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
                 </div>
               )}
 
-              {boardLive && d.phase !== PHASE_ATTACK && (
-                <div>
-                  <div style={{ color: "var(--text-muted)", fontSize: "0.78rem", marginBottom: 6 }}>
-                    Buy into reinforcements, then pick a unit and click a highlighted spawn hex.
-                  </div>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-                    {BUYABLE.map((u) => {
-                      const def = UNITS[u];
-                      const held = d.reinforcements[me][slotOf(u)] ?? 0;
-                      const affordable = d.money[me] >= def.cost;
-                      return (
-                        <div key={u} style={{ display: "flex", gap: 5, alignItems: "center" }}>
-                          <button
-                            type="button"
-                            className="btn btn--sm"
-                            onClick={() => buy(u)}
-                            disabled={!canAct || !affordable}
-                            style={{ width: 52, padding: "0.18rem 0.4rem" }}
-                            title={`buy a ${def.name} for $${def.cost}`}
-                          >
-                            ${def.cost}
-                          </button>
-                          <button
-                            type="button"
-                            className={`btn btn--sm${spawnUnit === u ? " btn--active" : ""}`}
-                            onClick={() => setSpawnUnit(spawnUnit === u ? null : u)}
-                            disabled={!canAct || held === 0}
-                            style={{ flex: 1, justifyContent: "flex-start", padding: "0.18rem 0.5rem" }}
-                            aria-pressed={spawnUnit === u}
-                          >
-                            {def.name} ×{held}
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
+              {boardLive && ringMode && (
+                <div style={{ color: "var(--text-muted)", fontSize: "0.79rem", lineHeight: 1.38 }}>
+                  Click your units in ring order (purple dots); {ring.length >= 2 ? "click the first (gold) to play; " : ""}Esc cancels.
+                  {ring.length > 0 && (
+                    <div style={{ marginTop: 4, fontFamily: "var(--font-mono)", color: "#c4b5fd" }}>
+                      {ring.map((c) => d.spec.cellName(c)).join(" → ")} → {d.spec.cellName(ring[0])}
+                    </div>
+                  )}
                 </div>
               )}
 
-              {boardLive && d.phase === PHASE_ATTACK && (
-                <div style={{ color: "var(--text-muted)", fontSize: "0.79rem", lineHeight: 1.38 }}>
-                  {ringMode ? (
-                    <>
-                      Click your units in ring order (purple dots): each moves to the next cell simultaneously.{" "}
-                      {ring.length >= 2 ? "Click the first unit (gold dot) to play. " : ""}Esc cancels.
-                      {ring.length > 0 && (
-                        <div style={{ marginTop: 4, fontFamily: "var(--font-mono)", color: "#6d28d9" }}>
-                          {ring.map((c) => d.spec.cellName(c)).join(" → ")} → {d.spec.cellName(ring[0])}
-                        </div>
-                      )}
-                    </>
-                  ) : canAct ? (
-                    "Click a piece, then a green dot to walk or red outline to attack. Lumbering units cannot both move and attack."
-                  ) : (
-                    "Waiting on opponent or viewing history. Hover any hex to inspect."
-                  )}
+              {boardLive && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "0.72rem", color: "var(--text-muted)" }}>
+                    <span style={{ fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.04em" }}>Buy &amp; spawn</span>
+                    {d.turn === 0 ? (
+                      <span>disabled on turn 0</span>
+                    ) : stagedPreview.applied.length > 0 ? (
+                      <span style={{ color: "var(--ok)" }}>
+                        {stagedPreview.applied.length} staged (commits on End turn)
+                      </span>
+                    ) : null}
+                  </div>
+                  {BUYABLE.map((u) => {
+                    const def = UNITS[u];
+                    const held = d.reinforcements[me][slotOf(u)] ?? 0;
+                    const affordable = d.turn >= 1 && d.money[me] >= def.cost;
+                    return (
+                      <div key={u} style={{ display: "flex", gap: 5, alignItems: "center" }}>
+                        <button
+                          type="button"
+                          className="btn btn--sm"
+                          onClick={() => buy(u)}
+                          disabled={!canAct || !affordable}
+                          style={{ width: 52, padding: "0.18rem 0.4rem" }}
+                          title={d.turn === 0 ? "No buying on turn 0" : `buy a ${def.name} for $${def.cost} (stages into spawn phase)`}
+                        >
+                          ${def.cost}
+                        </button>
+                        <button
+                          type="button"
+                          className={`btn btn--sm${spawnUnit === u ? " btn--active" : ""}`}
+                          onClick={() => {
+                            setSelected(null);
+                            leaveRing();
+                            setSpawnUnit(spawnUnit === u ? null : u);
+                          }}
+                          disabled={!canAct || d.turn === 0 || held === 0}
+                          style={{ flex: 1, justifyContent: "flex-start", padding: "0.18rem 0.5rem" }}
+                          aria-pressed={spawnUnit === u}
+                        >
+                          {def.name} ×{held}
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
 
@@ -2105,7 +2293,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
                   embedded
                 />
                 {!atTip && (
-                  <div style={{ fontSize: "0.74rem", color: "#6d28d9", lineHeight: 1.35 }}>
+                  <div style={{ fontSize: "0.74rem", color: "#c4b5fd", lineHeight: 1.35 }}>
                     Playing or committing from here starts a variation. Engine seats stay put until you return to the end of a line.
                   </div>
                 )}
@@ -2493,6 +2681,7 @@ interface BoardViewProps {
   moveSet: Set<number>;
   attackSet: Set<number>;
   spawnSet: Set<number>;
+  stagedCells: Set<number>;
   ringNext: Set<number>;
   ring: number[];
   ringMode: boolean;
@@ -2604,6 +2793,9 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
                 </text>
               )}
               {c !== 0 && <Piece cell={c} pstate={d.pstate[i]} grave={grave} />}
+              {p.stagedCells.has(i) && (
+                <circle r={spec.R - 6} fill="none" stroke={SPAWN} strokeWidth={2} strokeDasharray="3 2.5" opacity={0.95} />
+              )}
               {isMove && <circle r={5} fill="rgba(120,220,140,0.9)" />}
               {ringAt >= 0 && (
                 <>
@@ -2628,7 +2820,7 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
         )}
       </>
     );
-  }, [d, spec, cells, at, p.spawnSet, p.selected, p.attackSet, p.moveSet, p.ring, p.ringMode, p.ringNext, p.control, p.threats, p.spawns]);
+  }, [d, spec, cells, at, p.spawnSet, p.stagedCells, p.selected, p.attackSet, p.moveSet, p.ring, p.ringMode, p.ringNext, p.control, p.threats, p.spawns]);
 
   // What changed since the comparison position.
   const diffLayer = useMemo(() => {

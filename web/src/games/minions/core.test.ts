@@ -15,6 +15,7 @@ import {
   MOVED,
   STATE_BYTES_10,
   STATE_BYTES_7,
+  applyStagedSpawns,
   attackTargets,
   attackersOfCell,
   bytesToHex,
@@ -640,4 +641,46 @@ test("history: pushAt, push dedupe, 0-based cellName, moveLabel size inference",
   assert.equal(moveLabel(new Uint8Array([2, 5])), "+G");
   assert.equal(moveLabel(new Uint8Array([4])), "end");
   assert.equal(moveLabel(null), "start");
+});
+
+test("applyStagedSpawns: buy+spawn preview, turn-0 guard, no spawn-chaining, and invalidation reconciliation", () => {
+  // Turn 0 forbids buying/spawning.
+  const t0 = opening(10);
+  t0.money[0] = 6;
+  const r0 = applyStagedSpawns(t0, [{ kind: "buy", unit: 1 }]);
+  assert.equal(r0.applied.length, 0);
+  assert.equal(r0.board.money[0], 6);
+
+  // Turn 2: buy Zombie ($2) + Warg ($3), spawn Zombie on legal hex adjacent to friendly spawner.
+  const base = opening(10);
+  base.turn = 2;
+  base.money[0] = 5;
+  const legal = spawnCells(base, 0);
+  assert.ok(legal.length > 0);
+  const c0 = legal[0];
+  const prev = applyStagedSpawns(base, [
+    { kind: "buy", unit: 1 },
+    { kind: "spawn", unit: 1, cell: c0 },
+    { kind: "buy", unit: 4 },
+  ]);
+  assert.equal(prev.applied.length, 3);
+  assert.equal(prev.droppedCells.length, 0);
+  assert.equal(prev.board.money[0], 0);
+  assert.equal(prev.board.reinforcements[0][0], 0, "zombie consumed by spawn");
+  assert.equal(prev.board.reinforcements[0][3], 1, "warg held in reinforcements");
+  assert.equal(prev.board.cells[c0], 1 + 1, "yellow zombie placed at c0");
+  assert.equal(prev.board.pstate[c0], 4, "newly spawned unit is EXHAUSTED (no spawn chaining)");
+  assert.ok(prev.stagedCells.has(c0));
+  assert.equal(base.cells[c0], 0, "base board is never mutated");
+
+  // If a later attack-phase move occupies c0, reconciliation drops the spawn cleanly back to reinforcements.
+  const moved = { ...base, cells: new Uint8Array(base.cells) };
+  moved.cells[c0] = 1 + 1; // friendly zombie moved onto c0
+  const rec = applyStagedSpawns(moved, [
+    { kind: "buy", unit: 1 },
+    { kind: "spawn", unit: 1, cell: c0 },
+  ]);
+  assert.deepEqual(rec.droppedCells, [c0]);
+  assert.equal(rec.applied.length, 1, "buy stays staged; only invalidated spawn is dropped");
+  assert.equal(rec.board.reinforcements[0][0], 1, "unit safely returned to reinforcements");
 });

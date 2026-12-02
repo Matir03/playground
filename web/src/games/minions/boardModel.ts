@@ -653,3 +653,76 @@ export function summarizeBoard(d: DecodedBoard): BoardSummary {
   const sides: [SideSummary, SideSummary] = [summarizeSide(d, 0), summarizeSide(d, 1)];
   return { sides, netWorthDiff: sides[0].netWorth - sides[1].netWorth, turnsLeft: Math.max(0, MAX_TURNS - d.turn) };
 }
+
+// ── commit-space staged spawn preview ───────────────────────────────────────
+
+export type StagedSpawnOp =
+  | { kind: "buy"; unit: number }
+  | { kind: "spawn"; unit: number; cell: number };
+
+export interface StagedPreview {
+  /** Board showing what the turn will look like if ended immediately with the staged spawns. */
+  board: DecodedBoard;
+  /** Valid staged operations in order (any spawn invalidated by later moves is dropped back to reinforcements). */
+  applied: StagedSpawnOp[];
+  /** Cells currently holding a staged spawn unit. */
+  stagedCells: Set<number>;
+  /** Cells whose staged spawn became invalid (e.g. occupied or spawner moved away). */
+  droppedCells: number[];
+}
+
+/** Apply staged spawn-phase ops (`buy` / `spawn`) on top of an attack-phase
+ *  board without mutating it, mirroring `game::apply_move` for `PHASE_SPAWN`.
+ *  Any staged spawn that is no longer legal against the current post-attack
+ *  board is cleanly dropped back into reinforcements. */
+export function applyStagedSpawns(base: DecodedBoard, ops: readonly StagedSpawnOp[]): StagedPreview {
+  const stagedCells = new Set<number>();
+  const droppedCells: number[] = [];
+  if (ops.length === 0 || base.winner !== 0 || base.turn === 0) {
+    return { board: base, applied: [], stagedCells, droppedCells };
+  }
+  const cells = new Uint8Array(base.cells);
+  const pstate = new Uint8Array(base.pstate);
+  const money: [number, number] = [base.money[0], base.money[1]];
+  const reinforcements: [number[], number[]] = [[...base.reinforcements[0]], [...base.reinforcements[1]]];
+  const board: DecodedBoard = {
+    ...base,
+    cells,
+    pstate,
+    money,
+    reinforcements,
+  };
+  const me = base.side;
+  const applied: StagedSpawnOp[] = [];
+  for (const op of ops) {
+    const slot = BUYABLE.indexOf(op.unit);
+    if (slot < 0) continue;
+    if (op.kind === "buy") {
+      const cost = UNITS[op.unit].cost;
+      if (money[me] >= cost) {
+        money[me] -= cost;
+        reinforcements[me][slot] = (reinforcements[me][slot] ?? 0) + 1;
+        applied.push(op);
+      }
+    } else {
+      const held = reinforcements[me][slot] ?? 0;
+      const legal =
+        held > 0 &&
+        op.cell >= 0 &&
+        op.cell < base.spec.cells &&
+        cells[op.cell] === 0 &&
+        spawnCells(board, me).includes(op.cell);
+      if (legal) {
+        reinforcements[me][slot] = held - 1;
+        cells[op.cell] = 1 + op.unit + NUM_UNITS * me;
+        // Bit 2 = EXHAUSTED (newly spawned units cannot spawn-chain or move/attack).
+        pstate[op.cell] = 4;
+        stagedCells.add(op.cell);
+        applied.push(op);
+      } else {
+        droppedCells.push(op.cell);
+      }
+    }
+  }
+  return { board, applied, stagedCells, droppedCells };
+}

@@ -272,12 +272,6 @@ export function EconomyHud({ board, diff, compact = false, summary: given }: Eco
           † {held}/{toWin}
           {diff?.graveyardDelta[s] ? <Delta v={diff.graveyardDelta[s]} /> : null}
         </span>
-        <span
-          title="Necromancer health"
-          style={{ color: ss.necroCell !== null && ss.necroHp <= 2 ? "var(--danger)" : undefined }}
-        >
-          ♥ {ss.necroHp}/{ss.necroMaxHp} <Delta v={diff?.necroHpDelta[s]} />
-        </span>
         {threatBadge}
         {!compact && (
           <span title="Net worth (gold + units + reinforcements at cost)" style={MUTED}>
@@ -379,6 +373,8 @@ function ThreatSummary({ board, cell, attackerSide }: { board: DecodedBoard; cel
     );
   }
   const hp = c ? remainingHp(c, board.pstate[cell]) : 0;
+  const dmg = c ? damageOf(board.pstate[cell]) : 0;
+  const def = c ? UNITS[pieceUnit(c)].defense : 0;
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "0.25rem" }}>
       <div style={ROW}>
@@ -388,7 +384,7 @@ function ThreatSummary({ board, cell, attackerSide }: { board: DecodedBoard; cel
           {c !== 0 && (
             <>
               {" "}
-              · {atk.totalDamage} dmg{atk.hasUnsummon ? " + unsummon" : ""} vs {hp} hp
+              · {atk.totalDamage} dmg{atk.hasUnsummon ? " + unsummon" : ""} vs {dmg > 0 ? `${hp} hp` : `${def} def`}
             </>
           )}
         </span>
@@ -488,13 +484,7 @@ export function UnitInspectorCard({ board, cell, pinned = false, onUnpin, hint, 
   const status: ReactNode[] = [];
   if (board.winner !== 0) {
     status.push(<span key="over" className="badge badge--muted">game over</span>);
-  } else if (!isMover) {
-    status.push(
-      <span key="idle" className="badge badge--muted" title="Not this side's turn: shown as if fresh for threats">
-        waiting (opponent to move)
-      </span>,
-    );
-  } else {
+  } else if (isMover) {
     if (isExhausted(p)) status.push(<span key="ex" className="badge badge--muted">exhausted (spawned this turn)</span>);
     if (!attackPhase) status.push(<span key="sp" className="badge badge--muted">spawn phase</span>);
     if (attackPhase && !isExhausted(p)) {
@@ -525,16 +515,22 @@ export function UnitInspectorCard({ board, cell, pinned = false, onUnpin, hint, 
     );
   }
 
+  const showEnemyDamage = !isMover && dmg > 0;
+
   return (
     <div className="unit-inspector" style={style}>
       {header}
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(72px, 1fr))", gap: "0.4rem 0.75rem" }}>
-        <Stat k="HP">
-          <span style={{ color: dmg > 0 ? "var(--warn)" : undefined }}>
-            {hp}/{def.defense}
-          </span>
-          {def.defense <= 8 && <HpPips hp={hp} max={def.defense} />}
-        </Stat>
+        {showEnemyDamage ? (
+          <Stat k="HP">
+            <span style={{ color: "var(--warn)" }}>
+              {hp}/{def.defense}
+            </span>
+            {def.defense <= 8 && <HpPips hp={hp} max={def.defense} />}
+          </Stat>
+        ) : (
+          <Stat k="Defense">{def.defense}</Stat>
+        )}
         <Stat k="Attack">
           {def.attack === "unsummon" ? (
             <span title="Unsummon: kills non-persistent units outright (back to reinforcements), 1 damage vs persistent">
@@ -550,9 +546,6 @@ export function UnitInspectorCard({ board, cell, pinned = false, onUnpin, hint, 
           {def.necromancer ? "—" : `$${def.cost} / $${def.rebate}`}
         </Stat>
       </div>
-      {def.attack === "unsummon" && (
-        <div style={MUTED}>Unsummon kills non-persistent units, 1 dmg vs persistent.</div>
-      )}
       {keywords.length > 0 && (
         <div style={ROW}>
           {keywords.map((k) => (
@@ -748,11 +741,6 @@ export function TurnBreakdownCard({ labels, board, diff, title, compact = false,
           {diff.graveyardDelta[s] !== 0 && (
             <span>
               † <Delta v={diff.graveyardDelta[s]} />
-            </span>
-          )}
-          {diff.necroHpDelta[s] !== 0 && (
-            <span>
-              ♥ <Delta v={diff.necroHpDelta[s]} />
             </span>
           )}
         </div>

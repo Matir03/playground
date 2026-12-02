@@ -33,7 +33,7 @@ export interface MoveListProps {
 }
 
 const MAIN_ACCENT = "var(--accent)";
-const VAR_ACCENT = "#7c3aed";
+const VAR_ACCENT = "#a78bfa";
 
 const CHIP: React.CSSProperties = {
   font: "inherit",
@@ -229,7 +229,7 @@ export const MoveList = memo(function MoveList(props: MoveListProps) {
     <div
       ref={boxRef}
       style={{
-        border: embedded ? "1px solid var(--border)" : "1px solid var(--border)",
+        border: "1px solid var(--border)",
         borderRadius: embedded ? "var(--radius-sm)" : "var(--radius-md)",
         padding: embedded ? "0.35rem 0.45rem" : "0.5rem 0.6rem",
         maxHeight: props.maxHeight ?? 300,

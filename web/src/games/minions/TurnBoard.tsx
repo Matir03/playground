@@ -98,10 +98,11 @@ export const Piece = memo(function Piece({ cell, pstate, grave = false, r = HEX_
         strokeWidth={def.necromancer ? 2.5 : 1}
         strokeDasharray={spent ? "3 2" : undefined}
       />
-      <text textAnchor="middle" dy="0.35em" y={def.defense > 1 ? -1.5 : 0} fontSize={12} fontWeight={700} fill={SIDE_INK[side]}>
+      <text textAnchor="middle" dy="0.35em" y={dmg > 0 && def.defense > 1 ? -1.5 : 0} fontSize={12} fontWeight={700} fill={SIDE_INK[side]}>
         {def.ch}
       </text>
-      {def.defense > 1 &&
+      {dmg > 0 &&
+        def.defense > 1 &&
         Array.from({ length: def.defense }, (_, k) => (
           <circle
             key={k}

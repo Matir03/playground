@@ -33,7 +33,7 @@ import {
   unitCouldAttack,
 } from "./boardModel";
 import { diffPositions } from "./diff";
-import { ErrorBoundary, TurnBreakdownCard, VariantBadge } from "./InspectorHud";
+import { ErrorBoundary, TurnBreakdownCard } from "./InspectorHud";
 import { TurnBoard } from "./TurnBoard";
 import { marksOf, varCellOf } from "./turnLabels";
 import { SIDE_FILL, SIDE_NAME, UNITS } from "./units";
@@ -3742,25 +3742,11 @@ function LatticePanelInner({
       >
         <div style={{ display: "flex", alignItems: "center", gap: "0.55rem", flexWrap: "wrap" }}>
           <strong style={{ fontSize: "1.02rem" }}>Lattice Inspector</strong>
-          <VariantBadge
-            boardN={serverBoardN ?? effectiveBoardN}
-            mode="lattice"
-            title="Board variant reported by /latapi (or decoded from the searched state)"
-          />
           {hasVariantMismatch && (
             <span className="badge badge--danger" title="Server /latapi variant differs from live board">
               ⚠ server {serverBoardN}×{serverBoardN} ≠ board {liveBoardN}×{liveBoardN}
             </span>
           )}
-          <a
-            href="/writeups/minions-lattice.pdf"
-            target="_blank"
-            rel="noreferrer"
-            className="btn btn--sm btn--subtle"
-            title="How the lattice player, its search and its training work (PDF)"
-          >
-            Writeup (PDF) ↗
-          </a>
           <label
             style={{
               display: "inline-flex",
