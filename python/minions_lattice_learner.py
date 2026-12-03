@@ -107,6 +107,19 @@ def _lview_fates_key(planes):
         | (p[:, 1].to(torch.uint8) << 1)
         | (p[:, 2].to(torch.uint8) << 2)
     ).reshape(planes.shape[0], -1)
+
+
+def _pack_fates_words(fates_u8):
+    """Losslessly pack [..., CELLS] uint8 fate codes (values 0..7, 3 bits/cell) into
+    [..., ceil(CELLS / 21)] int64 words (21 cells * 3 bits = 63 bits, zero sign overflow)."""
+    cells = fates_u8.shape[-1]
+    n_words = (cells + 20) // 21
+    pad_c = n_words * 21 - cells
+    if pad_c > 0:
+        fates_u8 = F.pad(fates_u8, (0, pad_c))
+    chunks = fates_u8.reshape(*fates_u8.shape[:-1], n_words, 21).to(torch.int64)
+    shifts = torch.arange(0, 63, 3, dtype=torch.int64, device=fates_u8.device)
+    return (chunks << shifts).sum(dim=-1)
 E_DTYPE_V1 = np.dtype(
     [
         ("kind", "u1"),  # 0: a turn start (opens a group), 1: one of its tier-1 children
@@ -215,6 +228,42 @@ LOAD_T2_KTH = None
 LOAD_T2_ORIGIN = []
 # Per-dir group counts from the last load_energy call: list of (dir_path, group_count) for --hash-holdout.
 LOAD_ENERGY_GROUP_DIRS = []
+
+
+def board_state_holdout_mask(active, n_active, scalars, holdout_every, chunk_rows=65536):
+    """Per-record deterministic holdout mask via CRC32 of canonical board-state bytes:
+    sorted active feature indices (`active[:n_active]` with inactive slots masked to 0xFFFF)
+    plus normalized `scalars` (`-0.0 -> +0.0`). Identical board states ALWAYS land in the same
+    train/holdout split (0.00% exact-duplicate leakage), invariant to sliding-window directory
+    membership and record ordering."""
+    n = len(n_active)
+    if n == 0 or holdout_every <= 0:
+        return np.zeros(n, dtype=bool)
+    out = np.empty(n, dtype=bool)
+    n_max = active.shape[1]
+    slots = np.arange(n_max, dtype=np.uint16)[None, :]
+    ab = n_max * 2
+    sb = scalars.shape[1] * 4
+    for lo in range(0, n, chunk_rows):
+        hi = min(lo + chunk_rows, n)
+        m = hi - lo
+        na = np.asarray(n_active[lo:hi], dtype=np.uint16)
+        act_sub = np.asarray(active[lo:hi], dtype=np.uint16)
+        live = slots < na[:, None]
+        a_canon = np.where(live, act_sub, np.uint16(0xFFFF))
+        a_canon.sort(axis=1)
+        s_sub = np.asarray(scalars[lo:hi], dtype=np.float32)
+        s_canon = np.where(s_sub == 0.0, np.float32(0.0), s_sub)
+        a_bytes = np.ascontiguousarray(a_canon, dtype="<u2")
+        s_bytes = np.ascontiguousarray(s_canon, dtype="<f4")
+        amv = memoryview(a_bytes).cast("B")
+        smv = memoryview(s_bytes).cast("B")
+        out[lo:hi] = np.fromiter(
+            ((zlib.crc32(smv[i * sb : (i + 1) * sb], zlib.crc32(amv[i * ab : (i + 1) * ab])) % holdout_every) == 0 for i in range(m)),
+            dtype=bool,
+            count=m,
+        )
+    return out
 
 
 def hash_holdout_mask(dir_items, holdout_every):
@@ -2296,6 +2345,28 @@ class ESet:
         r = rows.cpu() if rows.device.type != "cpu" else rows
         return self.x_cpu(r)
 
+    def root_board_state_cpu(self):
+        """Return `(active_u16, n_active_u8, scalars_f32)` numpy arrays for the `self.n` root rows."""
+        m = self.n
+        if m == 0:
+            return (
+                np.empty((0, MAX_ACTIVE), dtype=np.uint16),
+                np.empty(0, dtype=np.uint8),
+                np.empty((0, N_SCALARS), dtype=np.float32),
+            )
+        if self._mms is not None:
+            act_i16 = np.empty((m, MAX_ACTIVE), dtype=np.int16)
+            cnt_u8 = np.empty(m, dtype=np.uint8)
+            scal_f32 = np.empty((m, N_SCALARS), dtype=np.float32)
+            self._fill_memmap(self.root_cpu.numpy(), act_i16, cnt_u8, scal_f32)
+            return act_i16.view(np.uint16), cnt_u8, scal_f32
+        r = self.root_cpu
+        return (
+            self.act[r].numpy().view(np.uint16),
+            self.cnt[r].numpy().astype(np.uint8, copy=False),
+            self.scal[r].numpy(),
+        )
+
 
 ENERGY_TARGET = {
     "kind": "visits",
@@ -2523,6 +2594,124 @@ def energy_sharpness(trunk, t2, es, g, max_kids=None):
     return torch.from_numpy(out_np.astype(np.float32)).to(g.device)
 
 
+def _pairwise_ver_chunk_loss(
+    e_all,
+    q_all,
+    counts_c,
+    nvers_c,
+    nbads_c,
+    ng,
+    pair_rel=False,
+    tau2_all=None,
+    wf_weight=0.0,
+    wf_dq=0.006,
+    planes=None,
+    energy_l2=0.0,
+    v0_w=0.0,
+    v0_tau=0.05,
+    vis_all=None,
+    sv_all=None,
+    grp_dev=None,
+):
+    """Vectorized chunk loss for `pairwise_ver` (replaces the per-group Python loop with
+    padded [G, V, V] / [G, V, B] masked tensor ops; bit-exact fate comparison via packed int64 words)."""
+    G = len(counts_c)
+    if G == 0 or e_all.numel() == 0:
+        return e_all.new_tensor(0.0)
+    dev = e_all.device
+    V = max(nvers_c)
+    B = max(nbads_c)
+    offs_list = [0] * G
+    acc = 0
+    for idx_g, c_k in enumerate(counts_c):
+        offs_list[idx_g] = acc
+        acc += c_k
+    meta_dev = torch.tensor([offs_list, list(nvers_c), list(nbads_c)], dtype=torch.int64).to(dev, non_blocking=True)
+    offs_t, nv_t, nb_t = meta_dev[0], meta_dev[1], meta_dev[2]
+
+    v_col = torch.arange(V, device=dev, dtype=torch.int64)[None, :]
+    v_mask = v_col < nv_t[:, None]
+    v_idx = torch.where(v_mask, offs_t[:, None] + v_col, 0)
+    qv = q_all[v_idx]
+    ev = e_all[v_idx]
+    vv_valid = v_mask[:, :, None] & v_mask[:, None, :]
+    dq = qv[:, :, None] - qv[:, None, :]
+    de = ev[:, :, None] - ev[:, None, :]
+    mask_vv = vv_valid & (dq > 0.015)
+    if pair_rel:
+        tv = tau2_all[v_idx]
+        rel_denom = torch.sqrt(tv[:, :, None] + tv[:, None, :] + 0.0016)
+        w = torch.where(mask_vv, dq / rel_denom, 0.0)
+    else:
+        tv = None
+        rel_denom = None
+        w = torch.where(mask_vv, dq, 0.0)
+    sp = F.softplus(-de)
+    w_sum = w.sum(dim=(1, 2))
+    loss_all = (w * sp).sum(dim=(1, 2)) / w_sum.clamp(min=1e-6)
+
+    if wf_weight > 0.0:
+        fates_w = _pack_fates_words(_lview_fates_key(planes))
+        fg_w = fates_w[v_idx]
+        same_fate = fg_w[:, :, None, 0] == fg_w[:, None, :, 0]
+        for wi in range(1, fg_w.shape[-1]):
+            same_fate &= fg_w[:, :, None, wi] == fg_w[:, None, :, wi]
+        wf_mask = vv_valid & same_fate & (dq > wf_dq)
+        if pair_rel:
+            w_wf = torch.where(wf_mask, dq / rel_denom, 0.0)
+        else:
+            w_wf = torch.where(wf_mask, dq, 0.0)
+        w_wf_sum = w_wf.sum(dim=(1, 2))
+        loss_wf = (w_wf * sp).sum(dim=(1, 2)) / w_wf_sum.clamp(min=1e-6)
+        loss_vv = torch.where(
+            w_wf_sum > 0,
+            torch.where(w_sum > 0, (1.0 - wf_weight) * loss_all + wf_weight * loss_wf, loss_wf),
+            loss_all,
+        )
+    else:
+        loss_vv = loss_all
+
+    if B > 0:
+        b_col = torch.arange(B, device=dev, dtype=torch.int64)[None, :]
+        b_mask = b_col < nb_t[:, None]
+        b_idx = torch.where(b_mask, (offs_t + nv_t)[:, None] + b_col, 0)
+        qb = q_all[b_idx]
+        eb = e_all[b_idx]
+        vb_valid = v_mask[:, :, None] & b_mask[:, None, :]
+        dq2 = qv[:, :, None] - qb[:, None, :]
+        de2 = ev[:, :, None] - eb[:, None, :]
+        mask_vu = vb_valid & (dq2 > 0.04)
+        if pair_rel:
+            tb = tau2_all[b_idx]
+            w2 = torch.where(mask_vu, dq2 / torch.sqrt(tv[:, :, None] + tb[:, None, :] + 0.0016), 0.0)
+        else:
+            w2 = torch.where(mask_vu, dq2, 0.0)
+        w2_sum = w2.sum(dim=(1, 2))
+        loss_vu = (w2 * F.softplus(-de2)).sum(dim=(1, 2)) / w2_sum.clamp(min=1e-6)
+        lg = torch.where((nb_t > 0) & (w2_sum > 0), 0.7 * loss_vv + 0.3 * loss_vu, loss_vv)
+    else:
+        lg = loss_vv
+
+    if energy_l2 > 0.0:
+        ev_sq_mean = torch.where(v_mask, ev.pow(2), 0.0).sum(dim=1) / nv_t.clamp(min=1).float()
+        lg = lg + energy_l2 * ev_sq_mean
+
+    c_ce = lg.sum() / ng
+
+    if v0_w > 0.0:
+        v0_m = (vis_all == 1.0) & torch.isfinite(sv_all)
+        v0_cnt = torch.zeros(G, dtype=torch.int64, device=dev).index_add_(0, grp_dev, v0_m.to(torch.int64))
+        v0_row = v0_m & (v0_cnt[grp_dev] >= 2)
+        if bool(v0_row.any()):
+            g_v0 = grp_dev[v0_row]
+            log_tgt = group_log_softmax(sv_all[v0_row] / v0_tau, g_v0, G)
+            tgt = torch.exp(log_tgt)
+            log_p = group_log_softmax(e_all[v0_row], g_v0, G)
+            c_ce = c_ce + (v0_w * (tgt * (log_tgt - log_p)).sum()) / ng
+
+    return c_ce
+
+
 def energy_loss(trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale=None, amp_ctx=None, scaler=None, detach_body=False):
     """Energy head loss over groups `g` (`energy_targets`, or compact verified+negatives
     subset path for `boltz_ver_neg` / `pairwise_ver`, cutting T2Net rows 3.5x-5x);
@@ -2672,68 +2861,25 @@ def energy_loss(trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale
                     vis_all = es.visits[rows_dev].float() if (pair_rel or v0_w > 0.0) else None
                     sv_all = es.sv[rows_dev].float() if v0_w > 0.0 else None
                     tau2_all = (0.032 / (vis_all - 1.0).clamp(min=1.0).pow(0.53)) if pair_rel else None
-                    fates_all = _lview_fates_key(planes) if wf_weight > 0.0 else None
-                    c_ce = e_all.new_tensor(0.0)
-                    lo = 0
-                    for cnt_k, nv_k, nb_k in zip(counts[a:b], nvers[a:b], nbads[a:b]):
-                        hi = lo + cnt_k
-                        eg = e_all[lo:hi]
-                        qg = q_all[lo:hi]
-                        tg = tau2_all[lo:hi] if pair_rel else None
-                        fg = fates_all[lo : lo + nv_k] if fates_all is not None else None
-                        vg = vis_all[lo:hi] if v0_w > 0.0 else None
-                        svg = sv_all[lo:hi] if v0_w > 0.0 else None
-                        lo = hi
-                        qv, ev = qg[:nv_k], eg[:nv_k]
-                        dq = qv[:, None] - qv[None, :]
-                        de = ev[:, None] - ev[None, :]
-                        if pair_rel:
-                            tv = tg[:nv_k]
-                            rel_denom = torch.sqrt(tv[:, None] + tv[None, :] + 0.0016)
-                            w = torch.where(dq > 0.015, dq / rel_denom, 0.0)
-                        else:
-                            rel_denom = None
-                            w = torch.where(dq > 0.015, dq, 0.0)
-                        sp = F.softplus(-de)
-                        w_sum = w.sum()
-                        loss_all = (w * sp).sum() / w_sum.clamp(min=1e-6)
-                        if wf_weight > 0.0:
-                            same_fate = (fg[:, None, :] == fg[None, :, :]).all(dim=-1)
-                            wf_mask = same_fate & (dq > wf_dq)
-                            if pair_rel:
-                                w_wf = torch.where(wf_mask, dq / rel_denom, 0.0)
-                            else:
-                                w_wf = torch.where(wf_mask, dq, 0.0)
-                            w_wf_sum = w_wf.sum()
-                            loss_wf = (w_wf * sp).sum() / w_wf_sum.clamp(min=1e-6)
-                            loss_vv = torch.where(
-                                w_wf_sum > 0,
-                                torch.where(w_sum > 0, (1.0 - wf_weight) * loss_all + wf_weight * loss_wf, loss_wf),
-                                loss_all,
-                            )
-                        else:
-                            loss_vv = loss_all
-                        if nb_k > 0:
-                            u_end = nv_k + nb_k
-                            dq2 = qv[:, None] - qg[nv_k:u_end][None, :]
-                            de2 = ev[:, None] - eg[nv_k:u_end][None, :]
-                            if pair_rel:
-                                w2 = torch.where(dq2 > 0.04, dq2 / torch.sqrt(tv[:, None] + tg[nv_k:u_end][None, :] + 0.0016), 0.0)
-                            else:
-                                w2 = torch.where(dq2 > 0.04, dq2, 0.0)
-                            w2_sum = w2.sum()
-                            loss_vu = (w2 * F.softplus(-de2)).sum() / w2_sum.clamp(min=1e-6)
-                            lg_k = torch.where(w2_sum > 0, 0.7 * loss_vv + 0.3 * loss_vu, loss_vv)
-                        else:
-                            lg_k = loss_vv
-                        if energy_l2 > 0.0:
-                            lg_k = lg_k + energy_l2 * ev.pow(2).mean()
-                        if v0_w > 0.0:
-                            v0_m = (vg == 1.0) & torch.isfinite(svg)
-                            if int(v0_m.sum().item()) >= 2:
-                                lg_k = lg_k + v0_w * _energy_v0_kl(eg[v0_m], svg[v0_m], v0_tau)
-                        c_ce = c_ce + lg_k
-                    c_ce = c_ce / ng
+                    c_ce = _pairwise_ver_chunk_loss(
+                        e_all,
+                        q_all,
+                        counts[a:b],
+                        nvers[a:b],
+                        nbads[a:b],
+                        ng,
+                        pair_rel=pair_rel,
+                        tau2_all=tau2_all,
+                        wf_weight=wf_weight,
+                        wf_dq=wf_dq,
+                        planes=planes if wf_weight > 0.0 else None,
+                        energy_l2=energy_l2,
+                        v0_w=v0_w,
+                        v0_tau=v0_tau,
+                        vis_all=vis_all,
+                        sv_all=sv_all,
+                        grp_dev=grp_dev,
+                    )
                     c_hf = e_all.new_tensor(0.0)
                 else:
                     lp = group_log_softmax(e, grp_dev, b - a)
@@ -2856,6 +3002,206 @@ def load_t1_teacher(teacher_dir, dev):
     return tv1, info
 
 
+def _bn_stats_crc(*mods):
+    """Fast deterministic CRC32 over all BatchNorm running_mean / running_var buffers in `mods`.
+    Detects in-place Surgery A BN refolds when loading a previous gen's opt.pt."""
+    crc = 0
+    for mod in mods:
+        if mod is None:
+            continue
+        for name, m in mod.named_modules():
+            if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d)):
+                crc = zlib.crc32(name.encode(), crc)
+                for buf in (m.running_mean, m.running_var):
+                    if buf is not None:
+                        arr = np.ascontiguousarray(buf.detach().float().cpu().numpy(), dtype="<f4")
+                        crc = zlib.crc32(arr.tobytes(), crc)
+    return int(crc & 0xFFFFFFFF)
+
+
+def _build_opt_groups(named_param_sets, wd, no_decay_1d):
+    """Build AdamW param groups and logical clip-group param lists.
+    `named_param_sets`: list of `(tag, [(param_name, param), ...], lr)`.
+    When `no_decay_1d=True`, splits each set into decay (`p.ndim >= 2`, `weight_decay=wd`)
+    and no-decay (`p.ndim < 2`, `weight_decay=0.0`).
+    Returns `(groups, group_names, group_shapes, clip_param_lists)`."""
+    groups = []
+    group_names = []
+    group_shapes = []
+    clip_param_lists = []
+    for _tag, named_ps, lr in named_param_sets:
+        if not named_ps:
+            continue
+        clip_param_lists.append([p for _, p in named_ps])
+        if no_decay_1d:
+            dec = [(n, p) for n, p in named_ps if p.ndim >= 2]
+            nodec = [(n, p) for n, p in named_ps if p.ndim < 2]
+            if dec:
+                groups.append({"params": [p for _, p in dec], "lr": lr, "weight_decay": wd})
+                group_names.append([n for n, _ in dec])
+                group_shapes.append([list(p.shape) for _, p in dec])
+            if nodec:
+                groups.append({"params": [p for _, p in nodec], "lr": lr, "weight_decay": 0.0})
+                group_names.append([n for n, _ in nodec])
+                group_shapes.append([list(p.shape) for _, p in nodec])
+        else:
+            groups.append({"params": [p for _, p in named_ps], "lr": lr})
+            group_names.append([n for n, _ in named_ps])
+            group_shapes.append([list(p.shape) for _, p in named_ps])
+    return groups, group_names, group_shapes, clip_param_lists
+
+
+def _opt_compat_dict(
+    group_names,
+    group_shapes,
+    lr,
+    wd,
+    no_decay_1d,
+    t2_per_record_norm,
+    t2_stage_weights,
+    freeze_trunk,
+    energy_only,
+    bn_stats_crc,
+):
+    return {
+        "version": 1,
+        "param_count": sum(len(s) for s in group_shapes),
+        "group_shapes": group_shapes,
+        "param_names": group_names,
+        "lr": float(lr),
+        "wd": float(wd),
+        "no_decay_1d": bool(no_decay_1d),
+        "t2_per_record_norm": bool(t2_per_record_norm),
+        "stage_weights": list(t2_stage_weights[:3]) if t2_stage_weights is not None else [1.0, 1.0, 1.0],
+        "freeze_trunk": bool(freeze_trunk),
+        "energy_only": bool(energy_only),
+        "bn_stats_crc": int(bn_stats_crc),
+    }
+
+
+def _try_load_opt_init(opt, opt_init_path, expected_compat, dev):
+    """Attempt to warm-start AdamW from `opt_init_path`. Returns `(loaded: bool, message: str | None)`.
+    Never raises on missing file, corrupted checkpoint, or any compat/shape mismatch."""
+    if not opt_init_path:
+        return False, None
+    if not os.path.exists(opt_init_path):
+        return False, f"[opt-init] mismatch/reset: file not found ({opt_init_path}); falling back to fresh AdamW"
+    try:
+        payload = torch.load(opt_init_path, map_location=dev, weights_only=False)
+    except Exception as exc:
+        return False, f"[opt-init] mismatch/reset: failed to load {opt_init_path} ({exc}); falling back to fresh AdamW"
+    if not isinstance(payload, dict) or "compat" not in payload or "state_dict" not in payload:
+        return False, f"[opt-init] mismatch/reset: missing compat/state_dict keys in {opt_init_path}; falling back to fresh AdamW"
+    saved_compat = payload["compat"]
+    if not isinstance(saved_compat, dict):
+        return False, f"[opt-init] mismatch/reset: invalid compat header in {opt_init_path}; falling back to fresh AdamW"
+    reasons = []
+    for k, exp_v in expected_compat.items():
+        got_v = saved_compat.get(k)
+        if got_v != exp_v:
+            if k in ("group_shapes", "param_names"):
+                g_len = len(got_v) if isinstance(got_v, list) else None
+                reasons.append(f"{k}(groups {g_len} vs {len(exp_v)})")
+            else:
+                reasons.append(f"{k}({got_v!r} vs {exp_v!r})")
+    sd = payload["state_dict"]
+    if not reasons:
+        if not isinstance(sd, dict) or "param_groups" not in sd or "state" not in sd:
+            reasons.append("malformed state_dict")
+        elif len(sd["param_groups"]) != len(opt.param_groups):
+            reasons.append(f"param_groups({len(sd['param_groups'])} vs {len(opt.param_groups)})")
+        else:
+            for gi, (sg, tg) in enumerate(zip(sd["param_groups"], opt.param_groups)):
+                if len(sg.get("params", ())) != len(tg["params"]):
+                    reasons.append(f"group[{gi}].len({len(sg.get('params', ()))} vs {len(tg['params'])})")
+                    break
+            if not reasons:
+                id_to_param = {}
+                for sg, tg in zip(sd["param_groups"], opt.param_groups):
+                    for pid, p in zip(sg["params"], tg["params"]):
+                        id_to_param[pid] = p
+                for pid, st in sd["state"].items():
+                    p = id_to_param.get(pid)
+                    if p is None:
+                        reasons.append(f"orphan state id {pid}")
+                        break
+                    for sk in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+                        if sk in st and tuple(st[sk].shape) != tuple(p.shape):
+                            reasons.append(f"state[{pid}].{sk}({tuple(st[sk].shape)} vs {tuple(p.shape)})")
+                            break
+                    if reasons:
+                        break
+    if reasons:
+        return False, f"[opt-init] mismatch/reset ({', '.join(reasons)}); falling back to fresh AdamW"
+    orig_lrs = [g["lr"] for g in opt.param_groups]
+    orig_wds = [g["weight_decay"] for g in opt.param_groups]
+    try:
+        opt.load_state_dict(sd)
+    except Exception as exc:
+        return False, f"[opt-init] mismatch/reset (load_state_dict failed: {exc}); falling back to fresh AdamW"
+    # Restore configured lr/wd/betas and strip stale OneCycleLR keys so the new gen's scheduler starts cleanly.
+    for g, lr_, wd_ in zip(opt.param_groups, orig_lrs, orig_wds):
+        g["lr"] = lr_
+        g["weight_decay"] = wd_
+        g["betas"] = (0.9, 0.999)
+        for k in ("initial_lr", "max_lr", "min_lr", "base_momentum", "max_momentum"):
+            g.pop(k, None)
+    return True, f"[opt-init] loaded warm AdamW state from {opt_init_path} ({expected_compat['param_count']} params, {len(opt.param_groups)} groups)"
+
+
+def _warm_cosine_mult(step, total_steps):
+    """Smooth per-step LR multiplier for warm AdamW across gens:
+    15% gentle cosine rise 0.50 -> 0.70, then 85% cosine decay 0.70 -> 0.30.
+    Mean multiplier across a typical gen (~133 steps) is ~0.515 (mean_lr ~ 7.72e-5 at lr=1.5e-4)."""
+    if total_steps <= 1:
+        return 0.50
+    if total_steps < 4:
+        t = min(max(step, 0), total_steps - 1) / (total_steps - 1)
+        return 0.35 + 0.30 * 0.5 * (1.0 + math.cos(math.pi * t))
+    warmup = max(int(round(0.15 * total_steps)), 1)
+    decay = max(total_steps - warmup, 1)
+    if step < warmup:
+        t = step / warmup
+        return 0.50 + 0.20 * 0.5 * (1.0 - math.cos(math.pi * t))
+    if decay <= 1:
+        return 0.30
+    t = min(max(step - warmup, 0) / (decay - 1), 1.0)
+    return 0.30 + 0.40 * 0.5 * (1.0 + math.cos(math.pi * t))
+
+
+def _build_scheduler(opt, groups, steps, opt_warm_loaded, opt_init_requested, warm_schedule):
+    """Create LR scheduler matched to warm vs cold AdamW state.
+    Returns `(sched, sched_name, mean_lr_main)`."""
+    total_steps = max(steps, 1)
+    base_lr = float(groups[0]["lr"]) if groups else 0.0
+    if opt_warm_loaded:
+        if warm_schedule == "cosine":
+            sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lambda s: _warm_cosine_mult(s, total_steps))
+            mean_mult = sum(_warm_cosine_mult(s, total_steps) for s in range(total_steps)) / total_steps
+            return sched, "warm_cosine", base_lr * mean_mult
+        if warm_schedule == "constant":
+            sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lambda _s: 0.50)
+            return sched, "warm_constant", base_lr * 0.50
+        sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=[g["lr"] for g in groups], total_steps=total_steps, pct_start=0.20)
+        return sched, "warm_onecycle_0.20", base_lr * 0.504
+    pct = 0.20 if opt_init_requested else 0.05
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=[g["lr"] for g in groups], total_steps=total_steps, pct_start=pct)
+    name = "cold_onecycle_0.20" if opt_init_requested else "onecycle_0.05"
+    return sched, name, base_lr * (0.504 if opt_init_requested else 0.497)
+
+
+def _global_grad_norm(param_list):
+    """Compute global L2 gradient norm over `param_list` on device (no host sync)."""
+    grads = [p.grad.detach() for p in param_list if p.grad is not None]
+    if not grads:
+        return None
+    if hasattr(torch, "_foreach_norm"):
+        norms = torch._foreach_norm(grads, 2.0)
+    else:
+        norms = [g.float().norm(2) for g in grads]
+    return torch.linalg.vector_norm(torch.stack([n.float() for n in norms]), 2.0)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", nargs="+", help="lattice-gen output dirs (their t1/ and t2/)")
@@ -2937,12 +3283,16 @@ def main():
     ap.add_argument("--anchor", type=float, default=0.0, help="blend the trained weights toward the starting ones: w = a * w0 + (1 - a) * w")
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--wd", type=float, default=1e-4)
+    ap.add_argument("--opt-init", default="", help="path to previous gen's opt.pt to warm-start AdamW state when compatible (auto-resets cleanly on arch/config/BN-refold mismatch or missing file)")
+    ap.add_argument("--opt-warm-schedule", choices=("cosine", "constant", "onecycle"), default="cosine",
+                    help="LR schedule when warm --opt-init state loads: cosine (smooth 15%% 0.50->0.70*lr + 85%% cosine->0.30*lr, mean~0.515*lr), constant (flat 0.50*lr), or onecycle (pct_start=0.20)")
+    ap.add_argument("--adam-no-decay-1d", action="store_true", help="split AdamW param groups so 1D/0D params (BN weights/biases, biases) use weight_decay=0.0 while ndim>=2 weights use --wd")
     ap.add_argument("--swa-start", type=float, default=0.0, help="when in (0, 1), uniformly average trainable model weights over steps int(F*steps)..steps and swap in before BN recal / holdout / export (0 = off; zero theta_init weight)")
     ap.add_argument("--ema-decay", type=float, default=0.0, help="when in (0, 1), bias-corrected EMA ema/(1-D^k) starting at step 1 (zero theta_init weight), swapped in before BN recal / holdout / export (0 = off; mutually exclusive with --swa-start)")
-    ap.add_argument("--grad-clip", type=float, default=0.0, help="when > 0, clip global gradient norm per optimizer param group to this value before opt.step (0 = off)")
+    ap.add_argument("--grad-clip", type=float, default=0.0, help="when > 0, clip global gradient norm per logical param group to this value before opt.step (0 = off)")
     ap.add_argument("--sh4-clamp", type=float, default=8.0, help="clamp argument of sinh in sh4_g to [-C, +C] (default 8.0 = legacy exact)")
     ap.add_argument("--holdout-every", type=int, default=20)
-    ap.add_argument("--hash-holdout", action="store_true", help="assign holdout membership deterministically via crc32('{dir_basename}:{local_idx}') % holdout_every == 0 across t2, t1, and t1e (sliding-window invariant; default False = legacy idx % holdout_every == 0)")
+    ap.add_argument("--hash-holdout", action="store_true", help="assign holdout membership deterministically via CRC32 of canonical board-state bytes (sorted active[:n_active] + scalars) across t2, t1, and t1e (zero duplicate position leakage, sliding-window invariant; default False = legacy idx % holdout_every == 0)")
     ap.add_argument("--holdout-energy-max", type=int, default=0, help="cap held-out energy groups evaluated in holdout() via uniform strided subsample across gens (0 = all held-out energy groups)")
     ap.add_argument("--skip-holdout-before", action="store_true", help="skip the initial holdout() evaluation before training (saves ~10-25s/gen; holdout_before is recorded as null in meta.json)")
     ap.add_argument("--fixed-holdout-dir", default=None, help="frozen never-trained data dir (with t1/, t2/, optional t1e/) evaluated after training without training on it; prints 'fixed_holdout after: <json>'")
@@ -3189,9 +3539,18 @@ def main():
             print("cdf head from scratch")
             cdf.fresh = True
 
+    opt_save_info = None
+    opt_warm_loaded = False
+    opt_sched_name = ""
+
     def save(meta):
         torch.save(net1.state_dict(), os.path.join(args.out, "net.pt"))
         torch.save(t2.state_dict(), os.path.join(args.out, "t2.pt"))
+        if opt_save_info is not None:
+            opt_, compat_ = opt_save_info
+            compat_out = dict(compat_)
+            compat_out["bn_stats_crc"] = _bn_stats_crc(net1, t2)
+            torch.save({"compat": compat_out, "state_dict": opt_.state_dict()}, os.path.join(args.out, "opt.pt"))
         if cdf is not None:
             torch.save(cdf.state_dict(), os.path.join(args.out, cdf_file))
         if cdf2 is not None:
@@ -3271,6 +3630,13 @@ def main():
             extra_meta["ema_decay"] = args.ema_decay
         if args.grad_clip > 0.0:
             extra_meta["grad_clip"] = args.grad_clip
+        if args.adam_no_decay_1d:
+            extra_meta["adam_no_decay_1d"] = True
+        if args.opt_init:
+            extra_meta["opt_init"] = args.opt_init
+            extra_meta["opt_warm_loaded"] = opt_warm_loaded
+        if opt_sched_name:
+            extra_meta["opt_schedule"] = opt_sched_name
         if args.sh4_clamp != 8.0:
             extra_meta["sh4_clamp"] = args.sh4_clamp
         if args.outcome_discount:
@@ -3385,7 +3751,8 @@ def main():
     if es is not None:
         eg_cpu = torch.arange(es.n, dtype=torch.int64)
         if args.hash_holdout:
-            hoe_mask_np = hash_holdout_mask(e_group_dirs, args.holdout_every)[e_keep_g]
+            e_act, e_cnt, e_scal = es.root_board_state_cpu()
+            hoe_mask_np = board_state_holdout_mask(e_act, e_cnt, e_scal, args.holdout_every)
             assert len(hoe_mask_np) == es.n, (len(hoe_mask_np), es.n)
             hoe_mask_cpu = torch.from_numpy(hoe_mask_np)
             hoe_cpu, tre_cpu = eg_cpu[hoe_mask_cpu], eg_cpu[~hoe_mask_cpu]
@@ -3409,7 +3776,7 @@ def main():
         dsk = T2Set(krecs, kkids, dev, args.all_visit_targets, t2.slots)
         ik = torch.arange(dsk.n, device=dev)
         if args.hash_holdout:
-            hok_mask = torch.from_numpy(hash_holdout_mask(dsk_origin, args.holdout_every)).to(dev)
+            hok_mask = torch.from_numpy(board_state_holdout_mask(krecs["ract"], krecs["rn"], krecs["rscal"], args.holdout_every)).to(dev)
             assert len(hok_mask) == dsk.n, (len(hok_mask), dsk.n)
             hok, trk = ik[hok_mask], ik[~hok_mask]
         else:
@@ -3417,7 +3784,7 @@ def main():
         print(f"kid rank ({args.kid_rank_sub}): {dsk.n} records, {len(kkids)} kids, {dsk.kqok_frac:.3f} with targets")
     all_idx = torch.arange(ds.n, device=dev)
     if args.hash_holdout:
-        ho_mask = torch.from_numpy(hash_holdout_mask(t2_origin, args.holdout_every)).to(dev)
+        ho_mask = torch.from_numpy(board_state_holdout_mask(recs["ract"], recs["rn"], recs["rscal"], args.holdout_every)).to(dev)
         assert len(ho_mask) == ds.n, (len(ho_mask), ds.n)
     else:
         ho_mask = (all_idx % args.holdout_every) == 0
@@ -3436,13 +3803,9 @@ def main():
         return tr[torch.randint(len(tr), (args.batch,), device=dev)]
     r1, _, nf1 = load_chunks([os.path.join(d, "t1") for d in args.data])
     keep = turn_records(r1)
-    t1_ho_mask_np = None
-    if args.hash_holdout:
-        t1_dc = _t1_dir_counts(args.data)
-        assert sum(c for _, c in t1_dc) == len(r1), (sum(c for _, c in t1_dc), len(r1))
-        t1_ho_mask_np = hash_holdout_mask(t1_dc, args.holdout_every)[keep]
     print(f"t1: {len(r1)} records, {keep.sum()} turn starts kept")
     r1 = r1[keep]
+    t1_ho_mask_np = board_state_holdout_mask(r1["active"], r1["n_active"], r1["scalars"], args.holdout_every) if args.hash_holdout else None
     xs1 = SparseSet(r1, dev)
     ys1 = torch.from_numpy(r1["target"].astype(np.float32)).to(dev)
     # Unified stepsp::outcome_code at offset 14 (REC_DTYPE "outcome"): bits 0-1 encode
@@ -3964,25 +4327,30 @@ def main():
     if args.energy_only:
         for p in list(net1.parameters()) + list(t2.parameters()):
             p.requires_grad_(False)
-        params = list(t2.ehead.parameters())
-        for p in params:
+        main_named = [(f"t2.ehead.{n}", p) for n, p in t2.ehead.named_parameters()]
+        for _, p in main_named:
             p.requires_grad_(True)
         args.bn_recal = 0
     elif args.freeze_trunk:
         for p in trunk.parameters():
             p.requires_grad_(False)
-        params = list(t2.parameters())
+        main_named = [(f"t2.{n}", p) for n, p in t2.named_parameters()]
     else:
-        params = list(t2.parameters()) + list(net1.parameters())
-    groups = [{"params": params, "lr": args.lr}]
+        main_named = [(f"t2.{n}", p) for n, p in t2.named_parameters()] + [(f"net1.{n}", p) for n, p in net1.named_parameters()]
+    named_param_sets = [("main", main_named, args.lr)]
     if cdf is not None:
         # Its own rate: Adam ignores the loss weight, and the head starts
         # from scratch.
-        groups.append({"params": list(cdf.parameters()), "lr": args.cdf_lr})
+        named_param_sets.append(("cdf", [(f"cdf.{n}", p) for n, p in cdf.named_parameters()], args.cdf_lr))
     if cdf2 is not None:
-        groups.append({"params": list(cdf2.parameters()), "lr": args.cdf_lr})
+        named_param_sets.append(("cdf2", [(f"cdf2.{n}", p) for n, p in cdf2.named_parameters()], args.cdf_lr))
     if rank is not None:
-        groups.append({"params": list(rank.parameters()), "lr": args.cdf_lr})
+        named_param_sets.append(("rank", [(f"rank.{n}", p) for n, p in rank.named_parameters()], args.cdf_lr))
+    groups, group_names, group_shapes, clip_param_lists = _build_opt_groups(named_param_sets, args.wd, args.adam_no_decay_1d)
+    if args.adam_no_decay_1d:
+        n_dec = sum(len(g["params"]) for g in groups if g.get("weight_decay", args.wd) > 0.0)
+        n_nodec = sum(len(g["params"]) for g in groups if g.get("weight_decay", args.wd) == 0.0)
+        print(f"adam_no_decay_1d: {n_dec} decay (ndim>=2, wd={args.wd}) / {n_nodec} no-decay (ndim<2, wd=0.0) params")
     try:
         opt = torch.optim.AdamW(groups, lr=args.lr, weight_decay=args.wd, fused=(dev == "cuda"))
     except RuntimeError:
@@ -3992,7 +4360,24 @@ def main():
         steps = max(int(args.epochs * len(tr_o) / (args.batch * (1 - args.t2h_share))), 1)
     if args.energy_only:
         steps = max(int(args.epochs * len(tre_cpu) / args.energy_batch), 1)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=[g["lr"] for g in groups], total_steps=max(steps, 1), pct_start=0.05)
+    opt_compat = _opt_compat_dict(
+        group_names,
+        group_shapes,
+        args.lr,
+        args.wd,
+        args.adam_no_decay_1d,
+        args.t2_per_record_norm,
+        t2_stage_weights,
+        args.freeze_trunk,
+        args.energy_only,
+        _bn_stats_crc(net1, t2),
+    )
+    opt_warm_loaded, opt_init_msg = _try_load_opt_init(opt, args.opt_init, opt_compat, dev) if steps > 0 else (False, None)
+    sched, opt_sched_name, mean_lr_main = _build_scheduler(
+        opt, groups, steps, opt_warm_loaded, bool(args.opt_init), args.opt_warm_schedule
+    )
+    if opt_init_msg is not None:
+        print(f"{opt_init_msg}; schedule={opt_sched_name} (mean_lr={mean_lr_main:.3e})", flush=True)
     trunk.train(not args.freeze_trunk)
     t2.train()
     bn_all = [m for m in list(net1.modules()) + list(t2.modules()) if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d))]
@@ -4102,7 +4487,14 @@ def main():
            "hash_holdout": args.hash_holdout, "t1_visit_n0": args.t1_visit_n0, "node_visit_n0": args.node_visit_n0,
            "bn_momentum": args.bn_momentum,
            "swa_start": args.swa_start, "ema_decay": args.ema_decay, "grad_clip": args.grad_clip, "sh4_clamp": args.sh4_clamp,
+           "adam_no_decay_1d": args.adam_no_decay_1d, "opt_init": os.path.abspath(args.opt_init) if args.opt_init else "",
+           "opt_warm_schedule": args.opt_warm_schedule,
            "amp": amp_mode, "data": [os.path.abspath(d) for d in args.data], "t2_sub": args.t2_sub, "teacher": args.teacher}
+    gn_sum = torch.zeros((), device=dev, dtype=torch.float32)
+    gn_max = torch.zeros((), device=dev, dtype=torch.float32)
+    gn_cnt = torch.zeros((), device=dev, dtype=torch.int64)
+    gn_clip_cnt = torch.zeros((), device=dev, dtype=torch.int64)
+    gn_zero = torch.zeros((), device=dev, dtype=torch.float32)
     start = 0
     if args.ckpt_every > 0 and os.path.exists(ckpt):
         c = torch.load(ckpt, map_location=dev, weights_only=False)
@@ -4117,6 +4509,11 @@ def main():
             if use_wavg and c.get("wavg_state") is not None:
                 wavg_state = {k: v.to(dev) for k, v in c["wavg_state"].items()}
                 wavg_count = int(c.get("wavg_count", 0))
+            if c.get("gn_stats") is not None:
+                gn_sum.fill_(float(c["gn_stats"][0]))
+                gn_max.fill_(float(c["gn_stats"][1]))
+                gn_cnt.fill_(int(c["gn_stats"][2]))
+                gn_clip_cnt.fill_(int(c["gn_stats"][3]))
             # RNG states are CPU ByteTensors (map_location moved them; 2026-10-29: every resume failed).
             torch.set_rng_state(c["rng"].cpu())
             if c["cuda_rng"] is not None and torch.cuda.is_available():
@@ -4131,14 +4528,30 @@ def main():
         torch.save({"sig": sig, "step": step, "mods": {k: m.state_dict() for k, m in mods.items()}, "opt": opt.state_dict(),
                     "sched": sched.state_dict(), "scaler": scaler.state_dict() if scaler.is_enabled() else None,
                     "cdf_best": cdf_best, "wavg_state": wavg_state if use_wavg else None, "wavg_count": wavg_count,
+                    "gn_stats": (float(gn_sum.item()), float(gn_max.item()), int(gn_cnt.item()), int(gn_clip_cnt.item())),
                     "rng": torch.get_rng_state(),
                     "cuda_rng": torch.cuda.get_rng_state() if torch.cuda.is_available() else None}, tmp)
         os.replace(tmp, ckpt)
 
-    def _clip_grads():
+    def _measure_and_clip_grads():
+        nonlocal gn_sum, gn_max, gn_cnt, gn_clip_cnt
+        gn = None
         if args.grad_clip > 0.0:
-            for g_ in groups:
-                torch.nn.utils.clip_grad_norm_(g_["params"], args.grad_clip)
+            for ci, pl in enumerate(clip_param_lists):
+                n_ = torch.nn.utils.clip_grad_norm_(pl, args.grad_clip)
+                if ci == 0:
+                    gn = n_
+        elif clip_param_lists:
+            gn = _global_grad_norm(clip_param_lists[0])
+        if gn is not None:
+            gn_f = gn.float()
+            fin = torch.isfinite(gn_f)
+            gn_safe = torch.where(fin, gn_f, gn_zero)
+            gn_sum = gn_sum + gn_safe
+            gn_max = torch.maximum(gn_max, gn_safe)
+            gn_cnt = gn_cnt + fin.to(torch.int64)
+            if args.grad_clip > 0.0:
+                gn_clip_cnt = gn_clip_cnt + (fin & (gn_f > args.grad_clip)).to(torch.int64)
 
     def _wavg_update(step):
         nonlocal wavg_count
@@ -4168,13 +4581,12 @@ def main():
                                 max_kids=args.energy_chunk_kids, backward_scale=1.0,
                                 amp_ctx=amp_ctx, scaler=scaler)
             if scaler.is_enabled():
-                if args.grad_clip > 0.0:
-                    scaler.unscale_(opt)
-                    _clip_grads()
+                scaler.unscale_(opt)
+                _measure_and_clip_grads()
                 scaler.step(opt)
                 scaler.update()
             else:
-                _clip_grads()
+                _measure_and_clip_grads()
                 opt.step()
             _wavg_update(step)
             sched.step()
@@ -4302,14 +4714,13 @@ def main():
             loss = loss + args.kid_rank_weight * lk[0] + args.kid_abs_weight * lk[1] + args.value_weight * lk[2]
         if scaler.is_enabled():
             scaler.scale(loss).backward()
-            if args.grad_clip > 0.0:
-                scaler.unscale_(opt)
-                _clip_grads()
+            scaler.unscale_(opt)
+            _measure_and_clip_grads()
             scaler.step(opt)
             scaler.update()
         else:
             loss.backward()
-            _clip_grads()
+            _measure_and_clip_grads()
             opt.step()
         _wavg_update(step)
         sched.step()
@@ -4322,6 +4733,15 @@ def main():
                     cdf_best[k] = (v, step + 1, copy.deepcopy(cdf_heads[k].state_dict()))
     if os.path.exists(ckpt):
         os.remove(ckpt)
+    grad_norm_mean = None
+    grad_norm_max = None
+    if steps > 0:
+        gn_steps = int(gn_cnt.item())
+        grad_norm_mean = float((gn_sum / max(gn_steps, 1)).item()) if gn_steps > 0 else 0.0
+        grad_norm_max = float(gn_max.item()) if gn_steps > 0 else 0.0
+        clip_note = f" clipped={int(gn_clip_cnt.item())}/{gn_steps}" if args.grad_clip > 0.0 else ""
+        print(f"grad_norm: mean={grad_norm_mean:.4f} max={grad_norm_max:.4f} steps={gn_steps}{clip_note}")
+        opt_save_info = (opt, opt_compat)
     if use_wavg and wavg_count > 0:
         with torch.no_grad():
             if args.swa_start > 0.0:
@@ -4563,8 +4983,15 @@ def main():
     }
     if fixed_final is not None:
         save_meta["fixed_holdout"] = fixed_final
+    if grad_norm_mean is not None:
+        save_meta["grad_norm_mean"] = grad_norm_mean
+        save_meta["grad_norm_max"] = grad_norm_max
     save(save_meta)
-    print("final", json.dumps({"holdout": final, "records": ds.n, "t1_records": len(r1), "steps": steps}))
+    final_summary = {"holdout": final, "records": ds.n, "t1_records": len(r1), "steps": steps}
+    if grad_norm_mean is not None:
+        final_summary["grad_norm_mean"] = round(grad_norm_mean, 6)
+        final_summary["grad_norm_max"] = round(grad_norm_max, 6)
+    print("final", json.dumps(final_summary))
     mem("save + export")
 
 
