@@ -126,7 +126,6 @@ export const Piece = memo(function Piece({
 
   const tileR = Math.max(8, r - 2.6);
   const s = tileR / 18.4;
-  const hexH = tileR * Math.sqrt(3) * 0.5;
   const tilePath = roundedHexPath(tileR, 1.8 * s);
   const outerPath = roundedHexPath(tileR + 1.6 * s, 2.2 * s);
 
@@ -154,7 +153,6 @@ export const Piece = memo(function Piece({
         </clipPath>
       </defs>
       <g opacity={opacity}>
-        {grave && <path d={outerPath} fill="none" stroke={GRAVE_RING} strokeWidth={1.6 * s} opacity={0.92} />}
         {/* Flat-top hex token body */}
         <path
           d={tilePath}
@@ -170,12 +168,6 @@ export const Piece = memo(function Piece({
           <UnitGlyph unit={unit} color={glyphInk} cutout={tileFill} scale={glyphScale} y={glyphY} />
           {showStats && <HexStatsOverlay def={def} tileR={tileR} />}
         </g>
-
-        {grave && (
-          <text x={0} y={-hexH - 1.2 * s} textAnchor="middle" fontSize={6.8 * s} fill={GRAVE_RING}>
-            ♛
-          </text>
-        )}
 
         {/* State corner pip on upper-right sloped edge: cyan = moved, red = attacked, emerald '+' = newly spawned */}
         {movedOnly && (
@@ -203,6 +195,17 @@ export const Piece = memo(function Piece({
           </g>
         )}
       </g>
+
+      {/* Orthogonal graveyard marker: crisp † medallion on upper-left (shifts lower-left if lethal '!' takes upper-left),
+          leaving the hex border 100% dedicated to unit action status */}
+      {grave && (
+        <g transform={`translate(${-11.8 * s},${(showLethal ? 10.8 : -11.0) * s})`}>
+          <circle r={4.4 * s} fill="#242019" stroke={GRAVE_RING} strokeWidth={1.1 * s} />
+          <text textAnchor="middle" dy="0.36em" fontSize={7.0 * s} fontWeight={800} fill={GRAVE_RING}>
+            †
+          </text>
+        </g>
+      )}
 
       {/* Always-visible pulsing red '!' check warning badge on a Necromancer in lethal danger */}
       {showLethal && (

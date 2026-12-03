@@ -619,6 +619,86 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
   }, [firstSeat, secondSeat]);
 
   const boardSvgRef = useRef<SVGSVGElement | null>(null);
+  const workspaceRef = useRef<HTMLDivElement | null>(null);
+  const colBoardRef = useRef<HTMLDivElement | null>(null);
+  const colTurnRef = useRef<HTMLDivElement | null>(null);
+  const [paneWidths, setPaneWidths] = useState<{ board: number | null; turn: number | null }>(() => {
+    try {
+      const raw = localStorage.getItem("minions.paneWidths.v1");
+      if (raw) {
+        const p = JSON.parse(raw) as { board?: unknown; turn?: unknown };
+        return {
+          board: typeof p.board === "number" && Number.isFinite(p.board) ? p.board : null,
+          turn: typeof p.turn === "number" && Number.isFinite(p.turn) ? p.turn : null,
+        };
+      }
+    } catch {
+      /* ignore storage errors */
+    }
+    return { board: null, turn: null };
+  });
+  const [resizingPane, setResizingPane] = useState<"board" | "turn" | null>(null);
+  const paneWidthsRef = useRef(paneWidths);
+  paneWidthsRef.current = paneWidths;
+  const persistPaneWidths = useCallback((next: { board: number | null; turn: number | null }) => {
+    try {
+      localStorage.setItem("minions.paneWidths.v1", JSON.stringify(next));
+    } catch {
+      /* ignore storage errors */
+    }
+  }, []);
+  const startPaneResize = useCallback(
+    (which: "board" | "turn", hasThird: boolean, e: ReactPointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const targetEl = which === "board" ? colBoardRef.current : colTurnRef.current;
+      const wsEl = workspaceRef.current;
+      if (!targetEl || !wsEl) return;
+      const startX = e.clientX;
+      const startW = targetEl.getBoundingClientRect().width;
+      const wsW = wsEl.getBoundingClientRect().width;
+      const boardCur = colBoardRef.current?.getBoundingClientRect().width ?? 420;
+      const turnCur = colTurnRef.current?.getBoundingClientRect().width ?? 320;
+      setResizingPane(which);
+      const handleEl = e.currentTarget;
+      handleEl.setPointerCapture?.(e.pointerId);
+      const onMove = (ev: PointerEvent) => {
+        const dx = ev.clientX - startX;
+        if (which === "board") {
+          const reserve = hasThird ? Math.max(240, turnCur) + 284 : 312;
+          const maxW = Math.max(320, Math.min(920, wsW - reserve));
+          const w = Math.round(Math.max(260, Math.min(maxW, startW + dx)));
+          setPaneWidths((prev) => ({ ...prev, board: w }));
+        } else {
+          const reserve = boardCur + 284;
+          const maxW = Math.max(280, Math.min(680, wsW - reserve));
+          const w = Math.round(Math.max(230, Math.min(maxW, startW + dx)));
+          setPaneWidths((prev) => ({ ...prev, turn: w }));
+        }
+      };
+      const onUp = () => {
+        setResizingPane(null);
+        persistPaneWidths(paneWidthsRef.current);
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onUp);
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onUp);
+    },
+    [persistPaneWidths],
+  );
+  const resetPaneWidth = useCallback(
+    (which: "board" | "turn") => {
+      setPaneWidths((prev) => {
+        const next = { ...prev, [which]: null };
+        persistPaneWidths(next);
+        return next;
+      });
+    },
+    [persistPaneWidths],
+  );
   const dragStore = useMemo(() => new DragStore(), []);
   const suppressClickRef = useRef(false);
   const dragCleanupRef = useRef<(() => void) | null>(null);
@@ -2740,9 +2820,20 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
       )}
 
       {d && (
-        <div className={hasRightCol ? "minions-workspace minions-workspace--3col" : "minions-workspace minions-workspace--2col"}>
-          {/* ── Col 1: Board + Economy ───────────────────────────────────── */}
-          <div className="minions-col-board">
+        <div
+          ref={workspaceRef}
+          className={`${hasRightCol ? "minions-workspace minions-workspace--3col" : "minions-workspace minions-workspace--2col"}${
+            paneWidths.board !== null ? " minions-workspace--custom-board" : ""
+          }${resizingPane ? " minions-workspace--resizing" : ""}`}
+          style={
+            {
+              ...(paneWidths.board !== null ? { "--pane-board-w": `${paneWidths.board}px` } : {}),
+              ...(paneWidths.turn !== null ? { "--pane-turn-w": `${paneWidths.turn}px` } : {}),
+            } as CSSProperties
+          }
+        >
+          {/* ── Col 1: Board ─────────────────────────────────────────────── */}
+          <div ref={colBoardRef} className="minions-col-board">
             <div className="minions-board-controls">
               {hist && (
                 <span className="pill-toggle" title="move through the record">
@@ -2831,12 +2922,21 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
               dragStore={dragStore}
               svgRef={boardSvgRef}
             />
-
-            {summary && <EconomyHud board={d} diff={diff} summary={summary} />}
           </div>
 
-          {/* ── Col 2: Unified Turn, Unit Inspector & Game Record ────────── */}
-          <div className="minions-col-turn">
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize board and turn panel"
+            title="Drag to resize board pane (double-click to reset)"
+            className={`pane-resizer pane-resizer--board${resizingPane === "board" ? " pane-resizer--active" : ""}`}
+            onPointerDown={(e) => startPaneResize("board", hasRightCol, e)}
+            onDoubleClick={() => resetPaneWidth("board")}
+          />
+
+          {/* ── Col 2: Economy, Unified Turn, Unit Inspector & Game Record ─ */}
+          <div ref={colTurnRef} className="minions-col-turn">
+            {summary && <EconomyHud board={d} diff={diff} summary={summary} stacked />}
             <div
               className={`panel-card turn-card${
                 boardLive && d.winner === 0 ? (d.side === 0 ? " turn-card--yellow" : " turn-card--blue") : ""
@@ -3095,7 +3195,17 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
 
           {/* ── Col 3: Unified Lattice Search & Analysis ─────────────────── */}
           {hasRightCol && (
-            <div className="minions-col-right">
+            <>
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize turn panel and lattice inspector"
+                title="Drag to resize turn and lattice inspector panes (double-click to reset)"
+                className={`pane-resizer pane-resizer--turn${resizingPane === "turn" ? " pane-resizer--active" : ""}`}
+                onPointerDown={(e) => startPaneResize("turn", true, e)}
+                onDoubleClick={() => resetPaneWidth("turn")}
+              />
+              <div className="minions-col-right">
               {latticeOn ? (
                 /* Keyed: analysis and play are separate panels (switching remounts, so
                    play follows the net's moves again). */
@@ -3380,7 +3490,8 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
                   </AnalysisPanel>
                 )
               )}
-            </div>
+              </div>
+            </>
           )}
           <FlipShortcut key={latticeOn ? "flip-lat" : "flip-base"} onFlip={toggleFlip} />
         </div>

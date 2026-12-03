@@ -217,13 +217,15 @@ export interface EconomyHudProps {
   diff?: PositionDiff | null;
   /** One line per side, without reinforcements or the sparkline. */
   compact?: boolean;
+  /** Vertical stacked layout for embedding cleanly inside the side panel. */
+  stacked?: boolean;
   /** A precomputed `summarizeBoard(board)`, to skip recomputing it. */
   summary?: BoardSummary;
 }
 
 /** Yellow vs Blue strip: gold, income, graveyards, necromancer health and
  *  threat, reinforcements, net-worth balance and turns left. */
-export function EconomyHud({ board, diff, compact = false, summary: given }: EconomyHudProps) {
+export function EconomyHud({ board, diff, compact = false, stacked = false, summary: given }: EconomyHudProps) {
   const summary = useMemo(() => given ?? summarizeBoard(board), [given, board]);
   const toWin = board.spec.graveyardsToWin;
   const nwd = summary.netWorthDiff;
@@ -298,26 +300,52 @@ export function EconomyHud({ board, diff, compact = false, summary: given }: Eco
     );
   };
 
-  return (
-    <div className="hud-strip" style={compact ? { padding: "0.4rem 0.55rem", gap: "0.4rem 0.6rem" } : undefined}>
-      {sideBox(0)}
-      <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", fontSize: "0.82rem" }}>
-        <span title="Net worth, yellow minus blue (what the turn cap is decided on)" style={{ display: "inline-flex", alignItems: "center", gap: "0.3rem" }}>
-          {leader !== null && <SideDot side={leader} size={7} />}
-          <strong>NW {signed(nwd)}</strong>
+  const balanceRow = (
+    <div
+      className={stacked ? "hud-balance-row" : undefined}
+      style={{
+        display: "flex",
+        alignItems: "center",
+        justifyContent: stacked ? "space-between" : undefined,
+        gap: "0.45rem",
+        fontSize: stacked ? "0.78rem" : "0.82rem",
+        width: stacked ? "100%" : undefined,
+      }}
+    >
+      <span title="Net worth, yellow minus blue (what the turn cap is decided on)" style={{ display: "inline-flex", alignItems: "center", gap: "0.3rem" }}>
+        {leader !== null && <SideDot side={leader} size={7} />}
+        <strong>NW {signed(nwd)}</strong>
+      </span>
+      {!compact && <NetWorthSparkline values={board.nwHist.slice(-ADJ_WINDOW)} width={stacked ? 72 : 64} height={stacked ? 18 : 20} />}
+      {over ? (
+        <span className={`badge ${board.winner === 3 ? "badge--muted" : "badge--ok"}`}>
+          {board.winner === 3 ? "draw" : `${SIDE_NAME[board.winner - 1]} wins`}
         </span>
-        {!compact && <NetWorthSparkline values={board.nwHist.slice(-ADJ_WINDOW)} />}
-        {over ? (
-          <span className={`badge ${board.winner === 3 ? "badge--muted" : "badge--ok"}`}>
-            {board.winner === 3 ? "draw" : `${SIDE_NAME[board.winner - 1]} wins`}
-          </span>
-        ) : (
-          <span title={`Turn ${board.turn}; ${summary.turnsLeft} turn(s) before the cap`} style={MUTED}>
-            T{board.turn} · {summary.turnsLeft} left
-          </span>
-        )}
-      </div>
-      {sideBox(1)}
+      ) : (
+        <span title={`Turn ${board.turn}; ${summary.turnsLeft} turn(s) before the cap`} style={MUTED}>
+          T{board.turn} · {summary.turnsLeft} left
+        </span>
+      )}
+    </div>
+  );
+
+  return (
+    <div
+      className={`hud-strip${stacked ? " hud-strip--stacked" : ""}`}
+      style={compact ? { padding: "0.4rem 0.55rem", gap: "0.4rem 0.6rem" } : undefined}
+    >
+      {sideBox(0)}
+      {stacked ? (
+        <>
+          {sideBox(1)}
+          {balanceRow}
+        </>
+      ) : (
+        <>
+          {balanceRow}
+          {sideBox(1)}
+        </>
+      )}
     </div>
   );
 }
