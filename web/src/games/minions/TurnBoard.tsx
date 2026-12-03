@@ -86,8 +86,10 @@ export interface PieceProps {
   cell: number;
   /** pstate byte (moved / attacked / exhausted bits, damage). */
   pstate: number;
-  /** Standing on a graveyard: draws the gold hex halo. */
+  /** Standing on a graveyard: draws the upper-left † medallion. */
   grave?: boolean;
+  /** Spawned on the compared turn (post-turn reminder when `exhausted` was cleared at turn end). */
+  spawned?: boolean;
   /** Overlay physical-token-style stats (cost/rebate, speed+type, spawn, atk+def) on the hex. */
   showStats?: boolean;
   /** Necromancer is under lethal threat: draws an always-visible pulsing red `!` check warning badge. */
@@ -106,6 +108,7 @@ export const Piece = memo(function Piece({
   cell,
   pstate,
   grave = false,
+  spawned = false,
   showStats = false,
   lethal = false,
   r = HEX_R,
@@ -119,6 +122,7 @@ export const Piece = memo(function Piece({
   const exhausted = isExhausted(pstate);
   const attacked = !exhausted && hasAttacked(pstate);
   const movedOnly = !exhausted && !attacked && hasMoved(pstate);
+  const spawnReminder = !exhausted && !attacked && !movedOnly && spawned;
   const lumberDone = movedOnly && def.lumbering;
   const opacity = exhausted ? 0.54 : attacked ? 0.62 : lumberDone ? 0.76 : movedOnly ? 0.94 : 1;
 
@@ -127,15 +131,16 @@ export const Piece = memo(function Piece({
   const tilePath = roundedHexPath(tileR, 1.8 * s);
   const outerPath = roundedHexPath(tileR + 1.6 * s, 2.2 * s);
 
-  const ringStroke = exhausted
-    ? "#34d399"
-    : attacked
-      ? "#f87171"
-      : movedOnly
-        ? "#38bdf8"
-        : "rgba(15,20,28,0.45)";
-  const ringWidth = exhausted || attacked || movedOnly ? 1.9 * s : 0.9 * s;
-  const ringDash = exhausted ? "2.2 2.2" : attacked ? "3.6 2" : movedOnly ? "4.8 2.2" : undefined;
+  const ringStroke =
+    exhausted || spawnReminder
+      ? "#34d399"
+      : attacked
+        ? "#f87171"
+        : movedOnly
+          ? "#38bdf8"
+          : "rgba(15,20,28,0.45)";
+  const ringWidth = exhausted || spawnReminder || attacked || movedOnly ? 1.9 * s : 0.9 * s;
+  const ringDash = exhausted || spawnReminder ? "2.2 2.2" : attacked ? "3.6 2" : movedOnly ? "4.8 2.2" : undefined;
 
   const tileFill = SIDE_FILL[side];
   const glyphInk = SIDE_INK[side];
@@ -143,7 +148,7 @@ export const Piece = memo(function Piece({
   const glyphY = (showStats ? (def.cost > 0 ? 0.0 : -1.2) : unit === 0 ? 0.8 : 0) * s;
   const showLethal = !!def.necromancer && lethal;
 
-  const hasStateRing = exhausted || attacked || movedOnly;
+  const hasStateRing = exhausted || spawnReminder || attacked || movedOnly;
 
   return (
     <g style={{ pointerEvents: "none" }}>
@@ -186,38 +191,39 @@ export const Piece = memo(function Piece({
         </path>
       )}
 
-      {/* State corner pip on upper-right sloped edge: cyan = moved, red = attacked, emerald '+' = newly spawned */}
+      {/* State corner pip on upper-right sloped edge (tucked strictly inside HEX_R boundary so adjacent hexes/pieces never clip):
+          cyan = moved, red = attacked, emerald '+' = newly spawned / post-turn spawn reminder */}
       {movedOnly && (
-        <circle cx={11.8 * s} cy={-11.0 * s} r={3.1 * s} fill="#38bdf8" stroke="#151921" strokeWidth={1 * s} />
+        <circle cx={10.6 * s} cy={-9.8 * s} r={2.9 * s} fill="#38bdf8" stroke="#151921" strokeWidth={0.95 * s} />
       )}
       {attacked && (
-        <circle cx={11.8 * s} cy={-11.0 * s} r={3.1 * s} fill="#f87171" stroke="#151921" strokeWidth={1 * s} />
+        <circle cx={10.6 * s} cy={-9.8 * s} r={2.9 * s} fill="#f87171" stroke="#151921" strokeWidth={0.95 * s} />
       )}
-      {exhausted && (
-        <g transform={`translate(${11.8 * s},${-11.0 * s})`}>
-          <circle r={4.0 * s} fill="#10b981" stroke="#151921" strokeWidth={1 * s} />
-          <text textAnchor="middle" dy="0.35em" fontSize={7.2 * s} fontWeight={800} fill="#0b1218">
+      {(exhausted || spawnReminder) && (
+        <g transform={`translate(${10.4 * s},${-9.6 * s})`}>
+          <circle r={3.7 * s} fill="#10b981" stroke="#151921" strokeWidth={0.95 * s} />
+          <text textAnchor="middle" dy="0.35em" fontSize={6.8 * s} fontWeight={800} fill="#0b1218">
             +
           </text>
         </g>
       )}
 
-      {/* Damage badge on lower-right sloped edge (tucked clear of bottom stat ribbon & spawn badge) */}
+      {/* Damage badge on lower-right sloped edge (tucked inside hex boundary & clear of bottom stat ribbon) */}
       {dmg > 0 && (
-        <g transform={`translate(${(showStats ? 13.8 : 12.0) * s},${(showStats ? 11.4 : 10.6) * s})`}>
-          <circle r={(showStats ? 4.3 : 5.2) * s} fill="#c0392b" stroke="#151921" strokeWidth={0.85 * s} />
-          <text textAnchor="middle" dy="0.35em" fontSize={(showStats ? 6.0 : 7.2) * s} fontWeight={800} fill="#fff">
+        <g transform={`translate(${(showStats ? 10.4 : 10.0) * s},${(showStats ? 9.5 : 9.2) * s})`}>
+          <circle r={(showStats ? 3.8 : 4.5) * s} fill="#c0392b" stroke="#151921" strokeWidth={0.85 * s} />
+          <text textAnchor="middle" dy="0.35em" fontSize={(showStats ? 5.6 : 6.5) * s} fontWeight={800} fill="#fff">
             -{dmg}
           </text>
         </g>
       )}
 
       {/* Orthogonal graveyard marker: crisp † medallion on upper-left (shifts lower-left if lethal '!' takes upper-left),
-          leaving the hex border 100% dedicated to unit action status */}
+          tucked inside hex boundary and leaving the hex border 100% dedicated to unit action status */}
       {grave && (
-        <g transform={`translate(${-11.8 * s},${(showLethal ? 10.8 : -11.0) * s})`}>
-          <circle r={4.4 * s} fill="#242019" stroke={GRAVE_RING} strokeWidth={1.1 * s} />
-          <text textAnchor="middle" dy="0.36em" fontSize={7.0 * s} fontWeight={800} fill={GRAVE_RING}>
+        <g transform={`translate(${-10.2 * s},${(showLethal ? 9.6 : -9.5) * s})`}>
+          <circle r={3.9 * s} fill="#242019" stroke={GRAVE_RING} strokeWidth={1.0 * s} />
+          <text textAnchor="middle" dy="0.36em" fontSize={6.6 * s} fontWeight={800} fill={GRAVE_RING}>
             †
           </text>
         </g>
@@ -225,15 +231,15 @@ export const Piece = memo(function Piece({
 
       {/* Always-visible pulsing red '!' check warning badge on a Necromancer in lethal danger */}
       {showLethal && (
-        <g transform={`translate(${-11.8 * s},${-11.0 * s})`}>
-          <circle r={5.2 * s} fill="#ef4444" opacity={0.65}>
-            <animate attributeName="r" values={`${5.0 * s};${8.2 * s};${5.0 * s}`} dur="1.15s" repeatCount="indefinite" />
+        <g transform={`translate(${-9.6 * s},${-9.0 * s})`}>
+          <circle r={4.6 * s} fill="#ef4444" opacity={0.65}>
+            <animate attributeName="r" values={`${4.5 * s};${6.8 * s};${4.5 * s}`} dur="1.15s" repeatCount="indefinite" />
             <animate attributeName="opacity" values="0.7;0;0.7" dur="1.15s" repeatCount="indefinite" />
           </circle>
-          <circle r={5.2 * s} fill="#dc2626" stroke="#11151b" strokeWidth={1.15 * s}>
+          <circle r={4.6 * s} fill="#dc2626" stroke="#11151b" strokeWidth={1.05 * s}>
             <animate attributeName="fill" values="#dc2626;#ef4444;#dc2626" dur="1.15s" repeatCount="indefinite" />
           </circle>
-          <text textAnchor="middle" dy="0.36em" fontSize={8.2 * s} fontWeight={900} fill="#ffffff">
+          <text textAnchor="middle" dy="0.36em" fontSize={7.4 * s} fontWeight={900} fill="#ffffff">
             !
           </text>
         </g>
@@ -683,18 +689,27 @@ export const TurnBoard = memo(function TurnBoard(props: TurnBoardProps) {
             ))}
         </g>
 
-        {cells.map((i) => {
-          if (d.cells[i] === 0) return null;
-          const isLethal =
-            d.winner === 0 &&
-            ((summary?.sides[0].necroCell === i && !!summary.sides[0].necroThreats?.lethal) ||
-              (summary?.sides[1].necroCell === i && !!summary.sides[1].necroThreats?.lethal));
-          return (
-            <g key={`p${i}`} transform={at(i)}>
-              <Piece cell={d.cells[i]} pstate={d.pstate[i]} grave={spec.isGraveyard[i]} lethal={isLethal} />
-            </g>
-          );
-        })}
+        {(() => {
+          const marksSpawned = new Set((marks?.spawns ?? []).map(([cell]) => cell));
+          return cells.map((i) => {
+            if (d.cells[i] === 0) return null;
+            const isLethal =
+              d.winner === 0 &&
+              ((summary?.sides[0].necroCell === i && !!summary.sides[0].necroThreats?.lethal) ||
+                (summary?.sides[1].necroCell === i && !!summary.sides[1].necroThreats?.lethal));
+            return (
+              <g key={`p${i}`} transform={at(i)}>
+                <Piece
+                  cell={d.cells[i]}
+                  pstate={d.pstate[i]}
+                  grave={spec.isGraveyard[i]}
+                  spawned={!!diff?.spawned.has(i) && !marksSpawned.has(i)}
+                  lethal={isLethal}
+                />
+              </g>
+            );
+          });
+        })()}
 
         {threatOverlay?.necro != null && (
           <g transform={at(threatOverlay.necro)} pointerEvents="none">

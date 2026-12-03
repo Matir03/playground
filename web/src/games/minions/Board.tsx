@@ -3750,83 +3750,110 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
     const spawnZone = new Set(p.spawns && d.winner === 0 ? spawnCells(d, d.side) : []);
     return (
       <>
-        {cells.map((i) => {
-          const c = d.cells[i];
-          const grave = spec.isGraveyard[i];
-          const isSpawn = p.spawnSet.has(i);
-          const isSel = p.selected === i;
-          const isAttack = !p.ringMode && p.attackSet.has(i);
-          const isFutureAttack = !p.ringMode && !isAttack && p.futureAttackMap.has(i);
-          const isMove = !p.ringMode && p.moveSet.has(i);
-          const ringAt = p.ringMode ? p.ring.indexOf(i) : -1;
-          const isRingNext = p.ringMode && p.ringNext.has(i);
-          const cv = p.control?.values[i];
-          return (
-            <g key={i} transform={at(i)} pointerEvents="none">
-              <polygon
-                points={spec.hexPoints}
-                fill={isSpawn ? "#2f5c3a" : grave ? "#4a4438" : "#333942"}
-                stroke={isSel ? "#f4f4f4" : isAttack ? ATTACK_NOW : isFutureAttack ? ATTACK_FUTURE : "#161a20"}
-                strokeWidth={isSel || isAttack || isFutureAttack ? 2.5 : 1}
-              />
-              {isAttack && (
-                <polygon points={spec.hexPoints} transform="scale(0.92)" fill="rgba(239,107,85,0.18)" stroke="none" />
-              )}
-              {isFutureAttack && (
+        {/* Layer 1: Hex tiles & cell-level highlights (rendered strictly below all pieces so neighboring hexes never clip piece corner badges) */}
+        <g pointerEvents="none">
+          {cells.map((i) => {
+            const c = d.cells[i];
+            const grave = spec.isGraveyard[i];
+            const isSpawn = p.spawnSet.has(i);
+            const isSel = p.selected === i;
+            const isAttack = !p.ringMode && p.attackSet.has(i);
+            const isFutureAttack = !p.ringMode && !isAttack && p.futureAttackMap.has(i);
+            const isMove = !p.ringMode && p.moveSet.has(i);
+            const cv = p.control?.values[i];
+            return (
+              <g key={`h${i}`} transform={at(i)}>
                 <polygon
                   points={spec.hexPoints}
-                  transform="scale(0.9)"
-                  fill="rgba(245,158,11,0.16)"
-                  stroke={ATTACK_FUTURE}
-                  strokeWidth={1.3}
-                  strokeDasharray="3.5 2.5"
+                  fill={isSpawn ? "#2f5c3a" : grave ? "#4a4438" : "#333942"}
+                  stroke={isSel ? "#f4f4f4" : isAttack ? ATTACK_NOW : isFutureAttack ? ATTACK_FUTURE : "#161a20"}
+                  strokeWidth={isSel || isAttack || isFutureAttack ? 2.5 : 1}
                 />
-              )}
-              {grave && c === 0 && <polygon points={spec.hexPoints} transform="scale(0.8)" fill="none" stroke={GRAVE_RING} strokeWidth={1.5} />}
-              {cv !== undefined && p.control && (
-                <polygon points={spec.hexPoints} fill={`rgba(${p.control.rgb},${(cv * 0.72).toFixed(3)})`} />
-              )}
-              {threatHit[i] === 1 && (
-                <polygon
-                  points={spec.hexPoints}
-                  transform="scale(0.86)"
-                  fill={d.side === 1 ? "rgba(234,179,8,0.16)" : "rgba(59,130,246,0.2)"}
-                  stroke="#ff5a5a"
-                  strokeOpacity={0.55}
-                  strokeDasharray="3 2"
-                />
-              )}
-              {spawnZone.has(i) && (
-                <polygon points={spec.hexPoints} transform="scale(0.72)" fill="none" stroke={SIDE_FILL[d.side]} strokeWidth={2} strokeDasharray="4 3" />
-              )}
-              {grave && c === 0 && !isMove && !isSpawn && (
-                <text textAnchor="middle" dy="0.35em" fontSize={15} fill="#9a8f74">
-                  †
-                </text>
-              )}
-              {c !== 0 && (
+                {isAttack && (
+                  <polygon points={spec.hexPoints} transform="scale(0.92)" fill="rgba(239,107,85,0.18)" stroke="none" />
+                )}
+                {isFutureAttack && (
+                  <polygon
+                    points={spec.hexPoints}
+                    transform="scale(0.9)"
+                    fill="rgba(245,158,11,0.16)"
+                    stroke={ATTACK_FUTURE}
+                    strokeWidth={1.3}
+                    strokeDasharray="3.5 2.5"
+                  />
+                )}
+                {grave && c === 0 && <polygon points={spec.hexPoints} transform="scale(0.8)" fill="none" stroke={GRAVE_RING} strokeWidth={1.5} />}
+                {cv !== undefined && p.control && (
+                  <polygon points={spec.hexPoints} fill={`rgba(${p.control.rgb},${(cv * 0.72).toFixed(3)})`} />
+                )}
+                {threatHit[i] === 1 && (
+                  <polygon
+                    points={spec.hexPoints}
+                    transform="scale(0.86)"
+                    fill={d.side === 1 ? "rgba(234,179,8,0.16)" : "rgba(59,130,246,0.2)"}
+                    stroke="#ff5a5a"
+                    strokeOpacity={0.55}
+                    strokeDasharray="3 2"
+                  />
+                )}
+                {spawnZone.has(i) && (
+                  <polygon points={spec.hexPoints} transform="scale(0.72)" fill="none" stroke={SIDE_FILL[d.side]} strokeWidth={2} strokeDasharray="4 3" />
+                )}
+                {grave && c === 0 && !isMove && !isSpawn && (
+                  <text textAnchor="middle" dy="0.35em" fontSize={15} fill="#9a8f74">
+                    †
+                  </text>
+                )}
+                {isMove && <circle r={5} fill="rgba(120,220,140,0.9)" />}
+                {isSpawn && <circle r={5} fill="rgba(150,230,170,0.95)" />}
+              </g>
+            );
+          })}
+        </g>
+
+        {/* Layer 2: Pieces (rendered above all hex polygons so corner badges are never clipped by neighboring hexes) */}
+        <g pointerEvents="none">
+          {cells.map((i) => {
+            const c = d.cells[i];
+            if (c === 0) return null;
+            return (
+              <g key={`p${i}`} transform={at(i)}>
                 <Piece
                   cell={c}
                   pstate={d.pstate[i]}
-                  grave={grave}
+                  grave={spec.isGraveyard[i]}
+                  spawned={!!p.diff?.spawned.has(i)}
                   showStats={p.showStats}
                   lethal={d.winner === 0 && pieceUnit(c) === 0 && (p.necroLethal?.[pieceSide(c)] ?? false)}
                 />
-              )}
-              {isMove && <circle r={5} fill="rgba(120,220,140,0.9)" />}
-              {ringAt >= 0 && (
-                <>
-                  <polygon points={spec.hexPoints} fill="none" stroke="#b49cff" strokeWidth={3} />
-                  <text x={13} y={-11} fontSize={11} fontWeight={700} fill="#d9ccff">
-                    {ringAt + 1}
-                  </text>
-                </>
-              )}
-              {isRingNext && <circle cx={13} cy={11} r={5} fill={p.ring.length >= 2 && i === p.ring[0] ? "#ffd166" : "#b49cff"} />}
-              {isSpawn && <circle r={5} fill="rgba(150,230,170,0.95)" />}
-            </g>
-          );
-        })}
+              </g>
+            );
+          })}
+        </g>
+
+        {/* Layer 3: Over-piece cyclic-move indicators & threat-toggle necromancer ring */}
+        {p.ringMode && (
+          <g pointerEvents="none">
+            {cells.map((i) => {
+              const ringAt = p.ring.indexOf(i);
+              const isRingNext = p.ringNext.has(i);
+              if (ringAt < 0 && !isRingNext) return null;
+              return (
+                <g key={`r${i}`} transform={at(i)}>
+                  {ringAt >= 0 && (
+                    <>
+                      <polygon points={spec.hexPoints} fill="none" stroke="#b49cff" strokeWidth={3} />
+                      <text x={13} y={-11} fontSize={11} fontWeight={700} fill="#d9ccff">
+                        {ringAt + 1}
+                      </text>
+                    </>
+                  )}
+                  {isRingNext && <circle cx={13} cy={11} r={5} fill={p.ring.length >= 2 && i === p.ring[0] ? "#ffd166" : "#b49cff"} />}
+                </g>
+              );
+            })}
+          </g>
+        )}
         {necroThreatened !== null && (
           <g transform={at(necroThreatened)} pointerEvents="none">
             <circle r={16} fill="none" stroke={KILL} strokeWidth={2.5}>
@@ -3842,6 +3869,7 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
     spec,
     cells,
     at,
+    p.diff,
     p.spawnSet,
     p.selected,
     p.attackSet,
