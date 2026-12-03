@@ -3,7 +3,7 @@
 # Minions on the full game's 10x10 board (cargo feature board10: ten graveyards, eight to win, necromancers c2/h7).
 # Loop: generate with newest chain net (or champion if SP_CHAMP=1) -> train on last WINDOW compatible gens
 # (clean V1/V2 isolation via LVIEW_V2 marker, DATA_MIN_GEN, MIN_WINDOW) -> periodic eval every CHECK_EVERY (4) gens
-# (eval_match.sh: 32g vs champion, promotes at CHECK_GATE_MIN=0.50; separate 12-gen gate disabled by default: GATE_EVERY=0).
+# (eval_match.sh: 32g vs champion, promotes at > CHECK_GATE_MIN=0.50; separate 12-gen gate disabled by default: GATE_EVERY=0).
 # Self-play, training, and synchronous evals/gates (GATE_SYNC=1)
 # never share the GPU.
 # Stop: touch $D/STOP (checked between generations). Launch via start_cycle.sh.
@@ -29,9 +29,12 @@ CHAIN=${CHAIN:-1}
 SP_CHAMP=${SP_CHAMP:-0}
 KEEP_DATA=${KEEP_DATA:-12}
 KEEP_TRT_CACHES=${KEEP_TRT_CACHES:-4}
+ENERGY_MAX_GENS=${ENERGY_MAX_GENS:-4}
+OPT_PERSIST=${OPT_PERSIST:-1}
 START_MEAN=${START_MEAN:-0}
 VPRIOR=${VPRIOR:-100}
 export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.46}
+export LATTICE_FOLLOW_SPAWN_MRV=${LATTICE_FOLLOW_SPAWN_MRV:-1}
 mkdir -p "$D/data" "$D/nets" "$D/explorer"
 rm -f "$D/gate.lock" "$D/evals.lock" "$D/training.busy" "$D/gate.busy"
 if [ ! -x "$BIN" ]; then
@@ -177,9 +180,13 @@ train_gen() {  # train_gen <g>: train gen g from $(base) on the last WINDOW comp
   echo "=== gen $g: train on$data ($(date +%T))"
   touch "$D/training.busy"
   local ok=0
+  local opt_args=()
+  if [ "${OPT_PERSIST:-1}" = 1 ] && [ -f "$prev/opt.pt" ]; then
+    opt_args=(--opt-init "$prev/opt.pt")
+  fi
   for try in 1 2; do
     if $PY python/minions_lattice_learner.py --data $data --t1 "$prev/net.pt" --t1-arch "$T1_ARCH" --init "$prev/t2.pt" --arch "$T2_ARCH" \
-      --out "$D/nets/gen$g.tmp" --epochs "$EPOCHS" --lr "$LR" --seed "$g" --t1-batch "${T1_BATCH:-512}" $LEARN_FLAGS > "$D/nets/gen$g.train.log" 2>&1; then
+      "${opt_args[@]}" --out "$D/nets/gen$g.tmp" --epochs "$EPOCHS" --lr "$LR" --seed "$g" --t1-batch "${T1_BATCH:-256}" $LEARN_FLAGS > "$D/nets/gen$g.train.log" 2>&1; then
       ok=1
       break
     fi
@@ -191,7 +198,7 @@ train_gen() {  # train_gen <g>: train gen g from $(base) on the last WINDOW comp
   [ "$ok" = 1 ] || return 1
   rm -rf "$D/nets/gen$g"; mv "$D/nets/gen$g.tmp" "$D/nets/gen$g"
   [ "${CHAIN:-1}" = 1 ] && echo "$g" > "$D/chain"
-  grep -E '^(t2:|holdout|fixed_holdout)' "$D/nets/gen$g.train.log" | sed 's/^/  /'
+  grep -E '^(t2:|holdout|fixed_holdout|grad_norm:|\[opt-init\])' "$D/nets/gen$g.train.log" | sed 's/^/  /'
 }
 prune_trt_caches() {  # prune_trt_caches <cur_gen>: remove rebuildable *.trt_cache from old nets/gen* dirs
   local cur=$1 keep=${KEEP_TRT_CACHES:-4}
@@ -289,7 +296,11 @@ while [ ! -f "$D/STOP" ]; do
     fi
   fi
   for old in $(ls "$D/data" | sed -n 's/^gen\([0-9]*\)$/\1/p' | sort -n); do
-    [ "$old" -le $((gen - KEEP_DATA)) ] && rm -rf "$D/data/gen$old"
+    if [ "$old" -le $((gen - KEEP_DATA)) ]; then
+      rm -rf "$D/data/gen$old"
+    elif [ "${ENERGY_MAX_GENS:-4}" -gt 0 ] && [ "$old" -le $((gen - ENERGY_MAX_GENS)) ] && [ -d "$D/data/gen$old/t1e" ]; then
+      rm -rf "$D/data/gen$old/t1e"
+    fi
   done
   prune_trt_caches "$gen"
   gen=$((gen + 1))

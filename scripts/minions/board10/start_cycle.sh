@@ -7,7 +7,7 @@
 #   pairwise_ver energy training.
 # - Adaptive rooted T2 (--rooted-min 16 --rooted-n 0 --rooted-budget 24000) instead of fixed 512 descents (was 860s = 74% of gen).
 # - Fast AMP + memmap ESet + --energy-detach + --freeze-bn + --hash-holdout + CDF=0/CDF2=0 (~5x faster training: ~45s vs 261s).
-# - 4-gen promoting gate matches (CHECK_EVERY=4, 32g vs champion, promotes at >= 0.50; separate 12-gen gate disabled: GATE_EVERY=0).
+# - 4-gen promoting gate matches (CHECK_EVERY=4, 32g vs champion, promotes at > 0.50; separate 12-gen gate disabled: GATE_EVERY=0).
 cd /home/matir/playground
 D=data/models/minions/board10
 if ps -eo args | grep -q "^bash $D/cycle.sh"; then
@@ -21,7 +21,7 @@ export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.46}
 export FIXED_HOLDOUT_DIR=${FIXED_HOLDOUT_DIR:-$D/fixed_holdout}
 if [ -n "${DATA_MIN_GEN:-}" ]; then export DATA_MIN_GEN; fi
 export T1_ARCH=${T1_ARCH:-pos:128x10} T2_ARCH=${T2_ARCH:-48x6}
-export T1_BATCH=${T1_BATCH:-512} T2_BATCH=${T2_BATCH:-512}
+export T1_BATCH=${T1_BATCH:-256} T2_BATCH=${T2_BATCH:-512}
 
 # V2 + Section 5 + Phase 3 training upgrades (all env-overridable):
 # - lview_v2 + gpool + gpool-se + kid-move-gather + --t1-node on 48x6 (full 10x10 r=12 RF)
@@ -43,8 +43,8 @@ ENERGY_TARGET=${ENERGY_TARGET:-pairwise_ver}
 ENERGY_TAU=${ENERGY_TAU:-0.05}
 ENERGY_MIN_GROUP_VISITS=${ENERGY_MIN_GROUP_VISITS:-${EMIN:-$((N1 * 3 / 4))}}
 ENERGY_DETACH=${ENERGY_DETACH:-1}
-ENERGY_MAX_GENS=${ENERGY_MAX_GENS:-4}
-ENERGY_CHUNK_KIDS=${ENERGY_CHUNK_KIDS:-1024}
+export ENERGY_MAX_GENS=${ENERGY_MAX_GENS:-4}
+ENERGY_CHUNK_KIDS=${ENERGY_CHUNK_KIDS:-4096}
 ENERGY_STRAT_TOP=${ENERGY_STRAT_TOP:-32}
 ENERGY_PAIR_REL=${ENERGY_PAIR_REL:-1}
 ENERGY_BATCH=${ENERGY_BATCH:-128}
@@ -57,6 +57,13 @@ CDF=${CDF:-0}
 CDF2=${CDF2:-0}
 HASH_HOLDOUT=${HASH_HOLDOUT:-1}
 HOLDOUT_ENERGY_MAX=${HOLDOUT_ENERGY_MAX:-512}
+# Stage-balanced T2 loss norm + optimization stability (use 1.0,1.0,1.0 with --rooted-stage-balance to avoid double-correction).
+T2_PER_RECORD_NORM=${T2_PER_RECORD_NORM:-1}
+T2_STAGE_WEIGHTS=${T2_STAGE_WEIGHTS:-1.0,1.0,1.0}
+SWA_START=${SWA_START:-0.5}
+ADAM_NO_DECAY_1D=${ADAM_NO_DECAY_1D:-1}
+OPT_WARM_SCHEDULE=${OPT_WARM_SCHEDULE:-cosine}
+export OPT_PERSIST=${OPT_PERSIST:-1}
 if [ -z "${LEARN_FLAGS+x}" ]; then
   LEARN_FLAGS="--lview"
   if [ "$LVIEW_V2" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --lview-v2"; fi
@@ -87,6 +94,17 @@ if [ -z "${LEARN_FLAGS+x}" ]; then
   if [ "$CDF2" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --cdf2"; fi
   if [ "$HASH_HOLDOUT" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --hash-holdout"; fi
   if [ "$HOLDOUT_ENERGY_MAX" != 0 ]; then LEARN_FLAGS="$LEARN_FLAGS --holdout-energy-max $HOLDOUT_ENERGY_MAX"; fi
+  if [ "$T2_PER_RECORD_NORM" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --t2-per-record-norm"; fi
+  if [ -n "${T2_STAGE_WEIGHTS:-}" ] && [ "$T2_STAGE_WEIGHTS" != "none" ]; then
+    LEARN_FLAGS="$LEARN_FLAGS --t2-stage-weights $T2_STAGE_WEIGHTS"
+  fi
+  if [ "$SWA_START" != 0 ] && [ "$SWA_START" != "0.0" ]; then
+    LEARN_FLAGS="$LEARN_FLAGS --swa-start $SWA_START"
+  fi
+  if [ "$ADAM_NO_DECAY_1D" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --adam-no-decay-1d"; fi
+  if [ "$OPT_PERSIST" = 1 ] && [ -n "${OPT_WARM_SCHEDULE:-}" ]; then
+    LEARN_FLAGS="$LEARN_FLAGS --opt-warm-schedule $OPT_WARM_SCHEDULE"
+  fi
   if [ "$NO_STEPS_EXPORT_ONNX" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --no-steps-export-onnx"; fi
   if [ "$SKIP_HOLDOUT_BEFORE" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --skip-holdout-before"; fi
   if [ -n "${FIXED_HOLDOUT_DIR:-}" ] && [ -d "$FIXED_HOLDOUT_DIR" ]; then
@@ -109,6 +127,7 @@ ROOTED_MIN_SPAWNS=${ROOTED_MIN_SPAWNS:-8}
 ROOTED_CAP_MOVES=${ROOTED_CAP_MOVES:-512}
 ROOTED_CAP_SPAWNS=${ROOTED_CAP_SPAWNS:-640}
 ROOTED_SPAWN_DEBIAS=${ROOTED_SPAWN_DEBIAS:-1}
+ROOTED_STAGE_BALANCE=${ROOTED_STAGE_BALANCE:-1}
 ROOTED_N=${ROOTED_N:-0}
 ROOTED_BUDGET=${ROOTED_BUDGET:-24000}
 ROOTED_TASKS=${ROOTED_TASKS:-${RTASKS:-8}}
@@ -121,13 +140,18 @@ if [ "$ROOTED_MIN_SPAWNS" != 0 ]; then ROOTED_EXTRA="$ROOTED_EXTRA --rooted-min-
 if [ "$ROOTED_CAP_MOVES" != 0 ]; then ROOTED_EXTRA="$ROOTED_EXTRA --rooted-cap-moves $ROOTED_CAP_MOVES"; fi
 if [ "$ROOTED_CAP_SPAWNS" != 0 ]; then ROOTED_EXTRA="$ROOTED_EXTRA --rooted-cap-spawns $ROOTED_CAP_SPAWNS"; fi
 if [ "$ROOTED_SPAWN_DEBIAS" = 1 ]; then ROOTED_EXTRA="$ROOTED_EXTRA --rooted-spawn-debias"; fi
+if [ "$ROOTED_STAGE_BALANCE" = 1 ]; then ROOTED_EXTRA="$ROOTED_EXTRA --rooted-stage-balance"; fi
 export T2_RECORDS="${T2_RECORDS:---target-t1 $TARGET_T1 --rooted-frac 1.0 --rooted-per-t1 $ROOTED_PER_T1 --rooted-secs 0 --rooted-min $ROOTED_MIN --rooted-n $ROOTED_N --rooted-budget $ROOTED_BUDGET --rooted-tasks $ROOTED_TASKS --rooted-inflight $ROOTED_INFLIGHT$ROOTED_EXTRA}"
 
-# Calibrated board10 opening distribution (Phase 4: --from-start full games with --handicap 3 + OPEN_MONEY=1 -> symmetric
-# 33%/33%/33% on h in {2,3,4} around the exact h=3 even point, avoiding Task::Opening's 98% tempo bias and N(3.5,1.0)'s 65% Blue skew).
+# Balanced board10 self-play opening distribution: 80% 2-turn net-sampled openings + even-bid (25% +/-$1 jitter for
+# money-slope calibration) and 20% --from-start with --handicap-range 2,3 (never (1,3)/(0,4) blowouts).
 export START_MEAN=0
 export FROM_START=${FROM_START:-1}
 export HANDICAP=${HANDICAP:-3}
+export HANDICAP_RANGE=${HANDICAP_RANGE:-2,3}
+OPEN_EVEN_BID_FRAC=${OPEN_EVEN_BID_FRAC:-0.80}
+OPEN_EVEN_BID_TURNS=${OPEN_EVEN_BID_TURNS:-2}
+OPEN_EVEN_BID_JITTER_FRAC=${OPEN_EVEN_BID_JITTER_FRAC:-0.25}
 export FULL_GAMES=${FULL_GAMES:-1} OPEN_MIN=${OPEN_MIN:-4} OPEN_ZERO=${OPEN_ZERO:-0.20} OPEN_MONEY=${OPEN_MONEY:-1}
 REFILL_SESSIONS=${REFILL_SESSIONS:-2}
 export POOL_GENS=${POOL_GENS:-20} POOL_MIN=${POOL_MIN:-6144}
@@ -167,6 +191,7 @@ DECIDED_SPREAD=${DECIDED_SPREAD:-0.012}
 DECIDED_MIN_TURN=${DECIDED_MIN_TURN:-14}
 DECIDED_SKIP_ROOTED=${DECIDED_SKIP_ROOTED:-1}
 DECIDED_SKIP_QUOTA=${DECIDED_SKIP_QUOTA:-0}
+DECIDED_MIN_CHILD_VISITS=${DECIDED_MIN_CHILD_VISITS:-2}
 T1_EARLY_N1=${T1_EARLY_N1:-1200}
 T1_EARLY_TURNS=${T1_EARLY_TURNS:-8}
 PICK_LCB_C=${PICK_LCB_C:-0}
@@ -336,6 +361,7 @@ if [ "$DECIDED_N1" != 0 ]; then
   if [ "$DECIDED_MIN_TURN" != 0 ]; then SEARCH_FLAGS="$SEARCH_FLAGS --decided-min-turn $DECIDED_MIN_TURN"; fi
   if [ "$DECIDED_SKIP_ROOTED" = 1 ]; then SEARCH_FLAGS="$SEARCH_FLAGS --decided-skip-rooted"; fi
   if [ "$DECIDED_SKIP_QUOTA" = 1 ]; then SEARCH_FLAGS="$SEARCH_FLAGS --decided-skip-quota"; fi
+  if [ "$DECIDED_MIN_CHILD_VISITS" != 0 ]; then SEARCH_FLAGS="$SEARCH_FLAGS --decided-min-child-visits $DECIDED_MIN_CHILD_VISITS"; fi
 fi
 if [ "$T1_EARLY_N1" != 0 ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --t1-early-n1 $T1_EARLY_N1 --t1-early-turns $T1_EARLY_TURNS"
@@ -352,11 +378,23 @@ GAMES=${GAMES:-4}
 INFLIGHT=${INFLIGHT:-16}
 LATTICE_SESSIONS=${LATTICE_SESSIONS:-3}
 T2_CACHE_MB=${T2_CACHE_MB:-2048}
-T1_MIN_VISITS=${T1_MIN_VISITS:-200}
+T1_MIN_VISITS=${T1_MIN_VISITS:-0}
 TEMP1=${TEMP1:-0.25}
 TEMP1_MIN_FRAC=${TEMP1_MIN_FRAC:-0.08}
 TEMP1_MIN_FRAC_FLAG=$([ "$TEMP1_MIN_FRAC" != 0 ] && [ "$TEMP1_MIN_FRAC" != "0.0" ] && echo "--temp1-min-frac $TEMP1_MIN_FRAC")
-DIR1_FRAC=${DIR1_FRAC:-0}
+TEMP1_EARLY=${TEMP1_EARLY:-0.9}
+TEMP1_EARLY_TURNS=${TEMP1_EARLY_TURNS:-4}
+TEMP1_GREEDY_TURN=${TEMP1_GREEDY_TURN:-10}
+TEMP1_SCHED_FLAGS=""
+if [ "$TEMP1_EARLY" != 0 ] && [ "$TEMP1_EARLY" != "0.0" ] && [ "$TEMP1_EARLY_TURNS" != 0 ]; then
+  TEMP1_SCHED_FLAGS="$TEMP1_SCHED_FLAGS --temp1-early $TEMP1_EARLY --temp1-early-turns $TEMP1_EARLY_TURNS"
+fi
+if [ "$TEMP1_GREEDY_TURN" != 0 ]; then
+  TEMP1_SCHED_FLAGS="$TEMP1_SCHED_FLAGS --temp1-greedy-turn $TEMP1_GREEDY_TURN"
+fi
+DIR1_FRAC=${DIR1_FRAC:-0.15}
+DIR1_EARLY_TURNS=${DIR1_EARLY_TURNS:-4}
+DIR1_EARLY_FLAG=$([ "$DIR1_EARLY_TURNS" != 0 ] && echo "--dir1-early-turns $DIR1_EARLY_TURNS")
 T2_BACKFILL=${T2_BACKFILL:-0}
 KEEP_TREE=${KEEP_TREE:-1}
 KEEP_TREE_FLAG=$([ "$KEEP_TREE" = 1 ] && echo "--keep-tree")
@@ -389,12 +427,22 @@ export MIMALLOC_PURGE_DELAY=${MIMALLOC_PURGE_DELAY:-500}
 export LATTICE_PIPE_MIN=${LATTICE_PIPE_MIN:-64}
 export LATTICE_T1_TRUNKS=${LATTICE_T1_TRUNKS:-1}
 export LATTICE_ONE_STREAM=${LATTICE_ONE_STREAM:-1}
+export LATTICE_FOLLOW_SPAWN_MRV=${LATTICE_FOLLOW_SPAWN_MRV:-1}
 export BIN=${BIN:-$D/bin/minions-engine.cycle} STEPS_INC=1 LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 LATTICE_SINK_TRUNKS=0 LATTICE_EVICT=1 LATTICE_T1_ALL=1 LATTICE_T1_MIN=100000 LATTICE_T1_WAIT_US=150000 LATTICE_T1_EPOCH_US=50000 LATTICE_T1_HOLD_IDLE=1
 FROM_START_FLAG=$([ "$FROM_START" = 1 ] && echo "--from-start")
 HANDICAP_FLAG=$([ -n "${HANDICAP:-}" ] && [ "$HANDICAP" != "random" ] && echo "--handicap $HANDICAP" || echo "--random-handicap")
-export GEN_FLAGS="${GEN_FLAGS:---workers $WORKERS --games $GAMES --inflight $INFLIGHT --ramp-secs $RAMP_SECS $FROM_START_FLAG $HANDICAP_FLAG --lattice-sessions $LATTICE_SESSIONS --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t1-min-visits $T1_MIN_VISITS --temp1 $TEMP1 $TEMP1_MIN_FRAC_FLAG --dir1-frac $DIR1_FRAC $KEEP_TREE_FLAG $DRAIN_GAMES_FLAG --t2-cache-mb $T2_CACHE_MB --backup-p $BACKUP_P --t2-backfill $T2_BACKFILL}"
+HANDICAP_RANGE_FLAG=""
+if [ -n "${HANDICAP_RANGE:-}" ] && [ "$HANDICAP_RANGE" != "none" ]; then
+  HANDICAP_RANGE_FLAG="--handicap-range $HANDICAP_RANGE"
+fi
+OPEN_EVEN_BID_FLAGS=""
+if [ "$OPEN_EVEN_BID_FRAC" != 0 ] && [ "$OPEN_EVEN_BID_FRAC" != "0.0" ]; then
+  OPEN_EVEN_BID_FLAGS="--open-even-bid-frac $OPEN_EVEN_BID_FRAC --open-even-bid-turns $OPEN_EVEN_BID_TURNS --open-even-bid-jitter-frac $OPEN_EVEN_BID_JITTER_FRAC"
+fi
+export GEN_FLAGS="${GEN_FLAGS:---workers $WORKERS --games $GAMES --inflight $INFLIGHT --ramp-secs $RAMP_SECS $FROM_START_FLAG $HANDICAP_FLAG $HANDICAP_RANGE_FLAG $OPEN_EVEN_BID_FLAGS --lattice-sessions $LATTICE_SESSIONS --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t1-min-visits $T1_MIN_VISITS --temp1 $TEMP1 $TEMP1_MIN_FRAC_FLAG $TEMP1_SCHED_FLAGS --dir1-frac $DIR1_FRAC $DIR1_EARLY_FLAG $KEEP_TREE_FLAG $DRAIN_GAMES_FLAG --t2-cache-mb $T2_CACHE_MB --backup-p $BACKUP_P --t2-backfill $T2_BACKFILL}"
 export PW_SPEC="pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=${BACKUP_P}${GATE_T1X}:"
-echo "=== cycle start: N1 $N1 eval_n1 $EVAL_N1 temp1 $TEMP1 t1_min $T1_MIN_VISITS keep_tree $KEEP_TREE carryover $CARRYOVER drain $DRAIN_GAMES from_start $FROM_START handicap ${HANDICAP:-random} open_money $OPEN_MONEY widening c $PW_C alpha $PW_ALPHA dc $PW_C_DEEP cpool $CORE_POOL cpew $CORE_POOL_EW bp $BACKUP_P even_bid $EVEN_BID_TARGET ($(date '+%m-%d %T'))" >> "$D/cycle.log"
+echo "=== cycle start: N1 $N1 eval_n1 $EVAL_N1 temp1 $TEMP1 early $TEMP1_EARLY/$TEMP1_EARLY_TURNS greedy $TEMP1_GREEDY_TURN dir1 $DIR1_FRAC/$DIR1_EARLY_TURNS t1_min $T1_MIN_VISITS t1_batch $T1_BATCH keep_tree $KEEP_TREE carryover $CARRYOVER drain $DRAIN_GAMES from_start $FROM_START handicap ${HANDICAP:-random} hrange ${HANDICAP_RANGE:-none} even_open $OPEN_EVEN_BID_FRAC/${OPEN_EVEN_BID_TURNS}t/j$OPEN_EVEN_BID_JITTER_FRAC open_money $OPEN_MONEY widening c $PW_C alpha $PW_ALPHA dc $PW_C_DEEP cpool $CORE_POOL cpew $CORE_POOL_EW bp $BACKUP_P even_bid $EVEN_BID_TARGET ($(date '+%m-%d %T'))" >> "$D/cycle.log"
+echo "===   GEN_FLAGS=$GEN_FLAGS" >> "$D/cycle.log"
 echo "===   SEARCH_FLAGS=$SEARCH_FLAGS" >> "$D/cycle.log"
 echo "===   PW_SPEC=$PW_SPEC" >> "$D/cycle.log"
 echo "===   LEARN_FLAGS=$LEARN_FLAGS" >> "$D/cycle.log"
