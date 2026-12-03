@@ -67,24 +67,15 @@ export function UnitGlyph({
     x !== 0 || y !== 0 || scale !== 1 ? `translate(${x},${y}) scale(${scale})` : undefined;
 
   switch (unit) {
-    case 0: // Necromancer — pure monochrome: long outstretched draped sleeves, rounded hood, tapered angular shawl & faceless oval void
+    case 0: // Necromancer — sharpened N5: rounded faceless hood, long drooping oversized sleeves & crisp vertical robe slit
       return (
-        <g transform={tf}>
-          {/* Outer cloak: longer outstretched arms with hanging sleeves & flared robe */}
-          <path
-            d="M-2.8,-4.2 C-6.2,-4.4 -9.4,-4.8 -12.2,-5.6 C-11.8,-2.2 -11.0,0.4 -9.8,2.2 C-7.8,0.6 -5.8,-0.2 -4.2,-0.4 L-6.4,9.4 L6.4,9.4 L4.2,-0.4 C5.8,-0.2 7.8,0.6 9.8,2.2 C11.0,0.4 11.8,-2.2 12.2,-5.6 C9.4,-4.8 6.2,-4.4 2.8,-4.2 Z"
-            fill={color}
-          />
-          {/* Negative-space rounded hood & sharply tapered/jagged chest shawl (distinct from arm-cloak in pure monochrome) */}
-          <path
-            d="M0,-10.0 C2.6,-10.0 3.9,-8.0 3.6,-5.0 L5.8,-3.8 L3.6,-1.8 L4.4,-0.8 L0,4.6 L-4.4,-0.8 L-3.6,-1.8 L-5.8,-3.8 L-3.6,-5.0 C-3.9,-8.0 -2.6,-10.0 0,-10.0 Z"
-            fill={cutout}
-            stroke={color}
-            strokeWidth={0.95}
-            strokeLinejoin="round"
-          />
-          {/* Smooth rounded faceless oval inside the hood (no eyes) */}
-          <ellipse cx={0} cy={-6.4} rx={1.65} ry={2.2} fill={color} />
+        <g transform={tf} fill={color}>
+          {/* Smooth rounded hood sweeping into long sharp-cuffed drooping sleeves & crisp flared robe */}
+          <path d="M0,-10.2 C2.7,-10.2 4.2,-8.0 4.0,-5.0 C7.6,-4.8 10.8,-3.6 12.8,-1.0 C12.0,2.2 10.4,4.4 8.2,5.6 C7.2,3.4 5.8,1.6 4.4,0.8 L6.8,9.4 L-6.8,9.4 L-4.4,0.8 C-5.8,1.6 -7.2,3.4 -8.2,5.6 C-10.4,4.4 -12.0,2.2 -12.8,-1.0 C-10.8,-3.6 -7.6,-4.8 -4.0,-5.0 C-4.2,-8.0 -2.7,-10.2 0,-10.2 Z" />
+          {/* Smooth rounded faceless oval void (no eyes) */}
+          <ellipse cx={0} cy={-6.4} rx={1.95} ry={2.4} fill={cutout} />
+          {/* Crisp tapered vertical robe slit */}
+          <path d="M-1.15,-2.8 L1.15,-2.8 L0.55,6.6 L0,8.6 L-0.55,6.6 Z" fill={cutout} />
         </g>
       );
 
