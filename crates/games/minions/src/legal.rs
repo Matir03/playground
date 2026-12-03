@@ -1890,6 +1890,11 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
     }
     fn target(cx: &Cx, s: &mut St, t: usize) -> bool {
         if t == s.tl.len() {
+            s.nodes += 1;
+            if s.nodes > RELAXED_BUDGET {
+                s.out = true;
+                return false;
+            }
             let mut g = std::mem::take(&mut s.graph);
             let ok = ordered(cx, s, &mut g);
             s.graph = g;
@@ -2088,6 +2093,11 @@ fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
     fn alts(cx: &Cx, s: &mut St, t: usize, base: usize, k: usize) -> bool {
         if base + k == s.cstack.len() {
             return target(cx, s, t + 1);
+        }
+        s.nodes += 1;
+        if s.nodes > RELAXED_BUDGET {
+            s.out = true;
+            return false;
         }
         let sl = s.slots[s.cstack[base + k]];
         let e = s.tl[t].e;
@@ -3540,5 +3550,112 @@ mod water_tests {
             t: TARGET_KILL,
         }]);
         assert!(matches!(sat_a, SatResult::Witness(..)));
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::{blocker_assignment, Fate, Mode, Query, Root};
+    use crate::bitboard::bit;
+    use crate::game::{MinionsState, PHASE_ATTACK};
+    use crate::map::{dist, idx, NUM_CELLS};
+    use crate::units::{Unit, NUM_UNITS};
+
+    fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
+        s.cells[c as usize] = 1 + u as u8 + NUM_UNITS as u8 * side;
+    }
+
+    #[test]
+    fn blocker_assignment_alts_respects_relaxed_budget() {
+        // Construct a board where `ordered()` always fails (2-cycle between E_a and E_b),
+        // while the last target E_t (enemy Necromancer, def 7) has few `group()` nodes (< RELAXED_BUDGET)
+        // but > RELAXED_BUDGET `alts()` combinations across multi-path Wargs crossing a ringed wall
+        // of already-targeted blocker Zombies.
+        let mut s = MinionsState::with_bid(0);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.graveyards = 0;
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+
+        // 2-cycle for `ordered()` in the bottom-left corner: F_a moves onto E_b to kill E_a,
+        // F_b moves onto E_a to kill E_b.
+        let c_ea = idx(0, 0);
+        let c_eb = idx(1, 0);
+        let c_fa = idx(2, 0);
+        let c_fb = idx(0, 1);
+        put(&mut s, c_ea, 1, Unit::Zombie);
+        put(&mut s, c_eb, 1, Unit::Zombie);
+        put(&mut s, c_fa, 0, Unit::Warg);
+        put(&mut s, c_fb, 0, Unit::Warg);
+
+        // Center target E_t surrounded by a Ring-2 water moat with 4 enemy Zombie bridges.
+        let c_et = idx(3, 3);
+        put(&mut s, c_et, 1, Unit::Necromancer);
+        let bridges = [idx(1, 5), idx(2, 5), idx(3, 5), idx(4, 4)];
+        for &b in &bridges {
+            put(&mut s, b, 1, Unit::Zombie);
+        }
+        let mut water = 0u128;
+        for c in 0..NUM_CELLS as u8 {
+            if dist(c, c_et) == 2 && !bridges.contains(&c) {
+                water |= bit(c);
+            }
+        }
+        s.water = water;
+
+        // Dedicated Necromancers (committed to stay in place) unsummon each bridge Zombie;
+        // Wargs/Serpents cannot unsummon, so `group()` barely branches on the bridge targets.
+        let killers = [idx(1, 4), idx(2, 6), idx(3, 6), idx(5, 3)];
+        for &k in &killers {
+            put(&mut s, k, 0, Unit::Necromancer);
+        }
+
+        // Committed Serpent on Ring 1 (deals 3 of 7 damage to E_t); Wargs on Ring 3 cross the bridges
+        // with multiple minimal blocker sets each to supply the remaining 4 damage.
+        let c_serp = idx(3, 2);
+        put(&mut s, c_serp, 0, Unit::Serpent);
+        let wargs = [
+            idx(0, 5),
+            idx(0, 6),
+            idx(1, 6),
+            idx(4, 6),
+            idx(4, 5),
+            idx(5, 5),
+            idx(5, 4),
+        ];
+        for &w in &wargs {
+            put(&mut s, w, 0, Unit::Warg);
+        }
+
+        let root = Root::new(&s);
+        let mut q = Query::open(&root);
+        let ea = root.enemy_at[c_ea as usize] as usize;
+        let eb = root.enemy_at[c_eb as usize] as usize;
+        let et = root.enemy_at[c_et as usize] as usize;
+        q.fate[ea] = Fate::Kill;
+        q.fate[eb] = Fate::Kill;
+        q.fate[et] = Fate::Kill;
+        for &b in &bridges {
+            q.fate[root.enemy_at[b as usize] as usize] = Fate::Unsummon;
+        }
+        q.dest[root.friend_at[c_fa as usize] as usize] = Some(c_eb);
+        q.dest[root.friend_at[c_fb as usize] as usize] = Some(c_ea);
+        q.dest[root.friend_at[c_serp as usize] as usize] = Some(c_serp);
+        for &k in &killers {
+            q.dest[root.friend_at[k as usize] as usize] = Some(k);
+        }
+
+        let mut targets = vec![(ea, Mode::Kill), (eb, Mode::Kill), (et, Mode::Kill)];
+        let mut all_dead = bit(c_ea) | bit(c_eb) | bit(c_et);
+        for &b in &bridges {
+            targets.push((root.enemy_at[b as usize] as usize, Mode::Unsummon));
+            all_dead |= bit(b);
+        }
+
+        // Every leaf fails `ordered()` due to the E_a <-> E_b cycle; with budget accounting in
+        // `alts()` and `target()`, the search stops at RELAXED_BUDGET and returns `None`.
+        assert_eq!(blocker_assignment(&root, &q, &targets, all_dead, None, false), None);
     }
 }
