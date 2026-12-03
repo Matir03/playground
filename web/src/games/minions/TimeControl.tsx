@@ -79,7 +79,7 @@ function getAudioContext(): AudioContext | null {
   }
 }
 
-function unlockAudio(): void {
+export function unlockAudio(): void {
   try {
     const ctx = getAudioContext();
     if (ctx && ctx.state === "suspended") {
@@ -178,6 +178,24 @@ const IconSoundOff = () => (
   </svg>
 );
 
+const IconSettings = () => (
+  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden style={ICON_SVG}>
+    <circle cx="8" cy="8" r="2.4" />
+    <path d="M8 1.9v1.5M8 12.6v1.5M1.9 8h1.5M12.6 8h1.5M3.7 3.7l1.1 1.1M11.2 11.2l1.1 1.1M12.3 3.7l-1.1 1.1M4.8 11.2l-1.1 1.1" />
+  </svg>
+);
+
+const IconBack = () => (
+  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden style={ICON_SVG}>
+    <path d="M10.5 3.5L5.8 8l4.7 4.5" />
+  </svg>
+);
+
+function shortSideName(name: string): string {
+  const idx = name.indexOf(" (");
+  return idx > 0 ? name.slice(0, idx) : name;
+}
+
 /** Bounds of each setting; `int` ones are rounded. */
 export const TC_LIMITS = {
   secs: { min: 1, max: 24 * 3600, int: false },
@@ -212,7 +230,7 @@ export function fmtClock(ms: number): string {
   return `${m}:${String(s % 60).padStart(2, "0")}`;
 }
 
-const NUM: CSSProperties = { width: 56, fontSize: 13, fontVariantNumeric: "tabular-nums" };
+const NUM: CSSProperties = { width: 52, fontSize: 12, padding: "1px 4px", fontVariantNumeric: "tabular-nums" };
 
 /** A number box that keeps half-typed text, commits only valid clamped values,
  *  and snaps back to the committed value when it loses focus. */
@@ -223,6 +241,7 @@ function NumInput({
   step,
   style,
   title,
+  ariaLabel,
 }: {
   value: number;
   lim: Limit;
@@ -230,6 +249,7 @@ function NumInput({
   step?: number;
   style?: CSSProperties;
   title?: string;
+  ariaLabel?: string;
 }) {
   const [text, setText] = useState(String(value));
   const [focused, setFocused] = useState(false);
@@ -246,6 +266,7 @@ function NumInput({
       step={step}
       value={text}
       title={title ?? `${lim.min}–${lim.max}`}
+      aria-label={ariaLabel}
       aria-invalid={invalid || undefined}
       style={{ ...NUM, ...style, ...(invalid ? { borderColor: "var(--danger)", outlineColor: "var(--danger)" } : null) }}
       onFocus={() => setFocused(true)}
@@ -263,38 +284,90 @@ function NumInput({
   );
 }
 
-function SideSettings({ name, isNet, tc, onChange }: { name: string; isNet: boolean; tc: SideTC; onChange: (t: SideTC) => void }) {
+function SideSettings({
+  side,
+  name,
+  isNet,
+  tc,
+  onChange,
+}: {
+  side: 0 | 1;
+  name: string;
+  isNet: boolean;
+  tc: SideTC;
+  onChange: (t: SideTC) => void;
+}) {
   const set = (p: Partial<SideTC>) => onChange(sanitizeTC({ ...tc, ...p }));
   const clock = !isNet || tc.mode === "clock";
+  const label = shortSideName(name);
   return (
-    <span style={{ display: "inline-flex", gap: 6, alignItems: "center", fontSize: 13, flexWrap: "wrap" }}>
-      <strong style={{ fontWeight: 600, minWidth: "7.5rem" }}>{name}</strong>
-      {isNet && (
-        <select value={tc.mode} onChange={(e) => set({ mode: e.target.value as SideTC["mode"] })} style={{ fontSize: 13 }}>
-          <option value="clock">clock</option>
-          <option value="visits">visits / turn</option>
-        </select>
-      )}
-      {clock ? (
-        <>
-          <NumInput value={tc.secs} lim={TC_LIMITS.secs} step={5} onCommit={(secs) => set({ secs })} />
-          <span style={{ color: "var(--text-muted)" }}>s / turn</span>
-        </>
-      ) : (
-        <>
-          <NumInput value={tc.visits} lim={TC_LIMITS.visits} step={100} style={{ width: 80 }} onCommit={(visits) => set({ visits })} />
-          <span style={{ color: "var(--text-muted)" }}>visits</span>
-        </>
-      )}
-      {isNet && (
-        <label title="tier-1 visits searched at once (1 = serial)" style={{ display: "inline-flex", gap: 4, alignItems: "center", color: "var(--text-muted)" }}>
-          · in flight
-          <NumInput value={tc.inflight} lim={TC_LIMITS.inflight} onCommit={(inflight) => set({ inflight })} />
-        </label>
-      )}
-    </span>
+    <div className="clock-setting-row">
+      <span className="clock-setting-side" title={name}>
+        <span className="seat-dot" style={{ background: side === 0 ? "var(--yellow)" : "var(--blue)" }} aria-hidden />
+        <span>{label}</span>
+      </span>
+      <div className="clock-setting-inputs">
+        {isNet && (
+          <select
+            value={tc.mode}
+            aria-label={`${name} time control mode`}
+            onChange={(e) => set({ mode: e.target.value as SideTC["mode"] })}
+            className="clock-setting-select"
+          >
+            <option value="clock">clock</option>
+            <option value="visits">visits</option>
+          </select>
+        )}
+        {clock ? (
+          <label className="clock-setting-field">
+            <NumInput
+              value={tc.secs}
+              lim={TC_LIMITS.secs}
+              step={5}
+              ariaLabel={`${name} seconds per turn`}
+              onCommit={(secs) => set({ secs })}
+            />
+            <span className="clock-setting-unit">{isNet ? "s" : "s / turn"}</span>
+          </label>
+        ) : (
+          <label className="clock-setting-field">
+            <NumInput
+              value={tc.visits}
+              lim={TC_LIMITS.visits}
+              step={100}
+              style={{ width: 64 }}
+              ariaLabel={`${name} visits per turn`}
+              onCommit={(visits) => set({ visits })}
+            />
+            <span className="clock-setting-unit">v</span>
+          </label>
+        )}
+        {isNet && (
+          <label
+            title="tier-1 visits searched at once (1 = serial)"
+            className="clock-setting-field"
+          >
+            <span className="clock-setting-unit">· par</span>
+            <NumInput
+              value={tc.inflight}
+              lim={TC_LIMITS.inflight}
+              style={{ width: 42 }}
+              ariaLabel={`${name} tier-1 visits in flight`}
+              onCommit={(inflight) => set({ inflight })}
+            />
+          </label>
+        )}
+      </div>
+    </div>
   );
 }
+
+const CLOCK_PRESETS = [
+  { label: "30s", secs: 30 },
+  { label: "60s", secs: 60 },
+  { label: "2m", secs: 120 },
+  { label: "5m", secs: 300 },
+] as const;
 
 export interface ClockView {
   /** Time left in the side's current turn, or its full turn when not moving. */
@@ -306,7 +379,7 @@ export interface ClockView {
 
 export interface TimeControlBarProps {
   on: boolean;
-  setOn: (v: boolean) => void;
+  setOn?: (v: boolean) => void;
   tc: [SideTC, SideTC];
   setTc: (t: [SideTC, SideTC]) => void;
   warmup: number;
@@ -326,11 +399,6 @@ export interface TimeControlBarProps {
   onExpire?: () => void;
 }
 
-const GRACE_PULSE_CSS = `@keyframes minions-tc-grace-pulse {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.55); border-color: #f59e0b; }
-  50% { box-shadow: 0 0 0 5px rgba(251, 191, 36, 0); border-color: #fde68a; }
-}`;
-
 export function TimeControlBar(props: TimeControlBarProps) {
   const {
     on,
@@ -348,6 +416,12 @@ export function TimeControlBar(props: TimeControlBarProps) {
   const graceMs = graceSecs * 1000;
 
   const [muted, setMuted] = useState<boolean>(readPersistedMute);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  useEffect(() => {
+    if (!on) setSettingsOpen(false);
+  }, [on]);
+
   const toggleMuted = () => {
     setMuted((prev) => {
       const next = !prev;
@@ -467,6 +541,10 @@ export function TimeControlBar(props: TimeControlBarProps) {
     graceMs,
   ]);
 
+  if (!on) return null;
+
+  const hasNet = netSide[0] || netSide[1];
+
   const face = (s: 0 | 1) => {
     const visits = netSide[s] && tc[s].mode === "visits";
     const isActive = view.running === s;
@@ -477,141 +555,109 @@ export function TimeControlBar(props: TimeControlBarProps) {
     const low = run && !inGrace && !expired && view.left[s] > 0 && view.left[s] < 10000 && view.timed[s] && !visits;
     const graceLeftSec = inGrace ? Math.max(1, Math.ceil(graceRemainingMs(view.left[s], graceSecs) / 1000)) : 0;
 
-    const borderColor = inGrace
-      ? "#f59e0b"
+    const stateClass = inGrace
+      ? ` clock-face--grace${run ? " clock-face--grace-pulse" : ""}`
       : expired || low
-        ? "var(--danger)"
+        ? " clock-face--low"
         : isPausedActive
-          ? "var(--warn)"
+          ? " clock-face--paused"
           : run
-            ? "var(--accent)"
-            : "var(--border)";
-    const background = inGrace
-      ? "rgba(245, 158, 11, 0.16)"
-      : expired || low
-        ? "rgba(220,38,38,0.1)"
-        : isPausedActive
-          ? "rgba(251, 191, 36, 0.08)"
-          : run
-            ? "var(--accent-soft)"
-            : "var(--surface)";
-    const timeColor = inGrace ? "var(--warn)" : expired || low ? "var(--danger)" : undefined;
+            ? s === 0
+              ? " clock-face--active-yellow"
+              : " clock-face--active-blue"
+            : "";
 
     return (
-      <span
+      <div
         key={s}
-        style={{
-          display: "inline-flex",
-          flexDirection: "column",
-          alignItems: "center",
-          gap: 2,
-          minWidth: 92,
-          padding: "3px 8px",
-          borderRadius: "var(--radius-sm)",
-          border: `2px solid ${borderColor}`,
-          background,
-          color: "var(--text)",
-          lineHeight: 1.15,
-          animation: inGrace && run ? "minions-tc-grace-pulse 1s ease-in-out infinite" : undefined,
-        }}
+        className={`clock-face clock-face--${s === 0 ? "yellow" : "blue"}${stateClass}`}
         title={
           inGrace
             ? `Grace period: ${graceLeftSec}s left before turn expires`
             : view.timed[s] || visits
-              ? undefined
-              : "first turn: untimed"
+              ? props.names[s]
+              : `${props.names[s]} — first turn untimed`
         }
       >
-        <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>{props.names[s]}</span>
-        <span style={{ fontSize: 17, fontWeight: 700, fontVariantNumeric: "tabular-nums", color: timeColor }}>
-          {visits ? `${tc[s].visits} v` : fmtClock(view.left[s])}
-        </span>
-        {inGrace && (
-          <span
-            style={{
-              fontSize: 9.5,
-              fontWeight: 800,
-              letterSpacing: "0.05em",
-              padding: "0 5px",
-              borderRadius: 999,
-              background: "rgba(245, 158, 11, 0.25)",
-              color: "#fbbf24",
-              fontVariantNumeric: "tabular-nums",
-            }}
-          >
-            GRACE {graceLeftSec}s
+        <div className="clock-face-top">
+          <span className="clock-face-side">
+            <span className="seat-dot" style={{ background: s === 0 ? "var(--yellow)" : "var(--blue)" }} aria-hidden />
+            <span>{shortSideName(props.names[s])}</span>
           </span>
-        )}
-        {!inGrace && isPausedActive && (
-          <span style={{ fontSize: 9.5, fontWeight: 700, letterSpacing: "0.04em", color: "var(--warn)" }}>
-            PAUSED
-          </span>
-        )}
-        {!inGrace && !isPausedActive && !view.timed[s] && !visits && (
-          <span style={{ fontSize: 9.5, color: "var(--text-muted)" }}>first turn untimed</span>
-        )}
-        {onAddTime && !visits && (
-          <button
-            type="button"
-            className="btn btn--sm btn--subtle"
-            style={{ padding: "0 0.35rem", fontSize: "0.68rem", lineHeight: 1.35, marginTop: 1 }}
-            title={`Add 30 seconds to ${props.names[s]}'s clock`}
-            onClick={() => {
-              unlockAudio();
-              onAddTime(s, 30);
-            }}
-          >
-            +30s
-          </button>
-        )}
-      </span>
+          {onAddTime && !visits && (
+            <button
+              type="button"
+              className="btn btn--sm btn--subtle clock-add-btn"
+              title={`Add 30 seconds to ${props.names[s]}'s clock`}
+              onClick={() => {
+                unlockAudio();
+                onAddTime(s, 30);
+              }}
+            >
+              +30s
+            </button>
+          )}
+        </div>
+        <div className="clock-face-time">{visits ? `${tc[s].visits} v` : fmtClock(view.left[s])}</div>
+        <div className="clock-face-meta">
+          {inGrace ? (
+            <span className="clock-grace-pill">GRACE {graceLeftSec}s</span>
+          ) : expired ? (
+            <span className="clock-meta-danger">TIME UP</span>
+          ) : isPausedActive ? (
+            <span className="clock-meta-warn">PAUSED</span>
+          ) : !view.timed[s] && !visits ? (
+            <span className="clock-meta-muted">1st turn untimed</span>
+          ) : visits ? (
+            <span className="clock-meta-muted">fixed visits</span>
+          ) : (
+            <span className="clock-meta-muted">{tc[s].secs}s / turn</span>
+          )}
+        </div>
+      </div>
     );
   };
 
+  const activeSide = view.running === 0 || view.running === 1 ? view.running : null;
+  const activeVisits = activeSide !== null && netSide[activeSide] && tc[activeSide].mode === "visits";
+  const activeInGrace =
+    activeSide !== null && view.timed[activeSide] && !activeVisits && isInGracePeriod(view.left[activeSide], graceSecs);
+  const activeLow =
+    activeSide !== null &&
+    !clockPaused &&
+    !activeInGrace &&
+    view.timed[activeSide] &&
+    !activeVisits &&
+    view.left[activeSide] < 10000;
+
   return (
-    <div
-      style={
-        on
-          ? {
-              flexBasis: "100%",
-              display: "flex",
-              gap: "0.55rem 0.85rem",
-              alignItems: "center",
-              flexWrap: "wrap",
-              paddingTop: "0.4rem",
-              borderTop: "1px solid var(--border)",
-              fontSize: 12.5,
-            }
-          : { display: "inline-flex", alignItems: "center", fontSize: 12.5 }
-      }
-    >
-      {on && <style>{GRACE_PULSE_CSS}</style>}
-      <label
-        title="a fixed time per turn for each side; the first turn of each side is untimed"
-        style={{ display: "inline-flex", gap: 5, alignItems: "center", cursor: "pointer", userSelect: "none", whiteSpace: "nowrap" }}
-      >
-        <input
-          type="checkbox"
-          checked={on}
-          onChange={(e) => {
-            if (e.target.checked) unlockAudio();
-            props.setOn(e.target.checked);
-          }}
-        />{" "}
-        timed match
-      </label>
-      {on && (
-        <>
-          {face(0)}
-          {face(1)}
-          <span style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", flexWrap: "wrap" }}>
+    <div className="panel-card clock-card">
+      <div className="clock-card-header">
+        {settingsOpen ? (
+          <div className="clock-card-controls">
+            <span className="clock-card-heading">Timer settings</span>
+            {activeSide !== null && !activeVisits && (
+              <span
+                className={`clock-live-pill${activeInGrace ? " clock-live-pill--grace" : activeLow ? " clock-live-pill--low" : ""}`}
+                title={`${props.names[activeSide]}'s live clock`}
+              >
+                <span
+                  className="seat-dot"
+                  style={{ background: activeSide === 0 ? "var(--yellow)" : "var(--blue)" }}
+                  aria-hidden
+                />
+                <span>{fmtClock(view.left[activeSide])}</span>
+              </span>
+            )}
+          </div>
+        ) : (
+          <div className="clock-card-controls">
             {onToggleClockPause && (
               <button
                 type="button"
-                className={`btn btn--sm${clockPaused ? " btn--active" : ""}`}
+                className={`btn btn--sm clock-ctrl-btn${clockPaused ? " btn--active" : ""}`}
                 aria-pressed={clockPaused}
                 title={clockPaused ? "Resume the turn clock" : "Pause the turn clock"}
-                style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
                 onClick={() => {
                   unlockAudio();
                   onToggleClockPause();
@@ -623,7 +669,7 @@ export function TimeControlBar(props: TimeControlBarProps) {
             )}
             <button
               type="button"
-              className="btn btn--sm btn--subtle"
+              className="btn btn--sm btn--subtle clock-ctrl-btn"
               aria-pressed={!muted}
               aria-label={muted ? "Unmute clock chimes" : "Mute clock chimes"}
               title={
@@ -631,32 +677,99 @@ export function TimeControlBar(props: TimeControlBarProps) {
                   ? "Clock chimes muted — click to enable turn & countdown chimes"
                   : "Clock chimes enabled (turn start, 15s, 5..1s, 0:00) — click to mute"
               }
-              style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
               onClick={toggleMuted}
             >
               {muted ? <IconSoundOff /> : <IconSoundOn />}
               <span>{muted ? "Muted" : "Chimes"}</span>
             </button>
-          </span>
-          <span style={{ display: "inline-flex", flexDirection: "column", gap: 3 }}>
-            <SideSettings name={props.names[0]} isNet={netSide[0]} tc={tc[0]} onChange={(t) => props.setTc([t, tc[1]])} />
-            <SideSettings name={props.names[1]} isNet={netSide[1]} tc={tc[1]} onChange={(t) => props.setTc([tc[0], t])} />
-          </span>
-          {(netSide[0] || netSide[1]) && (
-            <label title="the net's first turn: a fixed visit count, untimed" style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
-              net warm-up turn
-              <NumInput
-                value={props.warmup}
-                lim={TC_LIMITS.warmup}
-                step={100}
-                style={{ width: 80 }}
-                onCommit={(v) => props.setWarmup(clampSetting(v, TC_LIMITS.warmup, 800))}
-              />
-              visits
-            </label>
+          </div>
+        )}
+
+        <button
+          type="button"
+          className={`btn btn--sm clock-settings-btn${settingsOpen ? " btn--active" : ""}`}
+          aria-expanded={settingsOpen}
+          aria-label={settingsOpen ? "Close timer settings and return to clocks" : "Open timer settings"}
+          title={settingsOpen ? "Back to live timers" : "Configure timer settings"}
+          onClick={() => setSettingsOpen((v) => !v)}
+        >
+          {settingsOpen ? (
+            <>
+              <IconBack />
+              <span>Timers</span>
+            </>
+          ) : (
+            <>
+              <IconSettings />
+              <span>Settings</span>
+            </>
           )}
-        </>
-      )}
+        </button>
+      </div>
+
+      <div className="clock-card-body">
+        <div
+          className={`clock-card-pane clock-faces${settingsOpen ? " clock-card-pane--hidden" : ""}`}
+          aria-hidden={settingsOpen || undefined}
+        >
+          {face(0)}
+          {face(1)}
+        </div>
+
+        <div
+          className={`clock-card-pane clock-settings${!settingsOpen ? " clock-card-pane--hidden" : ""}`}
+          aria-hidden={!settingsOpen || undefined}
+        >
+          <SideSettings side={0} name={props.names[0]} isNet={netSide[0]} tc={tc[0]} onChange={(t) => props.setTc([t, tc[1]])} />
+          <SideSettings side={1} name={props.names[1]} isNet={netSide[1]} tc={tc[1]} onChange={(t) => props.setTc([tc[0], t])} />
+          {hasNet ? (
+            <div className="clock-setting-row">
+              <span className="clock-setting-side" title="the net's first turn: a fixed visit count, untimed">
+                Warm-up
+              </span>
+              <div className="clock-setting-inputs">
+                <label className="clock-setting-field">
+                  <NumInput
+                    value={props.warmup}
+                    lim={TC_LIMITS.warmup}
+                    step={100}
+                    style={{ width: 68 }}
+                    ariaLabel="Net warm-up turn visits"
+                    onCommit={(v) => props.setWarmup(clampSetting(v, TC_LIMITS.warmup, 800))}
+                  />
+                  <span className="clock-setting-unit">visits (1st turn)</span>
+                </label>
+              </div>
+            </div>
+          ) : (
+            <div className="clock-setting-row clock-presets-row">
+              <span className="clock-setting-side">Preset</span>
+              <div className="clock-presets">
+                {CLOCK_PRESETS.map((preset) => {
+                  const active = tc[0].secs === preset.secs && tc[1].secs === preset.secs;
+                  return (
+                    <button
+                      key={preset.secs}
+                      type="button"
+                      className={`btn btn--sm clock-preset-btn${active ? " btn--active" : ""}`}
+                      aria-pressed={active}
+                      title={`Set both sides to ${preset.label} per turn`}
+                      onClick={() =>
+                        props.setTc([
+                          sanitizeTC({ ...tc[0], secs: preset.secs }),
+                          sanitizeTC({ ...tc[1], secs: preset.secs }),
+                        ])
+                      }
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
     </div>
   );
 }

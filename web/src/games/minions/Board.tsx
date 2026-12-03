@@ -122,6 +122,7 @@ import {
   TimeControlBar,
   clampSetting,
   sanitizeTC,
+  unlockAudio,
   type ClockView,
   type SideTC,
 } from "./TimeControl";
@@ -2757,20 +2758,20 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
               {latticeOn ? "hide lattice search" : "lattice search"}
             </button>
           )}
-          <ClockPanel
-            on={tcOn}
-            setOn={setTcOnStable}
-            tc={tc}
-            setTc={setTc}
-            warmup={warmup}
-            setWarmup={setWarmup}
-            seats={seatsTuple}
-            clock={clock}
-            running={clockRunning}
-            turn={stateTurn?.turn ?? 0}
-            resetSeq={clockResetSeq}
-            onExpire={endTurnNow}
-          />
+          <label
+            className={`clock-toolbar-toggle${tcOn ? " clock-toolbar-toggle--on" : ""}`}
+            title="a fixed time per turn for each side; the first turn of each side is untimed"
+          >
+            <input
+              type="checkbox"
+              checked={tcOn}
+              onChange={(e) => {
+                if (e.target.checked) unlockAudio();
+                setTcOnStable(e.target.checked);
+              }}
+            />
+            <span>timed match</span>
+          </label>
         </div>
       </div>
 
@@ -2936,9 +2937,24 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
             onDoubleClick={() => resetPaneWidth("board")}
           />
 
-          {/* ── Col 2: Economy, Unified Turn, Unit Inspector & Game Record ─ */}
+          {/* ── Col 2: Economy, Clocks, Unified Turn, Unit Inspector & Game Record ─ */}
           <div ref={colTurnRef} className="minions-col-turn">
             {summary && <EconomyHud board={d} diff={diff} summary={summary} stacked />}
+            {tcOn && (
+              <ClockPanel
+                on={tcOn}
+                tc={tc}
+                setTc={setTc}
+                warmup={warmup}
+                setWarmup={setWarmup}
+                seats={seatsTuple}
+                clock={clock}
+                running={clockRunning}
+                turn={stateTurn?.turn ?? 0}
+                resetSeq={clockResetSeq}
+                onExpire={endTurnNow}
+              />
+            )}
             <div
               className={`panel-card turn-card${
                 boardLive && d.winner === 0 ? (d.side === 0 ? " turn-card--yellow" : " turn-card--blue") : ""
@@ -3525,7 +3541,6 @@ function AnalysisPanel({ children }: { children: ReactNode }) {
  *  analysis tree. Also ends a human's turn when their time runs out. */
 const ClockPanel = memo(function ClockPanel(p: {
   on: boolean;
-  setOn: (v: boolean) => void;
   tc: [SideTC, SideTC];
   setTc: (t: [SideTC, SideTC]) => void;
   warmup: number;
@@ -3609,7 +3624,6 @@ const ClockPanel = memo(function ClockPanel(p: {
   return (
     <TimeControlBar
       on={p.on}
-      setOn={p.setOn}
       tc={p.tc}
       setTc={p.setTc}
       warmup={p.warmup}

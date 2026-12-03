@@ -525,6 +525,349 @@ pre,
   padding: 0.55rem 0.72rem;
 }
 
+/* ── Timed Match Clock Card (Middle Panel) ────────────────────────────────── */
+
+.clock-toolbar-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32rem;
+  padding: 0.17rem 0.46rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text-muted);
+  font-size: 0.76rem;
+  font-weight: 500;
+  line-height: 1.25;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.clock-toolbar-toggle:hover {
+  background: #2b3342;
+  border-color: #465063;
+  color: var(--text);
+}
+
+.clock-toolbar-toggle--on {
+  background: rgba(59, 130, 246, 0.22);
+  border-color: var(--blue);
+  color: #bfdbfe;
+  font-weight: 600;
+}
+
+.clock-toolbar-toggle input {
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.clock-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.38rem;
+  padding: 0.45rem 0.6rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.clock-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem;
+  min-height: 24px;
+}
+
+.clock-card-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  min-width: 0;
+}
+
+.clock-card-heading {
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.clock-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  padding: 0.06rem 0.4rem;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.clock-live-pill--low {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.clock-live-pill--grace {
+  border-color: #f59e0b;
+  color: var(--warn);
+}
+
+.clock-ctrl-btn,
+.clock-settings-btn {
+  padding: 0.14rem 0.4rem;
+  font-size: 0.72rem;
+  gap: 0.26rem;
+}
+
+.clock-card-body {
+  display: grid;
+}
+
+.clock-card-pane {
+  grid-area: 1 / 1;
+  min-width: 0;
+}
+
+.clock-card-pane--hidden {
+  visibility: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+
+.clock-faces {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 0.4rem;
+  align-items: stretch;
+}
+
+.clock-face {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 0.14rem;
+  padding: 0.34rem 0.48rem;
+  border-radius: var(--radius-sm);
+  border: 1.5px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text);
+  line-height: 1.15;
+  min-width: 0;
+  transition:
+    border-color var(--transition-fast),
+    background-color var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.clock-face--yellow {
+  border-left: 3px solid var(--yellow);
+}
+
+.clock-face--blue {
+  border-left: 3px solid var(--blue);
+}
+
+.clock-face--active-yellow {
+  border-color: var(--yellow);
+  background: rgba(234, 179, 8, 0.12);
+  box-shadow: 0 0 0 1px rgba(234, 179, 8, 0.18);
+}
+
+.clock-face--active-blue {
+  border-color: var(--blue);
+  background: rgba(59, 130, 246, 0.15);
+  box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.2);
+}
+
+.clock-face--paused {
+  border-color: var(--warn);
+  background: rgba(251, 191, 36, 0.09);
+}
+
+.clock-face--low {
+  border-color: var(--danger);
+  background: rgba(220, 38, 38, 0.12);
+}
+
+.clock-face--low .clock-face-time {
+  color: var(--danger);
+}
+
+.clock-face--grace {
+  border-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.16);
+}
+
+.clock-face--grace .clock-face-time {
+  color: var(--warn);
+}
+
+.clock-face--grace-pulse {
+  animation: minions-tc-grace-pulse 1s ease-in-out infinite;
+}
+
+@keyframes minions-tc-grace-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.55);
+    border-color: #f59e0b;
+  }
+  50% {
+    box-shadow: 0 0 0 5px rgba(251, 191, 36, 0);
+    border-color: #fde68a;
+  }
+}
+
+.clock-face-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.25rem;
+  min-height: 18px;
+}
+
+.clock-face-side {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.clock-add-btn {
+  padding: 0 0.28rem;
+  font-size: 0.66rem;
+  line-height: 1.35;
+}
+
+.clock-face-time {
+  font-size: 1.24rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.clock-face-meta {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 14px;
+  font-size: 0.66rem;
+  text-align: center;
+}
+
+.clock-meta-muted {
+  color: var(--text-muted);
+}
+
+.clock-meta-warn {
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--warn);
+}
+
+.clock-meta-danger {
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--danger);
+}
+
+.clock-grace-pill {
+  font-size: 0.64rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  padding: 0 0.35rem;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.25);
+  color: #fbbf24;
+  font-variant-numeric: tabular-nums;
+}
+
+.clock-settings {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 0.28rem;
+  padding: 0.1rem 0;
+  font-size: 0.76rem;
+}
+
+.clock-setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+}
+
+.clock-setting-side {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  font-weight: 600;
+  font-size: 0.75rem;
+  color: var(--text);
+  min-width: 3.8rem;
+  white-space: nowrap;
+}
+
+.clock-setting-inputs {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  flex-wrap: wrap;
+  flex: 1;
+  justify-content: flex-end;
+}
+
+.clock-setting-select {
+  font-size: 0.74rem;
+  padding: 1px 4px;
+}
+
+.clock-setting-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.24rem;
+  white-space: nowrap;
+}
+
+.clock-setting-unit {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+.clock-presets {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.22rem;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  flex: 1;
+}
+
+.clock-preset-btn {
+  padding: 0.1rem 0.38rem;
+  font-size: 0.7rem;
+  font-variant-numeric: tabular-nums;
+}
+
 .btn--soft-disabled {
   opacity: 0.5;
   cursor: context-menu;
@@ -619,6 +962,19 @@ pre,
     padding: 0.48rem 0.65rem;
   }
 
+  .clock-card {
+    gap: 0.28rem;
+    padding: 0.36rem 0.52rem;
+  }
+
+  .clock-face {
+    padding: 0.26rem 0.42rem;
+  }
+
+  .clock-face-time {
+    font-size: 1.12rem;
+  }
+
   .record-card {
     gap: 0.3rem;
     padding: 0.45rem 0.65rem;
@@ -639,6 +995,19 @@ pre,
   .hud-strip--stacked .hud-side {
     padding: 0.14rem 0.38rem;
     font-size: 0.73rem;
+  }
+
+  .clock-card {
+    gap: 0.22rem;
+    padding: 0.3rem 0.46rem;
+  }
+
+  .clock-face {
+    padding: 0.22rem 0.38rem;
+  }
+
+  .clock-face-time {
+    font-size: 1.05rem;
   }
 
   .minions-col-turn {
