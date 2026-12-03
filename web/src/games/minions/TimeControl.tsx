@@ -418,10 +418,6 @@ export function TimeControlBar(props: TimeControlBarProps) {
   const [muted, setMuted] = useState<boolean>(readPersistedMute);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
-  useEffect(() => {
-    if (!on) setSettingsOpen(false);
-  }, [on]);
-
   const toggleMuted = () => {
     setMuted((prev) => {
       const next = !prev;
@@ -541,11 +537,32 @@ export function TimeControlBar(props: TimeControlBarProps) {
     graceMs,
   ]);
 
-  if (!on) return null;
-
   const hasNet = netSide[0] || netSide[1];
 
   const face = (s: 0 | 1) => {
+    if (!on) {
+      return (
+        <div
+          key={s}
+          className={`clock-face clock-face--${s === 0 ? "yellow" : "blue"} clock-face--untimed`}
+          title={`${props.names[s]} — untimed match (open Settings to enable a turn clock)`}
+        >
+          <div className="clock-face-top">
+            <span className="clock-face-side">
+              <span className="seat-dot" style={{ background: s === 0 ? "var(--yellow)" : "var(--blue)" }} aria-hidden />
+              <span>{shortSideName(props.names[s])}</span>
+            </span>
+          </div>
+          <div className="clock-face-time clock-face-time--inf" aria-label="Unlimited time">
+            ∞
+          </div>
+          <div className="clock-face-meta">
+            <span className="clock-meta-muted">untimed</span>
+          </div>
+        </div>
+      );
+    }
+
     const visits = netSide[s] && tc[s].mode === "visits";
     const isActive = view.running === s;
     const run = isActive && !clockPaused;
@@ -631,12 +648,29 @@ export function TimeControlBar(props: TimeControlBarProps) {
     view.left[activeSide] < 10000;
 
   return (
-    <div className="panel-card clock-card">
+    <div className={`panel-card clock-card${!on ? " clock-card--untimed" : ""}`}>
       <div className="clock-card-header">
         {settingsOpen ? (
           <div className="clock-card-controls">
-            <span className="clock-card-heading">Timer settings</span>
-            {activeSide !== null && !activeVisits && (
+            {props.setOn ? (
+              <label
+                className={`clock-settings-toggle${on ? " clock-settings-toggle--on" : ""}`}
+                title="Enable or disable timed match (each side's first turn is untimed)"
+              >
+                <input
+                  type="checkbox"
+                  checked={on}
+                  onChange={(e) => {
+                    if (e.target.checked) unlockAudio();
+                    props.setOn?.(e.target.checked);
+                  }}
+                />
+                <span>Timed</span>
+              </label>
+            ) : (
+              <span className="clock-card-heading">Timer settings</span>
+            )}
+            {on && activeSide !== null && !activeVisits && (
               <span
                 className={`clock-live-pill${activeInGrace ? " clock-live-pill--grace" : activeLow ? " clock-live-pill--low" : ""}`}
                 title={`${props.names[activeSide]}'s live clock`}
@@ -650,7 +684,7 @@ export function TimeControlBar(props: TimeControlBarProps) {
               </span>
             )}
           </div>
-        ) : (
+        ) : on ? (
           <div className="clock-card-controls">
             {onToggleClockPause && (
               <button
@@ -683,6 +717,11 @@ export function TimeControlBar(props: TimeControlBarProps) {
               <span>{muted ? "Muted" : "Chimes"}</span>
             </button>
           </div>
+        ) : (
+          <div className="clock-card-controls">
+            <span className="clock-card-heading">Clock</span>
+            <span className="clock-untimed-pill">Untimed</span>
+          </div>
         )}
 
         <button
@@ -690,13 +729,13 @@ export function TimeControlBar(props: TimeControlBarProps) {
           className={`btn btn--sm clock-settings-btn${settingsOpen ? " btn--active" : ""}`}
           aria-expanded={settingsOpen}
           aria-label={settingsOpen ? "Close timer settings and return to clocks" : "Open timer settings"}
-          title={settingsOpen ? "Back to live timers" : "Configure timer settings"}
+          title={settingsOpen ? "Back to clocks" : "Configure timer settings"}
           onClick={() => setSettingsOpen((v) => !v)}
         >
           {settingsOpen ? (
             <>
               <IconBack />
-              <span>Timers</span>
+              <span>Clocks</span>
             </>
           ) : (
             <>
@@ -717,7 +756,7 @@ export function TimeControlBar(props: TimeControlBarProps) {
         </div>
 
         <div
-          className={`clock-card-pane clock-settings${!settingsOpen ? " clock-card-pane--hidden" : ""}`}
+          className={`clock-card-pane clock-settings${!settingsOpen ? " clock-card-pane--hidden" : ""}${!on ? " clock-settings--untimed" : ""}`}
           aria-hidden={!settingsOpen || undefined}
         >
           <SideSettings side={0} name={props.names[0]} isNet={netSide[0]} tc={tc[0]} onChange={(t) => props.setTc([t, tc[1]])} />

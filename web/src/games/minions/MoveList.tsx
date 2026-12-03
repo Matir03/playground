@@ -15,9 +15,9 @@
  * it "what happened" — nothing else in the record distinguishes them.
  */
 
-import { memo, useEffect, useRef } from "react";
+import { memo, useLayoutEffect, useRef } from "react";
 import type { GameState } from "../../gen/playground/game/game_pb";
-import { type HNode, type History, isBoundary, moveLabel, node } from "./history";
+import { type HNode, type History, isBoundary, moveLabel, node, tipOf } from "./history";
 
 export interface MoveListProps {
   hist: History;
@@ -30,6 +30,8 @@ export interface MoveListProps {
   maxHeight?: number | string;
   /** Render without outer card chrome (when wrapped by a parent card). */
   embedded?: boolean;
+  /** Fill the remaining vertical space of a fixed-height flex parent. */
+  fill?: boolean;
 }
 
 const MAIN_ACCENT = "var(--accent)";
@@ -210,29 +212,41 @@ export const MoveList = memo(function MoveList(props: MoveListProps) {
   const empty = (node(hist, hist.root)?.children.length ?? 0) === 0;
   const boxRef = useRef<HTMLDivElement>(null);
 
-  // Keep the current turn's chip in view as the record is walked. Scrolls the
-  // list itself rather than calling `scrollIntoView`, which would also scroll
-  // the page whenever the list is partly off screen.
-  useEffect(() => {
+  // Keep the current/latest turn's chip in view as moves are played or the
+  // record is walked. Scrolls the list itself rather than calling
+  // `scrollIntoView`, which could scroll the page.
+  useLayoutEffect(() => {
     const box = boxRef.current;
     const el = box?.querySelector<HTMLElement>('[data-current="true"]');
     if (!box || !el) return;
+    const atLineTip = hist.current === tipOf(hist, hist.current);
     const b = box.getBoundingClientRect();
     const r = el.getBoundingClientRect();
-    if (r.top < b.top) box.scrollTop -= b.top - r.top + 6;
-    else if (r.bottom > b.bottom) box.scrollTop += r.bottom - b.bottom + 6;
+    if (atLineTip) {
+      // Anchor the latest move near the bottom so the last ~k moves stay visible.
+      const delta = r.bottom - b.bottom + 8;
+      if (delta > 0 || r.top < b.top) box.scrollTop += delta;
+    } else if (r.top < b.top) {
+      box.scrollTop -= b.top - r.top + 8;
+    } else if (r.bottom > b.bottom) {
+      box.scrollTop += r.bottom - b.bottom + 8;
+    }
   }, [hist.current, hist.nodes]);
 
   const atRoot = hist.current === hist.root;
   const embedded = props.embedded ?? false;
+  const fill = props.fill ?? false;
   return (
     <div
       ref={boxRef}
+      className={fill ? "move-list-scroll" : undefined}
       style={{
         border: "1px solid var(--border)",
         borderRadius: embedded ? "var(--radius-sm)" : "var(--radius-md)",
         padding: embedded ? "0.35rem 0.45rem" : "0.5rem 0.6rem",
-        maxHeight: props.maxHeight ?? 300,
+        ...(fill
+          ? { flex: "1 1 0", minHeight: 0, ...(props.maxHeight !== undefined ? { maxHeight: props.maxHeight } : null) }
+          : { maxHeight: props.maxHeight ?? 300 }),
         overflowY: "auto",
         overflowX: "auto",
         background: embedded ? "var(--surface-subtle)" : "var(--surface)",

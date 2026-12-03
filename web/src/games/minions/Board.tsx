@@ -104,7 +104,7 @@ import {
 import { diffPositions, type PositionDiff } from "./diff";
 import { marksOf } from "./turnLabels";
 import { Piece, UnitIcon } from "./TurnBoard";
-import { EconomyHud, EvalBar, TurnBreakdownCard, UnitInspectorCard, VariantBadge } from "./InspectorHud";
+import { EconomyHud, EvalBar, ShortcutHelpButton, TurnBreakdownCard, UnitInspectorCard, VariantBadge } from "./InspectorHud";
 import {
   AnalysisTree,
   KernelMatrix,
@@ -466,7 +466,19 @@ const IconPlay = () => (
 
 // ── MinionsBoard ─────────────────────────────────────────────────────────────
 
-export function MinionsBoard({ client }: { client: Client<typeof EngineService> }) {
+export interface MinionsTopBarProps {
+  onBack: () => void;
+  onHelp: () => void;
+  statusBadge?: ReactNode;
+}
+
+export function MinionsBoard({
+  client,
+  topBar,
+}: {
+  client: Client<typeof EngineService>;
+  topBar?: MinionsTopBarProps;
+}) {
   // ── record & server handle ────────────────────────────────────────────────
   //
   // Every move that reaches the server is recorded in `hist`, whoever played
@@ -780,14 +792,16 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
   const toggleTc = useCallback(
     async (on: boolean) => {
       if (on) {
-        savedCfg.current = await fetch("/latapi/config")
+        resetClock();
+        setTcOn(true);
+        const cfg = await fetch("/latapi/config")
           .then((r) => (r.ok ? r.json() : null))
           .catch(() => null);
-        resetClock();
+        if (tcRef.current.on) savedCfg.current = cfg;
       } else {
+        setTcOn(false);
         await restoreCfg();
       }
-      setTcOn(on);
     },
     [resetClock, restoreCfg],
   );
@@ -2681,9 +2695,18 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
 
   return (
     <section>
-      {/* ── compact live-play control bar ───────────────────────────────── */}
+      {/* ── unified compact top bar ──────────────────────────────────────── */}
       <div className="minions-toolbar">
         <div className="minions-toolbar-group">
+          {topBar && (
+            <>
+              <button type="button" className="btn btn--sm" onClick={topBar.onBack}>
+                ← Menu
+              </button>
+              <strong className="minions-toolbar-title">Minions</strong>
+              {topBar.statusBadge}
+            </>
+          )}
           <VariantBadge boardN={d?.n ?? null} mode={mode} />
           {(state == null || d == null || !inProgress) && (
             <span style={{ fontSize: "0.82rem", color: "var(--text-muted)" }}>
@@ -2772,6 +2795,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
             />
             <span>timed match</span>
           </label>
+          {topBar && <ShortcutHelpButton onClick={topBar.onHelp} />}
         </div>
       </div>
 
@@ -2937,24 +2961,24 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
             onDoubleClick={() => resetPaneWidth("board")}
           />
 
-          {/* ── Col 2: Economy, Clocks, Unified Turn, Unit Inspector & Game Record ─ */}
+          {/* ── Col 2: Economy, Unit Inspector, Clocks, Turn & Game Record ─ */}
           <div ref={colTurnRef} className="minions-col-turn">
             {summary && <EconomyHud board={d} diff={diff} summary={summary} stacked />}
-            {tcOn && (
-              <ClockPanel
-                on={tcOn}
-                tc={tc}
-                setTc={setTc}
-                warmup={warmup}
-                setWarmup={setWarmup}
-                seats={seatsTuple}
-                clock={clock}
-                running={clockRunning}
-                turn={stateTurn?.turn ?? 0}
-                resetSeq={clockResetSeq}
-                onExpire={endTurnNow}
-              />
-            )}
+            <LiveUnitInspector d={d} selected={selected} inspectStore={inspectStore} />
+            <ClockPanel
+              on={tcOn}
+              setOn={setTcOnStable}
+              tc={tc}
+              setTc={setTc}
+              warmup={warmup}
+              setWarmup={setWarmup}
+              seats={seatsTuple}
+              clock={clock}
+              running={clockRunning}
+              turn={stateTurn?.turn ?? 0}
+              resetSeq={clockResetSeq}
+              onExpire={endTurnNow}
+            />
             <div
               className={`panel-card turn-card${
                 boardLive && d.winner === 0 ? (d.side === 0 ? " turn-card--yellow" : " turn-card--blue") : ""
@@ -2963,7 +2987,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
               <div className="turn-card-header">
                 <div style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem" }}>
                   <span className="seat-dot" style={{ background: SIDE_FILL[d.side] }} aria-hidden />
-                  <strong style={{ fontSize: "0.9rem" }}>
+                  <strong style={{ fontSize: "0.88rem" }}>
                     {!boardLive ? "Game over" : ringMode ? "Cyclic move" : `${d.side === 0 ? "Yellow" : "Blue"} turn`}
                   </strong>
                 </div>
@@ -3030,10 +3054,10 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
               )}
 
               {boardLive && ringMode && (
-                <div style={{ color: "var(--text-muted)", fontSize: "0.79rem", lineHeight: 1.38 }}>
-                  Click your units in ring order (purple dots); {ring.length >= 2 ? "click the first (gold) to play; " : ""}Esc cancels.
+                <div className="turn-card-ring">
+                  Pick ring order{ring.length >= 2 ? " · click gold to play" : ""} · Esc cancels
                   {ring.length > 0 && (
-                    <div style={{ marginTop: 4, fontFamily: "var(--font-mono)", color: "#c4b5fd" }}>
+                    <div style={{ marginTop: 2, fontFamily: "var(--font-mono)", color: "#c4b5fd" }}>
                       {ring.map((c) => d.spec.cellName(c)).join(" → ")} → {d.spec.cellName(ring[0])}
                     </div>
                   )}
@@ -3041,18 +3065,16 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
               )}
 
               {boardLive && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "0.72rem", color: "var(--text-muted)" }}>
+                <div className="turn-card-shop">
+                  <div className="turn-card-shop-header">
                     <span style={{ fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.04em" }}>Buy &amp; spawn</span>
                     {d.turn === 0 ? (
-                      <span>disabled on turn 0</span>
+                      <span title="Buying and spawning are unavailable on turn 0">turn 0</span>
                     ) : stagedPreview.applied.length > 0 ? (
-                      <span style={{ color: "var(--ok)" }}>
-                        {stagedPreview.applied.length} staged (right-click to unbuy)
+                      <span style={{ color: "var(--ok)" }} title="Right-click a shop row to unbuy">
+                        {stagedPreview.applied.length} staged
                       </span>
-                    ) : (
-                      <span>drag onto green hex</span>
-                    )}
+                    ) : null}
                   </div>
                   {BUYABLE.map((u) => {
                     const def = UNITS[u];
@@ -3078,7 +3100,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
                         <button
                           type="button"
                           data-buy-unit={u}
-                          className={`btn btn--sm${!buyClickable && canRightClickUnbuy ? " btn--soft-disabled" : ""}`}
+                          className={`btn btn--sm shop-buy-btn${!buyClickable && canRightClickUnbuy ? " btn--soft-disabled" : ""}`}
                           onClick={() => {
                             if (buyClickable) buy(u);
                           }}
@@ -3093,7 +3115,6 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
                           }}
                           disabled={!buyClickable && !canRightClickUnbuy}
                           aria-disabled={!buyClickable ? true : undefined}
-                          style={{ width: 52, padding: "0.18rem 0.4rem" }}
                           title={
                             d.turn === 0
                               ? "No buying on turn 0"
@@ -3105,7 +3126,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
                         <button
                           type="button"
                           data-spawn-unit={u}
-                          className={`btn btn--sm${spawnUnit === u ? " btn--active" : ""}${!spawnClickable && canRightClickUnbuy ? " btn--soft-disabled" : ""}`}
+                          className={`btn btn--sm shop-spawn-btn${spawnUnit === u ? " btn--active" : ""}${!spawnClickable && canRightClickUnbuy ? " btn--soft-disabled" : ""}`}
                           onClick={() => {
                             if (suppressClickRef.current || !spawnClickable) return;
                             setSelected(null);
@@ -3123,7 +3144,6 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
                           }}
                           disabled={!spawnClickable && !canRightClickUnbuy}
                           aria-disabled={!spawnClickable ? true : undefined}
-                          style={{ flex: 1, justifyContent: "space-between", padding: "0.18rem 0.5rem" }}
                           aria-pressed={spawnUnit === u}
                           title={
                             spawnClickable
@@ -3155,33 +3175,40 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
               )}
 
               {diffCtx && (
-                <TurnBreakdownCard
-                  labels={diffCtx.labels}
-                  board={diffCtx.board}
-                  diff={diffCtx.board === diffCtx.prev ? diff : null}
-                  title={diffCtx.title}
-                  boardN={d?.n}
-                  compact
-                  embedded
-                />
+                <div className="turn-card-breakdown">
+                  <TurnBreakdownCard
+                    labels={diffCtx.labels}
+                    board={diffCtx.board}
+                    diff={diffCtx.board === diffCtx.prev ? diff : null}
+                    title={diffCtx.title}
+                    boardN={d?.n}
+                    compact
+                    embedded
+                  />
+                </div>
               )}
             </div>
 
-            <LiveUnitInspector d={d} selected={selected} canAct={canAct} inspectStore={inspectStore} />
-
             {hist && (
               <div className="panel-card record-card">
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                <div className="record-card-header">
                   <div style={{ display: "inline-flex", alignItems: "baseline", gap: 6 }}>
                     <strong style={{ fontSize: "0.86rem" }}>Record</strong>
-                    <span style={{ fontSize: "0.73rem", color: "var(--text-muted)" }}>
+                    <span
+                      style={{ fontSize: "0.73rem", color: !atTip ? "#c4b5fd" : "var(--text-muted)" }}
+                      title={
+                        !atTip
+                          ? "Playing or committing from here starts a variation. Engine seats wait until you return to the end of a line."
+                          : undefined
+                      }
+                    >
                       {syncing ? "syncing…" : atTip ? "at the end" : "viewing history"}
                     </span>
                   </div>
                   <button
                     type="button"
                     className="btn btn--sm"
-                    style={{ padding: "0.16rem 0.48rem", fontSize: "0.75rem" }}
+                    style={{ padding: "0.14rem 0.44rem", fontSize: "0.73rem" }}
                     onClick={() => {
                       enterAnalysis();
                       void startSession(0);
@@ -3189,7 +3216,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
                     disabled={analysing || syncing || !canAnalyse}
                     title={canAnalyse ? "search this position, wherever it sits in the record" : "finish the turn first: analysis starts from whole turns"}
                   >
-                    {analysing ? "analysing…" : "analyse this position"}
+                    {analysing ? "analysing…" : "analyse"}
                   </button>
                 </div>
                 <MoveList
@@ -3199,14 +3226,9 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
                   onPromote={onPromote}
                   onDrop={onDrop}
                   sideFill={SIDE_FILL}
-                  maxHeight="clamp(86px, calc(100vh - 590px), 235px)"
                   embedded
+                  fill
                 />
-                {!atTip && (
-                  <div style={{ fontSize: "0.74rem", color: "#c4b5fd", lineHeight: 1.35 }}>
-                    Playing or committing from here starts a variation. Engine seats stay put until you return to the end of a line.
-                  </div>
-                )}
               </div>
             )}
           </div>
@@ -3541,6 +3563,7 @@ function AnalysisPanel({ children }: { children: ReactNode }) {
  *  analysis tree. Also ends a human's turn when their time runs out. */
 const ClockPanel = memo(function ClockPanel(p: {
   on: boolean;
+  setOn: (v: boolean) => void;
   tc: [SideTC, SideTC];
   setTc: (t: [SideTC, SideTC]) => void;
   warmup: number;
@@ -3617,13 +3640,14 @@ const ClockPanel = memo(function ClockPanel(p: {
 
   const c = p.clock.current;
   const left: [number, number] = [p.tc[0].secs * 1000, p.tc[1].secs * 1000];
-  if (c.side !== null && c.timed) left[c.side] -= c.used + (!c.paused && c.since !== null ? Date.now() - c.since : 0);
+  if (p.on && c.side !== null && c.timed) left[c.side] -= c.used + (!c.paused && c.since !== null ? Date.now() - c.since : 0);
   const visits = (s: number) => p.seats[s] === "net" && p.tc[s].mode === "visits";
-  const timed = (s: number) => (c.side === s ? c.timed : p.turn + 1 >= 2 && !visits(s));
-  const view: ClockView = { left, running: p.running ? c.side : null, timed: [timed(0), timed(1)] };
+  const timed = (s: number) => p.on && (c.side === s ? c.timed : p.turn + 1 >= 2 && !visits(s));
+  const view: ClockView = { left, running: p.on && p.running ? c.side : null, timed: [timed(0), timed(1)] };
   return (
     <TimeControlBar
       on={p.on}
+      setOn={p.setOn}
       tc={p.tc}
       setTc={p.setTc}
       warmup={p.warmup}
@@ -4334,17 +4358,16 @@ const ShopDragGhost = memo(function ShopDragGhost({ dragStore }: { dragStore: Dr
   );
 });
 
-/** Hex / unit inspector card in Col 2, subscribed directly to `InspectStore`
- *  so hovering hexes or shop rows never re-renders `MinionsBoard` or `LatticePanel`. */
+/** Fixed-height hex / unit inspector slot in Col 2 (directly below EconomyHud),
+ *  subscribed to `InspectStore` so hovering hexes or shop rows never shifts layout
+ *  or re-renders `MinionsBoard` / `LatticePanel`. Clean & empty when idle. */
 const LiveUnitInspector = memo(function LiveUnitInspector({
   d,
   selected,
-  canAct,
   inspectStore,
 }: {
   d: DecodedBoard;
   selected: number | null;
-  canAct: boolean;
   inspectStore: InspectStore;
 }) {
   const { hovered, pinned, shopUnit } = useSyncExternalStore(inspectStore.subscribe, inspectStore.getSnapshot);
@@ -4356,8 +4379,8 @@ const LiveUnitInspector = memo(function LiveUnitInspector({
       templateUnit={shopUnit != null ? { unit: shopUnit, side: d.side } : null}
       pinned={shopUnit == null && pinned !== null}
       onUnpin={() => inspectStore.setPinned(null)}
-      hint={`Hover any hex or shop row to inspect · ${canAct ? "drag units or right-click to undo · " : ""}Alt+click to pin`}
-      style={{ padding: "0.55rem 0.75rem", maxHeight: 245, overflowY: "auto" }}
+      className="unit-inspector--live"
+      hint=""
     />
   );
 });

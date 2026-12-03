@@ -192,7 +192,7 @@ function AppShell() {
   useShortcuts([
     {
       key: "?",
-      description: "Show keyboard shortcuts",
+      description: "Show help & keyboard shortcuts",
       group: "General",
       handler: () => setHelpOpen((v) => !v),
     },
@@ -372,20 +372,23 @@ function GameView({
   onHelp: () => void;
 }) {
   const client = clients[game.id];
+  const unifiedMinionsBar = game.id === "minions" && health.status !== "error" && !!client;
   return (
     <>
-      <div className="view-header view-header--compact">
-        <div className="view-header-left">
-          <button type="button" className="btn btn--sm" onClick={onBack}>
-            ← Menu
-          </button>
-          <h1 style={{ margin: 0, fontSize: "1.18rem", lineHeight: 1.2 }}>{game.label}</h1>
-          <Health h={health} />
+      {!unifiedMinionsBar && (
+        <div className="view-header view-header--compact">
+          <div className="view-header-left">
+            <button type="button" className="btn btn--sm" onClick={onBack}>
+              ← Menu
+            </button>
+            <h1 style={{ margin: 0, fontSize: "1.18rem", lineHeight: 1.2 }}>{game.label}</h1>
+            <Health h={health} />
+          </div>
+          <div className="view-header-right">
+            <ShortcutHelpButton onClick={onHelp} />
+          </div>
         </div>
-        <div className="view-header-right">
-          <ShortcutHelpButton onClick={onHelp} />
-        </div>
-      </div>
+      )}
       {health.status === "error" || !client ? (
         <div className="error-banner" role="alert">
           <span>
@@ -399,7 +402,14 @@ function GameView({
       ) : game.id === "hex" ? (
         <HexBoard client={client} />
       ) : game.id === "minions" ? (
-        <MinionsBoard client={client} />
+        <MinionsBoard
+          client={client}
+          topBar={{
+            onBack,
+            onHelp,
+            statusBadge: <Health h={health} />,
+          }}
+        />
       ) : (
         <Go9Board client={client} />
       )}

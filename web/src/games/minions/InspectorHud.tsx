@@ -597,14 +597,15 @@ function KeywordBadges({ keywords }: { keywords: readonly KeywordKey[] }) {
 
 export interface UnitInspectorCardProps {
   board: DecodedBoard;
-  /** The inspected cell; null shows `templateUnit` preview (if given) or a hint. */
+  /** The inspected cell; null shows `templateUnit` preview (if given) or an idle box. */
   cell: number | null;
   /** Optional buyable/roster unit preview shown when `cell === null`. */
   templateUnit?: { unit: number; side: number } | null;
   pinned?: boolean;
   onUnpin?: () => void;
-  /** Custom idle hint shown when no hex is inspected. */
+  /** Custom idle hint shown when no hex is inspected (`""` renders a clean empty container). */
   hint?: string;
+  className?: string;
   style?: CSSProperties;
 }
 
@@ -686,8 +687,10 @@ export function UnitInspectorCard({
   pinned = false,
   onUnpin,
   hint,
+  className,
   style,
 }: UnitInspectorCardProps) {
+  const rootClass = className ? `unit-inspector ${className}` : "unit-inspector";
   if (cell === null || cell < 0 || cell >= board.spec.cells) {
     if (cell === null && templateUnit) {
       const def = UNITS[templateUnit.unit];
@@ -695,7 +698,7 @@ export function UnitInspectorCard({
         const side = templateUnit.side === 1 ? 1 : 0;
         const keywords = KEYWORD_KEYS.filter((k) => def[k]);
         return (
-          <div className="unit-inspector" style={style}>
+          <div className={rootClass} style={style}>
             <div style={{ ...ROW, justifyContent: "space-between" }}>
               <div style={ROW}>
                 <UnitIcon unit={templateUnit.unit} color={SIDE_FILL[side]} size={18} />
@@ -710,7 +713,7 @@ export function UnitInspectorCard({
                 {def.necromancer ? "leader" : `buy $${def.cost}`}
               </span>
             </div>
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(72px, 1fr))", gap: "0.4rem 0.75rem" }}>
+            <div className="unit-inspector-stats">
               <Stat k="Defense">{def.defense}</Stat>
               <Stat k="Attack">
                 {def.attack === "unsummon" ? (
@@ -730,8 +733,11 @@ export function UnitInspectorCard({
         );
       }
     }
+    if (hint === "") {
+      return <div className={`${rootClass} unit-inspector--idle`} style={style} aria-label="Unit inspector" />;
+    }
     return (
-      <div className="unit-inspector" style={{ ...style, ...MUTED, fontSize: "0.78rem", padding: "0.55rem 0.75rem" }}>
+      <div className={rootClass} style={{ ...style, ...MUTED, fontSize: "0.78rem", padding: "0.55rem 0.75rem" }}>
         {hint ?? "Hover a hex to inspect it; click to pin."}
       </div>
     );
@@ -781,7 +787,7 @@ export function UnitInspectorCard({
   if (!def || side === null) {
     const spawnBy = [0, 1].filter((s) => spawnCells(board, s).includes(cell));
     return (
-      <div className="unit-inspector" style={style}>
+      <div className={rootClass} style={style}>
         {header}
         {grave && <div style={MUTED}>Unclaimed graveyard: move or spawn a unit here to take it.</div>}
         {spawnBy.length > 0 && (
@@ -843,9 +849,9 @@ export function UnitInspectorCard({
   const showEnemyDamage = !isMover && dmg > 0;
 
   return (
-    <div className="unit-inspector" style={style}>
+    <div className={rootClass} style={style}>
       {header}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(72px, 1fr))", gap: "0.4rem 0.75rem" }}>
+      <div className="unit-inspector-stats">
         {showEnemyDamage ? (
           <Stat k="HP">
             <span style={{ color: "var(--warn)" }}>
@@ -1116,15 +1122,87 @@ export function TurnBreakdownCard({ labels, board, diff, title, compact = false,
   );
 }
 
-// ── Shortcut help ───────────────────────────────────────────────────────────
+// ── Help & shortcut modal ───────────────────────────────────────────────────
 
 export interface ShortcutHelpModalProps {
   open: boolean;
   onClose: () => void;
 }
 
-/** Every registered shortcut, grouped; closed by Esc or a backdrop click. */
+const HOW_TO_USE_SECTIONS: ReadonlyArray<{
+  title: string;
+  items: ReadonlyArray<{ label: string; detail: string }>;
+}> = [
+  {
+    title: "Playing a turn",
+    items: [
+      {
+        label: "Move & attack",
+        detail:
+          "Drag any friendly unit onto a green dot (move), red hex (attack), or amber hex (move-then-attack), or click the unit then its target.",
+      },
+      {
+        label: "Swap & cyclic moves",
+        detail:
+          "Drag a unit onto a friendly unit (violet highlight) to swap positions, or press C / click ⟳ cycle to chain a multi-unit ring move (Esc cancels).",
+      },
+      {
+        label: "Buy & spawn",
+        detail:
+          "Click $cost to buy into reinforcements, or drag a shop row directly onto a green spawn hex to buy and place in one gesture. Purchases and spawns stage until End turn.",
+      },
+      {
+        label: "Quick undo",
+        detail:
+          "Right-click any unit that moved, attacked, or spawned this turn to undo its action. Right-click a shop row to unbuy a staged purchase. Ctrl/⌘+Z and Ctrl/⌘+Y undo/redo sequentially.",
+      },
+    ],
+  },
+  {
+    title: "Inspecting units & overlays",
+    items: [
+      {
+        label: "Hover to inspect",
+        detail:
+          "Hover any board hex or shop row to inspect unit stats, keywords, threats, and spawn zones in the middle panel without shifting the layout.",
+      },
+      {
+        label: "Alt+click to pin",
+        detail:
+          "Alt+click any hex (or click an empty/enemy hex) to pin the inspector so you can click keyword badges for rules. Press Esc or ✕ to unpin.",
+      },
+      {
+        label: "Board overlays",
+        detail:
+          "Use the toggles above the board (or keys G Coords, D Diff, T Threats, S Spawns, I Stats, F Flip) to inspect coordinates, turn diffs, threats, spawn zones, and on-unit stat bands.",
+      },
+    ],
+  },
+  {
+    title: "Clocks, record & layout",
+    items: [
+      {
+        label: "Clocks & settings",
+        detail:
+          "Clocks stay visible in the middle panel (∞ when untimed). Click Settings inside the clock card to enable timed matches, set seconds or net visits, or pick a preset.",
+      },
+      {
+        label: "Record & variations",
+        detail:
+          "Click any turn in Record (or press ← / → / Home / End) to browse history. Playing from an earlier turn branches a variation; engine seats wait until you return to the end of a line.",
+      },
+      {
+        label: "Resize panes",
+        detail:
+          "Drag the vertical dividers between panes to adjust widths; double-click a divider to reset it.",
+      },
+    ],
+  },
+];
+
+/** Tabbed "How to use" + registered keyboard shortcuts modal; closed by Esc or backdrop click. */
 export function ShortcutHelpModal({ open, onClose }: ShortcutHelpModalProps) {
+  const [tab, setTab] = useState<"howto" | "shortcuts">("howto");
   const registered = useRegisteredShortcuts();
   const groups = useMemo(() => {
     const m = new Map<string, RegisteredShortcut[]>();
@@ -1157,14 +1235,53 @@ export function ShortcutHelpModal({ open, onClose }: ShortcutHelpModalProps) {
   if (!open) return null;
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal-card" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
+      <div className="modal-card modal-card--help" role="dialog" aria-modal="true" aria-label="Help and keyboard shortcuts">
         <div style={{ ...ROW, justifyContent: "space-between", marginBottom: "0.75rem" }}>
-          <strong style={{ fontSize: "1.05rem" }}>Keyboard shortcuts</strong>
+          <div style={{ ...ROW, gap: "0.65rem" }}>
+            <strong style={{ fontSize: "1.05rem" }}>Help</strong>
+            <span className="pill-toggle" role="tablist" aria-label="Help sections">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "howto"}
+                className={tab === "howto" ? "btn--active" : undefined}
+                onClick={() => setTab("howto")}
+              >
+                How to use
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "shortcuts"}
+                className={tab === "shortcuts" ? "btn--active" : undefined}
+                onClick={() => setTab("shortcuts")}
+              >
+                Shortcuts
+              </button>
+            </span>
+          </div>
           <button type="button" className="btn btn--sm btn--subtle" onClick={onClose} aria-label="Close">
             ✕
           </button>
         </div>
-        {groups.length === 0 ? (
+
+        {tab === "howto" ? (
+          <div className="help-guide">
+            {HOW_TO_USE_SECTIONS.map((sec) => (
+              <div key={sec.title} className="help-section">
+                <div style={{ ...SECTION_TITLE, marginBottom: "0.35rem" }}>{sec.title}</div>
+                <div className="help-list">
+                  {sec.items.map((item) => (
+                    <div key={item.label} className="help-item">
+                      <span className="help-item-label">{item.label}</span>
+                      <span className="help-item-detail">{item.detail}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : groups.length === 0 ? (
           <div className="empty-state">No shortcuts on this screen.</div>
         ) : (
           groups.map(([group, items]) => (
@@ -1183,19 +1300,20 @@ export function ShortcutHelpModal({ open, onClose }: ShortcutHelpModalProps) {
             </Fragment>
           ))
         )}
-        <div style={{ ...MUTED, marginTop: "1rem" }}>
-          Press <span className="kbd">?</span> any time to open this list, <span className="kbd">Esc</span> to close it.
+
+        <div style={{ ...MUTED, marginTop: "0.95rem" }}>
+          Press <span className="kbd">?</span> any time to toggle Help, <span className="kbd">Esc</span> to close.
         </div>
       </div>
     </div>
   );
 }
 
-/** The subtle `? Shortcuts` top-bar button. */
+/** The subtle `? Help` top-bar button. */
 export function ShortcutHelpButton({ onClick }: { onClick: () => void }) {
   return (
-    <button type="button" className="btn btn--sm btn--subtle" onClick={onClick} title="Keyboard shortcuts (?)">
-      <span className="kbd">?</span> Shortcuts
+    <button type="button" className="btn btn--sm btn--subtle" onClick={onClick} title="How to use & keyboard shortcuts (?)">
+      <span className="kbd">?</span> Help
     </button>
   );
 }
