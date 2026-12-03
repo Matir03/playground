@@ -49,9 +49,10 @@ pub const LV_DECIDED: usize = 16;
 pub const LV_FINAL: usize = 17;
 pub const LV_SPAWNED: usize = 23;
 pub const LV_SPAWN_SKIP: usize = 24;
+pub const LV_WATER: usize = 25;
 pub const LV_PLANES: usize = 24;
 pub const LV_SCALARS: usize = 13;
-pub const LV_PLANES_V2: usize = 25;
+pub const LV_PLANES_V2: usize = 26;
 pub const LV_SCALARS_V2: usize = 16;
 
 /// Unit cost indexed by `MinionsState::cells[c]` (`0` = empty, `1..=6` = side 0, `7..=12` = side 1).
@@ -190,7 +191,8 @@ pub(crate) fn precompute_base(base: &MinionsState, v2: bool) -> BasePrecomp {
 
     let occ = byte_mask(&base.cells, 1, 2 * NUM_UNITS as u8);
     let gy = base.graveyards;
-    for c in cells(occ | gy) {
+    let water = base.water;
+    for c in cells(occ | gy | water) {
         let cell = base.cells[c as usize];
         if cell != 0 {
             if len < MAX_ACTIVE {
@@ -221,6 +223,10 @@ pub(crate) fn precompute_base(base: &MinionsState, v2: bool) -> BasePrecomp {
         }
         if has(gy, c) && len < MAX_ACTIVE {
             base_act[len] = (LV_GRAVE * NUM_CELLS + c as usize) as u16;
+            len += 1;
+        }
+        if has(water, c) && len < MAX_ACTIVE {
+            base_act[len] = (LV_WATER * NUM_CELLS + c as usize) as u16;
             len += 1;
         }
     }
@@ -307,7 +313,8 @@ fn encode_impl<const V2: bool>(
 
     let occ = byte_mask(&base.cells, 1, 2 * NUM_UNITS as u8);
     let gy = base.graveyards;
-    for c in cells(occ | gy) {
+    let water = base.water;
+    for c in cells(occ | gy | water) {
         let cell = base.cells[c as usize];
         if cell != 0 {
             act.push(((LV_UNITS + (cell - 1) as usize) * NUM_CELLS + c as usize) as u16);
@@ -336,6 +343,9 @@ fn encode_impl<const V2: bool>(
         if has(gy, c) {
             act.push((LV_GRAVE * NUM_CELLS + c as usize) as u16);
         }
+        if has(water, c) {
+            act.push((LV_WATER * NUM_CELLS + c as usize) as u16);
+        }
     }
     decided_planes_impl::<V2>(base, d, d.fated, d.movers, d.spawns, act);
     act.truncate(MAX_ACTIVE);
@@ -356,13 +366,17 @@ fn base_planes_only(base: &MinionsState, act: &mut Vec<u16>) {
     }
     let occ = byte_mask(&base.cells, 1, 2 * NUM_UNITS as u8);
     let gy = base.graveyards;
-    for c in cells(occ | gy) {
+    let water = base.water;
+    for c in cells(occ | gy | water) {
         let cell = base.cells[c as usize];
         if cell != 0 {
             act.push(((LV_UNITS + (cell - 1) as usize) * NUM_CELLS + c as usize) as u16);
         }
         if has(gy, c) {
             act.push((LV_GRAVE * NUM_CELLS + c as usize) as u16);
+        }
+        if has(water, c) {
+            act.push((LV_WATER * NUM_CELLS + c as usize) as u16);
         }
     }
 }
@@ -566,7 +580,7 @@ fn v2_board_scalars_from_summary(
         }
     }
 
-    let empty = FULL & !(my_bb | opp_bb);
+    let empty = FULL & !(my_bb | opp_bb | base.water);
     let my_esc = my_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
     let opp_esc = opp_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
     let my_gy = (my_bb & base.graveyards).count_ones() as i32;
@@ -640,7 +654,7 @@ fn v2_board_scalars(
             my_bb |= bit(c);
         }
     }
-    let empty = FULL & !(my_bb | opp_bb);
+    let empty = FULL & !(my_bb | opp_bb | base.water);
     let my_esc = my_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
     let opp_esc = opp_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
     let my_gy = (my_bb & base.graveyards).count_ones() as i32;
@@ -889,7 +903,7 @@ fn post_only_scalars<const V2: bool>(
                 }
             }
         }
-        let empty = FULL & !(my_bb | opp_bb);
+        let empty = FULL & !(my_bb | opp_bb | p.water);
         let my_esc = my_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
         let opp_esc = opp_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
         let gy_diff =
@@ -1011,6 +1025,9 @@ mod tests {
             }
             if has(s.base.graveyards, c) {
                 push(LV_GRAVE, c);
+            }
+            if has(s.base.water, c) {
+                push(LV_WATER, c);
             }
         }
         for e in cells(d.fated) {
@@ -1375,6 +1392,9 @@ mod tests {
             if has(base.graveyards, c) {
                 push(LV_GRAVE, c);
             }
+            if has(base.water, c) {
+                push(LV_WATER, c);
+            }
         }
         for e in cells(d.fated) {
             let plane = match d.spec.targets[e as usize] {
@@ -1510,7 +1530,7 @@ mod tests {
                     my_bb |= bit(c);
                 }
             }
-            let empty = FULL & !(my_bb | opp_bb);
+            let empty = FULL & !(my_bb | opp_bb | base.water);
             let my_esc = my_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
             let opp_esc = opp_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
             let my_gy = (my_bb & base.graveyards).count_ones() as i32;
@@ -1537,7 +1557,7 @@ mod tests {
             if v2 {
                 let my_bb = p.side_bb(0);
                 let opp_bb = p.side_bb(1);
-                let empty = FULL & !(my_bb | opp_bb);
+                let empty = FULL & !(my_bb | opp_bb | p.water);
                 let necro_esc = |side: u8, bb: Bb| -> u32 {
                     for c in cells(bb) {
                         if p.piece_at(c) == Some((side, Unit::Necromancer)) {
@@ -1951,6 +1971,119 @@ mod tests {
                 step_rng ^= step_rng << 17;
                 let pick = opts[(step_rng as usize) % opts.len()];
                 s = s.child(pick);
+            }
+        }
+    }
+
+    #[test]
+    fn water_plane_25_and_necro_escape_scalars_parity() {
+        let mut real = MinionsState::with_bid(6);
+        real.cells.fill(0);
+        real.pstate.fill(0);
+        real.turn = 1;
+        real.side = 0;
+        real.money = [6, 4];
+        let my_necro = NECRO_START[0];
+        let opp_necro = NECRO_START[1];
+        put_piece(&mut real, my_necro, 0, Unit::Necromancer);
+        put_piece(&mut real, opp_necro, 1, Unit::Necromancer);
+
+        let my_nbs: Vec<u8> = NEIGHBORS[my_necro as usize]
+            .iter()
+            .copied()
+            .filter(|&c| c != NO_CELL)
+            .collect();
+        let opp_nbs: Vec<u8> = NEIGHBORS[opp_necro as usize]
+            .iter()
+            .copied()
+            .filter(|&c| c != NO_CELL)
+            .collect();
+        // Place 2 water tiles adjacent to our Necro and 3 water tiles adjacent to opp Necro,
+        // plus a friendly Skeleton standing on one of the water tiles!
+        let mut water = bit(my_nbs[0]) | bit(my_nbs[1]) | bit(opp_nbs[0]) | bit(opp_nbs[1]) | bit(opp_nbs[2]);
+        real.graveyards &= !water;
+        real.water = water;
+        put_piece(&mut real, my_nbs[0], 0, Unit::Skeleton);
+        real.prime_nw_hist();
+
+        let expected_my_esc = (my_nbs.len() - 2) as f32 / 6.0;
+        let expected_opp_esc = (opp_nbs.len() - 3) as f32 / 6.0;
+
+        let s0 = StepState::begin(&real, 13);
+        let pre = precompute_base(&s0.base, true);
+        let (mut ga, mut gs) = (Vec::new(), [0f32; N_SCALARS]);
+        let (mut pa, mut ps) = (Vec::new(), [0f32; N_SCALARS]);
+        let (mut ra, mut rs) = (Vec::new(), [0f32; N_SCALARS]);
+        node_features_v2(&s0, &mut ga, &mut gs);
+        node_features_with_base(&s0, &pre, true, &mut pa, &mut ps);
+        ref_node_features_ver(&s0, true, &mut ra, &mut rs);
+        assert_eq!(ga, ra);
+        assert_eq!(pa, ra);
+        assert_eq!(gs.map(f32::to_bits), rs.map(f32::to_bits));
+        assert_eq!(ps.map(f32::to_bits), rs.map(f32::to_bits));
+        assert!((gs[6] - expected_my_esc).abs() < 1e-6, "my necro escape must exclude water");
+        assert!((gs[8] - expected_opp_esc).abs() < 1e-6, "opp necro escape must exclude water");
+
+        // Verify LV_WATER = 25 indices match exact water bitboard.
+        let water_from_act: Bb = ga
+            .iter()
+            .filter_map(|&f| {
+                let p = f as usize / NUM_CELLS;
+                let c = (f as usize % NUM_CELLS) as u8;
+                (p == LV_WATER).then_some(bit(c))
+            })
+            .fold(0, |a, b| a | b);
+        assert_eq!(water_from_act, water);
+
+        // Advance into Stage::Spawns and verify post_only_scalars also excludes water from sc[6]/sc[8]!
+        let mut s = s0.clone();
+        while s.stage != Stage::Spawns {
+            let opts = s.options();
+            s = s.child(opts[0]);
+        }
+        node_features_v2(&s, &mut ga, &mut gs);
+        node_features_with_base(&s, &pre, true, &mut pa, &mut ps);
+        ref_node_features_ver(&s, true, &mut ra, &mut rs);
+        assert_eq!(ga, ra);
+        assert_eq!(pa, ra);
+        assert_eq!(gs.map(f32::to_bits), rs.map(f32::to_bits));
+        assert_eq!(ps.map(f32::to_bits), rs.map(f32::to_bits));
+        assert!((gs[6] - expected_my_esc).abs() < 1e-6, "Stage::Spawns sc[6] must exclude water");
+        assert!((gs[8] - expected_opp_esc).abs() < 1e-6, "Stage::Spawns sc[8] must exclude water");
+
+        // Verify zero water-plane indices when water == 0, and MAX_ACTIVE headroom on random water maps.
+        let mut rng = ChaCha8Rng::seed_from_u64(0x2026_1203);
+        let mut no_w = real.clone();
+        no_w.water = 0;
+        let s_now = StepState::begin(&no_w, 3);
+        node_features_v2(&s_now, &mut ga, &mut gs);
+        assert!(ga.iter().all(|&f| (f as usize) / NUM_CELLS != LV_WATER));
+
+        for trial in 0..8u64 {
+            let (gy, w) = generate_random_map(&mut rng, true);
+            water = w;
+            assert_ne!(water, 0);
+            let mut st_map = MinionsState::with_map_and_bid(6, gy, water);
+            st_map.turn = 1;
+            let mut st = StepState::begin(&st_map, 100 + trial);
+            let pre_m = precompute_base(&st.base, true);
+            for _ in 0..40 {
+                if st.is_terminal() || st.base.turn != 1 {
+                    break;
+                }
+                node_features_v2(&st, &mut ga, &mut gs);
+                node_features_with_base(&st, &pre_m, true, &mut pa, &mut ps);
+                ref_node_features_ver(&st, true, &mut ra, &mut rs);
+                assert!(ga.len() <= MAX_ACTIVE);
+                assert_eq!(ga, ra);
+                assert_eq!(pa, ra);
+                assert_eq!(gs.map(f32::to_bits), rs.map(f32::to_bits));
+                assert_eq!(ps.map(f32::to_bits), rs.map(f32::to_bits));
+                let opts = st.options();
+                if opts.is_empty() {
+                    break;
+                }
+                st = st.child(opts[0]);
             }
         }
     }

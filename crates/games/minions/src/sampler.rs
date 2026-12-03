@@ -687,7 +687,7 @@ impl MinionsModel {
     /// destination the unit cannot reach.
     fn move_options(state: &MinionsState, live: &LiveMask) -> Vec<u64> {
         let enemy = live.targets;
-        let ground = FULL & !enemy;
+        let ground = FULL & !(enemy | state.water);
         let mut out = vec![0u64; NUM_CELLS];
         for c in bitboard::cells(live.moves) {
             let Some((_, unit)) = state.piece_at(c) else {

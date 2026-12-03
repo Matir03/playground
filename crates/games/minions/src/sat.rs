@@ -259,11 +259,15 @@ impl TurnSat {
                 if d as usize >= NUM_CELLS {
                     continue;
                 }
+                if !st.flying && has(base.water, d) {
+                    continue;
+                }
                 let sets = blocker_sets(
                     o,
                     d,
                     st.speed,
                     if st.flying { 0 } else { enemies_bb },
+                    if st.flying { 0 } else { base.water },
                     &enemy_at,
                 );
                 if !sets.is_empty() {
@@ -842,12 +846,14 @@ pub fn fixes_of(s: &crate::steps::StepState) -> Vec<Fix> {
 /// The minimal sets of enemies (bit masks of enemy indices) whose removal
 /// opens some path of at most `speed` steps from `o` to `d` (empty: none
 /// needed; no sets: unreachable). `blockers`: the enemy cells that block
-/// (none for flying units).
+/// (none for flying units). `impassable`: terrain cells (water for ground
+/// units) that can never be entered or traversed.
 fn blocker_sets(
     o: u8,
     d: u8,
     speed: u8,
     blockers: u128,
+    impassable: u128,
     enemy_at: &[usize; NUM_CELLS],
 ) -> Vec<u64> {
     let mut sets: Vec<u64> = Vec::new();
@@ -858,10 +864,11 @@ fn blocker_sets(
         mask: u64,
         seen: u128,
         blockers: u128,
+        impassable: u128,
         enemy_at: &[usize; NUM_CELLS],
         out: &mut Vec<u64>,
     ) {
-        for n in cells(dilate(bit(at)) & !seen) {
+        for n in cells(dilate(bit(at)) & !(seen | impassable)) {
             let m = if has(blockers, n) {
                 mask | 1 << enemy_at[n as usize]
             } else {
@@ -870,11 +877,21 @@ fn blocker_sets(
             if n == d {
                 out.push(m);
             } else if left > 1 {
-                walk(n, d, left - 1, m, seen | bit(n), blockers, enemy_at, out);
+                walk(
+                    n,
+                    d,
+                    left - 1,
+                    m,
+                    seen | bit(n),
+                    blockers,
+                    impassable,
+                    enemy_at,
+                    out,
+                );
             }
         }
     }
-    walk(o, d, speed, 0, bit(o), blockers, enemy_at, &mut sets);
+    walk(o, d, speed, 0, bit(o), blockers, impassable, enemy_at, &mut sets);
     sets.sort_unstable();
     sets.dedup();
     let all = sets.clone();

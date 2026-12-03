@@ -44,7 +44,8 @@ use crate::assign::{self, hall_violated, Attacker, Target};
 use crate::bitboard::{self, bit, cells, dilate, has, reachable, Bb, FULL};
 use crate::clock::Tick;
 use crate::game::{
-    byte_mask, Minions, MinionsMove, MinionsState, MAX_CYCLE, MOVED, PHASE_ATTACK, PHASE_SPAWN,
+    byte_mask, Minions, MinionsMove, MinionsState, ADJ_WINDOW, MAX_CYCLE, MOVED, PHASE_ATTACK,
+    PHASE_SPAWN,
 };
 use crate::lattice::{flip_applies, flip_arm};
 use crate::legal::{self, disprove_spec, eager as legal_eager};
@@ -165,8 +166,8 @@ pub fn nodectx_on() -> bool {
     *V.get_or_init(|| std::env::var("STEPS_NODECTX").map_or(true, |v| v != "0"))
 }
 
-/// Features of a node, for the value nets. Sparse indices are `plane * 49 + cell`.
-pub const SPARSE_PLANES: usize = 25;
+/// Features of a node, for the value nets. Sparse indices are `plane * NUM_CELLS + cell`.
+pub const SPARSE_PLANES: usize = 26;
 pub const SPARSE_DIM: usize = SPARSE_PLANES * NUM_CELLS;
 pub const N_SCALARS: usize = 16;
 #[cfg(not(feature = "board10"))]
@@ -189,6 +190,7 @@ pub const P_NEXT: usize = 16;
 pub const P_KILLED: usize = 17;
 pub const P_UNSUMMONED: usize = 18;
 pub const P_GONE_UNIT: usize = 19;
+pub const P_WATER: usize = 25;
 
 /// What the value net sees: the turn so far *projected* onto the board (fated
 /// enemies removed, decided units at their destinations, spawns placed) plus
@@ -220,6 +222,9 @@ impl View {
             }
             if has(b.graveyards, c) {
                 active.push((P_GRAVE * NUM_CELLS + c as usize) as u16);
+            }
+            if has(b.water, c) {
+                active.push((P_WATER * NUM_CELLS + c as usize) as u16);
             }
         }
         for (p, bb) in [
@@ -305,18 +310,21 @@ fn could_attack(base: &MinionsState, c: u8, enemies: Bb) -> bool {
     if st.range == 0 {
         return false;
     }
-    let r = if st.lumbering || !base.can_move_piece(c) {
+    let moves = !st.lumbering && base.can_move_piece(c);
+    let water_blocks = !st.flying && base.water != 0 && moves;
+    let r = if !moves {
         st.range as usize
     } else {
         (st.speed + st.range) as usize
     };
-    if r < REACH_BALL[0].len() {
+    if !water_blocks && r < REACH_BALL[0].len() {
         return enemies & REACH_BALL[c as usize][r] != 0;
     }
-    let from = if st.lumbering || !base.can_move_piece(c) {
+    let from = if !moves {
         bit(c)
     } else {
-        reachable(bit(c), st.speed, FULL)
+        let pass = if st.flying { FULL } else { FULL & !base.water };
+        reachable(bit(c), st.speed, pass)
     };
     if enemies & !from & reachable(from, st.range, FULL) != 0 {
         return true;
@@ -438,7 +446,7 @@ impl StepState {
 
     /// Advance past empty stages and auto-apply single-option steps. May move
     /// on to the next turn (a new `StepState` in place), or to `Terminal`.
-    fn settle(&mut self) {
+    pub(crate) fn settle(&mut self) {
         loop {
             match self.stage {
                 Stage::Terminal => return,
@@ -682,7 +690,20 @@ impl StepState {
     /// [`prep_compute`](crate::lattice::prep_compute) stored and compared a 300-byte copy of each.
     /// `same.ed` marks (by option index) the options whose witness is this node's with `same.edits[j]` applied (the
     /// j-th marked one; `moves` writes): not listed either.
-    pub(crate) fn compute_options_sparse(&self, oracle: Option<Oracle>, mut same: Option<&mut SparseOut>) -> (Vec<u8>, Vec<TurnSpec>) {
+    pub(crate) fn compute_options_sparse(
+        &self,
+        oracle: Option<Oracle>,
+        same: Option<&mut SparseOut>,
+    ) -> (Vec<u8>, Vec<TurnSpec>) {
+        self.compute_options_sparse_inner(oracle, same, false)
+    }
+
+    fn compute_options_sparse_inner(
+        &self,
+        oracle: Option<Oracle>,
+        mut same: Option<&mut SparseOut>,
+        cell_independent_spawns: bool,
+    ) -> (Vec<u8>, Vec<TurnSpec>) {
         if let Some(m) = same.as_deref_mut() {
             m.same = 0;
             m.ed = 0;
@@ -709,7 +730,11 @@ impl StepState {
             Stage::Fates => self.fate_options(wit, oracle),
             Stage::Moves => self.move_options_sparse(wit, oracle, same),
             Stage::Spawns => {
-                let o = self.spawn_options();
+                let o = if cell_independent_spawns {
+                    self.spawn_options_all()
+                } else {
+                    self.spawn_options()
+                };
                 match same {
                     Some(m) if o.len() <= 64 => {
                         m.same = if o.len() == 64 { u64::MAX } else { (1u64 << o.len()) - 1 };
@@ -801,7 +826,7 @@ impl StepState {
     /// [`Self::lattice_options`] with the witnesses equal to the swapped own one left out (see
     /// [`Self::compute_options_sparse`]).
     pub(crate) fn lattice_options_sparse(&self, same: &mut SparseOut) -> (Vec<u8>, Vec<TurnSpec>) {
-        self.compute_options_sparse(None, Some(same))
+        self.compute_options_sparse_inner(None, Some(same), true)
     }
 
     /// The child deciding the current variable as `v`, certified by `w`.
@@ -1559,7 +1584,11 @@ impl StepState {
                 let atk_from = if st.lumbering || !self.base.can_move_piece(c) {
                     bit(c)
                 } else {
-                    let pass = if st.flying { FULL } else { FULL & !staying_enemies };
+                    let pass = if st.flying {
+                        FULL
+                    } else {
+                        FULL & !(staying_enemies | self.base.water)
+                    };
                     reachable(bit(c), st.speed, pass)
                 };
                 let mut zone = dil1;
@@ -1641,7 +1670,7 @@ pub(crate) fn combat_core_masks(base: &MinionsState, spec: &TurnSpec) -> (Bb, Bb
                 let pass = if st.flying {
                     FULL
                 } else {
-                    FULL & !staying_enemies
+                    FULL & !(staying_enemies | base.water)
                 };
                 reachable(bit(c), st.speed, pass)
             };
@@ -1718,7 +1747,7 @@ pub(crate) fn apply_noncombat_moves_on_fc_post(
     }
     let nc_friends = side_bb(base, 0) & !combat_mask;
     let blocked = committed_combat_dests | staying_enemies;
-    let ground_pass = FULL & !staying_enemies;
+    let ground_pass = FULL & !(staying_enemies | base.water);
     let mut seen_dest: Bb = 0;
     let mut moving_origins: Bb = 0;
     let mut moving_dests: Bb = 0;
@@ -1835,7 +1864,7 @@ impl StepState {
         let pass = if st.flying {
             FULL
         } else {
-            FULL & !staying_enemies
+            FULL & !(staying_enemies | self.base.water)
         };
         let reach = if self.base.can_move_piece(c) {
             reachable(bit(c), st.speed, pass)
@@ -1915,7 +1944,7 @@ impl StepState {
                 let pass_w = if stw.flying {
                     FULL
                 } else {
-                    FULL & !staying_enemies
+                    FULL & !(staying_enemies | self.base.water)
                 };
                 let reach_w = reachable(bit(d), stw.speed, pass_w);
                 if has(reach_w, c) {
@@ -1974,7 +2003,7 @@ impl StepState {
         let pass = if st.flying {
             FULL
         } else {
-            FULL & !staying_enemies
+            FULL & !(staying_enemies | self.base.water)
         };
         let reach = if self.base.can_move_piece(c) {
             bitboard::reachable(bit(c), st.speed, pass)
@@ -2452,7 +2481,7 @@ impl StepState {
             let pass = if st.flying {
                 FULL
             } else {
-                FULL & !staying_enemies
+                FULL & !(staying_enemies | self.base.water)
             };
             let reach = bitboard::reachable(bit(u), st.speed, pass) & !bit(u);
             for x in bitboard::cells(reach) {
@@ -2497,7 +2526,7 @@ impl StepState {
         let pass = if st.flying {
             FULL
         } else {
-            FULL & !staying_enemies
+            FULL & !(staying_enemies | self.base.water)
         };
         let reach = bitboard::reachable(bit(c), st.speed, pass);
         let blocked = self.claimed | staying_enemies | stayers;
@@ -2539,10 +2568,32 @@ impl StepState {
 
     // ── Spawns ───────────────────────────────────────────────────────────────
 
-    /// Zero-allocation check whether any unit can be spawned in the current `Stage::Spawns` state.
+    /// Zero-allocation check whether any flying unit (`K`, `G`) can be spawned in the current `Stage::Spawns` state.
+    #[inline]
+    pub(crate) fn can_afford_flying_spawn(&self) -> bool {
+        let post = self.post.as_ref().expect("spawn phase state");
+        BUYABLE.iter().any(|&u| {
+            if !u.stats().flying {
+                return false;
+            }
+            let slot = u.reinforcement_slot().expect("buyable");
+            post.reinforcements[0][slot] > 0 || post.money[0] >= u.stats().cost
+        })
+    }
+
+    /// Zero-allocation check whether any unit can be spawned on at least one undecided spawn cell
+    /// in the current `Stage::Spawns` state.
     #[inline]
     pub(crate) fn can_afford_any_spawn(&self) -> bool {
         let post = self.post.as_ref().expect("spawn phase state");
+        let undecided = &self.spawn_cells[self.idx..];
+        if undecided.is_empty() {
+            return false;
+        }
+        let has_land = undecided.iter().any(|&c| !has(post.water, c));
+        if !has_land {
+            return self.can_afford_flying_spawn();
+        }
         BUYABLE.iter().any(|&u| {
             let slot = u.reinforcement_slot().expect("buyable");
             post.reinforcements[0][slot] > 0 || post.money[0] >= u.stats().cost
@@ -2557,7 +2608,9 @@ impl StepState {
         self.settle();
     }
 
-    fn spawn_options(&self) -> Vec<u8> {
+    /// Cell-independent spawn options: `0` (empty) plus every buyable unit that is reinforced or affordable.
+    /// Callers expanding per-cell kids (e.g. `lattice.rs`) filter nonzero choices by terrain (`!water || flying`).
+    pub(crate) fn spawn_options_all(&self) -> Vec<u8> {
         let post = self.post.as_ref().expect("spawn phase state");
         // (2026-11-16) room for every option up front (it regrew from one)
         let mut out = Vec::with_capacity(1 + BUYABLE.len());
@@ -2571,11 +2624,33 @@ impl StepState {
         out
     }
 
-    /// (Item 3b, canonical spawns) The units a spawn could place now: the nonzero [`Self::spawn_options`] (the same
-    /// at every open cell: they depend on money and reinforcements only).
+    /// Terrain-exact spawn options at a specific spawn cell `at`.
+    pub(crate) fn spawn_options_at(&self, at: u8) -> Vec<u8> {
+        let post = self.post.as_ref().expect("spawn phase state");
+        let is_water = has(post.water, at);
+        let mut out = Vec::with_capacity(1 + BUYABLE.len());
+        out.push(0u8);
+        for &u in BUYABLE.iter() {
+            if is_water && !u.stats().flying {
+                continue;
+            }
+            let slot = u.reinforcement_slot().expect("buyable");
+            if post.reinforcements[0][slot] > 0 || post.money[0] >= u.stats().cost {
+                out.push(u as u8);
+            }
+        }
+        out
+    }
+
+    fn spawn_options(&self) -> Vec<u8> {
+        self.spawn_options_at(self.spawn_cells[self.idx])
+    }
+
+    /// (Item 3b, canonical spawns) The units a spawn could place now: the nonzero [`Self::spawn_options_all`]
+    /// (cell-independent; per-cell water filtering happens when expanding each cell).
     #[allow(dead_code)]
     pub(crate) fn canon_spawn_units(&self) -> Vec<u8> {
-        let mut o = self.spawn_options();
+        let mut o = self.spawn_options_all();
         o.retain(|&u| u != 0);
         o
     }
@@ -2606,7 +2681,7 @@ impl StepState {
     }
 
     /// Decide undecided spawn cell `x` as `v` (swapped into the current slot first), without settling.
-    fn decide_spawn(&mut self, x: u8, v: u8) {
+    pub(crate) fn decide_spawn(&mut self, x: u8, v: u8) {
         let i = self.idx;
         if let Some(j) = self.spawn_cells[i..].iter().position(|&y| y == x) {
             self.spawn_cells.swap(i, i + j);
@@ -2661,7 +2736,7 @@ impl StepState {
                 let pass = if st.flying {
                     FULL
                 } else {
-                    FULL & !staying_enemies
+                    FULL & !(staying_enemies | self.base.water)
                 };
                 let reach = if self.base.can_move_piece(c) {
                     bitboard::reachable(bit(c), st.speed, pass)
@@ -3231,7 +3306,7 @@ fn try_move_only_fast(base: &MinionsState, spec: &TurnSpec) -> Option<Option<Min
         return None;
     }
     let enemies = side_bb(base, 1);
-    let ground_pass = FULL & !enemies;
+    let ground_pass = FULL & !(enemies | base.water);
     let mut seen_dest: Bb = 0;
     let mut moving_origins: Bb = 0;
     let mut moving_dests: Bb = 0;
@@ -4087,18 +4162,31 @@ fn dump_query(
     let _ = f.lock().unwrap().write_all(&rec);
 }
 
-/// Bytes per [`encode_query`] record.
-pub const QUERY_BYTES: usize = NUM_CELLS * 2
+/// Legacy bytes per [`encode_query`] record (pre-random-map, no graveyards/water tail).
+pub const LEGACY_QUERY_BYTES: usize = NUM_CELLS * 2
     + 4
-    + 2 * crate::units::BUYABLE.len()
+    + 2 * BUYABLE.len()
     + 4
-    + 2 * crate::game::ADJ_WINDOW
+    + 2 * ADJ_WINDOW
     + 5
     + NUM_CELLS * 3
     + 32
     + 1
     + 4
     + 8;
+
+/// Bytes per [`encode_query`] record (v2: appends 16-byte `graveyards` + 16-byte `water`).
+pub const QUERY_BYTES: usize = LEGACY_QUERY_BYTES + 32;
+
+fn query_stride(len: usize) -> usize {
+    if len > 0 && len % QUERY_BYTES == 0 {
+        QUERY_BYTES
+    } else if len > 0 && len % LEGACY_QUERY_BYTES == 0 {
+        LEGACY_QUERY_BYTES
+    } else {
+        QUERY_BYTES
+    }
+}
 
 /// One exact-search query: the state, the partial declaration, the decided
 /// and fated masks, and how the search that met it ended (0 found,
@@ -4137,6 +4225,8 @@ pub fn encode_query(
     r.push(outcome);
     r.extend_from_slice(&nodes.to_le_bytes());
     r.extend_from_slice(&ns.to_le_bytes());
+    r.extend_from_slice(&base.graveyards.to_le_bytes());
+    r.extend_from_slice(&base.water.to_le_bytes());
     debug_assert_eq!(r.len(), QUERY_BYTES);
     r
 }
@@ -4150,7 +4240,8 @@ pub fn exact_bench(
     labels_out: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
     let bytes = std::fs::read(path)?;
-    let n = bytes.len() / QUERY_BYTES;
+    let stride = query_stride(bytes.len());
+    let n = bytes.len() / stride;
     let n = if limit > 0 { n.min(limit) } else { n };
     // Rows by ground truth instead of the recorded outcome, if given.
     let truth = std::env::var("EXACT_TRUTH")
@@ -4175,7 +4266,7 @@ pub fn exact_bench(
     let mut ns_by = [[0u64; 3]; 3];
     let mut nodes_found = Vec::new();
     let mut labels = Vec::with_capacity(n);
-    for (qi, r) in bytes.chunks_exact(QUERY_BYTES).take(n).enumerate() {
+    for (qi, r) in bytes.chunks_exact(stride).take(n).enumerate() {
         let (base, spec, decided, fated, was, _, _) = decode_query(r);
         let was_rec = was;
         let was = truth.as_ref().map_or(was, |t| t[qi]);
@@ -4318,7 +4409,8 @@ pub fn exact_bench(
 pub fn exact_diag(path: &std::path::Path, labels: &std::path::Path) -> anyhow::Result<()> {
     let bytes = std::fs::read(path)?;
     let labels = std::fs::read(labels)?;
-    let qs: Vec<Query> = bytes.chunks_exact(QUERY_BYTES).map(decode_query).collect();
+    let stride = query_stride(bytes.len());
+    let qs: Vec<Query> = bytes.chunks_exact(stride).map(decode_query).collect();
     anyhow::ensure!(labels.len() <= qs.len(), "more labels than queries");
     // Feature profile of the hard queries (recorded out of budget).
     let name = ["found", "impossible", "unknown"];
@@ -4378,7 +4470,8 @@ pub fn exact_diag(path: &std::path::Path, labels: &std::path::Path) -> anyhow::R
                 }
                 let st = u.stats();
                 let ends = if base.can_move_piece(a) && !st.lumbering {
-                    bitboard::reachable(bit(a), st.speed, FULL)
+                    let pass = if st.flying { FULL } else { FULL & !base.water };
+                    reachable(bit(a), st.speed, pass)
                 } else {
                     bit(a)
                 };
@@ -4655,6 +4748,10 @@ pub fn decode_query(r: &[u8]) -> Query {
     let outcome = take(1)[0];
     let nodes = u32::from_le_bytes(take(4).try_into().unwrap());
     let ns = u64::from_le_bytes(take(8).try_into().unwrap());
+    if r.len() >= QUERY_BYTES {
+        base.graveyards = Bb::from_le_bytes(take(16).try_into().unwrap());
+        base.water = Bb::from_le_bytes(take(16).try_into().unwrap());
+    }
     (base, spec, decided, fated, outcome, nodes, ns)
 }
 
@@ -4888,7 +4985,11 @@ fn exact_realize_inner(
                     bit(d)
                 }
             } else if s.can_move_piece(a) && !st_.lumbering {
-                let pass = if st_.flying { FULL } else { FULL & !spared };
+                let pass = if st_.flying {
+                    FULL
+                } else {
+                    FULL & !(spared | s.water)
+                };
                 bitboard::reachable(bit(a), st_.speed, pass)
             } else {
                 bit(a)
@@ -5014,7 +5115,11 @@ fn exact_realize_inner(
                     bit(d)
                 }
             } else if s.can_move_piece(a) && !st_.lumbering {
-                let pass = if st_.flying { FULL } else { FULL & !spared };
+                let pass = if st_.flying {
+                    FULL
+                } else {
+                    FULL & !(spared | s.water)
+                };
                 bitboard::reachable(bit(a), st_.speed, pass)
             } else {
                 bit(a)
@@ -5053,7 +5158,11 @@ fn exact_realize_inner(
                         bit(d)
                     }
                 } else if s.can_move_piece(a) && !st_.lumbering {
-                    let pass = if st_.flying { FULL } else { FULL & !spared };
+                    let pass = if st_.flying {
+                        FULL
+                    } else {
+                        FULL & !(spared | s.water)
+                    };
                     bitboard::reachable(bit(a), st_.speed, pass)
                 } else {
                     bit(a)
@@ -5570,7 +5679,7 @@ pub fn dp_realize_log(
         seen_dest |= bit(d);
         let (_, unit) = base.piece_at(c).expect("friend");
         if d != c {
-            if !base.can_move_piece(c) {
+            if !base.can_move_piece(c) || (!unit.stats().flying && has(base.water, d)) {
                 bad_mover = true;
             }
             want[c as usize] = d;
@@ -5683,7 +5792,11 @@ pub fn dp_realize_log(
                     continue;
                 }
                 let st = u.stats();
-                let pass = if st.flying { FULL } else { FULL & !enemy };
+                let pass = if st.flying {
+                    FULL
+                } else {
+                    FULL & !(enemy | s.water)
+                };
                 if !has(reachable(bit(o), st.speed, pass), d) {
                     continue;
                 }
@@ -5950,7 +6063,11 @@ pub fn dp_win_log(
                 continue;
             }
             let st = u.stats();
-            let pass = if st.flying { FULL } else { FULL & !enemy };
+            let pass = if st.flying {
+                FULL
+            } else {
+                FULL & !(enemy | s.water)
+            };
             if !has(bitboard::reachable(bit(o), st.speed, pass), d) {
                 continue;
             }
@@ -6192,7 +6309,11 @@ pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, 
         if !base.can_move_piece(c) {
             return Some(false);
         }
-        let pass = if st.flying { FULL } else { FULL & !staying };
+        let pass = if st.flying {
+            FULL
+        } else {
+            FULL & !(staying | base.water)
+        };
         if bitboard::reachable(bit(c), st.speed, pass) & !bit(c) & !claimed & !staying == 0 {
             return Some(false);
         }
@@ -6224,7 +6345,11 @@ pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, 
             } else if st.lumbering || !base.can_move_piece(c) {
                 stay
             } else {
-                let pass = if st.flying { FULL } else { FULL & !staying };
+                let pass = if st.flying {
+                    FULL
+                } else {
+                    FULL & !(staying | base.water)
+                };
                 stay | (bitboard::reachable(bit(c), st.speed, pass) & !bit(c) & !claimed & !staying)
             };
             (NO_CELL, ends)
@@ -6307,7 +6432,11 @@ pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, 
                     continue;
                 }
                 let st = u.stats();
-                let pass = if st.flying { FULL } else { FULL & !alive };
+                let pass = if st.flying {
+                    FULL
+                } else {
+                    FULL & !(alive | r.base.water)
+                };
                 if has(bitboard::reachable(bit(o), st.speed, pass), d) {
                     moved |= 1 << i;
                     any = true;
@@ -6331,7 +6460,11 @@ pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, 
                             break false;
                         };
                         let st = u.stats();
-                        let pass = if st.flying { FULL } else { FULL & !alive };
+                        let pass = if st.flying {
+                            FULL
+                        } else {
+                            FULL & !(alive | r.base.water)
+                        };
                         if !r.base.can_move_piece(r.ao[j])
                             || !has(bitboard::reachable(bit(r.ao[j]), st.speed, pass), d)
                         {
@@ -6587,7 +6720,11 @@ fn realize_sequential(
                     continue;
                 }
                 let st = u.stats();
-                let pass = if st.flying { FULL } else { FULL & !enemy };
+                let pass = if st.flying {
+                    FULL
+                } else {
+                    FULL & !(enemy | s.water)
+                };
                 if !has(bitboard::reachable(bit(o), st.speed, pass), d) {
                     continue;
                 }
@@ -6760,7 +6897,7 @@ fn attackers(
                 let pass = if st.flying {
                     FULL
                 } else {
-                    FULL & !staying_enemies
+                    FULL & !(staying_enemies | base.water)
                 };
                 let moves = reachable(bit(c), st.speed, pass)
                     & !bit(c)
@@ -6980,7 +7117,7 @@ impl MoveRelaxedCtx {
                     let pass = if st.flying {
                         FULL
                     } else {
-                        FULL & !staying_enemies
+                        FULL & !(staying_enemies | base.water)
                     };
                     let moves = reachable(bit(f), st.speed, pass)
                         & !bit(f)
@@ -7114,7 +7251,7 @@ fn fill_attackers(
                 let pass = if st.flying {
                     FULL
                 } else {
-                    FULL & !staying_enemies
+                    FULL & !(staying_enemies | base.water)
                 };
                 let moves = reachable(bit(c), st.speed, pass)
                     & !bit(c)
@@ -7208,7 +7345,7 @@ fn build_witness_inner(base: &MinionsState, spec: &TurnSpec, decided: &[u8]) -> 
             let pass = if st.flying {
                 FULL
             } else {
-                FULL & !staying_enemies
+                FULL & !(staying_enemies | base.water)
             };
             let free = bitboard::reachable(bit(u), st.speed, pass)
                 & !bit(u)
@@ -8568,5 +8705,141 @@ mod tests {
             hits_after > hits_before,
             "expected XMEMO hits to increment ({hits_before} -> {hits_after})"
         );
+    }
+}
+
+#[cfg(test)]
+mod water_tests {
+    use super::{
+        attack_part_fast, could_attack, decode_query, dp_realize_log, encode_query, exact_realize,
+        relaxed_feasible, Exact, Stage, StepState, LEGACY_QUERY_BYTES, P_WATER, QUERY_BYTES,
+    };
+    use crate::bitboard::{bit, has};
+    use crate::game::{MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, DEFAULT_GRAVEYARD_BB, NEIGHBORS, NO_CELL, NUM_CELLS};
+    use crate::turn::{offset_index, TurnSpec, TARGET_KILL};
+    use crate::units::{Unit, NUM_UNITS};
+
+    fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
+        s.cells[c as usize] = 1 + u as u8 + NUM_UNITS as u8 * side;
+    }
+
+    #[test]
+    fn water_steps_move_attack_spawn_and_query_roundtrip() {
+        let mut s = MinionsState::with_bid(0);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.graveyards = bit(idx(1, 5));
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(6, 6);
+        let c_warg = idx(3, 3);
+        let c_beyond_target = idx(5, 3); // dist 2 from (3,3), reachable only by moving through neighbors of (3,3)
+
+        let mut ring = 0u128;
+        for &nb in &NEIGHBORS[c_warg as usize] {
+            if nb != NO_CELL {
+                ring |= bit(nb);
+            }
+        }
+        s.water = ring;
+        put(&mut s, c_n0, 0, Unit::Necromancer);
+        put(&mut s, c_n1, 1, Unit::Necromancer);
+        put(&mut s, c_warg, 0, Unit::Warg);
+        put(&mut s, c_beyond_target, 1, Unit::Zombie);
+
+        // 1. Water moat prevents Warg from reaching dist-2 enemy in could_attack, relaxed_feasible, exact_realize, dp_realize_log!
+        assert!(!could_attack(&s, c_warg, bit(c_beyond_target)));
+        let mut kill_spec = TurnSpec::empty();
+        kill_spec.targets[c_beyond_target as usize] = TARGET_KILL;
+        assert!(!relaxed_feasible(&s, &kill_spec, &[], 0));
+        assert!(matches!(
+            exact_realize(&s, &kill_spec, 0, bit(c_beyond_target), 500),
+            Exact::Impossible
+        ));
+        assert!(attack_part_fast(&s, &kill_spec).is_none());
+
+        // Warg trying to move onto water is rejected in dp_realize_log and raw_options.
+        let c_water_nb = idx(4, 3);
+        let k_bad = offset_index(c_warg, c_water_nb).unwrap();
+        let mut bad_move = TurnSpec::empty();
+        bad_move.moves[c_warg as usize] = k_bad;
+        assert!(dp_realize_log(&s, &bad_move, &mut Vec::new()).is_none());
+        let st_moves = StepState::begin(&s, 7);
+        assert_eq!(st_moves.stage, Stage::Fates);
+        let mut st_m = st_moves.clone();
+        while st_m.stage == Stage::Fates {
+            st_m = st_m.child(0);
+        }
+        assert_eq!(st_m.stage, Stage::Moves);
+        let w_state = st_m.with_next(c_warg);
+        assert_eq!(w_state.raw_options(), vec![0]);
+
+        // 2. Flyer (Skeleton) on c_warg CAN fly onto water and kill c_beyond_target!
+        let mut fly_s = s.clone();
+        put(&mut fly_s, c_warg, 0, Unit::Skeleton);
+        assert!(could_attack(&fly_s, c_warg, bit(c_beyond_target)));
+        let mut fly_kill = TurnSpec::empty();
+        fly_kill.targets[c_beyond_target as usize] = TARGET_KILL;
+        // Put 1-HP Ghost on c_beyond_target so single Skeleton kills it.
+        put(&mut fly_s, c_beyond_target, 1, Unit::Ghost);
+        assert!(relaxed_feasible(&fly_s, &fly_kill, &[], 0));
+        assert!(matches!(
+            exact_realize(&fly_s, &fly_kill, 0, bit(c_beyond_target), 500),
+            Exact::Found(..)
+        ));
+
+        // 3. View::features emits P_WATER = 25 on water hexes.
+        let mut act = Vec::new();
+        let mut sc = [0f32; 16];
+        st_moves.view().features(&mut act, &mut sc);
+        for c in 0..NUM_CELLS as u8 {
+            let feat = (P_WATER * NUM_CELLS + c as usize) as u16;
+            assert_eq!(act.contains(&feat), has(s.water, c));
+        }
+
+        // 4. Stage::Spawns water filtering: water-only spawn cells with $2 (no flyers) -> can_afford_any_spawn() == false!
+        let mut sp_s = MinionsState::with_bid(0);
+        sp_s.cells.fill(0);
+        sp_s.pstate.fill(0);
+        sp_s.graveyards = 0;
+        sp_s.turn = 2;
+        sp_s.side = 0;
+        sp_s.money = [2, 0];
+        put(&mut sp_s, c_n0, 0, Unit::Necromancer);
+        put(&mut sp_s, c_n1, 1, Unit::Necromancer);
+        let mut n0_ring = 0u128;
+        for &nb in &NEIGHBORS[c_n0 as usize] {
+            if nb != NO_CELL {
+                n0_ring |= bit(nb);
+            }
+        }
+        sp_s.water = n0_ring;
+        let mut st_sp = StepState::begin(&sp_s, 11);
+        while st_sp.stage != Stage::Spawns {
+            st_sp = st_sp.child(0);
+        }
+        assert!(!st_sp.can_afford_flying_spawn());
+        assert!(!st_sp.can_afford_any_spawn());
+        assert_eq!(st_sp.spawn_options_all(), vec![0, Unit::Zombie as u8]);
+        assert_eq!(st_sp.spawn_options_at(st_sp.spawn_cells[0]), vec![0]);
+
+        // 5. QUERY_BYTES v2 encode/decode round-trip + legacy decode backward compat.
+        let encoded = encode_query(&s, &kill_spec, bit(c_warg), bit(c_beyond_target), 1, 42, 999);
+        assert_eq!(encoded.len(), QUERY_BYTES);
+        let (dec_base, dec_spec, dec_d, dec_f, dec_out, dec_nodes, dec_ns) = decode_query(&encoded);
+        assert_eq!(dec_base.graveyards, s.graveyards);
+        assert_eq!(dec_base.water, s.water);
+        assert_eq!(dec_spec, kill_spec);
+        assert_eq!(dec_d, bit(c_warg));
+        assert_eq!(dec_f, bit(c_beyond_target));
+        assert_eq!((dec_out, dec_nodes, dec_ns), (1, 42, 999));
+
+        let (leg_base, _, _, _, _, _, _) = decode_query(&encoded[..LEGACY_QUERY_BYTES]);
+        assert_eq!(leg_base.graveyards, DEFAULT_GRAVEYARD_BB);
+        assert_eq!(leg_base.water, 0);
     }
 }

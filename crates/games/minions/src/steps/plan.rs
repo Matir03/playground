@@ -160,7 +160,9 @@ pub(super) fn plan_realize_scaled(
         }
         let (_, u) = base.piece_at(f).expect("friend");
         if base.can_move_piece(f) {
-            reach_area |= reachable(bit(f), u.stats().speed, FULL);
+            let st = u.stats();
+            let pass = if st.flying { FULL } else { FULL & !base.water };
+            reach_area |= reachable(bit(f), st.speed, pass);
         }
     }
     let mut unfated = CellList::new();
@@ -635,7 +637,11 @@ fn relocate(
         return None;
     }
     let st = u.stats();
-    let pass = if st.flying { FULL } else { FULL & !blockers };
+    let pass = if st.flying {
+        FULL
+    } else {
+        FULL & !(blockers | base.water)
+    };
     let reach = reachable(bit(f), st.speed, pass) & !bit(f) & !blockers;
     let empty = reach & !used;
     let mut cands = CellList::new();

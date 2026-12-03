@@ -1754,6 +1754,9 @@ fn remaining_spawn_budget(
             continue;
         }
         if let Some(unit) = Unit::from_index(want) {
+            if !post.can_spawn_at(unit, at) {
+                continue;
+            }
             if let Some(slot) = unit.reinforcement_slot() {
                 let cost = unit.stats().cost;
                 if rem_reinf[slot] > 0 {
@@ -1771,6 +1774,7 @@ fn affordable_spawn_codes(
     old_code: u8,
     rem_money: u16,
     rem_reinf: &[u8; BUYABLE.len()],
+    is_water: bool,
 ) -> ([u8; 8], usize) {
     let mut cands = [0u8; 8];
     let mut nc = 0usize;
@@ -1779,6 +1783,9 @@ fn affordable_spawn_codes(
         nc += 1;
     }
     for &u in BUYABLE.iter() {
+        if is_water && !u.stats().flying {
+            continue;
+        }
         let code = u as u8;
         if code == old_code {
             continue;
@@ -2357,10 +2364,60 @@ fn canon_zero_keys(mut key: Key, st: &StepState, n_fm: usize, until: Option<u8>)
     Ok(key)
 }
 
+/// Collapse unbuyable `Stage::Spawns` cells in `(key, st)`:
+/// - If `!st.can_afford_any_spawn()`, decide all remaining undecided spawn cells as `0`
+///   (updating both `key` and `st`) and settle into the next turn.
+/// - Otherwise, if `!st.can_afford_flying_spawn()`, decide every undecided **water** spawn cell
+///   as `0` (updating both `key` and `st`) and call `st.settle()`.
+///
+/// This guarantees every remaining open spawn cell has `>= 1` legal buy kid (preserving all
+/// `canon_spawns` invariants and T2 record emitters) while keeping `key` 100% aligned with
+/// `apply_spawns_and_key`, `predict_spawn_key`, and `finish_mutant_from_post_checked`.
+fn collapse_unbuyable_spawns(
+    mut key: Key,
+    st: &mut StepState,
+    start_flipped: bool,
+    n_fm: usize,
+) -> Result<Key> {
+    if st.stage != Stage::Spawns || st.flipped != start_flipped {
+        return Ok(key);
+    }
+    if !st.can_afford_any_spawn() {
+        key = canon_zero_keys(key, st, n_fm, None)?;
+        st.skip_remaining_spawns();
+        return Ok(key);
+    }
+    if !st.can_afford_flying_spawn() {
+        let water = st.post.as_ref().expect("spawn phase state").water;
+        if water != 0 {
+            let sbb: Bb = st.spawn_cells.iter().fold(0, |b, &x| b | bit(x));
+            let mut to_zero: Vec<u8> = st
+                .undecided()
+                .iter()
+                .copied()
+                .filter(|&c| has(water, c))
+                .collect();
+            if !to_zero.is_empty() {
+                to_zero.sort_unstable();
+                for &c in &to_zero {
+                    let v = n_fm + (sbb & (bit(c) - 1)).count_ones() as usize;
+                    if v >= MAX_VARS {
+                        bail!("spawn variable {v}");
+                    }
+                    key = key.with(v, 0);
+                    st.decide_spawn(c, 0);
+                }
+                st.settle();
+            }
+        }
+    }
+    Ok(key)
+}
+
 /// (Item 3b) [`Lattice::child_state`] under canonical spawns: the kid's commitment (at a spawn-stage parent a buy
 /// with the cells it skips decided 0 in both state and key, or the stop deciding all remaining cells 0), then an
-/// auto-stop when the child is in the spawn stage with nothing left to buy (no forced empty-spawn nodes). Keys are
-/// identical to legacy keys (zero extra variables).
+/// auto-stop when the child is in the spawn stage with nothing left to buy (and auto-zeroing buyless water cells
+/// when no flyer is affordable). Keys are identical to legacy keys (zero extra variables).
 fn canon_child_state(
     pst: &StepState,
     pkey: Key,
@@ -2383,10 +2440,7 @@ fn canon_child_state(
             pst.lattice_child_at_box(Some(kid.cell), kid.choice, wit),
         )
     };
-    if st.stage == Stage::Spawns && st.flipped == start_flipped && !st.can_afford_any_spawn() {
-        key = canon_zero_keys(key, &st, n_fm, None)?;
-        st.skip_remaining_spawns();
-    }
+    key = collapse_unbuyable_spawns(key, &mut st, start_flipped, n_fm)?;
     Ok((key, st))
 }
 
@@ -2678,6 +2732,8 @@ fn can_possibly_kill_necro(base: &MinionsState, e: u8) -> bool {
 struct NecroKey {
     cells: [u8; NUM_CELLS],
     pstate: [u8; NUM_CELLS],
+    graveyards: Bb,
+    water: Bb,
     side: u8,
     phase: u8,
     turn: u16,
@@ -2690,6 +2746,8 @@ impl NecroKey {
         NecroKey {
             cells: s.cells,
             pstate: s.pstate,
+            graveyards: s.graveyards,
+            water: s.water,
             side: s.side,
             phase: s.phase,
             turn: s.turn,
@@ -3254,14 +3312,16 @@ impl Lattice {
         if l.n_fm >= MAX_VARS {
             bail!("{} fate and move variables", l.n_fm);
         }
+        let mut root = root;
+        let root_key = collapse_unbuyable_spawns(Key::default(), &mut root, start.flipped, l.n_fm)?;
         let kind = l.classify(&root);
-        let mut node = LNode::new(Key::default(), Box::new(root), kind);
+        let mut node = LNode::new(root_key, Box::new(root), kind);
         if kind == Kind::Sink {
             l.sink_value(&mut node);
         }
         l.push_node(node);
-        crate::tally::add_signed(crate::tally::LIVE + 1, 1);
-        l.index.insert(&l.nodes, Key::default(), 0);
+        tally::add_signed(tally::LIVE + 1, 1);
+        l.index.insert(&l.nodes, root_key, 0);
         Ok(l)
     }
 
@@ -3496,26 +3556,25 @@ impl Lattice {
         let mut key = pn.key.with(kid.var as usize, kid.choice);
         // (2026-11-15) the cell swapped into the child's own lists (no intermediate copy of the parent's state)
         let mut st = pn.state().lattice_child_at_box(Some(kid.cell), kid.choice, &wit);
-        // Nothing left to buy: collapse all remaining empty spawn cells in place (zero Box reallocs).
+        // Collapse unbuyable spawn cells (all remaining when broke, or buyless water cells when no flyer is affordable).
         if st.stage == Stage::Spawns
             && st.flipped == self.start.flipped
             && st.resolve_pending_is_noop()
-            && !st.can_afford_any_spawn()
         {
-            let sbb: Bb = st.spawn_cells.iter().fold(0, |b, &x| b | bit(x));
-            for &c in st.undecided() {
-                let v = self.n_fm + (sbb & (bit(c) - 1)).count_ones() as usize;
-                debug_assert_eq!(v, self.var(&st, c));
-                if v >= MAX_VARS {
-                    bail!("spawn variable {v}");
-                }
-                key = key.with(v, 0);
-            }
-            st.skip_remaining_spawns();
+            key = collapse_unbuyable_spawns(key, &mut st, self.start.flipped, self.n_fm)?;
         } else {
             while st.stage == Stage::Spawns && st.flipped == self.start.flipped {
                 let mut same = SparseOut::default();
                 let (o, w) = st.lattice_options_sparse(&mut same);
+                if o.is_empty() {
+                    break;
+                }
+                if !st.can_afford_any_spawn() || !st.can_afford_flying_spawn() {
+                    let w0: TurnSpec = if same.same & 1 != 0 { *st.witness() } else { w[0] };
+                    st.set_witness(w0);
+                    key = collapse_unbuyable_spawns(key, &mut st, self.start.flipped, self.n_fm)?;
+                    break;
+                }
                 if o != [0] {
                     break;
                 }
@@ -9020,14 +9079,16 @@ impl Lattice {
             let want = spec.spawns[at as usize];
             if want != 0 {
                 if let Some(unit) = Unit::from_index(want) {
-                    if let Some(slot) = unit.reinforcement_slot() {
-                        if s.reinforcements[0][slot] > 0 || s.money[0] >= unit.stats().cost {
-                            if s.reinforcements[0][slot] == 0 {
-                                s = Minions::apply(&s, &MinionsMove::Buy(unit));
+                    if s.can_spawn_at(unit, at) {
+                        if let Some(slot) = unit.reinforcement_slot() {
+                            if s.reinforcements[0][slot] > 0 || s.money[0] >= unit.stats().cost {
+                                if s.reinforcements[0][slot] == 0 {
+                                    s = Minions::apply(&s, &MinionsMove::Buy(unit));
+                                }
+                                s = Minions::apply(&s, &MinionsMove::Spawn { unit, at });
+                                code = want;
+                                out_spec.spawns[at as usize] = code;
                             }
-                            s = Minions::apply(&s, &MinionsMove::Spawn { unit, at });
-                            code = want;
-                            out_spec.spawns[at as usize] = code;
                         }
                     }
                 }
@@ -9054,14 +9115,16 @@ impl Lattice {
             let want = spec.spawns[at as usize];
             if want != 0 {
                 if let Some(unit) = Unit::from_index(want) {
-                    if let Some(slot) = unit.reinforcement_slot() {
-                        let cost = unit.stats().cost;
-                        if reinf[slot] > 0 {
-                            reinf[slot] -= 1;
-                            code = want;
-                        } else if money >= cost {
-                            money -= cost;
-                            code = want;
+                    if base.can_spawn_at(unit, at) {
+                        if let Some(slot) = unit.reinforcement_slot() {
+                            let cost = unit.stats().cost;
+                            if reinf[slot] > 0 {
+                                reinf[slot] -= 1;
+                                code = want;
+                            } else if money >= cost {
+                                money -= cost;
+                                code = want;
+                            }
                         }
                     }
                 }
@@ -9359,20 +9422,22 @@ impl Lattice {
             let want = spec.spawns[at as usize];
             if want != 0 {
                 if let Some(unit) = Unit::from_index(want) {
-                    if let Some(slot) = unit.reinforcement_slot() {
-                        let cost = unit.stats().cost;
-                        if reinf[slot] > 0 {
-                            reinf[slot] -= 1;
-                            code = want;
-                            out_spec.spawns[at as usize] = code;
-                            spawns[ns] = (at, unit);
-                            ns += 1;
-                        } else if money >= cost {
-                            money -= cost;
-                            code = want;
-                            out_spec.spawns[at as usize] = code;
-                            spawns[ns] = (at, unit);
-                            ns += 1;
+                    if post.can_spawn_at(unit, at) {
+                        if let Some(slot) = unit.reinforcement_slot() {
+                            let cost = unit.stats().cost;
+                            if reinf[slot] > 0 {
+                                reinf[slot] -= 1;
+                                code = want;
+                                out_spec.spawns[at as usize] = code;
+                                spawns[ns] = (at, unit);
+                                ns += 1;
+                            } else if money >= cost {
+                                money -= cost;
+                                code = want;
+                                out_spec.spawns[at as usize] = code;
+                                spawns[ns] = (at, unit);
+                                ns += 1;
+                            }
                         }
                     }
                 }
@@ -9542,6 +9607,9 @@ impl Lattice {
                         continue;
                     }
                     if let Some(unit) = Unit::from_index(want) {
+                        if !post_ref.can_spawn_at(unit, at) {
+                            continue;
+                        }
                         if let Some(slot) = unit.reinforcement_slot() {
                             let cost = unit.stats().cost;
                             if rem_reinf[slot] > 0 {
@@ -9558,6 +9626,7 @@ impl Lattice {
                         }
                     }
                 }
+                let is_water = has(post_ref.water, cell);
                 let mut cands = [0u8; 8];
                 let mut nc = 0usize;
                 if old_code != 0 && self.index.get(&self.nodes, &source_key.set(v, 0)).is_none() {
@@ -9565,6 +9634,9 @@ impl Lattice {
                     nc += 1;
                 }
                 for &u in BUYABLE.iter() {
+                    if is_water && !u.stats().flying {
+                        continue;
+                    }
                     let code = u as u8;
                     if code == old_code {
                         continue;
@@ -9703,7 +9775,7 @@ impl Lattice {
                     let pass = if st.flying {
                         FULL
                     } else {
-                        FULL & !ctx.staying_enemies
+                        FULL & !(ctx.staying_enemies | base.water)
                     };
                     let reach = if base.can_move_piece(u) {
                         reachable(bit(u), st.speed, pass)
@@ -9953,7 +10025,7 @@ impl Lattice {
             let pass = if st.flying {
                 FULL
             } else {
-                FULL & !staying_enemies
+                FULL & !(staying_enemies | base.water)
             };
             let reach_unblocked = reachable(bit(u), st.speed, pass) & !blocked;
             if reach_unblocked & !bit(old_dest) != 0 {
@@ -9987,8 +10059,18 @@ impl Lattice {
                         sp_cells.push((si, at));
                     }
                 }
-                let can_afford = post.reinforcements[0].iter().any(|&r| r > 0)
-                    || post.money[0] >= min_cost;
+                let has_land = (open & !post.water) != 0;
+                let can_afford = if has_land {
+                    post.reinforcements[0].iter().any(|&r| r > 0) || post.money[0] >= min_cost
+                } else {
+                    BUYABLE.iter().any(|&u| {
+                        if !u.stats().flying {
+                            return false;
+                        }
+                        let slot = u.reinforcement_slot().expect("buyable");
+                        post.reinforcements[0][slot] > 0 || post.money[0] >= u.stats().cost
+                    })
+                };
                 let has_spawn = sp_cells.iter().any(|&(_, c)| spec.spawns[c as usize] != 0);
                 has_spawn_budget = can_afford || has_spawn;
                 can_spawn_edit = !sp_cells.is_empty() && has_spawn_budget;
@@ -10079,7 +10161,8 @@ impl Lattice {
         let (_, cell) = ctx.sp_cells[rng.gen_range(0..ctx.sp_cells.len())];
         let old_code = ctx.spec.spawns[cell as usize];
         let (rem_money, rem_reinf) = remaining_spawn_budget(post, &ctx.spec, open, cell, NO_CELL);
-        let (mut cands, nc) = affordable_spawn_codes(old_code, rem_money, &rem_reinf);
+        let (mut cands, nc) =
+            affordable_spawn_codes(old_code, rem_money, &rem_reinf, has(post.water, cell));
         if nc == 0 {
             return None;
         }
@@ -10268,7 +10351,8 @@ impl Lattice {
                 let old_code = mspec.spawns[cell as usize];
                 let (rem_money, rem_reinf) =
                     remaining_spawn_budget(&post1, &mspec, open1, cell, NO_CELL);
-                let (mut scands, snc) = affordable_spawn_codes(old_code, rem_money, &rem_reinf);
+                let (mut scands, snc) =
+                    affordable_spawn_codes(old_code, rem_money, &rem_reinf, has(post1.water, cell));
                 if snc == 0 {
                     continue;
                 }
@@ -10343,7 +10427,7 @@ impl Lattice {
         let old1 = ctx.spec.spawns[c1 as usize];
         let old2 = ctx.spec.spawns[c2 as usize];
         let (rem_money, rem_reinf) = remaining_spawn_budget(post, &ctx.spec, open, c1, c2);
-        if relocate_bias {
+        if relocate_bias && Unit::from_index(old1).is_some_and(|u| post.can_spawn_at(u, c2)) {
             // Pure spawn relocation first: move `old1` from `c1` to `c2` at identical budget.
             let mut mspec = ctx.spec;
             mspec.spawns[c1 as usize] = 0;
@@ -10357,7 +10441,8 @@ impl Lattice {
                 return Some(id);
             }
         }
-        let (mut cands1, nc1) = affordable_spawn_codes(old1, rem_money, &rem_reinf);
+        let (mut cands1, nc1) =
+            affordable_spawn_codes(old1, rem_money, &rem_reinf, has(post.water, c1));
         if nc1 == 0 {
             return None;
         }
@@ -10378,7 +10463,7 @@ impl Lattice {
             let mut m2 = rem_money;
             let mut r2 = rem_reinf;
             spend_spawn_code(code1, &mut m2, &mut r2);
-            let (mut cands2, nc2) = affordable_spawn_codes(old2, m2, &r2);
+            let (mut cands2, nc2) = affordable_spawn_codes(old2, m2, &r2, has(post.water, c2));
             if nc2 == 0 {
                 continue;
             }
@@ -11359,23 +11444,22 @@ pub fn child_compute(j: &ChildJob) -> ChildOut {
         if st.stage == Stage::Spawns
             && st.flipped == j.start_flipped
             && st.resolve_pending_is_noop()
-            && !st.can_afford_any_spawn()
         {
-            let sbb: Bb = st.spawn_cells.iter().fold(0, |b, &x| b | bit(x));
-            for &c in st.undecided() {
-                let v = j.n_fm + (sbb & (bit(c) - 1)).count_ones() as usize;
-                debug_assert_eq!(v, var_index(&j.var_of, j.n_fm, &st, c));
-                if v >= MAX_VARS {
-                    bail!("spawn variable {v}");
-                }
-                key = key.with(v, 0);
-            }
-            st.skip_remaining_spawns();
+            key = collapse_unbuyable_spawns(key, &mut st, j.start_flipped, j.n_fm)?;
         } else {
             while st.stage == Stage::Spawns && st.flipped == j.start_flipped {
                 // (2026-11-16) the sparse query, as in Lattice::child_state
                 let mut same = SparseOut::default();
                 let (o, w) = st.lattice_options_sparse(&mut same);
+                if o.is_empty() {
+                    break;
+                }
+                if !st.can_afford_any_spawn() || !st.can_afford_flying_spawn() {
+                    let w0: TurnSpec = if same.same & 1 != 0 { *st.witness() } else { w[0] };
+                    st.set_witness(w0);
+                    key = collapse_unbuyable_spawns(key, &mut st, j.start_flipped, j.n_fm)?;
+                    break;
+                }
                 if o != [0] {
                     break;
                 }
@@ -11660,6 +11744,7 @@ fn prep_compute_inner(
             // (Item 3b) One canonical decision: buy an affordable unit at an undecided cell (every one lies above the
             // cells decided so far: a buy decides the cells it skips empty), or stop. Every option's witness is the
             // node's own (unless resolved here), as in the order-free branch.
+            // `lattice_options_sparse` returns cell-independent options; filter nonzero units per cell by terrain.
             let mut same2 = SparseOut::default();
             let (o, w) = st.lattice_options_sparse(&mut same2);
             let same = same2.same;
@@ -11668,7 +11753,13 @@ fn prep_compute_inner(
                 wits.push(w);
                 return PrepOut { kids, wits, wloc, edits, new_nogoods, logs, err: None };
             }
+            let water = st.post.as_ref().expect("spawn phase state").water;
             let units: Vec<u8> = o.iter().copied().filter(|&u| u != 0).collect();
+            let flying_units: Vec<u8> = units
+                .iter()
+                .copied()
+                .filter(|&u| Unit::from_index(u).is_some_and(|x| x.stats().flying))
+                .collect();
             let mut open: Vec<u8> = st.undecided().to_vec();
             open.sort_unstable();
             debug_assert_eq!(st.stage, Stage::Spawns);
@@ -11696,8 +11787,19 @@ fn prep_compute_inner(
                     err: Some(anyhow!("spawn variable {max_v}")),
                 };
             }
-            kids.reserve_exact(open.len() * units.len() + 1);
-            wloc.reserve_exact(open.len() * units.len() + 1);
+            let n_kids = 1
+                + open
+                    .iter()
+                    .map(|&c| {
+                        if has(water, c) {
+                            flying_units.len()
+                        } else {
+                            units.len()
+                        }
+                    })
+                    .sum::<usize>();
+            kids.reserve_exact(n_kids);
+            wloc.reserve_exact(n_kids);
             let loc = |i: usize| if same == 0 { (0, if w.is_empty() { 0 } else { (i as u32).min(w.len() as u32 - 1) }) } else { (0, SAME_WIT) };
             // the stop sits at `(v0, 0)` (lowest open cell, choice 0: sorts first so kids arrive in `(var, choice)` order)
             let v0 = n_fm + (sbb & (bit(open[0]) - 1)).count_ones() as usize;
@@ -11706,7 +11808,12 @@ fn prep_compute_inner(
             for &c in &open {
                 let v = n_fm + (sbb & (bit(c) - 1)).count_ones() as usize;
                 debug_assert_eq!(v, var_index(var_of, n_fm, st, c));
-                for &u in &units {
+                let cell_units: &[u8] = if has(water, c) { &flying_units } else { &units };
+                debug_assert!(
+                    !cell_units.is_empty(),
+                    "open spawn cell {c} has no legal buy units"
+                );
+                for &u in cell_units {
                     kids.push(kid(v, u, c));
                     wloc.push(loc(o.iter().position(|&x| x == u).unwrap_or(0)));
                 }
@@ -11714,14 +11821,25 @@ fn prep_compute_inner(
             wits.push(w);
         }
         Stage::Spawns => {
-            // The same options at every cell: they depend on money only.
+            // `lattice_options_sparse` returns cell-independent options; filter nonzero units per cell by terrain.
             let mut same2 = SparseOut::default();
             let (o, w) = st.lattice_options_sparse(&mut same2);
             let same = same2.same;
-            // (2026-11-15) one allocation for every cell's copy (the 300-byte witnesses were regrown per cell)
-            let cells = st.undecided().iter().filter(|&&c| only.map_or(true, |o| o == c)).count();
-            kids.reserve_exact(cells * o.len());
-            wloc.reserve_exact(cells * o.len());
+            let water = st.post.as_ref().expect("spawn phase state").water;
+            let flying_idx: Vec<usize> = o
+                .iter()
+                .enumerate()
+                .filter(|&(_, &x)| x == 0 || Unit::from_index(x).is_some_and(|u| u.stats().flying))
+                .map(|(i, _)| i)
+                .collect();
+            let n_kids: usize = st
+                .undecided()
+                .iter()
+                .filter(|&&c| only.map_or(true, |o| o == c))
+                .map(|&c| if has(water, c) { flying_idx.len() } else { o.len() })
+                .sum();
+            kids.reserve_exact(n_kids);
+            wloc.reserve_exact(n_kids);
             // (2026-11-16) a spawn cell's variable is n_fm + its rank among the (distinct) spawn cells: one bitboard and
             // a popcount per cell (var_index counted the whole list per cell)
             debug_assert_eq!(st.stage, Stage::Spawns);
@@ -11744,13 +11862,23 @@ fn prep_compute_inner(
                         err: Some(anyhow!("spawn variable {v}")),
                     };
                 }
-                kids.extend(o.iter().map(|&x| kid(v, x, c)));
-                // (2026-11-16) every spawn option's witness is the own one (unless it was resolved here)
-                if same == 0 {
-                    wloc.extend((0..o.len() as u32).map(|i| (0, i)));
+                if has(water, c) {
+                    kids.extend(flying_idx.iter().map(|&i| kid(v, o[i], c)));
+                    if same == 0 {
+                        wloc.extend(flying_idx.iter().map(|&i| (0, i as u32)));
+                    } else {
+                        debug_assert!(w.is_empty() && same.count_ones() as usize == o.len());
+                        wloc.extend((0..flying_idx.len()).map(|_| (0, SAME_WIT)));
+                    }
                 } else {
-                    debug_assert!(w.is_empty() && same.count_ones() as usize == o.len());
-                    wloc.extend((0..o.len()).map(|_| (0, SAME_WIT)));
+                    kids.extend(o.iter().map(|&x| kid(v, x, c)));
+                    // (2026-11-16) every spawn option's witness is the own one (unless it was resolved here)
+                    if same == 0 {
+                        wloc.extend((0..o.len() as u32).map(|i| (0, i)));
+                    } else {
+                        debug_assert!(w.is_empty() && same.count_ones() as usize == o.len());
+                        wloc.extend((0..o.len()).map(|_| (0, SAME_WIT)));
+                    }
                 }
             }
             wits.push(w);
@@ -16592,5 +16720,338 @@ mod size_tests {
             std::mem::size_of::<super::Kid>(),
             std::mem::size_of::<super::Key>()
         );
+    }
+}
+
+#[cfg(test)]
+mod water_tests {
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    use super::{child_compute, kbit, necro_kill, ExpandOut, Kind, Lattice};
+    use crate::bitboard::{bit, cells, has};
+    use crate::game::{MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, NEIGHBORS, NO_CELL};
+    use crate::steps::{Stage, StepState};
+    use crate::units::{Unit, NUM_UNITS};
+
+    fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
+        s.cells[c as usize] = 1 + u as u8 + NUM_UNITS as u8 * side;
+    }
+
+    /// M1: `NO_NECRO_KILL` (`NecroKey`) must include `water` and `graveyards` so a water-blocked
+    /// non-lethal position on Map A never poisons a lethal position with identical pieces on Map B.
+    #[test]
+    fn water_no_necro_kill_cache_isolation() {
+        let mut map_a = MinionsState::with_bid(0);
+        map_a.cells.fill(0);
+        map_a.pstate.fill(0);
+        map_a.graveyards = 0;
+        map_a.turn = 2;
+        map_a.side = 0;
+        map_a.phase = PHASE_ATTACK;
+
+        let c_n0 = idx(0, 0);
+        let c_warg = idx(3, 3);
+        let c_enemy_necro = idx(5, 3); // dist 2 from c_warg
+        let c_serp1 = idx(5, 4); // adjacent to (5,3)
+        let c_serp2 = idx(6, 3); // adjacent to (5,3)
+        // 2 Serpents adjacent (6 dmg) + 1 Warg at dist 2 (1 dmg) = exact 7 HP Necro kill iff Warg can cross to (4,3)!
+        put(&mut map_a, c_n0, 0, Unit::Necromancer);
+        put(&mut map_a, c_warg, 0, Unit::Warg);
+        put(&mut map_a, c_serp1, 0, Unit::Serpent);
+        put(&mut map_a, c_serp2, 0, Unit::Serpent);
+        put(&mut map_a, c_enemy_necro, 1, Unit::Necromancer);
+
+        // Surround Warg with water on Map A so it cannot reach enemy Necro (yet `can_possibly_kill_necro` passes!).
+        let mut ring = 0u128;
+        for &nb in &NEIGHBORS[c_warg as usize] {
+            if nb != NO_CELL {
+                ring |= bit(nb);
+            }
+        }
+        map_a.water = ring;
+
+        let mut map_b = map_a.clone();
+        map_b.water = 0;
+
+        // First call on Map A populates thread-local NO_NECRO_KILL.
+        let res_a = necro_kill(&StepState::begin(&map_a, 1));
+        assert!(
+            res_a.is_err(),
+            "Map A water moat must block Warg's 1-turn Necro kill"
+        );
+
+        // Second call on same thread on Map B (identical cells/pstate/turn/side/phase/winner, water=0) MUST find the kill!
+        let res_b = necro_kill(&StepState::begin(&map_b, 1));
+        assert!(
+            res_b.is_ok(),
+            "Map B must NOT hit Map A's cached NO_NECRO_KILL entry"
+        );
+    }
+
+    /// Build a Turn-2 state whose Necromancer at (0,0) has exactly two open spawn cells:
+    /// lowest-indexed `c_water` (water) and higher-indexed `c_land` (land), with no other units
+    /// able to move/attack so Stage::Spawns is reached cleanly and deterministically.
+    fn mixed_spawn_state(money: u16) -> (MinionsState, u8, u8) {
+        let mut s = MinionsState::with_bid(0);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.graveyards = 0;
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.money = [money, 0];
+
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(6, 6);
+        put(&mut s, c_n0, 0, Unit::Necromancer);
+        put(&mut s, c_n1, 1, Unit::Necromancer);
+        // Exhaust c_n0 from moving so it stays on c_n0, leaving exact spawn neighbors of c_n0.
+        let mut nbs: Vec<u8> = NEIGHBORS[c_n0 as usize]
+            .iter()
+            .copied()
+            .filter(|&c| c != NO_CELL)
+            .collect();
+        nbs.sort_unstable();
+        assert!(nbs.len() >= 2);
+        // Make lowest open cell water, second open cell land, and occupy any extra neighbors with our Skeletons.
+        let c_water = nbs[0];
+        let c_land = nbs[1];
+        for &extra in nbs.iter().skip(2) {
+            put(&mut s, extra, 0, Unit::Skeleton);
+        }
+        s.water = bit(c_water);
+        s.prime_nw_hist();
+        (s, c_water, c_land)
+    }
+
+    fn enter_spawns_node(lat: &mut Lattice) -> u32 {
+        let mut cur = 0u32;
+        while lat.nodes[cur as usize].stage != Stage::Spawns {
+            assert!(lat.prepare(cur).unwrap());
+            let k = lat.nodes[cur as usize]
+                .kids
+                .iter()
+                .position(|kid| kid.choice == 0 && !kid.dead)
+                .expect("stay kid");
+            cur = lat.child(cur, k).unwrap();
+        }
+        cur
+    }
+
+    /// M3 & M4: Mixed `[c_water, c_land]` (`c_water < c_land`) with `money = 2` (only Zombie affordable)
+    /// and `money = 4` (flyers + ground affordable), under BOTH `canon_spawns = false` and `true`,
+    /// checking auto-zeroing, transposition key parity (step-tree vs `child_compute` vs mutants),
+    /// T2Record targets, `canon_fold`, and mutant legality!
+    #[test]
+    fn water_mixed_spawns_money2_and_money4_canon_and_noncanon_key_parity_and_t2_records() {
+        // ── Case A: money = 2 (only Zombie affordable, 0 flyers) ──
+        let (s2, c_water, c_land) = mixed_spawn_state(2);
+        assert!(c_water < c_land);
+
+        for canon in [false, true] {
+            let mut lat = Lattice::new(StepState::begin(&s2, 17)).unwrap();
+            lat.canon_spawns = canon;
+            let sp_node = enter_spawns_node(&mut lat);
+
+            // `collapse_unbuyable_spawns` MUST have auto-zeroed c_water in both state and key!
+            assert_eq!(
+                lat.nodes[sp_node as usize].state().undecided(),
+                &[c_land],
+                "canon={canon}: buyless water cell must be auto-decided 0 before prepare"
+            );
+            let water_var = lat.n_fm; // c_water < c_land -> rank 0 in spawn_bb(0)
+            let land_var = lat.n_fm + 1;
+            assert!(
+                lat.nodes[sp_node as usize].key.mask & kbit(water_var as u8) != 0
+                    && lat.nodes[sp_node as usize].key.get(water_var) == 0,
+                "canon={canon}: water cell variable must be committed as 0 in key"
+            );
+
+            assert!(lat.prepare(sp_node).unwrap());
+            let kids = lat.nodes[sp_node as usize].kids.to_vec();
+            assert_eq!(
+                kids.len(),
+                2,
+                "canon={canon}: only (c_land, 0) and (c_land, Z) should exist"
+            );
+            assert!(
+                kids.iter().all(|k| k.cell == c_land),
+                "canon={canon}: c_water must never appear in kids"
+            );
+            assert!(kids.iter().any(|k| k.choice == 0));
+            assert!(kids.iter().any(|k| k.choice == Unit::Zombie as u8));
+
+            // Expand sp_node and walk both kids to sinks via both `child()` AND `child_compute()`,
+            // checking exact transposition key parity with `apply_spawns_and_key` / `predict_spawn_key`!
+            let mut slots = Vec::new();
+            lat.push_request_slots(sp_node, &mut slots);
+            assert_eq!(slots.len(), 2);
+            lat.feed_expand(
+                sp_node,
+                &ExpandOut {
+                    logits: vec![0.1, 0.4],
+                    values: vec![0.45, 0.55],
+                    value: 0.5,
+                    energy: 0.0,
+                    trunk: None,
+                },
+            );
+
+            let post = lat.nodes[sp_node as usize]
+                .state()
+                .post
+                .as_ref()
+                .unwrap()
+                .clone();
+            let fm_key = lat.nodes[sp_node as usize].key.prefix(lat.n_fm);
+            let open = post.spawn_bb(0);
+            assert!(has(open, c_water) && has(open, c_land));
+
+            let mut turns = Vec::new();
+            for k in 0..kids.len() {
+                let job = lat.child_job(sp_node, k as u16).unwrap().expect("job");
+                let computed = child_compute(&job).unwrap();
+                lat.child_release(sp_node, k as u16);
+
+                let sink_id = lat.child(sp_node, k).unwrap();
+                assert_eq!(lat.nodes[sink_id as usize].kind, Kind::Sink);
+                assert_eq!(
+                    lat.nodes[sink_id as usize].key, computed.key,
+                    "canon={canon}: child_state vs child_compute key mismatch"
+                );
+
+                // Compare against mutant/direct spawn key paths!
+                let mut spec = lat.nodes[sp_node as usize].state().spec;
+                spec.spawns[c_land as usize] = kids[k].choice;
+                let (_, _, apply_key) = lat.apply_spawns_and_key(&post, &spec);
+                let pred_key = lat.predict_spawn_key(fm_key, open, &spec);
+                assert_eq!(
+                    lat.nodes[sink_id as usize].key, apply_key,
+                    "canon={canon}: step-tree sink key must equal apply_spawns_and_key"
+                );
+                assert_eq!(
+                    lat.nodes[sink_id as usize].key, pred_key,
+                    "canon={canon}: step-tree sink key must equal predict_spawn_key"
+                );
+                assert_eq!(apply_key.get(water_var), 0);
+                assert_eq!(apply_key.get(land_var), kids[k].choice);
+
+                // Also verify finish_mutant_from_post_checked deduplicates cleanly against the step-tree sink!
+                assert!(
+                    lat.finish_mutant_from_post_checked(fm_key, &post, &spec, None)
+                        .is_none(),
+                    "canon={canon}: mutant sink with identical spawn must hit existing step-tree key"
+                );
+                turns.push((sink_id, 10.0 + k as f64 * 5.0, 5.0 + k as f64 * 3.0));
+            }
+
+            // T2Record emission must label (c_land, 0) and (c_land, Z) cleanly with ZERO c_water entries!
+            let rec = lat.marginal_record(sp_node, &turns).unwrap().expect("record");
+            assert_eq!(rec.kids.len(), 2);
+            assert!(rec.kids.iter().all(|&(c, _, _, _, _)| c == c_land));
+            assert!(rec.kids.iter().any(|&(_, ch, _, _, _)| ch == 0));
+            assert!(rec
+                .kids
+                .iter()
+                .any(|&(_, ch, _, _, _)| ch == Unit::Zombie as u8));
+        }
+
+        // ── Case B: money = 4 (flyers K, G AND ground Z, R, W affordable) ──
+        let (s4, c_water4, c_land4) = mixed_spawn_state(4);
+        for canon in [false, true] {
+            let mut lat = Lattice::new(StepState::begin(&s4, 23)).unwrap();
+            lat.canon_spawns = canon;
+            let sp_node = enter_spawns_node(&mut lat);
+            assert!(lat.prepare(sp_node).unwrap());
+
+            let kids = lat.nodes[sp_node as usize].kids.to_vec();
+            // Water cell must NEVER be offered a non-flying unit (Z, R, W); land cell gets all 5 buyables!
+            let water_buys: Vec<u8> = kids
+                .iter()
+                .filter(|k| k.cell == c_water4 && k.choice != 0)
+                .map(|k| k.choice)
+                .collect();
+            let land_buys: Vec<u8> = kids
+                .iter()
+                .filter(|k| k.cell == c_land4 && k.choice != 0)
+                .map(|k| k.choice)
+                .collect();
+            assert_eq!(
+                water_buys,
+                vec![Unit::Skeleton as u8, Unit::Ghost as u8],
+                "canon={canon}: water cell must allow only Skeleton and Ghost"
+            );
+            assert_eq!(
+                land_buys.len(),
+                5,
+                "canon={canon}: land cell must allow all 5 buyable units"
+            );
+
+            // `push_request_slots` + `feed_expand` (`canon_fold`) must handle unequal buy counts cleanly!
+            let mut slots = Vec::new();
+            lat.push_request_slots(sp_node, &mut slots);
+            let n_slots = slots.len();
+            lat.feed_expand(
+                sp_node,
+                &ExpandOut {
+                    logits: vec![0.2; n_slots],
+                    values: vec![0.5; n_slots],
+                    value: 0.5,
+                    energy: 0.0,
+                    trunk: None,
+                },
+            );
+            assert!(lat.nodes[sp_node as usize].expanded);
+            let sum_p: f32 = lat.nodes[sp_node as usize]
+                .kids
+                .iter()
+                .map(|k| k.logp.exp())
+                .sum();
+            if canon {
+                assert!(
+                    (sum_p - 1.0).abs() < 1e-4,
+                    "canon_fold priors must sum to 1, got {sum_p}"
+                );
+            }
+
+            // Spawn mutants (both standard and followup) must NEVER emit an illegal ground-on-water spawn!
+            let stop_idx = lat.nodes[sp_node as usize]
+                .kids
+                .iter()
+                .position(|k| k.choice == 0)
+                .unwrap();
+            let mut sink_id = lat.child(sp_node, stop_idx).unwrap();
+            if lat.nodes[sink_id as usize].kind != Kind::Sink {
+                assert!(lat.prepare(sink_id).unwrap());
+                let k2 = lat.nodes[sink_id as usize]
+                    .kids
+                    .iter()
+                    .position(|k| k.choice == 0)
+                    .unwrap();
+                sink_id = lat.child(sink_id, k2).unwrap();
+            }
+            assert_eq!(lat.nodes[sink_id as usize].kind, Kind::Sink);
+            let mut rng = ChaCha8Rng::seed_from_u64(4242);
+            for followup in [false, true] {
+                lat.fmut_followup = followup;
+                for _ in 0..20 {
+                    if let Some(mid) = lat.fast_mutant_sink(sink_id, &mut rng) {
+                        let done = lat.nodes[mid as usize].state().done();
+                        for at in cells(s4.water) {
+                            let code = done.spawns[at as usize];
+                            if code != 0 {
+                                let u = Unit::from_index(code).unwrap();
+                                assert!(
+                                    u.stats().flying,
+                                    "mutant spawned non-flying {u:?} on water cell {at}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

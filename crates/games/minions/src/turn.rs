@@ -458,7 +458,11 @@ impl TurnSpec {
                 continue;
             }
             let st = unit.stats();
-            let pass = if st.flying { FULL } else { FULL & !enemy };
+            let pass = if st.flying {
+                FULL
+            } else {
+                FULL & !(enemy | state.water)
+            };
             // Destination must be empty and unclaimed, so declarations don't
             // collide — the same masking the diffusion sampler will do.
             let open = bitboard::reachable(bit(c), st.speed, pass) & empty_bb(state) & !claimed;
@@ -491,10 +495,14 @@ impl TurnSpec {
 
         let mut purse = state.money[me as usize];
         for at in state.spawn_cells(me) {
+            let is_water = has(state.water, at);
             let affordable: Vec<Unit> = BUYABLE
                 .iter()
                 .copied()
                 .filter(|u| {
+                    if is_water && !u.stats().flying {
+                        return false;
+                    }
                     let slot = u.reinforcement_slot().expect("buyable");
                     state.reinforcements[me as usize][slot] > 0 || u.stats().cost <= purse
                 })
@@ -977,7 +985,7 @@ fn realize_canonical_into(
         // mask is computed once; only emptiness shifts as units move.
         if pending != 0 {
             let enemy = side_bb(&s, 1 - me);
-            let ground_pass = FULL & !enemy;
+            let ground_pass = FULL & !(enemy | s.water);
             let mut empty = empty_bb(&s);
             for o in cells(pending) {
                 let d = want[o as usize];
@@ -1068,6 +1076,9 @@ fn realize_canonical_into(
             let Some(unit) = Unit::from_index(code) else {
                 continue;
             };
+            if has(s.water, at) && !unit.stats().flying {
+                continue;
+            }
             let Some(slot) = unit.reinforcement_slot() else {
                 continue;
             };

@@ -2244,6 +2244,7 @@ fn build_match_start(
     opening_max: u32,
     opening_decay: f32,
     random_maps: bool,
+    water_maps: bool,
     fixed: Option<&[MinionsState]>,
     i: usize,
     rng: &mut ChaCha8Rng,
@@ -2251,7 +2252,9 @@ fn build_match_start(
     if let Some(fixed) = fixed {
         return (MatchStart::State(fixed[i % fixed.len()].clone()), rng.gen());
     }
-    let (gy, water) = if random_maps {
+    let (gy, water) = if water_maps {
+        generate_random_map(rng, true)
+    } else if random_maps {
         generate_random_map(rng, false)
     } else {
         (DEFAULT_GRAVEYARD_BB, 0)
@@ -2375,6 +2378,7 @@ pub fn play_match(
     opening_max: u32,
     opening_decay: f32,
     random_maps: bool,
+    water_maps: bool,
     seed: u64,
     threads: usize,
 ) -> Result<(f64, [u32; 3])> {
@@ -2404,6 +2408,7 @@ pub fn play_match(
             opening_max,
             opening_decay,
             random_maps,
+            water_maps,
             fixed,
             i,
             &mut rng,
@@ -3132,7 +3137,8 @@ mod rmap_match_tests {
                     3,
                     0, // opening_max == 0 -> Turn-0 bidding!
                     1.0,
-                    true, // random_maps == true
+                    true,  // random_maps == true
+                    false, // water_maps == false
                     None,
                     i,
                     &mut rng,
@@ -3191,7 +3197,8 @@ mod rmap_match_tests {
                 3,
                 22,
                 1.0884,
-                true, // random_maps == true
+                true,  // random_maps == true
+                false, // water_maps == false
                 None,
                 i,
                 &mut rng,
@@ -3217,5 +3224,82 @@ mod rmap_match_tests {
             assert_eq!(bids_log.lock().unwrap().len(), 1);
         }
         assert!(maps.len() >= 6, "pairs must receive distinct random maps, got {}", maps.len());
+    }
+
+    #[test]
+    fn steps_match_water_maps_turn0_and_turn2_pair_cleanly() {
+        let a = make_player(true);
+        let b = make_player(true);
+        let mut rng = ChaCha8Rng::seed_from_u64(9090);
+
+        // 1. Turn-0 bidding with both random_maps=true and water_maps=true (water_maps takes precedence).
+        for i in 0..6 {
+            let (start, salt) = build_match_start(
+                &a,
+                &b,
+                0,
+                3,
+                0,
+                1.0,
+                true, // random_maps == true
+                true, // water_maps == true (must NOT conflict; takes precedence!)
+                None,
+                i,
+                &mut rng,
+            );
+            let MatchStart::BidOnMap { graveyards, water } = start else {
+                panic!("expected BidOnMap");
+            };
+            assert_ne!(water, 0, "water_maps must sample non-empty water");
+            assert_eq!(graveyards & water, 0);
+
+            let pair_slot = Mutex::new(None);
+            let bids_log = Mutex::new(Vec::new());
+            let g1 = resolve_match_start(
+                &start, salt, &a, &b, 0, false, 0, false, true, &pair_slot, &bids_log,
+            )
+            .unwrap();
+            let g2 = resolve_match_start(
+                &start, salt, &a, &b, 0, false, 0, false, false, &pair_slot, &bids_log,
+            )
+            .unwrap();
+            assert_eq!(g1, g2);
+            assert_eq!(g1.graveyards, graveyards);
+            assert_eq!(g1.water, water);
+        }
+
+        // 2. Turn-2 even-bid opening with water_maps=true and random_maps=false.
+        for i in 0..6 {
+            let (start, salt) = build_match_start(
+                &a,
+                &b,
+                2,
+                3,
+                22,
+                1.0884,
+                false,
+                true,
+                None,
+                i,
+                &mut rng,
+            );
+            let MatchStart::State(ref opened) = start else {
+                panic!("expected MatchStart::State");
+            };
+            assert_eq!(opened.turn, 2);
+            assert_ne!(opened.water, 0);
+            let pair_slot = Mutex::new(None);
+            let bids_log = Mutex::new(Vec::new());
+            let g1 = resolve_match_start(
+                &start, salt, &a, &b, 2, true, 0, false, true, &pair_slot, &bids_log,
+            )
+            .unwrap();
+            let g2 = resolve_match_start(
+                &start, salt, &a, &b, 2, true, 0, false, false, &pair_slot, &bids_log,
+            )
+            .unwrap();
+            assert_eq!(g1, g2);
+            assert_eq!(g1.water, opened.water);
+        }
     }
 }

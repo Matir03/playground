@@ -599,8 +599,10 @@ mod tests {
     }
 }
 
-/// Feature count of the tier-2 net: 1225 lattice-view plane-cell features,
-/// then one-hot scalar buckets (n8train.py `scalar_features`).
+/// Feature count of the legacy 7x7 tier-2 NNUE: 1225 (25x49) lattice-view plane-cell
+/// features, then one-hot scalar buckets (n8train.py `scalar_features`).
+/// Step-2 plane-25 water indices (`>= BASE`) are dropped in [`feats_of`] so they
+/// never alias into the scalar bucket range.
 pub const BASE: usize = 1225;
 pub const N_FEAT: usize = BASE + 176;
 
@@ -612,6 +614,7 @@ pub fn feats_of(s: &crate::steps::StepState) -> Vec<u16> {
     let mut sc = [0f32; crate::steps::N_SCALARS];
     crate::lview::node_features(s, &mut act, &mut sc);
     act.truncate(crate::steps::MAX_ACTIVE);
+    act.retain(|&f| (f as usize) < BASE);
     act.extend_from_slice(&scalar_feats(&sc));
     act.sort_unstable();
     act

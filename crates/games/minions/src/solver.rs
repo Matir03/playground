@@ -16,7 +16,7 @@ use playground_core::{Game, SearchOutcome};
 use crate::bitboard::has;
 use crate::game::{Minions, MinionsMove, MinionsState, PHASE_ATTACK};
 use crate::map::{dist, NECRO_START, NUM_CELLS};
-use crate::units::{Attack, Unit};
+use crate::units::{Attack, Unit, BUYABLE};
 
 /// Rough worth of a unit, used both for choosing targets and for the value the
 /// solver reports back to the UI.
@@ -165,21 +165,31 @@ pub fn greedy_move(state: &MinionsState) -> SearchOutcome<MinionsMove> {
 
     // Buying only makes sense if there is somewhere to put the unit; without
     // this the bot would bank money it can never spend.
-    let spawn_room = if state.phase == PHASE_ATTACK {
-        0
+    let (total_room, ground_room) = if state.phase == PHASE_ATTACK {
+        (0, 0)
     } else {
-        let held: u32 = state.reinforcements[state.side as usize]
+        let reinf = &state.reinforcements[state.side as usize];
+        let held_total: u32 = reinf.iter().map(|&n| n as u32).sum();
+        let held_ground: u32 = BUYABLE
             .iter()
-            .map(|&n| n as u32)
+            .filter(|u| !u.stats().flying)
+            .map(|u| reinf[u.reinforcement_slot().expect("buyable")] as u32)
             .sum();
-        (state.spawn_cells(state.side).len() as u32).saturating_sub(held)
+        let all_spawn = state.spawn_bb(state.side);
+        let land_spawn = all_spawn & !state.water;
+        (
+            all_spawn.count_ones().saturating_sub(held_total),
+            land_spawn.count_ones().saturating_sub(held_ground),
+        )
     };
 
     let mut best = legal[0];
     let mut best_score = i32::MIN;
     for mv in &legal {
-        if matches!(mv, MinionsMove::Buy(_)) && spawn_room == 0 {
-            continue;
+        if let MinionsMove::Buy(unit) = mv {
+            if total_room == 0 || (!unit.stats().flying && ground_room == 0) {
+                continue;
+            }
         }
         let s = score(state, mv);
         if s > best_score {

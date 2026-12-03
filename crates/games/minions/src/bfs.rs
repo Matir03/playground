@@ -1321,7 +1321,9 @@ impl Evaluator for OldNetEval {
     }
 }
 
-/// Dense input for step-trained nets: `SPARSE_DIM` 0/1 features, then the scalars.
+/// Dense input for step-trained nets: `SPARSE_DIM` 0/1 features (26 planes including water),
+/// then the scalars. Note: legacy pre-Step-2 25-plane dense step MLPs fail `CpuMlpEval::load`'s
+/// dimension check explicitly.
 pub const DENSE_DIM: usize = crate::steps::SPARSE_DIM + crate::steps::N_SCALARS;
 
 pub fn dense_features(v: &View, out: &mut [f32], act: &mut Vec<u16>) {

@@ -30,6 +30,7 @@
 
 #[cfg(test)]
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::env;
 use std::sync::OnceLock;
 
@@ -130,6 +131,7 @@ impl Root {
             }
         }
         let enemy_bb = base.side_bb(1 - base.side);
+        let water_bb = base.water;
         let mut reach = Vec::with_capacity(friends.len());
         let mut at_cell: Vec<Vec<(u16, u16)>> = vec![Vec::new(); NUM_CELLS];
         for (fi, f) in friends.iter().enumerate() {
@@ -145,6 +147,9 @@ impl Root {
                 }
                 for &n in &NEIGHBORS[at as usize] {
                     if n == NO_CELL || has(seen, n) {
+                        continue;
+                    }
+                    if !st.flying && has(water_bb, n) {
                         continue;
                     }
                     let enemy_here = has(enemy_bb, n);
@@ -2600,20 +2605,34 @@ thread_local! {
 }
 const CTX_CAP: usize = 1 << 15;
 
-/// The context cache's key: the turn start's key (memoized per thread, reused while the cells and unit states are
-/// the same -- what legality reads) and the witness's moves and fates.
+/// The context cache's key: the turn start's key (memoized per thread, reused while the cells, unit states,
+/// graveyards, and water mask are the same -- what legality reads) and the witness's moves and fates.
 fn ctx_key(base: &MinionsState, wit: &TurnSpec) -> u64 {
     use std::hash::{BuildHasher, Hash, Hasher};
     thread_local! {
-        static BASE: std::cell::RefCell<Option<Box<(u128, [u8; NUM_CELLS], [u8; NUM_CELLS])>>> = const { std::cell::RefCell::new(None) };
+        static BASE: RefCell<Option<Box<(u128, [u8; NUM_CELLS], [u8; NUM_CELLS], Bb, Bb)>>> =
+            const { RefCell::new(None) };
     }
     let bk = BASE.with(|b| {
         let mut b = b.borrow_mut();
         match b.as_ref() {
-            Some(x) if x.1 == base.cells && x.2 == base.pstate => x.0,
+            Some(x)
+                if x.1 == base.cells
+                    && x.2 == base.pstate
+                    && x.3 == base.graveyards
+                    && x.4 == base.water =>
+            {
+                x.0
+            }
             _ => {
                 let k = base.key();
-                *b = Some(Box::new((k, base.cells, base.pstate)));
+                *b = Some(Box::new((
+                    k,
+                    base.cells,
+                    base.pstate,
+                    base.graveyards,
+                    base.water,
+                )));
                 k
             }
         }
@@ -3402,5 +3421,124 @@ mod tests {
         eprintln!("unsound verdicts: {unsound}");
         assert_eq!(dis[1], 0);
         assert_eq!(unsound, 0);
+    }
+}
+
+#[cfg(test)]
+mod water_tests {
+    use super::{check, ctx_key, ctx_of, decide, Fate, Query, Root, Verdict};
+    use crate::bitboard::bit;
+    use crate::game::{MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, NEIGHBORS, NO_CELL};
+    use crate::sat::{Fix, SatResult, TurnSat};
+    use crate::turn::{offset_index, realize, TurnSpec, TARGET_KILL};
+    use crate::units::{Unit, NUM_UNITS};
+
+    fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
+        s.cells[c as usize] = 1 + u as u8 + NUM_UNITS as u8 * side;
+    }
+
+    #[test]
+    fn water_ctx_key_isolation_and_legal_sat_realize_parity() {
+        // Two maps with IDENTICAL `cells` and `pstate` on the same thread, differing only in `water` / `graveyards`.
+        let mut map_water = MinionsState::with_bid(0);
+        map_water.cells.fill(0);
+        map_water.pstate.fill(0);
+        map_water.graveyards = 0;
+        map_water.turn = 2;
+        map_water.side = 0;
+        map_water.phase = PHASE_ATTACK;
+
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(6, 6);
+        let c_warg = idx(3, 3);
+        let c_wall = idx(4, 3);
+        let c_enemy_on_water = idx(4, 3);
+
+        put(&mut map_water, c_n0, 0, Unit::Necromancer);
+        put(&mut map_water, c_n1, 1, Unit::Necromancer);
+        put(&mut map_water, c_warg, 0, Unit::Warg);
+        // Surround Warg with water on all neighbors.
+        let mut ring = 0u128;
+        for &nb in &NEIGHBORS[c_warg as usize] {
+            if nb != NO_CELL {
+                ring |= bit(nb);
+            }
+        }
+        map_water.water = ring;
+
+        let mut map_land = map_water.clone();
+        map_land.water = 0;
+
+        let mut map_gy = map_land.clone();
+        map_gy.graveyards = bit(idx(2, 2));
+
+        let wit = TurnSpec::empty();
+        // M2: ctx_key MUST distinguish identical (cells, pstate) across different water & graveyard masks!
+        let k_water = ctx_key(&map_water, &wit);
+        let k_land = ctx_key(&map_land, &wit);
+        let k_gy = ctx_key(&map_gy, &wit);
+        assert_ne!(k_water, k_land, "ctx_key must include base.water");
+        assert_ne!(k_land, k_gy, "ctx_key must include base.graveyards");
+
+        // `ctx_of` on the same thread must preserve exact `end.water` (no stale cache hit!).
+        let ctx_w = ctx_of(&map_water, &wit).expect("water ctx");
+        let ctx_l = ctx_of(&map_land, &wit).expect("land ctx");
+        assert_eq!(ctx_w.water, map_water.water);
+        assert_eq!(ctx_l.water, 0);
+
+        // Warg trying to step onto c_wall: rejected on map_water, accepted on map_land across legal, SAT, and realize!
+        let k_step = offset_index(c_warg, c_wall).unwrap();
+        let mut move_spec = TurnSpec::empty();
+        move_spec.moves[c_warg as usize] = k_step;
+
+        let root_w = Root::new(&map_water);
+        let root_l = Root::new(&map_land);
+        let fi_w = root_w.friends.iter().position(|f| f.cell == c_warg).unwrap();
+        let fi_l = root_l.friends.iter().position(|f| f.cell == c_warg).unwrap();
+        let mut q_w = Query::open(&root_w);
+        q_w.dest[fi_w] = Some(c_wall);
+        let mut q_l = Query::open(&root_l);
+        q_l.dest[fi_l] = Some(c_wall);
+
+        assert!(matches!(decide(&root_w, &q_w), Verdict::Reject(_)));
+        assert!(matches!(decide(&root_l, &q_l), Verdict::Accept(_)));
+        assert!(check(&map_water, &move_spec, &[], &[c_warg]).is_some_and(|r| r.is_err()));
+        assert!(check(&map_land, &move_spec, &[], &[c_warg]).is_some_and(|r| r.is_ok()));
+
+        let sat_w = TurnSat::new(&map_water).complete(&[Fix::Move {
+            cell: c_warg,
+            k: k_step,
+        }]);
+        let sat_l = TurnSat::new(&map_land).complete(&[Fix::Move {
+            cell: c_warg,
+            k: k_step,
+        }]);
+        assert!(matches!(sat_w, SatResult::Refuted(_)));
+        assert!(matches!(sat_l, SatResult::Witness(..)));
+
+        let r_w = realize(&map_water, &move_spec);
+        assert_eq!(r_w.fidelity.done_moves, 0);
+        let r_l = realize(&map_land, &move_spec);
+        assert_eq!(r_l.fidelity.done_moves, 1);
+
+        // Ground unit on land CAN kill an adjacent enemy flyer standing on water across legal, SAT, and realize!
+        let mut atk_state = map_water.clone();
+        put(&mut atk_state, c_warg, 0, Unit::Serpent);
+        put(&mut atk_state, c_enemy_on_water, 1, Unit::Skeleton);
+        let root_a = Root::new(&atk_state);
+        let ei = root_a
+            .enemies
+            .iter()
+            .position(|e| e.cell == c_enemy_on_water)
+            .unwrap();
+        let mut q_a = Query::open(&root_a);
+        q_a.fate[ei] = Fate::Kill;
+        assert!(matches!(decide(&root_a, &q_a), Verdict::Accept(_)));
+        let sat_a = TurnSat::new(&atk_state).complete(&[Fix::Fate {
+            cell: c_enemy_on_water,
+            t: TARGET_KILL,
+        }]);
+        assert!(matches!(sat_a, SatResult::Witness(..)));
     }
 }

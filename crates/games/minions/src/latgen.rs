@@ -528,6 +528,9 @@ pub struct GenConfig {
     /// Probability (`0.0..=1.0`, default `0.0`) that a newly started game samples a random
     /// symmetric graveyard map via [`generate_random_map`] instead of the default static map.
     pub random_map_frac: f64,
+    /// Conditional probability (`0.0..=1.0`, default `0.0`) that a randomly generated map
+    /// includes water tiles (`with_water = true`). Requires `random_map_frac > 0.0` when nonzero.
+    pub water_frac: f64,
 }
 
 impl GenConfig {
@@ -1126,6 +1129,7 @@ pub struct VarPoolConfig {
     pub handicap_std: f64,
     pub random_handicap: bool,
     pub random_map_frac: f64,
+    pub water_frac: f64,
 }
 
 /// Summary statistics returned and printed by [`build_var_pool`].
@@ -1213,6 +1217,14 @@ pub fn build_var_pool(cfg: &VarPoolConfig) -> Result<VarPoolSummary> {
     ensure!(
         cfg.random_map_frac.is_finite() && (0.0..=1.0).contains(&cfg.random_map_frac),
         "var-pool: --random-map-frac must be in [0, 1]"
+    );
+    ensure!(
+        cfg.water_frac.is_finite() && (0.0..=1.0).contains(&cfg.water_frac),
+        "var-pool: --water-frac must be in [0, 1]"
+    );
+    ensure!(
+        cfg.water_frac == 0.0 || cfg.random_map_frac > 0.0,
+        "var-pool: --water-frac > 0 requires --random-map-frac > 0"
     );
 
     let max_t = usize::from(MAX_TURNS);
@@ -1375,7 +1387,9 @@ pub fn build_var_pool(cfg: &VarPoolConfig) -> Result<VarPoolSummary> {
             None => (cfg.handicap_mean.round() as i16).clamp(BID_MIN, BID_MAX),
         };
         let ms = if cfg.random_map_frac > 0.0 && rng.gen::<f64>() < cfg.random_map_frac {
-            let (gy, water) = generate_random_map(&mut rng, false);
+            let with_water =
+                cfg.water_frac > 0.0 && (cfg.water_frac >= 1.0 || rng.gen::<f64>() < cfg.water_frac);
+            let (gy, water) = generate_random_map(&mut rng, with_water);
             MinionsState::with_map_and_bid(h, gy, water)
         } else {
             MinionsState::with_bid(h)
@@ -2347,7 +2361,9 @@ impl Worker<'_> {
         let mut s = if self.cfg.random_map_frac > 0.0
             && self.rng.gen::<f64>() < self.cfg.random_map_frac
         {
-            let (gy, water) = generate_random_map(&mut self.rng, false);
+            let with_water = self.cfg.water_frac > 0.0
+                && (self.cfg.water_frac >= 1.0 || self.rng.gen::<f64>() < self.cfg.water_frac);
+            let (gy, water) = generate_random_map(&mut self.rng, with_water);
             MinionsState::with_map_and_bid(h, gy, water)
         } else {
             MinionsState::with_bid(h)
@@ -6927,6 +6943,15 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         "lattice-gen: --random-map-frac must be in [0, 1], got {}",
         cfg.random_map_frac
     );
+    ensure!(
+        cfg.water_frac.is_finite() && (0.0..=1.0).contains(&cfg.water_frac),
+        "lattice-gen: --water-frac must be in [0, 1], got {}",
+        cfg.water_frac
+    );
+    ensure!(
+        cfg.water_frac == 0.0 || cfg.random_map_frac > 0.0,
+        "lattice-gen: --water-frac > 0 requires --random-map-frac > 0"
+    );
     if env::var("STEPS_EXACT_DUP").is_ok() {
         let _ = crate::steps::EXACT_DUP.set(Default::default());
     }
@@ -8435,6 +8460,7 @@ mod tests {
             kth_cdf: None,
             kth_own: false,
             random_map_frac: 0.0,
+            water_frac: 0.0,
         }
     }
 
@@ -9631,6 +9657,7 @@ mod tests {
             handicap_std: 3.0,
             random_handicap: true,
             random_map_frac: 0.0,
+            water_frac: 0.0,
         };
         let summary = build_var_pool(&vp_cfg).unwrap();
         assert_eq!(summary.total, 16);
@@ -9708,6 +9735,7 @@ mod tests {
             handicap_std: 3.0,
             random_handicap: true,
             random_map_frac: 0.0,
+            water_frac: 0.0,
         };
         let sum_a = build_var_pool(&base_vp).unwrap();
         let sum_b = build_var_pool(&VarPoolConfig {
@@ -12404,6 +12432,7 @@ mod tests {
             handicap_std: 1.0,
             random_handicap: false,
             random_map_frac: 1.0,
+            water_frac: 0.0,
         };
         let summary = build_var_pool(&vp).unwrap();
         // Legacy and v2 copies of `std_pos` must deduplicate into 1, plus `rand_pos` = 2 unique at depth 3.
@@ -12451,5 +12480,67 @@ mod tests {
             }
         }
         assert!(non_default >= 18, "expected random maps when random_map_frac=1.0, got {non_default}/20");
+    }
+
+    #[test]
+    fn water_frac_in_var_pool_and_worker_start_state() {
+        let dir = tempdir().unwrap();
+        let mvar = dir.path().join("w.mvar");
+        let pos = MinionsState::with_bid(3);
+        save_mvar(
+            &mvar,
+            &[VarRec {
+                state: Minions::encode_state(&pos),
+                turn: 1,
+                value: 0.5,
+                source: VAR_SRC_CHOSEN,
+            }],
+        )
+        .unwrap();
+
+        // water_frac > 0 without random_map_frac > 0 must fail loudly.
+        let bad_vp = VarPoolConfig {
+            inputs: vec![mvar.clone()],
+            out: dir.path().join("bad.bin"),
+            count: 4,
+            seed: 1,
+            start_frac: 1.0,
+            peak_turn: 10,
+            exp_base: 1.5,
+            even_tau: 0.15,
+            even_tol: 0.0,
+            handicap_mean: HANDICAP_MEAN,
+            handicap_std: 1.0,
+            random_handicap: false,
+            random_map_frac: 0.0,
+            water_frac: 0.5,
+        };
+        assert!(build_var_pool(&bad_vp).is_err());
+
+        // random_map_frac = 1.0, water_frac = 1.0 -> every turn-0 pool start has water != 0!
+        let out_pool = dir.path().join("water_pool.bin");
+        let good_vp = VarPoolConfig {
+            out: out_pool.clone(),
+            random_map_frac: 1.0,
+            water_frac: 1.0,
+            ..bad_vp
+        };
+        build_var_pool(&good_vp).unwrap();
+        let loaded = load_pool(&out_pool).unwrap();
+        assert_eq!(loaded.len(), 4);
+        assert!(loaded.iter().all(|s| s.real_base().water != 0));
+
+        // Worker::start_state with random_map_frac = 1.0, water_frac = 1.0 generates water maps.
+        let mut cfg = base_cfg(dir.path().to_path_buf());
+        cfg.random_map_frac = 1.0;
+        cfg.water_frac = 1.0;
+        let c = GenCounters::default();
+        let t1_dir = dir.path().join("t1");
+        let t2_dir = dir.path().join("t2");
+        let mut wk = make_worker(&cfg, 9, true, 0, &t1_dir, &t2_dir, &c);
+        for salt in 1..=10u64 {
+            let st = wk.start_state(3, salt);
+            assert_ne!(st.real_base().water, 0);
+        }
     }
 }

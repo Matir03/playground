@@ -49,7 +49,17 @@ use crate::lview::{
 };
 use crate::map::{N as MAPN, NUM_CELLS as CELLS};
 use crate::ort_net::{build as build_ort, build_trt_profile, build_trt_profile_stream};
-use crate::steps::{StepState, View, MAX_ACTIVE, N_SCALARS, SPARSE_DIM};
+use crate::steps::{StepState, View, MAX_ACTIVE, N_SCALARS, SPARSE_DIM, SPARSE_PLANES};
+
+const DEFAULT_SPARSE_PLANES: usize = 25;
+
+fn trt_cache_name(stem: &str, sparse_planes: usize) -> String {
+    if sparse_planes == DEFAULT_SPARSE_PLANES {
+        format!("{stem}.trt_cache")
+    } else {
+        format!("{stem}_p{sparse_planes}.trt_cache")
+    }
+}
 
 pub const SLOTS: usize = 37;
 /// The TensorRT profiles' limits: rows per call and children per row.
@@ -182,18 +192,26 @@ pub fn call_hist_report(since: &[u64]) -> String {
     out.join("; ")
 }
 
-fn push_view_with(v: &View, act: &mut Vec<u16>, idx: &mut Vec<i32>, scal: &mut Vec<f32>) {
+fn push_view_with(
+    v: &View,
+    pad: i32,
+    act: &mut Vec<u16>,
+    idx: &mut Vec<i32>,
+    scal: &mut Vec<f32>,
+) {
     let mut sc = [0f32; N_SCALARS];
     v.features(act, &mut sc);
-    push_act(act, &sc, idx, scal);
+    push_act(act, &sc, pad, idx, scal);
 }
 
 #[inline]
-fn push_act(act: &[u16], sc: &[f32; N_SCALARS], idx: &mut Vec<i32>, scal: &mut Vec<f32>) {
+fn push_act(act: &[u16], sc: &[f32; N_SCALARS], pad: i32, idx: &mut Vec<i32>, scal: &mut Vec<f32>) {
     let n = act.len().min(MAX_ACTIVE);
     idx.reserve(MAX_ACTIVE);
-    idx.extend(act[..n].iter().map(|&x| i32::from(x)));
-    idx.resize(idx.len() + (MAX_ACTIVE - n), SPARSE_DIM as i32);
+    // Clamp branchlessly to `pad`: preserves exact `MAX_ACTIVE` row stride while
+    // routing plane-25 water indices safely to the spare pad column on 25-plane ONNX models.
+    idx.extend(act[..n].iter().map(|&x| i32::from(x).min(pad)));
+    idx.resize(idx.len() + (MAX_ACTIVE - n), pad);
     scal.extend_from_slice(sc);
 }
 
@@ -204,14 +222,15 @@ pub(crate) fn encode_value_rows(
     idx: &mut Vec<i32>,
     scal: &mut Vec<f32>,
 ) {
+    let pad = SPARSE_DIM as i32;
     idx.reserve(states.len() * MAX_ACTIVE);
     scal.reserve(states.len() * N_SCALARS);
     let mut act = Vec::with_capacity(MAX_ACTIVE);
     for s in states {
         if lview {
-            push_lview_with(s, false, &mut act, idx, scal);
+            push_lview_with(s, false, pad, &mut act, idx, scal);
         } else {
-            push_view_with(&s.view(), &mut act, idx, scal);
+            push_view_with(&s.view(), pad, &mut act, idx, scal);
         }
     }
 }
@@ -220,13 +239,14 @@ pub(crate) fn encode_value_rows(
 fn push_lview_with(
     s: &StepState,
     lview_v2: bool,
+    pad: i32,
     act: &mut Vec<u16>,
     idx: &mut Vec<i32>,
     scal: &mut Vec<f32>,
 ) {
     let mut sc = [0f32; N_SCALARS];
     node_features_ver(s, lview_v2, act, &mut sc);
-    push_act(act, &sc, idx, scal);
+    push_act(act, &sc, pad, idx, scal);
 }
 
 /// Where a tier-2 row's trunk image comes from.
@@ -698,6 +718,9 @@ pub struct OrtLatticeEval {
     /// V2 lattice-view encoding so V1 champions and V2 candidates coexist in
     /// the same gate match process.
     lview_v2: bool,
+    /// `lattice.json` / `meta.json` `sparse_planes` (default `25` for Step-1
+    /// checkpoints, `26` for Step-2 water checkpoints).
+    sparse_planes: usize,
     cache: Option<Arc<T2Cache>>,
 }
 
@@ -772,6 +795,7 @@ struct PlainSessionCfg {
     fp16: bool,
     c: usize,
     gather: bool,
+    sparse_planes: usize,
     /// Serializes lazy TRT engine builds across runners sharing one cache dir.
     build_mu: Arc<Mutex<()>>,
 }
@@ -785,7 +809,12 @@ fn build_plain_session(
 ) -> Result<Session> {
     let p = cfg.dir.join(name);
     ensure!(p.is_file(), "missing ONNX model: {}", p.display());
-    let cache = p.with_extension("trt_cache").to_string_lossy().into_owned();
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let cache = cfg
+        .dir
+        .join(trt_cache_name(stem, cfg.sparse_planes))
+        .to_string_lossy()
+        .into_owned();
     if cfg.ep == "trt" {
         // One engine for every shape. The CUDA EP returned wrong
         // values (NaN, or another row's) for some shapes of the
@@ -2319,7 +2348,7 @@ impl Graphs {
     /// Build a standalone runner's CUDA graphs (1-runner convenience wrapper).
     #[cfg(test)]
     fn build(dir: &Path, fp16: bool, c: usize) -> Result<Self> {
-        let (gr, _) = Self::build_shared(dir, fp16, c, 1, None)?;
+        let (gr, _) = Self::build_shared(dir, fp16, c, SPARSE_PLANES, 1, None)?;
         Ok(gr)
     }
 
@@ -2334,9 +2363,11 @@ impl Graphs {
         dir: &Path,
         fp16: bool,
         c: usize,
+        sparse_planes: usize,
         n_runners: usize,
         existing_hs: Option<(Arc<SharedHsBuf>, Arc<Mutex<HsCache>>)>,
     ) -> Result<(Self, Option<(Arc<SharedHsBuf>, Arc<Mutex<HsCache>>)>)> {
+        let pad = (sparse_planes * CELLS) as i32;
         let e = |e: OrtError| anyhow!("{e}");
         let b1 = cg_buckets("LATTICE_CG1");
         let b2 = cg_buckets("LATTICE_CG2");
@@ -2364,7 +2395,7 @@ impl Graphs {
         let mk1 = || {
             let p = dir.join("tier1.onnx");
             let cache = dir
-                .join("tier1_cg.trt_cache")
+                .join(trt_cache_name("tier1_cg", sparse_planes))
                 .to_string_lossy()
                 .into_owned();
             build_trt_profile_stream(
@@ -2380,11 +2411,12 @@ impl Graphs {
         };
         let mk2 = || {
             let p = dir.join("tier2.onnx");
-            let cache_name = if hs_slots > 0 {
-                format!("tier2_cg_u{hs_slots}.trt_cache")
+            let stem = if hs_slots > 0 {
+                format!("tier2_cg_u{hs_slots}")
             } else {
-                "tier2_cg.trt_cache".to_string()
+                "tier2_cg".to_string()
             };
+            let cache_name = trt_cache_name(&stem, sparse_planes);
             let cache = dir.join(cache_name).to_string_lossy().into_owned();
             let (u_min, u_opt, u_max) = if hs_slots > 0 {
                 (hs_slots, hs_slots, hs_slots)
@@ -2469,7 +2501,7 @@ impl Graphs {
                 h: h.data_ptr_mut() as usize,
                 ..Default::default()
             };
-            cuda.h2d(dev.ridx, &vec![SPARSE_DIM as i32; b * MAX_ACTIVE])?;
+            cuda.h2d(dev.ridx, &vec![pad; b * MAX_ACTIVE])?;
             cuda.h2d(dev.rscal, &vec![0f32; b * N_SCALARS])?;
             cuda.sync()?;
             let mut bind = sess.create_binding().map_err(e)?;
@@ -2529,7 +2561,7 @@ impl Graphs {
                 ..Default::default()
             };
             cuda.h2d(dev.hidx, &vec![0i32; b])?;
-            cuda.h2d(dev.nidx, &vec![SPARSE_DIM as i32; b * MAX_ACTIVE])?;
+            cuda.h2d(dev.nidx, &vec![pad; b * MAX_ACTIVE])?;
             cuda.h2d(dev.nscal, &vec![0f32; b * N_SCALARS])?;
             cuda.h2d(dev.kid, &vec![0i32; t])?;
             cuda.sync()?;
@@ -3397,6 +3429,7 @@ struct ModelMeta {
     prior_temp: f32,
     lview: bool,
     lview_v2: bool,
+    sparse_planes: usize,
 }
 
 fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
@@ -3421,6 +3454,16 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
             .and_then(|m| m["lview"].as_bool())
             .unwrap_or(false)
         || lview_v2;
+    let sparse_planes = meta["sparse_planes"]
+        .as_u64()
+        .or_else(|| full_meta.as_ref().and_then(|m| m["sparse_planes"].as_u64()))
+        .map(|v| v as usize)
+        .unwrap_or(DEFAULT_SPARSE_PLANES);
+    ensure!(
+        sparse_planes > 0 && sparse_planes <= SPARSE_PLANES,
+        "unsupported sparse_planes {sparse_planes} in {} (supported: 1..={SPARSE_PLANES})",
+        dir.display()
+    );
     Ok(ModelMeta {
         c_trunk,
         gather,
@@ -3428,6 +3471,7 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
         prior_temp,
         lview,
         lview_v2,
+        sparse_planes,
     })
 }
 
@@ -3467,6 +3511,7 @@ thread_local! {
     static PREP_SCRATCH: RefCell<PrepareScratch> = RefCell::new(PrepareScratch::default());
 }
 
+#[cfg(test)]
 fn prepare_batch(
     reqs: &[ExpandReq],
     states: &[&StepState],
@@ -3476,6 +3521,30 @@ fn prepare_batch(
     value_prior_tau: f32,
     cache: Option<&T2Cache>,
 ) -> PreparedBatch {
+    prepare_batch_with_planes(
+        reqs,
+        states,
+        state_trunks,
+        lv,
+        lv2,
+        SPARSE_PLANES,
+        value_prior_tau,
+        cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_batch_with_planes(
+    reqs: &[ExpandReq],
+    states: &[&StepState],
+    state_trunks: &[bool],
+    lv: bool,
+    lv2: bool,
+    sparse_planes: usize,
+    value_prior_tau: f32,
+    cache: Option<&T2Cache>,
+) -> PreparedBatch {
+    let pad = (sparse_planes * CELLS) as i32;
     let BatchBundle {
         batch: mut b,
         out,
@@ -3513,9 +3582,9 @@ fn prepare_batch(
 
         for &i in &live_trunk {
             if lv {
-                push_lview_with(states[i], lv2, &mut ps.act, &mut b.ridx, &mut b.rscal);
+                push_lview_with(states[i], lv2, pad, &mut ps.act, &mut b.ridx, &mut b.rscal);
             } else {
-                push_view_with(&states[i].view(), &mut ps.act, &mut b.ridx, &mut b.rscal);
+                push_view_with(&states[i].view(), pad, &mut ps.act, &mut b.ridx, &mut b.rscal);
             }
             b.n1 += 1;
         }
@@ -3609,11 +3678,12 @@ fn prepare_batch(
                                         &mut ps.root_act,
                                         &mut rsc,
                                     );
-                                    push_act(&ps.root_act, &rsc, &mut b.ridx, &mut b.rscal);
+                                    push_act(&ps.root_act, &rsc, pad, &mut b.ridx, &mut b.rscal);
                                 } else {
                                     push_lview_with(
                                         r.root,
                                         lv2,
+                                        pad,
                                         &mut ps.root_act,
                                         &mut b.ridx,
                                         &mut b.rscal,
@@ -3622,6 +3692,7 @@ fn prepare_batch(
                             } else {
                                 push_view_with(
                                     &r.root.view(),
+                                    pad,
                                     &mut ps.root_act,
                                     &mut b.ridx,
                                     &mut b.rscal,
@@ -3635,14 +3706,14 @@ fn prepare_batch(
                 }
             };
             b.trunk.push(src);
-            push_act(&ps.act, &sc, &mut b.nidx, &mut b.nscal);
+            push_act(&ps.act, &sc, pad, &mut b.nidx, &mut b.nscal);
             b.kids_len.push((b.kids_flat.len() - kid_start) as u32);
         }
         for &i in &live_val_only {
             if lv {
-                push_lview_with(states[i], lv2, &mut ps.act, &mut b.ridx, &mut b.rscal);
+                push_lview_with(states[i], lv2, pad, &mut ps.act, &mut b.ridx, &mut b.rscal);
             } else {
-                push_view_with(&states[i].view(), &mut ps.act, &mut b.ridx, &mut b.rscal);
+                push_view_with(&states[i].view(), pad, &mut ps.act, &mut b.ridx, &mut b.rscal);
             }
             b.n1 += 1;
         }
@@ -3699,6 +3770,11 @@ impl OrtLatticeEval {
         self.lview_v2
     }
 
+    /// Number of sparse input planes expected by this loaded model (`25` legacy Step-1, `26` Step-2 water).
+    pub fn sparse_planes(&self) -> usize {
+        self.sparse_planes
+    }
+
     /// Override lattice.json's tier-2 prior settings: `temp` divides the
     /// prior head's logits (infinite: uniform priors within each variable),
     /// `value_tau` > 0 takes the kids' values over it instead.
@@ -3724,6 +3800,7 @@ impl OrtLatticeEval {
             prior_temp,
             lview,
             lview_v2,
+            sparse_planes,
         } = parse_model_meta(dir)?;
         let plain_cfg = PlainSessionCfg {
             dir: dir.to_path_buf(),
@@ -3731,6 +3808,7 @@ impl OrtLatticeEval {
             fp16,
             c,
             gather,
+            sparse_planes,
             build_mu: Arc::new(Mutex::new(())),
         };
         let use_graphs = ep == "trt" && gather && cuda_graph_on();
@@ -3743,8 +3821,14 @@ impl OrtLatticeEval {
             let (plain, graphs) = if use_graphs {
                 // CUDA graphs serve all tier-1 calls (chunked) and tier-2 calls;
                 // build plain TRT fallback sessions lazily only if ever needed.
-                let (gr, sh) =
-                    Graphs::build_shared(dir, fp16, c, n_runners, shared_hs.clone())?;
+                let (gr, sh) = Graphs::build_shared(
+                    dir,
+                    fp16,
+                    c,
+                    sparse_planes,
+                    n_runners,
+                    shared_hs.clone(),
+                )?;
                 if shared_hs.is_none() {
                     shared_hs = sh;
                 }
@@ -3764,6 +3848,7 @@ impl OrtLatticeEval {
             prior_temp,
             lview,
             lview_v2,
+            sparse_planes,
             cache: T2Cache::from_env(),
         })
     }
@@ -3806,12 +3891,13 @@ impl LatticeEval for OrtLatticeEval {
             hits,
             keys,
             computed,
-        } = prepare_batch(
+        } = prepare_batch_with_planes(
             reqs,
             states,
             state_trunks,
             self.lview,
             self.lview_v2,
+            self.sparse_planes,
             self.value_prior_tau,
             cache.as_deref(),
         );
@@ -3938,8 +4024,12 @@ mod tests {
     use std::thread::sleep;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
     use crate::game::MinionsState;
     use crate::lview::LV_SPAWN_SKIP;
+    use crate::map::generate_random_map;
     use crate::steps::Stage;
 
     fn run_batch_owned(
@@ -5527,6 +5617,7 @@ mod tests {
             prior_temp: 1.0,
             lview: true,
             lview_v2: false,
+            sparse_planes: DEFAULT_SPARSE_PLANES,
             cache: Some(Arc::new(T2Cache {
                 shards: (0..CACHE_SHARDS).map(|_| Mutex::default()).collect(),
                 cap: 1024,
@@ -5539,6 +5630,7 @@ mod tests {
             prior_temp: 1.0,
             lview: true,
             lview_v2: true,
+            sparse_planes: SPARSE_PLANES,
             cache: Some(Arc::new(T2Cache {
                 shards: (0..CACHE_SHARDS).map(|_| Mutex::default()).collect(),
                 cap: 1024,
@@ -6815,6 +6907,7 @@ mod tests {
             fp16: false,
             c: 96,
             gather: true,
+            sparse_planes: SPARSE_PLANES,
             build_mu: Arc::new(Mutex::new(())),
         };
         let mut plain = PlainSessions::lazy(cfg);
@@ -7514,5 +7607,118 @@ mod tests {
             4,
         );
         assert!(err2.is_err());
+    }
+
+    #[test]
+    fn water_sparse_planes_25_vs_26_meta_padding_and_trt_cache_names() {
+        // 1. TRT cache suffix isolation: 25-plane legacy keeps `.trt_cache`, 26-plane mandates `_p26.trt_cache`.
+        assert_eq!(trt_cache_name("tier1", 25), "tier1.trt_cache");
+        assert_eq!(trt_cache_name("tier2", 25), "tier2.trt_cache");
+        assert_eq!(trt_cache_name("tier1_cg", 25), "tier1_cg.trt_cache");
+        assert_eq!(
+            trt_cache_name("tier2_cg_u4096", 25),
+            "tier2_cg_u4096.trt_cache"
+        );
+        assert_eq!(trt_cache_name("tier1", 26), "tier1_p26.trt_cache");
+        assert_eq!(trt_cache_name("tier2", 26), "tier2_p26.trt_cache");
+        assert_eq!(trt_cache_name("tier1_cg", 26), "tier1_cg_p26.trt_cache");
+        assert_eq!(
+            trt_cache_name("tier2_cg_u4096", 26),
+            "tier2_cg_u4096_p26.trt_cache"
+        );
+
+        // 2. `parse_model_meta` defaults to 25 when absent, parses 26 from lattice.json or meta.json, and rejects invalid values.
+        let tmp = env::temp_dir().join(format!(
+            "lattice_ort_sparse_planes_test_{}",
+            process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let d_leg = tmp.join("leg25");
+        let d_lat26 = tmp.join("lat26");
+        let d_meta26 = tmp.join("meta26");
+        let d_bad = tmp.join("bad27");
+        for d in [&d_leg, &d_lat26, &d_meta26, &d_bad] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(
+            d_leg.join("lattice.json"),
+            r#"{"c_trunk":128,"trunk_gather":true,"lview":true,"lview_v2":true}"#,
+        )
+        .unwrap();
+        fs::write(
+            d_lat26.join("lattice.json"),
+            r#"{"c_trunk":128,"trunk_gather":true,"lview":true,"lview_v2":true,"sparse_planes":26}"#,
+        )
+        .unwrap();
+        fs::write(
+            d_meta26.join("lattice.json"),
+            r#"{"c_trunk":128,"trunk_gather":true,"lview":true}"#,
+        )
+        .unwrap();
+        fs::write(
+            d_meta26.join("meta.json"),
+            r#"{"lview_v2":true,"sparse_planes":26}"#,
+        )
+        .unwrap();
+        fs::write(
+            d_bad.join("lattice.json"),
+            r#"{"c_trunk":128,"sparse_planes":27}"#,
+        )
+        .unwrap();
+
+        assert_eq!(parse_model_meta(&d_leg).unwrap().sparse_planes, 25);
+        assert_eq!(parse_model_meta(&d_lat26).unwrap().sparse_planes, 26);
+        assert_eq!(parse_model_meta(&d_meta26).unwrap().sparse_planes, 26);
+        assert!(parse_model_meta(&d_bad).is_err());
+        let _ = fs::remove_dir_all(&tmp);
+
+        // 3. `prepare_batch_with_planes` on a 2-row water batch:
+        //    - 25-plane clamps plane-25 water indices to `25 * CELLS` while preserving exact `2 * MAX_ACTIVE` stride.
+        //    - 26-plane keeps all plane-25 water indices verbatim and pads trailing slots to `26 * CELLS`.
+        let mut rng = ChaCha8Rng::seed_from_u64(0x5A7E_0026);
+        let (gy1, w1) = generate_random_map(&mut rng, true);
+        let (gy2, w2) = generate_random_map(&mut rng, true);
+        assert_ne!(w1, 0);
+        assert_ne!(w2, 0);
+        let s1 = StepState::begin(&MinionsState::with_map_and_bid(3, gy1, w1), 1);
+        let s2 = StepState::begin(&MinionsState::with_map_and_bid(4, gy2, w2), 2);
+        let states = [&s1, &s2];
+
+        let pb25 = prepare_batch_with_planes(&[], &states, &[], true, true, 25, 0.0, None);
+        let pb26 = prepare_batch_with_planes(&[], &states, &[], true, true, 26, 0.0, None);
+
+        let pad25 = (25 * CELLS) as i32;
+        let pad26 = (26 * CELLS) as i32;
+        assert_eq!(pb25.batch.ridx.len(), 2 * MAX_ACTIVE);
+        assert_eq!(pb26.batch.ridx.len(), 2 * MAX_ACTIVE);
+        assert!(
+            pb25.batch.ridx.iter().all(|&x| (0..=pad25).contains(&x)),
+            "25-plane batch must never emit index > {pad25}"
+        );
+        assert!(
+            pb26.batch.ridx.iter().all(|&x| (0..=pad26).contains(&x)),
+            "26-plane batch must stay within 0..={pad26}"
+        );
+        for (row_i, w) in [w1, w2].iter().enumerate() {
+            let row25 = &pb25.batch.ridx[row_i * MAX_ACTIVE..(row_i + 1) * MAX_ACTIVE];
+            let row26 = &pb26.batch.ridx[row_i * MAX_ACTIVE..(row_i + 1) * MAX_ACTIVE];
+            let water_feats_26: usize = row26
+                .iter()
+                .filter(|&&x| x >= pad25 && x < pad26)
+                .count();
+            assert_eq!(
+                water_feats_26,
+                w.count_ones() as usize,
+                "26-plane row {row_i} must carry every water cell on plane 25"
+            );
+            // Non-water features in row25 and row26 must match position-for-position!
+            for j in 0..MAX_ACTIVE {
+                if row26[j] < pad25 {
+                    assert_eq!(row25[j], row26[j], "row {row_i} slot {j} drifted!");
+                } else {
+                    assert_eq!(row25[j], pad25, "row {row_i} slot {j} must clamp to pad25");
+                }
+            }
+        }
     }
 }

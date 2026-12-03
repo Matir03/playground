@@ -52,7 +52,7 @@
 use anyhow::{bail, Result};
 use playground_core::{Game, Outcome, Player, SearchOutcome, Solver};
 
-use crate::bitboard::{has, Bb, FULL};
+use crate::bitboard::{bit, cells, dilate, has, reachable, Bb, FULL};
 use crate::map::{
     self, cell_name, dist, rot, rot_bb, DEFAULT_GRAVEYARD_BB, NECRO_START, NUM_CELLS,
 };
@@ -607,8 +607,7 @@ impl MinionsState {
 
     /// [`Self::spawn_cells`] as a bitboard: the empty neighbours of `side`'s
     /// spawners that have not themselves spawned this turn.
-    pub fn spawn_bb(&self, side: u8) -> crate::bitboard::Bb {
-        use crate::bitboard::{bit, dilate};
+    pub fn spawn_bb(&self, side: u8) -> Bb {
         let (mut from, mut empty) = (0, 0);
         for (i, &c) in self.cells.iter().enumerate() {
             if c == 0 {
@@ -623,15 +622,33 @@ impl MinionsState {
         dilate(from) & empty
     }
 
+    /// Whether `unit` may legally be spawned on cell `at` (terrain check only:
+    /// non-flying units cannot spawn on water).
+    #[inline]
+    pub fn can_spawn_at(&self, unit: Unit, at: u8) -> bool {
+        !has(self.water, at) || unit.stats().flying
+    }
+
+    /// Spawnable empty cells for `side` filtered by `unit`'s terrain legality.
+    #[inline]
+    pub fn spawn_bb_for(&self, side: u8, unit: Unit) -> Bb {
+        let bb = self.spawn_bb(side);
+        if unit.stats().flying {
+            bb
+        } else {
+            bb & !self.water
+        }
+    }
+
     /// Cells a piece at `from` may move to: empty, and reachable within its
     /// speed through cells that are empty or friendly (or anything, if flying).
     pub fn move_targets(&self, from: u8) -> Vec<u8> {
-        crate::bitboard::cells(self.move_target_bb(from)).collect()
+        cells(self.move_target_bb(from)).collect()
     }
 
     /// [`Self::move_targets`] as a bitboard (no allocation; read it lowest
     /// cell first for the same order).
-    pub fn move_target_bb(&self, from: u8) -> crate::bitboard::Bb {
+    pub fn move_target_bb(&self, from: u8) -> Bb {
         let Some((side, _)) = self.piece_at(from) else {
             return 0;
         };
@@ -640,17 +657,17 @@ impl MinionsState {
 
     /// (2026-11-16) [`Self::move_target_bb`] before the empty-cell mask: the cells the unit's flood fill reaches
     /// (it changes only with the enemies, not when friends move).
-    pub fn move_reach_raw(&self, from: u8) -> crate::bitboard::Bb {
+    pub fn move_reach_raw(&self, from: u8) -> Bb {
         let Some((side, unit)) = self.piece_at(from) else {
             return 0;
         };
         let stats = unit.stats();
         let pass = if stats.flying {
-            crate::bitboard::FULL
+            FULL
         } else {
-            !self.side_bb(1 - side)
+            !(self.side_bb(1 - side) | self.water)
         };
-        crate::bitboard::reachable(crate::bitboard::bit(from), stats.speed, pass)
+        reachable(bit(from), stats.speed, pass)
     }
 
     /// [`Self::move_target_bb`] given the mover's enemies and the empty cells.
@@ -658,41 +675,36 @@ impl MinionsState {
     /// flying) -- the breadth-first search it replaced, three bitboard
     /// dilations at most.
     #[inline]
-    pub fn move_target_bb_in(
-        &self,
-        from: u8,
-        enemies: crate::bitboard::Bb,
-        empty: crate::bitboard::Bb,
-    ) -> crate::bitboard::Bb {
+    pub fn move_target_bb_in(&self, from: u8, enemies: Bb, empty: Bb) -> Bb {
         let Some((_, unit)) = self.piece_at(from) else {
             return 0;
         };
         let stats = unit.stats();
         let pass = if stats.flying {
-            crate::bitboard::FULL
+            FULL
         } else {
-            !enemies
+            !(enemies | self.water)
         };
-        crate::bitboard::reachable(crate::bitboard::bit(from), stats.speed, pass) & empty
+        reachable(bit(from), stats.speed, pass) & empty
     }
 
     /// For each of `side`'s units free to move: the cells of the *other* such
     /// units it can reach within its speed (the edges of a cyclic move).
-    pub fn cycle_edges(&self, side: u8) -> Vec<(u8, crate::bitboard::Bb)> {
+    pub fn cycle_edges(&self, side: u8) -> Vec<(u8, Bb)> {
         let enemies = self.side_bb(1 - side);
-        let movable: crate::bitboard::Bb = crate::bitboard::cells(self.side_bb(side))
+        let movable: Bb = cells(self.side_bb(side))
             .filter(|&i| self.can_move_piece(i))
-            .fold(0, |b, i| b | crate::bitboard::bit(i));
-        crate::bitboard::cells(movable)
+            .fold(0, |b, i| b | bit(i));
+        cells(movable)
             .map(|i| {
                 let st = self.piece_at(i).expect("own unit").1.stats();
                 let pass = if st.flying {
-                    crate::bitboard::FULL
+                    FULL
                 } else {
-                    !enemies
+                    !(enemies | self.water)
                 };
-                let r = crate::bitboard::reachable(crate::bitboard::bit(i), st.speed, pass);
-                (i, r & movable & !crate::bitboard::bit(i))
+                let r = reachable(bit(i), st.speed, pass);
+                (i, r & movable & !bit(i))
             })
             .collect()
     }
@@ -725,12 +737,11 @@ impl MinionsState {
     /// (phase aside): 2..=[`MAX_CYCLE`] distinct cells, each holding a unit of
     /// the mover's that is free to move and reaches the next cell.
     pub fn cycle_ok(&self, cyc: &[u8]) -> bool {
-        use crate::bitboard::{bit, has, reachable, FULL};
         let n = cyc.len();
         if !(2..=MAX_CYCLE).contains(&n) {
             return false;
         }
-        let mut seen: crate::bitboard::Bb = 0;
+        let mut seen: Bb = 0;
         let enemies = self.side_bb(1 - self.side);
         for i in 0..n {
             let (c, to) = (cyc[i], cyc[(i + 1) % n]);
@@ -745,7 +756,11 @@ impl MinionsState {
                 return false;
             }
             let st = unit.stats();
-            let pass = if st.flying { FULL } else { !enemies };
+            let pass = if st.flying {
+                FULL
+            } else {
+                !(enemies | self.water)
+            };
             if !has(reachable(bit(c), st.speed, pass), to) {
                 return false;
             }
@@ -1164,8 +1179,8 @@ impl Game for Minions {
                     out.push(MinionsMove::Buy(unit));
                 }
             }
-            let cells = state.spawn_cells(side);
-            if !cells.is_empty() {
+            let all_spawn = state.spawn_bb(side);
+            if all_spawn != 0 {
                 for unit in BUYABLE {
                     let slot = unit
                         .reinforcement_slot()
@@ -1173,7 +1188,12 @@ impl Game for Minions {
                     if state.reinforcements[side as usize][slot] == 0 {
                         continue;
                     }
-                    for &at in &cells {
+                    let allowed = if unit.stats().flying {
+                        all_spawn
+                    } else {
+                        all_spawn & !state.water
+                    };
+                    for at in cells(allowed) {
                         out.push(MinionsMove::Spawn { unit, at });
                     }
                 }
@@ -1364,14 +1384,18 @@ impl Game for Minions {
             if s.graveyards & s.water != 0 {
                 bail!("minions state: graveyards and water masks overlap");
             }
-            if s.water != 0 {
-                bail!("minions state: water tiles are not supported in Step 1");
-            }
         }
 
         for (i, &c) in s.cells.iter().enumerate() {
             if c as usize > 2 * NUM_UNITS {
                 bail!("minions state: bad cell byte {c} at {}", cell_name(i as u8));
+            }
+            if c != 0 && has(s.water, i as u8) && !cell_unit(c).stats().flying {
+                bail!(
+                    "minions state: non-flying unit {:?} on water cell {}",
+                    cell_unit(c),
+                    cell_name(i as u8)
+                );
             }
         }
         if s.side > 1 || s.phase > PHASE_SPAWN || s.winner > 3 {
@@ -2288,6 +2312,9 @@ mod move_targets_bench {
                     if n == NO_CELL || steps[n as usize] != u8::MAX {
                         continue;
                     }
+                    if !flying && has(st.water, n) {
+                        continue;
+                    }
                     let occ = st.cells[n as usize];
                     if occ != 0 && !flying && cell_side(occ) != side {
                         continue;
@@ -2595,16 +2622,37 @@ mod rmap_state_tests {
             .copy_from_slice(&bit(first_gy).to_le_bytes());
         assert!(Minions::decode_state(&overlap).is_err());
 
-        // 4. Valid non-overlapping water rejected in Step 1.
-        let free = cells(FULL & !DEFAULT_GRAVEYARD_BB).next().unwrap();
-        let mut step1_water = good.clone();
-        step1_water[LEGACY_STATE_BYTES + 16..LEGACY_STATE_BYTES + 32]
-            .copy_from_slice(&bit(free).to_le_bytes());
-        let err = Minions::decode_state(&step1_water).unwrap_err();
-        assert!(
-            err.to_string().contains("water"),
-            "expected clear water error, got: {err}"
-        );
+        // 4. Valid non-overlapping water decodes cleanly (empty or with a flyer),
+        //    whereas a non-flying unit on water is rejected.
+        let free = cells(FULL & !DEFAULT_GRAVEYARD_BB & !base.side_bb(0) & !base.side_bb(1))
+            .next()
+            .unwrap();
+        let mut water_state = base.clone();
+        water_state.water = bit(free);
+        let enc_water = Minions::encode_state(&water_state);
+        let dec_water = Minions::decode_state(&enc_water).expect("empty water should decode");
+        assert_eq!(dec_water, water_state);
+
+        // Flying unit (Skeleton, Ghost) on water decodes cleanly.
+        for flyer in [Unit::Skeleton, Unit::Ghost] {
+            let mut flying_water = water_state.clone();
+            flying_water.cells[free as usize] = 1 + flyer as u8;
+            let enc = Minions::encode_state(&flying_water);
+            let dec = Minions::decode_state(&enc).expect("flyer on water should decode");
+            assert_eq!(dec, flying_water);
+        }
+
+        // Non-flying unit (Zombie, Serpent, Warg, Necromancer) on water is rejected.
+        for ground in [Unit::Necromancer, Unit::Zombie, Unit::Serpent, Unit::Warg] {
+            let mut bad_ground = water_state.clone();
+            bad_ground.cells[free as usize] = 1 + ground as u8;
+            let enc = Minions::encode_state(&bad_ground);
+            let err = Minions::decode_state(&enc).unwrap_err();
+            assert!(
+                err.to_string().contains("non-flying"),
+                "expected non-flying water error for {ground:?}, got: {err}"
+            );
+        }
     }
 
     #[test]
@@ -2693,5 +2741,150 @@ mod rmap_state_tests {
             let r_end = Minions::apply(&r, &MinionsMove::EndPhase);
             assert_eq!(s_end.rotated(), r_end);
         }
+    }
+}
+
+#[cfg(test)]
+mod water_tests {
+    use playground_core::Game;
+
+    use super::{Minions, MinionsMove, MinionsState, PHASE_ATTACK, PHASE_SPAWN};
+    use crate::bitboard::{bit, has};
+    use crate::map::{idx, NEIGHBORS, NO_CELL};
+    use crate::solver::greedy_move;
+    use crate::units::{Unit, BUYABLE, NUM_UNITS};
+
+    fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
+        s.cells[c as usize] = 1 + u as u8 + NUM_UNITS as u8 * side;
+    }
+
+    #[test]
+    fn water_move_cycle_attack_spawn_and_greedy_rules() {
+        // Use a small center patch valid on both 7x7 and 10x10.
+        let mut s = MinionsState::with_bid(0);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.graveyards = 0;
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(6, 6);
+        let c_land = idx(3, 3);
+        let c_water = idx(4, 3); // adjacent to (3,3)
+        let c_beyond = idx(5, 3); // adjacent to (4,3), dist 2 from (3,3)
+        // Wall off all neighbors of (3,3) except one land hex so ground cannot detour around c_water.
+        let mut water = bit(c_water);
+        for &nb in &NEIGHBORS[c_land as usize] {
+            if nb != NO_CELL && nb != c_water {
+                water |= bit(nb);
+            }
+        }
+        s.water = water;
+        put(&mut s, c_n0, 0, Unit::Necromancer);
+        put(&mut s, c_n1, 1, Unit::Necromancer);
+
+        // 1. Ground units (Z, R, W) surrounded by water cannot move anywhere; flyers (K, G) can enter & traverse water.
+        for ground in [Unit::Zombie, Unit::Serpent, Unit::Warg] {
+            let mut st = s.clone();
+            put(&mut st, c_land, 0, ground);
+            assert!(
+                st.move_targets(c_land).is_empty(),
+                "ground unit {ground:?} must not enter water"
+            );
+            assert_eq!(st.move_reach_raw(c_land), bit(c_land));
+        }
+        for flyer in [Unit::Skeleton, Unit::Ghost] {
+            let mut st = s.clone();
+            put(&mut st, c_land, 0, flyer);
+            let tgts = st.move_targets(c_land);
+            assert!(tgts.contains(&c_water), "flyer {flyer:?} must enter water");
+        }
+
+        // 2. Speed-3 Warg detours around a single water hex (cannot step onto or straight through it).
+        let mut detour = s.clone();
+        detour.water = bit(c_water);
+        put(&mut detour, c_land, 0, Unit::Warg);
+        let warg_tgts = detour.move_targets(c_land);
+        assert!(!warg_tgts.contains(&c_water));
+        assert!(warg_tgts.contains(&c_beyond));
+
+        // 3. Cyclic swap: ground CANNOT swap with flyer on water; two flyers CAN swap across water.
+        let mut swap_bad = s.clone();
+        swap_bad.water = bit(c_water);
+        put(&mut swap_bad, c_land, 0, Unit::Zombie);
+        put(&mut swap_bad, c_water, 0, Unit::Ghost);
+        assert!(!swap_bad.cycle_ok(&[c_land, c_water]));
+        let mut cycs = Vec::new();
+        swap_bad.push_short_cycles(&mut cycs);
+        assert!(cycs.is_empty());
+
+        let mut swap_ok = s.clone();
+        swap_ok.water = bit(c_water);
+        put(&mut swap_ok, c_land, 0, Unit::Skeleton);
+        put(&mut swap_ok, c_water, 0, Unit::Ghost);
+        assert!(swap_ok.cycle_ok(&[c_land, c_water]));
+        let mut cycs_ok = Vec::new();
+        swap_ok.push_short_cycles(&mut cycs_ok);
+        assert!(cycs_ok.contains(&MinionsMove::cycle(&[c_land, c_water])));
+
+        // 4. Attacks completely ignore water: ground on land CAN attack enemy flyer on water, and vice versa.
+        let mut atk = s.clone();
+        atk.water = bit(c_water);
+        put(&mut atk, c_land, 0, Unit::Serpent);
+        put(&mut atk, c_water, 1, Unit::Skeleton);
+        assert!(atk.attack_targets(c_land).contains(&c_water));
+        assert!(Minions::is_legal(
+            &atk,
+            &MinionsMove::Attack {
+                from: c_land,
+                to: c_water,
+            }
+        ));
+        let after = Minions::apply(
+            &atk,
+            &MinionsMove::Attack {
+                from: c_land,
+                to: c_water,
+            },
+        );
+        assert_eq!(after.cells[c_water as usize], 0, "Serpent (3 dmg) kills 2-HP Skeleton on water");
+
+        // 5. Spawning on water is flyer-only (`K, G`), and `greedy_move` never buys ground units when only water spawn hexes exist.
+        let mut sp = s.clone();
+        sp.phase = PHASE_SPAWN;
+        sp.money = [10, 0];
+        // Surround our Necromancer at c_n0 with water so EVERY spawn hex of side 0 is water!
+        let mut sp_water = 0u128;
+        for &nb in &NEIGHBORS[c_n0 as usize] {
+            if nb != NO_CELL {
+                sp_water |= bit(nb);
+            }
+        }
+        sp.water = sp_water;
+        sp.reinforcements[0] = [1; BUYABLE.len()];
+        let legal = Minions::legal_moves(&sp);
+        for &u in &BUYABLE {
+            let has_spawn = legal
+                .iter()
+                .any(|m| matches!(m, MinionsMove::Spawn { unit, at } if *unit == u && has(sp_water, *at)));
+            assert_eq!(
+                has_spawn,
+                u.stats().flying,
+                "water spawn legality mismatch for {u:?}"
+            );
+        }
+
+        // Greedy bot with $2 (only Zombie affordable) and water-only spawn hexes must NOT buy Zombie!
+        let mut greedy_st = sp.clone();
+        greedy_st.reinforcements[0] = [0; BUYABLE.len()];
+        greedy_st.money = [2, 0];
+        let mv = greedy_move(&greedy_st).best_move;
+        assert_eq!(
+            mv,
+            MinionsMove::EndPhase,
+            "greedy_move must not buy unspawnable ground Zombie on water-only spawn hexes, got {mv:?}"
+        );
     }
 }
