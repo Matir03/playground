@@ -82,7 +82,7 @@ if [ -z "$START" ]; then
 fi
 gen=$START
 POOL=$D/openings.bin
-pool_size() {  # Exact opening count using the u32 record size in MOPN header bytes 4..8 (235B on 10x10, 133B on 7x7).
+pool_size() {  # Exact opening count using the u32 record size in MOPN header bytes 4..8 (267B/235B on 10x10, 165B/133B on 7x7).
   [ -f "$POOL" ] || { echo 0; return; }
   python3 -c '
 import os, struct, sys

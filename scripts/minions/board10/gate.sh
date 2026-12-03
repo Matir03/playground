@@ -6,6 +6,7 @@
 # logged to explorer/featured<g>.jsonl; the rest go to explorer/gate<g>.jsonl.
 # Needs BIN and VP (cycle.sh passes them); promotes at GATE_MIN (0.50) and
 # resets the chain at RESET_MIN (0 = off).
+# Optional: set RANDOM_MAPS=1 to evaluate on fresh seeded paired random maps (--random-maps).
 D=data/models/minions/board10
 S7=scripts/minions/lattice537
 export MINIONS_N=10
@@ -31,6 +32,11 @@ fi
 T=${GATE_TIMEOUT:-21600}
 FP=${FEATURED_PAIRS:-2}
 GP=${GATE_PAIRS:-32}
+RANDOM_MAPS="${RANDOM_MAPS:-0}"
+OPEN_ARGS=(--opening-turns 2 --even-bid)
+if [ "$RANDOM_MAPS" = 1 ]; then
+  OPEN_ARGS+=(--random-maps)
+fi
 mkdir -p "$D/explorer"
 t0=$(date +%s)
 match() {  # match <pairs> <seed> <secs> <log_path> <extra args...>: prints "A score" line
@@ -41,7 +47,7 @@ match() {  # match <pairs> <seed> <secs> <log_path> <extra args...>: prints "A s
     timeout "$secs" python3 "$S7/chunked_match.py" "$BIN" steps-match \
     --a "${VP}$D/nets/gen$g" --b "${VP}$D/nets/gen$c" \
     --pairs "$n" --n1 "${EVAL_N1:-800}" --threads "${GATE_THREADS:-32}" \
-    --seed "$s" --opening-turns 2 --even-bid "$@" > "$logf" 2>&1
+    --seed "$s" "${OPEN_ARGS[@]}" "$@" > "$logf" 2>&1
   grep '^A score' "$logf"
 }
 fl=""
