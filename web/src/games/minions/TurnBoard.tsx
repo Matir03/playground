@@ -72,11 +72,11 @@ export function UnitIcon({ unit, color, size = 16 }: { unit: number; color: stri
     <svg
       width={size}
       height={size}
-      viewBox="-13 -13 26 26"
+      viewBox="-12 -12 24 24"
       aria-hidden
       style={{ display: "inline-block", verticalAlign: "middle", flex: "0 0 auto" }}
     >
-      <UnitGlyph unit={unit} color={color} variant="mono" scale={1} />
+      <UnitGlyph unit={unit} color={color} cutout="#181c24" scale={1} />
     </svg>
   );
 }
@@ -128,8 +128,7 @@ export const Piece = memo(function Piece({
   const tileR = Math.max(8, r - 2.6);
   const s = tileR / 18.4;
   const hexH = tileR * Math.sqrt(3) * 0.5;
-  const tilePath = roundedHexPath(tileR, 2.0 * s);
-  const innerPath = roundedHexPath(tileR - 1.7 * s, 1.5 * s);
+  const tilePath = roundedHexPath(tileR, 1.8 * s);
   const outerPath = roundedHexPath(tileR + 1.6 * s, 2.2 * s);
 
   const pipR = def.defense > 4 ? 1.15 * s : 1.45 * s;
@@ -142,15 +141,14 @@ export const Piece = memo(function Piece({
       ? "#f87171"
       : movedOnly
         ? "#38bdf8"
-        : def.necromancer
-          ? "#ffffff"
-          : "rgba(15,20,28,0.65)";
-  const ringWidth = exhausted || attacked || movedOnly ? 2.0 * s : def.necromancer ? 2.1 * s : 1.05 * s;
+        : "rgba(15,20,28,0.45)";
+  const ringWidth = exhausted || attacked || movedOnly ? 1.9 * s : 0.9 * s;
   const ringDash = exhausted ? "2.2 2.2" : attacked ? "3.6 2" : movedOnly ? "4.8 2.2" : undefined;
 
-  const glyphScale = (showStats ? (unit === 3 ? 0.84 : 0.88) : dmg > 0 && def.defense > 1 ? 1.02 : 1.08) * s;
-  const glyphX = (showStats && unit === 3 ? 0.8 : 0) * s;
-  const glyphY = (showStats ? (def.cost > 0 ? 0.3 : -2.1) : dmg > 0 && def.defense > 1 ? -1.4 : 0) * s;
+  const tileFill = SIDE_FILL[side];
+  const glyphInk = SIDE_INK[side];
+  const glyphScale = (showStats ? 0.84 : dmg > 0 && def.defense > 1 ? 0.98 : 1.04) * s;
+  const glyphY = (showStats ? (def.cost > 0 ? 0.0 : -1.8) : dmg > 0 && def.defense > 1 ? -1.4 : 0) * s;
   const showLethal = !!def.necromancer && lethal;
 
   return (
@@ -165,25 +163,17 @@ export const Piece = memo(function Piece({
         {/* Flat-top hex token body */}
         <path
           d={tilePath}
-          fill={SIDE_FILL[side]}
+          fill={tileFill}
           stroke={ringStroke}
           strokeWidth={ringWidth}
           strokeDasharray={ringDash}
           strokeLinejoin="round"
         />
-        {/* Subtle inner bevel highlight for tactile token feel */}
-        <path
-          d={innerPath}
-          fill="none"
-          stroke={def.necromancer && (exhausted || attacked || movedOnly) ? "#ffffff" : "rgba(255,255,255,0.28)"}
-          strokeWidth={def.necromancer && (exhausted || attacked || movedOnly) ? 1.2 * s : 0.7 * s}
-          opacity={def.necromancer && (exhausted || attacked || movedOnly) ? 0.9 : 0.75}
-        />
 
-        {/* Unit artwork clipped cleanly to the hex token */}
+        {/* Minimal single-color unit icon & flush physical-token stat bands clipped to hex */}
         <g clipPath={`url(#${clipId})`}>
-          <UnitGlyph unit={unit} variant="tile" scale={glyphScale} x={glyphX} y={glyphY} />
-          {showStats && <HexStatsOverlay def={def} dmg={dmg} hp={hp} tileR={tileR} />}
+          <UnitGlyph unit={unit} color={glyphInk} cutout={tileFill} scale={glyphScale} y={glyphY} />
+          {showStats && <HexStatsOverlay def={def} tileR={tileR} />}
         </g>
 
         {/* Damage pips when stats overlay is hidden */}
