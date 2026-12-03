@@ -2787,7 +2787,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
                   type="button"
                   {...pill(showStats)}
                   onClick={() => setShowStats((v) => !v)}
-                  title="overlay speed and attack/defense stats on units (i)"
+                  title="overlay physical-token stats (cost/rebate, speed, spawn, attack/defense) on units (i)"
                 >
                   Stats{kbdHint("i")}
                 </button>
@@ -3687,7 +3687,7 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
                 />
               )}
               {p.stagedCells.has(i) && (
-                <circle r={spec.R - 6} fill="none" stroke={SPAWN} strokeWidth={2} strokeDasharray="3 2.5" opacity={0.95} />
+                <polygon points={spec.hexPoints} transform="scale(0.95)" fill="none" stroke={SPAWN} strokeWidth={2} strokeDasharray="3 2.5" opacity={0.95} />
               )}
               {isMove && <circle r={5} fill="rgba(120,220,140,0.9)" />}
               {ringAt >= 0 && (
