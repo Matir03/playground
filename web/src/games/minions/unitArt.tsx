@@ -67,15 +67,21 @@ export function UnitGlyph({
     x !== 0 || y !== 0 || scale !== 1 ? `translate(${x},${y}) scale(${scale})` : undefined;
 
   switch (unit) {
-    case 0: // Necromancer — sharpened N5: rounded faceless hood, long drooping oversized sleeves & crisp vertical robe slit
+    case 0: // Necromancer — clean icon-like asymmetric-arm N5 silhouette + full-pole blank banner clear of head
       return (
         <g transform={tf} fill={color}>
-          {/* Smooth rounded hood sweeping into long sharp-cuffed drooping sleeves & crisp flared robe */}
-          <path d="M0,-10.2 C2.7,-10.2 4.2,-8.0 4.0,-5.0 C7.6,-4.8 10.8,-3.6 12.8,-1.0 C12.0,2.2 10.4,4.4 8.2,5.6 C7.2,3.4 5.8,1.6 4.4,0.8 L6.8,9.4 L-6.8,9.4 L-4.4,0.8 C-5.8,1.6 -7.2,3.4 -8.2,5.6 C-10.4,4.4 -12.0,2.2 -12.8,-1.0 C-10.8,-3.6 -7.6,-4.8 -4.0,-5.0 C-4.2,-8.0 -2.7,-10.2 0,-10.2 Z" />
-          {/* Smooth rounded faceless oval void (no eyes) */}
-          <ellipse cx={0} cy={-6.4} rx={1.95} ry={2.4} fill={cutout} />
-          {/* Crisp tapered vertical robe slit */}
-          <path d="M-1.15,-2.8 L1.15,-2.8 L0.55,6.6 L0,8.6 L-0.55,6.6 Z" fill={cutout} />
+          {/* Full-height banner pole extending to the floor behind left sleeve, banner fully clear of hood */}
+          <line x1={-6.4} y1={-12.4} x2={-6.4} y2={9.8} stroke={color} strokeWidth={1.3} strokeLinecap="round" />
+          <line x1={-9.2} y1={-11.8} x2={-3.6} y2={-11.8} stroke={color} strokeWidth={1.3} strokeLinecap="round" />
+          <rect x={-8.6} y={-11.6} width={4.4} height={6.4} rx={0.45} fill={cutout} stroke={color} strokeWidth={1.15} />
+          {/* Smooth rounded faceless hood + A5 asymmetric sleeves (left raised, right sweeping low) + flared robe */}
+          <g transform="translate(1.2,0)">
+            <path d="M0,-8.6 C2.6,-8.6 4.0,-6.6 3.8,-3.6 C7.0,-3.2 9.6,-1.8 11.4,0.8 C10.6,3.4 9.2,5.2 7.2,6.0 C6.2,4.0 5.2,2.4 4.0,1.8 L6.2,9.8 L-6.2,9.8 L-4.0,1.6 C-5.2,1.8 -6.4,2.4 -7.6,3.2 C-9.4,1.4 -10.8,-1.0 -11.4,-4.0 C-9.2,-4.4 -6.6,-4.2 -3.8,-3.6 C-4.0,-6.6 -2.6,-8.6 0,-8.6 Z" />
+            {/* Smooth rounded faceless oval void (no eyes) */}
+            <ellipse cx={0} cy={-5.0} rx={1.9} ry={2.25} fill={cutout} />
+            {/* Crisp tapered vertical robe slit */}
+            <path d="M-1.1,-1.5 L1.1,-1.5 L0.55,6.8 L0,8.8 L-0.55,6.8 Z" fill={cutout} />
+          </g>
         </g>
       );
 

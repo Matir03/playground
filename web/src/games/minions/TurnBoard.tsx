@@ -147,8 +147,8 @@ export const Piece = memo(function Piece({
 
   const tileFill = SIDE_FILL[side];
   const glyphInk = SIDE_INK[side];
-  const glyphScale = (showStats ? 0.84 : dmg > 0 && def.defense > 1 ? 0.98 : 1.04) * s;
-  const glyphY = (showStats ? (def.cost > 0 ? 0.0 : -1.8) : dmg > 0 && def.defense > 1 ? -1.4 : 0) * s;
+  const glyphScale = (showStats ? (unit === 0 ? 0.80 : 0.84) : dmg > 0 && def.defense > 1 ? 0.98 : unit === 0 ? 0.98 : 1.04) * s;
+  const glyphY = (showStats ? (def.cost > 0 ? 0.0 : -1.2) : dmg > 0 && def.defense > 1 ? -1.4 : unit === 0 ? 0.8 : 0) * s;
   const showLethal = !!def.necromancer && lethal;
 
   return (
