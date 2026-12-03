@@ -75,9 +75,12 @@ SLOTS = 37
 # The lattice view (lview.rs, `--lview`): original position plus decisions,
 # and per-cell output slots in separate ranges per kind of variable.
 LV_FATE_OFF, LV_MOVE_OFF, LV_SPAWN_OFF, LV_SLOTS = 0, 3, 40, 46
-# lview.rs: LV_FATE = 13 (planes 13=TARGET_STAY, 14=TARGET_KILL, 15=TARGET_UNSUMMON; LV_DECIDED = 16).
+# lview.rs: LV_GRAVE = 12, LV_FATE = 13 (planes 13=TARGET_STAY, 14=TARGET_KILL, 15=TARGET_UNSUMMON; LV_DECIDED = 16), LV_WATER = 25.
+LV_GRAVE = 12
 LV_FATE = 13
 LV_FATE_PLANES = 3
+LV_WATER = 25
+LEGACY_SPARSE_PLANES = 25
 
 
 def parse_stage_weights(spec):
@@ -448,11 +451,14 @@ def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False):
 
 
 # The trunk's input is a full-turn position only (2026-10-04, the user's
-# call): unit and graveyard planes (steps.rs P_UNITS..P_GRAVE) and the
+# call): unit and graveyard planes (steps.rs P_UNITS..P_GRAVE, 0..13), plus
+# water (plane 25, LV_WATER, inserted at PosNet plane idx 13), and the
 # position scalars (money, reinforcements, turns left: scalars 0..12), plus
 # one constant plane. Decision planes and stage flags -- partial turns --
 # are not part of it; they reach tier 2 only, on top of the trunk.
-POS_PLANES = 13
+POS_BOARD_PLANES = 13
+POS_PLANES = 14
+LEGACY_POS_PLANES = 13
 POS_SCALARS = 13
 P_NEXT = 16
 HEX_PLANES_COUNT = 3
@@ -637,7 +643,8 @@ class PosNet(ResNet):
 
     def inputs(self, x):
         b = x.shape[0]
-        planes = x[:, :SPARSE_DIM].reshape(b, SPARSE_PLANES, N, N)[:, :POS_PLANES]
+        all_p = x[:, :SPARSE_DIM].reshape(b, SPARSE_PLANES, N, N)
+        planes = torch.cat([all_p[:, :POS_BOARD_PLANES], all_p[:, LV_WATER : LV_WATER + 1]], 1)
         sc = x[:, SPARSE_DIM : SPARSE_DIM + POS_SCALARS].reshape(b, POS_SCALARS, 1, 1).expand(b, POS_SCALARS, N, N)
         parts = [planes, sc, torch.ones(b, 1, N, N, device=x.device, dtype=x.dtype)]
         if self.hex_planes:
@@ -651,31 +658,102 @@ class PosNet(ResNet):
         return self.head(h)
 
 
+def widen_pos_stem_weight(w):
+    """Widen a legacy 25-plane PosNet stem.0.weight (27 or 30 in_ch) to 26-plane (28 or 31)
+    by inserting an exact 0.0 water channel at dim-1 index POS_BOARD_PLANES (13)."""
+    legacy_in = (
+        LEGACY_POS_PLANES + POS_SCALARS + 1,
+        LEGACY_POS_PLANES + POS_SCALARS + 1 + HEX_PLANES_COUNT,
+    )
+    if w.shape[1] not in legacy_in:
+        return w, False
+    z = torch.zeros((w.shape[0], 1, w.shape[2], w.shape[3]), dtype=w.dtype, device=w.device)
+    return torch.cat([w[:, :POS_BOARD_PLANES], z, w[:, POS_BOARD_PLANES:]], 1), True
+
+
+def widen_resnet_stem_weight(w):
+    """Widen a legacy 25-plane ResNet stem.0.weight (41 in_ch) to 26-plane (42)
+    by inserting an exact 0.0 water channel at dim-1 index LV_WATER (25)."""
+    if w.shape[1] != LEGACY_SPARSE_PLANES + N_SCALARS:
+        return w, False
+    z = torch.zeros((w.shape[0], 1, w.shape[2], w.shape[3]), dtype=w.dtype, device=w.device)
+    return torch.cat([w[:, :LV_WATER], z, w[:, LV_WATER:]], 1), True
+
+
+def widen_t2_inp_weight(w, c_trunk):
+    """Widen a legacy 25-plane T2Net inp.0.weight (c_trunk + 25 + 16) to 26-plane (c_trunk + 26 + 16)
+    by inserting an exact 0.0 water channel at dim-1 index c_trunk + LV_WATER (c_trunk + 25)."""
+    if w.shape[1] != c_trunk + LEGACY_SPARSE_PLANES + N_SCALARS:
+        return w, False
+    idx = c_trunk + LV_WATER
+    z = torch.zeros((w.shape[0], 1, w.shape[2], w.shape[3]), dtype=w.dtype, device=w.device)
+    return torch.cat([w[:, :idx], z, w[:, idx:]], 1), True
+
+
 def pos_from_res(sd):
     """A steps ResNet's weights for a PosNet: the stem keeps the position
-    channels, and the constant plane takes the turn-start stage flag
-    (fates, scalar 13), so turn starts read as before but for the `next`
-    marker, which is dropped."""
+    channels (0..13 plus water plane 25 at idx 13), and the constant plane
+    takes the turn-start stage flag (fates, scalar 13), so turn starts read
+    as before but for the `next` marker, which is dropped. Also auto-widens
+    legacy 25-plane PosNet (27/30 ch) and ResNet (41 ch) stems."""
     w = sd["stem.0.weight"]
     if w.shape[1] in (POS_PLANES + POS_SCALARS + 1, POS_PLANES + POS_SCALARS + 1 + HEX_PLANES_COUNT):
+        return sd
+    w_widened, widened = widen_pos_stem_weight(w)
+    if widened:
+        sd = dict(sd)
+        sd["stem.0.weight"] = w_widened
+        return sd
+    if w.shape[1] == LEGACY_SPARSE_PLANES + N_SCALARS:
+        sd = dict(sd)
+        z = torch.zeros((w.shape[0], 1, w.shape[2], w.shape[3]), dtype=w.dtype, device=w.device)
+        sd["stem.0.weight"] = torch.cat(
+            [
+                w[:, :POS_BOARD_PLANES],
+                z,
+                w[:, LEGACY_SPARSE_PLANES : LEGACY_SPARSE_PLANES + POS_SCALARS],
+                w[:, LEGACY_SPARSE_PLANES + 13 : LEGACY_SPARSE_PLANES + 14],
+            ],
+            1,
+        )
         return sd
     assert w.shape[1] == SPARSE_PLANES + N_SCALARS, w.shape
     sd = dict(sd)
     sd["stem.0.weight"] = torch.cat(
-        [w[:, :POS_PLANES], w[:, SPARSE_PLANES : SPARSE_PLANES + POS_SCALARS], w[:, SPARSE_PLANES + 13 : SPARSE_PLANES + 14]], 1
+        [
+            w[:, :POS_BOARD_PLANES],
+            w[:, LV_WATER : LV_WATER + 1],
+            w[:, SPARSE_PLANES : SPARSE_PLANES + POS_SCALARS],
+            w[:, SPARSE_PLANES + 13 : SPARSE_PLANES + 14],
+        ],
+        1,
     )
     return sd
 
 
 def load_lenient(m, sd, what, allow_fresh_ehead=False, allow_fresh_head=False):
     """Load a checkpoint that may predate zero-init riders (--gpool, --gpool-se, --hex-planes,
-    --vhead-res, --kid-move-gather, --pos-tf), or when `allow_fresh_ehead`/`allow_fresh_head`
-    is True, a checkpoint whose `ehead.*`/`head.*` architecture differs from `m`'s.
+    --vhead-res, --kid-move-gather, --pos-tf, or Step-2 LV_WATER plane 25), or when
+    `allow_fresh_ehead`/`allow_fresh_head` is True, a checkpoint whose `ehead.*`/`head.*`
+    architecture differs from `m`'s.
     Returns True if `ehead` started fresh; records `m._fresh_parts` for fresh BN tracking."""
     sd = dict(sd)
     cur = m.state_dict()
     fresh_ehead = False
     fresh_parts = set()
+    if isinstance(m, PosNet) and "stem.0.weight" in sd:
+        w = sd["stem.0.weight"]
+        w_new, widened = widen_pos_stem_weight(w)
+        if widened:
+            sd["stem.0.weight"] = w_new
+            print(f"{what}: zero-initialized LV_WATER plane (ch {POS_BOARD_PLANES}) in PosNet stem ({w.shape[1]} -> {w_new.shape[1]})")
+    elif not isinstance(m, PosNet) and "stem.0.weight" in sd and "stem.0.weight" in cur:
+        w = sd["stem.0.weight"]
+        if cur["stem.0.weight"].shape[1] == SPARSE_PLANES + N_SCALARS:
+            w_new, widened = widen_resnet_stem_weight(w)
+            if widened:
+                sd["stem.0.weight"] = w_new
+                print(f"{what}: zero-initialized LV_WATER plane (ch {LV_WATER}) in ResNet stem ({w.shape[1]} -> {w_new.shape[1]})")
     if isinstance(m, PosNet) and m.hex_planes and "stem.0.weight" in sd:
         w = sd["stem.0.weight"]
         base_in = POS_PLANES + POS_SCALARS + 1
@@ -683,6 +761,14 @@ def load_lenient(m, sd, what, allow_fresh_ehead=False, allow_fresh_head=False):
             pad = torch.zeros((w.shape[0], HEX_PLANES_COUNT, w.shape[2], w.shape[3]), dtype=w.dtype, device=w.device)
             sd["stem.0.weight"] = torch.cat([w, pad], 1)
             print(f"{what}: zero-initialized {HEX_PLANES_COUNT} hex_planes stem channels")
+    if isinstance(m, T2Net) and "inp.0.weight" in sd and "inp.0.weight" in cur:
+        w = sd["inp.0.weight"]
+        c_trunk = getattr(m, "c_trunk", cur["inp.0.weight"].shape[1] - SPARSE_PLANES - N_SCALARS)
+        if cur["inp.0.weight"].shape[1] == c_trunk + SPARSE_PLANES + N_SCALARS:
+            w_new, widened = widen_t2_inp_weight(w, c_trunk)
+            if widened:
+                sd["inp.0.weight"] = w_new
+                print(f"{what}: zero-initialized LV_WATER plane (ch {c_trunk + LV_WATER}) in T2Net inp ({w.shape[1]} -> {w_new.shape[1]})")
     if allow_fresh_ehead:
         cur_e = {k: v.shape for k, v in cur.items() if k.startswith("ehead.")}
         sd_e = {k: v.shape for k, v in sd.items() if k.startswith("ehead.")}
@@ -783,7 +869,10 @@ def has_hex_planes(path):
     if _meta_of(path).get("hex_planes"):
         return True
     sh = _sd_shapes(path).get("stem.0.weight")
-    return sh is not None and len(sh) >= 2 and sh[1] == POS_PLANES + POS_SCALARS + 1 + HEX_PLANES_COUNT
+    return sh is not None and len(sh) >= 2 and sh[1] in (
+        POS_PLANES + POS_SCALARS + 1 + HEX_PLANES_COUNT,
+        LEGACY_POS_PLANES + POS_SCALARS + 1 + HEX_PLANES_COUNT,
+    )
 
 
 def has_t1_rich_head(path):
@@ -841,16 +930,20 @@ V2_DEAD_EXTRA_SCALARS = (13, 14, 15)
 V2_DEAD_ALL_SCALARS = V2_DEAD_POS_SCALARS + V2_DEAD_EXTRA_SCALARS
 
 
-def t2_dead_input_indices(c_trunk):
+def t2_dead_input_indices(c_trunk, sparse_planes=SPARSE_PLANES):
     """Input channel indices in T2Net.inp[0].weight corresponding to V1-dead lview_v2 channels."""
-    return [c_trunk + p for p in V2_DEAD_PLANES] + [c_trunk + SPARSE_PLANES + s for s in V2_DEAD_ALL_SCALARS]
+    return [c_trunk + p for p in V2_DEAD_PLANES] + [c_trunk + sparse_planes + s for s in V2_DEAD_ALL_SCALARS]
 
 
 def net1_dead_input_indices(net1):
     """Input channel indices in net1.stem[0].weight corresponding to V1-dead lview_v2 channels."""
+    w = net1.stem[0].weight
     if isinstance(net1, PosNet):
-        return [POS_PLANES + s for s in V2_DEAD_POS_SCALARS]
-    return list(V2_DEAD_PLANES) + [SPARSE_PLANES + s for s in V2_DEAD_ALL_SCALARS]
+        pos_p = LEGACY_POS_PLANES if w.shape[1] in (LEGACY_POS_PLANES + POS_SCALARS + 1, LEGACY_POS_PLANES + POS_SCALARS + 1 + HEX_PLANES_COUNT) else POS_PLANES
+        return [pos_p + s for s in V2_DEAD_POS_SCALARS]
+    sp = w.shape[1] - N_SCALARS
+    assert sp in (LEGACY_SPARSE_PLANES, SPARSE_PLANES), w.shape
+    return list(V2_DEAD_PLANES) + [sp + s for s in V2_DEAD_ALL_SCALARS]
 
 
 def zero_v2_dead_channels(net1=None, t2=None, c_trunk=None):
@@ -867,9 +960,15 @@ def zero_v2_dead_channels(net1=None, t2=None, c_trunk=None):
             info["net1_norm_before"] = before
             info["net1_norm_after"] = after
         if t2 is not None:
-            ct = c_trunk if c_trunk is not None else (t2.inp[0].weight.shape[1] - SPARSE_PLANES - N_SCALARS)
-            cols = t2_dead_input_indices(ct)
             w = t2.inp[0].weight
+            ct = c_trunk if c_trunk is not None else getattr(t2, "c_trunk", None)
+            if ct is not None:
+                sp = w.shape[1] - ct - N_SCALARS
+                assert sp in (LEGACY_SPARSE_PLANES, SPARSE_PLANES), (w.shape, ct)
+            else:
+                sp = SPARSE_PLANES
+                ct = w.shape[1] - sp - N_SCALARS
+            cols = t2_dead_input_indices(ct, sparse_planes=sp)
             before = {c: float(w[:, c].norm().item()) for c in cols}
             w[:, cols] = 0.0
             after = {c: float(w[:, c].norm().item()) for c in cols}
@@ -906,7 +1005,7 @@ def turn_records(r1):
     mid-turn records (decision planes or a later stage)."""
     plane = r1["active"].astype(np.int64) // CELLS
     live = np.arange(MAX_ACTIVE)[None, :] < r1["n_active"][:, None]
-    dec = live & (plane >= POS_PLANES) & (plane != P_NEXT)
+    dec = live & (plane >= POS_BOARD_PLANES) & (plane != P_NEXT) & (plane != LV_WATER)
     return (r1["stage"] == 0) & ~dec.any(1)
 
 
@@ -1008,6 +1107,7 @@ class T2Net(nn.Module):
     def __init__(self, c_trunk, ch, blocks, lview=False, heads=0, energy_arch="orig",
                  vhead_res=False, kid_move_gather=False, kid_adv=False):
         super().__init__()
+        self.c_trunk = int(c_trunk)
         self.lview = lview
         self.energy_arch = energy_arch
         self.kid_adv = bool(kid_adv)
@@ -1131,17 +1231,30 @@ class T2Net(nn.Module):
         return logit, vlog, sv[:, 0], sv[:, 1:]
 
 
-def translate_t2(sd, lview):
+def translate_t2(sd, lview, c_trunk=None):
     """Old (37 shared slots, one scalar) tier-2 weights as an --lview head's
     starting point: each kind's slot range takes the old slots, the position
     value starts as the old node value (what tier 1 read with --t1-from-t2),
     the energy at zero, and the input planes as near their old meaning as
     there is (the decision planes differ; distillation retrains them).
     Lattice-view weights from before the energy had its own head get one
-    copied from the value head's layers and its energy output (same outputs)."""
+    copied from the value head's layers and its energy output (same outputs).
+    When `c_trunk` is supplied, also auto-widens legacy 25-plane `inp.0.weight`
+    (c_trunk + 25 + 16 -> c_trunk + 26 + 16) with an exact 0.0 LV_WATER column."""
     if lview and sd["kid.weight"].shape[0] == 2 * LV_SLOTS:
-        return with_ehead(sd)
+        sd = with_ehead(sd)
+        if c_trunk is not None and "inp.0.weight" in sd:
+            w_new, widened = widen_t2_inp_weight(sd["inp.0.weight"], c_trunk)
+            if widened:
+                sd = dict(sd)
+                sd["inp.0.weight"] = w_new
+        return sd
     if not lview:
+        if c_trunk is not None and "inp.0.weight" in sd:
+            w_new, widened = widen_t2_inp_weight(sd["inp.0.weight"], c_trunk)
+            if widened:
+                sd = dict(sd)
+                sd["inp.0.weight"] = w_new
         return sd
     sd = dict(sd)
     for k in ("kid.weight", "kid.bias"):
@@ -1157,7 +1270,17 @@ def translate_t2(sd, lview):
     sd["vfc.2.weight"] = torch.cat([w, w, torch.zeros_like(w)], 0)
     sd["vfc.2.bias"] = torch.cat([bias, bias, torch.zeros_like(bias)], 0)
     w = sd["inp.0.weight"]
-    c = w.shape[1] - SPARSE_PLANES - N_SCALARS
+    if c_trunk is not None:
+        c = int(c_trunk)
+        sp_in = w.shape[1] - c - N_SCALARS
+        assert sp_in in (LEGACY_SPARSE_PLANES, SPARSE_PLANES), (w.shape, c_trunk)
+    else:
+        c_26 = w.shape[1] - SPARSE_PLANES - N_SCALARS
+        c_25 = w.shape[1] - LEGACY_SPARSE_PLANES - N_SCALARS
+        if c_25 > 0 and c_25 % 8 == 0 and c_26 % 8 != 0:
+            c, sp_in = c_25, LEGACY_SPARSE_PLANES
+        else:
+            c, sp_in = c_26, SPARSE_PLANES
     old = lambda p: w[:, c + p]
     new = w.clone()
     # Old: 13 decided friend (at its destination), 14 decided enemy, 15
@@ -1172,6 +1295,8 @@ def translate_t2(sd, lview):
         new[:, c + 17 + u] = old(13) + old(u)
     new[:, c + 23] = old(15)
     new[:, c + 24] = 0
+    if sp_in == LEGACY_SPARSE_PLANES:
+        new, _ = widen_t2_inp_weight(new, c)
     sd["inp.0.weight"] = new
     return with_ehead(sd)
 
@@ -1285,7 +1410,7 @@ def export_onnx(trunk, t2, out, dev, value_prior_tau=0.0, t1_from_t2=False, t1_n
         dynamo=False,
     )
     with open(os.path.join(out, "lattice.json"), "w") as f:
-        meta = {"c_trunk": c, "trunk_gather": True}
+        meta = {"c_trunk": c, "trunk_gather": True, "sparse_planes": SPARSE_PLANES}
         if t2.lview:
             meta["lview"] = True
         if lview_v2:
@@ -2975,7 +3100,7 @@ def load_teacher_models(teacher_dir, dev, need_t2=False, tag="teacher"):
                 kid_move_gather=bool(tm.get("kid_move_gather") or has_kid_move_gather(tt2_path)),
                 kid_adv=bool(tm.get("kid_adv") or has_kid_adv(tt2_path)),
             ).to(dev)
-            load_lenient(tt2, translate_t2(torch.load(tt2_path, map_location=dev), t_lview), f"{tag} t2")
+            load_lenient(tt2, translate_t2(torch.load(tt2_path, map_location=dev), t_lview, c_trunk=tn1.stem[0].out_channels), f"{tag} t2")
             tt2.eval()
             for p in tt2.parameters():
                 p.requires_grad_(False)
@@ -3079,6 +3204,109 @@ def _opt_compat_dict(
     }
 
 
+def widen_opt_payload_for_water(payload, expected_group_shapes=None, c_trunk=None):
+    """Widen a legacy 25-plane AdamW opt.pt payload to 26-plane (LV_WATER = 25).
+
+    For `net1.stem.0.weight` (27->28 or 30->31 at dim-1 idx 13; or 41->42 at idx 25)
+    and `t2.inp.0.weight` (c_trunk+25+16 -> c_trunk+26+16 at dim-1 idx c_trunk+25):
+      - `exp_avg`: insert exact 0.0 slice
+      - `exp_avg_sq` / `max_exp_avg_sq`: insert clone of `LV_GRAVE` slice (idx 12 / c_trunk+12)
+      - `step` and `compat.bn_stats_crc`: untouched
+      - `compat.group_shapes`: updated to the widened shapes
+    Returns `(new_payload, widened_info)` where `widened_info` is a list of
+    `(param_name, old_shape, new_shape, insert_idx, grave_idx)`.
+    """
+    if not isinstance(payload, dict) or "compat" not in payload or "state_dict" not in payload:
+        return payload, []
+    compat = payload["compat"]
+    sd = payload["state_dict"]
+    if not isinstance(compat, dict) or not isinstance(sd, dict):
+        return payload, []
+    param_names = compat.get("param_names")
+    group_shapes = compat.get("group_shapes")
+    param_groups = sd.get("param_groups")
+    state = sd.get("state")
+    if not (
+        isinstance(param_names, list)
+        and isinstance(group_shapes, list)
+        and isinstance(param_groups, list)
+        and isinstance(state, dict)
+        and len(param_names) == len(group_shapes) == len(param_groups)
+    ):
+        return payload, []
+    if expected_group_shapes is not None and (
+        not isinstance(expected_group_shapes, list) or len(expected_group_shapes) != len(group_shapes)
+    ):
+        return payload, []
+
+    pos_legacy_in = (
+        LEGACY_POS_PLANES + POS_SCALARS + 1,
+        LEGACY_POS_PLANES + POS_SCALARS + 1 + HEX_PLANES_COUNT,
+    )
+    res_legacy_in = LEGACY_SPARSE_PLANES + N_SCALARS
+
+    targets = []
+    for gi, (names, shapes, pg) in enumerate(zip(param_names, group_shapes, param_groups)):
+        pids = pg.get("params", ())
+        if len(names) != len(shapes) or len(names) != len(pids):
+            return payload, []
+        if expected_group_shapes is not None and len(expected_group_shapes[gi]) != len(shapes):
+            return payload, []
+        for pi, (name, sh, pid) in enumerate(zip(names, shapes, pids)):
+            if not (isinstance(sh, list) and len(sh) == 4):
+                continue
+            exp_sh = expected_group_shapes[gi][pi] if expected_group_shapes is not None else None
+            if exp_sh is not None:
+                if sh == exp_sh:
+                    continue
+                if not (isinstance(exp_sh, list) and len(exp_sh) == 4 and sh[0] == exp_sh[0] and sh[2:] == exp_sh[2:] and sh[1] + 1 == exp_sh[1]):
+                    continue
+            if name == "net1.stem.0.weight":
+                if sh[1] in pos_legacy_in:
+                    targets.append((gi, pi, pid, name, sh, POS_BOARD_PLANES, LV_GRAVE))
+                elif sh[1] == res_legacy_in:
+                    targets.append((gi, pi, pid, name, sh, LV_WATER, LV_GRAVE))
+            elif name == "t2.inp.0.weight":
+                ct = (exp_sh[1] - SPARSE_PLANES - N_SCALARS) if exp_sh is not None else c_trunk
+                if ct is not None and ct > 0 and sh[1] == ct + LEGACY_SPARSE_PLANES + N_SCALARS:
+                    targets.append((gi, pi, pid, name, sh, ct + LV_WATER, ct + LV_GRAVE))
+
+    if not targets:
+        return payload, []
+
+    new_compat = dict(compat)
+    new_group_shapes = [list(g) for g in group_shapes]
+    new_state = dict(state)
+    widened_info = []
+    for gi, pi, pid, name, sh, insert_idx, grave_idx in targets:
+        new_sh = list(sh)
+        new_sh[1] = sh[1] + 1
+        new_group_shapes[gi][pi] = new_sh
+        if pid in new_state:
+            st = dict(new_state[pid])
+            if "exp_avg" in st:
+                t = st["exp_avg"]
+                if tuple(t.shape) != tuple(sh):
+                    return payload, []
+                st["exp_avg"] = torch.cat([t[:, :insert_idx], torch.zeros_like(t[:, :1]), t[:, insert_idx:]], 1)
+            for sk in ("exp_avg_sq", "max_exp_avg_sq"):
+                if sk in st:
+                    t = st[sk]
+                    if tuple(t.shape) != tuple(sh):
+                        return payload, []
+                    st[sk] = torch.cat([t[:, :insert_idx], t[:, grave_idx : grave_idx + 1].clone(), t[:, insert_idx:]], 1)
+            new_state[pid] = st
+        widened_info.append((name, tuple(sh), tuple(new_sh), insert_idx, grave_idx))
+
+    new_compat["group_shapes"] = new_group_shapes
+    new_sd = dict(sd)
+    new_sd["state"] = new_state
+    new_payload = dict(payload)
+    new_payload["compat"] = new_compat
+    new_payload["state_dict"] = new_sd
+    return new_payload, widened_info
+
+
 def _try_load_opt_init(opt, opt_init_path, expected_compat, dev):
     """Attempt to warm-start AdamW from `opt_init_path`. Returns `(loaded: bool, message: str | None)`.
     Never raises on missing file, corrupted checkpoint, or any compat/shape mismatch."""
@@ -3095,6 +3323,10 @@ def _try_load_opt_init(opt, opt_init_path, expected_compat, dev):
     saved_compat = payload["compat"]
     if not isinstance(saved_compat, dict):
         return False, f"[opt-init] mismatch/reset: invalid compat header in {opt_init_path}; falling back to fresh AdamW"
+    widened_water = []
+    if saved_compat.get("param_names") == expected_compat.get("param_names") and saved_compat.get("group_shapes") != expected_compat.get("group_shapes"):
+        payload, widened_water = widen_opt_payload_for_water(payload, expected_group_shapes=expected_compat.get("group_shapes"))
+        saved_compat = payload["compat"]
     reasons = []
     for k, exp_v in expected_compat.items():
         got_v = saved_compat.get(k)
@@ -3146,7 +3378,8 @@ def _try_load_opt_init(opt, opt_init_path, expected_compat, dev):
         g["betas"] = (0.9, 0.999)
         for k in ("initial_lr", "max_lr", "min_lr", "base_momentum", "max_momentum"):
             g.pop(k, None)
-    return True, f"[opt-init] loaded warm AdamW state from {opt_init_path} ({expected_compat['param_count']} params, {len(opt.param_groups)} groups)"
+    w_note = f", auto-widened {len(widened_water)} tensor(s) for LV_WATER=25" if widened_water else ""
+    return True, f"[opt-init] loaded warm AdamW state from {opt_init_path} ({expected_compat['param_count']} params, {len(opt.param_groups)} groups{w_note})"
 
 
 def _warm_cosine_mult(step, total_steps):
@@ -3492,7 +3725,7 @@ def main():
     ).to(dev)
     fresh_ehead = args.lview and not bool(args.init) and not bool(args.average)
     if args.init:
-        fresh_ehead = load_lenient(t2, translate_t2(torch.load(args.init, map_location=dev), args.lview), "tier 2", allow_fresh_ehead=args.lview)
+        fresh_ehead = load_lenient(t2, translate_t2(torch.load(args.init, map_location=dev), args.lview, c_trunk=c_trunk), "tier 2", allow_fresh_ehead=args.lview)
         if kid_adv and not has_kid_adv(args.init):
             print("tier 2: --kid-adv warm-start from non-kid-adv checkpoint (step-0 kid.v baseline shifts until fine-tuned)")
     if lview_v2:
@@ -3648,7 +3881,7 @@ def main():
             extra_meta["amp"] = amp_mode
         with open(os.path.join(args.out, "meta.json"), "w") as f:
             json.dump(
-                meta | {"t1_arch": args.t1_arch, "arch": args.arch, "t1_from_t2": args.t1_from_t2, "lview": args.lview, "norm": _sl.NORM} | extra_meta,
+                meta | {"t1_arch": args.t1_arch, "arch": args.arch, "t1_from_t2": args.t1_from_t2, "lview": args.lview, "norm": _sl.NORM, "sparse_planes": SPARSE_PLANES} | extra_meta,
                 f,
                 indent=1,
             )
@@ -4281,8 +4514,18 @@ def main():
                 cur = m.state_dict()
                 if f == "net.pt" and isinstance(net1, PosNet):
                     sds = [pos_from_res(x) for x in sds]
+                elif f == "net.pt" and "stem.0.weight" in cur and cur["stem.0.weight"].shape[1] == SPARSE_PLANES + N_SCALARS:
+                    widened_sds = []
+                    for x in sds:
+                        if "stem.0.weight" in x:
+                            w_new, widened = widen_resnet_stem_weight(x["stem.0.weight"])
+                            if widened:
+                                x = dict(x)
+                                x["stem.0.weight"] = w_new
+                        widened_sds.append(x)
+                    sds = widened_sds
                 if f == "t2.pt":
-                    sds = [translate_t2(x, args.lview) for x in sds]
+                    sds = [translate_t2(x, args.lview, c_trunk=c_trunk) for x in sds]
                 cur_e = {k: v.shape for k, v in cur.items() if k.startswith("ehead.")} if f == "t2.pt" else {}
                 sds_e = [x for x in sds if {k: v.shape for k, v in x.items() if k.startswith("ehead.")} == cur_e] if cur_e else []
                 avg = {}

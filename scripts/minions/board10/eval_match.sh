@@ -3,7 +3,8 @@
 # (CHECK_PAIRS=16 pairs = 32 games by default, 1 full 32-thread wave).
 # Logs games to explorer/eval<g>.jsonl and raw output to explorer/eval<g>.log;
 # promotes $D/champion at > CHECK_GATE_MIN (default 0.50). Needs BIN and VP (cycle.sh passes them).
-# Optional: set RANDOM_MAPS=1 to evaluate on fresh seeded paired random maps (--random-maps).
+# Optional: set WATER_MAPS=1 to evaluate on fresh seeded paired random maps with water (--water-maps),
+#           or RANDOM_MAPS=1 for water-free random maps (--random-maps).
 # Optional: set EVAL_BOOK=<path.bin> (built via build_eval_book.sh) to play fixed pre-screened openings
 # (leave EVAL_BOOK unset in live random-map cycles so 16-pair gates don't repeat book indices 0..15).
 D=data/models/minions/board10
@@ -32,13 +33,16 @@ T=${GATE_TIMEOUT:-21600}
 CP=${CHECK_PAIRS:-16}
 mkdir -p "$D/explorer"
 RANDOM_MAPS="${RANDOM_MAPS:-0}"
+WATER_MAPS="${WATER_MAPS:-0}"
 OPEN_ARGS=(--opening-turns 2 --even-bid)
-if [ "$RANDOM_MAPS" = 1 ]; then
+if [ "$WATER_MAPS" = 1 ]; then
+  OPEN_ARGS+=(--water-maps)
+elif [ "$RANDOM_MAPS" = 1 ]; then
   OPEN_ARGS+=(--random-maps)
 fi
 CHUNK_PAIRS_EFF=${CHUNK_PAIRS:-16}
 if [ -n "${EVAL_BOOK:-}" ] && [ -f "$EVAL_BOOK" ]; then
-  # Omit --opening-turns / --even-bid / --random-maps so steps-match uses the pre-screened book verbatim.
+  # Omit --opening-turns / --even-bid / --random-maps / --water-maps so steps-match uses the pre-screened book verbatim.
   OPEN_ARGS=(--openings "$EVAL_BOOK")
   if [ "$CP" -gt "$CHUNK_PAIRS_EFF" ]; then CHUNK_PAIRS_EFF=$CP; fi
 fi

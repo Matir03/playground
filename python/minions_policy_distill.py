@@ -66,7 +66,7 @@ def load_nets(base, dev):
     trunk = L.Trunk(net1).to(dev)
     ch, blocks, heads = L.parse_arch(meta["arch"])
     t2 = L.T2Net(net1.stem[0].out_channels, ch, blocks, True, heads).to(dev)
-    L.load_lenient(t2, L.translate_t2(torch.load(os.path.join(base, "t2.pt"), map_location=dev), True), "tier 2")
+    L.load_lenient(t2, L.translate_t2(torch.load(os.path.join(base, "t2.pt"), map_location=dev), True, c_trunk=net1.stem[0].out_channels), "tier 2")
     return trunk, t2, ch, meta
 
 

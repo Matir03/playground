@@ -23,6 +23,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import minions_lattice_learner as L  # noqa: E402
 import minions_policy_distill as D  # noqa: E402
 
+assert L.SPARSE_PLANES == 26 and L.POS_PLANES == 14, (
+    f"export_hybrid_t2.py expects SPARSE_PLANES=26, POS_PLANES=14; got ({L.SPARSE_PLANES}, {L.POS_PLANES})"
+)
+
 
 def stage_slot_mask(stages_csv, slots):
     """Return a [1, slots] float mask selecting which LV_SLOTS channels to swap."""
@@ -108,6 +112,11 @@ def main():
 
     dev = torch.device("cpu")
     trunk, t2_base, ch, meta = D.load_nets(args.base, dev)
+    base_sp = int(meta.get("sparse_planes", L.LEGACY_SPARSE_PLANES))
+    assert base_sp == L.SPARSE_PLANES, (
+        f"--base {args.base} has sparse_planes={base_sp} != {L.SPARSE_PLANES}; "
+        f"upgrade base with add_water_plane.py before copying tier1.onnx alongside a 26-plane tier2.onnx"
+    )
     _, t2_pol, _, _ = D.load_nets(args.base, dev)
     t2_pol.load_state_dict(torch.load(args.distill, map_location=dev))
     trunk.eval()

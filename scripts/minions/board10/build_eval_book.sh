@@ -2,10 +2,11 @@
 # build_eval_book.sh [net_dir] [out_path]:
 # Build a balanced Turn-2 board10 opening book (MOPN format) for offline fixed-suite A/Bs
 # (or eval_match.sh via EVAL_BOOK=<out_path>).
-# Step 1: sample CANDIDATES (default 512; 1024 when RANDOM_MAPS=1) Turn-2 even-bid positions via
-#         `lattice-gen --refill-to` (adding `--random-map-frac 1.0` when RANDOM_MAPS=1).
+# Step 1: sample CANDIDATES (default 512; 1024 when RANDOM_MAPS=1 or WATER_MAPS=1) Turn-2 even-bid positions via
+#         `lattice-gen --refill-to` (adding `--random-map-frac 1.0` when RANDOM_MAPS=1, and `--water-frac 1.0` when WATER_MAPS=1).
 # Step 2: screen them via `filter-openings` at n1=200, |q_200 - 0.50| <= 0.03, keeping COUNT
-#         (default 64 -> eval_book_64.bin; 128 -> eval_book_rmap_128.bin when RANDOM_MAPS=1).
+#         (default 64 -> eval_book_64.bin; 128 -> eval_book_rmap_128.bin when RANDOM_MAPS=1;
+#         128 -> eval_book_water_128.bin when WATER_MAPS=1).
 # Run in a clean maintenance window (when cycle.sh is stopped) so GPU memory is not shared.
 set -euo pipefail
 
@@ -20,17 +21,35 @@ CHAMP=$(cat "$D/champion" 2>/dev/null || echo 416)
 NET=${1:-${NET:-$D/nets/gen$CHAMP}}
 
 RANDOM_MAPS="${RANDOM_MAPS:-0}"
-if [ "$RANDOM_MAPS" = 1 ]; then
+WATER_MAPS="${WATER_MAPS:-0}"
+if [ "$WATER_MAPS" = 1 ]; then
   RANDOM_MAP_FRAC="${RANDOM_MAP_FRAC:-1.0}"
+  WATER_FRAC="${WATER_FRAC:-1.0}"
+elif [ "$RANDOM_MAPS" = 1 ]; then
+  RANDOM_MAP_FRAC="${RANDOM_MAP_FRAC:-1.0}"
+  WATER_FRAC="${WATER_FRAC:-0}"
 else
   RANDOM_MAP_FRAC="${RANDOM_MAP_FRAC:-0}"
+  WATER_FRAC="${WATER_FRAC:-0}"
 fi
 IS_RMAP=0
 if awk -v f="$RANDOM_MAP_FRAC" 'BEGIN { exit !(f + 0 > 0) }'; then
   IS_RMAP=1
 fi
+IS_WATER=0
+if awk -v f="$WATER_FRAC" 'BEGIN { exit !(f + 0 > 0) }'; then
+  IS_WATER=1
+fi
+if [ "$IS_WATER" = 1 ] && [ "$IS_RMAP" != 1 ]; then
+  echo "build_eval_book: WATER_FRAC=$WATER_FRAC requires RANDOM_MAP_FRAC > 0 (got $RANDOM_MAP_FRAC)" >&2
+  exit 1
+fi
 
-if [ "$IS_RMAP" = 1 ]; then
+if [ "$IS_WATER" = 1 ]; then
+  COUNT=${COUNT:-128}
+  CANDIDATES=${CANDIDATES:-1024}
+  DEFAULT_OUT="$D/eval_book_water_${COUNT}.bin"
+elif [ "$IS_RMAP" = 1 ]; then
   COUNT=${COUNT:-128}
   CANDIDATES=${CANDIDATES:-1024}
   DEFAULT_OUT="$D/eval_book_rmap_${COUNT}.bin"
@@ -108,6 +127,9 @@ GEN_CMD=(
 if [ "$IS_RMAP" = 1 ]; then
   GEN_CMD+=(--random-map-frac "$RANDOM_MAP_FRAC")
 fi
+if [ "$IS_WATER" = 1 ]; then
+  GEN_CMD+=(--water-frac "$WATER_FRAC")
+fi
 
 FILTER_CMD=(
   "$BIN" filter-openings
@@ -124,11 +146,11 @@ FILTER_CMD=(
 if [ "${DRY_RUN:-0}" = 1 ]; then
   echo "DRY_RUN: GEN_CMD=${GEN_CMD[*]}"
   echo "DRY_RUN: FILTER_CMD=${FILTER_CMD[*]}"
-  echo "DRY_RUN: OUT=$OUT RANDOM_MAPS=$RANDOM_MAPS RANDOM_MAP_FRAC=$RANDOM_MAP_FRAC EVEN_BID_TARGET=$EVEN_BID_TARGET LATTICE_SPAWN_INHERIT=$LATTICE_SPAWN_INHERIT LATTICE_FOLLOW_SPAWN_MRV=$LATTICE_FOLLOW_SPAWN_MRV STEPS_DP_REALIZE=$STEPS_DP_REALIZE STEPS_INC=$STEPS_INC STEPS_LEGAL=$STEPS_LEGAL STEPS_FATE_DISPROVE=$STEPS_FATE_DISPROVE STEPS_EXACT_MEMO=$STEPS_EXACT_MEMO STEPS_HANDOFF_BUDGET=$STEPS_HANDOFF_BUDGET LATTICE_SINK_TRUNKS=$LATTICE_SINK_TRUNKS LATTICE_EVICT=$LATTICE_EVICT LATTICE_ONE_STREAM=$LATTICE_ONE_STREAM"
+  echo "DRY_RUN: OUT=$OUT RANDOM_MAPS=$RANDOM_MAPS RANDOM_MAP_FRAC=$RANDOM_MAP_FRAC WATER_MAPS=$WATER_MAPS WATER_FRAC=$WATER_FRAC EVEN_BID_TARGET=$EVEN_BID_TARGET LATTICE_SPAWN_INHERIT=$LATTICE_SPAWN_INHERIT LATTICE_FOLLOW_SPAWN_MRV=$LATTICE_FOLLOW_SPAWN_MRV STEPS_DP_REALIZE=$STEPS_DP_REALIZE STEPS_INC=$STEPS_INC STEPS_LEGAL=$STEPS_LEGAL STEPS_FATE_DISPROVE=$STEPS_FATE_DISPROVE STEPS_EXACT_MEMO=$STEPS_EXACT_MEMO STEPS_HANDOFF_BUDGET=$STEPS_HANDOFF_BUDGET LATTICE_SINK_TRUNKS=$LATTICE_SINK_TRUNKS LATTICE_EVICT=$LATTICE_EVICT LATTICE_ONE_STREAM=$LATTICE_ONE_STREAM"
   exit 0
 fi
 
-echo "=== build_eval_book: generating $CANDIDATES Turn-$OPEN_TURNS even-bid candidates with $NET (seed=$SEED, random_map_frac=$RANDOM_MAP_FRAC)"
+echo "=== build_eval_book: generating $CANDIDATES Turn-$OPEN_TURNS even-bid candidates with $NET (seed=$SEED, random_map_frac=$RANDOM_MAP_FRAC, water_frac=$WATER_FRAC)"
 "${GEN_CMD[@]}"
 
 echo "=== build_eval_book: filtering to $COUNT openings at n1=$N1 tol=$TOL (|q - 0.50| <= $TOL)"

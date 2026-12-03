@@ -63,6 +63,10 @@ if _THIS_DIR not in sys.path:
 import minions_lattice_learner as L
 import minions_steps_learner as SL
 
+assert SL.SPARSE_PLANES == 26 and L.POS_PLANES == 14, (
+    f"minions_factor_lab.py expects SPARSE_PLANES=26, POS_PLANES=14; got ({SL.SPARSE_PLANES}, {L.POS_PLANES})"
+)
+
 
 # ---------------------------------------------------------------------------
 # 7x7 / NxN hex geometry & exact F / FC / FM Core extraction from MLTE active
@@ -1070,11 +1074,13 @@ def reconstruct_child_pos_dense(planes: torch.Tensor, scal: torch.Tensor, lview_
     my_gy_held = (final_my.sum(dim=1, keepdim=True) * gy).sum(dim=(1, 2, 3))  # [B]
     inc = my_gy_held + 3.0
 
-    # Build sparse planes [B, SPARSE_PLANES, N, N] (PosNet reads only first POS_PLANES=13)
+    assert planes.shape[1] == SL.SPARSE_PLANES, (planes.shape, SL.SPARSE_PLANES)
+    # Build sparse planes [B, SPARSE_PLANES, N, N] (PosNet reads 0..13 + LV_WATER=25)
     out_planes = torch.zeros((b, SL.SPARSE_PLANES, n, n), device=dev, dtype=dtype)
     out_planes[:, 0:6] = next_my
     out_planes[:, 6:12] = next_opp
     out_planes[:, 12:13] = next_gy
+    out_planes[:, L.LV_WATER : L.LV_WATER + 1] = torch.flip(planes[:, L.LV_WATER : L.LV_WATER + 1], dims=(-2, -1))
 
     # Swap mover <-> opponent scalars
     sc = scal.clone()
@@ -1469,6 +1475,7 @@ def extract_features_dataset(
 
     w_inp = t2.inp[0].weight
     c_in_h = c_trunk
+    assert w_inp.shape[1] == c_in_h + SL.SPARSE_PLANES + SL.N_SCALARS, (w_inp.shape, c_in_h, SL.SPARSE_PLANES)
 
     for a in range(0, m_tot, batch_kids):
         b = min(m_tot, a + batch_kids)

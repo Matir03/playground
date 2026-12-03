@@ -52,6 +52,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import minions_lattice_learner as L  # noqa: E402
 import minions_steps_learner as SL  # noqa: E402
 
+assert SL.SPARSE_PLANES == 26 and L.POS_PLANES == 14, (
+    f"weight_surgery_phase4.py expects Step-2 26-plane layout (SPARSE_PLANES=26, POS_PLANES=14), "
+    f"got ({SL.SPARSE_PLANES}, {L.POS_PLANES})"
+)
+
 
 BN_TYPES = (nn.BatchNorm1d, nn.BatchNorm2d)
 
@@ -139,6 +144,10 @@ def load_checkpoint_models(in_dir, device="cpu"):
     sd1 = torch.load(net_path, map_location=device, weights_only=False)
     if isinstance(net1, L.PosNet):
         sd1 = L.pos_from_res(sd1)
+    assert sd1["stem.0.weight"].shape[1] == net1.stem[0].weight.shape[1], (
+        f"net1 stem input channels mismatch ({sd1['stem.0.weight'].shape[1]} vs {net1.stem[0].weight.shape[1]}); "
+        f"upgrade 25-plane checkpoints via add_water_plane.py first"
+    )
     net1.load_state_dict(sd1)
     trunk = L.Trunk(net1, update_unused_head_bn=not t1_trunk).to(device)
 
@@ -155,7 +164,10 @@ def load_checkpoint_models(in_dir, device="cpu"):
         kid_move_gather=kid_move_gather,
         kid_adv=kid_adv,
     ).to(device)
-    sd2 = L.translate_t2(torch.load(t2_path, map_location=device, weights_only=False), lview)
+    sd2 = L.translate_t2(torch.load(t2_path, map_location=device, weights_only=False), lview, c_trunk=c_trunk)
+    assert sd2["inp.0.weight"].shape[1] == t2.inp[0].weight.shape[1], (
+        f"t2 inp input channels mismatch ({sd2['inp.0.weight'].shape[1]} vs {t2.inp[0].weight.shape[1]})"
+    )
     t2.load_state_dict(sd2)
 
     net1.eval()

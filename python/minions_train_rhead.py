@@ -21,6 +21,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import minions_lattice_learner as L  # noqa: E402
 import minions_policy_distill as D  # noqa: E402
 
+assert L.SPARSE_PLANES == 26 and L.POS_PLANES == 14, (
+    f"minions_train_rhead.py expects SPARSE_PLANES=26, POS_PLANES=14; got ({L.SPARSE_PLANES}, {L.POS_PLANES})"
+)
+
 
 class SingleTowerTier2Export(nn.Module):
     def __init__(self, t2):
@@ -75,6 +79,13 @@ def eval_r(trunk, t2, ds, rshare, idx_all, batch=2048):
 
 
 def export_net(base_dir, trunk, t2, out_dir):
+    meta_path = os.path.join(base_dir, "meta.json")
+    base_meta = json.load(open(meta_path)) if os.path.exists(meta_path) else {}
+    base_sp = int(base_meta.get("sparse_planes", L.LEGACY_SPARSE_PLANES))
+    assert base_sp == L.SPARSE_PLANES, (
+        f"base_dir {base_dir} has sparse_planes={base_sp} != {L.SPARSE_PLANES}; "
+        f"upgrade base with add_water_plane.py before copying tier1.onnx alongside a 26-plane tier2.onnx"
+    )
     os.makedirs(out_dir, exist_ok=True)
     for fn in ["tier1.onnx", "value.onnx", "value_sparse.onnx", "lattice.json", "meta.json", "cdf.bin", "net.pt"]:
         src = os.path.join(base_dir, fn)

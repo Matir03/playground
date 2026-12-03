@@ -46,6 +46,7 @@ from minions_steps_learner import (
 )
 
 P_GRAVE = 12  # steps.rs / lview.rs: plane 12 is always graveyards (P_GRAVE / LV_GRAVE)
+P_WATER = 25  # steps.rs / lview.rs: plane 25 is water (P_WATER / LV_WATER)
 
 
 def _canonical_crc32(active_row, n_active, scalars_row):
@@ -70,10 +71,11 @@ def _pack_active(indices):
     return arr, n
 
 
-def _make_position_indices(unit_indices, graveyard_cells, extra_indices=()):
-    """Combine unit features, Plane-12 graveyard cells, and optional decision features."""
+def _make_position_indices(unit_indices, graveyard_cells, extra_indices=(), water_cells=()):
+    """Combine unit features, Plane-12 graveyard cells, optional Plane-25 water cells, and optional decision features."""
     gy_idx = [P_GRAVE * CELLS + int(c) for c in graveyard_cells]
-    return list(unit_indices) + gy_idx + list(extra_indices)
+    wa_idx = [P_WATER * CELLS + int(c) for c in water_cells]
+    return list(unit_indices) + gy_idx + wa_idx + list(extra_indices)
 
 
 def _write_chunk(path, magic, version, recs):
@@ -88,8 +90,10 @@ class TestRandomMapsLearner(unittest.TestCase):
     def setUp(self):
         self.assertIn(N, (7, 10))
         self.assertEqual(CELLS, N * N)
-        self.assertEqual(SPARSE_PLANES, 25)
-        self.assertEqual(L.POS_PLANES, 13)
+        self.assertEqual(SPARSE_PLANES, 26)
+        self.assertEqual(L.POS_BOARD_PLANES, 13)
+        self.assertEqual(L.POS_PLANES, 14)
+        self.assertEqual(L.LV_WATER, 25)
         self.assertEqual(MAX_ACTIVE, 96 if N == 7 else 192)
         self.dev = torch.device("cpu")
         self.n_gy = 6 if N == 7 else 10
@@ -407,6 +411,87 @@ class TestRandomMapsLearner(unittest.TestCase):
             self.assertEqual(tuple(e_out.shape), (4,))
             self.assertTrue(torch.isfinite(e_out).all())
             self.assertNotEqual(float(e_out[0]), float(e_out[2]))
+
+    def test_plane25_water_holdout_turn_records_and_models(self):
+        """Plane 25 (LV_WATER) hashes distinctly, survives turn_records, and reaches PosNet/T2Net/forward_energy."""
+        unit_idx = self.unit_idx[:2]
+        if N == 10:
+            gy = [4, 15, 29, 41, 44, 55, 58, 70, 84, 95]
+            water_a = [22, 23, 32, 67, 76, 77]
+            water_b = [12, 13, 21, 78, 86, 87]
+        else:
+            gy = [3, 18, 22, 26, 30, 45]
+            water_a = [10, 17, 31, 38]
+            water_b = [9, 16, 32, 39]
+        scal = np.linspace(-0.4, 0.4, N_SCALARS, dtype=np.float32)
+
+        # 1. board_state_holdout_mask distinguishes water_a vs water_b vs water=[]
+        a0, n0 = _pack_active(_make_position_indices(unit_idx, gy, water_cells=[]))
+        a1, n1 = _pack_active(_make_position_indices(unit_idx, gy, water_cells=water_a))
+        a2, n2 = _pack_active(_make_position_indices(unit_idx, gy, water_cells=water_b))
+        h0 = _canonical_crc32(a0, n0, scal)
+        h1 = _canonical_crc32(a1, n1, scal)
+        h2 = _canonical_crc32(a2, n2, scal)
+        self.assertEqual(len({h0, h1, h2}), 3, "Water placements must hash distinctly")
+
+        # 2. turn_records keeps Plane 25 (LV_WATER) while still filtering decision planes (13..15, 17..24)
+        recs = np.zeros(4, dtype=REC_DTYPE)
+        recs[0]["active"], recs[0]["n_active"] = a0, n0
+        recs[1]["active"], recs[1]["n_active"] = a1, n1
+        recs[2]["active"], recs[2]["n_active"] = a2, n2
+        # Record 3 has water + mid-turn decision plane 13 -> must be filtered out
+        a3, n3 = _pack_active(_make_position_indices(unit_idx, gy, extra_indices=[13 * CELLS + 5], water_cells=water_a))
+        recs[3]["active"], recs[3]["n_active"] = a3, n3
+        for i in range(4):
+            recs[i]["scalars"] = scal
+        keep = L.turn_records(recs)
+        np.testing.assert_array_equal(keep, np.array([True, True, True, False]))
+
+        # 3. SparseSet + PosNet.inputs places LV_WATER at PosNet plane idx 13 (after LV_GRAVE at idx 12)
+        ss = SparseSet(recs[:3], self.dev)
+        x = ss.dense(torch.arange(3))
+        planes = x[:, :SPARSE_DIM].reshape(3, SPARSE_PLANES, CELLS)
+        for i, wc in enumerate(([], water_a, water_b)):
+            expected = np.zeros(CELLS, dtype=np.float32)
+            for c in wc:
+                expected[c] = 1.0
+            np.testing.assert_array_equal(planes[i, P_WATER].numpy(), expected)
+
+        torch.manual_seed(7)
+        for hp in (False, True):
+            net = L.PosNet(ch=16, blocks=1, hex_planes=hp).eval()
+            inp = net.inputs(x)
+            self.assertEqual(inp.shape[1], 31 if hp else 28)
+            for i, wc in enumerate(([], water_a, water_b)):
+                expected = np.zeros((N, N), dtype=np.float32)
+                for c in wc:
+                    expected[c // N, c % N] = 1.0
+                np.testing.assert_array_equal(inp[i, L.POS_BOARD_PLANES].numpy(), expected)
+            with torch.no_grad():
+                v = net(x)
+            self.assertEqual(tuple(v.shape), (3,))
+            self.assertTrue(torch.isfinite(v).all())
+            self.assertNotEqual(float(v[0]), float(v[1]))
+            self.assertNotEqual(float(v[1]), float(v[2]))
+
+        # 4. T2Net + forward_energy respond cleanly to Plane 25 (LV_WATER)
+        torch.manual_seed(9)
+        trunk = L.Trunk(L.PosNet(ch=16, blocks=1)).eval()
+        t2 = L.T2Net(c_trunk=16, ch=16, blocks=1, lview=True, energy_arch="conv3x3_pool").eval()
+        with torch.no_grad():
+            h, _ = trunk(x)
+            logits, qv, v2, extra = t2(h, x)
+            e_out = t2.forward_energy(
+                h,
+                torch.arange(3, dtype=torch.long),
+                x[:, :SPARSE_DIM].reshape(3, SPARSE_PLANES, N, N),
+                x[:, SPARSE_DIM:],
+            )
+        self.assertTrue(torch.isfinite(logits).all() and torch.isfinite(qv).all())
+        self.assertTrue(torch.isfinite(v2).all() and torch.isfinite(extra).all() and torch.isfinite(e_out).all())
+        self.assertNotEqual(float(v2[0]), float(v2[1]))
+        self.assertNotEqual(float(e_out[0]), float(e_out[1]))
+        self.assertNotEqual(float(e_out[1]), float(e_out[2]))
 
 
 if __name__ == "__main__":

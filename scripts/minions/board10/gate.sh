@@ -6,7 +6,8 @@
 # logged to explorer/featured<g>.jsonl; the rest go to explorer/gate<g>.jsonl.
 # Needs BIN and VP (cycle.sh passes them); promotes at GATE_MIN (0.50) and
 # resets the chain at RESET_MIN (0 = off).
-# Optional: set RANDOM_MAPS=1 to evaluate on fresh seeded paired random maps (--random-maps).
+# Optional: set WATER_MAPS=1 to evaluate on fresh seeded paired random maps with water (--water-maps),
+#           or RANDOM_MAPS=1 for water-free random maps (--random-maps).
 D=data/models/minions/board10
 S7=scripts/minions/lattice537
 export MINIONS_N=10
@@ -33,8 +34,11 @@ T=${GATE_TIMEOUT:-21600}
 FP=${FEATURED_PAIRS:-2}
 GP=${GATE_PAIRS:-32}
 RANDOM_MAPS="${RANDOM_MAPS:-0}"
+WATER_MAPS="${WATER_MAPS:-0}"
 OPEN_ARGS=(--opening-turns 2 --even-bid)
-if [ "$RANDOM_MAPS" = 1 ]; then
+if [ "$WATER_MAPS" = 1 ]; then
+  OPEN_ARGS+=(--water-maps)
+elif [ "$RANDOM_MAPS" = 1 ]; then
   OPEN_ARGS+=(--random-maps)
 fi
 mkdir -p "$D/explorer"
