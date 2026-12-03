@@ -147,6 +147,10 @@ export const Piece = memo(function Piece({
 
   const tileFill = SIDE_FILL[side];
   const glyphInk = SIDE_INK[side];
+  // Necromancer two-tone cloak vs rounded hood/V-shawl contrast (matching physical piece)
+  const necroCloak = side === 0 ? "#4a3506" : "#1e3a8a";
+  const necroHood = side === 0 ? "#fef9e7" : "#ffffff";
+  const necroFace = side === 0 ? "#2c1f04" : "#0f172a";
   const glyphScale = (showStats ? 0.84 : dmg > 0 && def.defense > 1 ? 0.98 : 1.04) * s;
   const glyphY = (showStats ? (def.cost > 0 ? 0.0 : -1.8) : dmg > 0 && def.defense > 1 ? -1.4 : 0) * s;
   const showLethal = !!def.necromancer && lethal;
@@ -170,9 +174,17 @@ export const Piece = memo(function Piece({
           strokeLinejoin="round"
         />
 
-        {/* Minimal single-color unit icon & flush physical-token stat bands clipped to hex */}
+        {/* Minimal unit icon & flush physical-token stat bands clipped to hex */}
         <g clipPath={`url(#${clipId})`}>
-          <UnitGlyph unit={unit} color={glyphInk} cutout={tileFill} scale={glyphScale} y={glyphY} />
+          <UnitGlyph
+            unit={unit}
+            color={unit === 0 ? necroCloak : glyphInk}
+            cutout={tileFill}
+            hoodColor={unit === 0 ? necroHood : undefined}
+            faceColor={unit === 0 ? necroFace : undefined}
+            scale={glyphScale}
+            y={glyphY}
+          />
           {showStats && <HexStatsOverlay def={def} tileR={tileR} />}
         </g>
 

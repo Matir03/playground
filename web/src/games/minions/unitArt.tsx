@@ -49,16 +49,22 @@ export interface UnitGlyphProps {
   color: string;
   /** Cutout fill color for crisp negative-space details (tile fill on board, dark surface in UI). */
   cutout?: string;
+  /** Optional contrasting tone for the Necromancer's rounded hood & inner V-shawl. */
+  hoodColor?: string;
+  /** Optional fill for the Necromancer's faceless shadowed oval void. */
+  faceColor?: string;
   scale?: number;
   x?: number;
   y?: number;
 }
 
-/** Clean, minimal single-color vector glyph for each unit, centered in `-12..12`. */
+/** Clean, minimal vector glyph for each unit, centered in `-12..12`. */
 export function UnitGlyph({
   unit,
   color,
   cutout = "#181c24",
+  hoodColor,
+  faceColor,
   scale = 1,
   x = 0,
   y = 0,
@@ -67,25 +73,33 @@ export function UnitGlyph({
     x !== 0 || y !== 0 || scale !== 1 ? `translate(${x},${y}) scale(${scale})` : undefined;
 
   switch (unit) {
-    case 0: // Necromancer — sinister hooded summoner in a sweeping oversized cloak with wide draped sleeves
+    case 0: {
+      // Necromancer — faithful to physical piece: wide hanging-sleeve outer cloak +
+      // contrasting rounded hood & V-shawl over chest + smooth faceless oval void (no eyes).
+      const hood = hoodColor ?? color;
+      const face = faceColor ?? cutout;
+      const distinctHood = !!hoodColor;
       return (
-        <g transform={tf} fill={color}>
-          {/* Sharp deep hood flowing into wide outstretched oversized cloak-sleeves & stately robe */}
-          <path d="M0,-10.2 C2.2,-9.6 3.8,-7.4 3.6,-4.4 C6.0,-4.2 8.8,-3.6 10.6,-2.4 C9.6,1.4 7.6,3.4 4.8,2.8 L6.8,9.4 L-6.8,9.4 L-4.8,2.8 C-7.6,3.4 -9.6,1.4 -10.6,-2.4 C-8.8,-3.6 -6.0,-4.2 -3.6,-4.4 C-3.8,-7.4 -2.2,-9.6 0,-10.2 Z" />
-          {/* Deep shadowed hood rim & angular cloak collar/robe drape */}
+        <g transform={tf}>
+          {/* Outer cloak draping over outstretched arms into wide hanging sleeves & flared robe */}
           <path
-            d="M-3.0,-4.0 L0,-1.0 L3.0,-4.0 M-1.4,-1.4 L0,2.8 L1.4,-1.4 M0,2.8 L0,8.6"
-            fill="none"
-            stroke={cutout}
-            strokeWidth={0.85}
-            strokeLinecap="round"
+            d="M-3.0,-4.2 C-5.8,-4.4 -8.2,-4.6 -10.2,-5.2 C-10.0,-2.0 -9.6,0.8 -8.8,2.8 C-6.8,1.2 -5.4,0.2 -4.4,-0.2 L-6.4,9.4 L6.4,9.4 L4.4,-0.2 C5.4,0.2 6.8,1.2 8.8,2.8 C9.6,0.8 10.0,-2.0 10.2,-5.2 C8.2,-4.6 5.8,-4.4 3.0,-4.2 Z"
+            fill={color}
+          />
+          {/* Contrasting rounded cowl hood & pointed V-shawl draping over the chest */}
+          <path
+            d="M0,-10.0 C2.6,-10.0 4.0,-8.0 3.7,-5.0 L5.2,-3.4 L0,3.2 L-5.2,-3.4 L-3.7,-5.0 C-4.0,-8.0 -2.6,-10.0 0,-10.0 Z"
+            fill={hood}
+            opacity={distinctHood ? 1 : 0.72}
+            stroke={distinctHood ? color : "none"}
+            strokeWidth={distinctHood ? 0.55 : 0}
             strokeLinejoin="round"
           />
-          {/* Narrow slanted sinister eye slits gleaming from beneath the deep hood */}
-          <path d="M-2.2,-6.4 L-0.5,-5.5 L-1.9,-5.1 Z" fill={cutout} />
-          <path d="M2.2,-6.4 L0.5,-5.5 L1.9,-5.1 Z" fill={cutout} />
+          {/* Smooth rounded faceless shadow void inside the hood (no eyes) */}
+          <ellipse cx={0} cy={-6.4} rx={1.65} ry={2.25} fill={face} />
         </g>
       );
+    }
 
     case 1: // Zombie — bold front-3/4 shambling undead (matching physical tile's lurching pose in clean flat silhouette)
       return (
