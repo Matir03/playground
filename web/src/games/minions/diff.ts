@@ -69,7 +69,7 @@ function necroHp(d: DecodedBoard, side: number): number {
 
 /** The changes from `prev` to `next`; null when they are different boards. */
 export function diffPositions(prev: DecodedBoard, next: DecodedBoard, marks?: Marks): PositionDiff | null {
-  if (prev.n !== next.n) return null;
+  if (prev.n !== next.n || prev.graveyardMask !== next.graveyardMask || prev.waterMask !== next.waterMask) return null;
   const spec = prev.spec;
   const movedFrom = new Map<number, number>();
   const movedTo = new Map<number, number>();
@@ -186,7 +186,7 @@ export function diffPositions(prev: DecodedBoard, next: DecodedBoard, marks?: Ma
   }
 
   const holder = (d: DecodedBoard, g: number) => (d.cells[g] !== 0 ? pieceSide(d.cells[g]) : null);
-  for (const g of spec.graveyardCells) {
+  for (const g of next.graveyardCells) {
     const [hp, hn] = [holder(prev, g), holder(next, g)];
     if (hp !== hn) graveyardFlipped.set(g, { prev: hp, next: hn });
   }

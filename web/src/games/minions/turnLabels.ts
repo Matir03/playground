@@ -310,6 +310,7 @@ function moveRings(acts: TurnAction[]): Map<number, number> {
 export function parseTurnBreakdown(labels?: string | string[], board?: DecodedBoard, boardN?: BoardSize): TurnBreakdown {
   const n: BoardSize = board?.n ?? boardN ?? 7;
   const spec = getBoardSpec(n);
+  const isGy = board ? board.isGraveyard : spec.defaultIsGraveyard;
   const acts = parseActions(labels, n);
   // No attacks: tier-2 commitments (or a turn of moves and spawns only). The
   // engine may list `Stage::Moves` commitments in any order, so a mover is
@@ -336,7 +337,7 @@ export function parseTurnBreakdown(labels?: string | string[], board?: DecodedBo
   let active = false;
 
   const claims = (from: number, to: number) => {
-    if (!spec.isGraveyard[to]) return false;
+    if (!isGy[to]) return false;
     const own = ownerAt0(to);
     const c = moverAt(from);
     const mover = board ? (c ? pieceSide(c) : board.side) : null;
@@ -495,7 +496,7 @@ export function parseTurnBreakdown(labels?: string | string[], board?: DecodedBo
           unit: a.unit,
           bought: false,
           cost: 0,
-          onGraveyard: spec.isGraveyard[a.cell],
+          onGraveyard: isGy[a.cell],
         });
         if (cells && board) cells[a.cell] = encodeCell(board.side, UNIT_BY_CH[a.unit]?.idx ?? 1);
         break;

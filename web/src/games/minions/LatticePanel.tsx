@@ -29,6 +29,7 @@ import {
   bytesToHex,
   pieceSide,
   pieceUnit,
+  sameBoardIgnoringPly,
   tryDecodeBoard,
   unitCouldAttack,
 } from "./boardModel";
@@ -2983,11 +2984,6 @@ function LatticePanelInner({
     openAbortRef.current = ac;
     setBusy(true);
     setError(null);
-    const sameBoardIgnoringPly = (a: string, b: string) =>
-      a.length === b.length
-      && a.length >= 10
-      && a.slice(0, -10).toLowerCase() === b.slice(0, -10).toLowerCase()
-      && a.slice(-2).toLowerCase() === b.slice(-2).toLowerCase();
     (async () => {
       try {
         if (initialSearchId) {

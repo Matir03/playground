@@ -7,6 +7,7 @@ import { Go9Board } from "./games/go9/Board";
 import { AmazonsBoard } from "./games/amazons/Board";
 import { HexBoard } from "./games/hex/Board";
 import { MinionsBoard, gameStateFromHex } from "./games/minions/Board";
+import { isValidStateHex } from "./games/minions/boardModel";
 import { LatticePanel } from "./games/minions/LatticePanel";
 import { Recordings } from "./games/minions/Recordings";
 import { Trees } from "./games/minions/Trees";
@@ -86,7 +87,7 @@ function readRoute(): Route {
     const parsed = rawSearch ? Number(rawSearch) : NaN;
     const searchId = Number.isInteger(parsed) && parsed > 0 ? parsed : null;
     const rawState = getUrlParam("state")?.trim() ?? "";
-    const stateHex = /^[0-9a-fA-F]{266}$|^[0-9a-fA-F]{470}$/.test(rawState) ? rawState : null;
+    const stateHex = isValidStateHex(rawState) ? rawState : null;
     return { view: "embed-lattice", searchId, stateHex };
   }
   const view = getUrlParam("view");

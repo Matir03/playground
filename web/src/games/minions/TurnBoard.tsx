@@ -565,7 +565,7 @@ function hexTooltip(d: DecodedBoard, i: number): string {
   } else {
     parts.push("empty");
   }
-  if (d.spec.isGraveyard[i]) parts.push("graveyard");
+  if (d.isGraveyard[i]) parts.push("graveyard");
   return parts.join(" · ");
 }
 
@@ -730,7 +730,7 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
         <g pointerEvents="none">
           {cells.map((i) => {
             const c = d.cells[i];
-            const grave = spec.isGraveyard[i];
+            const grave = d.isGraveyard[i];
             const isSpawn = spawnSet?.has(i) ?? false;
             const isSel = selected === i;
             const isAttack = !ringMode && (attackSet?.has(i) ?? false);
@@ -819,7 +819,7 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
                 <Piece
                   cell={c}
                   pstate={d.pstate[i]}
-                  grave={spec.isGraveyard[i]}
+                  grave={d.isGraveyard[i]}
                   spawned={!!diff?.spawned.has(i)}
                   showStats={showStats}
                   lethal={d.winner === 0 && pieceUnit(c) === 0 && (necroLethal?.[pieceSide(c)] ?? false)}

@@ -76,6 +76,7 @@ import {
   PHASE_ATTACK,
   applyStagedSpawns,
   attackTargets,
+  bytesToHex,
   canAttackPiece,
   canMovePiece,
   canSwapUnits,
@@ -89,7 +90,9 @@ import {
   hasAttacked,
   hasMoved,
   hexToBytes,
+  initialRandomMapBoard,
   isExhausted,
+  isValidStateHex,
   minimalMovementAttackOrigin,
   moveTargets,
   netWorth,
@@ -229,7 +232,7 @@ function endReason(d: DecodedBoard, o: Outcome): string {
   // A graveyard win is decided at the end of the loser's turn, so the winner is
   // to move; anything else at the turn cap was adjudicated on net worth.
   if (d.side === winner && held >= d.spec.graveyardsToWin) {
-    return `${SIDE_LABEL[winner]} held ${held} of the ${d.spec.graveyardXy.length} graveyards at the end of ${SIDE_LABEL[loser]}'s turn`;
+    return `${SIDE_LABEL[winner]} held ${held} of the ${d.graveyardCells.length} graveyards at the end of ${SIDE_LABEL[loser]}'s turn`;
   }
   return `turn ${d.turn} cap reached — ${SIDE_LABEL[winner]} ahead on net worth, $${netWorth(d, winner)} to $${netWorth(d, loser)}`;
 }
@@ -550,7 +553,7 @@ export function MinionsBoard({
   }, []);
   const deepLinkStateHex = useMemo(() => {
     const raw = getUrlParam("state")?.trim() ?? "";
-    return /^[0-9a-fA-F]{266}$|^[0-9a-fA-F]{470}$/.test(raw) ? raw : null;
+    return isValidStateHex(raw) ? raw : null;
   }, []);
   // The lattice player's searches (engine started with --lattice-net): shown
   // whenever that engine answers, unless hidden.
@@ -2721,6 +2724,11 @@ export function MinionsBoard({
     if (tcOn) resetClock();
     void newGame();
   };
+  const restartRandomMap = () => {
+    if (tcOn) resetClock();
+    const n = d?.n ?? DEFAULT_N;
+    void newGame(bytesToHex(encodeBoard(initialRandomMapBoard(getBoardSpec(n)))));
+  };
 
   const me = d?.side ?? 0;
   const endLabel = d == null ? "End" : "End turn";
@@ -2774,6 +2782,15 @@ export function MinionsBoard({
           <SeatPicker side={1} label={SIDE_LABEL[1]} seat={secondSeat} onChange={(v) => changeSeat(1, v)} />
           <button type="button" className="btn btn--sm btn--primary" onClick={restart} disabled={busy}>
             New game
+          </button>
+          <button
+            type="button"
+            className="btn btn--sm"
+            onClick={restartRandomMap}
+            disabled={busy}
+            title="Start a new game on a freshly randomized symmetric map"
+          >
+            Random map
           </button>
           {/* Pause is not analysis: the seats and the record stay as they are,
               and an in-flight search is cut off rather than allowed to land the
@@ -2864,9 +2881,20 @@ export function MinionsBoard({
             <div style={{ fontSize: "1.02rem", fontWeight: 700 }}>Game over — {outcomeLabel(state.outcome)}</div>
             <div style={{ fontSize: "0.84rem", opacity: 0.9 }}>{endReason(d, state.outcome)}</div>
           </div>
-          <button type="button" className="btn btn--sm" onClick={restart} disabled={busy}>
-            New game
-          </button>
+          <div style={{ display: "flex", gap: "0.4rem" }}>
+            <button type="button" className="btn btn--sm" onClick={restart} disabled={busy}>
+              New game
+            </button>
+            <button
+              type="button"
+              className="btn btn--sm"
+              onClick={restartRandomMap}
+              disabled={busy}
+              title="Start a new game on a freshly randomized symmetric map"
+            >
+              Random map
+            </button>
+          </div>
         </div>
       )}
 
@@ -2875,7 +2903,7 @@ export function MinionsBoard({
           <span aria-hidden>⚠</span>
           <span>
             <strong>Cannot draw this position.</strong> The engine sent a {shownState.payload.length}-byte state; expected
-            133 (7×7) or 235 (10×10). Is the engine built for a different board size?
+            133/165 (7×7) or 235/267 (10×10). Is the engine built for a different board size?
           </span>
         </div>
       )}
@@ -3897,7 +3925,7 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
                   : "";
       const futureOrigin = p.selected !== null && !p.ringMode ? p.futureAttackMap.get(i) : undefined;
       const futureHint = futureOrigin !== undefined ? ` · click to move via ${spec.cellName(futureOrigin)} & attack` : "";
-      return `${spec.cellName(i)} · ${what}${actState}${futureHint}${spec.isGraveyard[i] ? " · graveyard" : ""}`;
+      return `${spec.cellName(i)} · ${what}${actState}${futureHint}${d.isGraveyard[i] ? " · graveyard" : ""}`;
     },
     [d, p.stagedCells, p.selected, p.ringMode, p.futureAttackMap, spec],
   );

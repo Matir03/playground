@@ -175,7 +175,8 @@ function summary(g: Game, i: number) {
   const top = (t: Game) => t.cands.reduce((a: Game, b: Game) => (b.n > a.n ? b : a));
 
   const posLen = turns[0]?.pos?.length;
-  const board_n: 7 | 10 | null = posLen === 266 ? 7 : posLen === 470 ? 10 : null;
+  const board_n: 7 | 10 | null =
+    posLen === 266 || posLen === 330 ? 7 : posLen === 470 || posLen === 534 ? 10 : null;
 
   const playedQs: number[] = [];
   let refutedFav = 0;

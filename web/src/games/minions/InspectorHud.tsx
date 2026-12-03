@@ -745,7 +745,7 @@ export function UnitInspectorCard({
   const spec = board.spec;
   const c = board.cells[cell];
   const p = board.pstate[cell];
-  const grave = spec.isGraveyard[cell];
+  const grave = board.isGraveyard[cell];
   const def = c ? UNITS[pieceUnit(c)] : null;
   const side = c ? pieceSide(c) : null;
 

@@ -8,8 +8,10 @@
  *   - cells `i = y*n + x`, `x` = file `a..`, `y` = row `0..` (`map::cell_name`);
  *   - neighbour offsets `W(-1,0) NW(-1,+1) NE(0,+1) E(+1,0) SE(+1,-1) SW(0,-1)`;
  *   - state bytes: cells, pstate, money (2×u16 LE), reinforcements (2×5),
- *     nw_hist (6×i16 LE), side, phase, turn (u16 LE), ply (u32 LE), winner
- *     (`Minions::encode_state`), 133 bytes for 7×7 and 235 for 10×10;
+ *     nw_hist (6×i16 LE), side, phase, turn (u16 LE), ply (u32 LE), winner,
+ *     plus v2 map suffix graveyards (u128 LE) + water (u128 LE)
+ *     (`Minions::encode_state`), 165 bytes (133 legacy) for 7×7 and 267 (235
+ *     legacy) for 10×10;
  *   - `cells[i]`: 0 empty, else `1 + unit + 6*side`; `pstate[i]`: bit0 moved,
  *     bit1 attacked, bit2 exhausted, bits3..5 damage taken this turn.
  */
@@ -28,6 +30,8 @@ export const MAX_TURNS = 30;
 export const ADJ_WINDOW = 6;
 /** game::BASE_INCOME: income per turn before graveyards. */
 export const BASE_INCOME = 3;
+/** game::START_MONEY_SECOND: default second-player gold handicap. */
+export const START_MONEY_SECOND = 3;
 /** units::NUM_UNITS. */
 export const NUM_UNITS = 6;
 /** game::MAX_CYCLE. */
@@ -37,13 +41,23 @@ export const MAX_CELL_BYTE = 2 * NUM_UNITS;
 /** game::PHASE_ATTACK / PHASE_SPAWN. */
 export const PHASE_ATTACK = 0;
 export const PHASE_SPAWN = 1;
+/** Size of each bitboard mask in the v2 wire suffix (u128 LE). */
+export const MAP_MASK_BYTES = 16;
+/** Total v2 wire suffix length: graveyards (16B) + water (16B). */
+export const MAP_SUFFIX_BYTES = 2 * MAP_MASK_BYTES;
 
-/** Wire size of an encoded state for an `n`×`n` board (game::STATE_BYTES). */
-export function stateBytes(n: number): number {
+/** Legacy wire size (no map suffix; standard map implied). */
+export function legacyStateBytes(n: number): number {
   return 2 * n * n + 4 + 2 * BUYABLE.length + 2 * ADJ_WINDOW + 1 + 1 + 2 + 4 + 1;
 }
-export const STATE_BYTES_7 = 133;
-export const STATE_BYTES_10 = 235;
+/** Current (v2) wire size of an encoded state for an `n`×`n` board (game::STATE_BYTES). */
+export function stateBytes(n: number): number {
+  return legacyStateBytes(n) + MAP_SUFFIX_BYTES;
+}
+export const STATE_BYTES_7_LEGACY = 133;
+export const STATE_BYTES_10_LEGACY = 235;
+export const STATE_BYTES_7 = 165;
+export const STATE_BYTES_10 = 267;
 
 /** Byte offsets of each field of an encoded state. */
 export interface StateOffsets {
@@ -57,6 +71,9 @@ export interface StateOffsets {
   turn: number;
   ply: number;
   winner: number;
+  graveyards: number;
+  water: number;
+  legacyTotal: number;
   total: number;
 }
 
@@ -66,7 +83,23 @@ export function stateOffsets(n: BoardSize): StateOffsets {
   const reinf = money + 4;
   const nwHist = reinf + 2 * BUYABLE.length;
   const side = nwHist + 2 * ADJ_WINDOW;
-  return { cells: 0, pstate: cells, money, reinf, nwHist, side, phase: side + 1, turn: side + 2, ply: side + 4, winner: side + 8, total: side + 9 };
+  const legacyTotal = side + 9;
+  return {
+    cells: 0,
+    pstate: cells,
+    money,
+    reinf,
+    nwHist,
+    side,
+    phase: side + 1,
+    turn: side + 2,
+    ply: side + 4,
+    winner: side + 8,
+    graveyards: legacyTotal,
+    water: legacyTotal + MAP_MASK_BYTES,
+    legacyTotal,
+    total: legacyTotal + MAP_SUFFIX_BYTES,
+  };
 }
 
 // ── hex ─────────────────────────────────────────────────────────────────────
@@ -89,17 +122,56 @@ export function bytesToHex(bytes: Uint8Array): string {
   return s;
 }
 
-/** Board size from an encoded state's length, or null for any other length. */
+/** Board size from an encoded state's length (legacy or v2), or null for any other length. */
 export function detectBoardSize(byteLen: number): BoardSize | null {
-  if (byteLen === STATE_BYTES_7) return 7;
-  if (byteLen === STATE_BYTES_10) return 10;
+  if (byteLen === STATE_BYTES_7 || byteLen === STATE_BYTES_7_LEGACY) return 7;
+  if (byteLen === STATE_BYTES_10 || byteLen === STATE_BYTES_10_LEGACY) return 10;
   return null;
+}
+
+/** Bitmask (u128 BigInt) helpers for dynamic graveyard / water masks. */
+export function maskFromCells(cells: Iterable<number>): bigint {
+  let mask = 0n;
+  for (const c of cells) mask |= 1n << BigInt(c);
+  return mask;
+}
+
+export function cellsFromMask(mask: bigint, numCells: number): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < numCells; i++) {
+    if (((mask >> BigInt(i)) & 1n) !== 0n) out.push(i);
+  }
+  return out;
+}
+
+function maskToBoolArray(mask: bigint, numCells: number): boolean[] {
+  const out = new Array<boolean>(numCells).fill(false);
+  for (let i = 0; i < numCells; i++) {
+    if (((mask >> BigInt(i)) & 1n) !== 0n) out[i] = true;
+  }
+  return out;
+}
+
+function readU128LE(dv: DataView, offset: number): bigint {
+  const w0 = BigInt(dv.getUint32(offset, true));
+  const w1 = BigInt(dv.getUint32(offset + 4, true));
+  const w2 = BigInt(dv.getUint32(offset + 8, true));
+  const w3 = BigInt(dv.getUint32(offset + 12, true));
+  return w0 | (w1 << 32n) | (w2 << 64n) | (w3 << 96n);
+}
+
+function writeU128LE(dv: DataView, offset: number, mask: bigint): void {
+  const m32 = 0xffffffffn;
+  dv.setUint32(offset, Number(mask & m32), true);
+  dv.setUint32(offset + 4, Number((mask >> 32n) & m32), true);
+  dv.setUint32(offset + 8, Number((mask >> 64n) & m32), true);
+  dv.setUint32(offset + 12, Number((mask >> 96n) & m32), true);
 }
 
 // ── board spec ──────────────────────────────────────────────────────────────
 
-/** map::GRAVEYARD_XY per size. */
-const GRAVEYARD_XY: Record<BoardSize, [number, number][]> = {
+/** map::GRAVEYARD_XY per size (standard default map). */
+const DEFAULT_GRAVEYARD_XY: Record<BoardSize, [number, number][]> = {
   7: [[1, 4], [5, 2], [4, 1], [2, 5], [0, 3], [6, 3]],
   10: [[4, 4], [5, 5], [2, 6], [7, 3], [6, 2], [3, 7], [0, 4], [9, 5], [4, 0], [5, 9]],
 };
@@ -129,14 +201,22 @@ export interface BoardSpec {
   n: BoardSize;
   /** n*n. */
   cells: number;
-  /** Encoded state length. */
+  /** Valid-cell bitmask: `(1n << BigInt(cells)) - 1n`. */
+  fullMask: bigint;
+  /** Encoded v2 state length (165 for 7×7, 267 for 10×10). */
   stateBytes: number;
+  /** Legacy encoded state length (133 for 7×7, 235 for 10×10). */
+  legacyStateBytes: number;
   offsets: StateOffsets;
-  graveyardXy: readonly [number, number][];
-  /** Graveyard cell indices, in GRAVEYARD_XY order. */
-  graveyardCells: number[];
+  /** Standard-map graveyard coordinates (fallback only; live boards use `d.isGraveyard`). */
+  defaultGraveyardXy: readonly [number, number][];
+  /** Standard-map graveyard cell indices in ascending cell order. */
+  defaultGraveyardCells: readonly number[];
+  /** Standard-map graveyard bitmask. */
+  defaultGraveyardMask: bigint;
+  /** Standard-map graveyard lookup (fallback only; live boards use `d.isGraveyard`). */
+  defaultIsGraveyard: readonly boolean[];
   graveyardsToWin: number;
-  isGraveyard: boolean[];
   /** In-bounds neighbours of each cell, in DIRS order (rim cells have fewer). */
   neighbors: number[][];
   /** Necromancer start cells, [yellow, blue]. */
@@ -145,6 +225,10 @@ export interface BoardSpec {
   cellY(i: number): number;
   /** (x, y) to index; -1 when off the board. */
   cellIdx(x: number, y: number): number;
+  /** 180° rotational symmetry: `(x, y) -> (n-1-x, n-1-y)` = `cells - 1 - i`. */
+  rotCell(i: number): number;
+  /** Necromancer-axis reflection: `(x, y) -> (n-1-y, n-1-x)`. */
+  reflectNecro(i: number): number;
   /** 0-based engine name (`map::cell_name`): `a0`, ..., `g6` / `j9`. `??` off the board. */
   cellName(i: number): string;
   /** Inverse of `cellName`; null when malformed or off this board. */
@@ -167,10 +251,13 @@ const SPECS = new Map<BoardSize, BoardSpec>();
 
 function buildSpec(n: BoardSize): BoardSpec {
   const cells = n * n;
+  const fullMask = (1n << BigInt(cells)) - 1n;
   const cellX = (i: number) => i % n;
   const cellY = (i: number) => Math.floor(i / n);
   const inBounds = (x: number, y: number) => x >= 0 && x < n && y >= 0 && y < n;
   const cellIdx = (x: number, y: number) => (inBounds(x, y) ? y * n + x : -1);
+  const rotCell = (i: number) => cells - 1 - i;
+  const reflectNecro = (i: number) => (n - 1 - cellX(i)) * n + (n - 1 - cellY(i));
   const hexDist = (a: number, b: number) => {
     const dx = cellX(a) - cellX(b);
     const dy = cellY(a) - cellY(b);
@@ -185,27 +272,32 @@ function buildSpec(n: BoardSize): BoardSpec {
     }
     return out;
   });
-  const graveyardXy = GRAVEYARD_XY[n];
-  const graveyardCells = graveyardXy.map(([x, y]) => y * n + x);
-  const isGraveyard = new Array<boolean>(cells).fill(false);
-  for (const c of graveyardCells) isGraveyard[c] = true;
+  const defaultGraveyardXy = DEFAULT_GRAVEYARD_XY[n];
+  const defaultGraveyardMask = maskFromCells(defaultGraveyardXy.map(([x, y]) => y * n + x));
+  const defaultGraveyardCells = cellsFromMask(defaultGraveyardMask, cells);
+  const defaultIsGraveyard = maskToBoolArray(defaultGraveyardMask, cells);
   const [s0, s1] = NECRO_START_XY[n];
   const vSpan = (n - 1) / 2 + (n - 1);
   const names = Array.from({ length: cells }, (_, i) => `${FILES[cellX(i)]}${cellY(i)}`);
   return {
     n,
     cells,
+    fullMask,
     stateBytes: stateBytes(n),
+    legacyStateBytes: legacyStateBytes(n),
     offsets: stateOffsets(n),
-    graveyardXy,
-    graveyardCells,
+    defaultGraveyardXy,
+    defaultGraveyardCells,
+    defaultGraveyardMask,
+    defaultIsGraveyard,
     graveyardsToWin: GRAVEYARDS_TO_WIN[n],
-    isGraveyard,
     neighbors,
     necroStart: [s0[1] * n + s0[0], s1[1] * n + s1[0]],
     cellX,
     cellY,
     cellIdx,
+    rotCell,
+    reflectNecro,
     cellName: (i) => (Number.isInteger(i) && i >= 0 && i < cells ? names[i] : "??"),
     parseCell: (s) => {
       const m = /^([a-j])(\d)$/.exec(s.trim());
@@ -256,16 +348,46 @@ export interface DecodedBoard {
   ply: number;
   /** 0 in progress, 1 yellow won, 2 blue won, 3 draw. */
   winner: number;
+  /** Bitmask (u128) of graveyards on this board. */
+  graveyardMask: bigint;
+  /** Bitmask (u128) of water hexes on this board (Step 2 forward-compat; 0n in Step 1). */
+  waterMask: bigint;
+  /** Per-cell graveyard lookup (derived from `graveyardMask`). */
+  isGraveyard: readonly boolean[];
+  /** Graveyard cell indices in ascending order (derived from `graveyardMask`). */
+  graveyardCells: readonly number[];
+  /** Per-cell water lookup (derived from `waterMask`). */
+  isWater: readonly boolean[];
+  /** Water cell indices in ascending order (derived from `waterMask`). */
+  waterCells: readonly number[];
 }
 
-/** Decode an encoded state (bytes or hex). Throws a descriptive Error on any
- *  payload `Minions::decode_state` would reject. */
+export function isGraveyard(d: DecodedBoard, cell: number): boolean {
+  return !!d.isGraveyard[cell];
+}
+
+export function boardGraveyardCells(d: DecodedBoard): readonly number[] {
+  return d.graveyardCells;
+}
+
+export function isWater(d: DecodedBoard, cell: number): boolean {
+  return !!d.isWater[cell];
+}
+
+export function boardWaterCells(d: DecodedBoard): readonly number[] {
+  return d.waterCells;
+}
+
+/** Decode an encoded state (bytes or hex, legacy or v2). Throws a descriptive
+ *  Error on malformed payloads. Accepts non-zero `waterMask` for Step 2
+ *  forward compatibility (only rejects out-of-bounds bits or graveyard/water
+ *  overlap; flyers may occupy water). */
 export function decodeBoard(input: Uint8Array | string): DecodedBoard {
   const p = typeof input === "string" ? hexToBytes(input) : input;
   const n = detectBoardSize(p.length);
   if (n === null) {
     throw new Error(
-      `minions state: expected ${STATE_BYTES_7} (7×7) or ${STATE_BYTES_10} (10×10) bytes, got ${p.length}`,
+      `minions state: expected ${STATE_BYTES_7_LEGACY}/${STATE_BYTES_7} (7×7) or ${STATE_BYTES_10_LEGACY}/${STATE_BYTES_10} (10×10) bytes, got ${p.length}`,
     );
   }
   const spec = getBoardSpec(n);
@@ -283,6 +405,43 @@ export function decodeBoard(input: Uint8Array | string): DecodedBoard {
   if (side > 1) throw new Error(`minions state: bad side byte ${side}`);
   if (phase > PHASE_SPAWN) throw new Error(`minions state: bad phase byte ${phase}`);
   if (winner > 3) throw new Error(`minions state: bad winner byte ${winner}`);
+
+  let graveyardMask: bigint;
+  let waterMask: bigint;
+  let isGy: readonly boolean[];
+  let gyCells: readonly number[];
+  let isWt: readonly boolean[];
+  let wtCells: readonly number[];
+  if (p.length === o.legacyTotal) {
+    graveyardMask = spec.defaultGraveyardMask;
+    waterMask = 0n;
+    isGy = spec.defaultIsGraveyard;
+    gyCells = spec.defaultGraveyardCells;
+    isWt = maskToBoolArray(0n, spec.cells);
+    wtCells = [];
+  } else {
+    graveyardMask = readU128LE(dv, o.graveyards);
+    waterMask = readU128LE(dv, o.water);
+    if ((graveyardMask & ~spec.fullMask) !== 0n) {
+      throw new Error("minions state: graveyard mask has out-of-bounds bits set");
+    }
+    if ((waterMask & ~spec.fullMask) !== 0n) {
+      throw new Error("minions state: water mask has out-of-bounds bits set");
+    }
+    if ((graveyardMask & waterMask) !== 0n) {
+      throw new Error("minions state: graveyard and water masks overlap");
+    }
+    if (graveyardMask === spec.defaultGraveyardMask) {
+      isGy = spec.defaultIsGraveyard;
+      gyCells = spec.defaultGraveyardCells;
+    } else {
+      isGy = maskToBoolArray(graveyardMask, spec.cells);
+      gyCells = cellsFromMask(graveyardMask, spec.cells);
+    }
+    isWt = maskToBoolArray(waterMask, spec.cells);
+    wtCells = waterMask === 0n ? [] : cellsFromMask(waterMask, spec.cells);
+  }
+
   const k = BUYABLE.length;
   const nwHist: number[] = [];
   for (let j = 0; j < ADJ_WINDOW; j++) nwHist.push(dv.getInt16(o.nwHist + 2 * j, true));
@@ -299,6 +458,12 @@ export function decodeBoard(input: Uint8Array | string): DecodedBoard {
     turn: dv.getUint16(o.turn, true),
     ply: dv.getUint32(o.ply, true),
     winner,
+    graveyardMask,
+    waterMask,
+    isGraveyard: isGy,
+    graveyardCells: gyCells,
+    isWater: isWt,
+    waterCells: wtCells,
   };
 }
 
@@ -312,7 +477,46 @@ export function tryDecodeBoard(input: Uint8Array | string | null | undefined): D
   }
 }
 
-/** Encode back to the wire format (the inverse of `decodeBoard`). */
+/** True when `raw` is a clean hex string representing a valid legacy or v2 Minions state. */
+export function isValidStateHex(raw: string): boolean {
+  if (!raw || !/^[0-9a-fA-F]+$/.test(raw)) return false;
+  return tryDecodeBoard(raw) !== null;
+}
+
+/** Compare two encoded state hex strings (legacy or v2) ignoring only the 4-byte
+ *  `ply` field, while requiring matching board size, pieces, scalars, graveyards,
+ *  and water. Returns false if either string is not a valid state. */
+export function sameBoardIgnoringPly(aHex: string, bHex: string): boolean {
+  const a = tryDecodeBoard(aHex);
+  const b = tryDecodeBoard(bHex);
+  if (!a || !b || a.n !== b.n) return false;
+  if (
+    a.side !== b.side ||
+    a.phase !== b.phase ||
+    a.turn !== b.turn ||
+    a.winner !== b.winner ||
+    a.money[0] !== b.money[0] ||
+    a.money[1] !== b.money[1] ||
+    a.graveyardMask !== b.graveyardMask ||
+    a.waterMask !== b.waterMask
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.spec.cells; i++) {
+    if (a.cells[i] !== b.cells[i] || a.pstate[i] !== b.pstate[i]) return false;
+  }
+  for (let s = 0; s < 2; s++) {
+    for (let k = 0; k < BUYABLE.length; k++) {
+      if (a.reinforcements[s][k] !== b.reinforcements[s][k]) return false;
+    }
+  }
+  for (let j = 0; j < ADJ_WINDOW; j++) {
+    if (a.nwHist[j] !== b.nwHist[j]) return false;
+  }
+  return true;
+}
+
+/** Encode back to the v2 wire format (`165B` for 7×7, `267B` for 10×10). */
 export function encodeBoard(d: DecodedBoard): Uint8Array {
   const o = d.spec.offsets;
   const p = new Uint8Array(o.total);
@@ -329,6 +533,8 @@ export function encodeBoard(d: DecodedBoard): Uint8Array {
   dv.setUint16(o.turn, d.turn, true);
   dv.setUint32(o.ply, d.ply, true);
   p[o.winner] = d.winner;
+  writeU128LE(dv, o.graveyards, d.graveyardMask);
+  writeU128LE(dv, o.water, d.waterMask);
   return p;
 }
 
@@ -388,7 +594,7 @@ export function canAttackPiece(d: DecodedBoard, i: number): boolean {
 
 export function graveyardsHeld(d: DecodedBoard, side: number): number {
   let k = 0;
-  for (const g of d.spec.graveyardCells) if (d.cells[g] !== 0 && pieceSide(d.cells[g]) === side) k++;
+  for (const g of d.graveyardCells) if (d.cells[g] !== 0 && pieceSide(d.cells[g]) === side) k++;
   return k;
 }
 
@@ -750,7 +956,7 @@ export interface BoardSummary {
 }
 
 function summarizeSide(d: DecodedBoard, side: number): SideSummary {
-  const graveyardCells = d.spec.graveyardCells.filter((g) => d.cells[g] !== 0 && pieceSide(d.cells[g]) === side);
+  const graveyardCells = d.graveyardCells.filter((g) => d.cells[g] !== 0 && pieceSide(d.cells[g]) === side);
   let unitCount = 0;
   let necroCell: number | null = null;
   for (let i = 0; i < d.spec.cells; i++) {
@@ -1079,4 +1285,267 @@ export function replayMovesLocal(
     steps.push({ move, board: cur });
   }
   return { board: cur, steps };
+}
+
+// ── random map generation (mirrors minions-python/minions/rules/maps.py) ────
+
+export type MapSymmetry = "rotational" | "reflectional";
+
+export interface GeneratedMap {
+  graveyardMask: bigint;
+  waterMask: bigint;
+  symmetry: MapSymmetry;
+}
+
+function shuffleInPlace<T>(arr: T[], rng: () => number): void {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    const tmp = arr[i];
+    arr[i] = arr[j];
+    arr[j] = tmp;
+  }
+}
+
+/** Generate a symmetric random Minions map matching `minions/rules/maps.py`
+ *  and Rust `map::generate_random_map`:
+ *  - 50/50 rotational (180°) vs reflectional (necromancer-axis) symmetry,
+ *    re-sampled inside the retry loop;
+ *  - Fixed spawns excluded (14 hexes: both necromancers + their 6 zombies);
+ *  - Duplicate-weighted `yellow_near_spawn` seeding (18 entries on 10×10,
+ *    cap 4 on 10×10 / cap 2 on 7×7);
+ *  - Pairwise graveyard separation (`hexDist >= 2`), exact graveyard count
+ *    (10 on 10×10, 6 on 7×7), and `near_spawns >= 2`;
+ *  - Optional Step 2 water (`withWater = true`, off by default in Step 1) with
+ *    exact upstream count distribution and BFS connectivity check. */
+export function generateRandomMap(
+  specOrN: BoardSpec | BoardSize,
+  withWater = false,
+  rng: () => number = Math.random,
+): GeneratedMap {
+  const spec = typeof specOrN === "number" ? getBoardSpec(specOrN) : specOrN;
+  const cells = spec.cells;
+  const gyCount = spec.defaultGraveyardCells.length;
+  const nearCap = spec.n === 7 ? 2 : 4;
+
+  const spawnYellow = [spec.necroStart[0], ...spec.neighbors[spec.necroStart[0]]];
+  const spawnBlue = [spec.necroStart[1], ...spec.neighbors[spec.necroStart[1]]];
+  const spawnHexes = new Set<number>([...spawnYellow, ...spawnBlue]);
+
+  // Keep multiplicity (18 entries on 10×10: 6 shared neighbors with weight 2, 6 corner neighbors with weight 1).
+  const yellowNearSpawn: number[] = [];
+  for (const s of spawnYellow) {
+    for (const nb of spec.neighbors[s]) {
+      if (!spawnHexes.has(nb)) yellowNearSpawn.push(nb);
+    }
+  }
+
+  const pairAllowed = (
+    pair: number[],
+    target: Set<number>,
+    forbidden: Set<number>,
+    separated: boolean,
+  ): boolean => {
+    for (const h of pair) {
+      if (forbidden.has(h) || target.has(h)) return false;
+    }
+    if (!separated) return true;
+    if (pair.length === 2 && spec.hexDist(pair[0], pair[1]) <= 1) return false;
+    for (const h of pair) {
+      for (const other of target) {
+        if (spec.hexDist(h, other) <= 1) return false;
+      }
+    }
+    return true;
+  };
+
+  const symmetricAdd = (
+    target: Set<number>,
+    h: number,
+    sym: (i: number) => number,
+    forbidden: Set<number>,
+    separated: boolean,
+  ): boolean => {
+    const partner = sym(h);
+    const pair = partner === h ? [h] : [h, partner];
+    if (!pairAllowed(pair, target, forbidden, separated)) return false;
+    for (const c of pair) target.add(c);
+    return true;
+  };
+
+  const fillSymmetric = (
+    target: Set<number>,
+    count: number,
+    sym: (i: number) => number,
+    forbidden: Set<number>,
+    separated: boolean,
+  ): void => {
+    const candidates = Array.from({ length: cells }, (_, i) => i);
+    shuffleInPlace(candidates, rng);
+    for (const h of candidates) {
+      if (target.size >= count) break;
+      const partner = sym(h);
+      const pair = partner === h ? [h] : [h, partner];
+      const added = (target.has(h) ? 0 : 1) + (partner !== h && !target.has(partner) ? 1 : 0);
+      if (target.size + added > count) continue;
+      if (!pairAllowed(pair, target, forbidden, separated)) continue;
+      for (const c of pair) target.add(c);
+    }
+  };
+
+  const trimToCount = (target: Set<number>, count: number, sym: (i: number) => number): void => {
+    while (target.size > count) {
+      const sorted = [...target].sort((a, b) => a - b);
+      const h = sorted[Math.floor(rng() * sorted.length)];
+      target.delete(h);
+      target.delete(sym(h));
+    }
+  };
+
+  const reachableWithoutWater = (start: number, water: Set<number>): Set<number> => {
+    const seen = new Set<number>();
+    if (water.has(start)) return seen;
+    seen.add(start);
+    const frontier = [start];
+    while (frontier.length > 0) {
+      const cur = frontier.pop()!;
+      for (const nb of spec.neighbors[cur]) {
+        if (water.has(nb) || seen.has(nb)) continue;
+        seen.add(nb);
+        frontier.push(nb);
+      }
+    }
+    return seen;
+  };
+
+  const isValid = (graveyards: Set<number>, water: Set<number>, sym: (i: number) => number): boolean => {
+    if (graveyards.size !== gyCount) return false;
+    for (const g of graveyards) {
+      if (spawnHexes.has(g) || water.has(g) || !graveyards.has(sym(g))) return false;
+      for (const nb of spec.neighbors[g]) {
+        if (graveyards.has(nb)) return false;
+      }
+    }
+    for (const w of water) {
+      if (spawnHexes.has(w) || graveyards.has(w) || !water.has(sym(w))) return false;
+    }
+    let nearCount = 0;
+    for (const g of graveyards) {
+      for (const s of spawnHexes) {
+        if (spec.hexDist(g, s) <= 1) {
+          nearCount++;
+          break;
+        }
+      }
+    }
+    if (nearCount < 2) return false;
+    if (water.size > 0) {
+      for (const center of spec.necroStart) {
+        const reachSet = reachableWithoutWater(center, water);
+        for (const g of graveyards) {
+          if (!reachSet.has(g)) return false;
+        }
+      }
+    }
+    return true;
+  };
+
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const symmetry: MapSymmetry = rng() < 0.5 ? "rotational" : "reflectional";
+    const sym = symmetry === "rotational" ? spec.rotCell : spec.reflectNecro;
+    const graveyards = new Set<number>();
+
+    const nearCandidates = yellowNearSpawn.slice();
+    shuffleInPlace(nearCandidates, rng);
+    for (const h of nearCandidates) {
+      if (graveyards.size >= nearCap) break;
+      symmetricAdd(graveyards, h, sym, spawnHexes, true);
+    }
+
+    fillSymmetric(graveyards, gyCount, sym, spawnHexes, true);
+
+    const water = new Set<number>();
+    if (withWater) {
+      let waterCount = 5 + Math.floor(rng() * 6);
+      if (waterCount % 2 === 1) waterCount += rng() < 0.5 ? -1 : 1;
+      waterCount = Math.min(Math.max(waterCount, 4), 10);
+      const forbiddenWater = new Set<number>([...spawnHexes, ...graveyards]);
+      fillSymmetric(water, waterCount, sym, forbiddenWater, false);
+      trimToCount(water, waterCount, sym);
+    }
+
+    if (isValid(graveyards, water, sym)) {
+      return {
+        graveyardMask: maskFromCells(graveyards),
+        waterMask: maskFromCells(water),
+        symmetry,
+      };
+    }
+  }
+  throw new Error(`generateRandomMap: failed to generate valid ${spec.n}×${spec.n} map after 100 attempts`);
+}
+
+/** Opening Minions position (matching `MinionsState::default` / `with_bid`),
+ *  optionally carrying a custom graveyard/water mask and starting-money bid. */
+export function initialBoard(
+  specOrN: BoardSpec | BoardSize,
+  opts?: { graveyardMask?: bigint; waterMask?: bigint; bid?: number },
+): DecodedBoard {
+  const spec = typeof specOrN === "number" ? getBoardSpec(specOrN) : specOrN;
+  const cells = new Uint8Array(spec.cells);
+  const pstate = new Uint8Array(spec.cells);
+  for (let side = 0; side < 2; side++) {
+    const necro = spec.necroStart[side];
+    cells[necro] = encodeCell(side, 0);
+    for (const z of spec.neighbors[necro]) {
+      cells[z] = encodeCell(side, 1);
+    }
+  }
+  const bid = opts?.bid ?? START_MONEY_SECOND;
+  const money: [number, number] = bid >= 0 ? [0, bid] : [-bid, 0];
+  const diff = Math.max(-32768, Math.min(32767, money[0] - money[1]));
+  const graveyardMask = opts?.graveyardMask ?? spec.defaultGraveyardMask;
+  const waterMask = opts?.waterMask ?? 0n;
+  const isGy =
+    graveyardMask === spec.defaultGraveyardMask
+      ? spec.defaultIsGraveyard
+      : maskToBoolArray(graveyardMask, spec.cells);
+  const gyCells =
+    graveyardMask === spec.defaultGraveyardMask
+      ? spec.defaultGraveyardCells
+      : cellsFromMask(graveyardMask, spec.cells);
+  const isWt = maskToBoolArray(waterMask, spec.cells);
+  const wtCells = waterMask === 0n ? [] : cellsFromMask(waterMask, spec.cells);
+  return {
+    n: spec.n,
+    spec,
+    cells,
+    pstate,
+    money,
+    reinforcements: [
+      [0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0],
+    ],
+    nwHist: new Array<number>(ADJ_WINDOW).fill(diff),
+    side: 0,
+    phase: PHASE_ATTACK,
+    turn: 0,
+    ply: 0,
+    winner: 0,
+    graveyardMask,
+    waterMask,
+    isGraveyard: isGy,
+    graveyardCells: gyCells,
+    isWater: isWt,
+    waterCells: wtCells,
+  };
+}
+
+/** Opening Minions position on a freshly generated symmetric random map. */
+export function initialRandomMapBoard(
+  specOrN: BoardSpec | BoardSize,
+  opts?: { withWater?: boolean; rng?: () => number; bid?: number },
+): DecodedBoard {
+  const spec = typeof specOrN === "number" ? getBoardSpec(specOrN) : specOrN;
+  const { graveyardMask, waterMask } = generateRandomMap(spec, opts?.withWater ?? false, opts?.rng);
+  return initialBoard(spec, { graveyardMask, waterMask, bid: opts?.bid });
 }

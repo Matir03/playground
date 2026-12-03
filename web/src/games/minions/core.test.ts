@@ -14,15 +14,20 @@ import {
   EXHAUSTED,
   MOVED,
   STATE_BYTES_10,
+  STATE_BYTES_10_LEGACY,
   STATE_BYTES_7,
+  STATE_BYTES_7_LEGACY,
   applyMoveLocal,
   applyStagedSpawns,
   attackTargets,
   attackersOfCell,
+  boardGraveyardCells,
+  boardWaterCells,
   bytesToHex,
   canAttackPiece,
   canMovePiece,
   canSwapUnits,
+  cellsFromMask,
   damageOf,
   decodeBoard,
   decodeGameState,
@@ -30,8 +35,16 @@ import {
   encodeBoard,
   encodeCell,
   futureAttackTargets,
+  generateRandomMap,
   getBoardSpec,
   hexToBytes,
+  initialBoard,
+  initialRandomMapBoard,
+  isGraveyard,
+  isValidStateHex,
+  isWater,
+  legacyStateBytes,
+  maskFromCells,
   minimalMovementAttackOrigin,
   moveTargets,
   pieceSide,
@@ -40,6 +53,7 @@ import {
   replayMovesLocal,
   remainingHp,
   ringTargets,
+  sameBoardIgnoringPly,
   shortestMovePath,
   spawnCells,
   stateBytes,
@@ -52,7 +66,7 @@ import { diffPositions } from "./diff";
 import { marksOf, parseTurnBreakdown, stripLabelSuffix, varCellOf } from "./turnLabels";
 import { BUYABLE, SIDE_FILL, SIDE_NAME, UNITS, UNIT_BY_CH } from "./units";
 import { cellName, moveLabel, newHistory, push, pushAt } from "./history";
-import { DEFAULT_N, N, CELLS, GRAVEYARD_XY, GRAVEYARDS_TO_WIN } from "./size";
+import { DEFAULT_N, N, CELLS, GRAVEYARDS_TO_WIN } from "./size";
 import type { GameState } from "../../gen/playground/game/game_pb";
 
 interface Assert {
@@ -99,6 +113,12 @@ function mk(
     turn: 3,
     ply: 0,
     winner: 0,
+    graveyardMask: spec.defaultGraveyardMask,
+    waterMask: 0n,
+    isGraveyard: spec.defaultIsGraveyard,
+    graveyardCells: spec.defaultGraveyardCells,
+    isWater: new Array<boolean>(spec.cells).fill(false),
+    waterCells: [],
     ...extra,
   };
   return decodeBoard(encodeBoard(d));
@@ -135,7 +155,6 @@ test("size.ts shim delegates to getBoardSpec", () => {
   assert.equal(DEFAULT_N, 7);
   assert.equal(N, 7);
   assert.equal(CELLS, 49);
-  assert.deepEqual(GRAVEYARD_XY, [[1, 4], [5, 2], [4, 1], [2, 5], [0, 3], [6, 3]]);
   assert.equal(GRAVEYARDS_TO_WIN, 4);
 });
 
@@ -149,12 +168,18 @@ test("hexToBytes / bytesToHex", () => {
 });
 
 test("state sizes and detectBoardSize", () => {
+  assert.equal(legacyStateBytes(7), STATE_BYTES_7_LEGACY);
+  assert.equal(legacyStateBytes(10), STATE_BYTES_10_LEGACY);
   assert.equal(stateBytes(7), STATE_BYTES_7);
   assert.equal(stateBytes(10), STATE_BYTES_10);
-  assert.equal(STATE_BYTES_7, 133);
-  assert.equal(STATE_BYTES_10, 235);
+  assert.equal(STATE_BYTES_7_LEGACY, 133);
+  assert.equal(STATE_BYTES_10_LEGACY, 235);
+  assert.equal(STATE_BYTES_7, 165);
+  assert.equal(STATE_BYTES_10, 267);
   assert.equal(detectBoardSize(133), 7);
+  assert.equal(detectBoardSize(165), 7);
   assert.equal(detectBoardSize(235), 10);
+  assert.equal(detectBoardSize(267), 10);
   assert.equal(detectBoardSize(134), null);
 });
 
@@ -165,9 +190,11 @@ test("getBoardSpec 7x7", () => {
   assert.equal(s, getBoardSpec(7), "memoized");
   assert.equal(s.cells, 49);
   assert.equal(s.graveyardsToWin, 4);
-  assert.equal(s.graveyardCells.length, 6);
-  assert.equal(s.isGraveyard.filter(Boolean).length, 6);
-  assert.ok(s.isGraveyard[s.cellIdx(1, 4)]);
+  assert.equal(s.defaultGraveyardCells.length, 6);
+  assert.equal(s.defaultIsGraveyard.filter(Boolean).length, 6);
+  assert.ok(s.defaultIsGraveyard[s.cellIdx(1, 4)]);
+  assert.equal(s.legacyStateBytes, 133);
+  assert.equal(s.stateBytes, 165);
   assert.deepEqual(s.necroStart, [8, 40]);
   assert.equal(s.cellName(0), "a0");
   assert.equal(s.cellName(48), "g6");
@@ -195,13 +222,14 @@ test("getBoardSpec 10x10", () => {
   const s = getBoardSpec(10);
   assert.equal(s.cells, 100);
   assert.equal(s.graveyardsToWin, 8);
-  assert.equal(s.graveyardCells.length, 10);
+  assert.equal(s.defaultGraveyardCells.length, 10);
   assert.deepEqual(s.necroStart, [22, 77]);
   assert.equal(s.cellName(77), "h7");
   assert.equal(s.cellName(99), "j9");
   assert.equal(s.parseCell("j9"), 99);
   assert.equal(s.parseCell("h7"), 77);
-  assert.equal(s.stateBytes, 235);
+  assert.equal(s.legacyStateBytes, 235);
+  assert.equal(s.stateBytes, 267);
   assert.ok(s.svgW > getBoardSpec(7).svgW);
 });
 
@@ -216,9 +244,11 @@ test("decodeBoard 7x7 opening", () => {
   assert.deepEqual(d.money, [0, 3]);
   assert.deepEqual(d.nwHist, [-3, -3, -3, -3, -3, -3]);
   const bytes = encodeBoard(d);
-  assert.equal(bytes.length, 133);
+  assert.equal(bytes.length, STATE_BYTES_7);
   const again = decodeBoard(bytesToHex(bytes));
   assert.deepEqual(Array.from(again.cells), Array.from(d.cells));
+  assert.equal(again.graveyardMask, d.spec.defaultGraveyardMask);
+  assert.equal(again.waterMask, 0n);
   assert.equal(again.turn, 0);
 });
 
@@ -250,7 +280,7 @@ test("decodeBoard 10x10 fields", () => {
 });
 
 test("decodeBoard error cases", () => {
-  assert.throws(() => decodeBoard(new Uint8Array(100)), /expected 133 \(7×7\) or 235 \(10×10\) bytes, got 100/);
+  assert.throws(() => decodeBoard(new Uint8Array(100)), /expected 133\/165 \(7×7\) or 235\/267 \(10×10\) bytes, got 100/);
   const good = encodeBoard(opening(7));
   const badCell = good.slice();
   badCell[3] = 13;
@@ -404,7 +434,7 @@ test("summarizeBoard matches game.rs net_worth", () => {
     turn: 40,
   });
   const t = summarizeBoard(d);
-  assert.deepEqual(t.sides[0].graveyardCells, [c7("b4"), c7("a3")], "in GRAVEYARD_XY order");
+  assert.deepEqual(t.sides[0].graveyardCells, [c7("a3"), c7("b4")], "in ascending cell order");
   assert.equal(t.sides[0].income, 5);
   assert.equal(t.sides[0].reinfValue, 4);
   assert.equal(t.sides[0].netWorth, 5 + 6 + 4);
@@ -1026,4 +1056,290 @@ test("replayMovesLocal + removeUnitActionFromTurn: instant right-click takeback 
   const rSp = must(removeUnitActionFromTurn([new Uint8Array([2, Z]), sp], c7("b1")));
   assert.equal(rSp.removedIndex, 1);
   assert.equal(rSp.keep.length, 1);
+});
+
+// ── randomized maps & v2 wire format ────────────────────────────────────────
+
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+test("v2 wire format: legacy (133B/235B) decode -> v2 (165B/267B) round-trip + high-bit u128 masks", () => {
+  for (const n of [7, 10] as const) {
+    const spec = getBoardSpec(n);
+    const full = initialBoard(spec);
+    const v2 = encodeBoard(full);
+    assert.equal(v2.length, spec.stateBytes);
+    // Strip the 32B map suffix to build an authentic legacy payload.
+    const legacy = v2.slice(0, spec.legacyStateBytes);
+    assert.equal(legacy.length, n === 7 ? STATE_BYTES_7_LEGACY : STATE_BYTES_10_LEGACY);
+    const fromLegacy = decodeBoard(legacy);
+    assert.equal(fromLegacy.n, n);
+    assert.equal(fromLegacy.graveyardMask, spec.defaultGraveyardMask);
+    assert.equal(fromLegacy.waterMask, 0n);
+    assert.deepEqual([...fromLegacy.graveyardCells], [...spec.defaultGraveyardCells]);
+    assert.deepEqual(Array.from(fromLegacy.cells), Array.from(full.cells));
+    // Re-encoding upgrades to v2 and round-trips identically.
+    const upgraded = encodeBoard(fromLegacy);
+    assert.equal(upgraded.length, spec.stateBytes);
+    assert.deepEqual(Array.from(upgraded), Array.from(v2));
+  }
+
+  // Test 32-bit sign boundary & all 4 u32 words (cells 0, 31, 32, 63, 64, 99 on 10x10).
+  const highCells = [0, 31, 32, 63, 64, 99];
+  const highMask = maskFromCells(highCells);
+  const custom = mk(10, [["a0", 0, NEC], ["j9", 1, NEC]], { graveyardMask: highMask });
+  assert.equal(custom.graveyardMask, highMask);
+  assert.deepEqual([...boardGraveyardCells(custom)], highCells);
+  for (const c of highCells) assert.equal(isGraveyard(custom, c), true);
+  assert.equal(isGraveyard(custom, 30), false);
+  const roundTripped = decodeBoard(encodeBoard(custom));
+  assert.equal(roundTripped.graveyardMask, highMask);
+  assert.deepEqual([...roundTripped.graveyardCells], highCells);
+});
+
+test("v2 wire format: water !== 0n accepted (Step 2 forward-compat), invalid masks rejected", () => {
+  const spec10 = getBoardSpec(10);
+  const gy = maskFromCells([0, 2, 4, 6, 8, 91, 93, 95, 97, 99]);
+  // Put water on cells 31 & 64, and place flying units (Skeleton & Ghost) ON those water cells!
+  const water = maskFromCells([31, 64]);
+  const b = mk(
+    10,
+    [
+      ["c2", 0, NEC],
+      ["h7", 1, NEC],
+      [spec10.cellName(31), 0, K],
+      [spec10.cellName(64), 1, G],
+    ],
+    { graveyardMask: gy, waterMask: water },
+  );
+  assert.equal(b.waterMask, water);
+  assert.deepEqual([...boardWaterCells(b)], [31, 64]);
+  assert.equal(isWater(b, 31), true);
+  assert.equal(isWater(b, 64), true);
+  assert.equal(isWater(b, 30), false);
+
+  // Overlapping graveyards & water must be rejected.
+  const baseV2 = encodeBoard(b);
+  const overlap = baseV2.slice();
+  const dvOverlap = new DataView(overlap.buffer);
+  // Set bit 0 in water (which is already in gy).
+  dvOverlap.setUint32(spec10.offsets.water, dvOverlap.getUint32(spec10.offsets.water, true) | 1, true);
+  assert.throws(() => decodeBoard(overlap), /overlap/);
+
+  // Out-of-bounds graveyard bit (bit 100 on 10x10 = word 3 bit 4).
+  const oobGy = baseV2.slice();
+  const dvOobGy = new DataView(oobGy.buffer);
+  dvOobGy.setUint32(spec10.offsets.graveyards + 12, (1 << 4) >>> 0, true);
+  assert.throws(() => decodeBoard(oobGy), /graveyard mask has out-of-bounds/);
+
+  // Out-of-bounds water bit (bit 49 on 7x7 = word 1 bit 17).
+  const spec7 = getBoardSpec(7);
+  const v2_7 = encodeBoard(initialBoard(spec7));
+  const oobWater7 = v2_7.slice();
+  const dvOobW7 = new DataView(oobWater7.buffer);
+  dvOobW7.setUint32(spec7.offsets.water + 4, (1 << 17) >>> 0, true);
+  assert.throws(() => decodeBoard(oobWater7), /water mask has out-of-bounds/);
+});
+
+test("isValidStateHex accepts legacy (266/470) & v2 (330/534) hex and rejects invalid", () => {
+  const b7 = encodeBoard(initialBoard(7));
+  const b10 = encodeBoard(initialBoard(10));
+  const hex7Legacy = bytesToHex(b7.slice(0, STATE_BYTES_7_LEGACY));
+  const hex7V2 = bytesToHex(b7);
+  const hex10Legacy = bytesToHex(b10.slice(0, STATE_BYTES_10_LEGACY));
+  const hex10V2 = bytesToHex(b10);
+
+  assert.equal(hex7Legacy.length, 266);
+  assert.equal(hex7V2.length, 330);
+  assert.equal(hex10Legacy.length, 470);
+  assert.equal(hex10V2.length, 534);
+
+  assert.equal(isValidStateHex(hex7Legacy), true);
+  assert.equal(isValidStateHex(hex7V2), true);
+  assert.equal(isValidStateHex(hex10Legacy), true);
+  assert.equal(isValidStateHex(hex10V2), true);
+  assert.equal(isValidStateHex(hex10V2.toUpperCase()), true);
+
+  // Non-zero water is accepted by Web UI.
+  const bWater = mk(10, [["c2", 0, NEC], ["h7", 1, NEC]], { waterMask: maskFromCells([50, 49]) });
+  assert.equal(isValidStateHex(bytesToHex(encodeBoard(bWater))), true);
+
+  // Reject malformed strings, bad lengths, whitespace, invalid payload bytes, overlapping masks.
+  assert.equal(isValidStateHex(""), false);
+  assert.equal(isValidStateHex("deadbeef"), false);
+  assert.equal(isValidStateHex(`${hex7V2} `), false);
+  assert.equal(isValidStateHex(hex7V2.slice(0, -1)), false);
+  assert.equal(isValidStateHex("z".repeat(330)), false);
+  const badCell = b7.slice();
+  badCell[0] = 99;
+  assert.equal(isValidStateHex(bytesToHex(badCell)), false);
+});
+
+test("generateRandomMap invariants across 200 seeds on 7x7 and 10x10 (+ water mode)", () => {
+  for (const n of [7, 10] as const) {
+    const spec = getBoardSpec(n);
+    const spawnHexes = new Set<number>([
+      spec.necroStart[0],
+      ...spec.neighbors[spec.necroStart[0]],
+      spec.necroStart[1],
+      ...spec.neighbors[spec.necroStart[1]],
+    ]);
+    const expectedCount = n === 7 ? 6 : 10;
+    const seenMasks = new Set<bigint>();
+    let rotCount = 0;
+    let reflCount = 0;
+
+    for (let seed = 1; seed <= 200; seed++) {
+      const rng = mulberry32(seed * 2654435761);
+      const m = generateRandomMap(spec, false, rng);
+      assert.equal(m.waterMask, 0n);
+      assert.equal(m.graveyardMask & ~spec.fullMask, 0n);
+      const gy = cellsFromMask(m.graveyardMask, spec.cells);
+      assert.equal(gy.length, expectedCount);
+      seenMasks.add(m.graveyardMask);
+
+      if (m.symmetry === "rotational") rotCount++;
+      else reflCount++;
+      const sym = m.symmetry === "rotational" ? spec.rotCell : spec.reflectNecro;
+      const gySet = new Set(gy);
+      let nearCount = 0;
+      for (const g of gy) {
+        assert.ok(!spawnHexes.has(g), `seed ${seed}: graveyard on spawn hex ${spec.cellName(g)}`);
+        assert.ok(gySet.has(sym(g)), `seed ${seed}: asymmetry at ${spec.cellName(g)}`);
+        for (const nb of spec.neighbors[g]) {
+          assert.ok(!gySet.has(nb), `seed ${seed}: adjacent graveyards ${spec.cellName(g)} and ${spec.cellName(nb)}`);
+        }
+        for (const s of spawnHexes) {
+          if (spec.hexDist(g, s) <= 1) {
+            nearCount++;
+            break;
+          }
+        }
+      }
+      assert.ok(nearCount >= 2, `seed ${seed}: expected >= 2 near-spawn graveyards, got ${nearCount}`);
+    }
+
+    assert.ok(rotCount >= 60 && reflCount >= 60, `expected ~50/50 symmetry split on ${n}x${n}, got ${rotCount}/${reflCount}`);
+    assert.ok(seenMasks.size > 100, `expected diverse maps on ${n}x${n}, got ${seenMasks.size} unique`);
+  }
+
+  // Step 2 water generator parity on 10x10 (50 seeds).
+  const spec10 = getBoardSpec(10);
+  const spawns10 = new Set<number>([
+    spec10.necroStart[0],
+    ...spec10.neighbors[spec10.necroStart[0]],
+    spec10.necroStart[1],
+    ...spec10.neighbors[spec10.necroStart[1]],
+  ]);
+  for (let seed = 1; seed <= 50; seed++) {
+    const m = generateRandomMap(spec10, true, mulberry32(seed * 1013904223));
+    const wt = cellsFromMask(m.waterMask, spec10.cells);
+    assert.ok(wt.length >= 4 && wt.length <= 10 && wt.length % 2 === 0, `water count ${wt.length}`);
+    assert.equal(m.graveyardMask & m.waterMask, 0n);
+    const sym = m.symmetry === "rotational" ? spec10.rotCell : spec10.reflectNecro;
+    const wtSet = new Set(wt);
+    for (const w of wt) {
+      assert.ok(!spawns10.has(w));
+      assert.ok(wtSet.has(sym(w)));
+    }
+    // Round-trip through initialRandomMapBoard -> encodeBoard -> decodeBoard.
+    const b = initialBoard(spec10, { graveyardMask: m.graveyardMask, waterMask: m.waterMask });
+    const rt = decodeBoard(encodeBoard(b));
+    assert.equal(rt.graveyardMask, m.graveyardMask);
+    assert.equal(rt.waterMask, m.waterMask);
+  }
+
+  // initialRandomMapBoard produces a valid v2 opening board.
+  const rb = initialRandomMapBoard(10, { rng: mulberry32(42) });
+  assert.equal(rb.turn, 0);
+  assert.deepEqual(rb.money, [0, 3]);
+  assert.equal(rb.graveyardCells.length, 10);
+  assert.equal(encodeBoard(rb).length, STATE_BYTES_10);
+});
+
+test("applyMoveLocal, diffPositions, and parseTurnBreakdown use dynamic graveyards & preserve water", () => {
+  const must = <T,>(x: T | null): T => {
+    assert.ok(x !== null);
+    return x!;
+  };
+  // Custom 7x7 graveyards on a0, c0, e0, g0, a6, g6 (none are default 7x7 graveyards!).
+  const customGy = maskFromCells([c7("a0"), c7("c0"), c7("e0"), c7("g0"), c7("a6"), c7("g6")]);
+  const customWater = maskFromCells([c7("d3")]);
+  // Yellow holds 2 custom graveyards (a0, c0); Blue holds 4 custom graveyards (e0, g0, a6, g6) = GRAVEYARDS_TO_WIN!
+  // Also place a Yellow unit on default graveyard b4 to verify static graveyards are NOT counted.
+  const s0 = mk(
+    7,
+    [
+      ["a0", 0, NEC],
+      ["c0", 0, Z],
+      ["b4", 0, Z],
+      ["e0", 1, NEC],
+      ["g0", 1, Z],
+      ["a6", 1, Z],
+      ["g6", 1, Z],
+    ],
+    {
+      money: [1, 0],
+      side: 0,
+      phase: 1,
+      turn: 2,
+      ply: 10,
+      graveyardMask: customGy,
+      waterMask: customWater,
+    },
+  );
+  // EndPhase closes Yellow's turn -> Yellow gets BASE_INCOME(3) + 2 dynamic graveyards = +5 (NOT +3 for b4!),
+  // and Blue wins via holding 4 dynamic graveyards!
+  const s1 = must(applyMoveLocal(s0, new Uint8Array([4])));
+  assert.equal(s1.graveyardMask, customGy);
+  assert.equal(s1.waterMask, customWater);
+  assert.equal(s1.money[0], 1 + 3 + 2, "income uses dynamic graveyards (2), ignoring static b4");
+  assert.equal(s1.winner, 2, "Blue wins via 4 dynamic graveyards");
+
+  // diffPositions tracks custom graveyard flips and rejects mismatched maps.
+  const dPrev = mk(7, [["a1", 0, Z], ["f6", 1, NEC]], { graveyardMask: customGy, waterMask: customWater });
+  const dNext = mk(7, [["a0", 0, Z, MOVED], ["f6", 1, NEC]], { graveyardMask: customGy, waterMask: customWater });
+  const diff = must(diffPositions(dPrev, dNext));
+  assert.deepEqual([...diff.graveyardFlipped], [[c7("a0"), { prev: null, next: 0 }]]);
+  assert.deepEqual(diff.graveyardDelta, [1, 0]);
+  const diffMismatch = diffPositions(dPrev, mk(7, [["a0", 0, Z, MOVED], ["f6", 1, NEC]]));
+  assert.equal(diffMismatch, null, "diffPositions returns null across different graveyard maps");
+
+  // parseTurnBreakdown marks claimsGraveyard & onGraveyard from board.isGraveyard.
+  const bd = parseTurnBreakdown("Za1→a0  +Z  Z@c0", dPrev);
+  assert.equal(bd.nonCombatMoves[0]?.claimsGraveyard, true, "a0 is a custom graveyard");
+  assert.equal(bd.spawns[0]?.onGraveyard, true, "c0 is a custom graveyard");
+  const bdDefault = parseTurnBreakdown("Za1→a0  +Z  Z@c0", mk(7, [["a1", 0, Z], ["f6", 1, NEC]]));
+  assert.equal(bdDefault.nonCombatMoves[0]?.claimsGraveyard, false, "a0 is NOT a default graveyard");
+  assert.equal(bdDefault.spawns[0]?.onGraveyard, false, "c0 is NOT a default graveyard");
+});
+
+test("sameBoardIgnoringPly ignores ply at PLY_OFFSET and distinguishes graveyards/water", () => {
+  const b1 = initialBoard(10);
+  const b2 = { ...b1, ply: 42 };
+  const hex1 = bytesToHex(encodeBoard(b1));
+  const hex2 = bytesToHex(encodeBoard(b2));
+  const hex1Legacy = bytesToHex(encodeBoard(b1).slice(0, STATE_BYTES_10_LEGACY));
+
+  assert.equal(sameBoardIgnoringPly(hex1, hex2), true, "same v2 board with different ply");
+  assert.equal(sameBoardIgnoringPly(hex1Legacy, hex2), true, "legacy default-map matches v2 default-map with different ply");
+
+  const diffGy = initialRandomMapBoard(10, { rng: mulberry32(7) });
+  assert.ok(diffGy.graveyardMask !== b1.graveyardMask);
+  assert.equal(sameBoardIgnoringPly(hex1, bytesToHex(encodeBoard(diffGy))), false, "different graveyards must not match");
+
+  const withWater = initialBoard(10, { waterMask: maskFromCells([50, 49]) });
+  assert.equal(sameBoardIgnoringPly(hex1, bytesToHex(encodeBoard(withWater))), false, "different water must not match");
+
+  const diffWinner = { ...b1, winner: 1 };
+  assert.equal(sameBoardIgnoringPly(hex1, bytesToHex(encodeBoard(diffWinner))), false, "different winner must not match");
+
+  assert.equal(sameBoardIgnoringPly("nothex", hex1), false);
 });
