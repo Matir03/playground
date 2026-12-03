@@ -101,11 +101,10 @@ import {
   shortestMovePath,
   spawnCells,
   summarizeBoard,
-  threatCells,
 } from "./boardModel";
 import { diffPositions, type PositionDiff } from "./diff";
 import { marksOf } from "./turnLabels";
-import { Piece, UnitIcon } from "./TurnBoard";
+import { BOARD_COLORS, HexBoard, Piece, UnitIcon } from "./TurnBoard";
 import { EconomyHud, EvalBar, ShortcutHelpButton, TurnBreakdownCard, UnitInspectorCard, VariantBadge } from "./InspectorHud";
 import {
   AnalysisTree,
@@ -3296,13 +3295,21 @@ export function MinionsBoard({
                 /* Keyed: analysis and play are separate panels (switching remounts, so
                    play follows the net's moves again). */
                 analysisOn ? (
-                  <LatticePanel key="analysis" state={canAnalyse && !compose ? shownState : null} auto />
+                  <LatticePanel
+                    key="analysis"
+                    state={canAnalyse && !compose ? shownState : null}
+                    auto
+                    showStats={showStats}
+                    flipped={flipped}
+                  />
                 ) : (
                   <LatticePanel
                     key="play"
                     state={state}
                     initialSearchId={deepLinkSearchId}
                     initialStateHex={deepLinkStateHex}
+                    showStats={showStats}
+                    flipped={flipped}
                   />
                 )
               ) : (
@@ -3711,14 +3718,17 @@ const ClockPanel = memo(function ClockPanel(p: {
 
 // ── BoardView ────────────────────────────────────────────────────────────────
 
-const TRAIL = "#22d3ee";
-const KILL = "#ef4444";
-const UNSUMMON = "#c58bff";
-const SPAWN = "#7CFC9A";
-const GRAVE_RING = "#c8b06a";
-const ATTACK_NOW = "#ef6b55";
-const ATTACK_FUTURE = "#f59e0b";
-const SWAP_COLOR = "#c084fc";
+const TRAIL = BOARD_COLORS.move;
+const SPAWN = BOARD_COLORS.spawn;
+const ATTACK_NOW = BOARD_COLORS.attack;
+const ATTACK_FUTURE = BOARD_COLORS.attackFuture;
+const SWAP_COLOR = BOARD_COLORS.swap;
+
+const DRAG_GHOST_FILTER = (
+  <filter id="drag-ghost-shadow" x="-40%" y="-40%" width="180%" height="180%">
+    <feDropShadow dx="0" dy="2" stdDeviation="2.5" floodColor="#000" floodOpacity="0.55" />
+  </filter>
+);
 
 interface BoardViewProps {
   d: DecodedBoard;
@@ -3765,9 +3775,11 @@ interface BoardViewProps {
   svgRef: MutableRefObject<SVGSVGElement | null>;
 }
 
-/** The board SVG. Hover / pin state lives in `inspectStore`, so inspecting
- *  re-renders only `BoardView` and `LiveUnitInspector`, never `MinionsBoard`,
- *  the record or the analysis tree.
+/** The live board SVG, built on the shared `HexBoard` component so live play
+ *  and Lattice / Explorer previews share identical hexes, pieces, and arrows.
+ *  Hover / pin state lives in `inspectStore`, so inspecting re-renders only
+ *  `BoardView` and `LiveUnitInspector`, never `MinionsBoard`, the record or
+ *  the analysis tree.
  *
  *  Any hex can be inspected at any time (enemy units, empty hexes, during the
  *  engine's turn, in history or in a variation): hover inspects; a click that
@@ -3788,10 +3800,9 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
   const inspected = pinned ?? hovered ?? p.selected;
   const cx = useCallback((i: number) => (flipped ? spec.svgW - spec.px(i) : spec.px(i)), [flipped, spec]);
   const cy = useCallback((i: number) => (flipped ? spec.svgH - spec.py(i) : spec.py(i)), [flipped, spec]);
-  const at = useCallback((i: number) => `translate(${cx(i)},${cy(i)})`, [cx, cy]);
-  const cells = useMemo(() => Array.from({ length: spec.cells }, (_, i) => i), [spec]);
 
   const togglePin = useCallback((i: number) => inspectStore.togglePin(i), [inspectStore]);
+  const handleHoverCell = useCallback((i: number | null) => inspectStore.setHovered(i), [inspectStore]);
   const click = useCallback(
     (i: number, e: ReactMouseEvent) => {
       if (e.altKey) togglePin(i);
@@ -3799,412 +3810,138 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
     },
     [onCell, togglePin],
   );
+  const contextMenu = useCallback(
+    (i: number, e: ReactMouseEvent) => {
+      e.preventDefault();
+      if (!onRightClickCell(i)) togglePin(i);
+    },
+    [onRightClickCell, togglePin],
+  );
 
-  // Base layer: hexes, graveyards, overlays drawn under pieces, pieces, and
-  // the selection's highlights. Independent of hover.
-  const base = useMemo(() => {
-    const threatHit = new Uint8Array(spec.cells);
-    let necroThreatened: number | null = null;
-    if (p.threats && d.winner === 0) {
-      const enemy = 1 - d.side;
-      for (let i = 0; i < spec.cells; i++) {
-        const c = d.cells[i];
-        if (c === 0 || pieceSide(c) !== enemy) continue;
-        for (const t of threatCells(d, i, { ignoreSpent: true })) threatHit[t] = 1;
-      }
-      for (let i = 0; i < spec.cells; i++) {
-        const c = d.cells[i];
-        if (c !== 0 && pieceSide(c) === d.side && UNITS[pieceUnit(c)].necromancer && threatHit[i]) necroThreatened = i;
-      }
-    }
-    const spawnZone = new Set(p.spawns && d.winner === 0 ? spawnCells(d, d.side) : []);
-    return (
-      <>
-        {/* Layer 1: Hex tiles & cell-level highlights (rendered strictly below all pieces so neighboring hexes never clip piece corner badges) */}
-        <g pointerEvents="none">
-          {cells.map((i) => {
-            const c = d.cells[i];
-            const grave = spec.isGraveyard[i];
-            const isSpawn = p.spawnSet.has(i);
-            const isSel = p.selected === i;
-            const isAttack = !p.ringMode && p.attackSet.has(i);
-            const isFutureAttack = !p.ringMode && !isAttack && p.futureAttackMap.has(i);
-            const isMove = !p.ringMode && p.moveSet.has(i);
-            const cv = p.control?.values[i];
-            return (
-              <g key={`h${i}`} transform={at(i)}>
-                <polygon
-                  points={spec.hexPoints}
-                  fill={isSpawn ? "#2f5c3a" : grave ? "#4a4438" : "#333942"}
-                  stroke={isSel ? "#f4f4f4" : isAttack ? ATTACK_NOW : isFutureAttack ? ATTACK_FUTURE : "#161a20"}
-                  strokeWidth={isSel || isAttack || isFutureAttack ? 2.5 : 1}
-                />
-                {isAttack && (
-                  <polygon points={spec.hexPoints} transform="scale(0.92)" fill="rgba(239,107,85,0.18)" stroke="none" />
-                )}
-                {isFutureAttack && (
-                  <polygon
-                    points={spec.hexPoints}
-                    transform="scale(0.9)"
-                    fill="rgba(245,158,11,0.16)"
-                    stroke={ATTACK_FUTURE}
-                    strokeWidth={1.3}
-                    strokeDasharray="3.5 2.5"
-                  />
-                )}
-                {grave && c === 0 && <polygon points={spec.hexPoints} transform="scale(0.8)" fill="none" stroke={GRAVE_RING} strokeWidth={1.5} />}
-                {cv !== undefined && p.control && (
-                  <polygon points={spec.hexPoints} fill={`rgba(${p.control.rgb},${(cv * 0.72).toFixed(3)})`} />
-                )}
-                {threatHit[i] === 1 && (
-                  <polygon
-                    points={spec.hexPoints}
-                    transform="scale(0.86)"
-                    fill={d.side === 1 ? "rgba(234,179,8,0.16)" : "rgba(59,130,246,0.2)"}
-                    stroke="#ff5a5a"
-                    strokeOpacity={0.55}
-                    strokeDasharray="3 2"
-                  />
-                )}
-                {spawnZone.has(i) && (
-                  <polygon points={spec.hexPoints} transform="scale(0.72)" fill="none" stroke={SIDE_FILL[d.side]} strokeWidth={2} strokeDasharray="4 3" />
-                )}
-                {grave && c === 0 && !isMove && !isSpawn && (
-                  <text textAnchor="middle" dy="0.35em" fontSize={15} fill="#9a8f74">
-                    †
-                  </text>
-                )}
-                {isMove && <circle r={5} fill="rgba(120,220,140,0.9)" />}
-                {isSpawn && <circle r={5} fill="rgba(150,230,170,0.95)" />}
-              </g>
-            );
-          })}
-        </g>
-
-        {/* Layer 2: Pieces (rendered above all hex polygons so corner badges are never clipped by neighboring hexes) */}
-        <g pointerEvents="none">
-          {cells.map((i) => {
-            const c = d.cells[i];
-            if (c === 0) return null;
-            return (
-              <g key={`p${i}`} transform={at(i)}>
-                <Piece
-                  cell={c}
-                  pstate={d.pstate[i]}
-                  grave={spec.isGraveyard[i]}
-                  spawned={!!p.diff?.spawned.has(i)}
-                  showStats={p.showStats}
-                  lethal={d.winner === 0 && pieceUnit(c) === 0 && (p.necroLethal?.[pieceSide(c)] ?? false)}
-                />
-              </g>
-            );
-          })}
-        </g>
-
-        {/* Layer 3: Over-piece cyclic-move indicators & threat-toggle necromancer ring */}
-        {p.ringMode && (
-          <g pointerEvents="none">
-            {cells.map((i) => {
-              const ringAt = p.ring.indexOf(i);
-              const isRingNext = p.ringNext.has(i);
-              if (ringAt < 0 && !isRingNext) return null;
-              return (
-                <g key={`r${i}`} transform={at(i)}>
-                  {ringAt >= 0 && (
-                    <>
-                      <polygon points={spec.hexPoints} fill="none" stroke="#b49cff" strokeWidth={3} />
-                      <text x={13} y={-11} fontSize={11} fontWeight={700} fill="#d9ccff">
-                        {ringAt + 1}
-                      </text>
-                    </>
-                  )}
-                  {isRingNext && <circle cx={13} cy={11} r={5} fill={p.ring.length >= 2 && i === p.ring[0] ? "#ffd166" : "#b49cff"} />}
-                </g>
-              );
-            })}
-          </g>
-        )}
-        {necroThreatened !== null && (
-          <g transform={at(necroThreatened)} pointerEvents="none">
-            <circle r={16} fill="none" stroke={KILL} strokeWidth={2.5}>
-              <animate attributeName="r" values="15;19;15" dur="1.2s" repeatCount="indefinite" />
-              <animate attributeName="opacity" values="1;0.35;1" dur="1.2s" repeatCount="indefinite" />
-            </circle>
-          </g>
-        )}
-      </>
-    );
-  }, [
-    d,
-    spec,
-    cells,
-    at,
-    p.diff,
-    p.spawnSet,
-    p.selected,
-    p.attackSet,
-    p.futureAttackMap,
-    p.moveSet,
-    p.ring,
-    p.ringMode,
-    p.ringNext,
-    p.control,
-    p.threats,
-    p.spawns,
-    p.showStats,
-    p.necroLethal,
-  ]);
-
-  // What changed since the comparison position.
-  // Keep overlays orthogonal to Piece's own status rim, † graveyard badge, + spawn badge, and -dmg badge:
-  //   - movement trails show where pieces walked;
-  //   - killed/unsummoned markers only show mid-turn on still-empty cells (vanishing once a unit
-  //     spawns/moves there or once the turn ends).
-  const diffLayer = useMemo(() => {
-    const df = p.diff;
-    if (!df) return null;
-    const arrow = (a: number, b: number) => {
-      const [x1, y1, x2, y2] = [cx(a), cy(a), cx(b), cy(b)];
-      const len = Math.hypot(x2 - x1, y2 - y1) || 1;
-      const k = (len - 9) / len;
-      return { x1, y1, x2: x1 + (x2 - x1) * k, y2: y1 + (y2 - y1) * k };
-    };
-    return (
-      <g pointerEvents="none">
-        {[...df.movedFrom.entries()].map(([a, b]) => (
-          <line key={`t${a}`} {...arrow(a, b)} stroke={TRAIL} strokeWidth={2.2} strokeDasharray="4 3" markerEnd="url(#live-trail-head)" opacity={0.95} />
-        ))}
-        {!p.diffDone &&
-          [...df.killed.keys()]
-            .filter((i) => d.cells[i] === 0)
-            .map((i) => (
-              <g key={`k${i}`} transform={at(i)} stroke={KILL} strokeLinecap="round" opacity={0.9}>
-                <circle r={12} fill="none" strokeWidth={1.8} />
-                <line x1={-6} y1={-6} x2={6} y2={6} strokeWidth={2.6} />
-                <line x1={-6} y1={6} x2={6} y2={-6} strokeWidth={2.6} />
-              </g>
-            ))}
-        {!p.diffDone &&
-          [...df.unsummoned.keys()]
-            .filter((i) => d.cells[i] === 0)
-            .map((i) => (
-              <circle key={`u${i}`} transform={at(i)} r={12} fill="none" stroke={UNSUMMON} strokeWidth={2} strokeDasharray="4 2.5" />
-            ))}
-      </g>
-    );
-  }, [p.diff, p.diffDone, d, at, cx, cy]);
-
-  // Two-tone hover threat preview (crimson = immediate attack, amber = move-then-attack),
-  // plus BFS path preview when hovering a move or amber enemy with a unit selected.
-  const preview = useMemo(() => {
+  // Selection-mode BFS path preview (when hovering a move or move-then-attack enemy
+  // with a unit selected). When no unit is selected, `undefined` delegates to
+  // `HexBoard`'s shared two-tone unit hover preview.
+  const customPreview = useMemo<ReactNode | undefined>(() => {
     if (p.ringMode) return null;
-    if (p.selected !== null) {
-      if (hovered === null || hovered === p.selected) return null;
-      if (p.futureAttackMap.has(hovered)) {
-        const origin = p.futureAttackMap.get(hovered)!;
-        const path = shortestMovePath(baseD, p.selected, origin);
+    if (p.selected === null) return undefined;
+    if (hovered === null || hovered === p.selected) return null;
+    if (p.futureAttackMap.has(hovered)) {
+      const origin = p.futureAttackMap.get(hovered)!;
+      const path = shortestMovePath(baseD, p.selected, origin);
+      return (
+        <g pointerEvents="none">
+          {path && path.length >= 2 && (
+            <polyline
+              points={path.map((c) => `${cx(c).toFixed(1)},${cy(c).toFixed(1)}`).join(" ")}
+              fill="none"
+              stroke={ATTACK_FUTURE}
+              strokeWidth={2.6}
+              strokeDasharray="4.5 3"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              opacity={0.92}
+            />
+          )}
+          <circle cx={cx(origin)} cy={cy(origin)} r={5.5} fill={ATTACK_FUTURE} opacity={0.9} />
+          <line
+            x1={cx(origin)}
+            y1={cy(origin)}
+            x2={cx(hovered)}
+            y2={cy(hovered)}
+            stroke={ATTACK_NOW}
+            strokeWidth={2.6}
+            strokeDasharray="4 2.5"
+            opacity={0.95}
+          />
+        </g>
+      );
+    }
+    if (p.moveSet.has(hovered)) {
+      const path = shortestMovePath(baseD, p.selected, hovered);
+      if (path && path.length >= 2) {
         return (
           <g pointerEvents="none">
-            {path && path.length >= 2 && (
-              <polyline
-                points={path.map((c) => `${cx(c).toFixed(1)},${cy(c).toFixed(1)}`).join(" ")}
-                fill="none"
-                stroke={ATTACK_FUTURE}
-                strokeWidth={2.6}
-                strokeDasharray="4.5 3"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                opacity={0.92}
-              />
-            )}
-            <circle cx={cx(origin)} cy={cy(origin)} r={5.5} fill={ATTACK_FUTURE} opacity={0.9} />
-            <line
-              x1={cx(origin)}
-              y1={cy(origin)}
-              x2={cx(hovered)}
-              y2={cy(hovered)}
-              stroke={ATTACK_NOW}
-              strokeWidth={2.6}
-              strokeDasharray="4 2.5"
-              opacity={0.95}
+            <polyline
+              points={path.map((c) => `${cx(c).toFixed(1)},${cy(c).toFixed(1)}`).join(" ")}
+              fill="none"
+              stroke="#4ade80"
+              strokeWidth={2.4}
+              strokeDasharray="4.5 3"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              opacity={0.85}
             />
           </g>
         );
       }
-      if (p.moveSet.has(hovered)) {
-        const path = shortestMovePath(baseD, p.selected, hovered);
-        if (path && path.length >= 2) {
-          return (
-            <g pointerEvents="none">
-              <polyline
-                points={path.map((c) => `${cx(c).toFixed(1)},${cy(c).toFixed(1)}`).join(" ")}
-                fill="none"
-                stroke="#4ade80"
-                strokeWidth={2.4}
-                strokeDasharray="4.5 3"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                opacity={0.85}
-              />
-            </g>
-          );
-        }
-      }
-      return null;
     }
-    if (inspected === null) return null;
-    const c = d.cells[inspected];
-    if (c === 0) return null;
-    const fresh = d.winner !== 0 || pieceSide(c) !== d.side;
-    const u = UNITS[pieceUnit(c)];
-    const threat = threatCells(d, inspected, { ignoreSpent: fresh });
-    const moves = moveTargets(d, inspected, { ignoreSpent: fresh });
-    const side = pieceSide(c);
-    const canImm = (fresh || canAttackPiece(d, inspected)) && u.range > 0;
-    const immSet = new Set<number>();
-    if (canImm) {
-      for (const i of threat) {
-        if (spec.hexDist(inspected, i) <= u.range) immSet.add(i);
-      }
-    }
-    return (
-      <g pointerEvents="none">
-        {threat.map((i) => {
-          const isImm = immSet.has(i);
-          const occupied = d.cells[i] !== 0;
-          const stroke = isImm ? ATTACK_NOW : ATTACK_FUTURE;
-          const fill = isImm
-            ? occupied
-              ? "rgba(239,107,85,0.34)"
-              : "rgba(239,107,85,0.13)"
-            : occupied
-              ? "rgba(245,158,11,0.30)"
-              : "rgba(245,158,11,0.11)";
-          return (
-            <polygon
-              key={`pt${i}`}
-              transform={`${at(i)} scale(0.9)`}
-              points={spec.hexPoints}
-              fill={fill}
-              stroke={stroke}
-              strokeOpacity={isImm ? 0.78 : 0.65}
-              strokeWidth={occupied ? 2 : 0.9}
-              strokeDasharray={isImm ? undefined : "3 2"}
-            />
-          );
-        })}
-        {moves.map((i) => (
-          <circle key={`pm${i}`} transform={at(i)} r={4} fill={SIDE_FILL[side]} opacity={0.75} />
-        ))}
-      </g>
-    );
-  }, [d, baseD, inspected, hovered, p.selected, p.ringMode, p.futureAttackMap, p.moveSet, at, cx, cy, spec]);
+    return null;
+  }, [baseD, hovered, p.selected, p.ringMode, p.futureAttackMap, p.moveSet, cx, cy]);
 
-  // The only layer that takes the pointer: one transparent hex per cell, on top.
-  const hit = useMemo(
-    () => (
-      <g>
-        {cells.map((i) => {
-          const c = d.cells[i];
-          const pstate = d.pstate[i];
-          const what = c ? `${pieceSide(c) === 0 ? "Yellow" : "Blue"} ${UNITS[pieceUnit(c)].name}` : "empty";
-          const actState =
-            c === 0
-              ? ""
-              : p.stagedCells.has(i)
-                ? " · staged spawn (right-click to return)"
-                : isExhausted(pstate)
-                  ? " · exhausted (spawned)"
-                  : hasAttacked(pstate)
-                    ? " · attacked (right-click to undo)"
-                    : hasMoved(pstate)
-                      ? " · moved (right-click to undo)"
-                      : "";
-          const futureOrigin = p.selected !== null && !p.ringMode ? p.futureAttackMap.get(i) : undefined;
-          const futureHint = futureOrigin !== undefined ? ` · click to move via ${spec.cellName(futureOrigin)} & attack` : "";
-          return (
-            <polygon
-              key={i}
-              data-cell={i}
-              data-coord={spec.cellName(i)}
-              transform={at(i)}
-              points={spec.hexPoints}
-              fill="transparent"
-              style={{ cursor: "pointer" }}
-              onMouseEnter={() => inspectStore.setHovered(i)}
-              onPointerDown={(e) => onPointerDownCell(i, e)}
-              onClick={(e) => click(i, e)}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                if (!onRightClickCell(i)) togglePin(i);
-              }}
-            >
-              <title>{`${spec.cellName(i)} · ${what}${actState}${futureHint}${spec.isGraveyard[i] ? " · graveyard" : ""}`}</title>
-            </polygon>
-          );
-        })}
-      </g>
-    ),
-    [cells, d, p.stagedCells, p.selected, p.ringMode, p.futureAttackMap, spec, at, click, togglePin, onRightClickCell, onPointerDownCell, inspectStore],
+  const cellTitle = useCallback(
+    (i: number) => {
+      const c = d.cells[i];
+      const pstate = d.pstate[i];
+      const what = c ? `${pieceSide(c) === 0 ? "Yellow" : "Blue"} ${UNITS[pieceUnit(c)].name}` : "empty";
+      const actState =
+        c === 0
+          ? ""
+          : p.stagedCells.has(i)
+            ? " · staged spawn (right-click to return)"
+            : isExhausted(pstate)
+              ? " · exhausted (spawned)"
+              : hasAttacked(pstate)
+                ? " · attacked (right-click to undo)"
+                : hasMoved(pstate)
+                  ? " · moved (right-click to undo)"
+                  : "";
+      const futureOrigin = p.selected !== null && !p.ringMode ? p.futureAttackMap.get(i) : undefined;
+      const futureHint = futureOrigin !== undefined ? ` · click to move via ${spec.cellName(futureOrigin)} & attack` : "";
+      return `${spec.cellName(i)} · ${what}${actState}${futureHint}${spec.isGraveyard[i] ? " · graveyard" : ""}`;
+    },
+    [d, p.stagedCells, p.selected, p.ringMode, p.futureAttackMap, spec],
   );
 
-  const tintClass =
-    p.ambientSide === 0 ? " minions-board-svg--yellow" : p.ambientSide === 1 ? " minions-board-svg--blue" : "";
+  const dragOverlay = useMemo(
+    () => <BoardDragLayer baseD={baseD} spec={spec} flipped={flipped} dragStore={dragStore} />,
+    [baseD, spec, flipped, dragStore],
+  );
 
   return (
-    <svg
-      ref={svgRef}
-      className={`minions-board-svg${tintClass}`}
-      data-flipped={flipped ? "true" : "false"}
-      data-side={d.side}
-      viewBox={`0 0 ${spec.svgW.toFixed(1)} ${spec.svgH.toFixed(1)}`}
-      role="img"
-      aria-label={`${d.n}×${d.n} Minions position, turn ${d.turn}, ${d.side === 0 ? "yellow" : "blue"} to move${flipped ? ", flipped" : ""}`}
-      style={
-        {
-          "--board-ar": `${spec.svgW / spec.svgH}`,
-          aspectRatio: `${spec.svgW} / ${spec.svgH}`,
-        } as CSSProperties
-      }
-      onMouseLeave={() => inspectStore.setHovered(null)}
-    >
-      <defs>
-        <marker id="live-trail-head" viewBox="0 0 10 10" refX="6" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse">
-          <path d="M 0 0 L 10 5 L 0 10 z" fill={TRAIL} />
-        </marker>
-        <filter id="drag-ghost-shadow" x="-40%" y="-40%" width="180%" height="180%">
-          <feDropShadow dx="0" dy="2" stdDeviation="2.5" floodColor="#000" floodOpacity="0.55" />
-        </filter>
-      </defs>
-      {base}
-      {preview}
-      {diffLayer}
-      <BoardDragLayer baseD={baseD} spec={spec} flipped={flipped} dragStore={dragStore} />
-      {inspected !== null && (
-        <polygon transform={at(inspected)} points={spec.hexPoints} fill="none" stroke={pinned !== null ? "#93c5fd" : "#e6ebf2"} strokeWidth={2} pointerEvents="none" />
-      )}
-      {p.coords && (
-        <g pointerEvents="none">
-          {cells.map((i) => (
-            <text key={`c${i}`} transform={at(i)} textAnchor="middle" y={-11} fontSize={8} fill="#aab2bf">
-              {spec.cellName(i)}
-            </text>
-          ))}
-        </g>
-      )}
-      {p.gameOver && (
-        <g pointerEvents="none">
-          <rect x={0} y={0} width={spec.svgW} height={spec.svgH} fill="rgba(16,18,22,0.6)" rx={8} />
-          <text x={spec.svgW / 2} y={spec.svgH / 2 - 6} textAnchor="middle" fontSize={20} fontWeight={700} fill="#fff">
-            Game over
-          </text>
-          <text x={spec.svgW / 2} y={spec.svgH / 2 + 20} textAnchor="middle" fontSize={15} fill="#e6e9ee">
-            {p.gameOver}
-          </text>
-        </g>
-      )}
-      {hit}
-    </svg>
+    <HexBoard
+      board={d}
+      variant="live"
+      flipped={flipped}
+      showStats={p.showStats}
+      coords={p.coords}
+      ambientSide={p.ambientSide}
+      necroLethal={p.necroLethal}
+      threatSide={p.threats && d.winner === 0 ? 1 - d.side : null}
+      showSpawns={p.spawns}
+      control={p.control}
+      diff={p.diff}
+      diffDone={p.diffDone}
+      inspected={inspected}
+      pinned={pinned !== null}
+      customPreview={customPreview}
+      selected={p.selected}
+      moveSet={p.moveSet}
+      attackSet={p.attackSet}
+      futureAttackMap={p.futureAttackMap}
+      spawnSet={p.spawnSet}
+      ringMode={p.ringMode}
+      ring={p.ring}
+      ringNext={p.ringNext}
+      extraDefs={DRAG_GHOST_FILTER}
+      extraOverlay={dragOverlay}
+      gameOver={p.gameOver}
+      cellTitle={cellTitle}
+      onHoverCell={handleHoverCell}
+      onClickCell={click}
+      onPointerDownCell={onPointerDownCell}
+      onContextMenuCell={contextMenu}
+      svgRef={svgRef}
+    />
   );
 });
 

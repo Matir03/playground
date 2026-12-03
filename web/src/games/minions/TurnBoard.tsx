@@ -9,13 +9,27 @@
  * Labels are parsed by `turnLabels.ts` (every format the engine prints).
  */
 
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type MouseEvent as ReactMouseEvent,
+  type MutableRefObject,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from "react";
 import { useShortcuts } from "../../lib/shortcuts";
 import {
   type BoardSize,
   type BoardSpec,
   type DecodedBoard,
   HEX_R,
+  canAttackPiece,
   damageOf,
   decodeBoard,
   getBoardSpec,
@@ -26,6 +40,7 @@ import {
   pieceSide,
   pieceUnit,
   remainingHp,
+  spawnCells,
   summarizeBoard,
   threatCells,
 } from "./boardModel";
@@ -41,24 +56,49 @@ export { marksOf, type Marks } from "./turnLabels";
 /** The engine's cell name (`map::cell_name`, 0-based: `a0`..`g6` / `j9`). */
 export const cellName = (i: number, n: BoardSize = 7): string => getBoardSpec(n).cellName(i);
 
-// ── colours ─────────────────────────────────────────────────────────────────
+// ── shared board palette (single source of truth for live & preview boards) ──
 
-const MOVE = "#f5f5f5";
-const ATTACK = "#ff5a5a";
-const SPAWN = "#7CFC9A";
-const UNSUMMON = "#c58bff";
-const KILL = "#dc143c";
-const TRAIL = "#22d3ee";
-/** The highlighted label (a hovered candidate): every mark in one colour. */
-const HL = "#ffcc33";
+export const BOARD_COLORS = {
+  bg: "#20242b",
+  cellFill: "#333942",
+  cellStroke: "#161a20",
+  graveFill: "#4a4438",
+  graveRing: "#c8b06a",
+  graveGlyph: "#9a8f74",
+  spawnFill: "#2f5c3a",
+  /** Movement arrows & diff trails (unified cyan across live & preview boards). */
+  move: "#22d3ee",
+  trail: "#22d3ee",
+  /** Immediate attack arrows & threat outlines (unified crimson-coral). */
+  attack: "#ef6b55",
+  /** Move-then-attack reachability (amber). */
+  attackFuture: "#f59e0b",
+  /** Killed markers & lethal necromancer pulse. */
+  kill: "#ef4444",
+  /** Spawn highlights & empty-cell planned spawn markers. */
+  spawn: "#7CFC9A",
+  /** Unsummoned markers. */
+  unsummon: "#c58bff",
+  /** Swappable friendly ally highlights. */
+  swap: "#c084fc",
+  /** Highlighted candidate label (e.g. hovered Tier-2 commitment): gold. */
+  hl: "#ffcc33",
+  selectedStroke: "#f4f4f4",
+  hoverStroke: "#e6ebf2",
+  pinStroke: "#93c5fd",
+  coordText: "#aab2bf",
+} as const;
+
 const SIDE_INK = ["#4a3506", "#ffffff"] as const;
-const BG = "#20242b";
-const CELL_FILL = "#2c313a";
-const GRAVE_FILL = "#4a4438";
-const GRAVE_RING = "#c8b06a";
+const GRAVE_RING = BOARD_COLORS.graveRing;
 
 type HeadKind = "move" | "attack" | "hl" | "trail";
-const HEAD_COLOR: Record<HeadKind, string> = { move: MOVE, attack: ATTACK, hl: HL, trail: TRAIL };
+const HEAD_COLOR: Record<HeadKind, string> = {
+  move: BOARD_COLORS.move,
+  attack: BOARD_COLORS.attack,
+  hl: BOARD_COLORS.hl,
+  trail: BOARD_COLORS.trail,
+};
 type HeadIds = Record<HeadKind, string>;
 
 // ── Unit Icons (physical-token-inspired SVGs) ───────────────────────────────
@@ -101,9 +141,9 @@ export interface PieceProps {
 /** One unit, drawn around (0, 0) as a rounded flat-top hex token modeled on the
  *  physical Minions pieces: side-coloured hex tile, real-life-inspired vector
  *  illustration, 4 distinct action states (fresh, moved, attacked, exhausted),
- *  optional physical-token stats overlay, damage badge & pips when damaged,
- *  gold halo when holding a graveyard, and a pulsing `!` warning badge when a
- *  necromancer faces lethal threat. */
+ *  optional physical-token stats overlay, damage badge when damaged,
+ *  upper-left † medallion when holding a graveyard, and a pulsing `!` warning
+ *  badge when a necromancer faces lethal threat. */
 export const Piece = memo(function Piece({
   cell,
   pstate,
@@ -250,85 +290,250 @@ export const Piece = memo(function Piece({
 
 // ── layers ──────────────────────────────────────────────────────────────────
 
-function Arrow({ spec, from, to, color, head, dash, width = 3 }: { spec: BoardSpec; from: number; to: number; color: string; head: string; dash?: string; width?: number }) {
-  const [x1, y1, x2, y2] = [spec.px(from), spec.py(from), spec.px(to), spec.py(to)];
-  const d = Math.hypot(x2 - x1, y2 - y1) || 1;
-  const k = (d - 9) / d;
+function BoardArrow({
+  x1,
+  y1,
+  x2,
+  y2,
+  color,
+  head,
+  dash,
+  width = 2.2,
+  opacity = 0.95,
+}: {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  color: string;
+  head: string;
+  dash?: string;
+  width?: number;
+  opacity?: number;
+}) {
+  const len = Math.hypot(x2 - x1, y2 - y1) || 1;
+  const k = (len - 9) / len;
   return (
     <line
-      x1={x1} y1={y1} x2={x1 + (x2 - x1) * k} y2={y1 + (y2 - y1) * k}
-      stroke={color} strokeWidth={width} strokeDasharray={dash}
-      markerEnd={`url(#${head})`} opacity={0.9}
+      x1={x1}
+      y1={y1}
+      x2={x1 + (x2 - x1) * k}
+      y2={y1 + (y2 - y1) * k}
+      stroke={color}
+      strokeWidth={width}
+      strokeDasharray={dash}
+      markerEnd={`url(#${head})`}
+      opacity={opacity}
     />
   );
 }
 
-function MarksLayer({ spec, m, hl, heads }: { spec: BoardSpec; m: Marks; hl?: boolean; heads: HeadIds }) {
-  const c = (x: string) => (hl ? HL : x);
-  const at = (i: number) => `translate(${spec.px(i)},${spec.py(i)})`;
+function MarksLayer({
+  spec,
+  cells,
+  m,
+  hl,
+  heads,
+  cx,
+  cy,
+}: {
+  spec: BoardSpec;
+  cells: Uint8Array;
+  m: Marks;
+  hl?: boolean;
+  heads: HeadIds;
+  cx: (i: number) => number;
+  cy: (i: number) => number;
+}) {
+  const c = (x: string) => (hl ? BOARD_COLORS.hl : x);
+  const at = (i: number) => `translate(${cx(i)},${cy(i)})`;
   return (
     <g pointerEvents="none">
       {m.moves.map(([a, b], k) => (
-        <Arrow key={`m${k}`} spec={spec} from={a} to={b} color={c(MOVE)} head={hl ? heads.hl : heads.move} />
+        <BoardArrow
+          key={`m${k}`}
+          x1={cx(a)}
+          y1={cy(a)}
+          x2={cx(b)}
+          y2={cy(b)}
+          color={c(BOARD_COLORS.move)}
+          head={hl ? heads.hl : heads.move}
+          dash="4 3"
+          width={hl ? 2.6 : 2.2}
+        />
       ))}
       {m.attacks.map(([a, b], k) => (
-        <Arrow key={`a${k}`} spec={spec} from={a} to={b} color={c(ATTACK)} head={hl ? heads.hl : heads.attack} dash="5 3" />
+        <BoardArrow
+          key={`a${k}`}
+          x1={cx(a)}
+          y1={cy(a)}
+          x2={cx(b)}
+          y2={cy(b)}
+          color={c(BOARD_COLORS.attack)}
+          head={hl ? heads.hl : heads.attack}
+          dash="4 2.5"
+          width={hl ? 2.8 : 2.5}
+        />
       ))}
-      {m.spawns.map(([i, u], k) => (
-        <g key={`s${k}`} transform={at(i)}>
-          <circle r={13} fill="none" stroke={c(SPAWN)} strokeWidth={2.5} />
-          <text textAnchor="middle" y={22} fontSize={9} fill={c(SPAWN)}>+{u}</text>
-        </g>
-      ))}
+      {/* Planned spawns: draw hex-aligned indicator ONLY on empty hexes (never collide over an occupied piece). */}
+      {m.spawns
+        .filter(([i]) => cells[i] === 0)
+        .map(([i, u], k) => (
+          <g key={`s${k}`} transform={at(i)}>
+            <polygon
+              points={spec.hexPoints}
+              transform="scale(0.84)"
+              fill={hl ? "rgba(255,204,51,0.16)" : "rgba(124,252,154,0.14)"}
+              stroke={c(BOARD_COLORS.spawn)}
+              strokeWidth={2.2}
+            />
+            <text textAnchor="middle" dy="0.35em" fontSize={10.5} fontWeight={700} fill={c(BOARD_COLORS.spawn)}>
+              +{u}
+            </text>
+          </g>
+        ))}
       {m.holds.map((i, k) => (
-        <circle key={`h${k}`} transform={at(i)} r={14} fill="none" stroke={c(MOVE)} strokeWidth={1.5} strokeDasharray="2 2" />
+        <polygon
+          key={`h${k}`}
+          transform={`${at(i)} scale(0.92)`}
+          points={spec.hexPoints}
+          fill="none"
+          stroke={c(BOARD_COLORS.move)}
+          strokeWidth={1.6}
+          strokeDasharray="3 2"
+        />
       ))}
-      {m.kills.map((i, k) => (
-        <g key={`k${k}`} transform={at(i)} stroke={c(ATTACK)} strokeWidth={3} strokeLinecap="round" opacity={0.9}>
-          <line x1={-9} y1={-9} x2={9} y2={9} />
-          <line x1={-9} y1={9} x2={9} y2={-9} />
-        </g>
-      ))}
-      {m.unsummons.map((i, k) => (
-        <g key={`u${k}`} transform={at(i)}>
-          <circle r={13} fill="none" stroke={c(UNSUMMON)} strokeWidth={2.5} strokeDasharray="4 2" />
-          <text textAnchor="middle" y={22} fontSize={8} fill={c(UNSUMMON)}>unsummon</text>
-        </g>
-      ))}
+      {/* Kills: draw center X only on empty hexes; on occupied hexes only highlight hex rim when `hl` is active. */}
+      {m.kills.map((i, k) =>
+        cells[i] === 0 ? (
+          <g key={`k${k}`} transform={at(i)} stroke={c(BOARD_COLORS.kill)} strokeLinecap="round" opacity={0.95}>
+            <circle r={12} fill="none" strokeWidth={1.8} />
+            <line x1={-6} y1={-6} x2={6} y2={6} strokeWidth={2.6} />
+            <line x1={-6} y1={6} x2={6} y2={-6} strokeWidth={2.6} />
+          </g>
+        ) : hl ? (
+          <polygon
+            key={`k${k}`}
+            transform={at(i)}
+            points={spec.hexPoints}
+            fill="none"
+            stroke={BOARD_COLORS.hl}
+            strokeWidth={2.5}
+          />
+        ) : null,
+      )}
+      {/* Unsummons: draw dashed circle only on empty hexes; on occupied hexes only highlight hex rim when `hl` is active. */}
+      {m.unsummons.map((i, k) =>
+        cells[i] === 0 ? (
+          <circle
+            key={`u${k}`}
+            transform={at(i)}
+            r={12}
+            fill="none"
+            stroke={c(BOARD_COLORS.unsummon)}
+            strokeWidth={2}
+            strokeDasharray="4 2.5"
+          />
+        ) : hl ? (
+          <polygon
+            key={`u${k}`}
+            transform={at(i)}
+            points={spec.hexPoints}
+            fill="none"
+            stroke={BOARD_COLORS.hl}
+            strokeWidth={2.5}
+            strokeDasharray="4 2.5"
+          />
+        ) : null,
+      )}
       {m.spares.map((i, k) => (
-        <circle key={`p${k}`} transform={at(i)} r={14} fill="none" stroke={c("#9aa0a6")} strokeWidth={1.2} strokeDasharray="1 3" />
+        <polygon
+          key={`p${k}`}
+          transform={`${at(i)} scale(0.92)`}
+          points={spec.hexPoints}
+          fill="none"
+          stroke={c("#9aa0a6")}
+          strokeWidth={1.3}
+          strokeDasharray="1.5 3"
+        />
       ))}
-      {m.noSpawns.map((i, k) => (
-        <text key={`n${k}`} transform={at(i)} textAnchor="middle" dy="0.35em" fontSize={14} fill={c("#9aa0a6")}>∅</text>
-      ))}
+      {m.noSpawns
+        .filter((i) => cells[i] === 0)
+        .map((i, k) => (
+          <text key={`n${k}`} transform={at(i)} textAnchor="middle" dy="0.35em" fontSize={14} fill={c("#9aa0a6")}>
+            ∅
+          </text>
+        ))}
     </g>
   );
 }
 
-function DiffLayer({ spec, cells, diff, marks, heads }: { spec: BoardSpec; cells: Uint8Array; diff: PositionDiff; marks: Marks | null; heads: HeadIds }) {
-  const at = (i: number) => `translate(${spec.px(i)},${spec.py(i)})`;
+/** Shared diff overlay used by both the live board and preview boards.
+ *  Keeps overlays orthogonal to Piece's own status rim, † graveyard badge,
+ *  + spawn badge (handled via `<Piece spawned />`), and -dmg badge:
+ *   - movement trails show where pieces walked in unified cyan (`BOARD_COLORS.move`);
+ *   - killed/unsummoned markers only show on still-empty cells (never on occupied
+ *     hexes, and omitted when `diffDone` is set on a completed live turn). */
+function DiffLayer({
+  cells,
+  diff,
+  diffDone = false,
+  marks,
+  heads,
+  cx,
+  cy,
+}: {
+  cells: Uint8Array;
+  diff: PositionDiff;
+  diffDone?: boolean;
+  marks?: Marks | null;
+  heads: HeadIds;
+  cx: (i: number) => number;
+  cy: (i: number) => number;
+}) {
+  const at = (i: number) => `translate(${cx(i)},${cy(i)})`;
   const labelled = new Set((marks?.moves ?? []).map(([a, b]) => `${a}-${b}`));
   return (
     <g pointerEvents="none">
       {[...diff.movedFrom.entries()]
         .filter(([a, b]) => !labelled.has(`${a}-${b}`))
         .map(([a, b]) => (
-          <Arrow key={`t${a}`} spec={spec} from={a} to={b} color={TRAIL} head={heads.trail} dash="4 3" width={2.2} />
+          <BoardArrow
+            key={`t${a}`}
+            x1={cx(a)}
+            y1={cy(a)}
+            x2={cx(b)}
+            y2={cy(b)}
+            color={BOARD_COLORS.trail}
+            head={heads.trail}
+            dash="4 3"
+            width={2.2}
+          />
         ))}
-      {[...diff.killed.keys()]
-        .filter((i) => cells[i] === 0)
-        .map((i) => (
-          <g key={`k${i}`} transform={at(i)} stroke={KILL} strokeLinecap="round" opacity={0.95}>
-            <circle r={12} fill="none" strokeWidth={1.8} />
-            <line x1={-6} y1={-6} x2={6} y2={6} strokeWidth={2.6} />
-            <line x1={-6} y1={6} x2={6} y2={-6} strokeWidth={2.6} />
-          </g>
-        ))}
-      {[...diff.unsummoned.keys()]
-        .filter((i) => cells[i] === 0)
-        .map((i) => (
-          <circle key={`u${i}`} transform={at(i)} r={12} fill="none" stroke={UNSUMMON} strokeWidth={2} strokeDasharray="4 2.5" />
-        ))}
+      {!diffDone &&
+        [...diff.killed.keys()]
+          .filter((i) => cells[i] === 0)
+          .map((i) => (
+            <g key={`k${i}`} transform={at(i)} stroke={BOARD_COLORS.kill} strokeLinecap="round" opacity={0.95}>
+              <circle r={12} fill="none" strokeWidth={1.8} />
+              <line x1={-6} y1={-6} x2={6} y2={6} strokeWidth={2.6} />
+              <line x1={-6} y1={6} x2={6} y2={-6} strokeWidth={2.6} />
+            </g>
+          ))}
+      {!diffDone &&
+        [...diff.unsummoned.keys()]
+          .filter((i) => cells[i] === 0)
+          .map((i) => (
+            <circle
+              key={`u${i}`}
+              transform={at(i)}
+              r={12}
+              fill="none"
+              stroke={BOARD_COLORS.unsummon}
+              strokeWidth={2}
+              strokeDasharray="4 2.5"
+            />
+          ))}
     </g>
   );
 }
@@ -351,34 +556,6 @@ function decodePos(p: TurnBoardPos | null | undefined): { board: DecodedBoard | 
 
 const labelKey = (l?: string | string[]) => (typeof l === "string" ? l : (l ?? []).join("\u0001"));
 
-/** Steps (1..speed) at which the unit on `from` first reaches each of its move targets. */
-function moveLayers(d: DecodedBoard, from: number): Map<number, number> {
-  const out = new Map<number, number>();
-  const c = d.cells[from];
-  if (c === 0) return out;
-  const targets = new Set(moveTargets(d, from, { ignoreSpent: true }));
-  const side = pieceSide(c);
-  const u = UNITS[pieceUnit(c)];
-  const seen = new Uint8Array(d.spec.cells);
-  seen[from] = 1;
-  let frontier = [from];
-  for (let step = 1; step <= u.speed && frontier.length; step++) {
-    const next: number[] = [];
-    for (const cur of frontier) {
-      for (const nb of d.spec.neighbors[cur]) {
-        if (seen[nb]) continue;
-        const occ = d.cells[nb];
-        if (occ !== 0 && !u.flying && pieceSide(occ) !== side) continue;
-        seen[nb] = 1;
-        next.push(nb);
-        if (targets.has(nb)) out.set(nb, step);
-      }
-    }
-    frontier = next;
-  }
-  return out;
-}
-
 function hexTooltip(d: DecodedBoard, i: number): string {
   const parts = [d.spec.cellName(i)];
   const c = d.cells[i];
@@ -397,6 +574,499 @@ const heatFill = (v: number) => {
   return `hsla(${(1 - t) * 210 + t * 20}, 90%, 55%, ${0.12 + 0.5 * t})`;
 };
 
+// ── HexBoard (unified board SVG shared by live BoardView & TurnBoard) ───────
+
+export interface HexBoardProps {
+  board: DecodedBoard;
+  /** `"live"` uses `.minions-board-svg` viewport sizing; `"preview"` fills its container width. */
+  variant?: "live" | "preview";
+  /** Rotate board 180° while keeping pieces, icons, text, and stats upright. */
+  flipped?: boolean;
+  /** Overlay physical-token stats on pieces. */
+  showStats?: boolean;
+  /** Cell coordinates on every hex. */
+  coords?: boolean;
+  /** Active side to move (0 yellow, 1 blue) for subtle ambient board border glow. */
+  ambientSide?: number | null;
+  /** Whether each side's necromancer faces lethal threat (`[yellow, blue]`). */
+  necroLethal?: [boolean, boolean];
+  /** Show enemy threat overlay for this attacking side (0 or 1), or null when off. */
+  threatSide?: number | null;
+  /** Show spawnable cells for the side to move. */
+  showSpawns?: boolean;
+  /** Optional per-cell heatmap values in 0..1 (TurnBoard aux). */
+  aux?: number[];
+  /** Optional aux hex-control tint (`rgb` like `"234,179,8"`). */
+  control?: { values: number[]; rgb: string } | null;
+  /** Position diff arrows & empty-cell kill/unsummon markers. */
+  diff?: PositionDiff | null;
+  /** Suppress empty-cell kill/unsummon markers after turn completion (live board). */
+  diffDone?: boolean;
+  /** Parsed turn / commitment marks. */
+  marks?: Marks | null;
+  /** Parsed highlighted candidate marks drawn on top in gold. */
+  hlMarks?: Marks | null;
+  /** Currently inspected cell (hovered / pinned / selected) for outline & unit preview. */
+  inspected?: number | null;
+  /** Whether `inspected` is pinned (blue outline) vs hovered (light outline). */
+  pinned?: boolean;
+  /** Render the default two-tone threat + move preview for `inspected` (ignored if `customPreview` is set). */
+  showUnitPreview?: boolean;
+  /** Optional custom preview layer (e.g. live board BFS path preview while a unit is selected). */
+  customPreview?: ReactNode;
+  /** Live-play interactive selection & action sets (omitted in read-only preview boards). */
+  selected?: number | null;
+  moveSet?: Set<number>;
+  attackSet?: Set<number>;
+  futureAttackMap?: Map<number, number>;
+  spawnSet?: Set<number>;
+  ringMode?: boolean;
+  ring?: number[];
+  ringNext?: Set<number>;
+  /** Extra SVG `<defs>` (e.g. drag ghost drop-shadow filter). */
+  extraDefs?: ReactNode;
+  /** Extra SVG overlay layer drawn after diff/marks (e.g. drag ghost layer). */
+  extraOverlay?: ReactNode;
+  /** Game-over scrim text drawn over the board. */
+  gameOver?: string | null;
+  /** Enable pointer hover/click/context interactions on hexes (default true). */
+  interactive?: boolean;
+  /** Custom hex `<title>` tooltip builder. */
+  cellTitle?: (i: number) => string;
+  onHoverCell?: (i: number | null) => void;
+  onClickCell?: (i: number, e: ReactMouseEvent<SVGPolygonElement>) => void;
+  onPointerDownCell?: (i: number, e: ReactPointerEvent<SVGPolygonElement>) => void;
+  onContextMenuCell?: (i: number, e: ReactMouseEvent<SVGPolygonElement>) => void;
+  /** Optional ref to the root `<svg>` (for pointer-to-SVG projection during drag). */
+  svgRef?: MutableRefObject<SVGSVGElement | null>;
+}
+
+/** Single shared Minions hex board SVG used by both the live game board
+ *  (`Board.tsx`) and preview boards (`TurnBoard` / `LatticePanel` / `Explorer`
+ *  / `Trees` / `Recordings`). Guarantees identical hex palette, graveyard
+ *  styling, piece tokens, movement/attack/spawn arrows, diff trails, and
+ *  two-tone hover threat previews everywhere. */
+export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
+  const {
+    board: d,
+    variant = "preview",
+    flipped = false,
+    showStats = false,
+    coords = false,
+    ambientSide = null,
+    necroLethal,
+    threatSide = null,
+    showSpawns = false,
+    aux,
+    control = null,
+    diff = null,
+    diffDone = false,
+    marks = null,
+    hlMarks = null,
+    inspected = null,
+    pinned = false,
+    showUnitPreview = true,
+    customPreview,
+    selected = null,
+    moveSet,
+    attackSet,
+    futureAttackMap,
+    spawnSet,
+    ringMode = false,
+    ring,
+    ringNext,
+    extraDefs,
+    extraOverlay,
+    gameOver = null,
+    interactive = true,
+    cellTitle,
+    onHoverCell,
+    onClickCell,
+    onPointerDownCell,
+    onContextMenuCell,
+    svgRef,
+  } = p;
+
+  const spec = d.spec;
+  const uid = useId().replace(/:/g, "");
+  const heads: HeadIds = useMemo(
+    () => ({
+      move: `${uid}-head-move`,
+      attack: `${uid}-head-attack`,
+      hl: `${uid}-head-hl`,
+      trail: `${uid}-head-trail`,
+    }),
+    [uid],
+  );
+
+  const cx = useCallback((i: number) => (flipped ? spec.svgW - spec.px(i) : spec.px(i)), [flipped, spec]);
+  const cy = useCallback((i: number) => (flipped ? spec.svgH - spec.py(i) : spec.py(i)), [flipped, spec]);
+  const at = useCallback((i: number) => `translate(${cx(i)},${cy(i)})`, [cx, cy]);
+  const cells = useMemo(() => Array.from({ length: spec.cells }, (_, i) => i), [spec]);
+
+  // Base layer: hexes, graveyards, heatmaps/control, threat/spawn zones, pieces, and live action markers.
+  // Memoized independently of `inspected` so hovering hexes never re-renders the whole board.
+  const base = useMemo(() => {
+    const threatHit = new Uint8Array(spec.cells);
+    let necroThreatened: number | null = null;
+    if (threatSide !== null) {
+      for (let i = 0; i < spec.cells; i++) {
+        const c = d.cells[i];
+        if (c === 0 || pieceSide(c) !== threatSide) continue;
+        for (const t of threatCells(d, i, { ignoreSpent: true })) threatHit[t] = 1;
+      }
+      const victimSide = 1 - threatSide;
+      for (let i = 0; i < spec.cells; i++) {
+        const c = d.cells[i];
+        if (c !== 0 && pieceSide(c) === victimSide && UNITS[pieceUnit(c)].necromancer && threatHit[i]) {
+          necroThreatened = i;
+        }
+      }
+    }
+    const spawnZone = new Set(showSpawns && d.winner === 0 ? spawnCells(d, d.side) : []);
+    return (
+      <>
+        {/* Layer 1: Hex tiles & cell-level highlights (rendered strictly below all pieces so neighboring hexes never clip piece corner badges) */}
+        <g pointerEvents="none">
+          {cells.map((i) => {
+            const c = d.cells[i];
+            const grave = spec.isGraveyard[i];
+            const isSpawn = spawnSet?.has(i) ?? false;
+            const isSel = selected === i;
+            const isAttack = !ringMode && (attackSet?.has(i) ?? false);
+            const isFutureAttack = !ringMode && !isAttack && (futureAttackMap?.has(i) ?? false);
+            const isMove = !ringMode && (moveSet?.has(i) ?? false);
+            const cv = control?.values[i];
+            const av = aux?.[i];
+            return (
+              <g key={`h${i}`} transform={at(i)}>
+                <polygon
+                  points={spec.hexPoints}
+                  fill={isSpawn ? BOARD_COLORS.spawnFill : grave ? BOARD_COLORS.graveFill : BOARD_COLORS.cellFill}
+                  stroke={
+                    isSel
+                      ? BOARD_COLORS.selectedStroke
+                      : isAttack
+                        ? BOARD_COLORS.attack
+                        : isFutureAttack
+                          ? BOARD_COLORS.attackFuture
+                          : BOARD_COLORS.cellStroke
+                  }
+                  strokeWidth={isSel || isAttack || isFutureAttack ? 2.5 : 1}
+                />
+                {isAttack && (
+                  <polygon points={spec.hexPoints} transform="scale(0.92)" fill="rgba(239,107,85,0.18)" stroke="none" />
+                )}
+                {isFutureAttack && (
+                  <polygon
+                    points={spec.hexPoints}
+                    transform="scale(0.9)"
+                    fill="rgba(245,158,11,0.16)"
+                    stroke={BOARD_COLORS.attackFuture}
+                    strokeWidth={1.3}
+                    strokeDasharray="3.5 2.5"
+                  />
+                )}
+                {grave && c === 0 && (
+                  <polygon points={spec.hexPoints} transform="scale(0.8)" fill="none" stroke={BOARD_COLORS.graveRing} strokeWidth={1.5} />
+                )}
+                {av != null && Number.isFinite(av) && av > 0 && (
+                  <polygon points={spec.hexPoints} transform="scale(0.92)" fill={heatFill(av)} />
+                )}
+                {cv !== undefined && control && (
+                  <polygon points={spec.hexPoints} fill={`rgba(${control.rgb},${(cv * 0.72).toFixed(3)})`} />
+                )}
+                {threatHit[i] === 1 && (
+                  <polygon
+                    points={spec.hexPoints}
+                    transform="scale(0.86)"
+                    fill={threatSide === 0 ? "rgba(234,179,8,0.16)" : "rgba(59,130,246,0.2)"}
+                    stroke={BOARD_COLORS.attack}
+                    strokeOpacity={0.55}
+                    strokeWidth={1}
+                    strokeDasharray="3 2"
+                  />
+                )}
+                {spawnZone.has(i) && (
+                  <polygon
+                    points={spec.hexPoints}
+                    transform="scale(0.72)"
+                    fill="none"
+                    stroke={SIDE_FILL[d.side]}
+                    strokeWidth={2}
+                    strokeDasharray="4 3"
+                  />
+                )}
+                {grave && c === 0 && !isMove && !isSpawn && (
+                  <text textAnchor="middle" dy="0.35em" fontSize={15} fill={BOARD_COLORS.graveGlyph}>
+                    †
+                  </text>
+                )}
+                {isMove && <circle r={5} fill="rgba(120,220,140,0.9)" />}
+                {isSpawn && <circle r={5} fill="rgba(150,230,170,0.95)" />}
+              </g>
+            );
+          })}
+        </g>
+
+        {/* Layer 2: Pieces (rendered above all hex polygons so corner badges are never clipped by neighboring hexes) */}
+        <g pointerEvents="none">
+          {cells.map((i) => {
+            const c = d.cells[i];
+            if (c === 0) return null;
+            return (
+              <g key={`p${i}`} transform={at(i)}>
+                <Piece
+                  cell={c}
+                  pstate={d.pstate[i]}
+                  grave={spec.isGraveyard[i]}
+                  spawned={!!diff?.spawned.has(i)}
+                  showStats={showStats}
+                  lethal={d.winner === 0 && pieceUnit(c) === 0 && (necroLethal?.[pieceSide(c)] ?? false)}
+                />
+              </g>
+            );
+          })}
+        </g>
+
+        {/* Layer 3: Over-piece cyclic-move indicators & threat-toggle necromancer ring */}
+        {ringMode && (
+          <g pointerEvents="none">
+            {cells.map((i) => {
+              const ringAt = ring ? ring.indexOf(i) : -1;
+              const isRingNext = ringNext?.has(i) ?? false;
+              if (ringAt < 0 && !isRingNext) return null;
+              return (
+                <g key={`r${i}`} transform={at(i)}>
+                  {ringAt >= 0 && (
+                    <>
+                      <polygon points={spec.hexPoints} fill="none" stroke="#b49cff" strokeWidth={3} />
+                      <text x={13} y={-11} fontSize={11} fontWeight={700} fill="#d9ccff">
+                        {ringAt + 1}
+                      </text>
+                    </>
+                  )}
+                  {isRingNext && (
+                    <circle cx={13} cy={11} r={5} fill={ring && ring.length >= 2 && i === ring[0] ? "#ffd166" : "#b49cff"} />
+                  )}
+                </g>
+              );
+            })}
+          </g>
+        )}
+        {necroThreatened !== null && (
+          <g transform={at(necroThreatened)} pointerEvents="none">
+            <circle r={16} fill="none" stroke={BOARD_COLORS.kill} strokeWidth={2.5}>
+              <animate attributeName="r" values="15;19;15" dur="1.2s" repeatCount="indefinite" />
+              <animate attributeName="opacity" values="1;0.35;1" dur="1.2s" repeatCount="indefinite" />
+            </circle>
+          </g>
+        )}
+      </>
+    );
+  }, [
+    d,
+    spec,
+    cells,
+    at,
+    diff,
+    spawnSet,
+    selected,
+    attackSet,
+    futureAttackMap,
+    moveSet,
+    ring,
+    ringMode,
+    ringNext,
+    control,
+    aux,
+    threatSide,
+    showSpawns,
+    showStats,
+    necroLethal,
+  ]);
+
+  // Unified two-tone unit hover preview (crimson = immediate attack, amber = move-then-attack,
+  // side-coloured dots = reachable move hexes).
+  const unitPreview = useMemo(() => {
+    if (customPreview !== undefined || !showUnitPreview || inspected === null) return null;
+    const c = d.cells[inspected];
+    if (c === 0) return null;
+    const fresh = d.winner !== 0 || pieceSide(c) !== d.side;
+    const u = UNITS[pieceUnit(c)];
+    const threat = threatCells(d, inspected, { ignoreSpent: fresh });
+    const moves = moveTargets(d, inspected, { ignoreSpent: fresh });
+    const side = pieceSide(c);
+    const canImm = (fresh || canAttackPiece(d, inspected)) && u.range > 0;
+    const immSet = new Set<number>();
+    if (canImm) {
+      for (const i of threat) {
+        if (spec.hexDist(inspected, i) <= u.range) immSet.add(i);
+      }
+    }
+    return (
+      <g pointerEvents="none">
+        {threat.map((i) => {
+          const isImm = immSet.has(i);
+          const occupied = d.cells[i] !== 0;
+          const stroke = isImm ? BOARD_COLORS.attack : BOARD_COLORS.attackFuture;
+          const fill = isImm
+            ? occupied
+              ? "rgba(239,107,85,0.34)"
+              : "rgba(239,107,85,0.13)"
+            : occupied
+              ? "rgba(245,158,11,0.30)"
+              : "rgba(245,158,11,0.11)";
+          return (
+            <polygon
+              key={`pt${i}`}
+              transform={`${at(i)} scale(0.9)`}
+              points={spec.hexPoints}
+              fill={fill}
+              stroke={stroke}
+              strokeOpacity={isImm ? 0.78 : 0.65}
+              strokeWidth={occupied ? 2 : 0.9}
+              strokeDasharray={isImm ? undefined : "3 2"}
+            />
+          );
+        })}
+        {moves.map((i) => (
+          <circle key={`pm${i}`} transform={at(i)} r={4} fill={SIDE_FILL[side]} opacity={0.75} />
+        ))}
+      </g>
+    );
+  }, [customPreview, showUnitPreview, inspected, d, spec, at]);
+
+  const diffLayer = useMemo(
+    () =>
+      diff ? (
+        <DiffLayer cells={d.cells} diff={diff} diffDone={diffDone} marks={marks} heads={heads} cx={cx} cy={cy} />
+      ) : null,
+    [diff, diffDone, d.cells, marks, heads, cx, cy],
+  );
+
+  const marksLayer = useMemo(
+    () => (marks ? <MarksLayer spec={spec} cells={d.cells} m={marks} heads={heads} cx={cx} cy={cy} /> : null),
+    [spec, d.cells, marks, heads, cx, cy],
+  );
+
+  const hlLayer = useMemo(
+    () => (hlMarks ? <MarksLayer spec={spec} cells={d.cells} m={hlMarks} hl heads={heads} cx={cx} cy={cy} /> : null),
+    [spec, d.cells, hlMarks, heads, cx, cy],
+  );
+
+  // Transparent top hit layer so hovering/clicking over pieces or arrows never flickers.
+  const hit = useMemo(
+    () => (
+      <g>
+        {cells.map((i) => (
+          <polygon
+            key={i}
+            data-cell={i}
+            data-coord={spec.cellName(i)}
+            transform={at(i)}
+            points={spec.hexPoints}
+            fill="transparent"
+            style={interactive ? { cursor: "pointer" } : undefined}
+            onMouseEnter={interactive && onHoverCell ? () => onHoverCell(i) : undefined}
+            onPointerDown={interactive && onPointerDownCell ? (e) => onPointerDownCell(i, e) : undefined}
+            onClick={interactive && onClickCell ? (e) => onClickCell(i, e) : undefined}
+            onContextMenu={interactive && onContextMenuCell ? (e) => onContextMenuCell(i, e) : undefined}
+          >
+            <title>{cellTitle ? cellTitle(i) : hexTooltip(d, i)}</title>
+          </polygon>
+        ))}
+      </g>
+    ),
+    [cells, d, spec, at, interactive, cellTitle, onHoverCell, onPointerDownCell, onClickCell, onContextMenuCell],
+  );
+
+  const tintClass =
+    ambientSide === 0 ? " minions-board-svg--yellow" : ambientSide === 1 ? " minions-board-svg--blue" : "";
+
+  const svgClassName = variant === "live" ? `minions-board-svg${tintClass}` : tintClass.trim() || undefined;
+  const svgStyle: CSSProperties =
+    variant === "live"
+      ? ({
+          "--board-ar": `${spec.svgW / spec.svgH}`,
+          aspectRatio: `${spec.svgW} / ${spec.svgH}`,
+        } as CSSProperties)
+      : {
+          display: "block",
+          width: "100%",
+          maxWidth: "100%",
+          height: "auto",
+          background: BOARD_COLORS.bg,
+          borderRadius: "var(--radius-md)",
+          borderWidth: 1.5,
+          borderStyle: "solid",
+          borderColor: ambientSide === null ? "var(--border)" : undefined,
+          aspectRatio: `${spec.svgW} / ${spec.svgH}`,
+          userSelect: "none",
+          transition: "border-color 180ms ease, box-shadow 180ms ease",
+        };
+
+  return (
+    <svg
+      ref={svgRef}
+      className={svgClassName}
+      data-flipped={flipped ? "true" : "false"}
+      data-side={d.side}
+      viewBox={`0 0 ${spec.svgW.toFixed(1)} ${spec.svgH.toFixed(1)}`}
+      role="img"
+      aria-label={`${d.n}×${d.n} Minions position, turn ${d.turn}, ${d.side === 0 ? "yellow" : "blue"} to move${flipped ? ", flipped" : ""}`}
+      style={svgStyle}
+      onMouseLeave={interactive && onHoverCell ? () => onHoverCell(null) : undefined}
+    >
+      <defs>
+        {(Object.keys(HEAD_COLOR) as HeadKind[]).map((k) => (
+          <marker key={k} id={heads[k]} viewBox="0 0 10 10" refX="6" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse">
+            <path d="M 0 0 L 10 5 L 0 10 z" fill={HEAD_COLOR[k]} />
+          </marker>
+        ))}
+        {extraDefs}
+      </defs>
+      {base}
+      {customPreview !== undefined ? customPreview : unitPreview}
+      {diffLayer}
+      {marksLayer}
+      {hlLayer}
+      {extraOverlay}
+      {inspected !== null && (
+        <polygon
+          transform={at(inspected)}
+          points={spec.hexPoints}
+          fill="none"
+          stroke={pinned ? BOARD_COLORS.pinStroke : BOARD_COLORS.hoverStroke}
+          strokeWidth={2}
+          pointerEvents="none"
+        />
+      )}
+      {coords && (
+        <g pointerEvents="none">
+          {cells.map((i) => (
+            <text key={`c${i}`} transform={at(i)} textAnchor="middle" y={-11} fontSize={8} fill={BOARD_COLORS.coordText}>
+              {spec.cellName(i)}
+            </text>
+          ))}
+        </g>
+      )}
+      {gameOver && (
+        <g pointerEvents="none">
+          <rect x={0} y={0} width={spec.svgW} height={spec.svgH} fill="rgba(16,18,22,0.6)" rx={8} />
+          <text x={spec.svgW / 2} y={spec.svgH / 2 - 6} textAnchor="middle" fontSize={20} fontWeight={700} fill="#fff">
+            Game over
+          </text>
+          <text x={spec.svgW / 2} y={spec.svgH / 2 + 20} textAnchor="middle" fontSize={15} fill="#e6e9ee">
+            {gameOver}
+          </text>
+        </g>
+      )}
+      {hit}
+    </svg>
+  );
+});
+
 // ── TurnBoard ───────────────────────────────────────────────────────────────
 
 export interface TurnBoardProps {
@@ -414,6 +1084,10 @@ export interface TurnBoardProps {
   aux?: number[];
   /** Cell names on every hex (default false). */
   coords?: boolean;
+  /** Overlay physical-token stats on units (default false; toggleable in controls). */
+  showStats?: boolean;
+  /** Rotate board 180° keeping pieces and text upright (default false). */
+  flipped?: boolean;
   title?: string;
   /** Largest rendered width in px (default 340); the SVG scales to fit. */
   maxWidth?: number;
@@ -425,15 +1099,15 @@ export interface TurnBoardProps {
   hideInspector?: boolean;
   /** Economy HUD below the board (default `!compact`). */
   showHud?: boolean;
-  /** Coords / Diff / Threats toggles (default `!compact`). */
+  /** Coords / Diff / Threats / Stats toggles (default `!compact`). */
   showControls?: boolean;
   /** Called with the hovered or pinned cell (null when none). */
   onInspectCell?: (cell: number | null) => void;
 }
 
 /** Position `pos` with `label` drawn on it, `hl` on top in gold, and the
- *  changes from `prevPos`. Works for 7×7 and 10×10; renders an error card
- *  for an invalid payload instead of throwing. */
+ *  changes from `prevPos`. Renders through the shared `HexBoard` component so
+ *  it matches the live board's hex styling, pieces, and arrow palette. */
 export const TurnBoard = memo(function TurnBoard(props: TurnBoardProps) {
   const {
     pos,
@@ -442,6 +1116,8 @@ export const TurnBoard = memo(function TurnBoard(props: TurnBoardProps) {
     hl,
     aux,
     coords: coordsProp = false,
+    showStats: showStatsProp = false,
+    flipped = false,
     title,
     maxWidth = 340,
     compact = false,
@@ -451,12 +1127,6 @@ export const TurnBoard = memo(function TurnBoard(props: TurnBoardProps) {
   } = props;
   const showHud = props.showHud ?? !compact;
   const showControls = props.showControls ?? !compact;
-
-  const uid = useId().replace(/:/g, "");
-  const heads: HeadIds = useMemo(
-    () => ({ move: `${uid}-head-move`, attack: `${uid}-head-attack`, hl: `${uid}-head-hl`, trail: `${uid}-head-trail` }),
-    [uid],
-  );
 
   const { board: d, error } = useMemo(() => decodePos(pos), [pos]);
   const prev = useMemo(() => decodePos(prevPos).board, [prevPos]);
@@ -472,6 +1142,8 @@ export const TurnBoard = memo(function TurnBoard(props: TurnBoardProps) {
   useEffect(() => setCoordsOn(coordsProp), [coordsProp]);
   const [diffOn, setDiffOn] = useState(props.showDiff ?? true);
   useEffect(() => setDiffOn(props.showDiff ?? true), [props.showDiff]);
+  const [statsOn, setStatsOn] = useState(showStatsProp);
+  useEffect(() => setStatsOn(showStatsProp), [showStatsProp]);
   /** Attacking side of the threat overlay, or null when off. */
   const [threatSide, setThreatSide] = useState<number | null>(null);
 
@@ -480,6 +1152,10 @@ export const TurnBoard = memo(function TurnBoard(props: TurnBoardProps) {
     [diffOn, prev, d, marks],
   );
   const summary = useMemo(() => (d ? summarizeBoard(d) : null), [d]);
+  const necroLethal = useMemo<[boolean, boolean]>(
+    () => [!!summary?.sides[0].necroThreats?.lethal, !!summary?.sides[1].necroThreats?.lethal],
+    [summary],
+  );
 
   const [hovered, setHovered] = useState<number | null>(null);
   const [pinned, setPinned] = useState<number | null>(null);
@@ -506,31 +1182,7 @@ export const TurnBoard = memo(function TurnBoard(props: TurnBoardProps) {
     },
   ]);
 
-  const hover = useMemo(() => {
-    if (!d || active === null || d.cells[active] === 0) return null;
-    return {
-      layers: moveLayers(d, active),
-      threats: new Set(threatCells(d, active, { ignoreSpent: true })),
-      side: pieceSide(d.cells[active]),
-    };
-  }, [d, active]);
-
-  const threatOverlay = useMemo(() => {
-    if (!d || threatSide === null) return null;
-    const hit = new Uint8Array(d.spec.cells);
-    for (let i = 0; i < d.spec.cells; i++) {
-      const c = d.cells[i];
-      if (c === 0 || pieceSide(c) !== threatSide) continue;
-      for (const t of threatCells(d, i, { ignoreSpent: true })) hit[t] = 1;
-    }
-    const necro = summary?.sides[1 - threatSide].necroCell ?? null;
-    return { hit, necro: necro !== null && hit[necro] ? necro : null };
-  }, [d, threatSide, summary]);
-
-  const clickCell = useCallback(
-    (i: number) => setPinned((p) => (p === i ? null : i)),
-    [],
-  );
+  const clickCell = useCallback((i: number) => setPinned((p) => (p === i ? null : i)), []);
 
   if (!d) {
     return (
@@ -548,9 +1200,6 @@ export const TurnBoard = memo(function TurnBoard(props: TurnBoardProps) {
     );
   }
 
-  const spec = d.spec;
-  const at = (i: number) => `translate(${spec.px(i)},${spec.py(i)})`;
-  const cells = Array.from({ length: spec.cells }, (_, i) => i);
   const hasPrev = prev !== null && prev.n === d.n;
   const pill = (on: boolean) => ({ "aria-pressed": on, className: on ? "btn--active" : undefined });
 
@@ -568,18 +1217,18 @@ export const TurnBoard = memo(function TurnBoard(props: TurnBoardProps) {
           </div>
           {showControls && (
             <div className="pill-toggle" style={{ padding: 2 }}>
-              <button type="button" {...pill(coordsOn)} style={{ padding: "0.1rem 0.5rem", fontSize: "0.72rem" }} onClick={() => setCoordsOn((v) => !v)}>
+              <button type="button" {...pill(coordsOn)} style={{ padding: "0.1rem 0.45rem", fontSize: "0.72rem" }} onClick={() => setCoordsOn((v) => !v)}>
                 Coords
               </button>
               {hasPrev && (
-                <button type="button" {...pill(diffOn)} style={{ padding: "0.1rem 0.5rem", fontSize: "0.72rem" }} onClick={() => setDiffOn((v) => !v)}>
+                <button type="button" {...pill(diffOn)} style={{ padding: "0.1rem 0.45rem", fontSize: "0.72rem" }} onClick={() => setDiffOn((v) => !v)}>
                   Diff
                 </button>
               )}
               <button
                 type="button"
                 {...pill(threatSide !== null)}
-                style={{ padding: "0.1rem 0.5rem", fontSize: "0.72rem" }}
+                style={{ padding: "0.1rem 0.45rem", fontSize: "0.72rem" }}
                 title="Cells the enemy (the side not to move) could strike this turn"
                 onClick={() => setThreatSide((t) => (t === null ? 1 - d.side : null))}
               >
@@ -588,7 +1237,7 @@ export const TurnBoard = memo(function TurnBoard(props: TurnBoardProps) {
               {threatSide !== null && (
                 <button
                   type="button"
-                  style={{ padding: "0.1rem 0.45rem", fontSize: "0.72rem", display: "inline-flex", alignItems: "center", gap: 3 }}
+                  style={{ padding: "0.1rem 0.42rem", fontSize: "0.72rem", display: "inline-flex", alignItems: "center", gap: 3 }}
                   title="Switch which side's threats are shown"
                   onClick={() => setThreatSide((t) => (t === null ? null : 1 - t))}
                 >
@@ -596,144 +1245,39 @@ export const TurnBoard = memo(function TurnBoard(props: TurnBoardProps) {
                   {SIDE_NAME[threatSide]}
                 </button>
               )}
+              <button
+                type="button"
+                {...pill(statsOn)}
+                style={{ padding: "0.1rem 0.45rem", fontSize: "0.72rem" }}
+                title="Overlay physical-token stats on units"
+                onClick={() => setStatsOn((v) => !v)}
+              >
+                Stats
+              </button>
             </div>
           )}
         </div>
       )}
-      <svg
-        viewBox={`0 0 ${spec.svgW.toFixed(1)} ${spec.svgH.toFixed(1)}`}
-        width="100%"
-        style={{ display: "block", background: BG, borderRadius: 8, aspectRatio: `${spec.svgW} / ${spec.svgH}`, height: "auto" }}
-        role="img"
-        aria-label={`${d.n}×${d.n} Minions position, turn ${d.turn}`}
-        onMouseLeave={interactive ? () => setHovered(null) : undefined}
-      >
-        <defs>
-          {(Object.keys(HEAD_COLOR) as HeadKind[]).map((k) => (
-            <marker key={k} id={heads[k]} viewBox="0 0 10 10" refX="6" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse">
-              <path d="M 0 0 L 10 5 L 0 10 z" fill={HEAD_COLOR[k]} />
-            </marker>
-          ))}
-        </defs>
 
-        {/* Hexes: the only layer that takes the pointer. */}
-        {cells.map((i) => {
-          const grave = spec.isGraveyard[i];
-          return (
-            <g
-              key={i}
-              transform={at(i)}
-              onMouseEnter={interactive ? () => setHovered(i) : undefined}
-              onClick={interactive ? () => clickCell(i) : undefined}
-              style={interactive ? { cursor: "pointer" } : undefined}
-            >
-              <title>{hexTooltip(d, i)}</title>
-              <polygon
-                points={spec.hexPoints}
-                fill={grave ? GRAVE_FILL : CELL_FILL}
-                stroke={i === active ? "#e6ebf2" : "#454b55"}
-                strokeWidth={i === active ? 2 : 1}
-              />
-              {grave && d.cells[i] === 0 && <polygon points={spec.hexPoints} transform="scale(0.8)" fill="none" stroke={GRAVE_RING} strokeWidth={1.5} pointerEvents="none" />}
-              {grave && d.cells[i] === 0 && (
-                <text textAnchor="middle" dy="0.35em" fontSize={15} fill="#9a8f74" pointerEvents="none">†</text>
-              )}
-            </g>
-          );
-        })}
-
-        <g pointerEvents="none">
-          {aux &&
-            cells.map((i) =>
-              aux[i] != null && Number.isFinite(aux[i]) && aux[i] > 0 ? (
-                <polygon key={`x${i}`} transform={`${at(i)} scale(0.92)`} points={spec.hexPoints} fill={heatFill(aux[i])} />
-              ) : null,
-            )}
-          {threatOverlay &&
-            cells.map((i) =>
-              threatOverlay.hit[i] ? (
-                <polygon
-                  key={`th${i}`}
-                  transform={`${at(i)} scale(0.86)`}
-                  points={spec.hexPoints}
-                  fill={threatSide === 0 ? "rgba(234,179,8,0.16)" : "rgba(59,130,246,0.18)"}
-                  stroke={ATTACK}
-                  strokeOpacity={0.45}
-                  strokeWidth={1}
-                  strokeDasharray="3 2"
-                />
-              ) : null,
-            )}
-          {hover &&
-            cells.map((i) =>
-              hover.threats.has(i) ? (
-                <polygon
-                  key={`ht${i}`}
-                  transform={`${at(i)} scale(0.9)`}
-                  points={spec.hexPoints}
-                  fill={d.cells[i] !== 0 ? "rgba(255,90,90,0.32)" : "rgba(255,90,90,0.12)"}
-                  stroke={ATTACK}
-                  strokeOpacity={0.6}
-                  strokeWidth={d.cells[i] !== 0 ? 2 : 0.8}
-                />
-              ) : null,
-            )}
-          {hover &&
-            [...hover.layers.entries()].map(([i, step]) => (
-              <g key={`hm${i}`} transform={at(i)}>
-                <circle r={5} fill={SIDE_FILL[hover.side]} opacity={0.85 - 0.18 * (step - 1)} />
-                {step > 1 && (
-                  <text y={13} textAnchor="middle" fontSize={7} fill="#cbd5e1">{step}</text>
-                )}
-              </g>
-            ))}
-        </g>
-
-        {(() => {
-          const marksSpawned = new Set((marks?.spawns ?? []).map(([cell]) => cell));
-          return cells.map((i) => {
-            if (d.cells[i] === 0) return null;
-            const isLethal =
-              d.winner === 0 &&
-              ((summary?.sides[0].necroCell === i && !!summary.sides[0].necroThreats?.lethal) ||
-                (summary?.sides[1].necroCell === i && !!summary.sides[1].necroThreats?.lethal));
-            return (
-              <g key={`p${i}`} transform={at(i)}>
-                <Piece
-                  cell={d.cells[i]}
-                  pstate={d.pstate[i]}
-                  grave={spec.isGraveyard[i]}
-                  spawned={!!diff?.spawned.has(i) && !marksSpawned.has(i)}
-                  lethal={isLethal}
-                />
-              </g>
-            );
-          });
-        })()}
-
-        {threatOverlay?.necro != null && (
-          <g transform={at(threatOverlay.necro)} pointerEvents="none">
-            <circle r={16} fill="none" stroke={KILL} strokeWidth={2.5}>
-              <animate attributeName="r" values="15;19;15" dur="1.2s" repeatCount="indefinite" />
-              <animate attributeName="opacity" values="1;0.35;1" dur="1.2s" repeatCount="indefinite" />
-            </circle>
-          </g>
-        )}
-
-        {diff && <DiffLayer spec={spec} cells={d.cells} diff={diff} marks={marks} heads={heads} />}
-        {marks && <MarksLayer spec={spec} m={marks} heads={heads} />}
-        {hlMarks && <MarksLayer spec={spec} m={hlMarks} hl heads={heads} />}
-
-        {coordsOn && (
-          <g pointerEvents="none">
-            {cells.map((i) => (
-              <text key={`c${i}`} transform={at(i)} textAnchor="middle" y={-11} fontSize={8} fill="#8a909a">
-                {spec.cellName(i)}
-              </text>
-            ))}
-          </g>
-        )}
-      </svg>
+      <HexBoard
+        board={d}
+        variant="preview"
+        flipped={flipped}
+        showStats={statsOn}
+        coords={coordsOn}
+        ambientSide={d.winner === 0 ? d.side : null}
+        necroLethal={necroLethal}
+        threatSide={threatSide}
+        aux={aux}
+        diff={diff}
+        marks={marks}
+        hlMarks={hlMarks}
+        inspected={active}
+        pinned={pinned !== null}
+        interactive={interactive}
+        onHoverCell={interactive ? setHovered : undefined}
+        onClickCell={interactive ? clickCell : undefined}
+      />
 
       {showHud && summary ? (
         <EconomyHud board={d} diff={diff} summary={summary} compact={maxWidth < 420} />

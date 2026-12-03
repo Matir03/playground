@@ -2782,6 +2782,10 @@ export interface LatticePanelProps {
   initialSearchId?: number | null;
   /** Optional deep-linked state hex from `?state=<hex>`. */
   initialStateHex?: string | null;
+  /** Sync physical-token stats overlay with the live board (user can still toggle locally in TurnBoard). */
+  showStats?: boolean;
+  /** Sync 180° board orientation with the live board. */
+  flipped?: boolean;
   /** Optional commit callback preserved for caller compatibility. */
   onCommit?: (turn: Uint8Array, label: string) => void;
 }
@@ -2809,6 +2813,8 @@ function LatticePanelInner({
   auto = false,
   initialSearchId = null,
   initialStateHex = null,
+  showStats = false,
+  flipped = false,
 }: LatticePanelProps) {
   const activeState = stateProp ?? boardAlias ?? null;
 
@@ -4088,6 +4094,8 @@ function LatticePanelInner({
             pos={boardView.pos}
             label={boardView.label}
             coords={coords}
+            showStats={showStats}
+            flipped={flipped}
             maxWidth={boardColWidth}
             title="Immediate necromancer kill"
           />
@@ -4181,6 +4189,8 @@ function LatticePanelInner({
                 label={boardView.label}
                 hl={boardView.hl}
                 coords={coords}
+                showStats={showStats}
+                flipped={flipped}
                 maxWidth={boardColWidth}
                 interactive
                 showHud
