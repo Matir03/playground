@@ -20,6 +20,7 @@ export GEN_SECS=${GEN_SECS:-0} N1=${N1:-800} LR=${LR:-1.5e-4} EPOCHS=${EPOCHS:-0
 export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.46}
 export FIXED_HOLDOUT_DIR=${FIXED_HOLDOUT_DIR:-$D/fixed_holdout}
 if [ -n "${DATA_MIN_GEN:-}" ]; then export DATA_MIN_GEN; fi
+if [ -n "${EVAL_BOOK:-}" ]; then export EVAL_BOOK; fi
 export T1_ARCH=${T1_ARCH:-pos:128x10} T2_ARCH=${T2_ARCH:-48x6}
 export T1_BATCH=${T1_BATCH:-256} T2_BATCH=${T2_BATCH:-512}
 
