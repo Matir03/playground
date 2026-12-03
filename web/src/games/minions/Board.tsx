@@ -2523,7 +2523,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     if (compose) {
       const prev = safeDecode(compose.start);
       const labels = [...compose.moves.filter(notEnd).map((m) => H.moveLabel(m, undefined, d.n)), ...stagedLabels];
-      return { prev, board: prev, labels, exact: true, title: "Turn being added" };
+      return { prev, board: prev, labels, exact: true, done: false, title: "Turn being added" };
     }
     if (walk && analysis) {
       const k = walk.line.length;
@@ -2533,13 +2533,14 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
         board: safeDecode(parent),
         labels: walk.labels.slice(-1),
         exact: k === 1,
+        done: false,
         title: k === 1 ? "Candidate turn" : `Variation, turn ${k} (diff from the analysis root)`,
       };
     }
     if (!hist) return null;
     // When staged spawns exist at a turn boundary, diff against the current turn start (baseD).
     if (stagedLabels.length > 0 && H.isBoundary(hist, hist.current, turnInfo)) {
-      return { prev: baseD, board: baseD, labels: stagedLabels, exact: true, title: "This turn so far" };
+      return { prev: baseD, board: baseD, labels: stagedLabels, exact: true, done: false, title: "This turn so far" };
     }
     const from = H.prevId(hist, hist.current, turnInfo);
     const fromNode = from === null ? undefined : H.node(hist, from);
@@ -2552,7 +2553,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
     ];
     const prev = safeDecode(fromNode.state);
     const done = H.isBoundary(hist, hist.current, turnInfo) && stagedLabels.length === 0;
-    return { prev, board: prev, labels, exact: true, title: done ? "Last turn" : "This turn so far" };
+    return { prev, board: prev, labels, exact: true, done, title: done ? "Last turn" : "This turn so far" };
     // walkCache is a ref read alongside `walk`, which changes with it.
   }, [showDiff, d, baseD, compose, walk, analysis, hist, implicitPhase, stagedPreview.applied]);
   const diff: PositionDiff | null = useMemo(() => {
@@ -2897,6 +2898,7 @@ export function MinionsBoard({ client }: { client: Client<typeof EngineService> 
               d={d}
               baseD={baseD ?? d}
               diff={diff}
+              diffDone={diffCtx?.done ?? false}
               moveSet={moveSet}
               attackSet={attackSet}
               futureAttackMap={futureAttackMap}
@@ -3629,7 +3631,6 @@ const TRAIL = "#22d3ee";
 const KILL = "#ef4444";
 const UNSUMMON = "#c58bff";
 const SPAWN = "#7CFC9A";
-const DAMAGE = "#fb923c";
 const GRAVE_RING = "#c8b06a";
 const ATTACK_NOW = "#ef6b55";
 const ATTACK_FUTURE = "#f59e0b";
@@ -3641,6 +3642,7 @@ interface BoardViewProps {
   baseD: DecodedBoard;
   /** What changed since the comparison position (drawn when given). */
   diff: PositionDiff | null;
+  diffDone: boolean;
   moveSet: Set<number>;
   attackSet: Set<number>;
   /** Move-then-attack enemy cells mapped to minimal-step move origin cell. */
@@ -3766,7 +3768,7 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
                   strokeDasharray="3.5 2.5"
                 />
               )}
-              {grave && <polygon points={spec.hexPoints} transform="scale(0.8)" fill="none" stroke={GRAVE_RING} strokeWidth={1.5} />}
+              {grave && c === 0 && <polygon points={spec.hexPoints} transform="scale(0.8)" fill="none" stroke={GRAVE_RING} strokeWidth={1.5} />}
               {cv !== undefined && p.control && (
                 <polygon points={spec.hexPoints} fill={`rgba(${p.control.rgb},${(cv * 0.72).toFixed(3)})`} />
               )}
@@ -3796,9 +3798,6 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
                   showStats={p.showStats}
                   lethal={d.winner === 0 && pieceUnit(c) === 0 && (p.necroLethal?.[pieceSide(c)] ?? false)}
                 />
-              )}
-              {p.stagedCells.has(i) && (
-                <polygon points={spec.hexPoints} transform="scale(0.95)" fill="none" stroke={SPAWN} strokeWidth={2} strokeDasharray="3 2.5" opacity={0.95} />
               )}
               {isMove && <circle r={5} fill="rgba(120,220,140,0.9)" />}
               {ringAt >= 0 && (
@@ -3830,7 +3829,6 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
     cells,
     at,
     p.spawnSet,
-    p.stagedCells,
     p.selected,
     p.attackSet,
     p.futureAttackMap,
@@ -3846,6 +3844,10 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
   ]);
 
   // What changed since the comparison position.
+  // Keep overlays orthogonal to Piece's own status rim, † graveyard badge, + spawn badge, and -dmg badge:
+  //   - movement trails show where pieces walked;
+  //   - killed/unsummoned markers only show mid-turn on still-empty cells (vanishing once a unit
+  //     spawns/moves there or once the turn ends).
   const diffLayer = useMemo(() => {
     const df = p.diff;
     if (!df) return null;
@@ -3857,48 +3859,28 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
     };
     return (
       <g pointerEvents="none">
-        {[...df.graveyardFlipped.entries()].map(([g, f]) => (
-          <polygon
-            key={`g${g}`}
-            transform={`${at(g)} scale(0.93)`}
-            points={spec.hexPoints}
-            fill="none"
-            stroke={f.next === null ? "#fde047" : SIDE_FILL[f.next]}
-            strokeWidth={3}
-          />
-        ))}
         {[...df.movedFrom.entries()].map(([a, b]) => (
           <line key={`t${a}`} {...arrow(a, b)} stroke={TRAIL} strokeWidth={2.2} strokeDasharray="4 3" markerEnd="url(#live-trail-head)" opacity={0.95} />
         ))}
-        {[...df.killed.keys()].map((i) => (
-          <g key={`k${i}`} transform={at(i)} stroke={KILL} strokeLinecap="round" opacity={0.95}>
-            <circle r={14} fill="none" strokeWidth={2} />
-            <line x1={-7} y1={-7} x2={7} y2={7} strokeWidth={3} />
-            <line x1={-7} y1={7} x2={7} y2={-7} strokeWidth={3} />
-          </g>
-        ))}
-        {[...df.unsummoned.keys()].map((i) => (
-          <circle key={`u${i}`} transform={at(i)} r={14} fill="none" stroke={UNSUMMON} strokeWidth={2.2} strokeDasharray="4 2.5" />
-        ))}
-        {[...df.spawned.keys()].map((i) => (
-          <g key={`s${i}`} transform={at(i)}>
-            <circle r={15} fill="none" stroke={SPAWN} strokeWidth={2} />
-            <text x={-12} y={-9} textAnchor="middle" fontSize={11} fontWeight={700} fill={SPAWN}>
-              +
-            </text>
-          </g>
-        ))}
-        {[...df.damaged.entries()].map(([i, dm]) => (
-          <g key={`d${i}`} transform={at(i)}>
-            <rect x={-spec.R + 2} y={-spec.R + 6} width={14} height={10} rx={3} fill={DAMAGE} />
-            <text x={-spec.R + 9} y={-spec.R + 11} textAnchor="middle" dy="0.35em" fontSize={7.5} fontWeight={700} fill="#1b1f26">
-              −{dm.next - dm.prev}
-            </text>
-          </g>
-        ))}
+        {!p.diffDone &&
+          [...df.killed.keys()]
+            .filter((i) => d.cells[i] === 0)
+            .map((i) => (
+              <g key={`k${i}`} transform={at(i)} stroke={KILL} strokeLinecap="round" opacity={0.9}>
+                <circle r={12} fill="none" strokeWidth={1.8} />
+                <line x1={-6} y1={-6} x2={6} y2={6} strokeWidth={2.6} />
+                <line x1={-6} y1={6} x2={6} y2={-6} strokeWidth={2.6} />
+              </g>
+            ))}
+        {!p.diffDone &&
+          [...df.unsummoned.keys()]
+            .filter((i) => d.cells[i] === 0)
+            .map((i) => (
+              <circle key={`u${i}`} transform={at(i)} r={12} fill="none" stroke={UNSUMMON} strokeWidth={2} strokeDasharray="4 2.5" />
+            ))}
       </g>
     );
-  }, [p.diff, spec, at, cx, cy]);
+  }, [p.diff, p.diffDone, d, at, cx, cy]);
 
   // Two-tone hover threat preview (crimson = immediate attack, amber = move-then-attack),
   // plus BFS path preview when hovering a move or amber enemy with a unit selected.

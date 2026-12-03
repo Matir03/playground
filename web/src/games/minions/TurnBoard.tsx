@@ -49,8 +49,6 @@ const SPAWN = "#7CFC9A";
 const UNSUMMON = "#c58bff";
 const KILL = "#dc143c";
 const TRAIL = "#22d3ee";
-const DAMAGE = "#fb923c";
-const FLIP = "#fde047";
 /** The highlighted label (a hovered candidate): every mark in one colour. */
 const HL = "#ffcc33";
 const SIDE_INK = ["#4a3506", "#ffffff"] as const;
@@ -145,6 +143,8 @@ export const Piece = memo(function Piece({
   const glyphY = (showStats ? (def.cost > 0 ? 0.0 : -1.2) : unit === 0 ? 0.8 : 0) * s;
   const showLethal = !!def.necromancer && lethal;
 
+  const hasStateRing = exhausted || attacked || movedOnly;
+
   return (
     <g style={{ pointerEvents: "none" }}>
       <defs>
@@ -152,49 +152,65 @@ export const Piece = memo(function Piece({
           <path d={tilePath} />
         </clipPath>
       </defs>
+      {/* Dim only the token interior when spent/exhausted so status border and corner badges stay razor-sharp */}
       <g opacity={opacity}>
-        {/* Flat-top hex token body */}
         <path
           d={tilePath}
           fill={tileFill}
+          stroke={hasStateRing ? "none" : ringStroke}
+          strokeWidth={hasStateRing ? 0 : ringWidth}
+          strokeLinejoin="round"
+        />
+        <g clipPath={`url(#${clipId})`}>
+          <UnitGlyph unit={unit} color={glyphInk} cutout={tileFill} scale={glyphScale} y={glyphY} />
+          {showStats && <HexStatsOverlay def={def} tileR={tileR} />}
+        </g>
+      </g>
+
+      {/* Crisp full-contrast action-status hex border (moved = cyan dashed, attacked = red dashed, spawned = emerald dotted) */}
+      {hasStateRing && (
+        <path
+          d={tilePath}
+          fill="none"
           stroke={ringStroke}
           strokeWidth={ringWidth}
           strokeDasharray={ringDash}
           strokeLinejoin="round"
         />
+      )}
 
-        {/* Minimal monochrome unit icon & flush physical-token stat bands clipped to hex */}
-        <g clipPath={`url(#${clipId})`}>
-          <UnitGlyph unit={unit} color={glyphInk} cutout={tileFill} scale={glyphScale} y={glyphY} />
-          {showStats && <HexStatsOverlay def={def} tileR={tileR} />}
+      {/* Pulsing red outer check rim (rendered behind corner medallions so it never slices across †, -dmg, or status pips) */}
+      {showLethal && (
+        <path d={outerPath} fill="none" stroke="#ef4444" strokeWidth={2.0 * s}>
+          <animate attributeName="opacity" values="0.95;0.18;0.95" dur="1.15s" repeatCount="indefinite" />
+        </path>
+      )}
+
+      {/* State corner pip on upper-right sloped edge: cyan = moved, red = attacked, emerald '+' = newly spawned */}
+      {movedOnly && (
+        <circle cx={11.8 * s} cy={-11.0 * s} r={3.1 * s} fill="#38bdf8" stroke="#151921" strokeWidth={1 * s} />
+      )}
+      {attacked && (
+        <circle cx={11.8 * s} cy={-11.0 * s} r={3.1 * s} fill="#f87171" stroke="#151921" strokeWidth={1 * s} />
+      )}
+      {exhausted && (
+        <g transform={`translate(${11.8 * s},${-11.0 * s})`}>
+          <circle r={4.0 * s} fill="#10b981" stroke="#151921" strokeWidth={1 * s} />
+          <text textAnchor="middle" dy="0.35em" fontSize={7.2 * s} fontWeight={800} fill="#0b1218">
+            +
+          </text>
         </g>
+      )}
 
-        {/* State corner pip on upper-right sloped edge: cyan = moved, red = attacked, emerald '+' = newly spawned */}
-        {movedOnly && (
-          <circle cx={11.8 * s} cy={-11.0 * s} r={3.1 * s} fill="#38bdf8" stroke="#151921" strokeWidth={1 * s} />
-        )}
-        {attacked && (
-          <circle cx={11.8 * s} cy={-11.0 * s} r={3.1 * s} fill="#f87171" stroke="#151921" strokeWidth={1 * s} />
-        )}
-        {exhausted && (
-          <g transform={`translate(${11.8 * s},${-11.0 * s})`}>
-            <circle r={4.0 * s} fill="#10b981" stroke="#151921" strokeWidth={1 * s} />
-            <text textAnchor="middle" dy="0.35em" fontSize={7.2 * s} fontWeight={800} fill="#0b1218">
-              +
-            </text>
-          </g>
-        )}
-
-        {/* Damage badge on lower-right sloped edge (tucked clear of bottom stat ribbon & spawn badge) */}
-        {dmg > 0 && (
-          <g transform={`translate(${(showStats ? 13.8 : 12.0) * s},${(showStats ? 11.4 : 10.6) * s})`}>
-            <circle r={(showStats ? 4.3 : 5.2) * s} fill="#c0392b" stroke="#151921" strokeWidth={0.85 * s} />
-            <text textAnchor="middle" dy="0.35em" fontSize={(showStats ? 6.0 : 7.2) * s} fontWeight={800} fill="#fff">
-              -{dmg}
-            </text>
-          </g>
-        )}
-      </g>
+      {/* Damage badge on lower-right sloped edge (tucked clear of bottom stat ribbon & spawn badge) */}
+      {dmg > 0 && (
+        <g transform={`translate(${(showStats ? 13.8 : 12.0) * s},${(showStats ? 11.4 : 10.6) * s})`}>
+          <circle r={(showStats ? 4.3 : 5.2) * s} fill="#c0392b" stroke="#151921" strokeWidth={0.85 * s} />
+          <text textAnchor="middle" dy="0.35em" fontSize={(showStats ? 6.0 : 7.2) * s} fontWeight={800} fill="#fff">
+            -{dmg}
+          </text>
+        </g>
+      )}
 
       {/* Orthogonal graveyard marker: crisp † medallion on upper-left (shifts lower-left if lethal '!' takes upper-left),
           leaving the hex border 100% dedicated to unit action status */}
@@ -209,22 +225,17 @@ export const Piece = memo(function Piece({
 
       {/* Always-visible pulsing red '!' check warning badge on a Necromancer in lethal danger */}
       {showLethal && (
-        <g>
-          <path d={outerPath} fill="none" stroke="#ef4444" strokeWidth={2.0 * s}>
-            <animate attributeName="opacity" values="0.95;0.18;0.95" dur="1.15s" repeatCount="indefinite" />
-          </path>
-          <g transform={`translate(${-11.8 * s},${-11.0 * s})`}>
-            <circle r={5.2 * s} fill="#ef4444" opacity={0.65}>
-              <animate attributeName="r" values={`${5.0 * s};${8.2 * s};${5.0 * s}`} dur="1.15s" repeatCount="indefinite" />
-              <animate attributeName="opacity" values="0.7;0;0.7" dur="1.15s" repeatCount="indefinite" />
-            </circle>
-            <circle r={5.2 * s} fill="#dc2626" stroke="#11151b" strokeWidth={1.15 * s}>
-              <animate attributeName="fill" values="#dc2626;#ef4444;#dc2626" dur="1.15s" repeatCount="indefinite" />
-            </circle>
-            <text textAnchor="middle" dy="0.36em" fontSize={8.2 * s} fontWeight={900} fill="#ffffff">
-              !
-            </text>
-          </g>
+        <g transform={`translate(${-11.8 * s},${-11.0 * s})`}>
+          <circle r={5.2 * s} fill="#ef4444" opacity={0.65}>
+            <animate attributeName="r" values={`${5.0 * s};${8.2 * s};${5.0 * s}`} dur="1.15s" repeatCount="indefinite" />
+            <animate attributeName="opacity" values="0.7;0;0.7" dur="1.15s" repeatCount="indefinite" />
+          </circle>
+          <circle r={5.2 * s} fill="#dc2626" stroke="#11151b" strokeWidth={1.15 * s}>
+            <animate attributeName="fill" values="#dc2626;#ef4444;#dc2626" dur="1.15s" repeatCount="indefinite" />
+          </circle>
+          <text textAnchor="middle" dy="0.36em" fontSize={8.2 * s} fontWeight={900} fill="#ffffff">
+            !
+          </text>
         </g>
       )}
     </g>
@@ -288,52 +299,30 @@ function MarksLayer({ spec, m, hl, heads }: { spec: BoardSpec; m: Marks; hl?: bo
   );
 }
 
-function DiffLayer({ spec, diff, marks, heads }: { spec: BoardSpec; diff: PositionDiff; marks: Marks | null; heads: HeadIds }) {
+function DiffLayer({ spec, cells, diff, marks, heads }: { spec: BoardSpec; cells: Uint8Array; diff: PositionDiff; marks: Marks | null; heads: HeadIds }) {
   const at = (i: number) => `translate(${spec.px(i)},${spec.py(i)})`;
   const labelled = new Set((marks?.moves ?? []).map(([a, b]) => `${a}-${b}`));
   return (
     <g pointerEvents="none">
-      {[...diff.graveyardFlipped.entries()].map(([g, f]) => (
-        <polygon
-          key={`g${g}`}
-          transform={`${at(g)} scale(0.93)`}
-          points={spec.hexPoints}
-          fill="none"
-          stroke={f.next === null ? FLIP : SIDE_FILL[f.next]}
-          strokeWidth={3}
-        >
-          <title>{`${spec.cellName(g)}: graveyard ${f.prev === null ? "unclaimed" : SIDE_NAME[f.prev]} → ${f.next === null ? "unclaimed" : SIDE_NAME[f.next]}`}</title>
-        </polygon>
-      ))}
       {[...diff.movedFrom.entries()]
         .filter(([a, b]) => !labelled.has(`${a}-${b}`))
         .map(([a, b]) => (
           <Arrow key={`t${a}`} spec={spec} from={a} to={b} color={TRAIL} head={heads.trail} dash="4 3" width={2.2} />
         ))}
-      {[...diff.killed.keys()].map((i) => (
-        <g key={`k${i}`} transform={at(i)} stroke={KILL} strokeLinecap="round" opacity={0.95}>
-          <circle r={14} fill="none" strokeWidth={2} />
-          <line x1={-7} y1={-7} x2={7} y2={7} strokeWidth={3} />
-          <line x1={-7} y1={7} x2={7} y2={-7} strokeWidth={3} />
-        </g>
-      ))}
-      {[...diff.unsummoned.keys()].map((i) => (
-        <circle key={`u${i}`} transform={at(i)} r={14} fill="none" stroke={UNSUMMON} strokeWidth={2.2} strokeDasharray="4 2.5" />
-      ))}
-      {[...diff.spawned.keys()].map((i) => (
-        <g key={`s${i}`} transform={at(i)}>
-          <circle r={15} fill="none" stroke={SPAWN} strokeWidth={2} />
-          <text x={-12} y={-9} textAnchor="middle" fontSize={11} fontWeight={700} fill={SPAWN}>+</text>
-        </g>
-      ))}
-      {[...diff.damaged.entries()].map(([i, d]) => (
-        <g key={`d${i}`} transform={at(i)}>
-          <rect x={-HEX_R + 2} y={-HEX_R + 6} width={14} height={10} rx={3} fill={DAMAGE} />
-          <text x={-HEX_R + 9} y={-HEX_R + 11} textAnchor="middle" dy="0.35em" fontSize={7.5} fontWeight={700} fill="#1b1f26">
-            −{d.next - d.prev}
-          </text>
-        </g>
-      ))}
+      {[...diff.killed.keys()]
+        .filter((i) => cells[i] === 0)
+        .map((i) => (
+          <g key={`k${i}`} transform={at(i)} stroke={KILL} strokeLinecap="round" opacity={0.95}>
+            <circle r={12} fill="none" strokeWidth={1.8} />
+            <line x1={-6} y1={-6} x2={6} y2={6} strokeWidth={2.6} />
+            <line x1={-6} y1={6} x2={6} y2={-6} strokeWidth={2.6} />
+          </g>
+        ))}
+      {[...diff.unsummoned.keys()]
+        .filter((i) => cells[i] === 0)
+        .map((i) => (
+          <circle key={`u${i}`} transform={at(i)} r={12} fill="none" stroke={UNSUMMON} strokeWidth={2} strokeDasharray="4 2.5" />
+        ))}
     </g>
   );
 }
@@ -639,7 +628,7 @@ export const TurnBoard = memo(function TurnBoard(props: TurnBoardProps) {
                 stroke={i === active ? "#e6ebf2" : "#454b55"}
                 strokeWidth={i === active ? 2 : 1}
               />
-              {grave && <polygon points={spec.hexPoints} transform="scale(0.8)" fill="none" stroke={GRAVE_RING} strokeWidth={1.5} pointerEvents="none" />}
+              {grave && d.cells[i] === 0 && <polygon points={spec.hexPoints} transform="scale(0.8)" fill="none" stroke={GRAVE_RING} strokeWidth={1.5} pointerEvents="none" />}
               {grave && d.cells[i] === 0 && (
                 <text textAnchor="middle" dy="0.35em" fontSize={15} fill="#9a8f74" pointerEvents="none">†</text>
               )}
@@ -716,7 +705,7 @@ export const TurnBoard = memo(function TurnBoard(props: TurnBoardProps) {
           </g>
         )}
 
-        {diff && <DiffLayer spec={spec} diff={diff} marks={marks} heads={heads} />}
+        {diff && <DiffLayer spec={spec} cells={d.cells} diff={diff} marks={marks} heads={heads} />}
         {marks && <MarksLayer spec={spec} m={marks} heads={heads} />}
         {hlMarks && <MarksLayer spec={spec} m={hlMarks} hl heads={heads} />}
 
