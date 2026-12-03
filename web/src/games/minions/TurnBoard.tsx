@@ -118,7 +118,6 @@ export const Piece = memo(function Piece({
   const def = UNITS[unit];
   if (!def || side > 1) return null;
   const dmg = damageOf(pstate);
-  const hp = remainingHp(cell, pstate);
   const exhausted = isExhausted(pstate);
   const attacked = !exhausted && hasAttacked(pstate);
   const movedOnly = !exhausted && !attacked && hasMoved(pstate);
@@ -130,10 +129,6 @@ export const Piece = memo(function Piece({
   const hexH = tileR * Math.sqrt(3) * 0.5;
   const tilePath = roundedHexPath(tileR, 1.8 * s);
   const outerPath = roundedHexPath(tileR + 1.6 * s, 2.2 * s);
-
-  const pipR = def.defense > 4 ? 1.15 * s : 1.45 * s;
-  const pipGap = def.defense > 4 ? 2.8 * s : 3.9 * s;
-  const pipW = (def.defense - 1) * pipGap;
 
   const ringStroke = exhausted
     ? "#34d399"
@@ -147,8 +142,8 @@ export const Piece = memo(function Piece({
 
   const tileFill = SIDE_FILL[side];
   const glyphInk = SIDE_INK[side];
-  const glyphScale = (showStats ? (unit === 0 ? 0.80 : 0.84) : dmg > 0 && def.defense > 1 ? 0.98 : unit === 0 ? 0.98 : 1.04) * s;
-  const glyphY = (showStats ? (def.cost > 0 ? 0.0 : -1.2) : dmg > 0 && def.defense > 1 ? -1.4 : unit === 0 ? 0.8 : 0) * s;
+  const glyphScale = (showStats ? (unit === 0 ? 0.80 : 0.84) : unit === 0 ? 0.98 : 1.04) * s;
+  const glyphY = (showStats ? (def.cost > 0 ? 0.0 : -1.2) : unit === 0 ? 0.8 : 0) * s;
   const showLethal = !!def.necromancer && lethal;
 
   return (
@@ -175,22 +170,6 @@ export const Piece = memo(function Piece({
           <UnitGlyph unit={unit} color={glyphInk} cutout={tileFill} scale={glyphScale} y={glyphY} />
           {showStats && <HexStatsOverlay def={def} tileR={tileR} />}
         </g>
-
-        {/* Damage pips when stats overlay is hidden */}
-        {!showStats &&
-          dmg > 0 &&
-          def.defense > 1 &&
-          Array.from({ length: def.defense }, (_, k) => (
-            <circle
-              key={k}
-              cx={-pipW / 2 + k * pipGap}
-              cy={hexH - 2.9 * s}
-              r={pipR}
-              fill={k < hp ? SIDE_INK[side] : "rgba(17,24,39,0.25)"}
-              stroke={k < hp ? "rgba(255,255,255,0.5)" : "#dc2626"}
-              strokeWidth={0.75 * s}
-            />
-          ))}
 
         {grave && (
           <text x={0} y={-hexH - 1.2 * s} textAnchor="middle" fontSize={6.8 * s} fill={GRAVE_RING}>
