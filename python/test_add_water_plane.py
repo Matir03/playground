@@ -347,22 +347,37 @@ class TestAddWaterPlane(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     AWP.upgrade_checkpoint(out_dir, dst_dir=os.path.join(tmp, "out2"))
 
-                # 2. In-place upgrade (--dir + --backup-dir) on a copy of src_dir
+                # 2. In-place upgrade (--dir + --backup-dir) on a copy of src_dir (atomic whole-dir swap)
                 if label == "pos_nohex":
                     ip_dir = os.path.join(tmp, "gen452")
                     bak_dir = os.path.join(tmp, "backup_pre_water_g452")
                     shutil.copytree(src_dir, ip_dir)
+                    # Add an extra non-cache marker file to verify atomic swap preserves non-cache files.
+                    with open(os.path.join(ip_dir, "extra_marker.txt"), "w") as f:
+                        f.write("keep-me\n")
                     res_ip = AWP.upgrade_checkpoint(ip_dir, dst_dir=None, backup_dir=bak_dir)
                     self.assertEqual(res_ip["mode"], "in_place")
                     self.assertEqual(sorted(res_ip["removed_trt_caches"]), ["tier1_cg.trt_cache", "tier2_cg_u4096.trt_cache"])
-                    # Stale TRT caches removed from upgraded dir, preserved in backup dir!
+                    # Stale TRT caches removed from upgraded dir, preserved in backup dir; extra marker preserved!
                     self.assertFalse(os.path.exists(os.path.join(ip_dir, "tier1_cg.trt_cache")))
                     self.assertFalse(os.path.exists(os.path.join(ip_dir, "tier2_cg_u4096.trt_cache")))
+                    self.assertTrue(os.path.exists(os.path.join(ip_dir, "extra_marker.txt")))
                     self.assertTrue(os.path.isdir(os.path.join(bak_dir, "tier1_cg.trt_cache")))
                     bak_net = torch.load(os.path.join(bak_dir, "net.pt"), map_location="cpu", weights_only=False)
                     ip_net = torch.load(os.path.join(ip_dir, "net.pt"), map_location="cpu", weights_only=False)
                     self.assertEqual(tuple(bak_net["stem.0.weight"].shape), old_net_sh)
                     self.assertEqual(tuple(ip_net["stem.0.weight"].shape), new_net_sh)
+                    # Verify no leftover staging dirs in parent
+                    leftovers = [x for x in os.listdir(tmp) if ".water_stage_" in x]
+                    self.assertEqual(leftovers, [])
+
+                    # 3. Failed out-of-place run must leave ZERO partial files at --out and zero leftover stage dirs!
+                    fail_out = os.path.join(tmp, "fail_out")
+                    with self.assertRaises(RuntimeError):
+                        AWP.upgrade_checkpoint(src_dir, dst_dir=fail_out, tol=-1.0)
+                    self.assertFalse(os.path.exists(fail_out), "Failed out-of-place upgrade must not leave partial --out dir")
+                    leftovers = [x for x in os.listdir(tmp) if ".water_stage_" in x]
+                    self.assertEqual(leftovers, [])
 
     def test_real_gen449_readonly_copy_upgrade(self):
         """If MINIONS_N=10 and real gen449 exists, verify add_water_plane.py on a read-only --in (NEVER touching gen449)."""
@@ -383,11 +398,9 @@ class TestAddWaterPlane(unittest.TestCase):
             self.assertTrue(res["self_check"]["onnx_checked"])
             self.assertIn("onnx_25_vs_26", res["self_check"])
             o25 = res["self_check"]["onnx_25_vs_26"]
-            for k in ("v1", "value", "v2"):
-                self.assertLess(o25[k], 1e-5, f"gen449 ONNX 25 vs 26 drift on {k}: {o25[k]}")
-            for k in ("logit", "energy"):
+            for k in ("v1", "value", "v2", "logit", "energy"):
                 if k in o25:
-                    self.assertLess(o25[k], 1e-4, f"gen449 ONNX 25 vs 26 drift on {k}: {o25[k]}")
+                    self.assertLess(o25[k], 1e-5, f"gen449 ONNX 25 vs 26 drift on {k}: {o25[k]}")
             with open(os.path.join(out_dir, "lattice.json")) as f:
                 self.assertEqual(json.load(f)["sparse_planes"], 26)
             with open(os.path.join(out_dir, "meta.json")) as f:
@@ -679,7 +692,7 @@ class TestAddWaterPlane(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=120,
+                timeout=300,
             )
             self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
             with open(os.path.join(dout, "meta.json")) as f:

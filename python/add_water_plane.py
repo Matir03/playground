@@ -471,23 +471,28 @@ def _run_self_check(src_dir, dst_dir, net1, trunk, t2, raw_stem_w, raw_inp_w, cf
         t1_old_sess = ort.InferenceSession(src_t1_onnx, sess_options=so, providers=["CPUExecutionProvider"])
         t2_old_sess = ort.InferenceSession(src_t2_onnx, sess_options=so, providers=["CPUExecutionProvider"])
         v1_old_o, h_old_o = t1_old_sess.run(None, {"ridx": ridx25, "rscal": rscal_np})
+        # Feed the exact same fp16 `hs=h_old_o` into BOTH tier2 sessions so 1 fp16 ulp in `h`
+        # does not amplify into tier2 logit/energy diffs; `h_old_o` vs `h_new_o` is checked separately.
         t2_old_out = t2_old_sess.run(
             None,
             {"hs": h_old_o, "hidx": hidx_np, "nidx": nidx25, "nscal": nscal_np, "kid": kid_np},
+        )
+        t2_new_same_hs_out = t2_new_sess.run(
+            None,
+            {"hs": h_old_o, "hidx": hidx_np, "nidx": nidx26, "nscal": nscal_np, "kid": kid_np},
         )
         h_old_f32 = h_old_o.astype(np.float32)
         onnx_25_vs_26 = {
             "v1": float(np.max(np.abs(v1_old_o - v1_new_o))),
             "h_fp16": float(np.max(np.abs(h_old_f32 - h_new_f32))),
-            "logit": float(np.max(np.abs(t2_old_out[0] - t2_new_out[0]))),
-            "value": float(np.max(np.abs(t2_old_out[1] - t2_new_out[1]))),
-            "v2": float(np.max(np.abs(t2_old_out[2] - t2_new_out[2]))),
+            "logit": float(np.max(np.abs(t2_old_out[0] - t2_new_same_hs_out[0]))),
+            "value": float(np.max(np.abs(t2_old_out[1] - t2_new_same_hs_out[1]))),
+            "v2": float(np.max(np.abs(t2_old_out[2] - t2_new_same_hs_out[2]))),
         }
-        if len(t2_old_out) >= 4 and len(t2_new_out) >= 4:
-            onnx_25_vs_26["energy"] = float(np.max(np.abs(t2_old_out[3] - t2_new_out[3])))
-        prob_max = max(onnx_25_vs_26["v1"], onnx_25_vs_26["value"], onnx_25_vs_26["v2"])
-        logit_max = max(onnx_25_vs_26["logit"], onnx_25_vs_26.get("energy", 0.0))
-        if prob_max > 1e-5 or logit_max > 1e-4 or not np.allclose(h_old_f32, h_new_f32, rtol=2e-3, atol=2e-3):
+        if len(t2_old_out) >= 4 and len(t2_new_same_hs_out) >= 4:
+            onnx_25_vs_26["energy"] = float(np.max(np.abs(t2_old_out[3] - t2_new_same_hs_out[3])))
+        fp32_max = max(v for k, v in onnx_25_vs_26.items() if k != "h_fp16")
+        if fp32_max > 1e-5 or not np.allclose(h_old_f32, h_new_f32, rtol=2e-3, atol=2e-3):
             raise RuntimeError(f"ONNX 25-plane vs 26-plane parity check FAILED: {onnx_25_vs_26}")
         report["onnx_25_vs_26"] = onnx_25_vs_26
 
@@ -495,24 +500,38 @@ def _run_self_check(src_dir, dst_dir, net1, trunk, t2, raw_stem_w, raw_inp_w, cf
     return report
 
 
-def _remove_trt_caches(directory):
-    removed = []
-    for p in sorted(glob.glob(os.path.join(directory, "*.trt_cache"))):
-        if os.path.isdir(p) and not os.path.islink(p):
-            shutil.rmtree(p)
+REGENERATED_FILES = frozenset(
+    {"net.pt", "t2.pt", "opt.pt", "tier1.onnx", "tier2.onnx", "lattice.json", "meta.json", "value.onnx", "value_sparse.onnx"}
+)
+
+
+def _copy_extra_non_cache_files(src_dir, dst_dir):
+    """Preserve any extra non-regenerated, non-*.trt_cache files/symlinks from `src_dir` into `dst_dir`."""
+    for fn in sorted(os.listdir(src_dir)):
+        if fn in REGENERATED_FILES or fn.endswith(".trt_cache"):
+            continue
+        sp = os.path.join(src_dir, fn)
+        dp = os.path.join(dst_dir, fn)
+        if os.path.exists(dp) or os.path.islink(dp):
+            continue
+        if os.path.islink(sp):
+            os.symlink(os.readlink(sp), dp)
+        elif os.path.isdir(sp):
+            shutil.copytree(sp, dp, symlinks=True)
         else:
-            os.unlink(p)
-        removed.append(os.path.basename(p))
-    return removed
+            shutil.copy2(sp, dp)
 
 
 def upgrade_checkpoint(src_dir, dst_dir=None, backup_dir=None, seed=12345, tol=1e-5):
     """Upgrade a 25-plane checkpoint to 26-plane (LV_WATER = 25).
 
-    If `dst_dir` is None or resolves to `src_dir`, upgrades `src_dir` in-place (requiring
-    `backup_dir` not to exist yet, backing up first, staging in a sibling temp dir, verifying
-    parity before committing, and deleting stale `*.trt_cache` in `src_dir`).
-    Otherwise writes the upgraded checkpoint to `dst_dir` while leaving `src_dir` untouched.
+    If `dst_dir` is None or resolves to `src_dir`, upgrades `src_dir` in-place via an atomic
+    whole-directory swap (requiring `backup_dir` not to exist yet, staging all files in a sibling
+    temp dir, verifying full parity BEFORE touching `src_dir`, then atomically swapping
+    `src_dir -> backup_dir` and `stage_dir -> src_dir` with rollback on error, omitting stale
+    `*.trt_cache` entries from the upgraded dir).
+    Otherwise stages into a sibling temp dir and atomically renames to `dst_dir` ONLY after all
+    self-checks pass, leaving `src_dir` untouched and leaving zero partial files on failure.
     """
     src_abs = os.path.abspath(src_dir)
     in_place = dst_dir is None or os.path.abspath(dst_dir) == src_abs
@@ -526,6 +545,9 @@ def upgrade_checkpoint(src_dir, dst_dir=None, backup_dir=None, seed=12345, tol=1
             raise ValueError(f"Backup dir {backup_abs} must be outside source dir {src_abs}")
     else:
         dst_abs = os.path.abspath(dst_dir)
+        if os.path.exists(dst_abs):
+            if not os.path.isdir(dst_abs) or os.listdir(dst_abs):
+                raise FileExistsError(f"Output path already exists and is non-empty: {dst_abs}")
 
     cfg = _detect_checkpoint_config(src_abs)
     saved_globals = (SL.NORM, SL.GPOOL, SL.GPOOL_SE)
@@ -570,25 +592,31 @@ def upgrade_checkpoint(src_dir, dst_dir=None, backup_dir=None, seed=12345, tol=1
         t2.load_state_dict(sd_t2_new)
         t2.eval()
 
-        # Prepare staging dir
+        # Always stage into a sibling temp dir on the target filesystem so no partial 26-plane dir ever exists on failure.
         if in_place:
             stage_parent = os.path.dirname(src_abs)
-            stage_dir = tempfile.mkdtemp(prefix=f".{os.path.basename(src_abs)}.water_stage_", dir=stage_parent)
-            work_out = stage_dir
+            stage_prefix = f".{os.path.basename(src_abs)}.water_stage_"
         else:
-            os.makedirs(dst_abs, exist_ok=True)
-            work_out = dst_abs
+            stage_parent = os.path.dirname(dst_abs)
+            os.makedirs(stage_parent, exist_ok=True)
+            stage_prefix = f".{os.path.basename(dst_abs)}.water_stage_"
+        stage_dir = tempfile.mkdtemp(prefix=stage_prefix, dir=stage_parent)
+        shutil.copymode(src_abs, stage_dir)
+        work_out = stage_dir
 
         # Save widened weights
         torch.save(net1.state_dict(), os.path.join(work_out, "net.pt"))
         torch.save(t2.state_dict(), os.path.join(work_out, "t2.pt"))
 
-        # Copy auxiliary files if present
-        for fn in AUX_FILES:
-            sp = os.path.join(src_abs, fn)
-            dp = os.path.join(work_out, fn)
-            if os.path.exists(sp) and os.path.abspath(sp) != os.path.abspath(dp):
-                shutil.copy2(sp, dp)
+        # Preserve auxiliary / extra non-cache files in stage dir
+        if in_place:
+            _copy_extra_non_cache_files(src_abs, work_out)
+        else:
+            for fn in AUX_FILES:
+                sp = os.path.join(src_abs, fn)
+                dp = os.path.join(work_out, fn)
+                if os.path.exists(sp):
+                    shutil.copy2(sp, dp)
 
         # Widen opt.pt if present
         opt_widened_info = []
@@ -641,26 +669,45 @@ def upgrade_checkpoint(src_dir, dst_dir=None, backup_dir=None, seed=12345, tol=1
         with open(os.path.join(work_out, "meta.json"), "w") as f:
             json.dump(meta_out, f, indent=1)
 
-        # Run full CPU parity self-check BEFORE committing in-place swap!
+        # Run full CPU parity self-check BEFORE committing directory swap!
         check_report = _run_self_check(
             src_abs, work_out, net1, trunk, t2, raw_stem_w, raw_inp_w, cfg, seed=seed, tol=tol
         )
 
         removed_caches = []
         if in_place:
-            # 1. Back up original directory untouched
-            os.makedirs(os.path.dirname(backup_abs), exist_ok=True)
-            shutil.copytree(src_abs, backup_abs, symlinks=True)
-            # 2. Remove stale *.trt_cache in target dir
-            removed_caches = _remove_trt_caches(src_abs)
-            # 3. Atomically replace upgraded files into target dir
-            for fn in os.listdir(work_out):
-                shutil.move(os.path.join(work_out, fn), os.path.join(src_abs, fn))
-            shutil.rmtree(work_out)
-            stage_dir = None
+            removed_caches = [os.path.basename(p) for p in sorted(glob.glob(os.path.join(src_abs, "*.trt_cache")))]
+            backup_parent = os.path.dirname(backup_abs)
+            os.makedirs(backup_parent, exist_ok=True)
+            same_fs = os.stat(os.path.dirname(src_abs)).st_dev == os.stat(backup_parent).st_dev
+            if same_fs:
+                # Atomic whole-directory swap: src -> backup, then stage -> src (rollback on failure).
+                os.rename(src_abs, backup_abs)
+                try:
+                    os.rename(stage_dir, src_abs)
+                except BaseException:
+                    os.rename(backup_abs, src_abs)
+                    raise
+                stage_dir = None
+            else:
+                # Cross-filesystem backup: copytree first, then atomic sibling rename swap + rollback.
+                shutil.copytree(src_abs, backup_abs, symlinks=True)
+                old_dir = tempfile.mkdtemp(prefix=f".{os.path.basename(src_abs)}.water_old_", dir=os.path.dirname(src_abs))
+                os.rmdir(old_dir)
+                os.rename(src_abs, old_dir)
+                try:
+                    os.rename(stage_dir, src_abs)
+                except BaseException:
+                    os.rename(old_dir, src_abs)
+                    raise
+                stage_dir = None
+                shutil.rmtree(old_dir, ignore_errors=True)
             final_dir = src_abs
         else:
-            removed_caches = _remove_trt_caches(dst_abs)
+            if os.path.isdir(dst_abs) and not os.listdir(dst_abs):
+                os.rmdir(dst_abs)
+            os.rename(stage_dir, dst_abs)
+            stage_dir = None
             final_dir = dst_abs
 
         return {
