@@ -13,6 +13,7 @@ import {
   type DecodedBoard,
   EXHAUSTED,
   MOVED,
+  STANDARD_MAPS_10,
   STATE_BYTES_10,
   STATE_BYTES_10_LEGACY,
   STATE_BYTES_7,
@@ -34,12 +35,15 @@ import {
   detectBoardSize,
   encodeBoard,
   encodeCell,
+  findStandardMapPreset,
   futureAttackTargets,
   generateRandomMap,
   getBoardSpec,
+  graveyardsHeld,
   hexToBytes,
   initialBoard,
   initialRandomMapBoard,
+  initialStandardMapBoard,
   isGraveyard,
   isValidStateHex,
   isWater,
@@ -1182,7 +1186,163 @@ test("isValidStateHex accepts legacy (266/470) & v2 (330/534) hex and rejects in
   assert.equal(isValidStateHex(bytesToHex(badCell)), false);
 });
 
-test("generateRandomMap invariants across 200 seeds on 7x7 and 10x10 (+ water mode)", () => {
+test("STANDARD_MAPS_10: all 10 official 10x10 maps pass structural, symmetry, reachability, and wire round-trip invariants", () => {
+  const spec = getBoardSpec(10);
+  const spawnHexes = new Set<number>([
+    spec.necroStart[0],
+    ...spec.neighbors[spec.necroStart[0]],
+    spec.necroStart[1],
+    ...spec.neighbors[spec.necroStart[1]],
+  ]);
+  assert.equal(STANDARD_MAPS_10.length, 10);
+  const expectedWaterCounts = new Map<string, number>([
+    ["midnight_lake", 13],
+    ["eternal_battlefield", 14],
+    ["forbidden_isle", 42],
+    ["mega_puddles", 22],
+    ["blackened_shores", 18],
+    ["river_styx", 14],
+    ["sorcerers_lair", 17],
+    ["chaos_diamond", 16],
+    ["apocalypse", 12],
+    ["treacherous_pathways", 7],
+  ]);
+
+  const ids = new Set<string>();
+  let rotMaps = 0;
+  let reflMaps = 0;
+
+  for (const preset of STANDARD_MAPS_10) {
+    assert.ok(!ids.has(preset.id), `duplicate standard map id ${preset.id}`);
+    ids.add(preset.id);
+    assert.equal(preset.graveyardMask & ~spec.fullMask, 0n, `${preset.id}: graveyard OOB bits`);
+    assert.equal(preset.waterMask & ~spec.fullMask, 0n, `${preset.id}: water OOB bits`);
+    assert.equal(preset.graveyardMask & preset.waterMask, 0n, `${preset.id}: gy & water overlap`);
+
+    const gy = cellsFromMask(preset.graveyardMask, spec.cells);
+    const wt = cellsFromMask(preset.waterMask, spec.cells);
+    const gySet = new Set(gy);
+    const wtSet = new Set(wt);
+
+    assert.equal(gy.length, 10, `${preset.id}: expected 10 graveyards`);
+    assert.equal(wt.length, expectedWaterCounts.get(preset.id), `${preset.id}: water count mismatch`);
+
+    for (const w of wt) {
+      assert.ok(!spawnHexes.has(w), `${preset.id}: water on spawn hex ${spec.cellName(w)}`);
+    }
+    // Pairwise graveyard separation (hexDist >= 2) and exact 4 home (d_necro <= 2) + 6 midfield (d_necro >= 3).
+    let homeCount = 0;
+    for (const g of gy) {
+      for (const nb of spec.neighbors[g]) {
+        assert.ok(!gySet.has(nb), `${preset.id}: adjacent graveyards ${spec.cellName(g)} and ${spec.cellName(nb)}`);
+      }
+      const dMin = Math.min(spec.hexDist(g, spec.necroStart[0]), spec.hexDist(g, spec.necroStart[1]));
+      if (dMin <= 2) homeCount++;
+    }
+    assert.equal(homeCount, 4, `${preset.id}: expected 4 home graveyards (d_necro <= 2), got ${homeCount}`);
+
+    // Exact rotational (180°) or reflectional (necro-axis) symmetry on both graveyards and water.
+    const isRotSym =
+      gy.every((g) => gySet.has(spec.rotCell(g))) && wt.every((w) => wtSet.has(spec.rotCell(w)));
+    const isReflSym =
+      gy.every((g) => gySet.has(spec.reflectNecro(g))) && wt.every((w) => wtSet.has(spec.reflectNecro(w)));
+    assert.ok(isRotSym || isReflSym, `${preset.id}: neither rotational nor reflectional symmetry`);
+    if (isRotSym) rotMaps++;
+    if (isReflSym) reflMaps++;
+
+    // All graveyards reachable from both necromancers over !water.
+    for (const start of spec.necroStart) {
+      const seen = new Set<number>([start]);
+      const stack = [start];
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        for (const nb of spec.neighbors[cur]) {
+          if (wtSet.has(nb) || seen.has(nb)) continue;
+          seen.add(nb);
+          stack.push(nb);
+        }
+      }
+      for (const g of gy) {
+        assert.ok(seen.has(g), `${preset.id}: graveyard ${spec.cellName(g)} unreachable from ${spec.cellName(start)}`);
+      }
+    }
+
+    // Round-trip through initialStandardMapBoard -> encodeBoard -> decodeBoard (including gy_on_spawn maps!).
+    const board = initialStandardMapBoard(spec, preset.id);
+    assert.equal(board.graveyardMask, preset.graveyardMask);
+    assert.equal(board.waterMask, preset.waterMask);
+    assert.equal(board.turn, 0);
+    assert.deepEqual(board.money, [0, 3]);
+    const bytes = encodeBoard(board);
+    assert.equal(bytes.length, STATE_BYTES_10);
+    const rt = decodeBoard(bytes);
+    assert.equal(rt.graveyardMask, preset.graveyardMask);
+    assert.equal(rt.waterMask, preset.waterMask);
+    assert.deepEqual(Array.from(rt.cells), Array.from(board.cells));
+    assert.equal(findStandardMapPreset(rt.graveyardMask, rt.waterMask)?.id, preset.id);
+  }
+
+  assert.equal(rotMaps, 5, "exact 5 rotationally symmetric standard maps");
+  assert.equal(reflMaps, 5, "exact 5 reflectionally symmetric standard maps");
+
+  // Forbidden Isle (b2, i7) and River Styx (d2, g7) start with symmetric zombies standing on graveyards.
+  const isle = initialStandardMapBoard(10, "forbidden_isle");
+  assert.equal(isle.isGraveyard[spec.parseCell("b2")!], true);
+  assert.equal(isle.isGraveyard[spec.parseCell("i7")!], true);
+  assert.equal(graveyardsHeld(isle, 0), 1);
+  assert.equal(graveyardsHeld(isle, 1), 1);
+
+  const styx = initialStandardMapBoard(10, "river_styx");
+  assert.equal(styx.isGraveyard[spec.parseCell("d2")!], true);
+  assert.equal(styx.isGraveyard[spec.parseCell("g7")!], true);
+  assert.equal(graveyardsHeld(styx, 0), 1);
+  assert.equal(graveyardsHeld(styx, 1), 1);
+
+  // Lookup & error cases.
+  assert.equal(findStandardMapPreset(spec.defaultGraveyardMask, 0n), null);
+  assert.throws(() => initialStandardMapBoard(7, "midnight_lake"), /10×10/);
+  assert.throws(() => initialStandardMapBoard(10, "nonexistent_map"), /unknown standard map/);
+});
+
+test("generateRandomMap invariants across 200 seeds on 7x7 and 10x10 (+ non-pathological clustered water)", () => {
+  const landComponents = (spec: ReturnType<typeof getBoardSpec>, blocked: Set<number>): number[] => {
+    const seen = new Set<number>();
+    const sizes: number[] = [];
+    for (let i = 0; i < spec.cells; i++) {
+      if (blocked.has(i) || seen.has(i)) continue;
+      let count = 0;
+      const stack = [i];
+      seen.add(i);
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        count++;
+        for (const nb of spec.neighbors[cur]) {
+          if (blocked.has(nb) || seen.has(nb)) continue;
+          seen.add(nb);
+          stack.push(nb);
+        }
+      }
+      sizes.push(count);
+    }
+    return sizes;
+  };
+
+  const landBfsDist = (spec: ReturnType<typeof getBoardSpec>, start: number, goal: number, wtSet: Set<number>): number => {
+    const dist = new Int16Array(spec.cells).fill(-1);
+    const q = [start];
+    dist[start] = 0;
+    for (let head = 0; head < q.length; head++) {
+      const cur = q[head];
+      if (cur === goal) return dist[cur];
+      for (const nb of spec.neighbors[cur]) {
+        if (wtSet.has(nb) || dist[nb] !== -1) continue;
+        dist[nb] = dist[cur] + 1;
+        q.push(nb);
+      }
+    }
+    return Infinity;
+  };
+
   for (const n of [7, 10] as const) {
     const spec = getBoardSpec(n);
     const spawnHexes = new Set<number>([
@@ -1191,7 +1351,15 @@ test("generateRandomMap invariants across 200 seeds on 7x7 and 10x10 (+ water mo
       spec.necroStart[1],
       ...spec.neighbors[spec.necroStart[1]],
     ]);
+    const nearSpawnHexes = new Set<number>();
+    for (const s of spawnHexes) {
+      for (const nb of spec.neighbors[s]) {
+        if (!spawnHexes.has(nb)) nearSpawnHexes.add(nb);
+      }
+    }
     const expectedCount = n === 7 ? 6 : 10;
+    const expectedNear = n === 7 ? 2 : 4;
+    const expectedMidfield = expectedCount - expectedNear;
     const seenMasks = new Set<bigint>();
     let rotCount = 0;
     let reflCount = 0;
@@ -1216,23 +1384,17 @@ test("generateRandomMap invariants across 200 seeds on 7x7 and 10x10 (+ water mo
         for (const nb of spec.neighbors[g]) {
           assert.ok(!gySet.has(nb), `seed ${seed}: adjacent graveyards ${spec.cellName(g)} and ${spec.cellName(nb)}`);
         }
-        for (const s of spawnHexes) {
-          if (spec.hexDist(g, s) <= 1) {
-            nearCount++;
-            break;
-          }
-        }
+        if (nearSpawnHexes.has(g)) nearCount++;
       }
-      assert.ok(nearCount >= 2, `seed ${seed}: expected >= 2 near-spawn graveyards, got ${nearCount}`);
+      assert.equal(nearCount, expectedNear, `seed ${seed}: expected exact ${expectedNear} home graveyards`);
+      assert.equal(gy.length - nearCount, expectedMidfield, `seed ${seed}: expected exact ${expectedMidfield} midfield graveyards`);
     }
 
     assert.ok(rotCount >= 60 && reflCount >= 60, `expected ~50/50 symmetry split on ${n}x${n}, got ${rotCount}/${reflCount}`);
     assert.ok(seenMasks.size > 100, `expected diverse maps on ${n}x${n}, got ${seenMasks.size} unique`);
   }
 
-  // Step 2 water generator parity on 7x7 and 10x10 (200 seeds each).
-  // Note (#880 S5): reflectional symmetry has diagonal fixed points (x + y = n - 1),
-  // so water count is NOT guaranteed even; never assert `wt.length % 2 === 0`.
+  // Upgraded clustered water generator & anti-pathology checks on 7x7 and 10x10 (200 seeds each).
   for (const n of [7, 10] as const) {
     const spec = getBoardSpec(n);
     const spawns = new Set<number>([
@@ -1241,40 +1403,105 @@ test("generateRandomMap invariants across 200 seeds on 7x7 and 10x10 (+ water mo
       spec.necroStart[1],
       ...spec.neighbors[spec.necroStart[1]],
     ]);
+    const nearSpawnHexes = new Set<number>();
+    for (const s of spawns) {
+      for (const nb of spec.neighbors[s]) {
+        if (!spawns.has(nb)) nearSpawnHexes.add(nb);
+      }
+    }
+    const expectedNear = n === 7 ? 2 : 4;
+    const minW = n === 7 ? 4 : 10;
+    const maxW = n === 7 ? 10 : 22;
+    const maxNecroDist = spec.hexDist(spec.necroStart[0], spec.necroStart[1]) + 2;
+
+    let totalWaterDeg = 0;
+    let totalWaterCells = 0;
+    let mapsWithBlobGe3 = 0;
+
     for (let seed = 1; seed <= 200; seed++) {
       const m = generateRandomMap(spec, true, mulberry32(seed * 1013904223 + n));
       const wt = cellsFromMask(m.waterMask, spec.cells);
       const gy = cellsFromMask(m.graveyardMask, spec.cells);
-      assert.ok(wt.length >= 1 && wt.length <= 10, `${n}x${n} seed ${seed}: water count ${wt.length}`);
-      if (n === 10) assert.ok(wt.length >= 4 && wt.length <= 10, `10x10 seed ${seed}: water count ${wt.length}`);
+      assert.ok(wt.length >= minW && wt.length <= maxW, `${n}x${n} seed ${seed}: water count ${wt.length} outside ${minW}..=${maxW}`);
       assert.equal(m.graveyardMask & m.waterMask, 0n);
+
       const sym = m.symmetry === "rotational" ? spec.rotCell : spec.reflectNecro;
       const wtSet = new Set(wt);
+      const gySet = new Set(gy);
+      let nearCount = 0;
+      for (const g of gy) {
+        assert.ok(!spawns.has(g), `${n}x${n} seed ${seed}: graveyard on spawn hex ${spec.cellName(g)}`);
+        assert.ok(gySet.has(sym(g)), `${n}x${n} seed ${seed}: asymmetric graveyard at ${spec.cellName(g)}`);
+        if (nearSpawnHexes.has(g)) nearCount++;
+      }
+      assert.equal(nearCount, expectedNear, `${n}x${n} seed ${seed}: expected exact ${expectedNear} home graveyards`);
+
       for (const w of wt) {
         assert.ok(!spawns.has(w), `${n}x${n} seed ${seed}: water on spawn hex ${spec.cellName(w)}`);
         assert.ok(wtSet.has(sym(w)), `${n}x${n} seed ${seed}: asymmetric water at ${spec.cellName(w)}`);
+        for (const nb of spec.neighbors[w]) {
+          if (wtSet.has(nb)) totalWaterDeg++;
+        }
       }
-      // Connectivity check: both necromancer starts reach all graveyards over non-water hexes.
-      for (const start of spec.necroStart) {
-        const seen = new Set<number>([start]);
-        const stack = [start];
-        while (stack.length > 0) {
-          const cur = stack.pop()!;
+      totalWaterCells += wt.length;
+
+      // Water cluster size stats.
+      const seenW = new Set<number>();
+      let maxBlob = 0;
+      for (const w of wt) {
+        if (seenW.has(w)) continue;
+        let sz = 0;
+        const st = [w];
+        seenW.add(w);
+        while (st.length > 0) {
+          const cur = st.pop()!;
+          sz++;
           for (const nb of spec.neighbors[cur]) {
-            if (wtSet.has(nb) || seen.has(nb)) continue;
-            seen.add(nb);
-            stack.push(nb);
+            if (wtSet.has(nb) && !seenW.has(nb)) {
+              seenW.add(nb);
+              st.push(nb);
+            }
           }
         }
-        for (const g of gy) {
-          assert.ok(seen.has(g), `${n}x${n} seed ${seed}: graveyard ${spec.cellName(g)} cut off by water`);
-        }
+        if (sz > maxBlob) maxBlob = sz;
       }
+      if (maxBlob >= 3) mapsWithBlobGe3++;
+
+      // Anti-pathology 1: single connected land component (all non-water cells reachable).
+      const comps = landComponents(spec, wtSet);
+      assert.deepEqual(comps, [spec.cells - wt.length], `${n}x${n} seed ${seed}: disconnected land components ${comps.join(",")}`);
+
+      // Anti-pathology 2: Necro-to-Necro land BFS distance <= hexDist + 2.
+      const necroDist = landBfsDist(spec, spec.necroStart[0], spec.necroStart[1], wtSet);
+      assert.ok(necroDist <= maxNecroDist, `${n}x${n} seed ${seed}: necro land dist ${necroDist} > ${maxNecroDist}`);
+
+      // Anti-pathology 3: zero non-trivial 1-hex bottlenecks (removing any land cell leaves at most 1 component of size >= 2).
+      for (let u = 0; u < spec.cells; u++) {
+        if (wtSet.has(u)) continue;
+        wtSet.add(u);
+        const splitComps = landComponents(spec, wtSet);
+        wtSet.delete(u);
+        const bigComps = splitComps.filter((sz) => sz >= 2).length;
+        assert.ok(
+          bigComps <= 1,
+          `${n}x${n} seed ${seed}: 1-hex bottleneck at ${spec.cellName(u)} splits land into [${splitComps.join(",")}]`,
+        );
+      }
+
       // Round-trip through initialBoard -> encodeBoard -> decodeBoard.
       const b = initialBoard(spec, { graveyardMask: m.graveyardMask, waterMask: m.waterMask });
       const rt = decodeBoard(encodeBoard(b));
       assert.equal(rt.graveyardMask, m.graveyardMask);
       assert.equal(rt.waterMask, m.waterMask);
+    }
+
+    // Realistic water clustering check (far above the old scattered 0.34 mean water degree).
+    const meanWaterDeg = totalWaterDeg / totalWaterCells;
+    if (n === 10) {
+      assert.ok(meanWaterDeg >= 1.1 && meanWaterDeg <= 2.4, `10x10 mean water degree ${meanWaterDeg.toFixed(2)} out of realistic clustered range`);
+      assert.ok(mapsWithBlobGe3 >= 140, `10x10 expected >=140/200 maps with water blob >= 3, got ${mapsWithBlobGe3}`);
+    } else {
+      assert.ok(meanWaterDeg >= 0.7, `7x7 mean water degree ${meanWaterDeg.toFixed(2)} too scattered`);
     }
   }
 
@@ -1283,7 +1510,7 @@ test("generateRandomMap invariants across 200 seeds on 7x7 and 10x10 (+ water mo
   assert.equal(rb.turn, 0);
   assert.deepEqual(rb.money, [0, 3]);
   assert.equal(rb.graveyardCells.length, 10);
-  assert.ok(rb.waterCells.length >= 4 && rb.waterCells.length <= 10, "default random map includes water");
+  assert.ok(rb.waterCells.length >= 10 && rb.waterCells.length <= 22, "default random map includes clustered water (10..=22)");
   assert.equal(encodeBoard(rb).length, STATE_BYTES_10);
 
   const rbNoWater = initialRandomMapBoard(10, { withWater: false, rng: mulberry32(42) });

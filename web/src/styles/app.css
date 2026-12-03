@@ -318,6 +318,29 @@ pre,
   cursor: pointer;
 }
 
+.map-picker-select {
+  font-size: 0.75rem;
+  font-weight: 500;
+  padding: 0.17rem 0.34rem;
+  max-width: 9.2rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text);
+  cursor: pointer;
+  text-overflow: ellipsis;
+}
+
+.map-picker-select:hover:not(:disabled) {
+  border-color: #465063;
+  background: #2b3342;
+}
+
+.map-picker-select:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .minions-workspace {
   display: grid;
   column-gap: 0;

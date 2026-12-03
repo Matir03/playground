@@ -74,6 +74,7 @@ import {
   type DecodedBoard,
   type StagedSpawnOp,
   PHASE_ATTACK,
+  STANDARD_MAPS_10,
   applyStagedSpawns,
   attackTargets,
   bytesToHex,
@@ -84,6 +85,7 @@ import {
   decodeGameState,
   encodeBoard,
   encodeCell,
+  findStandardMapPreset,
   futureAttackTargets,
   getBoardSpec,
   graveyardsHeld,
@@ -91,6 +93,7 @@ import {
   hasMoved,
   hexToBytes,
   initialRandomMapBoard,
+  initialStandardMapBoard,
   isExhausted,
   isValidStateHex,
   minimalMovementAttackOrigin,
@@ -2729,6 +2732,15 @@ export function MinionsBoard({
     const n = d?.n ?? DEFAULT_N;
     void newGame(bytesToHex(encodeBoard(initialRandomMapBoard(getBoardSpec(n), { withWater: true }))));
   };
+  const restartStandardMap = (mapId: string) => {
+    if (tcOn) resetClock();
+    if (mapId === "default") {
+      void newGame();
+      return;
+    }
+    void newGame(bytesToHex(encodeBoard(initialStandardMapBoard(getBoardSpec(10), mapId))));
+  };
+  const activeStandardMap = d && d.n === 10 ? findStandardMapPreset(d.graveyardMask, d.waterMask) : null;
 
   const me = d?.side ?? 0;
   const endLabel = d == null ? "End" : "End turn";
@@ -2792,6 +2804,13 @@ export function MinionsBoard({
           >
             Random map
           </button>
+          {d?.n === 10 && (
+            <StandardMapPicker
+              activeName={activeStandardMap?.name ?? null}
+              disabled={busy}
+              onSelect={restartStandardMap}
+            />
+          )}
           {/* Pause is not analysis: the seats and the record stay as they are,
               and an in-flight search is cut off rather than allowed to land the
               move it was already committed to. */}
@@ -2881,7 +2900,7 @@ export function MinionsBoard({
             <div style={{ fontSize: "1.02rem", fontWeight: 700 }}>Game over — {outcomeLabel(state.outcome)}</div>
             <div style={{ fontSize: "0.84rem", opacity: 0.9 }}>{endReason(d, state.outcome)}</div>
           </div>
-          <div style={{ display: "flex", gap: "0.4rem" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "0.4rem", flexWrap: "wrap" }}>
             <button type="button" className="btn btn--sm" onClick={restart} disabled={busy}>
               New game
             </button>
@@ -2894,6 +2913,13 @@ export function MinionsBoard({
             >
               Random map
             </button>
+            {d.n === 10 && (
+              <StandardMapPicker
+                activeName={activeStandardMap?.name ?? null}
+                disabled={busy}
+                onSelect={restartStandardMap}
+              />
+            )}
           </div>
         </div>
       )}
@@ -4195,6 +4221,45 @@ const LiveUnitInspector = memo(function LiveUnitInspector({
     />
   );
 });
+
+function StandardMapPicker({
+  activeName,
+  disabled,
+  onSelect,
+}: {
+  activeName: string | null;
+  disabled: boolean;
+  onSelect: (mapId: string) => void;
+}) {
+  return (
+    <select
+      className="map-picker-select"
+      value=""
+      disabled={disabled}
+      aria-label="Standard map"
+      title={
+        activeName
+          ? `Current map: ${activeName} — choose a standard 10×10 map to start a new game`
+          : "Start a new game on a standard 10×10 map"
+      }
+      onChange={(e) => {
+        const id = e.target.value;
+        e.currentTarget.blur();
+        if (id) onSelect(id);
+      }}
+    >
+      <option value="" disabled hidden>
+        {activeName ?? "Standard map"}
+      </option>
+      <option value="default">Default (All land)</option>
+      {STANDARD_MAPS_10.map((m) => (
+        <option key={m.id} value={m.id}>
+          {m.name}
+        </option>
+      ))}
+    </select>
+  );
+}
 
 function SeatPicker({ side, label, seat, onChange }: { side: 0 | 1; label: string; seat: Seat; onChange: (s: Seat) => void }) {
   return (

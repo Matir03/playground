@@ -1334,7 +1334,90 @@ export function replayMovesLocal(
   return { board: cur, steps };
 }
 
-// ── random map generation (mirrors minions-python/minions/rules/maps.py) ────
+// ── standard 10×10 maps (ported from minions/BoardMaps.scala) ───────────────
+
+export interface StandardMapPreset {
+  id: string;
+  name: string;
+  graveyardMask: bigint;
+  waterMask: bigint;
+}
+
+/** The 10 official 10×10 Minions standard maps (6 basic + 4 advanced, with
+ *  special spell/teleporter/elemental tiles normalized to ground), matching
+ *  `crates/games/minions/src/map.rs::STANDARD_MAPS`. */
+export const STANDARD_MAPS_10: readonly StandardMapPreset[] = [
+  {
+    id: "midnight_lake",
+    name: "Midnight Lake",
+    graveyardMask: 0x1020800042000000240080102n,
+    waterMask: 0x08000002008c0711800000018n,
+  },
+  {
+    id: "eternal_battlefield",
+    name: "Eternal Battlefield",
+    graveyardMask: 0x0002204200010024000010208n,
+    waterMask: 0xc62100800100c040000000403n,
+  },
+  {
+    id: "forbidden_isle",
+    name: "Forbidden Isle",
+    graveyardMask: 0x0002440000109080000224000n,
+    waterMask: 0xfff0980601886118060190fffn,
+  },
+  {
+    id: "mega_puddles",
+    name: "MegaPuddles",
+    graveyardMask: 0x0010400041080108200020800n,
+    waterMask: 0x9242004a08410821052004249n,
+  },
+  {
+    id: "blackened_shores",
+    name: "Blackened Shores",
+    graveyardMask: 0x0800880002000418800000044n,
+    waterMask: 0x7702001411064020040100400n,
+  },
+  {
+    id: "river_styx",
+    name: "River Styx",
+    graveyardMask: 0x0090010000029400000800900n,
+    waterMask: 0x0c020000043108c2000004030n,
+  },
+  {
+    id: "sorcerers_lair",
+    name: "Sorcerer's Lair",
+    graveyardMask: 0x2100008400002040010120020n,
+    waterMask: 0x4860204000211010001088702n,
+  },
+  {
+    id: "chaos_diamond",
+    name: "Chaos Diamond",
+    graveyardMask: 0x0092000000089100000004900n,
+    waterMask: 0x1000180e44000002270180008n,
+  },
+  {
+    id: "apocalypse",
+    name: "Apocalypse",
+    graveyardMask: 0x2080008000026400001000104n,
+    waterMask: 0x00200802003108c0040100400n,
+  },
+  {
+    id: "treacherous_pathways",
+    name: "Treacherous Pathways",
+    graveyardMask: 0x08a0100000200010021000082n,
+    waterMask: 0x0400004010034000008000000n,
+  },
+];
+
+/** Return the matching 10×10 standard map preset for `(graveyardMask, waterMask)`, or null. */
+export function findStandardMapPreset(graveyardMask: bigint, waterMask: bigint): StandardMapPreset | null {
+  for (const preset of STANDARD_MAPS_10) {
+    if (preset.graveyardMask === graveyardMask && preset.waterMask === waterMask) return preset;
+  }
+  return null;
+}
+
+// ── random map generation (mirrors Rust map::generate_random_map) ───────────
 
 export type MapSymmetry = "rotational" | "reflectional";
 
@@ -1353,17 +1436,18 @@ function shuffleInPlace<T>(arr: T[], rng: () => number): void {
   }
 }
 
-/** Generate a symmetric random Minions map matching `minions/rules/maps.py`
- *  and Rust `map::generate_random_map`:
- *  - 50/50 rotational (180°) vs reflectional (necromancer-axis) symmetry,
- *    re-sampled inside the retry loop;
+/** Generate a non-pathological symmetric random Minions map mirroring Rust
+ *  `map::generate_random_map`:
+ *  - 50/50 rotational (180°) vs reflectional (necromancer-axis) symmetry;
  *  - Fixed spawns excluded (14 hexes: both necromancers + their 6 zombies);
- *  - Duplicate-weighted `yellow_near_spawn` seeding (18 entries on 10×10,
- *    cap 4 on 10×10 / cap 2 on 7×7);
- *  - Pairwise graveyard separation (`hexDist >= 2`), exact graveyard count
- *    (10 on 10×10, 6 on 7×7), and `near_spawns >= 2`;
- *  - Water (`withWater = true` by default, matching upstream `maps.py`) with
- *    exact upstream count distribution and BFS connectivity check. */
+ *  - Exact 4 home (`near_spawn`) + 6 midfield graveyards on 10×10 (2 + 4 on
+ *    7×7), pairwise separated (`hexDist >= 2`);
+ *  - Clustered water (`W ∈ 10..=22` on 10×10, `4..=10` on 7×7; 85% clustered
+ *    blob growth of 2–4 hexes per half-blob + 15% scattered symmetric fill);
+ *  - Anti-pathology checks: single connected land component,
+ *    `landBfsDist(necro0, necro1) <= hexDist + 2`, and zero non-trivial 1-hex
+ *    bottlenecks (removing any land cell cannot split off a component of size
+ *    `>= 2`). */
 export function generateRandomMap(
   specOrN: BoardSpec | BoardSize,
   withWater = true,
@@ -1372,7 +1456,10 @@ export function generateRandomMap(
   const spec = typeof specOrN === "number" ? getBoardSpec(specOrN) : specOrN;
   const cells = spec.cells;
   const gyCount = spec.defaultGraveyardCells.length;
-  const nearCap = spec.n === 7 ? 2 : 4;
+  const nearTarget = spec.n === 7 ? 2 : 4;
+  const minWater = spec.n === 7 ? 4 : 10;
+  const maxWater = spec.n === 7 ? 10 : 22;
+  const maxNecroLandDist = spec.hexDist(spec.necroStart[0], spec.necroStart[1]) + 2;
 
   const spawnYellow = [spec.necroStart[0], ...spec.neighbors[spec.necroStart[0]]];
   const spawnBlue = [spec.necroStart[1], ...spec.neighbors[spec.necroStart[1]]];
@@ -1385,6 +1472,14 @@ export function generateRandomMap(
       if (!spawnHexes.has(nb)) yellowNearSpawn.push(nb);
     }
   }
+  // All near-spawn hexes for both sides (`dilate(spawnHexes) \ spawnHexes`).
+  const nearSpawnSet = new Set<number>();
+  for (const s of spawnHexes) {
+    for (const nb of spec.neighbors[s]) {
+      if (!spawnHexes.has(nb)) nearSpawnSet.add(nb);
+    }
+  }
+  const midfieldForbidden = new Set<number>([...spawnHexes, ...nearSpawnSet]);
 
   const pairAllowed = (
     pair: number[],
@@ -1439,64 +1534,163 @@ export function generateRandomMap(
     }
   };
 
-  const trimToCount = (target: Set<number>, count: number, sym: (i: number) => number): void => {
-    while (target.size > count) {
-      const sorted = [...target].sort((a, b) => a - b);
-      const h = sorted[Math.floor(rng() * sorted.length)];
-      target.delete(h);
-      target.delete(sym(h));
+  const fillClusteredWater = (
+    target: Set<number>,
+    count: number,
+    sym: (i: number) => number,
+    forbidden: Set<number>,
+  ): void => {
+    const addPairIfFits = (h: number): number[] | null => {
+      const partner = sym(h);
+      const pair = partner === h ? [h] : [h, partner];
+      if (target.size + pair.length > count) return null;
+      if (!pairAllowed(pair, target, forbidden, false)) return null;
+      for (const c of pair) target.add(c);
+      return pair;
+    };
+
+    const seedPool = Array.from({ length: cells }, (_, i) => i);
+    shuffleInPlace(seedPool, rng);
+    let seedIdx = 0;
+
+    while (target.size < count) {
+      let seedPair: number[] | null = null;
+      while (seedIdx < seedPool.length) {
+        seedPair = addPairIfFits(seedPool[seedIdx++]);
+        if (seedPair) break;
+      }
+      if (!seedPair) break;
+
+      // Grow blob 2..=4 total symmetric pairs (seed + 1..=3 frontier steps).
+      const blobHalf = [seedPair[0]];
+      const extraSteps = 1 + Math.floor(rng() * 3);
+      for (let step = 0; step < extraSteps && target.size < count; step++) {
+        const frontier: number[] = [];
+        const seenFront = new Set<number>();
+        for (const b of blobHalf) {
+          for (const nb of spec.neighbors[b]) {
+            if (seenFront.has(nb) || target.has(nb) || forbidden.has(nb)) continue;
+            const partner = sym(nb);
+            const added = partner === nb ? 1 : 2;
+            if (target.size + added > count) continue;
+            if (target.has(partner) || forbidden.has(partner)) continue;
+            seenFront.add(nb);
+            frontier.push(nb);
+          }
+        }
+        if (frontier.length === 0) break;
+        const pick = frontier[Math.floor(rng() * frontier.length)];
+        if (!addPairIfFits(pick)) break;
+        blobHalf.push(pick);
+      }
+    }
+
+    if (target.size < count) {
+      fillSymmetric(target, count, sym, forbidden, false);
     }
   };
 
-  const reachableWithoutWater = (start: number, water: Set<number>): Set<number> => {
-    const seen = new Set<number>();
-    if (water.has(start)) return seen;
-    seen.add(start);
-    const frontier = [start];
-    while (frontier.length > 0) {
-      const cur = frontier.pop()!;
+  // Scratch buffers for zero-allocation land connectivity, BFS distance & bottleneck checks.
+  const isWaterBuf = new Uint8Array(cells);
+  const distBuf = new Int16Array(cells);
+  const seenStamp = new Uint32Array(cells);
+  const bfsQueue = new Int32Array(cells);
+  let stamp = 0;
+
+  const landReachAndDist = (start: number, goal: number): { reachable: number; dist: number } => {
+    if (isWaterBuf[start]) return { reachable: 0, dist: Infinity };
+    distBuf.fill(-1);
+    let head = 0;
+    let tail = 0;
+    distBuf[start] = 0;
+    bfsQueue[tail++] = start;
+    while (head < tail) {
+      const cur = bfsQueue[head++];
+      const nextDist = distBuf[cur] + 1;
       for (const nb of spec.neighbors[cur]) {
-        if (water.has(nb) || seen.has(nb)) continue;
-        seen.add(nb);
-        frontier.push(nb);
+        if (isWaterBuf[nb] || distBuf[nb] !== -1) continue;
+        distBuf[nb] = nextDist;
+        bfsQueue[tail++] = nb;
       }
     }
-    return seen;
+    return { reachable: tail, dist: distBuf[goal] === -1 ? Infinity : distBuf[goal] };
+  };
+
+  /** True when removing some single land cell splits the remaining land into
+   *  >= 2 components of size >= 2 (a non-trivial 1-hex bottleneck). */
+  const hasNonTrivialBottleneck = (landCount: number): boolean => {
+    if (landCount <= 4) return false;
+    for (let u = 0; u < cells; u++) {
+      if (isWaterBuf[u]) continue;
+      let deg = 0;
+      for (const nb of spec.neighbors[u]) {
+        if (!isWaterBuf[nb]) deg++;
+      }
+      if (deg < 2) continue;
+
+      stamp++;
+      if (stamp === 0xffffffff) {
+        seenStamp.fill(0);
+        stamp = 1;
+      }
+      seenStamp[u] = stamp;
+
+      let bigComps = 0;
+      let checkedFirst = false;
+      for (const startNb of spec.neighbors[u]) {
+        if (isWaterBuf[startNb] || seenStamp[startNb] === stamp) continue;
+        let head = 0;
+        let tail = 0;
+        seenStamp[startNb] = stamp;
+        bfsQueue[tail++] = startNb;
+        while (head < tail) {
+          const cur = bfsQueue[head++];
+          for (const nb of spec.neighbors[cur]) {
+            if (isWaterBuf[nb] || seenStamp[nb] === stamp) continue;
+            seenStamp[nb] = stamp;
+            bfsQueue[tail++] = nb;
+          }
+        }
+        if (!checkedFirst && tail === landCount - 1) break;
+        checkedFirst = true;
+        if (tail >= 2) {
+          bigComps++;
+          if (bigComps >= 2) return true;
+        }
+      }
+    }
+    return false;
   };
 
   const isValid = (graveyards: Set<number>, water: Set<number>, sym: (i: number) => number): boolean => {
     if (graveyards.size !== gyCount) return false;
+    let nearCount = 0;
     for (const g of graveyards) {
       if (spawnHexes.has(g) || water.has(g) || !graveyards.has(sym(g))) return false;
       for (const nb of spec.neighbors[g]) {
         if (graveyards.has(nb)) return false;
       }
+      if (nearSpawnSet.has(g)) nearCount++;
     }
-    for (const w of water) {
-      if (spawnHexes.has(w) || graveyards.has(w) || !water.has(sym(w))) return false;
-    }
-    let nearCount = 0;
-    for (const g of graveyards) {
-      for (const s of spawnHexes) {
-        if (spec.hexDist(g, s) <= 1) {
-          nearCount++;
-          break;
-        }
+    if (nearCount !== nearTarget) return false;
+
+    if (withWater) {
+      if (water.size < minWater || water.size > maxWater) return false;
+      for (const w of water) {
+        if (spawnHexes.has(w) || graveyards.has(w) || !water.has(sym(w))) return false;
       }
-    }
-    if (nearCount < 2) return false;
-    if (water.size > 0) {
-      for (const center of spec.necroStart) {
-        const reachSet = reachableWithoutWater(center, water);
-        for (const g of graveyards) {
-          if (!reachSet.has(g)) return false;
-        }
-      }
+      isWaterBuf.fill(0);
+      for (const w of water) isWaterBuf[w] = 1;
+      const landCount = cells - water.size;
+      const { reachable, dist } = landReachAndDist(spec.necroStart[0], spec.necroStart[1]);
+      if (reachable !== landCount) return false;
+      if (dist > maxNecroLandDist) return false;
+      if (hasNonTrivialBottleneck(landCount)) return false;
     }
     return true;
   };
 
-  for (let attempt = 0; attempt < 100; attempt++) {
+  for (let attempt = 0; attempt < 200; attempt++) {
     const symmetry: MapSymmetry = rng() < 0.5 ? "rotational" : "reflectional";
     const sym = symmetry === "rotational" ? spec.rotCell : spec.reflectNecro;
     const graveyards = new Set<number>();
@@ -1504,20 +1698,26 @@ export function generateRandomMap(
     const nearCandidates = yellowNearSpawn.slice();
     shuffleInPlace(nearCandidates, rng);
     for (const h of nearCandidates) {
-      if (graveyards.size >= nearCap) break;
+      if (graveyards.size >= nearTarget) break;
       symmetricAdd(graveyards, h, sym, spawnHexes, true);
     }
+    if (graveyards.size !== nearTarget) continue;
 
-    fillSymmetric(graveyards, gyCount, sym, spawnHexes, true);
+    fillSymmetric(graveyards, gyCount, sym, midfieldForbidden, true);
+    if (graveyards.size !== gyCount) continue;
 
     const water = new Set<number>();
     if (withWater) {
-      let waterCount = 5 + Math.floor(rng() * 6);
-      if (waterCount % 2 === 1) waterCount += rng() < 0.5 ? -1 : 1;
-      waterCount = Math.min(Math.max(waterCount, 4), 10);
+      let waterCount = minWater + Math.floor(rng() * (maxWater - minWater + 1));
+      if (symmetry === "rotational" && waterCount % 2 === 1) {
+        waterCount += rng() < 0.5 ? -1 : 1;
+      }
       const forbiddenWater = new Set<number>([...spawnHexes, ...graveyards]);
-      fillSymmetric(water, waterCount, sym, forbiddenWater, false);
-      trimToCount(water, waterCount, sym);
+      if (rng() < 0.85) {
+        fillClusteredWater(water, waterCount, sym, forbiddenWater);
+      } else {
+        fillSymmetric(water, waterCount, sym, forbiddenWater, false);
+      }
     }
 
     if (isValid(graveyards, water, sym)) {
@@ -1528,7 +1728,7 @@ export function generateRandomMap(
       };
     }
   }
-  throw new Error(`generateRandomMap: failed to generate valid ${spec.n}×${spec.n} map after 100 attempts`);
+  throw new Error(`generateRandomMap: failed to generate valid ${spec.n}×${spec.n} map after 200 attempts`);
 }
 
 /** Opening Minions position (matching `MinionsState::default` / `with_bid`),
@@ -1587,8 +1787,31 @@ export function initialBoard(
   };
 }
 
+/** Opening Minions position on one of the 10 standard 10×10 maps, validated
+ *  through `encodeBoard`/`decodeBoard`. */
+export function initialStandardMapBoard(
+  specOrN: BoardSpec | BoardSize,
+  mapId: string,
+  opts?: { bid?: number },
+): DecodedBoard {
+  const spec = typeof specOrN === "number" ? getBoardSpec(specOrN) : specOrN;
+  if (spec.n !== 10) {
+    throw new Error(`initialStandardMapBoard: standard maps require a 10×10 board, got ${spec.n}×${spec.n}`);
+  }
+  const preset = STANDARD_MAPS_10.find((m) => m.id === mapId);
+  if (!preset) {
+    throw new Error(`initialStandardMapBoard: unknown standard map id ${JSON.stringify(mapId)}`);
+  }
+  const board = initialBoard(spec, {
+    graveyardMask: preset.graveyardMask,
+    waterMask: preset.waterMask,
+    bid: opts?.bid,
+  });
+  return decodeBoard(encodeBoard(board));
+}
+
 /** Opening Minions position on a freshly generated symmetric random map
- *  (with water enabled by default, matching upstream `maps.py`). */
+ *  (with water enabled by default, matching Rust `map::generate_random_map`). */
 export function initialRandomMapBoard(
   specOrN: BoardSpec | BoardSize,
   opts?: boolean | { withWater?: boolean; rng?: () => number; bid?: number },
