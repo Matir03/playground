@@ -1530,6 +1530,9 @@ enum Task {
         probe_x: i16,
         probe_state: StepState,
         probe_val: Option<f32>,
+        /// True while a `Req::EvenBidValue` for `probe_state` is already in-flight or held in
+        /// `t1_batch` `deferred`, preventing duplicate value requests on intervening rounds.
+        probe_pending: bool,
     },
     /// `started` of `n1` visits begun; `vis` those in flight. Stepwise:
     /// `step` commitments made, `recorded` the lattice node last recorded.
@@ -2087,6 +2090,9 @@ struct Worker<'a> {
     /// without mutating process-global `OnceLock` env vars.
     #[cfg(test)]
     t1_batch_override: Option<(usize, Duration, u64, bool)>,
+    /// Test-only override for `LATTICE_T1_ALL` (`t1_all()`).
+    #[cfg(test)]
+    t1_all_override: Option<bool>,
     /// Dedicated RNG for variation harvesting so `--var-out` never perturbs game play RNG.
     var_rng: ChaCha8Rng,
     /// Per-worker harvested variations flushed to `var_buf` on exit.
@@ -2657,6 +2663,7 @@ impl Worker<'_> {
             probe_x: lo,
             probe_state,
             probe_val: None,
+            probe_pending: false,
         }
     }
 
@@ -2867,13 +2874,19 @@ impl Worker<'_> {
                 probe_x,
                 probe_state,
                 probe_val,
+                probe_pending,
             } => {
                 if self.draining && self.collect.is_none() {
                     return Ok(Next::Replace(Vec::new()));
                 }
                 let Some(v) = probe_val.take() else {
+                    if *probe_pending {
+                        return Ok(Next::Wait(Vec::new()));
+                    }
+                    *probe_pending = true;
                     return Ok(Next::Wait(vec![Req::EvenBidValue]));
                 };
+                *probe_pending = false;
                 let yv = if base.side == 0 { v } else { 1.0 - v };
                 let done_x: Option<i16> = if v_lo.is_none() {
                     if yv < *target {
@@ -2927,6 +2940,7 @@ impl Worker<'_> {
                     }
                 };
                 let Some(mut x) = done_x else {
+                    *probe_pending = true;
                     return Ok(Next::Wait(vec![Req::EvenBidValue]));
                 };
                 if self.cfg.open_even_bid_jitter_frac > 0.0
@@ -5840,6 +5854,16 @@ impl Worker<'_> {
         t1_batch().map(|(k, wait)| (k, wait, t1_epoch(), t1_hold_idle()))
     }
 
+    /// Resolve `LATTICE_T1_ALL` (`t1_all()`), honoring test-only overrides.
+    #[inline]
+    fn t1_all_cfg(&self) -> bool {
+        #[cfg(test)]
+        if let Some(ov) = self.t1_all_override {
+            return ov;
+        }
+        t1_all()
+    }
+
     /// Advance `tasks` until each waits on the net, and submit their
     /// requests as one call.
     fn submit_round(
@@ -5941,13 +5965,15 @@ impl Worker<'_> {
         }
         // tier-1 batching: hold sink values (and optionally trunk-less first expansions via
         // `LATTICE_T1_TRUNKS=1`) back until enough are waiting or the epoch/wait releases;
-        // never for deep policy games (GenConfig::deep_workers): a 32k search with 16 in flight would wait an epoch
-        // per visit (~100 s per turn at LATTICE_T1_EPOCH_US=50000)
-        if let Some((k, wait, ep, hold_idle)) = self.t1_batch_cfg().filter(|_| !self.cfg.deep_game)
+        // never for deep policy games (GenConfig::deep_workers) or `open_phase` (`self.collect.is_some()`,
+        // which has no idle-sleep loop and already batches all openings together).
+        if let Some((k, wait, ep, hold_idle)) = self
+            .t1_batch_cfg()
+            .filter(|_| !self.cfg.deep_game && self.collect.is_none())
         {
             // `LATTICE_T1_ALL=1`: every value request (openings' and rooted searches' sinks, node values), not only
             // tier-1 search sinks
-            let all = t1_all();
+            let all = self.t1_all_cfg();
             let trunks = t1_trunks();
             let is_t1 = |ti: usize, r: &Req| req_is_t1(tasks, ti, r, all, trunks);
             let fresh = reqs.iter().filter(|&&(ti, ref r)| is_t1(ti, r)).count();
@@ -6343,7 +6369,8 @@ fn t1_quota_progress(cfg: &GenConfig, c: &GenCounters) -> u64 {
 /// AND the visited root children have flat top-quarter Q spread (`q_best - q_p75 <= spread`).
 ///
 /// When `min_child_visits > 0`, restricts the spread check to verified children with
-/// `done_n >= min_child_visits` and requires at least 2 verified children before stopping.
+/// `done_n >= min_child_visits` and requires at least 2 verified children when multiple
+/// root children exist (keeping a verified 1-child root eligible for decided stop).
 /// When `min_child_visits == 0`, preserves legacy behavior across all visited children.
 fn is_decided_turn(t1: &Tier1, margin: f32, spread: f32, min_child_visits: u32) -> bool {
     let root_q = t1.root_value();
@@ -6368,14 +6395,11 @@ fn is_decided_turn(t1: &Tier1, margin: f32, spread: f32, min_child_visits: u32) 
             qs.push(q_root);
         }
     }
-    if min_child_visits > 0 {
-        if qs.len() < 2 {
-            return false;
-        }
-    } else if qs.is_empty() {
+    if qs.is_empty() {
         return false;
-    } else if qs.len() == 1 {
-        return 0.0 <= f64::from(spread);
+    }
+    if qs.len() == 1 {
+        return (min_child_visits == 0 || root.children.len() == 1) && 0.0 <= f64::from(spread);
     }
     qs.sort_by(|a, b| a.total_cmp(b));
     let q_best = qs[qs.len() - 1];
@@ -6797,6 +6821,8 @@ fn make_worker<'a>(
         abort: None,
         #[cfg(test)]
         t1_batch_override: None,
+        #[cfg(test)]
+        t1_all_override: None,
         var_rng: ChaCha8Rng::seed_from_u64(
             cfg.seed
                 .wrapping_add(0x5641_5250_4F4F_4C00)
@@ -8118,6 +8144,7 @@ mod tests {
     use std::process;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
     use std::sync::{Arc, Mutex};
+    use std::thread;
     use std::time::Duration;
 
     use anyhow::Result;
@@ -8131,8 +8158,9 @@ mod tests {
         rooted_phase, save_carryover, save_mvar, save_pool, select_stage_balanced,
         t1_batch_should_send, t1_quota_progress, terminal_winner_turn, var_early_mult_at,
         var_pool_quotas, CarriedGame, CarryoverMeta, DecidedState, GenConfig, GenCounters, Next,
-        Req, RootedGroup, RootedPool, Task, VarPoolConfig, VarRec, E_REC_BYTES, HANDICAP_MEAN,
-        MVAR_MAGIC, T2_KID_BYTES, T2_REC_BYTES, VAR_SRC_CHOSEN, VAR_SRC_T1, VAR_SRC_T2,
+        Req, RootedGroup, RootedPool, Task, VarPoolConfig, VarRec, Worker, E_REC_BYTES,
+        HANDICAP_MEAN, MVAR_MAGIC, T2_KID_BYTES, T2_REC_BYTES, VAR_SRC_CHOSEN, VAR_SRC_T1,
+        VAR_SRC_T2,
     };
     use crate::game::{Minions, MinionsState, MAX_TURNS};
     use crate::lattice::tests::HashLatticeEval;
@@ -11964,6 +11992,13 @@ mod tests {
         configure(&mut t1, 0.85, &[(10, 0, 0.90), (5, 0, 0.20)]);
         assert!(!is_decided_turn(&t1, 0.23, 0.02, 2));
 
+        // 4b. 1-child root: verified sole child (`done_n >= 2`) stays eligible for decided stop,
+        //     while unverified sole child (`done_n = 1`) does not stop prematurely.
+        configure(&mut t1, 0.85, &[(5, 0, 0.85)]);
+        assert!(is_decided_turn(&t1, 0.23, 0.02, 2));
+        configure(&mut t1, 0.85, &[(1, 0, 0.85)]);
+        assert!(!is_decided_turn(&t1, 0.23, 0.02, 2));
+
         // 5. `decided_stopped` skips `t1e` emission EVEN when `energy_min_visits == 0`,
         //    while non-decided turns still emit `t1e`.
         let td = tempdir().unwrap();
@@ -11999,6 +12034,125 @@ mod tests {
             c_norm.energy_groups.load(Relaxed),
             1,
             "non-decided turn with energy_min_visits == 0 must emit root t1e"
+        );
+    }
+
+    /// `Task::EvenBid` under `t1_batch` (`LATTICE_T1_ALL=1`, `LATTICE_T1_MIN=100000`,
+    /// `LATTICE_T1_EPOCH_US=50000`, `LATTICE_T1_HOLD_IDLE=1`):
+    /// - `probe_pending` prevents duplicate `Req::EvenBidValue` emissions when a sibling
+    ///   `Task::Search` drives intervening Tier-2 rounds while the probe sits in `deferred`.
+    /// - `open_phase` bypasses `t1_batch` so pool refill never busy-spins or floods `deferred`.
+    /// - Each even-bid opening consumes `<= 8` value evaluations (exact binary search count).
+    #[test]
+    fn even_bid_t1_batch_no_duplicate_probes_and_open_phase_no_spin() {
+        struct CountingMoneyEval {
+            inner: MoneySlopeEval,
+            eb_salt: u64,
+            eb_values: AtomicUsize,
+            total_values: AtomicUsize,
+        }
+
+        impl LatticeEval for CountingMoneyEval {
+            fn both(
+                &self,
+                reqs: &[ExpandReq],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                self.total_values.fetch_add(states.len(), Relaxed);
+                for s in states {
+                    if s.salt == self.eb_salt {
+                        self.eb_values.fetch_add(1, Relaxed);
+                    }
+                }
+                self.inner.both(reqs, states)
+            }
+        }
+
+        let td = tempdir().unwrap();
+        let mut cfg = base_cfg(td.path().to_path_buf());
+        cfg.from_start = false;
+        cfg.handicap = Some(3);
+        cfg.open_even_bid_frac = 1.0;
+        cfg.open_even_bid_turns = 2;
+        cfg.open_even_bid_jitter_frac = 0.0;
+        cfg.n1 = 16;
+        cfg.inflight1 = 2;
+        fs::create_dir_all(cfg.out.join("t1")).unwrap();
+        fs::create_dir_all(cfg.out.join("t2")).unwrap();
+        fs::create_dir_all(cfg.out.join("t1e")).unwrap();
+
+        // 1. Mixed Group (`Task::EvenBid` + active `Task::Search`) with `t1_batch` holding
+        //    `Req::EvenBidValue` across a 50ms epoch (`k=100_000, wait=150ms, ep=50ms, hold_idle=true`).
+        let c = GenCounters::default();
+        let mut wk = make_worker(&cfg, 3, false, 0, &cfg.out.join("t1"), &cfg.out.join("t2"), &c);
+        wk.t1_batch_override = Some((100_000, Duration::from_millis(150), 50_000, true));
+        wk.t1_all_override = Some(true);
+
+        let eb_salt = 0xEB1D_5A17;
+        let eb_start = StepState::begin(&MinionsState::with_bid(3), eb_salt);
+        let search_start = StepState::begin(&MinionsState::with_bid(3), 0x5E4C_0001);
+        let eval = CountingMoneyEval {
+            inner: MoneySlopeEval { bias_yellow: 0.20 },
+            eb_salt,
+            eb_values: AtomicUsize::new(0),
+            total_values: AtomicUsize::new(0),
+        };
+        let mut tasks = vec![
+            Worker::make_even_bid_task(&eb_start),
+            wk.search(search_start, None),
+        ];
+        let mut deferred = Vec::new();
+        let mut max_eb_deferred = 0usize;
+        let mut finished_eb: Option<StepState> = None;
+        for _ in 0..2000 {
+            let f = wk.submit_round(&mut tasks, &mut deferred, &eval).unwrap();
+            let eb_def = deferred
+                .iter()
+                .filter(|(_, r, _)| matches!(r, Req::EvenBidValue))
+                .count();
+            max_eb_deferred = max_eb_deferred.max(eb_def);
+            if f.idle {
+                thread::sleep(Duration::from_millis(5));
+            } else {
+                wk.feed(&mut tasks, f).unwrap();
+            }
+            if let Some(st) = tasks.iter().find_map(|t| match t {
+                Task::Search { t1, .. } if t1.nodes[0].state.salt == eb_salt => {
+                    Some(t1.nodes[0].state.clone())
+                }
+                _ => None,
+            }) {
+                finished_eb = Some(st);
+                break;
+            }
+        }
+        let final_st = finished_eb.expect("EvenBid must finish into Task::Search under t1_batch");
+        assert!(
+            max_eb_deferred <= 1,
+            "at most 1 Req::EvenBidValue may ever be deferred per EvenBid task, saw {max_eb_deferred}"
+        );
+        let eb_vals = eval.eb_values.load(Relaxed);
+        assert!(
+            eb_vals <= 8,
+            "EvenBid binary search must evaluate <= 8 values (zero duplicates), got {eb_vals}"
+        );
+        let residual = lattice_even_bid(&eval.inner, &final_st.real_base(), eb_salt).unwrap();
+        assert_eq!(residual, 0, "EvenBid result under t1_batch must match lattice_even_bid");
+
+        // 2. `open_phase` with the same `t1_batch_override` must bypass `t1_batch` cleanly
+        //    (zero busy-spin and <= 8 value evals per opening).
+        let eval_open = CountingMoneyEval {
+            inner: MoneySlopeEval { bias_yellow: 0.20 },
+            eb_salt: 0,
+            eb_values: AtomicUsize::new(0),
+            total_values: AtomicUsize::new(0),
+        };
+        let opens = wk.open_phase(&eval_open, 4).unwrap();
+        assert_eq!(opens.len(), 4);
+        let tot_vals = eval_open.total_values.load(Relaxed);
+        assert!(
+            tot_vals <= 4 * 8,
+            "open_phase must evaluate <= 8 values per opening under t1_batch_override, got {tot_vals}"
         );
     }
 }
