@@ -4,6 +4,7 @@
 # Logs games to explorer/eval<g>.jsonl and raw output to explorer/eval<g>.log;
 # promotes $D/champion at > CHECK_GATE_MIN (default 0.50). Needs BIN and VP (cycle.sh passes them).
 # Optional: set WATER_MAPS=1 to evaluate on fresh seeded paired random maps with water (--water-maps),
+#           plus 50/50 standard 10x10 maps by default (EVAL_STD_MAP_FRAC=0.5 when WATER_MAPS=1; 0 otherwise),
 #           or RANDOM_MAPS=1 for water-free random maps (--random-maps).
 # Optional: set EVAL_BOOK=<path.bin> (built via build_eval_book.sh) to play fixed pre-screened openings
 # (leave EVAL_BOOK unset in live random-map cycles so 16-pair gates don't repeat book indices 0..15).
@@ -34,15 +35,23 @@ CP=${CHECK_PAIRS:-16}
 mkdir -p "$D/explorer"
 RANDOM_MAPS="${RANDOM_MAPS:-0}"
 WATER_MAPS="${WATER_MAPS:-0}"
+if [ "$WATER_MAPS" = 1 ]; then
+  EVAL_STD_MAP_FRAC="${EVAL_STD_MAP_FRAC:-0.5}"
+else
+  EVAL_STD_MAP_FRAC="${EVAL_STD_MAP_FRAC:-0}"
+fi
 OPEN_ARGS=(--opening-turns 2 --even-bid)
 if [ "$WATER_MAPS" = 1 ]; then
   OPEN_ARGS+=(--water-maps)
 elif [ "$RANDOM_MAPS" = 1 ]; then
   OPEN_ARGS+=(--random-maps)
 fi
+if awk -v f="$EVAL_STD_MAP_FRAC" 'BEGIN { exit !(f + 0 > 0) }'; then
+  OPEN_ARGS+=(--std-map-frac "$EVAL_STD_MAP_FRAC")
+fi
 CHUNK_PAIRS_EFF=${CHUNK_PAIRS:-16}
 if [ -n "${EVAL_BOOK:-}" ] && [ -f "$EVAL_BOOK" ]; then
-  # Omit --opening-turns / --even-bid / --random-maps / --water-maps so steps-match uses the pre-screened book verbatim.
+  # Omit --opening-turns / --even-bid / --random-maps / --water-maps / --std-map-frac so steps-match uses the pre-screened book verbatim.
   OPEN_ARGS=(--openings "$EVAL_BOOK")
   if [ "$CP" -gt "$CHUNK_PAIRS_EFF" ]; then CHUNK_PAIRS_EFF=$CP; fi
 fi

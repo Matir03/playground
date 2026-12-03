@@ -69,7 +69,9 @@ use crate::lattice::{
 use crate::lattice_ort::eval_lview_v2_opt;
 use crate::lattice_ui::{board_hex, post_position, turn_label};
 use crate::lview::{decl_features_ver, decl_state, net_slot, node_features_ver, push_features};
-use crate::map::{generate_random_map, DEFAULT_GRAVEYARD_BB, NUM_CELLS};
+use crate::map::{
+    generate_random_map, pick_standard_map, DEFAULT_GRAVEYARD_BB, NUM_CELLS, STANDARD_MAPS,
+};
 use crate::steps::{Stage, StepState, View, MAX_ACTIVE, N_SCALARS};
 use crate::stepsp::{
     encode_record, even_bid_target, outcome_code, with_money_bid, EVEN_BID_MAX, OUTCOME_AT,
@@ -531,6 +533,9 @@ pub struct GenConfig {
     /// Conditional probability (`0.0..=1.0`, default `0.0`) that a randomly generated map
     /// includes water tiles (`with_water = true`). Requires `random_map_frac > 0.0` when nonzero.
     pub water_frac: f64,
+    /// Probability (`0.0..=1.0`, default `0.0`) that a newly started game draws uniformly from
+    /// the 10 standard 10×10 maps ([`STANDARD_MAPS`]) instead of random/default maps.
+    pub std_map_frac: f64,
 }
 
 impl GenConfig {
@@ -2358,8 +2363,15 @@ impl Worker<'_> {
     /// A new game's start position with handicap `h`; with `random_start_parity`, half of them start at turn 1
     /// (the game one turn shorter), so turns left no longer tells which seat moves.
     fn start_state(&mut self, h: i16, salt: u64) -> StepState {
-        let mut s = if self.cfg.random_map_frac > 0.0
-            && self.rng.gen::<f64>() < self.cfg.random_map_frac
+        let mut s = if !STANDARD_MAPS.is_empty()
+            && self.cfg.std_map_frac > 0.0
+            && (self.cfg.std_map_frac >= 1.0 || self.rng.gen::<f64>() < self.cfg.std_map_frac)
+        {
+            let m = pick_standard_map(&mut self.rng);
+            MinionsState::with_map_and_bid(h, m.graveyards, m.water)
+        } else if self.cfg.random_map_frac > 0.0
+            && (self.cfg.random_map_frac >= 1.0
+                || self.rng.gen::<f64>() < self.cfg.random_map_frac)
         {
             let with_water = self.cfg.water_frac > 0.0
                 && (self.cfg.water_frac >= 1.0 || self.rng.gen::<f64>() < self.cfg.water_frac);
@@ -6952,6 +6964,11 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         cfg.water_frac == 0.0 || cfg.random_map_frac > 0.0,
         "lattice-gen: --water-frac > 0 requires --random-map-frac > 0"
     );
+    ensure!(
+        cfg.std_map_frac.is_finite() && (0.0..=1.0).contains(&cfg.std_map_frac),
+        "lattice-gen: --std-map-frac must be in [0, 1], got {}",
+        cfg.std_map_frac
+    );
     if env::var("STEPS_EXACT_DUP").is_ok() {
         let _ = crate::steps::EXACT_DUP.set(Default::default());
     }
@@ -8281,7 +8298,7 @@ mod tests {
     use crate::lattice_ort::{eval_lview_v2, eval_lview_v2_opt, set_probe_lview_v2};
     use crate::lattice_ui::board_hex;
     use crate::lview::LV_SPAWN_SKIP;
-    use crate::map::{generate_random_map, DEFAULT_GRAVEYARD_BB, NUM_CELLS};
+    use crate::map::{generate_random_map, DEFAULT_GRAVEYARD_BB, NUM_CELLS, STANDARD_MAPS};
     use crate::selfplay::random_opening;
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
@@ -8461,6 +8478,7 @@ mod tests {
             kth_own: false,
             random_map_frac: 0.0,
             water_frac: 0.0,
+            std_map_frac: 0.0,
         }
     }
 
@@ -12541,6 +12559,39 @@ mod tests {
         for salt in 1..=10u64 {
             let st = wk.start_state(3, salt);
             assert_ne!(st.real_base().water, 0);
+        }
+    }
+
+    #[test]
+    fn worker_start_state_respects_std_map_frac() {
+        let dir = tempdir().unwrap();
+        let mut cfg = base_cfg(dir.path().to_path_buf());
+        cfg.std_map_frac = 1.0;
+        let c = GenCounters::default();
+        let t1_dir = dir.path().join("t1");
+        let t2_dir = dir.path().join("t2");
+        let mut wk = make_worker(&cfg, 11, true, 0, &t1_dir, &t2_dir, &c);
+        if STANDARD_MAPS.is_empty() {
+            // On 7x7, std_map_frac falls through cleanly to default/random.
+            let st = wk.start_state(3, 1);
+            assert_eq!(st.real_base().graveyards, DEFAULT_GRAVEYARD_BB);
+            assert_eq!(st.real_base().water, 0);
+        } else {
+            let mut seen_ids = HashSet::new();
+            for salt in 1..=80u64 {
+                let st = wk.start_state(3, salt);
+                let real = st.real_base();
+                let matched = STANDARD_MAPS
+                    .iter()
+                    .find(|m| m.graveyards == real.graveyards && m.water == real.water)
+                    .expect("std_map_frac=1.0 must only produce standard maps");
+                seen_ids.insert(matched.id);
+            }
+            assert!(
+                seen_ids.len() >= 8,
+                "expected broad coverage of standard maps, got {}",
+                seen_ids.len()
+            );
         }
     }
 }

@@ -26,8 +26,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
 
-use anyhow::{anyhow, bail, Error, Result};
+use anyhow::{anyhow, bail, ensure, Error, Result};
 use playground_core::{Game, Outcome};
+use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde_json::{json, Value};
@@ -38,7 +39,7 @@ use crate::game::{Minions, MinionsState, BID_MAX, BID_MIN};
 use crate::latgen::{lattice_bid_on_map, pick_ordinal};
 use crate::lattice::{ExpandReq, Kind, Lattice, LatticeEval, Need};
 use crate::lattice_ui::board_hex;
-use crate::map::{generate_random_map, DEFAULT_GRAVEYARD_BB};
+use crate::map::{generate_random_map, StandardMap, DEFAULT_GRAVEYARD_BB, STANDARD_MAPS};
 use crate::selfplay::random_opening_on_map;
 use crate::steps::{Stage, StepState, View, MAX_ACTIVE, N_SCALARS};
 use crate::tier1::T1Params;
@@ -2236,6 +2237,86 @@ enum MatchStart {
     BidOnMap { graveyards: Bb, water: Bb },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PairMapSpec {
+    Default,
+    Random { with_water: bool },
+    Standard(&'static StandardMap),
+}
+
+impl PairMapSpec {
+    fn label(&self) -> String {
+        match self {
+            Self::Default => "default".to_string(),
+            Self::Random { .. } => "random".to_string(),
+            Self::Standard(m) => format!("std:{}", m.id),
+        }
+    }
+}
+
+fn map_label_for_state(s: &MinionsState) -> String {
+    if let Some(m) = STANDARD_MAPS
+        .iter()
+        .find(|m| m.graveyards == s.graveyards && m.water == s.water)
+    {
+        format!("std:{}", m.id)
+    } else if s.graveyards == DEFAULT_GRAVEYARD_BB && s.water == 0 {
+        "default".to_string()
+    } else {
+        "random".to_string()
+    }
+}
+
+/// Build a stratified map assignment for `pairs` match pairs:
+/// computes `n_std = floor(pairs * f) + Bern(fract(pairs * f))` (when `STANDARD_MAPS` is non-empty),
+/// draws `n_std` maps from shuffled standard-map decks without replacement, fills the remaining
+/// `pairs - n_std` slots with random/default maps, and shuffles pair order across `0..pairs`.
+fn plan_pair_maps(
+    pairs: usize,
+    random_maps: bool,
+    water_maps: bool,
+    std_map_frac: f64,
+    rng: &mut impl Rng,
+) -> Vec<PairMapSpec> {
+    if pairs == 0 {
+        return Vec::new();
+    }
+    let fallback = if water_maps {
+        PairMapSpec::Random { with_water: true }
+    } else if random_maps {
+        PairMapSpec::Random { with_water: false }
+    } else {
+        PairMapSpec::Default
+    };
+    let n_std = if std_map_frac > 0.0 && !STANDARD_MAPS.is_empty() {
+        let exact = (pairs as f64) * std_map_frac;
+        let base = (exact.floor() as usize).min(pairs);
+        let frac = exact - (base as f64);
+        let extra = usize::from(base < pairs && frac > 0.0 && rng.gen::<f64>() < frac);
+        (base + extra).min(pairs)
+    } else {
+        0
+    };
+    if n_std == 0 {
+        return vec![fallback; pairs];
+    }
+    let mut plan = Vec::with_capacity(pairs);
+    let mut deck: Vec<&'static StandardMap> = Vec::new();
+    for _ in 0..n_std {
+        if deck.is_empty() {
+            deck.extend(STANDARD_MAPS.iter());
+            deck.shuffle(rng);
+        }
+        plan.push(PairMapSpec::Standard(deck.pop().unwrap()));
+    }
+    for _ in n_std..pairs {
+        plan.push(fallback);
+    }
+    plan.shuffle(rng);
+    plan
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_match_start(
     a: &Player,
     b: &Player,
@@ -2243,22 +2324,22 @@ fn build_match_start(
     handicap: i16,
     opening_max: u32,
     opening_decay: f32,
-    random_maps: bool,
-    water_maps: bool,
+    map_spec: PairMapSpec,
     fixed: Option<&[MinionsState]>,
     i: usize,
     rng: &mut ChaCha8Rng,
-) -> (MatchStart, u64) {
+) -> (MatchStart, u64, String) {
     if let Some(fixed) = fixed {
-        return (MatchStart::State(fixed[i % fixed.len()].clone()), rng.gen());
+        let s = fixed[i % fixed.len()].clone();
+        let label = map_label_for_state(&s);
+        return (MatchStart::State(s), rng.gen(), label);
     }
-    let (gy, water) = if water_maps {
-        generate_random_map(rng, true)
-    } else if random_maps {
-        generate_random_map(rng, false)
-    } else {
-        (DEFAULT_GRAVEYARD_BB, 0)
+    let (gy, water) = match map_spec {
+        PairMapSpec::Standard(m) => (m.graveyards, m.water),
+        PairMapSpec::Random { with_water } => generate_random_map(rng, with_water),
+        PairMapSpec::Default => (DEFAULT_GRAVEYARD_BB, 0),
     };
+    let label = map_spec.label();
     let start = if opening_turns > 0 {
         let s = match a.lattice.as_ref().or(b.lattice.as_ref()) {
             // Both sides' nets in turn, so neither picks every opening.
@@ -2284,7 +2365,7 @@ fn build_match_start(
             water,
         }
     };
-    (start, rng.gen())
+    (start, rng.gen(), label)
 }
 
 fn resolve_match_start(
@@ -2379,9 +2460,14 @@ pub fn play_match(
     opening_decay: f32,
     random_maps: bool,
     water_maps: bool,
+    std_map_frac: f64,
     seed: u64,
     threads: usize,
 ) -> Result<(f64, [u32; 3])> {
+    ensure!(
+        std_map_frac.is_finite() && (0.0..=1.0).contains(&std_map_frac),
+        "steps-match: --std-map-frac must be in [0, 1], got {std_map_frac}"
+    );
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     // MATCH_MONEY_JITTER=J (user 2026-11-13: randomize the cash too): each pair's even bid is moved by a uniform
     // integer in [-J, J] dollars (the same for both seat orders, so the pair stays balanced).
@@ -2399,24 +2485,52 @@ pub fn play_match(
     // keeps the pairs.
     let unpaired = env::var("MATCH_NET_UNPAIRED").is_ok_and(|v| v == "1") && !a.solver && !b.solver;
     let fixed = MATCH_STARTS.get().map(Vec::as_slice);
-    let mut mk_start = |i: usize| -> (MatchStart, u64) {
-        build_match_start(
-            a,
-            b,
-            opening_turns,
-            handicap,
-            opening_max,
-            opening_decay,
-            random_maps,
-            water_maps,
-            fixed,
-            i,
-            &mut rng,
-        )
+    let plan1 = if fixed.is_none() {
+        plan_pair_maps(pairs, random_maps, water_maps, std_map_frac, &mut rng)
+    } else {
+        vec![PairMapSpec::Default; pairs]
     };
-    let starts: Vec<(MatchStart, u64)> = (0..pairs).map(&mut mk_start).collect();
-    let starts2: Vec<(MatchStart, u64)> =
-        if unpaired { (pairs..2 * pairs).map(&mut mk_start).collect() } else { Vec::new() };
+    let starts: Vec<(MatchStart, u64, String)> = (0..pairs)
+        .map(|i| {
+            build_match_start(
+                a,
+                b,
+                opening_turns,
+                handicap,
+                opening_max,
+                opening_decay,
+                plan1[i],
+                fixed,
+                i,
+                &mut rng,
+            )
+        })
+        .collect();
+    let starts2: Vec<(MatchStart, u64, String)> = if unpaired {
+        let plan2 = if fixed.is_none() {
+            plan_pair_maps(pairs, random_maps, water_maps, std_map_frac, &mut rng)
+        } else {
+            vec![PairMapSpec::Default; pairs]
+        };
+        (0..pairs)
+            .map(|i| {
+                build_match_start(
+                    a,
+                    b,
+                    opening_turns,
+                    handicap,
+                    opening_max,
+                    opening_decay,
+                    plan2[i],
+                    fixed,
+                    pairs + i,
+                    &mut rng,
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let bids_log: Mutex<Vec<i16>> = Mutex::new(Vec::new());
     // Per-pair cached bid so paired games (`!unpaired`) compute `even_bid` / `player_bid_on_map` once, not twice.
     let pair_bids: Vec<Mutex<Option<i16>>> = (0..pairs).map(|_| Mutex::new(None)).collect();
@@ -2429,7 +2543,7 @@ pub fn play_match(
     let pair_outcomes: Mutex<Vec<[Option<Outcome>; 2]>> = Mutex::new(vec![[None, None]; pairs]);
     let err: Mutex<Option<Error>> = Mutex::new(None);
     let run_game = |i: usize, a_first: bool| -> Result<Outcome> {
-        let (start, salt) = if unpaired && !a_first {
+        let (start, salt, map_label) = if unpaired && !a_first {
             &starts2[i]
         } else {
             &starts[i]
@@ -2503,6 +2617,7 @@ pub fn play_match(
             let line = json!({
                 "pair": i,
                 "a_first": a_first,
+                "map": map_label,
                 "a": g.1,
                 "b": g.2,
                 "winner": real.winner,
@@ -2561,27 +2676,43 @@ pub fn play_match(
     }
     let mut wdl = [0u32; 3];
     let mut score = 0f64;
+    let (mut std_score, mut std_games) = (0f64, 0u32);
+    let (mut rand_score, mut rand_games) = (0f64, 0u32);
     let (mut first_wins, mut split_pairs) = (0u32, 0u32);
-    for slot in pair_outcomes.into_inner().unwrap() {
+    for (i, slot) in pair_outcomes.into_inner().unwrap().into_iter().enumerate() {
         let res = [slot[0].expect("game 1 outcome"), slot[1].expect("game 2 outcome")];
         let mut pair_a = 0;
         for (k, r) in res.iter().enumerate() {
             let a_first = k == 0;
+            let label = if unpaired && !a_first {
+                starts2[i].2.as_str()
+            } else {
+                starts[i].2.as_str()
+            };
             first_wins += u32::from(*r == Outcome::FirstWins);
-            match r {
+            let g_score = match r {
                 Outcome::FirstWins | Outcome::SecondWins => {
                     if (*r == Outcome::FirstWins) == a_first {
                         wdl[0] += 1;
                         pair_a += 1;
-                        score += 1.0;
+                        1.0
                     } else {
                         wdl[1] += 1;
+                        0.0
                     }
                 }
                 _ => {
                     wdl[2] += 1;
-                    score += 0.5;
+                    0.5
                 }
+            };
+            score += g_score;
+            if label.starts_with("std:") {
+                std_score += g_score;
+                std_games += 1;
+            } else if label == "random" {
+                rand_score += g_score;
+                rand_games += 1;
             }
         }
         if pair_a == 1 {
@@ -2592,6 +2723,19 @@ pub fn play_match(
         "first seat won {first_wins} of {} games; {split_pairs} of {pairs} pairs split 1-1 by seat",
         2 * pairs
     );
+    if std_games > 0 || (std_map_frac > 0.0 && rand_games > 0) {
+        let std_avg = if std_games > 0 {
+            std_score / std_games as f64
+        } else {
+            0.0
+        };
+        let rand_avg = if rand_games > 0 {
+            rand_score / rand_games as f64
+        } else {
+            0.0
+        };
+        eprintln!("  maps: std {std_avg:.3} ({std_games}g) / rand {rand_avg:.3} ({rand_games}g)");
+    }
     let mut bl = bids_log.into_inner().unwrap();
     if !bl.is_empty() {
         bl.sort_unstable();
@@ -3024,6 +3168,8 @@ pub fn print_search_tree(
 
 #[cfg(test)]
 mod rmap_match_tests {
+    #[cfg(feature = "board10")]
+    use std::collections::HashMap;
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
 
@@ -3032,11 +3178,14 @@ mod rmap_match_tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{
-        build_match_start, resolve_match_start, LatticePlay, MatchStart, Player,
+        build_match_start, plan_pair_maps, play_match, resolve_match_start, LatticePlay,
+        MatchStart, PairMapSpec, Player,
     };
     use crate::bfs::{Evaluator, Params};
     use crate::bitboard::{cells, Bb};
     use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, ValueOut};
+    #[cfg(feature = "board10")]
+    use crate::map::STANDARD_MAPS;
     use crate::map::DEFAULT_GRAVEYARD_BB;
     use crate::steps::{StepState, View};
     use crate::tier1::T1Params;
@@ -3130,19 +3279,19 @@ mod rmap_match_tests {
             let mut saw_non_default = 0usize;
             let mut distinct_bids = HashSet::new();
             for i in 0..12 {
-                let (start, salt) = build_match_start(
+                let (start, salt, label) = build_match_start(
                     &a,
                     &b,
                     0, // opening_turns == 0
                     3,
                     0, // opening_max == 0 -> Turn-0 bidding!
                     1.0,
-                    true,  // random_maps == true
-                    false, // water_maps == false
+                    PairMapSpec::Random { with_water: false },
                     None,
                     i,
                     &mut rng,
                 );
+                assert_eq!(label, "random");
                 let MatchStart::BidOnMap { graveyards, water } = start else {
                     panic!("opening_turns==0 && opening_max==0 must produce BidOnMap, not skip Turn-0 bid");
                 };
@@ -3190,19 +3339,19 @@ mod rmap_match_tests {
 
         let mut maps = HashSet::new();
         for i in 0..8 {
-            let (start, salt) = build_match_start(
+            let (start, salt, label) = build_match_start(
                 &a,
                 &b,
                 2, // opening_turns == 2 (live gate mode)
                 3,
                 22,
                 1.0884,
-                true,  // random_maps == true
-                false, // water_maps == false
+                PairMapSpec::Random { with_water: false },
                 None,
                 i,
                 &mut rng,
             );
+            assert_eq!(label, "random");
             let MatchStart::State(ref opened) = start else {
                 panic!("opening_turns > 0 must yield MatchStart::State");
             };
@@ -3233,20 +3382,22 @@ mod rmap_match_tests {
         let mut rng = ChaCha8Rng::seed_from_u64(9090);
 
         // 1. Turn-0 bidding with both random_maps=true and water_maps=true (water_maps takes precedence).
-        for i in 0..6 {
-            let (start, salt) = build_match_start(
+        let plan_t0 = plan_pair_maps(6, true, true, 0.0, &mut rng);
+        for (i, &spec) in plan_t0.iter().enumerate() {
+            assert_eq!(spec, PairMapSpec::Random { with_water: true });
+            let (start, salt, label) = build_match_start(
                 &a,
                 &b,
                 0,
                 3,
                 0,
                 1.0,
-                true, // random_maps == true
-                true, // water_maps == true (must NOT conflict; takes precedence!)
+                spec,
                 None,
                 i,
                 &mut rng,
             );
+            assert_eq!(label, "random");
             let MatchStart::BidOnMap { graveyards, water } = start else {
                 panic!("expected BidOnMap");
             };
@@ -3269,20 +3420,22 @@ mod rmap_match_tests {
         }
 
         // 2. Turn-2 even-bid opening with water_maps=true and random_maps=false.
-        for i in 0..6 {
-            let (start, salt) = build_match_start(
+        let plan_t2 = plan_pair_maps(6, false, true, 0.0, &mut rng);
+        for (i, &spec) in plan_t2.iter().enumerate() {
+            assert_eq!(spec, PairMapSpec::Random { with_water: true });
+            let (start, salt, label) = build_match_start(
                 &a,
                 &b,
                 2,
                 3,
                 22,
                 1.0884,
-                false,
-                true,
+                spec,
                 None,
                 i,
                 &mut rng,
             );
+            assert_eq!(label, "random");
             let MatchStart::State(ref opened) = start else {
                 panic!("expected MatchStart::State");
             };
@@ -3301,5 +3454,123 @@ mod rmap_match_tests {
             assert_eq!(g1, g2);
             assert_eq!(g1.water, opened.water);
         }
+    }
+
+    #[test]
+    fn play_match_rejects_invalid_std_map_frac() {
+        let a = make_player(true);
+        let b = make_player(true);
+        for bad in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
+            let res = play_match(&a, &b, 1, 2, 3, true, 0, 1.0, false, true, bad, 1, 1);
+            assert!(res.is_err(), "expected error for std_map_frac={bad}");
+        }
+    }
+
+    #[cfg(feature = "board10")]
+    #[test]
+    fn steps_match_stratified_standard_map_plan_and_pairing() {
+        let mut rng = ChaCha8Rng::seed_from_u64(2026_1203);
+
+        // pairs=16, f=0.5 -> exact 8 distinct standard maps + 8 random water maps across many seeds.
+        for seed in 0..32u64 {
+            let mut r = ChaCha8Rng::seed_from_u64(seed);
+            let plan = plan_pair_maps(16, false, true, 0.5, &mut r);
+            assert_eq!(plan.len(), 16);
+            let mut std_ids = HashSet::new();
+            let mut n_std = 0usize;
+            let mut n_rand = 0usize;
+            for spec in plan {
+                match spec {
+                    PairMapSpec::Standard(m) => {
+                        n_std += 1;
+                        std_ids.insert(m.id);
+                    }
+                    PairMapSpec::Random { with_water: true } => n_rand += 1,
+                    other => panic!("unexpected spec {other:?}"),
+                }
+            }
+            assert_eq!(n_std, 8, "seed {seed}: expected exact 8 std pairs");
+            assert_eq!(n_rand, 8, "seed {seed}: expected exact 8 rand pairs");
+            assert_eq!(std_ids.len(), 8, "seed {seed}: 8 std pairs must be 8 distinct maps");
+        }
+
+        // pairs=2, f=0.5 -> exact 1 std + 1 rand; pairs=14, f=0.5 -> exact 7 distinct std + 7 rand.
+        for &(pairs, want_std) in &[(2usize, 1usize), (14, 7)] {
+            let plan = plan_pair_maps(pairs, false, true, 0.5, &mut rng);
+            let std_ids: HashSet<&str> = plan
+                .iter()
+                .filter_map(|s| match s {
+                    PairMapSpec::Standard(m) => Some(m.id),
+                    _ => None,
+                })
+                .collect();
+            let n_std = plan
+                .iter()
+                .filter(|s| matches!(s, PairMapSpec::Standard(_)))
+                .count();
+            assert_eq!(n_std, want_std);
+            assert_eq!(std_ids.len(), want_std);
+        }
+
+        // pairs=16, f=1.0 -> all 10 standard maps at least once + 6 distinct from the second deck.
+        let plan_full = plan_pair_maps(16, false, true, 1.0, &mut rng);
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for spec in plan_full {
+            let PairMapSpec::Standard(m) = spec else {
+                panic!("f=1.0 must produce only standard maps");
+            };
+            *counts.entry(m.id).or_default() += 1;
+        }
+        assert_eq!(counts.len(), STANDARD_MAPS.len(), "all 10 maps must appear");
+        assert!(counts.values().all(|&c| c == 1 || c == 2));
+        assert_eq!(counts.values().filter(|&&c| c == 2).count(), 6);
+
+        // Paired map identity across both seat orders on a 50/50 Turn-2 even-bid match.
+        let a = make_player(true);
+        let b = make_player(true);
+        let plan = plan_pair_maps(16, false, true, 0.5, &mut rng);
+        for (i, &spec) in plan.iter().enumerate() {
+            let (start, salt, label) =
+                build_match_start(&a, &b, 2, 3, 22, 1.0884, spec, None, i, &mut rng);
+            let MatchStart::State(ref opened) = start else {
+                panic!("expected MatchStart::State");
+            };
+            match spec {
+                PairMapSpec::Standard(m) => {
+                    assert_eq!(label, format!("std:{}", m.id));
+                    assert_eq!(opened.graveyards, m.graveyards);
+                    assert_eq!(opened.water, m.water);
+                }
+                PairMapSpec::Random { with_water: true } => {
+                    assert_eq!(label, "random");
+                    assert_ne!(opened.water, 0);
+                }
+                other => panic!("unexpected spec {other:?}"),
+            }
+            let pair_slot = Mutex::new(None);
+            let bids_log = Mutex::new(Vec::new());
+            let g1 = resolve_match_start(
+                &start, salt, &a, &b, 2, true, 0, false, true, &pair_slot, &bids_log,
+            )
+            .unwrap();
+            let g2 = resolve_match_start(
+                &start, salt, &a, &b, 2, true, 0, false, false, &pair_slot, &bids_log,
+            )
+            .unwrap();
+            assert_eq!(g1, g2, "pair {i}: both seat orders must share exact map, opening, and bid");
+            assert_eq!(g1.graveyards, opened.graveyards);
+            assert_eq!(g1.water, opened.water);
+        }
+    }
+
+    #[cfg(not(feature = "board10"))]
+    #[test]
+    fn steps_match_std_map_frac_falls_back_cleanly_on_board7() {
+        let mut rng = ChaCha8Rng::seed_from_u64(7007);
+        let plan = plan_pair_maps(8, false, true, 0.5, &mut rng);
+        assert_eq!(plan.len(), 8);
+        assert!(plan
+            .iter()
+            .all(|&s| s == PairMapSpec::Random { with_water: true }));
     }
 }

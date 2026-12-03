@@ -7,6 +7,7 @@
 # Needs BIN and VP (cycle.sh passes them); promotes at GATE_MIN (0.50) and
 # resets the chain at RESET_MIN (0 = off).
 # Optional: set WATER_MAPS=1 to evaluate on fresh seeded paired random maps with water (--water-maps),
+#           plus 50/50 standard 10x10 maps by default (EVAL_STD_MAP_FRAC=0.5 when WATER_MAPS=1; 0 otherwise),
 #           or RANDOM_MAPS=1 for water-free random maps (--random-maps).
 D=data/models/minions/board10
 S7=scripts/minions/lattice537
@@ -35,11 +36,19 @@ FP=${FEATURED_PAIRS:-2}
 GP=${GATE_PAIRS:-32}
 RANDOM_MAPS="${RANDOM_MAPS:-0}"
 WATER_MAPS="${WATER_MAPS:-0}"
+if [ "$WATER_MAPS" = 1 ]; then
+  EVAL_STD_MAP_FRAC="${EVAL_STD_MAP_FRAC:-0.5}"
+else
+  EVAL_STD_MAP_FRAC="${EVAL_STD_MAP_FRAC:-0}"
+fi
 OPEN_ARGS=(--opening-turns 2 --even-bid)
 if [ "$WATER_MAPS" = 1 ]; then
   OPEN_ARGS+=(--water-maps)
 elif [ "$RANDOM_MAPS" = 1 ]; then
   OPEN_ARGS+=(--random-maps)
+fi
+if awk -v f="$EVAL_STD_MAP_FRAC" 'BEGIN { exit !(f + 0 > 0) }'; then
+  OPEN_ARGS+=(--std-map-frac "$EVAL_STD_MAP_FRAC")
 fi
 mkdir -p "$D/explorer"
 t0=$(date +%s)

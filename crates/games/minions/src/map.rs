@@ -77,6 +77,253 @@ const NEAR_SPAWN_SEED_TARGET: usize = 2;
 #[cfg(feature = "board10")]
 const NEAR_SPAWN_SEED_TARGET: usize = 4;
 
+/// Target water tile range for `generate_random_map(..., true)`.
+#[cfg(not(feature = "board10"))]
+const WATER_COUNT_MIN: usize = 4;
+#[cfg(not(feature = "board10"))]
+const WATER_COUNT_MAX: usize = 10;
+#[cfg(feature = "board10")]
+const WATER_COUNT_MIN: usize = 10;
+#[cfg(feature = "board10")]
+const WATER_COUNT_MAX: usize = 22;
+
+/// Probability of using clustered symmetric blob growth (vs scattered symmetric fill) for water.
+const WATER_CLUSTERED_PROB: f64 = 0.85;
+
+/// A named standard Minions board map (`graveyards` and `water` bitboards).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StandardMap {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub graveyards: Bb,
+    pub water: Bb,
+}
+
+#[cfg(feature = "board10")]
+const fn parse_standard_map(id: &'static str, name: &'static str, ascii: &str) -> StandardMap {
+    let bytes = ascii.as_bytes();
+    let mut graveyards: Bb = 0;
+    let mut water: Bb = 0;
+    let mut cell = 0usize;
+    let mut p = 0usize;
+    while p < bytes.len() {
+        match bytes[p] {
+            b' ' | b'\n' | b'\r' | b'\t' => {}
+            b'g' => {
+                assert!(cell < NUM_CELLS, "standard map has more than NUM_CELLS tiles");
+                graveyards |= 1u128 << cell;
+                cell += 1;
+            }
+            b'w' | b'W' => {
+                assert!(cell < NUM_CELLS, "standard map has more than NUM_CELLS tiles");
+                water |= 1u128 << cell;
+                cell += 1;
+            }
+            b'.' | b's' | b't' | b'z' | b'm' | b'a' | b'A' | b'e' | b'E' | b'f' | b'F' => {
+                assert!(cell < NUM_CELLS, "standard map has more than NUM_CELLS tiles");
+                cell += 1;
+            }
+            _ => panic!("unexpected tile character in standard map ASCII"),
+        }
+        p += 1;
+    }
+    assert!(cell == NUM_CELLS, "standard map must contain exactly NUM_CELLS tiles");
+    StandardMap {
+        id,
+        name,
+        graveyards,
+        water,
+    }
+}
+
+/// The 10 official 10×10 Minions maps (6 basic + 4 advanced), parsed verbatim at compile time
+/// from upstream `BoardMaps.scala` (`s`/`t`/`z`/`a`/`A`/`e`/`E`/`f`/`F` stripped to Ground;
+/// `g` -> graveyard; `w`/`W` -> water).
+#[cfg(feature = "board10")]
+pub const STANDARD_MAPS: [StandardMap; 10] = [
+    parse_standard_map(
+        "midnight_lake",
+        "Midnight Lake",
+        "
+ . g . w w . . . g .
+  . . . . . . . . . g
+   . . . . . . . . . .
+    g . . g . w w . . .
+     w . . . w w w . . .
+      . . . . w w . . . w
+       . g . . . . g . . w
+        . . . . . . . . . .
+         . . . g . . . . . g
+          . . . . . w g . . .
+",
+    ),
+    parse_standard_map(
+        "eternal_battlefield",
+        "Eternal Battlefield",
+        "
+ w w . g . . . . . g
+  w . . . . . g . . .
+   . . . . . . . . . .
+    . . . . . . . . g .
+     . g w . . . . . . .
+      w w g . . . . . . .
+       w . . . . . . . . g
+        . . . . g w . . . .
+         . g . . w g . . . w
+          . . . w w . . . w w
+",
+    ),
+    parse_standard_map(
+        "forbidden_isle",
+        "Forbidden Isle",
+        "
+ w w w w w w w w w w
+  w w . . g . w g . w
+   w g . . . . . . . w
+    w . . . . . . . . w
+     w . . g w . . . g w
+      w g . . . w g . . w
+       w . . . . . . . . w
+        w . . . . . . . g w
+         w . g w . g . . w w
+          w w w w w w w w w w
+",
+    ),
+    parse_standard_map(
+        "mega_puddles",
+        "MegaPuddles",
+        "
+ w . . w . . w . . w
+  . g . . w . . g . .
+   . . . . . w . . w .
+    w . . g . . w . . g
+     . w . . g . . w . .
+      . . w . . g . . w .
+       g . . w . . g . . w
+        . w . . w . . . . .
+         . . g . . w . . g .
+          w . . w . . w . . w
+",
+    ),
+    parse_standard_map(
+        "blackened_shores",
+        "Blackened Shores",
+        "
+ . . g . . . g . . .
+  w . . . . . . . . .
+   w . . . . . . . . .
+    w . . . . g . . . g
+     g w . . . . g . . .
+      w . . w w . . . . .
+       w g . . w . . . . .
+        w . w . . . . . . g
+         . . . g . w . . . .
+          . . w w w g w w w .
+",
+    ),
+    parse_standard_map(
+        "river_styx",
+        "River Styx",
+        "
+ . . . . w w . . g .
+  . g . . w . . . . .
+   . . . g . . . . . .
+    . . . . . . . w . .
+     . . w w . . g w g .
+      . g w g . . w w . .
+       . . w . . . . . . .
+        . . . . . . g . . .
+         . . . . . w . . g .
+          . g . . w w . . . .
+",
+    ),
+    parse_standard_map(
+        "sorcerers_lair",
+        "Sorcerer's Lair",
+        "
+ s w . . . g . . w w
+  w . . . . w . g . w
+   g . . . w . . . g .
+    . . . . . . . . . .
+     w . g . s . . . w g
+      . . w . . s . w . .
+       . . . . . . . . . .
+        g . . . w g . . . .
+         . w . . . . . . . w
+          w . g . . w . g w s
+",
+    ),
+    parse_standard_map(
+        "chaos_diamond",
+        "Chaos Diamond",
+        "
+ . . . w . . . . g .
+  . g . . g . . t . w
+   w . . . . . . . w w
+    w . . w . . . w . .
+     . . . . g . . . g .
+      . g . . . g . . . .
+       . . w . . . w . . w
+        w w . . . . . . . w
+         w . t . . g . . g .
+          . g . . . . w . . .
+",
+    ),
+    parse_standard_map(
+        "apocalypse",
+        "Apocalypse",
+        "
+ . . g . . . . . g z
+  w . . . . . . . . .
+   w . . . g . . . . .
+    w . . . . . . . . .
+     . . w w . . g w . g
+      g . w g . . w w . .
+       . . . . . . . . . w
+        . . . . . g . . . w
+         . . . . . . . . . w
+          z g . . . . . g . .
+",
+    ),
+    parse_standard_map(
+        "treacherous_pathways",
+        "Treacherous Pathways",
+        "
+ . g . . . . . g . .
+  . . . . . . . a . .
+   . . f . g . . W a g
+    . . . . . . . . . .
+     g . . . . . . . . .
+      w e w w F . . g . .
+       . . . . w . . . . .
+        . . . . w . . f . .
+         g A . . e . . . . g
+          E g . . w g . . . .
+",
+    ),
+];
+
+/// Empty standard map list on 7×7 builds (`STANDARD_MAPS` is 10×10 `board10` only).
+#[cfg(not(feature = "board10"))]
+pub const STANDARD_MAPS: [StandardMap; 0] = [];
+
+/// Look up a standard map by its stable snake_case `id`.
+pub fn standard_map_by_id(id: &str) -> Option<&'static StandardMap> {
+    STANDARD_MAPS.iter().find(|m| m.id == id)
+}
+
+/// Sample a standard map uniformly at random (10×10 `board10` only).
+#[cfg(feature = "board10")]
+pub fn pick_standard_map(rng: &mut impl Rng) -> &'static StandardMap {
+    &STANDARD_MAPS[rng.gen_range(0..STANDARD_MAPS.len())]
+}
+
+/// Stub for 7×7 builds where [`STANDARD_MAPS`] is empty.
+#[cfg(not(feature = "board10"))]
+pub fn pick_standard_map(_rng: &mut impl Rng) -> &'static StandardMap {
+    panic!("pick_standard_map is only available with the `board10` feature")
+}
+
 /// Necromancer start cells: `b1` for the first player, `f5` for the second —
 /// each a full hex in from its corner, so all six neighbours exist for the
 /// opening zombies.
@@ -402,6 +649,69 @@ fn fill_symmetric(
     }
 }
 
+fn fill_water_clustered(
+    water: &mut Bb,
+    target_count: usize,
+    sym: impl Fn(u8) -> u8,
+    forbidden: Bb,
+    rng: &mut impl Rng,
+) {
+    let mut all_cells: [u8; NUM_CELLS] = array::from_fn(|i| i as u8);
+    let mut max_blobs = 16usize;
+    while (water.count_ones() as usize) < target_count && max_blobs > 0 {
+        max_blobs -= 1;
+        all_cells.shuffle(rng);
+        let mut seed_pair: Bb = 0;
+        let mut blob: Bb = 0;
+        for &h in &all_cells {
+            let partner = sym(h);
+            let pair = bit(h) | bit(partner);
+            if pair & (forbidden | *water) != 0 {
+                continue;
+            }
+            if (*water | pair).count_ones() as usize > target_count {
+                continue;
+            }
+            seed_pair = pair;
+            blob = bit(h);
+            break;
+        }
+        if seed_pair == 0 {
+            break;
+        }
+        *water |= seed_pair;
+
+        let steps = rng.gen_range(2..=4usize);
+        for _ in 0..steps {
+            if (water.count_ones() as usize) >= target_count {
+                break;
+            }
+            let frontier = dilate(blob) & !(forbidden | *water);
+            if frontier == 0 {
+                break;
+            }
+            let mut cands: Vec<u8> = cells(frontier)
+                .filter(|&h| {
+                    let partner = sym(h);
+                    let pair = bit(h) | bit(partner);
+                    pair & (forbidden | *water) == 0
+                        && (*water | pair).count_ones() as usize <= target_count
+                })
+                .collect();
+            if cands.is_empty() {
+                break;
+            }
+            let h = cands.swap_remove(rng.gen_range(0..cands.len()));
+            let partner = sym(h);
+            *water |= bit(h) | bit(partner);
+            blob |= bit(h);
+        }
+    }
+    if (water.count_ones() as usize) < target_count {
+        fill_symmetric(water, target_count, sym, forbidden, rng, false);
+    }
+}
+
 fn trim_to_count(target: &mut Bb, count: usize, sym: impl Fn(u8) -> u8, rng: &mut impl Rng) {
     while target.count_ones() as usize > count {
         let items: Vec<u8> = cells(*target).collect();
@@ -430,10 +740,70 @@ fn reachable_without_water(start: u8, water: Bb) -> Bb {
     }
 }
 
+fn land_bfs_dist(start: u8, goal: u8, water: Bb) -> Option<u32> {
+    let pass = FULL & !water;
+    if !has(pass, start) || !has(pass, goal) {
+        return None;
+    }
+    let mut seen = bit(start);
+    let mut steps = 0u32;
+    while !has(seen, goal) {
+        let next = seen | (dilate(seen) & pass);
+        if next == seen {
+            return None;
+        }
+        seen = next;
+        steps += 1;
+    }
+    Some(steps)
+}
+
+/// Returns `true` if removing any single land hex splits the connected land graph into
+/// two or more components of size `>= 2` (a non-trivial 1-hex land bottleneck).
+fn has_nontrivial_land_bottleneck(water: Bb) -> bool {
+    let land = FULL & !water;
+    for v in cells(land) {
+        let nbs = dilate(bit(v)) & land;
+        if nbs.count_ones() <= 1 {
+            continue;
+        }
+        // Sound fast-path: if v's land neighbors are mutually connected among themselves,
+        // removing v cannot disconnect any path through v.
+        let mut nb_reach = bit(nbs.trailing_zeros() as u8);
+        loop {
+            let next = nb_reach | (dilate(nb_reach) & nbs);
+            if next == nb_reach {
+                break;
+            }
+            nb_reach = next;
+        }
+        if nb_reach == nbs {
+            continue;
+        }
+        let rem = land & !bit(v);
+        let blocked = water | bit(v);
+        let mut unvisited = rem;
+        let mut big_comps = 0u32;
+        while unvisited != 0 {
+            let s = unvisited.trailing_zeros() as u8;
+            let comp = reachable_without_water(s, blocked);
+            unvisited &= !comp;
+            if comp.count_ones() >= 2 {
+                big_comps += 1;
+                if big_comps >= 2 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn map_is_valid(
     graveyards: Bb,
     water: Bb,
     spawn_hexes: Bb,
+    near_spawn_bb: Bb,
     sym: impl Fn(u8) -> u8,
 ) -> bool {
     if graveyards.count_ones() as usize != NUM_GRAVEYARDS {
@@ -448,31 +818,33 @@ fn map_is_valid(
     if dilate(graveyards) & graveyards != 0 {
         return false;
     }
-    if (graveyards & dilate(spawn_hexes)).count_ones() < 2 {
+    if (graveyards & near_spawn_bb).count_ones() as usize != NEAR_SPAWN_SEED_TARGET {
         return false;
     }
     if water != 0 {
-        for &center in &NECRO_START {
-            let reach = reachable_without_water(center, water);
-            if graveyards & !reach != 0 {
-                return false;
-            }
+        let land = FULL & !water;
+        if reachable_without_water(NECRO_START[0], water) != land {
+            return false;
+        }
+        let Some(d_land) = land_bfs_dist(NECRO_START[0], NECRO_START[1], water) else {
+            return false;
+        };
+        if d_land > dist(NECRO_START[0], NECRO_START[1]) + 2 {
+            return false;
+        }
+        if has_nontrivial_land_bottleneck(water) {
+            return false;
         }
     }
     true
 }
 
-/// Generate a random symmetric map `(graveyards, water)` matching upstream
-/// `minions-python/minions/rules/maps.py`.
-///
-/// When `with_water == false` (Step 1), returns `(graveyards, 0)`.
-/// When `with_water == true` (Step 2 hook), also samples even water count via
-/// upstream `randrange(5, 11)` + odd `±1` clamp yielding `{4: 1/12, 6: 1/3, 8: 1/3, 10: 1/4}`
-/// and checks land connectivity from both necromancers to all graveyards.
-pub fn generate_random_map(rng: &mut impl Rng, with_water: bool) -> (Bb, Bb) {
+fn generate_random_map_with_attempts(rng: &mut impl Rng, with_water: bool) -> (Bb, Bb, usize) {
     let spawn_hexes = spawn_hexes_bb();
+    let near_spawn_bb = dilate(spawn_hexes) & !spawn_hexes;
+    let midfield_forbidden = spawn_hexes | near_spawn_bb;
     let yellow_near_spawn = yellow_near_spawn_list();
-    for _attempt in 0..=100 {
+    for attempt in 1..=200usize {
         let use_rot = rng.gen::<bool>();
         let sym = |c: u8| -> u8 {
             if use_rot {
@@ -491,29 +863,59 @@ pub fn generate_random_map(rng: &mut impl Rng, with_water: bool) -> (Bb, Bb) {
             }
             symmetric_add(&mut graveyards, h, sym, spawn_hexes, true);
         }
-        fill_symmetric(&mut graveyards, NUM_GRAVEYARDS, sym, spawn_hexes, rng, true);
+        if (graveyards & near_spawn_bb).count_ones() as usize != NEAR_SPAWN_SEED_TARGET {
+            continue;
+        }
+        fill_symmetric(
+            &mut graveyards,
+            NUM_GRAVEYARDS,
+            sym,
+            midfield_forbidden,
+            rng,
+            true,
+        );
+        if graveyards.count_ones() as usize != NUM_GRAVEYARDS {
+            continue;
+        }
 
         let mut water: Bb = 0;
         if with_water {
-            let mut water_count = rng.gen_range(5..11usize);
-            if water_count % 2 == 1 {
+            let mut water_count = rng.gen_range(WATER_COUNT_MIN..=WATER_COUNT_MAX);
+            if use_rot && water_count % 2 == 1 {
                 water_count = if rng.gen::<bool>() {
-                    water_count + 1
+                    (water_count + 1).min(WATER_COUNT_MAX)
                 } else {
-                    water_count - 1
+                    (water_count - 1).max(WATER_COUNT_MIN)
                 };
             }
-            water_count = water_count.clamp(4, 10);
             let forbidden_water = spawn_hexes | graveyards;
-            fill_symmetric(&mut water, water_count, sym, forbidden_water, rng, false);
+            if rng.gen::<f64>() < WATER_CLUSTERED_PROB {
+                fill_water_clustered(&mut water, water_count, sym, forbidden_water, rng);
+            } else {
+                fill_symmetric(&mut water, water_count, sym, forbidden_water, rng, false);
+            }
             trim_to_count(&mut water, water_count, sym, rng);
+            let wc = water.count_ones() as usize;
+            if !(WATER_COUNT_MIN..=WATER_COUNT_MAX).contains(&wc) {
+                continue;
+            }
         }
 
-        if map_is_valid(graveyards, water, spawn_hexes, sym) {
-            return (graveyards, water);
+        if map_is_valid(graveyards, water, spawn_hexes, near_spawn_bb, sym) {
+            return (graveyards, water, attempt);
         }
     }
-    panic!("could not generate a valid random map after 100 retries");
+    panic!("could not generate a valid random map after 200 retries");
+}
+
+/// Generate a non-pathological random symmetric map `(graveyards, water)`:
+/// - Exact `NEAR_SPAWN_SEED_TARGET` home graveyards (`4` on 10×10, `2` on 7×7) + remaining midfield graveyards.
+/// - When `with_water == true`, samples `W ∈ 10..=22` on 10×10 (`4..=10` on 7×7) with 85% clustered
+///   symmetric blob growth + 15% scattered symmetric fill, enforcing single connected land component,
+///   bounded Necromancer land detour (`<= dist + 2`), and zero non-trivial 1-hex land bottlenecks.
+pub fn generate_random_map(rng: &mut impl Rng, with_water: bool) -> (Bb, Bb) {
+    let (gy, water, _) = generate_random_map_with_attempts(rng, with_water);
+    (gy, water)
 }
 
 /// Generate a random symmetric graveyard bitboard with no water (Step 1 convenience helper).
@@ -525,8 +927,13 @@ pub fn generate_random_graveyards(rng: &mut impl Rng) -> Bb {
 mod rotation_tests {
     use std::collections::{HashMap, HashSet};
 
+    #[cfg(feature = "board10")]
+    use playground_core::Game;
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
+
+    #[cfg(feature = "board10")]
+    use crate::game::{Minions, MinionsState};
 
     use super::*;
 
@@ -660,9 +1067,10 @@ mod rotation_tests {
             assert_eq!(gy.count_ones() as usize, NUM_GRAVEYARDS);
             assert_eq!(gy & spawn, 0, "seed {seed}: graveyard on spawn hex");
             assert_eq!(dilate(gy) & gy, 0, "seed {seed}: adjacent graveyards");
-            assert!(
-                (gy & dilate(spawn)).count_ones() >= 2,
-                "seed {seed}: fewer than 2 near-spawn graveyards"
+            assert_eq!(
+                (gy & dilate(spawn)).count_ones() as usize,
+                NEAR_SPAWN_SEED_TARGET,
+                "seed {seed}: expected exact {NEAR_SPAWN_SEED_TARGET} near-spawn graveyards"
             );
             let is_rot = is_symmetric_bb(gy, |c| rot(c as usize) as u8);
             let is_refl = is_symmetric_bb(gy, |c| reflect_necro(c as usize) as u8);
@@ -682,21 +1090,274 @@ mod rotation_tests {
     }
 
     #[test]
-    fn generate_random_map_with_water_hook_valid() {
+    fn generate_random_map_with_water_500_seeds_non_pathological() {
         let spawn = spawn_hexes_bb();
-        for seed in 0..200u64 {
+        let near_spawn = dilate(spawn) & !spawn;
+        let base_necro_dist = dist(NECRO_START[0], NECRO_START[1]);
+        let mut total_attempts = 0usize;
+        let mut total_water_tiles = 0usize;
+        let mut total_water_deg = 0usize;
+        let n_seeds = 500u64;
+
+        for seed in 0..n_seeds {
             let mut rng = ChaCha8Rng::seed_from_u64(0x1000 + seed);
-            let (gy, water) = generate_random_map(&mut rng, true);
+            let (gy, water, attempts) = generate_random_map_with_attempts(&mut rng, true);
+            total_attempts += attempts;
+
+            assert_eq!(gy & !FULL, 0);
+            assert_eq!(water & !FULL, 0);
             assert_eq!(gy.count_ones() as usize, NUM_GRAVEYARDS);
-            let wc = water.count_ones();
-            assert!(
-                (2..=10).contains(&wc),
-                "seed {seed}: unexpected water count {wc}"
+            assert_eq!(gy & spawn, 0, "seed {seed}: graveyard on spawn hex");
+            assert_eq!(dilate(gy) & gy, 0, "seed {seed}: adjacent graveyards");
+            let home_gy = (gy & near_spawn).count_ones() as usize;
+            let midfield_gy = (gy & !near_spawn).count_ones() as usize;
+            assert_eq!(
+                home_gy, NEAR_SPAWN_SEED_TARGET,
+                "seed {seed}: expected exact {NEAR_SPAWN_SEED_TARGET} home graveyards, got {home_gy}"
             );
-            assert_eq!(water & spawn, 0);
-            assert_eq!(water & gy, 0);
-            assert_eq!(gy & !reachable_without_water(NECRO_START[0], water), 0);
+            assert_eq!(
+                midfield_gy,
+                NUM_GRAVEYARDS - NEAR_SPAWN_SEED_TARGET,
+                "seed {seed}: unexpected midfield graveyard count {midfield_gy}"
+            );
+
+            let wc = water.count_ones() as usize;
+            assert!(
+                (WATER_COUNT_MIN..=WATER_COUNT_MAX).contains(&wc),
+                "seed {seed}: unexpected water count {wc} outside {WATER_COUNT_MIN}..={WATER_COUNT_MAX}"
+            );
+            assert_eq!(water & spawn, 0, "seed {seed}: water on spawn");
+            assert_eq!(water & gy, 0, "seed {seed}: water on graveyard");
+
+            let is_rot = is_symmetric_bb(gy, |c| rot(c as usize) as u8)
+                && is_symmetric_bb(water, |c| rot(c as usize) as u8);
+            let is_refl = is_symmetric_bb(gy, |c| reflect_necro(c as usize) as u8)
+                && is_symmetric_bb(water, |c| reflect_necro(c as usize) as u8);
+            assert!(is_rot || is_refl, "seed {seed}: map not symmetric");
+
+            // (a) Single connected land component (0 cut-off land hexes).
+            let land = FULL & !water;
+            assert_eq!(
+                reachable_without_water(NECRO_START[0], water),
+                land,
+                "seed {seed}: disconnected land hexes"
+            );
             assert_eq!(gy & !reachable_without_water(NECRO_START[1], water), 0);
+
+            // (b) Bounded Necromancer land detour.
+            let d_land = land_bfs_dist(NECRO_START[0], NECRO_START[1], water)
+                .expect("necros must be connected by land");
+            assert!(
+                d_land <= base_necro_dist + 2,
+                "seed {seed}: land detour {d_land} > {}",
+                base_necro_dist + 2
+            );
+
+            // (c) Zero non-trivial 1-hex bottlenecks.
+            assert!(
+                !has_nontrivial_land_bottleneck(water),
+                "seed {seed}: map has a non-trivial 1-hex land bottleneck"
+            );
+
+            total_water_tiles += wc;
+            for c in cells(water) {
+                total_water_deg += (dilate(bit(c)) & water).count_ones() as usize;
+            }
         }
+
+        let mean_attempts = total_attempts as f64 / n_seeds as f64;
+        assert!(
+            mean_attempts < 5.0,
+            "expected fast retry count (< 5.0 mean), got {mean_attempts:.2}"
+        );
+        let mean_water_deg = total_water_deg as f64 / total_water_tiles as f64;
+        #[cfg(feature = "board10")]
+        assert!(
+            mean_water_deg > 0.9,
+            "expected clustered water on 10x10 (mean degree > 0.9), got {mean_water_deg:.3}"
+        );
+        #[cfg(not(feature = "board10"))]
+        assert!(
+            mean_water_deg > 0.5,
+            "expected clustered water on 7x7 (mean degree > 0.5), got {mean_water_deg:.3}"
+        );
+    }
+
+    #[test]
+    fn bottleneck_detector_distinguishes_bridge_from_leaf() {
+        // Empty water has no bottlenecks.
+        assert!(!has_nontrivial_land_bottleneck(0));
+        // Wall off corner a0 = (0,0) with its neighbors (1,0) and (0,1) -> leaf at (0,0) is
+        // cut off if both are water; instead leave only (1,0) open so (0,0) is a 1-hex leaf
+        // attached via (1,0): removing (1,0) only splits off {a0} (size 1) -> NOT a bottleneck.
+        let leaf_water = bit(idx(0, 1));
+        assert!(!has_nontrivial_land_bottleneck(leaf_water));
+        // Now wall off a 2-hex pocket {(0,0), (1,0)} attached only via (2,0):
+        // block (0,1), (1,1), (2,1) and (0,2)? Wait: (0,0) nbs: (1,0), (0,1).
+        // (1,0) nbs: (0,0), (2,0), (0,1), (1,1).
+        // Blocking (0,1) and (1,1) leaves {(0,0), (1,0)} connected to the rest ONLY through (2,0)!
+        let bridge_water = bit(idx(0, 1)) | bit(idx(1, 1));
+        assert!(has_nontrivial_land_bottleneck(bridge_water));
+    }
+
+    #[cfg(feature = "board10")]
+    #[test]
+    fn standard_maps_exact_masks_and_invariants() {
+        let expected: [(&str, &str, u128, u128, bool, u32); 10] = [
+            (
+                "midnight_lake",
+                "Midnight Lake",
+                0x1020800042000000240080102,
+                0x08000002008c0711800000018,
+                false,
+                0,
+            ),
+            (
+                "eternal_battlefield",
+                "Eternal Battlefield",
+                0x0002204200010024000010208,
+                0xc62100800100c040000000403,
+                false,
+                0,
+            ),
+            (
+                "forbidden_isle",
+                "Forbidden Isle",
+                0x0002440000109080000224000,
+                0xfff0980601886118060190fff,
+                true,
+                2,
+            ),
+            (
+                "mega_puddles",
+                "MegaPuddles",
+                0x0010400041080108200020800,
+                0x9242004a08410821052004249,
+                true,
+                0,
+            ),
+            (
+                "blackened_shores",
+                "Blackened Shores",
+                0x0800880002000418800000044,
+                0x7702001411064020040100400,
+                false,
+                0,
+            ),
+            (
+                "river_styx",
+                "River Styx",
+                0x0090010000029400000800900,
+                0x0c020000043108c2000004030,
+                true,
+                2,
+            ),
+            (
+                "sorcerers_lair",
+                "Sorcerer's Lair",
+                0x2100008400002040010120020,
+                0x4860204000211010001088702,
+                false,
+                0,
+            ),
+            (
+                "chaos_diamond",
+                "Chaos Diamond",
+                0x0092000000089100000004900,
+                0x1000180e44000002270180008,
+                true,
+                0,
+            ),
+            (
+                "apocalypse",
+                "Apocalypse",
+                0x2080008000026400001000104,
+                0x00200802003108c0040100400,
+                true,
+                0,
+            ),
+            (
+                "treacherous_pathways",
+                "Treacherous Pathways",
+                0x08a0100000200010021000082,
+                0x0400004010034000008000000,
+                false,
+                0,
+            ),
+        ];
+
+        assert_eq!(STANDARD_MAPS.len(), expected.len());
+        let spawn = spawn_hexes_bb();
+        let near_spawn = dilate(spawn) & !spawn;
+
+        for (i, (m, &(id, name, exp_gy, exp_w, expect_rot, exp_on_spawn))) in
+            STANDARD_MAPS.iter().zip(expected.iter()).enumerate()
+        {
+            assert_eq!(m.id, id, "map {i} id mismatch");
+            assert_eq!(m.name, name, "map {i} name mismatch");
+            assert_eq!(m.graveyards, exp_gy, "map {id}: graveyard mask mismatch");
+            assert_eq!(m.water, exp_w, "map {id}: water mask mismatch");
+            assert_eq!(m.graveyards & !FULL, 0, "map {id}: graveyard out of bounds");
+            assert_eq!(m.water & !FULL, 0, "map {id}: water out of bounds");
+            assert_eq!(m.graveyards.count_ones(), 10, "map {id}: gy count != 10");
+            assert_eq!(m.graveyards & m.water, 0, "map {id}: gy overlaps water");
+            assert_eq!(m.water & spawn, 0, "map {id}: water overlaps spawn");
+            assert_eq!(
+                dilate(m.graveyards) & m.graveyards,
+                0,
+                "map {id}: adjacent graveyards"
+            );
+
+            let is_rot = rot_bb(m.graveyards) == m.graveyards && rot_bb(m.water) == m.water;
+            let is_refl = is_symmetric_bb(m.graveyards, |c| reflect_necro(c as usize) as u8)
+                && is_symmetric_bb(m.water, |c| reflect_necro(c as usize) as u8);
+            if expect_rot {
+                assert!(is_rot, "map {id}: expected rot_bb symmetry");
+            } else {
+                assert!(is_refl, "map {id}: expected reflect_necro symmetry");
+            }
+
+            for &necro in &NECRO_START {
+                let reach = reachable_without_water(necro, m.water);
+                assert_eq!(
+                    m.graveyards & !reach,
+                    0,
+                    "map {id}: unreachable graveyard from necro {necro}"
+                );
+            }
+
+            let gy_on_spawn = (m.graveyards & spawn).count_ones();
+            let gy_near = (m.graveyards & near_spawn).count_ones();
+            assert_eq!(gy_on_spawn, exp_on_spawn, "map {id}: gy_on_spawn mismatch");
+            assert_eq!(
+                gy_near + gy_on_spawn,
+                4,
+                "map {id}: expected gy_near + gy_on_spawn == 4"
+            );
+
+            assert_eq!(standard_map_by_id(id), Some(m));
+
+            let st = MinionsState::with_map(m.graveyards, m.water);
+            let encoded = Minions::encode_state(&st);
+            let decoded = Minions::decode_state(&encoded)
+                .unwrap_or_else(|e| panic!("map {id}: decode_state failed: {e:#}"));
+            assert_eq!(decoded, st, "map {id}: encode/decode round-trip mismatch");
+        }
+
+        assert_eq!(standard_map_by_id("nonexistent_map"), None);
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0x57d_a001);
+        let mut seen = HashSet::new();
+        for _ in 0..200 {
+            seen.insert(pick_standard_map(&mut rng).id);
+        }
+        assert_eq!(seen.len(), 10, "pick_standard_map must cover all 10 maps");
+    }
+
+    #[cfg(not(feature = "board10"))]
+    #[test]
+    fn standard_maps_empty_on_board7() {
+        assert!(STANDARD_MAPS.is_empty());
+        assert_eq!(standard_map_by_id("midnight_lake"), None);
     }
 }

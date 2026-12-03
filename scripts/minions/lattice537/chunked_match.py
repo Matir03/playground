@@ -168,6 +168,17 @@ if glog:
     with open(glog, "w") as f:
         for g in games:
             f.write(json.dumps(g) + "\n")
+std_g = [g for g in games if isinstance(g.get("map"), str) and g["map"].startswith("std:")]
+rand_g = [g for g in games if g.get("map") == "random"]
+if std_g:
+    def _map_score(gs):
+        if not gs:
+            return 0.0
+        w = sum(1 for g in gs if g["winner"] in (1, 2) and (g["winner"] == 1) == g["a_first"])
+        d = sum(1 for g in gs if g["winner"] == 3)
+        return (w + 0.5 * d) / len(gs)
+
+    print(f"  maps: std {_map_score(std_g):.3f} ({len(std_g)}g) / rand {_map_score(rand_g):.3f} ({len(rand_g)}g)")
 wa = sum(1 for g in games if g["winner"] in (1, 2) and (g["winner"] == 1) == g["a_first"])
 dr = sum(1 for g in games if g["winner"] == 3)
 wb = len(games) - wa - dr
