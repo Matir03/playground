@@ -67,24 +67,23 @@ export function UnitGlyph({
     x !== 0 || y !== 0 || scale !== 1 ? `translate(${x},${y}) scale(${scale})` : undefined;
 
   switch (unit) {
-    case 0: // Necromancer — hooded summoner with outstretched sleeves & twin soul orbs
+    case 0: // Necromancer — sinister hooded summoner in a sweeping oversized cloak with wide draped sleeves
       return (
         <g transform={tf} fill={color}>
-          {/* Unified hooded robe & wide outstretched sleeves */}
-          <path d="M0,-9.6 C2.5,-9.3 3.9,-7.0 3.4,-4.0 L10.2,-4.0 C9.6,-0.6 7.4,1.2 4.3,1.2 L6.4,9.4 L-6.4,9.4 L-4.3,1.2 C-7.4,1.2 -9.6,-0.6 -10.2,-4.0 L-3.4,-4.0 C-3.9,-7.0 -2.5,-9.3 0,-9.6 Z" />
-          {/* Negative-space hood face hollow & robe lapel */}
-          <path d="M0,-7.4 C1.5,-7.2 2.1,-5.8 1.8,-4.2 C1.3,-3.6 -1.3,-3.6 -1.8,-4.2 C-2.1,-5.8 -1.5,-7.2 0,-7.4 Z" fill={cutout} />
-          <path d="M-1.5,-2.6 L0,2.2 L1.5,-2.6 L2.3,8.2 L0.9,8.2 L0,4.6 L-0.9,8.2 L-2.3,8.2 Z" fill={cutout} opacity={0.85} />
-          {/* Twin summoning orbs hovering above outstretched hands */}
-          <circle cx={-8.8} cy={-6.4} r={1.45} />
-          <circle cx={8.8} cy={-6.4} r={1.45} />
+          {/* Sharp deep hood flowing into wide outstretched oversized cloak-sleeves & stately robe */}
+          <path d="M0,-10.2 C2.2,-9.6 3.8,-7.4 3.6,-4.4 C6.0,-4.2 8.8,-3.6 10.6,-2.4 C9.6,1.4 7.6,3.4 4.8,2.8 L6.8,9.4 L-6.8,9.4 L-4.8,2.8 C-7.6,3.4 -9.6,1.4 -10.6,-2.4 C-8.8,-3.6 -6.0,-4.2 -3.6,-4.4 C-3.8,-7.4 -2.2,-9.6 0,-10.2 Z" />
+          {/* Deep shadowed hood rim & angular cloak collar/robe drape */}
           <path
-            d="M-11.0,-5.8 C-10.4,-8.4 -7.2,-8.8 -6.6,-6.8 M11.0,-5.8 C10.4,-8.4 7.2,-8.8 6.6,-6.8"
+            d="M-3.0,-4.0 L0,-1.0 L3.0,-4.0 M-1.4,-1.4 L0,2.8 L1.4,-1.4 M0,2.8 L0,8.6"
             fill="none"
-            stroke={color}
-            strokeWidth={0.95}
+            stroke={cutout}
+            strokeWidth={0.85}
             strokeLinecap="round"
+            strokeLinejoin="round"
           />
+          {/* Narrow slanted sinister eye slits gleaming from beneath the deep hood */}
+          <path d="M-2.2,-6.4 L-0.5,-5.5 L-1.9,-5.1 Z" fill={cutout} />
+          <path d="M2.2,-6.4 L0.5,-5.5 L1.9,-5.1 Z" fill={cutout} />
         </g>
       );
 
@@ -100,29 +99,28 @@ export function UnitGlyph({
         </g>
       );
 
-    case 2: // Skeleton — iconic skull over sweeping diagonal executioner's poleaxe
+    case 2: // Skeleton — skeletal warrior unit wielding a sweeping diagonal poleaxe
       return (
         <g transform={tf} fill={color}>
-          {/* Diagonal halberd shaft + spear tip (passes cleanly behind skull) */}
-          <path d="M-9.8,-10.2 L-6.2,-8.2 L7.6,8.6 L6.2,9.8 L-7.6,-7.0 Z" />
+          {/* Diagonal halberd shaft + spear tip */}
+          <path d="M-9.8,-10.0 L-6.4,-8.0 L4.4,8.8 L3.2,9.6 L-7.6,-7.2 Z" />
           {/* Broad sweeping crescent battle-axe blade */}
-          <path d="M-7.2,-6.8 C-11.4,-3.8 -11.0,2.2 -5.0,4.0 C-6.2,0.8 -5.8,-2.4 -3.2,-4.6 Z" />
-          {/* Back fluke */}
-          <path d="M-4.6,-5.8 L-2.0,-7.8 L-3.2,-4.4 Z" />
-          {/* Crisp cutout halo so skull separates cleanly from halberd shaft */}
+          <path d="M-7.2,-6.8 C-11.2,-3.8 -10.8,1.8 -5.0,3.6 C-6.2,0.6 -5.8,-2.4 -3.4,-4.6 Z" />
+          {/* Back halberd fluke */}
+          <path d="M-4.8,-5.8 L-2.4,-7.6 L-3.6,-4.6 Z" />
+          {/* Skeletal warrior figure: skull, ribcage torso, gripping arms & striding legs */}
+          <path d="M3.4,-9.4 C5.4,-9.4 6.6,-7.9 6.4,-6.0 C6.2,-4.9 5.5,-4.2 5.0,-3.8 L6.8,-2.8 L7.4,1.0 L4.6,2.8 L6.2,8.8 L4.0,8.8 L2.6,4.2 L0.8,8.8 L-1.2,8.8 L0.8,2.6 L0.2,-2.6 L-3.4,-1.4 L-3.8,-2.8 L1.4,-4.0 C0.8,-4.5 0.4,-5.2 0.4,-6.2 C0.4,-8.0 1.6,-9.4 3.4,-9.4 Z" />
+          {/* Lower arm reaching forward across to grip the shaft */}
+          <path d="M5.6,-1.6 L1.4,1.6 L-0.4,0.8 L3.8,-2.6 Z" />
+          {/* Skull eye hollows + 3 crisp ribcage cutout slits */}
+          <circle cx={2.2} cy={-6.8} r={0.8} fill={cutout} />
+          <circle cx={4.6} cy={-6.8} r={0.8} fill={cutout} />
           <path
-            d="M3.2,-6.6 C6.4,-6.6 8.2,-4.4 7.8,-1.4 C7.5,0.4 6.4,1.6 5.8,2.8 L5.6,4.6 L0.8,4.6 L0.6,2.8 C0.0,1.6 -1.1,0.4 -1.4,-1.4 C-1.8,-4.4 0.0,-6.6 3.2,-6.6 Z"
-            fill={color}
+            d="M1.6,-2.4 L5.0,-2.0 M1.6,-0.8 L4.8,-0.4 M1.8,0.8 L4.4,1.2"
             stroke={cutout}
-            strokeWidth={1.4}
-            paintOrder="stroke"
-            strokeLinejoin="round"
+            strokeWidth={0.8}
+            strokeLinecap="round"
           />
-          {/* Crisp skull cutouts (eyes, nose, teeth) */}
-          <ellipse cx={1.4} cy={-1.8} rx={1.25} ry={1.35} fill={cutout} />
-          <ellipse cx={5.0} cy={-1.8} rx={1.25} ry={1.35} fill={cutout} />
-          <path d="M3.2,-0.4 L2.4,1.0 L4.0,1.0 Z" fill={cutout} />
-          <path d="M2.2,2.7 L2.2,4.8 M3.2,2.7 L3.2,4.8 M4.2,2.7 L4.2,4.8" stroke={cutout} strokeWidth={0.75} />
         </g>
       );
 
