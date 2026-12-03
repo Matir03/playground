@@ -30,13 +30,16 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use playground_core::batch_search::sample_geometric_len;
 use playground_core::sampled_mcts::{SampledGame, SampledParams, Search, Step, ValueVisits};
 use playground_core::{Game, Outcome};
+use rand_chacha::ChaCha8Rng;
 
+use crate::bitboard::Bb;
 use crate::game::{Minions, MinionsState};
-use crate::map::NUM_CELLS;
+use crate::map::{DEFAULT_GRAVEYARD_BB, NUM_CELLS};
 use crate::sampler::{MinionsModel, SamplerConfig};
-use crate::turn::{MinionsTurns, TurnSpec};
+use crate::turn::{realize, MinionsTurns, TurnSpec};
 
 pub const MAGIC: u32 = 0x4d_49_4e_33; // "MIN3"
 /// v10: children stored at their count after the fixed parts, up to `TOP_K`
@@ -1531,7 +1534,42 @@ fn pick_mode(n_full: usize, n_fast: usize, max_batch: usize, prev_full: bool) ->
     }
 }
 
-/// Play `n` uniformly random legal turns from the opening, resampling if the
+/// Play `n` uniformly random legal turns from the opening on `(graveyards, water)`,
+/// resampling if the prefix ends the game — a finished prefix leaves nothing to train on.
+pub(crate) fn random_opening_on_map(
+    max: u32,
+    decay: f32,
+    graveyards: Bb,
+    water: Bb,
+    rng: &mut ChaCha8Rng,
+) -> (MinionsState, u32) {
+    // Every game also draws its own starting-money handicap, so the value head
+    // sees the whole range it will be asked to price during bidding rather than
+    // one fixed number. See `MinionsState::with_bid`.
+    let bid = draw_bid(rng);
+    if max == 0 {
+        return (MinionsState::with_map_and_bid(bid, graveyards, water), 0);
+    }
+    for _ in 0..16 {
+        let n = sample_geometric_len(max, decay, rng);
+        let mut state = MinionsState::with_map_and_bid(bid, graveyards, water);
+        let mut played = 0u32;
+        for _ in 0..n {
+            if Minions::outcome(&state).is_terminal() {
+                break;
+            }
+            let spec = TurnSpec::random_playout(&state, rng);
+            state = realize(&state, &spec).next;
+            played += 1;
+        }
+        if !Minions::outcome(&state).is_terminal() {
+            return (state, played);
+        }
+    }
+    (MinionsState::with_map_and_bid(bid, graveyards, water), 0)
+}
+
+/// Play `n` uniformly random legal turns from the standard-map opening, resampling if the
 /// prefix ends the game — a finished prefix leaves nothing to train on.
 ///
 /// Uses [`TurnSpec::random_playout`] so each opening turn is a real sequence of
@@ -1539,32 +1577,9 @@ fn pick_mode(n_full: usize, n_fast: usize, max_batch: usize, prev_full: bool) ->
 pub(crate) fn random_opening(
     max: u32,
     decay: f32,
-    rng: &mut rand_chacha::ChaCha8Rng,
+    rng: &mut ChaCha8Rng,
 ) -> (MinionsState, u32) {
-    // Every game also draws its own starting-money handicap, so the value head
-    // sees the whole range it will be asked to price during bidding rather than
-    // one fixed number. See `MinionsState::with_bid`.
-    let bid = draw_bid(rng);
-    if max == 0 {
-        return (MinionsState::with_bid(bid), 0);
-    }
-    for _ in 0..16 {
-        let n = playground_core::batch_search::sample_geometric_len(max, decay, rng);
-        let mut state = MinionsState::with_bid(bid);
-        let mut played = 0u32;
-        for _ in 0..n {
-            if Minions::outcome(&state).is_terminal() {
-                break;
-            }
-            let spec = TurnSpec::random_playout(&state, rng);
-            state = crate::turn::realize(&state, &spec).next;
-            played += 1;
-        }
-        if !Minions::outcome(&state).is_terminal() {
-            return (state, played);
-        }
-    }
-    (MinionsState::with_bid(bid), 0)
+    random_opening_on_map(max, decay, DEFAULT_GRAVEYARD_BB, 0, rng)
 }
 
 /// Draw a starting-money handicap for one game, uniform over the bid range.

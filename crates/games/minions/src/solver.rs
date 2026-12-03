@@ -13,8 +13,9 @@
 
 use playground_core::{Game, SearchOutcome};
 
+use crate::bitboard::has;
 use crate::game::{Minions, MinionsMove, MinionsState, PHASE_ATTACK};
-use crate::map::{dist, IS_GRAVEYARD, NECRO_START, NUM_CELLS};
+use crate::map::{dist, NECRO_START, NUM_CELLS};
 use crate::units::{Attack, Unit};
 
 /// Rough worth of a unit, used both for choosing targets and for the value the
@@ -35,7 +36,7 @@ fn unit_value(u: Unit) -> i32 {
 fn objective_distance(state: &MinionsState, side: u8, cell: u8) -> u32 {
     let mut best = u32::MAX;
     for i in 0..NUM_CELLS as u8 {
-        let is_target = if IS_GRAVEYARD[i as usize] {
+        let is_target = if has(state.graveyards, i) {
             state.piece_at(i).is_none_or(|(s, _)| s != side)
         } else {
             state
@@ -106,12 +107,12 @@ fn score(state: &MinionsState, mv: &MinionsMove) -> i32 {
             let gain = objective_distance(state, side, from) as i32
                 - objective_distance(state, side, to) as i32;
             let mut s = 5 + gain * 8;
-            if IS_GRAVEYARD[to as usize] {
+            if has(state.graveyards, to) {
                 s += 15;
             }
             // Stepping off a graveyard we hold costs income; only do it if the
             // move buys something better.
-            if IS_GRAVEYARD[from as usize] {
+            if has(state.graveyards, from) {
                 s -= 15;
             }
             s
@@ -121,7 +122,7 @@ fn score(state: &MinionsState, mv: &MinionsMove) -> i32 {
 
         MinionsMove::Spawn { unit, at } => {
             let mut s = 60 + unit_value(unit) / 10;
-            if IS_GRAVEYARD[at as usize] {
+            if has(state.graveyards, at) {
                 s += 10;
             }
             // Break ties toward the enemy, so spawns do not pile up behind.
@@ -191,5 +192,50 @@ pub fn greedy_move(state: &MinionsState) -> SearchOutcome<MinionsMove> {
         best_move: best,
         value: evaluate(state),
         nodes: legal.len() as u64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::greedy_move;
+    use crate::bitboard::{bit, has};
+    use crate::game::{MinionsMove, MinionsState};
+    use crate::map::{idx, DEFAULT_GRAVEYARD_BB, NECRO_START, NEIGHBORS, NO_CELL};
+    use crate::units::{Unit, NUM_UNITS};
+
+    #[test]
+    fn greedy_move_targets_dynamic_graveyard_not_default() {
+        // Place a single zombie adjacent to a custom non-default graveyard cell
+        // and ensure greedy_move steps onto it (and scores it higher than default-only cells).
+        let mut s = MinionsState::with_bid(0);
+        s.cells.fill(0);
+        s.cells[NECRO_START[0] as usize] = 1 + Unit::Necromancer as u8;
+        s.cells[NECRO_START[1] as usize] = 1 + Unit::Necromancer as u8 + NUM_UNITS as u8;
+
+        let zombie_cell = idx(3, 3);
+        s.cells[zombie_cell as usize] = 1 + Unit::Zombie as u8;
+        // Pick a neighbor of (3,3) that is NOT a default graveyard.
+        let custom_gy = NEIGHBORS[zombie_cell as usize]
+            .iter()
+            .copied()
+            .find(|&n| {
+                n != NO_CELL
+                    && n != NECRO_START[0]
+                    && n != NECRO_START[1]
+                    && !has(DEFAULT_GRAVEYARD_BB, n)
+            })
+            .expect("non-default neighbor");
+        s.graveyards = bit(custom_gy);
+        s.prime_nw_hist();
+
+        let out = greedy_move(&s);
+        assert_eq!(
+            out.best_move,
+            MinionsMove::Move {
+                from: zombie_cell,
+                to: custom_gy
+            },
+            "greedy solver must move onto the state's dynamic graveyard"
+        );
     }
 }

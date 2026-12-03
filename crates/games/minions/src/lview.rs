@@ -35,7 +35,7 @@
 
 use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
 use crate::game::{byte_mask, MinionsState, MAX_TURNS};
-use crate::map::{IS_GRAVEYARD, NUM_CELLS};
+use crate::map::NUM_CELLS;
 use crate::steps::{Stage, StepState, MAX_ACTIVE, N_SCALARS};
 use crate::turn::{
     TurnSpec, MOVE_DEST, NO_MOVE, N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
@@ -53,18 +53,6 @@ pub const LV_PLANES: usize = 24;
 pub const LV_SCALARS: usize = 13;
 pub const LV_PLANES_V2: usize = 25;
 pub const LV_SCALARS_V2: usize = 16;
-
-const GY_BB: Bb = {
-    let mut b: Bb = 0;
-    let mut i = 0;
-    while i < NUM_CELLS {
-        if IS_GRAVEYARD[i] {
-            b |= 1u128 << i;
-        }
-        i += 1;
-    }
-    b
-};
 
 /// Unit cost indexed by `MinionsState::cells[c]` (`0` = empty, `1..=6` = side 0, `7..=12` = side 1).
 const CELL_COST: [i32; 1 + 2 * NUM_UNITS] = {
@@ -201,7 +189,8 @@ pub(crate) fn precompute_base(base: &MinionsState, v2: bool) -> BasePrecomp {
     let mut multi_necro = false;
 
     let occ = byte_mask(&base.cells, 1, 2 * NUM_UNITS as u8);
-    for c in cells(occ | GY_BB) {
+    let gy = base.graveyards;
+    for c in cells(occ | gy) {
         let cell = base.cells[c as usize];
         if cell != 0 {
             if len < MAX_ACTIVE {
@@ -230,7 +219,7 @@ pub(crate) fn precompute_base(base: &MinionsState, v2: bool) -> BasePrecomp {
                 }
             }
         }
-        if has(GY_BB, c) && len < MAX_ACTIVE {
+        if has(gy, c) && len < MAX_ACTIVE {
             base_act[len] = (LV_GRAVE * NUM_CELLS + c as usize) as u16;
             len += 1;
         }
@@ -317,7 +306,8 @@ fn encode_impl<const V2: bool>(
     let mut multi_necro = false;
 
     let occ = byte_mask(&base.cells, 1, 2 * NUM_UNITS as u8);
-    for c in cells(occ | GY_BB) {
+    let gy = base.graveyards;
+    for c in cells(occ | gy) {
         let cell = base.cells[c as usize];
         if cell != 0 {
             act.push(((LV_UNITS + (cell - 1) as usize) * NUM_CELLS + c as usize) as u16);
@@ -343,7 +333,7 @@ fn encode_impl<const V2: bool>(
                 }
             }
         }
-        if has(GY_BB, c) {
+        if has(gy, c) {
             act.push((LV_GRAVE * NUM_CELLS + c as usize) as u16);
         }
     }
@@ -365,12 +355,13 @@ fn base_planes_only(base: &MinionsState, act: &mut Vec<u16>) {
         act.reserve(MAX_ACTIVE);
     }
     let occ = byte_mask(&base.cells, 1, 2 * NUM_UNITS as u8);
-    for c in cells(occ | GY_BB) {
+    let gy = base.graveyards;
+    for c in cells(occ | gy) {
         let cell = base.cells[c as usize];
         if cell != 0 {
             act.push(((LV_UNITS + (cell - 1) as usize) * NUM_CELLS + c as usize) as u16);
         }
-        if has(GY_BB, c) {
+        if has(gy, c) {
             act.push((LV_GRAVE * NUM_CELLS + c as usize) as u16);
         }
     }
@@ -578,8 +569,8 @@ fn v2_board_scalars_from_summary(
     let empty = FULL & !(my_bb | opp_bb);
     let my_esc = my_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
     let opp_esc = opp_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
-    let my_gy = (my_bb & GY_BB).count_ones() as i32;
-    let opp_gy = (opp_bb & GY_BB).count_ones() as i32;
+    let my_gy = (my_bb & base.graveyards).count_ones() as i32;
+    let opp_gy = (opp_bb & base.graveyards).count_ones() as i32;
 
     sc[3] = (nw[0] - nw[1]) as f32 / 20.0;
     sc[6] = my_esc as f32 / 6.0;
@@ -652,8 +643,8 @@ fn v2_board_scalars(
     let empty = FULL & !(my_bb | opp_bb);
     let my_esc = my_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
     let opp_esc = opp_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
-    let my_gy = (my_bb & GY_BB).count_ones() as i32;
-    let opp_gy = (opp_bb & GY_BB).count_ones() as i32;
+    let my_gy = (my_bb & base.graveyards).count_ones() as i32;
+    let opp_gy = (opp_bb & base.graveyards).count_ones() as i32;
 
     sc[3] = (nw[0] - nw[1]) as f32 / 20.0;
     sc[6] = my_esc as f32 / 6.0;
@@ -901,7 +892,8 @@ fn post_only_scalars<const V2: bool>(
         let empty = FULL & !(my_bb | opp_bb);
         let my_esc = my_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
         let opp_esc = opp_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
-        let gy_diff = (my_bb & GY_BB).count_ones() as i32 - (opp_bb & GY_BB).count_ones() as i32;
+        let gy_diff =
+            (my_bb & p.graveyards).count_ones() as i32 - (opp_bb & p.graveyards).count_ones() as i32;
         sc[3] = (nw[0] - nw[1]) as f32 / 20.0;
         sc[6] = my_esc as f32 / 6.0;
         sc[8] = opp_esc as f32 / 6.0;
@@ -995,8 +987,14 @@ mod tests {
     use std::hint::black_box;
     use std::time::Instant;
 
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
     use crate::game::net_worth;
-    use crate::map::{idx, GRAVEYARD_XY, NECRO_START, NEIGHBORS, NO_CELL};
+    use crate::map::{
+        generate_random_map, idx, DEFAULT_GRAVEYARD_BB, GRAVEYARD_XY, NECRO_START, NEIGHBORS,
+        NO_CELL,
+    };
     use crate::units::{Unit, NUM_UNITS};
 
     fn put_piece(s: &mut MinionsState, cell: u8, side: u8, u: Unit) {
@@ -1011,7 +1009,7 @@ mod tests {
             if let Some((side, u)) = s.base.piece_at(c) {
                 push(LV_UNITS + side as usize * 6 + u as usize, c);
             }
-            if IS_GRAVEYARD[c as usize] {
+            if has(s.base.graveyards, c) {
                 push(LV_GRAVE, c);
             }
         }
@@ -1374,7 +1372,7 @@ mod tests {
             if let Some((side, u)) = base.piece_at(c) {
                 push(LV_UNITS + side as usize * 6 + u as usize, c);
             }
-            if IS_GRAVEYARD[c as usize] {
+            if has(base.graveyards, c) {
                 push(LV_GRAVE, c);
             }
         }
@@ -1515,8 +1513,8 @@ mod tests {
             let empty = FULL & !(my_bb | opp_bb);
             let my_esc = my_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
             let opp_esc = opp_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
-            let my_gy = (my_bb & GY_BB).count_ones() as i32;
-            let opp_gy = (opp_bb & GY_BB).count_ones() as i32;
+            let my_gy = (my_bb & base.graveyards).count_ones() as i32;
+            let opp_gy = (opp_bb & base.graveyards).count_ones() as i32;
             sc[3] = (nw[0] - nw[1]) as f32 / 20.0;
             sc[6] = my_esc as f32 / 6.0;
             sc[8] = opp_esc as f32 / 6.0;
@@ -1549,8 +1547,8 @@ mod tests {
                     0
                 };
                 let nw_diff = net_worth(p, 0) as i32 - net_worth(p, 1) as i32;
-                let gy_diff =
-                    (my_bb & GY_BB).count_ones() as i32 - (opp_bb & GY_BB).count_ones() as i32;
+                let gy_diff = (my_bb & p.graveyards).count_ones() as i32
+                    - (opp_bb & p.graveyards).count_ones() as i32;
                 sc[3] = nw_diff as f32 / 20.0;
                 sc[6] = necro_esc(0, my_bb) as f32 / 6.0;
                 sc[8] = necro_esc(1, opp_bb) as f32 / 6.0;
@@ -1867,5 +1865,93 @@ mod tests {
             d_df_ref.as_secs_f64() / d_df_opt.as_secs_f64(),
         );
         black_box(sink);
+    }
+
+    #[test]
+    fn random_map_lview_and_steps_view_parity() {
+        let mut rng = ChaCha8Rng::seed_from_u64(314159);
+        for trial in 0..4u64 {
+            let mut gy = DEFAULT_GRAVEYARD_BB;
+            while gy == DEFAULT_GRAVEYARD_BB {
+                gy = generate_random_map(&mut rng, false).0;
+            }
+            let mut real = MinionsState::with_map_and_bid(6, gy, 0);
+            real.turn = 1;
+            real.side = 0;
+            real.money = [7, 4];
+            // Occupy 2 graveyards for side 0 and 1 for side 1 on the RANDOM map.
+            let g_cells: Vec<u8> = cells(gy).collect();
+            put_piece(&mut real, g_cells[0], 0, Unit::Warg);
+            put_piece(&mut real, g_cells[1], 0, Unit::Serpent);
+            put_piece(&mut real, g_cells[2], 1, Unit::Warg);
+            real.prime_nw_hist();
+
+            let mut s = StepState::begin(&real, 100 + trial);
+            let pre = precompute_base(&s.base, true);
+
+            // Turn start: Steps View::features plane 12 must match lview plane 12 and random `gy`.
+            let (mut va, mut vs) = (Vec::new(), [0f32; N_SCALARS]);
+            s.view().features(&mut va, &mut vs);
+            let view_gys: Bb = va
+                .iter()
+                .filter_map(|&idx| {
+                    let p = idx as usize / NUM_CELLS;
+                    let c = (idx as usize % NUM_CELLS) as u8;
+                    (p == LV_GRAVE).then_some(bit(c))
+                })
+                .fold(0, |a, b| a | b);
+            assert_eq!(view_gys, s.base.graveyards);
+            assert_ne!(view_gys, DEFAULT_GRAVEYARD_BB);
+
+            let want_sc11 = (real.graveyards_held(0) as i32 - real.graveyards_held(1) as i32) as f32 / 4.0;
+            let (mut a2, mut sc2) = (Vec::new(), [0f32; N_SCALARS]);
+            node_features_v2(&s, &mut a2, &mut sc2);
+            assert!((sc2[11] - want_sc11).abs() < 1e-6);
+
+            // Walk through Fates -> Moves -> Spawns checking bit-exact parity vs ref oracles.
+            let mut step_rng = 0x9E37_79B9_7F4A_7C15u64 ^ trial;
+            let start = s.clone();
+            for _ in 0..80 {
+                if s.is_terminal() || s.base.turn != start.base.turn {
+                    break;
+                }
+                let (mut ga, mut gs) = (Vec::new(), [0f32; N_SCALARS]);
+                let (mut pa, mut ps) = (Vec::new(), [0f32; N_SCALARS]);
+                let (mut ra, mut rs) = (Vec::new(), [0f32; N_SCALARS]);
+                node_features_v2(&s, &mut ga, &mut gs);
+                node_features_with_base(&s, &pre, true, &mut pa, &mut ps);
+                ref_node_features_ver(&s, true, &mut ra, &mut rs);
+                assert_eq!(ga, ra, "trial {trial}: node_features_v2 planes mismatch");
+                assert_eq!(
+                    gs.map(f32::to_bits),
+                    rs.map(f32::to_bits),
+                    "trial {trial}: node_features_v2 scalars mismatch"
+                );
+                assert_eq!(pa, ra, "trial {trial}: precompute_base planes mismatch");
+                assert_eq!(
+                    ps.map(f32::to_bits),
+                    rs.map(f32::to_bits),
+                    "trial {trial}: precompute_base scalars mismatch"
+                );
+
+                // Also verify V1 parity on random map.
+                let (mut g1a, mut g1s) = (Vec::new(), [0f32; N_SCALARS]);
+                let (w1a, w1s) = v1_ref(&s);
+                node_features(&s, &mut g1a, &mut g1s);
+                assert_eq!(g1a, w1a);
+                assert_eq!(g1s.map(f32::to_bits), w1s.map(f32::to_bits));
+
+                let mut opts = s.options();
+                if opts.is_empty() {
+                    break;
+                }
+                opts.sort_unstable();
+                step_rng ^= step_rng << 13;
+                step_rng ^= step_rng >> 7;
+                step_rng ^= step_rng << 17;
+                let pick = opts[(step_rng as usize) % opts.len()];
+                s = s.child(pick);
+            }
+        }
     }
 }

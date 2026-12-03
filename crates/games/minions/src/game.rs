@@ -49,9 +49,13 @@
 //! played out — the full game has no draws, but two passive players can shuffle
 //! forever, and self-play needs a bound.
 
+use anyhow::{bail, Result};
 use playground_core::{Game, Outcome, Player, SearchOutcome, Solver};
 
-use crate::map::{self, cell_name, dist, IS_GRAVEYARD, NECRO_START, NUM_CELLS};
+use crate::bitboard::{has, Bb, FULL};
+use crate::map::{
+    self, cell_name, dist, rot, rot_bb, DEFAULT_GRAVEYARD_BB, NECRO_START, NUM_CELLS,
+};
 #[cfg(test)]
 use crate::map::{NEIGHBORS, NO_CELL};
 use crate::units::{Attack, Unit, BUYABLE, NUM_UNITS};
@@ -315,6 +319,10 @@ pub struct MinionsState {
     pub ply: u32,
     /// 0 = in progress, 1 = first wins, 2 = second wins, 3 = draw.
     pub winner: u8,
+    /// Graveyard hex bitboard (bit `i` set iff cell `i` is a graveyard).
+    pub graveyards: Bb,
+    /// Water hex bitboard (bit `i` set iff cell `i` is water; always 0 in Step 1).
+    pub water: Bb,
 }
 
 impl MinionsState {
@@ -331,7 +339,7 @@ impl MinionsState {
     /// flip. Self-inverse, which `canonical_round_trips` checks.
     /// [`Game::encode_state`]'s bytes, into a buffer padded to whole words
     /// (the padding stays zero).
-    pub fn encode_into(&self, out: &mut [u8; STATE_WORDS * 8]) {
+    fn encode_legacy_into(&self, out: &mut [u8; LEGACY_STATE_WORDS * 8]) {
         let mut at = 0;
         let mut put = |b: &[u8]| {
             out[at..at + b.len()].copy_from_slice(b);
@@ -355,10 +363,21 @@ impl MinionsState {
         put(&self.turn.to_le_bytes());
         put(&self.ply.to_le_bytes());
         put(&[self.winner]);
-        debug_assert_eq!(at, STATE_BYTES);
+        debug_assert_eq!(at, LEGACY_STATE_BYTES);
     }
 
-    fn hash_encoded(buf: &[u8; STATE_WORDS * 8]) -> u128 {
+    /// [`Game::encode_state`]'s bytes, into a buffer padded to whole words
+    /// (the padding stays zero).
+    pub fn encode_into(&self, out: &mut [u8; STATE_WORDS * 8]) {
+        let mut legacy = [0u8; LEGACY_STATE_WORDS * 8];
+        self.encode_legacy_into(&mut legacy);
+        out[..LEGACY_STATE_BYTES].copy_from_slice(&legacy[..LEGACY_STATE_BYTES]);
+        out[LEGACY_STATE_BYTES..LEGACY_STATE_BYTES + 16]
+            .copy_from_slice(&self.graveyards.to_le_bytes());
+        out[LEGACY_STATE_BYTES + 16..STATE_BYTES].copy_from_slice(&self.water.to_le_bytes());
+    }
+
+    fn hash_legacy(buf: &[u8; LEGACY_STATE_WORDS * 8], graveyards: Bb, water: Bb) -> u128 {
         let fmix = |mut k: u64| {
             k ^= k >> 33;
             k = k.wrapping_mul(0xff51afd7ed558ccd);
@@ -374,25 +393,42 @@ impl MinionsState {
                 .wrapping_mul(0x4cf5ad432745937f)
                 .rotate_left(27);
         }
-        let (a, b) = (fmix(a ^ b.rotate_left(17)), fmix(b ^ STATE_BYTES as u64));
+        if graveyards != DEFAULT_GRAVEYARD_BB || water != 0 {
+            for w in [
+                graveyards as u64,
+                (graveyards >> 64) as u64,
+                water as u64,
+                (water >> 64) as u64,
+                STATE_BYTES as u64,
+            ] {
+                a = (a ^ w).wrapping_mul(0x87c37b91114253d5).rotate_left(31);
+                b = (b ^ w.rotate_left(29))
+                    .wrapping_mul(0x4cf5ad432745937f)
+                    .rotate_left(27);
+            }
+        }
+        let (a, b) = (
+            fmix(a ^ b.rotate_left(17)),
+            fmix(b ^ LEGACY_STATE_BYTES as u64),
+        );
         ((a as u128) << 64) | b as u128
     }
 
     /// A 128-bit hash of the encoded state: two independent multiply-mix lanes
     /// over its words, each finished with murmur3's `fmix64`.
     pub fn key(&self) -> u128 {
-        let mut buf = [0u8; STATE_WORDS * 8];
-        self.encode_into(&mut buf);
-        Self::hash_encoded(&buf)
+        let mut buf = [0u8; LEGACY_STATE_WORDS * 8];
+        self.encode_legacy_into(&mut buf);
+        Self::hash_legacy(&buf, self.graveyards, self.water)
     }
 
     /// Position-only 128-bit hash ignoring `ply` (atomic action count within a turn),
     /// so identical post-turn states reached via different action counts deduplicate cleanly.
     pub fn pos_key(&self) -> u128 {
-        let mut buf = [0u8; STATE_WORDS * 8];
-        self.encode_into(&mut buf);
-        buf[STATE_BYTES - 5..STATE_BYTES - 1].fill(0);
-        Self::hash_encoded(&buf)
+        let mut buf = [0u8; LEGACY_STATE_WORDS * 8];
+        self.encode_legacy_into(&mut buf);
+        buf[PLY_OFFSET..PLY_OFFSET + 4].fill(0);
+        Self::hash_legacy(&buf, self.graveyards, self.water)
     }
 
     /// Position equality ignoring `ply`.
@@ -406,6 +442,8 @@ impl MinionsState {
             && self.phase == other.phase
             && self.turn == other.turn
             && self.winner == other.winner
+            && self.graveyards == other.graveyards
+            && self.water == other.water
     }
 
     pub fn canonical(&self) -> Self {
@@ -424,7 +462,7 @@ impl MinionsState {
     pub fn rotated(&self) -> Self {
         let mut out = self.clone();
         for i in 0..NUM_CELLS {
-            let j = crate::map::rot(i);
+            let j = rot(i);
             let c = self.cells[i];
             // Flip the owner so the mover's pieces are always side 0.
             out.cells[j] = if c == 0 {
@@ -446,7 +484,25 @@ impl MinionsState {
             2 => 1,
             w => w,
         };
+        out.graveyards = rot_bb(self.graveyards);
+        out.water = rot_bb(self.water);
         out
+    }
+
+    /// Opening position on a specific `(graveyards, water)` map with default starting money.
+    pub fn with_map(graveyards: Bb, water: Bb) -> Self {
+        let mut s = Self::default();
+        s.graveyards = graveyards;
+        s.water = water;
+        s
+    }
+
+    /// Opening position on a specific `(graveyards, water)` map with a starting-money handicap.
+    pub fn with_map_and_bid(bid: i16, graveyards: Bb, water: Bb) -> Self {
+        let mut s = Self::with_bid(bid);
+        s.graveyards = graveyards;
+        s.water = water;
+        s
     }
 
     /// Opening position with a starting-money handicap, as *blue's* (second
@@ -490,6 +546,8 @@ impl Default for MinionsState {
             turn: 0,
             ply: 0,
             winner: 0,
+            graveyards: DEFAULT_GRAVEYARD_BB,
+            water: 0,
         };
         me.prime_nw_hist();
         me
@@ -535,9 +593,7 @@ impl MinionsState {
     /// Graveyards `side` currently occupies — its income, and its progress
     /// toward a graveyard-control win.
     pub fn graveyards_held(&self, side: u8) -> u32 {
-        (0..NUM_CELLS)
-            .filter(|&i| IS_GRAVEYARD[i] && self.cells[i] != 0 && cell_side(self.cells[i]) == side)
-            .count() as u32
+        (self.side_bb(side) & self.graveyards).count_ones()
     }
 
     /// Empty cells adjacent to one of `side`'s spawners (necromancer, zombie).
@@ -807,8 +863,10 @@ impl MinionsState {
                 let i = map::idx(x as u8, y as u8) as usize;
                 let c = self.cells[i];
                 let ch = if c == 0 {
-                    if IS_GRAVEYARD[i] {
+                    if has(self.graveyards, i as u8) {
                         '$'
+                    } else if has(self.water, i as u8) {
+                        '~'
                     } else {
                         '.'
                     }
@@ -1220,7 +1278,7 @@ impl Game for Minions {
         // The graveyard mask stays. It is constant across *examples* but varies
         // across *cells*, and the trunk is fully convolutional — this plane is
         // the only thing telling it which six cells decide the game.
-        plane(&mut |i| IS_GRAVEYARD[i] as u8, &mut out);
+        plane(&mut |i| has(state.graveyards, i as u8) as u8, &mut out);
         for side in [me, 1 - me] {
             let m = state.money[side as usize].min(255) as u8;
             plane(&mut |_| m, &mut out);
@@ -1249,13 +1307,14 @@ impl Game for Minions {
         buf[..STATE_BYTES].to_vec()
     }
 
-    fn decode_state(bytes: &[u8]) -> anyhow::Result<Self::State> {
-        if bytes.len() != STATE_BYTES {
-            anyhow::bail!(
-                "minions state: expected {STATE_BYTES} bytes, got {}",
-                bytes.len()
-            );
-        }
+    fn decode_state(bytes: &[u8]) -> Result<Self::State> {
+        let has_map = match bytes.len() {
+            LEGACY_STATE_BYTES => false,
+            STATE_BYTES => true,
+            got => bail!(
+                "minions state: expected {STATE_BYTES} (or legacy {LEGACY_STATE_BYTES}) bytes, got {got}"
+            ),
+        };
         let mut s = MinionsState {
             cells: [0; NUM_CELLS],
             pstate: [0; NUM_CELLS],
@@ -1267,6 +1326,8 @@ impl Game for Minions {
             turn: 0,
             ply: 0,
             winner: 0,
+            graveyards: DEFAULT_GRAVEYARD_BB,
+            water: 0,
         };
         let mut o = 0;
         s.cells.copy_from_slice(&bytes[o..o + NUM_CELLS]);
@@ -1290,14 +1351,31 @@ impl Game for Minions {
         s.turn = u16::from_le_bytes([bytes[o + 2], bytes[o + 3]]);
         s.ply = u32::from_le_bytes([bytes[o + 4], bytes[o + 5], bytes[o + 6], bytes[o + 7]]);
         s.winner = bytes[o + 8];
+        if has_map {
+            let gy_off = LEGACY_STATE_BYTES;
+            s.graveyards = u128::from_le_bytes(bytes[gy_off..gy_off + 16].try_into().unwrap());
+            s.water = u128::from_le_bytes(bytes[gy_off + 16..gy_off + 32].try_into().unwrap());
+            if s.graveyards & !FULL != 0 {
+                bail!("minions state: graveyards mask has out-of-board bits");
+            }
+            if s.water & !FULL != 0 {
+                bail!("minions state: water mask has out-of-board bits");
+            }
+            if s.graveyards & s.water != 0 {
+                bail!("minions state: graveyards and water masks overlap");
+            }
+            if s.water != 0 {
+                bail!("minions state: water tiles are not supported in Step 1");
+            }
+        }
 
         for (i, &c) in s.cells.iter().enumerate() {
             if c as usize > 2 * NUM_UNITS {
-                anyhow::bail!("minions state: bad cell byte {c} at {}", cell_name(i as u8));
+                bail!("minions state: bad cell byte {c} at {}", cell_name(i as u8));
             }
         }
         if s.side > 1 || s.phase > PHASE_SPAWN || s.winner > 3 {
-            anyhow::bail!("minions state: bad side/phase/winner byte");
+            bail!("minions state: bad side/phase/winner byte");
         }
 
         Ok(s)
@@ -1334,16 +1412,25 @@ impl Game for Minions {
     }
 }
 
-/// Wire size of an encoded state.
-pub const STATE_BYTES: usize = NUM_CELLS   // cells
-    + NUM_CELLS                            // pstate
-    + 4                                    // money
-    + 2 * BUYABLE.len()                    // reinforcements
-    + 2 * ADJ_WINDOW                       // nw_hist
-    + 1 + 1 + 2 + 4 + 1;
+/// Wire size of a legacy encoded state (before per-state `graveyards` / `water` bitmasks).
+pub const LEGACY_STATE_BYTES: usize = NUM_CELLS // cells
+    + NUM_CELLS                                 // pstate
+    + 4                                         // money
+    + 2 * BUYABLE.len()                         // reinforcements
+    + 2 * ADJ_WINDOW                            // nw_hist
+    + 1 + 1 + 2 + 4 + 1;                        // side, phase, turn, ply, winner
 
-/// [`STATE_BYTES`] in whole 8-byte words, for [`MinionsState::key`].
-pub const STATE_WORDS: usize = STATE_BYTES.div_ceil(8); // side, phase, turn, ply, winner
+/// Byte offset of `ply` (`u32 LE`) in both legacy and v2 encoded states.
+pub const PLY_OFFSET: usize = LEGACY_STATE_BYTES - 5;
+
+/// [`LEGACY_STATE_BYTES`] in whole 8-byte words, for [`MinionsState::key`].
+pub const LEGACY_STATE_WORDS: usize = LEGACY_STATE_BYTES.div_ceil(8);
+
+/// Wire size of an encoded state: legacy layout plus `graveyards` (16B) and `water` (16B) u128 LE bitmasks.
+pub const STATE_BYTES: usize = LEGACY_STATE_BYTES + 32;
+
+/// [`STATE_BYTES`] in whole 8-byte words.
+pub const STATE_WORDS: usize = STATE_BYTES.div_ceil(8);
 
 impl Solver for Minions {
     fn choose_move(state: &Self::State) -> SearchOutcome<Self::Move> {
@@ -2420,5 +2507,191 @@ mod game_score_tests {
             game_score(&fast, 0) > game_score(&slow, 0),
             "an 80-point speed bonus must outweigh a 40-point material deficit"
         );
+    }
+}
+
+#[cfg(test)]
+mod rmap_state_tests {
+    use playground_core::Game;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    use super::{
+        Minions, MinionsMove, MinionsState, LEGACY_STATE_BYTES, PLY_OFFSET, STATE_BYTES,
+    };
+    use crate::bitboard::{bit, cells, has, Bb, FULL};
+    use crate::map::{
+        generate_random_map, reflect_necro, rot, rot_bb, DEFAULT_GRAVEYARD_BB, NUM_CELLS,
+    };
+    use crate::units::Unit;
+
+    #[test]
+    fn wire_sizes_and_legacy_decode_round_trip() {
+        #[cfg(not(feature = "board10"))]
+        {
+            assert_eq!(LEGACY_STATE_BYTES, 133);
+            assert_eq!(STATE_BYTES, 165);
+            assert_eq!(PLY_OFFSET, 128);
+        }
+        #[cfg(feature = "board10")]
+        {
+            assert_eq!(LEGACY_STATE_BYTES, 235);
+            assert_eq!(STATE_BYTES, 267);
+            assert_eq!(PLY_OFFSET, 230);
+        }
+
+        let mut base = MinionsState::with_bid(5);
+        base.ply = 42;
+        let v2 = Minions::encode_state(&base);
+        assert_eq!(v2.len(), STATE_BYTES);
+        assert_eq!(
+            u32::from_le_bytes(v2[PLY_OFFSET..PLY_OFFSET + 4].try_into().unwrap()),
+            42
+        );
+
+        // Legacy payload is exact prefix of v2 payload.
+        let legacy = &v2[..LEGACY_STATE_BYTES];
+        let dec_legacy = Minions::decode_state(legacy).expect("legacy decode");
+        assert_eq!(dec_legacy, base);
+        assert_eq!(dec_legacy.graveyards, DEFAULT_GRAVEYARD_BB);
+        assert_eq!(dec_legacy.water, 0);
+        assert_eq!(Minions::encode_state(&dec_legacy), v2);
+
+        // Random map v2 round-trip.
+        let mut rng = ChaCha8Rng::seed_from_u64(99);
+        let (gy, water) = generate_random_map(&mut rng, false);
+        assert_ne!(gy, DEFAULT_GRAVEYARD_BB);
+        let rstate = MinionsState::with_map_and_bid(4, gy, water);
+        let enc = Minions::encode_state(&rstate);
+        assert_eq!(enc.len(), STATE_BYTES);
+        let dec = Minions::decode_state(&enc).expect("v2 decode");
+        assert_eq!(dec, rstate);
+        assert_eq!(dec.graveyards, gy);
+        assert_eq!(dec.water, 0);
+    }
+
+    #[test]
+    fn decode_state_rejects_invalid_map_masks_and_step1_water() {
+        let base = MinionsState::with_bid(3);
+        let good = Minions::encode_state(&base);
+
+        // 1. Out-of-board graveyard bit.
+        let mut bad_gy = good.clone();
+        let oob: Bb = DEFAULT_GRAVEYARD_BB | (1u128 << NUM_CELLS);
+        bad_gy[LEGACY_STATE_BYTES..LEGACY_STATE_BYTES + 16].copy_from_slice(&oob.to_le_bytes());
+        assert!(Minions::decode_state(&bad_gy).is_err());
+
+        // 2. Out-of-board water bit.
+        let mut bad_w = good.clone();
+        let oob_w: Bb = 1u128 << NUM_CELLS;
+        bad_w[LEGACY_STATE_BYTES + 16..LEGACY_STATE_BYTES + 32]
+            .copy_from_slice(&oob_w.to_le_bytes());
+        assert!(Minions::decode_state(&bad_w).is_err());
+
+        // 3. Overlapping graveyards and water.
+        let first_gy = cells(DEFAULT_GRAVEYARD_BB).next().unwrap();
+        let mut overlap = good.clone();
+        overlap[LEGACY_STATE_BYTES + 16..LEGACY_STATE_BYTES + 32]
+            .copy_from_slice(&bit(first_gy).to_le_bytes());
+        assert!(Minions::decode_state(&overlap).is_err());
+
+        // 4. Valid non-overlapping water rejected in Step 1.
+        let free = cells(FULL & !DEFAULT_GRAVEYARD_BB).next().unwrap();
+        let mut step1_water = good.clone();
+        step1_water[LEGACY_STATE_BYTES + 16..LEGACY_STATE_BYTES + 32]
+            .copy_from_slice(&bit(free).to_le_bytes());
+        let err = Minions::decode_state(&step1_water).unwrap_err();
+        assert!(
+            err.to_string().contains("water"),
+            "expected clear water error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn pos_key_and_same_position_ignore_ply_but_distinguish_graveyards() {
+        let mut rng = ChaCha8Rng::seed_from_u64(777);
+        let (gy_a, _) = generate_random_map(&mut rng, false);
+        let mut gy_b = gy_a;
+        while gy_b == gy_a {
+            gy_b = generate_random_map(&mut rng, false).0;
+        }
+
+        let mut a1 = MinionsState::with_map_and_bid(3, gy_a, 0);
+        let mut a2 = a1.clone();
+        a1.ply = 1;
+        a2.ply = 19;
+        assert_ne!(a1.key(), a2.key());
+        assert_eq!(a1.pos_key(), a2.pos_key());
+        assert!(a1.same_position(&a2));
+
+        let b1 = MinionsState::with_map_and_bid(3, gy_b, 0);
+        let mut b2 = b1.clone();
+        b2.ply = a1.ply;
+        assert_ne!(a1.key(), b2.key());
+        assert_ne!(a1.pos_key(), b2.pos_key());
+        assert!(!a1.same_position(&b2));
+
+        let mut def = MinionsState::with_bid(3);
+        def.ply = a1.ply;
+        if gy_a != DEFAULT_GRAVEYARD_BB {
+            assert_ne!(a1.key(), def.key());
+            assert_ne!(a1.pos_key(), def.pos_key());
+            assert!(!a1.same_position(&def));
+        }
+    }
+
+    #[test]
+    fn rotated_is_exact_automorphism_on_rotational_and_reflectional_maps() {
+        let mut found_rot_only = None;
+        let mut found_refl_only = None;
+        for seed in 0..500u64 {
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            let (gy, _) = generate_random_map(&mut rng, false);
+            let is_rot = rot_bb(gy) == gy;
+            let refl_bb = cells(gy).fold(0u128, |acc, c| acc | bit(reflect_necro(c as usize) as u8));
+            let is_refl = refl_bb == gy;
+            if is_rot && !is_refl && found_rot_only.is_none() {
+                found_rot_only = Some(gy);
+            }
+            if is_refl && !is_rot && found_refl_only.is_none() {
+                found_refl_only = Some(gy);
+            }
+            if found_rot_only.is_some() && found_refl_only.is_some() {
+                break;
+            }
+        }
+        let rot_gy = found_rot_only.expect("rotational-only map");
+        let refl_gy = found_refl_only.expect("reflectional-only map");
+
+        for gy in [rot_gy, refl_gy] {
+            let mut s = MinionsState::with_map_and_bid(4, gy, 0);
+            // Place a friendly zombie on one graveyard and enemy zombie on another.
+            let g_list: Vec<u8> = cells(gy).collect();
+            let g0 = g_list[0];
+            let g1 = g_list[1];
+            s.cells[g0 as usize] = 1 + Unit::Zombie as u8;
+            s.cells[g1 as usize] = 1 + Unit::Zombie as u8 + 6;
+            s.prime_nw_hist();
+
+            let r = s.rotated();
+            assert_eq!(r.rotated(), s, "rotated() must be an involution");
+            assert_eq!(r.graveyards, rot_bb(s.graveyards));
+            assert_eq!(r.graveyards_held(0), s.graveyards_held(1));
+            assert_eq!(r.graveyards_held(1), s.graveyards_held(0));
+
+            // Plane 12 (graveyards) in to_features must reflect dynamic graveyards and rotate cleanly.
+            let f_s = Minions::to_features(&s);
+            let f_r = Minions::to_features(&r);
+            let off = 12 * NUM_CELLS;
+            for i in 0..NUM_CELLS {
+                assert_eq!(f_s[off + i], has(s.graveyards, i as u8) as u8);
+                assert_eq!(f_r[off + rot(i)], f_s[off + i]);
+            }
+
+            // End-of-turn income + transition must commute with rotated().
+            let s_end = Minions::apply(&s, &MinionsMove::EndPhase);
+            let r_end = Minions::apply(&r, &MinionsMove::EndPhase);
+            assert_eq!(s_end.rotated(), r_end);
+        }
     }
 }

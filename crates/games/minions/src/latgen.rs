@@ -49,7 +49,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{ensure, Result};
+use anyhow::{bail, ensure, Result};
 use foldhash::quality::FixedState;
 use playground_core::Game;
 use rand::seq::SliceRandom;
@@ -58,7 +58,10 @@ use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, Normal};
 use serde_json::{from_slice, json, to_vec, Value};
 
-use crate::game::{Minions, MinionsState, BID_MAX, BID_MIN, MAX_TURNS, STATE_BYTES};
+use crate::bitboard::Bb;
+use crate::game::{
+    Minions, MinionsState, BID_MAX, BID_MIN, LEGACY_STATE_BYTES, MAX_TURNS, STATE_BYTES,
+};
 use crate::lattice::{
     keep_sink_trunks, necro_kill, noisy_pick, ExpandReq, Key, Kind, KthMode, Lattice, LatticeEval,
     Need, Pending, Rooted, RootedParams, T2Record, Trunk, Walk, WalkParams, NONE,
@@ -66,7 +69,7 @@ use crate::lattice::{
 use crate::lattice_ort::eval_lview_v2_opt;
 use crate::lattice_ui::{board_hex, post_position, turn_label};
 use crate::lview::{decl_features_ver, decl_state, net_slot, node_features_ver, push_features};
-use crate::map::NUM_CELLS;
+use crate::map::{generate_random_map, DEFAULT_GRAVEYARD_BB, NUM_CELLS};
 use crate::steps::{Stage, StepState, View, MAX_ACTIVE, N_SCALARS};
 use crate::stepsp::{
     encode_record, even_bid_target, outcome_code, with_money_bid, EVEN_BID_MAX, OUTCOME_AT,
@@ -522,6 +525,9 @@ pub struct GenConfig {
     /// With `kth_cdf`: a kid's turns only from the descents started
     /// through it ([`Rooted::sink_kids`]).
     pub kth_own: bool,
+    /// Probability (`0.0..=1.0`, default `0.0`) that a newly started game samples a random
+    /// symmetric graveyard map via [`generate_random_map`] instead of the default static map.
+    pub random_map_frac: f64,
 }
 
 impl GenConfig {
@@ -792,10 +798,44 @@ pub struct CarryoverLoad {
     pub dropped_pending_records: u64,
 }
 
+fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+fn upgrade_glog_hex_field(entry: &mut Value, key: &str) -> Result<()> {
+    let Some(obj) = entry.as_object_mut() else {
+        return Ok(());
+    };
+    let Some(hex) = obj.get(key).and_then(Value::as_str) else {
+        return Ok(());
+    };
+    if hex.len() != LEGACY_STATE_BYTES * 2 {
+        return Ok(());
+    }
+    let Some(raw) = decode_hex_bytes(hex) else {
+        bail!("carryover glog field `{key}` has invalid hex");
+    };
+    let state = Minions::decode_state(&raw)?;
+    obj.insert(key.to_string(), Value::String(board_hex(&state)));
+    Ok(())
+}
+
 /// Load paused in-flight games from an `MCAR` v1 carryover file (returns empty if missing).
 ///
 /// Structural mismatches (bad magic/version, wrong board cell count or record/state sizes,
 /// truncation, trailing bytes, duplicate salts, terminal states) return `Err`.
+/// Legacy `LEGACY_STATE_BYTES` carryover files are accepted and transparently upgraded to
+/// `STATE_BYTES` across `state`, `final_pending`, and `glog_turns`.
 /// Feature/mode changes (`lview`, `lview_v2`, `t1_final`) preserve the paused board positions
 /// while dropping incompatible pre-encoded pending record buffers (counted in
 /// [`CarryoverLoad::dropped_pending_records`]) so a net V1->V2 upgrade or mode switch never
@@ -842,10 +882,11 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<CarryoverL
     );
     let state_bytes = u32::from_le_bytes(b[16..20].try_into().unwrap()) as usize;
     ensure!(
-        state_bytes == STATE_BYTES,
-        "{}: carryover state_bytes {state_bytes} != expected {STATE_BYTES}",
+        state_bytes == STATE_BYTES || state_bytes == LEGACY_STATE_BYTES,
+        "{}: carryover state_bytes {state_bytes} != expected {STATE_BYTES} (or legacy {LEGACY_STATE_BYTES})",
         path.display()
     );
+    let upgrade_legacy = state_bytes == LEGACY_STATE_BYTES;
     let game_count = u32::from_le_bytes(b[20..24].try_into().unwrap()) as usize;
 
     let mut pos = CARRYOVER_HEADER_BYTES;
@@ -880,8 +921,13 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<CarryoverL
         );
         let gens_carried = u16::from_le_bytes(take(&mut pos, 2)?.try_into().unwrap());
         let _pad = take(&mut pos, 2)?;
-        let state = take(&mut pos, state_bytes)?.to_vec();
-        let real = Minions::decode_state(&state)?;
+        let raw_state = take(&mut pos, state_bytes)?;
+        let real = Minions::decode_state(raw_state)?;
+        let state = if upgrade_legacy {
+            Minions::encode_state(&real)
+        } else {
+            raw_state.to_vec()
+        };
         ensure!(
             real.winner == 0 && real.turn < MAX_TURNS,
             "{}: carried game {gi} (salt {salt}) is already terminal (winner={}, turn={})",
@@ -921,21 +967,32 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<CarryoverL
         for _ in 0..final_count {
             let visits = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap());
             let st = take(&mut pos, state_bytes)?;
-            let _ = Minions::decode_state(st)?;
+            let dec = Minions::decode_state(st)?;
             if !drop_final {
-                final_pending.push((st.to_vec(), visits));
+                let norm = if upgrade_legacy {
+                    Minions::encode_state(&dec)
+                } else {
+                    st.to_vec()
+                };
+                final_pending.push((norm, visits));
             }
         }
         if drop_final {
             dropped_pending_records += final_count as u64;
         }
         let glog_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
-        let glog_turns = if glog_len == 0 {
+        let mut glog_turns = if glog_len == 0 {
             Vec::new()
         } else {
             let raw = take(&mut pos, glog_len)?;
             from_slice::<Vec<Value>>(raw)?
         };
+        if upgrade_legacy {
+            for entry in &mut glog_turns {
+                upgrade_glog_hex_field(entry, "pos")?;
+                upgrade_glog_hex_field(entry, "final")?;
+            }
+        }
         games.push(CarriedGame {
             salt,
             gens_carried,
@@ -1068,6 +1125,7 @@ pub struct VarPoolConfig {
     pub handicap_mean: f64,
     pub handicap_std: f64,
     pub random_handicap: bool,
+    pub random_map_frac: f64,
 }
 
 /// Summary statistics returned and printed by [`build_var_pool`].
@@ -1152,11 +1210,14 @@ pub fn build_var_pool(cfg: &VarPoolConfig) -> Result<VarPoolSummary> {
         cfg.handicap_mean.is_finite() && cfg.handicap_std.is_finite() && cfg.handicap_std >= 0.0,
         "var-pool: invalid handicap parameters"
     );
+    ensure!(
+        cfg.random_map_frac.is_finite() && (0.0..=1.0).contains(&cfg.random_map_frac),
+        "var-pool: --random-map-frac must be in [0, 1]"
+    );
 
     let max_t = usize::from(MAX_TURNS);
     let mut raw_inputs = 0usize;
-    let mut expected_state_len: Option<usize> = None;
-    // Per depth tranche: dedup exact encoded state -> (value_sum, count, min_source).
+    // Per depth tranche: dedup exact canonical v2 encoded state -> (value_sum, count, min_source).
     let mut per_depth_map: Vec<HashMap<Vec<u8>, (f64, u32, u8)>> =
         (0..max_t).map(|_| HashMap::new()).collect();
 
@@ -1164,23 +1225,25 @@ pub fn build_var_pool(cfg: &VarPoolConfig) -> Result<VarPoolSummary> {
         let recs = load_mvar(path)?;
         raw_inputs += recs.len();
         for r in recs {
-            if let Some(len) = expected_state_len {
-                ensure!(
-                    r.state.len() == len,
-                    "{}: MVAR state_len {} differs from earlier input {}",
-                    path.display(),
-                    r.state.len(),
-                    len
-                );
-            } else {
-                expected_state_len = Some(r.state.len());
-            }
+            ensure!(
+                r.state.len() == STATE_BYTES || r.state.len() == LEGACY_STATE_BYTES,
+                "{}: MVAR state_len {} != expected {} (or legacy {})",
+                path.display(),
+                r.state.len(),
+                STATE_BYTES,
+                LEGACY_STATE_BYTES
+            );
             let t = usize::from(r.turn);
             if t == 0 || t >= max_t || !r.value.is_finite() {
                 continue;
             }
+            let state = if r.state.len() == LEGACY_STATE_BYTES {
+                Minions::encode_state(&Minions::decode_state(&r.state)?)
+            } else {
+                r.state
+            };
             let entry = per_depth_map[t]
-                .entry(r.state)
+                .entry(state)
                 .or_insert((0.0, 0, r.source));
             entry.0 += f64::from(r.value);
             entry.1 += 1;
@@ -1311,7 +1374,12 @@ pub fn build_var_pool(cfg: &VarPoolConfig) -> Result<VarPoolSummary> {
             Some(dist) => (dist.sample(&mut rng).round() as i16).clamp(BID_MIN, BID_MAX),
             None => (cfg.handicap_mean.round() as i16).clamp(BID_MIN, BID_MAX),
         };
-        let ms = MinionsState::with_bid(h);
+        let ms = if cfg.random_map_frac > 0.0 && rng.gen::<f64>() < cfg.random_map_frac {
+            let (gy, water) = generate_random_map(&mut rng, false);
+            MinionsState::with_map_and_bid(h, gy, water)
+        } else {
+            MinionsState::with_bid(h)
+        };
         let salt: u64 = rng.gen();
         pool.push(StepState::begin(&ms, salt));
     }
@@ -2276,7 +2344,14 @@ impl Worker<'_> {
     /// A new game's start position with handicap `h`; with `random_start_parity`, half of them start at turn 1
     /// (the game one turn shorter), so turns left no longer tells which seat moves.
     fn start_state(&mut self, h: i16, salt: u64) -> StepState {
-        let mut s = crate::game::MinionsState::with_bid(h);
+        let mut s = if self.cfg.random_map_frac > 0.0
+            && self.rng.gen::<f64>() < self.cfg.random_map_frac
+        {
+            let (gy, water) = generate_random_map(&mut self.rng, false);
+            MinionsState::with_map_and_bid(h, gy, water)
+        } else {
+            MinionsState::with_bid(h)
+        };
         if self.cfg.random_start_parity && self.rng.gen::<bool>() {
             s.turn = 1;
             s.prime_nw_hist();
@@ -6492,12 +6567,11 @@ struct InFlight {
     idle: bool,
 }
 
-/// The bid at which the tier-1 values rate the opening even (as
-/// [`crate::stepsp::bid`]).
-pub fn lattice_bid(eval: &dyn LatticeEval) -> Result<i16> {
-    use crate::game::{MinionsState, BID_MAX, BID_MIN};
+/// The bid at which the tier-1 values rate the opening on `(graveyards, water)` even
+/// (as [`crate::stepsp::bid_on_map`]).
+pub fn lattice_bid_on_map(eval: &dyn LatticeEval, graveyards: Bb, water: Bb) -> Result<i16> {
     let v = |b: i16| -> Result<f32> {
-        let s = StepState::begin(&MinionsState::with_bid(b), 0);
+        let s = StepState::begin(&MinionsState::with_map_and_bid(b, graveyards, water), 0);
         Ok(eval.value(&[&s])?[0])
     };
     let (mut lo, mut hi) = (BID_MIN, BID_MAX);
@@ -6516,6 +6590,12 @@ pub fn lattice_bid(eval: &dyn LatticeEval) -> Result<i16> {
         }
     }
     Ok(lo)
+}
+
+/// The bid at which the tier-1 values rate the opening even (as
+/// [`crate::stepsp::bid`]).
+pub fn lattice_bid(eval: &dyn LatticeEval) -> Result<i16> {
+    lattice_bid_on_map(eval, DEFAULT_GRAVEYARD_BB, 0)
 }
 
 fn make_worker<'a>(
@@ -6842,7 +6922,12 @@ fn make_worker<'a>(
 }
 
 pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
-    if std::env::var("STEPS_EXACT_DUP").is_ok() {
+    ensure!(
+        cfg.random_map_frac.is_finite() && (0.0..=1.0).contains(&cfg.random_map_frac),
+        "lattice-gen: --random-map-frac must be in [0, 1], got {}",
+        cfg.random_map_frac
+    );
+    if env::var("STEPS_EXACT_DUP").is_ok() {
         let _ = crate::steps::EXACT_DUP.set(Default::default());
     }
     let t1_dir = cfg.out.join("t1");
@@ -8150,7 +8235,7 @@ mod tests {
     use anyhow::Result;
     use half::f16;
     use playground_core::Game;
-    use serde_json::{from_slice, json, Value};
+    use serde_json::{from_slice, json, to_vec, Value};
 
     use super::{
         atomic_tmp_path, build_var_pool, effective_temp1_dir1, generate, is_decided_turn,
@@ -8158,22 +8243,23 @@ mod tests {
         rooted_phase, save_carryover, save_mvar, save_pool, select_stage_balanced,
         t1_batch_should_send, t1_quota_progress, terminal_winner_turn, var_early_mult_at,
         var_pool_quotas, CarriedGame, CarryoverMeta, DecidedState, GenConfig, GenCounters, Next,
-        Req, RootedGroup, RootedPool, Task, VarPoolConfig, VarRec, Worker, E_REC_BYTES,
-        HANDICAP_MEAN, MVAR_MAGIC, T2_KID_BYTES, T2_REC_BYTES, VAR_SRC_CHOSEN, VAR_SRC_T1,
-        VAR_SRC_T2,
+        Req, RootedGroup, RootedPool, Task, VarPoolConfig, VarRec, Worker, CARRYOVER_MAGIC,
+        CARRYOVER_VERSION, E_REC_BYTES, HANDICAP_MEAN, MVAR_MAGIC, T2_KID_BYTES, T2_REC_BYTES,
+        VAR_SRC_CHOSEN, VAR_SRC_T1, VAR_SRC_T2,
     };
-    use crate::game::{Minions, MinionsState, MAX_TURNS};
+    use crate::game::{Minions, MinionsState, LEGACY_STATE_BYTES, MAX_TURNS, STATE_BYTES};
     use crate::lattice::tests::HashLatticeEval;
     use crate::lattice::{
         noisy_pick, ExpandOut, ExpandReq, Key, LatticeEval, Pending, RootedParams, ValueOut,
         WalkParams, INHERIT_STATS, NONE,
     };
+    use crate::lattice_ort::{eval_lview_v2, eval_lview_v2_opt, set_probe_lview_v2};
+    use crate::lattice_ui::board_hex;
+    use crate::lview::LV_SPAWN_SKIP;
+    use crate::map::{generate_random_map, DEFAULT_GRAVEYARD_BB, NUM_CELLS};
     use crate::selfplay::random_opening;
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
-    use crate::lattice_ort::{eval_lview_v2, eval_lview_v2_opt, set_probe_lview_v2};
-    use crate::lview::LV_SPAWN_SKIP;
-    use crate::map::NUM_CELLS;
     use crate::steps::{Stage, StepState, MAX_ACTIVE, N_SCALARS};
     use crate::stepsp::{
         lattice_even_bid, with_money_bid, EVEN_BID_MAX, OUTCOME_AT, REC_BYTES,
@@ -8348,6 +8434,7 @@ mod tests {
             rank_lcb_c: Vec::new(),
             kth_cdf: None,
             kth_own: false,
+            random_map_frac: 0.0,
         }
     }
 
@@ -9543,6 +9630,7 @@ mod tests {
             handicap_mean: HANDICAP_MEAN,
             handicap_std: 3.0,
             random_handicap: true,
+            random_map_frac: 0.0,
         };
         let summary = build_var_pool(&vp_cfg).unwrap();
         assert_eq!(summary.total, 16);
@@ -9619,6 +9707,7 @@ mod tests {
             handicap_mean: 3.5,
             handicap_std: 3.0,
             random_handicap: true,
+            random_map_frac: 0.0,
         };
         let sum_a = build_var_pool(&base_vp).unwrap();
         let sum_b = build_var_pool(&VarPoolConfig {
@@ -12154,5 +12243,213 @@ mod tests {
             tot_vals <= 4 * 8,
             "open_phase must evaluate <= 8 values per opening under t1_batch_override, got {tot_vals}"
         );
+    }
+
+    #[test]
+    fn mcar_legacy_upgrade_normalizes_state_final_pending_and_glog_turns() {
+        let dir = tempdir().unwrap();
+        let legacy_path = dir.path().join("legacy_carryover.bin");
+        let upgraded_path = dir.path().join("upgraded_carryover.bin");
+        let meta = CarryoverMeta {
+            lview: true,
+            lview_v2: true,
+            t1_final: true,
+        };
+
+        let mut s_now = MinionsState::with_bid(3);
+        s_now.turn = 4;
+        s_now.money = [7, 5];
+        s_now.prime_nw_hist();
+        let v2_now = Minions::encode_state(&s_now);
+        let leg_now = &v2_now[..LEGACY_STATE_BYTES];
+
+        let mut s_prev = MinionsState::with_bid(3);
+        s_prev.turn = 2;
+        s_prev.money = [4, 4];
+        s_prev.prime_nw_hist();
+        let v2_prev = Minions::encode_state(&s_prev);
+        let leg_prev = &v2_prev[..LEGACY_STATE_BYTES];
+
+        let hex_of = |bytes: &[u8]| -> String {
+            let mut s = String::with_capacity(bytes.len() * 2);
+            for &b in bytes {
+                s.push_str(&format!("{b:02x}"));
+            }
+            s
+        };
+        let leg_prev_hex = hex_of(leg_prev);
+        let glog_turns = vec![
+            json!({"pos": leg_prev_hex, "turn": 2, "picked": "end"}),
+            json!({"turn": 3, "picked": "end"}),
+        ];
+        let glog_bytes = to_vec(&glog_turns).unwrap();
+
+        // Manually construct a valid legacy MCAR v1 file with state_bytes == LEGACY_STATE_BYTES.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(CARRYOVER_MAGIC);
+        raw.extend_from_slice(&CARRYOVER_VERSION.to_le_bytes());
+        raw.extend_from_slice(&(NUM_CELLS as u16).to_le_bytes());
+        raw.push(meta.to_flags());
+        raw.push(0u8);
+        raw.extend_from_slice(&(REC_BYTES as u32).to_le_bytes());
+        raw.extend_from_slice(&(LEGACY_STATE_BYTES as u32).to_le_bytes());
+        raw.extend_from_slice(&1u32.to_le_bytes()); // game_count = 1
+        raw.extend_from_slice(&0xDEAD_BEEFu64.to_le_bytes()); // salt
+        raw.extend_from_slice(&2u16.to_le_bytes()); // gens_carried
+        raw.extend_from_slice(&0u16.to_le_bytes()); // pad
+        raw.extend_from_slice(leg_now);
+        raw.extend_from_slice(&0u32.to_le_bytes()); // lv_count
+        raw.extend_from_slice(&2u32.to_le_bytes()); // final_count = 2
+        raw.extend_from_slice(&12u32.to_le_bytes());
+        raw.extend_from_slice(leg_prev);
+        raw.extend_from_slice(&25u32.to_le_bytes());
+        raw.extend_from_slice(leg_now);
+        raw.extend_from_slice(&(glog_bytes.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&glog_bytes);
+        fs::write(&legacy_path, &raw).unwrap();
+
+        // Load legacy carryover: state, final_pending, and glog_turns["pos"] must all be upgraded to v2.
+        let loaded = load_carryover(&legacy_path, meta).unwrap();
+        assert_eq!(loaded.games.len(), 1);
+        let g = &loaded.games[0];
+        assert_eq!(g.state.len(), STATE_BYTES);
+        assert_eq!(g.state, v2_now);
+        assert_eq!(g.final_pending.len(), 2);
+        assert_eq!(g.final_pending[0].0.len(), STATE_BYTES);
+        assert_eq!(g.final_pending[0].0, v2_prev);
+        assert_eq!(g.final_pending[0].1, 12);
+        assert_eq!(g.final_pending[1].0.len(), STATE_BYTES);
+        assert_eq!(g.final_pending[1].0, v2_now);
+        assert_eq!(g.final_pending[1].1, 25);
+        assert_eq!(
+            g.glog_turns[0]["pos"].as_str().unwrap(),
+            board_hex(&s_prev)
+        );
+        assert_eq!(g.glog_turns[1]["turn"].as_u64(), Some(3));
+
+        // Saving the loaded legacy carryover back MUST succeed (no STATE_BYTES length panic/error) and round-trip!
+        save_carryover(&upgraded_path, meta, &loaded.games).unwrap();
+        let reloaded = load_carryover(&upgraded_path, meta).unwrap();
+        assert_eq!(reloaded.games.len(), 1);
+        assert_eq!(reloaded.games[0].state, v2_now);
+        assert_eq!(reloaded.games[0].final_pending, g.final_pending);
+        assert_eq!(reloaded.games[0].glog_turns, g.glog_turns);
+    }
+
+    #[test]
+    fn mvar_mixed_legacy_and_v2_dedup_and_random_map_starts() {
+        let dir = tempdir().unwrap();
+        let legacy_mvar = dir.path().join("legacy.mvar");
+        let v2_mvar = dir.path().join("v2.mvar");
+        let out_pool = dir.path().join("pool.bin");
+
+        let mut std_pos = MinionsState::with_bid(3);
+        std_pos.turn = 3;
+        std_pos.money = [6, 5];
+        std_pos.prime_nw_hist();
+        let v2_std = Minions::encode_state(&std_pos);
+        let leg_std = v2_std[..LEGACY_STATE_BYTES].to_vec();
+
+        let mut rng = ChaCha8Rng::seed_from_u64(5150);
+        let mut rgy = DEFAULT_GRAVEYARD_BB;
+        while rgy == DEFAULT_GRAVEYARD_BB {
+            rgy = generate_random_map(&mut rng, false).0;
+        }
+        let mut rand_pos = MinionsState::with_map_and_bid(3, rgy, 0);
+        rand_pos.turn = 3;
+        rand_pos.money = [6, 5];
+        rand_pos.prime_nw_hist();
+        let v2_rand = Minions::encode_state(&rand_pos);
+
+        save_mvar(
+            &legacy_mvar,
+            &[VarRec {
+                state: leg_std,
+                turn: 3,
+                value: 0.50,
+                source: VAR_SRC_CHOSEN,
+            }],
+        )
+        .unwrap();
+        save_mvar(
+            &v2_mvar,
+            &[
+                VarRec {
+                    state: v2_std.clone(),
+                    turn: 3,
+                    value: 0.50,
+                    source: VAR_SRC_T1,
+                },
+                VarRec {
+                    state: v2_rand.clone(),
+                    turn: 3,
+                    value: 0.50,
+                    source: VAR_SRC_T1,
+                },
+            ],
+        )
+        .unwrap();
+
+        let vp = VarPoolConfig {
+            inputs: vec![legacy_mvar, v2_mvar],
+            out: out_pool.clone(),
+            count: 10,
+            seed: 99,
+            start_frac: 0.5,
+            peak_turn: 10,
+            exp_base: 1.5,
+            even_tau: 0.15,
+            even_tol: 0.0,
+            handicap_mean: HANDICAP_MEAN,
+            handicap_std: 1.0,
+            random_handicap: false,
+            random_map_frac: 1.0,
+        };
+        let summary = build_var_pool(&vp).unwrap();
+        // Legacy and v2 copies of `std_pos` must deduplicate into 1, plus `rand_pos` = 2 unique at depth 3.
+        assert_eq!(summary.raw_inputs, 3);
+        assert_eq!(summary.dedup_supply[3], 2);
+
+        let pool = load_pool(&out_pool).unwrap();
+        assert_eq!(pool.len(), 10);
+        let mut t0_non_default = 0usize;
+        let mut saw_std = 0usize;
+        let mut saw_rand = 0usize;
+        for st in &pool {
+            let real = st.real_base();
+            if real.turn == 0 {
+                if real.graveyards != DEFAULT_GRAVEYARD_BB {
+                    t0_non_default += 1;
+                }
+            } else if real.graveyards == DEFAULT_GRAVEYARD_BB {
+                saw_std += 1;
+            } else if real.graveyards == rgy {
+                saw_rand += 1;
+            }
+        }
+        assert_eq!(saw_std, 1, "legacy and v2 standard position must appear once after dedup");
+        assert_eq!(saw_rand, 1, "random-map variation must be preserved");
+        assert!(t0_non_default >= 6, "random_map_frac=1.0 must generate random turn-0 starts");
+    }
+
+    #[test]
+    fn worker_start_state_respects_random_map_frac() {
+        let dir = tempdir().unwrap();
+        let mut cfg = base_cfg(dir.path().to_path_buf());
+        cfg.random_map_frac = 1.0;
+        let c = GenCounters::default();
+        let t1_dir = dir.path().join("t1");
+        let t2_dir = dir.path().join("t2");
+        let mut wk = make_worker(&cfg, 3, true, 0, &t1_dir, &t2_dir, &c);
+        let mut non_default = 0usize;
+        for salt in 1..=20u64 {
+            let st = wk.start_state(3, salt);
+            let gy = st.real_base().graveyards;
+            assert_eq!(st.real_base().water, 0);
+            if gy != DEFAULT_GRAVEYARD_BB {
+                non_default += 1;
+            }
+        }
+        assert!(non_default >= 18, "expected random maps when random_map_frac=1.0, got {non_default}/20");
     }
 }

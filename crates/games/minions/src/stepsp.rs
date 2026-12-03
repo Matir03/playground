@@ -33,11 +33,16 @@ use rand_chacha::ChaCha8Rng;
 use serde_json::{json, Value};
 
 use crate::bfs::{Evaluator, Params, SearchStats, Tree};
-use crate::game::{Minions, MinionsState};
+use crate::bitboard::Bb;
+use crate::game::{Minions, MinionsState, BID_MAX, BID_MIN};
+use crate::latgen::{lattice_bid_on_map, pick_ordinal};
+use crate::lattice::{ExpandReq, Kind, Lattice, LatticeEval, Need};
 use crate::lattice_ui::board_hex;
-use crate::selfplay::random_opening;
+use crate::map::{generate_random_map, DEFAULT_GRAVEYARD_BB};
+use crate::selfplay::random_opening_on_map;
 use crate::steps::{Stage, StepState, View, MAX_ACTIVE, N_SCALARS};
 use crate::tier1::T1Params;
+use crate::turn::{realize, TurnSpec};
 
 pub const REC_BYTES: usize = 16 + 2 * crate::steps::MAX_ACTIVE + 4 * crate::steps::N_SCALARS; // 272 at 7x7
 static DEAD_SHOWN: AtomicU64 = AtomicU64::new(0);
@@ -1059,44 +1064,54 @@ pub fn greedy_turn(
     Ok(s.real_base())
 }
 
-/// `n` uniformly random turns from the standard start with `handicap`
-/// dollars to blue, resampled while they end the game: a match's short,
-/// distinct opening.
-pub fn short_opening(
+/// `n` uniformly random turns from `(graveyards, water)` with `handicap`
+/// dollars to blue, resampled while they end the game.
+pub fn short_opening_on_map(
     n: u32,
     handicap: i16,
-    rng: &mut rand_chacha::ChaCha8Rng,
-) -> crate::game::MinionsState {
-    use playground_core::Game;
+    graveyards: Bb,
+    water: Bb,
+    rng: &mut ChaCha8Rng,
+) -> MinionsState {
     loop {
-        let mut s = crate::game::MinionsState::with_bid(handicap);
+        let mut s = MinionsState::with_map_and_bid(handicap, graveyards, water);
         for _ in 0..n {
-            if crate::game::Minions::outcome(&s).is_terminal() {
+            if Minions::outcome(&s).is_terminal() {
                 break;
             }
-            let spec = crate::turn::TurnSpec::random_playout(&s, rng);
-            s = crate::turn::realize(&s, &spec).next;
+            let spec = TurnSpec::random_playout(&s, rng);
+            s = realize(&s, &spec).next;
         }
-        if !crate::game::Minions::outcome(&s).is_terminal() {
+        if !Minions::outcome(&s).is_terminal() {
             return s;
         }
     }
 }
 
-/// `n` turns from the standard start at `handicap`, each one tier-2 descent
+/// `n` uniformly random turns from the standard start with `handicap`
+/// dollars to blue, resampled while they end the game: a match's short,
+/// distinct opening.
+pub fn short_opening(n: u32, handicap: i16, rng: &mut ChaCha8Rng) -> MinionsState {
+    short_opening_on_map(n, handicap, DEFAULT_GRAVEYARD_BB, 0, rng)
+}
+
+/// `n` turns from `(graveyards, water)` at `handicap`, each one tier-2 descent
 /// of `eval`'s lattice with a random variable order and each choice drawn
 /// by the ordinal rule over the net's values (self-play's opening sampler):
 /// plausible turns, distinct per pair. Resampled while the game ends.
-pub fn sampled_opening(
+pub fn sampled_opening_on_map(
     n: u32,
     handicap: i16,
-    eval: &dyn crate::lattice::LatticeEval,
-    rng: &mut rand_chacha::ChaCha8Rng,
-) -> anyhow::Result<crate::game::MinionsState> {
-    use crate::lattice::{ExpandReq, Kind, Lattice, Need};
-    use rand::Rng;
+    graveyards: Bb,
+    water: Bb,
+    eval: &dyn LatticeEval,
+    rng: &mut ChaCha8Rng,
+) -> Result<MinionsState> {
     'again: loop {
-        let mut s = StepState::begin(&crate::game::MinionsState::with_bid(handicap), rng.gen());
+        let mut s = StepState::begin(
+            &MinionsState::with_map_and_bid(handicap, graveyards, water),
+            rng.gen(),
+        );
         for _ in 0..n {
             let mut lat = Lattice::new(s.clone())?;
             if lat.terminal.is_some() {
@@ -1131,7 +1146,7 @@ pub fn sampled_opening(
                             .filter(|&i| nd.kids[i].var == var && !nd.kids[i].dead)
                             .collect();
                         let vals: Vec<f32> = idx.iter().map(|&i| nd.kids[i].v).collect();
-                        let k = idx[crate::latgen::pick_ordinal(&vals, rng)];
+                        let k = idx[pick_ordinal(&vals, rng)];
                         at = lat.child(at, k)?;
                     }
                 }
@@ -1143,6 +1158,16 @@ pub fn sampled_opening(
         }
         return Ok(s.real_base());
     }
+}
+
+/// `n` turns from the standard start at `handicap` via [`sampled_opening_on_map`].
+pub fn sampled_opening(
+    n: u32,
+    handicap: i16,
+    eval: &dyn LatticeEval,
+    rng: &mut ChaCha8Rng,
+) -> Result<MinionsState> {
+    sampled_opening_on_map(n, handicap, DEFAULT_GRAVEYARD_BB, 0, eval, rng)
 }
 
 /// `s` with `x` dollars added: to blue (the second player) if positive, to
@@ -1167,12 +1192,17 @@ fn player_even_bid(p: &Player, s: &crate::game::MinionsState, salt: u64) -> anyh
     }
 }
 
-/// A player's opening bid (see [`player_even_bid`]).
-fn player_bid(p: &Player, salt: u64) -> anyhow::Result<i16> {
+/// A player's opening bid on `(graveyards, water)` (see [`player_even_bid`]).
+fn player_bid_on_map(p: &Player, graveyards: Bb, water: Bb, salt: u64) -> Result<i16> {
     match p.lattice.as_ref() {
-        Some(l) => crate::latgen::lattice_bid(l.eval.as_ref()),
-        None => bid(p.eval.as_ref(), salt),
+        Some(l) => lattice_bid_on_map(l.eval.as_ref(), graveyards, water),
+        None => bid_on_map(p.eval.as_ref(), graveyards, water, salt),
     }
+}
+
+/// A player's opening bid on the standard map (see [`player_bid_on_map`]).
+fn player_bid(p: &Player, salt: u64) -> Result<i16> {
+    player_bid_on_map(p, DEFAULT_GRAVEYARD_BB, 0, salt)
 }
 
 /// Target yellow value for [`lattice_even_bid`] / [`even_bid`]: `EVEN_BID_TARGET` sets the
@@ -1374,13 +1404,17 @@ pub fn money_probe(
     Ok(())
 }
 
-/// A side's bid: the handicap (money to the second player, `BID_MIN..=BID_MAX`)
-/// at which its own evaluator rates the opening even for the first player,
+/// A side's bid on `(graveyards, water)`: the handicap (money to the second player,
+/// `BID_MIN..=BID_MAX`) at which its own evaluator rates the opening even for the first player,
 /// found by binary search on the (decreasing) first-player value.
-pub fn bid(eval: &dyn Evaluator, salt: u64) -> anyhow::Result<i16> {
-    use crate::game::{BID_MAX, BID_MIN};
-    let v = |b: i16| -> anyhow::Result<f32> {
-        let s = StepState::begin(&crate::game::MinionsState::with_bid(b), salt);
+pub fn bid_on_map(
+    eval: &dyn Evaluator,
+    graveyards: Bb,
+    water: Bb,
+    salt: u64,
+) -> Result<i16> {
+    let v = |b: i16| -> Result<f32> {
+        let s = StepState::begin(&MinionsState::with_map_and_bid(b, graveyards, water), salt);
         Ok(eval.eval(&[s.view()])?[0])
     };
     let (mut lo, mut hi) = (BID_MIN, BID_MAX);
@@ -1400,6 +1434,11 @@ pub fn bid(eval: &dyn Evaluator, salt: u64) -> anyhow::Result<i16> {
         }
     }
     Ok(lo)
+}
+
+/// A side's bid on the standard map (see [`bid_on_map`]).
+pub fn bid(eval: &dyn Evaluator, salt: u64) -> Result<i16> {
+    bid_on_map(eval, DEFAULT_GRAVEYARD_BB, 0, salt)
 }
 
 /// A turn chosen by [`search_turn`].
@@ -2186,10 +2225,146 @@ impl Player {
     }
 }
 
+/// One scheduled game's starting specification in [`play_match`].
+#[derive(Clone, Debug)]
+enum MatchStart {
+    /// Fixed opening book position or pre-played opening (`opening_turns > 0` or `opening_max > 0`).
+    /// When `opening_turns > 0 && even_bid_on`, [`even_bid`] is added on top of this state.
+    State(MinionsState),
+    /// Turn-0 opening on `(graveyards, water)` that still needs opening bidding
+    /// (`opening_turns == 0 && opening_max == 0`).
+    BidOnMap { graveyards: Bb, water: Bb },
+}
+
+fn build_match_start(
+    a: &Player,
+    b: &Player,
+    opening_turns: u32,
+    handicap: i16,
+    opening_max: u32,
+    opening_decay: f32,
+    random_maps: bool,
+    fixed: Option<&[MinionsState]>,
+    i: usize,
+    rng: &mut ChaCha8Rng,
+) -> (MatchStart, u64) {
+    if let Some(fixed) = fixed {
+        return (MatchStart::State(fixed[i % fixed.len()].clone()), rng.gen());
+    }
+    let (gy, water) = if random_maps {
+        generate_random_map(rng, false)
+    } else {
+        (DEFAULT_GRAVEYARD_BB, 0)
+    };
+    let start = if opening_turns > 0 {
+        let s = match a.lattice.as_ref().or(b.lattice.as_ref()) {
+            // Both sides' nets in turn, so neither picks every opening.
+            Some(_) => {
+                let p = if rng.gen::<bool>() { a } else { b };
+                let l = p
+                    .lattice
+                    .as_ref()
+                    .or(a.lattice.as_ref())
+                    .or(b.lattice.as_ref())
+                    .expect("a lattice player");
+                sampled_opening_on_map(opening_turns, handicap, gy, water, l.eval.as_ref(), rng)
+                    .unwrap_or_else(|_| short_opening_on_map(opening_turns, handicap, gy, water, rng))
+            }
+            None => short_opening_on_map(opening_turns, handicap, gy, water, rng),
+        };
+        MatchStart::State(s)
+    } else if opening_max != 0 {
+        MatchStart::State(random_opening_on_map(opening_max, opening_decay, gy, water, rng).0)
+    } else {
+        MatchStart::BidOnMap {
+            graveyards: gy,
+            water,
+        }
+    };
+    (start, rng.gen())
+}
+
+fn resolve_match_start(
+    start: &MatchStart,
+    salt: u64,
+    a: &Player,
+    b: &Player,
+    opening_turns: u32,
+    even_bid_on: bool,
+    jitter: i16,
+    unpaired: bool,
+    a_first: bool,
+    pair_bid_slot: &Mutex<Option<i16>>,
+    bids_log: &Mutex<Vec<i16>>,
+) -> Result<MinionsState> {
+    match start {
+        MatchStart::State(s) if opening_turns > 0 && even_bid_on => {
+            // The greedy solver has no net of its own: its "bid" read A's stale steps-format value head
+            // (money-blind), which pinned it near a bound and left one seat dollars ahead (gen 68 vs
+            // greedy: the first mover won 30 of 32, 2026-11-13). A solver seat takes the other's bid.
+            let compute_bid = || -> Result<i16> {
+                let x = match (a.solver, b.solver) {
+                    (false, true) => player_even_bid(a, s, salt)?,
+                    (true, false) => player_even_bid(b, s, salt)?,
+                    _ => (player_even_bid(a, s, salt)? + player_even_bid(b, s, salt)?) / 2,
+                };
+                Ok((x + jitter).clamp(-EVEN_BID_MAX, EVEN_BID_MAX))
+            };
+            let x = if !unpaired {
+                let mut slot = pair_bid_slot.lock().unwrap();
+                match *slot {
+                    Some(v) => v,
+                    None => {
+                        let v = compute_bid()?;
+                        *slot = Some(v);
+                        v
+                    }
+                }
+            } else {
+                compute_bid()?
+            };
+            if a_first {
+                bids_log.lock().unwrap().push(x);
+            }
+            Ok(with_money_bid(s, x))
+        }
+        MatchStart::State(s) => Ok(s.clone()),
+        MatchStart::BidOnMap { graveyards, water } => {
+            let compute_bid = || -> Result<i16> {
+                let x = match (a.solver, b.solver) {
+                    (false, true) => player_bid_on_map(a, *graveyards, *water, salt)?,
+                    (true, false) => player_bid_on_map(b, *graveyards, *water, salt)?,
+                    _ => {
+                        (player_bid_on_map(a, *graveyards, *water, salt)?
+                            + player_bid_on_map(b, *graveyards, *water, salt)?)
+                            / 2
+                    }
+                };
+                Ok(x)
+            };
+            let x = if !unpaired {
+                let mut slot = pair_bid_slot.lock().unwrap();
+                match *slot {
+                    Some(v) => v,
+                    None => {
+                        let v = compute_bid()?;
+                        *slot = Some(v);
+                        v
+                    }
+                }
+            } else {
+                compute_bid()?
+            };
+            Ok(MinionsState::with_map_and_bid(x, *graveyards, *water))
+        }
+    }
+}
+
 /// Match between two players. Game pairs share a start (a random opening, or
-/// the standard opening with a bid when `opening_max` is 0) with seats
+/// the standard/random-map opening with a bid when `opening_max` is 0) with seats
 /// swapped; pairs run on `threads` threads. Returns A's score and the
 /// per-game results (A wins, B wins, draws).
+#[allow(clippy::too_many_arguments)]
 pub fn play_match(
     a: &Player,
     b: &Player,
@@ -2199,6 +2374,7 @@ pub fn play_match(
     even_bid_on: bool,
     opening_max: u32,
     opening_decay: f32,
+    random_maps: bool,
     seed: u64,
     threads: usize,
 ) -> Result<(f64, [u32; 3])> {
@@ -2208,48 +2384,36 @@ pub fn play_match(
     let jitter: i16 = env::var("MATCH_MONEY_JITTER").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let jitters: Vec<i16> = (0..pairs).map(|_| if jitter > 0 { rng.gen_range(-jitter..=jitter) } else { 0 }).collect();
     // Starts drawn up front so results do not depend on the thread count.
-    // `opening_turns` > 0: that many random turns from the standard start
+    // `opening_turns` > 0: that many random turns from the standard (or random) start
     // at `handicap`, then (`even_bid_on`) each side bids money to even the
     // position (applied per game, the two bids averaged); else the older
-    // random openings / standard bid. Lattice players bid by their lattice
-    // value (`player_even_bid`); the bid is off by default (gates use the
+    // random openings / Turn-0 bid. Lattice players bid by their lattice
+    // value (`player_even_bid` / `player_bid_on_map`); the bid is off by default (gates use the
     // champion's even openings, --openings).
     // MATCH_NET_UNPAIRED=1 (user 2026-11-13): between two nets, every game gets its own opening (a pair's second
     // seat order plays a fresh one) instead of both seat orders on the same position; a match with the greedy solver
     // keeps the pairs.
     let unpaired = env::var("MATCH_NET_UNPAIRED").is_ok_and(|v| v == "1") && !a.solver && !b.solver;
-    let mut mk_start = |i: usize| -> (Option<MinionsState>, u64) {
-        {
-            if let Some(fixed) = MATCH_STARTS.get() {
-                return (Some(fixed[i % fixed.len()].clone()), rng.gen());
-            }
-            let start = if opening_turns > 0 {
-                Some(match a.lattice.as_ref().or(b.lattice.as_ref()) {
-                    // Both sides' nets in turn, so neither picks every opening.
-                    Some(_) => {
-                        let p = if rng.gen::<bool>() { a } else { b };
-                        let l = p
-                            .lattice
-                            .as_ref()
-                            .or(a.lattice.as_ref())
-                            .or(b.lattice.as_ref())
-                            .expect("a lattice player");
-                        sampled_opening(opening_turns, handicap, l.eval.as_ref(), &mut rng)
-                            .unwrap_or_else(|_| short_opening(opening_turns, handicap, &mut rng))
-                    }
-                    None => short_opening(opening_turns, handicap, &mut rng),
-                })
-            } else {
-                (opening_max != 0).then(|| random_opening(opening_max, opening_decay, &mut rng).0)
-            };
-            (start, rng.gen())
-        }
+    let fixed = MATCH_STARTS.get().map(Vec::as_slice);
+    let mut mk_start = |i: usize| -> (MatchStart, u64) {
+        build_match_start(
+            a,
+            b,
+            opening_turns,
+            handicap,
+            opening_max,
+            opening_decay,
+            random_maps,
+            fixed,
+            i,
+            &mut rng,
+        )
     };
-    let starts: Vec<(Option<MinionsState>, u64)> = (0..pairs).map(&mut mk_start).collect();
-    let starts2: Vec<(Option<MinionsState>, u64)> =
+    let starts: Vec<(MatchStart, u64)> = (0..pairs).map(&mut mk_start).collect();
+    let starts2: Vec<(MatchStart, u64)> =
         if unpaired { (pairs..2 * pairs).map(&mut mk_start).collect() } else { Vec::new() };
     let bids_log: Mutex<Vec<i16>> = Mutex::new(Vec::new());
-    // Per-pair cached bid so paired games (`!unpaired`) compute `even_bid` / `player_bid` once, not twice.
+    // Per-pair cached bid so paired games (`!unpaired`) compute `even_bid` / `player_bid_on_map` once, not twice.
     let pair_bids: Vec<Mutex<Option<i16>>> = (0..pairs).map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
     // STEPS_SHOW=1: print every position (use with --threads 1).
@@ -2265,63 +2429,19 @@ pub fn play_match(
         } else {
             &starts[i]
         };
-        let mut real = match start {
-            Some(s) if opening_turns > 0 && even_bid_on => {
-                // The greedy solver has no net of its own: its "bid" read A's stale steps-format value head
-                // (money-blind), which pinned it near a bound and left one seat dollars ahead (gen 68 vs
-                // greedy: the first mover won 30 of 32, 2026-11-13). A solver seat takes the other's bid.
-                let compute_bid = || -> Result<i16> {
-                    let x = match (a.solver, b.solver) {
-                        (false, true) => player_even_bid(a, s, *salt)?,
-                        (true, false) => player_even_bid(b, s, *salt)?,
-                        _ => (player_even_bid(a, s, *salt)? + player_even_bid(b, s, *salt)?) / 2,
-                    };
-                    Ok((x + jitters[i]).clamp(-EVEN_BID_MAX, EVEN_BID_MAX))
-                };
-                let x = if !unpaired {
-                    let mut slot = pair_bids[i].lock().unwrap();
-                    match *slot {
-                        Some(v) => v,
-                        None => {
-                            let v = compute_bid()?;
-                            *slot = Some(v);
-                            v
-                        }
-                    }
-                } else {
-                    compute_bid()?
-                };
-                if a_first {
-                    bids_log.lock().unwrap().push(x);
-                }
-                with_money_bid(s, x)
-            }
-            Some(s) => s.clone(),
-            None => {
-                let compute_bid = || -> Result<i16> {
-                    let x = match (a.solver, b.solver) {
-                        (false, true) => player_bid(a, *salt)?,
-                        (true, false) => player_bid(b, *salt)?,
-                        _ => (player_bid(a, *salt)? + player_bid(b, *salt)?) / 2,
-                    };
-                    Ok(x)
-                };
-                let x = if !unpaired {
-                    let mut slot = pair_bids[i].lock().unwrap();
-                    match *slot {
-                        Some(v) => v,
-                        None => {
-                            let v = compute_bid()?;
-                            *slot = Some(v);
-                            v
-                        }
-                    }
-                } else {
-                    compute_bid()?
-                };
-                MinionsState::with_bid(x)
-            }
-        };
+        let mut real = resolve_match_start(
+            start,
+            *salt,
+            a,
+            b,
+            opening_turns,
+            even_bid_on,
+            jitters[i],
+            unpaired,
+            a_first,
+            &pair_bids[i],
+            &bids_log,
+        )?;
         let mut turns = 0;
         let mut log: Vec<Value> = Vec::new();
         while !Minions::outcome(&real).is_terminal() && turns < 200 {
@@ -2895,4 +3015,207 @@ pub fn print_search_tree(
         p = c;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod rmap_match_tests {
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+
+    use anyhow::Result;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    use super::{
+        build_match_start, resolve_match_start, LatticePlay, MatchStart, Player,
+    };
+    use crate::bfs::{Evaluator, Params};
+    use crate::bitboard::{cells, Bb};
+    use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, ValueOut};
+    use crate::map::DEFAULT_GRAVEYARD_BB;
+    use crate::steps::{StepState, View};
+    use crate::tier1::T1Params;
+
+    /// Deterministic map-sensitive evaluator whose even-bid point depends on the graveyard layout
+    /// so tests can prove Turn-0 and Turn-2 bidding inspect the pair's actual random map.
+    struct MapSensitiveEval;
+
+    impl MapSensitiveEval {
+        fn target_bid_for(gy: Bb) -> i16 {
+            let sum: u32 = cells(gy).map(u32::from).sum();
+            // Distinct bids in 1..=7 based on the map's graveyard sum.
+            1 + (sum % 7) as i16
+        }
+
+        fn score_board(gy: Bb, money: [u16; 2]) -> f32 {
+            let target = Self::target_bid_for(gy) as f32;
+            let diff = money[1] as f32 - money[0] as f32;
+            // Strictly decreasing in blue's money advantage, crossing 0.50 at `diff == target`.
+            (0.5 + 0.05 * (target - diff)).clamp(0.01, 0.99)
+        }
+    }
+
+    impl Evaluator for MapSensitiveEval {
+        fn eval(&self, views: &[View]) -> Result<Vec<f32>> {
+            Ok(views
+                .iter()
+                .map(|v| Self::score_board(v.board.graveyards, v.board.money))
+                .collect())
+        }
+    }
+
+    impl LatticeEval for MapSensitiveEval {
+        fn both(
+            &self,
+            reqs: &[ExpandReq],
+            states: &[&StepState],
+        ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+            let ex = reqs
+                .iter()
+                .map(|r| ExpandOut {
+                    logits: vec![0.0; r.slots.len()],
+                    values: vec![0.5; r.slots.len()],
+                    value: 0.5,
+                    energy: f32::NAN,
+                    trunk: None,
+                })
+                .collect();
+            let vals = states
+                .iter()
+                .map(|s| {
+                    let b = s.real_base();
+                    let y = Self::score_board(b.graveyards, b.money);
+                    ValueOut {
+                        v: if b.side == 0 { y } else { 1.0 - y },
+                        trunk: None,
+                    }
+                })
+                .collect();
+            Ok((ex, vals))
+        }
+    }
+
+    fn make_player(use_lattice: bool) -> Player {
+        let eval: Arc<dyn Evaluator> = Arc::new(MapSensitiveEval);
+        let lattice = use_lattice.then(|| LatticePlay {
+            eval: Arc::new(MapSensitiveEval),
+            n1: 8,
+            inflight: 1,
+            params: T1Params::default(),
+            secs: 0.0,
+            cheap: None,
+        });
+        Player {
+            eval,
+            expansions: 0,
+            params: Params::default(),
+            two_tier: None,
+            lattice,
+            solver: false,
+        }
+    }
+
+    #[test]
+    fn steps_match_random_maps_opening_turns_zero_bids_and_pairs_cleanly() {
+        for use_lattice in [false, true] {
+            let a = make_player(use_lattice);
+            let b = make_player(use_lattice);
+            let mut rng = ChaCha8Rng::seed_from_u64(4242);
+
+            let mut saw_non_default = 0usize;
+            let mut distinct_bids = HashSet::new();
+            for i in 0..12 {
+                let (start, salt) = build_match_start(
+                    &a,
+                    &b,
+                    0, // opening_turns == 0
+                    3,
+                    0, // opening_max == 0 -> Turn-0 bidding!
+                    1.0,
+                    true, // random_maps == true
+                    None,
+                    i,
+                    &mut rng,
+                );
+                let MatchStart::BidOnMap { graveyards, water } = start else {
+                    panic!("opening_turns==0 && opening_max==0 must produce BidOnMap, not skip Turn-0 bid");
+                };
+                assert_eq!(water, 0);
+                if graveyards != DEFAULT_GRAVEYARD_BB {
+                    saw_non_default += 1;
+                }
+
+                let pair_slot = Mutex::new(None);
+                let bids_log = Mutex::new(Vec::new());
+                let g1 = resolve_match_start(
+                    &start, salt, &a, &b, 0, false, 0, false, true, &pair_slot, &bids_log,
+                )
+                .unwrap();
+                let g2 = resolve_match_start(
+                    &start, salt, &a, &b, 0, false, 0, false, false, &pair_slot, &bids_log,
+                )
+                .unwrap();
+
+                // Both games of pair i must share the exact random map AND exact computed bid!
+                assert_eq!(g1, g2);
+                assert_eq!(g1.graveyards, graveyards);
+                assert_eq!(g1.turn, 0);
+                let expected_bid = MapSensitiveEval::target_bid_for(graveyards) as u16;
+                assert_eq!(
+                    g1.money,
+                    [0, expected_bid],
+                    "Turn-0 bid must be computed on the pair's actual random map"
+                );
+                distinct_bids.insert(expected_bid);
+            }
+            assert!(saw_non_default >= 10);
+            assert!(
+                distinct_bids.len() >= 2,
+                "map-sensitive bids must vary across random maps"
+            );
+        }
+    }
+
+    #[test]
+    fn steps_match_random_maps_opening_turns_two_with_even_bid_pairs_cleanly() {
+        let a = make_player(true);
+        let b = make_player(true);
+        let mut rng = ChaCha8Rng::seed_from_u64(8080);
+
+        let mut maps = HashSet::new();
+        for i in 0..8 {
+            let (start, salt) = build_match_start(
+                &a,
+                &b,
+                2, // opening_turns == 2 (live gate mode)
+                3,
+                22,
+                1.0884,
+                true, // random_maps == true
+                None,
+                i,
+                &mut rng,
+            );
+            let MatchStart::State(ref opened) = start else {
+                panic!("opening_turns > 0 must yield MatchStart::State");
+            };
+            assert_eq!(opened.turn, 2);
+            maps.insert(opened.graveyards);
+
+            let pair_slot = Mutex::new(None);
+            let bids_log = Mutex::new(Vec::new());
+            let g1 = resolve_match_start(
+                &start, salt, &a, &b, 2, true, 0, false, true, &pair_slot, &bids_log,
+            )
+            .unwrap();
+            let g2 = resolve_match_start(
+                &start, salt, &a, &b, 2, true, 0, false, false, &pair_slot, &bids_log,
+            )
+            .unwrap();
+            assert_eq!(g1, g2, "both games of pair {i} must start on identical map + bid");
+            assert_eq!(g1.graveyards, opened.graveyards);
+            assert_eq!(bids_log.lock().unwrap().len(), 1);
+        }
+        assert!(maps.len() >= 6, "pairs must receive distinct random maps, got {}", maps.len());
+    }
 }

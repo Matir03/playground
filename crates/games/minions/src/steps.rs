@@ -48,7 +48,7 @@ use crate::game::{
 };
 use crate::lattice::{flip_applies, flip_arm};
 use crate::legal::{self, disprove_spec, eager as legal_eager};
-use crate::map::{dist, IS_GRAVEYARD, N, NO_CELL, NUM_CELLS};
+use crate::map::{dist, N, NO_CELL, NUM_CELLS};
 use crate::sat::{fixes_of, SatResult, TurnSat};
 use crate::turn::{
     declared_cycles, kill_damage_against, realize, realize_attack_quiet, TurnSpec, MOVE_DEST,
@@ -218,7 +218,7 @@ impl View {
                 let p = P_UNITS + side as usize * 6 + u as usize;
                 active.push((p * NUM_CELLS + c as usize) as u16);
             }
-            if IS_GRAVEYARD[c as usize] {
+            if has(b.graveyards, c) {
                 active.push((P_GRAVE * NUM_CELLS + c as usize) as u16);
             }
         }
