@@ -1230,38 +1230,66 @@ test("generateRandomMap invariants across 200 seeds on 7x7 and 10x10 (+ water mo
     assert.ok(seenMasks.size > 100, `expected diverse maps on ${n}x${n}, got ${seenMasks.size} unique`);
   }
 
-  // Step 2 water generator parity on 10x10 (50 seeds).
-  const spec10 = getBoardSpec(10);
-  const spawns10 = new Set<number>([
-    spec10.necroStart[0],
-    ...spec10.neighbors[spec10.necroStart[0]],
-    spec10.necroStart[1],
-    ...spec10.neighbors[spec10.necroStart[1]],
-  ]);
-  for (let seed = 1; seed <= 50; seed++) {
-    const m = generateRandomMap(spec10, true, mulberry32(seed * 1013904223));
-    const wt = cellsFromMask(m.waterMask, spec10.cells);
-    assert.ok(wt.length >= 4 && wt.length <= 10 && wt.length % 2 === 0, `water count ${wt.length}`);
-    assert.equal(m.graveyardMask & m.waterMask, 0n);
-    const sym = m.symmetry === "rotational" ? spec10.rotCell : spec10.reflectNecro;
-    const wtSet = new Set(wt);
-    for (const w of wt) {
-      assert.ok(!spawns10.has(w));
-      assert.ok(wtSet.has(sym(w)));
+  // Step 2 water generator parity on 7x7 and 10x10 (200 seeds each).
+  // Note (#880 S5): reflectional symmetry has diagonal fixed points (x + y = n - 1),
+  // so water count is NOT guaranteed even; never assert `wt.length % 2 === 0`.
+  for (const n of [7, 10] as const) {
+    const spec = getBoardSpec(n);
+    const spawns = new Set<number>([
+      spec.necroStart[0],
+      ...spec.neighbors[spec.necroStart[0]],
+      spec.necroStart[1],
+      ...spec.neighbors[spec.necroStart[1]],
+    ]);
+    for (let seed = 1; seed <= 200; seed++) {
+      const m = generateRandomMap(spec, true, mulberry32(seed * 1013904223 + n));
+      const wt = cellsFromMask(m.waterMask, spec.cells);
+      const gy = cellsFromMask(m.graveyardMask, spec.cells);
+      assert.ok(wt.length >= 1 && wt.length <= 10, `${n}x${n} seed ${seed}: water count ${wt.length}`);
+      if (n === 10) assert.ok(wt.length >= 4 && wt.length <= 10, `10x10 seed ${seed}: water count ${wt.length}`);
+      assert.equal(m.graveyardMask & m.waterMask, 0n);
+      const sym = m.symmetry === "rotational" ? spec.rotCell : spec.reflectNecro;
+      const wtSet = new Set(wt);
+      for (const w of wt) {
+        assert.ok(!spawns.has(w), `${n}x${n} seed ${seed}: water on spawn hex ${spec.cellName(w)}`);
+        assert.ok(wtSet.has(sym(w)), `${n}x${n} seed ${seed}: asymmetric water at ${spec.cellName(w)}`);
+      }
+      // Connectivity check: both necromancer starts reach all graveyards over non-water hexes.
+      for (const start of spec.necroStart) {
+        const seen = new Set<number>([start]);
+        const stack = [start];
+        while (stack.length > 0) {
+          const cur = stack.pop()!;
+          for (const nb of spec.neighbors[cur]) {
+            if (wtSet.has(nb) || seen.has(nb)) continue;
+            seen.add(nb);
+            stack.push(nb);
+          }
+        }
+        for (const g of gy) {
+          assert.ok(seen.has(g), `${n}x${n} seed ${seed}: graveyard ${spec.cellName(g)} cut off by water`);
+        }
+      }
+      // Round-trip through initialBoard -> encodeBoard -> decodeBoard.
+      const b = initialBoard(spec, { graveyardMask: m.graveyardMask, waterMask: m.waterMask });
+      const rt = decodeBoard(encodeBoard(b));
+      assert.equal(rt.graveyardMask, m.graveyardMask);
+      assert.equal(rt.waterMask, m.waterMask);
     }
-    // Round-trip through initialRandomMapBoard -> encodeBoard -> decodeBoard.
-    const b = initialBoard(spec10, { graveyardMask: m.graveyardMask, waterMask: m.waterMask });
-    const rt = decodeBoard(encodeBoard(b));
-    assert.equal(rt.graveyardMask, m.graveyardMask);
-    assert.equal(rt.waterMask, m.waterMask);
   }
 
-  // initialRandomMapBoard produces a valid v2 opening board.
+  // initialRandomMapBoard defaults withWater = true and accepts withWater = false (both boolean and opts).
   const rb = initialRandomMapBoard(10, { rng: mulberry32(42) });
   assert.equal(rb.turn, 0);
   assert.deepEqual(rb.money, [0, 3]);
   assert.equal(rb.graveyardCells.length, 10);
+  assert.ok(rb.waterCells.length >= 4 && rb.waterCells.length <= 10, "default random map includes water");
   assert.equal(encodeBoard(rb).length, STATE_BYTES_10);
+
+  const rbNoWater = initialRandomMapBoard(10, { withWater: false, rng: mulberry32(42) });
+  assert.equal(rbNoWater.waterMask, 0n);
+  const rbBoolNoWater = initialRandomMapBoard(7, false);
+  assert.equal(rbBoolNoWater.waterMask, 0n);
 });
 
 test("applyMoveLocal, diffPositions, and parseTurnBreakdown use dynamic graveyards & preserve water", () => {
@@ -1342,4 +1370,256 @@ test("sameBoardIgnoringPly ignores ply at PLY_OFFSET and distinguishes graveyard
   assert.equal(sameBoardIgnoringPly(hex1, bytesToHex(encodeBoard(diffWinner))), false, "different winner must not match");
 
   assert.equal(sameBoardIgnoringPly("nothex", hex1), false);
+});
+
+// ── Step 2: water legality tests ────────────────────────────────────────────
+
+test("decodeBoard: rejects non-flying units on water while accepting flyers (K, G)", () => {
+  const spec7 = getBoardSpec(7);
+  const water = maskFromCells([c7("d3")]);
+
+  // Flyers (Skeleton K and Ghost G) for both sides are accepted on water.
+  for (const side of [0, 1]) {
+    for (const flyer of [K, G]) {
+      const okBoard = mk(7, [["a0", 0, NEC], ["g6", 1, NEC], ["d3", side, flyer]], { waterMask: water });
+      assert.equal(okBoard.cells[c7("d3")], encodeCell(side, flyer));
+      assert.equal(isWater(okBoard, c7("d3")), true);
+    }
+  }
+
+  // Ground units (Necromancer, Zombie, Serpent, Warg) on water must be rejected by decodeBoard / isValidStateHex.
+  const baseBytes = encodeBoard(mk(7, [["a0", 0, NEC], ["g6", 1, NEC]], { waterMask: water }));
+  for (const side of [0, 1]) {
+    for (const ground of [NEC, Z, R, W]) {
+      const bad = baseBytes.slice();
+      bad[c7("d3")] = encodeCell(side, ground);
+      assert.throws(() => decodeBoard(bad), /non-flying .* cannot stand on water at d3/);
+      assert.equal(tryDecodeBoard(bad), null);
+      assert.equal(isValidStateHex(bytesToHex(bad)), false);
+    }
+    // Sanity check: placing K or G into the same raw buffer decodes cleanly.
+    for (const flyer of [K, G]) {
+      const good = baseBytes.slice();
+      good[c7("d3")] = encodeCell(side, flyer);
+      const dec = decodeBoard(good);
+      assert.equal(dec.cells[c7("d3")], encodeCell(side, flyer));
+      assert.equal(spec7.cellName(c7("d3")), "d3");
+    }
+  }
+});
+
+test("water movement & shortestMovePath: ground units blocked/detour, flyers traverse & land", () => {
+  // Single water hex at b0: Warg (speed 3) detours a0 -> a1 -> b1 -> c0 (3 steps), Serpent (speed 2) cannot reach c0.
+  const w1 = maskFromCells([c7("b0")]);
+  const warg = mk(7, [["a0", 0, W]], { waterMask: w1 });
+  assert.ok(!moveTargets(warg, c7("a0")).includes(c7("b0")), "ground unit cannot land on water");
+  assert.ok(moveTargets(warg, c7("a0")).includes(c7("c0")), "warg detours around water in 3 steps");
+  assert.equal(shortestMovePath(warg, c7("a0"), c7("b0")), null, "cannot path onto water");
+  assert.deepEqual(shortestMovePath(warg, c7("a0"), c7("c0")), [c7("a0"), c7("a1"), c7("b1"), c7("c0")]);
+  assert.equal(applyMoveLocal(warg, new Uint8Array([0, c7("a0"), c7("b0")])), null, "applyMoveLocal rejects ground move onto water");
+  const movedWarg = must(applyMoveLocal(warg, new Uint8Array([0, c7("a0"), c7("c0")])));
+  assert.equal(movedWarg.cells[c7("c0")], encodeCell(0, W));
+
+  const serp = mk(7, [["a0", 0, R]], { waterMask: w1 });
+  assert.ok(!moveTargets(serp, c7("a0")).includes(c7("b0")));
+  assert.ok(!moveTargets(serp, c7("a0")).includes(c7("c0")), "serpent speed 2 cannot make 3-step detour around b0 water");
+  assert.equal(shortestMovePath(serp, c7("a0"), c7("c0")), null);
+  assert.equal(applyMoveLocal(serp, new Uint8Array([0, c7("a0"), c7("c0")])), null);
+
+  // Full water moat at b0, a1 boxes in every ground unit at a0 (N, Z, R, W).
+  const moat = maskFromCells([c7("b0"), c7("a1")]);
+  for (const ground of [NEC, Z, R, W]) {
+    const boxed = mk(7, [["a0", 0, ground]], { waterMask: moat });
+    assert.deepEqual(moveTargets(boxed, c7("a0")), [], `ground unit ${UNITS[ground].name} boxed by water`);
+  }
+
+  // Flyers (K, G) move onto water normally.
+  for (const flyer of [K, G]) {
+    const fl = mk(7, [["a0", 0, flyer]], { waterMask: moat });
+    assert.deepEqual(moveTargets(fl, c7("a0")), sorted([c7("b0"), c7("a1")]));
+    assert.deepEqual(shortestMovePath(fl, c7("a0"), c7("b0")), [c7("a0"), c7("b0")]);
+    const after = must(applyMoveLocal(fl, new Uint8Array([0, c7("a0"), c7("b0")])));
+    assert.equal(after.cells[c7("b0")], encodeCell(0, flyer));
+  }
+
+  // Flying unit with speed 2 traverses across water to land on land or water.
+  const g = UNITS[G];
+  const origSpeed = g.speed;
+  g.speed = 2;
+  try {
+    const fl2 = mk(7, [["a0", 0, G]], { waterMask: moat });
+    assert.ok(moveTargets(fl2, c7("a0")).includes(c7("c0")), "flyer crosses water moat");
+    assert.deepEqual(shortestMovePath(fl2, c7("a0"), c7("c0")), [c7("a0"), c7("b0"), c7("c0")]);
+  } finally {
+    g.speed = origSpeed;
+  }
+});
+
+test("water cyclic swaps: ground cannot swap onto flyer-on-water; flyers can swap; water blocks ground swap bridge", () => {
+  const wB0 = maskFromCells([c7("b0")]);
+
+  // Ground unit (Z, N, R, W) at a0 cannot swap with friendly flyer (K/G) on water at b0.
+  for (const ground of [NEC, Z, R, W]) {
+    for (const flyer of [K, G]) {
+      const b = mk(7, [["a0", 0, ground], ["b0", 0, flyer]], { waterMask: wB0 });
+      assert.ok(!ringTargets(b, c7("a0")).includes(c7("b0")), `${UNITS[ground].name} cannot ring-target water`);
+      assert.ok(ringTargets(b, c7("b0")).includes(c7("a0")), "flyer on water can reach land friend");
+      assert.equal(canSwapUnits(b, c7("a0"), c7("b0")), false);
+      assert.equal(canSwapUnits(b, c7("b0"), c7("a0")), false);
+      assert.equal(applyMoveLocal(b, new Uint8Array([5, c7("a0"), c7("b0")])), null);
+    }
+  }
+
+  // Two flyers (K on land, G on water) CAN swap!
+  const ff = mk(7, [["a0", 0, K], ["b0", 0, G]], { waterMask: wB0 });
+  assert.equal(canSwapUnits(ff, c7("a0"), c7("b0")), true);
+  const swapped = must(applyMoveLocal(ff, new Uint8Array([5, c7("a0"), c7("b0")])));
+  assert.equal(swapped.cells[c7("a0")], encodeCell(0, G));
+  assert.equal(swapped.cells[c7("b0")], encodeCell(0, K));
+
+  // Water at b0 blocks Serpent (speed 2) at c0 from swapping with Warg (speed 3) at a0,
+  // whereas two Wargs CAN detour around b0 water in 3 steps to swap.
+  const wr = mk(7, [["a0", 0, W], ["c0", 0, R]], { waterMask: wB0 });
+  assert.equal(canSwapUnits(wr, c7("a0"), c7("c0")), false);
+  const ww = mk(7, [["a0", 0, W], ["c0", 0, W]], { waterMask: wB0 });
+  assert.equal(canSwapUnits(ww, c7("a0"), c7("c0")), true);
+});
+
+test("water combat: attacks ignore water (ground attacks flyer-on-water, flyer-on-water attacks land/water)", () => {
+  const water = maskFromCells([c7("b0"), c7("c0")]);
+  // Yellow Zombie & Serpent on land adjacent to Blue Skeleton on water at b0; Blue Ghost on water at c0.
+  const b = mk(
+    7,
+    [
+      ["a0", 0, R], // Serpent (dmg 3) on land, adjacent to b0 water
+      ["a1", 0, NEC], // Necromancer (unsummon) on land, adjacent to b0 water
+      ["b0", 1, K], // Skeleton (def 2, persistent) on water
+      ["c0", 1, G], // Ghost on water
+    ],
+    { waterMask: water, money: [0, 0] },
+  );
+
+  // Ground Serpent can immediately attack enemy Skeleton on water.
+  assert.deepEqual(attackTargets(b, c7("a0")), [c7("b0")]);
+  assert.ok(threatCells(b, c7("a0")).includes(c7("b0")));
+  assert.ok(attackersOfCell(b, c7("b0"), 0).lethal);
+  const afterKill = must(applyMoveLocal(b, new Uint8Array([1, c7("a0"), c7("b0")])));
+  assert.equal(afterKill.cells[c7("b0")], 0, "ground Serpent kills Skeleton on water");
+  assert.equal(afterKill.money[1], 2, "rebate paid normally");
+
+  // Necromancer unsummon against persistent Skeleton on water deals 1 damage.
+  const afterUnsum = must(applyMoveLocal(b, new Uint8Array([1, c7("a1"), c7("b0")])));
+  assert.equal(damageOf(afterUnsum.pstate[c7("b0")]), 1);
+
+  // Flyer on water (Blue Skeleton at b0) can attack ground Serpent at a0 on land.
+  const blueTurn = mk(7, [["a0", 0, R], ["b0", 1, K], ["c0", 0, G]], { side: 1, waterMask: water });
+  assert.deepEqual(attackTargets(blueTurn, c7("b0")), sorted([c7("a0"), c7("c0")]));
+  const hitLand = must(applyMoveLocal(blueTurn, new Uint8Array([1, c7("b0"), c7("a0")])));
+  assert.equal(hitLand.cells[c7("a0")], 0, "flyer on water kills ground unit on land");
+  const hitWater = must(applyMoveLocal(blueTurn, new Uint8Array([1, c7("b0"), c7("c0")])));
+  assert.equal(hitWater.cells[c7("c0")], 0, "flyer on water kills enemy flyer on water");
+
+  // Move-then-attack: ground Warg moves along land to attack enemy flyer on water, but cannot cross water moat.
+  const approach = mk(7, [["a0", 0, W], ["c0", 1, K]], { waterMask: maskFromCells([c7("c0")]) });
+  assert.deepEqual(futureAttackTargets(approach, c7("a0")), [c7("c0")]);
+  assert.equal(minimalMovementAttackOrigin(approach, c7("a0"), c7("c0")), c7("b0"));
+
+  const blocked = mk(7, [["a0", 0, W], ["c0", 1, K]], { waterMask: maskFromCells([c7("b0"), c7("a1"), c7("c0")]) });
+  assert.deepEqual(futureAttackTargets(blocked, c7("a0")), []);
+  assert.equal(minimalMovementAttackOrigin(blocked, c7("a0"), c7("c0")), null);
+});
+
+test("water spawning: flyer-only on water in spawnCells, applyMoveLocal, and applyStagedSpawns", () => {
+  // Yellow Necromancer at a0 (neighbors b0, a1). Make b0 water and a1 land.
+  const water = maskFromCells([c7("b0")]);
+  const b = mk(7, [["a0", 0, NEC], ["g6", 1, NEC]], {
+    phase: 1,
+    turn: 2,
+    money: [10, 0],
+    reinforcements: [[1, 1, 1, 1, 1], [0, 0, 0, 0, 0]],
+    waterMask: water,
+  });
+
+  // Unfiltered spawnCells returns both land and water empty neighbors.
+  assert.deepEqual(spawnCells(b, 0), sorted([c7("b0"), c7("a1")]));
+  // Ground units (Z, R, W) can spawn only on land a1.
+  for (const ground of [Z, R, W]) {
+    assert.deepEqual(spawnCells(b, 0, ground), [c7("a1")], `${UNITS[ground].name} excluded from water spawn`);
+    assert.equal(applyMoveLocal(b, new Uint8Array([3, ground, c7("b0")])), null, `cannot spawn ${UNITS[ground].name} on water`);
+    const onLand = must(applyMoveLocal(b, new Uint8Array([3, ground, c7("a1")])));
+    assert.equal(onLand.cells[c7("a1")], encodeCell(0, ground));
+  }
+  // Flyers (K, G) can spawn on BOTH water b0 and land a1.
+  for (const flyer of [K, G]) {
+    assert.deepEqual(spawnCells(b, 0, flyer), sorted([c7("b0"), c7("a1")]), `${UNITS[flyer].name} can spawn on water`);
+    const onWater = must(applyMoveLocal(b, new Uint8Array([3, flyer, c7("b0")])));
+    assert.equal(onWater.cells[c7("b0")], encodeCell(0, flyer));
+    assert.equal(onWater.pstate[c7("b0")], EXHAUSTED);
+  }
+
+  // applyStagedSpawns enforces flyer-only spawning on water.
+  const atkPhase = mk(7, [["a0", 0, NEC], ["g6", 1, NEC]], {
+    phase: 0,
+    turn: 2,
+    money: [10, 0],
+    waterMask: water,
+  });
+  const stagedGround = applyStagedSpawns(atkPhase, [
+    { kind: "buy", unit: Z },
+    { kind: "spawn", unit: Z, cell: c7("b0") },
+  ]);
+  assert.deepEqual(stagedGround.droppedCells, [c7("b0")], "ground staged spawn on water is dropped");
+  assert.equal(stagedGround.board.cells[c7("b0")], 0);
+  assert.equal(stagedGround.board.reinforcements[0][BUYABLE.indexOf(Z)], 1, "zombie stays in reinforcements");
+
+  const stagedFlyer = applyStagedSpawns(atkPhase, [
+    { kind: "buy", unit: K },
+    { kind: "spawn", unit: K, cell: c7("b0") },
+  ]);
+  assert.deepEqual(stagedFlyer.droppedCells, []);
+  assert.equal(stagedFlyer.board.cells[c7("b0")], encodeCell(0, K));
+  assert.ok(stagedFlyer.stagedCells.has(c7("b0")));
+});
+
+test("unitCouldAttack with water: ground blocked by water wall, ignores unit blockers, flyers unimpeded", () => {
+  // Water moat at b0, a1 isolates a0 from c0 (hexDist = 2 <= R speed 2 + range 1 = 3).
+  const moat = maskFromCells([c7("b0"), c7("a1")]);
+  assert.equal(unitCouldAttack(mk(7, [["a0", 0, R], ["c0", 1, Z]], { waterMask: moat }), c7("a0")), false, "serpent blocked by water moat");
+  assert.equal(unitCouldAttack(mk(7, [["a0", 0, W], ["c0", 1, Z]], { waterMask: moat }), c7("a0")), false, "warg blocked by water moat");
+
+  // Ground unit on land CAN still attack an enemy flyer directly on adjacent water (attacks ignore water).
+  assert.equal(unitCouldAttack(mk(7, [["a0", 0, R], ["b0", 1, K]], { waterMask: moat }), c7("a0")), true);
+  assert.equal(unitCouldAttack(mk(7, [["a0", 0, Z], ["b0", 1, G]], { waterMask: moat }), c7("a0")), true, "lumbering ground attacks adjacent flyer on water");
+  assert.equal(unitCouldAttack(mk(7, [["a0", 0, Z], ["c0", 1, G]], { waterMask: maskFromCells([c7("c0")]) }), c7("a0")), false, "lumbering cannot move first");
+
+  // Single water hex at b0: Serpent (speed 2) reaches b1 (a0->a1->b1, 2 steps) which is adjacent to c0, NOT d0!
+  // Without water, hexDist(a0, d0) = 3 <= 2 + 1 would be true; with water at b0, Serpent cannot reach d0, while Warg (speed 3) CAN via a0->a1->b1->c0!
+  const wB0 = maskFromCells([c7("b0")]);
+  assert.equal(unitCouldAttack(mk(7, [["a0", 0, R], ["c0", 1, Z]], { waterMask: wB0 }), c7("a0")), true, "serpent detours to b1 to reach c0");
+  assert.equal(unitCouldAttack(mk(7, [["a0", 0, R], ["d0", 1, Z]], { waterMask: wB0 }), c7("a0")), false, "serpent detour too short for d0");
+  assert.equal(unitCouldAttack(mk(7, [["a0", 0, W], ["d0", 1, Z]], { waterMask: wB0 }), c7("a0")), true, "warg detours a0->a1->b1->c0 to reach d0");
+
+  // Ground unit still ignores UNIT blockers (optimistic like steps::could_attack), even when water exists elsewhere on the map.
+  const farWater = maskFromCells([c7("g6")]);
+  assert.equal(
+    unitCouldAttack(mk(7, [["a0", 0, R], ["b0", 1, Z], ["a1", 1, Z], ["d0", 1, Z]], { waterMask: farWater }), c7("a0")),
+    true,
+    "unit blockers still ignored optimistically",
+  );
+  // Enemy unit on land at b1 does NOT block Serpent from optimistically passing through b1 to reach c0 (only water blocks).
+  assert.equal(
+    unitCouldAttack(mk(7, [["a0", 0, R], ["a1", 1, Z], ["d0", 1, Z]], { waterMask: wB0 }), c7("a0")),
+    true,
+    "adjacent enemy at a1 reachable",
+  );
+  // Only enemy is at c0, with friendly/enemy units on a1 and b1 (land) + water on b0: optimistic BFS passes through land units to reach c0!
+  assert.equal(
+    unitCouldAttack(mk(7, [["a0", 0, R], ["a1", 0, Z], ["b1", 0, Z], ["c0", 1, Z]], { waterMask: wB0 }), c7("a0")),
+    true,
+  );
+
+  // Flyers (K, G) are unimpeded by water walls!
+  assert.equal(unitCouldAttack(mk(7, [["a0", 0, K], ["c0", 1, Z]], { waterMask: moat }), c7("a0")), true, "skeleton crosses water moat");
+  assert.equal(unitCouldAttack(mk(7, [["a0", 0, G], ["c0", 1, Z]], { waterMask: moat }), c7("a0")), true, "ghost crosses water moat");
+  assert.equal(unitCouldAttack(mk(7, [["a0", 0, K], ["d0", 1, Z]], { waterMask: moat }), c7("a0")), false, "beyond speed 1 + range 1");
 });

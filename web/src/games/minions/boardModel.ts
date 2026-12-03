@@ -379,9 +379,9 @@ export function boardWaterCells(d: DecodedBoard): readonly number[] {
 }
 
 /** Decode an encoded state (bytes or hex, legacy or v2). Throws a descriptive
- *  Error on malformed payloads. Accepts non-zero `waterMask` for Step 2
- *  forward compatibility (only rejects out-of-bounds bits or graveyard/water
- *  overlap; flyers may occupy water). */
+ *  Error on malformed payloads, out-of-bounds map masks, graveyard/water
+ *  overlap, or non-flying units standing on water hexes (flyers K, G may
+ *  occupy water). */
 export function decodeBoard(input: Uint8Array | string): DecodedBoard {
   const p = typeof input === "string" ? hexToBytes(input) : input;
   const n = detectBoardSize(p.length);
@@ -440,6 +440,16 @@ export function decodeBoard(input: Uint8Array | string): DecodedBoard {
     }
     isWt = maskToBoolArray(waterMask, spec.cells);
     wtCells = waterMask === 0n ? [] : cellsFromMask(waterMask, spec.cells);
+    if (waterMask !== 0n) {
+      for (const i of wtCells) {
+        const c = cells[i];
+        if (c !== 0 && !UNITS[pieceUnit(c)].flying) {
+          throw new Error(
+            `minions state: non-flying ${UNITS[pieceUnit(c)].name} cannot stand on water at ${spec.cellName(i)}`,
+          );
+        }
+      }
+    }
   }
 
   const k = BUYABLE.length;
@@ -622,7 +632,7 @@ export interface TacticOpts {
 }
 
 /** Cells reached by the unit on `from` within its speed through empty or
- *  friendly cells (anything, if flying), excluding `from`
+ *  friendly non-water cells (anything, if flying), excluding `from`
  *  (bitboard::reachable with game.rs's pass mask). */
 function reach(d: DecodedBoard, from: number): number[] {
   const c = d.cells[from];
@@ -638,6 +648,7 @@ function reach(d: DecodedBoard, from: number): number[] {
     for (const cur of frontier) {
       for (const nb of d.spec.neighbors[cur]) {
         if (seen[nb]) continue;
+        if (!u.flying && d.isWater[nb]) continue;
         const occ = d.cells[nb];
         if (occ !== 0 && !u.flying && pieceSide(occ) !== side) continue;
         seen[nb] = 1;
@@ -686,8 +697,8 @@ export function attackTargets(d: DecodedBoard, from: number, opts?: TacticOpts):
 }
 
 /** BFS shortest legal hex-by-hex path `[from, ..., to]` respecting unit speed,
- *  friendly passability, flying enemy passability, and an empty destination.
- *  Returns `null` when `from` cannot legally move to `to`. */
+ *  water passability, friendly passability, flying enemy passability, and an
+ *  empty destination. Returns `null` when `from` cannot legally move to `to`. */
 export function shortestMovePath(d: DecodedBoard, from: number, to: number, opts?: TacticOpts): number[] | null {
   const nCells = d.spec.cells;
   if (from < 0 || from >= nCells || to < 0 || to >= nCells || from === to) return null;
@@ -697,6 +708,7 @@ export function shortestMovePath(d: DecodedBoard, from: number, to: number, opts
   const side = pieceSide(c);
   const u = UNITS[pieceUnit(c)];
   if (u.speed <= 0) return null;
+  if (!u.flying && d.isWater[to]) return null;
   const seen = new Uint8Array(nCells);
   const parent = new Int32Array(nCells).fill(-1);
   seen[from] = 1;
@@ -706,6 +718,7 @@ export function shortestMovePath(d: DecodedBoard, from: number, to: number, opts
     for (const cur of frontier) {
       for (const nb of d.spec.neighbors[cur]) {
         if (seen[nb]) continue;
+        if (!u.flying && d.isWater[nb]) continue;
         const occ = d.cells[nb];
         if (occ !== 0 && !u.flying && pieceSide(occ) !== side) continue;
         seen[nb] = 1;
@@ -753,6 +766,7 @@ export function minimalMovementAttackOrigin(
     for (const cur of frontier) {
       for (const nb of d.spec.neighbors[cur]) {
         if (seen[nb]) continue;
+        if (!u.flying && d.isWater[nb]) continue;
         const occ = d.cells[nb];
         if (occ !== 0 && !u.flying && pieceSide(occ) !== side) continue;
         seen[nb] = 1;
@@ -843,13 +857,17 @@ export function threatCells(d: DecodedBoard, from: number, opts?: TacticOpts): n
 }
 
 /** Empty cells next to one of `side`'s spawners that did not itself spawn
- *  this turn (game::spawn_bb: no spawn chaining). */
-export function spawnCells(d: DecodedBoard, side: number): number[] {
+ *  this turn (game::spawn_bb: no spawn chaining). When `unit` is provided and
+ *  is non-flying, water hexes are excluded (flyers K, G may spawn on water). */
+export function spawnCells(d: DecodedBoard, side: number, unit?: number | null): number[] {
+  const allowWater = unit == null || !!UNITS[unit]?.flying;
   const seen = new Uint8Array(d.spec.cells);
   for (let i = 0; i < d.spec.cells; i++) {
     const c = d.cells[i];
     if (c === 0 || pieceSide(c) !== side || !UNITS[pieceUnit(c)].spawn || isExhausted(d.pstate[i])) continue;
-    for (const nb of d.spec.neighbors[i]) if (d.cells[nb] === 0) seen[nb] = 1;
+    for (const nb of d.spec.neighbors[i]) {
+      if (d.cells[nb] === 0 && (allowWater || !d.isWater[nb])) seen[nb] = 1;
+    }
   }
   const out: number[] = [];
   for (let i = 0; i < d.spec.cells; i++) if (seen[i]) out.push(i);
@@ -857,8 +875,8 @@ export function spawnCells(d: DecodedBoard, side: number): number[] {
 }
 
 /** steps::could_attack: whether the unit on `from` could attack some enemy
- *  this turn, optimistically -- any enemy within speed + range ignoring
- *  blockers (within range only, if lumbering or unable to move). */
+ *  this turn, optimistically -- ignoring unit blockers, but respecting water
+ *  terrain for non-flying units (attacks themselves ignore water). */
 export function unitCouldAttack(d: DecodedBoard, from: number, opts?: TacticOpts): boolean {
   const c = d.cells[from];
   if (c === 0) return false;
@@ -867,10 +885,39 @@ export function unitCouldAttack(d: DecodedBoard, from: number, opts?: TacticOpts
   const u = UNITS[pieceUnit(c)];
   if (u.range === 0) return false;
   const side = pieceSide(c);
-  const r = u.lumbering || !(fresh || canMovePiece(d, from)) ? u.range : u.speed + u.range;
+  const canMoveFirst = !u.lumbering && (fresh || canMovePiece(d, from)) && u.speed > 0;
+  if (!canMoveFirst || u.flying || d.waterMask === 0n) {
+    const r = canMoveFirst ? u.speed + u.range : u.range;
+    for (let i = 0; i < d.spec.cells; i++) {
+      const t = d.cells[i];
+      if (t !== 0 && pieceSide(t) !== side && d.spec.hexDist(from, i) <= r) return true;
+    }
+    return false;
+  }
+  // Non-flying unit on a map with water: BFS over non-water hexes up to `u.speed`
+  // (optimistically ignoring unit blockers), then check attack range (ignoring water).
+  const seen = new Uint8Array(d.spec.cells);
+  seen[from] = 1;
+  const origins = [from];
+  let frontier = [from];
+  for (let step = 0; step < u.speed && frontier.length > 0; step++) {
+    const next: number[] = [];
+    for (const cur of frontier) {
+      for (const nb of d.spec.neighbors[cur]) {
+        if (seen[nb] || d.isWater[nb]) continue;
+        seen[nb] = 1;
+        origins.push(nb);
+        next.push(nb);
+      }
+    }
+    frontier = next;
+  }
   for (let i = 0; i < d.spec.cells; i++) {
     const t = d.cells[i];
-    if (t !== 0 && pieceSide(t) !== side && d.spec.hexDist(from, i) <= r) return true;
+    if (t === 0 || pieceSide(t) === side) continue;
+    for (const o of origins) {
+      if (d.spec.hexDist(o, i) <= u.range) return true;
+    }
   }
   return false;
 }
@@ -1046,7 +1093,7 @@ export function applyStagedSpawns(base: DecodedBoard, ops: readonly StagedSpawnO
         op.cell >= 0 &&
         op.cell < base.spec.cells &&
         cells[op.cell] === 0 &&
-        spawnCells(board, me).includes(op.cell);
+        spawnCells(board, me, op.unit).includes(op.cell);
       if (legal) {
         reinforcements[me][slot] = held - 1;
         cells[op.cell] = 1 + op.unit + NUM_UNITS * me;
@@ -1200,7 +1247,7 @@ export function applyMoveLocal(board: DecodedBoard, payload: Uint8Array): Decode
     const slot = BUYABLE.indexOf(u);
     if (slot < 0 || at >= nCells) return null;
     if ((board.reinforcements[side][slot] ?? 0) <= 0 || board.cells[at] !== 0) return null;
-    if (!spawnCells(board, side).includes(at)) return null;
+    if (!spawnCells(board, side, u).includes(at)) return null;
     const next = cloneBoard(board);
     next.reinforcements[side][slot] -= 1;
     next.cells[at] = encodeCell(side, u);
@@ -1315,11 +1362,11 @@ function shuffleInPlace<T>(arr: T[], rng: () => number): void {
  *    cap 4 on 10×10 / cap 2 on 7×7);
  *  - Pairwise graveyard separation (`hexDist >= 2`), exact graveyard count
  *    (10 on 10×10, 6 on 7×7), and `near_spawns >= 2`;
- *  - Optional Step 2 water (`withWater = true`, off by default in Step 1) with
+ *  - Water (`withWater = true` by default, matching upstream `maps.py`) with
  *    exact upstream count distribution and BFS connectivity check. */
 export function generateRandomMap(
   specOrN: BoardSpec | BoardSize,
-  withWater = false,
+  withWater = true,
   rng: () => number = Math.random,
 ): GeneratedMap {
   const spec = typeof specOrN === "number" ? getBoardSpec(specOrN) : specOrN;
@@ -1540,12 +1587,16 @@ export function initialBoard(
   };
 }
 
-/** Opening Minions position on a freshly generated symmetric random map. */
+/** Opening Minions position on a freshly generated symmetric random map
+ *  (with water enabled by default, matching upstream `maps.py`). */
 export function initialRandomMapBoard(
   specOrN: BoardSpec | BoardSize,
-  opts?: { withWater?: boolean; rng?: () => number; bid?: number },
+  opts?: boolean | { withWater?: boolean; rng?: () => number; bid?: number },
 ): DecodedBoard {
   const spec = typeof specOrN === "number" ? getBoardSpec(specOrN) : specOrN;
-  const { graveyardMask, waterMask } = generateRandomMap(spec, opts?.withWater ?? false, opts?.rng);
-  return initialBoard(spec, { graveyardMask, waterMask, bid: opts?.bid });
+  const withWater = typeof opts === "boolean" ? opts : (opts?.withWater ?? true);
+  const rng = typeof opts === "object" ? opts.rng : undefined;
+  const bid = typeof opts === "object" ? opts.bid : undefined;
+  const { graveyardMask, waterMask } = generateRandomMap(spec, withWater, rng);
+  return initialBoard(spec, { graveyardMask, waterMask, bid });
 }

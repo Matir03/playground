@@ -499,7 +499,7 @@ const KEYWORD_GLOSSARY: Record<KeywordKey, { title: string; rule: string }> = {
   },
   flying: {
     title: "Flying",
-    rule: "Moves freely through enemy units (must still land on an empty hex, or swap in a friendly cycle).",
+    rule: "Moves freely through enemy units and over water; may land on, stand on, or spawn onto water hexes.",
   },
   lumbering: {
     title: "Lumbering",
@@ -746,6 +746,7 @@ export function UnitInspectorCard({
   const c = board.cells[cell];
   const p = board.pstate[cell];
   const grave = board.isGraveyard[cell];
+  const water = board.isWater[cell];
   const def = c ? UNITS[pieceUnit(c)] : null;
   const side = c ? pieceSide(c) : null;
 
@@ -760,13 +761,21 @@ export function UnitInspectorCard({
             † graveyard
           </span>
         )}
+        {water && (
+          <span
+            className="badge badge--water"
+            title="Water terrain: only flying units (Skeleton, Ghost) may enter, traverse, stand on, or spawn here. Attacks ignore water."
+          >
+            ≈ Water (flyers only)
+          </span>
+        )}
         {def && side !== null ? (
           <span style={{ ...ROW, fontWeight: 700 }}>
             <SideDot side={side} />
             {SIDE_NAME[side]} {def.name}
           </span>
         ) : (
-          <span style={{ fontWeight: 600, opacity: 0.75 }}>Empty hex</span>
+          <span style={{ fontWeight: 600, opacity: 0.75 }}>{water ? "Water hex" : "Empty hex"}</span>
         )}
       </div>
       {pinned && (
@@ -790,11 +799,16 @@ export function UnitInspectorCard({
       <div className={rootClass} style={style}>
         {header}
         {grave && <div style={MUTED}>Unclaimed graveyard: move or spawn a unit here to take it.</div>}
+        {water && (
+          <div style={MUTED}>
+            Water (flyers only): only flying units (Skeleton, Ghost) can traverse, land on, or spawn here; attacks ignore water.
+          </div>
+        )}
         {spawnBy.length > 0 && (
           <div style={ROW}>
             {spawnBy.map((s) => (
               <span key={s} className="badge badge--ok">
-                <SideDot side={s} size={7} /> {SIDE_NAME[s]} can spawn here
+                <SideDot side={s} size={7} /> {SIDE_NAME[s]} {water ? "can spawn flyers here" : "can spawn here"}
               </span>
             ))}
           </div>
@@ -840,7 +854,7 @@ export function UnitInspectorCard({
   const couldAttack = unitCouldAttack(board, cell, { ignoreSpent: !isMover });
   if (couldAttack) {
     status.push(
-      <span key="ca" className="badge badge--warn" title="An enemy is within speed + range (ignoring blockers)">
+      <span key="ca" className="badge badge--warn" title="An enemy is within reach (speed + range over passable terrain, ignoring unit blockers)">
         enemy in reach
       </span>,
     );

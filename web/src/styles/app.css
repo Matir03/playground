@@ -1333,6 +1333,12 @@ pre,
   color: #93c5fd;
 }
 
+.badge--water {
+  background: rgba(14, 165, 233, 0.2);
+  border-color: rgba(56, 189, 248, 0.5);
+  color: #7dd3fc;
+}
+
 .badge--muted {
   background: var(--surface-subtle);
   border-color: var(--border);
@@ -1380,6 +1386,12 @@ pre,
   background: rgba(59, 130, 246, 0.22);
   border-color: rgba(59, 130, 246, 0.45);
   color: #93c5fd;
+}
+
+.panel-dark .badge--water {
+  background: rgba(14, 165, 233, 0.2);
+  border-color: rgba(56, 189, 248, 0.5);
+  color: #7dd3fc;
 }
 
 /* ── Buttons & Segmented Pill Toggles ─────────────────────────────────────── */

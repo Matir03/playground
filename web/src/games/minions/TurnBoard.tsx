@@ -65,6 +65,10 @@ export const BOARD_COLORS = {
   graveFill: "#4a4438",
   graveRing: "#c8b06a",
   graveGlyph: "#9a8f74",
+  waterFill: "#14354c",
+  waterRing: "#38bdf8",
+  waterGlyph: "#60b6e8",
+  waterSpawnFill: "#1a5659",
   spawnFill: "#2f5c3a",
   /** Movement arrows & diff trails (unified cyan across live & preview boards). */
   move: "#22d3ee",
@@ -566,6 +570,7 @@ function hexTooltip(d: DecodedBoard, i: number): string {
     parts.push("empty");
   }
   if (d.isGraveyard[i]) parts.push("graveyard");
+  if (d.isWater[i]) parts.push("water (flyers only)");
   return parts.join(" · ");
 }
 
@@ -731,6 +736,7 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
           {cells.map((i) => {
             const c = d.cells[i];
             const grave = d.isGraveyard[i];
+            const water = d.isWater[i];
             const isSpawn = spawnSet?.has(i) ?? false;
             const isSel = selected === i;
             const isAttack = !ringMode && (attackSet?.has(i) ?? false);
@@ -738,11 +744,20 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
             const isMove = !ringMode && (moveSet?.has(i) ?? false);
             const cv = control?.values[i];
             const av = aux?.[i];
+            const baseFill = isSpawn
+              ? water
+                ? BOARD_COLORS.waterSpawnFill
+                : BOARD_COLORS.spawnFill
+              : grave
+                ? BOARD_COLORS.graveFill
+                : water
+                  ? BOARD_COLORS.waterFill
+                  : BOARD_COLORS.cellFill;
             return (
               <g key={`h${i}`} transform={at(i)}>
                 <polygon
                   points={spec.hexPoints}
-                  fill={isSpawn ? BOARD_COLORS.spawnFill : grave ? BOARD_COLORS.graveFill : BOARD_COLORS.cellFill}
+                  fill={baseFill}
                   stroke={
                     isSel
                       ? BOARD_COLORS.selectedStroke
@@ -769,6 +784,16 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
                 )}
                 {grave && c === 0 && (
                   <polygon points={spec.hexPoints} transform="scale(0.8)" fill="none" stroke={BOARD_COLORS.graveRing} strokeWidth={1.5} />
+                )}
+                {water && (
+                  <polygon
+                    points={spec.hexPoints}
+                    transform={c === 0 ? "scale(0.82)" : "scale(0.93)"}
+                    fill="none"
+                    stroke={BOARD_COLORS.waterRing}
+                    strokeOpacity={c === 0 ? 0.45 : 0.68}
+                    strokeWidth={c === 0 ? 1.25 : 1.5}
+                  />
                 )}
                 {av != null && Number.isFinite(av) && av > 0 && (
                   <polygon points={spec.hexPoints} transform="scale(0.92)" fill={heatFill(av)} />
@@ -801,6 +826,18 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
                   <text textAnchor="middle" dy="0.35em" fontSize={15} fill={BOARD_COLORS.graveGlyph}>
                     †
                   </text>
+                )}
+                {water && c === 0 && !isMove && !isSpawn && (
+                  <g
+                    fill="none"
+                    stroke={BOARD_COLORS.waterGlyph}
+                    strokeWidth={1.55}
+                    strokeLinecap="round"
+                    opacity={0.74}
+                  >
+                    <path d="M -8.5,-2.8 Q -4.25,-6.2 0,-2.8 T 8.5,-2.8" />
+                    <path d="M -7.5,3.2 Q -3.75,-0.2 0,3.2 T 7.5,3.2" />
+                  </g>
                 )}
                 {isMove && <circle r={5} fill="rgba(120,220,140,0.9)" />}
                 {isSpawn && <circle r={5} fill="rgba(150,230,170,0.95)" />}

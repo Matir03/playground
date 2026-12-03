@@ -1944,7 +1944,7 @@ export function MinionsBoard({
   const spawnHeld = d && spawnUnit != null ? (d.reinforcements[d.side][slotOf(spawnUnit)] ?? 0) : 0;
   const canPlaceSpawn = !!d && !!baseD && (implicitPhase || baseD.phase !== PHASE_ATTACK) && d.turn >= 1;
   const spawnSet = useMemo(
-    () => new Set(d && canPlaceSpawn && spawnUnit != null && spawnHeld > 0 ? spawnCells(d, d.side) : []),
+    () => new Set(d && canPlaceSpawn && spawnUnit != null && spawnHeld > 0 ? spawnCells(d, d.side, spawnUnit) : []),
     [d, canPlaceSpawn, spawnUnit, spawnHeld],
   );
 
@@ -2323,7 +2323,7 @@ export function MinionsBoard({
     if (e.button !== 0 || !canAct || !canPlaceSpawn || !d || !baseD) return;
     if (needsBuy && d.money[d.side] < UNITS[unit].cost) return;
     if (!needsBuy && (d.reinforcements[d.side][slotOf(unit)] ?? 0) <= 0) return;
-    const legalSpawn = new Set(spawnCells(d, d.side));
+    const legalSpawn = new Set(spawnCells(d, d.side, unit));
     if (legalSpawn.size === 0) return;
 
     dragCleanupRef.current?.();
@@ -2727,7 +2727,7 @@ export function MinionsBoard({
   const restartRandomMap = () => {
     if (tcOn) resetClock();
     const n = d?.n ?? DEFAULT_N;
-    void newGame(bytesToHex(encodeBoard(initialRandomMapBoard(getBoardSpec(n)))));
+    void newGame(bytesToHex(encodeBoard(initialRandomMapBoard(getBoardSpec(n), { withWater: true }))));
   };
 
   const me = d?.side ?? 0;
@@ -2788,7 +2788,7 @@ export function MinionsBoard({
             className="btn btn--sm"
             onClick={restartRandomMap}
             disabled={busy}
-            title="Start a new game on a freshly randomized symmetric map"
+            title="Start a new game on a freshly randomized symmetric map with water"
           >
             Random map
           </button>
@@ -2890,7 +2890,7 @@ export function MinionsBoard({
               className="btn btn--sm"
               onClick={restartRandomMap}
               disabled={busy}
-              title="Start a new game on a freshly randomized symmetric map"
+              title="Start a new game on a freshly randomized symmetric map with water"
             >
               Random map
             </button>
@@ -3925,7 +3925,7 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
                   : "";
       const futureOrigin = p.selected !== null && !p.ringMode ? p.futureAttackMap.get(i) : undefined;
       const futureHint = futureOrigin !== undefined ? ` · click to move via ${spec.cellName(futureOrigin)} & attack` : "";
-      return `${spec.cellName(i)} · ${what}${actState}${futureHint}${d.isGraveyard[i] ? " · graveyard" : ""}`;
+      return `${spec.cellName(i)} · ${what}${actState}${futureHint}${d.isGraveyard[i] ? " · graveyard" : ""}${d.isWater[i] ? " · water (flyers only)" : ""}`;
     },
     [d, p.stagedCells, p.selected, p.ringMode, p.futureAttackMap, spec],
   );
