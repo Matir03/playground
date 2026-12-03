@@ -68,7 +68,10 @@ use crate::lattice_ui::{board_hex, post_position, turn_label};
 use crate::lview::{decl_features_ver, decl_state, net_slot, node_features_ver, push_features};
 use crate::map::NUM_CELLS;
 use crate::steps::{Stage, StepState, View, MAX_ACTIVE, N_SCALARS};
-use crate::stepsp::{encode_record, outcome_code, OUTCOME_AT, REC_BYTES, VERSION};
+use crate::stepsp::{
+    encode_record, even_bid_target, outcome_code, with_money_bid, EVEN_BID_MAX, OUTCOME_AT,
+    REC_BYTES, VERSION,
+};
 use crate::t2route;
 use crate::tier1::{Need1, T1Params, Tier1, Visit};
 
@@ -118,6 +121,15 @@ pub struct GenConfig {
     /// with visits `< temp1_min_frac * max_visits` (`0.0` = off; always keeps kids
     /// at `max_visits` so the distribution is never empty).
     pub temp1_min_frac: f32,
+    /// Early-turn root temperature applied for `turn < temp1_early_turns` when both
+    /// `temp1_early > 0.0` and `temp1_early_turns > 0` (`0.0` = off, use `temp1`).
+    pub temp1_early: f64,
+    /// Exclusive upper turn bound for `temp1_early` (`0` = off).
+    pub temp1_early_turns: u32,
+    /// Turn at which root selection switches to greedy (`effective temp1 = 0.0` for
+    /// `turn >= temp1_greedy_turn`, also activating `pick_lcb_c` when Dirichlet is off;
+    /// `0` = off).
+    pub temp1_greedy_turn: u32,
     /// KataGo playout-cap randomization: probability of a full (`n1`) recorded turn
     /// (`1.0` = off; when `< 1.0 && pcr_n1 > 0 && pcr_n1 < n1`, remaining turns
     /// search to `pcr_n1`, play a move, and skip recording `t1`/`t1e`/`t2`).
@@ -138,6 +150,9 @@ pub struct GenConfig {
     pub decided_skip_rooted: bool,
     /// Minimum `state.turn` to allow `decided_n1` early stop and `decided_skip_rooted` (`0` = legacy all turns).
     pub decided_min_turn: u32,
+    /// Minimum completed child visits (`done_n >= n`) to include a root child in `is_decided_turn`'s
+    /// `q_best - q_p75` spread check, requiring at least 2 verified children (`0` = legacy all children).
+    pub decided_min_child_visits: u32,
     /// When `true`, decided-stopped turns do not count toward `--target-t1` stop quota
     /// (`t1_records - decided_stops >= target_t1`), while still emitting their `t1` records
     /// and preserving exact carryover flow conservation (`false` = legacy).
@@ -153,6 +168,8 @@ pub struct GenConfig {
     pub latgen_core_pool_burst: bool,
     pub dir1_alpha: f64,
     pub dir1_frac: f64,
+    /// Exclusive upper turn bound for applying `dir1_frac` (`0` = legacy all turns).
+    pub dir1_early_turns: u32,
     /// Games start `MAX_TURNS - G` turns in, G geometric on 1, 2, ... with
     /// this mean (the opening is played ply by ply from the net's values).
     pub from_end_mean: f64,
@@ -438,9 +455,20 @@ pub struct GenConfig {
     pub handicap_std: f64,
     /// A fixed handicap for every game (else the net's bid, or random).
     pub handicap: Option<i16>,
+    /// Uniform inclusive handicap range `(min, max)` (dollars to Blue) for starting games,
+    /// overriding `handicap` and `random_handicap` and suppressing turn-0 `open_money_jitter`.
+    pub handicap_range: Option<(i16, i16)>,
     /// Each game's handicap drawn from N(HANDICAP_MEAN, handicap_std),
     /// rounded and clipped to BID_MIN..=BID_MAX (else the bid).
     pub random_handicap: bool,
+    /// Fraction of new games (`0.0..=1.0`, `0.0` = off) that play `open_even_bid_turns`
+    /// ordinal-sampled opening turns and then apply `lattice_even_bid` (`EVEN_BID_TARGET`).
+    pub open_even_bid_frac: f64,
+    /// Number of opening turns played before applying even-bid (default `2`).
+    pub open_even_bid_turns: u32,
+    /// Fraction of even-bid openings (`0.0..=1.0`, `0.0` = off) that get `+-1` dollar cash
+    /// jitter on top of the even bid for money-slope calibration.
+    pub open_even_bid_jitter_frac: f64,
     /// Stepwise with a search at each commitment (above). Off (the default
     /// since 2026-10-10, user): one search a turn, then the turn is chosen
     /// by stepping down its lattice, each commitment sampled from the
@@ -466,6 +494,9 @@ pub struct GenConfig {
     /// record written by self-play, drawn at random from the queue (all of
     /// it if shorter), instead of the whole queue.
     pub rooted_per_t1: f64,
+    /// Balance rooted T2 target selection across the 3 stages (`~33%` Fates, `~33%` Moves,
+    /// `~33%` Spawns, redistributing any stage deficit cleanly across remaining stages).
+    pub rooted_stage_balance: bool,
     /// Searches per worker at a time in that phase.
     pub rooted_tasks: usize,
     /// Variant tier-2 records (2026-10-27, user): each rooted search runs
@@ -1482,6 +1513,23 @@ enum Task {
         left: u32,
         /// The value right after the last commitment (`even_open_tau`).
         v: f32,
+        /// When `true`, finish this opening with async `Task::EvenBid` (matching
+        /// `stepsp::lattice_even_bid` + optional `open_even_bid_jitter_frac`).
+        even_bid: bool,
+    },
+    /// Asynchronous binary search matching `stepsp::lattice_even_bid` (`EVEN_BID_TARGET`),
+    /// followed by optional `+-1` dollar cash jitter (`open_even_bid_jitter_frac`).
+    EvenBid {
+        base: MinionsState,
+        salt: u64,
+        target: f32,
+        lo: i16,
+        hi: i16,
+        v_lo: Option<f32>,
+        v_hi: Option<f32>,
+        probe_x: i16,
+        probe_state: StepState,
+        probe_val: Option<f32>,
     },
     /// `started` of `n1` visits begun; `vis` those in flight. Stepwise:
     /// `step` commitments made, `recorded` the lattice node last recorded.
@@ -1548,6 +1596,8 @@ enum Req {
     T1Energy { t1: u32, n: u32 },
     /// A sink of the task's own lattice.
     LatValue { n: u32 },
+    /// A single value probe for an async `Task::EvenBid` binary search step.
+    EvenBidValue,
 }
 
 enum Next {
@@ -1899,6 +1949,7 @@ fn lat_of(task: &Task, t1: u32) -> &Lattice {
         | Task::Walk { lat, .. }
         | Task::Rooted { lat, .. }
         | Task::Anchor { lat, .. } => lat,
+        Task::EvenBid { .. } => unreachable!("EvenBid has no lattice"),
     }
 }
 
@@ -2003,9 +2054,9 @@ struct Worker<'a> {
     collect: Option<Vec<StepState>>,
     /// The search phase: games start from these.
     pool: Option<&'a Mutex<Vec<StepState>>>,
-    /// The tier-2 phase's queue (turn start, node), and when it stops
+    /// The tier-2 phase's queue `(turn start, node key, node stage)`, and when it stops
     /// starting searches.
-    rooted_q: Option<&'a Mutex<Vec<(StepState, Key)>>>,
+    rooted_q: Option<&'a Mutex<Vec<(StepState, Key, Stage)>>>,
     /// Grouped rooted pool (by turn start) used by `rooted_phase` for trunk + `T2Cache` locality
     /// and tail work-stealing.
     rooted_pool: Option<&'a RootedPool>,
@@ -2227,16 +2278,19 @@ impl Worker<'_> {
         StepState::begin(&s, salt)
     }
 
-    /// A new game's handicap: drawn per game, or the net's bid.
+    /// A new game's handicap: drawn from `handicap_range`, `random_handicap`, or the fixed/net bid.
     fn handicap(&mut self) -> i16 {
-        if self.cfg.random_handicap {
+        if let Some((lo, hi)) = self.cfg.handicap_range {
+            let lo = lo.clamp(BID_MIN, BID_MAX);
+            let hi = hi.clamp(lo, BID_MAX);
+            self.rng.gen_range(lo..=hi)
+        } else if self.cfg.random_handicap {
             // Normal around the even point, rounded and clipped to the bid
             // range: 3 and 4 dollars ~38% each, 2 and 5 ~12% each.
-            use rand_distr::{Distribution, Normal};
             let x = Normal::new(HANDICAP_MEAN, self.cfg.handicap_std)
                 .unwrap()
                 .sample(&mut self.rng);
-            (x.round() as i16).clamp(crate::game::BID_MIN, crate::game::BID_MAX)
+            (x.round() as i16).clamp(BID_MIN, BID_MAX)
         } else {
             self.bid
         }
@@ -2358,6 +2412,11 @@ impl Worker<'_> {
             let salt = self.fresh_salt();
             let h = self.handicap();
             let s = self.start_state(h, salt);
+            if self.cfg.open_even_bid_frac > 0.0
+                && self.rng.gen::<f64>() < self.cfg.open_even_bid_frac
+            {
+                return self.start_even_bid(s, self.cfg.open_even_bid_turns);
+            }
             return self.start(s, 0);
         }
         if self.collect.is_none() {
@@ -2377,6 +2436,11 @@ impl Worker<'_> {
         let salt = self.fresh_salt();
         let h = self.handicap();
         let s = self.start_state(h, salt);
+        if self.cfg.open_even_bid_frac > 0.0
+            && self.rng.gen::<f64>() < self.cfg.open_even_bid_frac
+        {
+            return self.start_even_bid(s, self.cfg.open_even_bid_turns);
+        }
         if self.cfg.open_turns_median > 0.0 {
             let max = u32::from(crate::game::MAX_TURNS) - 2;
             let k = if self.cfg.open_turns_zero_frac > 0.0 && self.rng.gen::<f64>() < self.cfg.open_turns_zero_frac {
@@ -2460,9 +2524,10 @@ impl Worker<'_> {
 
     /// With `open_money_jitter` J: `s` with d extra dollars for one side, d uniform on -J..=J (positive: side 0),
     /// its adjudication window (net-worth differences, side 0 minus side 1) shifted by d to match.
+    /// Guarded off when `handicap_range` is set so `(0, min..=max)` starts never get turned into `(1, 3)` / `(0, 4)`.
     fn jitter_money(&mut self, s: StepState) -> StepState {
         let j = i32::from(self.cfg.open_money_jitter);
-        if j == 0 {
+        if j == 0 || self.cfg.handicap_range.is_some() {
             return s;
         }
         let d = self.rng.gen_range(-j..=j);
@@ -2570,6 +2635,42 @@ impl Worker<'_> {
             at: 0,
             left: k,
             v: 0.5,
+            even_bid: false,
+        })
+    }
+
+    /// Build an async `Task::EvenBid` binary search for `s` (matching `stepsp::lattice_even_bid`).
+    fn make_even_bid_task(s: &StepState) -> Task {
+        let base = s.real_base();
+        let target = even_bid_target(base.side);
+        let lo = -EVEN_BID_MAX;
+        let hi = EVEN_BID_MAX;
+        let probe_state = StepState::begin(&with_money_bid(&base, lo), s.salt);
+        Task::EvenBid {
+            base,
+            salt: s.salt,
+            target,
+            lo,
+            hi,
+            v_lo: None,
+            v_hi: None,
+            probe_x: lo,
+            probe_state,
+            probe_val: None,
+        }
+    }
+
+    /// A game that plays `k` ordinal-sampled opening turns and then applies async `Task::EvenBid`.
+    fn start_even_bid(&mut self, s: StepState, k: u32) -> Result<Task> {
+        if k == 0 {
+            return Ok(Self::make_even_bid_task(&s));
+        }
+        Ok(Task::Opening {
+            lat: Lattice::new(s)?,
+            at: 0,
+            left: k,
+            v: 0.5,
+            even_bid: true,
         })
     }
 
@@ -2662,7 +2763,13 @@ impl Worker<'_> {
 
     fn advance(&mut self, task: &mut Task) -> Result<Next> {
         match task {
-            Task::Opening { lat, at, left, v } => loop {
+            Task::Opening {
+                lat,
+                at,
+                left,
+                v,
+                even_bid,
+            } => loop {
                 if self.draining && self.collect.is_none() {
                     return Ok(Next::Replace(Vec::new()));
                 }
@@ -2678,6 +2785,9 @@ impl Worker<'_> {
                             return Ok(Next::Replace(self.fresh()?));
                         }
                         *left -= 1;
+                        if *left == 0 && *even_bid {
+                            return Ok(Next::Replace(vec![Self::make_even_bid_task(&s)]));
+                        }
                         if *left == 0
                             && self.cfg.even_open_tau > 0.0
                             && self.cfg.even_open_tol > 0.0
@@ -2720,7 +2830,7 @@ impl Worker<'_> {
                             .filter(|&i| nd.kids[i].var == var && !nd.kids[i].dead)
                             .collect();
                         let vals: Vec<f32> = idx.iter().map(|&i| nd.kids[i].v).collect();
-                        let j = if self.cfg.even_open_tau > 0.0 {
+                        let j = if !*even_bid && self.cfg.even_open_tau > 0.0 {
                             // Keep it even: weight by closeness to 0.5.
                             let w: Vec<f64> = vals
                                 .iter()
@@ -2746,6 +2856,92 @@ impl Worker<'_> {
                     }
                 }
             },
+            Task::EvenBid {
+                base,
+                salt,
+                target,
+                lo,
+                hi,
+                v_lo,
+                v_hi,
+                probe_x,
+                probe_state,
+                probe_val,
+            } => {
+                if self.draining && self.collect.is_none() {
+                    return Ok(Next::Replace(Vec::new()));
+                }
+                let Some(v) = probe_val.take() else {
+                    return Ok(Next::Wait(vec![Req::EvenBidValue]));
+                };
+                let yv = if base.side == 0 { v } else { 1.0 - v };
+                let done_x: Option<i16> = if v_lo.is_none() {
+                    if yv < *target {
+                        Some(*lo)
+                    } else {
+                        *v_lo = Some(yv);
+                        *probe_x = *hi;
+                        *probe_state = StepState::begin(&with_money_bid(base, *hi), *salt);
+                        None
+                    }
+                } else if v_hi.is_none() {
+                    if yv >= *target {
+                        Some(*hi)
+                    } else {
+                        *v_hi = Some(yv);
+                        if *hi - *lo <= 1 {
+                            let vl = v_lo.expect("v_lo set");
+                            Some(if (vl - *target).abs() <= (*target - yv).abs() {
+                                *lo
+                            } else {
+                                *hi
+                            })
+                        } else {
+                            let mid = (*lo + *hi).div_euclid(2);
+                            *probe_x = mid;
+                            *probe_state = StepState::begin(&with_money_bid(base, mid), *salt);
+                            None
+                        }
+                    }
+                } else {
+                    if yv >= *target {
+                        *lo = *probe_x;
+                        *v_lo = Some(yv);
+                    } else {
+                        *hi = *probe_x;
+                        *v_hi = Some(yv);
+                    }
+                    if *hi - *lo <= 1 {
+                        let vl = v_lo.expect("v_lo set");
+                        let vh = v_hi.expect("v_hi set");
+                        Some(if (vl - *target).abs() <= (*target - vh).abs() {
+                            *lo
+                        } else {
+                            *hi
+                        })
+                    } else {
+                        let mid = (*lo + *hi).div_euclid(2);
+                        *probe_x = mid;
+                        *probe_state = StepState::begin(&with_money_bid(base, mid), *salt);
+                        None
+                    }
+                };
+                let Some(mut x) = done_x else {
+                    return Ok(Next::Wait(vec![Req::EvenBidValue]));
+                };
+                if self.cfg.open_even_bid_jitter_frac > 0.0
+                    && self.rng.gen::<f64>() < self.cfg.open_even_bid_jitter_frac
+                {
+                    let d: i16 = if self.rng.gen::<bool>() { 1 } else { -1 };
+                    x = (x + d).clamp(-EVEN_BID_MAX, EVEN_BID_MAX);
+                }
+                let final_s = StepState::begin(&with_money_bid(base, x), *salt);
+                if let Some(out) = self.collect.as_mut() {
+                    out.push(final_s);
+                    return Ok(Next::Replace(Vec::new()));
+                }
+                Ok(Next::Replace(vec![self.search(final_s, None)]))
+            }
             Task::Search {
                 t1,
                 started,
@@ -2798,6 +2994,7 @@ impl Worker<'_> {
                             t1,
                             self.cfg.decided_margin,
                             self.cfg.decided_spread,
+                            self.cfg.decided_min_child_visits,
                         ) {
                             t1.budget_left = 0;
                             DecidedState::Stopped
@@ -2977,12 +3174,14 @@ impl Worker<'_> {
                     fallback.clone()
                 } else {
                     let w: Vec<f64> = reached.iter().map(|x| f64::from(x.1)).collect();
+                    let (eff_temp1, eff_dir1_frac) =
+                        effective_temp1_dir1(self.cfg, u32::from(lat.start.base.turn));
                     let i = pick_root_child(
                         &w,
-                        self.cfg.temp1,
+                        eff_temp1,
                         self.cfg.temp1_min_frac,
                         self.cfg.dir1_alpha,
-                        self.cfg.dir1_frac,
+                        eff_dir1_frac,
                         &mut self.rng,
                     );
                     chosen = Some(i);
@@ -3370,7 +3569,7 @@ impl Worker<'_> {
             if self.deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(None);
             }
-            let Some((s, key)) = q.lock().unwrap().pop() else {
+            let Some((s, key, _stage)) = q.lock().unwrap().pop() else {
                 return Ok(None);
             };
             let mut lat = self.make_rooted_lattice(s, None)?;
@@ -3562,7 +3761,16 @@ impl Worker<'_> {
     /// outside `skip_subtree`, so pruned subtrees are recorded once (including
     /// when a `--keep-tree` fast PCR turn prunes nodes inherited from a full turn).
     fn record_interior_skip(&mut self, t1: &Tier1, skip_subtree: Option<u32>) -> Result<()> {
-        let want_e = self.cfg.lview && self.cfg.energy_min_visits > 0;
+        self.record_interior_skip_ex(t1, skip_subtree, true)
+    }
+
+    fn record_interior_skip_ex(
+        &mut self,
+        t1: &Tier1,
+        skip_subtree: Option<u32>,
+        allow_energy: bool,
+    ) -> Result<()> {
+        let want_e = allow_energy && self.cfg.lview && self.cfg.energy_min_visits > 0;
         let want_v = self.cfg.t1_min_visits > 0 && !self.cfg.harvest_t1;
         if (!want_e && !want_v) || t1.nodes.len() <= 1 {
             return Ok(());
@@ -3664,12 +3872,10 @@ impl Worker<'_> {
             self.t1w.buf.extend_from_slice(&rec);
             self.t1w.added()?;
         }
-        // Root energy target (i == 0). On decided-stopped turns, skip root `t1e` if
-        // `energy_min_visits > 0` and `root.n < energy_min_visits`; when `energy_min_visits == 0`,
-        // training's `--energy-min-group-visits` filters low-visit groups naturally.
-        let emit_root_e = !decided_stopped
-            || self.cfg.energy_min_visits == 0
-            || root.n >= self.cfg.energy_min_visits;
+        // Root energy target (i == 0). Always skip `t1e` on decided-stopped turns
+        // (even when `energy_min_visits == 0`), since training's `--energy-min-group-visits`
+        // drops low-visit decided stops anyway.
+        let emit_root_e = !decided_stopped;
         if self.cfg.lview
             && emit_root_e
             && root.n >= 1
@@ -3684,7 +3890,7 @@ impl Worker<'_> {
             self.backfill_t2(t1)?;
         }
         // Interior energy & value targets (`i > 0`, omitting kept `skip_subtree`).
-        self.record_interior_skip(t1, skip_subtree)?;
+        self.record_interior_skip_ex(t1, skip_subtree, !decided_stopped)?;
         Ok(())
     }
 
@@ -4615,7 +4821,8 @@ impl Worker<'_> {
             self.c.rooted_queued.fetch_add(nodes.len() as u64, Relaxed);
             let mut q = q.lock().unwrap();
             for n in nodes {
-                q.push((lat.start.clone(), lat.nodes[n as usize].key));
+                let nd = &lat.nodes[n as usize];
+                q.push((lat.start.clone(), nd.key, nd.state().stage));
             }
         }
         if let Some(c) = t1.nodes[0]
@@ -4683,7 +4890,8 @@ impl Worker<'_> {
             self.c.rooted_queued.fetch_add(rest.len() as u64, Relaxed);
             let mut q = q.lock().unwrap();
             for n in rest {
-                q.push((lat.start.clone(), lat.nodes[n as usize].key));
+                let nd = &lat.nodes[n as usize];
+                q.push((lat.start.clone(), nd.key, nd.state().stage));
             }
         }
         // From scratch, as the rooted phase searches.
@@ -5193,6 +5401,7 @@ impl Worker<'_> {
         }
         let root = &t1.nodes[0];
         let root_turn = u32::from(root.state.base.turn);
+        let (eff_temp1, eff_dir1_frac) = effective_temp1_dir1(self.cfg, root_turn);
         let pick = if decided_stopped {
             self.c.decided_stops.fetch_add(1, Relaxed);
             if self.cfg.t1.pick_lcb_c > 0.0 {
@@ -5213,8 +5422,8 @@ impl Worker<'_> {
                     .expect("root has children")
             }
         } else if self.cfg.t1.pick_lcb_c > 0.0
-            && self.cfg.temp1 <= 0.0
-            && (self.cfg.dir1_frac <= 0.0 || self.cfg.dir1_alpha <= 0.0)
+            && eff_temp1 <= 0.0
+            && (eff_dir1_frac <= 0.0 || self.cfg.dir1_alpha <= 0.0)
         {
             t1.best_child().expect("root has children")
         } else {
@@ -5225,10 +5434,10 @@ impl Worker<'_> {
                 .collect();
             root.children[pick_root_child(
                 &visits,
-                self.cfg.temp1,
+                eff_temp1,
                 self.cfg.temp1_min_frac,
                 self.cfg.dir1_alpha,
-                self.cfg.dir1_frac,
+                eff_dir1_frac,
                 &mut self.rng,
             )]
         };
@@ -5266,7 +5475,8 @@ impl Worker<'_> {
                         self.c.rooted_queued.fetch_add(nodes.len() as u64, Relaxed);
                         let mut q = q.lock().unwrap();
                         for n in nodes {
-                            q.push((lat.start.clone(), lat.nodes[n as usize].key));
+                            let nd = &lat.nodes[n as usize];
+                            q.push((lat.start.clone(), nd.key, nd.state().stage));
                         }
                     }
                 }
@@ -5505,6 +5715,7 @@ impl Worker<'_> {
                             | Task::Walk { lat, .. }
                             | Task::Rooted { lat, .. }
                             | Task::Anchor { lat, .. } => lat.mem(&mut m),
+                            Task::EvenBid { .. } => {}
                         }
                     }
                 }
@@ -5658,6 +5869,7 @@ impl Worker<'_> {
                                     | Task::Walk { lat, .. }
                                     | Task::Rooted { lat, .. }
                                     | Task::Anchor { lat, .. } => lat.inherit_expand(n),
+                                    Task::EvenBid { .. } => false,
                                 };
                                 if inherited {
                                     cpu_fed = true;
@@ -5677,6 +5889,9 @@ impl Worker<'_> {
                                         | Task::Walk { lat, .. }
                                         | Task::Rooted { lat, .. }
                                         | Task::Anchor { lat, .. } => lat.feed_expand(n, &out),
+                                        Task::EvenBid { .. } => {
+                                            unreachable!("EvenBid does not request Expand")
+                                        }
                                     }
                                     cpu_fed = true;
                                     continue;
@@ -5789,7 +6004,7 @@ impl Worker<'_> {
                     ex_idx.push(k);
                 }
                 Req::T1Energy { .. } => {}
-                Req::T1Value { .. } | Req::LatValue { .. } => val_idx.push(k),
+                Req::T1Value { .. } | Req::LatValue { .. } | Req::EvenBidValue => val_idx.push(k),
             }
         }
         // Energy priors: each tier-1 sink value request also asks for its
@@ -5877,6 +6092,7 @@ impl Worker<'_> {
                     Req::LatValue { n },
                     Task::Walk { lat, .. } | Task::Rooted { lat, .. } | Task::Anchor { lat, .. },
                 ) => (lat.nodes[n as usize].state(), keep_st),
+                (Req::EvenBidValue, Task::EvenBid { probe_state, .. }) => (probe_state, false),
                 _ => unreachable!("request and task disagree"),
             };
             states.push(s);
@@ -5963,6 +6179,7 @@ impl Worker<'_> {
                 | Task::Walk { lat, .. }
                 | Task::Rooted { lat, .. }
                 | Task::Anchor { lat, .. } => lat.feed_expand(n, &outs[j]),
+                Task::EvenBid { .. } => unreachable!("EvenBid does not request Expand"),
             }
         }
         for (j, &k) in f.en_idx.iter().enumerate() {
@@ -5995,6 +6212,9 @@ impl Worker<'_> {
                     Req::LatValue { n },
                     Task::Walk { lat, .. } | Task::Rooted { lat, .. } | Task::Anchor { lat, .. },
                 ) => lat.feed_value(n, &vals[j]),
+                (Req::EvenBidValue, Task::EvenBid { probe_val, .. }) => {
+                    *probe_val = Some(vals[j].v);
+                }
                 _ => unreachable!(),
             }
         }
@@ -6082,6 +6302,31 @@ fn pick_root_child(
     kept[noisy_pick(&kept_visits, temp, alpha, frac, rng)]
 }
 
+/// Compute turn-scheduled `(temp1, dir1_frac)` for a root search at `turn`.
+///
+/// - When `temp1_greedy_turn > 0 && turn >= temp1_greedy_turn`: effective `temp1 = 0.0`.
+/// - Else when `temp1_early_turns > 0 && temp1_early > 0.0 && turn < temp1_early_turns`:
+///   effective `temp1 = temp1_early`.
+/// - Otherwise: `cfg.temp1`.
+/// - When `dir1_early_turns > 0 && turn >= dir1_early_turns`: effective `dir1_frac = 0.0`;
+///   otherwise `cfg.dir1_frac`.
+#[inline]
+fn effective_temp1_dir1(cfg: &GenConfig, turn: u32) -> (f64, f64) {
+    let temp1 = if cfg.temp1_greedy_turn > 0 && turn >= cfg.temp1_greedy_turn {
+        0.0
+    } else if cfg.temp1_early_turns > 0 && cfg.temp1_early > 0.0 && turn < cfg.temp1_early_turns {
+        cfg.temp1_early
+    } else {
+        cfg.temp1
+    };
+    let dir1_frac = if cfg.dir1_early_turns > 0 && turn >= cfg.dir1_early_turns {
+        0.0
+    } else {
+        cfg.dir1_frac
+    };
+    (temp1, dir1_frac)
+}
+
 /// Progress toward `cfg.target_t1`: excludes decided-stopped turns when
 /// `cfg.decided_skip_quota` is set (preserving exact `t1_records` and carryover conservation).
 #[inline]
@@ -6096,7 +6341,11 @@ fn t1_quota_progress(cfg: &GenConfig, c: &GenCounters) -> u64 {
 
 /// Return `true` when root `t1.nodes[0]` is decisively won/lost (`|root_q - 0.5| >= margin`)
 /// AND the visited root children have flat top-quarter Q spread (`q_best - q_p75 <= spread`).
-fn is_decided_turn(t1: &Tier1, margin: f32, spread: f32) -> bool {
+///
+/// When `min_child_visits > 0`, restricts the spread check to verified children with
+/// `done_n >= min_child_visits` and requires at least 2 verified children before stopping.
+/// When `min_child_visits == 0`, preserves legacy behavior across all visited children.
+fn is_decided_turn(t1: &Tier1, margin: f32, spread: f32, min_child_visits: u32) -> bool {
     let root_q = t1.root_value();
     if !root_q.is_finite() || (root_q - 0.5).abs() < f64::from(margin) {
         return false;
@@ -6107,7 +6356,11 @@ fn is_decided_turn(t1: &Tier1, margin: f32, spread: f32) -> bool {
     }
     let mut qs: Vec<f64> = Vec::with_capacity(root.children.len());
     for &c in &root.children {
-        let Some(q_done) = t1.nodes[c as usize].done_q() else {
+        let ch = &t1.nodes[c as usize];
+        if min_child_visits > 0 && ch.done_n() < min_child_visits {
+            continue;
+        }
+        let Some(q_done) = ch.done_q() else {
             continue;
         };
         let q_root = 1.0 - q_done;
@@ -6115,10 +6368,13 @@ fn is_decided_turn(t1: &Tier1, margin: f32, spread: f32) -> bool {
             qs.push(q_root);
         }
     }
-    if qs.is_empty() {
+    if min_child_visits > 0 {
+        if qs.len() < 2 {
+            return false;
+        }
+    } else if qs.is_empty() {
         return false;
-    }
-    if qs.len() == 1 {
+    } else if qs.len() == 1 {
         return 0.0 <= f64::from(spread);
     }
     qs.sort_by(|a, b| a.total_cmp(b));
@@ -6135,7 +6391,7 @@ fn req_is_t1(tasks: &[Task], ti: usize, r: &Req, all: bool, trunks: bool) -> boo
     match r {
         Req::T1Value { n, .. } => all || *n != NONE,
         Req::T1Energy { .. } => false,
-        Req::LatValue { .. } => all,
+        Req::LatValue { .. } | Req::EvenBidValue => all,
         // Only defer `Task::Search` (`t1 != NONE`) trunk-less expands, where Tier1 sets
         // `busy = true`; `Task::Opening` (`t1 == NONE`) uses `ensure_expanded` without
         // `busy` and would otherwise re-emit duplicate expands every round until overflow.
@@ -6797,7 +7053,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         cfg.carryover_out.as_ref().map(|_| Mutex::new(Vec::new()));
     let carryover_out_ref = carryover_out.as_ref();
     let pool = &pool;
-    let rooted_q: Mutex<Vec<(StepState, Key)>> = Mutex::new(Vec::new());
+    let rooted_q: Mutex<Vec<(StepState, Key, Stage)>> = Mutex::new(Vec::new());
     let rooted_q = &rooted_q;
     let stop = Arc::new(AtomicBool::new(false));
     let t0 = Instant::now();
@@ -6818,6 +7074,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         d.pcr_fast_value = false;
         d.decided_n1 = 0;
         d.decided_min_turn = 0;
+        d.decided_min_child_visits = 0;
         d.decided_skip_quota = false;
         d.t1_early_n1 = 0;
         d.drain_games = false;
@@ -7502,6 +7759,64 @@ fn rooted_twin() -> Option<&'static [usize]> {
     (!v.is_empty()).then_some(v.as_slice())
 }
 
+/// Select up to `want` rooted T2 candidates balanced across the 3 stages (`Fates`, `Moves`,
+/// `Spawns`), redistributing any stage deficit evenly across the remaining stages that still
+/// have surplus candidates. Returns `(selected, taken_per_stage, avail_per_stage)`.
+fn select_stage_balanced<T>(
+    items: Vec<(T, Stage)>,
+    want: usize,
+) -> (Vec<T>, [usize; 3], [usize; 3]) {
+    let mut buckets: [Vec<T>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut other: Vec<T> = Vec::new();
+    for (item, stage) in items {
+        match stage {
+            Stage::Fates => buckets[0].push(item),
+            Stage::Moves => buckets[1].push(item),
+            Stage::Spawns => buckets[2].push(item),
+            Stage::Terminal => other.push(item),
+        }
+    }
+    let avail = [buckets[0].len(), buckets[1].len(), buckets[2].len()];
+    let mut take = [0usize; 3];
+    let mut rem = want;
+    while rem > 0 {
+        let mut active = [0usize; 3];
+        let mut n_active = 0usize;
+        for i in 0..3 {
+            if take[i] < avail[i] {
+                active[n_active] = i;
+                n_active += 1;
+            }
+        }
+        if n_active == 0 {
+            break;
+        }
+        let share = rem / n_active;
+        let extra = rem % n_active;
+        let mut progress = 0usize;
+        for pos in 0..n_active {
+            let i = active[pos];
+            let cap = avail[i] - take[i];
+            let add = (share + usize::from(pos < extra)).min(cap);
+            take[i] += add;
+            rem -= add;
+            progress += add;
+        }
+        if progress == 0 {
+            break;
+        }
+    }
+    let mut out = Vec::with_capacity(take[0] + take[1] + take[2] + rem.min(other.len()));
+    for (bucket, &k) in buckets.iter_mut().zip(&take) {
+        out.extend(bucket.drain(..k));
+    }
+    if rem > 0 && !other.is_empty() {
+        let add = rem.min(other.len());
+        out.extend(other.drain(..add));
+    }
+    (out, take, avail)
+}
+
 /// The separate tier-2 phase: every queued node (in random order; with
 /// `cfg.rooted_per_t1`, that many per tier-1 record) gets a search of its own
 /// rooted there, until the queue is empty or `cfg.rooted_secs` pass.
@@ -7511,23 +7826,43 @@ fn rooted_phase(
     lview_v2: bool,
     eval: Arc<dyn LatticeEval>,
     c: &GenCounters,
-    q: &Mutex<Vec<(StepState, Key)>>,
+    q: &Mutex<Vec<(StepState, Key, Stage)>>,
     t1_dir: &Path,
     t2_dir: &Path,
 ) -> Result<()> {
     let (n, groups_vec) = {
-        let mut v = q.lock().unwrap();
-        v.shuffle(&mut ChaCha8Rng::seed_from_u64(cfg.seed ^ 0x7007));
-        if cfg.rooted_per_t1 > 0.0 {
+        let mut raw = q.lock().unwrap();
+        raw.shuffle(&mut ChaCha8Rng::seed_from_u64(cfg.seed ^ 0x7007));
+        let mut v: Vec<(StepState, Key)> = if cfg.rooted_per_t1 > 0.0 {
             let t1 = c.t1_records.load(Relaxed);
             let want = (cfg.rooted_per_t1 * t1 as f64).round() as usize;
-            eprintln!(
-                "  tier-2 phase: target {want} nodes ({} per tier-1 record x {t1}) of {} queued",
-                cfg.rooted_per_t1,
-                v.len()
-            );
-            v.truncate(want);
-        }
+            let queued_len = raw.len();
+            if cfg.rooted_stage_balance {
+                let items: Vec<((StepState, Key), Stage)> =
+                    raw.drain(..).map(|(s, k, st)| ((s, k), st)).collect();
+                let (selected, take, avail) = select_stage_balanced(items, want);
+                eprintln!(
+                    "  tier-2 phase: target {want} nodes ({} per tier-1 record x {t1}) of {queued_len} queued [stage-balanced: fates {}/{}, moves {}/{}, spawns {}/{}]",
+                    cfg.rooted_per_t1,
+                    take[0],
+                    avail[0],
+                    take[1],
+                    avail[1],
+                    take[2],
+                    avail[2],
+                );
+                selected
+            } else {
+                eprintln!(
+                    "  tier-2 phase: target {want} nodes ({} per tier-1 record x {t1}) of {queued_len} queued",
+                    cfg.rooted_per_t1,
+                );
+                raw.truncate(want);
+                raw.drain(..).map(|(s, k, _)| (s, k)).collect()
+            }
+        } else {
+            raw.drain(..).map(|(s, k, _)| (s, k)).collect()
+        };
         // Group searches sharing the same turn start together (in deterministic random start order)
         // so each worker slot runs a turn start's nodes sequentially: reusing `lat.trunk` across all
         // searches of that turn start and keeping `T2Cache` entries hot without concurrent miss races.
@@ -7791,14 +8126,13 @@ mod tests {
     use serde_json::{from_slice, json, Value};
 
     use super::{
-        atomic_tmp_path, build_var_pool, generate, is_decided_turn, load_carryover, load_mvar,
-        load_pool, make_worker, outcome_z, pick_root_child, req_is_t1, rooted_phase,
-        save_carryover, save_mvar, save_pool, t1_batch_should_send, t1_quota_progress,
-        terminal_winner_turn,
-        var_early_mult_at, var_pool_quotas, CarriedGame, CarryoverMeta, DecidedState, GenConfig,
-        GenCounters, Next, Req, RootedGroup, RootedPool, Task, VarPoolConfig, VarRec, E_REC_BYTES,
-        HANDICAP_MEAN, MVAR_MAGIC, T2_KID_BYTES, T2_REC_BYTES, VAR_SRC_CHOSEN, VAR_SRC_T1,
-        VAR_SRC_T2,
+        atomic_tmp_path, build_var_pool, effective_temp1_dir1, generate, is_decided_turn,
+        load_carryover, load_mvar, load_pool, make_worker, outcome_z, pick_root_child, req_is_t1,
+        rooted_phase, save_carryover, save_mvar, save_pool, select_stage_balanced,
+        t1_batch_should_send, t1_quota_progress, terminal_winner_turn, var_early_mult_at,
+        var_pool_quotas, CarriedGame, CarryoverMeta, DecidedState, GenConfig, GenCounters, Next,
+        Req, RootedGroup, RootedPool, Task, VarPoolConfig, VarRec, E_REC_BYTES, HANDICAP_MEAN,
+        MVAR_MAGIC, T2_KID_BYTES, T2_REC_BYTES, VAR_SRC_CHOSEN, VAR_SRC_T1, VAR_SRC_T2,
     };
     use crate::game::{Minions, MinionsState, MAX_TURNS};
     use crate::lattice::tests::HashLatticeEval;
@@ -7812,8 +8146,10 @@ mod tests {
     use crate::lattice_ort::{eval_lview_v2, eval_lview_v2_opt, set_probe_lview_v2};
     use crate::lview::LV_SPAWN_SKIP;
     use crate::map::NUM_CELLS;
-    use crate::steps::{StepState, MAX_ACTIVE, N_SCALARS};
-    use crate::stepsp::{OUTCOME_AT, REC_BYTES};
+    use crate::steps::{Stage, StepState, MAX_ACTIVE, N_SCALARS};
+    use crate::stepsp::{
+        lattice_even_bid, with_money_bid, EVEN_BID_MAX, OUTCOME_AT, REC_BYTES,
+    };
     use crate::tier1::{T1Params, Tier1};
 
     struct TempDir(PathBuf);
@@ -7867,6 +8203,9 @@ mod tests {
             },
             temp1: 1.0,
             temp1_min_frac: 0.0,
+            temp1_early: 0.0,
+            temp1_early_turns: 0,
+            temp1_greedy_turn: 0,
             pcr_prob: 1.0,
             pcr_n1: 0,
             pcr_fast_value: false,
@@ -7875,6 +8214,7 @@ mod tests {
             decided_spread: 0.02,
             decided_skip_rooted: false,
             decided_min_turn: 0,
+            decided_min_child_visits: 0,
             decided_skip_quota: false,
             t1_early_n1: 0,
             t1_early_turns: 8,
@@ -7882,6 +8222,7 @@ mod tests {
             latgen_core_pool_burst: false,
             dir1_alpha: 0.3,
             dir1_frac: 0.0,
+            dir1_early_turns: 0,
             from_end_mean: 0.0,
             from_end_median: 0.0,
             start_turn_mean: 0.0,
@@ -7957,7 +8298,11 @@ mod tests {
             ramp_secs: 0.0,
             handicap_std: 1.0,
             handicap: Some(3),
+            handicap_range: None,
             random_handicap: false,
+            open_even_bid_frac: 0.0,
+            open_even_bid_turns: 2,
+            open_even_bid_jitter_frac: 0.0,
             step_search: false,
             step_n1: 0,
             step_temp: 1.0,
@@ -7967,6 +8312,7 @@ mod tests {
             rooted: RootedParams::default(),
             rooted_secs: 0.0,
             rooted_per_t1: 0.0,
+            rooted_stage_balance: false,
             rooted_tasks: 1,
             rooted_keep: 0,
             rank_visits: 0,
@@ -8190,7 +8536,7 @@ mod tests {
         fs::create_dir_all(&t2_dir).unwrap();
         let c = GenCounters::default();
         let start = StepState::begin(&MinionsState::with_bid(3), 77);
-        let q = Mutex::new(vec![(start.clone(), Key::default())]);
+        let q = Mutex::new(vec![(start.clone(), Key::default(), start.stage)]);
         let mut wk = make_worker(&cfg, 3, true, 0, &t1_dir, &t2_dir, &c);
         wk.rooted_q = Some(&q);
         match wk.next_rooted().unwrap().expect("queued root") {
@@ -8387,7 +8733,8 @@ mod tests {
         fs::create_dir_all(&t2_dir).unwrap();
 
         let start = StepState::begin(&MinionsState::with_bid(3), 91);
-        let q = Mutex::new(vec![(start, Key::default()); 6]);
+        let stage = start.stage;
+        let q = Mutex::new(vec![(start, Key::default(), stage); 6]);
         let eval = Arc::new(TrunkReuseEval {
             trunk: Arc::from([f16::from_f32(0.5); 8]),
             missing_trunk: AtomicUsize::new(0),
@@ -8659,7 +9006,7 @@ mod tests {
         fs::create_dir_all(&t2_dir).unwrap();
         fs::create_dir_all(cfg.out.join("t1e")).unwrap();
 
-        let rooted_q: Mutex<Vec<(StepState, Key)>> = Mutex::new(Vec::new());
+        let rooted_q: Mutex<Vec<(StepState, Key, Stage)>> = Mutex::new(Vec::new());
         let c = GenCounters::default();
         let mut wk = make_worker(&cfg, 9, false, 0, &t1_dir, &t2_dir, &c);
         wk.rooted_q = Some(&rooted_q);
@@ -10584,22 +10931,22 @@ mod tests {
         let mut t1 = Tier1::new(StepState::begin(&pos, 11), T1Params::default());
         t1.run(&HashLatticeEval, 12).unwrap();
         set_qs(&mut t1, 0.50, &[0.50, 0.50, 0.50, 0.50]);
-        assert!(!is_decided_turn(&t1, 0.23, 0.02));
+        assert!(!is_decided_turn(&t1, 0.23, 0.02, 0));
         // Decided winning, flat spread: true.
         set_qs(&mut t1, 0.80, &[0.79, 0.80, 0.805, 0.81]);
-        assert!(is_decided_turn(&t1, 0.23, 0.02));
+        assert!(is_decided_turn(&t1, 0.23, 0.02, 0));
         // Decided losing, flat spread: true.
         set_qs(&mut t1, 0.20, &[0.19, 0.20, 0.205, 0.21]);
-        assert!(is_decided_turn(&t1, 0.23, 0.02));
+        assert!(is_decided_turn(&t1, 0.23, 0.02, 0));
         // Decided winning, wide spread (one winning move, rest losing): false.
         set_qs(&mut t1, 0.80, &[0.20, 0.30, 0.40, 0.90]);
-        assert!(!is_decided_turn(&t1, 0.23, 0.02));
+        assert!(!is_decided_turn(&t1, 0.23, 0.02, 0));
         // Exactly 2 children with wide spread: must NOT falsely treat p75 == best.
         set_qs(&mut t1, 0.80, &[0.10, 0.90]);
-        assert!(!is_decided_turn(&t1, 0.23, 0.02));
+        assert!(!is_decided_turn(&t1, 0.23, 0.02, 0));
         // Exactly 1 visited child on decided root: spread == 0.0 <= 0.02 -> true.
         set_qs(&mut t1, 0.80, &[0.80]);
-        assert!(is_decided_turn(&t1, 0.23, 0.02));
+        assert!(is_decided_turn(&t1, 0.23, 0.02, 0));
 
         // 2. End-to-end decided turn: stops at `decided_n1`, increments `decided_stops`,
         // emits `t1`, filters `t1e` below `energy_min_visits`, skips `rooted_q`, and
@@ -10621,7 +10968,7 @@ mod tests {
         fs::create_dir_all(cfg_dec.out.join("t2")).unwrap();
         fs::create_dir_all(cfg_dec.out.join("t1e")).unwrap();
         let c_dec = GenCounters::default();
-        let rq_dec: Mutex<Vec<(StepState, Key)>> = Mutex::new(Vec::new());
+        let rq_dec: Mutex<Vec<(StepState, Key, Stage)>> = Mutex::new(Vec::new());
         let mut wk_dec = make_worker(
             &cfg_dec,
             3,
@@ -10705,7 +11052,7 @@ mod tests {
             fs::create_dir_all(cfg_g.out.join("t2")).unwrap();
             fs::create_dir_all(cfg_g.out.join("t1e")).unwrap();
             let c_g = GenCounters::default();
-            let rq_g: Mutex<Vec<(StepState, Key)>> = Mutex::new(Vec::new());
+            let rq_g: Mutex<Vec<(StepState, Key, Stage)>> = Mutex::new(Vec::new());
             cfg_g.seed = 500 + seed;
             let mut wk_g = make_worker(
                 &cfg_g,
@@ -10758,7 +11105,7 @@ mod tests {
         fs::create_dir_all(cfg_cmp.out.join("t2")).unwrap();
         fs::create_dir_all(cfg_cmp.out.join("t1e")).unwrap();
         let c_cmp = GenCounters::default();
-        let rq_cmp: Mutex<Vec<(StepState, Key)>> = Mutex::new(Vec::new());
+        let rq_cmp: Mutex<Vec<(StepState, Key, Stage)>> = Mutex::new(Vec::new());
         let mut wk_cmp = make_worker(
             &cfg_cmp,
             3,
@@ -10992,7 +11339,7 @@ mod tests {
             fs::create_dir_all(cfg.out.join("t1")).unwrap();
             fs::create_dir_all(cfg.out.join("t2")).unwrap();
             let c = GenCounters::default();
-            let rq: Mutex<Vec<(StepState, Key)>> = Mutex::new(Vec::new());
+            let rq: Mutex<Vec<(StepState, Key, Stage)>> = Mutex::new(Vec::new());
             let mut wk = make_worker(
                 &cfg,
                 3,
@@ -11041,7 +11388,7 @@ mod tests {
         fs::create_dir_all(cfg.out.join("t1")).unwrap();
         fs::create_dir_all(cfg.out.join("t2")).unwrap();
         let c = GenCounters::default();
-        let rq: Mutex<Vec<(StepState, Key)>> = Mutex::new(Vec::new());
+        let rq: Mutex<Vec<(StepState, Key, Stage)>> = Mutex::new(Vec::new());
         let mut wk = make_worker(&cfg, 3, false, 0, &cfg.out.join("t1"), &cfg.out.join("t2"), &c);
         wk.rooted_q = Some(&rq);
         let mut t1 = Tier1::new(StepState::begin(&pos_early, 73), wk.t1_params());
@@ -11265,5 +11612,393 @@ mod tests {
                 "lcb_c={lcb_c} decided_stopped={decided_stopped}"
             );
         }
+    }
+
+    /// `--handicap-range 2,3` produces only `(0, 2)` and `(0, 3)` turn-0 starts (never `(1, 3)` or
+    /// `(0, 4)`), even when `open_money_jitter` is set, and samples both endpoints uniformly.
+    #[test]
+    fn handicap_range_uniform_and_guards_jitter_money() {
+        let td = tempdir().unwrap();
+        let mut cfg = base_cfg(td.path().to_path_buf());
+        cfg.from_start = true;
+        cfg.handicap = Some(3);
+        cfg.handicap_range = Some((2, 3));
+        cfg.open_money_jitter = 1;
+        fs::create_dir_all(cfg.out.join("t1")).unwrap();
+        fs::create_dir_all(cfg.out.join("t2")).unwrap();
+        let c = GenCounters::default();
+        let mut wk = make_worker(&cfg, 3, false, 0, &cfg.out.join("t1"), &cfg.out.join("t2"), &c);
+        let mut seen_2 = 0usize;
+        let mut seen_3 = 0usize;
+        for _ in 0..120 {
+            let Task::Search { t1, .. } = wk.new_game().unwrap() else {
+                panic!("expected turn-0 Task::Search");
+            };
+            let real = t1.nodes[0].state.real_base();
+            assert_eq!(real.turn, 0);
+            assert_eq!(real.money[0], 0, "Yellow must never get +$1 jitter under handicap_range");
+            match real.money[1] {
+                2 => seen_2 += 1,
+                3 => seen_3 += 1,
+                other => panic!("unexpected Blue start money {other}; expected 2 or 3"),
+            }
+        }
+        assert!(seen_2 >= 30 && seen_3 >= 30, "expected uniform 2/3 split, got ({seen_2}, {seen_3})");
+    }
+
+    /// Synthetic money-sensitive evaluator: mover value increases monotonically with `(own_money - opp_money)`.
+    struct MoneySlopeEval {
+        bias_yellow: f32,
+    }
+
+    impl MoneySlopeEval {
+        fn state_val(&self, s: &StepState) -> f32 {
+            let real = s.real_base();
+            let diff = f32::from(real.money[0]) - f32::from(real.money[1]);
+            // Yellow value is 0.5 + bias_yellow + 0.05 * (m0 - m1), clamped to [0.01, 0.99].
+            let yv = (0.5 + self.bias_yellow + 0.05 * diff).clamp(0.01, 0.99);
+            if real.side == 0 { yv } else { 1.0 - yv }
+        }
+    }
+
+    impl LatticeEval for MoneySlopeEval {
+        fn both(
+            &self,
+            reqs: &[ExpandReq],
+            states: &[&StepState],
+        ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+            let (outs, _) = HashLatticeEval.both(reqs, &[])?;
+            let vals = states
+                .iter()
+                .map(|s| ValueOut {
+                    v: self.state_val(s),
+                    trunk: None,
+                })
+                .collect();
+            Ok((outs, vals))
+        }
+    }
+
+    /// `--open-even-bid-frac` + `--open-even-bid-turns` + `--open-even-bid-jitter-frac`:
+    /// - Produces diverse `n`-turn openings balanced by async `Task::EvenBid`, matching
+    ///   `stepsp::lattice_even_bid` bit-for-bit when `jitter_frac == 0.0`.
+    /// - Applies exact `+-1` dollar jitter when `jitter_frac == 1.0`.
+    /// - Works cleanly under `--from-start` mixed with `--handicap-range 2,3` without deadlocking.
+    #[test]
+    fn open_even_bid_matches_lattice_even_bid_and_applies_jitter() {
+        let eval = MoneySlopeEval { bias_yellow: 0.20 };
+
+        // 1. Exact parity with `lattice_even_bid` via `open_phase` (jitter = 0.0).
+        let td0 = tempdir().unwrap();
+        let mut cfg0 = base_cfg(td0.path().to_path_buf());
+        cfg0.from_start = false;
+        cfg0.handicap = Some(3);
+        cfg0.open_even_bid_frac = 1.0;
+        cfg0.open_even_bid_turns = 2;
+        cfg0.open_even_bid_jitter_frac = 0.0;
+        fs::create_dir_all(cfg0.out.join("t1")).unwrap();
+        fs::create_dir_all(cfg0.out.join("t2")).unwrap();
+        let c0 = GenCounters::default();
+        let mut wk0 = make_worker(&cfg0, 3, false, 0, &cfg0.out.join("t1"), &cfg0.out.join("t2"), &c0);
+        let opens = wk0.open_phase(&eval, 12).unwrap();
+        assert_eq!(opens.len(), 12);
+        for st in &opens {
+            let real = st.real_base();
+            assert_eq!(real.turn, 2, "even-bid opening must be at turn 2");
+            // With zero extra money bid, `lattice_even_bid` on the already-balanced state must be 0.
+            let residual_bid = lattice_even_bid(&eval, &real, st.salt).unwrap();
+            assert_eq!(
+                residual_bid, 0,
+                "even-bid opening must already sit at the exact lattice_even_bid equilibrium (m={:?})",
+                real.money
+            );
+        }
+
+        // 2. With `jitter_frac == 1.0`, every opening sits +-1 dollar away from equilibrium.
+        let td1 = tempdir().unwrap();
+        let mut cfg1 = base_cfg(td1.path().to_path_buf());
+        cfg1.from_start = false;
+        cfg1.handicap = Some(3);
+        cfg1.open_even_bid_frac = 1.0;
+        cfg1.open_even_bid_turns = 2;
+        cfg1.open_even_bid_jitter_frac = 1.0;
+        fs::create_dir_all(cfg1.out.join("t1")).unwrap();
+        fs::create_dir_all(cfg1.out.join("t2")).unwrap();
+        let c1 = GenCounters::default();
+        let mut wk1 = make_worker(&cfg1, 3, false, 0, &cfg1.out.join("t1"), &cfg1.out.join("t2"), &c1);
+        let jopens = wk1.open_phase(&eval, 20).unwrap();
+        let mut pos_j = 0usize;
+        let mut neg_j = 0usize;
+        for st in &jopens {
+            let real = st.real_base();
+            assert_eq!(real.turn, 2);
+            // Residual bid to re-balance is -d where d in {-1, +1} (unless clamped at +-EVEN_BID_MAX).
+            let res = lattice_even_bid(&eval, &real, st.salt).unwrap();
+            assert!(
+                res == 1 || res == -1,
+                "expected +-1 jitter residual bid, got {res} (m={:?}, max={EVEN_BID_MAX})",
+                real.money
+            );
+            if res == 1 {
+                neg_j += 1;
+            } else {
+                pos_j += 1;
+            }
+        }
+        assert!(pos_j > 0 && neg_j > 0, "expected both +1 and -1 jitters, got ({pos_j}, {neg_j})");
+
+        // 3. End-to-end mixed `--from-start` + `--handicap-range 2,3` + `--open-even-bid-frac 0.80`
+        //    runs cleanly via `generate()` and records turns from both turn 0 and turn 2+.
+        let td2 = tempdir().unwrap();
+        let mut cfg2 = base_cfg(td2.path().to_path_buf());
+        cfg2.from_start = true;
+        cfg2.handicap_range = Some((2, 3));
+        cfg2.open_money_jitter = 1;
+        cfg2.open_even_bid_frac = 0.80;
+        cfg2.open_even_bid_turns = 2;
+        cfg2.open_even_bid_jitter_frac = 0.25;
+        cfg2.workers = 2;
+        cfg2.games = 4;
+        cfg2.n1 = 4;
+        cfg2.inflight1 = 2;
+        cfg2.target_t1 = 12;
+        let ev_arc: Arc<dyn LatticeEval> = Arc::new(MoneySlopeEval { bias_yellow: 0.15 });
+        generate(&cfg2, ev_arc).unwrap();
+        let t1_recs = read_records(&cfg2.out.join("t1"), "bin", b"MSTP", REC_BYTES);
+        assert!(t1_recs.len() >= 12, "expected >= 12 recorded T1 turns, got {}", t1_recs.len());
+        let has_t2_plus = t1_recs
+            .iter()
+            .any(|r| u16::from_le_bytes([r[12], r[13]]) >= 2);
+        assert!(has_t2_plus, "expected recorded turns from turn >= 2");
+        // Verify direct parity helper `with_money_bid` preserves side.
+        let base_s = MinionsState::with_bid(3);
+        assert_eq!(with_money_bid(&base_s, 2).side, base_s.side);
+    }
+
+    /// Turn-scheduled exploration (`--temp1-early`, `--temp1-early-turns`, `--temp1-greedy-turn`,
+    /// `--dir1-early-turns`):
+    /// - Backwards-compatible when disabled (all 0).
+    /// - Follows early -> mid -> greedy schedule and activates `pick_lcb_c` on `turn >= greedy_turn`.
+    #[test]
+    fn turn_scheduled_temp1_and_dir1_and_lcb_activation() {
+        let td = tempdir().unwrap();
+        let mut cfg = base_cfg(td.path().to_path_buf());
+        cfg.temp1 = 0.25;
+        cfg.dir1_frac = 0.15;
+
+        // 1. All schedule knobs off -> constant `(temp1, dir1_frac)` across all turns.
+        for turn in [0, 3, 4, 9, 10, 20] {
+            assert_eq!(effective_temp1_dir1(&cfg, turn), (0.25, 0.15));
+        }
+
+        // 2. Enable full schedule: early (T0..3) -> mid (T4..9) -> greedy (T10+).
+        cfg.temp1_early = 0.9;
+        cfg.temp1_early_turns = 4;
+        cfg.temp1_greedy_turn = 10;
+        cfg.dir1_early_turns = 4;
+        for turn in 0..4 {
+            assert_eq!(effective_temp1_dir1(&cfg, turn), (0.9, 0.15));
+        }
+        for turn in 4..10 {
+            assert_eq!(effective_temp1_dir1(&cfg, turn), (0.25, 0.0));
+        }
+        for turn in [10, 15, 25] {
+            assert_eq!(effective_temp1_dir1(&cfg, turn), (0.0, 0.0));
+        }
+
+        // 3. End-to-end LCB activation at `turn >= temp1_greedy_turn` even when `cfg.temp1 > 0`
+        //    and `cfg.dir1_frac > 0` (gated off by `dir1_early_turns`).
+        cfg.t1.backup_p = 16.0;
+        cfg.t1.pick_lcb_c = 0.12;
+        cfg.t1.pick_lcb_min_n = 15;
+        fs::create_dir_all(cfg.out.join("t1")).unwrap();
+        fs::create_dir_all(cfg.out.join("t2")).unwrap();
+        let c = GenCounters::default();
+        let mut wk = make_worker(&cfg, 3, false, 0, &cfg.out.join("t1"), &cfg.out.join("t2"), &c);
+        let mut pos = Minions::initial_state();
+        pos.turn = 10;
+        let mut t1 = Tier1::new(StepState::begin(&pos, 333), wk.t1_params());
+        t1.run(&HashLatticeEval, 40).unwrap();
+        let kids = t1.nodes[0].children.clone();
+        assert!(kids.len() >= 2);
+        let c0 = kids[0];
+        let c1 = kids[1];
+        for &ch in &kids {
+            t1.nodes[ch as usize].n = 1;
+            t1.nodes[ch as usize].pm = Some(0.95);
+        }
+        // c0 has slightly more visits (68 vs 67), c1 has much better Q -> LCB must pick c1!
+        t1.nodes[c0 as usize].n = 68;
+        t1.nodes[c0 as usize].pm = Some(1.0 - 0.398);
+        t1.nodes[c1 as usize].n = 67;
+        t1.nodes[c1 as usize].pm = Some(1.0 - 0.501);
+        let expected = t1.nodes[c1 as usize].state.real_base();
+        let Next::Replace(rep) = wk.finish_turn_ex(&mut t1, true, false).unwrap() else {
+            panic!("expected Next::Replace");
+        };
+        let next_st = rep
+            .iter()
+            .find_map(|t| match t {
+                Task::Search { t1, .. } => Some(t1.nodes[0].state.real_base()),
+                _ => None,
+            })
+            .expect("expected next Task::Search");
+        assert_eq!(next_st, expected, "turn >= temp1_greedy_turn must activate pick_lcb_c");
+    }
+
+    /// Stage-balanced rooted T2 sampling (`select_stage_balanced` / `--rooted-stage-balance`):
+    /// balances ~33% Fates / ~33% Moves / ~33% Spawns and redistributes deficits cleanly.
+    #[test]
+    fn rooted_stage_balance_water_filling_and_deficit_redistribution() {
+        let mk = |nf: usize, nm: usize, ns: usize| -> Vec<(usize, Stage)> {
+            let mut v = Vec::with_capacity(nf + nm + ns);
+            for i in 0..nf {
+                v.push((i, Stage::Fates));
+            }
+            for i in 0..nm {
+                v.push((10_000 + i, Stage::Moves));
+            }
+            for i in 0..ns {
+                v.push((20_000 + i, Stage::Spawns));
+            }
+            v
+        };
+
+        // 1. All 3 stages have surplus -> exact 33/33/33 split.
+        let (sel, take, avail) = select_stage_balanced(mk(500, 600, 1500), 300);
+        assert_eq!(sel.len(), 300);
+        assert_eq!(take, [100, 100, 100]);
+        assert_eq!(avail, [500, 600, 1500]);
+
+        // 2. Single-stage deficit (Fates=40) -> deficit 60 split 30/30 to Moves & Spawns.
+        let (sel, take, _) = select_stage_balanced(mk(40, 600, 1500), 300);
+        assert_eq!(sel.len(), 300);
+        assert_eq!(take, [40, 130, 130]);
+
+        // 3. Two-stage deficit (Fates=40, Moves=90) -> remaining 170 goes to Spawns.
+        let (sel, take, _) = select_stage_balanced(mk(40, 90, 1500), 300);
+        assert_eq!(sel.len(), 300);
+        assert_eq!(take, [40, 90, 170]);
+
+        // 4. Total available < want -> takes all items cleanly without looping.
+        let (sel, take, _) = select_stage_balanced(mk(10, 20, 30), 300);
+        assert_eq!(sel.len(), 60);
+        assert_eq!(take, [10, 20, 30]);
+
+        // 5. Non-divisible want = 10 -> [4, 3, 3] summing exactly to 10.
+        let (sel, take, _) = select_stage_balanced(mk(10, 10, 10), 10);
+        assert_eq!(sel.len(), 10);
+        assert_eq!(take, [4, 3, 3]);
+
+        // 6. Zero want -> empty.
+        let (sel, take, _) = select_stage_balanced(mk(10, 10, 10), 0);
+        assert!(sel.is_empty());
+        assert_eq!(take, [0, 0, 0]);
+    }
+
+    /// Verified-children `is_decided_turn` (`--decided-min-child-visits`) AND
+    /// unconditional skip of `t1e` emission on `decided_stopped` turns (even when `energy_min_visits == 0`).
+    #[test]
+    fn is_decided_turn_verified_children_and_t1e_skip_on_decided_stop() {
+        let mut rng = ChaCha8Rng::seed_from_u64(8190);
+        let pos = random_opening(6, 1.0884, &mut rng).0;
+        let mut t1 = Tier1::new(StepState::begin(&pos, 77), T1Params::default());
+        t1.run(&HashLatticeEval, 30).unwrap();
+        assert!(t1.nodes[0].children.len() >= 6);
+        let kids = t1.nodes[0].children.clone();
+
+        // Helper to set root Q and `(n, inflight, root_q)` for each child.
+        let configure = |t: &mut Tier1, root_q: f64, specs: &[(u32, u32, f64)]| {
+            t.nodes[0].pm = Some(root_q);
+            t.nodes[0].children = kids[..specs.len()].to_vec();
+            for (&c, &(n, infl, rq)) in kids[..specs.len()].iter().zip(specs.iter()) {
+                let cn = &mut t.nodes[c as usize];
+                cn.n = n;
+                cn.inflight = infl;
+                cn.pm = Some(1.0 - rq);
+            }
+        };
+
+        // 1. Only 1 verified child (`done_n = 10`) + 4 noisy `done_n = 1` children ->
+        //    must NOT stop when `min_child_visits = 2` (requires >= 2 verified children).
+        configure(
+            &mut t1,
+            0.85,
+            &[
+                (10, 0, 0.85),
+                (1, 0, 0.85),
+                (1, 0, 0.85),
+                (1, 0, 0.85),
+                (1, 0, 0.85),
+            ],
+        );
+        assert!(is_decided_turn(&t1, 0.23, 0.02, 0));
+        assert!(!is_decided_turn(&t1, 0.23, 0.02, 2));
+
+        // 2. Child with `n = 3, inflight = 2` has `done_n = 1 < 2` -> excluded from verified set.
+        configure(
+            &mut t1,
+            0.85,
+            &[(10, 0, 0.85), (3, 2, 0.85), (1, 0, 0.85)],
+        );
+        assert!(!is_decided_turn(&t1, 0.23, 0.02, 2));
+
+        // 3. 3 verified children (`done_n >= 2`) with flat Q `[0.84, 0.85, 0.855]` PLUS
+        //    3 noisy `done_n = 1` children with terrible Q `[0.20, 0.25, 0.30]`:
+        //    legacy (`min_child_visits = 0`) fails spread check, whereas `min_child_visits = 2` passes!
+        configure(
+            &mut t1,
+            0.85,
+            &[
+                (20, 0, 0.855),
+                (15, 0, 0.85),
+                (2, 0, 0.84),
+                (1, 0, 0.20),
+                (1, 0, 0.25),
+                (1, 0, 0.30),
+            ],
+        );
+        assert!(is_decided_turn(&t1, 0.23, 0.02, 2));
+
+        // 4. 2 verified children with wide spread `[0.20, 0.90]` -> must return false.
+        configure(&mut t1, 0.85, &[(10, 0, 0.90), (5, 0, 0.20)]);
+        assert!(!is_decided_turn(&t1, 0.23, 0.02, 2));
+
+        // 5. `decided_stopped` skips `t1e` emission EVEN when `energy_min_visits == 0`,
+        //    while non-decided turns still emit `t1e`.
+        let td = tempdir().unwrap();
+        let mut cfg = base_cfg(td.path().to_path_buf());
+        cfg.lview = true;
+        cfg.energy_min_visits = 0;
+        fs::create_dir_all(cfg.out.join("t1")).unwrap();
+        fs::create_dir_all(cfg.out.join("t2")).unwrap();
+        fs::create_dir_all(cfg.out.join("t1e")).unwrap();
+
+        let c_dec = GenCounters::default();
+        let mut wk_dec = make_worker(&cfg, 3, false, 0, &cfg.out.join("t1"), &cfg.out.join("t2"), &c_dec);
+        let mut t_dec = Tier1::new(StepState::begin(&pos, 88), wk_dec.t1_params());
+        t_dec.run(&HashLatticeEval, 12).unwrap();
+        assert!(t_dec.nodes[0].children.len() >= 2);
+        wk_dec.finish_turn_ex(&mut t_dec, true, true).unwrap();
+        wk_dec.t1e.flush().unwrap();
+        assert_eq!(c_dec.t1_records.load(Relaxed), 1, "decided stop still records t1");
+        assert_eq!(
+            c_dec.energy_groups.load(Relaxed),
+            0,
+            "decided_stopped must skip t1e even when energy_min_visits == 0"
+        );
+
+        let c_norm = GenCounters::default();
+        let mut wk_norm = make_worker(&cfg, 3, false, 1, &cfg.out.join("t1"), &cfg.out.join("t2"), &c_norm);
+        let mut t_norm = Tier1::new(StepState::begin(&pos, 89), wk_norm.t1_params());
+        t_norm.run(&HashLatticeEval, 12).unwrap();
+        assert!(t_norm.nodes[0].children.len() >= 2);
+        wk_norm.finish_turn_ex(&mut t_norm, true, false).unwrap();
+        wk_norm.t1e.flush().unwrap();
+        assert_eq!(
+            c_norm.energy_groups.load(Relaxed),
+            1,
+            "non-decided turn with energy_min_visits == 0 must emit root t1e"
+        );
     }
 }

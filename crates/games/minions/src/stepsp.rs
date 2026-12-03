@@ -1177,7 +1177,7 @@ fn player_bid(p: &Player, salt: u64) -> anyhow::Result<i16> {
 
 /// Target yellow value for [`lattice_even_bid`] / [`even_bid`]: `EVEN_BID_TARGET` sets the
 /// mover's target `v0` (default `0.5`; e.g. `0.60` compensates for `+0.10` mover-optimism).
-fn even_bid_target(side: u8) -> f32 {
+pub(crate) fn even_bid_target(side: u8) -> f32 {
     static TARGET: OnceLock<f32> = OnceLock::new();
     let t = *TARGET.get_or_init(|| {
         env::var("EVEN_BID_TARGET")

@@ -16,10 +16,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Result};
-use clap::{Parser, Subcommand};
+use clap::{ArgAction, Args, Parser, Subcommand};
 use minions_engine::bfs::{Evaluator, MaterialEval, Params as BfsParams};
-use minions_engine::game::Minions;
-use minions_engine::latgen::{build_var_pool, VarPoolConfig, HANDICAP_MEAN};
+use minions_engine::game::{Minions, BID_MAX, BID_MIN};
+use minions_engine::latgen::{build_var_pool, VarPoolConfig, HANDICAP_MEAN, HANDICAP_STD};
 use minions_engine::lattice::RootedParams;
 use minions_engine::stepsp::{apply_t1x, money_probe, parse_t1x_pairs, Player};
 use minions_engine::tier1::T1Params;
@@ -30,6 +30,67 @@ use playground_model_client::RemoteModelClient;
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+fn parse_handicap_range(s: &str) -> Result<(i16, i16), String> {
+    let (a, b) = s
+        .split_once(',')
+        .ok_or_else(|| format!("expected min,max handicap range, got '{s}'"))?;
+    let lo: i16 = a
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid handicap range min '{a}'"))?;
+    let hi: i16 = b
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid handicap range max '{b}'"))?;
+    if lo > hi {
+        return Err(format!("handicap range min ({lo}) > max ({hi})"));
+    }
+    if lo < BID_MIN || hi > BID_MAX {
+        return Err(format!(
+            "handicap range {lo},{hi} out of bounds [{BID_MIN}, {BID_MAX}]"
+        ));
+    }
+    Ok((lo, hi))
+}
+
+#[derive(Args)]
+struct LatticeGenPhase5Args {
+    /// Early-turn root temperature applied for `turn < --temp1-early-turns` (`0.0` = off).
+    #[arg(long, default_value_t = 0.0)]
+    temp1_early: f64,
+    /// Exclusive upper turn bound for `--temp1-early` (`0` = off).
+    #[arg(long, default_value_t = 0)]
+    temp1_early_turns: u32,
+    /// Turn at which root selection switches to greedy (`temp1 = 0.0` for `turn >= n`; `0` = off).
+    #[arg(long, default_value_t = 0)]
+    temp1_greedy_turn: u32,
+    /// Exclusive upper turn bound for applying `--dir1-frac` (`0` = legacy all turns).
+    #[arg(long, default_value_t = 0)]
+    dir1_early_turns: u32,
+    /// Minimum completed child visits (`done_n >= n`) in `is_decided_turn` spread check, requiring at least 2 verified children (`0` = legacy all children).
+    #[arg(long, default_value_t = 0)]
+    decided_min_child_visits: u32,
+    /// Uniform inclusive handicap range `min,max` (dollars to blue, e.g. `2,3`),
+    /// overriding `--handicap`/`--random-handicap` and suppressing turn-0 `--open-money-jitter`.
+    #[arg(long, allow_hyphen_values = true, value_parser = parse_handicap_range)]
+    handicap_range: Option<(i16, i16)>,
+    /// Fraction of new games (`0.0..=1.0`, `0.0` = off) that play `--open-even-bid-turns`
+    /// ordinal-sampled opening turns and apply `lattice_even_bid` (`EVEN_BID_TARGET`).
+    #[arg(long, default_value_t = 0.0)]
+    open_even_bid_frac: f64,
+    /// Number of opening turns played before applying even-bid (default `2`).
+    #[arg(long, default_value_t = 2)]
+    open_even_bid_turns: u32,
+    /// Fraction of even-bid openings (`0.0..=1.0`, `0.0` = off) receiving `+-1` dollar
+    /// cash jitter on top of the even bid for money-slope calibration.
+    #[arg(long, default_value_t = 0.0)]
+    open_even_bid_jitter_frac: f64,
+    /// Balance rooted T2 target selection across Fates/Moves/Spawns (~33% each,
+    /// redistributing any stage deficit cleanly across remaining stages).
+    #[arg(long)]
+    rooted_stage_balance: bool,
 }
 
 #[derive(Subcommand)]
@@ -1098,741 +1159,7 @@ enum Cmd {
     },
     /// Turn-lattice generation (docs/minions-lattice.md): tier-1 searches
     /// every turn, tier-2 walks for the tier-2 net's records.
-    LatticeGen {
-        #[arg(long)]
-        out: String,
-        /// A lattice net directory (tier1.onnx, tier2.onnx, lattice.json), or
-        /// a steps-mode value net (`value_sparse.onnx`) behind the bridge.
-        #[arg(long)]
-        onnx: String,
-        #[arg(long, default_value = "trt")]
-        ep: String,
-        #[arg(long, default_value_t = 2)]
-        batcher: usize,
-        #[arg(long, default_value_t = 8)]
-        workers: usize,
-        /// Games per worker.
-        #[arg(long, default_value_t = 32)]
-        games: usize,
-        #[arg(long, default_value_t = 400)]
-        n1: u32,
-        /// Tier-1 visits and tier-2 walk descents in flight per game.
-        #[arg(long, default_value_t = 8)]
-        inflight: usize,
-        #[arg(long, default_value_t = 20)]
-        n2: u32,
-        #[arg(long, default_value_t = 1.5)]
-        c1: f32,
-        #[arg(long, default_value_t = 1.5)]
-        c2: f32,
-        #[arg(long, default_value_t = 1.0)]
-        pw_c: f32,
-        #[arg(long, default_value_t = 0.5)]
-        pw_alpha: f32,
-        /// Tier-1 power-mean backup exponent (`T1Params::backup_p`; 0 =
-        /// means, inf = max); the records' tier-1 targets follow it.
-        #[arg(long, default_value_t = 0.0)]
-        backup_p: f64,
-        /// Below the root (`T1Params::backup_p_deep`; negative: as --backup-p, 0: means).
-        #[arg(long, default_value_t = -1.0)]
-        backup_p_deep: f64,
-        /// Widenings are not visits (`T1Params::widen_option`, user 2026-10-23; in self-play 2026-11-17 for the policy
-        /// targets): a new turn keeps its value unbacked until a visit first chooses it, and progressive widening
-        /// counts proper visits only.
-        #[arg(long)]
-        widen_option: bool,
-        /// Fractional widening visits (`T1Params::widen_weight`; 1 = every widening a full visit).
-        #[arg(long, default_value_t = 1.0)]
-        widen_weight: f64,
-        /// pi'-fractional widening visits (`T1Params::frac_visits`: 0 off, 1 pi' = PUCT prior, 2 pi' = energy softmax).
-        #[arg(long, default_value_t = 0)]
-        frac_visits: u8,
-        #[arg(long, default_value_t = 1.0)]
-        frac_temp: f32,
-        /// Single-commitment mutant widenings (`T1Params::mutant_p`).
-        #[arg(long, default_value_t = 0.0)]
-        mutant_p: f32,
-        /// Direct fast single-commitment mutants (`T1Params::mutant_fast`: zero reach/tier-2 evals).
-        #[arg(long)]
-        mutant_fast: bool,
-        /// Speculative concurrent fast-mutant widenings while short of turns (`T1Params::mutant_cap`).
-        #[arg(long, default_value_t = 0)]
-        mutant_cap: u32,
-        /// > 0: guide fast-mutant choices by cached tier-2 `logp` (`T1Params::mutant_guide_temp`).
-        #[arg(long, default_value_t = 0.0)]
-        mutant_guide_temp: f32,
-        /// Skip `VarPriors` updates on `LATTICE_SPAWN_INHERIT=1` inherited expansions (`T1Params::var_priors_skip_inherit`).
-        #[arg(long)]
-        var_priors_skip_inherit: bool,
-        /// >= 0.0: override `--mutant-p` on interior nodes `t > 0` (`< 0.0` = inherit; `T1Params::mutant_p_deep`).
-        #[arg(long, default_value_t = -1.0, allow_hyphen_values = true)]
-        mutant_p_deep: f32,
-        /// > 0: suppress root mutants until at least this many root turns are discovered (`T1Params::mutant_warmup`).
-        #[arg(long, default_value_t = 0)]
-        mutant_warmup: u32,
-        /// Shrinkage max backup (`T1Params::shrink_n0`, `shrink_kappa`; 0 = off).
-        #[arg(long, default_value_t = 0.0)]
-        shrink_n0: f64,
-        #[arg(long, default_value_t = 0.0)]
-        shrink_kappa: f64,
-        /// `T1Params::shrink_n0_deep` (negative: as --shrink-n0).
-        #[arg(long, default_value_t = -1.0)]
-        shrink_n0_deep: f64,
-        /// `T1Params::shrink_est_min` (0: shrink toward the node's own net value).
-        #[arg(long, default_value_t = 0)]
-        shrink_est_min: u32,
-        /// Widening below the root (`T1Params::pw_c_deep`, `pw_alpha_deep`; 0: as --pw-c / --pw-alpha).
-        #[arg(long, default_value_t = 0.0)]
-        pw_c_deep: f32,
-        #[arg(long, default_value_t = 0.0)]
-        pw_alpha_deep: f32,
-        #[arg(long, default_value_t = 20)]
-        retries: u32,
-        /// Tier-1 children's priors from their energies (lattice-view nets
-        /// with an energy output) instead of their lattice paths' priors.
-        #[arg(long)]
-        energy_prior: bool,
-        #[arg(long, default_value_t = 1.0)]
-        energy_temp: f32,
-        /// Tier-1 priors softmax(child value / this); 100 is effectively
-        /// uniform, which beat the lattice-path prior 0.573 over 384 games
-        /// (gen408/418, n1 100/200). 0: the path prior.
-        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
-        value_prior_tau: f32,
-        /// Quick tier-2 descents (`Lattice::quick`) everywhere: the tier-1
-        /// searches' widenings, the rooted tier-2 phase and anchors.
-        #[arg(long)]
-        quick: bool,
-        /// Tier-2 prior from the kids' values, log_softmax(v / tau) per variable (`Lattice::value_prior_tau`; 0 = the net's prior).
-        #[arg(long, default_value_t = 0.0)]
-        t2_value_prior_tau: f32,
-        /// Tier-2 PUCT selection temperature (`Lattice::puct_temp`, 1.0 = off; >1 softens `select`/`select_quick` while leaving `quick_plan` untouched).
-        #[arg(long, default_value_t = 1.0)]
-        t2_puct_temp: f32,
-        /// Tier-2 PUCT visit-adaptive cooling (`Lattice::puct_cool`, `T_eff = t2_puct_temp + t2_puct_cool * ln(1 + descents)`; 0.0 = off).
-        #[arg(long, default_value_t = 0.0)]
-        t2_puct_cool: f32,
-        /// Tier-2 PUCT variable ordering (`Lattice::var_order`: 0=all compete, 1=max-entropy, 2=min-entropy, 3=rand-node, 4=rand-visit).
-        #[arg(long, default_value_t = 0)]
-        t2_var_order: u8,
-        /// Split `Stage::Moves` into combat-relevant moves then check-free non-combat moves (`Lattice::combat_split`).
-        #[arg(long)]
-        combat_split: bool,
-        /// Weight on child-node `R` (log root-mass) synergy residual in tier-2 PUCT (`Lattice::r_synergy`; 0.0 = off).
-        #[arg(long, default_value_t = 0.0)]
-        t2_r_synergy: f32,
-        /// Tier-2 expansion pseudo-visit credit (`Lattice::exp_credit`: 0=legacy kid_n uniform sum, 1=1-count prior-weighted k.v, 2=1-count per-var max k.v).
-        #[arg(long, default_value_t = 0)]
-        t2_exp_credit: u8,
-        /// Ignore `MinionsState.ply` in Tier-1/Lattice post-turn position dedup.
-        #[arg(long)]
-        ply_dedup: bool,
-        /// Clear `prefix` references to exhausted `vis.wstart` when `reuse_start` hits `Need::Dead`.
-        #[arg(long)]
-        kill_reuse_dead: bool,
-        /// Bypass `LATTICE_SPAWN_INHERIT` on actual purchases (`choice != 0`) so post-purchase nodes get fresh GPU evals.
-        #[arg(long)]
-        t2_spawn_buy_eval: bool,
-        /// With --t2-take: taken sinks keep their returns in the tier-2 statistics (`Lattice::keep_taken_returns`).
-        #[arg(long)]
-        t2_keep_taken_returns: bool,
-        /// Canonical purchase-action spawn stage (`Lattice::canon_spawns`): buy (cell, unit) above the last cell, or stop.
-        #[arg(long)]
-        canon_spawns: bool,
-        /// Cap `cache.pri_sum` denominator in Tier-1 PUCT `select()` (0.0 = uncapped).
-        #[arg(long, default_value_t = 0.0)]
-        pri_denom_cap: f64,
-        /// With --quick: only at nodes of these stages (letters f, m, s; `Lattice::quick_stages`; empty = all).
-        #[arg(long, default_value = "")]
-        quick_stages: String,
-        /// With --quick: plain PUCT at visited nodes (`Lattice::quick_visited_plain`).
-        #[arg(long)]
-        quick_visited_plain: bool,
-        /// Tier 2: a turn already returned backs up 0 (`Lattice::inhibit_repeats`).
-        #[arg(long)]
-        t2_inhibit: bool,
-        /// Tier 2: turns returned to tier 1 are taken out of the lattice (`Lattice::take`). Default ON (user
-        /// 2026-11-03: repeats must be structurally impossible); `--t2-take false` to disable.
-        #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
-        t2_take: bool,
-        /// Widenings restart from a child's partial turn with this probability (`T1Params::reuse_p`; 0 = off).
-        #[arg(long, default_value_t = 0.0)]
-        reuse_p: f32,
-        /// The partial turn reused: 1 = fates complete, 2 = fates and moves, 3 = fates and combat moves (`T1Params::reuse_level`).
-        #[arg(long, default_value_t = 1)]
-        reuse_level: u8,
-        /// Draw reused/mutated Cores at the Core level (`max_q(core)` Thompson draw over Cores; `T1Params::core_thompson`).
-        #[arg(long)]
-        core_thompson: bool,
-        /// Thompson variance slope `ts_a` (`sd^2 = ts_a / n + ts_b`; `T1Params::ts_a`).
-        #[arg(long, default_value_t = 0.0044)]
-        ts_a: f32,
-        /// Thompson variance floor `ts_b` (`sd^2 = ts_a / n + ts_b`; `T1Params::ts_b`).
-        #[arg(long, default_value_t = 0.0009)]
-        ts_b: f32,
-        /// Restrict fast mutants to check-free followup vars (`NonCombatMoves` + `Spawns`) with 1-var & 2-var edits (`T1Params::fmut_followup`).
-        #[arg(long)]
-        fmut_followup: bool,
-        /// Root-only per-Core reserve pool (`CorePool[C]`) with progressive promotion (`T1Params::core_pool`).
-        #[arg(long)]
-        core_pool: bool,
-        /// Per-Core progressive promotion slope `c` in `M_C(N_C) = 2 + ceil(c * sqrt(N_C))` (`T1Params::core_pool_c`).
-        #[arg(long, default_value_t = 2.5)]
-        core_pool_c: f32,
-        /// > 0 (with `--core-pool`): check-free followup burst size generated per Core milestone (`T1Params::core_pool_burst`).
-        #[arg(long, default_value_t = 0)]
-        core_pool_burst: u32,
-        /// != 0.0 (with `--core-pool`): decoupled within-Core energy z-score weight for `CorePool[C]` promotion ordering (`T1Params::core_pool_ew`).
-        #[arg(long, default_value_t = 0.0)]
-        core_pool_ew: f32,
-        /// != 0.0 (with `--core-pool`): self-calibrating within-Core energy bonus `cpew_rel * std_C(v0) * z_C(E)` (`T1Params::core_pool_ew_rel`).
-        #[arg(long, default_value_t = 0.0)]
-        core_pool_ew_rel: f32,
-        /// Gate `CorePool[C]` active width on revisits `R_C` via `M_C = 2 + ceil(c * sqrt(R_C))` (`T1Params::core_pool_revisit_cap`).
-        #[arg(long)]
-        core_pool_revisit_cap: bool,
-        /// > 0 (with `--core-pool`): cap parked candidates per Core in `CorePool[C]` (`T1Params::core_pool_max_park`; 0 = uncapped).
-        #[arg(long, default_value_t = 0)]
-        core_pool_max_park: u32,
-        /// > 0 (with `--core-pool` + `--core-pool-burst`): require Core revisits `R_C >= this` before firing bursts (`T1Params::core_pool_burst_min_revisits`; 0 = legacy `N_C >= 4`).
-        #[arg(long, default_value_t = 0)]
-        core_pool_burst_min_revisits: u32,
-        /// > 0 (with `--core-pool` + `--core-pool-burst`): two-stage `M -> Top-K` energy-only burst screening (`T1Params::core_pool_burst_screen`).
-        #[arg(long, default_value_t = 0)]
-        core_pool_burst_screen: u32,
-        /// > 0 (with `--core-pool`): allow `CorePool` + within-Core z-scored Energy on interior nodes once completed visits >= this (`T1Params::core_pool_deep_min`; 0 = root-only).
-        #[arg(long, default_value_t = 0)]
-        core_pool_deep_min: u32,
-        /// Root-only 2-level `Core -> Followup` hierarchical PUCT selection (`T1Params::core_bandit`).
-        #[arg(long)]
-        core_bandit: bool,
-        /// Level-1 Core exploration constant in `--core-bandit` (`T1Params::core_c`).
-        #[arg(long, default_value_t = 0.35)]
-        core_c: f32,
-        /// Optional Level-2 prior-denominator cap override in `--core-bandit` (`T1Params::core_pdc`; 0 = global pdc, <0 = |c|*sqrt(N)).
-        #[arg(long, default_value_t = 0.0)]
-        core_pdc: f64,
-        /// Root-only decaying `1/n_i` additive z-scored energy bonus in `select()` (`T1Params::energy_1n`; 0.0 = off).
-        #[arg(long, default_value_t = 0.0)]
-        energy_1n: f32,
-        /// Use within-Core `z_C(E)` instead of global root `z(E)` for `--energy-1n` (`T1Params::energy_1n_core`).
-        #[arg(long)]
-        energy_1n_core: bool,
-        /// Strict within-Core `--energy-1n-core`: return `0.0` (never global fallback) when a Core has `< 3` active children (`T1Params::energy_1n_core_strict`).
-        #[arg(long)]
-        energy_1n_core_strict: bool,
-        /// Phase 1A selection-only hierarchical Student-t IRLS sibling repricing at root `t == 0` (`T1Params::sib_reprice`).
-        #[arg(long)]
-        sib_reprice: bool,
-        /// Multiplier on applied `--sib-reprice` logit shift (`T1Params::sib_reprice_scale`).
-        #[arg(long, default_value_t = 1.0)]
-        sib_reprice_scale: f32,
-        /// Student-t degrees of freedom for `--sib-reprice` (`T1Params::sib_reprice_nu`).
-        #[arg(long, default_value_t = 3.5)]
-        sib_reprice_nu: f32,
-        /// Hierarchy mode for `--sib-reprice`: 1=Root, 2=Root+Core(FC), 3=Root+Fates(F)+Core(FC), 4=Diff-only F+FC (no theta_root, m/3 taper) (`T1Params::sib_reprice_mode`).
-        #[arg(long, default_value_t = 2)]
-        sib_reprice_mode: u8,
-        /// Min visited evidence kids (`done_n >= 2`) per Core/Fates before applying positive `eta` (`T1Params::sib_reprice_core_min`).
-        #[arg(long, default_value_t = 3)]
-        sib_reprice_core_min: u32,
-        /// Min total root evidence kids (`done_n >= 2`) before `--sib-reprice` activates (`T1Params::sib_reprice_min_evidence`).
-        #[arg(long, default_value_t = 8)]
-        sib_reprice_min_evidence: u32,
-        /// Optional visit-count drift slope for `--sib-reprice` (`T1Params::sib_reprice_beta`; 0.0 = off on dc=4).
-        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
-        sib_reprice_beta: f32,
-        /// Interior (`t > 0`) Mode-4 differential sibling repricing: 0=off, 1=FC-Core only, 2=F+FC (`T1Params::sib_reprice_interior`).
-        #[arg(long, default_value_t = 0)]
-        sib_reprice_interior: u8,
-        /// Correlated Core+Idio Thompson draws + Mode-4 differential shift on `done_n <= 1` in `mutant_start` (`T1Params::sib_reprice_mut`).
-        #[arg(long)]
-        sib_reprice_mut: bool,
-        /// Root drift-corrected `theta_dc` escape-widening multiplier gain (`(1 - k*theta_dc).clamp(sib_escape_min, 1.6)` on root `c_puct` & `pw_c`; `T1Params::sib_escape_k`).
-        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
-        sib_escape_k: f32,
-        /// Lower clamp for `--sib-escape-k` (`0.6` default; `1.0` = one-sided `[1.0, 1.6]`; `T1Params::sib_escape_min`).
-        #[arg(long, default_value_t = 0.6)]
-        sib_escape_min: f32,
-        /// Root-only constant multiplier attribution control on root `c_puct` & `pw_c` (`1.0` = off; `T1Params::sib_escape_const`).
-        #[arg(long, default_value_t = 1.0)]
-        sib_escape_const: f32,
-        #[arg(long, default_value_t = 1.0)]
-        temp1: f64,
-        /// Root `temp1` tail truncation: zero out selection weight for kids with visits `< temp1_min_frac * max_visits` (`0.0` = off).
-        #[arg(long, default_value_t = 0.0)]
-        temp1_min_frac: f32,
-        /// KataGo playout-cap randomization: probability of a full (`n1`) recorded turn (`1.0` = off).
-        #[arg(long, default_value_t = 1.0)]
-        pcr_prob: f32,
-        /// Fast-turn visit cap under playout-cap randomization (`0` = off / use `n1`).
-        #[arg(long, default_value_t = 0)]
-        pcr_n1: u32,
-        /// Record fast PCR turns into `t1/` with `visits = 0` sentinel and exact game-end `outcome_code` + `z` (for outcome-only value training without touching `t1_records`/`t1e`/`t2`).
-        #[arg(long)]
-        pcr_fast_value: bool,
-        /// Adaptive fast-budget probe visits on decided full turns (`0` = legacy off; recommended `200..250`).
-        #[arg(long, default_value_t = 0)]
-        decided_n1: u32,
-        /// Decided-turn margin: triggers when `(root_q - 0.5).abs() >= decided_margin`.
-        #[arg(long, default_value_t = 0.23)]
-        decided_margin: f32,
-        /// Decided-turn child Q spread cap: triggers when `q_best - q_p75 <= decided_spread`.
-        #[arg(long, default_value_t = 0.02)]
-        decided_spread: f32,
-        /// Skip queueing `rooted_q` T2 roots on decided-stopped turns.
-        #[arg(long)]
-        decided_skip_rooted: bool,
-        /// Minimum `state.turn` to allow `--decided-n1` early stop and `--decided-skip-rooted` (`0` = legacy all turns).
-        #[arg(long, default_value_t = 0)]
-        decided_min_turn: u32,
-        /// Exclude decided-stopped turns from `--target-t1` stop quota (`t1_records - decided_stops >= target_t1`).
-        #[arg(long)]
-        decided_skip_quota: bool,
-        /// Per-turn T1 visit target for early full turns (`state.turn < --t1-early-turns`; `0` = disabled, use `--n1`).
-        #[arg(long, default_value_t = 0)]
-        t1_early_n1: u32,
-        /// Exclusive upper turn bound for `--t1-early-n1` (default `8`, i.e., turns `0..7`).
-        #[arg(long, default_value_t = 8)]
-        t1_early_turns: u32,
-        /// LCB root pick penalty constant on `1 - child.q()` (`0.0` = disabled; `T1Params::pick_lcb_c`).
-        #[arg(long, default_value_t = 0.0)]
-        pick_lcb_c: f32,
-        /// Minimum root-child visits for `--pick-lcb-c` (falls back to all `n >= 1`; `T1Params::pick_lcb_min_n`).
-        #[arg(long, default_value_t = 15)]
-        pick_lcb_min_n: u32,
-        /// Wire `CorePool` followup bursts (`--core-pool-burst`) into self-play (default off for legacy A/B parity).
-        #[arg(long)]
-        latgen_core_pool_burst: bool,
-        /// Stepwise self-play: play each turn one lattice commitment at a
-        /// time, a full search at each (latgen::GenConfig::stepwise).
-        #[arg(long)]
-        stepwise: bool,
-        /// Anchored turn choice: the played turn is drawn from a rooted
-        /// search at a random node on the path to the picked turn
-        /// (latgen::GenConfig::anchor).
-        #[arg(long)]
-        anchor: bool,
-        /// Explorer logs (the web data explorer): every finished game to
-        /// <out>/games/w<i>.jsonl (each turn's position, search, picked,
-        /// anchor and played turn), and one in --game-log-t2-every of the
-        /// rooted phase's records to <out>/games/t2_w<i>.jsonl.
-        #[arg(long)]
-        game_log: bool,
-        #[arg(long, default_value_t = 10)]
-        game_log_t2_every: u32,
-        /// Every game starts at the initial position (no openings; any
-        /// --pool is ignored and left as it is).
-        #[arg(long)]
-        from_start: bool,
-        /// Every game draws its starting handicap (dollars to blue) from
-        /// N(3.5, --handicap-std), rounded and clipped to BID_MIN..=BID_MAX, so the value
-        /// head learns what money is worth (a net trained at one handicap
-        /// cannot bid).
-        #[arg(long)]
-        random_handicap: bool,
-        /// --random-handicap's standard deviation in dollars.
-        #[arg(long, default_value_t = minions_engine::latgen::HANDICAP_STD)]
-        handicap_std: f64,
-        /// Every game at this handicap (dollars to blue) instead of the net's
-        /// bid (without --random-handicap).
-        #[arg(long)]
-        handicap: Option<i16>,
-        /// Each worker starts its games spread over this many seconds (0:
-        /// all at once), so searches peak in memory at different times.
-        #[arg(long, default_value_t = 0.0)]
-        ramp_secs: f64,
-        /// Stepwise with a full search at each commitment (else: one search a
-        /// turn, then commitments sampled from its marginals).
-        #[arg(long)]
-        step_search: bool,
-        /// Root visits for each search after a turn's first (0: n1).
-        #[arg(long, default_value_t = 0)]
-        step_n1: u32,
-        #[arg(long, default_value_t = 1.0)]
-        step_temp: f64,
-        #[arg(long, default_value_t = 0.3)]
-        step_dir_alpha: f64,
-        #[arg(long, default_value_t = 0.25)]
-        step_dir_frac: f64,
-        /// Step searches: probability of a uniformly random base choice (`GenConfig::step_uniform_frac`).
-        #[arg(long, default_value_t = 0.0)]
-        step_uniform_frac: f64,
-        #[arg(long, default_value_t = 0.3)]
-        dir1_alpha: f64,
-        #[arg(long, default_value_t = 0.25)]
-        dir1_frac: f64,
-        #[arg(long, default_value_t = 1.0)]
-        temp2: f64,
-        #[arg(long, default_value_t = 0.3)]
-        dir2_alpha: f64,
-        #[arg(long, default_value_t = 0.25)]
-        dir2_frac: f64,
-        /// Games start MAX_TURNS - G turns in, G geometric with this mean.
-        #[arg(long, default_value_t = 10.0)]
-        from_end_mean: f64,
-        /// G's median instead of its mean (if positive): turn MAX_TURNS - m
-        /// is the median start.
-        #[arg(long, default_value_t = 0.0)]
-        from_end_median: f64,
-        /// The start turn itself geometric on 0, 1, ... (below the cap) with
-        /// this mean, if positive (overrides both of the above).
-        #[arg(long, default_value_t = 0.0)]
-        start_turn_mean: f64,
-        /// The start turn uniform on 0..=min(this, MAX_TURNS - 2), if
-        /// positive (overrides the above).
-        #[arg(long, default_value_t = 0)]
-        start_turn_max: u32,
-        /// Openings played from the start for D turns, D geometric on 1, 2, ... with this median, if positive
-        /// (overrides the above; user 2026-11-12: boards as deep as real games reach, less crowded than near the cap).
-        #[arg(long, default_value_t = 0.0)]
-        open_turns_median: f64,
-        /// With --open-turns-median, if positive: D centred there instead (user 2026-11-12), D = median +- G, G
-        /// geometric on 0, 1, ... with this median, the sign a coin flip (redrawn outside 1..=MAX_TURNS - 2).
-        #[arg(long, default_value_t = 0.0)]
-        open_turns_spread: f64,
-        /// With --open-turns-median: this fraction of games starts at the start position itself (depth 0; user
-        /// 2026-11-13: keep non-trivial mass at 0 beside the median).
-        #[arg(long, default_value_t = 0.0)]
-        open_turns_zero_frac: f64,
-        /// With --open-turns-median: the opening's end position gets L turns left before the cap (its counter set to
-        /// MAX_TURNS - L, keeping the side to move's parity), L geometric on 1, 2, ... with this median, independent of
-        /// how deep the board is (positions are defined by turns left, not turns elapsed).
-        #[arg(long, default_value_t = 0.0)]
-        turns_left_median: f64,
-        /// Every game's start position (after its opening, depth 0 too) gets d extra dollars for one side, d uniform
-        /// on -J..=J (user 2026-11-14: randomize opening money differences so the nets learn to price them).
-        #[arg(long, default_value_t = 0)]
-        open_money_jitter: u16,
-        /// Tier-1 value targets from final game results (user 2026-11-14) instead of search values; games in play
-        /// at the stop are finished. Not with --stepwise, --anchor or --keep-tree.
-        #[arg(long)]
-        t1_final: bool,
-        /// Drain all in-flight games to terminal once --secs / --target-t1 / --target-t2 hits
-        /// (no new games started), so 100% of recorded full turns get exact `outcome_code`.
-        /// Works cleanly with --keep-tree and --pcr-prob.
-        #[arg(long)]
-        drain_games: bool,
-        /// Zero-drain cross-gen game carryover (`MCAR` v1): load paused games from PATH (if present)
-        /// at startup and atomically save paused in-flight games to PATH on success (shorthand for
-        /// setting both --carryover-in and --carryover-out). Mutually exclusive with --drain-games.
-        #[arg(long)]
-        carryover: Option<PathBuf>,
-        /// Load paused cross-gen games from this `MCAR` file before popping from --pool (overrides --carryover).
-        #[arg(long)]
-        carryover_in: Option<PathBuf>,
-        /// Atomically save paused in-flight games to this `MCAR` file on success (overrides --carryover).
-        #[arg(long)]
-        carryover_out: Option<PathBuf>,
-        /// Optional MVAR output path for per-step variation harvesting (default off).
-        #[arg(long)]
-        var_out: Option<PathBuf>,
-        /// Base expected random variations harvested per turn (beyond the chosen move).
-        #[arg(long, default_value_t = 1.0)]
-        var_per_turn: f32,
-        /// Early-turn variation multiplier (`post_turn <= 10`, tapering linearly to 1.0 over 10..=15).
-        #[arg(long, default_value_t = 2.5)]
-        var_early_mult: f32,
-        /// Probability a harvested random variation is drawn from Tier-1 root visits (vs Tier-2 lattice sinks).
-        #[arg(long, default_value_t = 0.5)]
-        var_t1_prob: f32,
-        /// Temperature for Tier-1 variation sampling (`noisy_pick` on root visits).
-        #[arg(long, default_value_t = 1.0)]
-        var_t1_temp: f64,
-        /// Softmax temperature for Tier-2 variation sampling (`softmax(sink_logp / var_t2_temp)`).
-        #[arg(long, default_value_t = 1.0)]
-        var_t2_temp: f64,
-        /// Dirichlet alpha mixed into T1 and T2 variation sampling.
-        #[arg(long, default_value_t = 0.3)]
-        var_dir_alpha: f64,
-        /// Dirichlet noise fraction mixed into T1 and T2 variation sampling.
-        #[arg(long, default_value_t = 0.25)]
-        var_dir_frac: f64,
-        /// Omit the chosen move (`source=0`) from harvested variations.
-        #[arg(long)]
-        var_no_chosen: bool,
-        /// Half the games start at turn 1 (one turn shorter), so turns left does not reveal the seat (user 2026-11-14).
-        #[arg(long)]
-        random_start_parity: bool,
-        /// Root widenings (a new turn's first value) do not count toward --n1 (user 2026-11-14); with --pw-alpha 0
-        /// --pw-c K (and --pw-c-deep/--pw-alpha-deep below) the root takes K turns, then spends --n1 visits on them.
-        #[arg(long)]
-        free_root_widen: bool,
-        /// No new root turn once it could not overtake the most visited one with the visits left (`t1x ews=1`).
-        #[arg(long)]
-        early_widen_stop: bool,
-        /// Deep policy games beside the value games, batched together (GenConfig::deep_workers): extra workers,
-        /// games each, visits per turn, tier-1 backup p; they keep the played subtree and write under out/deep/.
-        #[arg(long, default_value_t = 0)]
-        deep_workers: usize,
-        #[arg(long, default_value_t = 1)]
-        deep_games: usize,
-        #[arg(long, default_value_t = 32000)]
-        deep_n1: u32,
-        #[arg(long, default_value_t = 16.0)]
-        deep_backup_p: f64,
-        /// Deep games' tier-2 back-fill (GenConfig::deep_t2_backfill): at most this many records a turn, in
-        /// out/deep/t2b/, each record's n its share of the root's tier-1 visits (0 = none).
-        #[arg(long, default_value_t = 0)]
-        deep_t2_backfill: u32,
-        /// Even openings (if positive): each opening commitment drawn with
-        /// weight exp(-|v - 0.5| / this), v the net's value right after it.
-        #[arg(long, default_value_t = 0.0)]
-        even_open_tau: f64,
-        /// With --even-open-tau: drop an opening whose last commitment's
-        /// value is further than this from 0.5 (0: keep all).
-        #[arg(long, default_value_t = 0.0)]
-        even_open_tol: f64,
-        /// Self-play seconds (0: no limit; then --target-t1 stops it).
-        #[arg(long, default_value_t = 60.0)]
-        secs: f64,
-        #[arg(long, default_value_t = 0)]
-        target_t2: u64,
-        /// Stop self-play after this many tier-1 records (0: no limit).
-        #[arg(long, default_value_t = 0)]
-        target_t1: u64,
-        #[arg(long, default_value_t = 1)]
-        seed: u64,
-        /// Check every offered option's witness on the spot instead of
-        /// deferring the exact search to the child's expansion.
-        #[arg(long)]
-        no_lazy_witness: bool,
-        /// For lattice nets: execution provider and runners (the CUDA EP
-        /// computed the one-graph export wrongly for some shapes; use trt).
-        #[arg(long, default_value = "trt")]
-        lattice_ep: String,
-        #[arg(long, default_value_t = 1)]
-        lattice_sessions: usize,
-        /// Lattice nets on TensorRT: replay CUDA graphs, one per call-size
-        /// bucket (`LATTICE_CG1` / `LATTICE_CG2` / `LATTICE_CG_KIDS`); calls
-        /// past every bucket run plainly.
-        #[arg(long)]
-        cuda_graph: bool,
-        /// Lattice nets: cache tier-2 expansions across lattices, up to this
-        /// many MB (0: off). Exact: a hit returns the outputs the net gave.
-        #[arg(long, default_value_t = 0)]
-        t2_cache_mb: usize,
-        #[arg(long, default_value_t = 20000)]
-        chunk_records: usize,
-        /// Also record non-root tier-1 turns with at least this many visits
-        /// as tier-1 value targets (0 = roots only).
-        #[arg(long, default_value_t = 16)]
-        t1_min_visits: u32,
-        /// Tier-2 records back-filled from each searched turn's tier-1
-        /// search, at most this many a turn, in t2b/ (`GenConfig::t2_backfill`; 0 = none).
-        #[arg(long, default_value_t = 0)]
-        t2_backfill: u32,
-        /// Stepwise self-play's harvest of tier-2 records with at least this
-        /// many tier-1 visits below them, in t2h/ (`GenConfig::harvest_min`; 0 = off).
-        #[arg(long, default_value_t = 0)]
-        harvest_min: u32,
-        /// The harvest's value: max over turns with at least this many visits (`GenConfig::harvest_turn_min`).
-        #[arg(long, default_value_t = 16)]
-        harvest_turn_min: u32,
-        /// Harvested records keep kid targets (`GenConfig::harvest_kids`; default: node values only).
-        #[arg(long)]
-        harvest_kids: bool,
-        /// Harvested records keep kid visits as prior targets whatever the kid-target mode (`GenConfig::harvest_prior`).
-        #[arg(long)]
-        harvest_prior: bool,
-        /// Harvested tier-2 records as tier 2's own: min widenings, max initial values, one count per turn (`GenConfig::harvest_t2like`).
-        #[arg(long)]
-        harvest_t2like: bool,
-        /// With --harvest-t2like: count tier-2 descents (sink returns) instead of turns (`GenConfig::harvest_t2desc`).
-        #[arg(long)]
-        harvest_t2desc: bool,
-        /// With --harvest-t2like: also every exhausted lattice node (all completions below known), whatever its count (`GenConfig::harvest_exhausted`).
-        #[arg(long)]
-        harvest_exhausted: bool,
-        /// Harvested kid targets: every harvested node target also trains its parents' matching kid outputs, given at least this many of its turns with --harvest-turn-min visits; 1 = the node rule (`GenConfig::harvest_kid_turns`; 0 = off).
-        #[arg(long, default_value_t = 0)]
-        harvest_kid_turns: u32,
-        /// With --harvest-kid-turns: also every implicit parent of each harvested node (`GenConfig::harvest_implicit`).
-        #[arg(long)]
-        harvest_implicit: bool,
-        /// Keep the played turn's tier-1 search for the next turn (`GenConfig::keep_tree`).
-        #[arg(long)]
-        keep_tree: bool,
-        /// Protect the top-K root children by visit count from cold interior lattice compaction (`0` = legacy off; recommended `4`).
-        #[arg(long, default_value_t = 0)]
-        keep_tree_protect_top: usize,
-        /// Stepwise: every tier-1 node is a tier-1 record once, with its final statistics, when it leaves the search (`GenConfig::harvest_t1`).
-        #[arg(long)]
-        harvest_t1: bool,
-        /// Tier-1 record targets under the consistent shrinkage, n0:kappa:est_min (`GenConfig::target_shrink`; the search keeps its backup).
-        #[arg(long, default_value = "")]
-        target_shrink: String,
-        /// Tier-1 record targets: max over children with at least this many visits (`GenConfig::t1_turn_min`; 0 = the search's value).
-        #[arg(long, default_value_t = 0)]
-        t1_turn_min: u32,
-        /// Stepwise kid visit floor and equal-budget kid targets in t2k/ (`GenConfig::kid_floor`; 0 = off).
-        #[arg(long, default_value_t = 0)]
-        kid_floor: u32,
-        /// Also record tier-2 nodes, and their kids with at least this many
-        /// visits, as tier-1 value targets on partial-turn views (0 = none).
-        #[arg(long, default_value_t = 0)]
-        view_min_visits: u32,
-        /// Tier-2 records from the tier-1 search (each kid's targets: the
-        /// visits and mean value of the tier-1 turns containing it) instead
-        /// of the walk.
-        #[arg(long)]
-        t2_from_t1: bool,
-        /// Distill the evaluator into tier 2: expansions become the tier-2
-        /// records (child values as value targets, a per-cell softmax of
-        /// them at this temperature as prior targets; 0 = off).
-        #[arg(long, default_value_t = 0.0)]
-        distill_tau: f64,
-        /// The share of expansions recorded when distilling.
-        #[arg(long, default_value_t = 0.25)]
-        distill_frac: f64,
-        /// Self-distillation: the share of the nodes on the path to each
-        /// chosen turn recorded from completions (0 = off; then the other
-        /// tier-2 record modes apply).
-        #[arg(long, default_value_t = 0.0)]
-        sd_frac: f64,
-        /// Self-distillation: descents per kid.
-        #[arg(long, default_value_t = 1)]
-        sd_descents: u32,
-        /// Self-distillation: temperature of the per-cell softmax priors.
-        #[arg(long, default_value_t = 0.02)]
-        sd_tau: f64,
-        /// The separate tier-2 phase (overrides the other tier-2 record
-        /// modes): self-play queues each node on the path to each chosen turn
-        /// with this probability, and after --secs each queued node gets a
-        /// tier-2 search of its own rooted there, from scratch, ending at
-        /// complete turns valued by tier 1 (0 = off).
-        #[arg(long, default_value_t = 0.0)]
-        rooted_frac: f64,
-        /// Tier-2 phase: descents per node (--rooted-min from each live kid
-        /// first, the rest PUCT from the node).
-        #[arg(long, default_value_t = 128)]
-        rooted_n: u32,
-        #[arg(long, default_value_t = 1)]
-        rooted_min: u32,
-        /// Skip all-forced nodes in `path_to_filtered` and skip 1-choice forced kids in `advance_rooted` (`RootedParams::skip_forced`).
-        #[arg(long)]
-        rooted_skip_forced: bool,
-        /// Stage-adaptive `--rooted-min` overrides (`0` = fall back to `--rooted-min`).
-        #[arg(long, default_value_t = 0)]
-        rooted_min_fates: u32,
-        #[arg(long, default_value_t = 0)]
-        rooted_min_moves: u32,
-        #[arg(long, default_value_t = 0)]
-        rooted_min_spawns: u32,
-        /// Stage-adaptive max total descents per rooted node (`0` = uncapped).
-        #[arg(long, default_value_t = 0)]
-        rooted_cap_moves: u32,
-        #[arg(long, default_value_t = 0)]
-        rooted_cap_spawns: u32,
-        /// Debias `Stage::Spawns` `skip` (`choice == 0`) max returns via matched-sample-size U-statistic (`RootedParams::spawn_debias`).
-        #[arg(long)]
-        rooted_spawn_debias: bool,
-        /// Tier-2 phase: prior targets = per-cell softmax of the kids' best
-        /// complete turns at this temperature (0: their shares of the turns
-        /// found).
-        #[arg(long, default_value_t = 0.02)]
-        rooted_tau: f64,
-        /// Rooted searches (tier-2 phase and anchors) also write their
-        /// records with MEAN targets (each kid's value the mean of the
-        /// complete turns below it, not the best) to t2m/, for the learner's
-        /// --t2-sub t2m.
-        #[arg(long)]
-        rooted_mean_too: bool,
-        /// With --rooted-mean-too: weight the complete turns each rooted
-        /// search reached by softmax(energy / this) (the tier-2 net's energy
-        /// for the turn, each distinct turn once) instead of every descent
-        /// equally, for the kids' values and counts and the node's value
-        /// (0 = off; needs a lattice-view net with an energy output).
-        #[arg(long, default_value_t = 0.0)]
-        rooted_energy_temp: f64,
-        /// Tier-2 phase: seconds (the nodes left are dropped), searches per
-        /// worker at a time, descents in flight per search, and expansions
-        /// per search before falling back to witness-following.
-        #[arg(long, default_value_t = 300.0)]
-        rooted_secs: f64,
-        /// Tier-2 phase: search this many nodes per tier-1 record (drawn at
-        /// random from the queue, so --rooted-frac must queue enough; 0: the
-        /// whole queue). With --rooted-secs 0 there is no time limit.
-        #[arg(long, default_value_t = 0.0)]
-        rooted_per_t1: f64,
-        #[arg(long, default_value_t = 16)]
-        rooted_tasks: usize,
-        /// Variant tier-2 records (`GenConfig::rooted_keep`; 0 = off): with --rooted-n 1024 and 512, t2/ holds today's
-        /// 512-descent records, t2x/ the best 512 of 1024 by static value.
-        #[arg(long, default_value_t = 0)]
-        rooted_keep: u32,
-        /// With --rooted-keep: a tier-1 search of this many visits over each rooted node's found turns (t2y/, t2r/ + ranks).
-        #[arg(long, default_value_t = 0)]
-        rank_visits: u32,
-        /// With --rank-visits: also t2v/ (best by visits, then value) and t2l<i>/ (best by value - c sqrt(N)/(1+n) for each --rank-lcb-c).
-        #[arg(long)]
-        rank_orders: bool,
-        #[arg(long, value_delimiter = ',', default_value = "0.02,0.05")]
-        rank_lcb_c: Vec<f64>,
-        /// A tier-1 --cdf head (cdf.bin): also write the rooted records in t2c/ with k-th birth CDF targets (.kth side files).
-        #[arg(long, default_value = "")]
-        kth_cdf: String,
-        /// With --kth-cdf: a kid's turns are only those of the descents started through it (with --rooted-min D and
-        /// --rooted-n 0: every kid judged on D descents of its own, not on the prior-guided rest).
-        #[arg(long)]
-        kth_own: bool,
-        #[arg(long, default_value_t = 8)]
-        rooted_inflight: usize,
-        #[arg(long, default_value_t = 4000)]
-        rooted_budget: u32,
-        /// The walk's descents select on the lattice's accumulated statistics
-        /// (the tier-1 search's included) instead of a fresh per-ply search.
-        #[arg(long)]
-        walk_accumulated: bool,
-        /// Value turn starts (complete turns, tier-1 nodes) with this steps
-        /// value net instead of the lattice net's tier 1; tier 2 still
-        /// expands from --onnx.
-        #[arg(long)]
-        sink_values: Option<String>,
-        /// The walk's descents in flight per game (default: --inflight). With
-        /// n2 descents per ply all in flight at once, their virtual losses
-        /// spread them by prior order before any value comes back.
-        #[arg(long)]
-        walk_inflight: Option<usize>,
-        /// Walk records count the complete turns containing each kid (the
-        /// marginals) instead of each descent's first step.
-        #[arg(long)]
-        walk_marginal: bool,
-        /// Walk records with completed-Q targets (Gumbel-style policy
-        /// improvement over edge statistics at each locked node).
-        #[arg(long)]
-        walk_cq: bool,
-        /// Records in the lattice view (original position plus decisions,
-        /// per-kind output slots) and energy records (t1e/).
-        #[arg(long)]
-        lview: bool,
-        /// Interior tier-1 turns with at least this many visits also write
-        /// energy groups (0: the root's only).
-        #[arg(long, default_value_t = 8)]
-        energy_min_visits: u32,
-        /// Tier-2 records also carry the old (steps) view of root and node
-        /// (`.old` side files), for training against an old-view teacher.
-        #[arg(long)]
-        teacher_view: bool,
-        /// Groups of games per worker taking turns, so a worker advances one
-        /// group while another's net call is in flight (1 = no overlap).
-        #[arg(long, default_value_t = 2)]
-        pipeline: usize,
-        /// Openings played up front, all at once (batched), before the
-        /// searches start; searches play theirs inline once these run out.
-        #[arg(long, default_value_t = 768)]
-        openings: usize,
-        /// Threads for the opening phase (0 = all hardware threads).
-        #[arg(long, default_value_t = 0)]
-        open_workers: usize,
-        /// A saved opening pool: games start from it (oldest first), the
-        /// rest is written back, and `--openings` is ignored.
-        #[arg(long)]
-        pool: Option<std::path::PathBuf>,
-        /// Refill the pool to this many openings and stop (no searches).
-        #[arg(long, default_value_t = 0)]
-        refill_to: usize,
-    },
+    LatticeGen(Box<LatticeGenArgs>),
     /// Build a depth-stratified, evenness-weighted MOPN opening pool from one or more MVAR files.
     VarPool {
         /// Input MVAR variation files (repeatable).
@@ -1982,6 +1309,745 @@ enum Cmd {
         #[arg(long, default_value = "current")]
         t2_widen: String,
     },
+}
+
+#[derive(Args)]
+struct LatticeGenArgs {
+    #[arg(long)]
+    out: String,
+    /// A lattice net directory (tier1.onnx, tier2.onnx, lattice.json), or
+    /// a steps-mode value net (`value_sparse.onnx`) behind the bridge.
+    #[arg(long)]
+    onnx: String,
+    #[arg(long, default_value = "trt")]
+    ep: String,
+    #[arg(long, default_value_t = 2)]
+    batcher: usize,
+    #[arg(long, default_value_t = 8)]
+    workers: usize,
+    /// Games per worker.
+    #[arg(long, default_value_t = 32)]
+    games: usize,
+    #[arg(long, default_value_t = 400)]
+    n1: u32,
+    /// Tier-1 visits and tier-2 walk descents in flight per game.
+    #[arg(long, default_value_t = 8)]
+    inflight: usize,
+    #[arg(long, default_value_t = 20)]
+    n2: u32,
+    #[arg(long, default_value_t = 1.5)]
+    c1: f32,
+    #[arg(long, default_value_t = 1.5)]
+    c2: f32,
+    #[arg(long, default_value_t = 1.0)]
+    pw_c: f32,
+    #[arg(long, default_value_t = 0.5)]
+    pw_alpha: f32,
+    /// Tier-1 power-mean backup exponent (`T1Params::backup_p`; 0 =
+    /// means, inf = max); the records' tier-1 targets follow it.
+    #[arg(long, default_value_t = 0.0)]
+    backup_p: f64,
+    /// Below the root (`T1Params::backup_p_deep`; negative: as --backup-p, 0: means).
+    #[arg(long, default_value_t = -1.0)]
+    backup_p_deep: f64,
+    /// Widenings are not visits (`T1Params::widen_option`, user 2026-10-23; in self-play 2026-11-17 for the policy
+    /// targets): a new turn keeps its value unbacked until a visit first chooses it, and progressive widening
+    /// counts proper visits only.
+    #[arg(long)]
+    widen_option: bool,
+    /// Fractional widening visits (`T1Params::widen_weight`; 1 = every widening a full visit).
+    #[arg(long, default_value_t = 1.0)]
+    widen_weight: f64,
+    /// pi'-fractional widening visits (`T1Params::frac_visits`: 0 off, 1 pi' = PUCT prior, 2 pi' = energy softmax).
+    #[arg(long, default_value_t = 0)]
+    frac_visits: u8,
+    #[arg(long, default_value_t = 1.0)]
+    frac_temp: f32,
+    /// Single-commitment mutant widenings (`T1Params::mutant_p`).
+    #[arg(long, default_value_t = 0.0)]
+    mutant_p: f32,
+    /// Direct fast single-commitment mutants (`T1Params::mutant_fast`: zero reach/tier-2 evals).
+    #[arg(long)]
+    mutant_fast: bool,
+    /// Speculative concurrent fast-mutant widenings while short of turns (`T1Params::mutant_cap`).
+    #[arg(long, default_value_t = 0)]
+    mutant_cap: u32,
+    /// > 0: guide fast-mutant choices by cached tier-2 `logp` (`T1Params::mutant_guide_temp`).
+    #[arg(long, default_value_t = 0.0)]
+    mutant_guide_temp: f32,
+    /// Skip `VarPriors` updates on `LATTICE_SPAWN_INHERIT=1` inherited expansions (`T1Params::var_priors_skip_inherit`).
+    #[arg(long)]
+    var_priors_skip_inherit: bool,
+    /// >= 0.0: override `--mutant-p` on interior nodes `t > 0` (`< 0.0` = inherit; `T1Params::mutant_p_deep`).
+    #[arg(long, default_value_t = -1.0, allow_hyphen_values = true)]
+    mutant_p_deep: f32,
+    /// > 0: suppress root mutants until at least this many root turns are discovered (`T1Params::mutant_warmup`).
+    #[arg(long, default_value_t = 0)]
+    mutant_warmup: u32,
+    /// Shrinkage max backup (`T1Params::shrink_n0`, `shrink_kappa`; 0 = off).
+    #[arg(long, default_value_t = 0.0)]
+    shrink_n0: f64,
+    #[arg(long, default_value_t = 0.0)]
+    shrink_kappa: f64,
+    /// `T1Params::shrink_n0_deep` (negative: as --shrink-n0).
+    #[arg(long, default_value_t = -1.0)]
+    shrink_n0_deep: f64,
+    /// `T1Params::shrink_est_min` (0: shrink toward the node's own net value).
+    #[arg(long, default_value_t = 0)]
+    shrink_est_min: u32,
+    /// Widening below the root (`T1Params::pw_c_deep`, `pw_alpha_deep`; 0: as --pw-c / --pw-alpha).
+    #[arg(long, default_value_t = 0.0)]
+    pw_c_deep: f32,
+    #[arg(long, default_value_t = 0.0)]
+    pw_alpha_deep: f32,
+    #[arg(long, default_value_t = 20)]
+    retries: u32,
+    /// Tier-1 children's priors from their energies (lattice-view nets
+    /// with an energy output) instead of their lattice paths' priors.
+    #[arg(long)]
+    energy_prior: bool,
+    #[arg(long, default_value_t = 1.0)]
+    energy_temp: f32,
+    /// Tier-1 priors softmax(child value / this); 100 is effectively
+    /// uniform, which beat the lattice-path prior 0.573 over 384 games
+    /// (gen408/418, n1 100/200). 0: the path prior.
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    value_prior_tau: f32,
+    /// Quick tier-2 descents (`Lattice::quick`) everywhere: the tier-1
+    /// searches' widenings, the rooted tier-2 phase and anchors.
+    #[arg(long)]
+    quick: bool,
+    /// Tier-2 prior from the kids' values, log_softmax(v / tau) per variable (`Lattice::value_prior_tau`; 0 = the net's prior).
+    #[arg(long, default_value_t = 0.0)]
+    t2_value_prior_tau: f32,
+    /// Tier-2 PUCT selection temperature (`Lattice::puct_temp`, 1.0 = off; >1 softens `select`/`select_quick` while leaving `quick_plan` untouched).
+    #[arg(long, default_value_t = 1.0)]
+    t2_puct_temp: f32,
+    /// Tier-2 PUCT visit-adaptive cooling (`Lattice::puct_cool`, `T_eff = t2_puct_temp + t2_puct_cool * ln(1 + descents)`; 0.0 = off).
+    #[arg(long, default_value_t = 0.0)]
+    t2_puct_cool: f32,
+    /// Tier-2 PUCT variable ordering (`Lattice::var_order`: 0=all compete, 1=max-entropy, 2=min-entropy, 3=rand-node, 4=rand-visit).
+    #[arg(long, default_value_t = 0)]
+    t2_var_order: u8,
+    /// Split `Stage::Moves` into combat-relevant moves then check-free non-combat moves (`Lattice::combat_split`).
+    #[arg(long)]
+    combat_split: bool,
+    /// Weight on child-node `R` (log root-mass) synergy residual in tier-2 PUCT (`Lattice::r_synergy`; 0.0 = off).
+    #[arg(long, default_value_t = 0.0)]
+    t2_r_synergy: f32,
+    /// Tier-2 expansion pseudo-visit credit (`Lattice::exp_credit`: 0=legacy kid_n uniform sum, 1=1-count prior-weighted k.v, 2=1-count per-var max k.v).
+    #[arg(long, default_value_t = 0)]
+    t2_exp_credit: u8,
+    /// Ignore `MinionsState.ply` in Tier-1/Lattice post-turn position dedup.
+    #[arg(long)]
+    ply_dedup: bool,
+    /// Clear `prefix` references to exhausted `vis.wstart` when `reuse_start` hits `Need::Dead`.
+    #[arg(long)]
+    kill_reuse_dead: bool,
+    /// Bypass `LATTICE_SPAWN_INHERIT` on actual purchases (`choice != 0`) so post-purchase nodes get fresh GPU evals.
+    #[arg(long)]
+    t2_spawn_buy_eval: bool,
+    /// With --t2-take: taken sinks keep their returns in the tier-2 statistics (`Lattice::keep_taken_returns`).
+    #[arg(long)]
+    t2_keep_taken_returns: bool,
+    /// Canonical purchase-action spawn stage (`Lattice::canon_spawns`): buy (cell, unit) above the last cell, or stop.
+    #[arg(long)]
+    canon_spawns: bool,
+    /// Cap `cache.pri_sum` denominator in Tier-1 PUCT `select()` (0.0 = uncapped).
+    #[arg(long, default_value_t = 0.0)]
+    pri_denom_cap: f64,
+    /// With --quick: only at nodes of these stages (letters f, m, s; `Lattice::quick_stages`; empty = all).
+    #[arg(long, default_value = "")]
+    quick_stages: String,
+    /// With --quick: plain PUCT at visited nodes (`Lattice::quick_visited_plain`).
+    #[arg(long)]
+    quick_visited_plain: bool,
+    /// Tier 2: a turn already returned backs up 0 (`Lattice::inhibit_repeats`).
+    #[arg(long)]
+    t2_inhibit: bool,
+    /// Tier 2: turns returned to tier 1 are taken out of the lattice (`Lattice::take`). Default ON (user
+    /// 2026-11-03: repeats must be structurally impossible); `--t2-take false` to disable.
+    #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    t2_take: bool,
+    /// Widenings restart from a child's partial turn with this probability (`T1Params::reuse_p`; 0 = off).
+    #[arg(long, default_value_t = 0.0)]
+    reuse_p: f32,
+    /// The partial turn reused: 1 = fates complete, 2 = fates and moves, 3 = fates and combat moves (`T1Params::reuse_level`).
+    #[arg(long, default_value_t = 1)]
+    reuse_level: u8,
+    /// Draw reused/mutated Cores at the Core level (`max_q(core)` Thompson draw over Cores; `T1Params::core_thompson`).
+    #[arg(long)]
+    core_thompson: bool,
+    /// Thompson variance slope `ts_a` (`sd^2 = ts_a / n + ts_b`; `T1Params::ts_a`).
+    #[arg(long, default_value_t = 0.0044)]
+    ts_a: f32,
+    /// Thompson variance floor `ts_b` (`sd^2 = ts_a / n + ts_b`; `T1Params::ts_b`).
+    #[arg(long, default_value_t = 0.0009)]
+    ts_b: f32,
+    /// Restrict fast mutants to check-free followup vars (`NonCombatMoves` + `Spawns`) with 1-var & 2-var edits (`T1Params::fmut_followup`).
+    #[arg(long)]
+    fmut_followup: bool,
+    /// Root-only per-Core reserve pool (`CorePool[C]`) with progressive promotion (`T1Params::core_pool`).
+    #[arg(long)]
+    core_pool: bool,
+    /// Per-Core progressive promotion slope `c` in `M_C(N_C) = 2 + ceil(c * sqrt(N_C))` (`T1Params::core_pool_c`).
+    #[arg(long, default_value_t = 2.5)]
+    core_pool_c: f32,
+    /// > 0 (with `--core-pool`): check-free followup burst size generated per Core milestone (`T1Params::core_pool_burst`).
+    #[arg(long, default_value_t = 0)]
+    core_pool_burst: u32,
+    /// != 0.0 (with `--core-pool`): decoupled within-Core energy z-score weight for `CorePool[C]` promotion ordering (`T1Params::core_pool_ew`).
+    #[arg(long, default_value_t = 0.0)]
+    core_pool_ew: f32,
+    /// != 0.0 (with `--core-pool`): self-calibrating within-Core energy bonus `cpew_rel * std_C(v0) * z_C(E)` (`T1Params::core_pool_ew_rel`).
+    #[arg(long, default_value_t = 0.0)]
+    core_pool_ew_rel: f32,
+    /// Gate `CorePool[C]` active width on revisits `R_C` via `M_C = 2 + ceil(c * sqrt(R_C))` (`T1Params::core_pool_revisit_cap`).
+    #[arg(long)]
+    core_pool_revisit_cap: bool,
+    /// > 0 (with `--core-pool`): cap parked candidates per Core in `CorePool[C]` (`T1Params::core_pool_max_park`; 0 = uncapped).
+    #[arg(long, default_value_t = 0)]
+    core_pool_max_park: u32,
+    /// > 0 (with `--core-pool` + `--core-pool-burst`): require Core revisits `R_C >= this` before firing bursts (`T1Params::core_pool_burst_min_revisits`; 0 = legacy `N_C >= 4`).
+    #[arg(long, default_value_t = 0)]
+    core_pool_burst_min_revisits: u32,
+    /// > 0 (with `--core-pool` + `--core-pool-burst`): two-stage `M -> Top-K` energy-only burst screening (`T1Params::core_pool_burst_screen`).
+    #[arg(long, default_value_t = 0)]
+    core_pool_burst_screen: u32,
+    /// > 0 (with `--core-pool`): allow `CorePool` + within-Core z-scored Energy on interior nodes once completed visits >= this (`T1Params::core_pool_deep_min`; 0 = root-only).
+    #[arg(long, default_value_t = 0)]
+    core_pool_deep_min: u32,
+    /// Root-only 2-level `Core -> Followup` hierarchical PUCT selection (`T1Params::core_bandit`).
+    #[arg(long)]
+    core_bandit: bool,
+    /// Level-1 Core exploration constant in `--core-bandit` (`T1Params::core_c`).
+    #[arg(long, default_value_t = 0.35)]
+    core_c: f32,
+    /// Optional Level-2 prior-denominator cap override in `--core-bandit` (`T1Params::core_pdc`; 0 = global pdc, <0 = |c|*sqrt(N)).
+    #[arg(long, default_value_t = 0.0)]
+    core_pdc: f64,
+    /// Root-only decaying `1/n_i` additive z-scored energy bonus in `select()` (`T1Params::energy_1n`; 0.0 = off).
+    #[arg(long, default_value_t = 0.0)]
+    energy_1n: f32,
+    /// Use within-Core `z_C(E)` instead of global root `z(E)` for `--energy-1n` (`T1Params::energy_1n_core`).
+    #[arg(long)]
+    energy_1n_core: bool,
+    /// Strict within-Core `--energy-1n-core`: return `0.0` (never global fallback) when a Core has `< 3` active children (`T1Params::energy_1n_core_strict`).
+    #[arg(long)]
+    energy_1n_core_strict: bool,
+    /// Phase 1A selection-only hierarchical Student-t IRLS sibling repricing at root `t == 0` (`T1Params::sib_reprice`).
+    #[arg(long)]
+    sib_reprice: bool,
+    /// Multiplier on applied `--sib-reprice` logit shift (`T1Params::sib_reprice_scale`).
+    #[arg(long, default_value_t = 1.0)]
+    sib_reprice_scale: f32,
+    /// Student-t degrees of freedom for `--sib-reprice` (`T1Params::sib_reprice_nu`).
+    #[arg(long, default_value_t = 3.5)]
+    sib_reprice_nu: f32,
+    /// Hierarchy mode for `--sib-reprice`: 1=Root, 2=Root+Core(FC), 3=Root+Fates(F)+Core(FC), 4=Diff-only F+FC (no theta_root, m/3 taper) (`T1Params::sib_reprice_mode`).
+    #[arg(long, default_value_t = 2)]
+    sib_reprice_mode: u8,
+    /// Min visited evidence kids (`done_n >= 2`) per Core/Fates before applying positive `eta` (`T1Params::sib_reprice_core_min`).
+    #[arg(long, default_value_t = 3)]
+    sib_reprice_core_min: u32,
+    /// Min total root evidence kids (`done_n >= 2`) before `--sib-reprice` activates (`T1Params::sib_reprice_min_evidence`).
+    #[arg(long, default_value_t = 8)]
+    sib_reprice_min_evidence: u32,
+    /// Optional visit-count drift slope for `--sib-reprice` (`T1Params::sib_reprice_beta`; 0.0 = off on dc=4).
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    sib_reprice_beta: f32,
+    /// Interior (`t > 0`) Mode-4 differential sibling repricing: 0=off, 1=FC-Core only, 2=F+FC (`T1Params::sib_reprice_interior`).
+    #[arg(long, default_value_t = 0)]
+    sib_reprice_interior: u8,
+    /// Correlated Core+Idio Thompson draws + Mode-4 differential shift on `done_n <= 1` in `mutant_start` (`T1Params::sib_reprice_mut`).
+    #[arg(long)]
+    sib_reprice_mut: bool,
+    /// Root drift-corrected `theta_dc` escape-widening multiplier gain (`(1 - k*theta_dc).clamp(sib_escape_min, 1.6)` on root `c_puct` & `pw_c`; `T1Params::sib_escape_k`).
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    sib_escape_k: f32,
+    /// Lower clamp for `--sib-escape-k` (`0.6` default; `1.0` = one-sided `[1.0, 1.6]`; `T1Params::sib_escape_min`).
+    #[arg(long, default_value_t = 0.6)]
+    sib_escape_min: f32,
+    /// Root-only constant multiplier attribution control on root `c_puct` & `pw_c` (`1.0` = off; `T1Params::sib_escape_const`).
+    #[arg(long, default_value_t = 1.0)]
+    sib_escape_const: f32,
+    #[arg(long, default_value_t = 1.0)]
+    temp1: f64,
+    /// Root `temp1` tail truncation: zero out selection weight for kids with visits `< temp1_min_frac * max_visits` (`0.0` = off).
+    #[arg(long, default_value_t = 0.0)]
+    temp1_min_frac: f32,
+    #[command(flatten)]
+    phase5: LatticeGenPhase5Args,
+    /// KataGo playout-cap randomization: probability of a full (`n1`) recorded turn (`1.0` = off).
+    #[arg(long, default_value_t = 1.0)]
+    pcr_prob: f32,
+    /// Fast-turn visit cap under playout-cap randomization (`0` = off / use `n1`).
+    #[arg(long, default_value_t = 0)]
+    pcr_n1: u32,
+    /// Record fast PCR turns into `t1/` with `visits = 0` sentinel and exact game-end `outcome_code` + `z` (for outcome-only value training without touching `t1_records`/`t1e`/`t2`).
+    #[arg(long)]
+    pcr_fast_value: bool,
+    /// Adaptive fast-budget probe visits on decided full turns (`0` = legacy off; recommended `200..250`).
+    #[arg(long, default_value_t = 0)]
+    decided_n1: u32,
+    /// Decided-turn margin: triggers when `(root_q - 0.5).abs() >= decided_margin`.
+    #[arg(long, default_value_t = 0.23)]
+    decided_margin: f32,
+    /// Decided-turn child Q spread cap: triggers when `q_best - q_p75 <= decided_spread`.
+    #[arg(long, default_value_t = 0.02)]
+    decided_spread: f32,
+    /// Skip queueing `rooted_q` T2 roots on decided-stopped turns.
+    #[arg(long)]
+    decided_skip_rooted: bool,
+    /// Minimum `state.turn` to allow `--decided-n1` early stop and `--decided-skip-rooted` (`0` = legacy all turns).
+    #[arg(long, default_value_t = 0)]
+    decided_min_turn: u32,
+    /// Exclude decided-stopped turns from `--target-t1` stop quota (`t1_records - decided_stops >= target_t1`).
+    #[arg(long)]
+    decided_skip_quota: bool,
+    /// Per-turn T1 visit target for early full turns (`state.turn < --t1-early-turns`; `0` = disabled, use `--n1`).
+    #[arg(long, default_value_t = 0)]
+    t1_early_n1: u32,
+    /// Exclusive upper turn bound for `--t1-early-n1` (default `8`, i.e., turns `0..7`).
+    #[arg(long, default_value_t = 8)]
+    t1_early_turns: u32,
+    /// LCB root pick penalty constant on `1 - child.q()` (`0.0` = disabled; `T1Params::pick_lcb_c`).
+    #[arg(long, default_value_t = 0.0)]
+    pick_lcb_c: f32,
+    /// Minimum root-child visits for `--pick-lcb-c` (falls back to all `n >= 1`; `T1Params::pick_lcb_min_n`).
+    #[arg(long, default_value_t = 15)]
+    pick_lcb_min_n: u32,
+    /// Wire `CorePool` followup bursts (`--core-pool-burst`) into self-play (default off for legacy A/B parity).
+    #[arg(long)]
+    latgen_core_pool_burst: bool,
+    /// Stepwise self-play: play each turn one lattice commitment at a
+    /// time, a full search at each (latgen::GenConfig::stepwise).
+    #[arg(long)]
+    stepwise: bool,
+    /// Anchored turn choice: the played turn is drawn from a rooted
+    /// search at a random node on the path to the picked turn
+    /// (latgen::GenConfig::anchor).
+    #[arg(long)]
+    anchor: bool,
+    /// Explorer logs (the web data explorer): every finished game to
+    /// <out>/games/w<i>.jsonl (each turn's position, search, picked,
+    /// anchor and played turn), and one in --game-log-t2-every of the
+    /// rooted phase's records to <out>/games/t2_w<i>.jsonl.
+    #[arg(long)]
+    game_log: bool,
+    #[arg(long, default_value_t = 10)]
+    game_log_t2_every: u32,
+    /// Every game starts at the initial position (no openings; any
+    /// --pool is ignored and left as it is).
+    #[arg(long)]
+    from_start: bool,
+    /// Every game draws its starting handicap (dollars to blue) from
+    /// N(3.5, --handicap-std), rounded and clipped to BID_MIN..=BID_MAX, so the value
+    /// head learns what money is worth (a net trained at one handicap
+    /// cannot bid).
+    #[arg(long)]
+    random_handicap: bool,
+    /// --random-handicap's standard deviation in dollars.
+    #[arg(long, default_value_t = HANDICAP_STD)]
+    handicap_std: f64,
+    /// Every game at this handicap (dollars to blue) instead of the net's
+    /// bid (without --random-handicap).
+    #[arg(long)]
+    handicap: Option<i16>,
+    /// Each worker starts its games spread over this many seconds (0:
+    /// all at once), so searches peak in memory at different times.
+    #[arg(long, default_value_t = 0.0)]
+    ramp_secs: f64,
+    /// Stepwise with a full search at each commitment (else: one search a
+    /// turn, then commitments sampled from its marginals).
+    #[arg(long)]
+    step_search: bool,
+    /// Root visits for each search after a turn's first (0: n1).
+    #[arg(long, default_value_t = 0)]
+    step_n1: u32,
+    #[arg(long, default_value_t = 1.0)]
+    step_temp: f64,
+    #[arg(long, default_value_t = 0.3)]
+    step_dir_alpha: f64,
+    #[arg(long, default_value_t = 0.25)]
+    step_dir_frac: f64,
+    /// Step searches: probability of a uniformly random base choice (`GenConfig::step_uniform_frac`).
+    #[arg(long, default_value_t = 0.0)]
+    step_uniform_frac: f64,
+    #[arg(long, default_value_t = 0.3)]
+    dir1_alpha: f64,
+    #[arg(long, default_value_t = 0.25)]
+    dir1_frac: f64,
+    #[arg(long, default_value_t = 1.0)]
+    temp2: f64,
+    #[arg(long, default_value_t = 0.3)]
+    dir2_alpha: f64,
+    #[arg(long, default_value_t = 0.25)]
+    dir2_frac: f64,
+    /// Games start MAX_TURNS - G turns in, G geometric with this mean.
+    #[arg(long, default_value_t = 10.0)]
+    from_end_mean: f64,
+    /// G's median instead of its mean (if positive): turn MAX_TURNS - m
+    /// is the median start.
+    #[arg(long, default_value_t = 0.0)]
+    from_end_median: f64,
+    /// The start turn itself geometric on 0, 1, ... (below the cap) with
+    /// this mean, if positive (overrides both of the above).
+    #[arg(long, default_value_t = 0.0)]
+    start_turn_mean: f64,
+    /// The start turn uniform on 0..=min(this, MAX_TURNS - 2), if
+    /// positive (overrides the above).
+    #[arg(long, default_value_t = 0)]
+    start_turn_max: u32,
+    /// Openings played from the start for D turns, D geometric on 1, 2, ... with this median, if positive
+    /// (overrides the above; user 2026-11-12: boards as deep as real games reach, less crowded than near the cap).
+    #[arg(long, default_value_t = 0.0)]
+    open_turns_median: f64,
+    /// With --open-turns-median, if positive: D centred there instead (user 2026-11-12), D = median +- G, G
+    /// geometric on 0, 1, ... with this median, the sign a coin flip (redrawn outside 1..=MAX_TURNS - 2).
+    #[arg(long, default_value_t = 0.0)]
+    open_turns_spread: f64,
+    /// With --open-turns-median: this fraction of games starts at the start position itself (depth 0; user
+    /// 2026-11-13: keep non-trivial mass at 0 beside the median).
+    #[arg(long, default_value_t = 0.0)]
+    open_turns_zero_frac: f64,
+    /// With --open-turns-median: the opening's end position gets L turns left before the cap (its counter set to
+    /// MAX_TURNS - L, keeping the side to move's parity), L geometric on 1, 2, ... with this median, independent of
+    /// how deep the board is (positions are defined by turns left, not turns elapsed).
+    #[arg(long, default_value_t = 0.0)]
+    turns_left_median: f64,
+    /// Every game's start position (after its opening, depth 0 too) gets d extra dollars for one side, d uniform
+    /// on -J..=J (user 2026-11-14: randomize opening money differences so the nets learn to price them).
+    #[arg(long, default_value_t = 0)]
+    open_money_jitter: u16,
+    /// Tier-1 value targets from final game results (user 2026-11-14) instead of search values; games in play
+    /// at the stop are finished. Not with --stepwise, --anchor or --keep-tree.
+    #[arg(long)]
+    t1_final: bool,
+    /// Drain all in-flight games to terminal once --secs / --target-t1 / --target-t2 hits
+    /// (no new games started), so 100% of recorded full turns get exact `outcome_code`.
+    /// Works cleanly with --keep-tree and --pcr-prob.
+    #[arg(long)]
+    drain_games: bool,
+    /// Zero-drain cross-gen game carryover (`MCAR` v1): load paused games from PATH (if present)
+    /// at startup and atomically save paused in-flight games to PATH on success (shorthand for
+    /// setting both --carryover-in and --carryover-out). Mutually exclusive with --drain-games.
+    #[arg(long)]
+    carryover: Option<PathBuf>,
+    /// Load paused cross-gen games from this `MCAR` file before popping from --pool (overrides --carryover).
+    #[arg(long)]
+    carryover_in: Option<PathBuf>,
+    /// Atomically save paused in-flight games to this `MCAR` file on success (overrides --carryover).
+    #[arg(long)]
+    carryover_out: Option<PathBuf>,
+    /// Optional MVAR output path for per-step variation harvesting (default off).
+    #[arg(long)]
+    var_out: Option<PathBuf>,
+    /// Base expected random variations harvested per turn (beyond the chosen move).
+    #[arg(long, default_value_t = 1.0)]
+    var_per_turn: f32,
+    /// Early-turn variation multiplier (`post_turn <= 10`, tapering linearly to 1.0 over 10..=15).
+    #[arg(long, default_value_t = 2.5)]
+    var_early_mult: f32,
+    /// Probability a harvested random variation is drawn from Tier-1 root visits (vs Tier-2 lattice sinks).
+    #[arg(long, default_value_t = 0.5)]
+    var_t1_prob: f32,
+    /// Temperature for Tier-1 variation sampling (`noisy_pick` on root visits).
+    #[arg(long, default_value_t = 1.0)]
+    var_t1_temp: f64,
+    /// Softmax temperature for Tier-2 variation sampling (`softmax(sink_logp / var_t2_temp)`).
+    #[arg(long, default_value_t = 1.0)]
+    var_t2_temp: f64,
+    /// Dirichlet alpha mixed into T1 and T2 variation sampling.
+    #[arg(long, default_value_t = 0.3)]
+    var_dir_alpha: f64,
+    /// Dirichlet noise fraction mixed into T1 and T2 variation sampling.
+    #[arg(long, default_value_t = 0.25)]
+    var_dir_frac: f64,
+    /// Omit the chosen move (`source=0`) from harvested variations.
+    #[arg(long)]
+    var_no_chosen: bool,
+    /// Half the games start at turn 1 (one turn shorter), so turns left does not reveal the seat (user 2026-11-14).
+    #[arg(long)]
+    random_start_parity: bool,
+    /// Root widenings (a new turn's first value) do not count toward --n1 (user 2026-11-14); with --pw-alpha 0
+    /// --pw-c K (and --pw-c-deep/--pw-alpha-deep below) the root takes K turns, then spends --n1 visits on them.
+    #[arg(long)]
+    free_root_widen: bool,
+    /// No new root turn once it could not overtake the most visited one with the visits left (`t1x ews=1`).
+    #[arg(long)]
+    early_widen_stop: bool,
+    /// Deep policy games beside the value games, batched together (GenConfig::deep_workers): extra workers,
+    /// games each, visits per turn, tier-1 backup p; they keep the played subtree and write under out/deep/.
+    #[arg(long, default_value_t = 0)]
+    deep_workers: usize,
+    #[arg(long, default_value_t = 1)]
+    deep_games: usize,
+    #[arg(long, default_value_t = 32000)]
+    deep_n1: u32,
+    #[arg(long, default_value_t = 16.0)]
+    deep_backup_p: f64,
+    /// Deep games' tier-2 back-fill (GenConfig::deep_t2_backfill): at most this many records a turn, in
+    /// out/deep/t2b/, each record's n its share of the root's tier-1 visits (0 = none).
+    #[arg(long, default_value_t = 0)]
+    deep_t2_backfill: u32,
+    /// Even openings (if positive): each opening commitment drawn with
+    /// weight exp(-|v - 0.5| / this), v the net's value right after it.
+    #[arg(long, default_value_t = 0.0)]
+    even_open_tau: f64,
+    /// With --even-open-tau: drop an opening whose last commitment's
+    /// value is further than this from 0.5 (0: keep all).
+    #[arg(long, default_value_t = 0.0)]
+    even_open_tol: f64,
+    /// Self-play seconds (0: no limit; then --target-t1 stops it).
+    #[arg(long, default_value_t = 60.0)]
+    secs: f64,
+    #[arg(long, default_value_t = 0)]
+    target_t2: u64,
+    /// Stop self-play after this many tier-1 records (0: no limit).
+    #[arg(long, default_value_t = 0)]
+    target_t1: u64,
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
+    /// Check every offered option's witness on the spot instead of
+    /// deferring the exact search to the child's expansion.
+    #[arg(long)]
+    no_lazy_witness: bool,
+    /// For lattice nets: execution provider and runners (the CUDA EP
+    /// computed the one-graph export wrongly for some shapes; use trt).
+    #[arg(long, default_value = "trt")]
+    lattice_ep: String,
+    #[arg(long, default_value_t = 1)]
+    lattice_sessions: usize,
+    /// Lattice nets on TensorRT: replay CUDA graphs, one per call-size
+    /// bucket (`LATTICE_CG1` / `LATTICE_CG2` / `LATTICE_CG_KIDS`); calls
+    /// past every bucket run plainly.
+    #[arg(long)]
+    cuda_graph: bool,
+    /// Lattice nets: cache tier-2 expansions across lattices, up to this
+    /// many MB (0: off). Exact: a hit returns the outputs the net gave.
+    #[arg(long, default_value_t = 0)]
+    t2_cache_mb: usize,
+    #[arg(long, default_value_t = 20000)]
+    chunk_records: usize,
+    /// Also record non-root tier-1 turns with at least this many visits
+    /// as tier-1 value targets (0 = roots only).
+    #[arg(long, default_value_t = 16)]
+    t1_min_visits: u32,
+    /// Tier-2 records back-filled from each searched turn's tier-1
+    /// search, at most this many a turn, in t2b/ (`GenConfig::t2_backfill`; 0 = none).
+    #[arg(long, default_value_t = 0)]
+    t2_backfill: u32,
+    /// Stepwise self-play's harvest of tier-2 records with at least this
+    /// many tier-1 visits below them, in t2h/ (`GenConfig::harvest_min`; 0 = off).
+    #[arg(long, default_value_t = 0)]
+    harvest_min: u32,
+    /// The harvest's value: max over turns with at least this many visits (`GenConfig::harvest_turn_min`).
+    #[arg(long, default_value_t = 16)]
+    harvest_turn_min: u32,
+    /// Harvested records keep kid targets (`GenConfig::harvest_kids`; default: node values only).
+    #[arg(long)]
+    harvest_kids: bool,
+    /// Harvested records keep kid visits as prior targets whatever the kid-target mode (`GenConfig::harvest_prior`).
+    #[arg(long)]
+    harvest_prior: bool,
+    /// Harvested tier-2 records as tier 2's own: min widenings, max initial values, one count per turn (`GenConfig::harvest_t2like`).
+    #[arg(long)]
+    harvest_t2like: bool,
+    /// With --harvest-t2like: count tier-2 descents (sink returns) instead of turns (`GenConfig::harvest_t2desc`).
+    #[arg(long)]
+    harvest_t2desc: bool,
+    /// With --harvest-t2like: also every exhausted lattice node (all completions below known), whatever its count (`GenConfig::harvest_exhausted`).
+    #[arg(long)]
+    harvest_exhausted: bool,
+    /// Harvested kid targets: every harvested node target also trains its parents' matching kid outputs, given at least this many of its turns with --harvest-turn-min visits; 1 = the node rule (`GenConfig::harvest_kid_turns`; 0 = off).
+    #[arg(long, default_value_t = 0)]
+    harvest_kid_turns: u32,
+    /// With --harvest-kid-turns: also every implicit parent of each harvested node (`GenConfig::harvest_implicit`).
+    #[arg(long)]
+    harvest_implicit: bool,
+    /// Keep the played turn's tier-1 search for the next turn (`GenConfig::keep_tree`).
+    #[arg(long)]
+    keep_tree: bool,
+    /// Protect the top-K root children by visit count from cold interior lattice compaction (`0` = legacy off; recommended `4`).
+    #[arg(long, default_value_t = 0)]
+    keep_tree_protect_top: usize,
+    /// Stepwise: every tier-1 node is a tier-1 record once, with its final statistics, when it leaves the search (`GenConfig::harvest_t1`).
+    #[arg(long)]
+    harvest_t1: bool,
+    /// Tier-1 record targets under the consistent shrinkage, n0:kappa:est_min (`GenConfig::target_shrink`; the search keeps its backup).
+    #[arg(long, default_value = "")]
+    target_shrink: String,
+    /// Tier-1 record targets: max over children with at least this many visits (`GenConfig::t1_turn_min`; 0 = the search's value).
+    #[arg(long, default_value_t = 0)]
+    t1_turn_min: u32,
+    /// Stepwise kid visit floor and equal-budget kid targets in t2k/ (`GenConfig::kid_floor`; 0 = off).
+    #[arg(long, default_value_t = 0)]
+    kid_floor: u32,
+    /// Also record tier-2 nodes, and their kids with at least this many
+    /// visits, as tier-1 value targets on partial-turn views (0 = none).
+    #[arg(long, default_value_t = 0)]
+    view_min_visits: u32,
+    /// Tier-2 records from the tier-1 search (each kid's targets: the
+    /// visits and mean value of the tier-1 turns containing it) instead
+    /// of the walk.
+    #[arg(long)]
+    t2_from_t1: bool,
+    /// Distill the evaluator into tier 2: expansions become the tier-2
+    /// records (child values as value targets, a per-cell softmax of
+    /// them at this temperature as prior targets; 0 = off).
+    #[arg(long, default_value_t = 0.0)]
+    distill_tau: f64,
+    /// The share of expansions recorded when distilling.
+    #[arg(long, default_value_t = 0.25)]
+    distill_frac: f64,
+    /// Self-distillation: the share of the nodes on the path to each
+    /// chosen turn recorded from completions (0 = off; then the other
+    /// tier-2 record modes apply).
+    #[arg(long, default_value_t = 0.0)]
+    sd_frac: f64,
+    /// Self-distillation: descents per kid.
+    #[arg(long, default_value_t = 1)]
+    sd_descents: u32,
+    /// Self-distillation: temperature of the per-cell softmax priors.
+    #[arg(long, default_value_t = 0.02)]
+    sd_tau: f64,
+    /// The separate tier-2 phase (overrides the other tier-2 record
+    /// modes): self-play queues each node on the path to each chosen turn
+    /// with this probability, and after --secs each queued node gets a
+    /// tier-2 search of its own rooted there, from scratch, ending at
+    /// complete turns valued by tier 1 (0 = off).
+    #[arg(long, default_value_t = 0.0)]
+    rooted_frac: f64,
+    /// Tier-2 phase: descents per node (--rooted-min from each live kid
+    /// first, the rest PUCT from the node).
+    #[arg(long, default_value_t = 128)]
+    rooted_n: u32,
+    #[arg(long, default_value_t = 1)]
+    rooted_min: u32,
+    /// Skip all-forced nodes in `path_to_filtered` and skip 1-choice forced kids in `advance_rooted` (`RootedParams::skip_forced`).
+    #[arg(long)]
+    rooted_skip_forced: bool,
+    /// Stage-adaptive `--rooted-min` overrides (`0` = fall back to `--rooted-min`).
+    #[arg(long, default_value_t = 0)]
+    rooted_min_fates: u32,
+    #[arg(long, default_value_t = 0)]
+    rooted_min_moves: u32,
+    #[arg(long, default_value_t = 0)]
+    rooted_min_spawns: u32,
+    /// Stage-adaptive max total descents per rooted node (`0` = uncapped).
+    #[arg(long, default_value_t = 0)]
+    rooted_cap_moves: u32,
+    #[arg(long, default_value_t = 0)]
+    rooted_cap_spawns: u32,
+    /// Debias `Stage::Spawns` `skip` (`choice == 0`) max returns via matched-sample-size U-statistic (`RootedParams::spawn_debias`).
+    #[arg(long)]
+    rooted_spawn_debias: bool,
+    /// Tier-2 phase: prior targets = per-cell softmax of the kids' best
+    /// complete turns at this temperature (0: their shares of the turns
+    /// found).
+    #[arg(long, default_value_t = 0.02)]
+    rooted_tau: f64,
+    /// Rooted searches (tier-2 phase and anchors) also write their
+    /// records with MEAN targets (each kid's value the mean of the
+    /// complete turns below it, not the best) to t2m/, for the learner's
+    /// --t2-sub t2m.
+    #[arg(long)]
+    rooted_mean_too: bool,
+    /// With --rooted-mean-too: weight the complete turns each rooted
+    /// search reached by softmax(energy / this) (the tier-2 net's energy
+    /// for the turn, each distinct turn once) instead of every descent
+    /// equally, for the kids' values and counts and the node's value
+    /// (0 = off; needs a lattice-view net with an energy output).
+    #[arg(long, default_value_t = 0.0)]
+    rooted_energy_temp: f64,
+    /// Tier-2 phase: seconds (the nodes left are dropped), searches per
+    /// worker at a time, descents in flight per search, and expansions
+    /// per search before falling back to witness-following.
+    #[arg(long, default_value_t = 300.0)]
+    rooted_secs: f64,
+    /// Tier-2 phase: search this many nodes per tier-1 record (drawn at
+    /// random from the queue, so --rooted-frac must queue enough; 0: the
+    /// whole queue). With --rooted-secs 0 there is no time limit.
+    #[arg(long, default_value_t = 0.0)]
+    rooted_per_t1: f64,
+    #[arg(long, default_value_t = 16)]
+    rooted_tasks: usize,
+    /// Variant tier-2 records (`GenConfig::rooted_keep`; 0 = off): with --rooted-n 1024 and 512, t2/ holds today's
+    /// 512-descent records, t2x/ the best 512 of 1024 by static value.
+    #[arg(long, default_value_t = 0)]
+    rooted_keep: u32,
+    /// With --rooted-keep: a tier-1 search of this many visits over each rooted node's found turns (t2y/, t2r/ + ranks).
+    #[arg(long, default_value_t = 0)]
+    rank_visits: u32,
+    /// With --rank-visits: also t2v/ (best by visits, then value) and t2l<i>/ (best by value - c sqrt(N)/(1+n) for each --rank-lcb-c).
+    #[arg(long)]
+    rank_orders: bool,
+    #[arg(long, value_delimiter = ',', default_value = "0.02,0.05")]
+    rank_lcb_c: Vec<f64>,
+    /// A tier-1 --cdf head (cdf.bin): also write the rooted records in t2c/ with k-th birth CDF targets (.kth side files).
+    #[arg(long, default_value = "")]
+    kth_cdf: String,
+    /// With --kth-cdf: a kid's turns are only those of the descents started through it (with --rooted-min D and
+    /// --rooted-n 0: every kid judged on D descents of its own, not on the prior-guided rest).
+    #[arg(long)]
+    kth_own: bool,
+    #[arg(long, default_value_t = 8)]
+    rooted_inflight: usize,
+    #[arg(long, default_value_t = 4000)]
+    rooted_budget: u32,
+    /// The walk's descents select on the lattice's accumulated statistics
+    /// (the tier-1 search's included) instead of a fresh per-ply search.
+    #[arg(long)]
+    walk_accumulated: bool,
+    /// Value turn starts (complete turns, tier-1 nodes) with this steps
+    /// value net instead of the lattice net's tier 1; tier 2 still
+    /// expands from --onnx.
+    #[arg(long)]
+    sink_values: Option<String>,
+    /// The walk's descents in flight per game (default: --inflight). With
+    /// n2 descents per ply all in flight at once, their virtual losses
+    /// spread them by prior order before any value comes back.
+    #[arg(long)]
+    walk_inflight: Option<usize>,
+    /// Walk records count the complete turns containing each kid (the
+    /// marginals) instead of each descent's first step.
+    #[arg(long)]
+    walk_marginal: bool,
+    /// Walk records with completed-Q targets (Gumbel-style policy
+    /// improvement over edge statistics at each locked node).
+    #[arg(long)]
+    walk_cq: bool,
+    /// Records in the lattice view (original position plus decisions,
+    /// per-kind output slots) and energy records (t1e/).
+    #[arg(long)]
+    lview: bool,
+    /// Interior tier-1 turns with at least this many visits also write
+    /// energy groups (0: the root's only).
+    #[arg(long, default_value_t = 8)]
+    energy_min_visits: u32,
+    /// Tier-2 records also carry the old (steps) view of root and node
+    /// (`.old` side files), for training against an old-view teacher.
+    #[arg(long)]
+    teacher_view: bool,
+    /// Groups of games per worker taking turns, so a worker advances one
+    /// group while another's net call is in flight (1 = no overlap).
+    #[arg(long, default_value_t = 2)]
+    pipeline: usize,
+    /// Openings played up front, all at once (batched), before the
+    /// searches start; searches play theirs inline once these run out.
+    #[arg(long, default_value_t = 768)]
+    openings: usize,
+    /// Threads for the opening phase (0 = all hardware threads).
+    #[arg(long, default_value_t = 0)]
+    open_workers: usize,
+    /// A saved opening pool: games start from it (oldest first), the
+    /// rest is written back, and `--openings` is ignored.
+    #[arg(long)]
+    pool: Option<PathBuf>,
+    /// Refill the pool to this many openings and stop (no searches).
+    #[arg(long, default_value_t = 0)]
+    refill_to: usize,
 }
 
 /// A match spec naming a lattice net directory (tier1.onnx + tier2.onnx):
@@ -3289,11 +3355,12 @@ async fn main() -> anyhow::Result<()> {
                 None => minions_engine::steps::exact_bench(corpus, budget, limit, labels_out.as_deref().map(std::path::Path::new))?,
             }
         }
-        Cmd::LatticeGen {
+        Cmd::LatticeGen(lg) => {
+            let LatticeGenArgs {
             out, onnx, ep, batcher, workers, games, n1, inflight, n2, c1, c2, pw_c, pw_alpha, backup_p, backup_p_deep, widen_option, widen_weight, frac_visits, frac_temp, mutant_p, mutant_fast, mutant_cap, mutant_guide_temp, var_priors_skip_inherit, mutant_p_deep, mutant_warmup, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries,
-            temp1, temp1_min_frac, pcr_prob, pcr_n1, pcr_fast_value, decided_n1, decided_margin, decided_spread, decided_skip_rooted, decided_min_turn, decided_skip_quota, t1_early_n1, t1_early_turns, pick_lcb_c, pick_lcb_min_n, latgen_core_pool_burst, anchor, game_log, game_log_t2_every, from_start, random_handicap, handicap_std, handicap, ramp_secs, stepwise, step_search, step_n1, step_temp, step_dir_alpha, step_dir_frac, step_uniform_frac, dir1_alpha, dir1_frac, temp2, dir2_alpha, dir2_frac, from_end_mean, from_end_median, start_turn_mean, start_turn_max, open_turns_median, open_turns_spread, open_turns_zero_frac, turns_left_median, open_money_jitter, t1_final, drain_games, carryover, carryover_in, carryover_out, var_out, var_per_turn, var_early_mult, var_t1_prob, var_t1_temp, var_t2_temp, var_dir_alpha, var_dir_frac, var_no_chosen, random_start_parity, free_root_widen, early_widen_stop, deep_workers, deep_games, deep_n1, deep_backup_p, deep_t2_backfill, even_open_tau, even_open_tol, secs,
+            temp1, temp1_min_frac, phase5, pcr_prob, pcr_n1, pcr_fast_value, decided_n1, decided_margin, decided_spread, decided_skip_rooted, decided_min_turn, decided_skip_quota, t1_early_n1, t1_early_turns, pick_lcb_c, pick_lcb_min_n, latgen_core_pool_burst, anchor, game_log, game_log_t2_every, from_start, random_handicap, handicap_std, handicap, ramp_secs, stepwise, step_search, step_n1, step_temp, step_dir_alpha, step_dir_frac, step_uniform_frac, dir1_alpha, dir1_frac, temp2, dir2_alpha, dir2_frac, from_end_mean, from_end_median, start_turn_mean, start_turn_max, open_turns_median, open_turns_spread, open_turns_zero_frac, turns_left_median, open_money_jitter, t1_final, drain_games, carryover, carryover_in, carryover_out, var_out, var_per_turn, var_early_mult, var_t1_prob, var_t1_temp, var_t2_temp, var_dir_alpha, var_dir_frac, var_no_chosen, random_start_parity, free_root_widen, early_widen_stop, deep_workers, deep_games, deep_n1, deep_backup_p, deep_t2_backfill, even_open_tau, even_open_tol, secs,
             target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, harvest_prior, harvest_t2like, harvest_t2desc, harvest_exhausted, harvest_kid_turns, harvest_implicit, keep_tree, keep_tree_protect_top, harvest_t1, target_shrink, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_skip_forced, rooted_min_fates, rooted_min_moves, rooted_min_spawns, rooted_cap_moves, rooted_cap_spawns, rooted_spawn_debias, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_keep, rank_visits, rank_orders, rank_lcb_c, kth_cdf, kth_own, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, quick, quick_stages, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, ts_a, ts_b, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_ew_rel, core_pool_revisit_cap, core_pool_max_park, core_pool_burst_min_revisits, core_pool_burst_screen, core_pool_deep_min, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, energy_1n_core_strict, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, pipeline, openings, open_workers, pool, refill_to,
-        } => {
+            } = *lg;
             minions_engine::steps::LAZY_WITNESS.store(!no_lazy_witness, std::sync::atomic::Ordering::Relaxed);
             if cuda_graph {
                 std::env::set_var("LATTICE_CUDA_GRAPH", "1");
@@ -3338,6 +3405,9 @@ async fn main() -> anyhow::Result<()> {
                 },
                 temp1,
                 temp1_min_frac,
+                temp1_early: phase5.temp1_early,
+                temp1_early_turns: phase5.temp1_early_turns,
+                temp1_greedy_turn: phase5.temp1_greedy_turn,
                 pcr_prob,
                 pcr_n1,
                 pcr_fast_value,
@@ -3346,6 +3416,7 @@ async fn main() -> anyhow::Result<()> {
                 decided_spread,
                 decided_skip_rooted,
                 decided_min_turn,
+                decided_min_child_visits: phase5.decided_min_child_visits,
                 decided_skip_quota,
                 t1_early_n1,
                 t1_early_turns,
@@ -3353,6 +3424,7 @@ async fn main() -> anyhow::Result<()> {
                 latgen_core_pool_burst,
                 dir1_alpha,
                 dir1_frac,
+                dir1_early_turns: phase5.dir1_early_turns,
                 from_end_mean,
                 from_end_median,
                 start_turn_mean,
@@ -3432,6 +3504,10 @@ async fn main() -> anyhow::Result<()> {
                 random_handicap,
                 handicap_std,
                 handicap,
+                handicap_range: phase5.handicap_range,
+                open_even_bid_frac: phase5.open_even_bid_frac,
+                open_even_bid_turns: phase5.open_even_bid_turns,
+                open_even_bid_jitter_frac: phase5.open_even_bid_jitter_frac,
                 ramp_secs,
                 stepwise,
                 step_search,
@@ -3459,6 +3535,7 @@ async fn main() -> anyhow::Result<()> {
                 },
                 rooted_secs,
                 rooted_per_t1,
+                rooted_stage_balance: phase5.rooted_stage_balance,
                 rooted_tasks,
                 rooted_keep,
                 rank_visits,
@@ -4031,7 +4108,22 @@ fn stage_mask(s: &str) -> Result<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::thread::Builder;
+
     use super::*;
+
+    /// Run `Cli::try_parse_from` on an 8 MiB stack (matching Linux's main-thread stack) so
+    /// unoptimized debug builds of clap's derived `Cmd::augment_subcommands` never overflow
+    /// Rust's default 2 MiB test-thread stack.
+    fn parse_cli(args: &[&str]) -> Cli {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || Cli::try_parse_from(owned).unwrap())
+            .unwrap()
+            .join()
+            .unwrap()
+    }
 
     #[test]
     fn resolve_step_eval_skips_value_sparse_for_lattice_players() {
@@ -4049,35 +4141,25 @@ mod tests {
 
     #[test]
     fn lattice_gen_cli_parses_phase4_flags_and_defaults() {
-        let cli_def = Cli::try_parse_from([
+        let cli_def = parse_cli(&[
             "minions-engine",
             "lattice-gen",
             "--out",
             "/tmp/out",
             "--onnx",
             "/tmp/net",
-        ])
-        .unwrap();
-        let Cmd::LatticeGen {
-            pick_lcb_c,
-            pick_lcb_min_n,
-            decided_min_turn,
-            decided_skip_quota,
-            t1_early_n1,
-            t1_early_turns,
-            ..
-        } = cli_def.cmd
-        else {
+        ]);
+        let Cmd::LatticeGen(lg) = cli_def.cmd else {
             panic!("expected LatticeGen");
         };
-        assert_eq!(pick_lcb_c, 0.0);
-        assert_eq!(pick_lcb_min_n, 15);
-        assert_eq!(decided_min_turn, 0);
-        assert!(!decided_skip_quota);
-        assert_eq!(t1_early_n1, 0);
-        assert_eq!(t1_early_turns, 8);
+        assert_eq!(lg.pick_lcb_c, 0.0);
+        assert_eq!(lg.pick_lcb_min_n, 15);
+        assert_eq!(lg.decided_min_turn, 0);
+        assert!(!lg.decided_skip_quota);
+        assert_eq!(lg.t1_early_n1, 0);
+        assert_eq!(lg.t1_early_turns, 8);
 
-        let cli_on = Cli::try_parse_from([
+        let cli_on = parse_cli(&[
             "minions-engine",
             "lattice-gen",
             "--out",
@@ -4095,25 +4177,87 @@ mod tests {
             "1400",
             "--t1-early-turns",
             "6",
-        ])
-        .unwrap();
-        let Cmd::LatticeGen {
-            pick_lcb_c,
-            pick_lcb_min_n,
-            decided_min_turn,
-            decided_skip_quota,
-            t1_early_n1,
-            t1_early_turns,
-            ..
-        } = cli_on.cmd
-        else {
+        ]);
+        let Cmd::LatticeGen(lg) = cli_on.cmd else {
             panic!("expected LatticeGen");
         };
-        assert!((pick_lcb_c - 0.12).abs() < 1e-6);
-        assert_eq!(pick_lcb_min_n, 20);
-        assert_eq!(decided_min_turn, 14);
-        assert!(decided_skip_quota);
-        assert_eq!(t1_early_n1, 1400);
-        assert_eq!(t1_early_turns, 6);
+        assert!((lg.pick_lcb_c - 0.12).abs() < 1e-6);
+        assert_eq!(lg.pick_lcb_min_n, 20);
+        assert_eq!(lg.decided_min_turn, 14);
+        assert!(lg.decided_skip_quota);
+        assert_eq!(lg.t1_early_n1, 1400);
+        assert_eq!(lg.t1_early_turns, 6);
+    }
+
+    #[test]
+    fn lattice_gen_cli_parses_balanced_opening_schedule_and_stage_balance_flags() {
+        let cli_def = parse_cli(&[
+            "minions-engine",
+            "lattice-gen",
+            "--out",
+            "/tmp/out",
+            "--onnx",
+            "/tmp/net",
+        ]);
+        let Cmd::LatticeGen(lg) = cli_def.cmd else {
+            panic!("expected LatticeGen");
+        };
+        let phase5 = lg.phase5;
+        assert_eq!(phase5.handicap_range, None);
+        assert_eq!(phase5.open_even_bid_frac, 0.0);
+        assert_eq!(phase5.open_even_bid_turns, 2);
+        assert_eq!(phase5.open_even_bid_jitter_frac, 0.0);
+        assert_eq!(phase5.temp1_early, 0.0);
+        assert_eq!(phase5.temp1_early_turns, 0);
+        assert_eq!(phase5.temp1_greedy_turn, 0);
+        assert_eq!(phase5.dir1_early_turns, 0);
+        assert!(!phase5.rooted_stage_balance);
+        assert_eq!(phase5.decided_min_child_visits, 0);
+
+        let cli_on = parse_cli(&[
+            "minions-engine",
+            "lattice-gen",
+            "--out",
+            "/tmp/out",
+            "--onnx",
+            "/tmp/net",
+            "--handicap-range",
+            "2,3",
+            "--open-even-bid-frac",
+            "0.80",
+            "--open-even-bid-turns",
+            "2",
+            "--open-even-bid-jitter-frac",
+            "0.25",
+            "--temp1-early",
+            "0.9",
+            "--temp1-early-turns",
+            "4",
+            "--temp1-greedy-turn",
+            "10",
+            "--dir1-early-turns",
+            "4",
+            "--rooted-stage-balance",
+            "--decided-min-child-visits",
+            "2",
+        ]);
+        let Cmd::LatticeGen(lg) = cli_on.cmd else {
+            panic!("expected LatticeGen");
+        };
+        let phase5 = lg.phase5;
+        assert_eq!(phase5.handicap_range, Some((2, 3)));
+        assert!((phase5.open_even_bid_frac - 0.80).abs() < 1e-9);
+        assert_eq!(phase5.open_even_bid_turns, 2);
+        assert!((phase5.open_even_bid_jitter_frac - 0.25).abs() < 1e-9);
+        assert!((phase5.temp1_early - 0.9).abs() < 1e-9);
+        assert_eq!(phase5.temp1_early_turns, 4);
+        assert_eq!(phase5.temp1_greedy_turn, 10);
+        assert_eq!(phase5.dir1_early_turns, 4);
+        assert!(phase5.rooted_stage_balance);
+        assert_eq!(phase5.decided_min_child_visits, 2);
+
+        // Invalid ranges are rejected cleanly.
+        assert!(parse_handicap_range("3,2").is_err());
+        assert!(parse_handicap_range("bad").is_err());
     }
 }

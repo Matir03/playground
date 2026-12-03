@@ -27,10 +27,10 @@ use std::sync::atomic::{
     Ordering::Release,
 };
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::thread::{spawn, JoinHandle};
+use std::thread::{self, spawn, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{anyhow, ensure, Error, Result};
 use foldhash::fast::FixedState as FastFixedState;
 use foldhash::quality::FixedState as QualityFixedState;
 use half::f16;
@@ -2213,6 +2213,108 @@ pub fn t2_cache_snapshot() -> [u64; 4] {
     std::array::from_fn(|i| T2_CACHE[i].load(Relaxed))
 }
 
+/// Max parallel threads for deserializing cached TensorRT bucket sessions
+/// (`LATTICE_TRT_LOAD_THREADS`, default `4`, bounded to keep peak host/GPU RAM safe on 0-swap hosts).
+fn trt_load_threads() -> usize {
+    env::var("LATTICE_TRT_LOAD_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4)
+        .max(1)
+}
+
+/// Deserialize `rem1` tier-1 sessions and `rem2` tier-2 sessions in parallel via `thread::scope`
+/// after the first session of each tier has already populated its TensorRT engine cache on disk.
+/// Bounded to `max_threads` concurrent workers so peak host/GPU memory stays controlled.
+fn deserialize_sessions_parallel<T, F1, F2>(
+    rem1: usize,
+    mk1: &F1,
+    rem2: usize,
+    mk2: &F2,
+    max_threads: usize,
+) -> Result<(Vec<T>, Vec<T>)>
+where
+    T: Send,
+    F1: Fn() -> Result<T> + Sync,
+    F2: Fn() -> Result<T> + Sync,
+{
+    let total = rem1 + rem2;
+    if total == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let n_threads = total.min(max_threads.max(1));
+    if n_threads == 1 {
+        let mut s1 = Vec::with_capacity(rem1);
+        for _ in 0..rem1 {
+            s1.push(mk1()?);
+        }
+        let mut s2 = Vec::with_capacity(rem2);
+        for _ in 0..rem2 {
+            s2.push(mk2()?);
+        }
+        return Ok((s1, s2));
+    }
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let out1: Mutex<Vec<Option<T>>> = Mutex::new((0..rem1).map(|_| None).collect());
+    let out2: Mutex<Vec<Option<T>>> = Mutex::new((0..rem2).map(|_| None).collect());
+    let first_err: Mutex<Option<Error>> = Mutex::new(None);
+    thread::scope(|sc| {
+        for _ in 0..n_threads {
+            sc.spawn(|| loop {
+                if failed.load(Acquire) {
+                    return;
+                }
+                let idx = next.fetch_add(1, Relaxed);
+                if idx >= total {
+                    return;
+                }
+                if idx < rem1 {
+                    match mk1() {
+                        Ok(s) => out1.lock().unwrap()[idx] = Some(s),
+                        Err(err) => {
+                            failed.store(true, Release);
+                            let mut g = first_err.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(err);
+                            }
+                            return;
+                        }
+                    }
+                } else {
+                    match mk2() {
+                        Ok(s) => out2.lock().unwrap()[idx - rem1] = Some(s),
+                        Err(err) => {
+                            failed.store(true, Release);
+                            let mut g = first_err.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(err);
+                            }
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    if let Some(err) = first_err.into_inner().unwrap() {
+        return Err(err);
+    }
+    let s1 = out1
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|x| x.expect("tier-1 session initialized"))
+        .collect();
+    let s2 = out2
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|x| x.expect("tier-2 session initialized"))
+        .collect();
+    Ok((s1, s2))
+}
+
 impl Graphs {
     /// Build a standalone runner's CUDA graphs (1-runner convenience wrapper).
     #[cfg(test)]
@@ -2300,7 +2402,7 @@ impl Graphs {
                 st,
             )
         };
-        let first = mk1()?;
+        let first1 = mk1()?;
         let mem = MemoryInfo::new(
             AllocationDevice::CUDA,
             0,
@@ -2308,7 +2410,7 @@ impl Graphs {
             MemoryType::Default,
         )
         .map_err(e)?;
-        let alloc = Allocator::new(&first, mem).map_err(e)?;
+        let alloc = Allocator::new(&first1, mem).map_err(e)?;
         let hw = c * CELLS;
         let shared_pair = if let Some(pair) = existing_hs {
             Some(pair)
@@ -2320,7 +2422,7 @@ impl Graphs {
                 MemoryType::Default,
             )
             .map_err(e)?;
-            let sh_alloc = Allocator::new(&first, sh_mem).map_err(e)?;
+            let sh_alloc = Allocator::new(&first1, sh_mem).map_err(e)?;
             let mut hs = Tensor::<f16>::new(&sh_alloc, [hs_slots, c, MAPN, MAPN]).map_err(e)?;
             let hs_ptr = hs.data_ptr_mut() as usize;
             // Zero-init in chunks so we never allocate a full `hs_slots * hw` host Vec.
@@ -2344,13 +2446,18 @@ impl Graphs {
         } else {
             None
         };
-        let mut first = Some(first);
+        // Populate the tier-2 TRT engine cache sequentially before parallel deserialization
+        // so cold builds never race on `tier2_cg*.trt_cache` or compile two engines at once.
+        let first2 = (!b2.is_empty()).then(&mk2).transpose()?;
+        let rem1 = b1.len().saturating_sub(1);
+        let rem2 = b2.len().saturating_sub(1);
+        let (rest1, rest2) =
+            deserialize_sessions_parallel(rem1, &mk1, rem2, &mk2, trt_load_threads())?;
+        let mut s1_iter = (!b1.is_empty()).then_some(first1).into_iter().chain(rest1);
+        let mut s2_iter = first2.into_iter().chain(rest2);
         let mut g1 = Vec::new();
         for &b in &b1 {
-            let sess = match first.take() {
-                Some(s) => s,
-                None => mk1()?,
-            };
+            let sess = s1_iter.next().expect("tier-1 bucket session");
             let mut ridx = Tensor::<i32>::new(&alloc, [b, MAX_ACTIVE]).map_err(e)?;
             let mut rscal = Tensor::<f32>::new(&alloc, [b, N_SCALARS]).map_err(e)?;
             let mut v1 = Tensor::<f32>::new(&alloc, [b]).map_err(e)?;
@@ -2387,7 +2494,7 @@ impl Graphs {
         }
         let mut g2 = Vec::new();
         for &b in &b2 {
-            let sess = mk2()?;
+            let sess = s2_iter.next().expect("tier-2 bucket session");
             let t = b * kpr;
             let has_energy = sess.outputs().iter().any(|o| o.name() == "energy");
             let mut hidx = Tensor::<i32>::new(&alloc, [b]).map_err(e)?;
@@ -7332,5 +7439,80 @@ mod tests {
             c_ref_split as f64 / c_opt_split.max(1) as f64,
         );
         black_box(sink);
+    }
+
+    #[test]
+    fn deserialize_sessions_parallel_preserves_counts_parallelism_and_errors() {
+        // 1. Empty inputs return empty vectors immediately.
+        let (e1, e2) =
+            deserialize_sessions_parallel(0, &|| Ok::<usize, Error>(1), 0, &|| Ok(2), 4).unwrap();
+        assert!(e1.is_empty() && e2.is_empty());
+
+        // 2. Parallel execution with bounded concurrency and exact output counts.
+        let c1 = AtomicUsize::new(0);
+        let c2 = AtomicUsize::new(0);
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let bar = Barrier::new(4);
+        let enter = || {
+            let cur = active.fetch_add(1, SeqCst) + 1;
+            let mut prev = peak.load(SeqCst);
+            while cur > prev {
+                match peak.compare_exchange(prev, cur, SeqCst, SeqCst) {
+                    Ok(_) => break,
+                    Err(p) => prev = p,
+                }
+            }
+        };
+        let (s1, s2) = deserialize_sessions_parallel(
+            4,
+            &|| {
+                enter();
+                let id = c1.fetch_add(1, SeqCst);
+                if id < 4 {
+                    bar.wait();
+                }
+                active.fetch_sub(1, SeqCst);
+                Ok(id)
+            },
+            6,
+            &|| {
+                enter();
+                let id = c2.fetch_add(1, SeqCst);
+                sleep(Duration::from_millis(1));
+                active.fetch_sub(1, SeqCst);
+                Ok(100 + id)
+            },
+            4,
+        )
+        .unwrap();
+        assert_eq!(s1.len(), 4);
+        assert_eq!(s2.len(), 6);
+        assert_eq!(peak.load(SeqCst), 4, "must run up to max_threads concurrently");
+        assert!(s2.iter().all(|&v| v >= 100));
+
+        // 3. Single-threaded mode (`max_threads = 1`) works identically.
+        let (o1, o2) =
+            deserialize_sessions_parallel(2, &|| Ok::<usize, Error>(7), 3, &|| Ok(9), 1).unwrap();
+        assert_eq!(o1, vec![7, 7]);
+        assert_eq!(o2, vec![9, 9, 9]);
+
+        // 4. Errors from either mk1 or mk2 propagate cleanly.
+        let err1 = deserialize_sessions_parallel(
+            3,
+            &|| Err::<usize, Error>(anyhow!("mk1 boom")),
+            2,
+            &|| Ok(1),
+            4,
+        );
+        assert!(err1.is_err());
+        let err2 = deserialize_sessions_parallel(
+            2,
+            &|| Ok::<usize, Error>(1),
+            3,
+            &|| Err(anyhow!("mk2 boom")),
+            4,
+        );
+        assert!(err2.is_err());
     }
 }

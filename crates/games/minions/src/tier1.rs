@@ -836,7 +836,7 @@ pub struct T1Node {
     /// `n` (a choice backs up a value found by an earlier visit).
     pending: u32,
     /// Visits in flight through it (its virtual losses), for [`T1Params::vl_q`].
-    inflight: u32,
+    pub(crate) inflight: u32,
     chose: u32,
     /// [`T1Params::option_value1`]: its own tier-1 value, requested
     /// (`value_pending`) or in.
@@ -1095,6 +1095,12 @@ impl T1Node {
     /// [`T1Params::widen_weight`] (= `n` when that is 1).
     pub fn ne(&self) -> f64 {
         f64::from(self.n) - self.short
+    }
+
+    /// Completed visits (`n - inflight`), excluding currently in-flight virtual losses.
+    #[inline]
+    pub fn done_n(&self) -> u32 {
+        self.n.saturating_sub(self.inflight)
     }
 
     /// Mean/power-mean value for this node's mover across completed visits (`n - inflight`),
