@@ -4836,7 +4836,7 @@ impl Worker<'_> {
             let mut q = q.lock().unwrap();
             for n in nodes {
                 let nd = &lat.nodes[n as usize];
-                q.push((lat.start.clone(), nd.key, nd.state().stage));
+                q.push((lat.start.clone(), nd.key, nd.stage));
             }
         }
         if let Some(c) = t1.nodes[0]
@@ -4905,7 +4905,7 @@ impl Worker<'_> {
             let mut q = q.lock().unwrap();
             for n in rest {
                 let nd = &lat.nodes[n as usize];
-                q.push((lat.start.clone(), nd.key, nd.state().stage));
+                q.push((lat.start.clone(), nd.key, nd.stage));
             }
         }
         // From scratch, as the rooted phase searches.
@@ -5490,7 +5490,7 @@ impl Worker<'_> {
                         let mut q = q.lock().unwrap();
                         for n in nodes {
                             let nd = &lat.nodes[n as usize];
-                            q.push((lat.start.clone(), nd.key, nd.state().stage));
+                            q.push((lat.start.clone(), nd.key, nd.stage));
                         }
                     }
                 }
