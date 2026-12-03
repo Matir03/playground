@@ -15,6 +15,7 @@ import {
   MOVED,
   STATE_BYTES_10,
   STATE_BYTES_7,
+  applyMoveLocal,
   applyStagedSpawns,
   attackTargets,
   attackersOfCell,
@@ -36,6 +37,7 @@ import {
   pieceSide,
   pieceUnit,
   removeUnitActionFromTurn,
+  replayMovesLocal,
   remainingHp,
   ringTargets,
   shortestMovePath,
@@ -878,4 +880,150 @@ test("canSwapUnits: symmetric reachability, speed mismatch, blockers, spent, sid
   assert.equal(canSwapUnits(mk(7, [["a0", 0, Z]]), c7("a0"), c7("b0")), false);
   assert.equal(canSwapUnits(adj, -1, c7("b0")), false);
   assert.equal(canSwapUnits(adj, c7("a0"), 99), false);
+});
+
+function must<T>(v: T | null | undefined, msg = "expected non-null value"): T {
+  assert.ok(v != null, msg);
+  return v as T;
+}
+
+test("applyMoveLocal: Move, Attack (damage, kill+rebate, unsummon, persistent, necro win), Cycle", () => {
+  // Move + Attack damage + kill with rebate.
+  const b0 = mk(7, [
+    ["a0", 0, R], // serpent: speed 2, dmg 3
+    ["a1", 0, W], // warg: speed 3, dmg 1
+    ["c0", 1, G], // ghost: def 4, persistent, rebate 0
+    ["b1", 1, K], // skeleton: def 2, persistent, rebate 2
+  ], { money: [4, 2], turn: 4, ply: 10 });
+
+  // Serpent moves a0 -> b0, then hits Ghost at c0 for 3 damage (Ghost survives at 1 HP).
+  const b1 = must(applyMoveLocal(b0, new Uint8Array([0, c7("a0"), c7("b0")])));
+  assert.equal(b1.cells[c7("a0")], 0);
+  assert.equal(b1.cells[c7("b0")], encodeCell(0, R));
+  assert.equal(b1.pstate[c7("b0")], MOVED);
+  assert.equal(b1.ply, 11);
+
+  const b2 = must(applyMoveLocal(b1, new Uint8Array([1, c7("b0"), c7("c0")])));
+  assert.equal(b2.pstate[c7("b0")], MOVED | ATTACKED);
+  assert.equal(damageOf(b2.pstate[c7("c0")]), 3);
+  assert.equal(remainingHp(b2.cells[c7("c0")], b2.pstate[c7("c0")]), 1);
+
+  // Move Warg a1 -> c1 (a1->a2->b2->c1 is 3 steps) and finish off Ghost at c0.
+  const b3 = must(applyMoveLocal(b2, new Uint8Array([0, c7("a1"), c7("c1")])));
+  const b4 = must(applyMoveLocal(b3, new Uint8Array([1, c7("c1"), c7("c0")])));
+  assert.equal(b4.cells[c7("c0")], 0, "Ghost killed at 4 cumulative damage");
+  assert.equal(b4.money[1], 2, "Ghost rebate is 0");
+
+  // Kill with rebate: Serpent (3 dmg) kills Skeleton (def 2, rebate 2).
+  const rb0 = mk(7, [["b0", 0, R], ["b1", 1, K]], { money: [0, 1] });
+  const rb1 = must(applyMoveLocal(rb0, new Uint8Array([1, c7("b0"), c7("b1")])));
+  assert.equal(rb1.cells[c7("b1")], 0);
+  assert.equal(rb1.money[1], 3, "Skeleton pays 2 rebate to owner");
+
+  // Necromancer unsummon: non-persistent bounces to reinforcements; persistent takes 1 dmg.
+  const u0 = mk(7, [
+    ["b1", 0, NEC],
+    ["b2", 1, R], // non-persistent serpent
+    ["c1", 1, K], // persistent skeleton (def 2)
+  ]);
+  const u1 = must(applyMoveLocal(u0, new Uint8Array([1, c7("b1"), c7("b2")])));
+  assert.equal(u1.cells[c7("b2")], 0, "serpent unsummoned off board");
+  assert.equal(u1.reinforcements[1][BUYABLE.indexOf(R)], 1, "bounced to blue reinforcements");
+  assert.equal(u1.money[1], 0, "unsummon pays no rebate");
+  const u2 = must(applyMoveLocal(u0, new Uint8Array([1, c7("b1"), c7("c1")])));
+  assert.equal(u2.cells[c7("c1")], encodeCell(1, K), "persistent skeleton survives unsummon");
+  assert.equal(damageOf(u2.pstate[c7("c1")]), 1, "persistent takes 1 dmg from unsummon");
+
+  // Killing enemy necromancer sets winner and blocks further moves.
+  const k0 = mk(7, [["b1", 0, K], ["b2", 1, NEC, 3 << 3]]); // 4 HP left, skeleton deals 5
+  const k1 = must(applyMoveLocal(k0, new Uint8Array([1, c7("b1"), c7("b2")])));
+  assert.equal(k1.cells[c7("b2")], 0);
+  assert.equal(k1.winner, 1, "Yellow wins on necromancer kill");
+  assert.equal(applyMoveLocal(k1, new Uint8Array([4])), null, "no moves after terminal");
+
+  // 2-unit and 3-unit Cycle.
+  const cy0 = mk(7, [["a0", 0, Z], ["b0", 0, NEC], ["a1", 0, W]]);
+  const cy1 = must(applyMoveLocal(cy0, new Uint8Array([5, c7("a0"), c7("b0"), c7("a1")])));
+  assert.equal(cy1.cells[c7("b0")], encodeCell(0, Z));
+  assert.equal(cy1.cells[c7("a1")], encodeCell(0, NEC));
+  assert.equal(cy1.cells[c7("a0")], encodeCell(0, W));
+  assert.equal(cy1.pstate[c7("b0")], MOVED);
+  assert.equal(cy1.pstate[c7("a1")], MOVED);
+  assert.equal(cy1.pstate[c7("a0")], MOVED);
+  // Duplicate cell or already-moved piece in cycle is rejected.
+  assert.equal(applyMoveLocal(cy0, new Uint8Array([5, c7("a0"), c7("a0")])), null);
+  assert.equal(applyMoveLocal(cy1, new Uint8Array([5, c7("a0"), c7("b0")])), null);
+});
+
+test("applyMoveLocal: Buy, Spawn, EndPhase (phase flip + end turn income/adjudication) and 10x10", () => {
+  const c10 = (s: string) => getBoardSpec(10).parseCell(s)!;
+  const s0 = mk(10, [["c2", 0, NEC], ["h7", 1, NEC]], { money: [6, 3], turn: 2, phase: 0, ply: 5 });
+  // Buy/Spawn illegal in attack phase.
+  assert.equal(applyMoveLocal(s0, new Uint8Array([2, Z])), null);
+  // EndPhase attack -> spawn on turn >= 1.
+  const s1 = must(applyMoveLocal(s0, new Uint8Array([4])));
+  assert.equal(s1.phase, 1);
+  assert.equal(s1.side, 0);
+  // Buy Zombie ($2), then Spawn at c3 (next to c2 necromancer).
+  const s2 = must(applyMoveLocal(s1, new Uint8Array([2, Z])));
+  assert.equal(s2.money[0], 4);
+  assert.equal(s2.reinforcements[0][BUYABLE.indexOf(Z)], 1);
+  const s3 = must(applyMoveLocal(s2, new Uint8Array([3, Z, c10("c3")])));
+  assert.equal(s3.cells[c10("c3")], encodeCell(0, Z));
+  assert.equal(s3.pstate[c10("c3")], EXHAUSTED);
+  assert.equal(s3.reinforcements[0][BUYABLE.indexOf(Z)], 0);
+  // Spawn chaining from newly spawned exhausted zombie at c3 -> c4 is illegal.
+  const s3b = must(applyMoveLocal(s3, new Uint8Array([2, Z])));
+  assert.equal(applyMoveLocal(s3b, new Uint8Array([3, Z, c10("c4")])), null);
+  // EndPhase closes spawn phase -> clears pstate, pays BASE_INCOME (3), advances turn & flips side.
+  const s4 = must(applyMoveLocal(s3, new Uint8Array([4])));
+  assert.equal(s4.side, 1);
+  assert.equal(s4.phase, 0);
+  assert.equal(s4.turn, 3);
+  assert.equal(s4.pstate[c10("c3")], 0, "pstate cleared at end of turn");
+  assert.equal(s4.money[0], 7, "4 remaining + 3 base income");
+  assert.equal(encodeBoard(s4).length, STATE_BYTES_10);
+});
+
+test("replayMovesLocal + removeUnitActionFromTurn: instant right-click takeback with dependencies & rapid multi-undo", () => {
+  // Unit A (a0) moves a0->b0; Unit B (a1) moves into vacated a0 (depends on A!); Unit C (d0) moves d0->d1.
+  const start = mk(7, [
+    ["a0", 0, Z],
+    ["a1", 0, W],
+    ["d0", 0, R],
+    ["f6", 1, NEC],
+  ], { turn: 2, ply: 20 });
+
+  const mA = new Uint8Array([0, c7("a0"), c7("b0")]);
+  const mB = new Uint8Array([0, c7("a1"), c7("a0")]);
+  const mC = new Uint8Array([0, c7("d0"), c7("d1")]);
+
+  const full = replayMovesLocal(start, [mA, mB, mC]);
+  assert.equal(full.steps.length, 3);
+  assert.equal(full.board.cells[c7("b0")], encodeCell(0, Z));
+  assert.equal(full.board.cells[c7("a0")], encodeCell(0, W));
+  assert.equal(full.board.cells[c7("d1")], encodeCell(0, R));
+
+  // Right-click Unit A at b0: mA removed, mB becomes illegal (a0 occupied by A) and is skipped, mC survives!
+  const r1 = must(removeUnitActionFromTurn([mA, mB, mC], c7("b0")));
+  assert.equal(r1.removedIndex, 0);
+  const afterUndoA = replayMovesLocal(start, r1.keep);
+  assert.equal(afterUndoA.steps.length, 1, "mB skipped, mC kept");
+  assert.equal(afterUndoA.board.cells[c7("a0")], encodeCell(0, Z), "A back at a0");
+  assert.equal(afterUndoA.board.pstate[c7("a0")], 0, "A fresh again");
+  assert.equal(afterUndoA.board.cells[c7("a1")], encodeCell(0, W), "B back at a1");
+  assert.equal(afterUndoA.board.cells[c7("d1")], encodeCell(0, R), "C stayed at d1");
+  assert.equal(afterUndoA.board.ply, 21);
+
+  // Rapid second right-click on Unit C at d1: returns exactly to start!
+  const r2 = must(removeUnitActionFromTurn(afterUndoA.steps.map((s) => s.move), c7("d1")));
+  const afterUndoC = replayMovesLocal(start, r2.keep);
+  assert.equal(afterUndoC.steps.length, 0);
+  assert.deepEqual(encodeBoard(afterUndoC.board), encodeBoard(start));
+
+  // removeUnitActionFromTurn also matches Spawn(unit, at) in explicit spawn phase.
+  const sp = new Uint8Array([3, Z, c7("b1")]);
+  const rSp = must(removeUnitActionFromTurn([new Uint8Array([2, Z]), sp], c7("b1")));
+  assert.equal(rSp.removedIndex, 1);
+  assert.equal(rSp.keep.length, 1);
 });

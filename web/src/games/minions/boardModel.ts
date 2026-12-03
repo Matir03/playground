@@ -30,6 +30,8 @@ export const ADJ_WINDOW = 6;
 export const BASE_INCOME = 3;
 /** units::NUM_UNITS. */
 export const NUM_UNITS = 6;
+/** game::MAX_CYCLE. */
+export const MAX_CYCLE = 16;
 /** Largest valid cell byte (`2 * NUM_UNITS`). */
 export const MAX_CELL_BYTE = 2 * NUM_UNITS;
 /** game::PHASE_ATTACK / PHASE_SPAWN. */
@@ -854,7 +856,7 @@ export function applyStagedSpawns(base: DecodedBoard, ops: readonly StagedSpawnO
   return { board, applied, stagedCells, droppedCells };
 }
 
-/** Find and remove the most recent attack-phase action performed by the unit
+/** Find and remove the most recent action performed by (or spawning) the unit
  *  currently sitting at `targetCell` within the current turn's move payloads.
  *  Returns the remaining move payloads (in order) and the removed index, or
  *  `null` if no action in `turnMoves` corresponds to `targetCell`. */
@@ -874,6 +876,10 @@ export function removeUnitActionFromTurn(
     if (tag === 0 && m.length >= 3 && m[2] === targetCell) {
       return { keep: [...turnMoves.slice(0, i), ...turnMoves.slice(i + 1)], removedIndex: i };
     }
+    // Spawn(unit, at): unit spawned onto `at` (explicit spawn phase).
+    if (tag === 3 && m.length >= 3 && m[2] === targetCell) {
+      return { keep: [...turnMoves.slice(0, i), ...turnMoves.slice(i + 1)], removedIndex: i };
+    }
     // Cycle(c0, c1, ..., ck-1): every listed cell rotated simultaneously.
     if (tag === 5 && m.length >= 3) {
       for (let k = 1; k < m.length; k++) {
@@ -884,4 +890,193 @@ export function removeUnitActionFromTurn(
     }
   }
   return null;
+}
+
+// ── local rules applier (mirrors game.rs Minions::is_legal + apply) ─────────
+
+function cloneBoard(b: DecodedBoard): DecodedBoard {
+  return {
+    ...b,
+    cells: new Uint8Array(b.cells),
+    pstate: new Uint8Array(b.pstate),
+    money: [b.money[0], b.money[1]],
+    reinforcements: [[...b.reinforcements[0]], [...b.reinforcements[1]]],
+    nwHist: [...b.nwHist],
+  };
+}
+
+/** Apply a single wire-encoded `MinionsMove` payload to `board` without
+ *  mutating it, mirroring `Minions::is_legal` + `Minions::apply` in
+ *  `crates/games/minions/src/game.rs`. Returns `null` if the move is illegal
+ *  in `board`. */
+export function applyMoveLocal(board: DecodedBoard, payload: Uint8Array): DecodedBoard | null {
+  if (board.winner !== 0 || payload.length === 0) return null;
+  const nCells = board.spec.cells;
+  const side = board.side;
+  const tag = payload[0];
+
+  if (tag === 0) {
+    // Move(from, to)
+    if (payload.length !== 3 || board.phase !== PHASE_ATTACK) return null;
+    const from = payload[1];
+    const to = payload[2];
+    if (from >= nCells || to >= nCells) return null;
+    const c = board.cells[from];
+    if (c === 0 || pieceSide(c) !== side || !canMovePiece(board, from)) return null;
+    if (!moveTargets(board, from).includes(to)) return null;
+    const next = cloneBoard(board);
+    next.cells[to] = next.cells[from];
+    next.pstate[to] = next.pstate[from] | MOVED;
+    next.cells[from] = 0;
+    next.pstate[from] = 0;
+    next.ply = (next.ply + 1) >>> 0;
+    return next;
+  }
+
+  if (tag === 1) {
+    // Attack(from, to)
+    if (payload.length !== 3 || board.phase !== PHASE_ATTACK) return null;
+    const from = payload[1];
+    const to = payload[2];
+    if (from >= nCells || to >= nCells) return null;
+    const att = board.cells[from];
+    const def = board.cells[to];
+    if (att === 0 || def === 0 || pieceSide(att) !== side || pieceSide(def) === side) return null;
+    if (!canAttackPiece(board, from)) return null;
+    const attUnit = UNITS[pieceUnit(att)];
+    if (board.spec.hexDist(from, to) > attUnit.range) return null;
+    const next = cloneBoard(board);
+    next.pstate[from] |= ATTACKED;
+    const defSide = pieceSide(def);
+    const defUnitIdx = pieceUnit(def);
+    const defUnit = UNITS[defUnitIdx];
+    const bounce = attUnit.attack === "unsummon" && !defUnit.persistent;
+    const dmg = attUnit.attack === "unsummon" ? (defUnit.persistent ? 1 : 0) : attUnit.damage;
+    const total = damageOf(next.pstate[to]) + dmg;
+    if (!bounce && total < defUnit.defense) {
+      next.pstate[to] = (next.pstate[to] & ~(0b111 << 3)) | ((total & 0b111) << 3);
+    } else {
+      next.cells[to] = 0;
+      next.pstate[to] = 0;
+      if (bounce) {
+        const slot = BUYABLE.indexOf(defUnitIdx);
+        if (slot >= 0) next.reinforcements[defSide][slot] = Math.min(255, (next.reinforcements[defSide][slot] ?? 0) + 1);
+      } else if (defUnit.necromancer) {
+        next.winner = side + 1;
+      } else {
+        next.money[defSide] = Math.min(65535, next.money[defSide] + defUnit.rebate);
+      }
+    }
+    next.ply = (next.ply + 1) >>> 0;
+    return next;
+  }
+
+  if (tag === 2) {
+    // Buy(unit)
+    if (payload.length !== 2 || board.phase !== PHASE_SPAWN) return null;
+    const u = payload[1];
+    const slot = BUYABLE.indexOf(u);
+    if (slot < 0) return null;
+    const cost = UNITS[u].cost;
+    if (board.money[side] < cost) return null;
+    const next = cloneBoard(board);
+    next.money[side] -= cost;
+    next.reinforcements[side][slot] = Math.min(255, (next.reinforcements[side][slot] ?? 0) + 1);
+    next.ply = (next.ply + 1) >>> 0;
+    return next;
+  }
+
+  if (tag === 3) {
+    // Spawn(unit, at)
+    if (payload.length !== 3 || board.phase !== PHASE_SPAWN) return null;
+    const u = payload[1];
+    const at = payload[2];
+    const slot = BUYABLE.indexOf(u);
+    if (slot < 0 || at >= nCells) return null;
+    if ((board.reinforcements[side][slot] ?? 0) <= 0 || board.cells[at] !== 0) return null;
+    if (!spawnCells(board, side).includes(at)) return null;
+    const next = cloneBoard(board);
+    next.reinforcements[side][slot] -= 1;
+    next.cells[at] = encodeCell(side, u);
+    next.pstate[at] = EXHAUSTED;
+    next.ply = (next.ply + 1) >>> 0;
+    return next;
+  }
+
+  if (tag === 4) {
+    // EndPhase
+    if (payload.length !== 1) return null;
+    const next = cloneBoard(board);
+    if (next.phase === PHASE_ATTACK && next.turn > 0) {
+      next.phase = PHASE_SPAWN;
+    } else {
+      next.pstate.fill(0);
+      next.money[side] = Math.min(65535, next.money[side] + graveyardsHeld(next, side) + BASE_INCOME);
+      if (next.winner === 0 && graveyardsHeld(next, 1 - side) >= next.spec.graveyardsToWin) {
+        next.winner = (1 - side) + 1;
+      }
+      const diff = Math.max(-32768, Math.min(32767, netWorth(next, 0) - netWorth(next, 1)));
+      next.nwHist = [...next.nwHist.slice(1), diff];
+      next.turn += 1;
+      if (next.winner === 0 && next.turn >= MAX_TURNS) {
+        const last = next.nwHist[next.nwHist.length - 1] ?? 0;
+        next.winner = last > 0 ? 1 : last < 0 ? 2 : 3;
+      }
+      next.side = 1 - side;
+      next.phase = PHASE_ATTACK;
+    }
+    next.ply = (next.ply + 1) >>> 0;
+    return next;
+  }
+
+  if (tag === 5) {
+    // Cycle(c0, c1, ..., ck-1)
+    const k = payload.length - 1;
+    if (board.phase !== PHASE_ATTACK || k < 2 || k > MAX_CYCLE) return null;
+    const seen = new Set<number>();
+    for (let j = 0; j < k; j++) {
+      const c = payload[1 + j];
+      const to = payload[1 + ((j + 1) % k)];
+      if (c >= nCells || seen.has(c)) return null;
+      seen.add(c);
+      const cell = board.cells[c];
+      if (cell === 0 || pieceSide(cell) !== side || !canMovePiece(board, c)) return null;
+      if (!reach(board, c).includes(to)) return null;
+    }
+    const next = cloneBoard(board);
+    const origCells = new Uint8Array(k);
+    const origPstate = new Uint8Array(k);
+    for (let j = 0; j < k; j++) {
+      const c = payload[1 + j];
+      origCells[j] = board.cells[c];
+      origPstate[j] = board.pstate[c];
+    }
+    for (let j = 0; j < k; j++) {
+      const to = payload[1 + ((j + 1) % k)];
+      next.cells[to] = origCells[j];
+      next.pstate[to] = origPstate[j] | MOVED;
+    }
+    next.ply = (next.ply + 1) >>> 0;
+    return next;
+  }
+
+  return null;
+}
+
+/** Replay a sequence of move payloads on `start`, skipping any move that is no
+ *  longer legal (for instance, a downstream move that depended on an undone
+ *  unit's action). Pure and synchronous (< 0.1ms for a typical turn). */
+export function replayMovesLocal(
+  start: DecodedBoard,
+  moves: readonly Uint8Array[],
+): { board: DecodedBoard; steps: { move: Uint8Array; board: DecodedBoard }[] } {
+  let cur = start;
+  const steps: { move: Uint8Array; board: DecodedBoard }[] = [];
+  for (const move of moves) {
+    const next = applyMoveLocal(cur, move);
+    if (!next) continue;
+    cur = next;
+    steps.push({ move, board: cur });
+  }
+  return { board: cur, steps };
 }

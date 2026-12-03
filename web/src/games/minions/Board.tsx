@@ -81,6 +81,7 @@ import {
   canSwapUnits,
   decodeBoard,
   decodeGameState,
+  encodeBoard,
   encodeCell,
   futureAttackTargets,
   getBoardSpec,
@@ -95,6 +96,7 @@ import {
   pieceSide,
   pieceUnit,
   removeUnitActionFromTurn,
+  replayMovesLocal,
   ringTargets,
   shortestMovePath,
   spawnCells,
@@ -149,25 +151,28 @@ function safeDecode(st: GameState | null | undefined): DecodedBoard | null {
   }
 }
 
+function gameStateFromDecoded(decoded: DecodedBoard, payload: Uint8Array = encodeBoard(decoded)): GameState {
+  const outcome =
+    decoded.winner === 1
+      ? Outcome.FIRST_WINS
+      : decoded.winner === 2
+        ? Outcome.SECOND_WINS
+        : decoded.winner === 3
+          ? Outcome.DRAW
+          : Outcome.IN_PROGRESS;
+  return create(GameStateSchema, {
+    gameId: GameId.MINIONS,
+    payload,
+    toMove: decoded.side === 0 ? Player.FIRST : Player.SECOND,
+    outcome,
+    ply: decoded.ply,
+  });
+}
+
 export function gameStateFromHex(hex: string): GameState | null {
   try {
     const payload = hexToBytes(hex);
-    const decoded = decodeBoard(payload);
-    const outcome =
-      decoded.winner === 1
-        ? Outcome.FIRST_WINS
-        : decoded.winner === 2
-          ? Outcome.SECOND_WINS
-          : decoded.winner === 3
-            ? Outcome.DRAW
-            : Outcome.IN_PROGRESS;
-    return create(GameStateSchema, {
-      gameId: GameId.MINIONS,
-      payload,
-      toMove: decoded.side === 0 ? Player.FIRST : Player.SECOND,
-      outcome,
-      ply: decoded.ply,
-    });
+    return gameStateFromDecoded(decodeBoard(payload), payload);
   } catch {
     return null;
   }
@@ -246,7 +251,10 @@ function outcomeLabel(o: Outcome): string {
 /** A turn being played out on the board to add to the analysis tree. Its moves
  *  go to a scratch game started from `start`, never to the real one. */
 interface Compose {
-  handle: GameHandle;
+  /** Monotonic session token identifying this compose session across lazy handle recreations. */
+  id: number;
+  /** Scratch server handle sitting at `state`, or null when rewound locally (synced on next RPC). */
+  handle: GameHandle | null;
   start: GameState;
   state: GameState;
   moves: Uint8Array[];
@@ -574,9 +582,14 @@ export function MinionsBoard({
   const analysis = session?.res ?? null;
   /** What the engine said about the last session request, when anything. */
   const [note, setNote] = useState<string | null>(null);
-  const [compose, setCompose] = useState<Compose | null>(null);
-  const composeRef = useRef(compose);
-  composeRef.current = compose;
+  const [compose, setComposeState] = useState<Compose | null>(null);
+  const composeRef = useRef<Compose | null>(null);
+  const composeSeq = useRef(0);
+  const setCompose = useCallback((next: Compose | null | ((prev: Compose | null) => Compose | null)) => {
+    const resolved = typeof next === "function" ? next(composeRef.current) : next;
+    composeRef.current = resolved;
+    setComposeState(resolved);
+  }, []);
   const [analysingCount, setAnalysingCount] = useState(0);
   const analysing = analysingCount > 0;
   const [walk, setWalk] = useState<Walk | null>(null);
@@ -613,10 +626,23 @@ export function MinionsBoard({
   const [spawnUnit, setSpawnUnit] = useState<number | null>(null);
   /** Commit-space spawn-phase actions staged while the engine stays in attack phase.
    *  Applied automatically after attack moves when `End turn` commits the turn. */
-  const [stagedSpawns, setStagedSpawns] = useState<StagedSpawnOp[]>([]);
+  const [stagedSpawns, setStagedSpawnsState] = useState<StagedSpawnOp[]>([]);
   const stagedSpawnsRef = useRef<StagedSpawnOp[]>([]);
-  stagedSpawnsRef.current = stagedSpawns;
-  const [undoKinds, setUndoKinds] = useState<Array<"engine" | "staged">>([]);
+  const setStagedSpawns = useCallback(
+    (next: StagedSpawnOp[] | ((prev: StagedSpawnOp[]) => StagedSpawnOp[])) => {
+      const resolved = typeof next === "function" ? next(stagedSpawnsRef.current) : next;
+      stagedSpawnsRef.current = resolved;
+      setStagedSpawnsState(resolved);
+    },
+    [],
+  );
+  const undoKindsRef = useRef<Array<"engine" | "staged">>([]);
+  const setUndoKinds = useCallback(
+    (next: Array<"engine" | "staged"> | ((prev: Array<"engine" | "staged">) => Array<"engine" | "staged">)) => {
+      undoKindsRef.current = typeof next === "function" ? next(undoKindsRef.current) : next;
+    },
+    [],
+  );
   const [redoStack, setRedoStack] = useState<RedoItem[]>([]);
 
   // Board overlays & perspective.
@@ -938,17 +964,19 @@ export function MinionsBoard({
    *  ever asked about a half-played turn. */
   const canAnalyse = !!hist && H.isBoundary(hist, hist.current, turnInfo);
 
-  /** Bring the server to `id`, replaying from a fresh game when it must.
+  /** Bring the server to `id` in a single O(1) `newGame({ initialState })` RPC.
    *
-   * Cheap in the common case -- playing on at the tip leaves the handle where
-   * it already is. Concurrent calls share one replay: the same target joins
-   * the replay in flight, a different one waits for it. Returns the handle to
-   * use, or null if the sync failed; callers must not fall back to the stale
-   * handle, which is pointing at a different position entirely. */
+   * `Minions::decode_state` restores every field of `MinionsState` losslessly
+   * (cells, pstate, money, reinforcements, nw_hist, side, phase, turn, ply,
+   * winner), and `EngineServer` stores only those encoded bytes per handle, so
+   * seeding a fresh handle directly from `node(id).state` is byte-for-byte
+   * identical to replaying from turn 0 while avoiding O(total_plies) serial RPCs.
+   * Concurrent calls share one sync: the same target joins the sync in flight,
+   * a different one waits for it. */
   const syncRef = useRef<{ game: number; id: number; p: Promise<GameHandle | null> } | null>(null);
   const ensureAt = useCallback(
     async (id: number): Promise<GameHandle | null> => {
-      // Record node ids restart with every game: a replay is only joined, and
+      // Record node ids restart with every game: a sync is only joined, and
       // its handle only kept, within the game that asked for it.
       const gseq = gameSeq.current;
       for (;;) {
@@ -962,29 +990,14 @@ export function MinionsBoard({
       const h0 = handleRef.current;
       if (h0 && handleAt.current === id) return h0;
       const record = histRef.current;
-      if (!record || !record.nodes.has(id)) return null;
-      const steps = H.pathMoves(record, id);
+      const targetState = record ? H.node(record, id)?.state : undefined;
+      if (!targetState) return null;
       const p = (async () => {
         setSyncing(true);
         try {
-          const rootState = H.node(record, record.root)?.state;
           const h = await client.newGame(
-            rootState
-              ? create(NewGameRequestSchema, { gameId: GameId.MINIONS, initialState: rootState })
-              : create(NewGameRequestSchema, { gameId: GameId.MINIONS }),
+            create(NewGameRequestSchema, { gameId: GameId.MINIONS, initialState: targetState }),
           );
-          for (const step of steps) {
-            if (step.kind === "turn") {
-              await client.applyTurn(create(ApplyTurnRequestSchema, { handle: h, turn: step.move }));
-            } else {
-              await client.applyMove(
-                create(ApplyMoveRequestSchema, {
-                  handle: h,
-                  move: create(MoveSchema, { gameId: GameId.MINIONS, payload: step.move }),
-                }),
-              );
-            }
-          }
           if (unmounted.current || gseq !== gameSeq.current) return null;
           setHandle(h);
           handleAt.current = id;
@@ -1064,19 +1077,23 @@ export function MinionsBoard({
         setError(null);
         setBusy(true);
         try {
+          const h =
+            c0.handle ??
+            (await client.newGame(create(NewGameRequestSchema, { gameId: GameId.MINIONS, initialState: c0.state })));
+          if (unmounted.current || composeRef.current?.id !== c0.id) return;
           let cur = c0.state;
           const added: Uint8Array[] = [];
           for (const payload of payloads) {
             cur = await client.applyMove(
               create(ApplyMoveRequestSchema, {
-                handle: c0.handle,
+                handle: h,
                 move: create(MoveSchema, { gameId: GameId.MINIONS, payload }),
               }),
             );
-            if (unmounted.current) return;
+            if (unmounted.current || composeRef.current?.id !== c0.id) return;
             added.push(payload);
           }
-          setCompose((prev) => (prev && prev.handle === c0.handle ? { ...prev, state: cur, moves: [...prev.moves, ...added] } : prev));
+          setCompose((prev) => (prev && prev.id === c0.id ? { ...prev, handle: h, state: cur, moves: [...prev.moves, ...added] } : prev));
           setSelected(null);
         } catch (err) {
           if (!unmounted.current) setError(errText(err));
@@ -1586,7 +1603,7 @@ export function MinionsBoard({
       const st = await client.getState(h);
       // The board (or the session) moved on while the scratch game started.
       if (unmounted.current || gen !== navGen.current || wgen !== walkGen.current || sessionRef.current?.id !== sid) return;
-      setCompose({ handle: h, start: st, state: st, moves: [], at: walk?.line ?? [], atLabels: walk?.labels ?? [] });
+      setCompose({ id: ++composeSeq.current, handle: h, start: st, state: st, moves: [], at: walk?.line ?? [], atLabels: walk?.labels ?? [] });
       setSelected(null);
       setSpawnUnit(null);
     } catch (err) {
@@ -1594,40 +1611,31 @@ export function MinionsBoard({
     } finally {
       setBusy(false);
     }
-  }, [client, analysis, walk, setBusy]);
+  }, [client, analysis, walk, setBusy, setCompose]);
 
   const composeMove = sendMove;
 
-  /** Take back the composed turn's last action: the engine cannot rewind a
-   *  game, so this is a fresh scratch game replayed without it. */
-  const composeUndo = useCallback(async () => {
+  /** Take back the composed turn's last action instantaneously via local replay;
+   *  the scratch server handle is invalidated (`handle: null`) and lazily
+   *  recreated in 1 RPC on the next move or turn commit. */
+  const composeUndo = useCallback(() => {
     const c = composeRef.current;
     if (!c || c.moves.length === 0 || busyRef.current) return;
+    const startBoard = safeDecode(c.start);
+    if (!startBoard) return;
     const undone = c.moves[c.moves.length - 1];
+    const moves = c.moves.slice(0, -1);
+    const replayed = replayMovesLocal(startBoard, moves);
+    const nextState = replayed.steps.length === 0 ? c.start : gameStateFromDecoded(replayed.board);
     setError(null);
-    setBusy(true);
-    try {
-      const moves = c.moves.slice(0, -1);
-      const h = await client.newGame(create(NewGameRequestSchema, { gameId: GameId.MINIONS, initialState: c.start }));
-      let st = c.start;
-      for (const payload of moves) {
-        st = await client.applyMove(
-          create(ApplyMoveRequestSchema, {
-            handle: h,
-            move: create(MoveSchema, { gameId: GameId.MINIONS, payload }),
-          }),
-        );
-      }
-      if (unmounted.current) return;
-      if (undone) setRedoStack((prev) => [...prev, { kind: "engine", payload: undone }]);
-      setCompose((cur) => (cur && cur.handle === c.handle ? { ...cur, handle: h, state: st, moves } : cur));
-      setSelected(null);
-    } catch (err) {
-      if (!unmounted.current) setError(errText(err));
-    } finally {
-      setBusy(false);
-    }
-  }, [client, setBusy]);
+    if (undone) setRedoStack((prev) => [...prev, { kind: "engine", payload: undone }]);
+    setCompose((cur) =>
+      cur && cur.id === c.id
+        ? { ...cur, handle: null, state: nextState, moves: replayed.steps.map((s) => s.move) }
+        : cur,
+    );
+    setSelected(null);
+  }, [setCompose]);
 
   // A composed turn goes into the tree the moment it ends -- the side to move
   // changes, or the game does -- and the board then shows where it leads, with
@@ -1711,10 +1719,35 @@ export function MinionsBoard({
   const hasStagedUndo = implicitPhase && !busy && !compose && stagedPreview.applied.length > 0;
   const canUndo = engineCanUndo || hasStagedUndo;
   const undo = useCallback(() => {
-    if (!canUndo) return;
-    const lastKind = undoKinds[undoKinds.length - 1];
-    if (hasStagedUndo && (lastKind === "staged" || !engineCanUndo)) {
-      const ops = stagedSpawnsRef.current;
+    if (busyRef.current || composeRef.current) return;
+    const h = histRef.current;
+    const node = h ? H.node(h, h.current) : undefined;
+    const st = node?.state ?? null;
+    const liveAtTip = !!h && h.current === H.tipOf(h, h.current);
+    const liveEngineCanUndo =
+      !!h &&
+      !!node &&
+      node.parent !== null &&
+      node.kind === "move" &&
+      liveAtTip &&
+      !H.isBoundary(h, h.current, turnInfo) &&
+      st != null &&
+      seatOf(st) === "human";
+    const liveBaseD = safeDecode(st);
+    const liveImplicit =
+      !!liveBaseD &&
+      st?.outcome === Outcome.IN_PROGRESS &&
+      liveBaseD.winner === 0 &&
+      liveBaseD.phase === PHASE_ATTACK &&
+      liveBaseD.turn >= 1 &&
+      !walk &&
+      seatOf(st) === "human";
+    const ops = stagedSpawnsRef.current;
+    const liveHasStagedUndo = liveImplicit && ops.length > 0 && applyStagedSpawns(liveBaseD, ops).applied.length > 0;
+    if (!liveEngineCanUndo && !liveHasStagedUndo) return;
+    const kinds = undoKindsRef.current;
+    const lastKind = kinds[kinds.length - 1];
+    if (liveHasStagedUndo && (lastKind === "staged" || !liveEngineCanUndo)) {
       const lastOp = ops[ops.length - 1];
       if (lastOp) setRedoStack((prev) => [...prev, { kind: "staged", op: lastOp }]);
       setStagedSpawns((prev) => prev.slice(0, -1));
@@ -1722,10 +1755,9 @@ export function MinionsBoard({
       setSelected(null);
       return;
     }
-    const h = histRef.current;
-    if (!h || !engineCanUndo || !curNode || curNode.parent === null) return;
-    if (curNode.move) setRedoStack((prev) => [...prev, { kind: "engine", payload: curNode.move! }]);
-    const after = H.drop(h, curNode.id);
+    if (!h || !liveEngineCanUndo || !node || node.parent === null) return;
+    if (node.move) setRedoStack((prev) => [...prev, { kind: "engine", payload: node.move! }]);
+    const after = H.drop(h, node.id);
     if (handleAt.current !== null && !after.nodes.has(handleAt.current)) handleAt.current = null;
     commitHist(after);
     invalidateView();
@@ -1733,7 +1765,7 @@ export function MinionsBoard({
     setSelected(null);
     setSpawnUnit(null);
     setRing([]);
-  }, [canUndo, undoKinds, hasStagedUndo, engineCanUndo, curNode, commitHist, invalidateView]);
+  }, [walk, commitHist, invalidateView, setStagedSpawns, setUndoKinds]);
 
   const canRedo =
     !busy &&
@@ -1782,25 +1814,16 @@ export function MinionsBoard({
       const c0 = composeRef.current;
       if (c0.moves.length === 0) return;
       setError(null);
-      setBusy(true);
-      void (async () => {
-        try {
-          const h = await client.newGame(create(NewGameRequestSchema, { gameId: GameId.MINIONS, initialState: c0.start }));
-          if (unmounted.current) return;
-          setCompose((cur) => (cur && cur.handle === c0.handle ? { ...cur, handle: h, state: c0.start, moves: [] } : cur));
-        } catch (err) {
-          if (!unmounted.current) setError(errText(err));
-        } finally {
-          setBusy(false);
-        }
-      })();
+      setCompose((cur) => (cur && cur.id === c0.id ? { ...cur, handle: null, state: c0.start, moves: [] } : cur));
       return;
     }
     const h = histRef.current;
-    if (!h || turnStartId === null || turnStartId === h.current) return;
+    if (!h) return;
+    const startId = H.turnStart(h, h.current, turnInfo);
+    if (startId === h.current) return;
     let id = h.current;
     let child: number | null = null;
-    while (id !== turnStartId) {
+    while (id !== startId) {
       const n = H.node(h, id);
       if (!n || n.parent === null) return;
       child = id;
@@ -1812,7 +1835,7 @@ export function MinionsBoard({
     commitHist(after);
     invalidateView();
     dropAnalysis();
-  }, [canResetTurn, client, commitHist, dropAnalysis, invalidateView, leaveRing, setBusy, turnStartId]);
+  }, [canResetTurn, commitHist, dropAnalysis, invalidateView, leaveRing, setCompose, setStagedSpawns, setUndoKinds]);
 
   /** Take back whole turns: to the start of the human's turn being played,
    *  or (at a turn's start) of their previous turn, dropping the engine's
@@ -2035,20 +2058,25 @@ export function MinionsBoard({
       setError(null);
       setBusy(true);
       try {
+        const h =
+          c0.handle ??
+          (await client.newGame(create(NewGameRequestSchema, { gameId: GameId.MINIONS, initialState: c0.state })));
+        if (unmounted.current || composeRef.current?.id !== c0.id) return;
         let cur = c0.state;
         const added: Uint8Array[] = [];
         for (const payload of seq) {
           cur = await client.applyMove(
             create(ApplyMoveRequestSchema, {
-              handle: c0.handle,
+              handle: h,
               move: create(MoveSchema, { gameId: GameId.MINIONS, payload }),
             }),
           );
+          if (unmounted.current || composeRef.current?.id !== c0.id) return;
           added.push(payload);
           if (cur.outcome !== Outcome.IN_PROGRESS || turnInfo(cur).side !== baseD.side) break;
         }
         if (unmounted.current) return;
-        setCompose((prev) => (prev && prev.handle === c0.handle ? { ...prev, state: cur, moves: [...prev.moves, ...added] } : prev));
+        setCompose((prev) => (prev && prev.id === c0.id ? { ...prev, handle: h, state: cur, moves: [...prev.moves, ...added] } : prev));
       } catch (err) {
         if (!unmounted.current) setError(errText(err));
       } finally {
@@ -2392,116 +2420,134 @@ export function MinionsBoard({
   });
 
   /** Right-click a specific acted friendly unit (or staged spawn) to undo its
-   *  most recent action this turn without undoing other units' moves. Returns
-   *  true when an undo was handled (suppressing inspector pin). */
+   *  most recent action this turn without undoing other units' moves. Runs
+   *  synchronously in <1ms using local rules replay (zero blocking RPCs; the
+   *  server handle syncs lazily in 1 `newGame({ initialState })` RPC on the
+   *  next server action) and reads live refs so rapid consecutive right-clicks
+   *  never race or drop. Returns true when an undo was handled (suppressing
+   *  inspector pin). */
   const undoUnitAt = useStableCallback((i: number): boolean => {
-    if (!canAct || !d || !baseD) return false;
+    if (busyRef.current) return false;
+    const c0 = composeRef.current;
+    const h0 = histRef.current;
+    let liveState: GameState | null = null;
+    if (c0) {
+      if (c0.state.outcome !== Outcome.IN_PROGRESS) return false;
+      liveState = c0.state;
+    } else {
+      if (!h0 || walk || thinking) return false;
+      if (h0.current !== H.tipOf(h0, h0.current)) return false;
+      const st = H.node(h0, h0.current)?.state ?? null;
+      if (!st || st.outcome !== Outcome.IN_PROGRESS || seatOf(st) !== "human") return false;
+      liveState = st;
+    }
+    const liveBaseD = safeDecode(liveState);
+    if (!liveBaseD || liveBaseD.winner !== 0) return false;
+    const liveImplicit = liveBaseD.phase === PHASE_ATTACK && liveBaseD.turn >= 1;
+
     // 1. Staged spawn on this hex: unstage cleanly back into reinforcements.
-    if (implicitPhase && stagedPreview.stagedCells.has(i)) {
+    if (liveImplicit && stagedSpawnsRef.current.length > 0 && applyStagedSpawns(liveBaseD, stagedSpawnsRef.current).stagedCells.has(i)) {
       setRedoStack([]);
       setStagedSpawns((prev) => {
         const idx = prev.findIndex((op) => op.kind === "spawn" && op.cell === i);
         return idx < 0 ? prev : [...prev.slice(0, idx), ...prev.slice(idx + 1)];
       });
+      setUndoKinds((prev) => {
+        const next = [...prev];
+        for (let k = next.length - 1; k >= 0; k--) {
+          if (next[k] === "staged") {
+            next.splice(k, 1);
+            break;
+          }
+        }
+        return next;
+      });
       setSelected(null);
       return true;
     }
-    // 2. Acted friendly unit on baseD: replay this turn without its latest action.
-    const c = baseD.cells[i];
-    if (c === 0 || pieceSide(c) !== baseD.side) return false;
-    const p = baseD.pstate[i];
-    if (!hasMoved(p) && !hasAttacked(p)) return false;
 
-    if (compose) {
-      const c0 = composeRef.current;
-      if (!c0 || busyRef.current) return false;
+    // 2. Acted (or spawned) friendly unit on liveBaseD: rewind locally without its latest action.
+    const c = liveBaseD.cells[i];
+    if (c === 0 || pieceSide(c) !== liveBaseD.side) return false;
+    const p = liveBaseD.pstate[i];
+    if (!hasMoved(p) && !hasAttacked(p) && !isExhausted(p)) return false;
+
+    if (c0) {
       const res = removeUnitActionFromTurn(c0.moves, i);
       if (!res) return false;
+      const startBoard = safeDecode(c0.start);
+      if (!startBoard) return false;
+      const replayed = replayMovesLocal(startBoard, res.keep);
+      const nextState = replayed.steps.length === 0 ? c0.start : gameStateFromDecoded(replayed.board);
       setRedoStack([]);
       setSelected(null);
       setRing([]);
       setError(null);
-      setBusy(true);
-      void (async () => {
-        try {
-          const h = await client.newGame(create(NewGameRequestSchema, { gameId: GameId.MINIONS, initialState: c0.start }));
-          let st = c0.start;
-          const applied: Uint8Array[] = [];
-          for (const payload of res.keep) {
-            try {
-              st = await client.applyMove(
-                create(ApplyMoveRequestSchema, {
-                  handle: h,
-                  move: create(MoveSchema, { gameId: GameId.MINIONS, payload }),
-                }),
-              );
-              applied.push(payload);
-            } catch {
-              // Skip downstream moves that depended on the undone action.
-            }
-          }
-          if (unmounted.current) return;
-          setCompose((cur) => (cur && cur.handle === c0.handle ? { ...cur, handle: h, state: st, moves: applied } : cur));
-        } catch (err) {
-          if (!unmounted.current) setError(errText(err));
-        } finally {
-          setBusy(false);
-        }
-      })();
+      setCompose((cur) =>
+        cur && cur.id === c0.id
+          ? { ...cur, handle: null, state: nextState, moves: replayed.steps.map((s) => s.move) }
+          : cur,
+      );
       return true;
     }
 
-    const h0 = histRef.current;
-    if (!h0 || !atTip || busyRef.current) return false;
+    if (!h0) return false;
     const startId = H.turnStart(h0, h0.current, turnInfo);
     if (startId === h0.current) return false;
     const path = H.path(h0, h0.current);
     const startIdx = path.findIndex((n) => n.id === startId);
     if (startIdx < 0 || startIdx >= path.length - 1) return false;
-    const turnNodes = path.slice(startIdx + 1);
-    const turnMoves = turnNodes.map((n) => n.move).filter((m): m is Uint8Array => m !== null);
-    const res = removeUnitActionFromTurn(turnMoves, i);
+    const turnEntries = path
+      .slice(startIdx + 1)
+      .filter((n): n is H.HNode & { move: Uint8Array } => n.move !== null);
+    const res = removeUnitActionFromTurn(
+      turnEntries.map((n) => n.move),
+      i,
+    );
     if (!res) return false;
-    const firstTurnChildId = turnNodes[0].id;
-    const gseq = gameSeq.current;
+
+    // Keep the unchanged prefix of this turn intact in `hist`; drop from the
+    // removed action onward and replay only the suffix locally in <0.1ms.
+    const prefixEndId = res.removedIndex === 0 ? startId : turnEntries[res.removedIndex - 1].id;
+    const dropId = turnEntries[res.removedIndex].id;
+    const prefixBoard = safeDecode(H.node(h0, prefixEndId)?.state);
+    if (!prefixBoard) return false;
+    const suffixMoves = turnEntries.slice(res.removedIndex + 1).map((n) => n.move);
+
+    let curHist = H.drop(h0, dropId);
+    let parentId = prefixEndId;
+    let keptSuffix = 0;
+    if (suffixMoves.length > 0) {
+      const replayed = replayMovesLocal(prefixBoard, suffixMoves);
+      for (const step of replayed.steps) {
+        curHist = H.pushAt(curHist, parentId, step.move, gameStateFromDecoded(step.board));
+        parentId = curHist.current;
+      }
+      keptSuffix = replayed.steps.length;
+    }
+    const removedEngineCount = turnEntries.length - (res.removedIndex + keptSuffix);
+
+    if (handleAt.current !== null && !curHist.nodes.has(handleAt.current)) handleAt.current = null;
+    commitHist(curHist);
+    invalidateView();
+    dropAnalysis();
+    if (removedEngineCount > 0) {
+      setUndoKinds((prev) => {
+        const next = [...prev];
+        let left = removedEngineCount;
+        for (let k = next.length - 1; k >= 0 && left > 0; k--) {
+          if (next[k] === "engine") {
+            next.splice(k, 1);
+            left--;
+          }
+        }
+        return next;
+      });
+    }
     setRedoStack([]);
     setSelected(null);
     setRing([]);
     setError(null);
-    setBusy(true);
-    void (async () => {
-      try {
-        const h = await ensureAt(startId);
-        if (!h || staleGame(gseq, null)) return;
-        const baseHist = H.drop(h0, firstTurnChildId);
-        let curHist = baseHist;
-        let parentId = startId;
-        for (const payload of res.keep) {
-          try {
-            const next = await client.applyMove(
-              create(ApplyMoveRequestSchema, {
-                handle: h,
-                move: create(MoveSchema, { gameId: GameId.MINIONS, payload }),
-              }),
-            );
-            if (unmounted.current || staleGame(gseq, h)) return;
-            curHist = H.pushAt(curHist, parentId, payload, next);
-            parentId = curHist.current;
-          } catch {
-            // Skip any later move that depended on the undone unit's action.
-          }
-        }
-        if (unmounted.current || staleGame(gseq, h)) return;
-        handleAt.current = curHist.current;
-        commitHist(curHist);
-        invalidateView();
-        dropAnalysis();
-      } catch (err) {
-        if (!unmounted.current) setError(errText(err));
-      } finally {
-        setBusy(false);
-      }
-    })();
     return true;
   });
   /** Stop the engine seat's search in flight and forget it was started, so
