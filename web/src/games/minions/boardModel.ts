@@ -1053,14 +1053,15 @@ export interface StagedPreview {
   droppedCells: number[];
 }
 
-/** Apply staged spawn-phase ops (`buy` / `spawn`) on top of an attack-phase
- *  board without mutating it, mirroring `game::apply_move` for `PHASE_SPAWN`.
- *  Any staged spawn that is no longer legal against the current post-attack
- *  board is cleanly dropped back into reinforcements. */
+/** Apply staged `buy` / `spawn` ops on top of an attack-phase board without
+ *  mutating it. `buy` is legal on every turn (including turn 0 when the mover
+ *  has gold from a negative bid), while `spawn` requires `turn >= 1` (since
+ *  turn 0 has no spawn phase). Any staged spawn that is not legal against the
+ *  current post-attack board is cleanly dropped back into reinforcements. */
 export function applyStagedSpawns(base: DecodedBoard, ops: readonly StagedSpawnOp[]): StagedPreview {
   const stagedCells = new Set<number>();
   const droppedCells: number[] = [];
-  if (ops.length === 0 || base.winner !== 0 || base.turn === 0) {
+  if (ops.length === 0 || base.winner !== 0) {
     return { board: base, applied: [], stagedCells, droppedCells };
   }
   const cells = new Uint8Array(base.cells);
@@ -1089,6 +1090,7 @@ export function applyStagedSpawns(base: DecodedBoard, ops: readonly StagedSpawnO
     } else {
       const held = reinforcements[me][slot] ?? 0;
       const legal =
+        base.turn >= 1 &&
         held > 0 &&
         op.cell >= 0 &&
         op.cell < base.spec.cells &&
@@ -1225,8 +1227,8 @@ export function applyMoveLocal(board: DecodedBoard, payload: Uint8Array): Decode
   }
 
   if (tag === 2) {
-    // Buy(unit)
-    if (payload.length !== 2 || board.phase !== PHASE_SPAWN) return null;
+    // Buy(unit) — legal on every turn and in either phase.
+    if (payload.length !== 2) return null;
     const u = payload[1];
     const slot = BUYABLE.indexOf(u);
     if (slot < 0) return null;
@@ -1240,8 +1242,8 @@ export function applyMoveLocal(board: DecodedBoard, payload: Uint8Array): Decode
   }
 
   if (tag === 3) {
-    // Spawn(unit, at)
-    if (payload.length !== 3 || board.phase !== PHASE_SPAWN) return null;
+    // Spawn(unit, at) — requires PHASE_SPAWN on turn >= 1.
+    if (payload.length !== 3 || board.phase !== PHASE_SPAWN || board.turn === 0) return null;
     const u = payload[1];
     const at = payload[2];
     const slot = BUYABLE.indexOf(u);
@@ -1769,8 +1771,8 @@ export function initialBoard(
     pstate,
     money,
     reinforcements: [
-      [0, 0, 0, 0, 0],
-      [0, 0, 0, 0, 0],
+      [1, 0, 0, 0, 0],
+      [1, 0, 0, 0, 0],
     ],
     nwHist: new Array<number>(ADJ_WINDOW).fill(diff),
     side: 0,

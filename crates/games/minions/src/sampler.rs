@@ -2976,7 +2976,17 @@ mod tests {
     fn spawn_options_track_the_purse() {
         let mut s = Minions::initial_state();
         s.money[0] = 0;
-        assert_eq!(MinionsModel::spawn_options(&s), 1, "broke: only 'nothing'");
+        assert_eq!(
+            MinionsModel::spawn_options(&s),
+            1 | (1 << Unit::Zombie as u8),
+            "starting +1 Zombie reinforcement is spawnable even with 0 gold"
+        );
+        s.reinforcements[0] = [0; BUYABLE.len()];
+        assert_eq!(
+            MinionsModel::spawn_options(&s),
+            1,
+            "broke with no reinforcements: only 'nothing'"
+        );
         s.money[0] = 2; // a zombie costs 2
         let m = MinionsModel::spawn_options(&s);
         assert!(m & (1 << Unit::Zombie as u8) != 0);

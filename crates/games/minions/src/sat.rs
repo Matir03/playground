@@ -1196,7 +1196,7 @@ mod tests {
         for _ in 0..rng.gen_range(0..30) {
             let ms: Vec<MinionsMove> = Minions::legal_moves(&s)
                 .into_iter()
-                .filter(|m| !matches!(m, MinionsMove::EndPhase))
+                .filter(|m| !matches!(m, MinionsMove::EndPhase | MinionsMove::Buy(_)))
                 .collect();
             if ms.is_empty() || s.winner != 0 {
                 break;

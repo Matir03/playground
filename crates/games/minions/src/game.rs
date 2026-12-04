@@ -72,6 +72,12 @@ pub use crate::map::GRAVEYARDS_TO_WIN;
 /// serves, and the fallback when neither side can bid.
 pub const START_MONEY_SECOND: u16 = 3;
 
+/// Reinforcements each side starts with (`+1 Zombie`, matching upstream `reset_board`).
+///
+/// Indexed by [`BUYABLE`] slot (`0 = Zombie`). Both sides receive the same
+/// starting reinforcement, so initial net-worth balance is unchanged.
+pub const START_REINFORCEMENTS: [u8; BUYABLE.len()] = [1, 0, 0, 0, 0];
+
 /// Range of starting-money handicaps drawn during self-play, as *blue's*
 /// (second player's) advantage in gold. Negative gives the money to yellow.
 ///
@@ -539,7 +545,7 @@ impl Default for MinionsState {
             cells,
             pstate: [0; NUM_CELLS],
             money: [0, START_MONEY_SECOND],
-            reinforcements: [[0; BUYABLE.len()]; 2],
+            reinforcements: [START_REINFORCEMENTS; 2],
             nw_hist: [0; ADJ_WINDOW],
             side: 0,
             phase: PHASE_ATTACK,
@@ -936,7 +942,7 @@ pub enum MinionsMove {
     Cycle { cells: [u8; MAX_CYCLE], len: u8 },
     /// Attack phase: strike an enemy within range.
     Attack { from: u8, to: u8 },
-    /// Spawn phase: pay a unit's cost to put it in reinforcements.
+    /// Any phase / turn: pay a unit's cost to put it in reinforcements.
     Buy(Unit),
     /// Spawn phase: place a reinforcement next to one of your spawners.
     Spawn { unit: Unit, at: u8 },
@@ -1173,12 +1179,7 @@ impl Game for Minions {
                 }
             }
             state.push_short_cycles(&mut out);
-        } else {
-            for unit in BUYABLE {
-                if state.money[side as usize] >= unit.stats().cost {
-                    out.push(MinionsMove::Buy(unit));
-                }
-            }
+        } else if state.turn > 0 {
             let all_spawn = state.spawn_bb(side);
             if all_spawn != 0 {
                 for unit in BUYABLE {
@@ -1197,6 +1198,15 @@ impl Game for Minions {
                         out.push(MinionsMove::Spawn { unit, at });
                     }
                 }
+            }
+        }
+
+        // Buying into reinforcements is legal on every turn and in either phase
+        // whenever the mover can afford the unit (spawning still requires
+        // PHASE_SPAWN on turn >= 1).
+        for unit in BUYABLE {
+            if state.money[side as usize] >= unit.stats().cost {
+                out.push(MinionsMove::Buy(unit));
             }
         }
 
@@ -1477,6 +1487,7 @@ impl Solver for Minions {
 mod tests {
     use super::*;
     use crate::map::idx;
+    use crate::solver::greedy_move;
 
     /// (2026-11-15) byte_mask (SIMD with an overlapping tail load) against the scalar definition.
     #[test]
@@ -1533,6 +1544,122 @@ mod tests {
             assert_eq!(zombies, 6, "side {side} should open with six zombies");
         }
         assert_eq!(s.money, [0, START_MONEY_SECOND]);
+        assert_eq!(s.reinforcements, [START_REINFORCEMENTS; 2]);
+        assert_eq!(
+            s.nw_hist,
+            [-(START_MONEY_SECOND as i16); ADJ_WINDOW],
+            "equal starting reinforcements must leave initial net-worth balance unchanged"
+        );
+    }
+
+    #[test]
+    fn starting_zombie_reinforcement_and_free_turn1_spawn() {
+        let z_slot = Unit::Zombie.reinforcement_slot().unwrap();
+        let expected_reinf = [START_REINFORCEMENTS; 2];
+
+        for s in [
+            MinionsState::default(),
+            MinionsState::with_bid(0),
+            MinionsState::with_bid(5),
+            MinionsState::with_bid(-4),
+            MinionsState::with_map(DEFAULT_GRAVEYARD_BB, 0),
+            MinionsState::with_map_and_bid(-3, DEFAULT_GRAVEYARD_BB, 0),
+        ] {
+            assert_eq!(s.reinforcements, expected_reinf);
+            assert_eq!(s.reinforcements[0][z_slot], 1);
+            assert_eq!(s.reinforcements[1][z_slot], 1);
+        }
+
+        // Balanced starting net worth with bid 0 includes the starting Zombie reinforcement.
+        let even = MinionsState::with_bid(0);
+        let board_and_reinf = (6 + 1) * Unit::Zombie.stats().cost as u32;
+        assert_eq!(net_worth(&even, 0), board_and_reinf);
+        assert_eq!(net_worth(&even, 1), board_and_reinf);
+        assert_eq!(even.nw_hist, [0; ADJ_WINDOW]);
+
+        // On Turn 1 PHASE_SPAWN, side 1 can spawn its starting Zombie reinforcement for free.
+        let s = after_opening();
+        let money_before = s.money[1];
+        let s = play(&s, &[MinionsMove::EndPhase]);
+        assert_eq!(s.phase, PHASE_SPAWN);
+        let at = *s
+            .spawn_cells(1)
+            .first()
+            .expect("second player has spawn cells");
+        let spawn_mv = MinionsMove::Spawn {
+            unit: Unit::Zombie,
+            at,
+        };
+        assert!(Minions::is_legal(&s, &spawn_mv));
+        let s = play(&s, &[spawn_mv]);
+        assert_eq!(s.money[1], money_before, "spawning a reinforcement costs 0 gold");
+        assert_eq!(s.reinforcements[1][z_slot], 0);
+        assert_eq!(s.piece_at(at), Some((1, Unit::Zombie)));
+    }
+
+    #[test]
+    fn buy_allowed_all_turns_and_phases_while_spawn_stays_restricted() {
+        let z_slot = Unit::Zombie.reinforcement_slot().unwrap();
+
+        // Turn 0 with negative bid: side 0 has 3 gold in PHASE_ATTACK.
+        let t0 = MinionsState::with_bid(-3);
+        assert_eq!((t0.turn, t0.side, t0.phase), (0, 0, PHASE_ATTACK));
+        let legal_t0 = Minions::legal_moves(&t0);
+        assert!(legal_t0.contains(&MinionsMove::Buy(Unit::Zombie)));
+        assert!(legal_t0.contains(&MinionsMove::Buy(Unit::Warg)));
+        assert!(legal_t0.contains(&MinionsMove::Buy(Unit::Ghost)));
+        assert!(
+            !legal_t0.contains(&MinionsMove::Buy(Unit::Skeleton)),
+            "Skeleton costs 4, unaffordable with 3 gold"
+        );
+        assert!(
+            !legal_t0.contains(&MinionsMove::Buy(Unit::Serpent)),
+            "Serpent costs 4, unaffordable with 3 gold"
+        );
+        assert!(
+            !legal_t0.iter().any(|m| matches!(m, MinionsMove::Spawn { .. })),
+            "Spawn must remain illegal on Turn 0"
+        );
+
+        // Buying on Turn 0 spends gold, increments reinforcements, and stays in PHASE_ATTACK on Turn 0.
+        let t0_after_buy = play(&t0, &[MinionsMove::Buy(Unit::Zombie)]);
+        assert_eq!((t0_after_buy.turn, t0_after_buy.side, t0_after_buy.phase), (0, 0, PHASE_ATTACK));
+        assert_eq!(t0_after_buy.money[0], 1);
+        assert_eq!(t0_after_buy.reinforcements[0][z_slot], 2);
+
+        // Even a synthetic Turn 0 state with PHASE_SPAWN keeps Spawn disallowed while allowing Buy.
+        let mut t0_syn_spawn = t0.clone();
+        t0_syn_spawn.phase = PHASE_SPAWN;
+        let legal_t0_syn = Minions::legal_moves(&t0_syn_spawn);
+        assert!(legal_t0_syn.contains(&MinionsMove::Buy(Unit::Zombie)));
+        assert!(!legal_t0_syn.iter().any(|m| matches!(m, MinionsMove::Spawn { .. })));
+
+        // Turn 1 PHASE_ATTACK: side 1 has START_MONEY_SECOND (3 gold).
+        let t1_atk = after_opening();
+        assert_eq!((t1_atk.turn, t1_atk.side, t1_atk.phase), (1, 1, PHASE_ATTACK));
+        let legal_t1_atk = Minions::legal_moves(&t1_atk);
+        assert!(legal_t1_atk.contains(&MinionsMove::Buy(Unit::Zombie)));
+        assert!(legal_t1_atk.contains(&MinionsMove::Buy(Unit::Warg)));
+        assert!(!legal_t1_atk.contains(&MinionsMove::Buy(Unit::Skeleton)));
+        assert!(!legal_t1_atk.iter().any(|m| matches!(m, MinionsMove::Spawn { .. })));
+
+        // Greedy solver still refrains from buying during PHASE_ATTACK.
+        let mut rich_atk = t1_atk.clone();
+        rich_atk.money[1] = 20;
+        assert!(!matches!(greedy_move(&rich_atk).best_move, MinionsMove::Buy(_)));
+
+        // Buying during Turn 1 PHASE_ATTACK stays in PHASE_ATTACK; EndPhase enters PHASE_SPAWN where both Buy & Spawn work.
+        let t1_atk_bought = play(&t1_atk, &[MinionsMove::Buy(Unit::Zombie)]);
+        assert_eq!(t1_atk_bought.phase, PHASE_ATTACK);
+        assert_eq!(t1_atk_bought.money[1], 1);
+        assert_eq!(t1_atk_bought.reinforcements[1][z_slot], 2);
+
+        let mut t1_sp = play(&t1_atk_bought, &[MinionsMove::EndPhase]);
+        t1_sp.money[1] = 4;
+        assert_eq!(t1_sp.phase, PHASE_SPAWN);
+        let legal_t1_sp = Minions::legal_moves(&t1_sp);
+        assert!(legal_t1_sp.contains(&MinionsMove::Buy(Unit::Skeleton)));
+        assert!(legal_t1_sp.iter().any(|m| matches!(m, MinionsMove::Spawn { unit: Unit::Zombie, .. })));
     }
 
     #[test]

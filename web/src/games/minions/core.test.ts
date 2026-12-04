@@ -13,6 +13,8 @@ import {
   type DecodedBoard,
   EXHAUSTED,
   MOVED,
+  PHASE_ATTACK,
+  PHASE_SPAWN,
   STANDARD_MAPS_10,
   STATE_BYTES_10,
   STATE_BYTES_10_LEGACY,
@@ -51,6 +53,7 @@ import {
   maskFromCells,
   minimalMovementAttackOrigin,
   moveTargets,
+  netWorth,
   pieceSide,
   pieceUnit,
   removeUnitActionFromTurn,
@@ -684,13 +687,31 @@ test("history: pushAt, push dedupe, 0-based cellName, moveLabel size inference",
   assert.equal(moveLabel(null), "start");
 });
 
-test("applyStagedSpawns: buy+spawn preview, turn-0 guard, no spawn-chaining, and invalidation reconciliation", () => {
-  // Turn 0 forbids buying/spawning.
-  const t0 = opening(10);
-  t0.money[0] = 6;
-  const r0 = applyStagedSpawns(t0, [{ kind: "buy", unit: 1 }]);
-  assert.equal(r0.applied.length, 0);
-  assert.equal(r0.board.money[0], 6);
+test("applyStagedSpawns: buy+spawn preview, turn-0 buy allowed / spawn locked, no spawn-chaining, and invalidation reconciliation", () => {
+  // Turn 0 with negative bid: buying is allowed, spawning is locked and dropped.
+  const t0 = initialBoard(10, { bid: -6 });
+  const t0Legal = spawnCells(t0, 0);
+  assert.ok(t0Legal.length > 0);
+  const r0 = applyStagedSpawns(t0, [
+    { kind: "buy", unit: Z },
+    { kind: "spawn", unit: Z, cell: t0Legal[0] },
+  ]);
+  assert.equal(r0.applied.length, 1, "turn-0 buy stages while turn-0 spawn is dropped");
+  assert.equal(r0.applied[0].kind, "buy");
+  assert.deepEqual(r0.droppedCells, [t0Legal[0]]);
+  assert.equal(r0.board.money[0], 4);
+  assert.equal(r0.board.reinforcements[0][0], 2, "starting 1 zombie + 1 bought zombie");
+  assert.equal(r0.board.cells[t0Legal[0]], 0, "turn-0 spawn does not place on board");
+
+  // Turn 0 default bid ($0): unaffordable buy is ignored and starting zombie still cannot spawn.
+  const t0Default = initialBoard(10);
+  const r0Default = applyStagedSpawns(t0Default, [
+    { kind: "buy", unit: Z },
+    { kind: "spawn", unit: Z, cell: t0Legal[0] },
+  ]);
+  assert.equal(r0Default.applied.length, 0);
+  assert.deepEqual(r0Default.droppedCells, [t0Legal[0]]);
+  assert.equal(r0Default.board.reinforcements[0][0], 1);
 
   // Turn 2: buy Zombie ($2) + Warg ($3), spawn Zombie on legal hex adjacent to friendly spawner.
   const base = opening(10);
@@ -991,12 +1012,17 @@ test("applyMoveLocal: Move, Attack (damage, kill+rebate, unsummon, persistent, n
 
 test("applyMoveLocal: Buy, Spawn, EndPhase (phase flip + end turn income/adjudication) and 10x10", () => {
   const c10 = (s: string) => getBoardSpec(10).parseCell(s)!;
-  const s0 = mk(10, [["c2", 0, NEC], ["h7", 1, NEC]], { money: [6, 3], turn: 2, phase: 0, ply: 5 });
-  // Buy/Spawn illegal in attack phase.
-  assert.equal(applyMoveLocal(s0, new Uint8Array([2, Z])), null);
+  const s0 = mk(10, [["c2", 0, NEC], ["h7", 1, NEC]], { money: [6, 3], turn: 2, phase: PHASE_ATTACK, ply: 5 });
+  // Buy is legal in attack phase when affordable; Spawn stays illegal in attack phase.
+  const s0Bought = must(applyMoveLocal(s0, new Uint8Array([2, Z])));
+  assert.equal(s0Bought.phase, PHASE_ATTACK);
+  assert.equal(s0Bought.money[0], 4);
+  assert.equal(s0Bought.reinforcements[0][BUYABLE.indexOf(Z)], 1);
+  assert.equal(netWorth(s0Bought, 0), netWorth(s0, 0), "buying leaves net worth unchanged");
+  assert.equal(applyMoveLocal(s0Bought, new Uint8Array([3, Z, c10("c3")])), null, "Spawn illegal in PHASE_ATTACK");
   // EndPhase attack -> spawn on turn >= 1.
   const s1 = must(applyMoveLocal(s0, new Uint8Array([4])));
-  assert.equal(s1.phase, 1);
+  assert.equal(s1.phase, PHASE_SPAWN);
   assert.equal(s1.side, 0);
   // Buy Zombie ($2), then Spawn at c3 (next to c2 necromancer).
   const s2 = must(applyMoveLocal(s1, new Uint8Array([2, Z])));
@@ -1012,11 +1038,124 @@ test("applyMoveLocal: Buy, Spawn, EndPhase (phase flip + end turn income/adjudic
   // EndPhase closes spawn phase -> clears pstate, pays BASE_INCOME (3), advances turn & flips side.
   const s4 = must(applyMoveLocal(s3, new Uint8Array([4])));
   assert.equal(s4.side, 1);
-  assert.equal(s4.phase, 0);
+  assert.equal(s4.phase, PHASE_ATTACK);
   assert.equal(s4.turn, 3);
   assert.equal(s4.pstate[c10("c3")], 0, "pstate cleared at end of turn");
   assert.equal(s4.money[0], 7, "4 remaining + 3 base income");
   assert.equal(encodeBoard(s4).length, STATE_BYTES_10);
+});
+
+test("initialBoard / initialStandardMapBoard / generateRandomMap: starting +1 Zombie reinforcement & balanced nwHist", () => {
+  const expectedReinf = [
+    [1, 0, 0, 0, 0],
+    [1, 0, 0, 0, 0],
+  ];
+  const checkOpening = (b: DecodedBoard, label: string) => {
+    assert.deepEqual(b.reinforcements, expectedReinf, `${label}: both sides start with +1 Zombie`);
+    const nw0 = netWorth(b, 0);
+    const nw1 = netWorth(b, 1);
+    assert.equal(nw0, b.money[0] + 14, `${label}: yellow net worth includes 6 board zombies + 1 reinf zombie`);
+    assert.equal(nw1, b.money[1] + 14, `${label}: blue net worth includes 6 board zombies + 1 reinf zombie`);
+    const diff = nw0 - nw1;
+    assert.equal(diff, b.money[0] - b.money[1], `${label}: starting net worth diff equals money diff`);
+    assert.deepEqual(b.nwHist, [diff, diff, diff, diff, diff, diff], `${label}: balanced nwHist`);
+    const sum = summarizeBoard(b);
+    assert.equal(sum.sides[0].reinfValue, 2, `${label}: yellow starting reinfValue`);
+    assert.equal(sum.sides[1].reinfValue, 2, `${label}: blue starting reinfValue`);
+    assert.equal(sum.netWorthDiff, diff, `${label}: summary netWorthDiff matches nwHist`);
+    const rt = decodeBoard(encodeBoard(b));
+    assert.deepEqual(rt.reinforcements, expectedReinf, `${label}: wire round-trip reinforcements`);
+    assert.deepEqual(rt.nwHist, b.nwHist, `${label}: wire round-trip nwHist`);
+  };
+
+  for (const n of [7, 10] as const) {
+    checkOpening(initialBoard(n), `initialBoard(${n}) default bid`);
+    checkOpening(initialBoard(n, { bid: 0 }), `initialBoard(${n}) bid=0`);
+    checkOpening(initialBoard(n, { bid: 5 }), `initialBoard(${n}) bid=5`);
+    checkOpening(initialBoard(n, { bid: -4 }), `initialBoard(${n}) bid=-4`);
+  }
+
+  for (const preset of STANDARD_MAPS_10) {
+    checkOpening(initialStandardMapBoard(10, preset.id), `initialStandardMapBoard(${preset.id})`);
+  }
+  checkOpening(initialStandardMapBoard(10, "midnight_lake", { bid: -3 }), "initialStandardMapBoard(midnight_lake, bid=-3)");
+
+  for (const n of [7, 10] as const) {
+    const spec = getBoardSpec(n);
+    const { graveyardMask, waterMask } = generateRandomMap(spec, true, mulberry32(1234 + n));
+    checkOpening(initialBoard(spec, { graveyardMask, waterMask }), `generateRandomMap(${n}) + initialBoard`);
+    checkOpening(initialRandomMapBoard(n, { withWater: true, rng: mulberry32(5678 + n) }), `initialRandomMapBoard(${n}, water)`);
+    checkOpening(initialRandomMapBoard(n, { withWater: false, rng: mulberry32(9012 + n), bid: -2 }), `initialRandomMapBoard(${n}, noWater, bid=-2)`);
+  }
+});
+
+test("applyMoveLocal: Buy legal in PHASE_ATTACK, PHASE_SPAWN, and Turn 0; Spawn locked on Turn 0 and PHASE_ATTACK", () => {
+  // Turn 0 default bid ($0 for Yellow): Buy rejected (unaffordable), Spawn rejected even with starting +1 Zombie.
+  const t0Default = initialBoard(10);
+  const ySpawns0 = spawnCells(t0Default, 0, Z);
+  assert.ok(ySpawns0.length > 0);
+  assert.equal(applyMoveLocal(t0Default, new Uint8Array([2, Z])), null, "unaffordable Buy rejected on Turn 0");
+  assert.equal(applyMoveLocal(t0Default, new Uint8Array([3, Z, ySpawns0[0]])), null, "Spawn rejected on Turn 0 PHASE_ATTACK");
+  // Even on a synthetic Turn 0 PHASE_SPAWN board, Spawn stays locked.
+  const t0SynthSpawn: DecodedBoard = { ...t0Default, phase: PHASE_SPAWN };
+  assert.equal(applyMoveLocal(t0SynthSpawn, new Uint8Array([3, Z, ySpawns0[0]])), null, "Spawn rejected on Turn 0 even in PHASE_SPAWN");
+
+  // Turn 0 negative bid ($4 for Yellow): Buy legal in PHASE_ATTACK on Turn 0, Spawn still locked.
+  const t0Bid = initialBoard(10, { bid: -4 });
+  assert.equal(t0Bid.turn, 0);
+  assert.equal(t0Bid.phase, PHASE_ATTACK);
+  assert.equal(t0Bid.money[0], 4);
+  const bought1 = must(applyMoveLocal(t0Bid, new Uint8Array([2, Z])));
+  assert.equal(bought1.turn, 0);
+  assert.equal(bought1.phase, PHASE_ATTACK);
+  assert.equal(bought1.money[0], 2);
+  assert.equal(bought1.reinforcements[0][BUYABLE.indexOf(Z)], 2, "starting 1 + bought 1");
+  assert.equal(netWorth(bought1, 0), netWorth(t0Bid, 0));
+  assert.equal(applyMoveLocal(bought1, new Uint8Array([2, W])), null, "Warg ($3) unaffordable with $2");
+  assert.equal(applyMoveLocal(bought1, new Uint8Array([2, NEC])), null, "Necromancer is not buyable");
+  assert.equal(applyMoveLocal(bought1, new Uint8Array([3, Z, ySpawns0[0]])), null, "Spawn still locked on Turn 0 after Buy");
+
+  const bought2 = must(applyMoveLocal(bought1, new Uint8Array([2, Z])));
+  assert.equal(bought2.money[0], 0);
+  assert.equal(bought2.reinforcements[0][BUYABLE.indexOf(Z)], 3);
+
+  // EndPhase on Turn 0 skips PHASE_SPAWN and hands off to Blue on Turn 1.
+  const t1Blue = must(applyMoveLocal(bought2, new Uint8Array([4])));
+  assert.equal(t1Blue.turn, 1);
+  assert.equal(t1Blue.side, 1);
+  assert.equal(t1Blue.phase, PHASE_ATTACK);
+  assert.equal(t1Blue.money[0], 3, "Yellow receives base income at end of Turn 0");
+  assert.equal(t1Blue.reinforcements[0][BUYABLE.indexOf(Z)], 3, "Yellow keeps starting + Turn 0 bought zombies");
+  assert.equal(t1Blue.reinforcements[1][BUYABLE.indexOf(Z)], 1, "Blue has starting +1 zombie");
+
+  // Turn 1 Blue: Spawn rejected in PHASE_ATTACK; after EndPhase -> PHASE_SPAWN, Blue spawns starting +1 Zombie for free.
+  const bSpawns1 = spawnCells(t1Blue, 1, Z);
+  assert.ok(bSpawns1.length > 0);
+  assert.equal(applyMoveLocal(t1Blue, new Uint8Array([3, Z, bSpawns1[0]])), null, "Blue cannot spawn in PHASE_ATTACK");
+  const t1BlueSpawn = must(applyMoveLocal(t1Blue, new Uint8Array([4])));
+  assert.equal(t1BlueSpawn.phase, PHASE_SPAWN);
+  assert.equal(t1BlueSpawn.side, 1);
+  const t1BluePlaced = must(applyMoveLocal(t1BlueSpawn, new Uint8Array([3, Z, bSpawns1[0]])));
+  assert.equal(t1BluePlaced.reinforcements[1][BUYABLE.indexOf(Z)], 0, "starting zombie reinforcement consumed");
+  assert.equal(t1BluePlaced.cells[bSpawns1[0]], encodeCell(1, Z));
+  assert.equal(t1BluePlaced.pstate[bSpawns1[0]], EXHAUSTED);
+
+  // Turn 2: Buy works in BOTH PHASE_ATTACK and PHASE_SPAWN, Spawn only in PHASE_SPAWN.
+  const t2 = mk(10, [["c2", 0, NEC], ["h7", 1, NEC]], { money: [6, 0], turn: 2, phase: PHASE_ATTACK });
+  const c10 = (s: string) => getBoardSpec(10).parseCell(s)!;
+  const t2AtkBuy = must(applyMoveLocal(t2, new Uint8Array([2, K]))); // Skeleton $4 in PHASE_ATTACK
+  assert.equal(t2AtkBuy.money[0], 2);
+  assert.equal(t2AtkBuy.reinforcements[0][BUYABLE.indexOf(K)], 1);
+  assert.equal(t2AtkBuy.phase, PHASE_ATTACK);
+  assert.equal(applyMoveLocal(t2AtkBuy, new Uint8Array([3, K, c10("c3")])), null, "Spawn rejected in PHASE_ATTACK");
+  const t2SpawnPhase = must(applyMoveLocal(t2AtkBuy, new Uint8Array([4])));
+  assert.equal(t2SpawnPhase.phase, PHASE_SPAWN);
+  const t2SpawnBuy = must(applyMoveLocal(t2SpawnPhase, new Uint8Array([2, Z]))); // Zombie $2 in PHASE_SPAWN
+  assert.equal(t2SpawnBuy.money[0], 0);
+  assert.equal(t2SpawnBuy.reinforcements[0][BUYABLE.indexOf(Z)], 1);
+  const t2Spawned = must(applyMoveLocal(t2SpawnBuy, new Uint8Array([3, K, c10("c3")])));
+  assert.equal(t2Spawned.cells[c10("c3")], encodeCell(0, K));
+  assert.equal(t2Spawned.reinforcements[0][BUYABLE.indexOf(K)], 0);
 });
 
 test("replayMovesLocal + removeUnitActionFromTurn: instant right-click takeback with dependencies & rapid multi-undo", () => {

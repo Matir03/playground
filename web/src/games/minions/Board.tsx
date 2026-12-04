@@ -1369,10 +1369,10 @@ export function MinionsBoard({
       const h = await ensureAt(parentId);
       if (!h || staleGame(gseq, null)) return;
       let cur = st;
-      // Commit any valid staged spawn ops before closing out the turn.
+      // Commit any valid staged buy/spawn ops before closing out the turn.
       const stagedPayloads = ((): Uint8Array[] => {
         const dec = safeDecode(st);
-        if (!dec || dec.phase !== PHASE_ATTACK || dec.turn === 0) return [];
+        if (!dec || dec.phase !== PHASE_ATTACK) return [];
         return applyStagedSpawns(dec, stagedSpawnsRef.current).applied.map((op) =>
           op.kind === "buy" ? new Uint8Array([2, op.unit]) : new Uint8Array([3, op.unit, op.cell]),
         );
@@ -1383,8 +1383,12 @@ export function MinionsBoard({
       const seq: Uint8Array[] = [];
       if (cur.outcome === Outcome.IN_PROGRESS && turnInfo(cur).side === side0) {
         const dec = safeDecode(cur);
-        if (dec && dec.phase === PHASE_ATTACK && dec.turn >= 1) {
-          seq.push(new Uint8Array([4]), ...stagedPayloads, new Uint8Array([4]));
+        if (dec && dec.phase === PHASE_ATTACK) {
+          if (dec.turn >= 1) {
+            seq.push(new Uint8Array([4]), ...stagedPayloads, new Uint8Array([4]));
+          } else {
+            seq.push(...stagedPayloads, new Uint8Array([4]));
+          }
         } else {
           seq.push(new Uint8Array([4]));
         }
@@ -1424,14 +1428,14 @@ export function MinionsBoard({
   /** Whether the position on the board is still being played. */
   const boardLive = compose ? compose.state.outcome === Outcome.IN_PROGRESS : inProgress;
   /** Implicit-phase commit-space staging is active while the human (or compose)
-   *  is in attack phase on turn >= 1: buys and spawns stage on top of the live
-   *  attack-phase board and commit atomically on `End turn`. */
+   *  is in attack phase: buys stage on any turn (including turn 0 when Yellow
+   *  has gold from a negative bid), spawns stage on turn >= 1, and all staged
+   *  ops commit atomically on `End turn`. */
   const implicitPhase =
     !!baseD &&
     boardLive &&
     baseD.winner === 0 &&
     baseD.phase === PHASE_ATTACK &&
-    baseD.turn >= 1 &&
     (compose ? true : !walk && !!state && seatOf(state) === "human");
 
   const stageKey = compose
@@ -1753,7 +1757,6 @@ export function MinionsBoard({
       st?.outcome === Outcome.IN_PROGRESS &&
       liveBaseD.winner === 0 &&
       liveBaseD.phase === PHASE_ATTACK &&
-      liveBaseD.turn >= 1 &&
       !walk &&
       seatOf(st) === "human";
     const ops = stagedSpawnsRef.current;
@@ -2053,16 +2056,19 @@ export function MinionsBoard({
     return false;
   });
 
-  /** End the whole turn: transitions attack -> spawn, commits all valid staged
-   *  buy/spawn ops in order, and ends the spawn phase atomically. */
+  /** End the whole turn: on turn >= 1 transitions attack -> spawn, commits all
+   *  valid staged buy/spawn ops in order, and ends the spawn phase atomically;
+   *  on turn 0 commits any staged buys before ending the turn directly. */
   const endPhase = useStableCallback(async () => {
     if (!canAct || !baseD) return;
     if (compose) {
       const c0 = composeRef.current;
       if (!c0 || busyRef.current) return;
       const seq: Uint8Array[] =
-        baseD.phase === PHASE_ATTACK && baseD.turn >= 1
-          ? [new Uint8Array([4]), ...stagedPreview.applied.map(opToBytes), new Uint8Array([4])]
+        baseD.phase === PHASE_ATTACK
+          ? baseD.turn >= 1
+            ? [new Uint8Array([4]), ...stagedPreview.applied.map(opToBytes), new Uint8Array([4])]
+            : [...stagedPreview.applied.map(opToBytes), new Uint8Array([4])]
           : [new Uint8Array([4])];
       setStagedSpawns([]);
       setUndoKinds([]);
@@ -2098,7 +2104,7 @@ export function MinionsBoard({
       }
       return;
     }
-    if (baseD.turn === 0 || baseD.phase !== PHASE_ATTACK) {
+    if (baseD.phase !== PHASE_ATTACK) {
       setStagedSpawns([]);
       setUndoKinds([]);
       setRedoStack([]);
@@ -2112,7 +2118,10 @@ export function MinionsBoard({
     let parentId = h0.current;
     let gen = navGen.current;
     const gseq = gameSeq.current;
-    const seq: Uint8Array[] = [new Uint8Array([4]), ...stagedPreview.applied.map(opToBytes), new Uint8Array([4])];
+    const seq: Uint8Array[] =
+      baseD.turn >= 1
+        ? [new Uint8Array([4]), ...stagedPreview.applied.map(opToBytes), new Uint8Array([4])]
+        : [...stagedPreview.applied.map(opToBytes), new Uint8Array([4])];
     setStagedSpawns([]);
     setUndoKinds([]);
     setRedoStack([]);
@@ -2149,15 +2158,15 @@ export function MinionsBoard({
 
   const buy = (u: number) => {
     if (suppressClickRef.current) return;
-    if (!canAct || !d || !baseD || d.turn === 0) return;
+    if (!canAct || !d || !baseD) return;
+    if (d.money[d.side] < UNITS[u].cost) return;
     if (implicitPhase) {
-      if (d.money[d.side] < UNITS[u].cost) return;
       setRedoStack([]);
       setStagedSpawns((prev) => [...prev, { kind: "buy", unit: u }]);
       setUndoKinds((prev) => [...prev, "staged"]);
       setSelected(null);
       leaveRing();
-      setSpawnUnit(u);
+      if (d.turn >= 1) setSpawnUnit(u);
       return;
     }
     act(new Uint8Array([2, u]));
@@ -2167,7 +2176,7 @@ export function MinionsBoard({
    *  that unit (and any dependent staged spawn if reinforcements would go < 0). */
   const unbuy = useCallback(
     (u: number) => {
-      if (!canAct || !implicitPhase || !baseD || baseD.turn === 0) return;
+      if (!canAct || !implicitPhase || !baseD) return;
       const ops = stagedSpawnsRef.current;
       let buyIdx = -1;
       for (let k = ops.length - 1; k >= 0; k--) {
@@ -2457,7 +2466,7 @@ export function MinionsBoard({
     }
     const liveBaseD = safeDecode(liveState);
     if (!liveBaseD || liveBaseD.winner !== 0) return false;
-    const liveImplicit = liveBaseD.phase === PHASE_ATTACK && liveBaseD.turn >= 1;
+    const liveImplicit = liveBaseD.phase === PHASE_ATTACK;
 
     // 1. Staged spawn on this hex: unstage cleanly back into reinforcements.
     if (liveImplicit && stagedSpawnsRef.current.length > 0 && applyStagedSpawns(liveBaseD, stagedSpawnsRef.current).stagedCells.has(i)) {
@@ -3182,8 +3191,12 @@ export function MinionsBoard({
                 <div className="turn-card-shop">
                   <div className="turn-card-shop-header">
                     <span style={{ fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.04em" }}>Buy &amp; spawn</span>
-                    {d.turn === 0 ? (
-                      <span title="Buying and spawning are unavailable on turn 0">turn 0</span>
+                    {d.turn === 0 && stagedPreview.applied.length > 0 ? (
+                      <span style={{ color: "var(--ok)" }} title="Spawning unlocks on turn 1 · right-click a shop row to unbuy">
+                        no spawn t0 · {stagedPreview.applied.length} staged
+                      </span>
+                    ) : d.turn === 0 ? (
+                      <span title="Spawning is unavailable on turn 0 (buying is allowed whenever you have gold)">no spawn t0</span>
                     ) : stagedPreview.applied.length > 0 ? (
                       <span style={{ color: "var(--ok)" }} title="Right-click a shop row to unbuy">
                         {stagedPreview.applied.length} staged
@@ -3193,7 +3206,7 @@ export function MinionsBoard({
                   {BUYABLE.map((u) => {
                     const def = UNITS[u];
                     const held = d.reinforcements[me][slotOf(u)] ?? 0;
-                    const affordable = d.turn >= 1 && d.money[me] >= def.cost;
+                    const affordable = d.money[me] >= def.cost;
                     const stagedBuys = stagedBuyCounts.get(u) ?? 0;
                     const canRightClickUnbuy = canAct && implicitPhase && stagedBuys > 0;
                     const buyClickable = canAct && affordable;
@@ -3231,7 +3244,7 @@ export function MinionsBoard({
                           aria-disabled={!buyClickable ? true : undefined}
                           title={
                             d.turn === 0
-                              ? "No buying on turn 0"
+                              ? `Buy ${def.name} into reinforcements for $${def.cost} (spawning unlocks on turn 1)${canRightClickUnbuy ? ` · right-click to unbuy (${stagedBuys} staged)` : ""}`
                               : `Buy ${def.name} for $${def.cost} (or drag onto a spawn hex)${canRightClickUnbuy ? ` · right-click to unbuy (${stagedBuys} staged)` : ""}`
                           }
                         >
@@ -3264,7 +3277,9 @@ export function MinionsBoard({
                               ? `Click to select ${def.name} or drag onto a green spawn hex${canRightClickUnbuy ? ` · right-click to unbuy (${stagedBuys} staged)` : ""}`
                               : canRightClickUnbuy
                                 ? `Right-click to unbuy staged ${def.name} (${stagedBuys} staged)`
-                                : `${def.name} · ${def.damage}/${def.defense} spd ${def.speed}`
+                                : d.turn === 0 && held > 0
+                                  ? `${def.name} ×${held} in reinforcements (spawning unlocks on turn 1)`
+                                  : `${def.name} · ${def.damage}/${def.defense} spd ${def.speed}`
                           }
                         >
                           <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>

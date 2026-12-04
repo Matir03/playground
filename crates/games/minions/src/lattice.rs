@@ -13930,7 +13930,7 @@ pub(crate) mod tests {
                                 );
                                 for (&k, w) in o_nc.iter().zip(&w_nc) {
                                     assert!(
-                                        attack_part_fast(&st.base, w).is_some(),
+                                        turn_actions(&st.base, w).is_ok(),
                                         "noncombat_move_options witness unrealizable on game {g} cell {c} k {k}"
                                     );
                                     checked_nc_cands += 1;
