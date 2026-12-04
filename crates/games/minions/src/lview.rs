@@ -492,7 +492,7 @@ fn scalars_with_board<const V2: bool>(
             sc[2 + side * 5 + slot] = f32::from(n);
         }
     }
-    sc[12] = MAX_TURNS.saturating_sub(base.turn) as f32 / 30.0;
+    sc[12] = f32::from(base.turns_left().min(MAX_TURNS)) / f32::from(MAX_TURNS);
     if V2 {
         match board {
             Some((board_nw, base_my_bb, base_opp_bb, base_my_necro, base_opp_necro, false)) => {
@@ -875,7 +875,7 @@ fn post_only_scalars<const V2: bool>(
             sc[2 + side * 5 + slot] = f32::from(n);
         }
     }
-    sc[12] = MAX_TURNS.saturating_sub(s.base.turn) as f32 / 30.0;
+    sc[12] = f32::from(s.base.turns_left().min(MAX_TURNS)) / f32::from(MAX_TURNS);
     if V2 {
         let mut nw = [i32::from(p.money[0]), i32::from(p.money[1])];
         for side in 0..2 {
@@ -1095,7 +1095,7 @@ mod tests {
                 sc[2 + side * 5 + slot] = f32::from(n);
             }
         }
-        sc[12] = MAX_TURNS.saturating_sub(s.base.turn) as f32 / 30.0;
+        sc[12] = f32::from(s.base.turns_left().min(MAX_TURNS)) / f32::from(MAX_TURNS);
         if let (Stage::Spawns, Some(p)) = (s.stage, s.post.as_ref()) {
             sc[0] = f32::from(p.money[0]) / 10.0;
             sc[1] = f32::from(p.money[1]) / 10.0;
@@ -1471,7 +1471,7 @@ mod tests {
                 sc[2 + side * 5 + slot] = f32::from(n);
             }
         }
-        sc[12] = MAX_TURNS.saturating_sub(base.turn) as f32 / 30.0;
+        sc[12] = f32::from(base.turns_left().min(MAX_TURNS)) / f32::from(MAX_TURNS);
         if v2 {
             let mut nw = [i32::from(money[0]), i32::from(money[1])];
             for side in 0..2 {

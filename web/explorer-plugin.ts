@@ -174,9 +174,20 @@ function summary(g: Game, i: number) {
   const mean = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
   const top = (t: Game) => t.cands.reduce((a: Game, b: Game) => (b.n > a.n ? b : a));
 
-  const posLen = turns[0]?.pos?.length;
+  const posHex: string | undefined = turns[0]?.pos;
+  const posLen = posHex?.length;
   const board_n: 7 | 10 | null =
-    posLen === 266 || posLen === 330 ? 7 : posLen === 470 || posLen === 534 ? 10 : null;
+    posLen === 266 || posLen === 330 || posLen === 334
+      ? 7
+      : posLen === 470 || posLen === 534 || posLen === 538
+        ? 10
+        : null;
+  let turn_cap = 30;
+  if (posHex && (posLen === 334 || posLen === 538)) {
+    const lo = parseInt(posHex.slice(-4, -2), 16);
+    const hi = parseInt(posHex.slice(-2), 16);
+    if (Number.isFinite(lo) && Number.isFinite(hi)) turn_cap = lo | (hi << 8);
+  }
 
   const playedQs: number[] = [];
   let refutedFav = 0;
@@ -208,6 +219,7 @@ function summary(g: Game, i: number) {
     a_first: g.a_first,
     pair: g.pair,
     board_n,
+    turn_cap,
     start_turn: turns[0]?.turn ?? null,
     final_turn: g.final_turn ?? null,
     n_turns: turns.length,

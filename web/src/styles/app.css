@@ -341,6 +341,36 @@ pre,
   cursor: not-allowed;
 }
 
+.turn-cap-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.turn-cap-picker select {
+  font-size: 0.75rem;
+  font-weight: 500;
+  padding: 0.17rem 0.34rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.turn-cap-picker select:hover:not(:disabled) {
+  border-color: #465063;
+  background: #2b3342;
+}
+
+.turn-cap-picker select:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .minions-workspace {
   display: grid;
   column-gap: 0;

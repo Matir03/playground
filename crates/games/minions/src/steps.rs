@@ -44,8 +44,8 @@ use crate::assign::{self, hall_violated, Attacker, Target};
 use crate::bitboard::{self, bit, cells, dilate, has, reachable, Bb, FULL};
 use crate::clock::Tick;
 use crate::game::{
-    byte_mask, Minions, MinionsMove, MinionsState, ADJ_WINDOW, MAX_CYCLE, MOVED, PHASE_ATTACK,
-    PHASE_SPAWN,
+    byte_mask, Minions, MinionsMove, MinionsState, ADJ_WINDOW, MAX_CYCLE, MAX_TURNS, MOVED,
+    PHASE_ATTACK, PHASE_SPAWN,
 };
 use crate::lattice::{flip_applies, flip_arm};
 use crate::legal::{self, disprove_spec, eager as legal_eager};
@@ -133,6 +133,9 @@ pub struct StepState {
     pub base: std::sync::Arc<TurnBase>,
     /// Whether `base` is the real position rotated (the real mover is side 1).
     pub flipped: bool,
+    /// Turn counter of the search root (used ONLY in [`Self::terminal_value`] so no-cap
+    /// searches and `turns_left > MAX_TURNS` tiebreaks measure depth from the current root).
+    pub root_turn: u16,
     pub spec: TurnSpec,
     pub enemies: crate::arena::CellList,
     pub friends: crate::arena::CellList,
@@ -252,7 +255,7 @@ impl View {
                 scalars[2 + side * 5 + slot] = b.reinforcements[side][slot] as f32;
             }
         }
-        scalars[12] = crate::game::MAX_TURNS.saturating_sub(b.turn) as f32 / 30.0;
+        scalars[12] = f32::from(b.turns_left().min(MAX_TURNS)) / f32::from(MAX_TURNS);
         scalars[13] = (self.stage == Stage::Fates) as u8 as f32;
         scalars[14] = (self.stage == Stage::Moves) as u8 as f32;
         scalars[15] = (self.stage == Stage::Spawns) as u8 as f32;
@@ -352,7 +355,8 @@ impl StepState {
     pub fn begin_after(real: &MinionsState, salt: u64, done: TurnSpec) -> Self {
         let flipped = real.side == 1;
         let base = real.canonical();
-        Self::begin_canonical(base, flipped, None, salt, done)
+        let root_turn = base.turn;
+        Self::begin_canonical(base, flipped, None, salt, done, root_turn)
     }
 
     /// Like [`Self::begin_after`], taking an already-canonical `base` (`side == 0`)
@@ -364,10 +368,12 @@ impl StepState {
         base_key: Option<u128>,
         salt: u64,
         done: TurnSpec,
+        root_turn: u16,
     ) -> Self {
         let mut s = Self {
             base: Arc::new(TurnBase { state: base, done }),
             flipped,
+            root_turn,
             spec: TurnSpec::empty(),
             enemies: CellList::new(),
             friends: CellList::new(),
@@ -478,7 +484,8 @@ impl StepState {
         let flipped = (next.side == 1) ^ self.flipped;
         let base = if next.side == 1 { next.rotated() } else { next };
         let done = self.spec;
-        *self = StepState::begin_canonical(base, flipped, None, self.salt, done);
+        let root_turn = self.root_turn;
+        *self = StepState::begin_canonical(base, flipped, None, self.salt, done, root_turn);
     }
 
     /// Realize the fates and moves. On success moves to `Spawns` (or on to the
@@ -511,8 +518,21 @@ impl StepState {
     /// turn `t` is worth `0.5 + 0.5 * (1 - DEPTH_LAMBDA * t / MAX_TURNS)`, a
     /// loss the mirror image, a draw 0.5.
     pub fn terminal_value(&self) -> f32 {
-        let t = f32::from(self.base.turn.min(crate::game::MAX_TURNS));
-        let margin = 0.5 * (1.0 - DEPTH_LAMBDA * t / f32::from(crate::game::MAX_TURNS));
+        let margin = if self.base.turn_cap == 0 {
+            let d = self.base.turn.saturating_sub(self.root_turn).min(MAX_TURNS);
+            let elapsed_frac = f32::from(d) / f32::from(MAX_TURNS);
+            0.5 * (1.0 - DEPTH_LAMBDA * elapsed_frac)
+        } else {
+            let rem = self.base.turns_left();
+            let elapsed_frac =
+                f32::from(MAX_TURNS.saturating_sub(rem.min(MAX_TURNS))) / f32::from(MAX_TURNS);
+            let tiebreak = if rem > MAX_TURNS {
+                1e-4 * f32::from(self.base.turn.saturating_sub(self.root_turn).min(MAX_TURNS))
+            } else {
+                0.0
+            };
+            (0.5 * (1.0 - DEPTH_LAMBDA * elapsed_frac) - tiebreak).max(0.25)
+        };
         0.5 + margin * f32::from(self.terminal_outcome())
     }
 
@@ -984,6 +1004,7 @@ impl StepState {
         StepState {
             base: self.base.clone(),
             flipped: self.flipped,
+            root_turn: self.root_turn,
             spec: self.spec,
             enemies: self.enemies.clone(),
             friends: self.friends.clone(),
@@ -1231,6 +1252,7 @@ impl StepState {
         let StepState {
             base: _,
             flipped: _,
+            root_turn: _,
             spec: _,
             enemies: _,
             friends: _,
@@ -1251,6 +1273,7 @@ impl StepState {
         unsafe {
             addr_of_mut!((*p).base).write(self.base.clone());
             addr_of_mut!((*p).flipped).write(self.flipped);
+            addr_of_mut!((*p).root_turn).write(self.root_turn);
             addr_of_mut!((*p).spec).write(self.spec);
             addr_of_mut!((*p).enemies).write(self.enemies);
             addr_of_mut!((*p).friends).write(self.friends);
@@ -1273,6 +1296,7 @@ impl StepState {
         StepState {
             base: self.base.clone(),
             flipped: self.flipped,
+            root_turn: self.root_turn,
             spec: self.spec,
             enemies: self.enemies.clone(),
             friends: self.friends.clone(),
@@ -1328,7 +1352,9 @@ impl StepState {
                         if post.winner != 0 {
                             let real = if self.flipped { post.rotated() } else { post };
                             let done = self.witness;
+                            let root_turn = self.root_turn;
                             *self = StepState::begin_after(&real, self.salt, done);
+                            self.root_turn = root_turn;
                         }
                     }
                 }
@@ -8841,5 +8867,127 @@ mod water_tests {
         let (leg_base, _, _, _, _, _, _) = decode_query(&encoded[..LEGACY_QUERY_BYTES]);
         assert_eq!(leg_base.graveyards, DEFAULT_GRAVEYARD_BB);
         assert_eq!(leg_base.water, 0);
+    }
+}
+
+#[cfg(test)]
+mod turn_cap_steps_tests {
+    use super::{Stage, StepState, DEPTH_LAMBDA, MAX_ACTIVE, N_SCALARS};
+    use crate::bfs::{MaterialEval, Params, Tree};
+    use crate::game::{MinionsState, MAX_TURNS};
+    use crate::lattice::tests::HashLatticeEval;
+    use crate::lview::node_features_ver;
+    use crate::tier1::{T1Params, Tier1};
+
+    #[test]
+    fn sc12_and_terminal_value_for_uncapped_and_higher_caps() {
+        // 1. No-cap (turn_cap == 0): sc[12] == 1.0 at ALL turns across both View and lview.
+        for turn in [0u16, 15, 30, 50, 80] {
+            let mut ms = MinionsState::with_bid(3).with_turn_cap(0);
+            ms.turn = turn;
+            let st = StepState::begin(&ms, 7);
+            assert_eq!(st.root_turn, turn);
+
+            let mut act = Vec::with_capacity(MAX_ACTIVE);
+            let mut sc_view = [0f32; N_SCALARS];
+            st.view().features(&mut act, &mut sc_view);
+            assert_eq!(sc_view[12], 1.0, "View sc[12] must stay 1.0 at turn {turn} when cap=0");
+
+            let mut sc_lv = [0f32; N_SCALARS];
+            act.clear();
+            node_features_ver(&st, true, &mut act, &mut sc_lv);
+            assert_eq!(sc_lv[12], 1.0, "lview sc[12] must stay 1.0 at turn {turn} when cap=0");
+        }
+
+        // 2. No-cap terminal_value(): immediate win at Turn 80 scores ~1.0, mate-in-1 > mate-in-3!
+        let make_win = |turn: u16, root_turn: u16, turn_cap: u16| -> f32 {
+            let mut ms = MinionsState::with_bid(3).with_turn_cap(turn_cap);
+            ms.turn = turn;
+            ms.winner = 1; // side 0 wins
+            let mut st = StepState::begin(&ms, 11);
+            st.root_turn = root_turn;
+            assert_eq!(st.stage, Stage::Terminal);
+            st.terminal_value()
+        };
+        let v_t80_d0 = make_win(80, 80, 0);
+        let v_t80_d1 = make_win(81, 80, 0);
+        let v_t80_d3 = make_win(83, 80, 0);
+        assert!((v_t80_d0 - 1.0).abs() < 1e-6);
+        assert!(v_t80_d1 > 0.99 && v_t80_d1 < 1.0);
+        assert!(v_t80_d1 > v_t80_d3, "mate-in-1 ({v_t80_d1}) must beat mate-in-3 ({v_t80_d3}) at turn 80");
+
+        // 3. Capped (cap=30): bit-exact with old formula across turns 0..=30.
+        for t in 0..=MAX_TURNS {
+            let got = make_win(t, 0, MAX_TURNS);
+            let expected = 0.5 + 0.5 * (1.0 - DEPTH_LAMBDA * f32::from(t) / f32::from(MAX_TURNS));
+            assert_eq!(got.to_bits(), expected.to_bits(), "bit-exact cap=30 mismatch at turn {t}");
+        }
+
+        // 4. Capped (cap=40/50 & opening-invariant turn=4, turn_cap=44):
+        //    - sc[12] clamps turns_left > 30 to 1.0.
+        //    - H=30 terminal_value consistency: rem=5 gives identical value across cap 30/40/50.
+        //    - rem > 30 tiebreak orders mate-in-1 > mate-in-3.
+        let mut open44 = MinionsState::with_bid(3).with_turn_cap(44);
+        open44.turn = 4;
+        let st44 = StepState::begin(&open44, 13);
+        let mut act = Vec::new();
+        let mut sc = [0f32; N_SCALARS];
+        node_features_ver(&st44, true, &mut act, &mut sc);
+        assert_eq!(sc[12], 1.0, "turns_left=40 must clamp sc[12] to 1.0");
+
+        let v_rem5_c30 = make_win(25, 20, 30);
+        let v_rem5_c40 = make_win(35, 30, 40);
+        let v_rem5_c50 = make_win(45, 40, 50);
+        assert_eq!(v_rem5_c30.to_bits(), v_rem5_c40.to_bits());
+        assert_eq!(v_rem5_c30.to_bits(), v_rem5_c50.to_bits());
+
+        let v_early_m1 = make_win(11, 10, 50);
+        let v_early_m3 = make_win(13, 10, 50);
+        assert!(v_early_m1 > v_early_m3 && v_early_m1 > 0.999);
+    }
+
+    #[test]
+    fn reroot_advances_root_turn_in_bfs_tree_and_tier1() {
+        // Build an uncapped state at turn 50 and advance one turn so child has turn 51, root_turn 50.
+        let mut ms = MinionsState::with_bid(3).with_turn_cap(0);
+        ms.turn = 50;
+        let root = StepState::begin(&ms, 19);
+        assert_eq!(root.root_turn, 50);
+
+        // 1. bfs::Tree::reroot advances root_turn on the new root and kept subtree.
+        let eval = MaterialEval;
+        let mut tree = Tree::new(root.clone(), Params::default(), &eval).expect("bfs tree");
+        let mut next_turn_node = None;
+        for _ in 0..64 {
+            tree.iterate(&eval).expect("bfs iterate");
+            for i in 1..tree.nodes.len() as u32 {
+                let st = tree.state_of(i);
+                if st.base.turn == 51 {
+                    next_turn_node = Some(i);
+                    break;
+                }
+            }
+            if next_turn_node.is_some() {
+                break;
+            }
+        }
+        let n = next_turn_node.expect("expected next-turn node in bfs tree");
+        assert_eq!(tree.state_of(n).root_turn, 50);
+        let rerooted = tree.reroot(n);
+        assert_eq!(rerooted.root.base.turn, 51);
+        assert_eq!(rerooted.root.root_turn, 51);
+
+        // 2. Tier1::reroot advances root_turn on the new root and surviving subtree/lattice.
+        let mut t1 = Tier1::new(root, T1Params::default());
+        t1.run(&HashLatticeEval, 6).expect("tier1 run");
+        let pick = t1.nodes[0].children[0];
+        assert_eq!(t1.nodes[pick as usize].state.base.turn, 51);
+        assert_eq!(t1.nodes[pick as usize].state.root_turn, 50);
+        t1.reroot(pick);
+        assert_eq!(t1.nodes[0].state.base.turn, 51);
+        assert_eq!(t1.nodes[0].state.root_turn, 51);
+        if let Some(lat) = t1.nodes[0].lattice.as_ref() {
+            assert_eq!(lat.start.root_turn, 51);
+        }
     }
 }

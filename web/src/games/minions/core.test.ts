@@ -12,14 +12,17 @@ import {
   type BoardSize,
   type DecodedBoard,
   EXHAUSTED,
+  MAX_TURNS,
   MOVED,
   PHASE_ATTACK,
   PHASE_SPAWN,
   STANDARD_MAPS_10,
   STATE_BYTES_10,
   STATE_BYTES_10_LEGACY,
+  STATE_BYTES_10_V2,
   STATE_BYTES_7,
   STATE_BYTES_7_LEGACY,
+  STATE_BYTES_7_V2,
   applyMoveLocal,
   applyStagedSpawns,
   attackTargets,
@@ -68,6 +71,7 @@ import {
   threatCells,
   tryDecodeBoard,
   unitCouldAttack,
+  v2StateBytes,
 } from "./boardModel";
 import { diffPositions } from "./diff";
 import { marksOf, parseTurnBreakdown, stripLabelSuffix, varCellOf } from "./turnLabels";
@@ -120,6 +124,7 @@ function mk(
     turn: 3,
     ply: 0,
     winner: 0,
+    turnCap: MAX_TURNS,
     graveyardMask: spec.defaultGraveyardMask,
     waterMask: 0n,
     isGraveyard: spec.defaultIsGraveyard,
@@ -177,17 +182,25 @@ test("hexToBytes / bytesToHex", () => {
 test("state sizes and detectBoardSize", () => {
   assert.equal(legacyStateBytes(7), STATE_BYTES_7_LEGACY);
   assert.equal(legacyStateBytes(10), STATE_BYTES_10_LEGACY);
+  assert.equal(v2StateBytes(7), STATE_BYTES_7_V2);
+  assert.equal(v2StateBytes(10), STATE_BYTES_10_V2);
   assert.equal(stateBytes(7), STATE_BYTES_7);
   assert.equal(stateBytes(10), STATE_BYTES_10);
   assert.equal(STATE_BYTES_7_LEGACY, 133);
   assert.equal(STATE_BYTES_10_LEGACY, 235);
-  assert.equal(STATE_BYTES_7, 165);
-  assert.equal(STATE_BYTES_10, 267);
+  assert.equal(STATE_BYTES_7_V2, 165);
+  assert.equal(STATE_BYTES_10_V2, 267);
+  assert.equal(STATE_BYTES_7, 167);
+  assert.equal(STATE_BYTES_10, 269);
   assert.equal(detectBoardSize(133), 7);
   assert.equal(detectBoardSize(165), 7);
+  assert.equal(detectBoardSize(167), 7);
   assert.equal(detectBoardSize(235), 10);
   assert.equal(detectBoardSize(267), 10);
+  assert.equal(detectBoardSize(269), 10);
   assert.equal(detectBoardSize(134), null);
+  assert.equal(detectBoardSize(166), null);
+  assert.equal(detectBoardSize(268), null);
 });
 
 // ── spec ────────────────────────────────────────────────────────────────────
@@ -201,7 +214,8 @@ test("getBoardSpec 7x7", () => {
   assert.equal(s.defaultIsGraveyard.filter(Boolean).length, 6);
   assert.ok(s.defaultIsGraveyard[s.cellIdx(1, 4)]);
   assert.equal(s.legacyStateBytes, 133);
-  assert.equal(s.stateBytes, 165);
+  assert.equal(s.v2StateBytes, 165);
+  assert.equal(s.stateBytes, 167);
   assert.deepEqual(s.necroStart, [8, 40]);
   assert.equal(s.cellName(0), "a0");
   assert.equal(s.cellName(48), "g6");
@@ -236,7 +250,8 @@ test("getBoardSpec 10x10", () => {
   assert.equal(s.parseCell("j9"), 99);
   assert.equal(s.parseCell("h7"), 77);
   assert.equal(s.legacyStateBytes, 235);
-  assert.equal(s.stateBytes, 267);
+  assert.equal(s.v2StateBytes, 267);
+  assert.equal(s.stateBytes, 269);
   assert.ok(s.svgW > getBoardSpec(7).svgW);
 });
 
@@ -287,7 +302,10 @@ test("decodeBoard 10x10 fields", () => {
 });
 
 test("decodeBoard error cases", () => {
-  assert.throws(() => decodeBoard(new Uint8Array(100)), /expected 133\/165 \(7×7\) or 235\/267 \(10×10\) bytes, got 100/);
+  assert.throws(
+    () => decodeBoard(new Uint8Array(100)),
+    /expected 133\/165\/167 \(7×7\) or 235\/267\/269 \(10×10\) bytes, got 100/,
+  );
   const good = encodeBoard(opening(7));
   const badCell = good.slice();
   badCell[3] = 13;
@@ -1291,35 +1309,42 @@ test("v2 wire format: water !== 0n accepted (Step 2 forward-compat), invalid mas
   assert.throws(() => decodeBoard(oobWater7), /water mask has out-of-bounds/);
 });
 
-test("isValidStateHex accepts legacy (266/470) & v2 (330/534) hex and rejects invalid", () => {
+test("isValidStateHex accepts v1 (266/470), v2 (330/534) & v3 (334/538) hex and rejects invalid", () => {
   const b7 = encodeBoard(initialBoard(7));
   const b10 = encodeBoard(initialBoard(10));
   const hex7Legacy = bytesToHex(b7.slice(0, STATE_BYTES_7_LEGACY));
-  const hex7V2 = bytesToHex(b7);
+  const hex7V2 = bytesToHex(b7.slice(0, STATE_BYTES_7_V2));
+  const hex7V3 = bytesToHex(b7);
   const hex10Legacy = bytesToHex(b10.slice(0, STATE_BYTES_10_LEGACY));
-  const hex10V2 = bytesToHex(b10);
+  const hex10V2 = bytesToHex(b10.slice(0, STATE_BYTES_10_V2));
+  const hex10V3 = bytesToHex(b10);
 
   assert.equal(hex7Legacy.length, 266);
   assert.equal(hex7V2.length, 330);
+  assert.equal(hex7V3.length, 334);
   assert.equal(hex10Legacy.length, 470);
   assert.equal(hex10V2.length, 534);
+  assert.equal(hex10V3.length, 538);
 
   assert.equal(isValidStateHex(hex7Legacy), true);
   assert.equal(isValidStateHex(hex7V2), true);
+  assert.equal(isValidStateHex(hex7V3), true);
   assert.equal(isValidStateHex(hex10Legacy), true);
   assert.equal(isValidStateHex(hex10V2), true);
-  assert.equal(isValidStateHex(hex10V2.toUpperCase()), true);
+  assert.equal(isValidStateHex(hex10V3), true);
+  assert.equal(isValidStateHex(hex10V3.toUpperCase()), true);
 
-  // Non-zero water is accepted by Web UI.
-  const bWater = mk(10, [["c2", 0, NEC], ["h7", 1, NEC]], { waterMask: maskFromCells([50, 49]) });
+  // Non-zero water & turnCap=0/40/50 are accepted.
+  const bWater = mk(10, [["c2", 0, NEC], ["h7", 1, NEC]], { waterMask: maskFromCells([50, 49]), turnCap: 0 });
   assert.equal(isValidStateHex(bytesToHex(encodeBoard(bWater))), true);
 
   // Reject malformed strings, bad lengths, whitespace, invalid payload bytes, overlapping masks.
   assert.equal(isValidStateHex(""), false);
   assert.equal(isValidStateHex("deadbeef"), false);
-  assert.equal(isValidStateHex(`${hex7V2} `), false);
-  assert.equal(isValidStateHex(hex7V2.slice(0, -1)), false);
-  assert.equal(isValidStateHex("z".repeat(330)), false);
+  assert.equal(isValidStateHex(`${hex7V3} `), false);
+  assert.equal(isValidStateHex(hex7V3.slice(0, -1)), false);
+  assert.equal(isValidStateHex(hex7V3.slice(0, -2)), false); // 332 chars = 166 bytes (neither v2 nor v3)
+  assert.equal(isValidStateHex("z".repeat(334)), false);
   const badCell = b7.slice();
   badCell[0] = 99;
   assert.equal(isValidStateHex(bytesToHex(badCell)), false);
@@ -1988,4 +2013,143 @@ test("unitCouldAttack with water: ground blocked by water wall, ignores unit blo
   assert.equal(unitCouldAttack(mk(7, [["a0", 0, K], ["c0", 1, Z]], { waterMask: moat }), c7("a0")), true, "skeleton crosses water moat");
   assert.equal(unitCouldAttack(mk(7, [["a0", 0, G], ["c0", 1, Z]], { waterMask: moat }), c7("a0")), true, "ghost crosses water moat");
   assert.equal(unitCouldAttack(mk(7, [["a0", 0, K], ["d0", 1, Z]], { waterMask: moat }), c7("a0")), false, "beyond speed 1 + range 1");
+});
+
+// ── v3 wire format & selectable turnCap tests ───────────────────────────────
+
+test("v3 wire format: v1 (133/235), v2 (165/267), v3 (167/269) decode/encode round-trips + turnCap u16 LE", () => {
+  for (const n of [7, 10] as const) {
+    const spec = getBoardSpec(n);
+    const defaultBoard = initialBoard(spec);
+    assert.equal(defaultBoard.turnCap, MAX_TURNS);
+    const v3Bytes = encodeBoard(defaultBoard);
+    assert.equal(v3Bytes.length, n === 7 ? STATE_BYTES_7 : STATE_BYTES_10);
+
+    // v1 (legacy) decodes to default map & turnCap = 30, upgrades cleanly to v3.
+    const v1Bytes = v3Bytes.slice(0, spec.legacyStateBytes);
+    assert.equal(v1Bytes.length, n === 7 ? STATE_BYTES_7_LEGACY : STATE_BYTES_10_LEGACY);
+    const fromV1 = decodeBoard(v1Bytes);
+    assert.equal(fromV1.turnCap, MAX_TURNS);
+    assert.equal(fromV1.graveyardMask, spec.defaultGraveyardMask);
+    assert.equal(fromV1.waterMask, 0n);
+    assert.deepEqual(Array.from(encodeBoard(fromV1)), Array.from(v3Bytes));
+
+    // v2 (map suffix without turnCap) decodes to turnCap = 30 and preserves custom water/graveyards.
+    const customWater = maskFromCells([n === 7 ? 24 : 50]);
+    const customBoard = initialBoard(spec, { waterMask: customWater, turnCap: 40 });
+    const customV3 = encodeBoard(customBoard);
+    const customV2 = customV3.slice(0, spec.v2StateBytes);
+    assert.equal(customV2.length, n === 7 ? STATE_BYTES_7_V2 : STATE_BYTES_10_V2);
+    const fromV2 = decodeBoard(customV2);
+    assert.equal(fromV2.turnCap, MAX_TURNS);
+    assert.equal(fromV2.waterMask, customWater);
+
+    // v3 preserves arbitrary u16 LE turnCap values (0, 30, 40, 50, 60, 1000, 65535).
+    for (const cap of [0, 1, 30, 40, 50, 60, 300, 65535]) {
+      const b = initialBoard(spec, { turnCap: cap });
+      const raw = encodeBoard(b);
+      assert.equal(raw.length, spec.stateBytes);
+      assert.equal(raw[spec.offsets.turnCap], cap & 0xff, `low byte for cap=${cap}`);
+      assert.equal(raw[spec.offsets.turnCap + 1], (cap >> 8) & 0xff, `high byte for cap=${cap}`);
+      const rt = decodeBoard(raw);
+      assert.equal(rt.turnCap, cap);
+      assert.equal(isValidStateHex(bytesToHex(raw)), true);
+    }
+  }
+
+  // initialStandardMapBoard and initialRandomMapBoard forward turnCap.
+  const std0 = initialStandardMapBoard(10, "midnight_lake", { turnCap: 0 });
+  assert.equal(std0.turnCap, 0);
+  assert.equal(decodeBoard(encodeBoard(std0)).turnCap, 0);
+  const std50 = initialStandardMapBoard(10, "river_styx", { turnCap: 50 });
+  assert.equal(std50.turnCap, 50);
+
+  const rnd0 = initialRandomMapBoard(10, { withWater: true, rng: mulberry32(123), turnCap: 0 });
+  assert.equal(rnd0.turnCap, 0);
+  assert.equal(decodeBoard(encodeBoard(rnd0)).turnCap, 0);
+  const rnd40 = initialRandomMapBoard(7, { withWater: true, rng: mulberry32(456), turnCap: 40 });
+  assert.equal(rnd40.turnCap, 40);
+});
+
+test("sameBoardIgnoringPly distinguishes turnCap while matching v1/v2 against v3 default 30", () => {
+  const b30 = initialBoard(10, { turnCap: 30 });
+  const b30Ply = { ...b30, ply: 99 };
+  const b0 = initialBoard(10, { turnCap: 0 });
+  const b40 = initialBoard(10, { turnCap: 40 });
+  const b50 = initialBoard(10, { turnCap: 50 });
+
+  const hex30 = bytesToHex(encodeBoard(b30));
+  const hex30Ply = bytesToHex(encodeBoard(b30Ply));
+  const hexV1 = bytesToHex(encodeBoard(b30).slice(0, STATE_BYTES_10_LEGACY));
+  const hexV2 = bytesToHex(encodeBoard(b30).slice(0, STATE_BYTES_10_V2));
+  const hex0 = bytesToHex(encodeBoard(b0));
+  const hex40 = bytesToHex(encodeBoard(b40));
+  const hex50 = bytesToHex(encodeBoard(b50));
+
+  assert.equal(sameBoardIgnoringPly(hex30, hex30Ply), true);
+  assert.equal(sameBoardIgnoringPly(hexV1, hex30Ply), true, "v1 default matches v3 turnCap=30");
+  assert.equal(sameBoardIgnoringPly(hexV2, hex30Ply), true, "v2 default matches v3 turnCap=30");
+  assert.equal(sameBoardIgnoringPly(hex0, bytesToHex(encodeBoard({ ...b0, ply: 77 }))), true, "turnCap=0 ignores ply");
+
+  assert.equal(sameBoardIgnoringPly(hex30, hex0), false, "30 vs 0 must differ");
+  assert.equal(sameBoardIgnoringPly(hex30, hex40), false, "30 vs 40 must differ");
+  assert.equal(sameBoardIgnoringPly(hex0, hex40), false, "0 vs 40 must differ");
+  assert.equal(sameBoardIgnoringPly(hex40, hex50), false, "40 vs 50 must differ");
+  assert.equal(sameBoardIgnoringPly(hexV2, hex0), false, "v2 (30) vs v3 (0) must differ");
+});
+
+test("summarizeBoard.turnsLeft respects turnCap (null when 0, turnCap - turn when > 0)", () => {
+  const uncapped = initialBoard(10, { turnCap: 0 });
+  assert.equal(summarizeBoard(uncapped).turnsLeft, null);
+  const uncappedLate = { ...uncapped, turn: 55 };
+  assert.equal(summarizeBoard(uncappedLate).turnsLeft, null);
+
+  const cap40 = initialBoard(10, { turnCap: 40 });
+  assert.equal(summarizeBoard(cap40).turnsLeft, 40);
+  assert.equal(summarizeBoard({ ...cap40, turn: 29 }).turnsLeft, 11);
+  assert.equal(summarizeBoard({ ...cap40, turn: 40 }).turnsLeft, 0);
+  assert.equal(summarizeBoard({ ...cap40, turn: 45 }).turnsLeft, 0);
+});
+
+test("applyMoveLocal: turnCap=0 never adjudicates past Turn 30 and Turn 50; turnCap=40 adjudicates at Turn 40 (not 30)", () => {
+  const endPhase = new Uint8Array([4]);
+  const advanceFullTurn = (b: DecodedBoard): DecodedBoard => {
+    if (b.turn === 0) {
+      // Turn 0 has no spawn phase: single EndPhase ends the turn.
+      return must(applyMoveLocal(b, endPhase));
+    }
+    // Attack phase -> Spawn phase -> next turn.
+    const mid = must(applyMoveLocal(b, endPhase));
+    assert.equal(mid.phase, PHASE_SPAWN);
+    return must(applyMoveLocal(mid, endPhase));
+  };
+
+  // No turn cap (turnCap = 0): advance all the way through Turn 55 with winner === 0!
+  let b0 = initialBoard(10, { turnCap: 0 });
+  for (let t = 0; t < 55; t++) {
+    b0 = advanceFullTurn(b0);
+    assert.equal(b0.turn, t + 1);
+    assert.equal(b0.winner, 0, `turnCap=0 must not adjudicate at turn ${b0.turn}`);
+  }
+  assert.equal(b0.turn, 55);
+  assert.equal(b0.winner, 0);
+  assert.equal(summarizeBoard(b0).turnsLeft, null);
+
+  // Capped at Turn 40: still in progress at Turn 30 and Turn 39, adjudicates cleanly at Turn 40!
+  let b40 = initialBoard(10, { turnCap: 40 });
+  for (let t = 0; t < 39; t++) {
+    b40 = advanceFullTurn(b40);
+    assert.equal(b40.turn, t + 1);
+    assert.equal(b40.winner, 0, `turnCap=40 must not adjudicate early at turn ${b40.turn}`);
+  }
+  assert.equal(b40.turn, 39);
+  assert.equal(summarizeBoard(b40).turnsLeft, 1);
+  b40 = advanceFullTurn(b40);
+  assert.equal(b40.turn, 40);
+  assert.ok(b40.winner !== 0, "turnCap=40 must adjudicate at turn 40");
+  // Blue starts with $3 handicap and both sides only collect passive base income, so Blue leads on net worth.
+  assert.equal(b40.winner, 2);
+  assert.equal(summarizeBoard(b40).turnsLeft, 0);
+  // Once adjudicated, further moves are illegal.
+  assert.equal(applyMoveLocal(b40, endPhase), null);
 });

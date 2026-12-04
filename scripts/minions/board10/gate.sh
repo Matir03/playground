@@ -50,6 +50,11 @@ fi
 if awk -v f="$EVAL_STD_MAP_FRAC" 'BEGIN { exit !(f + 0 > 0) }'; then
   OPEN_ARGS+=(--std-map-frac "$EVAL_STD_MAP_FRAC")
 fi
+TURN_CAP="${TURN_CAP:-30}"
+TURN_CAP_ARGS=()
+if [ "$TURN_CAP" != 30 ]; then
+  TURN_CAP_ARGS=(--turn-cap "$TURN_CAP")
+fi
 mkdir -p "$D/explorer"
 t0=$(date +%s)
 match() {  # match <pairs> <seed> <secs> <log_path> <extra args...>: prints "A score" line
@@ -60,7 +65,7 @@ match() {  # match <pairs> <seed> <secs> <log_path> <extra args...>: prints "A s
     timeout "$secs" python3 "$S7/chunked_match.py" "$BIN" steps-match \
     --a "${VP}$D/nets/gen$g" --b "${VP}$D/nets/gen$c" \
     --pairs "$n" --n1 "${EVAL_N1:-800}" --threads "${GATE_THREADS:-32}" \
-    --seed "$s" "${OPEN_ARGS[@]}" "$@" > "$logf" 2>&1
+    --seed "$s" "${OPEN_ARGS[@]}" "${TURN_CAP_ARGS[@]}" "$@" > "$logf" 2>&1
   grep '^A score' "$logf"
 }
 fl=""

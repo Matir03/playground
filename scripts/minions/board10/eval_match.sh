@@ -49,6 +49,11 @@ fi
 if awk -v f="$EVAL_STD_MAP_FRAC" 'BEGIN { exit !(f + 0 > 0) }'; then
   OPEN_ARGS+=(--std-map-frac "$EVAL_STD_MAP_FRAC")
 fi
+TURN_CAP="${TURN_CAP:-30}"
+TURN_CAP_ARGS=()
+if [ "$TURN_CAP" != 30 ]; then
+  TURN_CAP_ARGS=(--turn-cap "$TURN_CAP")
+fi
 CHUNK_PAIRS_EFF=${CHUNK_PAIRS:-16}
 if [ -n "${EVAL_BOOK:-}" ] && [ -f "$EVAL_BOOK" ]; then
   # Omit --opening-turns / --even-bid / --random-maps / --water-maps / --std-map-frac so steps-match uses the pre-screened book verbatim.
@@ -59,7 +64,7 @@ LATTICE_SESSIONS=${GATE_SESSIONS:-2} CHUNK_PAIRS="$CHUNK_PAIRS_EFF" MATCH_LOCKS=
   timeout "$T" python3 "$S7/chunked_match.py" "$BIN" steps-match \
   --a "${VP}$D/nets/gen$g" --b "${VP}$D/nets/gen$c" \
   --pairs "$CP" --n1 "${EVAL_N1:-800}" --threads "${GATE_THREADS:-32}" \
-  --seed $((g * 1000 + 17)) "${OPEN_ARGS[@]}" \
+  --seed $((g * 1000 + 17)) "${OPEN_ARGS[@]}" "${TURN_CAP_ARGS[@]}" \
   --game-log "$D/explorer/eval$g.jsonl" > "$D/explorer/eval$g.log" 2>&1
 rl=$(grep '^A score' "$D/explorer/eval$g.log")
 read -r n a d < <(printf '%s\n' "$rl" | sed -n 's/.* over \([0-9]*\) games (A wins \([0-9]*\), B wins [0-9]*, draws \([0-9]*\)).*/\1 \2 \3/p' \

@@ -37,7 +37,7 @@ use rand::Rng;
 
 use crate::bitboard::{bit, cells, dilate, has, reachable, Bb, FULL};
 use crate::clock::{ticks_to_ns, Tick};
-use crate::game::{Minions, MinionsMove, MinionsState, PHASE_SPAWN};
+use crate::game::{Minions, MinionsMove, MinionsState, MAX_TURNS, PHASE_SPAWN};
 use crate::legal::Edits;
 use crate::map::{dist, NO_CELL, NUM_CELLS};
 use crate::steps::{
@@ -3516,6 +3516,36 @@ impl Lattice {
         } else if let Some(end) = necro_kill_only(s) {
             node.value = Some(for_root(&self.start, &end, end.terminal_value()));
             node.terminal = true;
+        }
+    }
+
+    /// Advance `root_turn` across `self.start` and all live node states after a
+    /// Tier-1 reroot so `StepState::terminal_value` measures depth from the new root.
+    pub fn set_root_turn(&mut self, root_turn: u16) {
+        if self.start.root_turn == root_turn {
+            return;
+        }
+        self.start.root_turn = root_turn;
+        let recompute = self.start.base.turn_cap == 0 || self.start.base.turns_left() > MAX_TURNS;
+        for nd in &mut self.nodes {
+            if let Some(st) = nd.st.as_mut() {
+                st.root_turn = root_turn;
+            }
+            if recompute && nd.terminal && nd.st.is_some() {
+                let s = nd.state();
+                if s.is_terminal() {
+                    nd.value = Some(for_root(&self.start, s, s.terminal_value()));
+                } else if let Some(end) = necro_kill_only(s) {
+                    nd.value = Some(for_root(&self.start, &end, end.terminal_value()));
+                }
+            }
+        }
+        if recompute && self.terminal.is_some() {
+            if self.start.is_terminal() {
+                self.terminal = Some(self.start.terminal_value());
+            } else if let Some(end) = necro_kill_only(&self.start) {
+                self.terminal = Some(for_root(&self.start, &end, end.terminal_value()));
+            }
         }
     }
 
@@ -9500,7 +9530,14 @@ impl Lattice {
                 return None;
             }
         }
-        let st = StepState::begin_canonical(base, flipped, Some(base_key), self.start.salt, done);
+        let st = StepState::begin_canonical(
+            base,
+            flipped,
+            Some(base_key),
+            self.start.salt,
+            done,
+            self.start.root_turn,
+        );
         let mut node = LNode::new(key, Box::new(st), Kind::Sink);
         self.sink_value(&mut node);
         self.stats.sinks += 1;

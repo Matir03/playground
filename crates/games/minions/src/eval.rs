@@ -21,10 +21,41 @@ use rand_chacha::ChaCha8Rng;
 use playground_core::sampled_mcts::{search, SampledParams};
 use playground_core::{Game, Outcome, Solver};
 
-use crate::game::{Minions, MinionsState};
+use crate::game::{Minions, MinionsState, GRAVEYARDS_TO_WIN};
+use crate::map::NUM_CELLS;
 use crate::net::LocalNet;
 use crate::sampler::{MinionsModel, SamplerConfig};
 use crate::turn::{realize, MinionsTurns, TurnSpec};
+use crate::units::Unit;
+
+/// How a completed Minions game ended, for eval breakdown counters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EndingKind {
+    Necro,
+    Graveyards,
+    Adjudication,
+}
+
+/// Classify a terminal `MinionsState`: Necro kill and 8-GY hold take precedence
+/// over turn-cap adjudication (a natural win on the exact cap turn is NOT adj).
+pub(crate) fn classify_ending(state: &MinionsState) -> EndingKind {
+    let missing_necro = (0..2u8).any(|sd| {
+        !(0..NUM_CELLS as u8).any(|c| {
+            state
+                .piece_at(c)
+                .is_some_and(|(s2, u)| s2 == sd && matches!(u, Unit::Necromancer))
+        })
+    });
+    if missing_necro {
+        EndingKind::Necro
+    } else if (0..2u8).any(|sd| state.graveyards_held(sd) >= GRAVEYARDS_TO_WIN) {
+        EndingKind::Graveyards
+    } else if state.at_turn_cap() {
+        EndingKind::Adjudication
+    } else {
+        EndingKind::Graveyards
+    }
+}
 
 /// One side of a match.
 pub enum Seat {
@@ -698,24 +729,18 @@ pub fn run_match(
                     "outcome: {:?} after {} turns (cap {})",
                     Minions::outcome(state),
                     state.turn,
-                    crate::game::MAX_TURNS
+                    state.turn_cap
                 )?;
             }
         }
-        // Classify the ending before scoring it.
+        // Classify the ending before scoring it (check Necro kill and GY >= 8
+        // before adjudication so a natural win on the exact cap turn is not
+        // misclassified as adjudication).
         turn_sum += state.turn as u32;
-        if state.turn >= crate::game::MAX_TURNS {
-            adj += 1;
-        } else if (0..2u8).any(|sd| {
-            !(0..crate::map::NUM_CELLS as u8).any(|c| {
-                state
-                    .piece_at(c)
-                    .is_some_and(|(s2, u)| s2 == sd && matches!(u, crate::units::Unit::Necromancer))
-            })
-        }) {
-            necro += 1;
-        } else {
-            gy += 1;
+        match classify_ending(state) {
+            EndingKind::Necro => necro += 1,
+            EndingKind::Graveyards => gy += 1,
+            EndingKind::Adjudication => adj += 1,
         }
 
         // Net-worth margin from A's seat, recorded whatever the verdict.
@@ -881,7 +906,10 @@ pub fn load_seat(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bitboard::cells;
+    use crate::game::GRAVEYARDS_TO_WIN;
     use crate::turn::{NO_MOVE, TARGET_STAY};
+    use crate::units::{Unit, NUM_UNITS};
 
     /// Diagnostic, run by hand: a best-move seat against a diffusion seat on
     /// the same trunk. Prints each seat's root value across the bid range, then
@@ -1132,5 +1160,39 @@ mod tests {
             f > 0.9,
             "greedy move fidelity {f:.3} — the seat loses what it chose"
         );
+    }
+
+    #[test]
+    fn classify_ending_checks_necro_and_gy_before_adjudication() {
+        // 1. 8-GY hold on exact cap turn (turn == turn_cap) must classify as Graveyards, NOT Adjudication!
+        let mut s_gy = MinionsState::with_bid(0).with_turn_cap(30);
+        s_gy.turn = 30;
+        s_gy.winner = 1;
+        for c in cells(s_gy.graveyards).take(GRAVEYARDS_TO_WIN as usize) {
+            s_gy.cells[c as usize] = 1 + Unit::Zombie as u8;
+        }
+        assert_eq!(classify_ending(&s_gy), EndingKind::Graveyards);
+
+        // 2. Necro kill on exact cap turn must classify as Necro, NOT Adjudication!
+        let mut s_necro = MinionsState::with_bid(0).with_turn_cap(40);
+        s_necro.turn = 40;
+        s_necro.winner = 1;
+        for c in s_necro.cells.iter_mut() {
+            if *c == 1 + Unit::Necromancer as u8 + NUM_UNITS as u8 {
+                *c = 0;
+            }
+        }
+        assert_eq!(classify_ending(&s_necro), EndingKind::Necro);
+
+        // 3. True adjudication at turn == turn_cap (both necros alive, <8 GYs held).
+        let mut s_adj = MinionsState::with_bid(0).with_turn_cap(40);
+        s_adj.turn = 40;
+        s_adj.winner = 1;
+        assert_eq!(classify_ending(&s_adj), EndingKind::Adjudication);
+
+        // 4. Uncapped (turn_cap == 0) win at Turn 50 with 8 GYs -> Graveyards (never Adjudication).
+        let mut s_uncapped = s_gy.with_turn_cap(0);
+        s_uncapped.turn = 50;
+        assert_eq!(classify_ending(&s_uncapped), EndingKind::Graveyards);
     }
 }

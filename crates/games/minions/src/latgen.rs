@@ -61,6 +61,7 @@ use serde_json::{from_slice, json, to_vec, Value};
 use crate::bitboard::Bb;
 use crate::game::{
     Minions, MinionsState, BID_MAX, BID_MIN, LEGACY_STATE_BYTES, MAX_TURNS, STATE_BYTES,
+    STATE_BYTES_V2,
 };
 use crate::lattice::{
     keep_sink_trunks, necro_kill, noisy_pick, ExpandReq, Key, Kind, KthMode, Lattice, LatticeEval,
@@ -153,8 +154,12 @@ pub struct GenConfig {
     pub decided_spread: f32,
     /// When `true`, skip queueing `rooted_q` T2 roots on decided-stopped turns (default `false`).
     pub decided_skip_rooted: bool,
-    /// Minimum `state.turn` to allow `decided_n1` early stop and `decided_skip_rooted` (`0` = legacy all turns).
+    /// Minimum `state.turn` to allow `decided_n1` early stop and `decided_skip_rooted` (`0` = legacy all turns;
+    /// anchored to `turns_left <= MAX_TURNS - decided_min_turn` so it stays cap-invariant at cap 30/40/50).
     pub decided_min_turn: u32,
+    /// Adjudication turn cap for newly generated games (`0` = no turn cap / unlimited; default `MAX_TURNS = 30`).
+    /// Opening-invariant: stamped as `real.turn + turn_cap` once the opening completes (never re-stamped on carried/pool games).
+    pub turn_cap: u16,
     /// Minimum completed child visits (`done_n >= n`) to include a root child in `is_decided_turn`'s
     /// `q_best - q_p75` spread check, requiring at least 2 verified children (`0` = legacy all children).
     pub decided_min_child_visits: u32,
@@ -827,7 +832,7 @@ fn upgrade_glog_hex_field(entry: &mut Value, key: &str) -> Result<()> {
     let Some(hex) = obj.get(key).and_then(Value::as_str) else {
         return Ok(());
     };
-    if hex.len() != LEGACY_STATE_BYTES * 2 {
+    if hex.len() != LEGACY_STATE_BYTES * 2 && hex.len() != STATE_BYTES_V2 * 2 {
         return Ok(());
     }
     let Some(raw) = decode_hex_bytes(hex) else {
@@ -890,11 +895,13 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<CarryoverL
     );
     let state_bytes = u32::from_le_bytes(b[16..20].try_into().unwrap()) as usize;
     ensure!(
-        state_bytes == STATE_BYTES || state_bytes == LEGACY_STATE_BYTES,
-        "{}: carryover state_bytes {state_bytes} != expected {STATE_BYTES} (or legacy {LEGACY_STATE_BYTES})",
+        state_bytes == STATE_BYTES
+            || state_bytes == STATE_BYTES_V2
+            || state_bytes == LEGACY_STATE_BYTES,
+        "{}: carryover state_bytes {state_bytes} != expected {STATE_BYTES} (or v2 {STATE_BYTES_V2} / legacy {LEGACY_STATE_BYTES})",
         path.display()
     );
-    let upgrade_legacy = state_bytes == LEGACY_STATE_BYTES;
+    let upgrade = state_bytes != STATE_BYTES;
     let game_count = u32::from_le_bytes(b[20..24].try_into().unwrap()) as usize;
 
     let mut pos = CARRYOVER_HEADER_BYTES;
@@ -931,17 +938,18 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<CarryoverL
         let _pad = take(&mut pos, 2)?;
         let raw_state = take(&mut pos, state_bytes)?;
         let real = Minions::decode_state(raw_state)?;
-        let state = if upgrade_legacy {
+        let state = if upgrade {
             Minions::encode_state(&real)
         } else {
             raw_state.to_vec()
         };
         ensure!(
-            real.winner == 0 && real.turn < MAX_TURNS,
-            "{}: carried game {gi} (salt {salt}) is already terminal (winner={}, turn={})",
+            real.winner == 0 && !real.at_turn_cap(),
+            "{}: carried game {gi} (salt {salt}) is already terminal (winner={}, turn={}, cap={})",
             path.display(),
             real.winner,
-            real.turn
+            real.turn,
+            real.turn_cap
         );
         let lv_count = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
         ensure!(
@@ -977,7 +985,7 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<CarryoverL
             let st = take(&mut pos, state_bytes)?;
             let dec = Minions::decode_state(st)?;
             if !drop_final {
-                let norm = if upgrade_legacy {
+                let norm = if upgrade {
                     Minions::encode_state(&dec)
                 } else {
                     st.to_vec()
@@ -995,7 +1003,7 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<CarryoverL
             let raw = take(&mut pos, glog_len)?;
             from_slice::<Vec<Value>>(raw)?
         };
-        if upgrade_legacy {
+        if upgrade {
             for entry in &mut glog_turns {
                 upgrade_glog_hex_field(entry, "pos")?;
                 upgrade_glog_hex_field(entry, "final")?;
@@ -1135,6 +1143,7 @@ pub struct VarPoolConfig {
     pub random_handicap: bool,
     pub random_map_frac: f64,
     pub water_frac: f64,
+    pub turn_cap: u16,
 }
 
 /// Summary statistics returned and printed by [`build_var_pool`].
@@ -1151,12 +1160,18 @@ pub struct VarPoolSummary {
     pub low_supply_depths: Vec<usize>,
 }
 
-/// Target opening counts per depth `0..MAX_TURNS`:
+/// Target opening counts per depth `0..max_t`:
 /// `start_frac` at `t = 0`, `exp_base^t` for `1 <= t <= peak_turn`,
-/// and linear decay `exp_base^peak_turn * (MAX_TURNS - t) / (MAX_TURNS - peak_turn)`
-/// for `peak_turn < t < MAX_TURNS`, rounded with largest-remainder to sum to `count`.
-pub fn var_pool_quotas(count: usize, start_frac: f64, peak_turn: u16, exp_base: f64) -> Vec<usize> {
-    let max_t = usize::from(MAX_TURNS);
+/// and linear decay `exp_base^peak_turn * (max_t - t) / (max_t - peak_turn)`
+/// for `peak_turn < t < max_t`, rounded with largest-remainder to sum to `count`.
+pub fn var_pool_quotas_cap(
+    count: usize,
+    start_frac: f64,
+    peak_turn: u16,
+    exp_base: f64,
+    turn_cap: u16,
+) -> Vec<usize> {
+    let max_t = usize::from(if turn_cap == 0 { MAX_TURNS } else { turn_cap });
     let mut quotas = vec![0usize; max_t];
     if count == 0 || max_t == 0 {
         return quotas;
@@ -1202,6 +1217,11 @@ pub fn var_pool_quotas(count: usize, start_frac: f64, peak_turn: u16, exp_base: 
     quotas
 }
 
+/// Target opening counts per depth `0..MAX_TURNS` (see [`var_pool_quotas_cap`]).
+pub fn var_pool_quotas(count: usize, start_frac: f64, peak_turn: u16, exp_base: f64) -> Vec<usize> {
+    var_pool_quotas_cap(count, start_frac, peak_turn, exp_base, MAX_TURNS)
+}
+
 /// Build an `MOPN` opening pool from one or more `MVAR` variation files using depth stratification,
 /// per-tranche state deduplication, evenness weighting without replacement, smooth neighbor
 /// shortfall redistribution, and fresh turn-0 starting positions.
@@ -1232,9 +1252,10 @@ pub fn build_var_pool(cfg: &VarPoolConfig) -> Result<VarPoolSummary> {
         "var-pool: --water-frac > 0 requires --random-map-frac > 0"
     );
 
-    let max_t = usize::from(MAX_TURNS);
+    let cap_t = if cfg.turn_cap == 0 { MAX_TURNS } else { cfg.turn_cap };
+    let max_t = usize::from(cap_t);
     let mut raw_inputs = 0usize;
-    // Per depth tranche: dedup exact canonical v2 encoded state -> (value_sum, count, min_source).
+    // Per depth tranche: dedup exact canonical v3 encoded state -> (value_sum, count, min_source).
     let mut per_depth_map: Vec<HashMap<Vec<u8>, (f64, u32, u8)>> =
         (0..max_t).map(|_| HashMap::new()).collect();
 
@@ -1243,18 +1264,21 @@ pub fn build_var_pool(cfg: &VarPoolConfig) -> Result<VarPoolSummary> {
         raw_inputs += recs.len();
         for r in recs {
             ensure!(
-                r.state.len() == STATE_BYTES || r.state.len() == LEGACY_STATE_BYTES,
-                "{}: MVAR state_len {} != expected {} (or legacy {})",
+                r.state.len() == STATE_BYTES
+                    || r.state.len() == STATE_BYTES_V2
+                    || r.state.len() == LEGACY_STATE_BYTES,
+                "{}: MVAR state_len {} != expected {} (or v2 {} / legacy {})",
                 path.display(),
                 r.state.len(),
                 STATE_BYTES,
+                STATE_BYTES_V2,
                 LEGACY_STATE_BYTES
             );
             let t = usize::from(r.turn);
             if t == 0 || t >= max_t || !r.value.is_finite() {
                 continue;
             }
-            let state = if r.state.len() == LEGACY_STATE_BYTES {
+            let state = if r.state.len() != STATE_BYTES {
                 Minions::encode_state(&Minions::decode_state(&r.state)?)
             } else {
                 r.state
@@ -1287,7 +1311,13 @@ pub fn build_var_pool(cfg: &VarPoolConfig) -> Result<VarPoolSummary> {
     }
 
     let dedup_supply: Vec<usize> = buckets.iter().map(Vec::len).collect();
-    let quotas = var_pool_quotas(cfg.count, cfg.start_frac, cfg.peak_turn, cfg.exp_base);
+    let quotas = var_pool_quotas_cap(
+        cfg.count,
+        cfg.start_frac,
+        cfg.peak_turn,
+        cfg.exp_base,
+        cfg.turn_cap,
+    );
 
     let mut low_supply_depths = Vec::new();
     for t in 1..max_t {
@@ -1398,7 +1428,8 @@ pub fn build_var_pool(cfg: &VarPoolConfig) -> Result<VarPoolSummary> {
             MinionsState::with_map_and_bid(h, gy, water)
         } else {
             MinionsState::with_bid(h)
-        };
+        }
+        .with_turn_cap(cfg.turn_cap);
         let salt: u64 = rng.gen();
         pool.push(StepState::begin(&ms, salt));
     }
@@ -1862,7 +1893,7 @@ fn encode_turn_lv(
     out.extend_from_slice(&(visits.min(u16::MAX as u32) as u16).to_le_bytes());
     out.extend_from_slice(&target.to_le_bytes());
     out.extend_from_slice(&prior.to_le_bytes());
-    out.extend_from_slice(&s.base.turn.to_le_bytes());
+    out.extend_from_slice(&s.base.virtual_turn().to_le_bytes());
     out.extend_from_slice(&outcome.to_le_bytes());
     push_features(&act, &sc, out);
     debug_assert_eq!(out.len() - start, REC_BYTES);
@@ -1887,7 +1918,7 @@ fn terminal_winner_turn(
         if let Ok(end) = necro_kill(last) {
             let er = end.real_base();
             if er.winner != 0 {
-                return (er.winner, er.turn);
+                return (er.winner, er.virtual_turn());
             }
         }
         if let Some(p) = from.and_then(|f| post_position(f, last)) {
@@ -1897,7 +1928,7 @@ fn terminal_winner_turn(
         }
     }
     if real.winner != 0 {
-        return (real.winner, real.turn);
+        return (real.winner, real.virtual_turn());
     }
     let winner = match v_for_last {
         Some(v) if v > 0.5 + 1e-5 => u8::from(last.flipped) + 1,
@@ -1905,7 +1936,7 @@ fn terminal_winner_turn(
         Some(_) => 3,
         None => 0,
     };
-    (winner, real.turn)
+    (winner, real.virtual_turn())
 }
 
 /// An energy record: kind (0 = turn start, 1 = one of its tier-1 children,
@@ -2326,18 +2357,25 @@ impl Worker<'_> {
             return Ok(());
         };
         let mut real = last.real_base();
+        if real.winner == 0 && !last.is_terminal() {
+            if let Ok(end) = necro_kill(last) {
+                let er = end.real_base();
+                if er.winner != 0 {
+                    real = er;
+                }
+            }
+        }
         if real.winner == 0 {
-            if let Some(p) = from.and_then(|f| crate::lattice_ui::post_position(f, last)) {
+            if let Some(p) = from.and_then(|f| post_position(f, last)) {
                 real = p;
             }
         }
-        let line = serde_json::json!({
-            "final": crate::lattice_ui::board_hex(&real),
+        let line = json!({
+            "final": board_hex(&real),
             "final_turn": real.turn,
             "winner": real.winner,
             "turns": turns,
         });
-        use std::io::Write;
         writeln!(g.games, "{line}")?;
         Ok(())
     }
@@ -2384,7 +2422,31 @@ impl Worker<'_> {
             s.turn = 1;
             s.prime_nw_hist();
         }
+        // Start with `turn_cap = 0` during opening play so openings never prematurely adjudicate;
+        // `stamp_opening_cap` stamps the real opening-invariant cap once the opening completes.
+        s.turn_cap = 0;
         StepState::begin(&s, salt)
+    }
+
+    /// Stamp the opening-invariant `turn_cap` (`0` = no cap; else `real.turn + cfg.turn_cap`)
+    /// on a freshly opened position right before `EvenBid` / game search starts.
+    fn stamp_opening_cap(&self, s: StepState) -> StepState {
+        let mut real = s.real_base();
+        real.turn_cap = if self.cfg.turn_cap == 0 {
+            0
+        } else {
+            real.turn.saturating_add(self.cfg.turn_cap)
+        };
+        StepState::begin(&real, s.salt)
+    }
+
+    #[inline]
+    fn curriculum_cap(&self) -> u32 {
+        u32::from(if self.cfg.turn_cap == 0 {
+            MAX_TURNS
+        } else {
+            self.cfg.turn_cap
+        })
     }
 
     /// A new game's handicap: drawn from `handicap_range`, `random_handicap`, or the fixed/net bid.
@@ -2458,7 +2520,7 @@ impl Worker<'_> {
                     let st = &t1.nodes[0].state;
                     let salt = st.salt;
                     let real = st.real_base();
-                    if real.winner != 0 || real.turn >= MAX_TURNS {
+                    if real.winner != 0 || real.at_turn_cap() {
                         continue;
                     }
                     let lv_pending = self.lv_t1_pending.remove(&salt).unwrap_or_default();
@@ -2550,8 +2612,9 @@ impl Worker<'_> {
         {
             return self.start_even_bid(s, self.cfg.open_even_bid_turns);
         }
+        let cap_u32 = self.curriculum_cap();
         if self.cfg.open_turns_median > 0.0 {
-            let max = u32::from(crate::game::MAX_TURNS) - 2;
+            let max = cap_u32.saturating_sub(2).max(1);
             let k = if self.cfg.open_turns_zero_frac > 0.0 && self.rng.gen::<f64>() < self.cfg.open_turns_zero_frac {
                 0
             } else if self.cfg.open_turns_spread > 0.0 {
@@ -2576,7 +2639,7 @@ impl Worker<'_> {
             let hi = self
                 .cfg
                 .start_turn_max
-                .min(u32::from(crate::game::MAX_TURNS).saturating_sub(2));
+                .min(cap_u32.saturating_sub(2));
             // With even openings, at least one turn: a 0-turn opening skips
             // the evenness check, so it flooded the pool (~13% of it was the
             // initial position at a 28-turn range; 2026-10-11).
@@ -2585,13 +2648,13 @@ impl Worker<'_> {
             return self.start(s, k);
         }
         if self.cfg.start_turn_mean > 0.0 {
-            let q = truncated_geometric_q(self.cfg.start_turn_mean, crate::game::MAX_TURNS.into());
+            let q = truncated_geometric_q(self.cfg.start_turn_mean, cap_u32);
             let k = loop {
                 let mut k = 0u32;
                 while self.rng.gen::<f64>() < q {
                     k += 1;
                 }
-                if k < u32::from(crate::game::MAX_TURNS) {
+                if k < cap_u32 {
                     break k;
                 }
             };
@@ -2607,18 +2670,18 @@ impl Worker<'_> {
         while g < 1000 && self.rng.gen::<f64>() >= p {
             g += 1;
         }
-        let k = u32::from(crate::game::MAX_TURNS).saturating_sub(g);
+        let k = cap_u32.saturating_sub(g);
         self.start(s, k)
     }
 
-    /// With `turns_left_median`: the opening's end position with L turns left (its counter `MAX_TURNS - L`), L drawn
+    /// With `turns_left_median`: the opening's end position with L turns left (its counter `cap - L`), L drawn
     /// afresh, whatever the board's depth: a position is defined by the turns left. The side to move's parity is kept
     /// (moving L by one if needed, never to 0 left or to turn 0, which has no spawn phase).
     fn relabel(&mut self, s: StepState) -> StepState {
         if self.cfg.turns_left_median <= 0.0 || self.cfg.open_turns_median <= 0.0 {
-            return s;
+            return self.stamp_opening_cap(s);
         }
-        let cap = u32::from(crate::game::MAX_TURNS);
+        let cap = self.curriculum_cap();
         let left = geometric_median(&mut self.rng, self.cfg.turns_left_median, cap - 1);
         let mut real = if s.flipped { s.base.rotated() } else { s.base.state.clone() };
         let mut t = cap - left;
@@ -2628,6 +2691,7 @@ impl Worker<'_> {
             t = if up { t + 1 } else { t - 1 };
         }
         real.turn = t as u16;
+        real.turn_cap = self.cfg.turn_cap;
         StepState::begin(&real, s.salt)
     }
 
@@ -2668,7 +2732,7 @@ impl Worker<'_> {
         let mut rec = Vec::new();
         for (s, n) in recs {
             let z = if s.flipped != last.flipped { 1.0 - v } else { v };
-            let code = outcome_code(u8::from(s.flipped), winner, s.base.turn, end_turn);
+            let code = outcome_code(u8::from(s.flipped), winner, s.base.virtual_turn(), end_turn);
             let zo = outcome_z(code);
             rec.clear();
             if self.cfg.lview {
@@ -2732,6 +2796,7 @@ impl Worker<'_> {
     /// A game at the start position `s` after `k` opening turns.
     fn start(&mut self, s: StepState, k: u32) -> Result<Task> {
         if k == 0 {
+            let s = self.stamp_opening_cap(s);
             let s = self.jitter_money(s);
             if let Some(out) = self.collect.as_mut() {
                 out.push(s);
@@ -2773,6 +2838,7 @@ impl Worker<'_> {
     /// A game that plays `k` ordinal-sampled opening turns and then applies async `Task::EvenBid`.
     fn start_even_bid(&mut self, s: StepState, k: u32) -> Result<Task> {
         if k == 0 {
+            let s = self.stamp_opening_cap(s);
             return Ok(Self::make_even_bid_task(&s));
         }
         Ok(Task::Opening {
@@ -2849,7 +2915,12 @@ impl Worker<'_> {
         }
     }
 
-    fn search(&self, s: StepState, lat: Option<Lattice>) -> Task {
+    fn search(&self, mut s: StepState, mut lat: Option<Lattice>) -> Task {
+        let new_root_turn = s.base.turn;
+        s.root_turn = new_root_turn;
+        if let Some(l) = lat.as_mut() {
+            l.set_root_turn(new_root_turn);
+        }
         let full_turn = self.pcr_draw_full(&s);
         let mut t1 = Tier1::new(s, self.t1_params());
         // A lattice with taken turns (`--t2-take`) would hide the turns the
@@ -2896,6 +2967,7 @@ impl Worker<'_> {
                         }
                         *left -= 1;
                         if *left == 0 && *even_bid {
+                            let s = self.stamp_opening_cap(s);
                             return Ok(Next::Replace(vec![Self::make_even_bid_task(&s)]));
                         }
                         if *left == 0
@@ -3086,13 +3158,14 @@ impl Worker<'_> {
                     } else if t1.nodes[0].terminal.is_some() {
                         return self.finish_turn_ex(t1, *full_turn, false);
                     }
-                    let root_turn = t1.nodes[0].state.base.turn;
+                    let root_state = &t1.nodes[0].state.base;
+                    let played = played_turns(self.cfg, root_state);
                     let base_budget = if rank.is_some() {
                         self.cfg.rank_visits
                     } else if *step > 0 && self.cfg.step_n1 > 0 {
                         self.cfg.step_n1
                     } else {
-                        self.turn_budget(*full_turn, root_turn)
+                        self.turn_budget(*full_turn, played)
                     };
                     let decided_eligible = rank.is_none()
                         && *full_turn
@@ -3100,7 +3173,7 @@ impl Worker<'_> {
                         && !self.cfg.anchor
                         && !self.cfg.deep_game
                         && self.cfg.decided_n1 > 0
-                        && u32::from(root_turn) >= self.cfg.decided_min_turn
+                        && decided_turn_ok(root_state, self.cfg.decided_min_turn)
                         && self.cfg.decided_n1 < base_budget;
                     if decided_eligible
                         && *decided == DecidedState::Pending
@@ -5283,7 +5356,7 @@ impl Worker<'_> {
             && !pick_node.state.is_terminal()
         {
             let post_real = pick_node.state.real_base();
-            if post_real.winner == 0 && post_real.turn < MAX_TURNS {
+            if post_real.winner == 0 && !post_real.at_turn_cap() {
                 let bytes = Minions::encode_state(&post_real);
                 if seen.insert(bytes.clone()) {
                     self.var_local.push(VarRec {
@@ -5299,7 +5372,7 @@ impl Worker<'_> {
 
         // Determine how many random variations to harvest this turn (`floor + Bernoulli`).
         let post_turn = root.state.base.turn.saturating_add(1);
-        if post_turn >= MAX_TURNS {
+        if root.state.base.turn_cap > 0 && post_turn >= root.state.base.turn_cap {
             return;
         }
         let mult = var_early_mult_at(post_turn, self.cfg.var_early_mult);
@@ -5324,7 +5397,7 @@ impl Worker<'_> {
                 ch.terminal.is_none()
                     && !ch.state.is_terminal()
                     && ch.state.base.winner == 0
-                    && ch.state.base.turn < MAX_TURNS
+                    && !ch.state.base.at_turn_cap()
             })
             .map(|c| (c, f64::from(t1.nodes[c as usize].n)))
             .collect();
@@ -5353,7 +5426,7 @@ impl Worker<'_> {
                     continue;
                 }
                 let st = nd.state();
-                if st.is_terminal() || st.base.winner != 0 || st.base.turn >= MAX_TURNS {
+                if st.is_terminal() || st.base.winner != 0 || st.base.at_turn_cap() {
                     continue;
                 }
                 let val = (1.0 - sv).clamp(0.0, 1.0);
@@ -5401,7 +5474,7 @@ impl Worker<'_> {
                     );
                     let (child_idx, _) = t1_cands.swap_remove(j);
                     let post_real = t1.nodes[child_idx as usize].state.real_base();
-                    if post_real.winner == 0 && post_real.turn < MAX_TURNS {
+                    if post_real.winner == 0 && !post_real.at_turn_cap() {
                         let bytes = Minions::encode_state(&post_real);
                         if seen.insert(bytes.clone()) {
                             self.var_local.push(VarRec {
@@ -5444,7 +5517,7 @@ impl Worker<'_> {
                         );
                         let (sink_idx, _, val) = t2_cands.swap_remove(j);
                         let post_real = lat.nodes[sink_idx as usize].state().real_base();
-                        if post_real.winner == 0 && post_real.turn < MAX_TURNS {
+                        if post_real.winner == 0 && !post_real.at_turn_cap() {
                             let bytes = Minions::encode_state(&post_real);
                             if seen.insert(bytes.clone()) {
                                 self.var_local.push(VarRec {
@@ -5473,7 +5546,7 @@ impl Worker<'_> {
                     );
                     let (child_idx, _) = t1_cands.swap_remove(j);
                     let post_real = t1.nodes[child_idx as usize].state.real_base();
-                    if post_real.winner == 0 && post_real.turn < MAX_TURNS {
+                    if post_real.winner == 0 && !post_real.at_turn_cap() {
                         let bytes = Minions::encode_state(&post_real);
                         if seen.insert(bytes.clone()) {
                             self.var_local.push(VarRec {
@@ -5517,8 +5590,9 @@ impl Worker<'_> {
             return Ok(Next::Replace(self.fresh()?));
         }
         let root = &t1.nodes[0];
-        let root_turn = u32::from(root.state.base.turn);
-        let (eff_temp1, eff_dir1_frac) = effective_temp1_dir1(self.cfg, root_turn);
+        let played = u32::from(played_turns(self.cfg, &root.state.base));
+        let root_decided_ok = decided_turn_ok(&root.state.base, self.cfg.decided_min_turn);
+        let (eff_temp1, eff_dir1_frac) = effective_temp1_dir1(self.cfg, played);
         let pick = if decided_stopped {
             self.c.decided_stops.fetch_add(1, Relaxed);
             if self.cfg.t1.pick_lcb_c > 0.0 {
@@ -5576,10 +5650,7 @@ impl Worker<'_> {
             } else if self.cfg.distill_tau > 0.0 {
                 // Distilling: the expansions are the tier-2 records.
             } else if self.cfg.rooted_frac > 0.0 {
-                if !(decided_stopped
-                    && root_turn >= self.cfg.decided_min_turn
-                    && self.cfg.decided_skip_rooted)
-                {
+                if !(decided_stopped && root_decided_ok && self.cfg.decided_skip_rooted) {
                     if let (Some(mut lat), Some(q)) = (t1.nodes[0].lattice.take(), self.rooted_q) {
                         let target = t1.nodes[pick as usize].sink;
                         let mut nodes = lat.path_to_filtered(
@@ -5708,7 +5779,8 @@ impl Worker<'_> {
             let next_cap = if self.cfg.step_n1 > 0 {
                 self.step_budget()
             } else {
-                self.turn_budget(next_full, t.nodes[0].state.base.turn)
+                let next_played = played_turns(self.cfg, &t.nodes[0].state.base);
+                self.turn_budget(next_full, next_played)
             };
             // Guard: an interior node may have abandoned widening with 0 children
             // (`widen_done = true`) while still holding `n >= pcr_n1 + 1` backup visits;
@@ -6439,6 +6511,30 @@ fn pick_root_child(
 /// - Otherwise: `cfg.temp1`.
 /// - When `dir1_early_turns > 0 && turn >= dir1_early_turns`: effective `dir1_frac = 0.0`;
 ///   otherwise `cfg.dir1_frac`.
+/// Cap-relative turns played since game start: `cfg.turn_cap - state.turns_left()` when
+/// `cfg.turn_cap > 0` (opening-invariant at `turn_cap = opening_turns + cfg.turn_cap`),
+/// or `state.turn` when uncapped (`cfg.turn_cap == 0`).
+#[inline]
+fn played_turns(cfg: &GenConfig, state: &MinionsState) -> u16 {
+    if cfg.turn_cap > 0 {
+        cfg.turn_cap.saturating_sub(state.turns_left())
+    } else {
+        state.turn
+    }
+}
+
+/// Whether `decided_n1` early stop / `decided_skip_rooted` is eligible at `state`:
+/// anchored to `turns_left <= MAX_TURNS - decided_min_turn` so `decided_min_turn = 14`
+/// means `turns_left <= 16` at any cap (30/40/50) and never fires early when `turns_left > 16`.
+#[inline]
+fn decided_turn_ok(state: &MinionsState, decided_min_turn: u32) -> bool {
+    if decided_min_turn == 0 {
+        return true;
+    }
+    let min_t = decided_min_turn.min(u32::from(MAX_TURNS)) as u16;
+    state.turns_left() <= MAX_TURNS.saturating_sub(min_t)
+}
+
 #[inline]
 fn effective_temp1_dir1(cfg: &GenConfig, turn: u32) -> (f64, f64) {
     let temp1 = if cfg.temp1_greedy_turn > 0 && turn >= cfg.temp1_greedy_turn {
@@ -6596,10 +6692,18 @@ struct InFlight {
 }
 
 /// The bid at which the tier-1 values rate the opening on `(graveyards, water)` even
-/// (as [`crate::stepsp::bid_on_map`]).
-pub fn lattice_bid_on_map(eval: &dyn LatticeEval, graveyards: Bb, water: Bb) -> Result<i16> {
+/// under explicit `turn_cap` (as [`crate::stepsp::bid_on_map_cap`]).
+pub fn lattice_bid_on_map_cap(
+    eval: &dyn LatticeEval,
+    graveyards: Bb,
+    water: Bb,
+    turn_cap: u16,
+) -> Result<i16> {
     let v = |b: i16| -> Result<f32> {
-        let s = StepState::begin(&MinionsState::with_map_and_bid(b, graveyards, water), 0);
+        let s = StepState::begin(
+            &MinionsState::with_map_and_bid(b, graveyards, water).with_turn_cap(turn_cap),
+            0,
+        );
         Ok(eval.value(&[&s])?[0])
     };
     let (mut lo, mut hi) = (BID_MIN, BID_MAX);
@@ -6618,6 +6722,12 @@ pub fn lattice_bid_on_map(eval: &dyn LatticeEval, graveyards: Bb, water: Bb) -> 
         }
     }
     Ok(lo)
+}
+
+/// The bid at which the tier-1 values rate the opening on `(graveyards, water)` even
+/// at default `MAX_TURNS` (as [`crate::stepsp::bid_on_map`]).
+pub fn lattice_bid_on_map(eval: &dyn LatticeEval, graveyards: Bb, water: Bb) -> Result<i16> {
+    lattice_bid_on_map_cap(eval, graveyards, water, MAX_TURNS)
 }
 
 /// The bid at which the tier-1 values rate the opening even (as
@@ -7033,7 +7143,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
     );
     let bid = match cfg.handicap {
         Some(h) => h,
-        None => lattice_bid(eval.as_ref())?,
+        None => lattice_bid_on_map_cap(eval.as_ref(), DEFAULT_GRAVEYARD_BB, 0, cfg.turn_cap)?,
     };
     let lview_v2 = if cfg.lview {
         match eval_lview_v2_opt(eval.as_ref()) {
@@ -8266,7 +8376,8 @@ fn first_turn_only() -> bool {
 mod tests {
     use std::collections::HashSet;
     use std::env;
-    use std::fs;
+    use std::fs::{self, create_dir_all, read_to_string, write as fs_write};
+    use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::process;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -8277,19 +8388,22 @@ mod tests {
     use anyhow::Result;
     use half::f16;
     use playground_core::Game;
-    use serde_json::{from_slice, json, to_vec, Value};
+    use serde_json::{from_slice, from_str, json, to_vec, Value};
 
     use super::{
-        atomic_tmp_path, build_var_pool, effective_temp1_dir1, generate, is_decided_turn,
-        load_carryover, load_mvar, load_pool, make_worker, outcome_z, pick_root_child, req_is_t1,
-        rooted_phase, save_carryover, save_mvar, save_pool, select_stage_balanced,
-        t1_batch_should_send, t1_quota_progress, terminal_winner_turn, var_early_mult_at,
-        var_pool_quotas, CarriedGame, CarryoverMeta, DecidedState, GenConfig, GenCounters, Next,
-        Req, RootedGroup, RootedPool, Task, VarPoolConfig, VarRec, Worker, CARRYOVER_MAGIC,
-        CARRYOVER_VERSION, E_REC_BYTES, HANDICAP_MEAN, MVAR_MAGIC, T2_KID_BYTES, T2_REC_BYTES,
-        VAR_SRC_CHOSEN, VAR_SRC_T1, VAR_SRC_T2,
+        atomic_tmp_path, build_var_pool, decided_turn_ok, effective_temp1_dir1, encode_turn_lv,
+        generate, is_decided_turn, load_carryover, load_mvar, load_pool, make_worker, outcome_z,
+        pick_root_child, played_turns, req_is_t1, rooted_phase, save_carryover, save_mvar,
+        save_pool, select_stage_balanced, t1_batch_should_send, t1_quota_progress,
+        terminal_winner_turn, var_early_mult_at, var_pool_quotas, CarriedGame, CarryoverMeta,
+        DecidedState, GenConfig, GenCounters, Next, Req, RootedGroup, RootedPool, Task,
+        VarPoolConfig, VarRec, Worker, CARRYOVER_MAGIC, CARRYOVER_VERSION, E_REC_BYTES,
+        HANDICAP_MEAN, MVAR_MAGIC, T2_KID_BYTES, T2_REC_BYTES, VAR_SRC_CHOSEN, VAR_SRC_T1,
+        VAR_SRC_T2,
     };
-    use crate::game::{Minions, MinionsState, LEGACY_STATE_BYTES, MAX_TURNS, STATE_BYTES};
+    use crate::game::{
+        Minions, MinionsState, LEGACY_STATE_BYTES, MAX_TURNS, STATE_BYTES, STATE_BYTES_V2,
+    };
     use crate::lattice::tests::HashLatticeEval;
     use crate::lattice::{
         noisy_pick, ExpandOut, ExpandReq, Key, LatticeEval, Pending, RootedParams, ValueOut,
@@ -8298,15 +8412,19 @@ mod tests {
     use crate::lattice_ort::{eval_lview_v2, eval_lview_v2_opt, set_probe_lview_v2};
     use crate::lattice_ui::board_hex;
     use crate::lview::LV_SPAWN_SKIP;
-    use crate::map::{generate_random_map, DEFAULT_GRAVEYARD_BB, NUM_CELLS, STANDARD_MAPS};
+    use crate::map::{
+        generate_random_map, idx, DEFAULT_GRAVEYARD_BB, NEIGHBORS, NO_CELL, NUM_CELLS,
+        STANDARD_MAPS,
+    };
     use crate::selfplay::random_opening;
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
     use crate::steps::{Stage, StepState, MAX_ACTIVE, N_SCALARS};
     use crate::stepsp::{
-        lattice_even_bid, with_money_bid, EVEN_BID_MAX, OUTCOME_AT, REC_BYTES,
+        lattice_even_bid, outcome_code, with_money_bid, EVEN_BID_MAX, OUTCOME_AT, REC_BYTES,
     };
     use crate::tier1::{T1Params, Tier1};
+    use crate::units::{Unit, NUM_UNITS};
 
     struct TempDir(PathBuf);
 
@@ -8370,6 +8488,7 @@ mod tests {
             decided_spread: 0.02,
             decided_skip_rooted: false,
             decided_min_turn: 0,
+            turn_cap: MAX_TURNS,
             decided_min_child_visits: 0,
             decided_skip_quota: false,
             t1_early_n1: 0,
@@ -9676,6 +9795,7 @@ mod tests {
             random_handicap: true,
             random_map_frac: 0.0,
             water_frac: 0.0,
+            turn_cap: MAX_TURNS,
         };
         let summary = build_var_pool(&vp_cfg).unwrap();
         assert_eq!(summary.total, 16);
@@ -9754,6 +9874,7 @@ mod tests {
             random_handicap: true,
             random_map_frac: 0.0,
             water_frac: 0.0,
+            turn_cap: MAX_TURNS,
         };
         let sum_a = build_var_pool(&base_vp).unwrap();
         let sum_b = build_var_pool(&VarPoolConfig {
@@ -12451,6 +12572,7 @@ mod tests {
             random_handicap: false,
             random_map_frac: 1.0,
             water_frac: 0.0,
+            turn_cap: MAX_TURNS,
         };
         let summary = build_var_pool(&vp).unwrap();
         // Legacy and v2 copies of `std_pos` must deduplicate into 1, plus `rand_pos` = 2 unique at depth 3.
@@ -12532,6 +12654,7 @@ mod tests {
             random_handicap: false,
             random_map_frac: 0.0,
             water_frac: 0.5,
+            turn_cap: MAX_TURNS,
         };
         assert!(build_var_pool(&bad_vp).is_err());
 
@@ -12593,5 +12716,334 @@ mod tests {
                 seen_ids.len()
             );
         }
+    }
+
+    #[test]
+    fn turn_cap_virtual_turn_records_and_outcome_code() {
+        // 1. Cap=30: encode_turn_lv writes exact `turn`, matching old bytes bit-for-bit.
+        let mut s30 = MinionsState::with_bid(3).with_turn_cap(30);
+        s30.turn = 14;
+        let st30 = StepState::begin(&s30, 1);
+        let mut rec30 = Vec::new();
+        encode_turn_lv(&st30, 0.6, 0.5, 0, 10, true, &mut rec30);
+        assert_eq!(u16::from_le_bytes([rec30[12], rec30[13]]), 14);
+
+        // 2. Opening-invariant (turn=4, turn_cap=44): turns_left=40 -> eff_turn=0;
+        //    later turn=39 (5 left) -> eff_turn=25; adjudication at turn=44 -> eff_end_turn=30.
+        let mut s_early = MinionsState::with_bid(3).with_turn_cap(44);
+        s_early.turn = 4;
+        let st_early = StepState::begin(&s_early, 2);
+        let mut rec_early = Vec::new();
+        encode_turn_lv(&st_early, 0.6, 0.5, 0, 10, true, &mut rec_early);
+        let vt_early = u16::from_le_bytes([rec_early[12], rec_early[13]]);
+        assert_eq!(vt_early, 0);
+
+        let mut s_late = MinionsState::with_bid(3).with_turn_cap(44);
+        s_late.turn = 39;
+        let st_late = StepState::begin(&s_late, 2);
+        let mut rec_late = Vec::new();
+        encode_turn_lv(&st_late, 0.6, 0.5, 0, 10, true, &mut rec_late);
+        let vt_late = u16::from_le_bytes([rec_late[12], rec_late[13]]);
+        assert_eq!(vt_late, 25);
+
+        let mut s_adj = MinionsState::with_bid(3).with_turn_cap(44);
+        s_adj.turn = 44;
+        s_adj.winner = 1;
+        let st_adj = StepState::begin(&s_adj, 2);
+        let (winner, eff_end) = terminal_winner_turn(None, &st_adj, Some(0.75));
+        assert_eq!(winner, 1);
+        assert_eq!(eff_end, MAX_TURNS);
+        assert!(vt_early <= eff_end && vt_late <= eff_end);
+
+        // Delta stored in outcome_code satisfies vt + delta == eff_end (30 on adj, 25 on 5-left win).
+        let code_adj = outcome_code(0, winner, vt_late, eff_end);
+        assert_eq!(code_adj & 3, 3);
+        assert_eq!(vt_late + (code_adj >> 2), 30);
+
+        let mut s_win5 = MinionsState::with_bid(3).with_turn_cap(44);
+        s_win5.turn = 39;
+        s_win5.winner = 1;
+        let (_, eff_end5) = terminal_winner_turn(None, &StepState::begin(&s_win5, 2), Some(0.79));
+        assert_eq!(eff_end5, 25);
+        let code_win5 = outcome_code(0, 1, vt_early, eff_end5);
+        assert_eq!(vt_early + (code_win5 >> 2), 25);
+    }
+
+    #[test]
+    fn load_carryover_upgrades_v2_to_v3_and_respects_turn_cap() {
+        let dir = tempdir().unwrap();
+        let meta = CarryoverMeta {
+            lview: true,
+            lview_v2: true,
+            t1_final: true,
+        };
+
+        // 1. Construct a valid v2 MCAR file (`state_bytes == STATE_BYTES_V2`).
+        let mut ms_now = MinionsState::with_bid(4);
+        ms_now.turn = 8;
+        let v3_now = Minions::encode_state(&ms_now);
+        let v2_now = &v3_now[..STATE_BYTES_V2];
+
+        let mut ms_prev = MinionsState::with_bid(4);
+        ms_prev.turn = 7;
+        let v3_prev = Minions::encode_state(&ms_prev);
+        let v2_prev = &v3_prev[..STATE_BYTES_V2];
+
+        let hex_v2 = |b: &[u8]| -> String {
+            let mut s = String::with_capacity(b.len() * 2);
+            for &x in b {
+                s.push_str(&format!("{x:02x}"));
+            }
+            s
+        };
+        let glog_bytes = to_vec(&vec![json!({
+            "pos": hex_v2(v2_prev),
+            "final": hex_v2(v2_now),
+        })])
+        .unwrap();
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(CARRYOVER_MAGIC);
+        raw.extend_from_slice(&CARRYOVER_VERSION.to_le_bytes());
+        raw.extend_from_slice(&(NUM_CELLS as u16).to_le_bytes());
+        raw.push(meta.to_flags());
+        raw.push(0);
+        raw.extend_from_slice(&(REC_BYTES as u32).to_le_bytes());
+        raw.extend_from_slice(&(STATE_BYTES_V2 as u32).to_le_bytes());
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&777u64.to_le_bytes());
+        raw.extend_from_slice(&1u16.to_le_bytes());
+        raw.extend_from_slice(&0u16.to_le_bytes());
+        raw.extend_from_slice(v2_now);
+        raw.extend_from_slice(&0u32.to_le_bytes()); // lv_count
+        raw.extend_from_slice(&1u32.to_le_bytes()); // final_count
+        raw.extend_from_slice(&12u32.to_le_bytes());
+        raw.extend_from_slice(v2_prev);
+        raw.extend_from_slice(&(glog_bytes.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&glog_bytes);
+
+        let v2_path = dir.path().join("carryover_v2.bin");
+        fs_write(&v2_path, &raw).unwrap();
+        let loaded = load_carryover(&v2_path, meta).expect("v2 carryover must load & upgrade");
+        assert_eq!(loaded.games.len(), 1);
+        let g = &loaded.games[0];
+        assert_eq!(g.state.len(), STATE_BYTES);
+        assert_eq!(Minions::decode_state(&g.state).unwrap().turn_cap, MAX_TURNS);
+        assert_eq!(g.final_pending[0].0.len(), STATE_BYTES);
+        assert_eq!(
+            g.glog_turns[0]["pos"].as_str().unwrap().len(),
+            STATE_BYTES * 2
+        );
+        assert_eq!(
+            g.glog_turns[0]["final"].as_str().unwrap().len(),
+            STATE_BYTES * 2
+        );
+
+        let roundtrip_path = dir.path().join("carryover_v3.bin");
+        save_carryover(&roundtrip_path, meta, &loaded.games).unwrap();
+        let reloaded = load_carryover(&roundtrip_path, meta).unwrap();
+        assert_eq!(reloaded.games.len(), 1);
+
+        // 2. v3 carryover accepts turn=35 (cap=40) and turn=55 (cap=0), rejects turn=40 (cap=40).
+        let mut g_cap40 = MinionsState::with_bid(3).with_turn_cap(40);
+        g_cap40.turn = 35;
+        let mut g_uncapped = MinionsState::with_bid(3).with_turn_cap(0);
+        g_uncapped.turn = 55;
+        let games_v3 = vec![
+            CarriedGame {
+                salt: 101,
+                gens_carried: 1,
+                state: Minions::encode_state(&g_cap40),
+                lv_pending: Vec::new(),
+                final_pending: Vec::new(),
+                glog_turns: Vec::new(),
+            },
+            CarriedGame {
+                salt: 102,
+                gens_carried: 1,
+                state: Minions::encode_state(&g_uncapped),
+                lv_pending: Vec::new(),
+                final_pending: Vec::new(),
+                glog_turns: Vec::new(),
+            },
+        ];
+        let v3_live = dir.path().join("carryover_v3_live.bin");
+        save_carryover(&v3_live, meta, &games_v3).unwrap();
+        let loaded_live = load_carryover(&v3_live, meta).unwrap();
+        assert_eq!(loaded_live.games.len(), 2);
+        assert_eq!(Minions::decode_state(&loaded_live.games[0].state).unwrap().turn_cap, 40);
+        assert_eq!(Minions::decode_state(&loaded_live.games[1].state).unwrap().turn_cap, 0);
+
+        let mut g_at_cap = MinionsState::with_bid(3).with_turn_cap(40);
+        g_at_cap.turn = 40;
+        let bad_path = dir.path().join("carryover_v3_at_cap.bin");
+        save_carryover(
+            &bad_path,
+            meta,
+            &[CarriedGame {
+                salt: 103,
+                gens_carried: 1,
+                state: Minions::encode_state(&g_at_cap),
+                lv_pending: Vec::new(),
+                final_pending: Vec::new(),
+                glog_turns: Vec::new(),
+            }],
+        )
+        .unwrap();
+        assert!(load_carryover(&bad_path, meta).is_err());
+    }
+
+    #[test]
+    fn build_var_pool_upgrades_v2_and_retains_turn_ge_30_at_cap_40() {
+        let dir = tempdir().unwrap();
+        let mut s_t5 = MinionsState::with_bid(3);
+        s_t5.turn = 5;
+        let v3_t5 = Minions::encode_state(&s_t5);
+        let v2_t5 = v3_t5[..STATE_BYTES_V2].to_vec();
+
+        let mut s_t32 = MinionsState::with_bid(3).with_turn_cap(40);
+        s_t32.turn = 32;
+        let v3_t32 = Minions::encode_state(&s_t32);
+
+        // Save two separate MVAR files: one v2 (`STATE_BYTES_V2`) and one v3 (`STATE_BYTES`).
+        let mvar_v2 = dir.path().join("v2.mvar");
+        save_mvar(
+            &mvar_v2,
+            &[VarRec {
+                state: v2_t5,
+                turn: 5,
+                value: 0.5,
+                source: VAR_SRC_CHOSEN,
+            }],
+        )
+        .unwrap();
+        let mvar_v3 = dir.path().join("v3.mvar");
+        save_mvar(
+            &mvar_v3,
+            &[
+                // Duplicate of v2_t5 in v3 format -> must deduplicate to 1!
+                VarRec {
+                    state: v3_t5,
+                    turn: 5,
+                    value: 0.5,
+                    source: VAR_SRC_T1,
+                },
+                // Depth 32 >= MAX_TURNS -> retained when turn_cap = 40!
+                VarRec {
+                    state: v3_t32,
+                    turn: 32,
+                    value: 0.5,
+                    source: VAR_SRC_CHOSEN,
+                },
+            ],
+        )
+        .unwrap();
+
+        let out_pool = dir.path().join("pool40.bin");
+        let summary = build_var_pool(&VarPoolConfig {
+            inputs: vec![mvar_v2, mvar_v3],
+            out: out_pool.clone(),
+            count: 4,
+            seed: 9,
+            start_frac: 0.5,
+            peak_turn: 10,
+            exp_base: 1.2,
+            even_tau: 0.15,
+            even_tol: 0.0,
+            handicap_mean: HANDICAP_MEAN,
+            handicap_std: 1.0,
+            random_handicap: false,
+            random_map_frac: 0.0,
+            water_frac: 0.0,
+            turn_cap: 40,
+        })
+        .unwrap();
+        assert_eq!(summary.dedup_supply.len(), 40);
+        assert_eq!(summary.dedup_supply[5], 1, "v2 and v3 copies of t=5 must dedup to 1");
+        assert_eq!(summary.dedup_supply[32], 1, "t=32 must be retained at turn_cap=40");
+
+        let pool = load_pool(&out_pool).unwrap();
+        assert_eq!(pool.len(), 4);
+        assert!(pool.iter().any(|s| s.real_base().turn == 32 && s.real_base().turn_cap == 40));
+        assert!(pool.iter().any(|s| s.real_base().turn == 0 && s.real_base().turn_cap == 40));
+    }
+
+    #[test]
+    fn decided_turn_ok_played_turns_and_log_end_root_necro_kill() {
+        // 1. decided_turn_ok gates on turns_left <= 16 when decided_min_turn == 14.
+        let check = |turn: u16, cap: u16| -> bool {
+            let mut s = MinionsState::with_bid(0).with_turn_cap(cap);
+            s.turn = turn;
+            decided_turn_ok(&s, 14)
+        };
+        assert!(!check(13, 30));
+        assert!(check(14, 30));
+        assert!(!check(23, 40));
+        assert!(check(24, 40));
+        assert!(!check(33, 50));
+        assert!(check(34, 50));
+        assert!(!check(17, 34));
+        assert!(check(18, 34));
+        assert!(!check(80, 0), "uncapped games must never trigger decided_min_turn=14");
+
+        // 2. played_turns anchors per-turn schedules to opening-invariant played turns.
+        let dir = tempdir().unwrap();
+        let mut cfg = base_cfg(dir.path().to_path_buf());
+        cfg.turn_cap = 40;
+        let mut s44 = MinionsState::with_bid(0).with_turn_cap(44);
+        s44.turn = 4;
+        assert_eq!(played_turns(&cfg, &s44), 0);
+        s44.turn = 10;
+        assert_eq!(played_turns(&cfg, &s44), 6);
+
+        cfg.turn_cap = 0;
+        let mut s0 = MinionsState::with_bid(0).with_turn_cap(0);
+        s0.turn = 12;
+        assert_eq!(played_turns(&cfg, &s0), 12);
+
+        // 3. log_end logs accurate non-zero winner on root Necro kills (from == None).
+        let mut cfg_log = base_cfg(dir.path().to_path_buf());
+        cfg_log.game_log = true;
+        let c = GenCounters::default();
+        let t1_dir = dir.path().join("t1");
+        let t2_dir = dir.path().join("t2");
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
+        let mut wk = make_worker(&cfg_log, 3, true, 0, &t1_dir, &t2_dir, &c);
+
+        // Place 3 side-0 Serpents adjacent to side-1 Necromancer (3 * 3 = 9 >= 7 HP -> root Necro kill).
+        let mut nk = MinionsState::with_bid(0).with_turn_cap(40);
+        nk.cells.fill(0);
+        nk.turn = 6;
+        nk.side = 0;
+        let my_necro = idx(0, 0);
+        let opp_necro = idx(3, 3);
+        nk.cells[my_necro as usize] = 1 + Unit::Necromancer as u8;
+        nk.cells[opp_necro as usize] = 1 + Unit::Necromancer as u8 + NUM_UNITS as u8;
+        let mut placed = 0;
+        for &nb in &NEIGHBORS[opp_necro as usize] {
+            if nb != NO_CELL && nb != my_necro && placed < 3 {
+                nk.cells[nb as usize] = 1 + Unit::Serpent as u8;
+                placed += 1;
+            }
+        }
+        assert_eq!(placed, 3);
+        let st_nk = StepState::begin(&nk, 555);
+        assert_eq!(st_nk.real_base().winner, 0);
+        wk.glog
+            .as_mut()
+            .unwrap()
+            .live
+            .insert(555, vec![json!({"turn": 6})]);
+        wk.log_end(555, None, &st_nk).unwrap();
+        wk.glog.as_mut().unwrap().games.flush().unwrap();
+
+        let logged = read_to_string(dir.path().join("games/w00.jsonl")).unwrap();
+        let entry: Value = from_str(logged.trim()).unwrap();
+        assert_eq!(
+            entry["winner"].as_u64(),
+            Some(1),
+            "root Necro kill must log real winner=1, not 0"
+        );
     }
 }

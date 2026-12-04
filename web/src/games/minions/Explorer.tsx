@@ -49,6 +49,7 @@ interface Summary {
   a_first?: boolean;
   pair?: number;
   board_n?: 7 | 10 | null;
+  turn_cap?: number;
   start_turn: number | null;
   final_turn: number | null;
   n_turns: number;
@@ -252,10 +253,15 @@ const STATS: Stat[] = [
   {
     key: "early",
     label: "ended before the cap",
-    hint: "finished games whose final turn is under 30: a necromancer kill or graveyard win",
+    hint: "finished games ended by a necromancer kill or graveyard win before reaching their turn cap",
     value: (s) => {
       const d = done(s);
-      return pct(d.filter((g) => (g.final_turn ?? 30) < 30).length / Math.max(1, d.length));
+      return pct(
+        d.filter((g) => {
+          const cap = g.turn_cap ?? 30;
+          return cap === 0 || (g.final_turn ?? cap) < cap;
+        }).length / Math.max(1, d.length),
+      );
     },
   },
   { key: "start", label: "start turn (mean)", value: (s) => fmt(mean(s.map((g) => g.start_turn)), 1) },
@@ -1562,7 +1568,12 @@ export function Explorer({ onBack }: { onBack: () => void }) {
       case "finished": return s.filter((g) => !g.unfinished);
       case "awins": return s.filter(aWon);
       case "alosses": return s.filter(aLost);
-      case "early": return s.filter((g) => !g.unfinished && (g.final_turn ?? 30) < 30);
+      case "early":
+        return s.filter((g) => {
+          if (g.unfinished) return false;
+          const cap = g.turn_cap ?? 30;
+          return cap === 0 || (g.final_turn ?? cap) < cap;
+        });
       case "refuted": return s.filter((g) => (g.refuted_fav ?? 0) > 0);
       default: return s;
     }

@@ -92,6 +92,7 @@ import {
   hasAttacked,
   hasMoved,
   hexToBytes,
+  initialBoard,
   initialRandomMapBoard,
   initialStandardMapBoard,
   isExhausted,
@@ -224,9 +225,23 @@ const SIDE_INK = ["#4a3506", "#ffffff"] as const;
 /** Side colours as text on the dark analysis surface (>= 4.5:1). */
 const SIDE_TEXT_DARK = ["#facc15", "#60a5fa"] as const;
 
+const TURN_CAP_STORAGE_KEY = "minions.turnCap.v1";
+const TURN_CAP_OPTIONS: readonly { value: number; label: string }[] = [
+  { value: 0, label: "No cap (∞)" },
+  { value: 30, label: "30 turns" },
+  { value: 40, label: "40 turns" },
+  { value: 50, label: "50 turns" },
+  { value: 60, label: "60 turns" },
+];
+const VALID_TURN_CAPS = new Set(TURN_CAP_OPTIONS.map((o) => o.value));
+
 /** Which of the three endings this was, read back off the final position. */
 function endReason(d: DecodedBoard, o: Outcome): string {
-  if (o === Outcome.DRAW) return `turn ${d.turn} cap reached with net worth level at $${netWorth(d, 0)}`;
+  if (o === Outcome.DRAW) {
+    return d.turnCap > 0
+      ? `turn ${d.turn}/${d.turnCap} cap reached with net worth level at $${netWorth(d, 0)}`
+      : `draw at turn ${d.turn} with net worth level at $${netWorth(d, 0)}`;
+  }
   const loser = o === Outcome.FIRST_WINS ? 1 : 0;
   const winner = 1 - loser;
   const necroAlive = d.cells.some((c) => c !== 0 && pieceSide(c) === loser && !!UNITS[pieceUnit(c)].necromancer);
@@ -237,17 +252,21 @@ function endReason(d: DecodedBoard, o: Outcome): string {
   if (d.side === winner && held >= d.spec.graveyardsToWin) {
     return `${SIDE_LABEL[winner]} held ${held} of the ${d.graveyardCells.length} graveyards at the end of ${SIDE_LABEL[loser]}'s turn`;
   }
-  return `turn ${d.turn} cap reached — ${SIDE_LABEL[winner]} ahead on net worth, $${netWorth(d, winner)} to $${netWorth(d, loser)}`;
+  return d.turnCap > 0
+    ? `turn ${d.turn}/${d.turnCap} cap reached — ${SIDE_LABEL[winner]} ahead on net worth, $${netWorth(d, winner)} to $${netWorth(d, loser)}`
+    : `turn ${d.turn} — ${SIDE_LABEL[winner]} ahead on net worth, $${netWorth(d, winner)} to $${netWorth(d, loser)}`;
 }
 
-function outcomeLabel(o: Outcome): string {
+function outcomeLabel(o: Outcome, d?: DecodedBoard | null): string {
   switch (o) {
     case Outcome.FIRST_WINS:
       return "Yellow takes the board";
     case Outcome.SECOND_WINS:
       return "Blue takes the board";
     case Outcome.DRAW:
-      return "Draw — level on net worth at the cap";
+      return d && d.turnCap > 0
+        ? `Draw — level on net worth at turn ${d.turnCap} cap`
+        : "Draw — level on net worth";
     default:
       return "";
   }
@@ -548,6 +567,30 @@ export function MinionsBoard({
   // position; `walk` is the variation being viewed, which never touches the
   // game — the engine applies it to a copy and the board renders what comes
   // back.
+  const [selectedTurnCap, setSelectedTurnCap] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem(TURN_CAP_STORAGE_KEY);
+      if (raw !== null) {
+        const parsed = Number(raw);
+        if (Number.isInteger(parsed) && VALID_TURN_CAPS.has(parsed)) return parsed;
+      }
+    } catch {
+      /* ignore storage errors */
+    }
+    return 0;
+  });
+  const selectedTurnCapRef = useRef(selectedTurnCap);
+  selectedTurnCapRef.current = selectedTurnCap;
+  const persistSelectedTurnCap = useCallback((cap: number) => {
+    setSelectedTurnCap(cap);
+    selectedTurnCapRef.current = cap;
+    try {
+      localStorage.setItem(TURN_CAP_STORAGE_KEY, String(cap));
+    } catch {
+      /* ignore storage errors */
+    }
+  }, []);
+
   const [analysisOn, setAnalysisOn] = useState(false);
   // Optional deep-link params from the Minions UI (`/playground` -> `?view=play&game=minions&search=ID&state=HEX`).
   const deepLinkSearchId = useMemo(() => {
@@ -860,7 +903,7 @@ export function MinionsBoard({
     setRing([]);
   }, []);
 
-  const newGame = useCallback(async (initialHex?: string | null) => {
+  const newGame = useCallback(async (initialHex?: string | null, defaultTurnCap?: number) => {
     engineAbort.current?.abort();
     engineTurnRef.current = null;
     invalidateView();
@@ -882,9 +925,28 @@ export function MinionsBoard({
       const req = initialState
         ? create(NewGameRequestSchema, { gameId: GameId.MINIONS, initialState })
         : create(NewGameRequestSchema, { gameId: GameId.MINIONS });
-      const h = await client.newGame(req);
-      const st = await client.getState(h);
+      let h = await client.newGame(req);
+      let st = await client.getState(h);
       if (unmounted.current || seq !== gameSeq.current) return;
+      // On bare initial boot (no explicit `initialHex`), discover the server's
+      // board size from `st`, then stamp the selected `defaultTurnCap` if needed.
+      if (!initialState && defaultTurnCap !== undefined) {
+        const decoded = safeDecode(st);
+        if (decoded && decoded.turnCap !== defaultTurnCap) {
+          const stamped = gameStateFromDecoded({ ...decoded, turnCap: defaultTurnCap });
+          try {
+            const h2 = await client.newGame(
+              create(NewGameRequestSchema, { gameId: GameId.MINIONS, initialState: stamped }),
+            );
+            const st2 = await client.getState(h2);
+            if (unmounted.current || seq !== gameSeq.current) return;
+            h = h2;
+            st = st2;
+          } catch {
+            // Fall back to server's default state if connected to an older pre-v3 server.
+          }
+        }
+      }
       setHandle(h);
       handleAt.current = 0;
       commitHist(H.newHistory(st));
@@ -905,7 +967,7 @@ export function MinionsBoard({
   }, [client, commitHist, dropAnalysis, invalidateView, leaveRing, setBusy, setHandle]);
 
   useEffect(() => {
-    void newGame(deepLinkStateHex);
+    void newGame(deepLinkStateHex, deepLinkStateHex ? undefined : selectedTurnCapRef.current);
   }, [newGame, deepLinkStateHex]);
 
   /** Move the board to a recorded position.
@@ -2776,20 +2838,46 @@ export function MinionsBoard({
   };
   const restart = () => {
     if (tcOn) resetClock();
-    void newGame();
+    const n = d?.n ?? DEFAULT_N;
+    void newGame(bytesToHex(encodeBoard(initialBoard(getBoardSpec(n), { turnCap: selectedTurnCap }))));
   };
   const restartRandomMap = () => {
     if (tcOn) resetClock();
     const n = d?.n ?? DEFAULT_N;
-    void newGame(bytesToHex(encodeBoard(initialRandomMapBoard(getBoardSpec(n), { withWater: true }))));
+    void newGame(
+      bytesToHex(encodeBoard(initialRandomMapBoard(getBoardSpec(n), { withWater: true, turnCap: selectedTurnCap }))),
+    );
   };
   const restartStandardMap = (mapId: string) => {
     if (tcOn) resetClock();
     if (mapId === "default") {
-      void newGame();
+      void newGame(bytesToHex(encodeBoard(initialBoard(getBoardSpec(10), { turnCap: selectedTurnCap }))));
       return;
     }
-    void newGame(bytesToHex(encodeBoard(initialStandardMapBoard(getBoardSpec(10), mapId))));
+    void newGame(
+      bytesToHex(encodeBoard(initialStandardMapBoard(getBoardSpec(10), mapId, { turnCap: selectedTurnCap }))),
+    );
+  };
+  const onChangeTurnCap = (cap: number) => {
+    persistSelectedTurnCap(cap);
+    // If sitting on a fresh untouched Turn 0 opening (no moves played yet), apply
+    // the new turn cap immediately while preserving the current map layout.
+    if (
+      !busy &&
+      !thinking &&
+      hist &&
+      hist.nodes.size === 1 &&
+      d &&
+      d.turn === 0 &&
+      d.ply === 0 &&
+      d.turnCap !== cap &&
+      !compose &&
+      !walk &&
+      !deepLinkStateHex
+    ) {
+      if (tcOn) resetClock();
+      void newGame(bytesToHex(encodeBoard({ ...d, turnCap: cap })));
+    }
   };
   const activeStandardMap = d && d.n === 10 ? findStandardMapPreset(d.graveyardMask, d.waterMask) : null;
 
@@ -2826,7 +2914,7 @@ export function MinionsBoard({
           <VariantBadge boardN={d?.n ?? null} mode={mode} />
           {(state == null || d == null || !inProgress) && (
             <span style={{ fontSize: "0.82rem", color: "var(--text-muted)" }}>
-              {state == null ? "Loading…" : d == null ? "Unreadable position" : outcomeLabel(state.outcome)}
+              {state == null ? "Loading…" : d == null ? "Unreadable position" : outcomeLabel(state.outcome, d)}
             </span>
           )}
           {thinking && <span className="badge badge--accent">engine thinking…</span>}
@@ -2849,6 +2937,12 @@ export function MinionsBoard({
         <div className="minions-toolbar-group">
           <SeatPicker side={0} label={SIDE_LABEL[0]} seat={firstSeat} onChange={(v) => changeSeat(0, v)} />
           <SeatPicker side={1} label={SIDE_LABEL[1]} seat={secondSeat} onChange={(v) => changeSeat(1, v)} />
+          <TurnCapPicker
+            turnCap={selectedTurnCap}
+            activeTurnCap={d?.turnCap ?? null}
+            disabled={busy}
+            onChange={onChangeTurnCap}
+          />
           <button type="button" className="btn btn--sm btn--primary" onClick={restart} disabled={busy}>
             New game
           </button>
@@ -2954,7 +3048,7 @@ export function MinionsBoard({
           }}
         >
           <div>
-            <div style={{ fontSize: "1.02rem", fontWeight: 700 }}>Game over — {outcomeLabel(state.outcome)}</div>
+            <div style={{ fontSize: "1.02rem", fontWeight: 700 }}>Game over — {outcomeLabel(state.outcome, d)}</div>
             <div style={{ fontSize: "0.84rem", opacity: 0.9 }}>{endReason(d, state.outcome)}</div>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: "0.4rem", flexWrap: "wrap" }}>
@@ -2986,7 +3080,7 @@ export function MinionsBoard({
           <span aria-hidden>⚠</span>
           <span>
             <strong>Cannot draw this position.</strong> The engine sent a {shownState.payload.length}-byte state; expected
-            133/165 (7×7) or 235/267 (10×10). Is the engine built for a different board size?
+            133/165/167 (7×7) or 235/267/269 (10×10). Is the engine built for a different board size?
           </span>
         </div>
       )}
@@ -3124,7 +3218,7 @@ export function MinionsBoard({
               necroLethal={necroLethal}
               ambientSide={boardLive && d.winner === 0 ? d.side : null}
               control={control}
-              gameOver={!boardLive && state != null && !walk && !compose ? outcomeLabel(state.outcome) : null}
+              gameOver={!boardLive && state != null && !walk && !compose ? outcomeLabel(state.outcome, d) : null}
               inspectStore={inspectStore}
               dragStore={dragStore}
               svgRef={boardSvgRef}
@@ -3171,8 +3265,15 @@ export function MinionsBoard({
                     {!boardLive ? "Game over" : ringMode ? "Cyclic move" : `${d.side === 0 ? "Yellow" : "Blue"} turn`}
                   </strong>
                 </div>
-                <span className="badge badge--muted">
-                  Turn {d.turn} · ${d.money[me]}
+                <span
+                  className="badge badge--muted"
+                  title={
+                    d.turnCap === 0
+                      ? `Turn ${d.turn} (no turn cap)`
+                      : `Turn ${d.turn} of ${d.turnCap}`
+                  }
+                >
+                  {d.turnCap === 0 ? `Turn ${d.turn} · ∞` : `Turn ${d.turn}/${d.turnCap}`} · ${d.money[me]}
                 </span>
               </div>
 
@@ -4257,6 +4358,50 @@ const LiveUnitInspector = memo(function LiveUnitInspector({
     />
   );
 });
+
+function TurnCapPicker({
+  turnCap,
+  activeTurnCap,
+  disabled,
+  onChange,
+}: {
+  turnCap: number;
+  activeTurnCap: number | null;
+  disabled: boolean;
+  onChange: (cap: number) => void;
+}) {
+  const activeDesc =
+    activeTurnCap == null ? null : activeTurnCap === 0 ? "No cap (∞)" : `${activeTurnCap} turns`;
+  const mismatch = activeTurnCap !== null && activeTurnCap !== turnCap;
+  return (
+    <label
+      className="turn-cap-picker"
+      title={
+        mismatch && activeDesc
+          ? `Turn cap for new games (current game: ${activeDesc})`
+          : "Turn cap for new games (No cap = play until necromancer kill or graveyard win)"
+      }
+    >
+      <span>Turn cap</span>
+      <select
+        value={turnCap}
+        disabled={disabled}
+        aria-label="Turn cap"
+        onChange={(e) => {
+          const v = Number(e.target.value);
+          e.currentTarget.blur();
+          if (Number.isInteger(v) && VALID_TURN_CAPS.has(v)) onChange(v);
+        }}
+      >
+        {TURN_CAP_OPTIONS.map((opt) => (
+          <option key={opt.value} value={opt.value}>
+            {opt.label}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
 
 function StandardMapPicker({
   activeName,

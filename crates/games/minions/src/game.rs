@@ -191,7 +191,7 @@ pub fn game_score(state: &MinionsState, side: u8) -> f32 {
         }
         _ => 0.0f32,
     };
-    let speed = 10.0 * (MAX_TURNS.saturating_sub(state.turn)) as f32;
+    let speed = 10.0 * f32::from(state.turns_left());
     let material = net_worth(state, side) as f32 - net_worth(state, 1 - side) as f32;
     sign * speed + material
 }
@@ -329,9 +329,41 @@ pub struct MinionsState {
     pub graveyards: Bb,
     /// Water hex bitboard (bit `i` set iff cell `i` is water; always 0 in Step 1).
     pub water: Bb,
+    /// Adjudication turn cap (`0` = no turn cap / unlimited; `> 0` = adjudicate when
+    /// `winner == 0 && turn >= turn_cap`; default [`MAX_TURNS`]).
+    pub turn_cap: u16,
 }
 
 impl MinionsState {
+    /// Remaining half-turns before adjudication (`MAX_TURNS` when `turn_cap == 0`).
+    #[inline]
+    pub fn turns_left(&self) -> u16 {
+        if self.turn_cap == 0 {
+            MAX_TURNS
+        } else {
+            self.turn_cap.saturating_sub(self.turn)
+        }
+    }
+
+    /// Whether this state has reached its adjudication turn cap (`false` when `turn_cap == 0`).
+    #[inline]
+    pub fn at_turn_cap(&self) -> bool {
+        self.turn_cap > 0 && self.turn >= self.turn_cap
+    }
+
+    /// Return a copy of `self` with an explicit `turn_cap` (`0` = no turn cap).
+    #[inline]
+    pub fn with_turn_cap(mut self, turn_cap: u16) -> Self {
+        self.turn_cap = turn_cap;
+        self
+    }
+
+    /// Virtual 30-scale turn counter (`0..=MAX_TURNS`) derived from `turns_left()`.
+    /// Bit-exact with `self.turn` when `self.turn_cap == MAX_TURNS`.
+    #[inline]
+    pub fn virtual_turn(&self) -> u16 {
+        MAX_TURNS.saturating_sub(self.turns_left().min(MAX_TURNS))
+    }
     /// The position seen from the mover's side: rotated 180° and colour-swapped,
     /// so the side to move is always side 0 starting from the bottom-left.
     ///
@@ -380,10 +412,16 @@ impl MinionsState {
         out[..LEGACY_STATE_BYTES].copy_from_slice(&legacy[..LEGACY_STATE_BYTES]);
         out[LEGACY_STATE_BYTES..LEGACY_STATE_BYTES + 16]
             .copy_from_slice(&self.graveyards.to_le_bytes());
-        out[LEGACY_STATE_BYTES + 16..STATE_BYTES].copy_from_slice(&self.water.to_le_bytes());
+        out[LEGACY_STATE_BYTES + 16..STATE_BYTES_V2].copy_from_slice(&self.water.to_le_bytes());
+        out[STATE_BYTES_V2..STATE_BYTES].copy_from_slice(&self.turn_cap.to_le_bytes());
     }
 
-    fn hash_legacy(buf: &[u8; LEGACY_STATE_WORDS * 8], graveyards: Bb, water: Bb) -> u128 {
+    fn hash_legacy(
+        buf: &[u8; LEGACY_STATE_WORDS * 8],
+        graveyards: Bb,
+        water: Bb,
+        turn_cap: u16,
+    ) -> u128 {
         let fmix = |mut k: u64| {
             k ^= k >> 33;
             k = k.wrapping_mul(0xff51afd7ed558ccd);
@@ -405,13 +443,20 @@ impl MinionsState {
                 (graveyards >> 64) as u64,
                 water as u64,
                 (water >> 64) as u64,
-                STATE_BYTES as u64,
+                STATE_BYTES_V2 as u64,
             ] {
                 a = (a ^ w).wrapping_mul(0x87c37b91114253d5).rotate_left(31);
                 b = (b ^ w.rotate_left(29))
                     .wrapping_mul(0x4cf5ad432745937f)
                     .rotate_left(27);
             }
+        }
+        if turn_cap != MAX_TURNS {
+            let w = u64::from(turn_cap) ^ ((STATE_BYTES as u64) << 32);
+            a = (a ^ w).wrapping_mul(0x87c37b91114253d5).rotate_left(31);
+            b = (b ^ w.rotate_left(29))
+                .wrapping_mul(0x4cf5ad432745937f)
+                .rotate_left(27);
         }
         let (a, b) = (
             fmix(a ^ b.rotate_left(17)),
@@ -425,7 +470,7 @@ impl MinionsState {
     pub fn key(&self) -> u128 {
         let mut buf = [0u8; LEGACY_STATE_WORDS * 8];
         self.encode_legacy_into(&mut buf);
-        Self::hash_legacy(&buf, self.graveyards, self.water)
+        Self::hash_legacy(&buf, self.graveyards, self.water, self.turn_cap)
     }
 
     /// Position-only 128-bit hash ignoring `ply` (atomic action count within a turn),
@@ -434,7 +479,7 @@ impl MinionsState {
         let mut buf = [0u8; LEGACY_STATE_WORDS * 8];
         self.encode_legacy_into(&mut buf);
         buf[PLY_OFFSET..PLY_OFFSET + 4].fill(0);
-        Self::hash_legacy(&buf, self.graveyards, self.water)
+        Self::hash_legacy(&buf, self.graveyards, self.water, self.turn_cap)
     }
 
     /// Position equality ignoring `ply`.
@@ -450,6 +495,7 @@ impl MinionsState {
             && self.winner == other.winner
             && self.graveyards == other.graveyards
             && self.water == other.water
+            && self.turn_cap == other.turn_cap
     }
 
     pub fn canonical(&self) -> Self {
@@ -554,6 +600,7 @@ impl Default for MinionsState {
             winner: 0,
             graveyards: DEFAULT_GRAVEYARD_BB,
             water: 0,
+            turn_cap: MAX_TURNS,
         };
         me.prime_nw_hist();
         me
@@ -1106,7 +1153,7 @@ impl Minions {
         state.nw_hist[ADJ_WINDOW - 1] = diff.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
 
         state.turn += 1;
-        if state.winner == 0 && state.turn >= MAX_TURNS {
+        if state.winner == 0 && state.at_turn_cap() {
             state.winner = adjudicate(state);
         }
 
@@ -1325,7 +1372,7 @@ impl Game for Minions {
         // Appended **last** on purpose: every earlier plane index keeps its
         // meaning, so the watchdog's hardcoded offsets and any older reasoning
         // about the layout stay correct.
-        let left = MAX_TURNS.saturating_sub(state.turn).min(255) as u8;
+        let left = state.turns_left().min(MAX_TURNS).min(255) as u8;
         plane(&mut |_| left, &mut out);
         debug_assert_eq!(out.len(), PLANES * NUM_CELLS);
         out
@@ -1338,11 +1385,12 @@ impl Game for Minions {
     }
 
     fn decode_state(bytes: &[u8]) -> Result<Self::State> {
-        let has_map = match bytes.len() {
-            LEGACY_STATE_BYTES => false,
-            STATE_BYTES => true,
+        let (has_map, has_turn_cap) = match bytes.len() {
+            LEGACY_STATE_BYTES => (false, false),
+            STATE_BYTES_V2 => (true, false),
+            STATE_BYTES => (true, true),
             got => bail!(
-                "minions state: expected {STATE_BYTES} (or legacy {LEGACY_STATE_BYTES}) bytes, got {got}"
+                "minions state: expected {STATE_BYTES} (or v2 {STATE_BYTES_V2} / legacy {LEGACY_STATE_BYTES}) bytes, got {got}"
             ),
         };
         let mut s = MinionsState {
@@ -1358,6 +1406,7 @@ impl Game for Minions {
             winner: 0,
             graveyards: DEFAULT_GRAVEYARD_BB,
             water: 0,
+            turn_cap: MAX_TURNS,
         };
         let mut o = 0;
         s.cells.copy_from_slice(&bytes[o..o + NUM_CELLS]);
@@ -1394,6 +1443,9 @@ impl Game for Minions {
             if s.graveyards & s.water != 0 {
                 bail!("minions state: graveyards and water masks overlap");
             }
+        }
+        if has_turn_cap {
+            s.turn_cap = u16::from_le_bytes([bytes[STATE_BYTES_V2], bytes[STATE_BYTES_V2 + 1]]);
         }
 
         for (i, &c) in s.cells.iter().enumerate() {
@@ -1460,8 +1512,11 @@ pub const PLY_OFFSET: usize = LEGACY_STATE_BYTES - 5;
 /// [`LEGACY_STATE_BYTES`] in whole 8-byte words, for [`MinionsState::key`].
 pub const LEGACY_STATE_WORDS: usize = LEGACY_STATE_BYTES.div_ceil(8);
 
-/// Wire size of an encoded state: legacy layout plus `graveyards` (16B) and `water` (16B) u128 LE bitmasks.
-pub const STATE_BYTES: usize = LEGACY_STATE_BYTES + 32;
+/// Wire size of a v2 encoded state: legacy layout plus `graveyards` (16B) and `water` (16B) u128 LE bitmasks.
+pub const STATE_BYTES_V2: usize = LEGACY_STATE_BYTES + 32;
+
+/// Wire size of a v3 encoded state: v2 layout plus `turn_cap` (2B u16 LE; `0` = no turn cap).
+pub const STATE_BYTES: usize = STATE_BYTES_V2 + 2;
 
 /// [`STATE_BYTES`] in whole 8-byte words.
 pub const STATE_WORDS: usize = STATE_BYTES.div_ceil(8);
@@ -2671,7 +2726,8 @@ mod rmap_state_tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{
-        Minions, MinionsMove, MinionsState, LEGACY_STATE_BYTES, PLY_OFFSET, STATE_BYTES,
+        Minions, MinionsMove, MinionsState, LEGACY_STATE_BYTES, MAX_TURNS, PHASE_SPAWN, PLY_OFFSET,
+        STATE_BYTES, STATE_BYTES_V2, STATE_WORDS,
     };
     use crate::bitboard::{bit, cells, has, Bb, FULL};
     use crate::map::{
@@ -2684,44 +2740,144 @@ mod rmap_state_tests {
         #[cfg(not(feature = "board10"))]
         {
             assert_eq!(LEGACY_STATE_BYTES, 133);
-            assert_eq!(STATE_BYTES, 165);
+            assert_eq!(STATE_BYTES_V2, 165);
+            assert_eq!(STATE_BYTES, 167);
+            assert_eq!(STATE_WORDS, 21);
             assert_eq!(PLY_OFFSET, 128);
         }
         #[cfg(feature = "board10")]
         {
             assert_eq!(LEGACY_STATE_BYTES, 235);
-            assert_eq!(STATE_BYTES, 267);
+            assert_eq!(STATE_BYTES_V2, 267);
+            assert_eq!(STATE_BYTES, 269);
+            assert_eq!(STATE_WORDS, 34);
             assert_eq!(PLY_OFFSET, 230);
         }
 
         let mut base = MinionsState::with_bid(5);
         base.ply = 42;
-        let v2 = Minions::encode_state(&base);
-        assert_eq!(v2.len(), STATE_BYTES);
+        let v3 = Minions::encode_state(&base);
+        assert_eq!(v3.len(), STATE_BYTES);
         assert_eq!(
-            u32::from_le_bytes(v2[PLY_OFFSET..PLY_OFFSET + 4].try_into().unwrap()),
+            u32::from_le_bytes(v3[PLY_OFFSET..PLY_OFFSET + 4].try_into().unwrap()),
             42
         );
+        assert_eq!(
+            u16::from_le_bytes(v3[STATE_BYTES_V2..STATE_BYTES].try_into().unwrap()),
+            MAX_TURNS
+        );
 
-        // Legacy payload is exact prefix of v2 payload.
-        let legacy = &v2[..LEGACY_STATE_BYTES];
+        // Legacy v1 payload is exact prefix of v3 payload; decodes with default map + MAX_TURNS.
+        let legacy = &v3[..LEGACY_STATE_BYTES];
         let dec_legacy = Minions::decode_state(legacy).expect("legacy decode");
         assert_eq!(dec_legacy, base);
         assert_eq!(dec_legacy.graveyards, DEFAULT_GRAVEYARD_BB);
         assert_eq!(dec_legacy.water, 0);
-        assert_eq!(Minions::encode_state(&dec_legacy), v2);
+        assert_eq!(dec_legacy.turn_cap, MAX_TURNS);
+        assert_eq!(Minions::encode_state(&dec_legacy), v3);
 
-        // Random map v2 round-trip.
+        // v2 payload is exact prefix of v3 payload; decodes with map + MAX_TURNS.
+        let v2_prefix = &v3[..STATE_BYTES_V2];
+        let dec_v2 = Minions::decode_state(v2_prefix).expect("v2 decode");
+        assert_eq!(dec_v2, base);
+        assert_eq!(dec_v2.turn_cap, MAX_TURNS);
+        assert_eq!(Minions::encode_state(&dec_v2), v3);
+
+        // Random map v3 round-trip with explicit turn_cap (0, 30, 40, 50).
         let mut rng = ChaCha8Rng::seed_from_u64(99);
         let (gy, water) = generate_random_map(&mut rng, false);
         assert_ne!(gy, DEFAULT_GRAVEYARD_BB);
-        let rstate = MinionsState::with_map_and_bid(4, gy, water);
-        let enc = Minions::encode_state(&rstate);
-        assert_eq!(enc.len(), STATE_BYTES);
-        let dec = Minions::decode_state(&enc).expect("v2 decode");
-        assert_eq!(dec, rstate);
-        assert_eq!(dec.graveyards, gy);
-        assert_eq!(dec.water, 0);
+        for cap in [0u16, 30, 40, 50] {
+            let rstate = MinionsState::with_map_and_bid(4, gy, water).with_turn_cap(cap);
+            let enc = Minions::encode_state(&rstate);
+            assert_eq!(enc.len(), STATE_BYTES);
+            let dec = Minions::decode_state(&enc).expect("v3 decode");
+            assert_eq!(dec, rstate);
+            assert_eq!(dec.graveyards, gy);
+            assert_eq!(dec.water, 0);
+            assert_eq!(dec.turn_cap, cap);
+            if cap == MAX_TURNS {
+                let dec_v2_rmap = Minions::decode_state(&enc[..STATE_BYTES_V2]).expect("v2 rmap");
+                assert_eq!(dec_v2_rmap, rstate);
+            }
+        }
+    }
+
+    #[test]
+    fn turn_cap_hashing_same_position_rotated_and_adjudication() {
+        // 1. Hashing distinguishes turn_cap across both key() and pos_key(), while preserving
+        //    v2 parity at default turn_cap == MAX_TURNS (even on non-default maps!).
+        let mut rng = ChaCha8Rng::seed_from_u64(2026_1204);
+        let (gy, _) = generate_random_map(&mut rng, false);
+        let s30 = MinionsState::with_map_and_bid(3, gy, 0);
+        let s0 = s30.clone().with_turn_cap(0);
+        let s40 = s30.clone().with_turn_cap(40);
+        let s50 = s30.clone().with_turn_cap(50);
+
+        let keys = [s30.key(), s0.key(), s40.key(), s50.key()];
+        let pkeys = [s30.pos_key(), s0.pos_key(), s40.pos_key(), s50.pos_key()];
+        for i in 0..keys.len() {
+            for j in (i + 1)..keys.len() {
+                assert_ne!(keys[i], keys[j], "key() must distinguish turn_cap pair ({i},{j})");
+                assert_ne!(pkeys[i], pkeys[j], "pos_key() must distinguish turn_cap pair ({i},{j})");
+            }
+        }
+        // same_position compares turn_cap and ignores ply; rotated preserves turn_cap.
+        let mut s40_ply = s40.clone();
+        s40_ply.ply = 77;
+        assert!(s40.same_position(&s40_ply));
+        assert!(!s30.same_position(&s40));
+        assert!(!s30.same_position(&s0));
+        assert_eq!(s0.rotated().turn_cap, 0);
+        assert_eq!(s40.rotated().turn_cap, 40);
+        assert_eq!(s40.rotated().rotated(), s40);
+
+        // 2. No-cap (turn_cap == 0): end_turn NEVER adjudicates past Turn 30/50/80.
+        let mut uncapped = MinionsState::with_bid(4).with_turn_cap(0);
+        for expected_turn in 1..=85u16 {
+            // Turn 0 has no spawn phase; later turns need two EndPhase moves.
+            let was_turn0 = uncapped.turn == 0;
+            uncapped = Minions::apply(&uncapped, &MinionsMove::EndPhase);
+            if !was_turn0 {
+                uncapped = Minions::apply(&uncapped, &MinionsMove::EndPhase);
+            }
+            assert_eq!(uncapped.turn, expected_turn);
+            assert_eq!(uncapped.winner, 0, "turn_cap=0 must never adjudicate at turn {expected_turn}");
+            assert!(!uncapped.at_turn_cap());
+            assert_eq!(uncapped.turns_left(), MAX_TURNS);
+            assert_eq!(uncapped.virtual_turn(), 0);
+            let feat = Minions::to_features(&uncapped);
+            assert_eq!(feat[feat.len() - 1], MAX_TURNS as u8);
+        }
+
+        // 3. Capped (turn_cap == 40 and opening-invariant turn=4, turn_cap=44):
+        //    does not adjudicate at Turn 30, adjudicates cleanly at Turn 40 / 44.
+        let mut cap40 = MinionsState::with_bid(4).with_turn_cap(40);
+        cap40.turn = 29;
+        cap40.phase = PHASE_SPAWN;
+        let at30 = Minions::apply(&cap40, &MinionsMove::EndPhase);
+        assert_eq!(at30.turn, 30);
+        assert_eq!(at30.winner, 0, "cap=40 must not adjudicate at turn 30");
+        assert_eq!(at30.turns_left(), 10);
+        assert_eq!(at30.virtual_turn(), 20);
+
+        let mut at39 = at30.clone();
+        at39.turn = 39;
+        at39.phase = PHASE_SPAWN;
+        let at40 = Minions::apply(&at39, &MinionsMove::EndPhase);
+        assert_eq!(at40.turn, 40);
+        assert!(at40.at_turn_cap());
+        assert_ne!(at40.winner, 0, "cap=40 must adjudicate at turn 40");
+        assert_eq!(at40.turns_left(), 0);
+        assert_eq!(at40.virtual_turn(), MAX_TURNS);
+
+        // Opening-invariant turn=4, turn_cap=44: turns_left=40 clamps to 30 in to_features & virtual_turn=0.
+        let mut open44 = MinionsState::with_bid(4).with_turn_cap(44);
+        open44.turn = 4;
+        assert_eq!(open44.turns_left(), 40);
+        assert_eq!(open44.virtual_turn(), 0);
+        let feat44 = Minions::to_features(&open44);
+        assert_eq!(feat44[feat44.len() - 1], MAX_TURNS as u8);
     }
 
     #[test]

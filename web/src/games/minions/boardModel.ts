@@ -9,9 +9,9 @@
  *   - neighbour offsets `W(-1,0) NW(-1,+1) NE(0,+1) E(+1,0) SE(+1,-1) SW(0,-1)`;
  *   - state bytes: cells, pstate, money (2×u16 LE), reinforcements (2×5),
  *     nw_hist (6×i16 LE), side, phase, turn (u16 LE), ply (u32 LE), winner,
- *     plus v2 map suffix graveyards (u128 LE) + water (u128 LE)
- *     (`Minions::encode_state`), 165 bytes (133 legacy) for 7×7 and 267 (235
- *     legacy) for 10×10;
+ *     plus v2 map suffix graveyards (u128 LE) + water (u128 LE), plus v3
+ *     turn_cap (u16 LE, 0 = no cap) (`Minions::encode_state`), 167 bytes
+ *     (165 v2, 133 legacy) for 7×7 and 269 (267 v2, 235 legacy) for 10×10;
  *   - `cells[i]`: 0 empty, else `1 + unit + 6*side`; `pstate[i]`: bit0 moved,
  *     bit1 attacked, bit2 exhausted, bits3..5 damage taken this turn.
  */
@@ -45,19 +45,27 @@ export const PHASE_SPAWN = 1;
 export const MAP_MASK_BYTES = 16;
 /** Total v2 wire suffix length: graveyards (16B) + water (16B). */
 export const MAP_SUFFIX_BYTES = 2 * MAP_MASK_BYTES;
+/** Size of the v3 turn_cap suffix (u16 LE; 0 = unlimited / no turn cap). */
+export const TURN_CAP_BYTES = 2;
 
-/** Legacy wire size (no map suffix; standard map implied). */
+/** Legacy (v1) wire size (no map suffix; standard map & default turnCap=30 implied). */
 export function legacyStateBytes(n: number): number {
   return 2 * n * n + 4 + 2 * BUYABLE.length + 2 * ADJ_WINDOW + 1 + 1 + 2 + 4 + 1;
 }
-/** Current (v2) wire size of an encoded state for an `n`×`n` board (game::STATE_BYTES). */
-export function stateBytes(n: number): number {
+/** v2 wire size (with map suffix, before v3 turnCap suffix; default turnCap=30 implied). */
+export function v2StateBytes(n: number): number {
   return legacyStateBytes(n) + MAP_SUFFIX_BYTES;
 }
+/** Current (v3) wire size of an encoded state for an `n`×`n` board (game::STATE_BYTES). */
+export function stateBytes(n: number): number {
+  return v2StateBytes(n) + TURN_CAP_BYTES;
+}
 export const STATE_BYTES_7_LEGACY = 133;
+export const STATE_BYTES_7_V2 = 165;
+export const STATE_BYTES_7 = 167;
 export const STATE_BYTES_10_LEGACY = 235;
-export const STATE_BYTES_7 = 165;
-export const STATE_BYTES_10 = 267;
+export const STATE_BYTES_10_V2 = 267;
+export const STATE_BYTES_10 = 269;
 
 /** Byte offsets of each field of an encoded state. */
 export interface StateOffsets {
@@ -73,7 +81,9 @@ export interface StateOffsets {
   winner: number;
   graveyards: number;
   water: number;
+  turnCap: number;
   legacyTotal: number;
+  v2Total: number;
   total: number;
 }
 
@@ -84,6 +94,7 @@ export function stateOffsets(n: BoardSize): StateOffsets {
   const nwHist = reinf + 2 * BUYABLE.length;
   const side = nwHist + 2 * ADJ_WINDOW;
   const legacyTotal = side + 9;
+  const v2Total = legacyTotal + MAP_SUFFIX_BYTES;
   return {
     cells: 0,
     pstate: cells,
@@ -97,8 +108,10 @@ export function stateOffsets(n: BoardSize): StateOffsets {
     winner: side + 8,
     graveyards: legacyTotal,
     water: legacyTotal + MAP_MASK_BYTES,
+    turnCap: v2Total,
     legacyTotal,
-    total: legacyTotal + MAP_SUFFIX_BYTES,
+    v2Total,
+    total: v2Total + TURN_CAP_BYTES,
   };
 }
 
@@ -122,10 +135,10 @@ export function bytesToHex(bytes: Uint8Array): string {
   return s;
 }
 
-/** Board size from an encoded state's length (legacy or v2), or null for any other length. */
+/** Board size from an encoded state's length (v1 legacy, v2, or v3), or null for any other length. */
 export function detectBoardSize(byteLen: number): BoardSize | null {
-  if (byteLen === STATE_BYTES_7 || byteLen === STATE_BYTES_7_LEGACY) return 7;
-  if (byteLen === STATE_BYTES_10 || byteLen === STATE_BYTES_10_LEGACY) return 10;
+  if (byteLen === STATE_BYTES_7 || byteLen === STATE_BYTES_7_V2 || byteLen === STATE_BYTES_7_LEGACY) return 7;
+  if (byteLen === STATE_BYTES_10 || byteLen === STATE_BYTES_10_V2 || byteLen === STATE_BYTES_10_LEGACY) return 10;
   return null;
 }
 
@@ -203,9 +216,11 @@ export interface BoardSpec {
   cells: number;
   /** Valid-cell bitmask: `(1n << BigInt(cells)) - 1n`. */
   fullMask: bigint;
-  /** Encoded v2 state length (165 for 7×7, 267 for 10×10). */
+  /** Encoded v3 state length (167 for 7×7, 269 for 10×10). */
   stateBytes: number;
-  /** Legacy encoded state length (133 for 7×7, 235 for 10×10). */
+  /** v2 encoded state length (165 for 7×7, 267 for 10×10). */
+  v2StateBytes: number;
+  /** Legacy (v1) encoded state length (133 for 7×7, 235 for 10×10). */
   legacyStateBytes: number;
   offsets: StateOffsets;
   /** Standard-map graveyard coordinates (fallback only; live boards use `d.isGraveyard`). */
@@ -284,6 +299,7 @@ function buildSpec(n: BoardSize): BoardSpec {
     cells,
     fullMask,
     stateBytes: stateBytes(n),
+    v2StateBytes: v2StateBytes(n),
     legacyStateBytes: legacyStateBytes(n),
     offsets: stateOffsets(n),
     defaultGraveyardXy,
@@ -348,6 +364,8 @@ export interface DecodedBoard {
   ply: number;
   /** 0 in progress, 1 yellow won, 2 blue won, 3 draw. */
   winner: number;
+  /** Turn adjudication cap (`0` = No turn cap / unlimited; `> 0` = adjudicate when `winner === 0 && turn >= turnCap`; default `MAX_TURNS = 30`). */
+  turnCap: number;
   /** Bitmask (u128) of graveyards on this board. */
   graveyardMask: bigint;
   /** Bitmask (u128) of water hexes on this board (Step 2 forward-compat; 0n in Step 1). */
@@ -378,16 +396,16 @@ export function boardWaterCells(d: DecodedBoard): readonly number[] {
   return d.waterCells;
 }
 
-/** Decode an encoded state (bytes or hex, legacy or v2). Throws a descriptive
- *  Error on malformed payloads, out-of-bounds map masks, graveyard/water
- *  overlap, or non-flying units standing on water hexes (flyers K, G may
- *  occupy water). */
+/** Decode an encoded state (bytes or hex, v1 legacy, v2, or v3). Throws a
+ *  descriptive Error on malformed payloads, out-of-bounds map masks,
+ *  graveyard/water overlap, or non-flying units standing on water hexes
+ *  (flyers K, G may occupy water). */
 export function decodeBoard(input: Uint8Array | string): DecodedBoard {
   const p = typeof input === "string" ? hexToBytes(input) : input;
   const n = detectBoardSize(p.length);
   if (n === null) {
     throw new Error(
-      `minions state: expected ${STATE_BYTES_7_LEGACY}/${STATE_BYTES_7} (7×7) or ${STATE_BYTES_10_LEGACY}/${STATE_BYTES_10} (10×10) bytes, got ${p.length}`,
+      `minions state: expected ${STATE_BYTES_7_LEGACY}/${STATE_BYTES_7_V2}/${STATE_BYTES_7} (7×7) or ${STATE_BYTES_10_LEGACY}/${STATE_BYTES_10_V2}/${STATE_BYTES_10} (10×10) bytes, got ${p.length}`,
     );
   }
   const spec = getBoardSpec(n);
@@ -412,6 +430,7 @@ export function decodeBoard(input: Uint8Array | string): DecodedBoard {
   let gyCells: readonly number[];
   let isWt: readonly boolean[];
   let wtCells: readonly number[];
+  let turnCap: number;
   if (p.length === o.legacyTotal) {
     graveyardMask = spec.defaultGraveyardMask;
     waterMask = 0n;
@@ -419,6 +438,7 @@ export function decodeBoard(input: Uint8Array | string): DecodedBoard {
     gyCells = spec.defaultGraveyardCells;
     isWt = maskToBoolArray(0n, spec.cells);
     wtCells = [];
+    turnCap = MAX_TURNS;
   } else {
     graveyardMask = readU128LE(dv, o.graveyards);
     waterMask = readU128LE(dv, o.water);
@@ -450,6 +470,7 @@ export function decodeBoard(input: Uint8Array | string): DecodedBoard {
         }
       }
     }
+    turnCap = p.length === o.total ? dv.getUint16(o.turnCap, true) : MAX_TURNS;
   }
 
   const k = BUYABLE.length;
@@ -468,6 +489,7 @@ export function decodeBoard(input: Uint8Array | string): DecodedBoard {
     turn: dv.getUint16(o.turn, true),
     ply: dv.getUint32(o.ply, true),
     winner,
+    turnCap,
     graveyardMask,
     waterMask,
     isGraveyard: isGy,
@@ -487,15 +509,16 @@ export function tryDecodeBoard(input: Uint8Array | string | null | undefined): D
   }
 }
 
-/** True when `raw` is a clean hex string representing a valid legacy or v2 Minions state. */
+/** True when `raw` is a clean hex string representing a valid v1, v2, or v3 Minions state. */
 export function isValidStateHex(raw: string): boolean {
   if (!raw || !/^[0-9a-fA-F]+$/.test(raw)) return false;
   return tryDecodeBoard(raw) !== null;
 }
 
-/** Compare two encoded state hex strings (legacy or v2) ignoring only the 4-byte
- *  `ply` field, while requiring matching board size, pieces, scalars, graveyards,
- *  and water. Returns false if either string is not a valid state. */
+/** Compare two encoded state hex strings (v1, v2, or v3) ignoring only the
+ *  4-byte `ply` field, while requiring matching board size, pieces, scalars,
+ *  turnCap, graveyards, and water. Returns false if either string is not a
+ *  valid state. */
 export function sameBoardIgnoringPly(aHex: string, bHex: string): boolean {
   const a = tryDecodeBoard(aHex);
   const b = tryDecodeBoard(bHex);
@@ -505,6 +528,7 @@ export function sameBoardIgnoringPly(aHex: string, bHex: string): boolean {
     a.phase !== b.phase ||
     a.turn !== b.turn ||
     a.winner !== b.winner ||
+    a.turnCap !== b.turnCap ||
     a.money[0] !== b.money[0] ||
     a.money[1] !== b.money[1] ||
     a.graveyardMask !== b.graveyardMask ||
@@ -526,7 +550,7 @@ export function sameBoardIgnoringPly(aHex: string, bHex: string): boolean {
   return true;
 }
 
-/** Encode back to the v2 wire format (`165B` for 7×7, `267B` for 10×10). */
+/** Encode back to the v3 wire format (`167B` for 7×7, `269B` for 10×10). */
 export function encodeBoard(d: DecodedBoard): Uint8Array {
   const o = d.spec.offsets;
   const p = new Uint8Array(o.total);
@@ -545,6 +569,8 @@ export function encodeBoard(d: DecodedBoard): Uint8Array {
   p[o.winner] = d.winner;
   writeU128LE(dv, o.graveyards, d.graveyardMask);
   writeU128LE(dv, o.water, d.waterMask);
+  const turnCap = Math.max(0, Math.min(65535, Math.trunc(d.turnCap ?? MAX_TURNS)));
+  dv.setUint16(o.turnCap, turnCap, true);
   return p;
 }
 
@@ -999,7 +1025,8 @@ export interface BoardSummary {
   sides: [SideSummary, SideSummary];
   /** netWorth yellow minus blue (what the cap is adjudicated on). */
   netWorthDiff: number;
-  turnsLeft: number;
+  /** Turns remaining before adjudication, or `null` when `turnCap === 0` (no turn cap). */
+  turnsLeft: number | null;
 }
 
 function summarizeSide(d: DecodedBoard, side: number): SideSummary {
@@ -1033,7 +1060,8 @@ function summarizeSide(d: DecodedBoard, side: number): SideSummary {
 
 export function summarizeBoard(d: DecodedBoard): BoardSummary {
   const sides: [SideSummary, SideSummary] = [summarizeSide(d, 0), summarizeSide(d, 1)];
-  return { sides, netWorthDiff: sides[0].netWorth - sides[1].netWorth, turnsLeft: Math.max(0, MAX_TURNS - d.turn) };
+  const turnsLeft = d.turnCap === 0 ? null : Math.max(0, d.turnCap - d.turn);
+  return { sides, netWorthDiff: sides[0].netWorth - sides[1].netWorth, turnsLeft };
 }
 
 // ── commit-space staged spawn preview ───────────────────────────────────────
@@ -1273,7 +1301,7 @@ export function applyMoveLocal(board: DecodedBoard, payload: Uint8Array): Decode
       const diff = Math.max(-32768, Math.min(32767, netWorth(next, 0) - netWorth(next, 1)));
       next.nwHist = [...next.nwHist.slice(1), diff];
       next.turn += 1;
-      if (next.winner === 0 && next.turn >= MAX_TURNS) {
+      if (next.winner === 0 && next.turnCap > 0 && next.turn >= next.turnCap) {
         const last = next.nwHist[next.nwHist.length - 1] ?? 0;
         next.winner = last > 0 ? 1 : last < 0 ? 2 : 3;
       }
@@ -1734,10 +1762,11 @@ export function generateRandomMap(
 }
 
 /** Opening Minions position (matching `MinionsState::default` / `with_bid`),
- *  optionally carrying a custom graveyard/water mask and starting-money bid. */
+ *  optionally carrying a custom graveyard/water mask, starting-money bid, and
+ *  turn cap (`0` = unlimited, default `MAX_TURNS = 30`). */
 export function initialBoard(
   specOrN: BoardSpec | BoardSize,
-  opts?: { graveyardMask?: bigint; waterMask?: bigint; bid?: number },
+  opts?: { graveyardMask?: bigint; waterMask?: bigint; bid?: number; turnCap?: number },
 ): DecodedBoard {
   const spec = typeof specOrN === "number" ? getBoardSpec(specOrN) : specOrN;
   const cells = new Uint8Array(spec.cells);
@@ -1750,6 +1779,7 @@ export function initialBoard(
     }
   }
   const bid = opts?.bid ?? START_MONEY_SECOND;
+  const turnCap = Math.max(0, Math.min(65535, Math.trunc(opts?.turnCap ?? MAX_TURNS)));
   const money: [number, number] = bid >= 0 ? [0, bid] : [-bid, 0];
   const diff = Math.max(-32768, Math.min(32767, money[0] - money[1]));
   const graveyardMask = opts?.graveyardMask ?? spec.defaultGraveyardMask;
@@ -1780,6 +1810,7 @@ export function initialBoard(
     turn: 0,
     ply: 0,
     winner: 0,
+    turnCap,
     graveyardMask,
     waterMask,
     isGraveyard: isGy,
@@ -1794,7 +1825,7 @@ export function initialBoard(
 export function initialStandardMapBoard(
   specOrN: BoardSpec | BoardSize,
   mapId: string,
-  opts?: { bid?: number },
+  opts?: { bid?: number; turnCap?: number },
 ): DecodedBoard {
   const spec = typeof specOrN === "number" ? getBoardSpec(specOrN) : specOrN;
   if (spec.n !== 10) {
@@ -1808,6 +1839,7 @@ export function initialStandardMapBoard(
     graveyardMask: preset.graveyardMask,
     waterMask: preset.waterMask,
     bid: opts?.bid,
+    turnCap: opts?.turnCap,
   });
   return decodeBoard(encodeBoard(board));
 }
@@ -1816,12 +1848,13 @@ export function initialStandardMapBoard(
  *  (with water enabled by default, matching Rust `map::generate_random_map`). */
 export function initialRandomMapBoard(
   specOrN: BoardSpec | BoardSize,
-  opts?: boolean | { withWater?: boolean; rng?: () => number; bid?: number },
+  opts?: boolean | { withWater?: boolean; rng?: () => number; bid?: number; turnCap?: number },
 ): DecodedBoard {
   const spec = typeof specOrN === "number" ? getBoardSpec(specOrN) : specOrN;
   const withWater = typeof opts === "boolean" ? opts : (opts?.withWater ?? true);
   const rng = typeof opts === "object" ? opts.rng : undefined;
   const bid = typeof opts === "object" ? opts.bid : undefined;
+  const turnCap = typeof opts === "object" ? opts.turnCap : undefined;
   const { graveyardMask, waterMask } = generateRandomMap(spec, withWater, rng);
-  return initialBoard(spec, { graveyardMask, waterMask, bid });
+  return initialBoard(spec, { graveyardMask, waterMask, bid, turnCap });
 }

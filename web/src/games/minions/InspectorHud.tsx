@@ -312,7 +312,14 @@ export function EconomyHud({ board, diff, compact = false, stacked = false, summ
         width: stacked ? "100%" : undefined,
       }}
     >
-      <span title="Net worth, yellow minus blue (what the turn cap is decided on)" style={{ display: "inline-flex", alignItems: "center", gap: "0.3rem" }}>
+      <span
+        title={
+          board.turnCap === 0
+            ? "Net worth, yellow minus blue (no turn cap)"
+            : `Net worth, yellow minus blue (what the turn ${board.turnCap} cap is decided on)`
+        }
+        style={{ display: "inline-flex", alignItems: "center", gap: "0.3rem" }}
+      >
         {leader !== null && <SideDot side={leader} size={7} />}
         <strong>NW {signed(nwd)}</strong>
       </span>
@@ -321,9 +328,13 @@ export function EconomyHud({ board, diff, compact = false, stacked = false, summ
         <span className={`badge ${board.winner === 3 ? "badge--muted" : "badge--ok"}`}>
           {board.winner === 3 ? "draw" : `${SIDE_NAME[board.winner - 1]} wins`}
         </span>
+      ) : summary.turnsLeft === null ? (
+        <span title={`Turn ${board.turn}; no turn cap (play to necromancer kill or graveyard win)`} style={MUTED}>
+          Turn {board.turn} · ∞
+        </span>
       ) : (
-        <span title={`Turn ${board.turn}; ${summary.turnsLeft} turn(s) before the cap`} style={MUTED}>
-          T{board.turn} · {summary.turnsLeft} left
+        <span title={`Turn ${board.turn}/${board.turnCap}; ${summary.turnsLeft} turn(s) before the cap`} style={MUTED}>
+          T{board.turn}/{board.turnCap} · {summary.turnsLeft} left
         </span>
       )}
     </div>

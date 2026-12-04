@@ -27,6 +27,7 @@ use foldhash::fast::FixedState;
 use rand::{Error as RngError, Rng, RngCore};
 use rand_distr::{Distribution, StandardNormal};
 
+use crate::game::MAX_TURNS;
 use crate::lattice::{
     keep_sink_trunks, set_nnue_walk_tl, set_spawn_inherit_tl, Cursor, ExpandReq, Kind, Lattice,
     LatticeEval, Need, ValueOut, NONE,
@@ -2017,6 +2018,42 @@ impl Tier1 {
             for idx in 0..len {
                 let c = nodes[p].children[idx];
                 nodes[c as usize].child_idx = idx as u32;
+            }
+        }
+        let new_root_turn = nodes[0].state.base.turn;
+        let recompute_term = nodes[0].state.base.turn_cap == 0
+            || nodes[0].state.base.turns_left() > MAX_TURNS;
+        for nd in &mut nodes {
+            nd.state.root_turn = new_root_turn;
+            if let Some(l) = nd.lattice.as_mut() {
+                l.set_root_turn(new_root_turn);
+            }
+        }
+        if recompute_term {
+            for idx in 0..nodes.len() {
+                if nodes[idx].terminal.is_some() {
+                    let updated = if nodes[idx].state.is_terminal() {
+                        Some(nodes[idx].state.terminal_value())
+                    } else if let Some(v) = nodes[idx].lattice.as_ref().and_then(|l| l.terminal) {
+                        Some(v)
+                    } else {
+                        let parent = nodes[idx].parent;
+                        let sink = nodes[idx].sink;
+                        if parent != NONE && sink != NONE {
+                            nodes[parent as usize]
+                                .lattice
+                                .as_ref()
+                                .and_then(|l| l.nodes.get(sink as usize))
+                                .and_then(|sn| sn.value)
+                                .map(|sv| 1.0 - sv)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(v) = updated {
+                        nodes[idx].terminal = Some(v);
+                    }
+                }
             }
         }
         let r = &mut nodes[0];

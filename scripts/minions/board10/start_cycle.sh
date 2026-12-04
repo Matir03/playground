@@ -194,9 +194,14 @@ OPEN_EVEN_BID_FRAC=${OPEN_EVEN_BID_FRAC:-0.80}
 OPEN_EVEN_BID_TURNS=${OPEN_EVEN_BID_TURNS:-2}
 OPEN_EVEN_BID_JITTER_FRAC=${OPEN_EVEN_BID_JITTER_FRAC:-0.25}
 export FULL_GAMES=${FULL_GAMES:-1} OPEN_MIN=${OPEN_MIN:-4} OPEN_ZERO=${OPEN_ZERO:-0.20} OPEN_MONEY=${OPEN_MONEY:-1}
+export TURN_CAP=${TURN_CAP:-30}
+TURN_CAP_FLAG=""
+if [ "$TURN_CAP" != 30 ]; then
+  TURN_CAP_FLAG="--turn-cap $TURN_CAP"
+fi
 REFILL_SESSIONS=${REFILL_SESSIONS:-2}
 export POOL_GENS=${POOL_GENS:-20} POOL_MIN=${POOL_MIN:-6144}
-export OPEN_FLAGS="${OPEN_FLAGS:---even-open-tau 0.02 --even-open-tol 0.1 --random-handicap --cuda-graph --lattice-sessions $REFILL_SESSIONS${RANDOM_MAP_FLAG:+ $RANDOM_MAP_FLAG}${WATER_FLAG:+ $WATER_FLAG}${STD_MAP_FLAG:+ $STD_MAP_FLAG}}"
+export OPEN_FLAGS="${OPEN_FLAGS:---even-open-tau 0.02 --even-open-tol 0.1 --random-handicap --cuda-graph --lattice-sessions $REFILL_SESSIONS${TURN_CAP_FLAG:+ $TURN_CAP_FLAG}${RANDOM_MAP_FLAG:+ $RANDOM_MAP_FLAG}${WATER_FLAG:+ $WATER_FLAG}${STD_MAP_FLAG:+ $STD_MAP_FLAG}}"
 
 # Search recipe (qprp2 + validated Section 5 upgrades).
 # Note: use '+' (not ',') inside t1x=... because steps-match splits --b on commas.
@@ -480,9 +485,9 @@ OPEN_EVEN_BID_FLAGS=""
 if [ "$OPEN_EVEN_BID_FRAC" != 0 ] && [ "$OPEN_EVEN_BID_FRAC" != "0.0" ]; then
   OPEN_EVEN_BID_FLAGS="--open-even-bid-frac $OPEN_EVEN_BID_FRAC --open-even-bid-turns $OPEN_EVEN_BID_TURNS --open-even-bid-jitter-frac $OPEN_EVEN_BID_JITTER_FRAC"
 fi
-export GEN_FLAGS="${GEN_FLAGS:---workers $WORKERS --games $GAMES --inflight $INFLIGHT --ramp-secs $RAMP_SECS $FROM_START_FLAG $HANDICAP_FLAG $HANDICAP_RANGE_FLAG $OPEN_EVEN_BID_FLAGS${RANDOM_MAP_FLAG:+ $RANDOM_MAP_FLAG}${WATER_FLAG:+ $WATER_FLAG}${STD_MAP_FLAG:+ $STD_MAP_FLAG} --lattice-sessions $LATTICE_SESSIONS --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t1-min-visits $T1_MIN_VISITS --temp1 $TEMP1 $TEMP1_MIN_FRAC_FLAG $TEMP1_SCHED_FLAGS --dir1-frac $DIR1_FRAC $DIR1_EARLY_FLAG $KEEP_TREE_FLAG $DRAIN_GAMES_FLAG --t2-cache-mb $T2_CACHE_MB --backup-p $BACKUP_P --t2-backfill $T2_BACKFILL}"
+export GEN_FLAGS="${GEN_FLAGS:---workers $WORKERS --games $GAMES --inflight $INFLIGHT --ramp-secs $RAMP_SECS $FROM_START_FLAG $HANDICAP_FLAG $HANDICAP_RANGE_FLAG $OPEN_EVEN_BID_FLAGS${TURN_CAP_FLAG:+ $TURN_CAP_FLAG}${RANDOM_MAP_FLAG:+ $RANDOM_MAP_FLAG}${WATER_FLAG:+ $WATER_FLAG}${STD_MAP_FLAG:+ $STD_MAP_FLAG} --lattice-sessions $LATTICE_SESSIONS --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t1-min-visits $T1_MIN_VISITS --temp1 $TEMP1 $TEMP1_MIN_FRAC_FLAG $TEMP1_SCHED_FLAGS --dir1-frac $DIR1_FRAC $DIR1_EARLY_FLAG $KEEP_TREE_FLAG $DRAIN_GAMES_FLAG --t2-cache-mb $T2_CACHE_MB --backup-p $BACKUP_P --t2-backfill $T2_BACKFILL}"
 export PW_SPEC="pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=${BACKUP_P}${GATE_T1X}:"
-echo "=== cycle start: N1 $N1 eval_n1 $EVAL_N1 temp1 $TEMP1 early $TEMP1_EARLY/$TEMP1_EARLY_TURNS greedy $TEMP1_GREEDY_TURN dir1 $DIR1_FRAC/$DIR1_EARLY_TURNS t1_min $T1_MIN_VISITS t1_batch $T1_BATCH keep_tree $KEEP_TREE carryover $CARRYOVER drain $DRAIN_GAMES from_start $FROM_START handicap ${HANDICAP:-random} hrange ${HANDICAP_RANGE:-none} even_open $OPEN_EVEN_BID_FRAC/${OPEN_EVEN_BID_TURNS}t/j$OPEN_EVEN_BID_JITTER_FRAC open_money $OPEN_MONEY rmap_frac $RANDOM_MAP_FRAC rmaps $RANDOM_MAPS water_frac $WATER_FRAC wmaps $WATER_MAPS std_map_frac $STD_MAP_FRAC eval_std_map_frac $EVAL_STD_MAP_FRAC widening c $PW_C alpha $PW_ALPHA dc $PW_C_DEEP cpool $CORE_POOL cpew $CORE_POOL_EW bp $BACKUP_P even_bid $EVEN_BID_TARGET ($(date '+%m-%d %T'))" >> "$D/cycle.log"
+echo "=== cycle start: N1 $N1 eval_n1 $EVAL_N1 turn_cap $TURN_CAP temp1 $TEMP1 early $TEMP1_EARLY/$TEMP1_EARLY_TURNS greedy $TEMP1_GREEDY_TURN dir1 $DIR1_FRAC/$DIR1_EARLY_TURNS t1_min $T1_MIN_VISITS t1_batch $T1_BATCH keep_tree $KEEP_TREE carryover $CARRYOVER drain $DRAIN_GAMES from_start $FROM_START handicap ${HANDICAP:-random} hrange ${HANDICAP_RANGE:-none} even_open $OPEN_EVEN_BID_FRAC/${OPEN_EVEN_BID_TURNS}t/j$OPEN_EVEN_BID_JITTER_FRAC open_money $OPEN_MONEY rmap_frac $RANDOM_MAP_FRAC rmaps $RANDOM_MAPS water_frac $WATER_FRAC wmaps $WATER_MAPS std_map_frac $STD_MAP_FRAC eval_std_map_frac $EVAL_STD_MAP_FRAC widening c $PW_C alpha $PW_ALPHA dc $PW_C_DEEP cpool $CORE_POOL cpew $CORE_POOL_EW bp $BACKUP_P even_bid $EVEN_BID_TARGET ($(date '+%m-%d %T'))" >> "$D/cycle.log"
 echo "===   GEN_FLAGS=$GEN_FLAGS" >> "$D/cycle.log"
 echo "===   OPEN_FLAGS=$OPEN_FLAGS" >> "$D/cycle.log"
 echo "===   SEARCH_FLAGS=$SEARCH_FLAGS" >> "$D/cycle.log"

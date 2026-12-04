@@ -18,6 +18,7 @@
 //! Values are win probabilities in `[0, 1]` for the node's own mover. A node
 //! whose turn hands over the move to the opponent is marked `flip`.
 
+use std::collections::VecDeque;
 use std::time::Instant;
 
 use crate::steps::{StepState, View};
@@ -1110,8 +1111,12 @@ impl Tree {
 
     /// A new tree rooted at `n` (its subtree kept, re-indexed).
     pub fn reroot(&self, n: u32) -> Tree {
-        let root = self.state_of(n);
-        let created_roots = [(0, self.created_state(n))].into();
+        let mut root = self.state_of(n);
+        let new_root_turn = root.base.turn;
+        root.root_turn = new_root_turn;
+        let mut created = self.created_state(n);
+        created.root_turn = new_root_turn;
+        let created_roots = [(0, created)].into();
         let mut nodes = Vec::new();
         let mut states = vec![Some(root.clone())];
         let mut r = self.nodes[n as usize];
@@ -1120,7 +1125,7 @@ impl Tree {
         r.step = 0;
         nodes.push(r);
         // BFS: children of each copied node are contiguous in the new arena.
-        let mut queue = std::collections::VecDeque::from([(n, 0u32)]);
+        let mut queue = VecDeque::from([(n, 0u32)]);
         while let Some((old, new)) = queue.pop_front() {
             let o = self.nodes[old as usize];
             if o.nch == 0 {
@@ -1131,7 +1136,11 @@ impl Tree {
                 let mut cn = self.nodes[c as usize];
                 cn.parent = new;
                 nodes.push(cn);
-                states.push(self.states[c as usize].clone());
+                let mut cs = self.states[c as usize].clone();
+                if let Some(st) = cs.as_mut() {
+                    st.root_turn = new_root_turn;
+                }
+                states.push(cs);
                 queue.push_back((c, nodes.len() as u32 - 1));
             }
             nodes[new as usize].first = first;
