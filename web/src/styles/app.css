@@ -430,16 +430,182 @@ pre,
 
 .unit-inspector.unit-inspector--live {
   flex: 0 0 auto;
-  height: 142px;
-  overflow-y: auto;
-  padding: 0.42rem 0.58rem;
-  gap: 0.28rem;
+  height: 98px;
+  overflow: hidden;
+  padding: 6px 9px;
+  gap: 5px;
   font-size: 0.78rem;
+  justify-content: flex-start;
 }
 
-.unit-inspector.unit-inspector--live .unit-inspector-stats {
-  grid-template-columns: repeat(auto-fit, minmax(52px, 1fr));
-  gap: 0.2rem 0.45rem;
+.unit-inspector-header--compact {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 19px;
+  line-height: 1.2;
+}
+
+.unit-inspector-title {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.unit-inspector-cell {
+  font-family: var(--font-mono);
+  font-size: 0.69rem;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border);
+  color: var(--text);
+  line-height: 1.3;
+  flex: 0 0 auto;
+}
+
+.unit-inspector-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.unit-inspector-terrain {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 0 5px;
+  border-radius: 999px;
+  line-height: 1.35;
+  flex: 0 0 auto;
+}
+
+.unit-inspector-terrain--grave {
+  background: rgba(234, 179, 8, 0.14);
+  color: var(--warn);
+}
+
+.unit-inspector-terrain--water {
+  background: rgba(56, 189, 248, 0.16);
+  color: #38bdf8;
+}
+
+.unit-inspector-tag {
+  font-size: 0.67rem;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(96, 165, 250, 0.14);
+  color: var(--accent);
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.unit-inspector-pin {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 0.7rem;
+  flex: 0 0 auto;
+}
+
+.unit-inspector-unpin {
+  background: none;
+  border: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 0 3px;
+  font-size: 0.72rem;
+  line-height: 1;
+  border-radius: 4px;
+}
+
+.unit-inspector-unpin:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.unit-inspector-stats--compact {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  align-items: stretch;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 6px;
+  padding: 3px 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.unit-inspector-stat {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  padding: 1px 2px;
+  min-width: 0;
+  line-height: 1.15;
+}
+
+.unit-inspector-stat + .unit-inspector-stat {
+  border-left: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.unit-inspector-stat-k {
+  font-size: 0.55rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.unit-inspector-stat-v {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.unit-inspector-stat-v--word {
+  font-size: 0.62rem;
+  letter-spacing: -0.02em;
+}
+
+.unit-inspector-keywords--compact {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 5px;
+  min-height: 18px;
+  overflow: hidden;
+}
+
+.unit-inspector-kw-pill {
+  font-size: 0.67rem;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(96, 165, 250, 0.14);
+  border: 1px solid rgba(96, 165, 250, 0.22);
+  color: #93c5fd;
+  line-height: 1.35;
+  white-space: nowrap;
+  cursor: help;
 }
 
 .unit-inspector.unit-inspector--idle {
@@ -472,26 +638,43 @@ pre,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 3px 4px;
+  gap: 4px 6px;
   flex-wrap: wrap;
 }
 
+.minions-board-controls .turn-card-actions {
+  gap: 3px;
+  flex-wrap: nowrap;
+}
+
+.minions-board-controls .turn-card-actions .btn--sm {
+  padding: 0.12rem 0.3rem;
+  font-size: 0.7rem;
+  white-space: nowrap;
+}
+
 .minions-board-controls .pill-toggle {
-  padding: 2px;
+  padding: 1.5px;
+  flex: 0 0 auto;
 }
 
 .minions-board-controls .pill-toggle > button {
   display: inline-flex;
   align-items: center;
   white-space: nowrap;
-  padding: 0.12rem 0.34rem;
-  font-size: 0.71rem;
+  padding: 0.11rem 0.3rem;
+  font-size: 0.7rem;
 }
 
 @media (max-width: 1540px) {
+  .minions-board-controls .turn-card-actions .btn--sm {
+    padding: 0.1rem 0.24rem;
+    font-size: 0.67rem;
+  }
+
   .minions-board-controls .pill-toggle > button {
-    padding: 0.11rem 0.26rem;
-    font-size: 0.68rem;
+    padding: 0.1rem 0.24rem;
+    font-size: 0.67rem;
   }
 }
 
@@ -528,9 +711,8 @@ pre,
   display: flex;
   flex-direction: column;
   gap: 0.34rem;
-  height: clamp(256px, 31vh, 330px);
   padding: 0.48rem 0.62rem;
-  overflow-y: auto;
+  overflow: hidden;
   transition: border-color 180ms ease, box-shadow 180ms ease;
 }
 
@@ -632,7 +814,72 @@ pre,
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  flex-wrap: nowrap;
+}
+
+.record-nav-pill {
+  padding: 1.5px;
+}
+
+.record-nav-pill > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.12rem 0.3rem;
+  font-size: 0.72rem;
+}
+
+.move-list-container {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.move-list-live-turn {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 0.34rem 0.48rem;
+  background: rgba(96, 165, 250, 0.08);
+}
+
+.move-list-live-turn--docked {
+  border-top: 1px solid var(--border);
+}
+
+.move-list-live-turn--yellow {
+  background: rgba(234, 179, 8, 0.09);
+  border-left: 2px solid rgba(234, 179, 8, 0.65);
+}
+
+.move-list-live-turn--blue {
+  background: rgba(59, 130, 246, 0.11);
+  border-left: 2px solid rgba(59, 130, 246, 0.7);
+}
+
+.move-list-live-tokens {
+  display: flex;
   flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 0.46rem;
+  row-gap: 0.14rem;
+  min-width: 0;
+  flex: 1 1 auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.77rem;
+  line-height: 1.4;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.move-list-live-token {
+  white-space: nowrap;
+}
+
+.move-list-live-ellipsis {
+  color: var(--text-muted);
+  font-weight: 400;
 }
 
 /* ── Timed Match Clock Card (Middle Panel) ────────────────────────────────── */
@@ -1135,14 +1382,13 @@ pre,
   }
 
   .unit-inspector.unit-inspector--live {
-    height: 124px;
-    padding: 0.36rem 0.52rem;
-    gap: 0.24rem;
+    height: 94px;
+    padding: 5px 8px;
+    gap: 4px;
   }
 
   .turn-card {
     gap: 0.28rem;
-    height: clamp(248px, 32vh, 290px);
     padding: 0.42rem 0.56rem;
   }
 
@@ -1204,15 +1450,14 @@ pre,
   }
 
   .unit-inspector.unit-inspector--live {
-    height: 106px;
-    padding: 0.32rem 0.48rem;
-    gap: 0.2rem;
+    height: 88px;
+    padding: 4px 8px;
+    gap: 3px;
     font-size: 0.75rem;
   }
 
   .turn-card {
     gap: 0.22rem;
-    height: clamp(216px, 30vh, 240px);
     padding: 0.34rem 0.5rem;
   }
 

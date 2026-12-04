@@ -595,6 +595,26 @@ function KeywordBadges({ keywords }: { keywords: readonly KeywordKey[] }) {
   );
 }
 
+function CompactKeywordPills({ keywords }: { keywords: readonly KeywordKey[] }) {
+  if (keywords.length === 0) return null;
+  return (
+    <div className="unit-inspector-keywords--compact">
+      {keywords.map((k) => {
+        const info = KEYWORD_GLOSSARY[k];
+        return (
+          <span
+            key={k}
+            className="unit-inspector-kw-pill"
+            title={`${info.title}: ${info.rule}`}
+          >
+            {k}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
 export interface UnitInspectorCardProps {
   board: DecodedBoard;
   /** The inspected cell; null shows `templateUnit` preview (if given) or an idle box. */
@@ -605,6 +625,8 @@ export interface UnitInspectorCardProps {
   onUnpin?: () => void;
   /** Custom idle hint shown when no hex is inspected (`""` renders a clean empty container). */
   hint?: string;
+  /** Compact fixed-height hover layout: shows only header, stats, and keywords. */
+  compact?: boolean;
   className?: string;
   style?: CSSProperties;
 }
@@ -678,6 +700,61 @@ function ThreatSummary({ board, cell, attackerSide }: { board: DecodedBoard; cel
   );
 }
 
+function CompactUnitStats({
+  def,
+  hp,
+  showDamage,
+}: {
+  def: (typeof UNITS)[number];
+  hp?: number;
+  showDamage?: boolean;
+}) {
+  return (
+    <div className="unit-inspector-stats--compact">
+      <div
+        className="unit-inspector-stat"
+        title={showDamage ? `HP: ${hp} remaining / ${def.defense} max defense` : `Defense: ${def.defense}`}
+      >
+        <span className="unit-inspector-stat-k">{showDamage ? "HP" : "DEF"}</span>
+        <span className="unit-inspector-stat-v" style={showDamage ? { color: "var(--warn)" } : undefined}>
+          {showDamage ? `${hp}/${def.defense}` : def.defense}
+        </span>
+      </div>
+      <div
+        className="unit-inspector-stat"
+        title={
+          def.attack === "unsummon"
+            ? "Unsummon: kills non-persistent units outright (back to reinforcements), 1 damage vs persistent"
+            : `Attack damage: ${def.damage}`
+        }
+      >
+        <span className="unit-inspector-stat-k">ATK</span>
+        <span
+          className={`unit-inspector-stat-v${def.attack === "unsummon" ? " unit-inspector-stat-v--word" : ""}`}
+        >
+          {def.attack === "unsummon" ? "unsummon" : def.damage}
+        </span>
+      </div>
+      <div className="unit-inspector-stat" title={`Speed: ${def.speed} hex${def.speed === 1 ? "" : "es"}/turn`}>
+        <span className="unit-inspector-stat-k">SPD</span>
+        <span className="unit-inspector-stat-v">{def.speed}</span>
+      </div>
+      <div className="unit-inspector-stat" title={`Attack range: ${def.range}`}>
+        <span className="unit-inspector-stat-k">RNG</span>
+        <span className="unit-inspector-stat-v">{def.range}</span>
+      </div>
+      <div className="unit-inspector-stat" title={def.necromancer ? "Leader (not buyable)" : `Cost: $${def.cost}`}>
+        <span className="unit-inspector-stat-k">COST</span>
+        <span className="unit-inspector-stat-v">{def.necromancer ? "—" : `$${def.cost}`}</span>
+      </div>
+      <div className="unit-inspector-stat" title={def.necromancer ? "Leader (no rebate)" : `Rebate when killed: $${def.rebate}`}>
+        <span className="unit-inspector-stat-k">REBATE</span>
+        <span className="unit-inspector-stat-v">{def.necromancer ? "—" : `$${def.rebate}`}</span>
+      </div>
+    </div>
+  );
+}
+
 /** Rich inspector for any hex: empty, friendly or enemy, on any position, plus
  *  an optional unit-template preview (e.g. hovering a Buy & spawn button). */
 export function UnitInspectorCard({
@@ -687,6 +764,7 @@ export function UnitInspectorCard({
   pinned = false,
   onUnpin,
   hint,
+  compact = false,
   className,
   style,
 }: UnitInspectorCardProps) {
@@ -697,6 +775,25 @@ export function UnitInspectorCard({
       if (def) {
         const side = templateUnit.side === 1 ? 1 : 0;
         const keywords = KEYWORD_KEYS.filter((k) => def[k]);
+        if (compact) {
+          return (
+            <div className={rootClass} style={style}>
+              <div className="unit-inspector-header--compact">
+                <div className="unit-inspector-title">
+                  <UnitIcon unit={templateUnit.unit} color={SIDE_FILL[side]} size={15} />
+                  <span style={{ fontWeight: 700 }}>
+                    {SIDE_NAME[side]} {def.name}
+                  </span>
+                </div>
+                <span className="unit-inspector-tag">
+                  {def.necromancer ? "leader" : `buy $${def.cost}`}
+                </span>
+              </div>
+              <CompactUnitStats def={def} />
+              <CompactKeywordPills keywords={keywords} />
+            </div>
+          );
+        }
         return (
           <div className={rootClass} style={style}>
             <div style={{ ...ROW, justifyContent: "space-between" }}>
@@ -749,6 +846,75 @@ export function UnitInspectorCard({
   const water = board.isWater[cell];
   const def = c ? UNITS[pieceUnit(c)] : null;
   const side = c ? pieceSide(c) : null;
+
+  if (compact) {
+    const compactHeader = (
+      <div className="unit-inspector-header--compact">
+        <div className="unit-inspector-title">
+          <span className="unit-inspector-cell">{spec.cellName(cell)}</span>
+          {def && side !== null ? (
+            <span className="unit-inspector-name">
+              <SideDot side={side} size={8} />
+              {SIDE_NAME[side]} {def.name}
+            </span>
+          ) : (
+            <span className="unit-inspector-name" style={{ fontWeight: 600, opacity: 0.78 }}>
+              {water ? "Water hex" : grave ? "Graveyard" : "Empty hex"}
+            </span>
+          )}
+          {grave && (
+            <span className="unit-inspector-terrain unit-inspector-terrain--grave" title="Graveyard: +1 income/turn while held">
+              †
+            </span>
+          )}
+          {water && (
+            <span className="unit-inspector-terrain unit-inspector-terrain--water" title="Water: flyers only (Skeleton, Ghost)">
+              ≈
+            </span>
+          )}
+        </div>
+        {pinned && (
+          <span className="unit-inspector-pin">
+            <span title="Pinned (click hex or press Esc to unpin)">📌</span>
+            {onUnpin && (
+              <button type="button" className="unit-inspector-unpin" onClick={onUnpin} title="Unpin (Esc)" aria-label="Unpin">
+                ✕
+              </button>
+            )}
+          </span>
+        )}
+      </div>
+    );
+
+    if (!def || side === null) {
+      return (
+        <div className={rootClass} style={style}>
+          {compactHeader}
+          <div style={{ ...MUTED, fontSize: "0.74rem", lineHeight: 1.35 }}>
+            {water
+              ? "Flyers only (Skeleton, Ghost) · attacks ignore water."
+              : grave
+                ? "Unclaimed graveyard · +1 income/turn while held."
+                : "Empty land hex."}
+          </div>
+        </div>
+      );
+    }
+
+    const hp = remainingHp(c, p);
+    const dmg = damageOf(p);
+    const keywords = KEYWORD_KEYS.filter((k) => def[k]);
+    const isMover = board.winner === 0 && side === board.side;
+    const showEnemyDamage = !isMover && dmg > 0;
+
+    return (
+      <div className={rootClass} style={style}>
+        {compactHeader}
+        <CompactUnitStats def={def} hp={hp} showDamage={showEnemyDamage} />
+        <CompactKeywordPills keywords={keywords} />
+      </div>
+    );
+  }
 
   const header = (
     <div style={{ ...ROW, justifyContent: "space-between" }}>

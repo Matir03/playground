@@ -19,6 +19,17 @@ import { memo, useLayoutEffect, useRef } from "react";
 import type { GameState } from "../../gen/playground/game/game_pb";
 import { type HNode, type History, isBoundary, moveLabel, node, tipOf } from "./history";
 
+export interface LiveTurnDraft {
+  turn: number;
+  side: number;
+  /** Actions played so far in this turn (attack-phase moves + staged buys/spawns). */
+  parts: string[];
+  /** Node id inside an in-progress `hist` block that this draft supersedes so it isn't duplicated. */
+  histNodeId?: number;
+  /** Highlight as the active turn being played. */
+  active?: boolean;
+}
+
 export interface MoveListProps {
   hist: History;
   /** Turn number and side to move for a position; the caller owns decoding. */
@@ -27,6 +38,8 @@ export interface MoveListProps {
   onPromote: (id: number) => void;
   onDrop: (id: number) => void;
   sideFill: readonly string[];
+  /** Active in-progress turn, pinned visibly at the bottom of the record. */
+  liveTurn?: LiveTurnDraft | null;
   maxHeight?: number | string;
   /** Render without outer card chrome (when wrapped by a parent card). */
   embedded?: boolean;
@@ -40,15 +53,22 @@ const VAR_ACCENT = "#a78bfa";
 const CHIP: React.CSSProperties = {
   font: "inherit",
   fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-  fontSize: "0.78rem",
-  padding: "1px 5px",
+  fontSize: "0.77rem",
+  padding: "2px 6px",
   border: "1px solid transparent",
   borderRadius: 4,
   background: "none",
   cursor: "pointer",
   color: "var(--text)",
-  lineHeight: 1.5,
+  lineHeight: 1.4,
   textAlign: "left",
+  display: "inline-flex",
+  flexWrap: "wrap",
+  alignItems: "baseline",
+  columnGap: "0.48rem",
+  rowGap: "0.1rem",
+  minWidth: 0,
+  flex: "1 1 auto",
 };
 
 /** The actions of one turn, plus any branches off them. */
@@ -87,16 +107,18 @@ function blocksFrom(hist: History, startId: number, info: MoveListProps["info"],
   return out;
 }
 
-/** A turn as one line of text. Phase ends are left out: which phase an action
- *  belongs to already shows in the action itself. An unfinished turn with no
- *  actions yet is not a pass, so it gets no body at all. */
-function turnLabel(b: Block, done: boolean): string {
-  const parts = b.nodes
+/** A turn's individual action tokens, omitting phase ends (`end`). */
+function turnParts(b: Block, done: boolean): string[] {
+  const raw = b.nodes
     .filter((n) => !(n.kind === "move" && n.move?.[0] === 4))
-    .map((n) => moveLabel(n.move, n));
-  const body = parts.length ? parts.join("  ") : done ? "pass" : "";
-  const text = b.partial ? `… ${body}` : body;
-  return done ? text : `${text} …`.trim();
+    .flatMap((n) => {
+      const s = moveLabel(n.move, n);
+      return n.kind === "turn" ? s.split(/\s{2,}/).filter(Boolean) : [s];
+    });
+  const tokens = raw.length ? raw : done ? ["pass"] : [];
+  const out = b.partial ? ["…", ...tokens] : [...tokens];
+  if (!done) out.push("…");
+  return out;
 }
 
 function Line({
@@ -113,13 +135,18 @@ function Line({
   const blocks = blocksFrom(p.hist, startId, p.info, first);
   if (!blocks.length) return null;
   const accent = depth > 0 ? VAR_ACCENT : MAIN_ACCENT;
+  const hiddenNodeId = p.liveTurn?.histNodeId;
 
   return (
     <>
       {blocks.map((b) => {
         const end = b.nodes[b.nodes.length - 1];
         const done = isBoundary(p.hist, end.id, p.info);
+        if (!done && hiddenNodeId !== undefined && b.nodes.some((n) => n.id === hiddenNodeId)) {
+          return null;
+        }
         const here = b.nodes.some((n) => n.id === p.hist.current);
+        const tokens = turnParts(b, done);
         return (
           <div
             key={`${b.turn}:${b.side}:${b.nodes[0].id}`}
@@ -128,14 +155,18 @@ function Line({
             <span
               style={{
                 flex: "0 0 auto",
-                minWidth: "2.6rem",
+                minWidth: "2.9rem",
                 fontFamily: "ui-monospace, monospace",
+                fontVariantNumeric: "tabular-nums",
                 fontSize: "0.72rem",
                 color: "var(--text-muted)",
                 textAlign: "right",
+                whiteSpace: "nowrap",
               }}
+              title={`Turn ${b.turn}`}
             >
-              <span style={{ color: p.sideFill[b.side], fontWeight: 700 }}>●</span> {b.turn}
+              T{b.turn}{" "}
+              <span style={{ color: p.sideFill[b.side], fontWeight: 700 }}>●</span>
             </span>
             <button
               type="button"
@@ -155,7 +186,11 @@ function Line({
                   : "this turn is still being played — the position the game is in"
               }
             >
-              {turnLabel(b, done)}
+              {tokens.map((tok, i) => (
+                <span key={i} style={{ whiteSpace: "nowrap" }}>
+                  {tok}
+                </span>
+              ))}
             </button>
           </div>
         );
@@ -208,7 +243,8 @@ function Line({
 /** Memoized: the board re-renders on every hover and engine tick, and the
  *  record only changes when `hist` (or a callback) does. */
 export const MoveList = memo(function MoveList(props: MoveListProps) {
-  const { hist } = props;
+  const { hist, liveTurn } = props;
+  const hasLiveTurn = !!liveTurn && liveTurn.parts.length > 0;
   const empty = (node(hist, hist.root)?.children.length ?? 0) === 0;
   const boxRef = useRef<HTMLDivElement>(null);
 
@@ -217,8 +253,17 @@ export const MoveList = memo(function MoveList(props: MoveListProps) {
   // `scrollIntoView`, which could scroll the page.
   useLayoutEffect(() => {
     const box = boxRef.current;
-    const el = box?.querySelector<HTMLElement>('[data-current="true"]');
-    if (!box || !el) return;
+    if (!box) return;
+    if (hist.current === hist.root) {
+      box.scrollTop = 0;
+      return;
+    }
+    if (hasLiveTurn && liveTurn?.active) {
+      box.scrollTop = box.scrollHeight;
+      return;
+    }
+    const el = box.querySelector<HTMLElement>('[data-current="true"]');
+    if (!el) return;
     const atLineTip = hist.current === tipOf(hist, hist.current);
     const b = box.getBoundingClientRect();
     const r = el.getBoundingClientRect();
@@ -231,49 +276,86 @@ export const MoveList = memo(function MoveList(props: MoveListProps) {
     } else if (r.bottom > b.bottom) {
       box.scrollTop += r.bottom - b.bottom + 8;
     }
-  }, [hist.current, hist.nodes]);
+  }, [hist.current, hist.nodes, hasLiveTurn, liveTurn?.active, liveTurn?.parts.length]);
 
-  const atRoot = hist.current === hist.root;
   const embedded = props.embedded ?? false;
   const fill = props.fill ?? false;
+  const rootBlocks = empty ? [] : blocksFrom(hist, hist.root, props.info);
+  const hasVisibleHistory =
+    rootBlocks.some((b) => {
+      const end = b.nodes[b.nodes.length - 1];
+      const done = isBoundary(hist, end.id, props.info);
+      return done || liveTurn?.histNodeId === undefined || !b.nodes.some((n) => n.id === liveTurn.histNodeId);
+    });
+
   return (
     <div
-      ref={boxRef}
-      className={fill ? "move-list-scroll" : undefined}
+      className={fill ? "move-list-container move-list-container--fill" : "move-list-container"}
       style={{
         border: "1px solid var(--border)",
         borderRadius: embedded ? "var(--radius-sm)" : "var(--radius-md)",
-        padding: embedded ? "0.35rem 0.45rem" : "0.5rem 0.6rem",
         ...(fill
           ? { flex: "1 1 0", minHeight: 0, ...(props.maxHeight !== undefined ? { maxHeight: props.maxHeight } : null) }
           : { maxHeight: props.maxHeight ?? 300 }),
-        overflowY: "auto",
-        overflowX: "auto",
         background: embedded ? "var(--surface-subtle)" : "var(--surface)",
         color: "var(--text)",
         boxShadow: embedded ? undefined : "var(--shadow-sm)",
       }}
     >
-      <button
-        type="button"
-        data-current={atRoot || undefined}
-        aria-current={atRoot ? "step" : undefined}
-        onClick={() => props.onGoto(hist.root)}
-        style={{
-          ...CHIP,
-          color: atRoot ? "#fff" : "var(--text-muted)",
-          background: atRoot ? MAIN_ACCENT : "none",
-          marginBottom: 2,
-        }}
-      >
-        start
-      </button>
-      {empty ? (
-        <div style={{ color: "var(--text-muted)", fontSize: "0.8rem", padding: "2px 4px" }}>
-          no moves yet
+      {(hasVisibleHistory || !hasLiveTurn) && (
+        <div
+          ref={boxRef}
+          className="move-list-scroll"
+          style={{
+            padding: embedded ? "0.3rem 0.45rem" : "0.45rem 0.6rem",
+            flex: "1 1 0",
+            minHeight: 0,
+            overflowY: "auto",
+            overflowX: "hidden",
+          }}
+        >
+          {empty && !hasLiveTurn ? (
+            <div style={{ color: "var(--text-muted)", fontSize: "0.78rem", padding: "2px 4px" }}>
+              No moves yet
+            </div>
+          ) : (
+            <Line startId={hist.root} depth={0} p={props} />
+          )}
         </div>
-      ) : (
-        <Line startId={hist.root} depth={0} p={props} />
+      )}
+      {hasLiveTurn && liveTurn && (
+        <div
+          className={`move-list-live-turn${liveTurn.side === 0 ? " move-list-live-turn--yellow" : " move-list-live-turn--blue"}${hasVisibleHistory ? " move-list-live-turn--docked" : ""}`}
+          aria-live="polite"
+          title={`Turn ${liveTurn.turn} in progress`}
+        >
+          <span
+            style={{
+              flex: "0 0 auto",
+              minWidth: "2.9rem",
+              fontFamily: "ui-monospace, monospace",
+              fontVariantNumeric: "tabular-nums",
+              fontSize: "0.72rem",
+              color: "var(--text)",
+              fontWeight: 700,
+              textAlign: "right",
+              whiteSpace: "nowrap",
+            }}
+          >
+            T{liveTurn.turn}{" "}
+            <span style={{ color: props.sideFill[liveTurn.side], fontWeight: 700 }}>●</span>
+          </span>
+          <div className="move-list-live-tokens">
+            {liveTurn.parts.map((tok, i) => (
+              <span key={i} className="move-list-live-token">
+                {tok}
+              </span>
+            ))}
+            <span className="move-list-live-ellipsis" aria-hidden>
+              …
+            </span>
+          </div>
+        </div>
       )}
     </div>
   );

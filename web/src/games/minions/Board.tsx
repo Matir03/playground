@@ -66,7 +66,7 @@ import { useShortcuts } from "../../lib/shortcuts";
 import { getUrlParam } from "../../lib/urlState";
 import * as H from "./history";
 import { BUYABLE, SIDE_FILL, UNITS } from "./units";
-import { MoveList } from "./MoveList";
+import { type LiveTurnDraft, MoveList } from "./MoveList";
 import { LatticePanel } from "./LatticePanel";
 import { DEFAULT_N } from "./size";
 import {
@@ -111,7 +111,7 @@ import {
 import { diffPositions, type PositionDiff } from "./diff";
 import { marksOf } from "./turnLabels";
 import { BOARD_COLORS, HexBoard, Piece, UnitIcon } from "./TurnBoard";
-import { EconomyHud, EvalBar, ShortcutHelpButton, TurnBreakdownCard, UnitInspectorCard, VariantBadge } from "./InspectorHud";
+import { EconomyHud, EvalBar, ShortcutHelpButton, UnitInspectorCard, VariantBadge } from "./InspectorHud";
 import {
   AnalysisTree,
   KernelMatrix,
@@ -528,9 +528,11 @@ export function MinionsBoard({
   const [thinking, setThinking] = useState(false);
   /** Bot eval carried across turns so the delta a move caused stays readable.
    *  Keyed by *game turn*, not ply (the seat answers many plies per turn), and
-   *  by side: `bestValue` is from the mover's perspective. */
-  const [evalTurn, setEvalTurn] = useState<{ turn: number; side: number; value: number } | null>(null);
-  const [prevEval, setPrevEval] = useState<{ turn: number; side: number; value: number } | null>(null);
+   *  stored as mover win probability in `[0, 1]` (converted from gRPC `bestValue` in `[-1, 1]`). */
+  const [evalState, setEvalState] = useState<{
+    cur: { turn: number; side: 0 | 1; value: number };
+    prev: { turn: number; side: 0 | 1; value: number } | null;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusyState] = useState(false);
   const busyRef = useRef(false);
@@ -867,8 +869,7 @@ export function MinionsBoard({
     setClockResetSeq((n) => n + 1);
     setError(null);
     setBusy(true);
-    setEvalTurn(null);
-    setPrevEval(null);
+    setEvalState(null);
     setSelected(null);
     setSpawnUnit(null);
     setRedoStack([]);
@@ -1229,10 +1230,18 @@ export function MinionsBoard({
                 { signal: AbortSignal.any([ac.signal, AbortSignal.timeout(mover === "net" ? 1800000 : 30000)]) },
               )) {
                 if (prog.kind.case === "stats") {
-                  const value = prog.kind.value.bestValue;
-                  setEvalTurn((cur) => {
-                    if (cur && (cur.turn !== turn || cur.side !== side)) setPrevEval(cur);
-                    return { turn, side, value };
+                  // Engine SearchStats.bestValue is signed in [-1, 1] from the mover's POV;
+                  // convert to mover win probability in [0, 1] for EvalBar.
+                  const raw = prog.kind.value.bestValue;
+                  const value = Number.isFinite(raw) ? Math.max(0, Math.min(1, (raw + 1) / 2)) : 0.5;
+                  const evalSide: 0 | 1 = side === 1 ? 1 : 0;
+                  setEvalState((st) => {
+                    const nextCur = { turn, side: evalSide, value };
+                    if (!st) return { cur: nextCur, prev: null };
+                    if (st.cur.turn !== turn || st.cur.side !== evalSide) {
+                      return { cur: nextCur, prev: st.cur };
+                    }
+                    return { cur: nextCur, prev: st.prev };
                   });
                 } else if (prog.kind.case === "chosen") chosen = prog.kind.value;
               }
@@ -2627,6 +2636,39 @@ export function MinionsBoard({
     return diffPositions(diffCtx.prev, d, diffCtx.exact && diffCtx.labels.length ? marksOf(diffCtx.labels, d.n) : undefined);
   }, [diffCtx, d]);
 
+  /** Active in-progress turn (committed attack-phase moves + staged buys/spawns)
+   *  docked at the bottom of the Record so it is always fully visible. */
+  const liveTurn: LiveTurnDraft | null = useMemo(() => {
+    if (!d) return null;
+    const notEnd = (m: Uint8Array | null) => !(m && m[0] === 4);
+    const stagedLabels = implicitPhase
+      ? stagedPreview.applied.map((op) => H.moveLabel(opToBytes(op), undefined, d.n))
+      : [];
+    if (compose) {
+      const parts = [...compose.moves.filter(notEnd).map((m) => H.moveLabel(m, undefined, d.n)), ...stagedLabels];
+      return parts.length ? { turn: d.turn, side: d.side, parts, active: true } : null;
+    }
+    if (!hist) return null;
+    if (!H.isBoundary(hist, hist.current, turnInfo)) {
+      const from = H.prevId(hist, hist.current, turnInfo);
+      const fromNode = from === null ? undefined : H.node(hist, from);
+      const path = H.path(hist, hist.current);
+      const startIdx = fromNode ? path.findIndex((n) => n.id === fromNode.id) + 1 : 1;
+      const steps = path.slice(startIdx);
+      const parts = [
+        ...steps.filter((n) => n.kind === "turn" || notEnd(n.move)).map((n) => H.moveLabel(n.move, n, d.n)),
+        ...stagedLabels,
+      ];
+      return parts.length
+        ? { turn: d.turn, side: d.side, parts, histNodeId: hist.current, active: true }
+        : null;
+    }
+    if (stagedLabels.length > 0) {
+      return { turn: d.turn, side: d.side, parts: stagedLabels, active: true };
+    }
+    return null;
+  }, [d, compose, hist, implicitPhase, stagedPreview.applied]);
+
   /** The aux head's hex-control channel as an overlay. The head's channels are
    *  [mover, opponent], not [yellow, blue], so which channel a colour wants
    *  depends on whose turn it is in the position being shown. */
@@ -2781,11 +2823,17 @@ export function MinionsBoard({
           {thinking && <span className="badge badge--accent">engine thinking…</span>}
           {syncing && <span className="badge badge--muted">syncing…</span>}
           {paused && <span className="badge badge--warn">engine paused</span>}
-          {evalTurn != null && (
+          {evalState != null && (
             <EvalBar
-              value={evalTurn.value}
-              prevValue={prevEval && prevEval.side === evalTurn.side ? prevEval.value : undefined}
-              side={evalTurn.side as 0 | 1}
+              value={evalState.cur.value}
+              prevValue={
+                evalState.prev
+                  ? evalState.prev.side === evalState.cur.side
+                    ? evalState.prev.value
+                    : 1 - evalState.prev.value
+                  : undefined
+              }
+              side={evalState.cur.side}
             />
           )}
         </div>
@@ -2960,44 +3008,68 @@ export function MinionsBoard({
           {/* ── Col 1: Board ─────────────────────────────────────────────── */}
           <div ref={colBoardRef} className="minions-col-board">
             <div className="minions-board-controls">
-              {hist && (
-                <span className="pill-toggle" title="move through the record">
-                  <button type="button" onClick={goStart} disabled={!canBack} title="start (Home)" aria-label="start">
-                    <IconSkipStart />
+              {boardLive && (
+                <div className="turn-card-actions" role="group" aria-label="turn controls">
+                  <button type="button" className="btn btn--sm btn--primary" onClick={() => void endPhase()} disabled={!canAct}>
+                    {endLabel}
                   </button>
-                  <button type="button" onClick={goPrev} disabled={!canBack} title="back one turn (←)" aria-label="back one turn">
-                    <IconStepBack />
+                  {!compose && (
+                    <button
+                      type="button"
+                      className="btn btn--sm"
+                      onClick={undo}
+                      disabled={!canUndo}
+                      title="take back the last action of this turn (Ctrl+Z)"
+                    >
+                      ↶ undo
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    onClick={redo}
+                    disabled={!canRedo}
+                    title="redo the last undone action of this turn (Ctrl+Y / Ctrl+Shift+Z)"
+                  >
+                    ↷ redo
                   </button>
-                  <button type="button" onClick={goNext} disabled={!canFwd} title="forward one turn (→)" aria-label="forward one turn">
-                    <IconStepFwd />
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    onClick={resetTurn}
+                    disabled={!canResetTurn}
+                    title="reset all moves and staged spawns in this turn back to turn start"
+                  >
+                    ↺ reset
                   </button>
-                  <button type="button" onClick={goEnd} disabled={!canFwd} title="end of this line (End)" aria-label="end of this line">
-                    <IconSkipEnd />
+                  {!compose && hist && (
+                    <button
+                      type="button"
+                      className="btn btn--sm"
+                      onClick={takeBack}
+                      disabled={takeBackTarget === null}
+                      title="take back to the start of your turn (or your previous turn, with the engine's reply)"
+                    >
+                      ⟲ back turn
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={`btn btn--sm${ringMode ? " btn--active" : ""}`}
+                    onClick={() => (ringMode ? leaveRing() : toggleRing())}
+                    disabled={!canAct || (baseD?.phase ?? PHASE_ATTACK) !== PHASE_ATTACK}
+                    title="cyclic move: click your units in ring order, then the first again (c; Esc cancels)"
+                  >
+                    ⟳ cycle
                   </button>
-                </span>
+                </div>
               )}
               <span className="pill-toggle" role="group" aria-label="board overlays">
                 <button type="button" {...pill(showCoords)} onClick={() => setShowCoords((v) => !v)} title="cell names (g)">
                   Coords{kbdHint("g")}
                 </button>
-                <button type="button" {...pill(showDiff)} onClick={() => setShowDiff((v) => !v)} title="what changed this turn, and its breakdown (d)">
+                <button type="button" {...pill(showDiff)} onClick={() => setShowDiff((v) => !v)} title="what changed this turn (d)">
                   Diff{kbdHint("d")}
-                </button>
-                <button
-                  type="button"
-                  {...pill(showThreats)}
-                  onClick={() => setShowThreats((v) => !v)}
-                  title="cells the side not to move could strike next turn (t)"
-                >
-                  Threats{kbdHint("t")}
-                </button>
-                <button
-                  type="button"
-                  {...pill(showSpawns)}
-                  onClick={() => setShowSpawns((v) => !v)}
-                  title="cells the side to move can spawn on (s)"
-                >
-                  Spawns{kbdHint("s")}
                 </button>
                 <button
                   type="button"
@@ -3094,63 +3166,6 @@ export function MinionsBoard({
                   Turn {d.turn} · ${d.money[me]}
                 </span>
               </div>
-
-              {boardLive && (
-                <div className="turn-card-actions">
-                  <button type="button" className="btn btn--sm btn--primary" onClick={() => void endPhase()} disabled={!canAct}>
-                    {endLabel}
-                  </button>
-                  {!compose && (
-                    <button
-                      type="button"
-                      className="btn btn--sm"
-                      onClick={undo}
-                      disabled={!canUndo}
-                      title="take back the last action of this turn (Ctrl+Z)"
-                    >
-                      ↶ undo
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn btn--sm"
-                    onClick={redo}
-                    disabled={!canRedo}
-                    title="redo the last undone action of this turn (Ctrl+Y / Ctrl+Shift+Z)"
-                  >
-                    ↷ redo
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn--sm"
-                    onClick={resetTurn}
-                    disabled={!canResetTurn}
-                    title="reset all moves and staged spawns in this turn back to turn start"
-                  >
-                    ↺ reset
-                  </button>
-                  {!compose && hist && (
-                    <button
-                      type="button"
-                      className="btn btn--sm"
-                      onClick={takeBack}
-                      disabled={takeBackTarget === null}
-                      title="take back to the start of your turn (or your previous turn, with the engine's reply)"
-                    >
-                      ⟲ back turn
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className={`btn btn--sm${ringMode ? " btn--active" : ""}`}
-                    onClick={() => (ringMode ? leaveRing() : toggleRing())}
-                    disabled={!canAct || (baseD?.phase ?? PHASE_ATTACK) !== PHASE_ATTACK}
-                    title="cyclic move: click your units in ring order, then the first again (c; Esc cancels)"
-                  >
-                    ⟳ cycle
-                  </button>
-                </div>
-              )}
 
               {boardLive && ringMode && (
                 <div className="turn-card-ring">
@@ -3272,51 +3287,55 @@ export function MinionsBoard({
                   })}
                 </div>
               )}
-
-              {diffCtx && (
-                <div className="turn-card-breakdown">
-                  <TurnBreakdownCard
-                    labels={diffCtx.labels}
-                    board={diffCtx.board}
-                    diff={diffCtx.board === diffCtx.prev ? diff : null}
-                    title={diffCtx.title}
-                    boardN={d?.n}
-                    compact
-                    embedded
-                  />
-                </div>
-              )}
             </div>
 
             {hist && (
               <div className="panel-card record-card">
                 <div className="record-card-header">
-                  <div style={{ display: "inline-flex", alignItems: "baseline", gap: 6 }}>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                     <strong style={{ fontSize: "0.86rem" }}>Record</strong>
-                    <span
-                      style={{ fontSize: "0.73rem", color: !atTip ? "#c4b5fd" : "var(--text-muted)" }}
-                      title={
-                        !atTip
-                          ? "Playing or committing from here starts a variation. Engine seats wait until you return to the end of a line."
-                          : undefined
-                      }
-                    >
-                      {syncing ? "syncing…" : atTip ? "at the end" : "viewing history"}
-                    </span>
+                    {(syncing || !atTip) && (
+                      <span
+                        style={{ fontSize: "0.71rem", color: !atTip ? "#c4b5fd" : "var(--text-muted)", whiteSpace: "nowrap" }}
+                        title={
+                          !atTip
+                            ? "Playing or committing from here starts a variation. Engine seats wait until you return to the end of a line."
+                            : undefined
+                        }
+                      >
+                        {syncing ? "syncing…" : "history"}
+                      </span>
+                    )}
                   </div>
-                  <button
-                    type="button"
-                    className="btn btn--sm"
-                    style={{ padding: "0.14rem 0.44rem", fontSize: "0.73rem" }}
-                    onClick={() => {
-                      enterAnalysis();
-                      void startSession(0);
-                    }}
-                    disabled={analysing || syncing || !canAnalyse}
-                    title={canAnalyse ? "search this position, wherever it sits in the record" : "finish the turn first: analysis starts from whole turns"}
-                  >
-                    {analysing ? "analysing…" : "analyse"}
-                  </button>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flex: "0 0 auto" }}>
+                    <span className="pill-toggle record-nav-pill" title="move through the record">
+                      <button type="button" onClick={goStart} disabled={!canBack} title="start (Home)" aria-label="start">
+                        <IconSkipStart />
+                      </button>
+                      <button type="button" onClick={goPrev} disabled={!canBack} title="back one turn (←)" aria-label="back one turn">
+                        <IconStepBack />
+                      </button>
+                      <button type="button" onClick={goNext} disabled={!canFwd} title="forward one turn (→)" aria-label="forward one turn">
+                        <IconStepFwd />
+                      </button>
+                      <button type="button" onClick={goEnd} disabled={!canFwd} title="end of this line (End)" aria-label="end of this line">
+                        <IconSkipEnd />
+                      </button>
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn--sm"
+                      style={{ padding: "0.14rem 0.44rem", fontSize: "0.73rem" }}
+                      onClick={() => {
+                        enterAnalysis();
+                        void startSession(0);
+                      }}
+                      disabled={analysing || syncing || !canAnalyse}
+                      title={canAnalyse ? "search this position, wherever it sits in the record" : "finish the turn first: analysis starts from whole turns"}
+                    >
+                      {analysing ? "analysing…" : "analyse"}
+                    </button>
+                  </div>
                 </div>
                 <MoveList
                   hist={hist}
@@ -3325,6 +3344,7 @@ export function MinionsBoard({
                   onPromote={onPromote}
                   onDrop={onDrop}
                   sideFill={SIDE_FILL}
+                  liveTurn={liveTurn}
                   embedded
                   fill
                 />
@@ -4217,6 +4237,7 @@ const LiveUnitInspector = memo(function LiveUnitInspector({
       pinned={shopUnit == null && pinned !== null}
       onUnpin={() => inspectStore.setPinned(null)}
       className="unit-inspector--live"
+      compact
       hint=""
     />
   );
