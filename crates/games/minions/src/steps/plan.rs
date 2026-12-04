@@ -248,6 +248,10 @@ fn kill_sets(
     friends: &[u8],
     b: &mut Budget,
 ) -> Option<TurnSpec> {
+    if b.verifies == 0 || b.nodes == 0 || past_deadline() {
+        b.incomplete = true;
+        return None;
+    }
     // Only enemies some attacker could hit at all can be extra kills, and
     // unsummoning is only a separate option if we have an unsummoner.
     // (Optimistic: every candidate removable, since one kill can open the
@@ -288,6 +292,11 @@ fn kill_sets(
                 }
             }
             for mut k in 0..combos {
+                if sets % 16 == 0 && past_deadline() {
+                    b.nodes = 0;
+                    b.incomplete = true;
+                    return None;
+                }
                 if sets == 0 {
                     b.incomplete = true;
                     why(0);
@@ -489,10 +498,16 @@ fn place_dfs(
     found: &mut dyn FnMut(&[(usize, u8)], &mut Budget) -> bool,
 ) -> Option<bool> {
     if ti == order.len() {
-        if b.verifies == 0 {
+        if b.verifies == 0 || b.nodes == 0 {
             return None;
         }
-        return Some(found(chosen, b));
+        if found(chosen, b) {
+            return Some(true);
+        }
+        if b.verifies == 0 || b.nodes == 0 {
+            return None;
+        }
+        return Some(false);
     }
     if b.nodes % 32 == 0 && past_deadline() {
         b.nodes = 0;
@@ -631,6 +646,14 @@ fn relocate(
         b.verifies -= 1;
         return verify(base, w, b).then_some(*w);
     }
+    if b.nodes % 32 == 0 && past_deadline() {
+        b.nodes = 0;
+    }
+    if b.nodes == 0 {
+        b.incomplete = true;
+        return None;
+    }
+    b.nodes -= 1;
     let f = displaced[pos];
     let (_, u) = base.piece_at(f).expect("friend");
     if !base.can_move_piece(f) {
@@ -683,7 +706,7 @@ fn relocate(
         if let Some(done) = r {
             return Some(done);
         }
-        if b.verifies == 0 {
+        if b.verifies == 0 || b.nodes == 0 {
             b.incomplete = true;
             return None;
         }
@@ -695,8 +718,15 @@ fn relocate(
 /// exact search over its (fully decided) actions; an exhausted budget there
 /// marks the plan search incomplete.
 fn verify(base: &MinionsState, w: &TurnSpec, b: &mut Budget) -> bool {
-    if known_realizable(base, w) {
-        return true;
+    if past_deadline() {
+        b.verifies = 0;
+        b.incomplete = true;
+        return false;
+    }
+    match known_realizable_status(base, w) {
+        FastCheck::Realized => return true,
+        FastCheck::Impossible => return false,
+        FastCheck::Unknown => {}
     }
     if past_deadline() {
         b.verifies = 0;
@@ -710,7 +740,7 @@ fn verify(base: &MinionsState, w: &TurnSpec, b: &mut Budget) -> bool {
         caps.verify_shallow
     };
     b.verified += 1;
-    match exact_realize(base, w, side_bb(base, 0), side_bb(base, 1), budget) {
+    match exact_realize_no_dp(base, w, side_bb(base, 0), side_bb(base, 1), budget) {
         Exact::Found(..) => true,
         Exact::Impossible => false,
         Exact::Unknown => {
