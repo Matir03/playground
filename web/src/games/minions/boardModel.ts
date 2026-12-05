@@ -32,6 +32,12 @@ export const ADJ_WINDOW = 6;
 export const BASE_INCOME = 3;
 /** game::START_MONEY_SECOND: default second-player gold handicap. */
 export const START_MONEY_SECOND = 3;
+/** Minimum configurable opening bid (negative = Yellow starts with |bid| gold). */
+export const BID_MIN = -5;
+/** Maximum configurable opening bid (positive = Blue starts with bid gold). */
+export const BID_MAX = 10;
+/** Default opening bid (matches game::START_MONEY_SECOND = 3). */
+export const DEFAULT_BID = START_MONEY_SECOND;
 /** units::NUM_UNITS. */
 export const NUM_UNITS = 6;
 /** game::MAX_CYCLE. */
@@ -1857,4 +1863,261 @@ export function initialRandomMapBoard(
   const turnCap = typeof opts === "object" ? opts.turnCap : undefined;
   const { graveyardMask, waterMask } = generateRandomMap(spec, withWater, rng);
   return initialBoard(spec, { graveyardMask, waterMask, bid, turnCap });
+}
+
+// ── starting gold / bid modes ───────────────────────────────────────────────
+
+/** Clamp a numeric bid into `[min, max]` (default `[BID_MIN, BID_MAX]`),
+ *  falling back to `DEFAULT_BID` (clamped) when non-finite and normalizing `-0` to `0`. */
+export function clampBid(bid: number, min = BID_MIN, max = BID_MAX): number {
+  const lo = Math.min(min, max);
+  const hi = Math.max(min, max);
+  if (!Number.isFinite(bid)) return Math.max(lo, Math.min(hi, DEFAULT_BID));
+  const clamped = Math.max(lo, Math.min(hi, bid));
+  return clamped === 0 ? 0 : clamped;
+}
+
+function fmtBidMagnitude(n: number): string {
+  const abs = Math.abs(n);
+  if (Math.abs(abs - Math.round(abs)) < 1e-6) return String(Math.round(abs));
+  return abs.toFixed(2).replace(/\.?0+$/, "");
+}
+
+function fmtSignedBid(bid: number): string {
+  if (!Number.isFinite(bid) || Math.abs(bid) < 1e-6) return "0";
+  return `${bid > 0 ? "+" : "-"}${fmtBidMagnitude(bid)}`;
+}
+
+/** Human-readable label for a starting-gold bid (`> 0` = Blue gold, `< 0` = Yellow gold,
+ *  `0` = even `$0 / $0`). Supports integer, `.5`, and continuous 2-decimal bids cleanly. */
+export function formatBidLabel(bid: number): string {
+  if (!Number.isFinite(bid) || Math.abs(bid) < 1e-6) return "$0 / $0";
+  const mag = fmtBidMagnitude(bid);
+  return bid > 0 ? `B +$${mag}` : `Y +$${mag}`;
+}
+
+/** Return a copy of `d` with starting gold set to `bid` (`money = [0, bid]` when `bid >= 0`,
+ *  `[-bid, 0]` when `bid < 0`) and `nwHist` re-primed from `netWorth(next, 0) - netWorth(next, 1)`
+ *  (matching Rust `MinionsState::with_starting_bid` + `prime_nw_hist`). */
+export function withStartingBid(d: DecodedBoard, bid: number): DecodedBoard {
+  const b = Number.isFinite(bid) ? Math.max(-65535, Math.min(65535, Math.round(bid))) : DEFAULT_BID;
+  const next = cloneBoard(d);
+  next.money = b >= 0 ? [0, b] : [-b, 0];
+  const diff = Math.max(-32768, Math.min(32767, netWorth(next, 0) - netWorth(next, 1)));
+  next.nwHist = new Array<number>(ADJ_WINDOW).fill(diff);
+  return next;
+}
+
+export type GoldMode = "fixed" | "even" | "auction";
+
+export interface GoldModeContext {
+  /** True when the lattice HTTP server is reachable and reports `can_bid: true`. */
+  bidAvail: boolean;
+  /** Number of human seats (0, 1, or 2). */
+  humanCount: number;
+  /** Number of Trained net seats (0, 1, or 2). */
+  netCount: number;
+}
+
+/** True when `mode` can be used under the current engine & seat setup. */
+export function isGoldModeEligible(mode: GoldMode, ctx: GoldModeContext): boolean {
+  if (mode === "fixed") return true;
+  if (!ctx.bidAvail) return false;
+  if (mode === "even") return ctx.netCount >= 1;
+  return (ctx.humanCount === 1 && ctx.netCount === 1) || ctx.netCount === 2;
+}
+
+/** Resolve a selected/persisted gold mode to an eligible mode, falling back to `"fixed"`. */
+export function effectiveGoldMode(selected: GoldMode, ctx: GoldModeContext): GoldMode {
+  return isGoldModeEligible(selected, ctx) ? selected : "fixed";
+}
+
+/** Explanatory tooltip when a gold mode is disabled, or `null` when eligible. */
+export function goldModeDisabledReason(mode: GoldMode, ctx: GoldModeContext): string | null {
+  if (isGoldModeEligible(mode, ctx)) return null;
+  if (!ctx.bidAvail) return "Requires the trained lattice net server (/latapi/bid)";
+  if (mode === "even") return "Requires at least one Trained net seat";
+  return "Requires Human vs Trained net or Trained net vs Trained net";
+}
+
+export interface LatBidCurvePoint {
+  bid: number;
+  yellow_wp: number;
+}
+
+export interface LatBidAuctionHvE {
+  mode: "auction";
+  human_bid: number;
+  engine_bid: number;
+  mean: number;
+  settled_bid: number;
+  human_side: "yellow" | "blue";
+  engine_side: "yellow" | "blue";
+  tie_broken: boolean;
+}
+
+export interface LatBidAuctionEvE {
+  mode: "eve_auction";
+  engine_a_bid: number;
+  engine_b_bid: number;
+  mean: number;
+  settled_bid: number;
+  yellow_engine: "a" | "b";
+  blue_engine: "a" | "b";
+  tie_broken: boolean;
+}
+
+/** Wire response from `GET /latapi/bid`. */
+export interface LatBidResponse {
+  board_n: number;
+  bid_min: number;
+  bid_max: number;
+  target: number;
+  raw_bid: number;
+  even_bid: number;
+  clamped: string | null;
+  yellow_wp_at_even: number;
+  approx_horizon: boolean;
+  ms: number;
+  curve: LatBidCurvePoint[];
+  state: string;
+  money: [number, number];
+  auction: null | LatBidAuctionHvE | LatBidAuctionEvE;
+}
+
+export type OpeningGoldInfo =
+  | { mode: "fixed"; bid: number }
+  | {
+      mode: "even";
+      settledBid: number;
+      rawBid: number;
+      yellowWpAtEven: number;
+      target?: number;
+      clamped?: string | null;
+      approxHorizon?: boolean;
+    }
+  | {
+      mode: "auction";
+      humanBid: number;
+      engineBid: number;
+      mean: number;
+      settledBid: number;
+      humanSide: 0 | 1;
+      tieBroken: boolean;
+      approxHorizon?: boolean;
+    }
+  | {
+      mode: "eve_auction";
+      engineABid: number;
+      engineBBid: number;
+      mean: number;
+      settledBid: number;
+      yellowEngine: "a" | "b";
+      blueEngine: "a" | "b";
+      tieBroken: boolean;
+      approxHorizon?: boolean;
+    };
+
+/** Convert a `GET /latapi/bid` response into UI `OpeningGoldInfo`. */
+export function openingGoldFromBidResponse(res: LatBidResponse): OpeningGoldInfo {
+  if (res.auction && res.auction.mode === "auction") {
+    return {
+      mode: "auction",
+      humanBid: res.auction.human_bid,
+      engineBid: res.auction.engine_bid,
+      mean: res.auction.mean,
+      settledBid: res.auction.settled_bid,
+      humanSide: res.auction.human_side === "yellow" ? 0 : 1,
+      tieBroken: res.auction.tie_broken,
+      approxHorizon: res.approx_horizon,
+    };
+  }
+  if (res.auction && res.auction.mode === "eve_auction") {
+    return {
+      mode: "eve_auction",
+      engineABid: res.auction.engine_a_bid,
+      engineBBid: res.auction.engine_b_bid,
+      mean: res.auction.mean,
+      settledBid: res.auction.settled_bid,
+      yellowEngine: res.auction.yellow_engine,
+      blueEngine: res.auction.blue_engine,
+      tieBroken: res.auction.tie_broken,
+      approxHorizon: res.approx_horizon,
+    };
+  }
+  return {
+    mode: "even",
+    settledBid: res.even_bid,
+    rawBid: res.raw_bid,
+    yellowWpAtEven: res.yellow_wp_at_even,
+    target: res.target,
+    clamped: res.clamped,
+    approxHorizon: res.approx_horizon,
+  };
+}
+
+export interface FormattedOpeningGold {
+  /** Compact full summary for the Turn Card strip and MoveList opening chip. */
+  text: string;
+  /** Tooltip / extended explanation (including `~30t horizon` note when applicable). */
+  title: string;
+  /** True when the net's ~30-turn value-head horizon approximated a >30t / ∞ game. */
+  approxHorizon: boolean;
+}
+
+const APPROX_HORIZON_NOTE =
+  "~30t horizon: net value head sees at most 30 turns left, so bids for >30t or ∞ games are approximate.";
+
+function fmtAvgNum(n: number): string {
+  if (!Number.isFinite(n) || Math.abs(n) < 1e-6) return "0";
+  const sign = n < 0 ? "-" : "";
+  return `${sign}${fmtBidMagnitude(n)}`;
+}
+
+/** Format an `OpeningGoldInfo` record for display in the Turn Card strip and MoveList chip. */
+export function formatOpeningGold(info: OpeningGoldInfo): FormattedOpeningGold {
+  if (info.mode === "fixed") {
+    const label = formatBidLabel(info.bid);
+    return {
+      text: `Start: ${label}`,
+      title: `Fixed starting gold: ${label}`,
+      approxHorizon: false,
+    };
+  }
+  if (info.mode === "even") {
+    const label = formatBidLabel(info.settledBid);
+    const wpPct = Math.round(info.yellowWpAtEven * 100);
+    const text = `Even bid: ${label} (net ${fmtSignedBid(info.rawBid)} · Y ${wpPct}%)`;
+    const notes: string[] = [text];
+    if (info.clamped) notes.push(`clamped at ${info.clamped}`);
+    if (info.approxHorizon) notes.push(APPROX_HORIZON_NOTE);
+    return {
+      text,
+      title: notes.join(" — "),
+      approxHorizon: !!info.approxHorizon,
+    };
+  }
+  if (info.mode === "auction") {
+    const sideStr = info.humanSide === 0 ? "Yellow" : "Blue";
+    const tieStr = info.tieBroken ? " · tie-break" : "";
+    const text = `Auction: You ${formatBidLabel(info.humanBid)} · Net ${formatBidLabel(info.engineBid)} (avg ${fmtAvgNum(info.mean)}) → ${formatBidLabel(info.settledBid)} · You play ${sideStr}${tieStr}`;
+    const notes: string[] = [text];
+    if (info.approxHorizon) notes.push(APPROX_HORIZON_NOTE);
+    return {
+      text,
+      title: notes.join(" — "),
+      approxHorizon: !!info.approxHorizon,
+    };
+  }
+  const singleNet = Math.abs(info.engineABid - info.engineBBid) <= 1e-6;
+  const text = singleNet
+    ? `EvE Bid: Net ${fmtSignedBid(info.engineABid)} (single net · random side/round) → ${formatBidLabel(info.settledBid)}`
+    : `EvE Bid: A ${formatBidLabel(info.engineABid)} · B ${formatBidLabel(info.engineBBid)} (avg ${fmtAvgNum(info.mean)}) → ${formatBidLabel(info.settledBid)} · Y=${info.yellowEngine.toUpperCase()}${info.tieBroken ? " · tie-break" : ""}`;
+  const notes: string[] = [text];
+  if (info.approxHorizon) notes.push(APPROX_HORIZON_NOTE);
+  return {
+    text,
+    title: notes.join(" — "),
+    approxHorizon: !!info.approxHorizon,
+  };
 }

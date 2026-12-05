@@ -72,7 +72,14 @@ import { DEFAULT_N } from "./size";
 import {
   type BoardSpec,
   type DecodedBoard,
+  type GoldMode,
+  type GoldModeContext,
+  type LatBidResponse,
+  type OpeningGoldInfo,
   type StagedSpawnOp,
+  BID_MAX,
+  BID_MIN,
+  DEFAULT_BID,
   PHASE_ATTACK,
   STANDARD_MAPS_10,
   applyStagedSpawns,
@@ -81,13 +88,18 @@ import {
   canAttackPiece,
   canMovePiece,
   canSwapUnits,
+  clampBid,
   decodeBoard,
   decodeGameState,
+  effectiveGoldMode,
   encodeBoard,
   encodeCell,
   findStandardMapPreset,
+  formatBidLabel,
+  formatOpeningGold,
   futureAttackTargets,
   getBoardSpec,
+  goldModeDisabledReason,
   graveyardsHeld,
   hasAttacked,
   hasMoved,
@@ -96,10 +108,12 @@ import {
   initialRandomMapBoard,
   initialStandardMapBoard,
   isExhausted,
+  isGoldModeEligible,
   isValidStateHex,
   minimalMovementAttackOrigin,
   moveTargets,
   netWorth,
+  openingGoldFromBidResponse,
   pieceSide,
   pieceUnit,
   removeUnitActionFromTurn,
@@ -108,6 +122,8 @@ import {
   shortestMovePath,
   spawnCells,
   summarizeBoard,
+  tryDecodeBoard,
+  withStartingBid,
 } from "./boardModel";
 import { diffPositions, type PositionDiff } from "./diff";
 import { marksOf } from "./turnLabels";
@@ -234,6 +250,48 @@ const TURN_CAP_OPTIONS: readonly { value: number; label: string }[] = [
   { value: 60, label: "60 turns" },
 ];
 const VALID_TURN_CAPS = new Set(TURN_CAP_OPTIONS.map((o) => o.value));
+
+const GOLD_MODE_STORAGE_KEY = "minions.goldMode.v1";
+const FIXED_BID_STORAGE_KEY = "minions.fixedBid.v1";
+const HUMAN_BID_STORAGE_KEY = "minions.humanBid.v1";
+const VALID_GOLD_MODES = new Set<GoldMode>(["fixed", "even", "auction"]);
+
+interface BidConfig {
+  canBid: boolean;
+  bidMin: number;
+  bidMax: number;
+  bidTarget: number;
+}
+
+interface AuctionSnapshot {
+  hist: H.History | null;
+  handle: GameHandle | null;
+  handleAt: number | null;
+  firstSeat: Seat;
+  secondSeat: Seat;
+  openingGold: OpeningGoldInfo | null;
+}
+
+interface PendingAuction {
+  /** Turn-0 state hex (`money = [0, 0]`) of the previewed map awaiting human bid. */
+  baseHex: string;
+  /** Snapshot of the game before entering sealed-bid mode, restored on Cancel. */
+  snapshot: AuctionSnapshot | null;
+  /** True while `/latapi/bid` is in flight after Submit. */
+  submitting: boolean;
+}
+
+interface NewGameOpts {
+  defaultTurnCap?: number;
+  defaultBid?: number;
+  openingGold?: OpeningGoldInfo | null;
+}
+
+function fixedOpeningFromDecoded(d: DecodedBoard | null): OpeningGoldInfo | null {
+  if (!d || d.turn !== 0 || d.ply !== 0) return null;
+  if (d.money[0] > 0 && d.money[1] > 0) return null;
+  return { mode: "fixed", bid: d.money[1] - d.money[0] };
+}
 
 /** Which of the three endings this was, read back off the final position. */
 function endReason(d: DecodedBoard, o: Outcome): string {
@@ -591,6 +649,103 @@ export function MinionsBoard({
     }
   }, []);
 
+  // ── starting gold / engine bid modes ──────────────────────────────────────
+  const [goldMode, setGoldMode] = useState<GoldMode>(() => {
+    try {
+      const raw = localStorage.getItem(GOLD_MODE_STORAGE_KEY);
+      if (raw && VALID_GOLD_MODES.has(raw as GoldMode)) return raw as GoldMode;
+    } catch {
+      /* ignore storage errors */
+    }
+    return "fixed";
+  });
+  const persistGoldMode = useCallback((mode: GoldMode) => {
+    setGoldMode(mode);
+    try {
+      localStorage.setItem(GOLD_MODE_STORAGE_KEY, mode);
+    } catch {
+      /* ignore storage errors */
+    }
+  }, []);
+
+  const [fixedBid, setFixedBid] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem(FIXED_BID_STORAGE_KEY);
+      if (raw !== null) {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed)) return Math.round(clampBid(parsed));
+      }
+    } catch {
+      /* ignore storage errors */
+    }
+    return DEFAULT_BID;
+  });
+  const fixedBidRef = useRef(fixedBid);
+  fixedBidRef.current = fixedBid;
+  const persistFixedBid = useCallback((bid: number) => {
+    const clamped = Math.round(clampBid(bid));
+    setFixedBid(clamped);
+    fixedBidRef.current = clamped;
+    try {
+      localStorage.setItem(FIXED_BID_STORAGE_KEY, String(clamped));
+    } catch {
+      /* ignore storage errors */
+    }
+  }, []);
+
+  const [humanBid, setHumanBid] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem(HUMAN_BID_STORAGE_KEY);
+      if (raw !== null) {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed)) return clampBid(parsed);
+      }
+    } catch {
+      /* ignore storage errors */
+    }
+    return DEFAULT_BID;
+  });
+  const [humanBidInput, setHumanBidInput] = useState<string>(() => String(humanBid));
+  const persistHumanBid = useCallback((bid: number, min = BID_MIN, max = BID_MAX) => {
+    const clamped = clampBid(bid, min, max);
+    setHumanBid(clamped);
+    setHumanBidInput(String(clamped));
+    try {
+      localStorage.setItem(HUMAN_BID_STORAGE_KEY, String(clamped));
+    } catch {
+      /* ignore storage errors */
+    }
+  }, []);
+
+  const [bidConfig, setBidConfig] = useState<BidConfig>({
+    canBid: false,
+    bidMin: BID_MIN,
+    bidMax: BID_MAX,
+    bidTarget: 0.5,
+  });
+  const [openingGold, setOpeningGoldState] = useState<OpeningGoldInfo | null>(null);
+  const openingGoldRef = useRef<OpeningGoldInfo | null>(null);
+  const setOpeningGold = useCallback((next: OpeningGoldInfo | null) => {
+    openingGoldRef.current = next;
+    setOpeningGoldState(next);
+  }, []);
+  const [pendingAuction, setPendingAuctionState] = useState<PendingAuction | null>(null);
+  const pendingAuctionRef = useRef<PendingAuction | null>(null);
+  const setPendingAuction = useCallback(
+    (next: PendingAuction | null | ((prev: PendingAuction | null) => PendingAuction | null)) => {
+      const resolved = typeof next === "function" ? next(pendingAuctionRef.current) : next;
+      pendingAuctionRef.current = resolved;
+      setPendingAuctionState(resolved);
+    },
+    [],
+  );
+  const [biddingBusy, setBiddingBusy] = useState(false);
+  const bidAbortRef = useRef<AbortController | null>(null);
+  const abortBid = useCallback(() => {
+    bidAbortRef.current?.abort();
+    bidAbortRef.current = null;
+  }, []);
+
   const [analysisOn, setAnalysisOn] = useState(false);
   // Optional deep-link params from the Minions UI (`/playground` -> `?view=play&game=minions&search=ID&state=HEX`).
   const deepLinkSearchId = useMemo(() => {
@@ -614,9 +769,34 @@ export function MinionsBoard({
       .catch(() => {
         if (!ac.signal.aborted) setLatticeAvail(false);
       });
+    fetch("/latapi/config", { cache: "no-store", signal: ac.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((cfg: { can_bid?: unknown; bid_min?: unknown; bid_max?: unknown; bid_target?: unknown } | null) => {
+        if (ac.signal.aborted || !cfg) return;
+        const canBid = cfg.can_bid === true;
+        const rawMin = typeof cfg.bid_min === "number" && Number.isFinite(cfg.bid_min) ? Math.trunc(cfg.bid_min) : BID_MIN;
+        const rawMax = typeof cfg.bid_max === "number" && Number.isFinite(cfg.bid_max) ? Math.trunc(cfg.bid_max) : BID_MAX;
+        const bidMin = rawMin <= rawMax ? rawMin : BID_MIN;
+        const bidMax = rawMin <= rawMax ? rawMax : BID_MAX;
+        const bidTarget = typeof cfg.bid_target === "number" && Number.isFinite(cfg.bid_target) ? cfg.bid_target : 0.5;
+        setBidConfig({ canBid, bidMin, bidMax, bidTarget });
+      })
+      .catch(() => {
+        if (!ac.signal.aborted) {
+          setBidConfig({ canBid: false, bidMin: BID_MIN, bidMax: BID_MAX, bidTarget: 0.5 });
+        }
+      });
     return () => ac.abort();
   }, []);
   const latticeOn = latticeAvail && !latticeHidden;
+  const bidAvail = latticeAvail && bidConfig.canBid;
+  const humanCount = (firstSeat === "human" ? 1 : 0) + (secondSeat === "human" ? 1 : 0);
+  const netCount = (firstSeat === "net" ? 1 : 0) + (secondSeat === "net" ? 1 : 0);
+  const goldCtx = useMemo<GoldModeContext>(
+    () => ({ bidAvail, humanCount, netCount }),
+    [bidAvail, humanCount, netCount],
+  );
+  const activeGoldMode = effectiveGoldMode(goldMode, goldCtx);
   // Which of self-play's two searches to analyse with; both run under the
   // engine's search config (the panel in the analysis view).
   const [fast, setFast] = useState(false);
@@ -891,6 +1071,7 @@ export function MinionsBoard({
       // and give the lattice engine its own budget back.
       unmounted.current = true;
       engineAbort.current?.abort();
+      bidAbortRef.current?.abort();
       viewAbort.current.abort();
       if (tcRef.current.on) void restoreCfg();
     };
@@ -903,7 +1084,10 @@ export function MinionsBoard({
     setRing([]);
   }, []);
 
-  const newGame = useCallback(async (initialHex?: string | null, defaultTurnCap?: number) => {
+  const newGame = useCallback(async (initialHex?: string | null, opts?: NewGameOpts) => {
+    abortBid();
+    setBiddingBusy(false);
+    setPendingAuction(null);
     engineAbort.current?.abort();
     engineTurnRef.current = null;
     invalidateView();
@@ -929,26 +1113,43 @@ export function MinionsBoard({
       let st = await client.getState(h);
       if (unmounted.current || seq !== gameSeq.current) return;
       // On bare initial boot (no explicit `initialHex`), discover the server's
-      // board size from `st`, then stamp the selected `defaultTurnCap` if needed.
-      if (!initialState && defaultTurnCap !== undefined) {
+      // board size from `st`, then stamp saved `defaultTurnCap` and `defaultBid` if needed.
+      let stampFellBack = false;
+      if (!initialState && (opts?.defaultTurnCap !== undefined || opts?.defaultBid !== undefined)) {
         const decoded = safeDecode(st);
-        if (decoded && decoded.turnCap !== defaultTurnCap) {
-          const stamped = gameStateFromDecoded({ ...decoded, turnCap: defaultTurnCap });
-          try {
-            const h2 = await client.newGame(
-              create(NewGameRequestSchema, { gameId: GameId.MINIONS, initialState: stamped }),
-            );
-            const st2 = await client.getState(h2);
-            if (unmounted.current || seq !== gameSeq.current) return;
-            h = h2;
-            st = st2;
-          } catch {
-            // Fall back to server's default state if connected to an older pre-v3 server.
+        if (decoded) {
+          let desired = opts.defaultBid !== undefined ? withStartingBid(decoded, opts.defaultBid) : decoded;
+          if (opts.defaultTurnCap !== undefined) {
+            desired = { ...desired, turnCap: opts.defaultTurnCap };
+          }
+          const changed =
+            desired.turnCap !== decoded.turnCap ||
+            desired.money[0] !== decoded.money[0] ||
+            desired.money[1] !== decoded.money[1];
+          if (changed) {
+            const stamped = gameStateFromDecoded(desired);
+            try {
+              const h2 = await client.newGame(
+                create(NewGameRequestSchema, { gameId: GameId.MINIONS, initialState: stamped }),
+              );
+              const st2 = await client.getState(h2);
+              if (unmounted.current || seq !== gameSeq.current) return;
+              h = h2;
+              st = st2;
+            } catch {
+              // Fall back to server's default state if connected to an older pre-v3 server.
+              stampFellBack = true;
+            }
           }
         }
       }
       setHandle(h);
       handleAt.current = 0;
+      setOpeningGold(
+        !stampFellBack && opts?.openingGold !== undefined
+          ? opts.openingGold
+          : fixedOpeningFromDecoded(safeDecode(st)),
+      );
       commitHist(H.newHistory(st));
       invalidateView();
     } catch (e) {
@@ -956,6 +1157,11 @@ export function MinionsBoard({
       if (initialState) {
         setHandle(null);
         handleAt.current = null;
+        setOpeningGold(
+          opts?.openingGold !== undefined
+            ? opts.openingGold
+            : fixedOpeningFromDecoded(safeDecode(initialState)),
+        );
         commitHist(H.newHistory(initialState));
         invalidateView();
       } else {
@@ -964,10 +1170,19 @@ export function MinionsBoard({
     } finally {
       setBusy(false);
     }
-  }, [client, commitHist, dropAnalysis, invalidateView, leaveRing, setBusy, setHandle]);
+  }, [abortBid, client, commitHist, dropAnalysis, invalidateView, leaveRing, setBusy, setHandle, setOpeningGold, setPendingAuction]);
 
   useEffect(() => {
-    void newGame(deepLinkStateHex, deepLinkStateHex ? undefined : selectedTurnCapRef.current);
+    void newGame(
+      deepLinkStateHex,
+      deepLinkStateHex
+        ? undefined
+        : {
+            defaultTurnCap: selectedTurnCapRef.current,
+            defaultBid: fixedBidRef.current,
+            openingGold: { mode: "fixed", bid: fixedBidRef.current },
+          },
+    );
   }, [newGame, deepLinkStateHex]);
 
   /** Move the board to a recorded position.
@@ -1030,7 +1245,7 @@ export function MinionsBoard({
   /** Analysis, and committing a turn from it, start only from a whole turn. A
    *  tip partway through a turn is where the game is, but no search or net is
    *  ever asked about a half-played turn. */
-  const canAnalyse = !!hist && H.isBoundary(hist, hist.current, turnInfo);
+  const canAnalyse = !!hist && !pendingAuction && !biddingBusy && H.isBoundary(hist, hist.current, turnInfo);
 
   /** Bring the server to `id` in a single O(1) `newGame({ initialState })` RPC.
    *
@@ -1226,7 +1441,7 @@ export function MinionsBoard({
   // moved by an analysis replay), and the reply is recorded under it.
   useEffect(() => {
     if (!hist || !state) return;
-    if (analysisOn || paused) return;
+    if (analysisOn || paused || busy || pendingAuction || pendingAuctionRef.current || biddingBusy) return;
     if (hist.current !== H.tipOf(hist, hist.current)) return;
     if (state.outcome !== Outcome.IN_PROGRESS) return;
     const mover = seatOf(state);
@@ -1241,7 +1456,13 @@ export function MinionsBoard({
     const gseq = gameSeq.current;
     const moved = () => {
       const h = histRef.current;
-      return unmounted.current || !h || h.current !== parentId || `${seatsRef.current[0]}/${seatsRef.current[1]}` !== seats;
+      return (
+        unmounted.current ||
+        !!pendingAuctionRef.current ||
+        !h ||
+        h.current !== parentId ||
+        `${seatsRef.current[0]}/${seatsRef.current[1]}` !== seats
+      );
     };
     const fromPly = state.ply;
     const { turn, side } = turnInfo(state);
@@ -1359,9 +1580,10 @@ export function MinionsBoard({
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    // `analysisOn` belongs here: leaving analysis must let the seat resume on
-    // the position the game is actually in.
-  }, [hist, state, firstSeat, secondSeat, client, analysisOn, paused, engineKick, ensureAt, record, staleGame]);
+    // `analysisOn` and `pendingAuction` belong here: leaving analysis or
+    // settling a sealed-bid auction must let the seat resume on the position
+    // the game is actually in.
+  }, [hist, state, firstSeat, secondSeat, client, analysisOn, paused, busy, pendingAuction, biddingBusy, engineKick, ensureAt, record, staleGame]);
 
   // ── clock bookkeeping ─────────────────────────────────────────────────────
 
@@ -1369,7 +1591,7 @@ export function MinionsBoard({
   const stateTurn = state ? turnInfo(state) : null;
   // A new turn number puts that turn on the clock.
   useEffect(() => {
-    if (!tcOn || !state || !tipLive) return;
+    if (!tcOn || !state || !tipLive || pendingAuction || biddingBusy) return;
     const { turn, side } = turnInfo(state);
     const key = String(turn);
     const c = clock.current;
@@ -1386,13 +1608,13 @@ export function MinionsBoard({
     c.since = null;
     c.expired = false;
     c.timed = timed;
-  }, [tcOn, state, tipLive, tc, firstSeat, secondSeat]);
+  }, [tcOn, state, tipLive, pendingAuction, biddingBusy, tc, firstSeat, secondSeat]);
   // A new budget applies from the net's next turn start: let it be set again.
   useEffect(() => {
     netCfgKey.current = null;
   }, [tc, warmup]);
-  // The clock runs only while the game is being played at its tip (and not paused in ClockPanel).
-  const clockRunning = tcOn && !paused && !analysisOn && tipLive;
+  // The clock runs only while the game is being played at its tip (and not paused, bidding, or in analysis).
+  const clockRunning = tcOn && !paused && !analysisOn && !pendingAuction && !biddingBusy && tipLive;
   useEffect(() => {
     const c = clock.current;
     const active = clockRunning && !c.paused;
@@ -1486,7 +1708,7 @@ export function MinionsBoard({
   const baseD = useMemo(() => safeDecode(shownState), [shownState]);
 
   const inProgress = state?.outcome === Outcome.IN_PROGRESS;
-  const humanTurn = !!state && inProgress && seatOf(state) === "human" && !busy && !thinking;
+  const humanTurn = !!state && inProgress && !pendingAuction && !biddingBusy && seatOf(state) === "human" && !busy && !thinking;
   /** Whether the position on the board is still being played. */
   const boardLive = compose ? compose.state.outcome === Outcome.IN_PROGRESS : inProgress;
   /** Implicit-phase commit-space staging is active while the human (or compose)
@@ -1498,7 +1720,7 @@ export function MinionsBoard({
     boardLive &&
     baseD.winner === 0 &&
     baseD.phase === PHASE_ATTACK &&
-    (compose ? true : !walk && !!state && seatOf(state) === "human");
+    (compose ? true : !walk && !pendingAuction && !biddingBusy && !!state && seatOf(state) === "human");
 
   const stageKey = compose
     ? `c:${compose.start.ply}`
@@ -2512,7 +2734,7 @@ export function MinionsBoard({
    *  never race or drop. Returns true when an undo was handled (suppressing
    *  inspector pin). */
   const undoUnitAt = useStableCallback((i: number): boolean => {
-    if (busyRef.current) return false;
+    if (busyRef.current || pendingAuctionRef.current) return false;
     const c0 = composeRef.current;
     const h0 = histRef.current;
     let liveState: GameState | null = null;
@@ -2832,39 +3054,301 @@ export function MinionsBoard({
   const onCommitTree = useCallback((turn: Uint8Array, label?: string) => void commitTurn(turn, label), [commitTurn]);
   const setTcOnStable = useCallback((v: boolean) => void toggleTc(v), [toggleTc]);
   const seatsTuple = useMemo<[Seat, Seat]>(() => [firstSeat, secondSeat], [firstSeat, secondSeat]);
-  const changeSeat = (which: 0 | 1, v: Seat) => {
-    stopEngine();
-    (which === 0 ? setFirstSeat : setSecondSeat)(v);
-  };
-  const restart = () => {
-    if (tcOn) resetClock();
-    const n = d?.n ?? DEFAULT_N;
-    void newGame(bytesToHex(encodeBoard(initialBoard(getBoardSpec(n), { turnCap: selectedTurnCap }))));
-  };
-  const restartRandomMap = () => {
-    if (tcOn) resetClock();
-    const n = d?.n ?? DEFAULT_N;
-    void newGame(
-      bytesToHex(encodeBoard(initialRandomMapBoard(getBoardSpec(n), { withWater: true, turnCap: selectedTurnCap }))),
-    );
-  };
-  const restartStandardMap = (mapId: string) => {
-    if (tcOn) resetClock();
-    if (mapId === "default") {
-      void newGame(bytesToHex(encodeBoard(initialBoard(getBoardSpec(10), { turnCap: selectedTurnCap }))));
+
+  const startBidEndpointGame = useCallback(
+    async (baseBoard: DecodedBoard, bidMode: "even" | "eve_auction") => {
+      abortBid();
+      stopEngine();
+      setPendingAuction(null);
+      const seq = ++gameSeq.current;
+      const ac = new AbortController();
+      bidAbortRef.current = ac;
+      setBiddingBusy(true);
+      setError(null);
+      const baseHex = bytesToHex(encodeBoard(withStartingBid(baseBoard, 0)));
+      try {
+        const resp = await fetch(
+          `/latapi/bid?state=${encodeURIComponent(baseHex)}&mode=${encodeURIComponent(bidMode)}`,
+          { cache: "no-store", signal: ac.signal },
+        );
+        const data = (await resp.json().catch(() => null)) as (LatBidResponse & { error?: string }) | null;
+        if (unmounted.current || ac.signal.aborted || seq !== gameSeq.current) return;
+        if (!resp.ok || !data) {
+          throw new Error(data?.error || `Bid request failed (HTTP ${resp.status})`);
+        }
+        if (!isValidStateHex(data.state)) {
+          throw new Error("Bid server returned an invalid state");
+        }
+        if (bidAbortRef.current === ac) bidAbortRef.current = null;
+        setBiddingBusy(false);
+        if (tcRef.current.on) resetClock();
+        void newGame(data.state, { openingGold: openingGoldFromBidResponse(data) });
+      } catch (e) {
+        if (bidAbortRef.current === ac) bidAbortRef.current = null;
+        if (unmounted.current || ac.signal.aborted || seq !== gameSeq.current) return;
+        setBiddingBusy(false);
+        setError(`Could not compute opening bid: ${errText(e)}`);
+      }
+    },
+    [abortBid, newGame, resetClock, setPendingAuction, stopEngine],
+  );
+
+  const startMapWithGold = useCallback(
+    (baseBoard: DecodedBoard) => {
+      const modeNow = effectiveGoldMode(goldMode, {
+        bidAvail,
+        humanCount: (seatsRef.current[0] === "human" ? 1 : 0) + (seatsRef.current[1] === "human" ? 1 : 0),
+        netCount: (seatsRef.current[0] === "net" ? 1 : 0) + (seatsRef.current[1] === "net" ? 1 : 0),
+      });
+      if (modeNow === "fixed") {
+        if (tcRef.current.on) resetClock();
+        const bid = Math.round(clampBid(fixedBidRef.current, bidConfig.bidMin, bidConfig.bidMax));
+        const board = withStartingBid(baseBoard, bid);
+        void newGame(bytesToHex(encodeBoard(board)), { openingGold: { mode: "fixed", bid } });
+        return;
+      }
+      if (modeNow === "even") {
+        void startBidEndpointGame(baseBoard, "even");
+        return;
+      }
+      const hCount = (seatsRef.current[0] === "human" ? 1 : 0) + (seatsRef.current[1] === "human" ? 1 : 0);
+      const nCount = (seatsRef.current[0] === "net" ? 1 : 0) + (seatsRef.current[1] === "net" ? 1 : 0);
+      if (nCount === 2) {
+        void startBidEndpointGame(baseBoard, "eve_auction");
+        return;
+      }
+      if (hCount === 1 && nCount === 1) {
+        // HvNet sealed-bid UX: show the generated Turn-0 map ($0/$0) immediately
+        // while keeping engine auto-play, human board input, and match clock paused.
+        abortBid();
+        stopEngine();
+        setBiddingBusy(false);
+        const existing = pendingAuctionRef.current;
+        const snapshot: AuctionSnapshot | null = existing
+          ? existing.snapshot
+          : {
+              hist: histRef.current,
+              handle: handleRef.current,
+              handleAt: handleAt.current,
+              firstSeat: seatsRef.current[0],
+              secondSeat: seatsRef.current[1],
+              openingGold: openingGoldRef.current,
+            };
+        ++gameSeq.current;
+        invalidateView();
+        setError(null);
+        setEvalState(null);
+        setSelected(null);
+        setSpawnUnit(null);
+        setStagedSpawns([]);
+        setUndoKinds([]);
+        setRedoStack([]);
+        setCompose(null);
+        setNote(null);
+        leaveRing();
+        dropAnalysis();
+        const previewBoard = withStartingBid(baseBoard, 0);
+        const baseHex = bytesToHex(encodeBoard(previewBoard));
+        const previewState = gameStateFromDecoded(previewBoard);
+        setPendingAuction({ baseHex, snapshot, submitting: false });
+        setHandle(null);
+        handleAt.current = null;
+        setOpeningGold(null);
+        setHumanBidInput(String(clampBid(humanBid, bidConfig.bidMin, bidConfig.bidMax)));
+        commitHist(H.newHistory(previewState));
+        return;
+      }
+      // Defensive fallback to Fixed.
+      if (tcRef.current.on) resetClock();
+      const bid = Math.round(clampBid(fixedBidRef.current, bidConfig.bidMin, bidConfig.bidMax));
+      void newGame(bytesToHex(encodeBoard(withStartingBid(baseBoard, bid))), {
+        openingGold: { mode: "fixed", bid },
+      });
+    },
+    [
+      abortBid,
+      bidAvail,
+      bidConfig.bidMax,
+      bidConfig.bidMin,
+      commitHist,
+      dropAnalysis,
+      goldMode,
+      humanBid,
+      invalidateView,
+      leaveRing,
+      newGame,
+      resetClock,
+      setCompose,
+      setHandle,
+      setOpeningGold,
+      setPendingAuction,
+      setStagedSpawns,
+      setUndoKinds,
+      startBidEndpointGame,
+      stopEngine,
+    ],
+  );
+
+  const cancelPendingAuction = useCallback(() => {
+    abortBid();
+    const pa = pendingAuctionRef.current;
+    if (!pa) return;
+    ++gameSeq.current;
+    setBiddingBusy(false);
+    setPendingAuction(null);
+    setError(null);
+    if (pa.snapshot && pa.snapshot.hist) {
+      const snap = pa.snapshot;
+      seatsRef.current = [snap.firstSeat, snap.secondSeat];
+      setFirstSeat(snap.firstSeat);
+      setSecondSeat(snap.secondSeat);
+      setHandle(snap.handle);
+      handleAt.current = snap.handleAt;
+      setOpeningGold(snap.openingGold);
+      commitHist(snap.hist);
+      invalidateView();
+      dropAnalysis();
       return;
     }
-    void newGame(
-      bytesToHex(encodeBoard(initialStandardMapBoard(getBoardSpec(10), mapId, { turnCap: selectedTurnCap }))),
-    );
+    const previewD = tryDecodeBoard(pa.baseHex);
+    if (previewD) {
+      const bid = Math.round(clampBid(fixedBidRef.current, bidConfig.bidMin, bidConfig.bidMax));
+      void newGame(bytesToHex(encodeBoard(withStartingBid(previewD, bid))), {
+        openingGold: { mode: "fixed", bid },
+      });
+    }
+  }, [
+    abortBid,
+    bidConfig.bidMax,
+    bidConfig.bidMin,
+    commitHist,
+    dropAnalysis,
+    invalidateView,
+    newGame,
+    setHandle,
+    setOpeningGold,
+    setPendingAuction,
+  ]);
+
+  const submitAuctionBid = useCallback(async () => {
+    const pa = pendingAuctionRef.current;
+    if (!pa || pa.submitting) return;
+    const parsed = Number(humanBidInput.trim());
+    if (!Number.isFinite(parsed) || parsed < bidConfig.bidMin || parsed > bidConfig.bidMax) {
+      setError(`Bid must be between ${bidConfig.bidMin} and ${bidConfig.bidMax}.`);
+      return;
+    }
+    persistHumanBid(parsed, bidConfig.bidMin, bidConfig.bidMax);
+    abortBid();
+    const seq = ++gameSeq.current;
+    const ac = new AbortController();
+    bidAbortRef.current = ac;
+    setPendingAuction((prev) => (prev ? { ...prev, submitting: true } : prev));
+    setError(null);
+    try {
+      const resp = await fetch(
+        `/latapi/bid?state=${encodeURIComponent(pa.baseHex)}&mode=auction&human_bid=${encodeURIComponent(String(parsed))}`,
+        { cache: "no-store", signal: ac.signal },
+      );
+      const data = (await resp.json().catch(() => null)) as (LatBidResponse & { error?: string }) | null;
+      if (unmounted.current || ac.signal.aborted || seq !== gameSeq.current) return;
+      if (!resp.ok || !data) {
+        throw new Error(data?.error || `Auction bid failed (HTTP ${resp.status})`);
+      }
+      if (!isValidStateHex(data.state) || !data.auction || data.auction.mode !== "auction") {
+        throw new Error("Bid server returned an invalid auction result");
+      }
+      if (bidAbortRef.current === ac) bidAbortRef.current = null;
+      const humanSide: 0 | 1 = data.auction.human_side === "yellow" ? 0 : 1;
+      const nextFirst: Seat = humanSide === 0 ? "human" : "net";
+      const nextSecond: Seat = humanSide === 0 ? "net" : "human";
+      const info = openingGoldFromBidResponse(data);
+      setPendingAuction(null);
+      seatsRef.current = [nextFirst, nextSecond];
+      setFirstSeat(nextFirst);
+      setSecondSeat(nextSecond);
+      if (tcRef.current.on) resetClock();
+      void newGame(data.state, { openingGold: info });
+    } catch (e) {
+      if (bidAbortRef.current === ac) bidAbortRef.current = null;
+      if (unmounted.current || ac.signal.aborted || seq !== gameSeq.current) return;
+      setPendingAuction((prev) => (prev ? { ...prev, submitting: false } : prev));
+      setError(`Could not settle auction bid: ${errText(e)}`);
+    }
+  }, [
+    abortBid,
+    bidConfig.bidMax,
+    bidConfig.bidMin,
+    humanBidInput,
+    newGame,
+    persistHumanBid,
+    resetClock,
+    setPendingAuction,
+  ]);
+
+  const changeSeat = (which: 0 | 1, v: Seat) => {
+    stopEngine();
+    const nextFirst: Seat = which === 0 ? v : seatsRef.current[0];
+    const nextSecond: Seat = which === 1 ? v : seatsRef.current[1];
+    seatsRef.current = [nextFirst, nextSecond];
+    (which === 0 ? setFirstSeat : setSecondSeat)(v);
+    // If a sealed-bid auction is open and the seats are no longer HvNet,
+    // clear pendingAuction and stamp fixedBid onto the previewed map.
+    const pa = pendingAuctionRef.current;
+    if (pa) {
+      const nextHumanCount = (nextFirst === "human" ? 1 : 0) + (nextSecond === "human" ? 1 : 0);
+      const nextNetCount = (nextFirst === "net" ? 1 : 0) + (nextSecond === "net" ? 1 : 0);
+      if (!(nextHumanCount === 1 && nextNetCount === 1)) {
+        abortBid();
+        setPendingAuction(null);
+        const previewD = tryDecodeBoard(pa.baseHex);
+        if (previewD) {
+          const bid = Math.round(clampBid(fixedBidRef.current, bidConfig.bidMin, bidConfig.bidMax));
+          if (tcOn) resetClock();
+          void newGame(bytesToHex(encodeBoard(withStartingBid(previewD, bid))), {
+            openingGold: { mode: "fixed", bid },
+          });
+        }
+      }
+    }
+  };
+  const restart = () => {
+    const n = d?.n ?? DEFAULT_N;
+    startMapWithGold(initialBoard(getBoardSpec(n), { turnCap: selectedTurnCap }));
+  };
+  const restartRandomMap = () => {
+    const n = d?.n ?? DEFAULT_N;
+    startMapWithGold(initialRandomMapBoard(getBoardSpec(n), { withWater: true, turnCap: selectedTurnCap }));
+  };
+  const restartStandardMap = (mapId: string) => {
+    if (mapId === "default") {
+      startMapWithGold(initialBoard(getBoardSpec(10), { turnCap: selectedTurnCap }));
+      return;
+    }
+    startMapWithGold(initialStandardMapBoard(getBoardSpec(10), mapId, { turnCap: selectedTurnCap }));
   };
   const onChangeTurnCap = (cap: number) => {
     persistSelectedTurnCap(cap);
+    // While a sealed-bid auction is open, update both the previewed board and
+    // pendingAuction.baseHex to the new turnCap without dismissing the card.
+    const pa = pendingAuctionRef.current;
+    if (pa) {
+      const previewD = tryDecodeBoard(pa.baseHex);
+      if (previewD && previewD.turnCap !== cap) {
+        const updated = { ...previewD, turnCap: cap };
+        const updatedHex = bytesToHex(encodeBoard(updated));
+        setPendingAuction((prev) => (prev ? { ...prev, baseHex: updatedHex } : prev));
+        commitHist(H.newHistory(gameStateFromDecoded(updated)));
+        invalidateView();
+      }
+      return;
+    }
     // If sitting on a fresh untouched Turn 0 opening (no moves played yet), apply
     // the new turn cap immediately while preserving the current map layout.
     if (
       !busy &&
       !thinking &&
+      !biddingBusy &&
       hist &&
       hist.nodes.size === 1 &&
       d &&
@@ -2876,10 +3360,70 @@ export function MinionsBoard({
       !deepLinkStateHex
     ) {
       if (tcOn) resetClock();
-      void newGame(bytesToHex(encodeBoard({ ...d, turnCap: cap })));
+      void newGame(bytesToHex(encodeBoard({ ...d, turnCap: cap })), {
+        openingGold: openingGoldRef.current,
+      });
+    }
+  };
+  const onChangeGoldMode = (nextMode: GoldMode) => {
+    persistGoldMode(nextMode);
+    const pa = pendingAuctionRef.current;
+    if (pa && nextMode !== "auction") {
+      abortBid();
+      setPendingAuction(null);
+      const previewD = tryDecodeBoard(pa.baseHex);
+      if (previewD) {
+        if (nextMode === "even" && isGoldModeEligible("even", goldCtx)) {
+          void startBidEndpointGame(previewD, "even");
+        } else {
+          const bid = Math.round(clampBid(fixedBidRef.current, bidConfig.bidMin, bidConfig.bidMax));
+          if (tcOn) resetClock();
+          void newGame(bytesToHex(encodeBoard(withStartingBid(previewD, bid))), {
+            openingGold: { mode: "fixed", bid },
+          });
+        }
+      }
+    }
+  };
+  const onChangeFixedBid = (rawBid: number) => {
+    const bid = Math.round(clampBid(rawBid, bidConfig.bidMin, bidConfig.bidMax));
+    persistFixedBid(bid);
+    // On an untouched Turn 0 opening in Fixed mode, apply immediately while
+    // preserving the current map layout and turn cap.
+    if (
+      activeGoldMode === "fixed" &&
+      !busy &&
+      !thinking &&
+      !biddingBusy &&
+      !pendingAuctionRef.current &&
+      hist &&
+      hist.nodes.size === 1 &&
+      d &&
+      d.turn === 0 &&
+      d.ply === 0 &&
+      !compose &&
+      !walk &&
+      !deepLinkStateHex
+    ) {
+      const nextBoard = withStartingBid(d, bid);
+      if (nextBoard.money[0] !== d.money[0] || nextBoard.money[1] !== d.money[1]) {
+        if (tcOn) resetClock();
+        void newGame(bytesToHex(encodeBoard(nextBoard)), {
+          openingGold: { mode: "fixed", bid },
+        });
+      }
     }
   };
   const activeStandardMap = d && d.n === 10 ? findStandardMapPreset(d.graveyardMask, d.waterMask) : null;
+  const formattedOpeningGold = useMemo(
+    () => (openingGold && !pendingAuction ? formatOpeningGold(openingGold) : null),
+    [openingGold, pendingAuction],
+  );
+  const openingChip = useMemo(
+    () => (formattedOpeningGold ? { text: formattedOpeningGold.text, title: formattedOpeningGold.title } : null),
+    [formattedOpeningGold],
+  );
+  const controlsLocked = busy || biddingBusy || !!pendingAuction?.submitting;
 
   const me = d?.side ?? 0;
   const endLabel = d == null ? "End" : "End turn";
@@ -2918,6 +3462,8 @@ export function MinionsBoard({
             </span>
           )}
           {thinking && <span className="badge badge--accent">engine thinking…</span>}
+          {biddingBusy && <span className="badge badge--accent">pricing bid…</span>}
+          {pendingAuction && <span className="badge badge--warn">sealed bid…</span>}
           {syncing && <span className="badge badge--muted">syncing…</span>}
           {paused && <span className="badge badge--warn">engine paused</span>}
           {evalState != null && (
@@ -2940,17 +3486,28 @@ export function MinionsBoard({
           <TurnCapPicker
             turnCap={selectedTurnCap}
             activeTurnCap={d?.turnCap ?? null}
-            disabled={busy}
+            disabled={controlsLocked}
             onChange={onChangeTurnCap}
           />
-          <button type="button" className="btn btn--sm btn--primary" onClick={restart} disabled={busy}>
+          <GoldPicker
+            selectedMode={goldMode}
+            effectiveMode={activeGoldMode}
+            fixedBid={fixedBid}
+            bidMin={bidConfig.bidMin}
+            bidMax={bidConfig.bidMax}
+            ctx={goldCtx}
+            disabled={controlsLocked}
+            onChangeMode={onChangeGoldMode}
+            onChangeFixedBid={onChangeFixedBid}
+          />
+          <button type="button" className="btn btn--sm btn--primary" onClick={restart} disabled={controlsLocked}>
             New game
           </button>
           <button
             type="button"
             className="btn btn--sm"
             onClick={restartRandomMap}
-            disabled={busy}
+            disabled={controlsLocked}
             title="Start a new game on a freshly randomized symmetric map with water"
           >
             Random map
@@ -2958,7 +3515,7 @@ export function MinionsBoard({
           {d?.n === 10 && (
             <StandardMapPicker
               activeName={activeStandardMap?.name ?? null}
-              disabled={busy}
+              disabled={controlsLocked}
               onSelect={restartStandardMap}
             />
           )}
@@ -3052,14 +3609,14 @@ export function MinionsBoard({
             <div style={{ fontSize: "0.84rem", opacity: 0.9 }}>{endReason(d, state.outcome)}</div>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: "0.4rem", flexWrap: "wrap" }}>
-            <button type="button" className="btn btn--sm" onClick={restart} disabled={busy}>
+            <button type="button" className="btn btn--sm" onClick={restart} disabled={controlsLocked}>
               New game
             </button>
             <button
               type="button"
               className="btn btn--sm"
               onClick={restartRandomMap}
-              disabled={busy}
+              disabled={controlsLocked}
               title="Start a new game on a freshly randomized symmetric map with water"
             >
               Random map
@@ -3067,7 +3624,7 @@ export function MinionsBoard({
             {d.n === 10 && (
               <StandardMapPicker
                 activeName={activeStandardMap?.name ?? null}
-                disabled={busy}
+                disabled={controlsLocked}
                 onSelect={restartStandardMap}
               />
             )}
@@ -3235,8 +3792,19 @@ export function MinionsBoard({
             onDoubleClick={() => resetPaneWidth("board")}
           />
 
-          {/* ── Col 2: Economy, Unit Inspector, Clocks, Turn & Game Record ─ */}
+          {/* ── Col 2: Sealed Bid, Economy, Unit Inspector, Clocks, Turn & Game Record ─ */}
           <div ref={colTurnRef} className="minions-col-turn">
+            {pendingAuction && (
+              <SealedBidCard
+                bidInput={humanBidInput}
+                bidMin={bidConfig.bidMin}
+                bidMax={bidConfig.bidMax}
+                submitting={pendingAuction.submitting}
+                onChangeBid={setHumanBidInput}
+                onSubmit={() => void submitAuctionBid()}
+                onCancel={cancelPendingAuction}
+              />
+            )}
             {summary && <EconomyHud board={d} diff={diff} summary={summary} stacked />}
             <LiveUnitInspector d={d} selected={selected} inspectStore={inspectStore} />
             <ClockPanel
@@ -3253,6 +3821,19 @@ export function MinionsBoard({
               resetSeq={clockResetSeq}
               onExpire={endTurnNow}
             />
+            {formattedOpeningGold && (
+              <div className="opening-gold-strip" title={formattedOpeningGold.title}>
+                <span className="opening-gold-strip-text">{formattedOpeningGold.text}</span>
+                {formattedOpeningGold.approxHorizon && (
+                  <span
+                    className="opening-gold-horizon"
+                    title="~30t horizon: net value head sees at most 30 turns left, so bids for >30t or ∞ games are approximate."
+                  >
+                    ~30t
+                  </span>
+                )}
+              </div>
+            )}
             <div
               className={`panel-card turn-card${
                 boardLive && d.winner === 0 ? (d.side === 0 ? " turn-card--yellow" : " turn-card--blue") : ""
@@ -3460,6 +4041,7 @@ export function MinionsBoard({
                   onPromote={onPromote}
                   onDrop={onDrop}
                   sideFill={SIDE_FILL}
+                  openingChip={openingChip}
                   liveTurn={liveTurn}
                   embedded
                   fill
@@ -4400,6 +4982,165 @@ function TurnCapPicker({
         ))}
       </select>
     </label>
+  );
+}
+
+function GoldPicker({
+  selectedMode,
+  effectiveMode,
+  fixedBid,
+  bidMin,
+  bidMax,
+  ctx,
+  disabled,
+  onChangeMode,
+  onChangeFixedBid,
+}: {
+  selectedMode: GoldMode;
+  effectiveMode: GoldMode;
+  fixedBid: number;
+  bidMin: number;
+  bidMax: number;
+  ctx: GoldModeContext;
+  disabled: boolean;
+  onChangeMode: (mode: GoldMode) => void;
+  onChangeFixedBid: (bid: number) => void;
+}) {
+  const evenReason = goldModeDisabledReason("even", ctx);
+  const auctionReason = goldModeDisabledReason("auction", ctx);
+  const bidOptions = useMemo(() => {
+    const out: number[] = [];
+    for (let b = bidMin; b <= bidMax; b++) out.push(b);
+    return out;
+  }, [bidMin, bidMax]);
+  const clampedFixed = Math.round(clampBid(fixedBid, bidMin, bidMax));
+  const fallbackNote =
+    selectedMode !== effectiveMode
+      ? ` (saved ${selectedMode === "even" ? "Even (auto)" : "Bid (auction)"} unavailable for current seats/engine; using Fixed)`
+      : "";
+  const disabledNotes = [
+    evenReason ? `Even (auto): ${evenReason}` : null,
+    auctionReason ? `Bid (auction): ${auctionReason}` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const pickerTitle = `Starting gold mode${fallbackNote}${disabledNotes ? ` — ${disabledNotes}` : ""}`;
+
+  return (
+    <span className="gold-picker" title={pickerTitle}>
+      <label className="gold-picker-label">
+        <span>Gold</span>
+        <select
+          value={effectiveMode}
+          disabled={disabled}
+          aria-label="Starting gold mode"
+          onChange={(e) => {
+            const m = e.target.value as GoldMode;
+            e.currentTarget.blur();
+            if (VALID_GOLD_MODES.has(m) && isGoldModeEligible(m, ctx)) onChangeMode(m);
+          }}
+        >
+          <option value="fixed" title="Choose fixed starting gold (-5 to +10)">
+            Fixed
+          </option>
+          <option
+            value="even"
+            disabled={evenReason !== null}
+            title={evenReason ?? "Engine computes the fairest starting gold for this map"}
+          >
+            Even (auto)
+          </option>
+          <option
+            value="auction"
+            disabled={auctionReason !== null}
+            title={auctionReason ?? "Sealed-bid auction for Yellow vs Blue starting gold"}
+          >
+            Bid (auction)
+          </option>
+        </select>
+      </label>
+      {effectiveMode === "fixed" && (
+        <select
+          className="gold-picker-bid"
+          value={clampedFixed}
+          disabled={disabled}
+          aria-label="Fixed starting gold"
+          title="Starting gold handicap (positive = Blue gold, negative = Yellow gold)"
+          onChange={(e) => {
+            const v = Number(e.target.value);
+            e.currentTarget.blur();
+            if (Number.isInteger(v)) onChangeFixedBid(v);
+          }}
+        >
+          {bidOptions.map((b) => (
+            <option key={b} value={b}>
+              {formatBidLabel(b)}
+            </option>
+          ))}
+        </select>
+      )}
+    </span>
+  );
+}
+
+function SealedBidCard({
+  bidInput,
+  bidMin,
+  bidMax,
+  submitting,
+  onChangeBid,
+  onSubmit,
+  onCancel,
+}: {
+  bidInput: string;
+  bidMin: number;
+  bidMax: number;
+  submitting: boolean;
+  onChangeBid: (v: string) => void;
+  onSubmit: () => void;
+  onCancel: () => void;
+}) {
+  const parsed = Number(bidInput.trim());
+  const valid = bidInput.trim() !== "" && Number.isFinite(parsed) && parsed >= bidMin && parsed <= bidMax;
+  return (
+    <form
+      className="panel-card sealed-bid-card"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (valid && !submitting) onSubmit();
+      }}
+    >
+      <div className="sealed-bid-header">
+        <strong style={{ fontSize: "0.86rem" }}>Sealed Bid</strong>
+        <span className="badge badge--warn">inspect map, then bid</span>
+      </div>
+      <div className="sealed-bid-rule">
+        Bid Blue&apos;s starting gold. Higher bidder plays Yellow at the average bid.
+      </div>
+      <div className="sealed-bid-controls">
+        <input
+          type="number"
+          className="sealed-bid-input"
+          min={bidMin}
+          max={bidMax}
+          step={0.5}
+          value={bidInput}
+          disabled={submitting}
+          aria-label="Your sealed bid"
+          autoFocus
+          onChange={(e) => onChangeBid(e.target.value)}
+        />
+        <span className={`sealed-bid-preview${valid ? "" : " sealed-bid-preview--invalid"}`}>
+          {valid ? formatBidLabel(parsed) : `${bidMin}..+${bidMax}`}
+        </span>
+        <button type="submit" className="btn btn--sm btn--primary" disabled={!valid || submitting}>
+          {submitting ? "Settling…" : "Submit bid"}
+        </button>
+        <button type="button" className="btn btn--sm" onClick={onCancel}>
+          Cancel
+        </button>
+      </div>
+    </form>
   );
 }
 

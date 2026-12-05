@@ -576,6 +576,20 @@ impl MinionsState {
         s.prime_nw_hist();
         s
     }
+
+    /// Clone `self` (preserving custom map terrain, `turn_cap`, `cells`,
+    /// `reinforcements`, etc.), **set** starting money from `bid` (`>= 0` gives
+    /// Blue `bid` gold; `< 0` gives Yellow `|bid|` gold), and re-prime `nw_hist`.
+    pub fn with_starting_bid(&self, bid: i16) -> Self {
+        let mut s = self.clone();
+        s.money = if bid >= 0 {
+            [0, bid as u16]
+        } else {
+            [bid.unsigned_abs(), 0]
+        };
+        s.prime_nw_hist();
+        s
+    }
 }
 
 impl Default for MinionsState {
@@ -3169,5 +3183,83 @@ mod water_tests {
             MinionsMove::EndPhase,
             "greedy_move must not buy unspawnable ground Zombie on water-only spawn hexes, got {mv:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod starting_bid_tests {
+    use playground_core::Game;
+
+    use super::{net_worth, Minions, MinionsState, ADJ_WINDOW, BID_MAX, BID_MIN, MAX_TURNS};
+    use crate::bitboard::bit;
+    use crate::map::idx;
+
+    #[test]
+    fn with_starting_bid_preserves_map_water_turn_cap_and_updates_nw_hist() {
+        let custom_gy = bit(idx(0, 5)) | bit(idx(3, 4)) | bit(idx(5, 0));
+        let custom_water = bit(idx(0, 6)) | bit(idx(6, 0));
+        for turn_cap in [0u16, MAX_TURNS, 50] {
+            let mut base = MinionsState::with_map(custom_gy, custom_water).with_turn_cap(turn_cap);
+            // Non-zero pre-existing money must be replaced, never added.
+            base.money = [4, 7];
+            base.reinforcements = [[2, 1, 0, 0, 0], [1, 0, 1, 0, 0]];
+            base.prime_nw_hist();
+            let base_nw_units_diff = net_worth(&base, 0) as i32
+                - base.money[0] as i32
+                - (net_worth(&base, 1) as i32 - base.money[1] as i32);
+
+            for bid in [BID_MIN, -3, -1, 0, 1, 3, BID_MAX] {
+                let s = base.with_starting_bid(bid);
+                let expected_money = if bid >= 0 {
+                    [0, bid as u16]
+                } else {
+                    [bid.unsigned_abs(), 0]
+                };
+                assert_eq!(s.money, expected_money, "bid={bid}");
+                assert_eq!(s.graveyards, custom_gy);
+                assert_eq!(s.water, custom_water);
+                assert_eq!(s.turn_cap, turn_cap);
+                assert_eq!(s.cells, base.cells);
+                assert_eq!(s.pstate, base.pstate);
+                assert_eq!(s.reinforcements, base.reinforcements);
+                assert_eq!(s.side, base.side);
+                assert_eq!(s.phase, base.phase);
+                assert_eq!(s.turn, base.turn);
+                assert_eq!(s.ply, base.ply);
+                assert_eq!(s.winner, base.winner);
+
+                let expected_nw_diff = (base_nw_units_diff - i32::from(bid)) as i16;
+                assert_eq!(s.nw_hist, [expected_nw_diff; ADJ_WINDOW], "bid={bid}");
+
+                // Wire round-trip preserves exact state.
+                let encoded = Minions::encode_state(&s);
+                let decoded = Minions::decode_state(&encoded).expect("decode v3 state");
+                assert_eq!(decoded, s);
+            }
+        }
+    }
+
+    #[test]
+    fn with_starting_bid_sets_not_adds_and_handles_negative_extremes() {
+        // Default state already starts with money = [0, 3].
+        let def = MinionsState::default();
+        assert_eq!(def.money, [0, 3]);
+
+        let zero = def.with_starting_bid(0);
+        assert_eq!(zero.money, [0, 0]);
+        assert_eq!(zero.nw_hist, [0; ADJ_WINDOW]);
+
+        let pos = def.with_starting_bid(2);
+        assert_eq!(pos.money, [0, 2]);
+        assert_eq!(pos.nw_hist, [-2; ADJ_WINDOW]);
+
+        let neg = def.with_starting_bid(-5);
+        assert_eq!(neg.money, [5, 0]);
+        assert_eq!(neg.nw_hist, [5; ADJ_WINDOW]);
+
+        // i16::MIN must not overflow in debug builds.
+        let min_bid = def.with_starting_bid(i16::MIN);
+        assert_eq!(min_bid.money, [i16::MIN.unsigned_abs(), 0]);
+        assert_eq!(min_bid.nw_hist, [i16::MAX; ADJ_WINDOW]);
     }
 }

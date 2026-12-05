@@ -30,6 +30,11 @@ export interface LiveTurnDraft {
   active?: boolean;
 }
 
+export interface OpeningChip {
+  text: string;
+  title?: string;
+}
+
 export interface MoveListProps {
   hist: History;
   /** Turn number and side to move for a position; the caller owns decoding. */
@@ -38,6 +43,8 @@ export interface MoveListProps {
   onPromote: (id: number) => void;
   onDrop: (id: number) => void;
   sideFill: readonly string[];
+  /** Persistent opening-gold / auction summary chip shown at the top of the record. */
+  openingChip?: OpeningChip | null;
   /** Active in-progress turn, pinned visibly at the bottom of the record. */
   liveTurn?: LiveTurnDraft | null;
   maxHeight?: number | string;
@@ -302,7 +309,7 @@ export const MoveList = memo(function MoveList(props: MoveListProps) {
         boxShadow: embedded ? undefined : "var(--shadow-sm)",
       }}
     >
-      {(hasVisibleHistory || !hasLiveTurn) && (
+      {(hasVisibleHistory || !hasLiveTurn || !!props.openingChip) && (
         <div
           ref={boxRef}
           className="move-list-scroll"
@@ -314,6 +321,12 @@ export const MoveList = memo(function MoveList(props: MoveListProps) {
             overflowX: "hidden",
           }}
         >
+          {props.openingChip && (
+            <div className="move-list-opening" title={props.openingChip.title ?? props.openingChip.text}>
+              <span className="move-list-opening-tag">Gold</span>
+              <span className="move-list-opening-text">{props.openingChip.text}</span>
+            </div>
+          )}
           {empty && !hasLiveTurn ? (
             <div style={{ color: "var(--text-muted)", fontSize: "0.78rem", padding: "2px 4px" }}>
               No moves yet

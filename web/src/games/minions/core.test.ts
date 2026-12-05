@@ -9,14 +9,19 @@
 
 import {
   ATTACKED,
+  BID_MAX,
+  BID_MIN,
+  DEFAULT_BID,
   type BoardSize,
   type DecodedBoard,
+  type LatBidResponse,
   EXHAUSTED,
   MAX_TURNS,
   MOVED,
   PHASE_ATTACK,
   PHASE_SPAWN,
   STANDARD_MAPS_10,
+  START_MONEY_SECOND,
   STATE_BYTES_10,
   STATE_BYTES_10_LEGACY,
   STATE_BYTES_10_V2,
@@ -34,21 +39,27 @@ import {
   canMovePiece,
   canSwapUnits,
   cellsFromMask,
+  clampBid,
   damageOf,
   decodeBoard,
   decodeGameState,
   detectBoardSize,
+  effectiveGoldMode,
   encodeBoard,
   encodeCell,
   findStandardMapPreset,
+  formatBidLabel,
+  formatOpeningGold,
   futureAttackTargets,
   generateRandomMap,
   getBoardSpec,
+  goldModeDisabledReason,
   graveyardsHeld,
   hexToBytes,
   initialBoard,
   initialRandomMapBoard,
   initialStandardMapBoard,
+  isGoldModeEligible,
   isGraveyard,
   isValidStateHex,
   isWater,
@@ -57,6 +68,7 @@ import {
   minimalMovementAttackOrigin,
   moveTargets,
   netWorth,
+  openingGoldFromBidResponse,
   pieceSide,
   pieceUnit,
   removeUnitActionFromTurn,
@@ -72,6 +84,7 @@ import {
   tryDecodeBoard,
   unitCouldAttack,
   v2StateBytes,
+  withStartingBid,
 } from "./boardModel";
 import { diffPositions } from "./diff";
 import { marksOf, parseTurnBreakdown, stripLabelSuffix, varCellOf } from "./turnLabels";
@@ -2152,4 +2165,222 @@ test("applyMoveLocal: turnCap=0 never adjudicates past Turn 30 and Turn 50; turn
   assert.equal(summarizeBoard(b40).turnsLeft, 0);
   // Once adjudicated, further moves are illegal.
   assert.equal(applyMoveLocal(b40, endPhase), null);
+});
+
+// ── starting gold / bid mode helpers ────────────────────────────────────────
+
+test("starting gold constants, clampBid, and formatBidLabel", () => {
+  assert.equal(BID_MIN, -5);
+  assert.equal(BID_MAX, 10);
+  assert.equal(DEFAULT_BID, START_MONEY_SECOND);
+  assert.equal(DEFAULT_BID, 3);
+
+  assert.equal(clampBid(-10), -5);
+  assert.equal(clampBid(-5), -5);
+  assert.equal(clampBid(0), 0);
+  assert.equal(Object.is(clampBid(-0), 0), true);
+  assert.equal(clampBid(3.5), 3.5);
+  assert.equal(clampBid(10), 10);
+  assert.equal(clampBid(25), 10);
+  assert.equal(clampBid(Number.NaN), 3);
+  assert.equal(clampBid(Number.POSITIVE_INFINITY), 3);
+  assert.equal(clampBid(8, -2, 6), 6);
+  assert.equal(clampBid(-4, -2, 6), -2);
+
+  assert.equal(formatBidLabel(0), "$0 / $0");
+  assert.equal(formatBidLabel(-0), "$0 / $0");
+  assert.equal(formatBidLabel(3), "B +$3");
+  assert.equal(formatBidLabel(10), "B +$10");
+  assert.equal(formatBidLabel(-2), "Y +$2");
+  assert.equal(formatBidLabel(-5), "Y +$5");
+  assert.equal(formatBidLabel(3.5), "B +$3.5");
+  assert.equal(formatBidLabel(-1.5), "Y +$1.5");
+  assert.equal(formatBidLabel(3.42), "B +$3.42");
+  assert.equal(formatBidLabel(-2.75), "Y +$2.75");
+  assert.equal(formatBidLabel(3.4000001), "B +$3.4");
+});
+
+test("withStartingBid sets money, re-primes nwHist, preserves custom map/water/turnCap=0, and round-trips", () => {
+  for (const n of [7, 10] as const) {
+    const base =
+      n === 10
+        ? initialStandardMapBoard(10, "midnight_lake", { bid: 3, turnCap: 0 })
+        : initialRandomMapBoard(7, { withWater: true, rng: mulberry32(99), bid: 3, turnCap: 0 });
+
+    for (const bid of [-5, -1, 0, 3, 10]) {
+      const next = withStartingBid(base, bid);
+      const expectedMoney: [number, number] = bid >= 0 ? [0, bid] : [-bid, 0];
+      assert.deepEqual(next.money, expectedMoney, `n=${n} bid=${bid} money`);
+      const expectedDiff = netWorth(next, 0) - netWorth(next, 1);
+      assert.equal(expectedDiff, bid === 0 ? 0 : -bid, `n=${n} bid=${bid} symmetric netWorthDiff`);
+      assert.deepEqual(
+        next.nwHist,
+        [expectedDiff, expectedDiff, expectedDiff, expectedDiff, expectedDiff, expectedDiff],
+        `n=${n} bid=${bid} primed nwHist`,
+      );
+      assert.equal(next.graveyardMask, base.graveyardMask);
+      assert.equal(next.waterMask, base.waterMask);
+      assert.equal(next.turnCap, 0);
+      // Wire round-trip preserves everything identically.
+      const rt = decodeBoard(encodeBoard(next));
+      assert.deepEqual(rt.money, expectedMoney);
+      assert.deepEqual(rt.nwHist, next.nwHist);
+      assert.equal(rt.graveyardMask, base.graveyardMask);
+      assert.equal(rt.waterMask, base.waterMask);
+      assert.equal(rt.turnCap, 0);
+    }
+    // Input board must never be mutated.
+    assert.deepEqual(base.money, [0, 3]);
+    assert.deepEqual(base.nwHist, [-3, -3, -3, -3, -3, -3]);
+  }
+
+  // Asymmetric board: nwHist is primed from full netWorth(0) - netWorth(1), not just money diff.
+  const asym = mk(7, [["a0", 0, W], ["g6", 1, Z]], { money: [0, 0], turnCap: 40 });
+  // Yellow has Warg (cost 3), Blue has Zombie (cost 2) -> boardValue diff = +1.
+  const bidPos = withStartingBid(asym, 4); // money [0, 4] -> netWorth diff = 3 - (2 + 4) = -3
+  assert.deepEqual(bidPos.money, [0, 4]);
+  assert.deepEqual(bidPos.nwHist, [-3, -3, -3, -3, -3, -3]);
+  const bidNeg = withStartingBid(asym, -2); // money [2, 0] -> netWorth diff = (3 + 2) - 2 = +3
+  assert.deepEqual(bidNeg.money, [2, 0]);
+  assert.deepEqual(bidNeg.nwHist, [3, 3, 3, 3, 3, 3]);
+  assert.equal(bidNeg.turnCap, 40);
+});
+
+test("effectiveGoldMode and eligibility across all seat combinations and bidAvail states", () => {
+  const combos: Array<{
+    name: string;
+    ctx: { bidAvail: boolean; humanCount: number; netCount: number };
+    even: boolean;
+    auction: boolean;
+  }> = [
+    { name: "offline HvNet", ctx: { bidAvail: false, humanCount: 1, netCount: 1 }, even: false, auction: false },
+    { name: "offline NetVsNet", ctx: { bidAvail: false, humanCount: 0, netCount: 2 }, even: false, auction: false },
+    { name: "HvH", ctx: { bidAvail: true, humanCount: 2, netCount: 0 }, even: false, auction: false },
+    { name: "HvSolver", ctx: { bidAvail: true, humanCount: 1, netCount: 0 }, even: false, auction: false },
+    { name: "SolverVsSolver", ctx: { bidAvail: true, humanCount: 0, netCount: 0 }, even: false, auction: false },
+    { name: "HvNet", ctx: { bidAvail: true, humanCount: 1, netCount: 1 }, even: true, auction: true },
+    { name: "SolverVsNet", ctx: { bidAvail: true, humanCount: 0, netCount: 1 }, even: true, auction: false },
+    { name: "NetVsNet", ctx: { bidAvail: true, humanCount: 0, netCount: 2 }, even: true, auction: true },
+  ];
+
+  for (const c of combos) {
+    assert.equal(isGoldModeEligible("fixed", c.ctx), true, `${c.name}: fixed always eligible`);
+    assert.equal(effectiveGoldMode("fixed", c.ctx), "fixed", `${c.name}: fixed stays fixed`);
+    assert.equal(goldModeDisabledReason("fixed", c.ctx), null, `${c.name}: fixed no disabled reason`);
+
+    assert.equal(isGoldModeEligible("even", c.ctx), c.even, `${c.name}: even eligibility`);
+    assert.equal(effectiveGoldMode("even", c.ctx), c.even ? "even" : "fixed", `${c.name}: even effective`);
+    assert.equal(goldModeDisabledReason("even", c.ctx) === null, c.even, `${c.name}: even reason`);
+
+    assert.equal(isGoldModeEligible("auction", c.ctx), c.auction, `${c.name}: auction eligibility`);
+    assert.equal(effectiveGoldMode("auction", c.ctx), c.auction ? "auction" : "fixed", `${c.name}: auction effective`);
+    assert.equal(goldModeDisabledReason("auction", c.ctx) === null, c.auction, `${c.name}: auction reason`);
+  }
+});
+
+test("openingGoldFromBidResponse and formatOpeningGold across fixed, even, HvE auction, and EvE auction", () => {
+  // Fixed positive & negative
+  assert.equal(formatOpeningGold({ mode: "fixed", bid: 3 }).text, "Start: B +$3");
+  assert.equal(formatOpeningGold({ mode: "fixed", bid: -2 }).text, "Start: Y +$2");
+  assert.equal(formatOpeningGold({ mode: "fixed", bid: 0 }).text, "Start: $0 / $0");
+
+  // Even (auto)
+  const evenResp: LatBidResponse = {
+    board_n: 10,
+    bid_min: -5,
+    bid_max: 10,
+    target: 0.5,
+    raw_bid: 3.42,
+    even_bid: 3,
+    clamped: null,
+    yellow_wp_at_even: 0.53,
+    approx_horizon: true,
+    ms: 14,
+    curve: [],
+    state: bytesToHex(encodeBoard(initialBoard(10, { bid: 3, turnCap: 0 }))),
+    money: [0, 3],
+    auction: null,
+  };
+  const evenInfo = openingGoldFromBidResponse(evenResp);
+  const evenFmt = formatOpeningGold(evenInfo);
+  assert.equal(evenFmt.text, "Even bid: B +$3 (net +3.42 · Y 53%)");
+  assert.equal(evenFmt.approxHorizon, true);
+  assert.ok(evenFmt.title.includes("~30t horizon"));
+
+  // HvE Auction (human wins Yellow)
+  const hveResp: LatBidResponse = {
+    ...evenResp,
+    approx_horizon: false,
+    money: [0, 4],
+    auction: {
+      mode: "auction",
+      human_bid: 4,
+      engine_bid: 3.42,
+      mean: 3.71,
+      settled_bid: 4,
+      human_side: "yellow",
+      engine_side: "blue",
+      tie_broken: false,
+    },
+  };
+  const hveFmt = formatOpeningGold(openingGoldFromBidResponse(hveResp));
+  assert.equal(hveFmt.text, "Auction: You B +$4 · Net B +$3.42 (avg 3.71) → B +$4 · You play Yellow");
+  assert.equal(hveFmt.approxHorizon, false);
+
+  // HvE Auction (tie-break, human plays Blue, approxHorizon)
+  const hveTieFmt = formatOpeningGold(
+    openingGoldFromBidResponse({
+      ...hveResp,
+      approx_horizon: true,
+      auction: {
+        mode: "auction",
+        human_bid: 3.5,
+        engine_bid: 3.5,
+        mean: 3.5,
+        settled_bid: 3,
+        human_side: "blue",
+        engine_side: "yellow",
+        tie_broken: true,
+      },
+    }),
+  );
+  assert.equal(hveTieFmt.text, "Auction: You B +$3.5 · Net B +$3.5 (avg 3.5) → B +$3 · You play Blue · tie-break");
+  assert.equal(hveTieFmt.approxHorizon, true);
+  assert.ok(hveTieFmt.title.includes("~30t horizon"));
+
+  // EvE Auction (single loaded net: engine_a_bid === engine_b_bid)
+  const eveSingleFmt = formatOpeningGold(
+    openingGoldFromBidResponse({
+      ...evenResp,
+      auction: {
+        mode: "eve_auction",
+        engine_a_bid: 3.42,
+        engine_b_bid: 3.42,
+        mean: 3.42,
+        settled_bid: 3,
+        yellow_engine: "b",
+        blue_engine: "a",
+        tie_broken: true,
+      },
+    }),
+  );
+  assert.equal(eveSingleFmt.text, "EvE Bid: Net +3.42 (single net · random side/round) → B +$3");
+
+  // EvE Auction (two distinct nets)
+  const eveDualFmt = formatOpeningGold(
+    openingGoldFromBidResponse({
+      ...evenResp,
+      auction: {
+        mode: "eve_auction",
+        engine_a_bid: 4.1,
+        engine_b_bid: 2.9,
+        mean: 3.5,
+        settled_bid: 4,
+        yellow_engine: "a",
+        blue_engine: "b",
+        tie_broken: false,
+      },
+    }),
+  );
+  assert.equal(eveDualFmt.text, "EvE Bid: A B +$4.1 · B B +$2.9 (avg 3.5) → B +$4 · Y=A");
 });

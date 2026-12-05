@@ -52,18 +52,28 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+#[cfg(test)]
+use std::io::Read;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Result};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
 use serde_json::{json, to_vec, Value};
 
-use crate::game::{Minions, MinionsMove, MinionsState, PHASE_ATTACK};
 #[cfg(test)]
-use crate::lattice::{necro_kill, ExpandOut, ExpandReq, LatticeEval, ValueOut};
-use crate::lattice::{Key, Kind, LNode, Lattice, NONE};
+use crate::bitboard::bit;
+#[cfg(test)]
+use crate::game::{ADJ_WINDOW, PHASE_SPAWN};
+use crate::game::{Minions, MinionsMove, MinionsState, BID_MAX, BID_MIN, MAX_TURNS, PHASE_ATTACK};
+#[cfg(test)]
+use crate::lattice::{necro_kill, ExpandOut, ExpandReq, Pending, ValueOut};
+use crate::lattice::{Key, Kind, LNode, Lattice, LatticeEval, NONE};
 #[cfg(test)]
 use crate::lattice_ort::OrtLatticeEval;
 #[cfg(test)]
@@ -1105,6 +1115,291 @@ fn plan_json(s: &Search) -> Result<Value> {
     Ok(out)
 }
 
+const DEFAULT_BID_TARGET: f32 = 0.5;
+const BID_TARGET_MIN: f32 = 0.05;
+const BID_TARGET_MAX: f32 = 0.95;
+const BID_TIE_EPS: f64 = 1e-6;
+
+fn config_json(b: Budget, p: &T1Params, defaults: &T1Params, can_bid: bool) -> Value {
+    json!({
+        "board_n": N,
+        "n1": b.n1,
+        "secs": b.secs,
+        "inflight": b.inflight,
+        "can_bid": can_bid,
+        "bid_min": BID_MIN,
+        "bid_max": BID_MAX,
+        "bid_target": DEFAULT_BID_TARGET,
+        "params": params_json(p),
+        "defaults": params_json(defaults),
+    })
+}
+
+/// Interpolate the continuous fair bid and rounded integer bid from a curve of
+/// Yellow win probabilities `vals` evaluated at ascending integer bids `bids`.
+fn compute_bid_from_curve(
+    bids: &[i16],
+    vals: &[f32],
+    target: f32,
+) -> Result<(f64, i16, Option<&'static str>)> {
+    ensure!(
+        !bids.is_empty() && bids.len() == vals.len(),
+        "empty or mismatched bid curve"
+    );
+    ensure!(target.is_finite(), "non-finite bid target");
+    ensure!(
+        vals.iter().all(|v| v.is_finite()),
+        "non-finite value in bid curve"
+    );
+    let b_min = bids[0];
+    let b_max = bids[bids.len() - 1];
+    let mut crossings = Vec::new();
+    for i in 0..vals.len().saturating_sub(1) {
+        if vals[i] >= target && vals[i + 1] < target {
+            crossings.push(i);
+        }
+    }
+    let (raw_bid, clamped) = if !crossings.is_empty() {
+        let i = crossings[crossings.len() / 2];
+        let v0 = f64::from(vals[i]);
+        let v1 = f64::from(vals[i + 1]);
+        let t = f64::from(target);
+        let b0 = f64::from(bids[i]);
+        let b1 = f64::from(bids[i + 1]);
+        let frac = ((v0 - t) / (v0 - v1)).clamp(0.0, 1.0);
+        let raw = (b0 + frac * (b1 - b0)).clamp(b0.min(b1), b0.max(b1));
+        (raw, None)
+    } else if vals.iter().all(|&v| v < target) {
+        (f64::from(b_min), Some("min"))
+    } else if vals.iter().all(|&v| v >= target) {
+        (f64::from(b_max), Some("max"))
+    } else {
+        let mut best_i = 0usize;
+        let mut best_dist = f64::INFINITY;
+        let t = f64::from(target);
+        for (i, &v) in vals.iter().enumerate() {
+            let d = (f64::from(v) - t).abs();
+            if d < best_dist {
+                best_dist = d;
+                best_i = i;
+            }
+        }
+        (f64::from(bids[best_i]), None)
+    };
+    let even_bid = (raw_bid.round() as i16).clamp(b_min, b_max);
+    Ok((raw_bid, even_bid, clamped))
+}
+
+/// Settle a sealed-bid auction between `a_bid` and `b_bid`.
+///
+/// Returns `(settled_bid, a_is_yellow, tie_broken, mean)` using unbiased
+/// probabilistic rounding of `mean = 0.5 * (a_bid + b_bid)` and a fair 50/50
+/// coin flip on ties within `1e-6`.
+fn settle_auction<R: Rng + ?Sized>(
+    a_bid: f64,
+    b_bid: f64,
+    min: i16,
+    max: i16,
+    rng: &mut R,
+) -> (i16, bool, bool, f64) {
+    let mean = 0.5 * (a_bid + b_bid);
+    let floor = mean.floor();
+    let up = rng.gen::<f64>() < (mean - floor);
+    let settled_bid = ((floor as i16) + i16::from(up)).clamp(min, max);
+    let (a_is_yellow, tie_broken) = if (a_bid - b_bid).abs() <= BID_TIE_EPS {
+        (rng.gen::<bool>(), true)
+    } else {
+        (a_bid > b_bid, false)
+    };
+    (settled_bid, a_is_yellow, tie_broken, mean)
+}
+
+/// Evaluate an untouched Turn-0 position across `min..=max` starting bids in
+/// one batched forward pass and settle `even`, `auction`, or `eve_auction`.
+fn eval_bid(eval: &dyn LatticeEval, params: &HashMap<String, String>) -> Result<Value> {
+    let t0 = Instant::now();
+    let raw = params.get("state").ok_or_else(|| anyhow!("missing state"))?;
+    let real = Minions::decode_state(&unhex(raw)?)?;
+    ensure!(
+        !Minions::outcome(&real).is_terminal(),
+        "position is already terminal"
+    );
+    ensure!(
+        real.turn == 0
+            && real.side == 0
+            && real.ply == 0
+            && real.phase == PHASE_ATTACK
+            && real.pstate.iter().all(|&p| p == 0),
+        "bid requires an untouched Turn-0 position"
+    );
+
+    let bid_min = match params.get("min") {
+        Some(s) => s
+            .parse::<i16>()
+            .map_err(|e| anyhow!("min: {e}"))?
+            .clamp(BID_MIN, BID_MAX),
+        None => BID_MIN,
+    };
+    let bid_max = match params.get("max") {
+        Some(s) => s
+            .parse::<i16>()
+            .map_err(|e| anyhow!("max: {e}"))?
+            .clamp(BID_MIN, BID_MAX),
+        None => BID_MAX,
+    };
+    ensure!(
+        bid_min <= bid_max,
+        "min ({bid_min}) must be <= max ({bid_max})"
+    );
+
+    let target = match params.get("target") {
+        Some(s) => {
+            let t = s.parse::<f32>().map_err(|e| anyhow!("target: {e}"))?;
+            ensure!(t.is_finite(), "target must be finite");
+            t.clamp(BID_TARGET_MIN, BID_TARGET_MAX)
+        }
+        None => DEFAULT_BID_TARGET,
+    };
+
+    let mode = match params.get("mode").map(String::as_str) {
+        Some(m) => m,
+        None if params.contains_key("human_bid") => "auction",
+        None => "even",
+    };
+    ensure!(
+        matches!(mode, "even" | "auction" | "eve_auction"),
+        "unknown bid mode {mode:?}"
+    );
+
+    let human_bid = if mode == "auction" {
+        let raw_hb = params
+            .get("human_bid")
+            .ok_or_else(|| anyhow!("missing human_bid for auction mode"))?;
+        let hb = raw_hb
+            .parse::<f64>()
+            .map_err(|e| anyhow!("human_bid: {e}"))?;
+        ensure!(hb.is_finite(), "human_bid must be finite");
+        ensure!(
+            hb >= f64::from(bid_min) && hb <= f64::from(bid_max),
+            "human_bid ({hb}) must be within [{bid_min}, {bid_max}]"
+        );
+        Some(hb)
+    } else {
+        None
+    };
+
+    let mut rng = match params.get("seed") {
+        Some(s) => {
+            let seed = s.parse::<u64>().map_err(|e| anyhow!("seed: {e}"))?;
+            ChaCha8Rng::seed_from_u64(seed)
+        }
+        None => ChaCha8Rng::from_entropy(),
+    };
+
+    let bids: Vec<i16> = (bid_min..=bid_max).collect();
+    let step_states: Vec<StepState> = bids
+        .iter()
+        .map(|&b| StepState::begin(&real.with_starting_bid(b), 0))
+        .collect();
+    let refs: Vec<&StepState> = step_states.iter().collect();
+    let trunks = vec![false; refs.len()];
+    let (_, outs) = eval.submit_with_trunks(&[], &refs, &trunks)?.wait()?;
+    ensure!(
+        outs.len() == bids.len(),
+        "evaluator returned {} values for {} bid states",
+        outs.len(),
+        bids.len()
+    );
+    let yellow_wps: Vec<f32> = step_states
+        .iter()
+        .zip(outs.iter())
+        .map(|(s, o)| {
+            if !s.flipped && s.base.side == 0 {
+                o.v
+            } else {
+                1.0 - o.v
+            }
+        })
+        .collect();
+
+    let (raw_bid, even_bid, clamped) = compute_bid_from_curve(&bids, &yellow_wps, target)?;
+    let yellow_wp_at_even = yellow_wps[(even_bid - bid_min) as usize];
+
+    let (settled_bid, auction) = match mode {
+        "even" => (even_bid, Value::Null),
+        "auction" => {
+            let hb = human_bid.expect("validated human_bid");
+            let (settled, human_is_yellow, tie_broken, mean) =
+                settle_auction(hb, raw_bid, bid_min, bid_max, &mut rng);
+            let (human_side, engine_side) = if human_is_yellow {
+                ("yellow", "blue")
+            } else {
+                ("blue", "yellow")
+            };
+            (
+                settled,
+                json!({
+                    "mode": "auction",
+                    "human_bid": hb,
+                    "engine_bid": raw_bid,
+                    "mean": mean,
+                    "settled_bid": settled,
+                    "human_side": human_side,
+                    "engine_side": engine_side,
+                    "tie_broken": tie_broken,
+                }),
+            )
+        }
+        "eve_auction" => {
+            let (settled, a_is_yellow, tie_broken, mean) =
+                settle_auction(raw_bid, raw_bid, bid_min, bid_max, &mut rng);
+            let (yellow_engine, blue_engine) = if a_is_yellow {
+                ("a", "b")
+            } else {
+                ("b", "a")
+            };
+            (
+                settled,
+                json!({
+                    "mode": "eve_auction",
+                    "engine_a_bid": raw_bid,
+                    "engine_b_bid": raw_bid,
+                    "mean": mean,
+                    "settled_bid": settled,
+                    "yellow_engine": yellow_engine,
+                    "blue_engine": blue_engine,
+                    "tie_broken": tie_broken,
+                }),
+            )
+        }
+        _ => unreachable!("mode validated above"),
+    };
+
+    let settled_state = real.with_starting_bid(settled_bid);
+    let curve: Vec<Value> = bids
+        .iter()
+        .zip(yellow_wps.iter())
+        .map(|(&b, &wp)| json!({ "bid": b, "yellow_wp": wp }))
+        .collect();
+
+    Ok(json!({
+        "board_n": N,
+        "bid_min": bid_min,
+        "bid_max": bid_max,
+        "target": target,
+        "raw_bid": raw_bid,
+        "even_bid": even_bid,
+        "clamped": clamped,
+        "yellow_wp_at_even": yellow_wp_at_even,
+        "approx_horizon": real.turn_cap == 0 || real.turn_cap > MAX_TURNS,
+        "ms": t0.elapsed().as_millis() as u64,
+        "curve": curve,
+        "state": board_hex(&settled_state),
+        "money": settled_state.money,
+        "auction": auction,
+    }))
+}
+
 fn handle(path: &str, q: &HashMap<String, String>) -> Result<Value> {
     let num = |k: &str| -> Result<u64> {
         q.get(k)
@@ -1212,14 +1507,11 @@ fn handle(path: &str, q: &HashMap<String, String>) -> Result<Value> {
             if set_params(&mut p, q) {
                 *PARAMS.lock().unwrap() = Some(p.clone());
             }
-            Ok(json!({
-                "board_n": N,
-                "n1": b.n1,
-                "secs": b.secs,
-                "inflight": b.inflight,
-                "params": params_json(&p),
-                "defaults": params_json(&seat()?.params),
-            }))
+            Ok(config_json(b, &p, &seat()?.params, is_configured()))
+        }
+        "/bid" => {
+            let play = seat()?;
+            eval_bid(play.eval.as_ref(), q)
         }
         "/analyze" => {
             let real = Minions::decode_state(&unhex(q.get("state").map_or("", |s| s.as_str()))?)?;
@@ -1317,7 +1609,7 @@ fn parse_query(query: &str) -> HashMap<String, String> {
 
 fn respond(mut s: TcpStream, status: &str, body: &[u8]) {
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = s.write_all(head.as_bytes());
@@ -1399,6 +1691,507 @@ mod tests {
                 .collect();
             Ok((exps, vals))
         }
+    }
+
+    struct MoneyBidEval {
+        center: f32,
+        slope: f32,
+        calls: AtomicUsize,
+        last_trunks: Mutex<Vec<bool>>,
+    }
+
+    impl MoneyBidEval {
+        fn new(center: f32, slope: f32) -> Self {
+            Self {
+                center,
+                slope,
+                calls: AtomicUsize::new(0),
+                last_trunks: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Default for MoneyBidEval {
+        fn default() -> Self {
+            Self::new(3.4, 0.04)
+        }
+    }
+
+    impl LatticeEval for MoneyBidEval {
+        fn both(
+            &self,
+            reqs: &[ExpandReq],
+            states: &[&StepState],
+        ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+            let exps = reqs
+                .iter()
+                .map(|r| ExpandOut {
+                    logits: (0..r.slots.len()).map(|i| -(i as f32) * 0.1).collect(),
+                    values: vec![0.55; r.slots.len()],
+                    value: 0.52,
+                    energy: 0.75,
+                    trunk: None,
+                })
+                .collect();
+            let vals = states
+                .iter()
+                .map(|s| {
+                    let diff = s.base.money[1] as f32 - s.base.money[0] as f32;
+                    let v = (0.5 + self.slope * (self.center - diff)).clamp(0.02, 0.98);
+                    ValueOut { v, trunk: None }
+                })
+                .collect();
+            Ok((exps, vals))
+        }
+
+        fn submit_with_trunks(
+            &self,
+            reqs: &[ExpandReq],
+            states: &[&StepState],
+            state_trunks: &[bool],
+        ) -> Result<Pending> {
+            self.calls.fetch_add(1, Relaxed);
+            *self.last_trunks.lock().unwrap() = state_trunks.to_vec();
+            Ok(Pending::ready(self.both(reqs, states)))
+        }
+    }
+
+    struct NanBidEval;
+
+    impl LatticeEval for NanBidEval {
+        fn both(
+            &self,
+            _reqs: &[ExpandReq],
+            states: &[&StepState],
+        ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+            let vals = states
+                .iter()
+                .enumerate()
+                .map(|(i, _)| ValueOut {
+                    v: if i == 3 { f32::NAN } else { 0.5 },
+                    trunk: None,
+                })
+                .collect();
+            Ok((Vec::new(), vals))
+        }
+    }
+
+    #[test]
+    fn bid_curve_interpolation_clamping_wiggle_and_nan() {
+        // Exact downward crossing interpolation.
+        let bids = [-2, -1, 0, 1, 2];
+        let vals = [0.75, 0.65, 0.56, 0.46, 0.35];
+        let (raw, even, clamped) = compute_bid_from_curve(&bids, &vals, 0.5).unwrap();
+        assert!((raw - 0.6).abs() < 1e-5, "got raw={raw}");
+        assert_eq!(even, 1);
+        assert_eq!(clamped, None);
+
+        // Exact hit on target at bids[1] with downward step after.
+        let vals_exact = [0.70, 0.50, 0.40, 0.30, 0.20];
+        let (raw, even, clamped) = compute_bid_from_curve(&bids, &vals_exact, 0.5).unwrap();
+        assert!((raw - (-1.0)).abs() < 1e-6);
+        assert_eq!(even, -1);
+        assert_eq!(clamped, None);
+
+        // Multiple downward crossings from NN wiggle -> picks median crossing index.
+        let bids_w = [-3, -2, -1, 0, 1, 2, 3];
+        let vals_w = [0.60, 0.48, 0.54, 0.44, 0.52, 0.40, 0.30];
+        // Crossings at indices 0, 2, 4 -> median index is 2 (bids -1..0, 0.54 -> 0.44 => -0.6).
+        let (raw, even, clamped) = compute_bid_from_curve(&bids_w, &vals_w, 0.5).unwrap();
+        assert!((raw - (-0.6)).abs() < 1e-5, "got raw={raw}");
+        assert_eq!(even, -1);
+        assert_eq!(clamped, None);
+
+        // Low-end wiggle (v[0] < target, then rises above and crosses downward) must NOT clamp to "min".
+        // 0.625 and 0.375 are exact binary floats -> raw_bid = -0.5 exactly -> rounds to -1.
+        let vals_edge_wiggle = [0.48, 0.625, 0.375, 0.30, 0.20];
+        let (raw, even, clamped) = compute_bid_from_curve(&bids, &vals_edge_wiggle, 0.5).unwrap();
+        assert!((raw - (-0.5)).abs() < 1e-12, "got raw={raw}");
+        assert_eq!(even, -1);
+        assert_eq!(clamped, None);
+
+        // All < target -> clamp to "min".
+        let vals_low = [0.45, 0.40, 0.35, 0.30, 0.25];
+        let (raw, even, clamped) = compute_bid_from_curve(&bids, &vals_low, 0.5).unwrap();
+        assert_eq!(raw, -2.0);
+        assert_eq!(even, -2);
+        assert_eq!(clamped, Some("min"));
+
+        // All >= target -> clamp to "max".
+        let vals_high = [0.80, 0.70, 0.60, 0.55, 0.50];
+        let (raw, even, clamped) = compute_bid_from_curve(&bids, &vals_high, 0.5).unwrap();
+        assert_eq!(raw, 2.0);
+        assert_eq!(even, 2);
+        assert_eq!(clamped, Some("max"));
+
+        // Zero downward crossings with mixed values (upward-only) -> argmin |v[i] - target|.
+        let vals_up = [0.20, 0.48, 0.65, 0.75, 0.90];
+        let (raw, even, clamped) = compute_bid_from_curve(&bids, &vals_up, 0.5).unwrap();
+        assert_eq!(raw, -1.0);
+        assert_eq!(even, -1);
+        assert_eq!(clamped, None);
+
+        // Single-element range works cleanly.
+        let (raw, even, clamped) = compute_bid_from_curve(&[4], &[0.42], 0.5).unwrap();
+        assert_eq!((raw, even, clamped), (4.0, 4, Some("min")));
+        let (raw, even, clamped) = compute_bid_from_curve(&[4], &[0.58], 0.5).unwrap();
+        assert_eq!((raw, even, clamped), (4.0, 4, Some("max")));
+
+        // Non-finite values rejected.
+        assert!(compute_bid_from_curve(&bids, &[0.6, f32::NAN, 0.5, 0.4, 0.3], 0.5).is_err());
+        assert!(compute_bid_from_curve(&bids, &[0.6, f32::INFINITY, 0.5, 0.4, 0.3], 0.5).is_err());
+        assert!(compute_bid_from_curve(&bids, &[0.6, 0.5, 0.4, 0.3, f32::NEG_INFINITY], 0.5).is_err());
+        assert!(compute_bid_from_curve(&[], &[], 0.5).is_err());
+    }
+
+    #[test]
+    fn bid_settle_auction_rounding_frequencies_ties_and_clamping() {
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        let n = 10_000usize;
+
+        // Higher bidder (a_bid > b_bid) always gets Yellow; mean = 3.7 rounds up ~70% to 4.
+        let mut up_count = 0usize;
+        for _ in 0..n {
+            let (settled, a_yellow, tie, mean) = settle_auction(4.0, 3.4, BID_MIN, BID_MAX, &mut rng);
+            assert!(a_yellow);
+            assert!(!tie);
+            assert!((mean - 3.7).abs() < 1e-12);
+            assert!(settled == 3 || settled == 4);
+            if settled == 4 {
+                up_count += 1;
+            }
+        }
+        let up_rate = up_count as f64 / n as f64;
+        assert!(
+            (up_rate - 0.70).abs() < 0.025,
+            "expected ~0.70 round-up rate for mean=3.7, got {up_rate}"
+        );
+
+        // Lower bidder (a_bid < b_bid) takes Blue; negative mean = -2.3 rounds up to -2 ~70% of the time.
+        let mut neg_up = 0usize;
+        for _ in 0..n {
+            let (settled, a_yellow, tie, mean) =
+                settle_auction(-3.0, -1.6, BID_MIN, BID_MAX, &mut rng);
+            assert!(!a_yellow);
+            assert!(!tie);
+            assert!((mean - (-2.3)).abs() < 1e-12);
+            assert!(settled == -3 || settled == -2);
+            if settled == -2 {
+                neg_up += 1;
+            }
+        }
+        let neg_up_rate = neg_up as f64 / n as f64;
+        assert!(
+            (neg_up_rate - 0.70).abs() < 0.025,
+            "expected ~0.70 round-up rate for mean=-2.3, got {neg_up_rate}"
+        );
+
+        // Exact tie (and near-tie within 1e-6) uses fair 50/50 coin flip.
+        let mut a_yellow_ties = 0usize;
+        for _ in 0..n {
+            let (settled, a_yellow, tie, mean) =
+                settle_auction(2.0, 2.0 + 5e-7, BID_MIN, BID_MAX, &mut rng);
+            assert!(tie);
+            assert!((mean - 2.0).abs() < 1e-6);
+            assert!(settled == 2 || settled == 3);
+            if a_yellow {
+                a_yellow_ties += 1;
+            }
+        }
+        let tie_rate = a_yellow_ties as f64 / n as f64;
+        assert!(
+            (tie_rate - 0.50).abs() < 0.025,
+            "expected ~0.50 tie-break rate, got {tie_rate}"
+        );
+
+        // Clamping to [min, max].
+        let mut rng_clamp = ChaCha8Rng::seed_from_u64(7);
+        let (lo, _, _, _) = settle_auction(-10.0, -8.0, BID_MIN, BID_MAX, &mut rng_clamp);
+        assert_eq!(lo, BID_MIN);
+        let (hi, _, _, _) = settle_auction(15.0, 12.0, BID_MIN, BID_MAX, &mut rng_clamp);
+        assert_eq!(hi, BID_MAX);
+    }
+
+    #[test]
+    fn bid_eval_modes_custom_map_horizon_and_validation() {
+        let eval = MoneyBidEval::default();
+        let def = MinionsState::default();
+        let def_hex = board_hex(&def);
+
+        // 1. Default mode ("even"): single batched call, trunks all false, raw_bid ~ 3.4, even_bid = 3.
+        let even_res = eval_bid(
+            &eval,
+            &HashMap::from([("state".to_string(), def_hex.clone())]),
+        )
+        .unwrap();
+        assert_eq!(eval.calls.load(Relaxed), 1);
+        assert_eq!(*eval.last_trunks.lock().unwrap(), vec![false; 16]);
+        assert_eq!(even_res["board_n"], json!(N));
+        assert_eq!(even_res["bid_min"], json!(BID_MIN));
+        assert_eq!(even_res["bid_max"], json!(BID_MAX));
+        assert_eq!(even_res["target"], json!(0.5));
+        assert!((even_res["raw_bid"].as_f64().unwrap() - 3.4).abs() < 1e-4);
+        assert_eq!(even_res["even_bid"], json!(3));
+        assert!(even_res["clamped"].is_null());
+        assert_eq!(even_res["approx_horizon"], json!(false));
+        assert_eq!(even_res["money"], json!([0, 3]));
+        assert!(even_res["auction"].is_null());
+        assert_eq!(even_res["curve"].as_array().unwrap().len(), 16);
+        let decoded_even =
+            Minions::decode_state(&unhex(even_res["state"].as_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(decoded_even, def.with_starting_bid(3));
+
+        // 2. Auction mode (auto-inferred from human_bid): human wins Yellow (4.0 > 3.4), deterministic with seed.
+        let auc_win_params = HashMap::from([
+            ("state".to_string(), def_hex.clone()),
+            ("human_bid".to_string(), "4.0".to_string()),
+            ("seed".to_string(), "12345".to_string()),
+        ]);
+        let auc_win = eval_bid(&eval, &auc_win_params).unwrap();
+        let auc_win_repeat = eval_bid(&eval, &auc_win_params).unwrap();
+        assert_eq!(auc_win["auction"], auc_win_repeat["auction"]);
+        assert_eq!(auc_win["state"], auc_win_repeat["state"]);
+        assert_eq!(auc_win["auction"]["mode"], json!("auction"));
+        assert_eq!(auc_win["auction"]["human_side"], json!("yellow"));
+        assert_eq!(auc_win["auction"]["engine_side"], json!("blue"));
+        assert_eq!(auc_win["auction"]["tie_broken"], json!(false));
+        assert!((auc_win["auction"]["mean"].as_f64().unwrap() - 3.7).abs() < 1e-4);
+        let settled_win = auc_win["auction"]["settled_bid"].as_i64().unwrap() as i16;
+        assert!(settled_win == 3 || settled_win == 4);
+        let decoded_auc =
+            Minions::decode_state(&unhex(auc_win["state"].as_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(decoded_auc, def.with_starting_bid(settled_win));
+        assert_eq!(auc_win["money"], json!(decoded_auc.money));
+
+        // 3. Auction mode: human loses (1.5 < 3.4) -> human plays Blue, engine plays Yellow.
+        let auc_lose = eval_bid(
+            &eval,
+            &HashMap::from([
+                ("state".to_string(), def_hex.clone()),
+                ("mode".to_string(), "auction".to_string()),
+                ("human_bid".to_string(), "1.5".to_string()),
+                ("seed".to_string(), "99".to_string()),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(auc_lose["auction"]["human_side"], json!("blue"));
+        assert_eq!(auc_lose["auction"]["engine_side"], json!("yellow"));
+        assert_eq!(auc_lose["auction"]["tie_broken"], json!(false));
+
+        // 4. Auction mode: exact tie (human_bid == raw_bid) -> tie_broken = true.
+        let exact_raw = format!("{:.9}", even_res["raw_bid"].as_f64().unwrap());
+        let auc_tie = eval_bid(
+            &eval,
+            &HashMap::from([
+                ("state".to_string(), def_hex.clone()),
+                ("mode".to_string(), "auction".to_string()),
+                ("human_bid".to_string(), exact_raw),
+                ("seed".to_string(), "7".to_string()),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(auc_tie["auction"]["tie_broken"], json!(true));
+
+        // 5. EvE auction mode.
+        let eve = eval_bid(
+            &eval,
+            &HashMap::from([
+                ("state".to_string(), def_hex.clone()),
+                ("mode".to_string(), "eve_auction".to_string()),
+                ("seed".to_string(), "77".to_string()),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(eve["auction"]["mode"], json!("eve_auction"));
+        assert_eq!(eve["auction"]["engine_a_bid"], eve["raw_bid"]);
+        assert_eq!(eve["auction"]["engine_b_bid"], eve["raw_bid"]);
+        assert_eq!(eve["auction"]["tie_broken"], json!(true));
+        let ye = eve["auction"]["yellow_engine"].as_str().unwrap();
+        let be = eve["auction"]["blue_engine"].as_str().unwrap();
+        assert!((ye == "a" && be == "b") || (ye == "b" && be == "a"));
+        let settled_eve = eve["auction"]["settled_bid"].as_i64().unwrap() as i16;
+        let decoded_eve =
+            Minions::decode_state(&unhex(eve["state"].as_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(decoded_eve, def.with_starting_bid(settled_eve));
+
+        // 6. Custom map + water + turn_cap=0 (approx_horizon=true) and negative settled bid.
+        let neg_eval = MoneyBidEval::new(-2.4, 0.04);
+        let custom_gy = bit(idx(0, 5)) | bit(idx(3, 4)) | bit(idx(5, 0));
+        let custom_water = bit(idx(0, 6)) | bit(idx(6, 0));
+        let custom = MinionsState::with_map(custom_gy, custom_water).with_turn_cap(0);
+        let custom_res = eval_bid(
+            &neg_eval,
+            &HashMap::from([("state".to_string(), board_hex(&custom))]),
+        )
+        .unwrap();
+        assert_eq!(custom_res["approx_horizon"], json!(true));
+        assert_eq!(custom_res["even_bid"], json!(-2));
+        assert_eq!(custom_res["money"], json!([2, 0]));
+        let decoded_custom =
+            Minions::decode_state(&unhex(custom_res["state"].as_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(decoded_custom.graveyards, custom_gy);
+        assert_eq!(decoded_custom.water, custom_water);
+        assert_eq!(decoded_custom.turn_cap, 0);
+        assert_eq!(decoded_custom.money, [2, 0]);
+        assert_eq!(decoded_custom.nw_hist, [2; ADJ_WINDOW]);
+
+        // turn_cap > MAX_TURNS also sets approx_horizon = true.
+        let high_cap = MinionsState::default().with_turn_cap(MAX_TURNS + 10);
+        let high_cap_res = eval_bid(
+            &eval,
+            &HashMap::from([("state".to_string(), board_hex(&high_cap))]),
+        )
+        .unwrap();
+        assert_eq!(high_cap_res["approx_horizon"], json!(true));
+
+        // 7. Clamped curves ("min" and "max") and custom target override.
+        let eval_min = MoneyBidEval::new(-30.0, 0.04);
+        let res_min = eval_bid(
+            &eval_min,
+            &HashMap::from([("state".to_string(), def_hex.clone())]),
+        )
+        .unwrap();
+        assert_eq!(res_min["clamped"], json!("min"));
+        assert_eq!(res_min["even_bid"], json!(BID_MIN));
+
+        let eval_max = MoneyBidEval::new(30.0, 0.04);
+        let res_max = eval_bid(
+            &eval_max,
+            &HashMap::from([("state".to_string(), def_hex.clone())]),
+        )
+        .unwrap();
+        assert_eq!(res_max["clamped"], json!("max"));
+        assert_eq!(res_max["even_bid"], json!(BID_MAX));
+
+        // Target clamped to [0.05, 0.95].
+        let res_target = eval_bid(
+            &eval,
+            &HashMap::from([
+                ("state".to_string(), def_hex.clone()),
+                ("target".to_string(), "0.01".to_string()),
+            ]),
+        )
+        .unwrap();
+        assert!((res_target["target"].as_f64().unwrap() - 0.05).abs() < 1e-6);
+
+        // 8. Validation errors.
+        assert!(eval_bid(&eval, &HashMap::new()).is_err());
+        assert!(eval_bid(&eval, &HashMap::from([("state".to_string(), "deadbeef".to_string())])).is_err());
+
+        let mut bad_term = def.clone();
+        bad_term.winner = 1;
+        assert!(eval_bid(&eval, &HashMap::from([("state".to_string(), board_hex(&bad_term))])).is_err());
+
+        let mut bad_turn = def.clone();
+        bad_turn.turn = 1;
+        assert!(eval_bid(&eval, &HashMap::from([("state".to_string(), board_hex(&bad_turn))])).is_err());
+
+        let mut bad_side = def.clone();
+        bad_side.side = 1;
+        assert!(eval_bid(&eval, &HashMap::from([("state".to_string(), board_hex(&bad_side))])).is_err());
+
+        let mut bad_ply = def.clone();
+        bad_ply.ply = 1;
+        assert!(eval_bid(&eval, &HashMap::from([("state".to_string(), board_hex(&bad_ply))])).is_err());
+
+        let mut bad_phase = def.clone();
+        bad_phase.phase = PHASE_SPAWN;
+        assert!(eval_bid(&eval, &HashMap::from([("state".to_string(), board_hex(&bad_phase))])).is_err());
+
+        let mut bad_pstate = def.clone();
+        bad_pstate.pstate[0] = 1;
+        assert!(eval_bid(&eval, &HashMap::from([("state".to_string(), board_hex(&bad_pstate))])).is_err());
+
+        // Bad query parameters.
+        assert!(eval_bid(
+            &eval,
+            &HashMap::from([
+                ("state".to_string(), def_hex.clone()),
+                ("min".to_string(), "5".to_string()),
+                ("max".to_string(), "2".to_string()),
+            ]),
+        )
+        .is_err());
+        assert!(eval_bid(
+            &eval,
+            &HashMap::from([
+                ("state".to_string(), def_hex.clone()),
+                ("mode".to_string(), "bogus".to_string()),
+            ]),
+        )
+        .is_err());
+        assert!(eval_bid(
+            &eval,
+            &HashMap::from([
+                ("state".to_string(), def_hex.clone()),
+                ("mode".to_string(), "auction".to_string()),
+            ]),
+        )
+        .is_err());
+        assert!(eval_bid(
+            &eval,
+            &HashMap::from([
+                ("state".to_string(), def_hex.clone()),
+                ("mode".to_string(), "auction".to_string()),
+                ("human_bid".to_string(), "11.0".to_string()),
+            ]),
+        )
+        .is_err());
+        assert!(eval_bid(
+            &eval,
+            &HashMap::from([
+                ("state".to_string(), def_hex.clone()),
+                ("mode".to_string(), "auction".to_string()),
+                ("human_bid".to_string(), "NaN".to_string()),
+            ]),
+        )
+        .is_err());
+        assert!(eval_bid(
+            &eval,
+            &HashMap::from([
+                ("state".to_string(), def_hex.clone()),
+                ("target".to_string(), "NaN".to_string()),
+            ]),
+        )
+        .is_err());
+
+        // NaN from evaluator is rejected cleanly.
+        assert!(eval_bid(
+            &NanBidEval,
+            &HashMap::from([("state".to_string(), def_hex)]),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn bid_config_metadata_and_no_store_header() {
+        let p = T1Params::default();
+        let b = Budget {
+            n1: 64,
+            secs: 0.0,
+            inflight: 4,
+        };
+        let cfg = config_json(b, &p, &p, true);
+        assert_eq!(cfg["board_n"], json!(N));
+        assert_eq!(cfg["can_bid"], json!(true));
+        assert_eq!(cfg["bid_min"], json!(BID_MIN));
+        assert_eq!(cfg["bid_max"], json!(BID_MAX));
+        assert_eq!(cfg["bid_target"], json!(0.5));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            respond(stream, "200 OK", b"{\"ok\":true}");
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).unwrap();
+        handle.join().unwrap();
+        assert!(
+            raw.contains("Cache-Control: no-store\r\n"),
+            "missing Cache-Control header in response: {raw:?}"
+        );
     }
 
     #[test]
@@ -1652,6 +2445,12 @@ mod tests {
                 OrtLatticeEval::load(Path::new(dir.trim()), "cpu", false, 1)
                     .expect("load CPU OrtLatticeEval"),
             ),
+            _ if var("MINIONS_TEST_BID_MOCK")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false) =>
+            {
+                Arc::new(MoneyBidEval::default())
+            }
             _ => Arc::new(DummyEval),
         };
         let mut params = T1Params::default();
