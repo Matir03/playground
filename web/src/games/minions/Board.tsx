@@ -130,7 +130,7 @@ import {
 import { diffPositions, type PositionDiff } from "./diff";
 import { marksOf } from "./turnLabels";
 import { BOARD_COLORS, HexBoard, Piece, UnitIcon } from "./TurnBoard";
-import { EconomyHud, EvalBar, ShortcutHelpButton, UnitInspectorCard, VariantBadge } from "./InspectorHud";
+import { EconomyHud, EvalBar, ShortcutHelpButton, UnitInspectorCard } from "./InspectorHud";
 import {
   AnalysisTree,
   KernelMatrix,
@@ -227,8 +227,8 @@ function useStableCallback<A extends unknown[], R>(fn: (...a: A) => R): (...a: A
 type Seat = "human" | "solver" | "net";
 const SEAT_LABELS: Record<Seat, string> = {
   human: "Human",
-  solver: "Greedy bot",
-  net: "Trained net",
+  solver: "Greedy",
+  net: "Net",
 };
 // The net is a *turn*-level policy, so it goes through EXTERNAL (the engine
 // drives it in-process from local weights) rather than NN, which is the model
@@ -245,11 +245,11 @@ const SIDE_TEXT_DARK = ["#facc15", "#60a5fa"] as const;
 
 const TURN_CAP_STORAGE_KEY = "minions.turnCap.v1";
 const TURN_CAP_OPTIONS: readonly { value: number; label: string }[] = [
-  { value: 0, label: "No cap (∞)" },
-  { value: 30, label: "30 turns" },
-  { value: 40, label: "40 turns" },
-  { value: 50, label: "50 turns" },
-  { value: 60, label: "60 turns" },
+  { value: 0, label: "∞" },
+  { value: 30, label: "30t" },
+  { value: 40, label: "40t" },
+  { value: 50, label: "50t" },
+  { value: 60, label: "60t" },
 ];
 const VALID_TURN_CAPS = new Set(TURN_CAP_OPTIONS.map((o) => o.value));
 
@@ -3429,7 +3429,6 @@ export function MinionsBoard({
 
   const me = d?.side ?? 0;
   const endLabel = d == null ? "End" : "End turn";
-  const mode = latticeOn ? "lattice" : compose ? "compose" : walk ? "variation" : analysisOn ? "analysis" : atTip ? "live" : "history";
   const hasRightCol = latticeOn || analysisOn;
   const inspectStore = useMemo(() => new InspectStore(), []);
   useEffect(() => {
@@ -3445,29 +3444,30 @@ export function MinionsBoard({
 
   return (
     <section>
-      {/* ── unified compact top bar ──────────────────────────────────────── */}
+      {/* ── unified single-row compact top bar ───────────────────────────── */}
       <div className="minions-toolbar">
         <div className="minions-toolbar-group">
           {topBar && (
-            <>
-              <button type="button" className="btn btn--sm" onClick={topBar.onBack}>
-                ← Menu
-              </button>
-              <strong className="minions-toolbar-title">Minions</strong>
-              {topBar.statusBadge}
-            </>
+            <button
+              type="button"
+              className="btn btn--sm"
+              onClick={topBar.onBack}
+              title="Back to menu"
+              aria-label="Back to menu"
+            >
+              ←
+            </button>
           )}
-          <VariantBadge boardN={d?.n ?? null} mode={mode} />
           {(state == null || d == null || !inProgress) && (
-            <span style={{ fontSize: "0.82rem", color: "var(--text-muted)" }}>
-              {state == null ? "Loading…" : d == null ? "Unreadable position" : outcomeLabel(state.outcome, d)}
+            <span style={{ fontSize: "0.78rem", color: "var(--text-muted)", whiteSpace: "nowrap" }}>
+              {state == null ? "Loading…" : d == null ? "Unreadable" : outcomeLabel(state.outcome, d)}
             </span>
           )}
-          {thinking && <span className="badge badge--accent">engine thinking…</span>}
-          {biddingBusy && <span className="badge badge--accent">pricing bid…</span>}
-          {pendingAuction && <span className="badge badge--warn">sealed bid…</span>}
+          {thinking && <span className="badge badge--accent">thinking…</span>}
+          {biddingBusy && <span className="badge badge--accent">pricing…</span>}
+          {pendingAuction && <span className="badge badge--warn">bid…</span>}
           {syncing && <span className="badge badge--muted">syncing…</span>}
-          {paused && <span className="badge badge--warn">engine paused</span>}
+          {paused && <span className="badge badge--warn">paused</span>}
           {evalState != null && (
             <EvalBar
               value={evalState.cur.value}
@@ -3502,8 +3502,14 @@ export function MinionsBoard({
             onChangeMode={onChangeGoldMode}
             onChangeFixedBid={onChangeFixedBid}
           />
-          <button type="button" className="btn btn--sm btn--primary" onClick={restart} disabled={controlsLocked}>
-            New game
+          <button
+            type="button"
+            className="btn btn--sm btn--primary"
+            onClick={restart}
+            disabled={controlsLocked}
+            title="Start a new game on the default map"
+          >
+            New
           </button>
           <button
             type="button"
@@ -3512,7 +3518,7 @@ export function MinionsBoard({
             disabled={controlsLocked}
             title="Start a new game on a freshly randomized symmetric map with water"
           >
-            Random map
+            Random
           </button>
           {d?.n === 10 && (
             <StandardMapPicker
@@ -3528,15 +3534,15 @@ export function MinionsBoard({
             type="button"
             className={`btn btn--sm${paused ? " btn--active" : ""}`}
             onClick={togglePause}
-            title={paused ? "let the engine seats play again (Space)" : "stop the engine seats where they are (Space)"}
+            title={paused ? "Resume engine seats (Space)" : "Pause engine seats (Space)"}
           >
             {paused ? (
               <>
-                <IconPlay /> resume engine
+                <IconPlay /> Resume
               </>
             ) : (
               <>
-                <IconPause /> pause engine
+                <IconPause /> Pause
               </>
             )}
           </button>
@@ -3558,23 +3564,23 @@ export function MinionsBoard({
                 setAnalysisOn(false);
               } else enterAnalysis();
             }}
-            title="run the net on this position without playing it"
+            title={analysisOn ? "Exit analysis view" : "Run the net on this position without playing it"}
           >
-            {analysisOn ? "exit analysis" : "analysis"}
+            Analysis
           </button>
           {latticeAvail && (
             <button
               type="button"
               className={`btn btn--sm${latticeOn ? " btn--active" : ""}`}
               onClick={() => setLatticeHidden((v) => !v)}
-              title="the lattice player's tier-1 and tier-2 searches (engine: serve --lattice-net)"
+              title="Toggle lattice tier-1 / tier-2 search inspector"
             >
-              {latticeOn ? "hide lattice search" : "lattice search"}
+              Lattice
             </button>
           )}
           <label
             className={`clock-toolbar-toggle${tcOn ? " clock-toolbar-toggle--on" : ""}`}
-            title="a fixed time per turn for each side; the first turn of each side is untimed"
+            title="Timed match: fixed time per turn for each side (first turn untimed)"
           >
             <input
               type="checkbox"
@@ -3584,7 +3590,7 @@ export function MinionsBoard({
                 setTcOnStable(e.target.checked);
               }}
             />
-            <span>timed match</span>
+            <span>Clock</span>
           </label>
           {topBar && <ShortcutHelpButton onClick={topBar.onHelp} />}
         </div>
@@ -5020,7 +5026,7 @@ function TurnCapPicker({
           : "Turn cap for new games (No cap = play until necromancer kill or graveyard win)"
       }
     >
-      <span>Turn cap</span>
+      <span>Cap</span>
       <select
         value={turnCap}
         disabled={disabled}
@@ -5085,7 +5091,7 @@ function GoldPicker({
   return (
     <span className="gold-picker" title={pickerTitle}>
       <label className="gold-picker-label">
-        <span>Gold</span>
+        <span>$</span>
         <select
           value={effectiveMode}
           disabled={disabled}
@@ -5104,14 +5110,14 @@ function GoldPicker({
             disabled={evenReason !== null}
             title={evenReason ?? "Engine computes the fairest starting gold for this map"}
           >
-            Even (auto)
+            Even
           </option>
           <option
             value="auction"
             disabled={auctionReason !== null}
             title={auctionReason ?? "Sealed-bid auction for Yellow vs Blue starting gold"}
           >
-            Bid (auction)
+            Bid
           </option>
         </select>
       </label>
@@ -5227,7 +5233,7 @@ function StandardMapPicker({
       }}
     >
       <option value="" disabled hidden>
-        {activeName ?? "Standard map"}
+        {activeName ?? "Maps"}
       </option>
       <option value="default">Default (All land)</option>
       {STANDARD_MAPS_10.map((m) => (
@@ -5241,16 +5247,15 @@ function StandardMapPicker({
 
 function SeatPicker({ side, label, seat, onChange }: { side: 0 | 1; label: string; seat: Seat; onChange: (s: Seat) => void }) {
   return (
-    <label className="seat-picker" title={label}>
+    <label className="seat-picker" title={`${label} seat`}>
       <span className="seat-dot" style={{ background: SIDE_FILL[side] }} aria-hidden />
-      <span>{side === 0 ? "Yellow" : "Blue"}</span>
       <select
         value={seat}
         onChange={(e) => {
           onChange(e.target.value as Seat);
           e.currentTarget.blur();
         }}
-        aria-label={label}
+        aria-label={`${label} seat`}
       >
         {(Object.keys(SEAT_LABELS) as Seat[]).map((s) => (
           <option key={s} value={s}>

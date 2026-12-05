@@ -260,14 +260,20 @@ pre,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
   gap: 0.28rem 0.45rem;
-  padding: 0.28rem 0.55rem;
+  padding: 0.24rem 0.5rem;
   margin-bottom: 0.42rem;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-sm);
+}
+
+.minions-toolbar::-webkit-scrollbar {
+  display: none;
 }
 
 .minions-toolbar-title {
@@ -280,8 +286,9 @@ pre,
 .minions-toolbar-group {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 0.28rem 0.38rem;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+  gap: 0.24rem 0.34rem;
   min-width: 0;
 }
 
