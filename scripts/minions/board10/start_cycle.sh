@@ -28,7 +28,7 @@ if [ -n "${EVAL_BOOK:-}" ]; then export EVAL_BOOK; fi
 #   - Keep carryover.bin (Step-1 water==0 games are valid Step-2 games and drain naturally).
 #   - Leave EVAL_BOOK unset in live cycles: WATER_MAPS=1 (and RANDOM_MAPS=1) are auto-exported below so 4-gen 16-pair
 #     gates evaluate fresh seeded paired Turn-2 + even-bid water maps instead of repeating book indices 0..15.
-RANDOM_MAP_FRAC="${RANDOM_MAP_FRAC:-0}"
+RANDOM_MAP_FRAC="${RANDOM_MAP_FRAC:-1.0}"
 RANDOM_MAP_FLAG=""
 IS_RMAP=0
 if awk -v f="$RANDOM_MAP_FRAC" 'BEGIN { exit !(f + 0 > 0) }'; then
@@ -38,7 +38,7 @@ if awk -v f="$RANDOM_MAP_FRAC" 'BEGIN { exit !(f + 0 > 0) }'; then
 else
   RANDOM_MAPS="${RANDOM_MAPS:-0}"
 fi
-WATER_FRAC="${WATER_FRAC:-0}"
+WATER_FRAC="${WATER_FRAC:-1.0}"
 WATER_FLAG=""
 if awk -v f="$WATER_FRAC" 'BEGIN { exit !(f + 0 > 0) }'; then
   if [ "$IS_RMAP" != 1 ]; then
