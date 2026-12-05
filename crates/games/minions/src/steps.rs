@@ -172,7 +172,21 @@ pub fn nodectx_on() -> bool {
 /// Features of a node, for the value nets. Sparse indices are `plane * NUM_CELLS + cell`.
 pub const SPARSE_PLANES: usize = 26;
 pub const SPARSE_DIM: usize = SPARSE_PLANES * NUM_CELLS;
-pub const N_SCALARS: usize = 16;
+pub const N_SCALARS_S16: usize = 16;
+pub const N_SCALARS: usize = 22;
+
+/// Populate the 6 multi-point match scalars `sc[16..22]` from canonical `base`.
+#[inline]
+pub fn write_mp_scalars(base: &MinionsState, sc: &mut [f32; N_SCALARS]) {
+    let pts_left_me = base.points_to_win.saturating_sub(base.scores[0]);
+    let pts_left_opp = base.points_to_win.saturating_sub(base.scores[1]);
+    sc[16] = u8::from(base.spawn_locked) as f32;
+    sc[17] = f32::from(pts_left_me) / 3.0;
+    sc[18] = f32::from(pts_left_opp) / 3.0;
+    sc[19] = (f32::from(pts_left_opp) - f32::from(pts_left_me)) / 3.0;
+    sc[20] = u8::from(pts_left_me > 1) as f32;
+    sc[21] = u8::from(pts_left_opp > 1) as f32;
+}
 #[cfg(not(feature = "board10"))]
 pub const MAX_ACTIVE: usize = 96;
 /// board10 (2026-11-10): bigger armies on 100 cells.
@@ -259,6 +273,7 @@ impl View {
         scalars[13] = (self.stage == Stage::Fates) as u8 as f32;
         scalars[14] = (self.stage == Stage::Moves) as u8 as f32;
         scalars[15] = (self.stage == Stage::Spawns) as u8 as f32;
+        write_mp_scalars(b, scalars);
     }
 }
 
@@ -8990,7 +9005,8 @@ mod tests {
 mod water_tests {
     use super::{
         attack_part_fast, could_attack, decode_query, dp_realize_log, encode_query, exact_realize,
-        relaxed_feasible, Exact, Stage, StepState, LEGACY_QUERY_BYTES, P_WATER, QUERY_BYTES,
+        relaxed_feasible, Exact, Stage, StepState, LEGACY_QUERY_BYTES, N_SCALARS, P_WATER,
+        QUERY_BYTES,
     };
     use crate::bitboard::{bit, has};
     use crate::game::{MinionsState, PHASE_ATTACK};
@@ -9073,7 +9089,7 @@ mod water_tests {
 
         // 3. View::features emits P_WATER = 25 on water hexes.
         let mut act = Vec::new();
-        let mut sc = [0f32; 16];
+        let mut sc = [0f32; N_SCALARS];
         st_moves.view().features(&mut act, &mut sc);
         for c in 0..NUM_CELLS as u8 {
             let feat = (P_WATER * NUM_CELLS + c as usize) as u16;

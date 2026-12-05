@@ -679,6 +679,13 @@ pub trait LatticeEval: Send + Sync {
     fn value1(&self, s: &StepState) -> Result<ValueOut> {
         Ok(self.both(&[], &[s])?.1.pop().expect("one value"))
     }
+
+    /// Whether search should apply the Wave 1 affine `match_equity` wrapper
+    /// on `points_to_win > 1` states (`true` for score-blind 16-scalar / dummy
+    /// evaluators, `false` for native 22-scalar multi-point models).
+    fn use_match_equity_wrapper(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1417,6 +1424,10 @@ pub struct Lattice {
     pub async_prep: bool,
     /// (2026-11-10) With `async_prep`: kids' nodes are made on the pool too ([`Need::Child`]).
     pub async_child: bool,
+    /// Whether `feed_expand_slices` / `feed_value` apply the legacy affine
+    /// `match_equity` wrapper on `points_to_win > 1` states (`true` for 16-scalar
+    /// nets, `false` for native 22-scalar multi-point nets).
+    pub use_match_equity: bool,
     /// Kids whose node is being made on the pool (parent, kid), and per parent how many.
     child_out: std::collections::HashSet<(u32, u16)>,
     child_par: HashMap<u32, u16>,
@@ -3950,6 +3961,7 @@ impl Lattice {
             random_order: false,
             async_prep: false,
             async_child: true,
+            use_match_equity: true,
             child_out: std::collections::HashSet::new(),
             child_par: HashMap::new(),
             sink_from_kid: false,
@@ -5539,7 +5551,7 @@ impl Lattice {
         // from the per-cell outputs using zero-allocation thread-local scratch.
         let root_scores = self.start.base.state.scores;
         let root_ptw = self.start.base.state.points_to_win;
-        let map_me = root_ptw > 1 && !inherited;
+        let map_me = self.use_match_equity && root_ptw > 1 && !inherited;
         let mut kw = 0.0;
         let mut values_len = raw_values.len();
         if canon {
@@ -5825,7 +5837,11 @@ impl Lattice {
             }
         }
         let s = &self.nodes[n as usize].state();
-        let mv = match_equity_state(&s.base.state, v);
+        let mv = if self.use_match_equity {
+            match_equity_state(&s.base.state, v)
+        } else {
+            v
+        };
         let v = for_root(&self.start, s, mv);
         let node = &mut self.nodes[n as usize];
         node.busy = false;
@@ -8617,6 +8633,7 @@ impl Lattice {
         mut cur: Cursor,
         c_puct: f32,
     ) -> Result<(u32, f32, bool)> {
+        self.use_match_equity = eval.use_match_equity_wrapper();
         loop {
             match self.advance(&mut cur, c_puct)? {
                 Need::Expand(n) => {
@@ -8680,6 +8697,10 @@ pub struct HybridEval {
 }
 
 impl LatticeEval for HybridEval {
+    fn use_match_equity_wrapper(&self) -> bool {
+        self.values.use_match_equity_wrapper() && self.expand.use_match_equity_wrapper()
+    }
+
     fn both(
         &self,
         reqs: &[ExpandReq],
@@ -9195,10 +9216,12 @@ impl Lattice {
             let mut kids: Vec<(u8, u8, f32, f32, f32)> = nd
                 .kids
                 .iter()
-                .filter(|k| !k.dead)
-                .map(|k| {
+                .filter_map(|k| {
                     let (kn, kw) = sum(&nd.key.with(k.var as usize, k.choice));
-                    (k.cell, k.choice, kn as f32, ret_mean(kn, kw), kn as f32)
+                    if k.dead && kn <= 0.0 {
+                        return None;
+                    }
+                    Some((k.cell, k.choice, kn as f32, ret_mean(kn, kw), kn as f32))
                 })
                 .collect();
             // (Item 3b) canonical nodes hold `(open[0], 0)` via the stop kid; emit order-free `(c, 0)` for the other
@@ -9217,12 +9240,17 @@ impl Lattice {
                 ns: n as f32,
             });
             let k = if self.canon_at(nd) {
-                let Some(k) = canon_next_kid(nd, tk, |k| !k.dead) else {
+                let Some(k) = canon_next_kid(nd, tk, |_| true) else {
                     break;
                 };
                 k
             } else {
-                let mut vars: Vec<u8> = nd.kids.iter().filter(|k| !k.dead).map(|k| k.var).collect();
+                let mut vars: Vec<u8> = nd
+                    .kids
+                    .iter()
+                    .filter(|k| !k.dead || sum(&nd.key.with(k.var as usize, k.choice)).0 > 0.0)
+                    .map(|k| k.var)
+                    .collect();
                 vars.dedup();
                 vars.retain(|&v| tk.mask & (1 << v) != 0);
                 if vars.is_empty() {
@@ -9230,11 +9258,7 @@ impl Lattice {
                 }
                 let var = vars[rng.gen_range(0..vars.len())];
                 let c = tk.get(var as usize);
-                let Some(k) = nd
-                    .kids
-                    .iter()
-                    .position(|k| k.var == var && k.choice == c && !k.dead)
-                else {
+                let Some(k) = nd.kids.iter().position(|k| k.var == var && k.choice == c) else {
                     break;
                 };
                 k
@@ -16170,13 +16194,33 @@ pub(crate) mod tests {
                     }
                     continue;
                 }
+                let Some(ref_post) = attack_part_fast(&l.start.base.state, &spec) else {
+                    // `attack_part_fast` is bounded/heuristic and may return `None` (`FastCheck::Unknown`)
+                    // on complex SAT-certified turns; `realize_post_via_fc` falls back in that case.
+                    if l.take(sink).unwrap() {
+                        break;
+                    }
+                    continue;
+                };
                 let h = l.populate_fc_post_cache(fc_key, &spec, combat_mask);
-                let fc_post = l
+                let Some(fc_post) = l
                     .fc_post_cache
                     .get(&h)
                     .and_then(|(k, p)| (*k == fc_key).then_some(p.as_ref()).flatten())
                     .cloned()
-                    .expect("fc_post must realize for legal non-necro turn");
+                else {
+                    // Pinning non-combat units to stay can block a combat bridge hex;
+                    // `realize_post_via_fc` must fall back to `populate_post_cache` bit-exactly.
+                    let fm_key = l.fm_key_of(l.nodes[sink as usize].key, &spec);
+                    let fallback = l
+                        .realize_post_via_fc(fc_key, fm_key, &spec, combat_mask, ccd, se, hnk)
+                        .expect("realize_post_via_fc fallback must succeed when attack_part_fast succeeded");
+                    assert_eq!(fallback, ref_post);
+                    if l.take(sink).unwrap() {
+                        break;
+                    }
+                    continue;
+                };
                 let fast = apply_noncombat_moves_on_fc_post(
                     &l.start.base.state,
                     &fc_post,
@@ -16186,8 +16230,6 @@ pub(crate) mod tests {
                     se,
                 )
                 .expect("O(1) fc_post apply must succeed for legal sink");
-                let ref_post = attack_part_fast(&l.start.base.state, &spec)
-                    .expect("attack_part_fast must succeed for legal sink");
                 assert_eq!(
                     fast, ref_post,
                     "bit-exact parity mismatch on game {g} sink {sink}"
@@ -18105,7 +18147,7 @@ mod mp_solver_tests {
 
     use super::{
         necro_kill, necro_kill_min_rebate, resign_pareto_frontier, set_spawn_inherit_tl,
-        ExpandOut, Kind, Lattice, Need,
+        ExpandOut, Kind, Lattice, Need, ValueOut,
     };
     use crate::bitboard::{bit, cells, has, FULL};
     use crate::game::{Minions, MinionsMove, MinionsState, BASE_INCOME, MOVED, PHASE_ATTACK};
@@ -18438,5 +18480,88 @@ mod mp_solver_tests {
             }
         }
         set_spawn_inherit_tl(None);
+    }
+
+    #[test]
+    fn use_match_equity_false_skips_affine_wrapper_at_ptw2() {
+        let mut s = MinionsState::with_bid(3).with_points_to_win(2);
+        s.scores = [1, 0];
+        s.turn = 2;
+        s.spawn_locked = false;
+        let st = StepState::begin(&s, 77);
+
+        let mut lat_wrap = Lattice::new(st.clone()).unwrap();
+        let mut lat_raw = Lattice::new(st).unwrap();
+        lat_raw.use_match_equity = false;
+
+        let Need::Expand(root_w) = lat_wrap.ensure_expanded(0).unwrap().unwrap() else {
+            panic!("expected root expand");
+        };
+        let Need::Expand(root_r) = lat_raw.ensure_expanded(0).unwrap().unwrap() else {
+            panic!("expected root expand");
+        };
+        let nk = lat_wrap.nodes[root_w as usize].kids.len();
+        let out = ExpandOut {
+            logits: vec![0.0; nk],
+            values: vec![0.5; nk],
+            value: 0.5,
+            energy: f32::NAN,
+            trunk: None,
+        };
+        lat_wrap.feed_expand(root_w, &out);
+        lat_raw.feed_expand(root_r, &out);
+
+        // With wrapper (16-scalar): match_equity([1, 0], 2, 0.5) == 0.75.
+        assert!((lat_wrap.nodes[root_w as usize].own_v - 0.75).abs() < 1e-6);
+        assert!(lat_wrap.nodes[root_w as usize]
+            .kids
+            .iter()
+            .all(|k| (k.v - 0.75).abs() < 1e-6));
+        // Without wrapper (22-scalar native): raw 0.5 preserved verbatim.
+        assert!((lat_raw.nodes[root_r as usize].own_v - 0.5).abs() < 1e-6);
+        assert!(lat_raw.nodes[root_r as usize]
+            .kids
+            .iter()
+            .all(|k| (k.v - 0.5).abs() < 1e-6));
+
+        // Walk both down to a sink and verify feed_value obeys `use_match_equity`!
+        let mut sink_w = 0u32;
+        let mut sink_r = 0u32;
+        while lat_wrap.nodes[sink_w as usize].kind == Kind::Inner {
+            if let Some(Need::Expand(n)) = lat_wrap.ensure_expanded(sink_w).unwrap() {
+                let k = lat_wrap.nodes[n as usize].kids.len();
+                let o = ExpandOut {
+                    logits: vec![0.0; k],
+                    values: vec![0.5; k],
+                    value: 0.5,
+                    energy: f32::NAN,
+                    trunk: None,
+                };
+                lat_wrap.feed_expand(n, &o);
+            }
+            if let Some(Need::Expand(n)) = lat_raw.ensure_expanded(sink_r).unwrap() {
+                let k = lat_raw.nodes[n as usize].kids.len();
+                let o = ExpandOut {
+                    logits: vec![0.0; k],
+                    values: vec![0.5; k],
+                    value: 0.5,
+                    energy: f32::NAN,
+                    trunk: None,
+                };
+                lat_raw.feed_expand(n, &o);
+            }
+            sink_w = lat_wrap.child(sink_w, 0).unwrap();
+            sink_r = lat_raw.child(sink_r, 0).unwrap();
+        }
+        assert_eq!(lat_wrap.nodes[sink_w as usize].kind, Kind::Sink);
+        assert_eq!(lat_raw.nodes[sink_r as usize].kind, Kind::Sink);
+        let vo = ValueOut { v: 0.5, trunk: None };
+        lat_wrap.feed_value(sink_w, &vo);
+        lat_raw.feed_value(sink_r, &vo);
+        // Sink is opponent's turn with scores = [0, 1] in opponent canonical POV:
+        // match_equity([0, 1], 2, 0.5) = 0.25 -> for_root flips to 1 - 0.25 = 0.75.
+        // Without wrapper: raw 0.5 -> for_root flips to 1 - 0.5 = 0.5.
+        assert!((lat_wrap.nodes[sink_w as usize].value.unwrap() - 0.75).abs() < 1e-6);
+        assert!((lat_raw.nodes[sink_r as usize].value.unwrap() - 0.5).abs() < 1e-6);
     }
 }

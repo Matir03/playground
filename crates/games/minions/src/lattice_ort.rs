@@ -49,16 +49,44 @@ use crate::lview::{
 };
 use crate::map::{N as MAPN, NUM_CELLS as CELLS};
 use crate::ort_net::{build as build_ort, build_trt_profile, build_trt_profile_stream};
-use crate::steps::{StepState, View, MAX_ACTIVE, N_SCALARS, SPARSE_DIM, SPARSE_PLANES};
+use crate::steps::{
+    StepState, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16, SPARSE_DIM, SPARSE_PLANES,
+};
 
 const DEFAULT_SPARSE_PLANES: usize = 25;
 
-fn trt_cache_name(stem: &str, sparse_planes: usize) -> String {
-    if sparse_planes == DEFAULT_SPARSE_PLANES {
-        format!("{stem}.trt_cache")
+fn trt_cache_name(stem: &str, sparse_planes: usize, n_scalars: usize) -> String {
+    let p_part = if sparse_planes == DEFAULT_SPARSE_PLANES {
+        String::new()
     } else {
-        format!("{stem}_p{sparse_planes}.trt_cache")
-    }
+        format!("_p{sparse_planes}")
+    };
+    let s_part = if n_scalars == N_SCALARS_S16 {
+        String::new()
+    } else {
+        format!("_s{n_scalars}")
+    };
+    format!("{stem}{p_part}{s_part}.trt_cache")
+}
+
+fn tier1_profile_str(b: usize, n_scalars: usize) -> String {
+    format!("ridx:{b}x{MAX_ACTIVE},rscal:{b}x{n_scalars}")
+}
+
+fn tier2_profile_str(
+    b: usize,
+    t: usize,
+    u: usize,
+    c: usize,
+    gather: bool,
+    n_scalars: usize,
+) -> String {
+    let h = if gather {
+        format!("hs:{u}x{c}x{MAPN}x{MAPN},hidx:{b}")
+    } else {
+        format!("h:{b}x{c}x{MAPN}x{MAPN}")
+    };
+    format!("{h},nidx:{b}x{MAX_ACTIVE},nscal:{b}x{n_scalars},kid:{t}")
 }
 
 pub const SLOTS: usize = 37;
@@ -195,17 +223,18 @@ pub fn call_hist_report(since: &[u64]) -> String {
 fn push_view_with(
     v: &View,
     pad: i32,
+    n_scalars: usize,
     act: &mut Vec<u16>,
     idx: &mut Vec<i32>,
     scal: &mut Vec<f32>,
 ) {
     let mut sc = [0f32; N_SCALARS];
     v.features(act, &mut sc);
-    push_act(act, &sc, pad, idx, scal);
+    push_act(act, &sc[..n_scalars], pad, idx, scal);
 }
 
 #[inline]
-fn push_act(act: &[u16], sc: &[f32; N_SCALARS], pad: i32, idx: &mut Vec<i32>, scal: &mut Vec<f32>) {
+fn push_act(act: &[u16], sc: &[f32], pad: i32, idx: &mut Vec<i32>, scal: &mut Vec<f32>) {
     let n = act.len().min(MAX_ACTIVE);
     idx.reserve(MAX_ACTIVE);
     // Clamp branchlessly to `pad`: preserves exact `MAX_ACTIVE` row stride while
@@ -228,9 +257,9 @@ pub(crate) fn encode_value_rows(
     let mut act = Vec::with_capacity(MAX_ACTIVE);
     for s in states {
         if lview {
-            push_lview_with(s, false, pad, &mut act, idx, scal);
+            push_lview_with(s, false, pad, N_SCALARS, &mut act, idx, scal);
         } else {
-            push_view_with(&s.view(), pad, &mut act, idx, scal);
+            push_view_with(&s.view(), pad, N_SCALARS, &mut act, idx, scal);
         }
     }
 }
@@ -240,13 +269,14 @@ fn push_lview_with(
     s: &StepState,
     lview_v2: bool,
     pad: i32,
+    n_scalars: usize,
     act: &mut Vec<u16>,
     idx: &mut Vec<i32>,
     scal: &mut Vec<f32>,
 ) {
     let mut sc = [0f32; N_SCALARS];
     node_features_ver(s, lview_v2, act, &mut sc);
-    push_act(act, &sc, pad, idx, scal);
+    push_act(act, &sc[..n_scalars], pad, idx, scal);
 }
 
 /// Where a tier-2 row's trunk image comes from.
@@ -277,9 +307,20 @@ struct Batch {
     /// Output slots per cell (37 for the steps-view nets, `lview::NET_SLOTS`
     /// for lattice-view ones).
     slots: usize,
+    /// Scalar width packed per row (`16` legacy or `22` multi-point; `0` defaults to `N_SCALARS`).
+    n_scalars: usize,
 }
 
 impl Batch {
+    #[inline]
+    fn stride_scalars(&self) -> usize {
+        if self.n_scalars == 0 {
+            N_SCALARS
+        } else {
+            self.n_scalars
+        }
+    }
+
     #[inline]
     fn n1_trunks(&self) -> usize {
         self.n1.saturating_sub(self.n1_val_only)
@@ -306,14 +347,15 @@ impl Batch {
         self.kids_flat.clear();
         self.kids_len.clear();
         self.slots = 0;
+        self.n_scalars = 0;
     }
 
-    fn reserve_totals(&mut self, tot_n1: usize, tot_n2: usize, tot_kids: usize) {
+    fn reserve_totals(&mut self, tot_n1: usize, tot_n2: usize, tot_kids: usize, n_scalars: usize) {
         let need_ridx = tot_n1 * MAX_ACTIVE;
         if self.ridx.capacity() < need_ridx {
             self.ridx.reserve(need_ridx - self.ridx.len());
         }
-        let need_rscal = tot_n1 * N_SCALARS;
+        let need_rscal = tot_n1 * n_scalars;
         if self.rscal.capacity() < need_rscal {
             self.rscal.reserve(need_rscal - self.rscal.len());
         }
@@ -324,7 +366,7 @@ impl Batch {
         if self.nidx.capacity() < need_nidx {
             self.nidx.reserve(need_nidx - self.nidx.len());
         }
-        let need_nscal = tot_n2 * N_SCALARS;
+        let need_nscal = tot_n2 * n_scalars;
         if self.nscal.capacity() < need_nscal {
             self.nscal.reserve(need_nscal - self.nscal.len());
         }
@@ -721,6 +763,8 @@ pub struct OrtLatticeEval {
     /// `lattice.json` / `meta.json` `sparse_planes` (default `25` for Step-1
     /// checkpoints, `26` for Step-2 water checkpoints).
     sparse_planes: usize,
+    /// `lattice.json` / `meta.json` `n_scalars` (default `16` legacy, `22` multi-point).
+    n_scalars: usize,
     cache: Option<Arc<T2Cache>>,
 }
 
@@ -796,6 +840,7 @@ struct PlainSessionCfg {
     c: usize,
     gather: bool,
     sparse_planes: usize,
+    n_scalars: usize,
     /// Serializes lazy TRT engine builds across runners sharing one cache dir.
     build_mu: Arc<Mutex<()>>,
 }
@@ -812,7 +857,7 @@ fn build_plain_session(
     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
     let cache = cfg
         .dir
-        .join(trt_cache_name(stem, cfg.sparse_planes))
+        .join(trt_cache_name(stem, cfg.sparse_planes, cfg.n_scalars))
         .to_string_lossy()
         .into_owned();
     if cfg.ep == "trt" {
@@ -826,21 +871,15 @@ fn build_plain_session(
 }
 
 fn build_plain_s1(cfg: &PlainSessionCfg) -> Result<Session> {
-    let p1 = |b: usize| format!("ridx:{b}x{MAX_ACTIVE},rscal:{b}x{N_SCALARS}");
+    let p1 = |b: usize| tier1_profile_str(b, cfg.n_scalars);
     build_plain_session(cfg, "tier1.onnx", p1(1), p1(128), p1(MAX_ROWS))
 }
 
 fn build_plain_s2(cfg: &PlainSessionCfg) -> Result<Session> {
     let c = cfg.c;
     let gather = cfg.gather;
-    let p2 = |b: usize, t: usize, u: usize| {
-        let h = if gather {
-            format!("hs:{u}x{c}x{MAPN}x{MAPN},hidx:{b}")
-        } else {
-            format!("h:{b}x{c}x{MAPN}x{MAPN}")
-        };
-        format!("{h},nidx:{b}x{MAX_ACTIVE},nscal:{b}x{N_SCALARS},kid:{t}")
-    };
+    let ns = cfg.n_scalars;
+    let p2 = |b: usize, t: usize, u: usize| tier2_profile_str(b, t, u, c, gather, ns);
     build_plain_session(
         cfg,
         "tier2.onnx",
@@ -1177,9 +1216,10 @@ fn run_batch(
             }
             let s1 = plain.s1()?;
             let n1 = b.n1 as i64;
+            let ns = b.stride_scalars() as i64;
             let ridx = TensorRef::from_array_view(([n1, MAX_ACTIVE as i64], b.ridx.as_slice()))
                 .map_err(e)?;
-            let rscal = TensorRef::from_array_view(([n1, N_SCALARS as i64], b.rscal.as_slice()))
+            let rscal = TensorRef::from_array_view(([n1, ns], b.rscal.as_slice()))
                 .map_err(e)?;
             let outs = s1
                 .run(ort_inputs!["ridx" => ridx, "rscal" => rscal])
@@ -1314,7 +1354,7 @@ fn run_batch(
                 (nh, t)
             };
             let s2 = plain.s2()?;
-            let (n, a, sc) = (n2 as i64, MAX_ACTIVE as i64, N_SCALARS as i64);
+            let (n, a, sc) = (n2 as i64, MAX_ACTIVE as i64, b.stride_scalars() as i64);
             let nidx = TensorRef::from_array_view(([n, a], b.nidx.as_slice())).map_err(e)?;
             let nscal = TensorRef::from_array_view(([n, sc], b.nscal.as_slice())).map_err(e)?;
             let kid =
@@ -1987,6 +2027,7 @@ struct Graphs {
     hs_cache: Option<Arc<Mutex<HsCache>>>,
     hs_batch: HsBatch,
     c: usize,
+    n_scalars: usize,
     /// Shared `hs` device tensor bound by all `g2` buckets across runners when
     /// `hs_cache` is enabled (kept alive after `g2` and before `_alloc` in drop order).
     _shared_hs: Option<Arc<SharedHsBuf>>,
@@ -2168,7 +2209,7 @@ impl T2Cache {
 
 /// A cache key: the turn start's (`fp`, from [`root_fp_with`]), the node's
 /// features and the children's net slots.
-fn t2_key(fp: u128, act: &[u16], sc: &[f32; N_SCALARS], kids: &[i32]) -> u128 {
+fn t2_key(fp: u128, act: &[u16], sc: &[f32], kids: &[i32]) -> u128 {
     let mut lo = QualityFixedState::with_seed(0x7432_6361_6368_65).build_hasher();
     let mut hi = QualityFixedState::with_seed(0x6c61_7474_6963_65).build_hasher();
     for h in [&mut lo, &mut hi] {
@@ -2187,12 +2228,13 @@ fn root_fp_with(
     s: &StepState,
     lview: bool,
     lview_v2: bool,
+    n_scalars: usize,
     pre: Option<&BasePrecomp>,
     act: &mut Vec<u16>,
 ) -> u128 {
     let mut sc = [0f32; N_SCALARS];
     node_feats_into(s, lview, lview_v2, true, pre, act, &mut sc);
-    t2_key(0, act, &sc, &[])
+    t2_key(0, act, &sc[..n_scalars], &[])
 }
 
 /// A node's features as the net reads them (`root`: as a tier-1 row), writing
@@ -2348,7 +2390,7 @@ impl Graphs {
     /// Build a standalone runner's CUDA graphs (1-runner convenience wrapper).
     #[cfg(test)]
     fn build(dir: &Path, fp16: bool, c: usize) -> Result<Self> {
-        let (gr, _) = Self::build_shared(dir, fp16, c, SPARSE_PLANES, 1, None)?;
+        let (gr, _) = Self::build_shared(dir, fp16, c, SPARSE_PLANES, N_SCALARS, 1, None)?;
         Ok(gr)
     }
 
@@ -2364,6 +2406,7 @@ impl Graphs {
         fp16: bool,
         c: usize,
         sparse_planes: usize,
+        n_scalars: usize,
         n_runners: usize,
         existing_hs: Option<(Arc<SharedHsBuf>, Arc<Mutex<HsCache>>)>,
     ) -> Result<(Self, Option<(Arc<SharedHsBuf>, Arc<Mutex<HsCache>>)>)> {
@@ -2385,17 +2428,15 @@ impl Graphs {
         } else {
             0
         };
-        let p1 = |b: usize| format!("ridx:{b}x{MAX_ACTIVE},rscal:{b}x{N_SCALARS}");
-        let p2 = |b: usize, t: usize, u: usize| {
-            format!("hs:{u}x{c}x{MAPN}x{MAPN},hidx:{b},nidx:{b}x{MAX_ACTIVE},nscal:{b}x{N_SCALARS},kid:{t}")
-        };
+        let p1 = |b: usize| tier1_profile_str(b, n_scalars);
+        let p2 = |b: usize, t: usize, u: usize| tier2_profile_str(b, t, u, c, true, n_scalars);
         let cuda = Cuda::load()?;
         let one = one_stream();
         let st = one.then_some(cuda.stream as usize);
         let mk1 = || {
             let p = dir.join("tier1.onnx");
             let cache = dir
-                .join(trt_cache_name("tier1_cg", sparse_planes))
+                .join(trt_cache_name("tier1_cg", sparse_planes, n_scalars))
                 .to_string_lossy()
                 .into_owned();
             build_trt_profile_stream(
@@ -2416,7 +2457,7 @@ impl Graphs {
             } else {
                 "tier2_cg".to_string()
             };
-            let cache_name = trt_cache_name(&stem, sparse_planes);
+            let cache_name = trt_cache_name(&stem, sparse_planes, n_scalars);
             let cache = dir.join(cache_name).to_string_lossy().into_owned();
             let (u_min, u_opt, u_max) = if hs_slots > 0 {
                 (hs_slots, hs_slots, hs_slots)
@@ -2491,7 +2532,7 @@ impl Graphs {
         for &b in &b1 {
             let sess = s1_iter.next().expect("tier-1 bucket session");
             let mut ridx = Tensor::<i32>::new(&alloc, [b, MAX_ACTIVE]).map_err(e)?;
-            let mut rscal = Tensor::<f32>::new(&alloc, [b, N_SCALARS]).map_err(e)?;
+            let mut rscal = Tensor::<f32>::new(&alloc, [b, n_scalars]).map_err(e)?;
             let mut v1 = Tensor::<f32>::new(&alloc, [b]).map_err(e)?;
             let mut h = Tensor::<f16>::new(&alloc, [b, c, MAPN, MAPN]).map_err(e)?;
             let dev = GraphDev {
@@ -2502,7 +2543,7 @@ impl Graphs {
                 ..Default::default()
             };
             cuda.h2d(dev.ridx, &vec![pad; b * MAX_ACTIVE])?;
-            cuda.h2d(dev.rscal, &vec![0f32; b * N_SCALARS])?;
+            cuda.h2d(dev.rscal, &vec![0f32; b * n_scalars])?;
             cuda.sync()?;
             let mut bind = sess.create_binding().map_err(e)?;
             bind.bind_input("ridx", &ridx).map_err(e)?;
@@ -2531,7 +2572,7 @@ impl Graphs {
             let has_energy = sess.outputs().iter().any(|o| o.name() == "energy");
             let mut hidx = Tensor::<i32>::new(&alloc, [b]).map_err(e)?;
             let mut nidx = Tensor::<i32>::new(&alloc, [b, MAX_ACTIVE]).map_err(e)?;
-            let mut nscal = Tensor::<f32>::new(&alloc, [b, N_SCALARS]).map_err(e)?;
+            let mut nscal = Tensor::<f32>::new(&alloc, [b, n_scalars]).map_err(e)?;
             let mut kid = Tensor::<i32>::new(&alloc, [t]).map_err(e)?;
             let mut logit = Tensor::<f32>::new(&alloc, [t]).map_err(e)?;
             let mut value = Tensor::<f32>::new(&alloc, [t]).map_err(e)?;
@@ -2562,7 +2603,7 @@ impl Graphs {
             };
             cuda.h2d(dev.hidx, &vec![0i32; b])?;
             cuda.h2d(dev.nidx, &vec![pad; b * MAX_ACTIVE])?;
-            cuda.h2d(dev.nscal, &vec![0f32; b * N_SCALARS])?;
+            cuda.h2d(dev.nscal, &vec![0f32; b * n_scalars])?;
             cuda.h2d(dev.kid, &vec![0i32; t])?;
             cuda.sync()?;
             bind.bind_input("hidx", &hidx).map_err(e)?;
@@ -2611,6 +2652,7 @@ impl Graphs {
                 hs_cache,
                 hs_batch: HsBatch::default(),
                 c,
+                n_scalars,
                 _shared_hs: shared_hs,
                 _alloc: alloc,
             },
@@ -2666,10 +2708,11 @@ impl Graphs {
         while let Some((idx, take)) = pick_tier1_chunk(n1 - off, &self.g1_rows) {
             let g = &mut self.g1[idx];
             let ta = Instant::now();
+            let ns = self.n_scalars;
             self.cuda
                 .h2d(g.dev.ridx, &ridx[off * MAX_ACTIVE..(off + take) * MAX_ACTIVE])?;
             self.cuda
-                .h2d(g.dev.rscal, &rscal[off * N_SCALARS..(off + take) * N_SCALARS])?;
+                .h2d(g.dev.rscal, &rscal[off * ns..(off + take) * ns])?;
             if !one {
                 self.cuda.sync()?;
             }
@@ -2791,13 +2834,14 @@ impl Graphs {
             if n_up > 0 {
                 Self::upload_hs_misses(cu, &hb.uploads, g.dev.hs, hw, b, &scratch.out_h)?;
             }
+            let ns = self.n_scalars;
             Self::finish_tier2(
                 cu,
                 g,
                 ta,
                 &scratch.hidx,
                 &b.nidx[r0 * MAX_ACTIVE..r1 * MAX_ACTIVE],
-                &b.nscal[r0 * N_SCALARS..r1 * N_SCALARS],
+                &b.nscal[r0 * ns..r1 * ns],
                 &scratch.kid,
                 &mut scratch.out_logit[k0..k1],
                 &mut scratch.out_value[k0..k1],
@@ -3018,13 +3062,14 @@ impl Graphs {
                 materialize_t2_h(b, self.c, true, scratch);
                 cu.h2d(g.dev.hs, &scratch.h)?;
             }
+            let ns = self.n_scalars;
             Self::finish_tier2(
                 cu,
                 g,
                 ta,
                 &scratch.hidx,
                 &b.nidx[r0 * MAX_ACTIVE..r1 * MAX_ACTIVE],
-                &b.nscal[r0 * N_SCALARS..r1 * N_SCALARS],
+                &b.nscal[r0 * ns..r1 * ns],
                 &scratch.kid,
                 &mut scratch.out_logit[k0..k1],
                 &mut scratch.out_value[k0..k1],
@@ -3146,8 +3191,10 @@ fn merge_jobs(
         tot_n2 += m2;
         tot_kids += mk;
     }
+    let ns = jobs.first().map_or(N_SCALARS, |j| j.batch.stride_scalars());
     all.clear();
-    all.reserve_totals(tot_n1_tr + tot_n1_vo, tot_n2, tot_kids);
+    all.n_scalars = ns;
+    all.reserve_totals(tot_n1_tr + tot_n1_vo, tot_n2, tot_kids, ns);
     all.n1 = tot_n1_tr + tot_n1_vo;
     all.n1_val_only = tot_n1_vo;
     let mut tr_off = 0usize;
@@ -3156,8 +3203,7 @@ fn merge_jobs(
         if m1_tr > 0 {
             all.ridx
                 .extend_from_slice(&j.batch.ridx[..m1_tr * MAX_ACTIVE]);
-            all.rscal
-                .extend_from_slice(&j.batch.rscal[..m1_tr * N_SCALARS]);
+            all.rscal.extend_from_slice(&j.batch.rscal[..m1_tr * ns]);
         }
         all.trunk.extend(j.batch.trunk.drain(..).map(|t| match t {
             TrunkSrc::Row(i) => {
@@ -3183,8 +3229,7 @@ fn merge_jobs(
         if m1_tr < j.batch.n1 {
             all.ridx
                 .extend_from_slice(&j.batch.ridx[m1_tr * MAX_ACTIVE..]);
-            all.rscal
-                .extend_from_slice(&j.batch.rscal[m1_tr * N_SCALARS..]);
+            all.rscal.extend_from_slice(&j.batch.rscal[m1_tr * ns..]);
         }
         txs.push(j.tx);
         j.batch.clear();
@@ -3430,6 +3475,7 @@ struct ModelMeta {
     lview: bool,
     lview_v2: bool,
     sparse_planes: usize,
+    n_scalars: usize,
 }
 
 fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
@@ -3464,6 +3510,16 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
         "unsupported sparse_planes {sparse_planes} in {} (supported: 1..={SPARSE_PLANES})",
         dir.display()
     );
+    let n_scalars = meta["n_scalars"]
+        .as_u64()
+        .or_else(|| full_meta.as_ref().and_then(|m| m["n_scalars"].as_u64()))
+        .map(|v| v as usize)
+        .unwrap_or(N_SCALARS_S16);
+    ensure!(
+        n_scalars == N_SCALARS_S16 || n_scalars == N_SCALARS,
+        "unsupported n_scalars {n_scalars} in {} (supported: {N_SCALARS_S16} or {N_SCALARS})",
+        dir.display()
+    );
     Ok(ModelMeta {
         c_trunk,
         gather,
@@ -3472,6 +3528,7 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
         lview,
         lview_v2,
         sparse_planes,
+        n_scalars,
     })
 }
 
@@ -3528,6 +3585,7 @@ fn prepare_batch(
         lv,
         lv2,
         SPARSE_PLANES,
+        N_SCALARS,
         value_prior_tau,
         cache,
     )
@@ -3541,6 +3599,7 @@ fn prepare_batch_with_planes(
     lv: bool,
     lv2: bool,
     sparse_planes: usize,
+    n_scalars: usize,
     value_prior_tau: f32,
     cache: Option<&T2Cache>,
 ) -> PreparedBatch {
@@ -3551,6 +3610,7 @@ fn prepare_batch_with_planes(
     } = take_bundle();
     b.clear();
     b.slots = if lv { NET_SLOTS } else { SLOTS };
+    b.n_scalars = n_scalars;
     // Partition tier-1 rows: trunk-needed states + uncached expansion roots
     // in `[0..n1_trunks())`, then value-only states in `[n1_trunks()..n1)`.
     let mut live_trunk = Vec::new();
@@ -3565,7 +3625,12 @@ fn prepare_batch_with_planes(
         }
     }
     let tot_slots: usize = reqs.iter().map(|r| r.slots.len()).sum();
-    b.reserve_totals(live_trunk.len() + live_val_only.len(), reqs.len(), tot_slots);
+    b.reserve_totals(
+        live_trunk.len() + live_val_only.len(),
+        reqs.len(),
+        tot_slots,
+        n_scalars,
+    );
     let mut sc = [0f32; N_SCALARS];
     // Per request a cache hit, or None: its row is in the batch (`keys`
     // parallel to the rows: what to store it under).
@@ -3582,9 +3647,24 @@ fn prepare_batch_with_planes(
 
         for &i in &live_trunk {
             if lv {
-                push_lview_with(states[i], lv2, pad, &mut ps.act, &mut b.ridx, &mut b.rscal);
+                push_lview_with(
+                    states[i],
+                    lv2,
+                    pad,
+                    n_scalars,
+                    &mut ps.act,
+                    &mut b.ridx,
+                    &mut b.rscal,
+                );
             } else {
-                push_view_with(&states[i].view(), pad, &mut ps.act, &mut b.ridx, &mut b.rscal);
+                push_view_with(
+                    &states[i].view(),
+                    pad,
+                    n_scalars,
+                    &mut ps.act,
+                    &mut b.ridx,
+                    &mut b.rscal,
+                );
             }
             b.n1 += 1;
         }
@@ -3638,9 +3718,9 @@ fn prepare_batch_with_planes(
                             } else {
                                 None
                             };
-                            root_fp_with(r.root, lv, lv2, pre, &mut ps.root_act)
+                            root_fp_with(r.root, lv, lv2, n_scalars, pre, &mut ps.root_act)
                         });
-                    let k = t2_key(fp, &ps.act, &sc, &b.kids_flat[kid_start..]);
+                    let k = t2_key(fp, &ps.act, &sc[..n_scalars], &b.kids_flat[kid_start..]);
                     if let Some(h) = c.get(k, value_prior_tau) {
                         b.kids_flat.truncate(kid_start);
                         hits.push(Some(h));
@@ -3678,12 +3758,19 @@ fn prepare_batch_with_planes(
                                         &mut ps.root_act,
                                         &mut rsc,
                                     );
-                                    push_act(&ps.root_act, &rsc, pad, &mut b.ridx, &mut b.rscal);
+                                    push_act(
+                                        &ps.root_act,
+                                        &rsc[..n_scalars],
+                                        pad,
+                                        &mut b.ridx,
+                                        &mut b.rscal,
+                                    );
                                 } else {
                                     push_lview_with(
                                         r.root,
                                         lv2,
                                         pad,
+                                        n_scalars,
                                         &mut ps.root_act,
                                         &mut b.ridx,
                                         &mut b.rscal,
@@ -3693,6 +3780,7 @@ fn prepare_batch_with_planes(
                                 push_view_with(
                                     &r.root.view(),
                                     pad,
+                                    n_scalars,
                                     &mut ps.root_act,
                                     &mut b.ridx,
                                     &mut b.rscal,
@@ -3706,14 +3794,29 @@ fn prepare_batch_with_planes(
                 }
             };
             b.trunk.push(src);
-            push_act(&ps.act, &sc, pad, &mut b.nidx, &mut b.nscal);
+            push_act(&ps.act, &sc[..n_scalars], pad, &mut b.nidx, &mut b.nscal);
             b.kids_len.push((b.kids_flat.len() - kid_start) as u32);
         }
         for &i in &live_val_only {
             if lv {
-                push_lview_with(states[i], lv2, pad, &mut ps.act, &mut b.ridx, &mut b.rscal);
+                push_lview_with(
+                    states[i],
+                    lv2,
+                    pad,
+                    n_scalars,
+                    &mut ps.act,
+                    &mut b.ridx,
+                    &mut b.rscal,
+                );
             } else {
-                push_view_with(&states[i].view(), pad, &mut ps.act, &mut b.ridx, &mut b.rscal);
+                push_view_with(
+                    &states[i].view(),
+                    pad,
+                    n_scalars,
+                    &mut ps.act,
+                    &mut b.ridx,
+                    &mut b.rscal,
+                );
             }
             b.n1 += 1;
         }
@@ -3775,6 +3878,11 @@ impl OrtLatticeEval {
         self.sparse_planes
     }
 
+    /// Number of scalar inputs expected by this loaded model (`16` legacy, `22` multi-point).
+    pub fn n_scalars(&self) -> usize {
+        self.n_scalars
+    }
+
     /// Override lattice.json's tier-2 prior settings: `temp` divides the
     /// prior head's logits (infinite: uniform priors within each variable),
     /// `value_tau` > 0 takes the kids' values over it instead.
@@ -3801,6 +3909,7 @@ impl OrtLatticeEval {
             lview,
             lview_v2,
             sparse_planes,
+            n_scalars,
         } = parse_model_meta(dir)?;
         let plain_cfg = PlainSessionCfg {
             dir: dir.to_path_buf(),
@@ -3809,6 +3918,7 @@ impl OrtLatticeEval {
             c,
             gather,
             sparse_planes,
+            n_scalars,
             build_mu: Arc::new(Mutex::new(())),
         };
         let use_graphs = ep == "trt" && gather && cuda_graph_on();
@@ -3826,6 +3936,7 @@ impl OrtLatticeEval {
                     fp16,
                     c,
                     sparse_planes,
+                    n_scalars,
                     n_runners,
                     shared_hs.clone(),
                 )?;
@@ -3849,6 +3960,7 @@ impl OrtLatticeEval {
             lview,
             lview_v2,
             sparse_planes,
+            n_scalars,
             cache: T2Cache::from_env(),
         })
     }
@@ -3860,6 +3972,10 @@ impl OrtLatticeEval {
 }
 
 impl LatticeEval for OrtLatticeEval {
+    fn use_match_equity_wrapper(&self) -> bool {
+        self.n_scalars < N_SCALARS
+    }
+
     fn both(
         &self,
         reqs: &[ExpandReq],
@@ -3898,6 +4014,7 @@ impl LatticeEval for OrtLatticeEval {
             self.lview,
             self.lview_v2,
             self.sparse_planes,
+            self.n_scalars,
             self.value_prior_tau,
             cache.as_deref(),
         );
@@ -4014,10 +4131,12 @@ fn unpack(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env::temp_dir;
+    use std::fs::{create_dir_all, remove_dir_all, write as write_file};
     use std::hint::black_box;
     use std::iter::repeat_n;
     use std::mem::take;
-    use std::process;
+    use std::process::{self, id as process_id};
     use std::sync::atomic::Ordering::SeqCst;
     use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
     use std::sync::Barrier;
@@ -4113,6 +4232,7 @@ mod tests {
             kids_flat: (0..n2).flat_map(|_| 0..k as i32).collect(),
             kids_len: vec![k as u32; n2],
             slots: SLOTS,
+            n_scalars: N_SCALARS,
         };
         let mut scratch = RunScratch::default();
         // tier 1 alone (turn starts: trunk + value), by rows
@@ -4130,6 +4250,7 @@ mod tests {
                     kids_flat: Vec::new(),
                     kids_len: Vec::new(),
                     slots: SLOTS,
+                    n_scalars: N_SCALARS,
                 };
                 let t0 = Instant::now();
                 run_batch(&mut plain, None, c, gather, &b, &mut scratch).unwrap();
@@ -4238,6 +4359,7 @@ mod tests {
             kids_flat: (0..n2).flat_map(|_| 0..k as i32).collect(),
             kids_len: vec![k as u32; n2],
             slots: SLOTS,
+            n_scalars: N_SCALARS,
         };
         let shapes: Vec<(usize, usize, usize)> = vec![
             (0, 60, 27),
@@ -5618,6 +5740,7 @@ mod tests {
             lview: true,
             lview_v2: false,
             sparse_planes: DEFAULT_SPARSE_PLANES,
+            n_scalars: N_SCALARS_S16,
             cache: Some(Arc::new(T2Cache {
                 shards: (0..CACHE_SHARDS).map(|_| Mutex::default()).collect(),
                 cap: 1024,
@@ -5631,6 +5754,7 @@ mod tests {
             lview: true,
             lview_v2: true,
             sparse_planes: SPARSE_PLANES,
+            n_scalars: N_SCALARS,
             cache: Some(Arc::new(T2Cache {
                 shards: (0..CACHE_SHARDS).map(|_| Mutex::default()).collect(),
                 cap: 1024,
@@ -6908,6 +7032,7 @@ mod tests {
             c: 96,
             gather: true,
             sparse_planes: SPARSE_PLANES,
+            n_scalars: N_SCALARS,
             build_mu: Arc::new(Mutex::new(())),
         };
         let mut plain = PlainSessions::lazy(cfg);
@@ -7178,7 +7303,8 @@ mod tests {
         let fill_opt_job = |b: &mut Batch, w: usize, round: usize| {
             b.clear();
             b.slots = NET_SLOTS;
-            b.reserve_totals(0, rows_per_worker, rows_per_worker * 24);
+            b.n_scalars = N_SCALARS;
+            b.reserve_totals(0, rows_per_worker, rows_per_worker * 24, N_SCALARS);
             for r in 0..rows_per_worker {
                 let tr_i = (w * rows_per_worker + r + round * 3) % n_roots;
                 b.trunk.push(TrunkSrc::Given(trunks[tr_i].clone()));
@@ -7612,18 +7738,18 @@ mod tests {
     #[test]
     fn water_sparse_planes_25_vs_26_meta_padding_and_trt_cache_names() {
         // 1. TRT cache suffix isolation: 25-plane legacy keeps `.trt_cache`, 26-plane mandates `_p26.trt_cache`.
-        assert_eq!(trt_cache_name("tier1", 25), "tier1.trt_cache");
-        assert_eq!(trt_cache_name("tier2", 25), "tier2.trt_cache");
-        assert_eq!(trt_cache_name("tier1_cg", 25), "tier1_cg.trt_cache");
+        assert_eq!(trt_cache_name("tier1", 25, 16), "tier1.trt_cache");
+        assert_eq!(trt_cache_name("tier2", 25, 16), "tier2.trt_cache");
+        assert_eq!(trt_cache_name("tier1_cg", 25, 16), "tier1_cg.trt_cache");
         assert_eq!(
-            trt_cache_name("tier2_cg_u4096", 25),
+            trt_cache_name("tier2_cg_u4096", 25, 16),
             "tier2_cg_u4096.trt_cache"
         );
-        assert_eq!(trt_cache_name("tier1", 26), "tier1_p26.trt_cache");
-        assert_eq!(trt_cache_name("tier2", 26), "tier2_p26.trt_cache");
-        assert_eq!(trt_cache_name("tier1_cg", 26), "tier1_cg_p26.trt_cache");
+        assert_eq!(trt_cache_name("tier1", 26, 16), "tier1_p26.trt_cache");
+        assert_eq!(trt_cache_name("tier2", 26, 16), "tier2_p26.trt_cache");
+        assert_eq!(trt_cache_name("tier1_cg", 26, 16), "tier1_cg_p26.trt_cache");
         assert_eq!(
-            trt_cache_name("tier2_cg_u4096", 26),
+            trt_cache_name("tier2_cg_u4096", 26, 16),
             "tier2_cg_u4096_p26.trt_cache"
         );
 
@@ -7684,8 +7810,8 @@ mod tests {
         let s2 = StepState::begin(&MinionsState::with_map_and_bid(4, gy2, w2), 2);
         let states = [&s1, &s2];
 
-        let pb25 = prepare_batch_with_planes(&[], &states, &[], true, true, 25, 0.0, None);
-        let pb26 = prepare_batch_with_planes(&[], &states, &[], true, true, 26, 0.0, None);
+        let pb25 = prepare_batch_with_planes(&[], &states, &[], true, true, 25, N_SCALARS, 0.0, None);
+        let pb26 = prepare_batch_with_planes(&[], &states, &[], true, true, 26, N_SCALARS, 0.0, None);
 
         let pad25 = (25 * CELLS) as i32;
         let pad26 = (26 * CELLS) as i32;
@@ -7720,5 +7846,195 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn dynamic_n_scalars_16_vs_22_meta_trt_cache_profiles_stride_and_wrapper() {
+        // 1. TRT cache naming preserves `_p26.trt_cache` for 16-scalar models and isolates `_p26_s22.trt_cache` for 22-scalar models.
+        assert_eq!(trt_cache_name("tier1", 26, 16), "tier1_p26.trt_cache");
+        assert_eq!(trt_cache_name("tier1_cg", 26, 16), "tier1_cg_p26.trt_cache");
+        assert_eq!(
+            trt_cache_name("tier2_cg_u4096", 26, 16),
+            "tier2_cg_u4096_p26.trt_cache"
+        );
+        assert_eq!(trt_cache_name("tier1", 26, 22), "tier1_p26_s22.trt_cache");
+        assert_eq!(
+            trt_cache_name("tier1_cg", 26, 22),
+            "tier1_cg_p26_s22.trt_cache"
+        );
+        assert_eq!(
+            trt_cache_name("tier2_cg_u4096", 26, 22),
+            "tier2_cg_u4096_p26_s22.trt_cache"
+        );
+        assert_eq!(trt_cache_name("tier1", 25, 22), "tier1_s22.trt_cache");
+
+        // 2. TensorRT profile strings carry the exact dynamic scalar width.
+        assert_eq!(
+            tier1_profile_str(128, 16),
+            format!("ridx:128x{MAX_ACTIVE},rscal:128x16")
+        );
+        assert_eq!(
+            tier1_profile_str(128, 22),
+            format!("ridx:128x{MAX_ACTIVE},rscal:128x22")
+        );
+        assert_eq!(
+            tier2_profile_str(64, 512, 32, 128, true, 16),
+            format!("hs:32x128x{MAPN}x{MAPN},hidx:64,nidx:64x{MAX_ACTIVE},nscal:64x16,kid:512")
+        );
+        assert_eq!(
+            tier2_profile_str(64, 512, 32, 128, true, 22),
+            format!("hs:32x128x{MAPN}x{MAPN},hidx:64,nidx:64x{MAX_ACTIVE},nscal:64x22,kid:512")
+        );
+
+        // 3. `parse_model_meta` defaults n_scalars to 16, parses 22 from lattice.json or meta.json, and rejects unsupported values.
+        let tmp = temp_dir().join(format!(
+            "lattice_ort_n_scalars_test_{}",
+            process_id()
+        ));
+        let _ = remove_dir_all(&tmp);
+        let d_def = tmp.join("def16");
+        let d_lat22 = tmp.join("lat22");
+        let d_meta22 = tmp.join("meta22");
+        let d_bad = tmp.join("bad17");
+        for d in [&d_def, &d_lat22, &d_meta22, &d_bad] {
+            create_dir_all(d).unwrap();
+        }
+        write_file(
+            d_def.join("lattice.json"),
+            r#"{"c_trunk":128,"trunk_gather":true,"lview":true,"lview_v2":true,"sparse_planes":26}"#,
+        )
+        .unwrap();
+        write_file(
+            d_lat22.join("lattice.json"),
+            r#"{"c_trunk":128,"trunk_gather":true,"lview":true,"lview_v2":true,"sparse_planes":26,"n_scalars":22}"#,
+        )
+        .unwrap();
+        write_file(
+            d_meta22.join("lattice.json"),
+            r#"{"c_trunk":128,"trunk_gather":true,"lview":true,"lview_v2":true,"sparse_planes":26}"#,
+        )
+        .unwrap();
+        write_file(d_meta22.join("meta.json"), r#"{"n_scalars":22}"#).unwrap();
+        write_file(
+            d_bad.join("lattice.json"),
+            r#"{"c_trunk":128,"n_scalars":17}"#,
+        )
+        .unwrap();
+
+        assert_eq!(parse_model_meta(&d_def).unwrap().n_scalars, N_SCALARS_S16);
+        assert_eq!(parse_model_meta(&d_lat22).unwrap().n_scalars, N_SCALARS);
+        assert_eq!(parse_model_meta(&d_meta22).unwrap().n_scalars, N_SCALARS);
+        assert!(parse_model_meta(&d_bad).is_err());
+        let _ = remove_dir_all(&tmp);
+
+        // 4. `use_match_equity_wrapper()` is `true` for 16-scalar models and `false` for 22-scalar models.
+        let eval_s16 = OrtLatticeEval {
+            queue: Arc::new(Queue::default()),
+            runners: Vec::new(),
+            value_prior_tau: 0.0,
+            prior_temp: 1.0,
+            lview: true,
+            lview_v2: true,
+            sparse_planes: SPARSE_PLANES,
+            n_scalars: N_SCALARS_S16,
+            cache: None,
+        };
+        let eval_s22 = OrtLatticeEval {
+            queue: Arc::new(Queue::default()),
+            runners: Vec::new(),
+            value_prior_tau: 0.0,
+            prior_temp: 1.0,
+            lview: true,
+            lview_v2: true,
+            sparse_planes: SPARSE_PLANES,
+            n_scalars: N_SCALARS,
+            cache: None,
+        };
+        assert_eq!(eval_s16.n_scalars(), N_SCALARS_S16);
+        assert_eq!(eval_s22.n_scalars(), N_SCALARS);
+        assert!(eval_s16.use_match_equity_wrapper());
+        assert!(!eval_s22.use_match_equity_wrapper());
+
+        // 5. Tight scalar packing + merge_jobs + t2_key isolation for n_scalars = 16 vs 22.
+        let mut ms1 = MinionsState::with_bid(3).with_points_to_win(2);
+        ms1.scores = [1, 0];
+        let mut ms2 = MinionsState::with_bid(3).with_points_to_win(2);
+        ms2.scores = [0, 1];
+        let st1 = StepState::begin(&ms1, 1);
+        let st2 = StepState::begin(&ms2, 2);
+        let reqs = [
+            ExpandReq {
+                root: &st1,
+                node: &st1,
+                slots: &[(0, 0)],
+                trunk: None,
+            },
+            ExpandReq {
+                root: &st2,
+                node: &st2,
+                slots: &[(0, 0)],
+                trunk: None,
+            },
+        ];
+        let states = [&st1, &st2];
+        let pb16 = prepare_batch_with_planes(
+            &reqs,
+            &states,
+            &[true, false],
+            true,
+            true,
+            SPARSE_PLANES,
+            N_SCALARS_S16,
+            0.0,
+            None,
+        );
+        let pb22 = prepare_batch_with_planes(
+            &reqs,
+            &states,
+            &[true, false],
+            true,
+            true,
+            SPARSE_PLANES,
+            N_SCALARS,
+            0.0,
+            None,
+        );
+        assert_eq!(pb16.batch.rscal.len(), pb16.batch.n1 * N_SCALARS_S16);
+        assert_eq!(pb16.batch.nscal.len(), pb16.batch.n2() * N_SCALARS_S16);
+        assert_eq!(pb22.batch.rscal.len(), pb22.batch.n1 * N_SCALARS);
+        assert_eq!(pb22.batch.nscal.len(), pb22.batch.n2() * N_SCALARS);
+
+        // Verify exact prefix equality and multi-point tail values on row 0 ([1,0], ptw=2 -> pts_left_me=1/3, opp=2/3).
+        assert_eq!(
+            &pb16.batch.rscal[..N_SCALARS_S16],
+            &pb22.batch.rscal[..N_SCALARS_S16]
+        );
+        assert!((pb22.batch.rscal[17] - (1.0 / 3.0)).abs() < 1e-6);
+        assert!((pb22.batch.rscal[18] - (2.0 / 3.0)).abs() < 1e-6);
+
+        // Verify merge_jobs preserves 16-scalar stride cleanly across trunk + value-only partition!
+        let (tx, _rx) = ReplySlot::new();
+        let mut jobs = vec![Job {
+            batch: pb16.batch,
+            out: pb16.out,
+            tx,
+        }];
+        let mut sizes = Vec::new();
+        let mut txs = Vec::new();
+        let mut recycled = Vec::new();
+        let mut all = Batch::default();
+        merge_jobs(&mut jobs, &mut sizes, &mut txs, &mut recycled, &mut all);
+        assert_eq!(all.stride_scalars(), N_SCALARS_S16);
+        assert_eq!(all.rscal.len(), all.n1 * N_SCALARS_S16);
+        assert_eq!(all.nscal.len(), all.n2() * N_SCALARS_S16);
+
+        // Verify root_fp_with ignores sc[16..22] for 16-scalar nets and distinguishes them for 22-scalar nets!
+        let mut act = Vec::new();
+        let fp16_a = root_fp_with(&st1, true, true, N_SCALARS_S16, None, &mut act);
+        let fp16_b = root_fp_with(&st2, true, true, N_SCALARS_S16, None, &mut act);
+        let fp22_a = root_fp_with(&st1, true, true, N_SCALARS, None, &mut act);
+        let fp22_b = root_fp_with(&st2, true, true, N_SCALARS, None, &mut act);
+        assert_eq!(fp16_a, fp16_b, "16-scalar cache key must ignore score-only diffs");
+        assert_ne!(fp22_a, fp22_b, "22-scalar cache key must distinguish score diffs");
     }
 }

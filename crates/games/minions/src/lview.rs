@@ -36,7 +36,7 @@
 use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
 use crate::game::{byte_mask, MinionsState, MAX_TURNS};
 use crate::map::NUM_CELLS;
-use crate::steps::{Stage, StepState, MAX_ACTIVE, N_SCALARS};
+use crate::steps::{write_mp_scalars, Stage, StepState, MAX_ACTIVE, N_SCALARS};
 use crate::turn::{
     TurnSpec, MOVE_DEST, NO_MOVE, N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
 };
@@ -493,6 +493,7 @@ fn scalars_with_board<const V2: bool>(
         }
     }
     sc[12] = f32::from(base.turns_left().min(MAX_TURNS)) / f32::from(MAX_TURNS);
+    write_mp_scalars(base, sc);
     if V2 {
         match board {
             Some((board_nw, base_my_bb, base_opp_bb, base_my_necro, base_opp_necro, false)) => {
@@ -876,6 +877,7 @@ fn post_only_scalars<const V2: bool>(
         }
     }
     sc[12] = f32::from(s.base.turns_left().min(MAX_TURNS)) / f32::from(MAX_TURNS);
+    write_mp_scalars(&s.base, sc);
     if V2 {
         let mut nw = [i32::from(p.money[0]), i32::from(p.money[1])];
         for side in 0..2 {
@@ -1096,6 +1098,7 @@ mod tests {
             }
         }
         sc[12] = f32::from(s.base.turns_left().min(MAX_TURNS)) / f32::from(MAX_TURNS);
+        write_mp_scalars(&s.base, &mut sc);
         if let (Stage::Spawns, Some(p)) = (s.stage, s.post.as_ref()) {
             sc[0] = f32::from(p.money[0]) / 10.0;
             sc[1] = f32::from(p.money[1]) / 10.0;
@@ -1474,6 +1477,7 @@ mod tests {
             }
         }
         sc[12] = f32::from(base.turns_left().min(MAX_TURNS)) / f32::from(MAX_TURNS);
+        write_mp_scalars(base, sc);
         if v2 {
             let mut nw = [i32::from(money[0]), i32::from(money[1])];
             for side in 0..2 {
@@ -1586,6 +1590,7 @@ mod tests {
                 0.0
             };
         }
+        write_mp_scalars(&s.base, sc);
     }
 
     fn ref_node_features_ver(
@@ -2091,6 +2096,115 @@ mod tests {
                     break;
                 }
                 st = st.child(opts[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn mp_scalars_match_across_view_lview_and_post_only_scalars() {
+        let cases: &[(u8, [u8; 2], bool)] = &[
+            (1, [0, 0], true),
+            (1, [0, 0], false),
+            (2, [0, 0], true),
+            (2, [0, 1], false),
+            (2, [1, 0], true),
+            (3, [1, 2], false),
+            (3, [2, 0], true),
+        ];
+        for &(ptw, scores, spawn_locked) in cases {
+            let mut ms = MinionsState::with_bid(6).with_points_to_win(ptw);
+            ms.turn = if spawn_locked { 0 } else { 2 };
+            ms.spawn_locked = spawn_locked;
+            ms.scores = scores;
+            let st0 = StepState::begin(&ms, 77);
+
+            let me = ptw.saturating_sub(scores[0]);
+            let opp = ptw.saturating_sub(scores[1]);
+            let want_mp: [f32; 6] = [
+                u8::from(spawn_locked) as f32,
+                f32::from(me) / 3.0,
+                f32::from(opp) / 3.0,
+                (f32::from(opp) - f32::from(me)) / 3.0,
+                u8::from(me > 1) as f32,
+                u8::from(opp > 1) as f32,
+            ];
+
+            let bits6 = |sc: &[f32; N_SCALARS]| -> [u32; 6] {
+                [
+                    sc[16].to_bits(),
+                    sc[17].to_bits(),
+                    sc[18].to_bits(),
+                    sc[19].to_bits(),
+                    sc[20].to_bits(),
+                    sc[21].to_bits(),
+                ]
+            };
+
+            // 1. Direct write_mp_scalars helper
+            let mut sc_direct = [999.0f32; N_SCALARS];
+            write_mp_scalars(&st0.base, &mut sc_direct);
+            assert_eq!(bits6(&sc_direct), want_mp.map(f32::to_bits));
+
+            // 2. View::features, node_features (V1), node_features_v2, node_features_with_base, node_scalars_v2
+            let mut act = Vec::new();
+            let mut sc_view = [999.0f32; N_SCALARS];
+            st0.view().features(&mut act, &mut sc_view);
+            assert_eq!(bits6(&sc_view), want_mp.map(f32::to_bits));
+
+            let mut sc_v1 = [999.0f32; N_SCALARS];
+            node_features(&st0, &mut act, &mut sc_v1);
+            assert_eq!(bits6(&sc_v1), want_mp.map(f32::to_bits));
+
+            let mut sc_v2 = [999.0f32; N_SCALARS];
+            node_features_v2(&st0, &mut act, &mut sc_v2);
+            assert_eq!(bits6(&sc_v2), want_mp.map(f32::to_bits));
+
+            let pre = precompute_base(&st0.base, true);
+            let mut sc_pre = [999.0f32; N_SCALARS];
+            node_features_with_base(&st0, &pre, true, &mut act, &mut sc_pre);
+            assert_eq!(bits6(&sc_pre), want_mp.map(f32::to_bits));
+
+            // 3. Advance to Stage::Spawns (when not spawn_locked) and verify post_only_scalars
+            //    overwrites pre-filled poison scratch in sc[16..22] and matches View::features + ref.
+            if !spawn_locked {
+                let mut sp = st0.clone();
+                while sp.stage != Stage::Spawns {
+                    let opts = sp.options();
+                    sp = sp.child(opts[0]);
+                }
+                assert!(sp.post.is_some());
+
+                let mut sc_sp_v1 = [999.0f32; N_SCALARS];
+                let mut sc_sp_v2 = [999.0f32; N_SCALARS];
+                let mut sc_sp_pre = [999.0f32; N_SCALARS];
+                let mut sc_sp_only = [999.0f32; N_SCALARS];
+                let mut sc_sp_view = [999.0f32; N_SCALARS];
+                let mut sc_sp_ref = [999.0f32; N_SCALARS];
+
+                node_features(&sp, &mut act, &mut sc_sp_v1);
+                node_features_v2(&sp, &mut act, &mut sc_sp_v2);
+                node_features_with_base(&sp, &pre, true, &mut act, &mut sc_sp_pre);
+                node_scalars_v2(&sp, &mut sc_sp_only);
+                sp.view().features(&mut act, &mut sc_sp_view);
+                ref_node_features_ver(&sp, true, &mut act, &mut sc_sp_ref);
+
+                for (name, got) in [
+                    ("sp_v1", sc_sp_v1),
+                    ("sp_v2", sc_sp_v2),
+                    ("sp_pre", sc_sp_pre),
+                    ("sp_only", sc_sp_only),
+                    ("sp_view", sc_sp_view),
+                    ("sp_ref", sc_sp_ref),
+                ] {
+                    assert_eq!(
+                        bits6(&got),
+                        want_mp.map(f32::to_bits),
+                        "{name} mismatch for ptw={ptw} scores={scores:?}"
+                    );
+                }
+                assert_eq!(sc_sp_v2.map(f32::to_bits), sc_sp_ref.map(f32::to_bits));
+                assert_eq!(sc_sp_pre.map(f32::to_bits), sc_sp_ref.map(f32::to_bits));
+                assert_eq!(sc_sp_only.map(f32::to_bits), sc_sp_ref.map(f32::to_bits));
             }
         }
     }

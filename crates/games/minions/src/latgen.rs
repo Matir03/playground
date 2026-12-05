@@ -49,7 +49,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Result};
 use foldhash::quality::FixedState;
 use playground_core::Game;
 use rand::seq::SliceRandom;
@@ -73,10 +73,10 @@ use crate::lview::{decl_features_ver, decl_state, net_slot, node_features_ver, p
 use crate::map::{
     generate_random_map, pick_standard_map, DEFAULT_GRAVEYARD_BB, NUM_CELLS, STANDARD_MAPS,
 };
-use crate::steps::{Stage, StepState, View, MAX_ACTIVE, N_SCALARS};
+use crate::steps::{Stage, StepState, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16};
 use crate::stepsp::{
     encode_record, even_bid_target, outcome_code, with_money_bid, EVEN_BID_MAX, OUTCOME_AT,
-    REC_BYTES, VERSION,
+    REC_BYTES, REC_BYTES_S16, VERSION,
 };
 use crate::t2route;
 use crate::tier1::{edge_v, Need1, T1Params, Tier1, Visit};
@@ -90,8 +90,47 @@ pub const HANDICAP_MEAN: f64 = 3.5;
 /// artefact (the steps-format export), the nets price money at ~0.09 value
 /// per dollar, so a std of 3 mostly made lopsided games. Back to 1.
 pub const HANDICAP_STD: f64 = 1.0;
-pub const T2_REC_BYTES: usize = 16 + 4 * crate::steps::MAX_ACTIVE + 8 * crate::steps::N_SCALARS; // 528 at 7x7
+pub const T2_REC_BYTES_S16: usize = 16 + 4 * MAX_ACTIVE + 8 * N_SCALARS_S16; // 528 at 7x7
+pub const T2_REC_BYTES: usize = 16 + 4 * MAX_ACTIVE + 8 * N_SCALARS; // 576 at 7x7
 pub const T2_KID_BYTES: usize = 12;
+
+/// Parse a `--mp-probs` / `--ptw-mix` specification (`"1:0.5,2:0.35,3:0.15"`) into
+/// positive-weight `(points_to_win, weight)` pairs.
+pub fn parse_mp_probs(spec: &str) -> Result<Vec<(u8, f64)>> {
+    let mut out = Vec::new();
+    let mut total = 0.0f64;
+    for raw in spec.split(',') {
+        let part = raw.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (ptw_s, w_s) = part
+            .split_once(':')
+            .ok_or_else(|| anyhow!("invalid --mp-probs entry '{part}' (expected ptw:weight)"))?;
+        let ptw: u8 = ptw_s
+            .trim()
+            .parse()
+            .map_err(|_| anyhow!("invalid points_to_win '{ptw_s}' in --mp-probs"))?;
+        ensure!(ptw >= 1, "--mp-probs points_to_win must be >= 1, got {ptw}");
+        let w: f64 = w_s
+            .trim()
+            .parse()
+            .map_err(|_| anyhow!("invalid weight '{w_s}' in --mp-probs"))?;
+        ensure!(
+            w.is_finite() && w >= 0.0,
+            "--mp-probs weight must be finite and >= 0, got {w}"
+        );
+        if w > 0.0 {
+            out.push((ptw, w));
+            total += w;
+        }
+    }
+    ensure!(
+        !out.is_empty() && total > 0.0,
+        "--mp-probs '{spec}' must contain at least one positive weight"
+    );
+    Ok(out)
+}
 
 /// Widenings in flight per game now: `LATTICE_FLIP_WHAT=inflight` uses `LATTICE_INFLIGHT2` in arm 1 (in-process A/B).
 fn inflight_now(base: usize) -> usize {
@@ -158,8 +197,13 @@ pub struct GenConfig {
     /// anchored to `turns_left <= MAX_TURNS - decided_min_turn` so it stays cap-invariant at cap 30/40/50).
     pub decided_min_turn: u32,
     /// Adjudication turn cap for newly generated games (`0` = no turn cap / unlimited; default `MAX_TURNS = 30`).
-    /// Opening-invariant: stamped as `real.turn + turn_cap` once the opening completes (never re-stamped on carried/pool games).
+    /// Opening-invariant: stamped as `real.turn + turn_cap * points_to_win` once the opening completes (never re-stamped on carried/pool games).
     pub turn_cap: u16,
+    /// Match target points for newly generated games (`>= 1`, default `1`).
+    pub points_to_win: u8,
+    /// Optional mixture `(points_to_win, weight)` sampled per newly generated game
+    /// (overrides `points_to_win` when non-empty).
+    pub mp_probs: Vec<(u8, f64)>,
     /// Minimum completed child visits (`done_n >= n`) to include a root child in `is_decided_turn`'s
     /// `q_best - q_p75` spread check, requiring at least 2 verified children (`0` = legacy all children).
     pub decided_min_child_visits: u32,
@@ -889,16 +933,17 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<CarryoverL
         path.display()
     );
     let meta = CarryoverMeta::from_flags(b[10])?;
-    let drop_lv = meta.lview != expected.lview
-        || meta.lview_v2 != expected.lview_v2
-        || meta.t1_final != expected.t1_final;
-    let drop_final = meta.t1_final != expected.t1_final;
     let rec_bytes = u32::from_le_bytes(b[12..16].try_into().unwrap()) as usize;
     ensure!(
-        rec_bytes == REC_BYTES,
-        "{}: carryover rec_bytes {rec_bytes} != expected {REC_BYTES}",
+        rec_bytes == REC_BYTES || rec_bytes == REC_BYTES_S16,
+        "{}: carryover rec_bytes {rec_bytes} != expected {REC_BYTES} (or legacy {REC_BYTES_S16})",
         path.display()
     );
+    let drop_lv = meta.lview != expected.lview
+        || meta.lview_v2 != expected.lview_v2
+        || meta.t1_final != expected.t1_final
+        || rec_bytes != REC_BYTES;
+    let drop_final = meta.t1_final != expected.t1_final;
     let state_bytes = u32::from_le_bytes(b[16..20].try_into().unwrap()) as usize;
     ensure!(
         state_bytes == STATE_BYTES
@@ -1953,6 +1998,7 @@ fn terminal_winner_turn(
 /// (version 2) its searched value and static value for the turn start's
 /// mover (a turn start: its own, NaN) and its tier-1 prior (a turn start:
 /// 1), all f32, then the features.
+pub const E_REC_BYTES_S16: usize = 20 + MAX_ACTIVE * 2 + N_SCALARS_S16 * 4;
 pub const E_REC_BYTES: usize = 20 + MAX_ACTIVE * 2 + N_SCALARS * 4;
 pub const E_VERSION: u32 = 2;
 
@@ -1996,6 +2042,7 @@ const T2_SINK_TARGETS: u8 = 1;
 /// A `.old` side record (`--teacher-view`): the root and node in the old
 /// (steps) view, for a teacher net reading it: active counts, 2 pad bytes,
 /// then root and node features.
+pub const OLD_REC_BYTES_S16: usize = 4 + 2 * (MAX_ACTIVE * 2 + N_SCALARS_S16 * 4);
 pub const OLD_REC_BYTES: usize = 4 + 2 * (MAX_ACTIVE * 2 + N_SCALARS * 4);
 
 fn encode_t2(
@@ -2199,6 +2246,9 @@ struct Worker<'a> {
     glog: Option<GameLogs>,
     /// Whether the evaluating model uses `lview_v2` features.
     lview_v2: bool,
+    /// Whether the evaluating model needs the Wave 1 affine `match_equity` wrapper
+    /// (`true` for 16-scalar nets, `false` for native 22-scalar multi-point nets).
+    use_match_equity: bool,
     /// Buffered `lview` tier-1 root records `(encoded_bytes, mover)` by game `salt`, stamped with `outcome_code` + `z` at game end.
     lv_t1_pending: HashMap<u64, Vec<(Vec<u8>, u8)>>,
     /// [`GenConfig::t1_final`]: each game's searched turn starts (and visits), by the game's salt.
@@ -2406,6 +2456,26 @@ impl Worker<'_> {
         Ok(())
     }
 
+    /// Draw `points_to_win` for a new game from `cfg.mp_probs` (or `cfg.points_to_win`).
+    fn sample_points_to_win(&mut self) -> u8 {
+        if self.cfg.mp_probs.is_empty() {
+            return self.cfg.points_to_win.max(1);
+        }
+        let total: f64 = self.cfg.mp_probs.iter().map(|&(_, w)| w).sum();
+        let mut r = self.rng.gen::<f64>() * total;
+        for &(ptw, w) in &self.cfg.mp_probs {
+            if r < w {
+                return ptw.max(1);
+            }
+            r -= w;
+        }
+        self.cfg
+            .mp_probs
+            .last()
+            .map_or(self.cfg.points_to_win, |&(ptw, _)| ptw)
+            .max(1)
+    }
+
     /// A new game's start position with handicap `h`; with `random_start_parity`, half of them start at turn 1
     /// (the game one turn shorter), so turns left no longer tells which seat moves.
     fn start_state(&mut self, h: i16, salt: u64) -> StepState {
@@ -2431,20 +2501,25 @@ impl Worker<'_> {
             s.spawn_locked = false;
             s.prime_nw_hist();
         }
+        s.points_to_win = self.sample_points_to_win();
         // Start with `turn_cap = 0` during opening play so openings never prematurely adjudicate;
         // `stamp_opening_cap` stamps the real opening-invariant cap once the opening completes.
         s.turn_cap = 0;
         StepState::begin(&s, salt)
     }
 
-    /// Stamp the opening-invariant `turn_cap` (`0` = no cap; else `real.turn + cfg.turn_cap`)
+    /// Stamp the opening-invariant `turn_cap` (`0` = no cap; else `real.turn + cfg.turn_cap * points_to_win`)
     /// on a freshly opened position right before `EvenBid` / game search starts.
     fn stamp_opening_cap(&self, s: StepState) -> StepState {
         let mut real = s.real_base();
         real.turn_cap = if self.cfg.turn_cap == 0 {
             0
         } else {
-            real.turn.saturating_add(self.cfg.turn_cap)
+            real.turn.saturating_add(
+                self.cfg
+                    .turn_cap
+                    .saturating_mul(u16::from(real.points_to_win.max(1))),
+            )
         };
         StepState::begin(&real, s.salt)
     }
@@ -2701,7 +2776,10 @@ impl Worker<'_> {
         }
         real.turn = t as u16;
         real.spawn_locked = real.turn == 0;
-        real.turn_cap = self.cfg.turn_cap;
+        real.turn_cap = self
+            .cfg
+            .turn_cap
+            .saturating_mul(u16::from(real.points_to_win.max(1)));
         StepState::begin(&real, s.salt)
     }
 
@@ -2814,8 +2892,10 @@ impl Worker<'_> {
             }
             return Ok(self.search(s, None));
         }
+        let mut lat = Lattice::new(s)?;
+        lat.use_match_equity = self.use_match_equity;
         Ok(Task::Opening {
-            lat: Lattice::new(s)?,
+            lat,
             at: 0,
             left: k,
             v: 0.5,
@@ -2851,8 +2931,10 @@ impl Worker<'_> {
             let s = self.stamp_opening_cap(s);
             return Ok(Self::make_even_bid_task(&s));
         }
+        let mut lat = Lattice::new(s)?;
+        lat.use_match_equity = self.use_match_equity;
         Ok(Task::Opening {
-            lat: Lattice::new(s)?,
+            lat,
             at: 0,
             left: k,
             v: 0.5,
@@ -2933,11 +3015,15 @@ impl Worker<'_> {
         }
         let full_turn = self.pcr_draw_full(&s);
         let mut t1 = Tier1::new(s, self.t1_params());
+        t1.set_use_match_equity(self.use_match_equity);
         // A lattice with taken turns (`--t2-take`) would hide the turns the
         // played child had found from the new root, which does not inherit
         // its children: start afresh. (The rooted records' paths to the
         // played turn's sink under `--t2-take` are not checked yet.)
-        t1.nodes[0].lattice = lat.filter(|l| !l.taken_any());
+        t1.nodes[0].lattice = lat.filter(|l| !l.taken_any()).map(|mut l| {
+            l.use_match_equity = self.use_match_equity;
+            l
+        });
         Task::Search {
             t1,
             started: 0,
@@ -3002,6 +3088,7 @@ impl Worker<'_> {
                             return Ok(Next::Replace(vec![self.search(s, None)]));
                         }
                         *lat = Lattice::new(s)?;
+                        lat.use_match_equity = self.use_match_equity;
                         *at = 0;
                     }
                     Kind::Dead => *at = 0,
@@ -3550,6 +3637,7 @@ impl Worker<'_> {
                         }
                         let mut t1 = Tier1::new(start, self.cfg.t1.clone());
                         t1.nodes[0].lattice = Some(lat);
+                        t1.set_use_match_equity(self.use_match_equity);
                         t1.seed_root(&turns);
                         self.c.rank_passes.fetch_add(1, Relaxed);
                         next.push(Task::Search {
@@ -3601,6 +3689,7 @@ impl Worker<'_> {
     /// Build a fresh rooted lattice for `s` with all configured tier-2 search flags and optional cached `trunk`.
     fn make_rooted_lattice(&self, s: StepState, trunk: Option<Trunk>) -> Result<Lattice> {
         let mut lat = Lattice::new(s)?;
+        lat.use_match_equity = self.use_match_equity;
         lat.quick = self.cfg.t1.quick;
         lat.quick_stages = self.cfg.t1.quick_stages;
         lat.value_prior_tau = self.cfg.t1.t2_value_prior_tau;
@@ -3812,6 +3901,7 @@ impl Worker<'_> {
     /// The tier-2 phase: searches from the queue until it is empty or the
     /// deadline passes (searches already started finish).
     fn rooted_phase(&mut self, eval: &dyn LatticeEval) -> Result<()> {
+        self.use_match_equity = eval.use_match_equity_wrapper();
         let p = self.cfg.pipeline.max(1);
         let target_tasks = self.cfg.rooted_tasks.max(1);
         let mut groups: Vec<Group> = (0..p).map(|_| Group::default()).collect();
@@ -5859,6 +5949,7 @@ impl Worker<'_> {
     /// Play `n` openings at once (a game that ends inside its opening is
     /// replaced) and return their final positions.
     fn open_phase(&mut self, eval: &dyn LatticeEval, n: usize) -> Result<Vec<StepState>> {
+        self.use_match_equity = eval.use_match_equity_wrapper();
         self.collect = Some(Vec::with_capacity(n));
         let p = self.cfg.pipeline.max(1);
         let mut groups: Vec<Group> = (0..p).map(|_| Group::default()).collect();
@@ -5883,6 +5974,7 @@ impl Worker<'_> {
     }
 
     fn run(&mut self, eval: &dyn LatticeEval, stop: &AtomicBool) -> Result<()> {
+        self.use_match_equity = eval.use_match_equity_wrapper();
         // The games in groups that take turns: while one group's net call is
         // in flight, the worker advances the next group.
         let n = self.cfg.pipeline.max(1);
@@ -7071,6 +7163,7 @@ fn make_worker<'a>(
             .transpose()
             .expect("the explorer game logs"),
         lview_v2,
+        use_match_equity: true,
         lv_t1_pending: Default::default(),
         pending: Default::default(),
         carryover_in: None,
@@ -7101,6 +7194,21 @@ fn make_worker<'a>(
 }
 
 pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
+    ensure!(
+        cfg.points_to_win >= 1,
+        "lattice-gen: --points-to-win must be >= 1, got {}",
+        cfg.points_to_win
+    );
+    if !cfg.mp_probs.is_empty() {
+        let sum: f64 = cfg.mp_probs.iter().map(|&(_, w)| w).sum();
+        ensure!(
+            cfg.mp_probs
+                .iter()
+                .all(|&(ptw, w)| ptw >= 1 && w.is_finite() && w >= 0.0)
+                && sum > 0.0,
+            "lattice-gen: invalid --mp-probs distribution"
+        );
+    }
     ensure!(
         cfg.random_map_frac.is_finite() && (0.0..=1.0).contains(&cfg.random_map_frac),
         "lattice-gen: --random-map-frac must be in [0, 1], got {}",
@@ -8434,16 +8542,17 @@ mod tests {
     use super::{
         atomic_tmp_path, build_var_pool, decided_turn_ok, effective_temp1_dir1, encode_turn_lv,
         generate, is_decided_turn, load_carryover, load_mvar, load_pool, make_worker, outcome_z,
-        pick_root_child, played_turns, req_is_t1, rooted_phase, save_carryover, save_mvar,
-        save_pool, select_stage_balanced, t1_batch_should_send, t1_quota_progress,
+        parse_mp_probs, pick_root_child, played_turns, req_is_t1, rooted_phase, save_carryover,
+        save_mvar, save_pool, select_stage_balanced, t1_batch_should_send, t1_quota_progress,
         terminal_winner_turn, var_early_mult_at, var_pool_quotas, CarriedGame, CarryoverMeta,
         DecidedState, GenConfig, GenCounters, Next, Req, RootedGroup, RootedPool, Task,
         VarPoolConfig, VarRec, Worker, CARRYOVER_MAGIC, CARRYOVER_VERSION, E_REC_BYTES,
-        HANDICAP_MEAN, MVAR_MAGIC, T2_KID_BYTES, T2_REC_BYTES, VAR_SRC_CHOSEN, VAR_SRC_T1,
-        VAR_SRC_T2,
+        E_REC_BYTES_S16, HANDICAP_MEAN, MVAR_MAGIC, OLD_REC_BYTES, OLD_REC_BYTES_S16, T2_KID_BYTES,
+        T2_REC_BYTES, T2_REC_BYTES_S16, VAR_SRC_CHOSEN, VAR_SRC_T1, VAR_SRC_T2,
     };
     use crate::game::{
         Minions, MinionsState, LEGACY_STATE_BYTES, MAX_TURNS, STATE_BYTES, STATE_BYTES_V2,
+        STATE_BYTES_V3,
     };
     use crate::lattice::tests::HashLatticeEval;
     use crate::lattice::{
@@ -8463,6 +8572,7 @@ mod tests {
     use crate::steps::{Stage, StepState, MAX_ACTIVE, N_SCALARS};
     use crate::stepsp::{
         lattice_even_bid, outcome_code, with_money_bid, EVEN_BID_MAX, OUTCOME_AT, REC_BYTES,
+        REC_BYTES_S16,
     };
     use crate::tier1::{T1Params, Tier1};
     use crate::units::{Unit, NUM_UNITS};
@@ -8530,6 +8640,8 @@ mod tests {
             decided_skip_rooted: false,
             decided_min_turn: 0,
             turn_cap: MAX_TURNS,
+            points_to_win: 1,
+            mp_probs: Vec::new(),
             decided_min_child_visits: 0,
             decided_skip_quota: false,
             t1_early_n1: 0,
@@ -13092,5 +13204,106 @@ mod tests {
             Some(1),
             "root Necro kill must log real winner=1, not 0"
         );
+    }
+
+    #[test]
+    fn load_carryover_accepts_legacy_s16_and_drops_lv_pending() {
+        // Verify all S16 vs S22 record byte deltas are exact (+24B single-feat, +48B dual-feat).
+        assert_eq!(REC_BYTES - REC_BYTES_S16, 24);
+        assert_eq!(E_REC_BYTES - E_REC_BYTES_S16, 24);
+        assert_eq!(T2_REC_BYTES - T2_REC_BYTES_S16, 48);
+        assert_eq!(OLD_REC_BYTES - OLD_REC_BYTES_S16, 48);
+
+        let dir = tempdir().unwrap();
+        let co_path = dir.path().join("carryover_s16.bin");
+
+        let mut real = MinionsState::with_bid(3).with_turn_cap(40);
+        real.turn = 4;
+        real.spawn_locked = false;
+        let enc_v4 = Minions::encode_state(&real);
+        // Legacy v3 payload (first STATE_BYTES_V3 bytes of v4) + legacy REC_BYTES_S16 pending records!
+        let enc_v3 = &enc_v4[..STATE_BYTES_V3];
+
+        let meta = CarryoverMeta {
+            lview: true,
+            lview_v2: true,
+            t1_final: false,
+        };
+        let mut raw = Vec::new();
+        raw.extend_from_slice(CARRYOVER_MAGIC);
+        raw.extend_from_slice(&CARRYOVER_VERSION.to_le_bytes());
+        raw.extend_from_slice(&(NUM_CELLS as u16).to_le_bytes());
+        raw.push(meta.to_flags());
+        raw.push(0u8);
+        raw.extend_from_slice(&(REC_BYTES_S16 as u32).to_le_bytes());
+        raw.extend_from_slice(&(STATE_BYTES_V3 as u32).to_le_bytes());
+        raw.extend_from_slice(&1u32.to_le_bytes()); // 1 game
+        // Game 0
+        raw.extend_from_slice(&0xCAFE_BEEFu64.to_le_bytes());
+        raw.extend_from_slice(&2u16.to_le_bytes());
+        raw.extend_from_slice(&0u16.to_le_bytes());
+        raw.extend_from_slice(enc_v3);
+        // 2 legacy 16-scalar lv_pending records
+        raw.extend_from_slice(&2u32.to_le_bytes());
+        for mover in [0u8, 1u8] {
+            raw.push(mover);
+            raw.extend_from_slice(&vec![0x5Au8; REC_BYTES_S16]);
+        }
+        // 1 final_pending record (must be preserved & upgraded to v4!)
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&123u32.to_le_bytes());
+        raw.extend_from_slice(enc_v3);
+        // 0 glog_turns bytes
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        fs_write(&co_path, &raw).unwrap();
+
+        let loaded = load_carryover(&co_path, meta)
+            .expect("legacy 16-scalar carryover must load cleanly with drop_lv=true");
+        assert_eq!(loaded.games.len(), 1);
+        assert_eq!(loaded.dropped_pending_records, 2);
+        let g = &loaded.games[0];
+        assert_eq!(g.salt, 0xCAFE_BEEF);
+        assert_eq!(g.gens_carried, 2);
+        assert_eq!(g.state.len(), STATE_BYTES);
+        assert!(g.lv_pending.is_empty(), "legacy S16 lv_pending must be dropped");
+        assert_eq!(g.final_pending.len(), 1);
+        assert_eq!(g.final_pending[0].0.len(), STATE_BYTES);
+        assert_eq!(g.final_pending[0].1, 123);
+        let dec = Minions::decode_state(&g.state).unwrap();
+        assert_eq!(dec.turn, 4);
+        assert_eq!(dec.turn_cap, 40);
+        assert_eq!(dec.points_to_win, 1);
+    }
+
+    #[test]
+    fn mp_probs_parsing_and_worker_ptw_turn_cap_scaling() {
+        let parsed = parse_mp_probs("1:0.5,2:0.35,3:0.15").unwrap();
+        assert_eq!(parsed, vec![(1, 0.5), (2, 0.35), (3, 0.15)]);
+        assert!(parse_mp_probs("0:1.0").is_err());
+        assert!(parse_mp_probs("1:-0.1,2:1.0").is_err());
+        assert!(parse_mp_probs("1:0.0,2:0.0").is_err());
+        assert!(parse_mp_probs("not_a_mix").is_err());
+
+        let dir = tempdir().unwrap();
+        let t1_dir = dir.path().join("t1");
+        let t2_dir = dir.path().join("t2");
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
+        let mut cfg = base_cfg(dir.path().to_path_buf());
+        cfg.turn_cap = 30;
+        cfg.mp_probs = parsed;
+        let c = GenCounters::default();
+        let mut wk = make_worker(&cfg, 3, true, 0, &t1_dir, &t2_dir, &c);
+        let mut counts = [0usize; 4];
+        for i in 0..300u64 {
+            let st = wk.start_state(3, i + 1);
+            let ptw = st.base.points_to_win;
+            assert!((1..=3).contains(&ptw));
+            counts[ptw as usize] += 1;
+            let capped = wk.stamp_opening_cap(st);
+            let real = capped.real_base();
+            assert_eq!(real.turn_cap, real.turn + 30 * u16::from(ptw));
+        }
+        assert!(counts[1] > 80 && counts[2] > 50 && counts[3] > 15, "counts={counts:?}");
     }
 }

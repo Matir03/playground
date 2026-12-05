@@ -43,11 +43,12 @@ use crate::lattice::{ExpandReq, Kind, Lattice, LatticeEval, Need};
 use crate::lattice_ui::{board_hex, turn_label_node};
 use crate::map::{generate_random_map, StandardMap, DEFAULT_GRAVEYARD_BB, STANDARD_MAPS};
 use crate::selfplay::random_opening_on_map;
-use crate::steps::{Stage, StepState, View, MAX_ACTIVE, N_SCALARS};
+use crate::steps::{Stage, StepState, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16};
 use crate::tier1::T1Params;
 use crate::turn::{realize, TurnSpec};
 
-pub const REC_BYTES: usize = 16 + 2 * crate::steps::MAX_ACTIVE + 4 * crate::steps::N_SCALARS; // 272 at 7x7
+pub const REC_BYTES_S16: usize = 16 + 2 * MAX_ACTIVE + 4 * N_SCALARS_S16; // 272 at 7x7
+pub const REC_BYTES: usize = 16 + 2 * MAX_ACTIVE + 4 * N_SCALARS; // 296 at 7x7
 static DEAD_SHOWN: AtomicU64 = AtomicU64::new(0);
 pub const VERSION: u32 = 1;
 
@@ -1117,6 +1118,7 @@ pub fn sampled_opening_on_map(
         );
         for _ in 0..n {
             let mut lat = Lattice::new(s.clone())?;
+            lat.use_match_equity = eval.use_match_equity_wrapper();
             if lat.terminal.is_some() {
                 continue 'again;
             }
@@ -2349,7 +2351,8 @@ fn plan_pair_maps(
 }
 
 #[inline]
-fn stamp_opening_turn_cap(mut s: MinionsState, turn_cap: u16) -> MinionsState {
+fn stamp_opening_turn_cap(mut s: MinionsState, turn_cap: u16, points_to_win: u8) -> MinionsState {
+    s.points_to_win = points_to_win.max(1);
     s.turn_cap = if turn_cap == 0 {
         0
     } else {
@@ -2367,13 +2370,14 @@ fn build_match_start(
     opening_max: u32,
     opening_decay: f32,
     turn_cap: u16,
+    points_to_win: u8,
     map_spec: PairMapSpec,
     fixed: Option<&[MinionsState]>,
     i: usize,
     rng: &mut ChaCha8Rng,
 ) -> (MatchStart, u64, String) {
     if let Some(fixed) = fixed {
-        let s = stamp_opening_turn_cap(fixed[i % fixed.len()].clone(), turn_cap);
+        let s = stamp_opening_turn_cap(fixed[i % fixed.len()].clone(), turn_cap, points_to_win);
         let label = map_label_for_state(&s);
         return (MatchStart::State(s), rng.gen(), label);
     }
@@ -2399,10 +2403,10 @@ fn build_match_start(
             }
             None => short_opening_on_map(opening_turns, handicap, gy, water, rng),
         };
-        MatchStart::State(stamp_opening_turn_cap(s, turn_cap))
+        MatchStart::State(stamp_opening_turn_cap(s, turn_cap, points_to_win))
     } else if opening_max != 0 {
         let s = random_opening_on_map(opening_max, opening_decay, gy, water, rng).0;
-        MatchStart::State(stamp_opening_turn_cap(s, turn_cap))
+        MatchStart::State(stamp_opening_turn_cap(s, turn_cap, points_to_win))
     } else {
         MatchStart::BidOnMap {
             graveyards: gy,
@@ -2421,6 +2425,7 @@ fn resolve_match_start(
     opening_turns: u32,
     even_bid_on: bool,
     turn_cap: u16,
+    points_to_win: u8,
     jitter: i16,
     unpaired: bool,
     a_first: bool,
@@ -2485,7 +2490,9 @@ fn resolve_match_start(
             } else {
                 compute_bid()?
             };
-            Ok(MinionsState::with_map_and_bid(x, *graveyards, *water).with_turn_cap(turn_cap))
+            Ok(MinionsState::with_map_and_bid(x, *graveyards, *water)
+                .with_turn_cap(turn_cap)
+                .with_points_to_win(points_to_win))
         }
     }
 }
@@ -2505,12 +2512,17 @@ pub fn play_match(
     opening_max: u32,
     opening_decay: f32,
     turn_cap: u16,
+    points_to_win: u8,
     random_maps: bool,
     water_maps: bool,
     std_map_frac: f64,
     seed: u64,
     threads: usize,
 ) -> Result<(f64, [u32; 3])> {
+    ensure!(
+        points_to_win >= 1,
+        "steps-match: --points-to-win must be >= 1, got {points_to_win}"
+    );
     ensure!(
         std_map_frac.is_finite() && (0.0..=1.0).contains(&std_map_frac),
         "steps-match: --std-map-frac must be in [0, 1], got {std_map_frac}"
@@ -2547,6 +2559,7 @@ pub fn play_match(
                 opening_max,
                 opening_decay,
                 turn_cap,
+                points_to_win,
                 plan1[i],
                 fixed,
                 i,
@@ -2570,6 +2583,7 @@ pub fn play_match(
                     opening_max,
                     opening_decay,
                     turn_cap,
+                    points_to_win,
                     plan2[i],
                     fixed,
                     pairs + i,
@@ -2591,6 +2605,7 @@ pub fn play_match(
     // Per pair: `[a_first=true outcome, a_first=false outcome]`.
     let pair_outcomes: Mutex<Vec<[Option<Outcome>; 2]>> = Mutex::new(vec![[None, None]; pairs]);
     let err: Mutex<Option<Error>> = Mutex::new(None);
+    let max_turns = 200usize * usize::from(points_to_win.max(1));
     let run_game = |i: usize, a_first: bool| -> Result<Outcome> {
         let (start, salt, map_label) = if unpaired && !a_first {
             &starts2[i]
@@ -2605,6 +2620,7 @@ pub fn play_match(
             opening_turns,
             even_bid_on,
             turn_cap,
+            points_to_win,
             jitters[i],
             unpaired,
             a_first,
@@ -2613,7 +2629,7 @@ pub fn play_match(
         )?;
         let mut turns = 0;
         let mut log: Vec<Value> = Vec::new();
-        while !Minions::outcome(&real).is_terminal() && turns < 200 {
+        while !Minions::outcome(&real).is_terminal() && turns < max_turns {
             let a_moves = (real.side == 0) == a_first;
             let p = if a_moves { a } else { b };
             if match_logging() {
@@ -3371,6 +3387,7 @@ mod rmap_match_tests {
                     0, // opening_max == 0 -> Turn-0 bidding!
                     1.0,
                     MAX_TURNS,
+                    1,
                     PairMapSpec::Random { with_water: false },
                     None,
                     i,
@@ -3388,12 +3405,12 @@ mod rmap_match_tests {
                 let pair_slot = Mutex::new(None);
                 let bids_log = Mutex::new(Vec::new());
                 let g1 = resolve_match_start(
-                    &start, salt, &a, &b, 0, false, MAX_TURNS, 0, false, true, &pair_slot,
+                    &start, salt, &a, &b, 0, false, MAX_TURNS, 1, 0, false, true, &pair_slot,
                     &bids_log,
                 )
                 .unwrap();
                 let g2 = resolve_match_start(
-                    &start, salt, &a, &b, 0, false, MAX_TURNS, 0, false, false, &pair_slot,
+                    &start, salt, &a, &b, 0, false, MAX_TURNS, 1, 0, false, false, &pair_slot,
                     &bids_log,
                 )
                 .unwrap();
@@ -3434,6 +3451,7 @@ mod rmap_match_tests {
                 22,
                 1.0884,
                 MAX_TURNS,
+                1,
                 PairMapSpec::Random { with_water: false },
                 None,
                 i,
@@ -3449,11 +3467,11 @@ mod rmap_match_tests {
             let pair_slot = Mutex::new(None);
             let bids_log = Mutex::new(Vec::new());
             let g1 = resolve_match_start(
-                &start, salt, &a, &b, 2, true, MAX_TURNS, 0, false, true, &pair_slot, &bids_log,
+                &start, salt, &a, &b, 2, true, MAX_TURNS, 1, 0, false, true, &pair_slot, &bids_log,
             )
             .unwrap();
             let g2 = resolve_match_start(
-                &start, salt, &a, &b, 2, true, MAX_TURNS, 0, false, false, &pair_slot, &bids_log,
+                &start, salt, &a, &b, 2, true, MAX_TURNS, 1, 0, false, false, &pair_slot, &bids_log,
             )
             .unwrap();
             assert_eq!(g1, g2, "both games of pair {i} must start on identical map + bid");
@@ -3481,6 +3499,7 @@ mod rmap_match_tests {
                 0,
                 1.0,
                 MAX_TURNS,
+                1,
                 spec,
                 None,
                 i,
@@ -3496,11 +3515,11 @@ mod rmap_match_tests {
             let pair_slot = Mutex::new(None);
             let bids_log = Mutex::new(Vec::new());
             let g1 = resolve_match_start(
-                &start, salt, &a, &b, 0, false, MAX_TURNS, 0, false, true, &pair_slot, &bids_log,
+                &start, salt, &a, &b, 0, false, MAX_TURNS, 1, 0, false, true, &pair_slot, &bids_log,
             )
             .unwrap();
             let g2 = resolve_match_start(
-                &start, salt, &a, &b, 0, false, MAX_TURNS, 0, false, false, &pair_slot, &bids_log,
+                &start, salt, &a, &b, 0, false, MAX_TURNS, 1, 0, false, false, &pair_slot, &bids_log,
             )
             .unwrap();
             assert_eq!(g1, g2);
@@ -3520,6 +3539,7 @@ mod rmap_match_tests {
                 22,
                 1.0884,
                 MAX_TURNS,
+                1,
                 spec,
                 None,
                 i,
@@ -3534,11 +3554,11 @@ mod rmap_match_tests {
             let pair_slot = Mutex::new(None);
             let bids_log = Mutex::new(Vec::new());
             let g1 = resolve_match_start(
-                &start, salt, &a, &b, 2, true, MAX_TURNS, 0, false, true, &pair_slot, &bids_log,
+                &start, salt, &a, &b, 2, true, MAX_TURNS, 1, 0, false, true, &pair_slot, &bids_log,
             )
             .unwrap();
             let g2 = resolve_match_start(
-                &start, salt, &a, &b, 2, true, MAX_TURNS, 0, false, false, &pair_slot, &bids_log,
+                &start, salt, &a, &b, 2, true, MAX_TURNS, 1, 0, false, false, &pair_slot, &bids_log,
             )
             .unwrap();
             assert_eq!(g1, g2);
@@ -3551,7 +3571,7 @@ mod rmap_match_tests {
         let a = make_player(true);
         let b = make_player(true);
         for bad in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
-            let res = play_match(&a, &b, 1, 2, 3, true, 0, 1.0, MAX_TURNS, false, true, bad, 1, 1);
+            let res = play_match(&a, &b, 1, 2, 3, true, 0, 1.0, MAX_TURNS, 1, false, true, bad, 1, 1);
             assert!(res.is_err(), "expected error for std_map_frac={bad}");
         }
     }
@@ -3621,7 +3641,7 @@ mod rmap_match_tests {
         let plan = plan_pair_maps(16, false, true, 0.5, &mut rng);
         for (i, &spec) in plan.iter().enumerate() {
             let (start, salt, label) =
-                build_match_start(&a, &b, 2, 3, 22, 1.0884, MAX_TURNS, spec, None, i, &mut rng);
+                build_match_start(&a, &b, 2, 3, 22, 1.0884, MAX_TURNS, 1, spec, None, i, &mut rng);
             let MatchStart::State(ref opened) = start else {
                 panic!("expected MatchStart::State");
             };
@@ -3640,11 +3660,11 @@ mod rmap_match_tests {
             let pair_slot = Mutex::new(None);
             let bids_log = Mutex::new(Vec::new());
             let g1 = resolve_match_start(
-                &start, salt, &a, &b, 2, true, MAX_TURNS, 0, false, true, &pair_slot, &bids_log,
+                &start, salt, &a, &b, 2, true, MAX_TURNS, 1, 0, false, true, &pair_slot, &bids_log,
             )
             .unwrap();
             let g2 = resolve_match_start(
-                &start, salt, &a, &b, 2, true, MAX_TURNS, 0, false, false, &pair_slot, &bids_log,
+                &start, salt, &a, &b, 2, true, MAX_TURNS, 1, 0, false, false, &pair_slot, &bids_log,
             )
             .unwrap();
             assert_eq!(g1, g2, "pair {i}: both seat orders must share exact map, opening, and bid");
@@ -3679,6 +3699,7 @@ mod rmap_match_tests {
             0,
             1.0,
             40,
+            1,
             PairMapSpec::Default,
             None,
             0,
@@ -3692,7 +3713,7 @@ mod rmap_match_tests {
         let pair_slot = Mutex::new(None);
         let bids_log = Mutex::new(Vec::new());
         let g40 = resolve_match_start(
-            &start40, salt40, &a, &b, 2, true, 40, 0, false, true, &pair_slot, &bids_log,
+            &start40, salt40, &a, &b, 2, true, 40, 1, 0, false, true, &pair_slot, &bids_log,
         )
         .unwrap();
         assert_eq!(g40.turn_cap, 42);
@@ -3706,6 +3727,7 @@ mod rmap_match_tests {
             0,
             1.0,
             0,
+            1,
             PairMapSpec::Default,
             None,
             1,
@@ -3713,7 +3735,7 @@ mod rmap_match_tests {
         );
         let pair_slot0 = Mutex::new(None);
         let g0 = resolve_match_start(
-            &start0, salt0, &a, &b, 2, true, 0, 0, false, true, &pair_slot0, &bids_log,
+            &start0, salt0, &a, &b, 2, true, 0, 1, 0, false, true, &pair_slot0, &bids_log,
         )
         .unwrap();
         assert_eq!(g0.turn_cap, 0);
@@ -3730,6 +3752,7 @@ mod rmap_match_tests {
             0,
             1.0,
             40,
+            1,
             PairMapSpec::Default,
             Some(&fixed),
             0,
@@ -3737,10 +3760,60 @@ mod rmap_match_tests {
         );
         let pair_slot_bk = Mutex::new(None);
         let g_bk = resolve_match_start(
-            &start_bk, salt_bk, &a, &b, 0, false, 40, 0, false, true, &pair_slot_bk, &bids_log,
+            &start_bk, salt_bk, &a, &b, 0, false, 40, 1, 0, false, true, &pair_slot_bk, &bids_log,
         )
         .unwrap();
         assert_eq!(g_bk.turn, 4);
         assert_eq!(g_bk.turn_cap, 44);
+
+        // 4. Multi-point points_to_win=2/3 stamps cleanly across Turn-0, Turn-2, and --openings starts.
+        let (start_mp, salt_mp, _) = build_match_start(
+            &a,
+            &b,
+            2,
+            3,
+            0,
+            1.0,
+            60,
+            2,
+            PairMapSpec::Default,
+            None,
+            2,
+            &mut rng,
+        );
+        let pair_slot_mp = Mutex::new(None);
+        let g_mp = resolve_match_start(
+            &start_mp, salt_mp, &a, &b, 2, true, 60, 2, 0, false, true, &pair_slot_mp, &bids_log,
+        )
+        .unwrap();
+        assert_eq!(g_mp.points_to_win, 2);
+        assert_eq!(g_mp.turn_cap, 62);
+
+        let (start_t0, salt_t0, _) = build_match_start(
+            &a,
+            &b,
+            0,
+            3,
+            0,
+            1.0,
+            90,
+            3,
+            PairMapSpec::Default,
+            None,
+            3,
+            &mut rng,
+        );
+        let pair_slot_t0 = Mutex::new(None);
+        let g_t0 = resolve_match_start(
+            &start_t0, salt_t0, &a, &b, 0, false, 90, 3, 0, false, true, &pair_slot_t0, &bids_log,
+        )
+        .unwrap();
+        assert_eq!(g_t0.points_to_win, 3);
+        assert_eq!(g_t0.turn_cap, 90);
+
+        assert!(
+            play_match(&a, &b, 1, 2, 3, true, 0, 1.0, MAX_TURNS, 0, false, false, 0.0, 1, 1)
+                .is_err()
+        );
     }
 }

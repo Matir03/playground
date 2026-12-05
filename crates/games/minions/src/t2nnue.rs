@@ -20,7 +20,7 @@
 
 use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, Pending, ValueOut};
 use crate::lview::{net_slot, NET_SLOTS};
-use crate::steps::{StepState, N_SCALARS};
+use crate::steps::{StepState, N_SCALARS, N_SCALARS_S16};
 use anyhow::{bail, Result};
 use std::sync::Arc;
 
@@ -37,6 +37,7 @@ pub struct T2Nnue {
     tpool_w: Vec<f32>,
     tpool_b: Vec<f32>,
     n_feat: usize,
+    n_scal: usize,
     feat: Vec<f32>,
     scal_w: Vec<f32>,
     scal_b: Vec<f32>,
@@ -83,8 +84,11 @@ impl T2Nnue {
         let (h, l1, flags, n_feat, n_scal, n_kid) = (u(0), u(1), u(2), u(3), u(4), u(5));
         let kid_unit = flags & 1 != 0;
         let tc = if flags & 2 != 0 { TRUNK_C } else { 0 };
-        if n_scal != N_SCALARS {
-            bail!("{}: {n_scal} scalars, want {N_SCALARS}", path.display());
+        if n_scal != N_SCALARS_S16 && n_scal != N_SCALARS {
+            bail!(
+                "{}: {n_scal} scalars, want {N_SCALARS_S16} or {N_SCALARS}",
+                path.display()
+            );
         }
         let want_kid = CELLS * NET_SLOTS * if kid_unit { UNIT_CODES } else { 1 };
         if n_kid != want_kid {
@@ -117,6 +121,7 @@ impl T2Nnue {
             tpool_w,
             tpool_b,
             n_feat,
+            n_scal,
             feat,
             scal_w,
             scal_b,
@@ -170,8 +175,9 @@ impl T2Nnue {
         let h = self.h;
         let tc = self.tc;
         let mut acc = self.scal_b.clone();
+        let ns = self.n_scal;
         for (o, a) in acc.iter_mut().enumerate() {
-            *a += dot(&self.scal_w[o * N_SCALARS..(o + 1) * N_SCALARS], sc);
+            *a += dot(&self.scal_w[o * ns..(o + 1) * ns], &sc[..ns]);
         }
         let trunk = if tc > 0 {
             let t = trunk.expect("a trunk model needs the trunk image");
@@ -311,6 +317,10 @@ impl NnueSplit {
 }
 
 impl LatticeEval for NnueSplit {
+    fn use_match_equity_wrapper(&self) -> bool {
+        self.gpu.use_match_equity_wrapper()
+    }
+
     fn both(
         &self,
         reqs: &[ExpandReq],

@@ -57,9 +57,12 @@ from minions_steps_learner import (
     CELLS,
     MAX_ACTIVE,
     N,
+    N_MP_SCALARS,
     N_SCALARS,
+    N_SCALARS_S16,
     SPARSE_DIM,
     SPARSE_PLANES,
+    VALID_N_SCALARS,
     ResBlock,
     TfBlock,
     init_trunk,
@@ -68,6 +71,7 @@ from minions_steps_learner import (
     SparseSet,
     build,
     load_chunks,
+    upcast_mp_scalars,
 )
 from minions_steps_learner import export_onnx as steps_export_onnx
 
@@ -123,69 +127,102 @@ def _pack_fates_words(fates_u8):
     chunks = fates_u8.reshape(*fates_u8.shape[:-1], n_words, 21).to(torch.int64)
     shifts = torch.arange(0, 63, 3, dtype=torch.int64, device=fates_u8.device)
     return (chunks << shifts).sum(dim=-1)
-E_DTYPE_V1 = np.dtype(
-    [
-        ("kind", "u1"),  # 0: a turn start (opens a group), 1: one of its tier-1 children
-        ("n_active", "u1"),
-        ("pad", "<u2"),
-        ("visits", "<f4"),
-        ("active", "<u2", (MAX_ACTIVE,)),
-        ("scalars", "<f4", (N_SCALARS,)),
-    ]
-)
-# Version 2 (2026-10-07): also each child's searched value and static value
-# for the turn start's mover, and its tier-1 prior (a turn start: its own
-# searched value, NaN, 1).
-E_DTYPE = np.dtype(
-    [
-        ("kind", "u1"),
-        ("n_active", "u1"),
-        ("pad", "<u2"),
-        ("visits", "<f4"),
-        ("q", "<f4"),
-        ("sv", "<f4"),
-        ("prior", "<f4"),
-        ("active", "<u2", (MAX_ACTIVE,)),
-        ("scalars", "<f4", (N_SCALARS,)),
-    ]
-)
-T2_REC_BYTES = 16 + 4 * MAX_ACTIVE + 8 * N_SCALARS  # 528 at 7x7
+def _make_e_dtype_v1(n_scalars):
+    return np.dtype(
+        [
+            ("kind", "u1"),  # 0: a turn start (opens a group), 1: one of its tier-1 children
+            ("n_active", "u1"),
+            ("pad", "<u2"),
+            ("visits", "<f4"),
+            ("active", "<u2", (MAX_ACTIVE,)),
+            ("scalars", "<f4", (n_scalars,)),
+        ]
+    )
+
+
+def _make_e_dtype(n_scalars):
+    # Version 2 (2026-10-07): also each child's searched value and static value
+    # for the turn start's mover, and its tier-1 prior (a turn start: its own
+    # searched value, NaN, 1).
+    return np.dtype(
+        [
+            ("kind", "u1"),
+            ("n_active", "u1"),
+            ("pad", "<u2"),
+            ("visits", "<f4"),
+            ("q", "<f4"),
+            ("sv", "<f4"),
+            ("prior", "<f4"),
+            ("active", "<u2", (MAX_ACTIVE,)),
+            ("scalars", "<f4", (n_scalars,)),
+        ]
+    )
+
+
+E_DTYPE_V1_S16 = _make_e_dtype_v1(N_SCALARS_S16)
+E_DTYPE_V1 = _make_e_dtype_v1(N_SCALARS)
+E_DTYPE_S16 = _make_e_dtype(N_SCALARS_S16)
+E_DTYPE = _make_e_dtype(N_SCALARS)
+E_REC_BYTES_S16 = 20 + 2 * MAX_ACTIVE + 4 * N_SCALARS_S16
+E_REC_BYTES = 20 + 2 * MAX_ACTIVE + 4 * N_SCALARS
+assert E_DTYPE_S16.itemsize == E_REC_BYTES_S16
+assert E_DTYPE.itemsize == E_REC_BYTES
+
+T2_REC_BYTES_S16 = 16 + 4 * MAX_ACTIVE + 8 * N_SCALARS_S16  # 528 at 7x7, 912 at 10x10
+T2_REC_BYTES = 16 + 4 * MAX_ACTIVE + 8 * N_SCALARS  # 576 at 7x7, 960 at 10x10
 T2_KID_BYTES = 12
 
-T2_DTYPE = np.dtype(
-    [
-        ("rn", "u1"),
-        ("nn", "u1"),
-        ("stage", "u1"),
-        # 1: the values average sink returns only (-1 = no target); 0: older
-        # records, whose values averaged every visit (intermediate ones too).
-        ("sink", "u1"),
-        ("kids", "<u2"),
-        ("turn", "<u2"),
-        ("n", "<f4"),
-        ("q", "<f4"),
-        ("ract", "<u2", (MAX_ACTIVE,)),
-        ("rscal", "<f4", (N_SCALARS,)),
-        ("nact", "<u2", (MAX_ACTIVE,)),
-        ("nscal", "<f4", (N_SCALARS,)),
-    ]
-)
+
+def _make_t2_dtype(n_scalars):
+    return np.dtype(
+        [
+            ("rn", "u1"),
+            ("nn", "u1"),
+            ("stage", "u1"),
+            # 1: the values average sink returns only (-1 = no target); 0: older
+            # records, whose values averaged every visit (intermediate ones too).
+            ("sink", "u1"),
+            ("kids", "<u2"),
+            ("turn", "<u2"),
+            ("n", "<f4"),
+            ("q", "<f4"),
+            ("ract", "<u2", (MAX_ACTIVE,)),
+            ("rscal", "<f4", (n_scalars,)),
+            ("nact", "<u2", (MAX_ACTIVE,)),
+            ("nscal", "<f4", (n_scalars,)),
+        ]
+    )
+
+
+T2_DTYPE_S16 = _make_t2_dtype(N_SCALARS_S16)
+T2_DTYPE = _make_t2_dtype(N_SCALARS)
+assert T2_DTYPE_S16.itemsize == T2_REC_BYTES_S16
 assert T2_DTYPE.itemsize == T2_REC_BYTES
 KID_DTYPE = np.dtype([("cell", "u1"), ("slot", "u1"), ("pad", "<u2"), ("n", "<f4"), ("q", "<f4")])
 assert KID_DTYPE.itemsize == T2_KID_BYTES
 
+OLD_REC_BYTES_S16 = 4 + 4 * MAX_ACTIVE + 8 * N_SCALARS_S16
+OLD_REC_BYTES = 4 + 4 * MAX_ACTIVE + 8 * N_SCALARS
 
-OLD_DTYPE = np.dtype(
-    [
-        ("rn", "u1"),
-        ("nn", "u1"),
-        ("pad", "<u2"),
-        ("ract", "<u2", (MAX_ACTIVE,)),
-        ("rscal", "<f4", (N_SCALARS,)),
-        ("nact", "<u2", (MAX_ACTIVE,)),
-        ("nscal", "<f4", (N_SCALARS,)),
-    ]
-)
+
+def _make_old_dtype(n_scalars):
+    return np.dtype(
+        [
+            ("rn", "u1"),
+            ("nn", "u1"),
+            ("pad", "<u2"),
+            ("ract", "<u2", (MAX_ACTIVE,)),
+            ("rscal", "<f4", (n_scalars,)),
+            ("nact", "<u2", (MAX_ACTIVE,)),
+            ("nscal", "<f4", (n_scalars,)),
+        ]
+    )
+
+
+OLD_DTYPE_S16 = _make_old_dtype(N_SCALARS_S16)
+OLD_DTYPE = _make_old_dtype(N_SCALARS)
+assert OLD_DTYPE_S16.itemsize == OLD_REC_BYTES_S16
+assert OLD_DTYPE.itemsize == OLD_REC_BYTES
 
 
 def _read_header(path, magic, itemsize):
@@ -197,6 +234,16 @@ def _read_header(path, magic, itemsize):
     return int(count)
 
 
+def _read_header_any(path, magic, valid_sizes):
+    with open(path, "rb") as f:
+        head = f.read(16)
+    assert head[:4] == magic, (path, head[:4])
+    count, rec = np.frombuffer(head[8:16], "<u4")
+    rec = int(rec)
+    assert rec in valid_sizes, (path, rec, valid_sizes)
+    return int(count), rec
+
+
 def _read_into(path, dest, itemsize):
     if len(dest) == 0:
         return
@@ -204,6 +251,54 @@ def _read_into(path, dest, itemsize):
         f.seek(16)
         got = f.readinto(dest.view(np.uint8))
     assert got == len(dest) * itemsize, (path, got)
+
+
+def _read_t2_into(path, dest, rec_bytes, n_scalars):
+    if len(dest) == 0:
+        return
+    if rec_bytes == dest.dtype.itemsize:
+        _read_into(path, dest, rec_bytes)
+    elif rec_bytes == T2_REC_BYTES_S16 and n_scalars == N_SCALARS:
+        tmp = np.empty(len(dest), T2_DTYPE_S16)
+        _read_into(path, tmp, T2_REC_BYTES_S16)
+        for k in T2_DTYPE_S16.names:
+            if k not in ("rscal", "nscal"):
+                dest[k] = tmp[k]
+        dest["rscal"] = upcast_mp_scalars(tmp["rscal"], turn=tmp["turn"], exact_turn=True)
+        dest["nscal"] = upcast_mp_scalars(tmp["nscal"], turn=tmp["turn"], exact_turn=True)
+    else:
+        assert rec_bytes == T2_REC_BYTES and n_scalars == N_SCALARS_S16, (path, rec_bytes, n_scalars)
+        tmp = np.empty(len(dest), T2_DTYPE)
+        _read_into(path, tmp, T2_REC_BYTES)
+        for k in T2_DTYPE.names:
+            if k not in ("rscal", "nscal"):
+                dest[k] = tmp[k]
+        dest["rscal"] = tmp["rscal"][:, :N_SCALARS_S16]
+        dest["nscal"] = tmp["nscal"][:, :N_SCALARS_S16]
+
+
+def _read_old_into(path, dest, rec_bytes, n_scalars):
+    if len(dest) == 0:
+        return
+    if rec_bytes == dest.dtype.itemsize:
+        _read_into(path, dest, rec_bytes)
+    elif rec_bytes == OLD_REC_BYTES_S16 and n_scalars == N_SCALARS:
+        tmp = np.empty(len(dest), OLD_DTYPE_S16)
+        _read_into(path, tmp, OLD_REC_BYTES_S16)
+        for k in OLD_DTYPE_S16.names:
+            if k not in ("rscal", "nscal"):
+                dest[k] = tmp[k]
+        dest["rscal"] = upcast_mp_scalars(tmp["rscal"], turn=None, exact_turn=False)
+        dest["nscal"] = upcast_mp_scalars(tmp["nscal"], turn=None, exact_turn=False)
+    else:
+        assert rec_bytes == OLD_REC_BYTES and n_scalars == N_SCALARS_S16, (path, rec_bytes, n_scalars)
+        tmp = np.empty(len(dest), OLD_DTYPE)
+        _read_into(path, tmp, OLD_REC_BYTES)
+        for k in OLD_DTYPE.names:
+            if k not in ("rscal", "nscal"):
+                dest[k] = tmp[k]
+        dest["rscal"] = tmp["rscal"][:, :N_SCALARS_S16]
+        dest["nscal"] = tmp["nscal"][:, :N_SCALARS_S16]
 
 
 def read_chunk(path, magic, dtype):
@@ -322,11 +417,16 @@ def _t1_dir_counts(dirs):
     return out
 
 
-def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False):
+def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False, n_scalars=N_SCALARS):
     """Records and kids from each dir's `sub` (t2/, t2m/: rooted records
     with mean targets, t2b/: back-filled from tier 1); with `old`, only chunks with `.old` side files
-    (--teacher-view) and those too."""
+    (--teacher-view) and those too. Auto-detects legacy 16-scalar (`T2_REC_BYTES_S16` / `OLD_REC_BYTES_S16`)
+    and 22-scalar (`T2_REC_BYTES` / `OLD_REC_BYTES`) chunks by header `rec_bytes`."""
     global LOAD_T2_HARVESTED, LOAD_T2_RANKS, LOAD_T2_KTH, LOAD_T2_ORIGIN
+    n_scalars = int(n_scalars)
+    assert n_scalars in VALID_N_SCALARS, n_scalars
+    t2_dt = T2_DTYPE_S16 if n_scalars == N_SCALARS_S16 else T2_DTYPE
+    old_dt = OLD_DTYPE_S16 if n_scalars == N_SCALARS_S16 else OLD_DTYPE
     # A comma list (e.g. "t2,t2b") reads each; dirs without one skip it.
     path_dirs = [(d, p) for d in dirs for sb in sub.split(",") for p in sorted(glob.glob(os.path.join(d, sb, "chunk_*.bin")))]
     if old:
@@ -338,7 +438,7 @@ def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False):
         any_rank = any_kth = False
         dir_counts = []
         for d, p in path_dirs:
-            nr = _read_header(p, b"MLT2", T2_DTYPE.itemsize)
+            nr, rb = _read_header_any(p, b"MLT2", (T2_REC_BYTES_S16, T2_REC_BYTES))
             nk = _read_header(p[:-4] + ".kids", b"MLTK", KID_DTYPE.itemsize)
             rk = p[:-4] + ".rank"
             has_rk = os.path.exists(rk)
@@ -350,26 +450,28 @@ def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False):
             if has_kt:
                 assert _read_header(kt, b"MLTC", KTH_DTYPE.itemsize) == nk, p
                 any_kth = True
+            old_rb = 0
             if old:
-                assert _read_header(p[:-4] + ".old", b"MLTO", OLD_DTYPE.itemsize) == nr, p
-            meta.append((p, nr, nk, os.path.basename(os.path.dirname(p)) == "t2h", has_rk, has_kt))
+                onr, old_rb = _read_header_any(p[:-4] + ".old", b"MLTO", (OLD_REC_BYTES_S16, OLD_REC_BYTES))
+                assert onr == nr, p
+            meta.append((p, nr, rb, nk, os.path.basename(os.path.dirname(p)) == "t2h", has_rk, has_kt, old_rb))
             if dir_counts and dir_counts[-1][0] == d:
                 dir_counts[-1][1] += nr
             else:
                 dir_counts.append([d, nr])
             tot_r += nr
             tot_k += nk
-        recs = np.empty(tot_r, T2_DTYPE)
+        recs = np.empty(tot_r, t2_dt)
         kids = np.empty(tot_k, KID_DTYPE)
         harv = np.empty(tot_r, bool)
-        olds = np.empty(tot_r, OLD_DTYPE) if old else None
+        olds = np.empty(tot_r, old_dt) if old else None
         ranks = np.full((tot_r, RANKS), np.nan, np.float16) if any_rank else None
         kths = np.full((tot_k, KTH_BIRTHS, 3), np.nan, np.float16) if any_kth else None
         rp = kp = 0
-        for p, nr, nk, is_t2h, has_rk, has_kt in meta:
+        for p, nr, rb, nk, is_t2h, has_rk, has_kt, old_rb in meta:
             rs = recs[rp : rp + nr]
             ks = kids[kp : kp + nk]
-            _read_into(p, rs, T2_DTYPE.itemsize)
+            _read_t2_into(p, rs, rb, n_scalars)
             _read_into(p[:-4] + ".kids", ks, KID_DTYPE.itemsize)
             assert int(rs["kids"].sum()) == nk, p
             if drop_t2h_kids and is_t2h:
@@ -382,7 +484,7 @@ def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False):
                 kk = read_chunk(p[:-4] + ".kth", b"MLTC", KTH_DTYPE)
                 kths[kp : kp + nk] = kk["t"]
             if old:
-                _read_into(p[:-4] + ".old", olds[rp : rp + nr], OLD_DTYPE.itemsize)
+                _read_old_into(p[:-4] + ".old", olds[rp : rp + nr], old_rb, n_scalars)
             rp += nr
             kp += nk
         LOAD_T2_HARVESTED = harv
@@ -395,7 +497,9 @@ def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False):
     recs, kids, olds, harv, ranks, kths, origins = [], [], [], [], [], [], []
     dir_local_off = {}
     for d, p in path_dirs:
-        r = read_chunk(p, b"MLT2", T2_DTYPE)
+        nr, rb = _read_header_any(p, b"MLT2", (T2_REC_BYTES_S16, T2_REC_BYTES))
+        r = np.empty(nr, t2_dt)
+        _read_t2_into(p, r, rb, n_scalars)
         k = read_chunk(p[:-4] + ".kids", b"MLTK", KID_DTYPE)
         assert int(r["kids"].sum()) == len(k), p
         orig_nr = len(r)
@@ -434,8 +538,10 @@ def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False):
         origins.append((d, local_idx))
         harv.append(np.full(len(r), os.path.basename(os.path.dirname(p)) == "t2h"))
         if old:
-            o = read_chunk(p[:-4] + ".old", b"MLTO", OLD_DTYPE)
-            assert len(o) == len(r), p
+            onr, old_rb = _read_header_any(p[:-4] + ".old", b"MLTO", (OLD_REC_BYTES_S16, OLD_REC_BYTES))
+            assert onr == len(r), p
+            o = np.empty(onr, old_dt)
+            _read_old_into(p[:-4] + ".old", o, old_rb, n_scalars)
             olds.append(o)
     LOAD_T2_HARVESTED = np.concatenate(harv) if harv else np.zeros(0, bool)
     LOAD_T2_ORIGIN = origins
@@ -445,6 +551,10 @@ def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False):
     LOAD_T2_RANKS = None
     if any(x is not None for x in ranks):
         LOAD_T2_RANKS = np.concatenate([x if x is not None else np.full((len(r), RANKS), np.nan, np.float16) for x, r in zip(ranks, recs)])
+    if not recs:
+        if old:
+            return np.zeros(0, t2_dt), np.zeros(0, KID_DTYPE), np.zeros(0, old_dt)
+        return np.zeros(0, t2_dt), np.zeros(0, KID_DTYPE)
     if old:
         return np.concatenate(recs), np.concatenate(kids), np.concatenate(olds)
     return np.concatenate(recs), np.concatenate(kids)
@@ -459,9 +569,22 @@ def load_t2(dirs, old=False, sub="t2", min_turns=0, drop_t2h_kids=False):
 POS_BOARD_PLANES = 13
 POS_PLANES = 14
 LEGACY_POS_PLANES = 13
-POS_SCALARS = 13
+POS_SCALARS_S16 = 13
+POS_SCALARS_S22 = POS_SCALARS_S16 + N_MP_SCALARS  # 19 (sc[0..13] + sc[16..22])
+POS_SCALARS = POS_SCALARS_S16
 P_NEXT = 16
 HEX_PLANES_COUNT = 3
+
+
+def pos_scalars_for(n_scalars):
+    """Number of position scalars fed into PosNet: 13 for n_scalars=16 (sc[0..13]),
+    19 for n_scalars=22 (sc[0..13] + sc[16..22], skipping T2-only stage scalars sc[13..16])."""
+    n_scalars = int(n_scalars)
+    if n_scalars == N_SCALARS_S16:
+        return POS_SCALARS_S16
+    if n_scalars == N_SCALARS:
+        return POS_SCALARS_S22
+    raise ValueError(f"Unsupported n_scalars={n_scalars}; expected one of {VALID_N_SCALARS}")
 
 
 def make_hex_planes(n=None):
@@ -624,14 +747,17 @@ class MoveGather(nn.Module):
 
 class PosNet(ResNet):
     """The steps ResNet on full-turn positions: reads the steps feature
-    layout but only its position channels."""
+    layout but only its position channels (sc[0..13] for n_scalars=16,
+    or sc[0..13] + sc[16..22] for n_scalars=22, skipping T2-only stage scalars sc[13..16])."""
 
-    def __init__(self, ch, blocks, hex_planes=False, rich_head=False, pos_tf=0):
-        super().__init__(ch, blocks)
+    def __init__(self, ch, blocks, hex_planes=False, rich_head=False, pos_tf=0, n_scalars=N_SCALARS):
+        super().__init__(ch, blocks, n_scalars=n_scalars)
+        self.n_scalars = int(n_scalars)
+        self.pos_scalars = pos_scalars_for(self.n_scalars)
         self.hex_planes = bool(hex_planes)
         self.rich_head = bool(rich_head)
         self.pos_tf = int(pos_tf)
-        in_ch = POS_PLANES + POS_SCALARS + 1 + (HEX_PLANES_COUNT if self.hex_planes else 0)
+        in_ch = POS_PLANES + self.pos_scalars + 1 + (HEX_PLANES_COUNT if self.hex_planes else 0)
         self.stem = nn.Sequential(
             nn.Conv2d(in_ch, ch, 3, padding=1, bias=False), norm2d(ch), nn.ReLU()
         )
@@ -645,7 +771,12 @@ class PosNet(ResNet):
         b = x.shape[0]
         all_p = x[:, :SPARSE_DIM].reshape(b, SPARSE_PLANES, N, N)
         planes = torch.cat([all_p[:, :POS_BOARD_PLANES], all_p[:, LV_WATER : LV_WATER + 1]], 1)
-        sc = x[:, SPARSE_DIM : SPARSE_DIM + POS_SCALARS].reshape(b, POS_SCALARS, 1, 1).expand(b, POS_SCALARS, N, N)
+        sc_raw = x[:, SPARSE_DIM : SPARSE_DIM + self.n_scalars]
+        if self.n_scalars == N_SCALARS_S16:
+            sc_pos = sc_raw[:, :POS_SCALARS_S16]
+        else:
+            sc_pos = torch.cat([sc_raw[:, :POS_SCALARS_S16], sc_raw[:, N_SCALARS_S16 : self.n_scalars]], 1)
+        sc = sc_pos.reshape(b, self.pos_scalars, 1, 1).expand(b, self.pos_scalars, N, N)
         parts = [planes, sc, torch.ones(b, 1, N, N, device=x.device, dtype=x.dtype)]
         if self.hex_planes:
             parts.append(self.hex_geom.to(dtype=x.dtype).expand(b, -1, -1, -1))
@@ -658,12 +789,47 @@ class PosNet(ResNet):
         return self.head(h)
 
 
-def widen_pos_stem_weight(w):
-    """Widen a legacy 25-plane PosNet stem.0.weight (27 or 30 in_ch) to 26-plane (28 or 31)
-    by inserting an exact 0.0 water channel at dim-1 index POS_BOARD_PLANES (13)."""
-    legacy_in = (
-        LEGACY_POS_PLANES + POS_SCALARS + 1,
-        LEGACY_POS_PLANES + POS_SCALARS + 1 + HEX_PLANES_COUNT,
+def widen_pos_stem_mp(w):
+    """Widen a 16-scalar 26-plane PosNet stem.0.weight (28 or 31 in_ch) to 22-scalar (34 or 37)
+    by inserting 6 exact 0.0 multi-point scalar channels at dim-1 index POS_PLANES + 13 (27),
+    right after sc[0..13] and before ones(1) / hex_geom."""
+    s16_in = (
+        POS_PLANES + POS_SCALARS_S16 + 1,
+        POS_PLANES + POS_SCALARS_S16 + 1 + HEX_PLANES_COUNT,
+    )
+    if w.shape[1] not in s16_in:
+        return w, False
+    idx = POS_PLANES + POS_SCALARS_S16
+    z = torch.zeros((w.shape[0], N_MP_SCALARS, w.shape[2], w.shape[3]), dtype=w.dtype, device=w.device)
+    return torch.cat([w[:, :idx], z, w[:, idx:]], 1), True
+
+
+def widen_resnet_stem_mp(w):
+    """Widen a 16-scalar 26-plane ResNet stem.0.weight (42 in_ch) to 22-scalar (48)
+    by appending 6 exact 0.0 multi-point scalar channels at dim-1 index 42..48."""
+    if w.shape[1] != SPARSE_PLANES + N_SCALARS_S16:
+        return w, False
+    z = torch.zeros((w.shape[0], N_MP_SCALARS, w.shape[2], w.shape[3]), dtype=w.dtype, device=w.device)
+    return torch.cat([w, z], 1), True
+
+
+def widen_t2_inp_mp(w, c_trunk):
+    """Widen a 16-scalar 26-plane T2Net inp.0.weight (c_trunk + 26 + 16) to 22-scalar (c_trunk + 26 + 22)
+    by appending 6 exact 0.0 multi-point scalar channels at dim-1 index old_in..old_in+6."""
+    if w.shape[1] != c_trunk + SPARSE_PLANES + N_SCALARS_S16:
+        return w, False
+    z = torch.zeros((w.shape[0], N_MP_SCALARS, w.shape[2], w.shape[3]), dtype=w.dtype, device=w.device)
+    return torch.cat([w, z], 1), True
+
+
+def widen_pos_stem_weight(w, n_scalars=None):
+    """Widen a legacy 25-plane PosNet stem.0.weight (27/30 for s16, or 33/36 for s22) to 26-plane
+    (28/31 or 34/37) by inserting an exact 0.0 water channel at dim-1 index POS_BOARD_PLANES (13)."""
+    ps_list = (pos_scalars_for(n_scalars),) if n_scalars is not None else (POS_SCALARS_S16, POS_SCALARS_S22)
+    legacy_in = tuple(
+        LEGACY_POS_PLANES + ps + 1 + extra
+        for ps in ps_list
+        for extra in (0, HEX_PLANES_COUNT)
     )
     if w.shape[1] not in legacy_in:
         return w, False
@@ -671,38 +837,87 @@ def widen_pos_stem_weight(w):
     return torch.cat([w[:, :POS_BOARD_PLANES], z, w[:, POS_BOARD_PLANES:]], 1), True
 
 
-def widen_resnet_stem_weight(w):
-    """Widen a legacy 25-plane ResNet stem.0.weight (41 in_ch) to 26-plane (42)
+def widen_resnet_stem_weight(w, n_scalars=None):
+    """Widen a legacy 25-plane ResNet stem.0.weight (41 for s16, 47 for s22) to 26-plane (42 or 48)
     by inserting an exact 0.0 water channel at dim-1 index LV_WATER (25)."""
-    if w.shape[1] != LEGACY_SPARSE_PLANES + N_SCALARS:
+    ns_list = (int(n_scalars),) if n_scalars is not None else VALID_N_SCALARS
+    legacy_in = tuple(LEGACY_SPARSE_PLANES + ns for ns in ns_list)
+    if w.shape[1] not in legacy_in:
         return w, False
     z = torch.zeros((w.shape[0], 1, w.shape[2], w.shape[3]), dtype=w.dtype, device=w.device)
     return torch.cat([w[:, :LV_WATER], z, w[:, LV_WATER:]], 1), True
 
 
-def widen_t2_inp_weight(w, c_trunk):
-    """Widen a legacy 25-plane T2Net inp.0.weight (c_trunk + 25 + 16) to 26-plane (c_trunk + 26 + 16)
+def widen_t2_inp_weight(w, c_trunk, n_scalars=None):
+    """Widen a legacy 25-plane T2Net inp.0.weight (c_trunk + 25 + ns) to 26-plane (c_trunk + 26 + ns)
     by inserting an exact 0.0 water channel at dim-1 index c_trunk + LV_WATER (c_trunk + 25)."""
-    if w.shape[1] != c_trunk + LEGACY_SPARSE_PLANES + N_SCALARS:
+    ns_list = (int(n_scalars),) if n_scalars is not None else VALID_N_SCALARS
+    legacy_in = tuple(c_trunk + LEGACY_SPARSE_PLANES + ns for ns in ns_list)
+    if w.shape[1] not in legacy_in:
         return w, False
     idx = c_trunk + LV_WATER
     z = torch.zeros((w.shape[0], 1, w.shape[2], w.shape[3]), dtype=w.dtype, device=w.device)
     return torch.cat([w[:, :idx], z, w[:, idx:]], 1), True
 
 
-def pos_from_res(sd):
+def pos_from_res(sd, n_scalars=None):
     """A steps ResNet's weights for a PosNet: the stem keeps the position
     channels (0..13 plus water plane 25 at idx 13), and the constant plane
     takes the turn-start stage flag (fates, scalar 13), so turn starts read
     as before but for the `next` marker, which is dropped. Also auto-widens
-    legacy 25-plane PosNet (27/30 ch) and ResNet (41 ch) stems."""
+    legacy 25-plane PosNet (27/30/33/36 ch) and ResNet (41/47 ch) stems, and
+    16-scalar -> 22-scalar stems when `n_scalars == 22`."""
     w = sd["stem.0.weight"]
-    if w.shape[1] in (POS_PLANES + POS_SCALARS + 1, POS_PLANES + POS_SCALARS + 1 + HEX_PLANES_COUNT):
+    pos_26_in = (
+        POS_PLANES + POS_SCALARS_S16 + 1,
+        POS_PLANES + POS_SCALARS_S16 + 1 + HEX_PLANES_COUNT,
+        POS_PLANES + POS_SCALARS_S22 + 1,
+        POS_PLANES + POS_SCALARS_S22 + 1 + HEX_PLANES_COUNT,
+    )
+    if w.shape[1] in pos_26_in:
+        if n_scalars == N_SCALARS:
+            w_mp, mp_w = widen_pos_stem_mp(w)
+            if mp_w:
+                sd = dict(sd)
+                sd["stem.0.weight"] = w_mp
         return sd
     w_widened, widened = widen_pos_stem_weight(w)
     if widened:
         sd = dict(sd)
+        if n_scalars == N_SCALARS:
+            w_widened, _ = widen_pos_stem_mp(w_widened)
         sd["stem.0.weight"] = w_widened
+        return sd
+    if w.shape[1] == LEGACY_SPARSE_PLANES + N_SCALARS_S16:
+        sd = dict(sd)
+        z = torch.zeros((w.shape[0], 1, w.shape[2], w.shape[3]), dtype=w.dtype, device=w.device)
+        w_pos = torch.cat(
+            [
+                w[:, :POS_BOARD_PLANES],
+                z,
+                w[:, LEGACY_SPARSE_PLANES : LEGACY_SPARSE_PLANES + POS_SCALARS_S16],
+                w[:, LEGACY_SPARSE_PLANES + 13 : LEGACY_SPARSE_PLANES + 14],
+            ],
+            1,
+        )
+        if n_scalars == N_SCALARS:
+            w_pos, _ = widen_pos_stem_mp(w_pos)
+        sd["stem.0.weight"] = w_pos
+        return sd
+    if w.shape[1] == SPARSE_PLANES + N_SCALARS_S16:
+        sd = dict(sd)
+        w_pos = torch.cat(
+            [
+                w[:, :POS_BOARD_PLANES],
+                w[:, LV_WATER : LV_WATER + 1],
+                w[:, SPARSE_PLANES : SPARSE_PLANES + POS_SCALARS_S16],
+                w[:, SPARSE_PLANES + 13 : SPARSE_PLANES + 14],
+            ],
+            1,
+        )
+        if n_scalars == N_SCALARS:
+            w_pos, _ = widen_pos_stem_mp(w_pos)
+        sd["stem.0.weight"] = w_pos
         return sd
     if w.shape[1] == LEGACY_SPARSE_PLANES + N_SCALARS:
         sd = dict(sd)
@@ -711,7 +926,8 @@ def pos_from_res(sd):
             [
                 w[:, :POS_BOARD_PLANES],
                 z,
-                w[:, LEGACY_SPARSE_PLANES : LEGACY_SPARSE_PLANES + POS_SCALARS],
+                w[:, LEGACY_SPARSE_PLANES : LEGACY_SPARSE_PLANES + POS_SCALARS_S16],
+                w[:, LEGACY_SPARSE_PLANES + N_SCALARS_S16 : LEGACY_SPARSE_PLANES + N_SCALARS],
                 w[:, LEGACY_SPARSE_PLANES + 13 : LEGACY_SPARSE_PLANES + 14],
             ],
             1,
@@ -723,7 +939,8 @@ def pos_from_res(sd):
         [
             w[:, :POS_BOARD_PLANES],
             w[:, LV_WATER : LV_WATER + 1],
-            w[:, SPARSE_PLANES : SPARSE_PLANES + POS_SCALARS],
+            w[:, SPARSE_PLANES : SPARSE_PLANES + POS_SCALARS_S16],
+            w[:, SPARSE_PLANES + N_SCALARS_S16 : SPARSE_PLANES + N_SCALARS],
             w[:, SPARSE_PLANES + 13 : SPARSE_PLANES + 14],
         ],
         1,
@@ -733,9 +950,9 @@ def pos_from_res(sd):
 
 def load_lenient(m, sd, what, allow_fresh_ehead=False, allow_fresh_head=False):
     """Load a checkpoint that may predate zero-init riders (--gpool, --gpool-se, --hex-planes,
-    --vhead-res, --kid-move-gather, --pos-tf, or Step-2 LV_WATER plane 25), or when
-    `allow_fresh_ehead`/`allow_fresh_head` is True, a checkpoint whose `ehead.*`/`head.*`
-    architecture differs from `m`'s.
+    --vhead-res, --kid-move-gather, --pos-tf, Step-2 LV_WATER plane 25, or Wave-2 MP scalars
+    16..22), or when `allow_fresh_ehead`/`allow_fresh_head` is True, a checkpoint whose
+    `ehead.*`/`head.*` architecture differs from `m`'s.
     Returns True if `ehead` started fresh; records `m._fresh_parts` for fresh BN tracking."""
     sd = dict(sd)
     cur = m.state_dict()
@@ -747,28 +964,48 @@ def load_lenient(m, sd, what, allow_fresh_ehead=False, allow_fresh_head=False):
         if widened:
             sd["stem.0.weight"] = w_new
             print(f"{what}: zero-initialized LV_WATER plane (ch {POS_BOARD_PLANES}) in PosNet stem ({w.shape[1]} -> {w_new.shape[1]})")
+            w = w_new
+        if m.n_scalars == N_SCALARS:
+            w_mp, mp_widened = widen_pos_stem_mp(w)
+            if mp_widened:
+                sd["stem.0.weight"] = w_mp
+                print(f"{what}: zero-initialized {N_MP_SCALARS} MP scalar channels (ch {POS_PLANES + POS_SCALARS_S16}..{POS_PLANES + POS_SCALARS_S22}) in PosNet stem ({w.shape[1]} -> {w_mp.shape[1]})")
     elif not isinstance(m, PosNet) and "stem.0.weight" in sd and "stem.0.weight" in cur:
         w = sd["stem.0.weight"]
-        if cur["stem.0.weight"].shape[1] == SPARSE_PLANES + N_SCALARS:
+        m_ns = int(getattr(m, "n_scalars", N_SCALARS))
+        if cur["stem.0.weight"].shape[1] == SPARSE_PLANES + m_ns:
             w_new, widened = widen_resnet_stem_weight(w)
             if widened:
                 sd["stem.0.weight"] = w_new
                 print(f"{what}: zero-initialized LV_WATER plane (ch {LV_WATER}) in ResNet stem ({w.shape[1]} -> {w_new.shape[1]})")
+                w = w_new
+            if m_ns == N_SCALARS:
+                w_mp, mp_widened = widen_resnet_stem_mp(w)
+                if mp_widened:
+                    sd["stem.0.weight"] = w_mp
+                    print(f"{what}: zero-initialized {N_MP_SCALARS} MP scalar channels in ResNet stem ({w.shape[1]} -> {w_mp.shape[1]})")
     if isinstance(m, PosNet) and m.hex_planes and "stem.0.weight" in sd:
         w = sd["stem.0.weight"]
-        base_in = POS_PLANES + POS_SCALARS + 1
+        base_in = POS_PLANES + m.pos_scalars + 1
         if w.shape[1] == base_in and cur["stem.0.weight"].shape[1] == base_in + HEX_PLANES_COUNT:
             pad = torch.zeros((w.shape[0], HEX_PLANES_COUNT, w.shape[2], w.shape[3]), dtype=w.dtype, device=w.device)
             sd["stem.0.weight"] = torch.cat([w, pad], 1)
             print(f"{what}: zero-initialized {HEX_PLANES_COUNT} hex_planes stem channels")
     if isinstance(m, T2Net) and "inp.0.weight" in sd and "inp.0.weight" in cur:
         w = sd["inp.0.weight"]
-        c_trunk = getattr(m, "c_trunk", cur["inp.0.weight"].shape[1] - SPARSE_PLANES - N_SCALARS)
-        if cur["inp.0.weight"].shape[1] == c_trunk + SPARSE_PLANES + N_SCALARS:
+        m_ns = int(getattr(m, "n_scalars", N_SCALARS))
+        c_trunk = getattr(m, "c_trunk", cur["inp.0.weight"].shape[1] - SPARSE_PLANES - m_ns)
+        if cur["inp.0.weight"].shape[1] == c_trunk + SPARSE_PLANES + m_ns:
             w_new, widened = widen_t2_inp_weight(w, c_trunk)
             if widened:
                 sd["inp.0.weight"] = w_new
                 print(f"{what}: zero-initialized LV_WATER plane (ch {c_trunk + LV_WATER}) in T2Net inp ({w.shape[1]} -> {w_new.shape[1]})")
+                w = w_new
+            if m_ns == N_SCALARS:
+                w_mp, mp_widened = widen_t2_inp_mp(w, c_trunk)
+                if mp_widened:
+                    sd["inp.0.weight"] = w_mp
+                    print(f"{what}: zero-initialized {N_MP_SCALARS} MP scalar channels (ch {w.shape[1]}..{w_mp.shape[1]}) in T2Net inp ({w.shape[1]} -> {w_mp.shape[1]})")
     if allow_fresh_ehead:
         cur_e = {k: v.shape for k, v in cur.items() if k.startswith("ehead.")}
         sd_e = {k: v.shape for k, v in sd.items() if k.startswith("ehead.")}
@@ -870,9 +1107,67 @@ def has_hex_planes(path):
         return True
     sh = _sd_shapes(path).get("stem.0.weight")
     return sh is not None and len(sh) >= 2 and sh[1] in (
-        POS_PLANES + POS_SCALARS + 1 + HEX_PLANES_COUNT,
-        LEGACY_POS_PLANES + POS_SCALARS + 1 + HEX_PLANES_COUNT,
+        POS_PLANES + POS_SCALARS_S16 + 1 + HEX_PLANES_COUNT,
+        LEGACY_POS_PLANES + POS_SCALARS_S16 + 1 + HEX_PLANES_COUNT,
+        POS_PLANES + POS_SCALARS_S22 + 1 + HEX_PLANES_COUNT,
+        LEGACY_POS_PLANES + POS_SCALARS_S22 + 1 + HEX_PLANES_COUNT,
     )
+
+
+def n_scalars_of(path, default=N_SCALARS_S16):
+    """Detect `n_scalars` (16 or 22) for a checkpoint path from meta.json, lattice.json,
+    or stem/inp tensor shape. Defaults to `16` when absent on legacy checkpoints."""
+    if not path:
+        return default
+    d = os.path.dirname(path)
+    for fn in ("meta.json", "lattice.json"):
+        p = os.path.join(d, fn)
+        if os.path.exists(p):
+            with open(p) as f:
+                val = json.load(f).get("n_scalars")
+            if val is not None:
+                return int(val)
+    shapes = _sd_shapes(path)
+    sh = shapes.get("stem.0.weight")
+    if sh is not None and len(sh) >= 2:
+        if sh[1] in (
+            POS_PLANES + POS_SCALARS_S22 + 1,
+            POS_PLANES + POS_SCALARS_S22 + 1 + HEX_PLANES_COUNT,
+            LEGACY_POS_PLANES + POS_SCALARS_S22 + 1,
+            LEGACY_POS_PLANES + POS_SCALARS_S22 + 1 + HEX_PLANES_COUNT,
+            SPARSE_PLANES + N_SCALARS,
+            LEGACY_SPARSE_PLANES + N_SCALARS,
+        ):
+            return N_SCALARS
+        if sh[1] in (
+            POS_PLANES + POS_SCALARS_S16 + 1,
+            POS_PLANES + POS_SCALARS_S16 + 1 + HEX_PLANES_COUNT,
+            LEGACY_POS_PLANES + POS_SCALARS_S16 + 1,
+            LEGACY_POS_PLANES + POS_SCALARS_S16 + 1 + HEX_PLANES_COUNT,
+            SPARSE_PLANES + N_SCALARS_S16,
+            LEGACY_SPARSE_PLANES + N_SCALARS_S16,
+        ):
+            return N_SCALARS_S16
+    sh_t2 = shapes.get("inp.0.weight")
+    if sh_t2 is not None and len(sh_t2) >= 2:
+        c_trunk = None
+        lat_p = os.path.join(d, "lattice.json")
+        if os.path.exists(lat_p):
+            with open(lat_p) as f:
+                c_trunk = json.load(f).get("c_trunk")
+        if c_trunk is None:
+            net_p = os.path.join(d, "net.pt")
+            if os.path.exists(net_p):
+                net_sh = _sd_shapes(net_p).get("stem.0.weight")
+                if net_sh:
+                    c_trunk = net_sh[0]
+        if c_trunk is not None:
+            rem = sh_t2[1] - int(c_trunk)
+            if rem in (SPARSE_PLANES + N_SCALARS, LEGACY_SPARSE_PLANES + N_SCALARS):
+                return N_SCALARS
+            if rem in (SPARSE_PLANES + N_SCALARS_S16, LEGACY_SPARSE_PLANES + N_SCALARS_S16):
+                return N_SCALARS_S16
+    return default
 
 
 def has_t1_rich_head(path):
@@ -939,10 +1234,17 @@ def net1_dead_input_indices(net1):
     """Input channel indices in net1.stem[0].weight corresponding to V1-dead lview_v2 channels."""
     w = net1.stem[0].weight
     if isinstance(net1, PosNet):
-        pos_p = LEGACY_POS_PLANES if w.shape[1] in (LEGACY_POS_PLANES + POS_SCALARS + 1, LEGACY_POS_PLANES + POS_SCALARS + 1 + HEX_PLANES_COUNT) else POS_PLANES
+        legacy_pos_in = (
+            LEGACY_POS_PLANES + POS_SCALARS_S16 + 1,
+            LEGACY_POS_PLANES + POS_SCALARS_S16 + 1 + HEX_PLANES_COUNT,
+            LEGACY_POS_PLANES + POS_SCALARS_S22 + 1,
+            LEGACY_POS_PLANES + POS_SCALARS_S22 + 1 + HEX_PLANES_COUNT,
+        )
+        pos_p = LEGACY_POS_PLANES if w.shape[1] in legacy_pos_in else POS_PLANES
         return [pos_p + s for s in V2_DEAD_POS_SCALARS]
-    sp = w.shape[1] - N_SCALARS
-    assert sp in (LEGACY_SPARSE_PLANES, SPARSE_PLANES), w.shape
+    ns = int(getattr(net1, "n_scalars", N_SCALARS_S16 if w.shape[1] in (LEGACY_SPARSE_PLANES + N_SCALARS_S16, SPARSE_PLANES + N_SCALARS_S16) else N_SCALARS))
+    sp = w.shape[1] - ns
+    assert sp in (LEGACY_SPARSE_PLANES, SPARSE_PLANES), (w.shape, ns)
     return list(V2_DEAD_PLANES) + [sp + s for s in V2_DEAD_ALL_SCALARS]
 
 
@@ -961,13 +1263,14 @@ def zero_v2_dead_channels(net1=None, t2=None, c_trunk=None):
             info["net1_norm_after"] = after
         if t2 is not None:
             w = t2.inp[0].weight
+            ns = int(getattr(t2, "n_scalars", N_SCALARS))
             ct = c_trunk if c_trunk is not None else getattr(t2, "c_trunk", None)
             if ct is not None:
-                sp = w.shape[1] - ct - N_SCALARS
-                assert sp in (LEGACY_SPARSE_PLANES, SPARSE_PLANES), (w.shape, ct)
+                sp = w.shape[1] - ct - ns
+                assert sp in (LEGACY_SPARSE_PLANES, SPARSE_PLANES), (w.shape, ct, ns)
             else:
                 sp = SPARSE_PLANES
-                ct = w.shape[1] - sp - N_SCALARS
+                ct = w.shape[1] - sp - ns
             cols = t2_dead_input_indices(ct, sparse_planes=sp)
             before = {c: float(w[:, c].norm().item()) for c in cols}
             w[:, cols] = 0.0
@@ -987,14 +1290,14 @@ def parse_arch(arch):
     return ch, blocks, heads
 
 
-def build_t1(arch, hex_planes=False, rich_head=False, pos_tf=0):
+def build_t1(arch, hex_planes=False, rich_head=False, pos_tf=0, n_scalars=N_SCALARS):
     if arch.startswith("pos:"):
         ch, blocks, heads = parse_arch(arch[4:])
-        net = PosNet(ch, blocks, hex_planes=hex_planes, rich_head=rich_head, pos_tf=pos_tf)
+        net = PosNet(ch, blocks, hex_planes=hex_planes, rich_head=rich_head, pos_tf=pos_tf, n_scalars=n_scalars)
         if heads:
             net.blocks = init_trunk(nn.Sequential(*[TfBlock(ch, heads) for _ in range(blocks)]), ch)
         return net
-    net = build(arch)
+    net = build(arch, n_scalars=n_scalars)
     if rich_head and hasattr(net, "head") and hasattr(net, "stem"):
         net.head = RichValueHead(net.stem[0].out_channels)
     return net
@@ -1021,9 +1324,10 @@ def _mask_inactive_(act, cnt):
 
 
 def dense_masked(act, scal):
-    """Pre-masked sparse rows (inactive slots == SPARSE_DIM) -> dense [B, 1241] on act's device."""
+    """Pre-masked sparse rows (inactive slots == SPARSE_DIM) -> dense [B, SPARSE_DIM + n_scalars] on act's device."""
     b = act.shape[0]
-    x = torch.zeros(b, SPARSE_DIM + N_SCALARS, device=act.device, dtype=scal.dtype)
+    ns = scal.shape[1]
+    x = torch.zeros(b, SPARSE_DIM + ns, device=act.device, dtype=scal.dtype)
     x.scatter_(1, act.long(), 1.0)
     x[:, SPARSE_DIM:] = scal
     return x
@@ -1038,20 +1342,22 @@ def sparse_planes_masked(act):
 
 
 def dense(act, cnt, scal):
-    """Sparse feature rows -> dense [B, 1241] on act's device."""
+    """Sparse feature rows -> dense [B, SPARSE_DIM + n_scalars] on act's device."""
     b = act.shape[0]
+    ns = scal.shape[1]
     slots = torch.arange(MAX_ACTIVE, device=act.device)[None, :]
     a = act.long().masked_fill(slots >= cnt[:, None].long(), SPARSE_DIM)
-    x = torch.zeros(b, SPARSE_DIM + N_SCALARS, device=act.device, dtype=scal.dtype)
+    x = torch.zeros(b, SPARSE_DIM + ns, device=act.device, dtype=scal.dtype)
     x.scatter_(1, a, 1.0)
     x[:, SPARSE_DIM:] = scal
     return x
 
 
-def planes_of(x):
+def planes_of(x, n_scalars=None):
     b = x.shape[0]
+    ns = int(x.shape[1] - SPARSE_DIM) if n_scalars is None else int(n_scalars)
     p = x[:, :SPARSE_DIM].reshape(b, SPARSE_PLANES, N, N)
-    s = x[:, SPARSE_DIM:].reshape(b, N_SCALARS, 1, 1).expand(b, N_SCALARS, N, N)
+    s = x[:, SPARSE_DIM : SPARSE_DIM + ns].reshape(b, ns, 1, 1).expand(b, ns, N, N)
     return torch.cat([p, s], 1)
 
 
@@ -1068,7 +1374,7 @@ class Trunk(nn.Module):
         self.update_unused_head_bn = bool(update_unused_head_bn)
 
     def _trunk_h(self, x):
-        inp = self.net.inputs(x) if hasattr(self.net, "inputs") else planes_of(x)
+        inp = self.net.inputs(x) if hasattr(self.net, "inputs") else planes_of(x, n_scalars=getattr(self.net, "n_scalars", None))
         h = self.net.blocks(self.net.stem(inp))
         tf_blocks = getattr(self.net, "tf_blocks", None)
         if tf_blocks is not None:
@@ -1105,9 +1411,11 @@ class Conv3x3PoolEHead(Conv3x3PoolHead):
 
 class T2Net(nn.Module):
     def __init__(self, c_trunk, ch, blocks, lview=False, heads=0, energy_arch="orig",
-                 vhead_res=False, kid_move_gather=False, kid_adv=False):
+                 vhead_res=False, kid_move_gather=False, kid_adv=False, n_scalars=N_SCALARS):
         super().__init__()
         self.c_trunk = int(c_trunk)
+        self.n_scalars = int(n_scalars)
+        assert self.n_scalars in VALID_N_SCALARS, self.n_scalars
         self.lview = lview
         self.energy_arch = energy_arch
         self.kid_adv = bool(kid_adv)
@@ -1116,7 +1424,7 @@ class T2Net(nn.Module):
         # position's value (tier 1) and the energy of a complete turn.
         self.n_scalar = 3 if lview else 1
         self.inp = nn.Sequential(
-            nn.Conv2d(c_trunk + SPARSE_PLANES + N_SCALARS, ch, 1, bias=False), norm2d(ch), nn.ReLU()
+            nn.Conv2d(c_trunk + SPARSE_PLANES + self.n_scalars, ch, 1, bias=False), norm2d(ch), nn.ReLU()
         )
         self.blocks = init_trunk(nn.Sequential(*[TfBlock(ch, heads) if heads else ResBlock(ch) for _ in range(blocks)]), ch)
         assert not kid_move_gather or lview, "--kid-move-gather requires --lview (move slots are shared with fates/spawns in legacy 37-slot layout)"
@@ -1157,7 +1465,7 @@ class T2Net(nn.Module):
                 self.ehead(y)
 
     def forward_features(self, h, x):
-        return self.blocks(self.inp(torch.cat([h, planes_of(x)], 1)))
+        return self.blocks(self.inp(torch.cat([h, planes_of(x, n_scalars=self.n_scalars)], 1)))
 
     def forward_root(self, h, x):
         """Node value and (for --lview) position value without computing kid logits or energy."""
@@ -1181,7 +1489,7 @@ class T2Net(nn.Module):
             c = h_roots.shape[1]
             yh = F.conv2d(h_roots, w[:, :c])
             yp = F.conv2d(planes, w[:, c : c + SPARSE_PLANES])
-            ys = F.linear(scal, w[:, c + SPARSE_PLANES :, 0, 0])[:, :, None, None]
+            ys = F.linear(scal[:, : self.n_scalars], w[:, c + SPARSE_PLANES :, 0, 0])[:, :, None, None]
             y = self.blocks(self.inp[2](self.inp[1](yh[grp] + yp + ys)))
         if detach:
             y = y.detach()
@@ -1231,7 +1539,7 @@ class T2Net(nn.Module):
         return logit, vlog, sv[:, 0], sv[:, 1:]
 
 
-def translate_t2(sd, lview, c_trunk=None):
+def translate_t2(sd, lview, c_trunk=None, n_scalars=None):
     """Old (37 shared slots, one scalar) tier-2 weights as an --lview head's
     starting point: each kind's slot range takes the old slots, the position
     value starts as the old node value (what tier 1 read with --t1-from-t2),
@@ -1240,21 +1548,36 @@ def translate_t2(sd, lview, c_trunk=None):
     Lattice-view weights from before the energy had its own head get one
     copied from the value head's layers and its energy output (same outputs).
     When `c_trunk` is supplied, also auto-widens legacy 25-plane `inp.0.weight`
-    (c_trunk + 25 + 16 -> c_trunk + 26 + 16) with an exact 0.0 LV_WATER column."""
+    with an exact 0.0 LV_WATER column, and 16->22 scalar `inp.0.weight` when
+    `n_scalars == 22`."""
     if lview and sd["kid.weight"].shape[0] == 2 * LV_SLOTS:
         sd = with_ehead(sd)
         if c_trunk is not None and "inp.0.weight" in sd:
-            w_new, widened = widen_t2_inp_weight(sd["inp.0.weight"], c_trunk)
+            w = sd["inp.0.weight"]
+            w_new, widened = widen_t2_inp_weight(w, c_trunk)
             if widened:
                 sd = dict(sd)
                 sd["inp.0.weight"] = w_new
+                w = w_new
+            if n_scalars == N_SCALARS:
+                w_mp, mp_w = widen_t2_inp_mp(w, c_trunk)
+                if mp_w:
+                    sd = dict(sd)
+                    sd["inp.0.weight"] = w_mp
         return sd
     if not lview:
         if c_trunk is not None and "inp.0.weight" in sd:
-            w_new, widened = widen_t2_inp_weight(sd["inp.0.weight"], c_trunk)
+            w = sd["inp.0.weight"]
+            w_new, widened = widen_t2_inp_weight(w, c_trunk)
             if widened:
                 sd = dict(sd)
                 sd["inp.0.weight"] = w_new
+                w = w_new
+            if n_scalars == N_SCALARS:
+                w_mp, mp_w = widen_t2_inp_mp(w, c_trunk)
+                if mp_w:
+                    sd = dict(sd)
+                    sd["inp.0.weight"] = w_mp
         return sd
     sd = dict(sd)
     for k in ("kid.weight", "kid.bias"):
@@ -1272,11 +1595,16 @@ def translate_t2(sd, lview, c_trunk=None):
     w = sd["inp.0.weight"]
     if c_trunk is not None:
         c = int(c_trunk)
-        sp_in = w.shape[1] - c - N_SCALARS
+        rem = w.shape[1] - c
+        if rem in (LEGACY_SPARSE_PLANES + N_SCALARS_S16, SPARSE_PLANES + N_SCALARS_S16):
+            sp_in = rem - N_SCALARS_S16
+        else:
+            sp_in = rem - N_SCALARS
         assert sp_in in (LEGACY_SPARSE_PLANES, SPARSE_PLANES), (w.shape, c_trunk)
     else:
-        c_26 = w.shape[1] - SPARSE_PLANES - N_SCALARS
-        c_25 = w.shape[1] - LEGACY_SPARSE_PLANES - N_SCALARS
+        ns_guess = int(n_scalars) if n_scalars is not None else N_SCALARS_S16
+        c_26 = w.shape[1] - SPARSE_PLANES - ns_guess
+        c_25 = w.shape[1] - LEGACY_SPARSE_PLANES - ns_guess
         if c_25 > 0 and c_25 % 8 == 0 and c_26 % 8 != 0:
             c, sp_in = c_25, LEGACY_SPARSE_PLANES
         else:
@@ -1297,6 +1625,8 @@ def translate_t2(sd, lview, c_trunk=None):
     new[:, c + 24] = 0
     if sp_in == LEGACY_SPARSE_PLANES:
         new, _ = widen_t2_inp_weight(new, c)
+    if n_scalars == N_SCALARS:
+        new, _ = widen_t2_inp_mp(new, c)
     sd["inp.0.weight"] = new
     return with_ehead(sd)
 
@@ -1363,16 +1693,20 @@ class Tier2Export(nn.Module):
         return out
 
 
-def export_onnx(trunk, t2, out, dev, value_prior_tau=0.0, t1_from_t2=False, t1_node=False, t1_trunk=False, lview_v2=False):
+def export_onnx(trunk, t2, out, dev, value_prior_tau=0.0, t1_from_t2=False, t1_node=False, t1_trunk=False, lview_v2=False, n_scalars=None):
     """`tier1.onnx` (turn start -> value, fp16 trunk image), `tier2.onnx`
     (trunk image + node + children -> children's logits and values, node
-    value) and `lattice.json` (the trunk's width)."""
+    value) and `lattice.json` (the trunk's width, sparse_planes, n_scalars)."""
     trunk.eval()
     t2.eval()
+    ns = int(n_scalars) if n_scalars is not None else int(getattr(t2, "n_scalars", getattr(trunk.net, "n_scalars", N_SCALARS)))
+    assert ns in VALID_N_SCALARS, ns
+    assert int(getattr(trunk.net, "n_scalars", ns)) == ns, (getattr(trunk.net, "n_scalars", None), ns)
+    assert int(getattr(t2, "n_scalars", ns)) == ns, (getattr(t2, "n_scalars", None), ns)
     b, k = 64, 24
     c = trunk.net.stem[0].out_channels
     pad = torch.full((b, MAX_ACTIVE), SPARSE_DIM, dtype=torch.int32, device=dev)
-    sc = torch.zeros(b, N_SCALARS, device=dev)
+    sc = torch.zeros(b, ns, device=dev)
     torch.onnx.export(
         Tier1Export(trunk, None if t1_trunk else t2 if t1_from_t2 or t2.lview else None, not t1_node).to(dev).eval(),
         (pad, sc),
@@ -1410,7 +1744,7 @@ def export_onnx(trunk, t2, out, dev, value_prior_tau=0.0, t1_from_t2=False, t1_n
         dynamo=False,
     )
     with open(os.path.join(out, "lattice.json"), "w") as f:
-        meta = {"c_trunk": c, "trunk_gather": True, "sparse_planes": SPARSE_PLANES}
+        meta = {"c_trunk": c, "trunk_gather": True, "sparse_planes": SPARSE_PLANES, "n_scalars": ns}
         if t2.lview:
             meta["lview"] = True
         if lview_v2:
@@ -2088,12 +2422,31 @@ def cdf_loss(trunk, head, xs, ys, idx, x=None):
     return cdf_loss_from_h(head, h, ys[idx])
 
 
-def load_energy(dirs):
+def _convert_e_scalars(sc, target_n_scalars):
+    src_ns = sc.shape[-1]
+    if src_ns == target_n_scalars:
+        return sc
+    if src_ns == N_SCALARS_S16 and target_n_scalars == N_SCALARS:
+        return upcast_mp_scalars(sc, turn=None, exact_turn=False)
+    assert src_ns == N_SCALARS and target_n_scalars == N_SCALARS_S16, (src_ns, target_n_scalars)
+    return sc[..., :N_SCALARS_S16]
+
+
+def load_energy(dirs, n_scalars=N_SCALARS):
     global LOAD_ENERGY_GROUP_DIRS
+    n_scalars = int(n_scalars)
+    assert n_scalars in VALID_N_SCALARS, n_scalars
+    target_dt = E_DTYPE_S16 if n_scalars == N_SCALARS_S16 else E_DTYPE
+    rec_to_dt = {
+        E_DTYPE.itemsize: (E_DTYPE, False),
+        E_DTYPE_S16.itemsize: (E_DTYPE_S16, False),
+        E_DTYPE_V1.itemsize: (E_DTYPE_V1, True),
+        E_DTYPE_V1_S16.itemsize: (E_DTYPE_V1_S16, True),
+    }
     path_dirs = [(d, p) for d in dirs for p in sorted(glob.glob(os.path.join(d, "t1e", "chunk_*.bin")))]
     if not path_dirs:
         LOAD_ENERGY_GROUP_DIRS = []
-        return np.zeros(0, E_DTYPE)
+        return np.zeros(0, target_dt)
     meta = []
     tot = 0
     for d, p in path_dirs:
@@ -2102,24 +2455,28 @@ def load_energy(dirs):
         assert head[:4] == b"MLTE", (p, head[:4])
         count, rec = np.frombuffer(head[8:16], "<u4")
         count, rec = int(count), int(rec)
-        assert rec in (E_DTYPE.itemsize, E_DTYPE_V1.itemsize), (p, rec)
+        assert rec in rec_to_dt, (p, rec)
         meta.append((d, p, count, rec))
         tot += count
-    out = np.empty(tot, E_DTYPE)
+    out = np.empty(tot, target_dt)
     pos = 0
     dir_groups = []
     for d, p, count, rec in meta:
         if count == 0:
             continue
         sl = out[pos : pos + count]
-        if rec == E_DTYPE.itemsize:
+        if rec == target_dt.itemsize:
             _read_into(p, sl, rec)
         else:
-            tmp = np.empty(count, E_DTYPE_V1)
+            src_dt, is_v1 = rec_to_dt[rec]
+            tmp = np.empty(count, src_dt)
             _read_into(p, tmp, rec)
-            for k in E_DTYPE_V1.names:
-                sl[k] = tmp[k]
-            sl["q"] = sl["sv"] = sl["prior"] = np.nan
+            for k in src_dt.names:
+                if k != "scalars":
+                    sl[k] = tmp[k]
+            sl["scalars"] = _convert_e_scalars(tmp["scalars"], n_scalars)
+            if is_v1:
+                sl["q"] = sl["sv"] = sl["prior"] = np.nan
         ng_chunk = int((sl["kind"] == 0).sum())
         if dir_groups and dir_groups[-1][0] == d:
             dir_groups[-1][1] += ng_chunk
@@ -2203,7 +2560,7 @@ E_HDR_DTYPE = np.dtype(
         ("prior", "<f4"),
     ]
 )
-assert E_HDR_DTYPE.itemsize == 20 and E_DTYPE.fields["active"][1] == 20
+assert E_HDR_DTYPE.itemsize == 20 and E_DTYPE.fields["active"][1] == 20 and E_DTYPE_S16.fields["active"][1] == 20
 
 
 class ESet:
@@ -2214,8 +2571,10 @@ class ESet:
 
     def __init__(self, recs, dev):
         self._init_meta(recs, dev)
+        self.n_scalars = int(recs["scalars"].shape[1]) if len(recs) > 0 else int(recs.dtype["scalars"].shape[0])
         host = lambda a, dt=None: torch.from_numpy(np.ascontiguousarray(a, dtype=dt))
         self._mms = None
+        self._mm_n_scalars = None
         self._chunk_offs = None
         self._chunk_offs_hi = None
         self._row_map = None
@@ -2262,56 +2621,64 @@ class ESet:
         self._pin_slot = 0
 
     @classmethod
-    def from_dirs(cls, dirs, dev, min_visits=0):
-        """Zero-copy memmap + 8-thread 20B-header ESet loader for v2 `t1e/chunk_*.bin`.
+    def from_dirs(cls, dirs, dev, min_visits=0, n_scalars=N_SCALARS):
+        """Zero-copy memmap + 8-thread 20B-header ESet loader for v2 `t1e/chunk_*.bin`
+        (supports mixed 16-scalar `E_REC_BYTES_S16` and 22-scalar `E_REC_BYTES` chunks
+        with on-demand exact 1-pt ground-truth upcast).
         Avoids allocating ~10 GB of anonymous RAM (active/scalars stay page-cached on disk
         and gather on demand per batch). Falls back to `load_energy` if any v1 chunk exists.
         Returns `(es, group_dirs, keep_g)`."""
         global LOAD_ENERGY_GROUP_DIRS
+        n_scalars = int(n_scalars)
+        assert n_scalars in VALID_N_SCALARS, n_scalars
+        target_dt = E_DTYPE_S16 if n_scalars == N_SCALARS_S16 else E_DTYPE
         path_dirs = [(d, p) for d in dirs for p in sorted(glob.glob(os.path.join(d, "t1e", "chunk_*.bin")))]
         if not path_dirs:
             LOAD_ENERGY_GROUP_DIRS = []
-            return cls(np.zeros(0, E_DTYPE), dev), [], np.zeros(0, dtype=bool)
+            return cls(np.zeros(0, target_dt), dev), [], np.zeros(0, dtype=bool)
         meta = []
         tot_rows = 0
         all_v2 = True
+        valid_recs = (E_DTYPE.itemsize, E_DTYPE_S16.itemsize, E_DTYPE_V1.itemsize, E_DTYPE_V1_S16.itemsize)
         for d, p in path_dirs:
             with open(p, "rb") as f:
                 head = f.read(16)
             assert head[:4] == b"MLTE", (p, head[:4])
             count, rec = np.frombuffer(head[8:16], "<u4")
             count, rec = int(count), int(rec)
-            assert rec in (E_DTYPE.itemsize, E_DTYPE_V1.itemsize), (p, rec)
+            assert rec in valid_recs, (p, rec)
             if count == 0:
                 continue
-            if rec != E_DTYPE.itemsize:
+            if rec not in (E_DTYPE.itemsize, E_DTYPE_S16.itemsize):
                 all_v2 = False
-            meta.append((d, p, count))
+            meta.append((d, p, count, rec))
             tot_rows += count
         if tot_rows == 0:
             LOAD_ENERGY_GROUP_DIRS = []
-            return cls(np.zeros(0, E_DTYPE), dev), [], np.zeros(0, dtype=bool)
+            return cls(np.zeros(0, target_dt), dev), [], np.zeros(0, dtype=bool)
         if not all_v2:
-            e_raw = load_energy(dirs)
+            e_raw = load_energy(dirs, n_scalars=n_scalars)
             e_gd = list(LOAD_ENERGY_GROUP_DIRS)
             e_filt, keep_g = root_groups(e_raw, min_visits, return_mask=True)
             del e_raw
             return cls(e_filt, dev), e_gd, keep_g
         mms = []
+        mm_ns = []
         offs = np.empty(len(meta) + 1, dtype=np.int64)
         offs[0] = 0
-        for i, (_, p, cnt) in enumerate(meta):
-            mms.append(np.memmap(p, dtype=E_DTYPE, mode="r", offset=16, shape=(cnt,)))
+        for i, (_, p, cnt, rec) in enumerate(meta):
+            dt_i = E_DTYPE_S16 if rec == E_DTYPE_S16.itemsize else E_DTYPE
+            mms.append(np.memmap(p, dtype=dt_i, mode="r", offset=16, shape=(cnt,)))
+            mm_ns.append(N_SCALARS_S16 if rec == E_DTYPE_S16.itemsize else N_SCALARS)
             offs[i + 1] = offs[i] + cnt
         hdr = np.empty(tot_rows, dtype=E_HDR_DTYPE)
         hdr_u8 = hdr.view(np.uint8).reshape(tot_rows, 20)
         chunk_ng = [0] * len(mms)
-        rec_sz = E_DTYPE.itemsize
 
         def _scan(idx):
             mm_i = mms[idx]
             a, b = int(offs[idx]), int(offs[idx + 1])
-            raw = np.ndarray((len(mm_i), rec_sz), dtype=np.uint8, buffer=mm_i)
+            raw = np.ndarray((len(mm_i), mm_i.dtype.itemsize), dtype=np.uint8, buffer=mm_i)
             hdr_u8[a:b] = raw[:, :20]
             chunk_ng[idx] = int((hdr["kind"][a:b] == 0).sum())
 
@@ -2322,7 +2689,7 @@ class ESet:
         else:
             _scan(0)
         dir_groups = []
-        for (d, _, _), ng_c in zip(meta, chunk_ng):
+        for (d, _, _, _), ng_c in zip(meta, chunk_ng):
             if dir_groups and dir_groups[-1][0] == d:
                 dir_groups[-1][1] += ng_c
             else:
@@ -2332,7 +2699,7 @@ class ESet:
         kind = hdr["kind"]
         starts = np.flatnonzero(kind == 0)
         if len(starts) == 0:
-            return cls(np.zeros(0, E_DTYPE), dev), group_dirs, np.zeros(0, dtype=bool)
+            return cls(np.zeros(0, target_dt), dev), group_dirs, np.zeros(0, dtype=bool)
         first = int(starts[0])
         if min_visits > 0:
             k_tail = kind[first:]
@@ -2341,7 +2708,7 @@ class ESet:
             tot = np.add.reduceat(v_f, starts - first)
             keep_g = tot >= min_visits
             if not bool(keep_g.any()):
-                return cls(np.zeros(0, E_DTYPE), dev), group_dirs, keep_g
+                return cls(np.zeros(0, target_dt), dev), group_dirs, keep_g
         else:
             keep_g = np.ones(len(starts), dtype=bool)
         if first == 0 and bool(keep_g.all()):
@@ -2356,7 +2723,9 @@ class ESet:
             hdr_use = hdr[row_map]
         obj = cls.__new__(cls)
         obj._init_meta(hdr_use, dev)
+        obj.n_scalars = n_scalars
         obj._mms = mms
+        obj._mm_n_scalars = mm_ns
         obj._chunk_offs = offs
         obj._chunk_offs_hi = offs[1:]
         obj._row_map = row_map
@@ -2375,7 +2744,7 @@ class ESet:
             sub = self._mms[c0][phys - self._chunk_offs[c0]]
             act_np[:] = sub["active"].view(np.int16)
             cnt_np[:] = sub["n_active"]
-            scal_np[:] = sub["scalars"]
+            scal_np[:] = _convert_e_scalars(sub["scalars"], self.n_scalars)
             return
         order = np.argsort(cids)
         c_sorted = cids[order]
@@ -2394,14 +2763,15 @@ class ESet:
             sub = self._mms[cid][loc]
             act_np[pos_idx] = sub["active"].view(np.int16)
             cnt_np[pos_idx] = sub["n_active"]
-            scal_np[pos_idx] = sub["scalars"]
+            scal_np[pos_idx] = _convert_e_scalars(sub["scalars"], self.n_scalars)
 
     def _gather_to_dev(self, rows_cpu):
         m = len(rows_cpu)
+        ns = self.n_scalars
         if m == 0:
             return (
                 torch.empty((0, MAX_ACTIVE), dtype=torch.int16, device=self.dev),
-                torch.empty((0, N_SCALARS), dtype=torch.float32, device=self.dev),
+                torch.empty((0, ns), dtype=torch.float32, device=self.dev),
             )
         if self._mms is not None:
             rows_np = rows_cpu.numpy()
@@ -2414,7 +2784,7 @@ class ESet:
                     cap = max(m, 4096)
                     self._pin_act[s] = torch.empty((cap, MAX_ACTIVE), dtype=torch.int16, pin_memory=True)
                     self._pin_cnt[s] = torch.empty(cap, dtype=torch.uint8, pin_memory=True)
-                    self._pin_scal[s] = torch.empty((cap, N_SCALARS), dtype=torch.float32, pin_memory=True)
+                    self._pin_scal[s] = torch.empty((cap, ns), dtype=torch.float32, pin_memory=True)
                 pa = self._pin_act[s][:m]
                 pc = self._pin_cnt[s][:m]
                 ps = self._pin_scal[s][:m]
@@ -2431,7 +2801,7 @@ class ESet:
                 return act_d, scal_d
             act_t = torch.empty((m, MAX_ACTIVE), dtype=torch.int16)
             cnt_t = torch.empty(m, dtype=torch.uint8)
-            scal_t = torch.empty((m, N_SCALARS), dtype=torch.float32)
+            scal_t = torch.empty((m, ns), dtype=torch.float32)
             self._fill_memmap(rows_np, act_t.numpy(), cnt_t.numpy(), scal_t.numpy())
             _mask_inactive_(act_t, cnt_t)
             return act_t.to(self.dev), scal_t.to(self.dev)
@@ -2443,7 +2813,7 @@ class ESet:
             if self._pin_act[s] is None or self._pin_act[s].shape[0] < m:
                 cap = max(m, 4096)
                 self._pin_act[s] = torch.empty((cap, MAX_ACTIVE), dtype=self.act.dtype, pin_memory=True)
-                self._pin_scal[s] = torch.empty((cap, N_SCALARS), dtype=self.scal.dtype, pin_memory=True)
+                self._pin_scal[s] = torch.empty((cap, ns), dtype=self.scal.dtype, pin_memory=True)
             pa = self._pin_act[s][:m]
             ps = self._pin_scal[s][:m]
             torch.index_select(self.act, 0, rows_cpu, out=pa)
@@ -2473,16 +2843,17 @@ class ESet:
     def root_board_state_cpu(self):
         """Return `(active_u16, n_active_u8, scalars_f32)` numpy arrays for the `self.n` root rows."""
         m = self.n
+        ns = self.n_scalars
         if m == 0:
             return (
                 np.empty((0, MAX_ACTIVE), dtype=np.uint16),
                 np.empty(0, dtype=np.uint8),
-                np.empty((0, N_SCALARS), dtype=np.float32),
+                np.empty((0, ns), dtype=np.float32),
             )
         if self._mms is not None:
             act_i16 = np.empty((m, MAX_ACTIVE), dtype=np.int16)
             cnt_u8 = np.empty(m, dtype=np.uint8)
-            scal_f32 = np.empty((m, N_SCALARS), dtype=np.float32)
+            scal_f32 = np.empty((m, ns), dtype=np.float32)
             self._fill_memmap(self.root_cpu.numpy(), act_i16, cnt_u8, scal_f32)
             return act_i16.view(np.uint16), cnt_u8, scal_f32
         r = self.root_cpu
@@ -3067,6 +3438,7 @@ def load_teacher_models(teacher_dir, dev, need_t2=False, tag="teacher"):
         or ("pos_value_bce_excess" in (tm.get("holdout") or {}))
         or ("pos_value_bce_excess" in (tm.get("holdout_before") or {}))
     )
+    t_n_scalars = int(tm.get("n_scalars") or n_scalars_of(tn1_path, default=N_SCALARS_S16))
     saved = (_sl.NORM, _sl.GPOOL, _sl.GPOOL_SE)
     try:
         _sl.NORM = tm.get("norm", "bn")
@@ -3077,10 +3449,11 @@ def load_teacher_models(teacher_dir, dev, need_t2=False, tag="teacher"):
             hex_planes=bool(tm.get("hex_planes") or has_hex_planes(tn1_path)),
             rich_head=bool(tm.get("t1_rich_head") or has_t1_rich_head(tn1_path)),
             pos_tf=int(tm.get("pos_tf") or pos_tf_of(tn1_path)),
+            n_scalars=t_n_scalars,
         ).to(dev)
         sd1 = torch.load(tn1_path, map_location=dev)
         if isinstance(tn1, PosNet):
-            sd1 = pos_from_res(sd1)
+            sd1 = pos_from_res(sd1, n_scalars=t_n_scalars)
         load_lenient(tn1, sd1, f"{tag} net1")
         tn1.eval()
         for p in tn1.parameters():
@@ -3099,8 +3472,9 @@ def load_teacher_models(teacher_dir, dev, need_t2=False, tag="teacher"):
                 vhead_res=bool(tm.get("vhead_res") or has_vhead_res(tt2_path)),
                 kid_move_gather=bool(tm.get("kid_move_gather") or has_kid_move_gather(tt2_path)),
                 kid_adv=bool(tm.get("kid_adv") or has_kid_adv(tt2_path)),
+                n_scalars=t_n_scalars,
             ).to(dev)
-            load_lenient(tt2, translate_t2(torch.load(tt2_path, map_location=dev), t_lview, c_trunk=tn1.stem[0].out_channels), f"{tag} t2")
+            load_lenient(tt2, translate_t2(torch.load(tt2_path, map_location=dev), t_lview, c_trunk=tn1.stem[0].out_channels, n_scalars=t_n_scalars), f"{tag} t2")
             tt2.eval()
             for p in tt2.parameters():
                 p.requires_grad_(False)
@@ -3117,6 +3491,7 @@ def load_teacher_models(teacher_dir, dev, need_t2=False, tag="teacher"):
         "t1_node": t_t1_node,
         "lview": t_lview,
         "lview_v2": bool(tm.get("lview_v2") or lview_v2_of(tn1_path)),
+        "n_scalars": t_n_scalars,
     }
     return t_trunk, tt2, tv1, info
 
@@ -3240,10 +3615,12 @@ def widen_opt_payload_for_water(payload, expected_group_shapes=None, c_trunk=Non
         return payload, []
 
     pos_legacy_in = (
-        LEGACY_POS_PLANES + POS_SCALARS + 1,
-        LEGACY_POS_PLANES + POS_SCALARS + 1 + HEX_PLANES_COUNT,
+        LEGACY_POS_PLANES + POS_SCALARS_S16 + 1,
+        LEGACY_POS_PLANES + POS_SCALARS_S16 + 1 + HEX_PLANES_COUNT,
+        LEGACY_POS_PLANES + POS_SCALARS_S22 + 1,
+        LEGACY_POS_PLANES + POS_SCALARS_S22 + 1 + HEX_PLANES_COUNT,
     )
-    res_legacy_in = LEGACY_SPARSE_PLANES + N_SCALARS
+    res_legacy_in = (LEGACY_SPARSE_PLANES + N_SCALARS_S16, LEGACY_SPARSE_PLANES + N_SCALARS)
 
     targets = []
     for gi, (names, shapes, pg) in enumerate(zip(param_names, group_shapes, param_groups)):
@@ -3264,12 +3641,14 @@ def widen_opt_payload_for_water(payload, expected_group_shapes=None, c_trunk=Non
             if name == "net1.stem.0.weight":
                 if sh[1] in pos_legacy_in:
                     targets.append((gi, pi, pid, name, sh, POS_BOARD_PLANES, LV_GRAVE))
-                elif sh[1] == res_legacy_in:
+                elif sh[1] in res_legacy_in:
                     targets.append((gi, pi, pid, name, sh, LV_WATER, LV_GRAVE))
             elif name == "t2.inp.0.weight":
-                ct = (exp_sh[1] - SPARSE_PLANES - N_SCALARS) if exp_sh is not None else c_trunk
-                if ct is not None and ct > 0 and sh[1] == ct + LEGACY_SPARSE_PLANES + N_SCALARS:
-                    targets.append((gi, pi, pid, name, sh, ct + LV_WATER, ct + LV_GRAVE))
+                for ns in VALID_N_SCALARS:
+                    ct = (exp_sh[1] - SPARSE_PLANES - ns) if exp_sh is not None else c_trunk
+                    if ct is not None and ct > 0 and sh[1] == ct + LEGACY_SPARSE_PLANES + ns:
+                        targets.append((gi, pi, pid, name, sh, ct + LV_WATER, ct + LV_GRAVE))
+                        break
 
     if not targets:
         return payload, []
@@ -3307,6 +3686,119 @@ def widen_opt_payload_for_water(payload, expected_group_shapes=None, c_trunk=Non
     return new_payload, widened_info
 
 
+def widen_opt_payload_for_mp(payload, expected_group_shapes=None, c_trunk=None):
+    """Widen a 16-scalar 26-plane AdamW opt.pt payload to 22-scalar (6 MP scalars sc[16..22]).
+
+    For `net1.stem.0.weight` (PosNet 28->34 or 31->37 at dim-1 idx 27; or ResNet 42->48 at idx 42)
+    and `t2.inp.0.weight` (c_trunk+26+16 -> c_trunk+26+22 at dim-1 idx c_trunk+42):
+      - `exp_avg`: insert 6 exact 0.0 slices
+      - `exp_avg_sq` / `max_exp_avg_sq`: seed 6 slices by cloning `sc[12]` (`turns_left`)
+        second-moment slice (dim-1 idx 26 in PosNet, idx 38 in ResNet, idx c_trunk+26+12 in T2Net)
+        so AdamW has well-scaled [0, 1] variance from step 1
+      - `step` and `compat.bn_stats_crc`: untouched
+      - `compat.group_shapes`: updated to the widened shapes
+    Returns `(new_payload, widened_info)` where `widened_info` is a list of
+    `(param_name, old_shape, new_shape, insert_idx, turns_left_idx)`.
+    """
+    if not isinstance(payload, dict) or "compat" not in payload or "state_dict" not in payload:
+        return payload, []
+    compat = payload["compat"]
+    sd = payload["state_dict"]
+    if not isinstance(compat, dict) or not isinstance(sd, dict):
+        return payload, []
+    param_names = compat.get("param_names")
+    group_shapes = compat.get("group_shapes")
+    param_groups = sd.get("param_groups")
+    state = sd.get("state")
+    if not (
+        isinstance(param_names, list)
+        and isinstance(group_shapes, list)
+        and isinstance(param_groups, list)
+        and isinstance(state, dict)
+        and len(param_names) == len(group_shapes) == len(param_groups)
+    ):
+        return payload, []
+    if expected_group_shapes is not None and (
+        not isinstance(expected_group_shapes, list) or len(expected_group_shapes) != len(group_shapes)
+    ):
+        return payload, []
+
+    pos_s16_in = (
+        POS_PLANES + POS_SCALARS_S16 + 1,
+        POS_PLANES + POS_SCALARS_S16 + 1 + HEX_PLANES_COUNT,
+    )
+    res_s16_in = SPARSE_PLANES + N_SCALARS_S16
+
+    targets = []
+    for gi, (names, shapes, pg) in enumerate(zip(param_names, group_shapes, param_groups)):
+        pids = pg.get("params", ())
+        if len(names) != len(shapes) or len(names) != len(pids):
+            return payload, []
+        if expected_group_shapes is not None and len(expected_group_shapes[gi]) != len(shapes):
+            return payload, []
+        for pi, (name, sh, pid) in enumerate(zip(names, shapes, pids)):
+            if not (isinstance(sh, list) and len(sh) == 4):
+                continue
+            exp_sh = expected_group_shapes[gi][pi] if expected_group_shapes is not None else None
+            if exp_sh is not None:
+                if sh == exp_sh:
+                    continue
+                if not (
+                    isinstance(exp_sh, list)
+                    and len(exp_sh) == 4
+                    and sh[0] == exp_sh[0]
+                    and sh[2:] == exp_sh[2:]
+                    and sh[1] + N_MP_SCALARS == exp_sh[1]
+                ):
+                    continue
+            if name == "net1.stem.0.weight":
+                if sh[1] in pos_s16_in:
+                    targets.append((gi, pi, pid, name, sh, POS_PLANES + POS_SCALARS_S16, POS_PLANES + 12))
+                elif sh[1] == res_s16_in:
+                    targets.append((gi, pi, pid, name, sh, res_s16_in, SPARSE_PLANES + 12))
+            elif name == "t2.inp.0.weight":
+                ct = (exp_sh[1] - SPARSE_PLANES - N_SCALARS) if exp_sh is not None else c_trunk
+                if ct is not None and ct > 0 and sh[1] == ct + SPARSE_PLANES + N_SCALARS_S16:
+                    targets.append((gi, pi, pid, name, sh, ct + SPARSE_PLANES + N_SCALARS_S16, ct + SPARSE_PLANES + 12))
+
+    if not targets:
+        return payload, []
+
+    new_compat = dict(compat)
+    new_group_shapes = [list(g) for g in group_shapes]
+    new_state = dict(state)
+    widened_info = []
+    for gi, pi, pid, name, sh, insert_idx, tl_idx in targets:
+        new_sh = list(sh)
+        new_sh[1] = sh[1] + N_MP_SCALARS
+        new_group_shapes[gi][pi] = new_sh
+        if pid in new_state:
+            st = dict(new_state[pid])
+            if "exp_avg" in st:
+                t = st["exp_avg"]
+                if tuple(t.shape) != tuple(sh):
+                    return payload, []
+                z = torch.zeros((sh[0], N_MP_SCALARS, sh[2], sh[3]), dtype=t.dtype, device=t.device)
+                st["exp_avg"] = torch.cat([t[:, :insert_idx], z, t[:, insert_idx:]], 1)
+            for sk in ("exp_avg_sq", "max_exp_avg_sq"):
+                if sk in st:
+                    t = st[sk]
+                    if tuple(t.shape) != tuple(sh):
+                        return payload, []
+                    seed_sq = t[:, tl_idx : tl_idx + 1].expand(-1, N_MP_SCALARS, -1, -1).clone()
+                    st[sk] = torch.cat([t[:, :insert_idx], seed_sq, t[:, insert_idx:]], 1)
+            new_state[pid] = st
+        widened_info.append((name, tuple(sh), tuple(new_sh), insert_idx, tl_idx))
+
+    new_compat["group_shapes"] = new_group_shapes
+    new_sd = dict(sd)
+    new_sd["state"] = new_state
+    new_payload = dict(payload)
+    new_payload["compat"] = new_compat
+    new_payload["state_dict"] = new_sd
+    return new_payload, widened_info
+
+
 def _try_load_opt_init(opt, opt_init_path, expected_compat, dev):
     """Attempt to warm-start AdamW from `opt_init_path`. Returns `(loaded: bool, message: str | None)`.
     Never raises on missing file, corrupted checkpoint, or any compat/shape mismatch."""
@@ -3324,9 +3816,13 @@ def _try_load_opt_init(opt, opt_init_path, expected_compat, dev):
     if not isinstance(saved_compat, dict):
         return False, f"[opt-init] mismatch/reset: invalid compat header in {opt_init_path}; falling back to fresh AdamW"
     widened_water = []
+    widened_mp = []
     if saved_compat.get("param_names") == expected_compat.get("param_names") and saved_compat.get("group_shapes") != expected_compat.get("group_shapes"):
         payload, widened_water = widen_opt_payload_for_water(payload, expected_group_shapes=expected_compat.get("group_shapes"))
         saved_compat = payload["compat"]
+        if saved_compat.get("group_shapes") != expected_compat.get("group_shapes"):
+            payload, widened_mp = widen_opt_payload_for_mp(payload, expected_group_shapes=expected_compat.get("group_shapes"))
+            saved_compat = payload["compat"]
     reasons = []
     for k, exp_v in expected_compat.items():
         got_v = saved_compat.get(k)
@@ -3378,7 +3874,12 @@ def _try_load_opt_init(opt, opt_init_path, expected_compat, dev):
         g["betas"] = (0.9, 0.999)
         for k in ("initial_lr", "max_lr", "min_lr", "base_momentum", "max_momentum"):
             g.pop(k, None)
-    w_note = f", auto-widened {len(widened_water)} tensor(s) for LV_WATER=25" if widened_water else ""
+    w_notes = []
+    if widened_water:
+        w_notes.append(f"auto-widened {len(widened_water)} tensor(s) for LV_WATER=25")
+    if widened_mp:
+        w_notes.append(f"auto-widened {len(widened_mp)} tensor(s) for MP scalars=22")
+    w_note = (", " + ", ".join(w_notes)) if w_notes else ""
     return True, f"[opt-init] loaded warm AdamW state from {opt_init_path} ({expected_compat['param_count']} params, {len(opt.param_groups)} groups{w_note})"
 
 
@@ -3470,6 +3971,7 @@ def main():
     ap.add_argument("--value-prior-tau", type=float, default=0.0, help="export with value-based search priors at this temperature (lattice.json); the prior head is then unused")
     ap.add_argument("--lview", action="store_true", help="lattice-view records (lview.rs): per-kind output slots, a position-value output (tier 1 reads it) and an energy output trained on t1e/ groups")
     ap.add_argument("--lview-v2", action="store_true", help="lattice-view v2 encoding (plane 24 spawn-skip, stage/net-worth/necro-escape/gy scalars); auto-preserved whenever input checkpoint meta.json/lattice.json has lview_v2: true")
+    ap.add_argument("--n-scalars", type=int, choices=VALID_N_SCALARS, default=None, help="input scalar count (16 legacy or 22 multi-point; default: infer from --t1/--init/--average, defaulting to 16 on legacy checkpoints, or 22 from scratch)")
     ap.add_argument("--outcome-weight", type=float, default=0.0, help="blend weight in [0, 1] on real game outcome loss for t1 records stamped with stepsp::outcome_code at offset 14 (bits 0-1: 1=loss 0.0, 2=draw 0.5, 3=win 1.0; 0=unknown/legacy uses search target only)")
     ap.add_argument("--outcome-weight-min", type=float, default=None, help="opt-in depth-ramped outcome weight at turn 0 (requires --outcome-weight-max; linear in clamp(turn / 29, 0, 1); default None = legacy scalar --outcome-weight)")
     ap.add_argument("--outcome-weight-max", type=float, default=None, help="opt-in depth-ramped outcome weight at turn >= 29 (requires --outcome-weight-min; linear in clamp(turn / 29, 0, 1); default None = legacy scalar --outcome-weight)")
@@ -3687,6 +4189,14 @@ def main():
         or lview_v2_of(args.init)
         or (args.average and any(lview_v2_of(os.path.join(d, "net.pt")) for d in args.average))
     )
+    if args.n_scalars is not None:
+        n_scalars = int(args.n_scalars)
+    else:
+        ckpt_paths = [p for p in (args.t1, args.init, avg_last_n1, avg_last_t2) if p]
+        if ckpt_paths:
+            n_scalars = max(n_scalars_of(p, default=N_SCALARS_S16) for p in ckpt_paths)
+        else:
+            n_scalars = N_SCALARS
     if _sl.NORM != "bn":
         print(f"normalization: {_sl.NORM} (no batch statistics{'' if _sl.NORM != 'onenorm' else ' but the trunk ends'})")
     if _sl.GPOOL:
@@ -3707,11 +4217,12 @@ def main():
         print("kid_adv enabled (vlog anchored as sv[:,0].detach() + delta_kid)")
     if lview_v2:
         print("lview_v2 enabled (meta.json and lattice.json will carry lview_v2: true)")
-    net1 = build_t1(args.t1_arch, hex_planes=hex_planes, rich_head=t1_rich_head, pos_tf=pos_tf).to(dev)
+    print(f"n_scalars: {n_scalars} (PosNet scalars={pos_scalars_for(n_scalars)}, T2Net scalars={n_scalars})")
+    net1 = build_t1(args.t1_arch, hex_planes=hex_planes, rich_head=t1_rich_head, pos_tf=pos_tf, n_scalars=n_scalars).to(dev)
     if args.t1:
         sd = torch.load(args.t1, map_location=dev)
         if isinstance(net1, PosNet):
-            sd = pos_from_res(sd)
+            sd = pos_from_res(sd, n_scalars=n_scalars)
         load_lenient(net1, sd, "tier 1", allow_fresh_head=t1_rich_head)
     trunk = Trunk(net1, update_unused_head_bn=not args.t1_trunk).to(dev)
     c_trunk = net1.stem[0].out_channels
@@ -3722,10 +4233,11 @@ def main():
     t2 = T2Net(
         c_trunk, ch, blocks, args.lview, heads,
         energy_arch=energy_arch, vhead_res=vhead_res, kid_move_gather=kid_move_gather, kid_adv=kid_adv,
+        n_scalars=n_scalars,
     ).to(dev)
     fresh_ehead = args.lview and not bool(args.init) and not bool(args.average)
     if args.init:
-        fresh_ehead = load_lenient(t2, translate_t2(torch.load(args.init, map_location=dev), args.lview, c_trunk=c_trunk), "tier 2", allow_fresh_ehead=args.lview)
+        fresh_ehead = load_lenient(t2, translate_t2(torch.load(args.init, map_location=dev), args.lview, c_trunk=c_trunk, n_scalars=n_scalars), "tier 2", allow_fresh_ehead=args.lview)
         if kid_adv and not has_kid_adv(args.init):
             print("tier 2: --kid-adv warm-start from non-kid-adv checkpoint (step-0 kid.v baseline shifts until fine-tuned)")
     if lview_v2:
@@ -3790,10 +4302,10 @@ def main():
             torch.save(cdf2.state_dict(), os.path.join(args.out, cdf2_file))
         if rank is not None:
             torch.save(rank.state_dict(), os.path.join(args.out, "rank.pt"))
-        export_onnx(trunk, t2, args.out, dev, args.value_prior_tau, args.t1_from_t2, args.t1_node, args.t1_trunk, lview_v2=lview_v2)
+        export_onnx(trunk, t2, args.out, dev, args.value_prior_tau, args.t1_from_t2, args.t1_node, args.t1_trunk, lview_v2=lview_v2, n_scalars=n_scalars)
         # The tier-1 net alone, as a steps value net (legacy steps-match / MONEY_PROBE_STEPS=1).
         if not args.no_steps_export_onnx:
-            steps_export_onnx(net1, args.out, dev)
+            steps_export_onnx(net1, args.out, dev, n_scalars=n_scalars)
         extra_meta = {}
         if lview_v2:
             extra_meta["lview_v2"] = True
@@ -3881,7 +4393,7 @@ def main():
             extra_meta["amp"] = amp_mode
         with open(os.path.join(args.out, "meta.json"), "w") as f:
             json.dump(
-                meta | {"t1_arch": args.t1_arch, "arch": args.arch, "t1_from_t2": args.t1_from_t2, "lview": args.lview, "norm": _sl.NORM, "sparse_planes": SPARSE_PLANES} | extra_meta,
+                meta | {"t1_arch": args.t1_arch, "arch": args.arch, "t1_from_t2": args.t1_from_t2, "lview": args.lview, "norm": _sl.NORM, "sparse_planes": SPARSE_PLANES, "n_scalars": n_scalars} | extra_meta,
                 f,
                 indent=1,
             )
@@ -3894,9 +4406,9 @@ def main():
     tm = json.load(open(os.path.join(args.teacher, "meta.json"))) if args.teacher else {}
     lv_teacher = bool(tm.get("lview"))
     if args.teacher and not lv_teacher:
-        recs, kids, old = load_t2(args.data, old=True)
+        recs, kids, old = load_t2(args.data, old=True, n_scalars=n_scalars)
     else:
-        recs, kids = load_t2(args.data, sub=args.t2_sub, min_turns=args.t2h_min_turns, drop_t2h_kids=args.t2h_drop_kids)
+        recs, kids = load_t2(args.data, sub=args.t2_sub, min_turns=args.t2h_min_turns, drop_t2h_kids=args.t2h_drop_kids, n_scalars=n_scalars)
     t2_origin = list(LOAD_T2_ORIGIN)
     harvested = torch.from_numpy(LOAD_T2_HARVESTED.copy()) if len(LOAD_T2_HARVESTED) == len(recs) else torch.zeros(len(recs), dtype=torch.bool)
     if args.t2h_prior_q > 0 or args.t2h_prior_temp != 1.0:
@@ -3976,7 +4488,7 @@ def main():
         )
     if args.lview:
         e_dirs, e_elig = select_energy_dirs(args.data, args.energy_max_gens)
-        es, e_group_dirs, e_keep_g = ESet.from_dirs(e_dirs, dev, min_visits=args.energy_min_group_visits)
+        es, e_group_dirs, e_keep_g = ESet.from_dirs(e_dirs, dev, min_visits=args.energy_min_group_visits, n_scalars=n_scalars)
     else:
         e_dirs, e_elig, e_group_dirs, e_keep_g = [], [], [], None
         es = None
@@ -4004,7 +4516,7 @@ def main():
     dsk = None
     hok = None
     if args.kid_rank_sub:
-        krecs, kkids = load_t2(args.data, sub=args.kid_rank_sub)
+        krecs, kkids = load_t2(args.data, sub=args.kid_rank_sub, n_scalars=n_scalars)
         dsk_origin = list(LOAD_T2_ORIGIN)
         dsk = T2Set(krecs, kkids, dev, args.all_visit_targets, t2.slots)
         ik = torch.arange(dsk.n, device=dev)
@@ -4034,7 +4546,7 @@ def main():
             nh = int(round(args.batch * args.t2h_share))
             return torch.cat([tr_h[torch.randint(len(tr_h), (nh,), device=dev)], tr_o[torch.randint(len(tr_o), (args.batch - nh,), device=dev)]])
         return tr[torch.randint(len(tr), (args.batch,), device=dev)]
-    r1, _, nf1 = load_chunks([os.path.join(d, "t1") for d in args.data])
+    r1, _, nf1 = load_chunks([os.path.join(d, "t1") for d in args.data], n_scalars=n_scalars)
     keep = turn_records(r1)
     print(f"t1: {len(r1)} records, {keep.sum()} turn starts kept")
     r1 = r1[keep]
@@ -4513,26 +5025,33 @@ def main():
                 sds = [torch.load(os.path.join(d, f), map_location=dev) for d in args.average]
                 cur = m.state_dict()
                 if f == "net.pt" and isinstance(net1, PosNet):
-                    sds = [pos_from_res(x) for x in sds]
-                elif f == "net.pt" and "stem.0.weight" in cur and cur["stem.0.weight"].shape[1] == SPARSE_PLANES + N_SCALARS:
+                    sds = [pos_from_res(x, n_scalars=n_scalars) for x in sds]
+                elif f == "net.pt" and "stem.0.weight" in cur and cur["stem.0.weight"].shape[1] == SPARSE_PLANES + n_scalars:
                     widened_sds = []
                     for x in sds:
                         if "stem.0.weight" in x:
-                            w_new, widened = widen_resnet_stem_weight(x["stem.0.weight"])
+                            w_cur = x["stem.0.weight"]
+                            w_new, widened = widen_resnet_stem_weight(w_cur)
                             if widened:
                                 x = dict(x)
                                 x["stem.0.weight"] = w_new
+                                w_cur = w_new
+                            if n_scalars == N_SCALARS:
+                                w_mp, mp_w = widen_resnet_stem_mp(w_cur)
+                                if mp_w:
+                                    x = dict(x)
+                                    x["stem.0.weight"] = w_mp
                         widened_sds.append(x)
                     sds = widened_sds
                 if f == "t2.pt":
-                    sds = [translate_t2(x, args.lview, c_trunk=c_trunk) for x in sds]
+                    sds = [translate_t2(x, args.lview, c_trunk=c_trunk, n_scalars=n_scalars) for x in sds]
                 cur_e = {k: v.shape for k, v in cur.items() if k.startswith("ehead.")} if f == "t2.pt" else {}
                 sds_e = [x for x in sds if {k: v.shape for k, v in x.items() if k.startswith("ehead.")} == cur_e] if cur_e else []
                 avg = {}
                 partial_riders = {}
                 for k, v in cur.items():
                     if f == "net.pt" and k == "stem.0.weight" and isinstance(m, PosNet) and m.hex_planes:
-                        base_in = POS_PLANES + POS_SCALARS + 1
+                        base_in = POS_PLANES + m.pos_scalars + 1
                         base_avg = torch.stack([x[k][:, :base_in].float() for x in sds]).mean(0).to(v.dtype)
                         hex_src = [x[k][:, base_in:].float() for x in sds if x[k].shape[1] == v.shape[1]]
                         hex_avg = torch.stack(hex_src).mean(0).to(v.dtype) if hex_src else v[:, base_in:]
@@ -4717,7 +5236,7 @@ def main():
     sig = {"steps": steps, "batch": args.batch, "seed": args.seed, "lr": args.lr, "t1_arch": args.t1_arch, "arch": args.arch,
            "norm": _sl.NORM, "gpool": _sl.GPOOL, "gpool_se": _sl.GPOOL_SE, "hex_planes": hex_planes, "t1_rich_head": t1_rich_head,
            "pos_tf": pos_tf, "vhead_res": vhead_res, "kid_move_gather": kid_move_gather, "kid_adv": kid_adv,
-           "lview_v2": lview_v2, "t1_trunk": args.t1_trunk, "t1_node": args.t1_node, "t1_weight": args.t1_weight,
+           "lview_v2": lview_v2, "n_scalars": n_scalars, "t1_trunk": args.t1_trunk, "t1_node": args.t1_node, "t1_weight": args.t1_weight,
            "outcome_weight": args.outcome_weight, "outcome_weight_min": args.outcome_weight_min,
            "outcome_weight_max": args.outcome_weight_max, "outcome_discount": args.outcome_discount,
            "distill_t1": os.path.abspath(args.distill_t1) if args.distill_t1 else None, "distill_weight": args.distill_weight,
@@ -5040,7 +5559,7 @@ def main():
         t2.train()
         dsb = ds
         if args.bn_recal_sub:
-            br, bk = load_t2(args.data, sub=args.bn_recal_sub)
+            br, bk = load_t2(args.data, sub=args.bn_recal_sub, n_scalars=n_scalars)
             dsb = T2Set(br, bk, dev, args.all_visit_targets, t2.slots)
             print(f"BatchNorm re-estimate: tier-2 batches from {args.bn_recal_sub} ({dsb.n} records)")
         with torch.no_grad():
@@ -5162,7 +5681,7 @@ def main():
         fdir = args.fixed_holdout_dir
         f_t2_paths = [p for sb in args.t2_sub.split(",") for p in sorted(glob.glob(os.path.join(fdir, sb, "chunk_*.bin")))]
         if f_t2_paths:
-            f_recs, f_kids = load_t2([fdir], sub=args.t2_sub, min_turns=args.t2h_min_turns, drop_t2h_kids=args.t2h_drop_kids)
+            f_recs, f_kids = load_t2([fdir], sub=args.t2_sub, min_turns=args.t2h_min_turns, drop_t2h_kids=args.t2h_drop_kids, n_scalars=n_scalars)
             ds_f = T2Set(f_recs, f_kids, dev, args.all_visit_targets, t2.slots)
             ds_f.teacher = None
             ds_f.min_support = args.min_cell_support
@@ -5176,7 +5695,7 @@ def main():
             ho_f = torch.empty(0, dtype=torch.long, device=dev)
         f_t1_paths = sorted(glob.glob(os.path.join(fdir, "t1", "chunk_*.bin")))
         if f_t1_paths:
-            r1_f, _, _ = load_chunks([os.path.join(fdir, "t1")])
+            r1_f, _, _ = load_chunks([os.path.join(fdir, "t1")], n_scalars=n_scalars)
             r1_f = r1_f[turn_records(r1_f)]
             xs1_f = SparseSet(r1_f, dev)
             ys1_f = torch.from_numpy(r1_f["target"].astype(np.float32)).to(dev)
@@ -5200,7 +5719,7 @@ def main():
             ho1_search_f = ho1_f
         f_t1e_paths = sorted(glob.glob(os.path.join(fdir, "t1e", "chunk_*.bin")))
         if args.lview and f_t1e_paths:
-            es_f, _, _ = ESet.from_dirs([fdir], dev, min_visits=args.energy_min_group_visits)
+            es_f, _, _ = ESet.from_dirs([fdir], dev, min_visits=args.energy_min_group_visits, n_scalars=n_scalars)
             hoe_f_cpu = torch.arange(es_f.n, dtype=torch.int64) if es_f is not None else torch.empty(0, dtype=torch.int64)
         else:
             es_f = None

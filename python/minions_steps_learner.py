@@ -39,56 +39,124 @@ CELLS = N * N
 # or water planes existed read unchanged: their indices are all below plane 25.
 SPARSE_PLANES = 26
 SPARSE_DIM = SPARSE_PLANES * CELLS  # 1274 at 7x7, 2600 at 10x10
-N_SCALARS = 16
-DENSE_DIM = SPARSE_DIM + N_SCALARS  # 1290 at 7x7, 2616 at 10x10
+N_SCALARS_S16 = 16
+N_SCALARS = 22
+N_MP_SCALARS = N_SCALARS - N_SCALARS_S16
+VALID_N_SCALARS = (N_SCALARS_S16, N_SCALARS)
+DENSE_DIM_S16 = SPARSE_DIM + N_SCALARS_S16  # 1290 at 7x7, 2616 at 10x10
+DENSE_DIM = SPARSE_DIM + N_SCALARS  # 1296 at 7x7, 2622 at 10x10
 MAX_ACTIVE = 96 if N == 7 else 192  # steps.rs (board10: 192; unchanged for Step-1 binary compat)
-REC_BYTES = 16 + 2 * MAX_ACTIVE + 4 * N_SCALARS  # 272 at 7x7 (stepsp.rs)
+REC_BYTES_S16 = 16 + 2 * MAX_ACTIVE + 4 * N_SCALARS_S16  # 272 at 7x7, 464 at 10x10 (legacy 16-scalar)
+REC_BYTES = 16 + 2 * MAX_ACTIVE + 4 * N_SCALARS  # 296 at 7x7, 488 at 10x10 (stepsp.rs)
 
-REC_DTYPE = np.dtype(
-    [
-        ("n_active", "u1"),
-        ("stage", "u1"),
-        ("visits", "<u2"),
-        ("target", "<f4"),
-        ("prior", "<f4"),
-        ("turn", "<u2"),
-        # Game result for the record's mover: bits 0-1 (1 loss, 2 draw, 3 win,
-        # 0 unknown), bits 2-15 turns to the game's end (stepsp::outcome_code).
-        ("outcome", "<u2"),
-        ("active", "<u2", (MAX_ACTIVE,)),
-        ("scalars", "<f4", (N_SCALARS,)),
-    ]
-)
+
+def _make_rec_dtype(n_scalars):
+    return np.dtype(
+        [
+            ("n_active", "u1"),
+            ("stage", "u1"),
+            ("visits", "<u2"),
+            ("target", "<f4"),
+            ("prior", "<f4"),
+            ("turn", "<u2"),
+            # Game result for the record's mover: bits 0-1 (1 loss, 2 draw, 3 win,
+            # 0 unknown), bits 2-15 turns to the game's end (stepsp::outcome_code).
+            ("outcome", "<u2"),
+            ("active", "<u2", (MAX_ACTIVE,)),
+            ("scalars", "<f4", (n_scalars,)),
+        ]
+    )
+
+
+REC_DTYPE_S16 = _make_rec_dtype(N_SCALARS_S16)
+REC_DTYPE = _make_rec_dtype(N_SCALARS)
+assert REC_DTYPE_S16.itemsize == REC_BYTES_S16
 assert REC_DTYPE.itemsize == REC_BYTES
 
 
-def load_chunks(dirs, max_records=None, holdout_every=0):
+def upcast_mp_scalars(sc16, turn=None, exact_turn=False):
+    """Exact 1-pt ground truth upcast from [..., 16] -> [..., 22]:
+      sc[16] = float(turn == 0) when exact_turn=True and turn is provided (MLT2 only,
+               where `turn` is real `base.turn`), else 0.0 (MSTP stores saturated
+               `virtual_turn()`, and MLTE/MLTO have `sc[12] >= 1.0` on >50% of mid-game
+               records when `turns_left >= 30`)
+      sc[17:19] = 1.0 / 3.0 (pts_left_me = 1/3, pts_left_opp = 1/3)
+      sc[19:22] = 0.0       (diff = 0, me_gt1 = 0, opp_gt1 = 0)
+    """
+    sc16 = np.asarray(sc16, dtype=np.float32)
+    assert sc16.shape[-1] == N_SCALARS_S16, sc16.shape
+    out = np.empty(sc16.shape[:-1] + (N_SCALARS,), dtype=np.float32)
+    out[..., :N_SCALARS_S16] = sc16
+    if exact_turn and turn is not None:
+        out[..., 16] = (np.asarray(turn) == 0).astype(np.float32)
+    else:
+        out[..., 16] = np.float32(0.0)
+    out[..., 17] = np.float32(1.0 / 3.0)
+    out[..., 18] = np.float32(1.0 / 3.0)
+    out[..., 19:22] = np.float32(0.0)
+    return out
+
+
+def load_chunks(dirs, max_records=None, holdout_every=0, n_scalars=N_SCALARS):
     """Records from every chunk; with `holdout_every` > 0, every that-many-th
     file goes to a separate holdout set (whole files, so held-out positions
-    come from other games than the training ones)."""
+    come from other games than the training ones). Auto-detects 16-scalar
+    (`REC_BYTES_S16`) and 22-scalar (`REC_BYTES`) chunks by header `rec_bytes`
+    and upcasts legacy 16-scalar records with exact 1-pt ground truth when
+    `n_scalars == 22`."""
+    n_scalars = int(n_scalars)
+    assert n_scalars in VALID_N_SCALARS, n_scalars
+    target_dtype = REC_DTYPE_S16 if n_scalars == N_SCALARS_S16 else REC_DTYPE
     files = []
     for d in dirs:
         files += sorted(glob.glob(os.path.join(d, "chunk_*.bin")))
     counts = []
+    rec_bytes_list = []
     for f in files:
         with open(f, "rb") as fh:
             head = fh.read(16)
         assert head[:4] == b"MSTP", f
         ver, count, rb = np.frombuffer(head[4:], "<u4")
-        assert rb == REC_BYTES, (f, rb)
+        rb = int(rb)
+        assert rb in (REC_BYTES_S16, REC_BYTES), (f, rb)
         counts.append(int(count))
+        rec_bytes_list.append(rb)
     held_out = [bool(holdout_every) and fi % holdout_every == holdout_every - 1 for fi in range(len(files))]
-    # Read straight into the final arrays (one copy, no concatenate).
-    recs = np.empty(sum(c for c, h in zip(counts, held_out) if not h), REC_DTYPE)
-    held = np.empty(sum(c for c, h in zip(counts, held_out) if h), REC_DTYPE)
+    # Read straight into the final arrays (one copy when matching target width).
+    recs = np.empty(sum(c for c, h in zip(counts, held_out) if not h), target_dtype)
+    held = np.empty(sum(c for c, h in zip(counts, held_out) if h), target_dtype)
     pos = [0, 0]
-    for f, count, h in zip(files, counts, held_out):
+    for f, count, rb, h in zip(files, counts, rec_bytes_list, held_out):
         dest = held if h else recs
-        view = dest[pos[h] : pos[h] + count].view(np.uint8)
-        with open(f, "rb") as fh:
-            fh.seek(16)
-            got = fh.readinto(view)
-        assert got == count * REC_BYTES, (f, got)
+        sl = dest[pos[h] : pos[h] + count]
+        if count > 0:
+            if rb == target_dtype.itemsize:
+                view = sl.view(np.uint8)
+                with open(f, "rb") as fh:
+                    fh.seek(16)
+                    got = fh.readinto(view)
+                assert got == count * rb, (f, got)
+            elif rb == REC_BYTES_S16 and n_scalars == N_SCALARS:
+                tmp = np.empty(count, REC_DTYPE_S16)
+                with open(f, "rb") as fh:
+                    fh.seek(16)
+                    got = fh.readinto(tmp.view(np.uint8))
+                assert got == count * rb, (f, got)
+                for k in REC_DTYPE_S16.names:
+                    if k != "scalars":
+                        sl[k] = tmp[k]
+                sl["scalars"] = upcast_mp_scalars(tmp["scalars"], turn=tmp["turn"], exact_turn=False)
+            else:
+                assert rb == REC_BYTES and n_scalars == N_SCALARS_S16, (f, rb, n_scalars)
+                tmp = np.empty(count, REC_DTYPE)
+                with open(f, "rb") as fh:
+                    fh.seek(16)
+                    got = fh.readinto(tmp.view(np.uint8))
+                assert got == count * rb, (f, got)
+                for k in REC_DTYPE.names:
+                    if k != "scalars":
+                        sl[k] = tmp[k]
+                sl["scalars"] = tmp["scalars"][:, :N_SCALARS_S16]
         pos[h] += count
     if max_records and len(recs) > max_records:
         # A uniform sample: truncating would drop the newest generations.
@@ -104,6 +172,8 @@ class SparseSet:
 
     def __init__(self, recs, dev):
         n = len(recs)
+        self.n_scalars = int(recs["scalars"].shape[1]) if n > 0 else int(recs.dtype["scalars"].shape[0])
+        self.dense_dim = SPARSE_DIM + self.n_scalars
         # Indices are below 2^15, so the u16 field moves as int16 unchanged.
         # Inactive slots point at a spare column that is dropped after the
         # scatter; they are masked on the device in slices (the host-side
@@ -113,7 +183,7 @@ class SparseSet:
         slots = torch.arange(MAX_ACTIVE, device=dev)[None, :]
         for i in range(0, n, 1 << 20):
             a = self.act[i : i + (1 << 20)]
-            a.masked_fill_(slots >= cnt[i : i + (1 << 20), None].long(), DENSE_DIM)
+            a.masked_fill_(slots >= cnt[i : i + (1 << 20), None].long(), self.dense_dim)
         self.scal = torch.from_numpy(recs["scalars"].astype(np.float32)).to(dev)
         self.n = n
 
@@ -122,9 +192,9 @@ class SparseSet:
 
     def dense(self, idx):
         a = self.act[idx].long()
-        x = torch.zeros(len(a), DENSE_DIM + 1, device=a.device)
+        x = torch.zeros(len(a), self.dense_dim + 1, device=a.device)
         x.scatter_(1, a, 1.0)
-        x = x[:, :DENSE_DIM]
+        x = x[:, : self.dense_dim]
         x[:, SPARSE_DIM:] = self.scal[idx]
         return x
 
@@ -338,30 +408,34 @@ class ValueHead(nn.Module):
 
 
 class ResNet(nn.Module):
-    """Conv trunk over 17 feature planes + 16 broadcast scalar planes."""
+    """Conv trunk over feature planes + broadcast scalar planes (16 or 22 scalars)."""
 
-    def __init__(self, ch, blocks):
+    def __init__(self, ch, blocks, n_scalars=N_SCALARS):
         super().__init__()
-        self.stem = nn.Sequential(nn.Conv2d(SPARSE_PLANES + N_SCALARS, ch, 3, padding=1, bias=False), norm2d(ch), nn.ReLU())
+        self.n_scalars = int(n_scalars)
+        assert self.n_scalars in VALID_N_SCALARS, self.n_scalars
+        self.stem = nn.Sequential(nn.Conv2d(SPARSE_PLANES + self.n_scalars, ch, 3, padding=1, bias=False), norm2d(ch), nn.ReLU())
         self.blocks = init_trunk(nn.Sequential(*[ResBlock(ch) for _ in range(blocks)]), ch)
         self.head = ValueHead(ch)
 
     def forward(self, x):
         b = x.shape[0]
         planes = x[:, :SPARSE_DIM].reshape(b, SPARSE_PLANES, N, N)
-        sc = x[:, SPARSE_DIM:].reshape(b, N_SCALARS, 1, 1).expand(b, N_SCALARS, N, N)
+        sc = x[:, SPARSE_DIM : SPARSE_DIM + self.n_scalars].reshape(b, self.n_scalars, 1, 1).expand(b, self.n_scalars, N, N)
         h = self.blocks(self.stem(torch.cat([planes, sc], 1)))
         return self.head(h)
 
 
 class FcResNet(nn.Module):
-    """A fully connected first layer 1241 -> 49*ch (the NNUE-style accumulator,
+    """A fully connected first layer dense_dim -> CELLS*ch (the NNUE-style accumulator,
     reshaped onto the board), then a conv ResNet."""
 
-    def __init__(self, ch, blocks):
+    def __init__(self, ch, blocks, n_scalars=N_SCALARS):
         super().__init__()
+        self.n_scalars = int(n_scalars)
+        assert self.n_scalars in VALID_N_SCALARS, self.n_scalars
         self.ch = ch
-        self.fc = nn.Linear(DENSE_DIM, CELLS * ch)
+        self.fc = nn.Linear(SPARSE_DIM + self.n_scalars, CELLS * ch)
         self.bn = norm2d(ch)
         self.blocks = init_trunk(nn.Sequential(*[ResBlock(ch) for _ in range(blocks)]), ch)
         self.head = ValueHead(ch)
@@ -375,9 +449,11 @@ class FcResNet(nn.Module):
 class Mlp(nn.Module):
     """NNUE-shaped: the first layer is a (sparse-input) accumulator, clipped."""
 
-    def __init__(self, widths):
+    def __init__(self, widths, n_scalars=N_SCALARS):
         super().__init__()
-        dims = [DENSE_DIM] + widths
+        self.n_scalars = int(n_scalars)
+        assert self.n_scalars in VALID_N_SCALARS, self.n_scalars
+        dims = [SPARSE_DIM + self.n_scalars] + widths
         self.layers = nn.ModuleList(nn.Linear(a, b) for a, b in zip(dims[:-1], dims[1:]))
         self.out = nn.Linear(dims[-1], 1)
 
@@ -387,15 +463,15 @@ class Mlp(nn.Module):
         return self.out(x).squeeze(1)
 
 
-def build(arch):
+def build(arch, n_scalars=N_SCALARS):
     kind, spec = arch.split(":")
     if kind == "mlp":
-        return Mlp([int(w) for w in spec.split(",")])
+        return Mlp([int(w) for w in spec.split(",")], n_scalars=n_scalars)
     ch, blocks = (int(v) for v in spec.split("x"))
     if kind == "res":
-        return ResNet(ch, blocks)
+        return ResNet(ch, blocks, n_scalars=n_scalars)
     if kind == "fcres":
-        return FcResNet(ch, blocks)
+        return FcResNet(ch, blocks, n_scalars=n_scalars)
     raise ValueError(arch)
 
 
@@ -411,7 +487,7 @@ class Export(nn.Module):
 class SparseExport(nn.Module):
     """Same net, sparse inputs: `idx` [B, MAX_ACTIVE] int32 active features
     (unused slots = SPARSE_DIM, a spare column dropped after the scatter) and
-    `scal` [B, N_SCALARS] f32. ~9x fewer bytes per row to the GPU than `x`."""
+    `scal` [B, n_scalars] f32. ~9x fewer bytes per row to the GPU than `x`."""
 
     def __init__(self, net):
         super().__init__()
@@ -425,12 +501,15 @@ class SparseExport(nn.Module):
         return torch.sigmoid(self.net(torch.cat([x, scal], 1)))
 
 
-def export_onnx(net, out, dev):
+def export_onnx(net, out, dev, n_scalars=None):
     """`value.onnx` (dense input `x`) and `value_sparse.onnx` (`idx`, `scal`)."""
     net.eval()
+    ns = int(getattr(net, "n_scalars", N_SCALARS)) if n_scalars is None else int(n_scalars)
+    assert ns in VALID_N_SCALARS, ns
+    dense_dim = SPARSE_DIM + ns
     torch.onnx.export(
         Export(net).to(dev).eval(),
-        torch.zeros(64, DENSE_DIM, device=dev),
+        torch.zeros(64, dense_dim, device=dev),
         os.path.join(out, "value.onnx"),
         input_names=["x"],
         output_names=["v"],
@@ -442,7 +521,7 @@ def export_onnx(net, out, dev):
         SparseExport(net).to(dev).eval(),
         (
             torch.full((64, MAX_ACTIVE), SPARSE_DIM, dtype=torch.int32, device=dev),
-            torch.zeros(64, DENSE_DIM - SPARSE_DIM, device=dev),
+            torch.zeros(64, ns, device=dev),
         ),
         os.path.join(out, "value_sparse.onnx"),
         input_names=["idx", "scal"],
@@ -461,24 +540,39 @@ def outcome_value(recs):
 
 
 def load_compatible(net, path, dev):
-    """Load weights saved under an older input layout (fewer sparse planes):
-    input weights for the planes both layouts have and for the scalars are
-    copied to their new positions; weights for new planes start at zero, so
-    the loaded net computes exactly what the old one did."""
+    """Load weights saved under an older input layout (fewer sparse planes
+    and/or legacy 16-scalar layout): input weights for planes and scalars both
+    layouts have are copied to their new positions; weights for new planes or
+    new multi-point scalars start at zero, so the loaded net computes exactly
+    what the old one did."""
     old = torch.load(path, map_location=dev)
     cur = net.state_dict()
+    net_ns = int(getattr(net, "n_scalars", N_SCALARS))
     for k, w in old.items():
         if k not in cur or cur[k].shape == w.shape:
             continue
         new = torch.zeros_like(cur[k])
         if w.dim() == 4:  # conv stem: [out, planes + scalars, kh, kw]
-            p_old = w.shape[1] - N_SCALARS
-            new[:, :p_old] = w[:, :p_old]
-            new[:, SPARSE_PLANES:] = w[:, p_old:]
-        elif w.dim() == 2:  # dense first layer: [out, planes * 49 + scalars]
-            s_old = w.shape[1] - N_SCALARS
+            if net_ns == N_SCALARS and w.shape[1] == SPARSE_PLANES + N_SCALARS_S16:
+                new[:, : w.shape[1]] = w
+            elif net_ns == N_SCALARS and (w.shape[1] - N_SCALARS_S16) in (17, 25):
+                p_old = w.shape[1] - N_SCALARS_S16
+                new[:, :p_old] = w[:, :p_old]
+                new[:, SPARSE_PLANES : SPARSE_PLANES + N_SCALARS_S16] = w[:, p_old:]
+            else:
+                p_old = w.shape[1] - net_ns
+                assert 0 <= p_old <= SPARSE_PLANES, (k, w.shape, cur[k].shape, net_ns)
+                new[:, :p_old] = w[:, :p_old]
+                new[:, SPARSE_PLANES : SPARSE_PLANES + net_ns] = w[:, p_old:]
+        elif w.dim() == 2:  # dense first layer: [out, planes * CELLS + scalars]
+            if net_ns == N_SCALARS and (w.shape[1] - N_SCALARS_S16) % CELLS == 0 and (w.shape[1] - N_SCALARS) % CELLS != 0:
+                old_ns = N_SCALARS_S16
+            else:
+                old_ns = net_ns
+            s_old = w.shape[1] - old_ns
+            assert 0 <= s_old <= SPARSE_DIM, (k, w.shape, cur[k].shape, net_ns)
             new[:, :s_old] = w[:, :s_old]
-            new[:, SPARSE_DIM:] = w[:, s_old:]
+            new[:, SPARSE_DIM : SPARSE_DIM + old_ns] = w[:, s_old:]
         else:
             raise ValueError(f"cannot adapt {k}: {tuple(w.shape)} -> {tuple(cur[k].shape)}")
         print(f"adapted {k}: {tuple(w.shape)} -> {tuple(new.shape)} (new inputs zero)")
@@ -531,8 +625,21 @@ def main():
     ap.add_argument("--outcome-decay", type=float, default=1.0, help="scale the outcome weight by this per turn to the game's end")
     ap.add_argument("--ema", type=float, default=0.0, help="evaluate and export an exponential moving average of the weights with this decay (0 = off)")
     ap.add_argument("--keep-best", type=int, default=1, help="export the checkpoint with the best holdout MSE seen at the log points, not the last")
+    ap.add_argument("--n-scalars", type=int, choices=VALID_N_SCALARS, default=None, help="scalar count (16 legacy or 22 multi-point; default: infer from --init, else 22)")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
+
+    n_scalars = args.n_scalars
+    if n_scalars is None:
+        if args.init:
+            meta_p = os.path.join(os.path.dirname(args.init), "meta.json")
+            if os.path.exists(meta_p):
+                with open(meta_p) as f:
+                    n_scalars = int(json.load(f).get("n_scalars", N_SCALARS_S16))
+            else:
+                n_scalars = N_SCALARS_S16
+        else:
+            n_scalars = N_SCALARS
 
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
@@ -540,15 +647,15 @@ def main():
     os.makedirs(args.out, exist_ok=True)
 
     if args.export_only:
-        net = build(args.arch).to(dev)
+        net = build(args.arch, n_scalars=n_scalars).to(dev)
         load_compatible(net, args.init, dev)
         os.makedirs(args.out, exist_ok=True)
-        export_onnx(net, args.out, dev)
+        export_onnx(net, args.out, dev, n_scalars=n_scalars)
         print(f"exported {args.init} to {args.out}")
         return
     t0 = time.time()
     every = max(2, int(round(1 / args.holdout))) if args.holdout > 0 else 0
-    train, hold, nfiles = load_chunks(args.data, args.max_records or None, every)
+    train, hold, nfiles = load_chunks(args.data, args.max_records or None, every, n_scalars=n_scalars)
     if len(hold) == 0:  # too few files: fall back to a random split
         perm = rng.permutation(len(train))
         n_hold = max(1, int(len(train) * args.holdout))
@@ -572,7 +679,7 @@ def main():
     print(f"loaded {len(train) + len(hold)} records from {nfiles} chunks in {time.time() - t0:.1f}s; train {len(train)} holdout {len(hold)} (whole files)")
     print(f"target mean {y_tr.mean():.3f} std {y_tr.std():.3f}; stage mix {np.bincount(train['stage'], minlength=4).tolist()}")
 
-    net = build(args.arch).to(dev)
+    net = build(args.arch, n_scalars=n_scalars).to(dev)
     if args.init:
         load_compatible(net, args.init, dev)
     n_params = sum(p.numel() for p in net.parameters())
@@ -628,7 +735,7 @@ def main():
         print(f"keeping step {best[2]} (holdout mse {best[0]:.5f})")
     final = evaluate(net, x_ho, y_ho, dev, z=z_ho)
     torch.save(net.state_dict(), os.path.join(args.out, "net.pt"))
-    export_onnx(net, args.out, dev)
+    export_onnx(net, args.out, dev, n_scalars=n_scalars)
     if isinstance(net, Mlp):
         # Raw weights for the Rust CPU evaluator (bfs::CpuMlpEval): u32 layer
         # count, u32 dims (in, h1, ..., 1), then per layer W as [in][out] f32
@@ -636,7 +743,7 @@ def main():
         layers = list(net.layers) + [net.out]
         with open(os.path.join(args.out, "mlp.bin"), "wb") as f:
             f.write(np.array([len(layers)], "<u4").tobytes())
-            f.write(np.array([DENSE_DIM] + [l.out_features for l in layers], "<u4").tobytes())
+            f.write(np.array([SPARSE_DIM + n_scalars] + [l.out_features for l in layers], "<u4").tobytes())
             for l in layers:
                 f.write(l.weight.detach().float().cpu().numpy().T.astype("<f4").tobytes())
                 f.write(l.bias.detach().float().cpu().numpy().astype("<f4").tobytes())
@@ -646,6 +753,8 @@ def main():
         "data": args.data,
         "records": int(len(recs)),
         "epochs": args.epochs,
+        "sparse_planes": SPARSE_PLANES,
+        "n_scalars": n_scalars,
         "holdout": final,
         "holdout_before": base,
         "prior_mse": float(np.mean(prior_err**2)),

@@ -8,7 +8,7 @@
 //! default `s`). Routing changes only priors and values, never legality, so the in-process flip harness can A/B it
 //! (`LATTICE_FLIP_WHAT=nnue`: arm 1 routes).
 
-use crate::lattice::ExpandOut;
+use crate::lattice::{ExpandOut, LatticeEval};
 use crate::nnue8::{diff, feats_of, step_delta, Acc, Isa, Net8, Scratch};
 use crate::steps::{RawStep, Stage, StepState};
 use std::cell::RefCell;
@@ -417,7 +417,11 @@ fn merge(outs: Vec<Option<ExpandOut>>, gpu: Vec<ExpandOut>) -> Vec<ExpandOut> {
         .collect()
 }
 
-impl crate::lattice::LatticeEval for RoutedEval {
+impl LatticeEval for RoutedEval {
+    fn use_match_equity_wrapper(&self) -> bool {
+        self.gpu.use_match_equity_wrapper()
+    }
+
     fn both(
         &self,
         reqs: &[crate::lattice::ExpandReq],

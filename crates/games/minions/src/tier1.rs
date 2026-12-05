@@ -1720,6 +1720,10 @@ pub struct Tier1 {
     /// (2026-11-09, `t1x ap`) Where the pool's prepares come back, and how many are out.
     prep_tx: Option<std::sync::mpsc::Sender<PrepBack>>,
     preps_out: usize,
+    /// Whether `feed_node_value` and child lattices apply the Wave 1 affine
+    /// `match_equity` wrapper on `points_to_win > 1` states (`true` for 16-scalar
+    /// nets, `false` for native 22-scalar multi-point nets).
+    pub use_match_equity: bool,
     /// New lattices hand prepares back ([`Lattice::async_prep`]).
     async_lat: bool,
     /// Visits backed up so far: the number of the latest (see
@@ -1999,6 +2003,7 @@ impl Tier1 {
             batch_fed: 0,
             prep_tx: None,
             preps_out: 0,
+            use_match_equity: true,
             async_lat: false,
             visits_done: 0,
             recent: Default::default(),
@@ -2480,7 +2485,11 @@ impl Tier1 {
         set_spawn_inherit_tl(self.params.spawn_inherit);
         set_nnue_walk_tl(self.params.nnue_walk);
         set_t1_nnue_tl(self.params.t1_nnue);
-        let mapped_v = match_equity_state(&self.nodes[t as usize].state.base.state, out.v);
+        let mapped_v = if self.use_match_equity {
+            match_equity_state(&self.nodes[t as usize].state.base.state, out.v)
+        } else {
+            out.v
+        };
         if t != 0 {
             // An option's or pending synthetic child's own value.
             let nd = &mut self.nodes[t as usize];
@@ -7335,6 +7344,7 @@ impl Tier1 {
             l.sink_from_kid = self.params.sink_from_kid;
             l.async_prep = self.async_lat;
             l.async_child = self.params.async_child;
+            l.use_match_equity = self.use_match_equity;
             let root = &mut self.nodes[0];
             if let Some(v) = l.terminal {
                 root.terminal = Some(v);
@@ -7942,6 +7952,7 @@ impl Tier1 {
                 l.sink_from_kid = self.params.sink_from_kid;
                 l.async_prep = self.async_lat;
                 l.async_child = self.params.async_child;
+                l.use_match_equity = self.use_match_equity;
                 if l.terminal.is_some() {
                     // The parent's lattice scores such turns itself, so a
                     // child is never a necromancer kill it missed.
@@ -8147,6 +8158,7 @@ impl Tier1 {
 
     /// `visits` tier-1 visits, calling `eval` for every net request.
     pub fn run(&mut self, eval: &dyn LatticeEval, visits: u32) -> Result<()> {
+        self.set_use_match_equity(eval.use_match_equity_wrapper());
         for _ in 0..visits {
             if self.params.core_pool && self.params.core_pool_burst > 0 {
                 self.maybe_queue_core_pool_burst();
@@ -8296,6 +8308,7 @@ impl Tier1 {
         deadline: Option<std::time::Instant>,
         cb: &mut dyn FnMut(&Tier1, u32),
     ) -> Result<u32> {
+        self.set_use_match_equity(eval.use_match_equity_wrapper());
         if self.params.cb_rows > 0 && cb_alt_on() {
             self.stats.cb_used += 1;
             return self.run_stream(eval, visits, inflight, deadline, cb);
@@ -8614,6 +8627,17 @@ impl Tier1 {
         let started = r?;
         drained?;
         Ok(started)
+    }
+
+    /// Whether this search applies the legacy affine `match_equity` wrapper to
+    /// 16-scalar score-blind model outputs: propagates to existing and future lattices.
+    pub fn set_use_match_equity(&mut self, on: bool) {
+        self.use_match_equity = on;
+        for nd in self.nodes.iter_mut() {
+            if let Some(l) = nd.lattice.as_mut() {
+                l.use_match_equity = on;
+            }
+        }
     }
 
     /// Lattices hand prepares back (or not): the existing ones and the ones made from now on.
@@ -16293,12 +16317,14 @@ fn bs_quantile(f: &[f32; BS_G], q: f64) -> f64 {
 
 #[cfg(test)]
 mod mp_tier1_tests {
+    use anyhow::Result;
+
     use super::{
         edge_v, SpecialTurn, T1Params, Tier1, ORIGIN_RESIGN, ORIGIN_RESET_LETHAL,
     };
     use crate::game::{MinionsMove, MinionsState};
     use crate::lattice::tests::HashLatticeEval;
-    use crate::lattice::NONE;
+    use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, ValueOut, NONE};
     use crate::map::{idx, NUM_CELLS};
     use crate::steps::StepState;
     use crate::units::{Unit, NUM_UNITS};
@@ -16529,5 +16555,69 @@ mod mp_tier1_tests {
         let _ = t.turns(0);
         let _ = t.root_values();
         assert!(t.best_child().is_some());
+    }
+
+    #[test]
+    fn tier1_gates_match_equity_wrapper_by_eval_flag_at_ptw2() {
+        struct ConstHalfEval {
+            wrap: bool,
+        }
+        impl LatticeEval for ConstHalfEval {
+            fn use_match_equity_wrapper(&self) -> bool {
+                self.wrap
+            }
+            fn both(
+                &self,
+                reqs: &[ExpandReq],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                let e = reqs
+                    .iter()
+                    .map(|r| ExpandOut {
+                        logits: vec![0.0; r.slots.len()],
+                        values: vec![0.5; r.slots.len()],
+                        value: 0.5,
+                        energy: f32::NAN,
+                        trunk: None,
+                    })
+                    .collect();
+                let v = states
+                    .iter()
+                    .map(|s| ValueOut {
+                        v: if s.is_terminal() {
+                            s.terminal_value()
+                        } else {
+                            0.5
+                        },
+                        trunk: None,
+                    })
+                    .collect();
+                Ok((e, v))
+            }
+        }
+
+        let mut base = MinionsState::with_bid(3).with_points_to_win(2);
+        base.scores = [1, 0];
+        base.turn = 2;
+        base.spawn_locked = false;
+        let st = StepState::begin(&base, 31);
+
+        let mut t_wrap = Tier1::new(st.clone(), T1Params::default());
+        t_wrap
+            .run(&ConstHalfEval { wrap: true }, 4)
+            .expect("wrap run");
+        assert!(t_wrap.use_match_equity);
+        assert!(t_wrap.nodes[0].lattice.as_ref().unwrap().use_match_equity);
+        // Root own value log[0] mapped 0.5 -> 0.75 at scores=[1,0], ptw=2.
+        assert!((t_wrap.nodes[0].log[0].1 - 0.75).abs() < 1e-6);
+
+        let mut t_raw = Tier1::new(st, T1Params::default());
+        t_raw
+            .run_inflight(&ConstHalfEval { wrap: false }, 4, 2)
+            .expect("raw run");
+        assert!(!t_raw.use_match_equity);
+        assert!(!t_raw.nodes[0].lattice.as_ref().unwrap().use_match_equity);
+        // Native 22-scalar eval: raw 0.5 preserved without affine mapping!
+        assert!((t_raw.nodes[0].log[0].1 - 0.5).abs() < 1e-6);
     }
 }

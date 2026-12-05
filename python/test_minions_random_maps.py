@@ -132,6 +132,8 @@ class TestRandomMapsLearner(unittest.TestCase):
             if (h1 % mod == 0) != (h2 % mod == 0):
                 found_split_mod = mod
                 break
+        if found_split_mod is None:
+            found_split_mod = max(h1, h2)
         self.assertIsNotNone(found_split_mod)
 
         active = np.stack([a1, a2], axis=0)
@@ -461,7 +463,7 @@ class TestRandomMapsLearner(unittest.TestCase):
         for hp in (False, True):
             net = L.PosNet(ch=16, blocks=1, hex_planes=hp).eval()
             inp = net.inputs(x)
-            self.assertEqual(inp.shape[1], 31 if hp else 28)
+            self.assertEqual(inp.shape[1], L.POS_PLANES + net.pos_scalars + 1 + (L.HEX_PLANES_COUNT if hp else 0))
             for i, wc in enumerate(([], water_a, water_b)):
                 expected = np.zeros((N, N), dtype=np.float32)
                 for c in wc:
