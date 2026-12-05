@@ -32,7 +32,10 @@ Exact surgery performed (Carbon #1023 Item 11):
         (`turns_left`) second-moment slice (dim-1 idx 26 in PosNet, idx 38 in ResNet,
         idx `c_trunk + 26 + 12` = 166 in T2Net) so AdamW has well-scaled [0, 1] variance from step 1.
       * Updates `compat.group_shapes` while keeping `step` and `compat.bn_stats_crc` untouched.
-  - Writes `"n_scalars": 22` to `meta.json` and `lattice.json` (preserving all other keys).
+  - Writes `"n_scalars": 22` and `"bootstrap_match_equity": true` to `meta.json` and
+    `lattice.json` (preserving all other keys) so step-0 zero-init 22-scalar nets keep the
+    affine `match_equity` wrapper active until the first trained generation (`export_onnx`
+    never sets `bootstrap_match_equity`, handing over to native 22-scalar equity automatically).
   - Re-exports `tier1.onnx` and `tier2.onnx` on CPU with 22-scalar input shapes
     (`rscal: [B, 22]`, `nscal: [B, 22]`).
   - Built-in `--verify` check compares `--src` (16-scalar) vs `--dst` (22-scalar) on BOTH
@@ -765,6 +768,7 @@ def upgrade_checkpoint(src_dir, dst_dir=None, in_place=False, backup_dir=None, v
             lat_out.setdefault(k, v)
         lat_out["sparse_planes"] = SL.SPARSE_PLANES
         lat_out["n_scalars"] = SL.N_SCALARS
+        lat_out["bootstrap_match_equity"] = True
         if cfg["lview"]:
             lat_out["lv_slots"] = cfg["lv_slots"]
         with open(lat_out_path, "w") as f:
@@ -773,10 +777,11 @@ def upgrade_checkpoint(src_dir, dst_dir=None, in_place=False, backup_dir=None, v
         if os.path.exists(os.path.join(src_abs, "value_sparse.onnx")):
             SL.export_onnx(net1, work_out, torch.device("cpu"), n_scalars=SL.N_SCALARS)
 
-        # Update meta.json ("n_scalars": 22), preserving all other keys
+        # Update meta.json ("n_scalars": 22, "bootstrap_match_equity": true), preserving all other keys
         meta_out = dict(cfg["meta"])
         meta_out["sparse_planes"] = SL.SPARSE_PLANES
         meta_out["n_scalars"] = SL.N_SCALARS
+        meta_out["bootstrap_match_equity"] = True
         if cfg["lview"]:
             meta_out["lv_slots"] = cfg["lv_slots"]
         meta_out.setdefault("t1_arch", cfg["t1_arch"])
@@ -838,6 +843,7 @@ def upgrade_checkpoint(src_dir, dst_dir=None, in_place=False, backup_dir=None, v
             "removed_trt_caches": removed_caches,
             "sparse_planes": SL.SPARSE_PLANES,
             "n_scalars": SL.N_SCALARS,
+            "bootstrap_match_equity": True,
             "verify": verify_report,
         }
     finally:

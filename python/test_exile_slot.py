@@ -23,7 +23,12 @@ import export_hybrid_t2 as EHT  # noqa: E402
 import minions_policy_distill as MPD  # noqa: E402
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-GEN514_DIR = os.path.join(REPO_ROOT, "data", "models", "minions", "board10", "nets", "gen514")
+GEN514_BACKUP_DIR = os.path.join(REPO_ROOT, "data", "models", "minions", "board10", "backup_pre_mp_exile_g514", "gen514")
+GEN514_DIR = (
+    GEN514_BACKUP_DIR
+    if os.path.isdir(GEN514_BACKUP_DIR)
+    else os.path.join(REPO_ROOT, "data", "models", "minions", "board10", "nets", "gen514")
+)
 
 
 def _make_synthetic_ckpt(
@@ -158,9 +163,9 @@ class TestExileSlot(unittest.TestCase):
             # Policy rows 0..45 unchanged
             torch.testing.assert_close(sd_47["kid.weight"][:46], sd_46["kid.weight"][:46], rtol=0, atol=0)
             torch.testing.assert_close(sd_47["kid.bias"][:46], sd_46["kid.bias"][:46], rtol=0, atol=0)
-            # Policy row 46: zero weight, bias = -4.0
-            self.assertEqual(float(sd_47["kid.weight"][46].abs().max().item()), 0.0)
-            self.assertEqual(float(sd_47["kid.bias"][46].item()), -4.0)
+            # Policy row 46: cloned from stay-policy row old[3] with bias old[3] - 4.0 (strictly relative!)
+            torch.testing.assert_close(sd_47["kid.weight"][46], sd_46["kid.weight"][3], rtol=0, atol=0)
+            self.assertAlmostEqual(float(sd_47["kid.bias"][46].item()), float(sd_46["kid.bias"][3].item()) - 4.0, places=6)
             # Old value rows 46..92 shifted to 47..93 unchanged
             torch.testing.assert_close(sd_47["kid.weight"][47:93], sd_46["kid.weight"][46:92], rtol=0, atol=0)
             torch.testing.assert_close(sd_47["kid.bias"][47:93], sd_46["kid.bias"][46:92], rtol=0, atol=0)
@@ -184,10 +189,18 @@ class TestExileSlot(unittest.TestCase):
 
         # 4. Legacy 37-slot (74 rows) -> 47-slot (94 rows)
         t2_37 = L.T2Net(16, 12, 1, lview=False, n_scalars=16)
+        with torch.no_grad():
+            t2_37.kid.weight[0].fill_(0.25)
+            t2_37.kid.bias[0] = -3.2
         sd_37 = {k: v.clone() for k, v in t2_37.state_dict().items()}
         sd_37_to_47 = L.translate_t2(sd_37, lview=True, c_trunk=16, n_scalars=16, lv_slots=47)
         self.assertEqual(tuple(sd_37_to_47["kid.weight"].shape), (94, 12, 1, 1))
-        self.assertEqual(float(sd_37_to_47["kid.bias"][46].item()), -4.0)
+        torch.testing.assert_close(sd_37_to_47["kid.weight"][46], sd_37_to_47["kid.weight"][3], rtol=0, atol=0)
+        self.assertAlmostEqual(
+            float(sd_37_to_47["kid.bias"][46].item()),
+            float(sd_37_to_47["kid.bias"][3].item()) - 4.0,
+            places=6,
+        )
         self.assertAlmostEqual(
             float(sd_37_to_47["kid.bias"][93].item()),
             float(sd_37_to_47["kid.bias"][47 + 3].item()) - 1.5,
@@ -261,9 +274,9 @@ class TestExileSlot(unittest.TestCase):
         self.assertAlmostEqual(float(tl[2]), 0.75, places=6)
         self.assertAlmostEqual(float(tvl[0]), 0.80, places=6)
         self.assertAlmostEqual(float(tvl[2]), 0.40, places=6)
-        # Exile kids (indices 1 and 3) get -4.0 logit and stay_vlog - 1.5 = 0.80 - 1.5 = -0.70 (NEVER 9.0 / 7.0!)
-        self.assertAlmostEqual(float(tl[1]), L.EXILE_POLICY_INIT_BIAS, places=6)
-        self.assertAlmostEqual(float(tl[3]), L.EXILE_POLICY_INIT_BIAS, places=6)
+        # Exile kids (indices 1 and 3) get stay_logit - 4.0 and stay_vlog - 1.5 = 0.80 - 1.5 = -0.70 (NEVER 9.0 / 7.0!)
+        self.assertAlmostEqual(float(tl[1]), 1.25 + L.EXILE_POLICY_INIT_BIAS, places=6)
+        self.assertAlmostEqual(float(tl[3]), 1.25 + L.EXILE_POLICY_INIT_BIAS, places=6)
         self.assertAlmostEqual(float(tvl[1]), 0.80 + L.EXILE_VALUE_BIAS_MARGIN, places=6)
         self.assertAlmostEqual(float(tvl[3]), 0.80 + L.EXILE_VALUE_BIAS_MARGIN, places=6)
 
@@ -324,7 +337,7 @@ class TestExileSlot(unittest.TestCase):
             kcell,
             torch.tensor([0, -1, 2, -1], dtype=torch.long),
         )
-        self.assertAlmostEqual(float(tl37[1]), L.EXILE_POLICY_INIT_BIAS, places=6)
+        self.assertAlmostEqual(float(tl37[1]), 1.1 + L.EXILE_POLICY_INIT_BIAS, places=6)
         self.assertAlmostEqual(float(tvl37[1]), 0.6 + L.EXILE_VALUE_BIAS_MARGIN, places=6)
 
     def test_distill_load_nets_preserves_slots_and_add_exile_omits_stale_cdf2(self):
@@ -453,6 +466,7 @@ class TestExileSlot(unittest.TestCase):
                         torch.testing.assert_close(st["exp_avg_sq"][93], st["exp_avg_sq"][47 + 3], rtol=0, atol=0)
 
                     # Run 1 actual AdamW step touching slot 46
+                    pre_w46 = t2_47.kid.weight[46].detach().clone()
                     net47.train()
                     t2_47.train()
                     x = torch.randn(4, SL.SPARSE_DIM + n_scalars)
@@ -464,7 +478,7 @@ class TestExileSlot(unittest.TestCase):
                     opt47.step()
                     self.assertTrue(torch.isfinite(t2_47.kid.weight).all())
                     self.assertTrue(torch.isfinite(t2_47.kid.bias).all())
-                    self.assertGreater(float(t2_47.kid.weight[46].abs().max().item()), 0.0)
+                    self.assertGreater(float((t2_47.kid.weight[46] - pre_w46).abs().max().item()), 0.0)
         finally:
             SL.NORM, SL.GPOOL, SL.GPOOL_SE = saved
 
@@ -498,6 +512,40 @@ class TestExileSlot(unittest.TestCase):
         finally:
             SL.NORM, SL.GPOOL, SL.GPOOL_SE = saved
 
+    def test_relative_exile_logit_immune_to_negative_drift_and_move_gather(self):
+        """Even when move logits drift strongly negative (-10) and MoveGather self-cell dot is -6,
+        exile logit tracks stay_logit - 4.0 and exile_val < stay_val 100% everywhere (PyTorch + ONNX)."""
+        saved = (SL.NORM, SL.GPOOL, SL.GPOOL_SE)
+        try:
+            SL.NORM, SL.GPOOL, SL.GPOOL_SE = "bn", True, True
+            with tempfile.TemporaryDirectory() as tmp:
+                src = os.path.join(tmp, "drifted_s16_k46")
+                dst_mp = os.path.join(tmp, "drifted_s22_k46")
+                dst_ex = os.path.join(tmp, "drifted_s22_k47")
+                _, _, t2_46 = _make_synthetic_ckpt(src, self.dev, n_scalars=16, lv_slots=46, kid_move_gather=True, seed=91)
+                # Force extreme negative move logit drift and large non-zero MoveGather weights!
+                with torch.no_grad():
+                    t2_46.kid.bias[L.LV_MOVE_OFF : L.LV_MOVE_OFF + 37].fill_(-10.0)
+                    t2_46.move_gather.q.weight.normal_(mean=0.0, std=2.0)
+                    t2_46.move_gather.k.weight.normal_(mean=0.0, std=2.0)
+                torch.save(t2_46.state_dict(), os.path.join(src, "t2.pt"))
+                os.remove(os.path.join(src, "opt.pt"))
+                os.remove(os.path.join(src, "tier2.onnx"))
+
+                AMP.upgrade_checkpoint(src, dst_dir=dst_mp, verify=True, tol=1e-6)
+                res = AES.upgrade_checkpoint(dst_mp, dst_dir=dst_ex, verify=True, tol=1e-6)
+                self.assertLessEqual(res["verify"]["pytorch_exile_logit_err"], 1e-6)
+                self.assertLessEqual(res["verify"]["onnx_exile_logit_err"], 1e-6)
+                self.assertLessEqual(res["verify"]["pytorch_kid_val_delta_err"], 1e-6)
+                self.assertEqual(res["verify"]["pytorch_exile_lt_stay_frac"], 1.0)
+                self.assertEqual(res["verify"]["onnx_exile_lt_stay_frac"], 1.0)
+                # Verify bootstrap_match_equity propagated through add_mp_scalars -> add_exile_slot
+                for fn in ("meta.json", "lattice.json"):
+                    with open(os.path.join(dst_ex, fn)) as f:
+                        self.assertTrue(json.load(f)["bootstrap_match_equity"])
+        finally:
+            SL.NORM, SL.GPOOL, SL.GPOOL_SE = saved
+
     @unittest.skipUnless(SL.N == 10 and os.path.isdir(GEN514_DIR), "requires MINIONS_N=10 and real gen514 checkpoint")
     def test_gen514_exile_surgery_and_chained_mp_plus_exile(self):
         """Test add_exile_slot.py --verify on real gen514 (16-scalar -> 47-slot) AND chained
@@ -513,15 +561,17 @@ class TestExileSlot(unittest.TestCase):
             self.assertLessEqual(res1["verify"]["pytorch_fp64_max_diff"], 1e-12)
             self.assertLessEqual(res1["verify"]["pytorch_fp32_max_diff"], 1e-6)
             self.assertLessEqual(res1["verify"]["onnx_max_diff"], 1e-6)
-            self.assertLessEqual(res1["verify"]["pytorch_exile_logit_err"], 1e-6)
-            self.assertLessEqual(res1["verify"]["onnx_exile_logit_err"], 1e-6)
-            self.assertLessEqual(res1["verify"]["pytorch_kid_val_delta_err"], 1e-6)
-            self.assertGreater(res1["verify"]["pytorch_stay_minus_exile_mean"], 0.05)
-            self.assertGreater(res1["verify"]["onnx_stay_minus_exile_mean"], 0.05)
-            self.assertGreaterEqual(res1["verify"]["pytorch_exile_lt_stay_frac"], 0.95)
-            self.assertGreaterEqual(res1["verify"]["onnx_exile_lt_stay_frac"], 0.95)
+            self.assertLessEqual(res1["verify"]["pytorch_exile_logit_err"], 1e-5)
+            self.assertLessEqual(res1["verify"]["onnx_exile_logit_err"], 1e-5)
+            self.assertLessEqual(res1["verify"]["pytorch_kid_val_delta_err"], 1e-5)
+            self.assertGreater(res1["verify"]["pytorch_stay_minus_exile_min"], 0.0)
+            self.assertGreater(res1["verify"]["onnx_stay_minus_exile_min"], 0.0)
+            self.assertEqual(res1["verify"]["pytorch_exile_lt_stay_frac"], 1.0)
+            self.assertEqual(res1["verify"]["onnx_exile_lt_stay_frac"], 1.0)
             self.assertTrue(filecmp.cmp(os.path.join(GEN514_DIR, "net.pt"), os.path.join(dst_ex47, "net.pt"), shallow=False))
             self.assertTrue(filecmp.cmp(os.path.join(GEN514_DIR, "tier1.onnx"), os.path.join(dst_ex47, "tier1.onnx"), shallow=False))
+            with open(os.path.join(dst_ex47, "lattice.json")) as f:
+                self.assertFalse(json.load(f).get("bootstrap_match_equity", False))
 
             # 2. Chained: gen514 -> add_mp_scalars (22-scalar, 46-slot) -> add_exile_slot (22-scalar, 47-slot)
             dst_mp22 = os.path.join(tmp, "gen514_mp22")
@@ -531,6 +581,7 @@ class TestExileSlot(unittest.TestCase):
                 lat_mp = json.load(f)
             self.assertEqual(lat_mp["n_scalars"], 22)
             self.assertEqual(lat_mp["lv_slots"], 46)
+            self.assertTrue(lat_mp["bootstrap_match_equity"])
 
             dst_both = os.path.join(tmp, "gen514_mp22_ex47")
             res_both = AES.upgrade_checkpoint(dst_mp22, dst_dir=dst_both, verify=True, tol=1e-6)
@@ -540,13 +591,13 @@ class TestExileSlot(unittest.TestCase):
             self.assertLessEqual(res_both["verify"]["pytorch_fp64_max_diff"], 1e-12)
             self.assertLessEqual(res_both["verify"]["pytorch_fp32_max_diff"], 1e-6)
             self.assertLessEqual(res_both["verify"]["onnx_max_diff"], 1e-6)
-            self.assertLessEqual(res_both["verify"]["pytorch_exile_logit_err"], 1e-6)
-            self.assertLessEqual(res_both["verify"]["onnx_exile_logit_err"], 1e-6)
-            self.assertLessEqual(res_both["verify"]["pytorch_kid_val_delta_err"], 1e-6)
-            self.assertGreater(res_both["verify"]["pytorch_stay_minus_exile_mean"], 0.05)
-            self.assertGreater(res_both["verify"]["onnx_stay_minus_exile_mean"], 0.05)
-            self.assertGreaterEqual(res_both["verify"]["pytorch_exile_lt_stay_frac"], 0.95)
-            self.assertGreaterEqual(res_both["verify"]["onnx_exile_lt_stay_frac"], 0.95)
+            self.assertLessEqual(res_both["verify"]["pytorch_exile_logit_err"], 1e-5)
+            self.assertLessEqual(res_both["verify"]["onnx_exile_logit_err"], 1e-5)
+            self.assertLessEqual(res_both["verify"]["pytorch_kid_val_delta_err"], 1e-5)
+            self.assertGreater(res_both["verify"]["pytorch_stay_minus_exile_min"], 0.0)
+            self.assertGreater(res_both["verify"]["onnx_stay_minus_exile_min"], 0.0)
+            self.assertEqual(res_both["verify"]["pytorch_exile_lt_stay_frac"], 1.0)
+            self.assertEqual(res_both["verify"]["onnx_exile_lt_stay_frac"], 1.0)
             self.assertTrue(filecmp.cmp(os.path.join(dst_mp22, "net.pt"), os.path.join(dst_both, "net.pt"), shallow=False))
             self.assertTrue(filecmp.cmp(os.path.join(dst_mp22, "tier1.onnx"), os.path.join(dst_both, "tier1.onnx"), shallow=False))
 
@@ -556,6 +607,7 @@ class TestExileSlot(unittest.TestCase):
                 self.assertEqual(d["sparse_planes"], 26)
                 self.assertEqual(d["n_scalars"], 22)
                 self.assertEqual(d["lv_slots"], 47)
+                self.assertTrue(d["bootstrap_match_equity"])
 
 
 if __name__ == "__main__":

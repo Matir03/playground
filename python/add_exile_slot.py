@@ -20,11 +20,14 @@ Exact surgery performed (Carbon #1048 CRITICAL-6 & CRITICAL-7):
   - Keeps `SPARSE_PLANES = 26` unchanged: `net.pt` and `tier1.onnx` require ZERO surgery
     and are copied byte-for-byte unchanged!
   - `t2.pt` (`kid.weight` `(92, C, 1, 1) -> (94, C, 1, 1)`, `kid.bias` `(92,) -> (94,)`):
-      * Policy row at index `46` (`LV_EXILE_SLOT`): weights = `0.0`, bias = `-4.0`
-        (shifting old value rows `46..92 -> 47..93` unchanged).
+      * Policy row at index `46` (`LV_EXILE_SLOT`): copied from stay-policy row `old[3]`
+        (`LV_MOVE_OFF + 0 = 3`) with bias `old_bias[3] - 4.0` (paired with self-cell MoveGather
+        `dp[:, :, 0]` in `T2Net.forward`, so `logit(exile) - logit(stay) == -4.0` everywhere,
+        immune to cross-entropy logit drift; old value rows `46..92 -> 47..93` unchanged).
       * Value row at index `93`: copied from stay-value row `old[46 + 3]` (`old[49]`,
         i.e., `LV_MOVE_OFF + 0 = 3` in the value half) with bias `old_bias[46 + 3] - 1.5`
-        (NEVER `0.0`, preventing sigmoid(0)=0.50 hallucinations in losing positions).
+        (NEVER `0.0`, preventing sigmoid(0)=0.50 hallucinations in losing positions; paired with
+        self-cell MoveGather `dv[:, :, 0]` so `vlog(exile) - vlog(stay) == -1.5` everywhere).
   - `opt.pt` (when present):
       * Splices `t2.kid.weight` and `t2.kid.bias`:
         - `exp_avg`: exact `0.0` at policy idx `46` and value idx `93`.
@@ -36,7 +39,7 @@ Exact surgery performed (Carbon #1048 CRITICAL-6 & CRITICAL-7):
   - Re-exports `tier2.onnx` on CPU with 47-slot gather stride (`row * CELLS * 47 + cell * 47 + slot`).
   - Built-in `--verify`: verifies BOTH PyTorch (`T2Net`) and ONNX Runtime CPU (`tier2.onnx`)
     produce exact `max_abs_diff <= tol` (default `1e-6`) across ALL 46 existing slots (`0..45`),
-    AND verifies slot `46` (`LV_EXILE_SLOT`) emits `logit == -4.0` and `value < stay_value`.
+    AND verifies slot `46` (`LV_EXILE_SLOT`) emits `logit - stay_logit == -4.0` and `value < stay_value`.
 """
 
 import argparse
@@ -327,10 +330,12 @@ def verify_parity(src_dir, dst_dir, seed=12345, tol=1e-6):
         sd_t2_46 = torch.load(os.path.join(src_abs, "t2.pt"), map_location="cpu", weights_only=False)
         sd_t2_47 = torch.load(os.path.join(dst_abs, "t2.pt"), map_location="cpu", weights_only=False)
 
-        # Verify exact spliced tensor entries in t2.pt
+        # Verify exact spliced tensor entries in t2.pt (both policy & value relative to stay slot 3)
+        stay_pol_old = L.LV_MOVE_OFF                 # 3
         stay_val_old = L.LV_SLOTS_V46 + L.LV_MOVE_OFF  # 49
-        assert float(sd_t2_47["kid.weight"][L.LV_EXILE_SLOT].abs().max().item()) == 0.0
-        assert abs(float(sd_t2_47["kid.bias"][L.LV_EXILE_SLOT].item()) - L.EXILE_POLICY_INIT_BIAS) == 0.0
+        assert float((sd_t2_47["kid.weight"][L.LV_EXILE_SLOT] - sd_t2_46["kid.weight"][stay_pol_old]).abs().max().item()) == 0.0
+        expected_exile_pb = float(sd_t2_46["kid.bias"][stay_pol_old].item()) + L.EXILE_POLICY_INIT_BIAS
+        assert abs(float(sd_t2_47["kid.bias"][L.LV_EXILE_SLOT].item()) - expected_exile_pb) <= 1e-6
         assert float((sd_t2_47["kid.weight"][L.LV_SLOTS + L.LV_EXILE_SLOT] - sd_t2_46["kid.weight"][stay_val_old]).abs().max().item()) == 0.0
         expected_exile_vb = float(sd_t2_46["kid.bias"][stay_val_old].item()) + L.EXILE_VALUE_BIAS_MARGIN
         assert abs(float(sd_t2_47["kid.bias"][L.LV_SLOTS + L.LV_EXILE_SLOT].item()) - expected_exile_vb) <= 1e-6
@@ -402,49 +407,71 @@ def verify_parity(src_dir, dst_dir, seed=12345, tol=1e-6):
         t2_47_d = copy.deepcopy(t2_47).double()
         l46_d, vl46_d, v2_46_d, ex46_d = t2_46_d(h_d, nx_d)
         l47_d, vl47_d, v2_47_d, ex47_d = t2_47_d(h_d, nx_d)
+        l47_d_3d = l47_d.reshape(b, SL.CELLS, L.LV_SLOTS)
+        vl47_d_3d = vl47_d.reshape(b, SL.CELLS, L.LV_SLOTS)
+        # In fp64, compare against the exact fp32-stored bias difference so any residual tests
+        # weight + MoveGather exact mathematical equality (<= 1e-12), while bias delta vs -4.0/-1.5
+        # is asserted to <= 1e-6 above.
+        pol_b_delta_d = t2_47_d.kid.bias[L.LV_EXILE_SLOT] - t2_47_d.kid.bias[L.LV_MOVE_OFF]
+        val_b_delta_d = t2_47_d.kid.bias[L.LV_SLOTS + L.LV_EXILE_SLOT] - t2_47_d.kid.bias[L.LV_SLOTS + L.LV_MOVE_OFF]
+        fp64_exile_logit_err = float(
+            ((l47_d_3d[:, :, L.LV_EXILE_SLOT] - l47_d_3d[:, :, L.LV_MOVE_OFF]) - pol_b_delta_d)
+            .abs()
+            .max()
+            .item()
+        )
+        fp64_exile_vlog_err = float(
+            ((vl47_d_3d[:, :, L.LV_EXILE_SLOT] - vl47_d_3d[:, :, L.LV_MOVE_OFF]) - val_b_delta_d)
+            .abs()
+            .max()
+            .item()
+        )
         fp64_max = max(
-            float((l46_d.reshape(b, SL.CELLS, L.LV_SLOTS_V46) - l47_d.reshape(b, SL.CELLS, L.LV_SLOTS)[:, :, : L.LV_SLOTS_V46]).abs().max().item()),
-            float((vl46_d.reshape(b, SL.CELLS, L.LV_SLOTS_V46) - vl47_d.reshape(b, SL.CELLS, L.LV_SLOTS)[:, :, : L.LV_SLOTS_V46]).abs().max().item()),
+            float((l46_d.reshape(b, SL.CELLS, L.LV_SLOTS_V46) - l47_d_3d[:, :, : L.LV_SLOTS_V46]).abs().max().item()),
+            float((vl46_d.reshape(b, SL.CELLS, L.LV_SLOTS_V46) - vl47_d_3d[:, :, : L.LV_SLOTS_V46]).abs().max().item()),
             float((v2_46_d - v2_47_d).abs().max().item()),
             float((ex46_d - ex47_d).abs().max().item()),
+            fp64_exile_logit_err,
+            fp64_exile_vlog_err,
         )
         if not np.isfinite(fp64_max) or fp64_max > min(tol, 1e-12):
-            raise RuntimeError(f"PyTorch fp64 46->47 parity check FAILED: {fp64_max}")
-
-        # Verify slot 46 (LV_EXILE_SLOT) in PyTorch:
-        # 1) Policy logit == -4.0 exact everywhere
-        pt_exile_logit = logit47_3d[:, :, L.LV_EXILE_SLOT]
-        pt_exile_logit_err = float((pt_exile_logit - L.EXILE_POLICY_INIT_BIAS).abs().max().item())
-        if not np.isfinite(pt_exile_logit_err) or pt_exile_logit_err > tol:
-            raise RuntimeError(f"PyTorch exile slot logit != {L.EXILE_POLICY_INIT_BIAS}: max_err={pt_exile_logit_err}")
-
-        # 2) kid conv value row 93 == stay value row 49 + (-1.5) exact everywhere
-        y47 = t2_47.forward_features(h, nx)
-        kid_out = t2_47.kid(y47)
-        kid_val_delta = kid_out[:, L.LV_SLOTS + L.LV_EXILE_SLOT] - kid_out[:, L.LV_SLOTS + L.LV_MOVE_OFF]
-        pt_kid_val_delta_err = float((kid_val_delta - L.EXILE_VALUE_BIAS_MARGIN).abs().max().item())
-        if not np.isfinite(pt_kid_val_delta_err) or pt_kid_val_delta_err > tol:
             raise RuntimeError(
-                f"PyTorch kid conv (exile_val - stay_val) != {L.EXILE_VALUE_BIAS_MARGIN}: max_err={pt_kid_val_delta_err}"
+                f"PyTorch fp64 46->47 parity/exile check FAILED: max={fp64_max} "
+                f"(exile_logit_err={fp64_exile_logit_err}, exile_vlog_err={fp64_exile_vlog_err})"
             )
 
-        # 3) Full T2Net value < stay_value (exact 100% without move_gather; when move_gather adds dv[:,:,0]
-        #    to stay only, verify mean/median strictly positive and >=95% of random cells strictly < stay)
+        # Verify slot 46 (LV_EXILE_SLOT) in PyTorch fp32 (strictly relative to stay slot 3 everywhere;
+        # allow 10x tol / 1e-5 for fp32 oneDNN channel-blocked Conv2d rounding on magnitude ~10 logits;
+        # exact mathematical identity is already asserted above in fp64 <= 1e-12):
+        logit_tol = max(10.0 * tol, 1e-5)
+        # 1) Policy logit(exile) - logit(stay) == -4.0 everywhere (including with MoveGather!)
+        pt_exile_logit = logit47_3d[:, :, L.LV_EXILE_SLOT]
+        pt_stay_logit = logit47_3d[:, :, L.LV_MOVE_OFF]
+        pt_exile_logit_err = float(((pt_exile_logit - pt_stay_logit) - L.EXILE_POLICY_INIT_BIAS).abs().max().item())
+        if not np.isfinite(pt_exile_logit_err) or pt_exile_logit_err > logit_tol:
+            raise RuntimeError(
+                f"PyTorch (exile_logit - stay_logit) != {L.EXILE_POLICY_INIT_BIAS}: max_err={pt_exile_logit_err} (tol={logit_tol})"
+            )
+
+        # 2) Full vlog(exile) - vlog(stay) == -1.5 everywhere (including with MoveGather!)
+        pt_kid_val_delta = vlog47_3d[:, :, L.LV_EXILE_SLOT] - vlog47_3d[:, :, L.LV_MOVE_OFF]
+        pt_kid_val_delta_err = float((pt_kid_val_delta - L.EXILE_VALUE_BIAS_MARGIN).abs().max().item())
+        if not np.isfinite(pt_kid_val_delta_err) or pt_kid_val_delta_err > logit_tol:
+            raise RuntimeError(
+                f"PyTorch (exile_vlog - stay_vlog) != {L.EXILE_VALUE_BIAS_MARGIN}: max_err={pt_kid_val_delta_err} (tol={logit_tol})"
+            )
+
+        # 3) Full T2Net value < stay_value strictly 100% everywhere (with and without move_gather)
         pt_exile_val = torch.sigmoid(vlog47_3d[:, :, L.LV_EXILE_SLOT])
         pt_stay_val = torch.sigmoid(vlog47_3d[:, :, L.LV_MOVE_OFF])
         pt_val_gap = pt_stay_val - pt_exile_val
         pt_val_gap_min = float(pt_val_gap.min().item())
         pt_val_gap_mean = float(pt_val_gap.mean().item())
         pt_frac_below = float((pt_exile_val < pt_stay_val).float().mean().item())
-        if t2_47.move_gather is None:
-            if not bool((pt_exile_val < pt_stay_val).all()):
-                raise RuntimeError(
-                    f"PyTorch exile value is NOT strictly < stay value everywhere: min(stay - exile)={pt_val_gap_min:.6f}"
-                )
-        elif pt_val_gap_mean <= 0.0 or pt_frac_below < 0.95:
+        if not bool((pt_exile_val < pt_stay_val).all()):
             raise RuntimeError(
-                f"PyTorch exile value check FAILED (move_gather=True): mean(stay-exile)={pt_val_gap_mean:.6f}, "
-                f"frac(exile<stay)={pt_frac_below:.4f}, min={pt_val_gap_min:.6f}"
+                f"PyTorch exile value is NOT strictly < stay value everywhere: min(stay - exile)={pt_val_gap_min:.6f}, "
+                f"frac={pt_frac_below:.4f}"
             )
 
         # 3. ONNX Runtime CPU verification across ALL 46 existing slots + slot 46
@@ -506,23 +533,20 @@ def verify_parity(src_dir, dst_dir, seed=12345, tol=1e-6):
             exile_out = t2_new_sess.run(None, {"hs": hs_np, "hidx": hidx_np, "nidx": nidx, "nscal": nscal_np, "kid": kid47_exile})
             stay_out = t2_new_sess.run(None, {"hs": hs_np, "hidx": hidx_np, "nidx": nidx, "nscal": nscal_np, "kid": kid47_stay})
 
-            onnx_exile_logit_err = float(np.max(np.abs(exile_out[0] - L.EXILE_POLICY_INIT_BIAS)))
-            if not np.isfinite(onnx_exile_logit_err) or onnx_exile_logit_err > tol:
-                raise RuntimeError(f"ONNX exile slot logit != {L.EXILE_POLICY_INIT_BIAS}: max_err={onnx_exile_logit_err}")
+            onnx_exile_logit_err = float(np.max(np.abs((exile_out[0] - stay_out[0]) - L.EXILE_POLICY_INIT_BIAS)))
+            if not np.isfinite(onnx_exile_logit_err) or onnx_exile_logit_err > logit_tol:
+                raise RuntimeError(
+                    f"ONNX (exile_logit - stay_logit) != {L.EXILE_POLICY_INIT_BIAS}: max_err={onnx_exile_logit_err} (tol={logit_tol})"
+                )
 
             onnx_val_gap = stay_out[1] - exile_out[1]
             onnx_val_gap_min = float(np.min(onnx_val_gap))
             onnx_val_gap_mean = float(np.mean(onnx_val_gap))
             onnx_frac_below = float(np.mean(exile_out[1] < stay_out[1]))
-            if t2_47.move_gather is None:
-                if not bool(np.all(exile_out[1] < stay_out[1])):
-                    raise RuntimeError(
-                        f"ONNX exile value is NOT strictly < stay value everywhere: min(stay - exile)={onnx_val_gap_min:.6f}"
-                    )
-            elif onnx_val_gap_mean <= 0.0 or onnx_frac_below < 0.95:
+            if not bool(np.all(exile_out[1] < stay_out[1])):
                 raise RuntimeError(
-                    f"ONNX exile value check FAILED (move_gather=True): mean(stay-exile)={onnx_val_gap_mean:.6f}, "
-                    f"frac(exile<stay)={onnx_frac_below:.4f}, min={onnx_val_gap_min:.6f}"
+                    f"ONNX exile value is NOT strictly < stay value everywhere: min(stay - exile)={onnx_val_gap_min:.6f}, "
+                    f"frac={onnx_frac_below:.4f}"
                 )
 
             return {
@@ -661,7 +685,14 @@ def upgrade_checkpoint(src_dir, dst_dir=None, in_place=False, backup_dir=None, v
         # Re-export ONLY tier2.onnx on CPU with 47-slot gather stride
         L.export_tier2_onnx(t2, c_trunk, os.path.join(work_out, "tier2.onnx"), torch.device("cpu"), n_scalars=cfg["n_scalars"])
 
-        # Update lattice.json ("lv_slots": 47), preserving n_scalars (16 or 22) and all other keys
+        # Update lattice.json ("lv_slots": 47), preserving n_scalars (16 or 22),
+        # bootstrap_match_equity (if set), and all other keys
+        bootstrap_me = bool(
+            cfg["lattice_meta"].get(
+                "bootstrap_match_equity",
+                cfg["meta"].get("bootstrap_match_equity", False),
+            )
+        )
         lat_out = dict(cfg["lattice_meta"])
         lat_out.setdefault("c_trunk", c_trunk)
         lat_out.setdefault("trunk_gather", True)
@@ -673,14 +704,19 @@ def upgrade_checkpoint(src_dir, dst_dir=None, in_place=False, backup_dir=None, v
             lat_out["value_prior_tau"] = cfg["value_prior_tau"]
         lat_out["n_scalars"] = cfg["n_scalars"]
         lat_out["lv_slots"] = L.LV_SLOTS
+        if bootstrap_me:
+            lat_out["bootstrap_match_equity"] = True
         with open(os.path.join(work_out, "lattice.json"), "w") as f:
             json.dump(lat_out, f)
 
-        # Update meta.json ("lv_slots": 47), preserving n_scalars (16 or 22) and all other keys
+        # Update meta.json ("lv_slots": 47), preserving n_scalars (16 or 22),
+        # bootstrap_match_equity (if set), and all other keys
         meta_out = dict(cfg["meta"])
         meta_out["sparse_planes"] = SL.SPARSE_PLANES
         meta_out["n_scalars"] = cfg["n_scalars"]
         meta_out["lv_slots"] = L.LV_SLOTS
+        if bootstrap_me:
+            meta_out["bootstrap_match_equity"] = True
         meta_out.setdefault("t1_arch", cfg["t1_arch"])
         meta_out.setdefault("arch", cfg["t2_arch"])
         meta_out.setdefault("lview", cfg["lview"])
@@ -785,8 +821,8 @@ def main():
     if res["backup_dir"]:
         print(f"  backup:        {res['backup_dir']}")
     print("  net.pt/t1.onnx: copied unchanged (0 PosNet/Tier1 surgery)")
-    print(f"  t2.kid.weight: {res['t2_kid_weight']['old']} -> {res['t2_kid_weight']['new']} (row 46 = 0.0, row 93 = old[49])")
-    print(f"  t2.kid.bias:   {res['t2_kid_bias']['old']} -> {res['t2_kid_bias']['new']} (row 46 = -4.0, row 93 = old[49] - 1.5)")
+    print(f"  t2.kid.weight: {res['t2_kid_weight']['old']} -> {res['t2_kid_weight']['new']} (row 46 = old[3], row 93 = old[49])")
+    print(f"  t2.kid.bias:   {res['t2_kid_bias']['old']} -> {res['t2_kid_bias']['new']} (row 46 = old[3] - 4.0, row 93 = old[49] - 1.5)")
     if res["opt_widened"]:
         for w in res["opt_widened"]:
             print(

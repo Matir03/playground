@@ -778,6 +778,10 @@ pub struct OrtLatticeEval {
     n_scalars: usize,
     /// `lattice.json` / `meta.json` `lv_slots` (default `46` legacy, `47` with `EXILE_SLOT`).
     lv_slots: usize,
+    /// `lattice.json` / `meta.json` `bootstrap_match_equity` (default `false`): keeps the
+    /// affine [`crate::game::match_equity`] wrapper active on a step-0 zero-init 22-scalar net
+    /// until the 6 MP scalar weights have seen at least one generation of multi-point games.
+    bootstrap_match_equity: bool,
     cache: Option<Arc<T2Cache>>,
 }
 
@@ -3503,6 +3507,7 @@ struct ModelMeta {
     sparse_planes: usize,
     n_scalars: usize,
     lv_slots: usize,
+    bootstrap_match_equity: bool,
 }
 
 fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
@@ -3557,6 +3562,14 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
         "unsupported lv_slots {lv_slots} in {} (supported: {NET_SLOTS_V46} or {NET_SLOTS})",
         dir.display()
     );
+    let bootstrap_match_equity = meta["bootstrap_match_equity"]
+        .as_bool()
+        .or_else(|| {
+            full_meta
+                .as_ref()
+                .and_then(|m| m["bootstrap_match_equity"].as_bool())
+        })
+        .unwrap_or(false);
     Ok(ModelMeta {
         c_trunk,
         gather,
@@ -3567,6 +3580,7 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
         sparse_planes,
         n_scalars,
         lv_slots,
+        bootstrap_match_equity,
     })
 }
 
@@ -3959,6 +3973,7 @@ impl OrtLatticeEval {
             sparse_planes,
             n_scalars,
             lv_slots,
+            bootstrap_match_equity,
         } = parse_model_meta(dir)?;
         let plain_cfg = PlainSessionCfg {
             dir: dir.to_path_buf(),
@@ -4013,6 +4028,7 @@ impl OrtLatticeEval {
             sparse_planes,
             n_scalars,
             lv_slots,
+            bootstrap_match_equity,
             cache: T2Cache::from_env(),
         })
     }
@@ -4025,7 +4041,7 @@ impl OrtLatticeEval {
 
 impl LatticeEval for OrtLatticeEval {
     fn use_match_equity_wrapper(&self) -> bool {
-        self.n_scalars < N_SCALARS
+        self.n_scalars < N_SCALARS || self.bootstrap_match_equity
     }
 
     fn lv_slots(&self) -> usize {
@@ -5803,6 +5819,7 @@ mod tests {
             sparse_planes: DEFAULT_SPARSE_PLANES,
             n_scalars: N_SCALARS_S16,
             lv_slots: NET_SLOTS_V46,
+            bootstrap_match_equity: false,
             cache: Some(Arc::new(T2Cache {
                 shards: (0..CACHE_SHARDS).map(|_| Mutex::default()).collect(),
                 cap: 1024,
@@ -5818,6 +5835,7 @@ mod tests {
             sparse_planes: SPARSE_PLANES,
             n_scalars: N_SCALARS,
             lv_slots: NET_SLOTS_V46,
+            bootstrap_match_equity: false,
             cache: Some(Arc::new(T2Cache {
                 shards: (0..CACHE_SHARDS).map(|_| Mutex::default()).collect(),
                 cap: 1024,
@@ -7986,12 +8004,52 @@ mod tests {
         .unwrap();
 
         assert_eq!(parse_model_meta(&d_def).unwrap().n_scalars, N_SCALARS_S16);
+        assert!(!parse_model_meta(&d_def).unwrap().bootstrap_match_equity);
         assert_eq!(parse_model_meta(&d_lat22).unwrap().n_scalars, N_SCALARS);
+        assert!(!parse_model_meta(&d_lat22).unwrap().bootstrap_match_equity);
         assert_eq!(parse_model_meta(&d_meta22).unwrap().n_scalars, N_SCALARS);
+        assert!(!parse_model_meta(&d_meta22).unwrap().bootstrap_match_equity);
         assert!(parse_model_meta(&d_bad).is_err());
+
+        // `bootstrap_match_equity` parsed from lattice.json or meta.json (default false).
+        let d_boot_lat = tmp.join("boot_lat");
+        let d_boot_meta = tmp.join("boot_meta");
+        let d_boot_override = tmp.join("boot_override");
+        for d in [&d_boot_lat, &d_boot_meta, &d_boot_override] {
+            create_dir_all(d).unwrap();
+        }
+        write_file(
+            d_boot_lat.join("lattice.json"),
+            r#"{"c_trunk":128,"n_scalars":22,"bootstrap_match_equity":true}"#,
+        )
+        .unwrap();
+        write_file(
+            d_boot_meta.join("lattice.json"),
+            r#"{"c_trunk":128,"n_scalars":22}"#,
+        )
+        .unwrap();
+        write_file(
+            d_boot_meta.join("meta.json"),
+            r#"{"bootstrap_match_equity":true}"#,
+        )
+        .unwrap();
+        write_file(
+            d_boot_override.join("lattice.json"),
+            r#"{"c_trunk":128,"n_scalars":22,"bootstrap_match_equity":false}"#,
+        )
+        .unwrap();
+        write_file(
+            d_boot_override.join("meta.json"),
+            r#"{"bootstrap_match_equity":true}"#,
+        )
+        .unwrap();
+        assert!(parse_model_meta(&d_boot_lat).unwrap().bootstrap_match_equity);
+        assert!(parse_model_meta(&d_boot_meta).unwrap().bootstrap_match_equity);
+        assert!(!parse_model_meta(&d_boot_override).unwrap().bootstrap_match_equity);
         let _ = remove_dir_all(&tmp);
 
-        // 4. `use_match_equity_wrapper()` is `true` for 16-scalar models and `false` for 22-scalar models.
+        // 4. `use_match_equity_wrapper()` is `true` for 16-scalar models, `false` for trained
+        // 22-scalar models, and `true` for step-0 zero-init 22-scalar models with `bootstrap_match_equity`.
         let eval_s16 = OrtLatticeEval {
             queue: Arc::new(Queue::default()),
             runners: Vec::new(),
@@ -8002,6 +8060,7 @@ mod tests {
             sparse_planes: SPARSE_PLANES,
             n_scalars: N_SCALARS_S16,
             lv_slots: NET_SLOTS_V46,
+            bootstrap_match_equity: false,
             cache: None,
         };
         let eval_s22 = OrtLatticeEval {
@@ -8014,12 +8073,27 @@ mod tests {
             sparse_planes: SPARSE_PLANES,
             n_scalars: N_SCALARS,
             lv_slots: NET_SLOTS,
+            bootstrap_match_equity: false,
+            cache: None,
+        };
+        let eval_s22_boot = OrtLatticeEval {
+            queue: Arc::new(Queue::default()),
+            runners: Vec::new(),
+            value_prior_tau: 0.0,
+            prior_temp: 1.0,
+            lview: true,
+            lview_v2: true,
+            sparse_planes: SPARSE_PLANES,
+            n_scalars: N_SCALARS,
+            lv_slots: NET_SLOTS,
+            bootstrap_match_equity: true,
             cache: None,
         };
         assert_eq!(eval_s16.n_scalars(), N_SCALARS_S16);
         assert_eq!(eval_s22.n_scalars(), N_SCALARS);
         assert!(eval_s16.use_match_equity_wrapper());
         assert!(!eval_s22.use_match_equity_wrapper());
+        assert!(eval_s22_boot.use_match_equity_wrapper());
 
         // 5. Tight scalar packing + merge_jobs + t2_key isolation for n_scalars = 16 vs 22.
         let mut ms1 = MinionsState::with_bid(3).with_points_to_win(2);
@@ -8216,6 +8290,7 @@ mod exile_tests {
             sparse_planes: SPARSE_PLANES,
             n_scalars: N_SCALARS_S16,
             lv_slots: NET_SLOTS_V46,
+            bootstrap_match_equity: false,
             cache: None,
         };
         let eval_47 = OrtLatticeEval {
@@ -8228,6 +8303,7 @@ mod exile_tests {
             sparse_planes: SPARSE_PLANES,
             n_scalars: N_SCALARS,
             lv_slots: NET_SLOTS,
+            bootstrap_match_equity: false,
             cache: None,
         };
         assert_eq!(eval_46.lv_slots(), 46);

@@ -652,6 +652,30 @@ impl MinionsState {
         )
     }
 
+    /// Spawn-phase 64-bit hash of all canonical spawn-relevant state (`cells`, `money`,
+    /// `reinforcements`, `graveyards`, `water`, `side`, `phase`, `winner`, `turn`, `turn_cap`,
+    /// `nw_hist`, `scores`, `points_to_win`, `spawn_locked`, `post_reset_same_turn`), explicitly
+    /// zeroing `ply` and `pstate` (attack-phase `MOVED`/`ATTACKED`/damage flags irrelevant in
+    /// `PHASE_SPAWN` and wiped at `EndPhase`).
+    pub fn spawn_phase_key(&self) -> u64 {
+        let mut buf = [0u8; LEGACY_STATE_WORDS * 8];
+        self.encode_legacy_into(&mut buf);
+        buf[NUM_CELLS..2 * NUM_CELLS].fill(0);
+        buf[PLY_OFFSET..PLY_OFFSET + 4].fill(0);
+        let h = Self::hash_legacy(
+            &buf,
+            self.graveyards,
+            self.water,
+            self.turn_cap,
+            self.turn,
+            self.scores,
+            self.points_to_win,
+            self.spawn_locked,
+            self.post_reset_same_turn,
+        );
+        ((h >> 64) as u64) ^ (h as u64)
+    }
+
     /// Position equality ignoring `ply`.
     pub fn same_position(&self, other: &Self) -> bool {
         self.cells == other.cells
@@ -3875,9 +3899,10 @@ mod exile_tests {
     use playground_core::Game;
 
     use crate::game::{
-        Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MOVED, PHASE_ATTACK, PHASE_SPAWN,
+        encode_cell, Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MOVED, PHASE_ATTACK,
+        PHASE_SPAWN,
     };
-    use crate::map::{cell_name, idx, rot, N, NUM_CELLS};
+    use crate::map::{cell_name, idx, rot, N, NECRO_START, NUM_CELLS};
     use crate::units::{Unit, NUM_UNITS};
 
     fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
@@ -3961,5 +3986,48 @@ mod exile_tests {
         assert_eq!(after.ply, before_ply + 1);
         assert_eq!(after.money, before_money);
         assert_eq!(after.reinforcements, before_reinf);
+    }
+
+    #[test]
+    fn spawn_phase_key_ignores_ply_and_pstate_and_hashes_canonical_fields() {
+        let mut a = MinionsState::with_bid(3).with_points_to_win(2);
+        a.phase = PHASE_SPAWN;
+        a.turn = 4;
+        a.ply = 17;
+        a.pstate[NECRO_START[0] as usize] = MOVED | ATTACKED;
+        a.scores = [1, 0];
+
+        let mut b = a.clone();
+        b.ply = 42;
+        b.pstate.fill(0);
+        b.pstate[NECRO_START[1] as usize] = EXHAUSTED | (3 << 3);
+
+        assert_ne!(a.key(), b.key());
+        assert_eq!(a.spawn_phase_key(), b.spawn_phase_key());
+
+        let base = a.spawn_phase_key();
+        let mut diff_cells = a.clone();
+        diff_cells.cells[idx(2, 2) as usize] = encode_cell(0, Unit::Zombie);
+        assert_ne!(diff_cells.spawn_phase_key(), base);
+
+        let mut diff_money = a.clone();
+        diff_money.money[0] += 1;
+        assert_ne!(diff_money.spawn_phase_key(), base);
+
+        let mut diff_reinf = a.clone();
+        diff_reinf.reinforcements[0][0] += 1;
+        assert_ne!(diff_reinf.spawn_phase_key(), base);
+
+        let mut diff_scores = a.clone();
+        diff_scores.scores[1] = 1;
+        assert_ne!(diff_scores.spawn_phase_key(), base);
+
+        let mut diff_water = a.clone();
+        diff_water.water |= 1u128 << idx(3, 3);
+        assert_ne!(diff_water.spawn_phase_key(), base);
+
+        let mut diff_flags = a.clone();
+        diff_flags.post_reset_same_turn = true;
+        assert_ne!(diff_flags.spawn_phase_key(), base);
     }
 }

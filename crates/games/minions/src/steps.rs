@@ -995,7 +995,6 @@ impl StepState {
     /// (2026-11-09 lattice state eviction) A digest of everything but the cached options: equal digests mean a
     /// rebuilt state is the evicted one.
     pub(crate) fn digest(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
         // (2026-11-15) foldhash, not SipHash: only compared with itself (the eviction rebuild check)
         let mut h = key_hasher();
         self.base.key().hash(&mut h);
@@ -1011,7 +1010,7 @@ impl StepState {
         (self.stage as u8).hash(&mut h);
         self.idx.hash(&mut h);
         self.claimed.hash(&mut h);
-        self.post.as_ref().map(|p| p.key()).hash(&mut h);
+        self.post.as_ref().map(|p| p.spawn_phase_key()).hash(&mut h);
         self.salt.hash(&mut h);
         h.finish()
     }
@@ -10171,11 +10170,15 @@ mod dp_stall_fix_tests {
 
 #[cfg(test)]
 mod exile_tests {
+    use std::sync::Arc;
+
     use playground_core::Game;
 
     use super::{dp_realize_log_bounded, exact_realize, turn_actions, Exact, Stage, StepState};
     use crate::bitboard::{bit, has};
-    use crate::game::{Minions, MinionsMove, MinionsState, PHASE_ATTACK, PHASE_SPAWN};
+    use crate::game::{
+        Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MOVED, PHASE_ATTACK, PHASE_SPAWN,
+    };
     use crate::legal::{decide, DestCommit, Fate, Query, Root, Verdict};
     use crate::map::{idx, N, NEIGHBORS, NO_CELL, NUM_CELLS};
     use crate::sat::{verify, Fix, SatResult, TurnSat};
@@ -10375,5 +10378,71 @@ mod exile_tests {
         }
         assert_eq!(Minions::encode_state(&rep), Minions::encode_state(&st.real_base()));
         assert_eq!(rep.piece_at(c_z0), Some((0, Unit::Serpent)));
+    }
+
+    #[test]
+    fn spawn_phase_digest_ignores_ply_and_pstate_and_tracks_canonical_changes() {
+        let mut s = MinionsState::with_bid(0).with_points_to_win(2);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+        s.money = [10, 10];
+        s.scores = [1, 0];
+        let c_n0 = idx(1, 1);
+        let c_n1 = idx(N as u8 - 2, N as u8 - 2);
+        let c_z0 = idx(1, 2);
+        put(&mut s, c_n0, 0, Unit::Necromancer);
+        put(&mut s, c_n1, 1, Unit::Necromancer);
+        put(&mut s, c_z0, 0, Unit::Zombie);
+
+        let mut st = StepState::begin(&s, 77);
+        while st.stage == Stage::Fates || st.stage == Stage::Moves {
+            st = st.child(0);
+        }
+        assert_eq!(st.stage, Stage::Spawns);
+        let base_post = (**st.post.as_ref().expect("spawn phase post")).clone();
+        assert_eq!(base_post.phase, PHASE_SPAWN);
+
+        // Two Stage::Spawns states differing ONLY in post.ply and post.pstate must share digest().
+        let mut st_alt = st.clone();
+        let mut alt_post = base_post.clone();
+        alt_post.ply = base_post.ply + 5;
+        alt_post.pstate[c_z0 as usize] = MOVED | ATTACKED | EXHAUSTED;
+        assert_ne!(alt_post.key(), base_post.key());
+        assert_eq!(alt_post.spawn_phase_key(), base_post.spawn_phase_key());
+        st_alt.post = Some(Arc::new(alt_post));
+        assert_eq!(st.digest(), st_alt.digest());
+
+        // Differing cells, money, reinforcements, or scores must change both spawn_phase_key() and digest().
+        let mut post_cells = base_post.clone();
+        put(&mut post_cells, idx(2, 2), 0, Unit::Zombie);
+        assert_ne!(post_cells.spawn_phase_key(), base_post.spawn_phase_key());
+        let mut st_cells = st.clone();
+        st_cells.post = Some(Arc::new(post_cells));
+        assert_ne!(st_cells.digest(), st.digest());
+
+        let mut post_money = base_post.clone();
+        post_money.money[0] += 1;
+        assert_ne!(post_money.spawn_phase_key(), base_post.spawn_phase_key());
+        let mut st_money = st.clone();
+        st_money.post = Some(Arc::new(post_money));
+        assert_ne!(st_money.digest(), st.digest());
+
+        let mut post_reinf = base_post.clone();
+        post_reinf.reinforcements[0][0] += 1;
+        assert_ne!(post_reinf.spawn_phase_key(), base_post.spawn_phase_key());
+        let mut st_reinf = st.clone();
+        st_reinf.post = Some(Arc::new(post_reinf));
+        assert_ne!(st_reinf.digest(), st.digest());
+
+        let mut post_scores = base_post.clone();
+        post_scores.scores[1] += 1;
+        assert_ne!(post_scores.spawn_phase_key(), base_post.spawn_phase_key());
+        let mut st_scores = st.clone();
+        st_scores.post = Some(Arc::new(post_scores));
+        assert_ne!(st_scores.digest(), st.digest());
     }
 }

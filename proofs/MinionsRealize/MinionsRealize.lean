@@ -7,3 +7,4 @@ import MinionsRealize.HallBound
 import MinionsRealize.Contract
 import MinionsRealize.Legal
 import MinionsRealize.CombatSplit
+import MinionsRealize.Convergence

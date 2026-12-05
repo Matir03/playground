@@ -869,11 +869,14 @@ def widen_t2_inp_weight(w, c_trunk, n_scalars=None):
 def widen_t2_kid_for_exile(sd, policy_bias=EXILE_POLICY_INIT_BIAS, value_bias_margin=EXILE_VALUE_BIAS_MARGIN):
     """Widen a 46-slot (92-ch) T2Net kid head to 47-slot (94-ch) by inserting LV_EXILE_SLOT=46.
 
-    Layout:
-      - Policy row 46: weights = 0.0, bias = policy_bias (-4.0)
-      - Old value rows 46..92 shift to 47..93 unchanged
+    Layout (strictly relative to stay slot `LV_MOVE_OFF = 3`, immune to cross-entropy logit drift):
+      - Policy row 46: cloned from stay-policy row old[LV_MOVE_OFF] (idx 3) with
+        bias = old_bias[3] + policy_bias (-4.0), paired with self-cell MoveGather `dp[:, :, 0]`
+        in `T2Net.forward` so `logit(exile) - logit(stay) == -4.0` everywhere.
+      - Old value rows 46..92 shift to 47..93 unchanged.
       - Value row 93: cloned from stay-value row old[46 + LV_MOVE_OFF] (idx 49) with
-        bias = old_bias[49] + value_bias_margin (-1.5) — NEVER 0.0 (Carbon #1048 CRITICAL-7).
+        bias = old_bias[49] + value_bias_margin (-1.5) — NEVER 0.0 (Carbon #1048 CRITICAL-7),
+        paired with self-cell MoveGather `dv[:, :, 0]` so `vlog(exile) - vlog(stay) == -1.5`.
     Returns `(new_sd, widened: bool)`.
     """
     w = sd.get("kid.weight")
@@ -882,12 +885,13 @@ def widen_t2_kid_for_exile(sd, policy_bias=EXILE_POLICY_INIT_BIAS, value_bias_ma
         return sd, False
     if w.shape[0] != 2 * LV_SLOTS_V46 or b.shape[0] != 2 * LV_SLOTS_V46:
         return sd, False
+    stay_pol_idx = LV_MOVE_OFF                 # 3
     stay_val_idx = LV_SLOTS_V46 + LV_MOVE_OFF  # 46 + 3 = 49
-    z_pol_w = torch.zeros((1,) + w.shape[1:], dtype=w.dtype, device=w.device)
+    exile_pol_w = w[stay_pol_idx : stay_pol_idx + 1].clone()
     exile_val_w = w[stay_val_idx : stay_val_idx + 1].clone()
-    w_new = torch.cat([w[:LV_SLOTS_V46], z_pol_w, w[LV_SLOTS_V46:], exile_val_w], 0)
+    w_new = torch.cat([w[:LV_SLOTS_V46], exile_pol_w, w[LV_SLOTS_V46:], exile_val_w], 0)
 
-    exile_pol_b = torch.full((1,), float(policy_bias), dtype=b.dtype, device=b.device)
+    exile_pol_b = b[stay_pol_idx : stay_pol_idx + 1].clone() + float(policy_bias)
     exile_val_b = b[stay_val_idx : stay_val_idx + 1].clone() + float(value_bias_margin)
     b_new = torch.cat([b[:LV_SLOTS_V46], exile_pol_b, b[LV_SLOTS_V46:], exile_val_b], 0)
 
@@ -1049,7 +1053,7 @@ def load_lenient(m, sd, what, allow_fresh_ehead=False, allow_fresh_head=False):
             if widened_ex:
                 print(
                     f"{what}: widened T2Net kid head 46 -> 47 slots "
-                    f"(LV_EXILE_SLOT={LV_EXILE_SLOT}, policy_bias={EXILE_POLICY_INIT_BIAS}, value=stay{EXILE_VALUE_BIAS_MARGIN:+.1f})"
+                    f"(LV_EXILE_SLOT={LV_EXILE_SLOT}, policy=stay{EXILE_POLICY_INIT_BIAS:+.1f}, value=stay{EXILE_VALUE_BIAS_MARGIN:+.1f})"
                 )
     if allow_fresh_ehead:
         cur_e = {k: v.shape for k, v in cur.items() if k.startswith("ehead.")}
@@ -1612,8 +1616,28 @@ class T2Net(nn.Module):
         if self.move_gather is not None:
             dp, dv = self.move_gather(y)
             if self.lview:
-                logit = torch.cat([logit[:, :, :LV_MOVE_OFF], logit[:, :, LV_MOVE_OFF : LV_MOVE_OFF + 37] + dp, logit[:, :, LV_MOVE_OFF + 37 :]], 2)
-                vlog = torch.cat([vlog[:, :, :LV_MOVE_OFF], vlog[:, :, LV_MOVE_OFF : LV_MOVE_OFF + 37] + dv, vlog[:, :, LV_MOVE_OFF + 37 :]], 2)
+                if SLOTS == LV_SLOTS:
+                    logit = torch.cat(
+                        [
+                            logit[:, :, :LV_MOVE_OFF],
+                            logit[:, :, LV_MOVE_OFF : LV_MOVE_OFF + 37] + dp,
+                            logit[:, :, LV_MOVE_OFF + 37 : LV_EXILE_SLOT],
+                            logit[:, :, LV_EXILE_SLOT : LV_EXILE_SLOT + 1] + dp[:, :, 0:1],
+                        ],
+                        2,
+                    )
+                    vlog = torch.cat(
+                        [
+                            vlog[:, :, :LV_MOVE_OFF],
+                            vlog[:, :, LV_MOVE_OFF : LV_MOVE_OFF + 37] + dv,
+                            vlog[:, :, LV_MOVE_OFF + 37 : LV_EXILE_SLOT],
+                            vlog[:, :, LV_EXILE_SLOT : LV_EXILE_SLOT + 1] + dv[:, :, 0:1],
+                        ],
+                        2,
+                    )
+                else:
+                    logit = torch.cat([logit[:, :, :LV_MOVE_OFF], logit[:, :, LV_MOVE_OFF : LV_MOVE_OFF + 37] + dp, logit[:, :, LV_MOVE_OFF + 37 :]], 2)
+                    vlog = torch.cat([vlog[:, :, :LV_MOVE_OFF], vlog[:, :, LV_MOVE_OFF : LV_MOVE_OFF + 37] + dv, vlog[:, :, LV_MOVE_OFF + 37 :]], 2)
             else:
                 logit = logit + dp
                 vlog = vlog + dv
@@ -1694,11 +1718,13 @@ def translate_t2(sd, lview, c_trunk=None, n_scalars=None, lv_slots=None):
             new[n + LV_MOVE_OFF : n + LV_MOVE_OFF + 37] = w[o : o + 37]
             new[n + LV_SPAWN_OFF : n + LV_SPAWN_OFF + 6] = w[o : o + 6]
         if target_slots == LV_SLOTS:
+            stay_pol_idx = LV_MOVE_OFF
             stay_val_idx = target_slots + LV_MOVE_OFF
             exile_val_idx = target_slots + LV_EXILE_SLOT
+            new[LV_EXILE_SLOT] = new[stay_pol_idx].clone()
             new[exile_val_idx] = new[stay_val_idx].clone()
             if k == "kid.bias":
-                new[LV_EXILE_SLOT] = EXILE_POLICY_INIT_BIAS
+                new[LV_EXILE_SLOT] = new[stay_pol_idx] + EXILE_POLICY_INIT_BIAS
                 new[exile_val_idx] = new[stay_val_idx] + EXILE_VALUE_BIAS_MARGIN
         sd[k] = new
     w, bias = sd["vfc.2.weight"], sd["vfc.2.bias"]
@@ -2051,7 +2077,7 @@ def masked_bce(logit, y, m, vis=None, visit_n0=0.0):
 def _lview_teacher_targets(tlog, tvlog, rec_of, kcell, flat, ds_slots, t_slots):
     """Gather teacher `(policy_logit, value_logit)` for an lview teacher.
     When a 46-slot teacher trains a 47-slot student, kids with `slot >= t_slots` (LV_EXILE_SLOT=46)
-    synthesize `policy_logit = EXILE_POLICY_INIT_BIAS (-4.0)` and
+    synthesize `policy_logit = stay_logit + EXILE_POLICY_INIT_BIAS (stay_logit - 4.0)` and
     `value_logit = stay_vlog + EXILE_VALUE_BIAS_MARGIN (stay_vlog - 1.5)` matching `widen_t2_kid_for_exile`,
     instead of clamping onto spawn slot 45."""
     if t_slots == ds_slots:
@@ -2063,21 +2089,21 @@ def _lview_teacher_targets(tlog, tvlog, rec_of, kcell, flat, ds_slots, t_slots):
     tl = tlog[rec_of, tflat]
     tvl = tvlog[rec_of, tflat].float()
     if bool(is_exile.any()):
-        tl = torch.where(is_exile, torch.full_like(tl, EXILE_POLICY_INIT_BIAS), tl)
+        tl = torch.where(is_exile, tl + EXILE_POLICY_INIT_BIAS, tl)
         tvl = torch.where(is_exile, tvl + EXILE_VALUE_BIAS_MARGIN, tvl)
     return tl, tvl
 
 
 def _old_teacher_targets(tlog, tvlog, rec_of, kcell, kslot_old):
     """Gather teacher `(policy_logit, value_logit)` for a legacy 37-slot teacher.
-    Kids marked `kslot_old < 0` (LV_EXILE_SLOT=46) synthesize `-4.0` logit and `stay_vlog - 1.5` value."""
+    Kids marked `kslot_old < 0` (LV_EXILE_SLOT=46) synthesize `stay_logit - 4.0` and `stay_vlog - 1.5`."""
     is_exile = kslot_old < 0
     safe_slot = torch.where(is_exile, torch.zeros_like(kslot_old), kslot_old)
     oflat = kcell * SLOTS + safe_slot
     tl = tlog[rec_of, oflat]
     tvl = tvlog[rec_of, oflat].float()
     if bool(is_exile.any()):
-        tl = torch.where(is_exile, torch.full_like(tl, EXILE_POLICY_INIT_BIAS), tl)
+        tl = torch.where(is_exile, tl + EXILE_POLICY_INIT_BIAS, tl)
         tvl = torch.where(is_exile, tvl + EXILE_VALUE_BIAS_MARGIN, tvl)
     return tl, tvl
 

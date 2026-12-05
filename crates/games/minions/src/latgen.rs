@@ -81,6 +81,7 @@ use crate::stepsp::{
     REC_BYTES, REC_BYTES_S16, VERSION,
 };
 use crate::t2route;
+use crate::tally::flush as flush_tally;
 use crate::tier1::{edge_v, Need1, T1Params, Tier1, Visit};
 
 pub const T2_VERSION: u32 = 1;
@@ -4489,19 +4490,30 @@ impl Worker<'_> {
                 writeln!(w)?;
             }
         }
-        let real_kids_cnt = nd
-            .children
-            .iter()
-            .filter(|&&c| t1.nodes[c as usize].sink != NONE)
-            .count();
+        let (real_kids_cnt, real_kids_ne) = nd.children.iter().fold((0usize, 0.0f64), |(cnt, ne), &c| {
+            let ch = &t1.nodes[c as usize];
+            if ch.sink != NONE {
+                (cnt + 1, ne + ch.ne())
+            } else {
+                (cnt, ne)
+            }
+        });
         if real_kids_cnt < 2 {
             return Ok(());
         }
+        if self.cfg.energy_min_visits > 0 && real_kids_ne < f64::from(self.cfg.energy_min_visits) {
+            return Ok(());
+        }
+        let root_ne = if real_kids_cnt < nd.children.len() {
+            real_kids_ne
+        } else {
+            nd.ne()
+        };
         let (mut act, mut sc) = (Vec::with_capacity(MAX_ACTIVE), [0f32; N_SCALARS]);
         node_features_ver(&nd.state, self.lview_v2, &mut act, &mut sc);
         encode_energy(
             0,
-            [nd.ne() as f32, nd.q() as f32, f32::NAN, 1.0],
+            [root_ne as f32, nd.q() as f32, f32::NAN, 1.0],
             &act,
             &sc,
             &mut self.t1e.buf,
@@ -7208,6 +7220,23 @@ fn make_worker<'a>(
     }
 }
 
+/// Fail-fast drop guard for worker threads: sets `abort` and `stop` if the worker
+/// returns an error or unwinds via panic, so sibling workers abort within seconds.
+struct WorkerAbortGuard<'a> {
+    abort: &'a AtomicBool,
+    stop: &'a AtomicBool,
+    armed: bool,
+}
+
+impl Drop for WorkerAbortGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.abort.store(true, Relaxed);
+            self.stop.store(true, Relaxed);
+        }
+    }
+}
+
 pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
     ensure!(
         cfg.points_to_win >= 1,
@@ -7537,17 +7566,21 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                 let (dc, stop, eval) = (dc.clone(), stop.clone(), eval.clone());
                 let (t1_dir, t2_dir) = (dt1_dir.clone(), dt2_dir.clone());
                 deep_hs.push(sc.spawn(move || {
+                    let mut guard = WorkerAbortGuard {
+                        abort: abort_ref,
+                        stop: &stop,
+                        armed: true,
+                    };
                     let mut wk = make_worker(d, bid, lview_v2, 2000 + w, &t1_dir, &t2_dir, &dc);
                     wk.pool = Some(pool);
                     wk.rooted_q = Some(rooted_q);
                     wk.abort = Some(abort_ref);
                     let r = wk.run(eval.as_ref(), &stop);
-                    if r.is_err() {
-                        abort_ref.store(true, Relaxed);
-                        stop.store(true, Relaxed);
+                    if r.is_ok() {
+                        guard.armed = false;
                     }
                     // (2026-11-16) this worker's tallies before it reports finished (the final stats line)
-                    crate::tally::flush();
+                    flush_tally();
                     r
                 }));
             }
@@ -7557,6 +7590,11 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                 let (c, stop, eval) = (c.clone(), stop.clone(), eval.clone());
                 let (t1_dir, t2_dir) = (t1_dir.clone(), t2_dir.clone());
                 sc.spawn(move || {
+                    let mut guard = WorkerAbortGuard {
+                        abort: abort_ref,
+                        stop: &stop,
+                        armed: true,
+                    };
                     let mut wk = make_worker(cfg, bid, lview_v2, w, &t1_dir, &t2_dir, &c);
                     wk.pool = Some(pool);
                     wk.rooted_q = Some(rooted_q);
@@ -7565,12 +7603,11 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                     wk.carryover_in = carryover_in_ref;
                     wk.carryover_out = carryover_out_ref;
                     let r = wk.run(eval.as_ref(), &stop);
-                    if r.is_err() {
-                        abort_ref.store(true, Relaxed);
-                        stop.store(true, Relaxed);
+                    if r.is_ok() {
+                        guard.armed = false;
                     }
                     // (2026-11-16) this worker's tallies before it reports finished (the final stats line)
-                    crate::tally::flush();
+                    flush_tally();
                     r
                 })
             })
@@ -8542,6 +8579,7 @@ mod tests {
     use std::env;
     use std::fs::{self, create_dir_all, read_to_string, write as fs_write};
     use std::io::Write;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::path::{Path, PathBuf};
     use std::process;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -8561,7 +8599,8 @@ mod tests {
         save_mvar, save_pool, select_stage_balanced, t1_batch_should_send, t1_quota_progress,
         terminal_winner_turn, var_early_mult_at, var_pool_quotas, CarriedGame, CarryoverMeta,
         DecidedState, GenConfig, GenCounters, Next, Req, RootedGroup, RootedPool, Task,
-        VarPoolConfig, VarRec, Worker, CARRYOVER_MAGIC, CARRYOVER_VERSION, E_REC_BYTES,
+        VarPoolConfig, VarRec, Worker, WorkerAbortGuard, CARRYOVER_MAGIC, CARRYOVER_VERSION,
+        E_REC_BYTES,
         E_REC_BYTES_S16, HANDICAP_MEAN, MVAR_MAGIC, OLD_REC_BYTES, OLD_REC_BYTES_S16, T2_KID_BYTES,
         T2_REC_BYTES, T2_REC_BYTES_S16, VAR_SRC_CHOSEN, VAR_SRC_T1, VAR_SRC_T2,
     };
@@ -13320,5 +13359,101 @@ mod tests {
             assert_eq!(real.turn_cap, real.turn + 30 * u16::from(ptw));
         }
         assert!(counts[1] > 80 && counts[2] > 50 && counts[3] > 15, "counts={counts:?}");
+    }
+
+    #[test]
+    fn worker_abort_guard_fires_on_panic_and_disarms_on_ok() {
+        let abort = AtomicBool::new(false);
+        let stop = AtomicBool::new(false);
+        {
+            let mut g = WorkerAbortGuard {
+                abort: &abort,
+                stop: &stop,
+                armed: true,
+            };
+            g.armed = false;
+        }
+        assert!(!abort.load(Relaxed));
+        assert!(!stop.load(Relaxed));
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _g = WorkerAbortGuard {
+                abort: &abort,
+                stop: &stop,
+                armed: true,
+            };
+            panic!("simulated worker panic");
+        }));
+        assert!(panicked.is_err());
+        assert!(abort.load(Relaxed));
+        assert!(stop.load(Relaxed));
+    }
+
+    #[test]
+    fn energy_group_gates_on_real_children_visits_not_synthetic() {
+        let dir = tempdir().unwrap();
+        let t1_dir = dir.path().join("t1");
+        let t2_dir = dir.path().join("t2");
+        let t1e_dir = dir.path().join("t1e");
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
+        create_dir_all(&t1e_dir).unwrap();
+
+        let mut cfg = base_cfg(dir.path().to_path_buf());
+        cfg.lview = true;
+        cfg.energy_min_visits = 600;
+        let c = GenCounters::default();
+        let mut wk = make_worker(&cfg, 3, true, 0, &t1_dir, &t2_dir, &c);
+
+        // Build a root with 2 real children (sink != NONE) sharing only 90 visits + 1 synthetic
+        // child (sink == NONE, e.g. Resign) taking 1110 visits (total root.n = 1201 >= 600).
+        let pos = MinionsState::with_bid(3).with_points_to_win(2);
+        let st = StepState::begin(&pos, 11);
+        let mut t1 = Tier1::new(st, cfg.t1.clone());
+        t1.run(&HashLatticeEval, 32).unwrap();
+        assert!(t1.nodes[0].children.len() >= 3);
+        let real_kids: Vec<usize> = t1.nodes[0]
+            .children
+            .iter()
+            .map(|&cid| cid as usize)
+            .filter(|&cid| t1.nodes[cid].sink != NONE)
+            .collect();
+        assert!(real_kids.len() >= 2, "need >= 2 real children");
+        let c0 = real_kids[0];
+        let c1 = real_kids[1];
+        let all_kids: Vec<usize> = t1.nodes[0].children.iter().map(|&cid| cid as usize).collect();
+        // Mark all non-{c0, c1} children as synthetic (sink == NONE) with one taking 1110 visits;
+        // keep c0, c1 real with 45 visits each.
+        t1.nodes[c0].n = 45;
+        t1.nodes[c0].short = 0.0;
+        t1.nodes[c1].n = 45;
+        t1.nodes[c1].short = 0.0;
+        let mut gave_resign = false;
+        for cid in all_kids {
+            if cid == c0 || cid == c1 {
+                continue;
+            }
+            t1.nodes[cid].sink = NONE;
+            t1.nodes[cid].n = if !gave_resign {
+                gave_resign = true;
+                1110
+            } else {
+                0
+            };
+            t1.nodes[cid].short = 0.0;
+        }
+        assert!(gave_resign, "need >= 1 synthetic child");
+        t1.nodes[0].n = 1201;
+        t1.nodes[0].short = 0.0;
+
+        // Real children only have 90 visits < 600 -> must NOT emit an energy group.
+        wk.energy_group(&t1, 0).unwrap();
+        assert_eq!(c.energy_groups.load(Relaxed), 0);
+
+        // Once real children reach 600 visits (300 + 300), energy_group emits 1 group.
+        t1.nodes[c0].n = 300;
+        t1.nodes[c1].n = 300;
+        wk.energy_group(&t1, 0).unwrap();
+        assert_eq!(c.energy_groups.load(Relaxed), 1);
     }
 }
