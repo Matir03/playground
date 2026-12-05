@@ -3366,7 +3366,7 @@ fn sat_handoff_fixes(base: &MinionsState, fixes: &[Fix]) -> Option<TurnSpec> {
     // Bound per-thread CaDiCaL clause memory (~48 B/clause -> ~70 MB/thread max):
     // keeps all 64 slots matching `legal::ROOTS` on typical boards without OOM on huge ones.
     const SAT_CACHE_MAX_CLAUSES: u64 = 1_500_000;
-    const SAT_CACHE_MIN_ENTRIES: usize = 4;
+    const SAT_CACHE_MIN_ENTRIES: usize = 1;
     thread_local! {
         // LRU of recent turn starts' SAT encodings so multi-game workers
         // do not rebuild CaDiCaL's O(n_ev^3) clause set on alternating games.

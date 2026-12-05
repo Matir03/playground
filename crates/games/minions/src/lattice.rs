@@ -23,7 +23,7 @@
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::env;
+use std::env::{self, var as env_var};
 use std::hash::BuildHasherDefault;
 use std::iter::once;
 use std::mem;
@@ -45,6 +45,7 @@ use crate::game::{
 use crate::legal::Edits;
 use crate::lview::NET_SLOTS;
 use crate::map::{dist, NO_CELL, NUM_CELLS};
+use crate::sat::TurnSat;
 use crate::steps::cand_log::on as cand_log_on;
 use crate::steps::{
     apply_noncombat_moves_on_fc_post, attack_part_fast, cand_log, combat_core_masks, exact_realize,
@@ -1142,12 +1143,24 @@ pub struct LatticeStats {
 
 /// Follow-mode steps per descent before it gives up in take mode (`LATTICE_FOLLOW_MAX`, default 600; 0 = no cap).
 pub fn follow_max() -> u32 {
-    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    match *V.get_or_init(|| std::env::var("LATTICE_FOLLOW_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(600)) {
+    static V: OnceLock<u32> = OnceLock::new();
+    match *V.get_or_init(|| {
+        env_var("LATTICE_FOLLOW_MAX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(600)
+    }) {
         0 => u32::MAX,
         v => v,
     }
 }
+
+/// Maximum duplicate taken-sink arrivals in a single follow descent before giving up.
+pub const FOLLOW_TAKEN_MAX: u32 = 32;
+/// Maximum follow-mode SAT witness calls in a single follow descent before giving up.
+pub const FOLLOW_SAT_MAX: u32 = 64;
+/// Maximum duplicate taken-sink arrivals in one non-follow `advance` call before yielding.
+pub const NONFOLLOW_TAKEN_BURST: u32 = 64;
 
 /// Follow descents given up at [`follow_max`], process-wide.
 pub static FOLLOW_GIVEUP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1214,6 +1227,15 @@ pub struct Cursor {
     halt: u8,
     /// With `halt` 3: the kid of `at` whose node is being made on the pool ([`Need::Child`]).
     halt_kid: u16,
+    /// Cumulative `TAKE_ON_ARRIVAL` duplicate sinks encountered by this descent.
+    pub taken_arrivals: u32,
+    /// Portion of `taken_arrivals` already billed into the caller's work budget.
+    taken_billed: u32,
+    /// True when the last non-follow `advance` returned `Need::Dead` due to `NONFOLLOW_TAKEN_BURST`.
+    pub taken_capped: bool,
+    /// Opt-in (`Tier1` widen cursors only): yield back to caller after `NONFOLLOW_TAKEN_BURST`
+    /// consecutive non-follow `TAKE_ON_ARRIVAL` hits in one `advance` call.
+    pub yield_on_taken_burst: bool,
 }
 
 impl Cursor {
@@ -1235,7 +1257,26 @@ impl Cursor {
             plan_rest: Vec::new(),
             halt: 0,
             halt_kid: 0,
+            taken_arrivals: 0,
+            taken_billed: 0,
+            taken_capped: false,
+            yield_on_taken_burst: false,
         }
+    }
+
+    /// Cursor for `Tier1` widening descents (opts into yielding on non-follow `TAKE_ON_ARRIVAL` bursts).
+    pub fn at_tier1(node: u32, lp: f64) -> Self {
+        let mut c = Self::at(node, lp);
+        c.yield_on_taken_burst = true;
+        c
+    }
+
+    /// Returns newly accumulated `TAKE_ON_ARRIVAL` duplicate-sink arrivals since the last call.
+    #[inline]
+    pub fn bill_taken_arrivals(&mut self) -> u32 {
+        let delta = self.taken_arrivals.saturating_sub(self.taken_billed);
+        self.taken_billed = self.taken_arrivals;
+        delta
     }
 }
 
@@ -1412,7 +1453,7 @@ pub struct Lattice {
     pub terminal: Option<f32>,
     /// The exact SAT check of this turn ([`crate::sat`]), built on first
     /// use: the follow mode's fallback.
-    sat: Option<Box<crate::sat::TurnSat>>,
+    sat: Option<Box<TurnSat>>,
     /// A node about to be killed as undecided (see `prep_begin`): its kill records no nogood.
     no_nogood: Option<u32>,
     /// Follow mode always asks SAT, even past a verified own witness
@@ -4484,10 +4525,13 @@ impl Lattice {
         let lo = if lvl == 2 { 1 } else { self.evict_from.max(1) };
         for n in lo..len {
             let nd = &self.nodes[n as usize];
-            // a complete turn (a sink, even one killed later) keeps its state: tier 1 reads it
+            // A complete turn keeps its state while it may still be read by Tier 1;
+            // dead unreturned sinks (`lp_n == 0 && value.is_none()`, e.g. `TAKE_ON_ARRIVAL`)
+            // were never handed to Tier 1 and are safe to evict.
             let turn = nd.stage == Stage::Terminal || nd.flipped != self.start.flipped;
+            let evict_turn = turn && nd.kind == Kind::Dead && nd.lp_n == 0 && nd.value.is_none();
             let ok = nd.st.is_some()
-                && !turn
+                && (!turn || evict_turn)
                 && match nd.kind {
                     Kind::Dead => true,
                     Kind::Inner => {
@@ -4530,6 +4574,25 @@ impl Lattice {
         if nd.kids.iter().all(|k| k.dead || k.node != NONE) {
             self.evict_state(p);
         }
+    }
+
+    /// Drop the lazily allocated follow-mode SAT solver (`TurnSat`) to free its clause memory.
+    #[inline]
+    pub fn clear_sat(&mut self) {
+        self.sat = None;
+    }
+
+    /// Whether this lattice currently holds a lazily allocated `TurnSat` instance.
+    #[inline]
+    pub fn has_sat(&self) -> bool {
+        self.sat.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn ensure_sat_for_test(&mut self) {
+        let base = &self.start.base;
+        self.sat
+            .get_or_insert_with(|| Box::new(TurnSat::new(base)));
     }
 
     /// Free all rebuildable caches on a cold interior lattice (`t != 0`) with zero in-flight descents:
@@ -4575,8 +4638,10 @@ impl Lattice {
             for n in 1..len {
                 let nd = &self.nodes[n as usize];
                 let turn = nd.stage == Stage::Terminal || nd.flipped != self.start.flipped;
+                let evict_turn =
+                    turn && nd.kind == Kind::Dead && nd.lp_n == 0 && nd.value.is_none();
                 if nd.st.is_some()
-                    && !turn
+                    && (!turn || evict_turn)
                     && !nd.busy
                     && !nd.pinned
                     && !nd.prep_wait
@@ -6207,7 +6272,8 @@ impl Lattice {
             if evict_level() >= 1 && !self.evict_off {
                 let nd = &self.nodes[x as usize];
                 let turn = nd.stage == Stage::Terminal || nd.flipped != self.start.flipped;
-                if !turn && nd.st.is_some() {
+                let evict_turn = turn && nd.lp_n == 0 && nd.value.is_none();
+                if (!turn || evict_turn) && nd.st.is_some() {
                     self.evict_state(x);
                 }
             }
@@ -7998,6 +8064,8 @@ impl Lattice {
         if cur.born == 0 {
             cur.born = self.next_seq();
         }
+        cur.taken_capped = false;
+        let mut taken_in_call = 0u32;
         self.evict_sweep();
         for _ in 0..1_000_000 {
             let n = cur.at;
@@ -8080,11 +8148,25 @@ impl Lattice {
                             )))
                     {
                         // already returned, or a transposition of a taken turn: take it, the descent goes on
-                        TAKE_ON_ARRIVAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        TAKE_ON_ARRIVAL.fetch_add(1, Relaxed);
+                        cur.taken_arrivals = cur.taken_arrivals.saturating_add(1);
+                        taken_in_call += 1;
                         if cur.follow {
                             cur.fev[7] += 1;
                         }
                         self.take(n)?;
+                        if cur.follow && cur.fev[7] >= FOLLOW_TAKEN_MAX {
+                            self.give_up_follow(n, cur);
+                            return Ok(Need::Dead);
+                        }
+                        if cur.yield_on_taken_burst
+                            && !cur.follow
+                            && taken_in_call >= NONFOLLOW_TAKEN_BURST
+                        {
+                            cur.taken_capped = true;
+                            self.move_vl(cur, NONE);
+                            return Ok(Need::Dead);
+                        }
                         continue;
                     }
                     if node.value.is_none() && self.sink_from_kid && !node.busy {
@@ -8297,23 +8379,12 @@ impl Lattice {
                     // (10x10 match "hangs": lattices with 16k dead nodes, 5000+ SAT calls, 1 descent). In take mode,
                     // past `follow_max` steps the descent ends as if no new turn were left (tier 1 stops widening there).
                     cur.follow_calls += 1;
-                    if self.take_mode && cur.follow_calls > follow_max() {
-                        if FOLLOW_GIVEUP.load(std::sync::atomic::Ordering::Relaxed) < 40 {
-                            let nd = &self.nodes[n as usize];
-                            eprintln!(
-                                "follow give-up: events (own, sat, sat no kid, refuted, spawn pick, unknown, backtracks, taken sinks) {:?}; path {} at stage {:?}; node kids {} live {}; lattice nodes {} taken {} dead {}",
-                                cur.fev,
-                                cur.path.len(),
-                                nd.stage,
-                                nd.kids.len(),
-                                nd.kids.iter().filter(|k| !k.dead).count(),
-                                self.nodes.len(),
-                                self.stats.taken,
-                                self.stats.dead
-                            );
-                        }
-                        FOLLOW_GIVEUP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        self.move_vl(cur, NONE);
+                    if self.take_mode
+                        && (cur.follow_calls > follow_max()
+                            || cur.fev[7] >= FOLLOW_TAKEN_MAX
+                            || cur.fev[1] >= FOLLOW_SAT_MAX)
+                    {
+                        self.give_up_follow(n, cur);
                         return Ok(Need::Dead);
                     }
                     let r = self.follow_kid(n, c_puct);
@@ -8342,6 +8413,30 @@ impl Lattice {
             }
         }
         bail!("lattice descent made no progress in 1e6 steps")
+    }
+
+    /// Log (up to 40 process-wide), record, and cleanly exit a follow-mode give-up;
+    /// drops `self.sat` immediately when no other cursor holds virtual loss on this lattice.
+    fn give_up_follow(&mut self, n: u32, cur: &mut Cursor) {
+        if FOLLOW_GIVEUP.load(Relaxed) < 40 {
+            let nd = &self.nodes[n as usize];
+            eprintln!(
+                "follow give-up: events (own, sat, sat no kid, refuted, spawn pick, unknown, backtracks, taken sinks) {:?}; path {} at stage {:?}; node kids {} live {}; lattice nodes {} taken {} dead {}",
+                cur.fev,
+                cur.path.len(),
+                nd.stage,
+                nd.kids.len(),
+                nd.kids.iter().filter(|k| !k.dead).count(),
+                self.nodes.len(),
+                self.stats.taken,
+                self.stats.dead
+            );
+        }
+        FOLLOW_GIVEUP.fetch_add(1, Relaxed);
+        self.move_vl(cur, NONE);
+        if self.nodes.iter().all(|nd| nd.vl == 0) {
+            self.sat = None;
+        }
     }
 
     /// The live kid of expanded node `n` agreeing with declaration `w`.
@@ -8465,7 +8560,7 @@ impl Lattice {
         let base = &self.start.base;
         let sat = self
             .sat
-            .get_or_insert_with(|| Box::new(crate::sat::TurnSat::new(base)));
+            .get_or_insert_with(|| Box::new(TurnSat::new(base)));
         self.stats.sat_calls += 1;
         // (2026-11-11) a lattice asking SAT thousands of times is the match hang's signature: report it with the position
         // (`T1_ROOT_STUCK=<file>` appends it there too).
@@ -18830,5 +18925,116 @@ mod exile_tests {
         t47.run(&eval47, 2).unwrap();
         assert!(t47.allow_exile);
         assert!(t47.nodes[0].lattice.as_ref().unwrap().allow_exile);
+    }
+}
+
+#[cfg(test)]
+mod stall_fix_tests {
+    use super::tests::HashLatticeEval;
+    use super::{
+        evict_level, Cursor, ExpandReq, Kind, Lattice, LatticeEval, Need, FOLLOW_SAT_MAX,
+        FOLLOW_TAKEN_MAX,
+    };
+    use crate::game::MinionsState;
+    use crate::sat::TurnSat;
+    use crate::steps::StepState;
+
+    #[test]
+    fn follow_giveup_caps_and_drops_sat() {
+        let pos = MinionsState::with_bid(0);
+        let st = StepState::begin(&pos, 19);
+        let mut l = Lattice::new(st).unwrap();
+        l.take_mode = true;
+        // Expand root so advance enters Kind::Inner follow branch immediately.
+        let mut init = Cursor::at(0, 0.0);
+        if let Need::Expand(0) = l.advance(&mut init, 1.5).unwrap() {
+            let (slots, node) = l.request(0);
+            let req = ExpandReq {
+                root: &l.start,
+                node,
+                slots: &slots,
+                trunk: l.trunk.clone(),
+            };
+            let out = HashLatticeEval.expand(&[req]).unwrap().pop().unwrap();
+            l.feed_expand(0, &out);
+        }
+        l.abandon(&mut init);
+
+        // 1) Hitting FOLLOW_TAKEN_MAX (`fev[7] >= 32`) gives up immediately and clears `l.sat`.
+        l.sat = Some(Box::new(TurnSat::new(&l.start.base)));
+        assert!(l.has_sat());
+        let mut cur_taken = Cursor::at(0, 0.0);
+        cur_taken.follow = true;
+        cur_taken.fev[7] = FOLLOW_TAKEN_MAX;
+        assert!(matches!(l.advance(&mut cur_taken, 1.5).unwrap(), Need::Dead));
+        assert!(!l.has_sat(), "l.sat must be dropped when follow gives up with no other VL");
+
+        // 2) Hitting FOLLOW_SAT_MAX (`fev[1] >= 64`) gives up immediately and clears `l.sat`.
+        l.sat = Some(Box::new(TurnSat::new(&l.start.base)));
+        assert!(l.has_sat());
+        let mut cur_sat = Cursor::at(0, 0.0);
+        cur_sat.follow = true;
+        cur_sat.fev[1] = FOLLOW_SAT_MAX;
+        assert!(matches!(l.advance(&mut cur_sat, 1.5).unwrap(), Need::Dead));
+        assert!(!l.has_sat(), "l.sat must be dropped on FOLLOW_SAT_MAX give-up");
+
+        // 3) If another cursor still holds VL on this lattice, `l.sat` is kept until it finishes.
+        l.sat = Some(Box::new(TurnSat::new(&l.start.base)));
+        let mut sibling = Cursor::at(0, 0.0);
+        l.move_vl(&mut sibling, 0);
+        let mut cur_with_sib = Cursor::at(0, 0.0);
+        cur_with_sib.follow = true;
+        cur_with_sib.fev[1] = FOLLOW_SAT_MAX;
+        assert!(matches!(
+            l.advance(&mut cur_with_sib, 1.5).unwrap(),
+            Need::Dead
+        ));
+        assert!(l.has_sat(), "l.sat stays alive while sibling cursor holds VL");
+        l.abandon(&mut sibling);
+        l.clear_sat();
+        assert!(!l.has_sat());
+    }
+
+    #[test]
+    fn dead_unreturned_sink_is_evicted_while_returned_sink_kept() {
+        let pos = MinionsState::with_bid(0);
+        let st = StepState::begin(&pos, 23);
+        let mut l = Lattice::new(st).unwrap();
+        l.take_mode = true;
+
+        // Descend once to get a real sink with parent link and `lp_n > 0` + `value.is_some()`.
+        let (sink_ret, _, _) = l.descend(&HashLatticeEval, Cursor::at(0, 0.0), 1.5).unwrap();
+        assert!(!l.nodes[sink_ret as usize].parents.is_empty());
+        assert!(l.nodes[sink_ret as usize].lp_n > 0);
+        assert!(l.nodes[sink_ret as usize].value.is_some());
+        let _ = l.take(sink_ret).unwrap();
+        assert_eq!(l.nodes[sink_ret as usize].kind, Kind::Dead);
+        // Returned sink (`lp_n > 0`) must keep its `StepState` even under `compact_cold` / `evict_sweep`.
+        l.compact_cold();
+        assert!(
+            l.nodes[sink_ret as usize].st.is_some(),
+            "returned dead sink must retain StepState for Tier1"
+        );
+
+        // Descend to a second distinct sink, then simulate a `TAKE_ON_ARRIVAL` unreturned dead sink
+        // (`lp_n == 0 && value.is_none()`): `evict_sweep` / `compact_cold` must evict its `StepState`.
+        let (sink_unret, _, _) = l.descend(&HashLatticeEval, Cursor::at(0, 0.0), 1.5).unwrap();
+        assert_ne!(sink_unret, sink_ret);
+        let nd = &mut l.nodes[sink_unret as usize];
+        nd.lp_n = 0;
+        nd.value = None;
+        let _ = l.take(sink_unret).unwrap();
+        assert_eq!(l.nodes[sink_unret as usize].kind, Kind::Dead);
+        if evict_level() >= 1 {
+            assert!(
+                l.nodes[sink_unret as usize].st.is_none(),
+                "unreturned dead sink must be evicted immediately on kill_all when LATTICE_EVICT>=1"
+            );
+        } else {
+            assert!(l.evict_state(sink_unret));
+            assert!(l.nodes[sink_unret as usize].st.is_none());
+            l.ensure_state(sink_unret);
+            assert!(l.nodes[sink_unret as usize].st.is_some());
+        }
     }
 }

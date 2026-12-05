@@ -5581,7 +5581,13 @@ impl Tier1 {
                     l.nodes[n as usize].busy = false;
                 }
                 l.abandon(&mut cur);
-                self.nodes[wt as usize].widening -= 1;
+                let nd = &mut self.nodes[wt as usize];
+                nd.widening -= 1;
+                if nd.widening == 0 && (nd.widen_done || cur.follow) {
+                    if let Some(lat) = nd.lattice.as_mut() {
+                        lat.clear_sat();
+                    }
+                }
             }
             self.end_visit(&v);
         }
@@ -7381,38 +7387,70 @@ impl Tier1 {
         }
         loop {
             if let Some((wt, cur, _)) = vis.widen.as_mut() {
-                // Over budget: first follow witnesses (a guaranteed turn
-                // unless one is refuted), with a fresh budget.
-                if vis.work > self.params.widen_budget && !cur.follow {
+                let wt = *wt;
+                // Stop sibling in-flight pile-up: if an earlier visit already exhausted or
+                // abandoned widening on this interior node, immediately abandon this descent.
+                if wt > 0 && self.nodes[wt as usize].widen_done {
+                    let pre_drop = vis.pre.take();
+                    let l = self.nodes[wt as usize].lattice.as_mut().expect("lattice");
+                    if let Some(Ok(Need::Expand(n) | Need::Value(n))) = pre_drop {
+                        l.nodes[n as usize].busy = false;
+                    }
+                    l.abandon(cur);
+                    vis.widen = None;
+                    let nd = &mut self.nodes[wt as usize];
+                    nd.widening -= 1;
+                    if nd.widening == 0 && nd.widen_done {
+                        if let Some(lat) = nd.lattice.as_mut() {
+                            lat.clear_sat();
+                        }
+                    }
+                    vis.trace.clear();
+                    vis.aborted_at = wt;
+                    continue;
+                }
+                // Over budget: follow witnesses only at root (`wt == 0`) or empty interior nodes
+                // (`children.is_empty()`). Non-empty interior nodes abandon cleanly without
+                // entering follow/SAT mode.
+                let can_follow = wt == 0 || self.nodes[wt as usize].children.is_empty();
+                if vis.work > self.params.widen_budget && !cur.follow && can_follow {
                     cur.follow = true;
                     vis.work = 0;
                     self.stats.widen_followed += 1;
                     if slow_turn_secs_cfg().0 {
                         eprintln!(
                             "widening over budget at tier-1 node {}: following witnesses",
-                            *wt
+                            wt
                         );
                     }
                 }
-                // Still over: give up -- but not at a root without turns
-                // yet (a search must return one).
+                // Still over (or non-empty interior node over budget): give up -- but not at a
+                // root without turns yet (a search must return one).
                 if vis.work > self.params.widen_budget
-                    && (*wt != 0 || !self.nodes[0].children.is_empty())
+                    && (wt != 0 || !self.nodes[0].children.is_empty())
                 {
-                    let wt = *wt;
-                    self.nodes[wt as usize]
-                        .lattice
-                        .as_mut()
-                        .expect("lattice")
-                        .abandon(cur);
+                    let pre_drop = vis.pre.take();
+                    let l = self.nodes[wt as usize].lattice.as_mut().expect("lattice");
+                    if let Some(Ok(Need::Expand(n) | Need::Value(n))) = pre_drop {
+                        l.nodes[n as usize].busy = false;
+                    }
+                    l.abandon(cur);
                     vis.widen = None;
                     let nd = &mut self.nodes[wt as usize];
                     nd.widening -= 1;
                     nd.widen_done = true;
+                    if nd.widening == 0 {
+                        if let Some(lat) = nd.lattice.as_mut() {
+                            lat.clear_sat();
+                        }
+                    }
                     self.stats.widen_abandoned += 1;
                     if slow_turn_secs_cfg().0 {
                         eprintln!("widening still over budget at tier-1 node {wt}: abandoned");
                     }
+                    vis.trace.clear();
+                    vis.aborted_at = wt;
+                    continue;
                 }
                 // (2026-11-11) A root without turns is never abandoned: if it stays over budget in follow mode, say
                 // so (at most every 20 s per thread) with the position -- the 10x10 match hangs sat here, in a loop of
@@ -7421,7 +7459,7 @@ impl Tier1 {
                     thread_local!(static LAST: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) });
                     if LAST.with(|c| c.get().map_or(true, |t| t.elapsed().as_secs() >= 20)) {
                         LAST.with(|c| c.set(Some(std::time::Instant::now())));
-                        let l = self.nodes[*wt as usize].lattice.as_ref().expect("lattice");
+                        let l = self.nodes[wt as usize].lattice.as_ref().expect("lattice");
                         let line = serde_json::json!({
                             "pos": crate::lattice_ui::board_hex(&l.start.real_base()),
                             "base": crate::lattice_ui::board_hex(&l.start.base),
@@ -7478,6 +7516,10 @@ impl Tier1 {
                         r
                     }
                 };
+                let taken_work = cur.bill_taken_arrivals();
+                if taken_work > 0 {
+                    vis.work = vis.work.saturating_add(taken_work);
+                }
                 if let Need::Expand(_) | Need::Value(_) | Need::Done { .. } = need {
                     // The partial turn's value: its last commitment's kid value.
                     if let Some(&(pn, k)) = cur.path.last() {
@@ -7498,7 +7540,13 @@ impl Tier1 {
                             // Its request is never made.
                             l.nodes[*n as usize].busy = false;
                             l.abandon(&mut cur);
-                            self.nodes[wt as usize].widening -= 1;
+                            let nd = &mut self.nodes[wt as usize];
+                            nd.widening -= 1;
+                            if nd.widening == 0 && nd.widen_done {
+                                if let Some(lat) = nd.lattice.as_mut() {
+                                    lat.clear_sat();
+                                }
+                            }
                             self.stats.widen_early_aborted += 1;
                             if widen_dump_on() {
                                 self.dump_widen(wt, &vis.trace, None);
@@ -7537,7 +7585,13 @@ impl Tier1 {
                                 if exhausted {
                                     self.nodes[wt as usize].widen_done = true;
                                 }
-                                self.nodes[wt as usize].widening -= 1;
+                                let nd = &mut self.nodes[wt as usize];
+                                nd.widening -= 1;
+                                if nd.widening == 0 && nd.widen_done {
+                                    if let Some(lat) = nd.lattice.as_mut() {
+                                        lat.clear_sat();
+                                    }
+                                }
                                 self.core_pool_or_insert(wt).widen_capped += 1;
                                 vis.trace.clear();
                                 vis.aborted_at = wt;
@@ -7644,11 +7698,24 @@ impl Tier1 {
                         self.stats.child_jobs += 1;
                         return Ok(Need1::Wait);
                     }
+                    Need::Dead if cur.taken_capped => {
+                        // Non-follow `TAKE_ON_ARRIVAL` burst yield: `vis.work` was already billed
+                        // above; keep `vis.widen` intact so the next loop iteration checks
+                        // `vis.work > widen_budget` (switching to `follow` or abandoning cleanly)
+                        // and otherwise resumes `cur`'s backtrack without losing progress.
+                        continue;
+                    }
                     Need::Dead if wt == 0 && self.focus != NONE => {
                         // The focus has no completion: stop focusing there.
                         self.focus_dead = true;
                         vis.widen = None;
-                        self.nodes[0].widening -= 1;
+                        let nd = &mut self.nodes[0];
+                        nd.widening -= 1;
+                        if nd.widening == 0 && nd.widen_done {
+                            if let Some(lat) = nd.lattice.as_mut() {
+                                lat.clear_sat();
+                            }
+                        }
                         self.end_visit(vis);
                         if self.root_inflight == 0 {
                             self.flush_all_lazy();
@@ -7660,7 +7727,13 @@ impl Tier1 {
                         // completes: flag it (the caller steps back).
                         self.root_dead = true;
                         vis.widen = None;
-                        self.nodes[0].widening -= 1;
+                        let nd = &mut self.nodes[0];
+                        nd.widening -= 1;
+                        if nd.widening == 0 && nd.widen_done {
+                            if let Some(lat) = nd.lattice.as_mut() {
+                                lat.clear_sat();
+                            }
+                        }
                         self.end_visit(vis);
                         if self.root_inflight == 0 {
                             self.flush_all_lazy();
@@ -7671,7 +7744,13 @@ impl Tier1 {
                         // The reused partial turn has no completion left.
                         let dead_wstart = vis.wstart;
                         vis.widen = None;
-                        self.nodes[wt as usize].widening -= 1;
+                        let nd = &mut self.nodes[wt as usize];
+                        nd.widening -= 1;
+                        if nd.widening == 0 && nd.widen_done {
+                            if let Some(lat) = nd.lattice.as_mut() {
+                                lat.clear_sat();
+                            }
+                        }
                         self.stats.reuse_exhausted += 1;
                         if self.params.kill_reuse_dead {
                             let children: Vec<u32> = self.nodes[wt as usize].children.clone();
@@ -7688,15 +7767,28 @@ impl Tier1 {
                         continue;
                     }
                     Need::Dead if self.params.t2_take => {
-                        // Every turn of the lattice taken: stop widening.
+                        // Every turn of the lattice taken (or follow give-up): stop widening —
+                        // except an empty root whose lattice root is still alive (preserves
+                        // the "search must return a turn" invariant under adopted `taken_pos`).
                         vis.widen = None;
                         let nd = &mut self.nodes[wt as usize];
                         nd.widening -= 1;
+                        let empty_live_root = wt == 0
+                            && nd.children.is_empty()
+                            && nd
+                                .lattice
+                                .as_ref()
+                                .is_some_and(|l| l.nodes[0].kind != Kind::Dead);
                         if wt == 0 && self.focus != NONE {
                             self.focus_dead = true;
-                        } else if !nd.widen_done {
+                        } else if !nd.widen_done && !empty_live_root {
                             nd.widen_done = true;
                             self.stats.widen_dropped += 1;
+                        }
+                        if nd.widening == 0 && nd.widen_done {
+                            if let Some(lat) = nd.lattice.as_mut() {
+                                lat.clear_sat();
+                            }
                         }
                         vis.aborted_at = wt;
                         continue;
@@ -7805,7 +7897,13 @@ impl Tier1 {
                             let core = self.lattice(wt).sink_core_info(&cur.path, sink);
                             let sink_energy = self.lattice(wt).nodes[sink as usize].energy;
                             vis.widen = None;
-                            self.nodes[wt as usize].widening -= 1;
+                            let nd = &mut self.nodes[wt as usize];
+                            nd.widening -= 1;
+                            if nd.widening == 0 && nd.widen_done {
+                                if let Some(lat) = nd.lattice.as_mut() {
+                                    lat.clear_sat();
+                                }
+                            }
                             if self.core_pool_active_at(wt) {
                                 let (cnt_c, n_c, r_c) = self.node_core_stats(wt, core.core_key);
                                 let cap_c = self.core_pool_cap_for(n_c, r_c);
@@ -7830,7 +7928,13 @@ impl Tier1 {
                                         },
                                     );
                                     if self.params.t2_take && self.lattice_mut(wt).take(sink)? {
-                                        self.nodes[wt as usize].widen_done = true;
+                                        let nd = &mut self.nodes[wt as usize];
+                                        nd.widen_done = true;
+                                        if nd.widening == 0 {
+                                            if let Some(lat) = nd.lattice.as_mut() {
+                                                lat.clear_sat();
+                                            }
+                                        }
                                     }
                                     vis.aborted_at = wt;
                                     continue;
@@ -7871,7 +7975,7 @@ impl Tier1 {
                             } else {
                                 0
                             };
-                            *cur = Cursor::at(start, 0.0);
+                            *cur = Cursor::at_tier1(start, 0.0);
                             continue;
                         }
                         vis.widen = None;
@@ -7886,6 +7990,11 @@ impl Tier1 {
                         } else if !nd.widen_done {
                             nd.widen_done = true;
                             self.stats.widen_dropped += 1;
+                        }
+                        if nd.widening == 0 && nd.widen_done {
+                            if let Some(lat) = nd.lattice.as_mut() {
+                                lat.clear_sat();
+                            }
                         }
                     }
                 }
@@ -8077,7 +8186,7 @@ impl Tier1 {
                     start = x;
                     vis.wstart = x;
                 }
-                vis.widen = Some((t, Cursor::at(start, 0.0), 0));
+                vis.widen = Some((t, Cursor::at_tier1(start, 0.0), 0));
                 vis.work = 0;
                 continue;
             }
@@ -8104,7 +8213,7 @@ impl Tier1 {
                         self.nodes[t as usize].widening += 1;
                         vis.wstart = x;
                         vis.worigin = ORIGIN_MUTANT;
-                        vis.widen = Some((t, Cursor::at(x, 0.0), 0));
+                        vis.widen = Some((t, Cursor::at_tier1(x, 0.0), 0));
                         vis.work = 0;
                         continue;
                     }
@@ -16638,5 +16747,212 @@ mod mp_tier1_tests {
         assert!(!t_raw.nodes[0].lattice.as_ref().unwrap().use_match_equity);
         // Native 22-scalar eval: raw 0.5 preserved without affine mapping!
         assert!((t_raw.nodes[0].log[0].1 - 0.5).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod stall_fix_tests {
+    use super::{Need1, T1Params, Tier1};
+    use crate::game::MinionsState;
+    use crate::lattice::tests::HashLatticeEval;
+    use crate::lattice::{Cursor, Lattice, LatticeEval, Need, NONFOLLOW_TAKEN_BURST, NONE};
+    use crate::steps::StepState;
+
+    #[test]
+    fn interior_widen_skips_follow_sat_clears_sat_and_stops_siblings() {
+        let base = MinionsState::with_bid(0);
+        let st = StepState::begin(&base, 41);
+        let params = T1Params {
+            pw_c: 1.0,
+            pw_alpha: 0.5,
+            pw_c_deep: 1.0,
+            widen_budget: 1000,
+            ..T1Params::default()
+        };
+        let mut t = Tier1::new(st, params);
+        // Run enough visits to materialize at least one interior node with >= 1 child and a lattice.
+        t.run(&HashLatticeEval, 16).expect("seed search");
+        t.params.widen_budget = 2;
+        let wt = (1..t.nodes.len() as u32)
+            .find(|&id| {
+                let nd = &t.nodes[id as usize];
+                nd.lattice.is_some() && !nd.children.is_empty() && nd.terminal.is_none()
+            })
+            .expect("expected a non-empty interior node with lattice");
+
+        // 1) Non-empty interior node (`wt > 0 && !children.is_empty()`) over `widen_budget`
+        // must abandon directly without switching to `cur.follow = true`, and drop `l.sat`.
+        t.nodes[wt as usize]
+            .lattice
+            .as_mut()
+            .unwrap()
+            .ensure_sat_for_test();
+        assert!(t.nodes[wt as usize].lattice.as_ref().unwrap().has_sat());
+        let followed0 = t.stats.widen_followed;
+        let abandoned0 = t.stats.widen_abandoned;
+        let mut vis = t.visit();
+        t.virtual_loss(wt, 1.0);
+        vis.path = vec![0, wt];
+        vis.widen = Some((wt, Cursor::at(0, 0.0), 0));
+        vis.work = t.params.widen_budget + 1;
+        t.nodes[wt as usize].widening = 1;
+        let _ = t.advance(&mut vis).expect("advance over-budget interior");
+        assert_eq!(
+            t.stats.widen_followed, followed0,
+            "non-empty interior node must not enter follow/SAT mode"
+        );
+        assert_eq!(t.stats.widen_abandoned, abandoned0 + 1);
+        assert!(t.nodes[wt as usize].widen_done);
+        assert_eq!(t.nodes[wt as usize].widening, 0);
+        assert!(
+            !t.nodes[wt as usize].lattice.as_ref().unwrap().has_sat(),
+            "abandoning widening with widening==0 must clear l.sat"
+        );
+        t.drop_visits(&mut vec![vis]);
+
+        // 2) Sibling in-flight widening on `wt > 0` once `widen_done == true` must immediately
+        // abandon without calling `l.advance` or preserving `l.sat`.
+        t.nodes[wt as usize]
+            .lattice
+            .as_mut()
+            .unwrap()
+            .ensure_sat_for_test();
+        let wt_nodes0 = t.nodes[wt as usize].lattice.as_ref().unwrap().nodes.len();
+        let wt_sat0 = t.nodes[wt as usize].lattice.as_ref().unwrap().stats.sat_calls;
+        let mut sib = t.visit();
+        t.virtual_loss(wt, 1.0);
+        sib.path = vec![0, wt];
+        sib.widen = Some((wt, Cursor::at(0, 0.0), 0));
+        sib.work = 0;
+        t.nodes[wt as usize].widening = 1;
+        let _ = t.advance(&mut sib).expect("advance sibling on widen_done");
+        assert!(
+            sib.widen.as_ref().is_none_or(|w| w.0 != wt),
+            "sibling on widen_done interior node must abandon widening on wt"
+        );
+        assert_eq!(
+            t.nodes[wt as usize].lattice.as_ref().unwrap().nodes.len(),
+            wt_nodes0,
+            "sibling on widen_done interior node must not grow wt's lattice"
+        );
+        assert_eq!(
+            t.nodes[wt as usize].lattice.as_ref().unwrap().stats.sat_calls,
+            wt_sat0,
+            "sibling on widen_done interior node must not run SAT on wt"
+        );
+        assert_eq!(t.nodes[wt as usize].widening, 0);
+        assert!(
+            !t.nodes[wt as usize].lattice.as_ref().unwrap().has_sat(),
+            "sibling abandon must drop l.sat when widening reaches 0"
+        );
+        t.drop_visits(&mut vec![sib]);
+
+        // 3) Empty interior node (`wt > 0 && children.is_empty()`) over `widen_budget`
+        // still transitions into `cur.follow = true` so it can guarantee a first legal turn.
+        let wt_empty = (1..t.nodes.len() as u32)
+            .find(|&id| {
+                let nd = &t.nodes[id as usize];
+                nd.children.is_empty() && nd.terminal.is_none()
+            })
+            .expect("expected an empty interior node");
+        if t.nodes[wt_empty as usize].lattice.is_none() {
+            let lat = Lattice::new_unpooled(t.nodes[wt_empty as usize].state.clone()).unwrap();
+            t.nodes[wt_empty as usize].lattice = Some(lat);
+        }
+        t.nodes[wt_empty as usize].widen_done = false;
+        let followed1 = t.stats.widen_followed;
+        let mut v_empty = t.visit();
+        t.virtual_loss(wt_empty, 1.0);
+        v_empty.path = vec![0, wt_empty];
+        v_empty.widen = Some((wt_empty, Cursor::at(0, 0.0), 0));
+        v_empty.work = t.params.widen_budget + 1;
+        t.nodes[wt_empty as usize].widening = 1;
+        let _ = t.advance(&mut v_empty).expect("advance empty interior");
+        assert_eq!(
+            t.stats.widen_followed,
+            followed1 + 1,
+            "empty interior node must still enter follow mode"
+        );
+        t.drop_visits(&mut vec![v_empty]);
+    }
+
+    #[test]
+    fn taken_capped_yield_preserves_state_and_empty_root_guard() {
+        assert!(!Cursor::at(0, 0.0).yield_on_taken_burst);
+        assert!(Cursor::at_tier1(0, 0.0).yield_on_taken_burst);
+
+        let base = MinionsState::with_bid(0);
+        let st = StepState::begin(&base, 43);
+        let params = T1Params {
+            widen_budget: NONFOLLOW_TAKEN_BURST - 1,
+            t2_take: true,
+            ..T1Params::default()
+        };
+        let mut t = Tier1::new(st, params);
+        // Evaluate root once so root has `n == 1`, a live lattice, and 0 children.
+        let mut v0 = t.visit();
+        assert!(matches!(t.advance(&mut v0).unwrap(), Need1::NodeValue { t: 0 }));
+        let root_val = HashLatticeEval
+            .both(&[], &[&t.nodes[0].state])
+            .unwrap()
+            .1
+            .pop()
+            .unwrap();
+        t.feed_node_value(0, &root_val);
+        t.drop_visits(&mut vec![v0]);
+        assert!(t.nodes[0].children.is_empty());
+
+        // 1) `Need::Dead` with `cur.taken_capped = true` under focus + restricted root + wstart
+        // must NOT set focus_dead, root_dead, reuse_exhausted, or widen_done; instead it bills
+        // `taken_arrivals` into `vis.work` and transitions into `cur.follow = true` once over budget.
+        t.focus = 0;
+        t.root_at = 1;
+        let followed0 = t.stats.widen_followed;
+        let reuse0 = t.stats.reuse_exhausted;
+        let mut cur = Cursor::at_tier1(0, 0.0);
+        cur.taken_capped = true;
+        cur.taken_arrivals = NONFOLLOW_TAKEN_BURST;
+        let mut vis = t.visit();
+        vis.wstart = 0;
+        vis.widen = Some((0, cur, 0));
+        vis.pre = Some(Ok(Need::Dead));
+        t.nodes[0].widening = 1;
+        let _ = t.advance(&mut vis).expect("advance taken_capped yield");
+        assert!(!t.focus_dead, "taken_capped must not mark focus_dead");
+        assert!(!t.root_dead, "taken_capped must not mark root_dead");
+        assert_eq!(
+            t.stats.reuse_exhausted, reuse0,
+            "taken_capped must not count as reuse_exhausted"
+        );
+        assert!(!t.nodes[0].widen_done, "taken_capped must not set widen_done");
+        assert_eq!(
+            t.stats.widen_followed,
+            followed0 + 1,
+            "billing taken_arrivals past widen_budget must transition empty root into follow mode"
+        );
+        assert!(
+            vis.widen.as_ref().is_some_and(|(_, c, _)| c.follow),
+            "vis.widen must remain intact and active in follow mode"
+        );
+        t.drop_visits(&mut vec![vis]);
+
+        // 2) Real `Need::Dead` (follow give-up, `taken_capped == false`) on an empty root whose
+        // lattice root is still alive must NOT permanently set `nodes[0].widen_done = true`.
+        t.focus = NONE;
+        t.root_at = 0;
+        let mut fcur = Cursor::at_tier1(0, 0.0);
+        fcur.follow = true;
+        let mut v_empty_root = t.visit();
+        v_empty_root.widen = Some((0, fcur, 0));
+        v_empty_root.pre = Some(Ok(Need::Dead));
+        t.nodes[0].widening = 1;
+        let res = t
+            .advance(&mut v_empty_root)
+            .expect("advance empty root follow give-up");
+        assert!(matches!(res, Need1::Done));
+        assert!(
+            !t.nodes[0].widen_done,
+            "empty root with live lattice must not lock widen_done=true on follow give-up"
+        );
     }
 }

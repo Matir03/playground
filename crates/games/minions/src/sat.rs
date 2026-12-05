@@ -273,7 +273,7 @@ impl TurnSat {
             let exiled = if st.necromancer { 0 } else { t.var() };
             t.friends[fi].exiled = exiled;
             t.friends[fi].dest.push((o, stay));
-            let mut cand: Vec<(u8, Vec<u64>)> = Vec::new();
+            let mut cand: Vec<(u8, Vec<u128>)> = Vec::new();
             for k in 1..N_OFFSETS {
                 let d = MOVE_DEST[o as usize][k];
                 if d as usize >= NUM_CELLS {
@@ -981,22 +981,22 @@ fn blocker_sets(
     blockers: u128,
     impassable: u128,
     enemy_at: &[usize; NUM_CELLS],
-) -> Vec<u64> {
-    let mut sets: Vec<u64> = Vec::new();
+) -> Vec<u128> {
+    let mut sets: Vec<u128> = Vec::new();
     fn walk(
         at: u8,
         d: u8,
         left: u8,
-        mask: u64,
+        mask: u128,
         seen: u128,
         blockers: u128,
         impassable: u128,
         enemy_at: &[usize; NUM_CELLS],
-        out: &mut Vec<u64>,
+        out: &mut Vec<u128>,
     ) {
         for n in cells(dilate(bit(at)) & !(seen | impassable)) {
             let m = if has(blockers, n) {
-                mask | 1 << enemy_at[n as usize]
+                mask | (1u128 << enemy_at[n as usize])
             } else {
                 mask
             };
@@ -1647,5 +1647,35 @@ mod tests {
             "played: {sat_ok} satisfiable; perturbed: {agree} agree ({found} found, {impossible} impossible), {unknown} unknown; exact search's false refutations (SAT witness replays): {false_refuted}"
         );
         assert!(sat_ok > 100 && found > 20 && impossible > 20);
+    }
+
+    #[test]
+    fn blocker_sets_supports_64_plus_enemies() {
+        // Place origin at cell 0 and pick a 2-step destination with all intermediate neighbors
+        // occupied by enemies indexed >= 64 (previously panicked/overflowed with u64 shifts).
+        let o = 0u8;
+        let ring1 = dilate(bit(o)) & !bit(o);
+        let ring2 = dilate(ring1) & !(ring1 | bit(o));
+        let d = cells(ring2).next().expect("2-step destination");
+        let mids: Vec<u8> = cells(ring1 & dilate(bit(d))).collect();
+        assert!(!mids.is_empty());
+
+        let mut enemy_at = [usize::MAX; NUM_CELLS];
+        let mut blockers = bit(d);
+        enemy_at[d as usize] = 64;
+        for (idx, &m) in mids.iter().enumerate() {
+            enemy_at[m as usize] = 65 + idx;
+            blockers |= bit(m);
+        }
+
+        let sets = blocker_sets(o, d, 2, blockers, 0, &enemy_at);
+        assert_eq!(sets.len(), mids.len());
+        for (idx, _) in mids.iter().enumerate() {
+            let expected = (1u128 << 64) | (1u128 << (65 + idx));
+            assert!(
+                sets.contains(&expected),
+                "expected high-bit blocker set {expected:#x} in {sets:?}"
+            );
+        }
     }
 }
