@@ -42,10 +42,11 @@ use crate::game::{
     match_equity, match_equity_state, Minions, MinionsMove, MinionsState, BASE_INCOME, EXHAUSTED,
     MAX_CYCLE, MAX_TURNS, PHASE_ATTACK, PHASE_SPAWN,
 };
+use crate::lattice_ui::board_hex;
 use crate::legal::Edits;
 use crate::lview::NET_SLOTS;
 use crate::map::{dist, NO_CELL, NUM_CELLS};
-use crate::sat::TurnSat;
+use crate::sat::{fixes_of, Fix, LazyTurnSat, SatResult};
 use crate::steps::cand_log::on as cand_log_on;
 use crate::steps::{
     apply_noncombat_moves_on_fc_post, attack_part_fast, cand_log, combat_core_masks, exact_realize,
@@ -1451,9 +1452,9 @@ pub struct Lattice {
     /// The mover can kill the enemy necromancer: the turn is terminal with
     /// this value and has no lattice.
     pub terminal: Option<f32>,
-    /// The exact SAT check of this turn ([`crate::sat`]), built on first
-    /// use: the follow mode's fallback.
-    sat: Option<Box<TurnSat>>,
+    /// The exact SAT check of this turn ([`crate::sat`]), built lazily on first
+    /// use (exile-free first, escalating to exile only if `allow_exile` requires it).
+    sat: LazyTurnSat,
     /// A node about to be killed as undecided (see `prep_begin`): its kill records no nogood.
     no_nogood: Option<u32>,
     /// Follow mode always asks SAT, even past a verified own witness
@@ -2917,21 +2918,43 @@ fn necro_kill_inner(start: &StepState) -> StdResult<StepState, StepState> {
     if (!can_possibly_kill_necro(&s.base, e) || no_necro_kill_has(&s.base.state)) && stay_wit {
         return Err(s.lattice_child(TARGET_STAY, *s.witness()));
     }
-    let (opts, wits) = s.lattice_options();
+    // Fast path: check exile-free Necro kill first (strict hex_cap=1, zero exile overhead).
+    // Only if exile-free fails do we retry with exile relays enabled so 1-hex Necro kill
+    // relays are still found while 99.9% of boards pay zero exile cost.
+    let mut s_no_exile = s.clone();
+    s_no_exile.allow_exile = false;
+    let (opts, wits) = s_no_exile.lattice_options();
     let mut spare = None;
     for (&o, &w) in opts.iter().zip(&wits) {
         if o == TARGET_STAY {
             spare = Some(w);
             continue;
         }
-        let c = s.lattice_child(o, w);
+        let c = s_no_exile.lattice_child(o, w);
+        if c.is_terminal() {
+            return Ok(c);
+        }
+    }
+    let mut s_exile = s.clone();
+    s_exile.allow_exile = true;
+    let (opts_ex, wits_ex) = s_exile.lattice_options();
+    for (&o, &w) in opts_ex.iter().zip(&wits_ex) {
+        if o == TARGET_STAY {
+            if spare.is_none() {
+                spare = Some(w);
+            }
+            continue;
+        }
+        let c = s_exile.lattice_child(o, w);
         if c.is_terminal() {
             return Ok(c);
         }
     }
     no_necro_kill_insert(&s.base.state);
     // "Spare" is always offered: the empty declaration's witness keeps it.
-    Err(s.lattice_child(TARGET_STAY, spare.unwrap_or_default()))
+    let mut out = s.lattice_child(TARGET_STAY, spare.unwrap_or_default());
+    out.allow_exile = s.allow_exile;
+    Err(out)
 }
 
 // ── Multi-point reset solvers (Necro-kill min-rebate & Resign Pareto frontier) ──
@@ -4015,7 +4038,7 @@ impl Lattice {
             ng_groups: Vec::new(),
             ng_index: HashMap::default(),
             terminal: None,
-            sat: None,
+            sat: LazyTurnSat::default(),
             no_nogood: None,
             follow_sat_only: false,
             stats: LatticeStats::default(),
@@ -4579,7 +4602,7 @@ impl Lattice {
     /// Drop the lazily allocated follow-mode SAT solver (`TurnSat`) to free its clause memory.
     #[inline]
     pub fn clear_sat(&mut self) {
-        self.sat = None;
+        self.sat.clear();
     }
 
     /// Whether this lattice currently holds a lazily allocated `TurnSat` instance.
@@ -4590,9 +4613,7 @@ impl Lattice {
 
     #[cfg(test)]
     pub fn ensure_sat_for_test(&mut self) {
-        let base = &self.start.base;
-        self.sat
-            .get_or_insert_with(|| Box::new(TurnSat::new(base)));
+        self.sat.ensure_no_exile(&self.start.base);
     }
 
     /// Free all rebuildable caches on a cold interior lattice (`t != 0`) with zero in-flight descents:
@@ -4628,7 +4649,7 @@ impl Lattice {
         if self.fc_post_cache.capacity() > 0 {
             self.fc_post_cache = HashMap::default();
         }
-        self.sat = None;
+        self.sat.clear();
         self.nodes.shrink_to_fit();
         self.touched.shrink_to_fit();
         self.tkeys.shrink_to_fit();
@@ -4812,6 +4833,7 @@ impl Lattice {
             hits = self.pool_including(&xk);
         }
         self.ensure_state(n);
+        self.nodes[n as usize].state_mut().allow_exile = self.allow_exile;
         if !self.nodes[n as usize].state().resolve_pending_is_noop() {
             let t_res = Tick::now();
             let pool_wit = hits.first().map(|w| self.key_witness(w));
@@ -8435,7 +8457,7 @@ impl Lattice {
         FOLLOW_GIVEUP.fetch_add(1, Relaxed);
         self.move_vl(cur, NONE);
         if self.nodes.iter().all(|nd| nd.vl == 0) {
-            self.sat = None;
+            self.sat.clear();
         }
     }
 
@@ -8556,18 +8578,16 @@ impl Lattice {
                 return Some(k);
             }
         }
-        let fixes = crate::sat::fixes_of(st);
-        let base = &self.start.base;
-        let sat = self
-            .sat
-            .get_or_insert_with(|| Box::new(TurnSat::new(base)));
+        let fixes = fixes_of(st);
+        let base = self.start.base.clone();
+        let allow_exile = self.allow_exile;
         self.stats.sat_calls += 1;
         // (2026-11-11) a lattice asking SAT thousands of times is the match hang's signature: report it with the position
         // (`T1_ROOT_STUCK=<file>` appends it there too).
         if self.stats.sat_calls % 5000 == 0 {
             let line = serde_json::json!({
                 "where": "follow_kid",
-                "base": crate::lattice_ui::board_hex(base),
+                "base": board_hex(&base),
                 "turn": base.turn,
                 "node": n,
                 "fixes": fixes.len(),
@@ -8595,8 +8615,8 @@ impl Lattice {
         let mut fixes = fixes;
         let stage = self.nodes[n as usize].stage;
         let not = |cell: u8, choice: u8| match stage {
-            Stage::Fates => crate::sat::Fix::NotFate { cell, t: choice },
-            _ => crate::sat::Fix::NotMove { cell, k: choice },
+            Stage::Fates => Fix::NotFate { cell, t: choice },
+            _ => Fix::NotMove { cell, k: choice },
         };
         let mut one_cell = None;
         if exclude {
@@ -8610,9 +8630,9 @@ impl Lattice {
         }
         let mut tries = 0u64;
         let r = loop {
-            let r = sat.complete(&fixes);
+            let r = self.sat.complete(&base, &fixes, allow_exile);
             tries += 1;
-            let crate::sat::SatResult::Witness(w, _) = &r else { break r };
+            let SatResult::Witness(w, _) = &r else { break r };
             let agrees = self.nodes[n as usize].kids.iter().any(|k| {
                 !k.dead
                     && match stage {
@@ -8624,7 +8644,7 @@ impl Lattice {
             if agrees || tries >= 64 {
                 break r;
             }
-            FOLLOW_EXCLUDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            FOLLOW_EXCLUDED.fetch_add(1, Relaxed);
             fixes.push(not(
                 c,
                 match stage {
@@ -8635,11 +8655,11 @@ impl Lattice {
         };
         self.stats.sat_calls += tries - 1;
         match r {
-            crate::sat::SatResult::Witness(w, _) => {
+            SatResult::Witness(w, _) => {
                 let Some(k) = self.agreeing_kid(n, &w) else {
                     // The witness's choice is not among the kids (an option
                     // refuted inexactly): any live kid.
-                    FOLLOW_NO_KID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    FOLLOW_NO_KID.fetch_add(1, Relaxed);
                     FEV.with(|c| c.set(2));
                     return self.select(n, c_puct);
                 };
@@ -8654,13 +8674,13 @@ impl Lattice {
                 self.nodes[n as usize].set_kid_witness(&mut self.arena, k, &w);
                 Some(k)
             }
-            crate::sat::SatResult::Refuted(_) => {
+            SatResult::Refuted(_) => {
                 self.stats.sat_refuted += 1;
                 FEV.with(|c| c.set(3));
                 None
             }
             // (2026-11-11) conflict cap hit: no exact answer, so any live kid (as when the witness's choice is missing)
-            crate::sat::SatResult::Unknown => {
+            SatResult::Unknown => {
                 FEV.with(|c| c.set(5));
                 self.select(n, c_puct)
             }
@@ -12719,6 +12739,7 @@ fn prep_compute_inner(
             logs.reserve_exact(st.undecided().len());
             // (2026-11-15) one working copy of the state for every variable's query (a clone per variable before)
             let mut work = st.scratch();
+            work.allow_exile = allow_exile;
             let (open_combat, committed_dests, undecided_bb, nc_fast_ok) =
                 if combat_split && local.stage == Stage::Moves {
                     let (_, oc, cd, ub) = st.combat_move_masks();
@@ -12735,7 +12756,7 @@ fn prep_compute_inner(
                 let v = var_of[c as usize] as usize;
                 if nc_fast_ok {
                     if let Some((o, w)) =
-                        st.noncombat_move_options(c, committed_dests, undecided_bb, Some(&mut sp))
+                        work.noncombat_move_options(c, committed_dests, undecided_bb, Some(&mut sp))
                     {
                         logs.push((v, Vec::new()));
                         parts.push((v, c, o, w, sp.same, 0, edits.len() as u32));
@@ -18746,11 +18767,12 @@ mod exile_tests {
         ValueOut,
     };
     use crate::game::{Minions, MinionsMove, MinionsState, PHASE_ATTACK};
+    use crate::legal::{check_exile, disprove_spec_exile};
     use crate::lview::{NET_SLOTS, NET_SLOTS_V46};
     use crate::map::{idx, N, NEIGHBORS, NO_CELL};
     use crate::steps::{turn_actions, Stage, StepState};
     use crate::tier1::{T1Params, Tier1};
-    use crate::turn::MOVE_EXILE;
+    use crate::turn::{TurnSpec, MOVE_EXILE, TARGET_KILL};
     use crate::units::{Unit, NUM_UNITS};
 
     fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
@@ -18926,6 +18948,64 @@ mod exile_tests {
         assert!(t47.allow_exile);
         assert!(t47.nodes[0].lattice.as_ref().unwrap().allow_exile);
     }
+
+    #[test]
+    fn legacy_46_slot_legal_disproves_exile_only_relay_while_necro_kill_finds_it() {
+        // Enemy Necromancer (7 HP) at (N-1, N-1) with ONLY ONE open adjacent hex h = (N-1, N-2);
+        // other adjacent hexes hold staying enemy Wargs so neither flying Skeleton (5 dmg)
+        // nor Serpent (3 dmg) can land there: killing requires a 1-hex exile relay through h.
+        let mut s = MinionsState::with_bid(0);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.graveyards = 0;
+        s.water = 0;
+        s.phase = PHASE_ATTACK;
+        s.side = 0;
+        s.turn = 2;
+
+        let n = N as u8;
+        let c_n0 = idx(0, 0);
+        let c_en = idx(n - 1, n - 1);
+        let c_h = idx(n - 1, n - 2);
+        let c_skel = idx(n - 1, n - 3);
+        let c_serp = idx(n - 1, n - 4);
+
+        put(&mut s, c_n0, 0, Unit::Necromancer);
+        put(&mut s, c_en, 1, Unit::Necromancer);
+        put(&mut s, c_skel, 0, Unit::Skeleton);
+        put(&mut s, c_serp, 0, Unit::Serpent);
+        let mut fated = vec![c_en];
+        for &nb in &NEIGHBORS[c_en as usize] {
+            if nb != NO_CELL && nb != c_h {
+                put(&mut s, nb, 1, Unit::Warg);
+                fated.push(nb);
+            }
+        }
+
+        let mut spec = TurnSpec::empty();
+        spec.targets[c_en as usize] = TARGET_KILL;
+        assert!(
+            disprove_spec_exile(&s, &spec, &fated, &[], false).is_some(),
+            "allow_exile=false must disprove 1-hex exile-only relay kill"
+        );
+        assert!(
+            matches!(check_exile(&s, &spec, &fated, &[], false), Some(Err(_))),
+            "check_exile(false) must reject 1-hex exile-only relay kill"
+        );
+        assert!(
+            disprove_spec_exile(&s, &spec, &fated, &[], true).is_none(),
+            "allow_exile=true must not disprove valid 1-hex exile relay kill"
+        );
+
+        // Even when a StepState has allow_exile=false (46-slot model), necro_kill's
+        // fallback still finds the 1-hex exile-relay Necromancer win.
+        let mut st = StepState::begin(&s, 7);
+        st.allow_exile = false;
+        assert!(
+            necro_kill(&st).is_ok(),
+            "necro_kill must still find 1-hex exile-relay win via fallback"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -18936,7 +19016,6 @@ mod stall_fix_tests {
         FOLLOW_TAKEN_MAX,
     };
     use crate::game::MinionsState;
-    use crate::sat::TurnSat;
     use crate::steps::StepState;
 
     #[test]
@@ -18961,7 +19040,7 @@ mod stall_fix_tests {
         l.abandon(&mut init);
 
         // 1) Hitting FOLLOW_TAKEN_MAX (`fev[7] >= 32`) gives up immediately and clears `l.sat`.
-        l.sat = Some(Box::new(TurnSat::new(&l.start.base)));
+        l.ensure_sat_for_test();
         assert!(l.has_sat());
         let mut cur_taken = Cursor::at(0, 0.0);
         cur_taken.follow = true;
@@ -18970,7 +19049,7 @@ mod stall_fix_tests {
         assert!(!l.has_sat(), "l.sat must be dropped when follow gives up with no other VL");
 
         // 2) Hitting FOLLOW_SAT_MAX (`fev[1] >= 64`) gives up immediately and clears `l.sat`.
-        l.sat = Some(Box::new(TurnSat::new(&l.start.base)));
+        l.ensure_sat_for_test();
         assert!(l.has_sat());
         let mut cur_sat = Cursor::at(0, 0.0);
         cur_sat.follow = true;
@@ -18979,7 +19058,7 @@ mod stall_fix_tests {
         assert!(!l.has_sat(), "l.sat must be dropped on FOLLOW_SAT_MAX give-up");
 
         // 3) If another cursor still holds VL on this lattice, `l.sat` is kept until it finishes.
-        l.sat = Some(Box::new(TurnSat::new(&l.start.base)));
+        l.ensure_sat_for_test();
         let mut sibling = Cursor::at(0, 0.0);
         l.move_vl(&mut sibling, 0);
         let mut cur_with_sib = Cursor::at(0, 0.0);

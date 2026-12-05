@@ -8762,6 +8762,7 @@ impl Tier1 {
     pub fn set_allow_exile(&mut self, on: bool) {
         self.allow_exile = on;
         for nd in self.nodes.iter_mut() {
+            nd.state.allow_exile = on;
             if let Some(l) = nd.lattice.as_mut() {
                 l.allow_exile = on;
             }

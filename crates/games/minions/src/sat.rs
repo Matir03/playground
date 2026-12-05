@@ -39,6 +39,7 @@ use crate::turn::{
     TARGET_STAY, TARGET_UNSUMMON,
 };
 use crate::units::{Attack, Unit};
+use cadical::Solver;
 use playground_core::Game;
 
 /// A decided variable of a partial declaration.
@@ -124,9 +125,10 @@ impl Drop for InFlight {
 }
 
 pub struct TurnSat {
-    s: cadical::Solver,
+    s: Solver,
     nv: i32,
     base: MinionsState,
+    allow_exile: bool,
     friends: Vec<Friend>,
     enemies: Vec<Enemy>,
     /// `before[x * n_ev + y]`: event x happens before event y.
@@ -140,6 +142,93 @@ pub struct TurnSat {
     /// The `tie` variables of pairs of friends' moves (indices, lower first).
     ties: Vec<(usize, usize, i32)>,
     pub calls: u64,
+}
+
+/// Two-tier lazy SAT holder: builds the compact exile-free `TurnSat` (`2*nf + ne`
+/// events) first, and only allocates the larger exile-capable `TurnSat` (`3*nf - 1 + ne`
+/// events) when `allow_exile` is `true` AND either `fixes` commits a `MOVE_EXILE`
+/// or the exile-free solver returns `SatResult::Refuted`.
+#[derive(Default)]
+pub struct LazyTurnSat {
+    no_exile: Option<Box<TurnSat>>,
+    exile: Option<Box<TurnSat>>,
+}
+
+impl LazyTurnSat {
+    /// Drop all allocated solvers and reclaim memory.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.no_exile = None;
+        self.exile = None;
+    }
+
+    /// Whether any solver is currently allocated.
+    #[inline]
+    pub fn is_some(&self) -> bool {
+        self.no_exile.is_some() || self.exile.is_some()
+    }
+
+    /// Total clauses held across allocated solvers.
+    #[inline]
+    pub fn n_clauses(&self) -> u64 {
+        self.no_exile.as_ref().map_or(0, |s| s.n_clauses)
+            + self.exile.as_ref().map_or(0, |s| s.n_clauses)
+    }
+
+    /// Force-allocate the compact exile-free solver (for tests).
+    pub fn ensure_no_exile(&mut self, base: &MinionsState) {
+        self.no_exile
+            .get_or_insert_with(|| Box::new(TurnSat::new_with_exile(base, false)));
+    }
+
+    /// Complete `fixes` on `base`, using the compact exile-free encoding first
+    /// whenever possible and escalating to the exile-capable encoding only when
+    /// `allow_exile` is `true` and required. Once the exile-capable solver is
+    /// built for this board, the exile-free copy is dropped to avoid holding
+    /// two solvers or ping-ponging.
+    pub fn complete(
+        &mut self,
+        base: &MinionsState,
+        fixes: &[Fix],
+        allow_exile: bool,
+    ) -> SatResult {
+        if allow_exile {
+            if let Some(ex) = self.exile.as_mut() {
+                return ex.complete(fixes);
+            }
+        }
+        let needs_exile = fixes
+            .iter()
+            .any(|f| matches!(f, Fix::Move { k, .. } if *k == MOVE_EXILE));
+        if needs_exile {
+            if !allow_exile {
+                let first = fixes
+                    .iter()
+                    .copied()
+                    .find(|f| matches!(f, Fix::Move { k, .. } if *k == MOVE_EXILE))
+                    .expect("needs_exile implies a Move(MOVE_EXILE) fix");
+                return SatResult::Refuted(vec![first]);
+            }
+            self.no_exile = None;
+            return self
+                .exile
+                .get_or_insert_with(|| Box::new(TurnSat::new_with_exile(base, true)))
+                .complete(fixes);
+        }
+        let r = self
+            .no_exile
+            .get_or_insert_with(|| Box::new(TurnSat::new_with_exile(base, false)))
+            .complete(fixes);
+        match r {
+            SatResult::Refuted(_) if allow_exile => {
+                self.no_exile = None;
+                self.exile
+                    .get_or_insert_with(|| Box::new(TurnSat::new_with_exile(base, true)))
+                    .complete(fixes)
+            }
+            other => other,
+        }
+    }
 }
 
 impl TurnSat {
@@ -166,13 +255,22 @@ impl TurnSat {
     }
 
     /// Encode the attack phase of the turn starting at `base` (canonical:
-    /// the mover is side 0, nothing moved or attacked yet).
+    /// the mover is side 0, nothing moved or attacked yet), with exile enabled.
     pub fn new(base: &MinionsState) -> Self {
+        Self::new_with_exile(base, true)
+    }
+
+    /// Encode the attack phase of the turn starting at `base` (canonical:
+    /// the mover is side 0, nothing moved or attacked yet).
+    /// When `allow_exile` is `false`, no `ev_exile` events or exile variables are
+    /// allocated (`2*nf + ne` events instead of `3*nf - 1 + ne`, ~3x fewer clauses).
+    pub fn new_with_exile(base: &MinionsState, allow_exile: bool) -> Self {
         debug_assert_eq!(base.side, 0);
         let mut t = TurnSat {
-            s: cadical::Solver::new(),
+            s: Solver::new(),
             nv: 0,
             base: base.clone(),
+            allow_exile,
             friends: Vec::new(),
             enemies: Vec::new(),
             before: Vec::new(),
@@ -218,10 +316,12 @@ impl TurnSat {
             e.ev_rem = 2 * nf + i;
         }
         let mut next_ev = 2 * nf + ne;
-        for f in t.friends.iter_mut() {
-            if !f.unit.stats().necromancer {
-                f.ev_exile = next_ev;
-                next_ev += 1;
+        if allow_exile {
+            for f in t.friends.iter_mut() {
+                if !f.unit.stats().necromancer {
+                    f.ev_exile = next_ev;
+                    next_ev += 1;
+                }
             }
         }
         t.n_ev = next_ev;
@@ -270,7 +370,11 @@ impl TurnSat {
             let (o, unit) = (t.friends[fi].cell, t.friends[fi].unit);
             let st = unit.stats();
             let stay = t.var();
-            let exiled = if st.necromancer { 0 } else { t.var() };
+            let exiled = if allow_exile && !st.necromancer {
+                t.var()
+            } else {
+                0
+            };
             t.friends[fi].exiled = exiled;
             t.friends[fi].dest.push((o, stay));
             let mut cand: Vec<(u8, Vec<u128>)> = Vec::new();
@@ -543,6 +647,12 @@ impl TurnSat {
             }
         }
         t
+    }
+
+    /// Whether this encoding includes exile events/variables.
+    #[inline]
+    pub fn allow_exile(&self) -> bool {
+        self.allow_exile
     }
 
     /// The tie variable of friends `u` and `v`'s moves, made on first use:
@@ -1677,5 +1787,68 @@ mod tests {
                 "expected high-bit blocker set {expected:#x} in {sets:?}"
             );
         }
+    }
+
+    #[test]
+    fn exile_free_turn_sat_is_compact_and_lazy_escalates() {
+        let base = MinionsState::with_bid(0);
+        let nf = base.side_bb(0).count_ones() as usize;
+        let ne = base.side_bb(1).count_ones() as usize;
+
+        let mut sat_no_ex = TurnSat::new_with_exile(&base, false);
+        let sat_ex = TurnSat::new_with_exile(&base, true);
+        assert!(!sat_no_ex.allow_exile());
+        assert!(sat_ex.allow_exile());
+        assert_eq!(sat_no_ex.n_ev, 2 * nf + ne);
+        assert!(
+            sat_ex.n_ev > sat_no_ex.n_ev,
+            "exile encoding adds ev_exile events"
+        );
+        assert!(
+            sat_no_ex.n_clauses < sat_ex.n_clauses,
+            "exile-free TurnSat must have strictly fewer clauses ({} vs {})",
+            sat_no_ex.n_clauses,
+            sat_ex.n_clauses
+        );
+
+        let friend = cells(base.side_bb(0))
+            .find(|&c| base.piece_at(c).is_some_and(|(_, u)| !u.stats().necromancer))
+            .expect("non-necromancer friend");
+        let exile_fix = [Fix::Move {
+            cell: friend,
+            k: MOVE_EXILE,
+        }];
+        assert!(matches!(
+            sat_no_ex.complete(&exile_fix),
+            SatResult::Refuted(_)
+        ));
+
+        let mut lazy = LazyTurnSat::default();
+        assert!(matches!(
+            lazy.complete(&base, &[], true),
+            SatResult::Witness(_, _)
+        ));
+        assert!(lazy.no_exile.is_some());
+        assert!(
+            lazy.exile.is_none(),
+            "exile-free satisfiable query must not allocate exile TurnSat"
+        );
+        assert!(matches!(
+            lazy.complete(&base, &exile_fix, false),
+            SatResult::Refuted(_)
+        ));
+        assert!(
+            lazy.exile.is_none(),
+            "allow_exile=false must never allocate exile TurnSat"
+        );
+        assert!(matches!(
+            lazy.complete(&base, &exile_fix, true),
+            SatResult::Witness(_, _)
+        ));
+        assert!(lazy.exile.is_some());
+        assert!(
+            lazy.no_exile.is_none(),
+            "upgrading to exile TurnSat drops redundant no_exile copy"
+        );
     }
 }

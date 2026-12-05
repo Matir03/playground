@@ -117,6 +117,8 @@ struct Budget {
     incomplete: bool,
     /// Complete declarations verified so far.
     verified: u32,
+    /// Whether non-necromancer friends may exile.
+    allow_exile: bool,
 }
 
 fn dest(spec: &TurnSpec, o: u8) -> u8 {
@@ -131,16 +133,26 @@ fn dest(spec: &TurnSpec, o: u8) -> u8 {
 }
 
 pub(super) fn plan_realize(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb) -> Plan {
-    plan_realize_scaled(base, spec, decided, fated, 1)
+    plan_realize_scaled_exile(base, spec, decided, fated, 1, true)
 }
 
-/// [`plan_realize`] with every cap multiplied by `scale`.
-pub(super) fn plan_realize_scaled(
+pub(super) fn plan_realize_exile(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    decided: Bb,
+    fated: Bb,
+    allow_exile: bool,
+) -> Plan {
+    plan_realize_scaled_exile(base, spec, decided, fated, 1, allow_exile)
+}
+
+pub(super) fn plan_realize_scaled_exile(
     base: &MinionsState,
     spec: &TurnSpec,
     decided: Bb,
     fated: Bb,
     scale: u32,
+    allow_exile: bool,
 ) -> Plan {
     let mut friends = CellList::new();
     let mut enemies = CellList::new();
@@ -181,6 +193,7 @@ pub(super) fn plan_realize_scaled(
         sets: caps.sets_cap.saturating_mul(scale),
         incomplete: false,
         verified: 0,
+        allow_exile,
     };
 
     // Branch A: every declared fate happens, plus extra kills.
@@ -260,7 +273,7 @@ fn kill_sets(
     // (Optimistic: every candidate removable, since one kill can open the
     // way to another.)
     let open = extras.iter().fold(0, |m, &e| m | bit(e));
-    let atk_all = attackers(base, spec, decided, 0, open);
+    let atk_all = attackers_exile(base, spec, decided, 0, open, b.allow_exile);
     let unsummoner = atk_all
         .iter()
         .any(|&(_, u, _)| matches!(u.stats().attack, Attack::Unsummon));
@@ -361,15 +374,17 @@ fn placements(
     friends: &[u8],
     b: &mut Budget,
 ) -> Option<TurnSpec> {
-    let atk = attackers(base, spec, decided, 0, 0);
+    let atk = attackers_exile(base, spec, decided, 0, 0, b.allow_exile);
     let targets = kill_targets(base, spec, &atk)?;
     let mut can_exile: u64 = 0;
-    for (ai, &(f, u, _)) in atk.iter().enumerate() {
-        if ai < 64
-            && !u.stats().necromancer
-            && (!decided.contains(&f) || spec.moves[f as usize] == MOVE_EXILE)
-        {
-            can_exile |= 1u64 << ai;
+    if b.allow_exile {
+        for (ai, &(f, u, _)) in atk.iter().enumerate() {
+            if ai < 64
+                && !u.stats().necromancer
+                && (!decided.contains(&f) || spec.moves[f as usize] == MOVE_EXILE)
+            {
+                can_exile |= 1u64 << ai;
+            }
         }
     }
     if !lethal_capacity(base, spec, &targets, &atk, can_exile) {
@@ -747,7 +762,7 @@ fn relocate(
             }
         }
     }
-    if !st.necromancer {
+    if b.allow_exile && !st.necromancer {
         w.moves[f as usize] = MOVE_EXILE;
         if let Some(done) = relocate(
             base,
@@ -792,7 +807,14 @@ fn verify(base: &MinionsState, w: &TurnSpec, b: &mut Budget) -> bool {
         caps.verify_shallow
     };
     b.verified += 1;
-    match exact_realize_no_dp(base, w, side_bb(base, 0), side_bb(base, 1), budget) {
+    match exact_realize_no_dp_exile(
+        base,
+        w,
+        side_bb(base, 0),
+        side_bb(base, 1),
+        budget,
+        b.allow_exile,
+    ) {
         Exact::Found(..) => true,
         Exact::Impossible => false,
         Exact::Unknown => {
@@ -880,6 +902,7 @@ pub(super) fn explain_miss(
         sets: SETS_CAP,
         incomplete: false,
         verified: 0,
+        allow_exile: true,
     };
     let r = placements(base, &sp, &decided_list, &friends, &mut b);
     notes += &format!(

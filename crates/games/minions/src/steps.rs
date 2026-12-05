@@ -35,6 +35,7 @@ use std::mem::{size_of, take};
 use std::ptr::addr_of_mut;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
@@ -50,15 +51,16 @@ use crate::game::{
 };
 use crate::lattice::{flip_applies, flip_arm};
 use crate::legal::{
-    self, disprove_spec, eager as legal_eager, inc_on, inc_verify, inc_verify_on, Edits,
+    self, check_exile as legal_check_exile, dis_on as legal_dis_on, disprove_spec_exile,
+    eager as legal_eager, inc_on, inc_verify, inc_verify_on, on as legal_on, Edits,
 };
 use crate::steps::cand_log::{
-    EXACT_NO as CL_EXACT_NO, EXACT_OK as CL_EXACT_OK, FAST as CL_FAST, LAST_NO as CL_LAST_NO,
-    LAST_OK as CL_LAST_OK, PENDING as CL_PENDING, RELAXED as CL_RELAXED,
+    BUILT as CL_BUILT, EXACT_NO as CL_EXACT_NO, EXACT_OK as CL_EXACT_OK, FAST as CL_FAST,
+    LAST_NO as CL_LAST_NO, LAST_OK as CL_LAST_OK, PENDING as CL_PENDING, RELAXED as CL_RELAXED,
 };
 use crate::map::{cell_name, dist, N, NO_CELL, NUM_CELLS};
 use crate::sat::{fixes_of, Fix, SatResult, TurnSat};
-use crate::tally::{add as tally_add, INC as TALLY_INC};
+use crate::tally::{add as tally_add, INC as TALLY_INC, LAZY as TALLY_LAZY};
 use crate::turn::{
     declared_cycles, kill_damage_against, move_dest_opt, offset_index, realize,
     realize_attack_quiet, TurnSpec, MOVE_DEST, MOVE_EXILE, MOVE_OFF, NO_MOVE, N_MOVE_CHOICES,
@@ -68,6 +70,7 @@ use crate::units::{Attack, Unit, BUYABLE};
 use playground_core::Game;
 
 mod plan;
+use plan::{plan_realize_exile, plan_realize_scaled_exile, Plan};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -142,6 +145,9 @@ pub struct StepState {
     pub base: std::sync::Arc<TurnBase>,
     /// Whether `base` is the real position rotated (the real mover is side 1).
     pub flipped: bool,
+    /// Whether non-necromancer minions may use `MOVE_EXILE` during certification,
+    /// `legal::check`/`disprove`, `exact_realize`, and `TurnSat` (`false` for 46-slot models).
+    pub allow_exile: bool,
     /// Turn counter of the search root (used ONLY in [`Self::terminal_value`] so no-cap
     /// searches and `turns_left > MAX_TURNS` tiebreaks measure depth from the current root).
     pub root_turn: u16,
@@ -397,6 +403,7 @@ impl StepState {
         let mut s = Self {
             base: Arc::new(TurnBase { state: base, done }),
             flipped,
+            allow_exile: true,
             root_turn,
             spec: TurnSpec::empty(),
             enemies: CellList::new(),
@@ -506,16 +513,18 @@ impl StepState {
     /// Start the next turn from `next` (in this turn's canonical frame).
     fn next_turn(&mut self, next: MinionsState) {
         let flipped = (next.side == 1) ^ self.flipped;
+        let allow_exile = self.allow_exile;
         let base = if next.side == 1 { next.rotated() } else { next };
         let done = self.spec;
         let root_turn = self.root_turn;
         *self = StepState::begin_canonical(base, flipped, None, self.salt, done, root_turn);
+        self.allow_exile = allow_exile;
     }
 
     /// Realize the fates and moves. On success moves to `Spawns` (or on to the
     /// next turn / `Terminal`); on failure returns false and leaves `self` as is.
     fn finish_moves(&mut self) -> bool {
-        let Some(post) = attack_part(&self.base, &self.spec) else {
+        let Some(post) = attack_part_exile(&self.base, &self.spec, self.allow_exile) else {
             return false;
         };
         if post.winner != 0 || post.phase != PHASE_SPAWN {
@@ -1032,6 +1041,7 @@ impl StepState {
         StepState {
             base: self.base.clone(),
             flipped: self.flipped,
+            allow_exile: self.allow_exile,
             root_turn: self.root_turn,
             spec: self.spec,
             enemies: self.enemies.clone(),
@@ -1079,27 +1089,44 @@ impl StepState {
         } else {
             0
         };
-        if crate::legal::on() {
-            let moved: &[u8] = if self.stage == Stage::Moves { &self.friends[..self.idx] } else { &[] };
-            match crate::legal::check(&self.base, &self.spec, &self.enemies[..n_fated], moved) {
+        if legal_on() {
+            let moved: &[u8] = if self.stage == Stage::Moves {
+                &self.friends[..self.idx]
+            } else {
+                &[]
+            };
+            match legal_check_exile(
+                &self.base,
+                &self.spec,
+                &self.enemies[..n_fated],
+                moved,
+                self.allow_exile,
+            ) {
                 Some(Ok((w, path))) => {
                     exact_cache_put(&self.base, &w, &path);
-                    crate::tally::add(crate::tally::LAZY + 1, 1);
+                    tally_add(TALLY_LAZY + 1, 1);
                     return Some(w);
                 }
                 Some(Err(_)) => {
-                    crate::tally::add(crate::tally::LAZY + 2, 1);
+                    tally_add(TALLY_LAZY + 2, 1);
                     return None;
                 }
                 None => {}
             }
         }
-        let t0 = std::time::Instant::now();
-        let r = exact_realize(&self.base, &self.spec, decided, fated, exact_budget());
+        let t0 = Instant::now();
+        let r = exact_realize_exile(
+            &self.base,
+            &self.spec,
+            decided,
+            fated,
+            exact_budget(),
+            self.allow_exile,
+        );
         exact_site(usize::from(self.stage != Stage::Fates), t0);
         match r {
             Exact::Found(w, _) => {
-                crate::tally::add(crate::tally::LAZY + 1, 1);
+                tally_add(TALLY_LAZY + 1, 1);
                 Some(w)
             }
             // (2026-11-11, user: the cheap check never rejects a valid turn) Out of budget is not a refutation: it used
@@ -1107,11 +1134,11 @@ impl StepState {
             // follow mode looped on them). The exact SAT check decides instead (`STEPS_SAT_HANDOFF=0`: the old rule).
             Exact::Unknown if sat_handoff_on() => {
                 let w = self.sat_handoff();
-                crate::tally::add(crate::tally::LAZY + if w.is_some() { 1 } else { 2 }, 1);
+                tally_add(TALLY_LAZY + if w.is_some() { 1 } else { 2 }, 1);
                 w
             }
             _ => {
-                crate::tally::add(crate::tally::LAZY + 2, 1);
+                tally_add(TALLY_LAZY + 2, 1);
                 None
             }
         }
@@ -1122,7 +1149,7 @@ impl StepState {
     /// left where "unknown" is treated as "impossible" (none seen: these calls take milliseconds).
     fn sat_handoff(&self) -> Option<TurnSpec> {
         let fixes = fixes_of(self);
-        sat_handoff_fixes(&self.base, &fixes)
+        sat_handoff_fixes(&self.base, &fixes, self.allow_exile)
     }
 
     /// Apply one option from [`Self::children`], then settle.
@@ -1231,6 +1258,7 @@ impl StepState {
         let StepState {
             base: _,
             flipped: _,
+            allow_exile: _,
             root_turn: _,
             spec: _,
             enemies: _,
@@ -1252,6 +1280,7 @@ impl StepState {
         unsafe {
             addr_of_mut!((*p).base).write(self.base.clone());
             addr_of_mut!((*p).flipped).write(self.flipped);
+            addr_of_mut!((*p).allow_exile).write(self.allow_exile);
             addr_of_mut!((*p).root_turn).write(self.root_turn);
             addr_of_mut!((*p).spec).write(self.spec);
             addr_of_mut!((*p).enemies).write(self.enemies);
@@ -1275,6 +1304,7 @@ impl StepState {
         StepState {
             base: self.base.clone(),
             flipped: self.flipped,
+            allow_exile: self.allow_exile,
             root_turn: self.root_turn,
             spec: self.spec,
             enemies: self.enemies.clone(),
@@ -1485,14 +1515,22 @@ impl StepState {
                 continue;
             }
             if fate_disprove_on() && !t.stats().necromancer {
-                if disprove_spec(&self.base, &spec, &self.enemies[..=self.idx], &[]).is_some() {
-                    lg.add(v, cand_log::RELAXED);
+                if disprove_spec_exile(
+                    &self.base,
+                    &spec,
+                    &self.enemies[..=self.idx],
+                    &[],
+                    self.allow_exile,
+                )
+                .is_some()
+                {
+                    lg.add(v, CL_RELAXED);
                     continue;
                 }
                 if (lazy_witness() || defer_level() > 0) && !legal_eager() {
                     out.push(v);
                     ws.push(pending(spec));
-                    lg.add(v, cand_log::PENDING);
+                    lg.add(v, CL_PENDING);
                     continue;
                 }
             }
@@ -1502,8 +1540,8 @@ impl StepState {
             let open = self.enemies[self.idx + 1..]
                 .iter()
                 .fold(0, |b, &x| b | bit(x));
-            if !relaxed_feasible(&self.base, &spec, &[], open) {
-                lg.add(v, cand_log::RELAXED);
+            if !relaxed_feasible_exile(&self.base, &spec, &[], open, self.allow_exile) {
+                lg.add(v, CL_RELAXED);
                 continue; // necessary even with the unfated enemies removable
             }
             let mut cand = *wit;
@@ -1511,22 +1549,28 @@ impl StepState {
             if defer_level() == 0 && known_realizable(&self.base, &cand) {
                 out.push(v);
                 ws.push(cand);
-                lg.add(v, cand_log::FAST);
+                lg.add(v, CL_FAST);
                 continue;
             }
             // (2026-11-12) the polynomial three-verdict decision (`STEPS_LEGAL=1`) in place of the searches below;
             // undecided falls through to them
-            if legal::eager() {
-                match legal::check(&self.base, &spec, &self.enemies[..=self.idx], &[]) {
+            if legal_eager() {
+                match legal_check_exile(
+                    &self.base,
+                    &spec,
+                    &self.enemies[..=self.idx],
+                    &[],
+                    self.allow_exile,
+                ) {
                     Some(Ok((w, path))) => {
                         exact_cache_put(&self.base, &w, &path);
                         out.push(v);
                         ws.push(w);
-                        lg.add(v, cand_log::BUILT);
+                        lg.add(v, CL_BUILT);
                         continue;
                     }
                     Some(Err(_)) => {
-                        lg.add(v, cand_log::RELAXED);
+                        lg.add(v, CL_RELAXED);
                         continue;
                     }
                     None => {}
@@ -1535,13 +1579,13 @@ impl StepState {
             if defer_level() > 0 && !t.stats().necromancer {
                 out.push(v);
                 ws.push(pending(spec));
-                lg.add(v, cand_log::PENDING);
+                lg.add(v, CL_PENDING);
                 continue;
             }
             if !(skip_build() && lazy_witness() && !t.stats().necromancer)
-                && relaxed_feasible(&self.base, &spec, &[], 0)
+                && relaxed_feasible_exile(&self.base, &spec, &[], 0, self.allow_exile)
             {
-                if let Some(w) = build_witness(&self.base, &spec, &[]) {
+                if let Some(w) = build_witness_exile(&self.base, &spec, &[], self.allow_exile) {
                     out.push(v);
                     ws.push(w);
                     lg.add(v, cand_log::BUILT);
@@ -1553,20 +1597,27 @@ impl StepState {
             if lazy_witness() && !t.stats().necromancer {
                 out.push(v);
                 ws.push(pending(spec));
-                lg.add(v, cand_log::PENDING);
+                lg.add(v, CL_PENDING);
                 continue;
             }
             let fated = self.enemies[..=self.idx].iter().fold(0, |b, &x| b | bit(x));
-            let t0 = std::time::Instant::now();
-            let r = exact_realize(&self.base, &spec, 0, fated, exact_budget());
+            let t0 = Instant::now();
+            let r = exact_realize_exile(
+                &self.base,
+                &spec,
+                0,
+                fated,
+                exact_budget(),
+                self.allow_exile,
+            );
             exact_site(0, t0);
             match r {
                 Exact::Found(w, _) => {
                     out.push(v);
                     ws.push(w);
-                    lg.add(v, cand_log::EXACT_OK);
+                    lg.add(v, CL_EXACT_OK);
                 }
-                Exact::Impossible => lg.add(v, cand_log::EXACT_NO),
+                Exact::Impossible => lg.add(v, CL_EXACT_NO),
                 Exact::Unknown => {}
             }
         }
@@ -1935,7 +1986,7 @@ impl StepState {
                 km |= 1u64 << o;
             }
         }
-        let cap = km.count_ones() as usize + usize::from(!st.necromancer);
+        let cap = km.count_ones() as usize + usize::from(self.allow_exile && !st.necromancer);
         let (mut out, mut ws) = (
             Vec::with_capacity(cap),
             wit_vec(if own_is_null && sm.is_some() { 0 } else { cap }),
@@ -1963,7 +2014,7 @@ impl StepState {
                 let (_, uw) = self.base.piece_at(d).expect("uncommitted friend");
                 let stw = uw.stats();
                 if !self.base.can_move_piece(d) {
-                    if !stw.necromancer {
+                    if self.allow_exile && !stw.necromancer {
                         let mut w2 = get_wit_null(&mut wit_null_cache);
                         w2.moves[c as usize] = k;
                         w2.moves[d as usize] = MOVE_EXILE;
@@ -2008,7 +2059,7 @@ impl StepState {
             }
         }
         // Theorem 1 (Exile monotonicity): non-necromancer minions can always exile in O(1).
-        if !st.necromancer {
+        if self.allow_exile && !st.necromancer {
             let idx = out.len();
             out.push(MOVE_EXILE);
             if own_is_null {
@@ -2099,7 +2150,7 @@ impl StepState {
         let dec: &[u8] = &self.friends[..=self.idx];
         // (2026-11-15) at most one option per reachable hex: allocate once (300-byte witnesses were regrown);
         // when `sm.is_some()` nearly all witnesses go via `SAME_WIT`/`EDITS`, so avoid reserving `cap * 300` bytes.
-        let cap = reach.count_ones() as usize + usize::from(!st.necromancer);
+        let cap = reach.count_ones() as usize + usize::from(self.allow_exile && !st.necromancer);
         // option indices fit the mask (at most one per move choice)
         let mut sm = same.filter(|_| N_MOVE_CHOICES <= 64);
         let (mut out, mut ws) = (
@@ -2136,10 +2187,12 @@ impl StepState {
                 km |= 1u64 << o;
             }
         }
-        if own_ok && (wk == MOVE_EXILE || move_dest_opt(c as usize, wk).is_some()) {
+        if own_ok
+            && ((wk == MOVE_EXILE && self.allow_exile) || move_dest_opt(c as usize, wk).is_some())
+        {
             km |= 1u64 << wk;
         }
-        if !st.necromancer {
+        if self.allow_exile && !st.necromancer {
             km |= 1u64 << MOVE_EXILE;
         }
         lg.mark();
@@ -2189,7 +2242,7 @@ impl StepState {
                     let mut spec = self.spec;
                     spec.moves[c as usize] = MOVE_EXILE;
                     if last {
-                        if attack_part(&self.base, &spec).is_some() {
+                        if attack_part_exile(&self.base, &spec, self.allow_exile).is_some() {
                             out.push(MOVE_EXILE);
                             ws.push(spec);
                             lg.add(k, CL_LAST_OK);
@@ -2200,11 +2253,12 @@ impl StepState {
                         out.push(MOVE_EXILE);
                         ws.push(pending(spec));
                         lg.add(k, CL_PENDING);
-                    } else if disprove_spec(
+                    } else if disprove_spec_exile(
                         &self.base,
                         &spec,
                         &self.enemies,
                         &self.friends[..=self.idx],
+                        self.allow_exile,
                     )
                     .is_some()
                     {
@@ -2354,28 +2408,36 @@ impl StepState {
             let mut spec = self.spec;
             spec.moves[c as usize] = k;
             if last {
-                if attack_part(&self.base, &spec).is_some() {
+                if attack_part_exile(&self.base, &spec, self.allow_exile).is_some() {
                     out.push(k);
                     ws.push(spec);
-                    lg.add(k, cand_log::LAST_OK);
+                    lg.add(k, CL_LAST_OK);
                 } else {
-                    lg.add(k, cand_log::LAST_NO);
+                    lg.add(k, CL_LAST_NO);
                 }
                 continue;
             }
             if defer_level() >= 2 {
                 out.push(k);
                 ws.push(pending(spec));
-                lg.add(k, cand_log::PENDING);
+                lg.add(k, CL_PENDING);
                 continue;
             }
-            if crate::legal::dis_on() {
-                if crate::legal::disprove_spec(&self.base, &spec, &self.enemies, &self.friends[..=self.idx]).is_some() {
-                    lg.add(k, cand_log::RELAXED);
+            if legal_dis_on() {
+                if disprove_spec_exile(
+                    &self.base,
+                    &spec,
+                    &self.enemies,
+                    &self.friends[..=self.idx],
+                    self.allow_exile,
+                )
+                .is_some()
+                {
+                    lg.add(k, CL_RELAXED);
                 } else {
                     out.push(k);
                     ws.push(pending(spec));
-                    lg.add(k, cand_log::PENDING);
+                    lg.add(k, CL_PENDING);
                 }
                 continue;
             }
@@ -2384,8 +2446,15 @@ impl StepState {
             // Check it before `known_realizable` using the lazily precomputed
             // per-unit attacker reach cache so relaxed-infeasible candidates
             // never pay for `attack_part_fast` or repeated BFS.
-            let rctx_opt = move_rctx
-                .get_or_insert_with(|| MoveRelaxedCtx::new(&self.base, &self.spec, &self.friends[..self.idx], c));
+            let rctx_opt = move_rctx.get_or_insert_with(|| {
+                MoveRelaxedCtx::new(
+                    &self.base,
+                    &self.spec,
+                    &self.friends[..self.idx],
+                    c,
+                    self.allow_exile,
+                )
+            });
             if let Some(rctx) = rctx_opt.as_ref() {
                 if !rctx.feasible(&self.base, &spec, c, d) {
                     lg.add(k, cand_log::RELAXED);
@@ -2434,17 +2503,23 @@ impl StepState {
                     }
                 }
             }
-            if legal::eager() {
-                match legal::check(&self.base, &spec, &self.enemies, &self.friends[..=self.idx]) {
+            if legal_eager() {
+                match legal_check_exile(
+                    &self.base,
+                    &spec,
+                    &self.enemies,
+                    &self.friends[..=self.idx],
+                    self.allow_exile,
+                ) {
                     Some(Ok((w, path))) => {
                         exact_cache_put(&self.base, &w, &path);
                         out.push(k);
                         ws.push(w);
-                        lg.add(k, cand_log::BUILT);
+                        lg.add(k, CL_BUILT);
                         continue;
                     }
                     Some(Err(_)) => {
-                        lg.add(k, cand_log::RELAXED);
+                        lg.add(k, CL_RELAXED);
                         continue;
                     }
                     None => {}
@@ -2456,13 +2531,13 @@ impl StepState {
             if defer_level() > 0 {
                 out.push(k);
                 ws.push(pending(spec));
-                lg.add(k, cand_log::PENDING);
+                lg.add(k, CL_PENDING);
                 continue;
             }
             if !(skip_build() && lazy_witness())
                 && self.movers_completable(&spec, self.claimed | bit(d), c, k)
             {
-                if let Some(w) = build_witness(&self.base, &spec, &dec) {
+                if let Some(w) = build_witness_exile(&self.base, &spec, &dec, self.allow_exile) {
                     out.push(k);
                     ws.push(w);
                     lg.add(k, cand_log::BUILT);
@@ -2472,21 +2547,28 @@ impl StepState {
             if lazy_witness() {
                 out.push(k);
                 ws.push(pending(spec));
-                lg.add(k, cand_log::PENDING);
+                lg.add(k, CL_PENDING);
                 continue;
             }
             let decided_bb = dec.iter().fold(0, |b, &x| b | bit(x));
             let fated = side_bb(&self.base, 1);
-            let t0 = std::time::Instant::now();
-            let r = exact_realize(&self.base, &spec, decided_bb, fated, exact_budget());
+            let t0 = Instant::now();
+            let r = exact_realize_exile(
+                &self.base,
+                &spec,
+                decided_bb,
+                fated,
+                exact_budget(),
+                self.allow_exile,
+            );
             exact_site(1, t0);
             match r {
                 Exact::Found(w, _) => {
                     out.push(k);
                     ws.push(w);
-                    lg.add(k, cand_log::EXACT_OK);
+                    lg.add(k, CL_EXACT_OK);
                 }
-                Exact::Impossible => lg.add(k, cand_log::EXACT_NO),
+                Exact::Impossible => lg.add(k, CL_EXACT_NO),
                 Exact::Unknown if sat_handoff_on() => {
                     let mut fixes = Vec::with_capacity(self.enemies.len() + dec.len());
                     for &e in &self.enemies {
@@ -2502,7 +2584,7 @@ impl StepState {
                             k: if fk == NO_MOVE { 0 } else { fk },
                         });
                     }
-                    if let Some(w) = sat_handoff_fixes(&self.base, &fixes) {
+                    if let Some(w) = sat_handoff_fixes(&self.base, &fixes, self.allow_exile) {
                         out.push(k);
                         ws.push(w);
                         lg.add(k, CL_EXACT_OK);
@@ -2698,7 +2780,7 @@ impl StepState {
             }
             let mut dec: Vec<u8> = self.friends[..self.idx].to_vec();
             dec.push(c);
-            if !relaxed_feasible(&self.base, &spec, &dec, 0) {
+            if !relaxed_feasible_exile(&self.base, &spec, &dec, 0, self.allow_exile) {
                 r[2] += 1;
                 continue;
             }
@@ -3034,9 +3116,9 @@ impl StepState {
             _ => &self.friends,
         };
         if positional {
-            return relaxed_feasible(&self.base, &self.spec, &decided, open);
+            return relaxed_feasible_exile(&self.base, &self.spec, decided, open, self.allow_exile);
         }
-        let atk = attackers(&self.base, &self.spec, &decided, 0, open);
+        let atk = attackers_exile(&self.base, &self.spec, decided, 0, open, self.allow_exile);
         let Some(targets) = kill_targets(&self.base, &self.spec, &atk) else {
             return false;
         };
@@ -3272,10 +3354,18 @@ impl Flow {
 /// complete up to [`EXACT_BUDGET`]. Every realization the step tree commits
 /// to goes through here.
 pub fn attack_part(base: &MinionsState, spec: &TurnSpec) -> Option<MinionsState> {
+    attack_part_exile(base, spec, true)
+}
+
+pub fn attack_part_exile(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    allow_exile: bool,
+) -> Option<MinionsState> {
     if let Some(s) = attack_part_fast(base, spec) {
         return Some(s);
     }
-    let path = exact_complete(base, spec)?;
+    let path = exact_complete_exile(base, spec, allow_exile)?;
     let mut s = base.clone();
     for mv in &path {
         s = Minions::apply(&s, mv);
@@ -3361,22 +3451,37 @@ fn exact_cache_has_key(k: u64) -> bool {
         .is_some_and(|m| m.contains_key(&k))
 }
 
-fn sat_handoff_fixes(base: &MinionsState, fixes: &[Fix]) -> Option<TurnSpec> {
+fn sat_handoff_mode(
+    base: &MinionsState,
+    fixes: &[Fix],
+    exile_mode: bool,
+    reuse_exile: bool,
+) -> (SatResult, bool) {
     const SAT_CACHE: usize = 64;
     // Bound per-thread CaDiCaL clause memory (~48 B/clause -> ~70 MB/thread max):
     // keeps all 64 slots matching `legal::ROOTS` on typical boards without OOM on huge ones.
     const SAT_CACHE_MAX_CLAUSES: u64 = 1_500_000;
     const SAT_CACHE_MIN_ENTRIES: usize = 1;
     thread_local! {
-        // LRU of recent turn starts' SAT encodings so multi-game workers
-        // do not rebuild CaDiCaL's O(n_ev^3) clause set on alternating games.
-        static SAT: RefCell<Vec<(u128, Box<TurnSat>)>> = const { RefCell::new(Vec::new()) };
+        // LRU of recent turn starts' SAT encodings keyed by `(base.key(), exile_mode)` so
+        // exile-free encodings (`2*nf + ne` events) are shared without paying `3*nf + ne` cost.
+        static SAT: RefCell<Vec<(u128, bool, Box<TurnSat>)>> = const { RefCell::new(Vec::new()) };
     }
-    SAT_HANDOFF[0].fetch_add(1, Ordering::Relaxed);
     let key = base.key();
     SAT.with(|c| {
         let mut c = c.borrow_mut();
-        let idx = match c.iter().position(|x| x.0 == key) {
+        // If caller allows exile and an exile-capable solver for `key` is already cached,
+        // reuse it directly rather than evicting it to rebuild an exile-free copy (anti-ping-pong).
+        if !exile_mode && reuse_exile {
+            if let Some(i) = c.iter().position(|x| x.0 == key && x.1) {
+                if i != 0 {
+                    let e = c.remove(i);
+                    c.insert(0, e);
+                }
+                return (c[0].2.complete(fixes), true);
+            }
+        }
+        let idx = match c.iter().position(|x| x.0 == key && x.1 == exile_mode) {
             Some(i) => {
                 if i != 0 {
                     let e = c.remove(i);
@@ -3385,36 +3490,70 @@ fn sat_handoff_fixes(base: &MinionsState, fixes: &[Fix]) -> Option<TurnSpec> {
                 0
             }
             None => {
+                // When upgrading `key` to exile-capable, drop any exile-free entry for `key` first
+                // so a single board never consumes two solver slots.
+                if exile_mode {
+                    c.retain(|x| !(x.0 == key && !x.1));
+                }
                 c.truncate(SAT_CACHE - 1);
-                c.insert(0, (key, Box::new(TurnSat::new(base))));
-                let mut total_clauses: u64 = c.iter().map(|x| x.1.n_clauses).sum();
+                c.insert(
+                    0,
+                    (
+                        key,
+                        exile_mode,
+                        Box::new(TurnSat::new_with_exile(base, exile_mode)),
+                    ),
+                );
+                let mut total_clauses: u64 = c.iter().map(|x| x.2.n_clauses).sum();
                 while c.len() > SAT_CACHE_MIN_ENTRIES && total_clauses > SAT_CACHE_MAX_CLAUSES {
-                    if let Some((_, evicted)) = c.pop() {
+                    if let Some((_, _, evicted)) = c.pop() {
                         total_clauses = total_clauses.saturating_sub(evicted.n_clauses);
                     }
                 }
                 0
             }
         };
-        match c[idx].1.complete(fixes) {
-            SatResult::Witness(w, order) => {
-                SAT_HANDOFF[1].fetch_add(1, Ordering::Relaxed);
-                if let Some(path) = clean_sat_order(base, order) {
-                    exact_cache_put(base, &w, &path);
-                }
-                Some(w)
-            }
-            SatResult::Refuted(_) => {
-                SAT_HANDOFF[2].fetch_add(1, Ordering::Relaxed);
-                None
-            }
-            SatResult::Unknown => {
-                SAT_HANDOFF[3].fetch_add(1, Ordering::Relaxed);
-                UNDECIDED.with(|u| u.set(true));
-                None
-            }
-        }
+        (c[idx].2.complete(fixes), c[idx].1)
     })
+}
+
+fn sat_handoff_fixes(base: &MinionsState, fixes: &[Fix], allow_exile: bool) -> Option<TurnSpec> {
+    SAT_HANDOFF[0].fetch_add(1, Ordering::Relaxed);
+    let needs_exile = fixes
+        .iter()
+        .any(|f| matches!(f, Fix::Move { k, .. } if *k == MOVE_EXILE));
+    if needs_exile && !allow_exile {
+        SAT_HANDOFF[2].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let res = if needs_exile {
+        sat_handoff_mode(base, fixes, true, true).0
+    } else {
+        match sat_handoff_mode(base, fixes, false, allow_exile) {
+            (SatResult::Refuted(_), false) if allow_exile => {
+                sat_handoff_mode(base, fixes, true, true).0
+            }
+            (other, _) => other,
+        }
+    };
+    match res {
+        SatResult::Witness(w, order) => {
+            SAT_HANDOFF[1].fetch_add(1, Ordering::Relaxed);
+            if let Some(path) = clean_sat_order(base, order) {
+                exact_cache_put(base, &w, &path);
+            }
+            Some(w)
+        }
+        SatResult::Refuted(_) => {
+            SAT_HANDOFF[2].fetch_add(1, Ordering::Relaxed);
+            None
+        }
+        SatResult::Unknown => {
+            SAT_HANDOFF[3].fetch_add(1, Ordering::Relaxed);
+            UNDECIDED.with(|u| u.set(true));
+            None
+        }
+    }
 }
 
 fn clean_sat_order(base: &MinionsState, order: Vec<MinionsMove>) -> Option<Vec<MinionsMove>> {
@@ -3454,26 +3593,35 @@ fn exact_cache_put(base: &MinionsState, spec: &TurnSpec, path: &[MinionsMove]) {
 /// The attack-phase actions realizing a complete declaration by the exact
 /// search (cached).
 fn exact_complete(base: &MinionsState, spec: &TurnSpec) -> Option<Vec<MinionsMove>> {
+    exact_complete_exile(base, spec, true)
+}
+
+fn exact_complete_exile(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    allow_exile: bool,
+) -> Option<Vec<MinionsMove>> {
     if let Some(p) = exact_cache_get(base, spec) {
         return Some(p);
     }
     let mut sp = *spec;
     sp.spawns = [0; NUM_CELLS];
-    if crate::legal::on() {
-        let fated: Vec<u8> = bitboard::cells(side_bb(base, 1)).collect();
-        let moved: Vec<u8> = bitboard::cells(side_bb(base, 0)).collect();
-        if let Some(Ok((_, path))) = crate::legal::check(base, &sp, &fated, &moved) {
+    if legal_on() {
+        let fated: Vec<u8> = cells(side_bb(base, 1)).collect();
+        let moved: Vec<u8> = cells(side_bb(base, 0)).collect();
+        if let Some(Ok((_, path))) = legal_check_exile(base, &sp, &fated, &moved, allow_exile) {
             exact_cache_put(base, spec, &path);
             return Some(path);
         }
     }
-    let t0 = std::time::Instant::now();
-    let r = exact_realize(
+    let t0 = Instant::now();
+    let r = exact_realize_exile(
         base,
         &sp,
         side_bb(base, 0),
         side_bb(base, 1),
         exact_budget(),
+        allow_exile,
     );
     exact_site(2, t0);
     match r {
@@ -3493,7 +3641,7 @@ fn exact_complete(base: &MinionsState, spec: &TurnSpec) -> Option<Vec<MinionsMov
                     k: if k == NO_MOVE { 0 } else { k },
                 });
             }
-            sat_handoff_fixes(base, &fixes).and_then(|_| exact_cache_get(base, spec))
+            sat_handoff_fixes(base, &fixes, allow_exile).and_then(|_| exact_cache_get(base, spec))
         }
         _ => None,
     }
@@ -5136,12 +5284,14 @@ fn exact_query_key(
     decided: Bb,
     fated: Bb,
     budget: u32,
+    allow_exile: bool,
 ) -> u64 {
     let mut h = DefaultHasher::new();
     base.key().hash(&mut h);
     decided.hash(&mut h);
     fated.hash(&mut h);
     budget.hash(&mut h);
+    allow_exile.hash(&mut h);
     for o in cells(decided) {
         spec.moves[o as usize].hash(&mut h);
     }
@@ -5158,19 +5308,31 @@ pub fn exact_realize(
     fated: Bb,
     budget: u32,
 ) -> Exact {
-    exact_realize_with_dp(base, spec, decided, fated, budget, true)
+    exact_realize_with_dp(base, spec, decided, fated, budget, true, true)
 }
 
-/// [`exact_realize`] skipping the top-level `dp_decide_log` shortcut (used by `plan::verify` when
-/// `known_realizable_status` already ran `dp_decide_log` and hit its node cap).
-pub(super) fn exact_realize_no_dp(
+pub fn exact_realize_exile(
     base: &MinionsState,
     spec: &TurnSpec,
     decided: Bb,
     fated: Bb,
     budget: u32,
+    allow_exile: bool,
 ) -> Exact {
-    exact_realize_with_dp(base, spec, decided, fated, budget, false)
+    exact_realize_with_dp(base, spec, decided, fated, budget, true, allow_exile)
+}
+
+/// [`exact_realize`] skipping the top-level `dp_decide_log` shortcut (used by `plan::verify` when
+/// `known_realizable_status` already ran `dp_decide_log` and hit its node cap).
+pub(super) fn exact_realize_no_dp_exile(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    decided: Bb,
+    fated: Bb,
+    budget: u32,
+    allow_exile: bool,
+) -> Exact {
+    exact_realize_with_dp(base, spec, decided, fated, budget, false, allow_exile)
 }
 
 fn exact_realize_with_dp(
@@ -5180,21 +5342,22 @@ fn exact_realize_with_dp(
     fated: Bb,
     budget: u32,
     try_dp: bool,
+    allow_exile: bool,
 ) -> Exact {
     if !exact_memo_on() {
-        return exact_realize_inner(base, spec, decided, fated, budget, try_dp);
+        return exact_realize_inner(base, spec, decided, fated, budget, try_dp, allow_exile);
     }
     thread_local! {
         static XMEMO: RefCell<HashMap<u64, Exact, KeyBuild>> =
             RefCell::new(HashMap::with_hasher(KeyBuild::default()));
     }
-    let k = exact_query_key(base, spec, decided, fated, budget);
+    let k = exact_query_key(base, spec, decided, fated, budget, allow_exile);
     if let Some(e) = XMEMO.with(|m| m.borrow().get(&k).cloned()) {
         XMEMO_STATS[0].fetch_add(1, Ordering::Relaxed);
         return e;
     }
     XMEMO_STATS[1].fetch_add(1, Ordering::Relaxed);
-    let e = exact_realize_inner(base, spec, decided, fated, budget, try_dp);
+    let e = exact_realize_inner(base, spec, decided, fated, budget, try_dp, allow_exile);
     XMEMO.with(|m| {
         let mut m = m.borrow_mut();
         if m.len() >= XMEMO_MAX {
@@ -5224,6 +5387,7 @@ fn exact_realize_inner(
     fated: Bb,
     mut budget: u32,
     try_dp: bool,
+    allow_exile: bool,
 ) -> Exact {
     let _deadline = DeadlineGuard::arm();
     // A complete declaration without the necromancer declared: the DP realizer is exact (STEPS_DP_REALIZE).
@@ -5249,6 +5413,7 @@ fn exact_realize_inner(
         decided: Bb,
         fated: Bb,
         budget: u32,
+        allow_exile: bool,
         /// Phase 1 of the two-phase search: attack declared targets only.
         only_fated: bool,
         seen: HashSet<u64, KeyBuild>,
@@ -5780,7 +5945,7 @@ fn exact_realize_inner(
             }
         }
         // Exile actions: for decided MOVE_EXILE minions, or undecided minions standing on a wanted/ring hex.
-        if st.s.phase == PHASE_ATTACK && !Minions::outcome(&st.s).is_terminal() {
+        if c.allow_exile && st.s.phase == PHASE_ATTACK && !Minions::outcome(&st.s).is_terminal() {
             let wr = want | rings;
             for at in cells(st.s.side_bb(0)) {
                 if !st.s.can_exile_piece(at) {
@@ -5870,6 +6035,7 @@ fn exact_realize_inner(
         decided,
         fated,
         budget,
+        allow_exile,
         only_fated: false,
         seen: HashSet::default(),
         path: Vec::new(),
@@ -5912,11 +6078,11 @@ fn exact_realize_inner(
     // `plan`); its complete declarations come back here for verification.
     let mut plan_ns = 0;
     if plan_enabled() && (decided != side_bb(base, 0) || fated != side_bb(base, 1)) {
-        let t0 = std::time::Instant::now();
-        let mut r = plan::plan_realize(base, spec, decided, fated);
+        let t0 = Instant::now();
+        let mut r = plan_realize_exile(base, spec, decided, fated, allow_exile);
         let retry = plan_retry_scale();
-        if retry > 1 && matches!(r, plan::Plan::Unknown) {
-            r = plan::plan_realize_scaled(base, spec, decided, fated, retry);
+        if retry > 1 && matches!(r, Plan::Unknown) {
+            r = plan_realize_scaled_exile(base, spec, decided, fated, retry, allow_exile);
         }
         let ns = t0.elapsed().as_nanos() as u64;
         let out = match r {
@@ -7524,8 +7690,19 @@ fn attackers(
     block: Bb,
     open: Bb,
 ) -> Vec<(u8, Unit, Bb)> {
+    attackers_exile(base, spec, decided, block, open, true)
+}
+
+fn attackers_exile(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    decided: &[u8],
+    block: Bb,
+    open: Bb,
+    allow_exile: bool,
+) -> Vec<(u8, Unit, Bb)> {
     let mut out = Vec::with_capacity(decided.len() + 4);
-    fill_attackers(base, spec, decided, block, open, &mut out);
+    fill_attackers(base, spec, decided, block, open, allow_exile, &mut out);
     out
 }
 
@@ -7685,7 +7862,13 @@ struct MoveRelaxedCtx {
 }
 
 impl MoveRelaxedCtx {
-    fn new(base: &MinionsState, spec: &TurnSpec, decided_before: &[u8], c: u8) -> Option<Self> {
+    fn new(
+        base: &MinionsState,
+        spec: &TurnSpec,
+        decided_before: &[u8],
+        c: u8,
+        allow_exile: bool,
+    ) -> Option<Self> {
         let fated_enemies = side_bb(base, 1) & !byte_mask(&spec.targets, TARGET_STAY, TARGET_STAY);
         if fated_enemies == 0 {
             return None;
@@ -7728,7 +7911,7 @@ impl MoveRelaxedCtx {
             }
             let is_dec = has(decided_bb, f);
             let k = spec.moves[f as usize];
-            let is_exilable = !st.necromancer && (!is_dec || k == MOVE_EXILE);
+            let is_exilable = allow_exile && !st.necromancer && (!is_dec || k == MOVE_EXILE);
             let (ends, is_undecided) = if is_dec && k != MOVE_EXILE {
                 let fd = if k == NO_MOVE || k == 0 {
                     f
@@ -7829,21 +8012,38 @@ impl MoveRelaxedCtx {
 /// A necessary condition for `spec`'s declared kills and decided moves when
 /// the enemies in `open` are still unfated (they may be killed to open paths
 /// and hexes, so they are treated as removable).
+#[cfg(test)]
 fn relaxed_feasible(base: &MinionsState, spec: &TurnSpec, decided: &[u8], open: Bb) -> bool {
+    relaxed_feasible_exile(base, spec, decided, open, true)
+}
+
+fn relaxed_feasible_exile(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    decided: &[u8],
+    open: Bb,
+    allow_exile: bool,
+) -> bool {
     let t0 = Tick::now();
-    let r = relaxed_feasible_inner(base, spec, decided, open);
+    let r = relaxed_feasible_inner(base, spec, decided, open, allow_exile);
     prof::add(5, t0);
     r
 }
 
-fn relaxed_feasible_inner(base: &MinionsState, spec: &TurnSpec, decided: &[u8], open: Bb) -> bool {
+fn relaxed_feasible_inner(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    decided: &[u8],
+    open: Bb,
+    allow_exile: bool,
+) -> bool {
     let fated_enemies = side_bb(base, 1) & !byte_mask(&spec.targets, TARGET_STAY, TARGET_STAY);
     if fated_enemies == 0 {
         return true;
     }
     RELAXED_SCRATCH.with(|cell| {
         let mut sc = cell.borrow_mut();
-        let can_exile = fill_attackers(base, spec, decided, 0, open, &mut sc.atk);
+        let can_exile = fill_attackers(base, spec, decided, 0, open, allow_exile, &mut sc.atk);
         sc.check(base, spec, fated_enemies, can_exile)
     })
 }
@@ -7854,6 +8054,7 @@ fn fill_attackers(
     decided: &[u8],
     block: Bb,
     open: Bb,
+    allow_exile: bool,
     out: &mut Vec<(u8, Unit, Bb)>,
 ) -> u128 {
     out.clear();
@@ -7889,7 +8090,7 @@ fn fill_attackers(
         let st = u.stats();
         let is_dec = has(decided_bb, c);
         let k = spec.moves[c as usize];
-        let is_exilable = !st.necromancer && (!is_dec || k == MOVE_EXILE);
+        let is_exilable = allow_exile && !st.necromancer && (!is_dec || k == MOVE_EXILE);
         let ends: Bb = if is_dec && k != MOVE_EXILE {
             let d = if k == NO_MOVE || k == 0 {
                 c
@@ -7935,14 +8136,24 @@ fn fill_attackers(
 /// kills and decided moves: attackers placed by the positional search, units
 /// forced off claimed origins relocated, everyone else staying. `None` if no
 /// attempt realizes within the budget.
-fn build_witness(base: &MinionsState, spec: &TurnSpec, decided: &[u8]) -> Option<TurnSpec> {
-    let t0 = crate::clock::Tick::now();
-    let r = build_witness_inner(base, spec, decided);
+fn build_witness_exile(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    decided: &[u8],
+    allow_exile: bool,
+) -> Option<TurnSpec> {
+    let t0 = Tick::now();
+    let r = build_witness_inner(base, spec, decided, allow_exile);
     prof::add(4, t0);
     r
 }
 
-fn build_witness_inner(base: &MinionsState, spec: &TurnSpec, decided: &[u8]) -> Option<TurnSpec> {
+fn build_witness_inner(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    decided: &[u8],
+    allow_exile: bool,
+) -> Option<TurnSpec> {
     let friends: Vec<u8> = (0..NUM_CELLS as u8)
         .filter(|&c| base.piece_at(c).is_some_and(|(sd, _)| sd == 0))
         .collect();
@@ -7978,7 +8189,7 @@ fn build_witness_inner(base: &MinionsState, spec: &TurnSpec, decided: &[u8]) -> 
     // Undecided attackers may not step onto another undecided unit's origin
     // (it stays by default) -- conservative, but keeps witnesses simple.
     let mut atk = Vec::with_capacity(decided.len() + 4);
-    let can_exile = fill_attackers(base, spec, decided, und_origins, 0, &mut atk);
+    let can_exile = fill_attackers(base, spec, decided, und_origins, 0, allow_exile, &mut atk);
     let targets = kill_targets(base, spec, &atk)?;
     let mut found = None;
     let mut attempts = 0u32;
@@ -7993,7 +8204,7 @@ fn build_witness_inner(base: &MinionsState, spec: &TurnSpec, decided: &[u8]) -> 
                 continue;
             }
             if has(taken, h) {
-                if u.stats().necromancer {
+                if !allow_exile || u.stats().necromancer {
                     return false;
                 }
                 w.moves[a as usize] = MOVE_EXILE;
@@ -8038,7 +8249,7 @@ fn build_witness_inner(base: &MinionsState, spec: &TurnSpec, decided: &[u8]) -> 
                     }
                 }
             }
-            if !st.necromancer {
+            if allow_exile && !st.necromancer {
                 w.moves[u as usize] = MOVE_EXILE;
                 moved |= bit(u);
                 continue;
@@ -9169,7 +9380,7 @@ mod tests {
                     let c = s.friends[s.idx];
                     let dec_before = &s.friends[..s.idx];
                     let dec_with = &s.friends[..=s.idx];
-                    let rctx = MoveRelaxedCtx::new(&s.base, &s.spec, dec_before, c);
+                    let rctx = MoveRelaxedCtx::new(&s.base, &s.spec, dec_before, c, true);
                     for k in 0..N_OFFSETS as u8 {
                         let d = MOVE_DEST[c as usize][k as usize];
                         if d == NO_CELL {
@@ -9187,7 +9398,7 @@ mod tests {
                         );
                         // Also cross-check `positions_exists` against `positions`.
                         let mut atk = Vec::new();
-                        let can_exile = fill_attackers(&s.base, &spec, dec_with, 0, 0, &mut atk);
+                        let can_exile = fill_attackers(&s.base, &spec, dec_with, 0, 0, true, &mut atk);
                         if let Some(targets) = kill_targets(&s.base, &spec, &atk) {
                             if !targets.is_empty() {
                                 let mut b1 = POSITION_BUDGET;

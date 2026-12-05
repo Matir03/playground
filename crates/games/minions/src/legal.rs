@@ -40,7 +40,8 @@ use std::sync::OnceLock;
 use crate::bitboard::{bit, cells, has, Bb};
 use crate::game::{byte_mask, Minions, MinionsMove, MinionsState, ATTACKED, MAX_CYCLE, MOVED};
 use crate::map::{dist, NEIGHBORS, NO_CELL, NUM_CELLS};
-use crate::tally::{add, INC, MOVE_PASS as TALLY_MOVE_PASS};
+use crate::steps::{Stage, StepState};
+use crate::tally::{add, DIS, INC, LEGAL, MOVE_PASS as TALLY_MOVE_PASS};
 use crate::turn::{
     kill_damage_against, move_dest_opt, TurnSpec, MOVE_DEST, MOVE_EXILE, NO_MOVE, N_OFFSETS,
     TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
@@ -256,6 +257,8 @@ impl DestCommit {
 pub struct Query {
     pub fate: Vec<Fate>,
     pub dest: Vec<DestCommit>,
+    /// Whether non-necromancer friends may exile (`true` for 47-slot models / human play / necro_kill).
+    pub allow_exile: bool,
 }
 
 impl Query {
@@ -263,6 +266,7 @@ impl Query {
         Query {
             fate: vec![Fate::Open; root.enemies.len()],
             dest: vec![DestCommit::Open; root.friends.len()],
+            allow_exile: true,
         }
     }
 }
@@ -343,10 +347,12 @@ fn need(e: Unit) -> u32 {
     u32::from(e.stats().defense)
 }
 
-/// True if friend `f` can be exiled under `q` (non-necromancer, not committed to stay/end on a hex).
+/// True if friend `f` can be exiled under `q` (`allow_exile`, non-necromancer, not committed to end on a hex).
 #[inline]
 fn can_exile_f(root: &Root, q: &Query, f: usize) -> bool {
-    !root.friends[f].unit.stats().necromancer && !matches!(q.dest[f], DestCommit::At(_))
+    q.allow_exile
+        && !root.friends[f].unit.stats().necromancer
+        && !matches!(q.dest[f], DestCommit::At(_))
 }
 
 /// Bitmask of friends committed to stay on their turn-start hex (permanently occupying it).
@@ -508,7 +514,7 @@ fn occ_view(root: &Root, q: &Query) -> OccView {
 
 fn occupancy_reject(root: &Root, q: &Query, targets: &[(usize, Mode)], o: &OccView) -> Option<Reason> {
     for (f, dst) in q.dest.iter().enumerate() {
-        if *dst == DestCommit::Exiled && root.friends[f].unit.stats().necromancer {
+        if *dst == DestCommit::Exiled && (!q.allow_exile || root.friends[f].unit.stats().necromancer) {
             return Some(Reason::MoverUnreachable(f));
         }
     }
@@ -2624,7 +2630,7 @@ fn disprove_layered(root: &Root, q: &Query) -> Option<Reason> {
         }
     }
     for (f, dst) in q.dest.iter().enumerate() {
-        if *dst == DestCommit::Exiled && root.friends[f].unit.stats().necromancer {
+        if *dst == DestCommit::Exiled && (!q.allow_exile || root.friends[f].unit.stats().necromancer) {
             return Some(Reason::MoverUnreachable(f));
         }
         let Some(c) = dst.at() else { continue };
@@ -2698,7 +2704,7 @@ pub fn decide(root: &Root, q: &Query) -> Verdict {
             }
         }
         for (f, dst) in q.dest.iter().enumerate() {
-            if *dst == DestCommit::Exiled && root.friends[f].unit.stats().necromancer {
+            if *dst == DestCommit::Exiled && (!q.allow_exile || root.friends[f].unit.stats().necromancer) {
                 return Verdict::Reject(Reason::MoverUnreachable(f));
             }
             let Some(c) = dst.at() else { continue };
@@ -2745,17 +2751,37 @@ pub fn decide(root: &Root, q: &Query) -> Verdict {
 
 /// The decisions of `spec` on the enemies `fated` and the friends `moved` (canonical cells) as a [`Query`].
 pub fn query_from(root: &Root, spec: &TurnSpec, fated: &[u8], moved: &[u8]) -> Query {
+    query_from_exile(root, spec, fated, moved, true)
+}
+
+/// [`query_from`] with explicit `allow_exile`.
+pub fn query_from_exile(
+    root: &Root,
+    spec: &TurnSpec,
+    fated: &[u8],
+    moved: &[u8],
+    allow_exile: bool,
+) -> Query {
     let mut q = Query::open(root);
+    q.allow_exile = allow_exile;
     query_fill(&mut q, root, spec, fated, moved);
     q
 }
 
 /// (2026-11-16) [`query_from`] into `q` (reset to open first; its vectors reused).
-fn query_into(q: &mut Query, root: &Root, spec: &TurnSpec, fated: &[u8], moved: &[u8]) {
+fn query_into(
+    q: &mut Query,
+    root: &Root,
+    spec: &TurnSpec,
+    fated: &[u8],
+    moved: &[u8],
+    allow_exile: bool,
+) {
     q.fate.clear();
     q.fate.resize(root.enemies.len(), Fate::Open);
     q.dest.clear();
     q.dest.resize(root.friends.len(), DestCommit::Open);
+    q.allow_exile = allow_exile;
     query_fill(q, root, spec, fated, moved);
 }
 
@@ -2862,12 +2888,28 @@ fn root_of(base: &MinionsState) -> std::rc::Rc<Root> {
 /// `base`. `Some(Ok((witness, actions)))`: a complete fates+moves declaration extending them and its attack-phase
 /// actions; `Some(Err(reason))`: no completion exists; `None`: undecided. The turn start's [`Root`] is kept per
 /// thread.
-pub fn check(base: &MinionsState, spec: &TurnSpec, fated: &[u8], moved: &[u8]) -> Option<Result<(TurnSpec, Vec<MinionsMove>), Reason>> {
+pub fn check(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    fated: &[u8],
+    moved: &[u8],
+) -> Option<Result<(TurnSpec, Vec<MinionsMove>), Reason>> {
+    check_exile(base, spec, fated, moved, true)
+}
+
+/// [`check`] with explicit `allow_exile`.
+pub fn check_exile(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    fated: &[u8],
+    moved: &[u8],
+    allow_exile: bool,
+) -> Option<Result<(TurnSpec, Vec<MinionsMove>), Reason>> {
     let root = root_of(base);
-    let q = query_from(&root, spec, fated, moved);
+    let q = query_from_exile(&root, spec, fated, moved, allow_exile);
     match decide(&root, &q) {
         Verdict::Accept(p) if !p.won => {
-            crate::tally::add(crate::tally::LEGAL + 0, 1);
+            add(LEGAL + 0, 1);
             debug_assert!({
                 let mut s = base.clone();
                 p.actions.iter().all(|mv| {
@@ -2884,15 +2926,15 @@ pub fn check(base: &MinionsState, spec: &TurnSpec, fated: &[u8], moved: &[u8]) -
             Some(Ok((w, actions)))
         }
         Verdict::Accept(_) => {
-            crate::tally::add(crate::tally::LEGAL + 3, 1);
+            add(LEGAL + 3, 1);
             None
         }
         Verdict::Reject(r) => {
-            crate::tally::add(crate::tally::LEGAL + 1, 1);
+            add(LEGAL + 1, 1);
             Some(Err(r))
         }
         Verdict::Undecided(_) => {
-            crate::tally::add(crate::tally::LEGAL + 2, 1);
+            add(LEGAL + 2, 1);
             None
         }
     }
@@ -2914,24 +2956,39 @@ pub static DIS_STATS: [std::sync::atomic::AtomicU64; crate::tally::DIS_N] = [con
 
 /// [`disprove`] on the decisions of `spec` on `fated` enemies and `moved` friends at the canonical turn start `base`.
 pub fn disprove_spec(base: &MinionsState, spec: &TurnSpec, fated: &[u8], moved: &[u8]) -> Option<Reason> {
+    disprove_spec_exile(base, spec, fated, moved, true)
+}
+
+/// [`disprove_spec`] with explicit `allow_exile`.
+pub fn disprove_spec_exile(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    fated: &[u8],
+    moved: &[u8],
+    allow_exile: bool,
+) -> Option<Reason> {
     let root = root_of(base);
     // (2026-11-16) the query's vectors reused per thread (two allocations per call before)
     thread_local! {
-        static Q: std::cell::RefCell<Option<Query>> = const { std::cell::RefCell::new(None) };
+        static Q: RefCell<Option<Query>> = const { RefCell::new(None) };
     }
-    let mut q = Q.with(|x| x.borrow_mut().take()).unwrap_or_else(|| Query { fate: Vec::new(), dest: Vec::new() });
-    query_into(&mut q, &root, spec, fated, moved);
+    let mut q = Q.with(|x| x.borrow_mut().take()).unwrap_or_else(|| Query {
+        fate: Vec::new(),
+        dest: Vec::new(),
+        allow_exile,
+    });
+    query_into(&mut q, &root, spec, fated, moved, allow_exile);
     let r = disprove(&root, &q);
     Q.with(|x| *x.borrow_mut() = Some(q));
-    crate::tally::add(crate::tally::DIS + 0, 1);
-    crate::tally::add(crate::tally::DIS + 1, u64::from(r.is_some()));
+    add(DIS + 0, 1);
+    add(DIS + 1, u64::from(r.is_some()));
     r
 }
 
-/// The node of a [`crate::steps::StepState`] (fates and moves decided so far) as a [`Query`].
-pub fn query_of(root: &Root, s: &crate::steps::StepState) -> Query {
-    use crate::steps::Stage;
+/// The node of a [`StepState`] (fates and moves decided so far) as a [`Query`].
+pub fn query_of(root: &Root, s: &StepState) -> Query {
     let mut q = Query::open(root);
+    q.allow_exile = s.allow_exile;
     let (nf, nm) = match s.stage {
         Stage::Fates => (s.idx, 0),
         Stage::Moves => (s.enemies.len(), s.idx),
