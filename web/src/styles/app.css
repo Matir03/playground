@@ -934,7 +934,7 @@ pre,
   flex: 0 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 2.5px;
+  gap: 4px;
 }
 
 .turn-card-shop-header {
@@ -945,17 +945,159 @@ pre,
   color: var(--text-muted);
 }
 
-.shop-buy-btn {
-  width: 50px;
-  padding: 0.14rem 0.36rem;
-  font-size: 0.76rem;
+.shop-token-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 4px 6px;
 }
 
-.shop-spawn-btn {
-  flex: 1;
-  justify-content: space-between;
-  padding: 0.14rem 0.46rem;
-  font-size: 0.76rem;
+.shop-token-cell {
+  grid-column: span 2;
+  min-width: 0;
+  user-select: none;
+}
+
+.shop-token-cell:nth-child(4) {
+  grid-column: 2 / span 2;
+}
+
+.shop-token-cell:nth-child(5) {
+  grid-column: 4 / span 2;
+}
+
+.shop-token-btn {
+  position: relative;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  padding: 3px 3px 2px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    transform 100ms ease,
+    opacity 120ms ease;
+}
+
+.shop-token-btn:hover:not(.shop-token--unaffordable) {
+  background: rgba(255, 255, 255, 0.065);
+  border-color: rgba(252, 211, 77, 0.45);
+  transform: translateY(-1px);
+}
+
+.shop-token-btn:active:not(.shop-token--unaffordable) {
+  transform: translateY(0);
+}
+
+.shop-token-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.shop-token-btn.shop-token--staged {
+  border-color: rgba(74, 222, 128, 0.45);
+}
+
+.shop-token-btn.shop-token--unaffordable {
+  opacity: 0.46;
+  cursor: not-allowed;
+}
+
+.shop-token-btn.shop-token--unbuyable {
+  cursor: context-menu;
+}
+
+.shop-token-btn.shop-token--unbuyable:hover {
+  opacity: 0.64;
+  border-color: rgba(74, 222, 128, 0.5);
+}
+
+.shop-token-visual {
+  position: relative;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.shop-token-svg {
+  display: block;
+  width: min(100%, 70px);
+  height: auto;
+  overflow: visible;
+}
+
+.shop-token-cost {
+  position: absolute;
+  top: 0;
+  left: 1px;
+  padding: 0 3px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 0.62rem;
+  font-weight: 700;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  background: rgba(15, 20, 28, 0.85);
+  color: #94a3b8;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  pointer-events: none;
+}
+
+.shop-token-cost--ok {
+  color: #fcd34d;
+  border-color: rgba(252, 211, 77, 0.48);
+  background: rgba(24, 20, 10, 0.88);
+}
+
+.shop-token-staged {
+  position: absolute;
+  top: 0;
+  right: 1px;
+  padding: 0 3.5px;
+  font-size: 0.6rem;
+  line-height: 1.35;
+  pointer-events: none;
+}
+
+.shop-token-held {
+  position: absolute;
+  bottom: 0;
+  right: 1px;
+  padding: 0 3px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 0.6rem;
+  font-weight: 700;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  background: rgba(15, 20, 28, 0.84);
+  color: #cbd5e1;
+  border: 1px solid rgba(148, 163, 184, 0.32);
+  pointer-events: none;
+}
+
+.shop-token-name {
+  font-size: 0.66rem;
+  font-weight: 600;
+  line-height: 1.15;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.shop-token-btn:hover:not(.shop-token--unaffordable) .shop-token-name {
+  color: var(--text);
 }
 
 .turn-card-breakdown {
@@ -1506,10 +1648,6 @@ pre,
   border-color: var(--border);
 }
 
-.shop-row {
-  user-select: none;
-}
-
 .shop-staged-pill {
   display: inline-flex;
   align-items: center;
@@ -1665,10 +1803,20 @@ pre,
     padding: 0.34rem 0.5rem;
   }
 
-  .shop-buy-btn,
-  .shop-spawn-btn {
-    padding: 0.1rem 0.36rem;
-    font-size: 0.73rem;
+  .shop-token-grid {
+    gap: 3px 5px;
+  }
+
+  .shop-token-btn {
+    padding: 2px 2px 1px;
+  }
+
+  .shop-token-svg {
+    width: min(100%, 62px);
+  }
+
+  .shop-token-name {
+    font-size: 0.62rem;
   }
 }
 

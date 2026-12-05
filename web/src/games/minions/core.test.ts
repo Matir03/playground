@@ -90,6 +90,7 @@ import { diffPositions } from "./diff";
 import { marksOf, parseTurnBreakdown, stripLabelSuffix, varCellOf } from "./turnLabels";
 import { BUYABLE, SIDE_FILL, SIDE_NAME, UNITS, UNIT_BY_CH } from "./units";
 import { cellName, moveLabel, newHistory, push, pushAt } from "./history";
+import { computeCornerReinforcementsLayout } from "./TurnBoard";
 import { DEFAULT_N, N, CELLS, GRAVEYARDS_TO_WIN } from "./size";
 import type { GameState } from "../../gen/playground/game/game_pb";
 
@@ -2383,4 +2384,203 @@ test("openingGoldFromBidResponse and formatOpeningGold across fixed, even, HvE a
     }),
   );
   assert.equal(eveDualFmt.text, "EvE Bid: A B +$4.1 · B B +$2.9 (avg 3.5) → B +$4 · Y=A");
+});
+
+// ── corner reinforcements geometry ──────────────────────────────────────────
+
+/** Exact point-to-segment Euclidean distance. */
+function pointToSegDist(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  const t = len2 > 0 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2)) : 0;
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+
+/** Exact segment-to-segment intersection test (handles proper + touching intersections). */
+function segsIntersect(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  dx: number,
+  dy: number,
+): boolean {
+  const cross = (px: number, py: number, qx: number, qy: number, rx: number, ry: number) =>
+    (qx - px) * (ry - py) - (qy - py) * (rx - px);
+  const onSeg = (px: number, py: number, qx: number, qy: number, rx: number, ry: number) =>
+    Math.min(px, rx) - 1e-9 <= qx &&
+    qx <= Math.max(px, rx) + 1e-9 &&
+    Math.min(py, ry) - 1e-9 <= qy &&
+    qy <= Math.max(py, ry) + 1e-9;
+  const d1 = cross(cx, cy, dx, dy, ax, ay);
+  const d2 = cross(cx, cy, dx, dy, bx, by);
+  const d3 = cross(ax, ay, bx, by, cx, cy);
+  const d4 = cross(ax, ay, bx, by, dx, dy);
+  if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))) return true;
+  if (Math.abs(d1) < 1e-9 && onSeg(cx, cy, ax, ay, dx, dy)) return true;
+  if (Math.abs(d2) < 1e-9 && onSeg(cx, cy, bx, by, dx, dy)) return true;
+  if (Math.abs(d3) < 1e-9 && onSeg(ax, ay, cx, cy, bx, by)) return true;
+  if (Math.abs(d4) < 1e-9 && onSeg(ax, ay, dx, dy, bx, by)) return true;
+  return false;
+}
+
+/** Exact Euclidean distance between two convex polygons (0 if overlapping/touching). */
+function polyToPolyDist(a: readonly [number, number][], b: readonly [number, number][]): number {
+  const pointInConvex = (pt: readonly [number, number], poly: readonly [number, number][]) => {
+    let pos = 0;
+    let neg = 0;
+    for (let i = 0; i < poly.length; i++) {
+      const [x1, y1] = poly[i];
+      const [x2, y2] = poly[(i + 1) % poly.length];
+      const c = (x2 - x1) * (pt[1] - y1) - (y2 - y1) * (pt[0] - x1);
+      if (c > 1e-9) pos++;
+      else if (c < -1e-9) neg++;
+      if (pos > 0 && neg > 0) return false;
+    }
+    return true;
+  };
+  for (const pt of a) if (pointInConvex(pt, b)) return 0;
+  for (const pt of b) if (pointInConvex(pt, a)) return 0;
+  let best = Infinity;
+  for (let i = 0; i < a.length; i++) {
+    const [ax, ay] = a[i];
+    const [bx, by] = a[(i + 1) % a.length];
+    for (let j = 0; j < b.length; j++) {
+      const [cx, cy] = b[j];
+      const [dx, dy] = b[(j + 1) % b.length];
+      if (segsIntersect(ax, ay, bx, by, cx, cy, dx, dy)) return 0;
+      best = Math.min(
+        best,
+        pointToSegDist(ax, ay, cx, cy, dx, dy),
+        pointToSegDist(bx, by, cx, cy, dx, dy),
+        pointToSegDist(cx, cy, ax, ay, bx, by),
+        pointToSegDist(dx, dy, ax, ay, bx, by),
+      );
+    }
+  }
+  return best;
+}
+
+test("corner reinforcements layout: zero hex overlap, viewBox bounds, and side mapping for 7x7 & 10x10", () => {
+  const fullCounts: readonly [readonly number[], readonly number[]] = [
+    [1, 2, 3, 4, 5],
+    [5, 4, 3, 2, 1],
+  ];
+
+  for (const n of [7, 10] as const) {
+    const spec = getBoardSpec(n);
+    const baseHexPts: [number, number][] = spec.hexPoints.split(" ").map((pair) => {
+      const [x, y] = pair.split(",").map(Number);
+      return [x, y];
+    });
+    assert.equal(baseHexPts.length, 6);
+
+    for (const flipped of [false, true]) {
+      const layout = computeCornerReinforcementsLayout(spec, flipped, fullCounts);
+      const { metrics, corners } = layout;
+      const [tl, br] = corners;
+
+      // Side assignment: TL = Blue (normal) / Yellow (flipped); BR = Yellow (normal) / Blue (flipped).
+      assert.equal(tl.corner, "tl");
+      assert.equal(br.corner, "br");
+      assert.equal(tl.side, flipped ? 0 : 1);
+      assert.equal(br.side, flipped ? 1 : 0);
+
+      // 3 + 2 triangle packing across all 5 buyable unit types.
+      for (const group of corners) {
+        assert.equal(group.chips.length, 5);
+        assert.equal(group.chips.filter((c) => c.row === 0).length, 3);
+        assert.equal(group.chips.filter((c) => c.row === 1).length, 2);
+      }
+
+      // Build all n^2 hex polygons in rendered SVG coordinates.
+      const hexPolys: [number, number][][] = [];
+      for (let i = 0; i < spec.cells; i++) {
+        const hx = flipped ? spec.svgW - spec.px(i) : spec.px(i);
+        const hy = flipped ? spec.svgH - spec.py(i) : spec.py(i);
+        hexPolys.push(baseHexPts.map(([dx, dy]) => [hx + dx, hy + dy]));
+      }
+
+      // Verify every chip stays strictly inside viewBox (with pad margin), never overlaps another chip,
+      // and maintains positive geometric clearance against every hex polygon.
+      const allChips = [...tl.chips, ...br.chips];
+      let worstClearance = Infinity;
+      for (let a = 0; a < allChips.length; a++) {
+        const c = allChips[a];
+        assert.ok(c.x >= metrics.pad - 1e-6, `n=${n} flipped=${flipped} chip left >= pad`);
+        assert.ok(c.x + c.width <= spec.svgW - metrics.pad + 1e-6, `n=${n} flipped=${flipped} chip right <= svgW - pad`);
+        assert.ok(c.y >= metrics.pad - 1e-6, `n=${n} flipped=${flipped} chip top >= pad`);
+        assert.ok(c.y + c.height <= spec.svgH - metrics.pad + 1e-6, `n=${n} flipped=${flipped} chip bottom <= svgH - pad`);
+
+        for (let b = a + 1; b < allChips.length; b++) {
+          const o = allChips[b];
+          const separated =
+            c.x + c.width <= o.x + 1e-6 ||
+            o.x + o.width <= c.x + 1e-6 ||
+            c.y + c.height <= o.y + 1e-6 ||
+            o.y + o.height <= c.y + 1e-6;
+          assert.ok(separated, `n=${n} chips ${a} and ${b} must not overlap`);
+        }
+
+        const rectPoly: [number, number][] = [
+          [c.x, c.y],
+          [c.x + c.width, c.y],
+          [c.x + c.width, c.y + c.height],
+          [c.x, c.y + c.height],
+        ];
+        for (const hexPoly of hexPolys) {
+          const dist = polyToPolyDist(rectPoly, hexPoly);
+          if (dist < worstClearance) worstClearance = dist;
+        }
+      }
+
+      const expectedMinClearance = n === 7 ? 11.0 : 18.0;
+      assert.ok(
+        worstClearance >= expectedMinClearance,
+        `n=${n} flipped=${flipped}: expected clearance >= ${expectedMinClearance}, got ${worstClearance.toFixed(2)}`,
+      );
+
+      // Verify headers also stay inside viewBox and clear of every hex polygon (conservative 120 / 160 SVG unit header span).
+      const hdrSpan = n === 7 ? 120 : 165;
+      for (const group of corners) {
+        const { header } = group;
+        const hx0 = header.anchor === "start" ? header.x : header.x - hdrSpan;
+        const hx1 = header.anchor === "start" ? header.x + hdrSpan : header.x;
+        assert.ok(header.y >= metrics.pad - 1e-6 && header.y + header.height <= spec.svgH - metrics.pad + 1e-6);
+        const hdrPoly: [number, number][] = [
+          [hx0, header.y],
+          [hx1, header.y],
+          [hx1, header.y + header.height],
+          [hx0, header.y + header.height],
+        ];
+        for (const hexPoly of hexPolys) {
+          const dist = polyToPolyDist(hdrPoly, hexPoly);
+          assert.ok(dist > 10, `n=${n} ${group.corner} header must clear hexes (got ${dist.toFixed(2)})`);
+        }
+      }
+    }
+
+    // Verify partial counts (0..4 items) keep BR right-aligned and skip zero-count units.
+    const partial = computeCornerReinforcementsLayout(spec, false, [
+      [0, 2, 0, 1, 0], // Yellow (BR): Skeleton ×2, Warg ×1
+      [0, 0, 0, 0, 0], // Blue (TL): empty
+    ]);
+    assert.equal(partial.corners[0].chips.length, 0);
+    assert.equal(partial.corners[1].chips.length, 2);
+    assert.deepEqual(
+      partial.corners[1].chips.map((c) => [c.unit, c.count]),
+      [
+        [K, 2],
+        [W, 1],
+      ],
+    );
+    const lastBr = partial.corners[1].chips[1];
+    assert.ok(
+      Math.abs(lastBr.x + lastBr.width - (spec.svgW - partial.metrics.pad)) < 1e-6,
+      `n=${n} BR partial row flush right`,
+    );
+  }
 });

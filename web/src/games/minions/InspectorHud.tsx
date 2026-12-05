@@ -1340,12 +1340,12 @@ const HOW_TO_USE_SECTIONS: ReadonlyArray<{
       {
         label: "Buy & spawn",
         detail:
-          "Click $cost to buy into reinforcements, or drag a shop row directly onto a green spawn hex to buy and place in one gesture. Purchases and spawns stage until End turn.",
+          "Click a shop token to buy into reinforcements, or drag it onto a green spawn hex to buy and place in one gesture. Click or drag a reinforcement chip in the board corners to spawn held units. Purchases and spawns stage until End turn.",
       },
       {
         label: "Quick undo",
         detail:
-          "Right-click any unit that moved, attacked, or spawned this turn to undo its action. Right-click a shop row to unbuy a staged purchase. Ctrl/⌘+Z and Ctrl/⌘+Y undo/redo sequentially.",
+          "Right-click any unit that moved, attacked, or spawned this turn to undo its action. Right-click a shop token or staged corner reinforcement to unbuy a staged purchase. Ctrl/⌘+Z and Ctrl/⌘+Y undo/redo sequentially.",
       },
     ],
   },
@@ -1355,7 +1355,7 @@ const HOW_TO_USE_SECTIONS: ReadonlyArray<{
       {
         label: "Hover to inspect",
         detail:
-          "Hover any board hex or shop row to inspect unit stats, keywords, threats, and spawn zones in the middle panel without shifting the layout.",
+          "Hover any board hex, shop token, or board corner reinforcement to inspect unit stats, keywords, threats, and spawn zones in the middle panel without shifting the layout.",
       },
       {
         label: "Alt+click to pin",

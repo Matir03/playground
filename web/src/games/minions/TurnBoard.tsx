@@ -32,6 +32,7 @@ import {
   canAttackPiece,
   damageOf,
   decodeBoard,
+  encodeCell,
   getBoardSpec,
   hasAttacked,
   hasMoved,
@@ -48,7 +49,7 @@ import { diffPositions, type PositionDiff } from "./diff";
 import { EconomyHud, UnitInspectorCard, VariantBadge } from "./InspectorHud";
 import { marksOf, type Marks } from "./turnLabels";
 import { HexStatsOverlay, UnitGlyph, roundedHexPath } from "./unitArt";
-import { SIDE_FILL, SIDE_NAME, UNITS } from "./units";
+import { BUYABLE, SIDE_FILL, SIDE_NAME, UNITS } from "./units";
 
 /** Backwards compatibility: `marksOf` / `Marks` used to live here. */
 export { marksOf, type Marks } from "./turnLabels";
@@ -579,6 +580,231 @@ const heatFill = (v: number) => {
   return `hsla(${(1 - t) * 210 + t * 20}, 90%, 55%, ${0.12 + 0.5 * t})`;
 };
 
+// ── On-board corner reinforcements layout ───────────────────────────────────
+
+export interface CornerReinfMetrics {
+  pad: number;
+  hdrH: number;
+  hdrGap: number;
+  itemW: number;
+  itemH: number;
+  gapX: number;
+  gapY: number;
+  tokenR: number;
+  rx: number;
+  countFont: number;
+  countX: number;
+  hdrFont: number;
+  dotR: number;
+}
+
+export interface CornerReinfChipLayout {
+  unit: number;
+  slot: number;
+  count: number;
+  row: 0 | 1;
+  col: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface CornerReinfGroupLayout {
+  corner: "tl" | "br";
+  side: 0 | 1;
+  header: {
+    x: number;
+    y: number;
+    height: number;
+    midY: number;
+    dotX: number;
+    textX: number;
+    anchor: "start" | "end";
+  };
+  emptyPos: {
+    x: number;
+    y: number;
+    anchor: "start" | "end";
+  };
+  chips: CornerReinfChipLayout[];
+}
+
+export interface CornerReinforcementsLayout {
+  metrics: CornerReinfMetrics;
+  corners: [CornerReinfGroupLayout, CornerReinfGroupLayout];
+}
+
+/** Board-size-scaled chip & header metrics for the two empty triangular corners
+ *  of the tilted hex board (zero overlap against all hex polygons on both 7×7 and 10×10). */
+export function cornerReinforcementMetrics(n: BoardSize): CornerReinfMetrics {
+  if (n === 10) {
+    return {
+      pad: 8,
+      hdrH: 13,
+      hdrGap: 4,
+      itemW: 58,
+      itemH: 32,
+      gapX: 5,
+      gapY: 5,
+      tokenR: 16.5,
+      rx: 7,
+      countFont: 11.5,
+      countX: 33.5,
+      hdrFont: 8.5,
+      dotR: 3.0,
+    };
+  }
+  return {
+    pad: 6,
+    hdrH: 10,
+    hdrGap: 3,
+    itemW: 41,
+    itemH: 22,
+    gapX: 3.5,
+    gapY: 3.5,
+    tokenR: 12.2,
+    rx: 5,
+    countFont: 8.5,
+    countX: 24.5,
+    hdrFont: 7.0,
+    dotR: 2.5,
+  };
+}
+
+/** Pure 3 + 2 right-triangle packing layout for both sides' corner reinforcements.
+ *  TL renders Blue (normal) / Yellow (flipped); BR renders Yellow (normal) / Blue (flipped). */
+export function computeCornerReinforcementsLayout(
+  spec: BoardSpec,
+  flipped: boolean,
+  reinforcements: readonly [readonly number[], readonly number[]],
+): CornerReinforcementsLayout {
+  const m = cornerReinforcementMetrics(spec.n);
+  const { pad, hdrH, hdrGap, itemW, itemH, gapX, gapY } = m;
+  const xRight = spec.svgW - pad;
+
+  const buildCorner = (corner: "tl" | "br"): CornerReinfGroupLayout => {
+    const side: 0 | 1 = corner === "tl" ? (flipped ? 0 : 1) : flipped ? 1 : 0;
+    const counts = reinforcements[side];
+    const present: { unit: number; slot: number; count: number }[] = [];
+    for (let slot = 0; slot < BUYABLE.length; slot++) {
+      const count = counts[slot] ?? 0;
+      if (count > 0) present.push({ unit: BUYABLE[slot], slot, count });
+    }
+
+    const row0Items = present.slice(0, 3);
+    const row1Items = present.slice(3, 5);
+    const chips: CornerReinfChipLayout[] = [];
+
+    if (corner === "tl") {
+      const hdrY = pad;
+      const midY = hdrY + hdrH / 2;
+      const row0Y = pad + hdrH + hdrGap;
+      const row1Y = row0Y + itemH + gapY;
+
+      row0Items.forEach((it, col) => {
+        chips.push({
+          unit: it.unit,
+          slot: it.slot,
+          count: it.count,
+          row: 0,
+          col,
+          x: pad + col * (itemW + gapX),
+          y: row0Y,
+          width: itemW,
+          height: itemH,
+        });
+      });
+      row1Items.forEach((it, col) => {
+        chips.push({
+          unit: it.unit,
+          slot: it.slot,
+          count: it.count,
+          row: 1,
+          col,
+          x: pad + col * (itemW + gapX),
+          y: row1Y,
+          width: itemW,
+          height: itemH,
+        });
+      });
+
+      return {
+        corner,
+        side,
+        header: {
+          x: pad,
+          y: hdrY,
+          height: hdrH,
+          midY,
+          dotX: pad + 3.2,
+          textX: pad + 8,
+          anchor: "start",
+        },
+        emptyPos: {
+          x: pad,
+          y: row0Y + itemH / 2,
+          anchor: "start",
+        },
+        chips,
+      };
+    }
+
+    // Bottom-right ("br"): right-aligned L→R, header fixed along bottom edge.
+    const hdrY = spec.svgH - pad - hdrH;
+    const midY = hdrY + hdrH / 2;
+    const row0Y = hdrY - hdrGap - itemH;
+    const row1Y = row0Y - gapY - itemH;
+
+    const placeRightAligned = (items: typeof present, row: 0 | 1, y: number) => {
+      if (items.length === 0) return;
+      const rowW = items.length * itemW + (items.length - 1) * gapX;
+      const startX = xRight - rowW;
+      items.forEach((it, col) => {
+        chips.push({
+          unit: it.unit,
+          slot: it.slot,
+          count: it.count,
+          row,
+          col,
+          x: startX + col * (itemW + gapX),
+          y,
+          width: itemW,
+          height: itemH,
+        });
+      });
+    };
+
+    placeRightAligned(row0Items, 0, row0Y);
+    placeRightAligned(row1Items, 1, row1Y);
+
+    return {
+      corner,
+      side,
+      header: {
+        x: xRight,
+        y: hdrY,
+        height: hdrH,
+        midY,
+        dotX: xRight - 3.2,
+        textX: xRight - 8,
+        anchor: "end",
+      },
+      emptyPos: {
+        x: xRight,
+        y: row0Y + itemH / 2,
+        anchor: "end",
+      },
+      chips,
+    };
+  };
+
+  return {
+    metrics: m,
+    corners: [buildCorner("tl"), buildCorner("br")],
+  };
+}
+
 // ── HexBoard (unified board SVG shared by live BoardView & TurnBoard) ───────
 
 export interface HexBoardProps {
@@ -644,6 +870,22 @@ export interface HexBoardProps {
   onContextMenuCell?: (i: number, e: ReactMouseEvent<SVGPolygonElement>) => void;
   /** Optional ref to the root `<svg>` (for pointer-to-SVG projection during drag). */
   svgRef?: MutableRefObject<SVGSVGElement | null>;
+  /** Render each side's reinforcements as `<unit-token> ×n` chips in the two empty corners (default true). */
+  showReinforcements?: boolean;
+  /** Currently selected reinforcement unit to spawn (illuminates emerald ring on active side's chip). */
+  spawnUnit?: number | null;
+  /** Whether active-side reinforcement chips can be clicked/dragged to spawn. */
+  canSpawnReinforcements?: boolean;
+  /** Staged buy counts per unit for the active side (shows `+k` badge and enables right-click unbuy). */
+  stagedBuyCounts?: ReadonlyMap<number, number>;
+  /** Click on an active-side reinforcement chip (toggles spawn selection). */
+  onClickReinforcement?: (u: number) => void;
+  /** Pointer-down on an active-side reinforcement chip (starts drag-to-spawn). */
+  onPointerDownReinforcement?: (u: number, e: ReactPointerEvent<SVGGElement>) => void;
+  /** Right-click on a staged active-side reinforcement chip (unbuys staged purchase). */
+  onContextMenuReinforcement?: (u: number, e: ReactMouseEvent<SVGGElement>) => void;
+  /** Hover over any corner reinforcement chip (null on leave). */
+  onHoverReinforcement?: (info: { unit: number; side: number } | null) => void;
 }
 
 /** Single shared Minions hex board SVG used by both the live game board
@@ -690,6 +932,14 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
     onPointerDownCell,
     onContextMenuCell,
     svgRef,
+    showReinforcements = true,
+    spawnUnit = null,
+    canSpawnReinforcements = false,
+    stagedBuyCounts,
+    onClickReinforcement,
+    onPointerDownReinforcement,
+    onContextMenuReinforcement,
+    onHoverReinforcement,
   } = p;
 
   const spec = d.spec;
@@ -992,6 +1242,236 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
     [spec, d.cells, hlMarks, heads, cx, cy],
   );
 
+  // Corner reinforcements layer rendered in the two empty triangles of the tilted hex board
+  // (after hlLayer and strictly before extraOverlay & gameOver so drag ghosts float cleanly above).
+  const reinforcementsLayer = useMemo(() => {
+    if (!showReinforcements) return null;
+    const isLive = variant === "live";
+    const isTurn0 = d.turn === 0;
+    const layout = computeCornerReinforcementsLayout(spec, flipped, d.reinforcements);
+    const { metrics, corners } = layout;
+    const badgeH = d.n === 10 ? 11.5 : 8.5;
+    const badgeFont = d.n === 10 ? 8.0 : 6.0;
+
+    return (
+      <g className="board-reinforcements-layer" pointerEvents={gameOver ? "none" : undefined}>
+        {corners.map((group) => {
+          const { corner, side, header, emptyPos, chips } = group;
+          const isEmpty = chips.length === 0;
+          if (!isLive && isEmpty) return null;
+          const isActiveSide = d.winner === 0 && side === d.side;
+          const headerText = `${SIDE_NAME[side]} · Reinforcements${isLive && isActiveSide && isTurn0 ? " · t0" : ""}`;
+          const headerOpacity = isEmpty ? 0.48 : isActiveSide ? 0.92 : 0.72;
+
+          return (
+            <g key={`reinf-${corner}`} data-reinf-corner={corner} data-reinf-group-side={side}>
+              <g pointerEvents="none" opacity={headerOpacity}>
+                <circle
+                  cx={header.dotX}
+                  cy={header.midY}
+                  r={metrics.dotR}
+                  fill={SIDE_FILL[side]}
+                  stroke="#0f141c"
+                  strokeWidth={0.75}
+                />
+                <text
+                  x={header.textX}
+                  y={header.midY}
+                  dy="0.35em"
+                  textAnchor={header.anchor}
+                  fontSize={metrics.hdrFont}
+                  fontWeight={700}
+                  fill={isActiveSide ? "#e5e7eb" : "#94a3b8"}
+                  letterSpacing="0.03em"
+                >
+                  {headerText}
+                </text>
+              </g>
+              {isEmpty ? (
+                <text
+                  x={emptyPos.x}
+                  y={emptyPos.y}
+                  dy="0.35em"
+                  textAnchor={emptyPos.anchor}
+                  fontSize={metrics.countFont}
+                  fill="#94a3b8"
+                  opacity={0.38}
+                  pointerEvents="none"
+                >
+                  none
+                </text>
+              ) : (
+                chips.map((chip) => {
+                  const u = chip.unit;
+                  const held = chip.count;
+                  const def = UNITS[u];
+                  const stagedBuys = isActiveSide ? (stagedBuyCounts?.get(u) ?? 0) : 0;
+                  const canSpawnChip = isLive && isActiveSide && canSpawnReinforcements && held > 0;
+                  const canUnbuyChip = isLive && isActiveSide && stagedBuys > 0 && !!onContextMenuReinforcement;
+                  const isSelected = isLive && isActiveSide && spawnUnit === u;
+
+                  const chipFill = isSelected
+                    ? "rgba(124,252,154,0.18)"
+                    : canSpawnChip
+                      ? "rgba(22,27,36,0.92)"
+                      : isLive && isActiveSide && isTurn0
+                        ? "rgba(22,27,36,0.82)"
+                        : "rgba(22,27,36,0.78)";
+                  const chipStroke = isSelected
+                    ? BOARD_COLORS.spawn
+                    : canSpawnChip
+                      ? side === 0
+                        ? "rgba(234,179,8,0.62)"
+                        : "rgba(59,130,246,0.68)"
+                      : isLive && isActiveSide && isTurn0
+                        ? side === 0
+                          ? "rgba(234,179,8,0.34)"
+                          : "rgba(59,130,246,0.38)"
+                        : "rgba(148,163,184,0.32)";
+                  const chipStrokeWidth = isSelected ? 2 : canSpawnChip ? 1.15 : 0.9;
+                  const chipOpacity = isSelected || canSpawnChip ? 1 : isLive && isActiveSide && isTurn0 ? 0.72 : 0.82;
+                  const cursor =
+                    isSelected || canSpawnChip
+                      ? "grab"
+                      : isLive && isActiveSide && isTurn0
+                        ? canUnbuyChip
+                          ? "context-menu"
+                          : "default"
+                        : interactive && onHoverReinforcement
+                          ? "help"
+                          : "default";
+
+                  const titleText = canSpawnChip
+                    ? `${SIDE_NAME[side]} ${def.name} ×${held} — click to select or drag onto a green spawn hex${canUnbuyChip ? ` · right-click to unbuy (${stagedBuys} staged)` : ""}`
+                    : canUnbuyChip
+                      ? `${SIDE_NAME[side]} ${def.name} ×${held} — right-click to unbuy (${stagedBuys} staged)`
+                      : isLive && isActiveSide && isTurn0
+                        ? `${SIDE_NAME[side]} ${def.name} ×${held} (spawning unlocks on turn 1)`
+                        : `${SIDE_NAME[side]} ${def.name} ×${held} in reinforcements`;
+
+                  const stagedLabel = stagedBuys > 0 ? `+${stagedBuys}` : "";
+                  const badgeW =
+                    stagedBuys > 0
+                      ? Math.max(d.n === 10 ? 16 : 12, stagedLabel.length * (d.n === 10 ? 5.6 : 4.2) + (d.n === 10 ? 5 : 4))
+                      : 0;
+
+                  return (
+                    <g
+                      key={`rc-${side}-${u}`}
+                      transform={`translate(${chip.x.toFixed(1)},${chip.y.toFixed(1)})`}
+                      opacity={chipOpacity}
+                      data-reinf-side={side}
+                      data-reinf-unit={u}
+                      data-spawn-unit={isActiveSide ? u : undefined}
+                      role={isLive && isActiveSide ? "button" : undefined}
+                      aria-pressed={isLive && isActiveSide ? isSelected : undefined}
+                      aria-label={`${SIDE_NAME[side]} ${def.name} ×${held}`}
+                      style={{ cursor, userSelect: "none" }}
+                      onMouseEnter={
+                        interactive
+                          ? () => {
+                              onHoverCell?.(null);
+                              onHoverReinforcement?.({ unit: u, side });
+                            }
+                          : undefined
+                      }
+                      onMouseLeave={
+                        interactive && onHoverReinforcement ? () => onHoverReinforcement(null) : undefined
+                      }
+                      onPointerDown={
+                        canSpawnChip && onPointerDownReinforcement
+                          ? (e) => onPointerDownReinforcement(u, e)
+                          : undefined
+                      }
+                      onClick={canSpawnChip && onClickReinforcement ? () => onClickReinforcement(u) : undefined}
+                      onContextMenu={
+                        canUnbuyChip && onContextMenuReinforcement
+                          ? (e) => {
+                              e.preventDefault();
+                              onContextMenuReinforcement(u, e);
+                            }
+                          : undefined
+                      }
+                    >
+                      <title>{titleText}</title>
+                      <rect
+                        width={chip.width}
+                        height={chip.height}
+                        rx={metrics.rx}
+                        fill={chipFill}
+                        stroke={chipStroke}
+                        strokeWidth={chipStrokeWidth}
+                      />
+                      <g transform={`translate(${metrics.tokenR},${chip.height / 2})`} pointerEvents="none">
+                        <Piece cell={encodeCell(side, u)} pstate={0} showStats={false} r={metrics.tokenR} />
+                      </g>
+                      <text
+                        x={metrics.countX}
+                        y={chip.height / 2}
+                        dy="0.35em"
+                        textAnchor="start"
+                        fontSize={metrics.countFont}
+                        fontWeight={700}
+                        fill="#f1f5f9"
+                        style={{ fontVariantNumeric: "tabular-nums" }}
+                        pointerEvents="none"
+                      >
+                        ×{held}
+                      </text>
+                      {stagedBuys > 0 && (
+                        <g
+                          transform={`translate(${(chip.width - badgeW + 1).toFixed(1)},${(d.n === 10 ? -3.0 : -2.5).toFixed(1)})`}
+                          pointerEvents="none"
+                        >
+                          <rect
+                            width={badgeW}
+                            height={badgeH}
+                            rx={badgeH / 2}
+                            fill="#064e3b"
+                            stroke="#4ade80"
+                            strokeWidth={0.8}
+                          />
+                          <text
+                            x={badgeW / 2}
+                            y={badgeH / 2}
+                            dy="0.35em"
+                            textAnchor="middle"
+                            fontSize={badgeFont}
+                            fontWeight={800}
+                            fill="#86efac"
+                            style={{ fontVariantNumeric: "tabular-nums" }}
+                          >
+                            {stagedLabel}
+                          </text>
+                        </g>
+                      )}
+                    </g>
+                  );
+                })
+              )}
+            </g>
+          );
+        })}
+      </g>
+    );
+  }, [
+    showReinforcements,
+    variant,
+    d,
+    spec,
+    flipped,
+    gameOver,
+    stagedBuyCounts,
+    canSpawnReinforcements,
+    spawnUnit,
+    interactive,
+    onHoverCell,
+    onHoverReinforcement,
+    onPointerDownReinforcement,
+    onClickReinforcement,
+    onContextMenuReinforcement,
+  ]);
+
   // Transparent top hit layer so hovering/clicking over pieces or arrows never flickers.
   const hit = useMemo(
     () => (
@@ -1053,7 +1533,14 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
       role="img"
       aria-label={`${d.n}×${d.n} Minions position, turn ${d.turn}, ${d.side === 0 ? "yellow" : "blue"} to move${flipped ? ", flipped" : ""}`}
       style={svgStyle}
-      onMouseLeave={interactive && onHoverCell ? () => onHoverCell(null) : undefined}
+      onMouseLeave={
+        interactive && (onHoverCell || onHoverReinforcement)
+          ? () => {
+              onHoverCell?.(null);
+              onHoverReinforcement?.(null);
+            }
+          : undefined
+      }
     >
       <defs>
         {(Object.keys(HEAD_COLOR) as HeadKind[]).map((k) => (
@@ -1068,6 +1555,7 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
       {diffLayer}
       {marksLayer}
       {hlLayer}
+      {reinforcementsLayer}
       {extraOverlay}
       {inspected !== null && (
         <polygon
@@ -1138,6 +1626,8 @@ export interface TurnBoardProps {
   showHud?: boolean;
   /** Coords / Diff / Threats / Stats toggles (default `!compact`). */
   showControls?: boolean;
+  /** Show corner reinforcements on the board (default `!compact`). */
+  showReinforcements?: boolean;
   /** Called with the hovered or pinned cell (null when none). */
   onInspectCell?: (cell: number | null) => void;
 }
@@ -1164,6 +1654,7 @@ export const TurnBoard = memo(function TurnBoard(props: TurnBoardProps) {
   } = props;
   const showHud = props.showHud ?? !compact;
   const showControls = props.showControls ?? !compact;
+  const showReinforcements = props.showReinforcements ?? !compact;
 
   const { board: d, error } = useMemo(() => decodePos(pos), [pos]);
   const prev = useMemo(() => decodePos(prevPos).board, [prevPos]);
@@ -1196,10 +1687,12 @@ export const TurnBoard = memo(function TurnBoard(props: TurnBoardProps) {
 
   const [hovered, setHovered] = useState<number | null>(null);
   const [pinned, setPinned] = useState<number | null>(null);
+  const [hoveredReinf, setHoveredReinf] = useState<{ unit: number; side: number } | null>(null);
   // A new board size invalidates any cell index we hold.
   useEffect(() => {
     setHovered(null);
     setPinned(null);
+    setHoveredReinf(null);
   }, [n]);
   const active = interactive && d ? pinned ?? hovered : null;
 
@@ -1312,8 +1805,10 @@ export const TurnBoard = memo(function TurnBoard(props: TurnBoardProps) {
         inspected={active}
         pinned={pinned !== null}
         interactive={interactive}
+        showReinforcements={showReinforcements}
         onHoverCell={interactive ? setHovered : undefined}
         onClickCell={interactive ? clickCell : undefined}
+        onHoverReinforcement={interactive ? setHoveredReinf : undefined}
       />
 
       {showHud && summary ? (
@@ -1325,8 +1820,14 @@ export const TurnBoard = memo(function TurnBoard(props: TurnBoardProps) {
         </div>
       )}
 
-      {interactive && !hideInspector && active !== null && (
-        <UnitInspectorCard board={d} cell={active} pinned={pinned !== null} onUnpin={() => setPinned(null)} />
+      {interactive && !hideInspector && (active !== null || hoveredReinf !== null) && (
+        <UnitInspectorCard
+          board={d}
+          cell={hoveredReinf !== null ? null : active}
+          templateUnit={hoveredReinf}
+          pinned={hoveredReinf === null && pinned !== null}
+          onUnpin={() => setPinned(null)}
+        />
       )}
     </div>
   );

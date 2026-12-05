@@ -372,10 +372,11 @@ interface InspectSnap {
   hovered: number | null;
   pinned: number | null;
   shopUnit: number | null;
+  shopSide: number | null;
 }
 
 class InspectStore {
-  private snap: InspectSnap = { hovered: null, pinned: null, shopUnit: null };
+  private snap: InspectSnap = { hovered: null, pinned: null, shopUnit: null, shopSide: null };
   private listeners = new Set<() => void>();
 
   subscribe = (cb: () => void) => {
@@ -391,7 +392,8 @@ class InspectStore {
     if (
       next.hovered === this.snap.hovered &&
       next.pinned === this.snap.pinned &&
-      next.shopUnit === this.snap.shopUnit
+      next.shopUnit === this.snap.shopUnit &&
+      next.shopSide === this.snap.shopSide
     ) {
       return;
     }
@@ -400,6 +402,10 @@ class InspectStore {
   }
 
   setHovered = (hovered: number | null) => {
+    if (hovered !== null) {
+      this.emit({ ...this.snap, hovered, shopUnit: null, shopSide: null });
+      return;
+    }
     if (hovered === this.snap.hovered) return;
     this.emit({ ...this.snap, hovered });
   };
@@ -409,9 +415,10 @@ class InspectStore {
     this.emit({ ...this.snap, pinned });
   };
 
-  setShopUnit = (shopUnit: number | null) => {
-    if (shopUnit === this.snap.shopUnit) return;
-    this.emit({ ...this.snap, shopUnit });
+  setShopUnit = (shopUnit: number | null, shopSide?: number) => {
+    const nextSide = shopUnit === null ? null : (shopSide ?? null);
+    if (shopUnit === this.snap.shopUnit && nextSide === this.snap.shopSide) return;
+    this.emit({ ...this.snap, shopUnit, shopSide: nextSide });
   };
 
   togglePin = (cell: number) => {
@@ -419,7 +426,7 @@ class InspectStore {
   };
 
   reset = () => {
-    this.emit({ hovered: null, pinned: null, shopUnit: null });
+    this.emit({ hovered: null, pinned: null, shopUnit: null, shopSide: null });
   };
 }
 
@@ -2509,6 +2516,25 @@ export function MinionsBoard({
     [canAct, implicitPhase, baseD],
   );
 
+  /** Click an active-side corner reinforcement chip to toggle spawn selection. */
+  const selectSpawnUnit = useStableCallback((u: number) => {
+    if (suppressClickRef.current || !canAct || !canPlaceSpawn || !d) return;
+    if ((d.reinforcements[d.side][slotOf(u)] ?? 0) <= 0) return;
+    setSelected(null);
+    leaveRing();
+    setSpawnUnit((cur) => (cur === u ? null : u));
+  });
+
+  const pointerDownReinforcement = useStableCallback((u: number, e: ReactPointerEvent<SVGGElement>) => {
+    beginShopDrag(u, false, e);
+  });
+
+  const contextMenuReinforcement = useStableCallback((u: number, e: ReactMouseEvent<SVGGElement>) => {
+    if (!canAct || !implicitPhase || (stagedBuyCounts.get(u) ?? 0) <= 0) return;
+    e.preventDefault();
+    unbuy(u);
+  });
+
   // ── pointer drag-and-drop (pieces, move+attack, 2-ally swaps, buy/spawn) ──
 
   const clientToBoardSvg = useCallback((clientX: number, clientY: number, spec: BoardSpec) => {
@@ -3767,6 +3793,12 @@ export function MinionsBoard({
               onCell={onCell}
               onRightClickCell={undoUnitAt}
               onPointerDownCell={beginPieceDrag}
+              spawnUnit={spawnUnit}
+              canSpawnReinforcements={canAct && canPlaceSpawn && d.winner === 0}
+              stagedBuyCounts={stagedBuyCounts}
+              onClickReinforcement={selectSpawnUnit}
+              onPointerDownReinforcement={pointerDownReinforcement}
+              onContextMenuReinforcement={contextMenuReinforcement}
               coords={showCoords}
               threats={showThreats}
               spawns={showSpawns}
@@ -3872,116 +3904,87 @@ export function MinionsBoard({
               {boardLive && (
                 <div className="turn-card-shop">
                   <div className="turn-card-shop-header">
-                    <span style={{ fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.04em" }}>Buy &amp; spawn</span>
+                    <span style={{ fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.04em" }}>Shop</span>
                     {d.turn === 0 && stagedPreview.applied.length > 0 ? (
-                      <span style={{ color: "var(--ok)" }} title="Spawning unlocks on turn 1 · right-click a shop row to unbuy">
+                      <span
+                        style={{ color: "var(--ok)" }}
+                        title="Spawning unlocks on turn 1 · right-click a shop token or staged reinforcement to unbuy"
+                      >
                         no spawn t0 · {stagedPreview.applied.length} staged
                       </span>
                     ) : d.turn === 0 ? (
                       <span title="Spawning is unavailable on turn 0 (buying is allowed whenever you have gold)">no spawn t0</span>
                     ) : stagedPreview.applied.length > 0 ? (
-                      <span style={{ color: "var(--ok)" }} title="Right-click a shop row to unbuy">
+                      <span style={{ color: "var(--ok)" }} title="Right-click a shop token or staged reinforcement to unbuy">
                         {stagedPreview.applied.length} staged
                       </span>
                     ) : null}
                   </div>
-                  {BUYABLE.map((u) => {
-                    const def = UNITS[u];
-                    const held = d.reinforcements[me][slotOf(u)] ?? 0;
-                    const affordable = d.money[me] >= def.cost;
-                    const stagedBuys = stagedBuyCounts.get(u) ?? 0;
-                    const canRightClickUnbuy = canAct && implicitPhase && stagedBuys > 0;
-                    const buyClickable = canAct && affordable;
-                    const spawnClickable = canAct && d.turn >= 1 && held > 0;
-                    return (
-                      <div
-                        key={u}
-                        className="shop-row"
-                        style={{ display: "flex", gap: 5, alignItems: "center" }}
-                        onMouseEnter={() => inspectStore.setShopUnit(u)}
-                        onMouseLeave={() => inspectStore.setShopUnit(null)}
-                        onContextMenu={(e) => {
-                          if (!canRightClickUnbuy) return;
-                          e.preventDefault();
-                          unbuy(u);
-                        }}
-                      >
-                        <button
-                          type="button"
-                          data-buy-unit={u}
-                          className={`btn btn--sm shop-buy-btn${!buyClickable && canRightClickUnbuy ? " btn--soft-disabled" : ""}`}
-                          onClick={() => {
-                            if (buyClickable) buy(u);
-                          }}
-                          onPointerDown={(e) => {
-                            if (buyClickable) beginShopDrag(u, true, e);
-                          }}
-                          onContextMenu={(e) => {
-                            if (!canRightClickUnbuy) return;
-                            e.preventDefault();
-                            e.stopPropagation();
-                            unbuy(u);
-                          }}
-                          disabled={!buyClickable && !canRightClickUnbuy}
-                          aria-disabled={!buyClickable ? true : undefined}
-                          title={
-                            d.turn === 0
-                              ? `Buy ${def.name} into reinforcements for $${def.cost} (spawning unlocks on turn 1)${canRightClickUnbuy ? ` · right-click to unbuy (${stagedBuys} staged)` : ""}`
-                              : `Buy ${def.name} for $${def.cost} (or drag onto a spawn hex)${canRightClickUnbuy ? ` · right-click to unbuy (${stagedBuys} staged)` : ""}`
-                          }
+                  <div className="shop-token-grid">
+                    {BUYABLE.map((u) => {
+                      const def = UNITS[u];
+                      const held = d.reinforcements[me][slotOf(u)] ?? 0;
+                      const affordable = d.money[me] >= def.cost;
+                      const stagedBuys = stagedBuyCounts.get(u) ?? 0;
+                      const canRightClickUnbuy = canAct && implicitPhase && stagedBuys > 0;
+                      const buyClickable = canAct && affordable;
+                      return (
+                        <div
+                          key={u}
+                          className="shop-token-cell"
+                          onMouseEnter={() => inspectStore.setShopUnit(u, me)}
+                          onMouseLeave={() => inspectStore.setShopUnit(null)}
                         >
-                          ${def.cost}
-                        </button>
-                        <button
-                          type="button"
-                          data-spawn-unit={u}
-                          className={`btn btn--sm shop-spawn-btn${spawnUnit === u ? " btn--active" : ""}${!spawnClickable && canRightClickUnbuy ? " btn--soft-disabled" : ""}`}
-                          onClick={() => {
-                            if (suppressClickRef.current || !spawnClickable) return;
-                            setSelected(null);
-                            leaveRing();
-                            setSpawnUnit(spawnUnit === u ? null : u);
-                          }}
-                          onPointerDown={(e) => {
-                            if (spawnClickable) beginShopDrag(u, false, e);
-                          }}
-                          onContextMenu={(e) => {
-                            if (!canRightClickUnbuy) return;
-                            e.preventDefault();
-                            e.stopPropagation();
-                            unbuy(u);
-                          }}
-                          disabled={!spawnClickable && !canRightClickUnbuy}
-                          aria-disabled={!spawnClickable ? true : undefined}
-                          aria-pressed={spawnUnit === u}
-                          title={
-                            spawnClickable
-                              ? `Click to select ${def.name} or drag onto a green spawn hex${canRightClickUnbuy ? ` · right-click to unbuy (${stagedBuys} staged)` : ""}`
-                              : canRightClickUnbuy
-                                ? `Right-click to unbuy staged ${def.name} (${stagedBuys} staged)`
-                                : d.turn === 0 && held > 0
-                                  ? `${def.name} ×${held} in reinforcements (spawning unlocks on turn 1)`
-                                  : `${def.name} · ${def.damage}/${def.defense} spd ${def.speed}`
-                          }
-                        >
-                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                            <UnitIcon unit={u} color={SIDE_FILL[me]} size={15} />
-                            <span>
-                              {def.name} ×{held}
-                            </span>
-                            {stagedBuys > 0 && (
-                              <span className="shop-staged-pill" title={`${stagedBuys} bought this turn (right-click to unbuy)`}>
-                                +{stagedBuys}
+                          <button
+                            type="button"
+                            data-buy-unit={u}
+                            className={`shop-token-btn${!buyClickable ? " shop-token--unaffordable" : ""}${!buyClickable && canRightClickUnbuy ? " shop-token--unbuyable" : ""}${stagedBuys > 0 ? " shop-token--staged" : ""}`}
+                            onClick={() => {
+                              if (buyClickable) buy(u);
+                            }}
+                            onPointerDown={(e) => {
+                              if (buyClickable) beginShopDrag(u, true, e);
+                            }}
+                            onContextMenu={(e) => {
+                              if (!canRightClickUnbuy) return;
+                              e.preventDefault();
+                              unbuy(u);
+                            }}
+                            disabled={!buyClickable && !canRightClickUnbuy}
+                            aria-disabled={!buyClickable ? true : undefined}
+                            title={
+                              d.turn === 0
+                                ? `Buy ${def.name} into reinforcements for $${def.cost} (spawning unlocks on turn 1)${held > 0 ? ` · ${held} held` : ""}${canRightClickUnbuy ? ` · right-click to unbuy (${stagedBuys} staged)` : ""}`
+                                : `Buy ${def.name} for $${def.cost} (or drag onto a spawn hex)${held > 0 ? ` · ${held} held` : ""}${canRightClickUnbuy ? ` · right-click to unbuy (${stagedBuys} staged)` : ""}`
+                            }
+                          >
+                            <span className="shop-token-visual">
+                              <span className={`shop-token-cost${affordable ? " shop-token-cost--ok" : ""}`}>
+                                ${def.cost}
                               </span>
-                            )}
-                          </span>
-                          <span style={{ fontSize: "0.7rem", color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
-                            {def.damage}/{def.defense} s{def.speed}
-                          </span>
-                        </button>
-                      </div>
-                    );
-                  })}
+                              {stagedBuys > 0 && (
+                                <span
+                                  className="shop-staged-pill shop-token-staged"
+                                  title={`${stagedBuys} bought this turn (right-click to unbuy)`}
+                                >
+                                  +{stagedBuys}
+                                </span>
+                              )}
+                              <svg viewBox="-19.5 -17 39 34" className="shop-token-svg" aria-hidden>
+                                <Piece cell={encodeCell(me, u)} pstate={0} showStats r={21} />
+                              </svg>
+                              {held > 0 && (
+                                <span className="shop-token-held" aria-label={`${held} in reinforcements`}>
+                                  ×{held}
+                                </span>
+                              )}
+                            </span>
+                            <span className="shop-token-name">{def.name}</span>
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
             </div>
@@ -4525,6 +4528,18 @@ interface BoardViewProps {
   onRightClickCell: (i: number) => boolean;
   /** Pointer-down on a hex to start a drag gesture (>6px threshold). */
   onPointerDownCell: (i: number, e: ReactPointerEvent) => void;
+  /** Currently selected reinforcement unit to spawn (emerald ring on board corner chip). */
+  spawnUnit: number | null;
+  /** Whether active-side corner reinforcements can be clicked/dragged to spawn. */
+  canSpawnReinforcements: boolean;
+  /** Staged buy counts per unit for the active side. */
+  stagedBuyCounts: ReadonlyMap<number, number>;
+  /** Click an active-side corner reinforcement chip to toggle spawn selection. */
+  onClickReinforcement: (u: number) => void;
+  /** Pointer-down on an active-side corner reinforcement chip to drag-spawn. */
+  onPointerDownReinforcement: (u: number, e: ReactPointerEvent<SVGGElement>) => void;
+  /** Right-click a staged active-side corner reinforcement chip to unbuy. */
+  onContextMenuReinforcement: (u: number, e: ReactMouseEvent<SVGGElement>) => void;
   coords: boolean;
   threats: boolean;
   spawns: boolean;
@@ -4575,6 +4590,10 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
 
   const togglePin = useCallback((i: number) => inspectStore.togglePin(i), [inspectStore]);
   const handleHoverCell = useCallback((i: number | null) => inspectStore.setHovered(i), [inspectStore]);
+  const handleHoverReinforcement = useCallback(
+    (info: { unit: number; side: number } | null) => inspectStore.setShopUnit(info?.unit ?? null, info?.side),
+    [inspectStore],
+  );
   const click = useCallback(
     (i: number, e: ReactMouseEvent) => {
       if (e.altKey) togglePin(i);
@@ -4713,6 +4732,14 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
       onPointerDownCell={onPointerDownCell}
       onContextMenuCell={contextMenu}
       svgRef={svgRef}
+      showReinforcements
+      spawnUnit={p.spawnUnit}
+      canSpawnReinforcements={p.canSpawnReinforcements}
+      stagedBuyCounts={p.stagedBuyCounts}
+      onClickReinforcement={p.onClickReinforcement}
+      onPointerDownReinforcement={p.onPointerDownReinforcement}
+      onContextMenuReinforcement={p.onContextMenuReinforcement}
+      onHoverReinforcement={handleHoverReinforcement}
     />
   );
 });
@@ -4925,13 +4952,13 @@ const LiveUnitInspector = memo(function LiveUnitInspector({
   selected: number | null;
   inspectStore: InspectStore;
 }) {
-  const { hovered, pinned, shopUnit } = useSyncExternalStore(inspectStore.subscribe, inspectStore.getSnapshot);
+  const { hovered, pinned, shopUnit, shopSide } = useSyncExternalStore(inspectStore.subscribe, inspectStore.getSnapshot);
   const inspected = pinned ?? hovered ?? selected;
   return (
     <UnitInspectorCard
       board={d}
       cell={shopUnit != null ? null : inspected}
-      templateUnit={shopUnit != null ? { unit: shopUnit, side: d.side } : null}
+      templateUnit={shopUnit != null ? { unit: shopUnit, side: shopSide ?? d.side } : null}
       pinned={shopUnit == null && pinned !== null}
       onUnpin={() => inspectStore.setPinned(null)}
       className="unit-inspector--live"
