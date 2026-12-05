@@ -1068,6 +1068,17 @@ impl MinionsState {
         p & (MOVED | EXHAUSTED | ATTACKED) == 0
     }
 
+    /// True if `i` holds a friendly non-necromancer minion that may be exiled
+    /// (sacrifice: legal in either phase, regardless of `MOVED`/`ATTACKED`/`EXHAUSTED`).
+    #[inline]
+    pub fn can_exile_piece(&self, i: u8) -> bool {
+        (i as usize) < NUM_CELLS
+            && matches!(
+                self.piece_at(i),
+                Some((s, u)) if s == self.side && !u.stats().necromancer
+            )
+    }
+
     /// True if the piece on `i` may still attack this turn. `lumbering` units
     /// that have already moved cannot.
     #[inline]
@@ -1193,6 +1204,9 @@ pub enum MinionsMove {
     /// to the opponent, and either end the match or reset the board with the
     /// opponent opening.
     Resign,
+    /// Any phase: sacrifice a friendly non-necromancer minion ($0 rebate, not
+    /// returned to reinforcements, immediately vacating `at`).
+    Exile { at: u8 },
 }
 
 impl MinionsMove {
@@ -1253,6 +1267,7 @@ impl MinionsMove {
             MinionsMove::Buy(u) => MinionsMove::Buy(u),
             MinionsMove::EndPhase => MinionsMove::EndPhase,
             MinionsMove::Resign => MinionsMove::Resign,
+            MinionsMove::Exile { at } => MinionsMove::Exile { at: r(at) },
         }
     }
 }
@@ -1279,6 +1294,7 @@ impl std::fmt::Display for MinionsMove {
             }
             MinionsMove::EndPhase => write!(f, "end"),
             MinionsMove::Resign => write!(f, "resign"),
+            MinionsMove::Exile { at } => write!(f, "exile {}", cell_name(*at)),
         }
     }
 }
@@ -1512,6 +1528,9 @@ impl Game for Minions {
             MinionsMove::Resign => {
                 !Self::outcome(state).is_terminal() && !state.post_reset_same_turn
             }
+            MinionsMove::Exile { at } => {
+                !Self::outcome(state).is_terminal() && state.can_exile_piece(*at)
+            }
             _ => Self::legal_moves(state).contains(mv),
         }
     }
@@ -1560,6 +1579,10 @@ impl Game for Minions {
                 }
             }
             MinionsMove::Resign => Self::resign_board(&mut next),
+            MinionsMove::Exile { at } => {
+                next.cells[at as usize] = 0;
+                next.pstate[at as usize] = 0;
+            }
         }
         next.ply += 1;
         next
@@ -1749,6 +1772,7 @@ impl Game for Minions {
             MinionsMove::Spawn { unit, at } => vec![3, unit as u8, at],
             MinionsMove::EndPhase => vec![4],
             MinionsMove::Resign => vec![6],
+            MinionsMove::Exile { at } => vec![7, at],
         }
     }
 
@@ -1764,6 +1788,7 @@ impl Game for Minions {
                 MinionsMove::cycle(cells)
             }
             [6] => MinionsMove::Resign,
+            [7, at] => MinionsMove::Exile { at },
             _ => bail!("invalid minions move bytes (len={})", bytes.len()),
         })
     }
@@ -3842,5 +3867,99 @@ mod mp_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod exile_tests {
+    use playground_core::Game;
+
+    use crate::game::{
+        Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MOVED, PHASE_ATTACK, PHASE_SPAWN,
+    };
+    use crate::map::{cell_name, idx, rot, N, NUM_CELLS};
+    use crate::units::{Unit, NUM_UNITS};
+
+    fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
+        s.cells[c as usize] = 1 + u as u8 + NUM_UNITS as u8 * side;
+    }
+
+    #[test]
+    fn exile_wire_legality_apply_and_omitted_from_legal_moves() {
+        let mut s = MinionsState::with_bid(0);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.money = [5, 5];
+
+        let c_n0 = idx(0, 0);
+        let c_z0 = idx(1, 0);
+        let c_k0 = idx(2, 0);
+        let c_empty = idx(3, 0);
+        let c_n1 = idx((N - 1) as u8, (N - 1) as u8);
+        let c_z1 = idx((N - 2) as u8, (N - 1) as u8);
+
+        put(&mut s, c_n0, 0, Unit::Necromancer);
+        put(&mut s, c_z0, 0, Unit::Zombie);
+        put(&mut s, c_k0, 0, Unit::Skeleton);
+        put(&mut s, c_n1, 1, Unit::Necromancer);
+        put(&mut s, c_z1, 1, Unit::Zombie);
+
+        // Wire tag 7 encode/decode, rotated(), and Display.
+        let mv = MinionsMove::Exile { at: c_k0 };
+        let enc = Minions::encode_move(&mv);
+        assert_eq!(enc, vec![7, c_k0]);
+        assert_eq!(Minions::decode_move(&enc).unwrap(), mv);
+        assert!(Minions::decode_move(&[7]).is_err());
+        assert!(Minions::decode_move(&[7, c_k0, 0]).is_err());
+        assert_eq!(mv.rotated(), MinionsMove::Exile { at: rot(c_k0 as usize) as u8 });
+        assert_eq!(format!("{mv}"), format!("exile {}", cell_name(c_k0)));
+
+        // CRITICAL-1: Exile MUST be omitted from Minions::legal_moves() in both phases.
+        assert!(!Minions::legal_moves(&s)
+            .iter()
+            .any(|m| matches!(m, MinionsMove::Exile { .. })));
+
+        // Legality in PHASE_ATTACK: friendly minions yes; Necromancer, enemy, empty, OOB no.
+        assert!(Minions::is_legal(&s, &MinionsMove::Exile { at: c_z0 }));
+        assert!(Minions::is_legal(&s, &MinionsMove::Exile { at: c_k0 }));
+        assert!(!Minions::is_legal(&s, &MinionsMove::Exile { at: c_n0 }));
+        assert!(!Minions::is_legal(&s, &MinionsMove::Exile { at: c_z1 }));
+        assert!(!Minions::is_legal(&s, &MinionsMove::Exile { at: c_n1 }));
+        assert!(!Minions::is_legal(&s, &MinionsMove::Exile { at: c_empty }));
+        assert!(!Minions::is_legal(&s, &MinionsMove::Exile { at: NUM_CELLS as u8 }));
+
+        // Ignores MOVED, ATTACKED, EXHAUSTED, spawn_locked, post_reset_same_turn, and PHASE_SPAWN.
+        let mut spent = s.clone();
+        spent.pstate[c_k0 as usize] = MOVED | ATTACKED | EXHAUSTED;
+        spent.spawn_locked = true;
+        spent.post_reset_same_turn = true;
+        assert!(Minions::is_legal(&spent, &MinionsMove::Exile { at: c_k0 }));
+
+        let mut spawn_s = s.clone();
+        spawn_s.phase = PHASE_SPAWN;
+        spawn_s.pstate[c_z0 as usize] = EXHAUSTED;
+        assert!(Minions::is_legal(&spawn_s, &MinionsMove::Exile { at: c_z0 }));
+        assert!(!Minions::legal_moves(&spawn_s)
+            .iter()
+            .any(|m| matches!(m, MinionsMove::Exile { .. })));
+
+        // Forbidden on terminal states.
+        let mut term = s.clone();
+        term.winner = 1;
+        assert!(!Minions::is_legal(&term, &MinionsMove::Exile { at: c_k0 }));
+
+        // apply(): clears cell and pstate, increments ply, $0 rebate, no reinforcement return.
+        let before_money = s.money;
+        let before_reinf = s.reinforcements;
+        let before_ply = s.ply;
+        let after = Minions::apply(&s, &MinionsMove::Exile { at: c_k0 });
+        assert_eq!(after.cells[c_k0 as usize], 0);
+        assert_eq!(after.pstate[c_k0 as usize], 0);
+        assert_eq!(after.ply, before_ply + 1);
+        assert_eq!(after.money, before_money);
+        assert_eq!(after.reinforcements, before_reinf);
     }
 }

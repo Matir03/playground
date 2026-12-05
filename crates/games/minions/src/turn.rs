@@ -61,7 +61,7 @@ use std::cmp::Reverse;
 
 use crate::assign;
 use crate::bitboard::{self, bit, cells, has, reachable, Bb, FULL};
-use crate::game::{Minions, MinionsMove, MinionsState, MOVED, PHASE_ATTACK, PHASE_SPAWN};
+use crate::game::{Minions, MinionsMove, MinionsState, ATTACKED, MOVED, PHASE_ATTACK, PHASE_SPAWN};
 use crate::map::{cell_name, dist, NO_CELL, NUM_CELLS};
 use crate::units::{Attack, Unit, BUYABLE};
 use playground_core::{Game, Outcome};
@@ -76,6 +76,10 @@ pub const SOLVER_BUDGET: u64 = 20_000;
 
 /// Hexes within distance 3 — the whole movement space of the fastest unit.
 pub const N_OFFSETS: usize = 37;
+/// Move choice encoding exile (sacrifice) of a friendly non-necromancer minion.
+pub const MOVE_EXILE: u8 = N_OFFSETS as u8;
+/// Total per-unit move choices: `0..N_OFFSETS` plus [`MOVE_EXILE`].
+pub const N_MOVE_CHOICES: usize = N_OFFSETS + 1;
 
 /// Target classes: stay / kill / unsummon.
 pub const N_TARGETS: usize = 3;
@@ -164,6 +168,17 @@ pub const MOVE_OFF: [[u8; NUM_CELLS]; NUM_CELLS] = {
 pub fn offset_index(from: u8, to: u8) -> Option<u8> {
     let k = MOVE_OFF[from as usize][to as usize];
     (k != 255).then_some(k)
+}
+
+/// Destination cell for move choice `k` from `c`, or `None` for [`MOVE_EXILE`],
+/// [`NO_MOVE`], or an off-board offset.
+#[inline]
+pub fn move_dest_opt(c: usize, k: u8) -> Option<usize> {
+    if (k as usize) >= N_OFFSETS {
+        return None;
+    }
+    let d = MOVE_DEST[c][k as usize];
+    (d != NO_CELL).then_some(d as usize)
 }
 
 const fn build_move_dest() -> [[u8; N_OFFSETS]; NUM_CELLS] {
@@ -441,6 +456,15 @@ impl TurnSpec {
                 MinionsMove::Spawn { unit, at } => {
                     spec.spawns[at as usize] = unit as u8;
                 }
+                MinionsMove::Exile { at } => {
+                    let o = origin[at as usize];
+                    if o != NO_CELL {
+                        spec.moves[o as usize] = MOVE_EXILE;
+                        origin[at as usize] = NO_CELL;
+                    } else {
+                        spec.spawns[at as usize] = 0;
+                    }
+                }
                 MinionsMove::Buy(_) | MinionsMove::EndPhase | MinionsMove::Resign => {}
             }
             cur = Minions::apply(&cur, &mv);
@@ -531,10 +555,11 @@ impl std::fmt::Debug for TurnSpec {
                 continue;
             }
             write!(f, "  {}:", cell_name(c as u8))?;
-            if m != NO_MOVE && m != 0 {
-                let d = MOVE_DEST[c][m as usize];
-                if d != NO_CELL {
-                    write!(f, " ->{}", cell_name(d))?;
+            if m == MOVE_EXILE {
+                write!(f, " exile")?;
+            } else if m != NO_MOVE && m != 0 {
+                if let Some(d) = move_dest_opt(c, m) {
+                    write!(f, " ->{}", cell_name(d as u8))?;
                 }
             }
             match t {
@@ -782,15 +807,7 @@ pub const W_SPAWN: f32 = 1.0;
 /// Resolve a declared move to its destination cell, or the origin for "stay".
 #[inline]
 fn declared_dest(c: u8, k: u8) -> u8 {
-    if k == NO_MOVE || k as usize >= N_OFFSETS {
-        return c;
-    }
-    let d = MOVE_DEST[c as usize][k as usize];
-    if d == NO_CELL {
-        c
-    } else {
-        d
-    }
+    move_dest_opt(c as usize, k).map_or(c, |d| d as u8)
 }
 
 /// Distance between two turn declarations at the same state, in `[0, W_MOVE +
@@ -816,9 +833,17 @@ pub fn distance(state: &MinionsState, a: &TurnSpec, b: &TurnSpec) -> f32 {
         match state.piece_at(c) {
             Some((sd, _)) if sd == me => {
                 n_units += 1;
-                let da = declared_dest(c, a.moves[c as usize]);
-                let db = declared_dest(c, b.moves[c as usize]);
-                move_sum += crate::map::dist(da, db) as f32;
+                let ka = a.moves[c as usize];
+                let kb = b.moves[c as usize];
+                if ka == MOVE_EXILE || kb == MOVE_EXILE {
+                    if ka != kb {
+                        move_sum += 3.0;
+                    }
+                } else {
+                    let da = declared_dest(c, ka);
+                    let db = declared_dest(c, kb);
+                    move_sum += dist(da, db) as f32;
+                }
             }
             Some(_) => {
                 n_enemies += 1;
@@ -960,8 +985,18 @@ fn realize_canonical_into(
     // so the origin identifies it for the whole turn.
     let mut want = [NO_CELL; NUM_CELLS];
     let mut pending: Bb = 0;
+    let mut exile_pending: Bb = 0;
+    let mut exile_at = [NO_CELL; NUM_CELLS];
     for c in cells(side_bb(&s, me)) {
         let k = spec.moves[c as usize];
+        if k == MOVE_EXILE {
+            if s.can_exile_piece(c) {
+                exile_pending |= bit(c);
+                exile_at[c as usize] = c;
+                fid.declared_moves += 1;
+            }
+            continue;
+        }
         if k == NO_MOVE || k as usize >= N_OFFSETS {
             continue;
         }
@@ -984,10 +1019,190 @@ fn realize_canonical_into(
         fid.iterations += 1;
         let mut progress = false;
 
+        // ── E1: exile any pending-exile unit that has already attacked, and execute
+        // attack-exile / move-attack-exile relays for declared kill targets before
+        // non-exiling movers occupy the relay hex.
+        if exile_pending != 0 && s.winner == 0 {
+            for o in cells(exile_pending) {
+                let cur = exile_at[o as usize];
+                if cur == NO_CELL || !s.can_exile_piece(cur) {
+                    exile_pending &= !bit(o);
+                    exile_at[o as usize] = NO_CELL;
+                    continue;
+                }
+                if s.pstate[cur as usize] & ATTACKED != 0 {
+                    let mv = MinionsMove::Exile { at: cur };
+                    s.cells[cur as usize] = 0;
+                    s.pstate[cur as usize] = 0;
+                    s.ply += 1;
+                    actions.push(mv);
+                    out.moves[o as usize] = MOVE_EXILE;
+                    exile_pending &= !bit(o);
+                    exile_at[o as usize] = NO_CELL;
+                    fid.done_moves += 1;
+                    progress = true;
+                }
+            }
+            if exile_pending != 0 && fid.done_kills < fid.declared_kills {
+                let enemies = side_bb(&s, 1 - me);
+                let mut kill_bb: Bb = 0;
+                for e in cells(enemies) {
+                    if spec.targets[e as usize] == TARGET_KILL {
+                        kill_bb |= bit(e);
+                    }
+                }
+                if kill_bb != 0 {
+                    // Prefer targets no non-exiled friendly unit can hit from its declared final cell,
+                    // so exiled relay attackers do not steal kills already covered by regular units.
+                    let mut non_exile_cover: Bb = 0;
+                    for f in cells(side_bb(&s, me)) {
+                        if has(exile_pending, f) {
+                            continue;
+                        }
+                        let Some((_, fu)) = s.piece_at(f) else {
+                            continue;
+                        };
+                        if !s.can_attack_piece(f, fu) {
+                            continue;
+                        }
+                        let fst = fu.stats();
+                        let dest = if want[f as usize] != NO_CELL {
+                            want[f as usize]
+                        } else {
+                            f
+                        };
+                        if dest != f && (fst.lumbering || !s.can_move_piece(f)) {
+                            continue;
+                        }
+                        non_exile_cover |= reachable(bit(dest), fst.range, FULL) & !bit(dest);
+                    }
+                    let prio_kill_bb = kill_bb & !non_exile_cover;
+                    // First try in-place attack + exile (handles lumbering units).
+                    for o in cells(exile_pending) {
+                        let cur = exile_at[o as usize];
+                        let Some((_, u)) = s.piece_at(cur) else {
+                            continue;
+                        };
+                        if !s.can_attack_piece(cur, u) {
+                            continue;
+                        }
+                        let adj = kill_bb & reachable(bit(cur), u.stats().range, FULL);
+                        let mut best_e = NO_CELL;
+                        for cand_bb in [adj & prio_kill_bb, adj] {
+                            for e in cells(cand_bb) {
+                                if let Some((_, tgt)) = s.piece_at(e) {
+                                    if kill_damage_against(u, tgt) > 0 {
+                                        best_e = e;
+                                        break;
+                                    }
+                                }
+                            }
+                            if best_e != NO_CELL {
+                                break;
+                            }
+                        }
+                        if best_e != NO_CELL {
+                            let atk = MinionsMove::Attack { from: cur, to: best_e };
+                            s = Minions::apply(&s, &atk);
+                            actions.push(atk);
+                            if s.piece_at(best_e).is_none() {
+                                out.targets[best_e as usize] = TARGET_KILL;
+                                fid.done_kills += 1;
+                                kill_bb &= !bit(best_e);
+                            }
+                            if s.winner == 0 && s.can_exile_piece(cur) {
+                                let ex = MinionsMove::Exile { at: cur };
+                                s.cells[cur as usize] = 0;
+                                s.pstate[cur as usize] = 0;
+                                s.ply += 1;
+                                actions.push(ex);
+                                out.moves[o as usize] = MOVE_EXILE;
+                                exile_pending &= !bit(o);
+                                exile_at[o as usize] = NO_CELL;
+                                fid.done_moves += 1;
+                            }
+                            progress = true;
+                            if s.winner != 0 {
+                                break;
+                            }
+                        }
+                    }
+                    if s.winner == 0 && exile_pending != 0 && kill_bb != 0 {
+                        // Next try move -> attack -> exile relays onto empty attack-ring hexes.
+                        let enemy = side_bb(&s, 1 - me);
+                        let ground_pass = FULL & !(enemy | s.water);
+                        let empty = empty_bb(&s);
+                        let prio_kill_bb = kill_bb & !non_exile_cover;
+                        for o in cells(exile_pending) {
+                            let cur = exile_at[o as usize];
+                            let Some((_, u)) = s.piece_at(cur) else {
+                                continue;
+                            };
+                            let st = u.stats();
+                            if st.lumbering || !s.can_move_piece(cur) || !s.can_attack_piece(cur, u) {
+                                continue;
+                            }
+                            let pass = if st.flying { FULL } else { ground_pass };
+                            let reach_base = reachable(bit(cur), st.speed, pass) & empty;
+                            let mut relay: Option<(u8, u8)> = None;
+                            'find_relay: for tgt_bb in [prio_kill_bb, kill_bb] {
+                                if tgt_bb == 0 {
+                                    continue;
+                                }
+                                let kill_ring = reachable(tgt_bb, st.range, FULL);
+                                for m in cells(reach_base & kill_ring) {
+                                    for e in cells(tgt_bb & reachable(bit(m), st.range, FULL)) {
+                                        if let Some((_, tgt)) = s.piece_at(e) {
+                                            if kill_damage_against(u, tgt) > 0 {
+                                                relay = Some((m, e));
+                                                break 'find_relay;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some((m, e)) = relay {
+                                let mv = MinionsMove::Move { from: cur, to: m };
+                                s.cells[m as usize] = s.cells[cur as usize];
+                                s.pstate[m as usize] = s.pstate[cur as usize] | MOVED;
+                                s.cells[cur as usize] = 0;
+                                s.pstate[cur as usize] = 0;
+                                s.ply += 1;
+                                actions.push(mv);
+                                let atk = MinionsMove::Attack { from: m, to: e };
+                                s = Minions::apply(&s, &atk);
+                                actions.push(atk);
+                                if s.piece_at(e).is_none() {
+                                    out.targets[e as usize] = TARGET_KILL;
+                                    fid.done_kills += 1;
+                                    kill_bb &= !bit(e);
+                                }
+                                if s.winner == 0 && s.can_exile_piece(m) {
+                                    let ex = MinionsMove::Exile { at: m };
+                                    s.cells[m as usize] = 0;
+                                    s.pstate[m as usize] = 0;
+                                    s.ply += 1;
+                                    actions.push(ex);
+                                    out.moves[o as usize] = MOVE_EXILE;
+                                    exile_pending &= !bit(o);
+                                    exile_at[o as usize] = NO_CELL;
+                                    fid.done_moves += 1;
+                                }
+                                progress = true;
+                                if s.winner != 0 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // ── M: every pending move whose destination is now free and reachable.
         // `enemy` is fixed for this pass (only kills change it), so the movement
         // mask is computed once; only emptiness shifts as units move.
-        if pending != 0 {
+        if s.winner == 0 && pending != 0 {
             let enemy = side_bb(&s, 1 - me);
             let ground_pass = FULL & !(enemy | s.water);
             let mut empty = empty_bb(&s);
@@ -1026,7 +1241,7 @@ fn realize_canonical_into(
         }
 
         // ── A: every declared kill/unsummon that can now be completed.
-        if fid.done_kills < fid.declared_kills {
+        if s.winner == 0 && fid.done_kills < fid.declared_kills {
             progress |= attack_pass(&mut s, spec, &mut out, actions, &mut fid, &want, me);
         }
 
@@ -1046,8 +1261,59 @@ fn realize_canonical_into(
             }
         }
 
+        // ── E2: bare exile to free a hex for pending movers / relays when nothing else progressed.
+        if !progress && s.winner == 0 && exile_pending != 0 {
+            let mut wanted: Bb = 0;
+            for p in cells(pending) {
+                let d = want[p as usize];
+                if d != NO_CELL {
+                    wanted |= bit(d);
+                }
+            }
+            let pick = cells(exile_pending)
+                .find(|&o| {
+                    let cur = exile_at[o as usize];
+                    cur != NO_CELL && s.can_exile_piece(cur) && has(wanted, cur)
+                })
+                .or_else(|| {
+                    cells(exile_pending).find(|&o| {
+                        let cur = exile_at[o as usize];
+                        cur != NO_CELL && s.can_exile_piece(cur)
+                    })
+                });
+            if let Some(o) = pick {
+                let cur = exile_at[o as usize];
+                let ex = MinionsMove::Exile { at: cur };
+                s.cells[cur as usize] = 0;
+                s.pstate[cur as usize] = 0;
+                s.ply += 1;
+                actions.push(ex);
+                out.moves[o as usize] = MOVE_EXILE;
+                exile_pending &= !bit(o);
+                exile_at[o as usize] = NO_CELL;
+                fid.done_moves += 1;
+                progress = true;
+            }
+        }
+
         if !progress || s.winner != 0 {
             break;
+        }
+    }
+
+    // Flush any remaining non-combat pending exiles before EndPhase (e.g. spawn-hex clearing).
+    if s.winner == 0 && exile_pending != 0 {
+        for o in cells(exile_pending) {
+            let cur = exile_at[o as usize];
+            if cur != NO_CELL && s.can_exile_piece(cur) {
+                let ex = MinionsMove::Exile { at: cur };
+                s.cells[cur as usize] = 0;
+                s.pstate[cur as usize] = 0;
+                s.ply += 1;
+                actions.push(ex);
+                out.moves[o as usize] = MOVE_EXILE;
+                fid.done_moves += 1;
+            }
         }
     }
 

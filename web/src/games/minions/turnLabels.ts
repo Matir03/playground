@@ -42,6 +42,8 @@ export interface Marks {
   unsummons: number[];
   spares: number[];
   noSpawns: number[];
+  /** Exiled friendly minions (by pre-turn origin cell). */
+  exiles: number[];
   /** Cyclic moves, as their cells in ring order. Their relocations are in `moves` too. */
   cycles: number[][];
 }
@@ -56,6 +58,7 @@ export const emptyMarks = (): Marks => ({
   unsummons: [],
   spares: [],
   noSpawns: [],
+  exiles: [],
   cycles: [],
 });
 
@@ -67,6 +70,7 @@ export type TurnAction =
   | { kind: "attack"; from: number; to: number }
   | { kind: "buy"; unit: string }
   | { kind: "spawn"; cell: number; unit: string }
+  | { kind: "exile"; cell: number; unit: string | null }
   | { kind: "hold"; cell: number; unit: string | null }
   | { kind: "fate"; fate: "kill" | "unsummon" | "spare"; cell: number; unit: string | null }
   | { kind: "noSpawn"; cell: number }
@@ -92,12 +96,14 @@ const C = "([a-j]\\d)";
 const RE_STEP_MOVE = new RegExp(`^move (?:(\\S+) )?${C}${C}$`);
 const RE_STEP_ATTACK = new RegExp(`^attack (?:(\\S+) )?${C}${C}$`);
 const RE_STEP_ONE = new RegExp(`^(hold|kill|unsummon|spare) (?:(\\S+) )?${C}$`);
+const RE_STEP_EXILE = new RegExp(`^exile (?:(\\S+) )?${C}$`);
 const RE_NO_SPAWN = new RegExp(`^no spawn ${C}$`);
 const RE_SPAWN_LONG = new RegExp(`^spawn (\\S+) ${C}$`);
 const RE_BUY_LONG = /^buy (\S+)$/;
 const RE_CYCLE_LONG = /^cycle((?:\s+[a-j]\d)+)$/;
 const RE_TOK_MOVE = new RegExp(`^([A-Z])?${C}(?:→|–|->)${C}$`);
 const RE_TOK_ATTACK = new RegExp(`^${C}(?:✕|×)${C}$`);
+const RE_TOK_EXILE = new RegExp(`^(?:✕|×)([A-Z])?${C}$`);
 const RE_TOK_BUY = /^\+([A-Z])$/;
 const RE_TOK_SPAWN = new RegExp(`^([A-Z])@${C}$`);
 
@@ -131,6 +137,11 @@ export function parseActions(labels?: string | string[], n: BoardSize = 7): Turn
         if (x[1] === "hold") out.push({ kind: "hold", cell: c, unit });
         else out.push({ kind: "fate", fate: x[1] as "kill" | "unsummon" | "spare", cell: c, unit });
       }
+      continue;
+    }
+    if ((x = RE_STEP_EXILE.exec(l))) {
+      const c = cell(x[2]);
+      if (c !== null) out.push({ kind: "exile", cell: c, unit: unitLetter(x[1]) });
       continue;
     }
     if ((x = RE_NO_SPAWN.exec(l))) {
@@ -170,6 +181,9 @@ export function parseActions(labels?: string | string[], n: BoardSize = 7): Turn
         } else if ((x = RE_TOK_ATTACK.exec(tok))) {
           const [a, b] = [cell(x[1]), cell(x[2])];
           if (a !== null && b !== null) out.push({ kind: "attack", from: a, to: b });
+        } else if ((x = RE_TOK_EXILE.exec(tok))) {
+          const c = cell(x[2]);
+          if (c !== null) out.push({ kind: "exile", cell: c, unit: unitLetter(x[1]) });
         } else if ((x = RE_TOK_BUY.exec(tok))) {
           const u = unitLetter(x[1]);
           if (u) out.push({ kind: "buy", unit: u });
@@ -186,15 +200,36 @@ export function parseActions(labels?: string | string[], n: BoardSize = 7): Turn
 /** The actions of turn labels and commitment labels (see the module doc). */
 export function marksOf(labels?: string | string[], n: BoardSize = 7): Marks {
   const m = emptyMarks();
+  // Track each moving unit's pre-turn origin so an exile after a move (`a → m`,
+  // `✕m`) records `a` in `m.exiles` and removes `[a, m]` from `m.moves`,
+  // preventing same-unit-type relays (`a → m`, `✕m`, `b0 → m`) from matching
+  // `[a, m]` first in `diffPositions` and mislabeling survivor `b0` as exiled.
+  const origin = new Map<number, number>();
+  const spawnedHere = new Set<number>();
   for (const a of parseActions(labels, n)) {
     switch (a.kind) {
-      case "move":
+      case "move": {
+        const orig = origin.get(a.from) ?? a.from;
+        origin.delete(a.from);
+        origin.set(a.to, orig);
+        spawnedHere.delete(a.to);
         m.moves.push([a.from, a.to]);
         break;
-      case "cycle":
+      }
+      case "cycle": {
         m.cycles.push(a.cells);
-        a.cells.forEach((c, i) => m.moves.push([c, a.cells[(i + 1) % a.cells.length]]));
+        const origs = a.cells.map((c) => origin.get(c) ?? c);
+        for (const c of a.cells) {
+          origin.delete(c);
+          spawnedHere.delete(c);
+        }
+        a.cells.forEach((c, i) => {
+          const to = a.cells[(i + 1) % a.cells.length];
+          origin.set(to, origs[i]);
+          m.moves.push([c, to]);
+        });
         break;
+      }
       case "attack":
         m.attacks.push([a.from, a.to]);
         break;
@@ -202,8 +237,36 @@ export function marksOf(labels?: string | string[], n: BoardSize = 7): Marks {
         m.buys.push(a.unit);
         break;
       case "spawn":
+        origin.delete(a.cell);
+        spawnedHere.add(a.cell);
         m.spawns.push([a.cell, a.unit]);
         break;
+      case "exile": {
+        if (spawnedHere.has(a.cell)) {
+          spawnedHere.delete(a.cell);
+          for (let k = m.spawns.length - 1; k >= 0; k--) {
+            if (m.spawns[k][0] === a.cell) {
+              m.spawns.splice(k, 1);
+              break;
+            }
+          }
+        } else {
+          const orig = origin.get(a.cell);
+          if (orig !== undefined) {
+            origin.delete(a.cell);
+            for (let k = m.moves.length - 1; k >= 0; k--) {
+              if (m.moves[k][1] === a.cell) {
+                m.moves.splice(k, 1);
+                break;
+              }
+            }
+            m.exiles.push(orig);
+          } else {
+            m.exiles.push(a.cell);
+          }
+        }
+        break;
+      }
       case "hold":
         m.holds.push(a.cell);
         break;
@@ -264,15 +327,23 @@ export interface TurnSpawn {
   onGraveyard: boolean;
 }
 
+export interface TurnExile {
+  cell: number;
+  cellName: string;
+  /** Unit letter, `?` when unknown. */
+  unit: string;
+}
+
 export interface TurnBreakdown {
   fates: TurnFate[];
   /** Moves by units that then attack (or, for commitments, that end in range of a fate target). */
   combatMoves: TurnMove[];
   nonCombatMoves: TurnNonCombatMove[];
+  exiles: TurnExile[];
   spawns: TurnSpawn[];
   buys: { unit: string; cost: number }[];
   noSpawns: number[];
-  /** Nothing moves, attacks, buys or spawns. */
+  /** Nothing moves, attacks, exiles, buys or spawns. */
   isPass: boolean;
   /** rebates: paid to the *opponent* for its killed units; spent: the mover's
    *  buys; net: the mover's own gold change from the turn's actions (-spent;
@@ -331,6 +402,7 @@ export function parseTurnBreakdown(labels?: string | string[], board?: DecodedBo
   /** Current cell -> index in `moves` of the move that brought a unit there. */
   const arrivedBy = new Map<number, number>();
   const fates = new Map<number, TurnFate>();
+  const exiles: TurnExile[] = [];
   const spawns: TurnSpawn[] = [];
   const buys: { unit: string; cost: number }[] = [];
   const noSpawns: number[] = [];
@@ -500,6 +572,19 @@ export function parseTurnBreakdown(labels?: string | string[], board?: DecodedBo
         });
         if (cells && board) cells[a.cell] = encodeCell(board.side, UNIT_BY_CH[a.unit]?.idx ?? 1);
         break;
+      case "exile":
+        active = true;
+        exiles.push({
+          cell: a.cell,
+          cellName: spec.cellName(a.cell),
+          unit: a.unit ?? letterAt(a.cell) ?? "?",
+        });
+        arrivedBy.delete(a.cell);
+        if (cells && dmg && !(commitments && landed.has(a.cell))) {
+          cells[a.cell] = 0;
+          dmg[a.cell] = 0;
+        }
+        break;
       case "noSpawn":
         noSpawns.push(a.cell);
         break;
@@ -550,6 +635,7 @@ export function parseTurnBreakdown(labels?: string | string[], board?: DecodedBo
     fates: fateList,
     combatMoves,
     nonCombatMoves,
+    exiles,
     spawns,
     buys,
     noSpawns,

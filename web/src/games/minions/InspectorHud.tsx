@@ -1232,6 +1232,19 @@ export function TurnBreakdownCard({ labels, board, diff, title, compact = false,
     </span>
   ));
 
+  const exiles = bd.exiles.map((x, k) => (
+    <span
+      key={`x${k}`}
+      className="breakdown-chip"
+      title={`Exiled ${UNIT_BY_CH[x.unit]?.def.name ?? "unit"} ($0 rebate)`}
+      style={{ borderLeft: "3px solid var(--exile, #fb923c)" }}
+    >
+      <span style={{ color: "var(--exile, #fb923c)", fontWeight: 700 }}>✕</span>
+      {unitChip(x.unit)} {x.cellName}
+      <span style={{ opacity: 0.75 }}>exile ($0)</span>
+    </span>
+  ));
+
   const spawns: ReactNode[] = [
     ...bd.spawns.map((s, k) => (
       <span
@@ -1291,11 +1304,12 @@ export function TurnBreakdownCard({ labels, board, diff, title, compact = false,
           )}
         </div>
       ))}
-      {!compact && (diff.killed.size || diff.unsummoned.size || diff.spawned.size || diff.movedFrom.size) ? (
+      {!compact && (diff.killed.size || diff.unsummoned.size || diff.exiled.size || diff.spawned.size || diff.movedFrom.size) ? (
         <div style={{ ...ROW, ...MUTED }}>
           {diff.movedFrom.size > 0 && <span>{diff.movedFrom.size} moved</span>}
           {diff.killed.size > 0 && <span>{diff.killed.size} killed</span>}
           {diff.unsummoned.size > 0 && <span>{diff.unsummoned.size} unsummoned</span>}
+          {diff.exiled.size > 0 && <span>{diff.exiled.size} exiled</span>}
           {diff.spawned.size > 0 && <span>{diff.spawned.size} spawned</span>}
           {diff.graveyardFlipped.size > 0 && <span>{diff.graveyardFlipped.size} graveyard(s) flipped</span>}
         </div>
@@ -1326,7 +1340,7 @@ export function TurnBreakdownCard({ labels, board, diff, title, compact = false,
       )}
       {!hasLabels ? (
         <div style={MUTED}>No turn to break down.</div>
-      ) : bd.isPass && bd.fates.length === 0 && bd.nonCombatMoves.length === 0 ? (
+      ) : bd.isPass && bd.fates.length === 0 && bd.nonCombatMoves.length === 0 && bd.exiles.length === 0 ? (
         <div style={ROW}>
           <span className="badge badge--muted">pass</span>
           {spawns.length > 0 && spawns}
@@ -1336,6 +1350,7 @@ export function TurnBreakdownCard({ labels, board, diff, title, compact = false,
           {section("Fates", fates)}
           {section("Combat moves", combat)}
           {section("Non-combat moves", nonCombat)}
+          {section("Exiles", exiles)}
           {section("Spawns & buys", spawns, "no spawn")}
           {gold}
         </>

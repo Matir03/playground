@@ -123,6 +123,8 @@ def _detect_checkpoint_config(src_dir):
         "kid_move_gather": bool(meta.get("kid_move_gather") or L.has_kid_move_gather(t2_path)),
         "kid_adv": bool(meta.get("kid_adv") or L.has_kid_adv(t2_path)),
         "energy_arch": meta.get("energy_arch") or L.energy_arch_of(t2_path),
+        "n_scalars": int(meta.get("n_scalars") or lattice_meta.get("n_scalars") or L.n_scalars_of(net_path, default=SL.N_SCALARS_S16)),
+        "lv_slots": L.lv_slots_of(t2_path, default=L.LV_SLOTS_V46) if lview else L.LV_SLOTS_V46,
     }
     return cfg
 
@@ -562,6 +564,7 @@ def upgrade_checkpoint(src_dir, dst_dir=None, backup_dir=None, seed=12345, tol=1
             hex_planes=cfg["hex_planes"],
             rich_head=cfg["t1_rich_head"],
             pos_tf=cfg["pos_tf"],
+            n_scalars=cfg["n_scalars"],
         ).to("cpu")
         is_posnet = isinstance(net1, L.PosNet)
 
@@ -584,6 +587,8 @@ def upgrade_checkpoint(src_dir, dst_dir=None, backup_dir=None, seed=12345, tol=1
             vhead_res=cfg["vhead_res"],
             kid_move_gather=cfg["kid_move_gather"],
             kid_adv=cfg["kid_adv"],
+            n_scalars=cfg["n_scalars"],
+            lv_slots=cfg["lv_slots"],
         ).to("cpu")
 
         sd_t2_raw = torch.load(os.path.join(src_abs, "t2.pt"), map_location="cpu", weights_only=False)
@@ -645,6 +650,8 @@ def upgrade_checkpoint(src_dir, dst_dir=None, backup_dir=None, seed=12345, tol=1
             t1_node=cfg["t1_node"],
             t1_trunk=cfg["t1_trunk"],
             lview_v2=cfg["lview_v2"],
+            n_scalars=cfg["n_scalars"],
+            lv_slots=cfg["lv_slots"],
         )
         # Preserve any extra keys in lattice.json while guaranteeing sparse_planes=26.
         lat_out_path = os.path.join(work_out, "lattice.json")
@@ -652,16 +659,22 @@ def upgrade_checkpoint(src_dir, dst_dir=None, backup_dir=None, seed=12345, tol=1
         for k, v in cfg["lattice_meta"].items():
             lat_out.setdefault(k, v)
         lat_out["sparse_planes"] = SL.SPARSE_PLANES
+        lat_out["n_scalars"] = cfg["n_scalars"]
+        if cfg["lview"]:
+            lat_out["lv_slots"] = cfg["lv_slots"]
         with open(lat_out_path, "w") as f:
             json.dump(lat_out, f)
 
         # Export legacy steps ONNX only if source dir had value_sparse.onnx
         if os.path.exists(os.path.join(src_abs, "value_sparse.onnx")):
-            SL.export_onnx(net1, work_out, torch.device("cpu"))
+            SL.export_onnx(net1, work_out, torch.device("cpu"), n_scalars=cfg["n_scalars"])
 
         # Update meta.json ("sparse_planes": 26)
         meta_out = dict(cfg["meta"])
         meta_out["sparse_planes"] = SL.SPARSE_PLANES
+        meta_out["n_scalars"] = cfg["n_scalars"]
+        if cfg["lview"]:
+            meta_out["lv_slots"] = cfg["lv_slots"]
         meta_out.setdefault("t1_arch", cfg["t1_arch"])
         meta_out.setdefault("arch", cfg["t2_arch"])
         meta_out.setdefault("lview", cfg["lview"])

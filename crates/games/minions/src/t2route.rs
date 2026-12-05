@@ -422,6 +422,10 @@ impl LatticeEval for RoutedEval {
         self.gpu.use_match_equity_wrapper()
     }
 
+    fn lv_slots(&self) -> usize {
+        self.gpu.lv_slots()
+    }
+
     fn both(
         &self,
         reqs: &[crate::lattice::ExpandReq],

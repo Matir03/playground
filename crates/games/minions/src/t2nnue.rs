@@ -19,7 +19,7 @@
 //! input.
 
 use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, Pending, ValueOut};
-use crate::lview::{net_slot, NET_SLOTS};
+use crate::lview::{net_slot, NET_SLOTS, NET_SLOTS_V46};
 use crate::steps::{StepState, N_SCALARS, N_SCALARS_S16};
 use anyhow::{bail, Result};
 use std::sync::Arc;
@@ -38,6 +38,7 @@ pub struct T2Nnue {
     tpool_b: Vec<f32>,
     n_feat: usize,
     n_scal: usize,
+    lv_slots: usize,
     feat: Vec<f32>,
     scal_w: Vec<f32>,
     scal_b: Vec<f32>,
@@ -90,10 +91,19 @@ impl T2Nnue {
                 path.display()
             );
         }
-        let want_kid = CELLS * NET_SLOTS * if kid_unit { UNIT_CODES } else { 1 };
-        if n_kid != want_kid {
-            bail!("{}: {n_kid} kid vectors, want {want_kid}", path.display());
-        }
+        let unit_mul = if kid_unit { UNIT_CODES } else { 1 };
+        let want_46 = CELLS * NET_SLOTS_V46 * unit_mul;
+        let want_47 = CELLS * NET_SLOTS * unit_mul;
+        let lv_slots = if n_kid == want_46 {
+            NET_SLOTS_V46
+        } else if n_kid == want_47 {
+            NET_SLOTS
+        } else {
+            bail!(
+                "{}: {n_kid} kid vectors, want {want_46} or {want_47}",
+                path.display()
+            );
+        };
         let mut at = 28;
         let mut take = |n: usize| -> Result<Vec<f32>> {
             let end = at + 4 * n;
@@ -122,6 +132,7 @@ impl T2Nnue {
             tpool_b,
             n_feat,
             n_scal,
+            lv_slots,
             feat,
             scal_w,
             scal_b,
@@ -147,6 +158,10 @@ impl T2Nnue {
     /// node's own value.
     pub fn needs_trunk(&self) -> bool {
         self.tc > 0
+    }
+
+    pub fn lv_slots(&self) -> usize {
+        self.lv_slots
     }
 
     /// `trunk`: the turn start's trunk image (required by trunk models).
@@ -216,7 +231,12 @@ impl T2Nnue {
         let values = kids
             .iter()
             .map(|&(cell, slot)| {
-                let flat = cell as usize * NET_SLOTS + slot as usize;
+                assert!(
+                    (slot as usize) < self.lv_slots,
+                    "t2nnue slot {slot} >= lv_slots {}",
+                    self.lv_slots
+                );
+                let flat = cell as usize * self.lv_slots + slot as usize;
                 let k = if self.kid_unit {
                     flat * UNIT_CODES + units[cell as usize]
                 } else {
@@ -319,6 +339,10 @@ impl NnueSplit {
 impl LatticeEval for NnueSplit {
     fn use_match_equity_wrapper(&self) -> bool {
         self.gpu.use_match_equity_wrapper()
+    }
+
+    fn lv_slots(&self) -> usize {
+        self.nnue.lv_slots()
     }
 
     fn both(

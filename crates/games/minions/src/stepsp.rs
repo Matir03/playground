@@ -41,6 +41,7 @@ use crate::game::{Minions, MinionsState, BID_MAX, BID_MIN, MAX_TURNS};
 use crate::latgen::{lattice_bid_on_map_cap, pick_ordinal};
 use crate::lattice::{ExpandReq, Kind, Lattice, LatticeEval, Need};
 use crate::lattice_ui::{board_hex, turn_label_node};
+use crate::lview::NET_SLOTS;
 use crate::map::{generate_random_map, StandardMap, DEFAULT_GRAVEYARD_BB, STANDARD_MAPS};
 use crate::selfplay::random_opening_on_map;
 use crate::steps::{Stage, StepState, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16};
@@ -1119,6 +1120,7 @@ pub fn sampled_opening_on_map(
         for _ in 0..n {
             let mut lat = Lattice::new(s.clone())?;
             lat.use_match_equity = eval.use_match_equity_wrapper();
+            lat.allow_exile = eval.lv_slots() >= NET_SLOTS;
             if lat.terminal.is_some() {
                 continue 'again;
             }

@@ -55,18 +55,52 @@ class XHead(nn.Module):
 
 
 def load_nets(base, dev):
-    meta = json.load(open(os.path.join(base, "meta.json")))
+    with open(os.path.join(base, "meta.json")) as f:
+        meta = json.load(f)
+    net_p = os.path.join(base, "net.pt")
+    t2_p = os.path.join(base, "t2.pt")
     _sl.NORM = meta.get("norm", "bn")
-    _sl.GPOOL = L.has_gpool(os.path.join(base, "net.pt")) or L.has_gpool(os.path.join(base, "t2.pt"))
-    net1 = L.build_t1(meta["t1_arch"]).to(dev)
-    sd = torch.load(os.path.join(base, "net.pt"), map_location=dev)
+    _sl.GPOOL = L.has_gpool(net_p) or L.has_gpool(t2_p)
+    _sl.GPOOL_SE = bool(meta.get("gpool_se")) or L.has_gpool_se(net_p) or L.has_gpool_se(t2_p)
+    n_scalars = int(meta.get("n_scalars") or L.n_scalars_of(net_p, default=L.N_SCALARS_S16))
+    lv_slots = L.lv_slots_of(t2_p, default=L.LV_SLOTS_V46)
+    net1 = L.build_t1(
+        meta["t1_arch"],
+        hex_planes=bool(meta.get("hex_planes")) or L.has_hex_planes(net_p),
+        rich_head=bool(meta.get("t1_rich_head")) or L.has_t1_rich_head(net_p),
+        pos_tf=int(meta.get("pos_tf") or L.pos_tf_of(net_p)),
+        n_scalars=n_scalars,
+    ).to(dev)
+    sd = torch.load(net_p, map_location=dev)
     if isinstance(net1, L.PosNet):
-        sd = L.pos_from_res(sd)
+        sd = L.pos_from_res(sd, n_scalars=n_scalars)
     L.load_lenient(net1, sd, "tier 1")
     trunk = L.Trunk(net1).to(dev)
     ch, blocks, heads = L.parse_arch(meta["arch"])
-    t2 = L.T2Net(net1.stem[0].out_channels, ch, blocks, True, heads).to(dev)
-    L.load_lenient(t2, L.translate_t2(torch.load(os.path.join(base, "t2.pt"), map_location=dev), True, c_trunk=net1.stem[0].out_channels), "tier 2")
+    t2 = L.T2Net(
+        net1.stem[0].out_channels,
+        ch,
+        blocks,
+        True,
+        heads,
+        energy_arch=meta.get("energy_arch") or L.energy_arch_of(t2_p),
+        vhead_res=bool(meta.get("vhead_res")) or L.has_vhead_res(t2_p),
+        kid_move_gather=bool(meta.get("kid_move_gather")) or L.has_kid_move_gather(t2_p),
+        kid_adv=bool(meta.get("kid_adv")) or L.has_kid_adv(t2_p),
+        n_scalars=n_scalars,
+        lv_slots=lv_slots,
+    ).to(dev)
+    L.load_lenient(
+        t2,
+        L.translate_t2(
+            torch.load(t2_p, map_location=dev),
+            True,
+            c_trunk=net1.stem[0].out_channels,
+            n_scalars=n_scalars,
+            lv_slots=lv_slots,
+        ),
+        "tier 2",
+    )
     return trunk, t2, ch, meta
 
 

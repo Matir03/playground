@@ -1011,11 +1011,13 @@ def load_frozen_backbone(model_dir: str, dev: torch.device) -> Tuple[nn.Module, 
     energy_arch = meta.get("energy_arch") or L.energy_arch_of(t2_path)
     t1_arch = meta.get("t1_arch", "pos:96x8")
     t2_arch = meta.get("arch", "96x6")
+    n_scalars = int(meta.get("n_scalars") or L.n_scalars_of(net_path, default=L.N_SCALARS_S16))
+    lv_slots = L.lv_slots_of(t2_path, default=L.LV_SLOTS_V46) if lview else L.LV_SLOTS_V46
 
-    net1 = L.build_t1(t1_arch, hex_planes=hex_planes, rich_head=t1_rich_head, pos_tf=pos_tf).to(dev)
+    net1 = L.build_t1(t1_arch, hex_planes=hex_planes, rich_head=t1_rich_head, pos_tf=pos_tf, n_scalars=n_scalars).to(dev)
     sd1 = torch.load(net_path, map_location=dev)
     if isinstance(net1, L.PosNet):
-        sd1 = L.pos_from_res(sd1)
+        sd1 = L.pos_from_res(sd1, n_scalars=n_scalars)
     L.load_lenient(net1, sd1, "factor_lab.tier1", allow_fresh_head=t1_rich_head)
     trunk = L.Trunk(net1, update_unused_head_bn=False).to(dev)
     c_trunk = net1.stem[0].out_channels
@@ -1031,8 +1033,10 @@ def load_frozen_backbone(model_dir: str, dev: torch.device) -> Tuple[nn.Module, 
         vhead_res=vhead_res,
         kid_move_gather=kid_move_gather,
         kid_adv=kid_adv,
+        n_scalars=n_scalars,
+        lv_slots=lv_slots,
     ).to(dev)
-    sd2 = L.translate_t2(torch.load(t2_path, map_location=dev), lview)
+    sd2 = L.translate_t2(torch.load(t2_path, map_location=dev), lview, c_trunk=c_trunk, n_scalars=n_scalars, lv_slots=lv_slots)
     L.load_lenient(t2, sd2, "factor_lab.tier2", allow_fresh_ehead=False)
 
     trunk.eval()

@@ -43,7 +43,9 @@ use crate::game::{
     MAX_CYCLE, MAX_TURNS, PHASE_ATTACK, PHASE_SPAWN,
 };
 use crate::legal::Edits;
+use crate::lview::NET_SLOTS;
 use crate::map::{dist, NO_CELL, NUM_CELLS};
+use crate::steps::cand_log::on as cand_log_on;
 use crate::steps::{
     apply_noncombat_moves_on_fc_post, attack_part_fast, cand_log, combat_core_masks, exact_realize,
     recycle_wits, take_undecided, turn_actions, witness_is_pending, Exact, Known, SparseOut, Stage,
@@ -51,8 +53,8 @@ use crate::steps::{
 };
 use crate::tally;
 use crate::turn::{
-    kill_damage_against, offset_index, TurnSpec, MOVE_DEST, MOVE_OFF, NO_MOVE, N_OFFSETS,
-    TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
+    kill_damage_against, move_dest_opt, offset_index, TurnSpec, MOVE_EXILE, MOVE_OFF, NO_MOVE,
+    N_MOVE_CHOICES, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
 };
 use crate::units::{Attack, Unit, BUYABLE};
 
@@ -685,6 +687,12 @@ pub trait LatticeEval: Send + Sync {
     /// evaluators, `false` for native 22-scalar multi-point models).
     fn use_match_equity_wrapper(&self) -> bool {
         true
+    }
+
+    /// Number of per-cell policy/value slots supported by this evaluator
+    /// (`46` for legacy pre-exile models, `47` for exile-aware models).
+    fn lv_slots(&self) -> usize {
+        NET_SLOTS
     }
 }
 
@@ -1428,6 +1436,9 @@ pub struct Lattice {
     /// `match_equity` wrapper on `points_to_win > 1` states (`true` for 16-scalar
     /// nets, `false` for native 22-scalar multi-point nets).
     pub use_match_equity: bool,
+    /// Whether `Stage::Moves` kids and mutation followups include `MOVE_EXILE`
+    /// (`eval.lv_slots() >= NET_SLOTS`; `false` for 46-slot legacy nets).
+    pub allow_exile: bool,
     /// Kids whose node is being made on the pool (parent, kid), and per parent how many.
     child_out: std::collections::HashSet<(u32, u16)>,
     child_par: HashMap<u32, u16>,
@@ -1678,7 +1689,7 @@ fn order_cands_by_prior<R: Rng>(
         return false;
     }
     let unseen = min_seen - 1.0;
-    let mut scores = [0.0f32; N_OFFSETS];
+    let mut scores = [0.0f32; N_MOVE_CHOICES];
     for (i, &c) in cands.iter().enumerate() {
         let idx = c as usize;
         let lp = if idx < row.len() && row[idx] != i16::MIN {
@@ -1713,6 +1724,7 @@ struct NcVar {
     cell: u8,
     old_k: u8,
     old_dest: u8,
+    can_exile: bool,
     reach_unblocked: Bb,
 }
 
@@ -1744,8 +1756,13 @@ fn min_buy_cost() -> u16 {
 }
 
 #[inline]
-fn collect_move_cands(cell: u8, old_k: u8, valid: Bb) -> ([u8; N_OFFSETS], usize) {
-    let mut cands = [0u8; N_OFFSETS];
+fn collect_move_cands(
+    cell: u8,
+    old_k: u8,
+    valid: Bb,
+    can_exile: bool,
+) -> ([u8; N_MOVE_CHOICES], usize) {
+    let mut cands = [0u8; N_MOVE_CHOICES];
     let mut nc = 0usize;
     for d in cells(valid) {
         let k = MOVE_OFF[cell as usize][d as usize];
@@ -1753,6 +1770,10 @@ fn collect_move_cands(cell: u8, old_k: u8, valid: Bb) -> ([u8; N_OFFSETS], usize
             cands[nc] = k;
             nc += 1;
         }
+    }
+    if can_exile && old_k != MOVE_EXILE {
+        cands[nc] = MOVE_EXILE;
+        nc += 1;
     }
     (cands, nc)
 }
@@ -3962,6 +3983,7 @@ impl Lattice {
             async_prep: false,
             async_child: true,
             use_match_equity: true,
+            allow_exile: true,
             child_out: std::collections::HashSet::new(),
             child_par: HashMap::new(),
             sink_from_kid: false,
@@ -4673,6 +4695,7 @@ impl Lattice {
             &self.wit0,
             self.combat_split,
             self.canon_spawns,
+            self.allow_exile,
         );
         self.prep_finish(n, local.fm, out)
     }
@@ -4797,6 +4820,7 @@ impl Lattice {
             wit0: self.wit0,
             combat_split: self.combat_split,
             canon_spawns: self.canon_spawns,
+            allow_exile: self.allow_exile,
         }))
     }
 
@@ -8634,6 +8658,7 @@ impl Lattice {
         c_puct: f32,
     ) -> Result<(u32, f32, bool)> {
         self.use_match_equity = eval.use_match_equity_wrapper();
+        self.allow_exile = eval.lv_slots() >= NET_SLOTS;
         loop {
             match self.advance(&mut cur, c_puct)? {
                 Need::Expand(n) => {
@@ -8699,6 +8724,10 @@ pub struct HybridEval {
 impl LatticeEval for HybridEval {
     fn use_match_equity_wrapper(&self) -> bool {
         self.values.use_match_equity_wrapper() && self.expand.use_match_equity_wrapper()
+    }
+
+    fn lv_slots(&self) -> usize {
+        self.expand.lv_slots()
     }
 
     fn both(
@@ -10637,7 +10666,7 @@ impl Lattice {
                         let d = if mk == NO_MOVE || mk == 0 {
                             f
                         } else {
-                            MOVE_DEST[f as usize][mk as usize]
+                            move_dest_opt(f as usize, mk).map_or(NO_CELL, |d| d as u8)
                         };
                         if d != NO_CELL {
                             all_dests |= bit(d);
@@ -10675,13 +10704,10 @@ impl Lattice {
                     let old_dest = if old_k == 0 {
                         u
                     } else {
-                        MOVE_DEST[u as usize][old_k as usize]
+                        move_dest_opt(u as usize, old_k).map_or(NO_CELL, |d| d as u8)
                     };
-                    let other_dests = if old_dest == NO_CELL {
-                        ctx.all_dests
-                    } else {
-                        ctx.all_dests & !bit(old_dest)
-                    };
+                    let old_bit = if old_dest == NO_CELL { 0 } else { bit(old_dest) };
+                    let other_dests = ctx.all_dests & !old_bit;
                     let st = unit.stats();
                     let pass = if st.flying {
                         FULL
@@ -10694,8 +10720,8 @@ impl Lattice {
                         bit(u)
                     };
                     let blocked = other_dests | ctx.staying_enemies;
-                    let valid = reach & !blocked & !bit(old_dest);
-                    let mut cands = [0u8; N_OFFSETS];
+                    let valid = reach & !blocked & !old_bit;
+                    let mut cands = [0u8; N_MOVE_CHOICES];
                     let mut nc = 0usize;
                     for d in cells(valid) {
                         let k = MOVE_OFF[u as usize][d as usize];
@@ -10703,6 +10729,10 @@ impl Lattice {
                             cands[nc] = k;
                             nc += 1;
                         }
+                    }
+                    if self.allow_exile && !st.necromancer && old_k != MOVE_EXILE {
+                        cands[nc] = MOVE_EXILE;
+                        nc += 1;
                     }
                     let guided = order_cands_by_prior(
                         &mut cands[..nc],
@@ -10729,13 +10759,15 @@ impl Lattice {
                                     continue;
                                 }
                             } else if can_predict_spawns {
-                                let new_dest = MOVE_DEST[u as usize][k as usize];
+                                let new_dest =
+                                    move_dest_opt(u as usize, k).map_or(NO_CELL, |d| d as u8);
+                                let new_bit = if new_dest == NO_CELL { 0 } else { bit(new_dest) };
                                 let new_sp = if st.spawn {
-                                    (ctx.spawn_sources & !bit(old_dest)) | bit(new_dest)
+                                    (ctx.spawn_sources & !old_bit) | new_bit
                                 } else {
                                     ctx.spawn_sources
                                 };
-                                let new_occ = other_dests | bit(new_dest) | ctx.staying_enemies;
+                                let new_occ = other_dests | new_bit | ctx.staying_enemies;
                                 let open_new = dilate(new_sp) & (FULL & !new_occ);
                                 let pred_key = self.predict_spawn_key(fm_cand_key, open_new, &spec);
                                 if self.index.get(&self.nodes, &pred_key).is_some() {
@@ -10930,27 +10962,36 @@ impl Lattice {
             let old_dest = if old_k == 0 {
                 u
             } else {
-                MOVE_DEST[u as usize][old_k as usize]
+                move_dest_opt(u as usize, old_k).map_or(NO_CELL, |d| d as u8)
             };
             if old_dest != NO_CELL {
                 all_dests |= bit(old_dest);
             }
-            if !base.can_move_piece(u) || old_dest == NO_CELL {
+            let st = unit.stats();
+            let can_exile = self.allow_exile && !st.necromancer;
+            let can_move = base.can_move_piece(u);
+            if !can_move && !can_exile {
                 continue;
             }
-            let st = unit.stats();
             let pass = if st.flying {
                 FULL
             } else {
                 FULL & !(staying_enemies | base.water)
             };
-            let reach_unblocked = reachable(bit(u), st.speed, pass) & !blocked;
-            if reach_unblocked & !bit(old_dest) != 0 {
+            let reach_unblocked = if can_move {
+                reachable(bit(u), st.speed, pass) & !blocked
+            } else {
+                bit(u) & !blocked
+            };
+            let old_bit = if old_dest == NO_CELL { 0 } else { bit(old_dest) };
+            let can_alt_exile = can_exile && old_k != MOVE_EXILE;
+            if (reach_unblocked & !old_bit) != 0 || can_alt_exile {
                 nc_vars.push(NcVar {
                     var: v,
                     cell: u,
                     old_k,
                     old_dest,
+                    can_exile,
                     reach_unblocked,
                 });
             }
@@ -11019,9 +11060,10 @@ impl Lattice {
             return None;
         }
         let nv = ctx.nc_vars[rng.gen_range(0..ctx.nc_vars.len())];
-        let other_dests = ctx.all_dests & !bit(nv.old_dest);
-        let valid = nv.reach_unblocked & !other_dests & !bit(nv.old_dest);
-        let (mut cands, nc) = collect_move_cands(nv.cell, nv.old_k, valid);
+        let old_bit = if nv.old_dest == NO_CELL { 0 } else { bit(nv.old_dest) };
+        let other_dests = ctx.all_dests & !old_bit;
+        let valid = nv.reach_unblocked & !other_dests & !old_bit;
+        let (mut cands, nc) = collect_move_cands(nv.cell, nv.old_k, valid, nv.can_exile);
         if nc == 0 {
             return None;
         }
@@ -11128,9 +11170,11 @@ impl Lattice {
         let nv1 = ctx.nc_vars[i1];
         let nv2 = ctx.nc_vars[i2];
         // Exclude both old destinations so 2-unit shifts and 2-cycles are directly legal.
-        let rest_dests = ctx.all_dests & !bit(nv1.old_dest) & !bit(nv2.old_dest);
-        let valid1 = nv1.reach_unblocked & !rest_dests & !bit(nv1.old_dest);
-        let (mut cands1, nc1) = collect_move_cands(nv1.cell, nv1.old_k, valid1);
+        let old1_bit = if nv1.old_dest == NO_CELL { 0 } else { bit(nv1.old_dest) };
+        let old2_bit = if nv2.old_dest == NO_CELL { 0 } else { bit(nv2.old_dest) };
+        let rest_dests = ctx.all_dests & !old1_bit & !old2_bit;
+        let valid1 = nv1.reach_unblocked & !rest_dests & !old1_bit;
+        let (mut cands1, nc1) = collect_move_cands(nv1.cell, nv1.old_k, valid1, nv1.can_exile);
         if nc1 == 0 {
             return None;
         }
@@ -11148,16 +11192,18 @@ impl Lattice {
                 cands1.swap(c1i, cj);
             }
             let k1 = cands1[c1i];
-            let d1 = if k1 == 0 {
-                nv1.cell
+            let d1_bit = if k1 == 0 {
+                bit(nv1.cell)
+            } else if k1 == MOVE_EXILE {
+                0
             } else {
-                MOVE_DEST[nv1.cell as usize][k1 as usize]
+                let Some(d1) = move_dest_opt(nv1.cell as usize, k1) else {
+                    continue;
+                };
+                bit(d1 as u8)
             };
-            if d1 == NO_CELL {
-                continue;
-            }
-            let valid2 = nv2.reach_unblocked & !(rest_dests | bit(d1)) & !bit(nv2.old_dest);
-            let (mut cands2, nc2) = collect_move_cands(nv2.cell, nv2.old_k, valid2);
+            let valid2 = nv2.reach_unblocked & !(rest_dests | d1_bit) & !old2_bit;
+            let (mut cands2, nc2) = collect_move_cands(nv2.cell, nv2.old_k, valid2, nv2.can_exile);
             if nc2 == 0 {
                 continue;
             }
@@ -11212,9 +11258,10 @@ impl Lattice {
             return None;
         }
         let nv = ctx.nc_vars[rng.gen_range(0..ctx.nc_vars.len())];
-        let other_dests = ctx.all_dests & !bit(nv.old_dest);
-        let valid = nv.reach_unblocked & !other_dests & !bit(nv.old_dest);
-        let (mut cands, nc) = collect_move_cands(nv.cell, nv.old_k, valid);
+        let old_bit = if nv.old_dest == NO_CELL { 0 } else { bit(nv.old_dest) };
+        let other_dests = ctx.all_dests & !old_bit;
+        let valid = nv.reach_unblocked & !other_dests & !old_bit;
+        let (mut cands, nc) = collect_move_cands(nv.cell, nv.old_k, valid, nv.can_exile);
         if nc == 0 {
             return None;
         }
@@ -12448,6 +12495,7 @@ pub struct PrepCtx {
     wit0: TurnSpec,
     combat_split: bool,
     canon_spawns: bool,
+    allow_exile: bool,
 }
 
 fn key_witness_from(
@@ -12530,6 +12578,7 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
         &ctx.wit0,
         ctx.combat_split,
         ctx.canon_spawns,
+        ctx.allow_exile,
     )
 }
 
@@ -12543,6 +12592,7 @@ fn prep_compute_inner(
     wit0: &TurnSpec,
     combat_split: bool,
     canon_spawns: bool,
+    allow_exile: bool,
 ) -> PrepOut {
     tally::tick();
     let xk = local.xk;
@@ -12629,28 +12679,52 @@ fn prep_compute_inner(
                 logs.push((v, log));
                 parts.push((v, c, o, w, sp.same, sp.ed, e0));
             }
-            let total = parts.iter().map(|p| p.2.len()).sum();
+            let drop_exile = local.stage == Stage::Moves && !allow_exile;
+            if drop_exile && parts.iter().any(|p| p.2.iter().all(|&x| x == MOVE_EXILE)) {
+                cand_log_on(false);
+                return PrepOut {
+                    kids,
+                    wits,
+                    wloc,
+                    edits,
+                    new_nogoods,
+                    logs,
+                    err: None,
+                };
+            }
+            let total: usize = parts
+                .iter()
+                .map(|p| {
+                    if drop_exile {
+                        p.2.iter().filter(|&&x| x != MOVE_EXILE).count()
+                    } else {
+                        p.2.len()
+                    }
+                })
+                .sum();
             kids.reserve_exact(total);
             wloc.reserve_exact(total);
             wits.reserve_exact(parts.len());
             for (v, c, o, w, same, ed, e0) in parts {
                 let pi = wits.len() as u32;
-                kids.extend(o.iter().map(|&x| kid(v, x, c)));
-                if same | ed == 0 {
-                    wloc.extend((0..o.len() as u32).map(|i| (pi, i)));
-                } else {
-                    let (mut b, mut e) = (0u32, e0);
-                    wloc.extend((0..o.len()).map(|i| {
-                        if same >> i & 1 != 0 {
-                            (pi, SAME_WIT)
-                        } else if ed >> i & 1 != 0 {
-                            e += 1;
-                            (pi, EDITS | (e - 1))
-                        } else {
-                            b += 1;
-                            (pi, b - 1)
-                        }
-                    }));
+                let (mut b, mut e) = (0u32, e0);
+                for (i, &x) in o.iter().enumerate() {
+                    let loc = if same | ed == 0 {
+                        (pi, i as u32)
+                    } else if same >> i & 1 != 0 {
+                        (pi, SAME_WIT)
+                    } else if ed >> i & 1 != 0 {
+                        e += 1;
+                        (pi, EDITS | (e - 1))
+                    } else {
+                        b += 1;
+                        (pi, b - 1)
+                    };
+                    if drop_exile && x == MOVE_EXILE {
+                        continue;
+                    }
+                    kids.push(kid(v, x, c));
+                    wloc.push(loc);
                 }
                 debug_assert_eq!(w.len(), o.len() - (same | ed).count_ones() as usize);
                 wits.push(w);
@@ -14764,6 +14838,7 @@ pub(crate) mod tests {
         let r4 = lat.select(node_id, 1.5).unwrap();
         assert!(!lat.nodes[node_id as usize].kids[r4].dead);
         // puct_cool > 0: at extra_n = 0, T_eff == 1.0 (matches baseline).
+        lat.nodes[node_id as usize].n = 0;
         lat.var_order = 0;
         lat.puct_temp = 1.0;
         lat.puct_cool = 0.0;
@@ -18563,5 +18638,197 @@ mod mp_solver_tests {
         // Without wrapper: raw 0.5 -> for_root flips to 1 - 0.5 = 0.5.
         assert!((lat_wrap.nodes[sink_w as usize].value.unwrap() - 0.75).abs() < 1e-6);
         assert!((lat_raw.nodes[sink_r as usize].value.unwrap() - 0.5).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod exile_tests {
+    use anyhow::Result;
+    use playground_core::Game;
+
+    use super::{
+        necro_kill, necro_kill_min_rebate, Cursor, ExpandOut, ExpandReq, Lattice, LatticeEval,
+        ValueOut,
+    };
+    use crate::game::{Minions, MinionsMove, MinionsState, PHASE_ATTACK};
+    use crate::lview::{NET_SLOTS, NET_SLOTS_V46};
+    use crate::map::{idx, N, NEIGHBORS, NO_CELL};
+    use crate::steps::{turn_actions, Stage, StepState};
+    use crate::tier1::{T1Params, Tier1};
+    use crate::turn::MOVE_EXILE;
+    use crate::units::{Unit, NUM_UNITS};
+
+    fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
+        s.cells[c as usize] = 1 + u as u8 + NUM_UNITS as u8 * side;
+    }
+
+    struct SlotDummyEval {
+        slots: usize,
+    }
+
+    impl LatticeEval for SlotDummyEval {
+        fn lv_slots(&self) -> usize {
+            self.slots
+        }
+
+        fn both(
+            &self,
+            reqs: &[ExpandReq],
+            states: &[&StepState],
+        ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+            let ex = reqs
+                .iter()
+                .map(|r| ExpandOut {
+                    logits: vec![0.0; r.slots.len()],
+                    values: vec![0.5; r.slots.len()],
+                    value: 0.5,
+                    energy: f32::NAN,
+                    trunk: None,
+                })
+                .collect();
+            let va = states
+                .iter()
+                .map(|_| ValueOut {
+                    v: 0.5,
+                    trunk: None,
+                })
+                .collect();
+            Ok((ex, va))
+        }
+    }
+
+    #[test]
+    fn necro_kill_and_min_rebate_find_one_hex_exile_relay() {
+        // Enemy Necromancer (7 HP) at (N-1, N-1) with ONLY ONE open adjacent hex h = (N-1, N-2);
+        // every other adjacent hex holds an enemy Warg so neither flying Skeleton nor Serpent can land there.
+        // Skeleton (5 dmg, speed 1) at (N-1, N-3) + Serpent (3 dmg, speed 2) at (N-1, N-4) relay via h!
+        let mut s = MinionsState::with_bid(0);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.graveyards = 0;
+        s.water = 0;
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+
+        let n = N as u8;
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(n - 1, n - 1);
+        let c_h = idx(n - 1, n - 2);
+        let c_skel = idx(n - 1, n - 3);
+        let c_serp = idx(n - 1, n - 4);
+
+        put(&mut s, c_n0, 0, Unit::Necromancer);
+        put(&mut s, c_n1, 1, Unit::Necromancer);
+        put(&mut s, c_skel, 0, Unit::Skeleton);
+        put(&mut s, c_serp, 0, Unit::Serpent);
+        for &nb in &NEIGHBORS[c_n1 as usize] {
+            if nb != NO_CELL && nb != c_h {
+                put(&mut s, nb, 1, Unit::Warg);
+            }
+        }
+
+        let st = StepState::begin(&s, 11);
+
+        // 1. necro_kill finds the 1-hex exile relay and wins legally.
+        let win_st = necro_kill(&st).expect("necro_kill must find 1-hex exile relay");
+        let acts = turn_actions(&s, win_st.done()).expect("necro_kill turn_actions");
+        assert!(
+            acts.iter().any(|m| matches!(m, MinionsMove::Exile { .. })),
+            "expected an Exile action in necro_kill relay: {acts:?}"
+        );
+        let mut cur = s.clone();
+        for mv in &acts {
+            assert!(Minions::is_legal(&cur, mv), "illegal necro_kill move {mv:?}");
+            cur = Minions::apply(&cur, mv);
+        }
+        assert_eq!(cur.winner, 1, "necro_kill relay must win");
+
+        // 2. necro_kill_min_rebate ALSO finds the 1-hex exile relay and wins legally.
+        let pt = necro_kill_min_rebate(&s)
+            .expect("necro_kill_min_rebate must find 1-hex exile relay");
+        assert!(
+            pt.actions
+                .iter()
+                .any(|m| matches!(m, MinionsMove::Exile { .. })),
+            "expected an Exile action in necro_kill_min_rebate relay: {:?}",
+            pt.actions
+        );
+        let mut cur_mr = s.clone();
+        for mv in &pt.actions {
+            assert!(
+                Minions::is_legal(&cur_mr, mv),
+                "illegal necro_kill_min_rebate move {mv:?}"
+            );
+            cur_mr = Minions::apply(&cur_mr, mv);
+        }
+        assert_eq!(cur_mr.winner, 1, "necro_kill_min_rebate relay must win");
+    }
+
+    #[test]
+    fn lattice_and_tier1_gate_move_exile_by_eval_lv_slots() {
+        let mut s = MinionsState::with_bid(0);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+
+        let n = N as u8;
+        let c_n0 = idx(0, 0);
+        let c_z0 = idx(1, 0);
+        let c_n1 = idx(n - 1, n - 1);
+        put(&mut s, c_n0, 0, Unit::Necromancer);
+        put(&mut s, c_z0, 0, Unit::Zombie);
+        put(&mut s, c_n1, 1, Unit::Necromancer);
+
+        let st = StepState::begin(&s, 5);
+        let eval46 = SlotDummyEval {
+            slots: NET_SLOTS_V46,
+        };
+        let eval47 = SlotDummyEval { slots: NET_SLOTS };
+
+        // 1. 46-slot model: Lattice omits MOVE_EXILE from all Stage::Moves kids.
+        let mut lat46 = Lattice::new(st.clone()).unwrap();
+        let _ = lat46.descend(&eval46, Cursor::at(0, 0.0), 1.5).unwrap();
+        assert!(!lat46.allow_exile);
+        for nd in &lat46.nodes {
+            if nd.stage == Stage::Moves {
+                assert!(
+                    nd.kids.iter().all(|k| k.choice != MOVE_EXILE),
+                    "46-slot model must never offer MOVE_EXILE"
+                );
+            }
+        }
+
+        // 2. 47-slot model: Lattice includes MOVE_EXILE for Zombie, never for Necromancer.
+        let mut lat47 = Lattice::new(st.clone()).unwrap();
+        let _ = lat47.descend(&eval47, Cursor::at(0, 0.0), 1.5).unwrap();
+        assert!(lat47.allow_exile);
+        let mut saw_zombie_exile = false;
+        for nd in &lat47.nodes {
+            if nd.stage == Stage::Moves {
+                for k in &nd.kids {
+                    if k.choice == MOVE_EXILE {
+                        assert_ne!(k.cell, c_n0, "Necromancer must never have MOVE_EXILE kid");
+                        if k.cell == c_z0 {
+                            saw_zombie_exile = true;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(saw_zombie_exile, "47-slot model must offer MOVE_EXILE for friendly Zombie");
+
+        // 3. Tier1 propagates allow_exile to its root lattice from eval.lv_slots().
+        let mut t46 = Tier1::new(st.clone(), T1Params::default());
+        t46.run(&eval46, 2).unwrap();
+        assert!(!t46.allow_exile);
+        assert!(!t46.nodes[0].lattice.as_ref().unwrap().allow_exile);
+
+        let mut t47 = Tier1::new(st, T1Params::default());
+        t47.run(&eval47, 2).unwrap();
+        assert!(t47.allow_exile);
+        assert!(t47.nodes[0].lattice.as_ref().unwrap().allow_exile);
     }
 }

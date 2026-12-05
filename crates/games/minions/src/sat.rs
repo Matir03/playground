@@ -29,11 +29,14 @@
 //! declaration, and one landing on a dead unit is simply not made.
 //! [`verify`] replays a witness's schedule through the game rules.
 
-use crate::bitboard::{bit, cells, dilate, has};
+use std::mem::take;
+
+use crate::bitboard::{bit, cells, dilate, has, Bb};
 use crate::game::{Minions, MinionsMove, MinionsState};
-use crate::map::NUM_CELLS;
+use crate::map::{NO_CELL, NUM_CELLS};
 use crate::turn::{
-    offset_index, TurnSpec, MOVE_DEST, N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
+    move_dest_opt, offset_index, TurnSpec, MOVE_DEST, MOVE_EXILE, N_OFFSETS, TARGET_KILL,
+    TARGET_STAY, TARGET_UNSUMMON,
 };
 use crate::units::{Attack, Unit};
 use playground_core::Game;
@@ -87,12 +90,17 @@ pub fn sat_conflicts() -> i32 {
 struct Friend {
     cell: u8,
     unit: Unit,
-    /// Final-cell candidates and their variables (the origin first).
+    /// Operating-hex candidates and their variables (the origin first).
     dest: Vec<(u8, i32)>,
+    /// Final-cell literals `(!exiled && dest == d)` for single-literal `Fix::Move` / `NotMove`.
+    final_at: Vec<(u8, i32)>,
     /// Attack candidates: (enemy index, variable).
     att: Vec<(usize, i32)>,
+    /// Exile variable (0 for necromancer, which cannot be exiled).
+    exiled: i32,
     ev_move: usize,
     ev_att: usize,
+    ev_exile: usize,
 }
 
 struct Enemy {
@@ -124,9 +132,9 @@ pub struct TurnSat {
     /// `before[x * n_ev + y]`: event x happens before event y.
     before: Vec<i32>,
     n_ev: usize,
-    /// While encoding: (destination variable, friend there, its move event,
-    /// the mover's move event) -- tied once every friend has its variables.
-    pending_vacate: Vec<(i32, usize, usize, usize)>,
+    /// While encoding: (destination variable, mover friend index, occupant
+    /// friend index) -- tied once every friend has its variables.
+    pending_vacate: Vec<(i32, usize, usize)>,
     /// Clauses added (for the slow-call dump).
     pub n_clauses: u64,
     /// The `tie` variables of pairs of friends' moves (indices, lower first).
@@ -181,9 +189,12 @@ impl TurnSat {
                     cell: c,
                     unit,
                     dest: Vec::new(),
+                    final_at: Vec::new(),
                     att: Vec::new(),
+                    exiled: 0,
                     ev_move: 0,
                     ev_att: 0,
+                    ev_exile: usize::MAX,
                 }),
                 Some((_, unit)) => {
                     enemy_at[c as usize] = t.enemies.len();
@@ -206,7 +217,14 @@ impl TurnSat {
         for (i, e) in t.enemies.iter_mut().enumerate() {
             e.ev_rem = 2 * nf + i;
         }
-        t.n_ev = 2 * nf + ne;
+        let mut next_ev = 2 * nf + ne;
+        for f in t.friends.iter_mut() {
+            if !f.unit.stats().necromancer {
+                f.ev_exile = next_ev;
+                next_ev += 1;
+            }
+        }
+        t.n_ev = next_ev;
         let n = t.n_ev;
         t.before = vec![0; n * n];
         for x in 0..n {
@@ -252,6 +270,8 @@ impl TurnSat {
             let (o, unit) = (t.friends[fi].cell, t.friends[fi].unit);
             let st = unit.stats();
             let stay = t.var();
+            let exiled = if st.necromancer { 0 } else { t.var() };
+            t.friends[fi].exiled = exiled;
             t.friends[fi].dest.push((o, stay));
             let mut cand: Vec<(u8, Vec<u64>)> = Vec::new();
             for k in 1..N_OFFSETS {
@@ -285,8 +305,7 @@ impl TurnSat {
                     Some((0, _)) => {
                         // That friend may not have its variables yet: tied below.
                         let v = t.friends.iter().position(|f| f.cell == d).unwrap();
-                        let ev_v = t.friends[v].ev_move;
-                        t.pending_vacate.push((x, v, ev_v, ev_m));
+                        t.pending_vacate.push((x, fi, v));
                     }
                     Some((_, _)) => {
                         let e = enemy_at[d as usize];
@@ -319,7 +338,21 @@ impl TurnSat {
             }
             t.clause(&dvars);
             t.amo(&dvars);
-            // Attacks: an enemy adjacent to the final cell.
+            // Single-literal `final_at(fi, d) <-> (!exiled && dest == d)`.
+            let dest_snap = t.friends[fi].dest.clone();
+            for (d, x) in dest_snap {
+                let fv = if exiled == 0 {
+                    x
+                } else {
+                    let fv = t.var();
+                    t.clause(&[-fv, -exiled]);
+                    t.clause(&[-fv, x]);
+                    t.clause(&[fv, exiled, -x]);
+                    fv
+                };
+                t.friends[fi].final_at.push((d, fv));
+            }
+            // Attacks: an enemy adjacent to the operating cell.
             let mut avars = Vec::new();
             for ei in 0..ne {
                 let ec = t.enemies[ei].cell;
@@ -354,27 +387,100 @@ impl TurnSat {
                 t.clause(&[-a, st_e, bb]);
             }
             t.amo(&avars);
+            // Exile timing and dominance: move before exile, attack before exile,
+            // and never move-without-attack just to exile elsewhere.
+            if exiled != 0 {
+                let (ev_m, ev_a, ev_e) = (
+                    t.friends[fi].ev_move,
+                    t.friends[fi].ev_att,
+                    t.friends[fi].ev_exile,
+                );
+                let b_me = t.b(ev_m, ev_e);
+                t.clause(&[-exiled, stay, b_me]);
+                let b_ae = t.b(ev_a, ev_e);
+                for &a in &avars {
+                    t.clause(&[-exiled, -a, b_ae]);
+                }
+                let mut dom = Vec::with_capacity(2 + avars.len());
+                dom.push(-exiled);
+                dom.push(stay);
+                dom.extend_from_slice(&avars);
+                t.clause(&dom);
+            }
         }
-        // Destinations held by friends: that friend moves first, or at once
-        // (a tie: part of a cyclic move).
-        for (x, v, ev_v, ev_m) in std::mem::take(&mut t.pending_vacate) {
+        // Destinations held by friends: that friend either moves away first
+        // (or at once in a tie/cycle), or stays and exiles before `fi` enters.
+        for (x, fi, v) in take(&mut t.pending_vacate) {
             let vstay = t.friends[v].dest[0].1;
+            let vex = t.friends[v].exiled;
+            let ev_m = t.friends[fi].ev_move;
+            let ev_v = t.friends[v].ev_move;
             let bb = t.b(ev_v, ev_m);
-            let tie = t.tie(ev_m / 2, v);
-            t.clause(&[-x, -vstay]);
-            t.clause(&[-x, bb, tie]);
+            let tie = t.tie(fi, v);
+            if vex == 0 {
+                t.clause(&[-x, -vstay]);
+                t.clause(&[-x, bb, tie]);
+            } else {
+                let b_ex = t.b(t.friends[v].ev_exile, ev_m);
+                t.clause(&[-x, -vstay, vex]);
+                t.clause(&[-x, -vstay, b_ex]);
+                t.clause(&[-x, vstay, bb, tie]);
+            }
         }
-        // One unit per final cell; a staying enemy holds its cell.
+        // Operating-hex sharing: at most one non-exiling occupant; two movers
+        // may share `c` iff the first one exiles at `c` before the second enters.
+        // A staying enemy excludes every friend from `c`.
         for c in 0..NUM_CELLS as u8 {
-            let mut lits: Vec<i32> = t
+            let users: Vec<(usize, i32)> = t
                 .friends
                 .iter()
-                .flat_map(|f| f.dest.iter().filter(|&&(d, _)| d == c).map(|&(_, v)| v))
+                .enumerate()
+                .filter_map(|(fi, f)| {
+                    f.dest
+                        .iter()
+                        .find(|&&(d, _)| d == c)
+                        .map(|&(_, v)| (fi, v))
+                })
                 .collect();
             if enemy_at[c as usize] != usize::MAX {
-                lits.push(t.enemies[enemy_at[c as usize]].fate[0]);
+                let e_stay = t.enemies[enemy_at[c as usize]].fate[0];
+                for &(_, v) in &users {
+                    t.clause(&[-v, -e_stay]);
+                }
             }
-            t.amo(&lits);
+            for i in 0..users.len() {
+                for j in i + 1..users.len() {
+                    let (u, xu) = users[i];
+                    let (v, xv) = users[j];
+                    if t.friends[u].cell == c || t.friends[v].cell == c {
+                        // Already constrained by `pending_vacate`: the initial
+                        // occupant must exile at `c` before the mover enters.
+                        continue;
+                    }
+                    let u_ex = t.friends[u].exiled;
+                    let v_ex = t.friends[v].exiled;
+                    if u_ex == 0 && v_ex == 0 {
+                        t.clause(&[-xu, -xv]);
+                    } else {
+                        let mut cl = vec![-xu, -xv];
+                        if u_ex != 0 {
+                            let u_first = t.var();
+                            let b_uv = t.b(t.friends[u].ev_exile, t.friends[v].ev_move);
+                            t.clause(&[-u_first, u_ex]);
+                            t.clause(&[-u_first, b_uv]);
+                            cl.push(u_first);
+                        }
+                        if v_ex != 0 {
+                            let v_first = t.var();
+                            let b_vu = t.b(t.friends[v].ev_exile, t.friends[u].ev_move);
+                            t.clause(&[-v_first, v_ex]);
+                            t.clause(&[-v_first, b_vu]);
+                            cl.push(v_first);
+                        }
+                        t.clause(&cl);
+                    }
+                }
+            }
         }
         // Damage and fates.
         for ei in 0..ne {
@@ -523,11 +629,24 @@ impl TurnSat {
         for &f in fixes {
             let lit = match f {
                 Fix::Move { cell, k } | Fix::NotMove { cell, k } => {
-                    let d = MOVE_DEST[cell as usize][k as usize];
-                    self.friends
-                        .iter()
-                        .find(|x| x.cell == cell)
-                        .and_then(|x| x.dest.iter().find(|&&(c, _)| c == d).map(|&(_, v)| v))
+                    if k == MOVE_EXILE {
+                        self.friends
+                            .iter()
+                            .find(|x| x.cell == cell)
+                            .and_then(|x| (x.exiled != 0).then_some(x.exiled))
+                    } else if let Some(d) = move_dest_opt(cell as usize, k) {
+                        self.friends
+                            .iter()
+                            .find(|x| x.cell == cell)
+                            .and_then(|x| {
+                                x.final_at
+                                    .iter()
+                                    .find(|&&(c, _)| c as usize == d)
+                                    .map(|&(_, v)| v)
+                            })
+                    } else {
+                        None
+                    }
                 }
                 Fix::Fate { cell, t } | Fix::NotFate { cell, t } => self
                     .enemies
@@ -688,9 +807,13 @@ impl TurnSat {
                 .dest
                 .iter()
                 .find(|&&(_, v)| self.val(v))
-                .expect("one final cell");
+                .expect("one operating cell");
             fdest[i] = d;
-            spec.moves[f.cell as usize] = offset_index(f.cell, d).expect("an offset");
+            spec.moves[f.cell as usize] = if f.exiled != 0 && self.val(f.exiled) {
+                MOVE_EXILE
+            } else {
+                offset_index(f.cell, d).expect("an offset")
+            };
         }
         for e in &self.enemies {
             let t = (0..3)
@@ -741,6 +864,9 @@ impl TurnSat {
                         to: self.enemies[e].cell,
                     },
                 ));
+            }
+            if f.exiled != 0 && self.val(f.exiled) {
+                evs.push((f.ev_exile, MinionsMove::Exile { at: fdest[i] }));
             }
         }
         // A group whose root stays: play it from its first mover.
@@ -904,6 +1030,13 @@ fn blocker_sets(
 pub fn verify(base: &MinionsState, spec: &TurnSpec, order: &[MinionsMove]) -> Result<(), String> {
     let mut s = base.clone();
     let mut bounced = [0u8; 5];
+    let mut origin = [NO_CELL; NUM_CELLS];
+    let mut exiled: Bb = 0;
+    for c in 0..NUM_CELLS as u8 {
+        if let Some((0, _)) = base.piece_at(c) {
+            origin[c as usize] = c;
+        }
+    }
     for &m in order {
         if let MinionsMove::Attack { to, .. } = m {
             if s.piece_at(to).is_none_or(|(side, _)| side == 0) {
@@ -913,13 +1046,44 @@ pub fn verify(base: &MinionsState, spec: &TurnSpec, order: &[MinionsMove]) -> Re
         if !Minions::is_legal(&s, &m) {
             return Err(format!("illegal {m:?}"));
         }
+        match m {
+            MinionsMove::Move { .. } | MinionsMove::Cycle { .. } => {
+                let moved: Vec<(u8, u8)> = m
+                    .relocations()
+                    .map(|(f, t)| (origin[f as usize], t))
+                    .collect();
+                for (f, _) in m.relocations() {
+                    origin[f as usize] = NO_CELL;
+                }
+                for (o, t) in moved {
+                    origin[t as usize] = o;
+                }
+            }
+            MinionsMove::Exile { at } => {
+                let o = origin[at as usize];
+                if o == NO_CELL {
+                    return Err(format!("exile at {at} has no friendly origin"));
+                }
+                exiled |= bit(o);
+                origin[at as usize] = NO_CELL;
+            }
+            _ => {}
+        }
         s = Minions::apply(&s, &m);
     }
     for c in 0..NUM_CELLS as u8 {
         if let Some((0, u)) = base.piece_at(c) {
-            let d = MOVE_DEST[c as usize][spec.moves[c as usize] as usize];
-            if s.piece_at(d) != Some((0, u)) {
-                return Err(format!("friend from {c} not at {d}"));
+            let k = spec.moves[c as usize];
+            if k == MOVE_EXILE {
+                if !has(exiled, c) {
+                    return Err(format!("friend from {c} not exiled"));
+                }
+            } else {
+                let d = move_dest_opt(c as usize, k)
+                    .ok_or_else(|| format!("bad move {k} from {c}"))? as u8;
+                if s.piece_at(d) != Some((0, u)) || origin[d as usize] != c {
+                    return Err(format!("friend from {c} not at {d}"));
+                }
             }
         }
         if let Some((1, u)) = base.piece_at(c) {
@@ -1082,7 +1246,7 @@ mod tests {
                     fixes_of(&base, &q, |c| keep[c as usize])
                         .0
                         .into_iter()
-                        .filter(|f| !matches!(f, Fix::Move { cell, k } if MOVE_DEST[*cell as usize][*k as usize] as usize >= NUM_CELLS))
+                        .filter(|f| !matches!(f, Fix::Move { cell, k } if *k != MOVE_EXILE && move_dest_opt(*cell as usize, *k).is_none()))
                         .collect()
                 };
                 let t = std::time::Instant::now();
@@ -1426,7 +1590,7 @@ mod tests {
                 let (fx, dec, fat) = fixes_of(&base, &q, |c| keep[c as usize]);
                 let fx: Vec<Fix> = fx
                     .into_iter()
-                    .filter(|f| !matches!(f, Fix::Move { cell, k } if MOVE_DEST[*cell as usize][*k as usize] as usize >= NUM_CELLS))
+                    .filter(|f| !matches!(f, Fix::Move { cell, k } if *k != MOVE_EXILE && move_dest_opt(*cell as usize, *k).is_none()))
                     .collect();
                 let dec = fx.iter().fold(0u128, |b, f| match f {
                     Fix::Move { cell, .. } => b | bit(*cell),
@@ -1446,7 +1610,7 @@ mod tests {
                             panic!(
                                 "exact found, SAT refuted\n{}\nfixes {fx:?}\ncore {core:?}\nexact actions {acts:?}\nexact moves {:?}\nexact targets {:?}",
                                 base.render(),
-                                (0..NUM_CELLS).filter(|&c| ew.moves[c] != 255).map(|c| (c, ew.moves[c], MOVE_DEST[c][ew.moves[c] as usize])).collect::<Vec<_>>(),
+                                (0..NUM_CELLS).filter(|&c| ew.moves[c] != 255).map(|c| (c, ew.moves[c], move_dest_opt(c, ew.moves[c]))).collect::<Vec<_>>(),
                                 (0..NUM_CELLS).filter(|&c| ew.targets[c] != 0).map(|c| (c, ew.targets[c])).collect::<Vec<_>>()
                             );
                         }

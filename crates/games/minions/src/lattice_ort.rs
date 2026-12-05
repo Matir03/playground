@@ -46,6 +46,7 @@ use crate::latgen::t2_view;
 use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, Pending, Trunk, ValueOut};
 use crate::lview::{
     net_slot, node_features_ver, node_features_with_base, precompute_base, BasePrecomp, NET_SLOTS,
+    NET_SLOTS_V46,
 };
 use crate::map::{N as MAPN, NUM_CELLS as CELLS};
 use crate::ort_net::{build as build_ort, build_trt_profile, build_trt_profile_stream};
@@ -55,7 +56,12 @@ use crate::steps::{
 
 const DEFAULT_SPARSE_PLANES: usize = 25;
 
-fn trt_cache_name(stem: &str, sparse_planes: usize, n_scalars: usize) -> String {
+fn trt_cache_name(
+    stem: &str,
+    sparse_planes: usize,
+    n_scalars: usize,
+    lv_slots: usize,
+) -> String {
     let p_part = if sparse_planes == DEFAULT_SPARSE_PLANES {
         String::new()
     } else {
@@ -66,7 +72,12 @@ fn trt_cache_name(stem: &str, sparse_planes: usize, n_scalars: usize) -> String 
     } else {
         format!("_s{n_scalars}")
     };
-    format!("{stem}{p_part}{s_part}.trt_cache")
+    let k_part = if lv_slots == NET_SLOTS_V46 {
+        String::new()
+    } else {
+        format!("_k{lv_slots}")
+    };
+    format!("{stem}{p_part}{s_part}{k_part}.trt_cache")
 }
 
 fn tier1_profile_str(b: usize, n_scalars: usize) -> String {
@@ -765,6 +776,8 @@ pub struct OrtLatticeEval {
     sparse_planes: usize,
     /// `lattice.json` / `meta.json` `n_scalars` (default `16` legacy, `22` multi-point).
     n_scalars: usize,
+    /// `lattice.json` / `meta.json` `lv_slots` (default `46` legacy, `47` with `EXILE_SLOT`).
+    lv_slots: usize,
     cache: Option<Arc<T2Cache>>,
 }
 
@@ -841,6 +854,7 @@ struct PlainSessionCfg {
     gather: bool,
     sparse_planes: usize,
     n_scalars: usize,
+    lv_slots: usize,
     /// Serializes lazy TRT engine builds across runners sharing one cache dir.
     build_mu: Arc<Mutex<()>>,
 }
@@ -848,6 +862,7 @@ struct PlainSessionCfg {
 fn build_plain_session(
     cfg: &PlainSessionCfg,
     name: &str,
+    lv_slots: usize,
     min: String,
     opt: String,
     max: String,
@@ -857,7 +872,7 @@ fn build_plain_session(
     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
     let cache = cfg
         .dir
-        .join(trt_cache_name(stem, cfg.sparse_planes, cfg.n_scalars))
+        .join(trt_cache_name(stem, cfg.sparse_planes, cfg.n_scalars, lv_slots))
         .to_string_lossy()
         .into_owned();
     if cfg.ep == "trt" {
@@ -872,7 +887,7 @@ fn build_plain_session(
 
 fn build_plain_s1(cfg: &PlainSessionCfg) -> Result<Session> {
     let p1 = |b: usize| tier1_profile_str(b, cfg.n_scalars);
-    build_plain_session(cfg, "tier1.onnx", p1(1), p1(128), p1(MAX_ROWS))
+    build_plain_session(cfg, "tier1.onnx", NET_SLOTS_V46, p1(1), p1(128), p1(MAX_ROWS))
 }
 
 fn build_plain_s2(cfg: &PlainSessionCfg) -> Result<Session> {
@@ -883,6 +898,7 @@ fn build_plain_s2(cfg: &PlainSessionCfg) -> Result<Session> {
     build_plain_session(
         cfg,
         "tier2.onnx",
+        cfg.lv_slots,
         p2(1, 1, 1),
         p2(1024, 32 * 1024, 64),
         p2(MAX_ROWS, MAX_TOTAL_KIDS, MAX_ROWS),
@@ -2390,7 +2406,16 @@ impl Graphs {
     /// Build a standalone runner's CUDA graphs (1-runner convenience wrapper).
     #[cfg(test)]
     fn build(dir: &Path, fp16: bool, c: usize) -> Result<Self> {
-        let (gr, _) = Self::build_shared(dir, fp16, c, SPARSE_PLANES, N_SCALARS, 1, None)?;
+        let (gr, _) = Self::build_shared(
+            dir,
+            fp16,
+            c,
+            SPARSE_PLANES,
+            N_SCALARS,
+            NET_SLOTS_V46,
+            1,
+            None,
+        )?;
         Ok(gr)
     }
 
@@ -2400,13 +2425,14 @@ impl Graphs {
     /// `hs_cache_on()`, the first runner allocates a shared `hs` device tensor
     /// and [`HsCache`] returned in `Option<(Arc<SharedHsBuf>, Arc<Mutex<HsCache>>)>`
     /// for all sibling runners to bind and share.
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn build_shared(
         dir: &Path,
         fp16: bool,
         c: usize,
         sparse_planes: usize,
         n_scalars: usize,
+        lv_slots: usize,
         n_runners: usize,
         existing_hs: Option<(Arc<SharedHsBuf>, Arc<Mutex<HsCache>>)>,
     ) -> Result<(Self, Option<(Arc<SharedHsBuf>, Arc<Mutex<HsCache>>)>)> {
@@ -2436,7 +2462,7 @@ impl Graphs {
         let mk1 = || {
             let p = dir.join("tier1.onnx");
             let cache = dir
-                .join(trt_cache_name("tier1_cg", sparse_planes, n_scalars))
+                .join(trt_cache_name("tier1_cg", sparse_planes, n_scalars, NET_SLOTS_V46))
                 .to_string_lossy()
                 .into_owned();
             build_trt_profile_stream(
@@ -2457,7 +2483,7 @@ impl Graphs {
             } else {
                 "tier2_cg".to_string()
             };
-            let cache_name = trt_cache_name(&stem, sparse_planes, n_scalars);
+            let cache_name = trt_cache_name(&stem, sparse_planes, n_scalars, lv_slots);
             let cache = dir.join(cache_name).to_string_lossy().into_owned();
             let (u_min, u_opt, u_max) = if hs_slots > 0 {
                 (hs_slots, hs_slots, hs_slots)
@@ -3476,6 +3502,7 @@ struct ModelMeta {
     lview_v2: bool,
     sparse_planes: usize,
     n_scalars: usize,
+    lv_slots: usize,
 }
 
 fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
@@ -3520,6 +3547,16 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
         "unsupported n_scalars {n_scalars} in {} (supported: {N_SCALARS_S16} or {N_SCALARS})",
         dir.display()
     );
+    let lv_slots = meta["lv_slots"]
+        .as_u64()
+        .or_else(|| full_meta.as_ref().and_then(|m| m["lv_slots"].as_u64()))
+        .map(|v| v as usize)
+        .unwrap_or(NET_SLOTS_V46);
+    ensure!(
+        lv_slots == NET_SLOTS_V46 || lv_slots == NET_SLOTS,
+        "unsupported lv_slots {lv_slots} in {} (supported: {NET_SLOTS_V46} or {NET_SLOTS})",
+        dir.display()
+    );
     Ok(ModelMeta {
         c_trunk,
         gather,
@@ -3529,6 +3566,7 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
         lview_v2,
         sparse_planes,
         n_scalars,
+        lv_slots,
     })
 }
 
@@ -3586,6 +3624,7 @@ fn prepare_batch(
         lv2,
         SPARSE_PLANES,
         N_SCALARS,
+        NET_SLOTS,
         value_prior_tau,
         cache,
     )
@@ -3600,6 +3639,7 @@ fn prepare_batch_with_planes(
     lv2: bool,
     sparse_planes: usize,
     n_scalars: usize,
+    lv_slots: usize,
     value_prior_tau: f32,
     cache: Option<&T2Cache>,
 ) -> PreparedBatch {
@@ -3609,7 +3649,7 @@ fn prepare_batch_with_planes(
         out,
     } = take_bundle();
     b.clear();
-    b.slots = if lv { NET_SLOTS } else { SLOTS };
+    b.slots = if lv { lv_slots } else { SLOTS };
     b.n_scalars = n_scalars;
     // Partition tier-1 rows: trunk-needed states + uncached expansion roots
     // in `[0..n1_trunks())`, then value-only states in `[n1_trunks()..n1)`.
@@ -3688,12 +3728,15 @@ fn prepare_batch_with_planes(
             let kid_start = b.kids_flat.len();
             if lv {
                 let st = r.node.stage;
-                let ns = NET_SLOTS as i32;
-                b.kids_flat.extend(
-                    r.slots
-                        .iter()
-                        .map(|&(c, s)| c as i32 * ns + i32::from(net_slot(st, s))),
-                );
+                let ns = lv_slots as i32;
+                b.kids_flat.extend(r.slots.iter().map(|&(c, s)| {
+                    let sl = net_slot(st, s) as usize;
+                    assert!(
+                        sl < lv_slots,
+                        "net_slot({st:?}, {s}) = {sl} >= lv_slots ({lv_slots})"
+                    );
+                    c as i32 * ns + sl as i32
+                }));
             } else {
                 b.kids_flat.extend(
                     r.slots
@@ -3883,6 +3926,11 @@ impl OrtLatticeEval {
         self.n_scalars
     }
 
+    /// Number of per-cell policy/value slots expected by this loaded model (`46` legacy, `47` exile).
+    pub fn lv_slots(&self) -> usize {
+        self.lv_slots
+    }
+
     /// Override lattice.json's tier-2 prior settings: `temp` divides the
     /// prior head's logits (infinite: uniform priors within each variable),
     /// `value_tau` > 0 takes the kids' values over it instead.
@@ -3910,6 +3958,7 @@ impl OrtLatticeEval {
             lview_v2,
             sparse_planes,
             n_scalars,
+            lv_slots,
         } = parse_model_meta(dir)?;
         let plain_cfg = PlainSessionCfg {
             dir: dir.to_path_buf(),
@@ -3919,6 +3968,7 @@ impl OrtLatticeEval {
             gather,
             sparse_planes,
             n_scalars,
+            lv_slots,
             build_mu: Arc::new(Mutex::new(())),
         };
         let use_graphs = ep == "trt" && gather && cuda_graph_on();
@@ -3937,6 +3987,7 @@ impl OrtLatticeEval {
                     c,
                     sparse_planes,
                     n_scalars,
+                    lv_slots,
                     n_runners,
                     shared_hs.clone(),
                 )?;
@@ -3961,6 +4012,7 @@ impl OrtLatticeEval {
             lview_v2,
             sparse_planes,
             n_scalars,
+            lv_slots,
             cache: T2Cache::from_env(),
         })
     }
@@ -3974,6 +4026,14 @@ impl OrtLatticeEval {
 impl LatticeEval for OrtLatticeEval {
     fn use_match_equity_wrapper(&self) -> bool {
         self.n_scalars < N_SCALARS
+    }
+
+    fn lv_slots(&self) -> usize {
+        if self.lview {
+            self.lv_slots
+        } else {
+            NET_SLOTS_V46
+        }
     }
 
     fn both(
@@ -4015,6 +4075,7 @@ impl LatticeEval for OrtLatticeEval {
             self.lview_v2,
             self.sparse_planes,
             self.n_scalars,
+            self.lv_slots,
             self.value_prior_tau,
             cache.as_deref(),
         );
@@ -5741,6 +5802,7 @@ mod tests {
             lview_v2: false,
             sparse_planes: DEFAULT_SPARSE_PLANES,
             n_scalars: N_SCALARS_S16,
+            lv_slots: NET_SLOTS_V46,
             cache: Some(Arc::new(T2Cache {
                 shards: (0..CACHE_SHARDS).map(|_| Mutex::default()).collect(),
                 cap: 1024,
@@ -5755,6 +5817,7 @@ mod tests {
             lview_v2: true,
             sparse_planes: SPARSE_PLANES,
             n_scalars: N_SCALARS,
+            lv_slots: NET_SLOTS_V46,
             cache: Some(Arc::new(T2Cache {
                 shards: (0..CACHE_SHARDS).map(|_| Mutex::default()).collect(),
                 cap: 1024,
@@ -7033,6 +7096,7 @@ mod tests {
             gather: true,
             sparse_planes: SPARSE_PLANES,
             n_scalars: N_SCALARS,
+            lv_slots: NET_SLOTS_V46,
             build_mu: Arc::new(Mutex::new(())),
         };
         let mut plain = PlainSessions::lazy(cfg);
@@ -7738,18 +7802,18 @@ mod tests {
     #[test]
     fn water_sparse_planes_25_vs_26_meta_padding_and_trt_cache_names() {
         // 1. TRT cache suffix isolation: 25-plane legacy keeps `.trt_cache`, 26-plane mandates `_p26.trt_cache`.
-        assert_eq!(trt_cache_name("tier1", 25, 16), "tier1.trt_cache");
-        assert_eq!(trt_cache_name("tier2", 25, 16), "tier2.trt_cache");
-        assert_eq!(trt_cache_name("tier1_cg", 25, 16), "tier1_cg.trt_cache");
+        assert_eq!(trt_cache_name("tier1", 25, 16, 46), "tier1.trt_cache");
+        assert_eq!(trt_cache_name("tier2", 25, 16, 46), "tier2.trt_cache");
+        assert_eq!(trt_cache_name("tier1_cg", 25, 16, 46), "tier1_cg.trt_cache");
         assert_eq!(
-            trt_cache_name("tier2_cg_u4096", 25, 16),
+            trt_cache_name("tier2_cg_u4096", 25, 16, 46),
             "tier2_cg_u4096.trt_cache"
         );
-        assert_eq!(trt_cache_name("tier1", 26, 16), "tier1_p26.trt_cache");
-        assert_eq!(trt_cache_name("tier2", 26, 16), "tier2_p26.trt_cache");
-        assert_eq!(trt_cache_name("tier1_cg", 26, 16), "tier1_cg_p26.trt_cache");
+        assert_eq!(trt_cache_name("tier1", 26, 16, 46), "tier1_p26.trt_cache");
+        assert_eq!(trt_cache_name("tier2", 26, 16, 46), "tier2_p26.trt_cache");
+        assert_eq!(trt_cache_name("tier1_cg", 26, 16, 46), "tier1_cg_p26.trt_cache");
         assert_eq!(
-            trt_cache_name("tier2_cg_u4096", 26, 16),
+            trt_cache_name("tier2_cg_u4096", 26, 16, 46),
             "tier2_cg_u4096_p26.trt_cache"
         );
 
@@ -7810,8 +7874,8 @@ mod tests {
         let s2 = StepState::begin(&MinionsState::with_map_and_bid(4, gy2, w2), 2);
         let states = [&s1, &s2];
 
-        let pb25 = prepare_batch_with_planes(&[], &states, &[], true, true, 25, N_SCALARS, 0.0, None);
-        let pb26 = prepare_batch_with_planes(&[], &states, &[], true, true, 26, N_SCALARS, 0.0, None);
+        let pb25 = prepare_batch_with_planes(&[], &states, &[], true, true, 25, N_SCALARS, NET_SLOTS, 0.0, None);
+        let pb26 = prepare_batch_with_planes(&[], &states, &[], true, true, 26, N_SCALARS, NET_SLOTS, 0.0, None);
 
         let pad25 = (25 * CELLS) as i32;
         let pad26 = (26 * CELLS) as i32;
@@ -7851,22 +7915,22 @@ mod tests {
     #[test]
     fn dynamic_n_scalars_16_vs_22_meta_trt_cache_profiles_stride_and_wrapper() {
         // 1. TRT cache naming preserves `_p26.trt_cache` for 16-scalar models and isolates `_p26_s22.trt_cache` for 22-scalar models.
-        assert_eq!(trt_cache_name("tier1", 26, 16), "tier1_p26.trt_cache");
-        assert_eq!(trt_cache_name("tier1_cg", 26, 16), "tier1_cg_p26.trt_cache");
+        assert_eq!(trt_cache_name("tier1", 26, 16, 46), "tier1_p26.trt_cache");
+        assert_eq!(trt_cache_name("tier1_cg", 26, 16, 46), "tier1_cg_p26.trt_cache");
         assert_eq!(
-            trt_cache_name("tier2_cg_u4096", 26, 16),
+            trt_cache_name("tier2_cg_u4096", 26, 16, 46),
             "tier2_cg_u4096_p26.trt_cache"
         );
-        assert_eq!(trt_cache_name("tier1", 26, 22), "tier1_p26_s22.trt_cache");
+        assert_eq!(trt_cache_name("tier1", 26, 22, 46), "tier1_p26_s22.trt_cache");
         assert_eq!(
-            trt_cache_name("tier1_cg", 26, 22),
+            trt_cache_name("tier1_cg", 26, 22, 46),
             "tier1_cg_p26_s22.trt_cache"
         );
         assert_eq!(
-            trt_cache_name("tier2_cg_u4096", 26, 22),
+            trt_cache_name("tier2_cg_u4096", 26, 22, 46),
             "tier2_cg_u4096_p26_s22.trt_cache"
         );
-        assert_eq!(trt_cache_name("tier1", 25, 22), "tier1_s22.trt_cache");
+        assert_eq!(trt_cache_name("tier1", 25, 22, 46), "tier1_s22.trt_cache");
 
         // 2. TensorRT profile strings carry the exact dynamic scalar width.
         assert_eq!(
@@ -7937,6 +8001,7 @@ mod tests {
             lview_v2: true,
             sparse_planes: SPARSE_PLANES,
             n_scalars: N_SCALARS_S16,
+            lv_slots: NET_SLOTS_V46,
             cache: None,
         };
         let eval_s22 = OrtLatticeEval {
@@ -7948,6 +8013,7 @@ mod tests {
             lview_v2: true,
             sparse_planes: SPARSE_PLANES,
             n_scalars: N_SCALARS,
+            lv_slots: NET_SLOTS,
             cache: None,
         };
         assert_eq!(eval_s16.n_scalars(), N_SCALARS_S16);
@@ -7985,6 +8051,7 @@ mod tests {
             true,
             SPARSE_PLANES,
             N_SCALARS_S16,
+            NET_SLOTS_V46,
             0.0,
             None,
         );
@@ -7996,6 +8063,7 @@ mod tests {
             true,
             SPARSE_PLANES,
             N_SCALARS,
+            NET_SLOTS,
             0.0,
             None,
         );
@@ -8036,5 +8104,215 @@ mod tests {
         let fp22_b = root_fp_with(&st2, true, true, N_SCALARS, None, &mut act);
         assert_eq!(fp16_a, fp16_b, "16-scalar cache key must ignore score-only diffs");
         assert_ne!(fp22_a, fp22_b, "22-scalar cache key must distinguish score diffs");
+    }
+}
+
+#[cfg(test)]
+mod exile_tests {
+    use std::fs::{create_dir_all, remove_dir_all, write};
+    use std::path::PathBuf;
+    use std::process::id as process_id;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::{
+        parse_model_meta, prepare_batch_with_planes, trt_cache_name, OrtLatticeEval, Queue,
+        SPARSE_PLANES,
+    };
+    use crate::game::{MinionsState, PHASE_ATTACK};
+    use crate::lattice::{ExpandReq, LatticeEval};
+    use crate::lview::{EXILE_SLOT, NET_SLOTS, NET_SLOTS_V46};
+    use crate::map::{idx, N};
+    use crate::steps::{Stage, StepState, N_SCALARS, N_SCALARS_S16};
+    use crate::turn::MOVE_EXILE;
+    use crate::units::{Unit, NUM_UNITS};
+
+    fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
+        s.cells[c as usize] = 1 + u as u8 + NUM_UNITS as u8 * side;
+    }
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = PathBuf::from(format!(
+            "/tmp/minions_exile_ort_{}_{}_{}",
+            tag,
+            process_id(),
+            nanos
+        ));
+        create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn dynamic_lv_slots_46_and_47_meta_cache_and_batch_stride() {
+        // 1. Metadata parsing: absent -> 46, explicit 46 -> 46, explicit 47 -> 47, invalid -> Err.
+        let d_absent = tmp_dir("absent");
+        write(
+            d_absent.join("lattice.json"),
+            r#"{"c_trunk": 128, "trunk_gather": true, "sparse_planes": 26, "n_scalars": 16, "lview": true, "lview_v2": true}"#,
+        )
+        .unwrap();
+        let m_absent = parse_model_meta(&d_absent).unwrap();
+        assert_eq!(m_absent.lv_slots, NET_SLOTS_V46);
+        assert_eq!(m_absent.sparse_planes, SPARSE_PLANES);
+        let _ = remove_dir_all(&d_absent);
+
+        let d_46 = tmp_dir("s46");
+        write(
+            d_46.join("lattice.json"),
+            r#"{"c_trunk": 128, "trunk_gather": true, "sparse_planes": 26, "n_scalars": 22, "lview": true, "lview_v2": true, "lv_slots": 46}"#,
+        )
+        .unwrap();
+        assert_eq!(parse_model_meta(&d_46).unwrap().lv_slots, 46);
+        let _ = remove_dir_all(&d_46);
+
+        let d_47 = tmp_dir("s47");
+        write(
+            d_47.join("lattice.json"),
+            r#"{"c_trunk": 128, "trunk_gather": true, "sparse_planes": 26, "n_scalars": 22, "lview": true, "lview_v2": true, "lv_slots": 47}"#,
+        )
+        .unwrap();
+        assert_eq!(parse_model_meta(&d_47).unwrap().lv_slots, 47);
+        let _ = remove_dir_all(&d_47);
+
+        let d_bad = tmp_dir("sbad");
+        write(
+            d_bad.join("lattice.json"),
+            r#"{"c_trunk": 128, "trunk_gather": true, "sparse_planes": 26, "n_scalars": 22, "lview": true, "lview_v2": true, "lv_slots": 48}"#,
+        )
+        .unwrap();
+        assert!(parse_model_meta(&d_bad).is_err());
+        let _ = remove_dir_all(&d_bad);
+
+        // 2. TRT cache naming: 46 preserves legacy filenames unchanged; 47 appends `_k47`.
+        assert_eq!(
+            trt_cache_name("tier2", 26, N_SCALARS_S16, 46),
+            "tier2_p26.trt_cache"
+        );
+        assert_eq!(
+            trt_cache_name("tier2", 26, N_SCALARS, 46),
+            "tier2_p26_s22.trt_cache"
+        );
+        assert_eq!(
+            trt_cache_name("tier2", 26, N_SCALARS_S16, 47),
+            "tier2_p26_k47.trt_cache"
+        );
+        assert_eq!(
+            trt_cache_name("tier2", 26, N_SCALARS, 47),
+            "tier2_p26_s22_k47.trt_cache"
+        );
+
+        // 3. OrtLatticeEval::lv_slots() & LatticeEval trait delegation.
+        let eval_46 = OrtLatticeEval {
+            queue: Arc::new(Queue::default()),
+            runners: Vec::new(),
+            value_prior_tau: 0.0,
+            prior_temp: 1.0,
+            lview: true,
+            lview_v2: true,
+            sparse_planes: SPARSE_PLANES,
+            n_scalars: N_SCALARS_S16,
+            lv_slots: NET_SLOTS_V46,
+            cache: None,
+        };
+        let eval_47 = OrtLatticeEval {
+            queue: Arc::new(Queue::default()),
+            runners: Vec::new(),
+            value_prior_tau: 0.0,
+            prior_temp: 1.0,
+            lview: true,
+            lview_v2: true,
+            sparse_planes: SPARSE_PLANES,
+            n_scalars: N_SCALARS,
+            lv_slots: NET_SLOTS,
+            cache: None,
+        };
+        assert_eq!(eval_46.lv_slots(), 46);
+        assert_eq!(eval_47.lv_slots(), 47);
+        assert_eq!(LatticeEval::lv_slots(&eval_46), 46);
+        assert_eq!(LatticeEval::lv_slots(&eval_47), 47);
+
+        // 4. prepare_batch_with_planes kid-flat stride for 46 vs 47 (including EXILE_SLOT = 46).
+        let mut s = MinionsState::with_bid(0);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        let c_n0 = idx(0, 0);
+        let c_z0 = idx(1, 0);
+        let c_n1 = idx((N - 1) as u8, (N - 1) as u8);
+        put(&mut s, c_n0, 0, Unit::Necromancer);
+        put(&mut s, c_z0, 0, Unit::Zombie);
+        put(&mut s, c_n1, 1, Unit::Necromancer);
+
+        let root = StepState::begin(&s, 7);
+        let mut node = root.clone();
+        while node.stage == Stage::Fates {
+            let v = node.children()[0];
+            node.apply(v);
+        }
+        assert_eq!(node.stage, Stage::Moves);
+
+        // `ExpandReq::slots` holds `(cell, choice)`: Stage::Moves maps choice 0 -> slot 3, choice 1 -> slot 4,
+        // and choice MOVE_EXILE (37) -> EXILE_SLOT (46).
+        let slots_46 = [(c_z0, 0u8), (c_z0, 1u8)];
+        let req_46 = [ExpandReq {
+            root: &root,
+            node: &node,
+            slots: &slots_46,
+            trunk: None,
+        }];
+        let pb_46 = prepare_batch_with_planes(
+            &req_46,
+            &[],
+            &[],
+            true,
+            true,
+            SPARSE_PLANES,
+            N_SCALARS_S16,
+            NET_SLOTS_V46,
+            0.0,
+            None,
+        );
+        assert_eq!(pb_46.batch.slots, 46);
+        assert_eq!(
+            pb_46.batch.kids_flat,
+            vec![
+                (c_z0 as usize * 46 + 3) as i32,
+                (c_z0 as usize * 46 + 4) as i32,
+            ]
+        );
+
+        let slots_47 = [(c_z0, 0u8), (c_z0, MOVE_EXILE)];
+        let req_47 = [ExpandReq {
+            root: &root,
+            node: &node,
+            slots: &slots_47,
+            trunk: None,
+        }];
+        let pb_47 = prepare_batch_with_planes(
+            &req_47,
+            &[],
+            &[],
+            true,
+            true,
+            SPARSE_PLANES,
+            N_SCALARS,
+            NET_SLOTS,
+            0.0,
+            None,
+        );
+        assert_eq!(pb_47.batch.slots, 47);
+        assert_eq!(
+            pb_47.batch.kids_flat,
+            vec![
+                (c_z0 as usize * 47 + 3) as i32,
+                (c_z0 as usize * 47 + EXILE_SLOT) as i32,
+            ]
+        );
     }
 }

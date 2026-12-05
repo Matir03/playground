@@ -82,6 +82,7 @@ import {
   BID_MIN,
   DEFAULT_BID,
   DEFAULT_POINTS_TO_WIN,
+  MOVE_EXILE_TAG,
   PHASE_ATTACK,
   STANDARD_MAPS_10,
   advanceCycleChain,
@@ -89,6 +90,7 @@ import {
   attackTargets,
   bytesToHex,
   canAttackPiece,
+  canExilePiece,
   canMovePiece,
   canResignBoard,
   canSwapUnits,
@@ -99,6 +101,7 @@ import {
   effectiveGoldMode,
   encodeBoard,
   encodeCell,
+  encodeExileMove,
   encodeResignMove,
   findStandardMapPreset,
   formatBidLabel,
@@ -130,6 +133,7 @@ import {
   spawnCells,
   summarizeBoard,
   tryDecodeBoard,
+  unitAt,
   withStartingBid,
 } from "./boardModel";
 import { diffPositions, type PositionDiff } from "./diff";
@@ -2394,7 +2398,30 @@ export function MinionsBoard({
       setSpawnUnit(null);
       return false;
     }
+    if (spawnUnit === null) {
+      const c = baseD.cells[i];
+      if (c !== 0 && pieceSide(c) === baseD.side && canExilePiece(baseD, i)) {
+        if (selected === i) {
+          clearSelection();
+        } else {
+          setSelected(i);
+          setCycleChain([]);
+        }
+        return true;
+      }
+      clearSelection();
+      return false;
+    }
     return false;
+  });
+
+  const canExileSelected = canAct && !!baseD && selected != null && canExilePiece(baseD, selected);
+  const selectedExileUnit = canExileSelected && baseD && selected != null ? unitAt(baseD, selected) : null;
+  const exileSelected = useStableCallback(() => {
+    if (!canAct || !baseD || selected == null || !canExilePiece(baseD, selected)) return;
+    const at = selected;
+    clearSelection();
+    act(encodeExileMove(at));
   });
 
   /** End the whole turn: when not spawn-locked transitions attack -> spawn,
@@ -2872,6 +2899,34 @@ export function MinionsBoard({
    *  next server action) and reads live refs so rapid consecutive right-clicks
    *  never race or drop. Returns true when an undo was handled (suppressing
    *  inspector pin). */
+  const resolveExileUndoCell = (moves: readonly Uint8Array[], cells: Uint8Array, cell: number): number | null => {
+    for (let k = moves.length - 1; k >= 0; k--) {
+      const m = moves[k];
+      if (m.length >= 2 && m[0] === MOVE_EXILE_TAG && m[1] === cell) return cell;
+    }
+    // Also support right-clicking the pre-turn origin hex where a ghost
+    // `✕ exiled` diff marker is drawn after a move-then-exile (`a → m`, `✕m`).
+    let pos = cell;
+    for (const m of moves) {
+      if (m.length === 0) continue;
+      const tag = m[0];
+      if (tag === 0 && m.length >= 3 && m[1] === pos) {
+        pos = m[2];
+      } else if (tag === 5 && m.length >= 3) {
+        const len = m.length - 1;
+        for (let j = 0; j < len; j++) {
+          if (m[1 + j] === pos) {
+            pos = m[1 + ((j + 1) % len)];
+            break;
+          }
+        }
+      } else if (tag === MOVE_EXILE_TAG && m.length >= 2 && m[1] === pos) {
+        return cells[pos] === 0 ? pos : null;
+      }
+    }
+    return null;
+  };
+
   const undoUnitAt = useStableCallback((i: number): boolean => {
     if (busyRef.current || pendingAuctionRef.current) return false;
     const c0 = composeRef.current;
@@ -2912,14 +2967,23 @@ export function MinionsBoard({
       return true;
     }
 
-    // 2. Acted (or spawned) friendly unit on liveBaseD: rewind locally without its latest action.
+    // 2. Acted (or spawned) friendly unit on liveBaseD, or an empty hex with an
+    //    exile (`[7, i]`) in the current turn: rewind locally without its latest action.
     const c = liveBaseD.cells[i];
-    if (c === 0 || pieceSide(c) !== liveBaseD.side) return false;
-    const p = liveBaseD.pstate[i];
-    if (!hasMoved(p) && !hasAttacked(p) && !isExhausted(p)) return false;
+    if (c !== 0) {
+      if (pieceSide(c) !== liveBaseD.side) return false;
+      const p = liveBaseD.pstate[i];
+      if (!hasMoved(p) && !hasAttacked(p) && !isExhausted(p)) return false;
+    }
+    const resolveUndoTarget = (moves: readonly Uint8Array[]): number | null => {
+      if (c !== 0) return i;
+      return resolveExileUndoCell(moves, liveBaseD.cells, i);
+    };
 
     if (c0) {
-      const res = removeUnitActionFromTurn(c0.moves, i);
+      const target = resolveUndoTarget(c0.moves);
+      if (target === null) return false;
+      const res = removeUnitActionFromTurn(c0.moves, target);
       if (!res) return false;
       const startBoard = safeDecode(c0.start);
       if (!startBoard) return false;
@@ -2945,10 +3009,10 @@ export function MinionsBoard({
     const turnEntries = path
       .slice(startIdx + 1)
       .filter((n): n is H.HNode & { move: Uint8Array } => n.move !== null);
-    const res = removeUnitActionFromTurn(
-      turnEntries.map((n) => n.move),
-      i,
-    );
+    const turnMoves = turnEntries.map((n) => n.move);
+    const target = resolveUndoTarget(turnMoves);
+    if (target === null) return false;
+    const res = removeUnitActionFromTurn(turnMoves, target);
     if (!res) return false;
 
     // Keep the unchanged prefix of this turn intact in `hist`; drop from the
@@ -3069,6 +3133,36 @@ export function MinionsBoard({
     return diffPositions(diffCtx.prev, d, diffCtx.exact && diffCtx.labels.length ? marksOf(diffCtx.labels, d.n) : undefined);
   }, [diffCtx, d]);
 
+  const undoableExileCells: ReadonlySet<number> = useMemo(() => {
+    const out = new Set<number>();
+    if (!canAct || !baseD || baseD.winner !== 0 || walk || !diff || diff.exiled.size === 0 || diffCtx?.done) {
+      return out;
+    }
+    let turnMoves: readonly Uint8Array[] = [];
+    if (compose) {
+      turnMoves = compose.moves;
+    } else if (hist && hist.current === H.tipOf(hist, hist.current)) {
+      const startId = H.turnStart(hist, hist.current, turnInfo);
+      if (startId !== hist.current) {
+        const path = H.path(hist, hist.current);
+        const startIdx = path.findIndex((n) => n.id === startId);
+        if (startIdx >= 0 && startIdx < path.length - 1) {
+          turnMoves = path
+            .slice(startIdx + 1)
+            .filter((n): n is H.HNode & { move: Uint8Array } => n.move !== null)
+            .map((n) => n.move);
+        }
+      }
+    }
+    if (turnMoves.length === 0) return out;
+    for (const cell of diff.exiled.keys()) {
+      if (baseD.cells[cell] === 0 && resolveExileUndoCell(turnMoves, baseD.cells, cell) !== null) {
+        out.add(cell);
+      }
+    }
+    return out;
+  }, [canAct, baseD, walk, diff, diffCtx?.done, compose, hist]);
+
   /** Active in-progress turn (committed attack-phase moves + staged buys/spawns)
    *  docked at the bottom of the Record so it is always fully visible. */
   const liveTurn: LiveTurnDraft | null = useMemo(() => {
@@ -3149,6 +3243,13 @@ export function MinionsBoard({
     { key: "t", description: "Toggle enemy threats", group: "Live Play", handler: () => setShowThreats((v) => !v) },
     { key: "s", description: "Toggle spawn zones", group: "Live Play", handler: () => setShowSpawns((v) => !v) },
     { key: "i", description: "Toggle on-unit stats overlay", group: "Live Play", handler: () => setShowStats((v) => !v) },
+    {
+      key: "x",
+      description: "Exile the selected friendly minion ($0 rebate)",
+      group: "Live Play",
+      when: canExileSelected,
+      handler: exileSelected,
+    },
     {
       key: "Escape",
       description: cycleChain.length >= 2 ? "Clear selection and cycle chain" : "Clear the selection",
@@ -3868,6 +3969,19 @@ export function MinionsBoard({
                   <button type="button" className="btn btn--sm btn--primary" onClick={() => void endPhase()} disabled={!canAct}>
                     {endLabel}
                   </button>
+                  <button
+                    type="button"
+                    className="btn btn--sm btn--exile"
+                    onClick={exileSelected}
+                    disabled={!canExileSelected}
+                    title={
+                      selectedExileUnit
+                        ? `Exile selected ${selectedExileUnit.name} immediately ($0 rebate, Ctrl+Z to undo) (X)`
+                        : "Select a friendly minion to exile it immediately ($0 rebate) (X)"
+                    }
+                  >
+                    {selectedExileUnit ? `✕ Exile ${selectedExileUnit.name} (X)` : "✕ Exile (X)"}
+                  </button>
                   {!compose && (
                     <button
                       type="button"
@@ -3956,6 +4070,7 @@ export function MinionsBoard({
               baseD={baseD ?? d}
               diff={diff}
               diffDone={diffCtx?.done ?? false}
+              undoableExileCells={undoableExileCells}
               moveSet={moveSet}
               attackSet={attackSet}
               futureAttackMap={futureAttackMap}
@@ -4768,6 +4883,8 @@ interface BoardViewProps {
   /** What changed since the comparison position (drawn when given). */
   diff: PositionDiff | null;
   diffDone: boolean;
+  /** Empty hexes with an exiled ghost that right-clicking can currently undo. */
+  undoableExileCells: ReadonlySet<number>;
   moveSet: Set<number>;
   attackSet: Set<number>;
   /** Move-then-attack enemy cells mapped to minimal-step move origin cell. */
@@ -4988,9 +5105,12 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
       const c = d.cells[i];
       const pstate = d.pstate[i];
       const what = c ? `${pieceSide(c) === 0 ? "Yellow" : "Blue"} ${UNITS[pieceUnit(c)].name}` : "empty";
+      const exiledRef = c === 0 && !p.diffDone ? p.diff?.exiled.get(i) : undefined;
       const actState =
         c === 0
-          ? ""
+          ? exiledRef
+            ? ` · Exiled ${UNITS[exiledRef.unit]?.name ?? "Unit"} ($0 rebate${p.undoableExileCells.has(i) ? " · right-click to undo" : ""})`
+            : ""
           : p.stagedCells.has(i)
             ? " · staged spawn (right-click to return)"
             : isExhausted(pstate)
@@ -5008,7 +5128,7 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
         : "";
       return `${spec.cellName(i)} · ${what}${actState}${futureHint}${cycleHint}${d.isGraveyard[i] ? " · graveyard" : ""}${d.isWater[i] ? " · water (flyers only)" : ""}`;
     },
-    [d, p.stagedCells, p.selected, p.futureAttackMap, p.cycleClosers, spec],
+    [d, p.diff, p.diffDone, p.undoableExileCells, p.stagedCells, p.selected, p.futureAttackMap, p.cycleClosers, spec],
   );
 
   const dragOverlay = useMemo(

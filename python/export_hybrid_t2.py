@@ -12,6 +12,7 @@ Usage:
     --swap-logit --logit-temp 1.0
 """
 import argparse
+import json
 import os
 import shutil
 import sys
@@ -32,20 +33,22 @@ def stage_slot_mask(stages_csv, slots):
     """Return a [1, slots] float mask selecting which LV_SLOTS channels to swap."""
     if not stages_csv or stages_csv == "all":
         return None
-    if slots != L.LV_SLOTS:
-        raise ValueError("--swap-stages requires lattice-view (46 slots)")
+    if slots not in L.VALID_LV_SLOTS:
+        raise ValueError(f"--swap-stages requires lattice-view ({L.VALID_LV_SLOTS} slots), got {slots}")
     mask = torch.zeros(slots, dtype=torch.float32)
     ranges = {
         "fates": (L.LV_FATE_OFF, L.LV_FATE_OFF + 3),
         "moves": (L.LV_MOVE_OFF, L.LV_MOVE_OFF + 37),
         "spawns": (L.LV_SPAWN_OFF, L.LV_SPAWN_OFF + 6),
     }
+    if slots >= L.LV_SLOTS:
+        ranges["exile"] = (L.LV_EXILE_SLOT, L.LV_EXILE_SLOT + 1)
     for tok in stages_csv.split(","):
         tok = tok.strip().lower()
         if not tok:
             continue
         if tok not in ranges:
-            raise ValueError(f"unknown stage '{tok}', expected subset of fates,moves,spawns or all")
+            raise ValueError(f"unknown stage '{tok}', expected subset of {','.join(ranges)} or all")
         a, b = ranges[tok]
         mask[a:b] = 1.0
     return mask.repeat(L.CELLS).unsqueeze(0)  # [1, CELLS * slots]
@@ -118,7 +121,16 @@ def main():
         f"upgrade base with add_water_plane.py before copying tier1.onnx alongside a 26-plane tier2.onnx"
     )
     _, t2_pol, _, _ = D.load_nets(args.base, dev)
-    t2_pol.load_state_dict(torch.load(args.distill, map_location=dev))
+    ns = int(getattr(t2_base, "n_scalars", L.n_scalars_of(os.path.join(args.base, "net.pt"), default=L.N_SCALARS_S16)))
+    lvs = int(t2_base.slots)
+    sd_pol = L.translate_t2(
+        torch.load(args.distill, map_location=dev),
+        True,
+        c_trunk=trunk.net.stem[0].out_channels,
+        n_scalars=ns,
+        lv_slots=lvs,
+    )
+    t2_pol.load_state_dict(sd_pol)
     trunk.eval()
     t2_base.eval()
     t2_pol.eval()
@@ -136,10 +148,24 @@ def main():
         if os.path.isdir(src) and not os.path.exists(dst):
             os.symlink(src, dst)
 
+    # Stamp matching n_scalars and lv_slots into output lattice.json so Rust gather stride matches tier2.onnx.
+    lat_path = os.path.join(args.out, "lattice.json")
+    lat = {}
+    if os.path.exists(lat_path):
+        with open(lat_path) as f:
+            lat = json.load(f)
+    lat["sparse_planes"] = L.SPARSE_PLANES
+    lat["n_scalars"] = ns
+    if t2_base.lview:
+        lat["lview"] = True
+        lat["lv_slots"] = lvs
+    with open(lat_path, "w") as f:
+        json.dump(lat, f)
+
     b, k = 64, 24
     c = trunk.net.stem[0].out_channels
     pad = torch.full((b, L.MAX_ACTIVE), L.SPARSE_DIM, dtype=torch.int32, device=dev)
-    sc = torch.zeros(b, L.N_SCALARS, device=dev)
+    sc = torch.zeros(b, ns, device=dev)
     mod = Tier2HybridExport(
         t2_base, t2_pol,
         swap_logit=args.swap_logit,
@@ -180,7 +206,7 @@ def main():
         hs = torch.randn(4, c, L.N, L.N).half()
         hidx = torch.randint(0, 4, (8,), dtype=torch.int32)
         nidx = torch.full((8, L.MAX_ACTIVE), L.SPARSE_DIM, dtype=torch.int32)
-        nscal = torch.randn(8, L.N_SCALARS)
+        nscal = torch.randn(8, ns)
         kid = torch.arange(8 * 10, dtype=torch.int32)
         ob = L.Tier2Export(t2_base).eval()(hs, hidx, nidx, nscal, kid)
         oh = mod(hs, hidx, nidx, nscal, kid)

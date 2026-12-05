@@ -78,7 +78,13 @@ from minions_steps_learner import export_onnx as steps_export_onnx
 SLOTS = 37
 # The lattice view (lview.rs, `--lview`): original position plus decisions,
 # and per-cell output slots in separate ranges per kind of variable.
-LV_FATE_OFF, LV_MOVE_OFF, LV_SPAWN_OFF, LV_SLOTS = 0, 3, 40, 46
+LV_FATE_OFF, LV_MOVE_OFF, LV_SPAWN_OFF = 0, 3, 40
+LV_SLOTS_V46 = 46
+LV_EXILE_SLOT = 46
+LV_SLOTS = 47
+VALID_LV_SLOTS = (LV_SLOTS_V46, LV_SLOTS)
+EXILE_POLICY_INIT_BIAS = -4.0
+EXILE_VALUE_BIAS_MARGIN = -1.5
 # lview.rs: LV_GRAVE = 12, LV_FATE = 13 (planes 13=TARGET_STAY, 14=TARGET_KILL, 15=TARGET_UNSUMMON; LV_DECIDED = 16), LV_WATER = 25.
 LV_GRAVE = 12
 LV_FATE = 13
@@ -860,6 +866,37 @@ def widen_t2_inp_weight(w, c_trunk, n_scalars=None):
     return torch.cat([w[:, :idx], z, w[:, idx:]], 1), True
 
 
+def widen_t2_kid_for_exile(sd, policy_bias=EXILE_POLICY_INIT_BIAS, value_bias_margin=EXILE_VALUE_BIAS_MARGIN):
+    """Widen a 46-slot (92-ch) T2Net kid head to 47-slot (94-ch) by inserting LV_EXILE_SLOT=46.
+
+    Layout:
+      - Policy row 46: weights = 0.0, bias = policy_bias (-4.0)
+      - Old value rows 46..92 shift to 47..93 unchanged
+      - Value row 93: cloned from stay-value row old[46 + LV_MOVE_OFF] (idx 49) with
+        bias = old_bias[49] + value_bias_margin (-1.5) — NEVER 0.0 (Carbon #1048 CRITICAL-7).
+    Returns `(new_sd, widened: bool)`.
+    """
+    w = sd.get("kid.weight")
+    b = sd.get("kid.bias")
+    if w is None or b is None:
+        return sd, False
+    if w.shape[0] != 2 * LV_SLOTS_V46 or b.shape[0] != 2 * LV_SLOTS_V46:
+        return sd, False
+    stay_val_idx = LV_SLOTS_V46 + LV_MOVE_OFF  # 46 + 3 = 49
+    z_pol_w = torch.zeros((1,) + w.shape[1:], dtype=w.dtype, device=w.device)
+    exile_val_w = w[stay_val_idx : stay_val_idx + 1].clone()
+    w_new = torch.cat([w[:LV_SLOTS_V46], z_pol_w, w[LV_SLOTS_V46:], exile_val_w], 0)
+
+    exile_pol_b = torch.full((1,), float(policy_bias), dtype=b.dtype, device=b.device)
+    exile_val_b = b[stay_val_idx : stay_val_idx + 1].clone() + float(value_bias_margin)
+    b_new = torch.cat([b[:LV_SLOTS_V46], exile_pol_b, b[LV_SLOTS_V46:], exile_val_b], 0)
+
+    out = dict(sd)
+    out["kid.weight"] = w_new
+    out["kid.bias"] = b_new
+    return out, True
+
+
 def pos_from_res(sd, n_scalars=None):
     """A steps ResNet's weights for a PosNet: the stem keeps the position
     channels (0..13 plus water plane 25 at idx 13), and the constant plane
@@ -1006,6 +1043,14 @@ def load_lenient(m, sd, what, allow_fresh_ehead=False, allow_fresh_head=False):
                 if mp_widened:
                     sd["inp.0.weight"] = w_mp
                     print(f"{what}: zero-initialized {N_MP_SCALARS} MP scalar channels (ch {w.shape[1]}..{w_mp.shape[1]}) in T2Net inp ({w.shape[1]} -> {w_mp.shape[1]})")
+    if isinstance(m, T2Net) and m.lview and "kid.weight" in sd and "kid.weight" in cur:
+        if sd["kid.weight"].shape[0] == 2 * LV_SLOTS_V46 and cur["kid.weight"].shape[0] == 2 * LV_SLOTS:
+            sd, widened_ex = widen_t2_kid_for_exile(sd)
+            if widened_ex:
+                print(
+                    f"{what}: widened T2Net kid head 46 -> 47 slots "
+                    f"(LV_EXILE_SLOT={LV_EXILE_SLOT}, policy_bias={EXILE_POLICY_INIT_BIAS}, value=stay{EXILE_VALUE_BIAS_MARGIN:+.1f})"
+                )
     if allow_fresh_ehead:
         cur_e = {k: v.shape for k, v in cur.items() if k.startswith("ehead.")}
         sd_e = {k: v.shape for k, v in sd.items() if k.startswith("ehead.")}
@@ -1167,6 +1212,53 @@ def n_scalars_of(path, default=N_SCALARS_S16):
                 return N_SCALARS
             if rem in (SPARSE_PLANES + N_SCALARS_S16, LEGACY_SPARSE_PLANES + N_SCALARS_S16):
                 return N_SCALARS_S16
+    return default
+
+
+def lv_slots_of(meta_or_path, default=LV_SLOTS_V46):
+    """Detect `lv_slots` (46 or 47) from a meta/lattice dict OR checkpoint file/dir path.
+
+    Defaults to `46` when `"lv_slots"` is absent on legacy checkpoints/dicts.
+    Validates that any resolved value is in `(46, 47)`.
+    """
+    default = int(default)
+    if default not in VALID_LV_SLOTS:
+        raise ValueError(f"invalid default lv_slots={default!r}, expected one of {VALID_LV_SLOTS}")
+    if meta_or_path is None or meta_or_path == "":
+        return default
+    if isinstance(meta_or_path, dict):
+        val = meta_or_path.get("lv_slots")
+        if val is None:
+            return default
+        v = int(val)
+        if v not in VALID_LV_SLOTS:
+            raise ValueError(f"invalid lv_slots={v!r}, expected one of {VALID_LV_SLOTS}")
+        return v
+    p_str = os.fspath(meta_or_path)
+    if os.path.isdir(p_str):
+        d = p_str
+        t2_p = os.path.join(d, "t2.pt")
+    else:
+        d = os.path.dirname(p_str)
+        t2_p = p_str
+    if d and os.path.isdir(d):
+        for fn in ("lattice.json", "meta.json"):
+            jp = os.path.join(d, fn)
+            if os.path.exists(jp):
+                with open(jp) as f:
+                    val = json.load(f).get("lv_slots")
+                if val is not None:
+                    v = int(val)
+                    if v not in VALID_LV_SLOTS:
+                        raise ValueError(f"invalid lv_slots={v!r} in {jp}, expected one of {VALID_LV_SLOTS}")
+                    return v
+    if t2_p and os.path.isfile(t2_p):
+        sh = _sd_shapes(t2_p).get("kid.weight")
+        if sh is not None and len(sh) >= 1:
+            if sh[0] == 2 * LV_SLOTS:
+                return LV_SLOTS
+            if sh[0] == 2 * LV_SLOTS_V46:
+                return LV_SLOTS_V46
     return default
 
 
@@ -1411,7 +1503,8 @@ class Conv3x3PoolEHead(Conv3x3PoolHead):
 
 class T2Net(nn.Module):
     def __init__(self, c_trunk, ch, blocks, lview=False, heads=0, energy_arch="orig",
-                 vhead_res=False, kid_move_gather=False, kid_adv=False, n_scalars=N_SCALARS):
+                 vhead_res=False, kid_move_gather=False, kid_adv=False, n_scalars=N_SCALARS,
+                 lv_slots=LV_SLOTS):
         super().__init__()
         self.c_trunk = int(c_trunk)
         self.n_scalars = int(n_scalars)
@@ -1419,7 +1512,10 @@ class T2Net(nn.Module):
         self.lview = lview
         self.energy_arch = energy_arch
         self.kid_adv = bool(kid_adv)
-        self.slots = SLOTS = LV_SLOTS if lview else globals()["SLOTS"]
+        self.lv_slots = int(lv_slots)
+        if lview and self.lv_slots not in VALID_LV_SLOTS:
+            raise ValueError(f"invalid lv_slots={self.lv_slots!r}, expected one of {VALID_LV_SLOTS}")
+        self.slots = SLOTS = self.lv_slots if lview else globals()["SLOTS"]
         # Scalar outputs: the node value; with --lview also the input
         # position's value (tier 1) and the energy of a complete turn.
         self.n_scalar = 3 if lview else 1
@@ -1539,55 +1635,71 @@ class T2Net(nn.Module):
         return logit, vlog, sv[:, 0], sv[:, 1:]
 
 
-def translate_t2(sd, lview, c_trunk=None, n_scalars=None):
-    """Old (37 shared slots, one scalar) tier-2 weights as an --lview head's
-    starting point: each kind's slot range takes the old slots, the position
-    value starts as the old node value (what tier 1 read with --t1-from-t2),
-    the energy at zero, and the input planes as near their old meaning as
-    there is (the decision planes differ; distillation retrains them).
-    Lattice-view weights from before the energy had its own head get one
-    copied from the value head's layers and its energy output (same outputs).
+def translate_t2(sd, lview, c_trunk=None, n_scalars=None, lv_slots=None):
+    """Translate tier-2 weights to the target layout:
+      - Legacy 37 shared slots (74 rows) -> lview (92 or 94 rows).
+      - Legacy 46-slot lview (92 rows) -> 47-slot lview (94 rows) with LV_EXILE_SLOT=46
+        (policy row 46: weight=0.0, bias=-4.0; old value rows 46..92 -> 47..93;
+         value row 93: stay-value row old[46+3] with bias - 1.5 — NEVER 0.0).
+      - Matching lview (92->92 or 94->94) -> preserves kid rows, adds ehead if absent.
     When `c_trunk` is supplied, also auto-widens legacy 25-plane `inp.0.weight`
     with an exact 0.0 LV_WATER column, and 16->22 scalar `inp.0.weight` when
     `n_scalars == 22`."""
-    if lview and sd["kid.weight"].shape[0] == 2 * LV_SLOTS:
-        sd = with_ehead(sd)
-        if c_trunk is not None and "inp.0.weight" in sd:
-            w = sd["inp.0.weight"]
+    def _widen_inp_if_needed(d):
+        if c_trunk is not None and "inp.0.weight" in d:
+            w = d["inp.0.weight"]
             w_new, widened = widen_t2_inp_weight(w, c_trunk)
             if widened:
-                sd = dict(sd)
-                sd["inp.0.weight"] = w_new
+                d = dict(d)
+                d["inp.0.weight"] = w_new
                 w = w_new
             if n_scalars == N_SCALARS:
                 w_mp, mp_w = widen_t2_inp_mp(w, c_trunk)
                 if mp_w:
-                    sd = dict(sd)
-                    sd["inp.0.weight"] = w_mp
-        return sd
+                    d = dict(d)
+                    d["inp.0.weight"] = w_mp
+        return d
+
     if not lview:
-        if c_trunk is not None and "inp.0.weight" in sd:
-            w = sd["inp.0.weight"]
-            w_new, widened = widen_t2_inp_weight(w, c_trunk)
-            if widened:
-                sd = dict(sd)
-                sd["inp.0.weight"] = w_new
-                w = w_new
-            if n_scalars == N_SCALARS:
-                w_mp, mp_w = widen_t2_inp_mp(w, c_trunk)
-                if mp_w:
-                    sd = dict(sd)
-                    sd["inp.0.weight"] = w_mp
-        return sd
+        return _widen_inp_if_needed(sd)
+
+    target_slots = LV_SLOTS if lv_slots is None else int(lv_slots)
+    if target_slots not in VALID_LV_SLOTS:
+        raise ValueError(f"translate_t2: invalid lv_slots={target_slots!r}, expected one of {VALID_LV_SLOTS}")
+
+    kid_rows = sd["kid.weight"].shape[0]
+    if kid_rows == 2 * target_slots:
+        return _widen_inp_if_needed(with_ehead(sd))
+
+    # Explicit 92 -> 94 (46 -> 47) branch: NEVER falls through into the 37-slot branch!
+    if kid_rows == 2 * LV_SLOTS_V46 and target_slots == LV_SLOTS:
+        sd = with_ehead(sd)
+        sd, widened = widen_t2_kid_for_exile(sd)
+        assert widened, f"translate_t2: failed to widen 92->94 kid head ({kid_rows})"
+        return _widen_inp_if_needed(sd)
+
+    if kid_rows != 2 * SLOTS:
+        raise ValueError(
+            f"translate_t2: unexpected kid.weight rows={kid_rows} for lview target lv_slots={target_slots} "
+            f"(expected {2 * SLOTS}, {2 * LV_SLOTS_V46}, or {2 * LV_SLOTS})"
+        )
+
     sd = dict(sd)
     for k in ("kid.weight", "kid.bias"):
         w = sd[k]
-        new = torch.zeros((2 * LV_SLOTS,) + w.shape[1:], dtype=w.dtype, device=w.device)
+        new = torch.zeros((2 * target_slots,) + w.shape[1:], dtype=w.dtype, device=w.device)
         for half in range(2):
-            o, n = half * SLOTS, half * LV_SLOTS
+            o, n = half * SLOTS, half * target_slots
             new[n + LV_FATE_OFF : n + LV_FATE_OFF + 3] = w[o : o + 3]
             new[n + LV_MOVE_OFF : n + LV_MOVE_OFF + 37] = w[o : o + 37]
             new[n + LV_SPAWN_OFF : n + LV_SPAWN_OFF + 6] = w[o : o + 6]
+        if target_slots == LV_SLOTS:
+            stay_val_idx = target_slots + LV_MOVE_OFF
+            exile_val_idx = target_slots + LV_EXILE_SLOT
+            new[exile_val_idx] = new[stay_val_idx].clone()
+            if k == "kid.bias":
+                new[LV_EXILE_SLOT] = EXILE_POLICY_INIT_BIAS
+                new[exile_val_idx] = new[stay_val_idx] + EXILE_VALUE_BIAS_MARGIN
         sd[k] = new
     w, bias = sd["vfc.2.weight"], sd["vfc.2.bias"]
     sd["vfc.2.weight"] = torch.cat([w, w, torch.zeros_like(w)], 0)
@@ -1681,9 +1793,10 @@ class Tier2Export(nn.Module):
         self.t2 = t2
 
     def forward(self, hs, hidx, nidx, nscal, kid):
-        # hs: the call's distinct trunk images [U, C, 7, 7]; hidx [B] each
+        # hs: the call's distinct trunk images [U, C, N, N]; hidx [B] each
         # row's (one upload per turn start, not per row).
-        # kid: flat [T] indices row * 49*37 + cell * 37 + slot (no padding).
+        # kid: flat [T] indices row * CELLS * slots + cell * slots + slot (no padding),
+        # where slots is t2.slots (46 or 47 for --lview, 37 legacy).
         h = hs.index_select(0, hidx.long())
         logit, vlog, v2, extra = self.t2(h.float(), dense_x(nidx, nscal))
         k = kid.long()
@@ -1693,40 +1806,26 @@ class Tier2Export(nn.Module):
         return out
 
 
-def export_onnx(trunk, t2, out, dev, value_prior_tau=0.0, t1_from_t2=False, t1_node=False, t1_trunk=False, lview_v2=False, n_scalars=None):
-    """`tier1.onnx` (turn start -> value, fp16 trunk image), `tier2.onnx`
-    (trunk image + node + children -> children's logits and values, node
-    value) and `lattice.json` (the trunk's width, sparse_planes, n_scalars)."""
-    trunk.eval()
+def export_tier2_onnx(t2, c_trunk, out_path, dev, n_scalars=None):
+    """Export only `tier2.onnx` on `dev` with gather stride `row * CELLS * t2.slots + cell * t2.slots + slot`."""
     t2.eval()
-    ns = int(n_scalars) if n_scalars is not None else int(getattr(t2, "n_scalars", getattr(trunk.net, "n_scalars", N_SCALARS)))
+    ns = int(n_scalars) if n_scalars is not None else int(getattr(t2, "n_scalars", N_SCALARS))
     assert ns in VALID_N_SCALARS, ns
-    assert int(getattr(trunk.net, "n_scalars", ns)) == ns, (getattr(trunk.net, "n_scalars", None), ns)
     assert int(getattr(t2, "n_scalars", ns)) == ns, (getattr(t2, "n_scalars", None), ns)
     b, k = 64, 24
-    c = trunk.net.stem[0].out_channels
+    c = int(c_trunk)
     pad = torch.full((b, MAX_ACTIVE), SPARSE_DIM, dtype=torch.int32, device=dev)
     sc = torch.zeros(b, ns, device=dev)
-    torch.onnx.export(
-        Tier1Export(trunk, None if t1_trunk else t2 if t1_from_t2 or t2.lview else None, not t1_node).to(dev).eval(),
-        (pad, sc),
-        os.path.join(out, "tier1.onnx"),
-        input_names=["ridx", "rscal"],
-        output_names=["v1", "h"],
-        dynamic_axes={"ridx": {0: "b"}, "rscal": {0: "b"}, "v1": {0: "b"}, "h": {0: "b"}},
-        opset_version=17,
-        dynamo=False,
-    )
     torch.onnx.export(
         Tier2Export(t2).to(dev).eval(),
         (
             torch.zeros(8, c, N, N, dtype=torch.float16, device=dev),
             torch.zeros(b, dtype=torch.int32, device=dev),
-            pad.clone(),
-            sc.clone(),
+            pad,
+            sc,
             torch.zeros(b * k, dtype=torch.int32, device=dev),
         ),
-        os.path.join(out, "tier2.onnx"),
+        out_path,
         input_names=["hs", "hidx", "nidx", "nscal", "kid"],
         output_names=["logit", "value", "v2"] + (["energy"] if t2.lview else []),
         dynamic_axes={
@@ -1743,10 +1842,43 @@ def export_onnx(trunk, t2, out, dev, value_prior_tau=0.0, t1_from_t2=False, t1_n
         opset_version=17,
         dynamo=False,
     )
+
+
+def export_onnx(trunk, t2, out, dev, value_prior_tau=0.0, t1_from_t2=False, t1_node=False, t1_trunk=False, lview_v2=False, n_scalars=None, lv_slots=None):
+    """`tier1.onnx` (turn start -> value, fp16 trunk image), `tier2.onnx`
+    (trunk image + node + children -> children's logits and values, node
+    value) and `lattice.json` (the trunk's width, sparse_planes, n_scalars, lv_slots)."""
+    trunk.eval()
+    t2.eval()
+    ns = int(n_scalars) if n_scalars is not None else int(getattr(t2, "n_scalars", getattr(trunk.net, "n_scalars", N_SCALARS)))
+    assert ns in VALID_N_SCALARS, ns
+    assert int(getattr(trunk.net, "n_scalars", ns)) == ns, (getattr(trunk.net, "n_scalars", None), ns)
+    assert int(getattr(t2, "n_scalars", ns)) == ns, (getattr(t2, "n_scalars", None), ns)
+    lvs = int(lv_slots) if lv_slots is not None else int(getattr(t2, "lv_slots", t2.slots if t2.lview else LV_SLOTS_V46))
+    if t2.lview:
+        if lvs not in VALID_LV_SLOTS:
+            raise ValueError(f"export_onnx: invalid lv_slots={lvs!r}, expected one of {VALID_LV_SLOTS}")
+        assert int(t2.slots) == lvs, (t2.slots, lvs)
+    b = 64
+    c = trunk.net.stem[0].out_channels
+    pad = torch.full((b, MAX_ACTIVE), SPARSE_DIM, dtype=torch.int32, device=dev)
+    sc = torch.zeros(b, ns, device=dev)
+    torch.onnx.export(
+        Tier1Export(trunk, None if t1_trunk else t2 if t1_from_t2 or t2.lview else None, not t1_node).to(dev).eval(),
+        (pad, sc),
+        os.path.join(out, "tier1.onnx"),
+        input_names=["ridx", "rscal"],
+        output_names=["v1", "h"],
+        dynamic_axes={"ridx": {0: "b"}, "rscal": {0: "b"}, "v1": {0: "b"}, "h": {0: "b"}},
+        opset_version=17,
+        dynamo=False,
+    )
+    export_tier2_onnx(t2, c, os.path.join(out, "tier2.onnx"), dev, n_scalars=ns)
     with open(os.path.join(out, "lattice.json"), "w") as f:
         meta = {"c_trunk": c, "trunk_gather": True, "sparse_planes": SPARSE_PLANES, "n_scalars": ns}
         if t2.lview:
             meta["lview"] = True
+            meta["lv_slots"] = lvs
         if lview_v2:
             meta["lview_v2"] = True
         if value_prior_tau > 0:
@@ -1788,6 +1920,26 @@ class T2Set:
     """Records and kids on the device, with CSR offsets (kid columns on the host beyond KIDS_HOST_MIN kids)."""
 
     def __init__(self, recs, kids, dev, all_visit_targets=False, slots=SLOTS):
+        slots = int(slots)
+        self.slots = slots
+        if len(kids):
+            slot_arr = kids["slot"]
+            if slots == LV_SLOTS_V46 and bool((slot_arr >= LV_SLOTS_V46).any()):
+                if bool((slot_arr >= LV_SLOTS).any()):
+                    bad = int(slot_arr.max())
+                    raise ValueError(f"T2Set: kid slot {bad} out of range for slots={slots} (max valid {LV_SLOTS - 1})")
+                keep = slot_arr < LV_SLOTS_V46
+                nk_orig = recs["kids"].astype(np.int64)
+                rec_of = np.repeat(np.arange(len(recs), dtype=np.int64), nk_orig)
+                nk_new = np.bincount(rec_of[keep], minlength=len(recs)).astype(recs["kids"].dtype)
+                n_dropped = int((~keep).sum())
+                recs = recs.copy()
+                recs["kids"] = nk_new
+                kids = kids[keep]
+                print(f"T2Set: filtered {n_dropped} exile kid(s) (slot=={LV_EXILE_SLOT}) for slots={slots}")
+            elif bool((slot_arr >= slots).any()):
+                bad = int(slot_arr.max())
+                raise ValueError(f"T2Set: kid slot {bad} out of range for slots={slots}")
         t = lambda a, dt=None: torch.from_numpy(np.ascontiguousarray(a, dtype=dt)).to(dev)
         host = len(kids) > KIDS_HOST_MIN
         tk = (lambda a, dt=None: HostCol(np.ascontiguousarray(a, dtype=dt), dev)) if host else t
@@ -1820,10 +1972,14 @@ class T2Set:
         self.stage = recs["stage"]
         self.stage_t = t(recs["stage"], np.uint8)
         self.n = len(recs)
-        if slots == LV_SLOTS:
-            # The old (37 shared slots) slot of each kid, for a teacher.
+        if slots in VALID_LV_SLOTS:
+            # The old (37 shared slots) slot of each kid, for a legacy 37-slot teacher.
+            # Mark LV_EXILE_SLOT (46) as -1 so legacy 37-slot teacher synthesizes exile targets
+            # (-4.0 logit, stay_vlog - 1.5 value) rather than clamping onto move slot 36.
             off = np.array([LV_FATE_OFF, LV_MOVE_OFF, LV_SPAWN_OFF, LV_SPAWN_OFF])[np.repeat(recs["stage"], recs["kids"].astype(np.int64))]
-            self.kslot_old = tk((kids["slot"].astype(np.int64) - off).astype(np.int32))
+            ks = kids["slot"].astype(np.int64)
+            kold = np.where(ks == LV_EXILE_SLOT, -1, ks - off)
+            self.kslot_old = tk(kold.astype(np.int32))
 
     def set_old(self, old, dev):
         t = lambda a, dt=None: torch.from_numpy(np.ascontiguousarray(a, dtype=dt)).to(dev)
@@ -1892,6 +2048,40 @@ def masked_bce(logit, y, m, vis=None, visit_n0=0.0):
         return (per * w).mean()
 
 
+def _lview_teacher_targets(tlog, tvlog, rec_of, kcell, flat, ds_slots, t_slots):
+    """Gather teacher `(policy_logit, value_logit)` for an lview teacher.
+    When a 46-slot teacher trains a 47-slot student, kids with `slot >= t_slots` (LV_EXILE_SLOT=46)
+    synthesize `policy_logit = EXILE_POLICY_INIT_BIAS (-4.0)` and
+    `value_logit = stay_vlog + EXILE_VALUE_BIAS_MARGIN (stay_vlog - 1.5)` matching `widen_t2_kid_for_exile`,
+    instead of clamping onto spawn slot 45."""
+    if t_slots == ds_slots:
+        return tlog[rec_of, flat], tvlog[rec_of, flat].float()
+    slot = flat % ds_slots
+    is_exile = slot >= t_slots
+    safe_slot = torch.where(is_exile, torch.full_like(slot, LV_MOVE_OFF), slot)
+    tflat = kcell * t_slots + safe_slot
+    tl = tlog[rec_of, tflat]
+    tvl = tvlog[rec_of, tflat].float()
+    if bool(is_exile.any()):
+        tl = torch.where(is_exile, torch.full_like(tl, EXILE_POLICY_INIT_BIAS), tl)
+        tvl = torch.where(is_exile, tvl + EXILE_VALUE_BIAS_MARGIN, tvl)
+    return tl, tvl
+
+
+def _old_teacher_targets(tlog, tvlog, rec_of, kcell, kslot_old):
+    """Gather teacher `(policy_logit, value_logit)` for a legacy 37-slot teacher.
+    Kids marked `kslot_old < 0` (LV_EXILE_SLOT=46) synthesize `-4.0` logit and `stay_vlog - 1.5` value."""
+    is_exile = kslot_old < 0
+    safe_slot = torch.where(is_exile, torch.zeros_like(kslot_old), kslot_old)
+    oflat = kcell * SLOTS + safe_slot
+    tl = tlog[rec_of, oflat]
+    tvl = tvlog[rec_of, oflat].float()
+    if bool(is_exile.any()):
+        tl = torch.where(is_exile, torch.full_like(tl, EXILE_POLICY_INIT_BIAS), tl)
+        tvl = torch.where(is_exile, tvl + EXILE_VALUE_BIAS_MARGIN, tvl)
+    return tl, tvl
+
+
 def losses(trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=None, aux=None, rank=None, node_visit_n0=0.0,
            per_record_norm=None, stage_weights=None):
     with torch.set_grad_enabled(grad_trunk and torch.is_grad_enabled()):
@@ -1915,8 +2105,9 @@ def losses(trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=None, aux=No
         with torch.no_grad():
             th, _ = tt(rx)
             tlog, tvlog, tv, _ = tt2(th, nx)
-            tp = torch.exp(group_log_softmax(tlog[rec_of, flat], group, ng))
-            tkv = torch.sigmoid(tvlog[rec_of, flat].float())
+            tl, tvl = _lview_teacher_targets(tlog, tvlog, rec_of, ds.kcell[kid].long(), flat, ds.slots, tt2.slots)
+            tp = torch.exp(group_log_softmax(tl, group, ng))
+            tkv = torch.sigmoid(tvl)
             tnv = torch.sigmoid(tv.float())
         with _fp32():
             n_cells = (torch.zeros(ng, device=lg.device).index_add_(0, group, torch.ones_like(tp)) > 0).sum().clamp(min=1)
@@ -1936,10 +2127,9 @@ def losses(trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=None, aux=No
             orx = ds.orx(idx)
             th, _ = tt(orx)
             tlog, tvlog, tv, _ = tt2(th, ds.onx(idx))
-            oflat = ds.kcell[kid].long() * SLOTS + ds.kslot_old[kid].long()
-            tl = tlog[rec_of, oflat]
+            tl, tvl = _old_teacher_targets(tlog, tvlog, rec_of, ds.kcell[kid].long(), ds.kslot_old[kid].long())
             tp = torch.exp(group_log_softmax(tl, group, ng))
-            tkv = torch.sigmoid(tvlog[rec_of, oflat].float())
+            tkv = torch.sigmoid(tvl)
             tnv = torch.sigmoid(tv.float())
             troot = torch.sigmoid(tt2(th, orx)[2].float())
         with _fp32():
@@ -3439,6 +3629,7 @@ def load_teacher_models(teacher_dir, dev, need_t2=False, tag="teacher"):
         or ("pos_value_bce_excess" in (tm.get("holdout_before") or {}))
     )
     t_n_scalars = int(tm.get("n_scalars") or n_scalars_of(tn1_path, default=N_SCALARS_S16))
+    t_lv_slots = lv_slots_of(tt2_path, default=LV_SLOTS_V46) if t_lview else LV_SLOTS_V46
     saved = (_sl.NORM, _sl.GPOOL, _sl.GPOOL_SE)
     try:
         _sl.NORM = tm.get("norm", "bn")
@@ -3473,8 +3664,9 @@ def load_teacher_models(teacher_dir, dev, need_t2=False, tag="teacher"):
                 kid_move_gather=bool(tm.get("kid_move_gather") or has_kid_move_gather(tt2_path)),
                 kid_adv=bool(tm.get("kid_adv") or has_kid_adv(tt2_path)),
                 n_scalars=t_n_scalars,
+                lv_slots=t_lv_slots,
             ).to(dev)
-            load_lenient(tt2, translate_t2(torch.load(tt2_path, map_location=dev), t_lview, c_trunk=tn1.stem[0].out_channels, n_scalars=t_n_scalars), f"{tag} t2")
+            load_lenient(tt2, translate_t2(torch.load(tt2_path, map_location=dev), t_lview, c_trunk=tn1.stem[0].out_channels, n_scalars=t_n_scalars, lv_slots=t_lv_slots), f"{tag} t2")
             tt2.eval()
             for p in tt2.parameters():
                 p.requires_grad_(False)
@@ -3492,6 +3684,7 @@ def load_teacher_models(teacher_dir, dev, need_t2=False, tag="teacher"):
         "lview": t_lview,
         "lview_v2": bool(tm.get("lview_v2") or lview_v2_of(tn1_path)),
         "n_scalars": t_n_scalars,
+        "lv_slots": t_lv_slots,
     }
     return t_trunk, tt2, tv1, info
 
@@ -3799,6 +3992,113 @@ def widen_opt_payload_for_mp(payload, expected_group_shapes=None, c_trunk=None):
     return new_payload, widened_info
 
 
+def widen_opt_payload_for_exile(payload, expected_group_shapes=None):
+    """Widen a 46-slot (92-row) AdamW opt.pt payload to 47-slot (94-row) for LV_EXILE_SLOT=46.
+
+    For `t2.kid.weight` ([92, C, 1, 1] -> [94, C, 1, 1]) and `t2.kid.bias` ([92] -> [94]):
+      - `exp_avg`: insert exact 0.0 row at policy idx 46 and value idx 93 (shifting old 46..92 -> 47..93)
+      - `exp_avg_sq` / `max_exp_avg_sq`: insert clone of stay-policy row `LV_MOVE_OFF` (idx 3) at idx 46
+        and clone of stay-value row `46 + LV_MOVE_OFF` (idx 49) at idx 93
+      - `step` and `compat.bn_stats_crc`: untouched
+      - `compat.group_shapes`: updated to the widened shapes
+    Returns `(new_payload, widened_info)` where `widened_info` is a list of
+    `(param_name, old_shape, new_shape, stay_pol_idx, stay_val_idx)`.
+    """
+    if not isinstance(payload, dict) or "compat" not in payload or "state_dict" not in payload:
+        return payload, []
+    compat = payload["compat"]
+    sd = payload["state_dict"]
+    if not isinstance(compat, dict) or not isinstance(sd, dict):
+        return payload, []
+    param_names = compat.get("param_names")
+    group_shapes = compat.get("group_shapes")
+    param_groups = sd.get("param_groups")
+    state = sd.get("state")
+    if not (
+        isinstance(param_names, list)
+        and isinstance(group_shapes, list)
+        and isinstance(param_groups, list)
+        and isinstance(state, dict)
+        and len(param_names) == len(group_shapes) == len(param_groups)
+    ):
+        return payload, []
+    if expected_group_shapes is not None and (
+        not isinstance(expected_group_shapes, list) or len(expected_group_shapes) != len(group_shapes)
+    ):
+        return payload, []
+
+    old_rows = 2 * LV_SLOTS_V46  # 92
+    new_rows = 2 * LV_SLOTS      # 94
+    stay_pol_idx = LV_MOVE_OFF                 # 3
+    stay_val_idx = LV_SLOTS_V46 + LV_MOVE_OFF  # 49
+
+    targets = []
+    for gi, (names, shapes, pg) in enumerate(zip(param_names, group_shapes, param_groups)):
+        pids = pg.get("params", ())
+        if len(names) != len(shapes) or len(names) != len(pids):
+            return payload, []
+        if expected_group_shapes is not None and len(expected_group_shapes[gi]) != len(shapes):
+            return payload, []
+        for pi, (name, sh, pid) in enumerate(zip(names, shapes, pids)):
+            if not isinstance(sh, list) or not sh:
+                continue
+            exp_sh = expected_group_shapes[gi][pi] if expected_group_shapes is not None else None
+            if exp_sh is not None:
+                if sh == exp_sh:
+                    continue
+                if not (
+                    isinstance(exp_sh, list)
+                    and len(exp_sh) == len(sh)
+                    and sh[0] == old_rows
+                    and exp_sh[0] == new_rows
+                    and sh[1:] == exp_sh[1:]
+                ):
+                    continue
+            if name == "t2.kid.weight" and len(sh) == 4 and sh[0] == old_rows:
+                targets.append((gi, pi, pid, name, sh))
+            elif name == "t2.kid.bias" and len(sh) == 1 and sh[0] == old_rows:
+                targets.append((gi, pi, pid, name, sh))
+
+    if not targets:
+        return payload, []
+
+    new_compat = dict(compat)
+    new_group_shapes = [list(g) for g in group_shapes]
+    new_state = dict(state)
+    widened_info = []
+    for gi, pi, pid, name, sh in targets:
+        new_sh = list(sh)
+        new_sh[0] = new_rows
+        new_group_shapes[gi][pi] = new_sh
+        if pid in new_state:
+            st = dict(new_state[pid])
+            if "exp_avg" in st:
+                t = st["exp_avg"]
+                if tuple(t.shape) != tuple(sh):
+                    return payload, []
+                z_pol = torch.zeros((1,) + t.shape[1:], dtype=t.dtype, device=t.device)
+                z_val = torch.zeros((1,) + t.shape[1:], dtype=t.dtype, device=t.device)
+                st["exp_avg"] = torch.cat([t[:LV_SLOTS_V46], z_pol, t[LV_SLOTS_V46:], z_val], 0)
+            for sk in ("exp_avg_sq", "max_exp_avg_sq"):
+                if sk in st:
+                    t = st[sk]
+                    if tuple(t.shape) != tuple(sh):
+                        return payload, []
+                    pol_sq = t[stay_pol_idx : stay_pol_idx + 1].clone()
+                    val_sq = t[stay_val_idx : stay_val_idx + 1].clone()
+                    st[sk] = torch.cat([t[:LV_SLOTS_V46], pol_sq, t[LV_SLOTS_V46:], val_sq], 0)
+            new_state[pid] = st
+        widened_info.append((name, tuple(sh), tuple(new_sh), stay_pol_idx, stay_val_idx))
+
+    new_compat["group_shapes"] = new_group_shapes
+    new_sd = dict(sd)
+    new_sd["state"] = new_state
+    new_payload = dict(payload)
+    new_payload["compat"] = new_compat
+    new_payload["state_dict"] = new_sd
+    return new_payload, widened_info
+
+
 def _try_load_opt_init(opt, opt_init_path, expected_compat, dev):
     """Attempt to warm-start AdamW from `opt_init_path`. Returns `(loaded: bool, message: str | None)`.
     Never raises on missing file, corrupted checkpoint, or any compat/shape mismatch."""
@@ -3817,11 +4117,15 @@ def _try_load_opt_init(opt, opt_init_path, expected_compat, dev):
         return False, f"[opt-init] mismatch/reset: invalid compat header in {opt_init_path}; falling back to fresh AdamW"
     widened_water = []
     widened_mp = []
+    widened_exile = []
     if saved_compat.get("param_names") == expected_compat.get("param_names") and saved_compat.get("group_shapes") != expected_compat.get("group_shapes"):
         payload, widened_water = widen_opt_payload_for_water(payload, expected_group_shapes=expected_compat.get("group_shapes"))
         saved_compat = payload["compat"]
         if saved_compat.get("group_shapes") != expected_compat.get("group_shapes"):
             payload, widened_mp = widen_opt_payload_for_mp(payload, expected_group_shapes=expected_compat.get("group_shapes"))
+            saved_compat = payload["compat"]
+        if saved_compat.get("group_shapes") != expected_compat.get("group_shapes"):
+            payload, widened_exile = widen_opt_payload_for_exile(payload, expected_group_shapes=expected_compat.get("group_shapes"))
             saved_compat = payload["compat"]
     reasons = []
     for k, exp_v in expected_compat.items():
@@ -3879,6 +4183,8 @@ def _try_load_opt_init(opt, opt_init_path, expected_compat, dev):
         w_notes.append(f"auto-widened {len(widened_water)} tensor(s) for LV_WATER=25")
     if widened_mp:
         w_notes.append(f"auto-widened {len(widened_mp)} tensor(s) for MP scalars=22")
+    if widened_exile:
+        w_notes.append(f"auto-widened {len(widened_exile)} tensor(s) for LV_EXILE_SLOT={LV_EXILE_SLOT}")
     w_note = (", " + ", ".join(w_notes)) if w_notes else ""
     return True, f"[opt-init] loaded warm AdamW state from {opt_init_path} ({expected_compat['param_count']} params, {len(opt.param_groups)} groups{w_note})"
 
@@ -3972,6 +4278,7 @@ def main():
     ap.add_argument("--lview", action="store_true", help="lattice-view records (lview.rs): per-kind output slots, a position-value output (tier 1 reads it) and an energy output trained on t1e/ groups")
     ap.add_argument("--lview-v2", action="store_true", help="lattice-view v2 encoding (plane 24 spawn-skip, stage/net-worth/necro-escape/gy scalars); auto-preserved whenever input checkpoint meta.json/lattice.json has lview_v2: true")
     ap.add_argument("--n-scalars", type=int, choices=VALID_N_SCALARS, default=None, help="input scalar count (16 legacy or 22 multi-point; default: infer from --t1/--init/--average, defaulting to 16 on legacy checkpoints, or 22 from scratch)")
+    ap.add_argument("--lv-slots", type=int, choices=VALID_LV_SLOTS, default=None, help="lview kid slot count (46 legacy or 47 with LV_EXILE_SLOT=46; default: infer from --init/--average, defaulting to 46 on legacy checkpoints, or 47 from scratch)")
     ap.add_argument("--outcome-weight", type=float, default=0.0, help="blend weight in [0, 1] on real game outcome loss for t1 records stamped with stepsp::outcome_code at offset 14 (bits 0-1: 1=loss 0.0, 2=draw 0.5, 3=win 1.0; 0=unknown/legacy uses search target only)")
     ap.add_argument("--outcome-weight-min", type=float, default=None, help="opt-in depth-ramped outcome weight at turn 0 (requires --outcome-weight-max; linear in clamp(turn / 29, 0, 1); default None = legacy scalar --outcome-weight)")
     ap.add_argument("--outcome-weight-max", type=float, default=None, help="opt-in depth-ramped outcome weight at turn >= 29 (requires --outcome-weight-min; linear in clamp(turn / 29, 0, 1); default None = legacy scalar --outcome-weight)")
@@ -4197,6 +4504,14 @@ def main():
             n_scalars = max(n_scalars_of(p, default=N_SCALARS_S16) for p in ckpt_paths)
         else:
             n_scalars = N_SCALARS
+    if args.lv_slots is not None:
+        lv_slots = int(args.lv_slots)
+    else:
+        t2_ckpt_paths = [p for p in (args.init, avg_last_t2) if p]
+        if t2_ckpt_paths:
+            lv_slots = max(lv_slots_of(p, default=LV_SLOTS_V46) for p in t2_ckpt_paths)
+        else:
+            lv_slots = LV_SLOTS
     if _sl.NORM != "bn":
         print(f"normalization: {_sl.NORM} (no batch statistics{'' if _sl.NORM != 'onenorm' else ' but the trunk ends'})")
     if _sl.GPOOL:
@@ -4218,6 +4533,8 @@ def main():
     if lview_v2:
         print("lview_v2 enabled (meta.json and lattice.json will carry lview_v2: true)")
     print(f"n_scalars: {n_scalars} (PosNet scalars={pos_scalars_for(n_scalars)}, T2Net scalars={n_scalars})")
+    if args.lview:
+        print(f"lv_slots: {lv_slots}")
     net1 = build_t1(args.t1_arch, hex_planes=hex_planes, rich_head=t1_rich_head, pos_tf=pos_tf, n_scalars=n_scalars).to(dev)
     if args.t1:
         sd = torch.load(args.t1, map_location=dev)
@@ -4233,11 +4550,11 @@ def main():
     t2 = T2Net(
         c_trunk, ch, blocks, args.lview, heads,
         energy_arch=energy_arch, vhead_res=vhead_res, kid_move_gather=kid_move_gather, kid_adv=kid_adv,
-        n_scalars=n_scalars,
+        n_scalars=n_scalars, lv_slots=lv_slots,
     ).to(dev)
     fresh_ehead = args.lview and not bool(args.init) and not bool(args.average)
     if args.init:
-        fresh_ehead = load_lenient(t2, translate_t2(torch.load(args.init, map_location=dev), args.lview, c_trunk=c_trunk, n_scalars=n_scalars), "tier 2", allow_fresh_ehead=args.lview)
+        fresh_ehead = load_lenient(t2, translate_t2(torch.load(args.init, map_location=dev), args.lview, c_trunk=c_trunk, n_scalars=n_scalars, lv_slots=lv_slots), "tier 2", allow_fresh_ehead=args.lview)
         if kid_adv and not has_kid_adv(args.init):
             print("tier 2: --kid-adv warm-start from non-kid-adv checkpoint (step-0 kid.v baseline shifts until fine-tuned)")
     if lview_v2:
@@ -4302,7 +4619,7 @@ def main():
             torch.save(cdf2.state_dict(), os.path.join(args.out, cdf2_file))
         if rank is not None:
             torch.save(rank.state_dict(), os.path.join(args.out, "rank.pt"))
-        export_onnx(trunk, t2, args.out, dev, args.value_prior_tau, args.t1_from_t2, args.t1_node, args.t1_trunk, lview_v2=lview_v2, n_scalars=n_scalars)
+        export_onnx(trunk, t2, args.out, dev, args.value_prior_tau, args.t1_from_t2, args.t1_node, args.t1_trunk, lview_v2=lview_v2, n_scalars=n_scalars, lv_slots=lv_slots)
         # The tier-1 net alone, as a steps value net (legacy steps-match / MONEY_PROBE_STEPS=1).
         if not args.no_steps_export_onnx:
             steps_export_onnx(net1, args.out, dev, n_scalars=n_scalars)
@@ -4333,6 +4650,7 @@ def main():
             extra_meta["distill_t1"] = args.distill_t1
             extra_meta["distill_weight"] = args.distill_weight
         if args.lview:
+            extra_meta["lv_slots"] = lv_slots
             extra_meta["energy_target"] = args.energy_target
             extra_meta["energy_tau"] = args.energy_tau
             extra_meta["energy_arch"] = energy_arch
@@ -4679,8 +4997,9 @@ def main():
                         with amp_ctx():
                             th = tt.forward_trunk(rx) if hasattr(tt, "forward_trunk") else tt(rx)[0]
                             tlog, tvlog, tv, _ = tt2(th, nx)
-                        tp = torch.exp(group_log_softmax(tlog[rec_of, flat], group, ng))
-                        tkv = torch.sigmoid(tvlog[rec_of, flat].float())
+                        tl, tvl = _lview_teacher_targets(tlog, tvlog, rec_of, ds.kcell[kid].long(), flat, ds.slots, tt2.slots)
+                        tp = torch.exp(group_log_softmax(tl, group, ng))
+                        tkv = torch.sigmoid(tvl)
                         tnv = torch.sigmoid(tv.float())
                         n_cells = (torch.zeros(ng, device=lg.device).index_add_(0, group, torch.ones_like(tp)) > 0).sum().clamp(min=1)
                         h_t = -(tp * torch.log(tp.clamp(min=1e-9))).sum() / n_cells
@@ -4706,10 +5025,9 @@ def main():
                         with amp_ctx():
                             th = tt.forward_trunk(orx) if hasattr(tt, "forward_trunk") else tt(orx)[0]
                             tlog, tvlog, tv, _ = tt2(th, ds.onx(b))
-                        oflat = ds.kcell[kid].long() * SLOTS + ds.kslot_old[kid].long()
-                        tl = tlog[rec_of, oflat]
+                        tl, tvl = _old_teacher_targets(tlog, tvlog, rec_of, ds.kcell[kid].long(), ds.kslot_old[kid].long())
                         tp = torch.exp(group_log_softmax(tl, group, ng))
-                        tkv = torch.sigmoid(tvlog[rec_of, oflat].float())
+                        tkv = torch.sigmoid(tvl)
                         tnv = torch.sigmoid(tv.float())
                         n_cells = (torch.zeros(ng, device=lg.device).index_add_(0, group, torch.ones_like(tl)) > 0).sum().clamp(min=1)
                         h_t = -(tp * torch.log(tp.clamp(min=1e-9))).sum() / n_cells
@@ -5044,7 +5362,7 @@ def main():
                         widened_sds.append(x)
                     sds = widened_sds
                 if f == "t2.pt":
-                    sds = [translate_t2(x, args.lview, c_trunk=c_trunk, n_scalars=n_scalars) for x in sds]
+                    sds = [translate_t2(x, args.lview, c_trunk=c_trunk, n_scalars=n_scalars, lv_slots=lv_slots) for x in sds]
                 cur_e = {k: v.shape for k, v in cur.items() if k.startswith("ehead.")} if f == "t2.pt" else {}
                 sds_e = [x for x in sds if {k: v.shape for k, v in x.items() if k.startswith("ehead.")} == cur_e] if cur_e else []
                 avg = {}

@@ -68,6 +68,7 @@ use serde_json::{json, to_vec, Value};
 
 #[cfg(test)]
 use crate::bitboard::bit;
+use crate::bitboard::cells;
 #[cfg(test)]
 use crate::game::{ADJ_WINDOW, PHASE_SPAWN};
 use crate::game::{Minions, MinionsMove, MinionsState, BID_MAX, BID_MIN, MAX_TURNS, PHASE_ATTACK};
@@ -706,6 +707,10 @@ fn format_actions_label(real: &MinionsState, actions: &[MinionsMove]) -> String 
             MinionsMove::Spawn { unit, at } => format!("{}@{}", letter(unit), cell_name(at)),
             MinionsMove::EndPhase => String::new(),
             MinionsMove::Resign => "resign".to_string(),
+            MinionsMove::Exile { at } => {
+                let u = s.piece_at(at).map_or('?', |(_, u)| letter(u));
+                format!("✕{u}{}", cell_name(at))
+            }
         };
         if !t.is_empty() {
             out.push(t);
@@ -1154,6 +1159,16 @@ fn move_json(state: &MinionsState, mv: &MinionsMove) -> Value {
             "type": "resign",
             "mv_hex": mv_hex,
         }),
+        MinionsMove::Exile { at } => {
+            let unit = state.piece_at(at).map(|(_, u)| unit_letter(u));
+            json!({
+                "type": "exile",
+                "at": cell_name(at),
+                "at_xy": [cell_x(at), cell_y(at)],
+                "unit": unit,
+                "mv_hex": mv_hex,
+            })
+        }
     }
 }
 
@@ -1597,6 +1612,11 @@ fn handle(path: &str, q: &HashMap<String, String>) -> Result<Value> {
                     .collect();
                 if !real.post_reset_same_turn {
                     ms.push(move_json(&real, &MinionsMove::Resign));
+                }
+                for at in cells(real.side_bb(real.side)) {
+                    if real.can_exile_piece(at) {
+                        ms.push(move_json(&real, &MinionsMove::Exile { at }));
+                    }
                 }
                 ms
             };
@@ -2867,5 +2887,71 @@ mod tests {
         assert_eq!(cur.scores, [1, 0]);
         assert!(!cur.post_reset_same_turn);
         assert!(!cur.spawn_locked);
+    }
+}
+
+#[cfg(test)]
+mod exile_tests {
+    use std::collections::HashMap;
+
+    use playground_core::Game;
+    use serde_json::json;
+
+    use super::{format_actions_label, handle, hex, move_json};
+    use crate::game::{Minions, MinionsMove, MinionsState, PHASE_ATTACK, PHASE_SPAWN};
+    use crate::map::{cell_name, idx, N};
+    use crate::units::{Unit, NUM_UNITS};
+
+    fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
+        s.cells[c as usize] = 1 + u as u8 + NUM_UNITS as u8 * side;
+    }
+
+    #[test]
+    fn exile_move_json_label_and_legal_endpoint() {
+        let mut s = MinionsState::with_bid(0);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+
+        let c_n0 = idx(0, 0);
+        let c_z0 = idx(1, 0);
+        let c_r0 = idx(2, 0);
+        let c_n1 = idx((N - 1) as u8, (N - 1) as u8);
+        let c_z1 = idx((N - 2) as u8, (N - 1) as u8);
+        put(&mut s, c_n0, 0, Unit::Necromancer);
+        put(&mut s, c_z0, 0, Unit::Zombie);
+        put(&mut s, c_r0, 0, Unit::Serpent);
+        put(&mut s, c_n1, 1, Unit::Necromancer);
+        put(&mut s, c_z1, 1, Unit::Zombie);
+
+        let mv = MinionsMove::Exile { at: c_r0 };
+        let mj = move_json(&s, &mv);
+        assert_eq!(mj["type"], json!("exile"));
+        assert_eq!(mj["at"], json!(cell_name(c_r0)));
+        assert_eq!(mj["at_xy"], json!([2, 0]));
+        assert_eq!(mj["unit"], json!("R"));
+        assert_eq!(mj["mv_hex"], json!(hex(&[7, c_r0])));
+
+        let label = format_actions_label(&s, &[mv, MinionsMove::EndPhase]);
+        assert_eq!(label, format!("✕R{}", cell_name(c_r0)));
+
+        // `/legal` exposes all legal friendly non-Necromancer exiles in BOTH phases.
+        for phase in [PHASE_ATTACK, PHASE_SPAWN] {
+            let mut st = s.clone();
+            st.phase = phase;
+            let mut q = HashMap::new();
+            q.insert("state".to_string(), hex(&Minions::encode_state(&st)));
+            let resp = handle("/legal", &q).expect("/legal response");
+            let exiles: Vec<String> = resp["moves"]
+                .as_array()
+                .expect("moves array")
+                .iter()
+                .filter(|m| m["type"] == json!("exile"))
+                .map(|m| m["at"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(exiles, vec![cell_name(c_z0), cell_name(c_r0)]);
+        }
     }
 }

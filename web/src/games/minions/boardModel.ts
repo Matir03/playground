@@ -70,10 +70,17 @@ export const DEFAULT_POINTS_TO_WIN = 1;
 export const START_REINFORCEMENTS: readonly number[] = [1, 0, 0, 0, 0];
 /** Wire payload for `MinionsMove::Resign` (`[6]`, hex `"06"`). */
 export const MOVE_RESIGN_TAG = 6;
+/** Wire payload tag for `MinionsMove::Exile` (`[7, at]`, 2 bytes). */
+export const MOVE_EXILE_TAG = 7;
 
 /** Encode a `Resign` move (`[6]`, 1 byte). */
 export function encodeResignMove(): Uint8Array {
   return new Uint8Array([MOVE_RESIGN_TAG]);
+}
+
+/** Encode an `Exile` move (`[7, at]`, 2 bytes). */
+export function encodeExileMove(at: number): Uint8Array {
+  return new Uint8Array([MOVE_EXILE_TAG, at]);
 }
 
 /** Legacy (v1) wire size (no map suffix; standard map & default turnCap=30 implied). */
@@ -738,6 +745,16 @@ export function canAttackPiece(d: DecodedBoard, i: number): boolean {
   return !(UNITS[pieceUnit(c)].lumbering && hasMoved(p));
 }
 
+/** game::can_exile_piece: non-terminal board and friendly non-Necromancer minion.
+ *  Valid in both `PHASE_ATTACK` and `PHASE_SPAWN`, regardless of readiness flags,
+ *  `spawnLocked`, or `postResetSameTurn`. */
+export function canExilePiece(d: DecodedBoard, cell: number): boolean {
+  if (d.winner !== 0 || !Number.isInteger(cell) || cell < 0 || cell >= d.spec.cells) return false;
+  const c = d.cells[cell];
+  if (c === 0 || pieceSide(c) !== d.side) return false;
+  return !UNITS[pieceUnit(c)].necromancer;
+}
+
 export function graveyardsHeld(d: DecodedBoard, side: number): number {
   let k = 0;
   for (const g of d.graveyardCells) if (d.cells[g] !== 0 && pieceSide(d.cells[g]) === side) k++;
@@ -994,7 +1011,8 @@ function isLegalCycle(d: DecodedBoard, cycle: readonly number[]): boolean {
  *  Clicking an earlier unit `c` already in `chain` that `chain[last]` can reach executes
  *  the closed suffix cycle `chain.slice(idx)` (`A -> B -> A` or `X -> A -> B -> A` -> `[A, B]`).
  *  Re-clicking `chain[last]` deselects (`"clear"`). Clicking an unreachable friendly unit
- *  starts a fresh selection (`[clicked]` if movable, `[]` if attack-only, `"clear"` if spent). */
+ *  starts a fresh selection (`[clicked]` if movable, `[]` if attack-only or spent exilable
+ *  minion, `"clear"` if non-exilable spent Necromancer). */
 export function advanceCycleChain(
   d: DecodedBoard,
   chain: readonly number[],
@@ -1037,6 +1055,9 @@ export function advanceCycleChain(
     return { kind: "select", selected: clicked, chain: [clicked] };
   }
   if (canAttackPiece(d, clicked)) {
+    return { kind: "select", selected: clicked, chain: [] };
+  }
+  if (canExilePiece(d, clicked)) {
     return { kind: "select", selected: clicked, chain: [] };
   }
   return { kind: "clear" };
@@ -1387,6 +1408,10 @@ export function removeUnitActionFromTurn(
         }
       }
     }
+    // Exile(at): friendly minion was exiled from `at`.
+    if (tag === MOVE_EXILE_TAG && m.length >= 2 && m[1] === targetCell) {
+      return { keep: [...turnMoves.slice(0, i), ...turnMoves.slice(i + 1)], removedIndex: i };
+    }
   }
   return null;
 }
@@ -1641,6 +1666,18 @@ export function applyMoveLocal(board: DecodedBoard, payload: Uint8Array): Decode
     }
     next.side = opp;
     next.phase = PHASE_ATTACK;
+    return next;
+  }
+
+  if (tag === MOVE_EXILE_TAG) {
+    // Exile(at): legal in either phase for any friendly non-Necromancer minion ($0 rebate).
+    if (payload.length !== 2) return null;
+    const at = payload[1];
+    if (!canExilePiece(board, at)) return null;
+    const next = cloneBoard(board);
+    next.cells[at] = 0;
+    next.pstate[at] = 0;
+    next.ply = (next.ply + 1) >>> 0;
     return next;
   }
 

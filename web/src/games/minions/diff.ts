@@ -45,6 +45,8 @@ export interface PositionDiff {
   killed: Map<number, PieceRef>;
   /** Cells (in `prev`) whose unit was unsummoned to its owner's reinforcements. */
   unsummoned: Map<number, PieceRef>;
+  /** Cells (in `prev`) whose friendly minion was exiled ($0 rebate). */
+  exiled: Map<number, PieceRef>;
   /** Cells (in `next`) whose unit took damage: damage taken this turn before and after. */
   damaged: Map<number, { prev: number; next: number }>;
   /** Graveyards whose holder changed: the side holding it (null = nobody). */
@@ -76,6 +78,7 @@ export function diffPositions(prev: DecodedBoard, next: DecodedBoard, marks?: Ma
   const spawned = new Map<number, PieceRef>();
   const killed = new Map<number, PieceRef>();
   const unsummoned = new Map<number, PieceRef>();
+  const exiled = new Map<number, PieceRef>();
   const damaged = new Map<number, { prev: number; next: number }>();
   const graveyardFlipped = new Map<number, { prev: number | null; next: number | null }>();
   const ref = (c: number): PieceRef => ({ side: pieceSide(c), unit: pieceUnit(c) });
@@ -102,11 +105,12 @@ export function diffPositions(prev: DecodedBoard, next: DecodedBoard, marks?: Ma
   };
 
   // 1. What the labels say.
+  const saidExile = new Set(marks?.exiles ?? []);
   if (marks) {
     const rel: [number, number][] = [...marks.moves];
     for (const cyc of marks.cycles) cyc.forEach((c, i) => rel.push([c, cyc[(i + 1) % cyc.length]]));
     for (const [a, b] of rel) {
-      if (a === b) continue;
+      if (a === b || saidExile.has(a)) continue;
       if (gone.has(a) && came.has(b) && prev.cells[a] === next.cells[b]) relocate(a, b);
     }
     for (const [b, ch] of marks.spawns) {
@@ -148,7 +152,15 @@ export function diffPositions(prev: DecodedBoard, next: DecodedBoard, marks?: Ma
   // 4. Anything else that appeared was placed.
   for (const b of [...came]) spawn(b);
 
-  // 5. What vanished was unsummoned (back in its owner's reinforcements) or killed.
+  // 5. What vanished was exiled (mover's own non-Necromancer minion within a
+  //    single turn of `prev.side`), unsummoned (back in its owner's
+  //    reinforcements), or killed. Check exile BEFORE bounce so buying an
+  //    unspawned reinforcement of the same unit type never mislabels an exiled
+  //    friendly unit as unsummoned.
+  const singleTurnOfPrevSide =
+    next.scores[0] === prev.scores[0] &&
+    next.scores[1] === prev.scores[1] &&
+    ((next.turn === prev.turn && next.side === prev.side) || (next.turn === prev.turn + 1 && next.side !== prev.side));
   const reinfDelta: [number[], number[]] = [
     next.reinforcements[0].map((v, k) => v - prev.reinforcements[0][k]),
     next.reinforcements[1].map((v, k) => v - prev.reinforcements[1][k]),
@@ -164,6 +176,10 @@ export function diffPositions(prev: DecodedBoard, next: DecodedBoard, marks?: Ma
   for (const a of [...gone].sort((x, y) => x - y)) {
     const p = ref(prev.cells[a]);
     const u = UNITS[p.unit];
+    if (saidExile.has(a) || (p.side === prev.side && !u.necromancer && singleTurnOfPrevSide)) {
+      exiled.set(a, p);
+      continue;
+    }
     const slot = BUYABLE.indexOf(p.unit);
     const canBounce = !u.persistent && slot >= 0;
     const bounce = canBounce && !saidKill.has(a) && (saidUnsummon.has(a) || bounced[p.side][slot] > 0);
@@ -201,6 +217,7 @@ export function diffPositions(prev: DecodedBoard, next: DecodedBoard, marks?: Ma
     spawned,
     killed,
     unsummoned,
+    exiled,
     damaged,
     graveyardFlipped,
     moneyDelta: per((d, s) => d.money[s]),

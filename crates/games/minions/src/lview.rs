@@ -35,10 +35,11 @@
 
 use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
 use crate::game::{byte_mask, MinionsState, MAX_TURNS};
-use crate::map::NUM_CELLS;
+use crate::map::{NO_CELL, NUM_CELLS};
 use crate::steps::{write_mp_scalars, Stage, StepState, MAX_ACTIVE, N_SCALARS};
 use crate::turn::{
-    TurnSpec, MOVE_DEST, NO_MOVE, N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
+    move_dest_opt, TurnSpec, MOVE_EXILE, NO_MOVE, N_OFFSETS, TARGET_KILL, TARGET_STAY,
+    TARGET_UNSUMMON,
 };
 use crate::units::{BUYABLE, NUM_UNITS, UNIT_STATS};
 
@@ -120,11 +121,18 @@ pub const SPAWN_SLOTS: usize = 6;
 pub const FATE_OFF: usize = 0;
 pub const MOVE_OFF: usize = FATE_SLOTS;
 pub const SPAWN_OFF: usize = FATE_SLOTS + MOVE_SLOTS;
-/// Output slots per cell.
-pub const NET_SLOTS: usize = FATE_SLOTS + MOVE_SLOTS + SPAWN_SLOTS;
+/// Legacy 46-slot output layout (`0..3` fates, `3..40` moves, `40..46` spawns).
+pub const NET_SLOTS_V46: usize = FATE_SLOTS + MOVE_SLOTS + SPAWN_SLOTS;
+/// Appended output slot for [`MOVE_EXILE`] (46).
+pub const EXILE_SLOT: usize = NET_SLOTS_V46;
+/// Output slots per cell (47 = legacy 46 + [`EXILE_SLOT`]).
+pub const NET_SLOTS: usize = NET_SLOTS_V46 + 1;
 
 /// The output slot of `choice` for a variable decided at stage `stage`.
 pub fn net_slot(stage: Stage, choice: u8) -> u8 {
+    if stage == Stage::Moves && choice == MOVE_EXILE {
+        return EXILE_SLOT as u8;
+    }
     let off = match stage {
         Stage::Fates => FATE_OFF,
         Stage::Moves => MOVE_OFF,
@@ -404,12 +412,16 @@ fn decided_planes_impl<const V2: bool>(
     for f in cells(movers) {
         push(LV_DECIDED, f);
         let k = d.spec.moves[f as usize];
+        if k == MOVE_EXILE {
+            // Exiled unit has LV_DECIDED on its origin and no LV_FINAL plane.
+            continue;
+        }
         // a decided mover that stays (NO_MOVE) ends on its own cell (2026-11-04: indexed MOVE_DEST with 255 and
         // panicked two workers in a 32-in-flight run)
         let dest = if k == NO_MOVE {
             f
         } else {
-            MOVE_DEST[f as usize][k as usize]
+            move_dest_opt(f as usize, k).map_or(NO_CELL, |x| x as u8)
         };
         let cell = base.cells[f as usize];
         if cell != 0 && (dest as usize) < NUM_CELLS {
@@ -543,10 +555,17 @@ fn v2_board_scalars_from_summary(
     let mut my_necro = base_my_necro;
     for c in cells(moved_my) {
         let k = d.spec.moves[c as usize];
+        if k == MOVE_EXILE {
+            nw[0] -= CELL_COST[base.cells[c as usize] as usize];
+            if base_my_necro == Some(c) {
+                my_necro = None;
+            }
+            continue;
+        }
         let dest = if k == NO_MOVE {
             c
         } else {
-            MOVE_DEST[c as usize][k as usize]
+            move_dest_opt(c as usize, k).map_or(NO_CELL, |x| x as u8)
         };
         if (dest as usize) < NUM_CELLS {
             my_bb |= bit(dest);
@@ -613,13 +632,16 @@ fn v2_board_scalars(
     for c in cells(byte_mask(&base.cells, 1, 2 * NUM_UNITS as u8)) {
         let cell = base.cells[c as usize];
         if cell <= NUM_UNITS as u8 {
-            nw[0] += CELL_COST[cell as usize];
             if has(d.movers, c) {
                 let k = d.spec.moves[c as usize];
+                if k == MOVE_EXILE {
+                    continue;
+                }
+                nw[0] += CELL_COST[cell as usize];
                 let dest = if k == NO_MOVE {
                     c
                 } else {
-                    MOVE_DEST[c as usize][k as usize]
+                    move_dest_opt(c as usize, k).map_or(NO_CELL, |x| x as u8)
                 };
                 if (dest as usize) < NUM_CELLS {
                     my_bb |= bit(dest);
@@ -628,6 +650,7 @@ fn v2_board_scalars(
                     }
                 }
             } else {
+                nw[0] += CELL_COST[cell as usize];
                 my_bb |= bit(c);
                 if cell == 1 {
                     my_necro = Some(c);
@@ -1044,10 +1067,13 @@ mod tests {
         for f in cells(d.movers) {
             push(LV_DECIDED, f);
             let k = d.spec.moves[f as usize];
+            if k == MOVE_EXILE {
+                continue;
+            }
             let dest = if k == NO_MOVE {
                 f
             } else {
-                MOVE_DEST[f as usize][k as usize]
+                move_dest_opt(f as usize, k).map_or(NO_CELL, |x| x as u8)
             };
             if let (Some((_, u)), true) = (s.base.piece_at(f), (dest as usize) < NUM_CELLS) {
                 push(LV_FINAL + u as usize, dest);
@@ -1381,7 +1407,7 @@ mod tests {
 
     /// Verbatim `7518e7e` reference implementation of `lview` encoding for
     /// bit-exact parity tests and before-vs-after CPU microbenchmarks.
-    fn ref_encode_ver(
+    pub(super) fn ref_encode_ver(
         base: &MinionsState,
         d: &Decided,
         v2: bool,
@@ -1413,10 +1439,13 @@ mod tests {
         for f in cells(d.movers) {
             push(LV_DECIDED, f);
             let k = d.spec.moves[f as usize];
+            if k == MOVE_EXILE {
+                continue;
+            }
             let dest = if k == NO_MOVE {
                 f
             } else {
-                MOVE_DEST[f as usize][k as usize]
+                move_dest_opt(f as usize, k).map_or(NO_CELL, |x| x as u8)
             };
             if let (Some((_, u)), true) = (base.piece_at(f), (dest as usize) < NUM_CELLS) {
                 push(LV_FINAL + u as usize, dest);
@@ -1440,7 +1469,7 @@ mod tests {
         ref_scalars_ver(base, d, v2, sc);
     }
 
-    fn ref_scalars_ver(base: &MinionsState, d: &Decided, v2: bool, sc: &mut [f32; N_SCALARS]) {
+    pub(super) fn ref_scalars_ver(base: &MinionsState, d: &Decided, v2: bool, sc: &mut [f32; N_SCALARS]) {
         let mut money = base.money;
         let mut reinf = base.reinforcements;
         for e in cells(d.fated) {
@@ -1494,13 +1523,16 @@ mod tests {
                     continue;
                 };
                 if side == 0 {
-                    nw[0] += i32::from(u.stats().cost);
                     if has(d.movers, c) {
                         let k = d.spec.moves[c as usize];
+                        if k == MOVE_EXILE {
+                            continue;
+                        }
+                        nw[0] += i32::from(u.stats().cost);
                         let dest = if k == NO_MOVE {
                             c
                         } else {
-                            MOVE_DEST[c as usize][k as usize]
+                            move_dest_opt(c as usize, k).map_or(NO_CELL, |x| x as u8)
                         };
                         if (dest as usize) < NUM_CELLS {
                             my_bb |= bit(dest);
@@ -1509,6 +1541,7 @@ mod tests {
                             }
                         }
                     } else {
+                        nw[0] += i32::from(u.stats().cost);
                         my_bb |= bit(c);
                         if u == Unit::Necromancer {
                             my_necro = Some(c);
@@ -2207,5 +2240,153 @@ mod tests {
                 assert_eq!(sc_sp_only.map(f32::to_bits), sc_sp_ref.map(f32::to_bits));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod exile_tests {
+    use super::tests::{ref_encode_ver, ref_scalars_ver};
+    use super::{
+        decided_of, net_slot, node_features_ver, precompute_base, v2_board_scalars,
+        v2_board_scalars_from_summary, EXILE_SLOT, LV_DECIDED, LV_FINAL, LV_PLANES_V2, NET_SLOTS,
+        NET_SLOTS_V46,
+    };
+    use crate::bitboard::bit;
+    use crate::game::{MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, N, NUM_CELLS};
+    use crate::steps::{Stage, StepState, N_SCALARS};
+    use crate::turn::MOVE_EXILE;
+    use crate::units::{Unit, NUM_UNITS};
+
+    fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
+        s.cells[c as usize] = 1 + u as u8 + NUM_UNITS as u8 * side;
+    }
+
+    #[test]
+    fn exile_scalars_parity_and_planes_unchanged() {
+        assert_eq!(LV_PLANES_V2, 26);
+        assert_eq!(NET_SLOTS_V46, 46);
+        assert_eq!(EXILE_SLOT, 46);
+        assert_eq!(NET_SLOTS, 47);
+        assert_eq!(net_slot(Stage::Moves, MOVE_EXILE), EXILE_SLOT as u8);
+
+        let mut s = MinionsState::with_bid(0);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.turn = 4;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.money = [6, 6];
+
+        let c_n0 = idx(0, 0);
+        // Place two Skeletons adjacent to Necromancer and on graveyards (plus a Zombie) so the first
+        // Skeleton encountered in the shuffled move order is never the final move variable (stays Stage::Moves).
+        let c_k0 = idx(1, 0);
+        let c_k1 = idx(0, 1);
+        let c_z0 = idx(2, 0);
+        let c_n1 = idx((N - 1) as u8, (N - 1) as u8);
+        s.graveyards = bit(c_k0) | bit(c_k1);
+        put(&mut s, c_n0, 0, Unit::Necromancer);
+        put(&mut s, c_k0, 0, Unit::Skeleton);
+        put(&mut s, c_k1, 0, Unit::Skeleton);
+        put(&mut s, c_z0, 0, Unit::Zombie);
+        put(&mut s, c_n1, 1, Unit::Necromancer);
+
+        let mut st = StepState::begin(&s, 1);
+        while st.stage == Stage::Fates {
+            let v = st.children()[0];
+            st.apply(v);
+        }
+        assert_eq!(st.stage, Stage::Moves);
+
+        let pre = precompute_base(&st.base, true);
+        let mut sc_before = [0.0f32; N_SCALARS];
+        let d_before = decided_of(&st);
+        v2_board_scalars(
+            &st.base,
+            &d_before,
+            &st.base.money,
+            &st.base.reinforcements,
+            &mut sc_before,
+        );
+
+        // Commit the first Skeleton (cost 4) to MOVE_EXILE.
+        let mut st_ex = st.clone();
+        let mut exiled_cell = c_k0;
+        while st_ex.stage == Stage::Moves {
+            let cur_f = st_ex.friends[st_ex.idx];
+            if cur_f == c_k0 || cur_f == c_k1 {
+                exiled_cell = cur_f;
+                st_ex = st_ex.child(MOVE_EXILE);
+                break;
+            }
+            st_ex = st_ex.child(0);
+        }
+        assert_eq!(st_ex.stage, Stage::Moves);
+        assert_eq!(st_ex.spec.moves[exiled_cell as usize], MOVE_EXILE);
+
+        let d_ex = decided_of(&st_ex);
+        let mut sc_direct = [0.0f32; N_SCALARS];
+        let mut sc_sum = [0.0f32; N_SCALARS];
+        let mut sc_ref = [0.0f32; N_SCALARS];
+        ref_scalars_ver(&st_ex.base, &d_ex, true, &mut sc_ref);
+        sc_direct.copy_from_slice(&sc_ref);
+        sc_sum.copy_from_slice(&sc_ref);
+        v2_board_scalars(
+            &st_ex.base,
+            &d_ex,
+            &st_ex.base.money,
+            &st_ex.base.reinforcements,
+            &mut sc_direct,
+        );
+        v2_board_scalars_from_summary(
+            &st_ex.base,
+            &d_ex,
+            &st_ex.base.money,
+            &st_ex.base.reinforcements,
+            pre.board_nw,
+            pre.my_bb,
+            pre.opp_bb,
+            pre.my_necro,
+            pre.opp_necro,
+            &mut sc_sum,
+        );
+
+        // Exact bit-for-bit parity across all three scalar paths (no double-subtraction!).
+        assert_eq!(sc_sum.map(f32::to_bits), sc_direct.map(f32::to_bits));
+        assert_eq!(sc_ref.map(f32::to_bits), sc_direct.map(f32::to_bits));
+
+        // Exiling Skeleton (cost 4) subtracts 4/20 from sc[3] (NOT 8/20!),
+        // opens 1 Necromancer escape hex (+1/6 on sc[6]), and vacates 1 graveyard (-1/4 on sc[11]).
+        let diff_nw = sc_before[3] - sc_direct[3];
+        assert!(
+            (diff_nw - 4.0 / 20.0).abs() < 1e-6,
+            "expected single cost subtraction 4/20, got {diff_nw}"
+        );
+        let diff_esc = sc_direct[6] - sc_before[6];
+        assert!(
+            (diff_esc - 1.0 / 6.0).abs() < 1e-6,
+            "expected Necromancer escape increase +1/6, got {diff_esc}"
+        );
+        let diff_gy = sc_before[11] - sc_direct[11];
+        assert!(
+            (diff_gy - 1.0 / 4.0).abs() < 1e-6,
+            "expected graveyard control drop 1/4, got {diff_gy}"
+        );
+
+        // Sparse planes: LV_DECIDED is set at c_k0, LV_FINAL is NOT set at c_k0.
+        let mut act_fast = Vec::new();
+        let mut sc_node = [0.0f32; N_SCALARS];
+        node_features_ver(&st_ex, true, &mut act_fast, &mut sc_node);
+        let mut act_ref = Vec::new();
+        let mut sc_node_ref = [0.0f32; N_SCALARS];
+        ref_encode_ver(&st_ex.base, &d_ex, true, &mut act_ref, &mut sc_node_ref);
+        act_fast.sort_unstable();
+        act_ref.sort_unstable();
+        assert_eq!(act_fast, act_ref);
+        let decided_idx = (LV_DECIDED * NUM_CELLS + exiled_cell as usize) as u16;
+        let final_idx = (LV_FINAL * NUM_CELLS + exiled_cell as usize) as u16;
+        assert!(act_fast.contains(&decided_idx), "LV_DECIDED must be set for exiled unit");
+        assert!(!act_fast.contains(&final_idx), "LV_FINAL must NOT be set for exiled unit");
     }
 }

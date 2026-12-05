@@ -178,6 +178,7 @@ def _detect_checkpoint_config(src_dir):
         "kid_move_gather": bool(meta.get("kid_move_gather") or L.has_kid_move_gather(t2_path)),
         "kid_adv": bool(meta.get("kid_adv") or L.has_kid_adv(t2_path)),
         "energy_arch": meta.get("energy_arch") or L.energy_arch_of(t2_path),
+        "lv_slots": L.lv_slots_of(t2_path, default=L.LV_SLOTS_V46) if lview else L.LV_SLOTS_V46,
     }
 
 
@@ -329,6 +330,7 @@ def _build_pair_models(cfg, sd_net, sd_t2, n_scalars):
         kid_move_gather=cfg["kid_move_gather"],
         kid_adv=cfg["kid_adv"],
         n_scalars=n_scalars,
+        lv_slots=cfg["lv_slots"],
     ).to("cpu")
     t2.load_state_dict(sd_t2)
     t2.eval()
@@ -453,6 +455,7 @@ def verify_parity(src_dir, dst_dir, seed=12345, tol=1e-6):
                     t1_trunk=cfg["t1_trunk"],
                     lview_v2=cfg["lview_v2"],
                     n_scalars=SL.N_SCALARS_S16,
+                    lv_slots=cfg["lv_slots"],
                 )
                 src_t1_onnx = os.path.join(ref_onnx_tmp, "tier1.onnx")
                 src_t2_onnx = os.path.join(ref_onnx_tmp, "tier2.onnx")
@@ -693,6 +696,7 @@ def upgrade_checkpoint(src_dir, dst_dir=None, in_place=False, backup_dir=None, v
             kid_move_gather=cfg["kid_move_gather"],
             kid_adv=cfg["kid_adv"],
             n_scalars=SL.N_SCALARS,
+            lv_slots=cfg["lv_slots"],
         ).to("cpu")
 
         sd_t2_raw = torch.load(os.path.join(src_abs, "t2.pt"), map_location="cpu", weights_only=False)
@@ -753,6 +757,7 @@ def upgrade_checkpoint(src_dir, dst_dir=None, in_place=False, backup_dir=None, v
             t1_trunk=cfg["t1_trunk"],
             lview_v2=cfg["lview_v2"],
             n_scalars=SL.N_SCALARS,
+            lv_slots=cfg["lv_slots"],
         )
         lat_out_path = os.path.join(work_out, "lattice.json")
         lat_out = _load_json_if_exists(lat_out_path)
@@ -760,6 +765,8 @@ def upgrade_checkpoint(src_dir, dst_dir=None, in_place=False, backup_dir=None, v
             lat_out.setdefault(k, v)
         lat_out["sparse_planes"] = SL.SPARSE_PLANES
         lat_out["n_scalars"] = SL.N_SCALARS
+        if cfg["lview"]:
+            lat_out["lv_slots"] = cfg["lv_slots"]
         with open(lat_out_path, "w") as f:
             json.dump(lat_out, f)
 
@@ -770,6 +777,8 @@ def upgrade_checkpoint(src_dir, dst_dir=None, in_place=False, backup_dir=None, v
         meta_out = dict(cfg["meta"])
         meta_out["sparse_planes"] = SL.SPARSE_PLANES
         meta_out["n_scalars"] = SL.N_SCALARS
+        if cfg["lview"]:
+            meta_out["lv_slots"] = cfg["lv_slots"]
         meta_out.setdefault("t1_arch", cfg["t1_arch"])
         meta_out.setdefault("arch", cfg["t2_arch"])
         meta_out.setdefault("lview", cfg["lview"])

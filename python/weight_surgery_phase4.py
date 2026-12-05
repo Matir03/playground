@@ -139,11 +139,13 @@ def load_checkpoint_models(in_dir, device="cpu"):
     kid_move_gather = L.has_kid_move_gather(t2_path)
     kid_adv = L.has_kid_adv(t2_path)
     energy_arch = L.energy_arch_of(t2_path)
+    n_scalars = int(meta.get("n_scalars") or lattice_meta.get("n_scalars") or L.n_scalars_of(net_path, default=L.N_SCALARS_S16))
+    lv_slots = L.lv_slots_of(t2_path, default=L.LV_SLOTS_V46) if lview else L.LV_SLOTS_V46
 
-    net1 = L.build_t1(t1_arch, hex_planes=hex_planes, rich_head=t1_rich_head, pos_tf=pos_tf).to(device)
+    net1 = L.build_t1(t1_arch, hex_planes=hex_planes, rich_head=t1_rich_head, pos_tf=pos_tf, n_scalars=n_scalars).to(device)
     sd1 = torch.load(net_path, map_location=device, weights_only=False)
     if isinstance(net1, L.PosNet):
-        sd1 = L.pos_from_res(sd1)
+        sd1 = L.pos_from_res(sd1, n_scalars=n_scalars)
     assert sd1["stem.0.weight"].shape[1] == net1.stem[0].weight.shape[1], (
         f"net1 stem input channels mismatch ({sd1['stem.0.weight'].shape[1]} vs {net1.stem[0].weight.shape[1]}); "
         f"upgrade 25-plane checkpoints via add_water_plane.py first"
@@ -163,8 +165,16 @@ def load_checkpoint_models(in_dir, device="cpu"):
         vhead_res=vhead_res,
         kid_move_gather=kid_move_gather,
         kid_adv=kid_adv,
+        n_scalars=n_scalars,
+        lv_slots=lv_slots,
     ).to(device)
-    sd2 = L.translate_t2(torch.load(t2_path, map_location=device, weights_only=False), lview, c_trunk=c_trunk)
+    sd2 = L.translate_t2(
+        torch.load(t2_path, map_location=device, weights_only=False),
+        lview,
+        c_trunk=c_trunk,
+        n_scalars=n_scalars,
+        lv_slots=lv_slots,
+    )
     assert sd2["inp.0.weight"].shape[1] == t2.inp[0].weight.shape[1], (
         f"t2 inp input channels mismatch ({sd2['inp.0.weight'].shape[1]} vs {t2.inp[0].weight.shape[1]})"
     )
@@ -182,7 +192,7 @@ def sample_real_data(
     t2_samples=4096,
     energy_samples=2048,
     eval_samples=256,
-    slots=L.LV_SLOTS,
+    slots=L.LV_SLOTS_V46,
     lview=True,
     seed=0,
     device="cpu",
@@ -1203,6 +1213,8 @@ def run_surgery_pipeline(
         t1_node=t1_node,
         t1_trunk=t1_trunk,
         lview_v2=lview_v2,
+        n_scalars=t2.n_scalars,
+        lv_slots=t2.lv_slots,
     )
 
     # Verify exported ONNX via CPU ONNXRuntime

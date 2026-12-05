@@ -84,6 +84,8 @@ export const BOARD_COLORS = {
   spawn: "#7CFC9A",
   /** Unsummoned markers. */
   unsummon: "#c58bff",
+  /** Exiled friendly minion markers (amber-orange, distinct from crimson kill & violet unsummon). */
+  exile: "#fb923c",
   /** Swappable friendly ally highlights. */
   swap: "#c084fc",
   /** Highlighted candidate label (e.g. hovered Tier-2 commitment): gold. */
@@ -452,6 +454,34 @@ function MarksLayer({
           />
         ) : null,
       )}
+      {/* Exiles: dashed hex ring + ✕ on empty hexes; dashed rim on occupied hexes when `hl` is active. */}
+      {m.exiles.map((i, k) =>
+        cells[i] === 0 ? (
+          <g key={`x${k}`} transform={at(i)} opacity={0.95}>
+            <polygon
+              points={spec.hexPoints}
+              transform="scale(0.84)"
+              fill={hl ? "rgba(255,204,51,0.12)" : "rgba(251,146,60,0.12)"}
+              stroke={c(BOARD_COLORS.exile)}
+              strokeWidth={2}
+              strokeDasharray="4 2.5"
+            />
+            <text textAnchor="middle" dy="0.35em" fontSize={12} fontWeight={700} fill={c(BOARD_COLORS.exile)}>
+              ✕
+            </text>
+          </g>
+        ) : hl ? (
+          <polygon
+            key={`x${k}`}
+            transform={at(i)}
+            points={spec.hexPoints}
+            fill="none"
+            stroke={BOARD_COLORS.hl}
+            strokeWidth={2.5}
+            strokeDasharray="4 2.5"
+          />
+        ) : null,
+      )}
       {m.spares.map((i, k) => (
         <polygon
           key={`p${k}`}
@@ -481,6 +511,7 @@ function MarksLayer({
  *   - killed/unsummoned markers only show on still-empty cells (never on occupied
  *     hexes, and omitted when `diffDone` is set on a completed live turn). */
 function DiffLayer({
+  spec,
   cells,
   diff,
   diffDone = false,
@@ -489,6 +520,7 @@ function DiffLayer({
   cx,
   cy,
 }: {
+  spec: BoardSpec;
   cells: Uint8Array;
   diff: PositionDiff;
   diffDone?: boolean;
@@ -540,6 +572,31 @@ function DiffLayer({
               strokeDasharray="4 2.5"
             />
           ))}
+      {!diffDone &&
+        [...diff.exiled.entries()]
+          .filter(([i]) => cells[i] === 0)
+          .map(([i, p]) => {
+            const unitName = UNITS[p.unit]?.name ?? "Unit";
+            return (
+              <g key={`x${i}`} transform={at(i)} opacity={0.92}>
+                <title>{`Exiled ${unitName} ($0 rebate)`}</title>
+                <polygon
+                  points={spec.hexPoints}
+                  transform="scale(0.84)"
+                  fill="rgba(251,146,60,0.10)"
+                  stroke={BOARD_COLORS.exile}
+                  strokeWidth={1.9}
+                  strokeDasharray="4 2.5"
+                />
+                <text textAnchor="middle" y={-2.5} fontSize={11} fontWeight={700} fill={BOARD_COLORS.exile}>
+                  ✕
+                </text>
+                <text textAnchor="middle" y={8.5} fontSize={6.5} fontWeight={600} fill={BOARD_COLORS.exile} opacity={0.92}>
+                  exiled
+                </text>
+              </g>
+            );
+          })}
     </g>
   );
 }
@@ -562,7 +619,7 @@ function decodePos(p: TurnBoardPos | null | undefined): { board: DecodedBoard | 
 
 const labelKey = (l?: string | string[]) => (typeof l === "string" ? l : (l ?? []).join("\u0001"));
 
-function hexTooltip(d: DecodedBoard, i: number): string {
+function hexTooltip(d: DecodedBoard, i: number, diff?: PositionDiff | null, diffDone?: boolean): string {
   const parts = [d.spec.cellName(i)];
   const c = d.cells[i];
   if (c) {
@@ -570,6 +627,8 @@ function hexTooltip(d: DecodedBoard, i: number): string {
     parts.push(`${SIDE_NAME[pieceSide(c)]} ${u.name} (${remainingHp(c, d.pstate[i])}/${u.defense} hp)`);
   } else {
     parts.push("empty");
+    const ex = !diffDone ? diff?.exiled.get(i) : undefined;
+    if (ex) parts.push(`Exiled ${UNITS[ex.unit]?.name ?? "Unit"} ($0 rebate)`);
   }
   if (d.isGraveyard[i]) parts.push("graveyard");
   if (d.isWater[i]) parts.push("water (flyers only)");
@@ -1272,9 +1331,9 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
   const diffLayer = useMemo(
     () =>
       diff ? (
-        <DiffLayer cells={d.cells} diff={diff} diffDone={diffDone} marks={marks} heads={heads} cx={cx} cy={cy} />
+        <DiffLayer spec={spec} cells={d.cells} diff={diff} diffDone={diffDone} marks={marks} heads={heads} cx={cx} cy={cy} />
       ) : null,
-    [diff, diffDone, d.cells, marks, heads, cx, cy],
+    [spec, diff, diffDone, d.cells, marks, heads, cx, cy],
   );
 
   const marksLayer = useMemo(
@@ -1535,12 +1594,12 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
             onClick={interactive && onClickCell ? (e) => onClickCell(i, e) : undefined}
             onContextMenu={interactive && onContextMenuCell ? (e) => onContextMenuCell(i, e) : undefined}
           >
-            <title>{cellTitle ? cellTitle(i) : hexTooltip(d, i)}</title>
+            <title>{cellTitle ? cellTitle(i) : hexTooltip(d, i, diff, diffDone)}</title>
           </polygon>
         ))}
       </g>
     ),
-    [cells, d, spec, at, interactive, cellTitle, onHoverCell, onPointerDownCell, onClickCell, onContextMenuCell],
+    [cells, d, diff, diffDone, spec, at, interactive, cellTitle, onHoverCell, onPointerDownCell, onClickCell, onContextMenuCell],
   );
 
   const tintClass =

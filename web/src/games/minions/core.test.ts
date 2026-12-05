@@ -23,6 +23,7 @@ import {
   MAX_CYCLE,
   MAX_CYCLE_LEN,
   MAX_TURNS,
+  MOVE_EXILE_TAG,
   MOVE_RESIGN_TAG,
   MOVED,
   PHASE_ATTACK,
@@ -48,6 +49,7 @@ import {
   boardWaterCells,
   bytesToHex,
   canAttackPiece,
+  canExilePiece,
   canMovePiece,
   canResignBoard,
   canSwapUnits,
@@ -61,6 +63,7 @@ import {
   effectiveGoldMode,
   encodeBoard,
   encodeCell,
+  encodeExileMove,
   encodeResignMove,
   findStandardMapPreset,
   formatBidLabel,
@@ -105,10 +108,10 @@ import {
   withStartingBid,
 } from "./boardModel";
 import { diffPositions } from "./diff";
-import { marksOf, parseTurnBreakdown, stripLabelSuffix, varCellOf } from "./turnLabels";
+import { marksOf, parseActions, parseTurnBreakdown, stripLabelSuffix, varCellOf } from "./turnLabels";
 import { BUYABLE, SIDE_FILL, SIDE_NAME, UNITS, UNIT_BY_CH } from "./units";
 import { cellName, isBoundary, moveLabel, newHistory, push, pushAt } from "./history";
-import { computeCornerReinforcementsLayout } from "./TurnBoard";
+import { BOARD_COLORS, computeCornerReinforcementsLayout } from "./TurnBoard";
 import { DEFAULT_N, N, CELLS, GRAVEYARDS_TO_WIN } from "./size";
 import type { GameState } from "../../gen/playground/game/game_pb";
 
@@ -2717,9 +2720,10 @@ test("advanceCycleChain & cycleClosers: spent units, speed 0, non-attack phase, 
   const d = mk(7, [
     ["d3", 0, W], // fresh movable
     ["d4", 0, R, MOVED], // moved serpent: can still attack, cannot move
-    ["e3", 0, Z, MOVED], // moved lumbering zombie: cannot move or attack
-    ["c3", 0, K, ATTACKED], // attacked: cannot move or attack
-    ["c4", 0, Z, EXHAUSTED], // exhausted: cannot move or attack
+    ["e3", 0, Z, MOVED], // moved lumbering zombie: cannot move or attack, can still exile
+    ["c3", 0, K, ATTACKED], // attacked: cannot move or attack, can still exile
+    ["c4", 0, Z, EXHAUSTED], // exhausted: cannot move or attack, can still exile
+    ["a1", 0, NEC, MOVED | ATTACKED], // spent necromancer: cannot move, attack, or exile
     ["e2", 1, Z], // enemy
   ]);
   const fresh = c7("d3");
@@ -2727,14 +2731,16 @@ test("advanceCycleChain & cycleClosers: spent units, speed 0, non-attack phase, 
   const movedZom = c7("e3");
   const attackedSkel = c7("c3");
   const exhaustedZom = c7("c4");
+  const spentNecro = c7("a1");
   const enemy = c7("e2");
   const empty = c7("a0");
 
-  // Spent friendly units cannot extend a chain.
+  // Spent friendly units cannot extend a chain; exilable minions select with empty chain (CRITICAL-8).
   assert.deepEqual(advanceCycleChain(d, [fresh], movedSerp), { kind: "select", selected: movedSerp, chain: [] });
-  assert.deepEqual(advanceCycleChain(d, [fresh], movedZom), { kind: "clear" });
-  assert.deepEqual(advanceCycleChain(d, [fresh], attackedSkel), { kind: "clear" });
-  assert.deepEqual(advanceCycleChain(d, [fresh], exhaustedZom), { kind: "clear" });
+  assert.deepEqual(advanceCycleChain(d, [fresh], movedZom), { kind: "select", selected: movedZom, chain: [] });
+  assert.deepEqual(advanceCycleChain(d, [fresh], attackedSkel), { kind: "select", selected: attackedSkel, chain: [] });
+  assert.deepEqual(advanceCycleChain(d, [fresh], exhaustedZom), { kind: "select", selected: exhaustedZom, chain: [] });
+  assert.deepEqual(advanceCycleChain(d, [fresh], spentNecro), { kind: "clear" });
   assert.deepEqual(advanceCycleChain(d, [fresh], enemy), { kind: "clear" });
   assert.deepEqual(advanceCycleChain(d, [fresh], empty), { kind: "clear" });
   assert.deepEqual(advanceCycleChain(d, [fresh], -1), { kind: "clear" });
@@ -3233,4 +3239,221 @@ test("history.isBoundary splits on rising postResetSameTurn and Resign", () => {
   };
   assert.equal(isBoundary(h, 1, minimalInfo), true, "fallback detects rising postResetSameTurn from payload");
   assert.equal(isBoundary(h, 2, minimalInfo), false, "fallback keeps mid-Phase B inside same block");
+});
+
+// ── standalone exile_unit (Sacrifice) ───────────────────────────────────────
+
+test("exile_unit: canExilePiece rules across phases, readiness, flags, and Necromancer", () => {
+  const b = mk(
+    7,
+    [
+      ["b1", 0, NEC],
+      ["b2", 0, Z],
+      ["c2", 0, W, MOVED | ATTACKED],
+      ["d2", 0, R, EXHAUSTED],
+      ["e2", 1, Z],
+    ],
+    { side: 0, phase: PHASE_ATTACK, spawnLocked: true, postResetSameTurn: true },
+  );
+  assert.equal(canExilePiece(b, c7("b1")), false, "friendly Necromancer cannot be exiled");
+  assert.equal(canExilePiece(b, c7("e2")), false, "enemy minion cannot be exiled");
+  assert.equal(canExilePiece(b, c7("a0")), false, "empty cell cannot be exiled");
+  assert.equal(canExilePiece(b, -1), false, "negative cell rejected");
+  assert.equal(canExilePiece(b, 49), false, "out-of-bounds cell rejected");
+
+  assert.equal(canExilePiece(b, c7("b2")), true, "fresh friendly minion exilable despite spawnLocked & postResetSameTurn");
+  assert.equal(canExilePiece(b, c7("c2")), true, "MOVED|ATTACKED friendly minion exilable");
+  assert.equal(canExilePiece(b, c7("d2")), true, "EXHAUSTED friendly minion exilable");
+
+  // Also valid in PHASE_SPAWN regardless of flags.
+  const spawnPhase = { ...b, phase: PHASE_SPAWN, spawnLocked: false, postResetSameTurn: false };
+  assert.equal(canExilePiece(spawnPhase, c7("b2")), true, "fresh minion exilable in PHASE_SPAWN");
+  assert.equal(canExilePiece(spawnPhase, c7("d2")), true, "exhausted spawned minion exilable in PHASE_SPAWN");
+  assert.equal(canExilePiece(spawnPhase, c7("b1")), false, "Necromancer still forbidden in PHASE_SPAWN");
+
+  // Terminal board rejects exile.
+  assert.equal(canExilePiece({ ...b, winner: 1 }, c7("b2")), false, "terminal board forbids exile");
+});
+
+test("exile_unit: encodeExileMove, applyMoveLocal ($0 rebate, relay), and removeUnitActionFromTurn", () => {
+  const m = encodeExileMove(c7("c2"));
+  assert.deepEqual(Array.from(m), [MOVE_EXILE_TAG, c7("c2")]);
+  assert.equal(MOVE_EXILE_TAG, 7);
+
+  // Relay setup: Yellow W at b2, Yellow W at c1, enemy K (2 hp) at d2; c2 is the shared attack hex.
+  const start = mk(
+    7,
+    [
+      ["a0", 0, NEC],
+      ["b2", 0, W],
+      ["c1", 0, W],
+      ["d2", 1, K],
+      ["f6", 1, NEC],
+    ],
+    { side: 0, phase: PHASE_ATTACK, money: [5, 3], reinforcements: [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0]] },
+  );
+  // Reject bad length, Necro, enemy, empty.
+  assert.equal(applyMoveLocal(start, new Uint8Array([7])), null);
+  assert.equal(applyMoveLocal(start, new Uint8Array([7, c7("a0")])), null);
+  assert.equal(applyMoveLocal(start, new Uint8Array([7, c7("d2")])), null);
+  assert.equal(applyMoveLocal(start, new Uint8Array([7, c7("c2")])), null);
+
+  // Move b2 -> c2, attack c2 x d2, exile c2 ($0 rebate), move c1 -> c2, attack c2 x d2 (kills 2-hp enemy K).
+  const nwBefore = netWorth(start, 0);
+  const s1 = applyMoveLocal(start, new Uint8Array([0, c7("b2"), c7("c2")]))!;
+  const s2 = applyMoveLocal(s1, new Uint8Array([1, c7("c2"), c7("d2")]))!;
+  const s3 = applyMoveLocal(s2, encodeExileMove(c7("c2")))!;
+  assert.equal(s3.cells[c7("c2")], 0, "exiled hex vacated");
+  assert.equal(s3.pstate[c7("c2")], 0, "exiled pstate cleared");
+  assert.equal(s3.ply, s2.ply + 1, "ply incremented");
+  assert.deepEqual(s3.money, [5, 3], "$0 rebate on exile");
+  assert.deepEqual(s3.reinforcements[0], [0, 0, 0, 0, 0], "exiled unit not returned to reinforcements");
+  assert.equal(netWorth(s3, 0), nwBefore - UNITS[W].cost, "net worth drops by exiled unit cost");
+
+  const s4 = applyMoveLocal(s3, new Uint8Array([0, c7("c1"), c7("c2")]))!;
+  const s5 = applyMoveLocal(s4, new Uint8Array([1, c7("c2"), c7("d2")]))!;
+  assert.equal(s5.cells[c7("d2")], 0, "second unit in relay finished 2-hp enemy K from vacated hex");
+
+  // Also works in PHASE_SPAWN.
+  const sp = applyMoveLocal({ ...start, phase: PHASE_SPAWN }, encodeExileMove(c7("b2")))!;
+  assert.equal(sp.cells[c7("b2")], 0);
+
+  // removeUnitActionFromTurn handles [7, at] in reverse order.
+  const turnMoves = [
+    new Uint8Array([0, c7("b2"), c7("c2")]),
+    new Uint8Array([1, c7("c2"), c7("d2")]),
+    encodeExileMove(c7("c2")),
+  ];
+  const r1 = removeUnitActionFromTurn(turnMoves, c7("c2"))!;
+  assert.equal(r1.removedIndex, 2, "removes Exile(c2) before Attack/Move at c2");
+  assert.equal(r1.keep.length, 2);
+
+  // After relay onto c2, removing c2 first undoes the relay move, then removing c2 again undoes Exile(c2).
+  const relayMoves = [...turnMoves, new Uint8Array([0, c7("c1"), c7("c2")])];
+  const r2 = removeUnitActionFromTurn(relayMoves, c7("c2"))!;
+  assert.equal(r2.removedIndex, 3);
+  const r3 = removeUnitActionFromTurn(r2.keep, c7("c2"))!;
+  assert.equal(r3.removedIndex, 2);
+});
+
+test("exile_unit: advanceCycleChain selects spent friendly minion (CRITICAL-8)", () => {
+  const b = mk(
+    7,
+    [
+      ["a0", 0, NEC, MOVED | ATTACKED],
+      ["b1", 0, Z],
+      ["c2", 0, Z, MOVED | ATTACKED],
+      ["d2", 0, W, EXHAUSTED],
+      ["e2", 0, R, MOVED], // lumbering moved -> cannot move or attack, but CAN exile
+    ],
+    { side: 0, phase: PHASE_ATTACK },
+  );
+  // Spent friendly minions return select with empty chain instead of clear.
+  assert.deepEqual(advanceCycleChain(b, [], c7("c2")), { kind: "select", selected: c7("c2"), chain: [] });
+  assert.deepEqual(advanceCycleChain(b, [], c7("d2")), { kind: "select", selected: c7("d2"), chain: [] });
+  assert.deepEqual(advanceCycleChain(b, [], c7("e2")), { kind: "select", selected: c7("e2"), chain: [] });
+  // Clicking spent minion from an active cycle chain also switches selection to it.
+  assert.deepEqual(advanceCycleChain(b, [c7("b1")], c7("c2")), { kind: "select", selected: c7("c2"), chain: [] });
+  // Spent friendly Necromancer cannot be exiled -> still clears.
+  assert.deepEqual(advanceCycleChain(b, [], c7("a0")), { kind: "clear" });
+});
+
+test("exile_unit: moveLabel, parseActions, marksOf, parseTurnBreakdown", () => {
+  assert.equal(moveLabel(encodeExileMove(c7("c0")), undefined, 7), "✕c0");
+  assert.equal(moveLabel(encodeExileMove(getBoardSpec(10).parseCell("j9")!), undefined, 10), "✕j9");
+  assert.equal(BOARD_COLORS.exile, "#fb923c");
+
+  // All label forms parse cleanly.
+  assert.deepEqual(parseActions(["exile c0", "exile zombie d1", "exile W e2", "✕a1 ×Rb2"]), [
+    { kind: "exile", cell: c7("c0"), unit: null },
+    { kind: "exile", cell: c7("d1"), unit: "Z" },
+    { kind: "exile", cell: c7("e2"), unit: "W" },
+    { kind: "exile", cell: c7("a1"), unit: null },
+    { kind: "exile", cell: c7("b2"), unit: "R" },
+  ]);
+  assert.deepEqual(varCellOf("exile zombie c0"), { cell: "c0", idx: c7("c0") });
+  assert.deepEqual(varCellOf("✕Zc0"), { cell: "c0", idx: c7("c0") });
+
+  // parseTurnBreakdown populates exiles, clears simulated cells/dmg, and marks non-pass.
+  const relayBoard = mk(7, [["a1", 0, W], ["b0", 0, W], ["b1", 0, NEC], ["c1", 1, K]], { side: 0 });
+  const bd = parseTurnBreakdown("Wa1→b2  b2✕c1  ✕b2  Wb0→b2  b2✕c1", relayBoard);
+  assert.equal(bd.isPass, false);
+  assert.deepEqual(bd.exiles, [{ cell: c7("b2"), cellName: "b2", unit: "W" }]);
+  assert.equal(bd.fates.length, 1);
+  assert.equal(bd.fates[0].kind, "kill");
+  assert.equal(bd.fates[0].totalDamage, 2);
+  assert.equal(bd.projectedGoldDelta.spent, 0);
+
+  // Bare exile is not a pass.
+  const bare = parseTurnBreakdown("✕a1", relayBoard);
+  assert.equal(bare.isPass, false);
+  assert.deepEqual(bare.exiles, [{ cell: c7("a1"), cellName: "a1", unit: "W" }]);
+});
+
+test("exile_unit: diffPositions same-unit-type relay & exile+buy same unit (CRITICAL-9)", () => {
+  // CRITICAL-9a: same-unit-type relay `a → m`, `✕m`, `b0 → m`.
+  // Without origin tracking in marksOf, `[a, m]` matches `next.cells[m]` first and mislabels `b0` as exiled.
+  const prevRelay = mk(7, [["a0", 0, NEC], ["b2", 0, Z], ["c1", 0, Z], ["d2", 1, Z], ["f6", 1, NEC]], { side: 0 });
+  const nextRelay = mk(7, [["a0", 0, NEC], ["c2", 0, Z, MOVED | ATTACKED], ["f6", 1, NEC]], { side: 0, money: [0, 1] });
+  const relayMarks = marksOf(["b2–c2", "c2×d2", "✕c2", "c1–c2", "c2×d2"]);
+  assert.deepEqual(relayMarks.moves, [[c7("c1"), c7("c2")]], "exiled unit's move [b2, c2] removed from marks.moves");
+  assert.deepEqual(relayMarks.exiles, [c7("b2")], "marks.exiles records original pre-turn cell b2");
+
+  const dRelay = diffPositions(prevRelay, nextRelay, relayMarks)!;
+  assert.deepEqual([...dRelay.movedFrom], [[c7("c1"), c7("c2")]], "survivor c1 moved to c2");
+  assert.deepEqual([...dRelay.exiled], [[c7("b2"), { side: 0, unit: Z }]], "original unit b2 marked exiled");
+  assert.deepEqual([...dRelay.killed], [[c7("d2"), { side: 1, unit: Z }]], "enemy d2 marked killed");
+  assert.equal(dRelay.unsummoned.size, 0);
+
+  // CRITICAL-9b: exiling friendly Z AND buying an unspawned Z reinforcement must classify as exiled, NEVER unsummoned.
+  const prevBuy = mk(7, [["a0", 0, NEC], ["b1", 0, Z], ["f6", 1, NEC]], {
+    side: 0,
+    money: [4, 0],
+    reinforcements: [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0]],
+  });
+  const nextBuy = mk(7, [["a0", 0, NEC], ["f6", 1, NEC]], {
+    side: 0,
+    money: [2, 0],
+    reinforcements: [[1, 0, 0, 0, 0], [0, 0, 0, 0, 0]],
+  });
+  for (const m of [undefined, marksOf("✕Zb1  +Z")]) {
+    const dBuy = diffPositions(prevBuy, nextBuy, m)!;
+    assert.deepEqual([...dBuy.exiled], [[c7("b1"), { side: 0, unit: Z }]], m ? "with marks: exiled" : "without marks: exiled");
+    assert.equal(dBuy.unsummoned.size, 0, "must NOT mislabel exiled friendly unit as unsummoned when buying same type");
+    assert.equal(dBuy.killed.size, 0, "must NOT mislabel exiled friendly unit as killed");
+  }
+
+  // Completed single turn (turn + 1, side flipped): vanished friendly minion still classifies as exiled, Necro never does.
+  const nextCompleted = mk(7, [["a0", 0, NEC], ["f6", 1, NEC]], {
+    side: 1,
+    turn: prevBuy.turn + 1,
+    money: [2, 0],
+    reinforcements: [[1, 0, 0, 0, 0], [0, 0, 0, 0, 0]],
+  });
+  const dDone = diffPositions(prevBuy, nextCompleted)!;
+  assert.deepEqual([...dDone.exiled], [[c7("b1"), { side: 0, unit: Z }]]);
+  assert.equal(dDone.unsummoned.size, 0);
+  assert.equal(dDone.killed.size, 0);
+
+  // Multi-turn diff (turn + 2): vanished friendly unit killed by opponent MUST classify as killed, NOT exiled.
+  const prevMulti = mk(7, [["a0", 0, NEC], ["d3", 0, K], ["f6", 1, NEC]], { side: 0, turn: 2 });
+  const nextMulti = mk(7, [["a0", 0, NEC], ["f6", 1, NEC]], { side: 0, turn: 4 });
+  const dMulti = diffPositions(prevMulti, nextMulti)!;
+  assert.equal(dMulti.exiled.size, 0, "multi-turn diff must not mislabel opponent-killed friendly unit as exiled");
+  assert.deepEqual([...dMulti.killed], [[c7("d3"), { side: 0, unit: K }]]);
+
+  // Score-changing reset diff: vanished friendly Necromancer & minions must NOT classify as exiled.
+  const prevReset = mk(7, [["a0", 0, NEC], ["d3", 0, K], ["f6", 1, NEC]], {
+    side: 0,
+    turn: 2,
+    scores: [0, 0],
+    pointsToWin: 2,
+  });
+  const nextReset = mk(7, [["f6", 1, NEC]], { side: 1, turn: 3, scores: [0, 1], pointsToWin: 2 });
+  const dReset = diffPositions(prevReset, nextReset)!;
+  assert.equal(dReset.exiled.size, 0, "score-changing reset must not label vanished Necromancer/minions as exiled");
+  assert.deepEqual([...dReset.killed].sort((x, y) => x[0] - y[0]), [
+    [c7("a0"), { side: 0, unit: NEC }],
+    [c7("d3"), { side: 0, unit: K }],
+  ]);
 });

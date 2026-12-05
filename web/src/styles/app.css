@@ -24,6 +24,7 @@
   --ok: #4ade80;
   --warn: #fbbf24;
   --unsummon: #c084fc;
+  --exile: #fb923c;
   --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
 
@@ -177,6 +178,7 @@ pre,
   --ok: #4ade80;
   --warn: #fbbf24;
   --unsummon: #c084fc;
+  --exile: #fb923c;
 }
 
 .panel-dark a {
@@ -1006,6 +1008,16 @@ pre,
 .btn--resign:hover:not(:disabled) {
   border-color: rgba(251, 113, 133, 0.65);
   background: rgba(244, 63, 94, 0.16);
+}
+
+.btn--exile {
+  border-color: rgba(251, 146, 60, 0.45);
+  color: #fdba74;
+}
+
+.btn--exile:hover:not(:disabled) {
+  border-color: rgba(251, 146, 60, 0.72);
+  background: rgba(251, 146, 60, 0.16);
 }
 
 .btn--danger {

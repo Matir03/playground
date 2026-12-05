@@ -22,7 +22,7 @@
  */
 
 import { type GameState, Outcome } from "../../gen/playground/game/game_pb";
-import { type BoardSize, MOVE_RESIGN_TAG, detectBoardSize, getBoardSpec, tryDecodeBoard } from "./boardModel";
+import { type BoardSize, MOVE_EXILE_TAG, MOVE_RESIGN_TAG, detectBoardSize, getBoardSpec, tryDecodeBoard } from "./boardModel";
 import { UNITS } from "./units";
 
 export interface HNode {
@@ -329,6 +329,8 @@ export function moveLabel(m: Uint8Array | null, nNode?: HNode, boardN?: BoardSiz
       return `(${Array.from(m.subarray(1)).map(cell).join(" ")})`;
     case 6:
       return "resign";
+    case MOVE_EXILE_TAG:
+      return `✕${cell(m[1])}`;
     default:
       return `[${Array.from(m).join(" ")}]`;
   }
