@@ -265,6 +265,10 @@ while [ ! -f "$D/STOP" ]; do
     if [ "$left" -lt $((cap / 2)) ]; then refill "$sp" "$cap"; curr_flags > "$POOL.curr"; fi
   fi
   train_gen "$gen" || exit 1
+  if [ "${BOOTSTRAP_MP_UNTIL:-0}" -gt 0 ] && [ "$gen" -lt "$BOOTSTRAP_MP_UNTIL" ] && [ -f "$D/nets/gen$gen/lattice.json" ]; then
+    python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["bootstrap_match_equity"]=True; json.dump(d,open(p,"w"))' "$D/nets/gen$gen/lattice.json"
+    echo "  mp-bootstrap: set bootstrap_match_equity=true on gen$gen (until gen$BOOTSTRAP_MP_UNTIL)"
+  fi
   [ ! -f "$D/nets/gen$gen/COPY" ] && curr_step "$gen"
   if [ ! -f "$D/nets/gen$gen/COPY" ]; then
     do_gate=0
