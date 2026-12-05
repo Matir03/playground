@@ -1335,7 +1335,7 @@ const HOW_TO_USE_SECTIONS: ReadonlyArray<{
       {
         label: "Swap & cyclic moves",
         detail:
-          "Drag a unit onto a friendly unit (violet highlight) to swap positions, or press C / click ⟳ cycle to chain a multi-unit ring move (Esc cancels).",
+          "Drag a unit onto a friendly unit (violet highlight) for a 2-unit swap, or click friendly units in cycle order and click the first unit again (A → B → A or A → B → C → A, highlighted in gold) to execute a cyclic move (Esc clears).",
       },
       {
         label: "Buy & spawn",

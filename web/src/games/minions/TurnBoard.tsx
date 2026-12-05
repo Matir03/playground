@@ -97,12 +97,13 @@ export const BOARD_COLORS = {
 const SIDE_INK = ["#4a3506", "#ffffff"] as const;
 const GRAVE_RING = BOARD_COLORS.graveRing;
 
-type HeadKind = "move" | "attack" | "hl" | "trail";
+type HeadKind = "move" | "attack" | "hl" | "trail" | "cycle";
 const HEAD_COLOR: Record<HeadKind, string> = {
   move: BOARD_COLORS.move,
   attack: BOARD_COLORS.attack,
   hl: BOARD_COLORS.hl,
   trail: BOARD_COLORS.trail,
+  cycle: BOARD_COLORS.swap,
 };
 type HeadIds = Record<HeadKind, string>;
 
@@ -851,9 +852,10 @@ export interface HexBoardProps {
   attackSet?: Set<number>;
   futureAttackMap?: Map<number, number>;
   spawnSet?: Set<number>;
-  ringMode?: boolean;
-  ring?: number[];
-  ringNext?: Set<number>;
+  /** Active successive-selection cycle chain (`length >= 2` shows subtle chain visuals). */
+  cycleChain?: readonly number[];
+  /** Closeable earlier chain cells mapped to the exact cycle clicking them executes. */
+  cycleClosers?: ReadonlyMap<number, readonly number[]>;
   /** Extra SVG `<defs>` (e.g. drag ghost drop-shadow filter). */
   extraDefs?: ReactNode;
   /** Extra SVG overlay layer drawn after diff/marks (e.g. drag ghost layer). */
@@ -919,9 +921,8 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
     attackSet,
     futureAttackMap,
     spawnSet,
-    ringMode = false,
-    ring,
-    ringNext,
+    cycleChain,
+    cycleClosers,
     extraDefs,
     extraOverlay,
     gameOver = null,
@@ -950,6 +951,7 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
       attack: `${uid}-head-attack`,
       hl: `${uid}-head-hl`,
       trail: `${uid}-head-trail`,
+      cycle: `${uid}-head-cycle`,
     }),
     [uid],
   );
@@ -989,9 +991,9 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
             const water = d.isWater[i];
             const isSpawn = spawnSet?.has(i) ?? false;
             const isSel = selected === i;
-            const isAttack = !ringMode && (attackSet?.has(i) ?? false);
-            const isFutureAttack = !ringMode && !isAttack && (futureAttackMap?.has(i) ?? false);
-            const isMove = !ringMode && (moveSet?.has(i) ?? false);
+            const isAttack = attackSet?.has(i) ?? false;
+            const isFutureAttack = !isAttack && (futureAttackMap?.has(i) ?? false);
+            const isMove = moveSet?.has(i) ?? false;
             const cv = control?.values[i];
             const av = aux?.[i];
             const baseFill = isSpawn
@@ -1116,25 +1118,66 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
           })}
         </g>
 
-        {/* Layer 3: Over-piece cyclic-move indicators & threat-toggle necromancer ring */}
-        {ringMode && (
+        {/* Layer 3: Over-piece cycle-chain indicators (only when >= 2 units chained) & threat-toggle necromancer ring */}
+        {cycleChain && cycleChain.length >= 2 && (
           <g pointerEvents="none">
-            {cells.map((i) => {
-              const ringAt = ring ? ring.indexOf(i) : -1;
-              const isRingNext = ringNext?.has(i) ?? false;
-              if (ringAt < 0 && !isRingNext) return null;
+            {cycleChain.slice(0, -1).map((fromCell, idx) => {
+              const toCell = cycleChain[idx + 1];
               return (
-                <g key={`r${i}`} transform={at(i)}>
-                  {ringAt >= 0 && (
+                <BoardArrow
+                  key={`ca-${idx}-${fromCell}-${toCell}`}
+                  x1={cx(fromCell)}
+                  y1={cy(fromCell)}
+                  x2={cx(toCell)}
+                  y2={cy(toCell)}
+                  color={BOARD_COLORS.swap}
+                  head={heads.cycle}
+                  dash="3.5 2.5"
+                  width={2}
+                  opacity={0.82}
+                />
+              );
+            })}
+            {cycleChain.map((cell, idx) => {
+              const isCloser = cycleClosers?.has(cell) ?? false;
+              const isLast = idx === cycleChain.length - 1;
+              return (
+                <g key={`cc-${idx}-${cell}`} transform={at(cell)}>
+                  {isCloser ? (
                     <>
-                      <polygon points={spec.hexPoints} fill="none" stroke="#b49cff" strokeWidth={3} />
-                      <text x={13} y={-11} fontSize={11} fontWeight={700} fill="#d9ccff">
-                        {ringAt + 1}
-                      </text>
+                      <polygon points={spec.hexPoints} fill="none" stroke="#ffd166" strokeWidth={2.8} />
+                      <g transform="translate(11.2,-10.2)">
+                        <circle r={5.3} fill="#ffd166" stroke="#151921" strokeWidth={1.05} />
+                        <path
+                          d="M -2.3,-0.6 A 2.5 2.5 0 0 1 2.1,-1.3 M 2.3,0.6 A 2.5 2.5 0 0 1 -2.1,1.3"
+                          fill="none"
+                          stroke="#1a1608"
+                          strokeWidth={1.15}
+                          strokeLinecap="round"
+                        />
+                        <polygon points="2.7,-2.4 2.8,-0.2 0.9,-1.0" fill="#1a1608" />
+                        <polygon points="-2.7,2.4 -2.8,0.2 -0.9,1.0" fill="#1a1608" />
+                      </g>
                     </>
-                  )}
-                  {isRingNext && (
-                    <circle cx={13} cy={11} r={5} fill={ring && ring.length >= 2 && i === ring[0] ? "#ffd166" : "#b49cff"} />
+                  ) : (
+                    <>
+                      {!isLast && (
+                        <polygon
+                          points={spec.hexPoints}
+                          fill="none"
+                          stroke={BOARD_COLORS.swap}
+                          strokeWidth={1.8}
+                          strokeOpacity={0.78}
+                          strokeDasharray="3.5 2.5"
+                        />
+                      )}
+                      <g transform="translate(11.2,-10.2)">
+                        <circle r={4.2} fill="#c084fc" stroke="#151921" strokeWidth={0.95} />
+                        <text textAnchor="middle" dy="0.36em" fontSize={6.2} fontWeight={800} fill="#141122">
+                          {idx + 1}
+                        </text>
+                      </g>
+                    </>
                   )}
                 </g>
               );
@@ -1162,9 +1205,11 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
     attackSet,
     futureAttackMap,
     moveSet,
-    ring,
-    ringMode,
-    ringNext,
+    cycleChain,
+    cycleClosers,
+    cx,
+    cy,
+    heads.cycle,
     control,
     aux,
     threatSide,

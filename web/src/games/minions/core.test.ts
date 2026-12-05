@@ -16,6 +16,8 @@ import {
   type DecodedBoard,
   type LatBidResponse,
   EXHAUSTED,
+  MAX_CYCLE,
+  MAX_CYCLE_LEN,
   MAX_TURNS,
   MOVED,
   PHASE_ATTACK,
@@ -28,6 +30,7 @@ import {
   STATE_BYTES_7,
   STATE_BYTES_7_LEGACY,
   STATE_BYTES_7_V2,
+  advanceCycleChain,
   applyMoveLocal,
   applyStagedSpawns,
   attackTargets,
@@ -40,6 +43,7 @@ import {
   canSwapUnits,
   cellsFromMask,
   clampBid,
+  cycleClosers,
   damageOf,
   decodeBoard,
   decodeGameState,
@@ -2583,4 +2587,179 @@ test("corner reinforcements layout: zero hex overlap, viewBox bounds, and side m
       `n=${n} BR partial row flush right`,
     );
   }
+});
+
+// ── seamless successive-selection cyclic moves ───────────────────────────────
+
+test("advanceCycleChain & cycleClosers: 2-cycle, 3-cycle, asymmetric speed, and suffix cycles", () => {
+  assert.equal(MAX_CYCLE_LEN, 16);
+  assert.equal(MAX_CYCLE_LEN, MAX_CYCLE);
+
+  // Triangle of adjacent Zombies: d3, d4, e3 (pairwise adjacent on hex grid) plus X at c3 (adjacent to d3 only among them).
+  // Neighbors of d3(3,3) on 7x7: c3(2,3), c4(2,4), d4(3,4), e3(4,3), e2(4,2), d2(3,2).
+  // Neighbors of d4(3,4): c4, c5, d5, e4, e3, d3.
+  // Neighbors of e3(4,3): d3, d4, e4, f3, f2, e2.
+  const d = mk(7, [
+    ["c3", 0, Z], // X: adjacent to d3, NOT to d4 or e3
+    ["d3", 0, Z], // A
+    ["d4", 0, Z], // B
+    ["e3", 0, Z], // C
+    ["a0", 0, Z], // U: far away, unreachable from A/B/C
+  ]);
+  const X = c7("c3");
+  const A = c7("d3");
+  const B = c7("d4");
+  const C = c7("e3");
+  const U = c7("a0");
+
+  // Empty & 1-unit chain have zero closers.
+  assert.equal(cycleClosers(d, []).size, 0);
+  const s1 = advanceCycleChain(d, [], A);
+  assert.deepEqual(s1, { kind: "select", selected: A, chain: [A] });
+  assert.equal(cycleClosers(d, [A]).size, 0);
+
+  // 2-cycle: A -> B -> A executes [A, B].
+  const s2 = advanceCycleChain(d, [A], B);
+  assert.deepEqual(s2, { kind: "select", selected: B, chain: [A, B] });
+  assert.deepEqual([...cycleClosers(d, [A, B]).entries()], [[A, [A, B]]]);
+  assert.deepEqual(advanceCycleChain(d, [A, B], A), { kind: "execute", cycle: [A, B] });
+
+  // 3-cycle: A -> B -> C -> A executes [A, B, C] (and both A and B are valid closers from C!).
+  const s3 = advanceCycleChain(d, [A, B], C);
+  assert.deepEqual(s3, { kind: "select", selected: C, chain: [A, B, C] });
+  assert.deepEqual(
+    [...cycleClosers(d, [A, B, C]).entries()],
+    [
+      [A, [A, B, C]],
+      [B, [B, C]],
+    ],
+  );
+  assert.deepEqual(advanceCycleChain(d, [A, B, C], A), { kind: "execute", cycle: [A, B, C] });
+  assert.deepEqual(advanceCycleChain(d, [A, B, C], B), { kind: "execute", cycle: [B, C] });
+
+  // Abandoned-prefix suffix cycle: X -> A -> B -> A executes [A, B], NOT [X, A, B].
+  assert.deepEqual(advanceCycleChain(d, [], X), { kind: "select", selected: X, chain: [X] });
+  assert.deepEqual(advanceCycleChain(d, [X], A), { kind: "select", selected: A, chain: [X, A] });
+  assert.deepEqual(advanceCycleChain(d, [X, A], B), { kind: "select", selected: B, chain: [X, A, B] });
+  assert.deepEqual(
+    [...cycleClosers(d, [X, A, B]).entries()],
+    [[A, [A, B]]],
+    "X is not reachable from B, so only A is a closer with suffix cycle [A, B]",
+  );
+  assert.deepEqual(advanceCycleChain(d, [X, A, B], A), { kind: "execute", cycle: [A, B] });
+  // Clicking unreachable X from [X, A, B] resets cleanly to fresh [X].
+  assert.deepEqual(advanceCycleChain(d, [X, A, B], X), { kind: "select", selected: X, chain: [X] });
+
+  // Non-reachable hop resets chain to [U].
+  assert.deepEqual(advanceCycleChain(d, [A, B], U), { kind: "select", selected: U, chain: [U] });
+
+  // Re-clicking currently selected unit clears (both 1-unit and multi-unit chains).
+  assert.deepEqual(advanceCycleChain(d, [A], A), { kind: "clear" });
+  assert.deepEqual(advanceCycleChain(d, [A, B], B), { kind: "clear" });
+
+  // Asymmetric speed 3-cycle: Warg(speed 3) at a0 -> Zombie(speed 1) at c0 (dist 2, cannot return directly) -> Zombie at b0 (dist 1) -> a0 (dist 1).
+  const asym = mk(7, [
+    ["a0", 0, W],
+    ["c0", 0, Z],
+    ["b0", 0, Z],
+  ]);
+  const a0 = c7("a0");
+  const c0 = c7("c0");
+  const b0 = c7("b0");
+  assert.deepEqual(advanceCycleChain(asym, [a0], c0), { kind: "select", selected: c0, chain: [a0, c0] });
+  assert.equal(cycleClosers(asym, [a0, c0]).size, 0, "Zombie at c0 cannot reach Warg at a0 directly");
+  assert.deepEqual(advanceCycleChain(asym, [a0, c0], a0), { kind: "select", selected: a0, chain: [a0] }, "cannot close illegal 2-cycle; resets to a0");
+  assert.deepEqual(advanceCycleChain(asym, [a0, c0], b0), { kind: "select", selected: b0, chain: [a0, c0, b0] });
+  assert.deepEqual([...cycleClosers(asym, [a0, c0, b0]).entries()], [
+    [a0, [a0, c0, b0]],
+    [c0, [c0, b0]],
+  ]);
+  assert.deepEqual(advanceCycleChain(asym, [a0, c0, b0], a0), { kind: "execute", cycle: [a0, c0, b0] });
+});
+
+test("advanceCycleChain & cycleClosers: spent units, speed 0, non-attack phase, and MAX_CYCLE_LEN boundary", () => {
+  const d = mk(7, [
+    ["d3", 0, W], // fresh movable
+    ["d4", 0, R, MOVED], // moved serpent: can still attack, cannot move
+    ["e3", 0, Z, MOVED], // moved lumbering zombie: cannot move or attack
+    ["c3", 0, K, ATTACKED], // attacked: cannot move or attack
+    ["c4", 0, Z, EXHAUSTED], // exhausted: cannot move or attack
+    ["e2", 1, Z], // enemy
+  ]);
+  const fresh = c7("d3");
+  const movedSerp = c7("d4");
+  const movedZom = c7("e3");
+  const attackedSkel = c7("c3");
+  const exhaustedZom = c7("c4");
+  const enemy = c7("e2");
+  const empty = c7("a0");
+
+  // Spent friendly units cannot extend a chain.
+  assert.deepEqual(advanceCycleChain(d, [fresh], movedSerp), { kind: "select", selected: movedSerp, chain: [] });
+  assert.deepEqual(advanceCycleChain(d, [fresh], movedZom), { kind: "clear" });
+  assert.deepEqual(advanceCycleChain(d, [fresh], attackedSkel), { kind: "clear" });
+  assert.deepEqual(advanceCycleChain(d, [fresh], exhaustedZom), { kind: "clear" });
+  assert.deepEqual(advanceCycleChain(d, [fresh], enemy), { kind: "clear" });
+  assert.deepEqual(advanceCycleChain(d, [fresh], empty), { kind: "clear" });
+  assert.deepEqual(advanceCycleChain(d, [fresh], -1), { kind: "clear" });
+  assert.deepEqual(advanceCycleChain(d, [fresh], 99), { kind: "clear" });
+
+  // Speed-0 unit selects with empty chain if it can still attack.
+  const zDef = UNITS[Z];
+  const origSpeed = zDef.speed;
+  zDef.speed = 0;
+  try {
+    const zBoard = mk(7, [["d3", 0, Z]]);
+    assert.deepEqual(advanceCycleChain(zBoard, [], c7("d3")), { kind: "select", selected: c7("d3"), chain: [] });
+  } finally {
+    zDef.speed = origSpeed;
+  }
+
+  // Spawn phase clears everything and reports zero closers.
+  const spawnPhase = mk(7, [["d3", 0, Z], ["d4", 0, Z]], { phase: PHASE_SPAWN });
+  assert.deepEqual(advanceCycleChain(spawnPhase, [c7("d3")], c7("d4")), { kind: "clear" });
+  assert.equal(cycleClosers(spawnPhase, [c7("d3"), c7("d4")]).size, 0);
+
+  // MAX_CYCLE_LEN (16) boundary test on a 10x10 board:
+  // Place 17 Wargs (speed 3) in a tight 5x4 cluster around the center so every unit reaches its neighbors & ring wraps cleanly.
+  const s10 = getBoardSpec(10);
+  const ring17Coords: [number, number][] = [
+    // 16-cell perimeter + 17th extra cell
+    [2, 2], [3, 2], [4, 2], [5, 2], [6, 2],
+    [6, 3], [6, 4], [6, 5],
+    [5, 5], [4, 5], [3, 5], [2, 5],
+    [2, 4], [2, 3], [3, 3], [3, 4],
+    [4, 3],
+  ];
+  const bigPieces: [string, number, number][] = ring17Coords.map(([x, y]) => [s10.cellName(s10.cellIdx(x, y)), 0, W]);
+  const big = mk(10, bigPieces);
+  const cells17 = ring17Coords.map(([x, y]) => s10.cellIdx(x, y));
+
+  // Build chain up to MAX_CYCLE_LEN (16) via successive clicks.
+  let chain: number[] = [];
+  for (let k = 0; k < MAX_CYCLE_LEN; k++) {
+    const step = advanceCycleChain(big, chain, cells17[k]);
+    assert.equal(step.kind, "select");
+    if (step.kind !== "select") throw new Error("expected select");
+    chain = step.chain;
+  }
+  assert.equal(chain.length, MAX_CYCLE_LEN);
+  assert.equal(chain[0], cells17[0]);
+  // Verify the 16th unit (3,4) reaches the 1st unit (2,2) within Warg speed 3 (hexDist((3,4),(2,2)) = max(1,2,3) = 3).
+  assert.ok(cycleClosers(big, chain).has(cells17[0]), "16-cycle closer is legal at MAX_CYCLE_LEN");
+  assert.deepEqual(advanceCycleChain(big, chain, cells17[0]), { kind: "execute", cycle: cells17.slice(0, MAX_CYCLE_LEN) });
+
+  // Clicking a 17th distinct unit keeps chain bounded to the last MAX_CYCLE_LEN (16) cells, dropping cells17[0].
+  const step17 = advanceCycleChain(big, chain, cells17[16]);
+  assert.equal(step17.kind, "select");
+  if (step17.kind !== "select") throw new Error("expected select");
+  assert.equal(step17.chain.length, MAX_CYCLE_LEN);
+  assert.deepEqual(step17.chain, cells17.slice(1, 17));
+
+  // Even if a synthetic 17-element chain is passed directly, a 17-cycle is never offered or executed.
+  const closers17 = cycleClosers(big, cells17);
+  assert.equal(closers17.has(cells17[0]), false, "cycle > MAX_CYCLE_LEN is never a valid closer");
+  const over = advanceCycleChain(big, cells17, cells17[0]);
+  assert.equal(over.kind, "select", "clicking 17-cycle start does not execute illegal cycle > MAX_CYCLE_LEN");
+  if (over.kind === "select") assert.deepEqual(over.chain, [cells17[0]]);
 });

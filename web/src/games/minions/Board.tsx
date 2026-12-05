@@ -82,6 +82,7 @@ import {
   DEFAULT_BID,
   PHASE_ATTACK,
   STANDARD_MAPS_10,
+  advanceCycleChain,
   applyStagedSpawns,
   attackTargets,
   bytesToHex,
@@ -89,6 +90,7 @@ import {
   canMovePiece,
   canSwapUnits,
   clampBid,
+  cycleClosers,
   decodeBoard,
   decodeGameState,
   effectiveGoldMode,
@@ -856,10 +858,8 @@ export function MinionsBoard({
 
   /** Attack phase: the selected piece. Spawn staging: the unit picked to place. */
   const [selected, setSelected] = useState<number | null>(null);
-  // Cyclic-move mode: the units picked so far, in ring order (each moves to
-  // the next one's cell, the last to the first's).
-  const [ringMode, setRingMode] = useState(false);
-  const [ring, setRing] = useState<number[]>([]);
+  /** Successive-selection cycle chain (`[]`, `[A]`, `[A, B, ...]`, always synced with `selected`). */
+  const [cycleChain, setCycleChain] = useState<number[]>([]);
   const [spawnUnit, setSpawnUnit] = useState<number | null>(null);
   /** Commit-space spawn-phase actions staged while the engine stays in attack phase.
    *  Applied automatically after attack moves when `End turn` commits the turn. */
@@ -1086,9 +1086,9 @@ export function MinionsBoard({
 
   // ── game lifecycle & navigation ───────────────────────────────────────────
 
-  const leaveRing = useCallback(() => {
-    setRingMode(false);
-    setRing([]);
+  const clearSelection = useCallback(() => {
+    setSelected(null);
+    setCycleChain([]);
   }, []);
 
   const newGame = useCallback(async (initialHex?: string | null, opts?: NewGameOpts) => {
@@ -1104,12 +1104,11 @@ export function MinionsBoard({
     setError(null);
     setBusy(true);
     setEvalState(null);
-    setSelected(null);
+    clearSelection();
     setSpawnUnit(null);
     setRedoStack([]);
     setCompose(null);
     setNote(null);
-    leaveRing();
     dropAnalysis();
     const initialState = initialHex ? gameStateFromHex(initialHex) : null;
     try {
@@ -1177,7 +1176,7 @@ export function MinionsBoard({
     } finally {
       setBusy(false);
     }
-  }, [abortBid, client, commitHist, dropAnalysis, invalidateView, leaveRing, setBusy, setHandle, setOpeningGold, setPendingAuction]);
+  }, [abortBid, clearSelection, client, commitHist, dropAnalysis, invalidateView, setBusy, setHandle, setOpeningGold, setPendingAuction]);
 
   useEffect(() => {
     void newGame(
@@ -1220,12 +1219,11 @@ export function MinionsBoard({
       commitHist({ ...h, current: to });
       invalidateView();
       dropAnalysis();
-      setSelected(null);
+      clearSelection();
       setSpawnUnit(null);
       setRedoStack([]);
-      setRing([]);
     },
-    [clearWalk, commitHist, dropAnalysis, invalidateView],
+    [clearSelection, clearWalk, commitHist, dropAnalysis, invalidateView],
   );
   const goPrev = useCallback(() => {
     const h = histRef.current;
@@ -1384,7 +1382,7 @@ export function MinionsBoard({
             added.push(payload);
           }
           setCompose((prev) => (prev && prev.id === c0.id ? { ...prev, handle: h, state: cur, moves: [...prev.moves, ...added] } : prev));
-          setSelected(null);
+          clearSelection();
         } catch (err) {
           if (!unmounted.current) setError(errText(err));
         } finally {
@@ -1417,7 +1415,7 @@ export function MinionsBoard({
           parentId = r.id;
           if (r.followed) {
             gen = navGen.current;
-            setSelected(null);
+            clearSelection();
           }
         }
       } catch (e) {
@@ -1429,7 +1427,7 @@ export function MinionsBoard({
         setBusy(false);
       }
     },
-    [client, ensureAt, record, setBusy, staleGame],
+    [clearSelection, client, ensureAt, record, setBusy, staleGame],
   );
 
   const sendMove = useCallback(
@@ -1653,9 +1651,8 @@ export function MinionsBoard({
     let gen = navGen.current;
     const gseq = gameSeq.current;
     setBusy(true);
-    setSelected(null);
+    clearSelection();
     setSpawnUnit(null);
-    leaveRing();
     try {
       const h = await ensureAt(parentId);
       if (!h || staleGame(gseq, null)) return;
@@ -1741,9 +1738,9 @@ export function MinionsBoard({
     setUndoKinds([]);
     setRedoStack([]);
     setSpawnUnit(null);
-    setSelected(null);
+    clearSelection();
     dragCleanupRef.current?.();
-  }, [stageKey]);
+  }, [clearSelection, stageKey]);
 
   const stagedPreview = useMemo(
     () =>
@@ -1913,14 +1910,14 @@ export function MinionsBoard({
       // The board (or the session) moved on while the scratch game started.
       if (unmounted.current || gen !== navGen.current || wgen !== walkGen.current || sessionRef.current?.id !== sid) return;
       setCompose({ id: ++composeSeq.current, handle: h, start: st, state: st, moves: [], at: walk?.line ?? [], atLabels: walk?.labels ?? [] });
-      setSelected(null);
+      clearSelection();
       setSpawnUnit(null);
     } catch (err) {
       if (!unmounted.current) setError(errText(err));
     } finally {
       setBusy(false);
     }
-  }, [client, analysis, walk, setBusy, setCompose]);
+  }, [clearSelection, client, analysis, walk, setBusy, setCompose]);
 
   const composeMove = sendMove;
 
@@ -1943,8 +1940,8 @@ export function MinionsBoard({
         ? { ...cur, handle: null, state: nextState, moves: replayed.steps.map((s) => s.move) }
         : cur,
     );
-    setSelected(null);
-  }, [setCompose]);
+    clearSelection();
+  }, [clearSelection, setCompose]);
 
   // A composed turn goes into the tree the moment it ends -- the side to move
   // changes, or the game does -- and the board then shows where it leads, with
@@ -1989,7 +1986,7 @@ export function MinionsBoard({
         });
         if (unmounted.current || staleGame(gseq, h)) return;
         if (record(parentId, turn, next, gen, h, "turn", label)?.followed) {
-          setSelected(null);
+          clearSelection();
           setSpawnUnit(null);
         }
       } catch (err) {
@@ -1998,7 +1995,7 @@ export function MinionsBoard({
         end();
       }
     },
-    [beginAnalysis, client, ensureAt, record, staleGame],
+    [beginAnalysis, clearSelection, client, ensureAt, record, staleGame],
   );
 
   // ── playing on the board ──────────────────────────────────────────────────
@@ -2060,7 +2057,7 @@ export function MinionsBoard({
       if (lastOp) setRedoStack((prev) => [...prev, { kind: "staged", op: lastOp }]);
       setStagedSpawns((prev) => prev.slice(0, -1));
       setUndoKinds((prev) => prev.slice(0, -1));
-      setSelected(null);
+      clearSelection();
       return;
     }
     if (!h || !liveEngineCanUndo || !node || node.parent === null) return;
@@ -2070,10 +2067,9 @@ export function MinionsBoard({
     commitHist(after);
     invalidateView();
     setUndoKinds((prev) => (prev.length > 0 ? prev.slice(0, -1) : prev));
-    setSelected(null);
+    clearSelection();
     setSpawnUnit(null);
-    setRing([]);
-  }, [walk, commitHist, invalidateView, setStagedSpawns, setUndoKinds]);
+  }, [walk, clearSelection, commitHist, invalidateView, setStagedSpawns, setUndoKinds]);
 
   const canRedo =
     !busy &&
@@ -2090,11 +2086,11 @@ export function MinionsBoard({
       if (!implicitPhase) return;
       setStagedSpawns((prev) => [...prev, item.op]);
       setUndoKinds((prev) => [...prev, "staged"]);
-      setSelected(null);
+      clearSelection();
       return;
     }
     void sendMoveSeq([item.payload], { keepRedo: true });
-  }, [canRedo, redoStack, implicitPhase, sendMoveSeq]);
+  }, [canRedo, clearSelection, redoStack, implicitPhase, sendMoveSeq]);
 
   /** Reset only the current turn back to its start (never touches previous turns). */
   const turnStartId = hist ? H.turnStart(hist, hist.current, turnInfo) : null;
@@ -2115,9 +2111,8 @@ export function MinionsBoard({
     setStagedSpawns([]);
     setUndoKinds([]);
     setRedoStack([]);
-    setSelected(null);
+    clearSelection();
     setSpawnUnit(null);
-    leaveRing();
     if (composeRef.current) {
       const c0 = composeRef.current;
       if (c0.moves.length === 0) return;
@@ -2143,7 +2138,7 @@ export function MinionsBoard({
     commitHist(after);
     invalidateView();
     dropAnalysis();
-  }, [canResetTurn, commitHist, dropAnalysis, invalidateView, leaveRing, setCompose, setStagedSpawns, setUndoKinds]);
+  }, [canResetTurn, clearSelection, commitHist, dropAnalysis, invalidateView, setCompose, setStagedSpawns, setUndoKinds]);
 
   /** Take back whole turns: to the start of the human's turn being played,
    *  or (at a turn's start) of their previous turn, dropping the engine's
@@ -2184,10 +2179,9 @@ export function MinionsBoard({
     setStagedSpawns([]);
     setUndoKinds([]);
     setRedoStack([]);
-    setSelected(null);
+    clearSelection();
     setSpawnUnit(null);
-    setRing([]);
-  }, [takeBackTarget, commitHist, invalidateView, dropAnalysis]);
+  }, [takeBackTarget, clearSelection, commitHist, invalidateView, dropAnalysis]);
 
   const onPromote = useCallback(
     (id: number) => {
@@ -2259,51 +2253,28 @@ export function MinionsBoard({
     if (spawnUnit != null && spawnHeld === 0) setSpawnUnit(null);
   }, [spawnUnit, spawnHeld]);
 
-  /** The cells that extend (or close) the ring being built. */
-  const ringNext = useMemo(() => {
-    if (!baseD || !ringMode || baseD.phase !== PHASE_ATTACK) return new Set<number>();
-    if (ring.length === 0) {
-      const out = new Set<number>();
-      for (let i = 0; i < baseD.spec.cells; i++) {
-        if (baseD.cells[i] !== 0 && pieceSide(baseD.cells[i]) === baseD.side && canMovePiece(baseD, i)) out.add(i);
-      }
-      return out;
-    }
-    return new Set(ringTargets(baseD, ring[ring.length - 1]).filter((i) => !ring.includes(i) || (i === ring[0] && ring.length >= 2)));
-  }, [baseD, ringMode, ring]);
+  /** Closeable earlier units in the active cycle chain, mapped to the exact cycle clicking them executes. */
+  const cycleCloserMap = useMemo(() => {
+    if (!baseD || !canAct || baseD.phase !== PHASE_ATTACK || cycleChain.length < 2) return new Map<number, number[]>();
+    return cycleClosers(baseD, cycleChain);
+  }, [baseD, canAct, cycleChain]);
   useEffect(() => {
-    // A position change (a move played, undone, or browsed) ends the ring.
-    setRing([]);
-  }, [shownState]);
-  const toggleRing = useCallback(() => {
-    setRing([]);
-    setSpawnUnit(null);
-    setSelected(null);
-    setRingMode((v) => !v);
-  }, []);
+    // A position change (a move played, undone, or browsed) clears selection & cycle chain.
+    clearSelection();
+  }, [shownState, clearSelection]);
 
   /** A board click. True when it played or selected something; false leaves
    *  the click to the inspector (which pins the hex). */
   const onCell = useStableCallback((i: number): boolean => {
     if (suppressClickRef.current) return true;
     if (!canAct || !d || !baseD) return false;
-    if (baseD.phase === PHASE_ATTACK && ringMode) {
-      if (!ringNext.has(i)) return false;
-      if (ring.length >= 2 && i === ring[0]) {
-        act(new Uint8Array([5, ...ring]));
-        leaveRing();
-        return true;
-      }
-      setRing([...ring, i]);
-      return true;
-    }
     // Staged or live spawn placement takes priority when a reinforcement unit is picked.
     if (spawnUnit != null && spawnSet.has(i)) {
       if (implicitPhase) {
         setRedoStack([]);
         setStagedSpawns((prev) => [...prev, { kind: "spawn", unit: spawnUnit, cell: i }]);
         setUndoKinds((prev) => [...prev, "staged"]);
-        setSelected(null);
+        clearSelection();
       } else {
         act(new Uint8Array([3, spawnUnit, i]));
       }
@@ -2312,15 +2283,18 @@ export function MinionsBoard({
     if (baseD.phase === PHASE_ATTACK) {
       if (selected != null && moveSet.has(i)) {
         act(new Uint8Array([0, selected, i]));
+        clearSelection();
         return true;
       }
       if (selected != null && attackSet.has(i)) {
         act(new Uint8Array([1, selected, i]));
+        clearSelection();
         return true;
       }
       // One-gesture move-and-attack onto an amber future-attack enemy.
       if (selected != null && futureAttackMap.has(i)) {
         const origin = futureAttackMap.get(i)!;
+        clearSelection();
         void sendMoveSeq([new Uint8Array([0, selected, origin]), new Uint8Array([1, origin, i])]);
         return true;
       }
@@ -2331,16 +2305,32 @@ export function MinionsBoard({
           const idx = prev.findIndex((op) => op.kind === "spawn" && op.cell === i);
           return idx < 0 ? prev : [...prev.slice(0, idx), ...prev.slice(idx + 1)];
         });
-        setSelected(null);
+        clearSelection();
         return true;
       }
       const c = baseD.cells[i];
       if (c !== 0 && pieceSide(c) === baseD.side) {
+        if (selected === i) {
+          clearSelection();
+          return true;
+        }
+        const res = advanceCycleChain(baseD, cycleChain, i);
+        if (res.kind === "execute") {
+          act(new Uint8Array([5, ...res.cycle]));
+          clearSelection();
+          return true;
+        }
+        if (res.kind === "select") {
+          setSpawnUnit(null);
+          setSelected(res.selected);
+          setCycleChain(res.chain);
+          return true;
+        }
+        clearSelection();
         setSpawnUnit(null);
-        setSelected(selected === i ? null : i);
-        return true;
+        return false;
       }
-      setSelected(null);
+      clearSelection();
       setSpawnUnit(null);
       return false;
     }
@@ -2365,7 +2355,7 @@ export function MinionsBoard({
       setUndoKinds([]);
       setRedoStack([]);
       setSpawnUnit(null);
-      setSelected(null);
+      clearSelection();
       setError(null);
       setBusy(true);
       try {
@@ -2400,7 +2390,7 @@ export function MinionsBoard({
       setUndoKinds([]);
       setRedoStack([]);
       setSpawnUnit(null);
-      setSelected(null);
+      clearSelection();
       void sendMoveSeq([new Uint8Array([4])], { recordUndo: false });
       return;
     }
@@ -2417,8 +2407,7 @@ export function MinionsBoard({
     setUndoKinds([]);
     setRedoStack([]);
     setSpawnUnit(null);
-    setSelected(null);
-    leaveRing();
+    clearSelection();
     setError(null);
     setBusy(true);
     try {
@@ -2455,8 +2444,7 @@ export function MinionsBoard({
       setRedoStack([]);
       setStagedSpawns((prev) => [...prev, { kind: "buy", unit: u }]);
       setUndoKinds((prev) => [...prev, "staged"]);
-      setSelected(null);
-      leaveRing();
+      clearSelection();
       if (d.turn >= 1) setSpawnUnit(u);
       return;
     }
@@ -2520,8 +2508,7 @@ export function MinionsBoard({
   const selectSpawnUnit = useStableCallback((u: number) => {
     if (suppressClickRef.current || !canAct || !canPlaceSpawn || !d) return;
     if ((d.reinforcements[d.side][slotOf(u)] ?? 0) <= 0) return;
-    setSelected(null);
-    leaveRing();
+    clearSelection();
     setSpawnUnit((cur) => (cur === u ? null : u));
   });
 
@@ -2550,7 +2537,7 @@ export function MinionsBoard({
   }, []);
 
   const beginPieceDrag = useStableCallback((from: number, e: ReactPointerEvent) => {
-    if (e.button !== 0 || e.altKey || !canAct || !baseD || baseD.phase !== PHASE_ATTACK || ringMode) return;
+    if (e.button !== 0 || e.altKey || !canAct || !baseD || baseD.phase !== PHASE_ATTACK) return;
     const cellByte = baseD.cells[from];
     if (cellByte === 0 || pieceSide(cellByte) !== baseD.side) return;
     if (!canMovePiece(baseD, from) && !canAttackPiece(baseD, from)) return;
@@ -2606,6 +2593,7 @@ export function MinionsBoard({
         activated = true;
         suppressClickRef.current = true;
         setSpawnUnit(null);
+        clearSelection();
       }
       dragStore.set(makeSnap(ev.clientX, ev.clientY));
     };
@@ -2699,8 +2687,7 @@ export function MinionsBoard({
         if (Math.hypot(ev.clientX - startX, ev.clientY - startY) <= DRAG_THRESHOLD_PX) return;
         activated = true;
         suppressClickRef.current = true;
-        leaveRing();
-        setSelected(null);
+        clearSelection();
       }
       dragStore.set(makeSnap(ev.clientX, ev.clientY));
     };
@@ -2725,7 +2712,7 @@ export function MinionsBoard({
           setStagedSpawns((prev) => [...prev, { kind: "spawn", unit, cell: target }]);
           setUndoKinds((prev) => [...prev, "staged"]);
         }
-        setSelected(null);
+        clearSelection();
       } else {
         if (needsBuy) {
           void sendMoveSeq([new Uint8Array([2, unit]), new Uint8Array([3, unit, target])]);
@@ -2795,7 +2782,7 @@ export function MinionsBoard({
         }
         return next;
       });
-      setSelected(null);
+      clearSelection();
       return true;
     }
 
@@ -2813,8 +2800,7 @@ export function MinionsBoard({
       const replayed = replayMovesLocal(startBoard, res.keep);
       const nextState = replayed.steps.length === 0 ? c0.start : gameStateFromDecoded(replayed.board);
       setRedoStack([]);
-      setSelected(null);
-      setRing([]);
+      clearSelection();
       setError(null);
       setCompose((cur) =>
         cur && cur.id === c0.id
@@ -2878,8 +2864,7 @@ export function MinionsBoard({
       });
     }
     setRedoStack([]);
-    setSelected(null);
-    setRing([]);
+    clearSelection();
     setError(null);
     return true;
   });
@@ -3006,13 +2991,6 @@ export function MinionsBoard({
     { key: "Home", description: "Start of the game", group: "Live Play", when: !!hist, handler: goStart },
     { key: "End", description: "End of this line", group: "Live Play", when: !!hist, handler: goEnd },
     {
-      key: "c",
-      description: "Cyclic move (attack phase)",
-      group: "Live Play",
-      when: canAct && d?.phase === PHASE_ATTACK,
-      handler: toggleRing,
-    },
-    {
       key: "z",
       ctrlOrMeta: true,
       description: compose ? "Undo the last action of the turn being added" : "Undo the last action of this turn",
@@ -3044,13 +3022,12 @@ export function MinionsBoard({
     { key: "i", description: "Toggle on-unit stats overlay", group: "Live Play", handler: () => setShowStats((v) => !v) },
     {
       key: "Escape",
-      description: ringMode ? "Cancel the cyclic move" : "Clear the selection",
+      description: cycleChain.length >= 2 ? "Clear selection and cycle chain" : "Clear the selection",
       group: "Live Play",
-      when: ringMode || selected !== null || spawnUnit !== null || (!!compose && compose.moves.length === 0),
+      when: selected !== null || cycleChain.length > 0 || spawnUnit !== null || (!!compose && compose.moves.length === 0),
       handler: () => {
-        if (ringMode) leaveRing();
-        else if (selected !== null || spawnUnit !== null) {
-          setSelected(null);
+        if (selected !== null || cycleChain.length > 0 || spawnUnit !== null) {
+          clearSelection();
           setSpawnUnit(null);
         } else setCompose(null);
       },
@@ -3164,14 +3141,13 @@ export function MinionsBoard({
         invalidateView();
         setError(null);
         setEvalState(null);
-        setSelected(null);
+        clearSelection();
         setSpawnUnit(null);
         setStagedSpawns([]);
         setUndoKinds([]);
         setRedoStack([]);
         setCompose(null);
         setNote(null);
-        leaveRing();
         dropAnalysis();
         const previewBoard = withStartingBid(baseBoard, 0);
         const baseHex = bytesToHex(encodeBoard(previewBoard));
@@ -3201,7 +3177,7 @@ export function MinionsBoard({
       goldMode,
       humanBid,
       invalidateView,
-      leaveRing,
+      clearSelection,
       newGame,
       resetClock,
       setCompose,
@@ -3739,15 +3715,6 @@ export function MinionsBoard({
                       ⟲ back turn
                     </button>
                   )}
-                  <button
-                    type="button"
-                    className={`btn btn--sm${ringMode ? " btn--active" : ""}`}
-                    onClick={() => (ringMode ? leaveRing() : toggleRing())}
-                    disabled={!canAct || (baseD?.phase ?? PHASE_ATTACK) !== PHASE_ATTACK}
-                    title="cyclic move: click your units in ring order, then the first again (c; Esc cancels)"
-                  >
-                    ⟳ cycle
-                  </button>
                 </div>
               )}
               <span className="pill-toggle" role="group" aria-label="board overlays">
@@ -3786,9 +3753,8 @@ export function MinionsBoard({
               futureAttackMap={futureAttackMap}
               spawnSet={spawnSet}
               stagedCells={stagedPreview.stagedCells}
-              ringNext={ringNext}
-              ring={ring}
-              ringMode={ringMode}
+              cycleChain={cycleChain}
+              cycleClosers={cycleCloserMap}
               selected={selected}
               onCell={onCell}
               onRightClickCell={undoUnitAt}
@@ -3875,7 +3841,7 @@ export function MinionsBoard({
                 <div style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem" }}>
                   <span className="seat-dot" style={{ background: SIDE_FILL[d.side] }} aria-hidden />
                   <strong style={{ fontSize: "0.88rem" }}>
-                    {!boardLive ? "Game over" : ringMode ? "Cyclic move" : `${d.side === 0 ? "Yellow" : "Blue"} turn`}
+                    {!boardLive ? "Game over" : `${d.side === 0 ? "Yellow" : "Blue"} turn`}
                   </strong>
                 </div>
                 <span
@@ -3890,16 +3856,18 @@ export function MinionsBoard({
                 </span>
               </div>
 
-              {boardLive && ringMode && (
-                <div className="turn-card-ring">
-                  Pick ring order{ring.length >= 2 ? " · click gold to play" : ""} · Esc cancels
-                  {ring.length > 0 && (
-                    <div style={{ marginTop: 2, fontFamily: "var(--font-mono)", color: "#c4b5fd" }}>
-                      {ring.map((c) => d.spec.cellName(c)).join(" → ")} → {d.spec.cellName(ring[0])}
+              {boardLive && cycleChain.length >= 2 && cycleCloserMap.size > 0 && (() => {
+                const firstCycle = cycleCloserMap.values().next().value!;
+                const verb = firstCycle.length === 2 && cycleCloserMap.size === 1 ? "swap" : "cycle";
+                return (
+                  <div className="turn-card-ring">
+                    Cycle ready: click gold unit to {verb} · Esc clears
+                    <div style={{ marginTop: 2, fontFamily: "var(--font-mono)", color: "#ffd166" }}>
+                      {firstCycle.map((c) => d.spec.cellName(c)).join(" → ")} → {d.spec.cellName(firstCycle[0])}
                     </div>
-                  )}
-                </div>
-              )}
+                  </div>
+                );
+              })()}
 
               {boardLive && (
                 <div className="turn-card-shop">
@@ -4518,9 +4486,8 @@ interface BoardViewProps {
   futureAttackMap: Map<number, number>;
   spawnSet: Set<number>;
   stagedCells: Set<number>;
-  ringNext: Set<number>;
-  ring: number[];
-  ringMode: boolean;
+  cycleChain: readonly number[];
+  cycleClosers: ReadonlyMap<number, readonly number[]>;
   selected: number | null;
   /** A click that may play; false hands it to the inspector. Stable identity. */
   onCell: (i: number) => boolean;
@@ -4609,13 +4576,72 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
     [onRightClickCell, togglePin],
   );
 
-  // Selection-mode BFS path preview (when hovering a move or move-then-attack enemy
-  // with a unit selected). When no unit is selected, `undefined` delegates to
+  // Selection-mode hover preview: gold closing-loop preview when hovering a
+  // closeable cycle target, or BFS path preview when hovering a move or
+  // move-then-attack enemy. When no unit is selected, `undefined` delegates to
   // `HexBoard`'s shared two-tone unit hover preview.
   const customPreview = useMemo<ReactNode | undefined>(() => {
-    if (p.ringMode) return null;
     if (p.selected === null) return undefined;
     if (hovered === null || hovered === p.selected) return null;
+    const hoverCycle = p.cycleClosers.get(hovered);
+    if (hoverCycle && hoverCycle.length >= 2) {
+      const bend = hoverCycle.length === 2 ? 7.5 : 0;
+      return (
+        <g pointerEvents="none">
+          {hoverCycle.map((cell) => (
+            <polygon
+              key={`chl-${cell}`}
+              transform={`translate(${cx(cell)},${cy(cell)})`}
+              points={spec.hexPoints}
+              fill="rgba(255,209,102,0.14)"
+              stroke="#ffd166"
+              strokeWidth={2.8}
+            />
+          ))}
+          {hoverCycle.map((a, idx) => {
+            const b = hoverCycle[(idx + 1) % hoverCycle.length];
+            const x1 = cx(a);
+            const y1 = cy(a);
+            const x2 = cx(b);
+            const y2 = cy(b);
+            const dx = x2 - x1;
+            const dy = y2 - y1;
+            const len = Math.hypot(dx, dy) || 1;
+            const ux = dx / len;
+            const uy = dy / len;
+            const nx = -uy;
+            const ny = ux;
+            const sx = x1 + ux * 8;
+            const sy = y1 + uy * 8;
+            const ex = x2 - ux * 10;
+            const ey = y2 - uy * 10;
+            const cpx = (sx + ex) / 2 + nx * bend;
+            const cpy = (sy + ey) / 2 + ny * bend;
+            const tdx = ex - cpx;
+            const tdy = ey - cpy;
+            const tlen = Math.hypot(tdx, tdy) || 1;
+            const tx = tdx / tlen;
+            const ty = tdy / tlen;
+            const bx = ex - tx * 6.5;
+            const by = ey - ty * 6.5;
+            const headPts = `${ex.toFixed(1)},${ey.toFixed(1)} ${(bx - ty * 3.2).toFixed(1)},${(by + tx * 3.2).toFixed(1)} ${(bx + ty * 3.2).toFixed(1)},${(by - tx * 3.2).toFixed(1)}`;
+            return (
+              <g key={`cha-${idx}-${a}-${b}`}>
+                <path
+                  d={`M ${sx.toFixed(1)},${sy.toFixed(1)} Q ${cpx.toFixed(1)},${cpy.toFixed(1)} ${ex.toFixed(1)},${ey.toFixed(1)}`}
+                  fill="none"
+                  stroke="#ffd166"
+                  strokeWidth={2.6}
+                  strokeLinecap="round"
+                  opacity={0.96}
+                />
+                <polygon points={headPts} fill="#ffd166" opacity={0.98} />
+              </g>
+            );
+          })}
+        </g>
+      );
+    }
     if (p.futureAttackMap.has(hovered)) {
       const origin = p.futureAttackMap.get(hovered)!;
       const path = shortestMovePath(baseD, p.selected, origin);
@@ -4667,7 +4693,7 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
       }
     }
     return null;
-  }, [baseD, hovered, p.selected, p.ringMode, p.futureAttackMap, p.moveSet, cx, cy]);
+  }, [baseD, hovered, p.selected, p.cycleClosers, p.futureAttackMap, p.moveSet, spec.hexPoints, cx, cy]);
 
   const cellTitle = useCallback(
     (i: number) => {
@@ -4686,11 +4712,15 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
                 : hasMoved(pstate)
                   ? " · moved (right-click to undo)"
                   : "";
-      const futureOrigin = p.selected !== null && !p.ringMode ? p.futureAttackMap.get(i) : undefined;
+      const futureOrigin = p.selected !== null ? p.futureAttackMap.get(i) : undefined;
       const futureHint = futureOrigin !== undefined ? ` · click to move via ${spec.cellName(futureOrigin)} & attack` : "";
-      return `${spec.cellName(i)} · ${what}${actState}${futureHint}${d.isGraveyard[i] ? " · graveyard" : ""}${d.isWater[i] ? " · water (flyers only)" : ""}`;
+      const closerCycle = p.cycleClosers.get(i);
+      const cycleHint = closerCycle
+        ? ` · click to ${closerCycle.length === 2 ? "swap" : "cycle"} (${closerCycle.map((cell) => spec.cellName(cell)).join(" → ")} → ${spec.cellName(closerCycle[0])})`
+        : "";
+      return `${spec.cellName(i)} · ${what}${actState}${futureHint}${cycleHint}${d.isGraveyard[i] ? " · graveyard" : ""}${d.isWater[i] ? " · water (flyers only)" : ""}`;
     },
-    [d, p.stagedCells, p.selected, p.ringMode, p.futureAttackMap, spec],
+    [d, p.stagedCells, p.selected, p.futureAttackMap, p.cycleClosers, spec],
   );
 
   const dragOverlay = useMemo(
@@ -4720,9 +4750,8 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
       attackSet={p.attackSet}
       futureAttackMap={p.futureAttackMap}
       spawnSet={p.spawnSet}
-      ringMode={p.ringMode}
-      ring={p.ring}
-      ringNext={p.ringNext}
+      cycleChain={p.cycleChain}
+      cycleClosers={p.cycleClosers}
       extraDefs={DRAG_GHOST_FILTER}
       extraOverlay={dragOverlay}
       gameOver={p.gameOver}

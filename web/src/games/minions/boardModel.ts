@@ -42,6 +42,8 @@ export const DEFAULT_BID = START_MONEY_SECOND;
 export const NUM_UNITS = 6;
 /** game::MAX_CYCLE. */
 export const MAX_CYCLE = 16;
+/** Maximum legal cyclic move length (alias of `MAX_CYCLE`, matching Rust `game::MAX_CYCLE`). */
+export const MAX_CYCLE_LEN = MAX_CYCLE;
 /** Largest valid cell byte (`2 * NUM_UNITS`). */
 export const MAX_CELL_BYTE = 2 * NUM_UNITS;
 /** game::PHASE_ATTACK / PHASE_SPAWN. */
@@ -856,6 +858,111 @@ export function canSwapUnits(d: DecodedBoard, a: number, b: number): boolean {
   if (!canMovePiece(d, a) || !canMovePiece(d, b)) return false;
   if (pieceSide(d.cells[a]) !== pieceSide(d.cells[b])) return false;
   return ringTargets(d, a).includes(b) && ringTargets(d, b).includes(a);
+}
+
+/** Result of clicking a friendly unit while building a successive-selection cycle chain. */
+export type CycleChainStep =
+  | { kind: "execute"; cycle: number[] }
+  | { kind: "select"; selected: number; chain: number[] }
+  | { kind: "clear" };
+
+/** Verify that `cycle` is a legal `MinionsMove::Cycle` (matching Rust `game::cycle_ok`):
+ *  attack phase, `2..=MAX_CYCLE_LEN` distinct friendly movable cells, and each
+ *  consecutive hop (including `last -> first`) in `ringTargets`. */
+function isLegalCycle(d: DecodedBoard, cycle: readonly number[]): boolean {
+  if (d.phase !== PHASE_ATTACK) return false;
+  const len = cycle.length;
+  if (len < 2 || len > MAX_CYCLE_LEN) return false;
+  const nCells = d.spec.cells;
+  const seen = new Set<number>();
+  for (let k = 0; k < len; k++) {
+    const cur = cycle[k];
+    if (!Number.isInteger(cur) || cur < 0 || cur >= nCells || seen.has(cur)) return false;
+    seen.add(cur);
+    const byte = d.cells[cur];
+    if (byte === 0 || pieceSide(byte) !== d.side || !canMovePiece(d, cur)) return false;
+    const next = cycle[(k + 1) % len];
+    if (!ringTargets(d, cur).includes(next)) return false;
+  }
+  return true;
+}
+
+/** Pure state machine for seamless successive-selection cyclic moves.
+ *  Clicking friendly movable units in reachable order builds `chain` (`[A]`, `[A, B]`, ...).
+ *  Clicking an earlier unit `c` already in `chain` that `chain[last]` can reach executes
+ *  the closed suffix cycle `chain.slice(idx)` (`A -> B -> A` or `X -> A -> B -> A` -> `[A, B]`).
+ *  Re-clicking `chain[last]` deselects (`"clear"`). Clicking an unreachable friendly unit
+ *  starts a fresh selection (`[clicked]` if movable, `[]` if attack-only, `"clear"` if spent). */
+export function advanceCycleChain(
+  d: DecodedBoard,
+  chain: readonly number[],
+  clicked: number,
+): CycleChainStep {
+  if (d.phase !== PHASE_ATTACK) return { kind: "clear" };
+  const nCells = d.spec.cells;
+  if (!Number.isInteger(clicked) || clicked < 0 || clicked >= nCells) return { kind: "clear" };
+  const c = d.cells[clicked];
+  if (c === 0 || pieceSide(c) !== d.side) return { kind: "clear" };
+
+  if (chain.length > 0 && clicked === chain[chain.length - 1]) {
+    return { kind: "clear" };
+  }
+
+  if (chain.length > 0) {
+    const last = chain[chain.length - 1];
+    if (
+      Number.isInteger(last) &&
+      last >= 0 &&
+      last < nCells &&
+      d.cells[last] !== 0 &&
+      pieceSide(d.cells[last]) === d.side &&
+      ringTargets(d, last).includes(clicked)
+    ) {
+      const idx = chain.indexOf(clicked);
+      if (idx >= 0) {
+        const cycle = chain.slice(idx);
+        if (isLegalCycle(d, cycle)) {
+          return { kind: "execute", cycle };
+        }
+      } else {
+        const next = [...chain, clicked].slice(-MAX_CYCLE_LEN);
+        return { kind: "select", selected: clicked, chain: next };
+      }
+    }
+  }
+
+  if (canMovePiece(d, clicked) && UNITS[pieceUnit(c)].speed > 0) {
+    return { kind: "select", selected: clicked, chain: [clicked] };
+  }
+  if (canAttackPiece(d, clicked)) {
+    return { kind: "select", selected: clicked, chain: [] };
+  }
+  return { kind: "clear" };
+}
+
+/** Map each closeable cell `c = chain[idx]` (`0 <= idx <= chain.length - 2`) reachable
+ *  from `chain[last]` to the exact legal cycle `chain.slice(idx)` clicking `c` would execute.
+ *  Always empty when `chain.length < 2` or outside `PHASE_ATTACK`. */
+export function cycleClosers(d: DecodedBoard, chain: readonly number[]): Map<number, number[]> {
+  const out = new Map<number, number[]>();
+  if (d.phase !== PHASE_ATTACK || chain.length < 2) return out;
+  const nCells = d.spec.cells;
+  const last = chain[chain.length - 1];
+  if (!Number.isInteger(last) || last < 0 || last >= nCells) return out;
+  const lastByte = d.cells[last];
+  if (lastByte === 0 || pieceSide(lastByte) !== d.side) return out;
+  const lastTargets = new Set(ringTargets(d, last));
+  if (lastTargets.size === 0) return out;
+  const startIdx = Math.max(0, chain.length - MAX_CYCLE_LEN);
+  for (let idx = startIdx; idx <= chain.length - 2; idx++) {
+    const target = chain[idx];
+    if (!lastTargets.has(target) || out.has(target)) continue;
+    const cycle = chain.slice(idx);
+    if (isLegalCycle(d, cycle)) {
+      out.set(target, cycle);
+    }
+  }
+  return out;
 }
 
 /** Every cell (empty or enemy-held, never friendly) the unit on `from` could
