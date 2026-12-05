@@ -73,6 +73,7 @@ fn score(state: &MinionsState, mv: &MinionsMove) -> i32 {
     let side = state.side;
     match *mv {
         MinionsMove::EndPhase => 0,
+        MinionsMove::Resign => -10_000,
 
         // The greedy bot never cycles (its scores are per unit), so it plays
         // as it did before cyclic moves existed.

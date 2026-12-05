@@ -22,7 +22,7 @@
  */
 
 import { type GameState, Outcome } from "../../gen/playground/game/game_pb";
-import { type BoardSize, detectBoardSize, getBoardSpec } from "./boardModel";
+import { type BoardSize, MOVE_RESIGN_TAG, detectBoardSize, getBoardSpec, tryDecodeBoard } from "./boardModel";
 import { UNITS } from "./units";
 
 export interface HNode {
@@ -181,19 +181,27 @@ export function tipOf(h: History, id: number): number {
 // whose last turn is still being played, because that is where the game is.
 
 /** Whose turn a position is in; the caller owns decoding. */
-export type TurnInfo = (s: GameState) => { turn: number; side: number };
+export type TurnInfo = (s: GameState) => { turn: number; side: number; postResetSameTurn?: boolean };
 
-/** True for the root, a finished game, and the first position of each turn. */
+/** True for the root, a finished game, a Resign move, a rising mid-turn
+ *  post-reset boundary (`!prev.postResetSameTurn && cur.postResetSameTurn`),
+ *  and the first position of each turn. */
 export function isBoundary(h: History, id: number, info: TurnInfo): boolean {
   const n = h.nodes.get(id);
   if (!n) return false;
   if (n.parent === null || n.kind === "turn") return true;
   if (n.state.outcome !== Outcome.IN_PROGRESS) return true;
+  if (n.kind === "move" && n.move?.[0] === MOVE_RESIGN_TAG) return true;
   const p = h.nodes.get(n.parent);
   if (!p) return true;
   const a = info(p.state);
   const b = info(n.state);
-  return a.turn !== b.turn || a.side !== b.side;
+  if (a.turn !== b.turn || a.side !== b.side) return true;
+  const aReset =
+    a.postResetSameTurn !== undefined ? a.postResetSameTurn : (tryDecodeBoard(p.state.payload)?.postResetSameTurn ?? false);
+  const bReset =
+    b.postResetSameTurn !== undefined ? b.postResetSameTurn : (tryDecodeBoard(n.state.payload)?.postResetSameTurn ?? false);
+  return !aReset && bReset;
 }
 
 /** A position the record lets you stop on: a boundary, or a line's tip. */
@@ -319,6 +327,8 @@ export function moveLabel(m: Uint8Array | null, nNode?: HNode, boardN?: BoardSiz
     case 5:
       // A cyclic move: each unit to the next one's cell, in cycle notation.
       return `(${Array.from(m.subarray(1)).map(cell).join(" ")})`;
+    case 6:
+      return "resign";
     default:
       return `[${Array.from(m).join(" ")}]`;
   }

@@ -1170,6 +1170,7 @@ mod tests {
         // Turn 1 (second mover, has a spawn phase and money = 6) so Stage::Spawns has open hexes + buys.
         let mut real = MinionsState::with_bid(6);
         real.turn = 1;
+        real.spawn_locked = false;
         real.side = 0;
         real.money = [8, 2];
         // Clear default zombies around Necro 0 except 2, put 1 friendly Zombie on a graveyard and 1 enemy Skeleton
@@ -1317,6 +1318,7 @@ mod tests {
         for seed in [11u64, 29, 53] {
             let mut real = MinionsState::with_bid(5);
             real.turn = 1;
+            real.spawn_locked = false;
             let mut start = StepState::begin(&real, seed);
             let mut s = start.clone();
             let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -1636,6 +1638,7 @@ mod tests {
         for (si, &seed) in [3u64, 17, 41, 89, 137].iter().enumerate() {
             let mut real = MinionsState::with_bid((si as i16) * 2 - 2);
             real.turn = if si == 0 { 0 } else { 1 };
+            real.spawn_locked = real.turn == 0;
             real.money = [6 + si as u16, 4 + si as u16];
             let mut start = StepState::begin(&real, seed);
             let mut s = start.clone();
@@ -1674,6 +1677,7 @@ mod tests {
         // Synthetic edge case: multi-necromancer board + necro moving onto another mover's origin.
         let mut edge = MinionsState::with_bid(4);
         edge.turn = 2;
+        edge.spawn_locked = false;
         edge.money = [u16::MAX - 1, u16::MAX - 1];
         edge.reinforcements = [[u8::MAX - 1; BUYABLE.len()]; 2];
         let n0 = NECRO_START[0];
@@ -1897,6 +1901,7 @@ mod tests {
             }
             let mut real = MinionsState::with_map_and_bid(6, gy, 0);
             real.turn = 1;
+            real.spawn_locked = false;
             real.side = 0;
             real.money = [7, 4];
             // Occupy 2 graveyards for side 0 and 1 for side 1 on the RANDOM map.
@@ -1981,6 +1986,7 @@ mod tests {
         real.cells.fill(0);
         real.pstate.fill(0);
         real.turn = 1;
+        real.spawn_locked = false;
         real.side = 0;
         real.money = [6, 4];
         let my_necro = NECRO_START[0];
@@ -2065,6 +2071,7 @@ mod tests {
             assert_ne!(water, 0);
             let mut st_map = MinionsState::with_map_and_bid(6, gy, water);
             st_map.turn = 1;
+            st_map.spawn_locked = false;
             let mut st = StepState::begin(&st_map, 100 + trial);
             let pre_m = precompute_base(&st.base, true);
             for _ in 0..40 {

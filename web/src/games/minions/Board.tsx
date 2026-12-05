@@ -77,9 +77,11 @@ import {
   type LatBidResponse,
   type OpeningGoldInfo,
   type StagedSpawnOp,
+  BASE_INCOME,
   BID_MAX,
   BID_MIN,
   DEFAULT_BID,
+  DEFAULT_POINTS_TO_WIN,
   PHASE_ATTACK,
   STANDARD_MAPS_10,
   advanceCycleChain,
@@ -88,6 +90,7 @@ import {
   bytesToHex,
   canAttackPiece,
   canMovePiece,
+  canResignBoard,
   canSwapUnits,
   clampBid,
   cycleClosers,
@@ -96,6 +99,7 @@ import {
   effectiveGoldMode,
   encodeBoard,
   encodeCell,
+  encodeResignMove,
   findStandardMapPreset,
   formatBidLabel,
   formatOpeningGold,
@@ -111,6 +115,7 @@ import {
   initialStandardMapBoard,
   isExhausted,
   isGoldModeEligible,
+  isMatchStart,
   isValidStateHex,
   minimalMovementAttackOrigin,
   moveTargets,
@@ -207,7 +212,7 @@ export function gameStateFromHex(hex: string): GameState | null {
  *  is cached per GameState. */
 const turnInfo: H.TurnInfo = (st) => {
   const d = safeDecode(st);
-  return d ? { turn: d.turn, side: d.side } : { turn: 0, side: 0 };
+  return d ? { turn: d.turn, side: d.side, postResetSameTurn: d.postResetSameTurn } : { turn: 0, side: 0 };
 };
 
 const errText = (e: unknown) => (e instanceof ConnectError || e instanceof Error ? e.message : String(e));
@@ -242,6 +247,14 @@ const SIDE_LABEL = ["Yellow (first)", "Blue (second)"] as const;
 const SIDE_INK = ["#4a3506", "#ffffff"] as const;
 /** Side colours as text on the dark analysis surface (>= 4.5:1). */
 const SIDE_TEXT_DARK = ["#facc15", "#60a5fa"] as const;
+
+const POINTS_TO_WIN_STORAGE_KEY = "minions.pointsToWin.v1";
+const POINTS_TO_WIN_OPTIONS: readonly { value: number; label: string }[] = [
+  { value: 1, label: "1 pt" },
+  { value: 2, label: "2 pts" },
+  { value: 3, label: "3 pts" },
+];
+const VALID_POINTS_TO_WIN = new Set(POINTS_TO_WIN_OPTIONS.map((o) => o.value));
 
 const TURN_CAP_STORAGE_KEY = "minions.turnCap.v1";
 const TURN_CAP_OPTIONS: readonly { value: number; label: string }[] = [
@@ -285,44 +298,55 @@ interface PendingAuction {
 
 interface NewGameOpts {
   defaultTurnCap?: number;
+  defaultPointsToWin?: number;
   defaultBid?: number;
   openingGold?: OpeningGoldInfo | null;
 }
 
 function fixedOpeningFromDecoded(d: DecodedBoard | null): OpeningGoldInfo | null {
-  if (!d || d.turn !== 0 || d.ply !== 0) return null;
+  if (!d || !isMatchStart(d) || d.ply !== 0) return null;
   if (d.money[0] > 0 && d.money[1] > 0) return null;
   return { mode: "fixed", bid: d.money[1] - d.money[0] };
 }
 
-/** Which of the three endings this was, read back off the final position. */
+/** Which of the endings this was, read back off the final position. */
 function endReason(d: DecodedBoard, o: Outcome): string {
+  const mpSuffix = d.pointsToWin > 1 ? ` (${d.scores[0]}–${d.scores[1]}, first to ${d.pointsToWin})` : "";
   if (o === Outcome.DRAW) {
     return d.turnCap > 0
-      ? `turn ${d.turn}/${d.turnCap} cap reached with net worth level at $${netWorth(d, 0)}`
+      ? `turn ${d.turn}/${d.turnCap} cap reached with ${d.pointsToWin > 1 ? `score ${d.scores[0]}–${d.scores[1]} and ` : ""}net worth level at $${netWorth(d, 0)}`
       : `draw at turn ${d.turn} with net worth level at $${netWorth(d, 0)}`;
   }
   const loser = o === Outcome.FIRST_WINS ? 1 : 0;
   const winner = 1 - loser;
   const necroAlive = d.cells.some((c) => c !== 0 && pieceSide(c) === loser && !!UNITS[pieceUnit(c)].necromancer);
-  if (!necroAlive) return `${SIDE_LABEL[loser]}'s necromancer was destroyed`;
+  if (!necroAlive) return `${SIDE_LABEL[loser]}'s necromancer was destroyed${mpSuffix}`;
   const held = graveyardsHeld(d, winner);
   // A graveyard win is decided at the end of the loser's turn, so the winner is
-  // to move; anything else at the turn cap was adjudicated on net worth.
+  // to move; anything else at the turn cap was adjudicated on score/net worth.
   if (d.side === winner && held >= d.spec.graveyardsToWin) {
-    return `${SIDE_LABEL[winner]} held ${held} of the ${d.graveyardCells.length} graveyards at the end of ${SIDE_LABEL[loser]}'s turn`;
+    return `${SIDE_LABEL[winner]} held ${held} of the ${d.graveyardCells.length} graveyards at the end of ${SIDE_LABEL[loser]}'s turn${mpSuffix}`;
+  }
+  if (d.scores[winner] >= d.pointsToWin && (d.turnCap === 0 || d.turn < d.turnCap)) {
+    return `${SIDE_LABEL[loser]} resigned the board${mpSuffix}`;
+  }
+  if (d.pointsToWin > 1 && d.scores[winner] !== d.scores[loser]) {
+    return d.turnCap > 0
+      ? `turn ${d.turn}/${d.turnCap} cap reached — ${SIDE_LABEL[winner]} ahead on board points (${d.scores[0]}–${d.scores[1]})`
+      : `turn ${d.turn} — ${SIDE_LABEL[winner]} ahead on board points (${d.scores[0]}–${d.scores[1]})`;
   }
   return d.turnCap > 0
-    ? `turn ${d.turn}/${d.turnCap} cap reached — ${SIDE_LABEL[winner]} ahead on net worth, $${netWorth(d, winner)} to $${netWorth(d, loser)}`
-    : `turn ${d.turn} — ${SIDE_LABEL[winner]} ahead on net worth, $${netWorth(d, winner)} to $${netWorth(d, loser)}`;
+    ? `turn ${d.turn}/${d.turnCap} cap reached — ${SIDE_LABEL[winner]} ahead on net worth, $${netWorth(d, winner)} to $${netWorth(d, loser)}${mpSuffix}`
+    : `turn ${d.turn} — ${SIDE_LABEL[winner]} ahead on net worth, $${netWorth(d, winner)} to $${netWorth(d, loser)}${mpSuffix}`;
 }
 
 function outcomeLabel(o: Outcome, d?: DecodedBoard | null): string {
+  const isMp = !!d && d.pointsToWin > 1;
   switch (o) {
     case Outcome.FIRST_WINS:
-      return "Yellow takes the board";
+      return isMp ? `Yellow wins match (${d.scores[0]}–${d.scores[1]})` : "Yellow takes the board";
     case Outcome.SECOND_WINS:
-      return "Blue takes the board";
+      return isMp ? `Blue wins match (${d.scores[0]}–${d.scores[1]})` : "Blue takes the board";
     case Outcome.DRAW:
       return d && d.turnCap > 0
         ? `Draw — level on net worth at turn ${d.turnCap} cap`
@@ -634,6 +658,30 @@ export function MinionsBoard({
   // position; `walk` is the variation being viewed, which never touches the
   // game — the engine applies it to a copy and the board renders what comes
   // back.
+  const [selectedPointsToWin, setSelectedPointsToWin] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem(POINTS_TO_WIN_STORAGE_KEY);
+      if (raw !== null) {
+        const parsed = Number(raw);
+        if (Number.isInteger(parsed) && VALID_POINTS_TO_WIN.has(parsed)) return parsed;
+      }
+    } catch {
+      /* ignore storage errors */
+    }
+    return DEFAULT_POINTS_TO_WIN;
+  });
+  const selectedPointsToWinRef = useRef(selectedPointsToWin);
+  selectedPointsToWinRef.current = selectedPointsToWin;
+  const persistSelectedPointsToWin = useCallback((ptw: number) => {
+    setSelectedPointsToWin(ptw);
+    selectedPointsToWinRef.current = ptw;
+    try {
+      localStorage.setItem(POINTS_TO_WIN_STORAGE_KEY, String(ptw));
+    } catch {
+      /* ignore storage errors */
+    }
+  }, []);
+
   const [selectedTurnCap, setSelectedTurnCap] = useState<number>(() => {
     try {
       const raw = localStorage.getItem(TURN_CAP_STORAGE_KEY);
@@ -1119,17 +1167,25 @@ export function MinionsBoard({
       let st = await client.getState(h);
       if (unmounted.current || seq !== gameSeq.current) return;
       // On bare initial boot (no explicit `initialHex`), discover the server's
-      // board size from `st`, then stamp saved `defaultTurnCap` and `defaultBid` if needed.
+      // board size from `st`, then stamp saved `defaultTurnCap`, `defaultPointsToWin`,
+      // and `defaultBid` if needed.
       let stampFellBack = false;
-      if (!initialState && (opts?.defaultTurnCap !== undefined || opts?.defaultBid !== undefined)) {
+      if (
+        !initialState &&
+        (opts?.defaultTurnCap !== undefined || opts?.defaultPointsToWin !== undefined || opts?.defaultBid !== undefined)
+      ) {
         const decoded = safeDecode(st);
         if (decoded) {
           let desired = opts.defaultBid !== undefined ? withStartingBid(decoded, opts.defaultBid) : decoded;
           if (opts.defaultTurnCap !== undefined) {
             desired = { ...desired, turnCap: opts.defaultTurnCap };
           }
+          if (opts.defaultPointsToWin !== undefined) {
+            desired = { ...desired, pointsToWin: opts.defaultPointsToWin };
+          }
           const changed =
             desired.turnCap !== decoded.turnCap ||
+            desired.pointsToWin !== decoded.pointsToWin ||
             desired.money[0] !== decoded.money[0] ||
             desired.money[1] !== decoded.money[1];
           if (changed) {
@@ -1185,6 +1241,7 @@ export function MinionsBoard({
         ? undefined
         : {
             defaultTurnCap: selectedTurnCapRef.current,
+            defaultPointsToWin: selectedPointsToWinRef.current,
             defaultBid: fixedBidRef.current,
             openingGold: { mode: "fixed", bid: fixedBidRef.current },
           },
@@ -1672,7 +1729,7 @@ export function MinionsBoard({
       if (cur.outcome === Outcome.IN_PROGRESS && turnInfo(cur).side === side0) {
         const dec = safeDecode(cur);
         if (dec && dec.phase === PHASE_ATTACK) {
-          if (dec.turn >= 1) {
+          if (!dec.spawnLocked) {
             seq.push(new Uint8Array([4]), ...stagedPayloads, new Uint8Array([4]));
           } else {
             seq.push(...stagedPayloads, new Uint8Array([4]));
@@ -1726,18 +1783,21 @@ export function MinionsBoard({
     baseD.phase === PHASE_ATTACK &&
     (compose ? true : !walk && !pendingAuction && !biddingBusy && !!state && seatOf(state) === "human");
 
+  const [confirmResign, setConfirmResign] = useState(false);
+
   const stageKey = compose
     ? `c:${compose.start.ply}`
     : walk
       ? `w:${walk.line.length}`
       : baseD
-        ? `${gameSeq.current}:${baseD.turn}:${baseD.side}:${hist?.root ?? 0}`
+        ? `${gameSeq.current}:${baseD.turn}:${baseD.side}:${baseD.scores[0]}:${baseD.scores[1]}:${baseD.postResetSameTurn ? 1 : 0}:${hist?.root ?? 0}`
         : "";
   useEffect(() => {
     setStagedSpawns([]);
     setUndoKinds([]);
     setRedoStack([]);
     setSpawnUnit(null);
+    setConfirmResign(false);
     clearSelection();
     dragCleanupRef.current?.();
   }, [clearSelection, stageKey]);
@@ -2242,7 +2302,7 @@ export function MinionsBoard({
   }, [implicitPhase, stagedPreview.applied]);
   const slotOf = (u: number) => BUYABLE.indexOf(u);
   const spawnHeld = d && spawnUnit != null ? (d.reinforcements[d.side][slotOf(spawnUnit)] ?? 0) : 0;
-  const canPlaceSpawn = !!d && !!baseD && (implicitPhase || baseD.phase !== PHASE_ATTACK) && d.turn >= 1;
+  const canPlaceSpawn = !!d && !!baseD && (implicitPhase || baseD.phase !== PHASE_ATTACK) && !d.spawnLocked;
   const spawnSet = useMemo(
     () => new Set(d && canPlaceSpawn && spawnUnit != null && spawnHeld > 0 ? spawnCells(d, d.side, spawnUnit) : []),
     [d, canPlaceSpawn, spawnUnit, spawnHeld],
@@ -2337,17 +2397,19 @@ export function MinionsBoard({
     return false;
   });
 
-  /** End the whole turn: on turn >= 1 transitions attack -> spawn, commits all
-   *  valid staged buy/spawn ops in order, and ends the spawn phase atomically;
-   *  on turn 0 commits any staged buys before ending the turn directly. */
+  /** End the whole turn: when not spawn-locked transitions attack -> spawn,
+   *  commits all valid staged buy/spawn ops in order, and ends the spawn phase
+   *  atomically; on spawn-locked opener turns commits any staged buys before
+   *  ending the turn directly. */
   const endPhase = useStableCallback(async () => {
     if (!canAct || !baseD) return;
+    setConfirmResign(false);
     if (compose) {
       const c0 = composeRef.current;
       if (!c0 || busyRef.current) return;
       const seq: Uint8Array[] =
         baseD.phase === PHASE_ATTACK
-          ? baseD.turn >= 1
+          ? !baseD.spawnLocked
             ? [new Uint8Array([4]), ...stagedPreview.applied.map(opToBytes), new Uint8Array([4])]
             : [...stagedPreview.applied.map(opToBytes), new Uint8Array([4])]
           : [new Uint8Array([4])];
@@ -2374,7 +2436,14 @@ export function MinionsBoard({
           );
           if (unmounted.current || composeRef.current?.id !== c0.id) return;
           added.push(payload);
-          if (cur.outcome !== Outcome.IN_PROGRESS || turnInfo(cur).side !== baseD.side) break;
+          const curInfo = turnInfo(cur);
+          if (
+            cur.outcome !== Outcome.IN_PROGRESS ||
+            curInfo.side !== baseD.side ||
+            (!baseD.postResetSameTurn && !!curInfo.postResetSameTurn)
+          ) {
+            break;
+          }
         }
         if (unmounted.current) return;
         setCompose((prev) => (prev && prev.id === c0.id ? { ...prev, handle: h, state: cur, moves: [...prev.moves, ...added] } : prev));
@@ -2400,7 +2469,7 @@ export function MinionsBoard({
     let gen = navGen.current;
     const gseq = gameSeq.current;
     const seq: Uint8Array[] =
-      baseD.turn >= 1
+      !baseD.spawnLocked
         ? [new Uint8Array([4]), ...stagedPreview.applied.map(opToBytes), new Uint8Array([4])]
         : [...stagedPreview.applied.map(opToBytes), new Uint8Array([4])];
     setStagedSpawns([]);
@@ -2427,7 +2496,64 @@ export function MinionsBoard({
         parentId = r.id;
         if (r.followed) gen = navGen.current;
         cur = next;
-        if (cur.outcome !== Outcome.IN_PROGRESS || turnInfo(cur).side !== baseD.side) break;
+        const curInfo = turnInfo(cur);
+        if (
+          cur.outcome !== Outcome.IN_PROGRESS ||
+          curInfo.side !== baseD.side ||
+          (!baseD.postResetSameTurn && !!curInfo.postResetSameTurn)
+        ) {
+          break;
+        }
+      }
+    } catch (e) {
+      if (!unmounted.current) setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  });
+
+  /** Resign the current board: commits any valid staged buys/spawns first (so
+   *  newly spawned units count toward graveyard income), then dispatches
+   *  `Resign` (`[6]`) which collects income, awards 1 point to the opponent,
+   *  and resets the board (or ends the match). */
+  const resignBoard = useStableCallback(async () => {
+    if (!canAct || compose || !baseD || !canResignBoard(baseD)) return;
+    const h0 = histRef.current;
+    if (!h0 || busyRef.current) return;
+    setConfirmResign(false);
+    let parentId = h0.current;
+    let gen = navGen.current;
+    const gseq = gameSeq.current;
+    const staged = baseD.phase === PHASE_ATTACK ? stagedPreview.applied.map(opToBytes) : [];
+    const seq: Uint8Array[] =
+      staged.length > 0 && baseD.phase === PHASE_ATTACK
+        ? !baseD.spawnLocked
+          ? [new Uint8Array([4]), ...staged, encodeResignMove()]
+          : [...staged, encodeResignMove()]
+        : [encodeResignMove()];
+    setStagedSpawns([]);
+    setUndoKinds([]);
+    setRedoStack([]);
+    setSpawnUnit(null);
+    clearSelection();
+    setError(null);
+    setBusy(true);
+    try {
+      const h = await ensureAt(parentId);
+      if (!h || staleGame(gseq, null)) return;
+      for (const payload of seq) {
+        const next = await client.applyMove(
+          create(ApplyMoveRequestSchema, {
+            handle: h,
+            move: create(MoveSchema, { gameId: GameId.MINIONS, payload }),
+          }),
+        );
+        if (unmounted.current || staleGame(gseq, h)) return;
+        const r = record(parentId, payload, next, gen, h);
+        if (!r) return;
+        parentId = r.id;
+        if (r.followed) gen = navGen.current;
+        if (next.outcome !== Outcome.IN_PROGRESS || turnInfo(next).side !== baseD.side) break;
       }
     } catch (e) {
       if (!unmounted.current) setError(errText(e));
@@ -2445,7 +2571,7 @@ export function MinionsBoard({
       setStagedSpawns((prev) => [...prev, { kind: "buy", unit: u }]);
       setUndoKinds((prev) => [...prev, "staged"]);
       clearSelection();
-      if (d.turn >= 1) setSpawnUnit(u);
+      if (!d.spawnLocked) setSpawnUnit(u);
       return;
     }
     act(new Uint8Array([2, u]));
@@ -2937,6 +3063,9 @@ export function MinionsBoard({
   }, [showDiff, d, baseD, compose, walk, analysis, hist, implicitPhase, stagedPreview.applied]);
   const diff: PositionDiff | null = useMemo(() => {
     if (!diffCtx?.prev || !d) return null;
+    if (d.winner === 0 && (diffCtx.prev.scores[0] !== d.scores[0] || diffCtx.prev.scores[1] !== d.scores[1])) {
+      return null;
+    }
     return diffPositions(diffCtx.prev, d, diffCtx.exact && diffCtx.labels.length ? marksOf(diffCtx.labels, d.n) : undefined);
   }, [diffCtx, d]);
 
@@ -3316,18 +3445,70 @@ export function MinionsBoard({
   };
   const restart = () => {
     const n = d?.n ?? DEFAULT_N;
-    startMapWithGold(initialBoard(getBoardSpec(n), { turnCap: selectedTurnCap }));
+    startMapWithGold(initialBoard(getBoardSpec(n), { turnCap: selectedTurnCap, pointsToWin: selectedPointsToWin }));
   };
   const restartRandomMap = () => {
     const n = d?.n ?? DEFAULT_N;
-    startMapWithGold(initialRandomMapBoard(getBoardSpec(n), { withWater: true, turnCap: selectedTurnCap }));
+    startMapWithGold(
+      initialRandomMapBoard(getBoardSpec(n), {
+        withWater: true,
+        turnCap: selectedTurnCap,
+        pointsToWin: selectedPointsToWin,
+      }),
+    );
   };
   const restartStandardMap = (mapId: string) => {
     if (mapId === "default") {
-      startMapWithGold(initialBoard(getBoardSpec(10), { turnCap: selectedTurnCap }));
+      startMapWithGold(initialBoard(getBoardSpec(10), { turnCap: selectedTurnCap, pointsToWin: selectedPointsToWin }));
       return;
     }
-    startMapWithGold(initialStandardMapBoard(getBoardSpec(10), mapId, { turnCap: selectedTurnCap }));
+    startMapWithGold(
+      initialStandardMapBoard(getBoardSpec(10), mapId, {
+        turnCap: selectedTurnCap,
+        pointsToWin: selectedPointsToWin,
+      }),
+    );
+  };
+  const onChangePointsToWin = (ptw: number) => {
+    const prevPtw = selectedPointsToWinRef.current;
+    persistSelectedPointsToWin(ptw);
+    // When switching from 1-pt to multi-point, default turnCap to 0 (No cap),
+    // while still allowing manual override via TurnCapPicker.
+    const nextCap = prevPtw === 1 && ptw > 1 ? 0 : selectedTurnCapRef.current;
+    if (nextCap !== selectedTurnCapRef.current) {
+      persistSelectedTurnCap(nextCap);
+    }
+    const pa = pendingAuctionRef.current;
+    if (pa) {
+      const previewD = tryDecodeBoard(pa.baseHex);
+      if (previewD && (previewD.pointsToWin !== ptw || previewD.turnCap !== nextCap)) {
+        const updated = { ...previewD, pointsToWin: ptw, turnCap: nextCap };
+        const updatedHex = bytesToHex(encodeBoard(updated));
+        setPendingAuction((prev) => (prev ? { ...prev, baseHex: updatedHex } : prev));
+        commitHist(H.newHistory(gameStateFromDecoded(updated)));
+        invalidateView();
+      }
+      return;
+    }
+    if (
+      !busy &&
+      !thinking &&
+      !biddingBusy &&
+      hist &&
+      hist.nodes.size === 1 &&
+      d &&
+      isMatchStart(d) &&
+      d.ply === 0 &&
+      (d.pointsToWin !== ptw || d.turnCap !== nextCap) &&
+      !compose &&
+      !walk &&
+      !deepLinkStateHex
+    ) {
+      if (tcOn) resetClock();
+      void newGame(bytesToHex(encodeBoard({ ...d, pointsToWin: ptw, turnCap: nextCap })), {
+        openingGold: openingGoldRef.current,
+      });
+    }
   };
   const onChangeTurnCap = (cap: number) => {
     persistSelectedTurnCap(cap);
@@ -3354,7 +3535,7 @@ export function MinionsBoard({
       hist &&
       hist.nodes.size === 1 &&
       d &&
-      d.turn === 0 &&
+      isMatchStart(d) &&
       d.ply === 0 &&
       d.turnCap !== cap &&
       !compose &&
@@ -3401,7 +3582,7 @@ export function MinionsBoard({
       hist &&
       hist.nodes.size === 1 &&
       d &&
-      d.turn === 0 &&
+      isMatchStart(d) &&
       d.ply === 0 &&
       !compose &&
       !walk &&
@@ -3485,6 +3666,12 @@ export function MinionsBoard({
         <div className="minions-toolbar-group">
           <SeatPicker side={0} label={SIDE_LABEL[0]} seat={firstSeat} onChange={(v) => changeSeat(0, v)} />
           <SeatPicker side={1} label={SIDE_LABEL[1]} seat={secondSeat} onChange={(v) => changeSeat(1, v)} />
+          <PointsToWinPicker
+            pointsToWin={selectedPointsToWin}
+            activePointsToWin={d?.pointsToWin ?? null}
+            disabled={controlsLocked}
+            onChange={onChangePointsToWin}
+          />
           <TurnCapPicker
             turnCap={selectedTurnCap}
             activeTurnCap={d?.turnCap ?? null}
@@ -3721,6 +3908,21 @@ export function MinionsBoard({
                       ⟲ back turn
                     </button>
                   )}
+                  {!compose && d.pointsToWin > 1 && (
+                    <button
+                      type="button"
+                      className={`btn btn--sm btn--resign${confirmResign ? " btn--active" : ""}`}
+                      onClick={() => setConfirmResign((v) => !v)}
+                      disabled={!canAct || !canResignBoard(d)}
+                      title={
+                        d.postResetSameTurn
+                          ? "Cannot resign immediately after a mid-turn board reset"
+                          : "Resign this board (collect current graveyard income, award 1 point to opponent, and reset)"
+                      }
+                    >
+                      ⚑ Resign board
+                    </button>
+                  )}
                 </div>
               )}
               <span className="pill-toggle" role="group" aria-label="board overlays">
@@ -3862,6 +4064,74 @@ export function MinionsBoard({
                 </span>
               </div>
 
+              {boardLive && confirmResign && !compose && d.pointsToWin > 1 && canResignBoard(d) && (() => {
+                const resignIncome = BASE_INCOME + graveyardsHeld(d, me);
+                const oppName = d.side === 0 ? "Blue" : "Yellow";
+                const endsMatch = d.scores[1 - me] + 1 >= d.pointsToWin;
+                return (
+                  <div className="resign-confirm-bar" role="alert">
+                    <span>
+                      Resign board? Collect <strong>+${resignIncome}</strong> ({BASE_INCOME} + {graveyardsHeld(d, me)} GY)
+                      {" → "}
+                      {endsMatch
+                        ? `${oppName} wins the match (${d.scores[1 - me] + 1}/${d.pointsToWin})`
+                        : `+1 pt to ${oppName} & reset board`}
+                      .
+                    </span>
+                    <span className="resign-confirm-actions">
+                      <button
+                        type="button"
+                        className="btn btn--sm btn--danger"
+                        disabled={!canAct}
+                        onClick={() => void resignBoard()}
+                      >
+                        Confirm resign
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn--sm"
+                        onClick={() => setConfirmResign(false)}
+                      >
+                        Cancel
+                      </button>
+                    </span>
+                  </div>
+                );
+              })()}
+
+              {boardLive && d.pointsToWin > 1 && (
+                <div
+                  className={`mp-scoreboard-pill mp-scoreboard-pill--card${d.postResetSameTurn ? " mp-scoreboard-pill--reset" : ""}`}
+                  title={
+                    d.postResetSameTurn
+                      ? `Match score: Yellow ${d.scores[0]} – ${d.scores[1]} Blue (first to ${d.pointsToWin}). Mid-turn Necromancer kill reset — ${d.side === 0 ? "Yellow" : "Blue"} continues as opener.`
+                      : `Match score: Yellow ${d.scores[0]} – ${d.scores[1]} Blue (first to ${d.pointsToWin})`
+                  }
+                >
+                  <span className="mp-scoreboard-side">
+                    <span className="seat-dot" style={{ background: SIDE_FILL[0] }} aria-hidden />
+                    <strong>Y {d.scores[0]}</strong>
+                  </span>
+                  <span className="mp-scoreboard-sep">–</span>
+                  <span className="mp-scoreboard-side">
+                    <strong>{d.scores[1]} B</strong>
+                    <span className="seat-dot" style={{ background: SIDE_FILL[1] }} aria-hidden />
+                  </span>
+                  <span className="mp-scoreboard-target">(to {d.pointsToWin})</span>
+                  {d.postResetSameTurn && (
+                    <span className="mp-scoreboard-reset-cue">↺ same turn</span>
+                  )}
+                </div>
+              )}
+
+              {boardLive && d.winner === 0 && (d.postResetSameTurn || (d.spawnLocked && d.turn > 0 && d.scores[0] + d.scores[1] > 0)) && (
+                <div className="mp-reset-notice">
+                  {d.postResetSameTurn
+                    ? `Board reset after Necromancer kill — ${d.side === 0 ? "Yellow" : "Blue"} continues this turn as spawn-locked opener.`
+                    : `Fresh board reset — ${d.side === 0 ? "Yellow" : "Blue"} opens without spawning.`}
+                </div>
+              )}
+
               {boardLive && cycleChain.length >= 2 && cycleCloserMap.size > 0 && (() => {
                 const firstCycle = cycleCloserMap.values().next().value!;
                 const verb = firstCycle.length === 2 && cycleCloserMap.size === 1 ? "swap" : "cycle";
@@ -3879,15 +4149,27 @@ export function MinionsBoard({
                 <div className="turn-card-shop">
                   <div className="turn-card-shop-header">
                     <span style={{ fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.04em" }}>Shop</span>
-                    {d.turn === 0 && stagedPreview.applied.length > 0 ? (
+                    {d.spawnLocked && stagedPreview.applied.length > 0 ? (
                       <span
                         style={{ color: "var(--ok)" }}
-                        title="Spawning unlocks on turn 1 · right-click a shop token or staged reinforcement to unbuy"
+                        title={
+                          d.postResetSameTurn
+                            ? "Spawning is locked on post-reset opener turns · right-click a shop token or staged reinforcement to unbuy"
+                            : "Spawning is locked on opener turns · right-click a shop token or staged reinforcement to unbuy"
+                        }
                       >
-                        no spawn t0 · {stagedPreview.applied.length} staged
+                        no spawn (opener) · {stagedPreview.applied.length} staged
                       </span>
-                    ) : d.turn === 0 ? (
-                      <span title="Spawning is unavailable on turn 0 (buying is allowed whenever you have gold)">no spawn t0</span>
+                    ) : d.spawnLocked ? (
+                      <span
+                        title={
+                          d.postResetSameTurn
+                            ? "Board reset: spawning is unavailable on this opener continuation (buying is allowed whenever you have gold)"
+                            : "Spawning is unavailable on opener turns (buying is allowed whenever you have gold)"
+                        }
+                      >
+                        no spawn (opener)
+                      </span>
                     ) : stagedPreview.applied.length > 0 ? (
                       <span style={{ color: "var(--ok)" }} title="Right-click a shop token or staged reinforcement to unbuy">
                         {stagedPreview.applied.length} staged
@@ -3927,8 +4209,8 @@ export function MinionsBoard({
                             disabled={!buyClickable && !canRightClickUnbuy}
                             aria-disabled={!buyClickable ? true : undefined}
                             title={
-                              d.turn === 0
-                                ? `Buy ${def.name} into reinforcements for $${def.cost} (spawning unlocks on turn 1)${held > 0 ? ` · ${held} held` : ""}${canRightClickUnbuy ? ` · right-click to unbuy (${stagedBuys} staged)` : ""}`
+                              d.spawnLocked
+                                ? `Buy ${def.name} into reinforcements for $${def.cost} (spawning locked on opener turn)${held > 0 ? ` · ${held} held` : ""}${canRightClickUnbuy ? ` · right-click to unbuy (${stagedBuys} staged)` : ""}`
                                 : `Buy ${def.name} for $${def.cost} (or drag onto a spawn hex)${held > 0 ? ` · ${held} held` : ""}${canRightClickUnbuy ? ` · right-click to unbuy (${stagedBuys} staged)` : ""}`
                             }
                           >
@@ -5002,6 +5284,48 @@ const LiveUnitInspector = memo(function LiveUnitInspector({
     />
   );
 });
+
+function PointsToWinPicker({
+  pointsToWin,
+  activePointsToWin,
+  disabled,
+  onChange,
+}: {
+  pointsToWin: number;
+  activePointsToWin: number | null;
+  disabled: boolean;
+  onChange: (ptw: number) => void;
+}) {
+  const mismatch = activePointsToWin !== null && activePointsToWin !== pointsToWin;
+  return (
+    <label
+      className="turn-cap-picker points-to-win-picker"
+      title={
+        mismatch
+          ? `Board points to win for new games (current game: first to ${activePointsToWin})`
+          : "Board points required to win the match (switching from 1 to multi-point defaults turn cap to No cap)"
+      }
+    >
+      <span>Pts</span>
+      <select
+        value={pointsToWin}
+        disabled={disabled}
+        aria-label="Points to win"
+        onChange={(e) => {
+          const v = Number(e.target.value);
+          e.currentTarget.blur();
+          if (Number.isInteger(v) && VALID_POINTS_TO_WIN.has(v)) onChange(v);
+        }}
+      >
+        {POINTS_TO_WIN_OPTIONS.map((opt) => (
+          <option key={opt.value} value={opt.value}>
+            {opt.label}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
 
 function TurnCapPicker({
   turnCap,

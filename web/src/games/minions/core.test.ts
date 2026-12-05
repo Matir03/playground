@@ -9,27 +9,36 @@
 
 import {
   ATTACKED,
+  BASE_INCOME,
   BID_MAX,
   BID_MIN,
   DEFAULT_BID,
+  DEFAULT_POINTS_TO_WIN,
   type BoardSize,
   type DecodedBoard,
   type LatBidResponse,
   EXHAUSTED,
+  FLAG_POST_RESET_SAME_TURN,
+  FLAG_SPAWN_LOCKED,
   MAX_CYCLE,
   MAX_CYCLE_LEN,
   MAX_TURNS,
+  MOVE_RESIGN_TAG,
   MOVED,
   PHASE_ATTACK,
   PHASE_SPAWN,
   STANDARD_MAPS_10,
   START_MONEY_SECOND,
+  START_REINFORCEMENTS,
   STATE_BYTES_10,
   STATE_BYTES_10_LEGACY,
   STATE_BYTES_10_V2,
+  STATE_BYTES_10_V3,
   STATE_BYTES_7,
   STATE_BYTES_7_LEGACY,
   STATE_BYTES_7_V2,
+  STATE_BYTES_7_V3,
+  adjudicateLocal,
   advanceCycleChain,
   applyMoveLocal,
   applyStagedSpawns,
@@ -40,6 +49,7 @@ import {
   bytesToHex,
   canAttackPiece,
   canMovePiece,
+  canResignBoard,
   canSwapUnits,
   cellsFromMask,
   clampBid,
@@ -51,6 +61,7 @@ import {
   effectiveGoldMode,
   encodeBoard,
   encodeCell,
+  encodeResignMove,
   findStandardMapPreset,
   formatBidLabel,
   formatOpeningGold,
@@ -58,6 +69,9 @@ import {
   generateRandomMap,
   getBoardSpec,
   goldModeDisabledReason,
+  isMatchStart,
+  resetBoardLocal,
+  v3StateBytes,
   graveyardsHeld,
   hexToBytes,
   initialBoard,
@@ -93,7 +107,7 @@ import {
 import { diffPositions } from "./diff";
 import { marksOf, parseTurnBreakdown, stripLabelSuffix, varCellOf } from "./turnLabels";
 import { BUYABLE, SIDE_FILL, SIDE_NAME, UNITS, UNIT_BY_CH } from "./units";
-import { cellName, moveLabel, newHistory, push, pushAt } from "./history";
+import { cellName, isBoundary, moveLabel, newHistory, push, pushAt } from "./history";
 import { computeCornerReinforcementsLayout } from "./TurnBoard";
 import { DEFAULT_N, N, CELLS, GRAVEYARDS_TO_WIN } from "./size";
 import type { GameState } from "../../gen/playground/game/game_pb";
@@ -129,6 +143,7 @@ function mk(
     cells[i] = encodeCell(side, unit);
     pstate[i] = ps ?? 0;
   }
+  const turn = extra.turn ?? 3;
   const d: DecodedBoard = {
     n,
     spec,
@@ -139,10 +154,14 @@ function mk(
     nwHist: [0, 0, 0, 0, 0, 0],
     side: 0,
     phase: 0,
-    turn: 3,
+    turn,
     ply: 0,
     winner: 0,
     turnCap: MAX_TURNS,
+    scores: [0, 0],
+    pointsToWin: DEFAULT_POINTS_TO_WIN,
+    spawnLocked: extra.spawnLocked ?? turn === 0,
+    postResetSameTurn: false,
     graveyardMask: spec.defaultGraveyardMask,
     waterMask: 0n,
     isGraveyard: spec.defaultIsGraveyard,
@@ -202,23 +221,31 @@ test("state sizes and detectBoardSize", () => {
   assert.equal(legacyStateBytes(10), STATE_BYTES_10_LEGACY);
   assert.equal(v2StateBytes(7), STATE_BYTES_7_V2);
   assert.equal(v2StateBytes(10), STATE_BYTES_10_V2);
+  assert.equal(v3StateBytes(7), STATE_BYTES_7_V3);
+  assert.equal(v3StateBytes(10), STATE_BYTES_10_V3);
   assert.equal(stateBytes(7), STATE_BYTES_7);
   assert.equal(stateBytes(10), STATE_BYTES_10);
   assert.equal(STATE_BYTES_7_LEGACY, 133);
   assert.equal(STATE_BYTES_10_LEGACY, 235);
   assert.equal(STATE_BYTES_7_V2, 165);
   assert.equal(STATE_BYTES_10_V2, 267);
-  assert.equal(STATE_BYTES_7, 167);
-  assert.equal(STATE_BYTES_10, 269);
+  assert.equal(STATE_BYTES_7_V3, 167);
+  assert.equal(STATE_BYTES_10_V3, 269);
+  assert.equal(STATE_BYTES_7, 171);
+  assert.equal(STATE_BYTES_10, 273);
   assert.equal(detectBoardSize(133), 7);
   assert.equal(detectBoardSize(165), 7);
   assert.equal(detectBoardSize(167), 7);
+  assert.equal(detectBoardSize(171), 7);
   assert.equal(detectBoardSize(235), 10);
   assert.equal(detectBoardSize(267), 10);
   assert.equal(detectBoardSize(269), 10);
+  assert.equal(detectBoardSize(273), 10);
   assert.equal(detectBoardSize(134), null);
   assert.equal(detectBoardSize(166), null);
+  assert.equal(detectBoardSize(170), null);
   assert.equal(detectBoardSize(268), null);
+  assert.equal(detectBoardSize(272), null);
 });
 
 // ── spec ────────────────────────────────────────────────────────────────────
@@ -233,7 +260,8 @@ test("getBoardSpec 7x7", () => {
   assert.ok(s.defaultIsGraveyard[s.cellIdx(1, 4)]);
   assert.equal(s.legacyStateBytes, 133);
   assert.equal(s.v2StateBytes, 165);
-  assert.equal(s.stateBytes, 167);
+  assert.equal(s.v3StateBytes, 167);
+  assert.equal(s.stateBytes, 171);
   assert.deepEqual(s.necroStart, [8, 40]);
   assert.equal(s.cellName(0), "a0");
   assert.equal(s.cellName(48), "g6");
@@ -269,7 +297,8 @@ test("getBoardSpec 10x10", () => {
   assert.equal(s.parseCell("h7"), 77);
   assert.equal(s.legacyStateBytes, 235);
   assert.equal(s.v2StateBytes, 267);
-  assert.equal(s.stateBytes, 269);
+  assert.equal(s.v3StateBytes, 269);
+  assert.equal(s.stateBytes, 273);
   assert.ok(s.svgW > getBoardSpec(7).svgW);
 });
 
@@ -322,7 +351,7 @@ test("decodeBoard 10x10 fields", () => {
 test("decodeBoard error cases", () => {
   assert.throws(
     () => decodeBoard(new Uint8Array(100)),
-    /expected 133\/165\/167 \(7×7\) or 235\/267\/269 \(10×10\) bytes, got 100/,
+    /expected 133\/165\/167\/171 \(7×7\) or 235\/267\/269\/273 \(10×10\) bytes, got 100/,
   );
   const good = encodeBoard(opening(7));
   const badCell = good.slice();
@@ -752,6 +781,7 @@ test("applyStagedSpawns: buy+spawn preview, turn-0 buy allowed / spawn locked, n
   // Turn 2: buy Zombie ($2) + Warg ($3), spawn Zombie on legal hex adjacent to friendly spawner.
   const base = opening(10);
   base.turn = 2;
+  base.spawnLocked = false;
   base.money[0] = 5;
   const legal = spawnCells(base, 0);
   assert.ok(legal.length > 0);
@@ -1327,30 +1357,36 @@ test("v2 wire format: water !== 0n accepted (Step 2 forward-compat), invalid mas
   assert.throws(() => decodeBoard(oobWater7), /water mask has out-of-bounds/);
 });
 
-test("isValidStateHex accepts v1 (266/470), v2 (330/534) & v3 (334/538) hex and rejects invalid", () => {
+test("isValidStateHex accepts v1 (266/470), v2 (330/534), v3 (334/538) & v4 (342/546) hex and rejects invalid", () => {
   const b7 = encodeBoard(initialBoard(7));
   const b10 = encodeBoard(initialBoard(10));
   const hex7Legacy = bytesToHex(b7.slice(0, STATE_BYTES_7_LEGACY));
   const hex7V2 = bytesToHex(b7.slice(0, STATE_BYTES_7_V2));
-  const hex7V3 = bytesToHex(b7);
+  const hex7V3 = bytesToHex(b7.slice(0, STATE_BYTES_7_V3));
+  const hex7V4 = bytesToHex(b7);
   const hex10Legacy = bytesToHex(b10.slice(0, STATE_BYTES_10_LEGACY));
   const hex10V2 = bytesToHex(b10.slice(0, STATE_BYTES_10_V2));
-  const hex10V3 = bytesToHex(b10);
+  const hex10V3 = bytesToHex(b10.slice(0, STATE_BYTES_10_V3));
+  const hex10V4 = bytesToHex(b10);
 
   assert.equal(hex7Legacy.length, 266);
   assert.equal(hex7V2.length, 330);
   assert.equal(hex7V3.length, 334);
+  assert.equal(hex7V4.length, 342);
   assert.equal(hex10Legacy.length, 470);
   assert.equal(hex10V2.length, 534);
   assert.equal(hex10V3.length, 538);
+  assert.equal(hex10V4.length, 546);
 
   assert.equal(isValidStateHex(hex7Legacy), true);
   assert.equal(isValidStateHex(hex7V2), true);
   assert.equal(isValidStateHex(hex7V3), true);
+  assert.equal(isValidStateHex(hex7V4), true);
   assert.equal(isValidStateHex(hex10Legacy), true);
   assert.equal(isValidStateHex(hex10V2), true);
   assert.equal(isValidStateHex(hex10V3), true);
-  assert.equal(isValidStateHex(hex10V3.toUpperCase()), true);
+  assert.equal(isValidStateHex(hex10V4), true);
+  assert.equal(isValidStateHex(hex10V4.toUpperCase()), true);
 
   // Non-zero water & turnCap=0/40/50 are accepted.
   const bWater = mk(10, [["c2", 0, NEC], ["h7", 1, NEC]], { waterMask: maskFromCells([50, 49]), turnCap: 0 });
@@ -2762,4 +2798,439 @@ test("advanceCycleChain & cycleClosers: spent units, speed 0, non-attack phase, 
   const over = advanceCycleChain(big, cells17, cells17[0]);
   assert.equal(over.kind, "select", "clicking 17-cycle start does not execute illegal cycle > MAX_CYCLE_LEN");
   if (over.kind === "select") assert.deepEqual(over.chain, [cells17[0]]);
+});
+
+// ── multi-point play, v4 wire format, board resets & Resign ──────────────────
+
+test("v4 wire format: v1/v2/v3/v4 decode/encode round-trips, validation, and sameBoardIgnoringPly", () => {
+  for (const n of [7, 10] as BoardSize[]) {
+    const spec = getBoardSpec(n);
+    const o = spec.offsets;
+    const init = initialBoard(spec, { pointsToWin: 3, turnCap: 0 });
+    assert.deepEqual(init.scores, [0, 0]);
+    assert.equal(init.pointsToWin, 3);
+    assert.equal(init.spawnLocked, true);
+    assert.equal(init.postResetSameTurn, false);
+    assert.equal(isMatchStart(init), true);
+
+    const v4Bytes = encodeBoard(init);
+    assert.equal(v4Bytes.length, n === 7 ? STATE_BYTES_7 : STATE_BYTES_10);
+    assert.equal(v4Bytes[o.scores], 0);
+    assert.equal(v4Bytes[o.scores + 1], 0);
+    assert.equal(v4Bytes[o.pointsToWin], 3);
+    assert.equal(v4Bytes[o.flags], FLAG_SPAWN_LOCKED);
+
+    // Round-trip non-default v4 suffix fields.
+    const rich = decodeBoard(
+      encodeBoard({
+        ...init,
+        turn: 7,
+        scores: [2, 1],
+        pointsToWin: 3,
+        spawnLocked: true,
+        postResetSameTurn: true,
+      }),
+    );
+    assert.deepEqual(rich.scores, [2, 1]);
+    assert.equal(rich.pointsToWin, 3);
+    assert.equal(rich.spawnLocked, true);
+    assert.equal(rich.postResetSameTurn, true);
+    assert.equal(isMatchStart(rich), false);
+    const richRaw = encodeBoard(rich);
+    assert.equal(richRaw[o.scores], 2);
+    assert.equal(richRaw[o.scores + 1], 1);
+    assert.equal(richRaw[o.pointsToWin], 3);
+    assert.equal(richRaw[o.flags], FLAG_SPAWN_LOCKED | FLAG_POST_RESET_SAME_TURN);
+
+    // v1, v2, v3 decode cleanly to default multi-point fields (spawnLocked = turn === 0).
+    const t0Default = initialBoard(spec, { turnCap: MAX_TURNS, pointsToWin: 1 });
+    const t0Bytes = encodeBoard(t0Default);
+    for (const [label, len] of [
+      ["v1", o.legacyTotal],
+      ["v2", o.v2Total],
+      ["v3", o.v3Total],
+    ] as const) {
+      const dec = decodeBoard(t0Bytes.slice(0, len));
+      assert.deepEqual(dec.scores, [0, 0], `${label} scores`);
+      assert.equal(dec.pointsToWin, 1, `${label} pointsToWin`);
+      assert.equal(dec.spawnLocked, true, `${label} turn 0 spawnLocked`);
+      assert.equal(dec.postResetSameTurn, false, `${label} postResetSameTurn`);
+      assert.equal(encodeBoard(dec).length, o.total, `${label} upgrades to v4`);
+      assert.equal(
+        sameBoardIgnoringPly(bytesToHex(t0Bytes.slice(0, len)), bytesToHex(t0Bytes)),
+        true,
+        `${label} matches equivalent v4 ignoring ply`,
+      );
+    }
+
+    // v3 at turn > 0 decodes spawnLocked === false.
+    const t5Bytes = encodeBoard({ ...t0Default, turn: 5, spawnLocked: false });
+    const fromV3Turn5 = decodeBoard(t5Bytes.slice(0, o.v3Total));
+    assert.equal(fromV3Turn5.spawnLocked, false);
+    assert.equal(fromV3Turn5.postResetSameTurn, false);
+
+    // Reject invalid v4 suffix bytes.
+    const badPtw = v4Bytes.slice();
+    badPtw[o.pointsToWin] = 0;
+    assert.throws(() => decodeBoard(badPtw), /points_to_win/);
+
+    const badScore0 = v4Bytes.slice();
+    badScore0[o.scores] = 4;
+    assert.throws(() => decodeBoard(badScore0), /invalid scores/);
+
+    const badScore1 = v4Bytes.slice();
+    badScore1[o.scores + 1] = 4;
+    assert.throws(() => decodeBoard(badScore1), /invalid scores/);
+
+    const badFlags = v4Bytes.slice();
+    badFlags[o.flags] = 0x04;
+    assert.throws(() => decodeBoard(badFlags), /flags/);
+
+    const badFlagsHigh = v4Bytes.slice();
+    badFlagsHigh[o.flags] = 0x80;
+    assert.throws(() => decodeBoard(badFlagsHigh), /flags/);
+
+    // sameBoardIgnoringPly distinguishes scores, pointsToWin, spawnLocked, postResetSameTurn.
+    const baseHex = bytesToHex(encodeBoard(rich));
+    assert.equal(sameBoardIgnoringPly(baseHex, bytesToHex(encodeBoard({ ...rich, ply: 999 }))), true);
+    assert.equal(sameBoardIgnoringPly(baseHex, bytesToHex(encodeBoard({ ...rich, scores: [1, 1] }))), false);
+    assert.equal(sameBoardIgnoringPly(baseHex, bytesToHex(encodeBoard({ ...rich, pointsToWin: 2, scores: [2, 1] }))), false);
+    assert.equal(sameBoardIgnoringPly(baseHex, bytesToHex(encodeBoard({ ...rich, spawnLocked: false }))), false);
+    assert.equal(sameBoardIgnoringPly(baseHex, bytesToHex(encodeBoard({ ...rich, postResetSameTurn: false }))), false);
+  }
+
+  // initialStandardMapBoard and initialRandomMapBoard forward pointsToWin.
+  const stdMp = initialStandardMapBoard(10, "midnight_lake", { turnCap: 0, pointsToWin: 2 });
+  assert.equal(stdMp.pointsToWin, 2);
+  assert.equal(stdMp.turnCap, 0);
+  const rndMp = initialRandomMapBoard(10, { withWater: true, rng: mulberry32(77), turnCap: 0, pointsToWin: 3 });
+  assert.equal(rndMp.pointsToWin, 3);
+  assert.equal(rndMp.turnCap, 0);
+});
+
+test("Resign move ([6]): encode/decode, income + reset + match-end semantics, and Phase-B block", () => {
+  const resign = encodeResignMove();
+  assert.deepEqual(Array.from(resign), [MOVE_RESIGN_TAG]);
+  assert.equal(bytesToHex(resign), "06");
+  assert.equal(moveLabel(resign), "resign");
+
+  // 7x7 multi-point (to 2): Yellow holds 2 graveyards on turn 4 with $5 gold and custom water.
+  const spec7 = getBoardSpec(7);
+  const gy0 = spec7.cellName(spec7.defaultGraveyardCells[0]);
+  const gy1 = spec7.cellName(spec7.defaultGraveyardCells[1]);
+  const waterMask = maskFromCells([spec7.cellIdx(3, 3)]);
+  const bAttack = mk(
+    7,
+    [
+      ["b1", 0, NEC],
+      ["f5", 1, NEC],
+      [gy0, 0, Z],
+      [gy1, 0, K],
+      ["d2", 1, G],
+    ],
+    {
+      money: [5, 8],
+      reinforcements: [
+        [2, 1, 0, 0, 1],
+        [0, 0, 2, 1, 0],
+      ],
+      side: 0,
+      phase: PHASE_ATTACK,
+      turn: 4,
+      ply: 20,
+      turnCap: 0,
+      scores: [0, 0],
+      pointsToWin: 2,
+      spawnLocked: false,
+      postResetSameTurn: false,
+      waterMask,
+    },
+  );
+  assert.equal(canResignBoard(bAttack), true);
+
+  // Resigning in PHASE_ATTACK collects BASE_INCOME + 2 GY = +5 gold, awards Blue 1 pt, resets with opener = Blue.
+  const afterResign = applyMoveLocal(bAttack, resign);
+  assert.ok(afterResign);
+  if (!afterResign) throw new Error("expected afterResign");
+  assert.equal(afterResign.winner, 0);
+  assert.deepEqual(afterResign.scores, [0, 1]);
+  assert.equal(afterResign.pointsToWin, 2);
+  assert.equal(afterResign.money[0], 5 + BASE_INCOME + 2, "resigner collects base + graveyard income");
+  assert.equal(afterResign.money[1], 8, "opponent gold preserved");
+  assert.equal(afterResign.side, 1, "opener is opponent (Blue)");
+  assert.equal(afterResign.phase, PHASE_ATTACK);
+  assert.equal(afterResign.turn, 5);
+  assert.equal(afterResign.ply, 21);
+  assert.equal(afterResign.spawnLocked, true, "opener after reset is spawn-locked");
+  assert.equal(afterResign.postResetSameTurn, false);
+  assert.equal(afterResign.waterMask, waterMask, "map water preserved across reset");
+  assert.equal(afterResign.graveyardMask, spec7.defaultGraveyardMask, "map graveyards preserved");
+  assert.deepEqual(afterResign.reinforcements, [[...START_REINFORCEMENTS], [...START_REINFORCEMENTS]]);
+  // Board wiped back to Necromancers + starting Zombies.
+  assert.equal(afterResign.cells[spec7.necroStart[0]], encodeCell(0, NEC));
+  assert.equal(afterResign.cells[spec7.necroStart[1]], encodeCell(1, NEC));
+  assert.equal(afterResign.cells[spec7.cellIdx(3, 2)], 0, "old Gargoyle wiped");
+
+  // Resigning is ALSO legal in PHASE_SPAWN, and on match point preserves the final board!
+  const bSpawnMatchPt = mk(
+    7,
+    [
+      ["a0", 0, NEC],
+      ["g6", 1, NEC],
+      [gy0, 0, G],
+    ],
+    {
+      money: [4, 6],
+      side: 0,
+      phase: PHASE_SPAWN,
+      turn: 9,
+      ply: 40,
+      scores: [0, 1],
+      pointsToWin: 2,
+      spawnLocked: false,
+      postResetSameTurn: false,
+    },
+  );
+  const matchEnd = applyMoveLocal(bSpawnMatchPt, resign);
+  assert.ok(matchEnd);
+  if (!matchEnd) throw new Error("expected matchEnd");
+  assert.equal(matchEnd.winner, 2, "Blue wins match on match-point resign");
+  assert.deepEqual(matchEnd.scores, [0, 2]);
+  assert.equal(matchEnd.money[0], 4 + BASE_INCOME + 1);
+  assert.equal(matchEnd.turn, 10);
+  assert.equal(matchEnd.ply, 41);
+  // Final board is PRESERVED (not wiped to NECRO_START)!
+  assert.equal(matchEnd.cells[c7("a0")], encodeCell(0, NEC));
+  assert.equal(matchEnd.cells[c7("g6")], encodeCell(1, NEC));
+  assert.equal(matchEnd.cells[c7(gy0)], encodeCell(0, G));
+
+  // Illegal resigns: wrong length, already terminal, or during postResetSameTurn.
+  assert.equal(applyMoveLocal(bAttack, new Uint8Array([MOVE_RESIGN_TAG, 0])), null);
+  assert.equal(applyMoveLocal(matchEnd, resign), null);
+  const inPhaseB = resetBoardLocal(bAttack, 0, true);
+  assert.equal(canResignBoard(inPhaseB), false);
+  assert.equal(applyMoveLocal(inPhaseB, resign), null, "Resign blocked during Phase B (postResetSameTurn)");
+});
+
+test("mid-turn Necro-kill reset: Phase A -> Phase B (spawnLocked, postResetSameTurn, turn unchanged) vs match-point kill", () => {
+  const spec7 = getBoardSpec(7);
+  // Yellow Gargoyle at e5 attacks Blue Necromancer at f5 (damage 1 vs 1 remaining HP).
+  const preKill = mk(
+    7,
+    [
+      ["b1", 0, NEC],
+      ["e5", 0, G],
+      ["f5", 1, NEC, 6 << 3], // 7 HP - 6 damage = 1 HP left
+    ],
+    {
+      money: [7, 9],
+      reinforcements: [
+        [3, 0, 1, 0, 0],
+        [0, 2, 0, 0, 0],
+      ],
+      side: 0,
+      phase: PHASE_ATTACK,
+      turn: 6,
+      ply: 30,
+      turnCap: 0,
+      scores: [0, 0],
+      pointsToWin: 2,
+      spawnLocked: false,
+      postResetSameTurn: false,
+    },
+  );
+
+  const phaseB = applyMoveLocal(preKill, new Uint8Array([1, c7("e5"), c7("f5")]));
+  assert.ok(phaseB);
+  if (!phaseB) throw new Error("expected phaseB");
+  assert.equal(phaseB.winner, 0, "match continues on 1-0 (to 2)");
+  assert.deepEqual(phaseB.scores, [1, 0]);
+  assert.equal(phaseB.side, 0, "same side continues in Phase B");
+  assert.equal(phaseB.phase, PHASE_ATTACK);
+  assert.equal(phaseB.turn, 6, "turn does NOT increment on mid-turn reset");
+  assert.equal(phaseB.ply, 31, "ply increments normally");
+  assert.equal(phaseB.spawnLocked, true, "Phase B opener is spawn-locked");
+  assert.equal(phaseB.postResetSameTurn, true, "Phase B sets postResetSameTurn");
+  assert.deepEqual(phaseB.money, [7, 9], "gold carries over across reset");
+  assert.deepEqual(phaseB.reinforcements, [[...START_REINFORCEMENTS], [...START_REINFORCEMENTS]]);
+  assert.equal(phaseB.cells[spec7.necroStart[0]], encodeCell(0, NEC));
+  assert.equal(phaseB.cells[spec7.necroStart[1]], encodeCell(1, NEC));
+
+  // Resign is blocked in Phase B; Buy is allowed; EndPhase skips PHASE_SPAWN and ends the turn directly!
+  assert.equal(applyMoveLocal(phaseB, encodeResignMove()), null, "Resign blocked in Phase B");
+  const bought = applyMoveLocal(phaseB, new Uint8Array([2, Z]));
+  assert.ok(bought);
+  if (!bought) throw new Error("expected bought");
+  assert.equal(bought.money[0], 5);
+  assert.equal(bought.reinforcements[0][0], 2);
+  const afterPhaseB = applyMoveLocal(bought, new Uint8Array([4]));
+  assert.ok(afterPhaseB);
+  if (!afterPhaseB) throw new Error("expected afterPhaseB");
+  assert.equal(afterPhaseB.side, 1, "turn passes to Blue");
+  assert.equal(afterPhaseB.phase, PHASE_ATTACK);
+  assert.equal(afterPhaseB.turn, 7, "turn increments on EndPhase ending Phase B");
+  assert.equal(afterPhaseB.spawnLocked, false, "spawnLocked clears for Blue");
+  assert.equal(afterPhaseB.postResetSameTurn, false, "postResetSameTurn clears");
+  assert.equal(afterPhaseB.money[0], 5 + BASE_INCOME, "fresh-board income collected at end of Phase B");
+
+  // Match-point Necro kill (scores [1, 0], to 2): sets winner = 1 and PRESERVES final board!
+  const matchPtKill = applyMoveLocal({ ...preKill, scores: [1, 0] }, new Uint8Array([1, c7("e5"), c7("f5")]));
+  assert.ok(matchPtKill);
+  if (!matchPtKill) throw new Error("expected matchPtKill");
+  assert.equal(matchPtKill.winner, 1);
+  assert.deepEqual(matchPtKill.scores, [2, 0]);
+  assert.equal(matchPtKill.cells[c7("f5")], 0, "killed Necromancer removed");
+  assert.equal(matchPtKill.cells[c7("e5")], encodeCell(0, G), "final board preserved (killer Gargoyle still at e5)");
+  assert.equal(matchPtKill.postResetSameTurn, false);
+});
+
+test("graveyard win reset: awards point to opponent, resets with opener = opponent (NO double-flip!), and preserves board on match point", () => {
+  const spec10 = getBoardSpec(10);
+  // Blue (side 1) holds 8 graveyards while Yellow (side 0) ends turn (holding 1 graveyard).
+  const pieces: [string, number, number][] = [
+    ["a0", 0, NEC],
+    ["j9", 1, NEC],
+    [spec10.cellName(spec10.defaultGraveyardCells[9]), 0, Z],
+  ];
+  for (let i = 0; i < 8; i++) {
+    pieces.push([spec10.cellName(spec10.defaultGraveyardCells[i]), 1, Z]);
+  }
+  const b = mk(10, pieces, {
+    money: [2, 11],
+    side: 0,
+    phase: PHASE_SPAWN,
+    turn: 10,
+    ply: 50,
+    turnCap: 0,
+    scores: [0, 0],
+    pointsToWin: 2,
+    spawnLocked: false,
+  });
+
+  const next = applyMoveLocal(b, new Uint8Array([4]));
+  assert.ok(next);
+  if (!next) throw new Error("expected next");
+  assert.equal(next.winner, 0);
+  assert.deepEqual(next.scores, [0, 1]);
+  assert.equal(next.money[0], 2 + BASE_INCOME + 1, "ending side collects income before GY reset");
+  assert.equal(next.money[1], 11);
+  assert.equal(next.side, 1, "opener MUST be Blue (NO double-flip back to Yellow!)");
+  assert.equal(next.phase, PHASE_ATTACK);
+  assert.equal(next.turn, 11);
+  assert.equal(next.spawnLocked, true, "Blue opens fresh board spawn-locked");
+  assert.equal(next.postResetSameTurn, false);
+  assert.equal(next.cells[spec10.necroStart[0]], encodeCell(0, NEC));
+  assert.equal(next.cells[spec10.necroStart[1]], encodeCell(1, NEC));
+  assert.equal(next.cells[spec10.cellIdx(0, 0)], 0, "old board wiped");
+
+  // Match-point 8-GY win (scores [0, 1], to 2): sets winner = 2 and preserves final board!
+  const matchEnd = applyMoveLocal({ ...b, scores: [0, 1] }, new Uint8Array([4]));
+  assert.ok(matchEnd);
+  if (!matchEnd) throw new Error("expected matchEnd");
+  assert.equal(matchEnd.winner, 2);
+  assert.deepEqual(matchEnd.scores, [0, 2]);
+  assert.equal(matchEnd.side, 1);
+  assert.equal(matchEnd.cells[spec10.cellIdx(0, 0)], encodeCell(0, NEC), "final board preserved on match-point GY win");
+});
+
+test("adjudicateLocal: compares scores first, falls back to nwHist tiebreak only on equal scores", () => {
+  const b = mk(7, [["b1", 0, NEC], ["f5", 1, NEC]], {
+    money: [0, 50],
+    nwHist: [-50, -50, -50, -50, -50, -50],
+    scores: [1, 0],
+    pointsToWin: 2,
+    side: 1,
+    phase: PHASE_SPAWN,
+    turn: 29,
+    turnCap: 30,
+    spawnLocked: false,
+  });
+  // Yellow leads 1–0 in points despite trailing by $50 in net worth -> Yellow wins adjudication!
+  assert.equal(adjudicateLocal(b), 1);
+  const capEnd = applyMoveLocal(b, new Uint8Array([4]));
+  assert.ok(capEnd);
+  if (!capEnd) throw new Error("expected capEnd");
+  assert.equal(capEnd.turn, 30);
+  assert.equal(capEnd.winner, 1, "higher board score beats higher net worth at turn cap");
+
+  // Tied scores 1–1 -> falls back to nwHist (Blue leads by net worth -> Blue wins).
+  assert.equal(adjudicateLocal({ ...b, scores: [1, 1] }), 2);
+  // Tied scores and tied net worth -> draw (3).
+  assert.equal(adjudicateLocal({ ...b, scores: [1, 1], nwHist: [0, 0, 0, 0, 0, 0] }), 3);
+});
+
+test("spawnLocked replaces turn === 0 across applyMoveLocal and applyStagedSpawns", () => {
+  // Turn 5 with spawnLocked = true (post-reset opener): cannot spawn or enter PHASE_SPAWN, CAN buy.
+  const lockedT5 = mk(10, [["c2", 0, NEC], ["h7", 1, NEC]], {
+    money: [5, 5],
+    reinforcements: [[1, 0, 0, 0, 0], [1, 0, 0, 0, 0]],
+    side: 0,
+    phase: PHASE_ATTACK,
+    turn: 5,
+    spawnLocked: true,
+  });
+  const legalHex = spawnCells(lockedT5, 0)[0];
+  assert.ok(legalHex !== undefined);
+  const staged = applyStagedSpawns(lockedT5, [
+    { kind: "buy", unit: Z },
+    { kind: "spawn", unit: Z, cell: legalHex },
+  ]);
+  assert.equal(staged.applied.length, 1, "buy allowed while spawnLocked");
+  assert.equal(staged.applied[0].kind, "buy");
+  assert.deepEqual(staged.droppedCells, [legalHex], "spawn dropped while spawnLocked even at turn 5");
+
+  // EndPhase on spawnLocked turn 5 ends the turn directly without entering PHASE_SPAWN.
+  const ended = applyMoveLocal(lockedT5, new Uint8Array([4]));
+  assert.ok(ended);
+  if (!ended) throw new Error("expected ended");
+  assert.equal(ended.side, 1);
+  assert.equal(ended.phase, PHASE_ATTACK);
+  assert.equal(ended.turn, 6);
+  assert.equal(ended.spawnLocked, false);
+
+  // Direct Spawn in PHASE_SPAWN while spawnLocked === true is rejected even at turn 5.
+  assert.equal(applyMoveLocal({ ...lockedT5, phase: PHASE_SPAWN }, new Uint8Array([3, Z, legalHex])), null);
+});
+
+test("history.isBoundary splits on rising postResetSameTurn and Resign", () => {
+  const preKill = mk(
+    7,
+    [
+      ["b1", 0, NEC],
+      ["e5", 0, G],
+      ["f5", 1, NEC, 6 << 3],
+    ],
+    { side: 0, phase: PHASE_ATTACK, turn: 4, scores: [0, 0], pointsToWin: 2, spawnLocked: false },
+  );
+  const afterKill = applyMoveLocal(preKill, new Uint8Array([1, c7("e5"), c7("f5")]))!;
+  assert.equal(afterKill.postResetSameTurn, true);
+  const phaseBMove = applyMoveLocal(afterKill, new Uint8Array([0, c7("b2"), c7("b3")]))!;
+  const afterPhaseB = applyMoveLocal(phaseBMove, new Uint8Array([4]))!;
+  const afterResign = applyMoveLocal(afterPhaseB, encodeResignMove())!;
+
+  const info = (st: GameState) => {
+    const d = decodeBoard(st.payload);
+    return { turn: d.turn, side: d.side, postResetSameTurn: d.postResetSameTurn };
+  };
+  const gsLive = (b: DecodedBoard) => ({ payload: encodeBoard(b), outcome: 1 }) as unknown as GameState;
+
+  let h = newHistory(gsLive(preKill));
+  h = push(h, new Uint8Array([1, c7("e5"), c7("f5")]), gsLive(afterKill)); // id 1: rising postResetSameTurn
+  h = push(h, new Uint8Array([0, c7("b2"), c7("b3")]), gsLive(phaseBMove)); // id 2: mid-Phase B
+  h = push(h, new Uint8Array([4]), gsLive(afterPhaseB)); // id 3: turn ends -> side 1
+  h = push(h, encodeResignMove(), gsLive(afterResign)); // id 4: resign
+
+  assert.equal(isBoundary(h, 0, info), true, "root is boundary");
+  assert.equal(isBoundary(h, 1, info), true, "rising postResetSameTurn creates boundary between Phase A and Phase B");
+  assert.equal(isBoundary(h, 2, info), false, "mid-Phase B move is not a boundary");
+  assert.equal(isBoundary(h, 3, info), true, "end of Phase B is a boundary");
+  assert.equal(isBoundary(h, 4, info), true, "Resign move is a boundary");
+
+  // Also verify fallback when TurnInfo omits postResetSameTurn.
+  const minimalInfo = (st: GameState) => {
+    const d = decodeBoard(st.payload);
+    return { turn: d.turn, side: d.side };
+  };
+  assert.equal(isBoundary(h, 1, minimalInfo), true, "fallback detects rising postResetSameTurn from payload");
+  assert.equal(isBoundary(h, 2, minimalInfo), false, "fallback keeps mid-Phase B inside same block");
 });

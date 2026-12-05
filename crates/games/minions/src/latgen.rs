@@ -61,14 +61,14 @@ use serde_json::{from_slice, json, to_vec, Value};
 use crate::bitboard::Bb;
 use crate::game::{
     Minions, MinionsState, BID_MAX, BID_MIN, LEGACY_STATE_BYTES, MAX_TURNS, STATE_BYTES,
-    STATE_BYTES_V2,
+    STATE_BYTES_V2, STATE_BYTES_V3,
 };
 use crate::lattice::{
     keep_sink_trunks, necro_kill, noisy_pick, ExpandReq, Key, Kind, KthMode, Lattice, LatticeEval,
     Need, Pending, Rooted, RootedParams, T2Record, Trunk, Walk, WalkParams, NONE,
 };
 use crate::lattice_ort::eval_lview_v2_opt;
-use crate::lattice_ui::{board_hex, post_position, turn_label};
+use crate::lattice_ui::{board_hex, post_position, turn_label_node};
 use crate::lview::{decl_features_ver, decl_state, net_slot, node_features_ver, push_features};
 use crate::map::{
     generate_random_map, pick_standard_map, DEFAULT_GRAVEYARD_BB, NUM_CELLS, STANDARD_MAPS,
@@ -79,7 +79,7 @@ use crate::stepsp::{
     REC_BYTES, VERSION,
 };
 use crate::t2route;
-use crate::tier1::{Need1, T1Params, Tier1, Visit};
+use crate::tier1::{edge_v, Need1, T1Params, Tier1, Visit};
 
 pub const T2_VERSION: u32 = 1;
 /// Random handicaps (`GenConfig::random_handicap`): centred on the even
@@ -832,7 +832,13 @@ fn upgrade_glog_hex_field(entry: &mut Value, key: &str) -> Result<()> {
     let Some(hex) = obj.get(key).and_then(Value::as_str) else {
         return Ok(());
     };
-    if hex.len() != LEGACY_STATE_BYTES * 2 && hex.len() != STATE_BYTES_V2 * 2 {
+    if hex.len() == STATE_BYTES * 2 {
+        return Ok(());
+    }
+    if hex.len() != LEGACY_STATE_BYTES * 2
+        && hex.len() != STATE_BYTES_V2 * 2
+        && hex.len() != STATE_BYTES_V3 * 2
+    {
         return Ok(());
     }
     let Some(raw) = decode_hex_bytes(hex) else {
@@ -896,9 +902,10 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<CarryoverL
     let state_bytes = u32::from_le_bytes(b[16..20].try_into().unwrap()) as usize;
     ensure!(
         state_bytes == STATE_BYTES
+            || state_bytes == STATE_BYTES_V3
             || state_bytes == STATE_BYTES_V2
             || state_bytes == LEGACY_STATE_BYTES,
-        "{}: carryover state_bytes {state_bytes} != expected {STATE_BYTES} (or v2 {STATE_BYTES_V2} / legacy {LEGACY_STATE_BYTES})",
+        "{}: carryover state_bytes {state_bytes} != expected {STATE_BYTES} (or v3 {STATE_BYTES_V3} / v2 {STATE_BYTES_V2} / legacy {LEGACY_STATE_BYTES})",
         path.display()
     );
     let upgrade = state_bytes != STATE_BYTES;
@@ -1265,12 +1272,14 @@ pub fn build_var_pool(cfg: &VarPoolConfig) -> Result<VarPoolSummary> {
         for r in recs {
             ensure!(
                 r.state.len() == STATE_BYTES
+                    || r.state.len() == STATE_BYTES_V3
                     || r.state.len() == STATE_BYTES_V2
                     || r.state.len() == LEGACY_STATE_BYTES,
-                "{}: MVAR state_len {} != expected {} (or v2 {} / legacy {})",
+                "{}: MVAR state_len {} != expected {} (or v3 {} / v2 {} / legacy {})",
                 path.display(),
                 r.state.len(),
                 STATE_BYTES,
+                STATE_BYTES_V3,
                 STATE_BYTES_V2,
                 LEGACY_STATE_BYTES
             );
@@ -2293,21 +2302,20 @@ impl Worker<'_> {
         let Some(g) = self.glog.as_mut() else {
             return;
         };
-        use crate::lattice_ui::{board_hex, turn_label};
         let root = &t1.nodes[0];
         let pri = t1.priors(0);
         let mut kids: Vec<(usize, u32)> = root.children.iter().copied().enumerate().collect();
-        kids.sort_by_key(|&(_, c)| std::cmp::Reverse(t1.nodes[c as usize].n));
-        let label = |c: u32| turn_label(&root.state, &t1.nodes[c as usize].state);
-        let cands: Vec<serde_json::Value> = kids
+        kids.sort_by_key(|&(_, c)| Reverse(t1.nodes[c as usize].n));
+        let label = |c: u32| turn_label_node(&root.state, &t1.nodes[c as usize]);
+        let cands: Vec<Value> = kids
             .iter()
             .take(12)
             .map(|&(i, c)| {
                 let ch = &t1.nodes[c as usize];
-                serde_json::json!({
+                json!({
                     "label": label(c),
                     "n": ch.n,
-                    "q": (ch.n > 0).then(|| 1.0 - ch.q()),
+                    "q": (ch.n > 0).then(|| ch.q_for_parent()),
                     "prior": pri.get(i),
                     "picked": c == pick,
                     "found": ch.found,
@@ -2420,6 +2428,7 @@ impl Worker<'_> {
         };
         if self.cfg.random_start_parity && self.rng.gen::<bool>() {
             s.turn = 1;
+            s.spawn_locked = false;
             s.prime_nw_hist();
         }
         // Start with `turn_cap = 0` during opening play so openings never prematurely adjudicate;
@@ -2691,6 +2700,7 @@ impl Worker<'_> {
             t = if up { t + 1 } else { t - 1 };
         }
         real.turn = t as u16;
+        real.spawn_locked = real.turn == 0;
         real.turn_cap = self.cfg.turn_cap;
         StepState::begin(&real, s.salt)
     }
@@ -4094,13 +4104,16 @@ impl Worker<'_> {
         let turns: Vec<(Key, f32, f32)> = t1.nodes[0]
             .children
             .iter()
-            .map(|&c| {
+            .filter_map(|&c| {
                 let ch = &t1.nodes[c as usize];
-                (
+                if ch.sink == NONE {
+                    return None;
+                }
+                Some((
                     t1.lattice(0).nodes[ch.sink as usize].key,
-                    (1.0 - ch.q()) as f32,
+                    ch.q_for_parent() as f32,
                     ch.ne() as f32,
-                )
+                ))
             })
             .collect();
         let l = t1.lattice(0);
@@ -4217,7 +4230,10 @@ impl Worker<'_> {
         let turns: Vec<(Key, u32)> = t1.nodes[0]
             .children
             .iter()
-            .map(|&c| (lat.nodes[t1.nodes[c as usize].sink as usize].key, c))
+            .filter_map(|&c| {
+                let sink = t1.nodes[c as usize].sink;
+                (sink != NONE).then(|| (lat.nodes[sink as usize].key, c))
+            })
             .collect();
         let mut kids = Vec::new();
         for kd in ln.kids.iter().filter(|k| !k.dead) {
@@ -4302,9 +4318,8 @@ impl Worker<'_> {
             .iter()
             .copied()
             .filter(|&x| {
-                !lat.nodes[t1.nodes[x as usize].sink as usize]
-                    .key
-                    .includes(&ck)
+                let sink = t1.nodes[x as usize].sink;
+                sink == NONE || !lat.nodes[sink as usize].key.includes(&ck)
             })
             .collect();
         self.harvest_lattice(t1, 0, 1, |k: &Key| k.includes(&ak) && !k.includes(&ck))?;
@@ -4372,6 +4387,14 @@ impl Worker<'_> {
                 writeln!(w)?;
             }
         }
+        let real_kids_cnt = nd
+            .children
+            .iter()
+            .filter(|&&c| t1.nodes[c as usize].sink != NONE)
+            .count();
+        if real_kids_cnt < 2 {
+            return Ok(());
+        }
         let (mut act, mut sc) = (Vec::with_capacity(MAX_ACTIVE), [0f32; N_SCALARS]);
         node_features_ver(&nd.state, self.lview_v2, &mut act, &mut sc);
         encode_energy(
@@ -4411,8 +4434,12 @@ impl Worker<'_> {
                     })
                     .collect()
             });
+        let mut emitted = 0usize;
         for (k, &c) in nd.children.iter().enumerate() {
             let ch = &t1.nodes[c as usize];
+            if ch.sink == NONE {
+                continue;
+            }
             decl_features_ver(&nd.state, ch.state.done(), self.lview_v2, &mut act, &mut sc);
             let sv = match &smooth {
                 Some(s) => s[k],
@@ -4420,14 +4447,15 @@ impl Worker<'_> {
             };
             encode_energy(
                 1,
-                [ch.ne() as f32, (1.0 - ch.q()) as f32, sv, pri[k] as f32],
+                [ch.ne() as f32, ch.q_for_parent() as f32, sv, pri[k] as f32],
                 &act,
                 &sc,
                 &mut self.t1e.buf,
             );
+            emitted += 1;
         }
         // Whole groups per chunk: flush only between groups.
-        self.t1e.n += 1 + nd.children.len();
+        self.t1e.n += 1 + emitted;
         if self.t1e.n >= self.t1e.per_chunk {
             self.t1e.flush()?;
         }
@@ -4510,7 +4538,7 @@ impl Worker<'_> {
             .iter()
             .filter_map(|&c| {
                 let ch = &t1.nodes[c as usize];
-                (ch.n > 0).then(|| {
+                (ch.n > 0 && ch.sink != NONE).then(|| {
                     if self.cfg.harvest_t2like {
                         // As tier 2's own records: the turn's initial
                         // (static) tier-1 value, one count per turn.
@@ -4518,11 +4546,15 @@ impl Worker<'_> {
                             .terminal
                             .or_else(|| ch.log.first().map(|e| e.1))
                             .map_or(ch.q(), f64::from);
-                        (lat.nodes[ch.sink as usize].key, (1.0 - v0) as f32, 1.0)
+                        (
+                            lat.nodes[ch.sink as usize].key,
+                            edge_v(ch.same_side, v0) as f32,
+                            1.0,
+                        )
                     } else {
                         (
                             lat.nodes[ch.sink as usize].key,
-                            (1.0 - ch.q()) as f32,
+                            ch.q_for_parent() as f32,
                             ch.n as f32,
                         )
                     }
@@ -5060,6 +5092,9 @@ impl Worker<'_> {
                 .or_else(|| ch.state.is_terminal().then(|| ch.state.terminal_value())),
         );
         let target = ch.sink;
+        if target == NONE {
+            return Ok(None);
+        }
         let Some(mut lat) = t1.nodes[0].lattice.take() else {
             return Ok(None);
         };
@@ -5607,7 +5642,7 @@ impl Worker<'_> {
                         let na = &t1.nodes[a as usize];
                         let nb = &t1.nodes[b as usize];
                         na.n.cmp(&nb.n)
-                            .then_with(|| (1.0 - na.q()).total_cmp(&(1.0 - nb.q())))
+                            .then_with(|| na.q_for_parent().total_cmp(&nb.q_for_parent()))
                             .then_with(|| b.cmp(&a))
                     })
                     .expect("root has children")
@@ -5651,45 +5686,52 @@ impl Worker<'_> {
                 // Distilling: the expansions are the tier-2 records.
             } else if self.cfg.rooted_frac > 0.0 {
                 if !(decided_stopped && root_decided_ok && self.cfg.decided_skip_rooted) {
-                    if let (Some(mut lat), Some(q)) = (t1.nodes[0].lattice.take(), self.rooted_q) {
-                        let target = t1.nodes[pick as usize].sink;
-                        let mut nodes = lat.path_to_filtered(
-                            target,
-                            self.cfg.rooted.skip_forced,
-                            &mut self.rng,
-                        )?;
-                        let f = self.cfg.rooted_frac;
-                        nodes.retain(|_| self.rng.gen::<f64>() < f);
-                        self.c.rooted_queued.fetch_add(nodes.len() as u64, Relaxed);
-                        let mut q = q.lock().unwrap();
-                        for n in nodes {
-                            let nd = &lat.nodes[n as usize];
-                            q.push((lat.start.clone(), nd.key, nd.stage));
+                    let target = t1.nodes[pick as usize].sink;
+                    if target != NONE {
+                        if let (Some(mut lat), Some(q)) = (t1.nodes[0].lattice.take(), self.rooted_q)
+                        {
+                            let mut nodes = lat.path_to_filtered(
+                                target,
+                                self.cfg.rooted.skip_forced,
+                                &mut self.rng,
+                            )?;
+                            let f = self.cfg.rooted_frac;
+                            nodes.retain(|_| self.rng.gen::<f64>() < f);
+                            self.c.rooted_queued.fetch_add(nodes.len() as u64, Relaxed);
+                            let mut q = q.lock().unwrap();
+                            for n in nodes {
+                                let nd = &lat.nodes[n as usize];
+                                q.push((lat.start.clone(), nd.key, nd.stage));
+                            }
                         }
                     }
                 }
             } else if self.cfg.sd_frac > 0.0 {
-                if let Some(mut lat) = t1.nodes[0].lattice.take() {
-                    let target = t1.nodes[pick as usize].sink;
-                    let mut nodes = lat.path_to(target, &mut self.rng)?;
-                    let f = self.cfg.sd_frac;
-                    nodes.retain(|_| self.rng.gen::<f64>() < f);
-                    if !nodes.is_empty() {
-                        out.push(Task::Walk {
-                            lat,
-                            walk: Walk::self_distill(&self.cfg.walk, nodes),
-                        });
+                let target = t1.nodes[pick as usize].sink;
+                if target != NONE {
+                    if let Some(mut lat) = t1.nodes[0].lattice.take() {
+                        let mut nodes = lat.path_to(target, &mut self.rng)?;
+                        let f = self.cfg.sd_frac;
+                        nodes.retain(|_| self.rng.gen::<f64>() < f);
+                        if !nodes.is_empty() {
+                            out.push(Task::Walk {
+                                lat,
+                                walk: Walk::self_distill(&self.cfg.walk, nodes),
+                            });
+                        }
                     }
                 }
             } else if self.cfg.t2_from_t1 {
-                if let Some(mut lat) = t1.nodes[0].lattice.take() {
-                    let turns = t1.turns(0);
-                    let target = t1.nodes[pick as usize].sink;
-                    let recs = lat.tier1_records(&turns, target, &mut self.rng)?;
-                    for r in &recs {
-                        encode_t2(&lat.start, r, &mut self.t2w, self.cfg.lview, self.lview_v2)?;
+                let target = t1.nodes[pick as usize].sink;
+                if target != NONE {
+                    if let Some(mut lat) = t1.nodes[0].lattice.take() {
+                        let turns = t1.turns(0);
+                        let recs = lat.tier1_records(&turns, target, &mut self.rng)?;
+                        for r in &recs {
+                            encode_t2(&lat.start, r, &mut self.t2w, self.cfg.lview, self.lview_v2)?;
+                        }
+                        self.c.t2_records.fetch_add(recs.len() as u64, Relaxed);
                     }
-                    self.c.t2_records.fetch_add(recs.len() as u64, Relaxed);
                 }
             } else if let Some(lat) = t1.nodes[0].lattice.take() {
                 out.push(Task::Walk {
@@ -5724,7 +5766,7 @@ impl Worker<'_> {
             }
         }
         if self.glog.is_some() {
-            let label = turn_label(&t1.nodes[0].state, &t1.nodes[pick as usize].state);
+            let label = turn_label_node(&t1.nodes[0].state, &t1.nodes[pick as usize]);
             self.log_played(salt, label, None);
         }
         let child = &mut t1.nodes[pick as usize];
@@ -5751,7 +5793,7 @@ impl Worker<'_> {
                 "pos": board_hex(&root.state.real_base()),
                 "post": board_hex(&ch.state.real_base()),
                 "root_n": root.n, "root_ne": root.ne(), "root_v": root.q(),
-                "n": ch.n, "ne": ch.ne(), "v": 1.0 - ch.q(), "kids": root.children.len(),
+                "n": ch.n, "ne": ch.ne(), "v": ch.q_for_parent(), "kids": root.children.len(),
                 // the search's own choice (played turns are drawn by temp1): LCB when enabled, else most visits as evidence
                 "best": if self.cfg.t1.pick_lcb_c > 0.0 {
                     t1.best_child()
@@ -5759,7 +5801,7 @@ impl Worker<'_> {
                     root.children.iter().copied().max_by(|&a, &b| t1.nodes[a as usize].ne().total_cmp(&t1.nodes[b as usize].ne()))
                 }.map(|b| {
                     let bn = &t1.nodes[b as usize];
-                    json!({"post": board_hex(&bn.state.real_base()), "n": bn.n, "ne": bn.ne(), "v": 1.0 - bn.q()})
+                    json!({"post": board_hex(&bn.state.real_base()), "n": bn.n, "ne": bn.ne(), "v": bn.q_for_parent()})
                 }),
             });
             let buf = format!("{line}\n");
@@ -6586,10 +6628,9 @@ fn is_decided_turn(t1: &Tier1, margin: f32, spread: f32, min_child_visits: u32) 
         if min_child_visits > 0 && ch.done_n() < min_child_visits {
             continue;
         }
-        let Some(q_done) = ch.done_q() else {
+        let Some(q_root) = ch.done_q_for_parent() else {
             continue;
         };
-        let q_root = 1.0 - q_done;
         if q_root.is_finite() {
             qs.push(q_root);
         }
@@ -12425,6 +12466,7 @@ mod tests {
 
         let mut s_now = MinionsState::with_bid(3);
         s_now.turn = 4;
+        s_now.spawn_locked = false;
         s_now.money = [7, 5];
         s_now.prime_nw_hist();
         let v2_now = Minions::encode_state(&s_now);
@@ -12432,6 +12474,7 @@ mod tests {
 
         let mut s_prev = MinionsState::with_bid(3);
         s_prev.turn = 2;
+        s_prev.spawn_locked = false;
         s_prev.money = [4, 4];
         s_prev.prime_nw_hist();
         let v2_prev = Minions::encode_state(&s_prev);
@@ -12512,6 +12555,7 @@ mod tests {
 
         let mut std_pos = MinionsState::with_bid(3);
         std_pos.turn = 3;
+        std_pos.spawn_locked = false;
         std_pos.money = [6, 5];
         std_pos.prime_nw_hist();
         let v2_std = Minions::encode_state(&std_pos);
@@ -12524,6 +12568,7 @@ mod tests {
         }
         let mut rand_pos = MinionsState::with_map_and_bid(3, rgy, 0);
         rand_pos.turn = 3;
+        rand_pos.spawn_locked = false;
         rand_pos.money = [6, 5];
         rand_pos.prime_nw_hist();
         let v2_rand = Minions::encode_state(&rand_pos);
@@ -12898,11 +12943,13 @@ mod tests {
         let dir = tempdir().unwrap();
         let mut s_t5 = MinionsState::with_bid(3);
         s_t5.turn = 5;
+        s_t5.spawn_locked = false;
         let v3_t5 = Minions::encode_state(&s_t5);
         let v2_t5 = v3_t5[..STATE_BYTES_V2].to_vec();
 
         let mut s_t32 = MinionsState::with_bid(3).with_turn_cap(40);
         s_t32.turn = 32;
+        s_t32.spawn_locked = false;
         let v3_t32 = Minions::encode_state(&s_t32);
 
         // Save two separate MVAR files: one v2 (`STATE_BYTES_V2`) and one v3 (`STATE_BYTES`).

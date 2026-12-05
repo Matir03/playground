@@ -17,9 +17,11 @@
 //! | 16 | u16 × 96 | active sparse indices (`plane * 49 + cell`) |
 //! | 208 | f32 × 16 | scalars |
 
-use std::cmp::Ordering as CmpOrdering;
+use std::cmp::{Ordering as CmpOrdering, Reverse};
+use std::collections::HashMap;
 use std::env;
 use std::io::Write;
+use std::iter::once;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -38,7 +40,7 @@ use crate::bitboard::Bb;
 use crate::game::{Minions, MinionsState, BID_MAX, BID_MIN, MAX_TURNS};
 use crate::latgen::{lattice_bid_on_map_cap, pick_ordinal};
 use crate::lattice::{ExpandReq, Kind, Lattice, LatticeEval, Need};
-use crate::lattice_ui::board_hex;
+use crate::lattice_ui::{board_hex, turn_label_node};
 use crate::map::{generate_random_map, StandardMap, DEFAULT_GRAVEYARD_BB, STANDARD_MAPS};
 use crate::selfplay::random_opening_on_map;
 use crate::steps::{Stage, StepState, View, MAX_ACTIVE, N_SCALARS};
@@ -1345,6 +1347,7 @@ pub fn money_probe(
                 t = t.saturating_sub(1);
             }
             s.turn = t;
+            s.spawn_locked = t == 0;
         }
         let salt = seed ^ u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let ts: Vec<crate::game::MinionsState> =
@@ -2117,14 +2120,14 @@ pub fn lattice_turn_logged(
     let mut b = b;
     let mut merged_pick: Option<crate::game::MinionsState> = None;
     if !extra.is_empty() {
-        let mut agg: std::collections::HashMap<u128, (u64, f64, crate::game::MinionsState)> = std::collections::HashMap::new();
-        for tt in std::iter::once(&t).chain(extra.iter()) {
+        let mut agg: HashMap<u128, (u64, f64, MinionsState)> = HashMap::new();
+        for tt in once(&t).chain(extra.iter()) {
             for &c in &tt.nodes[0].children {
                 let nd = &tt.nodes[c as usize];
                 let rb = nd.state.real_base();
                 let e = agg.entry(rb.key()).or_insert((0, 0.0, rb));
                 e.0 += u64::from(nd.n);
-                e.1 += nd.q() * f64::from(nd.n);
+                e.1 += nd.q_for_parent() * f64::from(nd.n);
             }
         }
         let best_key = if lp.params.pick_lcb_c > 0.0 {
@@ -2132,7 +2135,7 @@ pub fn lattice_turn_logged(
             let min_n = u64::from(lp.params.pick_lcb_min_n.max(1));
             let score = |e: &(u64, f64, MinionsState)| -> f64 {
                 let n = e.0 as f64;
-                (1.0 - e.1 / n) - c_lcb / n.sqrt()
+                (e.1 / n) - c_lcb / n.sqrt()
             };
             let cmp_lcb = |a: &(&u128, &(u64, f64, MinionsState)),
                            b: &(&u128, &(u64, f64, MinionsState))|
@@ -2150,9 +2153,12 @@ pub fn lattice_turn_logged(
         } else {
             agg.iter()
                 .max_by(|a, b| {
-                    (a.1 .0, a.1 .1)
-                        .partial_cmp(&(b.1 .0, b.1 .1))
-                        .unwrap_or(CmpOrdering::Equal)
+                    let qa = if a.1 .0 > 0 { a.1 .1 / a.1 .0 as f64 } else { 0.0 };
+                    let qb = if b.1 .0 > 0 { b.1 .1 / b.1 .0 as f64 } else { 0.0 };
+                    a.1 .0
+                        .cmp(&b.1 .0)
+                        .then_with(|| qa.total_cmp(&qb))
+                        .then_with(|| b.0.cmp(a.0))
                 })
                 .map(|(k, _)| *k)
         };
@@ -2164,33 +2170,32 @@ pub fn lattice_turn_logged(
         }
     }
     let log = match_logging().then(|| {
-        use crate::lattice_ui::turn_label;
         let root = &t.nodes[0];
         let pri = t.priors(0);
         let mut kids: Vec<(usize, u32)> = root.children.iter().copied().enumerate().collect();
-        kids.sort_by_key(|&(_, c)| std::cmp::Reverse(t.nodes[c as usize].n));
+        kids.sort_by_key(|&(_, c)| Reverse(t.nodes[c as usize].n));
         // Featured games (--shadow) log every root turn, so each net's view of
         // the other's choice is there however widely the visits spread.
         let top = if MATCH_SHADOW.load(Ordering::Relaxed) { usize::MAX } else { 12 };
-        let cands: Vec<serde_json::Value> = kids
+        let cands: Vec<Value> = kids
             .iter()
             .take(top)
             .map(|&(i, c)| {
                 let ch = &t.nodes[c as usize];
-                serde_json::json!({
-                    "label": turn_label(&root.state, &ch.state),
+                json!({
+                    "label": turn_label_node(&root.state, ch),
                     "n": ch.n,
-                    "q": (ch.n > 0).then(|| 1.0 - ch.q()),
+                    "q": (ch.n > 0).then(|| ch.q_for_parent()),
                     "prior": pri.get(i),
                     "picked": c == b,
                     "found": ch.found,
                     "found_visit": ch.found_visit,
                     // --shadow: the position the turn leads to (for deep re-searches of disputed turns).
-                    "post": MATCH_SHADOW.load(Ordering::Relaxed).then(|| crate::lattice_ui::board_hex(&ch.state.real_base())),
+                    "post": MATCH_SHADOW.load(Ordering::Relaxed).then(|| board_hex(&ch.state.real_base())),
                 })
             })
             .collect();
-        serde_json::json!({
+        json!({
             "visits": root.n,
             "kids": root.children.len(),
             "value": t.root_value(),
@@ -2201,7 +2206,7 @@ pub fn lattice_turn_logged(
                    "value_rows": t.stats.value_rows, "eval_calls": t.stats.eval_calls, "eval_secs": t.stats.eval_ns as f64 * 1e-9, "advance_secs": t.stats.advance_ns as f64 * 1e-9, "prep_secs": t.stats.prep_ns as f64 * 1e-9, "feed_secs": t.stats.feed_ns as f64 * 1e-9, "adv_calls": t.stats.adv_calls, "passes": t.stats.passes, "lat_secs": t.stats.lat_ns as f64 * 1e-9, "lat_root_secs": t.stats.lat_root_ns as f64 * 1e-9, "batch_vis": t.stats.batch_vis, "cb_used": t.stats.cb_used, "prep_jobs": t.stats.prep_jobs, "child_jobs": t.stats.child_jobs, "wake_skips": t.stats.wake_skips, "prep_main_secs": t.stats.prep_main_ns as f64 * 1e-9, "prep_pool_secs": t.stats.prep_pool_ns as f64 * 1e-9, "lat_by": t.stats.lat_by.to_vec(), "prep_hist": crate::lattice::PREP_HIST.iter().map(|x| [x[0].load(std::sync::atomic::Ordering::Relaxed), x[1].load(std::sync::atomic::Ordering::Relaxed)]).collect::<Vec<_>>(), "prep_cells": crate::lattice::PREP_CELLS.iter().map(|x| [x[0].load(std::sync::atomic::Ordering::Relaxed), x[1].load(std::sync::atomic::Ordering::Relaxed)]).collect::<Vec<_>>(), "batch_reqs": t.stats.batch_reqs, "wait_by": t.stats.wait_by.to_vec(), "prep_by": crate::lattice::PREP_BY.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed) as f64).collect::<Vec<f64>>(), "lat_calls": t.stats.lat_calls, "lat_root_calls": t.stats.lat_root_calls, "root_expand_rows": t.stats.root_expand_rows, "div_chains_total": crate::lattice::DIV_CHAINS.load(std::sync::atomic::Ordering::Relaxed), "prof_totals": crate::lattice::PROF.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9).collect::<Vec<f64>>(),
                    "max_depth": t.max_depth()},
             "cands": cands,
-            "played": turn_label(&root.state, &t.nodes[b as usize].state),
+            "played": turn_label_node(&root.state, &t.nodes[b as usize]),
         })
     });
     Ok((merged_pick.unwrap_or_else(|| t.nodes[b as usize].state.real_base()), log))
@@ -3151,7 +3156,6 @@ pub fn print_search_tree(
     top2: usize,
 ) -> anyhow::Result<()> {
     use crate::game::net_worth;
-    use crate::lattice_ui::turn_label;
     let start = StepState::begin(real, salt);
     let mut t = crate::tier1::Tier1::new(start, lp.params.clone());
     t.run_inflight(lp.eval.as_ref(), lp.n1, lp.inflight)?;
@@ -3166,11 +3170,12 @@ pub fn print_search_tree(
             net_worth(s, 1)
         )
     };
-    // Node c's value for the root mover: q() is the value for the side that
-    // chose the turn into c, i.e. the mover at c's parent.
-    let mine = |c: u32, depth: usize| {
-        let q = 1.0 - t.nodes[c as usize].q();
-        if depth % 2 == 1 {
+    let root_flipped = t.nodes[0].state.flipped;
+    // Node c's value in the root mover's POV (robust to same-side NecroReset edges).
+    let mine = |c: u32| {
+        let cn = &t.nodes[c as usize];
+        let q = cn.q();
+        if cn.state.flipped == root_flipped {
             q
         } else {
             1.0 - q
@@ -3178,7 +3183,7 @@ pub fn print_search_tree(
     };
     let sorted = |p: u32| {
         let mut k: Vec<u32> = t.nodes[p as usize].children.clone();
-        k.sort_by_key(|&c| std::cmp::Reverse(t.nodes[c as usize].n));
+        k.sort_by_key(|&c| Reverse(t.nodes[c as usize].n));
         k
     };
     println!(
@@ -3197,8 +3202,8 @@ pub fn print_search_tree(
         println!(
             "  n {:4}  v {:.3}  {}  -> {}",
             ch.n,
-            mine(c, 1),
-            turn_label(&t.nodes[0].state, &ch.state),
+            mine(c),
+            turn_label_node(&t.nodes[0].state, ch),
             money(&cs)
         );
         for &g in sorted(c).iter().take(top2) {
@@ -3209,8 +3214,8 @@ pub fn print_search_tree(
             println!(
                 "      n {:4}  v {:.3}  {}  -> {}",
                 gn.n,
-                mine(g, 2),
-                turn_label(&ch.state, &gn.state),
+                mine(g),
+                turn_label_node(&ch.state, gn),
                 money(&gn.state.real_base())
             );
         }
@@ -3230,8 +3235,8 @@ pub fn print_search_tree(
             t.nodes[p as usize].state.real_base().turn,
             name(t.nodes[p as usize].state.real_base().side),
             cn.n,
-            mine(c, d),
-            turn_label(&t.nodes[p as usize].state, &cn.state),
+            mine(c),
+            turn_label_node(&t.nodes[p as usize].state, cn),
             money(&cs),
             if cs.winner != 0 {
                 format!("  [ends: winner {}]", cs.winner)

@@ -41,7 +41,7 @@ import { SIDE_FILL, SIDE_NAME, UNITS } from "./units";
 
 // ── the API (lattice_ui.rs) ──────────────────────────────────────────────────
 
-type T1Origin = "lat" | "reuse" | "mut" | "burst" | "front";
+type T1Origin = "lat" | "reuse" | "mut" | "burst" | "front" | "reset_lethal" | "resign";
 
 interface T1SearchStats {
   widen_mutant: number;
@@ -70,6 +70,10 @@ interface Summary {
   params?: Params;
   t1_nodes: number;
   lattice_nodes: number;
+  scores?: [number, number];
+  points_to_win?: number;
+  spawn_locked?: boolean;
+  post_reset_same_turn?: boolean;
   stats?: T1SearchStats | null;
   /** A saved deep search re-run (`/deep`): its position, and how its root compares with the saved tree. */
   deep?: {
@@ -115,6 +119,7 @@ interface T1Child extends Disc {
   terminal: boolean;
   expanded: boolean;
   origin?: T1Origin;
+  same_side?: boolean;
   board: string;
 }
 
@@ -139,6 +144,10 @@ interface T1Node {
   board: string;
   terminal: number | null;
   chosen: number | null;
+  scores?: [number, number];
+  points_to_win?: number;
+  spawn_locked?: boolean;
+  post_reset_same_turn?: boolean;
   lattice: T1LatticeStats | null;
   stats?: T1SearchStats | null;
   children: T1Child[];
@@ -248,6 +257,7 @@ interface Live {
     q: number | null;
     prior: number | null;
     origin?: T1Origin;
+    same_side?: boolean;
   } & Disc)[];
   /** Newest first: each visit's turns from the root, and its value for the root's mover. */
   recent: { path: string[]; value: number }[];
@@ -588,6 +598,30 @@ const ORIGIN_META: Record<
       fontFamily: "var(--font-mono)",
     },
   },
+  reset_lethal: {
+    tag: "[K]",
+    title: "Necro-kill board reset (same turn continues)",
+    style: {
+      background: "rgba(34, 197, 94, 0.22)",
+      borderColor: "rgba(74, 222, 128, 0.55)",
+      color: "#bbf7d0",
+      padding: "0 0.28rem",
+      fontSize: "0.64rem",
+      fontFamily: "var(--font-mono)",
+    },
+  },
+  resign: {
+    tag: "[X]",
+    title: "Resign board (collect income, then reset)",
+    style: {
+      background: "rgba(244, 63, 94, 0.22)",
+      borderColor: "rgba(251, 113, 133, 0.55)",
+      color: "#fecdd3",
+      padding: "0 0.28rem",
+      fontSize: "0.64rem",
+      fontFamily: "var(--font-mono)",
+    },
+  },
 };
 
 function OriginBadge({ origin }: { origin?: T1Origin }) {
@@ -720,6 +754,8 @@ function matchesTurnFilter(c: T1Child, rawQuery: string): boolean {
     if (term === "expanded" && c.expanded) return true;
     if ((term === "term" || term === "mate" || term === "win") && c.terminal) return true;
     if (c.origin && (term === c.origin || (term === "mutant" && c.origin === "mut"))) return true;
+    if ((term === "reset" || term === "lethal") && c.origin === "reset_lethal") return true;
+    if (term === "same_side" && c.same_side) return true;
     return false;
   });
 }
@@ -1521,6 +1557,31 @@ const T1Section = memo(function T1Section({
           <span className="badge badge--muted" title="Node search value for mover">
             Q <Val dark v={t1.q} />
           </span>
+          {(t1.points_to_win ?? 1) > 1 && t1.scores && (
+            <span
+              className="badge badge--accent"
+              title={`Match score: Yellow ${t1.scores[0]} – ${t1.scores[1]} Blue (first to ${t1.points_to_win})`}
+              style={{ fontVariantNumeric: "tabular-nums" }}
+            >
+              Y {t1.scores[0]}–{t1.scores[1]} B (to {t1.points_to_win})
+            </span>
+          )}
+          {t1.post_reset_same_turn && (
+            <span
+              className="badge badge--ok"
+              title="Mid-turn post-reset continuation (same side continues as opener)"
+            >
+              ↺ post-reset
+            </span>
+          )}
+          {t1.spawn_locked && (
+            <span
+              className="badge badge--muted"
+              title="Spawning is locked on this opener turn"
+            >
+              no spawn
+            </span>
+          )}
           {t1.mean != null && t1.q != null && Math.abs(t1.mean - t1.q) >= 0.005 && (
             <span className="badge badge--muted" title="Plain mean of returns (vs power-mean Q)">
               mean <Val dark v={t1.mean} />
@@ -1829,6 +1890,15 @@ const T1Section = memo(function T1Section({
                         <span className="mono" style={{ fontSize: "0.73rem", wordBreak: "break-word" }}>
                           {c.label}
                         </span>
+                        {c.same_side && (
+                          <span
+                            className="badge badge--ok"
+                            style={{ padding: "0 0.35rem", fontSize: "0.64rem" }}
+                            title="Same side continues on the fresh reset board"
+                          >
+                            ↺ same turn
+                          </span>
+                        )}
                         {c.terminal && (
                           <span className="badge badge--ok" style={{ padding: "0 0.35rem", fontSize: "0.66rem" }}>
                             ends game
@@ -1873,7 +1943,11 @@ const T1Section = memo(function T1Section({
                             e.stopPropagation();
                             onOpenChild(c);
                           }}
-                          title="Drill into the opponent's replies and that position's Tier-2 lattice"
+                          title={
+                            c.same_side
+                              ? "Drill into the post-reset continuation and that position's Tier-2 lattice"
+                              : "Drill into the opponent's replies and that position's Tier-2 lattice"
+                          }
                         >
                           open ▸
                         </button>
@@ -3690,20 +3764,35 @@ function LatticePanelInner({
     if (hoverPreview?.kind === "t1Child") {
       const c = hoverPreview.child;
       const postDec = tryDecodeBoard(c.board);
+      const isBoardReset =
+        c.origin === "reset_lethal" ||
+        c.origin === "resign" ||
+        (!!t1Decoded &&
+          !!postDec &&
+          postDec.winner === 0 &&
+          (t1Decoded.scores[0] !== postDec.scores[0] || t1Decoded.scores[1] !== postDec.scores[1]));
       const diff =
-        t1Decoded && postDec
+        t1Decoded && postDec && !isBoardReset
           ? diffPositions(t1Decoded, postDec, marksOf(c.label, t1Decoded.n))
           : null;
+      const badge =
+        c.origin === "reset_lethal"
+          ? "Necro-kill board reset preview (same turn)"
+          : c.origin === "resign"
+            ? "Resign board preview"
+            : c.expanded
+              ? "Tier-1 turn preview (post-turn diff)"
+              : "Tier-1 leaf turn preview (post-turn diff)";
       return {
         pos: c.board,
-        prevPos: t1.board,
-        label: c.label,
+        prevPos: isBoardReset ? null : t1.board,
+        label: isBoardReset ? undefined : c.label,
         hl: undefined,
-        badge: c.expanded ? "Tier-1 turn preview (post-turn diff)" : "Tier-1 leaf turn preview (post-turn diff)",
+        badge,
         caption: c.label,
         isPinned: pinnedChildT === c.t,
-        breakdownLabels: c.label,
-        breakdownBase: t1Decoded,
+        breakdownLabels: isBoardReset ? null : c.label,
+        breakdownBase: isBoardReset ? null : t1Decoded,
         breakdownDiff: diff,
       };
     }
@@ -3759,20 +3848,35 @@ function LatticePanelInner({
     if (activePinnedChild) {
       const c = activePinnedChild;
       const postDec = tryDecodeBoard(c.board);
+      const isBoardReset =
+        c.origin === "reset_lethal" ||
+        c.origin === "resign" ||
+        (!!t1Decoded &&
+          !!postDec &&
+          postDec.winner === 0 &&
+          (t1Decoded.scores[0] !== postDec.scores[0] || t1Decoded.scores[1] !== postDec.scores[1]));
       const diff =
-        t1Decoded && postDec
+        t1Decoded && postDec && !isBoardReset
           ? diffPositions(t1Decoded, postDec, marksOf(c.label, t1Decoded.n))
           : null;
+      const badge =
+        c.origin === "reset_lethal"
+          ? "📌 Necro-kill reset (same turn)"
+          : c.origin === "resign"
+            ? "📌 Resign board"
+            : c.expanded
+              ? "📌 Pinned Tier-1 turn"
+              : "📌 Pinned leaf turn";
       return {
         pos: c.board,
-        prevPos: t1.board,
-        label: c.label,
+        prevPos: isBoardReset ? null : t1.board,
+        label: isBoardReset ? undefined : c.label,
         hl: undefined,
-        badge: c.expanded ? "📌 Pinned Tier-1 turn" : "📌 Pinned leaf turn",
+        badge,
         caption: c.label,
         isPinned: true,
-        breakdownLabels: c.label,
-        breakdownBase: t1Decoded,
+        breakdownLabels: isBoardReset ? null : c.label,
+        breakdownBase: isBoardReset ? null : t1Decoded,
         breakdownDiff: diff,
       };
     }
@@ -3803,20 +3907,25 @@ function LatticePanelInner({
     const step = t1Path[t1Path.length - 1];
     const prevPos = step?.from ?? null;
     const fromDec = tryDecodeBoard(prevPos);
+    const stepReset =
+      !!fromDec &&
+      !!t1Decoded &&
+      t1Decoded.winner === 0 &&
+      (fromDec.scores[0] !== t1Decoded.scores[0] || fromDec.scores[1] !== t1Decoded.scores[1]);
     const diff =
-      fromDec && t1Decoded && step?.full
+      fromDec && t1Decoded && step?.full && !stepReset
         ? diffPositions(fromDec, t1Decoded, marksOf(step.full, fromDec.n))
         : null;
     return {
       pos: t1.board,
-      prevPos,
-      label: step?.full,
+      prevPos: stepReset ? null : prevPos,
+      label: stepReset ? undefined : step?.full,
       hl: undefined,
-      badge: `Turn ${t1.turn} start`,
+      badge: t1.post_reset_same_turn ? `Turn ${t1.turn} post-reset` : `Turn ${t1.turn} start`,
       caption: step?.full ? `After ${step.full}` : `${SIDE_NAME[t1.side]} to move`,
       isPinned: false,
-      breakdownLabels: step?.full ?? null,
-      breakdownBase: fromDec,
+      breakdownLabels: stepReset ? null : (step?.full ?? null),
+      breakdownBase: stepReset ? null : fromDec,
       breakdownDiff: diff,
     };
   }, [

@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use playground_core::sampled_mcts::{drive, search, Search, TreeNode};
-use playground_core::{Game, SearchOutcome, SolverBudget};
+use playground_core::{Game, Outcome, SearchOutcome, SolverBudget};
 
 use crate::game::{Minions, MinionsMove, MinionsState};
 use crate::sampler::{MinionsModel, SamplerConfig};
@@ -1069,8 +1069,11 @@ fn turn_from_moves(
         .iter()
         .map(|b| Minions::decode_move(b))
         .collect::<anyhow::Result<Vec<MinionsMove>>>()?;
+    let start_post_reset = from.post_reset_same_turn;
     let in_turn = |s: &MinionsState| {
-        s.side == from.side && Minions::outcome(s) == playground_core::Outcome::InProgress
+        s.side == from.side
+            && Minions::outcome(s) == Outcome::InProgress
+            && (start_post_reset || !s.post_reset_same_turn)
     };
     let mut cur = from.clone();
     for (i, mv) in played.iter().enumerate() {

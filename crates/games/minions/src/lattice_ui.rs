@@ -77,13 +77,15 @@ use crate::lattice::{Key, Kind, LNode, Lattice, LatticeEval, NONE};
 #[cfg(test)]
 use crate::lattice_ort::OrtLatticeEval;
 #[cfg(test)]
-use crate::map::idx;
+use crate::map::{idx, NUM_CELLS};
 use crate::map::{cell_name, cell_x, cell_y, rot, N};
 use crate::steps::{turn_actions, Stage, StepState};
 use crate::stepsp::LatticePlay;
 #[cfg(test)]
-use crate::tier1::{ORIGIN_BURST, ORIGIN_MUTANT, ORIGIN_REUSE};
-use crate::tier1::{origin_str, T1Params, Tier1};
+use crate::tier1::{
+    ORIGIN_BURST, ORIGIN_MUTANT, ORIGIN_RESIGN, ORIGIN_RESET_LETHAL, ORIGIN_REUSE,
+};
+use crate::tier1::{edge_v, origin_str, SpecialTurn, T1Node, T1Params, Tier1};
 use crate::tree_save::{board_of, hex, unhex};
 use crate::units::Unit;
 use playground_core::Game;
@@ -559,7 +561,7 @@ pub fn plan(
     let c = s
         .chosen
         .ok_or_else(|| anyhow::anyhow!("no turn found\n{}", real.render()))?;
-    let actions = crate::steps::turn_actions(real, t.nodes[c as usize].state.done())?;
+    let actions = node_turn_actions(real, &t.nodes[c as usize])?;
     Ok((actions, 2.0 * t.root_value() - 1.0))
 }
 
@@ -576,10 +578,10 @@ fn live_json(
     let root = &t.nodes[0];
     let pri = t.priors(0);
     let mut kids: Vec<(usize, u32)> = root.children.iter().copied().enumerate().collect();
-    kids.sort_by_key(|&(_, c)| std::cmp::Reverse(t.nodes[c as usize].n));
+    kids.sort_by_key(|&(_, c)| Reverse(t.nodes[c as usize].n));
     let label = |c: u32| {
         let ch = &t.nodes[c as usize];
-        turn_label(&t.nodes[ch.parent as usize].state, &ch.state)
+        turn_label_node(&t.nodes[ch.parent as usize].state, ch)
     };
     let children: Vec<Value> = kids
         .iter()
@@ -590,13 +592,14 @@ fn live_json(
                 "t": c,
                 "label": label(c),
                 "n": ch.n,
-                "q": (ch.n > 0).then(|| 1.0 - ch.q()),
+                "q": (ch.n > 0).then(|| ch.q_for_parent()),
                 "prior": pri.get(i),
                 "found": ch.found,
                 "found_visit": ch.found_visit,
                 "found_at": ch.log.first().map(|e| t.parent_visit_index(c, e.0)),
                 "last_at": ch.log.last().map(|e| t.parent_visit_index(c, e.0)),
                 "origin": origin_str(ch.origin),
+                "same_side": ch.same_side,
             })
         })
         .collect();
@@ -648,24 +651,43 @@ pub(crate) fn board_hex(s: &MinionsState) -> String {
 /// `Zc0→d1`, attacks `d1✕e2`, buys `+Z`, spawns `Z@b1`.
 /// The real position after the complete turn from `from` (a turn start) to
 /// `to`, played out.
+pub(crate) fn node_turn_actions(
+    parent_real: &MinionsState,
+    ch: &T1Node,
+) -> Result<Vec<MinionsMove>> {
+    if let Some(st) = &ch.special_turn {
+        let raw = match st {
+            SpecialTurn::NecroReset(acts) | SpecialTurn::Resign(acts) => acts,
+        };
+        if parent_real.side == 1 {
+            return Ok(raw.iter().map(MinionsMove::rotated).collect());
+        }
+        return Ok(raw.clone());
+    }
+    turn_actions(parent_real, ch.state.done())
+}
+
 pub(crate) fn post_position(from: &StepState, to: &StepState) -> Option<MinionsState> {
     let mut s = from.real_base();
-    for m in &crate::steps::turn_actions(&s, to.done()).ok()? {
+    for m in &turn_actions(&s, to.done()).ok()? {
         s = Minions::apply(&s, m);
     }
     Some(s)
 }
 
-pub(crate) fn turn_label(from: &StepState, to: &StepState) -> String {
-    use crate::map::cell_name;
-    let real = from.real_base();
-    let Ok(actions) = crate::steps::turn_actions(&real, to.done()) else {
-        return "?".to_string();
-    };
-    let letter = |u: crate::units::Unit| u.stats().ch.to_ascii_uppercase();
+pub(crate) fn post_position_node(from: &StepState, ch: &T1Node) -> Option<MinionsState> {
+    let mut s = from.real_base();
+    for m in &node_turn_actions(&s, ch).ok()? {
+        s = Minions::apply(&s, m);
+    }
+    Some(s)
+}
+
+fn format_actions_label(real: &MinionsState, actions: &[MinionsMove]) -> String {
+    let letter = |u: Unit| u.stats().ch.to_ascii_uppercase();
     let mut s = real.clone();
     let mut out = Vec::new();
-    for m in &actions {
+    for m in actions {
         let t = match *m {
             MinionsMove::Move { from, to } => {
                 let u = s.piece_at(from).map_or('?', |(_, u)| letter(u));
@@ -683,6 +705,7 @@ pub(crate) fn turn_label(from: &StepState, to: &StepState) -> String {
             MinionsMove::Buy(u) => format!("+{}", letter(u)),
             MinionsMove::Spawn { unit, at } => format!("{}@{}", letter(unit), cell_name(at)),
             MinionsMove::EndPhase => String::new(),
+            MinionsMove::Resign => "resign".to_string(),
         };
         if !t.is_empty() {
             out.push(t);
@@ -694,6 +717,22 @@ pub(crate) fn turn_label(from: &StepState, to: &StepState) -> String {
     } else {
         out.join("  ")
     }
+}
+
+pub(crate) fn turn_label(from: &StepState, to: &StepState) -> String {
+    let real = from.real_base();
+    let Ok(actions) = turn_actions(&real, to.done()) else {
+        return "?".to_string();
+    };
+    format_actions_label(&real, &actions)
+}
+
+pub(crate) fn turn_label_node(from: &StepState, ch: &T1Node) -> String {
+    let real = from.real_base();
+    let Ok(actions) = node_turn_actions(&real, ch) else {
+        return "?".to_string();
+    };
+    format_actions_label(&real, &actions)
 }
 
 fn summary(s: &Search) -> Value {
@@ -851,18 +890,18 @@ fn t1_curves_from_tier1(t: &Tier1, tn: u32, chosen: Option<u32>) -> Result<Value
                 cn_vec.push(cn);
                 let cq = (cn > 0).then(|| {
                     if cn == ch.n {
-                        1.0 - ch.q()
+                        ch.q_for_parent()
                     } else {
-                        1.0 - cw / f64::from(cn)
+                        edge_v(ch.same_side, cw / f64::from(cn))
                     }
                 });
                 cq_vec.push(cq);
             }
             json!({
                 "t": c,
-                "label": turn_label(&nd.state, &ch.state),
+                "label": turn_label_node(&nd.state, ch),
                 "total_n": ch.n,
-                "final_q": (ch.n > 0).then(|| 1.0 - ch.q()),
+                "final_q": (ch.n > 0).then(|| ch.q_for_parent()),
                 "n": cn_vec,
                 "q": cq_vec,
             })
@@ -900,16 +939,17 @@ fn t1_node(s: &Search, tn: u32, k: u32) -> Result<Value> {
             let ch = &t.nodes[c as usize];
             let (n, w) = t.visits_upto(c, k);
             let at = |g: u32| t.parent_visit_index(c, g);
-            // Children's values are their own mover's: flip for this node's.
-            let sv = lat.and_then(|l| l.nodes[ch.sink as usize].value);
+            let sv = lat
+                .and_then(|l| (ch.sink != NONE).then(|| l.nodes.get(ch.sink as usize)).flatten())
+                .and_then(|sn| sn.value);
             json!({
                 "t": c,
-                "label": turn_label(&nd.state, &ch.state),
+                "label": turn_label_node(&nd.state, ch),
                 "n": n,
                 // (2026-11-10, user) the value the search backs up and selects by (the power mean under bp=p, else
                 // the mean); a snapshot before the search's end (k) has only the mean
-                "q": (n > 0).then(|| if n == ch.n { 1.0 - ch.q() } else { 1.0 - w / f64::from(n) }),
-                "mean": (n > 0).then(|| 1.0 - w / f64::from(n)),
+                "q": (n > 0).then(|| if n == ch.n { ch.q_for_parent() } else { edge_v(ch.same_side, w / f64::from(n)) }),
+                "mean": (n > 0).then(|| edge_v(ch.same_side, w / f64::from(n))),
                 "prior": pri.get(i),
                 "found": ch.found,
                 "found_visit": ch.found_visit,
@@ -919,21 +959,27 @@ fn t1_node(s: &Search, tn: u32, k: u32) -> Result<Value> {
                 "terminal": ch.terminal.is_some() || ch.state.is_terminal(),
                 "expanded": ch.children.iter().any(|&g| found_by(g)),
                 "origin": origin_str(ch.origin),
+                "same_side": ch.same_side,
                 "board": board_hex(&ch.state.real_base()),
             })
         })
         .collect();
     kids.sort_by(|a, b| b["n"].as_u64().cmp(&a["n"].as_u64()));
     let (n, w) = t.visits_upto(tn, k);
+    let rb = nd.state.real_base();
     Ok(json!({
         "t": tn,
         "board_n": N,
         "n": n,
         "q": (n > 0).then(|| if n < nd.n { w / f64::from(n) } else { nd.q() }),
         "mean": (n > 0).then(|| w / f64::from(n)),
-        "side": nd.state.real_base().side,
-        "turn": nd.state.real_base().turn,
-        "board": board_hex(&nd.state.real_base()),
+        "side": rb.side,
+        "turn": rb.turn,
+        "scores": rb.scores,
+        "points_to_win": rb.points_to_win,
+        "spawn_locked": rb.spawn_locked,
+        "post_reset_same_turn": rb.post_reset_same_turn,
+        "board": board_hex(&rb),
         "terminal": nd.terminal,
         "chosen": (tn == 0).then_some(s.chosen).flatten(),
         "lattice": lat.map(|l| json!({
@@ -1104,10 +1150,18 @@ fn move_json(state: &MinionsState, mv: &MinionsMove) -> Value {
             "type": "end_phase",
             "mv_hex": mv_hex,
         }),
+        MinionsMove::Resign => json!({
+            "type": "resign",
+            "mv_hex": mv_hex,
+        }),
     }
 }
 
 fn plan_json(s: &Search) -> Result<Value> {
+    plan_json_with_eval(s, None)
+}
+
+fn plan_json_with_eval(s: &Search, eval_opt: Option<&dyn LatticeEval>) -> Result<Value> {
     let (raw_actions, label, value, candidates) = if let Some(end) = &s.kill {
         let actions = turn_actions(&s.real, end.done())?;
         let label = turn_label(&StepState::begin(&s.real, 0), end);
@@ -1115,9 +1169,58 @@ fn plan_json(s: &Search) -> Result<Value> {
     } else {
         let t = s.t.as_ref().ok_or_else(|| anyhow!("no tier-1 search"))?;
         let c = s.chosen.ok_or_else(|| anyhow!("no turn found"))?;
-        let actions = turn_actions(&s.real, t.nodes[c as usize].state.done())?;
-        let label = turn_label(&t.nodes[0].state, &t.nodes[c as usize].state);
-        let value = f64::from(t.root_value());
+        let ch_pick = &t.nodes[c as usize];
+        let mut actions = node_turn_actions(&s.real, ch_pick)?;
+        let mut label = turn_label_node(&t.nodes[0].state, ch_pick);
+        if ch_pick.same_side {
+            let mut s_fresh = s.real.clone();
+            for mv in &actions {
+                s_fresh = Minions::apply(&s_fresh, mv);
+            }
+            if !Minions::outcome(&s_fresh).is_terminal() && s_fresh.side == s.real.side {
+                let phase_b = if let Some(&c2) = ch_pick.children.iter().max_by(|&&a, &&b| {
+                    let (na, nb) = (&t.nodes[a as usize], &t.nodes[b as usize]);
+                    na.n.cmp(&nb.n)
+                        .then_with(|| na.q_for_parent().total_cmp(&nb.q_for_parent()))
+                }) {
+                    let b_acts = node_turn_actions(&s_fresh, &t.nodes[c2 as usize])?;
+                    let b_lbl = format_actions_label(&s_fresh, &b_acts);
+                    (b_acts, b_lbl)
+                } else if let Some(ev) = eval_opt {
+                    let st_b = StepState::begin(&s_fresh, 0);
+                    let mut tb = Tier1::new(st_b, s.params.clone());
+                    let b_n1 = s.n1.clamp(4, 64);
+                    tb.run_inflight(ev, b_n1, 1)?;
+                    if let Some(c2) = tb.best_child() {
+                        let b_acts = node_turn_actions(&s_fresh, &tb.nodes[c2 as usize])?;
+                        let b_lbl = format_actions_label(&s_fresh, &b_acts);
+                        (b_acts, b_lbl)
+                    } else {
+                        (vec![MinionsMove::EndPhase], "pass".to_string())
+                    }
+                } else if is_configured() {
+                    let b_budget = Budget {
+                        n1: s.n1.clamp(4, 64),
+                        secs: 0.0,
+                        inflight: 1,
+                    };
+                    let sb = search_with(&s_fresh, b_budget, s.params.clone())?;
+                    let sb = sb.lock().unwrap();
+                    if let (Some(tb), Some(c2)) = (sb.t.as_ref(), sb.chosen) {
+                        let b_acts = node_turn_actions(&s_fresh, &tb.nodes[c2 as usize])?;
+                        let b_lbl = format_actions_label(&s_fresh, &b_acts);
+                        (b_acts, b_lbl)
+                    } else {
+                        (vec![MinionsMove::EndPhase], "pass".to_string())
+                    }
+                } else {
+                    (vec![MinionsMove::EndPhase], "pass".to_string())
+                };
+                actions.extend(phase_b.0);
+                label = format!("{label}  |  {}", phase_b.1);
+            }
+        }
+        let value = t.root_value();
         let root = &t.nodes[0];
         let lat = root.lattice.as_ref();
         let pri = t.priors(0);
@@ -1128,20 +1231,22 @@ fn plan_json(s: &Search) -> Result<Value> {
             .take(12)
             .map(|(idx, cid)| {
                 let ch = &t.nodes[cid as usize];
-                let q = (ch.n > 0).then(|| 1.0 - f64::from(ch.q()));
+                let q = (ch.n > 0).then(|| ch.q_for_parent());
                 let sv = lat
-                    .and_then(|l| l.nodes.get(ch.sink as usize))
+                    .and_then(|l| (ch.sink != NONE).then(|| l.nodes.get(ch.sink as usize)).flatten())
                     .and_then(|nd| nd.value);
-                let post = post_position(&root.state, &ch.state).map(|st| board_hex(&st));
+                let post = post_position_node(&root.state, ch).map(|st| board_hex(&st));
                 json!({
                     "t": cid,
-                    "label": turn_label(&root.state, &ch.state),
+                    "label": turn_label_node(&root.state, ch),
                     "n": ch.n,
                     "q": q,
                     "prior": pri.get(idx).copied(),
                     "sv": sv,
                     "terminal": ch.terminal.is_some() || ch.state.is_terminal(),
                     "chosen": s.chosen == Some(cid),
+                    "origin": origin_str(ch.origin),
+                    "same_side": ch.same_side,
                     "board": post,
                 })
             })
@@ -1293,6 +1398,8 @@ fn eval_bid(eval: &dyn LatticeEval, params: &HashMap<String, String>) -> Result<
     );
     ensure!(
         real.turn == 0
+            && real.scores == [0, 0]
+            && !real.post_reset_same_turn
             && real.side == 0
             && real.ply == 0
             && real.phase == PHASE_ATTACK
@@ -1484,10 +1591,14 @@ fn handle(path: &str, q: &HashMap<String, String>) -> Result<Value> {
             let moves: Vec<Value> = if terminal {
                 Vec::new()
             } else {
-                Minions::legal_moves(&real)
+                let mut ms: Vec<Value> = Minions::legal_moves(&real)
                     .iter()
                     .map(|mv| move_json(&real, mv))
-                    .collect()
+                    .collect();
+                if !real.post_reset_same_turn {
+                    ms.push(move_json(&real, &MinionsMove::Resign));
+                }
+                ms
             };
             Ok(json!({
                 "board_n": N,
@@ -2646,5 +2757,115 @@ mod tests {
             cheap: None,
         });
         serve_http(&addr).expect("serve_http failed");
+    }
+
+    #[test]
+    fn legal_endpoint_appends_resign_and_blocks_in_phase_b() {
+        let mut s = MinionsState::default().with_points_to_win(2);
+        let q = HashMap::from([("state".to_string(), board_hex(&s))]);
+        let res = handle("/legal", &q).expect("/legal ok");
+        let moves = res["moves"].as_array().expect("moves array");
+        assert!(
+            moves
+                .iter()
+                .any(|m| m["type"] == "resign" && m["mv_hex"] == "06"),
+            "expected resign move in /legal"
+        );
+
+        // In Phase B (`post_reset_same_turn == true`), Resign must be omitted.
+        s.post_reset_same_turn = true;
+        let q_b = HashMap::from([("state".to_string(), board_hex(&s))]);
+        let res_b = handle("/legal", &q_b).expect("/legal phase B ok");
+        let moves_b = res_b["moves"].as_array().expect("moves array");
+        assert!(
+            !moves_b.iter().any(|m| m["type"] == "resign"),
+            "resign must not appear in /legal during Phase B"
+        );
+    }
+
+    #[test]
+    fn plan_json_stitches_phase_a_and_phase_b_and_t1_node_handles_synthetic() {
+        let mut real = MinionsState::default().with_points_to_win(2);
+        real.cells = [0; NUM_CELLS];
+        real.pstate = [0; NUM_CELLS];
+        real.turn = 2;
+        real.spawn_locked = false;
+        real.money = [6, 6];
+        let enc = |sd: u8, u: Unit| 1 + u as u8 + 6 * sd;
+        real.cells[idx(0, 0) as usize] = enc(0, Unit::Necromancer);
+        real.cells[idx(3, 3) as usize] = enc(1, Unit::Necromancer);
+        real.cells[idx(3, 2) as usize] = enc(0, Unit::Skeleton);
+        real.cells[idx(2, 3) as usize] = enc(0, Unit::Serpent);
+
+        let st = StepState::begin(&real, 0);
+        let mut p = T1Params::default();
+        p.pw_c = 8.0;
+        p.pw_alpha = 0.5;
+        let mut t = Tier1::new(st, p.clone());
+        t.run_inflight(&DummyEval, 16, 2).expect("tier1 run");
+
+        let reset_cid = t.nodes[0]
+            .children
+            .iter()
+            .copied()
+            .find(|&c| t.nodes[c as usize].origin == ORIGIN_RESET_LETHAL)
+            .expect("ORIGIN_RESET_LETHAL child present");
+        let resign_cid = t.nodes[0]
+            .children
+            .iter()
+            .copied()
+            .find(|&c| t.nodes[c as usize].origin == ORIGIN_RESIGN)
+            .expect("ORIGIN_RESIGN child present");
+
+        let search = Search {
+            id: 999,
+            n1: 16,
+            ms: 1,
+            real: real.clone(),
+            t: Some(t),
+            params: p,
+            chosen: Some(reset_cid),
+            kill: None,
+            deep: None,
+            refuted_dead: Mutex::new(HashMap::new()),
+        };
+
+        // 1. t1_node renders synthetic children and exposes multi-point fields without panic.
+        let node_v = t1_node(&search, 0, u32::MAX).expect("t1_node");
+        assert_eq!(node_v["scores"], json!([0, 0]));
+        assert_eq!(node_v["points_to_win"], json!(2));
+        assert_eq!(node_v["spawn_locked"], json!(false));
+        assert_eq!(node_v["post_reset_same_turn"], json!(false));
+        let kids = node_v["children"].as_array().expect("kids");
+        let reset_k = kids
+            .iter()
+            .find(|k| k["t"] == json!(reset_cid))
+            .expect("reset kid");
+        assert_eq!(reset_k["origin"], json!("reset_lethal"));
+        assert_eq!(reset_k["same_side"], json!(true));
+        let resign_k = kids
+            .iter()
+            .find(|k| k["t"] == json!(resign_cid))
+            .expect("resign kid");
+        assert_eq!(resign_k["origin"], json!("resign"));
+        assert_eq!(resign_k["same_side"], json!(false));
+
+        // 2. plan_json_with_eval stitches Phase A + Phase B into a complete turn ending at side 1!
+        let plan_v = plan_json_with_eval(&search, Some(&DummyEval)).expect("plan_json stitched");
+        assert_eq!(plan_v["post_side"], json!(1));
+        assert_eq!(plan_v["post_turn"], json!(real.turn + 1));
+        let actions = plan_v["actions"].as_array().expect("actions");
+        assert!(actions.len() >= 3, "expected Phase A + Phase B actions");
+        let mut cur = real;
+        for a in actions {
+            let mv_bytes = unhex(a["mv_hex"].as_str().unwrap()).unwrap();
+            let mv = Minions::decode_move(&mv_bytes).unwrap();
+            assert!(Minions::is_legal(&cur, &mv), "illegal stitched move {mv}");
+            cur = Minions::apply(&cur, &mv);
+        }
+        assert_eq!(cur.side, 1);
+        assert_eq!(cur.scores, [1, 0]);
+        assert!(!cur.post_reset_same_turn);
+        assert!(!cur.spawn_locked);
     }
 }

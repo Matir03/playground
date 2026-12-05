@@ -16,8 +16,7 @@
  */
 
 import { memo, useLayoutEffect, useRef } from "react";
-import type { GameState } from "../../gen/playground/game/game_pb";
-import { type HNode, type History, isBoundary, moveLabel, node, tipOf } from "./history";
+import { type HNode, type History, type TurnInfo, isBoundary, moveLabel, node, tipOf } from "./history";
 
 export interface LiveTurnDraft {
   turn: number;
@@ -38,7 +37,7 @@ export interface OpeningChip {
 export interface MoveListProps {
   hist: History;
   /** Turn number and side to move for a position; the caller owns decoding. */
-  info: (s: GameState) => { turn: number; side: number };
+  info: TurnInfo;
   onGoto: (id: number) => void;
   onPromote: (id: number) => void;
   onDrop: (id: number) => void;
@@ -82,6 +81,8 @@ const CHIP: React.CSSProperties = {
 interface Block {
   turn: number;
   side: number;
+  /** True when this block is Phase B (fresh post-reset board within the same turn). */
+  postReset: boolean;
   nodes: HNode[];
   /** Starts partway through a turn: a variation that shares the turn's first
    *  actions with the line it branched from. */
@@ -105,8 +106,14 @@ function blocksFrom(hist: History, startId: number, info: MoveListProps["info"],
     else {
       // Labelled by the position the turn was played *from*: it belongs to
       // the side that was to move before it, not the side to move after.
-      const { turn, side } = info(cur.state);
-      out.push({ turn, side, nodes: [child], partial: !isBoundary(hist, cur.id, info) });
+      const { turn, side, postResetSameTurn } = info(cur.state);
+      out.push({
+        turn,
+        side,
+        postReset: !!postResetSameTurn,
+        nodes: [child],
+        partial: !isBoundary(hist, cur.id, info),
+      });
     }
     cur = child;
     next = cur.children[0];
@@ -170,9 +177,10 @@ function Line({
                 textAlign: "right",
                 whiteSpace: "nowrap",
               }}
-              title={`Turn ${b.turn}`}
+              title={b.postReset ? `Turn ${b.turn} (post-reset continuation)` : `Turn ${b.turn}`}
             >
-              T{b.turn}{" "}
+              T{b.turn}
+              {b.postReset ? "↺" : ""}{" "}
               <span style={{ color: p.sideFill[b.side], fontWeight: 700 }}>●</span>
             </span>
             <button

@@ -1292,7 +1292,7 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
   const reinforcementsLayer = useMemo(() => {
     if (!showReinforcements) return null;
     const isLive = variant === "live";
-    const isTurn0 = d.turn === 0;
+    const isSpawnLocked = d.spawnLocked;
     const layout = computeCornerReinforcementsLayout(spec, flipped, d.reinforcements);
     const { metrics, corners } = layout;
     const badgeH = d.n === 10 ? 11.5 : 8.5;
@@ -1305,7 +1305,7 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
           const isEmpty = chips.length === 0;
           if (!isLive && isEmpty) return null;
           const isActiveSide = d.winner === 0 && side === d.side;
-          const headerText = `${SIDE_NAME[side]} · Reinforcements${isLive && isActiveSide && isTurn0 ? " · t0" : ""}`;
+          const headerText = `${SIDE_NAME[side]} · Reinforcements${isLive && isActiveSide && isSpawnLocked ? " · opener" : ""}`;
           const headerOpacity = isEmpty ? 0.48 : isActiveSide ? 0.92 : 0.72;
 
           return (
@@ -1359,7 +1359,7 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
                     ? "rgba(124,252,154,0.18)"
                     : canSpawnChip
                       ? "rgba(22,27,36,0.92)"
-                      : isLive && isActiveSide && isTurn0
+                      : isLive && isActiveSide && isSpawnLocked
                         ? "rgba(22,27,36,0.82)"
                         : "rgba(22,27,36,0.78)";
                   const chipStroke = isSelected
@@ -1368,17 +1368,17 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
                       ? side === 0
                         ? "rgba(234,179,8,0.62)"
                         : "rgba(59,130,246,0.68)"
-                      : isLive && isActiveSide && isTurn0
+                      : isLive && isActiveSide && isSpawnLocked
                         ? side === 0
                           ? "rgba(234,179,8,0.34)"
                           : "rgba(59,130,246,0.38)"
                         : "rgba(148,163,184,0.32)";
                   const chipStrokeWidth = isSelected ? 2 : canSpawnChip ? 1.15 : 0.9;
-                  const chipOpacity = isSelected || canSpawnChip ? 1 : isLive && isActiveSide && isTurn0 ? 0.72 : 0.82;
+                  const chipOpacity = isSelected || canSpawnChip ? 1 : isLive && isActiveSide && isSpawnLocked ? 0.72 : 0.82;
                   const cursor =
                     isSelected || canSpawnChip
                       ? "grab"
-                      : isLive && isActiveSide && isTurn0
+                      : isLive && isActiveSide && isSpawnLocked
                         ? canUnbuyChip
                           ? "context-menu"
                           : "default"
@@ -1390,8 +1390,8 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
                     ? `${SIDE_NAME[side]} ${def.name} ×${held} — click to select or drag onto a green spawn hex${canUnbuyChip ? ` · right-click to unbuy (${stagedBuys} staged)` : ""}`
                     : canUnbuyChip
                       ? `${SIDE_NAME[side]} ${def.name} ×${held} — right-click to unbuy (${stagedBuys} staged)`
-                      : isLive && isActiveSide && isTurn0
-                        ? `${SIDE_NAME[side]} ${def.name} ×${held} (spawning unlocks on turn 1)`
+                      : isLive && isActiveSide && isSpawnLocked
+                        ? `${SIDE_NAME[side]} ${def.name} ×${held} (spawning locked on opener turn)`
                         : `${SIDE_NAME[side]} ${def.name} ×${held} in reinforcements`;
 
                   const stagedLabel = stagedBuys > 0 ? `+${stagedBuys}` : "";

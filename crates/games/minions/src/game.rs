@@ -49,12 +49,15 @@
 //! played out — the full game has no draws, but two passive players can shuffle
 //! forever, and self-play needs a bound.
 
-use anyhow::{bail, Result};
+use std::cmp::Ordering;
+use std::sync::OnceLock;
+
+use anyhow::{anyhow, bail, Result};
 use playground_core::{Game, Outcome, Player, SearchOutcome, Solver};
 
 use crate::bitboard::{bit, cells, dilate, has, reachable, Bb, FULL};
 use crate::map::{
-    self, cell_name, dist, rot, rot_bb, DEFAULT_GRAVEYARD_BB, NECRO_START, NUM_CELLS,
+    self, cell_name, dist, rot, rot_bb, start_zombies, DEFAULT_GRAVEYARD_BB, NECRO_START, NUM_CELLS,
 };
 #[cfg(test)]
 use crate::map::{NEIGHBORS, NO_CELL};
@@ -197,15 +200,87 @@ pub fn game_score(state: &MinionsState, side: u8) -> f32 {
 }
 
 pub fn adjudicate(state: &MinionsState) -> u8 {
+    match state.scores[0].cmp(&state.scores[1]) {
+        Ordering::Greater => return 1,
+        Ordering::Less => return 2,
+        Ordering::Equal => {}
+    }
     // The balance at the end of the final turn (the newest history entry),
     // since 2026-10-11 (user): the 6-turn mean it replaced depended on a
     // history the nets never see in their input.
     let total = i32::from(state.nw_hist[ADJ_WINDOW - 1]);
     match total.cmp(&0) {
-        std::cmp::Ordering::Greater => 1, // first wins
-        std::cmp::Ordering::Less => 2,    // second wins
-        std::cmp::Ordering::Equal => 3,   // draw
+        Ordering::Greater => 1, // first wins
+        Ordering::Less => 2,    // second wins
+        Ordering::Equal => 3,   // draw
     }
+}
+
+/// Opener's fresh-board win probability used by the affine [`match_equity`] wrapper.
+const MATCH_EQUITY_OPENER_F: f64 = 0.5;
+const MATCH_EQUITY_MAX_PTW: usize = 16;
+
+fn fresh_match_table() -> &'static [[f64; MATCH_EQUITY_MAX_PTW + 1]; MATCH_EQUITY_MAX_PTW + 1] {
+    static TABLE: OnceLock<[[f64; MATCH_EQUITY_MAX_PTW + 1]; MATCH_EQUITY_MAX_PTW + 1]> =
+        OnceLock::new();
+    TABLE.get_or_init(|| {
+        let f = MATCH_EQUITY_OPENER_F;
+        let mut t = [[0.0f64; MATCH_EQUITY_MAX_PTW + 1]; MATCH_EQUITY_MAX_PTW + 1];
+        for y in 1..=MATCH_EQUITY_MAX_PTW {
+            t[0][y] = 1.0;
+        }
+        for sum in 2..=(2 * MATCH_EQUITY_MAX_PTW) {
+            let x_lo = sum.saturating_sub(MATCH_EQUITY_MAX_PTW).max(1);
+            let x_hi = (sum - 1).min(MATCH_EQUITY_MAX_PTW);
+            for x in x_lo..=x_hi {
+                let y = sum - x;
+                let a = t[x - 1][y];
+                let b = 1.0 - t[y - 1][x];
+                t[x][y] = f * a + (1.0 - f) * b;
+            }
+        }
+        t
+    })
+}
+
+/// Map a single-board win probability `board_p` (in the mover's POV) to match-win equity
+/// for `scores = [mover_score, opp_score]` and `points_to_win`.
+///
+/// Exact bit-for-bit identity (`board_p`) when `points_to_win <= 1`.
+#[inline]
+pub fn match_equity(scores: [u8; 2], points_to_win: u8, board_p: f64) -> f64 {
+    if points_to_win <= 1 {
+        return board_p;
+    }
+    let x = points_to_win.saturating_sub(scores[0]);
+    let y = points_to_win.saturating_sub(scores[1]);
+    if x == 0 {
+        return 1.0;
+    }
+    if y == 0 {
+        return 0.0;
+    }
+    let tbl = fresh_match_table();
+    let xc = usize::from(x).min(MATCH_EQUITY_MAX_PTW);
+    let yc = usize::from(y).min(MATCH_EQUITY_MAX_PTW);
+    let a = if xc == 1 { 1.0 } else { tbl[xc - 1][yc] };
+    let b = if yc == 1 { 0.0 } else { 1.0 - tbl[yc - 1][xc] };
+    b + (a - b) * board_p
+}
+
+/// Convenience wrapper for [`match_equity`] taking a [`MinionsState`] (canonical or real)
+/// and a mover-POV single-board probability `board_p`.
+#[inline]
+pub fn match_equity_state(state: &MinionsState, board_p: f32) -> f32 {
+    if state.points_to_win <= 1 {
+        return board_p;
+    }
+    let scores = if state.side == 0 {
+        state.scores
+    } else {
+        [state.scores[1], state.scores[0]]
+    };
+    match_equity(scores, state.points_to_win, f64::from(board_p)) as f32
 }
 
 // ── Phases ────────────────────────────────────────────────────────────────────
@@ -220,7 +295,7 @@ pub const PHASE_SPAWN: u8 = 1;
 
 pub(crate) const MOVED: u8 = 1 << 0;
 pub(crate) const ATTACKED: u8 = 1 << 1;
-const EXHAUSTED: u8 = 1 << 2;
+pub(crate) const EXHAUSTED: u8 = 1 << 2;
 const DAMAGE_SHIFT: u8 = 3;
 const DAMAGE_MASK: u8 = 0b111 << DAMAGE_SHIFT;
 
@@ -332,6 +407,14 @@ pub struct MinionsState {
     /// Adjudication turn cap (`0` = no turn cap / unlimited; `> 0` = adjudicate when
     /// `winner == 0 && turn >= turn_cap`; default [`MAX_TURNS`]).
     pub turn_cap: u16,
+    /// Board points scored so far by each side (`[0, 0]` initially).
+    pub scores: [u8; 2],
+    /// Board points required to win the match (`>= 1`, default `1`).
+    pub points_to_win: u8,
+    /// True when the active side is the opener of a fresh board and cannot spawn this turn.
+    pub spawn_locked: bool,
+    /// True during Phase B of a mid-turn Necromancer-kill board reset (blocks `Resign` until `end_turn`).
+    pub post_reset_same_turn: bool,
 }
 
 impl MinionsState {
@@ -356,6 +439,31 @@ impl MinionsState {
     pub fn with_turn_cap(mut self, turn_cap: u16) -> Self {
         self.turn_cap = turn_cap;
         self
+    }
+
+    /// Return a copy of `self` with an explicit `points_to_win` (clamped to `>= 1`).
+    #[inline]
+    pub fn with_points_to_win(mut self, points_to_win: u8) -> Self {
+        self.points_to_win = points_to_win.max(1);
+        self
+    }
+
+    /// Reset the board to the fresh opening piece layout and starting reinforcements,
+    /// preserving money, terrain, turn cap, scores, and `points_to_win`.
+    pub fn reset_board(&mut self, opener: u8, same_turn: bool) {
+        self.cells = [0; NUM_CELLS];
+        for side in 0..2usize {
+            self.cells[NECRO_START[side] as usize] = encode_cell(side as u8, Unit::Necromancer);
+            for z in start_zombies(side) {
+                self.cells[z as usize] = encode_cell(side as u8, Unit::Zombie);
+            }
+        }
+        self.pstate = [0; NUM_CELLS];
+        self.reinforcements = [START_REINFORCEMENTS; 2];
+        self.side = opener;
+        self.phase = PHASE_ATTACK;
+        self.spawn_locked = true;
+        self.post_reset_same_turn = same_turn;
     }
 
     /// Virtual 30-scale turn counter (`0..=MAX_TURNS`) derived from `turns_left()`.
@@ -413,7 +521,22 @@ impl MinionsState {
         out[LEGACY_STATE_BYTES..LEGACY_STATE_BYTES + 16]
             .copy_from_slice(&self.graveyards.to_le_bytes());
         out[LEGACY_STATE_BYTES + 16..STATE_BYTES_V2].copy_from_slice(&self.water.to_le_bytes());
-        out[STATE_BYTES_V2..STATE_BYTES].copy_from_slice(&self.turn_cap.to_le_bytes());
+        out[STATE_BYTES_V2..STATE_BYTES_V3].copy_from_slice(&self.turn_cap.to_le_bytes());
+        let flags = (if self.spawn_locked {
+            FLAG_SPAWN_LOCKED
+        } else {
+            0
+        }) | (if self.post_reset_same_turn {
+            FLAG_POST_RESET_SAME_TURN
+        } else {
+            0
+        });
+        out[STATE_BYTES_V3..STATE_BYTES].copy_from_slice(&[
+            self.scores[0],
+            self.scores[1],
+            self.points_to_win,
+            flags,
+        ]);
     }
 
     fn hash_legacy(
@@ -421,6 +544,11 @@ impl MinionsState {
         graveyards: Bb,
         water: Bb,
         turn_cap: u16,
+        turn: u16,
+        scores: [u8; 2],
+        points_to_win: u8,
+        spawn_locked: bool,
+        post_reset_same_turn: bool,
     ) -> u128 {
         let fmix = |mut k: u64| {
             k ^= k >> 33;
@@ -452,7 +580,29 @@ impl MinionsState {
             }
         }
         if turn_cap != MAX_TURNS {
-            let w = u64::from(turn_cap) ^ ((STATE_BYTES as u64) << 32);
+            let w = u64::from(turn_cap) ^ ((STATE_BYTES_V3 as u64) << 32);
+            a = (a ^ w).wrapping_mul(0x87c37b91114253d5).rotate_left(31);
+            b = (b ^ w.rotate_left(29))
+                .wrapping_mul(0x4cf5ad432745937f)
+                .rotate_left(27);
+        }
+        if scores != [0, 0]
+            || points_to_win != 1
+            || spawn_locked != (turn == 0)
+            || post_reset_same_turn
+        {
+            let flags = (if spawn_locked { FLAG_SPAWN_LOCKED } else { 0 })
+                | (if post_reset_same_turn {
+                    FLAG_POST_RESET_SAME_TURN
+                } else {
+                    0
+                });
+            let w = u64::from(u32::from_le_bytes([
+                scores[0],
+                scores[1],
+                points_to_win,
+                flags,
+            ])) ^ ((STATE_BYTES as u64) << 32);
             a = (a ^ w).wrapping_mul(0x87c37b91114253d5).rotate_left(31);
             b = (b ^ w.rotate_left(29))
                 .wrapping_mul(0x4cf5ad432745937f)
@@ -470,7 +620,17 @@ impl MinionsState {
     pub fn key(&self) -> u128 {
         let mut buf = [0u8; LEGACY_STATE_WORDS * 8];
         self.encode_legacy_into(&mut buf);
-        Self::hash_legacy(&buf, self.graveyards, self.water, self.turn_cap)
+        Self::hash_legacy(
+            &buf,
+            self.graveyards,
+            self.water,
+            self.turn_cap,
+            self.turn,
+            self.scores,
+            self.points_to_win,
+            self.spawn_locked,
+            self.post_reset_same_turn,
+        )
     }
 
     /// Position-only 128-bit hash ignoring `ply` (atomic action count within a turn),
@@ -479,7 +639,17 @@ impl MinionsState {
         let mut buf = [0u8; LEGACY_STATE_WORDS * 8];
         self.encode_legacy_into(&mut buf);
         buf[PLY_OFFSET..PLY_OFFSET + 4].fill(0);
-        Self::hash_legacy(&buf, self.graveyards, self.water, self.turn_cap)
+        Self::hash_legacy(
+            &buf,
+            self.graveyards,
+            self.water,
+            self.turn_cap,
+            self.turn,
+            self.scores,
+            self.points_to_win,
+            self.spawn_locked,
+            self.post_reset_same_turn,
+        )
     }
 
     /// Position equality ignoring `ply`.
@@ -496,6 +666,10 @@ impl MinionsState {
             && self.graveyards == other.graveyards
             && self.water == other.water
             && self.turn_cap == other.turn_cap
+            && self.scores == other.scores
+            && self.points_to_win == other.points_to_win
+            && self.spawn_locked == other.spawn_locked
+            && self.post_reset_same_turn == other.post_reset_same_turn
     }
 
     pub fn canonical(&self) -> Self {
@@ -538,6 +712,7 @@ impl MinionsState {
         };
         out.graveyards = rot_bb(self.graveyards);
         out.water = rot_bb(self.water);
+        out.scores.swap(0, 1);
         out
     }
 
@@ -597,7 +772,7 @@ impl Default for MinionsState {
         let mut cells = [0u8; NUM_CELLS];
         for side in 0..2usize {
             cells[NECRO_START[side] as usize] = encode_cell(side as u8, Unit::Necromancer);
-            for z in map::start_zombies(side) {
+            for z in start_zombies(side) {
                 cells[z as usize] = encode_cell(side as u8, Unit::Zombie);
             }
         }
@@ -615,6 +790,10 @@ impl Default for MinionsState {
             graveyards: DEFAULT_GRAVEYARD_BB,
             water: 0,
             turn_cap: MAX_TURNS,
+            scores: [0, 0],
+            points_to_win: 1,
+            spawn_locked: true,
+            post_reset_same_turn: false,
         };
         me.prime_nw_hist();
         me
@@ -1007,9 +1186,13 @@ pub enum MinionsMove {
     Buy(Unit),
     /// Spawn phase: place a reinforcement next to one of your spawners.
     Spawn { unit: Unit, at: u8 },
-    /// Close the current phase: attack → spawn, spawn → end of turn. On the
-    /// first player's opening turn there is no spawn phase, so this ends it.
+    /// Close the current phase: attack → spawn, spawn → end of turn. On a
+    /// spawn-locked opening turn there is no spawn phase, so this ends it.
     EndPhase,
+    /// Resign the current board: collect graveyard income, award a board point
+    /// to the opponent, and either end the match or reset the board with the
+    /// opponent opening.
+    Resign,
 }
 
 impl MinionsMove {
@@ -1069,6 +1252,7 @@ impl MinionsMove {
             MinionsMove::Spawn { unit, at } => MinionsMove::Spawn { unit, at: r(at) },
             MinionsMove::Buy(u) => MinionsMove::Buy(u),
             MinionsMove::EndPhase => MinionsMove::EndPhase,
+            MinionsMove::Resign => MinionsMove::Resign,
         }
     }
 }
@@ -1094,6 +1278,7 @@ impl std::fmt::Display for MinionsMove {
                 write!(f, "spawn {} {}", unit.stats().name, cell_name(*at))
             }
             MinionsMove::EndPhase => write!(f, "end"),
+            MinionsMove::Resign => write!(f, "resign"),
         }
     }
 }
@@ -1139,25 +1324,35 @@ impl Minions {
                 .expect("necromancers are persistent");
             state.reinforcements[def_side as usize][slot] += 1;
         } else if def_stats.necromancer {
-            // Killing the necromancer takes the board, and the board is the game.
-            state.winner = att_side + 1;
+            state.scores[att_side as usize] = state.scores[att_side as usize].saturating_add(1);
+            if state.scores[att_side as usize] >= state.points_to_win {
+                state.winner = att_side + 1;
+            } else {
+                state.reset_board(att_side, true);
+            }
         } else {
             state.money[def_side as usize] += def_stats.rebate;
         }
     }
 
     /// End-of-turn sequence: clear per-turn piece state, collect income, check
-    /// the graveyard-control loss, then hand over. Mirrors `Board::end_turn`.
+    /// the graveyard-control win/reset, then hand over. Mirrors `Board::end_turn`.
     fn end_turn(state: &mut MinionsState) {
-        for i in 0..NUM_CELLS {
-            state.pstate[i] = 0;
-        }
+        state.pstate = [0; NUM_CELLS];
 
-        let side = state.side as usize;
-        state.money[side] += state.graveyards_held(state.side) as u16 + BASE_INCOME;
+        let side = state.side;
+        let opp = 1 - side;
+        state.spawn_locked = false;
+        state.post_reset_same_turn = false;
+        state.money[side as usize] += state.graveyards_held(side) as u16 + BASE_INCOME;
 
-        if state.winner == 0 && state.graveyards_held(1 - state.side) >= GRAVEYARDS_TO_WIN {
-            state.winner = (1 - state.side) + 1;
+        if state.winner == 0 && state.graveyards_held(opp) >= GRAVEYARDS_TO_WIN {
+            state.scores[opp as usize] = state.scores[opp as usize].saturating_add(1);
+            if state.scores[opp as usize] >= state.points_to_win {
+                state.winner = opp + 1;
+            } else {
+                state.reset_board(opp, false);
+            }
         }
 
         // Record this turn's balance before the cap is tested, so the window
@@ -1171,7 +1366,38 @@ impl Minions {
             state.winner = adjudicate(state);
         }
 
-        state.side = 1 - state.side;
+        state.side = opp;
+        state.phase = PHASE_ATTACK;
+    }
+
+    /// Resign the current board: collect active side's income, award opponent a
+    /// board point, and either finish the match or reset the board with opponent opening.
+    fn resign_board(state: &mut MinionsState) {
+        state.pstate = [0; NUM_CELLS];
+
+        let side = state.side;
+        let opp = 1 - side;
+        state.spawn_locked = false;
+        state.post_reset_same_turn = false;
+        state.money[side as usize] += state.graveyards_held(side) as u16 + BASE_INCOME;
+
+        state.scores[opp as usize] = state.scores[opp as usize].saturating_add(1);
+        if state.scores[opp as usize] >= state.points_to_win {
+            state.winner = opp + 1;
+        } else {
+            state.reset_board(opp, false);
+        }
+
+        let diff = net_worth(state, 0) as i32 - net_worth(state, 1) as i32;
+        state.nw_hist.rotate_left(1);
+        state.nw_hist[ADJ_WINDOW - 1] = diff.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+
+        state.turn += 1;
+        if state.winner == 0 && state.at_turn_cap() {
+            state.winner = adjudicate(state);
+        }
+
+        state.side = opp;
         state.phase = PHASE_ATTACK;
     }
 }
@@ -1240,7 +1466,7 @@ impl Game for Minions {
                 }
             }
             state.push_short_cycles(&mut out);
-        } else if state.turn > 0 {
+        } else if !state.spawn_locked {
             let all_spawn = state.spawn_bb(side);
             if all_spawn != 0 {
                 for unit in BUYABLE {
@@ -1283,6 +1509,9 @@ impl Game for Minions {
                     && state.phase == PHASE_ATTACK
                     && state.cycle_ok(mv.cycle_cells())
             }
+            MinionsMove::Resign => {
+                !Self::outcome(state).is_terminal() && !state.post_reset_same_turn
+            }
             _ => Self::legal_moves(state).contains(mv),
         }
     }
@@ -1323,13 +1552,14 @@ impl Game for Minions {
                 next.pstate[at as usize] = EXHAUSTED;
             }
             MinionsMove::EndPhase => {
-                // Turn 0 — the first player's opening — has no spawn phase.
-                if next.phase == PHASE_ATTACK && next.turn > 0 {
+                // Spawn-locked opening turns have no spawn phase.
+                if next.phase == PHASE_ATTACK && !next.spawn_locked {
                     next.phase = PHASE_SPAWN;
                 } else {
                     Self::end_turn(&mut next);
                 }
             }
+            MinionsMove::Resign => Self::resign_board(&mut next),
         }
         next.ply += 1;
         next
@@ -1399,12 +1629,13 @@ impl Game for Minions {
     }
 
     fn decode_state(bytes: &[u8]) -> Result<Self::State> {
-        let (has_map, has_turn_cap) = match bytes.len() {
-            LEGACY_STATE_BYTES => (false, false),
-            STATE_BYTES_V2 => (true, false),
-            STATE_BYTES => (true, true),
+        let (has_map, has_turn_cap, has_mp) = match bytes.len() {
+            LEGACY_STATE_BYTES => (false, false, false),
+            STATE_BYTES_V2 => (true, false, false),
+            STATE_BYTES_V3 => (true, true, false),
+            STATE_BYTES => (true, true, true),
             got => bail!(
-                "minions state: expected {STATE_BYTES} (or v2 {STATE_BYTES_V2} / legacy {LEGACY_STATE_BYTES}) bytes, got {got}"
+                "minions state: expected {STATE_BYTES} (or v3 {STATE_BYTES_V3} / v2 {STATE_BYTES_V2} / legacy {LEGACY_STATE_BYTES}) bytes, got {got}"
             ),
         };
         let mut s = MinionsState {
@@ -1421,6 +1652,10 @@ impl Game for Minions {
             graveyards: DEFAULT_GRAVEYARD_BB,
             water: 0,
             turn_cap: MAX_TURNS,
+            scores: [0, 0],
+            points_to_win: 1,
+            spawn_locked: false,
+            post_reset_same_turn: false,
         };
         let mut o = 0;
         s.cells.copy_from_slice(&bytes[o..o + NUM_CELLS]);
@@ -1461,6 +1696,26 @@ impl Game for Minions {
         if has_turn_cap {
             s.turn_cap = u16::from_le_bytes([bytes[STATE_BYTES_V2], bytes[STATE_BYTES_V2 + 1]]);
         }
+        if has_mp {
+            s.scores = [bytes[STATE_BYTES_V3], bytes[STATE_BYTES_V3 + 1]];
+            s.points_to_win = bytes[STATE_BYTES_V3 + 2];
+            let flags = bytes[STATE_BYTES_V3 + 3];
+            if flags & !(FLAG_SPAWN_LOCKED | FLAG_POST_RESET_SAME_TURN) != 0 {
+                bail!("minions state: reserved flags bits set ({flags:#04x})");
+            }
+            if s.points_to_win < 1 || s.scores[0] > s.points_to_win || s.scores[1] > s.points_to_win
+            {
+                bail!(
+                    "minions state: invalid scores {:?} for points_to_win {}",
+                    s.scores,
+                    s.points_to_win
+                );
+            }
+            s.spawn_locked = flags & FLAG_SPAWN_LOCKED != 0;
+            s.post_reset_same_turn = flags & FLAG_POST_RESET_SAME_TURN != 0;
+        } else {
+            s.spawn_locked = s.turn == 0;
+        }
 
         for (i, &c) in s.cells.iter().enumerate() {
             if c as usize > 2 * NUM_UNITS {
@@ -1493,11 +1748,12 @@ impl Game for Minions {
             MinionsMove::Buy(u) => vec![2, u as u8],
             MinionsMove::Spawn { unit, at } => vec![3, unit as u8, at],
             MinionsMove::EndPhase => vec![4],
+            MinionsMove::Resign => vec![6],
         }
     }
 
-    fn decode_move(bytes: &[u8]) -> anyhow::Result<Self::Move> {
-        let unit = |b: u8| Unit::from_index(b).ok_or_else(|| anyhow::anyhow!("bad unit index {b}"));
+    fn decode_move(bytes: &[u8]) -> Result<Self::Move> {
+        let unit = |b: u8| Unit::from_index(b).ok_or_else(|| anyhow!("bad unit index {b}"));
         Ok(match *bytes {
             [0, from, to] => MinionsMove::Move { from, to },
             [1, from, to] => MinionsMove::Attack { from, to },
@@ -1507,7 +1763,8 @@ impl Game for Minions {
             [5, ref cells @ ..] if (2..=MAX_CYCLE).contains(&cells.len()) => {
                 MinionsMove::cycle(cells)
             }
-            _ => anyhow::bail!("invalid minions move bytes (len={})", bytes.len()),
+            [6] => MinionsMove::Resign,
+            _ => bail!("invalid minions move bytes (len={})", bytes.len()),
         })
     }
 }
@@ -1530,7 +1787,15 @@ pub const LEGACY_STATE_WORDS: usize = LEGACY_STATE_BYTES.div_ceil(8);
 pub const STATE_BYTES_V2: usize = LEGACY_STATE_BYTES + 32;
 
 /// Wire size of a v3 encoded state: v2 layout plus `turn_cap` (2B u16 LE; `0` = no turn cap).
-pub const STATE_BYTES: usize = STATE_BYTES_V2 + 2;
+pub const STATE_BYTES_V3: usize = STATE_BYTES_V2 + 2;
+
+/// Flags bit in v4 wire suffix: active side is spawn-locked on a fresh board.
+pub const FLAG_SPAWN_LOCKED: u8 = 0x01;
+/// Flags bit in v4 wire suffix: mid-turn post-reset Phase B (`Resign` disabled until `end_turn`).
+pub const FLAG_POST_RESET_SAME_TURN: u8 = 0x02;
+
+/// Wire size of a v4 encoded state: v3 layout plus `[scores[0], scores[1], points_to_win, flags]` (4B).
+pub const STATE_BYTES: usize = STATE_BYTES_V3 + 4;
 
 /// [`STATE_BYTES`] in whole 8-byte words.
 pub const STATE_WORDS: usize = STATE_BYTES.div_ceil(8);
@@ -2741,7 +3006,7 @@ mod rmap_state_tests {
 
     use super::{
         Minions, MinionsMove, MinionsState, LEGACY_STATE_BYTES, MAX_TURNS, PHASE_SPAWN, PLY_OFFSET,
-        STATE_BYTES, STATE_BYTES_V2, STATE_WORDS,
+        STATE_BYTES, STATE_BYTES_V2, STATE_BYTES_V3, STATE_WORDS,
     };
     use crate::bitboard::{bit, cells, has, Bb, FULL};
     use crate::map::{
@@ -2755,47 +3020,55 @@ mod rmap_state_tests {
         {
             assert_eq!(LEGACY_STATE_BYTES, 133);
             assert_eq!(STATE_BYTES_V2, 165);
-            assert_eq!(STATE_BYTES, 167);
-            assert_eq!(STATE_WORDS, 21);
+            assert_eq!(STATE_BYTES_V3, 167);
+            assert_eq!(STATE_BYTES, 171);
+            assert_eq!(STATE_WORDS, 22);
             assert_eq!(PLY_OFFSET, 128);
         }
         #[cfg(feature = "board10")]
         {
             assert_eq!(LEGACY_STATE_BYTES, 235);
             assert_eq!(STATE_BYTES_V2, 267);
-            assert_eq!(STATE_BYTES, 269);
-            assert_eq!(STATE_WORDS, 34);
+            assert_eq!(STATE_BYTES_V3, 269);
+            assert_eq!(STATE_BYTES, 273);
+            assert_eq!(STATE_WORDS, 35);
             assert_eq!(PLY_OFFSET, 230);
         }
 
         let mut base = MinionsState::with_bid(5);
         base.ply = 42;
-        let v3 = Minions::encode_state(&base);
-        assert_eq!(v3.len(), STATE_BYTES);
+        let v4 = Minions::encode_state(&base);
+        assert_eq!(v4.len(), STATE_BYTES);
         assert_eq!(
-            u32::from_le_bytes(v3[PLY_OFFSET..PLY_OFFSET + 4].try_into().unwrap()),
+            u32::from_le_bytes(v4[PLY_OFFSET..PLY_OFFSET + 4].try_into().unwrap()),
             42
         );
         assert_eq!(
-            u16::from_le_bytes(v3[STATE_BYTES_V2..STATE_BYTES].try_into().unwrap()),
+            u16::from_le_bytes(v4[STATE_BYTES_V2..STATE_BYTES_V3].try_into().unwrap()),
             MAX_TURNS
         );
 
-        // Legacy v1 payload is exact prefix of v3 payload; decodes with default map + MAX_TURNS.
-        let legacy = &v3[..LEGACY_STATE_BYTES];
+        // Legacy v1 payload is exact prefix of v4 payload; decodes with default map + MAX_TURNS.
+        let legacy = &v4[..LEGACY_STATE_BYTES];
         let dec_legacy = Minions::decode_state(legacy).expect("legacy decode");
         assert_eq!(dec_legacy, base);
         assert_eq!(dec_legacy.graveyards, DEFAULT_GRAVEYARD_BB);
         assert_eq!(dec_legacy.water, 0);
         assert_eq!(dec_legacy.turn_cap, MAX_TURNS);
-        assert_eq!(Minions::encode_state(&dec_legacy), v3);
+        assert_eq!(Minions::encode_state(&dec_legacy), v4);
 
-        // v2 payload is exact prefix of v3 payload; decodes with map + MAX_TURNS.
-        let v2_prefix = &v3[..STATE_BYTES_V2];
+        // v2 payload is exact prefix of v4 payload; decodes with map + MAX_TURNS.
+        let v2_prefix = &v4[..STATE_BYTES_V2];
         let dec_v2 = Minions::decode_state(v2_prefix).expect("v2 decode");
         assert_eq!(dec_v2, base);
         assert_eq!(dec_v2.turn_cap, MAX_TURNS);
-        assert_eq!(Minions::encode_state(&dec_v2), v3);
+        assert_eq!(Minions::encode_state(&dec_v2), v4);
+
+        // v3 payload is exact prefix of v4 payload; decodes with default scores/ptw/spawn_locked.
+        let v3_prefix = &v4[..STATE_BYTES_V3];
+        let dec_v3 = Minions::decode_state(v3_prefix).expect("v3 decode");
+        assert_eq!(dec_v3, base);
+        assert_eq!(Minions::encode_state(&dec_v3), v4);
 
         // Random map v3 round-trip with explicit turn_cap (0, 30, 40, 50).
         let mut rng = ChaCha8Rng::seed_from_u64(99);
@@ -3063,6 +3336,7 @@ mod water_tests {
         s.pstate.fill(0);
         s.graveyards = 0;
         s.turn = 2;
+        s.spawn_locked = false;
         s.side = 0;
         s.phase = PHASE_ATTACK;
 
@@ -3261,5 +3535,312 @@ mod starting_bid_tests {
         let min_bid = def.with_starting_bid(i16::MIN);
         assert_eq!(min_bid.money, [i16::MIN.unsigned_abs(), 0]);
         assert_eq!(min_bid.nw_hist, [i16::MAX; ADJ_WINDOW]);
+    }
+}
+
+#[cfg(test)]
+mod mp_tests {
+    use playground_core::{Game, Outcome};
+
+    use super::{
+        adjudicate, encode_cell, match_equity, Minions, MinionsMove, MinionsState, ADJ_WINDOW,
+        BASE_INCOME, FLAG_POST_RESET_SAME_TURN, FLAG_SPAWN_LOCKED, GRAVEYARDS_TO_WIN,
+        LEGACY_STATE_BYTES, MAX_TURNS, PHASE_ATTACK, PHASE_SPAWN, START_REINFORCEMENTS,
+        STATE_BYTES, STATE_BYTES_V2, STATE_BYTES_V3,
+    };
+    use crate::bitboard::cells;
+    use crate::map::{idx, NECRO_START, NUM_CELLS};
+    use crate::units::Unit;
+
+    fn empty_state(ptw: u8) -> MinionsState {
+        let mut s = MinionsState::default().with_points_to_win(ptw);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.turn = 2;
+        s.spawn_locked = false;
+        s.post_reset_same_turn = false;
+        s.money = [10, 12];
+        s
+    }
+
+    #[test]
+    fn v4_wire_round_trip_validation_and_v3_hash_parity() {
+        // v3 state with non-default turn_cap must preserve v3 hash tag (`STATE_BYTES_V3`).
+        let s_v3 = MinionsState::with_bid(4).with_turn_cap(0);
+        let enc_v4 = Minions::encode_state(&s_v3);
+        assert_eq!(enc_v4.len(), STATE_BYTES);
+        let dec_v3 = Minions::decode_state(&enc_v4[..STATE_BYTES_V3]).expect("v3 decode");
+        assert_eq!(dec_v3, s_v3);
+        assert_eq!(dec_v3.key(), s_v3.key());
+        assert_eq!(dec_v3.pos_key(), s_v3.pos_key());
+        assert_eq!(dec_v3.scores, [0, 0]);
+        assert_eq!(dec_v3.points_to_win, 1);
+        assert!(dec_v3.spawn_locked);
+        assert!(!dec_v3.post_reset_same_turn);
+
+        // Non-zero turn v1/v2/v3 decodes with spawn_locked = false.
+        let mut t1 = Minions::apply(&MinionsState::default(), &MinionsMove::EndPhase);
+        t1.turn_cap = 40;
+        let enc_t1 = Minions::encode_state(&t1);
+        for len in [LEGACY_STATE_BYTES, STATE_BYTES_V2, STATE_BYTES_V3] {
+            let dec = Minions::decode_state(&enc_t1[..len]).expect("legacy decode");
+            assert!(!dec.spawn_locked);
+            assert!(!dec.post_reset_same_turn);
+            assert_eq!(dec.scores, [0, 0]);
+            assert_eq!(dec.points_to_win, 1);
+        }
+
+        // Full v4 multi-point state round-trip, rotated(), same_position(), and hash sensitivity.
+        let mut mp = MinionsState::default().with_points_to_win(3);
+        mp.scores = [2, 1];
+        mp.turn = 7;
+        mp.spawn_locked = true;
+        mp.post_reset_same_turn = true;
+        let enc = Minions::encode_state(&mp);
+        assert_eq!(enc[STATE_BYTES_V3], 2);
+        assert_eq!(enc[STATE_BYTES_V3 + 1], 1);
+        assert_eq!(enc[STATE_BYTES_V3 + 2], 3);
+        assert_eq!(
+            enc[STATE_BYTES_V3 + 3],
+            FLAG_SPAWN_LOCKED | FLAG_POST_RESET_SAME_TURN
+        );
+        let dec = Minions::decode_state(&enc).expect("v4 decode");
+        assert_eq!(dec, mp);
+        assert!(dec.same_position(&mp));
+        assert_ne!(mp.key(), MinionsState::default().key());
+
+        let rot = mp.rotated();
+        assert_eq!(rot.scores, [1, 2]);
+        assert_eq!(rot.points_to_win, 3);
+        assert!(rot.spawn_locked);
+        assert!(rot.post_reset_same_turn);
+        assert_eq!(rot.rotated(), mp);
+
+        let mut diff_lock = mp.clone();
+        diff_lock.spawn_locked = false;
+        assert!(!mp.same_position(&diff_lock));
+        assert_ne!(mp.key(), diff_lock.key());
+
+        // Validation failures: points_to_win == 0, score > ptw, reserved flags bits set.
+        let mut bad_ptw = enc.clone();
+        bad_ptw[STATE_BYTES_V3 + 2] = 0;
+        assert!(Minions::decode_state(&bad_ptw).is_err());
+
+        let mut bad_score = enc.clone();
+        bad_score[STATE_BYTES_V3] = 4;
+        assert!(Minions::decode_state(&bad_score).is_err());
+
+        let mut bad_flags = enc;
+        bad_flags[STATE_BYTES_V3 + 3] = 0x04;
+        assert!(Minions::decode_state(&bad_flags).is_err());
+    }
+
+    #[test]
+    fn necro_kill_mid_turn_reset_and_match_end() {
+        // Non-match-ending Necro kill (ptw = 2, scores = [0, 0]): resets mid-turn!
+        let mut s = empty_state(2);
+        let att = idx(2, 2);
+        let def = idx(3, 2);
+        s.cells[NECRO_START[0] as usize] = encode_cell(0, Unit::Necromancer);
+        s.cells[att as usize] = encode_cell(0, Unit::Skeleton);
+        s.cells[def as usize] = encode_cell(1, Unit::Necromancer);
+        s.reinforcements = [[0, 2, 0, 0, 0], [0, 0, 1, 0, 0]];
+        let turn_before = s.turn;
+        let money_before = s.money;
+
+        // First Skeleton attack deals 5 damage (Necro has 7 defense), second Serpent (3) finishes it.
+        let att2 = idx(3, 1);
+        s.cells[att2 as usize] = encode_cell(0, Unit::Serpent);
+        let s1 = Minions::apply(&s, &MinionsMove::Attack { from: att, to: def });
+        assert_eq!(s1.scores, [0, 0]);
+        assert_eq!(s1.winner, 0);
+
+        let s2 = Minions::apply(&s1, &MinionsMove::Attack { from: att2, to: def });
+        assert_eq!(s2.winner, 0);
+        assert_eq!(s2.scores, [1, 0]);
+        assert_eq!(s2.side, 0, "killer stays active for Phase B");
+        assert_eq!(s2.phase, PHASE_ATTACK);
+        assert_eq!(s2.turn, turn_before, "mid-turn reset does not increment turn");
+        assert!(s2.spawn_locked);
+        assert!(s2.post_reset_same_turn);
+        assert_eq!(s2.money, money_before);
+        assert_eq!(s2.reinforcements, [START_REINFORCEMENTS; 2]);
+        assert_eq!(
+            s2.piece_at(NECRO_START[0]),
+            Some((0, Unit::Necromancer))
+        );
+        assert_eq!(
+            s2.piece_at(NECRO_START[1]),
+            Some((1, Unit::Necromancer))
+        );
+        // Resign is blocked during Phase B!
+        assert!(!Minions::is_legal(&s2, &MinionsMove::Resign));
+        // EndPhase in Phase B ends the turn immediately (no spawn phase) and clears flags.
+        let s3 = Minions::apply(&s2, &MinionsMove::EndPhase);
+        assert_eq!(s3.side, 1);
+        assert_eq!(s3.phase, PHASE_ATTACK);
+        assert_eq!(s3.turn, turn_before + 1);
+        assert!(!s3.spawn_locked);
+        assert!(!s3.post_reset_same_turn);
+        assert_eq!(s3.money[0], money_before[0] + BASE_INCOME);
+
+        // Match-ending Necro kill (ptw = 2, scores = [1, 0]): sets winner WITHOUT wiping cells!
+        let mut mp_end = s1;
+        mp_end.scores = [1, 0];
+        let fin = Minions::apply(&mp_end, &MinionsMove::Attack { from: att2, to: def });
+        assert_eq!(fin.winner, 1);
+        assert_eq!(fin.scores, [2, 0]);
+        assert_eq!(fin.piece_at(att), Some((0, Unit::Skeleton)));
+        assert_eq!(fin.piece_at(def), None);
+    }
+
+    #[test]
+    fn graveyard_win_reset_no_double_flip_and_match_end() {
+        let mut s = empty_state(2);
+        s.side = 0;
+        s.phase = PHASE_SPAWN;
+        s.cells[NECRO_START[0] as usize] = encode_cell(0, Unit::Necromancer);
+        s.cells[NECRO_START[1] as usize] = encode_cell(1, Unit::Necromancer);
+        // Place side 1 units on GRAVEYARDS_TO_WIN graveyards.
+        let gys: Vec<u8> = cells(s.graveyards).take(GRAVEYARDS_TO_WIN as usize).collect();
+        for &g in &gys {
+            s.cells[g as usize] = encode_cell(1, Unit::Zombie);
+        }
+        let m0 = s.money[0];
+        let turn0 = s.turn;
+
+        // End side 0's turn -> side 1 scores 1 point and opens the fresh board (NO double-flip!).
+        let next = Minions::apply(&s, &MinionsMove::EndPhase);
+        assert_eq!(next.winner, 0);
+        assert_eq!(next.scores, [0, 1]);
+        assert_eq!(next.money[0], m0 + BASE_INCOME);
+        assert_eq!(next.side, 1, "winner of 8-GY opens the reset board");
+        assert_eq!(next.phase, PHASE_ATTACK);
+        assert!(next.spawn_locked);
+        assert!(!next.post_reset_same_turn);
+        assert_eq!(next.turn, turn0 + 1);
+        assert_eq!(next.reinforcements, [START_REINFORCEMENTS; 2]);
+        // Opening turn on reset board is spawn-locked (EndPhase skips PHASE_SPAWN).
+        let after_open = Minions::apply(&next, &MinionsMove::EndPhase);
+        assert_eq!(after_open.side, 0);
+        assert!(!after_open.spawn_locked);
+
+        // Match-ending 8-GY win (scores = [0, 1], ptw = 2): sets winner without wiping cells.
+        let mut s_match = s;
+        s_match.scores = [0, 1];
+        let fin = Minions::apply(&s_match, &MinionsMove::EndPhase);
+        assert_eq!(fin.winner, 2);
+        assert_eq!(fin.scores, [0, 2]);
+        assert_eq!(fin.piece_at(gys[0]), Some((1, Unit::Zombie)));
+    }
+
+    #[test]
+    fn resign_rules_wire_income_reset_and_match_end() {
+        // Wire round-trip, Display, and rotated().
+        let bytes = Minions::encode_move(&MinionsMove::Resign);
+        assert_eq!(bytes, vec![6]);
+        assert_eq!(Minions::decode_move(&bytes).unwrap(), MinionsMove::Resign);
+        assert_eq!(format!("{}", MinionsMove::Resign), "resign");
+        assert_eq!(MinionsMove::Resign.rotated(), MinionsMove::Resign);
+
+        // Resign must NOT appear in legal_moves(), but IS legal via is_legal().
+        let mut s = empty_state(2);
+        s.cells[NECRO_START[0] as usize] = encode_cell(0, Unit::Necromancer);
+        s.cells[NECRO_START[1] as usize] = encode_cell(1, Unit::Necromancer);
+        let gys: Vec<u8> = cells(s.graveyards).take(2).collect();
+        s.cells[gys[0] as usize] = encode_cell(0, Unit::Zombie);
+        s.cells[gys[1] as usize] = encode_cell(0, Unit::Zombie);
+
+        assert!(!Minions::legal_moves(&s).contains(&MinionsMove::Resign));
+        assert!(Minions::is_legal(&s, &MinionsMove::Resign));
+
+        // Resign in PHASE_ATTACK collects 3 + 2 graveyards and resets with opp opening.
+        let r1 = Minions::apply(&s, &MinionsMove::Resign);
+        assert_eq!(r1.winner, 0);
+        assert_eq!(r1.scores, [0, 1]);
+        assert_eq!(r1.money[0], s.money[0] + BASE_INCOME + 2);
+        assert_eq!(r1.side, 1);
+        assert_eq!(r1.phase, PHASE_ATTACK);
+        assert!(r1.spawn_locked);
+        assert!(!r1.post_reset_same_turn);
+        assert_eq!(r1.turn, s.turn + 1);
+        assert_eq!(r1.ply, s.ply + 1);
+
+        // Resign in PHASE_SPAWN also works and collects income after spawning.
+        let sp = Minions::apply(&s, &MinionsMove::EndPhase);
+        assert_eq!(sp.phase, PHASE_SPAWN);
+        assert!(Minions::is_legal(&sp, &MinionsMove::Resign));
+        let r_sp = Minions::apply(&sp, &MinionsMove::Resign);
+        assert_eq!(r_sp.scores, [0, 1]);
+        assert_eq!(r_sp.money[0], s.money[0] + BASE_INCOME + 2);
+        assert_eq!(r_sp.side, 1);
+        assert!(r_sp.spawn_locked);
+
+        // Match-ending Resign preserves final board cells (no wipe!).
+        let mut s_match = s;
+        s_match.scores = [0, 1];
+        let fin = Minions::apply(&s_match, &MinionsMove::Resign);
+        assert_eq!(fin.winner, 2);
+        assert_eq!(Minions::outcome(&fin), Outcome::SecondWins);
+        assert_eq!(fin.scores, [0, 2]);
+        assert_eq!(fin.piece_at(gys[0]), Some((0, Unit::Zombie)));
+        assert!(!Minions::is_legal(&fin, &MinionsMove::Resign));
+    }
+
+    #[test]
+    fn adjudicate_score_first_then_nw_tiebreak() {
+        let mut s = MinionsState::default().with_points_to_win(3);
+        s.scores = [1, 0];
+        s.nw_hist = [-50; ADJ_WINDOW];
+        assert_eq!(adjudicate(&s), 1);
+
+        s.scores = [0, 1];
+        s.nw_hist = [50; ADJ_WINDOW];
+        assert_eq!(adjudicate(&s), 2);
+
+        s.scores = [1, 1];
+        s.nw_hist = [10; ADJ_WINDOW];
+        assert_eq!(adjudicate(&s), 1);
+        s.nw_hist = [-10; ADJ_WINDOW];
+        assert_eq!(adjudicate(&s), 2);
+        s.nw_hist = [0; ADJ_WINDOW];
+        assert_eq!(adjudicate(&s), 3);
+
+        // Turn-cap adjudication respects score-first rule.
+        s.scores = [2, 1];
+        s.nw_hist = [-99; ADJ_WINDOW];
+        s.turn = MAX_TURNS - 1;
+        s.phase = PHASE_SPAWN;
+        s.spawn_locked = false;
+        let end = Minions::apply(&s, &MinionsMove::EndPhase);
+        assert_eq!(end.winner, 1);
+    }
+
+    #[test]
+    fn match_equity_identity_and_antisymmetry() {
+        // Bit-for-bit identity at points_to_win == 1.
+        for p in [0.0, 0.123456789, 0.5, 0.87654321, 1.0] {
+            assert_eq!(match_equity([0, 0], 1, p).to_bits(), p.to_bits());
+        }
+        // Known exact points for ptw = 2 with f = 0.5.
+        assert!((match_equity([1, 0], 2, 0.5) - 0.75).abs() < 1e-12);
+        assert!((match_equity([0, 1], 2, 0.5) - 0.25).abs() < 1e-12);
+        assert!((match_equity([0, 0], 2, 0.5) - 0.5).abs() < 1e-12);
+
+        // Exact antisymmetry across all ptw in 1..=4, all in-progress scores, and board_p.
+        for ptw in 1..=4u8 {
+            for a in 0..ptw {
+                for b in 0..ptw {
+                    for &p in &[0.0, 0.2, 0.5, 0.8, 1.0] {
+                        let v_me = match_equity([a, b], ptw, p);
+                        let v_opp = match_equity([b, a], ptw, 1.0 - p);
+                        assert!(
+                            (v_me + v_opp - 1.0).abs() < 1e-12,
+                            "antisymmetry failed: ptw={ptw} scores=[{a},{b}] p={p} v_me={v_me} v_opp={v_opp}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

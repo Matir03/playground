@@ -129,7 +129,7 @@ function mkState(hex: string, outcome: Outcome): GameState {
 /** Whose turn a position is, read off the payload at runtime (7×7 or 10×10). */
 const turnInfo: H.TurnInfo = (st) => {
   const d = tryDecodeBoard(st.payload);
-  return d ? { turn: d.turn, side: d.side } : { turn: 0, side: 0 };
+  return d ? { turn: d.turn, side: d.side, postResetSameTurn: d.postResetSameTurn } : { turn: 0, side: 0 };
 };
 
 interface BuiltGame {

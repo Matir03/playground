@@ -64,7 +64,7 @@ use crate::bitboard::{self, bit, cells, has, reachable, Bb, FULL};
 use crate::game::{Minions, MinionsMove, MinionsState, MOVED, PHASE_ATTACK, PHASE_SPAWN};
 use crate::map::{cell_name, dist, NO_CELL, NUM_CELLS};
 use crate::units::{Attack, Unit, BUYABLE};
-use playground_core::Game;
+use playground_core::{Game, Outcome};
 
 /// No declared move for this cell.
 pub const NO_MOVE: u8 = 255;
@@ -390,9 +390,13 @@ impl TurnSpec {
         // Each unit moves at most once and attacks at most once, plus spawns and
         // two phase closes; the cap is a guard against a rules change making this
         // unbounded, not an expected limit.
+        let start_post_reset = state.post_reset_same_turn;
         let cap = 4 * NUM_CELLS;
         for _ in 0..cap {
-            if cur.side != me || Minions::outcome(&cur) != playground_core::Outcome::InProgress {
+            if cur.side != me
+                || Minions::outcome(&cur) != Outcome::InProgress
+                || (!start_post_reset && cur.post_reset_same_turn)
+            {
                 break;
             }
             let Some(mv) = choose(&cur) else { break };
@@ -437,7 +441,7 @@ impl TurnSpec {
                 MinionsMove::Spawn { unit, at } => {
                     spec.spawns[at as usize] = unit as u8;
                 }
-                MinionsMove::Buy(_) | MinionsMove::EndPhase => {}
+                MinionsMove::Buy(_) | MinionsMove::EndPhase | MinionsMove::Resign => {}
             }
             cur = Minions::apply(&cur, &mv);
         }
@@ -1047,10 +1051,10 @@ fn realize_canonical_into(
         }
     }
 
-    // ── Close the attack phase. On turn 0 this ends the turn outright.
+    // ── Close the attack phase. When spawn-locked this ends the turn outright.
     if s.winner == 0 {
         actions.push(MinionsMove::EndPhase);
-        if s.phase == PHASE_ATTACK && s.turn > 0 {
+        if s.phase == PHASE_ATTACK && !s.spawn_locked {
             s.phase = PHASE_SPAWN;
             s.ply += 1;
         } else {

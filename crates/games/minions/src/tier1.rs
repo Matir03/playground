@@ -15,8 +15,8 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::env;
-use std::f64::consts::FRAC_1_SQRT_2;
-use std::mem;
+use std::f64::consts::{FRAC_1_SQRT_2, TAU};
+use std::mem::{self, take};
 use std::ops::Range;
 use std::result::Result as StdResult;
 use std::sync::OnceLock;
@@ -25,15 +25,19 @@ use std::time::Instant;
 use anyhow::{bail, Result};
 use foldhash::fast::FixedState;
 use rand::{Error as RngError, Rng, RngCore};
+use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, StandardNormal};
 
-use crate::game::MAX_TURNS;
+use crate::cdf::Dist;
+
+use crate::game::{match_equity_state, MinionsMove, MAX_TURNS};
 use crate::lattice::{
-    keep_sink_trunks, set_nnue_walk_tl, set_spawn_inherit_tl, Cursor, ExpandReq, Kind, Lattice,
-    LatticeEval, Need, ValueOut, NONE,
+    keep_sink_trunks, necro_kill_min_rebate, resign_pareto_frontier, set_nnue_walk_tl,
+    set_spawn_inherit_tl, Cursor, ExpandReq, Kind, Lattice, LatticeEval, Need, ValueOut, NONE,
 };
 use crate::lview::decl_state;
 use crate::steps::{set_dp_tl, set_no_handoff_tl, Stage, StepState};
+use crate::turn::TurnSpec;
 
 /// Child node origin tags (`T1Node::origin`), always populated for UI diagnostics.
 pub(crate) const ORIGIN_LATTICE: u8 = 0;
@@ -41,6 +45,30 @@ pub(crate) const ORIGIN_REUSE: u8 = 1;
 pub(crate) const ORIGIN_MUTANT: u8 = 2;
 pub(crate) const ORIGIN_BURST: u8 = 3;
 pub(crate) const ORIGIN_FRONTIER: u8 = 4;
+pub const ORIGIN_RESET_LETHAL: u8 = 5;
+pub const ORIGIN_RESIGN: u8 = 6;
+
+/// Distinct `core_key` constants for synthetic reset/resign children so they never
+/// collide with quiet Core `0` in `CorePool`, `select_core_bandit`, or `sib_reprice`.
+pub(crate) const CORE_KEY_RESET_LETHAL: u64 = 0x5253_545f_4c45_5448;
+pub(crate) const CORE_KEY_RESIGN: u64 = 0x5253_474e_5f42_4f41;
+
+/// Action payload for synthetic multi-point turns not represented as a Lattice sink.
+#[derive(Clone, Debug)]
+pub enum SpecialTurn {
+    NecroReset(Vec<MinionsMove>),
+    Resign(Vec<MinionsMove>),
+}
+
+/// Convert a child node's mover-POV value `v` to its parent's mover-POV value.
+#[inline]
+pub fn edge_v(same_side: bool, v: f64) -> f64 {
+    if same_side {
+        v
+    } else {
+        1.0 - v
+    }
+}
 
 /// Compact JSON label for [`T1Node::origin`].
 pub(crate) fn origin_str(origin: u8) -> &'static str {
@@ -49,6 +77,8 @@ pub(crate) fn origin_str(origin: u8) -> &'static str {
         ORIGIN_MUTANT => "mut",
         ORIGIN_BURST => "burst",
         ORIGIN_FRONTIER => "front",
+        ORIGIN_RESET_LETHAL => "reset_lethal",
+        ORIGIN_RESIGN => "resign",
         _ => "lat",
     }
 }
@@ -931,11 +961,22 @@ pub struct T1Node {
     /// True after [`Lattice::compact_cold`] has freed this interior node's rebuildable caches.
     compacted: bool,
     /// How this child was discovered (`ORIGIN_LATTICE`, `ORIGIN_REUSE`, `ORIGIN_MUTANT`,
-    /// `ORIGIN_BURST`, `ORIGIN_FRONTIER`).
+    /// `ORIGIN_BURST`, `ORIGIN_FRONTIER`, `ORIGIN_RESET_LETHAL`, `ORIGIN_RESIGN`).
     pub(crate) origin: u8,
     /// Count of `from_widen == false` `CorePool` burst children promoted under this node
     /// (for [`T1Params::core_pool_burst_cap`]).
     burst_promoted: u32,
+    /// True when this child's mover is the SAME side as its parent's mover (Phase B after
+    /// a non-match-ending mid-turn Necromancer-kill board reset).
+    pub same_side: bool,
+    /// Concrete action sequence for synthetic reset/resign children (canonical parent frame).
+    pub special_turn: Option<SpecialTurn>,
+    /// Whether `necro_kill_min_rebate` has already been checked for this node.
+    synth_necro_checked: bool,
+    /// Whether `resign_pareto_frontier` has already been checked for this node.
+    synth_resign_checked: bool,
+    /// Synthetic children created for this node awaiting `Need1::NodeValue` before attachment.
+    pending_synth: Vec<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -981,6 +1022,7 @@ struct FracOpen {
     pow_1mv0: f64,
     p_exp: f64,
     frac: f64,
+    same_side: bool,
 }
 
 struct ChildCache {
@@ -1141,7 +1183,23 @@ impl RngCore for FastRng {
 
 impl T1Node {
     pub fn q(&self) -> f64 {
-        self.pm.unwrap_or(if self.short > 0.0 { self.w / self.ne().max(1e-9) } else { self.w / f64::from(self.n.max(1)) })
+        self.pm.unwrap_or(if self.short > 0.0 {
+            self.w / self.ne().max(1e-9)
+        } else {
+            self.w / f64::from(self.n.max(1))
+        })
+    }
+
+    /// This child's value in its parent's mover POV (`edge_v(self.same_side, self.q())`).
+    #[inline]
+    pub fn q_for_parent(&self) -> f64 {
+        edge_v(self.same_side, self.q())
+    }
+
+    /// True when this node is a synthetic multi-point turn (`NecroReset` or `Resign`).
+    #[inline]
+    pub fn is_synthetic(&self) -> bool {
+        self.origin >= ORIGIN_RESET_LETHAL || self.special_turn.is_some()
     }
 
     /// Visits as evidence: `n` with each widening sample at
@@ -1165,7 +1223,11 @@ impl T1Node {
             return None;
         }
         let q_done = self.pm.unwrap_or_else(|| {
-            let w_done = (self.w - f64::from(self.inflight)).max(0.0);
+            let w_done = if self.same_side {
+                self.w.max(0.0)
+            } else {
+                (self.w - f64::from(self.inflight)).max(0.0)
+            };
             let denom = if self.short == 0.0 {
                 f64::from(done_n)
             } else {
@@ -1174,6 +1236,12 @@ impl T1Node {
             (w_done / denom).clamp(0.0, 1.0)
         });
         q_done.is_finite().then_some(q_done)
+    }
+
+    /// Completed-visit value in parent's mover POV (`edge_v(self.same_side, done_q)`).
+    #[inline]
+    pub fn done_q_for_parent(&self) -> Option<f64> {
+        self.done_q().map(|q| edge_v(self.same_side, q))
     }
 }
 
@@ -1909,6 +1977,11 @@ impl Tier1 {
                 compacted: false,
                 origin: ORIGIN_LATTICE,
                 burst_promoted: 0,
+                same_side: false,
+                special_turn: None,
+                synth_necro_checked: false,
+                synth_resign_checked: false,
+                pending_synth: Vec::new(),
             }],
             params,
             stats: T1Stats::default(),
@@ -1960,7 +2033,12 @@ impl Tier1 {
         // The root's own value visit: what its children do not account for.
         let side = |t: &Tier1, c: u32| {
             let cn = &t.nodes[c as usize];
-            (f64::from(cn.n), f64::from(cn.n) - cn.w)
+            let cw = if cn.same_side {
+                cn.w
+            } else {
+                f64::from(cn.n) - cn.w
+            };
+            (f64::from(cn.n), cw)
         };
         let (mut n, mut w) = (f64::from(rn), rw);
         for &c in &old {
@@ -1972,7 +2050,7 @@ impl Tier1 {
             .into_iter()
             .filter(|&c| {
                 let sink = self.nodes[c as usize].sink;
-                self.lattice(0).nodes[sink as usize].key.includes(&key)
+                sink != NONE && self.lattice(0).nodes[sink as usize].key.includes(&key)
             })
             .collect();
         for &c in &keep {
@@ -2073,13 +2151,32 @@ impl Tier1 {
             }
             nd.cache = None;
             nd.pm_contrib = (0.0, 0.0);
+            if !nd.pending_synth.is_empty() {
+                nd.pending_synth.clear();
+                nd.synth_necro_checked = false;
+                nd.synth_resign_checked = false;
+            }
             nodes.push(nd);
         }
         for p in 0..nodes.len() {
             let len = nodes[p].children.len();
+            let mut has_necro = false;
+            let mut has_resign = false;
             for idx in 0..len {
                 let c = nodes[p].children[idx];
                 nodes[c as usize].child_idx = idx as u32;
+                let orig = nodes[c as usize].origin;
+                if orig == ORIGIN_RESET_LETHAL {
+                    has_necro = true;
+                } else if orig == ORIGIN_RESIGN {
+                    has_resign = true;
+                }
+            }
+            if has_necro {
+                nodes[p].synth_necro_checked = true;
+            }
+            if has_resign {
+                nodes[p].synth_resign_checked = true;
             }
         }
         let new_root_turn = nodes[0].state.base.turn;
@@ -2101,13 +2198,14 @@ impl Tier1 {
                     } else {
                         let parent = nodes[idx].parent;
                         let sink = nodes[idx].sink;
+                        let same = nodes[idx].same_side;
                         if parent != NONE && sink != NONE {
                             nodes[parent as usize]
                                 .lattice
                                 .as_ref()
                                 .and_then(|l| l.nodes.get(sink as usize))
                                 .and_then(|sn| sn.value)
-                                .map(|sv| 1.0 - sv)
+                                .map(|sv| edge_v(same, f64::from(sv)) as f32)
                         } else {
                             None
                         }
@@ -2120,6 +2218,8 @@ impl Tier1 {
         }
         let r = &mut nodes[0];
         r.sink = NONE;
+        r.same_side = false;
+        r.special_turn = None;
         r.child_idx = NONE;
         r.prefix = [NONE; 3];
         r.core_key = 0;
@@ -2198,12 +2298,9 @@ impl Tier1 {
         }
         let mut best = f32::NEG_INFINITY;
         for &c in &nd.children {
-            if self.nodes[c as usize]
-                .log
-                .first()
-                .map_or(false, |e| e.0 <= tm)
-            {
-                best = best.max(1.0 - self.max_value_at(c, tm));
+            let cn = &self.nodes[c as usize];
+            if cn.log.first().map_or(false, |e| e.0 <= tm) {
+                best = best.max(edge_v(cn.same_side, f64::from(self.max_value_at(c, tm))) as f32);
             }
         }
         if best.is_finite() {
@@ -2228,7 +2325,7 @@ impl Tier1 {
             .iter()
             .map(|&c| &self.nodes[c as usize])
             .filter(|c| c.n >= m)
-            .map(|c| 1.0 - c.q())
+            .map(|c| c.q_for_parent())
             .fold(f64::NEG_INFINITY, f64::max);
         v.is_finite().then_some(v)
     }
@@ -2261,7 +2358,10 @@ impl Tier1 {
                 let kv: Vec<(f64, f64)> = nd
                     .children
                     .iter()
-                    .map(|&c| (f64::from(self.nodes[c as usize].n), 1.0 - v[&c]))
+                    .map(|&c| {
+                        let cn = &self.nodes[c as usize];
+                        (f64::from(cn.n), edge_v(cn.same_side, v[&c]))
+                    })
                     .collect();
                 let est = kv
                     .iter()
@@ -2375,16 +2475,17 @@ impl Tier1 {
     }
 
     pub fn feed_node_value(&mut self, t: u32, out: &ValueOut) {
-        crate::steps::set_no_handoff_tl(self.params.no_handoff);
-        crate::steps::set_dp_tl(self.params.dp);
-        crate::lattice::set_spawn_inherit_tl(self.params.spawn_inherit);
-        crate::lattice::set_nnue_walk_tl(self.params.nnue_walk);
+        set_no_handoff_tl(self.params.no_handoff);
+        set_dp_tl(self.params.dp);
+        set_spawn_inherit_tl(self.params.spawn_inherit);
+        set_nnue_walk_tl(self.params.nnue_walk);
         set_t1_nnue_tl(self.params.t1_nnue);
+        let mapped_v = match_equity_state(&self.nodes[t as usize].state.base.state, out.v);
         if t != 0 {
-            // An option's own value, for its first proper visit.
+            // An option's or pending synthetic child's own value.
             let nd = &mut self.nodes[t as usize];
             nd.value_pending = false;
-            nd.fresh_v = Some(out.v);
+            nd.fresh_v = Some(mapped_v);
             if nd.trunk.is_none() && nd.lattice.is_none() {
                 nd.trunk.clone_from(&out.trunk);
             }
@@ -2393,8 +2494,8 @@ impl Tier1 {
         self.root_pending = false;
         let nd = &mut self.nodes[t as usize];
         nd.n += 1;
-        nd.w += f64::from(out.v);
-        nd.log.push((self.visits_done, out.v));
+        nd.w += f64::from(mapped_v);
+        nd.log.push((self.visits_done, mapped_v));
         if let Some(l) = nd.lattice.as_mut() {
             if l.trunk.is_none() {
                 l.trunk.clone_from(&out.trunk);
@@ -2431,9 +2532,17 @@ impl Tier1 {
         self.nodes[t as usize]
             .children
             .iter()
-            .map(|&c| {
+            .filter_map(|&c| {
                 let ch = &self.nodes[c as usize];
-                (ch.sink, f64::from(ch.n), f64::from(ch.n) - ch.w)
+                if ch.sink == NONE {
+                    return None;
+                }
+                let wp = if ch.same_side {
+                    ch.w
+                } else {
+                    f64::from(ch.n) - ch.w
+                };
+                Some((ch.sink, f64::from(ch.n), wp))
             })
             .collect()
     }
@@ -2487,18 +2596,18 @@ impl Tier1 {
     #[inline]
     fn child_sel_vals(&self, cn: &T1Node) -> (f64, f64, f64, f64) {
         let cq = cn.q();
-        let q_eff = if self.params.vl_q > 0.0 && cn.inflight > 0 && cn.pm.is_some() {
+        let raw_p = edge_v(cn.same_side, cq);
+        let sel_q_p = if self.params.vl_q > 0.0 && cn.inflight > 0 && cn.pm.is_some() {
             let k = f64::from(self.params.vl_q) * f64::from(cn.inflight);
             let done = f64::from(cn.n.saturating_sub(cn.inflight));
-            (cq * done + k) / (done + k)
+            (raw_p * done) / (done + k)
         } else {
-            cq
+            raw_p
         };
-        let sel_q_p = 1.0 - q_eff;
         let mut_q_p = if cn.terminal.is_some() || cn.sink == NONE {
             f64::NEG_INFINITY
         } else {
-            1.0 - cq
+            raw_p
         };
         let mut_sd = self.ts_sd(cn.n);
         let denom = 1.0
@@ -2534,6 +2643,7 @@ impl Tier1 {
                     pow_1mv0: 0.0,
                     p_exp: 0.0,
                     frac: cn.frac,
+                    same_side: cn.same_side,
                 });
             }
         }
@@ -2587,12 +2697,14 @@ impl Tier1 {
         let parent = self.nodes[c as usize].parent;
         let lazy_pow = self.nodes[c as usize].lazy_pow;
         let v0 = f64::from(self.nodes[c as usize].log[0].1);
+        let same_side = self.nodes[c as usize].same_side;
+        let v0_p = edge_v(same_side, v0);
         let c_idx = self.nodes[c as usize].child_idx;
         let (scale, pm_p) = {
             let cache = self.nodes[parent as usize].cache.as_mut().expect("cache");
             cache.lazy_count -= 1;
             cache.lazy_sum_p -= p_exp;
-            cache.lazy_sum_pv -= p_exp * (1.0 - v0);
+            cache.lazy_sum_pv -= p_exp * v0_p;
             cache.lazy_sum_px -= p_exp * lazy_pow;
             if cache.lazy_count == 0 {
                 cache.lazy_sum_p = 0.0;
@@ -2618,7 +2730,7 @@ impl Tier1 {
         let cur_frac = cn.frac;
         if cur_frac < 1.0 {
             let pow_1mv0 = if pm_p > 0.0 {
-                powp((1.0 - v0).clamp(0.0, 1.0), pm_p)
+                powp(v0_p.clamp(0.0, 1.0), pm_p)
             } else {
                 0.0
             };
@@ -2630,6 +2742,7 @@ impl Tier1 {
                 pow_1mv0,
                 p_exp,
                 frac: cur_frac,
+                same_side,
             });
             cache.frac_dirty = true;
         }
@@ -2662,6 +2775,7 @@ impl Tier1 {
             }
             let lazy_pow = self.nodes[c as usize].lazy_pow;
             let v0 = f64::from(self.nodes[c as usize].log[0].1);
+            let same_side = self.nodes[c as usize].same_side;
             let c_idx = self.nodes[c as usize].child_idx;
             let f = (p_exp * scale).min(1.0);
             let cn = &mut self.nodes[c as usize];
@@ -2679,7 +2793,7 @@ impl Tier1 {
             }
             if cn.frac < 1.0 {
                 let pow_1mv0 = if pm_p > 0.0 {
-                    powp((1.0 - v0).clamp(0.0, 1.0), pm_p)
+                    powp(edge_v(same_side, v0).clamp(0.0, 1.0), pm_p)
                 } else {
                     0.0
                 };
@@ -2690,6 +2804,7 @@ impl Tier1 {
                     pow_1mv0,
                     p_exp,
                     frac: cn.frac,
+                    same_side,
                 });
             }
         }
@@ -2753,27 +2868,39 @@ impl Tier1 {
         let mut pri_en_miss_cnt = 0u32;
         let pri_descents = l.stats.descents;
 
-        // 1. Try value_prior_tau (all children must have sink value).
+        // 1. Try value_prior_tau (all children must have sink value or synthetic v0).
+        let child_vp = |cn: &T1Node| -> Option<f32> {
+            if cn.sink != NONE {
+                l.nodes[cn.sink as usize].value
+            } else {
+                cn.log
+                    .first()
+                    .map(|e| edge_v(cn.same_side, f64::from(e.1)) as f32)
+            }
+        };
+        let child_en = |cn: &T1Node| -> Option<f32> {
+            if cn.sink != NONE {
+                l.nodes[cn.sink as usize].energy
+            } else {
+                None
+            }
+        };
         let use_vp = self.params.value_prior_tau != 0.0
             && self.nodes[t as usize]
                 .children
                 .iter()
-                .all(|&c| l.nodes[self.nodes[c as usize].sink as usize].value.is_some());
+                .all(|&c| child_vp(&self.nodes[c as usize]).is_some());
         let pri_mode = if use_vp {
             let tau = self.params.value_prior_tau;
             for &c in &self.nodes[t as usize].children {
-                let v = l.nodes[self.nodes[c as usize].sink as usize]
-                    .value
-                    .expect("value");
+                let v = child_vp(&self.nodes[c as usize]).expect("value");
                 let x = f64::from(v / tau);
                 if x > pri_max {
                     pri_max = x;
                 }
             }
             for (idx, &c) in self.nodes[t as usize].children.iter().enumerate() {
-                let v = l.nodes[self.nodes[c as usize].sink as usize]
-                    .value
-                    .expect("value");
+                let v = child_vp(&self.nodes[c as usize]).expect("value");
                 let e = (f64::from(v / tau) - pri_max).exp();
                 pri_sum += e;
                 pri_exp.push(e);
@@ -2789,11 +2916,11 @@ impl Tier1 {
             && self.nodes[t as usize]
                 .children
                 .iter()
-                .any(|&c| l.nodes[self.nodes[c as usize].sink as usize].energy.is_some())
+                .any(|&c| child_en(&self.nodes[c as usize]).is_some())
         {
             let temp = self.params.energy_temp;
             for &c in &self.nodes[t as usize].children {
-                if let Some(en) = l.nodes[self.nodes[c as usize].sink as usize].energy {
+                if let Some(en) = child_en(&self.nodes[c as usize]) {
                     pri_en_known_cnt += 1;
                     pri_en_known_sum += en;
                     let x = f64::from(en / temp);
@@ -2805,7 +2932,7 @@ impl Tier1 {
                 }
             }
             for (idx, &c) in self.nodes[t as usize].children.iter().enumerate() {
-                if let Some(en) = l.nodes[self.nodes[c as usize].sink as usize].energy {
+                if let Some(en) = child_en(&self.nodes[c as usize]) {
                     let e = (f64::from(en / temp) - pri_max).exp();
                     pri_sum += e;
                     pri_exp.push(e);
@@ -2824,13 +2951,15 @@ impl Tier1 {
         } else {
             let inv_t = 1.0 / self.params.lp_temp;
             for &c in &self.nodes[t as usize].children {
-                let x = l.sink_logp(self.nodes[c as usize].sink) * inv_t;
+                let s = self.nodes[c as usize].sink;
+                let x = if s == NONE { 0.0 } else { l.sink_logp(s) * inv_t };
                 if x > pri_max {
                     pri_max = x;
                 }
             }
             for (idx, &c) in self.nodes[t as usize].children.iter().enumerate() {
-                let x = l.sink_logp(self.nodes[c as usize].sink) * inv_t;
+                let s = self.nodes[c as usize].sink;
+                let x = if s == NONE { 0.0 } else { l.sink_logp(s) * inv_t };
                 let e = (x - pri_max).exp();
                 pri_sum += e;
                 pri_exp.push(e);
@@ -2881,7 +3010,8 @@ impl Tier1 {
         if let Some(l) = self.nodes[t as usize].lattice.as_ref() {
             let temp = self.params.frac_temp;
             for &c in &self.nodes[t as usize].children {
-                if let Some(en) = l.nodes[self.nodes[c as usize].sink as usize].energy {
+                let s = self.nodes[c as usize].sink;
+                if let Some(en) = (s != NONE).then(|| l.nodes[s as usize].energy).flatten() {
                     en_known_cnt += 1;
                     en_known_sum_f32 += en;
                     let x = f64::from(en / temp);
@@ -2893,7 +3023,8 @@ impl Tier1 {
                 }
             }
             for &c in &self.nodes[t as usize].children {
-                if let Some(en) = l.nodes[self.nodes[c as usize].sink as usize].energy {
+                let s = self.nodes[c as usize].sink;
+                if let Some(en) = (s != NONE).then(|| l.nodes[s as usize].energy).flatten() {
                     let e = (f64::from(en / temp) - en_max).exp();
                     en_known_sum_exp += e;
                     en_exp.push(e);
@@ -2949,7 +3080,7 @@ impl Tier1 {
                 } else {
                     f64::from(cn.log.len() as u32)
                 };
-                (w, w * powp((1.0 - cn.q()).clamp(0.0, 1.0), pm_p))
+                (w, w * powp(cn.q_for_parent().clamp(0.0, 1.0), pm_p))
             };
             let (old_w, old_x) = cn.pm_contrib;
             if new_w != old_w || new_x != old_x {
@@ -3057,11 +3188,14 @@ impl Tier1 {
             .then(|| {
                 nd.children
                     .iter()
-                    .map(|&c| l.nodes[self.nodes[c as usize].sink as usize].energy)
+                    .map(|&c| {
+                        let s = self.nodes[c as usize].sink;
+                        (s != NONE).then(|| l.nodes[s as usize].energy).flatten()
+                    })
                     .collect::<Vec<Option<f32>>>()
             })
             .and_then(|e| {
-                // Children without one (terminal turns) get the known ones' mean.
+                // Children without one (terminal/synthetic turns) get the known ones' mean.
                 let known: Vec<f32> = e.iter().flatten().copied().collect();
                 if known.is_empty() {
                     return None;
@@ -3077,7 +3211,16 @@ impl Tier1 {
             .then(|| {
                 nd.children
                     .iter()
-                    .map(|&c| l.nodes[self.nodes[c as usize].sink as usize].value)
+                    .map(|&c| {
+                        let cn = &self.nodes[c as usize];
+                        if cn.sink != NONE {
+                            l.nodes[cn.sink as usize].value
+                        } else {
+                            cn.log
+                                .first()
+                                .map(|e| edge_v(cn.same_side, f64::from(e.1)) as f32)
+                        }
+                    })
                     .collect::<Option<Vec<f32>>>()
             })
             .flatten()
@@ -3089,7 +3232,14 @@ impl Tier1 {
         let lp: Vec<f64> = vp.or(en).unwrap_or_else(|| {
             nd.children
                 .iter()
-                .map(|&c| l.sink_logp(self.nodes[c as usize].sink) / self.params.lp_temp)
+                .map(|&c| {
+                    let s = self.nodes[c as usize].sink;
+                    if s == NONE {
+                        0.0
+                    } else {
+                        l.sink_logp(s) / self.params.lp_temp
+                    }
+                })
                 .collect()
         });
         let m = lp.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
@@ -3424,11 +3574,15 @@ impl Tier1 {
             }
             let cn = &self.nodes[ch as usize];
             let done_n = cn.n.saturating_sub(cn.inflight);
-            if done_n < 2 || cn.terminal.is_some() || cn.log.is_empty() {
+            if done_n < 2 || cn.terminal.is_some() || cn.log.is_empty() || cn.is_synthetic() {
                 continue;
             }
             let q_done = cn.pm.unwrap_or_else(|| {
-                let w_done = (cn.w - f64::from(cn.inflight)).max(0.0);
+                let w_done = if cn.same_side {
+                    cn.w.max(0.0)
+                } else {
+                    (cn.w - f64::from(cn.inflight)).max(0.0)
+                };
                 let denom = if cn.short == 0.0 {
                     f64::from(done_n)
                 } else {
@@ -3436,8 +3590,8 @@ impl Tier1 {
                 };
                 (w_done / denom).clamp(0.0, 1.0)
             });
-            let v_search = 1.0 - q_done;
-            let v_init = 1.0 - f64::from(cn.log[0].1);
+            let v_search = edge_v(cn.same_side, q_done);
+            let v_init = edge_v(cn.same_side, f64::from(cn.log[0].1));
             let raw_e = sib_logit(v_search) - sib_logit(v_init);
             if !raw_e.is_finite() {
                 continue;
@@ -3765,11 +3919,15 @@ impl Tier1 {
         for &ch in children {
             let cn = &self.nodes[ch as usize];
             let done_n = cn.n.saturating_sub(cn.inflight);
-            if done_n < 2 || cn.terminal.is_some() || cn.log.is_empty() {
+            if done_n < 2 || cn.terminal.is_some() || cn.log.is_empty() || cn.is_synthetic() {
                 continue;
             }
             let q_done = cn.pm.unwrap_or_else(|| {
-                let w_done = (cn.w - f64::from(cn.inflight)).max(0.0);
+                let w_done = if cn.same_side {
+                    cn.w.max(0.0)
+                } else {
+                    (cn.w - f64::from(cn.inflight)).max(0.0)
+                };
                 let denom = if cn.short == 0.0 {
                     f64::from(done_n)
                 } else {
@@ -3777,8 +3935,8 @@ impl Tier1 {
                 };
                 (w_done / denom).clamp(0.0, 1.0)
             });
-            let v_search = 1.0 - q_done;
-            let v_init = 1.0 - f64::from(cn.log[0].1);
+            let v_search = edge_v(cn.same_side, q_done);
+            let v_init = edge_v(cn.same_side, f64::from(cn.log[0].1));
             let e_i = sib_logit(v_search) - sib_logit(v_init);
             if !e_i.is_finite() {
                 continue;
@@ -3964,7 +4122,7 @@ impl Tier1 {
     #[inline]
     fn interior_sib_shift(&self, t: u32, ch: u32) -> f64 {
         let cn = &self.nodes[ch as usize];
-        if cn.terminal.is_some() || cn.n.saturating_sub(cn.inflight) >= 2 {
+        if cn.terminal.is_some() || cn.is_synthetic() || cn.n.saturating_sub(cn.inflight) >= 2 {
             return 0.0;
         }
         let Some(cache) = self.nodes[t as usize].cache.as_ref() else {
@@ -3999,7 +4157,7 @@ impl Tier1 {
             return 0.0;
         }
         let cn = &self.nodes[ch as usize];
-        if cn.terminal.is_some() || cn.n.saturating_sub(cn.inflight) >= 2 {
+        if cn.terminal.is_some() || cn.is_synthetic() || cn.n.saturating_sub(cn.inflight) >= 2 {
             return 0.0;
         }
         let eta_f = if cn.fates_key != 0 {
@@ -4025,7 +4183,7 @@ impl Tier1 {
             return q_base;
         };
         let cn = &self.nodes[ch as usize];
-        if cn.terminal.is_some() {
+        if cn.terminal.is_some() || cn.is_synthetic() {
             return q_base;
         }
         let done_n = cn.n.saturating_sub(cn.inflight);
@@ -4118,8 +4276,7 @@ impl Tier1 {
             }
             let cn = &self.nodes[ch as usize];
             if cn.done_n() >= 2 {
-                if let Some(dq) = cn.done_q() {
-                    let q_root = 1.0 - dq;
+                if let Some(q_root) = cn.done_q_for_parent() {
                     if !q_root.is_finite() {
                         continue;
                     }
@@ -4166,8 +4323,7 @@ impl Tier1 {
             let cn = &self.nodes[ch as usize];
             let dn = cn.done_n();
             if dn >= 2 {
-                if let Some(dq) = cn.done_q() {
-                    let q_root = 1.0 - dq;
+                if let Some(q_root) = cn.done_q_for_parent() {
                     if q_root.is_finite() {
                         top.push((dn, q_root));
                     }
@@ -4529,6 +4685,7 @@ impl Tier1 {
         self.root_sib_dirty = true;
         let g = self.visits_done;
         let mark_inter_sib = self.params.sib_reprice_interior > 0;
+        let mut root_v = v;
         for &t in path.iter().rev() {
             let nd = &mut self.nodes[t as usize];
             nd.n += 1;
@@ -4542,8 +4699,10 @@ impl Tier1 {
                     cache.sib_dirty = true;
                 }
             }
+            let same = nd.same_side;
+            root_v = v;
             self.sync_child(t);
-            v = 1.0 - v;
+            v = edge_v(same, v);
         }
         if self.params.frac_visits > 0 {
             for &t in path {
@@ -4559,7 +4718,7 @@ impl Tier1 {
             for w in path.windows(2) {
                 let (a, b) = (w[0], w[1]);
                 let bn = &self.nodes[b as usize];
-                let (sink, q) = (bn.sink, 1.0 - bn.q() as f32);
+                let (sink, q) = (bn.sink, bn.q_for_parent() as f32);
                 if sink == NONE {
                     continue;
                 }
@@ -4576,7 +4735,7 @@ impl Tier1 {
             Vec::with_capacity(path.len())
         };
         buf.extend_from_slice(path);
-        self.recent.push_back((buf, 1.0 - v));
+        self.recent.push_back((buf, root_v));
         if g >= self.last_compact_at.saturating_add(64) {
             self.sweep_cold_interior_lattices(g);
         }
@@ -4677,7 +4836,7 @@ impl Tier1 {
                     .children
                     .iter()
                     .filter(|&&c| self.nodes[c as usize].log.len() >= m)
-                    .map(|&c| 1.0 - self.nodes[c as usize].q())
+                    .map(|&c| self.nodes[c as usize].q_for_parent())
                     .fold(f64::NEG_INFINITY, f64::max);
                 if est.is_finite() {
                     own = est;
@@ -4704,7 +4863,7 @@ impl Tier1 {
                 .filter(|&&c| !self.nodes[c as usize].log.is_empty())
                 .map(|&c| {
                     let cn = &self.nodes[c as usize];
-                    let v = 1.0 - cn.q();
+                    let v = cn.q_for_parent();
                     if n0 > 0.0 {
                         let k = if cn.short > 0.0 { cn.ne() } else { cn.log.len() as f64 };
                         (k * v + n0 * own) / (k + n0)
@@ -4745,7 +4904,7 @@ impl Tier1 {
                     } else {
                         f64::from(cn.log.len() as u32)
                     };
-                    (w, w * powp((1.0 - cn.q()).clamp(0.0, 1.0), p))
+                    (w, w * powp(cn.q_for_parent().clamp(0.0, 1.0), p))
                 };
                 self.nodes[c as usize].pm_contrib = (w, x);
                 sw += w;
@@ -4754,7 +4913,7 @@ impl Tier1 {
             let cache = self.nodes[t as usize].cache.as_mut().expect("cache");
             if cache.pm_p != p {
                 for entry in &mut cache.frac_open {
-                    entry.pow_1mv0 = powp((1.0 - entry.v0).clamp(0.0, 1.0), p);
+                    entry.pow_1mv0 = powp(edge_v(entry.same_side, entry.v0).clamp(0.0, 1.0), p);
                 }
             }
             cache.pm_p = p;
@@ -4932,13 +5091,14 @@ impl Tier1 {
                 }
                 let lazy_pow = self.nodes[c as usize].lazy_pow;
                 let v0 = f64::from(self.nodes[c as usize].log[0].1);
+                let v0_p = edge_v(self.nodes[c as usize].same_side, v0);
                 let f_old = p_exp * cur_lazy_scale;
                 let d_rem = (1.0 - f_old).max(0.0);
                 {
                     let cache = self.nodes[t as usize].cache.as_mut().expect("cache");
                     cache.lazy_count -= 1;
                     cache.lazy_sum_p -= p_exp;
-                    cache.lazy_sum_pv -= p_exp * (1.0 - v0);
+                    cache.lazy_sum_pv -= p_exp * v0_p;
                     cache.lazy_sum_px -= p_exp * lazy_pow;
                     if cache.lazy_count == 0 {
                         cache.lazy_sum_p = 0.0;
@@ -4958,7 +5118,7 @@ impl Tier1 {
                     cn.pm_contrib.1 += d_stored * lazy_pow;
                 }
                 total_d += d_rem;
-                total_dv += d_rem * (1.0 - v0);
+                total_dv += d_rem * v0_p;
                 if pm_p > 0.0 {
                     delta_pm_sw += d_rem;
                     delta_pm_sx += d_rem * lazy_pow;
@@ -5050,14 +5210,14 @@ impl Tier1 {
                         if cn.inflight == 0 && !cn.option && (cn.pm.is_some() || cn.n == 1) {
                             let lazy_pow = if pm_p > 0.0 {
                                 if let Some(pm) = cn.pm {
-                                    powp((1.0 - pm).clamp(0.0, 1.0), pm_p)
+                                    powp(edge_v(cn.same_side, pm).clamp(0.0, 1.0), pm_p)
                                 } else {
                                     entry.pow_1mv0
                                 }
                             } else {
                                 0.0
                             };
-                            grad.push((c, p_exp, entry.v0, lazy_pow));
+                            grad.push((c, p_exp, edge_v(cn.same_side, entry.v0), lazy_pow));
                             open.swap_remove(i);
                             continue;
                         }
@@ -5069,6 +5229,8 @@ impl Tier1 {
             let c = entry.child;
             let idx = entry.idx as usize;
             let v0 = entry.v0;
+            let same_side = entry.same_side;
+            let v0_p = edge_v(same_side, v0);
             let pow_1mv0 = entry.pow_1mv0;
             let d = f - entry.frac;
             open[i].frac = f;
@@ -5077,12 +5239,12 @@ impl Tier1 {
             cn.w += d * v0;
             cn.short -= d;
             total_d += d;
-            total_dv += d * (1.0 - v0);
+            total_dv += d * v0_p;
             let mut grad_pow = None;
             if !ww && cn.inflight == 0 {
                 if let Some(pm) = cn.pm {
                     let lp = if pm_p > 0.0 {
-                        let lp = powp((1.0 - pm).clamp(0.0, 1.0), pm_p);
+                        let lp = powp(edge_v(same_side, pm).clamp(0.0, 1.0), pm_p);
                         let dx = d * lp;
                         cn.pm_contrib.0 += d;
                         cn.pm_contrib.1 += dx;
@@ -5129,7 +5291,7 @@ impl Tier1 {
                     raw > 0.0
                 };
                 if is_known {
-                    grad.push((c, p_exp, v0, grad_pow.unwrap()));
+                    grad.push((c, p_exp, v0_p, grad_pow.unwrap()));
                     open.swap_remove(i);
                 } else {
                     i += 1;
@@ -5146,10 +5308,10 @@ impl Tier1 {
                 cn.lazy_pow = lazy_pow;
             }
             let cache = self.nodes[t as usize].cache.as_mut().expect("cache");
-            for (c, p_exp, v0, lazy_pow) in grad {
+            for (c, p_exp, v0_p, lazy_pow) in grad {
                 cache.lazy_count += 1;
                 cache.lazy_sum_p += p_exp;
-                cache.lazy_sum_pv += p_exp * (1.0 - v0);
+                cache.lazy_sum_pv += p_exp * v0_p;
                 cache.lazy_sum_px += p_exp * lazy_pow;
                 cache.lazy_heap.push(LazyFracItem { p_exp, child: c });
             }
@@ -5184,8 +5346,11 @@ impl Tier1 {
                 an.w += dv;
                 an.short -= total_d;
                 let next = an.parent;
+                let same = an.same_side;
                 self.sync_child(a);
-                dv = total_d - dv;
+                if !same {
+                    dv = total_d - dv;
+                }
                 a = next;
             }
         }
@@ -5343,11 +5508,13 @@ impl Tier1 {
 
     /// The root child `c`'s turn lies below [`Self::focus`].
     fn under_focus(&self, c: u32) -> bool {
+        let sink = self.nodes[c as usize].sink;
+        if sink == NONE {
+            return false;
+        }
         let l = self.lattice(0);
         let fk = l.nodes[self.focus as usize].key;
-        l.nodes[self.nodes[c as usize].sink as usize]
-            .key
-            .includes(&fk)
+        l.nodes[sink as usize].key.includes(&fk)
     }
 
     /// The root's turns below [`Self::focus`] and their visits.
@@ -5463,7 +5630,9 @@ impl Tier1 {
             nd.n -= 1;
             nd.inflight -= 1;
         }
-        nd.w += sign;
+        if !nd.same_side {
+            nd.w += sign;
+        }
         self.sync_child(t);
     }
 
@@ -5498,7 +5667,7 @@ impl Tier1 {
             .iter()
             .map(|&c| {
                 let cn = &self.nodes[c as usize];
-                (cn.sink, (1.0 - cn.q()) as f32, cn.n)
+                (cn.sink, cn.q_for_parent() as f32, cn.n)
             })
             .collect()
     }
@@ -5860,11 +6029,15 @@ impl Tier1 {
             let v0 = cn
                 .log
                 .first()
-                .map(|e| 1.0 - f64::from(e.1))
+                .map(|e| edge_v(cn.same_side, f64::from(e.1)))
                 .or_else(|| {
-                    l.and_then(|lat| lat.nodes.get(cn.sink as usize))
-                        .and_then(|nd| nd.value)
-                        .map(f64::from)
+                    (cn.sink != NONE)
+                        .then(|| {
+                            l.and_then(|lat| lat.nodes.get(cn.sink as usize))
+                                .and_then(|nd| nd.value)
+                                .map(f64::from)
+                        })
+                        .flatten()
                 });
             if let Some(v) = v0.filter(|v| v.is_finite()) {
                 vals.push(v);
@@ -6107,7 +6280,7 @@ impl Tier1 {
                 continue;
             }
             let done_n = cn.n.saturating_sub(cn.inflight);
-            let q_root = 1.0 - cn.q();
+            let q_root = cn.q_for_parent();
             let e = cores
                 .entry(cn.core_key)
                 .or_insert((0, 0, f64::NEG_INFINITY, NONE));
@@ -6557,7 +6730,7 @@ impl Tier1 {
             }
             self.visits_done += 1;
         } else {
-            let p = mem::take(&mut vis.path);
+            let p = take(&mut vis.path);
             let ww = if self.params.frac_visits > 0 {
                 let k = self.nodes[wt as usize].children.len() - 1;
                 let pi_k = self.pi_prime_at(wt, k);
@@ -6571,12 +6744,13 @@ impl Tier1 {
                 cn.w *= ww;
                 cn.short = 1.0 - ww;
                 let v0 = f64::from(cn.log[0].1);
+                let same_side = cn.same_side;
                 let c_idx = cn.child_idx;
                 if self.params.frac_visits > 0 {
                     let use_fv2 = self.params.frac_visits == 2;
                     if let Some(cache) = self.nodes[wt as usize].cache.as_mut() {
                         let pow_1mv0 = if cache.pm_p > 0.0 {
-                            powp((1.0 - v0).clamp(0.0, 1.0), cache.pm_p)
+                            powp(edge_v(same_side, v0).clamp(0.0, 1.0), cache.pm_p)
                         } else {
                             0.0
                         };
@@ -6607,6 +6781,7 @@ impl Tier1 {
                             pow_1mv0,
                             p_exp,
                             frac: ww,
+                            same_side,
                         });
                         cache.frac_dirty = true;
                     }
@@ -6700,6 +6875,11 @@ impl Tier1 {
             compacted: false,
             origin: ORIGIN_LATTICE,
             burst_promoted: 0,
+            same_side: false,
+            special_turn: None,
+            synth_necro_checked: false,
+            synth_resign_checked: false,
+            pending_synth: Vec::new(),
         };
         let (sel_q_p, mut_q_p, mut_sd, denom) = self.child_sel_vals(&node);
         let need_pos = self.nodes[t as usize]
@@ -6861,6 +7041,257 @@ impl Tier1 {
         }
         self.sync_child(id);
         id
+    }
+
+    /// Create and immediately attach a synthetic multi-point child (`ORIGIN_RESET_LETHAL`
+    /// or `ORIGIN_RESIGN`, `sink = NONE`, `prefix = [NONE; 3]`) with child-mover-POV value
+    /// `v_child`.
+    pub fn add_synthetic_child(
+        &mut self,
+        t: u32,
+        state: StepState,
+        v_child: f32,
+        same_side: bool,
+        origin: u8,
+        special_turn: SpecialTurn,
+    ) -> u32 {
+        let cid = self.alloc_synthetic_node(t, state, same_side, origin, special_turn);
+        self.attach_synthetic_child(t, cid, v_child);
+        cid
+    }
+
+    fn alloc_synthetic_node(
+        &mut self,
+        t: u32,
+        state: StepState,
+        same_side: bool,
+        origin: u8,
+        special_turn: SpecialTurn,
+    ) -> u32 {
+        let ck = if origin == ORIGIN_RESET_LETHAL {
+            CORE_KEY_RESET_LETHAL
+        } else {
+            CORE_KEY_RESIGN
+        };
+        let terminal = state.is_terminal().then(|| state.terminal_value());
+        let id = self.nodes.len() as u32;
+        self.nodes.push(T1Node {
+            state,
+            parent: t,
+            sink: NONE,
+            lattice: None,
+            terminal,
+            n: 0,
+            w: 0.0,
+            short: 0.0,
+            frac: 1.0,
+            children: Vec::new(),
+            widen_done: false,
+            found: 0,
+            found_visit: 0,
+            turns_found: 0,
+            log: Vec::new(),
+            widening: 0,
+            trunk: None,
+            option: false,
+            pending: 0,
+            inflight: 0,
+            chose: 0,
+            value_pending: false,
+            fresh_v: None,
+            prefix: [NONE; 3],
+            core_key: ck,
+            fates_key: ck,
+            core_v2: None,
+            trace: Vec::new(),
+            pm: None,
+            cdf: None,
+            bs: None,
+            child_idx: NONE,
+            pm_contrib: (0.0, 0.0),
+            lazy_p: 0.0,
+            lazy_pow: 0.0,
+            cache: None,
+            last_visit: self.visits_done,
+            compacted: false,
+            origin,
+            burst_promoted: 0,
+            same_side,
+            special_turn: Some(special_turn),
+            synth_necro_checked: false,
+            synth_resign_checked: false,
+            pending_synth: Vec::new(),
+        });
+        id
+    }
+
+    fn attach_synthetic_child(&mut self, t: u32, id: u32, v_child: f32) {
+        self.materialize_lazy_parent(t);
+        let found_visit = if t == 0 {
+            self.nodes[0].n + self.root_inflight
+        } else {
+            self.nodes[t as usize].n
+        };
+        let pt = &mut self.nodes[t as usize];
+        pt.turns_found += 1;
+        let found = pt.turns_found;
+        let child_idx = pt.children.len() as u32;
+        {
+            let cn = &mut self.nodes[id as usize];
+            cn.n = 1;
+            cn.w = f64::from(v_child);
+            cn.short = 0.0;
+            cn.frac = 1.0;
+            cn.found = found;
+            cn.found_visit = found_visit;
+            cn.child_idx = child_idx;
+            cn.log.push((self.visits_done + 1, v_child));
+            cn.last_visit = self.visits_done;
+            cn.fresh_v = None;
+            cn.value_pending = false;
+        }
+        let (sel_q_p, mut_q_p, mut_sd, denom) = self.child_sel_vals(&self.nodes[id as usize]);
+        let need_pos = self.nodes[t as usize]
+            .cache
+            .as_ref()
+            .is_some_and(|c| c.dedup_ready);
+        let pk = if need_pos {
+            let cn = &self.nodes[id as usize];
+            let k = if self.params.ply_dedup {
+                cn.state.base.pos_key()
+            } else {
+                cn.state.base.key()
+            };
+            Some((k, cn.state.flipped))
+        } else {
+            None
+        };
+        self.nodes[t as usize].children.push(id);
+        if let Some(cache) = self.nodes[t as usize].cache.as_mut() {
+            if let Some(pk) = pk {
+                cache.pos.insert(pk, id);
+            }
+            cache.sel_q_p.push(sel_q_p);
+            cache.mut_q_p.push(mut_q_p);
+            cache.mut_sd.push(mut_sd);
+            cache.sel_denom.push(denom);
+            cache.pri_valid = false;
+            cache.en_valid = false;
+            cache.frac_scale_done = 0.0;
+            cache.frac_dirty = true;
+            cache.frac_p_valid = false;
+        }
+        self.sync_child(id);
+    }
+
+    /// Discover and queue synthetic multi-point children (`NecroReset` at both root & interior;
+    /// `Resign` immediately at root and at `done_n >= 4` for interior nodes).
+    fn ensure_synthetic_candidates(&mut self, t: u32) {
+        if t == 0 && (self.root_at != 0 || self.focus != NONE) {
+            return;
+        }
+        let (ptw, scores, post_reset, necro_done, resign_done, done_n, flipped, salt, root_turn) = {
+            let nd = &self.nodes[t as usize];
+            if nd.terminal.is_some() || nd.state.base.points_to_win <= 1 {
+                return;
+            }
+            (
+                nd.state.base.points_to_win,
+                nd.state.base.scores,
+                nd.state.base.post_reset_same_turn,
+                nd.synth_necro_checked,
+                nd.synth_resign_checked,
+                nd.done_n(),
+                nd.state.flipped,
+                nd.state.salt,
+                nd.state.root_turn,
+            )
+        };
+        if !necro_done && scores[0] + 1 < ptw {
+            self.nodes[t as usize].synth_necro_checked = true;
+            let base = self.nodes[t as usize].state.base.state.clone();
+            if let Some(pt) = necro_kill_min_rebate(&base) {
+                let child_st = StepState::begin_canonical(
+                    pt.post_state,
+                    flipped,
+                    None,
+                    salt,
+                    TurnSpec::empty(),
+                    root_turn,
+                );
+                let cid = self.alloc_synthetic_node(
+                    t,
+                    child_st,
+                    true,
+                    ORIGIN_RESET_LETHAL,
+                    SpecialTurn::NecroReset(pt.actions),
+                );
+                self.nodes[t as usize].pending_synth.push(cid);
+            }
+        }
+        if !resign_done && !post_reset && scores[1] + 1 < ptw && (t == 0 || done_n >= 4) {
+            self.nodes[t as usize].synth_resign_checked = true;
+            let base = self.nodes[t as usize].state.base.state.clone();
+            let frontier = resign_pareto_frontier(&base);
+            for pt in frontier {
+                let child_st = StepState::begin_canonical(
+                    pt.post_state.rotated(),
+                    !flipped,
+                    None,
+                    salt,
+                    TurnSpec::empty(),
+                    root_turn,
+                );
+                let cid = self.alloc_synthetic_node(
+                    t,
+                    child_st,
+                    false,
+                    ORIGIN_RESIGN,
+                    SpecialTurn::Resign(pt.actions),
+                );
+                self.nodes[t as usize].pending_synth.push(cid);
+            }
+        }
+    }
+
+    /// Advance one pending synthetic child at node `t` via `Need1::NodeValue` or attach it
+    /// once its value (or terminal score) is ready.
+    fn step_pending_synth(&mut self, vis: &mut Visit, t: u32) -> Option<Need1> {
+        if self.nodes[t as usize].pending_synth.is_empty() {
+            return None;
+        }
+        let ready_pos = self.nodes[t as usize]
+            .pending_synth
+            .iter()
+            .position(|&cid| {
+                let cn = &self.nodes[cid as usize];
+                cn.terminal.is_some() || cn.fresh_v.is_some()
+            });
+        if let Some(pos) = ready_pos {
+            let cid = self.nodes[t as usize].pending_synth.remove(pos);
+            let cn = &self.nodes[cid as usize];
+            let v_child = cn.terminal.or(cn.fresh_v).expect("ready synthetic value");
+            let same = cn.same_side;
+            self.attach_synthetic_child(t, cid, v_child);
+            self.end_visit(vis);
+            let p = take(&mut vis.path);
+            self.backup(&p, edge_v(same, f64::from(v_child)));
+            self.stats.visits += 1;
+            if self.root_inflight == 0 {
+                self.flush_all_lazy();
+            }
+            return Some(Need1::Done);
+        }
+        let next_req = self.nodes[t as usize]
+            .pending_synth
+            .iter()
+            .copied()
+            .find(|&cid| !self.nodes[cid as usize].value_pending);
+        if let Some(cid) = next_req {
+            self.nodes[cid as usize].value_pending = true;
+            return Some(Need1::NodeValue { t: cid });
+        }
+        None
     }
 
     /// Run visit `vis` until it needs the net, waits on another visit's
@@ -7464,7 +7895,7 @@ impl Tier1 {
             let nd = &self.nodes[t as usize];
             if let Some(v) = nd.terminal {
                 self.end_visit(vis);
-                let p = mem::take(&mut vis.path);
+                let p = take(&mut vis.path);
                 self.backup(&p, f64::from(v));
                 self.stats.visits += 1;
                 if self.root_inflight == 0 {
@@ -7520,6 +7951,10 @@ impl Tier1 {
                 self.nodes[t as usize].lattice = Some(l);
                 self.nodes[t as usize].last_visit = self.visits_done;
                 self.nodes[t as usize].compacted = false;
+            }
+            self.ensure_synthetic_candidates(t);
+            if let Some(need) = self.step_pending_synth(vis, t) {
+                return Ok(need);
             }
             if self.core_pool_active_at(t) {
                 if let Some(cand) = self.try_promote_core_pool_at(t) {
@@ -7697,7 +8132,7 @@ impl Tier1 {
                 None if self.nodes[t as usize].n > 0 => {
                     let v = self.nodes[t as usize].q();
                     self.end_visit(vis);
-                    let p = mem::take(&mut vis.path);
+                    let p = take(&mut vis.path);
                     self.backup(&p, v);
                     self.stats.visits += 1;
                     if self.root_inflight == 0 {
@@ -8654,7 +9089,7 @@ impl Tier1 {
                 .iter()
                 .map(|&c| &self.nodes[c as usize])
                 .filter(|c| c.n >= min)
-                .map(|c| 1.0 - c.q())
+                .map(|c| c.q_for_parent())
                 .fold(f64::NEG_INFINITY, f64::max)
         };
         let mut vstar = best(m);
@@ -8677,7 +9112,9 @@ impl Tier1 {
                 .iter()
                 .map(|&c| &self.nodes[c as usize])
                 .filter(|c| c.n >= m && !c.log.is_empty())
-                .map(|c| logit(1.0 - c.q()) - logit(1.0 - f64::from(c.log[0].1)))
+                .map(|c| {
+                    logit(c.q_for_parent()) - logit(edge_v(c.same_side, f64::from(c.log[0].1)))
+                })
                 .collect();
             if xs.is_empty() {
                 0.0
@@ -8852,9 +9289,9 @@ impl Tier1 {
                 let done_n = cn.n.saturating_sub(cn.inflight);
                 let (verified, n, q) = if reuse_static {
                     let v0 = cn.log.first().map_or(cn.q(), |e| f64::from(e.1));
-                    (false, 1u32, 1.0 - v0)
+                    (false, 1u32, edge_v(cn.same_side, v0))
                 } else {
-                    (done_n >= 2, done_n.max(1), 1.0 - cn.q())
+                    (done_n >= 2, done_n.max(1), cn.q_for_parent())
                 };
                 let gi = if let Some(&idx) = self.core_ts_idx.get(&cn.core_key) {
                     idx
@@ -9100,9 +9537,9 @@ impl Tier1 {
                 let done_n = cn.n.saturating_sub(cn.inflight);
                 let (verified, n, q) = if reuse_static {
                     let v0 = cn.log.first().map_or(cn.q(), |e| f64::from(e.1));
-                    (false, 1u32, 1.0 - v0)
+                    (false, 1u32, edge_v(cn.same_side, v0))
                 } else {
-                    (done_n >= 2, done_n.max(1), 1.0 - cn.q())
+                    (done_n >= 2, done_n.max(1), cn.q_for_parent())
                 };
                 let gk = if lvl == 2 { cn.core_key } else { u64::from(x) };
                 let gi = if let Some(&idx) = self.core_ts_idx.get(&gk) {
@@ -9173,7 +9610,7 @@ impl Tier1 {
             } else {
                 self.ts_sd(n)
             };
-            let mean = 1.0 - q;
+            let mean = edge_v(cn.same_side, q);
             if mean + 7.5 * sd <= best.0 {
                 continue;
             }
@@ -9210,7 +9647,7 @@ impl Tier1 {
                 e.1 = v;
             }
         }
-        let v = nd.q();
+        let v = nd.q_for_parent();
         self.sync_child(t);
         self.end_visit(vis);
         let p = &vis.path[..vis.path.len() - 1];
@@ -9219,7 +9656,7 @@ impl Tier1 {
             self.nodes[a as usize].chose += 1;
         }
         let p = p.to_vec();
-        self.backup(&p, 1.0 - v);
+        self.backup(&p, v);
         self.stats.visits += 1;
         self.stats.options_chosen += 1;
     }
@@ -9232,7 +9669,7 @@ impl Tier1 {
         let best = self.nodes[wt as usize]
             .children
             .iter()
-            .map(|&c| 1.0 - self.nodes[c as usize].q())
+            .map(|&c| self.nodes[c as usize].q_for_parent())
             .fold(f64::NEG_INFINITY, f64::max);
         if !best.is_finite() {
             return false;
@@ -9250,7 +9687,7 @@ impl Tier1 {
         let nd = &self.nodes[wt as usize];
         let vals = nd.children.iter().map(|&c| {
             let cn = &self.nodes[c as usize];
-            (cn.n, 1.0 - cn.q())
+            (cn.n, cn.q_for_parent())
         });
         let best = vals.clone().map(|e| e.1).fold(f64::NAN, f64::max);
         let lead = vals
@@ -9337,17 +9774,17 @@ impl Tier1 {
             .map(|&c| {
                 let cn = &self.nodes[c as usize];
                 let n = f64::from(cn.n.max(1));
-                (c, 1.0 - cn.q() + drift / n, (a / n + b).sqrt())
+                (c, cn.q_for_parent() + drift / n, (a / n + b).sqrt())
             })
             .collect();
         let firsts: Vec<f64> = if can_widen {
             nd.children
                 .iter()
                 .filter_map(|&c| {
-                    self.nodes[c as usize]
-                        .log
+                    let cn = &self.nodes[c as usize];
+                    cn.log
                         .first()
-                        .map(|e| 1.0 - f64::from(e.1) + drift)
+                        .map(|e| edge_v(cn.same_side, f64::from(e.1)) + drift)
                 })
                 .collect()
         } else {
@@ -9419,10 +9856,8 @@ impl Tier1 {
             .children
             .iter()
             .filter_map(|&c| {
-                self.nodes[c as usize]
-                    .log
-                    .first()
-                    .map(|e| 1.0 - f64::from(e.1))
+                let cn = &self.nodes[c as usize];
+                cn.log.first().map(|e| edge_v(cn.same_side, f64::from(e.1)))
             })
             .collect();
         if firsts.is_empty() {
@@ -9478,7 +9913,12 @@ impl Tier1 {
             } else {
                 let mut f = self.bs_pseudo(t, self.params.bs_m).unwrap_or([1f32; BS_G]);
                 for c in kids {
-                    let d = bs_for_parent(&self.bs_dist(c));
+                    let dist_c = self.bs_dist(c);
+                    let d = if self.nodes[c as usize].same_side {
+                        dist_c
+                    } else {
+                        bs_for_parent(&dist_c)
+                    };
                     for i in 0..BS_G {
                         f[i] *= d[i];
                     }
@@ -9507,7 +9947,7 @@ impl Tier1 {
                 let cn = &self.nodes[c as usize];
                 let n = cn.log.len().max(1) as f64;
                 let fly = cn.n.saturating_sub(cn.log.len() as u32);
-                (c, 1.0 - cn.q(), (a / n + b).sqrt(), fly)
+                (c, cn.q_for_parent(), (a / n + b).sqrt(), fly)
             })
             .collect();
         if arms.is_empty() {
@@ -9565,7 +10005,12 @@ impl Tier1 {
         let mut own = [1f32; BS_G];
         for &c in &kids {
             if !self.nodes[c as usize].log.is_empty() {
-                let d = bs_for_parent(&self.bs_dist(c));
+                let dist_c = self.bs_dist(c);
+                let d = if self.nodes[c as usize].same_side {
+                    dist_c
+                } else {
+                    bs_for_parent(&dist_c)
+                };
                 for i in 0..BS_G {
                     own[i] *= d[i];
                 }
@@ -9576,8 +10021,8 @@ impl Tier1 {
         let mut best_q = (f64::NEG_INFINITY, NONE);
         for &c in &kids {
             let cn = &self.nodes[c as usize];
-            if !cn.log.is_empty() && 1.0 - cn.q() > best_q.0 {
-                best_q = (1.0 - cn.q(), c);
+            if !cn.log.is_empty() && cn.q_for_parent() > best_q.0 {
+                best_q = (cn.q_for_parent(), c);
             }
         }
         let mut pick = (f64::NEG_INFINITY, TsPick::Nothing);
@@ -9585,7 +10030,12 @@ impl Tier1 {
             if self.nodes[c as usize].log.is_empty() {
                 continue;
             }
-            let d = bs_for_parent(&self.bs_dist(c));
+            let dist_c = self.bs_dist(c);
+            let d = if self.nodes[c as usize].same_side {
+                dist_c
+            } else {
+                bs_for_parent(&dist_c)
+            };
             let below = bs_cdf_at(&d, vstar);
             let cn = &self.nodes[c as usize];
             let fly = cn.n.saturating_sub(cn.log.len() as u32);
@@ -9644,15 +10094,20 @@ impl Tier1 {
         // Per arm: centre and spread scale for the parent's mover, and the
         // distribution whose deviations from its mean are drawn (negated:
         // a child's CDF is for its own mover).
-        let mut arms: Vec<(u32, f64, f64, Option<crate::cdf::Dist>)> =
-            Vec::with_capacity(kids.len());
+        let mut arms: Vec<(u32, f64, f64, bool, Option<Dist>)> = Vec::with_capacity(kids.len());
         for &c in &kids {
             let d = self.node_dist(c, head);
             let cn = &self.nodes[c as usize];
             let n = f64::from(cn.n.max(1));
             let shrink = (k0 / (k0 + n - 1.0)).sqrt();
             let gauss = (a / n + b).sqrt();
-            arms.push((c, 1.0 - cn.q(), if d.is_some() { shrink } else { gauss }, d));
+            arms.push((
+                c,
+                cn.q_for_parent(),
+                if d.is_some() { shrink } else { gauss },
+                cn.same_side,
+                d,
+            ));
         }
         let widen_arm = if can_widen {
             let v0 = self.nodes[t as usize].log.first().map(|e| f64::from(e.1));
@@ -9665,15 +10120,22 @@ impl Tier1 {
         } else {
             1.0
         };
-        fn normal(rng: &mut rand_chacha::ChaCha8Rng) -> f64 {
+        fn normal(rng: &mut ChaCha8Rng) -> f64 {
             let (u, v): (f64, f64) = (rng.gen::<f64>().max(1e-12), rng.gen());
-            (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
+            (-2.0 * u.ln()).sqrt() * (TAU * v).cos()
         }
-        let draw = |rng: &mut rand_chacha::ChaCha8Rng| -> usize {
+        let draw = |rng: &mut ChaCha8Rng| -> usize {
             let mut best = (f64::NEG_INFINITY, 0);
-            for (i, (_, m, sc, d)) in arms.iter().enumerate() {
+            for (i, (_, m, sc, same, d)) in arms.iter().enumerate() {
                 let x = match d {
-                    Some(d) => m - (d.quantile(rng.gen_range(1e-6..1.0 - 1e-6)) - d.mean()) * sc,
+                    Some(d) => {
+                        let dev = (d.quantile(rng.gen_range(1e-6..1.0 - 1e-6)) - d.mean()) * sc;
+                        if *same {
+                            m + dev
+                        } else {
+                            m - dev
+                        }
+                    }
                     None => m + sc * normal(rng),
                 };
                 if x > best.0 {
@@ -9719,7 +10181,7 @@ impl Tier1 {
             .children
             .iter()
             .filter(|&&c| self.nodes[c as usize].log.len() >= m)
-            .map(|&c| 1.0 - self.filtered_max(c, m))
+            .map(|&c| edge_v(self.nodes[c as usize].same_side, self.filtered_max(c, m)))
             .fold(f64::NEG_INFINITY, f64::max);
         if best.is_finite() {
             best
@@ -9739,15 +10201,14 @@ impl Tier1 {
             let proven_score = |cid: u32| -> Option<(u8, f64, u32)> {
                 let cn = &self.nodes[cid as usize];
                 if let Some(v) = cn.terminal {
-                    let q_root = 1.0 - f64::from(v);
+                    let q_root = edge_v(cn.same_side, f64::from(v));
                     if q_root > 0.5 {
                         return Some((2, q_root, cn.done_n()));
                     }
                 }
                 let dn = cn.done_n();
                 if dn >= 4 {
-                    if let Some(dq) = cn.done_q() {
-                        let q_root = 1.0 - dq;
+                    if let Some(q_root) = cn.done_q_for_parent() {
                         if q_root >= 0.985 {
                             return Some((1, q_root, dn));
                         }
@@ -9777,7 +10238,7 @@ impl Tier1 {
             let min_n = self.params.pick_lcb_min_n.max(1);
             let score = |cid: u32| -> f64 {
                 let nd = &self.nodes[cid as usize];
-                (1.0 - nd.q()) - c_lcb / f64::from(nd.n).sqrt()
+                nd.q_for_parent() - c_lcb / f64::from(nd.n).sqrt()
             };
             let cmp_lcb = |&(ia, a): &(usize, u32), &(ib, b): &(usize, u32)| -> Ordering {
                 let (na, nb) = (&self.nodes[a as usize], &self.nodes[b as usize]);
@@ -9808,16 +10269,13 @@ impl Tier1 {
         }
         if self.params.pick_min_visits > 0 {
             let m = self.params.pick_min_visits as usize;
+            let fm_p = |c: u32| edge_v(self.nodes[c as usize].same_side, self.filtered_max(c, m));
             let b = root
                 .children
                 .iter()
                 .copied()
                 .filter(|&c| self.nodes[c as usize].log.len() >= m)
-                .max_by(|&a, &b| {
-                    self.filtered_max(a, m)
-                        .total_cmp(&self.filtered_max(b, m))
-                        .reverse()
-                });
+                .max_by(|&a, &b| fm_p(a).total_cmp(&fm_p(b)));
             if self.params.pick_margin > 0.0 {
                 // A higher-rated child replaces the most visited only when it
                 // clears the bar: at least `m` visits and a value at least
@@ -9825,10 +10283,11 @@ impl Tier1 {
                 // filtered maxes).
                 let mv = root.children.iter().copied().max_by(|&a, &b| {
                     let (x, y) = (&self.nodes[a as usize], &self.nodes[b as usize]);
-                    x.n.cmp(&y.n).then(y.q().total_cmp(&x.q()))
+                    x.n.cmp(&y.n)
+                        .then(x.q_for_parent().total_cmp(&y.q_for_parent()))
                 });
                 if let (Some(bc), Some(mvc)) = (b, mv) {
-                    let gain = self.filtered_max(mvc, m) - self.filtered_max(bc, m);
+                    let gain = fm_p(bc) - fm_p(mvc);
                     return Some(if gain >= f64::from(self.params.pick_margin) {
                         bc
                     } else {
@@ -9848,9 +10307,9 @@ impl Tier1 {
                 .copied()
                 .filter(|&c| self.nodes[c as usize].log.len() >= m)
                 .max_by(|&a, &b| {
-                    self.nodes[b as usize]
-                        .q()
-                        .total_cmp(&self.nodes[a as usize].q())
+                    self.nodes[a as usize]
+                        .q_for_parent()
+                        .total_cmp(&self.nodes[b as usize].q_for_parent())
                 });
             if b.is_some() {
                 return b;
@@ -9858,7 +10317,8 @@ impl Tier1 {
         }
         root.children.iter().copied().max_by(|&a, &b| {
             let (x, y) = (&self.nodes[a as usize], &self.nodes[b as usize]);
-            x.n.cmp(&y.n).then(y.q().total_cmp(&x.q()))
+            x.n.cmp(&y.n)
+                .then(x.q_for_parent().total_cmp(&y.q_for_parent()))
         })
     }
 }
@@ -11598,6 +12058,11 @@ mod tests {
                 compacted: false,
                 origin: ORIGIN_LATTICE,
                 burst_promoted: 0,
+                same_side: false,
+                special_turn: None,
+                synth_necro_checked: false,
+                synth_resign_checked: false,
+                pending_synth: Vec::new(),
             };
             nd.n = 1;
             let id = t.nodes.len() as u32;
@@ -13723,6 +14188,11 @@ mod tests {
                     compacted: false,
                     origin: ORIGIN_LATTICE,
                     burst_promoted: 0,
+                    same_side: false,
+                    special_turn: None,
+                    synth_necro_checked: false,
+                    synth_resign_checked: false,
+                    pending_synth: Vec::new(),
                 });
                 t.nodes[0].children.push(id);
             }
@@ -14190,6 +14660,11 @@ mod tests {
                     compacted: false,
                     origin: ORIGIN_LATTICE,
                     burst_promoted: 0,
+                    same_side: false,
+                    special_turn: None,
+                    synth_necro_checked: false,
+                    synth_resign_checked: false,
+                    pending_synth: Vec::new(),
                 });
                 t.nodes[0].children.push(id);
             }
@@ -14701,6 +15176,11 @@ mod tests {
                     compacted: false,
                     origin: ORIGIN_LATTICE,
                     burst_promoted: 0,
+                    same_side: false,
+                    special_turn: None,
+                    synth_necro_checked: false,
+                    synth_resign_checked: false,
+                    pending_synth: Vec::new(),
                 });
                 t.nodes[0].children.push(id);
             }
@@ -15809,4 +16289,245 @@ fn bs_quantile(f: &[f32; BS_G], q: f64) -> f64 {
     };
     let x = bs_x(i - 1) + a * (bs_x(i) - bs_x(i - 1));
     1.0 / (1.0 + (-x).exp())
+}
+
+#[cfg(test)]
+mod mp_tier1_tests {
+    use super::{
+        edge_v, SpecialTurn, T1Params, Tier1, ORIGIN_RESIGN, ORIGIN_RESET_LETHAL,
+    };
+    use crate::game::{MinionsMove, MinionsState};
+    use crate::lattice::tests::HashLatticeEval;
+    use crate::lattice::NONE;
+    use crate::map::{idx, NUM_CELLS};
+    use crate::steps::StepState;
+    use crate::units::{Unit, NUM_UNITS};
+
+    fn cell_code(side: u8, u: Unit) -> u8 {
+        1 + u as u8 + NUM_UNITS as u8 * side
+    }
+
+    fn mp_necro_kill_board() -> MinionsState {
+        let mut s = MinionsState::default().with_points_to_win(2);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.reinforcements = [[1, 0, 0, 0, 0], [1, 0, 0, 0, 0]];
+        s.turn = 2;
+        s.spawn_locked = false;
+        s.post_reset_same_turn = false;
+        s.money = [6, 6];
+        s.cells[idx(0, 0) as usize] = cell_code(0, Unit::Necromancer);
+        s.cells[idx(3, 3) as usize] = cell_code(1, Unit::Necromancer);
+        s.cells[idx(3, 2) as usize] = cell_code(0, Unit::Skeleton);
+        s.cells[idx(2, 3) as usize] = cell_code(0, Unit::Serpent);
+        s
+    }
+
+    #[test]
+    fn same_side_backup_power_mean_and_reroot() {
+        let base = mp_necro_kill_board();
+        let st_root = StepState::begin(&base, 1);
+        let mut p = T1Params::default();
+        p.backup_p = 4.0;
+        let mut t = Tier1::new(st_root.clone(), p);
+        // Seed root own value.
+        t.nodes[0].n = 1;
+        t.nodes[0].w = 0.4;
+        t.nodes[0].log.push((0, 0.4));
+
+        // Add normal child (same_side = false): child mover has q = 0.8 => parent sees 1 - 0.8 = 0.2.
+        let c_norm = t.add_synthetic_child(
+            0,
+            st_root.clone(),
+            0.8,
+            false,
+            ORIGIN_RESIGN,
+            SpecialTurn::Resign(vec![MinionsMove::Resign]),
+        );
+        t.backup(&[0], edge_v(false, 0.8));
+
+        // Add same_side child (NecroReset): child mover (= parent!) has q = 0.85 => parent sees 0.85!
+        let c_same = t.add_synthetic_child(
+            0,
+            st_root,
+            0.85,
+            true,
+            ORIGIN_RESET_LETHAL,
+            SpecialTurn::NecroReset(vec![]),
+        );
+        t.backup(&[0], edge_v(true, 0.85));
+
+        assert!((t.nodes[c_norm as usize].q_for_parent() - 0.2).abs() < 1e-6);
+        assert!((t.nodes[c_same as usize].q_for_parent() - 0.85).abs() < 1e-6);
+
+        // Backup along [0, c_same] with child mover value 0.90 must NOT flip across same_side edge!
+        t.backup(&[0, c_same], 0.90);
+        assert!((t.nodes[c_same as usize].q() - 0.875).abs() < 1e-6);
+        assert!((t.nodes[c_same as usize].q_for_parent() - 0.875).abs() < 1e-6);
+        // Power-mean at root must be > 0.70 (pulled up by c_same = 0.875, NOT inverted to 0.125!).
+        let root_pm = t.nodes[0].pm.expect("root power_mean");
+        assert!(root_pm > 0.70, "same_side power_mean inverted: {root_pm}");
+
+        // Reroot onto c_same must clear same_side, special_turn, and sink.
+        t.reroot(c_same);
+        assert!(!t.nodes[0].same_side);
+        assert!(t.nodes[0].special_turn.is_none());
+        assert_eq!(t.nodes[0].sink, NONE);
+    }
+
+    #[test]
+    fn same_side_virtual_loss_prevents_stampede_and_preserves_done_q() {
+        let base = mp_necro_kill_board();
+        let st_root = StepState::begin(&base, 2);
+        let mut p = T1Params::default();
+        p.vl_q = 1.0;
+        let mut t = Tier1::new(st_root.clone(), p);
+        t.nodes[0].n = 1;
+        t.nodes[0].w = 0.5;
+        t.nodes[0].log.push((0, 0.5));
+
+        let c_same = t.add_synthetic_child(
+            0,
+            st_root,
+            0.8,
+            true,
+            ORIGIN_RESET_LETHAL,
+            SpecialTurn::NecroReset(vec![]),
+        );
+        let before_sel = t.child_sel_vals(&t.nodes[c_same as usize]).0;
+        assert!((before_sel - 0.8).abs() < 1e-6);
+
+        // Apply 2 virtual losses on the same_side child: sel_q_p MUST DECREASE (no stampede!),
+        // while done_q() stays exactly 0.8!
+        t.virtual_loss(c_same, 1.0);
+        t.virtual_loss(c_same, 1.0);
+        let after_sel = t.child_sel_vals(&t.nodes[c_same as usize]).0;
+        assert!(
+            after_sel < before_sel - 0.3,
+            "virtual_loss on same_side must lower parent selection Q: before={before_sel} after={after_sel}"
+        );
+        assert!(
+            (t.nodes[c_same as usize].done_q().unwrap() - 0.8).abs() < 1e-6,
+            "done_q must stay 0.8 under inflight virtual losses"
+        );
+        assert!(
+            (t.nodes[c_same as usize].done_q_for_parent().unwrap() - 0.8).abs() < 1e-6
+        );
+
+        // Also test vl_q damping when pm is Some!
+        t.nodes[c_same as usize].pm = Some(0.8);
+        let pm_sel = t.child_sel_vals(&t.nodes[c_same as usize]).0;
+        assert!(
+            (pm_sel - (0.8 * 1.0 / (1.0 + 2.0))).abs() < 1e-6,
+            "vl_q pm damping mismatch: {pm_sel}"
+        );
+
+        // Unwind virtual losses: back to exact initial state.
+        t.nodes[c_same as usize].pm = None;
+        t.virtual_loss(c_same, -1.0);
+        t.virtual_loss(c_same, -1.0);
+        assert_eq!(t.nodes[c_same as usize].inflight, 0);
+        assert_eq!(t.nodes[c_same as usize].n, 1);
+        assert!((t.nodes[c_same as usize].q() - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn same_side_best_child_all_five_branches() {
+        let base = mp_necro_kill_board();
+        let st_root = StepState::begin(&base, 3);
+        let make_tree = |mut p: T1Params| {
+            let mut t = Tier1::new(st_root.clone(), p.clone());
+            t.nodes[0].n = 1;
+            t.nodes[0].w = 0.5;
+            t.nodes[0].log.push((0, 0.5));
+            // Child A (normal, same_side = false): child mover q = 0.7 => parent sees 0.30.
+            let ca = t.add_synthetic_child(
+                0,
+                st_root.clone(),
+                0.70,
+                false,
+                ORIGIN_RESIGN,
+                SpecialTurn::Resign(vec![MinionsMove::Resign]),
+            );
+            // Child B (same_side = true): child mover q = 0.99 => parent sees 0.99!
+            let cb = t.add_synthetic_child(
+                0,
+                st_root.clone(),
+                0.99,
+                true,
+                ORIGIN_RESET_LETHAL,
+                SpecialTurn::NecroReset(vec![]),
+            );
+            // Give both 6 visits so all branches can compare them cleanly.
+            for _ in 0..5 {
+                t.backup(&[0, ca], 0.70);
+                t.backup(&[0, cb], 0.99);
+            }
+            p.pick_proven_win = false;
+            (t, ca, cb)
+        };
+
+        // 1. Default branch (equal visits, tiebreak by q_for_parent -> cb wins 0.99 vs 0.30).
+        let (t, _, cb) = make_tree(T1Params::default());
+        assert_eq!(t.best_child(), Some(cb));
+
+        // 2. pick_proven_win branch (cb has q_for_parent = 0.99 >= 0.985 -> cb wins).
+        let mut p2 = T1Params::default();
+        p2.pick_proven_win = true;
+        let (t2, _, cb2) = make_tree(p2);
+        assert_eq!(t2.best_child(), Some(cb2));
+
+        // 3. pick_lcb_c branch.
+        let mut p3 = T1Params::default();
+        p3.pick_lcb_c = 0.1;
+        p3.pick_lcb_min_n = 4;
+        let (t3, _, cb3) = make_tree(p3);
+        assert_eq!(t3.best_child(), Some(cb3));
+
+        // 4. pick_min_visits + pick_margin branch (give ca slightly more visits so cb must beat it by margin!).
+        let mut p4 = T1Params::default();
+        p4.pick_min_visits = 4;
+        p4.pick_margin = 0.1;
+        let (mut t4, ca4, cb4) = make_tree(p4);
+        t4.backup(&[0, ca4], 0.70);
+        assert_eq!(t4.best_child(), Some(cb4));
+
+        // 5. bs_sd branch.
+        let mut p5 = T1Params::default();
+        p5.bs_sd = 0.3;
+        p5.bs_pick_min = 4;
+        let (t5, _, cb5) = make_tree(p5);
+        assert_eq!(t5.best_child(), Some(cb5));
+    }
+
+    #[test]
+    fn multipoint_synthetic_injection_necro_reset_and_resign_no_panics() {
+        let base = mp_necro_kill_board();
+        let st_root = StepState::begin(&base, 7);
+        let mut p = T1Params::default();
+        p.pw_c = 8.0;
+        p.pw_alpha = 0.5;
+        p.value_prior_tau = 0.5;
+        let mut t = Tier1::new(st_root, p);
+        let eval = HashLatticeEval;
+        t.run_inflight(&eval, 16, 4).expect("tier1 run");
+
+        let has_reset = t.nodes[0]
+            .children
+            .iter()
+            .any(|&c| t.nodes[c as usize].origin == ORIGIN_RESET_LETHAL && t.nodes[c as usize].same_side);
+        let has_resign = t.nodes[0]
+            .children
+            .iter()
+            .any(|&c| t.nodes[c as usize].origin == ORIGIN_RESIGN && !t.nodes[c as usize].same_side);
+        assert!(has_reset, "expected ORIGIN_RESET_LETHAL synthetic child at root");
+        assert!(has_resign, "expected ORIGIN_RESIGN synthetic child at root");
+
+        // Exercise sink == NONE guarded helpers (must never panic!).
+        let pri = t.priors(0);
+        assert_eq!(pri.len(), t.nodes[0].children.len());
+        let _ = t.turns(0);
+        let _ = t.root_values();
+        assert!(t.best_child().is_some());
+    }
 }

@@ -300,6 +300,34 @@ export function EconomyHud({ board, diff, compact = false, stacked = false, summ
     );
   };
 
+  const showScoreboard = board.pointsToWin > 1;
+  const scoreboardPill = showScoreboard ? (
+    <div
+      className={`mp-scoreboard-pill${board.postResetSameTurn ? " mp-scoreboard-pill--reset" : ""}`}
+      title={
+        board.postResetSameTurn
+          ? `Match score: Yellow ${board.scores[0]} – ${board.scores[1]} Blue (first to ${board.pointsToWin}). Board just reset mid-turn — ${SIDE_NAME[board.side]} continues as opener.`
+          : `Match score: Yellow ${board.scores[0]} – ${board.scores[1]} Blue (first to ${board.pointsToWin})`
+      }
+    >
+      <span className="mp-scoreboard-side">
+        <SideDot side={0} size={7} />
+        <span>Y {board.scores[0]}</span>
+      </span>
+      <span className="mp-scoreboard-sep">–</span>
+      <span className="mp-scoreboard-side">
+        <span>{board.scores[1]} B</span>
+        <SideDot side={1} size={7} />
+      </span>
+      <span className="mp-scoreboard-target">(to {board.pointsToWin})</span>
+      {board.postResetSameTurn && (
+        <span className="mp-scoreboard-reset-cue" title="Board reset mid-turn; same turn continues without spawning">
+          ↺ reset
+        </span>
+      )}
+    </div>
+  ) : null;
+
   const balanceRow = (
     <div
       className={stacked ? "hud-balance-row" : undefined}
@@ -316,7 +344,9 @@ export function EconomyHud({ board, diff, compact = false, stacked = false, summ
         title={
           board.turnCap === 0
             ? "Net worth, yellow minus blue (no turn cap)"
-            : `Net worth, yellow minus blue (what the turn ${board.turnCap} cap is decided on)`
+            : board.pointsToWin > 1
+              ? `Net worth, yellow minus blue (tiebreak at turn ${board.turnCap} cap if match points are equal)`
+              : `Net worth, yellow minus blue (what the turn ${board.turnCap} cap is decided on)`
         }
         style={{ display: "inline-flex", alignItems: "center", gap: "0.3rem" }}
       >
@@ -345,6 +375,7 @@ export function EconomyHud({ board, diff, compact = false, stacked = false, summ
       className={`hud-strip${stacked ? " hud-strip--stacked" : ""}`}
       style={compact ? { padding: "0.4rem 0.55rem", gap: "0.4rem 0.6rem" } : undefined}
     >
+      {stacked && scoreboardPill}
       {sideBox(0)}
       {stacked ? (
         <>
@@ -353,6 +384,7 @@ export function EconomyHud({ board, diff, compact = false, stacked = false, summ
         </>
       ) : (
         <>
+          {scoreboardPill}
           {balanceRow}
           {sideBox(1)}
         </>

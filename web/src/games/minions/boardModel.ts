@@ -10,8 +10,10 @@
  *   - state bytes: cells, pstate, money (2×u16 LE), reinforcements (2×5),
  *     nw_hist (6×i16 LE), side, phase, turn (u16 LE), ply (u32 LE), winner,
  *     plus v2 map suffix graveyards (u128 LE) + water (u128 LE), plus v3
- *     turn_cap (u16 LE, 0 = no cap) (`Minions::encode_state`), 167 bytes
- *     (165 v2, 133 legacy) for 7×7 and 269 (267 v2, 235 legacy) for 10×10;
+ *     turn_cap (u16 LE, 0 = no cap), plus v4 multi-point suffix scores (2×u8)
+ *     + points_to_win (u8) + flags (u8) (`Minions::encode_state`), 171 bytes
+ *     (167 v3, 165 v2, 133 legacy) for 7×7 and 273 (269 v3, 267 v2, 235
+ *     legacy) for 10×10;
  *   - `cells[i]`: 0 empty, else `1 + unit + 6*side`; `pstate[i]`: bit0 moved,
  *     bit1 attacked, bit2 exhausted, bits3..5 damage taken this turn.
  */
@@ -55,6 +57,24 @@ export const MAP_MASK_BYTES = 16;
 export const MAP_SUFFIX_BYTES = 2 * MAP_MASK_BYTES;
 /** Size of the v3 turn_cap suffix (u16 LE; 0 = unlimited / no turn cap). */
 export const TURN_CAP_BYTES = 2;
+/** Size of the v4 multi-point suffix: scores[2] + pointsToWin + flags. */
+export const MP_SUFFIX_BYTES = 4;
+/** v4 flags bitmask: active side cannot spawn on this board opener turn. */
+export const FLAG_SPAWN_LOCKED = 0x01;
+/** v4 flags bitmask: same turn continues on fresh board after a mid-turn Necromancer kill. */
+export const FLAG_POST_RESET_SAME_TURN = 0x02;
+const FLAG_VALID_MASK = FLAG_SPAWN_LOCKED | FLAG_POST_RESET_SAME_TURN;
+/** Default board points required to win a match (single-board mode). */
+export const DEFAULT_POINTS_TO_WIN = 1;
+/** Starting reinforcements per side on Turn 0 and after any board reset (`+1 Zombie`). */
+export const START_REINFORCEMENTS: readonly number[] = [1, 0, 0, 0, 0];
+/** Wire payload for `MinionsMove::Resign` (`[6]`, hex `"06"`). */
+export const MOVE_RESIGN_TAG = 6;
+
+/** Encode a `Resign` move (`[6]`, 1 byte). */
+export function encodeResignMove(): Uint8Array {
+  return new Uint8Array([MOVE_RESIGN_TAG]);
+}
 
 /** Legacy (v1) wire size (no map suffix; standard map & default turnCap=30 implied). */
 export function legacyStateBytes(n: number): number {
@@ -64,16 +84,22 @@ export function legacyStateBytes(n: number): number {
 export function v2StateBytes(n: number): number {
   return legacyStateBytes(n) + MAP_SUFFIX_BYTES;
 }
-/** Current (v3) wire size of an encoded state for an `n`×`n` board (game::STATE_BYTES). */
-export function stateBytes(n: number): number {
+/** v3 wire size (with map + turnCap suffix, before v4 multi-point suffix). */
+export function v3StateBytes(n: number): number {
   return v2StateBytes(n) + TURN_CAP_BYTES;
+}
+/** Current (v4) wire size of an encoded state for an `n`×`n` board (game::STATE_BYTES). */
+export function stateBytes(n: number): number {
+  return v3StateBytes(n) + MP_SUFFIX_BYTES;
 }
 export const STATE_BYTES_7_LEGACY = 133;
 export const STATE_BYTES_7_V2 = 165;
-export const STATE_BYTES_7 = 167;
+export const STATE_BYTES_7_V3 = 167;
+export const STATE_BYTES_7 = 171;
 export const STATE_BYTES_10_LEGACY = 235;
 export const STATE_BYTES_10_V2 = 267;
-export const STATE_BYTES_10 = 269;
+export const STATE_BYTES_10_V3 = 269;
+export const STATE_BYTES_10 = 273;
 
 /** Byte offsets of each field of an encoded state. */
 export interface StateOffsets {
@@ -90,8 +116,12 @@ export interface StateOffsets {
   graveyards: number;
   water: number;
   turnCap: number;
+  scores: number;
+  pointsToWin: number;
+  flags: number;
   legacyTotal: number;
   v2Total: number;
+  v3Total: number;
   total: number;
 }
 
@@ -103,6 +133,7 @@ export function stateOffsets(n: BoardSize): StateOffsets {
   const side = nwHist + 2 * ADJ_WINDOW;
   const legacyTotal = side + 9;
   const v2Total = legacyTotal + MAP_SUFFIX_BYTES;
+  const v3Total = v2Total + TURN_CAP_BYTES;
   return {
     cells: 0,
     pstate: cells,
@@ -117,9 +148,13 @@ export function stateOffsets(n: BoardSize): StateOffsets {
     graveyards: legacyTotal,
     water: legacyTotal + MAP_MASK_BYTES,
     turnCap: v2Total,
+    scores: v3Total,
+    pointsToWin: v3Total + 2,
+    flags: v3Total + 3,
     legacyTotal,
     v2Total,
-    total: v2Total + TURN_CAP_BYTES,
+    v3Total,
+    total: v3Total + MP_SUFFIX_BYTES,
   };
 }
 
@@ -143,10 +178,24 @@ export function bytesToHex(bytes: Uint8Array): string {
   return s;
 }
 
-/** Board size from an encoded state's length (v1 legacy, v2, or v3), or null for any other length. */
+/** Board size from an encoded state's length (v1 legacy, v2, v3, or v4), or null for any other length. */
 export function detectBoardSize(byteLen: number): BoardSize | null {
-  if (byteLen === STATE_BYTES_7 || byteLen === STATE_BYTES_7_V2 || byteLen === STATE_BYTES_7_LEGACY) return 7;
-  if (byteLen === STATE_BYTES_10 || byteLen === STATE_BYTES_10_V2 || byteLen === STATE_BYTES_10_LEGACY) return 10;
+  if (
+    byteLen === STATE_BYTES_7 ||
+    byteLen === STATE_BYTES_7_V3 ||
+    byteLen === STATE_BYTES_7_V2 ||
+    byteLen === STATE_BYTES_7_LEGACY
+  ) {
+    return 7;
+  }
+  if (
+    byteLen === STATE_BYTES_10 ||
+    byteLen === STATE_BYTES_10_V3 ||
+    byteLen === STATE_BYTES_10_V2 ||
+    byteLen === STATE_BYTES_10_LEGACY
+  ) {
+    return 10;
+  }
   return null;
 }
 
@@ -224,8 +273,10 @@ export interface BoardSpec {
   cells: number;
   /** Valid-cell bitmask: `(1n << BigInt(cells)) - 1n`. */
   fullMask: bigint;
-  /** Encoded v3 state length (167 for 7×7, 269 for 10×10). */
+  /** Encoded v4 state length (171 for 7×7, 273 for 10×10). */
   stateBytes: number;
+  /** v3 encoded state length (167 for 7×7, 269 for 10×10). */
+  v3StateBytes: number;
   /** v2 encoded state length (165 for 7×7, 267 for 10×10). */
   v2StateBytes: number;
   /** Legacy (v1) encoded state length (133 for 7×7, 235 for 10×10). */
@@ -307,6 +358,7 @@ function buildSpec(n: BoardSize): BoardSpec {
     cells,
     fullMask,
     stateBytes: stateBytes(n),
+    v3StateBytes: v3StateBytes(n),
     v2StateBytes: v2StateBytes(n),
     legacyStateBytes: legacyStateBytes(n),
     offsets: stateOffsets(n),
@@ -374,6 +426,14 @@ export interface DecodedBoard {
   winner: number;
   /** Turn adjudication cap (`0` = No turn cap / unlimited; `> 0` = adjudicate when `winner === 0 && turn >= turnCap`; default `MAX_TURNS = 30`). */
   turnCap: number;
+  /** Board points scored by `[yellow, blue]`. */
+  scores: [number, number];
+  /** Board points required to win the match (`>= 1`, default `1`). */
+  pointsToWin: number;
+  /** True when the active side cannot spawn on this turn (Turn 0 or fresh post-reset board opener). */
+  spawnLocked: boolean;
+  /** True during Phase B of a mid-turn Necromancer-kill reset (same turn continues on fresh board; Resign blocked). */
+  postResetSameTurn: boolean;
   /** Bitmask (u128) of graveyards on this board. */
   graveyardMask: bigint;
   /** Bitmask (u128) of water hexes on this board (Step 2 forward-compat; 0n in Step 1). */
@@ -404,16 +464,16 @@ export function boardWaterCells(d: DecodedBoard): readonly number[] {
   return d.waterCells;
 }
 
-/** Decode an encoded state (bytes or hex, v1 legacy, v2, or v3). Throws a
+/** Decode an encoded state (bytes or hex, v1 legacy, v2, v3, or v4). Throws a
  *  descriptive Error on malformed payloads, out-of-bounds map masks,
- *  graveyard/water overlap, or non-flying units standing on water hexes
- *  (flyers K, G may occupy water). */
+ *  graveyard/water overlap, invalid v4 score/flag bytes, or non-flying units
+ *  standing on water hexes (flyers K, G may occupy water). */
 export function decodeBoard(input: Uint8Array | string): DecodedBoard {
   const p = typeof input === "string" ? hexToBytes(input) : input;
   const n = detectBoardSize(p.length);
   if (n === null) {
     throw new Error(
-      `minions state: expected ${STATE_BYTES_7_LEGACY}/${STATE_BYTES_7_V2}/${STATE_BYTES_7} (7×7) or ${STATE_BYTES_10_LEGACY}/${STATE_BYTES_10_V2}/${STATE_BYTES_10} (10×10) bytes, got ${p.length}`,
+      `minions state: expected ${STATE_BYTES_7_LEGACY}/${STATE_BYTES_7_V2}/${STATE_BYTES_7_V3}/${STATE_BYTES_7} (7×7) or ${STATE_BYTES_10_LEGACY}/${STATE_BYTES_10_V2}/${STATE_BYTES_10_V3}/${STATE_BYTES_10} (10×10) bytes, got ${p.length}`,
     );
   }
   const spec = getBoardSpec(n);
@@ -427,6 +487,7 @@ export function decodeBoard(input: Uint8Array | string): DecodedBoard {
   }
   const side = p[o.side];
   const phase = p[o.phase];
+  const turn = dv.getUint16(o.turn, true);
   const winner = p[o.winner];
   if (side > 1) throw new Error(`minions state: bad side byte ${side}`);
   if (phase > PHASE_SPAWN) throw new Error(`minions state: bad phase byte ${phase}`);
@@ -439,6 +500,10 @@ export function decodeBoard(input: Uint8Array | string): DecodedBoard {
   let isWt: readonly boolean[];
   let wtCells: readonly number[];
   let turnCap: number;
+  let scores: [number, number] = [0, 0];
+  let pointsToWin = DEFAULT_POINTS_TO_WIN;
+  let spawnLocked = turn === 0;
+  let postResetSameTurn = false;
   if (p.length === o.legacyTotal) {
     graveyardMask = spec.defaultGraveyardMask;
     waterMask = 0n;
@@ -478,7 +543,26 @@ export function decodeBoard(input: Uint8Array | string): DecodedBoard {
         }
       }
     }
-    turnCap = p.length === o.total ? dv.getUint16(o.turnCap, true) : MAX_TURNS;
+    turnCap = p.length >= o.v3Total ? dv.getUint16(o.turnCap, true) : MAX_TURNS;
+    if (p.length === o.total) {
+      const s0 = p[o.scores];
+      const s1 = p[o.scores + 1];
+      const ptw = p[o.pointsToWin];
+      const flags = p[o.flags];
+      if (ptw < 1) {
+        throw new Error(`minions state: invalid points_to_win ${ptw} (must be >= 1)`);
+      }
+      if (s0 > ptw || s1 > ptw) {
+        throw new Error(`minions state: invalid scores [${s0}, ${s1}] for points_to_win ${ptw}`);
+      }
+      if ((flags & ~FLAG_VALID_MASK) !== 0) {
+        throw new Error(`minions state: invalid v4 flags byte 0x${flags.toString(16)}`);
+      }
+      scores = [s0, s1];
+      pointsToWin = ptw;
+      spawnLocked = (flags & FLAG_SPAWN_LOCKED) !== 0;
+      postResetSameTurn = (flags & FLAG_POST_RESET_SAME_TURN) !== 0;
+    }
   }
 
   const k = BUYABLE.length;
@@ -494,10 +578,14 @@ export function decodeBoard(input: Uint8Array | string): DecodedBoard {
     nwHist,
     side,
     phase,
-    turn: dv.getUint16(o.turn, true),
+    turn,
     ply: dv.getUint32(o.ply, true),
     winner,
     turnCap,
+    scores,
+    pointsToWin,
+    spawnLocked,
+    postResetSameTurn,
     graveyardMask,
     waterMask,
     isGraveyard: isGy,
@@ -517,16 +605,16 @@ export function tryDecodeBoard(input: Uint8Array | string | null | undefined): D
   }
 }
 
-/** True when `raw` is a clean hex string representing a valid v1, v2, or v3 Minions state. */
+/** True when `raw` is a clean hex string representing a valid v1, v2, v3, or v4 Minions state. */
 export function isValidStateHex(raw: string): boolean {
   if (!raw || !/^[0-9a-fA-F]+$/.test(raw)) return false;
   return tryDecodeBoard(raw) !== null;
 }
 
-/** Compare two encoded state hex strings (v1, v2, or v3) ignoring only the
+/** Compare two encoded state hex strings (v1, v2, v3, or v4) ignoring only the
  *  4-byte `ply` field, while requiring matching board size, pieces, scalars,
- *  turnCap, graveyards, and water. Returns false if either string is not a
- *  valid state. */
+ *  turnCap, multi-point scores/flags, graveyards, and water. Returns false if
+ *  either string is not a valid state. */
 export function sameBoardIgnoringPly(aHex: string, bHex: string): boolean {
   const a = tryDecodeBoard(aHex);
   const b = tryDecodeBoard(bHex);
@@ -537,6 +625,11 @@ export function sameBoardIgnoringPly(aHex: string, bHex: string): boolean {
     a.turn !== b.turn ||
     a.winner !== b.winner ||
     a.turnCap !== b.turnCap ||
+    a.scores[0] !== b.scores[0] ||
+    a.scores[1] !== b.scores[1] ||
+    a.pointsToWin !== b.pointsToWin ||
+    a.spawnLocked !== b.spawnLocked ||
+    a.postResetSameTurn !== b.postResetSameTurn ||
     a.money[0] !== b.money[0] ||
     a.money[1] !== b.money[1] ||
     a.graveyardMask !== b.graveyardMask ||
@@ -558,7 +651,7 @@ export function sameBoardIgnoringPly(aHex: string, bHex: string): boolean {
   return true;
 }
 
-/** Encode back to the v3 wire format (`167B` for 7×7, `269B` for 10×10). */
+/** Encode back to the v4 wire format (`171B` for 7×7, `273B` for 10×10). */
 export function encodeBoard(d: DecodedBoard): Uint8Array {
   const o = d.spec.offsets;
   const p = new Uint8Array(o.total);
@@ -579,6 +672,15 @@ export function encodeBoard(d: DecodedBoard): Uint8Array {
   writeU128LE(dv, o.water, d.waterMask);
   const turnCap = Math.max(0, Math.min(65535, Math.trunc(d.turnCap ?? MAX_TURNS)));
   dv.setUint16(o.turnCap, turnCap, true);
+  const ptw = Math.max(1, Math.min(255, Math.trunc(d.pointsToWin ?? DEFAULT_POINTS_TO_WIN)));
+  const s0 = Math.max(0, Math.min(ptw, Math.trunc(d.scores?.[0] ?? 0)));
+  const s1 = Math.max(0, Math.min(ptw, Math.trunc(d.scores?.[1] ?? 0)));
+  const spawnLocked = d.spawnLocked ?? d.turn === 0;
+  const postResetSameTurn = d.postResetSameTurn ?? false;
+  p[o.scores] = s0;
+  p[o.scores + 1] = s1;
+  p[o.pointsToWin] = ptw;
+  p[o.flags] = (spawnLocked ? FLAG_SPAWN_LOCKED : 0) | (postResetSameTurn ? FLAG_POST_RESET_SAME_TURN : 0);
   return p;
 }
 
@@ -1195,10 +1297,11 @@ export interface StagedPreview {
 }
 
 /** Apply staged `buy` / `spawn` ops on top of an attack-phase board without
- *  mutating it. `buy` is legal on every turn (including turn 0 when the mover
- *  has gold from a negative bid), while `spawn` requires `turn >= 1` (since
- *  turn 0 has no spawn phase). Any staged spawn that is not legal against the
- *  current post-attack board is cleanly dropped back into reinforcements. */
+ *  mutating it. `buy` is legal on every turn (including spawn-locked openers
+ *  when the mover has gold), while `spawn` requires `!base.spawnLocked` (since
+ *  turn 0 and post-reset opener turns have no spawn phase). Any staged spawn
+ *  that is not legal against the current post-attack board is cleanly dropped
+ *  back into reinforcements. */
 export function applyStagedSpawns(base: DecodedBoard, ops: readonly StagedSpawnOp[]): StagedPreview {
   const stagedCells = new Set<number>();
   const droppedCells: number[] = [];
@@ -1231,7 +1334,7 @@ export function applyStagedSpawns(base: DecodedBoard, ops: readonly StagedSpawnO
     } else {
       const held = reinforcements[me][slot] ?? 0;
       const legal =
-        base.turn >= 1 &&
+        !base.spawnLocked &&
         held > 0 &&
         op.cell >= 0 &&
         op.cell < base.spec.cells &&
@@ -1298,7 +1401,53 @@ function cloneBoard(b: DecodedBoard): DecodedBoard {
     money: [b.money[0], b.money[1]],
     reinforcements: [[...b.reinforcements[0]], [...b.reinforcements[1]]],
     nwHist: [...b.nwHist],
+    scores: [b.scores[0], b.scores[1]],
   };
+}
+
+/** Wipe `cells` back to both Necromancers + starting Zombies, clear `pstate`,
+ *  reset `reinforcements` to `[+1 Zombie, +1 Zombie]`, preserve `money`,
+ *  `graveyards`, `water`, `turnCap`, `scores`, and `pointsToWin`, and set
+ *  `side = opener`, `phase = PHASE_ATTACK`, `spawnLocked = true`,
+ *  `postResetSameTurn = sameTurn`. Returns a fresh board without mutating `state`. */
+export function resetBoardLocal(state: DecodedBoard, opener: number, sameTurn: boolean): DecodedBoard {
+  const next = cloneBoard(state);
+  next.cells.fill(0);
+  next.pstate.fill(0);
+  for (let s = 0; s < 2; s++) {
+    const necro = next.spec.necroStart[s];
+    next.cells[necro] = encodeCell(s, 0);
+    for (const z of next.spec.neighbors[necro]) {
+      next.cells[z] = encodeCell(s, 1);
+    }
+  }
+  next.reinforcements = [[...START_REINFORCEMENTS], [...START_REINFORCEMENTS]];
+  next.side = opener;
+  next.phase = PHASE_ATTACK;
+  next.spawnLocked = true;
+  next.postResetSameTurn = sameTurn;
+  return next;
+}
+
+/** Turn-cap adjudication (mirrors `MinionsState::adjudicate`): compares
+ *  `scores[0]` vs `scores[1]` first, falling back to the latest `nwHist`
+ *  net-worth balance only when scores are tied. Returns `1` (Yellow),
+ *  `2` (Blue), or `3` (Draw). */
+export function adjudicateLocal(state: DecodedBoard): number {
+  if (state.scores[0] > state.scores[1]) return 1;
+  if (state.scores[1] > state.scores[0]) return 2;
+  const last = state.nwHist[state.nwHist.length - 1] ?? 0;
+  return last > 0 ? 1 : last < 0 ? 2 : 3;
+}
+
+/** True when `d` is at the untouched start of the match (Turn 0, 0–0 score, not mid-turn post-reset). */
+export function isMatchStart(d: DecodedBoard): boolean {
+  return d.turn === 0 && d.scores[0] === 0 && d.scores[1] === 0 && !d.postResetSameTurn;
+}
+
+/** True when `MinionsMove::Resign` (`[6]`) is legal on `d`. */
+export function canResignBoard(d: DecodedBoard): boolean {
+  return d.winner === 0 && !d.postResetSameTurn;
 }
 
 /** Apply a single wire-encoded `MinionsMove` payload to `board` without
@@ -1341,7 +1490,7 @@ export function applyMoveLocal(board: DecodedBoard, payload: Uint8Array): Decode
     if (!canAttackPiece(board, from)) return null;
     const attUnit = UNITS[pieceUnit(att)];
     if (board.spec.hexDist(from, to) > attUnit.range) return null;
-    const next = cloneBoard(board);
+    let next = cloneBoard(board);
     next.pstate[from] |= ATTACKED;
     const defSide = pieceSide(def);
     const defUnitIdx = pieceUnit(def);
@@ -1358,7 +1507,12 @@ export function applyMoveLocal(board: DecodedBoard, payload: Uint8Array): Decode
         const slot = BUYABLE.indexOf(defUnitIdx);
         if (slot >= 0) next.reinforcements[defSide][slot] = Math.min(255, (next.reinforcements[defSide][slot] ?? 0) + 1);
       } else if (defUnit.necromancer) {
-        next.winner = side + 1;
+        next.scores[side] = Math.min(255, next.scores[side] + 1);
+        if (next.scores[side] >= next.pointsToWin) {
+          next.winner = side + 1;
+        } else {
+          next = resetBoardLocal(next, side, true);
+        }
       } else {
         next.money[defSide] = Math.min(65535, next.money[defSide] + defUnit.rebate);
       }
@@ -1383,8 +1537,8 @@ export function applyMoveLocal(board: DecodedBoard, payload: Uint8Array): Decode
   }
 
   if (tag === 3) {
-    // Spawn(unit, at) — requires PHASE_SPAWN on turn >= 1.
-    if (payload.length !== 3 || board.phase !== PHASE_SPAWN || board.turn === 0) return null;
+    // Spawn(unit, at) — requires PHASE_SPAWN and !spawnLocked.
+    if (payload.length !== 3 || board.phase !== PHASE_SPAWN || board.spawnLocked) return null;
     const u = payload[1];
     const at = payload[2];
     const slot = BUYABLE.indexOf(u);
@@ -1402,23 +1556,30 @@ export function applyMoveLocal(board: DecodedBoard, payload: Uint8Array): Decode
   if (tag === 4) {
     // EndPhase
     if (payload.length !== 1) return null;
-    const next = cloneBoard(board);
-    if (next.phase === PHASE_ATTACK && next.turn > 0) {
+    let next = cloneBoard(board);
+    if (next.phase === PHASE_ATTACK && !next.spawnLocked) {
       next.phase = PHASE_SPAWN;
     } else {
+      const opp = 1 - side;
       next.pstate.fill(0);
+      next.spawnLocked = false;
+      next.postResetSameTurn = false;
       next.money[side] = Math.min(65535, next.money[side] + graveyardsHeld(next, side) + BASE_INCOME);
-      if (next.winner === 0 && graveyardsHeld(next, 1 - side) >= next.spec.graveyardsToWin) {
-        next.winner = (1 - side) + 1;
+      if (next.winner === 0 && graveyardsHeld(next, opp) >= next.spec.graveyardsToWin) {
+        next.scores[opp] = Math.min(255, next.scores[opp] + 1);
+        if (next.scores[opp] >= next.pointsToWin) {
+          next.winner = opp + 1;
+        } else {
+          next = resetBoardLocal(next, opp, false);
+        }
       }
       const diff = Math.max(-32768, Math.min(32767, netWorth(next, 0) - netWorth(next, 1)));
       next.nwHist = [...next.nwHist.slice(1), diff];
       next.turn += 1;
       if (next.winner === 0 && next.turnCap > 0 && next.turn >= next.turnCap) {
-        const last = next.nwHist[next.nwHist.length - 1] ?? 0;
-        next.winner = last > 0 ? 1 : last < 0 ? 2 : 3;
+        next.winner = adjudicateLocal(next);
       }
-      next.side = 1 - side;
+      next.side = opp;
       next.phase = PHASE_ATTACK;
     }
     next.ply = (next.ply + 1) >>> 0;
@@ -1453,6 +1614,33 @@ export function applyMoveLocal(board: DecodedBoard, payload: Uint8Array): Decode
       next.pstate[to] = origPstate[j] | MOVED;
     }
     next.ply = (next.ply + 1) >>> 0;
+    return next;
+  }
+
+  if (tag === MOVE_RESIGN_TAG) {
+    // Resign board: legal in either phase whenever winner === 0 && !postResetSameTurn.
+    if (payload.length !== 1 || board.postResetSameTurn) return null;
+    const opp = 1 - side;
+    let next = cloneBoard(board);
+    next.money[side] = Math.min(65535, next.money[side] + graveyardsHeld(next, side) + BASE_INCOME);
+    next.pstate.fill(0);
+    next.spawnLocked = false;
+    next.postResetSameTurn = false;
+    next.scores[opp] = Math.min(255, next.scores[opp] + 1);
+    next.turn += 1;
+    next.ply = (next.ply + 1) >>> 0;
+    if (next.scores[opp] >= next.pointsToWin) {
+      next.winner = opp + 1;
+    } else {
+      next = resetBoardLocal(next, opp, false);
+    }
+    const diff = Math.max(-32768, Math.min(32767, netWorth(next, 0) - netWorth(next, 1)));
+    next.nwHist = [...next.nwHist.slice(1), diff];
+    if (next.winner === 0 && next.turnCap > 0 && next.turn >= next.turnCap) {
+      next.winner = adjudicateLocal(next);
+    }
+    next.side = opp;
+    next.phase = PHASE_ATTACK;
     return next;
   }
 
@@ -1875,11 +2063,12 @@ export function generateRandomMap(
 }
 
 /** Opening Minions position (matching `MinionsState::default` / `with_bid`),
- *  optionally carrying a custom graveyard/water mask, starting-money bid, and
- *  turn cap (`0` = unlimited, default `MAX_TURNS = 30`). */
+ *  optionally carrying a custom graveyard/water mask, starting-money bid,
+ *  turn cap (`0` = unlimited, default `MAX_TURNS = 30`), and points-to-win
+ *  (`>= 1`, default `1`). */
 export function initialBoard(
   specOrN: BoardSpec | BoardSize,
-  opts?: { graveyardMask?: bigint; waterMask?: bigint; bid?: number; turnCap?: number },
+  opts?: { graveyardMask?: bigint; waterMask?: bigint; bid?: number; turnCap?: number; pointsToWin?: number },
 ): DecodedBoard {
   const spec = typeof specOrN === "number" ? getBoardSpec(specOrN) : specOrN;
   const cells = new Uint8Array(spec.cells);
@@ -1893,6 +2082,7 @@ export function initialBoard(
   }
   const bid = opts?.bid ?? START_MONEY_SECOND;
   const turnCap = Math.max(0, Math.min(65535, Math.trunc(opts?.turnCap ?? MAX_TURNS)));
+  const pointsToWin = Math.max(1, Math.min(255, Math.trunc(opts?.pointsToWin ?? DEFAULT_POINTS_TO_WIN)));
   const money: [number, number] = bid >= 0 ? [0, bid] : [-bid, 0];
   const diff = Math.max(-32768, Math.min(32767, money[0] - money[1]));
   const graveyardMask = opts?.graveyardMask ?? spec.defaultGraveyardMask;
@@ -1913,10 +2103,7 @@ export function initialBoard(
     cells,
     pstate,
     money,
-    reinforcements: [
-      [1, 0, 0, 0, 0],
-      [1, 0, 0, 0, 0],
-    ],
+    reinforcements: [[...START_REINFORCEMENTS], [...START_REINFORCEMENTS]],
     nwHist: new Array<number>(ADJ_WINDOW).fill(diff),
     side: 0,
     phase: PHASE_ATTACK,
@@ -1924,6 +2111,10 @@ export function initialBoard(
     ply: 0,
     winner: 0,
     turnCap,
+    scores: [0, 0],
+    pointsToWin,
+    spawnLocked: true,
+    postResetSameTurn: false,
     graveyardMask,
     waterMask,
     isGraveyard: isGy,
@@ -1938,7 +2129,7 @@ export function initialBoard(
 export function initialStandardMapBoard(
   specOrN: BoardSpec | BoardSize,
   mapId: string,
-  opts?: { bid?: number; turnCap?: number },
+  opts?: { bid?: number; turnCap?: number; pointsToWin?: number },
 ): DecodedBoard {
   const spec = typeof specOrN === "number" ? getBoardSpec(specOrN) : specOrN;
   if (spec.n !== 10) {
@@ -1953,6 +2144,7 @@ export function initialStandardMapBoard(
     waterMask: preset.waterMask,
     bid: opts?.bid,
     turnCap: opts?.turnCap,
+    pointsToWin: opts?.pointsToWin,
   });
   return decodeBoard(encodeBoard(board));
 }
@@ -1961,15 +2153,16 @@ export function initialStandardMapBoard(
  *  (with water enabled by default, matching Rust `map::generate_random_map`). */
 export function initialRandomMapBoard(
   specOrN: BoardSpec | BoardSize,
-  opts?: boolean | { withWater?: boolean; rng?: () => number; bid?: number; turnCap?: number },
+  opts?: boolean | { withWater?: boolean; rng?: () => number; bid?: number; turnCap?: number; pointsToWin?: number },
 ): DecodedBoard {
   const spec = typeof specOrN === "number" ? getBoardSpec(specOrN) : specOrN;
   const withWater = typeof opts === "boolean" ? opts : (opts?.withWater ?? true);
   const rng = typeof opts === "object" ? opts.rng : undefined;
   const bid = typeof opts === "object" ? opts.bid : undefined;
   const turnCap = typeof opts === "object" ? opts.turnCap : undefined;
+  const pointsToWin = typeof opts === "object" ? opts.pointsToWin : undefined;
   const { graveyardMask, waterMask } = generateRandomMap(spec, withWater, rng);
-  return initialBoard(spec, { graveyardMask, waterMask, bid, turnCap });
+  return initialBoard(spec, { graveyardMask, waterMask, bid, turnCap, pointsToWin });
 }
 
 // ── starting gold / bid modes ───────────────────────────────────────────────

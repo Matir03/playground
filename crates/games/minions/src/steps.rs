@@ -1464,6 +1464,12 @@ impl StepState {
             if v == own || v == TARGET_UNSUMMON && t.stats().persistent {
                 continue;
             }
+            if v == TARGET_KILL
+                && t.stats().necromancer
+                && self.base.scores[0] + 1 < self.base.points_to_win
+            {
+                continue;
+            }
             match oracle.map_or(Known::Nothing, |f| f(v)) {
                 Known::Refuted => {
                     lg.add(v, cand_log::NOGOOD);
@@ -2876,7 +2882,7 @@ impl StepState {
                                 .piece_at(e)
                                 .is_some_and(|(_, u)| u.stats().necromancer)
                     });
-                    let post = if necro || self.base.turn == 0 {
+                    let post = if necro || self.base.spawn_locked {
                         let Some(post) = attack_part(&self.base, &self.spec) else {
                             return RawStep::Illegal;
                         };
@@ -2947,7 +2953,7 @@ impl StepState {
     /// A turn completed by [`Self::raw_step_assumed`] counted its attack
     /// phase as one action: set `ply` to the real realization's count.
     pub fn fix_assumed_ply(&mut self, parent: &StepState) {
-        if parent.base.turn == 0 || self.is_terminal() {
+        if parent.base.spawn_locked || self.is_terminal() {
             return;
         }
         if let Some(real) = attack_part(&parent.base, self.done()) {
@@ -3463,7 +3469,7 @@ fn try_move_only_fast(base: &MinionsState, spec: &TurnSpec) -> Option<Option<Min
         s.pstate[d as usize] = base.pstate[f as usize] | MOVED;
     }
     s.ply += nm as u32;
-    if s.phase == PHASE_ATTACK && s.turn > 0 {
+    if s.phase == PHASE_ATTACK && !s.spawn_locked {
         s.phase = PHASE_SPAWN;
         s.ply += 1;
     } else {
@@ -4839,6 +4845,7 @@ pub fn decode_query(r: &[u8]) -> Query {
     base.side = take(1)[0];
     base.phase = take(1)[0];
     base.turn = u16::from_le_bytes(take(2).try_into().unwrap());
+    base.spawn_locked = base.turn == 0;
     for h in base.nw_hist.iter_mut() {
         *h = i16::from_le_bytes(take(2).try_into().unwrap());
     }
@@ -6025,7 +6032,7 @@ pub fn dp_realize_log_bounded(
         if all_dead {
             if pending == 0 {
                 log.push(MinionsMove::EndPhase);
-                if s.phase == PHASE_ATTACK && s.turn > 0 {
+                if s.phase == PHASE_ATTACK && !s.spawn_locked {
                     s.phase = PHASE_SPAWN;
                     s.ply += 1;
                     return Some(s);
@@ -9002,6 +9009,7 @@ mod water_tests {
         s.pstate.fill(0);
         s.graveyards = bit(idx(1, 5));
         s.turn = 2;
+        s.spawn_locked = false;
         s.side = 0;
         s.phase = PHASE_ATTACK;
 
@@ -9078,6 +9086,7 @@ mod water_tests {
         sp_s.pstate.fill(0);
         sp_s.graveyards = 0;
         sp_s.turn = 2;
+        sp_s.spawn_locked = false;
         sp_s.side = 0;
         sp_s.money = [2, 0];
         put(&mut sp_s, c_n0, 0, Unit::Necromancer);

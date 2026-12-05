@@ -21,7 +21,8 @@
 //! of complete turns ([`Stats::sn`], [`Stats::skids`]).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::env;
 use std::hash::BuildHasherDefault;
 use std::iter::once;
@@ -37,17 +38,21 @@ use rand::Rng;
 
 use crate::bitboard::{bit, cells, dilate, has, reachable, Bb, FULL};
 use crate::clock::{ticks_to_ns, Tick};
-use crate::game::{Minions, MinionsMove, MinionsState, MAX_TURNS, PHASE_SPAWN};
+use crate::game::{
+    match_equity, match_equity_state, Minions, MinionsMove, MinionsState, BASE_INCOME, EXHAUSTED,
+    MAX_CYCLE, MAX_TURNS, PHASE_ATTACK, PHASE_SPAWN,
+};
 use crate::legal::Edits;
 use crate::map::{dist, NO_CELL, NUM_CELLS};
 use crate::steps::{
-    apply_noncombat_moves_on_fc_post, attack_part_fast, cand_log, combat_core_masks, recycle_wits,
-    take_undecided, witness_is_pending, Known, SparseOut, Stage, StepState,
+    apply_noncombat_moves_on_fc_post, attack_part_fast, cand_log, combat_core_masks, exact_realize,
+    recycle_wits, take_undecided, turn_actions, witness_is_pending, Exact, Known, SparseOut, Stage,
+    StepState,
 };
 use crate::tally;
 use crate::turn::{
-    kill_damage_against, TurnSpec, MOVE_DEST, MOVE_OFF, NO_MOVE, N_OFFSETS, TARGET_KILL,
-    TARGET_STAY, TARGET_UNSUMMON,
+    kill_damage_against, offset_index, TurnSpec, MOVE_DEST, MOVE_OFF, NO_MOVE, N_OFFSETS,
+    TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
 };
 use crate::units::{Attack, Unit, BUYABLE};
 
@@ -2791,6 +2796,9 @@ fn no_necro_kill_insert(s: &MinionsState) {
 /// Like [`necro_kill`], returning only `Some(end)` when the mover can kill the
 /// enemy necromancer (avoids building the discarded `Err(StepState)`).
 fn necro_kill_only(start: &StepState) -> Option<StepState> {
+    if start.base.scores[0] + 1 < start.base.points_to_win {
+        return None;
+    }
     if start.stage != Stage::Fates || start.idx != 0 {
         return None;
     }
@@ -2825,6 +2833,14 @@ fn necro_kill_inner(start: &StepState) -> StdResult<StepState, StepState> {
     }
     let e = s.enemies[0];
     let stay_wit = s.witness().targets[e as usize] == TARGET_STAY;
+    if s.base.scores[0] + 1 < s.base.points_to_win {
+        let w = if stay_wit {
+            *s.witness()
+        } else {
+            TurnSpec::default()
+        };
+        return Err(s.lattice_child(TARGET_STAY, w));
+    }
     if (!can_possibly_kill_necro(&s.base, e) || no_necro_kill_has(&s.base.state)) && stay_wit {
         return Err(s.lattice_child(TARGET_STAY, *s.witness()));
     }
@@ -2843,6 +2859,714 @@ fn necro_kill_inner(start: &StepState) -> StdResult<StepState, StepState> {
     no_necro_kill_insert(&s.base.state);
     // "Spare" is always offered: the empty declaration's witness keeps it.
     Err(s.lattice_child(TARGET_STAY, spare.unwrap_or_default()))
+}
+
+// ── Multi-point reset solvers (Necro-kill min-rebate & Resign Pareto frontier) ──
+
+/// One point on the 2D Pareto frontier `(my_money, opp_money)` of a board-resetting turn
+/// (non-match-ending Necromancer kill or `act-then-Resign`).
+#[derive(Clone, Debug)]
+pub struct ResetParetoPoint {
+    pub my_money: u16,
+    pub opp_money: u16,
+    pub post_state: MinionsState,
+    pub actions: Vec<MinionsMove>,
+}
+
+/// Filter `pts` in place to the strictly non-dominated 2D Pareto frontier maximizing
+/// `my_money` and minimizing `opp_money`.
+pub fn pareto_filter_resets(pts: &mut Vec<ResetParetoPoint>) {
+    pts.sort_by(|a, b| {
+        b.my_money
+            .cmp(&a.my_money)
+            .then_with(|| a.opp_money.cmp(&b.opp_money))
+            .then_with(|| a.actions.len().cmp(&b.actions.len()))
+    });
+    let mut min_opp: Option<u16> = None;
+    let mut keep = Vec::with_capacity(pts.len());
+    for p in pts.drain(..) {
+        if min_opp.is_none_or(|m| p.opp_money < m) {
+            min_opp = Some(p.opp_money);
+            keep.push(p);
+        }
+    }
+    *pts = keep;
+}
+
+/// Replay `actions` on `probe` (a 1-pt shadow clone) until `winner != 0`, returning
+/// `(rebate_paid, trimmed_actions)` if the sequence kills the enemy necromancer.
+fn replay_necro_kill_on_probe(
+    probe: &MinionsState,
+    actions: &[MinionsMove],
+) -> Option<(u16, Vec<MinionsMove>)> {
+    let mut s = probe.clone();
+    let mut out = Vec::with_capacity(actions.len());
+    for &mv in actions {
+        if !Minions::is_legal(&s, &mv) {
+            return None;
+        }
+        s = Minions::apply(&s, &mv);
+        out.push(mv);
+        if s.winner == 1 {
+            let rebate = s.money[1].saturating_sub(probe.money[1]);
+            return Some((rebate, out));
+        }
+        if s.winner != 0 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Find a Necromancer-kill sequence from `base` minimizing opponent rebate paid.
+///
+/// Runs on a temporary 1-pt shadow clone (`scores = [0, 0], points_to_win = 1`) so
+/// `necro_kill` / `exact_realize` stop immediately on Necromancer death, then replays
+/// the best action sequence on `base` to produce the exact post-reset state (`S_fresh`).
+pub fn necro_kill_min_rebate(base: &MinionsState) -> Option<ResetParetoPoint> {
+    if Minions::outcome(base).is_terminal() || base.phase != PHASE_ATTACK {
+        return None;
+    }
+    let flipped = base.side != 0;
+    let canon = if flipped {
+        base.rotated()
+    } else {
+        base.clone()
+    };
+    let e_necro = cells(canon.side_bb(1))
+        .find(|&c| canon.piece_at(c).is_some_and(|(_, u)| u.stats().necromancer))?;
+    if !can_possibly_kill_necro(&canon, e_necro) {
+        return None;
+    }
+
+    let mut probe = canon.clone();
+    probe.scores = [0, 0];
+    probe.points_to_win = 1;
+    let probe_step = StepState::begin(&probe, 0);
+    let end = necro_kill(&probe_step).ok()?;
+    let acts0 = turn_actions(&probe, end.done()).ok()?;
+    let (mut best_rebate, mut best_actions) = replay_necro_kill_on_probe(&probe, &acts0)?;
+
+    if best_rebate > 0 {
+        let mut pos_enemies: Vec<(u8, u16)> = cells(probe.side_bb(1))
+            .filter(|&e| e != e_necro)
+            .filter_map(|e| {
+                let r = probe.piece_at(e)?.1.stats().rebate;
+                (r > 0 && r < best_rebate).then_some((e, r))
+            })
+            .collect();
+        pos_enemies.sort_by_key(|&(e, r)| (r, dist(e, e_necro), e));
+        pos_enemies.truncate(8);
+        let all_pos_bb: Bb = cells(probe.side_bb(1))
+            .filter(|&e| e != e_necro && probe.piece_at(e).is_some_and(|(_, u)| u.stats().rebate > 0))
+            .fold(0, |b, e| b | bit(e));
+
+        const MAX_PROBES: usize = 16;
+        let mut heap: BinaryHeap<(Reverse<u16>, usize, u16)> = BinaryHeap::new();
+        heap.push((Reverse(0), 0, 0));
+        let mut probes = 0usize;
+        while let Some((Reverse(sum), next_idx, mask)) = heap.pop() {
+            if sum >= best_rebate || probes >= MAX_PROBES {
+                break;
+            }
+            probes += 1;
+            let mut spec = TurnSpec::empty();
+            spec.targets[e_necro as usize] = TARGET_KILL;
+            let mut allowed_bb: Bb = 0;
+            for (i, &(e, _)) in pos_enemies.iter().enumerate() {
+                if (mask >> i) & 1 != 0 {
+                    allowed_bb |= bit(e);
+                }
+            }
+            let forbidden_bb = all_pos_bb & !allowed_bb;
+            let fated = bit(e_necro) | forbidden_bb;
+            if let Exact::Found(w, raw_acts) = exact_realize(&probe, &spec, 0, fated, 256) {
+                let acts_buf;
+                let acts: &[MinionsMove] = if raw_acts.is_empty() {
+                    if let Ok(a) = turn_actions(&probe, &w) {
+                        acts_buf = a;
+                        &acts_buf
+                    } else {
+                        &[]
+                    }
+                } else {
+                    &raw_acts
+                };
+                if let Some((reb, trimmed)) = replay_necro_kill_on_probe(&probe, acts) {
+                    if reb < best_rebate {
+                        best_rebate = reb;
+                        best_actions = trimmed;
+                        if best_rebate == 0 {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            for i in next_idx..pos_enemies.len() {
+                let ns = sum.saturating_add(pos_enemies[i].1);
+                if ns < best_rebate {
+                    heap.push((Reverse(ns), i + 1, mask | (1u16 << i)));
+                }
+            }
+        }
+    }
+
+    // Replay `best_actions` on the real canonical `canon` state to obtain `S_fresh`.
+    let mut post = canon;
+    let mut final_acts = Vec::with_capacity(best_actions.len());
+    for mv in best_actions {
+        if !Minions::is_legal(&post, &mv) {
+            return None;
+        }
+        let prev_scores = post.scores;
+        post = Minions::apply(&post, &mv);
+        final_acts.push(mv);
+        if post.winner != 0 || post.scores != prev_scores {
+            break;
+        }
+    }
+    if post.winner == 0 && !post.post_reset_same_turn {
+        return None;
+    }
+
+    if flipped {
+        post = post.rotated();
+        for m in &mut final_acts {
+            *m = m.rotated();
+        }
+    }
+    let me = base.side as usize;
+    Some(ResetParetoPoint {
+        my_money: post.money[me],
+        opp_money: post.money[1 - me],
+        post_state: post,
+        actions: final_acts,
+    })
+}
+
+/// Kuhn's augmenting path for bipartite matching of movers to graveyard cells.
+fn kuhn_augment(
+    u: usize,
+    adj: &[Vec<usize>],
+    vis: &mut [bool],
+    match_r: &mut [Option<usize>],
+) -> bool {
+    for &v in &adj[u] {
+        if vis[v] {
+            continue;
+        }
+        vis[v] = true;
+        if match_r[v].is_none() || kuhn_augment(match_r[v].unwrap(), adj, vis, match_r) {
+            match_r[v] = Some(u);
+            return true;
+        }
+    }
+    false
+}
+
+/// Given a canonical `mid` state (after optional attack-phase removals `prefix_acts`),
+/// greedily maximize final graveyards via remaining legal moves + post-move free
+/// reinforcement spawns (when `!spawn_locked`), then append `MinionsMove::Resign`.
+fn maximize_gy_moves_and_resign(
+    mid: &MinionsState,
+    prefix_acts: &[MinionsMove],
+) -> Option<ResetParetoPoint> {
+    if Minions::outcome(mid).is_terminal() || mid.post_reset_same_turn {
+        return None;
+    }
+    let mut s = mid.clone();
+    let mut acts = prefix_acts.to_vec();
+
+    if s.phase == PHASE_ATTACK {
+        let enemies = s.side_bb(1);
+        let mut movers: Vec<(u8, Unit, Bb)> = Vec::new();
+        let mut movers_bb: Bb = 0;
+        for c in cells(s.side_bb(0)) {
+            if s.can_move_piece(c) {
+                let (_, u) = s.piece_at(c)?;
+                let reach = s.move_reach_raw(c) & !enemies;
+                movers.push((c, u, reach));
+                movers_bb |= bit(c);
+            }
+        }
+        let fixed_bb = s.side_bb(0) & !movers_bb;
+        let gy_cells: Vec<u8> = cells(s.graveyards & !enemies & !fixed_bb).collect();
+        let nm = movers.len();
+        let ng = gy_cells.len();
+
+        let mut assign: Vec<u8> = movers.iter().map(|&(c, _, _)| c).collect();
+        if nm > 0 && ng > 0 {
+            let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nm];
+            let mut match_l: Vec<Option<usize>> = vec![None; nm];
+            let mut match_r: Vec<Option<usize>> = vec![None; ng];
+            for (mi, &(from, _, reach)) in movers.iter().enumerate() {
+                for (gi, &g) in gy_cells.iter().enumerate() {
+                    if has(reach, g) {
+                        adj[mi].push(gi);
+                        // Pre-match units already sitting on a graveyard to keep them stationary if possible.
+                        if from == g && match_l[mi].is_none() && match_r[gi].is_none() {
+                            match_l[mi] = Some(gi);
+                            match_r[gi] = Some(mi);
+                        }
+                    }
+                }
+            }
+            for mi in 0..nm {
+                if match_l[mi].is_some() {
+                    continue;
+                }
+                let mut vis = vec![false; ng];
+                kuhn_augment(mi, &adj, &mut vis, &mut match_r);
+            }
+            for (gi, &m_opt) in match_r.iter().enumerate() {
+                if let Some(mi) = m_opt {
+                    assign[mi] = gy_cells[gi];
+                }
+            }
+        }
+
+        // Edge case (b): when not spawn-locked and we have free reinforcements, consider moving
+        // spawners adjacent to empty graveyards to unlock free reinforcement spawns!
+        let reinf_total: u32 = s.reinforcements[0].iter().map(|&n| u32::from(n)).sum();
+        if !s.spawn_locked && reinf_total > 0 && nm > 0 {
+            let mut fixed_spawners: Bb = 0;
+            for c in cells(fixed_bb) {
+                if let Some((_, u)) = s.piece_at(c) {
+                    if u.stats().spawn && s.pstate[c as usize] & EXHAUSTED == 0 {
+                        fixed_spawners |= bit(c);
+                    }
+                }
+            }
+            let eval_gy = |asgn: &[u8]| -> u32 {
+                let mut occ = fixed_bb;
+                let mut sp = fixed_spawners;
+                for (mi, &dest) in asgn.iter().enumerate() {
+                    occ |= bit(dest);
+                    if movers[mi].1.stats().spawn {
+                        sp |= bit(dest);
+                    }
+                }
+                let held = (occ & s.graveyards).count_ones();
+                let open_sp_gy = (dilate(sp) & !occ & !enemies & s.graveyards).count_ones();
+                held + open_sp_gy.min(reinf_total)
+            };
+            let gy_adj = dilate(s.graveyards);
+            let mut cur_gy = eval_gy(&assign);
+            for _ in 0..nm {
+                let mut best: Option<(usize, u8, u32)> = None;
+                for mi in 0..nm {
+                    if !movers[mi].1.stats().spawn {
+                        continue;
+                    }
+                    let mut other_occ = fixed_bb;
+                    for (mj, &dest) in assign.iter().enumerate() {
+                        if mj != mi {
+                            other_occ |= bit(dest);
+                        }
+                    }
+                    let cands = movers[mi].2 & (gy_adj | s.graveyards) & !other_occ & !enemies;
+                    let saved = assign[mi];
+                    for cand in cells(cands) {
+                        if cand == saved {
+                            continue;
+                        }
+                        assign[mi] = cand;
+                        let score = eval_gy(&assign);
+                        if score > best.map_or(cur_gy, |b| b.2) {
+                            best = Some((mi, cand, score));
+                        }
+                    }
+                    assign[mi] = saved;
+                }
+                if let Some((mi, cand, score)) = best {
+                    assign[mi] = cand;
+                    cur_gy = score;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // Emit legal moves and cycles realizing `movers[i].0 -> assign[i]`.
+        let mut active: Vec<(u8, u8)> = movers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &(from, _, _))| (assign[i] != from).then_some((from, assign[i])))
+            .collect();
+        // First, drain paths ending in empty cells.
+        loop {
+            let mut progressed = false;
+            let mut i = 0;
+            while i < active.len() {
+                let (from, to) = active[i];
+                if s.cells[to as usize] == 0 {
+                    let mv = MinionsMove::Move { from, to };
+                    if Minions::is_legal(&s, &mv) {
+                        s = Minions::apply(&s, &mv);
+                        acts.push(mv);
+                        active.swap_remove(i);
+                        progressed = true;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            if !progressed {
+                break;
+            }
+        }
+        // Any remaining active movers form disjoint directed cycles.
+        while !active.is_empty() {
+            let mut cyc = vec![active[0].0];
+            let mut next = active[0].1;
+            let mut used = vec![0usize];
+            let mut closed = false;
+            while let Some(pos) = active.iter().position(|&(f, _)| f == next) {
+                if next == cyc[0] {
+                    closed = true;
+                    break;
+                }
+                if used.contains(&pos) {
+                    break;
+                }
+                used.push(pos);
+                cyc.push(active[pos].0);
+                next = active[pos].1;
+            }
+            if closed && (2..=MAX_CYCLE).contains(&cyc.len()) {
+                let mv = MinionsMove::cycle(&cyc);
+                if Minions::is_legal(&s, &mv) {
+                    s = Minions::apply(&s, &mv);
+                    acts.push(mv);
+                }
+            }
+            used.sort_unstable();
+            for &idx in used.iter().rev() {
+                active.remove(idx);
+            }
+        }
+    }
+
+    // Spawn free existing reinforcements onto open graveyards (ONLY when !spawn_locked!).
+    if !s.spawn_locked {
+        let open_gy = s.spawn_bb(0) & s.graveyards;
+        let has_reinf = s.reinforcements[0].iter().any(|&n| n > 0);
+        if open_gy != 0 && has_reinf {
+            if s.phase == PHASE_ATTACK {
+                let ep = MinionsMove::EndPhase;
+                s = Minions::apply(&s, &ep);
+                acts.push(ep);
+            }
+            if s.phase == PHASE_SPAWN && s.winner == 0 {
+                for at in cells(open_gy) {
+                    let pick = BUYABLE.iter().copied().find(|&u| {
+                        let slot = u.reinforcement_slot().unwrap();
+                        s.reinforcements[0][slot] > 0 && s.can_spawn_at(u, at)
+                    });
+                    if let Some(unit) = pick {
+                        let mv = MinionsMove::Spawn { unit, at };
+                        if Minions::is_legal(&s, &mv) {
+                            s = Minions::apply(&s, &mv);
+                            acts.push(mv);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if !Minions::is_legal(&s, &MinionsMove::Resign) {
+        return None;
+    }
+    let post = Minions::apply(&s, &MinionsMove::Resign);
+    acts.push(MinionsMove::Resign);
+    Some(ResetParetoPoint {
+        my_money: post.money[0],
+        opp_money: post.money[1],
+        post_state: post,
+        actions: acts,
+    })
+}
+
+/// Apply `exact_realize` attack-phase actions up to (excluding) any trailing `EndPhase`,
+/// ensuring no enemy necromancer was killed or board reset occurred.
+fn apply_attack_prefix(
+    canon: &MinionsState,
+    raw_acts: &[MinionsMove],
+) -> Option<(MinionsState, Vec<MinionsMove>)> {
+    let mut s = canon.clone();
+    let mut out = Vec::with_capacity(raw_acts.len());
+    for &mv in raw_acts {
+        if matches!(mv, MinionsMove::EndPhase | MinionsMove::Resign) {
+            break;
+        }
+        if !Minions::is_legal(&s, &mv) {
+            return None;
+        }
+        let prev_scores = s.scores;
+        s = Minions::apply(&s, &mv);
+        if s.winner != 0 || s.post_reset_same_turn || s.scores != prev_scores {
+            return None;
+        }
+        out.push(mv);
+    }
+    Some((s, out))
+}
+
+/// Compute the 2D Pareto frontier `(my_money_after, opp_money_after)` of legal
+/// `act-then-Resign` turns from `base`.
+///
+/// Returns empty when `base` is terminal, `post_reset_same_turn`, or when resigning
+/// would immediately lose the match (`scores[opp] + 1 >= points_to_win`).
+pub fn resign_pareto_frontier(base: &MinionsState) -> Vec<ResetParetoPoint> {
+    let opp = 1 - base.side as usize;
+    if Minions::outcome(base).is_terminal()
+        || base.post_reset_same_turn
+        || base.scores[opp] + 1 >= base.points_to_win
+    {
+        return Vec::new();
+    }
+    let flipped = base.side != 0;
+    let canon = if flipped {
+        base.rotated()
+    } else {
+        base.clone()
+    };
+
+    let mut pts: Vec<ResetParetoPoint> = Vec::new();
+    // 1. Pure move + free spawn + Resign baseline ($0 rebate).
+    if let Some(p0) = maximize_gy_moves_and_resign(&canon, &[]) {
+        pts.push(p0);
+    }
+
+    if canon.phase == PHASE_ATTACK {
+        let enemies_bb = canon.side_bb(1);
+        let gy_zone = canon.graveyards | dilate(canon.graveyards);
+        let our_necro = cells(canon.side_bb(0))
+            .find(|&c| canon.piece_at(c).is_some_and(|(_, u)| u.stats().necromancer));
+        let necro_reach = our_necro.map_or(0, |nc| {
+            let st = Unit::Necromancer.stats();
+            let mv_r = if canon.can_move_piece(nc) && !st.lumbering {
+                canon.move_reach_raw(nc)
+            } else {
+                bit(nc)
+            };
+            dilate(mv_r)
+        });
+
+        let mut zero_rem: Vec<(u8, u8)> = Vec::new();
+        let mut pos_rem: Vec<(u8, u16, bool)> = Vec::new();
+        for e in cells(enemies_bb) {
+            let Some((_, u)) = canon.piece_at(e) else {
+                continue;
+            };
+            let st = u.stats();
+            if st.necromancer {
+                continue;
+            }
+            let on_gy = has(canon.graveyards, e);
+            let near_gy = on_gy || has(gy_zone, e);
+            if !near_gy {
+                continue;
+            }
+            if st.rebate == 0 {
+                zero_rem.push((e, TARGET_KILL));
+            } else {
+                if !st.persistent && has(necro_reach, e) {
+                    zero_rem.push((e, TARGET_UNSUMMON));
+                }
+                pos_rem.push((e, st.rebate, on_gy));
+            }
+        }
+        zero_rem.sort_by_key(|&(e, _)| (!has(canon.graveyards, e), e));
+        zero_rem.truncate(4);
+        pos_rem.sort_by_key(|&(e, r, on_gy)| (!on_gy, r, e));
+        pos_rem.truncate(6);
+
+        let all_enemies_fated = enemies_bb;
+        let try_removals = |removals: &[(u8, u8)], pts: &mut Vec<ResetParetoPoint>| -> bool {
+            let mut spec = TurnSpec::empty();
+            let mut removed_bb: Bb = 0;
+            for &(e, fate) in removals {
+                spec.targets[e as usize] = fate;
+                removed_bb |= bit(e);
+            }
+            let mut any = false;
+            // When any removed enemy sits on a graveyard, prefer committing a reachable friendly
+            // unit to step onto that vacated graveyard so `exact_realize` preserves its move
+            // instead of burning it on redundant attacks.
+            let stay_enemies = enemies_bb & !removed_bb;
+            let mut gy_spec = spec;
+            let mut decided: Bb = 0;
+            let mut used_movers: Bb = 0;
+            for &(e, _) in removals {
+                if !has(canon.graveyards, e) {
+                    continue;
+                }
+                let mut best_mover: Option<(u8, u8, u8)> = None;
+                for f in cells(canon.side_bb(0) & !used_movers) {
+                    if !canon.can_move_piece(f) {
+                        continue;
+                    }
+                    let Some((_, u)) = canon.piece_at(f) else {
+                        continue;
+                    };
+                    let st = u.stats();
+                    let pass = if st.flying {
+                        FULL
+                    } else {
+                        !(stay_enemies | canon.water)
+                    };
+                    if has(reachable(bit(f), st.speed, pass), e) {
+                        if let Some(k) = offset_index(f, e) {
+                            let dmg_rank = match st.attack {
+                                Attack::Damage(d) => d,
+                                Attack::Unsummon => 1,
+                            };
+                            if best_mover.is_none_or(|b| (dmg_rank, f) < (b.0, b.1)) {
+                                best_mover = Some((dmg_rank, f, k));
+                            }
+                        }
+                    }
+                }
+                if let Some((_, f, k)) = best_mover {
+                    gy_spec.moves[f as usize] = k;
+                    decided |= bit(f);
+                    used_movers |= bit(f);
+                }
+            }
+            let finish_exact =
+                |w: TurnSpec, raw_acts: Vec<MinionsMove>, pts: &mut Vec<ResetParetoPoint>| -> bool {
+                    let acts = if raw_acts.is_empty() {
+                        match turn_actions(&canon, &w) {
+                            Ok(a) => a,
+                            Err(_) => return false,
+                        }
+                    } else {
+                        raw_acts
+                    };
+                    if let Some((mid, prefix)) = apply_attack_prefix(&canon, &acts) {
+                        if let Some(p) = maximize_gy_moves_and_resign(&mid, &prefix) {
+                            pts.push(p);
+                            return true;
+                        }
+                    }
+                    false
+                };
+            if decided != 0 {
+                if let Exact::Found(w, raw_acts) =
+                    exact_realize(&canon, &gy_spec, decided, all_enemies_fated, 128)
+                {
+                    any = finish_exact(w, raw_acts, pts);
+                }
+            }
+            if !any {
+                if let Exact::Found(w, raw_acts) =
+                    exact_realize(&canon, &spec, 0, all_enemies_fated, 128)
+                {
+                    any = finish_exact(w, raw_acts, pts);
+                }
+            }
+            any
+        };
+
+        // 2. Try $0-rebate removals (singletons + combined on-graveyard set).
+        let mut best_zero_gy_money = pts
+            .iter()
+            .filter(|p| p.opp_money == canon.money[1])
+            .map(|p| p.my_money)
+            .max()
+            .unwrap_or(0);
+        if !zero_rem.is_empty() {
+            for &(e, fate) in &zero_rem {
+                try_removals(&[(e, fate)], &mut pts);
+            }
+            if zero_rem.len() >= 2 {
+                let mut combo: Vec<(u8, u8)> = Vec::new();
+                let mut used_unsummon = false;
+                for &(e, fate) in &zero_rem {
+                    if fate == TARGET_UNSUMMON {
+                        if used_unsummon {
+                            continue;
+                        }
+                        used_unsummon = true;
+                    }
+                    combo.push((e, fate));
+                }
+                if combo.len() >= 2 {
+                    try_removals(&combo, &mut pts);
+                }
+            }
+            best_zero_gy_money = pts
+                .iter()
+                .filter(|p| p.opp_money == canon.money[1])
+                .map(|p| p.my_money)
+                .max()
+                .unwrap_or(best_zero_gy_money);
+        }
+
+        // 3. Positive-rebate subsets in ascending order of sum(rebate), pruned by optimistic GY bound.
+        if !pos_rem.is_empty() {
+            const MAX_RESIGN_PROBES: usize = 16;
+            let total_gy_cells = canon.graveyards.count_ones() as u16;
+            let max_possible_money = canon.money[0]
+                .saturating_add(BASE_INCOME)
+                .saturating_add(total_gy_cells);
+            let mut best_money_so_far = best_zero_gy_money;
+            let mut heap: BinaryHeap<(Reverse<u16>, usize, u8)> = BinaryHeap::new();
+            for i in 0..pos_rem.len() {
+                heap.push((Reverse(pos_rem[i].1), i + 1, 1u8 << i));
+            }
+            let mut probes = 0usize;
+            while let Some((Reverse(reb), next_idx, mask)) = heap.pop() {
+                if probes >= MAX_RESIGN_PROBES || best_money_so_far >= max_possible_money {
+                    break;
+                }
+                let mut removals: Vec<(u8, u8)> = Vec::new();
+                let mut extra_gy_ub = 0u16;
+                for (i, &(e, _, _)) in pos_rem.iter().enumerate() {
+                    if (mask >> i) & 1 != 0 {
+                        removals.push((e, TARGET_KILL));
+                        extra_gy_ub += 1;
+                    }
+                }
+                // Optimistic upper bound: removing `k` enemies can open at most `k` extra graveyards
+                // (plus potential chain/unblock +1 per enemy -> generous `2 * k` cap).
+                let ub_money = best_zero_gy_money
+                    .saturating_add(extra_gy_ub.saturating_mul(2))
+                    .min(max_possible_money);
+                if ub_money <= best_money_so_far {
+                    continue;
+                }
+                probes += 1;
+                if try_removals(&removals, &mut pts) {
+                    if let Some(last) = pts.last() {
+                        if last.my_money > best_money_so_far {
+                            best_money_so_far = last.my_money;
+                        }
+                    }
+                    for i in next_idx..pos_rem.len() {
+                        let nr = reb.saturating_add(pos_rem[i].1);
+                        heap.push((Reverse(nr), i + 1, mask | (1u8 << i)));
+                    }
+                }
+            }
+        }
+    }
+
+    pareto_filter_resets(&mut pts);
+    if flipped {
+        for p in &mut pts {
+            p.post_state = p.post_state.rotated();
+            for m in &mut p.actions {
+                *m = m.rotated();
+            }
+        }
+    }
+    pts
 }
 
 /// Count a finished plain descent's shadow chains against its sink `key`.
@@ -4611,7 +5335,8 @@ impl Lattice {
         Some(out)
     }
 
-    /// Zero-allocation, `O(K)` in-place version of `if let Some(o) = self.inherit_out(n) { self.feed_expand(n, &o); }`.
+    /// Zero-allocation, `O(K)` in-place version of
+    /// `if let Some(o) = self.inherit_out(n) { self.feed_expand_inherited(n, &o); }`.
     /// Returns `true` when `n` was expanded on CPU via parent prior/value inheritance.
     pub fn inherit_expand(&mut self, n: u32) -> bool {
         if !spawn_inherit_on() {
@@ -4756,6 +5481,20 @@ impl Lattice {
         );
     }
 
+    /// Variant of [`Self::feed_expand`] for outputs produced by [`Self::inherit_out`],
+    /// whose values are already mapped into match-equity space.
+    pub fn feed_expand_inherited(&mut self, n: u32, out: &ExpandOut) {
+        self.feed_expand_slices(
+            n,
+            &out.logits,
+            &out.values,
+            out.value,
+            out.energy,
+            out.trunk.as_ref(),
+            true,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn feed_expand_slices(
         &mut self,
@@ -4798,6 +5537,9 @@ impl Lattice {
         let node = &mut self.nodes[n as usize];
         // (Item 3b) a canonical spawn-stage node's kids are one decision: joint priors and the stop's value folded
         // from the per-cell outputs using zero-allocation thread-local scratch.
+        let root_scores = self.start.base.state.scores;
+        let root_ptw = self.start.base.state.points_to_win;
+        let map_me = root_ptw > 1 && !inherited;
         let mut kw = 0.0;
         let mut values_len = raw_values.len();
         if canon {
@@ -4809,9 +5551,14 @@ impl Lattice {
                 cv.resize(nk, 0.0);
                 canon_fold(&node.kids[..], logits, raw_values, own_value, &mut lp[..nk], &mut cv[..nk]);
                 for ((k, &l), &v) in node.kids.iter_mut().zip(&lp[..nk]).zip(&cv[..nk]) {
+                    let mv = if map_me {
+                        match_equity(root_scores, root_ptw, f64::from(v)) as f32
+                    } else {
+                        v
+                    };
                     k.logp = l;
-                    k.v = v;
-                    kw += f64::from(v);
+                    k.v = mv;
+                    kw += f64::from(mv);
                 }
             });
             values_len = nk;
@@ -4835,8 +5582,13 @@ impl Lattice {
                 i = j;
             }
             for (k, &v) in node.kids.iter_mut().zip(raw_values) {
-                k.v = v;
-                kw += f64::from(v);
+                let mv = if map_me {
+                    match_equity(root_scores, root_ptw, f64::from(v)) as f32
+                } else {
+                    v
+                };
+                k.v = mv;
+                kw += f64::from(mv);
             }
         }
         if self.mutant_guide_temp > 0.0 && (!inherited || !self.var_priors_skip_inherit) {
@@ -4987,7 +5739,12 @@ impl Lattice {
             node.kid_w = v_exp;
             node.kid_w0 = v_exp;
         }
-        node.own_v = own_value;
+        let own_mv = if map_me {
+            match_equity(root_scores, root_ptw, f64::from(own_value)) as f32
+        } else {
+            own_value
+        };
+        node.own_v = own_mv;
         node.expanded = true;
         let exp_seq = self.seq.wrapping_add(1);
         self.seq = exp_seq;
@@ -5011,7 +5768,7 @@ impl Lattice {
             tally::add(tally::EAGE + b, 1);
         }
         self.log(n, Tag::Expand, 0, 0);
-        self.visit(n, own_value);
+        self.visit(n, own_mv);
         let tpos = self.nodes[n as usize].tpos;
         debug_assert_ne!(tpos, NONE);
         self.touched[tpos as usize] |= TEXP_BIT;
@@ -5068,7 +5825,8 @@ impl Lattice {
             }
         }
         let s = &self.nodes[n as usize].state();
-        let v = for_root(&self.start, s, v);
+        let mv = match_equity_state(&s.base.state, v);
+        let v = for_root(&self.start, s, mv);
         let node = &mut self.nodes[n as usize];
         node.busy = false;
         if node.value.is_none() {
@@ -9394,7 +10152,7 @@ impl Lattice {
         staying_enemies: Bb,
         has_necro_kill: bool,
     ) -> Option<MinionsState> {
-        if !has_necro_kill && self.start.base.state.turn > 0 && self.start.base.state.winner == 0 {
+        if !has_necro_kill && !self.start.base.state.spawn_locked && self.start.base.state.winner == 0 {
             let h = self.populate_fc_post_cache(fc_key, mspec, combat_mask);
             if let Some(fc_post) = self
                 .fc_post_cache
@@ -9677,8 +10435,8 @@ impl Lattice {
         }
         let mut mut_ctx: Option<MutCtx> = None;
         let mut fc_ctx: Option<(Key, Bb, Bb, Bb, bool)> = None;
-        let base_turn = self.start.base.state.turn;
-        let can_predict_spawns = base_turn > 0
+        let base_spawn_locked = self.start.base.state.spawn_locked;
+        let can_predict_spawns = !base_spawn_locked
             && self.start.base.state.winner == 0
             && self.start.base.state.pstate.iter().all(|&p| p == 0);
 
@@ -9942,7 +10700,7 @@ impl Lattice {
                         let k = cands[ci];
                         let fm_cand_key = fm_key.set(v, k);
                         if !ctx.has_necro_kill {
-                            if base_turn == 0 {
+                            if base_spawn_locked {
                                 if self.index.get(&self.nodes, &fm_cand_key).is_some() {
                                     continue;
                                 }
@@ -10020,6 +10778,12 @@ impl Lattice {
                         if f == old_f || (f == TARGET_UNSUMMON && est.persistent) {
                             continue;
                         }
+                        if f == TARGET_KILL
+                            && est.necromancer
+                            && base.scores[0] + 1 < base.points_to_win
+                        {
+                            continue;
+                        }
                         if f == TARGET_STAY {
                             if has(ctx.all_dests, e) {
                                 continue;
@@ -10073,7 +10837,7 @@ impl Lattice {
                         let f = cands[ci];
                         let fm_cand_key = fm_key.set(v, f);
                         if !est.necromancer && !ctx.has_necro_kill {
-                            if base_turn == 0 {
+                            if base_spawn_locked {
                                 if self.index.get(&self.nodes, &fm_cand_key).is_some() {
                                     continue;
                                 }
@@ -15386,7 +16150,7 @@ pub(crate) mod tests {
             let real = random_opening(18, 1.0884, &mut rng).0;
             let start = StepState::begin(&real, 900 + g);
             let mut l = Lattice::new(start).unwrap();
-            if l.terminal.is_some() || l.start.base.state.turn == 0 {
+            if l.terminal.is_some() || l.start.base.state.spawn_locked {
                 continue;
             }
             l.combat_split = true;
@@ -15479,6 +16243,7 @@ pub(crate) mod tests {
         s.side = 0;
         s.phase = PHASE_ATTACK;
         s.turn = 4;
+        s.spawn_locked = false;
         // Put necromancers safely far apart.
         let test_cell = |side: u8, u: Unit| 1 + u as u8 + NUM_UNITS as u8 * side;
         let n0 = 0u8;
@@ -15931,7 +16696,7 @@ pub(crate) mod tests {
                                 let (req_b, _) = lb.request(b);
                                 assert_eq!(&slots_buf[rng_a], &req_b[..]);
                                 if let Some(out) = lb.inherit_out(b) {
-                                    lb.feed_expand(b, &out);
+                                    lb.feed_expand_inherited(b, &out);
                                     assert!(la.inherit_expand(a));
                                     checked_inherit += 1;
                                     let na_nd = &la.nodes[a as usize];
@@ -17024,6 +17789,7 @@ mod water_tests {
         map_a.pstate.fill(0);
         map_a.graveyards = 0;
         map_a.turn = 2;
+        map_a.spawn_locked = false;
         map_a.side = 0;
         map_a.phase = PHASE_ATTACK;
 
@@ -17075,6 +17841,7 @@ mod water_tests {
         s.pstate.fill(0);
         s.graveyards = 0;
         s.turn = 2;
+        s.spawn_locked = false;
         s.side = 0;
         s.phase = PHASE_ATTACK;
         s.money = [money, 0];
@@ -17329,5 +18096,347 @@ mod water_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod mp_solver_tests {
+    use playground_core::Game;
+
+    use super::{
+        necro_kill, necro_kill_min_rebate, resign_pareto_frontier, set_spawn_inherit_tl,
+        ExpandOut, Kind, Lattice, Need,
+    };
+    use crate::bitboard::{bit, cells, has, FULL};
+    use crate::game::{Minions, MinionsMove, MinionsState, BASE_INCOME, MOVED, PHASE_ATTACK};
+    use crate::map::{idx, NEIGHBORS, NO_CELL, NUM_CELLS};
+    use crate::steps::{Stage, StepState};
+    use crate::units::{Unit, NUM_UNITS};
+
+    fn cell_code(side: u8, u: Unit) -> u8 {
+        1 + u as u8 + NUM_UNITS as u8 * side
+    }
+
+    fn bare_mp(ptw: u8) -> MinionsState {
+        let mut s = MinionsState::default().with_points_to_win(ptw);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.reinforcements = [[0; 5]; 2];
+        s.turn = 2;
+        s.spawn_locked = false;
+        s.post_reset_same_turn = false;
+        s.money = [5, 5];
+        s
+    }
+
+    #[test]
+    fn necro_kill_gated_on_non_match_point_without_poisoning_memo() {
+        let mut s = bare_mp(2);
+        let my_necro = idx(1, 1);
+        let en_necro = idx(3, 3);
+        let a1 = idx(2, 3);
+        let a2 = idx(3, 2);
+        s.cells[my_necro as usize] = cell_code(0, Unit::Necromancer);
+        s.cells[en_necro as usize] = cell_code(1, Unit::Necromancer);
+        s.cells[a1 as usize] = cell_code(0, Unit::Skeleton);
+        s.cells[a2 as usize] = cell_code(0, Unit::Serpent);
+
+        let st_non_mp = StepState::begin(&s, 0);
+        assert!(necro_kill(&st_non_mp).is_err());
+        let lat = Lattice::new(st_non_mp).expect("lattice");
+        assert!(lat.terminal.is_none());
+
+        // Match point (scores = [1, 0], ptw = 2): NO_NECRO_KILL must NOT have been poisoned!
+        let mut s_mp = s;
+        s_mp.scores = [1, 0];
+        let st_mp = StepState::begin(&s_mp, 0);
+        assert!(
+            necro_kill(&st_mp).is_ok(),
+            "NO_NECRO_KILL was poisoned by non-match-point query"
+        );
+    }
+
+    #[test]
+    fn necro_kill_min_rebate_prefers_zero_rebate_over_high_rebate() {
+        let mut s = bare_mp(2);
+        let my_necro = idx(0, 0);
+        let en_necro = idx(3, 3);
+        s.cells[my_necro as usize] = cell_code(0, Unit::Necromancer);
+        s.cells[en_necro as usize] = cell_code(1, Unit::Necromancer);
+        s.cells[idx(2, 3) as usize] = cell_code(1, Unit::Skeleton);
+        s.cells[idx(1, 3) as usize] = cell_code(0, Unit::Skeleton);
+        s.cells[idx(3, 2) as usize] = cell_code(0, Unit::Skeleton);
+        s.cells[idx(4, 2) as usize] = cell_code(0, Unit::Serpent);
+        s.money = [7, 4];
+
+        let pt = necro_kill_min_rebate(&s).expect("must find necro kill");
+        assert_eq!(pt.my_money, 7);
+        assert_eq!(
+            pt.opp_money, 4,
+            "must prefer 0-rebate kill over killing Skeleton (+2 rebate)"
+        );
+        assert_eq!(pt.post_state.scores, [1, 0]);
+        assert_eq!(pt.post_state.side, 0);
+        assert!(pt.post_state.spawn_locked);
+        assert!(pt.post_state.post_reset_same_turn);
+        assert_eq!(pt.post_state.turn, s.turn);
+
+        let mut cur = s.clone();
+        for mv in &pt.actions {
+            assert!(Minions::is_legal(&cur, mv), "illegal move {mv}");
+            cur = Minions::apply(&cur, mv);
+        }
+        assert_eq!(cur, pt.post_state);
+    }
+
+    #[test]
+    fn resign_pareto_frontier_free_spawn_spawn_locked_and_2d_dominance() {
+        // 1. Spawner moving adjacent to empty GY unlocks free reinforcement spawn onto GY.
+        let mut s = bare_mp(2);
+        let gy = cells(s.graveyards).next().expect("at least one graveyard");
+        let adj = NEIGHBORS[gy as usize]
+            .iter()
+            .copied()
+            .find(|&n| n != NO_CELL && !has(s.graveyards, n) && !has(s.water, n))
+            .expect("adj cell");
+        let start_spawner = NEIGHBORS[adj as usize]
+            .iter()
+            .copied()
+            .find(|&n| n != NO_CELL && n != gy && !has(s.graveyards, n) && !has(s.water, n))
+            .expect("2 steps from gy");
+        let en_necro = cells(FULL & !s.graveyards & !s.water & !bit(adj) & !bit(start_spawner))
+            .last()
+            .expect("en necro");
+        s.cells[start_spawner as usize] = cell_code(0, Unit::Necromancer);
+        s.cells[en_necro as usize] = cell_code(1, Unit::Necromancer);
+        s.reinforcements[0][0] = 1;
+        s.money = [4, 6];
+
+        let pts = resign_pareto_frontier(&s);
+        assert!(!pts.is_empty());
+        assert_eq!(
+            pts[0].my_money,
+            4 + BASE_INCOME + 1,
+            "spawner moving adjacent to empty GY should unlock free spawn onto GY"
+        );
+        assert_eq!(pts[0].opp_money, 6);
+        assert_eq!(pts[0].post_state.scores, [0, 1]);
+        assert_eq!(pts[0].post_state.side, 1);
+        assert!(pts[0].post_state.spawn_locked);
+        let mut cur = s.clone();
+        for mv in &pts[0].actions {
+            assert!(Minions::is_legal(&cur, mv), "illegal resign move {mv}");
+            cur = Minions::apply(&cur, mv);
+        }
+        assert_eq!(cur, pts[0].post_state);
+
+        // 2. When spawn_locked == true, must NOT emit EndPhase or Spawn.
+        let mut s_locked = s.clone();
+        s_locked.spawn_locked = true;
+        let pts_locked = resign_pareto_frontier(&s_locked);
+        assert!(!pts_locked.is_empty());
+        for pt in &pts_locked {
+            assert!(
+                !pt.actions
+                    .iter()
+                    .any(|m| matches!(m, MinionsMove::EndPhase | MinionsMove::Spawn { .. })),
+                "spawn_locked resign must not emit EndPhase or Spawn: {:?}",
+                pt.actions
+            );
+            assert_eq!(pt.actions.last(), Some(&MinionsMove::Resign));
+            let mut c = s_locked.clone();
+            for mv in &pt.actions {
+                assert!(Minions::is_legal(&c, mv));
+                c = Minions::apply(&c, mv);
+            }
+            assert_eq!(c.side, 1);
+            assert_eq!(c.scores, [0, 1]);
+        }
+
+        // 3. 2D Pareto dominance: killing enemy Skeleton ($2 rebate) on GY vs skipping it.
+        let mut s2 = bare_mp(2);
+        let my_necro = cells(FULL & !s2.graveyards & !s2.water & !bit(adj))
+            .next()
+            .expect("my necro");
+        let adj2 = NEIGHBORS[gy as usize]
+            .iter()
+            .copied()
+            .find(|&n| {
+                n != NO_CELL
+                    && n != adj
+                    && n != my_necro
+                    && n != en_necro
+                    && !has(s2.graveyards, n)
+                    && !has(s2.water, n)
+            })
+            .expect("second neighbor of gy");
+        s2.cells[my_necro as usize] = cell_code(0, Unit::Necromancer);
+        s2.cells[en_necro as usize] = cell_code(1, Unit::Necromancer);
+        s2.cells[gy as usize] = cell_code(1, Unit::Skeleton);
+        s2.cells[adj as usize] = cell_code(0, Unit::Serpent);
+        s2.cells[adj2 as usize] = cell_code(0, Unit::Zombie);
+        s2.money = [5, 5];
+        s2.phase = PHASE_ATTACK;
+
+        let f2 = resign_pareto_frontier(&s2);
+        assert!(
+            f2.len() >= 2,
+            "expected 2-point Pareto frontier (kill Skeleton vs skip), got {f2:?}"
+        );
+        for w in f2.windows(2) {
+            assert!(w[0].my_money > w[1].my_money);
+            assert!(w[0].opp_money > w[1].opp_money);
+        }
+        assert!(f2.iter().any(|p| p.opp_money == 5));
+        assert!(
+            f2.iter()
+                .any(|p| p.opp_money == 7 && p.my_money == 5 + BASE_INCOME + 1)
+        );
+
+        // 4. Skips completely on post_reset_same_turn or when opponent is on match point.
+        let mut s_phase_b = s2.clone();
+        s_phase_b.post_reset_same_turn = true;
+        assert!(resign_pareto_frontier(&s_phase_b).is_empty());
+
+        let mut s_opp_mp = s2;
+        s_opp_mp.scores = [0, 1];
+        assert!(resign_pareto_frontier(&s_opp_mp).is_empty());
+    }
+
+    #[test]
+    fn spawn_inherit_and_own_value_preserve_single_match_equity_at_ptw2() {
+        // At scores = [1, 0], ptw = 2, match_equity([1, 0], 2, 0.5) == 0.75.
+        // Neither `self.visit(n, own_mv)` nor chained `spawn_inherit` may drift to 0.50 / 0.875 / 0.9375.
+        let mut s = bare_mp(2);
+        s.scores = [1, 0];
+        s.money = [10, 4];
+        s.water = 0;
+        let my_necro = idx(3, 3);
+        let en_necro = idx(0, 0);
+        s.cells[my_necro as usize] = cell_code(0, Unit::Necromancer);
+        s.cells[en_necro as usize] = cell_code(1, Unit::Necromancer);
+        s.pstate[my_necro as usize] = MOVED;
+
+        set_spawn_inherit_tl(Some(true));
+        for canon in [false, true] {
+            let st = StepState::begin(&s, 17);
+            let mut la = Lattice::new(st.clone()).expect("lattice a");
+            let mut lb = Lattice::new(st).expect("lattice b");
+            la.canon_spawns = canon;
+            lb.canon_spawns = canon;
+            la.spawn_inherit_buy_eval = false;
+            lb.spawn_inherit_buy_eval = false;
+
+            // Advance down single-option Fates/Moves to the first Stage::Spawns node `p`.
+            let mut pa = 0u32;
+            let mut pb = 0u32;
+            while la.nodes[pa as usize].stage != Stage::Spawns {
+                assert!(matches!(la.ensure_expanded(pa).unwrap(), Some(Need::Expand(_))));
+                assert!(matches!(lb.ensure_expanded(pb).unwrap(), Some(Need::Expand(_))));
+                let (sl, _) = la.request(pa);
+                let out = ExpandOut {
+                    logits: vec![0.0; sl.len()],
+                    values: vec![0.5; sl.len()],
+                    value: 0.5,
+                    energy: f32::NAN,
+                    trunk: None,
+                };
+                la.feed_expand(pa, &out);
+                lb.feed_expand(pb, &out);
+                pa = la.child(pa, 0).unwrap();
+                pb = lb.child(pb, 0).unwrap();
+            }
+            assert_eq!(la.nodes[pa as usize].stage, Stage::Spawns);
+            assert_eq!(lb.nodes[pb as usize].stage, Stage::Spawns);
+
+            assert!(matches!(la.ensure_expanded(pa).unwrap(), Some(Need::Expand(_))));
+            assert!(matches!(lb.ensure_expanded(pb).unwrap(), Some(Need::Expand(_))));
+            let (slots, _) = la.request(pa);
+            let out0 = ExpandOut {
+                logits: vec![0.0; slots.len()],
+                values: vec![0.5; slots.len()],
+                value: 0.5,
+                energy: f32::NAN,
+                trunk: None,
+            };
+            la.feed_expand(pa, &out0);
+            lb.feed_expand(pb, &out0);
+
+            let r0 = &la.nodes[pa as usize];
+            assert!((r0.own_v - 0.75).abs() < 1e-6, "canon={canon} root own_v={}", r0.own_v);
+            assert!(
+                (r0.w / f64::from(r0.n) - 0.75).abs() < 1e-6,
+                "canon={canon} root visit w/n={} (expected 0.75, not unwrapped 0.50)",
+                r0.w / f64::from(r0.n)
+            );
+            for k in &r0.kids {
+                assert!((k.v - 0.75).abs() < 1e-6, "canon={canon} root kid v={}", k.v);
+            }
+
+            // Pick a child that stays in Stage::Spawns (depth-1 inheritance).
+            let k1 = (0..la.nodes[pa as usize].kids.len())
+                .find(|&ki| {
+                    let c = la.child(pa, ki).unwrap();
+                    la.nodes[c as usize].kind == Kind::Inner
+                        && la.nodes[c as usize].stage == Stage::Spawns
+                })
+                .expect("depth-1 spawn child");
+            let c1_a = la.child(pa, k1).unwrap();
+            let c1_b = lb.child(pb, k1).unwrap();
+            assert!(matches!(la.ensure_expanded(c1_a).unwrap(), Some(Need::Expand(_))));
+            assert!(matches!(lb.ensure_expanded(c1_b).unwrap(), Some(Need::Expand(_))));
+            assert!(la.inherit_expand(c1_a), "depth-1 inherit_expand must succeed");
+            let io1 = lb.inherit_out(c1_b).expect("depth-1 inherit_out");
+            lb.feed_expand_inherited(c1_b, &io1);
+
+            let n1_a = &la.nodes[c1_a as usize];
+            let n1_b = &lb.nodes[c1_b as usize];
+            assert!((n1_a.own_v - 0.75).abs() < 1e-6, "canon={canon} depth-1 own_v={}", n1_a.own_v);
+            assert!(
+                (n1_a.w / f64::from(n1_a.n) - 0.75).abs() < 1e-6,
+                "canon={canon} depth-1 w/n={}",
+                n1_a.w / f64::from(n1_a.n)
+            );
+            assert_eq!(n1_a.own_v.to_bits(), n1_b.own_v.to_bits());
+            assert_eq!(n1_a.w.to_bits(), n1_b.w.to_bits());
+            assert_eq!(n1_a.kid_w.to_bits(), n1_b.kid_w.to_bits());
+            for (ka, kb) in n1_a.kids.iter().zip(n1_b.kids.iter()) {
+                assert!((ka.v - 0.75).abs() < 1e-6, "canon={canon} depth-1 kid v={}", ka.v);
+                assert_eq!(ka.v.to_bits(), kb.v.to_bits());
+                assert_eq!(ka.logp.to_bits(), kb.logp.to_bits());
+            }
+
+            // Step one more level down (depth-2 inheritance) to confirm zero drift.
+            let k2 = (0..la.nodes[c1_a as usize].kids.len())
+                .find(|&ki| {
+                    let c = la.child(c1_a, ki).unwrap();
+                    la.nodes[c as usize].kind == Kind::Inner
+                        && la.nodes[c as usize].stage == Stage::Spawns
+                })
+                .expect("depth-2 spawn child");
+            let c2_a = la.child(c1_a, k2).unwrap();
+            let c2_b = lb.child(c1_b, k2).unwrap();
+            assert!(matches!(la.ensure_expanded(c2_a).unwrap(), Some(Need::Expand(_))));
+            assert!(matches!(lb.ensure_expanded(c2_b).unwrap(), Some(Need::Expand(_))));
+            assert!(la.inherit_expand(c2_a), "depth-2 inherit_expand must succeed");
+            let io2 = lb.inherit_out(c2_b).expect("depth-2 inherit_out");
+            lb.feed_expand_inherited(c2_b, &io2);
+
+            let n2_a = &la.nodes[c2_a as usize];
+            let n2_b = &lb.nodes[c2_b as usize];
+            assert!((n2_a.own_v - 0.75).abs() < 1e-6, "canon={canon} depth-2 own_v={}", n2_a.own_v);
+            assert!(
+                (n2_a.w / f64::from(n2_a.n) - 0.75).abs() < 1e-6,
+                "canon={canon} depth-2 w/n={}",
+                n2_a.w / f64::from(n2_a.n)
+            );
+            assert_eq!(n2_a.own_v.to_bits(), n2_b.own_v.to_bits());
+            assert_eq!(n2_a.w.to_bits(), n2_b.w.to_bits());
+            for (ka, kb) in n2_a.kids.iter().zip(n2_b.kids.iter()) {
+                assert!((ka.v - 0.75).abs() < 1e-6, "canon={canon} depth-2 kid v={}", ka.v);
+                assert_eq!(ka.v.to_bits(), kb.v.to_bits());
+            }
+        }
+        set_spawn_inherit_tl(None);
     }
 }
