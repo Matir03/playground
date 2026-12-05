@@ -41,6 +41,18 @@ import { SIDE_FILL, SIDE_NAME, UNITS } from "./units";
 
 // ── the API (lattice_ui.rs) ──────────────────────────────────────────────────
 
+type T1Origin = "lat" | "reuse" | "mut" | "burst" | "front";
+
+interface T1SearchStats {
+  widen_mutant: number;
+  widen_reused: number;
+  core_pool_burst: number;
+  core_pool_promoted: number;
+  core_pool_parked: number;
+  max_depth: number;
+  lat_descents: number;
+}
+
 interface Summary {
   id: number;
   board_n?: BoardSize;
@@ -58,6 +70,7 @@ interface Summary {
   params?: Params;
   t1_nodes: number;
   lattice_nodes: number;
+  stats?: T1SearchStats | null;
   /** A saved deep search re-run (`/deep`): its position, and how its root compares with the saved tree. */
   deep?: {
     i: number;
@@ -101,6 +114,7 @@ interface T1Child extends Disc {
   sv: number | null;
   terminal: boolean;
   expanded: boolean;
+  origin?: T1Origin;
   board: string;
 }
 
@@ -126,6 +140,7 @@ interface T1Node {
   terminal: number | null;
   chosen: number | null;
   lattice: T1LatticeStats | null;
+  stats?: T1SearchStats | null;
   children: T1Child[];
 }
 
@@ -205,6 +220,7 @@ interface ConfigResp {
   inflight: number;
   params?: Params;
   defaults?: Params;
+  stats?: T1SearchStats | null;
 }
 
 interface LastResp {
@@ -224,7 +240,15 @@ interface Live {
   q: number | null;
   turns: number;
   t1_nodes: number;
-  children: ({ t: number; label: string; n: number; q: number | null; prior: number | null } & Disc)[];
+  stats?: T1SearchStats | null;
+  children: ({
+    t: number;
+    label: string;
+    n: number;
+    q: number | null;
+    prior: number | null;
+    origin?: T1Origin;
+  } & Disc)[];
   /** Newest first: each visit's turns from the root, and its value for the root's mover. */
   recent: { path: string[]; value: number }[];
   secs: number;
@@ -512,6 +536,71 @@ const REFUTED_PILL_STYLE: CSSProperties = {
   fontSize: "0.68rem",
 };
 
+const ORIGIN_META: Record<
+  Exclude<T1Origin, "lat">,
+  { tag: string; title: string; style: CSSProperties }
+> = {
+  mut: {
+    tag: "[M]",
+    title: "Mutant widening turn",
+    style: {
+      background: "rgba(192, 132, 252, 0.2)",
+      borderColor: "rgba(192, 132, 252, 0.5)",
+      color: "#e9d5ff",
+      padding: "0 0.28rem",
+      fontSize: "0.64rem",
+      fontFamily: "var(--font-mono)",
+    },
+  },
+  burst: {
+    tag: "[B]",
+    title: "CorePool followup burst turn",
+    style: {
+      background: "rgba(251, 146, 60, 0.2)",
+      borderColor: "rgba(251, 146, 60, 0.5)",
+      color: "#fed7aa",
+      padding: "0 0.28rem",
+      fontSize: "0.64rem",
+      fontFamily: "var(--font-mono)",
+    },
+  },
+  reuse: {
+    tag: "[R]",
+    title: "Prefix-reuse widening turn",
+    style: {
+      background: "rgba(56, 189, 248, 0.2)",
+      borderColor: "rgba(56, 189, 248, 0.5)",
+      color: "#bae6fd",
+      padding: "0 0.28rem",
+      fontSize: "0.64rem",
+      fontFamily: "var(--font-mono)",
+    },
+  },
+  front: {
+    tag: "[F]",
+    title: "Frontier widening turn",
+    style: {
+      background: "rgba(45, 212, 191, 0.2)",
+      borderColor: "rgba(45, 212, 191, 0.5)",
+      color: "#99f6e4",
+      padding: "0 0.28rem",
+      fontSize: "0.64rem",
+      fontFamily: "var(--font-mono)",
+    },
+  },
+};
+
+function OriginBadge({ origin }: { origin?: T1Origin }) {
+  if (!origin || origin === "lat") return null;
+  const meta = ORIGIN_META[origin];
+  if (!meta) return null;
+  return (
+    <span className="badge" style={meta.style} title={meta.title}>
+      {meta.tag}
+    </span>
+  );
+}
+
 const NUM_TD: CSSProperties = {
   textAlign: "right",
   fontVariantNumeric: "tabular-nums",
@@ -630,6 +719,7 @@ function matchesTurnFilter(c: T1Child, rawQuery: string): boolean {
     if (term === "leaf" && !c.expanded) return true;
     if (term === "expanded" && c.expanded) return true;
     if ((term === "term" || term === "mate" || term === "win") && c.terminal) return true;
+    if (c.origin && (term === c.origin || (term === "mutant" && c.origin === "mut"))) return true;
     return false;
   });
 }
@@ -766,6 +856,18 @@ const LiveSearch = memo(function LiveSearch({
           <span>
             {live.turns} turns, {live.t1_nodes.toLocaleString()} T1 nodes
           </span>
+          {live.stats && (
+            <>
+              <span>·</span>
+              <span
+                style={{ fontVariantNumeric: "tabular-nums", color: "var(--text-dark-muted)" }}
+                title={`Mutant ${live.stats.widen_mutant}, reuse ${live.stats.widen_reused}, burst ${live.stats.core_pool_burst} (promoted ${live.stats.core_pool_promoted}, parked ${live.stats.core_pool_parked}), descents ${live.stats.lat_descents}, depth ${live.stats.max_depth}`}
+              >
+                mut {live.stats.widen_mutant} / burst {live.stats.core_pool_burst} / desc{" "}
+                {live.stats.lat_descents} / d{live.stats.max_depth}
+              </span>
+            </>
+          )}
         </div>
         <Bar dark share={progress} width={180} color="#818cf8" />
       </div>
@@ -786,6 +888,8 @@ const LiveSearch = memo(function LiveSearch({
               {live.children.slice(0, 12).map((c) => (
                 <tr key={c.t}>
                   <td className="mono" style={{ fontSize: "0.75rem", maxWidth: 230, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={c.label}>
+                    <OriginBadge origin={c.origin} />
+                    {c.origin && c.origin !== "lat" ? " " : ""}
                     {c.label}
                   </td>
                   <td style={NUM_TD}>
@@ -1422,6 +1526,16 @@ const T1Section = memo(function T1Section({
               mean <Val dark v={t1.mean} />
             </span>
           )}
+          {t1.stats && (
+            <span
+              className="badge badge--muted"
+              style={{ fontVariantNumeric: "tabular-nums" }}
+              title={`Search summary: ${t1.stats.widen_mutant} mutant, ${t1.stats.widen_reused} reuse, ${t1.stats.core_pool_burst} burst (${t1.stats.core_pool_promoted} promoted / ${t1.stats.core_pool_parked} parked), ${t1.stats.lat_descents} root lattice descents, max depth ${t1.stats.max_depth}`}
+            >
+              mut {t1.stats.widen_mutant} / burst {t1.stats.core_pool_burst} / desc{" "}
+              {t1.stats.lat_descents} / d{t1.stats.max_depth}
+            </span>
+          )}
           {refutedFav && (
             <span
               className="badge badge--danger"
@@ -1702,6 +1816,7 @@ const T1Section = memo(function T1Section({
                             ★ played
                           </span>
                         )}
+                        <OriginBadge origin={c.origin} />
                         {rfGap != null && (
                           <span
                             className="badge badge--danger"

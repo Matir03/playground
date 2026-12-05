@@ -1579,6 +1579,11 @@ pub struct Lattice {
     /// Restrict `fast_mutant_sink` to check-free Followup variables (`NonCombatMoves` + `Spawns`)
     /// with 1-var and 2-var compound edits (default `false`).
     pub fmut_followup: bool,
+    /// Hybrid 1/2-var fast mutant + spawn-budget rescue (`t1x mfh=1`, default `false`):
+    /// routes 70% of `fast_mutant_sink` calls through `sample_followup_edit` (1-var & 2-var
+    /// NC-moves/cycles + spawn relocations) and 30% through 1-var combat/fate mutations, and
+    /// rescues invalidated pre-existing spawns onto open legal spawn hexes.
+    pub mutant_fast_hybrid: bool,
     /// > 0: guide `fast_mutant_sink` candidate choice ordering by cached tier-2
     /// `logp` from `feed_expand` via Plackett-Luce (`logp + temp * Gumbel`).
     pub mutant_guide_temp: f32,
@@ -3272,6 +3277,7 @@ impl Lattice {
             post_cache: HashMap::default(),
             fc_post_cache: HashMap::default(),
             fmut_followup: false,
+            mutant_fast_hybrid: false,
             mutant_guide_temp: 0.0,
             var_priors_skip_inherit: false,
             var_priors: None,
@@ -9446,34 +9452,114 @@ impl Lattice {
         let mut reinf = post.reinforcements[0];
         let mut spawns = [(0u8, Unit::Zombie); NUM_CELLS];
         let mut ns = 0usize;
-        for (si, at) in cells(open).enumerate() {
-            let v = self.n_fm + si;
-            let mut code = 0u8;
-            let want = spec.spawns[at as usize];
-            if want != 0 {
-                if let Some(unit) = Unit::from_index(want) {
-                    if post.can_spawn_at(unit, at) {
-                        if let Some(slot) = unit.reinforcement_slot() {
-                            let cost = unit.stats().cost;
-                            if reinf[slot] > 0 {
-                                reinf[slot] -= 1;
-                                code = want;
-                                out_spec.spawns[at as usize] = code;
-                                spawns[ns] = (at, unit);
-                                ns += 1;
-                            } else if money >= cost {
-                                money -= cost;
-                                code = want;
-                                out_spec.spawns[at as usize] = code;
-                                spawns[ns] = (at, unit);
-                                ns += 1;
+        if self.mutant_fast_hybrid {
+            for at in cells(open) {
+                let want = spec.spawns[at as usize];
+                if want != 0 {
+                    if let Some(unit) = Unit::from_index(want) {
+                        if post.can_spawn_at(unit, at) {
+                            if let Some(slot) = unit.reinforcement_slot() {
+                                let cost = unit.stats().cost;
+                                if reinf[slot] > 0 {
+                                    reinf[slot] -= 1;
+                                    out_spec.spawns[at as usize] = want;
+                                } else if money >= cost {
+                                    money -= cost;
+                                    out_spec.spawns[at as usize] = want;
+                                }
                             }
                         }
                     }
                 }
             }
-            if v < MAX_VARS {
-                key = key.with(v, code);
+            // Spawn-budget rescue: when a pre-existing spawn's hex became occupied/unopen
+            // (or illegal for that unit), greedily re-place it on an open legal empty hex.
+            for old_at in 0..NUM_CELLS {
+                let want = spec.spawns[old_at];
+                if want == 0 || out_spec.spawns[old_at] != 0 {
+                    continue;
+                }
+                let Some(unit) = Unit::from_index(want) else {
+                    continue;
+                };
+                if has(open, old_at as u8) && post.can_spawn_at(unit, old_at as u8) {
+                    continue;
+                }
+                let Some(slot) = unit.reinforcement_slot() else {
+                    continue;
+                };
+                let cost = unit.stats().cost;
+                if reinf[slot] == 0 && money < cost {
+                    continue;
+                }
+                let mut best_at: Option<u8> = None;
+                let mut best_lp = i16::MIN;
+                let vp = self.var_priors.as_deref();
+                for cand_at in cells(open) {
+                    if out_spec.spawns[cand_at as usize] != 0 || !post.can_spawn_at(unit, cand_at) {
+                        continue;
+                    }
+                    let lp = vp
+                        .and_then(|p| p.sp_lp.get(cand_at as usize))
+                        .and_then(|row| row.get(want as usize))
+                        .copied()
+                        .unwrap_or(i16::MIN);
+                    if best_at.is_none() || lp > best_lp {
+                        best_at = Some(cand_at);
+                        best_lp = lp;
+                    }
+                }
+                if let Some(new_at) = best_at {
+                    if reinf[slot] > 0 {
+                        reinf[slot] -= 1;
+                    } else {
+                        money -= cost;
+                    }
+                    out_spec.spawns[new_at as usize] = want;
+                }
+            }
+            for (si, at) in cells(open).enumerate() {
+                let v = self.n_fm + si;
+                let code = out_spec.spawns[at as usize];
+                if code != 0 {
+                    let unit = Unit::from_index(code).expect("valid spawn unit");
+                    spawns[ns] = (at, unit);
+                    ns += 1;
+                }
+                if v < MAX_VARS {
+                    key = key.with(v, code);
+                }
+            }
+        } else {
+            for (si, at) in cells(open).enumerate() {
+                let v = self.n_fm + si;
+                let mut code = 0u8;
+                let want = spec.spawns[at as usize];
+                if want != 0 {
+                    if let Some(unit) = Unit::from_index(want) {
+                        if post.can_spawn_at(unit, at) {
+                            if let Some(slot) = unit.reinforcement_slot() {
+                                let cost = unit.stats().cost;
+                                if reinf[slot] > 0 {
+                                    reinf[slot] -= 1;
+                                    code = want;
+                                    out_spec.spawns[at as usize] = code;
+                                    spawns[ns] = (at, unit);
+                                    ns += 1;
+                                } else if money >= cost {
+                                    money -= cost;
+                                    code = want;
+                                    out_spec.spawns[at as usize] = code;
+                                    spawns[ns] = (at, unit);
+                                    ns += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if v < MAX_VARS {
+                    key = key.with(v, code);
+                }
             }
         }
         if self.index.get(&self.nodes, &key).is_some() {
@@ -9556,7 +9642,13 @@ impl Lattice {
     /// check-free `NonCombatMoves` + `Spawns` (1-var and 2-var compound edits)
     /// using `fc_post_cache`.
     pub fn fast_mutant_sink<R: Rng>(&mut self, source_sink: u32, rng: &mut R) -> Option<u32> {
-        if self.fmut_followup {
+        if self.mutant_fast_hybrid {
+            if rng.gen_bool(0.70) {
+                if let Some(id) = self.fast_followup_mutant_sink(source_sink, rng) {
+                    return Some(id);
+                }
+            }
+        } else if self.fmut_followup {
             return self.fast_followup_mutant_sink(source_sink, rng);
         }
         let source_key = self.nodes[source_sink as usize].key;
@@ -16739,6 +16831,153 @@ pub(crate) mod tests {
             break;
         }
         assert!(checked_e2e, "did not exercise end-to-end rooted_record_inner spawn_debias");
+    }
+
+    #[test]
+    fn stage2_mfh_spawn_budget_rescue_and_hybrid() {
+        // Part A: Spawn-budget rescue in `finish_mutant_from_post_checked`.
+        // When a pre-existing spawn's hex is not in `post.spawn_bb(0)`, `mfh=0` silently
+        // drops it whereas `mfh=1` rescues the unit onto an open legal spawn hex.
+        let mut rng = ChaCha8Rng::seed_from_u64(7701);
+        let mut tested_rescue = false;
+        for _ in 0..30 {
+            let mut s = random_opening(4, 1.0884, &mut rng).0;
+            if s.winner != 0 || s.phase != PHASE_ATTACK {
+                continue;
+            }
+            s.money[0] = s.money[0].max(6);
+            let st = StepState::begin(&s, 1);
+            let mut l_off = Lattice::new(st.clone()).unwrap();
+            let mut l_on = Lattice::new(st).unwrap();
+            l_off.combat_split = true;
+            l_on.combat_split = true;
+            l_on.mutant_fast_hybrid = true;
+            let eval = HashLatticeEval;
+            for _ in 0..4 {
+                let _ = l_off.descend(&eval, Cursor::at(0, 0.0), 1.0);
+                let _ = l_on.descend(&eval, Cursor::at(0, 0.0), 1.0);
+            }
+            let Some((sink_id, _)) = l_off
+                .nodes
+                .iter()
+                .enumerate()
+                .find(|(_, nd)| nd.kind == Kind::Sink)
+            else {
+                continue;
+            };
+            let base_spec = *l_off.nodes[sink_id].state().done();
+            let fm_key = l_off.fm_key_of(l_off.nodes[sink_id].key, &base_spec);
+            let h = l_off.populate_post_cache(fm_key, &base_spec);
+            let Some(post) = l_off
+                .post_cache
+                .get(&h)
+                .and_then(|(k, p)| (*k == fm_key).then_some(p.as_ref()).flatten())
+                .cloned()
+            else {
+                continue;
+            };
+            if post.winner != 0 || post.phase != PHASE_SPAWN {
+                continue;
+            }
+            let open = post.spawn_bb(0);
+            let open_cells: Vec<u8> = cells(open).collect();
+            let closed_cell = (0..NUM_CELLS as u8).find(|&c| !has(open, c));
+            let Some(closed_at) = closed_cell else {
+                continue;
+            };
+            let zombie_code = Unit::Zombie as u8;
+            if !open_cells.iter().any(|&c| post.can_spawn_at(Unit::Zombie, c)) {
+                continue;
+            }
+            // Build a spec whose pre-existing spawn is on `closed_at` (not in `open`).
+            let mut spec = base_spec;
+            spec.spawns = [0; NUM_CELLS];
+            spec.spawns[closed_at as usize] = zombie_code;
+            let id_off = l_off.finish_mutant_from_post_checked(fm_key, &post, &spec, None);
+            let id_on = l_on.finish_mutant_from_post_checked(fm_key, &post, &spec, None);
+            let (Some(id_off), Some(id_on)) = (id_off, id_on) else {
+                continue;
+            };
+            let done_off = l_off.nodes[id_off as usize].state().done();
+            let done_on = l_on.nodes[id_on as usize].state().done();
+            let count_off = done_off.spawns.iter().filter(|&&c| c != 0).count();
+            let count_on = done_on.spawns.iter().filter(|&&c| c != 0).count();
+            assert_eq!(count_off, 0, "mfh=0 must drop invalidated spawn on closed hex");
+            assert_eq!(
+                count_on, 1,
+                "mfh=1 must rescue invalidated spawn onto an open legal hex"
+            );
+            let rescued_at = done_on
+                .spawns
+                .iter()
+                .position(|&c| c == zombie_code)
+                .expect("rescued zombie spawn") as u8;
+            assert!(
+                has(open, rescued_at) && post.can_spawn_at(Unit::Zombie, rescued_at),
+                "rescued spawn hex {rescued_at} must be open and legal"
+            );
+            assert!(
+                turn_actions(&s, done_on).is_ok(),
+                "rescued turn must serialize to legal MinionsMoves"
+            );
+            tested_rescue = true;
+            break;
+        }
+        assert!(tested_rescue, "failed to exercise mfh spawn-budget rescue");
+
+        // Part B: Hybrid 70/30 routing in `fast_mutant_sink` produces both followup edits
+        // (same fc_key) and combat/fate edits (different fc_key) when combat/fate vars exist.
+        let mut saw_same_core = 0usize;
+        let mut saw_diff_core = 0usize;
+        for seed in 0..40u64 {
+            let mut r = ChaCha8Rng::seed_from_u64(8800 + seed);
+            let pos = random_opening(12, 1.0884, &mut r).0;
+            if pos.winner != 0 || pos.phase != PHASE_ATTACK {
+                continue;
+            }
+            let st = StepState::begin(&pos, 3);
+            let mut l = Lattice::new(st).unwrap();
+            l.combat_split = true;
+            l.mutant_fast_hybrid = true;
+            if l.n_f == 0 {
+                continue;
+            }
+            let eval = HashLatticeEval;
+            for _ in 0..6 {
+                let _ = l.descend(&eval, Cursor::at(0, 0.0), 1.0);
+            }
+            let sinks: Vec<u32> = l
+                .nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, nd)| (nd.kind == Kind::Sink).then_some(i as u32))
+                .collect();
+            for &sk in sinks.iter().take(2) {
+                let src_core = l.sink_core_info(&[], sk).core_key;
+                for _ in 0..24 {
+                    if let Some(mid) = l.fast_mutant_sink(sk, &mut r) {
+                        let done = l.nodes[mid as usize].state().done();
+                        assert!(
+                            turn_actions(&pos, done).is_ok(),
+                            "hybrid mutant must produce a legal turn"
+                        );
+                        let mc = l.sink_core_info(&[], mid).core_key;
+                        if mc == src_core {
+                            saw_same_core += 1;
+                        } else {
+                            saw_diff_core += 1;
+                        }
+                    }
+                }
+            }
+            if saw_same_core >= 5 && saw_diff_core >= 3 {
+                break;
+            }
+        }
+        assert!(
+            saw_same_core >= 5 && saw_diff_core >= 3,
+            "mfh=1 must generate both followup (same core={saw_same_core}) and combat/fate (diff core={saw_diff_core}) mutants"
+        );
     }
 }
 

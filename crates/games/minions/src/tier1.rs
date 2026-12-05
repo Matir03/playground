@@ -35,6 +35,24 @@ use crate::lattice::{
 use crate::lview::decl_state;
 use crate::steps::{set_dp_tl, set_no_handoff_tl, Stage, StepState};
 
+/// Child node origin tags (`T1Node::origin`), always populated for UI diagnostics.
+pub(crate) const ORIGIN_LATTICE: u8 = 0;
+pub(crate) const ORIGIN_REUSE: u8 = 1;
+pub(crate) const ORIGIN_MUTANT: u8 = 2;
+pub(crate) const ORIGIN_BURST: u8 = 3;
+pub(crate) const ORIGIN_FRONTIER: u8 = 4;
+
+/// Compact JSON label for [`T1Node::origin`].
+pub(crate) fn origin_str(origin: u8) -> &'static str {
+    match origin {
+        ORIGIN_REUSE => "reuse",
+        ORIGIN_MUTANT => "mut",
+        ORIGIN_BURST => "burst",
+        ORIGIN_FRONTIER => "front",
+        _ => "lat",
+    }
+}
+
 /// A tier-1 search's evaluator request ([`Tier1::run_until_cb`]).
 enum T1Req {
     Expand(u32, u32),
@@ -314,6 +332,28 @@ pub struct T1Params {
     /// on interior nodes `t > 0` once their completed visits reach this threshold
     /// (`0` = root-only, default).
     pub core_pool_deep_min: u32,
+    /// > 0.0 (`t1x cpbcap=<f32>`, default `0.0` = off): shared width budget for
+    /// `CorePool` promotions — block all promotions once `children.len() + widening >= pw_limit(t)`,
+    /// and cap `from_widen == false` burst promotions at `ceil(pw_limit(t) * core_pool_burst_cap)`
+    /// so at least `(1 - cap)` of `pw_limit` remains reserved for fresh descents & mutants.
+    pub core_pool_burst_cap: f32,
+    /// When true (`t1x mfh=1`, default `false`): hybrid 1/2-var fast mutant + spawn-budget rescue.
+    pub mutant_fast_hybrid: bool,
+    /// > 0.0 (`t1x cqs=<f32>`, default `0.0` = off): modulate root PUCT `c_puct`, `energy_1n`,
+    /// and root Thompson `sd` floor by empirical root `std_q` across children with `done_n >= 2`
+    /// (when at least 8 such children exist).
+    pub c_qspread: f32,
+    /// > 0.0 (`t1x dcflat=<f32>`, default `0.0` = off): use as `pw_c_deep` at ply-1 nodes
+    /// whenever the root is decided (`root.n >= 64` and `|root_q - 0.5| > 0.25`).
+    pub pw_c_deep_flat: f32,
+    /// > 0.0 (`t1x pwflat=<f32>`, default `0.0` = off): stop root widening once root is decided
+    /// (`|root_q - 0.5| > 0.25`), `children.len() >= 128`, and `std_q` of the top-16 visited
+    /// root children (`done_n >= 2`) is `< pw_flat_std`.
+    pub pw_flat_std: f32,
+    /// When true (`t1x pwin=1`, default `false`): in `best_child()`, prefer a proven terminal
+    /// win (`terminal == Some(v)` with `1 - v > 0.5`) or backed-up forced win (`done_n >= 4`
+    /// and `1 - q >= 0.985`), selecting the highest `1 - q` proven winner.
+    pub pick_proven_win: bool,
     /// Root-only 2-level `Core -> Followup` hierarchical PUCT selection.
     pub core_bandit: bool,
     /// Level-1 Core exploration constant in `core_bandit` (default `0.35`).
@@ -729,6 +769,12 @@ impl Default for T1Params {
             core_pool_burst_min_revisits: 0,
             core_pool_burst_screen: 0,
             core_pool_deep_min: 0,
+            core_pool_burst_cap: 0.0,
+            mutant_fast_hybrid: false,
+            c_qspread: 0.0,
+            pw_c_deep_flat: 0.0,
+            pw_flat_std: 0.0,
+            pick_proven_win: false,
             core_bandit: false,
             core_c: 0.35,
             core_pdc: 0.0,
@@ -884,6 +930,12 @@ pub struct T1Node {
     last_visit: u32,
     /// True after [`Lattice::compact_cold`] has freed this interior node's rebuildable caches.
     compacted: bool,
+    /// How this child was discovered (`ORIGIN_LATTICE`, `ORIGIN_REUSE`, `ORIGIN_MUTANT`,
+    /// `ORIGIN_BURST`, `ORIGIN_FRONTIER`).
+    pub(crate) origin: u8,
+    /// Count of `from_widen == false` `CorePool` burst children promoted under this node
+    /// (for [`T1Params::core_pool_burst_cap`]).
+    burst_promoted: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -1261,6 +1313,8 @@ pub struct Visit {
     /// (2026-11-14) The visit ended by adding a new child of the root (a root widening): with
     /// `GenConfig::free_root_widen` it does not count toward the budget.
     pub widened_root: bool,
+    /// Origin tag (`ORIGIN_*`) of the widening currently in flight on this visit.
+    worigin: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1325,6 +1379,7 @@ struct CorePoolCand {
     core_v2: Option<f32>,
     pos_key: (u128, bool),
     from_widen: bool,
+    origin: u8,
 }
 
 /// One Core's Stage-1 energy-only screening batch (`M -> Top-K`).
@@ -1852,6 +1907,8 @@ impl Tier1 {
                 cache: None,
                 last_visit: 0,
                 compacted: false,
+                origin: ORIGIN_LATTICE,
+                burst_promoted: 0,
             }],
             params,
             stats: T1Stats::default(),
@@ -1943,8 +2000,13 @@ impl Tier1 {
             self.nodes[c as usize].child_idx = idx as u32;
             self.nodes[c as usize].pm_contrib = (0.0, 0.0);
         }
+        let burst_kept = keep
+            .iter()
+            .filter(|&&c| self.nodes[c as usize].origin == ORIGIN_BURST)
+            .count() as u32;
         let root = &mut self.nodes[0];
         root.children = keep;
+        root.burst_promoted = burst_kept;
         root.n = n.round().max(1.0) as u32;
         root.w = w;
         root.widen_done = false;
@@ -2107,8 +2169,13 @@ impl Tier1 {
             self.nodes[c as usize].child_idx = idx as u32;
             self.nodes[c as usize].pm_contrib = (0.0, 0.0);
         }
+        let burst_restored = children
+            .iter()
+            .filter(|&&c| self.nodes[c as usize].origin == ORIGIN_BURST)
+            .count() as u32;
         let root = &mut self.nodes[0];
         root.children = children;
+        root.burst_promoted = burst_restored;
         root.n = n;
         root.w = w;
         root.widen_done = false;
@@ -2231,6 +2298,7 @@ impl Tier1 {
             child_at: (NONE, NONE, 0),
             wake: Wake::None,
             widened_root: false,
+            worigin: ORIGIN_LATTICE,
         }
     }
 
@@ -4034,6 +4102,111 @@ impl Tier1 {
         }
     }
 
+    /// Root Q-spread exploration scale factor (`T1Params::c_qspread`, `t1x cqs=`).
+    /// Returns `1.0` when `c_qspread <= 0.0` or fewer than 8 root children have `done_n >= 2`.
+    fn root_qspread_scale(&self, focused: bool) -> f64 {
+        let cqs = f64::from(self.params.c_qspread);
+        if !cqs.is_finite() || cqs <= 0.0 {
+            return 1.0;
+        }
+        let mut cnt = 0u32;
+        let mut mean = 0.0f64;
+        let mut m2 = 0.0f64;
+        for &ch in &self.nodes[0].children {
+            if focused && !self.under_focus(ch) {
+                continue;
+            }
+            let cn = &self.nodes[ch as usize];
+            if cn.done_n() >= 2 {
+                if let Some(dq) = cn.done_q() {
+                    let q_root = 1.0 - dq;
+                    if !q_root.is_finite() {
+                        continue;
+                    }
+                    cnt += 1;
+                    let delta = q_root - mean;
+                    mean += delta / f64::from(cnt);
+                    m2 += delta * (q_root - mean);
+                }
+            }
+        }
+        if cnt < 8 {
+            return 1.0;
+        }
+        let std_q = (m2 / f64::from(cnt)).max(0.0).sqrt();
+        if !std_q.is_finite() {
+            return 1.0;
+        }
+        let ratio = (std_q / 0.05).clamp(0.15, 1.15);
+        (1.0 + cqs * (ratio - 1.0)).clamp(0.20, 1.15)
+    }
+
+    /// True when root has enough visits (`>= 64`) and a strongly decided value
+    /// (`|root_q - 0.5| > 0.25`).
+    #[inline]
+    fn root_is_decided(&self) -> bool {
+        let root = &self.nodes[0];
+        root.done_n() >= 64 && (root.q() - 0.5).abs() > 0.25
+    }
+
+    /// `t1x pwflat=<sigma>`: stop root widening once root is decided (`|root_q - 0.5| > 0.25`),
+    /// `children.len() >= 128`, and the empirical `std_q` of the top-16 most-visited root
+    /// children (`done_n >= 2`) is `< pw_flat_std`.
+    fn root_flat_widen_stop(&self) -> bool {
+        let thr = f64::from(self.params.pw_flat_std);
+        if thr <= 0.0 {
+            return false;
+        }
+        let root = &self.nodes[0];
+        if root.children.len() < 128 || (root.q() - 0.5).abs() <= 0.25 {
+            return false;
+        }
+        let mut top: Vec<(u32, f64)> = Vec::with_capacity(root.children.len());
+        for &ch in &root.children {
+            let cn = &self.nodes[ch as usize];
+            let dn = cn.done_n();
+            if dn >= 2 {
+                if let Some(dq) = cn.done_q() {
+                    let q_root = 1.0 - dq;
+                    if q_root.is_finite() {
+                        top.push((dn, q_root));
+                    }
+                }
+            }
+        }
+        if top.len() < 16 {
+            return false;
+        }
+        top.select_nth_unstable_by(15, |a, b| b.0.cmp(&a.0));
+        let mut mean = 0.0f64;
+        let mut m2 = 0.0f64;
+        for (idx, &(_, q_root)) in top[..16].iter().enumerate() {
+            let delta = q_root - mean;
+            mean += delta / (idx as f64 + 1.0);
+            m2 += delta * (q_root - mean);
+        }
+        let std_q = (m2 / 16.0).max(0.0).sqrt();
+        std_q.is_finite() && std_q < thr
+    }
+
+    /// Current progressive-widening child limit at node `t`.
+    fn pw_limit_at(&self, t: u32) -> f64 {
+        let p = &self.params;
+        if t == 0 && self.focus != NONE {
+            let (_, n) = self.focus_counts();
+            let n = n + self.root_inflight.saturating_sub(1);
+            let pc = if self.has_root_escape() {
+                p.pw_c * self.root_escape_mult() as f32
+            } else {
+                p.pw_c
+            };
+            pw_limit(pc, p.pw_alpha, n)
+        } else {
+            let (pc, pa) = self.pw_at(t);
+            pw_limit(pc, pa, self.pw_count(t))
+        }
+    }
+
     /// Root-only 2-level `Core -> Followup` hierarchical PUCT (`T1Params::core_bandit`).
     ///
     /// Minimal-deviation design: Level 1 pools children into Cores (`core_key`) with
@@ -4057,8 +4230,13 @@ impl Tier1 {
         let len = nd.children.len();
         let bp = self.params.backup_p;
         let escape_mult = self.root_escape_mult();
-        let c_puct = f64::from(self.params.c_puct) * escape_mult;
-        let c_core = f64::from(self.params.core_c) * escape_mult;
+        let qs_scale = if self.params.c_qspread > 0.0 {
+            self.root_qspread_scale(focused)
+        } else {
+            1.0
+        };
+        let c_puct = f64::from(self.params.c_puct) * escape_mult * qs_scale;
+        let c_core = f64::from(self.params.core_c) * escape_mult * qs_scale;
 
         let has_miss = cache.pri_mode == PriMode::EnergyPrior && cache.pri_en_miss_cnt > 0;
         let (e_miss, total_sum) = if has_miss {
@@ -4196,7 +4374,7 @@ impl Tier1 {
             } else {
                 q_base
             };
-            let q_i = q_adj + self.root_e1n_bonus(idx, ch);
+            let q_i = q_adj + self.root_e1n_bonus(idx, ch) * qs_scale;
             let u = q_i + scale * pod_i;
             if u > best_u {
                 best_u = u;
@@ -4246,8 +4424,15 @@ impl Tier1 {
             f64::from(self.nodes[t as usize].n)
         };
         let sq = n.max(1.0).sqrt();
+        let qs_scale = if t == 0 && self.params.c_qspread > 0.0 {
+            self.root_qspread_scale(focused)
+        } else {
+            1.0
+        };
         let c = if t == 0 && self.has_root_escape() {
-            f64::from(self.params.c_puct) * self.root_escape_mult()
+            f64::from(self.params.c_puct) * self.root_escape_mult() * qs_scale
+        } else if t == 0 && self.params.c_qspread > 0.0 {
+            f64::from(self.params.c_puct) * qs_scale
         } else {
             f64::from(self.params.c_puct)
         };
@@ -4293,7 +4478,12 @@ impl Tier1 {
                 continue;
             }
             let bonus = if e1n_on {
-                self.root_e1n_bonus(i, ch)
+                let raw = self.root_e1n_bonus(i, ch);
+                if self.params.c_qspread > 0.0 {
+                    raw * qs_scale
+                } else {
+                    raw
+                }
             } else {
                 0.0
             };
@@ -5086,17 +5276,26 @@ impl Tier1 {
         }
     }
 
-    /// Node `t`'s widening constants ([`T1Params::pw_c_deep`], [`T1Params::sib_escape_k`]).
+    /// Node `t`'s widening constants ([`T1Params::pw_c_deep`], [`T1Params::pw_c_deep_flat`], [`T1Params::sib_escape_k`]).
     fn pw_at(&self, t: u32) -> (f32, f32) {
         let p = &self.params;
-        if t != 0 && p.pw_c_deep > 0.0 {
+        if t != 0 {
             let a = if p.pw_alpha_deep > 0.0 {
                 p.pw_alpha_deep
             } else {
                 p.pw_alpha
             };
-            (p.pw_c_deep, a)
-        } else if t == 0 && self.has_root_escape() {
+            if p.pw_c_deep_flat > 0.0
+                && self.nodes[t as usize].parent == 0
+                && self.root_is_decided()
+            {
+                return (p.pw_c_deep_flat, a);
+            }
+            if p.pw_c_deep > 0.0 {
+                return (p.pw_c_deep, a);
+            }
+        }
+        if t == 0 && self.has_root_escape() {
             (p.pw_c * self.root_escape_mult() as f32, p.pw_alpha)
         } else {
             (p.pw_c, p.pw_alpha)
@@ -5124,6 +5323,9 @@ impl Tier1 {
             if u64::from(self.budget_left) + 1 < u64::from(lead) {
                 return false;
             }
+        }
+        if t == 0 && p.pw_flat_std > 0.0 && self.root_flat_widen_stop() {
+            return false;
         }
         let known = nd.children.len() + self.core_pool_widen_parked_at(t);
         !nd.widen_done
@@ -5178,6 +5380,9 @@ impl Tier1 {
             };
             let k = pw_limit(pc, p.pw_alpha, n);
             return nd.widening > 0 && !self.focus_dead && (kids as f64) < k;
+        }
+        if t == 0 && p.pw_flat_std > 0.0 && self.root_flat_widen_stop() {
+            return false;
         }
         let (pc, pa) = self.pw_at(t);
         let k = pw_limit(pc, pa, self.pw_count(t));
@@ -5696,8 +5901,19 @@ impl Tier1 {
     /// Pop the highest-scoring candidate from `CorePool(t)[core_key]` (by `v0`,
     /// `v0 + core_pool_ew_rel * std_C(v0) * z_C(E)` when `core_pool_ew_rel != 0.0`,
     /// or `v0 + w * z_C(E)` when `core_pool_ew` / `energy_1n` / `energy_prior`
-    /// is enabled).
+    /// is enabled). When `allow_burst == false`, only `from_widen == true` candidates
+    /// are eligible.
+    #[cfg(test)]
     fn core_pool_pop_best_at(&mut self, t: u32, core_key: u64) -> Option<CorePoolCand> {
+        self.core_pool_pop_best_filtered_at(t, core_key, true)
+    }
+
+    fn core_pool_pop_best_filtered_at(
+        &mut self,
+        t: u32,
+        core_key: u64,
+        allow_burst: bool,
+    ) -> Option<CorePoolCand> {
         let (e_weight, z_stats) = if self.params.core_pool_ew_rel != 0.0 {
             let std_v0 = self.core_v0_std_at(t, core_key).unwrap_or(0.0);
             let w = f64::from(self.params.core_pool_ew_rel) * std_v0;
@@ -5736,11 +5952,14 @@ impl Tier1 {
         if cands.is_empty() {
             return None;
         }
-        let mut best_idx = 0usize;
+        let mut best_idx: Option<usize> = None;
         let mut best_score = f64::NEG_INFINITY;
         let mut best_v0 = f32::NEG_INFINITY;
         let mut best_sink = u32::MAX;
         for (i, cand) in cands.iter().enumerate() {
+            if !allow_burst && !cand.from_widen {
+                continue;
+            }
             let e_bonus = if let Some((mean, inv_std)) = z_stats {
                 let en = l
                     .and_then(|lat| lat.nodes.get(cand.sink as usize))
@@ -5752,22 +5971,26 @@ impl Tier1 {
                 0.0
             };
             let score = f64::from(cand.v0) + e_bonus;
-            let better = match score.total_cmp(&best_score) {
-                Ordering::Greater => true,
-                Ordering::Less => false,
-                Ordering::Equal => match cand.v0.total_cmp(&best_v0) {
+            let better = match best_idx {
+                None => true,
+                Some(_) => match score.total_cmp(&best_score) {
                     Ordering::Greater => true,
                     Ordering::Less => false,
-                    Ordering::Equal => cand.sink < best_sink,
+                    Ordering::Equal => match cand.v0.total_cmp(&best_v0) {
+                        Ordering::Greater => true,
+                        Ordering::Less => false,
+                        Ordering::Equal => cand.sink < best_sink,
+                    },
                 },
             };
             if better {
-                best_idx = i;
+                best_idx = Some(i);
                 best_score = score;
                 best_v0 = cand.v0;
                 best_sink = cand.sink;
             }
         }
+        let best_idx = best_idx?;
         let cand = cands.swap_remove(best_idx);
         if cands.is_empty() {
             pool.by_core.remove(&core_key);
@@ -5799,6 +6022,21 @@ impl Tier1 {
         if self.core_pool_ref(t).is_none_or(|p| p.by_core.is_empty()) {
             return None;
         }
+        if t == 0 && self.params.pw_flat_std > 0.0 && self.root_flat_widen_stop() {
+            return None;
+        }
+        let bcap = self.params.core_pool_burst_cap;
+        let allow_burst = if bcap > 0.0 {
+            let pw_lim = self.pw_limit_at(t);
+            let nd = &self.nodes[t as usize];
+            if ((nd.children.len() + nd.widening as usize) as f64) >= pw_lim {
+                return None;
+            }
+            let burst_lim = ((pw_lim as f32) * bcap).ceil().max(0.0) as u32;
+            nd.burst_promoted < burst_lim
+        } else {
+            true
+        };
         self.core_promote_stats.clear();
         for &c in &self.nodes[t as usize].children {
             let cn = &self.nodes[c as usize];
@@ -5819,6 +6057,9 @@ impl Tier1 {
             if cands.is_empty() {
                 continue;
             }
+            if !allow_burst && !cands.iter().any(|c| c.from_widen) {
+                continue;
+            }
             let (cnt_c, n_c, r_c) = stats.get(&ck).copied().unwrap_or((0, 0, 0));
             let cap_c = self.core_pool_cap_for(n_c, r_c);
             if cnt_c < cap_c {
@@ -5835,7 +6076,7 @@ impl Tier1 {
             }
         }
         let (_, _, ck) = best_core?;
-        let cand = self.core_pool_pop_best_at(t, ck)?;
+        let cand = self.core_pool_pop_best_filtered_at(t, ck, allow_burst)?;
         self.stats.core_pool_promoted += 1;
         if t > 0 {
             self.stats.core_pool_deep_promoted += 1;
@@ -5956,6 +6197,7 @@ impl Tier1 {
                         core_v2: core.core_v2,
                         pos_key: pk,
                         from_widen: false,
+                        origin: ORIGIN_BURST,
                     });
                 } else {
                     self.nodes[0]
@@ -6116,6 +6358,7 @@ impl Tier1 {
                                 core_v2: core.core_v2,
                                 pos_key: pk,
                                 from_widen: false,
+                                origin: ORIGIN_BURST,
                             });
                             self.stats.core_pool_parked += 1;
                         } else {
@@ -6218,6 +6461,7 @@ impl Tier1 {
                         core_v2: core.core_v2,
                         pos_key: pk,
                         from_widen: false,
+                        origin: ORIGIN_BURST,
                     });
                     self.stats.core_pool_parked += 1;
                 } else {
@@ -6291,6 +6535,7 @@ impl Tier1 {
         core_v2: Option<f32>,
         trace: Vec<(u16, f32)>,
         take_sink: bool,
+        origin: u8,
     ) -> Result<()> {
         let c = self.add_child_with_pos(wt, sink, value, pos_key);
         vis.widened_root |= wt == 0;
@@ -6299,6 +6544,7 @@ impl Tier1 {
         cn.core_key = core_key;
         cn.fates_key = fates_key;
         cn.core_v2 = core_v2;
+        cn.origin = origin;
         if self.params.keep_trace {
             cn.trace = trace;
         }
@@ -6452,6 +6698,8 @@ impl Tier1 {
             cache: None,
             last_visit: self.visits_done,
             compacted: false,
+            origin: ORIGIN_LATTICE,
+            burst_promoted: 0,
         };
         let (sel_q_p, mut_q_p, mut_sd, denom) = self.child_sel_vals(&node);
         let need_pos = self.nodes[t as usize]
@@ -6634,6 +6882,7 @@ impl Tier1 {
             l.var_order = self.params.t2_var_order;
             l.combat_split = self.params.combat_split;
             l.fmut_followup = self.params.fmut_followup;
+            l.mutant_fast_hybrid = self.params.mutant_fast_hybrid;
             l.r_synergy = self.params.t2_r_synergy;
             l.exp_credit = self.params.t2_exp_credit;
             l.ply_dedup = self.params.ply_dedup;
@@ -7131,6 +7380,7 @@ impl Tier1 {
                                             core_v2: core.core_v2,
                                             pos_key: pk,
                                             from_widen: true,
+                                            origin: vis.worigin,
                                         },
                                     );
                                     if self.params.t2_take && self.lattice_mut(wt).take(sink)? {
@@ -7140,6 +7390,7 @@ impl Tier1 {
                                     continue;
                                 }
                             }
+                            let worigin = vis.worigin;
                             self.finish_new_child(
                                 vis,
                                 wt,
@@ -7152,6 +7403,7 @@ impl Tier1 {
                                 core.core_v2,
                                 trace,
                                 true,
+                                worigin,
                             )?;
                             return Ok(Need1::Done);
                         }
@@ -7237,6 +7489,7 @@ impl Tier1 {
             l.var_order = self.params.t2_var_order;
             l.combat_split = self.params.combat_split;
             l.fmut_followup = self.params.fmut_followup;
+            l.mutant_fast_hybrid = self.params.mutant_fast_hybrid;
             l.r_synergy = self.params.t2_r_synergy;
             l.exp_credit = self.params.t2_exp_credit;
             l.ply_dedup = self.params.ply_dedup;
@@ -7270,8 +7523,16 @@ impl Tier1 {
             }
             if self.core_pool_active_at(t) {
                 if let Some(cand) = self.try_promote_core_pool_at(t) {
+                    if !cand.from_widen {
+                        self.nodes[t as usize].burst_promoted += 1;
+                    }
                     let take_sink = !cand.from_widen
                         && self.lattice(t).nodes[cand.sink as usize].kind != Kind::Dead;
+                    let origin = if cand.from_widen {
+                        cand.origin
+                    } else {
+                        ORIGIN_BURST
+                    };
                     self.finish_new_child(
                         vis,
                         t,
@@ -7284,6 +7545,7 @@ impl Tier1 {
                         cand.core_v2,
                         Vec::new(),
                         take_sink,
+                        origin,
                     )?;
                     return Ok(Need1::Done);
                 }
@@ -7327,6 +7589,7 @@ impl Tier1 {
                     0
                 };
                 vis.wstart = NONE;
+                vis.worigin = ORIGIN_LATTICE;
                 let free = !(t == 0 && (self.root_at != 0 || self.focus != NONE));
                 // rp first (its share of widenings is unchanged, user
                 // 2026-10-25); the frontier replaces only root starts.
@@ -7334,6 +7597,7 @@ impl Tier1 {
                 if self.mutant_p_at(t) > 0.0 && free {
                     if let Some(x) = self.mutant_start(t)? {
                         chosen = Some(x);
+                        vis.worigin = ORIGIN_MUTANT;
                         self.stats.widen_mutant += 1;
                     }
                 }
@@ -7344,14 +7608,15 @@ impl Tier1 {
                 {
                     if let Some(x) = self.reuse_start(t) {
                         chosen = Some(x);
+                        vis.worigin = ORIGIN_REUSE;
                         self.stats.widen_reused += 1;
                     }
                 }
                 if chosen.is_none() && self.params.frontier_p > 0.0 && free {
-                    use rand::Rng;
                     if self.rng.gen::<f32>() < self.params.frontier_p {
                         chosen = self.frontier_start(t)?;
                         if chosen.is_some() {
+                            vis.worigin = ORIGIN_FRONTIER;
                             self.stats.widen_frontier += 1;
                         }
                     }
@@ -7386,6 +7651,7 @@ impl Tier1 {
                         self.stats.widen_mutant += 1;
                         self.nodes[t as usize].widening += 1;
                         vis.wstart = x;
+                        vis.worigin = ORIGIN_MUTANT;
                         vis.widen = Some((t, Cursor::at(x, 0.0), 0));
                         vis.work = 0;
                         continue;
@@ -8568,6 +8834,11 @@ impl Tier1 {
         }
         self.ensure_cache(t);
         let mut frng = FastRng(self.rng.gen());
+        let qs_scale = if t == 0 && self.params.c_qspread > 0.0 {
+            self.root_qspread_scale(self.focus != NONE)
+        } else {
+            1.0
+        };
         let best_idx = if self.params.core_thompson {
             let reuse_static = self.params.reuse_static;
             self.core_ts_idx.clear();
@@ -8620,7 +8891,11 @@ impl Tier1 {
                 } else {
                     (g.all_q, 1u32, g.all_id)
                 };
-                let sd = self.ts_sd(sd_n);
+                let sd = if qs_scale != 1.0 {
+                    self.ts_sd(sd_n) * qs_scale
+                } else {
+                    self.ts_sd(sd_n)
+                };
                 let z: f64 = StandardNormal.sample(&mut frng);
                 let draw = mean_q + sd * z;
                 if draw > best.0 {
@@ -8651,13 +8926,18 @@ impl Tier1 {
             let len = self.nodes[t as usize].cache.as_ref().expect("cache").mut_q_p.len();
             let mut best = (f64::NEG_INFINITY, usize::MAX);
             for i in 0..len {
-                let (q_raw, sd) = {
+                let (q_raw, sd_raw) = {
                     let cache = self.nodes[t as usize].cache.as_ref().expect("cache");
                     (cache.mut_q_p[i], cache.mut_sd[i])
                 };
                 if !q_raw.is_finite() {
                     continue;
                 }
+                let sd = if qs_scale != 1.0 {
+                    sd_raw * qs_scale
+                } else {
+                    sd_raw
+                };
                 let ch = self.nodes[t as usize].children[i];
                 let core_key = self.nodes[ch as usize].core_key;
                 let shift = if use_root_m4 {
@@ -8709,12 +8989,22 @@ impl Tier1 {
             let mut best = (f64::NEG_INFINITY, usize::MAX);
             if mut_q[start].is_finite() {
                 let z: f64 = StandardNormal.sample(&mut frng);
-                best = (mut_q[start] + mut_sd[start] * z, start);
+                let sd0 = if qs_scale != 1.0 {
+                    mut_sd[start] * qs_scale
+                } else {
+                    mut_sd[start]
+                };
+                best = (mut_q[start] + sd0 * z, start);
             }
-            for (i, (&q, &sd)) in mut_q.iter().zip(mut_sd).enumerate() {
+            for (i, (&q, &sd_raw)) in mut_q.iter().zip(mut_sd).enumerate() {
                 if i == start {
                     continue;
                 }
+                let sd = if qs_scale != 1.0 {
+                    sd_raw * qs_scale
+                } else {
+                    sd_raw
+                };
                 // Exact 2-stage conditional tail rejection: P(Z > 7.5) < 3.2e-14
                 // (original Box-Muller clamped u >= 1e-12 -> |z| <= 7.434);
                 // for gap >= 3*sd or 2*sd, reject in 1 FastRng u64 (99.86% / 97.7% skip)
@@ -8790,6 +9080,11 @@ impl Tier1 {
         let reuse_static = p.reuse_static;
         let core_thompson = p.core_thompson;
         let mut frng = FastRng(self.rng.gen());
+        let qs_scale = if t == 0 && self.params.c_qspread > 0.0 {
+            self.root_qspread_scale(self.focus != NONE)
+        } else {
+            1.0
+        };
         if core_thompson {
             self.core_ts_idx.clear();
             self.core_ts_buf.clear();
@@ -8845,7 +9140,11 @@ impl Tier1 {
                 } else {
                     (g.all_q, 1u32, g.all_id as u32)
                 };
-                let sd = self.ts_sd(sd_n);
+                let sd = if qs_scale != 1.0 {
+                    self.ts_sd(sd_n) * qs_scale
+                } else {
+                    self.ts_sd(sd_n)
+                };
                 let z: f64 = StandardNormal.sample(&mut frng);
                 let draw = mean_q + sd * z;
                 if draw > best.0 {
@@ -8869,7 +9168,11 @@ impl Tier1 {
             } else {
                 (cn.n.max(1), cn.q())
             };
-            let sd = self.ts_sd(n);
+            let sd = if qs_scale != 1.0 {
+                self.ts_sd(n) * qs_scale
+            } else {
+                self.ts_sd(n)
+            };
             let mean = 1.0 - q;
             if mean + 7.5 * sd <= best.0 {
                 continue;
@@ -9014,7 +9317,17 @@ impl Tier1 {
         if let Some(head) = p.ts_cdf.clone() {
             return self.ts_cdf_choose(t, &head, can_widen);
         }
-        let (a, b, drift) = (f64::from(p.ts_a), f64::from(p.ts_b), f64::from(p.ts_drift));
+        let (a, b_raw, drift) = (f64::from(p.ts_a), f64::from(p.ts_b), f64::from(p.ts_drift));
+        let qs_scale = if t == 0 && p.c_qspread > 0.0 {
+            self.root_qspread_scale(self.focus != NONE)
+        } else {
+            1.0
+        };
+        let b = if qs_scale != 1.0 {
+            b_raw * qs_scale * qs_scale
+        } else {
+            b_raw
+        };
         let sd1 = (a + b).sqrt();
         // Arms: the children (mean and sd for the parent's mover), then
         // the widening arm's first values to draw from.
@@ -9422,6 +9735,43 @@ impl Tier1 {
     /// picking by visits, 2026-10-26).
     pub fn best_child(&self) -> Option<u32> {
         let root = &self.nodes[0];
+        if self.params.pick_proven_win {
+            let proven_score = |cid: u32| -> Option<(u8, f64, u32)> {
+                let cn = &self.nodes[cid as usize];
+                if let Some(v) = cn.terminal {
+                    let q_root = 1.0 - f64::from(v);
+                    if q_root > 0.5 {
+                        return Some((2, q_root, cn.done_n()));
+                    }
+                }
+                let dn = cn.done_n();
+                if dn >= 4 {
+                    if let Some(dq) = cn.done_q() {
+                        let q_root = 1.0 - dq;
+                        if q_root >= 0.985 {
+                            return Some((1, q_root, dn));
+                        }
+                    }
+                }
+                None
+            };
+            let best_proven = root
+                .children
+                .iter()
+                .copied()
+                .enumerate()
+                .filter_map(|(i, cid)| proven_score(cid).map(|sc| (i, cid, sc)))
+                .max_by(|&(ia, _, (ta, qa, na)), &(ib, _, (tb, qb, nb))| {
+                    qa.total_cmp(&qb)
+                        .then_with(|| ta.cmp(&tb))
+                        .then_with(|| na.cmp(&nb))
+                        .then_with(|| ib.cmp(&ia))
+                })
+                .map(|(_, cid, _)| cid);
+            if best_proven.is_some() {
+                return best_proven;
+            }
+        }
         if self.params.pick_lcb_c > 0.0 {
             let c_lcb = f64::from(self.params.pick_lcb_c);
             let min_n = self.params.pick_lcb_min_n.max(1);
@@ -11246,6 +11596,8 @@ mod tests {
                 cache: None,
                 last_visit: 0,
                 compacted: false,
+                origin: ORIGIN_LATTICE,
+                burst_promoted: 0,
             };
             nd.n = 1;
             let id = t.nodes.len() as u32;
@@ -11407,6 +11759,7 @@ mod tests {
             core_v2: None,
             pos_key: (10, false),
             from_widen: false,
+            origin: ORIGIN_BURST,
         });
         t_ord.core_pool_park(CorePoolCand {
             sink: 11,
@@ -11418,6 +11771,7 @@ mod tests {
             core_v2: None,
             pos_key: (11, false),
             from_widen: false,
+            origin: ORIGIN_BURST,
         });
         let first = t_ord.core_pool_pop_best(1).unwrap();
         assert_eq!(first.sink, 11, "without energy, higher v0 must pop first");
@@ -11433,6 +11787,7 @@ mod tests {
             core_v2: None,
             pos_key: (11, false),
             from_widen: false,
+            origin: ORIGIN_BURST,
         });
         let first_e = t_ord.core_pool_pop_best(1).unwrap();
         assert_eq!(
@@ -11590,6 +11945,7 @@ mod tests {
             core_v2: None,
             pos_key: (1, false),
             from_widen: false,
+            origin: ORIGIN_BURST,
         });
         t_z.core_pool_park(CorePoolCand {
             sink: dummy_lo,
@@ -11601,6 +11957,7 @@ mod tests {
             core_v2: None,
             pos_key: (2, false),
             from_widen: false,
+            origin: ORIGIN_BURST,
         });
         // Union (active in Core 0xA1 + CorePool[0xA1]) has cnt = 3 -> within-Core z-score:
         // bonus delta = 0.03 * 2.45 = 0.0735 > 0.04, so dummy_hi (v0=0.50, E=1.1) wins!
@@ -12083,6 +12440,7 @@ mod tests {
                     core_v2: None,
                     pos_key: (900_010, false),
                     from_widen: false,
+                    origin: ORIGIN_BURST,
                 },
             );
         }
@@ -12102,6 +12460,7 @@ mod tests {
                     core_v2: None,
                     pos_key: (900_011, false),
                     from_widen: false,
+                    origin: ORIGIN_BURST,
                 },
             );
         }
@@ -13362,6 +13721,8 @@ mod tests {
                     cache: None,
                     last_visit: n,
                     compacted: false,
+                    origin: ORIGIN_LATTICE,
+                    burst_promoted: 0,
                 });
                 t.nodes[0].children.push(id);
             }
@@ -13827,6 +14188,8 @@ mod tests {
                     cache: None,
                     last_visit: n,
                     compacted: false,
+                    origin: ORIGIN_LATTICE,
+                    burst_promoted: 0,
                 });
                 t.nodes[0].children.push(id);
             }
@@ -14336,6 +14699,8 @@ mod tests {
                     cache: None,
                     last_visit: n,
                     compacted: false,
+                    origin: ORIGIN_LATTICE,
+                    burst_promoted: 0,
                 });
                 t.nodes[0].children.push(id);
             }
@@ -14732,6 +15097,7 @@ mod tests {
                         core_v2: None,
                         pos_key: (u128::from(sink), false),
                         from_widen: false,
+                        origin: ORIGIN_BURST,
                     });
                 }
                 let popped = t_base.core_pool_pop_best(0xE1).expect("pop");
@@ -14758,6 +15124,7 @@ mod tests {
                 core_v2: None,
                 pos_key: (u128::from(sink), false),
                 from_widen: false,
+                origin: ORIGIN_BURST,
             });
         }
         let tie_pop = t_base.core_pool_pop_best(0xE2).expect("tie pop");
@@ -14821,6 +15188,7 @@ mod tests {
                 core_v2: None,
                 pos_key: (u128::from(sink), false),
                 from_widen: true,
+                origin: ORIGIN_LATTICE,
             });
         }
         assert!(
@@ -15054,6 +15422,316 @@ mod tests {
         protected.run_inflight(&HashLatticeEval, 32, 4).unwrap();
         assert_eq!(legacy.nodes.len(), protected.nodes.len());
         assert_eq!(legacy.nodes[0].n, protected.nodes[0].n);
+    }
+
+    #[test]
+    fn stage2_cpbcap_shared_width_budget() {
+        let mut rng = ChaCha8Rng::seed_from_u64(9101);
+        let pos = random_opening(8, 1.0884, &mut rng).0;
+        let st = StepState::begin(&pos, 11);
+
+        let mut t = Tier1::new(
+            st,
+            T1Params {
+                pw_c: 4.0,
+                pw_alpha: 0.5,
+                core_pool: true,
+                core_pool_c: 10.0,
+                core_pool_burst_cap: 0.5,
+                ..T1Params::default()
+            },
+        );
+        t.run(&HashLatticeEval, 16).unwrap();
+        // Set root to n = 16 -> pw_limit(4.0, 0.5, 16) = 16, burst cap 0.5 -> max 8 bursts.
+        t.nodes[0].n = 16;
+        t.nodes[0].widening = 0;
+        t.nodes[0].children.truncate(4);
+        let kids: Vec<u32> = t.nodes[0].children.clone();
+        for c in kids {
+            t.nodes[c as usize].core_key = 0xC1;
+            t.nodes[c as usize].n = 4;
+            t.nodes[c as usize].inflight = 0;
+            t.nodes[c as usize].origin = ORIGIN_LATTICE;
+        }
+        t.nodes[0].burst_promoted = 8; // already at ceil(16 * 0.5) = 8
+        t.core_pool = None;
+
+        // Park 1 burst candidate (from_widen=false) and 1 widening candidate (from_widen=true).
+        t.core_pool_park(CorePoolCand {
+            sink: 800_001,
+            v0: 0.90,
+            energy: None,
+            prefix: [NONE; 3],
+            core_key: 0xC1,
+            fates_key: 0xC1,
+            core_v2: None,
+            pos_key: (800_001, false),
+            from_widen: false,
+            origin: ORIGIN_BURST,
+        });
+        t.core_pool_park(CorePoolCand {
+            sink: 800_002,
+            v0: 0.60,
+            energy: None,
+            prefix: [NONE; 3],
+            core_key: 0xC1,
+            fates_key: 0xC1,
+            core_v2: None,
+            pos_key: (800_002, false),
+            from_widen: true,
+            origin: ORIGIN_MUTANT,
+        });
+
+        // At burst_promoted == 8 == cap, burst (v0=0.90) MUST be blocked while from_widen=true (v0=0.60) promotes!
+        let p1 = t
+            .try_promote_core_pool_at(0)
+            .expect("from_widen=true candidate must still promote under burst cap");
+        assert_eq!(p1.sink, 800_002);
+        assert!(p1.from_widen);
+        assert_eq!(p1.origin, ORIGIN_MUTANT);
+
+        // Only the burst candidate remains in CorePool; still blocked at burst_promoted == 8.
+        assert!(
+            t.try_promote_core_pool_at(0).is_none(),
+            "burst must remain blocked once burst_promoted >= ceil(pw_limit * cpbcap)"
+        );
+
+        // Even if burst_promoted < cap, once children.len() + widening >= pw_limit (16), ALL promotions stop!
+        t.nodes[0].burst_promoted = 0;
+        t.nodes[0].widening = 12; // 4 children + 12 widening == 16 == pw_limit
+        assert!(
+            t.try_promote_core_pool_at(0).is_none(),
+            "cpbcap must block promotion when children.len() + widening >= pw_limit"
+        );
+
+        // Free 1 widening slot -> children + widening = 15 < 16 and burst_promoted = 0 < 8 -> burst promotes!
+        t.nodes[0].widening = 11;
+        let p2 = t
+            .try_promote_core_pool_at(0)
+            .expect("burst should promote when under both pw_limit and burst cap");
+        assert_eq!(p2.sink, 800_001);
+        assert!(!p2.from_widen);
+        assert_eq!(p2.origin, ORIGIN_BURST);
+    }
+
+    #[test]
+    fn stage2_flat_q_depth_unlock_and_pwin() {
+        struct FlatWinEval {
+            root_flipped: bool,
+        }
+        impl LatticeEval for FlatWinEval {
+            fn both(
+                &self,
+                reqs: &[ExpandReq],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                let e = reqs
+                    .iter()
+                    .map(|r| ExpandOut {
+                        logits: vec![0.0; r.slots.len()],
+                        values: vec![0.5; r.slots.len()],
+                        value: 0.5,
+                        energy: 0.0,
+                        trunk: None,
+                    })
+                    .collect();
+                let v = states
+                    .iter()
+                    .map(|s| {
+                        let frac = ((s.base.key() as u64 & 0xFFFF) as f32) / 65535.0;
+                        let win_v = 0.876 + 0.008 * frac;
+                        let val = if s.flipped == self.root_flipped {
+                            win_v
+                        } else {
+                            1.0 - win_v
+                        };
+                        ValueOut {
+                            v: val,
+                            trunk: None,
+                        }
+                    })
+                    .collect();
+                Ok((e, v))
+            }
+        }
+
+        let mut rng = ChaCha8Rng::seed_from_u64(9202);
+        let pos = random_opening(8, 1.0884, &mut rng).0;
+        let st = StepState::begin(&pos, 17);
+        let eval = FlatWinEval {
+            root_flipped: st.flipped,
+        };
+
+        // Baseline: wide root + dc=4 on flat winning eval stays shallow.
+        let base_params = T1Params {
+            c_puct: 0.75,
+            pw_c: 12.0,
+            pw_alpha: 0.5,
+            pw_c_deep: 4.0,
+            pri_denom_cap: 256.0,
+            value_prior_tau: 100.0,
+            backup_p: 16.0,
+            ..T1Params::default()
+        };
+        let mut t_base = Tier1::new(st.clone(), base_params.clone());
+        t_base.run(&eval, 600).unwrap();
+
+        // Stage-2 flat-Q depth unlock: cqs=1.0, dcflat=1.5, pwflat=0.008.
+        let unlock_params = T1Params {
+            c_qspread: 1.0,
+            pw_c_deep_flat: 1.5,
+            pw_flat_std: 0.008,
+            ..base_params
+        };
+        let mut t_unlock = Tier1::new(st, unlock_params);
+        t_unlock.run(&eval, 600).unwrap();
+
+        let base_pick_n = t_base
+            .nodes[0]
+            .children
+            .iter()
+            .map(|&c| t_base.nodes[c as usize].n)
+            .max()
+            .unwrap_or(0);
+        let unlock_pick_n = t_unlock
+            .nodes[0]
+            .children
+            .iter()
+            .map(|&c| t_unlock.nodes[c as usize].n)
+            .max()
+            .unwrap_or(0);
+        assert!(
+            t_unlock.root_qspread_scale(false) < 0.35,
+            "cqs=1.0 on flat winning eval must drop exploration scale sharply (got {})",
+            t_unlock.root_qspread_scale(false)
+        );
+        assert!(
+            unlock_pick_n > base_pick_n,
+            "cqs+dcflat+pwflat must concentrate visits on top line (unlock={unlock_pick_n} vs base={base_pick_n})"
+        );
+        assert!(
+            t_unlock.max_depth() >= 3,
+            "cqs+dcflat+pwflat must unlock ply-3 on flat winning eval (got depth {}, pick_n={unlock_pick_n}, base_pick_n={base_pick_n}, kids={})",
+            t_unlock.max_depth(),
+            t_unlock.nodes[0].children.len()
+        );
+        // Verify dcflat switches ply-1 pw_at from 4.0 to 1.5 when root is decided.
+        let ply1 = t_unlock.nodes[0].children[0];
+        assert!(t_unlock.root_is_decided());
+        assert!((t_unlock.pw_at(ply1).0 - 1.5).abs() < 1e-6);
+
+        // Verify pwflat stops widening on flat decided root with >= 128 children,
+        // and does NOT stop when Q spread is wide (std_q >= pwflat).
+        if t_unlock.nodes[0].children.len() >= 128 {
+            let mut n_ge2 = 0usize;
+            for &c in &t_unlock.nodes[0].children {
+                if t_unlock.nodes[c as usize].done_n() >= 2 {
+                    n_ge2 += 1;
+                }
+            }
+            if n_ge2 >= 16 {
+                assert!(
+                    t_unlock.root_flat_widen_stop(),
+                    "pwflat must trigger on flat decided root with >= 128 kids"
+                );
+                assert!(!t_unlock.wants_widen(0));
+            }
+        }
+        // Verify balanced Q spread (~0.05) keeps cqs scale near 1.0.
+        let first16: Vec<u32> = t_unlock.nodes[0].children.iter().take(16).copied().collect();
+        for (i, c) in first16.into_iter().enumerate() {
+            let cn = &mut t_unlock.nodes[c as usize];
+            cn.n = 4;
+            cn.inflight = 0;
+            cn.pm = None;
+            let q_root = if i % 2 == 0 { 0.55 } else { 0.45 };
+            cn.w = 4.0 * (1.0 - q_root);
+        }
+        let balanced_scale = t_unlock.root_qspread_scale(false);
+        assert!(
+            (balanced_scale - 1.0).abs() < 0.15,
+            "cqs=1.0 on balanced std_q~0.05 must stay near 1.0 (got {balanced_scale})"
+        );
+
+        // Verify `pwin=1` picks proven terminal win and backed-up forced win over higher-visit sibling.
+        let c0 = t_base.nodes[0].children[0];
+        let c1 = t_base.nodes[0].children[1];
+        let c2 = t_base.nodes[0].children[2];
+        // c0: high visits, non-proven (1 - q = 0.85)
+        t_base.nodes[c0 as usize].n = 200;
+        t_base.nodes[c0 as usize].w = 200.0 * 0.15;
+        t_base.nodes[c0 as usize].pm = None;
+        t_base.nodes[c0 as usize].terminal = None;
+        // c1: backed-up forced win (done_n = 5 >= 4, 1 - q = 0.99 >= 0.985)
+        t_base.nodes[c1 as usize].n = 5;
+        t_base.nodes[c1 as usize].w = 5.0 * 0.01;
+        t_base.nodes[c1 as usize].pm = None;
+        t_base.nodes[c1 as usize].terminal = None;
+        // c2: proven terminal win (terminal = Some(0.005) -> 1 - v = 0.995 > 0.5)
+        t_base.nodes[c2 as usize].n = 1;
+        t_base.nodes[c2 as usize].w = 0.005;
+        t_base.nodes[c2 as usize].pm = None;
+        t_base.nodes[c2 as usize].terminal = Some(0.005);
+
+        // Default pwin=false picks most-visited c0.
+        t_base.params.pick_proven_win = false;
+        assert_eq!(t_base.best_child(), Some(c0));
+
+        // pwin=true picks highest 1-q proven winner (c2 with 0.995 > c1 with 0.990).
+        t_base.params.pick_proven_win = true;
+        assert_eq!(t_base.best_child(), Some(c2));
+
+        // Remove c2's terminal win -> pwin=true still prefers backed-up forced win c1 over c0!
+        t_base.nodes[c2 as usize].terminal = None;
+        t_base.nodes[c2 as usize].w = 0.5;
+        assert_eq!(t_base.best_child(), Some(c1));
+    }
+
+    #[test]
+    fn stage2_child_origin_tagging() {
+        assert_eq!(origin_str(ORIGIN_LATTICE), "lat");
+        assert_eq!(origin_str(ORIGIN_REUSE), "reuse");
+        assert_eq!(origin_str(ORIGIN_MUTANT), "mut");
+        assert_eq!(origin_str(ORIGIN_BURST), "burst");
+        assert_eq!(origin_str(ORIGIN_FRONTIER), "front");
+
+        let mut rng = ChaCha8Rng::seed_from_u64(9303);
+        let pos = random_opening(8, 1.0884, &mut rng).0;
+        let st = StepState::begin(&pos, 23);
+
+        let mut t = Tier1::new(
+            st,
+            T1Params {
+                pw_c: 10.0,
+                pw_alpha: 0.5,
+                mutant_p: 0.4,
+                mutant_fast: true,
+                reuse_p: 0.3,
+                reuse_level: 2,
+                combat_split: true,
+                core_pool: true,
+                core_pool_c: 2.5,
+                core_pool_burst: 6,
+                ..T1Params::default()
+            },
+        );
+        t.run(&HashLatticeEval, 80).unwrap();
+        let origins: Vec<u8> = t.nodes[0]
+            .children
+            .iter()
+            .map(|&c| t.nodes[c as usize].origin)
+            .collect();
+        assert!(
+            origins.contains(&ORIGIN_LATTICE),
+            "expected at least one lattice-origin root child"
+        );
+        assert!(
+            origins.iter().any(|&o| o == ORIGIN_MUTANT || o == ORIGIN_REUSE || o == ORIGIN_BURST),
+            "expected at least one mutant/reuse/burst-origin root child (got {origins:?})"
+        );
+        for &o in &origins {
+            assert!(o <= ORIGIN_FRONTIER, "unexpected origin tag {o}");
+        }
     }
 }
 

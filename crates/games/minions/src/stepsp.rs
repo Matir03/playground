@@ -1832,6 +1832,12 @@ pub fn apply_t1x(params: &mut T1Params, t1x: &[(String, f32)]) -> Result<()> {
             "cpbmin" => params.core_pool_burst_min_revisits = *v as u32,
             "cpbscreen" => params.core_pool_burst_screen = *v as u32,
             "cpdmin" => params.core_pool_deep_min = *v as u32,
+            "cpbcap" => params.core_pool_burst_cap = *v,
+            "cqs" => params.c_qspread = *v,
+            "dcflat" => params.pw_c_deep_flat = *v,
+            "pwflat" => params.pw_flat_std = *v,
+            "pwin" => params.pick_proven_win = *v != 0.0,
+            "mfh" => params.mutant_fast_hybrid = *v != 0.0,
             "cbandit" => params.core_bandit = *v != 0.0,
             "ccore" => params.core_c = *v,
             "cpdc" => params.core_pdc = f64::from(*v),
@@ -3080,6 +3086,39 @@ mod tests {
         let mut p_err = T1Params::default();
         assert!(apply_t1x_spec(&mut p_err, "lcb").is_err());
         assert!(apply_t1x_spec(&mut p_err, "lcb_unknown=1").is_err());
+    }
+
+    #[test]
+    fn t1x_spec_parses_stage2_gated_flags() {
+        let p_def = T1Params::default();
+        assert_eq!(p_def.core_pool_burst_cap, 0.0);
+        assert_eq!(p_def.c_qspread, 0.0);
+        assert_eq!(p_def.pw_c_deep_flat, 0.0);
+        assert_eq!(p_def.pw_flat_std, 0.0);
+        assert!(!p_def.pick_proven_win);
+        assert!(!p_def.mutant_fast_hybrid);
+
+        let mut p = T1Params::default();
+        apply_t1x_spec(
+            &mut p,
+            "cpbcap=0.5+cqs=1.0+dcflat=2.0+pwflat=0.008+pwin=1+mfh=1",
+        )
+        .unwrap();
+        assert!((p.core_pool_burst_cap - 0.5).abs() < 1e-6);
+        assert!((p.c_qspread - 1.0).abs() < 1e-6);
+        assert!((p.pw_c_deep_flat - 2.0).abs() < 1e-6);
+        assert!((p.pw_flat_std - 0.008).abs() < 1e-6);
+        assert!(p.pick_proven_win);
+        assert!(p.mutant_fast_hybrid);
+
+        // Explicit zero resets all flags back to OFF.
+        apply_t1x_spec(&mut p, "cpbcap=0,cqs=0,dcflat=0,pwflat=0,pwin=0,mfh=0").unwrap();
+        assert_eq!(p.core_pool_burst_cap, 0.0);
+        assert_eq!(p.c_qspread, 0.0);
+        assert_eq!(p.pw_c_deep_flat, 0.0);
+        assert_eq!(p.pw_flat_std, 0.0);
+        assert!(!p.pick_proven_win);
+        assert!(!p.mutant_fast_hybrid);
     }
 
     #[test]

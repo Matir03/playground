@@ -81,7 +81,9 @@ use crate::map::idx;
 use crate::map::{cell_name, cell_x, cell_y, rot, N};
 use crate::steps::{turn_actions, Stage, StepState};
 use crate::stepsp::LatticePlay;
-use crate::tier1::{T1Params, Tier1};
+#[cfg(test)]
+use crate::tier1::{ORIGIN_BURST, ORIGIN_MUTANT, ORIGIN_REUSE};
+use crate::tier1::{origin_str, T1Params, Tier1};
 use crate::tree_save::{board_of, hex, unhex};
 use crate::units::Unit;
 use playground_core::Game;
@@ -130,6 +132,54 @@ fn params_json(p: &T1Params) -> Value {
         "energy_temp": p.energy_temp,
         "quick": p.quick,
         "random_order": p.random_order,
+        "pri_denom_cap": p.pri_denom_cap,
+        "pw_c_deep": p.pw_c_deep,
+        "backup_p": p.backup_p,
+        "early_widen_stop": p.early_widen_stop,
+        "reuse_p": p.reuse_p,
+        "reuse_level": p.reuse_level,
+        "core_thompson": p.core_thompson,
+        "mutant_p": p.mutant_p,
+        "mutant_fast": p.mutant_fast,
+        "mutant_fast_hybrid": p.mutant_fast_hybrid,
+        "mutant_p_deep": p.mutant_p_deep,
+        "mutant_guide_temp": p.mutant_guide_temp,
+        "fmut_followup": p.fmut_followup,
+        "core_pool": p.core_pool,
+        "core_pool_c": p.core_pool_c,
+        "core_pool_burst": p.core_pool_burst,
+        "core_pool_burst_cap": p.core_pool_burst_cap,
+        "core_pool_burst_min_revisits": p.core_pool_burst_min_revisits,
+        "core_pool_burst_screen": p.core_pool_burst_screen,
+        "core_pool_ew": p.core_pool_ew,
+        "core_pool_ew_rel": p.core_pool_ew_rel,
+        "core_pool_max_park": p.core_pool_max_park,
+        "core_pool_revisit_cap": p.core_pool_revisit_cap,
+        "core_pool_deep_min": p.core_pool_deep_min,
+        "energy_1n": p.energy_1n,
+        "energy_1n_core": p.energy_1n_core,
+        "energy_1n_core_strict": p.energy_1n_core_strict,
+        "c_qspread": p.c_qspread,
+        "pw_c_deep_flat": p.pw_c_deep_flat,
+        "pw_flat_std": p.pw_flat_std,
+        "pick_proven_win": p.pick_proven_win,
+    })
+}
+
+fn tier1_stats_json(t: &Tier1) -> Value {
+    let lat_descents = t
+        .nodes
+        .first()
+        .and_then(|nd| nd.lattice.as_ref())
+        .map_or(0, |l| l.stats.descents);
+    json!({
+        "widen_mutant": t.stats.widen_mutant,
+        "widen_reused": t.stats.widen_reused,
+        "core_pool_burst": t.stats.core_pool_burst,
+        "core_pool_promoted": t.stats.core_pool_promoted,
+        "core_pool_parked": t.stats.core_pool_parked,
+        "max_depth": t.max_depth(),
+        "lat_descents": lat_descents,
     })
 }
 
@@ -546,6 +596,7 @@ fn live_json(
                 "found_visit": ch.found_visit,
                 "found_at": ch.log.first().map(|e| t.parent_visit_index(c, e.0)),
                 "last_at": ch.log.last().map(|e| t.parent_visit_index(c, e.0)),
+                "origin": origin_str(ch.origin),
             })
         })
         .collect();
@@ -574,6 +625,7 @@ fn live_json(
         "q": (root.n > 0).then(|| t.root_value()),
         "turns": root.children.len(),
         "t1_nodes": t.nodes.len(),
+        "stats": tier1_stats_json(t),
         "children": children,
         "recent": recent,
     })
@@ -659,6 +711,7 @@ fn summary(s: &Search) -> Value {
         "visits": s.t.as_ref().map_or(0, |t| t.visits_done),
         "params": params_json(&s.params),
         "t1_nodes": s.t.as_ref().map_or(0, |t| t.nodes.len()),
+        "stats": s.t.as_ref().map(tier1_stats_json),
         "deep": s.deep.as_ref().map(|(i, v)| json!({"i": i, "check": v})),
         "lattice_nodes": s.t.as_ref().map_or(0, |t| t
             .nodes
@@ -865,6 +918,7 @@ fn t1_node(s: &Search, tn: u32, k: u32) -> Result<Value> {
                 "sv": sv,
                 "terminal": ch.terminal.is_some() || ch.state.is_terminal(),
                 "expanded": ch.children.iter().any(|&g| found_by(g)),
+                "origin": origin_str(ch.origin),
                 "board": board_hex(&ch.state.real_base()),
             })
         })
@@ -890,6 +944,7 @@ fn t1_node(s: &Search, tn: u32, k: u32) -> Result<Value> {
             "taken": l.stats.taken,
             "dead": cached_refuted_dead(s, tn, l),
         })),
+        "stats": tier1_stats_json(t),
         "children": kids,
     }))
 }
@@ -1120,7 +1175,18 @@ const BID_TARGET_MIN: f32 = 0.05;
 const BID_TARGET_MAX: f32 = 0.95;
 const BID_TIE_EPS: f64 = 1e-6;
 
+#[cfg(test)]
 fn config_json(b: Budget, p: &T1Params, defaults: &T1Params, can_bid: bool) -> Value {
+    config_json_with_stats(b, p, defaults, can_bid, None)
+}
+
+fn config_json_with_stats(
+    b: Budget,
+    p: &T1Params,
+    defaults: &T1Params,
+    can_bid: bool,
+    stats: Option<Value>,
+) -> Value {
     json!({
         "board_n": N,
         "n1": b.n1,
@@ -1132,6 +1198,7 @@ fn config_json(b: Budget, p: &T1Params, defaults: &T1Params, can_bid: bool) -> V
         "bid_target": DEFAULT_BID_TARGET,
         "params": params_json(p),
         "defaults": params_json(defaults),
+        "stats": stats,
     })
 }
 
@@ -1507,7 +1574,19 @@ fn handle(path: &str, q: &HashMap<String, String>) -> Result<Value> {
             if set_params(&mut p, q) {
                 *PARAMS.lock().unwrap() = Some(p.clone());
             }
-            Ok(config_json(b, &p, &seat()?.params, is_configured()))
+            let last_stats = KEPT
+                .lock()
+                .unwrap()
+                .back()
+                .cloned()
+                .and_then(|s| s.lock().unwrap().t.as_ref().map(tier1_stats_json));
+            Ok(config_json_with_stats(
+                b,
+                &p,
+                &seat()?.params,
+                is_configured(),
+                last_stats,
+            ))
         }
         "/bid" => {
             let play = seat()?;
@@ -2423,6 +2502,107 @@ mod tests {
         assert_eq!(kill_planned["post_winner"], json!(1));
         assert_eq!(kill_planned["candidates"].as_array().unwrap().len(), 0);
         assert!(kill_planned["actions"].as_array().unwrap().iter().all(|a| a["type"] != "end_phase"));
+    }
+
+    #[test]
+    fn stage2_t1_origin_stats_and_config_flags() {
+        let state = Minions::initial_state();
+        let params = T1Params {
+            c_puct: 0.75,
+            pw_c: 12.0,
+            pw_alpha: 0.5,
+            pw_c_deep: 4.0,
+            pri_denom_cap: 256.0,
+            mutant_p: 0.5,
+            mutant_fast: true,
+            mutant_fast_hybrid: true,
+            core_pool: true,
+            core_pool_burst: 16,
+            core_pool_burst_cap: 0.5,
+            c_qspread: 1.0,
+            pw_c_deep_flat: 2.0,
+            pw_flat_std: 0.008,
+            pick_proven_win: true,
+            ..T1Params::default()
+        };
+        let mut t = Tier1::new(StepState::begin(&state, 1), params.clone());
+        t.run(&DummyEval, 24).unwrap();
+        assert!(t.nodes[0].children.len() >= 3);
+        // Tag three root children with distinct origins to verify `/t1` JSON mapping.
+        let c0 = t.nodes[0].children[0];
+        let c1 = t.nodes[0].children[1];
+        let c2 = t.nodes[0].children[2];
+        t.nodes[c0 as usize].origin = ORIGIN_MUTANT;
+        t.nodes[c1 as usize].origin = ORIGIN_BURST;
+        t.nodes[c2 as usize].origin = ORIGIN_REUSE;
+
+        let stats_val = tier1_stats_json(&t);
+        let search = Search {
+            id: 200,
+            n1: 24,
+            ms: 5,
+            real: state,
+            t: Some(t),
+            params: params.clone(),
+            chosen: Some(c0),
+            kill: None,
+            deep: None,
+            refuted_dead: Mutex::new(HashMap::new()),
+        };
+
+        let root_t1 = t1_node(&search, 0, u32::MAX).unwrap();
+        let kids = root_t1["children"].as_array().unwrap();
+        let find_origin = |cid: u32| -> &str {
+            kids.iter()
+                .find(|k| k["t"] == json!(cid))
+                .and_then(|k| k["origin"].as_str())
+                .expect("origin string")
+        };
+        assert_eq!(find_origin(c0), "mut");
+        assert_eq!(find_origin(c1), "burst");
+        assert_eq!(find_origin(c2), "reuse");
+
+        let st = &root_t1["stats"];
+        for key in [
+            "widen_mutant",
+            "widen_reused",
+            "core_pool_burst",
+            "core_pool_promoted",
+            "core_pool_parked",
+            "max_depth",
+            "lat_descents",
+        ] {
+            assert!(
+                st.get(key).and_then(|v| v.as_u64()).is_some(),
+                "/t1 stats missing numeric key {key}"
+            );
+        }
+
+        let cfg = config_json_with_stats(
+            Budget {
+                n1: 800,
+                secs: 0.0,
+                inflight: 16,
+            },
+            &params,
+            &T1Params::default(),
+            true,
+            Some(stats_val),
+        );
+        let p_json = &cfg["params"];
+        assert_eq!(p_json["c_puct"], json!(0.75));
+        assert_eq!(p_json["pri_denom_cap"], json!(256.0));
+        assert_eq!(p_json["pw_c_deep"], json!(4.0));
+        assert_eq!(p_json["mutant_p"], json!(0.5));
+        assert_eq!(p_json["mutant_fast_hybrid"], json!(true));
+        assert_eq!(p_json["core_pool"], json!(true));
+        assert_eq!(p_json["core_pool_burst"], json!(16));
+        assert_eq!(p_json["core_pool_burst_cap"], json!(0.5));
+        assert_eq!(p_json["c_qspread"], json!(1.0));
+        assert_eq!(p_json["pw_c_deep_flat"], json!(2.0));
+        assert!((p_json["pw_flat_std"].as_f64().unwrap() - 0.008).abs() < 1e-6);
+        assert_eq!(p_json["pick_proven_win"], json!(true));
+        assert!(cfg["stats"]["lat_descents"].as_u64().is_some());
     }
 
     /// Launch a pure-CPU `lattice_ui::serve_http` instance for CPU-only E2E and differential tests
