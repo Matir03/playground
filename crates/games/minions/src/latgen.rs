@@ -220,6 +220,9 @@ pub struct GenConfig {
     /// Probability in `[0.0, 1.0]` of queueing `rooted_q` T2 roots on decided-stopped turns
     /// (`< 0.0` = legacy `decided_skip_rooted` bool).
     pub decided_rooted_prob: f32,
+    /// Dedicated per-variable uniform prior floor for `advance_rooted` downstream PUCT
+    /// (`< 0.0` = inherit `t1.t2_prior_floor`; allows full rooted combo coverage at zero Tier-1 search cost).
+    pub rooted_prior_floor: f32,
     /// Minimum `state.turn` to allow `decided_n1` early stop and `decided_skip_rooted` (`0` = legacy all turns;
     /// anchored to `turns_left <= MAX_TURNS - decided_min_turn` so it stays cap-invariant at cap 30/40/50).
     pub decided_min_turn: u32,
@@ -3735,7 +3738,11 @@ impl Worker<'_> {
         lat.value_prior_tau = self.cfg.t1.t2_value_prior_tau;
         lat.puct_temp = self.cfg.t1.t2_puct_temp;
         lat.puct_cool = self.cfg.t1.t2_puct_cool;
-        lat.prior_floor = self.cfg.t1.t2_prior_floor;
+        lat.prior_floor = if self.cfg.rooted_prior_floor >= 0.0 {
+            self.cfg.rooted_prior_floor
+        } else {
+            self.cfg.t1.t2_prior_floor
+        };
         lat.var_order = self.cfg.t1.t2_var_order;
         lat.combat_split = self.cfg.t1.combat_split;
         lat.r_synergy = self.cfg.t1.t2_r_synergy;
@@ -8914,6 +8921,7 @@ mod tests {
             decided_spread: 0.02,
             decided_skip_rooted: false,
             decided_rooted_prob: -1.0,
+            rooted_prior_floor: -1.0,
             decided_min_turn: 0,
             turn_cap: MAX_TURNS,
             points_to_win: 1,

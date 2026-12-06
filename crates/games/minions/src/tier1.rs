@@ -8045,7 +8045,11 @@ impl Tier1 {
                 l.value_prior_tau = self.params.t2_value_prior_tau;
                 l.puct_temp = self.params.t2_puct_temp;
             l.puct_cool = self.params.t2_puct_cool;
-            l.prior_floor = self.params.t2_prior_floor;
+            l.prior_floor = if t == 0 {
+                self.params.t2_prior_floor
+            } else {
+                0.0
+            };
             l.var_order = self.params.t2_var_order;
             l.combat_split = self.params.combat_split;
             l.fmut_followup = self.params.fmut_followup;

@@ -124,6 +124,10 @@ struct LatticeGenExploreArgs {
     /// `--rooted-cap-spawns` truncates `live` (`RootedParams::cap_rotate`, default `false`).
     #[arg(long)]
     rooted_cap_rotate: bool,
+    /// Dedicated per-variable uniform prior floor for `advance_rooted` downstream PUCT
+    /// (`< 0.0` = inherit `--t2-prior-floor`).
+    #[arg(long, default_value_t = -1.0, allow_hyphen_values = true)]
+    rooted_prior_floor: f32,
 }
 
 #[derive(Subcommand)]
@@ -3527,6 +3531,7 @@ async fn main() -> anyhow::Result<()> {
                 decided_spread,
                 decided_skip_rooted,
                 decided_rooted_prob: explore.decided_rooted_prob,
+                rooted_prior_floor: explore.rooted_prior_floor,
                 decided_min_turn,
                 turn_cap,
                 points_to_win,
