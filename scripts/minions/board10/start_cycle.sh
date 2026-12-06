@@ -508,11 +508,6 @@ export STEPS_FATE_DISPROVE=${STEPS_FATE_DISPROVE:-1}
 export STEPS_LEGAL=${STEPS_LEGAL:-1}
 export STEPS_EXACT_MEMO=${STEPS_EXACT_MEMO:-1}
 export MIMALLOC_PURGE_DELAY=${MIMALLOC_PURGE_DELAY:-10}
-# Cap glibc C++ malloc arenas & force mmap/munmap > 128 KB so dropped C++ CaDiCaL SAT solvers
-# return memory immediately to Linux instead of accumulating 10+ GiB across per-thread 128 MB arenas.
-export MALLOC_ARENA_MAX=${MALLOC_ARENA_MAX:-2}
-export MALLOC_MMAP_THRESHOLD_=${MALLOC_MMAP_THRESHOLD_:-131072}
-export MALLOC_TRIM_THRESHOLD_=${MALLOC_TRIM_THRESHOLD_:-131072}
 export LATTICE_PIPE_MIN=${LATTICE_PIPE_MIN:-64}
 export LATTICE_T1_TRUNKS=${LATTICE_T1_TRUNKS:-1}
 export LATTICE_ONE_STREAM=${LATTICE_ONE_STREAM:-1}
