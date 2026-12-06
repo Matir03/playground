@@ -169,6 +169,8 @@ ROOTED_CAP_MOVES=${ROOTED_CAP_MOVES:-512}
 ROOTED_CAP_SPAWNS=${ROOTED_CAP_SPAWNS:-640}
 ROOTED_SPAWN_DEBIAS=${ROOTED_SPAWN_DEBIAS:-1}
 ROOTED_STAGE_BALANCE=${ROOTED_STAGE_BALANCE:-1}
+ROOTED_PRIOR_FLOOR=${ROOTED_PRIOR_FLOOR:-0.02}
+ROOTED_CAP_ROTATE=${ROOTED_CAP_ROTATE:-1}
 ROOTED_N=${ROOTED_N:-0}
 ROOTED_BUDGET=${ROOTED_BUDGET:-24000}
 ROOTED_TASKS=${ROOTED_TASKS:-${RTASKS:-8}}
@@ -182,6 +184,10 @@ if [ "$ROOTED_CAP_MOVES" != 0 ]; then ROOTED_EXTRA="$ROOTED_EXTRA --rooted-cap-m
 if [ "$ROOTED_CAP_SPAWNS" != 0 ]; then ROOTED_EXTRA="$ROOTED_EXTRA --rooted-cap-spawns $ROOTED_CAP_SPAWNS"; fi
 if [ "$ROOTED_SPAWN_DEBIAS" = 1 ]; then ROOTED_EXTRA="$ROOTED_EXTRA --rooted-spawn-debias"; fi
 if [ "$ROOTED_STAGE_BALANCE" = 1 ]; then ROOTED_EXTRA="$ROOTED_EXTRA --rooted-stage-balance"; fi
+if [ -n "${ROOTED_PRIOR_FLOOR:-}" ] && [ "$ROOTED_PRIOR_FLOOR" != "-1" ] && [ "$ROOTED_PRIOR_FLOOR" != "-1.0" ]; then
+  ROOTED_EXTRA="$ROOTED_EXTRA --rooted-prior-floor $ROOTED_PRIOR_FLOOR"
+fi
+if [ "$ROOTED_CAP_ROTATE" = 1 ]; then ROOTED_EXTRA="$ROOTED_EXTRA --rooted-cap-rotate"; fi
 export T2_RECORDS="${T2_RECORDS:---target-t1 $TARGET_T1 --rooted-frac 1.0 --rooted-per-t1 $ROOTED_PER_T1 --rooted-secs 0 --rooted-min $ROOTED_MIN --rooted-n $ROOTED_N --rooted-budget $ROOTED_BUDGET --rooted-tasks $ROOTED_TASKS --rooted-inflight $ROOTED_INFLIGHT$ROOTED_EXTRA}"
 
 # Balanced board10 self-play opening distribution: 80% 2-turn net-sampled openings + even-bid (25% +/-$1 jitter for
@@ -200,7 +206,7 @@ if [ "$TURN_CAP" != 30 ]; then
   TURN_CAP_FLAG="--turn-cap $TURN_CAP"
 fi
 export MP_PROBS=${MP_PROBS:-1:0.5,2:0.35,3:0.15}
-export BOOTSTRAP_MP_UNTIL=${BOOTSTRAP_MP_UNTIL:-518}
+export BOOTSTRAP_MP_UNTIL=${BOOTSTRAP_MP_UNTIL:-0}
 MP_PROBS_FLAG=""
 if [ -n "$MP_PROBS" ] && [ "$MP_PROBS" != "none" ]; then
   MP_PROBS_FLAG="--mp-probs $MP_PROBS"
@@ -242,7 +248,8 @@ DECIDED_N1=${DECIDED_N1:-200}
 DECIDED_MARGIN=${DECIDED_MARGIN:-0.247}
 DECIDED_SPREAD=${DECIDED_SPREAD:-0.012}
 DECIDED_MIN_TURN=${DECIDED_MIN_TURN:-14}
-DECIDED_SKIP_ROOTED=${DECIDED_SKIP_ROOTED:-1}
+DECIDED_SKIP_ROOTED=${DECIDED_SKIP_ROOTED:-0}
+DECIDED_ROOTED_PROB=${DECIDED_ROOTED_PROB:-0.10}
 DECIDED_SKIP_QUOTA=${DECIDED_SKIP_QUOTA:-0}
 DECIDED_MIN_CHILD_VISITS=${DECIDED_MIN_CHILD_VISITS:-2}
 T1_EARLY_N1=${T1_EARLY_N1:-1200}
@@ -417,7 +424,11 @@ fi
 if [ "$DECIDED_N1" != 0 ]; then
   SEARCH_FLAGS="$SEARCH_FLAGS --decided-n1 $DECIDED_N1 --decided-margin $DECIDED_MARGIN --decided-spread $DECIDED_SPREAD"
   if [ "$DECIDED_MIN_TURN" != 0 ]; then SEARCH_FLAGS="$SEARCH_FLAGS --decided-min-turn $DECIDED_MIN_TURN"; fi
-  if [ "$DECIDED_SKIP_ROOTED" = 1 ]; then SEARCH_FLAGS="$SEARCH_FLAGS --decided-skip-rooted"; fi
+  if [ -n "${DECIDED_ROOTED_PROB:-}" ] && [ "$DECIDED_ROOTED_PROB" != "-1" ] && [ "$DECIDED_ROOTED_PROB" != "-1.0" ]; then
+    SEARCH_FLAGS="$SEARCH_FLAGS --decided-rooted-prob $DECIDED_ROOTED_PROB"
+  elif [ "$DECIDED_SKIP_ROOTED" = 1 ]; then
+    SEARCH_FLAGS="$SEARCH_FLAGS --decided-skip-rooted"
+  fi
   if [ "$DECIDED_SKIP_QUOTA" = 1 ]; then SEARCH_FLAGS="$SEARCH_FLAGS --decided-skip-quota"; fi
   if [ "$DECIDED_MIN_CHILD_VISITS" != 0 ]; then SEARCH_FLAGS="$SEARCH_FLAGS --decided-min-child-visits $DECIDED_MIN_CHILD_VISITS"; fi
 fi
@@ -437,22 +448,37 @@ INFLIGHT=${INFLIGHT:-16}
 LATTICE_SESSIONS=${LATTICE_SESSIONS:-3}
 T2_CACHE_MB=${T2_CACHE_MB:-1024}
 T1_MIN_VISITS=${T1_MIN_VISITS:-0}
-TEMP1=${TEMP1:-0.25}
-TEMP1_MIN_FRAC=${TEMP1_MIN_FRAC:-0.08}
-TEMP1_MIN_FRAC_FLAG=$([ "$TEMP1_MIN_FRAC" != 0 ] && [ "$TEMP1_MIN_FRAC" != "0.0" ] && echo "--temp1-min-frac $TEMP1_MIN_FRAC")
+# Principled provably-convergent exploration (Lean 4 Convergence.lean §§5-7 + Fix A/B empirical validation):
+# - Smooth exponential visit-power decay (temp1_early 0.9 -> temp1 0.15, decay 6.0; no min_frac truncation, no greedy cliff, no dir1 hack)
+# - Full-support exploratory tail (traj_eps 0.005, traj_eps_temp 0.08) + off-policy blunder/tail masking (mask_explore_dq 0.15)
+# - Rooted T2 prior floor (0.02) + cap rotation + 10% decided rooted supervision (at 0.0 Elo Tier-1 search cost)
+TEMP1=${TEMP1:-0.15}
+TEMP1_MIN_FRAC=${TEMP1_MIN_FRAC:-0.0}
+TEMP1_MIN_FRAC_FLAG="--temp1-min-frac $TEMP1_MIN_FRAC"
 TEMP1_EARLY=${TEMP1_EARLY:-0.9}
-TEMP1_EARLY_TURNS=${TEMP1_EARLY_TURNS:-4}
-TEMP1_GREEDY_TURN=${TEMP1_GREEDY_TURN:-10}
+TEMP1_EARLY_TURNS=${TEMP1_EARLY_TURNS:-0}
+TEMP1_DECAY=${TEMP1_DECAY:-6.0}
+TEMP1_GREEDY_TURN=${TEMP1_GREEDY_TURN:-0}
 TEMP1_SCHED_FLAGS=""
-if [ "$TEMP1_EARLY" != 0 ] && [ "$TEMP1_EARLY" != "0.0" ] && [ "$TEMP1_EARLY_TURNS" != 0 ]; then
+if [ "$TEMP1_DECAY" != 0 ] && [ "$TEMP1_DECAY" != "0.0" ]; then
+  TEMP1_SCHED_FLAGS="$TEMP1_SCHED_FLAGS --temp1-early $TEMP1_EARLY --temp1-decay $TEMP1_DECAY"
+elif [ "$TEMP1_EARLY" != 0 ] && [ "$TEMP1_EARLY" != "0.0" ] && [ "$TEMP1_EARLY_TURNS" != 0 ]; then
   TEMP1_SCHED_FLAGS="$TEMP1_SCHED_FLAGS --temp1-early $TEMP1_EARLY --temp1-early-turns $TEMP1_EARLY_TURNS"
 fi
-if [ "$TEMP1_GREEDY_TURN" != 0 ]; then
-  TEMP1_SCHED_FLAGS="$TEMP1_SCHED_FLAGS --temp1-greedy-turn $TEMP1_GREEDY_TURN"
-fi
-DIR1_FRAC=${DIR1_FRAC:-0.15}
-DIR1_EARLY_TURNS=${DIR1_EARLY_TURNS:-4}
+TEMP1_SCHED_FLAGS="$TEMP1_SCHED_FLAGS --temp1-greedy-turn $TEMP1_GREEDY_TURN"
+DIR1_FRAC=${DIR1_FRAC:-0.0}
+DIR1_EARLY_TURNS=${DIR1_EARLY_TURNS:-0}
 DIR1_EARLY_FLAG=$([ "$DIR1_EARLY_TURNS" != 0 ] && echo "--dir1-early-turns $DIR1_EARLY_TURNS")
+TRAJ_EPS=${TRAJ_EPS:-0.005}
+TRAJ_EPS_TEMP=${TRAJ_EPS_TEMP:-0.08}
+MASK_EXPLORE_DQ=${MASK_EXPLORE_DQ:-0.15}
+EXPLORE_EXTRA_FLAGS=""
+if [ "$TRAJ_EPS" != 0 ] && [ "$TRAJ_EPS" != "0.0" ]; then
+  EXPLORE_EXTRA_FLAGS="$EXPLORE_EXTRA_FLAGS --traj-eps $TRAJ_EPS --traj-eps-temp $TRAJ_EPS_TEMP"
+fi
+if [ -n "${MASK_EXPLORE_DQ:-}" ] && [ "$MASK_EXPLORE_DQ" != "-1" ] && [ "$MASK_EXPLORE_DQ" != "-1.0" ]; then
+  EXPLORE_EXTRA_FLAGS="$EXPLORE_EXTRA_FLAGS --mask-explore-dq $MASK_EXPLORE_DQ"
+fi
 T2_BACKFILL=${T2_BACKFILL:-0}
 KEEP_TREE=${KEEP_TREE:-1}
 KEEP_TREE_FLAG=$([ "$KEEP_TREE" = 1 ] && echo "--keep-tree")
@@ -497,9 +523,9 @@ OPEN_EVEN_BID_FLAGS=""
 if [ "$OPEN_EVEN_BID_FRAC" != 0 ] && [ "$OPEN_EVEN_BID_FRAC" != "0.0" ]; then
   OPEN_EVEN_BID_FLAGS="--open-even-bid-frac $OPEN_EVEN_BID_FRAC --open-even-bid-turns $OPEN_EVEN_BID_TURNS --open-even-bid-jitter-frac $OPEN_EVEN_BID_JITTER_FRAC"
 fi
-export GEN_FLAGS="${GEN_FLAGS:---workers $WORKERS --games $GAMES --inflight $INFLIGHT --ramp-secs $RAMP_SECS $FROM_START_FLAG $HANDICAP_FLAG $HANDICAP_RANGE_FLAG $OPEN_EVEN_BID_FLAGS${TURN_CAP_FLAG:+ $TURN_CAP_FLAG}${MP_PROBS_FLAG:+ $MP_PROBS_FLAG}${RANDOM_MAP_FLAG:+ $RANDOM_MAP_FLAG}${WATER_FLAG:+ $WATER_FLAG}${STD_MAP_FLAG:+ $STD_MAP_FLAG} --lattice-sessions $LATTICE_SESSIONS --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t1-min-visits $T1_MIN_VISITS --temp1 $TEMP1 $TEMP1_MIN_FRAC_FLAG $TEMP1_SCHED_FLAGS --dir1-frac $DIR1_FRAC $DIR1_EARLY_FLAG $KEEP_TREE_FLAG $DRAIN_GAMES_FLAG --t2-cache-mb $T2_CACHE_MB --backup-p $BACKUP_P --t2-backfill $T2_BACKFILL}"
+export GEN_FLAGS="${GEN_FLAGS:---workers $WORKERS --games $GAMES --inflight $INFLIGHT --ramp-secs $RAMP_SECS $FROM_START_FLAG $HANDICAP_FLAG $HANDICAP_RANGE_FLAG $OPEN_EVEN_BID_FLAGS${TURN_CAP_FLAG:+ $TURN_CAP_FLAG}${MP_PROBS_FLAG:+ $MP_PROBS_FLAG}${RANDOM_MAP_FLAG:+ $RANDOM_MAP_FLAG}${WATER_FLAG:+ $WATER_FLAG}${STD_MAP_FLAG:+ $STD_MAP_FLAG} --lattice-sessions $LATTICE_SESSIONS --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t1-min-visits $T1_MIN_VISITS --temp1 $TEMP1 $TEMP1_MIN_FRAC_FLAG $TEMP1_SCHED_FLAGS --dir1-frac $DIR1_FRAC $DIR1_EARLY_FLAG $EXPLORE_EXTRA_FLAGS $KEEP_TREE_FLAG $DRAIN_GAMES_FLAG --t2-cache-mb $T2_CACHE_MB --backup-p $BACKUP_P --t2-backfill $T2_BACKFILL}"
 export PW_SPEC="pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=${BACKUP_P}${GATE_T1X}:"
-echo "=== cycle start: N1 $N1 eval_n1 $EVAL_N1 turn_cap $TURN_CAP temp1 $TEMP1 early $TEMP1_EARLY/$TEMP1_EARLY_TURNS greedy $TEMP1_GREEDY_TURN dir1 $DIR1_FRAC/$DIR1_EARLY_TURNS t1_min $T1_MIN_VISITS t1_batch $T1_BATCH keep_tree $KEEP_TREE carryover $CARRYOVER drain $DRAIN_GAMES from_start $FROM_START handicap ${HANDICAP:-random} hrange ${HANDICAP_RANGE:-none} even_open $OPEN_EVEN_BID_FRAC/${OPEN_EVEN_BID_TURNS}t/j$OPEN_EVEN_BID_JITTER_FRAC open_money $OPEN_MONEY rmap_frac $RANDOM_MAP_FRAC rmaps $RANDOM_MAPS water_frac $WATER_FRAC wmaps $WATER_MAPS std_map_frac $STD_MAP_FRAC eval_std_map_frac $EVAL_STD_MAP_FRAC widening c $PW_C alpha $PW_ALPHA dc $PW_C_DEEP cpool $CORE_POOL cpew $CORE_POOL_EW bp $BACKUP_P even_bid $EVEN_BID_TARGET ($(date '+%m-%d %T'))" >> "$D/cycle.log"
+echo "=== cycle start: N1 $N1 eval_n1 $EVAL_N1 turn_cap $TURN_CAP temp1 $TEMP1 early $TEMP1_EARLY/decay$TEMP1_DECAY greedy $TEMP1_GREEDY_TURN min_frac $TEMP1_MIN_FRAC dir1 $DIR1_FRAC traj_eps $TRAJ_EPS/$TRAJ_EPS_TEMP mask_dq $MASK_EXPLORE_DQ rpf $ROOTED_PRIOR_FLOOR rrot $ROOTED_CAP_ROTATE dprob $DECIDED_ROOTED_PROB boot_mp_until $BOOTSTRAP_MP_UNTIL t1_min $T1_MIN_VISITS t1_batch $T1_BATCH keep_tree $KEEP_TREE carryover $CARRYOVER drain $DRAIN_GAMES from_start $FROM_START handicap ${HANDICAP:-random} hrange ${HANDICAP_RANGE:-none} even_open $OPEN_EVEN_BID_FRAC/${OPEN_EVEN_BID_TURNS}t/j$OPEN_EVEN_BID_JITTER_FRAC open_money $OPEN_MONEY rmap_frac $RANDOM_MAP_FRAC rmaps $RANDOM_MAPS water_frac $WATER_FRAC wmaps $WATER_MAPS std_map_frac $STD_MAP_FRAC eval_std_map_frac $EVAL_STD_MAP_FRAC widening c $PW_C alpha $PW_ALPHA dc $PW_C_DEEP cpool $CORE_POOL cpew $CORE_POOL_EW bp $BACKUP_P even_bid $EVEN_BID_TARGET ($(date '+%m-%d %T'))" >> "$D/cycle.log"
 echo "===   GEN_FLAGS=$GEN_FLAGS" >> "$D/cycle.log"
 echo "===   OPEN_FLAGS=$OPEN_FLAGS" >> "$D/cycle.log"
 echo "===   SEARCH_FLAGS=$SEARCH_FLAGS" >> "$D/cycle.log"
