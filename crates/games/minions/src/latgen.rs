@@ -8327,6 +8327,8 @@ fn rooted_phase(
         } else {
             raw.drain(..).map(|(s, k, _)| (s, k)).collect()
         };
+        raw.shrink_to_fit();
+        drop(raw);
         // Group searches sharing the same turn start together (in deterministic random start order)
         // so each worker slot runs a turn start's nodes sequentially: reusing `lat.trunk` across all
         // searches of that turn start and keeping `T2Cache` entries hot without concurrent miss races.

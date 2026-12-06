@@ -1158,10 +1158,16 @@ pub fn follow_max() -> u32 {
 
 /// Maximum duplicate taken-sink arrivals in a single follow descent before giving up.
 pub const FOLLOW_TAKEN_MAX: u32 = 32;
-/// Maximum follow-mode SAT witness calls in a single follow descent before giving up.
+/// Maximum follow-mode SAT calls (witness, refuted, no-kid, or unknown) in a single follow descent before giving up.
 pub const FOLLOW_SAT_MAX: u32 = 64;
 /// Maximum duplicate taken-sink arrivals in one non-follow `advance` call before yielding.
 pub const NONFOLLOW_TAKEN_BURST: u32 = 64;
+/// Maximum cumulative follow-mode SAT calls in a single `advance_rooted` lattice before abandoning cleanly.
+pub const ROOTED_SAT_MAX: u64 = 256;
+/// Maximum lattice nodes in a single `advance_rooted` search before abandoning cleanly.
+pub const ROOTED_NODES_MAX: usize = 16_384;
+/// Maximum extra expansions allowed in follow mode after `advance_rooted` exceeds `p.budget`.
+pub const ROOTED_OVER_BUDGET_CAP: u32 = 4096;
 
 /// Follow descents given up at [`follow_max`], process-wide.
 pub static FOLLOW_GIVEUP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -8401,10 +8407,10 @@ impl Lattice {
                     // (10x10 match "hangs": lattices with 16k dead nodes, 5000+ SAT calls, 1 descent). In take mode,
                     // past `follow_max` steps the descent ends as if no new turn were left (tier 1 stops widening there).
                     cur.follow_calls += 1;
-                    if self.take_mode
-                        && (cur.follow_calls > follow_max()
-                            || cur.fev[7] >= FOLLOW_TAKEN_MAX
-                            || cur.fev[1] >= FOLLOW_SAT_MAX)
+                    let follow_sats = cur.fev[1] + cur.fev[2] + cur.fev[3] + cur.fev[5];
+                    if cur.follow_calls > follow_max()
+                        || cur.fev[7] >= FOLLOW_TAKEN_MAX
+                        || follow_sats >= FOLLOW_SAT_MAX
                     {
                         self.give_up_follow(n, cur);
                         return Ok(Need::Dead);
@@ -8468,7 +8474,10 @@ impl Lattice {
             !k.dead
                 && match node.stage {
                     Stage::Fates => w.targets[k.cell as usize] == k.choice,
-                    Stage::Moves => w.moves[k.cell as usize] == k.choice,
+                    Stage::Moves => {
+                        let m = w.moves[k.cell as usize];
+                        (if m == NO_MOVE { 0 } else { m }) == k.choice
+                    }
                     _ => w.spawns[k.cell as usize] == k.choice,
                 }
         })
@@ -8572,7 +8581,7 @@ impl Lattice {
         self.ensure_state(n);
         let st = &self.nodes[n as usize].state();
         let own = *st.witness();
-        if !self.follow_sat_only && !crate::steps::witness_is_pending(&own) {
+        if !self.follow_sat_only && !witness_is_pending(&own) {
             if let Some(k) = self.agreeing_kid(n, &own) {
                 FEV.with(|c| c.set(0));
                 return Some(k);
@@ -8637,7 +8646,10 @@ impl Lattice {
                 !k.dead
                     && match stage {
                         Stage::Fates => w.targets[k.cell as usize] == k.choice,
-                        _ => w.moves[k.cell as usize] == k.choice,
+                        _ => {
+                            let m = w.moves[k.cell as usize];
+                            (if m == NO_MOVE { 0 } else { m }) == k.choice
+                        }
                     }
             });
             let Some(c) = one_cell else { break r };
@@ -8649,7 +8661,10 @@ impl Lattice {
                 c,
                 match stage {
                     Stage::Fates => w.targets[c as usize],
-                    _ => w.moves[c as usize],
+                    _ => {
+                        let m = w.moves[c as usize];
+                        if m == NO_MOVE { 0 } else { m }
+                    }
                 },
             ));
         };
@@ -9999,6 +10014,7 @@ impl Lattice {
             let nd = &self.nodes[at as usize];
             if nd.key == key {
                 self.retarget_sig(at);
+                self.ensure_state(at);
                 return Ok(Some(at));
             }
             if nd.kind != Kind::Inner || (!nd.prepared && !self.prepare(at)?) {
@@ -11703,8 +11719,9 @@ impl Lattice {
         p: &RootedParams,
         out: &mut Vec<Need>,
     ) -> Result<bool> {
-        self.no_evict();
         let at = r.at;
+        self.ensure_state(at);
+        self.nodes[at as usize].pinned = true;
         if !r.init {
             r.init = true;
             let nd = &self.nodes[at as usize];
@@ -11780,11 +11797,18 @@ impl Lattice {
                 r.left = target_n.saturating_sub(r.todo.len() as u32);
             }
         }
+        let exp_abandon = p
+            .budget
+            .saturating_mul(2)
+            .min(p.budget.saturating_add(ROOTED_OVER_BUDGET_CAP));
         loop {
             let over = r.expansions >= p.budget;
-            if r.expansions >= 2 * p.budget && !r.abandoned {
-                // Runaway descents (dead ends refuted one by one): keep what
-                // was found.
+            let hit_cap = r.expansions >= exp_abandon
+                || self.stats.sat_calls >= ROOTED_SAT_MAX
+                || self.nodes.len() >= ROOTED_NODES_MAX;
+            if hit_cap && !r.abandoned {
+                // Runaway descents (dead ends / SAT cascades / excessive lattice growth):
+                // drop in-flight cursors + SAT solver and keep what was found.
                 r.abandoned = true;
                 for c in &mut r.curs {
                     self.abandon(c);
@@ -11793,6 +11817,8 @@ impl Lattice {
                 r.cur_kid.clear();
                 r.todo.clear();
                 r.left = 0;
+                out.clear();
+                self.sat.clear();
             }
             while r.curs.len() < p.inflight.max(1) {
                 let (mut c, kid) = if let Some(k) = r.todo.pop() {
@@ -11840,6 +11866,14 @@ impl Lattice {
                         i += 1;
                     }
                 }
+                if !r.abandoned
+                    && (r.expansions >= exp_abandon
+                        || self.stats.sat_calls >= ROOTED_SAT_MAX
+                        || self.nodes.len() >= ROOTED_NODES_MAX)
+                {
+                    progressed = true;
+                    break;
+                }
             }
             if !r.curs.is_empty() || !r.todo.is_empty() || r.left > 0 {
                 if !progressed {
@@ -11847,6 +11881,7 @@ impl Lattice {
                 }
                 continue;
             }
+            self.sat.clear();
             r.record = self.rooted_record(r, p, false);
             if p.mean_too {
                 r.record_mean = self.rooted_record(r, p, true);
@@ -19010,13 +19045,25 @@ mod exile_tests {
 
 #[cfg(test)]
 mod stall_fix_tests {
+    #[cfg(feature = "board10")]
+    use std::time::Instant;
+
+    #[cfg(feature = "board10")]
+    use playground_core::Game;
+
     use super::tests::HashLatticeEval;
+    #[cfg(feature = "board10")]
+    use super::ROOTED_NODES_MAX;
     use super::{
-        evict_level, Cursor, ExpandReq, Kind, Lattice, LatticeEval, Need, FOLLOW_SAT_MAX,
-        FOLLOW_TAKEN_MAX,
+        evict_level, Cursor, ExpandReq, Kind, Lattice, LatticeEval, Need, Rooted, RootedParams,
+        FOLLOW_SAT_MAX, FOLLOW_TAKEN_MAX, ROOTED_SAT_MAX,
     };
+    #[cfg(feature = "board10")]
+    use crate::game::Minions;
     use crate::game::MinionsState;
     use crate::steps::StepState;
+    #[cfg(feature = "board10")]
+    use crate::tree_save::unhex;
 
     #[test]
     fn follow_giveup_caps_and_drops_sat() {
@@ -19057,6 +19104,20 @@ mod stall_fix_tests {
         assert!(matches!(l.advance(&mut cur_sat, 1.5).unwrap(), Need::Dead));
         assert!(!l.has_sat(), "l.sat must be dropped on FOLLOW_SAT_MAX give-up");
 
+        // 2b) Refuted SAT calls (`fev[3]`) count toward FOLLOW_SAT_MAX too, even when `take_mode == false` (rooted).
+        l.take_mode = false;
+        l.ensure_sat_for_test();
+        assert!(l.has_sat());
+        let mut cur_ref = Cursor::at(0, 0.0);
+        cur_ref.follow = true;
+        cur_ref.fev[3] = FOLLOW_SAT_MAX;
+        assert!(matches!(l.advance(&mut cur_ref, 1.5).unwrap(), Need::Dead));
+        assert!(
+            !l.has_sat(),
+            "l.sat must be dropped on refuted FOLLOW_SAT_MAX give-up in rooted mode"
+        );
+        l.take_mode = true;
+
         // 3) If another cursor still holds VL on this lattice, `l.sat` is kept until it finishes.
         l.ensure_sat_for_test();
         let mut sibling = Cursor::at(0, 0.0);
@@ -19072,6 +19133,35 @@ mod stall_fix_tests {
         l.abandon(&mut sibling);
         l.clear_sat();
         assert!(!l.has_sat());
+    }
+
+    #[test]
+    fn rooted_aborts_cleanly_at_sat_cap_and_drops_sat() {
+        let pos = MinionsState::with_bid(0);
+        let st = StepState::begin(&pos, 31);
+        let mut l = Lattice::new(st).unwrap();
+        let mut r = Rooted::new(0);
+        let rp = RootedParams {
+            n: 32,
+            min_per_kid: 2,
+            inflight: 4,
+            budget: 4000,
+            ..RootedParams::default()
+        };
+        let mut needs = Vec::new();
+        assert!(!l.advance_rooted(&mut r, &rp, &mut needs).unwrap());
+        l.ensure_sat_for_test();
+        assert!(l.has_sat());
+        l.stats.sat_calls = ROOTED_SAT_MAX;
+        needs.clear();
+        assert!(
+            l.advance_rooted(&mut r, &rp, &mut needs).unwrap(),
+            "advance_rooted must terminate cleanly once sat_calls reaches ROOTED_SAT_MAX"
+        );
+        assert!(r.abandoned, "hitting ROOTED_SAT_MAX must mark rooted search abandoned");
+        assert!(!l.has_sat(), "advance_rooted must drop TurnSat on abandon");
+        assert!(needs.is_empty(), "abandoned advance_rooted must emit no pending needs");
+        assert_eq!(l.vl_total(), 0, "abandoned advance_rooted must release all virtual losses");
     }
 
     #[test]
@@ -19114,6 +19204,134 @@ mod stall_fix_tests {
             assert!(l.nodes[sink_unret as usize].st.is_none());
             l.ensure_state(sink_unret);
             assert!(l.nodes[sink_unret as usize].st.is_some());
+        }
+    }
+
+    #[cfg(feature = "board10")]
+    #[test]
+    fn gen516_turn49_rooted_repro() {
+        const HEX: &str = "0000000500000000000000000000030000070000000000000000090b0b08000005030b00090000000505000b000009000b080005050300000a08000800000300000009000b000500040b090b0b00000000000b0b0b0b000000000000010600000b0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000011000700000000000000000000000500f1ff0000efff0100ecff00003100830300000048000020000109084000002001000000200008400230c00024000140000000008c0000000200";
+        let pos = Minions::decode_state(&unhex(HEX).unwrap()).unwrap();
+        let eval = HashLatticeEval;
+
+        // Run on the exact gen 516 turn-49 board with `budget = 80` and aggressive non-zero logits so
+        // `over = true` enters follow mode across `Stage::Moves` (previously triggering spurious SAT calls
+        // due to `NO_MOVE` vs `0` in `agreeing_kid`). Sized so it completes in seconds even without
+        // `STEPS_DP_REALIZE=1` / `STEPS_FATE_DISPROVE=1` in default `cargo test`.
+        let st = StepState::begin(&pos, 49);
+        let mut lat = Lattice::new(st).unwrap();
+        lat.allow_exile = true;
+        lat.quick = true;
+        lat.quick_visited_plain = true;
+        lat.combat_split = true;
+        lat.ply_dedup = true;
+        lat.incremental = true;
+
+        let rp = RootedParams {
+            n: 0,
+            min_per_kid: 1,
+            inflight: 8,
+            budget: 80,
+            skip_forced: true,
+            min_fates: 1,
+            min_moves: 1,
+            min_spawns: 1,
+            cap_moves: 512,
+            cap_spawns: 640,
+            spawn_debias: true,
+            ..RootedParams::default()
+        };
+        let mut r = Rooted::new(0);
+        let mut needs = Vec::new();
+        let t0 = Instant::now();
+        while !lat.advance_rooted(&mut r, &rp, &mut needs).unwrap() {
+            let mut ex_nodes = Vec::new();
+            let mut val_nodes = Vec::new();
+            for nd in needs.drain(..) {
+                match nd {
+                    Need::Expand(n) => ex_nodes.push(n),
+                    Need::Value(n) => val_nodes.push(n),
+                    _ => {}
+                }
+            }
+            if !ex_nodes.is_empty() {
+                let slots_vec: Vec<Vec<(u8, u8)>> =
+                    ex_nodes.iter().map(|&n| lat.request(n).0).collect();
+                let reqs: Vec<ExpandReq<'_>> = ex_nodes
+                    .iter()
+                    .zip(&slots_vec)
+                    .map(|(&n, sl)| ExpandReq {
+                        root: &lat.start,
+                        node: lat.nodes[n as usize].state(),
+                        slots: sl,
+                        trunk: lat.trunk.clone(),
+                    })
+                    .collect();
+                let mut outs = eval.expand(&reqs).unwrap();
+                for (out, sl) in outs.iter_mut().zip(&slots_vec) {
+                    for (lp, &(_, slot)) in out.logits.iter_mut().zip(sl) {
+                        *lp = if slot == 0 { -3.0 } else { 3.0 };
+                    }
+                }
+                for (n, out) in ex_nodes.into_iter().zip(outs) {
+                    lat.feed_expand(n, &out);
+                }
+            }
+            if !val_nodes.is_empty() {
+                let sts: Vec<&StepState> = val_nodes
+                    .iter()
+                    .map(|&n| lat.nodes[n as usize].state())
+                    .collect();
+                let vals = eval.both(&[], &sts).unwrap().1;
+                for (n, v) in val_nodes.into_iter().zip(&vals) {
+                    lat.feed_value(n, v);
+                }
+            }
+        }
+        let dt = t0.elapsed();
+        let mut m = [0.0f64; 28];
+        lat.mem(&mut m);
+        let live_st = lat.nodes.iter().filter(|nd| nd.st.is_some()).count();
+        let mb = (m[0] + m[1] + m[2] + m[6] + m[8] + m[9] + m[10] + m[11] + m[12]) / 1e6;
+        eprintln!(
+            "[turn49_follow_budget80] dt={:.2}s abandoned={} exp={} nodes={} live_st={} evicted={} sat_calls={} sat_refuted={} sinks={} mem={:.1}MB",
+            dt.as_secs_f64(),
+            r.abandoned,
+            r.expansions,
+            lat.nodes.len(),
+            live_st,
+            lat.evicted,
+            lat.stats.sat_calls,
+            lat.stats.sat_refuted,
+            r.sinks.len(),
+            mb
+        );
+        assert!(
+            r.expansions >= rp.budget,
+            "test must cross rp.budget ({}) into follow mode (got exp={})",
+            rp.budget,
+            r.expansions
+        );
+        assert_eq!(
+            lat.stats.sat_calls, 0,
+            "NO_MOVE normalization in agreeing_kid must eliminate spurious Stage::Moves SAT calls"
+        );
+        assert!(
+            lat.nodes.len() <= ROOTED_NODES_MAX + 64,
+            "nodes {} exceeded bounded ROOTED_NODES_MAX {ROOTED_NODES_MAX}",
+            lat.nodes.len()
+        );
+        assert!(
+            !lat.has_sat(),
+            "TurnSat must be cleared on advance_rooted completion"
+        );
+        assert!(r.record.is_some(), "rooted search must emit a T2Record");
+        assert!(!r.sinks.is_empty(), "rooted search must keep found sinks");
+        if evict_level() >= 1 {
+            assert!(
+                lat.evicted > 0,
+                "LATTICE_EVICT>=1 must actively evict StepStates during advance_rooted"
+            );
         }
     }
 }
