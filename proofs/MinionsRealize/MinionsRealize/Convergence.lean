@@ -52,6 +52,36 @@ Necromancer-kill resets).
      `P_0(exile) = 0` or under-budgeted small priors) and training only updates visited actions,
      then EVEN with an exact (`ε = 0`) value+policy universal function approximator, `exile` is
      never visited in ANY generation and `V*(root) - V_k(root) = 1` for all `k : ℕ`.
+
+5. **Prior-floor mixture & fast-focus bound (`priorFloor`)**:
+   - `priorFloor_nonneg`, `priorFloor_sum_eq_one`, `priorFloor_sum_le_one`, `priorFloor_ge`,
+     `priorFloor_preserves_top`: blending any NN prior `P` with uniform weight `η ∈ (0, 1]`
+     preserves strong priors up to factor `1 - η` while enforcing the uniform floor `η / |A|`.
+   - `puct_visits_every_action_priorFloor`: composing with `puct_visits_every_action_unit` proves
+     PUCT with `priorFloor P η A` visits EVERY legal action (even if `P(a) = 0`) within budget
+     `T > 4 * |A|² / (c_puct * η)² + 2 * |A| / η - 1`.
+
+6. **Multi-step trajectory ergodicity, zero perpetual avoidance, & Boltzmann-Q speed advantage**:
+   - `boltzmannProb_pos`, `boltzmannProb_sum_eq_one`, `boltzmannProb_lower_bound`,
+     `boltzmann_near_optimal_vs_worst`: Boltzmann-Q sampling gives near-optimal alternatives
+     probability `≥ exp(-δ / τ) / |A|` (strictly beating uniform `ε`-exploration whenever
+     `ε < exp(-δ / τ)`) while maintaining a strictly positive floor `exp(-Δ / τ) / |A| > 0`
+     even on severely mis-evaluated actions.
+   - `path_hit_prob_ge`, `trajectory_hit_prob_bounds`, `avoidance_prob_le_exp`,
+     `avoidance_prob_tendsto_zero`, `boltzmann_trajectory_zero_avoidance`: any reachable
+     length-`L` trajectory has single-game hit probability `p ≥ ρ^L > 0`, avoidance probability
+     `(1 - p)^M ≤ (1 - ρ^L)^M ≤ exp(-M * ρ^L)`, and `(1 - p)^M → 0` as `M → ∞`.
+
+7. **Off-policy outcome pollution vs. clean Bellman fixed point**:
+   - `Game.mixedBellman_contracting`, `Game.mixedValue`, `Game.mixedValue_bias_bounds`,
+     `Game.mixedValue_ne_optimalValue`, `Game.mixedValue_pointwise_bias`: mixing unmasked
+     exploratory outcomes `V_beh` with weight `w ∈ (0, 1)` produces a `(1 - w) * γ`-contraction
+     whose unique fixed point `V_mix` is permanently biased whenever `V_beh ≠ V*`.
+   - `trapGame_mixedValue_eq` & `trapGame_offpolicy_outcome_pollution`: on `trapGame`, playing
+     `stay` with probability `q > 0` (`V_beh(root) = 1 - q < 1`) permanently biases the mixed
+     fixed point to `V_mix(root) = 1 - w * q < 1 = V*(root)`.
+   - `Game.mixedValue_zero_eq_optimalValue`: masking exploratory outcomes (`w = 0`, clean Bellman
+     target) preserves the exact optimal fixed point `V*` with zero exploration bias.
 -/
 
 namespace Minions.Convergence
@@ -1368,5 +1398,603 @@ theorem starvation_trap_counterexample
     norm_num
   · rw [hopt_root, hpol_zero]
     norm_num
+
+/-! ### 5. Prior-Floor Mixture & Fast-Focus Bound -/
+
+/-- Prior-floor mixture: blends a neural-network prior `P` with the uniform distribution over
+    legal actions `A` with exploration weight `η ∈ [0, 1]`. -/
+noncomputable def priorFloor {Act : Type*} (P : Act → ℝ) (η : ℝ) (A : Finset Act) (a : Act) : ℝ :=
+  (1 - η) * P a + η / (A.card : ℝ)
+
+lemma priorFloor_nonneg {Act : Type*} {P : Act → ℝ} {η : ℝ} {A : Finset Act} {a : Act}
+    (hη0 : 0 ≤ η) (hη1 : η ≤ 1) (hP : 0 ≤ P a) :
+    0 ≤ priorFloor P η A a := by
+  unfold priorFloor
+  have h1 : 0 ≤ (1 - η) * P a := mul_nonneg (by linarith) hP
+  have h2 : 0 ≤ η / (A.card : ℝ) := div_nonneg hη0 (Nat.cast_nonneg _)
+  linarith
+
+lemma priorFloor_sum_eq_one {Act : Type*} {P : Act → ℝ} {η : ℝ} {A : Finset Act}
+    (hA : A.Nonempty) (hP_sum : ∑ a ∈ A, P a = 1) :
+    ∑ a ∈ A, priorFloor P η A a = 1 := by
+  unfold priorFloor
+  rw [Finset.sum_add_distrib, ← Finset.mul_sum, hP_sum, Finset.sum_const, nsmul_eq_mul]
+  have hcard : (A.card : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr hA.card_pos.ne'
+  field_simp [hcard]
+  ring
+
+lemma priorFloor_sum_le_one {Act : Type*} {P : Act → ℝ} {η : ℝ} {A : Finset Act}
+    (hA : A.Nonempty) (hη1 : η ≤ 1) (hP_sum : ∑ a ∈ A, P a ≤ 1) :
+    ∑ a ∈ A, priorFloor P η A a ≤ 1 := by
+  unfold priorFloor
+  rw [Finset.sum_add_distrib, ← Finset.mul_sum, Finset.sum_const, nsmul_eq_mul]
+  have hcard : (A.card : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr hA.card_pos.ne'
+  have h1 : (A.card : ℝ) * (η / (A.card : ℝ)) = η := mul_div_cancel₀ η hcard
+  rw [h1]
+  nlinarith
+
+/-- Uniform worst-case floor: even if the NN assigns `P a = 0`, `priorFloor P η A a ≥ η / |A|`. -/
+lemma priorFloor_ge {Act : Type*} {P : Act → ℝ} {η : ℝ} {A : Finset Act} {a : Act}
+    (hη1 : η ≤ 1) (hP : 0 ≤ P a) :
+    η / (A.card : ℝ) ≤ priorFloor P η A a := by
+  unfold priorFloor
+  have h1 : 0 ≤ (1 - η) * P a := mul_nonneg (by linarith) hP
+  linarith
+
+/-- Fast-focus bound: `priorFloor` preserves strong NN priors up to only the multiplicative
+    factor `1 - η`. -/
+lemma priorFloor_preserves_top {Act : Type*} {P : Act → ℝ} {η : ℝ} {A : Finset Act} {a : Act}
+    (hη0 : 0 ≤ η) :
+    (1 - η) * P a ≤ priorFloor P η A a := by
+  unfold priorFloor
+  have h2 : 0 ≤ η / (A.card : ℝ) := div_nonneg hη0 (Nat.cast_nonneg _)
+  linarith
+
+/-- Theorem 5 (PUCT Full-Support Exploration Under Prior-Floor Mixture):
+    for ANY nonnegative NN prior `P` with `∑_{b ∈ A} P(b) ≤ 1` (even adversarially poisoned
+    with `P(a) = 0`), running PUCT on `[0, 1]`-bounded Q-values with `priorFloor P η A`
+    (`0 < η ≤ 1`) visits EVERY legal action `a ∈ A` within explicit finite budget
+    `T > 4 * |A|² / (c_puct * η)² + 2 * |A| / η - 1`. -/
+theorem puct_visits_every_action_priorFloor {Act : Type*} [DecidableEq Act]
+    {A : Finset Act} {P : Act → ℝ} {Q : ℕ → Act → ℝ} {sel : ℕ → Act}
+    {c_puct η : ℝ} {T : ℕ}
+    (hmem : ∀ t, sel t ∈ A)
+    (hpuct : ∀ t, ∀ x ∈ A,
+      puctScore (Q t x) (priorFloor P η A x) c_puct t (visitCount sel t x) ≤
+      puctScore (Q t (sel t)) (priorFloor P η A (sel t)) c_puct t (visitCount sel t (sel t)))
+    (hc : 0 < c_puct) (hη0 : 0 < η) (hη1 : η ≤ 1)
+    (hP_nonneg : ∀ b ∈ A, 0 ≤ P b)
+    (hP_sum : ∑ b ∈ A, P b ≤ 1)
+    (hQ : ∀ t, ∀ x ∈ A, 0 ≤ Q t x ∧ Q t x ≤ 1)
+    (hT : 4 * (A.card : ℝ) ^ 2 / (c_puct * η) ^ 2 + 2 * (A.card : ℝ) / η - 1 < (T : ℝ)) :
+    ∀ a ∈ A, 1 ≤ visitCount sel T a := by
+  have hA : A.Nonempty := ⟨sel 0, hmem 0⟩
+  have hcard_pos : (0 : ℝ) < (A.card : ℝ) := Nat.cast_pos.mpr hA.card_pos
+  have hp_min : 0 < η / (A.card : ℝ) := div_pos hη0 hcard_pos
+  refine puct_visits_every_action_unit (P := priorFloor P η A) (p_min := η / (A.card : ℝ))
+    hmem hpuct hc hp_min
+    (priorFloor_sum_le_one hA hη1 hP_sum)
+    (fun a ha => priorFloor_ge hη1 (hP_nonneg a ha))
+    hQ ?_
+  have heq :
+      4 / (c_puct * (η / (A.card : ℝ))) ^ 2 + 2 / (η / (A.card : ℝ)) - 1 =
+      4 * (A.card : ℝ) ^ 2 / (c_puct * η) ^ 2 + 2 * (A.card : ℝ) / η - 1 := by
+    field_simp [hc.ne', hη0.ne', hcard_pos.ne']
+  linarith
+
+/-! ### 6. Multi-Step Trajectory Ergodicity, Zero Perpetual Avoidance, & Boltzmann-Q Speed Advantage -/
+
+/-- Boltzmann (softmax) action-selection probability at temperature `τ` over legal actions `A`. -/
+noncomputable def boltzmannProb {Act : Type*} (Q : Act → ℝ) (τ : ℝ) (A : Finset Act) (a : Act) : ℝ :=
+  Real.exp (Q a / τ) / ∑ b ∈ A, Real.exp (Q b / τ)
+
+lemma boltzmannProb_pos {Act : Type*} {Q : Act → ℝ} {τ : ℝ} {A : Finset Act}
+    (hA : A.Nonempty) (a : Act) :
+    0 < boltzmannProb Q τ A a := by
+  unfold boltzmannProb
+  exact div_pos (Real.exp_pos _) (Finset.sum_pos (fun b _ => Real.exp_pos _) hA)
+
+lemma boltzmannProb_le_one {Act : Type*} {Q : Act → ℝ} {τ : ℝ} {A : Finset Act} {a : Act}
+    (ha : a ∈ A) :
+    boltzmannProb Q τ A a ≤ 1 := by
+  unfold boltzmannProb
+  have hsum_pos : 0 < ∑ b ∈ A, Real.exp (Q b / τ) :=
+    Finset.sum_pos (fun b _ => Real.exp_pos _) ⟨a, ha⟩
+  rw [div_le_one hsum_pos]
+  exact Finset.single_le_sum (f := fun b => Real.exp (Q b / τ))
+    (fun b _ => (Real.exp_pos _).le) ha
+
+lemma boltzmannProb_sum_eq_one {Act : Type*} {Q : Act → ℝ} {τ : ℝ} {A : Finset Act}
+    (hA : A.Nonempty) :
+    ∑ a ∈ A, boltzmannProb Q τ A a = 1 := by
+  unfold boltzmannProb
+  rw [← Finset.sum_div]
+  have hsum_pos : 0 < ∑ b ∈ A, Real.exp (Q b / τ) :=
+    Finset.sum_pos (fun b _ => Real.exp_pos _) hA
+  exact div_self hsum_pos.ne'
+
+/-- Theorem 6A (Boltzmann-Q Lower Bound): if `0 < τ` and `∀ b ∈ A, Q b - Q a ≤ δ` (where `δ` is
+    either the action's local suboptimality gap `δ_a` or the global spread `Δ`), then
+    `exp(-δ / τ) / |A| ≤ boltzmannProb Q τ A a`. -/
+theorem boltzmannProb_lower_bound {Act : Type*} {Q : Act → ℝ} {τ δ : ℝ} {A : Finset Act} {a : Act}
+    (hA : A.Nonempty) (hτ : 0 < τ) (hgap : ∀ b ∈ A, Q b - Q a ≤ δ) :
+    Real.exp (-δ / τ) / (A.card : ℝ) ≤ boltzmannProb Q τ A a := by
+  unfold boltzmannProb
+  have hcard_pos : (0 : ℝ) < (A.card : ℝ) := Nat.cast_pos.mpr hA.card_pos
+  have hsum_pos : 0 < ∑ b ∈ A, Real.exp (Q b / τ) :=
+    Finset.sum_pos (fun b _ => Real.exp_pos _) hA
+  have hterm : ∀ b ∈ A, Real.exp (Q b / τ) ≤ Real.exp (Q a / τ) * Real.exp (δ / τ) := by
+    intro b hb
+    rw [← Real.exp_add]
+    apply Real.exp_le_exp.mpr
+    have hle : Q b ≤ Q a + δ := by linarith [hgap b hb]
+    have hdiv : Q b / τ ≤ (Q a + δ) / τ := div_le_div_of_nonneg_right hle hτ.le
+    linarith [add_div (Q a) δ τ]
+  have hsum_le : ∑ b ∈ A, Real.exp (Q b / τ) ≤
+      (A.card : ℝ) * (Real.exp (Q a / τ) * Real.exp (δ / τ)) := by
+    calc
+      ∑ b ∈ A, Real.exp (Q b / τ)
+          ≤ ∑ _b ∈ A, (Real.exp (Q a / τ) * Real.exp (δ / τ)) := Finset.sum_le_sum hterm
+      _ = (A.card : ℝ) * (Real.exp (Q a / τ) * Real.exp (δ / τ)) := by
+            rw [Finset.sum_const, nsmul_eq_mul]
+  rw [div_le_div_iff₀ hcard_pos hsum_pos]
+  have hexp_inv : Real.exp (-δ / τ) * Real.exp (δ / τ) = 1 := by
+    rw [← Real.exp_add]
+    have hzero : -δ / τ + δ / τ = 0 := by ring
+    rw [hzero, Real.exp_zero]
+  have hmul : Real.exp (-δ / τ) * ∑ b ∈ A, Real.exp (Q b / τ) ≤
+      Real.exp (-δ / τ) * ((A.card : ℝ) * (Real.exp (Q a / τ) * Real.exp (δ / τ))) :=
+    mul_le_mul_of_nonneg_left hsum_le (Real.exp_pos _).le
+  have hrhs : Real.exp (-δ / τ) * ((A.card : ℝ) * (Real.exp (Q a / τ) * Real.exp (δ / τ))) =
+      Real.exp (Q a / τ) * (A.card : ℝ) := by
+    calc
+      Real.exp (-δ / τ) * ((A.card : ℝ) * (Real.exp (Q a / τ) * Real.exp (δ / τ)))
+          = (Real.exp (-δ / τ) * Real.exp (δ / τ)) * (Real.exp (Q a / τ) * (A.card : ℝ)) := by ring
+      _ = 1 * (Real.exp (Q a / τ) * (A.card : ℝ)) := by rw [hexp_inv]
+      _ = Real.exp (Q a / τ) * (A.card : ℝ) := one_mul _
+  linarith
+
+/-- Corollary 6A (Boltzmann-Q Near-Optimal Speed Advantage vs. Worst-Case Floor):
+    under temperature `τ > 0` and global Q-spread `Δ`:
+    1. EVERY legal action `c ∈ A` (even severely mis-evaluated with gap `Δ`) retains the strictly
+       positive floor `0 < exp(-Δ / τ) / |A| ≤ boltzmannProb Q τ A c`,
+    2. any near-optimal alternative `a` with local gap `δ` (`∀ b ∈ A, Q b - Q a ≤ δ`) gets
+       probability `≥ exp(-δ / τ) / |A|`, and
+    3. whenever uniform `ε`-exploration has `ε < exp(-δ / τ)`, Boltzmann-Q strictly beats the
+       uniform exploration probability: `ε / |A| < boltzmannProb Q τ A a`. -/
+theorem boltzmann_near_optimal_vs_worst {Act : Type*} {Q : Act → ℝ} {τ δ Δ ε : ℝ}
+    {A : Finset Act} {a : Act}
+    (hA : A.Nonempty) (hτ : 0 < τ)
+    (hΔ : ∀ b ∈ A, ∀ c ∈ A, Q b - Q c ≤ Δ)
+    (hδ : ∀ b ∈ A, Q b - Q a ≤ δ)
+    (hε : ε < Real.exp (-δ / τ)) :
+    (∀ c ∈ A, 0 < Real.exp (-Δ / τ) / (A.card : ℝ) ∧
+      Real.exp (-Δ / τ) / (A.card : ℝ) ≤ boltzmannProb Q τ A c) ∧
+    Real.exp (-δ / τ) / (A.card : ℝ) ≤ boltzmannProb Q τ A a ∧
+    ε / (A.card : ℝ) < boltzmannProb Q τ A a := by
+  have hcard_pos : (0 : ℝ) < (A.card : ℝ) := Nat.cast_pos.mpr hA.card_pos
+  have ha_bound : Real.exp (-δ / τ) / (A.card : ℝ) ≤ boltzmannProb Q τ A a :=
+    boltzmannProb_lower_bound hA hτ hδ
+  refine ⟨fun c hc => ⟨div_pos (Real.exp_pos _) hcard_pos,
+      boltzmannProb_lower_bound hA hτ (fun b hb => hΔ b hb c hc)⟩,
+    ha_bound, ?_⟩
+  have hlt : ε / (A.card : ℝ) < Real.exp (-δ / τ) / (A.card : ℝ) :=
+    div_lt_div_of_pos_right hε hcard_pos
+  linarith
+
+/-- Multi-step path hit probability lower bound: if every step `i : Fin L` along a finite
+    deterministic path has behavior probability `π i ≥ ρ ≥ 0`, then the single-game hit
+    probability satisfies `ρ ^ L ≤ ∏ i : Fin L, π i`. -/
+theorem path_hit_prob_ge {L : ℕ} {π : Fin L → ℝ} {ρ : ℝ}
+    (hρ : 0 ≤ ρ) (hπ : ∀ i : Fin L, ρ ≤ π i) :
+    ρ ^ L ≤ ∏ i : Fin L, π i := by
+  induction L with
+  | zero => simp
+  | succ L ih =>
+    rw [pow_succ, Fin.prod_univ_succ]
+    have hmul := mul_le_mul (hπ 0) (ih (fun i => hπ i.succ))
+      (pow_nonneg hρ L) (le_trans hρ (hπ 0))
+    linarith
+
+lemma fin_prod_le_one {L : ℕ} {π : Fin L → ℝ}
+    (h0 : ∀ i : Fin L, 0 ≤ π i) (h1 : ∀ i : Fin L, π i ≤ 1) :
+    ∏ i : Fin L, π i ≤ 1 := by
+  induction L with
+  | zero => simp
+  | succ L ih =>
+    rw [Fin.prod_univ_succ]
+    have htail : ∏ i : Fin L, π i.succ ≤ 1 := ih (fun i => h0 i.succ) (fun i => h1 i.succ)
+    have htail0 : 0 ≤ ∏ i : Fin L, π i.succ := Finset.prod_nonneg (fun i _ => h0 i.succ)
+    have hmul := mul_le_mul (h1 0) htail htail0 (by norm_num : (0 : ℝ) ≤ 1)
+    linarith
+
+/-- Single-game trajectory hit probability in a deterministic `Game`: along any legal length-`L`
+    path `(s_0, a_0), ..., (s_{L-1}, a_{L-1})`, if behavior policy `π_beh` assigns probability in
+    `[ρ, 1]` (`ρ > 0`) to every legal action at each visited state, then the single-game hit
+    probability satisfies `0 < ρ ^ L ≤ ∏ i, π_beh (s i) (a i) ≤ 1`. -/
+theorem trajectory_hit_prob_bounds {S Act : Type*} (G : Game S Act) {L : ℕ}
+    (s : Fin L → S) (a : Fin L → Act) (π_beh : S → Act → ℝ) {ρ : ℝ}
+    (hρ0 : 0 < ρ)
+    (hlegal : ∀ i : Fin L, a i ∈ G.actions (s i))
+    (hfloor : ∀ i : Fin L, ∀ b ∈ G.actions (s i), ρ ≤ π_beh (s i) b)
+    (hle1 : ∀ i : Fin L, ∀ b ∈ G.actions (s i), π_beh (s i) b ≤ 1) :
+    0 < ρ ^ L ∧
+    ρ ^ L ≤ ∏ i : Fin L, π_beh (s i) (a i) ∧
+    ∏ i : Fin L, π_beh (s i) (a i) ≤ 1 := by
+  refine ⟨pow_pos hρ0 L,
+    path_hit_prob_ge hρ0.le (fun i => hfloor i (a i) (hlegal i)), ?_⟩
+  exact fin_prod_le_one (fun i => le_trans hρ0.le (hfloor i (a i) (hlegal i)))
+    (fun i => hle1 i (a i) (hlegal i))
+
+/-- Theorem 6B (Multi-Game Avoidance Decay Bound):
+    across `M` independent self-play games, the probability `(1 - p)^M` of avoiding a reachable
+    target style/trajectory with single-game hit probability `p ≥ ρ ^ L` (`0 < ρ ≤ 1`, `p ≤ 1`)
+    satisfies `(1 - p) ^ M ≤ (1 - ρ ^ L) ^ M ≤ exp(-M * ρ ^ L)`. -/
+theorem avoidance_prob_le_exp {L M : ℕ} {p ρ : ℝ}
+    (hρ0 : 0 < ρ) (hρ1 : ρ ≤ 1) (hp_ge : ρ ^ L ≤ p) (hp_le : p ≤ 1) :
+    (1 - p) ^ M ≤ (1 - ρ ^ L) ^ M ∧
+    (1 - ρ ^ L) ^ M ≤ Real.exp (-(M : ℝ) * ρ ^ L) := by
+  have h1mp : 0 ≤ 1 - p := by linarith
+  have h1mρ : 0 ≤ 1 - ρ ^ L := by
+    have : ρ ^ L ≤ 1 := pow_le_one₀ hρ0.le hρ1
+    linarith
+  constructor
+  · exact pow_le_pow_left₀ h1mp (by linarith) M
+  · have hexp1 : 1 - ρ ^ L ≤ Real.exp (-(ρ ^ L)) := by
+      have h := Real.add_one_le_exp (-(ρ ^ L))
+      linarith
+    calc
+      (1 - ρ ^ L) ^ M ≤ (Real.exp (-(ρ ^ L))) ^ M := pow_le_pow_left₀ h1mρ hexp1 M
+      _ = Real.exp ((M : ℝ) * (-(ρ ^ L))) := (Real.exp_nat_mul (-(ρ ^ L)) M).symm
+      _ = Real.exp (-(M : ℝ) * ρ ^ L) := by ring_nf
+
+/-- Theorem 6C (Zero Perpetual Avoidance):
+    for any reachable style/trajectory with strictly positive single-game hit probability
+    `0 < p ≤ 1`, the avoidance probability `(1 - p) ^ M` converges to `0` as `M → ∞`. -/
+theorem avoidance_prob_tendsto_zero {p : ℝ} (hp0 : 0 < p) (hp1 : p ≤ 1) :
+    Filter.Tendsto (fun M : ℕ => (1 - p) ^ M) Filter.atTop (nhds 0) :=
+  tendsto_pow_atTop_nhds_zero_of_lt_one (by linarith) (by linarith)
+
+/-- Corollary 6C (End-to-End Boltzmann-Q Trajectory Ergodicity):
+    under Boltzmann-Q behavior selection (`τ > 0`) on a deterministic `Game` with branching factor
+    `|A(s_i)| ≤ K` (`K ≥ 1`) and Q-spread `≤ Δ` (`Δ ≥ 0`), EVERY legal length-`L` trajectory
+    `(s_0, a_0), ..., (s_{L-1}, a_{L-1})` has single-game hit probability `p ≥ ρ ^ L > 0`
+    (`ρ = exp(-Δ / τ) / K`), multi-game avoidance probability `≤ exp(-M * ρ ^ L)`, and zero
+    asymptotic avoidance probability `(1 - p) ^ M → 0` as `M → ∞`. -/
+theorem boltzmann_trajectory_zero_avoidance {S Act : Type*} (G : Game S Act) {L : ℕ}
+    (s : Fin L → S) (a : Fin L → Act) (Q : S → Act → ℝ) {τ Δ : ℝ} {K : ℕ}
+    (hτ : 0 < τ) (hΔ0 : 0 ≤ Δ) (hK : 1 ≤ K)
+    (hlegal : ∀ i : Fin L, a i ∈ G.actions (s i))
+    (hcard : ∀ i : Fin L, (G.actions (s i)).card ≤ K)
+    (hspread : ∀ i : Fin L, ∀ b ∈ G.actions (s i), ∀ c ∈ G.actions (s i),
+      Q (s i) b - Q (s i) c ≤ Δ) :
+    let ρ := Real.exp (-Δ / τ) / (K : ℝ)
+    let p := ∏ i : Fin L, boltzmannProb (Q (s i)) τ (G.actions (s i)) (a i)
+    0 < ρ ∧ ρ ≤ 1 ∧ ρ ^ L ≤ p ∧ p ≤ 1 ∧
+    (∀ M : ℕ, (1 - p) ^ M ≤ Real.exp (-(M : ℝ) * ρ ^ L)) ∧
+    Filter.Tendsto (fun M : ℕ => (1 - p) ^ M) Filter.atTop (nhds 0) := by
+  dsimp only
+  set ρ : ℝ := Real.exp (-Δ / τ) / (K : ℝ)
+  set p : ℝ := ∏ i : Fin L, boltzmannProb (Q (s i)) τ (G.actions (s i)) (a i)
+  have hK_pos : (0 : ℝ) < (K : ℝ) := Nat.cast_pos.mpr (Nat.lt_of_lt_of_le Nat.zero_lt_one hK)
+  have hK_ge1 : (1 : ℝ) ≤ (K : ℝ) := by exact_mod_cast hK
+  have hρ0 : 0 < ρ := div_pos (Real.exp_pos _) hK_pos
+  have hρ1 : ρ ≤ 1 := by
+    have hexp_le1 : Real.exp (-Δ / τ) ≤ 1 := by
+      rw [← Real.exp_zero]
+      apply Real.exp_le_exp.mpr
+      have : 0 ≤ Δ / τ := div_nonneg hΔ0 hτ.le
+      linarith [neg_div τ Δ]
+    rw [div_le_one hK_pos]
+    linarith
+  have hfloor : ∀ i : Fin L, ∀ b ∈ G.actions (s i),
+      ρ ≤ boltzmannProb (Q (s i)) τ (G.actions (s i)) b := by
+    intro i b hb
+    have hcard_pos : (0 : ℝ) < ((G.actions (s i)).card : ℝ) :=
+      Nat.cast_pos.mpr (G.actions_nonempty (s i)).card_pos
+    have hcard_le : ((G.actions (s i)).card : ℝ) ≤ (K : ℝ) := by exact_mod_cast hcard i
+    have hdiv_le : ρ ≤ Real.exp (-Δ / τ) / ((G.actions (s i)).card : ℝ) :=
+      div_le_div_of_nonneg_left (Real.exp_pos _).le hcard_pos hcard_le
+    exact le_trans hdiv_le
+      (boltzmannProb_lower_bound (G.actions_nonempty (s i)) hτ (fun c hc => hspread i c hc b hb))
+  have hbounds := trajectory_hit_prob_bounds G s a
+    (fun st act => boltzmannProb (Q st) τ (G.actions st) act)
+    hρ0 hlegal hfloor (fun i b hb => boltzmannProb_le_one hb)
+  have hp0 : 0 < p := lt_of_lt_of_le hbounds.1 hbounds.2.1
+  refine ⟨hρ0, hρ1, hbounds.2.1, hbounds.2.2, ?_, avoidance_prob_tendsto_zero hp0 hbounds.2.2⟩
+  intro M
+  have hexp := avoidance_prob_le_exp (M := M) hρ0 hρ1 hbounds.2.1 hbounds.2.2
+  exact le_trans hexp.1 hexp.2
+
+/-! ### 7. Off-Policy Outcome Pollution vs. Clean Bellman Fixed Point -/
+
+namespace Game
+
+variable {S Act : Type*} (G : Game S Act)
+
+/-- Mixed outcome + Bellman operator `T_mix w V_beh V s = (1 - w) * T V(s) + w * V_beh(s)`,
+    modeling value training that blends clean minimax Bellman backups with unmasked exploratory
+    behavior-policy game outcomes `V_beh = V^{π_beh}` at mixing weight `w ∈ [0, 1)`. -/
+def mixedBellman (w : ℝ) (V_beh : S → ℝ) (V : S → ℝ) (s : S) : ℝ :=
+  (1 - w) * G.bellman V s + w * V_beh s
+
+/-- Pointwise `(1 - w) * γ`-contraction of `G.mixedBellman w V_beh`. -/
+theorem mixedBellman_contraction_pointwise (w : ℝ) (V_beh : S → ℝ) (hw1 : w ≤ 1)
+    {U V : S → ℝ} {B : ℝ} (hUV : ∀ s, |U s - V s| ≤ B) :
+    ∀ s, |G.mixedBellman w V_beh U s - G.mixedBellman w V_beh V s| ≤ ((1 - w) * G.γ) * B := by
+  intro s
+  unfold mixedBellman
+  have hsub :
+      ((1 - w) * G.bellman U s + w * V_beh s) - ((1 - w) * G.bellman V s + w * V_beh s) =
+      (1 - w) * (G.bellman U s - G.bellman V s) := by ring
+  rw [hsub, abs_mul, abs_of_nonneg (by linarith)]
+  have hbell := G.bellman_contraction_pointwise hUV s
+  have hmul := mul_le_mul_of_nonneg_left hbell (by linarith : 0 ≤ 1 - w)
+  linarith
+
+section FiniteStateMixed
+
+variable [Fintype S]
+
+/-- Theorem 7A (Contraction of the Mixed Outcome + Bellman Operator):
+    for `0 ≤ w < 1` and `γ < 1`, `G.mixedBellman w V_beh` is a `((1 - w) * γ)`-contraction in
+    sup-norm on `S → ℝ`. -/
+theorem mixedBellman_contracting (w : ℝ) (V_beh : S → ℝ)
+    (hw0 : 0 ≤ w) (hw1 : w < 1) (hγ1 : G.γ < 1) :
+    ContractingWith ⟨(1 - w) * G.γ, mul_nonneg (by linarith) G.γ_nonneg⟩
+      (G.mixedBellman w V_beh) := by
+  have hk_lt : (1 - w) * G.γ < 1 := by nlinarith [G.γ_nonneg]
+  refine ⟨by exact_mod_cast hk_lt, ?_⟩
+  refine LipschitzWith.of_dist_le_mul fun U V => ?_
+  rw [dist_eq_norm, dist_eq_norm]
+  change ‖G.mixedBellman w V_beh U - G.mixedBellman w V_beh V‖ ≤ ((1 - w) * G.γ) * ‖U - V‖
+  have hnonneg : 0 ≤ ((1 - w) * G.γ) * ‖U - V‖ :=
+    mul_nonneg (mul_nonneg (by linarith) G.γ_nonneg) (norm_nonneg _)
+  rw [pi_norm_le_iff_of_nonneg hnonneg]
+  intro s
+  have hbound : ∀ x, |U x - V x| ≤ ‖U - V‖ := fun x => by
+    simpa [Real.norm_eq_abs] using norm_le_pi_norm (U - V) x
+  simpa [Real.norm_eq_abs] using G.mixedBellman_contraction_pointwise w V_beh hw1.le hbound s
+
+/-- Unique fixed point `V_mix` of the mixed outcome + Bellman operator `T_mix`. -/
+noncomputable def mixedValue (w : ℝ) (V_beh : S → ℝ)
+    (hw0 : 0 ≤ w) (hw1 : w < 1) (hγ1 : G.γ < 1) : S → ℝ :=
+  (G.mixedBellman_contracting w V_beh hw0 hw1 hγ1).fixedPoint (G.mixedBellman w V_beh)
+
+theorem mixedValue_isFixedPt (w : ℝ) (V_beh : S → ℝ)
+    (hw0 : 0 ≤ w) (hw1 : w < 1) (hγ1 : G.γ < 1) :
+    G.mixedBellman w V_beh (G.mixedValue w V_beh hw0 hw1 hγ1) =
+      G.mixedValue w V_beh hw0 hw1 hγ1 :=
+  (G.mixedBellman_contracting w V_beh hw0 hw1 hγ1).fixedPoint_isFixedPt
+
+theorem mixedValue_unique (w : ℝ) (V_beh : S → ℝ)
+    (hw0 : 0 ≤ w) (hw1 : w < 1) (hγ1 : G.γ < 1)
+    {V : S → ℝ} (hV : G.mixedBellman w V_beh V = V) :
+    V = G.mixedValue w V_beh hw0 hw1 hγ1 :=
+  (G.mixedBellman_contracting w V_beh hw0 hw1 hγ1).fixedPoint_unique hV
+
+/-- Theorem 7B (Clean Bellman-Only Fallback Has Zero Exploration Bias):
+    masking exploratory game outcomes (`w = 0`) recovers the exact optimal minimax value
+    function `V*` for ANY exploratory behavior value `V_beh`. -/
+theorem mixedValue_zero_eq_optimalValue (V_beh : S → ℝ) (hγ1 : G.γ < 1) :
+    G.mixedValue 0 V_beh le_rfl zero_lt_one hγ1 = G.optimalValue hγ1 := by
+  symm
+  apply G.mixedValue_unique 0 V_beh le_rfl zero_lt_one hγ1
+  funext s
+  have hfix := congrFun (G.optimalValue_isFixedPt hγ1) s
+  simp [mixedBellman, hfix]
+
+/-- Theorem 7C (Two-Sided General Off-Policy Bias Characterization):
+    for ANY discounted zero-sum game `G` (`γ < 1`), ANY behavior value `V_beh`, and ANY mixing
+    weight `0 ≤ w < 1`, the fixed point `V_mix` satisfies
+    `w / (1 + (1 - w) * γ) * ‖V_beh - V*‖ ≤ ‖V_mix - V*‖ ≤ w / (1 - (1 - w) * γ) * ‖V_beh - V*‖`. -/
+theorem mixedValue_bias_bounds (w : ℝ) (V_beh : S → ℝ)
+    (hw0 : 0 ≤ w) (hw1 : w < 1) (hγ1 : G.γ < 1) :
+    w / (1 + (1 - w) * G.γ) * ‖V_beh - G.optimalValue hγ1‖ ≤
+      ‖G.mixedValue w V_beh hw0 hw1 hγ1 - G.optimalValue hγ1‖ ∧
+    ‖G.mixedValue w V_beh hw0 hw1 hγ1 - G.optimalValue hγ1‖ ≤
+      w / (1 - (1 - w) * G.γ) * ‖V_beh - G.optimalValue hγ1‖ := by
+  set Vmix := G.mixedValue w V_beh hw0 hw1 hγ1
+  set Vstar := G.optimalValue hγ1
+  have h1mw : 0 ≤ 1 - w := by linarith
+  have hk_nonneg : 0 ≤ (1 - w) * G.γ := mul_nonneg h1mw G.γ_nonneg
+  have hk_lt1 : (1 - w) * G.γ < 1 := by nlinarith [G.γ_nonneg]
+  have hden_pos1 : 0 < 1 + (1 - w) * G.γ := by linarith
+  have hden_pos2 : 0 < 1 - (1 - w) * G.γ := by linarith
+  have hident : ∀ s,
+      Vmix s - Vstar s =
+      (1 - w) * (G.bellman Vmix s - G.bellman Vstar s) + w * (V_beh s - Vstar s) := by
+    intro s
+    have hm : Vmix s = (1 - w) * G.bellman Vmix s + w * V_beh s :=
+      (congrFun (G.mixedValue_isFixedPt w V_beh hw0 hw1 hγ1) s).symm
+    have hs : G.bellman Vstar s = Vstar s := congrFun (G.optimalValue_isFixedPt hγ1) s
+    rw [hm, hs]
+    ring
+  have hdiff_bound : ∀ x, |Vmix x - Vstar x| ≤ ‖Vmix - Vstar‖ := fun x => by
+    simpa [Real.norm_eq_abs] using norm_le_pi_norm (Vmix - Vstar) x
+  have hbell_bound : ∀ s, |G.bellman Vmix s - G.bellman Vstar s| ≤ G.γ * ‖Vmix - Vstar‖ :=
+    fun s => G.bellman_contraction_pointwise hdiff_bound s
+  constructor
+  · by_cases hw : w = 0
+    · rw [hw, zero_div, zero_mul]
+      exact norm_nonneg _
+    · have hw_pos : 0 < w := lt_of_le_of_ne hw0 (Ne.symm hw)
+      have hbeh_le : ‖V_beh - Vstar‖ ≤ ((1 + (1 - w) * G.γ) / w) * ‖Vmix - Vstar‖ := by
+        have hnonneg : 0 ≤ ((1 + (1 - w) * G.γ) / w) * ‖Vmix - Vstar‖ :=
+          mul_nonneg (div_nonneg hden_pos1.le hw_pos.le) (norm_nonneg _)
+        rw [pi_norm_le_iff_of_nonneg hnonneg]
+        intro s
+        have hrew : w * (V_beh s - Vstar s) =
+            (Vmix s - Vstar s) - (1 - w) * (G.bellman Vmix s - G.bellman Vstar s) := by
+          linarith [hident s]
+        have habs : w * |V_beh s - Vstar s| ≤ (1 + (1 - w) * G.γ) * ‖Vmix - Vstar‖ := by
+          calc
+            w * |V_beh s - Vstar s| = |w * (V_beh s - Vstar s)| := by
+              rw [abs_mul, abs_of_nonneg hw0]
+            _ = |(Vmix s - Vstar s) - (1 - w) * (G.bellman Vmix s - G.bellman Vstar s)| := by
+              rw [hrew]
+            _ ≤ |Vmix s - Vstar s| + |(1 - w) * (G.bellman Vmix s - G.bellman Vstar s)| :=
+              abs_sub _ _
+            _ = |Vmix s - Vstar s| + (1 - w) * |G.bellman Vmix s - G.bellman Vstar s| := by
+              rw [abs_mul, abs_of_nonneg h1mw]
+            _ ≤ ‖Vmix - Vstar‖ + (1 - w) * (G.γ * ‖Vmix - Vstar‖) := by
+              have := mul_le_mul_of_nonneg_left (hbell_bound s) h1mw
+              linarith [hdiff_bound s]
+            _ = (1 + (1 - w) * G.γ) * ‖Vmix - Vstar‖ := by ring
+        change |V_beh s - Vstar s| ≤ ((1 + (1 - w) * G.γ) / w) * ‖Vmix - Vstar‖
+        rw [div_mul_eq_mul_div, le_div_iff₀ hw_pos]
+        linarith
+      have hmul := mul_le_mul_of_nonneg_left hbeh_le (div_nonneg hw0 hden_pos1.le)
+      have hcancel : w / (1 + (1 - w) * G.γ) * (((1 + (1 - w) * G.γ) / w) * ‖Vmix - Vstar‖) =
+          ‖Vmix - Vstar‖ := by
+        field_simp [hw_pos.ne', hden_pos1.ne']
+      linarith
+  · have hnorm_le : ‖Vmix - Vstar‖ ≤ ((1 - w) * G.γ) * ‖Vmix - Vstar‖ + w * ‖V_beh - Vstar‖ := by
+      have hnonneg : 0 ≤ ((1 - w) * G.γ) * ‖Vmix - Vstar‖ + w * ‖V_beh - Vstar‖ :=
+        add_nonneg (mul_nonneg hk_nonneg (norm_nonneg _)) (mul_nonneg hw0 (norm_nonneg _))
+      rw [pi_norm_le_iff_of_nonneg hnonneg]
+      intro s
+      have hbeh_s : |V_beh s - Vstar s| ≤ ‖V_beh - Vstar‖ := by
+        simpa [Real.norm_eq_abs] using norm_le_pi_norm (V_beh - Vstar) s
+      change |Vmix s - Vstar s| ≤ ((1 - w) * G.γ) * ‖Vmix - Vstar‖ + w * ‖V_beh - Vstar‖
+      calc
+        |Vmix s - Vstar s|
+            = |(1 - w) * (G.bellman Vmix s - G.bellman Vstar s) + w * (V_beh s - Vstar s)| := by
+              rw [hident s]
+        _ ≤ |(1 - w) * (G.bellman Vmix s - G.bellman Vstar s)| + |w * (V_beh s - Vstar s)| :=
+              abs_add_le _ _
+        _ = (1 - w) * |G.bellman Vmix s - G.bellman Vstar s| + w * |V_beh s - Vstar s| := by
+              rw [abs_mul, abs_of_nonneg h1mw, abs_mul, abs_of_nonneg hw0]
+        _ ≤ (1 - w) * (G.γ * ‖Vmix - Vstar‖) + w * ‖V_beh - Vstar‖ := by
+              have h1 := mul_le_mul_of_nonneg_left (hbell_bound s) h1mw
+              have h2 := mul_le_mul_of_nonneg_left hbeh_s hw0
+              linarith
+        _ = ((1 - w) * G.γ) * ‖Vmix - Vstar‖ + w * ‖V_beh - Vstar‖ := by ring
+    have hrearr : (1 - (1 - w) * G.γ) * ‖Vmix - Vstar‖ ≤ w * ‖V_beh - Vstar‖ := by linarith
+    rw [div_mul_eq_mul_div, le_div_iff₀ hden_pos2]
+    linarith
+
+/-- Corollary 7C (Permanent Off-Policy Pollution Whenever `w > 0` and `V_beh ≠ V*`):
+    mixing any suboptimal exploratory behavior value `V_beh ≠ V*` with any positive weight
+    `0 < w < 1` strictly moves the unique fixed point away from `V*`. -/
+theorem mixedValue_ne_optimalValue (w : ℝ) (V_beh : S → ℝ)
+    (hw0 : 0 < w) (hw1 : w < 1) (hγ1 : G.γ < 1)
+    (hneq : V_beh ≠ G.optimalValue hγ1) :
+    G.mixedValue w V_beh hw0.le hw1 hγ1 ≠ G.optimalValue hγ1 := by
+  intro heq
+  have hlb := (G.mixedValue_bias_bounds w V_beh hw0.le hw1 hγ1).1
+  rw [heq, sub_self, norm_zero] at hlb
+  have hden : 0 < 1 + (1 - w) * G.γ := by nlinarith [G.γ_nonneg]
+  have hcoef : 0 < w / (1 + (1 - w) * G.γ) := div_pos hw0 hden
+  have hnorm_pos : 0 < ‖V_beh - G.optimalValue hγ1‖ := norm_sub_pos_iff.mpr hneq
+  have hprod_pos : 0 < w / (1 + (1 - w) * G.γ) * ‖V_beh - G.optimalValue hγ1‖ :=
+    mul_pos hcoef hnorm_pos
+  linarith
+
+/-- Pointwise off-policy bias identity: at any state `s` where `T V_mix(s) = V*(s)`, the mixed
+    fixed point incurs exact bias `V*(s) - V_mix(s) = w * (V*(s) - V_beh(s))`. -/
+theorem mixedValue_pointwise_bias (w : ℝ) (V_beh : S → ℝ)
+    (hw0 : 0 ≤ w) (hw1 : w < 1) (hγ1 : G.γ < 1) (s : S)
+    (hbell : G.bellman (G.mixedValue w V_beh hw0 hw1 hγ1) s = G.optimalValue hγ1 s) :
+    G.optimalValue hγ1 s - G.mixedValue w V_beh hw0 hw1 hγ1 s =
+      w * (G.optimalValue hγ1 s - V_beh s) := by
+  have hm : G.mixedValue w V_beh hw0 hw1 hγ1 s =
+      (1 - w) * G.bellman (G.mixedValue w V_beh hw0 hw1 hγ1) s + w * V_beh s :=
+    (congrFun (G.mixedValue_isFixedPt w V_beh hw0 hw1 hγ1) s).symm
+  rw [hm, hbell]
+  ring
+
+end FiniteStateMixed
+
+end Game
+
+/-- Exploratory behavior-policy value on `trapGame` when `π_beh` plays suboptimal `stay` with
+    probability `q` and optimal `exile` with probability `1 - q`:
+    `V_beh(root) = 1 - q`, `V_beh(done) = 0`. -/
+def trapBehValue (q : ℝ) : TrapState → ℝ
+  | TrapState.root => 1 - q
+  | TrapState.done => 0
+
+/-- Exact fixed point of the mixed outcome + Bellman operator on `trapGame`:
+    `V_mix(root) = 1 - w * q`, `V_mix(done) = 0`. -/
+def trapMixedValue (w q : ℝ) : TrapState → ℝ
+  | TrapState.root => 1 - w * q
+  | TrapState.done => 0
+
+lemma trapGame_mixedValue_eq (γ w q : ℝ) (hγ : 0 ≤ γ) (hγ1 : γ < 1)
+    (hw0 : 0 ≤ w) (hw1 : w < 1) :
+    (trapGame γ hγ).mixedValue w (trapBehValue q) hw0 hw1 hγ1 = trapMixedValue w q := by
+  symm
+  apply (trapGame γ hγ).mixedValue_unique w (trapBehValue q) hw0 hw1 hγ1
+  funext s
+  cases s with
+  | root =>
+    have hbell : (trapGame γ hγ).bellman (trapMixedValue w q) TrapState.root = 1 := by
+      unfold Game.bellman Game.qValue trapGame trapMixedValue
+      apply le_antisymm
+      · refine Finset.sup'_le _ _ fun a _ => ?_
+        cases a <;> simp [edgeSign]
+      · have hmem : TrapAct.exile ∈ (Finset.univ : Finset TrapAct) := Finset.mem_univ _
+        have hle := Finset.le_sup' (f := fun a =>
+          (match TrapState.root, a with | TrapState.root, TrapAct.exile => (1 : ℝ) | _, _ => 0) +
+          γ * edgeSign false 0) hmem
+        have h1 : (1 : ℝ) =
+            (match TrapState.root, TrapAct.exile with
+              | TrapState.root, TrapAct.exile => (1 : ℝ) | _, _ => 0) +
+            γ * edgeSign false 0 := by simp [edgeSign]
+        exact h1.le.trans hle
+    unfold Game.mixedBellman
+    rw [hbell]
+    simp [trapBehValue, trapMixedValue]
+    ring
+  | done =>
+    have hbell : (trapGame γ hγ).bellman (trapMixedValue w q) TrapState.done = 0 := by
+      unfold Game.bellman Game.qValue trapGame trapMixedValue
+      apply le_antisymm
+      · refine Finset.sup'_le _ _ fun a _ => ?_
+        cases a <;> simp [edgeSign]
+      · have hmem : TrapAct.stay ∈ (Finset.univ : Finset TrapAct) := Finset.mem_univ _
+        have hle := Finset.le_sup' (f := fun a =>
+          (match TrapState.done, a with | TrapState.root, TrapAct.exile => (1 : ℝ) | _, _ => 0) +
+          γ * edgeSign false 0) hmem
+        have h0 : (0 : ℝ) =
+            (match TrapState.done, TrapAct.stay with
+              | TrapState.root, TrapAct.exile => (1 : ℝ) | _, _ => 0) +
+            γ * edgeSign false 0 := by simp [edgeSign]
+        exact h0.le.trans hle
+    unfold Game.mixedBellman
+    rw [hbell]
+    simp [trapBehValue, trapMixedValue]
+
+/-- Theorem 7D (Concrete Off-Policy Outcome Pollution on `trapGame` vs. Clean Bellman Masking):
+    on `trapGame`, suppose exploratory self-play plays suboptimal `stay` with probability `q > 0`,
+    giving `V_beh(root) = 1 - q < 1 = V*(root)`. Then:
+    1. Training with unmasked exploratory outcomes at ANY positive mixing weight `0 < w < 1`
+       converges to `V_mix(root) = 1 - w * q < 1 = V*(root)` (permanent bias `w * q > 0`), while
+    2. Masking exploratory outcomes (`w = 0`, clean Bellman-only fallback) preserves the exact
+       optimal value `V_clean(root) = 1 = V*(root)` with zero bias. -/
+theorem trapGame_offpolicy_outcome_pollution (γ w q : ℝ)
+    (hγ : 0 ≤ γ) (hγ1 : γ < 1) (hw0 : 0 < w) (hw1 : w < 1) (hq : 0 < q) :
+    trapBehValue q TrapState.root < (trapGame γ hγ).optimalValue hγ1 TrapState.root ∧
+    (trapGame γ hγ).mixedValue w (trapBehValue q) hw0.le hw1 hγ1 TrapState.root = 1 - w * q ∧
+    (trapGame γ hγ).mixedValue w (trapBehValue q) hw0.le hw1 hγ1 TrapState.root <
+      (trapGame γ hγ).optimalValue hγ1 TrapState.root ∧
+    (trapGame γ hγ).optimalValue hγ1 TrapState.root -
+      (trapGame γ hγ).mixedValue w (trapBehValue q) hw0.le hw1 hγ1 TrapState.root = w * q ∧
+    (trapGame γ hγ).mixedValue 0 (trapBehValue q) le_rfl zero_lt_one hγ1 TrapState.root =
+      (trapGame γ hγ).optimalValue hγ1 TrapState.root := by
+  have hopt : (trapGame γ hγ).optimalValue hγ1 TrapState.root = 1 := by
+    rw [trapGame_optimalValue_eq γ hγ hγ1]; rfl
+  have hmix : (trapGame γ hγ).mixedValue w (trapBehValue q) hw0.le hw1 hγ1 TrapState.root =
+      1 - w * q := by
+    rw [trapGame_mixedValue_eq γ w q hγ hγ1 hw0.le hw1]; rfl
+  have hclean : (trapGame γ hγ).mixedValue 0 (trapBehValue q) le_rfl zero_lt_one hγ1 TrapState.root =
+      (trapGame γ hγ).optimalValue hγ1 TrapState.root :=
+    congrFun ((trapGame γ hγ).mixedValue_zero_eq_optimalValue (trapBehValue q) hγ1) TrapState.root
+  have hwq : 0 < w * q := mul_pos hw0 hq
+  refine ⟨?_, hmix, ?_, ?_, hclean⟩
+  · simp only [trapBehValue, hopt]; linarith
+  · rw [hmix, hopt]; linarith
+  · rw [hmix, hopt]; ring
 
 end Minions.Convergence
