@@ -60,8 +60,8 @@ use serde_json::{from_slice, json, to_vec, Value};
 
 use crate::bitboard::Bb;
 use crate::game::{
-    Minions, MinionsState, BID_MAX, BID_MIN, LEGACY_STATE_BYTES, MAX_TURNS, STATE_BYTES,
-    STATE_BYTES_V2, STATE_BYTES_V3,
+    match_equity_even, match_equity_slope, Minions, MinionsState, BID_MAX, BID_MIN,
+    LEGACY_STATE_BYTES, MAX_TURNS, STATE_BYTES, STATE_BYTES_V2, STATE_BYTES_V3,
 };
 use crate::lattice::{
     keep_sink_trunks, necro_kill, noisy_pick, ExpandReq, Key, Kind, KthMode, Lattice, LatticeEval,
@@ -5780,6 +5780,8 @@ impl Worker<'_> {
             return Ok(Next::Replace(self.fresh()?));
         }
         let root = &t1.nodes[0];
+        let eq_slope =
+            match_equity_slope(root.state.base.scores, root.state.base.points_to_win);
         let played = u32::from(played_turns(self.cfg, &root.state.base));
         let root_decided_ok = decided_turn_ok(&root.state.base, self.cfg.decided_min_turn);
         let (eff_temp1, eff_dir1_frac) = effective_temp1_dir1(self.cfg, played);
@@ -5795,7 +5797,11 @@ impl Worker<'_> {
             self.c.explore_tail_picks.fetch_add(1, Relaxed);
             let (cands, qs) = root_children_qs(t1);
             if self.cfg.traj_eps_temp > 0.0 {
-                cands[pick_boltzmann_q(&qs, self.cfg.traj_eps_temp, &mut self.rng)]
+                cands[pick_boltzmann_q(
+                    &qs,
+                    self.cfg.traj_eps_temp * eq_slope,
+                    &mut self.rng,
+                )]
             } else {
                 cands[self.rng.gen_range(0..cands.len())]
             }
@@ -5807,7 +5813,7 @@ impl Worker<'_> {
                 self.cfg.root_q_temp_min,
                 self.cfg.root_q_decay,
                 played,
-            );
+            ) * eq_slope;
             let (cands, qs) = root_children_qs(t1);
             cands[pick_boltzmann_q(&qs, tau, &mut self.rng)]
         } else if decided_stopped {
@@ -5880,7 +5886,8 @@ impl Worker<'_> {
                         };
                         q_best.is_finite()
                             && q_picked.is_finite()
-                            && (q_best - q_picked) > f64::from(self.cfg.mask_explore_dq)
+                            && (q_best - q_picked)
+                                > f64::from(self.cfg.mask_explore_dq) * eq_slope
                     }
                 }
             }
@@ -6945,19 +6952,25 @@ fn t1_quota_progress(cfg: &GenConfig, c: &GenCounters) -> u64 {
     }
 }
 
-/// Return `true` when root `t1.nodes[0]` is decisively won/lost (`|root_q - 0.5| >= margin`)
-/// AND the visited root children have flat top-quarter Q spread (`q_best - q_p75 <= spread`).
+/// Return `true` when root `t1.nodes[0]` is decisively won/lost
+/// (`|root_q - even_q| >= margin * eq_slope`, where `even_q = match_equity_even` and
+/// `eq_slope = match_equity_slope` so thresholds stay scale-invariant across 1-pt / multi-point)
+/// AND the visited root children have flat top-quarter Q spread (`q_best - q_p75 <= spread * eq_slope`).
 ///
 /// When `min_child_visits > 0`, restricts the spread check to verified children with
 /// `done_n >= min_child_visits` and requires at least 2 verified children when multiple
 /// root children exist (keeping a verified 1-child root eligible for decided stop).
 /// When `min_child_visits == 0`, preserves legacy behavior across all visited children.
 fn is_decided_turn(t1: &Tier1, margin: f32, spread: f32, min_child_visits: u32) -> bool {
+    let root = &t1.nodes[0];
+    let scores = root.state.base.scores;
+    let ptw = root.state.base.points_to_win;
+    let even_q = match_equity_even(scores, ptw);
+    let eq_slope = match_equity_slope(scores, ptw);
     let root_q = t1.root_value();
-    if !root_q.is_finite() || (root_q - 0.5).abs() < f64::from(margin) {
+    if !root_q.is_finite() || (root_q - even_q).abs() < f64::from(margin) * eq_slope {
         return false;
     }
-    let root = &t1.nodes[0];
     if root.children.is_empty() {
         return false;
     }
@@ -6978,13 +6991,14 @@ fn is_decided_turn(t1: &Tier1, margin: f32, spread: f32, min_child_visits: u32) 
         return false;
     }
     if qs.len() == 1 {
-        return (min_child_visits == 0 || root.children.len() == 1) && 0.0 <= f64::from(spread);
+        return (min_child_visits == 0 || root.children.len() == 1)
+            && 0.0 <= f64::from(spread) * eq_slope;
     }
     qs.sort_by(|a, b| a.total_cmp(b));
     let q_best = qs[qs.len() - 1];
     let p75_idx = ((qs.len() - 1) * 3) / 4;
     let q_p75 = qs[p75_idx];
-    (q_best - q_p75) <= f64::from(spread)
+    (q_best - q_p75) <= f64::from(spread) * eq_slope
 }
 
 /// Classify whether request `r` for `tasks[ti]` needs a tier-1 GPU pass and should be held by
@@ -14034,6 +14048,147 @@ mod tests {
             run_trials(true, 1.0, 20),
             20,
             "decided_rooted_prob=1.0 must queue every decided turn"
+        );
+    }
+
+    #[test]
+    fn is_decided_turn_mp_even_board_not_decided() {
+        let mut rng = ChaCha8Rng::seed_from_u64(9123);
+        let base = random_opening(8, 1.0884, &mut rng).0;
+
+        let set_qs = |t: &mut Tier1, root_q: f64, root_qs: &[f64]| {
+            t.nodes[0].pm = Some(root_q);
+            t.nodes[0].children.truncate(root_qs.len());
+            let kids = t.nodes[0].children.clone();
+            for (&c, &rq) in kids.iter().zip(root_qs.iter()) {
+                let cn = &mut t.nodes[c as usize];
+                cn.n = 4;
+                cn.inflight = 0;
+                cn.short = 0.0;
+                cn.pm = Some(if cn.same_side { rq } else { 1.0 - rq });
+            }
+        };
+
+        // 1. 2-pt (1-0) in mover's canonical POV: even_q = 0.75, eq_slope = 0.50.
+        let mut pos_2pt = base.clone().with_points_to_win(2);
+        pos_2pt.scores = if pos_2pt.side == 0 { [1, 0] } else { [0, 1] };
+        let mut t2 = Tier1::new(StepState::begin(&pos_2pt, 31), T1Params::default());
+        assert_eq!(t2.nodes[0].state.base.scores, [1, 0]);
+        t2.run(&HashLatticeEval, 16).unwrap();
+        assert!(t2.nodes[0].children.len() >= 4);
+
+        // Even board (root_q = 0.75) MUST NOT trigger decided stop even though |0.75 - 0.5| >= 0.23!
+        set_qs(&mut t2, 0.75, &[0.749, 0.750, 0.751, 0.752]);
+        assert!(
+            !is_decided_turn(&t2, 0.23, 0.02, 0),
+            "2-pt (1-0) even board at root_q=0.75 must NOT be marked decided"
+        );
+
+        // Winning board (V_board = 0.80 -> root_q = 0.90) with flat spread (<= 0.02 * 0.5 = 0.01): decided!
+        set_qs(&mut t2, 0.90, &[0.896, 0.898, 0.900, 0.904]);
+        assert!(
+            is_decided_turn(&t2, 0.23, 0.02, 0),
+            "2-pt (1-0) V_board=0.80 (root_q=0.90) with flat spread must be marked decided"
+        );
+
+        // Same root_q=0.90 but spread 0.015 (> 0.02 * 0.5 = 0.01, though < 0.02): NOT decided!
+        set_qs(&mut t2, 0.90, &[0.880, 0.885, 0.885, 0.900]);
+        assert!(
+            !is_decided_turn(&t2, 0.23, 0.02, 0),
+            "2-pt (1-0) spread 0.015 exceeds scaled spread 0.02 * 0.5 = 0.01"
+        );
+
+        // Decisively losing board while up 1-0 (V_board = 0.20 -> root_q = 0.60): decided!
+        set_qs(&mut t2, 0.60, &[0.596, 0.598, 0.600, 0.603]);
+        assert!(
+            is_decided_turn(&t2, 0.23, 0.02, 0),
+            "2-pt (1-0) V_board=0.20 (root_q=0.60) with flat spread must be marked decided"
+        );
+
+        // 2. 3-pt (2-0) in mover's canonical POV: even_q = 0.875, eq_slope = 0.25.
+        let mut pos_3pt = base.clone().with_points_to_win(3);
+        pos_3pt.scores = if pos_3pt.side == 0 { [2, 0] } else { [0, 2] };
+        let mut t3 = Tier1::new(StepState::begin(&pos_3pt, 32), T1Params::default());
+        assert_eq!(t3.nodes[0].state.base.scores, [2, 0]);
+        t3.run(&HashLatticeEval, 16).unwrap();
+        assert!(t3.nodes[0].children.len() >= 4);
+
+        set_qs(&mut t3, 0.875, &[0.874, 0.875, 0.875, 0.876]);
+        assert!(
+            !is_decided_turn(&t3, 0.23, 0.02, 0),
+            "3-pt (2-0) even board at root_q=0.875 must NOT be marked decided"
+        );
+        // V_board = 0.80 -> root_q = 0.95 (|0.95 - 0.875| = 0.075 >= 0.23 * 0.25 = 0.0575), spread 0.002 <= 0.005.
+        set_qs(&mut t3, 0.95, &[0.948, 0.949, 0.950, 0.951]);
+        assert!(
+            is_decided_turn(&t3, 0.23, 0.02, 0),
+            "3-pt (2-0) V_board=0.80 (root_q=0.95) with flat spread must be marked decided"
+        );
+
+        // 3. `mask_explore_dq` scales by `eq_slope = 0.5` on 2-pt (1-0):
+        //    cfg.mask_explore_dq = 0.06 -> effective threshold = 0.03 in match equity.
+        let dir = tempdir().unwrap();
+        let t1_dir = dir.path().join("t1");
+        let t2_dir = dir.path().join("t2");
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
+
+        let mut cfg = base_cfg(dir.path().to_path_buf());
+        cfg.lview = true;
+        cfg.t1_final = false;
+        cfg.temp1 = 0.0;
+        cfg.dir1_frac = 0.0;
+        cfg.mask_explore_dq = 0.06;
+        cfg.rooted_frac = 0.0;
+        cfg.chunk_records = 10_000;
+
+        let make_2pt_turn = |salt: u64, c0_q: f64, c1_q: f64| -> Tier1 {
+            let mut pos = MinionsState::with_bid(0).with_points_to_win(2);
+            pos.scores = [1, 0];
+            let mut t1 = Tier1::new(StepState::begin(&pos, salt), cfg.t1.clone());
+            t1.run(&HashLatticeEval, 20).unwrap();
+            let non_term: Vec<u32> = t1.nodes[0]
+                .children
+                .iter()
+                .copied()
+                .filter(|&cid| {
+                    let ch = &t1.nodes[cid as usize];
+                    ch.terminal.is_none() && !ch.state.is_terminal()
+                })
+                .take(2)
+                .collect();
+            assert_eq!(non_term.len(), 2, "need 2 non-terminal root children");
+            t1.nodes[0].children = non_term.clone();
+            for (&cid, &(n, q_root)) in non_term.iter().zip([(50u32, c0_q), (10u32, c1_q)].iter()) {
+                let ch = &mut t1.nodes[cid as usize];
+                ch.n = n;
+                ch.inflight = 0;
+                ch.short = 0.0;
+                ch.pm = Some(if ch.same_side { q_root } else { 1.0 - q_root });
+            }
+            t1
+        };
+
+        // dq = 0.02 < 0.06 * 0.5 = 0.03 -> NOT masked.
+        let c_small = GenCounters::default();
+        let mut wk_small = make_worker(&cfg, 0, true, 0, &t1_dir, &t2_dir, &c_small);
+        let mut t_small = make_2pt_turn(8801, 0.74, 0.76);
+        wk_small.finish_turn_ex(&mut t_small, true, false).unwrap();
+        assert_eq!(
+            c_small.explore_outcome_masks.load(Relaxed),
+            0,
+            "2-pt (1-0) dq=0.02 < 0.06*0.5=0.03 must NOT mask"
+        );
+
+        // dq = 0.04 > 0.06 * 0.5 = 0.03 (even though 0.04 < 0.06) -> MUST mask!
+        let c_big = GenCounters::default();
+        let mut wk_big = make_worker(&cfg, 0, true, 1, &t1_dir, &t2_dir, &c_big);
+        let mut t_big = make_2pt_turn(8802, 0.72, 0.76);
+        wk_big.finish_turn_ex(&mut t_big, true, false).unwrap();
+        assert_eq!(
+            c_big.explore_outcome_masks.load(Relaxed),
+            1,
+            "2-pt (1-0) dq=0.04 > 0.06*0.5=0.03 must trigger outcome mask"
         );
     }
 }

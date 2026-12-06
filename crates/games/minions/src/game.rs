@@ -243,6 +243,29 @@ fn fresh_match_table() -> &'static [[f64; MATCH_EQUITY_MAX_PTW + 1]; MATCH_EQUIT
     })
 }
 
+/// Endpoints `(a, b)` of the affine [`match_equity`] map so that
+/// `match_equity(scores, points_to_win, board_p) = b + (a - b) * board_p`.
+#[inline]
+fn match_equity_ab(scores: [u8; 2], points_to_win: u8) -> (f64, f64) {
+    if points_to_win <= 1 {
+        return (1.0, 0.0);
+    }
+    let x = points_to_win.saturating_sub(scores[0]);
+    let y = points_to_win.saturating_sub(scores[1]);
+    if x == 0 {
+        return (1.0, 1.0);
+    }
+    if y == 0 {
+        return (0.0, 0.0);
+    }
+    let tbl = fresh_match_table();
+    let xc = usize::from(x).min(MATCH_EQUITY_MAX_PTW);
+    let yc = usize::from(y).min(MATCH_EQUITY_MAX_PTW);
+    let a = if xc == 1 { 1.0 } else { tbl[xc - 1][yc] };
+    let b = if yc == 1 { 0.0 } else { 1.0 - tbl[yc - 1][xc] };
+    (a, b)
+}
+
 /// Map a single-board win probability `board_p` (in the mover's POV) to match-win equity
 /// for `scores = [mover_score, opp_score]` and `points_to_win`.
 ///
@@ -252,20 +275,26 @@ pub fn match_equity(scores: [u8; 2], points_to_win: u8, board_p: f64) -> f64 {
     if points_to_win <= 1 {
         return board_p;
     }
-    let x = points_to_win.saturating_sub(scores[0]);
-    let y = points_to_win.saturating_sub(scores[1]);
-    if x == 0 {
-        return 1.0;
+    let (a, b) = match_equity_ab(scores, points_to_win);
+    if a == b {
+        return a;
     }
-    if y == 0 {
-        return 0.0;
-    }
-    let tbl = fresh_match_table();
-    let xc = usize::from(x).min(MATCH_EQUITY_MAX_PTW);
-    let yc = usize::from(y).min(MATCH_EQUITY_MAX_PTW);
-    let a = if xc == 1 { 1.0 } else { tbl[xc - 1][yc] };
-    let b = if yc == 1 { 0.0 } else { 1.0 - tbl[yc - 1][xc] };
     b + (a - b) * board_p
+}
+
+/// Local derivative `d(match_equity) / d(board_p) = a - b` (clamped below at `0.1`
+/// for terminal/extreme safety). Exact `1.0` when `points_to_win <= 1`.
+#[inline]
+pub fn match_equity_slope(scores: [u8; 2], points_to_win: u8) -> f64 {
+    let (a, b) = match_equity_ab(scores, points_to_win);
+    (a - b).max(0.1)
+}
+
+/// Match equity of an even (`board_p = 0.5`) single board at `scores = [mover_score, opp_score]`.
+/// Exact `0.5` when `points_to_win <= 1`.
+#[inline]
+pub fn match_equity_even(scores: [u8; 2], points_to_win: u8) -> f64 {
+    match_equity(scores, points_to_win, 0.5)
 }
 
 /// Convenience wrapper for [`match_equity`] taking a [`MinionsState`] (canonical or real)
@@ -3592,10 +3621,10 @@ mod mp_tests {
     use playground_core::{Game, Outcome};
 
     use super::{
-        adjudicate, encode_cell, match_equity, Minions, MinionsMove, MinionsState, ADJ_WINDOW,
-        BASE_INCOME, FLAG_POST_RESET_SAME_TURN, FLAG_SPAWN_LOCKED, GRAVEYARDS_TO_WIN,
-        LEGACY_STATE_BYTES, MAX_TURNS, PHASE_ATTACK, PHASE_SPAWN, START_REINFORCEMENTS,
-        STATE_BYTES, STATE_BYTES_V2, STATE_BYTES_V3,
+        adjudicate, encode_cell, match_equity, match_equity_even, match_equity_slope, Minions,
+        MinionsMove, MinionsState, ADJ_WINDOW, BASE_INCOME, FLAG_POST_RESET_SAME_TURN,
+        FLAG_SPAWN_LOCKED, GRAVEYARDS_TO_WIN, LEGACY_STATE_BYTES, MAX_TURNS, PHASE_ATTACK,
+        PHASE_SPAWN, START_REINFORCEMENTS, STATE_BYTES, STATE_BYTES_V2, STATE_BYTES_V3,
     };
     use crate::bitboard::cells;
     use crate::map::{idx, NECRO_START, NUM_CELLS};
@@ -3887,6 +3916,82 @@ mod mp_tests {
                             (v_me + v_opp - 1.0).abs() < 1e-12,
                             "antisymmetry failed: ptw={ptw} scores=[{a},{b}] p={p} v_me={v_me} v_opp={v_opp}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn match_equity_slope_and_even_values() {
+        // 1-pt: exact bit-for-bit 1.0 slope and 0.5 even.
+        assert_eq!(match_equity_slope([0, 0], 1).to_bits(), 1.0f64.to_bits());
+        assert_eq!(match_equity_even([0, 0], 1).to_bits(), 0.5f64.to_bits());
+        assert_eq!(match_equity_slope([0, 0], 0).to_bits(), 1.0f64.to_bits());
+        assert_eq!(match_equity_even([0, 0], 0).to_bits(), 0.5f64.to_bits());
+
+        // 2-pt all scores (including terminal clamp).
+        let cases_2pt = [
+            ([0, 0], 0.5, 0.5),
+            ([1, 0], 0.5, 0.75),
+            ([0, 1], 0.5, 0.25),
+            ([1, 1], 1.0, 0.5),
+            ([2, 0], 0.1, 1.0),
+            ([0, 2], 0.1, 0.0),
+        ];
+        for (scores, exp_slope, exp_even) in cases_2pt {
+            assert!(
+                (match_equity_slope(scores, 2) - exp_slope).abs() < 1e-12,
+                "2-pt slope mismatch at {scores:?}"
+            );
+            assert!(
+                (match_equity_even(scores, 2) - exp_even).abs() < 1e-12,
+                "2-pt even mismatch at {scores:?}"
+            );
+        }
+
+        // 3-pt all in-progress scores (plus terminal clamp).
+        let cases_3pt = [
+            ([0, 0], 0.375, 0.5),
+            ([1, 0], 0.375, 0.6875),
+            ([0, 1], 0.375, 0.3125),
+            ([2, 0], 0.25, 0.875),
+            ([0, 2], 0.25, 0.125),
+            ([1, 1], 0.5, 0.5),
+            ([2, 1], 0.5, 0.75),
+            ([1, 2], 0.5, 0.25),
+            ([2, 2], 1.0, 0.5),
+            ([3, 0], 0.1, 1.0),
+            ([0, 3], 0.1, 0.0),
+        ];
+        for (scores, exp_slope, exp_even) in cases_3pt {
+            assert!(
+                (match_equity_slope(scores, 3) - exp_slope).abs() < 1e-12,
+                "3-pt slope mismatch at {scores:?}"
+            );
+            assert!(
+                (match_equity_even(scores, 3) - exp_even).abs() < 1e-12,
+                "3-pt even mismatch at {scores:?}"
+            );
+        }
+
+        // Affine identity: match_equity(p) - match_equity(q) == slope * (p - q) for all in-progress scores.
+        let ps = [0.0, 0.15, 0.5, 0.73, 1.0];
+        for ptw in 1..=4u8 {
+            for a in 0..ptw {
+                for b in 0..ptw {
+                    let slope = match_equity_slope([a, b], ptw);
+                    let even = match_equity_even([a, b], ptw);
+                    assert!((even - match_equity([a, b], ptw, 0.5)).abs() < 1e-12);
+                    for &p in &ps {
+                        for &q in &ps {
+                            let lhs = match_equity([a, b], ptw, p) - match_equity([a, b], ptw, q);
+                            let rhs = slope * (p - q);
+                            assert!(
+                                (lhs - rhs).abs() < 1e-12,
+                                "affine identity failed: ptw={ptw} scores=[{a},{b}] p={p} q={q} lhs={lhs} rhs={rhs}"
+                            );
+                        }
                     }
                 }
             }

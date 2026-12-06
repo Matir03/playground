@@ -39,8 +39,8 @@ use rand::Rng;
 use crate::bitboard::{bit, cells, dilate, has, reachable, Bb, FULL};
 use crate::clock::{ticks_to_ns, Tick};
 use crate::game::{
-    match_equity, match_equity_state, Minions, MinionsMove, MinionsState, BASE_INCOME, EXHAUSTED,
-    MAX_CYCLE, MAX_TURNS, PHASE_ATTACK, PHASE_SPAWN,
+    match_equity, match_equity_slope, match_equity_state, Minions, MinionsMove, MinionsState,
+    BASE_INCOME, EXHAUSTED, MAX_CYCLE, MAX_TURNS, PHASE_ATTACK, PHASE_SPAWN,
 };
 use crate::lattice_ui::board_hex;
 use crate::legal::Edits;
@@ -12403,12 +12403,17 @@ impl Lattice {
                 .or_insert(f32::NEG_INFINITY);
             *b = b.max(best[k]);
         }
+        let eff_tau = p.tau
+            * match_equity_slope(
+                self.start.base.state.scores,
+                self.start.base.state.points_to_win,
+            );
         let kids = live
             .iter()
             .map(|&k| {
                 let (_, choice, cell, _) = slots[k];
                 let wt = if p.tau > 0.0 {
-                    (f64::from(best[k] - cell_best[&cell]) / p.tau).exp() as f32
+                    (f64::from(best[k] - cell_best[&cell]) / eff_tau).exp() as f32
                 } else {
                     cnt[k]
                 };
@@ -18937,10 +18942,12 @@ mod mp_solver_tests {
 
     use super::{
         necro_kill, necro_kill_min_rebate, resign_pareto_frontier, set_spawn_inherit_tl,
-        ExpandOut, Kind, Lattice, Need, ValueOut,
+        ExpandOut, Kind, Lattice, Need, RootedParams, T2Record, ValueOut,
     };
     use crate::bitboard::{bit, cells, has, FULL};
-    use crate::game::{Minions, MinionsMove, MinionsState, BASE_INCOME, MOVED, PHASE_ATTACK};
+    use crate::game::{
+        match_equity, Minions, MinionsMove, MinionsState, BASE_INCOME, MOVED, PHASE_ATTACK,
+    };
     use crate::map::{idx, NEIGHBORS, NO_CELL, NUM_CELLS};
     use crate::steps::{Stage, StepState};
     use crate::units::{Unit, NUM_UNITS};
@@ -19353,6 +19360,95 @@ mod mp_solver_tests {
         // Without wrapper: raw 0.5 -> for_root flips to 1 - 0.5 = 0.5.
         assert!((lat_wrap.nodes[sink_w as usize].value.unwrap() - 0.75).abs() < 1e-6);
         assert!((lat_raw.nodes[sink_r as usize].value.unwrap() - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rooted_record_mp_prior_sharpness_matches_1pt() {
+        // Friendly Necromancer at (3,3) and distant enemy Necromancer at (0,0):
+        // after the single forced Stage::Fates step, Stage::Moves has 7 choices on one cell.
+        let make_state = |ptw: u8, scores: [u8; 2]| -> MinionsState {
+            let mut s = bare_mp(ptw);
+            s.scores = scores;
+            s.water = 0;
+            s.cells[idx(3, 3) as usize] = cell_code(0, Unit::Necromancer);
+            s.cells[idx(0, 0) as usize] = cell_code(1, Unit::Necromancer);
+            s
+        };
+
+        let build_record = |ptw: u8, scores: [u8; 2], mean: bool| -> T2Record {
+            let s = make_state(ptw, scores);
+            let mut lat = Lattice::new(StepState::begin(&s, 91)).unwrap();
+            let mut at = 0u32;
+            loop {
+                if let Some(Need::Expand(n)) = lat.ensure_expanded(at).unwrap() {
+                    let nk = lat.nodes[n as usize].kids.len();
+                    let out = ExpandOut {
+                        logits: vec![0.0; nk],
+                        values: vec![0.5; nk],
+                        value: 0.5,
+                        energy: f32::NAN,
+                        trunk: None,
+                    };
+                    lat.feed_expand(n, &out);
+                }
+                if lat.nodes[at as usize].stage == Stage::Moves {
+                    break;
+                }
+                at = lat.child(at, 0).unwrap();
+            }
+            let nk = lat.nodes[at as usize].kids.len();
+            assert!(nk >= 4, "need >= 4 move choices on one cell, got {nk}");
+
+            let mut sinks: Vec<(u32, f32)> = Vec::with_capacity(nk);
+            for ki in 0..nk {
+                let ch = lat.child(at, ki).unwrap();
+                let v_board = 0.40 + 0.30 * (ki as f64 / (nk - 1) as f64);
+                let v_me = match_equity(scores, ptw, v_board) as f32;
+                sinks.push((ch, v_me));
+            }
+            let rp = RootedParams {
+                tau: 0.05,
+                ..RootedParams::default()
+            };
+            lat.rooted_record_from(at, &sinks, &rp, mean)
+                .expect("rooted record")
+        };
+
+        for mean in [false, true] {
+            let rec_1pt = build_record(1, [0, 0], mean);
+            // Ensure nontrivial softmax weights (at least one strictly inside (0, 0.99)).
+            assert!(
+                rec_1pt.kids.iter().any(|k| k.2 > 1e-4 && k.2 < 0.99),
+                "expected nontrivial softmax weights in 1-pt record"
+            );
+
+            for &(ptw, scores) in &[
+                (2u8, [0u8, 0u8]),
+                (2, [1, 0]),
+                (2, [0, 1]),
+                (2, [1, 1]),
+                (3, [0, 0]),
+                (3, [1, 0]),
+                (3, [2, 0]),
+                (3, [0, 2]),
+                (3, [2, 1]),
+            ] {
+                let rec_mp = build_record(ptw, scores, mean);
+                assert_eq!(rec_mp.kids.len(), rec_1pt.kids.len());
+                for (k1, km) in rec_1pt.kids.iter().zip(rec_mp.kids.iter()) {
+                    assert_eq!(k1.0, km.0, "cell mismatch");
+                    assert_eq!(k1.1, km.1, "choice mismatch");
+                    assert!(
+                        (k1.2 - km.2).abs() < 1e-5,
+                        "wt mismatch for ptw={ptw} scores={scores:?} mean={mean} cell={} choice={}: 1pt={} mp={}",
+                        k1.0,
+                        k1.1,
+                        k1.2,
+                        km.2
+                    );
+                }
+            }
+        }
     }
 }
 
