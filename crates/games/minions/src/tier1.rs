@@ -5586,7 +5586,7 @@ impl Tier1 {
                 l.abandon(&mut cur);
                 let nd = &mut self.nodes[wt as usize];
                 nd.widening -= 1;
-                if nd.widening == 0 && (nd.widen_done || cur.follow) {
+                if nd.widening == 0 && (wt > 0 || nd.widen_done || cur.follow) {
                     if let Some(lat) = nd.lattice.as_mut() {
                         lat.clear_sat();
                     }
@@ -7404,7 +7404,7 @@ impl Tier1 {
                     vis.widen = None;
                     let nd = &mut self.nodes[wt as usize];
                     nd.widening -= 1;
-                    if nd.widening == 0 && nd.widen_done {
+                    if nd.widening == 0 && (wt > 0 || nd.widen_done) {
                         if let Some(lat) = nd.lattice.as_mut() {
                             lat.clear_sat();
                         }
@@ -7546,7 +7546,7 @@ impl Tier1 {
                             l.abandon(&mut cur);
                             let nd = &mut self.nodes[wt as usize];
                             nd.widening -= 1;
-                            if nd.widening == 0 && nd.widen_done {
+                            if nd.widening == 0 && (wt > 0 || nd.widen_done) {
                                 if let Some(lat) = nd.lattice.as_mut() {
                                     lat.clear_sat();
                                 }
@@ -7591,7 +7591,7 @@ impl Tier1 {
                                 }
                                 let nd = &mut self.nodes[wt as usize];
                                 nd.widening -= 1;
-                                if nd.widening == 0 && nd.widen_done {
+                                if nd.widening == 0 && (wt > 0 || nd.widen_done) {
                                     if let Some(lat) = nd.lattice.as_mut() {
                                         lat.clear_sat();
                                     }
@@ -7750,7 +7750,7 @@ impl Tier1 {
                         vis.widen = None;
                         let nd = &mut self.nodes[wt as usize];
                         nd.widening -= 1;
-                        if nd.widening == 0 && nd.widen_done {
+                        if nd.widening == 0 && (wt > 0 || nd.widen_done) {
                             if let Some(lat) = nd.lattice.as_mut() {
                                 lat.clear_sat();
                             }
@@ -7789,7 +7789,7 @@ impl Tier1 {
                             nd.widen_done = true;
                             self.stats.widen_dropped += 1;
                         }
-                        if nd.widening == 0 && nd.widen_done {
+                        if nd.widening == 0 && (wt > 0 || nd.widen_done) {
                             if let Some(lat) = nd.lattice.as_mut() {
                                 lat.clear_sat();
                             }
@@ -7903,7 +7903,7 @@ impl Tier1 {
                             vis.widen = None;
                             let nd = &mut self.nodes[wt as usize];
                             nd.widening -= 1;
-                            if nd.widening == 0 && nd.widen_done {
+                            if nd.widening == 0 && (wt > 0 || nd.widen_done) {
                                 if let Some(lat) = nd.lattice.as_mut() {
                                     lat.clear_sat();
                                 }
@@ -7995,7 +7995,7 @@ impl Tier1 {
                             nd.widen_done = true;
                             self.stats.widen_dropped += 1;
                         }
-                        if nd.widening == 0 && nd.widen_done {
+                        if nd.widening == 0 && (wt > 0 || nd.widen_done) {
                             if let Some(lat) = nd.lattice.as_mut() {
                                 lat.clear_sat();
                             }
@@ -16963,6 +16963,69 @@ mod stall_fix_tests {
         assert!(
             !t.nodes[0].widen_done,
             "empty root with live lattice must not lock widen_done=true on follow give-up"
+        );
+    }
+
+    #[test]
+    fn interior_idle_widening_drops_sat_while_root_keeps_it() {
+        let pos = MinionsState::with_bid(0);
+        let st = StepState::begin(&pos, 79);
+        let params = T1Params {
+            pw_c: 4.0,
+            pw_alpha: 0.5,
+            pw_c_deep: 2.0,
+            ..T1Params::default()
+        };
+        let mut t = Tier1::new(st, params);
+        t.run(&HashLatticeEval, 20).expect("seed search");
+        let wt = (1..t.nodes.len() as u32)
+            .find(|&id| {
+                let nd = &t.nodes[id as usize];
+                nd.lattice.is_some()
+                    && !nd.children.is_empty()
+                    && !nd.widen_done
+                    && nd.terminal.is_none()
+            })
+            .expect("expected an active interior node with lattice");
+
+        // 1) Dropping the last widening visit on an interior node (`wt > 0`) clears `l.sat`
+        // even when `widen_done == false`, preventing idle interior CaDiCaL solvers from
+        // accumulating 10+ GiB of live glibc RAM across 1,000+ Tier-1 lattices.
+        t.nodes[wt as usize]
+            .lattice
+            .as_mut()
+            .unwrap()
+            .ensure_sat_for_test();
+        assert!(t.nodes[wt as usize].lattice.as_ref().unwrap().has_sat());
+        let mut vis = t.visit();
+        t.virtual_loss(wt, 1.0);
+        vis.path = vec![0, wt];
+        vis.widen = Some((wt, Cursor::at(0, 0.0), 0));
+        t.nodes[wt as usize].widening = 1;
+        t.drop_visits(&mut vec![vis]);
+        assert_eq!(t.nodes[wt as usize].widening, 0);
+        assert!(!t.nodes[wt as usize].widen_done);
+        assert!(
+            !t.nodes[wt as usize].lattice.as_ref().unwrap().has_sat(),
+            "idle interior lattice (wt > 0, widening == 0) must drop l.sat"
+        );
+
+        // 2) Root (`wt == 0`) with `widen_done == false` keeps `l.sat` warm across widenings.
+        t.nodes[0].widen_done = false;
+        t.nodes[0]
+            .lattice
+            .as_mut()
+            .unwrap()
+            .ensure_sat_for_test();
+        let mut v_root = t.visit();
+        v_root.path = vec![0];
+        v_root.widen = Some((0, Cursor::at(0, 0.0), 0));
+        t.nodes[0].widening = 1;
+        t.drop_visits(&mut vec![v_root]);
+        assert_eq!(t.nodes[0].widening, 0);
+        assert!(
+            t.nodes[0].lattice.as_ref().unwrap().has_sat(),
+            "root lattice (wt == 0, widen_done == false) must keep l.sat warm"
         );
     }
 }
