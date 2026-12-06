@@ -1511,6 +1511,10 @@ pub struct Lattice {
     /// Visit-adaptive temperature cooling in `select` / `select_quick`:
     /// `T_eff = puct_temp + puct_cool * ln(1 + descents)` (0.0 = off).
     pub puct_cool: f32,
+    /// Per-variable (or joint canonical) uniform mixture floor over live kids in
+    /// tier-2 PUCT (`select` / `select_quick` / `advance_fresh`), leaving `k.logp`
+    /// and deterministic `quick_plan` untouched (`0.0` = off, clamped to `[0.0, 1.0]`).
+    pub prior_floor: f32,
     /// Variable selection ordering in `select` / `select_quick`:
     /// 0 = all variables compete in PUCT (default),
     /// 1 = highest-entropy live variable first,
@@ -4062,6 +4066,7 @@ impl Lattice {
             value_prior_tau: 0.0,
             puct_temp: 1.0,
             puct_cool: 0.0,
+            prior_floor: 0.0,
             var_order: 0,
             combat_split: false,
             r_synergy: 0.0,
@@ -7459,19 +7464,71 @@ impl Lattice {
         let r_syn = f64::from(self.r_synergy);
         let r_p = pn.energy;
         let use_r = r_syn != 0.0 && r_p.is_some();
+        let eta = if self.prior_floor > 0.0 {
+            f64::from(self.prior_floor).min(1.0)
+        } else {
+            0.0
+        };
         if (eff_t - 1.0).abs() < 1e-12 && !use_r {
-            for idx in lo..hi {
-                let k = &pn.kids[idx];
-                if k.dead {
-                    continue;
+            if eta == 0.0 {
+                for idx in lo..hi {
+                    let k = &pn.kids[idx];
+                    if k.dead {
+                        continue;
+                    }
+                    let (n, w) = kid_stats[idx];
+                    let q = self.kid_q(p, idx, k.v, n, w);
+                    let prior = f64::from(k.logp).exp();
+                    let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
+                    if u > best_u {
+                        best_u = u;
+                        best = Some(idx);
+                    }
                 }
-                let (n, w) = kid_stats[idx];
-                let q = self.kid_q(p, idx, k.v, n, w);
-                let prior = f64::from(k.logp).exp();
-                let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
-                if u > best_u {
-                    best_u = u;
-                    best = Some(idx);
+            } else {
+                let one_minus_eta = 1.0 - eta;
+                let mut i = lo;
+                while i < hi {
+                    let var = pn.kids[i].var;
+                    let j = if joint {
+                        hi
+                    } else {
+                        i + pn.kids[i..hi].iter().take_while(|k| k.var == var).count()
+                    };
+                    let mut live_count = 0usize;
+                    let mut m = f64::NEG_INFINITY;
+                    for k in &pn.kids[i..j] {
+                        if !k.dead {
+                            live_count += 1;
+                            m = m.max(f64::from(k.logp));
+                        }
+                    }
+                    if live_count > 0 {
+                        let mut z = 0.0f64;
+                        for k in &pn.kids[i..j] {
+                            if !k.dead {
+                                z += (f64::from(k.logp) - m).exp();
+                            }
+                        }
+                        let inv_z = 1.0 / z;
+                        let unif = eta / (live_count as f64);
+                        for idx in i..j {
+                            let k = &pn.kids[idx];
+                            if k.dead {
+                                continue;
+                            }
+                            let (n, w) = kid_stats[idx];
+                            let q = self.kid_q(p, idx, k.v, n, w);
+                            let p_norm = (f64::from(k.logp) - m).exp() * inv_z;
+                            let prior = one_minus_eta * p_norm + unif;
+                            let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
+                            if u > best_u {
+                                best_u = u;
+                                best = Some(idx);
+                            }
+                        }
+                    }
+                    i = j;
                 }
             }
         } else {
@@ -7487,31 +7544,68 @@ impl Lattice {
                 }
                 l
             };
+            let one_minus_eta = 1.0 - eta;
             let mut i = lo;
             while i < hi {
                 let var = pn.kids[i].var;
                 let j = if joint { hi } else { i + pn.kids[i..hi].iter().take_while(|k| k.var == var).count() };
-                let mut m = f64::NEG_INFINITY;
-                for k in &pn.kids[i..j] {
-                    m = m.max(eff_logit(k));
-                }
-                let mut z = 0.0f64;
-                for k in &pn.kids[i..j] {
-                    z += (eff_logit(k) - m).exp();
-                }
-                let inv_z = 1.0 / z;
-                for idx in i..j {
-                    let k = &pn.kids[idx];
-                    if k.dead {
-                        continue;
+                if eta == 0.0 {
+                    let mut m = f64::NEG_INFINITY;
+                    for k in &pn.kids[i..j] {
+                        m = m.max(eff_logit(k));
                     }
-                    let (n, w) = kid_stats[idx];
-                    let q = self.kid_q(p, idx, k.v, n, w);
-                    let prior = (eff_logit(k) - m).exp() * inv_z;
-                    let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
-                    if u > best_u {
-                        best_u = u;
-                        best = Some(idx);
+                    let mut z = 0.0f64;
+                    for k in &pn.kids[i..j] {
+                        z += (eff_logit(k) - m).exp();
+                    }
+                    let inv_z = 1.0 / z;
+                    for idx in i..j {
+                        let k = &pn.kids[idx];
+                        if k.dead {
+                            continue;
+                        }
+                        let (n, w) = kid_stats[idx];
+                        let q = self.kid_q(p, idx, k.v, n, w);
+                        let prior = (eff_logit(k) - m).exp() * inv_z;
+                        let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
+                        if u > best_u {
+                            best_u = u;
+                            best = Some(idx);
+                        }
+                    }
+                } else {
+                    let mut live_count = 0usize;
+                    let mut m = f64::NEG_INFINITY;
+                    for k in &pn.kids[i..j] {
+                        if !k.dead {
+                            live_count += 1;
+                            m = m.max(eff_logit(k));
+                        }
+                    }
+                    if live_count > 0 {
+                        let mut z = 0.0f64;
+                        for k in &pn.kids[i..j] {
+                            if !k.dead {
+                                z += (eff_logit(k) - m).exp();
+                            }
+                        }
+                        let inv_z = 1.0 / z;
+                        let unif = eta / (live_count as f64);
+                        for idx in i..j {
+                            let k = &pn.kids[idx];
+                            if k.dead {
+                                continue;
+                            }
+                            let (n, w) = kid_stats[idx];
+                            let q = self.kid_q(p, idx, k.v, n, w);
+                            let p_norm = (eff_logit(k) - m).exp() * inv_z;
+                            let prior = one_minus_eta * p_norm + unif;
+                            let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
+                            if u > best_u {
+                                best_u = u;
+                                best = Some(idx);
+                            }
+                        }
                     }
                 }
                 i = j;
@@ -9171,6 +9265,10 @@ pub struct RootedParams {
     /// using the exact order-statistic U-statistic matched to the cell's best `buy` sample
     /// size (`false` = legacy raw max).
     pub spawn_debias: bool,
+    /// Rotate depth-0 round-robin live kids by a deterministic pseudo-random offset when
+    /// `cap_moves`/`cap_spawns` truncates `live`, preventing deterministic starvation of
+    /// high-index kids (`false` = legacy prefix order).
+    pub cap_rotate: bool,
 }
 
 impl Default for RootedParams {
@@ -9191,6 +9289,7 @@ impl Default for RootedParams {
             cap_moves: 0,
             cap_spawns: 0,
             spawn_debias: false,
+            cap_rotate: false,
         }
     }
 }
@@ -9651,6 +9750,88 @@ impl Lattice {
         res
     }
 
+    #[inline]
+    fn pick_fresh_kid(
+        &self,
+        node: &LNode,
+        kid_stats: &[(f64, f64)],
+        sq: f64,
+        c_puct: f32,
+        joint: bool,
+    ) -> Option<usize> {
+        let eta = if self.prior_floor > 0.0 {
+            f64::from(self.prior_floor).min(1.0)
+        } else {
+            0.0
+        };
+        let mut best = None;
+        let mut best_u = f64::NEG_INFINITY;
+        if eta == 0.0 {
+            for (k, kid) in node.kids.iter().enumerate() {
+                if kid.dead {
+                    continue;
+                }
+                let (kn, kw) = kid_stats[k];
+                let q = if kn > 0.0 { kw / kn } else { f64::from(kid.v) };
+                let u = q + f64::from(c_puct) * f64::from(kid.logp).exp() * sq / (1.0 + kn);
+                if u > best_u {
+                    best_u = u;
+                    best = Some(k);
+                }
+            }
+            return best;
+        }
+        let one_minus_eta = 1.0 - eta;
+        let hi = node.kids.len();
+        let mut i = 0usize;
+        while i < hi {
+            let var = node.kids[i].var;
+            let j = if joint {
+                hi
+            } else {
+                i + node.kids[i..hi]
+                    .iter()
+                    .take_while(|k| k.var == var)
+                    .count()
+            };
+            let mut live_count = 0usize;
+            let mut m = f64::NEG_INFINITY;
+            for kid in &node.kids[i..j] {
+                if !kid.dead {
+                    live_count += 1;
+                    m = m.max(f64::from(kid.logp));
+                }
+            }
+            if live_count > 0 {
+                let mut z = 0.0f64;
+                for kid in &node.kids[i..j] {
+                    if !kid.dead {
+                        z += (f64::from(kid.logp) - m).exp();
+                    }
+                }
+                let inv_z = 1.0 / z;
+                let unif = eta / (live_count as f64);
+                for idx in i..j {
+                    let kid = &node.kids[idx];
+                    if kid.dead {
+                        continue;
+                    }
+                    let (kn, kw) = kid_stats[idx];
+                    let q = if kn > 0.0 { kw / kn } else { f64::from(kid.v) };
+                    let p_norm = (f64::from(kid.logp) - m).exp() * inv_z;
+                    let prior = one_minus_eta * p_norm + unif;
+                    let u = q + f64::from(c_puct) * prior * sq / (1.0 + kn);
+                    if u > best_u {
+                        best_u = u;
+                        best = Some(idx);
+                    }
+                }
+            }
+            i = j;
+        }
+        best
+    }
+
     fn advance_fresh_with(
         &mut self,
         curs: &mut [Cursor],
@@ -9738,20 +9919,8 @@ impl Lattice {
                             st.1 += f64::from(ev);
                         }
                     }
-                    let mut best = None;
-                    let mut best_u = f64::NEG_INFINITY;
-                    for (k, kid) in node.kids.iter().enumerate() {
-                        if kid.dead {
-                            continue;
-                        }
-                        let (kn, kw) = kid_stats[k];
-                        let q = if kn > 0.0 { kw / kn } else { f64::from(kid.v) };
-                        let u = q + f64::from(c_puct) * f64::from(kid.logp).exp() * sq / (1.0 + kn);
-                        if u > best_u {
-                            best_u = u;
-                            best = Some(k);
-                        }
-                    }
+                    let joint = self.canon_at(node);
+                    let best = self.pick_fresh_kid(node, kid_stats, sq, c_puct, joint);
                     match best {
                         None => {
                             KSITE.with(|c| c.set(2));
@@ -9847,20 +10016,7 @@ impl Lattice {
                         tot_n as f64
                     });
                     let sq = tot.max(1.0).sqrt();
-                    let mut best = None;
-                    let mut best_u = f64::NEG_INFINITY;
-                    for (k, kid) in node.kids.iter().enumerate() {
-                        if kid.dead {
-                            continue;
-                        }
-                        let (kn, kw) = kid_stats[k];
-                        let q = if kn > 0.0 { kw / kn } else { f64::from(kid.v) };
-                        let u = q + f64::from(c_puct) * f64::from(kid.logp).exp() * sq / (1.0 + kn);
-                        if u > best_u {
-                            best_u = u;
-                            best = Some(k);
-                        }
-                    }
+                    let best = self.pick_fresh_kid(node, kid_stats, sq, c_puct, canon);
                     match best {
                         None => {
                             KSITE.with(|c| c.set(2));
@@ -11732,7 +11888,7 @@ impl Lattice {
             let stage = nd.stage;
             let canon = self.canon_at(nd);
             // Round-robin over live kids so budget caps distribute descents evenly instead of starving high-index kids.
-            let live: Vec<usize> = if p.skip_forced {
+            let mut live: Vec<usize> = if p.skip_forced {
                 if canon {
                     let all: Vec<usize> = (0..nd.kids.len()).filter(|&k| !nd.kids[k].dead).collect();
                     if all.len() <= 1 {
@@ -11782,6 +11938,25 @@ impl Lattice {
                     Stage::Spawns => p.cap_spawns,
                     _ => 0,
                 };
+                if p.cap_rotate
+                    && stage_cap > 0
+                    && min_k > 0
+                    && live.len() > 1
+                    && (min_k as usize).saturating_mul(live.len()) > stage_cap as usize
+                {
+                    let mut h = self.start.salt
+                        ^ u64::from(self.start.base.state.turn).wrapping_mul(0x517C_C1B7_2722_0A95)
+                        ^ (nd.key.mask as u64).wrapping_mul(0x94D0_49BB_1331_11EB)
+                        ^ u64::from(at).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        ^ (live.len() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    h ^= h >> 30;
+                    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    h ^= h >> 27;
+                    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+                    h ^= h >> 31;
+                    let offset = (h as usize) % live.len();
+                    live.rotate_left(offset);
+                }
                 let iter = (0..min_k as usize).flat_map(|_| live.iter().copied());
                 r.todo = if stage_cap > 0 {
                     iter.take(stage_cap as usize).collect()
@@ -18011,6 +18186,395 @@ pub(crate) mod tests {
             saw_same_core >= 5 && saw_diff_core >= 3,
             "mfh=1 must generate both followup (same core={saw_same_core}) and combat/fate (diff core={saw_diff_core}) mutants"
         );
+    }
+
+    #[test]
+    fn prior_floor_normalizes_and_escapes_adversarial_starvation() {
+        // 1. Construct a real Lattice node with a variable having >= 2 live kids.
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        let state = random_opening(12, 1.0884, &mut rng).0;
+        let mut lat = Lattice::new(StepState::begin(&state, 42)).unwrap();
+        let mut node_id = 0u32;
+        let (good, bad) = loop {
+            assert!(lat.prepare(node_id).unwrap());
+            let kids = &lat.nodes[node_id as usize].kids;
+            let mut found = None;
+            let mut i = 0;
+            while i < kids.len() {
+                let v = kids[i].var;
+                let j = i + kids[i..].iter().take_while(|k| k.var == v).count();
+                if j - i >= 2 {
+                    found = Some((i, i + 1));
+                    break;
+                }
+                i = j;
+            }
+            if let Some(pair) = found {
+                break pair;
+            }
+            node_id = lat.child(node_id, 0).unwrap();
+        };
+        let n_kids = lat.nodes[node_id as usize].kids.len();
+        lat.feed_expand(
+            node_id,
+            &ExpandOut {
+                logits: vec![0.0; n_kids],
+                values: vec![0.5; n_kids],
+                value: 0.5,
+                energy: 0.0,
+                trunk: None,
+            },
+        );
+        // Isolate a 2-arm live variable: kill all kids except `good` and `bad`, and
+        // adversarially poison `bad` with logp = -20.0, v = 0.05 (while `good` has logp = 0.0, v = 0.50).
+        for (idx, k) in lat.nodes[node_id as usize].kids.iter_mut().enumerate() {
+            if idx == good {
+                k.dead = false;
+                k.logp = 0.0;
+                k.v = 0.50;
+            } else if idx == bad {
+                k.dead = false;
+                k.logp = -20.0;
+                k.v = 0.05;
+            } else {
+                k.dead = true;
+            }
+        }
+        let qp_base = lat.quick_plan(node_id);
+
+        // Run 200 PUCT steps over `select_over_kids_range`:
+        // - prior_floor = 0.0: NEVER picks poisoned `bad` (0 visits — Theorem 4 trap).
+        // - prior_floor = 0.05: escapes starvation within 200 steps (both fast path and tempered path).
+        let run_puct = |lat: &Lattice, n_steps: usize| -> (usize, usize) {
+            let mut ks = vec![(0.0f64, 0.0f64); lat.nodes[node_id as usize].kids.len()];
+            let mut g_vis = 0usize;
+            let mut b_vis = 0usize;
+            for step in 0..n_steps {
+                let sq = (step as f64).max(1.0).sqrt();
+                let pick = lat
+                    .select_over_kids_range(
+                        node_id,
+                        &lat.nodes[node_id as usize],
+                        &ks,
+                        sq,
+                        step as f64,
+                        2.0,
+                        None,
+                    )
+                    .expect("live kids exist");
+                ks[pick].0 += 1.0;
+                ks[pick].1 += if pick == good { 0.50 } else { 0.90 };
+                if pick == good {
+                    g_vis += 1;
+                } else if pick == bad {
+                    b_vis += 1;
+                }
+            }
+            (g_vis, b_vis)
+        };
+
+        lat.prior_floor = 0.0;
+        lat.puct_temp = 1.0;
+        let (g0, b0) = run_puct(&lat, 200);
+        assert_eq!(g0, 200);
+        assert_eq!(b0, 0, "prior_floor=0.0 must starve poisoned kid (Theorem 4 trap)");
+
+        lat.prior_floor = 0.05;
+        assert_eq!(
+            lat.quick_plan(node_id),
+            qp_base,
+            "quick_plan must remain completely untouched by prior_floor"
+        );
+        let (_, b_fast) = run_puct(&lat, 200);
+        assert!(
+            b_fast > 0,
+            "prior_floor=0.05 (fast path) must escape adversarial starvation within 200 steps"
+        );
+
+        lat.puct_temp = 1.25;
+        let (_, b_gen) = run_puct(&lat, 200);
+        assert!(
+            b_gen > 0,
+            "prior_floor=0.05 (general tempered path) must escape adversarial starvation within 200 steps"
+        );
+        lat.puct_temp = 1.0;
+
+        // 2. Verify `advance_fresh` downstream PUCT (BOTH root-edge branch AND interior branch).
+        // Populate 250 visits on `good` at value 0.50 (0 on `bad`).
+        let edges: Vec<(u16, f32)> = vec![(good as u16, 0.50); 250];
+        lat.prior_floor = 0.0;
+        let mut curs0 = vec![Cursor::at(node_id, 0.0)];
+        let _ = lat
+            .advance_fresh(&mut curs0, 0, &[], Some((node_id, &edges)), 1.5)
+            .unwrap();
+        assert_eq!(
+            curs0[0].path[0].1 as usize, good,
+            "advance_fresh root-edge branch with prior_floor=0 must stay trapped on good"
+        );
+        lat.nodes[curs0[0].at as usize].busy = false;
+
+        lat.prior_floor = 0.05;
+        let mut curs1 = vec![Cursor::at(node_id, 0.0)];
+        let _ = lat
+            .advance_fresh(&mut curs1, 0, &[], Some((node_id, &edges)), 1.5)
+            .unwrap();
+        assert_eq!(
+            curs1[0].path[0].1 as usize, bad,
+            "advance_fresh root-edge branch with prior_floor=0.05 must explore poisoned bad"
+        );
+        lat.nodes[curs1[0].at as usize].busy = false;
+
+        // Interior branch (`root = None`): descend from `good` once to get a real sink matching `good`.
+        let good_child = lat.child(node_id, good).unwrap();
+        let (good_sink, _, _) = lat
+            .descend(&HashLatticeEval, Cursor::at(good_child, 0.0), 1.5)
+            .unwrap();
+        let done_atoms: Vec<(u32, f32)> = vec![(good_sink, 0.50); 250];
+        lat.prior_floor = 0.0;
+        let mut icurs0 = vec![Cursor::at(node_id, 0.0)];
+        let _ = lat
+            .advance_fresh(&mut icurs0, 0, &done_atoms, None, 1.5)
+            .unwrap();
+        assert_eq!(
+            icurs0[0].path[0].1 as usize, good,
+            "advance_fresh interior branch with prior_floor=0 must stay trapped on good"
+        );
+
+        lat.prior_floor = 0.05;
+        let mut icurs1 = vec![Cursor::at(node_id, 0.0)];
+        let _ = lat
+            .advance_fresh(&mut icurs1, 0, &done_atoms, None, 1.5)
+            .unwrap();
+        assert_eq!(
+            icurs1[0].path[0].1 as usize, bad,
+            "advance_fresh interior branch with prior_floor=0.05 must explore poisoned bad"
+        );
+        lat.nodes[icurs0[0].at as usize].busy = false;
+        lat.nodes[icurs1[0].at as usize].busy = false;
+
+        // 2b. NaN `prior_floor` must sanitize cleanly to 0.0 (never panic in `select` or kill nodes in `advance_fresh`).
+        lat.prior_floor = f32::NAN;
+        assert_eq!(
+            lat.select(node_id, 1.5),
+            Some(good),
+            "prior_floor=NaN must sanitize to 0.0 without panicking"
+        );
+        let mut nan_cur = vec![Cursor::at(node_id, 0.0)];
+        let _ = lat
+            .advance_fresh(&mut nan_cur, 0, &[], Some((node_id, &edges)), 1.5)
+            .unwrap();
+        assert_eq!(
+            lat.nodes[node_id as usize].kind,
+            Kind::Inner,
+            "prior_floor=NaN must not kill node in advance_fresh"
+        );
+        assert_eq!(nan_cur[0].path[0].1 as usize, good);
+        lat.nodes[nan_cur[0].at as usize].busy = false;
+        lat.prior_floor = 0.0;
+
+        // 3. Verify `prior_floor` on a `joint == true` canonical spawn node (`canon_spawns = true`).
+        let mut found_canon = false;
+        for seed in 1u64..=30 {
+            let mut r2 = ChaCha8Rng::seed_from_u64(1000 + seed);
+            let st2 = random_opening(10, 1.0884, &mut r2).0;
+            let mut clat = Lattice::new(StepState::begin(&st2, 1000 + seed)).unwrap();
+            clat.canon_spawns = true;
+            let _ = clat.descend(&HashLatticeEval, Cursor::at(0, 0.0), 1.5);
+            let Some(sn) = (0..clat.nodes.len() as u32).find(|&nid| {
+                let nd = &clat.nodes[nid as usize];
+                nd.kind == Kind::Inner
+                    && nd.expanded
+                    && clat.canon_at(nd)
+                    && nd.kids.iter().filter(|k| !k.dead).count() >= 2
+            }) else {
+                continue;
+            };
+            let live_idxs: Vec<usize> = clat.nodes[sn as usize]
+                .kids
+                .iter()
+                .enumerate()
+                .filter_map(|(i, k)| (!k.dead).then_some(i))
+                .collect();
+            let (cg, cb) = (live_idxs[0], live_idxs[1]);
+            for (idx, k) in clat.nodes[sn as usize].kids.iter_mut().enumerate() {
+                if idx == cg {
+                    k.dead = false;
+                    k.logp = 0.0;
+                    k.v = 0.50;
+                } else if idx == cb {
+                    k.dead = false;
+                    k.logp = -20.0;
+                    k.v = 0.05;
+                } else {
+                    k.dead = true;
+                }
+            }
+            let c_edges: Vec<(u16, f32)> = vec![(cg as u16, 0.50); 250];
+            clat.prior_floor = 0.0;
+            let mut ks = vec![(0.0f64, 0.0f64); clat.nodes[sn as usize].kids.len()];
+            ks[cg] = (250.0, 250.0 * 0.50);
+            let p0 = clat
+                .select_over_kids_range(
+                    sn,
+                    &clat.nodes[sn as usize],
+                    &ks,
+                    250.0f64.sqrt(),
+                    250.0,
+                    1.5,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(p0, cg, "canonical node with prior_floor=0 must stay trapped on cg");
+            clat.prior_floor = 0.05;
+            let p1 = clat
+                .select_over_kids_range(
+                    sn,
+                    &clat.nodes[sn as usize],
+                    &ks,
+                    250.0f64.sqrt(),
+                    250.0,
+                    1.5,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                p1, cb,
+                "canonical node (joint=true) with prior_floor=0.05 must pick poisoned cb"
+            );
+            let mut ccurs = vec![Cursor::at(sn, 0.0)];
+            let _ = clat
+                .advance_fresh(&mut ccurs, 0, &[], Some((sn, &c_edges)), 1.5)
+                .unwrap();
+            assert_eq!(
+                ccurs[0].path[0].1 as usize, cb,
+                "advance_fresh canonical node with prior_floor=0.05 must pick poisoned cb"
+            );
+            found_canon = true;
+            break;
+        }
+        assert!(found_canon, "failed to find a canonical spawn node with >= 2 live kids");
+    }
+
+    #[test]
+    fn rooted_stage_cap_rotates_across_salts() {
+        let mut rng = ChaCha8Rng::seed_from_u64(77);
+        let mut target_pos = None;
+        for g in 0..20u64 {
+            let state = random_opening(12, 1.0884, &mut rng).0;
+            let st = StepState::begin(&state, 100 + g);
+            let mut l = Lattice::new(st).unwrap();
+            if l.terminal.is_some() {
+                continue;
+            }
+            let _ = l.descend(&HashLatticeEval, Cursor::at(0, 0.0), 1.5);
+            for nd in &l.nodes {
+                if matches!(nd.stage, Stage::Moves | Stage::Spawns) && nd.kind == Kind::Inner {
+                    let live_n = nd.kids.iter().filter(|k| !k.dead).count();
+                    if live_n >= 12 {
+                        target_pos = Some((state, nd.key, nd.stage, live_n));
+                        break;
+                    }
+                }
+            }
+            if target_pos.is_some() {
+                break;
+            }
+        }
+        let (state, key, stage, live_n) =
+            target_pos.expect("expected a Moves or Spawns node with >= 12 live kids");
+        let cap = 4u32;
+        assert!(live_n > cap as usize);
+        let rp_legacy = RootedParams {
+            n: 0,
+            min_per_kid: 1,
+            cap_moves: if stage == Stage::Moves { cap } else { 0 },
+            cap_spawns: if stage == Stage::Spawns { cap } else { 0 },
+            inflight: 1,
+            skip_forced: false,
+            cap_rotate: false,
+            ..RootedParams::default()
+        };
+        // Default `cap_rotate = false` preserves exact legacy prefix across different salts.
+        let mut legacy_slices: HashSet<Vec<usize>> = HashSet::new();
+        for salt in 1u64..=8 {
+            let mut l = Lattice::new(StepState::begin(&state, salt)).unwrap();
+            let at = l.reach(key).unwrap().expect("node reachable");
+            let mut r = Rooted::new(at);
+            let mut needs = Vec::new();
+            let _ = l.advance_rooted(&mut r, &rp_legacy, &mut needs).unwrap();
+            let mut chosen: Vec<usize> = r.todo.iter().copied().collect();
+            for &ck in &r.cur_kid {
+                if ck != NONE {
+                    chosen.push(ck as usize);
+                }
+            }
+            chosen.sort_unstable();
+            legacy_slices.insert(chosen);
+        }
+        assert_eq!(
+            legacy_slices.len(),
+            1,
+            "cap_rotate=false must preserve bit-identical legacy prefix across salts"
+        );
+
+        let rp = RootedParams {
+            cap_rotate: true,
+            ..rp_legacy
+        };
+
+        let mut covered: HashSet<usize> = HashSet::new();
+        let mut distinct_slices: HashSet<Vec<usize>> = HashSet::new();
+        for salt in 1u64..=64 {
+            let mut l = Lattice::new(StepState::begin(&state, salt)).unwrap();
+            let at = l.reach(key).unwrap().expect("node reachable");
+            let mut r = Rooted::new(at);
+            let mut needs = Vec::new();
+            let _ = l.advance_rooted(&mut r, &rp, &mut needs).unwrap();
+            // Collect all depth-0 kids scheduled across `r.todo` and initial `r.cur_kid`.
+            let mut chosen: Vec<usize> = r.todo.iter().copied().collect();
+            for &ck in &r.cur_kid {
+                if ck != NONE {
+                    chosen.push(ck as usize);
+                }
+            }
+            assert_eq!(
+                chosen.len(),
+                cap as usize,
+                "stage_cap={cap} must schedule exactly {cap} kids"
+            );
+            for &k in &chosen {
+                covered.insert(k);
+            }
+            chosen.sort_unstable();
+            distinct_slices.insert(chosen);
+        }
+        assert!(
+            distinct_slices.len() >= 4,
+            "rotation must cover multiple distinct slices across salts (got {})",
+            distinct_slices.len()
+        );
+        assert!(
+            covered.iter().any(|&k| k >= cap as usize),
+            "high-index kids (>= stage_cap={cap}) must not be starved (covered={covered:?})"
+        );
+        assert!(
+            covered.iter().any(|&k| k * 4 >= live_n * 3),
+            "tail kids in top quartile of live_n={live_n} must be covered across salts (covered={covered:?})"
+        );
+
+        // Same salt must be 100% deterministic.
+        let mut l1 = Lattice::new(StepState::begin(&state, 42)).unwrap();
+        let at1 = l1.reach(key).unwrap().unwrap();
+        let mut r1 = Rooted::new(at1);
+        let mut n1 = Vec::new();
+        let _ = l1.advance_rooted(&mut r1, &rp, &mut n1).unwrap();
+        let mut l2 = Lattice::new(StepState::begin(&state, 42)).unwrap();
+        let at2 = l2.reach(key).unwrap().unwrap();
+        let mut r2 = Rooted::new(at2);
+        let mut n2 = Vec::new();
+        let _ = l2.advance_rooted(&mut r2, &rp, &mut n2).unwrap();
+        assert_eq!(r1.todo, r2.todo);
+        assert_eq!(r1.cur_kid, r2.cur_kid);
     }
 }
 

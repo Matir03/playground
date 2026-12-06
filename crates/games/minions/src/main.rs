@@ -9,7 +9,7 @@ mod soak;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use std::env;
+use std::env::{self, var as env_var};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -93,6 +93,37 @@ struct LatticeGenPhase5Args {
     /// redistributing any stage deficit cleanly across remaining stages).
     #[arg(long)]
     rooted_stage_balance: bool,
+}
+
+#[derive(Args)]
+struct LatticeGenExploreArgs {
+    /// Boltzmann-Q root selection initial temperature (`0.0` = off / legacy visit-temp).
+    #[arg(long, default_value_t = 0.0)]
+    root_q_temp: f64,
+    /// Asymptotic floor temperature for Boltzmann-Q root selection (`0.0` = decays to 0).
+    #[arg(long, default_value_t = 0.0)]
+    root_q_temp_min: f64,
+    /// Exponential decay timescale in turns for Boltzmann-Q root selection (default `8.0`).
+    #[arg(long, default_value_t = 8.0)]
+    root_q_decay: f64,
+    /// Per-turn full-support exploratory tail draw probability (`0.0` = off).
+    #[arg(long, default_value_t = 0.0)]
+    traj_eps: f64,
+    /// Boltzmann-Q temperature for `--traj-eps` exploratory tail draws (`0.0` = uniform).
+    #[arg(long, default_value_t = 0.0)]
+    traj_eps_temp: f64,
+    /// Off-policy outcome masking Q-drop threshold (`< 0.0` = off; when `>= 0.0`, flushes prior
+    /// `lv_t1_pending` turns as unlabeled on exploratory tail draws or `q_best - q_picked > threshold`).
+    #[arg(long, default_value_t = -1.0, allow_hyphen_values = true)]
+    mask_explore_dq: f32,
+    /// Probability in `[0.0, 1.0]` of queueing rooted T2 supervision on decided-stopped turns
+    /// (`< 0.0` = legacy `--decided-skip-rooted` bool).
+    #[arg(long, default_value_t = -1.0, allow_hyphen_values = true)]
+    decided_rooted_prob: f32,
+    /// Rotate depth-0 round-robin live kids by a deterministic hash offset when `--rooted-cap-moves`/
+    /// `--rooted-cap-spawns` truncates `live` (`RootedParams::cap_rotate`, default `false`).
+    #[arg(long)]
+    rooted_cap_rotate: bool,
 }
 
 #[derive(Subcommand)]
@@ -1454,6 +1485,9 @@ struct LatticeGenArgs {
     /// Tier-2 PUCT visit-adaptive cooling (`Lattice::puct_cool`, `T_eff = t2_puct_temp + t2_puct_cool * ln(1 + descents)`; 0.0 = off).
     #[arg(long, default_value_t = 0.0)]
     t2_puct_cool: f32,
+    /// Tier-2 PUCT per-variable (or joint canonical) uniform mixture prior floor over live kids (`Lattice::prior_floor`; 0.0 = off).
+    #[arg(long, default_value_t = 0.0)]
+    t2_prior_floor: f32,
     /// Tier-2 PUCT variable ordering (`Lattice::var_order`: 0=all compete, 1=max-entropy, 2=min-entropy, 3=rand-node, 4=rand-visit).
     #[arg(long, default_value_t = 0)]
     t2_var_order: u8,
@@ -1609,6 +1643,8 @@ struct LatticeGenArgs {
     temp1_min_frac: f32,
     #[command(flatten)]
     phase5: LatticeGenPhase5Args,
+    #[command(flatten)]
+    explore: LatticeGenExploreArgs,
     /// KataGo playout-cap randomization: probability of a full (`n1`) recorded turn (`1.0` = off).
     #[arg(long, default_value_t = 1.0)]
     pcr_prob: f32,
@@ -3419,8 +3455,8 @@ async fn main() -> anyhow::Result<()> {
         Cmd::LatticeGen(lg) => {
             let LatticeGenArgs {
             out, onnx, ep, batcher, workers, games, n1, inflight, n2, c1, c2, pw_c, pw_alpha, backup_p, backup_p_deep, widen_option, widen_weight, frac_visits, frac_temp, mutant_p, mutant_fast, mutant_cap, mutant_guide_temp, var_priors_skip_inherit, mutant_p_deep, mutant_warmup, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries,
-            temp1, temp1_min_frac, phase5, pcr_prob, pcr_n1, pcr_fast_value, decided_n1, decided_margin, decided_spread, decided_skip_rooted, turn_cap, points_to_win, mp_probs, decided_min_turn, decided_skip_quota, t1_early_n1, t1_early_turns, pick_lcb_c, pick_lcb_min_n, latgen_core_pool_burst, anchor, game_log, game_log_t2_every, from_start, random_handicap, handicap_std, handicap, ramp_secs, stepwise, step_search, step_n1, step_temp, step_dir_alpha, step_dir_frac, step_uniform_frac, dir1_alpha, dir1_frac, temp2, dir2_alpha, dir2_frac, from_end_mean, from_end_median, start_turn_mean, start_turn_max, open_turns_median, open_turns_spread, open_turns_zero_frac, turns_left_median, open_money_jitter, t1_final, drain_games, carryover, carryover_in, carryover_out, var_out, var_per_turn, var_early_mult, var_t1_prob, var_t1_temp, var_t2_temp, var_dir_alpha, var_dir_frac, var_no_chosen, random_start_parity, free_root_widen, early_widen_stop, deep_workers, deep_games, deep_n1, deep_backup_p, deep_t2_backfill, even_open_tau, even_open_tol, secs,
-            target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, harvest_prior, harvest_t2like, harvest_t2desc, harvest_exhausted, harvest_kid_turns, harvest_implicit, keep_tree, keep_tree_protect_top, harvest_t1, target_shrink, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_skip_forced, rooted_min_fates, rooted_min_moves, rooted_min_spawns, rooted_cap_moves, rooted_cap_spawns, rooted_spawn_debias, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_keep, rank_visits, rank_orders, rank_lcb_c, kth_cdf, kth_own, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, quick, quick_stages, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, ts_a, ts_b, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_ew_rel, core_pool_revisit_cap, core_pool_max_park, core_pool_burst_min_revisits, core_pool_burst_screen, core_pool_deep_min, core_pool_burst_cap, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, energy_1n_core_strict, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, pipeline, openings, open_workers, pool, refill_to, random_map_frac, water_frac, std_map_frac,
+            temp1, temp1_min_frac, phase5, explore, pcr_prob, pcr_n1, pcr_fast_value, decided_n1, decided_margin, decided_spread, decided_skip_rooted, turn_cap, points_to_win, mp_probs, decided_min_turn, decided_skip_quota, t1_early_n1, t1_early_turns, pick_lcb_c, pick_lcb_min_n, latgen_core_pool_burst, anchor, game_log, game_log_t2_every, from_start, random_handicap, handicap_std, handicap, ramp_secs, stepwise, step_search, step_n1, step_temp, step_dir_alpha, step_dir_frac, step_uniform_frac, dir1_alpha, dir1_frac, temp2, dir2_alpha, dir2_frac, from_end_mean, from_end_median, start_turn_mean, start_turn_max, open_turns_median, open_turns_spread, open_turns_zero_frac, turns_left_median, open_money_jitter, t1_final, drain_games, carryover, carryover_in, carryover_out, var_out, var_per_turn, var_early_mult, var_t1_prob, var_t1_temp, var_t2_temp, var_dir_alpha, var_dir_frac, var_no_chosen, random_start_parity, free_root_widen, early_widen_stop, deep_workers, deep_games, deep_n1, deep_backup_p, deep_t2_backfill, even_open_tau, even_open_tol, secs,
+            target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, harvest_prior, harvest_t2like, harvest_t2desc, harvest_exhausted, harvest_kid_turns, harvest_implicit, keep_tree, keep_tree_protect_top, harvest_t1, target_shrink, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_skip_forced, rooted_min_fates, rooted_min_moves, rooted_min_spawns, rooted_cap_moves, rooted_cap_spawns, rooted_spawn_debias, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_keep, rank_visits, rank_orders, rank_lcb_c, kth_cdf, kth_own, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_prior_floor, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, quick, quick_stages, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, ts_a, ts_b, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_ew_rel, core_pool_revisit_cap, core_pool_max_park, core_pool_burst_min_revisits, core_pool_burst_screen, core_pool_deep_min, core_pool_burst_cap, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, energy_1n_core_strict, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, pipeline, openings, open_workers, pool, refill_to, random_map_frac, water_frac, std_map_frac,
             } = *lg;
             minions_engine::steps::LAZY_WITNESS.store(!no_lazy_witness, std::sync::atomic::Ordering::Relaxed);
             if cuda_graph {
@@ -3457,7 +3493,7 @@ async fn main() -> anyhow::Result<()> {
                 games,
                 n1,
                 inflight1: inflight,
-                t1: T1Params { c_puct: c1, pw_c, pw_alpha, backup_p, backup_p_deep, widen_option, widen_weight, frac_visits, frac_temp, mutant_p, mutant_fast, mutant_cap, mutant_guide_temp, var_priors_skip_inherit, mutant_p_deep, mutant_warmup, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries, c2, energy_prior, energy_temp, value_prior_tau, quick, quick_stages: stage_mask(&quick_stages)?, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, ts_a, ts_b, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_ew_rel, core_pool_revisit_cap, core_pool_max_park, core_pool_burst_min_revisits, core_pool_burst_screen, core_pool_deep_min, core_pool_burst_cap, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, energy_1n_core_strict, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, early_widen_stop, keep_tree_protect_top, pick_lcb_c, pick_lcb_min_n, if_ratio: env::var("LATTICE_IFR").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0), if_min: env::var("LATTICE_IFM").ok().and_then(|v| v.parse().ok()).unwrap_or(16), ..Default::default() },
+                t1: T1Params { c_puct: c1, pw_c, pw_alpha, backup_p, backup_p_deep, widen_option, widen_weight, frac_visits, frac_temp, mutant_p, mutant_fast, mutant_cap, mutant_guide_temp, var_priors_skip_inherit, mutant_p_deep, mutant_warmup, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries, c2, energy_prior, energy_temp, value_prior_tau, quick, quick_stages: stage_mask(&quick_stages)?, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, ts_a, ts_b, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_ew_rel, core_pool_revisit_cap, core_pool_max_park, core_pool_burst_min_revisits, core_pool_burst_screen, core_pool_deep_min, core_pool_burst_cap, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, energy_1n_core_strict, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_prior_floor, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, early_widen_stop, keep_tree_protect_top, pick_lcb_c, pick_lcb_min_n, if_ratio: env_var("LATTICE_IFR").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0), if_min: env_var("LATTICE_IFM").ok().and_then(|v| v.parse().ok()).unwrap_or(16), ..Default::default() },
                 walk: minions_engine::lattice::WalkParams {
                     n2,
                     c2,
@@ -3477,6 +3513,12 @@ async fn main() -> anyhow::Result<()> {
                 temp1_early: phase5.temp1_early,
                 temp1_early_turns: phase5.temp1_early_turns,
                 temp1_greedy_turn: phase5.temp1_greedy_turn,
+                root_q_temp: explore.root_q_temp,
+                root_q_temp_min: explore.root_q_temp_min,
+                root_q_decay: explore.root_q_decay,
+                traj_eps: explore.traj_eps,
+                traj_eps_temp: explore.traj_eps_temp,
+                mask_explore_dq: explore.mask_explore_dq,
                 pcr_prob,
                 pcr_n1,
                 pcr_fast_value,
@@ -3484,6 +3526,7 @@ async fn main() -> anyhow::Result<()> {
                 decided_margin,
                 decided_spread,
                 decided_skip_rooted,
+                decided_rooted_prob: explore.decided_rooted_prob,
                 decided_min_turn,
                 turn_cap,
                 points_to_win,
@@ -3604,6 +3647,7 @@ async fn main() -> anyhow::Result<()> {
                     cap_moves: rooted_cap_moves,
                     cap_spawns: rooted_cap_spawns,
                     spawn_debias: rooted_spawn_debias,
+                    cap_rotate: explore.rooted_cap_rotate,
                 },
                 rooted_secs,
                 rooted_per_t1,

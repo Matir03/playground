@@ -1795,6 +1795,7 @@ pub fn apply_t1x(params: &mut T1Params, t1x: &[(String, f32)]) -> Result<()> {
             "t2vp" => params.t2_value_prior_tau = *v,
             "t2pt" => params.t2_puct_temp = *v,
             "t2pc" => params.t2_puct_cool = *v,
+            "t2pf" => params.t2_prior_floor = *v,
             "t2vo" => params.t2_var_order = *v as u8,
             "csplit" => params.combat_split = *v != 0.0,
             "t2rs" => params.t2_r_synergy = *v,

@@ -178,6 +178,27 @@ pub struct GenConfig {
     /// `turn >= temp1_greedy_turn`, also activating `pick_lcb_c` when Dirichlet is off;
     /// `0` = off).
     pub temp1_greedy_turn: u32,
+    /// Boltzmann-Q root selection initial temperature (`0.0` = off / legacy visit-temp):
+    /// samples root child `i` with weight `exp((q_i - q_max) / tau(played))` across all
+    /// visited root children (`done_n >= 1`, fallback all children) with no `min_frac`
+    /// truncation and no turn-10 greedy cliff.
+    pub root_q_temp: f64,
+    /// Asymptotic floor temperature for Boltzmann-Q root selection (`0.0` = decays to 0).
+    pub root_q_temp_min: f64,
+    /// Exponential decay timescale in turns for Boltzmann-Q root selection
+    /// (`tau(t) = tau_min + (tau0 - tau_min) * exp(-t / decay)` when `> 0.0`, else constant `tau0`).
+    pub root_q_decay: f64,
+    /// Per-turn full-support exploratory tail draw probability (`0.0` = off): independent
+    /// of turn number, samples from uniform (when `traj_eps_temp <= 0.0`) or Boltzmann-Q
+    /// (at `traj_eps_temp`) over visited root children and marks `was_explore_tail = true`.
+    pub traj_eps: f64,
+    /// Temperature for `traj_eps` exploratory tail draws (`0.0` = uniform over root children).
+    pub traj_eps_temp: f64,
+    /// Off-policy outcome masking threshold (`< 0.0` = off): when `>= 0.0`, if
+    /// `was_explore_tail || (q_best - q_picked > mask_explore_dq)`, flush `lv_t1_pending`
+    /// for this game as unlabeled (`winner = 0`, preserving clean MCTS Bellman `root_v`)
+    /// so subsequent turns start a clean-outcome suffix.
+    pub mask_explore_dq: f32,
     /// KataGo playout-cap randomization: probability of a full (`n1`) recorded turn
     /// (`1.0` = off; when `< 1.0 && pcr_n1 > 0 && pcr_n1 < n1`, remaining turns
     /// search to `pcr_n1`, play a move, and skip recording `t1`/`t1e`/`t2`).
@@ -196,6 +217,9 @@ pub struct GenConfig {
     pub decided_spread: f32,
     /// When `true`, skip queueing `rooted_q` T2 roots on decided-stopped turns (default `false`).
     pub decided_skip_rooted: bool,
+    /// Probability in `[0.0, 1.0]` of queueing `rooted_q` T2 roots on decided-stopped turns
+    /// (`< 0.0` = legacy `decided_skip_rooted` bool).
+    pub decided_rooted_prob: f32,
     /// Minimum `state.turn` to allow `decided_n1` early stop and `decided_skip_rooted` (`0` = legacy all turns;
     /// anchored to `turns_left <= MAX_TURNS - decided_min_turn` so it stays cap-invariant at cap 30/40/50).
     pub decided_min_turn: u32,
@@ -1620,6 +1644,10 @@ pub struct GenCounters {
     pub pcr_fast_value_records: AtomicU64,
     /// Full turns stopped early by adaptive decided-turn check (`--decided-n1 > 0`).
     pub decided_stops: AtomicU64,
+    /// Turns where `--traj-eps` drew an exploratory tail root child.
+    pub explore_tail_picks: AtomicU64,
+    /// Turns where `--mask-explore-dq` flushed pending `lv_t1_pending` outcomes as unlabeled.
+    pub explore_outcome_masks: AtomicU64,
     pub t1_records: AtomicU64,
     /// `lview` root tier-1 records stamped with a finished game outcome vs flushed unfinished (`outcome == 0`).
     pub t1_outcomes_labeled: AtomicU64,
@@ -3707,6 +3735,7 @@ impl Worker<'_> {
         lat.value_prior_tau = self.cfg.t1.t2_value_prior_tau;
         lat.puct_temp = self.cfg.t1.t2_puct_temp;
         lat.puct_cool = self.cfg.t1.t2_puct_cool;
+        lat.prior_floor = self.cfg.t1.t2_prior_floor;
         lat.var_order = self.cfg.t1.t2_var_order;
         lat.combat_split = self.cfg.t1.combat_split;
         lat.r_synergy = self.cfg.t1.t2_r_synergy;
@@ -5742,8 +5771,34 @@ impl Worker<'_> {
         let played = u32::from(played_turns(self.cfg, &root.state.base));
         let root_decided_ok = decided_turn_ok(&root.state.base, self.cfg.decided_min_turn);
         let (eff_temp1, eff_dir1_frac) = effective_temp1_dir1(self.cfg, played);
-        let pick = if decided_stopped {
+        if decided_stopped {
             self.c.decided_stops.fetch_add(1, Relaxed);
+        }
+        let mut was_explore_tail = false;
+        let pick = if self.cfg.traj_eps > 0.0
+            && root.children.len() > 1
+            && self.rng.gen::<f64>() < self.cfg.traj_eps
+        {
+            was_explore_tail = true;
+            self.c.explore_tail_picks.fetch_add(1, Relaxed);
+            let (cands, qs) = root_children_qs(t1);
+            if self.cfg.traj_eps_temp > 0.0 {
+                cands[pick_boltzmann_q(&qs, self.cfg.traj_eps_temp, &mut self.rng)]
+            } else {
+                cands[self.rng.gen_range(0..cands.len())]
+            }
+        } else if self.cfg.root_q_temp > 0.0
+            && (!decided_stopped || self.cfg.root_q_temp_min > 0.0)
+        {
+            let tau = boltzmann_q_tau(
+                self.cfg.root_q_temp,
+                self.cfg.root_q_temp_min,
+                self.cfg.root_q_decay,
+                played,
+            );
+            let (cands, qs) = root_children_qs(t1);
+            cands[pick_boltzmann_q(&qs, tau, &mut self.rng)]
+        } else if decided_stopped {
             if self.cfg.t1.pick_lcb_c > 0.0 {
                 t1.best_child().expect("root has children")
             } else {
@@ -5781,6 +5836,45 @@ impl Worker<'_> {
                 &mut self.rng,
             )]
         };
+        let should_mask = if self.cfg.mask_explore_dq >= 0.0 {
+            if was_explore_tail {
+                true
+            } else {
+                let mut q_best_2 = f64::NEG_INFINITY;
+                let mut q_best_1 = f64::NEG_INFINITY;
+                let mut any_visited = false;
+                for &c in &root.children {
+                    let ch = &t1.nodes[c as usize];
+                    let dn = ch.done_n();
+                    if dn >= 1 {
+                        any_visited = true;
+                        let q = ch.done_q_for_parent().unwrap_or_else(|| ch.q_for_parent());
+                        if q.is_finite() {
+                            if dn >= 2 {
+                                q_best_2 = q_best_2.max(q);
+                            }
+                            q_best_1 = q_best_1.max(q);
+                        }
+                    }
+                }
+                let pn = &t1.nodes[pick as usize];
+                match pn.done_q_for_parent() {
+                    None => any_visited,
+                    Some(q_picked) => {
+                        let q_best = if q_best_2.is_finite() {
+                            q_best_2
+                        } else {
+                            q_best_1
+                        };
+                        q_best.is_finite()
+                            && q_picked.is_finite()
+                            && (q_best - q_picked) > f64::from(self.cfg.mask_explore_dq)
+                    }
+                }
+            }
+        } else {
+            false
+        };
         let keep_pick = self.cfg.keep_tree
             && !self.cfg.anchor
             && !first_turn_only()
@@ -5793,13 +5887,27 @@ impl Worker<'_> {
             self.record_turn_skip_ex(t1, keep_pick.then_some(pick), decided_stopped)?;
             if self.cfg.anchor {
                 if let Some(task) = self.anchor_task(t1, pick)? {
+                    if should_mask && self.lv_t1_pending.contains_key(&salt) {
+                        self.finish_lv_t1(salt, 0, 0)?;
+                        self.c.explore_outcome_masks.fetch_add(1, Relaxed);
+                    }
                     return Ok(Next::Replace(vec![task]));
                 }
                 // No path to the picked turn: play it.
             } else if self.cfg.distill_tau > 0.0 {
                 // Distilling: the expansions are the tier-2 records.
             } else if self.cfg.rooted_frac > 0.0 {
-                if !(decided_stopped && root_decided_ok && self.cfg.decided_skip_rooted) {
+                let queue_rooted = if decided_stopped && root_decided_ok {
+                    if self.cfg.decided_rooted_prob >= 0.0 {
+                        let p = f64::from(self.cfg.decided_rooted_prob.clamp(0.0, 1.0));
+                        p >= 1.0 || (p > 0.0 && self.rng.gen::<f64>() < p)
+                    } else {
+                        !self.cfg.decided_skip_rooted
+                    }
+                } else {
+                    true
+                };
+                if queue_rooted {
                     let target = t1.nodes[pick as usize].sink;
                     if target != NONE {
                         if let (Some(mut lat), Some(q)) = (t1.nodes[0].lattice.take(), self.rooted_q)
@@ -5878,6 +5986,10 @@ impl Worker<'_> {
             if self.cfg.keep_tree {
                 self.record_interior_skip(t1, keep_pick.then_some(pick))?;
             }
+        }
+        if should_mask && self.lv_t1_pending.contains_key(&salt) {
+            self.finish_lv_t1(salt, 0, 0)?;
+            self.c.explore_outcome_masks.fetch_add(1, Relaxed);
         }
         if self.glog.is_some() {
             let label = turn_label_node(&t1.nodes[0].state, &t1.nodes[pick as usize]);
@@ -6663,6 +6775,89 @@ fn pick_root_child(
     kept[noisy_pick(&kept_visits, temp, alpha, frac, rng)]
 }
 
+/// Smooth exponential temperature schedule for Boltzmann-Q root selection:
+/// `tau(t) = tau_min + (tau0 - tau_min) * exp(-t / decay)` when `decay > 0.0`,
+/// else constant `tau0`.
+#[inline]
+fn boltzmann_q_tau(tau0: f64, tau_min: f64, decay: f64, played: u32) -> f64 {
+    let t0 = if tau0 > 0.0 { tau0 } else { 0.0 };
+    let tmin = if tau_min > 0.0 { tau_min.min(t0) } else { 0.0 };
+    if decay > 0.0 {
+        tmin + (t0 - tmin) * (-(f64::from(played)) / decay).exp()
+    } else {
+        t0
+    }
+}
+
+/// Sample an index from `qs` via Boltzmann softmax `w_i = exp((q_i - q_max) / tau)`.
+/// Preserves strictly positive probability for all entries whenever `tau > 0.0`.
+fn pick_boltzmann_q(qs: &[f64], tau: f64, rng: &mut impl Rng) -> usize {
+    if qs.len() <= 1 {
+        return 0;
+    }
+    let mut best = 0usize;
+    let mut q_max = f64::NEG_INFINITY;
+    for (i, &q) in qs.iter().enumerate() {
+        if q > q_max {
+            q_max = q;
+            best = i;
+        }
+    }
+    if tau <= 0.0 || !q_max.is_finite() {
+        return best;
+    }
+    let mut sum = 0.0f64;
+    let mut ws = Vec::with_capacity(qs.len());
+    for &q in qs {
+        let w = if q.is_finite() {
+            ((q - q_max) / tau).exp()
+        } else {
+            0.0
+        };
+        ws.push(w);
+        sum += w;
+    }
+    if !(sum > 0.0 && sum.is_finite()) {
+        return best;
+    }
+    let mut u = rng.gen::<f64>() * sum;
+    for (i, &w) in ws.iter().enumerate() {
+        u -= w;
+        if u < 0.0 {
+            return i;
+        }
+    }
+    ws.len() - 1
+}
+
+/// Return `(child_ids, child_root_qs)` for all visited root children (`done_n >= 1`),
+/// or all root children if none have `done_n >= 1`.
+fn root_children_qs(t1: &Tier1) -> (Vec<u32>, Vec<f64>) {
+    let root = &t1.nodes[0];
+    let mut cands = Vec::with_capacity(root.children.len());
+    let mut qs = Vec::with_capacity(root.children.len());
+    for &c in &root.children {
+        let ch = &t1.nodes[c as usize];
+        if ch.done_n() >= 1 {
+            cands.push(c);
+            qs.push(ch.done_q_for_parent().unwrap_or_else(|| ch.q_for_parent()));
+        }
+    }
+    if cands.is_empty() {
+        for &c in &root.children {
+            let ch = &t1.nodes[c as usize];
+            cands.push(c);
+            let q = if ch.n == 0 && ch.pm.is_none() {
+                0.5
+            } else {
+                ch.q_for_parent()
+            };
+            qs.push(q);
+        }
+    }
+    (cands, qs)
+}
+
 /// Compute turn-scheduled `(temp1, dir1_frac)` for a root search at `turn`.
 ///
 /// - When `temp1_greedy_turn > 0 && turn >= temp1_greedy_turn`: effective `temp1 = 0.0`.
@@ -6677,7 +6872,13 @@ fn pick_root_child(
 #[inline]
 fn played_turns(cfg: &GenConfig, state: &MinionsState) -> u16 {
     if cfg.turn_cap > 0 {
-        cfg.turn_cap.saturating_sub(state.turns_left())
+        let cap = if state.turn_cap > cfg.turn_cap {
+            cfg.turn_cap
+                .saturating_mul(u16::from(state.points_to_win.max(1)))
+        } else {
+            cfg.turn_cap
+        };
+        cap.saturating_sub(state.turns_left())
     } else {
         state.turn
     }
@@ -7243,6 +7444,9 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         "lattice-gen: --points-to-win must be >= 1, got {}",
         cfg.points_to_win
     );
+    if cfg.mask_explore_dq >= 0.0 && cfg.t1_final {
+        bail!("lattice-gen: --mask-explore-dq cannot be combined with --t1-final");
+    }
     if !cfg.mp_probs.is_empty() {
         let sum: f64 = cfg.mp_probs.iter().map(|&(_, w)| w).sum();
         ensure!(
@@ -7917,16 +8121,18 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         } else {
             String::new()
         };
+        let rooted_str = if cfg.decided_rooted_prob >= 0.0 {
+            format!(" rooted-prob {:.2}", cfg.decided_rooted_prob.clamp(0.0, 1.0))
+        } else if cfg.decided_skip_rooted {
+            " skip-rooted".to_string()
+        } else {
+            String::new()
+        };
         eprintln!(
-            "  decided-turn early stops (--decided-n1 {} margin {:.3} spread {:.3}{min_turn_str}{}{}): {} / {} turns",
+            "  decided-turn early stops (--decided-n1 {} margin {:.3} spread {:.3}{min_turn_str}{rooted_str}{}): {} / {} turns",
             cfg.decided_n1,
             cfg.decided_margin,
             cfg.decided_spread,
-            if cfg.decided_skip_rooted {
-                " skip-rooted"
-            } else {
-                ""
-            },
             if cfg.decided_skip_quota {
                 " skip-quota"
             } else {
@@ -7934,6 +8140,13 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
             },
             c.decided_stops.load(Relaxed),
             c.turns.load(Relaxed),
+        );
+    }
+    let explore_tail_picks = c.explore_tail_picks.load(Relaxed);
+    let explore_outcome_masks = c.explore_outcome_masks.load(Relaxed);
+    if explore_tail_picks > 0 || explore_outcome_masks > 0 {
+        eprintln!(
+            "  principled explore: {explore_tail_picks} tail picks, {explore_outcome_masks} outcome-mask flushes"
         );
     }
     if std::env::var("STEPS_INC_VERIFY").is_ok_and(|v| v == "1") {
@@ -8595,16 +8808,16 @@ mod tests {
     use serde_json::{from_slice, from_str, json, to_vec, Value};
 
     use super::{
-        atomic_tmp_path, build_var_pool, decided_turn_ok, effective_temp1_dir1, encode_turn_lv,
-        generate, is_decided_turn, load_carryover, load_mvar, load_pool, make_worker, outcome_z,
-        parse_mp_probs, pick_root_child, played_turns, req_is_t1, rooted_phase, save_carryover,
-        save_mvar, save_pool, select_stage_balanced, t1_batch_should_send, t1_quota_progress,
-        terminal_winner_turn, var_early_mult_at, var_pool_quotas, CarriedGame, CarryoverMeta,
-        DecidedState, GenConfig, GenCounters, Next, Req, RootedGroup, RootedPool, Task,
-        VarPoolConfig, VarRec, Worker, WorkerAbortGuard, CARRYOVER_MAGIC, CARRYOVER_VERSION,
-        E_REC_BYTES,
-        E_REC_BYTES_S16, HANDICAP_MEAN, MVAR_MAGIC, OLD_REC_BYTES, OLD_REC_BYTES_S16, T2_KID_BYTES,
-        T2_REC_BYTES, T2_REC_BYTES_S16, VAR_SRC_CHOSEN, VAR_SRC_T1, VAR_SRC_T2,
+        atomic_tmp_path, boltzmann_q_tau, build_var_pool, decided_turn_ok, effective_temp1_dir1,
+        encode_turn_lv, generate, is_decided_turn, load_carryover, load_mvar, load_pool,
+        make_worker, outcome_z, parse_mp_probs, pick_boltzmann_q, pick_root_child, played_turns,
+        req_is_t1, rooted_phase, save_carryover, save_mvar, save_pool, select_stage_balanced,
+        t1_batch_should_send, t1_quota_progress, terminal_winner_turn, var_early_mult_at,
+        var_pool_quotas, CarriedGame, CarryoverMeta, DecidedState, GenConfig, GenCounters, Next,
+        Req, RootedGroup, RootedPool, Task, VarPoolConfig, VarRec, Worker, WorkerAbortGuard,
+        CARRYOVER_MAGIC, CARRYOVER_VERSION, E_REC_BYTES, E_REC_BYTES_S16, HANDICAP_MEAN,
+        MVAR_MAGIC, OLD_REC_BYTES, OLD_REC_BYTES_S16, T2_KID_BYTES, T2_REC_BYTES, T2_REC_BYTES_S16,
+        VAR_SRC_CHOSEN, VAR_SRC_T1, VAR_SRC_T2,
     };
     use crate::game::{
         Minions, MinionsState, LEGACY_STATE_BYTES, MAX_TURNS, STATE_BYTES, STATE_BYTES_V2,
@@ -8687,6 +8900,12 @@ mod tests {
             temp1_early: 0.0,
             temp1_early_turns: 0,
             temp1_greedy_turn: 0,
+            root_q_temp: 0.0,
+            root_q_temp_min: 0.0,
+            root_q_decay: 8.0,
+            traj_eps: 0.0,
+            traj_eps_temp: 0.0,
+            mask_explore_dq: -1.0,
             pcr_prob: 1.0,
             pcr_n1: 0,
             pcr_fast_value: false,
@@ -8694,6 +8913,7 @@ mod tests {
             decided_margin: 0.23,
             decided_spread: 0.02,
             decided_skip_rooted: false,
+            decided_rooted_prob: -1.0,
             decided_min_turn: 0,
             turn_cap: MAX_TURNS,
             points_to_win: 1,
@@ -13457,5 +13677,341 @@ mod tests {
         t1.nodes[c1].n = 300;
         wk.energy_group(&t1, 0).unwrap();
         assert_eq!(c.energy_groups.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn boltzmann_q_root_selection_full_support_and_decay() {
+        // 1. Verify smooth exponential decay schedule `tau(t)` never zeroes out and has no cliff.
+        let tau0 = 0.10;
+        let tau_min = 0.01;
+        let decay = 8.0;
+        let t0 = boltzmann_q_tau(tau0, tau_min, decay, 0);
+        let t4 = boltzmann_q_tau(tau0, tau_min, decay, 4);
+        let t10 = boltzmann_q_tau(tau0, tau_min, decay, 10);
+        let t11 = boltzmann_q_tau(tau0, tau_min, decay, 11);
+        let t200 = boltzmann_q_tau(tau0, tau_min, decay, 200);
+        assert!((t0 - tau0).abs() < 1e-12);
+        assert!(t0 > t4 && t4 > t10 && t10 > t11 && t11 > t200);
+        assert!(t200 >= tau_min && (t200 - tau_min).abs() < 1e-9);
+        assert!(
+            (t10 - t11) < 0.01,
+            "decay across turn 10->11 must be smooth with no greedy cliff"
+        );
+        assert!(
+            (boltzmann_q_tau(tau0, tau_min, 0.0, 25) - tau0).abs() < 1e-12,
+            "decay <= 0 must keep constant tau0"
+        );
+        // NaN `root_q_temp_min` must sanitize cleanly to 0.0 (never return NaN).
+        let t_nan = boltzmann_q_tau(tau0, f64::NAN, decay, 8);
+        assert!(t_nan.is_finite() && t_nan > 0.0, "NaN tau_min must sanitize cleanly, got {t_nan}");
+        assert!((t_nan - tau0 * (-1.0f64).exp()).abs() < 1e-12);
+
+        // Multi-point `played_turns` scales `cfg.turn_cap` by `points_to_win` so 2-pt/3-pt
+        // games decay normally from turn 0 instead of pinning `played = 0`.
+        let dir_mp = tempdir().unwrap();
+        let mut cfg_mp = base_cfg(dir_mp.path().to_path_buf());
+        cfg_mp.turn_cap = 30;
+        for ptw in [1u8, 2, 3] {
+            let open = 4u16;
+            let mut st = MinionsState::with_bid(0)
+                .with_points_to_win(ptw)
+                .with_turn_cap(open + 30 * u16::from(ptw));
+            st.turn = open;
+            assert_eq!(played_turns(&cfg_mp, &st), 0, "ptw={ptw} at opening end");
+            st.turn = open + 6;
+            assert_eq!(played_turns(&cfg_mp, &st), 6, "ptw={ptw} after 6 played turns");
+        }
+
+        // 2. Empirical distribution over 20,000 draws: respects Q ordering and keeps strict full support.
+        let qs = [0.55, 0.50, 0.45, 0.35];
+        let tau = 0.05;
+        let mut rng = ChaCha8Rng::seed_from_u64(2026);
+        let mut counts = [0usize; 4];
+        let trials = 20_000usize;
+        for _ in 0..trials {
+            counts[pick_boltzmann_q(&qs, tau, &mut rng)] += 1;
+        }
+        assert!(
+            counts[0] > counts[1] && counts[1] > counts[2] && counts[2] > counts[3],
+            "Boltzmann-Q counts must strictly respect Q ordering: {counts:?}"
+        );
+        assert!(
+            counts[3] > 0,
+            "lowest-Q child must retain strictly positive probability (got 0)"
+        );
+        let raw_w: Vec<f64> = qs.iter().map(|&q| ((q - 0.55) / tau).exp()).collect();
+        let sum_w: f64 = raw_w.iter().sum();
+        for i in 0..4 {
+            let emp = counts[i] as f64 / trials as f64;
+            let exact = raw_w[i] / sum_w;
+            assert!(
+                (emp - exact).abs() < 0.015,
+                "arm {i} empirical {emp:.4} drifted from theoretical {exact:.4}"
+            );
+        }
+
+        // 3. End-to-end inside Worker::finish_turn_ex at turn 15 + decided_stopped = true
+        // with root_q_temp_min > 0: all visited root children retain strictly positive support.
+        let dir = tempdir().unwrap();
+        let t1_dir = dir.path().join("t1");
+        let t2_dir = dir.path().join("t2");
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
+        let mut cfg = base_cfg(dir.path().to_path_buf());
+        cfg.root_q_temp = 0.12;
+        cfg.root_q_temp_min = 0.05;
+        cfg.root_q_decay = 8.0;
+        cfg.temp1_greedy_turn = 10; // must be ignored when root_q_temp > 0
+        cfg.temp1_min_frac = 0.5; // must be ignored when root_q_temp > 0
+        cfg.rooted_frac = 0.0;
+        let c = GenCounters::default();
+        let mut wk = make_worker(&cfg, 0, true, 0, &t1_dir, &t2_dir, &c);
+
+        let mut base_pos = MinionsState::with_bid(0);
+        base_pos.turn = 15;
+        let mut base_t1 = Tier1::new(StepState::begin(&base_pos, 901), cfg.t1.clone());
+        base_t1.run(&HashLatticeEval, 24).unwrap();
+        assert!(base_t1.nodes[0].children.len() >= 3);
+        let kids: Vec<u32> = base_t1.nodes[0].children[..3].to_vec();
+        let mut seen = HashSet::new();
+        for trial in 0..120u64 {
+            let mut t1 = Tier1::new(StepState::begin(&base_pos, 901 + trial), cfg.t1.clone());
+            t1.run(&HashLatticeEval, 24).unwrap();
+            t1.nodes[0].children.truncate(3);
+            let child_ids = t1.nodes[0].children.clone();
+            for (i, (&cid, &q_root)) in child_ids.iter().zip([0.82, 0.80, 0.77].iter()).enumerate() {
+                let ch = &mut t1.nodes[cid as usize];
+                ch.n = if i == 0 { 100 } else { 1 };
+                ch.inflight = 0;
+                ch.short = 0.0;
+                ch.pm = Some(if ch.same_side { q_root } else { 1.0 - q_root });
+            }
+            let Next::Replace(tasks) = wk.finish_turn_ex(&mut t1, true, true).unwrap() else {
+                panic!("expected Next::Replace");
+            };
+            if let Some(Task::Search { t1: next_t1, .. }) = tasks.into_iter().find(|t| matches!(t, Task::Search { .. })) {
+                let picked_key = next_t1.nodes[0].state.real_base().key();
+                for (i, &cid) in t1.nodes[0].children.iter().enumerate() {
+                    if t1.nodes[cid as usize].state.real_base().key() == picked_key {
+                        seen.insert(i);
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            seen.len(),
+            kids.len(),
+            "all 3 visited root children (even n=1 below min_frac, turn 15, decided_stopped) must be sampled: seen={seen:?}"
+        );
+    }
+
+    #[test]
+    fn mask_explore_dq_flushes_prior_outcomes_cleanly() {
+        let dir = tempdir().unwrap();
+        let t1_dir = dir.path().join("t1");
+        let t2_dir = dir.path().join("t2");
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
+
+        let mut cfg = base_cfg(dir.path().to_path_buf());
+        cfg.lview = true;
+        cfg.t1_final = false;
+        cfg.temp1 = 0.0;
+        cfg.dir1_frac = 0.0;
+        cfg.mask_explore_dq = 0.05;
+        cfg.rooted_frac = 0.0;
+        cfg.chunk_records = 10_000;
+
+        let c = GenCounters::default();
+        let mut wk = make_worker(&cfg, 0, true, 0, &t1_dir, &t2_dir, &c);
+
+        let salt = 7777u64;
+        let mut expected_rvs = Vec::new();
+        let base_pos = MinionsState::with_bid(0);
+
+        // Helper to build a searched Tier1 at a given turn with controlled child visits/Qs
+        // and non-terminal children so `finish_turn_ex` keeps the game going.
+        let make_turn = |turn: u16, c0_n: u32, c0_q: f64, c1_n: u32, c1_q: f64| -> (Tier1, f32) {
+            let mut pos = base_pos.clone();
+            pos.turn = turn;
+            let mut t1 = Tier1::new(StepState::begin(&pos, salt), cfg.t1.clone());
+            t1.run(&HashLatticeEval, 20).unwrap();
+            let non_term: Vec<u32> = t1.nodes[0]
+                .children
+                .iter()
+                .copied()
+                .filter(|&cid| {
+                    let ch = &t1.nodes[cid as usize];
+                    ch.terminal.is_none() && !ch.state.is_terminal()
+                })
+                .take(2)
+                .collect();
+            assert_eq!(non_term.len(), 2, "need 2 non-terminal root children");
+            t1.nodes[0].children = non_term.clone();
+            for (&cid, &(n, q_root)) in non_term.iter().zip([(c0_n, c0_q), (c1_n, c1_q)].iter()) {
+                let ch = &mut t1.nodes[cid as usize];
+                ch.n = n;
+                ch.inflight = 0;
+                ch.short = 0.0;
+                ch.pm = Some(if ch.same_side { q_root } else { 1.0 - q_root });
+            }
+            let rv = t1.root_value() as f32;
+            (t1, rv)
+        };
+
+        // Turns 0 and 1: clean on-policy picks (c0 has higher visits AND highest Q -> dq == 0.0).
+        for turn in 0..2u16 {
+            let (mut t1, rv) = make_turn(turn, 50, 0.70, 10, 0.50);
+            expected_rvs.push(rv);
+            wk.finish_turn_ex(&mut t1, true, false).unwrap();
+        }
+        assert_eq!(wk.lv_t1_pending.get(&salt).map(Vec::len), Some(2));
+        assert_eq!(c.explore_outcome_masks.load(Relaxed), 0);
+        assert_eq!(c.t1_outcomes_unlabeled.load(Relaxed), 0);
+
+        // Turn 2 (t*): exploratory deviation where picked c0 has Q=0.40 while c1 has Q=0.80 (dq = 0.40 > 0.05).
+        {
+            let (mut t1, rv) = make_turn(2, 50, 0.40, 10, 0.80);
+            expected_rvs.push(rv);
+            wk.finish_turn_ex(&mut t1, true, false).unwrap();
+        }
+        assert!(
+            !wk.lv_t1_pending.contains_key(&salt),
+            "exploratory deviation at turn t*=2 must flush turns 0..=2 out of lv_t1_pending"
+        );
+        assert_eq!(c.explore_outcome_masks.load(Relaxed), 1);
+        assert_eq!(c.t1_outcomes_unlabeled.load(Relaxed), 3);
+        assert_eq!(c.t1_outcomes_labeled.load(Relaxed), 0);
+
+        // Turns 3 and 4: clean suffix turns (dq == 0.0).
+        for turn in 3..5u16 {
+            let (mut t1, rv) = make_turn(turn, 50, 0.75, 10, 0.55);
+            expected_rvs.push(rv);
+            wk.finish_turn_ex(&mut t1, true, false).unwrap();
+        }
+        assert_eq!(wk.lv_t1_pending.get(&salt).map(Vec::len), Some(2));
+
+        // Game ends at turn 5 with winner = 1 (side 0 wins).
+        wk.finish_lv_t1(salt, 1, 5).unwrap();
+        assert!(!wk.lv_t1_pending.contains_key(&salt));
+        assert_eq!(c.t1_records.load(Relaxed), 5);
+        assert_eq!(c.t1_outcomes_unlabeled.load(Relaxed), 3);
+        assert_eq!(c.t1_outcomes_labeled.load(Relaxed), 2);
+        assert_eq!(
+            c.t1_outcomes_labeled.load(Relaxed) + c.t1_outcomes_unlabeled.load(Relaxed),
+            c.t1_records.load(Relaxed),
+            "exact T1 record count conservation"
+        );
+        assert_eq!(wk.t1w.buf.len(), 5 * REC_BYTES);
+
+        for (i, &exp_rv) in expected_rvs.iter().enumerate() {
+            let rec = &wk.t1w.buf[i * REC_BYTES..(i + 1) * REC_BYTES];
+            let rv = f32::from_le_bytes(rec[4..8].try_into().unwrap());
+            let z = f32::from_le_bytes(rec[8..12].try_into().unwrap());
+            let code = u16::from_le_bytes(rec[OUTCOME_AT..OUTCOME_AT + 2].try_into().unwrap());
+            assert_eq!(
+                rv.to_bits(),
+                exp_rv.to_bits(),
+                "record {i} must preserve exact MCTS Bellman root_v"
+            );
+            if i <= 2 {
+                assert_eq!(code, 0, "turns 0..=t* must be flushed unlabeled (has_out=false)");
+                assert_eq!(z, 0.0, "turns 0..=t* must have z=0.0");
+            } else {
+                assert_ne!(code, 0, "clean suffix turns t*+1..end must receive real game outcome");
+                assert_eq!(z, outcome_z(code));
+            }
+        }
+
+        // Sub-case B: `traj_eps = 1.0` marks `was_explore_tail = true` and flushes even when `dq == 0.0`.
+        let mut cfg2 = cfg.clone();
+        cfg2.traj_eps = 1.0;
+        cfg2.mask_explore_dq = 0.50;
+        let c2 = GenCounters::default();
+        let mut wk2 = make_worker(&cfg2, 0, true, 1, &t1_dir, &t2_dir, &c2);
+        let (mut t1_tail, _) = make_turn(0, 50, 0.70, 10, 0.70);
+        wk2.finish_turn_ex(&mut t1_tail, true, false).unwrap();
+        assert_eq!(c2.explore_tail_picks.load(Relaxed), 1);
+        assert_eq!(c2.explore_outcome_masks.load(Relaxed), 1);
+        assert_eq!(c2.t1_outcomes_unlabeled.load(Relaxed), 1);
+        assert!(!wk2.lv_t1_pending.contains_key(&salt));
+
+        // Sub-case C: a noisy 1-visit outlier (`done_n == 1`) must NOT falsely mask a clean visit-argmax pick.
+        let c3 = GenCounters::default();
+        let mut wk3 = make_worker(&cfg, 0, true, 2, &t1_dir, &t2_dir, &c3);
+        let (mut t1_outlier, _) = make_turn(0, 50, 0.70, 1, 0.99);
+        wk3.finish_turn_ex(&mut t1_outlier, true, false).unwrap();
+        assert_eq!(
+            c3.explore_outcome_masks.load(Relaxed),
+            0,
+            "1-visit outlier must not falsely trigger outcome masking"
+        );
+        assert_eq!(wk3.lv_t1_pending.get(&salt).map(Vec::len), Some(1));
+
+        // Sub-case D: `--mask-explore-dq >= 0` + `--t1-final` is rejected cleanly at startup.
+        let mut cfg_bad = cfg.clone();
+        cfg_bad.t1_final = true;
+        assert!(
+            generate(&cfg_bad, Arc::new(HashLatticeEval)).is_err(),
+            "mask_explore_dq >= 0 + t1_final must bail cleanly"
+        );
+    }
+
+    #[test]
+    fn decided_rooted_prob_samples_positively() {
+        let dir = tempdir().unwrap();
+        let t1_dir = dir.path().join("t1");
+        let t2_dir = dir.path().join("t2");
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
+
+        let base_pos = MinionsState::with_bid(0);
+
+        let run_trials = |decided_skip_rooted: bool, decided_rooted_prob: f32, n_trials: usize| -> usize {
+            let mut cfg = base_cfg(dir.path().to_path_buf());
+            cfg.rooted_frac = 1.0;
+            cfg.decided_n1 = 4;
+            cfg.decided_min_turn = 0;
+            cfg.decided_skip_rooted = decided_skip_rooted;
+            cfg.decided_rooted_prob = decided_rooted_prob;
+            let c = GenCounters::default();
+            let rq = Mutex::new(Vec::new());
+            let mut wk = make_worker(&cfg, 0, true, 0, &t1_dir, &t2_dir, &c);
+            wk.rooted_q = Some(&rq);
+
+            let mut queued_turns = 0usize;
+            for trial in 0..n_trials {
+                let mut t1 = Tier1::new(StepState::begin(&base_pos, 5000 + trial as u64), cfg.t1.clone());
+                t1.run(&HashLatticeEval, 8).unwrap();
+                let before = c.rooted_queued.load(Relaxed);
+                wk.finish_turn_ex(&mut t1, true, true).unwrap();
+                if c.rooted_queued.load(Relaxed) > before {
+                    queued_turns += 1;
+                }
+            }
+            queued_turns
+        };
+
+        // Legacy default (`decided_rooted_prob = -1.0`, `decided_skip_rooted = true`): 0% queued.
+        assert_eq!(
+            run_trials(true, -1.0, 20),
+            0,
+            "legacy decided_rooted_prob < 0 with decided_skip_rooted=true must queue 0"
+        );
+
+        // Probabilistic `decided_rooted_prob = 0.25` (overrides `decided_skip_rooted = true`): ~25% queued.
+        let q25 = run_trials(true, 0.25, 200);
+        assert!(
+            (25..=75).contains(&q25),
+            "decided_rooted_prob=0.25 over 200 decided turns expected ~50 queued turns, got {q25}"
+        );
+
+        // `decided_rooted_prob = 1.0`: 100% queued.
+        assert_eq!(
+            run_trials(true, 1.0, 20),
+            20,
+            "decided_rooted_prob=1.0 must queue every decided turn"
+        );
     }
 }
