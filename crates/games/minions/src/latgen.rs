@@ -178,6 +178,11 @@ pub struct GenConfig {
     /// `turn >= temp1_greedy_turn`, also activating `pick_lcb_c` when Dirichlet is off;
     /// `0` = off).
     pub temp1_greedy_turn: u32,
+    /// Smooth exponential decay timescale in turns for root visit temperature
+    /// (`0.0` = legacy piecewise schedule; when `> 0.0`,
+    /// `tau(t) = temp1 + (max(temp1_early, temp1) - temp1) * exp(-t / temp1_decay)`
+    /// across all turns with no hard greedy turn cliff).
+    pub temp1_decay: f64,
     /// Boltzmann-Q root selection initial temperature (`0.0` = off / legacy visit-temp):
     /// samples root child `i` with weight `exp((q_i - q_max) / tau(played))` across all
     /// visited root children (`done_n >= 1`, fallback all children) with no `min_frac`
@@ -6905,7 +6910,15 @@ fn decided_turn_ok(state: &MinionsState, decided_min_turn: u32) -> bool {
 
 #[inline]
 fn effective_temp1_dir1(cfg: &GenConfig, turn: u32) -> (f64, f64) {
-    let temp1 = if cfg.temp1_greedy_turn > 0 && turn >= cfg.temp1_greedy_turn {
+    let temp1 = if cfg.temp1_decay > 0.0 {
+        let tmin = if cfg.temp1 > 0.0 { cfg.temp1 } else { 0.0 };
+        let t0 = if cfg.temp1_early > tmin {
+            cfg.temp1_early
+        } else {
+            tmin
+        };
+        tmin + (t0 - tmin) * (-f64::from(turn) / cfg.temp1_decay).exp()
+    } else if cfg.temp1_greedy_turn > 0 && turn >= cfg.temp1_greedy_turn {
         0.0
     } else if cfg.temp1_early_turns > 0 && cfg.temp1_early > 0.0 && turn < cfg.temp1_early_turns {
         cfg.temp1_early
@@ -8907,6 +8920,7 @@ mod tests {
             temp1_early: 0.0,
             temp1_early_turns: 0,
             temp1_greedy_turn: 0,
+            temp1_decay: 0.0,
             root_q_temp: 0.0,
             root_q_temp_min: 0.0,
             root_q_decay: 8.0,

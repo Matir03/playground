@@ -128,6 +128,11 @@ struct LatticeGenExploreArgs {
     /// (`< 0.0` = inherit `--t2-prior-floor`).
     #[arg(long, default_value_t = -1.0, allow_hyphen_values = true)]
     rooted_prior_floor: f32,
+    /// Smooth exponential decay timescale in turns for root visit temperature
+    /// (`0.0` = legacy piecewise schedule; when `> 0.0`,
+    /// `tau(t) = temp1 + (max(temp1_early, temp1) - temp1) * exp(-t / temp1_decay)`).
+    #[arg(long, default_value_t = 0.0)]
+    temp1_decay: f64,
 }
 
 #[derive(Subcommand)]
@@ -3517,6 +3522,7 @@ async fn main() -> anyhow::Result<()> {
                 temp1_early: phase5.temp1_early,
                 temp1_early_turns: phase5.temp1_early_turns,
                 temp1_greedy_turn: phase5.temp1_greedy_turn,
+                temp1_decay: explore.temp1_decay,
                 root_q_temp: explore.root_q_temp,
                 root_q_temp_min: explore.root_q_temp_min,
                 root_q_decay: explore.root_q_decay,
