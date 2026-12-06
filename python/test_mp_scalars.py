@@ -313,12 +313,28 @@ class TestMpScalars(unittest.TestCase):
                     self.assertLessEqual(res["verify"]["max_pytorch_fp32_prob_diff"], 1e-6)
                     self.assertLessEqual(res["verify"]["max_onnx_diff"], 1e-6)
 
-                    # Check meta.json & lattice.json saved n_scalars=22 and n_scalars_of reads 22
+                    # Check meta.json & lattice.json saved n_scalars=22 and bootstrap_match_equity=True
                     with open(os.path.join(dst, "meta.json")) as f:
-                        self.assertEqual(json.load(f)["n_scalars"], 22)
+                        dm = json.load(f)
+                        self.assertEqual(dm["n_scalars"], 22)
+                        self.assertTrue(dm["bootstrap_match_equity"])
                     with open(os.path.join(dst, "lattice.json")) as f:
-                        self.assertEqual(json.load(f)["n_scalars"], 22)
+                        dl = json.load(f)
+                        self.assertEqual(dl["n_scalars"], 22)
+                        self.assertTrue(dl["bootstrap_match_equity"])
                     self.assertEqual(L.n_scalars_of(os.path.join(dst, "net.pt")), 22)
+
+                    # Trained learner export_onnx NEVER sets bootstrap_match_equity (hands over to native 22-scalar equity)
+                    reexport_dir = os.path.join(tmp, "reexport_trained")
+                    os.makedirs(reexport_dir)
+                    net22_eval = L.build_t1("pos:16x2", hex_planes=hex_planes, n_scalars=22).to(self.dev).eval()
+                    net22_eval.load_state_dict(torch.load(os.path.join(dst, "net.pt"), map_location="cpu", weights_only=False))
+                    t2_22_eval = L.T2Net(16, 12, 2, lview=True, energy_arch="conv3x3_pool", kid_move_gather=True, n_scalars=22).to(self.dev).eval()
+                    t2_22_eval.load_state_dict(torch.load(os.path.join(dst, "t2.pt"), map_location="cpu", weights_only=False))
+                    L.export_onnx(L.Trunk(net22_eval).eval(), t2_22_eval, reexport_dir, self.dev, lview_v2=True, n_scalars=22)
+                    with open(os.path.join(reexport_dir, "lattice.json")) as f:
+                        re_lat = json.load(f)
+                    self.assertFalse(re_lat.get("bootstrap_match_equity", False))
 
                     # Refuse double-widening
                     with self.assertRaises(ValueError):
