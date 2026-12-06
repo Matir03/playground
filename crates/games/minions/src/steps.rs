@@ -22,9 +22,7 @@
 //!
 //! Everything runs in the mover's canonical frame (the mover is side 0).
 
-#[cfg(test)]
-use std::cell::Cell;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -2053,7 +2051,16 @@ impl StepState {
                         continue;
                     }
                 }
-                // `w` can only vacate into another uncommitted unit (>=3-unit chain): fallback cleanly.
+                // `w` can only vacate into another uncommitted unit (>=3-unit chain):
+                // if exile is allowed and `w` is not our necromancer, exiling `w` vacates `d` in O(1).
+                if self.allow_exile && !stw.necromancer {
+                    let mut w2 = get_wit_null(&mut wit_null_cache);
+                    w2.moves[c as usize] = k;
+                    w2.moves[d as usize] = MOVE_EXILE;
+                    out.push(k);
+                    ws.push(w2);
+                    continue;
+                }
                 return None;
             }
         }
@@ -3605,12 +3612,16 @@ fn exact_complete_exile(
     }
     let mut sp = *spec;
     sp.spawns = [0; NUM_CELLS];
-    if legal_on() {
+    if legal_on() && !necro_declared(base, &sp) {
         let fated: Vec<u8> = cells(side_bb(base, 1)).collect();
         let moved: Vec<u8> = cells(side_bb(base, 0)).collect();
-        if let Some(Ok((_, path))) = legal_check_exile(base, &sp, &fated, &moved, allow_exile) {
-            exact_cache_put(base, spec, &path);
-            return Some(path);
+        match legal_check_exile(base, &sp, &fated, &moved, allow_exile) {
+            Some(Ok((_, path))) => {
+                exact_cache_put(base, spec, &path);
+                return Some(path);
+            }
+            Some(Err(_)) => return None,
+            None => {}
         }
     }
     let t0 = Instant::now();
@@ -6249,8 +6260,8 @@ pub fn set_dp_tl(v: Option<bool>) {
 
 thread_local! {
     /// The DP searches' failure memos, reused across calls (allocation-free once warm).
-    static DP_FAILED: std::cell::Cell<std::collections::HashSet<(u32, u32), KeyBuildPair>> =
-        std::cell::Cell::new(std::collections::HashSet::default());
+    static DP_FAILED: Cell<HashSet<(u32, u64), KeyBuildPair>> =
+        Cell::new(HashSet::default());
     static DP_WIN_FAILED: std::cell::Cell<std::collections::HashSet<(u32, u32, u32), KeyBuildPair>> =
         std::cell::Cell::new(std::collections::HashSet::default());
 }
@@ -6282,7 +6293,7 @@ pub fn dp_realize_log(
 
 /// Bounded version of [`dp_realize_log`]: returns `Some(Some(state))` on success, `Some(None)` when
 /// the moves-first search exhaustively proved no realization exists, or `None` when stopped early
-/// (`max_nodes` exhausted, `past_deadline()`, or `>= 31` friendly/target bitmask overflow).
+/// (`max_nodes` exhausted, `past_deadline()`, `>= 63` in-range candidate attackers, or `>= 31` targets).
 pub fn dp_realize_log_bounded(
     base: &MinionsState,
     spec: &TurnSpec,
@@ -6339,14 +6350,34 @@ pub fn dp_realize_log_bounded(
         }
         return res;
     }
+    let mut tg = [0u8; 32];
+    let mut nt = 0;
+    let mut targets_bb: Bb = 0;
+    let mut staying_enemies: Bb = 0;
+    let mut has_necro_target = false;
+    for e in cells(side_bb(base, 1)) {
+        if spec.targets[e as usize] != TARGET_STAY {
+            if nt == 31 {
+                return None;
+            }
+            if base.piece_at(e).is_some_and(|(_, u)| u.stats().necromancer) {
+                has_necro_target = true;
+            }
+            tg[nt] = e;
+            targets_bb |= bit(e);
+            nt += 1;
+        } else {
+            staying_enemies |= bit(e);
+        }
+    }
     let mut want = [NO_CELL; NUM_CELLS];
     let mut pending: Bb = 0;
-    // friends by index: origin, destination, unit, whether able to attack at destination
-    let mut fo = [0u8; 32];
-    let mut fd = [0u8; 32];
-    let mut fu = [Unit::Zombie; 32];
-    let mut fu_dmg = [0u8; 32];
-    let mut can_atk = [false; 32];
+    // Candidate attackers only (units able to attack at their destination and within range of some target):
+    // non-attackers only participate in movement via `want`/`pending`, so boards with >63 friends never overflow.
+    let mut fo = [0u8; 64];
+    let mut fd = [0u8; 64];
+    let mut fu = [Unit::Zombie; 64];
+    let mut fu_dmg = [0u8; 64];
     let mut nf = 0;
     let mut seen_dest: Bb = 0;
     let mut dest_conflict = false;
@@ -6361,9 +6392,6 @@ pub fn dp_realize_log_bounded(
         if d == NO_CELL {
             return Some(None);
         }
-        if nf == 31 {
-            return None;
-        }
         if has(seen_dest, d) {
             dest_conflict = true;
         }
@@ -6376,32 +6404,26 @@ pub fn dp_realize_log_bounded(
             want[c as usize] = d;
             pending |= bit(c);
         }
-        fo[nf] = c;
-        fd[nf] = d;
-        fu[nf] = unit;
-        fu_dmg[nf] = match unit.stats().attack {
-            Attack::Damage(dmg) => dmg,
-            Attack::Unsummon => 1,
-        };
-        can_atk[nf] = base.can_attack_piece(c, unit) && !(unit.stats().lumbering && d != c);
-        nf += 1;
-    }
-    let mut tg = [0u8; 32];
-    let mut nt = 0;
-    let mut staying_enemies: Bb = 0;
-    let mut has_necro_target = false;
-    for e in cells(side_bb(base, 1)) {
-        if spec.targets[e as usize] != TARGET_STAY {
-            if nt == 31 {
+        let st = unit.stats();
+        let can_atk = base.can_attack_piece(c, unit) && !(st.lumbering && d != c);
+        let in_target_range = targets_bb != 0
+            && if (st.range as usize) < REACH_BALL[0].len() {
+                (REACH_BALL[d as usize][st.range as usize] & targets_bb) != 0
+            } else {
+                (reachable(bit(d), st.range, FULL) & targets_bb) != 0
+            };
+        if can_atk && in_target_range {
+            if nf == 63 {
                 return None;
             }
-            if base.piece_at(e).is_some_and(|(_, u)| u.stats().necromancer) {
-                has_necro_target = true;
-            }
-            tg[nt] = e;
-            nt += 1;
-        } else {
-            staying_enemies |= bit(e);
+            fo[nf] = c;
+            fd[nf] = d;
+            fu[nf] = unit;
+            fu_dmg[nf] = match st.attack {
+                Attack::Damage(dmg) => dmg,
+                Attack::Unsummon => 1,
+            };
+            nf += 1;
         }
     }
     if !has_necro_target && (dest_conflict || bad_mover || (seen_dest & staying_enemies) != 0) {
@@ -6410,7 +6432,7 @@ pub fn dp_realize_log_bounded(
     // Precompute per-target need and attacker bitmask (each attacker in `hit_mask[ti]`
     // deals `fu_dmg[i]` — 1 for unsummon or persistent-vs-unsummon, `d` for Damage(d)).
     let mut need_t = [0u32; 32];
-    let mut hit_mask = [0u32; 32];
+    let mut hit_mask = [0u64; 32];
     for ti in 0..nt {
         let t = tg[ti];
         let (_, tu) = base.piece_at(t).expect("target");
@@ -6428,12 +6450,9 @@ pub fn dp_realize_log_bounded(
             u32::from(tu.stats().defense.saturating_sub(base.damage_on(t)))
         };
         need_t[ti] = need;
-        let mut mask = 0u32;
+        let mut mask = 0u64;
         let mut total = 0u32;
         for i in 0..nf {
-            if !can_atk[i] {
-                continue;
-            }
             let u = fu[i];
             if dist(fd[i], t) > u32::from(u.stats().range) {
                 continue;
@@ -6444,7 +6463,7 @@ pub fn dp_realize_log_bounded(
                 kill_damage_against(u, tu)
             };
             if d > 0 {
-                mask |= 1u32 << i;
+                mask |= 1u64 << i;
                 total += u32::from(d);
             }
         }
@@ -6454,16 +6473,16 @@ pub fn dp_realize_log_bounded(
         hit_mask[ti] = mask;
     }
     struct Dp {
-        fo: [u8; 32],
-        fd: [u8; 32],
-        fu_dmg: [u8; 32],
+        fo: [u8; 64],
+        fd: [u8; 64],
+        fu_dmg: [u8; 64],
         tg: [u8; 32],
         need_t: [u32; 32],
-        hit_mask: [u32; 32],
+        hit_mask: [u64; 32],
         nt: usize,
         has_necro_target: bool,
         use_memo: bool,
-        failed: HashSet<(u32, u32), KeyBuildPair>,
+        failed: HashSet<(u32, u64), KeyBuildPair>,
         nodes: u32,
         max: u32,
         out: bool,
@@ -6527,7 +6546,7 @@ pub fn dp_realize_log_bounded(
         mut want: [u8; NUM_CELLS],
         mut pending: Bb,
         dead: u32,
-        used: u32,
+        used: u64,
         log: &mut Vec<MinionsMove>,
     ) -> Option<MinionsState> {
         if dp.out {
@@ -6612,7 +6631,7 @@ pub fn dp_realize_log_bounded(
             let t = dp.tg[ti];
             let need = dp.need_t[ti];
             // available attackers: unused, at their final hex (not waiting to move), able to hit t
-            let mut av = [(0usize, 0u8, 0u32); 32];
+            let mut av = [(0usize, 0u8, 0u32); 64];
             let mut na = 0;
             let mut total = 0;
             let mut m = dp.hit_mask[ti] & !used;
@@ -6640,12 +6659,12 @@ pub fn dp_realize_log_bounded(
             }
             // minimal groups: include/exclude in order, stop once need is met, keep only groups where every
             // member is needed (the smallest damage in the group is necessary)
-            let mut suffix = [0u32; 33];
+            let mut suffix = [0u32; 65];
             for j in (0..na).rev() {
                 suffix[j] = suffix[j + 1] + av[j].2;
             }
             // depth-first: each pop pushes at most two, the depth is at most na + 1
-            let mut stack = InlineStack::<(usize, u32, u32, u32), 72>::new();
+            let mut stack = InlineStack::<(usize, u32, u64, u32), 136>::new();
             stack.push((0, 0, 0, u32::MAX));
             while let Some((j, got, g, mind)) = stack.pop() {
                 if dp.out {
@@ -6658,7 +6677,7 @@ pub fn dp_realize_log_bounded(
                     let mut s2 = s.clone();
                     let gmark = log.len();
                     for (i, a, _) in av.iter() {
-                        if g & (1 << i) != 0 {
+                        if g & (1u64 << i) != 0 {
                             let mv = MinionsMove::Attack { from: *a, to: t };
                             s2 = Minions::apply(&s2, &mv);
                             log.push(mv);
@@ -6686,7 +6705,7 @@ pub fn dp_realize_log_bounded(
                 // exclude first so the include branch (popped next) is tried first
                 stack.push((j + 1, got, g, mind));
                 let (i, _, d) = av[j];
-                stack.push((j + 1, got + d, g | (1 << i), mind.min(d)));
+                stack.push((j + 1, got + d, g | (1u64 << i), mind.min(d)));
             }
         }
         if dp.use_memo && !dp.out {
@@ -7435,7 +7454,8 @@ pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, 
 }
 
 /// A complete declaration decided by the DP realizers: the realization (actions in `log`), or `Some(None)` when
-/// none exists; `None` when either DP search stopped early (node cap, deadline, or >= 31 unit/target limit).
+/// none exists; `None` when either DP search stopped early (node cap, deadline, or bitmask limit:
+/// `>= 63` in-range candidate attackers or `>= 31` targets).
 pub fn dp_decide_log(
     base: &MinionsState,
     spec: &TurnSpec,
@@ -10094,7 +10114,9 @@ mod dp_stall_fix_tests {
 
     #[test]
     fn dp_over_30_friends_returns_unknown_not_impossible() {
-        // 32 friendly units (>= 31 bitmask cap) + 1 enemy necromancer: fits on 7x7 (49 cells) and board10.
+        // 32 friendly units (> old 31-unit u32 bitmask cap) + 1 enemy necromancer: fits on 7x7 and board10.
+        // With candidate-attacker filtering and u64 attacker masks, a stay-all declaration realizes directly
+        // (`Some(Some(_))`) and never returns a false `Some(None)` (impossible).
         let mut s = clear_board();
         put(&mut s, idx(0, 0), 0, Unit::Necromancer);
         put(&mut s, idx(6, 6), 1, Unit::Necromancer);
@@ -10110,15 +10132,16 @@ mod dp_stall_fix_tests {
         }
         assert_eq!(placed, 32);
 
-        let spec = TurnSpec::empty(); // trivial stay-all declaration (actually realizable!)
+        let spec = TurnSpec::empty(); // trivial stay-all declaration (realizable)
         let mut log = Vec::new();
         assert!(
-            dp_realize_log_bounded(&s, &spec, 4096, &mut log).is_none(),
-            "nf >= 31 must return None (unknown), never Some(None) (impossible)"
+            matches!(dp_realize_log_bounded(&s, &spec, 4096, &mut log), Some(Some(_))),
+            "32 staying friends must realize directly via DP (never Some(None))"
         );
+        log.clear();
         assert!(
-            dp_decide_log(&s, &spec, &mut log).is_none(),
-            "dp_decide_log on 32 friends must return None (unknown), never Some(None)"
+            matches!(dp_decide_log(&s, &spec, &mut log), Some(Some(_))),
+            "dp_decide_log on 32 staying friends must realize directly (never Some(None))"
         );
     }
 
@@ -10174,12 +10197,17 @@ mod exile_tests {
 
     use playground_core::Game;
 
-    use super::{dp_realize_log_bounded, exact_realize, turn_actions, Exact, Stage, StepState};
+    use super::{
+        dp_realize_log_bounded, exact_complete_exile, exact_realize, set_dp_tl, turn_actions,
+        Exact, Stage, StepState,
+    };
     use crate::bitboard::{bit, has};
     use crate::game::{
         Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MOVED, PHASE_ATTACK, PHASE_SPAWN,
     };
-    use crate::legal::{decide, DestCommit, Fate, Query, Root, Verdict};
+    use crate::legal::{
+        decide, set_legal_test_override, DestCommit, Fate, Query, Root, Verdict,
+    };
     use crate::map::{idx, N, NEIGHBORS, NO_CELL, NUM_CELLS};
     use crate::sat::{verify, Fix, SatResult, TurnSat};
     use crate::turn::{offset_index, realize, TurnSpec, MOVE_EXILE, TARGET_KILL};
@@ -10444,5 +10472,102 @@ mod exile_tests {
         let mut st_scores = st.clone();
         st_scores.post = Some(Arc::new(post_scores));
         assert_ne!(st_scores.digest(), st.digest());
+    }
+
+    #[test]
+    fn dp_realize_handles_over_31_friendly_units() {
+        // Place 35 friendly units (> old 31-unit u32 limit) plus an enemy Zombie to kill,
+        // and verify `dp_realize_log_bounded` realizes it directly instead of returning `None`.
+        let mut s = MinionsState::with_bid(0);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.graveyards = 0;
+        s.water = 0;
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(N as u8 - 1, N as u8 - 1);
+        put(&mut s, c_n0, 0, Unit::Necromancer);
+        put(&mut s, c_n1, 1, Unit::Necromancer);
+        let mut placed = 1usize;
+        for y in 0..N as u8 {
+            for x in 0..N as u8 {
+                if placed >= 35 {
+                    break;
+                }
+                let c = idx(x, y);
+                if s.piece_at(c).is_none() && y < N as u8 - 2 {
+                    put(&mut s, c, 0, Unit::Zombie);
+                    placed += 1;
+                }
+            }
+        }
+        let c_atk = idx(1, N as u8 - 3);
+        let c_en = idx(1, N as u8 - 2);
+        put(&mut s, c_atk, 0, Unit::Skeleton);
+        put(&mut s, c_en, 1, Unit::Zombie);
+        assert!(placed >= 35);
+
+        let mut spec = TurnSpec::empty();
+        spec.targets[c_en as usize] = TARGET_KILL;
+        let mut log = Vec::new();
+        let res = dp_realize_log_bounded(&s, &spec, 4096, &mut log);
+        assert!(
+            matches!(res, Some(Some(_))),
+            "dp_realize_log_bounded must realize >31-friend board directly (got {:?})",
+            res.map(|o| o.is_some())
+        );
+        let mut cur = s.clone();
+        for mv in &log {
+            assert!(Minions::is_legal(&cur, mv), "illegal DP action {mv:?}");
+            cur = Minions::apply(&cur, mv);
+        }
+        assert!(cur.piece_at(c_en).is_none(), "target enemy must be killed");
+    }
+
+    #[test]
+    fn exact_complete_exile_preserves_midturn_necro_kill_with_legal_on() {
+        // Regression for Carbon audit blocker: Skeleton at (3,2) declared to move to (3,1) can still
+        // attack enemy Necromancer at (3,3) before moving (together with Serpent at (2,3) -> 5+3=8>=7)
+        // to win mid-turn. Under STEPS_LEGAL=1, `exact_complete_exile` must NOT let `legal_check_exile`
+        // reject this via `q.dest = At((3,1))` before `dp_decide_log -> dp_win_log` runs.
+        let mut s = MinionsState::with_bid(0);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.graveyards = 0;
+        s.water = 0;
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(3, 3);
+        let c_skel = idx(3, 2);
+        let c_skel_dst = idx(3, 1);
+        let c_serp = idx(2, 3);
+        put(&mut s, c_n0, 0, Unit::Necromancer);
+        put(&mut s, c_n1, 1, Unit::Necromancer);
+        put(&mut s, c_skel, 0, Unit::Skeleton);
+        put(&mut s, c_serp, 0, Unit::Serpent);
+
+        let mut spec = TurnSpec::empty();
+        spec.targets[c_n1 as usize] = TARGET_KILL;
+        spec.moves[c_skel as usize] = offset_index(c_skel, c_skel_dst).expect("adjacent move");
+
+        set_dp_tl(Some(true));
+        let prev = set_legal_test_override(Some(true));
+        let path = exact_complete_exile(&s, &spec, true);
+        set_legal_test_override(prev);
+        set_dp_tl(None);
+
+        let path = path.expect("exact_complete_exile must realize mid-turn necro kill under STEPS_LEGAL=1");
+        let mut cur = s.clone();
+        for mv in &path {
+            assert!(Minions::is_legal(&cur, mv), "illegal action {mv:?}");
+            cur = Minions::apply(&cur, mv);
+        }
+        assert_eq!(cur.winner, 1, "necro kill must win the game");
     }
 }

@@ -6014,6 +6014,7 @@ impl Worker<'_> {
             let label = turn_label_node(&t1.nodes[0].state, &t1.nodes[pick as usize]);
             self.log_played(salt, label, None);
         }
+        let prev_scores = t1.nodes[0].state.real_base().scores;
         let child = &mut t1.nodes[pick as usize];
         if child.terminal.is_some() || child.state.is_terminal() {
             let last = child.state.clone();
@@ -6056,6 +6057,56 @@ impl Worker<'_> {
                 .open(self.cfg.out.join("first_turns.jsonl"))
                 .and_then(|mut f| f.write_all(buf.as_bytes()))?;
             out.extend(self.fresh()?);
+        } else if self.cfg.turn_cap > 0
+            && child.state.base.points_to_win > 1
+            && child.state.real_base().scores != prev_scores
+        {
+            // When a multi-point match scores a board point and resets the board, clamp `turn_cap`
+            // to `turn + cfg.turn_cap * rem_boards` (e.g. `turn + cfg.turn_cap` on a deciding 1-1
+            // or 2-2 board) so unused earlier-board budget cannot turn the deciding board into a
+            // 100+ turn unit-heavy stalemate. If `turn_cap` shrank, start a fresh root rather than
+            // reusing a subtree stamped with the old `turn_cap`.
+            let mut next_real = child.state.real_base();
+            let clamped = clamp_reset_turn_cap(&mut next_real, self.cfg.turn_cap);
+            if clamped {
+                let s = StepState::begin_after(&next_real, salt, *child.state.done());
+                out.push(self.search(s, None));
+            } else if self.cfg.keep_tree {
+                let s = child.state.clone();
+                let mut t = mem::replace(t1, Tier1::new(s, self.t1_params()));
+                t.reroot(pick);
+                let next_full = self.pcr_draw_full(&t.nodes[0].state);
+                let next_cap = if self.cfg.step_n1 > 0 {
+                    self.step_budget()
+                } else {
+                    let next_played = played_turns(self.cfg, &t.nodes[0].state.base);
+                    self.turn_budget(next_full, next_played)
+                };
+                let started = if t.nodes[0].children.is_empty() {
+                    t.nodes[0].widen_done = false;
+                    0
+                } else {
+                    t.nodes[0].n.saturating_sub(1).min(next_cap)
+                };
+                self.c.kept_turns.fetch_add(1, Relaxed);
+                self.c.kept_visits.fetch_add(u64::from(started), Relaxed);
+                out.push(Task::Search {
+                    t1: t,
+                    started,
+                    vis: Vec::new(),
+                    step: 0,
+                    recorded: NONE,
+                    cur: 0,
+                    trail: Vec::new(),
+                    rank: None,
+                    full_turn: next_full,
+                    decided: DecidedState::Pending,
+                });
+            } else {
+                let s = child.state.clone();
+                let lat = child.lattice.take();
+                out.push(self.search(s, lat));
+            }
         } else if self.cfg.keep_tree {
             // The played turn's search goes on as the next turn's (its
             // visits count toward the next budget).
@@ -6877,14 +6928,30 @@ fn root_children_qs(t1: &Tier1) -> (Vec<u32>, Vec<f64>) {
     (cands, qs)
 }
 
-/// Compute turn-scheduled `(temp1, dir1_frac)` for a root search at `turn`.
-///
-/// - When `temp1_greedy_turn > 0 && turn >= temp1_greedy_turn`: effective `temp1 = 0.0`.
-/// - Else when `temp1_early_turns > 0 && temp1_early > 0.0 && turn < temp1_early_turns`:
-///   effective `temp1 = temp1_early`.
-/// - Otherwise: `cfg.temp1`.
-/// - When `dir1_early_turns > 0 && turn >= dir1_early_turns`: effective `dir1_frac = 0.0`;
-///   otherwise `cfg.dir1_frac`.
+/// Clamp `state.turn_cap` after a multi-point board reset to at most
+/// `state.turn + base_turn_cap * rem_boards`, where `rem_boards` is the maximum
+/// number of boards that can still be played (`(ptw - sc0) + (ptw - sc1) - 1`).
+/// Returns `true` iff `state.turn_cap` was strictly reduced.
+#[inline]
+fn clamp_reset_turn_cap(state: &mut MinionsState, base_turn_cap: u16) -> bool {
+    if base_turn_cap == 0 || state.turn_cap == 0 || state.points_to_win <= 1 {
+        return false;
+    }
+    let rem_boards = u16::from(state.points_to_win.saturating_sub(state.scores[0]))
+        .saturating_add(u16::from(state.points_to_win.saturating_sub(state.scores[1])))
+        .saturating_sub(1)
+        .max(1);
+    let max_cap = state
+        .turn
+        .saturating_add(base_turn_cap.saturating_mul(rem_boards));
+    if max_cap < state.turn_cap {
+        state.turn_cap = max_cap;
+        true
+    } else {
+        false
+    }
+}
+
 /// Cap-relative turns played since game start: `cfg.turn_cap - state.turns_left()` when
 /// `cfg.turn_cap > 0` (opening-invariant at `turn_cap = opening_turns + cfg.turn_cap`),
 /// or `state.turn` when uncapped (`cfg.turn_cap == 0`).
@@ -6915,6 +6982,14 @@ fn decided_turn_ok(state: &MinionsState, decided_min_turn: u32) -> bool {
     state.turns_left() <= MAX_TURNS.saturating_sub(min_t)
 }
 
+/// Compute turn-scheduled `(temp1, dir1_frac)` for a root search at `turn`.
+///
+/// - When `temp1_greedy_turn > 0 && turn >= temp1_greedy_turn`: effective `temp1 = 0.0`.
+/// - Else when `temp1_early_turns > 0 && temp1_early > 0.0 && turn < temp1_early_turns`:
+///   effective `temp1 = temp1_early`.
+/// - Otherwise: `cfg.temp1`.
+/// - When `dir1_early_turns > 0 && turn >= dir1_early_turns`: effective `dir1_frac = 0.0`;
+///   otherwise `cfg.dir1_frac`.
 #[inline]
 fn effective_temp1_dir1(cfg: &GenConfig, turn: u32) -> (f64, f64) {
     let temp1 = if cfg.temp1_decay > 0.0 {
@@ -8842,7 +8917,8 @@ mod tests {
     use serde_json::{from_slice, from_str, json, to_vec, Value};
 
     use super::{
-        atomic_tmp_path, boltzmann_q_tau, build_var_pool, decided_turn_ok, effective_temp1_dir1,
+        atomic_tmp_path, boltzmann_q_tau, build_var_pool, clamp_reset_turn_cap, decided_turn_ok,
+        effective_temp1_dir1,
         encode_turn_lv, generate, is_decided_turn, load_carryover, load_mvar, load_pool,
         make_worker, outcome_z, parse_mp_probs, pick_boltzmann_q, pick_root_child, played_turns,
         req_is_t1, rooted_phase, save_carryover, save_mvar, save_pool, select_stage_balanced,
@@ -14190,5 +14266,39 @@ mod tests {
             1,
             "2-pt (1-0) dq=0.04 > 0.06*0.5=0.03 must trigger outcome mask"
         );
+    }
+
+    #[test]
+    fn clamp_reset_turn_cap_caps_deciding_board_without_feature_discontinuity() {
+        // 2-pt match starting at cap 100 (base 50): resetting into 1-1 at turn 28 clamps cap to 78
+        // so the deciding board gets at most 50 turns (not 72 turns), while turns_left stays >= 30.
+        let mut s = MinionsState::with_bid(0).with_points_to_win(2).with_turn_cap(100);
+        s.turn = 28;
+        s.scores = [1, 1];
+        assert!(clamp_reset_turn_cap(&mut s, 50));
+        assert_eq!(s.turn_cap, 78);
+        assert_eq!(s.turns_left(), 50);
+
+        // 2-pt match at 1-0 at turn 20: rem_boards = 2 -> max_cap = 120 >= 100 -> unchanged.
+        let mut s10 = MinionsState::with_bid(0).with_points_to_win(2).with_turn_cap(100);
+        s10.turn = 20;
+        s10.scores = [1, 0];
+        assert!(!clamp_reset_turn_cap(&mut s10, 50));
+        assert_eq!(s10.turn_cap, 100);
+
+        // 3-pt match starting at cap 150 (base 50): resetting into 2-2 at turn 36 clamps cap to 86.
+        let mut s3 = MinionsState::with_bid(0).with_points_to_win(3).with_turn_cap(150);
+        s3.turn = 36;
+        s3.scores = [2, 2];
+        assert!(clamp_reset_turn_cap(&mut s3, 50));
+        assert_eq!(s3.turn_cap, 86);
+        assert_eq!(s3.turns_left(), 50);
+
+        // Uncapped (turn_cap == 0) and 1-pt games are never touched.
+        let mut unc = MinionsState::with_bid(0).with_points_to_win(2).with_turn_cap(0);
+        unc.turn = 30;
+        unc.scores = [1, 1];
+        assert!(!clamp_reset_turn_cap(&mut unc, 50));
+        assert_eq!(unc.turn_cap, 0);
     }
 }

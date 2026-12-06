@@ -1176,6 +1176,34 @@ fn slots_for(root: &Root, q: &Query, d: &Draft, stays: Bb, layer: &[u8], e: usiz
             staying_taken |= bit(fr.cell);
         }
     }
+    // Hexes belonging to a committed cycle of non-exiled movers are never empty during the turn
+    // (a cycle swaps atomically), so an exilable relay cannot transiently occupy them either.
+    for (g, fr) in root.friends.iter().enumerate() {
+        if d.exiled[g] {
+            continue;
+        }
+        let Some(mut cur) = d.fin[g] else { continue };
+        if cur == fr.cell || has(staying_taken, fr.cell) {
+            continue;
+        }
+        let mut cyc = bit(fr.cell);
+        for _ in 0..MAX_CYCLE {
+            if cur == fr.cell {
+                staying_taken |= cyc;
+                break;
+            }
+            if has(cyc, cur) {
+                break;
+            }
+            let next_f = root.friend_at[cur as usize];
+            if next_f == u8::MAX || d.exiled[next_f as usize] {
+                break;
+            }
+            let Some(next_c) = d.fin[next_f as usize] else { break };
+            cyc |= bit(cur);
+            cur = next_c;
+        }
+    }
     for &h in &NEIGHBORS[en.cell as usize] {
         if h == NO_CELL || has(stays, h) {
             continue;
@@ -1352,9 +1380,12 @@ fn assign(
         let mut d2 = d.clone();
         let mut w2 = work.clone();
         let mut bad = false;
-        // Place non-exilable attackers first so shared-hex exilable partners get marked exiled cleanly.
+        // Place non-exilable attackers first; among exilable attackers place movers before stayers
+        // (`origin == h`) so a unit already standing on `h` attacks and exiles first, freeing `h`
+        // for a moving partner to step onto afterwards.
         let mut ordered_group = group;
-        ordered_group.sort_by_key(|s| has(can_ex, s.0 as u8));
+        ordered_group.sort_by_key(|s| (has(can_ex, s.0 as u8), root.friends[s.0].cell == s.1));
+        let mut group_staying: Bb = 0;
         for &(f, h, _, b) in &ordered_group {
             if root.friends[f].cell != h {
                 let mut v = Vec::new();
@@ -1365,13 +1396,16 @@ fn assign(
             d2.attack[f] = Some(e);
             d2.fin[f] = Some(h);
             if d2.exiled[f] || (has(d2.taken, h) && q.dest[f] != DestCommit::At(h)) {
-                if !has(can_ex, f as u8) {
+                if !has(can_ex, f as u8) || has(group_staying, h) {
                     bad = true;
                 } else {
                     d2.exiled[f] = true;
                 }
             } else {
                 d2.taken |= bit(h);
+                if root.friends[f].cell == h {
+                    group_staying |= bit(h);
+                }
             }
             for c in cells(b) {
                 let x = root.enemy_at[c as usize] as usize;
@@ -1622,7 +1656,16 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
             break;
         }
         // 3. Single moves to a free hex, prioritizing exiled relay attackers first so they vacate the hex
-        //    for non-exiling movers/finishers.
+        //    for non-exiling movers/finishers. Never let a non-exiled mover occupy a hex still needed by an
+        //    unexiled relay unit (which must visit, attack, and exile before the permanent occupant arrives).
+        let mut relay_reserved: Bb = 0;
+        for g in 0..nf {
+            if d.exiled[g] && !exiled_done[g] {
+                if let Some(h) = d.fin[g] {
+                    relay_reserved |= bit(h);
+                }
+            }
+        }
         for &pass_exile in &[true, false] {
             for _ in 0..nf {
                 let mut any = false;
@@ -1634,6 +1677,9 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
                     }
                     let to = d.fin[f].unwrap();
                     if moved[f] || attacked[f] || at[f] == to {
+                        continue;
+                    }
+                    if !pass_exile && has(relay_reserved, to) {
                         continue;
                     }
                     if has(s.move_target_bb_in(at[f], enemies, empty), to) && s.can_move_piece(at[f]) {
@@ -1662,7 +1708,9 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
         if progress && (0..nf).any(|f| d.exiled[f] && !exiled_done[f] && at[f] == d.fin[f].unwrap()) {
             continue;
         }
-        // 4. Cycles: pending non-exiled movers whose destinations hold each other.
+        // 4. Cycles: pending movers whose destinations hold each other. Allow exiled relay movers to
+        //    participate in a cycle (e.g. swapping into their operating hex to attack and exile),
+        //    while still preventing a non-exiled mover from sealing a hex reserved by an unexiled relay.
         let pending: Vec<usize> = (0..nf)
             .filter(|&f| !exiled_done[f] && !moved[f] && at[f] != d.fin[f].unwrap())
             .collect();
@@ -1674,6 +1722,9 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
             let mut x = f0;
             let ok = loop {
                 let to = d.fin[x].unwrap();
+                if !d.exiled[x] && has(relay_reserved, to) {
+                    break false;
+                }
                 let Some(&y) = pending.iter().find(|&&y| at[y] == to && !moved[y]) else { break false };
                 if y == f0 {
                     break true;
@@ -4151,10 +4202,16 @@ mod exile_tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{decide, disprove, DestCommit, Fate, Query, Root, Verdict};
-    use crate::game::Minions;
+    use crate::game::{Minions, MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, N};
     use crate::sat::{Fix, SatResult, TurnSat};
     use crate::selfplay::random_opening;
     use crate::turn::{offset_index, MOVE_EXILE, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON};
+    use crate::units::{Unit, NUM_UNITS};
+
+    fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
+        s.cells[c as usize] = 1 + u as u8 + NUM_UNITS as u8 * side;
+    }
 
     #[test]
     fn disprove_zero_false_rejects_with_exile_fuzz() {
@@ -4237,5 +4294,142 @@ mod exile_tests {
             }
         }
         assert!(checked > 100 && disproved > 10 && accepted > 20);
+    }
+
+    fn blank_state() -> MinionsState {
+        let mut s = MinionsState::with_bid(0);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.graveyards = 0;
+        s.water = 0;
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+        s
+    }
+
+    fn verify_plan(base: &MinionsState, v: Verdict) {
+        let Verdict::Accept(plan) = v else {
+            panic!("expected Verdict::Accept, got {v:?}");
+        };
+        let mut cur = base.clone();
+        for mv in &plan.actions {
+            assert!(Minions::is_legal(&cur, mv), "illegal action {mv:?}");
+            cur = Minions::apply(&cur, mv);
+        }
+    }
+
+    #[test]
+    fn schedule_reserves_relay_hex_from_non_exiled_mover() {
+        // Relay attacker (Warg at (3,2)) must move onto (4,3), kill enemy Zombie at (5,3), and
+        // exile, AFTER Skeleton at (4,3) vacates to (4,4) and BEFORE Zombie at (3,3) moves to (4,3).
+        let mut s = blank_state();
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(N as u8 - 1, N as u8 - 1);
+        let c_warg = idx(3, 2);
+        let c_skel = idx(4, 3);
+        let c_zom = idx(3, 3);
+        let c_vac = idx(4, 4);
+        let c_en = idx(5, 3);
+        put(&mut s, c_n0, 0, Unit::Necromancer);
+        put(&mut s, c_n1, 1, Unit::Necromancer);
+        put(&mut s, c_warg, 0, Unit::Warg);
+        put(&mut s, c_skel, 0, Unit::Skeleton);
+        put(&mut s, c_zom, 0, Unit::Zombie);
+        put(&mut s, c_en, 1, Unit::Zombie);
+        // Box surrounding neighbors of c_en with water so (4,3) is the ONLY attack hex.
+        for &(x, y) in &[(5, 2), (6, 2), (6, 3), (5, 4), (4, 4)] {
+            if idx(x, y) != c_vac {
+                s.water |= 1u128 << idx(x, y);
+            }
+        }
+        let root = Root::new(&s);
+        let mut q = Query::open(&root);
+        q.fate[root.enemy_at[c_en as usize] as usize] = Fate::Kill;
+        q.fate[root.enemy_at[c_n1 as usize] as usize] = Fate::Stay;
+        q.dest[root.friend_at[c_skel as usize] as usize] = DestCommit::At(c_vac);
+        q.dest[root.friend_at[c_zom as usize] as usize] = DestCommit::At(c_skel);
+        q.dest[root.friend_at[c_warg as usize] as usize] = DestCommit::Exiled;
+        verify_plan(&s, decide(&root, &q));
+    }
+
+    #[test]
+    fn assign_stayer_exiles_before_mover_partner() {
+        // Two exilable friends share the ONLY attack hex (3,3) adjacent to a 2-def enemy Skeleton at (4,3):
+        // Zombie (dmg 1) already stands on (3,3) and Warg (dmg 1) starts at (2,3). Zombie must attack &
+        // exile from (3,3) first so Warg can step onto (3,3) and deal the finishing blow.
+        let mut s = blank_state();
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(N as u8 - 1, N as u8 - 1);
+        let c_hex = idx(3, 3);
+        let c_warg = idx(2, 3);
+        let c_en = idx(4, 3);
+        put(&mut s, c_n0, 0, Unit::Necromancer);
+        put(&mut s, c_n1, 1, Unit::Necromancer);
+        put(&mut s, c_hex, 0, Unit::Zombie);
+        put(&mut s, c_warg, 0, Unit::Warg);
+        put(&mut s, c_en, 1, Unit::Skeleton);
+        for &(x, y) in &[(4, 2), (5, 2), (5, 3), (4, 4), (3, 4)] {
+            s.water |= 1u128 << idx(x, y);
+        }
+        let root = Root::new(&s);
+        let mut q = Query::open(&root);
+        q.fate[root.enemy_at[c_en as usize] as usize] = Fate::Kill;
+        q.fate[root.enemy_at[c_n1 as usize] as usize] = Fate::Stay;
+        verify_plan(&s, decide(&root, &q));
+    }
+
+    #[test]
+    fn schedule_allows_exiled_relay_in_two_cycle() {
+        // Skeleton at (3,3) must swap via 2-cycle with Zombie at (4,3) so Skeleton reaches (4,3),
+        // kills enemy Zombie at (5,3), and exiles while Zombie ends on (3,3).
+        let mut s = blank_state();
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(N as u8 - 1, N as u8 - 1);
+        let c_a = idx(3, 3);
+        let c_b = idx(4, 3);
+        let c_en = idx(5, 3);
+        put(&mut s, c_n0, 0, Unit::Necromancer);
+        put(&mut s, c_n1, 1, Unit::Necromancer);
+        put(&mut s, c_a, 0, Unit::Skeleton);
+        put(&mut s, c_b, 0, Unit::Zombie);
+        put(&mut s, c_en, 1, Unit::Zombie);
+        for &(x, y) in &[(5, 2), (6, 2), (6, 3), (5, 4), (4, 4)] {
+            s.water |= 1u128 << idx(x, y);
+        }
+        let root = Root::new(&s);
+        let mut q = Query::open(&root);
+        q.fate[root.enemy_at[c_en as usize] as usize] = Fate::Kill;
+        q.fate[root.enemy_at[c_n1 as usize] as usize] = Fate::Stay;
+        q.dest[root.friend_at[c_b as usize] as usize] = DestCommit::At(c_a);
+        q.dest[root.friend_at[c_a as usize] as usize] = DestCommit::Exiled;
+        verify_plan(&s, decide(&root, &q));
+    }
+
+    #[test]
+    fn slots_for_skips_committed_cycle_for_relay() {
+        // Committed 2-cycle between (4,3) and (4,4) means neither hex is ever empty; an external
+        // Warg at (2,3) must attack enemy Zombie at (5,3) from (5,2) instead of deadlocking on (4,3).
+        let mut s = blank_state();
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(N as u8 - 1, N as u8 - 1);
+        let c_a = idx(4, 3);
+        let c_b = idx(4, 4);
+        let c_warg = idx(3, 2);
+        let c_en = idx(5, 3);
+        put(&mut s, c_n0, 0, Unit::Necromancer);
+        put(&mut s, c_n1, 1, Unit::Necromancer);
+        put(&mut s, c_a, 0, Unit::Zombie);
+        put(&mut s, c_b, 0, Unit::Zombie);
+        put(&mut s, c_warg, 0, Unit::Warg);
+        put(&mut s, c_en, 1, Unit::Zombie);
+        let root = Root::new(&s);
+        let mut q = Query::open(&root);
+        q.fate[root.enemy_at[c_en as usize] as usize] = Fate::Kill;
+        q.fate[root.enemy_at[c_n1 as usize] as usize] = Fate::Stay;
+        q.dest[root.friend_at[c_a as usize] as usize] = DestCommit::At(c_b);
+        q.dest[root.friend_at[c_b as usize] as usize] = DestCommit::At(c_a);
+        verify_plan(&s, decide(&root, &q));
     }
 }
