@@ -63,8 +63,10 @@ from minions_steps_learner import (
     SPARSE_DIM,
     SPARSE_PLANES,
     VALID_N_SCALARS,
+    RMSNorm,
     ResBlock,
     TfBlock,
+    ValueHead,
     init_trunk,
     norm2d,
     ResNet,
@@ -92,6 +94,304 @@ LV_FATE_PLANES = 3
 LV_WATER = 25
 LEGACY_SPARSE_PLANES = 25
 
+# =============================================================================
+# Arbitrary Units / 24-Slot Variable Roster + T0 -> T1 -> T2 (`arb24`) Contract
+# =============================================================================
+# Authoritative frozen contracts matching Rust `arb-rules` / `arb-search` / `arb-ort-gen`:
+#
+# 1. Per-Unit Stat Vector (`D_UNIT = 13`, all O(1) float32; empty cell/slot = all 0s):
+#      [0]  present        (1.0 if occupied, else 0.0)
+#      [1]  is_necro       (flags b0)
+#      [2]  attack_dmg/10  (0.0 if unsummon, else attack_dmg / 10.0)
+#      [3]  is_unsummon    (flags b5)
+#      [4]  defense/10     (defense / 10.0)
+#      [5]  speed/3        (speed / 3.0)
+#      [6]  range/3        (range / 3.0)
+#      [7]  cost/10        (cost / 10.0)
+#      [8]  rebate/10      (rebate / 10.0)
+#      [9]  lumbering      (flags b1)
+#      [10] flying         (flags b2)
+#      [11] persistent     (flags b3)
+#      [12] spawn          (flags b4)
+#
+# 2. Unit & Cell Codes (mover-relative):
+#      Unit id: 0 = Necromancer, 1 = Zombie, 2..26 = roster slots 0..23.
+#      rboard / uboard (`u8` on disk, `i32[B, CELLS]` in ONNX, values 0..52):
+#        0       = empty
+#        1..26   = mover unit `u = code - 1` (1=Necro, 2=Zombie, 3+s=slot s)
+#        27..52  = opp   unit `u = code - 27` (27=Necro, 28=Zombie, 29+s=slot s)
+#      rterr / uterr (`u8` on disk, `i32[B, CELLS]` in ONNX, values 0..3):
+#        bit 0 (1) = graveyard, bit 1 (2) = water
+#      nfinal (`u8` on disk, `i32[B, CELLS]` in ONNX, values 0..26):
+#        0 = none, 1..26 = final friendly unit `u = code - 1`
+#      nflags (`u8` on disk, `i32[B, CELLS]` in ONNX, 6-bit bitmask 0..63):
+#        bit 0 (1)  = TARGET_STAY    (T2 plane 28)
+#        bit 1 (2)  = TARGET_KILL    (T2 plane 29)
+#        bit 2 (4)  = TARGET_UNSUMMON(T2 plane 30)
+#        bit 3 (8)  = LV_DECIDED     (T2 plane 31)
+#        bit 4 (16) = LV_SPAWNED     (T2 plane 45)
+#        bit 5 (32) = LV_SPAWN_SKIP  (T2 plane 46)
+#
+# 3. Global Scalars (`N_GLOBAL_SCALARS = 18`, mover-relative):
+#      0..9   : my_money/10, opp_money/10, my_zombie_reinf, opp_zombie_reinf,
+#               turns_left/30, (my_nw-opp_nw)/20, my_necro_esc/6, opp_necro_esc/6,
+#               (my_gy-opp_gy)/4
+#      9..12  : is_moves, is_spawns, undecided_spawns/10  (T2-only; 0 in T1)
+#      12..18 : spawn_locked, pts_left_me/3, pts_left_opp/3, pts_diff/3, me_gt1, opp_gt1
+#    Legacy 22-scalar remap: legacy[LEGACY_TO_ARB_SCALAR_IDX] -> arb[0..18];
+#    legacy sc[4,5] (my R/W reinf) and sc[9,10] (opp R/W reinf) map via `reinf_stat`.
+#
+# 4. Kid Output Slots (`LV_SLOTS_ARB = 67`):
+#      0..3   : Fates (stay, kill, unsummon)
+#      3..40  : Moves (37 hex offsets)
+#      40     : SpawnSkip
+#      41     : SpawnZombie
+#      42..66 : SpawnSlot 0..23
+#      66     : LV_EXILE_SLOT_ARB (MoveGather self-cell dp[:,:,0:1]/dv[:,:,0:1] added here)
+#
+# 5. Frozen On-Disk Binary Formats (ALL little-endian, 16-byte header:
+#      magic[4], u32 version=1, u32 count, u32 rec_bytes):
+#    Perspective convention: ALL board/terr/final/flags/reinf/scal arrays in MSTA/MLA2/MLAE
+#    are ALREADY MOVER-RELATIVE. Each `.rosters` (`MLRS`) entry stores canonical game
+#    `(avail[0], avail[1], slots[24])`; each record carries `(roster_idx: u16, side: u8)`
+#    where `side = 0` means mover is P0 (`can_buy_me = avail[0]`, `can_buy_opp = avail[1]`)
+#    and `side = 1` means mover is P1 (`can_buy_me = avail[1]`, `can_buy_opp = avail[0]`).
+#    Companion `.rosters` path: `chunk_XXXX.rosters` alongside `chunk_XXXX.bin`
+#    (with fallback to `<subdir>/rosters.bin`).
+#    In Python RAM, `(chunk, roster_idx, side)` is widened & deduplicated into a global
+#    `int32` oriented-roster table so multi-gen replay windows (>65k rosters) never overflow.
+#
+#    (a) `MLRS` (`.rosters`, version=1, rec_bytes=200):
+#          0..8   : avail: <u4[2]    (bit `2+s` set iff side can buy slot `s`, bit 1=Zombie)
+#          8..200 : slots: 24 x 8B UnitDef (attack_dmg, defense, speed, range, cost, rebate, flags, pad)
+#                   flags: b0=necro, b1=lumb, b2=fly, b3=pers, b4=spawn, b5=unsummon, b6=occupied, b7=0
+#
+#    (b) `MSTA` (`t1/chunk_*.bin`, version=1, rec_bytes=340 at N=10 / 240 at N=7):
+#          0..2   : roster_idx: <u2  (local index into companion .rosters)
+#          2      : side: u1         (0=P0 mover, 1=P1 mover)
+#          3      : stage: u1        (0=turn start)
+#          4..6   : visits: <u2      (0=fast-PCR outcome-only sentinel)
+#          6..8   : turn: <u2
+#          8..10  : outcome: <u2     (stepsp::outcome_code)
+#          10..12 : pad: <u2         (0)
+#          12..16 : target: <f4      (search value target in [0, 1])
+#          16..20 : prior: <f4       (root_v / prior)
+#          20..92 : rscal: <f4[18]   (mover-relative global scalars)
+#          92..92+C       : rboard: u1[CELLS]
+#          92+C..92+2C    : rterr: u1[CELLS]
+#          92+2C..140+2C  : rreinf: u1[24, 2]
+#          [+ 2B tail pad when CELLS is odd, so rec_bytes is always 4-byte aligned]
+#
+#    (c) `MLA2` (`t2/chunk_*.bin` + `.kids` MLTK + `.rosters` MLRS, version=1,
+#                rec_bytes=660 at N=10 / 456 at N=7):
+#          0..2   : roster_idx: <u2
+#          2      : side: u1
+#          3      : stage: u1        (0=Fates, 1=Moves, 2=Spawns, 3=Terminal)
+#          4      : sink: u1         (1=sink-return values only)
+#          5      : pad0: u1         (0)
+#          6..8   : kids: <u2        (count in companion .kids MLTK, slot in 0..67)
+#          8..10  : turn: <u2
+#          10..12 : pad1: <u2        (0)
+#          12..16 : n: <f4           (node visits)
+#          16..20 : q: <f4           (node value target, -1 if none)
+#          20..92 : rscal: <f4[18]   (turn-start scalars)
+#          92..164: nscal: <f4[18]   (node scalars)
+#          164..164+C     : rboard: u1[CELLS]
+#          164+C..164+2C  : rterr: u1[CELLS]
+#          164+2C..212+2C : rreinf: u1[24, 2]
+#          212+2C..212+3C : nfinal: u1[CELLS]
+#          212+3C..212+4C : nflags: u1[CELLS]
+#          212+4C..260+4C : nreinf: u1[24, 2]
+#
+#    (d) `MLAE` (`t1e/chunk_*.bin` + `.rosters` MLRS, version=1,
+#                rec_bytes=340 at N=10 / 240 at N=7):
+#          0      : kind: u1         (0=turn-start root opening group, 1=child declaration)
+#          1      : side: u1         (0=P0 mover, 1=P1 mover)
+#          2..4   : roster_idx: <u2
+#          4..8   : visits: <f4
+#          8..12  : q: <f4
+#          12..16 : sv: <f4
+#          16..20 : prior: <f4
+#          20..92 : scal: <f4[18]    (rscal if kind==0, nscal if kind==1)
+#          92..92+C      : c0: u1[CELLS]   (rboard if kind==0, nfinal if kind==1)
+#          92+C..92+2C   : c1: u1[CELLS]   (rterr  if kind==0, nflags if kind==1)
+#          92+2C..140+2C : reinf: u1[24, 2](rreinf if kind==0, nreinf if kind==1)
+#          [+ 2B tail pad when CELLS is odd]
+# =============================================================================
+MAX_ROSTER_SLOTS = 24
+ARB_NUM_UNITS = 26
+ARB_NUM_BUYABLE = 25
+D_UNIT = 13
+ROSTER_STATIC_DIM = D_UNIT + 2  # 15: [stat_vec(13), can_buy_me, can_buy_opp]
+T0_DIM = 64
+T0_HEADS = 4
+T0_FFN = 128
+T0_LAYERS = 2
+T0_CTX_DIM = 32
+T0_SLOT_DIM = 32
+N_GLOBAL_SCALARS = 18
+ARB_POS_SCALARS = 15  # global scalars 0..9 + 12..18 (skips T2-only 9..12)
+ARB_REINF_ORD_DIM = 16
+ARB_MAX_KIDS = 2048
+POS_ARB_BOARD_PLANES = 28  # 0..13 my, 13..26 opp, 26 grave, 27 water
+T2_ARB_PLANES = 47         # 0..28 base, 28..31 fates, 31 decided, 32..45 final, 45 spawned, 46 spawn_skip
+LV_FATE_ARB = 28
+LV_DECIDED_ARB = 31
+LV_FINAL_ARB = 32
+LV_SPAWNED_ARB = 45
+LV_SPAWN_SKIP_ARB = 46
+LV_SPAWN_SLOT0_ARB = 42
+LV_EXILE_SLOT_ARB = 66
+LV_SLOTS_ARB = 67
+
+# Exact index map from legacy 22-scalar layout -> new 18-scalar layout:
+LEGACY_TO_ARB_SCALAR_IDX = (0, 1, 2, 7, 12, 3, 6, 8, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21)
+assert len(LEGACY_TO_ARB_SCALAR_IDX) == N_GLOBAL_SCALARS
+
+UNIT_FLAG_NECRO = 1 << 0
+UNIT_FLAG_LUMBERING = 1 << 1
+UNIT_FLAG_FLYING = 1 << 2
+UNIT_FLAG_PERSISTENT = 1 << 3
+UNIT_FLAG_SPAWN = 1 << 4
+UNIT_FLAG_UNSUMMON = 1 << 5
+UNIT_FLAG_OCCUPIED = 1 << 6
+
+NFLAG_STAY = 1 << 0
+NFLAG_KILL = 1 << 1
+NFLAG_UNSUMMON = 1 << 2
+NFLAG_DECIDED = 1 << 3
+NFLAG_SPAWNED = 1 << 4
+NFLAG_SPAWN_SKIP = 1 << 5
+
+NECRO_STAT_VEC = (1.0, 1.0, 0.0, 1.0, 0.7, 1.0 / 3.0, 1.0 / 3.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0)
+ZOMBIE_STAT_VEC = (1.0, 0.0, 0.1, 0.0, 0.1, 1.0 / 3.0, 1.0 / 3.0, 0.2, 0.0, 1.0, 0.0, 0.0, 1.0)
+CLASSIC_SLOT_STAT_VECS = (
+    # Skeleton (K): atk=5, def=2, spd=1, rng=1, cost=4, reb=2, fly, pers
+    (1.0, 0.0, 0.5, 0.0, 0.2, 1.0 / 3.0, 1.0 / 3.0, 0.4, 0.2, 0.0, 1.0, 1.0, 0.0),
+    # Classic Serpent (R): atk=3, def=1, spd=2, rng=1, cost=4, reb=2 (classic spawn=false)
+    (1.0, 0.0, 0.3, 0.0, 0.1, 2.0 / 3.0, 1.0 / 3.0, 0.4, 0.2, 0.0, 0.0, 0.0, 0.0),
+    # Warg (W): atk=1, def=1, spd=3, rng=1, cost=3, reb=1
+    (1.0, 0.0, 0.1, 0.0, 0.1, 3.0 / 3.0, 1.0 / 3.0, 0.3, 0.1, 0.0, 0.0, 0.0, 0.0),
+    # Classic Ghost (G): atk=1, def=4, spd=1, rng=1, cost=3, reb=0, fly, pers
+    (1.0, 0.0, 0.1, 0.0, 0.4, 1.0 / 3.0, 1.0 / 3.0, 0.3, 0.0, 0.0, 1.0, 1.0, 0.0),
+)
+CLASSIC_ALL_STAT_VECS = (NECRO_STAT_VEC, ZOMBIE_STAT_VEC) + CLASSIC_SLOT_STAT_VECS
+CLASSIC_BUYABLE_STAT_VECS = (ZOMBIE_STAT_VEC,) + CLASSIC_SLOT_STAT_VECS
+CLASSIC_KRWG_STAT_VECS = CLASSIC_SLOT_STAT_VECS
+
+# Frozen on-disk dtypes for MLRS / MSTA / MLA2 / MLAE
+MLRS_MAGIC = b"MLRS"
+MSTA_MAGIC = b"MSTA"
+MLA2_MAGIC = b"MLA2"
+MLAE_MAGIC = b"MLAE"
+ARB_BIN_VERSION = 1
+
+UNIT_DEF_DTYPE = np.dtype(
+    [
+        ("attack_dmg", "u1"),
+        ("defense", "u1"),
+        ("speed", "u1"),
+        ("range", "u1"),
+        ("cost", "u1"),
+        ("rebate", "u1"),
+        ("flags", "u1"),
+        ("pad", "u1"),
+    ]
+)
+assert UNIT_DEF_DTYPE.itemsize == 8
+
+MLRS_DTYPE = np.dtype(
+    [
+        ("avail", "<u4", (2,)),
+        ("slots", UNIT_DEF_DTYPE, (MAX_ROSTER_SLOTS,)),
+    ]
+)
+MLRS_REC_BYTES = 200
+assert MLRS_DTYPE.itemsize == MLRS_REC_BYTES
+
+_ARB_TAIL_PAD = [("tail_pad", "u1", (2,))] if (CELLS % 2 == 1) else []
+
+MSTA_DTYPE = np.dtype(
+    [
+        ("roster_idx", "<u2"),
+        ("side", "u1"),
+        ("stage", "u1"),
+        ("visits", "<u2"),
+        ("turn", "<u2"),
+        ("outcome", "<u2"),
+        ("pad", "<u2"),
+        ("target", "<f4"),
+        ("prior", "<f4"),
+        ("rscal", "<f4", (N_GLOBAL_SCALARS,)),
+        ("rboard", "u1", (CELLS,)),
+        ("rterr", "u1", (CELLS,)),
+        ("rreinf", "u1", (MAX_ROSTER_SLOTS, 2)),
+    ]
+    + _ARB_TAIL_PAD
+)
+MSTA_REC_BYTES = MSTA_DTYPE.itemsize
+assert MSTA_REC_BYTES % 4 == 0
+assert MSTA_REC_BYTES == (340 if CELLS == 100 else 240 if CELLS == 49 else MSTA_REC_BYTES)
+
+MLA2_DTYPE = np.dtype(
+    [
+        ("roster_idx", "<u2"),
+        ("side", "u1"),
+        ("stage", "u1"),
+        ("sink", "u1"),
+        ("pad0", "u1"),
+        ("kids", "<u2"),
+        ("turn", "<u2"),
+        ("pad1", "<u2"),
+        ("n", "<f4"),
+        ("q", "<f4"),
+        ("rscal", "<f4", (N_GLOBAL_SCALARS,)),
+        ("nscal", "<f4", (N_GLOBAL_SCALARS,)),
+        ("rboard", "u1", (CELLS,)),
+        ("rterr", "u1", (CELLS,)),
+        ("rreinf", "u1", (MAX_ROSTER_SLOTS, 2)),
+        ("nfinal", "u1", (CELLS,)),
+        ("nflags", "u1", (CELLS,)),
+        ("nreinf", "u1", (MAX_ROSTER_SLOTS, 2)),
+    ]
+)
+MLA2_REC_BYTES = MLA2_DTYPE.itemsize
+assert MLA2_REC_BYTES % 4 == 0
+assert MLA2_REC_BYTES == (660 if CELLS == 100 else 456 if CELLS == 49 else MLA2_REC_BYTES)
+
+MLAE_DTYPE = np.dtype(
+    [
+        ("kind", "u1"),
+        ("side", "u1"),
+        ("roster_idx", "<u2"),
+        ("visits", "<f4"),
+        ("q", "<f4"),
+        ("sv", "<f4"),
+        ("prior", "<f4"),
+        ("scal", "<f4", (N_GLOBAL_SCALARS,)),
+        ("c0", "u1", (CELLS,)),
+        ("c1", "u1", (CELLS,)),
+        ("reinf", "u1", (MAX_ROSTER_SLOTS, 2)),
+    ]
+    + _ARB_TAIL_PAD
+)
+MLAE_REC_BYTES = MLAE_DTYPE.itemsize
+assert MLAE_REC_BYTES % 4 == 0
+assert MLAE_REC_BYTES == (340 if CELLS == 100 else 240 if CELLS == 49 else MLAE_REC_BYTES)
+
+MLAE_HDR_DTYPE = np.dtype(
+    [
+        ("kind", "u1"),
+        ("side", "u1"),
+        ("roster_idx", "<u2"),
+        ("visits", "<f4"),
+        ("q", "<f4"),
+        ("sv", "<f4"),
+        ("prior", "<f4"),
+    ]
+)
+assert MLAE_HDR_DTYPE.itemsize == 20 and MLAE_DTYPE.fields["scal"][1] == 20
+
 
 def parse_stage_weights(spec):
     """Parse --t2-stage-weights 'w_fates,w_moves,w_spawns' -> (wf, wm, ws, 1.0) or None."""
@@ -112,14 +412,22 @@ def parse_stage_weights(spec):
 
 
 def _lview_fates_key(planes):
-    """Exact per-cell enemy-fate bitmask [M, CELLS] uint8 from lview decision planes 13..16
-    (lview.rs: LV_FATE=13 -> 13=TARGET_STAY, 14=TARGET_KILL, 15=TARGET_UNSUMMON)."""
-    p = planes[:, LV_FATE : LV_FATE + LV_FATE_PLANES] > 0.5
+    """Exact per-cell enemy-fate bitmask [M, CELLS] uint8 from lview decision planes:
+      - legacy 26-plane lview: planes 13..16 (`LV_FATE = 13`)
+      - arb24  47-plane lview: planes 28..31 (`LV_FATE_ARB = 28`)
+    Bits: b0=TARGET_STAY, b1=TARGET_KILL, b2=TARGET_UNSUMMON."""
+    fate_off = LV_FATE_ARB if planes.shape[1] == T2_ARB_PLANES else LV_FATE
+    p = planes[:, fate_off : fate_off + LV_FATE_PLANES] > 0.5
     return (
         p[:, 0].to(torch.uint8)
         | (p[:, 1].to(torch.uint8) << 1)
         | (p[:, 2].to(torch.uint8) << 2)
     ).reshape(planes.shape[0], -1)
+
+
+def _lview_fates_key_from_nflags(nflags):
+    """Exact per-cell enemy-fate bitmask [M, CELLS] uint8 directly from arb24 `nflags` (bits 0..2)."""
+    return (nflags.to(torch.uint8) & 0x07).reshape(nflags.shape[0], -1)
 
 
 def _pack_fates_words(fates_u8):
@@ -1913,6 +2221,769 @@ def export_onnx(trunk, t2, out, dev, value_prior_tau=0.0, t1_from_t2=False, t1_n
         json.dump(meta, f)
 
 
+# =============================================================================
+# Arb24 Neural Stack: RosterT0Net -> PosNetArb -> T2NetArb + Static TRT10 ONNX
+# =============================================================================
+
+
+def _make_flags_lut():
+    """Static [64, 6] LUT decoding 6-bit `nflags` bitmask -> [stay, kill, unsummon, decided, spawned, spawn_skip]."""
+    lut = torch.zeros(64, 6, dtype=torch.float32)
+    for m in range(64):
+        for j in range(6):
+            if (m >> j) & 1:
+                lut[m, j] = 1.0
+    return lut
+
+
+def _make_terr_lut():
+    """Static [4, 2] LUT decoding 2-bit `rterr` -> [graveyard, water]."""
+    return torch.tensor([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]], dtype=torch.float32)
+
+
+def _arb_build_u26(tbl, necro_vec, zombie_vec):
+    """Build [B, 26, D_UNIT] unit stat table (0=Necro, 1=Zombie, 2..26=slots 0..23) without dynamic Shape ops."""
+    z1 = tbl[:, :1, :] * 0.0
+    necro_b = z1 + necro_vec.to(dtype=tbl.dtype)
+    zombie_b = z1 + zombie_vec.to(dtype=tbl.dtype)
+    return torch.cat([necro_b, zombie_b, tbl], dim=1), z1
+
+
+def _arb_expand_base_planes(rboard, rterr, rtbl, eye53, terr_lut, necro_vec, zombie_vec):
+    """Static TRT-10-safe expansion of turn-start `(rboard[B,CELLS], rterr[B,CELLS], rtbl[B,24,13])`
+    into `[B, 28, N, N]` (`0..13` my stats, `13..26` opp stats, `26` grave, `27` water)
+    using `Gather(axis=0)` on static `EYE53` + `torch.bmm` (ZERO GatherElements, ZERO dynamic arange)."""
+    u26, z1 = _arb_build_u26(rtbl, necro_vec, zombie_vec)
+    z26 = u26 * 0.0
+    z1_26 = torch.cat([z1, z1], dim=2)
+    cell_lut = torch.cat([z1_26, torch.cat([u26, z26], dim=2), torch.cat([z26, u26], dim=2)], dim=1)  # [B, 53, 26]
+    oh = eye53.to(dtype=rtbl.dtype).index_select(0, rboard.reshape(-1).long()).reshape(-1, CELLS, 53)
+    board_stats = torch.bmm(oh, cell_lut).transpose(1, 2).reshape(-1, 2 * D_UNIT, N, N)
+    terr = terr_lut.to(dtype=rtbl.dtype).index_select(0, rterr.reshape(-1).long()).reshape(-1, CELLS, 2).transpose(1, 2).reshape(-1, 2, N, N)
+    return torch.cat([board_stats, terr], dim=1), u26, z1
+
+
+def _arb_expand_t2_planes(rboard, rterr, rtbl, nfinal, nflags, eye53, eye27, terr_lut, flags_lut, necro_vec, zombie_vec):
+    """Static TRT-10-safe expansion of T2 arb node into `[B, 47, N, N]`:
+    `0..28` base, `28..31` fates, `31` decided, `32..45` final friendly stats, `45` spawned, `46` spawn_skip."""
+    base28, u26, z1 = _arb_expand_base_planes(rboard, rterr, rtbl, eye53, terr_lut, necro_vec, zombie_vec)
+    final_lut = torch.cat([z1, u26], dim=1)  # [B, 27, 13]
+    oh_f = eye27.to(dtype=rtbl.dtype).index_select(0, nfinal.reshape(-1).long()).reshape(-1, CELLS, 27)
+    final_stats = torch.bmm(oh_f, final_lut).transpose(1, 2).reshape(-1, D_UNIT, N, N)
+    fl = flags_lut.to(dtype=rtbl.dtype).index_select(0, nflags.reshape(-1).long()).reshape(-1, CELLS, 6).transpose(1, 2).reshape(-1, 6, N, N)
+    return torch.cat([base28, fl[:, :4], final_stats, fl[:, 4:]], dim=1)
+
+
+def _arb_reinf_stat(reinf, tbl):
+    """Stat-weighted reinforcement sums `[B, 26]` (13 my + 13 opp) = `einsum('bsr,bsd->brd', reinf, tbl).flatten(1)`."""
+    return torch.bmm(reinf.to(dtype=tbl.dtype).transpose(1, 2), tbl).reshape(-1, 2 * D_UNIT)
+
+
+class RosterT0Block(nn.Module):
+    """Pre-RMSNorm SwiGLU Transformer block over 24 ordered roster slots with learned `pos_bias[H, 24, 24]`."""
+
+    def __init__(self, dim=T0_DIM, heads=T0_HEADS, ffn_dim=T0_FFN):
+        super().__init__()
+        assert dim % heads == 0, (dim, heads)
+        self.dim = int(dim)
+        self.heads = int(heads)
+        self.hd = self.dim // self.heads
+        self.ffn_dim = int(ffn_dim)
+        self.n1 = RMSNorm(self.dim)
+        self.n2 = RMSNorm(self.dim)
+        self.qkv = nn.Linear(self.dim, 3 * self.dim, bias=False)
+        self.o = nn.Linear(self.dim, self.dim, bias=False)
+        # Zero-init so T0 starts permutation-equivariant and learns slot order from data;
+        # excluded from AdamW decay under --adam-no-decay-1d.
+        self.pos_bias = nn.Parameter(torch.zeros(self.heads, MAX_ROSTER_SLOTS, MAX_ROSTER_SLOTS))
+        self.up = nn.Linear(self.dim, 2 * self.ffn_dim, bias=False)
+        self.down = nn.Linear(self.ffn_dim, self.dim, bias=False)
+
+    def forward(self, x):
+        qkv = self.qkv(self.n1(x)).reshape(-1, MAX_ROSTER_SLOTS, 3, self.heads, self.hd).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv[0], qkv[1], qkv[2]
+        bias = self.pos_bias.unsqueeze(0).to(dtype=q.dtype)
+        attn = torch.softmax(torch.matmul(q, k.transpose(-1, -2)) * (self.hd ** -0.5) + bias, dim=-1)
+        y = torch.matmul(attn, v).transpose(1, 2).reshape(-1, MAX_ROSTER_SLOTS, self.dim)
+        x = x + self.o(y)
+        gu = self.up(self.n2(x))
+        g, u = gu[..., : self.ffn_dim], gu[..., self.ffn_dim :]
+        x = x + self.down(F.silu(g) * u)
+        return x
+
+
+class RosterT0Net(nn.Module):
+    """Per-game static roster/techline preprocessor (`t0.onnx`, fp32, CPU EP at inference).
+
+    Input:  `roster_static: float32[B, 24, 15]` = `[stat_vec(13), can_buy_me(1), can_buy_opp(1)]`
+    Output: `t0_ctx: float32[B, 32]`, `t0_slot: float32[B, 24, 32]`
+
+    Ordered (NO permutation equivariance): `slot_pos [1,24,64]` and `pos_bias [4,24,24]` start at 0
+    (excluded from AdamW decay under `--adam-no-decay-1d`), while all Linear/Norm weights keep standard
+    O(1) init so step-1 updates into zero-init T1/T2 receiving projections immediately unlock T0 gradients.
+    """
+
+    def __init__(self, dim=T0_DIM, heads=T0_HEADS, ffn_dim=T0_FFN, layers=T0_LAYERS, ctx_dim=T0_CTX_DIM, slot_dim=T0_SLOT_DIM):
+        super().__init__()
+        self.dim = int(dim)
+        self.heads = int(heads)
+        self.ffn_dim = int(ffn_dim)
+        self.layers = int(layers)
+        self.ctx_dim = int(ctx_dim)
+        self.slot_dim = int(slot_dim)
+        self.in_proj = nn.Linear(ROSTER_STATIC_DIM, self.dim)
+        self.slot_pos = nn.Parameter(torch.zeros(1, MAX_ROSTER_SLOTS, self.dim))
+        self.blocks = nn.ModuleList([RosterT0Block(self.dim, self.heads, self.ffn_dim) for _ in range(self.layers)])
+        self.ctx_slot = nn.Linear(self.dim, 16)
+        self.ctx_mlp = nn.Sequential(
+            nn.LayerNorm(MAX_ROSTER_SLOTS * 16),
+            nn.Linear(MAX_ROSTER_SLOTS * 16, 64),
+            nn.SiLU(),
+            nn.Linear(64, self.ctx_dim),
+        )
+        self.slot_head = nn.Sequential(
+            nn.LayerNorm(self.dim),
+            nn.Linear(self.dim, self.slot_dim),
+        )
+
+    def forward(self, roster_static):
+        x = self.in_proj(roster_static) + self.slot_pos.to(dtype=roster_static.dtype)
+        for blk in self.blocks:
+            x = blk(x)
+        ctx_flat = self.ctx_slot(x).reshape(-1, MAX_ROSTER_SLOTS * 16)
+        t0_ctx = self.ctx_mlp(ctx_flat)
+        t0_slot = self.slot_head(x)
+        return t0_ctx, t0_slot
+
+
+class T0Export(nn.Module):
+    def __init__(self, t0_net):
+        super().__init__()
+        self.t0_net = t0_net
+
+    def forward(self, roster_static):
+        t0_ctx, t0_slot = self.t0_net(roster_static.float())
+        return t0_ctx.float(), t0_slot.float()
+
+
+class PosNetArb(nn.Module):
+    """Arbitrary-roster Tier-1 trunk (`tier1.onnx`), matching `PosNet` body (`blocks`, `tf_blocks`, `head`)
+    with static TRT-10 on-GPU stat expansion (`EYE53 + bmm`), `reinf_stat` border-exact stem channels,
+    and zero-init receiving projections for `t0_ctx` and ordered `rreinf`."""
+
+    def __init__(self, ch, blocks, hex_planes=False, rich_head=False, pos_tf=0, heads=0):
+        super().__init__()
+        self.ch = int(ch)
+        self.n_blocks = int(blocks)
+        self.heads = int(heads)
+        self.hex_planes = bool(hex_planes)
+        self.rich_head = bool(rich_head)
+        self.pos_tf = int(pos_tf)
+        self.n_scalars = N_GLOBAL_SCALARS
+        self.pos_scalars = ARB_POS_SCALARS
+        # Stem input channel layout:
+        #   0..28  : board planes (13 my, 13 opp, grave, water)
+        #   28..43 : 15 pos global scalars (rscal[0..9] + rscal[12..18])
+        #   43..69 : 26 stat-weighted reinforcement sums (13 my + 13 opp)
+        #   69     : constant ones plane
+        #   [70..73: optional 3 hex geometry planes]
+        #   off..off+32   : rt0_ctx (32, zero-init in stem[0].weight)
+        #   off+32..off+48: rreinf_proj(rreinf) (16, Kaiming-init proj -> zero-init in stem[0].weight)
+        self.base_in_ch = POS_ARB_BOARD_PLANES + ARB_POS_SCALARS + 2 * D_UNIT + 1 + (HEX_PLANES_COUNT if self.hex_planes else 0)
+        in_ch = self.base_in_ch + T0_CTX_DIM + ARB_REINF_ORD_DIM
+        self.stem = nn.Sequential(
+            nn.Conv2d(in_ch, self.ch, 3, padding=1, bias=False), norm2d(self.ch), nn.ReLU()
+        )
+        # Kaiming-init ordered rreinf projection; receiving columns in stem[0] are zero-init (no double-zero saddle).
+        self.rreinf_proj = nn.Linear(MAX_ROSTER_SLOTS * 2, ARB_REINF_ORD_DIM, bias=False)
+        with torch.no_grad():
+            self.stem[0].weight[:, self.base_in_ch :].zero_()
+        # Zero-init post-stem FiLM from t0_ctx: exact identity at step 0, O(1) grad on step 1.
+        self.t0_film = nn.Linear(T0_CTX_DIM, 2 * self.ch)
+        nn.init.zeros_(self.t0_film.weight)
+        nn.init.zeros_(self.t0_film.bias)
+
+        self.blocks = init_trunk(
+            nn.Sequential(*[TfBlock(self.ch, self.heads) if self.heads else ResBlock(self.ch) for _ in range(self.n_blocks)]),
+            self.ch,
+        )
+        self.tf_blocks = nn.Sequential(*[HexBiasTfBlock(self.ch, heads=4) for _ in range(self.pos_tf)]) if self.pos_tf > 0 else None
+        self.head = RichValueHead(self.ch) if self.rich_head else ValueHead(self.ch)
+
+        self.register_buffer("eye53", torch.eye(53, dtype=torch.float32), persistent=False)
+        self.register_buffer("terr_lut", _make_terr_lut(), persistent=False)
+        self.register_buffer("necro_vec", torch.tensor(NECRO_STAT_VEC, dtype=torch.float32).view(1, 1, D_UNIT), persistent=False)
+        self.register_buffer("zombie_vec", torch.tensor(ZOMBIE_STAT_VEC, dtype=torch.float32).view(1, 1, D_UNIT), persistent=False)
+        if self.hex_planes:
+            self.register_buffer("hex_geom", make_hex_planes(N), persistent=False)
+
+    def inputs_with_base(self, rboard, rterr, rscal, rreinf, rtbl, rt0_ctx):
+        dtype = rscal.dtype
+        rtbl_d = rtbl.to(dtype=dtype)
+        rreinf_d = rreinf.to(dtype=dtype)
+        rt0_d = rt0_ctx.to(dtype=dtype)
+        base28, _, _ = _arb_expand_base_planes(rboard, rterr, rtbl_d, self.eye53, self.terr_lut, self.necro_vec, self.zombie_vec)
+        reinf_stat = _arb_reinf_stat(rreinf_d, rtbl_d)  # [B, 26]
+        sc_pos = torch.cat([rscal[:, :9], rscal[:, 12:18]], dim=1)  # [B, 15]
+        reinf_ord = self.rreinf_proj(rreinf_d.reshape(-1, MAX_ROSTER_SLOTS * 2))  # [B, 16]
+        ones = (rscal[:, :1] * 0.0 + 1.0)
+        sc_vec = torch.cat([sc_pos, reinf_stat, ones], dim=1)  # [B, 42]
+        sc_planes = sc_vec.reshape(-1, ARB_POS_SCALARS + 2 * D_UNIT + 1, 1, 1).expand(-1, ARB_POS_SCALARS + 2 * D_UNIT + 1, N, N)
+        ctx_vec = torch.cat([rt0_d, reinf_ord], dim=1)  # [B, 48]
+        ctx_planes = ctx_vec.reshape(-1, T0_CTX_DIM + ARB_REINF_ORD_DIM, 1, 1).expand(-1, T0_CTX_DIM + ARB_REINF_ORD_DIM, N, N)
+        if self.hex_planes:
+            hex_p = self.hex_geom.to(dtype=dtype) + (rscal[:, :1] * 0.0).reshape(-1, 1, 1, 1)
+            inp = torch.cat([base28, sc_planes, hex_p, ctx_planes], dim=1)
+        else:
+            inp = torch.cat([base28, sc_planes, ctx_planes], dim=1)
+        return inp, base28, reinf_stat
+
+    def forward_trunk_with_base(self, rboard, rterr, rscal, rreinf, rtbl, rt0_ctx):
+        inp, base28, reinf_stat = self.inputs_with_base(rboard, rterr, rscal, rreinf, rtbl, rt0_ctx)
+        h = self.stem(inp)
+        gb = self.t0_film(rt0_ctx.to(dtype=h.dtype))
+        g = gb[:, : self.ch].reshape(-1, self.ch, 1, 1)
+        b = gb[:, self.ch :].reshape(-1, self.ch, 1, 1)
+        h = h * (1.0 + torch.tanh(g)) + b
+        h = self.blocks(h)
+        if self.tf_blocks is not None:
+            h = self.tf_blocks(h)
+        return h, base28, reinf_stat
+
+    def forward_trunk(self, rboard, rterr, rscal, rreinf, rtbl, rt0_ctx):
+        h, _, _ = self.forward_trunk_with_base(rboard, rterr, rscal, rreinf, rtbl, rt0_ctx)
+        return h
+
+    def forward(self, rboard, rterr, rscal, rreinf, rtbl, rt0_ctx):
+        h = self.forward_trunk(rboard, rterr, rscal, rreinf, rtbl, rt0_ctx)
+        return self.head(h)
+
+
+class TrunkArb(nn.Module):
+    """Wrapper matching `Trunk` API for `PosNetArb`."""
+
+    def __init__(self, net, update_unused_head_bn=True):
+        super().__init__()
+        self.net = net
+        self.update_unused_head_bn = bool(update_unused_head_bn)
+
+    def forward_trunk_with_base(self, rboard, rterr, rscal, rreinf, rtbl, rt0_ctx):
+        h, base28, reinf_stat = self.net.forward_trunk_with_base(rboard, rterr, rscal, rreinf, rtbl, rt0_ctx)
+        if self.training and self.update_unused_head_bn and hasattr(self.net, "head") and _has_training_bn(self.net.head):
+            with torch.no_grad():
+                self.net.head(h)
+        return h, base28, reinf_stat
+
+    def forward_trunk(self, rboard, rterr, rscal, rreinf, rtbl, rt0_ctx):
+        h, _, _ = self.forward_trunk_with_base(rboard, rterr, rscal, rreinf, rtbl, rt0_ctx)
+        return h
+
+    def forward(self, rboard, rterr, rscal, rreinf, rtbl, rt0_ctx):
+        h = self.net.forward_trunk(rboard, rterr, rscal, rreinf, rtbl, rt0_ctx)
+        if _in_autocast(h):
+            with torch.amp.autocast(h.device.type, enabled=False):
+                return h, self.net.head(h.float())
+        return h, self.net.head(h)
+
+
+class SpawnGather(nn.Module):
+    """Per-cell x 24-slot spawn policy/value head added onto `kid` slots `42..66`:
+      1. Stat-linear skip (`stat_q(y) @ tbl^T + stat_b(tbl)`) initialized via `pinv(S_buyable_no_range)`
+         for exact `< 1e-6` step-0 spawn parity under ANY 24-slot permutation.
+      2. Contextual `[t0_slot, nreinf]` branch (`SiLU(Linear(34->32))` -> Kaiming `K_sp`, zero-init `Q_sp`
+         and zero-init `b_sp`), exact `0.0` at step 0 with O(1) step-1 gradients (no dead saddle).
+    """
+
+    def __init__(self, ch, slot_dim=T0_SLOT_DIM, dim=16):
+        super().__init__()
+        self.dim = int(dim)
+        # 1. Stat-linear skip (zero-init from scratch; filled by pinv in upgrade_to_arb24.py)
+        self.stat_q = nn.Conv2d(ch, 2 * D_UNIT, 1, bias=False)
+        self.stat_b = nn.Linear(D_UNIT, 2, bias=False)
+        nn.init.zeros_(self.stat_q.weight)
+        nn.init.zeros_(self.stat_b.weight)
+        # 2. Contextual [t0_slot(32), nreinf(2)] branch
+        self.slot_fc = nn.Linear(slot_dim + 2, 32)
+        self.k_proj = nn.Linear(32, 2 * self.dim, bias=False)
+        self.q_proj = nn.Conv2d(ch, 2 * self.dim, 1, bias=False)
+        self.b_proj = nn.Linear(32, 2, bias=False)
+        nn.init.zeros_(self.q_proj.weight)
+        nn.init.zeros_(self.b_proj.weight)
+
+    def forward(self, y, tbl, t0_slot, nreinf):
+        d = self.dim
+        dt = y.dtype
+        tbl_d = tbl.to(dtype=dt)
+        sq = self.stat_q(y).reshape(-1, 2, D_UNIT, CELLS).transpose(2, 3)  # [B, 2, CELLS, 13]
+        sb = self.stat_b(tbl_d).transpose(1, 2).unsqueeze(2)  # [B, 2, 1, 24]
+        d_stat = torch.matmul(sq, tbl_d.transpose(1, 2).unsqueeze(1)) + sb  # [B, 2, CELLS, 24]
+
+        slot_in = torch.cat([t0_slot.to(dtype=dt), nreinf.to(dtype=dt)], dim=-1)  # [B, 24, 34]
+        slot_h = F.silu(self.slot_fc(slot_in))  # [B, 24, 32]
+        k_sp = self.k_proj(slot_h).reshape(-1, MAX_ROSTER_SLOTS, 2, d).permute(0, 2, 3, 1)  # [B, 2, 16, 24]
+        q_sp = self.q_proj(y).reshape(-1, 2, d, CELLS).transpose(2, 3)  # [B, 2, CELLS, 16]
+        b_sp = self.b_proj(slot_h).transpose(1, 2).unsqueeze(2)  # [B, 2, 1, 24]
+        d_ctx = torch.matmul(q_sp, k_sp) * (d ** -0.5) + b_sp  # [B, 2, CELLS, 24]
+
+        tot = d_stat + d_ctx
+        return tot[:, 0], tot[:, 1]
+
+
+class T2NetArb(nn.Module):
+    """Arbitrary-roster Tier-2 lattice net (`tier2.onnx`), 47 board+decision planes, 18 global scalars,
+    26 `reinf_stat` channels, pre-BN `[t0_ctx, reinf_ord]` branch, `MoveGather` (`LV_EXILE_SLOT_ARB=66`),
+    `SpawnGather` (`42..66`), `LV_SLOTS_ARB = 67`."""
+
+    def __init__(
+        self,
+        c_trunk,
+        ch,
+        blocks,
+        lview=True,
+        heads=0,
+        energy_arch="orig",
+        vhead_res=False,
+        kid_move_gather=False,
+        kid_adv=False,
+    ):
+        super().__init__()
+        assert lview, "T2NetArb requires lview=True"
+        self.c_trunk = int(c_trunk)
+        self.ch = int(ch)
+        self.n_scalars = N_GLOBAL_SCALARS
+        self.lview = True
+        self.energy_arch = energy_arch
+        self.kid_adv = bool(kid_adv)
+        self.lv_slots = LV_SLOTS_ARB
+        self.slots = LV_SLOTS_ARB
+        self.n_scalar = 3
+
+        # inp[0] channels: h(c_trunk) + planes(47) + nscal(18) + reinf_stat(26)
+        in_ch = self.c_trunk + T2_ARB_PLANES + N_GLOBAL_SCALARS + 2 * D_UNIT
+        self.inp = nn.Sequential(
+            nn.Conv2d(in_ch, self.ch, 1, bias=False), norm2d(self.ch), nn.ReLU()
+        )
+        # Pre-BN additive branch from [t0_ctx(32), reinf_proj(nreinf)(16)]: Kaiming first layer, zero-init receiver.
+        self.reinf_proj = nn.Linear(MAX_ROSTER_SLOTS * 2, ARB_REINF_ORD_DIM, bias=False)
+        self.ctx_to_inp = nn.Linear(T0_CTX_DIM + ARB_REINF_ORD_DIM, self.ch, bias=False)
+        nn.init.zeros_(self.ctx_to_inp.weight)
+
+        self.blocks = init_trunk(
+            nn.Sequential(*[TfBlock(self.ch, heads) if heads else ResBlock(self.ch) for _ in range(blocks)]),
+            self.ch,
+        )
+        self.kid = nn.Conv2d(self.ch, 2 * LV_SLOTS_ARB, 1)
+        self.move_gather = MoveGather(self.ch, dim=16) if kid_move_gather else None
+        self.spawn_gather = SpawnGather(self.ch, slot_dim=T0_SLOT_DIM, dim=16)
+        self.vconv = nn.Sequential(nn.Conv2d(self.ch, 4, 1, bias=False), norm2d(4), nn.ReLU())
+        self.vfc = nn.Sequential(nn.Linear(4 * CELLS, 64), nn.ReLU(), nn.Linear(64, self.n_scalar))
+        self.vhead_res = Conv3x3PoolHead(self.ch, out_dim=self.n_scalar, zero_init=True) if vhead_res else None
+        if energy_arch == "conv3x3_pool":
+            self.ehead = Conv3x3PoolEHead(self.ch)
+        elif energy_arch == "orig":
+            self.ehead = nn.Sequential(
+                nn.Conv2d(self.ch, 4, 1, bias=False),
+                norm2d(4),
+                nn.ReLU(),
+                nn.Flatten(),
+                nn.Linear(4 * CELLS, 64),
+                nn.ReLU(),
+                nn.Linear(64, 1),
+            )
+        else:
+            raise ValueError(f"unknown energy_arch: {energy_arch}")
+        # Uniform initial policy priors.
+        nn.init.zeros_(self.kid.weight[:LV_SLOTS_ARB])
+        nn.init.zeros_(self.kid.bias[:LV_SLOTS_ARB])
+
+        self.register_buffer("eye53", torch.eye(53, dtype=torch.float32), persistent=False)
+        self.register_buffer("eye27", torch.eye(27, dtype=torch.float32), persistent=False)
+        self.register_buffer("terr_lut", _make_terr_lut(), persistent=False)
+        self.register_buffer("flags_lut", _make_flags_lut(), persistent=False)
+        self.register_buffer("necro_vec", torch.tensor(NECRO_STAT_VEC, dtype=torch.float32).view(1, 1, D_UNIT), persistent=False)
+        self.register_buffer("zombie_vec", torch.tensor(ZOMBIE_STAT_VEC, dtype=torch.float32).view(1, 1, D_UNIT), persistent=False)
+        root_mask = torch.ones(1, N_GLOBAL_SCALARS, dtype=torch.float32)
+        root_mask[0, 9:12] = 0.0  # T2-only stage scalars zeroed at turn start
+        self.register_buffer("root_scal_mask", root_mask, persistent=False)
+
+    def _scalar_values(self, y):
+        sv = self.vfc(self.vconv(y).flatten(1))
+        if self.vhead_res is not None:
+            sv = sv + self.vhead_res(y)
+        return sv
+
+    def _run_unused_head_bn(self, y, skip_vconv=False, skip_ehead=False):
+        if not self.training:
+            return
+        if not skip_vconv and _has_training_bn(self.vconv):
+            with torch.no_grad():
+                self.vconv(y)
+        if not skip_ehead and _has_training_bn(self.ehead):
+            with torch.no_grad():
+                self.ehead(y)
+
+    def _ctx_bias(self, t0_ctx, nreinf, dtype):
+        reinf_ord = self.reinf_proj(nreinf.to(dtype=dtype).reshape(-1, MAX_ROSTER_SLOTS * 2))
+        return self.ctx_to_inp(torch.cat([t0_ctx.to(dtype=dtype), reinf_ord], dim=1)).reshape(-1, self.ch, 1, 1)
+
+    def expand_planes(self, rboard, rterr, rtbl, nfinal, nflags):
+        return _arb_expand_t2_planes(
+            rboard, rterr, rtbl, nfinal, nflags,
+            self.eye53, self.eye27, self.terr_lut, self.flags_lut, self.necro_vec, self.zombie_vec,
+        )
+
+    def forward_features_from_planes(self, h, planes47, nscal, reinf_stat, nreinf, t0_ctx):
+        dt = h.dtype
+        sc_all = torch.cat([nscal.to(dtype=dt), reinf_stat.to(dtype=dt)], dim=1)  # [B, 44]
+        sc_planes = sc_all.reshape(-1, N_GLOBAL_SCALARS + 2 * D_UNIT, 1, 1).expand(-1, N_GLOBAL_SCALARS + 2 * D_UNIT, N, N)
+        pre_bn = self.inp[0](torch.cat([h, planes47.to(dtype=dt), sc_planes], dim=1)) + self._ctx_bias(t0_ctx, nreinf, dt)
+        return self.blocks(self.inp[2](self.inp[1](pre_bn)))
+
+    def forward_features(self, h, rboard, rterr, rtbl, t0_ctx, nfinal, nflags, nreinf, nscal):
+        dt = h.dtype
+        rtbl_d = rtbl.to(dtype=dt)
+        planes47 = self.expand_planes(rboard, rterr, rtbl_d, nfinal, nflags)
+        reinf_stat = _arb_reinf_stat(nreinf.to(dtype=dt), rtbl_d)
+        return self.forward_features_from_planes(h, planes47, nscal, reinf_stat, nreinf, t0_ctx)
+
+    def forward_root_from_base(self, h, base28, reinf_stat, rscal, rreinf, rt0_ctx):
+        """Turn-start root value (`v_node, v_pos`) reusing already-expanded `base28` and `reinf_stat`."""
+        dt = h.dtype
+        z_dec = (rscal[:, :1].to(dtype=dt) * 0.0).reshape(-1, 1, 1, 1).expand(-1, T2_ARB_PLANES - POS_ARB_BOARD_PLANES, N, N)
+        planes47 = torch.cat([base28.to(dtype=dt), z_dec], dim=1)
+        rscal_root = rscal.to(dtype=dt) * self.root_scal_mask.to(dtype=dt)
+        y = self.forward_features_from_planes(h, planes47, rscal_root, reinf_stat, rreinf, rt0_ctx)
+        if _in_autocast(y):
+            with torch.amp.autocast(y.device.type, enabled=False):
+                sv = self._scalar_values(y.float())
+        else:
+            sv = self._scalar_values(y)
+        self._run_unused_head_bn(y, skip_vconv=True, skip_ehead=(self.energy_arch != "orig"))
+        return sv[:, 0], sv[:, 1]
+
+    def forward_root(self, h, rboard, rterr, rtbl, rt0_ctx, rreinf, rscal):
+        """Turn-start root value (`v_node, v_pos`): zeroed T2 decision planes `28..47` and stage scalars `9..12`."""
+        dt = h.dtype
+        rtbl_d = rtbl.to(dtype=dt)
+        base28, _, _ = _arb_expand_base_planes(rboard, rterr, rtbl_d, self.eye53, self.terr_lut, self.necro_vec, self.zombie_vec)
+        reinf_stat = _arb_reinf_stat(rreinf.to(dtype=dt), rtbl_d)
+        return self.forward_root_from_base(h, base28, reinf_stat, rscal, rreinf, rt0_ctx)
+
+    def forward_energy(self, h_roots, grp, planes47, nscal, nreinf, tbl, t0_ctx, detach=False):
+        """Energy scalar [M] for M children sharing G root trunk images `h_roots[grp]`.
+        Exact linear equivalence to `forward_features` (`inp[0]` 1x1 conv + `reinf_stat` + `ctx_to_inp`)."""
+        with torch.set_grad_enabled(not detach and torch.is_grad_enabled()):
+            w = self.inp[0].weight
+            c = h_roots.shape[1]
+            dt = h_roots.dtype
+            yh = F.conv2d(h_roots, w[:, :c])
+            yp = F.conv2d(planes47.to(dtype=dt), w[:, c : c + T2_ARB_PLANES])
+            reinf_stat = _arb_reinf_stat(nreinf.to(dtype=dt), tbl.to(dtype=dt))
+            sc_all = torch.cat([nscal.to(dtype=dt), reinf_stat], dim=1)
+            ys = F.linear(sc_all, w[:, c + T2_ARB_PLANES :, 0, 0]).reshape(-1, self.ch, 1, 1)
+            yc = self._ctx_bias(t0_ctx, nreinf, dt)
+            y = self.blocks(self.inp[2](self.inp[1](yh[grp] + yp + ys + yc)))
+        if detach:
+            y = y.detach()
+        else:
+            self._run_unused_head_bn(y, skip_vconv=False, skip_ehead=True)
+        if _in_autocast(y):
+            with torch.amp.autocast(y.device.type, enabled=False):
+                return self.ehead(y.float()).squeeze(1)
+        return self.ehead(y).squeeze(1)
+
+    def forward(self, h, rboard, rterr, rtbl, t0_ctx, t0_slot, nfinal, nflags, nreinf, nscal):
+        SLOTS = LV_SLOTS_ARB
+        y = self.forward_features(h, rboard, rterr, rtbl, t0_ctx, nfinal, nflags, nreinf, nscal)
+        self.last_y = y
+        out = self.kid(y)  # [B, 2 * 67, N, N]
+        logit = out[:, :SLOTS].reshape(-1, SLOTS, CELLS).transpose(1, 2)  # [B, CELLS, 67]
+        vlog = out[:, SLOTS:].reshape(-1, SLOTS, CELLS).transpose(1, 2)
+        sp, sv_sp = self.spawn_gather(y, rtbl, t0_slot, nreinf)  # [B, CELLS, 24]
+        if self.move_gather is not None:
+            dp, dv = self.move_gather(y)  # [B, CELLS, 37]
+            logit = torch.cat(
+                [
+                    logit[:, :, :LV_MOVE_OFF],
+                    logit[:, :, LV_MOVE_OFF : LV_MOVE_OFF + 37] + dp,
+                    logit[:, :, LV_SPAWN_OFF:LV_SPAWN_SLOT0_ARB],
+                    logit[:, :, LV_SPAWN_SLOT0_ARB:LV_EXILE_SLOT_ARB] + sp,
+                    logit[:, :, LV_EXILE_SLOT_ARB : LV_EXILE_SLOT_ARB + 1] + dp[:, :, 0:1],
+                ],
+                dim=2,
+            )
+            vlog = torch.cat(
+                [
+                    vlog[:, :, :LV_MOVE_OFF],
+                    vlog[:, :, LV_MOVE_OFF : LV_MOVE_OFF + 37] + dv,
+                    vlog[:, :, LV_SPAWN_OFF:LV_SPAWN_SLOT0_ARB],
+                    vlog[:, :, LV_SPAWN_SLOT0_ARB:LV_EXILE_SLOT_ARB] + sv_sp,
+                    vlog[:, :, LV_EXILE_SLOT_ARB : LV_EXILE_SLOT_ARB + 1] + dv[:, :, 0:1],
+                ],
+                dim=2,
+            )
+        else:
+            logit = torch.cat(
+                [
+                    logit[:, :, :LV_SPAWN_SLOT0_ARB],
+                    logit[:, :, LV_SPAWN_SLOT0_ARB:LV_EXILE_SLOT_ARB] + sp,
+                    logit[:, :, LV_EXILE_SLOT_ARB : LV_EXILE_SLOT_ARB + 1],
+                ],
+                dim=2,
+            )
+            vlog = torch.cat(
+                [
+                    vlog[:, :, :LV_SPAWN_SLOT0_ARB],
+                    vlog[:, :, LV_SPAWN_SLOT0_ARB:LV_EXILE_SLOT_ARB] + sv_sp,
+                    vlog[:, :, LV_EXILE_SLOT_ARB : LV_EXILE_SLOT_ARB + 1],
+                ],
+                dim=2,
+            )
+        logit = logit.reshape(-1, CELLS * SLOTS)
+        vlog = vlog.reshape(-1, CELLS * SLOTS)
+        if _in_autocast(y):
+            with torch.amp.autocast(y.device.type, enabled=False):
+                yf = y.float()
+                sv = self._scalar_values(yf)
+                sv = torch.cat([sv[:, :2], self.ehead(yf)], 1)
+        else:
+            sv = self._scalar_values(y)
+            sv = torch.cat([sv[:, :2], self.ehead(y)], 1)
+        if self.kid_adv:
+            vlog = vlog.float() + sv[:, 0].detach().float()[:, None]
+        return logit, vlog, sv[:, 0], sv[:, 1:]
+
+
+class RootValueArb(nn.Module):
+    """Turn-start value for `arb24`: `TrunkArb` -> `T2NetArb.forward_root_from_base`."""
+
+    def __init__(self, trunk, t2, node=False):
+        super().__init__()
+        self.trunk = trunk
+        self.t2 = t2
+        self.node = bool(node)
+
+    def forward(self, rboard, rterr, rscal, rreinf, rtbl, rt0_ctx):
+        h, base28, reinf_stat = self.trunk.forward_trunk_with_base(rboard, rterr, rscal, rreinf, rtbl, rt0_ctx)
+        v_node, v_pos = self.t2.forward_root_from_base(h, base28, reinf_stat, rscal, rreinf, rt0_ctx)
+        return v_pos if not self.node else v_node
+
+
+class Tier1ExportArb(nn.Module):
+    """Exact `tier1.onnx` export wrapper for `arb24`.
+
+    Inputs:  `rboard: i32[B, CELLS]`, `rterr: i32[B, CELLS]`, `rscal: f32[B, 18]`,
+             `rreinf: f32[B, 24, 2]`, `rtbl: f32[B, 24, 13]`, `rt0_ctx: f32[B, 32]`.
+    Outputs: `v1: f32[B]` (sigmoid), `h: f16[B, c_trunk, N, N]`.
+    When `t2 is not None` (matching `gen532` `lview=True, t1_node=True`), computes `v1` via
+    `t2.forward_root_from_base(...)` on turn-start inputs (zeroed T2 decision planes `28..47`,
+    zeroed stage scalars `9..12`, `rreinf`, `rt0_ctx`).
+    """
+
+    def __init__(self, trunk, t2=None, pos_value=True):
+        super().__init__()
+        self.trunk = trunk
+        self.t2 = t2
+        self.pos_value = bool(pos_value)
+
+    def forward(self, rboard, rterr, rscal, rreinf, rtbl, rt0_ctx):
+        if self.t2 is not None:
+            h, base28, reinf_stat = self.trunk.forward_trunk_with_base(rboard, rterr, rscal, rreinf, rtbl, rt0_ctx)
+            v_node, v_pos = self.t2.forward_root_from_base(h, base28, reinf_stat, rscal, rreinf, rt0_ctx)
+            v1 = v_pos if self.pos_value else v_node
+        else:
+            h, v1 = self.trunk(rboard, rterr, rscal, rreinf, rtbl, rt0_ctx)
+        return torch.sigmoid(v1), h.half()
+
+
+class Tier2ExportArb(nn.Module):
+    """Exact `tier2.onnx` export wrapper for `arb24` with `HsCache` ring-buffer fix (#1234 #9):
+    `index_select(0, hidx.long())` FIRST on `(hs, uboard, uterr, utbl, ut0_ctx, ut0_slot)` so ALL
+    stat expansion runs on `[B, ...]` (`<= 512`), NEVER across all `U = 4096` `HsCache` slots!"""
+
+    def __init__(self, t2):
+        super().__init__()
+        self.t2 = t2
+
+    def forward(self, hs, hidx, uboard, uterr, utbl, ut0_ctx, ut0_slot, nfinal, nflags, nreinf, nscal, kid):
+        hi = hidx.long()
+        h = hs.index_select(0, hi).float()
+        rboard = uboard.index_select(0, hi)
+        rterr = uterr.index_select(0, hi)
+        rtbl = utbl.index_select(0, hi)
+        rt0_ctx = ut0_ctx.index_select(0, hi)
+        rt0_slot = ut0_slot.index_select(0, hi)
+        logit, vlog, v2, extra = self.t2(h, rboard, rterr, rtbl, rt0_ctx, rt0_slot, nfinal, nflags, nreinf, nscal)
+        k = kid.long()
+        return (
+            logit.reshape(-1).index_select(0, k),
+            torch.sigmoid(vlog.reshape(-1).index_select(0, k)),
+            torch.sigmoid(v2),
+            extra[:, 1],
+        )
+
+
+def export_t0_onnx(t0_net, out_path, dev):
+    """Export `t0.onnx` in fp32 (CPU EP at inference)."""
+    t0_net.eval()
+    b = 2
+    rs = torch.zeros(b, MAX_ROSTER_SLOTS, ROSTER_STATIC_DIM, dtype=torch.float32, device=dev)
+    torch.onnx.export(
+        T0Export(t0_net).to(dev).eval(),
+        (rs,),
+        out_path,
+        input_names=["roster_static"],
+        output_names=["t0_ctx", "t0_slot"],
+        dynamic_axes={"roster_static": {0: "b"}, "t0_ctx": {0: "b"}, "t0_slot": {0: "b"}},
+        opset_version=17,
+        dynamo=False,
+    )
+
+
+def export_tier2_onnx_arb(t2, c_trunk, out_path, dev):
+    """Export `tier2.onnx` for `arb24` with gather stride `row * CELLS * 67 + cell * 67 + slot`."""
+    t2.eval()
+    u, b, k = 8, 16, 24
+    c = int(c_trunk)
+    torch.onnx.export(
+        Tier2ExportArb(t2).to(dev).eval(),
+        (
+            torch.zeros(u, c, N, N, dtype=torch.float16, device=dev),
+            torch.zeros(b, dtype=torch.int32, device=dev),
+            torch.zeros(u, CELLS, dtype=torch.int32, device=dev),
+            torch.zeros(u, CELLS, dtype=torch.int32, device=dev),
+            torch.zeros(u, MAX_ROSTER_SLOTS, D_UNIT, dtype=torch.float32, device=dev),
+            torch.zeros(u, T0_CTX_DIM, dtype=torch.float32, device=dev),
+            torch.zeros(u, MAX_ROSTER_SLOTS, T0_SLOT_DIM, dtype=torch.float32, device=dev),
+            torch.zeros(b, CELLS, dtype=torch.int32, device=dev),
+            torch.zeros(b, CELLS, dtype=torch.int32, device=dev),
+            torch.zeros(b, MAX_ROSTER_SLOTS, 2, dtype=torch.float32, device=dev),
+            torch.zeros(b, N_GLOBAL_SCALARS, dtype=torch.float32, device=dev),
+            torch.zeros(b * k, dtype=torch.int32, device=dev),
+        ),
+        out_path,
+        input_names=[
+            "hs", "hidx", "uboard", "uterr", "utbl", "ut0_ctx", "ut0_slot",
+            "nfinal", "nflags", "nreinf", "nscal", "kid",
+        ],
+        output_names=["logit", "value", "v2", "energy"],
+        dynamic_axes={
+            "hs": {0: "u"},
+            "hidx": {0: "b"},
+            "uboard": {0: "u"},
+            "uterr": {0: "u"},
+            "utbl": {0: "u"},
+            "ut0_ctx": {0: "u"},
+            "ut0_slot": {0: "u"},
+            "nfinal": {0: "b"},
+            "nflags": {0: "b"},
+            "nreinf": {0: "b"},
+            "nscal": {0: "b"},
+            "kid": {0: "t"},
+            "logit": {0: "t"},
+            "value": {0: "t"},
+            "v2": {0: "b"},
+            "energy": {0: "b"},
+        },
+        opset_version=17,
+        dynamo=False,
+    )
+
+
+def export_onnx_arb(t0_net, trunk, t2, out, dev, value_prior_tau=0.0, t1_node=False, t1_trunk=False):
+    """Export `t0.onnx` (fp32), `tier1.onnx`, `tier2.onnx`, and `lattice.json` for `arb24`."""
+    t0_net.eval()
+    trunk.eval()
+    t2.eval()
+    c = trunk.net.stem[0].out_channels
+    export_t0_onnx(t0_net, os.path.join(out, "t0.onnx"), dev)
+    b = 16
+    torch.onnx.export(
+        Tier1ExportArb(trunk, None if t1_trunk else t2, pos_value=not t1_node).to(dev).eval(),
+        (
+            torch.zeros(b, CELLS, dtype=torch.int32, device=dev),
+            torch.zeros(b, CELLS, dtype=torch.int32, device=dev),
+            torch.zeros(b, N_GLOBAL_SCALARS, dtype=torch.float32, device=dev),
+            torch.zeros(b, MAX_ROSTER_SLOTS, 2, dtype=torch.float32, device=dev),
+            torch.zeros(b, MAX_ROSTER_SLOTS, D_UNIT, dtype=torch.float32, device=dev),
+            torch.zeros(b, T0_CTX_DIM, dtype=torch.float32, device=dev),
+        ),
+        os.path.join(out, "tier1.onnx"),
+        input_names=["rboard", "rterr", "rscal", "rreinf", "rtbl", "rt0_ctx"],
+        output_names=["v1", "h"],
+        dynamic_axes={
+            "rboard": {0: "b"},
+            "rterr": {0: "b"},
+            "rscal": {0: "b"},
+            "rreinf": {0: "b"},
+            "rtbl": {0: "b"},
+            "rt0_ctx": {0: "b"},
+            "v1": {0: "b"},
+            "h": {0: "b"},
+        },
+        opset_version=17,
+        dynamo=False,
+    )
+    export_tier2_onnx_arb(t2, c, os.path.join(out, "tier2.onnx"), dev)
+    meta = {
+        "c_trunk": int(c),
+        "trunk_gather": True,
+        "arb_roster": True,
+        "t0_ctx_dim": T0_CTX_DIM,
+        "t0_slot_dim": T0_SLOT_DIM,
+        "lv_slots": LV_SLOTS_ARB,
+        "n_global_scalars": N_GLOBAL_SCALARS,
+        "d_unit": D_UNIT,
+        "max_roster_slots": MAX_ROSTER_SLOTS,
+        "max_kids": ARB_MAX_KIDS,
+        "lview": True,
+        "lview_v2": True,
+    }
+    if value_prior_tau > 0:
+        meta["value_prior_tau"] = value_prior_tau
+    with open(os.path.join(out, "lattice.json"), "w") as f:
+        json.dump(meta, f)
+
+
+def has_arb_roster(path):
+    """Detect whether a checkpoint file or dir is an `arb24` model."""
+    if not path:
+        return False
+    d = path if os.path.isdir(path) else os.path.dirname(path)
+    if d and os.path.isdir(d):
+        for fn in ("lattice.json", "meta.json"):
+            jp = os.path.join(d, fn)
+            if os.path.exists(jp):
+                with open(jp) as f:
+                    if json.load(f).get("arb_roster"):
+                        return True
+    if os.path.isfile(path):
+        shapes = _sd_shapes(path)
+        if "t0_film.weight" in shapes or "spawn_gather.slot_fc.weight" in shapes or "slot_pos" in shapes:
+            return True
+    return False
+
+
+def resolve_t0_path(t0_arg="", init_arg="", t1_arg=""):
+    """Resolve `t0.pt` path: explicit `--t0` first, else auto-discover `dirname(--init)/t0.pt`
+    then `dirname(--t1)/t0.pt` (Carbon #1234 #8)."""
+    if t0_arg:
+        return t0_arg
+    for cand_base in (init_arg, t1_arg):
+        if cand_base:
+            d = cand_base if os.path.isdir(cand_base) else os.path.dirname(cand_base)
+            cand = os.path.join(d, "t0.pt")
+            if os.path.exists(cand):
+                return cand
+    return ""
+
+
+def build_t1_arb(arch, hex_planes=False, rich_head=False, pos_tf=0):
+    body = arch[4:] if arch.startswith("pos:") else arch[4:] if arch.startswith("res:") else arch
+    ch, blocks, heads = parse_arch(body)
+    return PosNetArb(ch, blocks, hex_planes=hex_planes, rich_head=rich_head, pos_tf=pos_tf, heads=heads)
+
+
 def _fp32():
     return torch.amp.autocast("cuda", enabled=False)
 
@@ -3633,6 +4704,774 @@ def energy_loss(trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale
             m.training = t_
 
 
+# =============================================================================
+# Arb24 Binary I/O (`MLRS`/`MSTA`/`MLA2`/`MLAE`), `RosterBank`, Datasets & Losses
+# =============================================================================
+
+
+def _write_chunk_file(path, magic, arr, version=ARB_BIN_VERSION):
+    """Write a 16-byte header (`magic[4], version:u32, count:u32, rec_bytes:u32`) + raw records."""
+    arr = np.ascontiguousarray(arr)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    header = magic + np.array([version, len(arr), arr.dtype.itemsize], dtype="<u4").tobytes()
+    with open(path, "wb") as f:
+        f.write(header)
+        if len(arr):
+            f.write(arr.tobytes())
+
+
+def write_mlrs(path, rosters):
+    _write_chunk_file(path, MLRS_MAGIC, np.asarray(rosters, dtype=MLRS_DTYPE))
+
+
+def write_msta(path, recs):
+    _write_chunk_file(path, MSTA_MAGIC, np.asarray(recs, dtype=MSTA_DTYPE))
+
+
+def write_mla2(path, recs, kids):
+    _write_chunk_file(path, MLA2_MAGIC, np.asarray(recs, dtype=MLA2_DTYPE))
+    _write_chunk_file(path[:-4] + ".kids", b"MLTK", np.asarray(kids, dtype=KID_DTYPE))
+
+
+def write_mlae(path, recs):
+    _write_chunk_file(path, MLAE_MAGIC, np.asarray(recs, dtype=MLAE_DTYPE))
+
+
+def _resolve_rosters_path(chunk_path):
+    cand = chunk_path[:-4] + ".rosters"
+    if os.path.exists(cand):
+        return cand
+    fallback = os.path.join(os.path.dirname(chunk_path), "rosters.bin")
+    if os.path.exists(fallback):
+        return fallback
+    raise FileNotFoundError(f"missing MLRS roster sidecar for {chunk_path} (tried {cand} and {fallback})")
+
+
+def unit_defs_to_stat_vecs(slots_arr):
+    """Convert structured `UNIT_DEF_DTYPE` array `[..., 24]` -> `float32[..., 24, 13]`."""
+    slots = np.asarray(slots_arr, dtype=UNIT_DEF_DTYPE)
+    out = np.zeros(slots.shape + (D_UNIT,), dtype=np.float32)
+    flags = slots["flags"]
+    occ = (flags & UNIT_FLAG_OCCUPIED) != 0
+    occ_f = occ.astype(np.float32)
+    is_unsummon = ((flags & UNIT_FLAG_UNSUMMON) != 0).astype(np.float32)
+    out[..., 0] = occ_f
+    out[..., 1] = ((flags & UNIT_FLAG_NECRO) != 0).astype(np.float32) * occ_f
+    out[..., 2] = (slots["attack_dmg"].astype(np.float32) / 10.0) * (1.0 - is_unsummon) * occ_f
+    out[..., 3] = is_unsummon * occ_f
+    out[..., 4] = (slots["defense"].astype(np.float32) / 10.0) * occ_f
+    out[..., 5] = (slots["speed"].astype(np.float32) / 3.0) * occ_f
+    out[..., 6] = (slots["range"].astype(np.float32) / 3.0) * occ_f
+    out[..., 7] = (slots["cost"].astype(np.float32) / 10.0) * occ_f
+    out[..., 8] = (slots["rebate"].astype(np.float32) / 10.0) * occ_f
+    out[..., 9] = ((flags & UNIT_FLAG_LUMBERING) != 0).astype(np.float32) * occ_f
+    out[..., 10] = ((flags & UNIT_FLAG_FLYING) != 0).astype(np.float32) * occ_f
+    out[..., 11] = ((flags & UNIT_FLAG_PERSISTENT) != 0).astype(np.float32) * occ_f
+    out[..., 12] = ((flags & UNIT_FLAG_SPAWN) != 0).astype(np.float32) * occ_f
+    return out
+
+
+def mlrs_entry_to_roster_static(entry, side):
+    """Convert one `MLRS_DTYPE` entry + mover perspective `side in (0, 1)` -> `float32[24, 15]`."""
+    out = np.zeros((MAX_ROSTER_SLOTS, ROSTER_STATIC_DIM), dtype=np.float32)
+    stats = unit_defs_to_stat_vecs(entry["slots"])
+    out[:, :D_UNIT] = stats
+    occ = stats[:, 0] > 0.5
+    av_me = int(entry["avail"][int(side)])
+    av_opp = int(entry["avail"][int(side) ^ 1])
+    for s in range(MAX_ROSTER_SLOTS):
+        if occ[s]:
+            bit_i = 2 + s
+            out[s, D_UNIT] = 1.0 if ((av_me >> bit_i) & 1) else 0.0
+            out[s, D_UNIT + 1] = 1.0 if ((av_opp >> bit_i) & 1) else 0.0
+    return out
+
+
+def make_classic_mlrs_entry(slot_perm=None, avail_p0=None, avail_p1=None):
+    """Build a single `MLRS_DTYPE` entry for Classic-4 `[K, R, W, G]` placed at `slot_perm` (default `[0, 1, 2, 3]`)."""
+    if slot_perm is None:
+        slot_perm = (0, 1, 2, 3)
+    assert len(slot_perm) == 4 and len(set(slot_perm)) == 4 and all(0 <= s < MAX_ROSTER_SLOTS for s in slot_perm)
+    entry = np.zeros(1, dtype=MLRS_DTYPE)[0]
+    classic_defs = (
+        (5, 2, 1, 1, 4, 2, UNIT_FLAG_FLYING | UNIT_FLAG_PERSISTENT | UNIT_FLAG_OCCUPIED, 0),  # K
+        (3, 1, 2, 1, 4, 2, UNIT_FLAG_OCCUPIED, 0),                                           # R
+        (1, 1, 3, 1, 3, 1, UNIT_FLAG_OCCUPIED, 0),                                           # W
+        (1, 4, 1, 1, 3, 0, UNIT_FLAG_FLYING | UNIT_FLAG_PERSISTENT | UNIT_FLAG_OCCUPIED, 0),  # G
+    )
+    mask_all = 1 << 1  # Zombie always buyable
+    for udef, s in zip(classic_defs, slot_perm):
+        entry["slots"][s] = udef
+        mask_all |= 1 << (2 + s)
+    entry["avail"][0] = mask_all if avail_p0 is None else int(avail_p0)
+    entry["avail"][1] = mask_all if avail_p1 is None else int(avail_p1)
+    return entry
+
+
+class RosterBank:
+    """Global deduplicated `int32` oriented-roster table across multi-chunk / multi-gen replay windows.
+
+    Every `(MLRS_200B_entry, side)` pair is deduplicated into a global `int32` ID (`0..R-1`),
+    preventing `u16` overflow when replay windows span >65k unique rosters across generations.
+    """
+
+    def __init__(self):
+        self._key_to_id = {}
+        self._static_list = []
+        self._crc_list = []
+        self._static_np = None
+        self._static_t = None
+        self._tbl_t = None
+        self._dev = None
+
+    def __len__(self):
+        return len(self._static_list)
+
+    def add_mlrs_array(self, mlrs_arr):
+        """Register all entries of a chunk's `MLRS` array for both perspectives (`side=0` and `side=1`).
+        Returns `pair_ids: int32[K, 2]` where `pair_ids[local_idx, side]` is the global `int32` roster ID."""
+        arr = np.ascontiguousarray(mlrs_arr, dtype=MLRS_DTYPE)
+        k = len(arr)
+        pair_ids = np.empty((k, 2), dtype=np.int32)
+        raw_u8 = arr.view(np.uint8).reshape(k, MLRS_REC_BYTES)
+        for i in range(k):
+            b200 = raw_u8[i].tobytes()
+            entry = arr[i]
+            for side in (0, 1):
+                key = b200 + bytes((side,))
+                gid = self._key_to_id.get(key)
+                if gid is None:
+                    gid = len(self._static_list)
+                    self._key_to_id[key] = gid
+                    self._static_list.append(mlrs_entry_to_roster_static(entry, side))
+                    self._crc_list.append(zlib.crc32(key) & 0xFFFFFFFF)
+                    self._static_np = None
+                    self._static_t = None
+                    self._tbl_t = None
+                pair_ids[i, side] = gid
+        return pair_ids
+
+    def add_mlrs_file(self, path):
+        rosters = read_chunk(path, MLRS_MAGIC, MLRS_DTYPE)
+        return self.add_mlrs_array(rosters)
+
+    def map_records(self, pair_ids, roster_idx_u16, side_u8):
+        """Map per-record local `(roster_idx: u16, side: u8)` -> global `int32` IDs."""
+        ridx = np.asarray(roster_idx_u16, dtype=np.int64)
+        side = np.asarray(side_u8, dtype=np.int64)
+        assert len(ridx) == 0 or (int(ridx.max()) < len(pair_ids) and int(side.max()) <= 1), (
+            len(pair_ids), int(ridx.max()) if len(ridx) else -1, int(side.max()) if len(side) else -1
+        )
+        return pair_ids[ridx, side].astype(np.int32, copy=False)
+
+    def static_numpy(self):
+        if self._static_np is None:
+            if self._static_list:
+                self._static_np = np.stack(self._static_list, axis=0).astype(np.float32, copy=False)
+            else:
+                self._static_np = np.zeros((0, MAX_ROSTER_SLOTS, ROSTER_STATIC_DIM), dtype=np.float32)
+        return self._static_np
+
+    def crc_numpy(self):
+        return np.asarray(self._crc_list, dtype=np.uint32)
+
+    def to_device(self, dev):
+        dev_str = str(dev)
+        if self._static_t is None or self._dev != dev_str:
+            arr = self.static_numpy()
+            self._static_t = torch.from_numpy(np.ascontiguousarray(arr)).to(dev)
+            self._tbl_t = self._static_t[:, :, :D_UNIT]
+            self._dev = dev_str
+        return self
+
+    def eval_t0(self, t0_net, rids):
+        """Deduplicated per-minibatch T0 forward: runs `t0_net` ONLY on unique `rids` in the batch
+        and gathers `(t0_ctx[B,32], t0_slot[B,24,32], tbl[B,24,13])` with exact end-to-end gradients."""
+        rids_l = rids.long()
+        uniq_r, inv = torch.unique(rids_l, return_inverse=True)
+        ctx_u, slot_u = t0_net(self._static_t.index_select(0, uniq_r))
+        return ctx_u.index_select(0, inv), slot_u.index_select(0, inv), self._tbl_t.index_select(0, rids_l)
+
+
+def arb_board_state_holdout_mask(roster_ids, rboard, rterr, rreinf, rscal, holdout_every, roster_crcs):
+    """Deterministic holdout mask via CRC32 of `(roster_crc32, rboard, rterr, rreinf, normalized rscal)`.
+    Invariant to directory membership, record ordering, and chunk-local roster numbering."""
+    n = len(roster_ids)
+    if n == 0 or holdout_every <= 0:
+        return np.zeros(n, dtype=bool)
+    out = np.empty(n, dtype=bool)
+    r_crcs = np.asarray(roster_crcs, dtype=np.uint32)
+    rids = np.asarray(roster_ids, dtype=np.int64)
+    rb = np.ascontiguousarray(rboard, dtype=np.uint8)
+    rt = np.ascontiguousarray(rterr, dtype=np.uint8)
+    rr = np.ascontiguousarray(rreinf, dtype=np.uint8).reshape(n, -1)
+    rs = np.asarray(rscal, dtype=np.float32)
+    rs = np.ascontiguousarray(np.where(rs == 0.0, np.float32(0.0), rs), dtype="<f4")
+    c_rb = rb.shape[1]
+    c_rt = rt.shape[1]
+    c_rr = rr.shape[1]
+    c_rs = rs.shape[1] * 4
+    mv_rb = memoryview(rb).cast("B")
+    mv_rt = memoryview(rt).cast("B")
+    mv_rr = memoryview(rr).cast("B")
+    mv_rs = memoryview(rs).cast("B")
+    for i in range(n):
+        c = int(r_crcs[rids[i]])
+        c = zlib.crc32(mv_rb[i * c_rb : (i + 1) * c_rb], c)
+        c = zlib.crc32(mv_rt[i * c_rt : (i + 1) * c_rt], c)
+        c = zlib.crc32(mv_rr[i * c_rr : (i + 1) * c_rr], c)
+        c = zlib.crc32(mv_rs[i * c_rs : (i + 1) * c_rs], c)
+        out[i] = (c % holdout_every) == 0
+    return out
+
+
+def load_t1_arb(dirs, bank):
+    """Load `MSTA` (`t1/chunk_*.bin`) + companion `.rosters` (`MLRS`) into `bank`.
+    Returns `(recs: MSTA_DTYPE, global_rids: int32[N], n_files: int)`."""
+    files = [p for d in dirs for p in sorted(glob.glob(os.path.join(d, "t1", "chunk_*.bin")))]
+    if not files:
+        return np.zeros(0, MSTA_DTYPE), np.zeros(0, np.int32), 0
+    meta = []
+    tot = 0
+    for p in files:
+        cnt = _read_header(p, MSTA_MAGIC, MSTA_REC_BYTES)
+        meta.append((p, cnt))
+        tot += cnt
+    recs = np.empty(tot, MSTA_DTYPE)
+    g_rids = np.empty(tot, np.int32)
+    pos = 0
+    for p, cnt in meta:
+        if cnt == 0:
+            continue
+        sl = recs[pos : pos + cnt]
+        _read_into(p, sl, MSTA_REC_BYTES)
+        pair_ids = bank.add_mlrs_file(_resolve_rosters_path(p))
+        g_rids[pos : pos + cnt] = bank.map_records(pair_ids, sl["roster_idx"], sl["side"])
+        pos += cnt
+    return recs, g_rids, len(files)
+
+
+def load_t2_arb(dirs, bank, sub="t2", min_turns=0, drop_t2h_kids=False):
+    """Load `MLA2` (`sub/chunk_*.bin`) + `.kids` (`MLTK`) + `.rosters` (`MLRS`) into `bank`.
+    Returns `(recs: MLA2_DTYPE, kids: KID_DTYPE, global_rids: int32[N])`."""
+    global LOAD_T2_HARVESTED, LOAD_T2_RANKS, LOAD_T2_KTH, LOAD_T2_ORIGIN
+    path_dirs = [(d, p) for d in dirs for sb in sub.split(",") for p in sorted(glob.glob(os.path.join(d, sb, "chunk_*.bin")))]
+    if not path_dirs:
+        LOAD_T2_HARVESTED = np.zeros(0, bool)
+        LOAD_T2_RANKS = None
+        LOAD_T2_KTH = None
+        LOAD_T2_ORIGIN = []
+        return np.zeros(0, MLA2_DTYPE), np.zeros(0, KID_DTYPE), np.zeros(0, np.int32)
+    recs_l, kids_l, rids_l, harv_l, origins = [], [], [], [], []
+    for d, p in path_dirs:
+        nr = _read_header(p, MLA2_MAGIC, MLA2_REC_BYTES)
+        nk = _read_header(p[:-4] + ".kids", b"MLTK", KID_DTYPE.itemsize)
+        r = np.empty(nr, MLA2_DTYPE)
+        k = np.empty(nk, KID_DTYPE)
+        _read_into(p, r, MLA2_REC_BYTES)
+        _read_into(p[:-4] + ".kids", k, KID_DTYPE.itemsize)
+        assert int(r["kids"].sum()) == nk, p
+        pair_ids = bank.add_mlrs_file(_resolve_rosters_path(p))
+        g_rids = bank.map_records(pair_ids, r["roster_idx"], r["side"])
+        is_t2h = os.path.basename(os.path.dirname(p)) == "t2h"
+        if min_turns and is_t2h and len(r):
+            nk_arr = r["kids"].astype(np.int64)
+            off = np.cumsum(nk_arr) - nk_arr
+            keep = (k["pad"][off].astype(np.int64) >> 8) >= min_turns
+            r, k, g_rids = r[keep], k[np.repeat(keep, nk_arr)], g_rids[keep]
+        if drop_t2h_kids and is_t2h:
+            k = k.copy()
+            k["q"] = -1
+        recs_l.append(r)
+        kids_l.append(k)
+        rids_l.append(g_rids)
+        harv_l.append(np.full(len(r), is_t2h, dtype=bool))
+        origins.append((d, len(r)))
+    LOAD_T2_HARVESTED = np.concatenate(harv_l) if harv_l else np.zeros(0, bool)
+    LOAD_T2_RANKS = None
+    LOAD_T2_KTH = None
+    LOAD_T2_ORIGIN = origins
+    return np.concatenate(recs_l), np.concatenate(kids_l), np.concatenate(rids_l)
+
+
+class ArbT1Set:
+    """Compact `MSTA` tier-1 records on device (`rboard/rterr/rreinf` as uint8 + `roster_id` as int32)."""
+
+    def __init__(self, recs, global_rids, bank, dev):
+        t = lambda a, dt=None: torch.from_numpy(np.ascontiguousarray(a, dtype=dt)).to(dev)
+        self.bank = bank
+        self.rids = t(global_rids, np.int32)
+        self.rboard = t(recs["rboard"], np.uint8)
+        self.rterr = t(recs["rterr"], np.uint8)
+        self.rreinf = t(recs["rreinf"], np.uint8)
+        self.rscal = t(recs["rscal"], np.float32)
+        self.n = len(recs)
+
+    def __len__(self):
+        return self.n
+
+    def batch_inputs(self, t0_net, idx):
+        t0_ctx, _, rtbl = self.bank.eval_t0(t0_net, self.rids[idx])
+        return (
+            self.rboard[idx].to(torch.int32),
+            self.rterr[idx].to(torch.int32),
+            self.rscal[idx],
+            self.rreinf[idx].float(),
+            rtbl,
+            t0_ctx,
+        )
+
+
+class ArbT2Set:
+    """Compact `MLA2` tier-2 records and kids on device with CSR offsets and global `int32` roster IDs."""
+
+    def __init__(self, recs, kids, global_rids, bank, dev, all_visit_targets=False):
+        self.slots = LV_SLOTS_ARB
+        self.bank = bank
+        if len(kids):
+            slot_arr = kids["slot"]
+            if bool((slot_arr >= LV_SLOTS_ARB).any()):
+                raise ValueError(f"ArbT2Set: kid slot {int(slot_arr.max())} out of range for slots={LV_SLOTS_ARB}")
+        t = lambda a, dt=None: torch.from_numpy(np.ascontiguousarray(a, dtype=dt)).to(dev)
+        host = len(kids) > KIDS_HOST_MIN
+        tk = (lambda a, dt=None: HostCol(np.ascontiguousarray(a, dtype=dt), dev)) if host else t
+        self.rids = t(global_rids, np.int32)
+        self.rboard = t(recs["rboard"], np.uint8)
+        self.rterr = t(recs["rterr"], np.uint8)
+        self.rreinf = t(recs["rreinf"], np.uint8)
+        self.rscal = t(recs["rscal"], np.float32)
+        self.nfinal = t(recs["nfinal"], np.uint8)
+        self.nflags = t(recs["nflags"], np.uint8)
+        self.nreinf = t(recs["nreinf"], np.uint8)
+        self.nscal = t(recs["nscal"], np.float32)
+        self.q = t(recs["q"], np.float32)
+        self.rec_n = t(recs["n"], np.float32)
+        self.nkids = t(recs["kids"], np.int64)
+        self.off = torch.cumsum(self.nkids, 0) - self.nkids
+        self.kflat = tk(kids["cell"].astype(np.int32) * LV_SLOTS_ARB + kids["slot"].astype(np.int32))
+        self.kcell = tk(kids["cell"], np.int32)
+        self.kn = tk(kids["n"], np.float32)
+        self.kq = tk(kids["q"], np.float32)
+        ok = (recs["sink"] == 1) | all_visit_targets
+        self.qok = t(ok & (recs["q"] >= 0))
+        kqok = np.repeat(ok, recs["kids"].astype(np.int64)) & (kids["q"] >= 0)
+        self.kqok_frac = float(kqok.mean()) if len(kqok) else 0.0
+        self.kqok = tk(kqok)
+        self.stage = recs["stage"]
+        self.stage_t = t(recs["stage"], np.uint8)
+        self.n = len(recs)
+        self.ranks = None
+        self.kth = None
+
+    def batch(self, idx):
+        cnt = self.nkids[idx]
+        rec_of = torch.repeat_interleave(torch.arange(len(idx), device=idx.device), cnt)
+        start = torch.repeat_interleave(self.off[idx], cnt)
+        first = torch.repeat_interleave(torch.cumsum(cnt, 0) - cnt, cnt)
+        kid = start + torch.arange(len(rec_of), device=idx.device) - first
+        return rec_of, kid
+
+
+class ArbESet:
+    """Arbitrary-roster energy groups (`MLAE` + companion `MLRS`).
+    Rows stay in host memory (or memmapped chunks via `from_dirs`) with global `int32` roster IDs."""
+
+    def __init__(self, recs, global_rids, bank, dev):
+        self.bank = bank
+        self.dev = dev
+        self._is_cuda = torch.device(dev).type == "cuda"
+        self.rids_cpu = torch.from_numpy(np.ascontiguousarray(global_rids, dtype=np.int32))
+        self.c0_cpu = torch.from_numpy(np.ascontiguousarray(recs["c0"], dtype=np.uint8))
+        self.c1_cpu = torch.from_numpy(np.ascontiguousarray(recs["c1"], dtype=np.uint8))
+        self.reinf_cpu = torch.from_numpy(np.ascontiguousarray(recs["reinf"], dtype=np.uint8))
+        self.scal_cpu = torch.from_numpy(np.ascontiguousarray(recs["scal"], dtype=np.float32))
+        self._init_meta(recs, dev)
+
+    def _init_meta(self, hdr, dev):
+        kind = hdr["kind"]
+        start = np.flatnonzero(kind == 0)
+        gid = np.cumsum(kind == 0) - 1
+        child = np.flatnonzero((kind == 1) & (gid >= 0))
+        t = lambda a, dt=None: torch.from_numpy(np.ascontiguousarray(a, dtype=dt)).to(dev)
+        v_np = np.ascontiguousarray(hdr["visits"], dtype=np.float32)
+        q_np = np.ascontiguousarray(hdr["q"], dtype=np.float32)
+        sv_np = np.ascontiguousarray(hdr["sv"], dtype=np.float32)
+        self.visits_cpu_np = v_np
+        self.q_cpu_np = q_np
+        self.sv_cpu_np = sv_np
+        self.visits = torch.from_numpy(v_np).to(dev)
+        self.q = torch.from_numpy(q_np).to(dev)
+        self.prior = t(hdr["prior"], np.float32)
+        self.sv = torch.from_numpy(sv_np).to(dev)
+        self.root_cpu = torch.from_numpy(start.astype(np.int64))
+        self.child_cpu = torch.from_numpy(child.astype(np.int64))
+        self.root = self.root_cpu.to(dev)
+        self.child = self.child_cpu.to(dev)
+        self.cgroup = t(gid[child], np.int64)
+        n = np.bincount(gid[child], minlength=len(start))
+        self.n = len(start)
+        self.nkids_cpu = torch.from_numpy(n.astype(np.int64))
+        self.off_cpu = torch.cumsum(self.nkids_cpu, 0) - self.nkids_cpu
+        self.nkids = self.nkids_cpu.to(dev)
+        self.off = self.off_cpu.to(dev)
+
+    @classmethod
+    def from_dirs(cls, dirs, bank, dev, min_visits=0):
+        global LOAD_ENERGY_GROUP_DIRS
+        path_dirs = [(d, p) for d in dirs for p in sorted(glob.glob(os.path.join(d, "t1e", "chunk_*.bin")))]
+        if not path_dirs:
+            LOAD_ENERGY_GROUP_DIRS = []
+            return cls(np.zeros(0, MLAE_DTYPE), np.zeros(0, np.int32), bank, dev), [], np.zeros(0, dtype=bool)
+        meta = []
+        tot = 0
+        for d, p in path_dirs:
+            cnt = _read_header(p, MLAE_MAGIC, MLAE_REC_BYTES)
+            if cnt == 0:
+                continue
+            meta.append((d, p, cnt))
+            tot += cnt
+        if tot == 0:
+            LOAD_ENERGY_GROUP_DIRS = []
+            return cls(np.zeros(0, MLAE_DTYPE), np.zeros(0, np.int32), bank, dev), [], np.zeros(0, dtype=bool)
+        recs = np.empty(tot, MLAE_DTYPE)
+        g_rids = np.empty(tot, np.int32)
+        dir_groups = []
+        pos = 0
+        for d, p, cnt in meta:
+            sl = recs[pos : pos + cnt]
+            _read_into(p, sl, MLAE_REC_BYTES)
+            pair_ids = bank.add_mlrs_file(_resolve_rosters_path(p))
+            g_rids[pos : pos + cnt] = bank.map_records(pair_ids, sl["roster_idx"], sl["side"])
+            ng_c = int((sl["kind"] == 0).sum())
+            if dir_groups and dir_groups[-1][0] == d:
+                dir_groups[-1][1] += ng_c
+            else:
+                dir_groups.append([d, ng_c])
+            pos += cnt
+        group_dirs = [(d, cnt) for d, cnt in dir_groups]
+        LOAD_ENERGY_GROUP_DIRS = group_dirs
+        kind = recs["kind"]
+        starts = np.flatnonzero(kind == 0)
+        if len(starts) == 0:
+            return cls(np.zeros(0, MLAE_DTYPE), np.zeros(0, np.int32), bank, dev), group_dirs, np.zeros(0, dtype=bool)
+        first = int(starts[0])
+        if min_visits > 0:
+            k_tail = kind[first:]
+            v_f = recs["visits"][first:].astype(np.float64)
+            v_f[k_tail != 1] = 0.0
+            tot_v = np.add.reduceat(v_f, starts - first)
+            keep_g = tot_v >= min_visits
+            if not bool(keep_g.any()):
+                return cls(np.zeros(0, MLAE_DTYPE), np.zeros(0, np.int32), bank, dev), group_dirs, keep_g
+        else:
+            keep_g = np.ones(len(starts), dtype=bool)
+        if first != 0 or not bool(keep_g.all()):
+            lens = np.empty(len(starts), dtype=np.int64)
+            lens[:-1] = starts[1:] - starts[:-1]
+            lens[-1] = tot - starts[-1]
+            row_keep = np.repeat(keep_g, lens)
+            keep_idx = first + np.flatnonzero(row_keep)
+            recs = recs[keep_idx]
+            g_rids = g_rids[keep_idx]
+        return cls(recs, g_rids, bank, dev), group_dirs, keep_g
+
+    def root_rows_dev(self, g_cpu):
+        rows = self.root_cpu[g_cpu]
+        return (
+            self.rids_cpu[rows].to(self.dev, non_blocking=True),
+            self.c0_cpu[rows].to(self.dev, non_blocking=True).to(torch.int32),
+            self.c1_cpu[rows].to(self.dev, non_blocking=True).to(torch.int32),
+            self.reinf_cpu[rows].to(self.dev, non_blocking=True).float(),
+            self.scal_cpu[rows].to(self.dev, non_blocking=True),
+        )
+
+    def child_rows_dev(self, rows_cpu):
+        return (
+            self.c0_cpu[rows_cpu].to(self.dev, non_blocking=True).to(torch.int32),
+            self.c1_cpu[rows_cpu].to(self.dev, non_blocking=True).to(torch.int32),
+            self.reinf_cpu[rows_cpu].to(self.dev, non_blocking=True).float(),
+            self.scal_cpu[rows_cpu].to(self.dev, non_blocking=True),
+        )
+
+    def root_board_state_cpu(self):
+        r = self.root_cpu
+        return (
+            self.rids_cpu[r].numpy(),
+            self.c0_cpu[r].numpy(),
+            self.c1_cpu[r].numpy(),
+            self.reinf_cpu[r].numpy(),
+            self.scal_cpu[r].numpy(),
+        )
+
+
+def losses_arb(t0_net, trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=None, aux=None, rank=None,
+               node_visit_n0=0.0, per_record_norm=None, stage_weights=None):
+    """Joint `T0 -> T1 -> T2` tier-2 loss on `ArbT2Set`."""
+    rids = ds.rids[idx]
+    rboard = ds.rboard[idx].to(torch.int32)
+    rterr = ds.rterr[idx].to(torch.int32)
+    rreinf = ds.rreinf[idx].float()
+    rscal = ds.rscal[idx]
+    nfinal = ds.nfinal[idx].to(torch.int32)
+    nflags = ds.nflags[idx].to(torch.int32)
+    nreinf = ds.nreinf[idx].float()
+    nscal = ds.nscal[idx]
+    with torch.set_grad_enabled(grad_trunk and torch.is_grad_enabled()):
+        t0_ctx, t0_slot, rtbl = ds.bank.eval_t0(t0_net, rids)
+        h = trunk.forward_trunk(rboard, rterr, rscal, rreinf, rtbl, t0_ctx)
+    logit, vlog, v, _ = t2(h, rboard, rterr, rtbl, t0_ctx, t0_slot, nfinal, nflags, nreinf, nscal)
+    rec_of, kid = ds.batch(idx)
+    flat = ds.kflat[kid].long()
+    lg = logit[rec_of, flat]
+    vl = vlog[rec_of, flat]
+    group = rec_of * CELLS + ds.kcell[kid].long()
+    ng = len(idx) * CELLS
+    lp = group_log_softmax(lg, group, ng)
+    with _fp32():
+        kn = ds.kn[kid]
+        tot = torch.zeros(ng, device=lg.device).index_add_(0, group, kn)
+        tgt = kn / tot[group].clamp(min=1e-9)
+        supp = torch.zeros(ng, device=lg.device).index_add_(0, group, (kn > 0).float())
+        cell_ok = (tot > 0) & (supp >= getattr(ds, "min_support", 1))
+        tgt = tgt * cell_ok[group]
+        km, qm = ds.kqok[kid], ds.qok[idx]
+        kq = ds.kq[kid]
+        use_per_rec = getattr(ds, "per_record_norm", False) if per_record_norm is None else bool(per_record_norm)
+        sw_spec = getattr(ds, "stage_weights", None) if stage_weights is None else stage_weights
+        if not use_per_rec and sw_spec is None:
+            n_cells = cell_ok.sum().clamp(min=1)
+            l_prior = -(tgt * lp).sum() / n_cells
+            h_tgt = -(tgt * torch.log(tgt.clamp(min=1e-9))).sum() / n_cells
+            l_val = masked_bce(vl, kq, km)
+            l_node = masked_bce(v, ds.q[idx], qm, vis=ds.rec_n[idx], visit_n0=node_visit_n0)
+        else:
+            nb = len(idx)
+            if sw_spec is not None:
+                stage_b = ds.stage_t[idx].long()
+                sw_tbl = torch.tensor(sw_spec, device=lg.device, dtype=torch.float32)
+                sw = sw_tbl[stage_b.clamp(0, sw_tbl.numel() - 1)]
+            else:
+                sw = None
+            kid_ce = -(tgt * lp)
+            kid_h = -(tgt * torch.log(tgt.clamp(min=1e-9)))
+            km_f = km.float()
+            kq_safe = torch.where(km, kq, torch.zeros_like(kq))
+            per_kid_val = vloss_elem(vl, kq_safe) * km_f
+            if use_per_rec:
+                rec_cells = cell_ok.view(nb, CELLS).sum(dim=1)
+                rec_has_prior = rec_cells > 0
+                rec_ce = torch.zeros(nb, device=lg.device, dtype=torch.float32).index_add_(0, rec_of, kid_ce)
+                rec_h = torch.zeros(nb, device=lg.device, dtype=torch.float32).index_add_(0, rec_of, kid_h)
+                rec_prior = rec_ce / rec_cells.clamp(min=1).float()
+                rec_h_mean = rec_h / rec_cells.clamp(min=1).float()
+                wp = sw * rec_has_prior.float() if sw is not None else rec_has_prior.float()
+                wp_sum = wp.sum()
+                l_prior = torch.where(wp_sum > 0, (rec_prior * wp).sum() / wp_sum.clamp(min=1e-9), lg.float().sum() * 0.0)
+                h_tgt = torch.where(wp_sum > 0, (rec_h_mean * wp).sum() / wp_sum.clamp(min=1e-9), lg.new_zeros((), dtype=torch.float32))
+
+                rec_kcnt = torch.zeros(nb, device=vl.device, dtype=torch.float32).index_add_(0, rec_of, km_f)
+                rec_ksum = torch.zeros(nb, device=vl.device, dtype=torch.float32).index_add_(0, rec_of, per_kid_val)
+                rec_has_val = rec_kcnt > 0
+                rec_val = rec_ksum / rec_kcnt.clamp(min=1.0)
+                wv = sw * rec_has_val.float() if sw is not None else rec_has_val.float()
+                wv_sum = wv.sum()
+                l_val = torch.where(wv_sum > 0, (rec_val * wv).sum() / wv_sum.clamp(min=1e-9), vl.float().sum() * 0.0)
+            else:
+                cell_w = (cell_ok.view(nb, CELLS).float() * sw[:, None]).sum()
+                kid_sw = sw[rec_of]
+                l_prior = torch.where(cell_w > 0, (kid_ce * kid_sw).sum() / cell_w.clamp(min=1e-9), lg.float().sum() * 0.0)
+                h_tgt = torch.where(cell_w > 0, (kid_h * kid_sw).sum() / cell_w.clamp(min=1e-9), lg.new_zeros((), dtype=torch.float32))
+                kid_vw = kid_sw * km_f
+                kid_vw_sum = kid_vw.sum()
+                l_val = torch.where(kid_vw_sum > 0, (per_kid_val * kid_sw).sum() / kid_vw_sum.clamp(min=1e-9), vl.float().sum() * 0.0)
+            if sw is None:
+                l_node = masked_bce(v, ds.q[idx], qm, vis=ds.rec_n[idx], visit_n0=node_visit_n0)
+            else:
+                q_safe = torch.where(qm, ds.q[idx], torch.zeros_like(v))
+                per_node = vloss_elem(v, q_safe)
+                qm_f = qm.float()
+                if node_visit_n0 > 0.0:
+                    nv_ = ds.rec_n[idx].float().clamp(min=0.0)
+                    vw = nv_ / (nv_ + node_visit_n0)
+                    vw_sum = (vw * qm_f).sum()
+                    vw = torch.where(vw_sum > 1e-6, vw, torch.ones_like(vw))
+                    wn = qm_f * vw * sw
+                else:
+                    wn = qm_f * sw
+                wn_sum = wn.sum()
+                l_node = torch.where(wn_sum > 0, (per_node * wn).sum() / wn_sum.clamp(min=1e-9), v.float().sum() * 0.0)
+    if cdf2 is not None and aux is not None:
+        aux["cdf2"], aux["cdf2_cover"] = cdf2_terms(cdf2, t2, rec_of, flat, kq, km,
+                                                    kth=ds.kth[kid] if getattr(ds, "kth", None) is not None else None)
+    if rank is not None and aux is not None and getattr(ds, "ranks", None) is not None:
+        rt = rank_terms(rank, t2, ds, idx)
+        if rt is not None:
+            aux["rank"], aux["rank_cover"] = rt
+    if counts:
+        return l_prior, l_val, l_node, h_tgt, int(km.sum()), int(qm.sum())
+    return l_prior, l_val, l_node, h_tgt
+
+
+def energy_loss_arb(t0_net, trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale=None,
+                    amp_ctx=None, scaler=None, detach_body=False):
+    """Joint `T0 -> T1 -> T2` energy loss on `ArbESet` (`MLAE`), using 47-plane `T2NetArb.forward_energy`
+    and exact `LV_FATE_ARB = 28..31` fate grouping."""
+    g_cpu = g.cpu() if g.device.type != "cpu" else g
+    dev = es.visits.device
+    if len(g_cpu) == 0:
+        z = torch.zeros((), device=dev)
+        return z, z
+    ctx = amp_ctx if amp_ctx is not None else _fp32
+    kind = ENERGY_TARGET["kind"]
+    v0_w = float(ENERGY_TARGET.get("v0_distill_weight", 0.0))
+    v0_tau = float(ENERGY_TARGET.get("v0_tau", 0.05))
+    use_subset = kind in ("boltz_ver_neg", "pairwise_ver")
+    if use_subset:
+        rng = ENERGY_TARGET.get("rng")
+        if rng is None:
+            rng = np.random.default_rng()
+        if v0_w > 0.0:
+            g_cpu, counts, nvers, nbads, rows_parts = _energy_subset_batch(es, g_cpu, kind, rng, include_v0_extra=True)
+        else:
+            g_cpu, counts, nvers, rows_parts = _energy_subset_batch(es, g_cpu, kind, rng)
+            nbads = [c - nv for c, nv in zip(counts, nvers)]
+        if len(g_cpu) == 0:
+            z = torch.zeros((), device=dev)
+            return z, z
+        cnt_cpu = torch.tensor(counts, dtype=torch.int64)
+    else:
+        cnt_cpu = es.nkids_cpu[g_cpu]
+    rids_r, rboard_r, rterr_r, rreinf_r, rscal_r = es.root_rows_dev(g_cpu)
+    use_grad_trunk = grad_trunk and not detach_body
+    body_mods, body_modes = [], []
+    if detach_body:
+        ehead_set = set(t2.ehead.modules()) if hasattr(t2, "ehead") else set()
+        body_mods = [m for m in list(t0_net.modules()) + list(trunk.modules()) + list(t2.modules()) if m not in ehead_set]
+        body_modes = [m.training for m in body_mods]
+        for m in body_mods:
+            m.training = False
+    try:
+        with torch.set_grad_enabled(use_grad_trunk and torch.is_grad_enabled()):
+            with ctx():
+                rt0_ctx_r, _, rtbl_r = es.bank.eval_t0(t0_net, rids_r)
+                h = trunk.forward_trunk(rboard_r, rterr_r, rscal_r, rreinf_r, rtbl_r, rt0_ctx_r)
+        ng = max(len(g_cpu), 1)
+        ranges = energy_chunks(cnt_cpu, max_kids) if max_kids else [(0, len(g_cpu))]
+        decouple_trunk = backward_scale is not None and use_grad_trunk and torch.is_grad_enabled() and h.requires_grad
+        h_grad = torch.zeros_like(h) if decouple_trunk else None
+        ctx_grad = torch.zeros_like(rt0_ctx_r) if (decouple_trunk and rt0_ctx_r.requires_grad) else None
+        any_grad = False
+        ce = torch.zeros((), device=dev)
+        hf = torch.zeros((), device=dev)
+        for a, b in ranges:
+            gc_cpu, cc_cpu = g_cpu[a:b], cnt_cpu[a:b]
+            if use_subset:
+                grp_cpu = torch.repeat_interleave(torch.arange(b - a, dtype=torch.int64), cc_cpu)
+                if len(grp_cpu) == 0:
+                    continue
+                rows_cpu = torch.from_numpy(np.concatenate(rows_parts[a:b]).astype(np.int64, copy=False))
+            else:
+                grp_cpu, rows_cpu = _energy_chunk_rows_cpu(es, gc_cpu, cc_cpu)
+                if len(rows_cpu) == 0:
+                    continue
+            grp_dev = grp_cpu.to(dev, non_blocking=True)
+            rows_dev = rows_cpu.to(dev, non_blocking=True)
+            nfinal_c, nflags_c, nreinf_c, nscal_c = es.child_rows_dev(rows_cpu)
+            rboard_c = rboard_r[a:b].index_select(0, grp_dev)
+            rterr_c = rterr_r[a:b].index_select(0, grp_dev)
+            rtbl_c = rtbl_r[a:b].index_select(0, grp_dev)
+            h_in = h[a:b].detach().requires_grad_(True) if decouple_trunk else h[a:b]
+            ctx_chunk = rt0_ctx_r[a:b].detach().requires_grad_(True) if (ctx_grad is not None) else rt0_ctx_r[a:b]
+            ctx_c = ctx_chunk.index_select(0, grp_dev)
+            with ctx():
+                planes47 = t2.expand_planes(rboard_c, rterr_c, rtbl_c, nfinal_c, nflags_c)
+                e = t2.forward_energy(h_in, grp_dev, planes47, nscal_c, nreinf_c, rtbl_c, ctx_c, detach=detach_body)
+            with _fp32():
+                energy_l2 = float(ENERGY_TARGET.get("l2", 0.0))
+                if kind == "boltz_ver_neg":
+                    is_neg_np = np.empty(len(rows_cpu), dtype=np.float32)
+                    lo = 0
+                    for cnt_k, nv_k in zip(counts[a:b], nvers[a:b]):
+                        is_neg_np[lo : lo + nv_k] = 0.0
+                        is_neg_np[lo + nv_k : lo + cnt_k] = 1.0
+                        lo += cnt_k
+                    is_neg_dev = torch.from_numpy(is_neg_np).to(dev, non_blocking=True)
+                    q_sub = es.q[rows_dev].float() - 0.01 * is_neg_dev
+                    lp = group_log_softmax(e, grp_dev, b - a)
+                    tgt = torch.exp(group_log_softmax(q_sub / ENERGY_TARGET["tau"], grp_dev, b - a))
+                    c_ce = -(tgt * lp).sum() / ng
+                    if energy_l2 > 0.0:
+                        e_all = e.float()
+                        l2_sum = e_all.new_tensor(0.0)
+                        lo = 0
+                        for cnt_k, nv_k in zip(counts[a:b], nvers[a:b]):
+                            l2_sum = l2_sum + e_all[lo : lo + nv_k].pow(2).mean()
+                            lo += cnt_k
+                        c_ce = c_ce + (energy_l2 * l2_sum) / ng
+                    c_hf = -(tgt * torch.log(tgt.clamp(min=1e-9))).sum() / ng
+                elif kind == "pairwise_ver":
+                    pair_rel = bool(ENERGY_TARGET.get("pair_rel", False))
+                    wf_weight = float(ENERGY_TARGET.get("within_fate_weight", 0.0))
+                    wf_dq = float(ENERGY_TARGET.get("within_fate_dq", 0.006))
+                    q_all = es.q[rows_dev].float()
+                    e_all = e.float()
+                    vis_all = es.visits[rows_dev].float() if (pair_rel or v0_w > 0.0) else None
+                    sv_all = es.sv[rows_dev].float() if v0_w > 0.0 else None
+                    tau2_all = (0.032 / (vis_all - 1.0).clamp(min=1.0).pow(0.53)) if pair_rel else None
+                    c_ce = _pairwise_ver_chunk_loss(
+                        e_all,
+                        q_all,
+                        counts[a:b],
+                        nvers[a:b],
+                        nbads[a:b],
+                        ng,
+                        pair_rel=pair_rel,
+                        tau2_all=tau2_all,
+                        wf_weight=wf_weight,
+                        wf_dq=wf_dq,
+                        planes=planes47 if wf_weight > 0.0 else None,
+                        energy_l2=energy_l2,
+                        v0_w=v0_w,
+                        v0_tau=v0_tau,
+                        vis_all=vis_all,
+                        sv_all=sv_all,
+                        grp_dev=grp_dev,
+                    )
+                    c_hf = e_all.new_tensor(0.0)
+                else:
+                    lp = group_log_softmax(e, grp_dev, b - a)
+                    tgt = energy_targets(es, rows_dev, grp_dev, b - a)
+                    c_ce = -(tgt * lp).sum() / ng
+                    if energy_l2 > 0.0:
+                        c_ce = c_ce + energy_l2 * e.float().pow(2).mean() * ((b - a) / ng)
+                    c_hf = -(tgt * torch.log(tgt.clamp(min=1e-9))).sum() / ng
+            if backward_scale is not None and c_ce.requires_grad:
+                loss_chunk = backward_scale * c_ce
+                if scaler is not None and scaler.is_enabled():
+                    scaler.scale(loss_chunk).backward()
+                else:
+                    loss_chunk.backward()
+                if decouple_trunk:
+                    if h_in.grad is not None:
+                        h_grad[a:b] = h_in.grad
+                        any_grad = True
+                    if ctx_grad is not None and ctx_chunk.grad is not None:
+                        ctx_grad[a:b] = ctx_chunk.grad
+                        any_grad = True
+                c_ce = c_ce.detach()
+            ce = ce + c_ce
+            hf = hf + c_hf
+        if decouple_trunk and any_grad:
+            if ctx_grad is not None:
+                torch.autograd.backward([h, rt0_ctx_r], [h_grad, ctx_grad])
+            else:
+                h.backward(h_grad)
+        return ce, hf
+    finally:
+        for m, t_ in zip(body_mods, body_modes):
+            m.training = t_
+
+
 def load_teacher_models(teacher_dir, dev, need_t2=False, tag="teacher"):
     """Load a frozen teacher directory (net.pt + optional t2.pt + meta.json), auto-detecting
     its arch/norm/gpool/gpool_se/hex_planes/t1_rich_head/pos_tf/vhead_res/kid_move_gather/
@@ -3738,11 +5577,19 @@ def _bn_stats_crc(*mods):
     return int(crc & 0xFFFFFFFF)
 
 
+def _is_no_decay_param(name, param):
+    """Under `--adam-no-decay-1d`, exclude 1D/0D params (biases, norms) AND 3D T0 positional params
+    (`slot_pos [1,24,64]`, `pos_bias [4,24,24]`) from AdamW weight decay (Carbon #1234 #8)."""
+    if param.ndim < 2:
+        return True
+    return name.endswith(".slot_pos") or name.endswith(".pos_bias") or name in ("slot_pos", "pos_bias")
+
+
 def _build_opt_groups(named_param_sets, wd, no_decay_1d):
     """Build AdamW param groups and logical clip-group param lists.
     `named_param_sets`: list of `(tag, [(param_name, param), ...], lr)`.
-    When `no_decay_1d=True`, splits each set into decay (`p.ndim >= 2`, `weight_decay=wd`)
-    and no-decay (`p.ndim < 2`, `weight_decay=0.0`).
+    When `no_decay_1d=True`, splits each set into decay (`weight_decay=wd`)
+    and no-decay (`_is_no_decay_param`, `weight_decay=0.0`).
     Returns `(groups, group_names, group_shapes, clip_param_lists)`."""
     groups = []
     group_names = []
@@ -3753,8 +5600,8 @@ def _build_opt_groups(named_param_sets, wd, no_decay_1d):
             continue
         clip_param_lists.append([p for _, p in named_ps])
         if no_decay_1d:
-            dec = [(n, p) for n, p in named_ps if p.ndim >= 2]
-            nodec = [(n, p) for n, p in named_ps if p.ndim < 2]
+            dec = [(n, p) for n, p in named_ps if not _is_no_decay_param(n, p)]
+            nodec = [(n, p) for n, p in named_ps if _is_no_decay_param(n, p)]
             if dec:
                 groups.append({"params": [p for _, p in dec], "lr": lr, "weight_decay": wd})
                 group_names.append([n for n, _ in dec])
@@ -4268,11 +6115,871 @@ def _global_grad_norm(param_list):
     return torch.linalg.vector_norm(torch.stack([n.float() for n in norms]), 2.0)
 
 
+def _run_arb_roster_main(
+    args, dev, amp_mode, use_amp, amp_ctx, scaler, mem, _sl,
+    hex_planes, t1_rich_head, pos_tf, vhead_res, kid_move_gather, kid_adv,
+    t2_stage_weights, use_ow_ramp,
+):
+    """Full joint `T0 -> T1 -> T2` training/averaging/export pipeline for `--arb-roster`."""
+    args.lview = True
+    lview_v2 = True
+    avg_last_t0 = os.path.join(args.average[-1], "t0.pt") if args.average else ""
+    avg_last_n1 = os.path.join(args.average[-1], "net.pt") if args.average else ""
+    avg_last_t2 = os.path.join(args.average[-1], "t2.pt") if args.average else ""
+    t0_path = resolve_t0_path(args.t0, args.init, args.t1)
+    if not t0_path and avg_last_t0 and os.path.exists(avg_last_t0):
+        t0_path = avg_last_t0
+    print(f"arb_roster: enabled (D_UNIT={D_UNIT}, MAX_ROSTER_SLOTS={MAX_ROSTER_SLOTS}, LV_SLOTS_ARB={LV_SLOTS_ARB}, N_GLOBAL_SCALARS={N_GLOBAL_SCALARS})")
+    t0_net = RosterT0Net().to(dev)
+    if t0_path:
+        t0_sd = torch.load(t0_path, map_location=dev, weights_only=False)
+        t0_net.load_state_dict(t0_sd, strict=True)
+        print(f"tier 0 (RosterT0Net): loaded {t0_path}")
+    else:
+        print("tier 0 (RosterT0Net): fresh O(1) init (zero-init slot_pos & pos_bias)")
+    net1 = build_t1_arb(args.t1_arch, hex_planes=hex_planes, rich_head=t1_rich_head, pos_tf=pos_tf).to(dev)
+    if args.t1:
+        sd1 = torch.load(args.t1, map_location=dev, weights_only=False)
+        load_lenient(net1, sd1, "tier 1 (arb)", allow_fresh_head=t1_rich_head)
+    trunk = TrunkArb(net1, update_unused_head_bn=not args.t1_trunk).to(dev)
+    c_trunk = net1.stem[0].out_channels
+    ch, blocks, heads = parse_arch(args.arch)
+    energy_arch = args.energy_arch or energy_arch_of(args.init or avg_last_t2)
+    t2 = T2NetArb(
+        c_trunk, ch, blocks, lview=True, heads=heads,
+        energy_arch=energy_arch, vhead_res=vhead_res, kid_move_gather=kid_move_gather, kid_adv=kid_adv,
+    ).to(dev)
+    fresh_ehead = not bool(args.init) and not bool(args.average)
+    if args.init:
+        sd2 = torch.load(args.init, map_location=dev, weights_only=False)
+        fresh_ehead = load_lenient(t2, sd2, "tier 2 (arb)", allow_fresh_ehead=True)
+    v1net = RootValueArb(trunk, t2, args.t1_node) if not args.t1_trunk else net1
+    pvnet = RootValueArb(trunk, t2, False) if args.t1_node and not args.t1_trunk else None
+    use_root_v1 = isinstance(v1net, RootValueArb)
+
+    opt_save_info = None
+    opt_warm_loaded = False
+    opt_sched_name = ""
+
+    def save(meta):
+        torch.save(t0_net.state_dict(), os.path.join(args.out, "t0.pt"))
+        torch.save(net1.state_dict(), os.path.join(args.out, "net.pt"))
+        torch.save(t2.state_dict(), os.path.join(args.out, "t2.pt"))
+        if opt_save_info is not None:
+            opt_, compat_ = opt_save_info
+            compat_out = dict(compat_)
+            compat_out["bn_stats_crc"] = _bn_stats_crc(net1, t2, t0_net)
+            torch.save({"compat": compat_out, "state_dict": opt_.state_dict()}, os.path.join(args.out, "opt.pt"))
+        export_onnx_arb(
+            t0_net, trunk, t2, args.out, dev,
+            value_prior_tau=args.value_prior_tau,
+            t1_node=args.t1_node,
+            t1_trunk=args.t1_trunk,
+        )
+        extra_meta = {
+            "arb_roster": True,
+            "t0": t0_path or None,
+            "t0_ctx_dim": T0_CTX_DIM,
+            "t0_slot_dim": T0_SLOT_DIM,
+            "lv_slots": LV_SLOTS_ARB,
+            "n_global_scalars": N_GLOBAL_SCALARS,
+            "d_unit": D_UNIT,
+            "max_roster_slots": MAX_ROSTER_SLOTS,
+            "max_kids": ARB_MAX_KIDS,
+            "lview_v2": True,
+            "energy_target": args.energy_target,
+            "energy_tau": args.energy_tau,
+            "energy_arch": energy_arch,
+            "energy_detach": args.energy_detach,
+        }
+        if args.t1_trunk:
+            extra_meta["t1_trunk"] = True
+        if args.t1_node:
+            extra_meta["t1_node"] = True
+        if _sl.GPOOL:
+            extra_meta["gpool"] = True
+        if _sl.GPOOL_SE:
+            extra_meta["gpool_se"] = True
+        if hex_planes:
+            extra_meta["hex_planes"] = True
+        if t1_rich_head:
+            extra_meta["t1_rich_head"] = True
+        if pos_tf > 0:
+            extra_meta["pos_tf"] = pos_tf
+        if vhead_res:
+            extra_meta["vhead_res"] = True
+        if kid_move_gather:
+            extra_meta["kid_move_gather"] = True
+        if kid_adv:
+            extra_meta["kid_adv"] = True
+        if args.energy_max_gens > 0:
+            extra_meta["energy_max_gens"] = args.energy_max_gens
+        if args.energy_strat_top > 0:
+            extra_meta["energy_strat_top"] = args.energy_strat_top
+        if args.energy_pair_rel:
+            extra_meta["energy_pair_rel"] = True
+        if args.energy_within_fate_weight > 0.0:
+            extra_meta["energy_within_fate_weight"] = args.energy_within_fate_weight
+            extra_meta["energy_within_fate_dq"] = args.energy_within_fate_dq
+        if args.energy_v0_distill_weight > 0.0:
+            extra_meta["energy_v0_distill_weight"] = args.energy_v0_distill_weight
+            extra_meta["energy_v0_tau"] = args.energy_v0_tau
+        if args.energy_l2 > 0.0:
+            extra_meta["energy_l2"] = args.energy_l2
+        if args.t2_per_record_norm:
+            extra_meta["t2_per_record_norm"] = True
+        if t2_stage_weights is not None:
+            extra_meta["t2_stage_weights"] = list(t2_stage_weights[:3])
+        if args.hash_holdout:
+            extra_meta["hash_holdout"] = True
+        if args.holdout_energy_max > 0:
+            extra_meta["holdout_energy_max"] = args.holdout_energy_max
+        if args.skip_holdout_before:
+            extra_meta["skip_holdout_before"] = True
+        if args.bn_momentum is not None:
+            extra_meta["bn_momentum"] = args.bn_momentum
+        if args.fixed_holdout_dir is not None:
+            extra_meta["fixed_holdout_dir"] = args.fixed_holdout_dir
+        if args.t1_visit_n0 > 0.0:
+            extra_meta["t1_visit_n0"] = args.t1_visit_n0
+        if args.node_visit_n0 > 0.0:
+            extra_meta["node_visit_n0"] = args.node_visit_n0
+        if args.swa_start > 0.0:
+            extra_meta["swa_start"] = args.swa_start
+        if args.ema_decay > 0.0:
+            extra_meta["ema_decay"] = args.ema_decay
+        if args.grad_clip > 0.0:
+            extra_meta["grad_clip"] = args.grad_clip
+        if args.adam_no_decay_1d:
+            extra_meta["adam_no_decay_1d"] = True
+        if args.opt_init:
+            extra_meta["opt_init"] = args.opt_init
+            extra_meta["opt_warm_loaded"] = opt_warm_loaded
+        if opt_sched_name:
+            extra_meta["opt_schedule"] = opt_sched_name
+        if args.outcome_discount:
+            extra_meta["outcome_discount"] = True
+        if use_ow_ramp:
+            extra_meta["outcome_weight_min"] = args.outcome_weight_min
+            extra_meta["outcome_weight_max"] = args.outcome_weight_max
+        if use_amp:
+            extra_meta["amp"] = amp_mode
+        with open(os.path.join(args.out, "meta.json"), "w") as f:
+            json.dump(
+                meta | {"t1_arch": args.t1_arch, "arch": args.arch, "t1_from_t2": args.t1_from_t2, "lview": True, "norm": _sl.NORM} | extra_meta,
+                f,
+                indent=1,
+            )
+
+    if args.export_only:
+        save({"t1": args.t1, "init": args.init, "export_only": True})
+        print(f"exported arb24 to {args.out}")
+        return
+
+    t0 = time.time()
+    bank = RosterBank()
+    recs, kids, t2_rids = load_t2_arb(args.data, bank, sub=args.t2_sub, min_turns=args.t2h_min_turns, drop_t2h_kids=args.t2h_drop_kids)
+    harvested = torch.from_numpy(LOAD_T2_HARVESTED.copy()) if len(LOAD_T2_HARVESTED) == len(recs) else torch.zeros(len(recs), dtype=torch.bool)
+    nk_ = recs["kids"].astype(np.int64)
+    if len(recs):
+        nz = kids["n"] > 0
+        cs = np.empty(len(nz) + 1, dtype=np.int64)
+        cs[0] = 0
+        np.cumsum(nz, out=cs[1:])
+        end = np.cumsum(nk_)
+        has_prior = (cs[end] - cs[end - nk_]) > 0
+    else:
+        has_prior = np.zeros(0, bool)
+    prior_share = float(has_prior.mean()) if len(recs) else 0.0
+    print(f"tier-2 (arb) records with prior targets: {has_prior.sum()} of {len(recs)} ({prior_share:.1%})")
+    if prior_share < args.min_prior_share and not args.energy_only and not args.average:
+        sys.exit(f"only {prior_share:.2%} of tier-2 records have prior targets (< --min-prior-share {args.min_prior_share})")
+
+    r1, t1_rids, nf1 = load_t1_arb(args.data, bank)
+    if len(r1):
+        keep1 = r1["stage"] == 0
+        r1 = r1[keep1]
+        t1_rids = t1_rids[keep1]
+    e_dirs, e_elig = select_energy_dirs(args.data, args.energy_max_gens)
+    es, e_group_dirs, e_keep_g = ArbESet.from_dirs(e_dirs, bank, dev, min_visits=args.energy_min_group_visits)
+    bank.to_device(dev)
+    roster_crcs = bank.crc_numpy()
+    print(f"RosterBank: {len(bank)} unique oriented rosters (int32 IDs)")
+
+    ds = ArbT2Set(recs, kids, t2_rids, bank, dev, args.all_visit_targets)
+    ds.min_support = args.min_cell_support
+    ds.per_record_norm = args.t2_per_record_norm
+    ds.stage_weights = t2_stage_weights
+    xs1 = ArbT1Set(r1, t1_rids, bank, dev)
+    ys1 = torch.from_numpy(r1["target"].astype(np.float32)).to(dev)
+    out1_np, has_out1_np = outcome_value_discounted(r1) if args.outcome_discount else _sl.outcome_value(r1)
+    has_out1 = torch.from_numpy(has_out1_np).to(dev)
+    out1 = torch.from_numpy(out1_np).to(dev)
+    vis1 = torch.from_numpy(r1["visits"].astype(np.float32)).to(dev)
+    turn1 = torch.from_numpy(r1["turn"].astype(np.float32)).to(dev)
+    ow_active = (args.outcome_weight_min > 0.0 or args.outcome_weight_max > 0.0) if use_ow_ramp else (args.outcome_weight > 0.0)
+    is_fast_out = (vis1 == 0) & has_out1
+    has_fast_vis = bool((vis1 == 0).any().item()) if len(vis1) else False
+    n_fast_out = int(is_fast_out.sum().item()) if has_fast_vis else 0
+
+    all_idx = torch.arange(ds.n, device=dev)
+    if args.hash_holdout:
+        ho_mask = torch.from_numpy(
+            arb_board_state_holdout_mask(t2_rids, recs["rboard"], recs["rterr"], recs["rreinf"], recs["rscal"], args.holdout_every, roster_crcs)
+        ).to(dev)
+    else:
+        ho_mask = (all_idx % args.holdout_every) == 0
+    ho, tr = all_idx[ho_mask], all_idx[~ho_mask]
+    hv = harvested.to(dev)
+    tr_h, tr_o = tr[hv[tr]], tr[~hv[tr]]
+
+    def t2_batch():
+        if args.t2h_share > 0 and len(tr_h) and len(tr_o):
+            nh = int(round(args.batch * args.t2h_share))
+            return torch.cat([tr_h[torch.randint(len(tr_h), (nh,), device=dev)], tr_o[torch.randint(len(tr_o), (args.batch - nh,), device=dev)]])
+        return tr[torch.randint(len(tr), (args.batch,), device=dev)]
+
+    i1 = torch.arange(len(r1), device=dev)
+    if args.hash_holdout:
+        ho1_mask = torch.from_numpy(
+            arb_board_state_holdout_mask(t1_rids, r1["rboard"], r1["rterr"], r1["rreinf"], r1["rscal"], args.holdout_every, roster_crcs)
+        ).to(dev)
+    else:
+        ho1_mask = (i1 % args.holdout_every) == 0
+    ho1, tr1 = i1[ho1_mask], i1[~ho1_mask]
+    if has_fast_vis:
+        min_v = max(args.t1_min_visits, 1)
+        tr1 = tr1[(vis1[tr1] >= min_v) | (is_fast_out[tr1] if ow_active else False)]
+    elif args.t1_min_visits:
+        tr1 = tr1[vis1[tr1] >= args.t1_min_visits]
+    ho1_search = ho1[vis1[ho1] > 0] if has_fast_vis else ho1
+
+    eg_cpu = torch.arange(es.n, dtype=torch.int64)
+    if args.hash_holdout and es.n > 0:
+        er_ids, er_b, er_t, er_r, er_s = es.root_board_state_cpu()
+        hoe_mask_cpu = torch.from_numpy(arb_board_state_holdout_mask(er_ids, er_b, er_t, er_r, er_s, args.holdout_every, roster_crcs))
+        hoe_cpu, tre_cpu = eg_cpu[hoe_mask_cpu], eg_cpu[~hoe_mask_cpu]
+    else:
+        hoe_cpu, tre_cpu = eg_cpu[eg_cpu % args.holdout_every == 0], eg_cpu[eg_cpu % args.holdout_every != 0]
+
+    def _val_metrics_sum(logit, y):
+        logit, y = logit.float(), y.float()
+        bce = F.binary_cross_entropy_with_logits(logit, y, reduction="sum")
+        yc = y.clamp(1e-6, 1 - 1e-6)
+        ent = -(yc * yc.log() + (1 - yc) * (1 - yc).log()).sum()
+        mse = (torch.sigmoid(logit) - y).pow(2).sum()
+        return bce.item(), (bce - ent).item(), mse.item()
+
+    def holdout(
+        ds=ds, ho=ho,
+        xs1=xs1, ys1=ys1, vis1=vis1, out1=out1, has_out1=has_out1,
+        has_fast_vis=has_fast_vis, n_fast_out=n_fast_out, ho1=ho1, ho1_search=ho1_search,
+        es=es, hoe_cpu=hoe_cpu,
+    ):
+        mods_ = list(t0_net.modules()) + list(trunk.modules()) + list(t2.modules())
+        modes = [m.training for m in mods_]
+        t0_net.eval()
+        trunk.eval()
+        t2.eval()
+        ex = {}
+        try:
+            with torch.no_grad(), _fp32():
+                prior_sum = h_sum = 0.0
+                n_rec = 0
+                val_bce = val_exc = val_mse = 0.0
+                node_bce = node_exc = node_mse = 0.0
+                n_val = n_node = 0
+                if ds is not None and len(ho):
+                    for i in range(0, len(ho), 2048):
+                        b = ho[i : i + 2048]
+                        nb = len(b)
+                        with amp_ctx():
+                            t0_ctx, t0_slot, rtbl = ds.bank.eval_t0(t0_net, ds.rids[b])
+                            rb = ds.rboard[b].to(torch.int32)
+                            rt = ds.rterr[b].to(torch.int32)
+                            rr = ds.rreinf[b].float()
+                            rs = ds.rscal[b]
+                            h = trunk.forward_trunk(rb, rt, rs, rr, rtbl, t0_ctx)
+                            logit, vlog, v, _ = t2(
+                                h, rb, rt, rtbl, t0_ctx, t0_slot,
+                                ds.nfinal[b].to(torch.int32), ds.nflags[b].to(torch.int32),
+                                ds.nreinf[b].float(), ds.nscal[b],
+                            )
+                        rec_of, kid = ds.batch(b)
+                        flat = ds.kflat[kid].long()
+                        lg = logit[rec_of, flat].float()
+                        vl = vlog[rec_of, flat].float()
+                        v = v.float()
+                        group = rec_of * CELLS + ds.kcell[kid].long()
+                        ng = nb * CELLS
+                        lp = group_log_softmax(lg, group, ng)
+                        kn = ds.kn[kid]
+                        tot = torch.zeros(ng, device=lg.device).index_add_(0, group, kn)
+                        tgt = kn / tot[group].clamp(min=1e-9)
+                        supp = torch.zeros(ng, device=lg.device).index_add_(0, group, (kn > 0).float())
+                        cell_ok = (tot > 0) & (supp >= getattr(ds, "min_support", 1))
+                        tgt = tgt * cell_ok[group]
+                        n_cells = cell_ok.sum().clamp(min=1)
+                        prior_sum += (-(tgt * lp).sum() / n_cells).item() * nb
+                        h_sum += (-(tgt * torch.log(tgt.clamp(min=1e-9))).sum() / n_cells).item() * nb
+                        n_rec += nb
+                        km, qm = ds.kqok[kid], ds.qok[b]
+                        kq = ds.kq[kid]
+                        nk = int(km.sum().item())
+                        nq = int(qm.sum().item())
+                        if nk > 0:
+                            vb, ve, vm = _val_metrics_sum(vl[km], kq[km])
+                            val_bce += vb
+                            val_exc += ve
+                            val_mse += vm
+                            n_val += nk
+                        if nq > 0:
+                            nb_, ne_, nm_ = _val_metrics_sum(v[qm], ds.q[b][qm])
+                            node_bce += nb_
+                            node_exc += ne_
+                            node_mse += nm_
+                            n_node += nq
+
+                t1_bce = t1_exc = t1_mse = pv_bce = 0.0
+                omse_sum = 0.0
+                omse_cnt = 0
+                if xs1 is not None and len(ho1):
+                    for i in range(0, len(ho1), 4096):
+                        b = ho1[i : i + 4096]
+                        yb = ys1[b]
+                        with amp_ctx():
+                            rb, rt, rs, rr, rtbl, rt0_ctx = xs1.batch_inputs(t0_net, b)
+                            if use_root_v1:
+                                h1, b28, rstat = trunk.forward_trunk_with_base(rb, rt, rs, rr, rtbl, rt0_ctx)
+                                v_node, v_pos = t2.forward_root_from_base(h1, b28, rstat, rs, rr, rt0_ctx)
+                                v1_l = v_pos if not v1net.node else v_node
+                                pv_l = v_pos if pvnet is not None else None
+                            else:
+                                _, v1_l = trunk(rb, rt, rs, rr, rtbl, rt0_ctx)
+                                pv_l = None
+                        v1_l = v1_l.float()
+                        sm = (vis1[b] > 0) if has_fast_vis else torch.ones(len(b), dtype=torch.bool, device=dev)
+                        if bool(sm.any()):
+                            tb, te, tm_ = _val_metrics_sum(v1_l[sm], yb[sm])
+                            t1_bce += tb
+                            t1_exc += te
+                            t1_mse += tm_
+                            if pv_l is not None:
+                                pv_bce += F.binary_cross_entropy_with_logits(pv_l[sm].float(), yb[sm].float(), reduction="sum").item()
+                        om = has_out1[b]
+                        if bool(om.any()):
+                            omse_sum += (torch.sigmoid(v1_l[om]) - out1[b][om].float()).pow(2).sum().item()
+                            omse_cnt += int(om.sum().item())
+                n_ho1 = len(ho1_search)
+                y_ho = ys1[ho1_search].clamp(1e-6, 1 - 1e-6) if n_ho1 else torch.empty(0, device=dev)
+                h1_ent = -(y_ho * y_ho.log() + (1 - y_ho) * (1 - y_ho).log()).mean().item() if n_ho1 else 0.0
+                if omse_cnt > 0:
+                    ex["t1_outcome_mse"] = omse_sum / omse_cnt
+
+                if es is not None and hoe_cpu is not None and len(hoe_cpu):
+                    hoe_eval = hoe_cpu
+                    if args.holdout_energy_max > 0 and len(hoe_cpu) > args.holdout_energy_max:
+                        sel = torch.linspace(0, len(hoe_cpu) - 1, steps=args.holdout_energy_max).round().long()
+                        hoe_eval = hoe_cpu[sel]
+                    ho_chunk_kids = max(args.energy_chunk_kids, 8192) if args.energy_chunk_kids else 0
+                    ce_sum = hf_sum = 0.0
+                    sh_np = np.zeros(7, dtype=np.float64)
+                    for i in range(0, len(hoe_eval), 128):
+                        gb_cpu = hoe_eval[i : i + 128]
+                        rids_r, rboard_r, rterr_r, rreinf_r, rscal_r = es.root_rows_dev(gb_cpu)
+                        with amp_ctx():
+                            rt0_ctx_r, _, rtbl_r = es.bank.eval_t0(t0_net, rids_r)
+                            he = trunk.forward_trunk(rboard_r, rterr_r, rscal_r, rreinf_r, rtbl_r, rt0_ctx_r)
+                        cnt_cpu = es.nkids_cpu[gb_cpu]
+                        ranges = energy_chunks(cnt_cpu, ho_chunk_kids) if ho_chunk_kids else [(0, len(gb_cpu))]
+                        for a, b_ in ranges:
+                            gc_cpu, cc_cpu = gb_cpu[a:b_], cnt_cpu[a:b_]
+                            grp_cpu, rows_cpu = _energy_chunk_rows_cpu(es, gc_cpu, cc_cpu)
+                            if len(rows_cpu) == 0:
+                                continue
+                            grp_dev = grp_cpu.to(dev, non_blocking=True)
+                            rows_dev = rows_cpu.to(dev, non_blocking=True)
+                            nfinal_c, nflags_c, nreinf_c, nscal_c = es.child_rows_dev(rows_cpu)
+                            rboard_c = rboard_r[a:b_].index_select(0, grp_dev)
+                            rterr_c = rterr_r[a:b_].index_select(0, grp_dev)
+                            rtbl_c = rtbl_r[a:b_].index_select(0, grp_dev)
+                            ctx_c = rt0_ctx_r[a:b_].index_select(0, grp_dev)
+                            with amp_ctx():
+                                planes47 = t2.expand_planes(rboard_c, rterr_c, rtbl_c, nfinal_c, nflags_c)
+                                e = t2.forward_energy(he[a:b_], grp_dev, planes47, nscal_c, nreinf_c, rtbl_c, ctx_c)
+                            e = e.float()
+                            lp = group_log_softmax(e, grp_dev, b_ - a)
+                            tgt = energy_targets(es, rows_dev, grp_dev, b_ - a)
+                            ce_sum += (-(tgt * lp).sum()).item()
+                            hf_sum += (-(tgt * torch.log(tgt.clamp(min=1e-9))).sum()).item()
+                            _accum_sharpness_chunk(e, torch.exp(lp), es.visits[rows_dev], es.sv[rows_dev], cc_cpu.tolist(), sh_np)
+                    n_hoe = len(hoe_eval)
+                    ex |= {"energy": ce_sum / n_hoe, "energy_excess": (ce_sum - hf_sum) / n_hoe}
+                    ex |= {k: float(sh_np[j] / n_hoe) for j, k in enumerate(("e_p_top", "e_p_top10", "e_top1_agree", "e_p_one_visit", "e_sd", "e_p_topfam", "e_topfam_agree"))}
+
+                if pvnet is not None:
+                    ex["pos_value_bce_excess"] = pv_bce / max(n_ho1, 1) - h1_ent
+                ex |= {
+                    "value_excess": val_exc / max(n_val, 1),
+                    "node_excess": node_exc / max(n_node, 1),
+                    "t1_excess": t1_exc / max(n_ho1, 1),
+                    "value_mse": val_mse / max(n_val, 1),
+                    "node_mse": node_mse / max(n_node, 1),
+                    "t1_mse": t1_mse / max(n_ho1, 1),
+                }
+                p_mean = prior_sum / max(n_rec, 1)
+                h_mean = h_sum / max(n_rec, 1)
+                return {
+                    "prior": p_mean,
+                    "prior_excess": p_mean - h_mean,
+                    "value": val_bce / max(n_val, 1),
+                    "node": node_bce / max(n_node, 1),
+                    "t1_bce_excess": t1_bce / max(n_ho1, 1) - h1_ent,
+                } | ex
+        finally:
+            for m, t_ in zip(mods_, modes):
+                m.training = t_
+
+    base = None if args.skip_holdout_before else holdout()
+    if base is not None:
+        print("holdout before:", json.dumps(base))
+
+    if args.average:
+        with torch.no_grad():
+            for m, fn in ((t0_net, "t0.pt"), (net1, "net.pt"), (t2, "t2.pt")):
+                sds = [torch.load(os.path.join(d, fn), map_location=dev, weights_only=False) for d in args.average]
+                cur = m.state_dict()
+                avg = {}
+                for k, v in cur.items():
+                    src = [x for x in sds if k in x and x[k].shape == v.shape]
+                    if not src:
+                        avg[k] = v
+                    elif v.dtype.is_floating_point:
+                        avg[k] = torch.stack([x[k].float() for x in src]).mean(0).to(v.dtype)
+                    else:
+                        avg[k] = src[0][k]
+                m.load_state_dict(avg)
+        print(f"averaged {len(args.average)} arb24 nets: {' '.join(args.average)}")
+        args.epochs = 0
+
+    w0 = {
+        k: v.detach().clone()
+        for k, v in (
+            list(net1.state_dict().items())
+            + [("t2." + k, v) for k, v in t2.state_dict().items()]
+            + [("t0." + k, v) for k, v in t0_net.state_dict().items()]
+        )
+    }
+    if args.energy_only:
+        for p in list(t0_net.parameters()) + list(net1.parameters()) + list(t2.parameters()):
+            p.requires_grad_(False)
+        main_named = [(f"t2.ehead.{n}", p) for n, p in t2.ehead.named_parameters()]
+        for _, p in main_named:
+            p.requires_grad_(True)
+        args.bn_recal = 0
+    elif args.freeze_trunk:
+        for p in list(t0_net.parameters()) + list(trunk.parameters()):
+            p.requires_grad_(False)
+        main_named = [(f"t2.{n}", p) for n, p in t2.named_parameters()]
+    else:
+        main_named = (
+            [(f"t0.{n}", p) for n, p in t0_net.named_parameters()]
+            + [(f"t2.{n}", p) for n, p in t2.named_parameters()]
+            + [(f"net1.{n}", p) for n, p in net1.named_parameters()]
+        )
+    groups, group_names, group_shapes, clip_param_lists = _build_opt_groups([("main", main_named, args.lr)], args.wd, args.adam_no_decay_1d)
+    if args.adam_no_decay_1d:
+        n_dec = sum(len(g["params"]) for g in groups if g.get("weight_decay", args.wd) > 0.0)
+        n_nodec = sum(len(g["params"]) for g in groups if g.get("weight_decay", args.wd) == 0.0)
+        print(f"adam_no_decay_1d (arb): {n_dec} decay (wd={args.wd}) / {n_nodec} no-decay (incl. slot_pos & pos_bias, wd=0.0) params")
+    try:
+        opt = torch.optim.AdamW(groups, lr=args.lr, weight_decay=args.wd, fused=(dev == "cuda"))
+    except RuntimeError:
+        opt = torch.optim.AdamW(groups, lr=args.lr, weight_decay=args.wd)
+
+    steps = 0 if args.average else max(int(args.epochs * len(tr) / args.batch), 1)
+    if args.energy_only:
+        steps = max(int(args.epochs * len(tre_cpu) / args.energy_batch), 1)
+    opt_compat = _opt_compat_dict(
+        group_names, group_shapes, args.lr, args.wd, args.adam_no_decay_1d,
+        args.t2_per_record_norm, t2_stage_weights, args.freeze_trunk, args.energy_only,
+        _bn_stats_crc(net1, t2, t0_net),
+    )
+    opt_warm_loaded, opt_init_msg = _try_load_opt_init(opt, args.opt_init, opt_compat, dev) if steps > 0 else (False, None)
+    sched, opt_sched_name, mean_lr_main = _build_scheduler(opt, groups, steps, opt_warm_loaded, bool(args.opt_init), args.opt_warm_schedule)
+    if opt_init_msg is not None:
+        print(f"{opt_init_msg}; schedule={opt_sched_name} (mean_lr={mean_lr_main:.3e})", flush=True)
+
+    t0_net.train(not (args.energy_only or args.freeze_trunk))
+    trunk.train(not (args.energy_only or args.freeze_trunk))
+    t2.train(not args.energy_only)
+    bn_all = [m for m in list(t0_net.modules()) + list(net1.modules()) + list(t2.modules()) if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d))]
+    ehead_bns = [m for m in t2.ehead.modules() if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d))]
+    train_ehead_bn = bool(ehead_bns) and (args.energy_only or fresh_ehead)
+    if args.freeze_bn:
+        for m in bn_all:
+            m.eval()
+    elif args.bn_momentum is not None:
+        for m in bn_all:
+            m.momentum = args.bn_momentum
+    bn_mom_restore = args.bn_momentum if (args.bn_momentum is not None and not args.freeze_bn) else 0.1
+    if args.energy_only:
+        t0_net.eval()
+        trunk.eval()
+        t2.eval()
+    if train_ehead_bn:
+        for m in ehead_bns:
+            m.train()
+
+    ckpt = os.path.join(args.out, "ckpt.pt")
+    mods = {"t0": t0_net, "net1": net1, "t2": t2}
+    use_wavg = (args.swa_start > 0.0) or (args.ema_decay > 0.0)
+    swa_start_step = int(args.swa_start * steps) if args.swa_start > 0.0 else 0
+    wavg_params = []
+    wavg_state = None
+    wavg_count = 0
+    if use_wavg:
+        wavg_mods = [("t0", t0_net), ("net1", net1), ("t2", t2)]
+        wavg_params = [
+            (f"{mk}.{pk}", p)
+            for mk, m in wavg_mods
+            for pk, p in m.named_parameters()
+            if p.requires_grad and p.dtype.is_floating_point
+        ]
+        wavg_state = {k: torch.zeros_like(p, dtype=torch.float32) for k, p in wavg_params}
+    sig = {
+        "arb_roster": True, "steps": steps, "batch": args.batch, "seed": args.seed, "lr": args.lr,
+        "t1_arch": args.t1_arch, "arch": args.arch, "norm": _sl.NORM, "gpool": _sl.GPOOL, "gpool_se": _sl.GPOOL_SE,
+        "hex_planes": hex_planes, "t1_rich_head": t1_rich_head, "pos_tf": pos_tf, "vhead_res": vhead_res,
+        "kid_move_gather": kid_move_gather, "kid_adv": kid_adv, "t1_trunk": args.t1_trunk, "t1_node": args.t1_node,
+        "swa_start": args.swa_start, "ema_decay": args.ema_decay, "adam_no_decay_1d": args.adam_no_decay_1d,
+        "data": [os.path.abspath(d) for d in args.data], "t2_sub": args.t2_sub,
+    }
+    gn_sum = torch.zeros((), device=dev, dtype=torch.float32)
+    gn_max = torch.zeros((), device=dev, dtype=torch.float32)
+    gn_cnt = torch.zeros((), device=dev, dtype=torch.int64)
+    gn_clip_cnt = torch.zeros((), device=dev, dtype=torch.int64)
+    gn_zero = torch.zeros((), device=dev, dtype=torch.float32)
+    start = 0
+    if args.ckpt_every > 0 and os.path.exists(ckpt):
+        c = torch.load(ckpt, map_location=dev, weights_only=False)
+        if c.get("sig") == sig:
+            for k, m in mods.items():
+                m.load_state_dict(c["mods"][k])
+            opt.load_state_dict(c["opt"])
+            sched.load_state_dict(c["sched"])
+            if scaler.is_enabled() and c.get("scaler") is not None:
+                scaler.load_state_dict(c["scaler"])
+            if use_wavg and c.get("wavg_state") is not None:
+                wavg_state = {k: v.to(dev) for k, v in c["wavg_state"].items()}
+                wavg_count = int(c.get("wavg_count", 0))
+            if c.get("gn_stats") is not None:
+                gn_sum.fill_(float(c["gn_stats"][0]))
+                gn_max.fill_(float(c["gn_stats"][1]))
+                gn_cnt.fill_(int(c["gn_stats"][2]))
+                gn_clip_cnt.fill_(int(c["gn_stats"][3]))
+            torch.set_rng_state(c["rng"].cpu())
+            if c["cuda_rng"] is not None and torch.cuda.is_available():
+                torch.cuda.set_rng_state(c["cuda_rng"].cpu())
+            start = c["step"]
+            print(f"resumed arb24 from {ckpt} at step {start}/{steps}", flush=True)
+
+    def save_ckpt(step):
+        tmp = ckpt + ".tmp"
+        torch.save(
+            {
+                "sig": sig, "step": step,
+                "mods": {k: m.state_dict() for k, m in mods.items()},
+                "opt": opt.state_dict(), "sched": sched.state_dict(),
+                "scaler": scaler.state_dict() if scaler.is_enabled() else None,
+                "wavg_state": wavg_state if use_wavg else None, "wavg_count": wavg_count,
+                "gn_stats": (float(gn_sum.item()), float(gn_max.item()), int(gn_cnt.item()), int(gn_clip_cnt.item())),
+                "rng": torch.get_rng_state(),
+                "cuda_rng": torch.cuda.get_rng_state() if torch.cuda.is_available() else None,
+            },
+            tmp,
+        )
+        os.replace(tmp, ckpt)
+
+    def _measure_and_clip_grads():
+        nonlocal gn_sum, gn_max, gn_cnt, gn_clip_cnt
+        gn = None
+        if args.grad_clip > 0.0:
+            for ci, pl in enumerate(clip_param_lists):
+                n_ = torch.nn.utils.clip_grad_norm_(pl, args.grad_clip)
+                if ci == 0:
+                    gn = n_
+        elif clip_param_lists:
+            gn = _global_grad_norm(clip_param_lists[0])
+        if gn is not None:
+            gn_f = gn.float()
+            fin = torch.isfinite(gn_f)
+            gn_safe = torch.where(fin, gn_f, gn_zero)
+            gn_sum = gn_sum + gn_safe
+            gn_max = torch.maximum(gn_max, gn_safe)
+            gn_cnt = gn_cnt + fin.to(torch.int64)
+            if args.grad_clip > 0.0:
+                gn_clip_cnt = gn_clip_cnt + (fin & (gn_f > args.grad_clip)).to(torch.int64)
+
+    def _wavg_update(step):
+        nonlocal wavg_count
+        if not use_wavg:
+            return
+        with torch.no_grad():
+            if args.swa_start > 0.0:
+                if step >= swa_start_step:
+                    wavg_count += 1
+                    for k_, p_ in wavg_params:
+                        wavg_state[k_].add_(p_.detach().float())
+            else:
+                d_ = args.ema_decay
+                wavg_count += 1
+                for k_, p_ in wavg_params:
+                    wavg_state[k_].mul_(d_).add_(p_.detach().float(), alpha=1.0 - d_)
+
+    t_train = time.time()
+    for step in range(start, steps):
+        if args.ckpt_every > 0 and step > start and step % args.ckpt_every == 0:
+            save_ckpt(step)
+        if args.energy_only:
+            opt.zero_grad(set_to_none=True)
+            eg_b = tre_cpu[torch.randint(len(tre_cpu), (args.energy_batch,))]
+            le, _ = energy_loss_arb(
+                t0_net, trunk, t2, es, eg_b, grad_trunk=False,
+                max_kids=args.energy_chunk_kids, backward_scale=1.0,
+                amp_ctx=amp_ctx, scaler=scaler,
+            )
+            if scaler.is_enabled():
+                scaler.unscale_(opt)
+                _measure_and_clip_grads()
+                scaler.step(opt)
+                scaler.update()
+            else:
+                _measure_and_clip_grads()
+                opt.step()
+            _wavg_update(step)
+            sched.step()
+            if step % max(steps // 10, 1) == 0 or step == steps - 1:
+                print(f"step {step}/{steps} energy {le.item():.4f} ({time.time() - t_train:.0f}s)", flush=True)
+            continue
+
+        opt.zero_grad(set_to_none=True)
+        idx = t2_batch()
+        with amp_ctx():
+            lp, lv, ln, _ = losses_arb(
+                t0_net, trunk, t2, ds, idx,
+                grad_trunk=not (args.freeze_trunk or args.t2_detach),
+                node_visit_n0=args.node_visit_n0,
+            )
+        if len(tr1) and not (args.freeze_trunk and not use_root_v1):
+            b1 = tr1[torch.randint(len(tr1), (args.t1_batch,), device=dev)]
+            fo_arg = is_fast_out if has_fast_vis else None
+            if use_root_v1:
+                if args.freeze_trunk:
+                    with torch.no_grad(), amp_ctx():
+                        rb, rt, rs, rr, rtbl, rt0_ctx = xs1.batch_inputs(t0_net, b1)
+                        h1, b28, rstat = trunk.forward_trunk_with_base(rb, rt, rs, rr, rtbl, rt0_ctx)
+                    with amp_ctx():
+                        v_node, v_pos = t2.forward_root_from_base(h1, b28, rstat, rs, rr, rt0_ctx)
+                else:
+                    with amp_ctx():
+                        rb, rt, rs, rr, rtbl, rt0_ctx = xs1.batch_inputs(t0_net, b1)
+                        h1, b28, rstat = trunk.forward_trunk_with_base(rb, rt, rs, rr, rtbl, rt0_ctx)
+                        v_node, v_pos = t2.forward_root_from_base(h1, b28, rstat, rs, rr, rt0_ctx)
+                v1_l = v_pos if not v1net.node else v_node
+                l1 = t1_loss_from_logit(
+                    v1_l, ys1, b1, out1, has_out1, args.outcome_weight,
+                    fast_out=fo_arg, vis=vis1, visit_n0=args.t1_visit_n0,
+                    turn=turn1, outcome_weight_min=args.outcome_weight_min, outcome_weight_max=args.outcome_weight_max,
+                )
+                if pvnet is not None:
+                    l1 = l1 + t1_loss_from_logit(
+                        v_pos, ys1, b1, out1, has_out1, args.outcome_weight,
+                        fast_out=fo_arg, vis=vis1, visit_n0=args.t1_visit_n0,
+                        turn=turn1, outcome_weight_min=args.outcome_weight_min, outcome_weight_max=args.outcome_weight_max,
+                    )
+            else:
+                with amp_ctx():
+                    rb, rt, rs, rr, rtbl, rt0_ctx = xs1.batch_inputs(t0_net, b1)
+                    _, v1_l = trunk(rb, rt, rs, rr, rtbl, rt0_ctx)
+                l1 = t1_loss_from_logit(
+                    v1_l, ys1, b1, out1, has_out1, args.outcome_weight,
+                    fast_out=fo_arg, vis=vis1, visit_n0=args.t1_visit_n0,
+                    turn=turn1, outcome_weight_min=args.outcome_weight_min, outcome_weight_max=args.outcome_weight_max,
+                )
+        else:
+            l1 = torch.zeros((), device=dev)
+
+        le = torch.zeros((), device=dev)
+        if es is not None and len(tre_cpu) and args.energy_weight > 0:
+            eg_b = tre_cpu[torch.randint(len(tre_cpu), (args.energy_batch,))]
+            le, _ = energy_loss_arb(
+                t0_net, trunk, t2, es, eg_b,
+                grad_trunk=not (args.freeze_trunk or args.t2_detach),
+                max_kids=args.energy_chunk_kids, backward_scale=args.energy_weight,
+                amp_ctx=amp_ctx, scaler=scaler, detach_body=args.energy_detach,
+            )
+        loss = args.prior_weight * lp + args.value_weight * (lv + ln) + args.t1_weight * l1 + args.energy_weight * le
+        if scaler.is_enabled():
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+            _measure_and_clip_grads()
+            scaler.step(opt)
+            scaler.update()
+        else:
+            loss.backward()
+            _measure_and_clip_grads()
+            opt.step()
+        _wavg_update(step)
+        sched.step()
+        if step % max(steps // 10, 1) == 0 or step == steps - 1:
+            print(f"step {step}/{steps} prior {lp.item():.4f} value {lv.item():.4f} node {ln.item():.4f} t1 {l1.item():.4f} energy {le.item():.4f} ({time.time() - t_train:.0f}s)", flush=True)
+
+    if os.path.exists(ckpt):
+        os.remove(ckpt)
+    grad_norm_mean = grad_norm_max = None
+    if steps > 0:
+        gn_steps = int(gn_cnt.item())
+        grad_norm_mean = float((gn_sum / max(gn_steps, 1)).item()) if gn_steps > 0 else 0.0
+        grad_norm_max = float(gn_max.item()) if gn_steps > 0 else 0.0
+        print(f"grad_norm: mean={grad_norm_mean:.4f} max={grad_norm_max:.4f} steps={gn_steps}")
+        opt_save_info = (opt, opt_compat)
+
+    if use_wavg and wavg_count > 0:
+        with torch.no_grad():
+            if args.swa_start > 0.0:
+                scale = 1.0 / wavg_count
+                for k_, p_ in wavg_params:
+                    p_.copy_((wavg_state[k_] * scale).to(p_.dtype))
+                print(f"swa (arb): swapped uniform average of last {wavg_count}/{steps} steps (incl. t0, start step {swa_start_step})")
+            else:
+                denom = 1.0 - (args.ema_decay ** wavg_count)
+                for k_, p_ in wavg_params:
+                    p_.copy_((wavg_state[k_] / denom).to(p_.dtype))
+                print(f"ema (arb): swapped bias-corrected EMA (incl. t0, decay={args.ema_decay}, steps={wavg_count})")
+
+    if args.bn_recal > 0 and not args.freeze_bn and len(tr):
+        bns = [m for m in (t2.modules() if args.freeze_trunk else list(t0_net.modules()) + list(net1.modules()) + list(t2.modules())) if isinstance(m, (nn.BatchNorm2d, nn.BatchNorm1d))]
+        for m in bns:
+            m.reset_running_stats()
+            m.momentum = None
+        t0_net.train(not args.freeze_trunk)
+        trunk.train(not args.freeze_trunk)
+        t2.train()
+        with torch.no_grad():
+            for _ in range(args.bn_recal):
+                losses_arb(t0_net, trunk, t2, ds, t2_batch())
+                if len(tr1) and (not args.freeze_trunk or use_root_v1):
+                    rb, rt, rs, rr, rtbl, rt0_ctx = xs1.batch_inputs(t0_net, tr1[torch.randint(len(tr1), (args.t1_batch,), device=dev)])
+                    v1net(rb, rt, rs, rr, rtbl, rt0_ctx)
+                if args.energy_weight > 0 and not args.energy_detach and es is not None and len(tre_cpu):
+                    energy_loss_arb(t0_net, trunk, t2, es, tre_cpu[torch.randint(len(tre_cpu), (args.energy_recal_batch or args.energy_batch,))], max_kids=args.energy_recal_kids or None)
+        for m in bns:
+            m.momentum = bn_mom_restore
+        print(f"BatchNorm statistics re-estimated (arb) over {args.bn_recal} batches")
+
+    if args.anchor > 0:
+        a = args.anchor
+        with torch.no_grad():
+            for m, pre in ((net1, ""), (t2, "t2."), (t0_net, "t0.")):
+                sd = m.state_dict()
+                for k, v in sd.items():
+                    if v.dtype.is_floating_point:
+                        v.mul_(1 - a).add_(w0[pre + k], alpha=a)
+
+    need_ehead_recal = (
+        bool(ehead_bns)
+        and (args.energy_only or args.energy_weight > 0)
+        and (
+            train_ehead_bn
+            or (
+                not args.freeze_bn
+                and not (args.average and args.bn_recal == 0)
+                and (energy_arch != "orig" or args.energy_detach or ENERGY_TARGET["kind"] in ("boltz_ver_neg", "pairwise_ver"))
+            )
+        )
+    )
+    if need_ehead_recal and es is not None and len(tre_cpu) and args.energy_bn_recal > 0:
+        mods_ = list(t0_net.modules()) + list(trunk.modules()) + list(t2.modules())
+        modes_ = [m.training for m in mods_]
+        t0_net.eval()
+        trunk.eval()
+        t2.eval()
+        for m in ehead_bns:
+            m.reset_running_stats()
+            m.momentum = None
+            m.train()
+        recal_kids = args.energy_chunk_kids or 2048
+        g_per_step = max(1, min(len(tre_cpu), args.energy_recal_batch or args.energy_batch))
+        with torch.no_grad(), _fp32():
+            for _ in range(args.energy_bn_recal):
+                gb_cpu = tre_cpu[torch.randint(len(tre_cpu), (g_per_step,))]
+                energy_loss_arb(t0_net, trunk, t2, es, gb_cpu, grad_trunk=False, max_kids=recal_kids)
+        for m in ehead_bns:
+            m.momentum = bn_mom_restore
+        for m, t_ in zip(mods_, modes_):
+            m.training = t_
+        print(f"ehead BatchNorm statistics re-estimated (arb) over {args.energy_bn_recal} batches")
+
+    final = holdout()
+    print("holdout after:", json.dumps(final))
+    fixed_final = None
+    if args.fixed_holdout_dir is not None:
+        fdir = args.fixed_holdout_dir
+        f_bank = RosterBank()
+        f_recs, f_kids, f_t2_rids = load_t2_arb([fdir], f_bank, sub=args.t2_sub)
+        f_r1, f_t1_rids, _ = load_t1_arb([fdir], f_bank)
+        if len(f_r1):
+            m1 = f_r1["stage"] == 0
+            f_r1, f_t1_rids = f_r1[m1], f_t1_rids[m1]
+        es_f, _, _ = ArbESet.from_dirs([fdir], f_bank, dev, min_visits=args.energy_min_group_visits)
+        f_bank.to_device(dev)
+        ds_f = ArbT2Set(f_recs, f_kids, f_t2_rids, f_bank, dev, args.all_visit_targets) if len(f_recs) else None
+        ho_f = torch.arange(ds_f.n, device=dev) if ds_f is not None else torch.empty(0, dtype=torch.long, device=dev)
+        xs1_f = ArbT1Set(f_r1, f_t1_rids, f_bank, dev) if len(f_r1) else None
+        ys1_f = torch.from_numpy(f_r1["target"].astype(np.float32)).to(dev) if len(f_r1) else torch.empty(0, device=dev)
+        out1_f_np, has_out1_f_np = outcome_value_discounted(f_r1) if args.outcome_discount else _sl.outcome_value(f_r1)
+        has_out1_f = torch.from_numpy(has_out1_f_np).to(dev)
+        out1_f = torch.from_numpy(out1_f_np).to(dev)
+        vis1_f = torch.from_numpy(f_r1["visits"].astype(np.float32)).to(dev) if len(f_r1) else torch.empty(0, device=dev)
+        has_fast_vis_f = bool((vis1_f == 0).any().item()) if len(vis1_f) else False
+        n_fast_out_f = int(((vis1_f == 0) & has_out1_f).sum().item()) if has_fast_vis_f else 0
+        ho1_f = torch.arange(len(f_r1), device=dev)
+        ho1_search_f = ho1_f[vis1_f[ho1_f] > 0] if has_fast_vis_f else ho1_f
+        hoe_f_cpu = torch.arange(es_f.n, dtype=torch.int64) if es_f.n > 0 else torch.empty(0, dtype=torch.int64)
+        fixed_final = holdout(
+            ds=ds_f, ho=ho_f, xs1=xs1_f, ys1=ys1_f, vis1=vis1_f, out1=out1_f, has_out1=has_out1_f,
+            has_fast_vis=has_fast_vis_f, n_fast_out=n_fast_out_f, ho1=ho1_f, ho1_search=ho1_search_f,
+            es=es_f, hoe_cpu=hoe_f_cpu,
+        )
+        print("fixed_holdout after:", json.dumps(fixed_final))
+
+    save_meta = {
+        "t1": args.t1, "init": args.init, "data": args.data,
+        "records": ds.n, "t1_records": len(r1),
+        "holdout_before": base, "holdout": final,
+        "average": args.average, "steps": steps, "train_seconds": time.time() - t0,
+    }
+    if fixed_final is not None:
+        save_meta["fixed_holdout"] = fixed_final
+    if grad_norm_mean is not None:
+        save_meta["grad_norm_mean"] = grad_norm_mean
+        save_meta["grad_norm_max"] = grad_norm_max
+    save(save_meta)
+    final_summary = {"holdout": final, "records": ds.n, "t1_records": len(r1), "steps": steps}
+    if grad_norm_mean is not None:
+        final_summary["grad_norm_mean"] = round(grad_norm_mean, 6)
+        final_summary["grad_norm_max"] = round(grad_norm_max, 6)
+    print("final", json.dumps(final_summary))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", nargs="+", help="lattice-gen output dirs (their t1/ and t2/)")
     ap.add_argument("--t2-sub", default="t2", help="tier-2 records subdir(s), comma-separated: t2, t2m (rooted records with mean targets, lattice-gen --rooted-mean-too), t2b (back-filled from tier 1, lattice-gen --t2-backfill)")
     ap.add_argument("--t1", help="tier-1 steps net.pt to start from (default: random init)")
+    ap.add_argument("--t0", default="", help="arb24 tier-0 RosterT0Net weights (t0.pt); auto-discovered from dirname(--init)/t0.pt when --arb-roster is active")
+    ap.add_argument("--arb-roster", action="store_true", help="enable Arbitrary Units / 24-slot variable roster + T0 -> T1 -> T2 architecture and MSTA/MLA2/MLAE/MLRS loaders")
     ap.add_argument("--t1-arch", default="res:32x4")
     ap.add_argument("--arch", default="32x2", help="tier-2 CHANNELSxBLOCKS")
     ap.add_argument("--init", help="tier-2 weights to start from (t2.pt)")
@@ -4453,6 +7160,8 @@ def main():
         sys.exit(f"--bn-momentum must be finite and in (0, 1], got {args.bn_momentum}")
     if args.fixed_holdout_dir is not None and not os.path.isdir(args.fixed_holdout_dir):
         sys.exit(f"--fixed-holdout-dir does not exist or is not a directory: {args.fixed_holdout_dir}")
+    if args.arb_roster or args.t0:
+        args.lview = True
     if args.kid_move_gather and not args.lview:
         sys.exit("--kid-move-gather requires --lview")
     if args.energy_target in ("value", "boltz_ver_neg") and args.energy_tau <= 0.0:
@@ -4522,6 +7231,19 @@ def main():
         or lview_v2_of(args.init)
         or (args.average and any(lview_v2_of(os.path.join(d, "net.pt")) for d in args.average))
     )
+    arb_roster = bool(
+        args.arb_roster
+        or args.t0
+        or has_arb_roster(args.t1)
+        or has_arb_roster(args.init)
+        or (args.average and any(has_arb_roster(d) for d in args.average))
+    )
+    if arb_roster:
+        return _run_arb_roster_main(
+            args, dev, amp_mode, use_amp, amp_ctx, scaler, mem, _sl,
+            hex_planes, t1_rich_head, pos_tf, vhead_res, kid_move_gather, kid_adv,
+            t2_stage_weights, use_ow_ramp,
+        )
     if args.n_scalars is not None:
         n_scalars = int(args.n_scalars)
     else:
