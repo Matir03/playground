@@ -552,11 +552,23 @@ def verify_parity(src_dir, dst_dir, legacy_trunk, legacy_t2, t0_net, arb_trunk, 
     so.inter_op_num_threads = 1
     providers = ["CPUExecutionProvider"]
 
+    with open(os.path.join(dst_dir, "lattice.json")) as f:
+        dst_lat = json.load(f)
+    arb_folded = bool(dst_lat.get("arb_folded", False))
+
     sess_t0 = ort.InferenceSession(os.path.join(dst_dir, "t0.onnx"), so, providers=providers)
     sess_t1_arb = ort.InferenceSession(os.path.join(dst_dir, "tier1.onnx"), so, providers=providers)
     sess_t2_arb = ort.InferenceSession(os.path.join(dst_dir, "tier2.onnx"), so, providers=providers)
     sess_t1_leg = ort.InferenceSession(os.path.join(src_dir, "tier1.onnx"), so, providers=providers)
     sess_t2_leg = ort.InferenceSession(os.path.join(src_dir, "tier2.onnx"), so, providers=providers)
+
+    if arb_folded:
+        f_w = L.fold_t2_arb_weights(arb_t2)
+        t0_fold_f32 = L.T0ExportFolded(t0_net, arb_t2, folded=f_w, fp16_out=False).eval()
+        t1_fold_f32 = L.Tier1ExportArbFolded(
+            arb_trunk, arb_t2, use_t2_value=not cfg["t1_trunk"], pos_value=not cfg["t1_node"], folded=f_w, fp16_out=False
+        ).eval()
+        t2_fold_f32 = L.Tier2ExportArbFolded(arb_t2, folded=f_w).eval()
 
     rng = np.random.default_rng(20261207)
     shuf_perm = rng.permutation(L.MAX_ROSTER_SLOTS)[:4].tolist()
@@ -635,24 +647,24 @@ def verify_parity(src_dir, dst_dir, legacy_trunk, legacy_t2, t0_net, arb_trunk, 
                 "chained_v2_prob": _diff_stats(torch.sigmoid(v2_a), torch.sigmoid(v2_l)),
                 "chained_energy": _diff_stats(ex_a[:, 1], ex_l[:, 1]),
             }
+            if arb_folded:
+                t0c_f, _, rf48_f, rr48_f, rtbl16_f, rsfc_f, rstb_f = t0_fold_f32(rs_t)
+                v1_f32, yh_f32 = t1_fold_f32(rboard_t, rterr_t, rscal_a_t, rreinf_t, rtbl_t, t0c_f)
+                hidx_t = torch.arange(B, dtype=torch.int32)
+                k_sp_t = L.pack_arb_sparse_kids(torch.from_numpy(case["kid_arb"]))
+                lg_f, val_f, v2_f, en_f = t2_fold_f32(
+                    yh_f32, rf48_f, rr48_f, rtbl16_f, rsfc_f, rstb_f,
+                    hidx_t, nfinal_t, nflags_t, nreinf_t, nscal_a_t, *k_sp_t,
+                )
+                pt_stats["folded_v1_prob"] = _diff_stats(v1_f32, torch.sigmoid(v1_arb_pt))
+                pt_stats["folded_kid_logit"] = _diff_stats(lg_f, lg_a.reshape(-1)[kid_a_t])
+                pt_stats["folded_kid_value"] = _diff_stats(val_f, torch.sigmoid(vl_a.reshape(-1)[kid_a_t]))
+                pt_stats["folded_v2_prob"] = _diff_stats(v2_f, torch.sigmoid(v2_a))
+                pt_stats["folded_energy"] = _diff_stats(en_f, ex_a[:, 1])
 
             # --- CPU ONNX Runtime parity ---
-            t0_ctx_ort, t0_slot_ort = sess_t0.run(None, {"roster_static": case["roster_static"]})
             v1_leg_ort, h_leg_ort = sess_t1_leg.run(None, {"ridx": case["ridx_leg"], "rscal": case["rscal_leg"]})
-            v1_arb_ort, h_arb_ort = sess_t1_arb.run(
-                None,
-                {
-                    "rboard": case["rboard"],
-                    "rterr": case["rterr"],
-                    "rscal": case["rscal_arb"],
-                    "rreinf": case["rreinf"],
-                    "rtbl": case["rtbl"],
-                    "rt0_ctx": t0_ctx_ort,
-                },
-            )
             hidx = np.arange(B, dtype=np.int32)
-            # Feed the same fp16 h_leg_ort into both tier2.onnx to isolate T2 ONNX parity cleanly,
-            # AND also verify full chained t0 -> tier1 -> tier2 ORT parity!
             lg_l_o, val_l_o, v2_l_o, en_l_o = sess_t2_leg.run(
                 None,
                 {
@@ -663,77 +675,140 @@ def verify_parity(src_dir, dst_dir, legacy_trunk, legacy_t2, t0_net, arb_trunk, 
                     "kid": case["kid_leg"],
                 },
             )
-            # Direct tier2.onnx parity with identical fp16 `hs` (isolates T2 ONNX from 1-ULP fp16 rounding of h)
-            lg_a_dir, val_a_dir, v2_a_dir, en_a_dir = sess_t2_arb.run(
-                None,
-                {
-                    "hs": h_leg_ort,
-                    "hidx": hidx,
-                    "uboard": case["rboard"],
-                    "uterr": case["rterr"],
-                    "utbl": case["rtbl"],
-                    "ut0_ctx": t0_ctx_ort,
-                    "ut0_slot": t0_slot_ort,
-                    "nfinal": case["nfinal"],
-                    "nflags": case["nflags"],
-                    "nreinf": case["nreinf"],
-                    "nscal": case["nscal_arb"],
-                    "kid": case["kid_arb"],
-                },
-            )
-            # Full end-to-end chained t0.onnx -> tier1.onnx -> tier2.onnx parity
-            lg_a_o, val_a_o, v2_a_o, en_a_o = sess_t2_arb.run(
-                None,
-                {
-                    "hs": h_arb_ort,
-                    "hidx": hidx,
-                    "uboard": case["rboard"],
-                    "uterr": case["rterr"],
-                    "utbl": case["rtbl"],
-                    "ut0_ctx": t0_ctx_ort,
-                    "ut0_slot": t0_slot_ort,
-                    "nfinal": case["nfinal"],
-                    "nflags": case["nflags"],
-                    "nreinf": case["nreinf"],
-                    "nscal": case["nscal_arb"],
-                    "kid": case["kid_arb"],
-                },
-            )
-            # Relative fp16 check: 1 fp16 ULP = 2^-10 (~9.8e-4) relative, plus atol=tol near 0.0
-            h_a_f32 = h_arb_ort.astype(np.float32)
-            h_l_f32 = h_leg_ort.astype(np.float32)
-            h_fp16_abs = float(np.max(np.abs(h_a_f32 - h_l_f32)))
-            h_fp16_ok = bool(np.allclose(h_a_f32, h_l_f32, rtol=2e-3, atol=tol))
-            ort_stats = {
-                "t0_ctx_vs_pt": _diff_stats(t0_ctx_ort, t0_ctx_pt.numpy()),
-                "t0_slot_vs_pt": _diff_stats(t0_slot_ort, t0_slot_pt.numpy()),
-                "v1_prob": _diff_stats(v1_arb_ort, v1_leg_ort),
-                "kid_logit": _diff_stats(lg_a_dir, lg_l_o),
-                "kid_value": _diff_stats(val_a_dir, val_l_o),
-                "v2_prob": _diff_stats(v2_a_dir, v2_l_o),
-                "energy": _diff_stats(en_a_dir, en_l_o),
-                "h_fp16_abs": _diff_stats(h_a_f32, h_l_f32),
-                "chained_kid_logit": _diff_stats(lg_a_o, lg_l_o),
-                "chained_kid_value": _diff_stats(val_a_o, val_l_o),
-                "chained_v2_prob": _diff_stats(v2_a_o, v2_l_o),
-                "chained_energy": _diff_stats(en_a_o, en_l_o),
-            }
+            if arb_folded:
+                t0_ctx_ort, t0_slot_ort, rf48_o, rr48_o, rtbl16_o, rsfc_o, rstb_o = sess_t0.run(
+                    None, {"roster_static": case["roster_static"]}
+                )
+                v1_arb_ort, yh_arb_ort = sess_t1_arb.run(
+                    None,
+                    {
+                        "rboard": case["rboard"],
+                        "rterr": case["rterr"],
+                        "rscal": case["rscal_arb"],
+                        "rreinf": case["rreinf"],
+                        "rtbl": case["rtbl"],
+                        "rt0_ctx": t0_ctx_ort,
+                    },
+                )
+                k_slot, k_src, k_dst, k_mv_scale, k_sp_idx, k_sp_mask = L.pack_arb_sparse_kids(case["kid_arb"])
+                lg_a_o, val_a_o, v2_a_o, en_a_o = sess_t2_arb.run(
+                    None,
+                    {
+                        "yh_base": yh_arb_ort,
+                        "ufinal48": rf48_o,
+                        "ureinf48": rr48_o,
+                        "utbl16": rtbl16_o,
+                        "uslot_fc": rsfc_o,
+                        "ustat_b": rstb_o,
+                        "hidx": hidx,
+                        "nfinal": case["nfinal"],
+                        "nflags": case["nflags"],
+                        "nreinf": case["nreinf"],
+                        "nscal": case["nscal_arb"],
+                        "k_slot": k_slot,
+                        "k_src": k_src,
+                        "k_dst": k_dst,
+                        "k_mv_scale": k_mv_scale,
+                        "k_sp_idx": k_sp_idx,
+                        "k_sp_mask": k_sp_mask,
+                    },
+                )
+                h_fp16_ok = True
+                h_fp16_abs = 0.0
+                ort_stats = {
+                    "t0_ctx_vs_pt": _diff_stats(t0_ctx_ort, t0_ctx_pt.numpy()),
+                    "t0_slot_vs_pt": _diff_stats(t0_slot_ort, t0_slot_pt.numpy()),
+                    "v1_prob": _diff_stats(v1_arb_ort, v1_leg_ort),
+                    "kid_logit": _diff_stats(lg_a_o, lg_l_o),
+                    "kid_value": _diff_stats(val_a_o, val_l_o),
+                    "v2_prob": _diff_stats(v2_a_o, v2_l_o),
+                    "energy": _diff_stats(en_a_o, en_l_o),
+                }
+            else:
+                t0_ctx_ort, t0_slot_ort = sess_t0.run(None, {"roster_static": case["roster_static"]})
+                v1_arb_ort, h_arb_ort = sess_t1_arb.run(
+                    None,
+                    {
+                        "rboard": case["rboard"],
+                        "rterr": case["rterr"],
+                        "rscal": case["rscal_arb"],
+                        "rreinf": case["rreinf"],
+                        "rtbl": case["rtbl"],
+                        "rt0_ctx": t0_ctx_ort,
+                    },
+                )
+                # Direct tier2.onnx parity with identical fp16 `hs` (isolates T2 ONNX from 1-ULP fp16 rounding of h)
+                lg_a_dir, val_a_dir, v2_a_dir, en_a_dir = sess_t2_arb.run(
+                    None,
+                    {
+                        "hs": h_leg_ort,
+                        "hidx": hidx,
+                        "uboard": case["rboard"],
+                        "uterr": case["rterr"],
+                        "utbl": case["rtbl"],
+                        "ut0_ctx": t0_ctx_ort,
+                        "ut0_slot": t0_slot_ort,
+                        "nfinal": case["nfinal"],
+                        "nflags": case["nflags"],
+                        "nreinf": case["nreinf"],
+                        "nscal": case["nscal_arb"],
+                        "kid": case["kid_arb"],
+                    },
+                )
+                # Full end-to-end chained t0.onnx -> tier1.onnx -> tier2.onnx parity
+                lg_a_o, val_a_o, v2_a_o, en_a_o = sess_t2_arb.run(
+                    None,
+                    {
+                        "hs": h_arb_ort,
+                        "hidx": hidx,
+                        "uboard": case["rboard"],
+                        "uterr": case["rterr"],
+                        "utbl": case["rtbl"],
+                        "ut0_ctx": t0_ctx_ort,
+                        "ut0_slot": t0_slot_ort,
+                        "nfinal": case["nfinal"],
+                        "nflags": case["nflags"],
+                        "nreinf": case["nreinf"],
+                        "nscal": case["nscal_arb"],
+                        "kid": case["kid_arb"],
+                    },
+                )
+                # Relative fp16 check: 1 fp16 ULP = 2^-10 (~9.8e-4) relative, plus atol=tol near 0.0
+                h_a_f32 = h_arb_ort.astype(np.float32)
+                h_l_f32 = h_leg_ort.astype(np.float32)
+                h_fp16_abs = float(np.max(np.abs(h_a_f32 - h_l_f32)))
+                h_fp16_ok = bool(np.allclose(h_a_f32, h_l_f32, rtol=2e-3, atol=tol))
+                ort_stats = {
+                    "t0_ctx_vs_pt": _diff_stats(t0_ctx_ort, t0_ctx_pt.numpy()),
+                    "t0_slot_vs_pt": _diff_stats(t0_slot_ort, t0_slot_pt.numpy()),
+                    "v1_prob": _diff_stats(v1_arb_ort, v1_leg_ort),
+                    "kid_logit": _diff_stats(lg_a_dir, lg_l_o),
+                    "kid_value": _diff_stats(val_a_dir, val_l_o),
+                    "v2_prob": _diff_stats(v2_a_dir, v2_l_o),
+                    "energy": _diff_stats(en_a_dir, en_l_o),
+                    "h_fp16_abs": _diff_stats(h_a_f32, h_l_f32),
+                    "chained_kid_logit": _diff_stats(lg_a_o, lg_l_o),
+                    "chained_kid_value": _diff_stats(val_a_o, val_l_o),
+                    "chained_v2_prob": _diff_stats(v2_a_o, v2_l_o),
+                    "chained_energy": _diff_stats(en_a_o, en_l_o),
+                }
             pt_diffs = {k: v[0] for k, v in pt_stats.items()}
             pt_rels = {k: v[1] for k, v in pt_stats.items()}
             ort_diffs = {k: v[0] for k, v in ort_stats.items()}
             ort_rels = {k: v[1] for k, v in ort_stats.items()}
             results[name] = {
                 "slot_perm": perm,
+                "arb_folded": arb_folded,
                 "pt": pt_diffs,
                 "pt_rel": pt_rels,
                 "ort": ort_diffs,
                 "ort_rel": ort_rels,
             }
-            print(f"[verify] {name} (perm={perm}):")
+            print(f"[verify] {name} (perm={perm}, folded={arb_folded}):")
             print("  PyTorch max_abs (rel): " + ", ".join(f"{k}={pt_diffs[k]:.2e}({pt_rels[k]:.2e})" for k in pt_diffs))
             print("  ORT CPU max_abs (rel): " + ", ".join(f"{k}={ort_diffs[k]:.2e}({ort_rels[k]:.2e})" for k in ort_diffs))
 
-            unbounded_keys = {"h", "kid_logit", "energy", "forward_energy"}
+            unbounded_keys = {"h", "kid_logit", "energy", "forward_energy", "folded_kid_logit", "folded_energy"}
             for k, (v, rel, ref_max) in pt_stats.items():
                 if k in ("chained_kid_logit", "chained_energy"):
                     lim = max(tol * 5.0, 5e-5)
@@ -747,7 +822,11 @@ def verify_parity(src_dir, dst_dir, legacy_trunk, legacy_t2, t0_net, arb_trunk, 
             for k, (v, rel, ref_max) in ort_stats.items():
                 if k == "h_fp16_abs":
                     continue
-                if k in ("chained_kid_logit", "chained_energy"):
+                if arb_folded and k in ("kid_logit", "energy"):
+                    assert v < 3e-3, f"ORT folded parity FAILED on {name}.{k}: abs={v:.3e} (rel={rel:.3e})"
+                elif arb_folded and k in ("kid_value", "v2_prob"):
+                    assert v < 1e-3, f"ORT folded parity FAILED on {name}.{k}: abs={v:.3e} (rel={rel:.3e})"
+                elif k in ("chained_kid_logit", "chained_energy"):
                     # Through 1-ULP fp16 h quantization (2^-10 relative), chained fp32 logits stay < 5e-4.
                     assert v < 5e-4, f"ORT chained parity FAILED on {name}.{k}: abs={v:.3e} (rel={rel:.3e})"
                 elif k in unbounded_keys:

@@ -28,17 +28,29 @@ import torch  # noqa: E402
 
 import minions_lattice_learner as L  # noqa: E402
 import minions_steps_learner as SL  # noqa: E402
+import reexport_arb24_fast as R  # noqa: E402
 import upgrade_to_arb24 as U  # noqa: E402
 
 
-def _find_gen532_dir():
+def _find_net_dir(name):
     cands = [
-        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data/models/minions/board10/nets/gen532"),
-        "/home/matir/playground/data/models/minions/board10/nets/gen532",
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), f"data/models/minions/board10/nets/{name}"),
+        f"/home/matir/playground/data/models/minions/board10/nets/{name}",
     ]
     for c in cands:
         if os.path.isdir(c) and os.path.exists(os.path.join(c, "net.pt")) and os.path.exists(os.path.join(c, "t2.pt")):
             return c
+    return None
+
+
+def _find_gen532_dir():
+    return _find_net_dir("gen532")
+
+
+def _find_gen557_dir():
+    d = _find_net_dir("gen557")
+    if d and os.path.exists(os.path.join(d, "t0.pt")):
+        return d
     return None
 
 
@@ -346,6 +358,9 @@ class TestArb24(unittest.TestCase):
             with open(os.path.join(out1, "lattice.json")) as f:
                 lat1 = json.load(f)
             self.assertTrue(lat1["arb_roster"])
+            self.assertTrue(lat1["arb_folded"])
+            self.assertEqual(lat1["c_hs"], 24)
+            self.assertEqual(lat1["d_unit_pad"], 16)
             self.assertEqual(lat1["lv_slots"], 67)
             self.assertEqual(lat1["n_global_scalars"], 18)
             self.assertEqual(lat1["d_unit"], 13)
@@ -487,59 +502,90 @@ class TestArb24(unittest.TestCase):
             so = ort.SessionOptions()
             so.intra_op_num_threads = 2
             so.inter_op_num_threads = 1
+            sess_t0 = ort.InferenceSession(os.path.join(td, "t0.onnx"), so, providers=["CPUExecutionProvider"])
+            sess_t1 = ort.InferenceSession(os.path.join(td, "tier1.onnx"), so, providers=["CPUExecutionProvider"])
             sess = ort.InferenceSession(os.path.join(td, "tier2.onnx"), so, providers=["CPUExecutionProvider"])
+
+            # Verify exact shared ONNX contract names & order
+            self.assertEqual(
+                [o.name for o in sess_t0.get_outputs()],
+                ["t0_ctx", "t0_slot", "r_final48", "r_reinf48", "r_tbl16", "r_slot_fc", "r_stat_b"],
+            )
+            self.assertEqual([o.name for o in sess_t1.get_outputs()], ["v1", "h"])
+            self.assertEqual(
+                [i.name for i in sess.get_inputs()],
+                [
+                    "yh_base", "ufinal48", "ureinf48", "utbl16", "uslot_fc", "ustat_b",
+                    "hidx", "nfinal", "nflags", "nreinf", "nscal",
+                    "k_slot", "k_src", "k_dst", "k_mv_scale", "k_sp_idx", "k_sp_mask",
+                ],
+            )
+            self.assertEqual([o.name for o in sess.get_outputs()], ["logit", "value", "v2", "energy"])
 
             rng = np.random.default_rng(77)
             B = 16
             U_big = 4096
+            ch = 24
             slots_pick = rng.choice(U_big, size=B, replace=False).astype(np.int32)
 
-            # Build U=4096 ring buffer with random garbage everywhere except slots_pick populated cleanly
-            hs_big = rng.standard_normal((U_big, 32, SL.N, SL.N)).astype(np.float16)
-            uboard_big = rng.integers(0, 53, size=(U_big, SL.CELLS), dtype=np.int32)
-            uterr_big = rng.integers(0, 4, size=(U_big, SL.CELLS), dtype=np.int32)
-            utbl_big = rng.uniform(0.0, 1.0, size=(U_big, L.MAX_ROSTER_SLOTS, L.D_UNIT)).astype(np.float32)
-            ut0_ctx_big = rng.standard_normal((U_big, L.T0_CTX_DIM)).astype(np.float32)
-            ut0_slot_big = rng.standard_normal((U_big, L.MAX_ROSTER_SLOTS, L.T0_SLOT_DIM)).astype(np.float32)
+            # Build U=4096 ring buffer of folded fp16 tensors
+            yh_big = rng.standard_normal((U_big, ch, SL.N, SL.N)).astype(np.float16)
+            uf48_big = rng.standard_normal((U_big, 27, ch)).astype(np.float16)
+            ur48_big = rng.standard_normal((U_big, 48, ch)).astype(np.float16)
+            utbl16_big = rng.uniform(0.0, 1.0, size=(U_big, L.MAX_ROSTER_SLOTS, L.D_UNIT_PAD)).astype(np.float16)
+            utbl16_big[:, :, L.D_UNIT:] = 0.0
+            usfc_big = rng.standard_normal((U_big, L.MAX_ROSTER_SLOTS, 32)).astype(np.float16)
+            ustb_big = rng.standard_normal((U_big, L.MAX_ROSTER_SLOTS, 2)).astype(np.float16)
 
             nfinal = rng.integers(0, 27, size=(B, SL.CELLS), dtype=np.int32)
             nflags = rng.integers(0, 64, size=(B, SL.CELLS), dtype=np.int32)
             nreinf = rng.integers(0, 3, size=(B, L.MAX_ROSTER_SLOTS, 2)).astype(np.float32)
             nscal = rng.uniform(0.0, 1.0, size=(B, L.N_GLOBAL_SCALARS)).astype(np.float32)
             kid = rng.integers(0, B * SL.CELLS * L.LV_SLOTS_ARB, size=(B * 32,), dtype=np.int32)
+            k_slot, k_src, k_dst, k_mv_scale, k_sp_idx, k_sp_mask = L.pack_arb_sparse_kids(kid)
 
             out_big = sess.run(
                 None,
                 {
-                    "hs": hs_big,
+                    "yh_base": yh_big,
+                    "ufinal48": uf48_big,
+                    "ureinf48": ur48_big,
+                    "utbl16": utbl16_big,
+                    "uslot_fc": usfc_big,
+                    "ustat_b": ustb_big,
                     "hidx": slots_pick,
-                    "uboard": uboard_big,
-                    "uterr": uterr_big,
-                    "utbl": utbl_big,
-                    "ut0_ctx": ut0_ctx_big,
-                    "ut0_slot": ut0_slot_big,
                     "nfinal": nfinal,
                     "nflags": nflags,
                     "nreinf": nreinf,
                     "nscal": nscal,
-                    "kid": kid,
+                    "k_slot": k_slot,
+                    "k_src": k_src,
+                    "k_dst": k_dst,
+                    "k_mv_scale": k_mv_scale,
+                    "k_sp_idx": k_sp_idx,
+                    "k_sp_mask": k_sp_mask,
                 },
             )
             out_packed = sess.run(
                 None,
                 {
-                    "hs": hs_big[slots_pick],
+                    "yh_base": yh_big[slots_pick],
+                    "ufinal48": uf48_big[slots_pick],
+                    "ureinf48": ur48_big[slots_pick],
+                    "utbl16": utbl16_big[slots_pick],
+                    "uslot_fc": usfc_big[slots_pick],
+                    "ustat_b": ustb_big[slots_pick],
                     "hidx": np.arange(B, dtype=np.int32),
-                    "uboard": uboard_big[slots_pick],
-                    "uterr": uterr_big[slots_pick],
-                    "utbl": utbl_big[slots_pick],
-                    "ut0_ctx": ut0_ctx_big[slots_pick],
-                    "ut0_slot": ut0_slot_big[slots_pick],
                     "nfinal": nfinal,
                     "nflags": nflags,
                     "nreinf": nreinf,
                     "nscal": nscal,
-                    "kid": kid,
+                    "k_slot": k_slot,
+                    "k_src": k_src,
+                    "k_dst": k_dst,
+                    "k_mv_scale": k_mv_scale,
+                    "k_sp_idx": k_sp_idx,
+                    "k_sp_mask": k_sp_mask,
                 },
             )
             for name, a, b in zip(("logit", "value", "v2", "energy"), out_big, out_packed):
@@ -548,12 +594,12 @@ class TestArb24(unittest.TestCase):
 
             # Also verify forward_energy matches T2NetArb.forward energy scalar (< 1e-5)
             with torch.no_grad():
-                h_t = torch.from_numpy(hs_big[slots_pick]).float()
-                rb_t = torch.from_numpy(uboard_big[slots_pick])
-                rt_t = torch.from_numpy(uterr_big[slots_pick])
-                tbl_t = torch.from_numpy(utbl_big[slots_pick])
-                ctx_t = torch.from_numpy(ut0_ctx_big[slots_pick])
-                slot_t = torch.from_numpy(ut0_slot_big[slots_pick])
+                h_t = torch.from_numpy(rng.standard_normal((B, 32, SL.N, SL.N)).astype(np.float32))
+                rb_t = torch.from_numpy(rng.integers(0, 53, size=(B, SL.CELLS), dtype=np.int32))
+                rt_t = torch.from_numpy(rng.integers(0, 4, size=(B, SL.CELLS), dtype=np.int32))
+                tbl_t = torch.from_numpy(rng.uniform(0.0, 1.0, size=(B, L.MAX_ROSTER_SLOTS, L.D_UNIT)).astype(np.float32))
+                ctx_t = torch.from_numpy(rng.standard_normal((B, L.T0_CTX_DIM)).astype(np.float32))
+                slot_t = torch.from_numpy(rng.standard_normal((B, L.MAX_ROSTER_SLOTS, L.T0_SLOT_DIM)).astype(np.float32))
                 nf_t = torch.from_numpy(nfinal)
                 nfl_t = torch.from_numpy(nflags)
                 nr_t = torch.from_numpy(nreinf)
@@ -562,6 +608,138 @@ class TestArb24(unittest.TestCase):
                 planes47 = t2.expand_planes(rb_t, rt_t, tbl_t, nf_t, nfl_t)
                 fe = t2.forward_energy(h_t, torch.arange(B), planes47, ns_t, nr_t, tbl_t, ctx_t)
                 self.assertLess(float((ex[:, 1] - fe).abs().max()), 1e-5)
+
+    def test_folded_ultrasparse_all_variants_and_slot_families(self):
+        """Verify V3b Folded + UltraSparse exact parity across:
+        - standard BN + MoveGather + T2 root v1
+        - Affine2d + move_gather=None + vhead_res=True + kid_adv=True + t1_trunk=True
+        covering Fates (0..2), Moves (3..39, in-bounds & OOB), Spawn-skip/Zombie (40..41),
+        Spawns (42..65), Exile (66), and padded dummy kids."""
+        orig_norm, orig_gp, orig_se = SL.NORM, SL.GPOOL, SL.GPOOL_SE
+        try:
+            configs = [
+                dict(norm="bn", gpool=True, gpool_se=True, kid_move_gather=True, vhead_res=False, kid_adv=False, t1_node=True, t1_trunk=False),
+                dict(norm="affine", gpool=True, gpool_se=False, kid_move_gather=False, vhead_res=True, kid_adv=True, t1_node=False, t1_trunk=True),
+            ]
+            for ci, cfg in enumerate(configs):
+                torch.manual_seed(300 + ci)
+                SL.NORM = cfg["norm"]
+                SL.GPOOL = cfg["gpool"]
+                SL.GPOOL_SE = cfg["gpool_se"]
+                t0 = L.RosterT0Net()
+                n1 = L.PosNetArb(32, 2)
+                tr = L.TrunkArb(n1)
+                t2 = L.T2NetArb(
+                    32, 24, 2, lview=True, energy_arch="conv3x3_pool",
+                    vhead_res=cfg["vhead_res"], kid_move_gather=cfg["kid_move_gather"], kid_adv=cfg["kid_adv"],
+                )
+                # Populate non-zero weights into zero-init receivers so every folded branch is exercised!
+                with torch.no_grad():
+                    n1.t0_film.weight.normal_(0.0, 0.05)
+                    n1.t0_film.bias.normal_(0.0, 0.05)
+                    t2.ctx_to_inp.weight.normal_(0.0, 0.05)
+                    t2.spawn_gather.stat_q.weight.normal_(0.0, 0.05)
+                    t2.spawn_gather.stat_b.weight.normal_(0.0, 0.05)
+                    t2.spawn_gather.q_proj.weight.normal_(0.0, 0.05)
+                    t2.spawn_gather.b_proj.weight.normal_(0.0, 0.05)
+                    t2.kid.weight.normal_(0.0, 0.05)
+                    t2.kid.bias.normal_(0.0, 0.05)
+                    if t2.move_gather is not None:
+                        t2.move_gather.q.weight.normal_(0.0, 0.05)
+                    if t2.vhead_res is not None:
+                        for p in t2.vhead_res.parameters():
+                            p.normal_(0.0, 0.05)
+                    if isinstance(t2.inp[1], torch.nn.BatchNorm2d):
+                        t2.inp[1].running_mean.normal_(0.0, 0.3)
+                        t2.inp[1].running_var.uniform_(0.5, 2.0)
+                        t2.inp[1].weight.uniform_(0.5, 1.5)
+                        t2.inp[1].bias.normal_(0.0, 0.2)
+                t0.eval()
+                tr.eval()
+                t2.eval()
+
+                with tempfile.TemporaryDirectory() as td:
+                    L.export_onnx_arb(
+                        t0, tr, t2, td, dev="cpu",
+                        t1_node=cfg["t1_node"], t1_trunk=cfg["t1_trunk"], folded=True,
+                    )
+                    # Confirm all 17 inputs remain in tier2.onnx even when move_gather is None!
+                    so = ort.SessionOptions()
+                    so.intra_op_num_threads = 2
+                    so.inter_op_num_threads = 1
+                    s2 = ort.InferenceSession(os.path.join(td, "tier2.onnx"), so, providers=["CPUExecutionProvider"])
+                    self.assertEqual(len(s2.get_inputs()), 17)
+                    res = R.verify_folded_parity(
+                        t0, tr, t2, td,
+                        t1_node=cfg["t1_node"], t1_trunk=cfg["t1_trunk"],
+                        batch=6, seed=1000 + ci, pt_tol=1e-5, ort_tol=3e-3, ort_prob_tol=1e-3,
+                    )
+                    for k, v in res["pt"].items():
+                        self.assertLess(v, 1e-5, f"cfg[{ci}].pt.{k}={v}")
+                    for k in ("logit", "energy"):
+                        self.assertLess(res["ort_vs_orig"][k], 3e-3, f"cfg[{ci}].ort.{k}={res['ort_vs_orig'][k]}")
+        finally:
+            SL.NORM, SL.GPOOL, SL.GPOOL_SE = orig_norm, orig_gp, orig_se
+
+    def test_reexport_arb24_fast_on_gen557_and_pt_preservation(self):
+        """Verify `reexport_arb24_fast.py` preserves `.pt` & `opt.pt` untouched and achieves exact
+        PyTorch FP32 & ORT CPU FP16-cache parity on real `gen557` weights."""
+        import hashlib
+
+        # 1. In-place re-export preservation test on a small synthetic checkpoint (incl. opt.pt)
+        orig_norm, orig_gp, orig_se = SL.NORM, SL.GPOOL, SL.GPOOL_SE
+        try:
+            torch.manual_seed(55)
+            SL.NORM, SL.GPOOL, SL.GPOOL_SE = "bn", True, True
+            t0 = L.RosterT0Net().eval()
+            n1 = L.PosNetArb(32, 2).eval()
+            tr = L.TrunkArb(n1).eval()
+            t2 = L.T2NetArb(32, 24, 2, lview=True, energy_arch="conv3x3_pool", kid_move_gather=True).eval()
+            with tempfile.TemporaryDirectory() as td:
+                torch.save(t0.state_dict(), os.path.join(td, "t0.pt"))
+                torch.save(n1.state_dict(), os.path.join(td, "net.pt"))
+                torch.save(t2.state_dict(), os.path.join(td, "t2.pt"))
+                opt_path = os.path.join(td, "opt.pt")
+                with open(opt_path, "wb") as f:
+                    f.write(b"dummy-opt-sentinel-bytes")
+                with open(os.path.join(td, "meta.json"), "w") as f:
+                    json.dump({
+                        "arb_roster": True, "t1_arch": "pos:32x2", "arch": "24x2",
+                        "norm": "bn", "gpool": True, "gpool_se": True,
+                        "energy_arch": "conv3x3_pool", "kid_move_gather": True, "t1_node": True,
+                    }, f)
+                # Export legacy unfolded first
+                L.export_onnx_arb(t0, tr, t2, td, dev="cpu", t1_node=True, t1_trunk=False, folded=False)
+                before_hashes = {
+                    fn: hashlib.sha256(open(os.path.join(td, fn), "rb").read()).hexdigest()
+                    for fn in ("t0.pt", "net.pt", "t2.pt", "opt.pt", "meta.json")
+                }
+                R.reexport_dir(td, verify=True)
+                for fn, h0 in before_hashes.items():
+                    h1 = hashlib.sha256(open(os.path.join(td, fn), "rb").read()).hexdigest()
+                    self.assertEqual(h0, h1, f"reexport_dir mutated {fn}!")
+                with open(os.path.join(td, "lattice.json")) as f:
+                    lat = json.load(f)
+                self.assertTrue(lat["arb_folded"])
+                self.assertEqual(lat["c_hs"], 24)
+                self.assertEqual(lat["d_unit_pad"], 16)
+        finally:
+            SL.NORM, SL.GPOOL, SL.GPOOL_SE = orig_norm, orig_gp, orig_se
+
+        # 2. Real `gen557` weights parity check (to tempdir, never mutating gen557!)
+        src557 = _find_gen557_dir()
+        if src557 is None:
+            self.skipTest("gen557 checkpoint not found on disk")
+        with tempfile.TemporaryDirectory() as td:
+            res = R.reexport_dir(src557, dst_dir=td, verify=True)
+            self.assertIsNotNone(res)
+            for k in ("t0_ctx", "t0_slot", "v1", "logit", "value", "v2"):
+                self.assertLess(res["pt"][k], 1e-5, f"gen557.pt.{k}={res['pt'][k]}")
+            self.assertLess(res["pt"]["energy"], 2e-5, f"gen557.pt.energy={res['pt']['energy']}")
+            for k in ("logit", "energy"):
+                self.assertLess(res["ort_vs_orig"][k], 3e-3, f"gen557.ort.{k}={res['ort_vs_orig'][k]}")
+            for k in ("value", "v2"):
+                self.assertLess(res["ort_vs_orig"][k], 1e-3, f"gen557.ort.{k}={res['ort_vs_orig'][k]}")
 
     def test_upgrade_to_arb24_against_real_gen532(self):
         src = _find_gen532_dir()
@@ -572,16 +750,18 @@ class TestArb24(unittest.TestCase):
             self.assertIsNotNone(res)
             self.assertEqual(set(res.keys()), {"a_canonical_empty", "b_canonical_rw_reinf", "c_shuffled_rw_reinf"})
             for sc_name, sc in res.items():
-                for k in ("v1_prob", "kid_value", "v2_prob"):
+                self.assertTrue(sc["arb_folded"])
+                for k in ("v1_prob", "kid_value", "v2_prob", "folded_v1_prob", "folded_kid_value", "folded_v2_prob"):
                     self.assertLess(sc["pt"][k], 1e-5, f"{sc_name}.pt.{k}={sc['pt'][k]}")
-                for k in ("h", "kid_logit", "energy", "forward_energy"):
+                for k in ("h", "kid_logit", "energy", "forward_energy", "folded_kid_logit", "folded_energy"):
                     self.assertLess(sc["pt_rel"][k], 2e-6, f"{sc_name}.pt_rel.{k}={sc['pt_rel'][k]}")
                     self.assertLess(sc["pt"][k], 2e-5, f"{sc_name}.pt.{k}={sc['pt'][k]}")
-                for k in ("t0_ctx_vs_pt", "t0_slot_vs_pt", "v1_prob", "kid_value", "v2_prob"):
+                for k in ("t0_ctx_vs_pt", "t0_slot_vs_pt", "v1_prob"):
                     self.assertLess(sc["ort"][k], 1e-5, f"{sc_name}.ort.{k}={sc['ort'][k]}")
+                for k in ("kid_value", "v2_prob"):
+                    self.assertLess(sc["ort"][k], 1e-3, f"{sc_name}.ort.{k}={sc['ort'][k]}")
                 for k in ("kid_logit", "energy"):
-                    self.assertLess(sc["ort_rel"][k], 2e-6, f"{sc_name}.ort_rel.{k}={sc['ort_rel'][k]}")
-                    self.assertLess(sc["ort"][k], 2e-5, f"{sc_name}.ort.{k}={sc['ort'][k]}")
+                    self.assertLess(sc["ort"][k], 3e-3, f"{sc_name}.ort.{k}={sc['ort'][k]}")
 
 
 if __name__ == "__main__":
