@@ -3954,24 +3954,6 @@ where
     Ok((s1, s2))
 }
 
-/// Deserialize `rem1` tier-1 sessions and `rem2` tier-2 sessions in parallel via `thread_scope`
-/// after the first session of each tier has already populated its TensorRT engine cache on disk.
-/// Bounded to `max_threads` concurrent workers so peak host/GPU memory stays controlled.
-fn deserialize_sessions_parallel<T, F1, F2>(
-    rem1: usize,
-    mk1: &F1,
-    rem2: usize,
-    mk2: &F2,
-    max_threads: usize,
-) -> Result<(Vec<T>, Vec<T>)>
-where
-    T: Send,
-    F1: Fn() -> Result<T> + Sync,
-    F2: Fn() -> Result<T> + Sync,
-{
-    deserialize_indexed_parallel(rem1, &|_| mk1(), rem2, &|_| mk2(), max_threads)
-}
-
 impl Graphs {
     /// Build a standalone runner's CUDA graphs (1-runner convenience wrapper).
     #[cfg(test)]
@@ -4143,34 +4125,27 @@ impl Graphs {
             ensure_tier2_folded_matches(&sess, arb_roster, arb_folded)?;
             Ok(sess)
         };
-        let (s1_list, s2_list) = if static_trt {
-            let all_warm = caches_warm
-                || (b1.iter().all(|&b| trt_cache_has_engine(&t1_cache_path(b)))
-                    && b2.iter().all(|&b| trt_cache_has_engine(&t2_cache_path(b))));
-            if all_warm {
-                deserialize_indexed_parallel(
-                    b1.len(),
-                    &mk1_idx,
-                    b2.len(),
-                    &mk2_idx,
-                    trt_load_threads(),
-                )?
-            } else {
-                // Build cold static engines sequentially so only one TRT compilation runs at a
-                // time and each bucket warms the shared `<nets>/trt_timing_cache` for the next.
-                let mut s1 = Vec::with_capacity(b1.len());
-                for i in 0..b1.len() {
-                    s1.push(mk1_idx(i)?);
-                }
-                let mut s2 = Vec::with_capacity(b2.len());
-                for i in 0..b2.len() {
-                    s2.push(mk2_idx(i)?);
-                }
-                (s1, s2)
+        let static_cold = static_trt
+            && !caches_warm
+            && !(b1.iter().all(|&b| trt_cache_has_engine(&t1_cache_path(b)))
+                && b2.iter().all(|&b| trt_cache_has_engine(&t2_cache_path(b))));
+        let (s1_list, s2_list) = if static_cold {
+            // Build cold static engines sequentially so only one TRT compilation runs at a
+            // time and each bucket warms the shared `<nets>/trt_timing_cache` for the next.
+            let mut s1 = Vec::with_capacity(b1.len());
+            for i in 0..b1.len() {
+                s1.push(mk1_idx(i)?);
             }
+            let mut s2 = Vec::with_capacity(b2.len());
+            for i in 0..b2.len() {
+                s2.push(mk2_idx(i)?);
+            }
+            (s1, s2)
         } else {
-            // Dynamic mode: populate the tier-1 and tier-2 TRT caches sequentially first so cold
-            // builds never race on `tier*_cg*.trt_cache` or compile two engines concurrently.
+            // Deserialize/build the first session of each tier serially before parallel workers run:
+            // - In dynamic mode, this warms `tier*_cg*.trt_cache` once without racing.
+            // - In warm static mode (and on any fresh process), this guarantees ORT registers its
+            //   global `"trt.plugins"` domain once on a single thread before parallel workers run.
             let first1 = (!b1.is_empty()).then(|| mk1_idx(0)).transpose()?;
             let first2 = (!b2.is_empty()).then(|| mk2_idx(0)).transpose()?;
             let rem1 = b1.len().saturating_sub(1);
@@ -10818,13 +10793,13 @@ mod tests {
     }
 
     #[test]
-    fn deserialize_sessions_parallel_preserves_counts_parallelism_and_errors() {
+    fn deserialize_indexed_parallel_preserves_counts_parallelism_and_errors() {
         // 1. Empty inputs return empty vectors immediately.
         let (e1, e2) =
-            deserialize_sessions_parallel(0, &|| Ok::<usize, Error>(1), 0, &|| Ok(2), 4).unwrap();
+            deserialize_indexed_parallel(0, &|_| Ok::<usize, Error>(1), 0, &|_| Ok(2), 4).unwrap();
         assert!(e1.is_empty() && e2.is_empty());
 
-        // 2. Parallel execution with bounded concurrency and exact output counts.
+        // 2. Parallel execution with bounded concurrency and exact output counts/order.
         let c1 = AtomicUsize::new(0);
         let c2 = AtomicUsize::new(0);
         let active = AtomicUsize::new(0);
@@ -10840,53 +10815,53 @@ mod tests {
                 }
             }
         };
-        let (s1, s2) = deserialize_sessions_parallel(
+        let (s1, s2) = deserialize_indexed_parallel(
             4,
-            &|| {
+            &|idx| {
                 enter();
                 let id = c1.fetch_add(1, SeqCst);
                 if id < 4 {
                     bar.wait();
                 }
                 active.fetch_sub(1, SeqCst);
-                Ok(id)
+                Ok(idx)
             },
             6,
-            &|| {
+            &|idx| {
                 enter();
-                let id = c2.fetch_add(1, SeqCst);
+                let _ = c2.fetch_add(1, SeqCst);
                 sleep(Duration::from_millis(1));
                 active.fetch_sub(1, SeqCst);
-                Ok(100 + id)
+                Ok(100 + idx)
             },
             4,
         )
         .unwrap();
-        assert_eq!(s1.len(), 4);
-        assert_eq!(s2.len(), 6);
+        assert_eq!(s1, vec![0, 1, 2, 3]);
+        assert_eq!(s2, vec![100, 101, 102, 103, 104, 105]);
         assert_eq!(peak.load(SeqCst), 4, "must run up to max_threads concurrently");
-        assert!(s2.iter().all(|&v| v >= 100));
 
         // 3. Single-threaded mode (`max_threads = 1`) works identically.
         let (o1, o2) =
-            deserialize_sessions_parallel(2, &|| Ok::<usize, Error>(7), 3, &|| Ok(9), 1).unwrap();
-        assert_eq!(o1, vec![7, 7]);
-        assert_eq!(o2, vec![9, 9, 9]);
+            deserialize_indexed_parallel(2, &|i| Ok::<usize, Error>(7 + i), 3, &|j| Ok(9 + j), 1)
+                .unwrap();
+        assert_eq!(o1, vec![7, 8]);
+        assert_eq!(o2, vec![9, 10, 11]);
 
         // 4. Errors from either mk1 or mk2 propagate cleanly.
-        let err1 = deserialize_sessions_parallel(
+        let err1 = deserialize_indexed_parallel(
             3,
-            &|| Err::<usize, Error>(anyhow!("mk1 boom")),
+            &|_| Err::<usize, Error>(anyhow!("mk1 boom")),
             2,
-            &|| Ok(1),
+            &|_| Ok(1),
             4,
         );
         assert!(err1.is_err());
-        let err2 = deserialize_sessions_parallel(
+        let err2 = deserialize_indexed_parallel(
             2,
-            &|| Ok::<usize, Error>(1),
+            &|_| Ok::<usize, Error>(1),
             3,
-            &|| Err(anyhow!("mk2 boom")),
+            &|_| Err(anyhow!("mk2 boom")),
             4,
         );
         assert!(err2.is_err());
