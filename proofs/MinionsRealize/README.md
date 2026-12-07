@@ -1,19 +1,28 @@
 # MinionsRealize
 
-Lean 4 (Mathlib) proofs about the correctness of the Minions turn-legality algorithms in
-`crates/games/minions/src` (`steps.rs`, `legal.rs`). Build: `lake build` (no `sorry`, no axioms).
+Lean 4 (Mathlib) formal proofs of the correctness and soundness of the Minions turn-legality, DP, combat-split,
+and self-play convergence algorithms in `crates/games/minions/src` (`legal.rs`, `steps.rs`, `steps/plan.rs`,
+`latgen.rs`), updated for the **`allow_exile` / `Exile` (`MOVE_EXILE`) zero-SAT deterministic solver**.
 
-**Status: closed (2026-11-17).** The algorithms are proved correct on their abstract models. The correspondence
-between the Rust code and these models is deliberately not formalized; the Rust side is checked empirically instead
-(census against the exact SAT solver, `STEPS_INC_VERIFY`, `LATTICE_CHECK_STATS`).
+Build: `cd proofs/MinionsRealize && lake build` (**zero `sorry`s, zero custom `axiom`s**).
 
-| File | What it proves |
+## Modeling Scope & Boundaries
+
+The algorithms are proved correct on their abstract and concrete operational board models. The low-level bitboard /
+Rust-code correspondence to these models is deliberately not formalized; the Rust side is checked empirically
+against the exact SAT oracle (`legal_census`, `STEPS_INC_VERIFY`, `LATTICE_CHECK_STATS`, and unit tests).
+
+## Modules & Main Proved Theorems
+
+| File | What it formalizes and proves |
 |---|---|
-| `Model.lean` | The attack phase of a complete declaration as an abstract instance (units, targets, damage, moves). |
-| `MovesFirst.lean` | Playing a possible move never loses a realization, so a realizer may make every move first. |
-| `Groups.lean` | Every realization can be rearranged so that each target falls to one group of attacks (`reach_iff_nreach`). |
-| `DP.lean` | The `dp_realize` search (moves, then a minimal attacker group per target, memoized) is complete (`realizable_iff_dpReach`). |
-| `Greedy.lean` | The greedy sequential realizer is incomplete (a three-unit counterexample). |
-| `HallBound.lean` | The relaxed Hall (deficiency) rejection never rejects a realizable declaration (`hall_bound`; necromancer kills excepted). |
-| `Contract.lean` | The three-verdict contract (accept only realizable, reject only unrealizable, unknown decides nothing) and that certificate-checked accepts satisfy it. |
-| `Legal.lean` | `legal::decide` on lattice nodes: every rejection is sound under the `Run` relaxation (layering fixpoint, closed hexes, slot and cover bounds, implied removals, relaxed assignment), and its running time is polynomial, at most K (N+1)^5 steps on N hexes (`decideCost_le`). |
+| `Model.lean` | Complete-declaration attack-phase model extended with `DestCommit` (`open_`, `at_`, `exiled`), `canExileUnit`, `allowExile : Bool`, friendly `isNecro`, `exile : U → Bool` (`MOVE_EXILE`), `Act.exile`, `NoCombatExiles`, and `not_realizable_of_illegal_exile` (backwards-compatible with `allowExile = false`). |
+| `MovesFirst.lean` | Playing a possible move never loses a realization (`reach_after_move`), and playing a pure non-combat exile (`exile u = true`, zero target damage) up front never loses a realization (`reach_after_noncombat_exile`, justifying `dp_realize_log_bounded`'s up-front `noncombat_exiles` pass). |
+| `Groups.lean` | Group execution is unconditionally sound (`reach_of_nreach`), and under `NoCombatExiles` (`combat_exiles = 0`, including `allowExile = false` and pure non-combat exiles) every realization rearranges into moves, exiles, and killing groups (`reach_iff_nreach`). |
+| `DP.lean` | (1) Soundness & completeness of `dp_realize` when `combat_exiles = 0` (`realizable_iff_dpReach`, `realizable_iff_dpReach_noExile`). (2) Concrete hex-board `ExileBoard` macro-expansion soundness (`exileReach_of_dpExileReach`: single-state macro preconditions for greedy `close`, non-exile attacks, early exiles, atomic origin `Attack -> Exile`, and atomic relay `Move -> Attack -> Exile` expand into enabled `ExileAct` sequences whose net state matches the macro update). (3) Exact B2 counterexample (`b2_can_prove_impossible_requires_zero_combat_exiles`) proving greedy `close()` blocks a legal combat-exile relay, so `can_prove_impossible` MUST require `combat_exiles == 0`. |
+| `Greedy.lean` | The greedy sequential realizer (`realize_sequential`) is incomplete (`greedy_incomplete`: 3-unit, 2-target counterexample). |
+| `HallBound.lean` | The relaxed Hall (deficiency) damage bound holds for every realizable non-necromancer-win declaration under both `allowExile = false` and `allowExile = true` (`hall_bound`, `hall_mono`). |
+| `Contract.lean` | Three-verdict legality contract (`Check.Sound`): replay-checked certificates (`certCheck_sound`), illegal-exile rejection (`exileCheck_sound`), Hall rejection (`hallCheck_sound`), guarded rejection (`Check.Sound.guardReject`, modeling `can_prove_impossible = (combat_exiles == 0)` and `plan::complete` incompleteness), cascading (`Check.Sound.orElse`, `cheap_sound`), and why collapsing `unknown` to `reject` breaks soundness (`collapse_not_sound`). |
+| `Legal.lean` | Operational-trace soundness & polynomial complexity of the zero-SAT exile solver (`legal.rs`) under both `allowExile = false`/`true` and normal/`win_only` necromancer-win branches: concrete operational turn semantics (`TurnState`/`TurnAct`/`TraceOK`/`TraceFeasible`), computable step-by-step operational replayer (`replayStep`/`replaySteps`/`replayTurn`, `replayTurn_eq_true_iff`, `replayTurn_sound`), trace-level exile-append safety (`append_exile_preserves_valid`), committed stayers + committed swap cycles (`committedStay_always_occupied`, `committedStay_never_exilable_occupied`, `committedStay_occupant_dest_or_orig`), `stay_h` exclusivity (`stay_nonexilable_never_vacates`, `stay_h_exclusive`), relay hard ordering edge `t_mr < t_ar < t_er < t_mp` (`relay_hard_order`), **explicit operational-trace bridges (`run_of_trace`, `blockerAssign_of_run`, `blockerAssign_of_trace`)**, exile-aware `layers_in` (`mem_lfp`, `trace_infeasible_of_unlayered`, `trace_win_infeasible_of_unlayered`), faithful `occ_view_in` with `Open`/`Exiled` seeding, committed-stayer exclusion, simultaneous swap rotations, and `fin_of` exclusion (`occLfp_sound` proved directly from trace timestamps with no external `hL`, `committed_stayer_not_in_occLfp`, `trace_infeasible_of_occTarget`, `trace_infeasible_of_occMover`, `trace_win_infeasible_of_occ`), `deficiency_in` with `committedStay`-tightened `slot` and occupancy-tightened `occSlot` (`cover_bound`, `occ_cover_bound`, `hall_bound`, `occ_hall_bound`, `trace_infeasible_of_occ_cover`, `trace_infeasible_of_occ_hall`), `ordered` hard/soft cycle impossibility (`no_hard_cycle`) instantiated on trace timestamps with concrete `commBlk` (`trace_infeasible_of_no_blockerAssign`, `win_disproved_sound`), `push_target` dominance & free-hex dedup using `Geo.dmg_uniform` (`ex_dom_sound`, `free_hex_dedup_sound`), `trace_infeasible_of_no_assign`, and updated polynomial time bound (`decideCost_le`, `O(N^5) = O(n^10)`). |
+| `CombatSplit.lean` | Splitting `Moves` into combat-relevant vs non-combat-relevant units (`null_completion_of_realizable`, `extend_noncombat_realizable`, `partial_noncombat_null_safe`). |
+| `Convergence.lean` | Discounted & finite-horizon minimax Bellman contraction, factored lattice stage bounds, PUCT exploration floor & starvation trap, Boltzmann-Q ergodicity, off-policy outcome pollution, and Section 8 alignment with the `decided_turn_ok` / `is_decided_turn` dual Q gate (`decidedTurnOk_iff`, `dualQGate_strictly_conservative` with strict separation witnesses against both single gates, `dualQGate_blocks_even_board`, `dualQGate_blocks_close_match`, `dualQGate_one_pt_iff`, and `decided_rooted_prob_preserves_zero_avoidance` / `decided_rooted_prob_010_zero_avoidance` instantiating Section 6's `avoidance_prob_le_exp` given a trajectory hit floor `(p_rooted * ρ)^L ≤ p`). |

@@ -1,12 +1,13 @@
 import MinionsRealize.Model
 
 /-!
-# The cheap illegality check is sound: the Hall (deficiency) bound
+# The cheap illegality check is sound: the Hall (deficiency) bound (with `allow_exile`)
 
 `relaxed_feasible` (steps.rs) rejects a declaration when some set `S` of declared targets needs more damage than
 the units able to hit `S` can deal, each unit counted once at its best damage into `S` (`assign::hall_violation`
-checks singletons and connected components). `hall_bound` shows that every realizable declaration satisfies the
-bound for *every* set `S`, so the check never rejects a realizable declaration —
+checks singletons and connected components). `hall_bound` shows that every realizable declaration — whether
+`allowExile = false` or `allowExile = true` — satisfies the bound for *every* set `S`, because `Act.exile`
+neither deals damage nor resets `used`, so the check never rejects a realizable declaration —
 
 **exception**: a declaration that removes the enemy necromancer, where the game ends at once and the other declared
 removals need not happen (`hall_bound` assumes no declared target is the necromancer).
@@ -73,8 +74,8 @@ theorem owed_atk (S : Finset E) {s : St U E} {u : U} {e' : E} (hnd : e' ∉ s.de
     have hb : I.dmg u e' ≤ best I S u := dmg_le_best I he
     unfold owed
     rw [← add_sum_erase _ _ he, ← add_sum_erase _ _ he,
-      sum_congr rfl fun x hx => hrest x (ne_of_mem_erase hx), if_pos hu]
-    simp only [apply, hnd, if_false, Function.update_self]
+      sum_congr rfl fun x hx => hrest x (ne_of_mem_erase hx), ite_eq_left_iff.2 fun h => absurd hu h]
+    simp only [apply, hnd, ite_false, Function.update_self]
     split_ifs with hk hk2
     · omega
     · simp at hk2
@@ -83,14 +84,15 @@ theorem owed_atk (S : Finset E) {s : St U E} {u : U} {e' : E} (hnd : e' ∉ s.de
       sum_congr rfl fun x hx => hrest x (fun h => he (h ▸ hx))
     rw [this]; exact Nat.le_add_right _ _
 
-/-- The invariant: along any realization (without a necromancer win), what is owed never exceeds the supply. -/
+/-- The invariant: along any realization (with or without `allowExile`, and without a necromancer win),
+what is owed never exceeds the supply. -/
 theorem owed_le_supply (hn : ∀ e, I.kill e = true → I.necro e = false) (S : Finset E)
     (hS : ∀ e ∈ S, I.kill e = true) {s : St U E} (h : Reach I s) :
     (∀ e ∈ s.dead, I.kill e = true) → owed I S s ≤ supply I S s := by
   induction h with
   | @done s hg =>
     intro hdead
-    rcases hg with ⟨e, he, hne⟩ | ⟨_, hk⟩
+    rcases hg with ⟨e, he, hne⟩ | ⟨_, _, hk⟩
     · -- a necromancer cannot die: only declared targets die, and none of them is the necromancer
       have := hn e (hdead e he)
       simp [this] at hne
@@ -100,8 +102,9 @@ theorem owed_le_supply (hn : ∀ e, I.kill e = true → I.necro e = false) (S : 
     intro hdead
     cases a with
     | move u => exact ih hdead
+    | exile u => exact ih hdead
     | atk u e' =>
-      obtain ⟨hnu, _, hnd, hk, hd⟩ := ha
+      obtain ⟨hnu, _, _, hnd, hk, hd⟩ := ha
       have hdead' : ∀ e ∈ (apply I s (.atk u e')).dead, I.kill e = true := by
         intro e he
         simp only [apply] at he
@@ -116,8 +119,9 @@ theorem owed_le_supply (hn : ∀ e, I.kill e = true → I.necro e = false) (S : 
       generalize (if u ∈ able I S then best I S u else 0) = c at h2 h3
       omega
 
-/-- **The Hall bound**: a realizable declaration that does not remove the necromancer satisfies, for every set `S`
-of declared targets, `∑ hp ≤ ∑ best damage of the units able to hit S`. -/
+/-- **The Hall bound (both `allowExile = false` and `allowExile = true`)**: a realizable declaration that does
+not remove the necromancer satisfies, for every set `S` of declared targets,
+`∑ hp ≤ ∑ best damage of the units able to hit S`. -/
 theorem hall_bound (hn : ∀ e, I.kill e = true → I.necro e = false) (h : Realizable I) (S : Finset E)
     (hS : ∀ e ∈ S, I.kill e = true) : ∑ e ∈ S, I.hp e ≤ ∑ u ∈ able I S, best I S u := by
   have := owed_le_supply I hn S hS h (by simp [start])

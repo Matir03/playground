@@ -1997,4 +1997,137 @@ theorem trapGame_offpolicy_outcome_pollution (γ w q : ℝ)
   · rw [hmix, hopt]; linarith
   · rw [hmix, hopt]; ring
 
+/-! ### 8. Decided-Turn Dual Q Gate (`decided_turn_ok`, `is_decided_turn`, `--decided-rooted-prob 0.10`)
+
+Formal verification that the updated decided-turn early-stop / rooted-skip gate in
+`crates/games/minions/src/latgen.rs` (`decided_turn_ok` + `is_decided_turn` dual Q gate +
+`--decided-rooted-prob 0.10`) preserves the convergence and zero-avoidance invariants above:
+
+* `decidedTurnOk`: requires `board_turn = state.turn - board_start_turn ≥ decided_min_turn` uniformly
+  across 1-pt and multi-point boards regardless of `turn_cap` (`decidedTurnOk_iff`).
+* `dualQGate`: requires BOTH `|root_q - even_q| ≥ margin * eq_slope` AND `|root_q - 1/2| ≥ margin`,
+  which is strictly more conservative than either single gate alone (`dualQGate_strictly_conservative`),
+  blocks even multi-point boards (`dualQGate_blocks_even_board`) and close-match multi-point boards
+  (`dualQGate_blocks_close_match`), and reduces identically to `|root_q - 1/2| ≥ margin` on 1-pt boards
+  (`dualQGate_one_pt_iff`).
+* Retaining rooted-Q evaluation on decided turns with strictly positive probability `p_rooted > 0`
+  (specifically `p_rooted = 1 / 10` for `--decided-rooted-prob 0.10`) preserves a strictly positive
+  per-step rooted coverage floor `p_rooted * ρ > 0`, so avoidance probability still vanishes exponentially
+  and tends to `0` (`decided_rooted_prob_preserves_zero_avoidance`). -/
+
+/-- Per-board turn gate (`latgen.rs::decided_turn_ok`): eligible iff `decidedMinTurn = 0` or
+    `stateTurn - boardStartTurn ≥ decidedMinTurn` (saturating subtraction in `ℕ`). -/
+def decidedTurnOk (stateTurn boardStartTurn decidedMinTurn : ℕ) : Bool :=
+  decidedMinTurn == 0 || decidedMinTurn ≤ stateTurn - boardStartTurn
+
+theorem decidedTurnOk_zero (stateTurn boardStartTurn : ℕ) :
+    decidedTurnOk stateTurn boardStartTurn 0 = true := by
+  simp [decidedTurnOk]
+
+theorem decidedTurnOk_iff (stateTurn boardStartTurn decidedMinTurn : ℕ) (hpos : 0 < decidedMinTurn) :
+    decidedTurnOk stateTurn boardStartTurn decidedMinTurn = true ↔
+      decidedMinTurn ≤ stateTurn - boardStartTurn := by
+  have hne : decidedMinTurn ≠ 0 := Nat.ne_of_gt hpos
+  simp [decidedTurnOk, hne]
+
+theorem decidedTurnOk_blocks_early (stateTurn boardStartTurn decidedMinTurn : ℕ)
+    (hpos : 0 < decidedMinTurn) (hearly : stateTurn - boardStartTurn < decidedMinTurn) :
+    decidedTurnOk stateTurn boardStartTurn decidedMinTurn = false := by
+  have hne : decidedMinTurn ≠ 0 := Nat.ne_of_gt hpos
+  have hnot : ¬ (decidedMinTurn ≤ stateTurn - boardStartTurn) := Nat.not_le_of_lt hearly
+  simp [decidedTurnOk, hne, hnot]
+
+/-- Single-criterion board-equity gate alone (`|rootQ - evenQ| ≥ margin * eqSlope`). -/
+def boardOnlyGate (rootQ evenQ margin eqSlope : ℝ) : Prop :=
+  margin * eqSlope ≤ |rootQ - evenQ|
+
+/-- Single-criterion match-equity gate alone (`|rootQ - 1/2| ≥ margin`). -/
+def matchOnlyGate (rootQ margin : ℝ) : Prop :=
+  margin ≤ |rootQ - (1 / 2 : ℝ)|
+
+/-- Dual Q gate (`latgen.rs::is_decided_turn`): decisive for BOTH the current board
+    (`|rootQ - evenQ| ≥ margin * eqSlope`) AND the overall match (`|rootQ - 1/2| ≥ margin`). -/
+def dualQGate (rootQ evenQ margin eqSlope : ℝ) : Prop :=
+  boardOnlyGate rootQ evenQ margin eqSlope ∧ matchOnlyGate rootQ margin
+
+/-- `dualQGate` is **strictly** more conservative than either single gate alone:
+    (1) it implies both `boardOnlyGate` and `matchOnlyGate`,
+    (2) there exist parameters passing `matchOnlyGate` that fail `dualQGate` (e.g., even 2-pt `1-0` board
+        `rootQ = evenQ = 0.75, margin = 0.23, eqSlope = 0.50`), and
+    (3) there exist parameters passing `boardOnlyGate` that fail `dualQGate` (e.g., close-match 2-pt `1-0`
+        board `rootQ = 0.60, evenQ = 0.75, margin = 0.23, eqSlope = 0.50`). -/
+theorem dualQGate_strictly_conservative :
+    (∀ rootQ evenQ margin eqSlope,
+      dualQGate rootQ evenQ margin eqSlope →
+        boardOnlyGate rootQ evenQ margin eqSlope ∧ matchOnlyGate rootQ margin) ∧
+    (∃ rootQ evenQ margin eqSlope,
+      matchOnlyGate rootQ margin ∧ ¬ dualQGate rootQ evenQ margin eqSlope) ∧
+    (∃ rootQ evenQ margin eqSlope,
+      boardOnlyGate rootQ evenQ margin eqSlope ∧ ¬ dualQGate rootQ evenQ margin eqSlope) := by
+  refine ⟨fun _ _ _ _ h => h, ?_, ?_⟩
+  · refine ⟨3 / 4, 3 / 4, 23 / 100, 1 / 2, ?_, ?_⟩
+    · simp only [matchOnlyGate]
+      norm_num
+    · simp only [dualQGate, boardOnlyGate, not_and]
+      intro h1 _
+      norm_num at h1
+  · refine ⟨6 / 10, 3 / 4, 23 / 100, 1 / 2, ?_, ?_⟩
+    · simp only [boardOnlyGate]
+      norm_num
+    · simp only [dualQGate, matchOnlyGate, not_and]
+      intro _ h2
+      norm_num at h2
+
+/-- Even multi-point boards (`rootQ = evenQ`, e.g., `0.75` at 2-pt `1-0`) never trigger `dualQGate`. -/
+theorem dualQGate_blocks_even_board (evenQ margin eqSlope : ℝ) (hm : 0 < margin) (hs : 0 < eqSlope) :
+    ¬ dualQGate evenQ evenQ margin eqSlope := by
+  intro h
+  have h1 : margin * eqSlope ≤ |evenQ - evenQ| := h.1
+  rw [sub_self, abs_zero] at h1
+  have hprod : 0 < margin * eqSlope := mul_pos hm hs
+  linarith
+
+/-- Close-match multi-point boards (`|rootQ - 1/2| < margin`, e.g., `rootQ = 0.60` at 2-pt `1-0`
+    heading to deciding `1-1` with `margin = 0.23`) never trigger `dualQGate`. -/
+theorem dualQGate_blocks_close_match (rootQ evenQ margin eqSlope : ℝ)
+    (hclose : |rootQ - (1 / 2 : ℝ)| < margin) :
+    ¬ dualQGate rootQ evenQ margin eqSlope := fun h => by
+  have h2 : margin ≤ |rootQ - (1 / 2 : ℝ)| := h.2
+  linarith
+
+/-- On 1-pt boards (`evenQ = 1/2`, `eqSlope = 1`), `dualQGate` reduces identically to `|rootQ - 1/2| ≥ margin`. -/
+theorem dualQGate_one_pt_iff (rootQ margin : ℝ) :
+    dualQGate rootQ (1 / 2 : ℝ) margin 1 ↔ margin ≤ |rootQ - (1 / 2 : ℝ)| := by
+  simp [dualQGate, boardOnlyGate, matchOnlyGate]
+
+/-- Theorem 8A (Positive `--decided-rooted-prob` Preserves Zero Perpetual Avoidance):
+    When decided turns (`decidedTurnOk ∧ dualQGate`) still retain rooted-Q evaluation with probability
+    `0 < p_rooted ≤ 1` (e.g. `p_rooted = 1 / 10` for `--decided-rooted-prob 0.10`), while non-decided
+    turns retain rooted-Q with probability `1`, the per-step rooted hit probability along any reachable
+    length-`L` trajectory with policy floor `0 < ρ ≤ 1` is at least `(p_rooted * ρ) ^ L > 0`, so the
+    multi-game avoidance probability decays exponentially and tends to `0` as `M → ∞`. -/
+theorem decided_rooted_prob_preserves_zero_avoidance {L : ℕ} {p_rooted ρ p : ℝ}
+    (hp_r0 : 0 < p_rooted) (hp_r1 : p_rooted ≤ 1)
+    (hρ0 : 0 < ρ) (hρ1 : ρ ≤ 1)
+    (hp_ge : (p_rooted * ρ) ^ L ≤ p) (hp_le : p ≤ 1) :
+    0 < p_rooted * ρ ∧ p_rooted * ρ ≤ 1 ∧
+    (∀ M : ℕ, (1 - p) ^ M ≤ Real.exp (-(M : ℝ) * (p_rooted * ρ) ^ L)) ∧
+    Filter.Tendsto (fun M : ℕ => (1 - p) ^ M) Filter.atTop (nhds 0) := by
+  have hprod0 : 0 < p_rooted * ρ := mul_pos hp_r0 hρ0
+  have hprod1 : p_rooted * ρ ≤ 1 := by nlinarith
+  have hp0 : 0 < p := lt_of_lt_of_le (pow_pos hprod0 L) hp_ge
+  refine ⟨hprod0, hprod1, fun M => ?_, avoidance_prob_tendsto_zero hp0 hp_le⟩
+  have h := avoidance_prob_le_exp (M := M) hprod0 hprod1 hp_ge hp_le
+  exact le_trans h.1 h.2
+
+/-- Concrete instantiation for production `--decided-rooted-prob 0.10` (`p_rooted = 1 / 10`). -/
+theorem decided_rooted_prob_010_zero_avoidance {L : ℕ} {ρ p : ℝ}
+    (hρ0 : 0 < ρ) (hρ1 : ρ ≤ 1)
+    (hp_ge : ((1 / 10 : ℝ) * ρ) ^ L ≤ p) (hp_le : p ≤ 1) :
+    (∀ M : ℕ, (1 - p) ^ M ≤ Real.exp (-(M : ℝ) * ((1 / 10 : ℝ) * ρ) ^ L)) ∧
+    Filter.Tendsto (fun M : ℕ => (1 - p) ^ M) Filter.atTop (nhds 0) := by
+  have h := decided_rooted_prob_preserves_zero_avoidance
+    (by norm_num : (0 : ℝ) < 1 / 10) (by norm_num : (1 / 10 : ℝ) ≤ 1) hρ0 hρ1 hp_ge hp_le
+  exact ⟨h.2.2.1, h.2.2.2⟩
+
 end Minions.Convergence
