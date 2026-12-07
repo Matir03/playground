@@ -38,7 +38,7 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, write as fs_write, OpenOptions};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::{ErrorKind, Write};
 use std::mem::{self, replace};
@@ -50,6 +50,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Result};
+use foldhash::fast::FixedState as FastFixedState;
 use foldhash::quality::FixedState;
 use playground_core::Game;
 use rand::seq::SliceRandom;
@@ -61,16 +62,18 @@ use serde_json::{from_slice, json, to_vec, Value};
 use crate::bitboard::Bb;
 use crate::game::{
     match_equity_even, match_equity_slope, Minions, MinionsState, BID_MAX, BID_MIN,
-    LEGACY_STATE_BYTES, MAX_TURNS, STATE_BYTES, STATE_BYTES_V2, STATE_BYTES_V3,
+    LEGACY_STATE_BYTES, MAX_TURNS, STATE_BYTES, STATE_BYTES_V2, STATE_BYTES_V3, STATE_BYTES_V5,
 };
 use crate::lattice::{
     keep_sink_trunks, necro_kill, noisy_pick, ExpandReq, Key, Kind, KthMode, Lattice, LatticeEval,
     Need, Pending, Rooted, RootedParams, T2Record, Trunk, Walk, WalkParams, NONE,
 };
-use crate::lattice_ort::eval_lview_v2_opt;
+use crate::lattice_ort::{eval_arb_roster, eval_lview_v2_opt};
 use crate::lattice_ui::{board_hex, post_position, turn_label_node};
 use crate::lview::{
-    decl_features_ver, decl_state, net_slot, node_features_ver, push_features, NET_SLOTS,
+    arb_decl_inputs, arb_node_inputs, arb_turn_inputs, decl_features_ver, decl_state,
+    net_slot_for, node_features_ver, push_features, ArbNodeInputs, ArbTurnInputs, NET_SLOTS,
+    NET_SLOTS_ARB, N_GLOBAL_SCALARS,
 };
 use crate::map::{
     generate_random_map, pick_standard_map, DEFAULT_GRAVEYARD_BB, NUM_CELLS, STANDARD_MAPS,
@@ -83,6 +86,7 @@ use crate::stepsp::{
 use crate::t2route;
 use crate::tally::flush as flush_tally;
 use crate::tier1::{edge_v, Need1, T1Params, Tier1, Visit};
+use crate::units::{sample_roster, RosterKind, RosterRef, MAX_ROSTER_SLOTS};
 
 pub const T2_VERSION: u32 = 1;
 /// Random handicaps (`GenConfig::random_handicap`): centred on the even
@@ -96,6 +100,93 @@ pub const HANDICAP_STD: f64 = 1.0;
 pub const T2_REC_BYTES_S16: usize = 16 + 4 * MAX_ACTIVE + 8 * N_SCALARS_S16; // 528 at 7x7
 pub const T2_REC_BYTES: usize = 16 + 4 * MAX_ACTIVE + 8 * N_SCALARS; // 576 at 7x7
 pub const T2_KID_BYTES: usize = 12;
+
+// ── Frozen `arb24` on-disk binary constants (exact match with #1239 / arb-ml-py) ──
+
+pub const ARB_BIN_VERSION: u32 = 1;
+pub const MLRS_MAGIC: &[u8; 4] = b"MLRS";
+pub const MSTA_MAGIC: &[u8; 4] = b"MSTA";
+pub const MLA2_MAGIC: &[u8; 4] = b"MLA2";
+pub const MLAE_MAGIC: &[u8; 4] = b"MLAE";
+
+/// `MLRS` `.rosters` record size: `avail: [u32; 2]` (8B) + `24 * 8B UnitDef` (192B) = 200B.
+pub const MLRS_REC_BYTES: usize = 8 + MAX_ROSTER_SLOTS * 8;
+const ARB_TAIL_PAD: usize = if NUM_CELLS % 2 == 1 { 2 } else { 0 };
+/// `MSTA` (`t1/chunk_*.bin`) record size: 340B at `N=10` / 240B at `N=7`.
+pub const MSTA_REC_BYTES: usize =
+    20 + N_GLOBAL_SCALARS * 4 + 2 * NUM_CELLS + MAX_ROSTER_SLOTS * 2 + ARB_TAIL_PAD;
+/// `MLA2` (`t2/chunk_*.bin`) record size: 660B at `N=10` / 456B at `N=7`.
+pub const MLA2_REC_BYTES: usize =
+    20 + 2 * N_GLOBAL_SCALARS * 4 + 4 * NUM_CELLS + 2 * MAX_ROSTER_SLOTS * 2;
+/// `MLAE` (`t1e/chunk_*.bin`) record size: 340B at `N=10` / 240B at `N=7`.
+pub const MLAE_REC_BYTES: usize =
+    20 + N_GLOBAL_SCALARS * 4 + 2 * NUM_CELLS + MAX_ROSTER_SLOTS * 2 + ARB_TAIL_PAD;
+/// Pending `lv_t1_pending` buffer size under `arb24`: `MSTA_REC_BYTES` + trailing 200B `MLRS` entry
+/// so delayed outcome flushes always re-intern into the active chunk's `.rosters` table.
+const MSTA_PENDING_BYTES: usize = MSTA_REC_BYTES + MLRS_REC_BYTES;
+
+const _: () = assert!(MLRS_REC_BYTES == 200);
+const _: () = assert!(MSTA_REC_BYTES % 4 == 0);
+const _: () = assert!(MLA2_REC_BYTES % 4 == 0);
+const _: () = assert!(MLAE_REC_BYTES % 4 == 0);
+
+/// Default `--roster-mix` weights for `--arb-roster` self-play.
+pub const DEFAULT_ROSTER_MIX: &str = "random:0.70,catalog:0.15,classic:0.10,asym4:0.05";
+
+/// Default normalized `(RosterKind, weight)` mix for `--arb-roster`.
+pub fn default_roster_mix() -> Vec<(RosterKind, f64)> {
+    vec![
+        (RosterKind::Random, 0.70),
+        (RosterKind::Catalog, 0.15),
+        (RosterKind::Classic, 0.10),
+        (RosterKind::Asym4, 0.05),
+    ]
+}
+
+/// Parse a `--roster-mix` specification (`"random:0.70,catalog:0.15,classic:0.10,asym4:0.05"`)
+/// into normalized positive-weight `(RosterKind, weight)` pairs.
+pub fn parse_roster_mix(spec: &str) -> Result<Vec<(RosterKind, f64)>> {
+    let mut out = Vec::new();
+    let mut total = 0.0f64;
+    for raw in spec.split(',') {
+        let part = raw.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (kind_s, w_s) = part.split_once(':').ok_or_else(|| {
+            anyhow!("invalid --roster-mix entry '{part}' (expected kind:weight)")
+        })?;
+        let kind = match kind_s.trim().to_ascii_lowercase().as_str() {
+            "random" => RosterKind::Random,
+            "catalog" => RosterKind::Catalog,
+            "classic" => RosterKind::Classic,
+            "asym4" => RosterKind::Asym4,
+            other => bail!(
+                "unknown --roster-mix kind '{other}' (expected random|catalog|classic|asym4)"
+            ),
+        };
+        let w: f64 = w_s
+            .trim()
+            .parse()
+            .map_err(|_| anyhow!("invalid --roster-mix weight '{w_s}' in '{part}'"))?;
+        ensure!(
+            w.is_finite() && w >= 0.0,
+            "--roster-mix weight must be finite and >= 0, got {w}"
+        );
+        if w > 0.0 {
+            out.push((kind, w));
+            total += w;
+        }
+    }
+    ensure!(
+        !out.is_empty() && total > 0.0,
+        "--roster-mix must specify at least one positive weight"
+    );
+    for (_, w) in &mut out {
+        *w /= total;
+    }
+    Ok(out)
+}
 
 /// Parse a `--mp-probs` / `--ptw-mix` specification (`"1:0.5,2:0.35,3:0.15"`) into
 /// positive-weight `(points_to_win, weight)` pairs.
@@ -620,6 +711,11 @@ pub struct GenConfig {
     /// Probability (`0.0..=1.0`, default `0.0`) that a newly started game draws uniformly from
     /// the 10 standard 10×10 maps ([`STANDARD_MAPS`]) instead of random/default maps.
     pub std_map_frac: f64,
+    /// Enable arbitrary 24-slot variable rosters (`--arb-roster`), sampling rosters via
+    /// [`Self::roster_mix`], writing `MLRS`/`MSTA`/`MLA2`/`MLAE` chunks, and stamping `ARB24`.
+    pub arb_roster: bool,
+    /// Normalized `(RosterKind, weight)` mix sampled on each new game when [`Self::arb_roster`] is set.
+    pub roster_mix: Vec<(RosterKind, f64)>,
 }
 
 impl GenConfig {
@@ -722,14 +818,27 @@ fn atomic_tmp_path(path: &Path) -> PathBuf {
 }
 
 /// Write `pool` (oldest first), atomically.
+///
+/// If any state in `pool` is non-canonical-classic, promotes ALL records in the
+/// batch to fixed-size `encode_state_v5()` so the `MOPN` stride is strictly uniform.
 pub fn save_pool(path: &Path, pool: &[StepState]) -> Result<()> {
+    let promote_v5 = pool.iter().any(|s| !s.real_base().is_canonical_classic());
     let recs: Vec<Vec<u8>> = pool
         .iter()
-        .map(|s| Minions::encode_state(&s.real_base()))
+        .map(|s| {
+            let real = s.real_base();
+            if promote_v5 {
+                real.encode_state_v5()
+            } else {
+                Minions::encode_state(&real)
+            }
+        })
         .collect();
+    let rec_len = recs.first().map_or(0, Vec::len);
     let mut b = POOL_MAGIC.to_vec();
-    b.extend_from_slice(&(recs.first().map_or(0, |r| r.len()) as u32).to_le_bytes());
+    b.extend_from_slice(&(rec_len as u32).to_le_bytes());
     for r in &recs {
+        debug_assert_eq!(r.len(), rec_len);
         b.extend_from_slice(r);
     }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -742,19 +851,23 @@ pub fn save_pool(path: &Path, pool: &[StepState]) -> Result<()> {
 }
 
 pub const CARRYOVER_MAGIC: &[u8; 4] = b"MCAR";
-pub const CARRYOVER_VERSION: u32 = 1;
+pub const CARRYOVER_VERSION_V1: u32 = 1;
+pub const CARRYOVER_VERSION: u32 = 2;
 const CARRYOVER_HEADER_BYTES: usize = 24;
 const CARRYOVER_FLAG_LVIEW: u8 = 1 << 0;
 const CARRYOVER_FLAG_LVIEW_V2: u8 = 1 << 1;
 const CARRYOVER_FLAG_T1_FINAL: u8 = 1 << 2;
+const CARRYOVER_FLAG_ARB_ROSTER: u8 = 1 << 3;
 
 /// Feature and record-mode flags stored in the `MCAR` carryover header so
-/// incompatible runs (e.g., V1 vs V2 features or `--t1-final` mismatch) fail fast.
+/// incompatible runs (e.g., V1 vs V2 features, `--t1-final`, or `arb24` mismatch) fail fast
+/// or safely drop incompatible pending records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CarryoverMeta {
     pub lview: bool,
     pub lview_v2: bool,
     pub t1_final: bool,
+    pub arb_roster: bool,
 }
 
 impl CarryoverMeta {
@@ -762,10 +875,14 @@ impl CarryoverMeta {
         u8::from(self.lview) * CARRYOVER_FLAG_LVIEW
             | u8::from(self.lview_v2) * CARRYOVER_FLAG_LVIEW_V2
             | u8::from(self.t1_final) * CARRYOVER_FLAG_T1_FINAL
+            | u8::from(self.arb_roster) * CARRYOVER_FLAG_ARB_ROSTER
     }
 
     fn from_flags(flags: u8) -> Result<Self> {
-        let known = CARRYOVER_FLAG_LVIEW | CARRYOVER_FLAG_LVIEW_V2 | CARRYOVER_FLAG_T1_FINAL;
+        let known = CARRYOVER_FLAG_LVIEW
+            | CARRYOVER_FLAG_LVIEW_V2
+            | CARRYOVER_FLAG_T1_FINAL
+            | CARRYOVER_FLAG_ARB_ROSTER;
         ensure!(
             flags & !known == 0,
             "carryover: unknown header flags 0x{flags:02x}"
@@ -774,11 +891,21 @@ impl CarryoverMeta {
             lview: flags & CARRYOVER_FLAG_LVIEW != 0,
             lview_v2: flags & CARRYOVER_FLAG_LVIEW_V2 != 0,
             t1_final: flags & CARRYOVER_FLAG_T1_FINAL != 0,
+            arb_roster: flags & CARRYOVER_FLAG_ARB_ROSTER != 0,
         })
+    }
+
+    #[inline]
+    fn pending_rec_bytes(self) -> usize {
+        if self.arb_roster {
+            MSTA_PENDING_BYTES
+        } else {
+            REC_BYTES
+        }
     }
 }
 
-/// One paused in-flight game serialized across generations (`MCAR` v1).
+/// One paused in-flight game serialized across generations (`MCAR` v1 / v2).
 ///
 /// Carries the unrecorded start-of-turn position (`state` + `salt`) and all
 /// outcome-dependent per-game buffers (`lv_pending`, `final_pending`, `glog_turns`).
@@ -789,7 +916,7 @@ pub struct CarriedGame {
     pub salt: u64,
     pub gens_carried: u16,
     /// Match turn at which the current board began (`0` for board 1; updated on multi-point
-    /// board resets). Stored in the 2-byte reserved header slot of `MCAR` v1 for full
+    /// board resets). Stored in the 2-byte reserved header slot of `MCAR` v1/v2 for full
     /// forward/backward compatibility with existing `carryover.bin` files.
     pub board_start_turn: u16,
     pub state: Vec<u8>,
@@ -805,19 +932,33 @@ impl CarriedGame {
     }
 }
 
-/// Write paused in-flight games atomically in `MCAR` v1 format.
+/// Write paused in-flight games atomically in `MCAR` v1 (canonical classic fixed-size)
+/// or `MCAR` v2 (variable-length v4/v5 states + `arb24` `MSTA`+`MLRS` pending buffers).
 pub fn save_carryover(path: &Path, meta: CarryoverMeta, games: &[CarriedGame]) -> Result<()> {
+    let need_v2 = meta.arb_roster
+        || games.iter().any(|g| {
+            g.state.len() != STATE_BYTES
+                || g.final_pending.iter().any(|(st, _)| st.len() != STATE_BYTES)
+        });
+    let version = if need_v2 {
+        CARRYOVER_VERSION
+    } else {
+        CARRYOVER_VERSION_V1
+    };
+    let rec_bytes = meta.pending_rec_bytes();
+    let hdr_state_bytes: u32 = if need_v2 { 0 } else { STATE_BYTES as u32 };
+
     let mut seen_salts: HashSet<u64> = HashSet::with_capacity(games.len());
     let mut b = Vec::with_capacity(
-        CARRYOVER_HEADER_BYTES + games.len() * (12 + STATE_BYTES + 12),
+        CARRYOVER_HEADER_BYTES + games.len() * (16 + STATE_BYTES_V5 + 12),
     );
     b.extend_from_slice(CARRYOVER_MAGIC);
-    b.extend_from_slice(&CARRYOVER_VERSION.to_le_bytes());
+    b.extend_from_slice(&version.to_le_bytes());
     b.extend_from_slice(&(NUM_CELLS as u16).to_le_bytes());
     b.push(meta.to_flags());
     b.push(0u8);
-    b.extend_from_slice(&(REC_BYTES as u32).to_le_bytes());
-    b.extend_from_slice(&(STATE_BYTES as u32).to_le_bytes());
+    b.extend_from_slice(&(rec_bytes as u32).to_le_bytes());
+    b.extend_from_slice(&hdr_state_bytes.to_le_bytes());
     b.extend_from_slice(&(games.len() as u32).to_le_bytes());
     debug_assert_eq!(b.len(), CARRYOVER_HEADER_BYTES);
 
@@ -827,15 +968,26 @@ pub fn save_carryover(path: &Path, meta: CarryoverMeta, games: &[CarriedGame]) -
             "carryover: duplicate game salt {} while saving",
             g.salt
         );
-        ensure!(
-            g.state.len() == STATE_BYTES,
-            "carryover: state length {} != expected {}",
-            g.state.len(),
-            STATE_BYTES
-        );
+        if need_v2 {
+            ensure!(
+                g.state.len() == STATE_BYTES || g.state.len() == STATE_BYTES_V5,
+                "carryover v2: state length {} != {STATE_BYTES} or {STATE_BYTES_V5}",
+                g.state.len()
+            );
+        } else {
+            ensure!(
+                g.state.len() == STATE_BYTES,
+                "carryover: state length {} != expected {}",
+                g.state.len(),
+                STATE_BYTES
+            );
+        }
         b.extend_from_slice(&g.salt.to_le_bytes());
         b.extend_from_slice(&g.gens_carried.to_le_bytes());
         b.extend_from_slice(&g.board_start_turn.to_le_bytes());
+        if need_v2 {
+            b.extend_from_slice(&(g.state.len() as u32).to_le_bytes());
+        }
         b.extend_from_slice(&g.state);
         b.extend_from_slice(&(g.lv_pending.len() as u32).to_le_bytes());
         for (rec, mover) in &g.lv_pending {
@@ -846,23 +998,34 @@ pub fn save_carryover(path: &Path, meta: CarryoverMeta, games: &[CarriedGame]) -
                 g.salt
             );
             ensure!(
-                rec.len() == REC_BYTES,
+                rec.len() == rec_bytes,
                 "carryover: lv_pending record length {} != expected {}",
                 rec.len(),
-                REC_BYTES
+                rec_bytes
             );
             b.push(*mover);
             b.extend_from_slice(rec);
         }
         b.extend_from_slice(&(g.final_pending.len() as u32).to_le_bytes());
         for (st, visits) in &g.final_pending {
-            ensure!(
-                st.len() == STATE_BYTES,
-                "carryover: final_pending state length {} != expected {}",
-                st.len(),
-                STATE_BYTES
-            );
+            if need_v2 {
+                ensure!(
+                    st.len() == STATE_BYTES || st.len() == STATE_BYTES_V5,
+                    "carryover v2: final_pending state length {} != {STATE_BYTES} or {STATE_BYTES_V5}",
+                    st.len()
+                );
+            } else {
+                ensure!(
+                    st.len() == STATE_BYTES,
+                    "carryover: final_pending state length {} != expected {}",
+                    st.len(),
+                    STATE_BYTES
+                );
+            }
             b.extend_from_slice(&visits.to_le_bytes());
+            if need_v2 {
+                b.extend_from_slice(&(st.len() as u32).to_le_bytes());
+            }
             b.extend_from_slice(st);
         }
         let glog_bytes = if g.glog_turns.is_empty() {
@@ -961,10 +1124,11 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<CarryoverL
     );
     let version = u32::from_le_bytes(b[4..8].try_into().unwrap());
     ensure!(
-        version == CARRYOVER_VERSION,
-        "{}: unsupported carryover version {version} (expected {CARRYOVER_VERSION})",
+        version == CARRYOVER_VERSION_V1 || version == CARRYOVER_VERSION,
+        "{}: unsupported carryover version {version} (expected {CARRYOVER_VERSION_V1} or {CARRYOVER_VERSION})",
         path.display()
     );
+    let is_v2 = version == CARRYOVER_VERSION;
     let num_cells = u16::from_le_bytes(b[8..10].try_into().unwrap());
     ensure!(
         usize::from(num_cells) == NUM_CELLS,
@@ -974,29 +1138,39 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<CarryoverL
     let meta = CarryoverMeta::from_flags(b[10])?;
     let rec_bytes = u32::from_le_bytes(b[12..16].try_into().unwrap()) as usize;
     ensure!(
-        rec_bytes == REC_BYTES || rec_bytes == REC_BYTES_S16,
-        "{}: carryover rec_bytes {rec_bytes} != expected {REC_BYTES} (or legacy {REC_BYTES_S16})",
+        rec_bytes == REC_BYTES || rec_bytes == REC_BYTES_S16 || rec_bytes == MSTA_PENDING_BYTES,
+        "{}: carryover rec_bytes {rec_bytes} != expected {REC_BYTES} / {MSTA_PENDING_BYTES} (or legacy {REC_BYTES_S16})",
         path.display()
     );
+    let want_rec_bytes = expected.pending_rec_bytes();
     let drop_lv = meta.lview != expected.lview
         || meta.lview_v2 != expected.lview_v2
         || meta.t1_final != expected.t1_final
-        || rec_bytes != REC_BYTES;
+        || meta.arb_roster != expected.arb_roster
+        || rec_bytes != want_rec_bytes;
     let drop_final = meta.t1_final != expected.t1_final;
     let state_bytes = u32::from_le_bytes(b[16..20].try_into().unwrap()) as usize;
-    ensure!(
-        state_bytes == STATE_BYTES
-            || state_bytes == STATE_BYTES_V3
-            || state_bytes == STATE_BYTES_V2
-            || state_bytes == LEGACY_STATE_BYTES,
-        "{}: carryover state_bytes {state_bytes} != expected {STATE_BYTES} (or v3 {STATE_BYTES_V3} / v2 {STATE_BYTES_V2} / legacy {LEGACY_STATE_BYTES})",
-        path.display()
-    );
-    let upgrade = state_bytes != STATE_BYTES;
+    let var_state_len = is_v2 && state_bytes == 0;
+    if !var_state_len {
+        ensure!(
+            state_bytes == STATE_BYTES
+                || state_bytes == STATE_BYTES_V5
+                || state_bytes == STATE_BYTES_V3
+                || state_bytes == STATE_BYTES_V2
+                || state_bytes == LEGACY_STATE_BYTES,
+            "{}: carryover state_bytes {state_bytes} != expected {STATE_BYTES} / {STATE_BYTES_V5} (or v3 {STATE_BYTES_V3} / v2 {STATE_BYTES_V2} / legacy {LEGACY_STATE_BYTES})",
+            path.display()
+        );
+    }
+    let upgrade = !var_state_len && state_bytes != STATE_BYTES && state_bytes != STATE_BYTES_V5;
     let game_count = u32::from_le_bytes(b[20..24].try_into().unwrap()) as usize;
 
     let mut pos = CARRYOVER_HEADER_BYTES;
-    let min_game_bytes = 12 + state_bytes + 12;
+    let min_game_bytes = if var_state_len {
+        12 + 4 + STATE_BYTES + 12
+    } else {
+        12 + state_bytes + 12
+    };
     ensure!(
         game_count <= (b.len() - pos) / min_game_bytes,
         "{}: carryover game_count {game_count} exceeds file size {}",
@@ -1027,7 +1201,22 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<CarryoverL
         );
         let gens_carried = u16::from_le_bytes(take(&mut pos, 2)?.try_into().unwrap());
         let raw_board_start = u16::from_le_bytes(take(&mut pos, 2)?.try_into().unwrap());
-        let raw_state = take(&mut pos, state_bytes)?;
+        let st_len = if var_state_len {
+            let l = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
+            ensure!(
+                l == STATE_BYTES
+                    || l == STATE_BYTES_V5
+                    || l == STATE_BYTES_V3
+                    || l == STATE_BYTES_V2
+                    || l == LEGACY_STATE_BYTES,
+                "{}: carryover v2 game {gi} invalid state_len {l}",
+                path.display()
+            );
+            l
+        } else {
+            state_bytes
+        };
+        let raw_state = take(&mut pos, st_len)?;
         let real = Minions::decode_state(raw_state)?;
         let board_start_turn = if raw_board_start == 0 && real.scores != [0, 0] {
             // Legacy MCAR v1 files wrote `0u16` padding; conservatively anchor resumed
@@ -1037,7 +1226,7 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<CarryoverL
         } else {
             raw_board_start.min(real.turn)
         };
-        let state = if upgrade {
+        let state = if upgrade || (st_len != STATE_BYTES && st_len != STATE_BYTES_V5) {
             Minions::encode_state(&real)
         } else {
             raw_state.to_vec()
@@ -1073,18 +1262,38 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<CarryoverL
             dropped_pending_records += lv_count as u64;
         }
         let final_count = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
+        let min_final_entry = if var_state_len {
+            4 + 4 + LEGACY_STATE_BYTES
+        } else {
+            4 + state_bytes
+        };
         ensure!(
-            final_count <= (b.len() - pos) / (4 + state_bytes),
+            final_count <= (b.len() - pos) / min_final_entry,
             "{}: carryover game {gi} final_count {final_count} exceeds remaining bytes",
             path.display()
         );
         let mut final_pending = Vec::with_capacity(if drop_final { 0 } else { final_count });
         for _ in 0..final_count {
             let visits = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap());
-            let st = take(&mut pos, state_bytes)?;
+            let f_len = if var_state_len {
+                let l = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
+                ensure!(
+                    l == STATE_BYTES
+                        || l == STATE_BYTES_V5
+                        || l == STATE_BYTES_V3
+                        || l == STATE_BYTES_V2
+                        || l == LEGACY_STATE_BYTES,
+                    "{}: carryover v2 game {gi} invalid final_pending state_len {l}",
+                    path.display()
+                );
+                l
+            } else {
+                state_bytes
+            };
+            let st = take(&mut pos, f_len)?;
             let dec = Minions::decode_state(st)?;
             if !drop_final {
-                let norm = if upgrade {
+                let norm = if upgrade || (f_len != STATE_BYTES && f_len != STATE_BYTES_V5) {
                     Minions::encode_state(&dec)
                 } else {
                     st.to_vec()
@@ -1150,19 +1359,35 @@ pub struct VarRec {
 
 /// Write `MVAR` variation records atomically:
 /// `[b"MVAR": 4B][state_len: u32 LE]`, then `[state: state_len][turn: u16 LE][value: f32 LE][source: u8][pad: u8]`.
+///
+/// If a batch mixes canonical v4 (`STATE_BYTES`) and non-canonical v5 (`STATE_BYTES_V5`)
+/// records (e.g. under `--arb-roster --roster-mix`), promotes ALL records in the file to
+/// fixed-size `STATE_BYTES_V5` so the uniform stride invariant always holds.
 pub fn save_mvar(path: &Path, recs: &[VarRec]) -> Result<()> {
-    let state_len = recs.first().map_or(0, |r| r.state.len());
+    let any_v5 = recs.iter().any(|r| r.state.len() == STATE_BYTES_V5);
+    let state_len = if any_v5 {
+        STATE_BYTES_V5
+    } else {
+        recs.first().map_or(0, |r| r.state.len())
+    };
     let mut b = Vec::with_capacity(8 + recs.len() * (state_len + 8));
     b.extend_from_slice(MVAR_MAGIC);
     b.extend_from_slice(&(state_len as u32).to_le_bytes());
     for r in recs {
-        ensure!(
-            r.state.len() == state_len,
-            "MVAR state length mismatch: {} vs {}",
-            r.state.len(),
-            state_len
-        );
-        b.extend_from_slice(&r.state);
+        if r.state.len() == state_len {
+            b.extend_from_slice(&r.state);
+        } else if any_v5 {
+            let dec = Minions::decode_state(&r.state)?;
+            let v5 = dec.encode_state_v5();
+            debug_assert_eq!(v5.len(), STATE_BYTES_V5);
+            b.extend_from_slice(&v5);
+        } else {
+            bail!(
+                "MVAR state length mismatch: {} vs {}",
+                r.state.len(),
+                state_len
+            );
+        }
         b.extend_from_slice(&r.turn.to_le_bytes());
         b.extend_from_slice(&r.value.to_le_bytes());
         b.push(r.source);
@@ -1365,13 +1590,15 @@ pub fn build_var_pool(cfg: &VarPoolConfig) -> Result<VarPoolSummary> {
         for r in recs {
             ensure!(
                 r.state.len() == STATE_BYTES
+                    || r.state.len() == STATE_BYTES_V5
                     || r.state.len() == STATE_BYTES_V3
                     || r.state.len() == STATE_BYTES_V2
                     || r.state.len() == LEGACY_STATE_BYTES,
-                "{}: MVAR state_len {} != expected {} (or v3 {} / v2 {} / legacy {})",
+                "{}: MVAR state_len {} != expected {} / {} (or v3 {} / v2 {} / legacy {})",
                 path.display(),
                 r.state.len(),
                 STATE_BYTES,
+                STATE_BYTES_V5,
                 STATE_BYTES_V3,
                 STATE_BYTES_V2,
                 LEGACY_STATE_BYTES
@@ -1380,7 +1607,7 @@ pub fn build_var_pool(cfg: &VarPoolConfig) -> Result<VarPoolSummary> {
             if t == 0 || t >= max_t || !r.value.is_finite() {
                 continue;
             }
-            let state = if r.state.len() != STATE_BYTES {
+            let state = if r.state.len() != STATE_BYTES && r.state.len() != STATE_BYTES_V5 {
                 Minions::encode_state(&Minions::decode_state(&r.state)?)
             } else {
                 r.state
@@ -1835,6 +2062,183 @@ enum Next {
     Replace(Vec<Task>),
 }
 
+/// Per-chunk deduplicated `MLRS` (`.rosters`, 200B/entry) sidecar buffer.
+struct RosterChunkBuf {
+    map: HashMap<[u8; MLRS_REC_BYTES], u16, FastFixedState>,
+    buf: Vec<u8>,
+}
+
+impl RosterChunkBuf {
+    fn new() -> Self {
+        RosterChunkBuf {
+            map: HashMap::with_hasher(FastFixedState::with_seed(0x6d6c_7273_6275_6631)),
+            buf: Vec::new(),
+        }
+    }
+
+    fn intern(&mut self, entry: [u8; MLRS_REC_BYTES]) -> u16 {
+        if let Some(&idx) = self.map.get(&entry) {
+            return idx;
+        }
+        let idx = (self.buf.len() / MLRS_REC_BYTES) as u16;
+        self.map.insert(entry, idx);
+        self.buf.extend_from_slice(&entry);
+        idx
+    }
+
+    #[inline]
+    fn near_full(&self) -> bool {
+        self.map.len() >= 65_000
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.buf.clear();
+    }
+}
+
+/// Encode one canonical `MLRS` (200B) entry from `(roster, avail_canon)` where
+/// `avail_canon = [avail_p0, avail_p1]` in game-canonical perspective.
+pub fn encode_mlrs_entry(roster: RosterRef, avail_canon: [u32; 2]) -> [u8; MLRS_REC_BYTES] {
+    let mut out = [0u8; MLRS_REC_BYTES];
+    out[0..4].copy_from_slice(&avail_canon[0].to_le_bytes());
+    out[4..8].copy_from_slice(&avail_canon[1].to_le_bytes());
+    for (s, def) in roster.slots().iter().enumerate() {
+        let off = 8 + s * 8;
+        out[off..off + 8].copy_from_slice(&def.to_bytes());
+    }
+    out
+}
+
+/// Extract canonical game `(avail_p0, avail_p1)` and mover `side` (`0=P0, 1=P1`) from `s`.
+#[inline]
+pub fn canonical_roster_entry(s: &StepState) -> ([u8; MLRS_REC_BYTES], u8) {
+    let side = u8::from(s.flipped);
+    let avail_canon = if s.flipped {
+        [s.base.avail[1], s.base.avail[0]]
+    } else {
+        s.base.avail
+    };
+    (encode_mlrs_entry(s.base.roster, avail_canon), side)
+}
+
+/// Append one `MSTA` (`t1/chunk_*.bin`) record (`340B` at `N=10` / `240B` at `N=7`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_msta_record(
+    roster_idx: u16,
+    side: u8,
+    stage: u8,
+    visits: u32,
+    turn: u16,
+    outcome: u16,
+    target: f32,
+    prior: f32,
+    t: &ArbTurnInputs,
+    out: &mut Vec<u8>,
+) {
+    let start = out.len();
+    out.extend_from_slice(&roster_idx.to_le_bytes());
+    out.push(side);
+    out.push(stage);
+    out.extend_from_slice(&(visits.min(u16::MAX as u32) as u16).to_le_bytes());
+    out.extend_from_slice(&turn.to_le_bytes());
+    out.extend_from_slice(&outcome.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&target.to_le_bytes());
+    out.extend_from_slice(&prior.to_le_bytes());
+    for &x in &t.rscal {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out.extend_from_slice(&t.rboard);
+    out.extend_from_slice(&t.rterr);
+    for pair in &t.rreinf {
+        out.extend_from_slice(pair);
+    }
+    if ARB_TAIL_PAD > 0 {
+        out.extend_from_slice(&[0u8; 2]);
+    }
+    debug_assert_eq!(out.len() - start, MSTA_REC_BYTES);
+}
+
+/// Append one `MLA2` (`t2/chunk_*.bin`) record (`660B` at `N=10` / `456B` at `N=7`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_mla2_record(
+    roster_idx: u16,
+    side: u8,
+    stage: u8,
+    sink: u8,
+    kids: u16,
+    turn: u16,
+    n: f32,
+    q: f32,
+    t: &ArbTurnInputs,
+    node: &ArbNodeInputs,
+    out: &mut Vec<u8>,
+) {
+    let start = out.len();
+    out.extend_from_slice(&roster_idx.to_le_bytes());
+    out.push(side);
+    out.push(stage);
+    out.push(sink);
+    out.push(0u8);
+    out.extend_from_slice(&kids.to_le_bytes());
+    out.extend_from_slice(&turn.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(&q.to_le_bytes());
+    for &x in &t.rscal {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    for &x in &node.nscal {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out.extend_from_slice(&t.rboard);
+    out.extend_from_slice(&t.rterr);
+    for pair in &t.rreinf {
+        out.extend_from_slice(pair);
+    }
+    out.extend_from_slice(&node.nfinal);
+    out.extend_from_slice(&node.nflags);
+    for pair in &node.nreinf {
+        out.extend_from_slice(pair);
+    }
+    debug_assert_eq!(out.len() - start, MLA2_REC_BYTES);
+}
+
+/// Append one `MLAE` (`t1e/chunk_*.bin`) record (`340B` at `N=10` / `240B` at `N=7`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_mlae_record(
+    kind: u8,
+    side: u8,
+    roster_idx: u16,
+    st: EStats,
+    scal: &[f32; N_GLOBAL_SCALARS],
+    c0: &[u8; NUM_CELLS],
+    c1: &[u8; NUM_CELLS],
+    reinf: &[[u8; 2]; MAX_ROSTER_SLOTS],
+    out: &mut Vec<u8>,
+) {
+    let start = out.len();
+    out.push(kind);
+    out.push(side);
+    out.extend_from_slice(&roster_idx.to_le_bytes());
+    for x in st {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    for &x in scal {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out.extend_from_slice(c0);
+    out.extend_from_slice(c1);
+    for pair in reinf {
+        out.extend_from_slice(pair);
+    }
+    if ARB_TAIL_PAD > 0 {
+        out.extend_from_slice(&[0u8; 2]);
+    }
+    debug_assert_eq!(out.len() - start, MLAE_REC_BYTES);
+}
+
 struct ChunkWriter {
     dir: PathBuf,
     tag: usize,
@@ -1851,6 +2255,8 @@ struct ChunkWriter {
     /// record (`.kth`: one per kid).
     side3: Option<(&'static [u8; 4], Vec<u8>, usize)>,
     side3_ext: &'static str,
+    /// Optional deduplicated `MLRS` (`.rosters`) sidecar for `arb24` chunks.
+    rosters: Option<RosterChunkBuf>,
     per_chunk: usize,
     /// Written into each kid's pad bytes (0; the harvest's record source,
     /// and the number of turns its value is the max over, capped at 255).
@@ -1880,10 +2286,27 @@ impl ChunkWriter {
             side2: None,
             side3: None,
             side3_ext: "rank",
+            rosters: None,
             per_chunk,
             kid_tag: 0,
             kid_tag2: 0,
         }
+    }
+
+    fn with_rosters(mut self) -> Self {
+        self.rosters = Some(RosterChunkBuf::new());
+        self
+    }
+
+    fn intern_roster(&mut self, entry: [u8; MLRS_REC_BYTES]) -> Result<u16> {
+        if self.rosters.as_ref().is_some_and(RosterChunkBuf::near_full) {
+            self.flush()?;
+        }
+        Ok(self
+            .rosters
+            .as_mut()
+            .expect("arb ChunkWriter missing rosters buffer")
+            .intern(entry))
     }
 
     fn added(&mut self) -> Result<()> {
@@ -1919,7 +2342,18 @@ impl ChunkWriter {
             return Ok(());
         }
         let stem = self.dir.join(format!("chunk_{}_{:05}", self.tag, self.seq));
-        // The side file first: a reader keys on the main file.
+        // Side files first: a reader keys on the main `.bin` file.
+        if let Some(rosters) = self.rosters.as_mut() {
+            Self::write(
+                &stem.with_extension("rosters"),
+                MLRS_MAGIC,
+                ARB_BIN_VERSION,
+                rosters.buf.len() / MLRS_REC_BYTES,
+                MLRS_REC_BYTES,
+                &rosters.buf,
+            )?;
+            rosters.clear();
+        }
         if let Some((magic, body, rec)) = self.side.as_mut() {
             Self::write(
                 &stem.with_extension("kids"),
@@ -2104,6 +2538,34 @@ fn encode_t2(
     lview: bool,
     lview_v2: bool,
 ) -> Result<()> {
+    if w.rosters.is_some() {
+        let (mlrs_entry, side) = canonical_roster_entry(root);
+        let ridx = w.intern_roster(mlrs_entry)?;
+        let turn_in = arb_turn_inputs(&root.base);
+        let node_in = arb_node_inputs(&r.node);
+        encode_mla2_record(
+            ridx,
+            side,
+            stage_code(r.node.stage),
+            T2_SINK_TARGETS,
+            r.kids.len() as u16,
+            r.node.base.turn,
+            r.n,
+            r.q,
+            &turn_in,
+            &node_in,
+            &mut w.buf,
+        );
+        let (kid_tag, kid_tag2) = (w.kid_tag, w.kid_tag2);
+        let side_buf = &mut w.side.as_mut().expect("kids file").1;
+        for &(cell, slot, n, q, _) in &r.kids {
+            let slot = net_slot_for(NET_SLOTS_ARB, r.node.stage, slot);
+            side_buf.extend_from_slice(&[cell, slot, kid_tag, kid_tag2]);
+            side_buf.extend_from_slice(&n.to_le_bytes());
+            side_buf.extend_from_slice(&q.to_le_bytes());
+        }
+        return w.added();
+    }
     if let Some((_, body, _)) = w.side2.as_mut() {
         let at = body.len();
         body.extend_from_slice(&[0, 0, 0, 0]);
@@ -2144,7 +2606,7 @@ fn encode_t2(
     let side = &mut w.side.as_mut().expect("kids file").1;
     for &(cell, slot, n, q, _) in &r.kids {
         let slot = if lview {
-            net_slot(r.node.stage, slot)
+            net_slot_for(NET_SLOTS, r.node.stage, slot)
         } else {
             slot
         };
@@ -2298,6 +2760,10 @@ struct Worker<'a> {
     glog: Option<GameLogs>,
     /// Whether the evaluating model uses `lview_v2` features.
     lview_v2: bool,
+    /// Whether this run writes `arb24` (`MLRS`/`MSTA`/`MLA2`/`MLAE`) records.
+    arb_data: bool,
+    /// Normalized roster-mix distribution used by `start_state` when `cfg.arb_roster` is set.
+    roster_mix: Vec<(RosterKind, f64)>,
     /// Whether the evaluating model needs the Wave 1 affine `match_equity` wrapper
     /// (`true` for 16-scalar nets, `false` for native 22-scalar multi-point nets).
     use_match_equity: bool,
@@ -2553,6 +3019,19 @@ impl Worker<'_> {
         } else {
             MinionsState::with_bid(h)
         };
+        if self.cfg.arb_roster {
+            let mut u = self.rng.gen::<f64>();
+            let mut kind = RosterKind::Random;
+            for &(k, w) in &self.roster_mix {
+                if u < w {
+                    kind = k;
+                    break;
+                }
+                u -= w;
+            }
+            let (roster, avail) = sample_roster(&mut self.rng, kind);
+            s = s.with_roster(roster, avail);
+        }
         if self.cfg.random_start_parity && self.rng.gen::<bool>() {
             s.turn = 1;
             s.spawn_locked = false;
@@ -2887,7 +3366,23 @@ impl Worker<'_> {
             let code = outcome_code(u8::from(s.flipped), winner, s.base.virtual_turn(), end_turn);
             let zo = outcome_z(code);
             rec.clear();
-            if self.cfg.lview {
+            if self.arb_data {
+                let (mlrs_entry, side) = canonical_roster_entry(&s);
+                let ridx = self.t1w.intern_roster(mlrs_entry)?;
+                let turn_in = arb_turn_inputs(&s.base);
+                encode_msta_record(
+                    ridx,
+                    side,
+                    stage_code(s.stage),
+                    n,
+                    s.base.virtual_turn(),
+                    code,
+                    z,
+                    zo,
+                    &turn_in,
+                    &mut rec,
+                );
+            } else if self.cfg.lview {
                 encode_turn_lv(&s, z, zo, code, n, self.lview_v2, &mut rec);
             } else {
                 encode_record(&s.view(), z, 0.0, n, &mut rec);
@@ -2901,6 +3396,62 @@ impl Worker<'_> {
         Ok(())
     }
 
+    fn push_lv_t1_pending(&mut self, s: &StepState, target: f32, visits: u32) {
+        let mut rec = Vec::new();
+        if self.arb_data {
+            let (mlrs_entry, side) = canonical_roster_entry(s);
+            let turn_in = arb_turn_inputs(&s.base);
+            rec.reserve(MSTA_PENDING_BYTES);
+            encode_msta_record(
+                0,
+                side,
+                stage_code(s.stage),
+                visits,
+                s.base.virtual_turn(),
+                0,
+                target,
+                0.0,
+                &turn_in,
+                &mut rec,
+            );
+            rec.extend_from_slice(&mlrs_entry);
+            debug_assert_eq!(rec.len(), MSTA_PENDING_BYTES);
+        } else {
+            encode_turn_lv(s, target, 0.0, 0, visits, self.lview_v2, &mut rec);
+        }
+        self.lv_t1_pending
+            .entry(s.salt)
+            .or_default()
+            .push((rec, u8::from(s.flipped)));
+    }
+
+    fn push_t1_direct(&mut self, s: &StepState, target: f32, visits: u32) -> Result<()> {
+        let mut rec = Vec::new();
+        if self.arb_data {
+            let (mlrs_entry, side) = canonical_roster_entry(s);
+            let ridx = self.t1w.intern_roster(mlrs_entry)?;
+            let turn_in = arb_turn_inputs(&s.base);
+            encode_msta_record(
+                ridx,
+                side,
+                stage_code(s.stage),
+                visits,
+                s.base.virtual_turn(),
+                0,
+                target,
+                0.0,
+                &turn_in,
+                &mut rec,
+            );
+        } else if self.cfg.lview {
+            encode_turn_lv(s, target, 0.0, 0, visits, self.lview_v2, &mut rec);
+        } else {
+            encode_record(&s.view(), target, 0.0, visits, &mut rec);
+        }
+        self.t1w.buf.extend_from_slice(&rec);
+        self.t1w.added()
+    }
+
     fn finish_lv_t1(&mut self, salt: u64, winner: u8, end_turn: u16) -> Result<()> {
         let Some(recs) = self.lv_t1_pending.remove(&salt) else {
             return Ok(());
@@ -2912,13 +3463,28 @@ impl Worker<'_> {
             self.c.t1_outcomes_unlabeled.fetch_add(n, Relaxed);
         }
         for (mut rec, mover) in recs {
-            let turn = u16::from_le_bytes([rec[12], rec[13]]);
-            let code = outcome_code(mover, winner, turn, end_turn);
-            let z = outcome_z(code);
-            rec[8..12].copy_from_slice(&z.to_le_bytes());
-            rec[OUTCOME_AT..OUTCOME_AT + 2].copy_from_slice(&code.to_le_bytes());
-            self.t1w.buf.extend_from_slice(&rec);
-            self.t1w.added()?;
+            if self.arb_data {
+                debug_assert_eq!(rec.len(), MSTA_PENDING_BYTES);
+                let turn = u16::from_le_bytes([rec[6], rec[7]]);
+                let code = outcome_code(mover, winner, turn, end_turn);
+                let z = outcome_z(code);
+                let mut mlrs_entry = [0u8; MLRS_REC_BYTES];
+                mlrs_entry.copy_from_slice(&rec[MSTA_REC_BYTES..MSTA_PENDING_BYTES]);
+                let ridx = self.t1w.intern_roster(mlrs_entry)?;
+                rec[0..2].copy_from_slice(&ridx.to_le_bytes());
+                rec[8..10].copy_from_slice(&code.to_le_bytes());
+                rec[16..20].copy_from_slice(&z.to_le_bytes());
+                self.t1w.buf.extend_from_slice(&rec[..MSTA_REC_BYTES]);
+                self.t1w.added()?;
+            } else {
+                let turn = u16::from_le_bytes([rec[12], rec[13]]);
+                let code = outcome_code(mover, winner, turn, end_turn);
+                let z = outcome_z(code);
+                rec[8..12].copy_from_slice(&z.to_le_bytes());
+                rec[OUTCOME_AT..OUTCOME_AT + 2].copy_from_slice(&code.to_le_bytes());
+                self.t1w.buf.extend_from_slice(&rec);
+                self.t1w.added()?;
+            }
         }
         Ok(())
     }
@@ -4172,7 +4738,6 @@ impl Worker<'_> {
             }
         }
         if want_v {
-            let mut rec = Vec::new();
             for (i, node) in t1.nodes.iter().enumerate().skip(1) {
                 if skip[i]
                     || node.n < self.cfg.t1_min_visits
@@ -4186,20 +4751,7 @@ impl Worker<'_> {
                     (None, 0) => node.q(),
                     (None, m) => t1.max_value_min(i as u32, m).unwrap_or_else(|| node.q()),
                 };
-                rec.clear();
-                if self.cfg.lview {
-                    encode_turn_lv(&node.state, v as f32, 0.0, 0, node.n, self.lview_v2, &mut rec);
-                } else {
-                    encode_record(
-                        &node.state.view(),
-                        v as f32,
-                        0.0,
-                        node.n,
-                        &mut rec,
-                    );
-                }
-                self.t1w.buf.extend_from_slice(&rec);
-                self.t1w.added()?;
+                self.push_t1_direct(&node.state, v as f32, node.n)?;
                 self.c.t1_records.fetch_add(1, Relaxed);
             }
         }
@@ -4222,7 +4774,6 @@ impl Worker<'_> {
         dump_t1_log(t1);
         let root = &t1.nodes[0];
         self.c.turns.fetch_add(1, Relaxed);
-        let mut rec = Vec::new();
         let rv = match (self.cfg.target_shrink, self.cfg.t1_turn_min) {
             (Some((a, b, m)), _) => t1.shrink_value(0, a, b, m),
             (None, 0) => t1.root_value(),
@@ -4230,16 +4781,10 @@ impl Worker<'_> {
         };
         if self.cfg.t1_final {
             self.pending.entry(root.state.salt).or_default().push((root.state.clone(), root.n));
-        } else if self.cfg.lview {
-            encode_turn_lv(&root.state, rv as f32, 0.0, 0, root.n, self.lview_v2, &mut rec);
-            self.lv_t1_pending
-                .entry(root.state.salt)
-                .or_default()
-                .push((rec.clone(), u8::from(root.state.flipped)));
+        } else if self.cfg.lview || self.arb_data {
+            self.push_lv_t1_pending(&root.state, rv as f32, root.n);
         } else {
-            encode_record(&root.state.view(), rv as f32, 0.0, root.n, &mut rec);
-            self.t1w.buf.extend_from_slice(&rec);
-            self.t1w.added()?;
+            self.push_t1_direct(&root.state, rv as f32, root.n)?;
         }
         // Root energy target (i == 0). Always skip `t1e` on decided-stopped turns
         // (even when `energy_min_visits == 0`), since training's `--energy-min-group-visits`
@@ -4575,15 +5120,6 @@ impl Worker<'_> {
         } else {
             nd.ne()
         };
-        let (mut act, mut sc) = (Vec::with_capacity(MAX_ACTIVE), [0f32; N_SCALARS]);
-        node_features_ver(&nd.state, self.lview_v2, &mut act, &mut sc);
-        encode_energy(
-            0,
-            [root_ne as f32, nd.q() as f32, f32::NAN, 1.0],
-            &act,
-            &sc,
-            &mut self.t1e.buf,
-        );
         let pri = t1.priors(i);
         let lat = t1.lattice(i);
         // LATGEN_ENERGY_SMOOTH=D (2026-11-14): near-duplicate turns (positions within D board cells, cell or unit
@@ -4594,12 +5130,11 @@ impl Worker<'_> {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .map(|d| {
-                use playground_core::Game;
-                let n = crate::map::NUM_CELLS;
+                let n = NUM_CELLS;
                 let pos: Vec<Vec<u8>> = nd
                     .children
                     .iter()
-                    .map(|&c| crate::game::Minions::encode_state(&t1.nodes[c as usize].state.real_base())[..2 * n].to_vec())
+                    .map(|&c| Minions::encode_state(&t1.nodes[c as usize].state.real_base())[..2 * n].to_vec())
                     .collect();
                 let vis: Vec<f32> = nd.children.iter().map(|&c| (t1.nodes[c as usize].n as f32 - 1.0).max(0.0)).collect();
                 (0..pos.len())
@@ -4615,24 +5150,73 @@ impl Worker<'_> {
                     .collect()
             });
         let mut emitted = 0usize;
-        for (k, &c) in nd.children.iter().enumerate() {
-            let ch = &t1.nodes[c as usize];
-            if ch.sink == NONE {
-                continue;
+        if self.arb_data {
+            let (mlrs_entry, side) = canonical_roster_entry(&nd.state);
+            let ridx = self.t1e.intern_roster(mlrs_entry)?;
+            let turn_in = arb_turn_inputs(&nd.state.base);
+            encode_mlae_record(
+                0,
+                side,
+                ridx,
+                [root_ne as f32, nd.q() as f32, f32::NAN, 1.0],
+                &turn_in.rscal,
+                &turn_in.rboard,
+                &turn_in.rterr,
+                &turn_in.rreinf,
+                &mut self.t1e.buf,
+            );
+            for (k, &c) in nd.children.iter().enumerate() {
+                let ch = &t1.nodes[c as usize];
+                if ch.sink == NONE {
+                    continue;
+                }
+                let node_in = arb_decl_inputs(&nd.state, ch.state.done());
+                let sv = match &smooth {
+                    Some(s) => s[k],
+                    None => lat.nodes[ch.sink as usize].value.unwrap_or(f32::NAN),
+                };
+                encode_mlae_record(
+                    1,
+                    side,
+                    ridx,
+                    [ch.ne() as f32, ch.q_for_parent() as f32, sv, pri[k] as f32],
+                    &node_in.nscal,
+                    &node_in.nfinal,
+                    &node_in.nflags,
+                    &node_in.nreinf,
+                    &mut self.t1e.buf,
+                );
+                emitted += 1;
             }
-            decl_features_ver(&nd.state, ch.state.done(), self.lview_v2, &mut act, &mut sc);
-            let sv = match &smooth {
-                Some(s) => s[k],
-                None => lat.nodes[ch.sink as usize].value.unwrap_or(f32::NAN),
-            };
+        } else {
+            let (mut act, mut sc) = (Vec::with_capacity(MAX_ACTIVE), [0f32; N_SCALARS]);
+            node_features_ver(&nd.state, self.lview_v2, &mut act, &mut sc);
             encode_energy(
-                1,
-                [ch.ne() as f32, ch.q_for_parent() as f32, sv, pri[k] as f32],
+                0,
+                [root_ne as f32, nd.q() as f32, f32::NAN, 1.0],
                 &act,
                 &sc,
                 &mut self.t1e.buf,
             );
-            emitted += 1;
+            for (k, &c) in nd.children.iter().enumerate() {
+                let ch = &t1.nodes[c as usize];
+                if ch.sink == NONE {
+                    continue;
+                }
+                decl_features_ver(&nd.state, ch.state.done(), self.lview_v2, &mut act, &mut sc);
+                let sv = match &smooth {
+                    Some(s) => s[k],
+                    None => lat.nodes[ch.sink as usize].value.unwrap_or(f32::NAN),
+                };
+                encode_energy(
+                    1,
+                    [ch.ne() as f32, ch.q_for_parent() as f32, sv, pri[k] as f32],
+                    &act,
+                    &sc,
+                    &mut self.t1e.buf,
+                );
+                emitted += 1;
+            }
         }
         // Whole groups per chunk: flush only between groups.
         self.t1e.n += 1 + emitted;
@@ -4653,14 +5237,7 @@ impl Worker<'_> {
             (None, 0) => node.q(),
             (None, m) => t1.max_value_min(i, m).unwrap_or_else(|| node.q()),
         };
-        let mut rec = Vec::new();
-        if self.cfg.lview {
-            encode_turn_lv(&node.state, v as f32, 0.0, 0, node.n, self.lview_v2, &mut rec);
-        } else {
-            encode_record(&node.state.view(), v as f32, 0.0, node.n, &mut rec);
-        }
-        self.t1w.buf.extend_from_slice(&rec);
-        self.t1w.added()?;
+        self.push_t1_direct(&node.state, v as f32, node.n)?;
         self.c.t1_records.fetch_add(1, Relaxed);
         self.c.t1_harvested.fetch_add(1, Relaxed);
         let em = self.cfg.energy_min_visits;
@@ -6025,19 +6602,14 @@ impl Worker<'_> {
             // Opt-in `--pcr-fast-value`: record the fast turn's root with `visits = 0`
             // sentinel so game-end `finish_lv_t1` stamps it with exact `outcome_code` + `z`,
             // without counting toward `turns`/`t1_records` or emitting `t1e/`/`t2/`/`rooted_q`.
-            if self.cfg.pcr_fast_value && self.cfg.lview && !self.cfg.t1_final {
+            if self.cfg.pcr_fast_value && (self.cfg.lview || self.arb_data) && !self.cfg.t1_final {
                 let root = &t1.nodes[0];
                 let rv = match (self.cfg.target_shrink, self.cfg.t1_turn_min) {
                     (Some((a, b, m)), _) => t1.shrink_value(0, a, b, m),
                     (None, 0) => t1.root_value(),
                     (None, m) => t1.max_value_min(0, m).unwrap_or_else(|| t1.root_value()),
                 };
-                let mut rec = Vec::new();
-                encode_turn_lv(&root.state, rv as f32, 0.0, 0, 0, self.lview_v2, &mut rec);
-                self.lv_t1_pending
-                    .entry(root.state.salt)
-                    .or_default()
-                    .push((rec, u8::from(root.state.flipped)));
+                self.push_lv_t1_pending(&root.state, rv as f32, 0);
                 self.c.pcr_fast_value_records.fetch_add(1, Relaxed);
             }
             // Under `--keep-tree`, rescue pruned interior nodes (`i > 0` outside
@@ -7232,6 +7804,17 @@ pub fn lattice_bid(eval: &dyn LatticeEval) -> Result<i16> {
     lattice_bid_on_map(eval, DEFAULT_GRAVEYARD_BB, 0)
 }
 
+fn make_t2_writer(dir: PathBuf, w: usize, per_chunk: usize, arb_data: bool) -> ChunkWriter {
+    let mut x = if arb_data {
+        ChunkWriter::new(dir, w, MLA2_MAGIC, ARB_BIN_VERSION, MLA2_REC_BYTES, per_chunk)
+            .with_rosters()
+    } else {
+        ChunkWriter::new(dir, w, b"MLT2", T2_VERSION, T2_REC_BYTES, per_chunk)
+    };
+    x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
+    x
+}
+
 fn make_worker<'a>(
     cfg: &'a GenConfig,
     bid: i16,
@@ -7241,6 +7824,25 @@ fn make_worker<'a>(
     t2_dir: &Path,
     c: &'a GenCounters,
 ) -> Worker<'a> {
+    make_worker_with(cfg, bid, lview_v2, cfg.arb_roster, w, t1_dir, t2_dir, c)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_worker_with<'a>(
+    cfg: &'a GenConfig,
+    bid: i16,
+    lview_v2: bool,
+    arb_data: bool,
+    w: usize,
+    t1_dir: &Path,
+    t2_dir: &Path,
+    c: &'a GenCounters,
+) -> Worker<'a> {
+    let roster_mix = if cfg.roster_mix.is_empty() {
+        default_roster_mix()
+    } else {
+        cfg.roster_mix.clone()
+    };
     Worker {
         cfg,
         c,
@@ -7248,66 +7850,46 @@ fn make_worker<'a>(
             cfg.seed ^ (w as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
         ),
         bid,
-        t1w: ChunkWriter::new(
-            t1_dir.to_path_buf(),
-            w,
-            b"MSTP",
-            VERSION,
-            REC_BYTES,
-            cfg.chunk_records,
-        ),
-        t2w: {
-            let mut x = ChunkWriter::new(
-                t2_dir.to_path_buf(),
+        t1w: if arb_data {
+            ChunkWriter::new(
+                t1_dir.to_path_buf(),
                 w,
-                b"MLT2",
-                T2_VERSION,
-                T2_REC_BYTES,
+                MSTA_MAGIC,
+                ARB_BIN_VERSION,
+                MSTA_REC_BYTES,
                 cfg.chunk_records,
-            );
-            x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
-            if cfg.teacher_view {
+            )
+            .with_rosters()
+        } else {
+            ChunkWriter::new(
+                t1_dir.to_path_buf(),
+                w,
+                b"MSTP",
+                VERSION,
+                REC_BYTES,
+                cfg.chunk_records,
+            )
+        },
+        t2w: {
+            let mut x = make_t2_writer(t2_dir.to_path_buf(), w, cfg.chunk_records, arb_data);
+            if cfg.teacher_view && !arb_data {
                 x.side2 = Some((b"MLTO", Vec::new(), OLD_REC_BYTES));
             }
             x
         },
-        t2x: (cfg.rooted_keep > 0).then(|| {
-            let mut x = ChunkWriter::new(
-                t2_dir.with_file_name("t2x"),
-                w,
-                b"MLT2",
-                T2_VERSION,
-                T2_REC_BYTES,
-                cfg.chunk_records,
-            );
-            x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
-            x
-        }),
-        t2v: (cfg.rooted_keep > 0 && cfg.rank_visits > 0 && cfg.rank_orders).then(|| {
-            let mut x = ChunkWriter::new(
-                t2_dir.with_file_name("t2v"),
-                w,
-                b"MLT2",
-                T2_VERSION,
-                T2_REC_BYTES,
-                cfg.chunk_records,
-            );
-            x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
-            x
-        }),
+        t2x: (cfg.rooted_keep > 0)
+            .then(|| make_t2_writer(t2_dir.with_file_name("t2x"), w, cfg.chunk_records, arb_data)),
+        t2v: (cfg.rooted_keep > 0 && cfg.rank_visits > 0 && cfg.rank_orders)
+            .then(|| make_t2_writer(t2_dir.with_file_name("t2v"), w, cfg.chunk_records, arb_data)),
         t2l: if cfg.rooted_keep > 0 && cfg.rank_visits > 0 && cfg.rank_orders {
             (0..cfg.rank_lcb_c.len())
                 .map(|i| {
-                    let mut x = ChunkWriter::new(
+                    make_t2_writer(
                         t2_dir.with_file_name(format!("t2l{i}")),
                         w,
-                        b"MLT2",
-                        T2_VERSION,
-                        T2_REC_BYTES,
                         cfg.chunk_records,
-                    );
-                    x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
-                    x
+                        arb_data,
+                    )
                 })
                 .collect()
         } else {
@@ -7316,16 +7898,12 @@ fn make_worker<'a>(
         t2u: if cfg.rooted_keep > 0 && cfg.rank_visits > 0 && cfg.rank_orders {
             (0..cfg.rank_lcb_c.len())
                 .map(|i| {
-                    let mut x = ChunkWriter::new(
+                    make_t2_writer(
                         t2_dir.with_file_name(format!("t2u{i}")),
                         w,
-                        b"MLT2",
-                        T2_VERSION,
-                        T2_REC_BYTES,
                         cfg.chunk_records,
-                    );
-                    x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
-                    x
+                        arb_data,
+                    )
                 })
                 .collect()
         } else {
@@ -7334,16 +7912,12 @@ fn make_worker<'a>(
         t2n: if cfg.rooted_keep > 0 && cfg.rank_visits > 0 && cfg.rank_orders {
             (0..cfg.rank_lcb_c.len())
                 .map(|i| {
-                    let mut x = ChunkWriter::new(
+                    make_t2_writer(
                         t2_dir.with_file_name(format!("t2n{i}")),
                         w,
-                        b"MLT2",
-                        T2_VERSION,
-                        T2_REC_BYTES,
                         cfg.chunk_records,
-                    );
-                    x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
-                    x
+                        arb_data,
+                    )
                 })
                 .collect()
         } else {
@@ -7352,59 +7926,31 @@ fn make_worker<'a>(
         t2p: if cfg.rooted_keep > 0 && cfg.rank_visits > 0 && cfg.rank_orders {
             (0..2)
                 .map(|i| {
-                    let mut x = ChunkWriter::new(
+                    make_t2_writer(
                         t2_dir.with_file_name(format!("t2p{i}")),
                         w,
-                        b"MLT2",
-                        T2_VERSION,
-                        T2_REC_BYTES,
                         cfg.chunk_records,
-                    );
-                    x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
-                    x
+                        arb_data,
+                    )
                 })
                 .collect()
         } else {
             Vec::new()
         },
         t2c: cfg.kth_cdf.as_ref().map(|_| {
-            let mut x = ChunkWriter::new(
-                t2_dir.with_file_name("t2c"),
-                w,
-                b"MLT2",
-                T2_VERSION,
-                T2_REC_BYTES,
-                cfg.chunk_records,
-            );
-            x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
+            let mut x = make_t2_writer(t2_dir.with_file_name("t2c"), w, cfg.chunk_records, arb_data);
             x.side3 = Some((b"MLTC", Vec::new(), crate::lattice::KTH_KID_BYTES));
             x.side3_ext = "kth";
             x
         }),
         t2d: cfg.kth_cdf.as_ref().map(|_| {
-            let mut x = ChunkWriter::new(
-                t2_dir.with_file_name("t2d"),
-                w,
-                b"MLT2",
-                T2_VERSION,
-                T2_REC_BYTES,
-                cfg.chunk_records,
-            );
-            x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
+            let mut x = make_t2_writer(t2_dir.with_file_name("t2d"), w, cfg.chunk_records, arb_data);
             x.side3 = Some((b"MLTC", Vec::new(), crate::lattice::KTH_KID_BYTES));
             x.side3_ext = "kth";
             x
         }),
         t2e: cfg.kth_cdf.as_ref().filter(|_| cfg.kth_own).map(|_| {
-            let mut x = ChunkWriter::new(
-                t2_dir.with_file_name("t2e"),
-                w,
-                b"MLT2",
-                T2_VERSION,
-                T2_REC_BYTES,
-                cfg.chunk_records,
-            );
-            x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
+            let mut x = make_t2_writer(t2_dir.with_file_name("t2e"), w, cfg.chunk_records, arb_data);
             x.side3 = Some((b"MLTC", Vec::new(), crate::lattice::KTH_KID_BYTES));
             x.side3_ext = "kth";
             x
@@ -7413,99 +7959,45 @@ fn make_worker<'a>(
             .kth_cdf
             .as_ref()
             .map(|p| Arc::new(crate::cdf::CdfHead::load(p).expect("the --kth-cdf head (cdf.bin)"))),
-        t2s: (cfg.rooted_keep > 0 && cfg.rank_visits > 0 && cfg.rank_orders).then(|| {
-            let mut x = ChunkWriter::new(
-                t2_dir.with_file_name("t2s"),
-                w,
-                b"MLT2",
-                T2_VERSION,
-                T2_REC_BYTES,
-                cfg.chunk_records,
-            );
-            x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
-            x
-        }),
-        t2y: (cfg.rooted_keep > 0 && cfg.rank_visits > 0).then(|| {
-            let mut x = ChunkWriter::new(
-                t2_dir.with_file_name("t2y"),
-                w,
-                b"MLT2",
-                T2_VERSION,
-                T2_REC_BYTES,
-                cfg.chunk_records,
-            );
-            x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
-            x
-        }),
+        t2s: (cfg.rooted_keep > 0 && cfg.rank_visits > 0 && cfg.rank_orders)
+            .then(|| make_t2_writer(t2_dir.with_file_name("t2s"), w, cfg.chunk_records, arb_data)),
+        t2y: (cfg.rooted_keep > 0 && cfg.rank_visits > 0)
+            .then(|| make_t2_writer(t2_dir.with_file_name("t2y"), w, cfg.chunk_records, arb_data)),
         t2r: (cfg.rooted_keep > 0 && cfg.rank_visits > 0).then(|| {
-            let mut x = ChunkWriter::new(
-                t2_dir.with_file_name("t2r"),
-                w,
-                b"MLT2",
-                T2_VERSION,
-                T2_REC_BYTES,
-                cfg.chunk_records,
-            );
-            x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
+            let mut x = make_t2_writer(t2_dir.with_file_name("t2r"), w, cfg.chunk_records, arb_data);
             x.side3 = Some((b"MLTR", Vec::new(), RANK_BYTES));
             x
         }),
-        t2m: cfg.rooted.mean_too.then(|| {
-            let mut x = ChunkWriter::new(
-                t2_dir.with_file_name("t2m"),
+        t2m: cfg
+            .rooted
+            .mean_too
+            .then(|| make_t2_writer(t2_dir.with_file_name("t2m"), w, cfg.chunk_records, arb_data)),
+        t2k: (cfg.kid_floor > 0)
+            .then(|| make_t2_writer(t2_dir.with_file_name("t2k"), w, cfg.chunk_records, arb_data)),
+        t2h: (cfg.harvest_min > 0)
+            .then(|| make_t2_writer(t2_dir.with_file_name("t2h"), w, cfg.chunk_records, arb_data)),
+        t2b: (cfg.t2_backfill > 0)
+            .then(|| make_t2_writer(t2_dir.with_file_name("t2b"), w, cfg.chunk_records, arb_data)),
+        t1e: if arb_data {
+            ChunkWriter::new(
+                t1_dir.with_file_name("t1e"),
                 w,
-                b"MLT2",
-                T2_VERSION,
-                T2_REC_BYTES,
-                cfg.chunk_records,
-            );
-            x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
-            x
-        }),
-        t2k: (cfg.kid_floor > 0).then(|| {
-            let mut x = ChunkWriter::new(
-                t2_dir.with_file_name("t2k"),
+                MLAE_MAGIC,
+                ARB_BIN_VERSION,
+                MLAE_REC_BYTES,
+                cfg.chunk_records * 16,
+            )
+            .with_rosters()
+        } else {
+            ChunkWriter::new(
+                t1_dir.with_file_name("t1e"),
                 w,
-                b"MLT2",
-                T2_VERSION,
-                T2_REC_BYTES,
-                cfg.chunk_records,
-            );
-            x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
-            x
-        }),
-        t2h: (cfg.harvest_min > 0).then(|| {
-            let mut x = ChunkWriter::new(
-                t2_dir.with_file_name("t2h"),
-                w,
-                b"MLT2",
-                T2_VERSION,
-                T2_REC_BYTES,
-                cfg.chunk_records,
-            );
-            x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
-            x
-        }),
-        t2b: (cfg.t2_backfill > 0).then(|| {
-            let mut x = ChunkWriter::new(
-                t2_dir.with_file_name("t2b"),
-                w,
-                b"MLT2",
-                T2_VERSION,
-                T2_REC_BYTES,
-                cfg.chunk_records,
-            );
-            x.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
-            x
-        }),
-        t1e: ChunkWriter::new(
-            t1_dir.with_file_name("t1e"),
-            w,
-            b"MLTE",
-            E_VERSION,
-            E_REC_BYTES,
-            cfg.chunk_records * 16,
-        ),
+                b"MLTE",
+                E_VERSION,
+                E_REC_BYTES,
+                cfg.chunk_records * 16,
+            )
+        },
         collect: None,
         pool: None,
         rooted_q: None,
@@ -7526,6 +8018,8 @@ fn make_worker<'a>(
             .transpose()
             .expect("the explorer game logs"),
         lview_v2,
+        arb_data,
+        roster_mix,
         use_match_equity: true,
         allow_exile: true,
         lv_t1_pending: Default::default(),
@@ -7679,7 +8173,10 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         Some(h) => h,
         None => lattice_bid_on_map_cap(eval.as_ref(), DEFAULT_GRAVEYARD_BB, 0, cfg.turn_cap)?,
     };
-    let lview_v2 = if cfg.lview {
+    let arb_data = cfg.arb_roster || eval_arb_roster(eval.as_ref());
+    let lview_v2 = if arb_data {
+        true
+    } else if cfg.lview {
         match eval_lview_v2_opt(eval.as_ref()) {
             Some(v) => v,
             None => {
@@ -7704,7 +8201,13 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         cfg.games,
         cfg.n1,
         cfg.walk.n2,
-        if lview_v2 { " (lview_v2)" } else { "" },
+        if arb_data {
+            " (arb24)"
+        } else if lview_v2 {
+            " (lview_v2)"
+        } else {
+            ""
+        },
     );
     let c = Arc::new(GenCounters::default());
     // The opening phase. Its workers write no records; their seeds (and
@@ -7798,6 +8301,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         lview: cfg.lview,
         lview_v2,
         t1_final: cfg.t1_final,
+        arb_roster: arb_data,
     };
     let co_load = match &cfg.carryover_in {
         Some(p) => load_carryover(p, co_meta)?,
@@ -7912,7 +8416,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                         stop: &stop,
                         armed: true,
                     };
-                    let mut wk = make_worker(d, bid, lview_v2, 2000 + w, &t1_dir, &t2_dir, &dc);
+                    let mut wk = make_worker_with(d, bid, lview_v2, arb_data, 2000 + w, &t1_dir, &t2_dir, &dc);
                     wk.pool = Some(pool);
                     wk.rooted_q = Some(rooted_q);
                     wk.abort = Some(abort_ref);
@@ -7936,7 +8440,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                         stop: &stop,
                         armed: true,
                     };
-                    let mut wk = make_worker(cfg, bid, lview_v2, w, &t1_dir, &t2_dir, &c);
+                    let mut wk = make_worker_with(cfg, bid, lview_v2, arb_data, w, &t1_dir, &t2_dir, &c);
                     wk.pool = Some(pool);
                     wk.rooted_q = Some(rooted_q);
                     wk.abort = Some(abort_ref);
@@ -8540,7 +9044,10 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         );
     }
     if cfg.rooted_frac > 0.0 {
-        rooted_phase(cfg, bid, lview_v2, eval, &c, rooted_q, &t1_dir, &t2_dir)?;
+        rooted_phase_with(cfg, bid, lview_v2, arb_data, eval, &c, rooted_q, &t1_dir, &t2_dir)?;
+    }
+    if arb_data {
+        fs_write(cfg.out.join("ARB24"), b"")?;
     }
     // Persist carryover ONLY after both self-play and rooted_phase succeed, so retries
     // after a mid-gen crash see the untouched carryover file from the prior generation.
@@ -8634,10 +9141,26 @@ fn select_stage_balanced<T>(
 /// The separate tier-2 phase: every queued node (in random order; with
 /// `cfg.rooted_per_t1`, that many per tier-1 record) gets a search of its own
 /// rooted there, until the queue is empty or `cfg.rooted_secs` pass.
+#[allow(clippy::too_many_arguments)]
 fn rooted_phase(
     cfg: &GenConfig,
     bid: i16,
     lview_v2: bool,
+    eval: Arc<dyn LatticeEval>,
+    c: &GenCounters,
+    q: &Mutex<Vec<(StepState, Key, Stage)>>,
+    t1_dir: &Path,
+    t2_dir: &Path,
+) -> Result<()> {
+    rooted_phase_with(cfg, bid, lview_v2, cfg.arb_roster, eval, c, q, t1_dir, t2_dir)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rooted_phase_with(
+    cfg: &GenConfig,
+    bid: i16,
+    lview_v2: bool,
+    arb_data: bool,
     eval: Arc<dyn LatticeEval>,
     c: &GenCounters,
     q: &Mutex<Vec<(StepState, Key, Stage)>>,
@@ -8765,7 +9288,7 @@ fn rooted_phase(
                 let rooted_pool = &rooted_pool;
                 sc.spawn(move || {
                     // Writer tags after the self-play workers' and openers'.
-                    let mut wk = make_worker(cfg, bid, lview_v2, 1000 + w, t1_dir, t2_dir, c);
+                    let mut wk = make_worker_with(cfg, bid, lview_v2, arb_data, 1000 + w, t1_dir, t2_dir, c);
                     wk.rooted_pool = Some(rooted_pool);
                     wk.deadline = deadline;
                     wk.rooted_phase(eval.as_ref())
@@ -8945,30 +9468,38 @@ mod tests {
     use serde_json::{from_slice, from_str, json, to_vec, Value};
 
     use super::{
-        atomic_tmp_path, boltzmann_q_tau, build_var_pool, clamp_reset_turn_cap, decided_turn_ok,
-        effective_temp1_dir1,
-        encode_turn_lv, generate, is_decided_turn, load_carryover, load_mvar, load_pool,
-        make_worker, outcome_z, parse_mp_probs, pick_boltzmann_q, pick_root_child, played_turns,
-        req_is_t1, rooted_phase, save_carryover, save_mvar, save_pool, select_stage_balanced,
-        t1_batch_should_send, t1_quota_progress, terminal_winner_turn, var_early_mult_at,
-        var_pool_quotas, CarriedGame, CarryoverMeta, DecidedState, GenConfig, GenCounters, Next,
-        Req, RootedGroup, RootedPool, Task, VarPoolConfig, VarRec, Worker, WorkerAbortGuard,
-        CARRYOVER_MAGIC, CARRYOVER_VERSION, E_REC_BYTES, E_REC_BYTES_S16, HANDICAP_MEAN,
-        MVAR_MAGIC, OLD_REC_BYTES, OLD_REC_BYTES_S16, T2_KID_BYTES, T2_REC_BYTES, T2_REC_BYTES_S16,
-        VAR_SRC_CHOSEN, VAR_SRC_T1, VAR_SRC_T2,
+        atomic_tmp_path, boltzmann_q_tau, build_var_pool, canonical_roster_entry,
+        clamp_reset_turn_cap, decided_turn_ok, effective_temp1_dir1, encode_mla2_record,
+        encode_mlae_record, encode_msta_record, encode_turn_lv, generate, is_decided_turn,
+        load_carryover, load_mvar, load_pool, make_worker, outcome_z, parse_mp_probs,
+        parse_roster_mix, pick_boltzmann_q, pick_root_child, played_turns, req_is_t1, rooted_phase,
+        save_carryover, save_mvar, save_pool, select_stage_balanced, t1_batch_should_send,
+        t1_quota_progress, terminal_winner_turn, var_early_mult_at, var_pool_quotas, CarriedGame,
+        CarryoverMeta, ChunkWriter, DecidedState, GenConfig, GenCounters, Next, Req, RootedGroup,
+        RootedPool, Task, VarPoolConfig, VarRec, Worker, WorkerAbortGuard, ARB_BIN_VERSION,
+        CARRYOVER_FLAG_ARB_ROSTER, CARRYOVER_MAGIC, CARRYOVER_VERSION, E_REC_BYTES,
+        E_REC_BYTES_S16, HANDICAP_MEAN, MLA2_MAGIC, MLA2_REC_BYTES, MLAE_MAGIC, MLAE_REC_BYTES,
+        MLRS_MAGIC, MLRS_REC_BYTES, MSTA_MAGIC, MSTA_REC_BYTES, MVAR_MAGIC, OLD_REC_BYTES,
+        OLD_REC_BYTES_S16, T2_KID_BYTES, T2_REC_BYTES, T2_REC_BYTES_S16, VAR_SRC_CHOSEN,
+        VAR_SRC_T1, VAR_SRC_T2,
     };
     use crate::game::{
         Minions, MinionsState, LEGACY_STATE_BYTES, MAX_TURNS, STATE_BYTES, STATE_BYTES_V2,
-        STATE_BYTES_V3,
+        STATE_BYTES_V3, STATE_BYTES_V5,
     };
     use crate::lattice::tests::HashLatticeEval;
     use crate::lattice::{
         noisy_pick, ExpandOut, ExpandReq, Key, LatticeEval, Pending, RootedParams, ValueOut,
         WalkParams, INHERIT_STATS, NONE,
     };
-    use crate::lattice_ort::{eval_lview_v2, eval_lview_v2_opt, set_probe_lview_v2};
+    use crate::lattice_ort::{
+        eval_lview_v2, eval_lview_v2_opt, set_probe_arb_roster, set_probe_lview_v2,
+    };
     use crate::lattice_ui::board_hex;
-    use crate::lview::LV_SPAWN_SKIP;
+    use crate::lview::{
+        arb_node_inputs, arb_turn_inputs, net_slot_for, EXILE_SLOT_ARB, LV_SPAWN_SKIP,
+        NET_SLOTS_ARB, N_GLOBAL_SCALARS,
+    };
     use crate::map::{
         generate_random_map, idx, DEFAULT_GRAVEYARD_BB, NEIGHBORS, NO_CELL, NUM_CELLS,
         STANDARD_MAPS,
@@ -8982,7 +9513,11 @@ mod tests {
         REC_BYTES_S16,
     };
     use crate::tier1::{T1Params, Tier1};
-    use crate::units::{Unit, NUM_UNITS};
+    use crate::turn::MOVE_EXILE;
+    use crate::units::{
+        RosterKind, Unit, UnitDef, UnitTable, CLASSIC_AVAIL, FLAG_OCCUPIED, MAX_ROSTER_SLOTS,
+        NUM_UNITS,
+    };
 
     struct TempDir(PathBuf);
 
@@ -9167,6 +9702,8 @@ mod tests {
             random_map_frac: 0.0,
             water_frac: 0.0,
             std_map_frac: 0.0,
+            arb_roster: false,
+            roster_mix: Vec::new(),
         }
     }
 
@@ -10859,6 +11396,7 @@ mod tests {
             lview: true,
             lview_v2: true,
             t1_final: false,
+            arb_roster: false,
         };
 
         // Missing file -> cold-start empty CarryoverLoad.
@@ -10939,6 +11477,7 @@ mod tests {
             lview: true,
             lview_v2: false,
             t1_final: false,
+            arb_roster: false,
         };
         let v1_ld = load_carryover(&co_path, v1_meta).unwrap();
         assert_eq!(v1_ld.file_meta, Some(meta));
@@ -10952,6 +11491,7 @@ mod tests {
             lview: true,
             lview_v2: true,
             t1_final: true,
+            arb_roster: false,
         };
         let tf_ld = load_carryover(&co_path, tf_meta).unwrap();
         assert_eq!(tf_ld.games.len(), 2);
@@ -11084,6 +11624,7 @@ mod tests {
             lview: true,
             lview_v2: false,
             t1_final: false,
+            arb_roster: false,
         };
         let co1 = dir.path().join("co1.bin");
         let co2 = dir.path().join("co2.bin");
@@ -11316,6 +11857,7 @@ mod tests {
             lview: true,
             lview_v2: false,
             t1_final: true,
+            arb_roster: false,
         };
         let co1 = dir.path().join("tf_co1.bin");
         let co2 = dir.path().join("tf_co2.bin");
@@ -11493,6 +12035,7 @@ mod tests {
             lview: true,
             lview_v2: false,
             t1_final: false,
+            arb_roster: false,
         };
         let carried = load_carryover(&co_path, meta).unwrap().games;
         assert!(!carried.is_empty(), "Gen 1 must carry paused games across gen boundary");
@@ -11645,6 +12188,7 @@ mod tests {
             lview: true,
             lview_v2: false,
             t1_final: false,
+            arb_roster: false,
         };
         let g1_out = dir.path().join("kt_g1");
         let g1_cfg = make_cfg(g1_out.clone(), false, None, Some(co_path.clone()));
@@ -12993,6 +13537,7 @@ mod tests {
             lview: true,
             lview_v2: true,
             t1_final: true,
+            arb_roster: false,
         };
 
         let mut s_now = MinionsState::with_bid(3);
@@ -13352,6 +13897,7 @@ mod tests {
             lview: true,
             lview_v2: true,
             t1_final: true,
+            arb_roster: false,
         };
 
         // 1. Construct a valid v2 MCAR file (`state_bytes == STATE_BYTES_V2`).
@@ -13649,6 +14195,7 @@ mod tests {
             lview: true,
             lview_v2: true,
             t1_final: false,
+            arb_roster: false,
         };
         let mut raw = Vec::new();
         raw.extend_from_slice(CARRYOVER_MAGIC);
@@ -14426,6 +14973,7 @@ mod tests {
             lview: true,
             lview_v2: true,
             t1_final: false,
+            arb_roster: false,
         };
         let mut co_b1 = MinionsState::with_bid(0).with_points_to_win(2).with_turn_cap(100);
         co_b1.turn = 18;
@@ -14486,5 +15034,379 @@ mod tests {
             !decided_turn_ok(&co_b2, legacy_loaded.games[1].board_start_turn, 14),
             "legacy resumed MP board 2 must not trigger decided stop immediately"
         );
+    }
+
+    #[test]
+    fn arb24_golden_binary_contract_roundtrip() {
+        // Exact frozen byte sizes from #1239 for board10 (NUM_CELLS=100) and 7x7 (NUM_CELLS=49).
+        assert_eq!(MLRS_REC_BYTES, 200);
+        if NUM_CELLS == 100 {
+            assert_eq!(MSTA_REC_BYTES, 340);
+            assert_eq!(MLA2_REC_BYTES, 660);
+            assert_eq!(MLAE_REC_BYTES, 340);
+        } else {
+            assert_eq!(MSTA_REC_BYTES, 240);
+            assert_eq!(MLA2_REC_BYTES, 456);
+            assert_eq!(MLAE_REC_BYTES, 240);
+        }
+
+        // Build a custom roster with high slots (15, 23) + asymmetric canonical avail.
+        let mut defs = [UnitDef::EMPTY; MAX_ROSTER_SLOTS];
+        defs[0] = UnitDef::new(4, 2, 2, 2, 2, 1, false, false, false, false);
+        defs[15] = UnitDef::new(6, 3, 3, 4, 2, 2, false, false, false, false);
+        defs[23] = UnitDef::new(9, 4, 5, 6, 1, 2, false, false, false, false);
+        let roster = UnitTable::intern(&defs);
+        let avail_p0 = (1u32 << 2) | (1u32 << (2 + 15));
+        let avail_p1 = (1u32 << (2 + 15)) | (1u32 << (2 + 23));
+
+        let mut s0 = MinionsState::with_bid(2).with_roster(roster, [avail_p0, avail_p1]);
+        s0.turn = 5;
+        s0.side = 0;
+        s0.reinforcements[0][1 + 15] = 2;
+        s0.reinforcements[1][1 + 23] = 3;
+        let st0 = StepState::begin(&s0, 101);
+        assert!(!st0.flipped);
+
+        let mut s1 = s0.clone();
+        s1.turn = 6;
+        s1.side = 1;
+        let st1 = StepState::begin(&s1, 102);
+        assert!(st1.flipped);
+
+        // Canonical MLRS entry must be identical across side=0 and side=1 turns of the same game!
+        let (mlrs0, side0) = canonical_roster_entry(&st0);
+        let (mlrs1, side1) = canonical_roster_entry(&st1);
+        assert_eq!(side0, 0);
+        assert_eq!(side1, 1);
+        assert_eq!(mlrs0, mlrs1);
+        assert_eq!(u32::from_le_bytes(mlrs0[0..4].try_into().unwrap()), avail_p0);
+        assert_eq!(u32::from_le_bytes(mlrs0[4..8].try_into().unwrap()), avail_p1);
+        // Slot 23 UnitDef sits at byte 8 + 23 * 8 = 192..200:
+        // [attack_dmg, defense, speed, range, cost, rebate, flags, _pad].
+        assert_eq!(mlrs0[192], 5); // attack_dmg
+        assert_eq!(mlrs0[193], 6); // defense
+        assert_eq!(mlrs0[194], 1); // speed
+        assert_eq!(mlrs0[195], 2); // range
+        assert_eq!(mlrs0[196], 9); // cost
+        assert_eq!(mlrs0[197], 4); // rebate
+        assert_eq!(mlrs0[198], FLAG_OCCUPIED); // flags
+        assert_eq!(mlrs0[199], 0); // _pad
+
+        let dir = tempdir().unwrap();
+        let d_t1 = dir.path().join("t1");
+        let d_t2 = dir.path().join("t2");
+        let d_t1e = dir.path().join("t1e");
+        create_dir_all(&d_t1).unwrap();
+        create_dir_all(&d_t2).unwrap();
+        create_dir_all(&d_t1e).unwrap();
+
+        // Write MSTA (2 records: side=0 and side=1 sharing 1 deduplicated MLRS entry).
+        let mut w1 =
+            ChunkWriter::new(d_t1.clone(), 0, MSTA_MAGIC, ARB_BIN_VERSION, MSTA_REC_BYTES, 64)
+                .with_rosters();
+        let t0 = arb_turn_inputs(&st0.base);
+        let t1 = arb_turn_inputs(&st1.base);
+        let ridx0 = w1.intern_roster(mlrs0).unwrap();
+        let ridx1 = w1.intern_roster(mlrs1).unwrap();
+        assert_eq!(ridx0, 0);
+        assert_eq!(ridx1, 0, "same game side=0 and side=1 must dedup to 1 MLRS entry");
+        encode_msta_record(ridx0, 0, 0, 128, 5, 7, 0.625, 0.5, &t0, &mut w1.buf);
+        w1.added().unwrap();
+        encode_msta_record(ridx1, 1, 0, 200, 6, 3, 0.375, 0.4, &t1, &mut w1.buf);
+        w1.added().unwrap();
+        w1.flush().unwrap();
+
+        let msta_raw = fs_read(d_t1.join("chunk_0_00000.bin")).unwrap();
+        let mlrs_raw = fs_read(d_t1.join("chunk_0_00000.rosters")).unwrap();
+        assert_eq!(&msta_raw[0..4], MSTA_MAGIC);
+        assert_eq!(u32::from_le_bytes(msta_raw[4..8].try_into().unwrap()), ARB_BIN_VERSION);
+        assert_eq!(u32::from_le_bytes(msta_raw[8..12].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(msta_raw[12..16].try_into().unwrap()), MSTA_REC_BYTES as u32);
+        assert_eq!(msta_raw.len(), 16 + 2 * MSTA_REC_BYTES);
+        assert_eq!(&mlrs_raw[0..4], MLRS_MAGIC);
+        assert_eq!(u32::from_le_bytes(mlrs_raw[8..12].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(mlrs_raw[12..16].try_into().unwrap()), 200);
+        assert_eq!(&mlrs_raw[16..216], &mlrs0);
+
+        // Verify exact MSTA field byte offsets on record 0:
+        let r0 = &msta_raw[16..16 + MSTA_REC_BYTES];
+        assert_eq!(u16::from_le_bytes(r0[0..2].try_into().unwrap()), 0); // roster_idx
+        assert_eq!(r0[2], 0); // side
+        assert_eq!(r0[3], 0); // stage
+        assert_eq!(u16::from_le_bytes(r0[4..6].try_into().unwrap()), 128); // visits
+        assert_eq!(u16::from_le_bytes(r0[6..8].try_into().unwrap()), 5); // turn
+        assert_eq!(u16::from_le_bytes(r0[8..10].try_into().unwrap()), 7); // outcome
+        assert_eq!(u16::from_le_bytes(r0[10..12].try_into().unwrap()), 0); // pad
+        assert_eq!(f32::from_le_bytes(r0[12..16].try_into().unwrap()), 0.625); // target
+        assert_eq!(f32::from_le_bytes(r0[16..20].try_into().unwrap()), 0.5); // prior
+        let off_rboard = 20 + N_GLOBAL_SCALARS * 4;
+        let off_rterr = off_rboard + NUM_CELLS;
+        let off_rreinf = off_rterr + NUM_CELLS;
+        assert_eq!(off_rboard, 92);
+        assert_eq!(&r0[off_rboard..off_rterr], &t0.rboard);
+        assert_eq!(&r0[off_rterr..off_rreinf], &t0.rterr);
+        assert_eq!(r0[off_rreinf + 15 * 2], 2);
+        assert_eq!(r0[off_rreinf + 23 * 2 + 1], 3);
+
+        // Verify MLA2 + MLTK (.kids with MOVE_EXILE -> 66 and high-slot spawn 25 -> 65).
+        let n0 = arb_node_inputs(&st0);
+        let mut w2 =
+            ChunkWriter::new(d_t2.clone(), 0, MLA2_MAGIC, ARB_BIN_VERSION, MLA2_REC_BYTES, 64)
+                .with_rosters();
+        w2.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
+        let ridx2 = w2.intern_roster(mlrs0).unwrap();
+        encode_mla2_record(ridx2, 0, 1, 0, 2, 5, 42.0, 0.55, &t0, &n0, &mut w2.buf);
+        let kids_buf = &mut w2.side.as_mut().unwrap().1;
+        let k_exile = net_slot_for(NET_SLOTS_ARB, Stage::Moves, MOVE_EXILE);
+        let k_sp23 = net_slot_for(NET_SLOTS_ARB, Stage::Spawns, 25);
+        assert_eq!(k_exile, EXILE_SLOT_ARB as u8);
+        assert_eq!(k_sp23, 65);
+        for &(cell, slot, kn, kq) in &[(1u8, k_exile, 10.0f32, 0.4f32), (2u8, k_sp23, 32.0f32, 0.6f32)] {
+            kids_buf.push(cell);
+            kids_buf.push(slot);
+            kids_buf.extend_from_slice(&0u16.to_le_bytes());
+            kids_buf.extend_from_slice(&kn.to_le_bytes());
+            kids_buf.extend_from_slice(&kq.to_le_bytes());
+        }
+        w2.added().unwrap();
+        w2.flush().unwrap();
+
+        let mla2_raw = fs_read(d_t2.join("chunk_0_00000.bin")).unwrap();
+        let mltk_raw = fs_read(d_t2.join("chunk_0_00000.kids")).unwrap();
+        assert_eq!(&mla2_raw[0..4], MLA2_MAGIC);
+        assert_eq!(u32::from_le_bytes(mla2_raw[12..16].try_into().unwrap()), MLA2_REC_BYTES as u32);
+        assert_eq!(mla2_raw.len(), 16 + MLA2_REC_BYTES);
+        assert_eq!(&mltk_raw[0..4], b"MLTK");
+        assert_eq!(u32::from_le_bytes(mltk_raw[8..12].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(mltk_raw[12..16].try_into().unwrap()), 12);
+        assert_eq!(mltk_raw[17], 66);
+        assert_eq!(mltk_raw[29], 65);
+        let m2 = &mla2_raw[16..16 + MLA2_REC_BYTES];
+        assert_eq!(u16::from_le_bytes(m2[6..8].try_into().unwrap()), 2); // kids
+        assert_eq!(f32::from_le_bytes(m2[12..16].try_into().unwrap()), 42.0); // n
+        assert_eq!(f32::from_le_bytes(m2[16..20].try_into().unwrap()), 0.55); // q
+        let m2_rboard = 20 + 2 * N_GLOBAL_SCALARS * 4;
+        assert_eq!(m2_rboard, 164);
+        assert_eq!(&m2[m2_rboard..m2_rboard + NUM_CELLS], &t0.rboard);
+
+        // Verify MLAE (kind=0 root + kind=1 decl).
+        let mut we =
+            ChunkWriter::new(d_t1e.clone(), 0, MLAE_MAGIC, ARB_BIN_VERSION, MLAE_REC_BYTES, 64)
+                .with_rosters();
+        let ridx_e = we.intern_roster(mlrs0).unwrap();
+        let stats = [1.0f32, 0.5, 0.25, 0.1];
+        encode_mlae_record(0, 0, ridx_e, stats, &t0.rscal, &t0.rboard, &t0.rterr, &t0.rreinf, &mut we.buf);
+        encode_mlae_record(1, 0, ridx_e, stats, &n0.nscal, &n0.nfinal, &n0.nflags, &n0.nreinf, &mut we.buf);
+        we.added().unwrap();
+        we.added().unwrap();
+        we.flush().unwrap();
+
+        let mlae_raw = fs_read(d_t1e.join("chunk_0_00000.bin")).unwrap();
+        assert_eq!(&mlae_raw[0..4], MLAE_MAGIC);
+        assert_eq!(u32::from_le_bytes(mlae_raw[8..12].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(mlae_raw[12..16].try_into().unwrap()), MLAE_REC_BYTES as u32);
+        assert_eq!(mlae_raw.len(), 16 + 2 * MLAE_REC_BYTES);
+        assert_eq!(mlae_raw[16], 0); // kind=0
+        assert_eq!(mlae_raw[16 + MLAE_REC_BYTES], 1); // kind=1
+    }
+
+    #[test]
+    fn arb24_mcar_v2_mvar_mopn_and_roster_mix() {
+        let dir = tempdir().unwrap();
+
+        // 1. parse_roster_mix validation.
+        let mix = parse_roster_mix("random:0.70,catalog:0.15,classic:0.10,asym4:0.05").unwrap();
+        let weight_of = |k: RosterKind| mix.iter().find(|&&(kk, _)| kk == k).map(|&(_, w)| w).unwrap();
+        assert!((weight_of(RosterKind::Random) - 0.70).abs() < 1e-6);
+        assert!((weight_of(RosterKind::Catalog) - 0.15).abs() < 1e-6);
+        assert!((weight_of(RosterKind::Classic) - 0.10).abs() < 1e-6);
+        assert!((weight_of(RosterKind::Asym4) - 0.05).abs() < 1e-6);
+        assert!(parse_roster_mix("bogus:1.0").is_err());
+        assert!(parse_roster_mix("random:0,classic:0").is_err());
+
+        // 2. Build one canonical-classic state (v4) and one custom-roster state (v5).
+        let s_classic = MinionsState::with_bid(2);
+        let mut defs = [UnitDef::EMPTY; MAX_ROSTER_SLOTS];
+        defs[18] = UnitDef::new(7, 3, 3, 4, 2, 1, false, false, false, false);
+        let custom_roster = UnitTable::intern(&defs);
+        let mut s_custom = MinionsState::with_bid(1)
+            .with_roster(custom_roster, [1u32 << (2 + 18), 1u32 << (2 + 18)]);
+        s_custom.turn = 20;
+        let b_classic = Minions::encode_state(&s_classic);
+        let b_custom = Minions::encode_state(&s_custom);
+        assert_eq!(b_classic.len(), STATE_BYTES);
+        assert_eq!(b_custom.len(), STATE_BYTES_V5);
+
+        // 3. MCAR v2 round-trip with mixed v4+v5 states + arb lv_pending (MSTA + MLRS).
+        let meta_arb = CarryoverMeta {
+            lview: true,
+            lview_v2: true,
+            t1_final: false,
+            arb_roster: true,
+        };
+        let pending_rec = vec![0xABu8; MSTA_REC_BYTES + MLRS_REC_BYTES];
+        let games = vec![
+            CarriedGame {
+                salt: 501,
+                gens_carried: 1,
+                board_start_turn: 0,
+                state: b_classic.clone(),
+                lv_pending: vec![(pending_rec.clone(), 0)],
+                final_pending: Vec::new(),
+                glog_turns: Vec::new(),
+            },
+            CarriedGame {
+                salt: 502,
+                gens_carried: 2,
+                board_start_turn: 12,
+                state: b_custom.clone(),
+                lv_pending: Vec::new(),
+                final_pending: Vec::new(),
+                glog_turns: Vec::new(),
+            },
+        ];
+        let co_path = dir.path().join("carryover_v2.bin");
+        save_carryover(&co_path, meta_arb, &games).unwrap();
+        let co_raw = fs_read(&co_path).unwrap();
+        assert_eq!(&co_raw[0..4], CARRYOVER_MAGIC);
+        assert_eq!(u32::from_le_bytes(co_raw[4..8].try_into().unwrap()), CARRYOVER_VERSION);
+        let flags = co_raw[10];
+        assert_ne!(flags & CARRYOVER_FLAG_ARB_ROSTER, 0);
+        assert_eq!(
+            u32::from_le_bytes(co_raw[12..16].try_into().unwrap()),
+            (MSTA_REC_BYTES + MLRS_REC_BYTES) as u32
+        );
+        assert_eq!(u32::from_le_bytes(co_raw[16..20].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(co_raw[20..24].try_into().unwrap()), 2);
+
+        let loaded = load_carryover(&co_path, meta_arb).unwrap();
+        assert_eq!(loaded.games.len(), 2);
+        assert_eq!(loaded.games[0].state, b_classic);
+        assert_eq!(loaded.games[0].lv_pending, vec![(pending_rec, 0)]);
+        assert_eq!(loaded.games[1].state, b_custom);
+        assert_eq!(loaded.games[1].board_start_turn, 12);
+        assert_eq!(Minions::decode_state(&loaded.games[1].state).unwrap(), s_custom);
+
+        // Cross-mode load drops incompatible lv_pending cleanly instead of panicking.
+        let meta_legacy = CarryoverMeta {
+            lview: true,
+            lview_v2: true,
+            t1_final: false,
+            arb_roster: false,
+        };
+        let loaded_cross = load_carryover(&co_path, meta_legacy).unwrap();
+        assert!(loaded_cross.games[0].lv_pending.is_empty());
+
+        // 4. MVAR & MOPN uniform-stride promotion on mixed classic+custom batches.
+        let mvar_path = dir.path().join("var.bin");
+        let recs = vec![
+            VarRec {
+                state: b_classic.clone(),
+                turn: 4,
+                source: VAR_SRC_T1,
+                value: 0.5,
+            },
+            VarRec {
+                state: b_custom.clone(),
+                turn: 8,
+                source: VAR_SRC_T2,
+                value: 0.55,
+            },
+        ];
+        save_mvar(&mvar_path, &recs).unwrap();
+        let mvar_raw = fs_read(&mvar_path).unwrap();
+        assert_eq!(&mvar_raw[0..4], MVAR_MAGIC);
+        let loaded_mvar = load_mvar(&mvar_path).unwrap();
+        assert_eq!(loaded_mvar.len(), 2);
+        assert_eq!(loaded_mvar[0].state.len(), STATE_BYTES_V5);
+        assert_eq!(loaded_mvar[1].state.len(), STATE_BYTES_V5);
+        assert_eq!(Minions::decode_state(&loaded_mvar[0].state).unwrap(), s_classic);
+        assert_eq!(Minions::decode_state(&loaded_mvar[1].state).unwrap(), s_custom);
+
+        let pool_path = dir.path().join("openings.bin");
+        save_pool(
+            &pool_path,
+            &[StepState::begin(&s_classic, 1), StepState::begin(&s_custom, 2)],
+        )
+        .unwrap();
+        let loaded_pool = load_pool(&pool_path).unwrap();
+        assert_eq!(loaded_pool.len(), 2);
+        assert_eq!(loaded_pool[0].real_base(), s_classic);
+        assert_eq!(loaded_pool[1].real_base(), s_custom);
+
+        let built_path = dir.path().join("built_pool.bin");
+        let summary = build_var_pool(&VarPoolConfig {
+            inputs: vec![mvar_path],
+            out: built_path.clone(),
+            count: 4,
+            seed: 7,
+            start_frac: 0.25,
+            peak_turn: 8,
+            exp_base: 1.05,
+            even_tau: 0.0,
+            even_tol: 0.5,
+            handicap_mean: HANDICAP_MEAN,
+            handicap_std: 0.0,
+            random_handicap: false,
+            random_map_frac: 0.0,
+            water_frac: 0.0,
+            turn_cap: MAX_TURNS,
+        })
+        .unwrap();
+        assert!(summary.total > 0);
+        let built_pool = load_pool(&built_path).unwrap();
+        assert!(!built_pool.is_empty());
+        assert_eq!(CLASSIC_AVAIL, 0b0011_1110);
+
+        // 5. generate with arb_roster=true stamps ARB24 marker & writes MSTA+MLRS chunks.
+        struct ArbHashEval;
+        impl LatticeEval for ArbHashEval {
+            fn both(
+                &self,
+                reqs: &[ExpandReq],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                set_probe_lview_v2(true);
+                set_probe_arb_roster(true);
+                let exps = reqs
+                    .iter()
+                    .map(|r| {
+                        let _ = arb_node_inputs(r.node);
+                        let n = r.slots.len();
+                        ExpandOut {
+                            logits: vec![0.0; n],
+                            values: vec![0.5; n],
+                            value: 0.5,
+                            energy: 0.0,
+                            trunk: Some(Arc::from([f16::ZERO; 4].as_slice())),
+                        }
+                    })
+                    .collect();
+                let vals = states
+                    .iter()
+                    .map(|s| {
+                        let _ = arb_turn_inputs(&s.base);
+                        ValueOut {
+                            v: 0.5,
+                            trunk: Some(Arc::from([f16::ZERO; 4].as_slice())),
+                        }
+                    })
+                    .collect();
+                Ok((exps, vals))
+            }
+            fn lv_slots(&self) -> usize {
+                NET_SLOTS_ARB
+            }
+        }
+        let out_dir = dir.path().join("arb_gen_out");
+        let mut cfg = base_cfg(out_dir.clone());
+        cfg.arb_roster = true;
+        cfg.target_t1 = 2;
+        generate(&cfg, Arc::new(ArbHashEval)).unwrap();
+        assert!(out_dir.join("ARB24").is_file(), "arb_roster run must stamp ARB24 marker");
+        let gen_t1 = fs_read(out_dir.join("t1/chunk_0_00000.bin")).unwrap();
+        let gen_rs = fs_read(out_dir.join("t1/chunk_0_00000.rosters")).unwrap();
+        assert_eq!(&gen_t1[0..4], MSTA_MAGIC);
+        assert_eq!(&gen_rs[0..4], MLRS_MAGIC);
     }
 }

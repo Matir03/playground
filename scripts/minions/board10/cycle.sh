@@ -53,6 +53,15 @@ is_lview_v2_net() {  # returns 0 iff net dir $1 has "lview_v2": true in meta.jso
   done
   return 1
 }
+is_arb_net() {  # returns 0 iff net dir $1 has "arb_roster": true in meta.json or lattice.json
+  local d=$1 f
+  for f in "$d/meta.json" "$d/lattice.json"; do
+    [ -f "$f" ] && grep -q '"arb_roster"[[:space:]]*:[[:space:]]*true' "$f" && return 0
+  done
+  return 1
+}
+ARB_ROSTER=${ARB_ROSTER:-0}
+ROSTER_MIX=${ROSTER_MIX:-random:0.70,catalog:0.15,classic:0.10,asym4:0.05}
 champ() { cat "$D/champion" 2>/dev/null || echo 110; }
 base() {
   if [ "${CHAIN:-1}" = 1 ] && [ -f "$D/chain" ]; then
@@ -143,31 +152,45 @@ gate_gen() { BIN=$BIN VP=$VP bash "$S/gate.sh" "$1"; }
 check_gen() { BIN=$BIN VP=$VP bash "$S/eval_match.sh" "$1"; }
 refill() {  # refill <net> <cap>
   local t=$(date +%s)
+  local arb_open_args=()
+  if { [ "$ARB_ROSTER" = 1 ] || is_arb_net "$D/nets/gen$1"; } && [[ " $OPEN_FLAGS " != *" --arb-roster "* ]]; then
+    arb_open_args=(--arb-roster --roster-mix "$ROSTER_MIX")
+  fi
   $BIN lattice-gen --out "$D/data/refill" --onnx "$D/nets/gen$1" --start-turn-mean "$START_MEAN" --seed "$RANDOM" \
-    --pool "$POOL" --refill-to "$2" $OPEN_FLAGS $(curr_flags) > "$D/data/refill.log" 2>&1 \
+    --pool "$POOL" --refill-to "$2" $OPEN_FLAGS "${arb_open_args[@]}" $(curr_flags) > "$D/data/refill.log" 2>&1 \
     || { echo "  pool refill failed"; tail -3 "$D/data/refill.log"; }
   rm -rf "$D/data/refill"
   echo "  pool refilled to $(pool_size) (cap $2) in $(($(date +%s) - t))s with gen$1"
 }
 train_gen() {  # train_gen <g>: train gen g from $(base) on the last WINDOW compatible gens
   local g=$1 data="" w try prev=$D/nets/gen$(base)
-  local want_v2=0
+  local want_v2=0 want_arb=0
   if is_lview_v2_net "$prev" || [[ " $LEARN_FLAGS " == *" --lview-v2 "* ]]; then
+    want_v2=1
+  fi
+  if [ "$ARB_ROSTER" = 1 ] || is_arb_net "$prev" || [[ " $LEARN_FLAGS " == *" --arb-roster "* ]]; then
+    want_arb=1
     want_v2=1
   fi
   for w in $(seq $((g - WINDOW + 1)) "$g"); do
     [ "$w" -lt "${DATA_MIN_GEN:-0}" ] && continue
     [ -f "$D/data/gen$w/DONE" ] || continue
-    if [ "$want_v2" = 1 ]; then
-      [ -f "$D/data/gen$w/LVIEW_V2" ] || continue
+    if [ "$want_arb" = 1 ]; then
+      [ -f "$D/data/gen$w/ARB24" ] || continue
     else
-      [ ! -f "$D/data/gen$w/LVIEW_V2" ] || continue
+      [ ! -f "$D/data/gen$w/ARB24" ] || continue
+      if [ "$want_v2" = 1 ]; then
+        [ -f "$D/data/gen$w/LVIEW_V2" ] || continue
+      else
+        [ ! -f "$D/data/gen$w/LVIEW_V2" ] || continue
+      fi
     fi
     data="$data $D/data/gen$w"
   done
   local have=$(echo "$data" | wc -w)
   if [ "$have" -lt "${MIN_WINDOW:-2}" ]; then
-    echo "=== gen $g: $have of ${MIN_WINDOW} generations of $([ "$want_v2" = 1 ] && echo v2 || echo v1) data: no training, a copy of gen $(base) ($(date +%T))"
+    local mode_lbl=$([ "$want_arb" = 1 ] && echo arb24 || { [ "$want_v2" = 1 ] && echo v2 || echo v1; })
+    echo "=== gen $g: $have of ${MIN_WINDOW} generations of $mode_lbl data: no training, a copy of gen $(base) ($(date +%T))"
     if [ "$prev" != "$D/nets/gen$g" ]; then
       rm -rf "$D/nets/gen$g"
       cp -r "$prev" "$D/nets/gen$g"
@@ -180,13 +203,21 @@ train_gen() {  # train_gen <g>: train gen g from $(base) on the last WINDOW comp
   echo "=== gen $g: train on$data ($(date +%T))"
   touch "$D/training.busy"
   local ok=0
-  local opt_args=()
+  local opt_args=() arb_args=()
   if [ "${OPT_PERSIST:-1}" = 1 ] && [ -f "$prev/opt.pt" ]; then
     opt_args=(--opt-init "$prev/opt.pt")
   fi
+  if [ "$want_arb" = 1 ]; then
+    if [[ " $LEARN_FLAGS " != *" --arb-roster "* ]]; then
+      arb_args+=(--arb-roster)
+    fi
+    if [ -f "$prev/t0.pt" ]; then
+      arb_args+=(--t0 "$prev/t0.pt")
+    fi
+  fi
   for try in 1 2; do
     if $PY python/minions_lattice_learner.py --data $data --t1 "$prev/net.pt" --t1-arch "$T1_ARCH" --init "$prev/t2.pt" --arch "$T2_ARCH" \
-      "${opt_args[@]}" --out "$D/nets/gen$g.tmp" --epochs "$EPOCHS" --lr "$LR" --seed "$g" --t1-batch "${T1_BATCH:-256}" $LEARN_FLAGS > "$D/nets/gen$g.train.log" 2>&1; then
+      "${arb_args[@]}" "${opt_args[@]}" --out "$D/nets/gen$g.tmp" --epochs "$EPOCHS" --lr "$LR" --seed "$g" --t1-batch "${T1_BATCH:-256}" $LEARN_FLAGS > "$D/nets/gen$g.train.log" 2>&1; then
       ok=1
       break
     fi
@@ -238,10 +269,14 @@ while [ ! -f "$D/STOP" ]; do
     fi
     CARRYOVER_ARGS=(--carryover-in "$CO_FILE" --carryover-out "$CO_NEXT")
   fi
+  ARB_GEN_ARGS=()
+  if { [ "$ARB_ROSTER" = 1 ] || is_arb_net "$D/nets/gen$sp"; } && [[ " $GEN_FLAGS " != *" --arb-roster "* ]]; then
+    ARB_GEN_ARGS=(--arb-roster --roster-mix "$ROSTER_MIX")
+  fi
   for try in 1 2; do
     rm -rf "$D/data/gen$gen"
     $BIN lattice-gen --out "$D/data/gen$gen" --onnx "$D/nets/gen$sp" --secs "${GEN_SECS:-0}" --start-turn-mean "$START_MEAN" \
-      --seed $((1000 + gen)) "${POOL_ARGS[@]}" "${CARRYOVER_ARGS[@]}" --n1 "${N1:-800}" --n2 "${N2:-20}" $T2_RECORDS --lview --value-prior-tau "$VPRIOR" $GEN_FLAGS $(curr_flags) $SEARCH_FLAGS > "$D/data/gen$gen.log" 2>&1
+      --seed $((1000 + gen)) "${POOL_ARGS[@]}" "${CARRYOVER_ARGS[@]}" --n1 "${N1:-800}" --n2 "${N2:-20}" $T2_RECORDS --lview --value-prior-tau "$VPRIOR" $GEN_FLAGS "${ARB_GEN_ARGS[@]}" $(curr_flags) $SEARCH_FLAGS > "$D/data/gen$gen.log" 2>&1
     st=$?
     ls "$D/data/gen$gen/t2/chunk_"*.bin > /dev/null 2>&1 && [ "$st" = 0 ] && break
     echo "generation failed (status $st, try $try)"; tail -5 "$D/data/gen$gen.log"
@@ -249,6 +284,7 @@ while [ ! -f "$D/STOP" ]; do
     sleep 60
   done
   if is_lview_v2_net "$D/nets/gen$sp"; then touch "$D/data/gen$gen/LVIEW_V2"; fi
+  if [ "$ARB_ROSTER" = 1 ] || is_arb_net "$D/nets/gen$sp"; then touch "$D/data/gen$gen/ARB24"; fi
   touch "$D/data/gen$gen/DONE"
   if [ "${CARRYOVER:-0}" = 1 ] && [ -f "$CO_NEXT" ]; then
     mv -f "$CO_NEXT" "$CO_FILE"

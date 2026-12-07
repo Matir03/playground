@@ -31,7 +31,16 @@ if [ ! -f "$D/nets/gen$c/meta.json" ]; then
   exit 0
 fi
 T=${GATE_TIMEOUT:-21600}
-CP=${CHECK_PAIRS:-16}
+ARB_ROSTER=${ARB_ROSTER:-0}
+if [ "$ARB_ROSTER" = 1 ]; then
+  CP=${CHECK_PAIRS:-18}
+  EVAL_ROSTERS_EFF="${EVAL_ROSTERS:-classic:1,asym4:1,random:1}"
+  CHUNK_PAIRS_DEFAULT=18
+else
+  CP=${CHECK_PAIRS:-16}
+  EVAL_ROSTERS_EFF="${EVAL_ROSTERS:-}"
+  CHUNK_PAIRS_DEFAULT=16
+fi
 mkdir -p "$D/explorer"
 RANDOM_MAPS="${RANDOM_MAPS:-0}"
 WATER_MAPS="${WATER_MAPS:-0}"
@@ -49,12 +58,15 @@ fi
 if awk -v f="$EVAL_STD_MAP_FRAC" 'BEGIN { exit !(f + 0 > 0) }'; then
   OPEN_ARGS+=(--std-map-frac "$EVAL_STD_MAP_FRAC")
 fi
+if [ -n "$EVAL_ROSTERS_EFF" ]; then
+  OPEN_ARGS+=(--eval-rosters "$EVAL_ROSTERS_EFF")
+fi
 TURN_CAP="${TURN_CAP:-30}"
 TURN_CAP_ARGS=()
 if [ "$TURN_CAP" != 30 ]; then
   TURN_CAP_ARGS=(--turn-cap "$TURN_CAP")
 fi
-CHUNK_PAIRS_EFF=${CHUNK_PAIRS:-16}
+CHUNK_PAIRS_EFF=${CHUNK_PAIRS:-$CHUNK_PAIRS_DEFAULT}
 if [ -n "${EVAL_BOOK:-}" ] && [ -f "$EVAL_BOOK" ]; then
   # Omit --opening-turns / --even-bid / --random-maps / --water-maps / --std-map-frac so steps-match uses the pre-screened book verbatim.
   OPEN_ARGS=(--openings "$EVAL_BOOK")
@@ -77,4 +89,32 @@ if [ -n "$sc" ] && awk -v n="$n" -v a="$a" -v d="$d" -v m="${CHECK_GATE_MIN:-0.5
   echo "  eval-gate: gen $g vs champion gen $c scored $sc ($what): NEW CHAMPION ($(date +%T))"
 else
   echo "  eval-gate: gen $g vs champion gen $c scored ${sc:-FAILED} ($what): champion stays ($(date +%T))"
+fi
+if [ -n "$EVAL_ROSTERS_EFF" ] && [ -f "$D/explorer/eval$g.jsonl" ]; then
+  python3 -c '
+import json, sys
+by = {}
+for line in open(sys.argv[1]):
+    g = json.loads(line)
+    r = g.get("roster", "classic")
+    w = g.get("winner", 0)
+    af = g.get("a_first", True)
+    st = by.setdefault(r, [0, 0, 0])
+    if w in (1, 2):
+        if (w == 1) == af:
+            st[0] += 1
+        else:
+            st[1] += 1
+    else:
+        st[2] += 1
+parts = []
+for k in ("classic", "asym4", "catalog", "random"):
+    if k in by:
+        a, b, d = by[k]
+        n = a + b + d
+        if n > 0:
+            parts.append(f"{k} {(a + 0.5 * d) / n:.3f} ({n}g: {a}-{b}-{d})")
+if parts:
+    print("  eval-rosters:", " | ".join(parts))
+' "$D/explorer/eval$g.jsonl" || true
 fi

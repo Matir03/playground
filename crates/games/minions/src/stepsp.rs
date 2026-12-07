@@ -47,6 +47,9 @@ use crate::selfplay::random_opening_on_map;
 use crate::steps::{Stage, StepState, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16};
 use crate::tier1::T1Params;
 use crate::turn::{realize, TurnSpec};
+use crate::units::{
+    asym4_kw_vs_rg_roster, classic_roster, sample_roster, RosterKind, RosterRef,
+};
 
 pub const REC_BYTES_S16: usize = 16 + 2 * MAX_ACTIVE + 4 * N_SCALARS_S16; // 272 at 7x7
 pub const REC_BYTES: usize = 16 + 2 * MAX_ACTIVE + 4 * N_SCALARS; // 296 at 7x7
@@ -1069,17 +1072,11 @@ pub fn greedy_turn(
     Ok(s.real_base())
 }
 
-/// `n` uniformly random turns from `(graveyards, water)` with `handicap`
-/// dollars to blue, resampled while they end the game.
-pub fn short_opening_on_map(
-    n: u32,
-    handicap: i16,
-    graveyards: Bb,
-    water: Bb,
-    rng: &mut ChaCha8Rng,
-) -> MinionsState {
+/// `n` uniformly random turns from `base` (preserving its map, roster, and `avail`),
+/// resampled while they end the game.
+pub fn short_opening_from(base: &MinionsState, n: u32, rng: &mut ChaCha8Rng) -> MinionsState {
     loop {
-        let mut s = MinionsState::with_map_and_bid(handicap, graveyards, water).with_turn_cap(0);
+        let mut s = base.clone().with_turn_cap(0);
         for _ in 0..n {
             if Minions::outcome(&s).is_terminal() {
                 break;
@@ -1093,6 +1090,19 @@ pub fn short_opening_on_map(
     }
 }
 
+/// `n` uniformly random turns from `(graveyards, water)` with `handicap`
+/// dollars to blue, resampled while they end the game.
+pub fn short_opening_on_map(
+    n: u32,
+    handicap: i16,
+    graveyards: Bb,
+    water: Bb,
+    rng: &mut ChaCha8Rng,
+) -> MinionsState {
+    let base = MinionsState::with_map_and_bid(handicap, graveyards, water);
+    short_opening_from(&base, n, rng)
+}
+
 /// `n` uniformly random turns from the standard start with `handicap`
 /// dollars to blue, resampled while they end the game: a match's short,
 /// distinct opening.
@@ -1100,23 +1110,15 @@ pub fn short_opening(n: u32, handicap: i16, rng: &mut ChaCha8Rng) -> MinionsStat
     short_opening_on_map(n, handicap, DEFAULT_GRAVEYARD_BB, 0, rng)
 }
 
-/// `n` turns from `(graveyards, water)` at `handicap`, each one tier-2 descent
-/// of `eval`'s lattice with a random variable order and each choice drawn
-/// by the ordinal rule over the net's values (self-play's opening sampler):
-/// plausible turns, distinct per pair. Resampled while the game ends.
-pub fn sampled_opening_on_map(
+/// `n` net-sampled opening turns starting from `base` (preserving its map, roster, and `avail`).
+pub fn sampled_opening_from(
+    base: &MinionsState,
     n: u32,
-    handicap: i16,
-    graveyards: Bb,
-    water: Bb,
     eval: &dyn LatticeEval,
     rng: &mut ChaCha8Rng,
 ) -> Result<MinionsState> {
     'again: loop {
-        let mut s = StepState::begin(
-            &MinionsState::with_map_and_bid(handicap, graveyards, water).with_turn_cap(0),
-            rng.gen(),
-        );
+        let mut s = StepState::begin(&base.clone().with_turn_cap(0), rng.gen());
         for _ in 0..n {
             let mut lat = Lattice::new(s.clone())?;
             lat.use_match_equity = eval.use_match_equity_wrapper();
@@ -1165,6 +1167,22 @@ pub fn sampled_opening_on_map(
         }
         return Ok(s.real_base().with_turn_cap(MAX_TURNS));
     }
+}
+
+/// `n` turns from `(graveyards, water)` at `handicap`, each one tier-2 descent
+/// of `eval`'s lattice with a random variable order and each choice drawn
+/// by the ordinal rule over the net's values (self-play's opening sampler):
+/// plausible turns, distinct per pair. Resampled while the game ends.
+pub fn sampled_opening_on_map(
+    n: u32,
+    handicap: i16,
+    graveyards: Bb,
+    water: Bb,
+    eval: &dyn LatticeEval,
+    rng: &mut ChaCha8Rng,
+) -> Result<MinionsState> {
+    let base = MinionsState::with_map_and_bid(handicap, graveyards, water);
+    sampled_opening_from(&base, n, eval, rng)
 }
 
 /// `n` turns from the standard start at `handicap` via [`sampled_opening_on_map`].
@@ -2269,9 +2287,112 @@ enum MatchStart {
     /// Fixed opening book position or pre-played opening (`opening_turns > 0` or `opening_max > 0`).
     /// When `opening_turns > 0 && even_bid_on`, [`even_bid`] is added on top of this state.
     State(MinionsState),
-    /// Turn-0 opening on `(graveyards, water)` that still needs opening bidding
+    /// Turn-0 opening on `(graveyards, water, roster, avail)` that still needs opening bidding
     /// (`opening_turns == 0 && opening_max == 0`).
-    BidOnMap { graveyards: Bb, water: Bb },
+    BidOnMap {
+        graveyards: Bb,
+        water: Bb,
+        roster: RosterRef,
+        avail: [u32; 2],
+    },
+}
+
+/// Human-readable label for a [`RosterKind`] in `--eval-rosters` reports & game logs.
+pub fn eval_roster_label(kind: RosterKind) -> &'static str {
+    match kind {
+        RosterKind::Classic => "classic",
+        RosterKind::Asym4 => "asym4",
+        RosterKind::Catalog => "catalog",
+        RosterKind::Random => "random",
+    }
+}
+
+/// Parse `--eval-rosters SPEC` (e.g. `"classic:1,asym4:1,random:1"`) into positive-weight
+/// `(RosterKind, weight)` pairs preserving the user's split order.
+pub fn parse_eval_rosters(spec: &str) -> Result<Vec<(RosterKind, f64)>> {
+    let mut out = Vec::new();
+    let mut total = 0.0f64;
+    for raw in spec.split(',') {
+        let part = raw.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (kind_s, w_s) = part.split_once(':').ok_or_else(|| {
+            anyhow!("invalid --eval-rosters entry '{part}' (expected kind:weight)")
+        })?;
+        let kind = match kind_s.trim().to_ascii_lowercase().as_str() {
+            "classic" => RosterKind::Classic,
+            "asym4" => RosterKind::Asym4,
+            "catalog" => RosterKind::Catalog,
+            "random" => RosterKind::Random,
+            other => bail!(
+                "unknown --eval-rosters kind '{other}' (expected classic|asym4|catalog|random)"
+            ),
+        };
+        let w: f64 = w_s
+            .trim()
+            .parse()
+            .map_err(|_| anyhow!("invalid --eval-rosters weight '{w_s}' in '{part}'"))?;
+        ensure!(
+            w.is_finite() && w >= 0.0,
+            "--eval-rosters weight must be finite and >= 0, got {w}"
+        );
+        if w > 0.0 {
+            out.push((kind, w));
+            total += w;
+        }
+    }
+    ensure!(
+        !out.is_empty() && total > 0.0,
+        "--eval-rosters must specify at least one positive weight"
+    );
+    Ok(out)
+}
+
+/// Deterministically assign `pairs` pairs across `spec` splits via largest-remainder quotas,
+/// interleaved round-robin so every prefix (and chunk) is balanced across splits.
+pub fn plan_pair_rosters(pairs: usize, spec: &[(RosterKind, f64)]) -> Vec<RosterKind> {
+    if pairs == 0 || spec.is_empty() {
+        return Vec::new();
+    }
+    let w_sum: f64 = spec.iter().map(|&(_, w)| w).sum();
+    let mut quotas = vec![0usize; spec.len()];
+    let mut fracs: Vec<(usize, f64)> = Vec::with_capacity(spec.len());
+    let mut used = 0usize;
+    for (i, &(_, w)) in spec.iter().enumerate() {
+        let exact = (pairs as f64) * w / w_sum;
+        let fl = exact.floor() as usize;
+        quotas[i] = fl;
+        used += fl;
+        fracs.push((i, exact - fl as f64));
+    }
+    fracs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for &(i, _) in fracs.iter().take(pairs.saturating_sub(used)) {
+        quotas[i] += 1;
+    }
+    let mut plan = Vec::with_capacity(pairs);
+    let mut rem = quotas;
+    while plan.len() < pairs {
+        for (i, &(kind, _)) in spec.iter().enumerate() {
+            if rem[i] > 0 {
+                plan.push(kind);
+                rem[i] -= 1;
+                if plan.len() == pairs {
+                    break;
+                }
+            }
+        }
+    }
+    plan
+}
+
+fn eval_roster_for_pair(kind: RosterKind, rng: &mut ChaCha8Rng) -> (RosterRef, [u32; 2]) {
+    match kind {
+        RosterKind::Classic => classic_roster(),
+        RosterKind::Asym4 => asym4_kw_vs_rg_roster(),
+        RosterKind::Catalog => sample_roster(rng, RosterKind::Catalog),
+        RosterKind::Random => sample_roster(rng, RosterKind::Random),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2375,21 +2496,27 @@ fn build_match_start(
     turn_cap: u16,
     points_to_win: u8,
     map_spec: PairMapSpec,
+    roster_kind: Option<RosterKind>,
     fixed: Option<&[MinionsState]>,
     i: usize,
     rng: &mut ChaCha8Rng,
-) -> (MatchStart, u64, String) {
+) -> (MatchStart, u64, String, Option<RosterKind>) {
     if let Some(fixed) = fixed {
         let s = stamp_opening_turn_cap(fixed[i % fixed.len()].clone(), turn_cap, points_to_win);
         let label = map_label_for_state(&s);
-        return (MatchStart::State(s), rng.gen(), label);
+        return (MatchStart::State(s), rng.gen(), label, roster_kind);
     }
     let (gy, water) = match map_spec {
         PairMapSpec::Standard(m) => (m.graveyards, m.water),
         PairMapSpec::Random { with_water } => generate_random_map(rng, with_water),
         PairMapSpec::Default => (DEFAULT_GRAVEYARD_BB, 0),
     };
+    let (roster, avail) = match roster_kind {
+        Some(kind) => eval_roster_for_pair(kind, rng),
+        None => classic_roster(),
+    };
     let label = map_spec.label();
+    let base = MinionsState::with_map_and_bid(handicap, gy, water).with_roster(roster, avail);
     let start = if opening_turns > 0 {
         let s = match a.lattice.as_ref().or(b.lattice.as_ref()) {
             // Both sides' nets in turn, so neither picks every opening.
@@ -2401,22 +2528,30 @@ fn build_match_start(
                     .or(a.lattice.as_ref())
                     .or(b.lattice.as_ref())
                     .expect("a lattice player");
-                sampled_opening_on_map(opening_turns, handicap, gy, water, l.eval.as_ref(), rng)
-                    .unwrap_or_else(|_| short_opening_on_map(opening_turns, handicap, gy, water, rng))
+                sampled_opening_from(&base, opening_turns, l.eval.as_ref(), rng)
+                    .unwrap_or_else(|_| short_opening_from(&base, opening_turns, rng))
             }
-            None => short_opening_on_map(opening_turns, handicap, gy, water, rng),
+            None => short_opening_from(&base, opening_turns, rng),
         };
         MatchStart::State(stamp_opening_turn_cap(s, turn_cap, points_to_win))
     } else if opening_max != 0 {
-        let s = random_opening_on_map(opening_max, opening_decay, gy, water, rng).0;
+        let s = if base.is_canonical_classic() {
+            random_opening_on_map(opening_max, opening_decay, gy, water, rng).0
+        } else {
+            let max = opening_max.max(1);
+            let k = rng.gen_range(1..=max);
+            short_opening_from(&base, k, rng)
+        };
         MatchStart::State(stamp_opening_turn_cap(s, turn_cap, points_to_win))
     } else {
         MatchStart::BidOnMap {
             graveyards: gy,
             water,
+            roster,
+            avail,
         }
     };
-    (start, rng.gen(), label)
+    (start, rng.gen(), label, roster_kind)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2467,18 +2602,37 @@ fn resolve_match_start(
             Ok(with_money_bid(s, x))
         }
         MatchStart::State(s) => Ok(s.clone()),
-        MatchStart::BidOnMap { graveyards, water } => {
+        MatchStart::BidOnMap {
+            graveyards,
+            water,
+            roster,
+            avail,
+        } => {
+            let base0 = MinionsState::with_map_and_bid(0, *graveyards, *water)
+                .with_roster(*roster, *avail)
+                .with_turn_cap(turn_cap)
+                .with_points_to_win(points_to_win);
             let compute_bid = || -> Result<i16> {
-                let x = match (a.solver, b.solver) {
-                    (false, true) => player_bid_on_map(a, *graveyards, *water, turn_cap, salt)?,
-                    (true, false) => player_bid_on_map(b, *graveyards, *water, turn_cap, salt)?,
-                    _ => {
-                        (player_bid_on_map(a, *graveyards, *water, turn_cap, salt)?
-                            + player_bid_on_map(b, *graveyards, *water, turn_cap, salt)?)
-                            / 2
-                    }
-                };
-                Ok(x)
+                if base0.is_canonical_classic() {
+                    let x = match (a.solver, b.solver) {
+                        (false, true) => player_bid_on_map(a, *graveyards, *water, turn_cap, salt)?,
+                        (true, false) => player_bid_on_map(b, *graveyards, *water, turn_cap, salt)?,
+                        _ => {
+                            (player_bid_on_map(a, *graveyards, *water, turn_cap, salt)?
+                                + player_bid_on_map(b, *graveyards, *water, turn_cap, salt)?)
+                                / 2
+                        }
+                    };
+                    Ok(x)
+                } else {
+                    let x = match (a.solver, b.solver) {
+                        (false, true) => player_even_bid(a, &base0, salt)?,
+                        (true, false) => player_even_bid(b, &base0, salt)?,
+                        _ => (player_even_bid(a, &base0, salt)? + player_even_bid(b, &base0, salt)?)
+                            / 2,
+                    };
+                    Ok(x.clamp(BID_MIN, BID_MAX))
+                }
             };
             let x = if !unpaired {
                 let mut slot = pair_bid_slot.lock().unwrap();
@@ -2494,16 +2648,14 @@ fn resolve_match_start(
                 compute_bid()?
             };
             Ok(MinionsState::with_map_and_bid(x, *graveyards, *water)
+                .with_roster(*roster, *avail)
                 .with_turn_cap(turn_cap)
                 .with_points_to_win(points_to_win))
         }
     }
 }
 
-/// Match between two players. Game pairs share a start (a random opening, or
-/// the standard/random-map opening with a bid when `opening_max` is 0) with seats
-/// swapped; pairs run on `threads` threads. Returns A's score and the
-/// per-game results (A wins, B wins, draws).
+/// Match between two players (classic rosters; see [`play_match_with_rosters`] for `--eval-rosters`).
 #[allow(clippy::too_many_arguments)]
 pub fn play_match(
     a: &Player,
@@ -2522,6 +2674,48 @@ pub fn play_match(
     seed: u64,
     threads: usize,
 ) -> Result<(f64, [u32; 3])> {
+    play_match_with_rosters(
+        a,
+        b,
+        pairs,
+        opening_turns,
+        handicap,
+        even_bid_on,
+        opening_max,
+        opening_decay,
+        turn_cap,
+        points_to_win,
+        random_maps,
+        water_maps,
+        std_map_frac,
+        None,
+        seed,
+        threads,
+    )
+}
+
+/// Match between two players with optional `--eval-rosters` deterministic split scheduling.
+/// Each pair's `(roster, avail)` is set on the base `MinionsState` BEFORE opening & color-swapping
+/// so asymmetric matchups (e.g. `asym4` K+W vs R+G and asymmetric `random`) are strictly side-balanced.
+#[allow(clippy::too_many_arguments)]
+pub fn play_match_with_rosters(
+    a: &Player,
+    b: &Player,
+    pairs: usize,
+    opening_turns: u32,
+    handicap: i16,
+    even_bid_on: bool,
+    opening_max: u32,
+    opening_decay: f32,
+    turn_cap: u16,
+    points_to_win: u8,
+    random_maps: bool,
+    water_maps: bool,
+    std_map_frac: f64,
+    eval_rosters: Option<&[(RosterKind, f64)]>,
+    seed: u64,
+    threads: usize,
+) -> Result<(f64, [u32; 3])> {
     ensure!(
         points_to_win >= 1,
         "steps-match: --points-to-win must be >= 1, got {points_to_win}"
@@ -2531,20 +2725,8 @@ pub fn play_match(
         "steps-match: --std-map-frac must be in [0, 1], got {std_map_frac}"
     );
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    // MATCH_MONEY_JITTER=J (user 2026-11-13: randomize the cash too): each pair's even bid is moved by a uniform
-    // integer in [-J, J] dollars (the same for both seat orders, so the pair stays balanced).
     let jitter: i16 = env::var("MATCH_MONEY_JITTER").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let jitters: Vec<i16> = (0..pairs).map(|_| if jitter > 0 { rng.gen_range(-jitter..=jitter) } else { 0 }).collect();
-    // Starts drawn up front so results do not depend on the thread count.
-    // `opening_turns` > 0: that many random turns from the standard (or random) start
-    // at `handicap`, then (`even_bid_on`) each side bids money to even the
-    // position (applied per game, the two bids averaged); else the older
-    // random openings / Turn-0 bid. Lattice players bid by their lattice
-    // value (`player_even_bid` / `player_bid_on_map`); the bid is off by default (gates use the
-    // champion's even openings, --openings).
-    // MATCH_NET_UNPAIRED=1 (user 2026-11-13): between two nets, every game gets its own opening (a pair's second
-    // seat order plays a fresh one) instead of both seat orders on the same position; a match with the greedy solver
-    // keeps the pairs.
     let unpaired = env::var("MATCH_NET_UNPAIRED").is_ok_and(|v| v == "1") && !a.solver && !b.solver;
     let fixed = MATCH_STARTS.get().map(Vec::as_slice);
     let plan1 = if fixed.is_none() {
@@ -2552,7 +2734,10 @@ pub fn play_match(
     } else {
         vec![PairMapSpec::Default; pairs]
     };
-    let starts: Vec<(MatchStart, u64, String)> = (0..pairs)
+    let rplan1: Option<Vec<RosterKind>> = eval_rosters
+        .filter(|_| fixed.is_none())
+        .map(|spec| plan_pair_rosters(pairs, spec));
+    let starts: Vec<(MatchStart, u64, String, Option<RosterKind>)> = (0..pairs)
         .map(|i| {
             build_match_start(
                 a,
@@ -2564,18 +2749,22 @@ pub fn play_match(
                 turn_cap,
                 points_to_win,
                 plan1[i],
+                rplan1.as_ref().map(|p| p[i]),
                 fixed,
                 i,
                 &mut rng,
             )
         })
         .collect();
-    let starts2: Vec<(MatchStart, u64, String)> = if unpaired {
+    let starts2: Vec<(MatchStart, u64, String, Option<RosterKind>)> = if unpaired {
         let plan2 = if fixed.is_none() {
             plan_pair_maps(pairs, random_maps, water_maps, std_map_frac, &mut rng)
         } else {
             vec![PairMapSpec::Default; pairs]
         };
+        let rplan2: Option<Vec<RosterKind>> = eval_rosters
+            .filter(|_| fixed.is_none())
+            .map(|spec| plan_pair_rosters(pairs, spec));
         (0..pairs)
             .map(|i| {
                 build_match_start(
@@ -2588,6 +2777,7 @@ pub fn play_match(
                     turn_cap,
                     points_to_win,
                     plan2[i],
+                    rplan2.as_ref().map(|p| p[i]),
                     fixed,
                     pairs + i,
                     &mut rng,
@@ -2598,19 +2788,15 @@ pub fn play_match(
         Vec::new()
     };
     let bids_log: Mutex<Vec<i16>> = Mutex::new(Vec::new());
-    // Per-pair cached bid so paired games (`!unpaired`) compute `even_bid` / `player_bid_on_map` once, not twice.
     let pair_bids: Vec<Mutex<Option<i16>>> = (0..pairs).map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
-    // STEPS_SHOW=1: print every position (use with --threads 1).
     let show = env::var("STEPS_SHOW").is_ok();
-    // STEPS_PAIR_SERIAL=1 (2026-11-08): play each pair's two games serially for single-game timings.
     let serial = env::var("STEPS_PAIR_SERIAL").is_ok_and(|v| v == "1");
-    // Per pair: `[a_first=true outcome, a_first=false outcome]`.
     let pair_outcomes: Mutex<Vec<[Option<Outcome>; 2]>> = Mutex::new(vec![[None, None]; pairs]);
     let err: Mutex<Option<Error>> = Mutex::new(None);
     let max_turns = 200usize * usize::from(points_to_win.max(1));
     let run_game = |i: usize, a_first: bool| -> Result<Outcome> {
-        let (start, salt, map_label) = if unpaired && !a_first {
+        let (start, salt, map_label, roster_kind) = if unpaired && !a_first {
             &starts2[i]
         } else {
             &starts[i]
@@ -2683,10 +2869,12 @@ pub fn play_match(
         let res = Minions::outcome(&real);
         if let Some(m) = MATCH_LOG.get() {
             let mut g = m.lock().unwrap();
+            let roster_lbl = roster_kind.map_or("classic", eval_roster_label);
             let line = json!({
                 "pair": i,
                 "a_first": a_first,
                 "map": map_label,
+                "roster": roster_lbl,
                 "a": g.1,
                 "b": g.2,
                 "winner": real.winner,
@@ -2748,31 +2936,41 @@ pub fn play_match(
     let (mut std_score, mut std_games) = (0f64, 0u32);
     let (mut rand_score, mut rand_games) = (0f64, 0u32);
     let (mut first_wins, mut split_pairs) = (0u32, 0u32);
+    let roster_idx = |k: RosterKind| -> usize {
+        match k {
+            RosterKind::Classic => 0,
+            RosterKind::Asym4 => 1,
+            RosterKind::Catalog => 2,
+            RosterKind::Random => 3,
+        }
+    };
+    let mut roster_scores = [0.0f64; 4];
+    let mut roster_wdl = [[0u32; 3]; 4];
     for (i, slot) in pair_outcomes.into_inner().unwrap().into_iter().enumerate() {
         let res = [slot[0].expect("game 1 outcome"), slot[1].expect("game 2 outcome")];
         let mut pair_a = 0;
         for (k, r) in res.iter().enumerate() {
             let a_first = k == 0;
-            let label = if unpaired && !a_first {
-                starts2[i].2.as_str()
+            let (label, rkind) = if unpaired && !a_first {
+                (starts2[i].2.as_str(), starts2[i].3)
             } else {
-                starts[i].2.as_str()
+                (starts[i].2.as_str(), starts[i].3)
             };
             first_wins += u32::from(*r == Outcome::FirstWins);
-            let g_score = match r {
+            let (g_score, wdl_idx) = match r {
                 Outcome::FirstWins | Outcome::SecondWins => {
                     if (*r == Outcome::FirstWins) == a_first {
                         wdl[0] += 1;
                         pair_a += 1;
-                        1.0
+                        (1.0, 0)
                     } else {
                         wdl[1] += 1;
-                        0.0
+                        (0.0, 1)
                     }
                 }
                 _ => {
                     wdl[2] += 1;
-                    0.5
+                    (0.5, 2)
                 }
             };
             score += g_score;
@@ -2782,6 +2980,11 @@ pub fn play_match(
             } else if label == "random" {
                 rand_score += g_score;
                 rand_games += 1;
+            }
+            if let Some(rk) = rkind {
+                let ri = roster_idx(rk);
+                roster_scores[ri] += g_score;
+                roster_wdl[ri][wdl_idx] += 1;
             }
         }
         if pair_a == 1 {
@@ -2804,6 +3007,33 @@ pub fn play_match(
             0.0
         };
         eprintln!("  maps: std {std_avg:.3} ({std_games}g) / rand {rand_avg:.3} ({rand_games}g)");
+    }
+    if eval_rosters.is_some() {
+        let kinds = [
+            RosterKind::Classic,
+            RosterKind::Asym4,
+            RosterKind::Catalog,
+            RosterKind::Random,
+        ];
+        let mut parts = Vec::new();
+        for kind in kinds {
+            let ri = roster_idx(kind);
+            let g = roster_wdl[ri][0] + roster_wdl[ri][1] + roster_wdl[ri][2];
+            if g > 0 {
+                let avg = roster_scores[ri] / f64::from(g);
+                parts.push(format!(
+                    "{} {:.3} ({g}g: {}-{}-{})",
+                    eval_roster_label(kind),
+                    avg,
+                    roster_wdl[ri][0],
+                    roster_wdl[ri][1],
+                    roster_wdl[ri][2],
+                ));
+            }
+        }
+        if !parts.is_empty() {
+            println!("  rosters: {}", parts.join(" | "));
+        }
     }
     let mut bl = bids_log.into_inner().unwrap();
     if !bl.is_empty() {
@@ -3280,7 +3510,8 @@ mod rmap_match_tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{
-        build_match_start, plan_pair_maps, play_match, resolve_match_start, LatticePlay,
+        build_match_start, eval_roster_for_pair, parse_eval_rosters, plan_pair_maps,
+        plan_pair_rosters, play_match, play_match_with_rosters, resolve_match_start, LatticePlay,
         MatchStart, PairMapSpec, Player,
     };
     use crate::bfs::{Evaluator, Params};
@@ -3292,6 +3523,7 @@ mod rmap_match_tests {
     use crate::map::DEFAULT_GRAVEYARD_BB;
     use crate::steps::{StepState, View};
     use crate::tier1::T1Params;
+    use crate::units::RosterKind;
 
     /// Deterministic map-sensitive evaluator whose even-bid point depends on the graveyard layout
     /// so tests can prove Turn-0 and Turn-2 bidding inspect the pair's actual random map.
@@ -3382,7 +3614,7 @@ mod rmap_match_tests {
             let mut saw_non_default = 0usize;
             let mut distinct_bids = HashSet::new();
             for i in 0..12 {
-                let (start, salt, label) = build_match_start(
+                let (start, salt, label, _) = build_match_start(
                     &a,
                     &b,
                     0, // opening_turns == 0
@@ -3393,11 +3625,12 @@ mod rmap_match_tests {
                     1,
                     PairMapSpec::Random { with_water: false },
                     None,
+                    None,
                     i,
                     &mut rng,
                 );
                 assert_eq!(label, "random");
-                let MatchStart::BidOnMap { graveyards, water } = start else {
+                let MatchStart::BidOnMap { graveyards, water, .. } = start else {
                     panic!("opening_turns==0 && opening_max==0 must produce BidOnMap, not skip Turn-0 bid");
                 };
                 assert_eq!(water, 0);
@@ -3446,7 +3679,7 @@ mod rmap_match_tests {
 
         let mut maps = HashSet::new();
         for i in 0..8 {
-            let (start, salt, label) = build_match_start(
+            let (start, salt, label, _) = build_match_start(
                 &a,
                 &b,
                 2, // opening_turns == 2 (live gate mode)
@@ -3456,6 +3689,7 @@ mod rmap_match_tests {
                 MAX_TURNS,
                 1,
                 PairMapSpec::Random { with_water: false },
+                None,
                 None,
                 i,
                 &mut rng,
@@ -3494,7 +3728,7 @@ mod rmap_match_tests {
         let plan_t0 = plan_pair_maps(6, true, true, 0.0, &mut rng);
         for (i, &spec) in plan_t0.iter().enumerate() {
             assert_eq!(spec, PairMapSpec::Random { with_water: true });
-            let (start, salt, label) = build_match_start(
+            let (start, salt, label, _) = build_match_start(
                 &a,
                 &b,
                 0,
@@ -3505,11 +3739,12 @@ mod rmap_match_tests {
                 1,
                 spec,
                 None,
+                None,
                 i,
                 &mut rng,
             );
             assert_eq!(label, "random");
-            let MatchStart::BidOnMap { graveyards, water } = start else {
+            let MatchStart::BidOnMap { graveyards, water, .. } = start else {
                 panic!("expected BidOnMap");
             };
             assert_ne!(water, 0, "water_maps must sample non-empty water");
@@ -3534,7 +3769,7 @@ mod rmap_match_tests {
         let plan_t2 = plan_pair_maps(6, false, true, 0.0, &mut rng);
         for (i, &spec) in plan_t2.iter().enumerate() {
             assert_eq!(spec, PairMapSpec::Random { with_water: true });
-            let (start, salt, label) = build_match_start(
+            let (start, salt, label, _) = build_match_start(
                 &a,
                 &b,
                 2,
@@ -3544,6 +3779,7 @@ mod rmap_match_tests {
                 MAX_TURNS,
                 1,
                 spec,
+                None,
                 None,
                 i,
                 &mut rng,
@@ -3643,8 +3879,21 @@ mod rmap_match_tests {
         let b = make_player(true);
         let plan = plan_pair_maps(16, false, true, 0.5, &mut rng);
         for (i, &spec) in plan.iter().enumerate() {
-            let (start, salt, label) =
-                build_match_start(&a, &b, 2, 3, 22, 1.0884, MAX_TURNS, 1, spec, None, i, &mut rng);
+            let (start, salt, label, _) = build_match_start(
+                &a,
+                &b,
+                2,
+                3,
+                22,
+                1.0884,
+                MAX_TURNS,
+                1,
+                spec,
+                None,
+                None,
+                i,
+                &mut rng,
+            );
             let MatchStart::State(ref opened) = start else {
                 panic!("expected MatchStart::State");
             };
@@ -3694,7 +3943,7 @@ mod rmap_match_tests {
         let mut rng = ChaCha8Rng::seed_from_u64(2026_1204);
 
         // 1. opening_turns=2 with turn_cap=40 -> stamped to turn_cap = 2 + 40 = 42.
-        let (start40, salt40, _) = build_match_start(
+        let (start40, salt40, _, _) = build_match_start(
             &a,
             &b,
             2,
@@ -3704,6 +3953,7 @@ mod rmap_match_tests {
             40,
             1,
             PairMapSpec::Default,
+            None,
             None,
             0,
             &mut rng,
@@ -3722,7 +3972,7 @@ mod rmap_match_tests {
         assert_eq!(g40.turn_cap, 42);
 
         // 2. opening_turns=2 with turn_cap=0 (No cap) -> stamped to 0.
-        let (start0, salt0, _) = build_match_start(
+        let (start0, salt0, _, _) = build_match_start(
             &a,
             &b,
             2,
@@ -3732,6 +3982,7 @@ mod rmap_match_tests {
             0,
             1,
             PairMapSpec::Default,
+            None,
             None,
             1,
             &mut rng,
@@ -3747,7 +3998,7 @@ mod rmap_match_tests {
         let mut book_state = MinionsState::with_bid(3);
         book_state.turn = 4;
         let fixed = vec![book_state];
-        let (start_bk, salt_bk, _) = build_match_start(
+        let (start_bk, salt_bk, _, _) = build_match_start(
             &a,
             &b,
             0,
@@ -3757,6 +4008,7 @@ mod rmap_match_tests {
             40,
             1,
             PairMapSpec::Default,
+            None,
             Some(&fixed),
             0,
             &mut rng,
@@ -3770,7 +4022,7 @@ mod rmap_match_tests {
         assert_eq!(g_bk.turn_cap, 44);
 
         // 4. Multi-point points_to_win=2/3 stamps cleanly across Turn-0, Turn-2, and --openings starts.
-        let (start_mp, salt_mp, _) = build_match_start(
+        let (start_mp, salt_mp, _, _) = build_match_start(
             &a,
             &b,
             2,
@@ -3780,6 +4032,7 @@ mod rmap_match_tests {
             60,
             2,
             PairMapSpec::Default,
+            None,
             None,
             2,
             &mut rng,
@@ -3792,7 +4045,7 @@ mod rmap_match_tests {
         assert_eq!(g_mp.points_to_win, 2);
         assert_eq!(g_mp.turn_cap, 62);
 
-        let (start_t0, salt_t0, _) = build_match_start(
+        let (start_t0, salt_t0, _, _) = build_match_start(
             &a,
             &b,
             0,
@@ -3802,6 +4055,7 @@ mod rmap_match_tests {
             90,
             3,
             PairMapSpec::Default,
+            None,
             None,
             3,
             &mut rng,
@@ -3818,5 +4072,112 @@ mod rmap_match_tests {
             play_match(&a, &b, 1, 2, 3, true, 0, 1.0, MAX_TURNS, 0, false, false, 0.0, 1, 1)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn eval_rosters_splits_and_side_balance() {
+        // 1. parse_eval_rosters and exact 1/3-1/3-1/3 quotas.
+        let spec = parse_eval_rosters("classic:1,asym4:1,random:1").unwrap();
+        assert_eq!(spec.len(), 3);
+        assert!(parse_eval_rosters("bogus:1").is_err());
+        assert!(parse_eval_rosters("classic:0,asym4:0").is_err());
+
+        for pairs in [6usize, 18, 24] {
+            let plan = plan_pair_rosters(pairs, &spec);
+            assert_eq!(plan.len(), pairs);
+            let n_cl = plan.iter().filter(|&&k| k == RosterKind::Classic).count();
+            let n_as = plan.iter().filter(|&&k| k == RosterKind::Asym4).count();
+            let n_rn = plan.iter().filter(|&&k| k == RosterKind::Random).count();
+            assert_eq!(n_cl, pairs / 3);
+            assert_eq!(n_as, pairs / 3);
+            assert_eq!(n_rn, pairs / 3);
+        }
+
+        // 2. eval_roster_for_pair produces canonical classic, K+W vs R+G asym4, and valid random.
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        let (r_cl, a_cl) = eval_roster_for_pair(RosterKind::Classic, &mut rng);
+        assert!(MinionsState::with_bid(0).with_roster(r_cl, a_cl).is_canonical_classic());
+        let (r_as, a_as) = eval_roster_for_pair(RosterKind::Asym4, &mut rng);
+        assert_eq!(
+            a_as[0],
+            (1u32 << 1) | (1u32 << 2) | (1u32 << 4),
+            "asym4 side 0 must be Z+K+W"
+        );
+        assert_eq!(
+            a_as[1],
+            (1u32 << 1) | (1u32 << 3) | (1u32 << 5),
+            "asym4 side 1 must be Z+R+G"
+        );
+        assert!(!MinionsState::with_bid(0).with_roster(r_as, a_as).is_canonical_classic());
+
+        let mut saw_sym = false;
+        let mut saw_asym = false;
+        for _ in 0..32 {
+            let (_r, av) = eval_roster_for_pair(RosterKind::Random, &mut rng);
+            assert_ne!(av[0], 0);
+            assert_ne!(av[1], 0);
+            if av[0] == av[1] {
+                saw_sym = true;
+            } else {
+                saw_asym = true;
+            }
+        }
+        assert!(saw_sym && saw_asym, "random eval split must sample both sym and asym");
+
+        // 3. Base state stamps identical roster+avail BEFORE color-swapping nets in play_match_with_rosters.
+        let a = make_player(true);
+        let b = make_player(true);
+        let (start_as, salt_as, _, rkind) = build_match_start(
+            &a,
+            &b,
+            0,
+            0,
+            0,
+            1.0,
+            4,
+            1,
+            PairMapSpec::Default,
+            Some(RosterKind::Asym4),
+            None,
+            0,
+            &mut rng,
+        );
+        assert_eq!(rkind, Some(RosterKind::Asym4));
+        let pair_slot = Mutex::new(None);
+        let bids_log = Mutex::new(Vec::new());
+        let g0 = resolve_match_start(
+            &start_as, salt_as, &a, &b, 0, false, 4, 1, 0, false, true, &pair_slot, &bids_log,
+        )
+        .unwrap();
+        let g1 = resolve_match_start(
+            &start_as, salt_as, &b, &a, 0, false, 4, 1, 0, false, false, &pair_slot, &bids_log,
+        )
+        .unwrap();
+        assert_eq!(g0.avail, a_as);
+        assert_eq!(g1.avail, a_as, "both games in an asym4 pair must share exact base avail");
+        assert_eq!(g0.roster.hash64, r_as.hash64);
+        assert_eq!(g1.roster.hash64, r_as.hash64);
+
+        let (score, wdl) = play_match_with_rosters(
+            &a,
+            &b,
+            3,
+            0,
+            0,
+            false,
+            0,
+            1.0,
+            4,
+            1,
+            false,
+            false,
+            0.0,
+            Some(&spec),
+            77,
+            1,
+        )
+        .unwrap();
+        assert!((0.0..=1.0).contains(&score));
+        assert_eq!(wdl[0] + wdl[1] + wdl[2], 6);
     }
 }

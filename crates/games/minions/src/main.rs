@@ -20,10 +20,13 @@ use clap::{ArgAction, Args, Parser, Subcommand};
 use minions_engine::bfs::{Evaluator, MaterialEval, Params as BfsParams};
 use minions_engine::game::{Minions, BID_MAX, BID_MIN, MAX_TURNS};
 use minions_engine::latgen::{
-    build_var_pool, parse_mp_probs, VarPoolConfig, HANDICAP_MEAN, HANDICAP_STD,
+    build_var_pool, parse_mp_probs, parse_roster_mix, VarPoolConfig, DEFAULT_ROSTER_MIX,
+    HANDICAP_MEAN, HANDICAP_STD,
 };
 use minions_engine::lattice::RootedParams;
-use minions_engine::stepsp::{apply_t1x, money_probe, parse_t1x_pairs, play_match, Player};
+use minions_engine::stepsp::{
+    apply_t1x, money_probe, parse_eval_rosters, parse_t1x_pairs, play_match_with_rosters, Player,
+};
 use minions_engine::tier1::T1Params;
 use playground_model_client::RemoteModelClient;
 
@@ -1131,6 +1134,10 @@ enum Cmd {
         /// Match points required to win (`1` = single board, `2`/`3` = multi-point match; default `1`).
         #[arg(long, default_value_t = 1)]
         points_to_win: u8,
+        /// Optional deterministic per-pair roster split (e.g. `"classic:1,asym4:1,random:1"`).
+        /// Assigns each pair's `(roster, avail)` before opening & color-swap and prints per-split sub-scores.
+        #[arg(long)]
+        eval_rosters: Option<String>,
     },
     /// The step search (best-first) against the old sampled-AZ MCTS, standard
     /// openings with bidding. Old side defaults to the old ladder's eval
@@ -2146,6 +2153,14 @@ struct LatticeGenArgs {
     /// the 10 standard 10×10 maps instead of random/default maps.
     #[arg(long, default_value_t = 0.0)]
     std_map_frac: f64,
+    /// Enable arbitrary 24-slot variable rosters (`arb24`): sample rosters via `--roster-mix`,
+    /// write compact `MLRS`/`MSTA`/`MLA2`/`MLAE` chunks, and stamp `ARB24` in `--out`.
+    #[arg(long)]
+    arb_roster: bool,
+    /// Comma-separated `kind:weight` mix for `--arb-roster` self-play
+    /// (default `"random:0.70,catalog:0.15,classic:0.10,asym4:0.05"`).
+    #[arg(long, default_value = DEFAULT_ROSTER_MIX)]
+    roster_mix: String,
 }
 
 /// A match spec naming a lattice net directory (tier1.onnx + tier2.onnx):
@@ -3311,7 +3326,7 @@ async fn main() -> anyhow::Result<()> {
                 minions_engine::pickbench::pick(&pos, &lp, &cfg, std::path::Path::new(&out), std::path::Path::new(&refs))?;
             }
         }
-        Cmd::StepsMatch { a, b, pairs, opening_turns, handicap, even_bid, opening_max, opening_decay, ep, seed, expansions, expansions_b, power, power_b, heads, threads, two_tier_a, two_tier_b, t2_c, t2_retries, t2_widen, n1, n1_b, lattice_inflight, lattice_inflight_b, no_lazy_witness, game_log, shadow, openings, random_maps, water_maps, std_map_frac, turn_cap, points_to_win } => {
+        Cmd::StepsMatch { a, b, pairs, opening_turns, handicap, even_bid, opening_max, opening_decay, ep, seed, expansions, expansions_b, power, power_b, heads, threads, two_tier_a, two_tier_b, t2_c, t2_retries, t2_widen, n1, n1_b, lattice_inflight, lattice_inflight_b, no_lazy_witness, game_log, shadow, openings, random_maps, water_maps, std_map_frac, turn_cap, points_to_win, eval_rosters } => {
             ensure!(
                 points_to_win >= 1,
                 "--points-to-win must be >= 1, got {points_to_win}"
@@ -3320,6 +3335,10 @@ async fn main() -> anyhow::Result<()> {
                 std_map_frac.is_finite() && (0.0..=1.0).contains(&std_map_frac),
                 "--std-map-frac must be in [0, 1], got {std_map_frac}"
             );
+            let eval_rosters = match eval_rosters.as_deref() {
+                Some(spec) => Some(parse_eval_rosters(spec)?),
+                None => None,
+            };
             // CUDA graphs on unless set (as chunked_match.py does; 2026-11-05)
             if std::env::var_os("LATTICE_CUDA_GRAPH").is_none() {
                 std::env::set_var("LATTICE_CUDA_GRAPH", "1");
@@ -3375,7 +3394,7 @@ async fn main() -> anyhow::Result<()> {
                 };
                 minions_engine::stepsp::set_match_names(&a, b);
                 let res = pb.and_then(|pb| {
-                    play_match(&pa, &pb, pairs, opening_turns, handicap, even_bid, opening_max, opening_decay, turn_cap, points_to_win, random_maps, water_maps, std_map_frac, seed + k as u64, threads)
+                    play_match_with_rosters(&pa, &pb, pairs, opening_turns, handicap, even_bid, opening_max, opening_decay, turn_cap, points_to_win, random_maps, water_maps, std_map_frac, eval_rosters.as_deref(), seed + k as u64, threads)
                 });
                 let (score, wdl) = match res {
                     Ok(r) => r,
@@ -3465,7 +3484,7 @@ async fn main() -> anyhow::Result<()> {
             let LatticeGenArgs {
             out, onnx, ep, batcher, workers, games, n1, inflight, n2, c1, c2, pw_c, pw_alpha, backup_p, backup_p_deep, widen_option, widen_weight, frac_visits, frac_temp, mutant_p, mutant_fast, mutant_cap, mutant_guide_temp, var_priors_skip_inherit, mutant_p_deep, mutant_warmup, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries,
             temp1, temp1_min_frac, phase5, explore, pcr_prob, pcr_n1, pcr_fast_value, decided_n1, decided_margin, decided_spread, decided_skip_rooted, turn_cap, points_to_win, mp_probs, decided_min_turn, decided_skip_quota, t1_early_n1, t1_early_turns, pick_lcb_c, pick_lcb_min_n, latgen_core_pool_burst, anchor, game_log, game_log_t2_every, from_start, random_handicap, handicap_std, handicap, ramp_secs, stepwise, step_search, step_n1, step_temp, step_dir_alpha, step_dir_frac, step_uniform_frac, dir1_alpha, dir1_frac, temp2, dir2_alpha, dir2_frac, from_end_mean, from_end_median, start_turn_mean, start_turn_max, open_turns_median, open_turns_spread, open_turns_zero_frac, turns_left_median, open_money_jitter, t1_final, drain_games, carryover, carryover_in, carryover_out, var_out, var_per_turn, var_early_mult, var_t1_prob, var_t1_temp, var_t2_temp, var_dir_alpha, var_dir_frac, var_no_chosen, random_start_parity, free_root_widen, early_widen_stop, deep_workers, deep_games, deep_n1, deep_backup_p, deep_t2_backfill, even_open_tau, even_open_tol, secs,
-            target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, harvest_prior, harvest_t2like, harvest_t2desc, harvest_exhausted, harvest_kid_turns, harvest_implicit, keep_tree, keep_tree_protect_top, harvest_t1, target_shrink, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_skip_forced, rooted_min_fates, rooted_min_moves, rooted_min_spawns, rooted_cap_moves, rooted_cap_spawns, rooted_spawn_debias, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_keep, rank_visits, rank_orders, rank_lcb_c, kth_cdf, kth_own, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_prior_floor, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, quick, quick_stages, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, ts_a, ts_b, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_ew_rel, core_pool_revisit_cap, core_pool_max_park, core_pool_burst_min_revisits, core_pool_burst_screen, core_pool_deep_min, core_pool_burst_cap, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, energy_1n_core_strict, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, pipeline, openings, open_workers, pool, refill_to, random_map_frac, water_frac, std_map_frac,
+            target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, harvest_prior, harvest_t2like, harvest_t2desc, harvest_exhausted, harvest_kid_turns, harvest_implicit, keep_tree, keep_tree_protect_top, harvest_t1, target_shrink, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_skip_forced, rooted_min_fates, rooted_min_moves, rooted_min_spawns, rooted_cap_moves, rooted_cap_spawns, rooted_spawn_debias, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_keep, rank_visits, rank_orders, rank_lcb_c, kth_cdf, kth_own, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_prior_floor, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, quick, quick_stages, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, ts_a, ts_b, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_ew_rel, core_pool_revisit_cap, core_pool_max_park, core_pool_burst_min_revisits, core_pool_burst_screen, core_pool_deep_min, core_pool_burst_cap, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, energy_1n_core_strict, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, pipeline, openings, open_workers, pool, refill_to, random_map_frac, water_frac, std_map_frac, arb_roster, roster_mix,
             } = *lg;
             minions_engine::steps::LAZY_WITNESS.store(!no_lazy_witness, std::sync::atomic::Ordering::Relaxed);
             if cuda_graph {
@@ -3491,6 +3510,11 @@ async fn main() -> anyhow::Result<()> {
             let mp_probs = match mp_probs.as_deref() {
                 Some(spec) => parse_mp_probs(spec)?,
                 None => Vec::new(),
+            };
+            let roster_mix = if arb_roster {
+                parse_roster_mix(&roster_mix)?
+            } else {
+                Vec::new()
             };
             ensure!(
                 points_to_win >= 1,
@@ -3673,6 +3697,8 @@ async fn main() -> anyhow::Result<()> {
                 random_map_frac,
                 water_frac,
                 std_map_frac,
+                arb_roster,
+                roster_mix,
                 open_workers: if open_workers > 0 { open_workers } else { std::thread::available_parallelism().map_or(8, |n| n.get()) },
             };
             let t_gen = std::time::Instant::now();
