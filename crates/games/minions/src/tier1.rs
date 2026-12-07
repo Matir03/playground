@@ -5584,13 +5584,7 @@ impl Tier1 {
                     l.nodes[n as usize].busy = false;
                 }
                 l.abandon(&mut cur);
-                let nd = &mut self.nodes[wt as usize];
-                nd.widening -= 1;
-                if nd.widening == 0 && (wt > 0 || nd.widen_done || cur.follow) {
-                    if let Some(lat) = nd.lattice.as_mut() {
-                        lat.clear_sat();
-                    }
-                }
+                self.nodes[wt as usize].widening -= 1;
             }
             self.end_visit(&v);
         }
@@ -7402,13 +7396,7 @@ impl Tier1 {
                     }
                     l.abandon(cur);
                     vis.widen = None;
-                    let nd = &mut self.nodes[wt as usize];
-                    nd.widening -= 1;
-                    if nd.widening == 0 && (wt > 0 || nd.widen_done) {
-                        if let Some(lat) = nd.lattice.as_mut() {
-                            lat.clear_sat();
-                        }
-                    }
+                    self.nodes[wt as usize].widening -= 1;
                     vis.trace.clear();
                     vis.aborted_at = wt;
                     continue;
@@ -7443,11 +7431,6 @@ impl Tier1 {
                     let nd = &mut self.nodes[wt as usize];
                     nd.widening -= 1;
                     nd.widen_done = true;
-                    if nd.widening == 0 {
-                        if let Some(lat) = nd.lattice.as_mut() {
-                            lat.clear_sat();
-                        }
-                    }
                     self.stats.widen_abandoned += 1;
                     if slow_turn_secs_cfg().0 {
                         eprintln!("widening still over budget at tier-1 node {wt}: abandoned");
@@ -7544,13 +7527,7 @@ impl Tier1 {
                             // Its request is never made.
                             l.nodes[*n as usize].busy = false;
                             l.abandon(&mut cur);
-                            let nd = &mut self.nodes[wt as usize];
-                            nd.widening -= 1;
-                            if nd.widening == 0 && (wt > 0 || nd.widen_done) {
-                                if let Some(lat) = nd.lattice.as_mut() {
-                                    lat.clear_sat();
-                                }
-                            }
+                            self.nodes[wt as usize].widening -= 1;
                             self.stats.widen_early_aborted += 1;
                             if widen_dump_on() {
                                 self.dump_widen(wt, &vis.trace, None);
@@ -7589,13 +7566,7 @@ impl Tier1 {
                                 if exhausted {
                                     self.nodes[wt as usize].widen_done = true;
                                 }
-                                let nd = &mut self.nodes[wt as usize];
-                                nd.widening -= 1;
-                                if nd.widening == 0 && (wt > 0 || nd.widen_done) {
-                                    if let Some(lat) = nd.lattice.as_mut() {
-                                        lat.clear_sat();
-                                    }
-                                }
+                                self.nodes[wt as usize].widening -= 1;
                                 self.core_pool_or_insert(wt).widen_capped += 1;
                                 vis.trace.clear();
                                 vis.aborted_at = wt;
@@ -7713,13 +7684,7 @@ impl Tier1 {
                         // The focus has no completion: stop focusing there.
                         self.focus_dead = true;
                         vis.widen = None;
-                        let nd = &mut self.nodes[0];
-                        nd.widening -= 1;
-                        if nd.widening == 0 && nd.widen_done {
-                            if let Some(lat) = nd.lattice.as_mut() {
-                                lat.clear_sat();
-                            }
-                        }
+                        self.nodes[0].widening -= 1;
                         self.end_visit(vis);
                         if self.root_inflight == 0 {
                             self.flush_all_lazy();
@@ -7731,13 +7696,7 @@ impl Tier1 {
                         // completes: flag it (the caller steps back).
                         self.root_dead = true;
                         vis.widen = None;
-                        let nd = &mut self.nodes[0];
-                        nd.widening -= 1;
-                        if nd.widening == 0 && nd.widen_done {
-                            if let Some(lat) = nd.lattice.as_mut() {
-                                lat.clear_sat();
-                            }
-                        }
+                        self.nodes[0].widening -= 1;
                         self.end_visit(vis);
                         if self.root_inflight == 0 {
                             self.flush_all_lazy();
@@ -7748,13 +7707,7 @@ impl Tier1 {
                         // The reused partial turn has no completion left.
                         let dead_wstart = vis.wstart;
                         vis.widen = None;
-                        let nd = &mut self.nodes[wt as usize];
-                        nd.widening -= 1;
-                        if nd.widening == 0 && (wt > 0 || nd.widen_done) {
-                            if let Some(lat) = nd.lattice.as_mut() {
-                                lat.clear_sat();
-                            }
-                        }
+                        self.nodes[wt as usize].widening -= 1;
                         self.stats.reuse_exhausted += 1;
                         if self.params.kill_reuse_dead {
                             let children: Vec<u32> = self.nodes[wt as usize].children.clone();
@@ -7788,11 +7741,6 @@ impl Tier1 {
                         } else if !nd.widen_done && !empty_live_root {
                             nd.widen_done = true;
                             self.stats.widen_dropped += 1;
-                        }
-                        if nd.widening == 0 && (wt > 0 || nd.widen_done) {
-                            if let Some(lat) = nd.lattice.as_mut() {
-                                lat.clear_sat();
-                            }
                         }
                         vis.aborted_at = wt;
                         continue;
@@ -7901,13 +7849,7 @@ impl Tier1 {
                             let core = self.lattice(wt).sink_core_info(&cur.path, sink);
                             let sink_energy = self.lattice(wt).nodes[sink as usize].energy;
                             vis.widen = None;
-                            let nd = &mut self.nodes[wt as usize];
-                            nd.widening -= 1;
-                            if nd.widening == 0 && (wt > 0 || nd.widen_done) {
-                                if let Some(lat) = nd.lattice.as_mut() {
-                                    lat.clear_sat();
-                                }
-                            }
+                            self.nodes[wt as usize].widening -= 1;
                             if self.core_pool_active_at(wt) {
                                 let (cnt_c, n_c, r_c) = self.node_core_stats(wt, core.core_key);
                                 let cap_c = self.core_pool_cap_for(n_c, r_c);
@@ -7932,13 +7874,7 @@ impl Tier1 {
                                         },
                                     );
                                     if self.params.t2_take && self.lattice_mut(wt).take(sink)? {
-                                        let nd = &mut self.nodes[wt as usize];
-                                        nd.widen_done = true;
-                                        if nd.widening == 0 {
-                                            if let Some(lat) = nd.lattice.as_mut() {
-                                                lat.clear_sat();
-                                            }
-                                        }
+                                        self.nodes[wt as usize].widen_done = true;
                                     }
                                     vis.aborted_at = wt;
                                     continue;
@@ -7994,11 +7930,6 @@ impl Tier1 {
                         } else if !nd.widen_done {
                             nd.widen_done = true;
                             self.stats.widen_dropped += 1;
-                        }
-                        if nd.widening == 0 && (wt > 0 || nd.widen_done) {
-                            if let Some(lat) = nd.lattice.as_mut() {
-                                lat.clear_sat();
-                            }
                         }
                     }
                 }
@@ -16791,13 +16722,7 @@ mod stall_fix_tests {
             .expect("expected a non-empty interior node with lattice");
 
         // 1) Non-empty interior node (`wt > 0 && !children.is_empty()`) over `widen_budget`
-        // must abandon directly without switching to `cur.follow = true`, and drop `l.sat`.
-        t.nodes[wt as usize]
-            .lattice
-            .as_mut()
-            .unwrap()
-            .ensure_sat_for_test();
-        assert!(t.nodes[wt as usize].lattice.as_ref().unwrap().has_sat());
+        // must abandon directly without switching to `cur.follow = true`.
         let followed0 = t.stats.widen_followed;
         let abandoned0 = t.stats.widen_abandoned;
         let mut vis = t.visit();
@@ -16809,24 +16734,15 @@ mod stall_fix_tests {
         let _ = t.advance(&mut vis).expect("advance over-budget interior");
         assert_eq!(
             t.stats.widen_followed, followed0,
-            "non-empty interior node must not enter follow/SAT mode"
+            "non-empty interior node must not enter follow mode"
         );
         assert_eq!(t.stats.widen_abandoned, abandoned0 + 1);
         assert!(t.nodes[wt as usize].widen_done);
         assert_eq!(t.nodes[wt as usize].widening, 0);
-        assert!(
-            !t.nodes[wt as usize].lattice.as_ref().unwrap().has_sat(),
-            "abandoning widening with widening==0 must clear l.sat"
-        );
         t.drop_visits(&mut vec![vis]);
 
         // 2) Sibling in-flight widening on `wt > 0` once `widen_done == true` must immediately
-        // abandon without calling `l.advance` or preserving `l.sat`.
-        t.nodes[wt as usize]
-            .lattice
-            .as_mut()
-            .unwrap()
-            .ensure_sat_for_test();
+        // abandon without calling `l.advance`.
         let wt_nodes0 = t.nodes[wt as usize].lattice.as_ref().unwrap().nodes.len();
         let wt_sat0 = t.nodes[wt as usize].lattice.as_ref().unwrap().stats.sat_calls;
         let mut sib = t.visit();
@@ -16848,13 +16764,9 @@ mod stall_fix_tests {
         assert_eq!(
             t.nodes[wt as usize].lattice.as_ref().unwrap().stats.sat_calls,
             wt_sat0,
-            "sibling on widen_done interior node must not run SAT on wt"
+            "sibling on widen_done interior node must not run fallback resolution on wt"
         );
         assert_eq!(t.nodes[wt as usize].widening, 0);
-        assert!(
-            !t.nodes[wt as usize].lattice.as_ref().unwrap().has_sat(),
-            "sibling abandon must drop l.sat when widening reaches 0"
-        );
         t.drop_visits(&mut vec![sib]);
 
         // 3) Empty interior node (`wt > 0 && children.is_empty()`) over `widen_budget`
@@ -16963,69 +16875,6 @@ mod stall_fix_tests {
         assert!(
             !t.nodes[0].widen_done,
             "empty root with live lattice must not lock widen_done=true on follow give-up"
-        );
-    }
-
-    #[test]
-    fn interior_idle_widening_drops_sat_while_root_keeps_it() {
-        let pos = MinionsState::with_bid(0);
-        let st = StepState::begin(&pos, 79);
-        let params = T1Params {
-            pw_c: 4.0,
-            pw_alpha: 0.5,
-            pw_c_deep: 2.0,
-            ..T1Params::default()
-        };
-        let mut t = Tier1::new(st, params);
-        t.run(&HashLatticeEval, 20).expect("seed search");
-        let wt = (1..t.nodes.len() as u32)
-            .find(|&id| {
-                let nd = &t.nodes[id as usize];
-                nd.lattice.is_some()
-                    && !nd.children.is_empty()
-                    && !nd.widen_done
-                    && nd.terminal.is_none()
-            })
-            .expect("expected an active interior node with lattice");
-
-        // 1) Dropping the last widening visit on an interior node (`wt > 0`) clears `l.sat`
-        // even when `widen_done == false`, preventing idle interior CaDiCaL solvers from
-        // accumulating 10+ GiB of live glibc RAM across 1,000+ Tier-1 lattices.
-        t.nodes[wt as usize]
-            .lattice
-            .as_mut()
-            .unwrap()
-            .ensure_sat_for_test();
-        assert!(t.nodes[wt as usize].lattice.as_ref().unwrap().has_sat());
-        let mut vis = t.visit();
-        t.virtual_loss(wt, 1.0);
-        vis.path = vec![0, wt];
-        vis.widen = Some((wt, Cursor::at(0, 0.0), 0));
-        t.nodes[wt as usize].widening = 1;
-        t.drop_visits(&mut vec![vis]);
-        assert_eq!(t.nodes[wt as usize].widening, 0);
-        assert!(!t.nodes[wt as usize].widen_done);
-        assert!(
-            !t.nodes[wt as usize].lattice.as_ref().unwrap().has_sat(),
-            "idle interior lattice (wt > 0, widening == 0) must drop l.sat"
-        );
-
-        // 2) Root (`wt == 0`) with `widen_done == false` keeps `l.sat` warm across widenings.
-        t.nodes[0].widen_done = false;
-        t.nodes[0]
-            .lattice
-            .as_mut()
-            .unwrap()
-            .ensure_sat_for_test();
-        let mut v_root = t.visit();
-        v_root.path = vec![0];
-        v_root.widen = Some((0, Cursor::at(0, 0.0), 0));
-        t.nodes[0].widening = 1;
-        t.drop_visits(&mut vec![v_root]);
-        assert_eq!(t.nodes[0].widening, 0);
-        assert!(
-            t.nodes[0].lattice.as_ref().unwrap().has_sat(),
-            "root lattice (wt == 0, widen_done == false) must keep l.sat warm"
         );
     }
 }

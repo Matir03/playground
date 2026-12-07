@@ -41,7 +41,7 @@ use std::env;
 use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::{ErrorKind, Write};
-use std::mem;
+use std::mem::{self, replace};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -788,6 +788,10 @@ impl CarryoverMeta {
 pub struct CarriedGame {
     pub salt: u64,
     pub gens_carried: u16,
+    /// Match turn at which the current board began (`0` for board 1; updated on multi-point
+    /// board resets). Stored in the 2-byte reserved header slot of `MCAR` v1 for full
+    /// forward/backward compatibility with existing `carryover.bin` files.
+    pub board_start_turn: u16,
     pub state: Vec<u8>,
     pub lv_pending: Vec<(Vec<u8>, u8)>,
     pub final_pending: Vec<(Vec<u8>, u32)>,
@@ -831,7 +835,7 @@ pub fn save_carryover(path: &Path, meta: CarryoverMeta, games: &[CarriedGame]) -
         );
         b.extend_from_slice(&g.salt.to_le_bytes());
         b.extend_from_slice(&g.gens_carried.to_le_bytes());
-        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&g.board_start_turn.to_le_bytes());
         b.extend_from_slice(&g.state);
         b.extend_from_slice(&(g.lv_pending.len() as u32).to_le_bytes());
         for (rec, mover) in &g.lv_pending {
@@ -1022,9 +1026,17 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<CarryoverL
             path.display()
         );
         let gens_carried = u16::from_le_bytes(take(&mut pos, 2)?.try_into().unwrap());
-        let _pad = take(&mut pos, 2)?;
+        let raw_board_start = u16::from_le_bytes(take(&mut pos, 2)?.try_into().unwrap());
         let raw_state = take(&mut pos, state_bytes)?;
         let real = Minions::decode_state(raw_state)?;
+        let board_start_turn = if raw_board_start == 0 && real.scores != [0, 0] {
+            // Legacy MCAR v1 files wrote `0u16` padding; conservatively anchor resumed
+            // multi-point boards (`scores != [0, 0]`) at `real.turn` so decided early-stop
+            // never triggers prematurely on a freshly reset board.
+            real.turn
+        } else {
+            raw_board_start.min(real.turn)
+        };
         let state = if upgrade {
             Minions::encode_state(&real)
         } else {
@@ -1099,6 +1111,7 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<CarryoverL
         games.push(CarriedGame {
             salt,
             gens_carried,
+            board_start_turn,
             state,
             lv_pending,
             final_pending,
@@ -2300,6 +2313,9 @@ struct Worker<'a> {
     carryover_out: Option<&'a Mutex<Vec<CarriedGame>>>,
     /// Number of prior generations each active carried-over game (keyed by `salt`) has crossed.
     carryover_age: HashMap<u64, u16>,
+    /// Match turn at which the current board started for each active game (keyed by `salt`;
+    /// absent or `0` on board 1, updated to `child.state.base.turn` on multi-point board resets).
+    board_start_turn: HashMap<u64, u16>,
     /// [`GenConfig::t1_final`] / [`GenConfig::drain_games`]: stopping -- no new games, the ones in play finish.
     draining: bool,
     /// Hard abort flag set when another worker hits an `Err`, bypassing drain so workers exit at once.
@@ -2598,6 +2614,7 @@ impl Worker<'_> {
             let taken = self.lv_t1_pending.contains_key(&salt)
                 || self.pending.contains_key(&salt)
                 || self.carryover_age.contains_key(&salt)
+                || self.board_start_turn.contains_key(&salt)
                 || self.glog.as_ref().is_some_and(|g| g.live.contains_key(&salt));
             if !taken {
                 return salt;
@@ -2626,6 +2643,9 @@ impl Worker<'_> {
             }
         }
         self.carryover_age.insert(cg.salt, cg.gens_carried);
+        if cg.board_start_turn > 0 {
+            self.board_start_turn.insert(cg.salt, cg.board_start_turn);
+        }
         self.c.carryover_in_games.fetch_add(1, Relaxed);
         self.c.carryover_in_records.fetch_add(pending_n, Relaxed);
         Ok(self.search(s, None))
@@ -2666,10 +2686,12 @@ impl Worker<'_> {
                         .remove(&salt)
                         .unwrap_or(0)
                         .saturating_add(1);
+                    let board_start_turn = self.board_start_turn.remove(&salt).unwrap_or(0);
                     paused_recs += (lv_pending.len() + final_pending.len()) as u64;
                     paused.push(CarriedGame {
                         salt,
                         gens_carried,
+                        board_start_turn,
                         state: Minions::encode_state(&real),
                         lv_pending,
                         final_pending,
@@ -2721,6 +2743,7 @@ impl Worker<'_> {
                 if self.lv_t1_pending.contains_key(&s.salt)
                     || self.pending.contains_key(&s.salt)
                     || self.carryover_age.contains_key(&s.salt)
+                    || self.board_start_turn.contains_key(&s.salt)
                     || self.glog.as_ref().is_some_and(|g| g.live.contains_key(&s.salt))
                 {
                     s.salt = self.fresh_salt();
@@ -3310,13 +3333,15 @@ impl Worker<'_> {
                     } else {
                         self.turn_budget(*full_turn, played)
                     };
+                    let salt = t1.nodes[0].state.salt;
+                    let board_start = self.board_start_turn.get(&salt).copied().unwrap_or(0);
                     let decided_eligible = rank.is_none()
                         && *full_turn
                         && !self.cfg.stepwise
                         && !self.cfg.anchor
                         && !self.cfg.deep_game
                         && self.cfg.decided_n1 > 0
-                        && decided_turn_ok(root_state, self.cfg.decided_min_turn)
+                        && decided_turn_ok(root_state, board_start, self.cfg.decided_min_turn)
                         && self.cfg.decided_n1 < base_budget;
                     if decided_eligible
                         && *decided == DecidedState::Pending
@@ -5307,7 +5332,12 @@ impl Worker<'_> {
         };
         if self.cfg.keep_tree && !ended {
             // The played turn's search goes on as the next turn's.
+            let salt = t1.nodes[0].state.salt;
+            let prev_scores = t1.nodes[0].state.real_base().scores;
             let s = t1.nodes[pick as usize].state.clone();
+            if s.base.points_to_win > 1 && s.real_base().scores != prev_scores {
+                self.board_start_turn.insert(salt, s.base.turn);
+            }
             let mut t = mem::replace(t1, Tier1::new(s, self.t1_params()));
             t.reroot(pick);
             let started = t.nodes[0].n.saturating_sub(1);
@@ -5356,9 +5386,16 @@ impl Worker<'_> {
             } else {
                 self.finish_lv_t1(salt, 0, 0)?;
             }
+            self.board_start_turn.remove(&salt);
             self.new_game()?
         } else {
+            let prev_scores = from.real_base().scores;
             let child = &mut t1.nodes[pick as usize];
+            if child.state.base.points_to_win > 1
+                && child.state.real_base().scores != prev_scores
+            {
+                self.board_start_turn.insert(salt, child.state.base.turn);
+            }
             let s = child.state.clone();
             let lat = child.lattice.take();
             self.search(s, lat)
@@ -5777,13 +5814,16 @@ impl Worker<'_> {
                 self.finish_pending(salt, None, &last, v)?;
             }
             self.carryover_age.remove(&salt);
+            self.board_start_turn.remove(&salt);
             return Ok(Next::Replace(self.fresh()?));
         }
         let root = &t1.nodes[0];
         let eq_slope =
             match_equity_slope(root.state.base.scores, root.state.base.points_to_win);
         let played = u32::from(played_turns(self.cfg, &root.state.base));
-        let root_decided_ok = decided_turn_ok(&root.state.base, self.cfg.decided_min_turn);
+        let board_start = self.board_start_turn.get(&salt).copied().unwrap_or(0);
+        let root_decided_ok =
+            decided_turn_ok(&root.state.base, board_start, self.cfg.decided_min_turn);
         let (eff_temp1, eff_dir1_frac) = effective_temp1_dir1(self.cfg, played);
         if decided_stopped {
             self.c.decided_stops.fetch_add(1, Relaxed);
@@ -6027,12 +6067,14 @@ impl Worker<'_> {
                 self.finish_pending(salt, Some(&from), &last, v)?;
             }
             self.carryover_age.remove(&salt);
+            self.board_start_turn.remove(&salt);
             out.extend(self.fresh()?);
         } else if first_turn_only() {
             // LATGEN_FIRST_TURN_ONLY: the game ends after its one searched turn; first_turns.jsonl gets the start
             // position and the played turn's resulting one (2026-11-19: deep verdicts on each search's choice)
             self.finish_lv_t1(salt, 0, 0)?;
             self.carryover_age.remove(&salt);
+            self.board_start_turn.remove(&salt);
             let root = &t1.nodes[0];
             let ch = &t1.nodes[pick as usize];
             let line = json!({
@@ -6057,97 +6099,73 @@ impl Worker<'_> {
                 .open(self.cfg.out.join("first_turns.jsonl"))
                 .and_then(|mut f| f.write_all(buf.as_bytes()))?;
             out.extend(self.fresh()?);
-        } else if self.cfg.turn_cap > 0
-            && child.state.base.points_to_win > 1
-            && child.state.real_base().scores != prev_scores
-        {
+        } else {
+            let board_reset = child.state.base.points_to_win > 1
+                && child.state.real_base().scores != prev_scores;
+            if board_reset {
+                self.board_start_turn.insert(salt, child.state.base.turn);
+            }
             // When a multi-point match scores a board point and resets the board, clamp `turn_cap`
             // to `turn + cfg.turn_cap * rem_boards` (e.g. `turn + cfg.turn_cap` on a deciding 1-1
             // or 2-2 board) so unused earlier-board budget cannot turn the deciding board into a
             // 100+ turn unit-heavy stalemate. If `turn_cap` shrank, start a fresh root rather than
             // reusing a subtree stamped with the old `turn_cap`.
-            let mut next_real = child.state.real_base();
-            let clamped = clamp_reset_turn_cap(&mut next_real, self.cfg.turn_cap);
-            if clamped {
-                let s = StepState::begin_after(&next_real, salt, *child.state.done());
-                out.push(self.search(s, None));
-            } else if self.cfg.keep_tree {
-                let s = child.state.clone();
-                let mut t = mem::replace(t1, Tier1::new(s, self.t1_params()));
-                t.reroot(pick);
-                let next_full = self.pcr_draw_full(&t.nodes[0].state);
-                let next_cap = if self.cfg.step_n1 > 0 {
-                    self.step_budget()
+            let clamped = if self.cfg.turn_cap > 0 && board_reset {
+                let mut next_real = child.state.real_base();
+                if clamp_reset_turn_cap(&mut next_real, self.cfg.turn_cap) {
+                    let s = StepState::begin_after(&next_real, salt, *child.state.done());
+                    out.push(self.search(s, None));
+                    true
                 } else {
-                    let next_played = played_turns(self.cfg, &t.nodes[0].state.base);
-                    self.turn_budget(next_full, next_played)
-                };
-                let started = if t.nodes[0].children.is_empty() {
-                    t.nodes[0].widen_done = false;
-                    0
-                } else {
-                    t.nodes[0].n.saturating_sub(1).min(next_cap)
-                };
-                self.c.kept_turns.fetch_add(1, Relaxed);
-                self.c.kept_visits.fetch_add(u64::from(started), Relaxed);
-                out.push(Task::Search {
-                    t1: t,
-                    started,
-                    vis: Vec::new(),
-                    step: 0,
-                    recorded: NONE,
-                    cur: 0,
-                    trail: Vec::new(),
-                    rank: None,
-                    full_turn: next_full,
-                    decided: DecidedState::Pending,
-                });
+                    false
+                }
             } else {
-                let s = child.state.clone();
-                let lat = child.lattice.take();
-                out.push(self.search(s, lat));
+                false
+            };
+            if !clamped {
+                if self.cfg.keep_tree {
+                    // The played turn's search goes on as the next turn's (its
+                    // visits count toward the next budget).
+                    let s = child.state.clone();
+                    let mut t = replace(t1, Tier1::new(s, self.t1_params()));
+                    t.reroot(pick);
+                    let next_full = self.pcr_draw_full(&t.nodes[0].state);
+                    let next_cap = if self.cfg.step_n1 > 0 {
+                        self.step_budget()
+                    } else {
+                        let next_played = played_turns(self.cfg, &t.nodes[0].state.base);
+                        self.turn_budget(next_full, next_played)
+                    };
+                    // Guard: an interior node may have abandoned widening with 0 children
+                    // (`widen_done = true`) while still holding `n >= pcr_n1 + 1` backup visits;
+                    // reset `widen_done` and `started = 0` so at least 1 root widening runs
+                    // before `finish_turn` indexes `root.children`.
+                    let started = if t.nodes[0].children.is_empty() {
+                        t.nodes[0].widen_done = false;
+                        0
+                    } else {
+                        t.nodes[0].n.saturating_sub(1).min(next_cap)
+                    };
+                    self.c.kept_turns.fetch_add(1, Relaxed);
+                    self.c.kept_visits.fetch_add(u64::from(started), Relaxed);
+                    out.push(Task::Search {
+                        t1: t,
+                        started,
+                        vis: Vec::new(),
+                        step: 0,
+                        recorded: NONE,
+                        cur: 0,
+                        trail: Vec::new(),
+                        rank: None,
+                        full_turn: next_full,
+                        decided: DecidedState::Pending,
+                    });
+                } else {
+                    let s = child.state.clone();
+                    let lat = child.lattice.take();
+                    out.push(self.search(s, lat));
+                }
             }
-        } else if self.cfg.keep_tree {
-            // The played turn's search goes on as the next turn's (its
-            // visits count toward the next budget).
-            let s = child.state.clone();
-            let mut t = mem::replace(t1, Tier1::new(s, self.t1_params()));
-            t.reroot(pick);
-            let next_full = self.pcr_draw_full(&t.nodes[0].state);
-            let next_cap = if self.cfg.step_n1 > 0 {
-                self.step_budget()
-            } else {
-                let next_played = played_turns(self.cfg, &t.nodes[0].state.base);
-                self.turn_budget(next_full, next_played)
-            };
-            // Guard: an interior node may have abandoned widening with 0 children
-            // (`widen_done = true`) while still holding `n >= pcr_n1 + 1` backup visits;
-            // reset `widen_done` and `started = 0` so at least 1 root widening runs
-            // before `finish_turn` indexes `root.children`.
-            let started = if t.nodes[0].children.is_empty() {
-                t.nodes[0].widen_done = false;
-                0
-            } else {
-                t.nodes[0].n.saturating_sub(1).min(next_cap)
-            };
-            self.c.kept_turns.fetch_add(1, Relaxed);
-            self.c.kept_visits.fetch_add(u64::from(started), Relaxed);
-            out.push(Task::Search {
-                t1: t,
-                started,
-                vis: Vec::new(),
-                step: 0,
-                recorded: NONE,
-                cur: 0,
-                trail: Vec::new(),
-                rank: None,
-                full_turn: next_full,
-                decided: DecidedState::Pending,
-            });
-        } else {
-            let s = child.state.clone();
-            let lat = child.lattice.take();
-            out.push(self.search(s, lat));
         }
         Ok(Next::Replace(out))
     }
@@ -6971,15 +6989,16 @@ fn played_turns(cfg: &GenConfig, state: &MinionsState) -> u16 {
 }
 
 /// Whether `decided_n1` early stop / `decided_skip_rooted` is eligible at `state`:
-/// anchored to `turns_left <= MAX_TURNS - decided_min_turn` so `decided_min_turn = 14`
-/// means `turns_left <= 16` at any cap (30/40/50) and never fires early when `turns_left > 16`.
+/// gates on per-board turns played (`state.turn - board_start_turn >= decided_min_turn`)
+/// uniformly across 1-pt and multi-point boards (non-deciding `0-0`/`0-1` and deciding
+/// `1-1`/`2-2` boards) regardless of `turn_cap`.
 #[inline]
-fn decided_turn_ok(state: &MinionsState, decided_min_turn: u32) -> bool {
+fn decided_turn_ok(state: &MinionsState, board_start_turn: u16, decided_min_turn: u32) -> bool {
     if decided_min_turn == 0 {
         return true;
     }
-    let min_t = decided_min_turn.min(u32::from(MAX_TURNS)) as u16;
-    state.turns_left() <= MAX_TURNS.saturating_sub(min_t)
+    let board_turn = state.turn.saturating_sub(board_start_turn);
+    u32::from(board_turn) >= decided_min_turn
 }
 
 /// Compute turn-scheduled `(temp1, dir1_frac)` for a root search at `turn`.
@@ -7027,10 +7046,15 @@ fn t1_quota_progress(cfg: &GenConfig, c: &GenCounters) -> u64 {
     }
 }
 
-/// Return `true` when root `t1.nodes[0]` is decisively won/lost
-/// (`|root_q - even_q| >= margin * eq_slope`, where `even_q = match_equity_even` and
-/// `eq_slope = match_equity_slope` so thresholds stay scale-invariant across 1-pt / multi-point)
+/// Return `true` when root `t1.nodes[0]` is decisively won/lost for BOTH the current board
+/// (`|root_q - even_q| >= margin * eq_slope`) AND the overall match (`|root_q - 0.5| >= margin`),
 /// AND the visited root children have flat top-quarter Q spread (`q_best - q_p75 <= spread * eq_slope`).
+///
+/// Requiring both `|root_q - even_q| >= margin * eq_slope` and `|root_q - 0.5| >= margin` ensures:
+/// - Even multi-point boards (`Q ≈ even_q`, e.g. 0.75 at 2-pt 1-0) never trigger.
+/// - Close-match multi-point boards where the leader is losing the current board (`Q ≈ 0.60` at 1-0,
+///   heading to deciding 1-1 where bankroll carry matters) never trigger.
+/// - Truly decided boards/matches (`Q >= 0.747` / `<= 0.253` on 1-pt or `Q >= 0.874` on 2-pt 1-0) do.
 ///
 /// When `min_child_visits > 0`, restricts the spread check to verified children with
 /// `done_n >= min_child_visits` and requires at least 2 verified children when multiple
@@ -7043,7 +7067,10 @@ fn is_decided_turn(t1: &Tier1, margin: f32, spread: f32, min_child_visits: u32) 
     let even_q = match_equity_even(scores, ptw);
     let eq_slope = match_equity_slope(scores, ptw);
     let root_q = t1.root_value();
-    if !root_q.is_finite() || (root_q - even_q).abs() < f64::from(margin) * eq_slope {
+    if !root_q.is_finite()
+        || (root_q - even_q).abs() < f64::from(margin) * eq_slope
+        || (root_q - 0.5).abs() < f64::from(margin)
+    {
         return false;
     }
     if root.children.is_empty() {
@@ -7506,6 +7533,7 @@ fn make_worker<'a>(
         carryover_in: None,
         carryover_out: None,
         carryover_age: HashMap::new(),
+        board_start_turn: HashMap::new(),
         draining: false,
         abort: None,
         #[cfg(test)]
@@ -8901,7 +8929,7 @@ fn first_turn_only() -> bool {
 mod tests {
     use std::collections::HashSet;
     use std::env;
-    use std::fs::{self, create_dir_all, read_to_string, write as fs_write};
+    use std::fs::{self, create_dir_all, read as fs_read, read_to_string, write as fs_write};
     use std::io::Write;
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::path::{Path, PathBuf};
@@ -10868,6 +10896,7 @@ mod tests {
             CarriedGame {
                 salt: 0x1111_2222_3333_4444,
                 gens_carried: 1,
+                board_start_turn: 0,
                 state: Minions::encode_state(&s1),
                 lv_pending: vec![(rec1.clone(), 0), (rec2.clone(), 1)],
                 final_pending: vec![(Minions::encode_state(&s1), 42)],
@@ -10876,6 +10905,7 @@ mod tests {
             CarriedGame {
                 salt: 0x5555_6666_7777_8888,
                 gens_carried: 3,
+                board_start_turn: 0,
                 state: Minions::encode_state(&s2),
                 lv_pending: Vec::new(),
                 final_pending: Vec::new(),
@@ -10980,6 +11010,7 @@ mod tests {
         let term_game = CarriedGame {
             salt: 777,
             gens_carried: 1,
+            board_start_turn: 0,
             state: Minions::encode_state(&term),
             lv_pending: Vec::new(),
             final_pending: Vec::new(),
@@ -13398,6 +13429,7 @@ mod tests {
             CarriedGame {
                 salt: 101,
                 gens_carried: 1,
+                board_start_turn: 0,
                 state: Minions::encode_state(&g_cap40),
                 lv_pending: Vec::new(),
                 final_pending: Vec::new(),
@@ -13406,6 +13438,7 @@ mod tests {
             CarriedGame {
                 salt: 102,
                 gens_carried: 1,
+                board_start_turn: 0,
                 state: Minions::encode_state(&g_uncapped),
                 lv_pending: Vec::new(),
                 final_pending: Vec::new(),
@@ -13428,6 +13461,7 @@ mod tests {
             &[CarriedGame {
                 salt: 103,
                 gens_carried: 1,
+                board_start_turn: 0,
                 state: Minions::encode_state(&g_at_cap),
                 lv_pending: Vec::new(),
                 final_pending: Vec::new(),
@@ -13517,21 +13551,20 @@ mod tests {
 
     #[test]
     fn decided_turn_ok_played_turns_and_log_end_root_necro_kill() {
-        // 1. decided_turn_ok gates on turns_left <= 16 when decided_min_turn == 14.
-        let check = |turn: u16, cap: u16| -> bool {
+        // 1. decided_turn_ok gates on per-board turns played (`turn - board_start_turn >= 14`).
+        let check = |turn: u16, board_start: u16, cap: u16| -> bool {
             let mut s = MinionsState::with_bid(0).with_turn_cap(cap);
             s.turn = turn;
-            decided_turn_ok(&s, 14)
+            decided_turn_ok(&s, board_start, 14)
         };
-        assert!(!check(13, 30));
-        assert!(check(14, 30));
-        assert!(!check(23, 40));
-        assert!(check(24, 40));
-        assert!(!check(33, 50));
-        assert!(check(34, 50));
-        assert!(!check(17, 34));
-        assert!(check(18, 34));
-        assert!(!check(80, 0), "uncapped games must never trigger decided_min_turn=14");
+        assert!(!check(13, 0, 30));
+        assert!(check(14, 0, 30));
+        assert!(!check(13, 0, 50));
+        assert!(check(14, 0, 50));
+        assert!(check(14, 0, 100), "non-deciding MP board 1 must gate on board_turn >= 14");
+        assert!(!check(39, 26, 100), "MP board 2 reset at turn 26 must block until turn 40");
+        assert!(check(40, 26, 100), "MP board 2 reset at turn 26 must unlock at turn 40");
+        assert!(check(80, 0, 0), "uncapped games also gate on board_turn >= 14");
 
         // 2. played_turns anchors per-turn schedules to opening-invariant played turns.
         let dir = tempdir().unwrap();
@@ -14174,11 +14207,13 @@ mod tests {
             "2-pt (1-0) spread 0.015 exceeds scaled spread 0.02 * 0.5 = 0.01"
         );
 
-        // Decisively losing board while up 1-0 (V_board = 0.20 -> root_q = 0.60): decided!
+        // Losing current board while up 1-0 (V_board = 0.20 -> root_q = 0.60): match is still
+        // close (|0.60 - 0.50| = 0.10 < 0.23, heading to deciding 1-1 where bankroll carry matters)
+        // so dual gate MUST keep it NOT decided!
         set_qs(&mut t2, 0.60, &[0.596, 0.598, 0.600, 0.603]);
         assert!(
-            is_decided_turn(&t2, 0.23, 0.02, 0),
-            "2-pt (1-0) V_board=0.20 (root_q=0.60) with flat spread must be marked decided"
+            !is_decided_turn(&t2, 0.23, 0.02, 0),
+            "2-pt (1-0) V_board=0.20 (root_q=0.60) has |Q-0.5|<margin and must NOT be marked decided"
         );
 
         // 2. 3-pt (2-0) in mover's canonical POV: even_q = 0.875, eq_slope = 0.25.
@@ -14300,5 +14335,156 @@ mod tests {
         unc.scores = [1, 1];
         assert!(!clamp_reset_turn_cap(&mut unc, 50));
         assert_eq!(unc.turn_cap, 0);
+    }
+
+    #[test]
+    fn decided_turn_ok_mp_boards_dual_gate_and_carryover_compat() {
+        let mut rng = ChaCha8Rng::seed_from_u64(4242);
+        let base = random_opening(8, 1.0884, &mut rng).0;
+
+        // 1. Per-board turn gating across 1-pt, 2-pt (non-deciding & deciding), and 3-pt boards.
+        let mut s1 = MinionsState::with_bid(0).with_turn_cap(50);
+        s1.turn = 13;
+        assert!(!decided_turn_ok(&s1, 0, 14));
+        s1.turn = 14;
+        assert!(decided_turn_ok(&s1, 0, 14), "1-pt turn 14 at cap 50 must pass");
+
+        let mut s2_b1 = MinionsState::with_bid(0).with_points_to_win(2).with_turn_cap(100);
+        s2_b1.turn = 14;
+        assert!(
+            decided_turn_ok(&s2_b1, 0, 14),
+            "2-pt non-deciding 0-0 board must unlock at board_turn 14"
+        );
+        let mut s2_b2 = MinionsState::with_bid(0).with_points_to_win(2).with_turn_cap(100);
+        s2_b2.scores = [0, 1];
+        s2_b2.turn = 39;
+        assert!(
+            !decided_turn_ok(&s2_b2, 26, 14),
+            "2-pt 0-1 reset at turn 26 has board_turn=13 < 14"
+        );
+        s2_b2.turn = 40;
+        assert!(
+            decided_turn_ok(&s2_b2, 26, 14),
+            "2-pt 0-1 reset at turn 26 unlocks at board_turn=14"
+        );
+
+        let mut s3_dec = MinionsState::with_bid(0).with_points_to_win(3).with_turn_cap(150);
+        s3_dec.scores = [2, 2];
+        s3_dec.turn = 73;
+        assert!(!decided_turn_ok(&s3_dec, 60, 14));
+        s3_dec.turn = 74;
+        assert!(decided_turn_ok(&s3_dec, 60, 14));
+
+        // 2. Dual Q gate: BOTH |Q - even_q| >= margin * eq_slope AND |Q - 0.5| >= margin
+        //    AND spread <= decided_spread * eq_slope.
+        let set_qs = |t: &mut Tier1, root_q: f64, root_qs: &[f64]| {
+            t.nodes[0].pm = Some(root_q);
+            t.nodes[0].children.truncate(root_qs.len());
+            let kids = t.nodes[0].children.clone();
+            for (&c, &rq) in kids.iter().zip(root_qs.iter()) {
+                let cn = &mut t.nodes[c as usize];
+                cn.n = 4;
+                cn.inflight = 0;
+                cn.short = 0.0;
+                cn.pm = Some(if cn.same_side { rq } else { 1.0 - rq });
+            }
+        };
+
+        // 2-pt (0-0): even_q = 0.50, eq_slope = 0.50, margin = 0.247, spread = 0.012.
+        let mut p2_00 = base.clone().with_points_to_win(2);
+        p2_00.scores = [0, 0];
+        let mut t2_00 = Tier1::new(StepState::begin(&p2_00, 91), T1Params::default());
+        t2_00.run(&HashLatticeEval, 16).unwrap();
+        // Q = 0.65 satisfies |Q - 0.5| = 0.15 >= 0.247 * 0.5 = 0.1235,
+        // BUT fails |Q - 0.5| >= 0.247 -> MUST NOT be decided!
+        set_qs(&mut t2_00, 0.65, &[0.648, 0.649, 0.650, 0.651]);
+        assert!(
+            !is_decided_turn(&t2_00, 0.247, 0.012, 2),
+            "2-pt (0-0) Q=0.65 fails |Q-0.5|>=0.247 and must NOT be marked decided"
+        );
+        // Q = 0.76 satisfies BOTH gates with flat spread (0.002 <= 0.012 * 0.5 = 0.006) -> decided!
+        set_qs(&mut t2_00, 0.76, &[0.758, 0.759, 0.760, 0.761]);
+        assert!(
+            is_decided_turn(&t2_00, 0.247, 0.012, 2),
+            "2-pt (0-0) Q=0.76 with flat spread satisfies both gates"
+        );
+
+        // 3-pt (2-2) deciding board: even_q = 0.50, eq_slope = 1.0.
+        let mut p3_22 = base.clone().with_points_to_win(3);
+        p3_22.scores = [2, 2];
+        let mut t3_22 = Tier1::new(StepState::begin(&p3_22, 92), T1Params::default());
+        t3_22.run(&HashLatticeEval, 16).unwrap();
+        set_qs(&mut t3_22, 0.75, &[0.745, 0.748, 0.750, 0.753]);
+        assert!(
+            is_decided_turn(&t3_22, 0.247, 0.012, 2),
+            "3-pt (2-2) deciding board Q=0.75 with spread 0.005<=0.012 must be decided"
+        );
+
+        // 3. Carryover MCAR v1 round-trip AND legacy compatibility (zeroed reserved bytes).
+        let dir = tempdir().unwrap();
+        let meta = CarryoverMeta {
+            lview: true,
+            lview_v2: true,
+            t1_final: false,
+        };
+        let mut co_b1 = MinionsState::with_bid(0).with_points_to_win(2).with_turn_cap(100);
+        co_b1.turn = 18;
+        let mut co_b2 = MinionsState::with_bid(0).with_points_to_win(2).with_turn_cap(100);
+        co_b2.scores = [1, 0];
+        co_b2.turn = 35;
+
+        let games = vec![
+            CarriedGame {
+                salt: 9001,
+                gens_carried: 1,
+                board_start_turn: 0,
+                state: Minions::encode_state(&co_b1),
+                lv_pending: Vec::new(),
+                final_pending: Vec::new(),
+                glog_turns: Vec::new(),
+            },
+            CarriedGame {
+                salt: 9002,
+                gens_carried: 2,
+                board_start_turn: 26,
+                state: Minions::encode_state(&co_b2),
+                lv_pending: Vec::new(),
+                final_pending: Vec::new(),
+                glog_turns: Vec::new(),
+            },
+        ];
+        let co_path = dir.path().join("carryover_mp.bin");
+        save_carryover(&co_path, meta, &games).unwrap();
+        let loaded = load_carryover(&co_path, meta).unwrap();
+        assert_eq!(loaded.games.len(), 2);
+        assert_eq!(loaded.games[0].board_start_turn, 0);
+        assert_eq!(
+            loaded.games[1].board_start_turn, 26,
+            "new MCAR v1 carryover must round-trip board_start_turn bit-exact"
+        );
+
+        // Simulate legacy MCAR v1 file where bytes [10..12] of each game record were 0u16 pad.
+        let mut legacy_bytes = fs_read(&co_path).unwrap();
+        // Header is 24B; game 0 is 12B + STATE_BYTES + 12B (0 lv, 0 final, 0 glog);
+        // game 1 starts at 24 + 12 + STATE_BYTES + 12, its pad is at +10..+12.
+        let g1_pad = 24 + (12 + STATE_BYTES + 12) + 10;
+        assert_eq!(
+            u16::from_le_bytes(legacy_bytes[g1_pad..g1_pad + 2].try_into().unwrap()),
+            26
+        );
+        legacy_bytes[g1_pad..g1_pad + 2].copy_from_slice(&0u16.to_le_bytes());
+        let legacy_path = dir.path().join("carryover_legacy_pad0.bin");
+        fs_write(&legacy_path, &legacy_bytes).unwrap();
+        let legacy_loaded = load_carryover(&legacy_path, meta).unwrap();
+        assert_eq!(legacy_loaded.games[0].board_start_turn, 0);
+        assert_eq!(
+            legacy_loaded.games[1].board_start_turn, 35,
+            "legacy MCAR v1 pad=0 with scores!=[0,0] must conservatively anchor at real.turn"
+        );
+        assert!(decided_turn_ok(&co_b1, legacy_loaded.games[0].board_start_turn, 14));
+        assert!(
+            !decided_turn_ok(&co_b2, legacy_loaded.games[1].board_start_turn, 14),
+            "legacy resumed MP board 2 must not trigger decided stop immediately"
+        );
     }
 }

@@ -42,16 +42,14 @@ use crate::game::{
     match_equity, match_equity_slope, match_equity_state, Minions, MinionsMove, MinionsState,
     BASE_INCOME, EXHAUSTED, MAX_CYCLE, MAX_TURNS, PHASE_ATTACK, PHASE_SPAWN,
 };
-use crate::lattice_ui::board_hex;
-use crate::legal::Edits;
+use crate::legal::{check_exile as legal_check_exile, Edits};
 use crate::lview::NET_SLOTS;
 use crate::map::{dist, NO_CELL, NUM_CELLS};
-use crate::sat::{fixes_of, Fix, LazyTurnSat, SatResult};
 use crate::steps::cand_log::on as cand_log_on;
 use crate::steps::{
-    apply_noncombat_moves_on_fc_post, attack_part_fast, cand_log, combat_core_masks, exact_realize,
-    recycle_wits, take_undecided, turn_actions, witness_is_pending, Exact, Known, SparseOut, Stage,
-    StepState,
+    apply_noncombat_moves_on_fc_post, attack_part_fast, cand_log, combat_core_masks, exact_budget,
+    exact_realize, exact_realize_exile, recycle_wits, take_undecided, turn_actions,
+    witness_is_pending, Exact, Known, SparseOut, Stage, StepState,
 };
 use crate::tally;
 use crate::turn::{
@@ -728,7 +726,8 @@ pub struct LNode {
     /// (2026-11-09 state eviction) The node's step state, or `None` once evicted: [`Lattice::ensure_state`] rebuilds
     /// it exactly from the creating parent (the first of `parents`), which eviction checks first (`st_hash`).
     st: Option<Box<StepState>>,
-    /// The state's hash when it was evicted (0: never evicted), checked on rebuild.
+    /// The state's hash when it was evicted (0: never evicted), checked on rebuild in debug builds.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     st_hash: u64,
     /// Sorted by `(var, choice)`.
     pub kids: ArenaVec<Kid>,
@@ -1458,13 +1457,10 @@ pub struct Lattice {
     /// The mover can kill the enemy necromancer: the turn is terminal with
     /// this value and has no lattice.
     pub terminal: Option<f32>,
-    /// The exact SAT check of this turn ([`crate::sat`]), built lazily on first
-    /// use (exile-free first, escalating to exile only if `allow_exile` requires it).
-    sat: LazyTurnSat,
     /// A node about to be killed as undecided (see `prep_begin`): its kill records no nogood.
     no_nogood: Option<u32>,
-    /// Follow mode always asks SAT, even past a verified own witness
-    /// (tests).
+    /// Diagnostics: force `follow_kid` to bypass Tier 0/1 witness reuse and exercise
+    /// Tier 2 deterministic resolution (`legal::check_exile` / `exact_realize_exile`).
     pub follow_sat_only: bool,
     pub stats: LatticeStats,
     /// Monotonic generation bumped whenever any node in this lattice receives a finite `energy`
@@ -4048,7 +4044,6 @@ impl Lattice {
             ng_groups: Vec::new(),
             ng_index: HashMap::default(),
             terminal: None,
-            sat: LazyTurnSat::default(),
             no_nogood: None,
             follow_sat_only: false,
             stats: LatticeStats::default(),
@@ -4482,10 +4477,9 @@ impl Lattice {
             if let Some(w) = self.wit_keep.get(&c) {
                 st.set_witness(*w);
             }
-            let want = self.nodes[c as usize].st_hash;
-            assert_eq!(
+            debug_assert_eq!(
                 st.digest(),
-                want,
+                self.nodes[c as usize].st_hash,
                 "rebuilt lattice state differs from the evicted one"
             );
             self.nodes[c as usize].st = Some(st);
@@ -4509,14 +4503,18 @@ impl Lattice {
         let Some(st) = &nd.st else {
             return false;
         };
+        #[cfg(debug_assertions)]
         let want = st.digest();
         if nd.wit_set {
             let w = *st.witness();
             self.wit_keep.insert(n, w);
-            ST_EVICT[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ST_EVICT[4].fetch_add(1, Relaxed);
         }
         let nd = &mut self.nodes[n as usize];
-        nd.st_hash = want;
+        #[cfg(debug_assertions)]
+        {
+            nd.st_hash = want;
+        }
         nd.st = None;
         self.evicted += 1;
         ST_EVICT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4610,26 +4608,9 @@ impl Lattice {
         }
     }
 
-    /// Drop the lazily allocated follow-mode SAT solver (`TurnSat`) to free its clause memory.
-    #[inline]
-    pub fn clear_sat(&mut self) {
-        self.sat.clear();
-    }
-
-    /// Whether this lattice currently holds a lazily allocated `TurnSat` instance.
-    #[inline]
-    pub fn has_sat(&self) -> bool {
-        self.sat.is_some()
-    }
-
-    #[cfg(test)]
-    pub fn ensure_sat_for_test(&mut self) {
-        self.sat.ensure_no_exile(&self.start.base);
-    }
-
     /// Free all rebuildable caches on a cold interior lattice (`t != 0`) with zero in-flight descents:
     /// pure caches (`scache`, `dlog`/`dskip`/`dlane`/`dsnap`/`kdeath`, `cidx`, `post_cache`,
-    /// `fc_post_cache`, `sat`), slack vector capacities, and (when `LATTICE_EVICT >= 1`) all non-root,
+    /// `fc_post_cache`), slack vector capacities, and (when `LATTICE_EVICT >= 1`) all non-root,
     /// non-sink, non-busy `LNode::st` states (rebuilt bit-exact via [`Self::ensure_state`]).
     pub fn compact_cold(&mut self) {
         if self.scache.capacity() > 0 {
@@ -4660,7 +4641,6 @@ impl Lattice {
         if self.fc_post_cache.capacity() > 0 {
             self.fc_post_cache = HashMap::default();
         }
-        self.sat.clear();
         self.nodes.shrink_to_fit();
         self.touched.shrink_to_fit();
         self.tkeys.shrink_to_fit();
@@ -4871,6 +4851,36 @@ impl Lattice {
                         self.no_nogood = Some(n);
                     }
                     return Ok(Err(false));
+                }
+            }
+        }
+        if self.combat_split {
+            let node = &mut self.nodes[n as usize];
+            let st = node.state();
+            if st.stage == Stage::Moves && !witness_is_pending(st.witness()) {
+                let (_, open_combat, committed_dests, undecided_bb) = st.combat_move_masks();
+                if open_combat == 0 && (committed_dests & undecided_bb) == 0 {
+                    let has_necro_kill = st.enemies.iter().any(|&e| {
+                        matches!(st.spec.targets[e as usize], TARGET_KILL | TARGET_UNSUMMON)
+                            && matches!(st.base.piece_at(e), Some((_, Unit::Necromancer)))
+                    });
+                    if !has_necro_kill {
+                        let wit = st.witness();
+                        let already_null = wit.spawns == [0; NUM_CELLS]
+                            && cells(undecided_bb).all(|w| {
+                                let m = wit.moves[w as usize];
+                                m == 0 || m == NO_MOVE
+                            });
+                        if !already_null {
+                            let mut wn = *wit;
+                            for w in cells(undecided_bb) {
+                                wn.moves[w as usize] = 0;
+                            }
+                            wn.spawns = [0; NUM_CELLS];
+                            node.state_mut().set_witness(wn);
+                            node.wit_set = true;
+                        }
+                    }
                 }
             }
         }
@@ -8509,7 +8519,7 @@ impl Lattice {
                         self.give_up_follow(n, cur);
                         return Ok(Need::Dead);
                     }
-                    let r = self.follow_kid(n, c_puct);
+                    let r = self.follow_kid(n, c_puct)?;
                     cur.fev[FEV.with(|c| c.get()) as usize] += 1;
                     r
                 } else {
@@ -8537,8 +8547,7 @@ impl Lattice {
         bail!("lattice descent made no progress in 1e6 steps")
     }
 
-    /// Log (up to 40 process-wide), record, and cleanly exit a follow-mode give-up;
-    /// drops `self.sat` immediately when no other cursor holds virtual loss on this lattice.
+    /// Log (up to 40 process-wide), record, and cleanly exit a follow-mode give-up.
     fn give_up_follow(&mut self, n: u32, cur: &mut Cursor) {
         if FOLLOW_GIVEUP.load(Relaxed) < 40 {
             let nd = &self.nodes[n as usize];
@@ -8556,9 +8565,6 @@ impl Lattice {
         }
         FOLLOW_GIVEUP.fetch_add(1, Relaxed);
         self.move_vl(cur, NONE);
-        if self.nodes.iter().all(|nd| nd.vl == 0) {
-            self.sat.clear();
-        }
     }
 
     /// The live kid of expanded node `n` agreeing with declaration `w`.
@@ -8577,11 +8583,16 @@ impl Lattice {
         })
     }
 
-    /// The follow mode's step from expanded node `n`: the kid agreeing with
-    /// the node's own witness if verified, else with an exact SAT witness
-    /// of its decisions (which the kid then inherits); None: SAT refuted
-    /// the node. In the spawn phase (moves all decided), any kid by PUCT.
-    fn follow_kid(&mut self, n: u32, c_puct: f32) -> Option<usize> {
+    /// The follow mode's step from expanded node `n`: 3-tier deterministic zero-SAT selector.
+    /// - Tier 0: the live kid agreeing with `n`'s own concrete witness.
+    /// - Tier 1: any live kid that already carries a concrete witness (or is already prepared
+    ///   and alive), preferring unvisited kids and then highest prior (`logp`).
+    /// - Tier 2: deterministic `legal::check_exile` (+ `exact_realize_exile` fallback) across
+    ///   live kids highest-prior first; marks kids dead ONLY on `Reject`/`Impossible` (never on
+    ///   `Undecided`/`Unknown`); falls back to `self.select(n, c_puct)` on `Unknown`.
+    /// Returns `Ok(None)` when all live kids are proven infeasible.
+    /// In the spawn phase (moves all decided), picks by PUCT (with spawn MRV in take mode).
+    fn follow_kid(&mut self, n: u32, c_puct: f32) -> Result<Option<usize>> {
         let stage = self.nodes[n as usize].stage;
         if matches!(stage, Stage::Spawns | Stage::Terminal) {
             FEV.with(|c| c.set(4));
@@ -8608,7 +8619,7 @@ impl Lattice {
                             }
                             let live = kids[i..j].iter().filter(|k| !k.dead).count();
                             if live == 0 {
-                                return None;
+                                return Ok(None);
                             }
                             if live < best_live {
                                 best_live = live;
@@ -8617,7 +8628,7 @@ impl Lattice {
                             i = j;
                         }
                         let Some(r) = best else {
-                            return None;
+                            return Ok(None);
                         };
                         r
                     };
@@ -8634,7 +8645,7 @@ impl Lattice {
                             if self.nodes[id as usize].kind == Kind::Dead {
                                 FOLLOW_SWEPT.fetch_add(1, Relaxed);
                                 if self.child(n, k).is_err() {
-                                    return None;
+                                    return Ok(None);
                                 }
                             }
                         }
@@ -8643,9 +8654,9 @@ impl Lattice {
                     if nd.kind == Kind::Dead
                         || !nd.kids[best_lo..best_hi].iter().any(|k| !k.dead)
                     {
-                        return None;
+                        return Ok(None);
                     }
-                    return self.select_range(n, best_lo, best_hi, c_puct);
+                    return Ok(self.select_range(n, best_lo, best_hi, c_puct));
                 }
                 self.ensure_state(n);
                 let m = self.nodes[n as usize].kids.len();
@@ -8661,138 +8672,203 @@ impl Lattice {
                         if self.nodes[id as usize].kind == Kind::Dead {
                             FOLLOW_SWEPT.fetch_add(1, Relaxed);
                             if self.child(n, k).is_err() {
-                                return None;
+                                return Ok(None);
                             }
                         }
                     }
                 }
                 if self.nodes[n as usize].kind == Kind::Dead {
-                    return None;
+                    return Ok(None);
                 }
             }
-            return self.select(n, c_puct);
+            return Ok(self.select(n, c_puct));
         }
         self.ensure_state(n);
-        let st = &self.nodes[n as usize].state();
-        let own = *st.witness();
+        let own = *self.nodes[n as usize].state().witness();
+        // Tier 0: own non-pending witness agrees with a live kid.
         if !self.follow_sat_only && !witness_is_pending(&own) {
             if let Some(k) = self.agreeing_kid(n, &own) {
                 FEV.with(|c| c.set(0));
-                return Some(k);
+                return Ok(Some(k));
             }
         }
-        let fixes = fixes_of(st);
-        let base = self.start.base.clone();
-        let allow_exile = self.allow_exile;
-        self.stats.sat_calls += 1;
-        // (2026-11-11) a lattice asking SAT thousands of times is the match hang's signature: report it with the position
-        // (`T1_ROOT_STUCK=<file>` appends it there too).
-        if self.stats.sat_calls % 5000 == 0 {
-            let line = serde_json::json!({
-                "where": "follow_kid",
-                "base": board_hex(&base),
-                "turn": base.turn,
-                "node": n,
-                "fixes": fixes.len(),
-                "lattice_nodes": self.nodes.len(),
-                "sat_calls": self.stats.sat_calls,
-                "sat_refuted": self.stats.sat_refuted,
-                "lat_stats": format!("{:?}", self.stats),
-            });
-            eprintln!("lattice with {} SAT calls: {line}", self.stats.sat_calls);
-            if let Ok(p) = std::env::var("T1_ROOT_STUCK") {
-                use std::io::Write;
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-                    let _ = writeln!(f, "{line}");
+        // Tier 1: any live kid that already carries a concrete witness (or is already prepared
+        // and alive), preferring unvisited kids and then highest prior (`logp`).
+        if !self.follow_sat_only {
+            let node = &self.nodes[n as usize];
+            let mut best: Option<(usize, bool, f32)> = None;
+            for (k, kid) in node.kids.iter().enumerate() {
+                if kid.dead {
+                    continue;
                 }
-            }
-        }
-        // (2026-11-12) The witness must run through a LIVE kid. SAT knows nothing of the lattice's dead kids (taken turns,
-        // exhausted subtrees): asked with the decisions alone it kept returning a completion through a dead kid, the
-        // step then fell back to any live kid (mostly impossible options, one lattice node each to find out) and backed
-        // up into the same answer -- the 10x10 match's slow turns (31k SAT calls, 838k dead nodes in one turn). So the
-        // dead kids' choices are excluded, and when the node decides one variable, so is any choice the witness makes
-        // that no kid offers; a refutation then means no live kid has a completion: the node is exhausted.
-        // `LATTICE_FOLLOW_EXCLUDE=0`: the old query.
-        let exclude = follow_exclude();
-        let mut fixes = fixes;
-        let stage = self.nodes[n as usize].stage;
-        let not = |cell: u8, choice: u8| match stage {
-            Stage::Fates => Fix::NotFate { cell, t: choice },
-            _ => Fix::NotMove { cell, k: choice },
-        };
-        let mut one_cell = None;
-        if exclude {
-            let kids = &self.nodes[n as usize].kids;
-            fixes.extend(kids.iter().filter(|k| k.dead).map(|k| not(k.cell, k.choice)));
-            if let Some(c) = kids.first().map(|k| k.cell) {
-                if kids.iter().all(|k| k.cell == c) {
-                    one_cell = Some(c);
-                }
-            }
-        }
-        let mut tries = 0u64;
-        let r = loop {
-            let r = self.sat.complete(&base, &fixes, allow_exile);
-            tries += 1;
-            let SatResult::Witness(w, _) = &r else { break r };
-            let agrees = self.nodes[n as usize].kids.iter().any(|k| {
-                !k.dead
-                    && match stage {
-                        Stage::Fates => w.targets[k.cell as usize] == k.choice,
-                        _ => {
-                            let m = w.moves[k.cell as usize];
-                            (if m == NO_MOVE { 0 } else { m }) == k.choice
-                        }
-                    }
-            });
-            let Some(c) = one_cell else { break r };
-            if agrees || tries >= 64 {
-                break r;
-            }
-            FOLLOW_EXCLUDED.fetch_add(1, Relaxed);
-            fixes.push(not(
-                c,
-                match stage {
-                    Stage::Fates => w.targets[c as usize],
-                    _ => {
-                        let m = w.moves[c as usize];
-                        if m == NO_MOVE { 0 } else { m }
-                    }
-                },
-            ));
-        };
-        self.stats.sat_calls += tries - 1;
-        match r {
-            SatResult::Witness(w, _) => {
-                let Some(k) = self.agreeing_kid(n, &w) else {
-                    // The witness's choice is not among the kids (an option
-                    // refuted inexactly): any live kid.
-                    FOLLOW_NO_KID.fetch_add(1, Relaxed);
-                    FEV.with(|c| c.set(2));
-                    return self.select(n, c_puct);
+                let prepared_alive = kid.node != NONE && {
+                    let cn = &self.nodes[kid.node as usize];
+                    cn.kind != Kind::Dead && (cn.prepared || cn.kind == Kind::Sink)
                 };
-                FEV.with(|c| c.set(1));
-                // (2026-11-09) an existing child keeps the state it was made with: rebuild it now if evicted (the
-                // rebuild reads this record) and pin it, since its rebuild would no longer match
-                let c = self.nodes[n as usize].kids[k].node;
-                if c != NONE {
-                    self.ensure_state(c);
-                    self.nodes[c as usize].pinned = true;
+                if !prepared_alive && witness_is_pending(&node.kid_witness(k)) {
+                    continue;
                 }
-                self.nodes[n as usize].set_kid_witness(&mut self.arena, k, &w);
-                Some(k)
+                let unvisited = kid.node == NONE || self.nodes[kid.node as usize].n == 0;
+                let take_it = match best {
+                    None => true,
+                    Some((_, bu, blp)) => {
+                        (unvisited && !bu) || (unvisited == bu && kid.logp > blp)
+                    }
+                };
+                if take_it {
+                    best = Some((k, unvisited, kid.logp));
+                }
             }
-            SatResult::Refuted(_) => {
+            if let Some((k, _, _)) = best {
+                FEV.with(|c| c.set(0));
+                return Ok(Some(k));
+            }
+        }
+        // Tier 2: all live kids are pending (or `follow_sat_only` forced); probe live kids
+        // highest-prior first with deterministic `legal::check_exile` + `exact_realize_exile`.
+        let mut had_dead = false;
+        let mut live: Vec<usize> = Vec::new();
+        for (i, kid) in self.nodes[n as usize].kids.iter().enumerate() {
+            if kid.dead {
+                had_dead = true;
+            } else {
+                live.push(i);
+            }
+        }
+        if live.is_empty() {
+            return Ok(None);
+        }
+        live.sort_unstable_by(|&a, &b| {
+            let ka = &self.nodes[n as usize].kids[a];
+            let kb = &self.nodes[n as usize].kids[b];
+            kb.logp.total_cmp(&ka.logp).then_with(|| a.cmp(&b))
+        });
+        let (parent_spec, mut fated, base_fated_bb, mut moved, base_moved_bb) = {
+            let st = self.nodes[n as usize].state();
+            if stage == Stage::Fates {
+                let fated: Vec<u8> = st.enemies[..st.idx].to_vec();
+                let fbb = fated.iter().fold(0, |b, &x| b | bit(x));
+                (st.spec, fated, fbb, Vec::new(), 0)
+            } else {
+                let fated: Vec<u8> = st.enemies.to_vec();
+                let fbb = fated.iter().fold(0, |b, &x| b | bit(x));
+                let moved: Vec<u8> = st.friends[..st.idx].to_vec();
+                let mbb = moved.iter().fold(0, |b, &x| b | bit(x));
+                (st.spec, fated, fbb, moved, mbb)
+            }
+        };
+        let allow_exile = self.allow_exile;
+        let budget = exact_budget();
+        let mut any_unknown: Option<usize> = None;
+        if !live.is_empty() {
+            self.stats.sat_calls += 1;
+        }
+        for k in live {
+            if self.nodes[n as usize].kind == Kind::Dead {
                 self.stats.sat_refuted += 1;
                 FEV.with(|c| c.set(3));
-                None
+                return Ok(None);
             }
-            // (2026-11-11) conflict cap hit: no exact answer, so any live kid (as when the witness's choice is missing)
-            SatResult::Unknown => {
-                FEV.with(|c| c.set(5));
-                self.select(n, c_puct)
+            let kid = self.nodes[n as usize].kids[k];
+            if kid.dead {
+                continue;
             }
+            let mut child_spec = parent_spec;
+            let (fated_bb, decided_bb) = if stage == Stage::Fates {
+                child_spec.targets[kid.cell as usize] = kid.choice;
+                fated.push(kid.cell);
+                (base_fated_bb | bit(kid.cell), 0)
+            } else {
+                child_spec.moves[kid.cell as usize] = kid.choice;
+                moved.push(kid.cell);
+                (base_fated_bb, base_moved_bb | bit(kid.cell))
+            };
+            let verdict = match legal_check_exile(
+                &self.start.base,
+                &child_spec,
+                &fated,
+                &moved,
+                allow_exile,
+            ) {
+                Some(Ok((w, _))) => Exact::Found(w, Vec::new()),
+                Some(Err(_)) => Exact::Impossible,
+                None => exact_realize_exile(
+                    &self.start.base,
+                    &child_spec,
+                    decided_bb,
+                    fated_bb,
+                    budget,
+                    allow_exile,
+                ),
+            };
+            if stage == Stage::Fates {
+                fated.pop();
+            } else {
+                moved.pop();
+            }
+            match verdict {
+                Exact::Found(w, _) => {
+                    FEV.with(|c| c.set(1));
+                    let c = self.nodes[n as usize].kids[k].node;
+                    if c != NONE {
+                        self.ensure_state(c);
+                        self.nodes[c as usize].pinned = true;
+                        if !self.nodes[c as usize].prepared
+                            && witness_is_pending(self.nodes[c as usize].state().witness())
+                        {
+                            self.nodes[c as usize].state_mut().set_witness(w);
+                            self.nodes[c as usize].wit_set = true;
+                        }
+                    }
+                    self.ensure_state(n);
+                    self.nodes[n as usize].set_kid_witness(&mut self.arena, k, &w);
+                    return Ok(Some(k));
+                }
+                Exact::Impossible => {
+                    let c = self.nodes[n as usize].kids[k].node;
+                    if c != NONE {
+                        if self.nodes[c as usize].kind != Kind::Dead {
+                            let is_last_live = self.nodes[n as usize]
+                                .kids
+                                .iter()
+                                .enumerate()
+                                .all(|(j, kj)| j == k || kj.dead);
+                            if is_last_live && had_dead && self.taken_any {
+                                self.no_nogood = Some(n);
+                            }
+                            self.kill(c)?;
+                            if self.nodes[n as usize].kind == Kind::Dead {
+                                self.stats.sat_refuted += 1;
+                                FEV.with(|cell| cell.set(3));
+                                return Ok(None);
+                            }
+                        }
+                    } else {
+                        let ng_key = self.nodes[n as usize]
+                            .key
+                            .with(kid.var as usize, kid.choice);
+                        if !self.taking && self.nogoods.len() < nogood_cap() {
+                            self.nogood_push(ng_key);
+                        }
+                        let mut stack = Vec::new();
+                        self.drop_kid(n, k, &mut stack);
+                    }
+                }
+                Exact::Unknown => {
+                    any_unknown.get_or_insert(k);
+                }
+            }
+        }
+        if any_unknown.is_some() {
+            FEV.with(|c| c.set(5));
+            Ok(self.select(n, c_puct))
+        } else {
+            self.stats.sat_refuted += 1;
+            if had_dead && self.taken_any {
+                self.no_nogood = Some(n);
+            }
+            FEV.with(|c| c.set(3));
+            Ok(None)
         }
     }
 
@@ -11993,7 +12069,6 @@ impl Lattice {
                 r.todo.clear();
                 r.left = 0;
                 out.clear();
-                self.sat.clear();
             }
             while r.curs.len() < p.inflight.max(1) {
                 let (mut c, kid) = if let Some(k) = r.todo.pop() {
@@ -12056,7 +12131,6 @@ impl Lattice {
                 }
                 continue;
             }
-            self.sat.clear();
             r.record = self.rooted_record(r, p, false);
             if p.mean_too {
                 r.record_mean = self.rooted_record(r, p, true);
@@ -19716,17 +19790,20 @@ mod stall_fix_tests {
     use super::ROOTED_NODES_MAX;
     use super::{
         evict_level, Cursor, ExpandReq, Kind, Lattice, LatticeEval, Need, Rooted, RootedParams,
-        FOLLOW_SAT_MAX, FOLLOW_TAKEN_MAX, ROOTED_SAT_MAX,
+        FOLLOW_SAT_MAX, FOLLOW_TAKEN_MAX, NONE, ROOTED_SAT_MAX,
     };
+    use crate::bitboard::{bit, cells, has};
     #[cfg(feature = "board10")]
     use crate::game::Minions;
     use crate::game::MinionsState;
-    use crate::steps::StepState;
+    use crate::map::NUM_CELLS;
+    use crate::steps::{exact_realize_exile, Exact, Stage, StepState};
     #[cfg(feature = "board10")]
     use crate::tree_save::unhex;
+    use crate::turn::{move_dest_opt, MOVE_EXILE, NO_MOVE};
 
     #[test]
-    fn follow_giveup_caps_and_drops_sat() {
+    fn follow_giveup_caps_release_vl() {
         let pos = MinionsState::with_bid(0);
         let st = StepState::begin(&pos, 19);
         let mut l = Lattice::new(st).unwrap();
@@ -19746,40 +19823,30 @@ mod stall_fix_tests {
         }
         l.abandon(&mut init);
 
-        // 1) Hitting FOLLOW_TAKEN_MAX (`fev[7] >= 32`) gives up immediately and clears `l.sat`.
-        l.ensure_sat_for_test();
-        assert!(l.has_sat());
+        // 1) Hitting FOLLOW_TAKEN_MAX (`fev[7] >= 32`) gives up immediately.
         let mut cur_taken = Cursor::at(0, 0.0);
         cur_taken.follow = true;
         cur_taken.fev[7] = FOLLOW_TAKEN_MAX;
         assert!(matches!(l.advance(&mut cur_taken, 1.5).unwrap(), Need::Dead));
-        assert!(!l.has_sat(), "l.sat must be dropped when follow gives up with no other VL");
+        assert_eq!(l.vl_total(), 0);
 
-        // 2) Hitting FOLLOW_SAT_MAX (`fev[1] >= 64`) gives up immediately and clears `l.sat`.
-        l.ensure_sat_for_test();
-        assert!(l.has_sat());
+        // 2) Hitting FOLLOW_SAT_MAX (`fev[1] >= 64`) gives up immediately.
         let mut cur_sat = Cursor::at(0, 0.0);
         cur_sat.follow = true;
         cur_sat.fev[1] = FOLLOW_SAT_MAX;
         assert!(matches!(l.advance(&mut cur_sat, 1.5).unwrap(), Need::Dead));
-        assert!(!l.has_sat(), "l.sat must be dropped on FOLLOW_SAT_MAX give-up");
+        assert_eq!(l.vl_total(), 0);
 
-        // 2b) Refuted SAT calls (`fev[3]`) count toward FOLLOW_SAT_MAX too, even when `take_mode == false` (rooted).
+        // 2b) Refuted fallback calls (`fev[3]`) count toward FOLLOW_SAT_MAX too, even when `take_mode == false` (rooted).
         l.take_mode = false;
-        l.ensure_sat_for_test();
-        assert!(l.has_sat());
         let mut cur_ref = Cursor::at(0, 0.0);
         cur_ref.follow = true;
         cur_ref.fev[3] = FOLLOW_SAT_MAX;
         assert!(matches!(l.advance(&mut cur_ref, 1.5).unwrap(), Need::Dead));
-        assert!(
-            !l.has_sat(),
-            "l.sat must be dropped on refuted FOLLOW_SAT_MAX give-up in rooted mode"
-        );
+        assert_eq!(l.vl_total(), 0);
         l.take_mode = true;
 
-        // 3) If another cursor still holds VL on this lattice, `l.sat` is kept until it finishes.
-        l.ensure_sat_for_test();
+        // 3) Sibling cursor VL is preserved when another cursor gives up.
         let mut sibling = Cursor::at(0, 0.0);
         l.move_vl(&mut sibling, 0);
         let mut cur_with_sib = Cursor::at(0, 0.0);
@@ -19789,14 +19856,13 @@ mod stall_fix_tests {
             l.advance(&mut cur_with_sib, 1.5).unwrap(),
             Need::Dead
         ));
-        assert!(l.has_sat(), "l.sat stays alive while sibling cursor holds VL");
+        assert_eq!(l.vl_total(), 1, "sibling VL must remain intact");
         l.abandon(&mut sibling);
-        l.clear_sat();
-        assert!(!l.has_sat());
+        assert_eq!(l.vl_total(), 0);
     }
 
     #[test]
-    fn rooted_aborts_cleanly_at_sat_cap_and_drops_sat() {
+    fn rooted_aborts_cleanly_at_sat_cap() {
         let pos = MinionsState::with_bid(0);
         let st = StepState::begin(&pos, 31);
         let mut l = Lattice::new(st).unwrap();
@@ -19810,8 +19876,6 @@ mod stall_fix_tests {
         };
         let mut needs = Vec::new();
         assert!(!l.advance_rooted(&mut r, &rp, &mut needs).unwrap());
-        l.ensure_sat_for_test();
-        assert!(l.has_sat());
         l.stats.sat_calls = ROOTED_SAT_MAX;
         needs.clear();
         assert!(
@@ -19819,7 +19883,6 @@ mod stall_fix_tests {
             "advance_rooted must terminate cleanly once sat_calls reaches ROOTED_SAT_MAX"
         );
         assert!(r.abandoned, "hitting ROOTED_SAT_MAX must mark rooted search abandoned");
-        assert!(!l.has_sat(), "advance_rooted must drop TurnSat on abandon");
         assert!(needs.is_empty(), "abandoned advance_rooted must emit no pending needs");
         assert_eq!(l.vl_total(), 0, "abandoned advance_rooted must release all virtual losses");
     }
@@ -19981,10 +20044,6 @@ mod stall_fix_tests {
             "nodes {} exceeded bounded ROOTED_NODES_MAX {ROOTED_NODES_MAX}",
             lat.nodes.len()
         );
-        assert!(
-            !lat.has_sat(),
-            "TurnSat must be cleared on advance_rooted completion"
-        );
         assert!(r.record.is_some(), "rooted search must emit a T2Record");
         assert!(!r.sinks.is_empty(), "rooted search must keep found sinks");
         if evict_level() >= 1 {
@@ -19992,6 +20051,214 @@ mod stall_fix_tests {
                 lat.evicted > 0,
                 "LATTICE_EVICT>=1 must actively evict StepStates during advance_rooted"
             );
+        }
+    }
+
+    #[test]
+    fn follow_kid_three_tier_zero_sat_and_eviction() {
+        let pos = MinionsState::with_bid(0);
+        let st = StepState::begin(&pos, 71);
+        let mut l = Lattice::new(st).unwrap();
+        l.combat_split = true;
+        l.quick = true;
+        l.quick_visited_plain = true;
+        l.incremental = true;
+        l.take_mode = true;
+
+        // Expand root so it has live kids with concrete witnesses.
+        let mut cur = Cursor::at(0, 0.0);
+        if let Need::Expand(0) = l.advance(&mut cur, 1.5).unwrap() {
+            let (slots, node) = l.request(0);
+            let req = ExpandReq {
+                root: &l.start,
+                node,
+                slots: &slots,
+                trunk: l.trunk.clone(),
+            };
+            let out = HashLatticeEval.expand(&[req]).unwrap().pop().unwrap();
+            l.feed_expand(0, &out);
+        }
+        l.abandon(&mut cur);
+
+        // Tier 0: own concrete witness agrees with a live kid -> 0 fallback calls.
+        let k0 = l.follow_kid(0, 1.5).unwrap().expect("Tier 0 must pick a live kid");
+        assert_eq!(l.stats.sat_calls, 0, "Tier 0 must use 0 fallback solver calls");
+
+        // Kill the Tier-0 agreeing kid so Tier 0 misses: Tier 1 must pick another live kid
+        // carrying a concrete witness with 0 fallback solver calls!
+        let mut dead_stack = Vec::new();
+        l.drop_kid(0, k0, &mut dead_stack);
+        let k1 = l.follow_kid(0, 1.5).unwrap().expect("Tier 1 must pick another live kid");
+        assert_ne!(k1, k0);
+        assert_eq!(
+            l.stats.sat_calls, 0,
+            "Tier 1 concrete kid witness must use 0 fallback solver calls"
+        );
+
+        // Tier 2 (forced via `follow_sat_only = true`): deterministic legal::check_exile /
+        // exact_realize_exile completes full follow descents to realizable sinks with zero TurnSat.
+        l.follow_sat_only = true;
+        for _ in 0..4 {
+            let mut fcur = Cursor::at(0, 0.0);
+            fcur.follow = true;
+            let (sink, _, _) = l.descend(&HashLatticeEval, fcur, 1.5).unwrap();
+            assert_eq!(l.nodes[sink as usize].kind, Kind::Sink);
+            let base = &l.start.base;
+            let r = exact_realize_exile(
+                base,
+                l.nodes[sink as usize].state().done(),
+                base.side_bb(0),
+                base.side_bb(1),
+                500_000,
+                l.allow_exile,
+            );
+            assert!(
+                !matches!(r, Exact::Impossible),
+                "Tier 2 follow descent sink must realize"
+            );
+            let _ = l.take(sink).unwrap();
+        }
+        assert!(l.stats.sat_calls > 0, "Tier 2 path must have been exercised");
+    }
+
+    #[cfg(feature = "board10")]
+    #[test]
+    fn gen522_73u_pos9_combat_split_follow_zero_sat_fast() {
+        // Exact gen 522 73-unit board (`w00.jsonl` turn 202, pos#9 in #1177) that previously
+        // burned 5.05s across 11 LazyTurnSat calls in follow mode.
+        const HEX: &str = "05050405020600030000050203020503030003000502030203020600000005010204030300000009030606030503000909080203020300000009080905030300090b08090909000000000709090909090303000c09090908090803000000000000080c080000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000021000700000000000000000000004b0042004a004600530048000000ca00e80b00000004040048800000102001000202000000e08003040800000001021c7000000000d20002020300";
+        let pos = Minions::decode_state(&unhex(HEX).unwrap()).unwrap();
+        let n_units = (pos.side_bb(0) | pos.side_bb(1)).count_ones();
+        assert_eq!(n_units, 73, "expected 73-unit gen522 pos#9 board");
+
+        let st = StepState::begin(&pos, 9);
+        let mut l = Lattice::new(st).unwrap();
+        assert!(l.terminal.is_none());
+        l.allow_exile = true;
+        l.quick = true;
+        l.quick_visited_plain = true;
+        l.take_mode = true;
+        l.combat_split = true;
+        l.follow_spawn_mrv = true;
+        l.incremental = true;
+
+        let t0 = Instant::now();
+        let mut sinks = 0usize;
+        for d in 0..20 {
+            let mut cur = Cursor::at(0, 0.0);
+            cur.follow = d >= 10;
+            let (sink, _, _) = l.descend(&HashLatticeEval, cur, 1.5).unwrap();
+            assert_eq!(l.nodes[sink as usize].kind, Kind::Sink);
+            sinks += 1;
+            if l.take(sink).unwrap() {
+                break;
+            }
+        }
+        let dt = t0.elapsed();
+        eprintln!(
+            "[gen522_73u_pos9] sinks={sinks} nodes={} fallback_calls={} dt={:.3}s",
+            l.nodes.len(),
+            l.stats.sat_calls,
+            dt.as_secs_f64()
+        );
+        assert_eq!(sinks, 20, "all 10 plain + 10 follow descents must reach sinks");
+        assert!(
+            dt.as_secs_f64() < 5.0,
+            "73u pos#9 must finish fast without TurnSat (took {:.2}s)",
+            dt.as_secs_f64()
+        );
+    }
+
+    #[test]
+    fn nc_fast_ok_normalizes_phase2b_witness_to_same_wit() {
+        // Opening state has 0 enemy removals -> enters Phase 2b immediately at Stage::Moves
+        // (`open_combat == 0`, `(committed_dests & undecided_bb) == 0`, >= 2 undecided friends).
+        let pos = MinionsState::with_bid(0);
+        let mut st = StepState::begin(&pos, 101);
+        st.allow_exile = true;
+        // Advance through any Stage::Fates decisions (all STAY) to reach Stage::Moves.
+        while st.stage == Stage::Fates {
+            let c = st.undecided()[0];
+            let w = *st.witness();
+            st = st.lattice_child_at(Some(c), 0, w);
+        }
+        assert_eq!(st.stage, Stage::Moves);
+        let (_, open_combat, committed_dests, undecided_bb) = st.combat_move_masks();
+        assert_eq!(open_combat, 0);
+        assert_eq!(committed_dests & undecided_bb, 0);
+        assert!(undecided_bb.count_ones() >= 2);
+
+        // Give the root a non-null witness (non-zero spawn byte + non-zero undecided moves)
+        // mimicking a witness inherited from Phase 1/2a.
+        let mut dirty_wit = *st.witness();
+        dirty_wit.spawns[0] = 1;
+        for w in cells(undecided_bb) {
+            dirty_wit.moves[w as usize] = 1;
+        }
+        st.set_witness(dirty_wit);
+
+        let mut l = Lattice::new(st).unwrap();
+        l.combat_split = true;
+        l.allow_exile = true;
+        l.evict_off = false;
+        assert!(l.prepare(0).unwrap());
+
+        // 1. Root Phase 2b witness must be normalized to null once in `prep_begin_core`.
+        let nd0 = &l.nodes[0];
+        let w0 = nd0.state().witness();
+        assert_eq!(w0.spawns, [0; NUM_CELLS], "Phase 2b witness spawns must be zeroed");
+        for w in cells(undecided_bb) {
+            let m = w0.moves[w as usize];
+            assert!(
+                m == 0 || m == NO_MOVE,
+                "Phase 2b witness undecided move at cell {w} must be 0, got {m}"
+            );
+        }
+        assert!(nd0.wit_set, "normalizing witness must set wit_set=true for eviction safety");
+        // Every non-colliding choice (including MOVE_EXILE) must be 100% SAME_WIT:
+        // only friend-onto-undecided-friend displacement swaps appear in `wit_ex`.
+        let colliding = nd0
+            .kids
+            .iter()
+            .filter(|k| {
+                k.choice != MOVE_EXILE
+                    && move_dest_opt(k.cell as usize, k.choice)
+                        .is_some_and(|d| has(undecided_bb & !bit(k.cell), d as u8))
+            })
+            .count();
+        assert_eq!(
+            nd0.wit_ex.len(),
+            colliding,
+            "all non-colliding Phase 2b kids must be 100% SAME_WIT (wit_ex={}, colliding={}, kids={})",
+            nd0.wit_ex.len(),
+            colliding,
+            nd0.kids.len()
+        );
+        assert!(
+            nd0.kids.len() > colliding,
+            "test must cover non-colliding SAME_WIT Phase 2b moves"
+        );
+
+        // 2. Materialize a non-colliding Phase 2b child (`SAME_WIT`, choice == 0 = stay),
+        //    verify its witness is already normalized (`wit_set == false`), AND verify
+        //    eviction + `ensure_state` round-trips cleanly.
+        let stay_k = nd0
+            .kids
+            .iter()
+            .position(|k| k.choice == 0)
+            .expect("stay kid must exist in Phase 2b");
+        let cid = l.child(0, stay_k).unwrap();
+        assert_ne!(cid, NONE);
+        assert!(l.prepare(cid).unwrap());
+        assert!(
+            !l.nodes[cid as usize].wit_set,
+            "Phase 2b child inherits already-null witness (wit_set must stay false)"
+        );
+        // Evict and rebuild child to verify `st.digest()` parity in debug builds.
+        if l.evict_state(cid) {
+            assert!(l.nodes[cid as usize].st.is_none());
+            l.ensure_state(cid);
+            assert!(l.nodes[cid as usize].st.is_some());
         }
     }
 }

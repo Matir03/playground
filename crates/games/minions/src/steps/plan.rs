@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use super::*;
+use crate::assign::{hall_violation, Attacker};
 use crate::map::cell_name;
 use crate::turn::{move_dest_opt, offset_index, MOVE_EXILE};
 
@@ -376,38 +377,64 @@ fn placements(
 ) -> Option<TurnSpec> {
     let atk = attackers_exile(base, spec, decided, 0, 0, b.allow_exile);
     let targets = kill_targets(base, spec, &atk)?;
-    let mut can_exile: u64 = 0;
+    let mut can_exile: u128 = 0;
     if b.allow_exile {
         for (ai, &(f, u, _)) in atk.iter().enumerate() {
-            if ai < 64
+            if ai < 128
                 && !u.stats().necromancer
                 && (!decided.contains(&f) || spec.moves[f as usize] == MOVE_EXILE)
             {
-                can_exile |= 1u64 << ai;
+                can_exile |= 1u128 << ai;
             }
         }
     }
     if !lethal_capacity(base, spec, &targets, &atk, can_exile) {
         return None;
     }
-    let attackers_: Vec<assign::Attacker> = atk
+    let attackers_: Vec<Attacker> = atk
         .iter()
-        .map(|&(c, _, _)| assign::Attacker {
+        .map(|&(c, _, _)| Attacker {
             cell: c,
             attacks: 1,
         })
         .collect();
-    if assign::hall_violation(&targets, &attackers_).is_some() {
+    if hall_violation(&targets, &attackers_).is_some() {
         return None;
     }
     let mut claimed: Bb = 0;
-    let mut has_decided_exile = false;
+    let mut committed_stay: Bb = 0;
+    let mut dec_dest = [NO_CELL; NUM_CELLS];
     for &f in decided {
         let d = dest(spec, f);
         if d != NO_CELL {
             claimed |= bit(d);
-        } else {
-            has_decided_exile = true;
+            dec_dest[f as usize] = d;
+            if d == f {
+                committed_stay |= bit(d);
+            }
+        }
+    }
+    // Committed non-exiled cycles also hold their hexes permanently throughout the turn.
+    for &f in decided {
+        let mut cur = dec_dest[f as usize];
+        if cur == NO_CELL || cur == f || has(committed_stay, f) {
+            continue;
+        }
+        let mut cyc = bit(f);
+        for _ in 0..decided.len() {
+            if cur == f {
+                committed_stay |= cyc;
+                break;
+            }
+            if (cur as usize) >= NUM_CELLS || has(cyc, cur) {
+                break;
+            }
+            let nxt = dec_dest[cur as usize];
+            if nxt == NO_CELL {
+                break;
+            }
+            cyc |= bit(cur);
+            cur = nxt;
         }
     }
     let mut blockers: Bb = 0;
@@ -427,9 +454,7 @@ fn placements(
         .iter()
         .map(|t| {
             atk.iter()
-                .map(|&(_, u, _)| {
-                    bitboard::reachable(bit(t.cell), u.stats().range, FULL) & !bit(t.cell)
-                })
+                .map(|&(_, u, _)| reachable(bit(t.cell), u.stats().range, FULL) & !bit(t.cell))
                 .collect()
         })
         .collect();
@@ -442,6 +467,7 @@ fn placements(
             decided,
             friends,
             &atk,
+            can_exile,
             chosen,
             claimed,
             blockers,
@@ -465,14 +491,14 @@ fn placements(
         can_exile,
         &rings,
         0,
-        // Decided units' hexes are already out of undecided attackers' ends
-        // (and a decided attacker ends on its own).
+        0,
+        committed_stay,
         0,
         &mut chosen,
         b,
         &mut try_plan,
     );
-    if r.is_none() || (found.is_none() && has_decided_exile) {
+    if r.is_none() {
         b.incomplete = true;
         why(if b.verifies == 0 { 2 } else { 1 });
     }
@@ -486,7 +512,7 @@ fn lethal_capacity(
     spec: &TurnSpec,
     targets: &[Target],
     atk: &[(u8, Unit, Bb)],
-    can_exile: u64,
+    can_exile: u128,
 ) -> bool {
     let _ = (base, spec);
     for t in targets {
@@ -500,7 +526,7 @@ fn lethal_capacity(
             if ends & ring == 0 {
                 continue;
             }
-            if ai < 64 && can_exile & (1u64 << ai) != 0 {
+            if ai < 128 && can_exile & (1u128 << ai) != 0 {
                 exile_sum += d;
             } else {
                 ring_ends |= ends & ring;
@@ -519,11 +545,10 @@ fn lethal_capacity(
     true
 }
 
-/// Attackers onto distinct hexes covering every target (most constrained
-/// first). Within one target the attackers are taken in increasing index,
-/// so each set is tried once whatever the order. `Some(true)` when `found`
-/// accepted a placement, `Some(false)` when exhausted, `None` on the cap or
-/// when an exilable attacker could have relayed through an occupied hex.
+/// Attackers covering every target (most constrained first): non-exilable attackers occupy
+/// distinct hexes (`perm_hexes`), while exilable attackers may also relay through shared
+/// non-permanently-staying hexes (`!stay_hexes`), marked `MOVE_EXILE` in [`complete`].
+/// `Some(true)` when `found` accepted a placement, `Some(false)` when exhausted, `None` on cap.
 #[allow(clippy::too_many_arguments)]
 fn place_dfs(
     targets: &[Target],
@@ -532,10 +557,12 @@ fn place_dfs(
     owed: u32,
     min_ai: usize,
     atk: &[(u8, Unit, Bb)],
-    can_exile: u64,
+    can_exile: u128,
     rings: &[Vec<Bb>],
-    used: u64,
-    hexes: Bb,
+    used: u128,
+    perm_hexes: Bb,
+    stay_hexes: Bb,
+    ex_used_hexes: Bb,
     chosen: &mut Vec<(usize, u8)>,
     b: &mut Budget,
     found: &mut dyn FnMut(&[(usize, u8)], &mut Budget) -> bool,
@@ -563,45 +590,61 @@ fn place_dfs(
     let owed = if owed == 0 { t.need } else { owed };
     let mut unknown = false;
     for &(ai, dmg) in &t.reach {
-        if ai < min_ai || used & (1 << ai) != 0 {
+        if ai < min_ai || ai >= 128 || used & (1u128 << ai) != 0 {
             continue;
         }
+        let f_ex = can_exile & (1u128 << ai) != 0;
         let all_in_ring = atk[ai].2 & rings[order[ti]][ai];
-        if ai < 64 && can_exile & (1u64 << ai) != 0 && (all_in_ring & hexes) != 0 {
-            // An exilable attacker might relay through an already-used hex; do not claim Impossible.
-            unknown = true;
-        }
-        let free = all_in_ring & !hexes;
-        for h in cells(free) {
-            let (nti, nowed, nmin) = if dmg >= owed {
-                (ti + 1, 0, 0)
-            } else {
-                (ti, owed - dmg, ai + 1)
-            };
-            chosen.push((ai, h));
-            let r = place_dfs(
-                targets,
-                order,
-                nti,
-                nowed,
-                nmin,
-                atk,
-                can_exile,
-                rings,
-                used | (1 << ai),
-                hexes | bit(h),
-                chosen,
-                b,
-                found,
-            );
-            chosen.pop();
-            match r {
-                Some(true) => return Some(true),
-                None => unknown = true,
-                Some(false) => {}
-            }
-            if b.nodes == 0 || b.verifies == 0 {
-                return None;
+        let (first_bb, second_bb) = if f_ex {
+            let valid = all_in_ring & !stay_hexes;
+            let free = valid & !(perm_hexes | ex_used_hexes);
+            let relay = valid & (perm_hexes | ex_used_hexes);
+            (free, relay)
+        } else {
+            let orig = atk[ai].0;
+            let orig_blk = if has(ex_used_hexes, orig) { bit(orig) } else { 0 };
+            (all_in_ring & !perm_hexes & !orig_blk, 0)
+        };
+        let (nti, nowed, nmin) = if dmg >= owed {
+            (ti + 1, 0, 0)
+        } else {
+            (ti, owed - dmg, ai + 1)
+        };
+        for mask in [first_bb, second_bb] {
+            for h in cells(mask) {
+                let (np, ns, ne) = if f_ex {
+                    (perm_hexes, stay_hexes, ex_used_hexes | bit(h))
+                } else {
+                    let add_stay = if h == atk[ai].0 { bit(h) } else { 0 };
+                    (perm_hexes | bit(h), stay_hexes | add_stay, ex_used_hexes)
+                };
+                chosen.push((ai, h));
+                let r = place_dfs(
+                    targets,
+                    order,
+                    nti,
+                    nowed,
+                    nmin,
+                    atk,
+                    can_exile,
+                    rings,
+                    used | (1u128 << ai),
+                    np,
+                    ns,
+                    ne,
+                    chosen,
+                    b,
+                    found,
+                );
+                chosen.pop();
+                match r {
+                    Some(true) => return Some(true),
+                    None => unknown = true,
+                    Some(false) => {}
+                }
+                if b.nodes == 0 || b.verifies == 0 {
+                    return None;
+                }
             }
         }
     }
@@ -622,6 +665,7 @@ fn complete(
     decided: &[u8],
     friends: &[u8],
     atk: &[(u8, Unit, Bb)],
+    can_exile: u128,
     chosen: &[(usize, u8)],
     claimed: Bb,
     blockers: Bb,
@@ -631,20 +675,41 @@ fn complete(
     let mut w = *spec;
     w.spawns = [0; NUM_CELLS];
     let mut used = claimed;
+    let mut must_vacate: Bb = 0;
     let mut placed: Bb = 0;
     for &f in decided {
         placed |= bit(f);
     }
+    let mut hex_cnt = [0u8; NUM_CELLS];
+    for &(_, h) in chosen {
+        hex_cnt[h as usize] = hex_cnt[h as usize].saturating_add(1);
+    }
+    let mut has_unshared_ex = false;
     for &(ai, h) in chosen {
         let a = atk[ai].0;
-        if decided.contains(&a) {
+        let is_dec = decided.contains(&a);
+        let f_ex = ai < 128 && can_exile & (1u128 << ai) != 0;
+        let shared = hex_cnt[h as usize] > 1 || (!is_dec && has(claimed, h));
+        if is_dec {
             if spec.moves[a as usize] != MOVE_EXILE {
                 used |= bit(h);
+            } else if h != a {
+                must_vacate |= bit(h);
             }
             continue;
         }
-        used |= bit(h);
-        w.moves[a as usize] = offset_index(a, h)?;
+        if shared && f_ex {
+            w.moves[a as usize] = MOVE_EXILE;
+            if h != a {
+                must_vacate |= bit(h);
+            }
+        } else {
+            if f_ex {
+                has_unshared_ex = true;
+            }
+            used |= bit(h);
+            w.moves[a as usize] = offset_index(a, h)?;
+        }
         placed |= bit(a);
     }
     // Stayers first (their hexes are then taken), then the displaced.
@@ -654,7 +719,7 @@ fn complete(
         if has(placed, f) {
             continue;
         }
-        if has(used, f) {
+        if has(used | must_vacate, f) {
             displaced.push(f);
         } else {
             w.moves[f as usize] = 0;
@@ -662,7 +727,7 @@ fn complete(
             stayers |= bit(f);
         }
     }
-    relocate(
+    if let Some(done) = relocate(
         base,
         &mut w,
         &mut displaced,
@@ -672,7 +737,76 @@ fn complete(
         blockers,
         target_hexes,
         b,
-    )
+    ) {
+        return Some(done);
+    }
+    // An unshared undecided exilable attacker may need to exile after attacking to free its
+    // attack hex for a displaced non-exilable friend (e.g. our Necromancer). Retry with all
+    // undecided exilable attackers promoted to `MOVE_EXILE`; if relocation still fails alongside
+    // displaced non-exilable friends, mark `b.incomplete` so we never return false `Impossible`.
+    if !b.incomplete && has_unshared_ex {
+        let mut w2 = *spec;
+        w2.spawns = [0; NUM_CELLS];
+        let mut used2 = claimed;
+        let mut must_vacate2: Bb = 0;
+        for &(ai, h) in chosen {
+            let a = atk[ai].0;
+            let is_dec = decided.contains(&a);
+            let f_ex = ai < 128 && can_exile & (1u128 << ai) != 0;
+            if is_dec {
+                if spec.moves[a as usize] != MOVE_EXILE {
+                    used2 |= bit(h);
+                } else if h != a {
+                    must_vacate2 |= bit(h);
+                }
+                continue;
+            }
+            if f_ex {
+                w2.moves[a as usize] = MOVE_EXILE;
+                if h != a {
+                    must_vacate2 |= bit(h);
+                }
+            } else {
+                used2 |= bit(h);
+                w2.moves[a as usize] = offset_index(a, h)?;
+            }
+        }
+        let mut displaced2 = CellList::new();
+        let mut stayers2: Bb = 0;
+        for &f in friends {
+            if has(placed, f) {
+                continue;
+            }
+            if has(used2 | must_vacate2, f) {
+                displaced2.push(f);
+            } else {
+                w2.moves[f as usize] = 0;
+                used2 |= bit(f);
+                stayers2 |= bit(f);
+            }
+        }
+        if let Some(done) = relocate(
+            base,
+            &mut w2,
+            &mut displaced2,
+            0,
+            used2,
+            stayers2,
+            blockers,
+            target_hexes,
+            b,
+        ) {
+            return Some(done);
+        }
+        let has_displaced_non_ex = displaced2.iter().any(|&f| {
+            base.piece_at(f)
+                .is_some_and(|(_, u)| u.stats().necromancer || !b.allow_exile)
+        });
+        if has_displaced_non_ex {
+            b.incomplete = true;
+        }
+    }
+    None
 }
 
 /// Move every displaced friend to a hex of its own: an empty one, a target's
@@ -790,10 +924,34 @@ fn verify(base: &MinionsState, w: &TurnSpec, b: &mut Budget) -> bool {
         b.incomplete = true;
         return false;
     }
-    match known_realizable_status(base, w) {
+    let known = known_realizable_status(base, w);
+    match known {
         FastCheck::Realized => return true,
-        FastCheck::Impossible => return false,
-        FastCheck::Unknown => {}
+        FastCheck::Impossible if !legal_on() => return false,
+        FastCheck::Impossible | FastCheck::Unknown => {}
+    }
+    let mut all_e = CellList::new();
+    let mut all_f = CellList::new();
+    for c in 0..NUM_CELLS as u8 {
+        if let Some((sd, _)) = base.piece_at(c) {
+            if sd == 0 {
+                all_f.push(c);
+            } else {
+                all_e.push(c);
+            }
+        }
+    }
+    match legal_check_exile(base, w, &all_e, &all_f, b.allow_exile) {
+        Some(Ok((_, path))) => {
+            exact_cache_put(base, w, &path);
+            return true;
+        }
+        Some(Err(_)) => return false,
+        None => {
+            if matches!(known, FastCheck::Impossible) {
+                return false;
+            }
+        }
     }
     if past_deadline() {
         b.verifies = 0;
@@ -874,26 +1032,26 @@ pub(super) fn explain_miss(
     let Some(targets) = kill_targets(base, &sp, &atk) else {
         return notes + "kill_targets: a target unreachable";
     };
-    let mut can_exile: u64 = 0;
+    let mut can_exile: u128 = 0;
     for (ai, &(f, u, _)) in atk.iter().enumerate() {
-        if ai < 64
+        if ai < 128
             && !u.stats().necromancer
             && (!decided_list.contains(&f) || sp.moves[f as usize] == MOVE_EXILE)
         {
-            can_exile |= 1u64 << ai;
+            can_exile |= 1u128 << ai;
         }
     }
     if !lethal_capacity(base, &sp, &targets, &atk, can_exile) {
         return notes + "lethal_capacity rejects";
     }
-    let a_: Vec<assign::Attacker> = atk
+    let a_: Vec<Attacker> = atk
         .iter()
-        .map(|&(c, _, _)| assign::Attacker {
+        .map(|&(c, _, _)| Attacker {
             cell: c,
             attacks: 1,
         })
         .collect();
-    if assign::hall_violation(&targets, &a_).is_some() {
+    if hall_violation(&targets, &a_).is_some() {
         return notes + "hall rejects";
     }
     let mut b = Budget {

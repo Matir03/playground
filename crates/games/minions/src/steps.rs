@@ -35,6 +35,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use anyhow::anyhow;
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -49,18 +50,18 @@ use crate::game::{
 };
 use crate::lattice::{flip_applies, flip_arm};
 use crate::legal::{
-    self, check_exile as legal_check_exile, dis_on as legal_dis_on, disprove_spec_exile,
-    eager as legal_eager, inc_on, inc_verify, inc_verify_on, on as legal_on, Edits,
+    self, check_exile as legal_check_exile, ctx_record, dis_on as legal_dis_on,
+    disprove_spec_exile, eager as legal_eager, inc_on, inc_verify, inc_verify_on,
+    move_try_edits_exile, move_try_exile, move_try_into_exile, on as legal_on, plan_pos, Edits,
 };
 use crate::steps::cand_log::{
     BUILT as CL_BUILT, EXACT_NO as CL_EXACT_NO, EXACT_OK as CL_EXACT_OK, FAST as CL_FAST,
     LAST_NO as CL_LAST_NO, LAST_OK as CL_LAST_OK, PENDING as CL_PENDING, RELAXED as CL_RELAXED,
 };
 use crate::map::{cell_name, dist, N, NO_CELL, NUM_CELLS};
-use crate::sat::{fixes_of, Fix, SatResult, TurnSat};
 use crate::tally::{add as tally_add, INC as TALLY_INC, LAZY as TALLY_LAZY};
 use crate::turn::{
-    declared_cycles, kill_damage_against, move_dest_opt, offset_index, realize,
+    declared_cycles, kill_damage_against, move_dest_opt, offset_index, realize, realize_attack,
     realize_attack_quiet, TurnSpec, MOVE_DEST, MOVE_EXILE, MOVE_OFF, NO_MOVE, N_MOVE_CHOICES,
     N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
 };
@@ -1126,27 +1127,34 @@ impl StepState {
                 tally_add(TALLY_LAZY + 1, 1);
                 Some(w)
             }
-            // (2026-11-11, user: the cheap check never rejects a valid turn) Out of budget is not a refutation: it used
-            // to end the node like `Impossible` (legal turns pruned; on crowded 10x10 boards whole lattices died and
-            // follow mode looped on them). The exact SAT check decides instead (`STEPS_SAT_HANDOFF=0`: the old rule).
-            Exact::Unknown if sat_handoff_on() => {
-                let w = self.sat_handoff();
-                tally_add(TALLY_LAZY + if w.is_some() { 1 } else { 2 }, 1);
-                w
+            Exact::Unknown => {
+                if !legal_on() {
+                    let moved: &[u8] = if self.stage == Stage::Moves {
+                        &self.friends[..self.idx]
+                    } else {
+                        &[]
+                    };
+                    if let Some(Ok((w, path))) = legal_check_exile(
+                        &self.base,
+                        &self.spec,
+                        &self.enemies[..n_fated],
+                        moved,
+                        self.allow_exile,
+                    ) {
+                        exact_cache_put(&self.base, &w, &path);
+                        tally_add(TALLY_LAZY + 1, 1);
+                        return Some(w);
+                    }
+                }
+                UNDECIDED.with(|u| u.set(true));
+                tally_add(TALLY_LAZY + 2, 1);
+                None
             }
-            _ => {
+            Exact::Impossible => {
                 tally_add(TALLY_LAZY + 2, 1);
                 None
             }
         }
-    }
-
-    /// The exact SAT answer for this node's decisions so far: a completing declaration, or None when SAT refutes them.
-    /// A capped SAT call (`SAT_SECS` / `SAT_CONFLICTS`; counted in `SAT_HANDOFF[3]`) still ends the node: the one case
-    /// left where "unknown" is treated as "impossible" (none seen: these calls take milliseconds).
-    fn sat_handoff(&self) -> Option<TurnSpec> {
-        let fixes = fixes_of(self);
-        sat_handoff_fixes(&self.base, &fixes, self.allow_exile)
     }
 
     /// Apply one option from [`Self::children`], then settle.
@@ -1349,6 +1357,7 @@ impl StepState {
                 // declared: the option's witness realizes it, and the node is
                 // terminal.
                 if v != TARGET_STAY
+                    && !is_pending(&self.witness)
                     && self
                         .base
                         .piece_at(e)
@@ -1550,8 +1559,9 @@ impl StepState {
                 continue;
             }
             // (2026-11-12) the polynomial three-verdict decision (`STEPS_LEGAL=1`) in place of the searches below;
-            // undecided falls through to them
-            if legal_eager() {
+            // undecided falls through to them. Always consult `legal_check_exile` for necromancer kills when
+            // `legal_on()` so winning turns are resolved directly instead of hitting `Exact::Unknown`.
+            if legal_eager() || (legal_on() && t.stats().necromancer && v == TARGET_KILL) {
                 match legal_check_exile(
                     &self.base,
                     &spec,
@@ -1615,7 +1625,37 @@ impl StepState {
                     lg.add(v, CL_EXACT_OK);
                 }
                 Exact::Impossible => lg.add(v, CL_EXACT_NO),
-                Exact::Unknown => {}
+                Exact::Unknown => {
+                    let mut handled = false;
+                    if !legal_eager() && !(legal_on() && t.stats().necromancer && v == TARGET_KILL)
+                    {
+                        match legal_check_exile(
+                            &self.base,
+                            &spec,
+                            &self.enemies[..=self.idx],
+                            &[],
+                            self.allow_exile,
+                        ) {
+                            Some(Ok((w, path))) => {
+                                exact_cache_put(&self.base, &w, &path);
+                                out.push(v);
+                                ws.push(w);
+                                lg.add(v, CL_EXACT_OK);
+                                handled = true;
+                            }
+                            Some(Err(_)) => {
+                                lg.add(v, CL_EXACT_NO);
+                                handled = true;
+                            }
+                            None => {}
+                        }
+                    }
+                    if !handled {
+                        out.push(v);
+                        ws.push(pending(spec));
+                        lg.add(v, CL_PENDING);
+                    }
+                }
             }
         }
         (out, ws)
@@ -2181,6 +2221,7 @@ impl StepState {
         //   (if `d` collides with it and no enemy necromancer is fated to die, `cand` cannot realize).
         let mut move_rctx: Option<Option<MoveRelaxedCtx>> = None;
         let mut wit_other_dests: Option<Bb> = None;
+        let mut own_necro_opt: Option<u8> = None;
         // (2026-11-15) the candidate offsets as a mask from the reachable hexes (and the witness's own choice, which
         // passes without reach), walked in offset order, plus MOVE_EXILE for non-necromancers.
         const _: () = assert!(N_MOVE_CHOICES <= 64);
@@ -2368,7 +2409,18 @@ impl StepState {
                     match &mut sm {
                         // (2026-11-16) sparse: the witness as its edits of the own one (the swapped own witness
                         // when that is all they are), not built
-                        Some(m) => match crate::legal::move_try_edits(&self.base, wit, end, c, k, decided, fast_t, raw_t, &mut base_t) {
+                        Some(m) => match move_try_edits_exile(
+                            &self.base,
+                            wit,
+                            end,
+                            c,
+                            k,
+                            decided,
+                            fast_t,
+                            raw_t,
+                            &mut base_t,
+                            self.allow_exile,
+                        ) {
                             None => false,
                             Some(e) => {
                                 if e.only(c, k) {
@@ -2377,26 +2429,38 @@ impl StepState {
                                     m.ed |= 1u64 << out.len();
                                     m.edits.push(e);
                                 }
-                                if crate::legal::inc_verify_on() {
+                                if inc_verify_on() {
                                     let mut w2 = *wit;
                                     e.apply(&mut w2);
-                                    crate::legal::inc_verify(&self.base, &w2);
+                                    inc_verify(&self.base, &w2);
                                 }
                                 true
                             }
                         },
                         None => {
-                            let ok = crate::legal::move_try_into(&self.base, wit, end, c, k, decided, fast_t, raw_t, &mut base_t, &mut ws);
+                            let ok = move_try_into_exile(
+                                &self.base,
+                                wit,
+                                end,
+                                c,
+                                k,
+                                decided,
+                                fast_t,
+                                raw_t,
+                                &mut base_t,
+                                self.allow_exile,
+                                &mut ws,
+                            );
                             if ok {
-                                crate::legal::inc_verify(&self.base, ws.last().expect("just pushed"));
+                                inc_verify(&self.base, ws.last().expect("just pushed"));
                             }
                             ok
                         }
                     }
                 } else {
-                    match crate::legal::move_try(&self.base, wit, end, c, k, decided) {
+                    match move_try_exile(&self.base, wit, end, c, k, decided, self.allow_exile) {
                         Some((w2, e2)) => {
-                            crate::legal::ctx_record(&self.base, &w2, e2);
+                            ctx_record(&self.base, &w2, e2);
                             ws.push(w2);
                             true
                         }
@@ -2430,14 +2494,49 @@ impl StepState {
                 continue;
             }
             if legal_dis_on() {
-                if disprove_spec_exile(
-                    &self.base,
-                    &spec,
-                    &self.enemies,
-                    &self.friends[..=self.idx],
-                    self.allow_exile,
-                )
-                .is_some()
+                // Fast-skip `disprove_spec_exile` when `allow_exile` guarantees feasibility of `c -> d`
+                // from the parent witness `wit`: `c` cannot reach any enemy removal ring (`combat == 1`),
+                // `d` is not a decided friend's origin, and either `removal == 0` (with our Necromancer safe)
+                // or `k != 0` onto a turn-start empty hex not holding our undecided Necromancer.
+                let skip_disprove = self.allow_exile
+                    && own_ok
+                    && combat == 1
+                    && !has(decided, d)
+                    && {
+                        let own_necro = *own_necro_opt.get_or_insert_with(|| {
+                            self.friends
+                                .iter()
+                                .copied()
+                                .find(|&f| {
+                                    self.base
+                                        .piece_at(f)
+                                        .is_some_and(|(_, u)| u.stats().necromancer)
+                                })
+                                .unwrap_or(NO_CELL)
+                        });
+                        if removal == 0 {
+                            own_necro == NO_CELL
+                                || has(decided, own_necro)
+                                || own_necro == c
+                                || (d != own_necro && !has(self.claimed, own_necro))
+                        } else {
+                            k != 0
+                                && self.base.piece_at(d).is_none()
+                                && (own_necro == NO_CELL
+                                    || has(decided, own_necro)
+                                    || own_necro == c
+                                    || plan_pos(wit, own_necro) != d)
+                        }
+                    };
+                if !skip_disprove
+                    && disprove_spec_exile(
+                        &self.base,
+                        &spec,
+                        &self.enemies,
+                        &self.friends[..=self.idx],
+                        self.allow_exile,
+                    )
+                    .is_some()
                 {
                     lg.add(k, CL_RELAXED);
                 } else {
@@ -2575,30 +2674,36 @@ impl StepState {
                     lg.add(k, CL_EXACT_OK);
                 }
                 Exact::Impossible => lg.add(k, CL_EXACT_NO),
-                Exact::Unknown if sat_handoff_on() => {
-                    let mut fixes = Vec::with_capacity(self.enemies.len() + dec.len());
-                    for &e in &self.enemies {
-                        fixes.push(Fix::Fate {
-                            cell: e,
-                            t: spec.targets[e as usize],
-                        });
+                Exact::Unknown => {
+                    let mut handled = false;
+                    if !legal_eager() {
+                        match legal_check_exile(
+                            &self.base,
+                            &spec,
+                            &self.enemies,
+                            dec,
+                            self.allow_exile,
+                        ) {
+                            Some(Ok((w, path))) => {
+                                exact_cache_put(&self.base, &w, &path);
+                                out.push(k);
+                                ws.push(w);
+                                lg.add(k, CL_EXACT_OK);
+                                handled = true;
+                            }
+                            Some(Err(_)) => {
+                                lg.add(k, CL_EXACT_NO);
+                                handled = true;
+                            }
+                            None => {}
+                        }
                     }
-                    for &f in dec {
-                        let fk = spec.moves[f as usize];
-                        fixes.push(Fix::Move {
-                            cell: f,
-                            k: if fk == NO_MOVE { 0 } else { fk },
-                        });
-                    }
-                    if let Some(w) = sat_handoff_fixes(&self.base, &fixes, self.allow_exile) {
+                    if !handled {
                         out.push(k);
-                        ws.push(w);
-                        lg.add(k, CL_EXACT_OK);
-                    } else {
-                        lg.add(k, CL_EXACT_NO);
+                        ws.push(pending(spec));
+                        lg.add(k, CL_PENDING);
                     }
                 }
-                Exact::Unknown => {}
             }
         }
         (out, ws)
@@ -3457,135 +3562,6 @@ fn exact_cache_has_key(k: u64) -> bool {
         .is_some_and(|m| m.contains_key(&k))
 }
 
-fn sat_handoff_mode(
-    base: &MinionsState,
-    fixes: &[Fix],
-    exile_mode: bool,
-    reuse_exile: bool,
-) -> (SatResult, bool) {
-    const SAT_CACHE: usize = 64;
-    // Bound per-thread CaDiCaL clause memory (~48 B/clause -> ~70 MB/thread max):
-    // keeps all 64 slots matching `legal::ROOTS` on typical boards without OOM on huge ones.
-    const SAT_CACHE_MAX_CLAUSES: u64 = 1_500_000;
-    const SAT_CACHE_MIN_ENTRIES: usize = 1;
-    thread_local! {
-        // LRU of recent turn starts' SAT encodings keyed by `(base.key(), exile_mode)` so
-        // exile-free encodings (`2*nf + ne` events) are shared without paying `3*nf + ne` cost.
-        static SAT: RefCell<Vec<(u128, bool, Box<TurnSat>)>> = const { RefCell::new(Vec::new()) };
-    }
-    let key = base.key();
-    SAT.with(|c| {
-        let mut c = c.borrow_mut();
-        // If caller allows exile and an exile-capable solver for `key` is already cached,
-        // reuse it directly rather than evicting it to rebuild an exile-free copy (anti-ping-pong).
-        if !exile_mode && reuse_exile {
-            if let Some(i) = c.iter().position(|x| x.0 == key && x.1) {
-                if i != 0 {
-                    let e = c.remove(i);
-                    c.insert(0, e);
-                }
-                return (c[0].2.complete(fixes), true);
-            }
-        }
-        let idx = match c.iter().position(|x| x.0 == key && x.1 == exile_mode) {
-            Some(i) => {
-                if i != 0 {
-                    let e = c.remove(i);
-                    c.insert(0, e);
-                }
-                0
-            }
-            None => {
-                // When upgrading `key` to exile-capable, drop any exile-free entry for `key` first
-                // so a single board never consumes two solver slots.
-                if exile_mode {
-                    c.retain(|x| !(x.0 == key && !x.1));
-                }
-                c.truncate(SAT_CACHE - 1);
-                c.insert(
-                    0,
-                    (
-                        key,
-                        exile_mode,
-                        Box::new(TurnSat::new_with_exile(base, exile_mode)),
-                    ),
-                );
-                let mut total_clauses: u64 = c.iter().map(|x| x.2.n_clauses).sum();
-                while c.len() > SAT_CACHE_MIN_ENTRIES && total_clauses > SAT_CACHE_MAX_CLAUSES {
-                    if let Some((_, _, evicted)) = c.pop() {
-                        total_clauses = total_clauses.saturating_sub(evicted.n_clauses);
-                    }
-                }
-                0
-            }
-        };
-        (c[idx].2.complete(fixes), c[idx].1)
-    })
-}
-
-fn sat_handoff_fixes(base: &MinionsState, fixes: &[Fix], allow_exile: bool) -> Option<TurnSpec> {
-    SAT_HANDOFF[0].fetch_add(1, Ordering::Relaxed);
-    let needs_exile = fixes
-        .iter()
-        .any(|f| matches!(f, Fix::Move { k, .. } if *k == MOVE_EXILE));
-    if needs_exile && !allow_exile {
-        SAT_HANDOFF[2].fetch_add(1, Ordering::Relaxed);
-        return None;
-    }
-    let res = if needs_exile {
-        sat_handoff_mode(base, fixes, true, true).0
-    } else {
-        match sat_handoff_mode(base, fixes, false, allow_exile) {
-            (SatResult::Refuted(_), false) if allow_exile => {
-                sat_handoff_mode(base, fixes, true, true).0
-            }
-            (other, _) => other,
-        }
-    };
-    match res {
-        SatResult::Witness(w, order) => {
-            SAT_HANDOFF[1].fetch_add(1, Ordering::Relaxed);
-            if let Some(path) = clean_sat_order(base, order) {
-                exact_cache_put(base, &w, &path);
-            }
-            Some(w)
-        }
-        SatResult::Refuted(_) => {
-            SAT_HANDOFF[2].fetch_add(1, Ordering::Relaxed);
-            None
-        }
-        SatResult::Unknown => {
-            SAT_HANDOFF[3].fetch_add(1, Ordering::Relaxed);
-            UNDECIDED.with(|u| u.set(true));
-            None
-        }
-    }
-}
-
-fn clean_sat_order(base: &MinionsState, order: Vec<MinionsMove>) -> Option<Vec<MinionsMove>> {
-    let mut s = base.clone();
-    let mut path = Vec::with_capacity(order.len() + 1);
-    for mv in order {
-        if s.winner != 0 {
-            break;
-        }
-        if let MinionsMove::Attack { to, .. } = mv {
-            if s.piece_at(to).is_none() {
-                continue;
-            }
-        }
-        if !Minions::is_legal(&s, &mv) {
-            return None;
-        }
-        s = Minions::apply(&s, &mv);
-        path.push(mv);
-    }
-    if s.winner == 0 && s.phase == PHASE_ATTACK {
-        path.push(MinionsMove::EndPhase);
-    }
-    Some(path)
-}
-
 fn exact_cache_put(base: &MinionsState, spec: &TurnSpec, path: &[MinionsMove]) {
     let k = exact_key(base, spec);
     let mut g = exact_shard(k).lock().unwrap();
@@ -3612,7 +3588,7 @@ fn exact_complete_exile(
     }
     let mut sp = *spec;
     sp.spawns = [0; NUM_CELLS];
-    if legal_on() && !necro_declared(base, &sp) {
+    if legal_on() {
         let fated: Vec<u8> = cells(side_bb(base, 1)).collect();
         let moved: Vec<u8> = cells(side_bb(base, 0)).collect();
         match legal_check_exile(base, &sp, &fated, &moved, allow_exile) {
@@ -3636,24 +3612,27 @@ fn exact_complete_exile(
     exact_site(2, t0);
     match r {
         Exact::Found(_, path) => Some(path),
-        Exact::Unknown if sat_handoff_on() => {
-            let mut fixes = Vec::new();
-            for e in cells(side_bb(base, 1)) {
-                fixes.push(Fix::Fate {
-                    cell: e,
-                    t: sp.targets[e as usize],
-                });
+        Exact::Unknown => {
+            if !legal_on() {
+                let fated: Vec<u8> = cells(side_bb(base, 1)).collect();
+                let moved: Vec<u8> = cells(side_bb(base, 0)).collect();
+                if let Some(Ok((_, path))) =
+                    legal_check_exile(base, &sp, &fated, &moved, allow_exile)
+                {
+                    exact_cache_put(base, spec, &path);
+                    return Some(path);
+                }
             }
-            for f in cells(side_bb(base, 0)) {
-                let k = sp.moves[f as usize];
-                fixes.push(Fix::Move {
-                    cell: f,
-                    k: if k == NO_MOVE { 0 } else { k },
-                });
+            if !dp_on() {
+                let mut log = Vec::new();
+                if matches!(dp_decide_log(base, &sp, &mut log), Some(Some(_))) {
+                    exact_cache_put(base, spec, &log);
+                    return Some(log);
+                }
             }
-            sat_handoff_fixes(base, &fixes, allow_exile).and_then(|_| exact_cache_get(base, spec))
+            None
         }
-        _ => None,
+        Exact::Impossible => None,
     }
 }
 
@@ -3926,30 +3905,45 @@ pub fn turn_actions(real: &MinionsState, done: &TurnSpec) -> anyhow::Result<Vec<
     let base = real.canonical();
     let mut sp = *done;
     sp.spawns = [0; NUM_CELLS];
-    let r = crate::turn::realize_attack(&base, &sp);
-    let f = r.fidelity;
-    let (mut acts, mut s) = if r.next.winner != 0
-        || (f.done_moves == f.declared_moves && f.done_kills == f.declared_kills)
-    {
-        (r.actions, r.next)
+    let dp_res = if dp_on() && try_move_only_fast(&base, &sp).is_none() {
+        let mut log = Vec::new();
+        match dp_decide_log(&base, &sp, &mut log) {
+            Some(Some(s)) => Some((log, s)),
+            _ => None,
+        }
     } else {
-        let n_targets = (0..NUM_CELLS)
-            .filter(|&c| sp.targets[c] != TARGET_STAY)
-            .count();
-        (0..n_targets.min(6))
-            .find_map(|first| {
-                let mut log = Vec::new();
-                realize_sequential(&base, &sp, first, Some(&mut log)).map(|s| (log, s))
-            })
-            .or_else(|| {
-                let path = exact_complete(&base, &sp)?;
-                let mut s = base.clone();
-                for mv in &path {
-                    s = Minions::apply(&s, mv);
-                }
-                Some((path, s))
-            })
-            .ok_or_else(|| anyhow::anyhow!("the declared attack part does not realize"))?
+        None
+    };
+    let (mut acts, mut s) = if let Some(pair) = dp_res {
+        pair
+    } else {
+        let r = realize_attack(&base, &sp);
+        let f = r.fidelity;
+        if r.next.winner != 0
+            || (f.done_moves == f.declared_moves
+                && f.done_kills == f.declared_kills
+                && r.spec.targets == sp.targets)
+        {
+            (r.actions, r.next)
+        } else {
+            let n_targets = (0..NUM_CELLS)
+                .filter(|&c| sp.targets[c] != TARGET_STAY)
+                .count();
+            (0..n_targets.min(6))
+                .find_map(|first| {
+                    let mut log = Vec::new();
+                    realize_sequential(&base, &sp, first, Some(&mut log)).map(|s| (log, s))
+                })
+                .or_else(|| {
+                    let path = exact_complete(&base, &sp)?;
+                    let mut s = base.clone();
+                    for mv in &path {
+                        s = Minions::apply(&s, mv);
+                    }
+                    Some((path, s))
+                })
+                .ok_or_else(|| anyhow!("the declared attack part does not realize"))?
+        }
     };
     if s.winner == 0 && s.phase == PHASE_SPAWN {
         for at in 0..NUM_CELLS as u8 {
@@ -4215,15 +4209,10 @@ thread_local! {
     static UNDECIDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether this thread's last failed [`StepState::resolve_pending`] ended undecided (SAT gave no answer) rather than
+/// Whether this thread's last failed [`StepState::resolve_pending`] ended undecided (out of budget) rather than
 /// refuted; reading clears it.
 pub(crate) fn take_undecided() -> bool {
     UNDECIDED.with(|c| c.replace(false))
-}
-
-fn sat_handoff_on() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("STEPS_SAT_HANDOFF").map_or(true, |v| v != "0"))
 }
 
 /// `STEPS_NODECTX` children: context shared (own witness), re-derived, not re-derived (cache fallback); option
@@ -5378,24 +5367,12 @@ fn exact_realize_with_dp(
     e
 }
 
-/// Opt-in cap on the atomic-DFS budget after `plan_realize` returns `Unknown`
-/// (`STEPS_HANDOFF_BUDGET`, default `0` = full `exact_budget()` for exact default parity).
-fn handoff_budget() -> u32 {
-    static V: OnceLock<u32> = OnceLock::new();
-    *V.get_or_init(|| {
-        env::var("STEPS_HANDOFF_BUDGET")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0)
-    })
-}
-
 fn exact_realize_inner(
     base: &MinionsState,
     spec: &TurnSpec,
     decided: Bb,
     fated: Bb,
-    mut budget: u32,
+    budget: u32,
     try_dp: bool,
     allow_exile: bool,
 ) -> Exact {
@@ -6096,9 +6073,30 @@ fn exact_realize_inner(
         }
         let ns = t0.elapsed().as_nanos() as u64;
         let out = match r {
-            plan::Plan::Found(w) => Some((0, Exact::Found(w, Vec::new()))),
-            plan::Plan::Impossible => Some((1, Exact::Impossible)),
-            plan::Plan::Unknown => None,
+            Plan::Found(w) => {
+                let path = exact_cache_get(base, &w).unwrap_or_else(|| {
+                    let mut sp = w;
+                    sp.spawns = [0; NUM_CELLS];
+                    let mut log = Vec::new();
+                    if dp_on() && matches!(dp_decide_log(base, &sp, &mut log), Some(Some(_))) {
+                        exact_cache_put(base, &w, &log);
+                        return log;
+                    }
+                    let ra = realize_attack(base, &sp);
+                    if ra.next.winner != 0
+                        || (ra.fidelity.done_moves == ra.fidelity.declared_moves
+                            && ra.fidelity.done_kills == ra.fidelity.declared_kills
+                            && ra.spec.targets == sp.targets)
+                    {
+                        exact_cache_put(base, &w, &ra.actions);
+                        return ra.actions;
+                    }
+                    Vec::new()
+                });
+                Some((0, Exact::Found(w, path)))
+            }
+            Plan::Impossible => Some((1, Exact::Impossible)),
+            Plan::Unknown => None,
         };
         if let Some((o, e)) = out {
             dump_query(base, spec, decided, fated, o as u8, 0, ns);
@@ -6119,12 +6117,6 @@ fn exact_realize_inner(
             EXACT_STATS[3].fetch_add(ns, Relaxed);
             EXACT_STATS[2].fetch_add(1, Relaxed);
             return Exact::Unknown;
-        }
-        let hb = handoff_budget();
-        if hb > 0 && hb < budget {
-            budget = hb;
-            c.budget = budget;
-            c.max_hits = u64::from(budget) * exact_hit_mult();
         }
     }
     let t0 = std::time::Instant::now();
@@ -6262,8 +6254,8 @@ thread_local! {
     /// The DP searches' failure memos, reused across calls (allocation-free once warm).
     static DP_FAILED: Cell<HashSet<(u32, u64), KeyBuildPair>> =
         Cell::new(HashSet::default());
-    static DP_WIN_FAILED: std::cell::Cell<std::collections::HashSet<(u32, u32, u32), KeyBuildPair>> =
-        std::cell::Cell::new(std::collections::HashSet::default());
+    static DP_WIN_FAILED: Cell<HashSet<(u32, u64, u64), KeyBuildPair>> =
+        Cell::new(HashSet::default());
 }
 
 /// Default node cap for [`dp_realize_log_bounded`] and [`dp_decide_log`] (matches `dp_win_log`
@@ -6302,20 +6294,23 @@ pub fn dp_realize_log_bounded(
 ) -> Option<Option<MinionsState>> {
     let me = 0u8;
     let friends_bb = side_bb(base, me);
+    let enemies_bb = side_bb(base, 1);
+    let staying_e = byte_mask(&spec.targets, TARGET_STAY, TARGET_STAY) & enemies_bb;
+    let targets_bb_init = enemies_bb & !staying_e;
     let exiled_bb = byte_mask(&spec.moves, MOVE_EXILE, MOVE_EXILE) & friends_bb;
+    let mut combat_exiles: Bb = 0;
+    let mut noncombat_exiles: Bb = 0;
     if exiled_bb != 0 {
-        let enemies_bb = side_bb(base, 1);
-        let staying_e = byte_mask(&spec.targets, TARGET_STAY, TARGET_STAY) & enemies_bb;
-        let targets_bb = enemies_bb & !staying_e;
         for c in cells(exiled_bb) {
             if !base.can_exile_piece(c) {
                 return Some(None);
             }
-            if targets_bb != 0 {
+            let mut is_combat = false;
+            if targets_bb_init != 0 {
                 if let Some((_, u)) = base.piece_at(c) {
                     if base.can_attack_piece(c, u) {
                         let st = u.stats();
-                        let target_ring = reachable(targets_bb, st.range, FULL);
+                        let target_ring = reachable(targets_bb_init, st.range, FULL);
                         let atk_from = if st.lumbering || !base.can_move_piece(c) {
                             bit(c)
                         } else {
@@ -6327,43 +6322,56 @@ pub fn dp_realize_log_bounded(
                             reachable(bit(c), st.speed, pass)
                         };
                         if atk_from & target_ring != 0 {
-                            // Exiled unit can participate in combat relays: defer to exact/legal/SAT.
-                            return None;
+                            is_combat = true;
                         }
                     }
                 }
             }
+            if is_combat {
+                combat_exiles |= bit(c);
+            } else {
+                noncombat_exiles |= bit(c);
+            }
         }
-        // Pure non-combat exiles: apply them up front before running normal DP.
-        let saved_log = log.len();
-        let mut base2 = base.clone();
-        let mut spec2 = *spec;
-        for c in cells(exiled_bb) {
-            let mv = MinionsMove::Exile { at: c };
-            base2 = Minions::apply(&base2, &mv);
-            log.push(mv);
-            spec2.moves[c as usize] = NO_MOVE;
+        // Pure non-combat exiles: apply them up front before running DP.
+        if noncombat_exiles != 0 {
+            let saved_log = log.len();
+            let mut base2 = base.clone();
+            let mut spec2 = *spec;
+            for c in cells(noncombat_exiles) {
+                let mv = MinionsMove::Exile { at: c };
+                base2 = Minions::apply(&base2, &mv);
+                log.push(mv);
+                spec2.moves[c as usize] = NO_MOVE;
+            }
+            let res = dp_realize_log_bounded(&base2, &spec2, max_nodes, log);
+            if !matches!(res, Some(Some(_))) {
+                log.truncate(saved_log);
+            }
+            return res;
         }
-        let res = dp_realize_log_bounded(&base2, &spec2, max_nodes, log);
-        if !matches!(res, Some(Some(_))) {
-            log.truncate(saved_log);
-        }
-        return res;
     }
     let mut tg = [0u8; 32];
+    let mut t_def = [0u8; 32];
+    let mut unsummon_mask: u32 = 0;
     let mut nt = 0;
     let mut targets_bb: Bb = 0;
     let mut staying_enemies: Bb = 0;
     let mut has_necro_target = false;
-    for e in cells(side_bb(base, 1)) {
+    for e in cells(enemies_bb) {
         if spec.targets[e as usize] != TARGET_STAY {
             if nt == 31 {
                 return None;
             }
-            if base.piece_at(e).is_some_and(|(_, u)| u.stats().necromancer) {
+            let (_, tu) = base.piece_at(e).expect("target");
+            if tu.stats().necromancer {
                 has_necro_target = true;
             }
+            if spec.targets[e as usize] == TARGET_UNSUMMON {
+                unsummon_mask |= 1u32 << nt;
+            }
             tg[nt] = e;
+            t_def[nt] = tu.stats().defense;
             targets_bb |= bit(e);
             nt += 1;
         } else {
@@ -6372,17 +6380,18 @@ pub fn dp_realize_log_bounded(
     }
     let mut want = [NO_CELL; NUM_CELLS];
     let mut pending: Bb = 0;
-    // Candidate attackers only (units able to attack at their destination and within range of some target):
+    // Candidate attackers (non-exiled attackers at their destination + combat exiles):
     // non-attackers only participate in movement via `want`/`pending`, so boards with >63 friends never overflow.
     let mut fo = [0u8; 64];
     let mut fd = [0u8; 64];
     let mut fu = [Unit::Zombie; 64];
     let mut fu_dmg = [0u8; 64];
+    let mut combat_exile_mask: u64 = 0;
     let mut nf = 0;
     let mut seen_dest: Bb = 0;
     let mut dest_conflict = false;
     let mut bad_mover = false;
-    for c in cells(friends_bb) {
+    for c in cells(friends_bb & !combat_exiles) {
         let k = spec.moves[c as usize];
         let d = if k == NO_MOVE || k == 0 {
             c
@@ -6426,6 +6435,34 @@ pub fn dp_realize_log_bounded(
             nf += 1;
         }
     }
+    let mut ex_reach_relaxed = [0 as Bb; 64];
+    for c in cells(combat_exiles) {
+        if nf == 63 {
+            return None;
+        }
+        let (_, unit) = base.piece_at(c).expect("combat exile");
+        let st = unit.stats();
+        let atk_from = if st.lumbering || !base.can_move_piece(c) {
+            bit(c)
+        } else {
+            let pass = if st.flying {
+                FULL
+            } else {
+                FULL & !(staying_enemies | base.water)
+            };
+            reachable(bit(c), st.speed, pass)
+        };
+        fo[nf] = c;
+        fd[nf] = NO_CELL;
+        fu[nf] = unit;
+        fu_dmg[nf] = match st.attack {
+            Attack::Damage(dmg) => dmg,
+            Attack::Unsummon => 1,
+        };
+        ex_reach_relaxed[nf] = atk_from;
+        combat_exile_mask |= 1u64 << nf;
+        nf += 1;
+    }
     if !has_necro_target && (dest_conflict || bad_mover || (seen_dest & staying_enemies) != 0) {
         return Some(None);
     }
@@ -6436,7 +6473,7 @@ pub fn dp_realize_log_bounded(
     for ti in 0..nt {
         let t = tg[ti];
         let (_, tu) = base.piece_at(t).expect("target");
-        let unsummon = spec.targets[t as usize] == TARGET_UNSUMMON;
+        let unsummon = unsummon_mask & (1u32 << ti) != 0;
         let need = if unsummon {
             if tu.stats().persistent {
                 if !has_necro_target {
@@ -6454,7 +6491,12 @@ pub fn dp_realize_log_bounded(
         let mut total = 0u32;
         for i in 0..nf {
             let u = fu[i];
-            if dist(fd[i], t) > u32::from(u.stats().range) {
+            let can_hit = if combat_exile_mask & (1u64 << i) != 0 {
+                (ex_reach_relaxed[i] & attack_ring(t, u.stats().range)) != 0
+            } else {
+                dist(fd[i], t) <= u32::from(u.stats().range)
+            };
+            if !can_hit {
                 continue;
             }
             let d = if unsummon {
@@ -6475,17 +6517,52 @@ pub fn dp_realize_log_bounded(
     struct Dp {
         fo: [u8; 64],
         fd: [u8; 64],
+        fu: [Unit; 64],
         fu_dmg: [u8; 64],
+        combat_exile_mask: u64,
         tg: [u8; 32],
+        t_def: [u8; 32],
+        unsummon_mask: u32,
         need_t: [u32; 32],
         hit_mask: [u64; 32],
         nt: usize,
         has_necro_target: bool,
         use_memo: bool,
         failed: HashSet<(u32, u64), KeyBuildPair>,
+        failed_ex: HashSet<(u32, u64, u64), KeyBuildPair>,
         nodes: u32,
         max: u32,
         out: bool,
+    }
+    fn exile_strike_hex(s: &MinionsState, orig: u8, u: Unit, target: u8) -> Option<u8> {
+        let st = u.stats();
+        if dist(orig, target) <= u32::from(st.range) && s.can_attack_piece(orig, u) {
+            return Some(orig);
+        }
+        if st.lumbering || !s.can_move_piece(orig) {
+            return None;
+        }
+        let pass = if st.flying {
+            FULL
+        } else {
+            FULL & !(side_bb(s, 1) | s.water)
+        };
+        let reach = reachable(bit(orig), st.speed, pass);
+        let cand = reach & s.empty_bb() & attack_ring(target, st.range);
+        (cand != 0).then(|| cand.trailing_zeros() as u8)
+    }
+    fn dmg_sig(dp: &Dp, s: &MinionsState, dead: u32) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for ti in 0..dp.nt {
+            if dead & (1u32 << ti) == 0 {
+                let d = u64::from(s.damage_on(dp.tg[ti]));
+                if d != 0 {
+                    h ^= (u64::from(ti as u8) << 8) | d;
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+        }
+        h
     }
     fn close(
         s: &mut MinionsState,
@@ -6558,8 +6635,19 @@ pub fn dp_realize_log_bounded(
             return None;
         }
         let all_dead = dead == (1u32 << dp.nt) - 1;
-        if !all_dead && dp.use_memo && dp.failed.contains(&(dead, used)) {
-            return None;
+        let dsig = if dp.combat_exile_mask != 0 {
+            dmg_sig(dp, &s, dead)
+        } else {
+            0
+        };
+        if !all_dead && dp.use_memo {
+            if dp.combat_exile_mask != 0 {
+                if dp.failed_ex.contains(&(dead, used, dsig)) {
+                    return None;
+                }
+            } else if dp.failed.contains(&(dead, used)) {
+                return None;
+            }
         }
         let mark = log.len();
         close(&mut s, &mut want, &mut pending, log);
@@ -6567,6 +6655,20 @@ pub fn dp_realize_log_bounded(
             return Some(s);
         }
         if all_dead {
+            let mut rem_ex = dp.combat_exile_mask & !used;
+            if rem_ex != 0 {
+                while rem_ex != 0 {
+                    let i = rem_ex.trailing_zeros() as usize;
+                    rem_ex &= rem_ex - 1;
+                    let c = dp.fo[i];
+                    if s.can_exile_piece(c) {
+                        let mv = MinionsMove::Exile { at: c };
+                        s = Minions::apply(&s, &mv);
+                        log.push(mv);
+                    }
+                }
+                close(&mut s, &mut want, &mut pending, log);
+            }
             if pending == 0 {
                 log.push(MinionsMove::EndPhase);
                 if s.phase == PHASE_ATTACK && !s.spawn_locked {
@@ -6579,10 +6681,17 @@ pub fn dp_realize_log_bounded(
             log.truncate(mark);
             return None;
         }
+        let rem_need_of = |dp: &Dp, s: &MinionsState, ti: usize| -> u32 {
+            if dp.unsummon_mask & (1u32 << ti) != 0 {
+                dp.need_t[ti]
+            } else {
+                u32::from(dp.t_def[ti].saturating_sub(s.damage_on(dp.tg[ti])))
+            }
+        };
         // When the necromancer is not a target, every alive target must die:
         // (1) prune immediately if any alive target lacks total unused damage (arrived + pending);
-        // (2) if all moves are already done (`pending == 0`), attacks commute, so branching on a
-        //     single most-constrained alive target is exact and eliminates the `nt!` order blowup.
+        // (2) if all moves are already done (`pending == 0`) and no combat exiles remain, attacks
+        //     commute, so branching on a single most-constrained alive target is exact.
         let mut mrv_ti = dp.nt;
         let mut mrv_key = (usize::MAX, u32::MAX);
         if !dp.has_necro_target {
@@ -6590,7 +6699,7 @@ pub fn dp_realize_log_bounded(
                 if dead & (1 << ti) != 0 {
                     continue;
                 }
-                let need = dp.need_t[ti];
+                let need = rem_need_of(dp, &s, ti);
                 let mut m = dp.hit_mask[ti] & !used;
                 let mut total_all = 0u32;
                 let mut na_all = 0usize;
@@ -6602,12 +6711,16 @@ pub fn dp_realize_log_bounded(
                 }
                 if total_all < need {
                     if dp.use_memo {
-                        dp.failed.insert((dead, used));
+                        if dp.combat_exile_mask != 0 {
+                            dp.failed_ex.insert((dead, used, dsig));
+                        } else {
+                            dp.failed.insert((dead, used));
+                        }
                     }
                     log.truncate(mark);
                     return None;
                 }
-                if pending == 0 {
+                if pending == 0 && (dp.combat_exile_mask & !used) == 0 {
                     let key = (na_all, total_all - need);
                     if key < mrv_key {
                         mrv_key = key;
@@ -6629,8 +6742,8 @@ pub fn dp_realize_log_bounded(
                 continue;
             }
             let t = dp.tg[ti];
-            let need = dp.need_t[ti];
-            // available attackers: unused, at their final hex (not waiting to move), able to hit t
+            let need = rem_need_of(dp, &s, ti);
+            // available attackers: unused non-exiled at final hex + unused combat exiles able to strike `t`
             let mut av = [(0usize, 0u8, 0u32); 64];
             let mut na = 0;
             let mut total = 0;
@@ -6638,11 +6751,19 @@ pub fn dp_realize_log_bounded(
             while m != 0 {
                 let i = m.trailing_zeros() as usize;
                 m &= m - 1;
-                if has(pending, dp.fo[i]) {
-                    continue;
-                }
+                let atk_hex = if dp.combat_exile_mask & (1u64 << i) != 0 {
+                    let Some(h) = exile_strike_hex(&s, dp.fo[i], dp.fu[i], t) else {
+                        continue;
+                    };
+                    h
+                } else {
+                    if has(pending, dp.fo[i]) {
+                        continue;
+                    }
+                    dp.fd[i]
+                };
                 let d = u32::from(dp.fu_dmg[i]);
-                av[na] = (i, dp.fd[i], d);
+                av[na] = (i, atk_hex, d);
                 na += 1;
                 total += d;
             }
@@ -6657,13 +6778,10 @@ pub fn dp_realize_log_bounded(
             } else if na > 2 {
                 av.sort_by_key(|&(_, _, d)| Reverse(d));
             }
-            // minimal groups: include/exclude in order, stop once need is met, keep only groups where every
-            // member is needed (the smallest damage in the group is necessary)
             let mut suffix = [0u32; 65];
             for j in (0..na).rev() {
                 suffix[j] = suffix[j + 1] + av[j].2;
             }
-            // depth-first: each pop pushes at most two, the depth is at most na + 1
             let mut stack = InlineStack::<(usize, u32, u64, u32), 136>::new();
             stack.push((0, 0, 0, u32::MAX));
             while let Some((j, got, g, mind)) = stack.pop() {
@@ -6676,17 +6794,58 @@ pub fn dp_realize_log_bounded(
                     }
                     let mut s2 = s.clone();
                     let gmark = log.len();
-                    for (i, a, _) in av.iter() {
-                        if g & (1u64 << i) != 0 {
-                            let mv = MinionsMove::Attack { from: *a, to: t };
-                            s2 = Minions::apply(&s2, &mv);
-                            log.push(mv);
-                            if s2.winner != 0 {
-                                return Some(s2);
+                    let mut ok_group = true;
+                    // Fire combat-exile attackers first (Move if needed -> Attack -> Exile),
+                    // then non-exiled attackers.
+                    for &pass_ex in &[true, false] {
+                        for &(i, a, _) in av.iter() {
+                            if g & (1u64 << i) == 0 {
+                                continue;
+                            }
+                            let is_ex = dp.combat_exile_mask & (1u64 << i) != 0;
+                            if is_ex != pass_ex {
+                                continue;
+                            }
+                            if is_ex {
+                                let orig = dp.fo[i];
+                                let mut h = a;
+                                if h != orig {
+                                    if s2.piece_at(h).is_some() {
+                                        let Some(h2) = exile_strike_hex(&s2, orig, dp.fu[i], t) else {
+                                            ok_group = false;
+                                            break;
+                                        };
+                                        h = h2;
+                                    }
+                                    if h != orig {
+                                        let mv = MinionsMove::Move { from: orig, to: h };
+                                        s2 = Minions::apply(&s2, &mv);
+                                        log.push(mv);
+                                    }
+                                }
+                                let mv = MinionsMove::Attack { from: h, to: t };
+                                s2 = Minions::apply(&s2, &mv);
+                                log.push(mv);
+                                if s2.winner != 0 {
+                                    return Some(s2);
+                                }
+                                let ex_mv = MinionsMove::Exile { at: h };
+                                s2 = Minions::apply(&s2, &ex_mv);
+                                log.push(ex_mv);
+                            } else {
+                                let mv = MinionsMove::Attack { from: a, to: t };
+                                s2 = Minions::apply(&s2, &mv);
+                                log.push(mv);
+                                if s2.winner != 0 {
+                                    return Some(s2);
+                                }
                             }
                         }
+                        if !ok_group {
+                            break;
+                        }
                     }
-                    if s2.piece_at(t).is_some_and(|(sd, _)| sd != 0) {
+                    if !ok_group || s2.piece_at(t).is_some_and(|(sd, _)| sd != 0) {
                         log.truncate(gmark);
                         continue;
                     }
@@ -6702,41 +6861,116 @@ pub fn dp_realize_log_bounded(
                 if j == na || got + suffix[j] < need {
                     continue;
                 }
-                // exclude first so the include branch (popped next) is tried first
                 stack.push((j + 1, got, g, mind));
                 let (i, _, d) = av[j];
                 stack.push((j + 1, got + d, g | (1u64 << i), mind.min(d)));
             }
         }
+        // Combat-exile relay leading blows & early exiles when pending movers still need hexes freed.
+        let mut rem_ex = dp.combat_exile_mask & !used;
+        if rem_ex != 0 && pending != 0 && !dp.out {
+            let mut pending_dests: Bb = 0;
+            for o in cells(pending) {
+                let d = want[o as usize];
+                if d != NO_CELL {
+                    pending_dests |= bit(d);
+                }
+            }
+            while rem_ex != 0 && !dp.out {
+                let i = rem_ex.trailing_zeros() as usize;
+                rem_ex &= rem_ex - 1;
+                let orig = dp.fo[i];
+                let u = dp.fu[i];
+                let dmg = u32::from(dp.fu_dmg[i]);
+                // Leading blow on an alive kill target (damaging it, then immediately exiling to free `orig` and `h`).
+                for ti in 0..dp.nt {
+                    if dp.out || dead & (1u32 << ti) != 0 || dp.unsummon_mask & (1u32 << ti) != 0 {
+                        continue;
+                    }
+                    if dp.hit_mask[ti] & (1u64 << i) == 0 {
+                        continue;
+                    }
+                    let t = dp.tg[ti];
+                    let need = rem_need_of(dp, &s, ti);
+                    if dmg == 0 || dmg >= need {
+                        continue;
+                    }
+                    let Some(h) = exile_strike_hex(&s, orig, u, t) else {
+                        continue;
+                    };
+                    let mut s2 = s.clone();
+                    let emark = log.len();
+                    if h != orig {
+                        let mv = MinionsMove::Move { from: orig, to: h };
+                        s2 = Minions::apply(&s2, &mv);
+                        log.push(mv);
+                    }
+                    let amv = MinionsMove::Attack { from: h, to: t };
+                    s2 = Minions::apply(&s2, &amv);
+                    log.push(amv);
+                    if s2.winner != 0 {
+                        return Some(s2);
+                    }
+                    let emv = MinionsMove::Exile { at: h };
+                    s2 = Minions::apply(&s2, &emv);
+                    log.push(emv);
+                    if let Some(r) = go(dp, s2, want, pending, dead, used | (1u64 << i), log) {
+                        return Some(r);
+                    }
+                    log.truncate(emark);
+                }
+                // Early non-attack exile to free `orig` for a pending mover whose destination is `orig`.
+                if !dp.out && has(pending_dests, orig) && s.can_exile_piece(orig) {
+                    let emark = log.len();
+                    let emv = MinionsMove::Exile { at: orig };
+                    let s2 = Minions::apply(&s, &emv);
+                    log.push(emv);
+                    if let Some(r) = go(dp, s2, want, pending, dead, used | (1u64 << i), log) {
+                        return Some(r);
+                    }
+                    log.truncate(emark);
+                }
+            }
+        }
         if dp.use_memo && !dp.out {
-            dp.failed.insert((dead, used));
+            if dp.combat_exile_mask != 0 {
+                dp.failed_ex.insert((dead, used, dsig));
+            } else {
+                dp.failed.insert((dead, used));
+            }
         }
         log.truncate(mark);
         None
     }
-    let use_memo = nt > 1;
+    let use_memo = nt > 1 || combat_exile_mask != 0;
+    let can_prove_impossible = combat_exiles == 0;
     let mut dp = Dp {
         fo,
         fd,
+        fu,
         fu_dmg,
+        combat_exile_mask,
         tg,
+        t_def,
+        unsummon_mask,
         need_t,
         hit_mask,
         nt,
         has_necro_target,
         use_memo,
-        failed: if use_memo {
+        failed: if use_memo && combat_exile_mask == 0 {
             DP_FAILED.with(take_set)
         } else {
             HashSet::default()
         },
+        failed_ex: HashSet::default(),
         nodes: 0,
         max: max_nodes,
         out: false,
     };
     let mark = log.len();
     let r = go(&mut dp, base.clone(), want, pending, 0, 0, log);
-    if use_memo {
+    if use_memo && combat_exile_mask == 0 {
         DP_FAILED.with(|c| give_back(c, take(&mut dp.failed), 4096));
     }
     DP_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -6745,7 +6979,7 @@ pub fn dp_realize_log_bounded(
         return Some(r);
     }
     log.truncate(mark);
-    if dp.out {
+    if dp.out || !can_prove_impossible {
         None
     } else {
         Some(None)
@@ -6764,29 +6998,44 @@ pub fn dp_win_log(
     max_nodes: u32,
     log: &mut Vec<MinionsMove>,
 ) -> Option<Option<MinionsState>> {
-    let mut fo = [0u8; 32];
-    let mut fd = [0u8; 32];
+    let mut fo = [0u8; 64];
+    let mut fd = [0u8; 64];
+    let mut fu = [Unit::Zombie; 64];
+    let mut exile_mask: u64 = 0;
     let mut nf = 0;
     for c in cells(side_bb(base, 0)) {
+        if nf == 63 {
+            return None;
+        }
+        let (_, u) = base.piece_at(c).expect("friend");
         let k = spec.moves[c as usize];
         if k == MOVE_EXILE {
-            return None;
+            if !base.can_exile_piece(c) {
+                return None;
+            }
+            fo[nf] = c;
+            fd[nf] = NO_CELL;
+            fu[nf] = u;
+            exile_mask |= 1u64 << nf;
+            nf += 1;
+            continue;
         }
         let d = if k == NO_MOVE || k == 0 {
             c
         } else {
             move_dest_opt(c as usize, k).map_or(NO_CELL, |x| x as u8)
         };
-        if d == NO_CELL || nf == 31 {
+        if d == NO_CELL {
             return None;
         }
         fo[nf] = c;
         fd[nf] = d;
+        fu[nf] = u;
         nf += 1;
     }
     let mut tg = [0u8; 32];
     let mut nt = 0;
-    for e in bitboard::cells(side_bb(base, 1)) {
+    for e in cells(side_bb(base, 1)) {
         if spec.targets[e as usize] != TARGET_STAY {
             if nt == 31 {
                 return None;
@@ -6797,36 +7046,81 @@ pub fn dp_win_log(
     }
     struct W<'a> {
         spec: &'a TurnSpec,
-        fo: [u8; 32],
-        fd: [u8; 32],
+        fo: [u8; 64],
+        fd: [u8; 64],
+        fu: [Unit; 64],
+        exile_mask: u64,
         nf: usize,
         tg: [u8; 32],
         nt: usize,
-        failed: std::collections::HashSet<(u32, u32, u32), KeyBuildPair>,
+        failed: HashSet<(u32, u64, u64), KeyBuildPair>,
+        failed_ex: HashSet<(u32, u64, u64, u64), KeyBuildPair>,
         nodes: u32,
         max: u32,
         out: bool,
     }
-    // where unit i stands: its destination once moved, else its origin
-    fn at(w: &W, moved: u32, i: usize) -> u8 {
-        if moved & (1 << i) != 0 {
+    fn win_dmg_sig(w: &W, s: &MinionsState, dead: u32) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for ti in 0..w.nt {
+            if dead & (1u32 << ti) == 0 {
+                let d = u64::from(s.damage_on(w.tg[ti]));
+                if d != 0 {
+                    h ^= (u64::from(ti as u8) << 8) | d;
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+        }
+        h
+    }
+    // where non-exile unit i stands: its destination once moved, else its origin
+    fn at(w: &W, moved: u64, i: usize) -> u8 {
+        if moved & (1u64 << i) != 0 {
             w.fd[i]
         } else {
             w.fo[i]
         }
     }
+    fn win_exile_strike_hex(s: &MinionsState, orig: u8, u: Unit, target: u8) -> Option<u8> {
+        let st = u.stats();
+        if dist(orig, target) <= u32::from(st.range) && s.can_attack_piece(orig, u) {
+            return Some(orig);
+        }
+        if st.lumbering || !s.can_move_piece(orig) {
+            return None;
+        }
+        let pass = if st.flying {
+            FULL
+        } else {
+            FULL & !(side_bb(s, 1) | s.water)
+        };
+        let reach = reachable(bit(orig), st.speed, pass);
+        let cand = reach & s.empty_bb() & attack_ring(target, st.range);
+        (cand != 0).then(|| cand.trailing_zeros() as u8)
+    }
     fn go(
         w: &mut W,
         s: &MinionsState,
         dead: u32,
-        used: u32,
-        moved: u32,
+        used: u64,
+        moved: u64,
         log: &mut Vec<MinionsMove>,
     ) -> Option<MinionsState> {
         if s.winner != 0 {
             return Some(s.clone());
         }
-        if w.out || w.failed.contains(&(dead, used, moved)) {
+        let dsig = if w.exile_mask != 0 {
+            win_dmg_sig(w, s, dead)
+        } else {
+            0
+        };
+        if w.out {
+            return None;
+        }
+        if w.exile_mask != 0 {
+            if w.failed_ex.contains(&(dead, used, moved, dsig)) {
+                return None;
+            }
+        } else if w.failed.contains(&(dead, used, moved)) {
             return None;
         }
         w.nodes += 1;
@@ -6834,14 +7128,29 @@ pub fn dp_win_log(
             w.out = true;
             return None;
         }
-        // moves (a choice: moving can take a unit out of range)
+        // moves (a choice: moving can take a unit out of range) and origin exiles (vacating a hex)
         let enemy = side_bb(s, 1);
         for i in 0..w.nf {
             if w.out {
                 return None;
             }
+            if moved & (1u64 << i) != 0 || used & (1u64 << i) != 0 {
+                continue;
+            }
             let (o, d) = (w.fo[i], w.fd[i]);
-            if o == d || moved & (1 << i) != 0 || used & (1 << i) != 0 {
+            if w.exile_mask & (1u64 << i) != 0 {
+                if s.can_exile_piece(o) {
+                    let mv = MinionsMove::Exile { at: o };
+                    let s2 = Minions::apply(s, &mv);
+                    log.push(mv);
+                    if let Some(r) = go(w, &s2, dead, used | (1u64 << i), moved | (1u64 << i), log) {
+                        return Some(r);
+                    }
+                    log.pop();
+                }
+                continue;
+            }
+            if o == d {
                 continue;
             }
             let Some((sd, u)) = s.piece_at(o) else {
@@ -6862,7 +7171,7 @@ pub fn dp_win_log(
             let mv = MinionsMove::Move { from: o, to: d };
             let s2 = Minions::apply(s, &mv);
             log.push(mv);
-            if let Some(r) = go(w, &s2, dead, used, moved | (1 << i), log) {
+            if let Some(r) = go(w, &s2, dead, used, moved | (1u64 << i), log) {
                 return Some(r);
             }
             log.pop();
@@ -6870,11 +7179,15 @@ pub fn dp_win_log(
                 return None;
             }
         }
-        // declared cycles among the units still waiting (one simultaneous action in the engine)
+        // declared cycles among the non-exile units still waiting (one simultaneous action in the engine)
         {
             let mut want = [NO_CELL; NUM_CELLS];
             for i in 0..w.nf {
-                if w.fo[i] != w.fd[i] && moved & (1 << i) == 0 && used & (1 << i) == 0 {
+                if w.exile_mask & (1u64 << i) == 0
+                    && w.fo[i] != w.fd[i]
+                    && moved & (1u64 << i) == 0
+                    && used & (1u64 << i) == 0
+                {
                     want[w.fo[i] as usize] = w.fd[i];
                 }
             }
@@ -6885,7 +7198,7 @@ pub fn dp_win_log(
                 let mut m2 = moved;
                 for (o, _) in mv.relocations() {
                     if let Some(i) = (0..w.nf).find(|&i| w.fo[i] == o) {
-                        m2 |= 1 << i;
+                        m2 |= 1u64 << i;
                     }
                 }
                 let s2 = Minions::apply(s, &mv);
@@ -6899,7 +7212,7 @@ pub fn dp_win_log(
                 }
             }
         }
-        // kills by minimal groups, attackers from where they stand
+        // kills by minimal groups, attackers from where they stand (or exiles relaying via empty ring hex)
         for ti in 0..w.nt {
             if w.out {
                 return None;
@@ -6920,27 +7233,36 @@ pub fn dp_win_log(
             } else {
                 u32::from(tu.stats().defense.saturating_sub(s.damage_on(t)))
             };
-            let mut av = [(0usize, 0u8, 0u32); 32];
+            let mut av = [(0usize, 0u8, 0u32); 64];
             let mut na = 0;
             let mut total = 0;
             for i in 0..w.nf {
-                if used & (1 << i) != 0 {
+                if used & (1u64 << i) != 0 {
                     continue;
                 }
-                let a = at(w, moved, i);
-                let Some((sd, u)) = s.piece_at(a) else {
-                    continue;
+                let (a, u) = if w.exile_mask & (1u64 << i) != 0 {
+                    if moved & (1u64 << i) != 0 {
+                        continue;
+                    }
+                    let u = w.fu[i];
+                    let Some(h) = win_exile_strike_hex(s, w.fo[i], u, t) else {
+                        continue;
+                    };
+                    (h, u)
+                } else {
+                    let a = at(w, moved, i);
+                    let Some((sd, u)) = s.piece_at(a) else {
+                        continue;
+                    };
+                    if sd != 0 || !s.can_attack_piece(a, u) || dist(a, t) > u32::from(u.stats().range) {
+                        continue;
+                    }
+                    (a, u)
                 };
-                if sd != 0
-                    || !s.can_attack_piece(a, u)
-                    || crate::map::dist(a, t) > u.stats().range as u32
-                {
-                    continue;
-                }
                 let d = if unsummon {
                     u32::from(matches!(u.stats().attack, Attack::Unsummon))
                 } else {
-                    kill_damage_against(u, tu) as u32
+                    u32::from(kill_damage_against(u, tu))
                 };
                 if d > 0 {
                     av[na] = (i, a, d);
@@ -6952,13 +7274,12 @@ pub fn dp_win_log(
                 continue;
             }
             let av = &mut av[..na];
-            av.sort_by_key(|&(_, _, d)| std::cmp::Reverse(d));
-            let mut suffix = [0u32; 33];
+            av.sort_by_key(|&(_, _, d)| Reverse(d));
+            let mut suffix = [0u32; 65];
             for j in (0..na).rev() {
                 suffix[j] = suffix[j + 1] + av[j].2;
             }
-            // depth-first: each pop pushes at most two, the depth is at most na + 1
-            let mut stack = InlineStack::<(usize, u32, u32, u32), 72>::new();
+            let mut stack = InlineStack::<(usize, u32, u64, u32), 136>::new();
             stack.push((0, 0, 0, u32::MAX));
             while let Some((j, got, g, mind)) = stack.pop() {
                 if w.out {
@@ -6970,21 +7291,62 @@ pub fn dp_win_log(
                     }
                     let mut s2 = s.clone();
                     let gmark = log.len();
-                    for (i, a, _) in av.iter() {
-                        if g & (1 << i) != 0 {
-                            let mv = MinionsMove::Attack { from: *a, to: t };
-                            s2 = Minions::apply(&s2, &mv);
-                            log.push(mv);
-                            if s2.winner != 0 {
-                                return Some(s2);
+                    let mut m2 = moved;
+                    let mut ok_group = true;
+                    for &pass_ex in &[true, false] {
+                        for &(i, a, _) in av.iter() {
+                            if g & (1u64 << i) == 0 {
+                                continue;
+                            }
+                            let is_ex = w.exile_mask & (1u64 << i) != 0;
+                            if is_ex != pass_ex {
+                                continue;
+                            }
+                            if is_ex {
+                                let orig = w.fo[i];
+                                let mut h = a;
+                                if h != orig {
+                                    if s2.piece_at(h).is_some() {
+                                        let Some(h2) = win_exile_strike_hex(&s2, orig, w.fu[i], t) else {
+                                            ok_group = false;
+                                            break;
+                                        };
+                                        h = h2;
+                                    }
+                                    if h != orig {
+                                        let mv = MinionsMove::Move { from: orig, to: h };
+                                        s2 = Minions::apply(&s2, &mv);
+                                        log.push(mv);
+                                    }
+                                }
+                                let mv = MinionsMove::Attack { from: h, to: t };
+                                s2 = Minions::apply(&s2, &mv);
+                                log.push(mv);
+                                if s2.winner != 0 {
+                                    return Some(s2);
+                                }
+                                let emv = MinionsMove::Exile { at: h };
+                                s2 = Minions::apply(&s2, &emv);
+                                log.push(emv);
+                                m2 |= 1u64 << i;
+                            } else {
+                                let mv = MinionsMove::Attack { from: a, to: t };
+                                s2 = Minions::apply(&s2, &mv);
+                                log.push(mv);
+                                if s2.winner != 0 {
+                                    return Some(s2);
+                                }
                             }
                         }
+                        if !ok_group {
+                            break;
+                        }
                     }
-                    if s2.piece_at(t).is_some_and(|(sd, _)| sd != 0) {
+                    if !ok_group || s2.piece_at(t).is_some_and(|(sd, _)| sd != 0) {
                         log.truncate(gmark);
                         continue;
                     }
-                    if let Some(r) = go(w, &s2, dead | (1 << ti), used | g, moved, log) {
+                    if let Some(r) = go(w, &s2, dead | (1 << ti), used | g, m2, log) {
                         return Some(r);
                     }
                     log.truncate(gmark);
@@ -6998,11 +7360,67 @@ pub fn dp_win_log(
                 }
                 stack.push((j + 1, got, g, mind));
                 let (i, _, d) = av[j];
-                stack.push((j + 1, got + d, g | (1 << i), mind.min(d)));
+                stack.push((j + 1, got + d, g | (1u64 << i), mind.min(d)));
+            }
+        }
+        // Exiled relay leading blows: strike an alive kill target and immediately exile so a
+        // subsequent attacker (exiled or non-exiled) can step onto the vacated hex.
+        let mut rem_ex = w.exile_mask & !used & !moved;
+        while rem_ex != 0 && !w.out {
+            let i = rem_ex.trailing_zeros() as usize;
+            rem_ex &= rem_ex - 1;
+            let orig = w.fo[i];
+            let u = w.fu[i];
+            for ti in 0..w.nt {
+                if w.out || dead & (1u32 << ti) != 0 {
+                    continue;
+                }
+                let t = w.tg[ti];
+                if w.spec.targets[t as usize] == TARGET_UNSUMMON {
+                    continue;
+                }
+                let Some((tsd, tu)) = s.piece_at(t) else {
+                    continue;
+                };
+                if tsd == 0 {
+                    continue;
+                }
+                let need = u32::from(tu.stats().defense.saturating_sub(s.damage_on(t)));
+                let dmg = u32::from(kill_damage_against(u, tu));
+                if dmg == 0 || dmg >= need {
+                    continue;
+                }
+                let Some(h) = win_exile_strike_hex(s, orig, u, t) else {
+                    continue;
+                };
+                let mut s2 = s.clone();
+                let emark = log.len();
+                if h != orig {
+                    let mv = MinionsMove::Move { from: orig, to: h };
+                    s2 = Minions::apply(&s2, &mv);
+                    log.push(mv);
+                }
+                let amv = MinionsMove::Attack { from: h, to: t };
+                s2 = Minions::apply(&s2, &amv);
+                log.push(amv);
+                if s2.winner != 0 {
+                    return Some(s2);
+                }
+                let emv = MinionsMove::Exile { at: h };
+                s2 = Minions::apply(&s2, &emv);
+                log.push(emv);
+                if let Some(r) = go(w, &s2, dead, used | (1u64 << i), moved | (1u64 << i), log) {
+                    return Some(r);
+                }
+                log.truncate(emark);
             }
         }
         if !w.out {
-            w.failed.insert((dead, used, moved));
+            if w.exile_mask != 0 {
+                w.failed_ex.insert((dead, used, moved, dsig));
+            } else {
+                w.failed.insert((dead, used, moved));
+            }
         }
         None
     }
@@ -7010,23 +7428,34 @@ pub fn dp_win_log(
         spec,
         fo,
         fd,
+        fu,
+        exile_mask,
         nf,
         tg,
         nt,
-        failed: DP_WIN_FAILED.with(crate::arena::take_set),
+        failed: if exile_mask == 0 {
+            DP_WIN_FAILED.with(take_set)
+        } else {
+            HashSet::default()
+        },
+        failed_ex: HashSet::default(),
         nodes: 0,
         max: max_nodes,
         out: false,
     };
     let mark = log.len();
     let r = go(&mut w, base, 0, 0, 0, log);
-    DP_WIN_FAILED.with(|c| crate::arena::give_back(c, std::mem::take(&mut w.failed), 4096));
-    DP_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    DP_STATS[3].fetch_add(u64::from(w.nodes), std::sync::atomic::Ordering::Relaxed);
+    if exile_mask == 0 {
+        DP_WIN_FAILED.with(|c| give_back(c, take(&mut w.failed), 4096));
+    }
+    DP_STATS[2].fetch_add(1, Ordering::Relaxed);
+    DP_STATS[3].fetch_add(u64::from(w.nodes), Ordering::Relaxed);
     if r.is_none() {
         log.truncate(mark);
-        if w.out {
-            DP_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if w.out || exile_mask != 0 {
+            if w.out {
+                DP_STATS[4].fetch_add(1, Ordering::Relaxed);
+            }
             return None;
         }
     }
@@ -10193,13 +10622,15 @@ mod dp_stall_fix_tests {
 
 #[cfg(test)]
 mod exile_tests {
+    use std::sync::atomic::Ordering;
     use std::sync::Arc;
 
     use playground_core::Game;
 
     use super::{
-        dp_realize_log_bounded, exact_complete_exile, exact_realize, set_dp_tl, turn_actions,
-        Exact, Stage, StepState,
+        attack_part_exile, dp_realize_log_bounded, dp_win_log, exact_complete_exile,
+        exact_realize, exact_realize_exile, plan_realize_exile, set_dp_tl, turn_actions, Exact,
+        Plan, Stage, StepState, SAT_HANDOFF,
     };
     use crate::bitboard::{bit, has};
     use crate::game::{
@@ -10210,7 +10641,7 @@ mod exile_tests {
     };
     use crate::map::{idx, N, NEIGHBORS, NO_CELL, NUM_CELLS};
     use crate::sat::{verify, Fix, SatResult, TurnSat};
-    use crate::turn::{offset_index, realize, TurnSpec, MOVE_EXILE, TARGET_KILL};
+    use crate::turn::{offset_index, realize, TurnSpec, MOVE_EXILE, TARGET_KILL, TARGET_STAY};
     use crate::units::{Unit, NUM_UNITS};
 
     fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
@@ -10569,5 +11000,312 @@ mod exile_tests {
             cur = Minions::apply(&cur, mv);
         }
         assert_eq!(cur.winner, 1, "necro kill must win the game");
+    }
+
+    #[test]
+    fn g6a_fate_options_offers_necro_kill_via_legal_check_zero_sat() {
+        // Enemy Necromancer at (3,3) (def 7) can ONLY be killed via exile relay on its single open
+        // land neighbor (2,3): Serpent (dmg 3) + Serpent (dmg 3) + Skeleton (dmg 3) >= 7.
+        // With STEPS_LEGAL=1, Stage::Fates must offer TARGET_KILL via `legal_check_exile` with 0 SAT.
+        let mut s = MinionsState::with_bid(0);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.graveyards = 0;
+        s.water = 0;
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(3, 3);
+        let c_h = idx(2, 3);
+        put(&mut s, c_n0, 0, Unit::Necromancer);
+        put(&mut s, c_n1, 1, Unit::Necromancer);
+        put(&mut s, c_h, 0, Unit::Serpent);
+        put(&mut s, idx(1, 3), 0, Unit::Serpent);
+        put(&mut s, idx(2, 2), 0, Unit::Skeleton);
+        for &nb in &NEIGHBORS[c_n1 as usize] {
+            if nb != NO_CELL && nb != c_h {
+                s.water |= bit(nb);
+            }
+        }
+        let sat_before = SAT_HANDOFF[0].load(Ordering::Relaxed);
+        let prev = set_legal_test_override(Some(true));
+        let mut st = StepState::begin(&s, 1);
+        let opts = st.options().to_vec();
+        set_legal_test_override(prev);
+        assert_eq!(
+            SAT_HANDOFF[0].load(Ordering::Relaxed),
+            sat_before,
+            "zero SAT_HANDOFF calls allowed"
+        );
+        assert_eq!(st.stage, Stage::Fates);
+        assert!(
+            opts.contains(&TARGET_KILL),
+            "fate_options must offer TARGET_KILL on enemy Necromancer via legal_check_exile, got {opts:?}"
+        );
+    }
+
+    #[test]
+    fn g6b_dp_combat_exiles_and_dp_win_exile_realize_directly() {
+        // 1. `dp_realize_log_bounded` realizes a combat-exile relay directly (never returning None):
+        //    Lumbering Zombie on c_h attacks enemy Ghost (def 4), exiles at c_h, Serpent moves onto
+        //    c_h and finishes Ghost (1+3=4).
+        let mut s = MinionsState::with_bid(0);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.graveyards = 0;
+        s.water = 0;
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        let n = N as u8;
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(0, n - 1);
+        let c_tgt = idx(n - 1, n - 1);
+        let c_h = idx(n - 1, n - 2);
+        let c_serp = idx(n - 1, n - 4);
+        put(&mut s, c_n0, 0, Unit::Necromancer);
+        put(&mut s, c_n1, 1, Unit::Necromancer);
+        put(&mut s, c_tgt, 1, Unit::Ghost);
+        put(&mut s, c_h, 0, Unit::Zombie);
+        put(&mut s, c_serp, 0, Unit::Serpent);
+        for &nb in &NEIGHBORS[c_tgt as usize] {
+            if nb != NO_CELL && nb != c_h {
+                s.water |= bit(nb);
+            }
+        }
+        let mut spec = TurnSpec::empty();
+        spec.targets[c_tgt as usize] = TARGET_KILL;
+        spec.moves[c_h as usize] = MOVE_EXILE;
+        spec.moves[c_serp as usize] = offset_index(c_serp, c_h).unwrap();
+        let mut log = Vec::new();
+        let res = dp_realize_log_bounded(&s, &spec, 4096, &mut log);
+        assert!(
+            matches!(res, Some(Some(_))),
+            "dp_realize_log_bounded must realize combat-exile relay directly, got {:?}",
+            res.map(|o| o.is_some())
+        );
+        let mut cur = s.clone();
+        for mv in &log {
+            assert!(Minions::is_legal(&cur, mv), "illegal DP combat-exile action {mv:?}");
+            cur = Minions::apply(&cur, mv);
+        }
+        assert!(cur.piece_at(c_tgt).is_none(), "Ghost must be killed");
+        assert!(log.contains(&MinionsMove::Exile { at: c_h }));
+
+        // 2. `dp_win_log` realizes a MOVE_EXILE necromancer-kill relay directly.
+        let mut sw = MinionsState::with_bid(0);
+        sw.cells.fill(0);
+        sw.pstate.fill(0);
+        sw.graveyards = 0;
+        sw.water = 0;
+        sw.turn = 2;
+        sw.side = 0;
+        sw.phase = PHASE_ATTACK;
+        let w_n0 = idx(0, 0);
+        let w_n1 = idx(3, 3);
+        let w_h = idx(2, 3);
+        let w_s1 = idx(1, 3);
+        let w_s2 = idx(2, 2);
+        put(&mut sw, w_n0, 0, Unit::Necromancer);
+        put(&mut sw, w_n1, 1, Unit::Necromancer);
+        put(&mut sw, w_h, 0, Unit::Serpent);
+        put(&mut sw, w_s1, 0, Unit::Serpent);
+        put(&mut sw, w_s2, 0, Unit::Skeleton);
+        for &nb in &NEIGHBORS[w_n1 as usize] {
+            if nb != NO_CELL && nb != w_h {
+                sw.water |= bit(nb);
+            }
+        }
+        let mut wspec = TurnSpec::empty();
+        wspec.targets[w_n1 as usize] = TARGET_KILL;
+        wspec.moves[w_h as usize] = MOVE_EXILE;
+        wspec.moves[w_s1 as usize] = MOVE_EXILE;
+        wspec.moves[w_s2 as usize] = offset_index(w_s2, w_h).unwrap();
+        let mut wlog = Vec::new();
+        let wres = dp_win_log(&sw, &wspec, 4096, &mut wlog);
+        assert!(
+            matches!(wres, Some(Some(_))),
+            "dp_win_log must realize MOVE_EXILE necro-kill relay, got {:?}",
+            wres.map(|o| o.is_some())
+        );
+        let mut cur_w = sw.clone();
+        for mv in &wlog {
+            assert!(Minions::is_legal(&cur_w, mv), "illegal dp_win_log action {mv:?}");
+            cur_w = Minions::apply(&cur_w, mv);
+        }
+        assert_eq!(cur_w.winner, 1, "dp_win_log must win the game");
+
+        // 3. `plan_realize_exile` finds the exile-relay witness AND cleanly proves Impossible
+        //    when the finisher is removed (no spurious Plan::Unknown).
+        let mut pspec = TurnSpec::empty();
+        pspec.targets[c_tgt as usize] = TARGET_KILL;
+        let pr = plan_realize_exile(&s, &pspec, 0, bit(c_tgt) | bit(c_n1), true);
+        assert!(
+            matches!(pr, Plan::Found(_)),
+            "plan_realize_exile must find exile-relay witness via place_dfs + verify"
+        );
+        let mut s_imp = s.clone();
+        s_imp.cells[c_serp as usize] = 0; // only Zombie (dmg 1) vs Ghost (def 4)
+        let pr_imp = plan_realize_exile(&s_imp, &pspec, 0, bit(c_tgt) | bit(c_n1), true);
+        assert!(
+            matches!(pr_imp, Plan::Impossible),
+            "plan_realize_exile must prove impossible relay Plan::Impossible"
+        );
+    }
+
+    #[test]
+    fn plan_exile_unshared_attacker_frees_escape_for_displaced_necro() {
+        // Blocker B1 regression: undecided Serpent A@(2,3) attacks E@(1,3) Zombie (KILL) and must
+        // exile from its unshared attack hex (2,3) so undecided Necromancer N0@(3,3) (moated
+        // except (2,3) and (4,3), displaced by decided Serpent M1@(5,3)->(3,3) with decided stayer
+        // M2@(4,3)->0) can escape onto (2,3).
+        let mut s = MinionsState::with_bid(0);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.graveyards = 0;
+        s.water = 0;
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        let n = N as u8;
+        let c_e = idx(1, 3);
+        let c_n1 = idx(n - 1, n - 1);
+        let c_a = idx(2, 3);
+        let c_n0 = idx(3, 3);
+        let c_m2 = idx(4, 3);
+        let c_m1 = idx(5, 3);
+        put(&mut s, c_e, 1, Unit::Zombie);
+        put(&mut s, c_n1, 1, Unit::Necromancer);
+        put(&mut s, c_a, 0, Unit::Serpent);
+        put(&mut s, c_n0, 0, Unit::Necromancer);
+        put(&mut s, c_m2, 0, Unit::Zombie);
+        put(&mut s, c_m1, 0, Unit::Serpent);
+        for &nb in &NEIGHBORS[c_e as usize] {
+            if nb != NO_CELL && nb != c_a {
+                s.water |= bit(nb);
+            }
+        }
+        for &nb in &NEIGHBORS[c_n0 as usize] {
+            if nb != NO_CELL && nb != c_a && nb != c_m2 {
+                s.water |= bit(nb);
+            }
+        }
+        // Verify the legal witness sequence directly against game rules.
+        let seq = [
+            MinionsMove::Attack { from: c_a, to: c_e },
+            MinionsMove::Exile { at: c_a },
+            MinionsMove::Move { from: c_n0, to: c_a },
+            MinionsMove::Move { from: c_m1, to: c_n0 },
+            MinionsMove::EndPhase,
+        ];
+        let mut cur = s.clone();
+        for mv in &seq {
+            assert!(Minions::is_legal(&cur, mv), "expected legal move {mv:?}");
+            cur = Minions::apply(&cur, mv);
+        }
+        assert!(cur.piece_at(c_e).is_none(), "E must be killed");
+
+        let mut spec = TurnSpec::empty();
+        spec.targets[c_e as usize] = TARGET_KILL;
+        spec.targets[c_n1 as usize] = TARGET_STAY;
+        spec.moves[c_m2 as usize] = 0;
+        spec.moves[c_m1 as usize] = offset_index(c_m1, c_n0).unwrap();
+        let decided = bit(c_m2) | bit(c_m1);
+        let fated = bit(c_e) | bit(c_n1);
+
+        let pr = plan_realize_exile(&s, &spec, decided, fated, true);
+        assert!(
+            matches!(pr, Plan::Found(_)),
+            "plan_realize_exile must find legal witness (not Impossible)"
+        );
+        let er = exact_realize_exile(&s, &spec, decided, fated, 200_000, true);
+        let Exact::Found(w, _) = er else {
+            panic!("exact_realize_exile must find legal witness (not Impossible/Unknown)");
+        };
+        assert_eq!(w.moves[c_a as usize], MOVE_EXILE);
+        assert_eq!(w.moves[c_n0 as usize], offset_index(c_n0, c_a).unwrap());
+        assert!(
+            attack_part_exile(&s, &w, true).is_some(),
+            "returned witness must realize cleanly"
+        );
+    }
+
+    #[test]
+    fn dp_combat_exile_relay_never_false_impossible() {
+        // Blocker B2 regression: Ghost T(def 4) has only 2 land neighbors h1=(2,3) and h2=(1,4).
+        // Zombie A stays on h2, Zombie M moves onto h1, Serpent X is MOVE_EXILE. Greedy `close()`
+        // in DP moves M->h1 before X can relay through h1; DP must return `None` (unknown), never
+        // `Some(None)` (impossible), and exact/plan must realize the legal turn.
+        let mut s = MinionsState::with_bid(0);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.graveyards = 0;
+        s.water = 0;
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        let n = N as u8;
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(n - 1, n - 1);
+        let c_t = idx(1, 3);
+        let c_h1 = idx(2, 3);
+        let c_h2 = idx(1, 4);
+        let c_m = idx(3, 3);
+        let c_x = idx(3, 2);
+        put(&mut s, c_n0, 0, Unit::Necromancer);
+        put(&mut s, c_n1, 1, Unit::Necromancer);
+        put(&mut s, c_t, 1, Unit::Ghost);
+        put(&mut s, c_h2, 0, Unit::Zombie);
+        put(&mut s, c_m, 0, Unit::Zombie);
+        put(&mut s, c_x, 0, Unit::Serpent);
+        for &nb in &NEIGHBORS[c_t as usize] {
+            if nb != NO_CELL && nb != c_h1 && nb != c_h2 {
+                s.water |= bit(nb);
+            }
+        }
+        let seq = [
+            MinionsMove::Move { from: c_x, to: c_h1 },
+            MinionsMove::Attack { from: c_h1, to: c_t },
+            MinionsMove::Exile { at: c_h1 },
+            MinionsMove::Move { from: c_m, to: c_h1 },
+            MinionsMove::Attack { from: c_h2, to: c_t },
+            MinionsMove::EndPhase,
+        ];
+        let mut cur = s.clone();
+        for mv in &seq {
+            assert!(Minions::is_legal(&cur, mv), "expected legal move {mv:?}");
+            cur = Minions::apply(&cur, mv);
+        }
+        assert!(cur.piece_at(c_t).is_none(), "Ghost must be killed");
+
+        let mut spec = TurnSpec::empty();
+        spec.targets[c_t as usize] = TARGET_KILL;
+        spec.targets[c_n1 as usize] = TARGET_STAY;
+        spec.moves[c_n0 as usize] = 0;
+        spec.moves[c_h2 as usize] = 0;
+        spec.moves[c_m as usize] = offset_index(c_m, c_h1).unwrap();
+        spec.moves[c_x as usize] = MOVE_EXILE;
+
+        let mut log = Vec::new();
+        let dp_r = dp_realize_log_bounded(&s, &spec, 4096, &mut log);
+        assert!(
+            dp_r.is_none(),
+            "dp_realize_log_bounded must return None (never Some(None) false Impossible), got {:?}",
+            dp_r.map(|o| o.is_some())
+        );
+
+        let decided = bit(c_n0) | bit(c_h2) | bit(c_m) | bit(c_x);
+        let fated = bit(c_t) | bit(c_n1);
+        let er = exact_realize_exile(&s, &spec, decided, fated, 200_000, true);
+        assert!(
+            matches!(er, Exact::Found(_, _)),
+            "exact_realize_exile must return Exact::Found on B2 combat-exile relay"
+        );
+        let pr = plan_realize_exile(&s, &spec, decided, fated, true);
+        assert!(
+            !matches!(pr, Plan::Impossible),
+            "plan_realize_exile must never return Plan::Impossible on B2 combat-exile relay"
+        );
     }
 }
