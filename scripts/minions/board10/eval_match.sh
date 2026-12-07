@@ -30,16 +30,34 @@ if [ ! -f "$D/nets/gen$c/meta.json" ]; then
   echo "  eval: gen $g skipped (missing champion gen $c)"
   exit 0
 fi
+is_arb_net() {  # returns 0 iff net dir $1 is an arb24 net (t0.onnx or "arb_roster": true in meta.json/lattice.json)
+  local d=$1 f
+  [ -f "$d/t0.onnx" ] && return 0
+  for f in "$d/meta.json" "$d/lattice.json"; do
+    [ -f "$f" ] && grep -q '"arb_roster"[[:space:]]*:[[:space:]]*true' "$f" && return 0
+  done
+  return 1
+}
 T=${GATE_TIMEOUT:-21600}
 ARB_ROSTER=${ARB_ROSTER:-0}
+EVAL_ROSTERS_EFF=""
+ROSTER_ARGS=()
 if [ "$ARB_ROSTER" = 1 ]; then
-  CP=${CHECK_PAIRS:-18}
-  EVAL_ROSTERS_EFF="${EVAL_ROSTERS:-classic:1,asym4:1,random:1}"
-  CHUNK_PAIRS_DEFAULT=18
+  if is_arb_net "$D/nets/gen$g" && is_arb_net "$D/nets/gen$c"; then
+    CP=${CHECK_PAIRS:-18}
+    EVAL_ROSTERS_EFF="${EVAL_ROSTERS:-classic:1,asym4:1,random:1}"
+    CHUNK_PAIRS_DEFAULT=18
+  else
+    echo "  eval-rosters: legacy net in pair (gen $g vs champion gen $c); omitting --eval-rosters (classic-only)"
+    CP=${CHECK_PAIRS:-16}
+    CHUNK_PAIRS_DEFAULT=16
+  fi
 else
   CP=${CHECK_PAIRS:-16}
-  EVAL_ROSTERS_EFF="${EVAL_ROSTERS:-}"
   CHUNK_PAIRS_DEFAULT=16
+fi
+if [ -n "$EVAL_ROSTERS_EFF" ]; then
+  ROSTER_ARGS=(--eval-rosters "$EVAL_ROSTERS_EFF")
 fi
 mkdir -p "$D/explorer"
 RANDOM_MAPS="${RANDOM_MAPS:-0}"
@@ -58,9 +76,6 @@ fi
 if awk -v f="$EVAL_STD_MAP_FRAC" 'BEGIN { exit !(f + 0 > 0) }'; then
   OPEN_ARGS+=(--std-map-frac "$EVAL_STD_MAP_FRAC")
 fi
-if [ -n "$EVAL_ROSTERS_EFF" ]; then
-  OPEN_ARGS+=(--eval-rosters "$EVAL_ROSTERS_EFF")
-fi
 TURN_CAP="${TURN_CAP:-30}"
 TURN_CAP_ARGS=()
 if [ "$TURN_CAP" != 30 ]; then
@@ -76,7 +91,7 @@ LATTICE_SESSIONS=${GATE_SESSIONS:-2} CHUNK_PAIRS="$CHUNK_PAIRS_EFF" MATCH_LOCKS=
   timeout "$T" python3 "$S7/chunked_match.py" "$BIN" steps-match \
   --a "${VP}$D/nets/gen$g" --b "${VP}$D/nets/gen$c" \
   --pairs "$CP" --n1 "${EVAL_N1:-800}" --threads "${GATE_THREADS:-32}" \
-  --seed $((g * 1000 + 17)) "${OPEN_ARGS[@]}" "${TURN_CAP_ARGS[@]}" \
+  --seed $((g * 1000 + 17)) "${OPEN_ARGS[@]}" "${ROSTER_ARGS[@]}" "${TURN_CAP_ARGS[@]}" \
   --game-log "$D/explorer/eval$g.jsonl" > "$D/explorer/eval$g.log" 2>&1
 rl=$(grep '^A score' "$D/explorer/eval$g.log")
 read -r n a d < <(printf '%s\n' "$rl" | sed -n 's/.* over \([0-9]*\) games (A wins \([0-9]*\), B wins [0-9]*, draws \([0-9]*\)).*/\1 \2 \3/p' \

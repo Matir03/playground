@@ -53,14 +53,15 @@ is_lview_v2_net() {  # returns 0 iff net dir $1 has "lview_v2": true in meta.jso
   done
   return 1
 }
-is_arb_net() {  # returns 0 iff net dir $1 has "arb_roster": true in meta.json or lattice.json
+is_arb_net() {  # returns 0 iff net dir $1 is an arb24 net (t0.onnx or "arb_roster": true in meta.json/lattice.json)
   local d=$1 f
+  [ -f "$d/t0.onnx" ] && return 0
   for f in "$d/meta.json" "$d/lattice.json"; do
     [ -f "$f" ] && grep -q '"arb_roster"[[:space:]]*:[[:space:]]*true' "$f" && return 0
   done
   return 1
 }
-ARB_ROSTER=${ARB_ROSTER:-0}
+export ARB_ROSTER=${ARB_ROSTER:-0}
 ROSTER_MIX=${ROSTER_MIX:-random:0.70,catalog:0.15,classic:0.10,asym4:0.05}
 champ() { cat "$D/champion" 2>/dev/null || echo 110; }
 base() {
@@ -90,7 +91,16 @@ if [ -z "$START" ]; then
   fi
 fi
 gen=$START
-POOL=$D/openings.bin
+if [ "$ARB_ROSTER" = 1 ]; then
+  OPENINGS_FILE="${OPENINGS_FILE:-$D/openings_arb24.bin}"
+  CARRYOVER_FILE="${CARRYOVER_FILE:-$D/carryover_arb24.bin}"
+  VARS_DIR="${VARS_DIR:-$D/vars_arb24}"
+else
+  OPENINGS_FILE="${OPENINGS_FILE:-$D/openings.bin}"
+  CARRYOVER_FILE="${CARRYOVER_FILE:-$D/carryover.bin}"
+  VARS_DIR="${VARS_DIR:-$D/vars}"
+fi
+POOL="$OPENINGS_FILE"
 pool_size() {  # Exact opening count using the u32 record size in MOPN header bytes 4..8 (267B/235B on 10x10, 165B/133B on 7x7).
   [ -f "$POOL" ] || { echo 0; return; }
   python3 -c '
@@ -251,6 +261,17 @@ while [ ! -f "$D/STOP" ]; do
   if [ ! -f "$D/nets/gen$sp/meta.json" ]; then
     echo "missing $D/nets/gen$sp/meta.json"; exit 1
   fi
+  if [ "$ARB_ROSTER" = 1 ]; then
+    for chk_net in "$sp" "$(base)"; do
+      if ! is_arb_net "$D/nets/gen$chk_net"; then
+        echo "ERROR: ARB_ROSTER=1 requires an arb24 net, but $D/nets/gen$chk_net is a legacy net (missing t0.onnx / arb_roster=true)." >&2
+        echo "Upgrade it first via:" >&2
+        echo "  CUDA_VISIBLE_DEVICES=\"\" $PY python/upgrade_to_arb24.py --src $D/nets/gen$chk_net --dst $D/nets/gen$((chk_net + 1)) --verify" >&2
+        echo "then update $D/chain (and optionally $D/champion) to $((chk_net + 1)) before restarting with ARB_ROSTER=1." >&2
+        exit 1
+      fi
+    done
+  fi
   echo "=== gen $gen: generate with gen$sp (champion $(champ)) ($(date +%T))"
   POOL_ARGS=()
   if [ "${FROM_START:-0}" != 1 ]; then
@@ -259,13 +280,16 @@ while [ ! -f "$D/STOP" ]; do
     fi
     POOL_ARGS=(--pool "$POOL")
   fi
-  CO_FILE="${CARRYOVER_FILE:-$D/carryover.bin}"
+  CO_FILE="$CARRYOVER_FILE"
   CO_NEXT="$D/data/gen$gen/carryover.next"
   CARRYOVER_ARGS=()
   if [ "${CARRYOVER:-0}" = 1 ]; then
-    # Crash recovery: if a prior run exited after `touch DONE` and before `mv`, finalize carryover now.
+    # Crash recovery: if a prior run exited after `touch DONE` and before `mv`, finalize carryover now (same roster mode only).
     if [ "$gen" -gt 1 ] && [ -f "$D/data/gen$((gen - 1))/DONE" ] && [ -f "$D/data/gen$((gen - 1))/carryover.next" ]; then
-      mv -f "$D/data/gen$((gen - 1))/carryover.next" "$CO_FILE"
+      if { [ "$ARB_ROSTER" = 1 ] && [ -f "$D/data/gen$((gen - 1))/ARB24" ]; } \
+         || { [ "$ARB_ROSTER" != 1 ] && [ ! -f "$D/data/gen$((gen - 1))/ARB24" ]; }; then
+        mv -f "$D/data/gen$((gen - 1))/carryover.next" "$CO_FILE"
+      fi
     fi
     CARRYOVER_ARGS=(--carryover-in "$CO_FILE" --carryover-out "$CO_NEXT")
   fi

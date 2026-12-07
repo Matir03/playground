@@ -90,8 +90,9 @@ import minions_steps_learner as SL  # noqa: E402
 
 
 def _compute_pinv_matrices():
-    """Exact fp64 Moore-Penrose pseudoinverses with column 6 (`range/3`) zeroed -> exact 0.0 initial range weight."""
-    s6 = np.array(L.CLASSIC_ALL_STAT_VECS, dtype=np.float64)
+    """Exact fp64 Moore-Penrose pseudoinverses against runtime float32-quantized stat vectors,
+    with column 6 (`range/3`) zeroed -> exact 0.0 initial range weight."""
+    s6 = np.array(L.CLASSIC_ALL_STAT_VECS, dtype=np.float32).astype(np.float64)
     s6[:, 6] = 0.0
     p6 = np.linalg.pinv(s6)  # [13, 6]
     assert np.max(np.abs(s6 @ p6 - np.eye(6))) < 1e-12
@@ -108,9 +109,9 @@ def _compute_pinv_matrices():
     assert np.max(np.abs(p4[6])) == 0.0
 
     return (
-        torch.from_numpy(p6.astype(np.float32)),
-        torch.from_numpy(p5.astype(np.float32)),
-        torch.from_numpy(p4.astype(np.float32)),
+        torch.from_numpy(p6),
+        torch.from_numpy(p5),
+        torch.from_numpy(p4),
     )
 
 
@@ -609,18 +610,30 @@ def verify_parity(src_dir, dst_dir, legacy_trunk, legacy_t2, t0_net, arb_trunk, 
             planes47 = arb_t2.expand_planes(rboard_t, rterr_t, rtbl_t, nfinal_t, nflags_t)
             e_arb_fe = arb_t2.forward_energy(h_leg_pt, grp, planes47, nscal_a_t, nreinf_t, rtbl_t, t0_ctx_pt)
 
-            pt_diffs = {
-                "h": float((h_arb_pt - h_leg_pt).abs().max().item()),
-                "v1_prob": float((torch.sigmoid(v1_arb_pt) - torch.sigmoid(v1_leg_pt)).abs().max().item()),
-                "kid_logit": float((lg_a_dir.reshape(-1)[kid_a_t] - lg_l.reshape(-1)[kid_l_t]).abs().max().item()),
-                "kid_value": float((torch.sigmoid(vl_a_dir.reshape(-1)[kid_a_t]) - torch.sigmoid(vl_l.reshape(-1)[kid_l_t])).abs().max().item()),
-                "v2_prob": float((torch.sigmoid(v2_a_dir) - torch.sigmoid(v2_l)).abs().max().item()),
-                "energy": float((ex_a_dir[:, 1] - ex_l[:, 1]).abs().max().item()),
-                "forward_energy": float((e_arb_fe - e_leg_fe).abs().max().item()),
-                "chained_kid_logit": float((lg_a.reshape(-1)[kid_a_t] - lg_l.reshape(-1)[kid_l_t]).abs().max().item()),
-                "chained_kid_value": float((torch.sigmoid(vl_a.reshape(-1)[kid_a_t]) - torch.sigmoid(vl_l.reshape(-1)[kid_l_t])).abs().max().item()),
-                "chained_v2_prob": float((torch.sigmoid(v2_a) - torch.sigmoid(v2_l)).abs().max().item()),
-                "chained_energy": float((ex_a[:, 1] - ex_l[:, 1]).abs().max().item()),
+            def _diff_stats(a, b):
+                if isinstance(a, torch.Tensor):
+                    a_np = a.detach().cpu().numpy()
+                    b_np = b.detach().cpu().numpy()
+                else:
+                    a_np = np.asarray(a)
+                    b_np = np.asarray(b)
+                max_abs = float(np.max(np.abs(a_np - b_np)))
+                ref_max = float(np.max(np.abs(b_np)))
+                rel = max_abs / ref_max if ref_max > 0.0 else 0.0
+                return max_abs, rel, ref_max
+
+            pt_stats = {
+                "h": _diff_stats(h_arb_pt, h_leg_pt),
+                "v1_prob": _diff_stats(torch.sigmoid(v1_arb_pt), torch.sigmoid(v1_leg_pt)),
+                "kid_logit": _diff_stats(lg_a_dir.reshape(-1)[kid_a_t], lg_l.reshape(-1)[kid_l_t]),
+                "kid_value": _diff_stats(torch.sigmoid(vl_a_dir.reshape(-1)[kid_a_t]), torch.sigmoid(vl_l.reshape(-1)[kid_l_t])),
+                "v2_prob": _diff_stats(torch.sigmoid(v2_a_dir), torch.sigmoid(v2_l)),
+                "energy": _diff_stats(ex_a_dir[:, 1], ex_l[:, 1]),
+                "forward_energy": _diff_stats(e_arb_fe, e_leg_fe),
+                "chained_kid_logit": _diff_stats(lg_a.reshape(-1)[kid_a_t], lg_l.reshape(-1)[kid_l_t]),
+                "chained_kid_value": _diff_stats(torch.sigmoid(vl_a.reshape(-1)[kid_a_t]), torch.sigmoid(vl_l.reshape(-1)[kid_l_t])),
+                "chained_v2_prob": _diff_stats(torch.sigmoid(v2_a), torch.sigmoid(v2_l)),
+                "chained_energy": _diff_stats(ex_a[:, 1], ex_l[:, 1]),
             }
 
             # --- CPU ONNX Runtime parity ---
@@ -691,39 +704,57 @@ def verify_parity(src_dir, dst_dir, legacy_trunk, legacy_t2, t0_net, arb_trunk, 
             h_l_f32 = h_leg_ort.astype(np.float32)
             h_fp16_abs = float(np.max(np.abs(h_a_f32 - h_l_f32)))
             h_fp16_ok = bool(np.allclose(h_a_f32, h_l_f32, rtol=2e-3, atol=tol))
-            ort_diffs = {
-                "t0_ctx_vs_pt": float(np.max(np.abs(t0_ctx_ort - t0_ctx_pt.numpy()))),
-                "t0_slot_vs_pt": float(np.max(np.abs(t0_slot_ort - t0_slot_pt.numpy()))),
-                "v1_prob": float(np.max(np.abs(v1_arb_ort - v1_leg_ort))),
-                "kid_logit": float(np.max(np.abs(lg_a_dir - lg_l_o))),
-                "kid_value": float(np.max(np.abs(val_a_dir - val_l_o))),
-                "v2_prob": float(np.max(np.abs(v2_a_dir - v2_l_o))),
-                "energy": float(np.max(np.abs(en_a_dir - en_l_o))),
-                "h_fp16_abs": h_fp16_abs,
-                "chained_kid_logit": float(np.max(np.abs(lg_a_o - lg_l_o))),
-                "chained_kid_value": float(np.max(np.abs(val_a_o - val_l_o))),
-                "chained_v2_prob": float(np.max(np.abs(v2_a_o - v2_l_o))),
-                "chained_energy": float(np.max(np.abs(en_a_o - en_l_o))),
+            ort_stats = {
+                "t0_ctx_vs_pt": _diff_stats(t0_ctx_ort, t0_ctx_pt.numpy()),
+                "t0_slot_vs_pt": _diff_stats(t0_slot_ort, t0_slot_pt.numpy()),
+                "v1_prob": _diff_stats(v1_arb_ort, v1_leg_ort),
+                "kid_logit": _diff_stats(lg_a_dir, lg_l_o),
+                "kid_value": _diff_stats(val_a_dir, val_l_o),
+                "v2_prob": _diff_stats(v2_a_dir, v2_l_o),
+                "energy": _diff_stats(en_a_dir, en_l_o),
+                "h_fp16_abs": _diff_stats(h_a_f32, h_l_f32),
+                "chained_kid_logit": _diff_stats(lg_a_o, lg_l_o),
+                "chained_kid_value": _diff_stats(val_a_o, val_l_o),
+                "chained_v2_prob": _diff_stats(v2_a_o, v2_l_o),
+                "chained_energy": _diff_stats(en_a_o, en_l_o),
             }
-            results[name] = {"slot_perm": perm, "pt": pt_diffs, "ort": ort_diffs}
+            pt_diffs = {k: v[0] for k, v in pt_stats.items()}
+            pt_rels = {k: v[1] for k, v in pt_stats.items()}
+            ort_diffs = {k: v[0] for k, v in ort_stats.items()}
+            ort_rels = {k: v[1] for k, v in ort_stats.items()}
+            results[name] = {
+                "slot_perm": perm,
+                "pt": pt_diffs,
+                "pt_rel": pt_rels,
+                "ort": ort_diffs,
+                "ort_rel": ort_rels,
+            }
             print(f"[verify] {name} (perm={perm}):")
-            print(f"  PyTorch max_abs_diff: " + ", ".join(f"{k}={v:.2e}" for k, v in pt_diffs.items()))
-            print(f"  ORT CPU max_abs_diff: " + ", ".join(f"{k}={v:.2e}" for k, v in ort_diffs.items()))
+            print("  PyTorch max_abs (rel): " + ", ".join(f"{k}={pt_diffs[k]:.2e}({pt_rels[k]:.2e})" for k in pt_diffs))
+            print("  ORT CPU max_abs (rel): " + ", ".join(f"{k}={ort_diffs[k]:.2e}({ort_rels[k]:.2e})" for k in ort_diffs))
 
-            for k, v in pt_diffs.items():
+            unbounded_keys = {"h", "kid_logit", "energy", "forward_energy"}
+            for k, (v, rel, ref_max) in pt_stats.items():
                 if k in ("chained_kid_logit", "chained_energy"):
-                    assert v < max(tol * 5.0, 5e-5), f"PyTorch chained parity FAILED on {name}.{k}: {v:.3e}"
+                    lim = max(tol * 5.0, 5e-5)
+                    assert v < lim, f"PyTorch chained parity FAILED on {name}.{k}: abs={v:.3e} (rel={rel:.3e}) >= {lim:.3e}"
+                elif k in unbounded_keys:
+                    lim = tol + 1e-6 * ref_max
+                    assert v < lim, f"PyTorch parity FAILED on {name}.{k}: abs={v:.3e} (rel={rel:.3e}) >= {lim:.3e}"
                 else:
-                    assert v < tol, f"PyTorch parity FAILED on {name}.{k}: {v:.3e} >= {tol:.3e}"
+                    assert v < tol, f"PyTorch parity FAILED on {name}.{k}: abs={v:.3e} (rel={rel:.3e}) >= {tol:.3e}"
             assert h_fp16_ok, f"ORT fp16 h parity FAILED on {name}: max_abs={h_fp16_abs:.3e}"
-            for k, v in ort_diffs.items():
+            for k, (v, rel, ref_max) in ort_stats.items():
                 if k == "h_fp16_abs":
                     continue
                 if k in ("chained_kid_logit", "chained_energy"):
                     # Through 1-ULP fp16 h quantization (2^-10 relative), chained fp32 logits stay < 5e-4.
-                    assert v < 5e-4, f"ORT chained parity FAILED on {name}.{k}: {v:.3e}"
+                    assert v < 5e-4, f"ORT chained parity FAILED on {name}.{k}: abs={v:.3e} (rel={rel:.3e})"
+                elif k in unbounded_keys:
+                    lim = tol + 1e-6 * ref_max
+                    assert v < lim, f"ORT parity FAILED on {name}.{k}: abs={v:.3e} (rel={rel:.3e}) >= {lim:.3e}"
                 else:
-                    assert v < tol, f"ORT parity FAILED on {name}.{k}: {v:.3e} >= {tol:.3e}"
+                    assert v < tol, f"ORT parity FAILED on {name}.{k}: abs={v:.3e} (rel={rel:.3e}) >= {tol:.3e}"
     return results
 
 

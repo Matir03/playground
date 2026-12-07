@@ -500,7 +500,11 @@ T2_BACKFILL=${T2_BACKFILL:-0}
 KEEP_TREE=${KEEP_TREE:-1}
 KEEP_TREE_FLAG=$([ "$KEEP_TREE" = 1 ] && echo "--keep-tree")
 CARRYOVER=${CARRYOVER:-1}
-CARRYOVER_FILE=${CARRYOVER_FILE:-$D/carryover.bin}
+if [ "$ARB_ROSTER" = 1 ]; then
+  CARRYOVER_FILE=${CARRYOVER_FILE:-$D/carryover_arb24.bin}
+else
+  CARRYOVER_FILE=${CARRYOVER_FILE:-$D/carryover.bin}
+fi
 export CARRYOVER CARRYOVER_FILE
 if [ "$CARRYOVER" = 1 ]; then
   DRAIN_GAMES=${DRAIN_GAMES:-0}

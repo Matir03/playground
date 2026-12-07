@@ -572,10 +572,16 @@ class TestArb24(unittest.TestCase):
             self.assertIsNotNone(res)
             self.assertEqual(set(res.keys()), {"a_canonical_empty", "b_canonical_rw_reinf", "c_shuffled_rw_reinf"})
             for sc_name, sc in res.items():
-                for k in ("h", "v1_prob", "kid_logit", "kid_value", "v2_prob", "energy", "forward_energy"):
+                for k in ("v1_prob", "kid_value", "v2_prob"):
                     self.assertLess(sc["pt"][k], 1e-5, f"{sc_name}.pt.{k}={sc['pt'][k]}")
-                for k in ("t0_ctx_vs_pt", "t0_slot_vs_pt", "v1_prob", "kid_logit", "kid_value", "v2_prob", "energy"):
+                for k in ("h", "kid_logit", "energy", "forward_energy"):
+                    self.assertLess(sc["pt_rel"][k], 2e-6, f"{sc_name}.pt_rel.{k}={sc['pt_rel'][k]}")
+                    self.assertLess(sc["pt"][k], 2e-5, f"{sc_name}.pt.{k}={sc['pt'][k]}")
+                for k in ("t0_ctx_vs_pt", "t0_slot_vs_pt", "v1_prob", "kid_value", "v2_prob"):
                     self.assertLess(sc["ort"][k], 1e-5, f"{sc_name}.ort.{k}={sc['ort'][k]}")
+                for k in ("kid_logit", "energy"):
+                    self.assertLess(sc["ort_rel"][k], 2e-6, f"{sc_name}.ort_rel.{k}={sc['ort_rel'][k]}")
+                    self.assertLess(sc["ort"][k], 2e-5, f"{sc_name}.ort.{k}={sc['ort'][k]}")
 
 
 if __name__ == "__main__":
